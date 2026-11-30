@@ -197,9 +197,14 @@ public class PanelStatsControllerTests : IClassFixture<ApiFactory>
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-            var firstOfMonthTr = new DateTimeOffset(trNow.Year, trNow.Month, 1, 12, 0, 0, trNow.Offset);
-            db.Orders.Add(MakeOrder(licenseId, 100m, firstOfMonthTr.UtcDateTime));
-            var prevMonth = firstOfMonthTr.AddMonths(-1);
+            // Sunucu "month"u [ayın başı 00:00 TR, şimdi) aralığıyla sayar. Sabit
+            // "ayın 1'i 12:00" ayın ilk 12 saatinde geleceğe düşüyor, sayılmıyordu
+            // (2026-12-01 CI, TR 00:12: revenue 100 yerine 0). Ay başıyla şimdinin
+            // ortası her saatte aralığın içindedir (TodayTimestamps'teki pencere kesri).
+            var monthStartTr = new DateTimeOffset(trNow.Year, trNow.Month, 1, 0, 0, 0, trNow.Offset);
+            var inMonthTr = monthStartTr + (trNow - monthStartTr) / 2;
+            db.Orders.Add(MakeOrder(licenseId, 100m, inMonthTr.UtcDateTime));
+            var prevMonth = monthStartTr.AddMonths(-1).AddHours(12);
             db.Orders.Add(MakeOrder(licenseId, 999m, prevMonth.UtcDateTime));
             await db.SaveChangesAsync();
         }
