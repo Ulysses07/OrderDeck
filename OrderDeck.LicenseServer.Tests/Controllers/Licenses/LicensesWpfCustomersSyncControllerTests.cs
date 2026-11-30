@@ -12,11 +12,12 @@ using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 
-public class LicensesWpfCustomersSyncControllerTests : IClassFixture<ApiFactory>
+// Kanca (HookedApiFactory) boşken fabrika ApiFactory'nin aynısı; yalnız yeniden yazımın yalıtım testi doldurur.
+public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFactory>
 {
-    private readonly ApiFactory _factory;
+    private readonly HookedApiFactory _factory;
 
-    public LicensesWpfCustomersSyncControllerTests(ApiFactory factory) => _factory = factory;
+    public LicensesWpfCustomersSyncControllerTests(HookedApiFactory factory) => _factory = factory;
 
     private async Task<(HttpClient client, Guid customerId, Guid licenseId)> SetupAsync()
     {
@@ -1919,5 +1920,241 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<ApiFactory>
         provisional.MergedIntoId.Should().Be(w);
         provisional.PurgedAt.Should().NotBeNull("silme damgası kopyada kalır");
         provisional.CreatedByShopper.Should().BeTrue();
+    }
+
+    // ── Banka havalesi onayı S2a (spec 2026-10-10 §2.3, §12): kanıtı düşen bağlantının dekontu ─────────────
+    // Dekontun müşterisi (Payment.WpfCustomerId) bağdan türetilir. Bağlantı kanıtı veremeyip beklemeye düşünce o shopper'ın
+    // o kayda bağlı dekontu da müşterisiz kalır: kalsaydı kanıtsız kişinin dekontu birleştirmeyle gerçek müşteriye geçerdi.
+
+    /// <summary>Shopper'ın dekontu; müşterisi S2a geri doldurmasının bağdan türettiği kayıt. ReferansNo lisansta tekil.</summary>
+    private async Task<Guid> SeedPaymentAsync(Guid licenseId, Guid shopperId, Guid? wpfCustomerId, DateTimeOffset at,
+        PaymentStatus status = PaymentStatus.Pending, PaymentSource source = PaymentSource.Receipt)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var id = Guid.NewGuid();
+        db.Payments.Add(new Payment
+        {
+            Id = id, LicenseId = licenseId, ShopperId = shopperId, WpfCustomerId = wpfCustomerId,
+            ReferansNo = $"r-{Guid.NewGuid():N}", Amount = 10m, PaidAt = at, CreatedAt = at, UpdatedAt = at,
+            Status = status, Source = source,
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    private async Task<Payment> PaymentAsync(Guid paymentId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.Payments.AsNoTracking().SingleAsync(p => p.Id == paymentId);
+    }
+
+    /// <summary>Telefonu doğrulanmış bir shopper ve <paramref name="boundTo"/>'ya bağlı bağlantısı; shopper'ın Id'sini
+    /// döner.</summary>
+    private async Task<Guid> SeedBoundShopperAsync(Guid licenseId, string username, Guid boundTo, string phone)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var shopper = VerifiedShopper(phone);
+        db.Shoppers.Add(shopper);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = licenseId, Platform = "tiktok",
+            Username = username, WpfCustomerId = boundTo, JoinedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        return shopper.Id;
+    }
+
+    /// <summary>Devralma, yayıncının telefonu shopper'ınki değil: bağlantı beklemeye düşer, dekontu da müşterisiz kalır
+    /// (birleştirici onu önce W'ye çevirmişti). Aynı geçici satıra bağlı, telefonu yayıncınınki olan öbür shopper'ın bağı
+    /// W'de kanıtlanır, dekontu W'de kalır. UpdatedAt ilerlemez (payments/since imleci).</summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(1)]
+    public async Task Devralmada_kanitsiz_baglantinin_dekontu_musterisiz_kalir(int format)
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var (_, _, otherLicenseId) = await SetupAsync();
+        var s = await SeedProvisionalAsync(licenseId, "dekontlu");
+        var w = Guid.NewGuid();
+        var broadcasterPhone = NewPhone();
+        var provenShopper = await SeedBoundShopperAsync(licenseId, "dekontlu", s.ProjectionId, broadcasterPhone);
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var unproven = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at);
+        var proven = await SeedPaymentAsync(licenseId, provenShopper, s.ProjectionId, at);
+        // Aynı shopper'ın başka lisanstaki dekontu; müşteri Id'si yalnız test kurgusuyla W: lisans koşulu olmalı.
+        var foreign = await SeedPaymentAsync(otherLicenseId, s.ShopperId, w, at);
+
+        await PostAsync(client, licenseId, BroadcasterItem(format, w, "Dekontlu", "Yayıncının Kaydı", broadcasterPhone));
+
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull();
+        var cut = await PaymentAsync(unproven);
+        cut.WpfCustomerId.Should().BeNull("kanıtsız kişinin dekontu gerçek müşteriye geçmez");
+        cut.UpdatedAt.Should().Be(at, "payments/since imleci UpdatedAt'tir: ilerlese dekont bilgisayarlara yeniden inerdi");
+        (await PaymentAsync(proven)).WpfCustomerId.Should().Be(w, "W'ye kanıtla bağlı başka shopper'ın dekontu");
+        (await PaymentAsync(foreign)).WpfCustomerId.Should().Be(w, "başka lisansın dekontu");
+    }
+
+    [Fact]
+    public async Task Devralmada_kanitli_baglantinin_dekontu_W_ye_gecer()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var s = await SeedProvisionalAsync(licenseId, "dekontlu-erken");
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var paymentId = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at);
+        var w = Guid.NewGuid();
+
+        await PostAsync(client, licenseId, BroadcasterItem(2, w, "dekontlu-erken", "Yayıncının Kaydı", s.ShopperPhone));
+
+        (await LinkTargetAsync(s.LinkId)).Should().Be(w);
+        var payment = await PaymentAsync(paymentId);
+        payment.WpfCustomerId.Should().Be(w);
+        payment.UpdatedAt.Should().Be(at);
+    }
+
+    [Fact]
+    public async Task Kendi_Id_farkli_telefonda_dekont_musterisiz_kalir()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var s = await SeedProvisionalAsync(licenseId, "dekontlu-tel");
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var paymentId = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at);
+
+        await PostAsync(client, licenseId, BroadcasterItem(2, s.ProjectionId, "dekontlu-tel", null, NewPhone()));
+
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull();
+        var payment = await PaymentAsync(paymentId);
+        payment.WpfCustomerId.Should().BeNull("bağ S'den düştü");
+        payment.UpdatedAt.Should().Be(at);
+    }
+
+    /// <summary>Aynı shopper'ın ayrılmış bağlantısı geçici satırda, sonra başka adla açtığı etkin bağlantısı yayıncının başka
+    /// bir kaydında (telefonu shopper'ınki: kanıtlı). Devralmada ayrılmış bağ da kanıt ister ve düşer; o kayda bağlı dekont
+    /// boşalır, öbür kayda bağlı dekont kalır.</summary>
+    [Fact]
+    public async Task Devralmada_ayrilmis_baglantinin_dekontu_bosalir_etkin_baglantinin_baska_kayittaki_dekontu_kalir()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var s = await SeedProvisionalAsync(licenseId, "ilk-ad", left: true);
+        var other = Guid.NewGuid();
+        var activeLinkId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = other, LicenseId = licenseId, Platform = "tiktok", Username = "ikinci-ad", Phone = s.ShopperPhone,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+            {
+                Id = activeLinkId, ShopperId = s.ShopperId, LicenseId = licenseId, Platform = "tiktok", Username = "ikinci-ad",
+                WpfCustomerId = other, JoinedAt = DateTimeOffset.UtcNow.AddMinutes(1),
+            });
+            await db.SaveChangesAsync();
+        }
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var viaLeft = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at);
+        var viaActive = await SeedPaymentAsync(licenseId, s.ShopperId, other, at);
+        var w = Guid.NewGuid();
+
+        await PostAsync(client, licenseId, BroadcasterItem(2, w, "ilk-ad", "Yayıncının Kaydı", NewPhone()));
+
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull("ayrılmış bağlantı da kanıt ister");
+        (await LinkTargetAsync(activeLinkId)).Should().Be(other);
+        (await PaymentAsync(viaLeft)).WpfCustomerId.Should().BeNull();
+        (await PaymentAsync(viaActive)).WpfCustomerId.Should().Be(other, "başka kayda bağlı dekont");
+    }
+
+    // ── S2b (spec 2026-10-10 §2.3, S2b planı Karar 10): yeniden bağlamada dekontun yeniden yazımı ────────────────────────
+    // Geriye dönük eşleştirme bağı kaydettikten SONRA shopper'ın o lisanstaki dekontlarını türetme kuralıyla yeniden yazar:
+    // bağsız gönderilmiş ya da bağı düşüp boşalmış dekont müşterisini alır.
+
+    /// <summary>Telefonu doğrulanmış shopper ve bekleyen (müşterisiz) bağlantısı.</summary>
+    private async Task<(Guid ShopperId, Guid LinkId)> SeedPendingLinkAsync(Guid licenseId, string username, string phone)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var shopper = VerifiedShopper(phone);
+        var linkId = Guid.NewGuid();
+        db.Shoppers.Add(shopper);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = linkId, ShopperId = shopper.Id, LicenseId = licenseId, Platform = "tiktok",
+            Username = username, JoinedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        return (shopper.Id, linkId);
+    }
+
+    /// <summary>Senkron bekleyen bağlantıyı telefonla P'ye bağlar; shopper'ın bu lisanstaki iki dekontu (biri onaylı) P'yi
+    /// alır, Status ve UpdatedAt (payments/since imleci) değişmez. Başka lisanstaki dekontu, banka satırı ve başka shopper'ın
+    /// dekontu değişmez.</summary>
+    [Fact]
+    public async Task Geriye_donuk_eslestirme_shopperin_o_lisanstaki_dekontlarini_yeniden_turetir()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var (_, _, otherLicenseId) = await SetupAsync();
+        var phone = NewPhone();
+        var username = $"u-{Guid.NewGuid():N}";
+        var (shopperId, linkId) = await SeedPendingLinkAsync(licenseId, username, phone);
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var pending = await SeedPaymentAsync(licenseId, shopperId, null, at);
+        var approved = await SeedPaymentAsync(licenseId, shopperId, null, at, PaymentStatus.Approved);
+        var foreign = await SeedPaymentAsync(otherLicenseId, shopperId, null, at);
+        var bank = await SeedPaymentAsync(licenseId, shopperId, null, at, PaymentStatus.Approved, PaymentSource.Bank);
+        var otherShoppers = await SeedPaymentAsync(licenseId, Guid.NewGuid(), null, at);
+        var p = Guid.NewGuid();
+
+        var body = await PostAsync(client, licenseId, BroadcasterItem(2, p, username, "Yayıncının Kaydı", phone));
+
+        body.RetroactiveMatches.Should().Be(1);
+        (await LinkTargetAsync(linkId)).Should().Be(p);
+        foreach (var (id, status) in new[] { (pending, PaymentStatus.Pending), (approved, PaymentStatus.Approved) })
+        {
+            var row = await PaymentAsync(id);
+            row.WpfCustomerId.Should().Be(p, "bağ kaydedildikten sonra dekont türetme kuralıyla yazılır");
+            row.Status.Should().Be(status, "yazım Status'a bakmaz, onu yazmaz");
+            row.UpdatedAt.Should().Be(at, "payments/since imleci UpdatedAt'tir: ilerlese dekont bilgisayarlara yeniden inerdi");
+        }
+        (await PaymentAsync(foreign)).WpfCustomerId.Should().BeNull("başka lisansın dekontu");
+        (await PaymentAsync(bank)).WpfCustomerId.Should().BeNull("banka satırı dekont değildir");
+        (await PaymentAsync(otherShoppers)).WpfCustomerId.Should().BeNull("başka shopper'ın dekontu");
+    }
+
+    /// <summary>Yeniden yazım (InMemory yolu) partiden ve bağlamadan SONRAKİ kayıtta düşer: yanıt yine 200, bağ kayıtlı,
+    /// dekont boş kalır. Yalıtımsız çağrı 500 dönerdi; istemci kaydedilmiş partiyi boşuna yeniden gönderirdi.</summary>
+    [Fact]
+    public async Task Yeniden_yazim_duserse_senkron_yaniti_degismez()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var phone = NewPhone();
+        var username = $"u-{Guid.NewGuid():N}";
+        var (shopperId, linkId) = await SeedPendingLinkAsync(licenseId, username, phone);
+        var paymentId = await SeedPaymentAsync(licenseId, shopperId, null, DateTimeOffset.UtcNow.AddDays(-3));
+        var failed = false;
+        _factory.Hook.BeforeSave = async () =>
+        {
+            if (await LinkTargetAsync(linkId) is null) return;   // parti ve bağlama kayıtları geçer
+            failed = true;
+            throw new InvalidOperationException("yeniden yazımın kaydı düştü");
+        };
+
+        SyncResponseV2 body;
+        try
+        {
+            body = await PostAsync(client, licenseId, BroadcasterItem(2, Guid.NewGuid(), username, "Yayıncının Kaydı", phone));
+        }
+        finally
+        {
+            _factory.Hook.Reset();
+        }
+
+        failed.Should().BeTrue("kanca yeniden yazımın kaydında tetiklenmeli");
+        body.RetroactiveMatches.Should().Be(1);
+        (await LinkTargetAsync(linkId)).Should().NotBeNull("bağ kayıtlı");
+        (await PaymentAsync(paymentId)).WpfCustomerId.Should().BeNull("yeniden yazım düştü");
     }
 }
