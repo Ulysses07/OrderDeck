@@ -12,8 +12,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.ShopperLinking;
 
 /// <summary>
 /// Dekontun müşterisini yazan iki deyimin koşulu (S2b planı Karar 11) RCSI açık veritabanında. Prod veritabanı ilk kurulumda
-/// <c>EnsureCreated()</c> ile oluşturuldu ve EF Core onu oluştururken <c>READ_COMMITTED_SNAPSHOT</c>'ı açar; fikstürün
-/// veritabanında RCSI kapalıdır, burada göçten önce açılır (<see cref="ReadCommittedSnapshot"/>). RCSI açıkken ipucusuz koşul
+/// <c>EnsureCreated()</c> ile oluşturuldu ve EF Core onu oluştururken <c>READ_COMMITTED_SNAPSHOT</c>'ı açar; fikstür de
+/// veritabanını RCSI açık açar, test önkoşulu göçten önce ayrıca kurar (<see cref="ReadCommittedSnapshot"/>). RCSI açıkken ipucusuz koşul
 /// ifade başındaki anlık görüntüyü okur: bağı kesen işlem commit olmamışken koşan yazım eski bağlantıyı görürdü. Kesen işlem
 /// ayrı bağlantıda açık tutulur, yazım ayrı görevde başlar. İşlem, yazımın onun kilidinde beklediği görülene dek commit edilmez
 /// (<see cref="WaitsOnCutAsync"/>); yazım beklemeden biterse test düşer. Sabit süre beklenmez: yük altında geç başlayan yazım da

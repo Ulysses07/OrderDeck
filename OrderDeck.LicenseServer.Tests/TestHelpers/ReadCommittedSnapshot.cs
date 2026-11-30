@@ -3,11 +3,11 @@ using Microsoft.Data.SqlClient;
 namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 
 /// <summary>
-/// Test veritabanında RCSI (<c>READ_COMMITTED_SNAPSHOT</c>). Fikstür veritabanını düz <c>CREATE DATABASE</c> ile açar
-/// (<see cref="SqlServerContainerFixture.CreateDatabaseAsync"/>): RCSI kapalıdır, okumalar kilitli READ COMMITTED'dır. Prod
-/// veritabanı ise ilk kurulumda <c>EnsureCreated()</c> ile oluşturuldu (<c>deploy/bootstrap-migration-history.sql</c>); EF
-/// Core SQL Server'da veritabanını oluştururken RCSI'yı açar (Azure SQL dışında). Satır sürümlü okumada değişen bir
-/// davranışı sınayan test, fikstürün veritabanında bunu açar.
+/// Test veritabanında RCSI (<c>READ_COMMITTED_SNAPSHOT</c>). Prod veritabanı ilk kurulumda <c>EnsureCreated()</c> ile
+/// oluşturuldu (<c>deploy/bootstrap-migration-history.sql</c>); EF Core SQL Server'da veritabanını oluştururken RCSI'yı açar
+/// (Azure SQL dışında). Fikstür de her veritabanını RCSI açık açar (<see cref="SqlServerContainerFixture.CreateDatabaseAsync"/>).
+/// Satır sürümlü okumaya dayanan bir test önkoşulu <see cref="EnableAsync"/> ile ayrıca kurabilir (açıksa değer değişmez) ve
+/// <see cref="IsOnAsync"/> ile sınar.
 /// </summary>
 public static class ReadCommittedSnapshot
 {
