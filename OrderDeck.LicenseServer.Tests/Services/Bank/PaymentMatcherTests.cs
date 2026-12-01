@@ -927,8 +927,9 @@ public sealed class PaymentMatcherTests
     public async Task IBAN_kumesi_kisinin_BankConfirm_bagini_bilir()
     {
         // Koşul 3 (tasarım §5.1; S3a planı Karar 7): önerinin kişisinin bu IBAN'daki sayılan bağlarından biri BankConfirm mı. Kişi
-        // düzeyidir: BankConfirm bağı kişinin öbür satırında (TT) olsa da öneri satırı (IG) onu bilir. Sayılmayan bağ (geçici kopyada;
-        // sınıf özeti, "IBAN kümesi") kaynağıyla da sayılmaz. Öneri yoksa yanlış; küme kişi sayısını taşır.
+        // düzeyidir: BankConfirm bağı kişinin öbür satırında (TT) olsa da öneri satırı (IG) onu bilir; kümenin başka kişisinin
+        // BankConfirm bağı ise önerinin kişisine yazılmaz (iki kişilik kümede kullanıcı adının kişisi önerilir). Sayılmayan bağ (geçici
+        // kopyada; sınıf özeti, "IBAN kümesi") kaynağıyla da sayılmaz. Öneri yoksa yanlış; küme kişi sayısını taşır.
         using var db = NewDb(); var lic = Guid.NewGuid();
         var group = $"G-{Guid.NewGuid():N}";
         var ig = Customer(db, lic, "ornek_musteri34", groupId: group, platform: "instagram");
@@ -951,6 +952,7 @@ public sealed class PaymentMatcherTests
         var ibanOnly = await ComputeForAsync("EFT GELEN aciklamasiz", confirmed);
         var onlyHuman = await ComputeForAsync("HAVALE ornek_musteri34", human);
         var uncounted = await ComputeForAsync("HAVALE ornek_musteri34", viaCopy);
+        var otherPersonConfirmed = await ComputeForAsync("HAVALE ornek_musteri34", shared);
         var noProposal = await ComputeForAsync("EFT GELEN aciklamasiz", shared);
 
         var person = PaymentPersonKey.ForCanonical(ig.Id, group);
@@ -962,6 +964,10 @@ public sealed class PaymentMatcherTests
             ((Guid?)ig.Id, 1, false), "yalnız HumanApproval");
         (uncounted.ProposedWpfCustomerId, uncounted.IbanPersonCount, uncounted.ProposedPersonHasBankConfirm).Should().Be(
             ((Guid?)ig.Id, 1, false), "geçici kopyadaki BankConfirm bağı sayılmaz");
+        (otherPersonConfirmed.ProposedWpfCustomerId, otherPersonConfirmed.ProposedPersonKey, otherPersonConfirmed.IbanPersonCount,
+                otherPersonConfirmed.ProposedPersonHasBankConfirm)
+            .Should().Be(((Guid?)ig.Id, person, 2, false),
+                "kullanıcı adının kişisi iki kişilik kümede, öneri o; BankConfirm bağı kümenin öbür kişisinin, önerinin kişisine yazılmaz");
         (noProposal.ProposedWpfCustomerId, noProposal.ProposedPersonKey, noProposal.IbanPersonCount, noProposal.ProposedPersonHasBankConfirm)
             .Should().Be(((Guid?)null, (string?)null, 2, false), "öneri yok: iki kişilik küme, birinin BankConfirm bağı kimseye yazılmaz");
     }
