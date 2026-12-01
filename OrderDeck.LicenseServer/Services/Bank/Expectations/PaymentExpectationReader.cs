@@ -17,8 +17,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 /// <c>Unconfirmed</c>.</param>
 /// <param name="Requested">"Son istenen" (§4.2): <c>NetAmount ?? TotalBeforeBalance</c>.</param>
 /// <param name="Effective">Etkin tutar, ekranın güncel toplamı (§2.1, §4.6.1-2; <see cref="PaymentExpectationMath.Evaluate"/>).</param>
-/// <param name="Remaining">Kalan (§2.1): etkin tutar eksi kişi×kapsamın (Birleştir/Ayır kapsamında yalnız kaydın) geri
-/// alınmamış tahsisleri; ödemesiz kapanış en çok 0'a indirir.</param>
+/// <param name="Remaining">Kalan (§2.1): etkin tutar eksi kişi×kapsamın (vazgeçilmiş kayıtlarınkiler dahil; Birleştir/Ayır
+/// kapsamında yalnız kaydın) geri alınmamış tahsisleri; ödemesiz kapanış en çok 0'a indirir.</param>
 /// <param name="RequestedAt">İstek anı (<c>StartedAt</c>): "en yeni", "en eski" ve süre buna göredir.</param>
 /// <param name="FinishedAt">Etkin kapanış anı: süresi dolmuş kirada kiranın dolduğu an.</param>
 /// <param name="Unreliable">Güvenilmez (§2.1'in kolları): otomatik onay, fazla hesabı ve "Eksik" dışı, soru sorulur.</param>
@@ -105,8 +105,11 @@ public sealed record PersonExpectations(
 /// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).
 /// Kayıtlar <c>PersonKey</c> ile değil üye kesişimiyle bulunur: üyelerin "N" hex'i kopyalarıyla
 /// (<see cref="PaymentPersonResolver.WithCopiesAsync"/>; birleştirme kayıtları yeniden anahtarlamaz), kapsam süzgeçsiz; SQL
-/// harf duyarsız getirir, eşitlik bellekte ordinal. Vazgeçilmiş (<c>Abandoned</c>) kayıt girmez. Hâl etkin hâldir: süresi
-/// dolmuş <c>Sending</c> <c>Unconfirmed</c>'dır, canlı kira listelenmez (<see cref="PersonExpectations.LiveLease"/>).
+/// harf duyarsız getirir, eşitlik bellekte ordinal. Vazgeçilmiş (<c>Abandoned</c>) kayıt beklenti değildir: listelenmez,
+/// "en yeni"ye ve kolların kayıt sınamalarına girmez. Geri alınmamış tahsisi varsa yine okunur, tahsisi kişi×kapsamın
+/// tahsisidir (§2.2): <c>finish</c> süresi dolmuş kirayı ve <c>Unconfirmed</c>'ı tahsisine bakmadan <c>abandoned</c> yazar,
+/// "Evet"in seçtiği hatırlatmanın tahsisi düşseydi ödenmiş borç yeniden açılırdı. Hâl etkin hâldir: süresi dolmuş
+/// <c>Sending</c> <c>Unconfirmed</c>'dır, canlı kira listelenmez (<see cref="PersonExpectations.LiveLease"/>).
 /// Kapsamlar <c>session:</c> kapsamında yayının Guid'iyle gruplanır (aynı yayının harfle ayrılan iki yazımı tek kapsamdır),
 /// öbürleri yazıldığı gibi; "en yeni" istek anına, eşitlikte Id'ye göredir (<c>FinishedAt</c>'e göre değil: geç
 /// <c>finish</c> dünkü isteği bugünkünün önüne geçirirdi). Siparişte üyelik <c>begin</c>'in kuralıdır
@@ -117,16 +120,17 @@ public sealed record PersonExpectations(
 /// <para><b>Liste (§4.2).</b> Kapsam başına en yeni <c>Delivered</c> (beklenti) ve ondan yeni (yoksa en yeni)
 /// <c>Unconfirmed</c>; ikisi ayrı satırdır, ikisi de güvenilmezdir (Karar 8h). Birleştir/Ayır kapsamında (en yeni
 /// <c>Delivered</c>'ın kümesinde olmayan ve hâlâ toplama giren siparişi bulunan daha eski <c>Delivered</c> kayıt) bütün kayıtlar
-/// ayrı satırdır, kalan kayıt düzeyindedir; yoksa kalan kişi×kapsamın bütün tahsislerinden düşülür (hatırlatma ödenmiş
-/// borcu yeniden açmaz). Kalanı 0 ya da altında olan kayıt listelenmez; süresi geçmemişse bağsız siparişi varsa
-/// "ödenmiş görünüyor", kalanı eksiyse "fazla ödenmiş görünüyor" işaretiyle listelenir. Geri alınmamış tahsisi olmayan ve
-/// toplama giren siparişlerinin hepsi bağlı istek açık sayılmaz, "ödenmiş görünüyor" işaretlidir; siparişi olmayan ya da
-/// sunucuda bulunmayan kayıt bağla kapanmaz (Karar 8b: "hepsi bağlı" boş kümede doğru çıkardı). Bütün siparişleri iptal
-/// edilen kayıt (en az bir sipariş varken ve hepsi sunucuda bulunurken) kapanır: siparişleri ve ücreti 0 sayılır, tutarı
-/// hesaplanamayan kayıtta da (boş <c>PriceAtRequest</c>, siparişli kirasız kayıt; etkin tutar 0); ödenmişse kalanı eksidir.
-/// Geri alınmış onayın adımının kurduğu ve hâlâ duran bağ bağlı sayılmaz, "Elle gir"in sonradan kurduğu bağ sayılır. En çok
-/// <see cref="MaxScopes"/> kapsam listelenir: en yeni isteğinin anına göre (Karar 8j). Sınır yalnız listenindir: kişinin
-/// bayrakları (§5-5, §5-6(c)) süresi geçmemiş her kapsamdan sayılır, sık yayında süre 20'den çok kapsamı kapsar.</para>
+/// ayrı satırdır, kalan kayıt düzeyindedir; yoksa kalan kişi×kapsamın bütün tahsislerinden (vazgeçilmiş kayıtlarınkiler
+/// dahil) düşülür (hatırlatma ödenmiş borcu yeniden açmaz, vazgeçilse de). Kalanı 0 ya da altında olan kayıt listelenmez;
+/// süresi geçmemişse bağsız siparişi varsa "ödenmiş görünüyor", kalanı eksiyse "fazla ödenmiş görünüyor" işaretiyle
+/// listelenir. Geri alınmamış tahsisi olmayan ve toplama giren siparişlerinin hepsi bağlı istek açık sayılmaz, "ödenmiş
+/// görünüyor" işaretlidir; siparişi olmayan ya da sunucuda bulunmayan kayıt bağla kapanmaz (Karar 8b: "hepsi bağlı" boş
+/// kümede doğru çıkardı). Bütün siparişleri iptal edilen kayıt (en az bir sipariş varken ve hepsi sunucuda bulunurken)
+/// kapanır: siparişleri ve ücreti 0 sayılır, tutarı hesaplanamayan kayıtta da (boş <c>PriceAtRequest</c>, siparişli kirasız
+/// kayıt; etkin tutar 0); ödenmişse kalanı eksidir. Geri alınmış onayın adımının kurduğu ve hâlâ duran bağ bağlı sayılmaz,
+/// "Elle gir"in sonradan kurduğu bağ sayılır. En çok <see cref="MaxScopes"/> kapsam listelenir: en yeni isteğinin anına göre
+/// (Karar 8j). Sınır yalnız listenindir: kişinin bayrakları (§5-5, §5-6(c)) süresi geçmemiş her kapsamdan sayılır, sık
+/// yayında süre 20'den çok kapsamı kapsar.</para>
 ///
 /// <para><b>Güvenilmezlik (§2.1, Karar 8).</b> Kolların hepsi her satırda hesaplanır; kişide yalnız açık ve süresi geçmemiş
 /// kayıtta sayılır (<see cref="PersonExpectations.AnyOpenUnreliable"/>): (1) kapsam <c>cumulative</c> ya da <c>legacy</c>;
@@ -134,11 +138,12 @@ public sealed record PersonExpectations(
 /// siparişsiz ya da siparişi bulunmayan kayıt; (4) beklentiden yeni <c>Unconfirmed</c> ve o beklenti; (5) Birleştir/Ayır
 /// kapsamı ya da iki kişiye kesişen kayıt (bir üyesi bugün kişinin dışında: başka kişide, sunucuda bilinmeyen ya da GUID'siz);
 /// (6) tahsissiz bağlı sipariş: bağı bu kaydı seçmiş canlı bir adımın kurmadığı (adım satırının <c>RecordId</c>'si boş ya da
-/// başka kayıt; kart seçimi tahsisten sonra da) ya da adımsız bağ damgasız veya bağlandığı anda onu içeren bir kayda yazılmış
-/// geri alınmamış tahsisi yok; (7) kümesi değişmiş: <c>ProductTotal</c> dolu ve H1 tutmuyor (iptal, fiyat düzeltmesi ya da
-/// takası, kişiden çıkış; <c>PriceAtRequest</c>'i boş kayıtta takas görülemez, temkinli yönde değişmiş sayılır);
-/// (8) ödemeden sonra değişmiş: kapsamın tahsisli bir kaydının siparişi tahsisten sonra iptal edilmiş (damgasız iptal sonra
-/// sayılır, Karar 8f). Süre istek anından türer, sınır dahil; 0 ya da eksi TTL'de hepsi geçmiştir (Karar 8a).</para>
+/// başka kayıt; kart seçimi tahsisten sonra da) ya da adımsız bağ damgasız veya bağlandığı anda onu içeren bir kayda
+/// (vazgeçilmiş olsa da) yazılmış geri alınmamış tahsisi yok; (7) kümesi değişmiş: <c>ProductTotal</c> dolu ve H1 tutmuyor
+/// (iptal, fiyat düzeltmesi ya da takası, kişiden çıkış; <c>PriceAtRequest</c>'i boş kayıtta takas görülemez, temkinli yönde
+/// değişmiş sayılır); (8) ödemeden sonra değişmiş: kapsamın tahsisli bir kaydının (vazgeçilmiş olsa da) siparişi tahsisten
+/// sonra iptal edilmiş (damgasız iptal sonra sayılır, Karar 8f). Süre istek anından türer, sınır dahil; 0 ya da eksi TTL'de
+/// hepsi geçmiştir (Karar 8a).</para>
 ///
 /// <para><b>§5-6(c) penceresi.</b> Kişiye onaylanmış tahsissiz ödeme (<see cref="BankPaymentTraces.UnallocatedApprovedAsync"/>)
 /// satırın işareti için o isteğin yayınının başlangıcından, kişinin izi için açık ve süresi geçmemiş beklentilerin yayın
@@ -195,12 +200,22 @@ public sealed class PaymentExpectationReader(
         if (scopes.Count == 0) return Result(person, [], liveLease, false, false, false);
         var inList = scopes.Take(MaxScopes).SelectMany(s => s.Select(x => x.Record.Id)).ToHashSet();
 
+        // Tahsisli vazgeçilmiş kayıtlar (RecordsOfAsync vazgeçilmişlerden yalnız onları getirir) beklenti değildir, kapsamlara
+        // girmez; okunan kapsamlarınkiler siparişleri ve tahsisleriyle okunur, tahsisleri kişi×kapsamın tahsisleridir.
+        var abandoned = records
+            .Where(r => r.State == PaymentRequestState.Abandoned)
+            .ToLookup(r => ScopeOf(r.ScopeKey), StringComparer.Ordinal);
+        IEnumerable<PaymentRequestRecord> AbandonedWith(PaymentRequestRecord record) => abandoned[ScopeOf(record.ScopeKey)];
+
         // Liste kuralını geçen değerlendirmeler, okunan bütün kapsamlardan; satırlar yalnız listedeki kapsamlardan.
-        var read = await ReadDetailsAsync(licenseId, person, scopes.SelectMany(s => s.Select(x => x.Record)).ToList(), ct);
+        var read = await ReadDetailsAsync(
+            licenseId, person,
+            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), ct);
         var listable = scopes
             .SelectMany(scope => EvaluateScope(
-                scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(), read, now,
-                ttlDays))
+                scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
+                AbandonedWith(scope[0].Record).Select(r => read.Snapshot(r, r.State, r.FinishedAt)).ToList(),
+                read, now, ttlDays))
             .Where(e => e.Listed)
             .OrderBy(e => e.Record.StartedAt)
             .ThenBy(e => e.Record.Id)
@@ -256,7 +271,8 @@ public sealed class PaymentExpectationReader(
         return new PersonRef(PaymentPersonKey.ForCanonical(canonicalCustomerId, groupId), members);
     }
 
-    /// <summary>Kişinin vazgeçilmemiş kayıtları: üye kesişimiyle, kapsam süzgeçsiz (sınıf özeti, "Okuma").</summary>
+    /// <summary>Kişinin kayıtları: üye kesişimiyle, kapsam süzgeçsiz (sınıf özeti, "Okuma"). Vazgeçilmiş kayıt yalnız geri
+    /// alınmamış tahsisi varsa gelir: beklenti değildir, tahsisi kişi×kapsamın tahsisidir.</summary>
     private async Task<List<PaymentRequestRecord>> RecordsOfAsync(Guid licenseId, PersonRef person, CancellationToken ct)
     {
         var lookup = await people.WithCopiesAsync(
@@ -272,11 +288,16 @@ public sealed class PaymentExpectationReader(
             .ToList();
         if (recordIds.Count == 0) return [];
         return await db.PaymentRequestRecords.AsNoTracking()
-            .Where(r => r.LicenseId == licenseId && recordIds.Contains(r.Id) && r.State != PaymentRequestState.Abandoned)
+            .Where(r => r.LicenseId == licenseId && recordIds.Contains(r.Id)
+                        && (r.State != PaymentRequestState.Abandoned
+                            || db.PaymentExpectationAllocations.Any(a => a.LicenseId == licenseId
+                                                                         && a.ExpectationId == r.Id
+                                                                         && a.ReversedAt == null)))
             .ToListAsync(ct);
     }
 
-    /// <summary>Seçilen kapsamların kayıtlarının siparişleri, üyeleri, adım siparişleri, tahsisleri ve yayınları.</summary>
+    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri,
+    /// tahsisleri ve yayınları.</summary>
     private async Task<Details> ReadDetailsAsync(
         Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, CancellationToken ct)
     {
@@ -344,8 +365,11 @@ public sealed class PaymentExpectationReader(
     /// çağıran <see cref="Evaluation.Listed"/> ile bakar.
     /// </summary>
     /// <param name="records">Kapsamın listelenebilir kayıtları, istek anı (eşitlikte Id) sırasıyla.</param>
+    /// <param name="abandoned">Kapsamın geri alınmamış tahsisi olan vazgeçilmiş kayıtları: listelenmez, "en yeni"ye ve
+    /// kolların kayıt sınamalarına girmez; tahsisleri kapsamın kalanından düşülür ve 8. kolda sayılır (6. kol onları siparişi
+    /// içeren kayıt olarak <see cref="Details.RecordsContaining"/>'ten görür).</param>
     private static IEnumerable<Evaluation> EvaluateScope(
-        List<ExpectationRecord> records, Details read, DateTimeOffset now, int ttlDays)
+        List<ExpectationRecord> records, List<ExpectationRecord> abandoned, Details read, DateTimeOffset now, int ttlDays)
     {
         var deliveredAt = records.FindLastIndex(r => r.State == PaymentRequestState.Delivered);
         var unconfirmedAt = records.FindLastIndex(r => r.State == PaymentRequestState.Unconfirmed);
@@ -356,8 +380,11 @@ public sealed class PaymentExpectationReader(
             r.State == PaymentRequestState.Delivered && HasContributingOrderOutside(r, delivered, read));
         var lateBackfill = delivered is { Kind: PaymentRequestKind.Lease }
                            && records.Any(r => r.Kind == PaymentRequestKind.Record && r.FinishedAt > delivered.StartedAt);
-        var changedAfterPayment = records.Any(r => CancelledAfterAllocation(r, read));
-        var scopeAllocations = records.SelectMany(r => read.Allocations[r.Id]).ToList();
+        // Kişi×kapsamın tahsisli kayıtları vazgeçilmişleri de kapsar (§2.2: toplam kayıt başına değil kişi×kapsam düzeyinde):
+        // "Evet"in Unconfirmed iken seçtiği hatırlatma sonra abandoned bitince tahsisi düşseydi ödenmiş borç yeniden açılırdı.
+        var allocatedRecords = records.Concat(abandoned).ToList();
+        var changedAfterPayment = allocatedRecords.Any(r => CancelledAfterAllocation(r, read));
+        var scopeAllocations = allocatedRecords.SelectMany(r => read.Allocations[r.Id]).ToList();
         var newest = records[^1].StartedAt;
 
         IEnumerable<ExpectationRecord> candidates = mergedOrSplit
@@ -447,8 +474,8 @@ public sealed class PaymentExpectationReader(
     /// <summary>
     /// Tahsissiz bağlı sipariş (§2.1): kümesinde, bağı bu kaydı seçmiş canlı bir adımın kurmadığı bağlı sipariş. Adımın kurduğu
     /// bağda adım satırının <c>RecordId</c>'si belirler (boş: kart seçimi, tahsisten sonra kurulsa da sayılır); geri alınmış
-    /// onayın adımının kurduğu bağ bağlı sayılmaz. Adımsız bağ damgasızsa ya da bağlandığı anda onu içeren bir kayda yazılmış
-    /// geri alınmamış tahsis yoksa tahsissizdir; tahsisten sonra "Elle gir"in kurduğu bağ gerçek "Eksik"tir.
+    /// onayın adımının kurduğu bağ bağlı sayılmaz. Adımsız bağ damgasızsa ya da bağlandığı anda onu içeren bir kayda (vazgeçilmiş
+    /// olsa da) yazılmış geri alınmamış tahsis yoksa tahsissizdir; tahsisten sonra "Elle gir"in kurduğu bağ gerçek "Eksik"tir.
     /// </summary>
     private static bool HasUnallocatedBinding(ExpectationRecord record, Details read)
     {
@@ -528,7 +555,8 @@ public sealed class PaymentExpectationReader(
         public bool Listed => Remaining is null || Remaining > 0m || (!Expired && (HasUnboundOrder || Remaining < 0m));
     }
 
-    /// <summary>Okumanın anlık görüntüsü: seçilen kapsamların kayıtlarının siparişleri, adımları, tahsisleri ve yayınları.</summary>
+    /// <summary>Okumanın anlık görüntüsü: seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri,
+    /// adımları, tahsisleri ve yayınları.</summary>
     private sealed class Details
     {
         private readonly IReadOnlyDictionary<Guid, IReadOnlyList<ExpectationRecordOrder>> _lines;
@@ -575,7 +603,7 @@ public sealed class PaymentExpectationReader(
         public DateTimeOffset StreamStart(Guid session) =>
             _streams.TryGetValue(session, out var startedAt) ? startedAt : DateTimeOffset.MinValue;
 
-        /// <summary>Siparişi içeren kayıtlar (okunan kapsamlarda).</summary>
+        /// <summary>Siparişi içeren kayıtlar (okunan kapsamlarda, tahsisli vazgeçilmişler dahil).</summary>
         public IEnumerable<Guid> RecordsContaining(Guid orderId) => _recordsByOrder[orderId];
 
         /// <summary>Siparişin bugünkü bağını kuran adım satırları: adımın bağı siparişinkiyle aynı dosya ve damga (§4.6.5'in

@@ -107,8 +107,8 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
     /// sonucu beklenene, InMemory'ninki SQL'inkine eşit. Kapsam <c>SessionOf</c> Guid'iyle gruplanır: aynı yayının harfle
     /// ayrılan iki yazımı (A büyük harf, B küçük harf hex) tek kapsamdır, A'nın tahsisi B'nin kalanından düşer ve A listelenmez.
     /// Senaryo kopyadan bulunan kaydı ve kopyanın Id'siyle saklanmış siparişi, adım ve tahsis okumalarını, başka kişinin ve
-    /// başka lisansın kaydını, vazgeçilmiş ve canlı kirayı, <c>cumulative</c> ve <c>legacy</c> kapsamları ve §5-6(c) izini
-    /// birlikte taşır.
+    /// başka lisansın kaydını, tahsisli vazgeçilmiş kaydı ve canlı kirayı, <c>cumulative</c> ve <c>legacy</c> kapsamları ve
+    /// §5-6(c) izini birlikte taşır.
     /// </summary>
     [Fact]
     public async Task Okuyucu_sorgulari_SQLe_cevrilir_harfle_ayrilan_session_kapsami_ayni_yayindir()
@@ -159,11 +159,13 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
     ///   tahsisli (t1,5).</item>
     ///   <item>B: S1 küçük harfle, t2, {o1, o2, o3, o4} 480 (o4 kopyanın Id'siyle saklanmış); o1'i B'yi seçmiş adım bağladı.
     ///   Kalan 100, güvenilir; ödemeden sonra yinelenmiş istek; P2 (TT'ye s0 + 30 dk onaylanmış, tahsissiz) yüzünden işaretli.</item>
-    ///   <item>C: S2, t5, süresi dolmuş <c>Sending</c>, net tutarı boş: <c>Unconfirmed</c>, istenen TBB 280.</item>
+    ///   <item>C: S2, t5, süresi dolmuş <c>Sending</c>, net tutarı boş: <c>Unconfirmed</c>, istenen TBB 280; G'nin tahsisi
+    ///   düşülür, kalan 180.</item>
     ///   <item>D: <c>cumulative</c>, t4, {o1, o5} 280: güvenilmez.</item>
     ///   <item>E: <c>legacy</c> kirasız, siparişsiz, Net 150, iki gün önce istendi.</item>
-    ///   <item>F: S3'te canlı kira (listelenmez, <c>LiveLease</c>); G: S2'de vazgeçilmiş, okunmaz; okunsa da etkin hâl
-    ///   süzgeci düşürür (SQL süzgeci yalnız okumayı daraltır, senaryo onu ayırt etmez).</item>
+    ///   <item>F: S3'te canlı kira (listelenmez, <c>LiveLease</c>); G: S2'de vazgeçilmiş, kirası dolmuşken P3 ile 100 tahsis
+    ///   almış (t6,5; P3 TT'ye onaylı, tahsisli olduğu için §5-6(c) izi değil): listelenmez, tahsisi kapsamın toplamındadır
+    ///   (vazgeçilmiş kayıt yalnız geri alınmamış tahsisi varsa okunur; SQL'deki EXISTS süzgeci).</item>
     ///   <item>H: S1'de başka kişinin (t3); I: başka lisansta IG'nin Id'siyle (t3). İkisi de okunmaz: okunsalardı S1'in
     ///   beklentisi değişirdi.</item>
     /// </list>
@@ -193,6 +195,7 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
         private readonly Guid _i = Guid.NewGuid();
         private readonly Guid _p1 = Guid.NewGuid();
         private readonly Guid _p2 = Guid.NewGuid();
+        private readonly Guid _p3 = Guid.NewGuid();
         private readonly Guid _step = Guid.NewGuid();
         private readonly Guid _shipment = Guid.NewGuid();
         private readonly string _group = $"G-{Guid.NewGuid():N}";
@@ -214,7 +217,7 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
                     T(2), T(2).AddMinutes(1), unreliable: false, paidLooking: true),
                 Row(_d, PaymentRequestRules.CumulativeScope, PaymentRequestState.Delivered, 280m, 280m, 280m,
                     T(4), T(4).AddMinutes(1), unreliable: true, paidLooking: false),
-                Row(_c, Seed.SessionScope(_s2), PaymentRequestState.Unconfirmed, 280m, 280m, 280m,
+                Row(_c, Seed.SessionScope(_s2), PaymentRequestState.Unconfirmed, 280m, 280m, 180m,
                     T(5), T(5).AddMinutes(2), unreliable: true, paidLooking: false));
             (actual.LiveLease, actual.AnyOpenUnreliable, actual.RequestedAgainAfterPayment, actual.UnallocatedSinceStream)
                 .Should().Be((true, true, true, true));
@@ -264,6 +267,8 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
             Seed.ApprovedPayment(db, _license, _p1, _ig, 380m, T(1.5));
             Seed.Allocation(db, _license, _p1, _a, 380m, T(1.5));
             Seed.ApprovedPayment(db, _license, _p2, _tt, 999m, T(0.5));
+            Seed.ApprovedPayment(db, _license, _p3, _tt, 100m, T(6.5));
+            Seed.Allocation(db, _license, _p3, _g, 100m, T(6.5));
             db.PaymentShipmentSteps.Add(new PaymentShipmentStep
             {
                 Id = _step, PaymentId = _p1, LicenseId = _license, CustomerKey = _ig.ToString("N"),

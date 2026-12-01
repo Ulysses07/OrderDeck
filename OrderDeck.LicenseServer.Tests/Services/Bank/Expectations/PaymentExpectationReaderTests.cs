@@ -314,6 +314,44 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Vazgeçilmiş kaydın tahsisi kişi×kapsamın toplamında kalır (§2.1 kalan; §2.2 toplam kayıt başına değil kişi×kapsam
+    /// düzeyinde): A t1'de istendi (380); hatırlatma U t2'de istendi, kirası <c>finish</c> gelmeden doldu (<c>Unconfirmed</c>).
+    /// "Evet" U'yu seçti, U'ya 380 tahsis yazıldı (t3; S3b), WPF U'yu sonra <c>abandoned</c> bitirdi
+    /// (<see cref="PaymentRequestRecordService"/> son hâl olarak yalnız <c>Delivered</c> ve <c>Abandoned</c>'ı reddeder). U
+    /// listelenmez; tahsisi A'nın ödenmiş borcunu yeniden açmaz: A'nın kalanı 0 (bağsız siparişli, işaretli), <c>Unconfirmed</c>
+    /// kalmadığı için güvenilir. Tahsisten sonra "Elle gir"in kurduğu bağ tahsissiz değildir: tahsis siparişi içeren kayda,
+    /// vazgeçilmiş olsa da, bağdan önce yazılmıştır. Tahsisten sonra o1 iptal edilip B (t5) {o2, o3} 280 istenince kalan −100
+    /// ve kapsam güvenilmezdir (ödemeden sonra değişmiş: tahsisli kayıt vazgeçilmiş olsa da).
+    /// </summary>
+    [Fact]
+    public async Task Vazgecilen_kaydin_tahsisi_kapsamda_kalir_odenmis_borcu_yeniden_acmaz()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        var u = k.AddLease(orders, T(2), state: PaymentRequestState.Sending, leaseUntil: T(2).AddMinutes(2));
+        k.Allocate(u, 380m, T(3));
+        k.Abandon(u, T(3.5));
+
+        (await k.ReadAsync(Now)).Rows.Should().ContainSingle().Which.Should().BeEquivalentTo(
+            new { RecordId = a, Remaining = 0m, Unreliable = false, PaidLooking = true },
+            "vazgeçilen hatırlatmanın tahsisi kapsamın toplamındadır, ödenmiş borç yeniden açılmaz");
+
+        k.Bind(orders[0], T(4));
+
+        Row(await k.ReadAsync(Now), a).Unreliable.Should().BeFalse(
+            "tahsisten sonra Elle gir'in bağı tahsissiz değildir, tahsis vazgeçilmiş kayıtta olsa da");
+
+        k.Unbind(orders[0]);
+        k.Cancel(orders[0], T(4));
+        var b = k.AddLease([orders[1], orders[2]], T(5));
+
+        (await k.ReadAsync(Now)).Rows.Should().ContainSingle().Which.Should().BeEquivalentTo(
+            new { RecordId = b, Requested = 280m, Remaining = -100m, Unreliable = true, OverpaidLooking = true },
+            "ödemeden sonra iptal: tahsisli kayıt vazgeçilmiş olsa da kapsam güvenilmez");
+    }
+
+    /// <summary>
     /// Siparişsiz kayıt bağla kapanmaz (Karar 8b): "hepsi bağlı" boş kümede doğru çıkardı. <c>legacy</c> siparişsiz Net 200
     /// listelenir, güvenilmez, kalanı 200. Bütün siparişleri iptal edilen istek (en az bir sipariş varken) kapanır: etkin
     /// tutar 0, listelenmez; ödenmişse kalan −380 ile işaretli listelenir (ücret de yoktur).
@@ -769,6 +807,16 @@ public sealed class PaymentExpectationReaderTests
         public void SetReceivedAt(Guid record, DateTimeOffset at)
         {
             _db.PaymentRequestRecords.Single(r => r.Id == record).FinishedAt = at;
+            _db.SaveChanges();
+        }
+
+        /// <summary>Geç <c>finish abandoned</c>: süresi dolmuş kira ve <c>Unconfirmed</c> her sonucu alır, tahsisine bakılmaz
+        /// (<see cref="PaymentRequestRecordService"/>).</summary>
+        public void Abandon(Guid record, DateTimeOffset at)
+        {
+            var r = _db.PaymentRequestRecords.Single(x => x.Id == record);
+            r.State = PaymentRequestState.Abandoned;
+            r.FinishedAt = at;
             _db.SaveChanges();
         }
 
