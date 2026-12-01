@@ -7,17 +7,18 @@ namespace OrderDeck.LicenseServer.Domain.Bank;
 /// ve WPF aynı metni gösterir. Bayrak durumu hiçbir zaman neden değildir, metni yoktur.
 /// <para><b>Değişkenler.</b> <c>AmountMismatch</c>'te X istenen (tek uygun beklentinin kalanı, değerlendirme olayının
 /// <c>DetailsJson.requested</c>'ı), Y gelen (havalenin tutarı); tutarlar tr-TR, iki ondalık ("380,00 ₺"), iş parçacığının
-/// kültüründen bağımsız. X bilinmiyorsa metin X'siz, kodun tanımıdır. <c>ReceiptOtherCustomer</c>'da dekontun müşterisinin
-/// kullanıcı adı; metin ada ek getirmez (sabit <c>'nin</c> eki ünsüzle biten adda ses uyumunu bozardı), ad bilinmiyorsa "Başka
-/// bir müşterinin dekontuyla aynı tutar". Öbür kodlar değişken okumaz.</para>
+/// kültüründen bağımsız. X bilinmiyorsa (olayda <c>requested</c> yoksa) metin X'siz, enum özetindeki tanım; bu metin §5.2'de ve
+/// planda yok: değerlendirme X'i olaya yazar (Karar 7), X'siz metin liste düşmesin diye yalnız savunmadır.
+/// <c>ReceiptOtherCustomer</c>'da dekontun müşterisinin kullanıcı adı; metin ada ek getirmez (sabit <c>'nin</c> eki ünsüzle biten
+/// adda ses uyumunu bozardı), ad bilinmiyorsa "Başka bir müşterinin dekontuyla aynı tutar". Öbür kodlar değişken okumaz.</para>
 /// <para><c>TooOld</c>'un "3 gün"ü kuralın <c>BankAutoApproveRule.MaxAge</c>'idir; biri değişirse öbürü de değişir.</para>
 /// </summary>
 public static class BankAskReasonTexts
 {
     private static readonly CultureInfo Tr = CultureInfo.GetCultureInfo("tr-TR");
 
-    /// <summary>Kodun §5.2 metni. Tanımsız kod (kapalı kümenin dışı) <see cref="ArgumentOutOfRangeException"/> atar;
-    /// <see cref="BankAskReasons.Parse"/> böyle kod döndürmez.</summary>
+    /// <summary>Kodun §5.2 metni (X'siz <c>AmountMismatch</c> dışında: o §5.2'de yok, sınıf özeti). Tanımsız kod (kapalı kümenin
+    /// dışı) <see cref="ArgumentOutOfRangeException"/> atar; <see cref="BankAskReasons.Parse"/> böyle kod döndürmez.</summary>
     /// <param name="reason">Sorma nedeni.</param>
     /// <param name="requested">Yalnız <c>AmountMismatch</c>: istenen tutar (X).</param>
     /// <param name="amount">Yalnız <c>AmountMismatch</c>: havalenin tutarı (Y).</param>

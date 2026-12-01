@@ -7,7 +7,8 @@ namespace OrderDeck.LicenseServer.Tests.Domain;
 
 /// <summary>
 /// Sorma nedenlerinin metinleri (banka havalesi spec'i 2026-10-10 §5.2; S3a planı Karar 7, Görev 8). Beklenen metinler tasarımın
-/// tablosundan harfi harfine kopyalandı: metni sunucu üretir, panel ve WPF aynısını gösterir.
+/// tablosundan harfi harfine kopyalandı: metni sunucu üretir, panel ve WPF aynısını gösterir. Tek istisna X'siz
+/// <c>AmountMismatch</c> metni (<see cref="AmountMismatch_tutarlari_tr_TR_iki_ondalikla"/>): tabloda ve planda yok.
 /// </summary>
 public sealed class BankAskReasonTextsTests
 {
@@ -47,7 +48,8 @@ public sealed class BankAskReasonTextsTests
     }
 
     /// <summary><c>AmountMismatch</c> "İstenen {X} ₺, gelen {Y} ₺": X tek uygun beklentinin kalanı (olayın <c>requested</c>'ı), Y
-    /// havalenin tutarı; tr-TR, iki ondalık, iş parçacığının kültüründen bağımsız. X bilinmiyorsa (olayda yoksa) metin X'siz.</summary>
+    /// havalenin tutarı; tr-TR, iki ondalık, iş parçacığının kültüründen bağımsız. X bilinmiyorsa (olayda yoksa) metin X'siz; o
+    /// metin §5.2'de ve planda yok, planın iddialarına ektir (yalnız savunma, <see cref="BankAskReasonTexts"/> özeti).</summary>
     [Fact]
     public void AmountMismatch_tutarlari_tr_TR_iki_ondalikla()
     {
