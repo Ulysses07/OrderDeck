@@ -70,8 +70,10 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
 {
     /// <summary>
     /// Ödemelerin müşterisi (sınıf özeti, "Dekontun müşterisi"): ödeme Id'si → çözülen asıl kayıt; saklı Id boşsa ya da zincir
-    /// geçici kopyadan kanıtsız geçiyorsa null (bilinmeyen). Ödemeler <paramref name="licenseId"/>'nin olmalıdır; aynı saklı Id
-    /// (ve geçici kopyada aynı shopper) bir kez çözülür.
+    /// geçici kopyadan kanıtsız geçiyorsa null (bilinmeyen). Ödemeler <paramref name="licenseId"/>'nin olmalıdır. Zincirler tek
+    /// toplu okumayla izlenir; geçici kopyadan geçmeyen zincirin müşterisi kuralda zincirin varışıdır, ek sorgu atılmaz.
+    /// Geçici kopyadan geçen zincir <see cref="ShopperCustomerResolver.ResolveLinkAsync"/>'e gider, aynı saklı Id ve shopper
+    /// için bir kez.
     /// </summary>
     public async Task<IReadOnlyDictionary<Guid, Guid?>> CustomersOfAsync(
         Guid licenseId, IReadOnlyCollection<Payment> payments, CancellationToken ct)
@@ -102,14 +104,21 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
                 customers[payment.Id] = null;
                 continue;
             }
-            var proofShopper = chains[storedId].ViaProvisionalCopy ? payment.ShopperId : null;
-            if (!resolved.TryGetValue((storedId, proofShopper), out var customer))
+            // Geçici kopyadan geçmeyen zincirde kuralın sonucu zincirin varışıdır (ShopperCustomerResolver özeti;
+            // ShopperCustomerResolverTests.Gecici_olmayan_kopya_asil_kayda_cozulur_gecici_asil_kayit_kendisidir sabitler).
+            // ResolveLinkAsync aynı zinciri saklı Id başına yeniden okurdu.
+            if (!chains[storedId].ViaProvisionalCopy)
             {
-                var (phone, verifiedAt) = proofShopper is { } shopperId && phones.TryGetValue(shopperId, out var proof)
+                customers[payment.Id] = chains[storedId].Canonical;
+                continue;
+            }
+            if (!resolved.TryGetValue((storedId, payment.ShopperId), out var customer))
+            {
+                var (phone, verifiedAt) = payment.ShopperId is { } shopperId && phones.TryGetValue(shopperId, out var proof)
                     ? proof
                     : default;
                 customer = await ShopperCustomerResolver.ResolveLinkAsync(db, licenseId, storedId, phone, verifiedAt, ct);
-                resolved[(storedId, proofShopper)] = customer;
+                resolved[(storedId, payment.ShopperId)] = customer;
             }
             customers[payment.Id] = customer;
         }

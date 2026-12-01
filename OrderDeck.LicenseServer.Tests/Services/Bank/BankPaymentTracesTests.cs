@@ -35,8 +35,9 @@ public sealed class BankPaymentTracesTests
 
     /// <summary>
     /// Bekleyen dekont (a): kişinin TT satırında, müşterisi bilinmeyen ve pencerenin iki sınırındaki dekont izdir; başka
-    /// kişinin dekontu ve pencerenin bir dakika dışı iz değildir. Adaylar <see cref="ReceiptCandidate"/> olarak, ödeme anı
-    /// sırasıyla döner. Öneri yoksa (kişi null) yalnız müşterisi bilinmeyen dekont izdir.
+    /// kişinin dekontu, başka lisansın müşterisiz dekontu (lisans yalıtımı: bu lisansta olsa herkese iz olurdu) ve pencerenin
+    /// bir dakika dışı iz değildir. Adaylar <see cref="ReceiptCandidate"/> olarak, ödeme anı sırasıyla döner. Öneri yoksa
+    /// (kişi null) yalnız müşterisi bilinmeyen dekont izdir.
     /// </summary>
     [Fact]
     public async Task Bekleyen_dekont_kisinin_obur_satirinda_ya_da_musterisiz_izdir_baska_kisininki_degil()
@@ -46,11 +47,13 @@ public sealed class BankPaymentTracesTests
         AddPayment(db, s.LicenseId, s.Other, PaymentStatus.Pending, Amount, s.OccurredAt);
         AddPayment(db, s.LicenseId, s.Ig, PaymentStatus.Pending, Amount, s.OccurredAt + Window + TimeSpan.FromMinutes(1));
         AddPayment(db, s.LicenseId, s.Ig, PaymentStatus.Pending, Amount, s.OccurredAt - Window - TimeSpan.FromMinutes(1));
+        var otherLicense = Guid.NewGuid();
+        AddPayment(db, otherLicense, null, PaymentStatus.Pending, Amount, s.OccurredAt);
 
         var none = await Traces(db).ForTransferAsync(s.LicenseId, s.Person, Amount, s.OccurredAt, CancellationToken.None);
 
         (none.PendingReceipt, none.UnlinkedApprovedPayment).Should().Be((false, false),
-            "başka kişinin dekontu ve pencerenin bir dakika dışı iz değil");
+            "başka kişinin dekontu, başka lisansın dekontu ve pencerenin bir dakika dışı iz değil");
         none.Receipts.Should().BeEmpty();
 
         var onTt = AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Pending, Amount, s.OccurredAt.AddHours(1));
@@ -72,8 +75,8 @@ public sealed class BankPaymentTracesTests
 
     /// <summary>
     /// Bağsız onaylı ödeme (b): hareketine alanla (<see cref="Payment.BankTransactionId"/>) ya da eşleşme satırıyla
-    /// (<see cref="PaymentMatch.PaymentId"/>) bağlanmış, reddedilmiş ya da tutarı farklı ödeme iz değil. Kişinin IG satırındaki
-    /// bağsız onaylı ödeme izdir ve aday olarak döner.
+    /// (<see cref="PaymentMatch.PaymentId"/>) bağlanmış, reddedilmiş ya da tutarı farklı ödeme ve başka lisansın müşterisiz
+    /// bağsız onaylı ödemesi (lisans yalıtımı) iz değil. Kişinin IG satırındaki bağsız onaylı ödeme izdir ve aday olarak döner.
     /// </summary>
     [Fact]
     public async Task Harekete_bagli_reddedilmis_ya_da_tutari_farkli_odeme_iz_degil()
@@ -87,6 +90,7 @@ public sealed class BankPaymentTracesTests
         AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Rejected, Amount, s.OccurredAt.AddHours(3));
         AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Approved, Amount + 1m, s.OccurredAt.AddHours(4));
         AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Pending, Amount - 1m, s.OccurredAt.AddHours(5));
+        AddPayment(db, Guid.NewGuid(), null, PaymentStatus.Approved, Amount, s.OccurredAt.AddHours(6));
 
         var none = await Traces(db).ForTransferAsync(s.LicenseId, s.Person, Amount, s.OccurredAt, CancellationToken.None);
 
@@ -148,8 +152,10 @@ public sealed class BankPaymentTracesTests
     /// <summary>
     /// Yayın başından beri tahsissiz onaylı ödeme (c): onay anı yayının başlangıcında ya da sonrasında, müşterisi kişinin bir
     /// kaydı (saklı Id kayıtta ya da geçici olmayan kopyasında kalmış olabilir) ve geri alınmamış tahsisi yok. Önce onaylanan,
-    /// müşterisi bilinmeyen (boş ya da geçici kopyadan kanıtsız), geri alınmamış tahsisi olan, başka kişinin ve onaylı olmayan
-    /// ödeme sayılmaz; tahsisi geri alınmış ödeme sayılır. Sonuç onay anı sırasıyla.
+    /// müşterisi bilinmeyen (boş ya da geçici kopyadan kanıtsız), geri alınmamış tahsisi olan, başka kişinin, onaylı olmayan
+    /// (onay anı dolu olsa da: onayı geri alınmış ödeme; tasarım §11.2'de banka ödemesi <c>Rejected</c>'a, "Evet"le onaylanmış
+    /// dekont <c>Pending</c>'e döner, onay anının boşaldığı yazılı değil) ve başka lisansın (kişinin kaydının Id'sini taşısa
+    /// da; lisans yalıtımı) ödemesi sayılmaz; tahsisi geri alınmış ödeme sayılır. Sonuç onay anı sırasıyla.
     /// </summary>
     [Fact]
     public async Task Yayin_basindan_beri_tahsissiz_onayli_odeme_kisinin_kaydinda_sayilir()
@@ -173,6 +179,11 @@ public sealed class BankPaymentTracesTests
         Approved(db, s.LicenseId, s.Other, since.AddHours(1));
         AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Pending, Amount, since.AddHours(1));
         AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Rejected, Amount, since.AddHours(1));
+        AddPayment(db, s.LicenseId, s.Tt, PaymentStatus.Rejected, Amount, since.AddHours(1),
+            approvedAt: since.AddHours(1));
+        AddPayment(db, s.LicenseId, s.Ig, PaymentStatus.Pending, Amount, since.AddHours(1),
+            approvedAt: since.AddHours(1));
+        Approved(db, Guid.NewGuid(), s.Tt, since.AddHours(1));
 
         var ids = await Traces(db).UnallocatedApprovedAsync(s.LicenseId, s.Person, since, CancellationToken.None);
 
@@ -256,6 +267,8 @@ public sealed class BankPaymentTracesTests
         return id;
     }
 
+    /// <summary>Ödeme (kaydeder). Onay anı verilirse durumdan bağımsız yazılır (onayı geri alınmış ödeme), verilmezse yalnız
+    /// onaylı ödemede şimdi.</summary>
     private static Payment AddPayment(LicenseDbContext db, Guid licenseId, Guid? customer, PaymentStatus status,
         decimal amount, DateTimeOffset paidAt, Guid? shopperId = null, Guid? bankTransactionId = null,
         DateTimeOffset? approvedAt = null)
@@ -265,7 +278,7 @@ public sealed class BankPaymentTracesTests
         {
             Id = Guid.NewGuid(), LicenseId = licenseId, WpfCustomerId = customer, ShopperId = shopperId, Amount = amount,
             PaidAt = paidAt, ReferansNo = $"r-{Guid.NewGuid():N}", Status = status,
-            ApprovedAt = status == PaymentStatus.Approved ? approvedAt ?? now : null,
+            ApprovedAt = approvedAt ?? (status == PaymentStatus.Approved ? now : null),
             BankTransactionId = bankTransactionId, CreatedAt = now, UpdatedAt = now,
         };
         db.Payments.Add(payment);
