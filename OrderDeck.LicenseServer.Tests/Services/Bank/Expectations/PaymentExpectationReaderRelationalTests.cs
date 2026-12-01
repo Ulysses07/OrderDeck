@@ -162,8 +162,10 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
     ///   <item>C: S2, t5, süresi dolmuş <c>Sending</c>, net tutarı boş: <c>Unconfirmed</c>, istenen TBB 280.</item>
     ///   <item>D: <c>cumulative</c>, t4, {o1, o5} 280: güvenilmez.</item>
     ///   <item>E: <c>legacy</c> kirasız, siparişsiz, Net 150, iki gün önce istendi.</item>
-    ///   <item>F: S3'te canlı kira (listelenmez, <c>LiveLease</c>); G: S2'de vazgeçilmiş; H: S1'de başka kişinin (t3);
-    ///   I: başka lisansta IG'nin Id'siyle (t3). Üçü de okunmaz: okunsalardı S1'in beklentisi değişirdi.</item>
+    ///   <item>F: S3'te canlı kira (listelenmez, <c>LiveLease</c>); G: S2'de vazgeçilmiş, okunmaz; okunsa da etkin hâl
+    ///   süzgeci düşürür (SQL süzgeci yalnız okumayı daraltır, senaryo onu ayırt etmez).</item>
+    ///   <item>H: S1'de başka kişinin (t3); I: başka lisansta IG'nin Id'siyle (t3). İkisi de okunmaz: okunsalardı S1'in
+    ///   beklentisi değişirdi.</item>
     /// </list>
     /// <see cref="SeedAsync"/> her çağrıda aynı Id'lerle yeni varlıklar kurar.
     /// </summary>
