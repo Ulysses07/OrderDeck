@@ -1,0 +1,565 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+
+namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
+
+/// <summary>
+/// Kişinin bir isteği: "Evet" alt sayfasının satırı (banka havalesi spec'i 2026-10-10 §4.2).
+/// </summary>
+/// <param name="RecordId">İstek kaydı; tahsislerin <c>ExpectationId</c>'si.</param>
+/// <param name="Version">Kaydın jetonu: "Evet" seçilen kayıtları sürümüyle taşır, değiştiyse 409 <c>stale</c> (§4.2).</param>
+/// <param name="ScopeKey">Kaydın kapsamı, yazıldığı gibi.</param>
+/// <param name="State">Etkin hâl (<see cref="PaymentRequestRules.EffectiveState"/>): <c>Delivered</c> ya da
+/// <c>Unconfirmed</c>.</param>
+/// <param name="Requested">"Son istenen" (§4.2): <c>NetAmount ?? TotalBeforeBalance</c>.</param>
+/// <param name="Effective">Etkin tutar, ekranın güncel toplamı (§2.1, §4.6.1-2; <see cref="PaymentExpectationMath.Evaluate"/>).</param>
+/// <param name="Remaining">Kalan (§2.1): etkin tutar eksi kişi×kapsamın (Birleştir/Ayır kapsamında yalnız kaydın) geri
+/// alınmamış tahsisleri; ödemesiz kapanış en çok 0'a indirir.</param>
+/// <param name="RequestedAt">İstek anı (<c>StartedAt</c>): "en yeni", "en eski" ve süre buna göredir.</param>
+/// <param name="FinishedAt">Etkin kapanış anı: süresi dolmuş kirada kiranın dolduğu an.</param>
+/// <param name="Unreliable">Güvenilmez (§2.1'in kolları): otomatik onay, fazla hesabı ve "Eksik" dışı, soru sorulur.</param>
+/// <param name="Expired">Süresi geçti: şimdi ≥ istek anı + <c>Bank:ExpectationTtlDays</c> (Karar 8a).</param>
+/// <param name="PaidLooking">"Ödenmiş görünüyor": tahsissiz ve siparişleri bağlı istek; kalanı 0 ya da altında ama bağsız
+/// siparişi olan istek; ya da yayınının başlangıcından bu yana kişiye tahsissiz bir ödeme onaylanmış istek (§5-6(c)).</param>
+/// <param name="OverpaidLooking">"X ₺ fazla ödenmiş görünüyor": kalan 0'ın altında.</param>
+/// <param name="Selected">Varsayılan seçimde (S3a planı Görev 7).</param>
+public sealed record ExpectationRow(
+    Guid RecordId,
+    int Version,
+    string ScopeKey,
+    PaymentRequestState State,
+    decimal? Requested,
+    decimal? Effective,
+    decimal? Remaining,
+    DateTimeOffset RequestedAt,
+    DateTimeOffset? FinishedAt,
+    bool Unreliable,
+    bool Expired,
+    bool PaidLooking,
+    bool OverpaidLooking,
+    bool Selected);
+
+/// <summary>§5-5'in tutar kuralının sonucu, uygun beklentilerin kalanları üzerinden (S3a planı Karar 7, Görev 7).</summary>
+public enum AmountRuleOutcome
+{
+    /// <summary>Uygun beklenti yok ya da istenen bilinmiyor.</summary>
+    NoExpectation,
+
+    /// <summary>Havaleye eşit tam olarak bir uygun beklenti.</summary>
+    SingleEqual,
+
+    /// <summary>Tek eşit yok, bütün uygun beklentilerin toplamı havaleye eşit.</summary>
+    AllSumEqual,
+
+    /// <summary>Tek uygun beklenti var, havaleye eşit değil.</summary>
+    Mismatch,
+
+    /// <summary>İki ya da daha çok uygun beklenti; ne tek eşit ne toplam eşit.</summary>
+    Ambiguous,
+}
+
+/// <summary>
+/// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
+/// </summary>
+/// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
+/// <param name="Rows">"Evet" listesinin satırları, istek anı (eşitlikte kayıt Id'si) sırasıyla.</param>
+/// <param name="LiveLease">Kişide canlı kira var (<c>Sending</c>, <c>LeaseUntil</c> ileride): <c>begin</c> net tutarı
+/// yazmadı, sunucudaki tutar önceki kaydınkidir (§2.1).</param>
+/// <param name="AnyOpenUnreliable">Kişide açık ve süresi geçmemiş güvenilmez kayıt var (§5-5).</param>
+/// <param name="RequestedAgainAfterPayment">Ödemeden sonra daha büyük tutarla yinelenmiş açık istek var (§5-5, Karar
+/// 8i).</param>
+/// <param name="UnallocatedSinceStream">Kişinin açık ve süresi geçmemiş beklentilerinden birinin yayınının başlangıcından bu
+/// yana kişiye tahsissiz bir ödeme onaylanmış (§5-6(c)).</param>
+/// <param name="Amount">§5-5'in tutar kuralı (Görev 7).</param>
+/// <param name="SingleRemaining">Tek uygun beklentinin kalanı, eşit değilse (<c>AmountMismatch</c> metni; Görev 7).</param>
+/// <param name="Chosen">Varsayılan seçimin kayıtları (§4.2; Görev 7).</param>
+/// <param name="CurrentDebt">Seçimin güncel borcu (<see cref="PaymentExpectationMath.CurrentDebt"/>; Görev 7).</param>
+/// <param name="OrderSetReliable">Seçimin sipariş kümesi kendiliğinden bağlanabilir mi
+/// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; Görev 7).</param>
+public sealed record PersonExpectations(
+    PersonRef Person,
+    IReadOnlyList<ExpectationRow> Rows,
+    bool LiveLease,
+    bool AnyOpenUnreliable,
+    bool RequestedAgainAfterPayment,
+    bool UnallocatedSinceStream,
+    AmountRuleOutcome Amount,
+    decimal? SingleRemaining,
+    IReadOnlyList<Guid> Chosen,
+    decimal CurrentDebt,
+    bool OrderSetReliable);
+
+/// <summary>
+/// Kişinin istek kayıtlarından beklentiler, kalanlar ve "Evet" listesi (banka havalesi spec'i 2026-10-10 §2.1, §4.2; S3a planı
+/// Görev 6, Karar 8). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur; tutarları saf çekirdek hesaplar
+/// (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar. Salt okunur: izlemesiz okur,
+/// yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
+/// <para><b>Tahsisi ilk S3b, adımı S3d yazar.</b> S3a'da prod'da tahsis ve kargo adımı yoktur: kalan etkin tutardır, bağlar
+/// "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
+///
+/// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).
+/// Kayıtlar <c>PersonKey</c> ile değil üye kesişimiyle bulunur: üyelerin "N" hex'i kopyalarıyla
+/// (<see cref="PaymentPersonResolver.WithCopiesAsync"/>; birleştirme kayıtları yeniden anahtarlamaz), kapsam süzgeçsiz; SQL
+/// harf duyarsız getirir, eşitlik bellekte ordinal. Vazgeçilmiş (<c>Abandoned</c>) kayıt girmez. Hâl etkin hâldir: süresi
+/// dolmuş <c>Sending</c> <c>Unconfirmed</c>'dır, canlı kira listelenmez (<see cref="PersonExpectations.LiveLease"/>).
+/// Kapsamlar <c>session:</c> kapsamında yayının Guid'iyle gruplanır (aynı yayının harfle ayrılan iki yazımı tek kapsamdır),
+/// öbürleri yazıldığı gibi; "en yeni" istek anına, eşitlikte Id'ye göredir (<c>FinishedAt</c>'e göre değil: geç
+/// <c>finish</c> dünkü isteği bugünkünün önüne geçirirdi). Siparişte üyelik <c>begin</c>'in kuralıdır
+/// (<see cref="PaymentRequestRules.IsMemberCustomer"/>; müşteri <see cref="CustomerIdResolver.CanonicalHexOfAsync"/> ile asıl
+/// kayda çözülür), katkı kişiden bağımsızdır (<see cref="PaymentRequestRules.Contributes"/>, Karar 8d). Kargo ücreti kaydın
+/// istekteki sütunlarındandır; lisansın bugünkü kargo ayarı ve kişinin alıcı-öder bayrağı okunmaz.</para>
+///
+/// <para><b>Liste (§4.2).</b> Kapsam başına en yeni <c>Delivered</c> (beklenti) ve ondan yeni (yoksa en yeni)
+/// <c>Unconfirmed</c>; ikisi ayrı satırdır, ikisi de güvenilmezdir (Karar 8h). Birleştir/Ayır kapsamında (en yeni
+/// <c>Delivered</c>'ın kümesinde olmayan ve hâlâ toplama giren siparişi bulunan daha eski <c>Delivered</c> kayıt) bütün kayıtlar
+/// ayrı satırdır, kalan kayıt düzeyindedir; yoksa kalan kişi×kapsamın bütün tahsislerinden düşülür (hatırlatma ödenmiş
+/// borcu yeniden açmaz). Kalanı 0 ya da altında olan kayıt listelenmez; süresi geçmemişse bağsız siparişi varsa
+/// "ödenmiş görünüyor", kalanı eksiyse "fazla ödenmiş görünüyor" işaretiyle listelenir. Geri alınmamış tahsisi olmayan ve
+/// toplama giren siparişlerinin hepsi bağlı istek açık sayılmaz, "ödenmiş görünüyor" işaretlidir; siparişi olmayan ya da
+/// sunucuda bulunmayan kayıt bağla kapanmaz (Karar 8b: "hepsi bağlı" boş kümede doğru çıkardı), bütün siparişleri iptal
+/// edilen kaydın etkin tutarı 0'dır. Geri alınmış onayın adımının kurduğu ve hâlâ duran bağ bağlı sayılmaz, "Elle gir"in
+/// sonradan kurduğu bağ sayılır. En çok <see cref="MaxScopes"/> kapsam: en yeni isteğinin anına göre (Karar 8j).</para>
+///
+/// <para><b>Güvenilmezlik (§2.1, Karar 8).</b> Kolların hepsi her satırda hesaplanır; kişide yalnız açık ve süresi geçmemiş
+/// kayıtta sayılır (<see cref="PersonExpectations.AnyOpenUnreliable"/>): (1) kapsam <c>cumulative</c> ya da <c>legacy</c>;
+/// (2) kirasız kayıt, ya da beklenti kiradan sonra alınmış kirasız kayıtlı kapsamda (Karar 8c); (3) boş <c>NetAmount</c>,
+/// siparişsiz ya da siparişi bulunmayan kayıt; (4) beklentiden yeni <c>Unconfirmed</c> ve o beklenti; (5) Birleştir/Ayır
+/// kapsamı ya da iki kişiye kesişen kayıt (bir üyesi bugün kişinin dışında: başka kişide, sunucuda bilinmeyen ya da GUID'siz);
+/// (6) tahsissiz bağlı sipariş: bağı bu kaydı seçmiş canlı bir adımın kurmadığı (adım satırının <c>RecordId</c>'si boş ya da
+/// başka kayıt; kart seçimi tahsisten sonra da) ya da adımsız bağ damgasız veya bağlandığı anda onu içeren bir kayda yazılmış
+/// geri alınmamış tahsisi yok; (7) kümesi değişmiş: <c>ProductTotal</c> dolu ve H1 tutmuyor (iptal, fiyat düzeltmesi ya da
+/// takası, kişiden çıkış; <c>PriceAtRequest</c>'i boş kayıtta takas görülemez, temkinli yönde değişmiş sayılır);
+/// (8) ödemeden sonra değişmiş: kapsamın tahsisli bir kaydının siparişi tahsisten sonra iptal edilmiş (damgasız iptal sonra
+/// sayılır, Karar 8f). Süre istek anından türer, sınır dahil; 0 ya da eksi TTL'de hepsi geçmiştir (Karar 8a).</para>
+///
+/// <para><b>§5-6(c) penceresi.</b> Kişiye onaylanmış tahsissiz ödeme (<see cref="BankPaymentTraces.UnallocatedApprovedAsync"/>)
+/// satırın işareti için o isteğin yayınının başlangıcından, kişinin izi için açık ve süresi geçmemiş beklentilerin yayın
+/// başlangıçlarının en küçüğünden sayılır (<c>StreamSession.StartedAt</c>; yayın satırı yoksa alt sınır yok, açık beklenti
+/// yoksa iz yok). Başlangıç istekten değil yayından alınır: ödeme istekten önce gelebilir, hatırlatma istek anını yeniler.
+/// Yayını olmayan kapsam (<c>cumulative</c>, <c>legacy</c>) pencereye girmez; o kayıtlar zaten güvenilmezdir.</para>
+/// </summary>
+public sealed class PaymentExpectationReader(
+    LicenseDbContext db,
+    PaymentPersonResolver people,
+    CustomerIdResolver ids,
+    BankPaymentTraces traces,
+    IOptions<BankOptions> bank)
+{
+    /// <summary>"Evet" listesinin en çok kapsam sayısı (§4.2, Karar 8j).</summary>
+    public const int MaxScopes = 20;
+
+    /// <summary>Okuyucunun kişisi yalnız asıl kayıtlardan (GUID) oluşur: GUID'siz sipariş müşterisi kişide sayılmaz.</summary>
+    private static readonly IReadOnlySet<string> NoRawMembers = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Kişinin beklentileri (sınıf özeti). Tutar kuralı, varsayılan seçim, güncel borç ve <c>OrderSetReliable</c> S3a planı
+    /// Görev 7'nindir; o alanlar burada boş döner.
+    /// </summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="canonicalCustomerId">Kişinin bir asıl kaydı (çağıran çözer; kopya değil).</param>
+    /// <param name="payment">Havalenin tutarı (tutar kuralı ve seçim, Görev 7).</param>
+    /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<PersonExpectations> ReadAsync(
+        Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct)
+    {
+        var person = await PersonAsync(licenseId, canonicalCustomerId, ct);
+        var records = await RecordsOfAsync(licenseId, person, ct);
+        var liveLease = records.Any(r => r.State == PaymentRequestState.Sending
+                                         && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now));
+
+        // Listelenebilir kayıtlar (etkin hâli Delivered ya da Unconfirmed) kapsamlarına göre, istek anı sırasıyla; kapsamın en
+        // yeni isteğine göre en yeni MaxScopes kapsam.
+        var scopes = records
+            .Select(r => (Record: r, Effective: PaymentRequestRules.EffectiveState(
+                r.State, r.LeaseUntil, r.StartedAt, r.FinishedAt, now)))
+            .Where(x => x.Effective.State is PaymentRequestState.Delivered or PaymentRequestState.Unconfirmed)
+            .GroupBy(x => ScopeOf(x.Record.ScopeKey), StringComparer.Ordinal)
+            .Select(g => g.OrderBy(x => x.Record.StartedAt).ThenBy(x => x.Record.Id).ToList())
+            .OrderByDescending(g => g[^1].Record.StartedAt)
+            .ThenByDescending(g => g[^1].Record.Id)
+            .Take(MaxScopes)
+            .ToList();
+        if (scopes.Count == 0) return Result(person, [], liveLease, false, false, false);
+
+        var read = await ReadDetailsAsync(licenseId, person, scopes.SelectMany(s => s.Select(x => x.Record)).ToList(), ct);
+        var ttlDays = bank.Value.ExpectationTtlDays;
+        var listed = scopes
+            .SelectMany(scope => EvaluateScope(
+                scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(), read, now,
+                ttlDays))
+            .Where(e => e.Listed)
+            .OrderBy(e => e.Record.StartedAt)
+            .ThenBy(e => e.Record.Id)
+            .ToList();
+
+        var approvals = await UnallocatedApprovalsAsync(licenseId, person, listed, read, ct);
+        bool PaidSinceStream(Evaluation e) =>
+            e.Session is { } session && approvals.Any(approvedAt => approvedAt >= read.StreamStart(session));
+
+        var rows = listed
+            .Select(e => new ExpectationRow(
+                e.Record.Id,
+                e.Record.Version,
+                e.Record.ScopeKey,
+                e.Record.State,
+                PaymentExpectationMath.Requested(e.Record),
+                e.Amounts.Effective,
+                e.Remaining,
+                e.Record.StartedAt,
+                e.Record.FinishedAt,
+                e.Unreliable,
+                e.Expired,
+                PaidLooking: e.OrdersBound || (e.Remaining <= 0m && e.HasUnboundOrder) || PaidSinceStream(e),
+                OverpaidLooking: e.Remaining < 0m,
+                Selected: false))
+            .ToList();
+        var open = listed.Where(e => e.Open && !e.Expired).ToList();
+        return Result(person, rows, liveLease,
+            anyOpenUnreliable: open.Any(e => e.Unreliable),
+            requestedAgain: open.Any(e => e.RequestedAgain),
+            unallocatedSinceStream: open.Any(PaidSinceStream));
+    }
+
+    /// <summary>Tutar kuralı, seçim, güncel borç ve <c>OrderSetReliable</c> boş (Görev 7).</summary>
+    private static PersonExpectations Result(
+        PersonRef person, IReadOnlyList<ExpectationRow> rows, bool liveLease, bool anyOpenUnreliable, bool requestedAgain,
+        bool unallocatedSinceStream) =>
+        new(person, rows, liveLease, anyOpenUnreliable, requestedAgain, unallocatedSinceStream,
+            AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false);
+
+    /// <summary>Kişi: asıl kaydın grubu (silinmişler dahil, kopyalar hariç); grupsuzsa yalnız kayıt.</summary>
+    private async Task<PersonRef> PersonAsync(Guid licenseId, Guid canonicalCustomerId, CancellationToken ct)
+    {
+        var groupId = await db.WpfCustomerProjections.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && p.Id == canonicalCustomerId)
+            .Select(p => p.GroupId)
+            .FirstOrDefaultAsync(ct);
+        var members = new HashSet<Guid> { canonicalCustomerId };
+        if (PersonMembership.IsGrouped(groupId))
+            foreach (var member in await PersonMembership.GroupMembersAsync(db, licenseId, groupId!, ct))
+                members.Add(member.Id);
+        return new PersonRef(PaymentPersonKey.ForCanonical(canonicalCustomerId, groupId), members);
+    }
+
+    /// <summary>Kişinin vazgeçilmemiş kayıtları: üye kesişimiyle, kapsam süzgeçsiz (sınıf özeti, "Okuma").</summary>
+    private async Task<List<PaymentRequestRecord>> RecordsOfAsync(Guid licenseId, PersonRef person, CancellationToken ct)
+    {
+        var lookup = await people.WithCopiesAsync(
+            licenseId, person.Members.Select(m => m.ToString("N")).Order(StringComparer.Ordinal).ToList(), ct);
+        var lookupSet = lookup.ToHashSet(StringComparer.Ordinal);
+        var recordIds = (await db.PaymentRequestMembers.AsNoTracking()
+                .Where(m => m.LicenseId == licenseId && lookup.Contains(m.WpfCustomerId))
+                .Select(m => new { m.RecordId, m.WpfCustomerId })
+                .ToListAsync(ct))
+            .Where(m => lookupSet.Contains(m.WpfCustomerId))
+            .Select(m => m.RecordId)
+            .Distinct()
+            .ToList();
+        if (recordIds.Count == 0) return [];
+        return await db.PaymentRequestRecords.AsNoTracking()
+            .Where(r => r.LicenseId == licenseId && recordIds.Contains(r.Id) && r.State != PaymentRequestState.Abandoned)
+            .ToListAsync(ct);
+    }
+
+    /// <summary>Seçilen kapsamların kayıtlarının siparişleri, üyeleri, adım siparişleri, tahsisleri ve yayınları.</summary>
+    private async Task<Details> ReadDetailsAsync(
+        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, CancellationToken ct)
+    {
+        var recordIds = records.Select(r => r.Id).ToList();
+        var lines = await db.PaymentRequestRecordOrders.AsNoTracking()
+            .Where(o => recordIds.Contains(o.RecordId))
+            .Select(o => new { o.RecordId, o.OrderId, o.PriceAtRequest })
+            .ToListAsync(ct);
+        var members = await db.PaymentRequestMembers.AsNoTracking()
+            .Where(m => recordIds.Contains(m.RecordId))
+            .Select(m => new { m.RecordId, m.WpfCustomerId })
+            .ToListAsync(ct);
+        var orderIds = lines.Select(l => l.OrderId).Distinct().ToList();
+        var orders = await db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
+            .ToListAsync(ct);
+        var steps = await db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
+            .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
+            .ToListAsync(ct);
+        var allocations = await db.PaymentExpectationAllocations.AsNoTracking()
+            .Where(a => a.LicenseId == licenseId && recordIds.Contains(a.ExpectationId))
+            .Select(a => new ExpectationAllocation(a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt))
+            .ToListAsync(ct);
+        var sessions = records.Select(r => PaymentRequestRules.SessionOf(r.ScopeKey)).OfType<Guid>().Distinct().ToList();
+        var streams = await db.StreamSessions.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && sessions.Contains(s.Id))
+            .ToDictionaryAsync(s => s.Id, s => s.StartedAt, ct);
+
+        // Siparişin müşterisi ve kaydın üyeleri asıl kayda tek çözümle: kopyanın Id'siyle saklanmış olabilirler.
+        var canonical = await ids.CanonicalHexOfAsync(
+            licenseId, orders.Select(o => o.CustomerId).Concat(members.Select(m => m.WpfCustomerId)), ct);
+
+        return new Details(
+            lines.GroupBy(l => l.RecordId).ToDictionary(
+                g => g.Key,
+                g => (IReadOnlyList<ExpectationRecordOrder>)g
+                    .Select(l => new ExpectationRecordOrder(l.OrderId, l.PriceAtRequest))
+                    .ToList()),
+            members
+                .Where(m => !PaymentPersonKey.TryParseGuid(canonical[m.WpfCustomerId], out var id)
+                            || !person.Members.Contains(id))
+                .Select(m => m.RecordId)
+                .ToHashSet(),
+            orders.ToDictionary(o => o.Id, o => new ExpectationOrder(
+                o.Id,
+                o.Price,
+                Contributes: PaymentRequestRules.Contributes(o),
+                InPerson: PaymentRequestRules.IsMemberCustomer(canonical[o.CustomerId], person.Members, NoRawMembers),
+                o.CancelledAt,
+                o.CancelSetAt,
+                o.ShipmentId,
+                o.ShipmentSetAt)),
+            steps
+                .Select(s => new ExpectationStepOrder(
+                    s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
+                    StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
+                .ToList(),
+            allocations,
+            streams);
+    }
+
+    /// <summary>
+    /// Bir kapsamın değerlendirilen kayıtları (sınıf özeti, "Liste" ve "Güvenilmezlik"); listelenip listelenmeyeceğine
+    /// çağıran <see cref="Evaluation.Listed"/> ile bakar.
+    /// </summary>
+    /// <param name="records">Kapsamın listelenebilir kayıtları, istek anı (eşitlikte Id) sırasıyla.</param>
+    private static IEnumerable<Evaluation> EvaluateScope(
+        List<ExpectationRecord> records, Details read, DateTimeOffset now, int ttlDays)
+    {
+        var deliveredAt = records.FindLastIndex(r => r.State == PaymentRequestState.Delivered);
+        var unconfirmedAt = records.FindLastIndex(r => r.State == PaymentRequestState.Unconfirmed);
+        var delivered = deliveredAt >= 0 ? records[deliveredAt] : null;
+        var unconfirmed = unconfirmedAt > deliveredAt ? records[unconfirmedAt] : null;
+
+        var mergedOrSplit = delivered is not null && records.Take(deliveredAt).Any(r =>
+            r.State == PaymentRequestState.Delivered && HasContributingOrderOutside(r, delivered, read));
+        var lateBackfill = delivered is { Kind: PaymentRequestKind.Lease }
+                           && records.Any(r => r.Kind == PaymentRequestKind.Record && r.FinishedAt > delivered.StartedAt);
+        var changedAfterPayment = records.Any(r => CancelledAfterAllocation(r, read));
+        var scopeAllocations = records.SelectMany(r => read.Allocations[r.Id]).ToList();
+        var newest = records[^1].StartedAt;
+
+        IEnumerable<ExpectationRecord> candidates = mergedOrSplit
+            ? records
+            : new[] { delivered, unconfirmed }.OfType<ExpectationRecord>();
+        foreach (var record in candidates)
+        {
+            var allocations = mergedOrSplit ? read.Allocations[record.Id].ToList() : scopeAllocations;
+            var amounts = PaymentExpectationMath.Evaluate(record, read.Orders, read.Steps);
+            var remaining = PaymentExpectationMath.Remaining(amounts.Effective, allocations);
+            var expired = now >= record.StartedAt.AddDays(ttlDays);
+            var found = record.Orders.Count > 0 && record.Orders.All(l => read.Orders.ContainsKey(l.OrderId));
+            var contributing = record.Orders
+                .Select(l => read.Orders.GetValueOrDefault(l.OrderId))
+                .OfType<ExpectationOrder>()
+                .Where(o => o.Contributes)
+                .ToList();
+            var hasUnbound = contributing.Any(o => !read.CountsAsBound(o));
+            var ordersBound = found && contributing.Count > 0 && !hasUnbound && !allocations.Any(a => a.ReversedAt is null);
+
+            var unreliable =
+                PaymentRequestRules.SessionOf(record.ScopeKey) is null
+                || record.Kind == PaymentRequestKind.Record
+                || (record.Id == delivered?.Id && lateBackfill)
+                || record.NetAmount is null
+                || !found
+                || (unconfirmed is not null && (record.Id == unconfirmed.Id || record.Id == delivered?.Id))
+                || mergedOrSplit
+                || record.MembersOutsidePerson
+                || HasUnallocatedBinding(record, read)
+                || (record.ProductTotal is not null && !amounts.H1)
+                || changedAfterPayment;
+            var requestedAgain = remaining > 0m && !ordersBound && !expired
+                                 && allocations.Any(a => a.ReversedAt is null
+                                                         && (a.Kind is PaymentAllocationKind.Payment
+                                                             or PaymentAllocationKind.OffBank)
+                                                         && a.CreatedAt < newest);
+
+            yield return new Evaluation(
+                record, amounts, remaining, expired, unreliable, ordersBound, hasUnbound, requestedAgain,
+                PaymentRequestRules.SessionOf(record.ScopeKey));
+        }
+    }
+
+    /// <summary>Birleştir/Ayır: daha eski <paramref name="older"/>'ın en yeni <c>Delivered</c>'ın kümesinde olmayan ve hâlâ
+    /// toplama giren (kişiden bağımsız, Karar 8d) siparişi var.</summary>
+    private static bool HasContributingOrderOutside(ExpectationRecord older, ExpectationRecord newest, Details read)
+    {
+        var newestOrders = newest.Orders.Select(l => l.OrderId).ToHashSet();
+        return older.Orders.Any(l => !newestOrders.Contains(l.OrderId)
+                                     && read.Orders.TryGetValue(l.OrderId, out var order) && order.Contributes);
+    }
+
+    /// <summary>Ödemeden sonra değişmiş (§2.1): kaydın geri alınmamış bir tahsisinden sonra (ya da damgasız) siparişi iptal
+    /// edilmiş.</summary>
+    private static bool CancelledAfterAllocation(ExpectationRecord record, Details read) =>
+        read.Allocations[record.Id]
+            .Where(a => a.ReversedAt is null)
+            .Any(a => record.Orders.Any(l => read.Orders.TryGetValue(l.OrderId, out var order)
+                                             && order.CancelledAt is not null
+                                             && (order.CancelSetAt is not { } cancelSetAt || cancelSetAt >= a.CreatedAt)));
+
+    /// <summary>
+    /// Tahsissiz bağlı sipariş (§2.1): kümesinde, bağı bu kaydı seçmiş canlı bir adımın kurmadığı bağlı sipariş. Adımın kurduğu
+    /// bağda adım satırının <c>RecordId</c>'si belirler (boş: kart seçimi, tahsisten sonra kurulsa da sayılır); geri alınmış
+    /// onayın adımının kurduğu bağ bağlı sayılmaz. Adımsız bağ damgasızsa ya da bağlandığı anda onu içeren bir kayda yazılmış
+    /// geri alınmamış tahsis yoksa tahsissizdir; tahsisten sonra "Elle gir"in kurduğu bağ gerçek "Eksik"tir.
+    /// </summary>
+    private static bool HasUnallocatedBinding(ExpectationRecord record, Details read)
+    {
+        foreach (var line in record.Orders)
+        {
+            if (!read.Orders.TryGetValue(line.OrderId, out var order) || order.ShipmentId is null) continue;
+            var setBy = read.SetBy(order);
+            if (setBy.Count > 0)
+            {
+                var live = setBy.Where(s => s.StepLive).ToList();
+                if (live.Count > 0 && !live.Any(s => s.RecordId == record.Id)) return true;
+                continue;
+            }
+
+            if (order.ShipmentSetAt is not { } boundAt) return true;
+            var allocatedBefore = read.RecordsContaining(order.Id)
+                .Any(r => read.Allocations[r].Any(a => a.ReversedAt is null && a.CreatedAt <= boundAt));
+            if (!allocatedBefore) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// §5-6(c)'nin onay anları: listelenen <c>session:</c> satırlarının en eski yayın başlangıcından (yayın satırı yoksa alt
+    /// sınırsız) bu yana kişiye onaylanmış, tahsissiz ödemeler. Her satır ve kişinin izi kendi başlangıcıyla süzer; tek okuma
+    /// yeter, çünkü daha geç başlangıcın ödemeleri daha erkeninkinin alt kümesidir.
+    /// </summary>
+    private async Task<IReadOnlyList<DateTimeOffset>> UnallocatedApprovalsAsync(
+        Guid licenseId, PersonRef person, IReadOnlyList<Evaluation> listed, Details read, CancellationToken ct)
+    {
+        var starts = listed
+            .Select(e => e.Session)
+            .OfType<Guid>()
+            .Select(read.StreamStart)
+            .ToList();
+        if (starts.Count == 0) return [];
+        var paymentIds = await traces.UnallocatedApprovedAsync(licenseId, person, starts.Min(), ct);
+        if (paymentIds.Count == 0) return [];
+        return (await db.Payments.AsNoTracking()
+                .Where(p => p.LicenseId == licenseId && paymentIds.Contains(p.Id))
+                .Select(p => p.ApprovedAt)
+                .ToListAsync(ct))
+            .OfType<DateTimeOffset>()
+            .ToList();
+    }
+
+    /// <summary>Kapsamın gruplama anahtarı: <c>session:</c> kapsamı yayının Guid'iyle (aynı yayının harfle ayrılan iki yazımı
+    /// tek kapsamdır), öbürleri (<c>cumulative</c>, <c>legacy</c>, <c>legacy:{anahtar}</c>) yazıldığı gibi, ordinal.</summary>
+    private static string ScopeOf(string scopeKey) =>
+        PaymentRequestRules.SessionOf(scopeKey) is { } session
+            ? PaymentRequestRules.SessionScopePrefix + session.ToString("N")
+            : scopeKey;
+
+    /// <summary>Bir kaydın okumadaki değerlendirmesi.</summary>
+    /// <param name="Remaining">Kalan; etkin tutar bilinmiyorsa boş.</param>
+    /// <param name="OrdersBound">Geri alınmamış tahsisi yok ve toplama giren siparişlerinin hepsi bağlı (en az biri varken).</param>
+    /// <param name="HasUnboundOrder">Toplama giren bağsız siparişi var.</param>
+    /// <param name="RequestedAgain">Açık, süresi geçmemiş, kalanı 0'ın üstünde ve tahsislerinden parası gelmiş biri kapsamın en
+    /// yeni isteğinden eski (Karar 8i).</param>
+    /// <param name="Session">Kapsamın yayını; <c>session:</c> değilse boş.</param>
+    private sealed record Evaluation(
+        ExpectationRecord Record,
+        RecordAmounts Amounts,
+        decimal? Remaining,
+        bool Expired,
+        bool Unreliable,
+        bool OrdersBound,
+        bool HasUnboundOrder,
+        bool RequestedAgain,
+        Guid? Session)
+    {
+        /// <summary>Açık (§2.1): kalanı 0'ın üstünde (ya da bilinmiyor) ve siparişleri bağlı değil.</summary>
+        public bool Open => (Remaining is null || Remaining > 0m) && !OrdersBound;
+
+        /// <summary>Liste kuralı (§4.2): kalanı olan ya da süresi geçmemişken bağsız siparişi olan veya kalanı eksi.</summary>
+        public bool Listed => Remaining is null || Remaining > 0m || (!Expired && (HasUnboundOrder || Remaining < 0m));
+    }
+
+    /// <summary>Okumanın anlık görüntüsü: seçilen kapsamların kayıtlarının siparişleri, adımları, tahsisleri ve yayınları.</summary>
+    private sealed class Details
+    {
+        private readonly IReadOnlyDictionary<Guid, IReadOnlyList<ExpectationRecordOrder>> _lines;
+        private readonly IReadOnlySet<Guid> _membersOutside;
+        private readonly IReadOnlyDictionary<Guid, DateTimeOffset> _streams;
+        private readonly ILookup<Guid, ExpectationStepOrder> _stepsByOrder;
+        private readonly ILookup<Guid, Guid> _recordsByOrder;
+
+        public Details(
+            IReadOnlyDictionary<Guid, IReadOnlyList<ExpectationRecordOrder>> lines,
+            IReadOnlySet<Guid> membersOutside,
+            IReadOnlyDictionary<Guid, ExpectationOrder> orders,
+            IReadOnlyList<ExpectationStepOrder> steps,
+            IReadOnlyList<ExpectationAllocation> allocations,
+            IReadOnlyDictionary<Guid, DateTimeOffset> streams)
+        {
+            _lines = lines;
+            _membersOutside = membersOutside;
+            _streams = streams;
+            Orders = orders;
+            Steps = steps;
+            Allocations = allocations.ToLookup(a => a.ExpectationId);
+            _stepsByOrder = steps.ToLookup(s => s.OrderId);
+            _recordsByOrder = lines
+                .SelectMany(kv => kv.Value.Select(l => (l.OrderId, Record: kv.Key)))
+                .ToLookup(x => x.OrderId, x => x.Record);
+        }
+
+        /// <summary>Siparişlerin bugünkü hâli; kayıttaki siparişlerden eksik olan sunucuda bulunmayandır.</summary>
+        public IReadOnlyDictionary<Guid, ExpectationOrder> Orders { get; }
+
+        /// <summary>Siparişlerin adım satırları (canlı ya da geri alınmış).</summary>
+        public IReadOnlyList<ExpectationStepOrder> Steps { get; }
+
+        /// <summary>Kayıt başına tahsisler (geri alınmışlar dahil).</summary>
+        public ILookup<Guid, ExpectationAllocation> Allocations { get; }
+
+        public ExpectationRecord Snapshot(PaymentRequestRecord r, PaymentRequestState state, DateTimeOffset? finishedAt) => new(
+            r.Id, r.Version, r.Kind, state, r.ScopeKey, r.StartedAt, finishedAt, r.LeaseUntil, r.ProductTotal,
+            r.TotalBeforeBalance, r.NetAmount, r.ShippingThresholdAtRequest, r.ShippingFeeAtRequest, r.RecipientPaysAtRequest,
+            _lines.GetValueOrDefault(r.Id, []), _membersOutside.Contains(r.Id));
+
+        /// <summary>Yayının başlangıcı; yayın satırı yoksa alt sınır yok.</summary>
+        public DateTimeOffset StreamStart(Guid session) =>
+            _streams.TryGetValue(session, out var startedAt) ? startedAt : DateTimeOffset.MinValue;
+
+        /// <summary>Siparişi içeren kayıtlar (okunan kapsamlarda).</summary>
+        public IEnumerable<Guid> RecordsContaining(Guid orderId) => _recordsByOrder[orderId];
+
+        /// <summary>Siparişin bugünkü bağını kuran adım satırları: adımın bağı siparişinkiyle aynı dosya ve damga (§4.6.5'in
+        /// eşitliği).</summary>
+        public List<ExpectationStepOrder> SetBy(ExpectationOrder order) =>
+            _stepsByOrder[order.Id]
+                .Where(s => s.BoundShipmentId == order.ShipmentId
+                            && s.BoundSetAt is not null
+                            && s.BoundSetAt == order.ShipmentSetAt)
+                .ToList();
+
+        /// <summary>Siparişin kargo bağı sayılır mı (§2.1 "Siparişleri bağlı istek"): bağı yoksa hayır; bağını yalnız geri
+        /// alınmış onayın adımı kurduysa (kargoya verilmiş dosya, mod Off) hayır, yoksa ödenmemiş borç kaybolurdu; canlı adımın
+        /// ya da adımsız ("Elle gir", başka bilgisayar) bağ evet.</summary>
+        public bool CountsAsBound(ExpectationOrder order)
+        {
+            if (order.ShipmentId is null) return false;
+            var setBy = SetBy(order);
+            return setBy.Count == 0 || setBy.Any(s => s.StepLive);
+        }
+    }
+}

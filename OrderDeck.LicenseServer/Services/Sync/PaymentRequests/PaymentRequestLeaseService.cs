@@ -614,6 +614,8 @@ public sealed class PaymentRequestLeaseService
     ///   <item>Toplama katkısı var (<see cref="LabelRules.Contribution"/>): basılmış, iptal edilmemiş, geçici yedek
     ///   değil.</item>
     /// </list>
+    /// Üyelik ve katkı süzgeci ortaktır (<see cref="PaymentRequestRules.IsPersonOrder"/>): banka havalesinin beklenti
+    /// okuyucusu ve kargo adımı aynı kuralı çağırır.
     /// </summary>
     private async Task<IReadOnlyList<CountedOrder>> ServerOrdersAsync(
         Guid licenseId, string scopeKey, IReadOnlyList<string> members, CancellationToken ct)
@@ -638,14 +640,9 @@ public sealed class PaymentRequestLeaseService
 
         var canonical = await _customerIds.CanonicalHexOfAsync(licenseId, orders.Select(o => o.CustomerId), ct);
         return orders
-            .Where(o => IsMember(canonical[o.CustomerId]) && LabelRules.Contribution(o.ToLabelFacts()).Count == 1)
+            .Where(o => IsPersonOrder(canonical[o.CustomerId], guidMembers, rawMembers, o))
             .Select(o => new CountedOrder(o.Id, o.Price, o.SessionId!.Value))
             .ToList();
-
-        bool IsMember(string customerId) =>
-            PaymentPersonKey.TryParseGuid(customerId, out var id)
-                ? guidMembers.Contains(id)
-                : rawMembers.Contains(customerId);
     }
 
     /// <summary>
