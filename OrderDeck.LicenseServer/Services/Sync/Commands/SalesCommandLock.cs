@@ -92,10 +92,10 @@ public static class SalesCommandLock
         resourceParameter.Size = MaxResourceLength;
         resourceParameter.Value = resource;
         command.Parameters.Add(resourceParameter);
-        // sp_getapplock'un @LockMode'u nvarchar(32).
+        // sp_getapplock'un @LockMode'u varchar(32), @Resource gibi nvarchar değil.
         var modeParameter = command.CreateParameter();
         modeParameter.ParameterName = "@mode";
-        modeParameter.DbType = DbType.String;
+        modeParameter.DbType = DbType.AnsiString;
         modeParameter.Size = 32;
         modeParameter.Value = lockMode;
         command.Parameters.Add(modeParameter);

@@ -38,11 +38,11 @@ public sealed class BankOptionsTests
     }
 
     /// <summary>
-    /// İki eşiğin üç kaynağı aynı değeri verir (S2a devri; S3a ilk okuyan PR, S3a planı Karar 17): compose varsayılanı
-    /// (prod'da <c>.env</c> satırı yoksa), sınıf varsayılanı (yapılandırma yoksa) ve appsettings.json'dan bağlanan değer
-    /// (ApiFactory, Program.cs'in <c>OrderDeck:Bank</c> bölümü). Biri ayrışırsa sınıf varsayılanıyla kurulan testler yeşil
-    /// kalır, prod başka eşikle çalışır, hata da vermez (<c>GraphApiVersionSingleSourceTests</c> dersi). Değeri değiştiren üçünü
-    /// birlikte değiştirir.
+    /// (koruma) İki eşiğin üç kaynağı aynı değeri verir (S2a devri; S3a ilk okuyan PR, S3a planı Karar 17): compose
+    /// varsayılanı (prod'da <c>.env</c> satırı yoksa), sınıf varsayılanı (yapılandırma yoksa) ve appsettings.json'dan
+    /// bağlanan değer (ApiFactory, Program.cs'in <c>OrderDeck:Bank</c> bölümü). Biri ayrışırsa sınıf varsayılanıyla
+    /// kurulan testler yeşil kalır, prod başka eşikle çalışır, hata da vermez (<c>GraphApiVersionSingleSourceTests</c>
+    /// dersi). Değeri değiştiren üçünü birlikte değiştirir.
     /// </summary>
     [Fact]
     public void Bekleme_ve_bayatlik_esikleri_compose_sinif_ve_appsettings_te_ayni()
