@@ -33,7 +33,10 @@ public sealed class PaymentExpectationMathTests
 
     /// <summary>§15 "Küçülen küme": 380'lik istek bir iptalle 280'e iner (H2). 100 ödenince kalan 180, 180 daha ödenince 0 (ikinci
     /// ödemede küçülme bir daha düşmez). Bu durumdan ayrı kollar: (a) ilk ödeme geri alınırsa kalan 100; (b) onun yerine iptal geri
-    /// alınırsa küme H1'e döner, etkin 380, kalan 100; (c) ikisi birden ⇒ 200.</summary>
+    /// alınırsa küme H1'e döner, etkin 380, kalan 100; (c) ikisi birden ⇒ 200. Aynı iptal iki başka istekte: (d) tamamı bakiyeden
+    /// karşılanmış istekte (Net 0, bakiyeden 380) etkin tutar tabanlanmaz: 200 + 80 − 380 = −100, bakiyeden düşülen eksi kalan
+    /// olarak görünür (§2.1); (e) <c>finish</c> gelmeden süresi dolmuş kirada (Net boş, <c>Unconfirmed</c>) istenen TBB'dir ve
+    /// bakiyeden düşülen 0: etkin 280, güncel net istenen tutarla karşılaştırılır, H2.</summary>
     [Fact]
     public void Iptalle_kuculen_kume_H2_etkin_280_iki_odemeyle_kapanir()
     {
@@ -51,6 +54,17 @@ public sealed class PaymentExpectationMathTests
         restored.Amounts.Should().BeEquivalentTo(new { Effective = 380m, H1 = true });
         restored.Remaining(first, second).Should().Be(100m, "(b) iptal geri alındı");
         restored.Remaining(Reversed(first), second).Should().Be(200m, "(c) ikisi birden");
+
+        var fullyFromBalance = Default().WithRecord(r => r with { NetAmount = 0m }).Cancel(0);
+        fullyFromBalance.Amounts.Should().Be(
+            new RecordAmounts(Effective: -100m, Fee: 80m, H1: false, H2: true, CurrentNet: -100m),
+            "(d) tamamı bakiyeden karşılanmış istekte etkin tutar tabanlanmaz");
+        fullyFromBalance.Remaining().Should().Be(-100m, "(d) bakiyeden düşülen eksi kalan olarak görünür");
+
+        var unfinished = Default().WithRecord(r => r with { State = PaymentRequestState.Unconfirmed, NetAmount = null }).Cancel(0);
+        unfinished.Amounts.Should().Be(
+            new RecordAmounts(Effective: 280m, Fee: 80m, H1: false, H2: true, CurrentNet: 280m),
+            "(e) net tutarı boş kirada istenen TBB, bakiyeden düşülen 0");
     }
 
     /// <summary>Ücret istemiş istekte küçülen kümenin ücreti istekteki ücrettir (TBB − PT): 2×100 + 80, bir iptal ⇒ 180. İstekteki
@@ -165,7 +179,7 @@ public sealed class PaymentExpectationMathTests
     /// adım siparişi 50'yle bağlanır ⇒ kalan 0; fiyat 100'e dönünce de 0 (ödendiği fiyattan sonraki artış borcu açmaz). Adım canlı
     /// değilse (onay geri alındı) ya da adım siparişi bağlanmamışsa (donmuş satır; <c>BoundShipmentId</c> ya da <c>BoundSetAt</c>
     /// boş) kalan 50. Eşleme <c>OrderId</c> iledir: adım siparişinin <c>RecordId</c>'si boş olsa da sayılır; birden çok bağlı adımda
-    /// en küçüğü.</summary>
+    /// en küçüğü, adımların sırasından bağımsız.</summary>
     [Fact]
     public void Bagli_adimin_PriceAtApprovali_fiyat_donusunu_borca_yazmaz()
     {
@@ -184,6 +198,7 @@ public sealed class PaymentExpectationMathTests
         back.WithStep(bound with { BoundSetAt = null }).Remaining(paid).Should().Be(50m);
         back.WithStep(bound with { RecordId = null }).Remaining(paid).Should().Be(0m);
         back.WithStep(bound with { PriceAtApproval = 80m }).WithStep(bound).Remaining(paid).Should().Be(0m);
+        back.WithStep(bound).WithStep(bound with { PriceAtApproval = 80m }).Remaining(paid).Should().Be(0m);
     }
 
     /// <summary>Küçülüp ödenmiş istekte (bir iptal, 280 ödendi, kalan 0) sonraki fiyat artışı (100→120) ya da iptal edilmeden kişiden
