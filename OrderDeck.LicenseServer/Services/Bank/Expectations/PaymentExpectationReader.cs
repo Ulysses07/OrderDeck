@@ -26,7 +26,7 @@ namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 /// <param name="PaidLooking">"Ödenmiş görünüyor": tahsissiz ve siparişleri bağlı istek; kalanı 0 ya da altında ama bağsız
 /// siparişi olan istek; ya da yayınının başlangıcından bu yana kişiye tahsissiz bir ödeme onaylanmış istek (§5-6(c)).</param>
 /// <param name="OverpaidLooking">"X ₺ fazla ödenmiş görünüyor": kalan 0'ın altında.</param>
-/// <param name="Selected">Varsayılan seçimde (S3a planı Görev 7).</param>
+/// <param name="Selected">Varsayılan seçimde (§4.2): kayıt <see cref="PersonExpectations.Chosen"/>'da.</param>
 public sealed record ExpectationRow(
     Guid RecordId,
     int Version,
@@ -75,12 +75,15 @@ public enum AmountRuleOutcome
 /// 8i).</param>
 /// <param name="UnallocatedSinceStream">Kişinin açık ve süresi geçmemiş beklentilerinden birinin yayınının başlangıcından bu
 /// yana kişiye tahsissiz bir ödeme onaylanmış (§5-6(c)).</param>
-/// <param name="Amount">§5-5'in tutar kuralı (Görev 7).</param>
-/// <param name="SingleRemaining">Tek uygun beklentinin kalanı, eşit değilse (<c>AmountMismatch</c> metni; Görev 7).</param>
-/// <param name="Chosen">Varsayılan seçimin kayıtları (§4.2; Görev 7).</param>
-/// <param name="CurrentDebt">Seçimin güncel borcu (<see cref="PaymentExpectationMath.CurrentDebt"/>; Görev 7).</param>
-/// <param name="OrderSetReliable">Seçimin sipariş kümesi kendiliğinden bağlanabilir mi
-/// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; Görev 7).</param>
+/// <param name="Amount">§5-5'in tutar kuralı, uygun beklentilerin (listenin sınırı dışındakiler dahil) kalanları üzerinden
+/// (<see cref="PaymentExpectationReader"/> sınıf özeti, "Tutar kuralı ve varsayılan seçim").</param>
+/// <param name="SingleRemaining">Tek uygun beklentinin kalanı, havaleye eşit değilse
+/// (<see cref="AmountRuleOutcome.Mismatch"/>; <c>AmountMismatch</c> metninin X'i); öbür sonuçlarda boş.</param>
+/// <param name="Chosen">Varsayılan seçimin kayıtları (§4.2), istek anı (eşitlikte Id) sırasıyla: <c>Selected</c> satırlar.
+/// Yalnız listenin satırlarıdır; tutar kuralının seçtiği kayıt listede değilse ya da işaretliyse burada yoktur.</param>
+/// <param name="CurrentDebt">Seçimin güncel borcu (<see cref="PaymentExpectationMath.CurrentDebt"/>); boş seçimde 0.</param>
+/// <param name="OrderSetReliable">Seçimin sipariş kümesi kargoya kart açılmadan, kendiliğinden bağlanabilir mi
+/// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçimde <c>false</c>, Karar 9).</param>
 public sealed record PersonExpectations(
     PersonRef Person,
     IReadOnlyList<ExpectationRow> Rows,
@@ -95,10 +98,10 @@ public sealed record PersonExpectations(
     bool OrderSetReliable);
 
 /// <summary>
-/// Kişinin istek kayıtlarından beklentiler, kalanlar ve "Evet" listesi (banka havalesi spec'i 2026-10-10 §2.1, §4.2; S3a planı
-/// Görev 6, Karar 8). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur; tutarları saf çekirdek hesaplar
-/// (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar. Salt okunur: izlemesiz okur,
-/// yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
+/// Kişinin istek kayıtlarından beklentiler, kalanlar, "Evet" listesi ve havaleye göre varsayılan seçim (banka havalesi spec'i
+/// 2026-10-10 §2.1, §4.2, §5-5; S3a planı Görev 6-7, Karar 7-9). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur;
+/// tutarları saf çekirdek hesaplar (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar.
+/// Salt okunur: izlemesiz okur, yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
 /// <para><b>Tahsisi ilk S3b, adımı S3d yazar.</b> S3a'da prod'da tahsis ve kargo adımı yoktur: kalan etkin tutardır, bağlar
 /// "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
 ///
@@ -150,6 +153,24 @@ public sealed record PersonExpectations(
 /// başlangıçlarının en küçüğünden sayılır (<c>StreamSession.StartedAt</c>; yayın satırı yoksa alt sınır yok, açık beklenti
 /// yoksa iz yok). Başlangıç istekten değil yayından alınır: ödeme istekten önce gelebilir, hatırlatma istek anını yeniler.
 /// Yayını olmayan kapsam (<c>cumulative</c>, <c>legacy</c>) pencereye girmez; o kayıtlar zaten güvenilmezdir.</para>
+///
+/// <para><b>Tutar kuralı ve varsayılan seçim (§4.2, §5-5; Karar 7, 9).</b> Uygun beklenti açık, süresi geçmemiş, güvenilir ve
+/// <c>session:</c> kapsamlı satırdır; listenin sınırı dışındaki okunan kapsamlardan da gelir (§4.2 "kişideki bütün asıl
+/// kayıtların", §5-5 "bütün uygun beklentilerin toplamı"; bayraklar gibi): sınırda kalsaydı aynı tutarda ikinci bir beklenti
+/// görülmez, bir alt kümenin toplamı "hepsi" sayılırdı, ikisinde de sorulması gereken havale sorulmazdı. Tutar kuralı
+/// kalanlar üzerinden, kuruşu kuruşuna: havaleye eşit tam olarak bir uygun beklenti, yoksa bütün uygunların toplamı; aksi
+/// hâlde tek uygun beklentide <c>Mismatch</c> (kalanı <c>AmountMismatch</c> metninin X'i), birden çokta <c>Ambiguous</c>,
+/// uygun yoksa <c>NoExpectation</c>; alt küme toplamı aranmaz. Varsayılan seçim önce kuralın seçtiğidir, kural seçmiyorsa
+/// uygunlar en eskiden başlayarak havale bitene dek. Yalnız listenin satırları seçilir ("Evet" listedeki kayıtları taşır,
+/// listede olmayan kayıt 409 <c>stale</c>'dir) ve işaretli satır seçilmez: süresi geçmiş, güvenilmez ve fazla ödenmiş görünen
+/// satır zaten uygun değildir; uygun satırı işaretleyen tek işaret §5-6(c)'nin "ödenmiş görünüyor"udur (uygunluğu
+/// değiştirmez, o ödemeyi §5-6 ayrıca sorar). Kural seçtiyse ama seçtiği satır listede değilse ya da işaretliyse en eskiye
+/// düşülmez: tam eşit istek varken eski istek seçilseydi sahte <c>Shortage</c> doğardı. Tek istisna: yalnız kümesi değiştiği
+/// için (7. kol) güvenilmez olan istek kişinin tek açık isteğiyse işaretli ama seçili gelir; seçilmeseydi kargo kümesi
+/// <c>OrderSetUnknown</c>'a düşerdi. Süresi geçmiş açık istek de açıktır (tasarım ikisini birlikte isterken "açık ve süresi
+/// geçmemiş" der): hangi isteğin ödendiği belirsizken seçili gelmez. Güncel borç seçimin kalanlarından
+/// (<see cref="PaymentExpectationMath.CurrentDebt"/>), <c>OrderSetReliable</c> seçimden ve havaleden hesaplanır
+/// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçim <c>false</c>).</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -165,12 +186,12 @@ public sealed class PaymentExpectationReader(
     private static readonly IReadOnlySet<string> NoRawMembers = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>
-    /// Kişinin beklentileri (sınıf özeti). Tutar kuralı, varsayılan seçim, güncel borç ve <c>OrderSetReliable</c> S3a planı
-    /// Görev 7'nindir; o alanlar burada boş döner.
+    /// Kişinin beklentileri, havaleye göre tutar kuralı, varsayılan seçim, güncel borç ve <c>OrderSetReliable</c> (sınıf
+    /// özeti).
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="canonicalCustomerId">Kişinin bir asıl kaydı (çağıran çözer; kopya değil).</param>
-    /// <param name="payment">Havalenin tutarı (tutar kuralı ve seçim, Görev 7).</param>
+    /// <param name="payment">Havalenin tutarı: tutar kuralı, varsayılan seçim ve <c>OrderSetReliable</c> buna göre.</param>
     /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
     /// <param name="ct">İptal.</param>
     public async Task<PersonExpectations> ReadAsync(
@@ -197,7 +218,7 @@ public sealed class PaymentExpectationReader(
             .ThenByDescending(g => g[^1].Record.Id)
             .Where((g, i) => i < MaxScopes || !IsExpired(g[^1].Record.StartedAt, now, ttlDays))
             .ToList();
-        if (scopes.Count == 0) return Result(person, [], liveLease, false, false, false);
+        if (scopes.Count == 0) return NoRequests(person, liveLease);
         var inList = scopes.Take(MaxScopes).SelectMany(s => s.Select(x => x.Record.Id)).ToHashSet();
 
         // Tahsisli vazgeçilmiş kayıtlar (RecordsOfAsync vazgeçilmişlerden yalnız onları getirir) beklenti değildir, kapsamlara
@@ -224,6 +245,16 @@ public sealed class PaymentExpectationReader(
         var approvals = await UnallocatedApprovalsAsync(licenseId, person, listable, read, ct);
         bool PaidSinceStream(Evaluation e) =>
             e.Session is { } session && approvals.Any(approvedAt => approvedAt >= read.StreamStart(session));
+        bool LooksPaid(Evaluation e) => e.OrdersBound || (e.Remaining <= 0m && e.HasUnboundOrder) || PaidSinceStream(e);
+
+        // Tutar kuralının uygunları okunan bütün kapsamlardandır; seçim yalnız listenin işaretsiz satırlarındandır (sınıf
+        // özeti, "Tutar kuralı ve varsayılan seçim").
+        var eligible = listable.Where(e => e.Eligible).ToList();
+        var (amount, singleRemaining, picked) = AmountRule(eligible, payment);
+        var selection = DefaultSelection(
+            listable, eligible, picked, payment, e => inList.Contains(e.Record.Id) && !LooksPaid(e));
+        var chosen = selection.Select(e => e.Record.Id).ToList();
+        var currentDebt = PaymentExpectationMath.CurrentDebt(selection.Select(e => e.Remaining));
 
         var rows = listable
             .Where(e => inList.Contains(e.Record.Id))
@@ -239,23 +270,87 @@ public sealed class PaymentExpectationReader(
                 e.Record.FinishedAt,
                 e.Unreliable,
                 e.Expired,
-                PaidLooking: e.OrdersBound || (e.Remaining <= 0m && e.HasUnboundOrder) || PaidSinceStream(e),
+                PaidLooking: LooksPaid(e),
                 OverpaidLooking: e.Remaining < 0m,
-                Selected: false))
+                Selected: chosen.Contains(e.Record.Id)))
             .ToList();
         var open = listable.Where(e => e.Open && !e.Expired).ToList();
-        return Result(person, rows, liveLease,
-            anyOpenUnreliable: open.Any(e => e.Unreliable),
-            requestedAgain: open.Any(e => e.RequestedAgain),
-            unallocatedSinceStream: open.Any(PaidSinceStream));
+        return new PersonExpectations(
+            person, rows, liveLease,
+            AnyOpenUnreliable: open.Any(e => e.Unreliable),
+            RequestedAgainAfterPayment: open.Any(e => e.RequestedAgain),
+            UnallocatedSinceStream: open.Any(PaidSinceStream),
+            amount,
+            singleRemaining,
+            chosen,
+            currentDebt,
+            PaymentExpectationMath.OrderSetReliable(
+                selection.Select(e => (e.Record, e.Amounts)).ToList(), payment, currentDebt));
     }
 
-    /// <summary>Tutar kuralı, seçim, güncel borç ve <c>OrderSetReliable</c> boş (Görev 7).</summary>
-    private static PersonExpectations Result(
-        PersonRef person, IReadOnlyList<ExpectationRow> rows, bool liveLease, bool anyOpenUnreliable, bool requestedAgain,
-        bool unallocatedSinceStream) =>
-        new(person, rows, liveLease, anyOpenUnreliable, requestedAgain, unallocatedSinceStream,
+    /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
+    /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>.</summary>
+    private static PersonExpectations NoRequests(PersonRef person, bool liveLease) =>
+        new(person, [], liveLease, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false, UnallocatedSinceStream: false,
             AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false);
+
+    /// <summary>
+    /// §5-5'in tutar kuralı (Karar 7), uygun beklentilerin kalanları üzerinden, kuruşu kuruşuna: havaleye eşit tam olarak bir
+    /// uygun beklenti varsa kural onu seçer; yoksa bütün uygunların toplamı eşitse hepsini. Aksi hâlde seçmez: tek uygun beklenti
+    /// eşit değilse <see cref="AmountRuleOutcome.Mismatch"/> (kalanıyla), birden çoksa <see cref="AmountRuleOutcome.Ambiguous"/>,
+    /// uygun yoksa <see cref="AmountRuleOutcome.NoExpectation"/>. Alt küme toplamı aranmaz: üç sonuç da "sor"dur.
+    /// </summary>
+    /// <param name="eligible">Uygun beklentiler, istek anı sırasıyla; kalanları dolu ve 0'ın üstünde.</param>
+    /// <param name="payment">Havalenin tutarı.</param>
+    private static (AmountRuleOutcome Outcome, decimal? SingleRemaining, IReadOnlyList<Evaluation> Picked) AmountRule(
+        IReadOnlyList<Evaluation> eligible, decimal payment)
+    {
+        var equal = eligible.Where(e => e.Remaining == payment).ToList();
+        if (equal.Count == 1) return (AmountRuleOutcome.SingleEqual, null, equal);
+        if (eligible.Count > 1 && eligible.Sum(e => e.Remaining) == payment)
+            return (AmountRuleOutcome.AllSumEqual, null, eligible);
+        return eligible.Count switch
+        {
+            0 => (AmountRuleOutcome.NoExpectation, null, []),
+            1 => (AmountRuleOutcome.Mismatch, eligible[0].Remaining, []),
+            _ => (AmountRuleOutcome.Ambiguous, null, []),
+        };
+    }
+
+    /// <summary>
+    /// Varsayılan seçim (§4.2; sınıf özeti, "Tutar kuralı ve varsayılan seçim"), istek anı (eşitlikte Id) sırasıyla.
+    /// </summary>
+    /// <param name="listable">Liste kuralını geçen bütün değerlendirmeler (okunan bütün kapsamlardan): kişinin açık istekleri
+    /// bunlardır.</param>
+    /// <param name="eligible">Uygun beklentiler, istek anı sırasıyla.</param>
+    /// <param name="picked">Tutar kuralının seçtikleri; kural seçmediyse boş.</param>
+    /// <param name="payment">Havalenin tutarı.</param>
+    /// <param name="selectable">Satır seçilebilir mi: listede ve "ödenmiş görünüyor" değil. Süresi geçmiş, güvenilmez ve fazla
+    /// ödenmiş görünen satır uygun değildir; istisnanın satırı yalnız 7. kolla güvenilmez ve süresi geçmemiştir.</param>
+    private static List<Evaluation> DefaultSelection(
+        IReadOnlyList<Evaluation> listable, IReadOnlyList<Evaluation> eligible, IReadOnlyList<Evaluation> picked,
+        decimal payment, Func<Evaluation, bool> selectable)
+    {
+        // Yalnız kümesi değiştiği için güvenilmez istek kişinin tek açık isteğiyse (süresi geçmiş açık istek de sayılır)
+        // işaretli ama seçili gelir. O zaman uygun beklenti yoktur: kişinin tek açık isteği güvenilmezdir.
+        if (listable.Where(e => e.Open).ToList() is [{ OnlySetChanged: true, Expired: false } only] && selectable(only))
+            return [only];
+
+        // Kural seçtiyse onun seçtiklerinden seçilebilir olanlar; seçtiği satır listede değilse ya da işaretliyse en eskiye
+        // düşülmez (tam eşit istek varken eski istek seçilseydi sahte Shortage doğardı).
+        if (picked.Count > 0) return picked.Where(selectable).ToList();
+
+        var selection = new List<Evaluation>();
+        var left = payment;
+        foreach (var e in eligible.Where(selectable))
+        {
+            if (left <= 0m) break;
+            selection.Add(e);
+            left -= e.Remaining.GetValueOrDefault();
+        }
+
+        return selection;
+    }
 
     /// <summary>Kişi: asıl kaydın grubu (silinmişler dahil, kopyalar hariç); grupsuzsa yalnız kayıt.</summary>
     private async Task<PersonRef> PersonAsync(Guid licenseId, Guid canonicalCustomerId, CancellationToken ct)
@@ -405,7 +500,10 @@ public sealed class PaymentExpectationReader(
             var hasUnbound = contributing.Any(o => !read.CountsAsBound(o));
             var ordersBound = found && contributing.Count > 0 && !hasUnbound && !allocations.Any(a => a.ReversedAt is null);
 
-            var unreliable =
+            // 7. kol (kümesi değişmiş) ayrı tutulur: yalnız onunla güvenilmez olan tek açık istek varsayılan seçimde seçili
+            // gelir (§4.2).
+            var setChanged = record.ProductTotal is not null && !amounts.H1;
+            var unreliableOtherwise =
                 PaymentRequestRules.SessionOf(record.ScopeKey) is null
                 || record.Kind == PaymentRequestKind.Record
                 || (record.Id == delivered?.Id && lateBackfill)
@@ -415,7 +513,6 @@ public sealed class PaymentExpectationReader(
                 || mergedOrSplit
                 || record.MembersOutsidePerson
                 || HasUnallocatedBinding(record, read)
-                || (record.ProductTotal is not null && !amounts.H1)
                 || changedAfterPayment;
             var requestedAgain = remaining > 0m && !ordersBound && !expired
                                  && allocations.Any(a => a.ReversedAt is null
@@ -424,7 +521,10 @@ public sealed class PaymentExpectationReader(
                                                          && a.CreatedAt < newest);
 
             yield return new Evaluation(
-                record, amounts, remaining, expired, unreliable, ordersBound, hasUnbound, requestedAgain,
+                record, amounts, remaining, expired,
+                Unreliable: setChanged || unreliableOtherwise,
+                OnlySetChanged: setChanged && !unreliableOtherwise,
+                ordersBound, hasUnbound, requestedAgain,
                 PaymentRequestRules.SessionOf(record.ScopeKey));
         }
     }
@@ -532,6 +632,8 @@ public sealed class PaymentExpectationReader(
 
     /// <summary>Bir kaydın okumadaki değerlendirmesi.</summary>
     /// <param name="Remaining">Kalan; etkin tutar bilinmiyorsa boş.</param>
+    /// <param name="Unreliable">Güvenilmezlik kollarından biri tutuyor (sınıf özeti, "Güvenilmezlik").</param>
+    /// <param name="OnlySetChanged">Yalnız 7. kolla (kümesi değişmiş) güvenilmez: öbür kolların hiçbiri tutmuyor.</param>
     /// <param name="OrdersBound">Geri alınmamış tahsisi yok ve toplama giren siparişlerinin hepsi bağlı (en az biri varken).</param>
     /// <param name="HasUnboundOrder">Toplama giren bağsız siparişi var.</param>
     /// <param name="RequestedAgain">Açık, süresi geçmemiş, kalanı 0'ın üstünde ve tahsislerinden parası gelmiş biri kapsamın en
@@ -543,16 +645,21 @@ public sealed class PaymentExpectationReader(
         decimal? Remaining,
         bool Expired,
         bool Unreliable,
+        bool OnlySetChanged,
         bool OrdersBound,
         bool HasUnboundOrder,
         bool RequestedAgain,
         Guid? Session)
     {
-        /// <summary>Açık (§2.1): kalanı 0'ın üstünde (ya da bilinmiyor) ve siparişleri bağlı değil.</summary>
+        /// <summary>Açık (§2.1): kalanı 0'ın üstünde (ya da bilinmiyor) ve siparişleri bağlı değil; süreden bağımsız.</summary>
         public bool Open => (Remaining is null || Remaining > 0m) && !OrdersBound;
 
         /// <summary>Liste kuralı (§4.2): kalanı olan ya da süresi geçmemişken bağsız siparişi olan veya kalanı eksi.</summary>
         public bool Listed => Remaining is null || Remaining > 0m || (!Expired && (HasUnboundOrder || Remaining < 0m));
+
+        /// <summary>Uygun beklenti (§4.2): açık, süresi geçmemiş, güvenilir ve <c>session:</c> kapsamlı. Güvenilir kaydın net
+        /// tutarı bilinir: kalanı boş değildir.</summary>
+        public bool Eligible => Remaining > 0m && !OrdersBound && !Expired && !Unreliable && Session is not null;
     }
 
     /// <summary>Okumanın anlık görüntüsü: seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri,

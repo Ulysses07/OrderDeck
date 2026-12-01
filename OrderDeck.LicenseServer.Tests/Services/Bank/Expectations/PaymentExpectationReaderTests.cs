@@ -16,9 +16,10 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Services.Bank.Expectations;
 
 /// <summary>
-/// Beklenti okuyucusu (<see cref="PaymentExpectationReader"/>; banka havalesi spec'i 2026-10-10 §2.1, §4.2, §5-6(c), §15
-/// "Beklentide ayrıca" ve "Küçülen küme"; S3a planı Görev 6, Karar 8): kişinin istek kayıtlarından kapsam başına beklenti,
-/// kalan, güvenilmezlik kolları, liste kuralı ve işaretler. Kayıt varsayılanı Görev 4'ünki: üç sipariş 100'den ve ücret 80
+/// Beklenti okuyucusu (<see cref="PaymentExpectationReader"/>; banka havalesi spec'i 2026-10-10 §2.1, §4.2, §5-5, §5-6(c),
+/// §15 "Beklentide ayrıca" ve "Küçülen küme"; S3a planı Görev 6-7, Karar 7-9): kişinin istek kayıtlarından kapsam başına
+/// beklenti, kalan, güvenilmezlik kolları, liste kuralı ve işaretler; havaleye göre tutar kuralı, varsayılan seçim, güncel
+/// borç ve <c>OrderSetReliable</c> (Görev 7). Kayıt varsayılanı Görev 4'ünki: üç sipariş 100'den ve ücret 80
 /// (PT 300, TBB 380, Net 380; istekte eşik 500, ücret 80, alıcı-öder false); yayın s0'da başlar, ilk istek t1 = s0 + 1 sa.
 /// Kişi aynı üretilmiş <c>GroupId</c>'deki IG ve TT satırıdır, okuma IG'den yapılır. Tahsisi ilk S3b, adımı S3d yazar;
 /// burada testler tohumlar. InMemory; sorguların SQL'e çevrilmesi <see cref="PaymentExpectationReaderRelationalTests"/>'te.
@@ -647,6 +648,198 @@ public sealed class PaymentExpectationReaderTests
         (await k.ReadAsync(T(5).AddMinutes(2))).LiveLease.Should().BeFalse("LeaseUntil ≤ şimdi: kira dolmuştur");
     }
 
+    /// <summary>
+    /// Varsayılan seçim (§4.2) önce §5-5'in tutar kuralıdır: uygun A (t1, kalan 200) ve B (t2, 300) ayrı yayınlarda, istekte
+    /// kargo kapalı. Havaleye eşit tek beklenti öne geçer (300 ⇒ B; en eskiden seçilseydi A da seçilirdi); tek eşit yoksa ve
+    /// bütün uygunların toplamı eşitse hepsi (500); kural seçmiyorsa uygunlar en eskiden başlayarak havale bitene dek (400 ⇒ A
+    /// ve B: A'dan sonra 200 kalır). Yalnız A uygunken 150 eşit değildir: <c>Mismatch</c>, kalanı metnin X'i, A seçili (eksik
+    /// ödeme). Uygun küme listenin sınırının dışındaki okunan kapsamları da kapsar (§4.2 "kişideki bütün asıl kayıtların",
+    /// §5-5 "bütün uygun beklentilerin toplamı"): 21. kapsamdaki uygun beklenti havaleye tek eşitse kural onu seçer, seçim boş
+    /// kalır (seçilen kayıt listede olmalıdır; en eskiye düşülmez); toplam onu da sayar, seçim listedeki payıdır.
+    /// </summary>
+    [Fact]
+    public async Task Varsayilan_secim_tam_esit_one_gecer_toplam_esitse_hepsi_degilse_en_eskiden()
+    {
+        using (var k = new Kit())
+        {
+            var a = k.AddLeaseInNewStream(T(1), count: 2);
+            var b = k.AddLeaseInNewStream(T(2), count: 3);
+
+            var x = await k.ReadAsync(Now, payment: 300m);
+
+            (x.Amount, x.SingleRemaining).Should().Be((AmountRuleOutcome.SingleEqual, (decimal?)null));
+            ShouldChoose(x, b);
+
+            x = await k.ReadAsync(Now, payment: 500m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.AllSumEqual);
+            ShouldChoose(x, a, b);
+
+            x = await k.ReadAsync(Now, payment: 400m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.Ambiguous);
+            ShouldChoose(x, a, b);
+        }
+
+        using (var k = new Kit())
+        {
+            var a = k.AddLeaseInNewStream(T(1), count: 2);
+
+            var x = await k.ReadAsync(Now, payment: 150m);
+
+            (x.Amount, x.SingleRemaining).Should().Be((AmountRuleOutcome.Mismatch, (decimal?)200m));
+            ShouldChoose(x, a);
+        }
+
+        using (var k = new Kit())
+        {
+            k.AddLeaseInNewStream(T(1), count: 2); // A (200): 21. kapsam, listenin dışında, süresi geçmemiş
+            for (var i = 0; i < PaymentExpectationReader.MaxScopes - 1; i++)
+            {
+                var closed = k.AddLeaseInNewStream(T(2 + i * 0.5), count: 1);
+                foreach (var order in k.OrdersOf(closed)) k.Cancel(order, T(2.25 + i * 0.5));
+            }
+            var b = k.AddLeaseInNewStream(T(12), count: 3);
+
+            var x = await k.ReadAsync(Now, payment: 200m);
+
+            x.Rows.Select(r => r.RecordId).Should().Equal(new[] { b },
+                "bütün siparişi iptal edilmiş 19 istek listelenmez ama kapsamları listede yer tutar; A 21. kapsamdır");
+            x.Amount.Should().Be(AmountRuleOutcome.SingleEqual, "listenin dışındaki uygun beklenti de tutar kuralına girer");
+            ShouldChoose(x);
+
+            x = await k.ReadAsync(Now, payment: 500m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.AllSumEqual, "toplam listenin dışındaki uygun beklentiyi de sayar");
+            ShouldChoose(x, b);
+        }
+    }
+
+    /// <summary>
+    /// İşaretli satırlar seçilmez (§4.2, §15 "varsayılan seçim"): süresi geçmiş, <c>cumulative</c>, siparişleri bağlı, ödenmiş
+    /// (kalan 0, bağsız siparişli) ve fazla ödenmiş görünen satır havaleye eşit olsa da seçilmez; uygun beklenti yoksa
+    /// <c>NoExpectation</c>. Yayınının başlangıcından bu yana kişiye tahsissiz ödeme onaylanmış istek uygundur (işaret açıklığı,
+    /// süreyi ve güvenilirliği değiştirmez; o ödemeyi §5-6 ayrıca sorar), kural onu seçer ama satır işaretli ve seçilmemiş gelir.
+    /// Tek istisna: yalnız kümesi değiştiği için güvenilmez olan istek (bir iptal) kişinin tek açık isteğiyse işaretli ama seçili
+    /// gelir; ikinci açık istek varken, süresi geçmiş olsa da, seçilmez.
+    /// </summary>
+    [Fact]
+    public async Task Isaretli_istekler_secilmez_yalniz_kumesi_degismis_tek_acik_secili()
+    {
+        using (var k = new Kit())
+        {
+            var expired = k.AddLeaseInNewStream(S0.AddDays(-20));
+            var cumulative = k.AddLease(k.AddOrders(), T(1), scope: PaymentRequestRules.CumulativeScope, threshold: null,
+                fee: null);
+            var bound = k.AddLeaseInNewStream(T(2));
+            foreach (var order in k.OrdersOf(bound)) k.Bind(order, T(2.5));
+            var paid = k.AddLeaseInNewStream(T(3));
+            k.Allocate(paid, 300m, T(3.5));
+            var overpaid = k.AddLeaseInNewStream(T(4));
+            k.Allocate(overpaid, 400m, T(4.5));
+
+            var x = await k.ReadAsync(Now, payment: 300m);
+
+            x.Rows.Select(r => r.RecordId).Should().Equal(expired, cumulative, bound, paid, overpaid);
+            Row(x, expired).Expired.Should().BeTrue();
+            Row(x, cumulative).Unreliable.Should().BeTrue();
+            Row(x, bound).PaidLooking.Should().BeTrue();
+            Row(x, paid).Should().BeEquivalentTo(new { Remaining = 0m, PaidLooking = true });
+            Row(x, overpaid).Should().BeEquivalentTo(new { Remaining = -100m, OverpaidLooking = true });
+            x.Rows.Should().OnlyContain(r => !r.Selected, "işaretli satırlar seçilmez");
+            (x.Amount, x.Chosen.Count, x.CurrentDebt, x.OrderSetReliable)
+                .Should().Be((AmountRuleOutcome.NoExpectation, 0, 0m, false), "uygun beklenti yok");
+        }
+
+        using (var k = new Kit())
+        {
+            var a = k.AddLease(k.AddOrders(), T(1));
+            k.AddApprovedPayment(k.Tt, T(0.5));
+
+            var x = await k.ReadAsync(Now, payment: 380m);
+
+            Row(x, a).Should().BeEquivalentTo(new { Unreliable = false, Expired = false, PaidLooking = true, Selected = false },
+                "yayınından bu yana kişiye tahsissiz ödeme onaylanmış istek işaretli ve seçilmemiş gelir");
+            x.Amount.Should().Be(AmountRuleOutcome.SingleEqual, "işaret uygunluğu değiştirmez");
+            ShouldChoose(x);
+        }
+
+        using (var k = new Kit())
+        {
+            var orders = k.AddOrders();
+            var a = k.AddLease(orders, T(1));
+            k.Cancel(orders[0], T(2));
+
+            var x = await k.ReadAsync(Now, payment: 280m);
+
+            Row(x, a).Should().BeEquivalentTo(new { Effective = 280m, Unreliable = true, Selected = true },
+                "yalnız kümesi değiştiği için güvenilmez tek açık istek işaretli ama seçili gelir");
+            ShouldChoose(x, a);
+            x.Amount.Should().Be(AmountRuleOutcome.NoExpectation, "güvenilmez istek uygun değildir");
+
+            var b = k.AddLeaseInNewStream(T(3), count: 2);
+            x = await k.ReadAsync(Now, payment: 280m);
+
+            Row(x, a).Selected.Should().BeFalse("ikinci açık istek varken seçilmez");
+            ShouldChoose(x, b);
+        }
+
+        using (var k = new Kit())
+        {
+            var old = k.AddLeaseInNewStream(S0.AddDays(-20));
+            var orders = k.AddOrders();
+            var a = k.AddLease(orders, T(1));
+            k.Cancel(orders[0], T(2));
+
+            var x = await k.ReadAsync(Now, payment: 280m);
+
+            Row(x, old).Should().BeEquivalentTo(new { Expired = true, Remaining = 300m });
+            Row(x, a).Selected.Should().BeFalse("süresi geçmiş açık istek de açıktır: A kişinin tek açık isteği değil");
+            (x.Amount, x.Chosen.Count).Should().Be((AmountRuleOutcome.NoExpectation, 0), "uygun beklenti yok");
+        }
+    }
+
+    /// <summary>
+    /// Güncel borç ve <c>OrderSetReliable</c> varsayılan seçimden (§2.6, §4.6.1-2; Karar 9): istek yokken seçim boş, borç 0,
+    /// <c>false</c>. Değişmemiş kümeli tek istek (H1, 380) tam eşit havaleyle seçilir: borç 380, <c>true</c>; eksik ödemede
+    /// (200) de seçilir ve <c>true</c>'dur (küme istekten bilinir, adım <c>Shortage</c>'la sorulur). Bir iptal kümeyi kurala
+    /// uyarak küçültür (H2, etkin 280): istek yalnız kümesi değiştiği için güvenilmez tek açık istektir, seçili gelir; ödeme
+    /// güncel borca eşitse (280) <c>true</c>, değilse (200) <c>false</c> (§2.6'nın lafzı, planın varsayılanı).
+    /// </summary>
+    [Fact]
+    public async Task Guncel_borc_ve_OrderSetReliable_varsayilan_secimden()
+    {
+        using var k = new Kit();
+
+        var none = await k.ReadAsync(Now);
+
+        (none.Chosen.Count, none.CurrentDebt, none.OrderSetReliable).Should().Be((0, 0m, false), "istek yok");
+
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+
+        var x = await k.ReadAsync(Now, payment: 380m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((380m, true), "değişmemiş küme (H1)");
+
+        x = await k.ReadAsync(Now, payment: 200m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((380m, true), "H1'de eksik ödemede de küme istekten bilinir");
+
+        k.Cancel(orders[0], T(2));
+        x = await k.ReadAsync(Now, payment: 280m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, true), "H2 ve ödeme güncel borca eşit");
+
+        x = await k.ReadAsync(Now, payment: 200m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, false), "H2'de ödeme güncel borca eşit değil (Karar 9)");
+    }
+
     /// <summary>Okuyucu DI kapsamından çözülür (kapsamlı bağımlılıkları ve <c>IOptions&lt;BankOptions&gt;</c>).</summary>
     [Fact]
     public void Okuyucu_DI_kapsamindan_cozulur()
@@ -660,6 +853,15 @@ public sealed class PaymentExpectationReaderTests
     private static ExpectationRow Row(PersonExpectations expectations, Guid record) =>
         expectations.Rows.Should().ContainSingle(r => r.RecordId == record).Which;
 
+    /// <summary>Varsayılan seçim verilen kayıtlardır, istek anı sırasıyla: <see cref="PersonExpectations.Chosen"/> ve
+    /// <c>Selected</c> satırlar aynı kayıtlar (kayıt verilmezse ikisi de boş).</summary>
+    private static void ShouldChoose(PersonExpectations expectations, params Guid[] records)
+    {
+        expectations.Chosen.Should().Equal(records);
+        expectations.Rows.Where(r => r.Selected).Select(r => r.RecordId).Should().Equal(records,
+            "satırların Selected'ı varsayılan seçimin kendisidir");
+    }
+
     /// <summary>Hiçbir işareti olmayan satır, verilen kalanla.</summary>
     private static object Unmarked(decimal remaining) => new
     {
@@ -672,7 +874,8 @@ public sealed class PaymentExpectationReaderTests
     /// </summary>
     private sealed class Kit : IDisposable
     {
-        /// <summary>Okumanın havale tutarı (Görev 7'nin seçimi kullanır; bu testler okumaz).</summary>
+        /// <summary>Okumanın varsayılan havale tutarı: tutar kuralı ve seçim buna göredir (Görev 7); Görev 6'nın testleri
+        /// onları okumaz.</summary>
         private const decimal Payment = 380m;
 
         private readonly LicenseDbContext _db = new(new DbContextOptionsBuilder<LicenseDbContext>()
@@ -705,14 +908,14 @@ public sealed class PaymentExpectationReaderTests
 
         public void Dispose() => _db.Dispose();
 
-        public Task<PersonExpectations> ReadAsync(DateTimeOffset now, int ttlDays = 14) =>
+        public Task<PersonExpectations> ReadAsync(DateTimeOffset now, int ttlDays = 14, decimal payment = Payment) =>
             new PaymentExpectationReader(
                     _db,
                     new PaymentPersonResolver(_db, new CustomerIdResolver(_db)),
                     new CustomerIdResolver(_db),
                     new BankPaymentTraces(_db),
                     Options.Create(new BankOptions { ExpectationTtlDays = ttlDays }))
-                .ReadAsync(LicenseId, Ig, Payment, now, CancellationToken.None);
+                .ReadAsync(LicenseId, Ig, payment, now, CancellationToken.None);
 
         public Guid AddStream(DateTimeOffset startedAt)
         {
@@ -784,6 +987,19 @@ public sealed class PaymentExpectationReaderTests
             _db.SaveChanges();
             return record.Id;
         }
+
+        /// <summary>Yeni yayında (istekten yarım saat önce başlar) o yayının <paramref name="count"/> siparişiyle (100'den) kira
+        /// (kaydeder); istekte kargo kapalı: tutar Σ fiyat. Kayıt Id'si; siparişleri <see cref="OrdersOf"/>.</summary>
+        public Guid AddLeaseInNewStream(DateTimeOffset at, int count = 3)
+        {
+            var stream = AddStream(at.AddMinutes(-30));
+            var orders = Enumerable.Range(0, count).Select(_ => AddOrder(stream: stream)).ToArray();
+            return AddLease(orders, at, scope: SessionScope(stream), threshold: null, fee: null);
+        }
+
+        /// <summary>Kaydın istekteki siparişleri.</summary>
+        public Guid[] OrdersOf(Guid record) =>
+            _db.PaymentRequestRecordOrders.Where(o => o.RecordId == record).Select(o => o.OrderId).ToArray();
 
         /// <summary>Kirasız kayıt (geri doldurma; kaydeder): istek anı istemcinin, kapanış anı sunucunun alış anı
         /// (verilmezse istek anı); PT, TBB, istekteki fiyat ve kargo değerleri boş.</summary>
