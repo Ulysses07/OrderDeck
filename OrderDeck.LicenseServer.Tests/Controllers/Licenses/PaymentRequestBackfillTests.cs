@@ -406,10 +406,10 @@ public sealed class PaymentRequestBackfillTests : IClassFixture<ApiFactory>, ICl
     // ── İstekteki fiyat ve kargo değerleri (banka havalesi S3a) ──────────────
 
     /// <summary>
-    /// Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): istekteki fiyatı ve kargo değerlerini yalnız kiranın ilk yazımı
-    /// yazar. <c>begin</c>'in yeniden oynatması ikinci satır yazmaz, kayda dokunmaz (arada ayar ve fiyat değişse de);
-    /// geri doldurma (kirasız kayıt) dördünü de boş bırakır: istek anındaki değer bilinemez, kirasız kaydın tutarı ve
-    /// kümesi doğrulanmadı.
+    /// (koruma) Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): istekteki fiyatı ve kargo değerlerini yalnız kiranın
+    /// ilk yazımı yazar. <c>begin</c>'in yeniden oynatması ikinci satır yazmaz, kayda dokunmaz (arada ayar ve fiyat
+    /// değişse de); geri doldurma (kirasız kayıt) dördünü de boş bırakır: istek anındaki değer bilinemez, kirasız
+    /// kaydın tutarı ve kümesi doğrulanmadı.
     /// </summary>
     [Fact]
     public async Task Yeniden_oynatma_ve_geri_doldurma_yeni_alanlari_yazmaz()
