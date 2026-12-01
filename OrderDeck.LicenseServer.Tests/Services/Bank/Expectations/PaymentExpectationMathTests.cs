@@ -180,6 +180,7 @@ public sealed class PaymentExpectationMathTests
         back.WithStep(bound).Remaining(paid).Should().Be(0m);
         back.WithStep(bound with { StepLive = false }).Remaining(paid).Should().Be(50m);
         back.WithStep(bound with { BoundShipmentId = null, BoundSetAt = null }).Remaining(paid).Should().Be(50m);
+        back.WithStep(bound with { BoundShipmentId = null }).Remaining(paid).Should().Be(50m);
         back.WithStep(bound with { BoundSetAt = null }).Remaining(paid).Should().Be(50m);
         back.WithStep(bound with { RecordId = null }).Remaining(paid).Should().Be(0m);
         back.WithStep(bound with { PriceAtApproval = 80m }).WithStep(bound).Remaining(paid).Should().Be(0m);
