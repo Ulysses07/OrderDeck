@@ -63,6 +63,15 @@ public enum AmountRuleOutcome
 }
 
 /// <summary>
+/// Tutar kuralının seçtiği bir beklenti (§5-5; <see cref="PersonExpectations.RulePick"/>): ilk değerlendirme olayı kuralın
+/// seçeceği beklentileri kaydeder (§2.6, §11.4).
+/// </summary>
+/// <param name="RecordId">İstek kaydı; tahsislerin <c>ExpectationId</c>'si.</param>
+/// <param name="Version">Kaydın jetonu (<see cref="PaymentRequestRecord.Version"/>).</param>
+/// <param name="Remaining">Kuralın kullandığı kalan: uygun beklentinin kalanı her zaman dolu ve 0'dan büyüktür.</param>
+public sealed record PickedExpectation(Guid RecordId, int Version, decimal Remaining);
+
+/// <summary>
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
 /// </summary>
 /// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
@@ -80,10 +89,16 @@ public enum AmountRuleOutcome
 /// <param name="SingleRemaining">Tek uygun beklentinin kalanı, havaleye eşit değilse
 /// (<see cref="AmountRuleOutcome.Mismatch"/>; <c>AmountMismatch</c> metninin X'i); öbür sonuçlarda boş.</param>
 /// <param name="Chosen">Varsayılan seçimin kayıtları (§4.2), istek anı (eşitlikte Id) sırasıyla: <c>Selected</c> satırlar.
-/// Yalnız listenin satırlarıdır; tutar kuralının seçtiği kayıt listede değilse ya da işaretliyse burada yoktur.</param>
+/// Yalnız listenin satırlarıdır; tutar kuralının seçtiği kayıt listede değilse ya da işaretliyse burada yoktur. Kuralın kendi
+/// seçimi <see cref="PersonExpectations.RulePick"/>'tedir.</param>
 /// <param name="CurrentDebt">Seçimin güncel borcu (<see cref="PaymentExpectationMath.CurrentDebt"/>); boş seçimde 0.</param>
 /// <param name="OrderSetReliable">Seçimin sipariş kümesi kargoya kart açılmadan, kendiliğinden bağlanabilir mi
 /// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçimde <c>false</c>, Karar 9).</param>
+/// <param name="RulePick">§5-5'in tutar kuralının kendi seçimi, ölçüm için (§2.6, §11.4: ilk değerlendirme olayı kuralın
+/// seçeceği beklentileri kaydeder): <see cref="AmountRuleOutcome.SingleEqual"/>'da havaleye eşit tek uygun beklenti,
+/// <see cref="AmountRuleOutcome.AllSumEqual"/>'da bütün uygun beklentiler (listenin sınırı dışındakiler dahil); öbür
+/// sonuçlarda ve okunacak kapsam yokken boş. İstek anı (eşitlikte kayıt Id'si) sırasıyla, <c>Chosen</c> ile aynı kural.
+/// Listenin sınırı ve işaret süzmez: <c>Chosen</c>'dan farkı budur.</param>
 public sealed record PersonExpectations(
     PersonRef Person,
     IReadOnlyList<ExpectationRow> Rows,
@@ -95,7 +110,8 @@ public sealed record PersonExpectations(
     decimal? SingleRemaining,
     IReadOnlyList<Guid> Chosen,
     decimal CurrentDebt,
-    bool OrderSetReliable);
+    bool OrderSetReliable,
+    IReadOnlyList<PickedExpectation> RulePick);
 
 /// <summary>
 /// Kişinin istek kayıtlarından beklentiler, kalanlar, "Evet" listesi ve havaleye göre varsayılan seçim (banka havalesi spec'i
@@ -170,9 +186,11 @@ public sealed record PersonExpectations(
 /// <c>OrderSetUnknown</c>'a düşerdi. Süresi geçmiş açık istek de açıktır (tasarım ikisini birlikte isterken "açık ve süresi
 /// geçmemiş" der): hangi isteğin ödendiği belirsizken seçili gelmez. Açık istekler okunan kapsamlarda sayılır: listenin
 /// sınırı dışında kalıp en yeni isteğinin süresi geçmiş kapsamlar okunmaz (Karar 8j), oradaki açık istek istisnayı
-/// engellemez. Güncel borç seçimin kalanlarından (<see cref="PaymentExpectationMath.CurrentDebt"/>),
-/// <c>OrderSetReliable</c> seçimden ve havaleden hesaplanır (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş
-/// seçim <c>false</c>).</para>
+/// engellemez. Kuralın kendi seçimi (<see cref="PersonExpectations.RulePick"/>) ölçüm içindir (§2.6, §11.4: ilk
+/// değerlendirme olayı kuralın seçeceği beklentileri kaydeder), listenin sınırı ve işaret onu süzmez; varsayılan seçim
+/// ekranındır, güncel borç ve <c>OrderSetReliable</c> ondan hesaplanır (§2.6 "varsayılan seçimin sipariş kümesi"). Güncel
+/// borç seçimin kalanlarından (<see cref="PaymentExpectationMath.CurrentDebt"/>), <c>OrderSetReliable</c> seçimden ve
+/// havaleden hesaplanır (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçim <c>false</c>).</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -249,10 +267,14 @@ public sealed class PaymentExpectationReader(
             e.Session is { } session && approvals.Any(approvedAt => approvedAt >= read.StreamStart(session));
         bool LooksPaid(Evaluation e) => e.OrdersBound || (e.Remaining <= 0m && e.HasUnboundOrder) || PaidSinceStream(e);
 
-        // Tutar kuralının uygunları okunan bütün kapsamlardandır; seçim yalnız listenin işaretsiz satırlarındandır (sınıf
-        // özeti, "Tutar kuralı ve varsayılan seçim").
+        // Tutar kuralının uygunları okunan bütün kapsamlardandır; kuralın kendi seçimi (ölçüm) süzülmeden verilir, varsayılan
+        // seçim yalnız listenin işaretsiz satırlarındandır (sınıf özeti, "Tutar kuralı ve varsayılan seçim"). Uygunun kalanı
+        // doludur (Evaluation.Eligible).
         var eligible = listable.Where(e => e.Eligible).ToList();
         var (amount, singleRemaining, picked) = AmountRule(eligible, payment);
+        var rulePick = picked
+            .Select(e => new PickedExpectation(e.Record.Id, e.Record.Version, e.Remaining.GetValueOrDefault()))
+            .ToList();
         var selection = DefaultSelection(
             listable, eligible, picked, payment, e => inList.Contains(e.Record.Id) && !LooksPaid(e));
         var chosen = selection.Select(e => e.Record.Id).ToList();
@@ -287,14 +309,16 @@ public sealed class PaymentExpectationReader(
             chosen,
             currentDebt,
             PaymentExpectationMath.OrderSetReliable(
-                selection.Select(e => (e.Record, e.Amounts)).ToList(), payment, currentDebt));
+                selection.Select(e => (e.Record, e.Amounts)).ToList(), payment, currentDebt),
+            rulePick);
     }
 
     /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
     /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>.</summary>
     private static PersonExpectations NoRequests(PersonRef person, bool liveLease) =>
         new(person, [], liveLease, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false, UnallocatedSinceStream: false,
-            AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false);
+            AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false,
+            RulePick: []);
 
     /// <summary>
     /// §5-5'in tutar kuralı (Karar 7), uygun beklentilerin kalanları üzerinden, kuruşu kuruşuna: havaleye eşit tam olarak bir

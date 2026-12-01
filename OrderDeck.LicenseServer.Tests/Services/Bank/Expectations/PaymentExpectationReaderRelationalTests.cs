@@ -137,6 +137,7 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
         actual.Person.Members.Should().BeEquivalentTo(expected.Person.Members);
         actual.Rows.Should().Equal(expected.Rows);
         actual.Chosen.Should().Equal(expected.Chosen);
+        actual.RulePick.Should().Equal(expected.RulePick);
         (actual.LiveLease, actual.AnyOpenUnreliable, actual.RequestedAgainAfterPayment, actual.UnallocatedSinceStream,
                 actual.Amount, actual.SingleRemaining, actual.CurrentDebt, actual.OrderSetReliable)
             .Should().Be((expected.LiveLease, expected.AnyOpenUnreliable, expected.RequestedAgainAfterPayment,
