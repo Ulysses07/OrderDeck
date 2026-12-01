@@ -447,7 +447,8 @@ public sealed class BankModelTests
     }
 
     /// <summary>İstekteki fiyat ve kargo değerleri (S3a; spec §4.6.1-2, §14): değeri <c>begin</c> yazar, boş = S3a öncesi kira,
-    /// kirasız kayıt ya da geri alma penceresi. Geri doldurma yok: S3a öncesi kayıtta değer bilinemez.</summary>
+    /// kirasız kayıt ya da geri alma penceresi; eşik ve ücret istek anında kargo kapalıyken de boş. Geri doldurma yok: S3a öncesi
+    /// kayıtta değer bilinemez.</summary>
     [Theory]
     [InlineData(typeof(PaymentRequestRecordOrder), nameof(PaymentRequestRecordOrder.PriceAtRequest))]
     [InlineData(typeof(PaymentRequestRecord), nameof(PaymentRequestRecord.ShippingThresholdAtRequest))]
