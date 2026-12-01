@@ -2556,6 +2556,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
 
+                    b.Property<bool?>("RecipientPaysAtRequest")
+                        .HasColumnType("bit");
+
                     b.Property<Guid>("ReplicaId")
                         .HasColumnType("uniqueidentifier");
 
@@ -2570,8 +2573,16 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
 
+                    b.Property<decimal?>("ShippingFeeAtRequest")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
                     b.Property<int?>("ShippingSettingsVersion")
                         .HasColumnType("int");
+
+                    b.Property<decimal?>("ShippingThresholdAtRequest")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
 
                     b.Property<DateTimeOffset>("StartedAt")
                         .HasColumnType("datetimeoffset");
@@ -2611,6 +2622,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.Property<Guid>("LicenseId")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal?>("PriceAtRequest")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
 
                     b.HasKey("RecordId", "OrderId");
 
@@ -2709,7 +2724,7 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
 
-                    b.Property<Guid>("RecordId")
+                    b.Property<Guid?>("RecordId")
                         .HasColumnType("uniqueidentifier");
 
                     b.HasKey("StepId", "OrderId");

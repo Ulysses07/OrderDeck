@@ -132,8 +132,10 @@ public sealed class PaymentShipmentStepOrder
 
     public Guid LicenseId { get; set; }
 
-    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız.</summary>
-    public Guid RecordId { get; set; }
+    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız. Boş hâlini S3d yazar; boş
+    /// bırakılabilmesi önce gelir (S3a), yoksa S3d geri alınınca önceki imaj o satırda düşerdi (spec §14). İlk okuyanı
+    /// güvenilmezlik kuralıdır (§2.1).</summary>
+    public Guid? RecordId { get; set; }
 
     /// <summary>Onay anındaki fiyat: sonradan düzeltilen siparişin ödendiği fiyat budur.</summary>
     public decimal PriceAtApproval { get; set; }

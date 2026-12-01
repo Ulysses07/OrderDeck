@@ -180,7 +180,10 @@ public sealed class SalesSyncS3PaymentRequestsMigrationTests
         foreach (var table in NewTables)
             (await ScalarAsync<int>(conn, $"SELECT COUNT(*) FROM {table}")).Should().Be(0, $"göç {table}'a veri yazmaz");
 
-        // 8. EF modeli şemayla aynı: S3 imajı kaydı üyeleri ve siparişleriyle yazıp okuyabiliyor.
+        // 8. EF modeli: kayıt üyeleri ve siparişleriyle yazılıp okunabiliyor. Sonraki göç bu tablolara sütun ekledi (S3a):
+        //    bugünkü model yalnız son şemada yazar, açılıştaki Migrate() de zincirin tamamını uygular (emsal
+        //    CustomerProjectionUniqueIdentityMigrationTests). Yukarıdaki iddialar S3 hedefinin şemasında kaldı.
+        await migrator.MigrateAsync();
         var recordId = Guid.NewGuid();
         var ownerId = Guid.NewGuid().ToString("N");
         var rawMemberId = $"yerel-{Guid.NewGuid():N}";
@@ -230,6 +233,9 @@ public sealed class SalesSyncS3PaymentRequestsMigrationTests
         var connectionString = await _sql.CreateDatabaseAsync();
         await using var db = NewContext(connectionString);
         await db.GetService<IMigrator>().MigrateAsync(Migrations(db).Target);
+        // Sonraki göç bu tablolara sütun ekledi (S3a): bugünkü model kaydı yalnız son şemada yazar (emsal
+        // CustomerProjectionUniqueIdentityMigrationTests). İndeksin kendisi S3 hedefindeki gibi kalır.
+        await db.GetService<IMigrator>().MigrateAsync();
         await using var conn = new SqlConnection(connectionString);
         await conn.OpenAsync();
         var licenseId = await InsertLicenseAsync(conn);

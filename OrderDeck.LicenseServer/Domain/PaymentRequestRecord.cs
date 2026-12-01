@@ -94,6 +94,18 @@ public sealed class PaymentRequestRecord
     /// <summary>Tutarın hesaplandığı lisans kargo ayarı sürümü (<see cref="LicenseShippingSettings.Version"/>).</summary>
     public int? ShippingSettingsVersion { get; set; }
 
+    /// <summary>İstek anındaki ücretsiz kargo eşiği (<see cref="LicenseShippingSettings.FreeShippingThreshold"/>; banka havalesi
+    /// spec'i 2026-10-10 §4.6.1-2): değeri <c>begin</c> yazar. Boş: S3a öncesi kira, kirasız kayıt ya da geri alma penceresi.</summary>
+    public decimal? ShippingThresholdAtRequest { get; set; }
+
+    /// <summary>İstek anındaki kargo ücreti ayarı (<see cref="LicenseShippingSettings.ShippingFee"/>; kayda hesaplanan ücret
+    /// değil): değeri <c>begin</c> yazar. Boşu <see cref="ShippingThresholdAtRequest"/> gibi.</summary>
+    public decimal? ShippingFeeAtRequest { get; set; }
+
+    /// <summary>İstekteki alıcı-öder değeri (<c>begin</c>'in <c>recipientPays</c>'i). Boşu
+    /// <see cref="ShippingThresholdAtRequest"/> gibi.</summary>
+    public bool? RecipientPaysAtRequest { get; set; }
+
     /// <summary>Kanonik isteğin SHA-256 özeti: yeniden oynatma ile <c>content-conflict</c>'i ayırır (§6.4-a).</summary>
     public byte[] RequestHash { get; set; } = [];
 
