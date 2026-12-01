@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
@@ -56,9 +57,10 @@ public sealed class PaymentMatcherTests
         return t;
     }
 
-    private static void IbanMemory(LicenseDbContext db, Guid lic, Guid customerId, string hash, DateTimeOffset? lastConfirmedAt = null)
+    private static void IbanMemory(LicenseDbContext db, Guid lic, Guid customerId, string hash, DateTimeOffset? lastConfirmedAt = null,
+        IbanMemorySource source = IbanMemorySource.ManualMatch)
     {
-        db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = customerId, IbanHash = hash, IbanMasked = "TR..", LearnedFrom = IbanMemorySource.ManualMatch, CreatedAt = DateTimeOffset.UtcNow, LastConfirmedAt = lastConfirmedAt });
+        db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = customerId, IbanHash = hash, IbanMasked = "TR..", LearnedFrom = source, CreatedAt = DateTimeOffset.UtcNow, LastConfirmedAt = lastConfirmedAt });
         db.SaveChanges();
     }
 
@@ -869,6 +871,143 @@ public sealed class PaymentMatcherTests
         PaymentMatcher.MaxCandidatePersons.Should().Be(5);
         (await matcher.CandidatePersonsAsync(tx, CancellationToken.None)).Should().Equal(
             new[] { p.Id }.Concat(others.Take(PaymentMatcher.MaxCandidatePersons - 1).Select(c => c.Id)));
+    }
+
+    // ── Hesap ve kayıt (S3a Görev 9): ComputeAsync hesaplar; satırı okumaz, izleyiciye dokunmaz, kaydetmez. MatchAsync = satır + kilit
+    //    + hesap + Apply + kayıt, bugünkü gibi. Karar katmanı (Görev 10-11) hesabı, gap planını ve kararı tek SaveChanges'te yazar.
+
+    [Fact]
+    public async Task Hesap_kaydetmez_kayit_ayni_alanlari_yazar()
+    {
+        // Hesap izleyiciye dokunmaz, satır yazmaz. Gölge yolu aynı hesabı satıra yazar: öneri, katman, güven, kanıt, durum ve IBAN
+        // desteği hesabınkiyle aynı, sürüm 2. Dört dal: kullanıcı adı ve IBAN (0.98), çelişki, sinyal yok, dışlanan kod (dışlama
+        // nedeni hesapta da). Yeniden değerlendirme eki hesapta da sondadır.
+        using var db = NewDb(); var lic = Guid.NewGuid();
+        var c = Customer(db, lic, "ornek_musteri34"); Customer(db, lic, "mehmet_k");
+        var hash = NewHash();
+        IbanMemory(db, lic, c.Id, hash);
+        BankTransaction[] txs =
+        [
+            Incoming(db, lic, "HAVALE ornek_musteri34", hash),
+            Incoming(db, lic, "HAVALE mehmet_k", hash),
+            Incoming(db, lic, "EFT GELEN aciklamasiz"),
+            Incoming(db, lic, "Firma:1234 (ornek_musteri34) POS", code: "CCP"),
+        ];
+        db.ChangeTracker.Clear();
+        var matcher = Matcher(db);
+
+        var computed = new List<MatchComputation>();
+        foreach (var tx in txs) computed.Add(await matcher.ComputeAsync(tx, null, CancellationToken.None));
+        var reeval = await matcher.ComputeAsync(txs[1], PaymentMatcher.ReevaluationEvidenceSuffix, CancellationToken.None);
+
+        db.ChangeTracker.Entries().Should().BeEmpty("hesap izleyiciye dokunmaz");
+        (await db.PaymentMatches.CountAsync()).Should().Be(0, "hesap satır yazmaz");
+        computed.Select(r => (r.Status, r.ProposedWpfCustomerId, r.Layer, r.Confidence, r.Evidence, r.SupportedByIbanMemory, r.Exclusion))
+            .Should().Equal(
+                (PaymentMatchStatus.Proposed, (Guid?)c.Id, PaymentMatchLayer.UsernameInDescription, PaymentMatcher.BothConfidence,
+                    "username=ornekmusteri34;iban-memory", true, (string?)null),
+                (PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, "conflict:username=mehmetk,iban-memory", false,
+                    (string?)null),
+                (PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, "no-signal", false, (string?)null),
+                (PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, "excluded:CCP", false, (string?)"CCP"));
+        reeval.Evidence.Should().Be("conflict:username=mehmetk,iban-memory" + PaymentMatcher.ReevaluationEvidenceSuffix);
+
+        for (var i = 0; i < txs.Length; i++)
+        {
+            var m = await matcher.MatchAsync(txs[i], CancellationToken.None);
+            var expected = computed[i];
+            (m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.Evidence, m.SupportedByIbanMemory, m.MatcherVersion).Should().Be(
+                (expected.Status, expected.ProposedWpfCustomerId, expected.Layer, expected.Confidence, expected.Evidence,
+                    expected.SupportedByIbanMemory, (int?)PaymentMatcher.PersonLevelVersion), $"hareket {i}: kayıt hesabın alanlarını yazar");
+        }
+        (await matcher.ReevaluateAsync(txs[1], CancellationToken.None)).Evidence.Should().Be(reeval.Evidence);
+    }
+
+    [Fact]
+    public async Task IBAN_kumesi_kisinin_BankConfirm_bagini_bilir()
+    {
+        // Koşul 3 (tasarım §5.1; S3a planı Karar 7): önerinin kişisinin bu IBAN'daki sayılan bağlarından biri BankConfirm mı. Kişi
+        // düzeyidir: BankConfirm bağı kişinin öbür satırında (TT) olsa da öneri satırı (IG) onu bilir. Sayılmayan bağ (geçici kopyada;
+        // sınıf özeti, "IBAN kümesi") kaynağıyla da sayılmaz. Öneri yoksa yanlış; küme kişi sayısını taşır.
+        using var db = NewDb(); var lic = Guid.NewGuid();
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = Customer(db, lic, "ornek_musteri34", groupId: group, platform: "instagram");
+        var tt = Customer(db, lic, "baska_hesap77", groupId: group, platform: "tiktok");
+        var other = Customer(db, lic, "mehmet_k");
+        var confirmed = NewHash(); var human = NewHash(); var viaCopy = NewHash(); var shared = NewHash();
+        IbanMemory(db, lic, ig.Id, confirmed, source: IbanMemorySource.HumanApproval);
+        IbanMemory(db, lic, tt.Id, confirmed, source: IbanMemorySource.BankConfirm);
+        IbanMemory(db, lic, ig.Id, human, source: IbanMemorySource.HumanApproval);
+        IbanMemory(db, lic, tt.Id, human, source: IbanMemorySource.HumanApproval);
+        IbanMemory(db, lic, ig.Id, viaCopy, source: IbanMemorySource.HumanApproval);
+        IbanMemory(db, lic, Copy(db, lic, tt.Id, provisional: true).Id, viaCopy, source: IbanMemorySource.BankConfirm);
+        IbanMemory(db, lic, ig.Id, shared, source: IbanMemorySource.HumanApproval);
+        IbanMemory(db, lic, other.Id, shared, source: IbanMemorySource.BankConfirm);
+        var matcher = Matcher(db);
+        Task<MatchComputation> ComputeForAsync(string description, string hash)
+            => matcher.ComputeAsync(Incoming(db, lic, description, hash), null, CancellationToken.None);
+
+        var both = await ComputeForAsync("HAVALE ornek_musteri34", confirmed);
+        var ibanOnly = await ComputeForAsync("EFT GELEN aciklamasiz", confirmed);
+        var onlyHuman = await ComputeForAsync("HAVALE ornek_musteri34", human);
+        var uncounted = await ComputeForAsync("HAVALE ornek_musteri34", viaCopy);
+        var noProposal = await ComputeForAsync("EFT GELEN aciklamasiz", shared);
+
+        var person = PaymentPersonKey.ForCanonical(ig.Id, group);
+        (both.ProposedWpfCustomerId, both.ProposedPersonKey, both.IbanPersonCount, both.ProposedPersonHasBankConfirm).Should().Be(
+            ((Guid?)ig.Id, person, 1, true), "IG bağı HumanApproval, TT bağı BankConfirm: kişinin bağlarından biri BankConfirm");
+        (ibanOnly.ProposedPersonKey, ibanOnly.Layer, ibanOnly.IbanPersonCount, ibanOnly.ProposedPersonHasBankConfirm).Should().Be(
+            (person, PaymentMatchLayer.IbanMemory, 1, true), "yalnız IBAN'a dayanan öneride de");
+        (onlyHuman.ProposedWpfCustomerId, onlyHuman.IbanPersonCount, onlyHuman.ProposedPersonHasBankConfirm).Should().Be(
+            ((Guid?)ig.Id, 1, false), "yalnız HumanApproval");
+        (uncounted.ProposedWpfCustomerId, uncounted.IbanPersonCount, uncounted.ProposedPersonHasBankConfirm).Should().Be(
+            ((Guid?)ig.Id, 1, false), "geçici kopyadaki BankConfirm bağı sayılmaz");
+        (noProposal.ProposedWpfCustomerId, noProposal.ProposedPersonKey, noProposal.IbanPersonCount, noProposal.ProposedPersonHasBankConfirm)
+            .Should().Be(((Guid?)null, (string?)null, 2, false), "öneri yok: iki kişilik küme, birinin BankConfirm bağı kimseye yazılmaz");
+    }
+
+    [Fact]
+    public async Task Adaylar_hesapla_ayni_gecisten_gelir()
+    {
+        // (koruma) Adaylar hesabın geçişinden gelir (CandidatePersonsAsync = ComputeAsync.Candidates): S2b aday testlerinin listeleri
+        // değişmez, hesap da aynısını verir. Kurulum o testlerinkidir: ortak IBAN kullanıcı adının kişisini içerir ya da kullanıcı adı
+        // yok (son doğrulamaya göre), kullanıcı adı küme dışında, aynı kişinin iki bağı, en çok beş kişi; dışlanan harekette ve kullanıcı
+        // adı birden çok kişiye düşünce aday yok.
+        using var db = NewDb(); var lic = Guid.NewGuid();
+        var p = Customer(db, lic, "ornek_musteri34"); var q = Customer(db, lic, "mehmet_k");
+        Customer(db, lic, "ornek_musteri");
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = Customer(db, lic, "deneme_hesap55", groupId: group, platform: "instagram");
+        var tt = Customer(db, lic, "baska_hesap77", groupId: group, platform: "tiktok");
+        var now = DateTimeOffset.UtcNow;
+        var shared = NewHash(); var single = NewHash(); var person = NewHash(); var crowd = NewHash();
+        IbanMemory(db, lic, q.Id, shared, now.AddDays(-2)); IbanMemory(db, lic, p.Id, shared, now.AddDays(-10));
+        IbanMemory(db, lic, q.Id, single);
+        IbanMemory(db, lic, tt.Id, person, now.AddDays(-2)); IbanMemory(db, lic, ig.Id, person, now.AddDays(-10));
+        IbanMemory(db, lic, p.Id, crowd, now.AddDays(-30));
+        var others = Enumerable.Range(1, 6).Select(day =>
+        {
+            var c = Customer(db, lic, $"hesap_{Guid.NewGuid():N}");
+            IbanMemory(db, lic, c.Id, crowd, now.AddDays(-day));
+            return c.Id;
+        }).ToList();
+        (BankTransaction Tx, Guid[] Expected, string Case)[] cases =
+        [
+            (Incoming(db, lic, "HAVALE ornek_musteri34", shared), [p.Id, q.Id], "küme kullanıcı adının kişisini içeriyor"),
+            (Incoming(db, lic, "EFT GELEN aciklamasiz", shared), [q.Id, p.Id], "kullanıcı adı yok: son doğrulamaya göre"),
+            (Incoming(db, lic, "HAVALE ornek_musteri34", single), [p.Id, q.Id], "kullanıcı adı küme dışında: önce onun kişisi"),
+            (Incoming(db, lic, "EFT GELEN aciklamasiz", person), [tt.Id], "aynı kişinin iki bağı tek kişi, en yeni bağın satırı"),
+            (Incoming(db, lic, "HAVALE ornek_musteri34", crowd), [p.Id, .. others.Take(PaymentMatcher.MaxCandidatePersons - 1)],
+                "en çok beş kişi, kullanıcı adının kişisi ilk"),
+            (Incoming(db, lic, "HAVALE ornek_musteri34", shared, code: "CCP"), [], "dışlanan hareket"),
+            (Incoming(db, lic, "HAVALE ornek musteri 34", shared), [], "kullanıcı adı birden çok kişiye düşüyor"),
+        ];
+        var matcher = Matcher(db);
+
+        foreach (var (tx, expected, @case) in cases)
+            (await matcher.CandidatePersonsAsync(tx, CancellationToken.None)).Should().Equal(expected, @case);
+        foreach (var (tx, expected, @case) in cases)
+            (await matcher.ComputeAsync(tx, null, CancellationToken.None)).Candidates.Should().Equal(expected, $"hesap: {@case}");
     }
 
     [Theory]

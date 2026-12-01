@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperPayments;
@@ -1888,6 +1889,170 @@ public sealed class PaymentMatchReconcilerTests
         (await RowAsync(db, tx)).PaymentId.Should().BeNull("bağ kalkar");
         (await db.PaymentMatchGaps.CountAsync()).Should().Be(0, "banka ödemesine gap açılmaz");
     }
+
+    // ---- Plan ve bağ (S3a Görev 9): değerlendirme gap çözümünün seçimini yazmadan okur, doğrulanmış bağı kendi kaydında kurar ----
+
+    [Fact]
+    public async Task Gap_plani_yazmaz_TryResolveGapin_bagladigi_dekontu_doner()
+    {
+        // Değerlendirme (Görev 10-11) önce planlar, bağı kararla aynı SaveChanges'te kurar: plan izleyiciye ve DB'ye dokunmaz (satır,
+        // gap, IBAN bağı). Gölge yolu (TryResolveGapAsync) aynı seçimle aynı dekontu bağlar; bağlanmış hareketin planı yoktur.
+        using var db = NewDb(); var s = SeedShopper(db);
+        var paidAt = DateTimeOffset.UtcNow.AddHours(-5);
+        var payment = Approved(db, s.LicenseId, s.ShopperId, 750m, paidAt);
+        var recon = Recon(db);
+        await recon.ReconcileApprovalAsync(payment, CancellationToken.None);
+        var gap = await db.PaymentMatchGaps.AsNoTracking().SingleAsync();
+        var late = Tx(db, s.LicenseId, 750m, paidAt.AddHours(4), "HAVALE ornek_musteri34", Hasher.HashIban(BankHasherTests.TestIban()));
+        db.ChangeTracker.Clear();
+
+        var plan = await recon.PlanGapAsync(late, CancellationToken.None);
+
+        var expected = new GapPlan(gap.Id, payment.Id, payment.PayerName, s.WpfCustomerId);
+        plan.Should().Be(expected);
+        db.ChangeTracker.Entries().Should().BeEmpty("plan izleyiciye dokunmaz");
+        (await db.PaymentMatchGaps.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull("plan gap'i kapatmaz");
+        (await db.PaymentMatches.CountAsync()).Should().Be(0, "plan satır yazmaz");
+        (await db.CustomerIbanMemories.CountAsync()).Should().Be(0, "plan IBAN öğretmez");
+
+        await recon.TryResolveGapAsync(late, CancellationToken.None);
+
+        var resolved = await db.PaymentMatchGaps.AsNoTracking().SingleAsync();
+        (resolved.Id, resolved.ResolvedBankTransactionId).Should().Be((expected.GapId, (Guid?)late.Id));
+        var m = await RowAsync(db, late);
+        (m.PaymentId, m.ActualWpfCustomerId, m.Status).Should().Be(
+            ((Guid?)expected.PaymentId, (Guid?)expected.ReceiptCustomerId, PaymentMatchStatus.ConfirmedByHuman),
+            "gölge yolu planın dekontunu bağlar");
+        (await db.CustomerIbanMemories.AsNoTracking().SingleAsync()).SourceBankTransactionId.Should().Be(late.Id);
+        (await recon.PlanGapAsync(late, CancellationToken.None)).Should().BeNull("bağlanmış hareketin planı yok");
+    }
+
+    [Fact]
+    public async Task Dogrulama_onerinin_kisisi_ya_da_gonderen_adi()
+    {
+        // Bağ doğrulanmış mı (tasarım §4.4; sınıf özeti, "Onay IBAN'ı yalnız doğrulanmış bağdan öğretir"): öneri dekontun kişisini
+        // gösteriyorsa (kişi düzeyi satırda kişinin öbür satırı da) ya da gönderen adının token'ları açıklamada geçiyorsa. Yalnız tutar ve
+        // zamana dayanan bağ doğrulanmış değildir. Satır değerlendirmedeki gibi hesaplanır, kaydedilmez (ComputeAsync + Apply).
+        using var db = NewDb(); var a = SeedTwoRowPerson(db);
+        var other = OtherCustomer(db, a.Tt.LicenseId, "mehmet_k");
+        var when = DateTimeOffset.UtcNow.AddHours(-2);
+        var recon = Recon(db);
+        async Task<(PaymentMatch Row, BankTransaction Tx)> ComputedAsync(string description)
+        {
+            var tx = Tx(db, a.Tt.LicenseId, 440m, when, description);
+            var row = new PaymentMatch { Id = Guid.NewGuid(), LicenseId = tx.LicenseId, BankTransactionId = tx.Id, CreatedAt = DateTimeOffset.UtcNow };
+            PaymentMatcher.Apply(row, await recon.Matcher.ComputeAsync(tx, null, CancellationToken.None));
+            return (row, tx);
+        }
+        var person = await ComputedAsync("HAVALE ornek_musteri34");
+        var named = await ComputedAsync("FAST DENEME ALICI odeme");
+        var bare = await ComputedAsync("EFT GELEN");
+        (person.Row.ProposedWpfCustomerId, person.Row.MatcherVersion).Should().Be(((Guid?)a.IgId, (int?)PaymentMatcher.PersonLevelVersion),
+            "ön koşul: öneri kişinin IG satırı, dekont TT'nin");
+        (named.Row.ProposedWpfCustomerId, bare.Row.ProposedWpfCustomerId).Should().Be(((Guid?)null, (Guid?)null), "ön koşul: öneri yok");
+        Task<bool> ConfirmsAsync((PaymentMatch Row, BankTransaction Tx) c, Guid receiptCustomer, string payer)
+            => recon.ConfirmsAsync(c.Row, c.Tx, receiptCustomer, payer, CancellationToken.None);
+
+        (await ConfirmsAsync(person, a.Tt.WpfCustomerId, "DENEME ALICI")).Should().BeTrue("öneri kişinin öbür satırı (v2)");
+        (await ConfirmsAsync(named, a.Tt.WpfCustomerId, "DENEME ALICI")).Should().BeTrue("gönderen adı açıklamada");
+        (await ConfirmsAsync(bare, a.Tt.WpfCustomerId, "DENEME ALICI")).Should().BeFalse("yalnız tutar ve zaman");
+        (await ConfirmsAsync(person, other.Id, "BASKA KISI")).Should().BeFalse("başka kişinin dekontu, adı da yok");
+        person.Row.MatcherVersion = null;
+        (await ConfirmsAsync(person, a.Tt.WpfCustomerId, "DENEME ALICI")).Should().BeFalse(
+            "(koruma) satır düzeyi öneride öbür satır başka müşteridir (S2b planı Karar 4)");
+    }
+
+    [Fact]
+    public async Task Onceden_kurulan_bag_durum_gonderen_adi_ya_da_son_elle_esleme_denetimiyle_dogrulanir()
+    {
+        // ExistingLinkVerifiedAsync: değerlendirme önceden dekonta bağlanmış satırı bununla kapatır ya da bağı çözer (tasarım §3 "önceden
+        // dekonta bağlanmış None satır", S3a planı Karar 4(4)). Bağ doğrulanmış = durum ConfirmedByHuman, dekontun gönderen adı açıklamada
+        // ya da hareketin en yeni elle eşleme/kaldırma denetimi elle eşleme (dekont yönetici kararına iliştirilmiş, Karar 12). Yalnız tutar
+        // ve zamana dayanan bağ, son denetimi kaldırma olan (eşitlikte de) bağ, başka hareketin denetimi ve bağsız satır doğrulanmış değildir.
+        using var db = NewDb(); var s = SeedShopper(db);
+        var when = DateTimeOffset.UtcNow.AddHours(-3);
+        var recon = Recon(db);
+        var amount = 500m;
+        (PaymentMatch Row, BankTransaction Tx) Linked(string description, PaymentMatchStatus status, string payer, params (string Event, int Hour)[] audits)
+        {
+            var tx = Tx(db, s.LicenseId, ++amount, when, description);
+            var payment = Approved(db, s.LicenseId, s.ShopperId, tx.Amount, when, payer);
+            foreach (var (eventType, hour) in audits)
+                db.AuditLogs.Add(MatchAudit(tx.Id, eventType, when.AddHours(hour)));
+            db.SaveChanges();
+            return (new PaymentMatch { Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = tx.Id, Status = status,
+                Layer = PaymentMatchLayer.None, Evidence = "no-signal", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                ActualWpfCustomerId = s.WpfCustomerId, DecidedAt = when, PaymentId = payment.Id, CreatedAt = when, UpdatedAt = when }, tx);
+        }
+        var manual = AuditEvents.BankMatchManual; var unmatch = AuditEvents.BankMatchUnmatch;
+        (string Case, (PaymentMatch Row, BankTransaction Tx) Link, bool Expected)[] cases =
+        [
+            ("ConfirmedByHuman", Linked("EFT GELEN", PaymentMatchStatus.ConfirmedByHuman, "DENEME ALICI"), true),
+            ("gönderen adı açıklamada", Linked("FAST ORNEK MUSTERI odeme", PaymentMatchStatus.Contradicted, "ORNEK MUSTERI"), true),
+            ("son denetim elle eşleme", Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI", (manual, 1)), true),
+            ("yeniden elle eşleme", Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI", (manual, 1), (unmatch, 2), (manual, 3)), true),
+            ("yalnız tutar ve zaman", Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI"), false),
+            ("son denetim kaldırma", Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI", (manual, 1), (unmatch, 2)), false),
+            ("aynı anda eşleme ve kaldırma", Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI", (manual, 1), (unmatch, 1)), false),
+        ];
+        var unlinked = Linked("EFT GELEN", PaymentMatchStatus.ConfirmedByHuman, "DENEME ALICI", (manual, 1));
+        unlinked.Row.PaymentId = null;
+        var foreign = Linked("EFT GELEN", PaymentMatchStatus.ManualOnly, "DENEME ALICI");
+        db.AuditLogs.Add(MatchAudit(Guid.NewGuid(), manual, when.AddHours(1)));
+        db.SaveChanges();
+
+        foreach (var (@case, link, expected) in cases)
+            (await recon.ExistingLinkVerifiedAsync(link.Row, link.Tx, CancellationToken.None)).Should().Be(expected, @case);
+        (await recon.ExistingLinkVerifiedAsync(unlinked.Row, unlinked.Tx, CancellationToken.None)).Should().BeFalse("bağsız satır");
+        (await recon.ExistingLinkVerifiedAsync(foreign.Row, foreign.Tx, CancellationToken.None)).Should().BeFalse(
+            "başka hareketin elle eşleme denetimi sayılmaz");
+    }
+
+    [Fact]
+    public async Task Dogrulanmis_bag_verilen_satira_yazilir_gap_kapanir_kaydedilmez()
+    {
+        // LinkVerifiedAsync (S3a planı Karar 4(6)): doğrulanmış tek aday bağı değerlendirmenin izlediği satıra yazılır (dekont, gerçek
+        // müşteri, karar anı, durum), IBAN HumanApproval ile öğrenilir, gap kapanır; hiçbiri kaydedilmez, değerlendirmenin tek
+        // SaveChanges'i hepsini kararla birlikte yazar.
+        using var db = NewDb(); var s = SeedShopper(db);
+        var paidAt = DateTimeOffset.UtcNow.AddHours(-5);
+        var payment = Approved(db, s.LicenseId, s.ShopperId, 760m, paidAt);
+        var recon = Recon(db);
+        await recon.ReconcileApprovalAsync(payment, CancellationToken.None);
+        var late = Tx(db, s.LicenseId, 760m, paidAt.AddHours(4), "HAVALE ornek_musteri34", Hasher.HashIban(BankHasherTests.TestIban()));
+        db.ChangeTracker.Clear();
+        var plan = (await recon.PlanGapAsync(late, CancellationToken.None))!;
+        var row = new PaymentMatch { Id = Guid.NewGuid(), LicenseId = late.LicenseId, BankTransactionId = late.Id, CreatedAt = DateTimeOffset.UtcNow };
+        PaymentMatcher.Apply(row, await recon.Matcher.ComputeAsync(late, null, CancellationToken.None));
+        db.PaymentMatches.Add(row);
+
+        await recon.LinkVerifiedAsync(row, late, plan, CancellationToken.None);
+
+        (row.PaymentId, row.ActualWpfCustomerId, row.Status).Should().Be(
+            ((Guid?)payment.Id, (Guid?)s.WpfCustomerId, PaymentMatchStatus.ConfirmedByHuman));
+        row.DecidedAt.Should().NotBeNull();
+        row.IbanConfirmedAt.Should().NotBeNull("bağı doğrulayan karar işaretlenir");
+        (await db.PaymentMatches.AsNoTracking().CountAsync()).Should().Be(0, "kaydedilmez");
+        (await db.PaymentMatchGaps.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull("kaydedilmez");
+        (await db.CustomerIbanMemories.AsNoTracking().CountAsync()).Should().Be(0, "kaydedilmez");
+
+        await db.SaveChangesAsync();
+
+        var gap = await db.PaymentMatchGaps.AsNoTracking().SingleAsync();
+        (gap.Id, gap.ResolvedBankTransactionId).Should().Be((plan.GapId, (Guid?)late.Id));
+        gap.ResolvedAt.Should().NotBeNull();
+        var bond = await db.CustomerIbanMemories.AsNoTracking().SingleAsync();
+        (bond.WpfCustomerId, bond.LearnedFrom, bond.SourceBankTransactionId).Should().Be(
+            (s.WpfCustomerId, IbanMemorySource.HumanApproval, (Guid?)late.Id));
+        (await RowAsync(db, late)).PaymentId.Should().Be(payment.Id);
+    }
+
+    /// <summary>Banka Eşleştirme sayfasının elle eşleme ya da kaldırma denetim satırı (hedef hareket, anı <paramref name="at"/>).</summary>
+    private static AuditLogEntry MatchAudit(Guid txId, string eventType, DateTimeOffset at) => new()
+    {
+        Id = Guid.NewGuid(), EventType = eventType, TargetType = AuditTargets.BankTransaction, TargetId = txId.ToString(),
+        OccurredAt = at, AdminId = Guid.NewGuid(), AdminUsername = "admin",
+    };
 
     /// <summary>İzlenen hareketin varlık olarak kaç kez okunduğunu sayar (izlenmeden okuma dahil): bir seçim sorgusu onu döndürdüyse
     /// okunmuştur. Kilitli satırı eşleştirici yine dokunmadan döndürdüğü için seçim sonuç durumunda görünmez; sayaç görünür kılar.</summary>

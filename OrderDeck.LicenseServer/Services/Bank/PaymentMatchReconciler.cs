@@ -5,10 +5,21 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
+
+/// <summary>
+/// Gap çözümünün seçimi (<see cref="PaymentMatchReconciler.PlanGapAsync"/>; bağdaştırıcının sınıf özeti, "Plan ve bağ"): hareketin
+/// çözeceği açık gap ve dekontu.
+/// </summary>
+/// <param name="GapId">Açık gap.</param>
+/// <param name="PaymentId">Gap'in onaylı dekontu.</param>
+/// <param name="PayerName">Dekontun gönderen adı (doğrulanmış bağ koşulunun ikinci kolu).</param>
+/// <param name="ReceiptCustomerId">Dekontun müşterisi, bağlantıdan kanıt kuralıyla çözülmüş (<see cref="ShopperCustomerResolver"/>).</param>
+public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid ReceiptCustomerId);
 
 /// <summary>
 /// İnsan kararını gölge önerisine bağlar (spec §6). Aday = aynı lisans, gelen, tutar eşit,
@@ -123,6 +134,12 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// müşteri bilinmez. Onay bağdaştırması ve gap çözümü o zaman "bağ yok" yolundadır: gap yazılmaz, o shopper'ın açık gap'i bu yoldan
 /// çözülmez (S2b planı Karar 9). Kopya Id'siyle karşılaştırılsaydı doğru öneri Contradicted sayılır, karar ve bağ kopyaya
 /// yazılırdı.</para>
+/// <para><b>Plan ve bağ (S3a).</b> Gap çözümü "planla" ve "bağla" diye ayrılır. <see cref="PlanGapAsync"/> seçimi yazmadan verir
+/// (<see cref="GapPlan"/>); <see cref="ConfirmsAsync"/> kurulacak bağın doğrulanmış olup olmadığını öğretme kuralıyla söyler,
+/// <see cref="ExistingLinkVerifiedAsync"/> önceden kurulmuş bağınkini (durum, dekontun gönderen adı ya da hareketin son elle eşleme
+/// denetimi; tasarım §3, §4.4); <see cref="LinkVerifiedAsync"/> doğrulanmış bağı verilen izlenen satıra yazar, kaydetmez. Plan/bağ
+/// ayrımı karar katmanı içindir (S3a planı Görev 10-11): değerlendirme bağı kararla aynı SaveChanges'te kurar. Gölge yolu aynı kalır:
+/// <see cref="TryResolveGapAsync"/> plan, bağ (<see cref="LinkAsync"/>), gap kapanışı ve kayıttır; onay bağdaştırması değişmez.</para>
 /// <para>Günlüğe açıklama, ad ya da IBAN yazılmaz; yalnız kimlikler.</para>
 /// </summary>
 public sealed class PaymentMatchReconciler
@@ -168,6 +185,92 @@ public sealed class PaymentMatchReconciler
         if (!await RetryOnceAsync(() => ReconcileApprovalOnceAsync(payment, ct), ct))
             _log.LogWarning("Gölge bağdaştırma: ödeme {PaymentId} iki denemede de eşzamanlı bir yazıyla çakıştı; vazgeçildi",
                 payment.Id);
+    }
+
+    /// <summary>Gap çözümünün seçimi, yazmadan (sınıf özeti, "Plan ve bağ"; <see cref="TryResolveGapAsync"/>'in seçimi): hareket
+    /// dışlanmamış, bağlantı eşleştirmeye kapalı değil, hareket bir dekonta bağlanmamış, pencerede TEK açık gap var, dekontun müşterisi
+    /// çözülüyor ve dekontun aday seçimi onaydaki kuralla yeniden koşunca TEK aday bu hareket; değilse null. Okumalar izlenmez ve
+    /// veritabanınındır: çağıranın izleyicide bekleyen (kaydedilmemiş) yazısı görünmez, ör. aynı kayıtta gap'e döndürülen dekont.
+    /// Doğrulanmış bağ koşulu (<see cref="ConfirmsAsync"/>) seçimin parçası değildir: gölge yolu doğrulanmamış bağı da kurar (yalnız
+    /// öğretmez).</summary>
+    public async Task<GapPlan?> PlanGapAsync(BankTransaction tx, CancellationToken ct)
+    {
+        // Giden, sıfır tutarlı ya da dışlanan kodlu (POS tahsilatı vb.) hareket hiçbir dekontun adayı değildir.
+        if (Matcher.IsExcluded(tx)) return null;
+        // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantının hareketi gap çözmez (sınıf özeti).
+        if (await ObifinConnectionService.MatchingStateAsync(_db, tx.LicenseId, ct) == false) return null;
+        if (await _db.PaymentMatches.AnyAsync(m => m.BankTransactionId == tx.Id && m.PaymentId != null, ct)) return null;
+        var windowStart = tx.OccurredAt - CandidateWindow; var windowEnd = tx.OccurredAt + CandidateWindow;
+        // Bağlı ödemenin açık gap'i (iki eşzamanlı bağdaştırmanın biri gap, biri bağ yazdıysa) aday değildir: onu ikinci bir
+        // harekete bağlamak filtreli PaymentId indeksine takılırdı.
+        var open = await (from g in _db.PaymentMatchGaps
+                          join p in _db.Payments on g.PaymentId equals p.Id
+                          where g.LicenseId == tx.LicenseId && g.ResolvedAt == null && p.Status == PaymentStatus.Approved
+                                && p.Amount == tx.Amount && p.PaidAt >= windowStart && p.PaidAt <= windowEnd
+                                && !_db.PaymentMatches.Any(m => m.PaymentId == p.Id)
+                          select new { GapId = g.Id, PaymentId = p.Id, p.ShopperId, p.LicenseId, p.Amount, p.PaidAt, p.PayerName })
+            .ToListAsync(ct);
+        // Pencerede birden çok açık gap: hareketin hangi dekonta ait olduğu tahmin edilmez.
+        if (open.Count != 1) return null;
+        var pending = open[0];
+        var wpfCustomerId = await ResolveWpfCustomerAsync(pending.ShopperId, pending.LicenseId, ct);
+        if (wpfCustomerId is null) return null;
+        // Dekontun aday seçimi onaydaki kuralla yeniden koşar; hareket TEK aday değilse gap açık kalır. AmbiguousCandidates'in
+        // adayları hâlâ bağsızsa gerçek hareket büyük olasılıkla onlardan biridir; aynı tutarlı iki geç hareketten ilk
+        // işleneni seçmek de tahmin olurdu.
+        var candidates = await CandidatesAsync(pending.LicenseId, pending.Amount, pending.PaidAt, pending.PayerName,
+            wpfCustomerId.Value, ct);
+        if (candidates.Count != 1 || candidates[0].Id != tx.Id) return null;
+        return new GapPlan(pending.GapId, pending.PaymentId, pending.PayerName, wpfCustomerId.Value);
+    }
+
+    /// <summary>Dekontla kurulacak bağ doğrulanmış mı (sınıf özeti, "Onay IBAN'ı yalnız doğrulanmış bağdan öğretir"; tasarım §4.4):
+    /// satırın önerisi dekontun müşterisini gösteriyor (sürümüne göre aynı kişi ya da aynı satır, <see cref="SameProposalPersonAsync"/>)
+    /// ya da gönderen adının (≥3 harfli) bütün token'ları hareketin açıklamasında geçiyor. Satır kaydedilmemiş olabilir (değerlendirmenin
+    /// hesabı, <see cref="PaymentMatcher.Apply"/>); yazmaz.</summary>
+    public async Task<bool> ConfirmsAsync(PaymentMatch row, BankTransaction tx, Guid receiptCustomer, string? payerName, CancellationToken ct)
+        => VerifiedLink(await SameProposalPersonAsync(row, receiptCustomer, ct), payerName, tx);
+
+    /// <summary>Satırın var olan dekont bağı doğrulanmış mı (tasarım §3 "önceden dekonta bağlanmış None satır", §4.4; S3a planı Karar
+    /// 4(4)): satır <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, dekontun gönderen adı açıklamada geçiyor ya da dekont yönetici
+    /// elle eşlemesine iliştirilmiş: hareketin en yeni elle eşleme ya da kaldırma denetimi (<see cref="AuditEvents.BankMatchManual"/>,
+    /// <see cref="AuditEvents.BankMatchUnmatch"/>; hedefi hareket) elle eşleme. <see cref="LinkAsync"/> kararlı satıra yalnız aynı
+    /// müşterinin dekontunu iliştirir (Karar 12). Aynı anlı iki denetimde kaldırma önde sayılır: belirsizlik doğrulama değildir.
+    /// Dekontu olmayan satırda yanlış. Yazmaz.</summary>
+    public async Task<bool> ExistingLinkVerifiedAsync(PaymentMatch row, BankTransaction tx, CancellationToken ct)
+    {
+        if (row.PaymentId is not { } paymentId) return false;
+        if (row.Status == PaymentMatchStatus.ConfirmedByHuman) return true;
+        var payerName = await _db.Payments.AsNoTracking()
+            .Where(p => p.Id == paymentId && p.LicenseId == row.LicenseId)
+            .Select(p => p.PayerName).FirstOrDefaultAsync(ct);
+        if (NamesPayer(PayerTokens(payerName), tx.Description)) return true;
+        var target = tx.Id.ToString();
+        // Denetimin hedefi Banka Eşleştirme sayfasının yazdığı biçimde (Guid'in varsayılan biçimi); (TargetType, TargetId) indeksli.
+        // Eşit anda "bank.match.unmatch" azalan sırada önde gelir.
+        var latest = await _db.AuditLogs.AsNoTracking()
+            .Where(a => a.TargetType == AuditTargets.BankTransaction && a.TargetId == target
+                        && (a.EventType == AuditEvents.BankMatchManual || a.EventType == AuditEvents.BankMatchUnmatch))
+            .OrderByDescending(a => a.OccurredAt).ThenByDescending(a => a.EventType)
+            .Select(a => a.EventType).FirstOrDefaultAsync(ct);
+        return latest == AuditEvents.BankMatchManual;
+    }
+
+    /// <summary>Doğrulanmış tek aday bağını verilen izlenen satıra kurar (sınıf özeti, "Plan ve bağ"; S3a planı Karar 4(6)): dekont,
+    /// gerçek müşteri (dekontunki), karar anı ve öneriyle karşılaştırmanın durumu (<see cref="LinkAsync"/>'in kuralı); IBAN
+    /// <see cref="LearnIbanAsync"/>'in kuralıyla öğretilir ya da bağ tazelenir (<see cref="IbanMemorySource.HumanApproval"/>; özetsiz,
+    /// geçersiz özetli hareket ve başka müşteriye kayıtlı bağ öğretmez); gap çözülür. Kaydetmez: çağıranın tek SaveChanges'i satırı,
+    /// gap'i ve bağı kararla birlikte yazar. Bağın doğrulanmışlığını (<see cref="ConfirmsAsync"/>) çağıran sınar; satırın karar katmanı
+    /// alanlarına dokunmaz.</summary>
+    public async Task LinkVerifiedAsync(PaymentMatch row, BankTransaction tx, GapPlan plan, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        row.PaymentId = plan.PaymentId; row.UpdatedAt = now;
+        row.ActualWpfCustomerId = plan.ReceiptCustomerId; row.DecidedAt = now;
+        (row.Status, _) = await LinkStatusAsync(row, plan.ReceiptCustomerId, ct);
+        await LearnIbanAsync(row, tx, plan.ReceiptCustomerId, IbanMemorySource.HumanApproval, ct);
+        var gap = await _db.PaymentMatchGaps.FirstAsync(g => g.Id == plan.GapId, ct);
+        gap.ResolvedBankTransactionId = tx.Id; gap.ResolvedAt = now;
     }
 
     /// <summary>Yeni gelen hareket: aynı tutar ±2 gün, tek AÇIK gap → bağla ve gap'i çöz. Çoklu → bekle.</summary>
@@ -282,36 +385,12 @@ public sealed class PaymentMatchReconciler
         await _db.SaveChangesAsync(ct);
     }
 
+    /// <summary>Gölge yolunun gap çözümü (sınıf özeti, "Plan ve bağ"): plan, bağ (<see cref="LinkAsync"/>), gap kapanışı, kayıt.</summary>
     private async Task TryResolveGapOnceAsync(BankTransaction tx, CancellationToken ct)
     {
-        // Giden, sıfır tutarlı ya da dışlanan kodlu (POS tahsilatı vb.) hareket hiçbir dekontun adayı değildir.
-        if (Matcher.IsExcluded(tx)) return;
-        // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantının hareketi gap çözmez (sınıf özeti).
-        if (await ObifinConnectionService.MatchingStateAsync(_db, tx.LicenseId, ct) == false) return;
-        if (await _db.PaymentMatches.AnyAsync(m => m.BankTransactionId == tx.Id && m.PaymentId != null, ct)) return;
-        var windowStart = tx.OccurredAt - CandidateWindow; var windowEnd = tx.OccurredAt + CandidateWindow;
-        // Bağlı ödemenin açık gap'i (iki eşzamanlı bağdaştırmanın biri gap, biri bağ yazdıysa) aday değildir: onu ikinci bir
-        // harekete bağlamak filtreli PaymentId indeksine takılırdı.
-        var open = await (from g in _db.PaymentMatchGaps
-                          join p in _db.Payments on g.PaymentId equals p.Id
-                          where g.LicenseId == tx.LicenseId && g.ResolvedAt == null && p.Status == PaymentStatus.Approved
-                                && p.Amount == tx.Amount && p.PaidAt >= windowStart && p.PaidAt <= windowEnd
-                                && !_db.PaymentMatches.Any(m => m.PaymentId == p.Id)
-                          select new { GapId = g.Id, PaymentId = p.Id, p.ShopperId, p.LicenseId, p.Amount, p.PaidAt, p.PayerName })
-            .ToListAsync(ct);
-        // Pencerede birden çok açık gap: hareketin hangi dekonta ait olduğu tahmin edilmez.
-        if (open.Count != 1) return;
-        var pending = open[0];
-        var wpfCustomerId = await ResolveWpfCustomerAsync(pending.ShopperId, pending.LicenseId, ct);
-        if (wpfCustomerId is null) return;
-        // Dekontun aday seçimi onaydaki kuralla yeniden koşar; hareket TEK aday değilse gap açık kalır. AmbiguousCandidates'in
-        // adayları hâlâ bağsızsa gerçek hareket büyük olasılıkla onlardan biridir; aynı tutarlı iki geç hareketten ilk
-        // işleneni seçmek de tahmin olurdu.
-        var candidates = await CandidatesAsync(pending.LicenseId, pending.Amount, pending.PaidAt, pending.PayerName,
-            wpfCustomerId.Value, ct);
-        if (candidates.Count != 1 || candidates[0].Id != tx.Id) return;
-        var gap = await _db.PaymentMatchGaps.FirstAsync(g => g.Id == pending.GapId, ct);
-        await LinkAsync(tx, pending.PaymentId, pending.PayerName, wpfCustomerId.Value, ct);
+        if (await PlanGapAsync(tx, ct) is not { } plan) return;
+        var gap = await _db.PaymentMatchGaps.FirstAsync(g => g.Id == plan.GapId, ct);
+        await LinkAsync(tx, plan.PaymentId, plan.PayerName, plan.ReceiptCustomerId, ct);
         gap.ResolvedBankTransactionId = tx.Id; gap.ResolvedAt = DateTimeOffset.UtcNow;
         await _db.SaveChangesAsync(ct);
     }
@@ -498,16 +577,32 @@ public sealed class PaymentMatchReconciler
         match.ActualWpfCustomerId = wpfCustomerId; match.DecidedAt = now;
         // Öneri dekontun müşterisini gösteriyor mu: satırın sürümüne göre aynı kişi ya da aynı satır (sınıf özeti, "Kişi düzeyi
         // karşılaştırma"). Durum da doğrulanmış bağ koşulu da bunu kullanır.
-        var confirmsProposal = await SameProposalPersonAsync(match, wpfCustomerId, ct);
-        match.Status = match.ProposedWpfCustomerId is null ? PaymentMatchStatus.ManualOnly
-            : confirmsProposal ? PaymentMatchStatus.ConfirmedByHuman : PaymentMatchStatus.Contradicted;
+        (match.Status, var confirmsProposal) = await LinkStatusAsync(match, wpfCustomerId, ct);
         // Yalnız doğrulanmış bağ öğretir (sınıf özeti): tutar ve zamandan ibaret bağ başka müşterinin havalesi olabilir.
-        if (confirmsProposal || NamesPayer(PayerTokens(payerName), tx.Description))
+        if (VerifiedLink(confirmsProposal, payerName, tx))
             await LearnIbanAsync(match, tx, wpfCustomerId, IbanMemorySource.HumanApproval, ct);
         else if (tx.CounterpartyIbanHash is not null)
             _log.LogInformation("Gölge bağdaştırma: hareket {TransactionId} ödeme {PaymentId}'e yalnız tutar ve zamanla bağlandı; "
                 + "IBAN öğrenilmedi", tx.Id, paymentId);
     }
+
+    /// <summary>Dekont bağının durumu (sınıf özeti, "Kişi düzeyi karşılaştırma"): öneri yoksa <see cref="PaymentMatchStatus.ManualOnly"/>,
+    /// öneri dekontun müşterisini gösteriyorsa <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, değilse
+    /// <see cref="PaymentMatchStatus.Contradicted"/>; önerinin müşteriyi gösterip göstermediği de döner (doğrulanmış bağ koşulu).
+    /// <see cref="LinkAsync"/> ve <see cref="LinkVerifiedAsync"/> aynı kuralla yazar.</summary>
+    private async Task<(PaymentMatchStatus Status, bool ConfirmsProposal)> LinkStatusAsync(PaymentMatch match, Guid customer,
+        CancellationToken ct)
+    {
+        var confirmsProposal = await SameProposalPersonAsync(match, customer, ct);
+        return (match.ProposedWpfCustomerId is null ? PaymentMatchStatus.ManualOnly
+            : confirmsProposal ? PaymentMatchStatus.ConfirmedByHuman : PaymentMatchStatus.Contradicted, confirmsProposal);
+    }
+
+    /// <summary>Doğrulanmış bağ koşulu (sınıf özeti, "Onay IBAN'ı yalnız doğrulanmış bağdan öğretir"): öneri dekontun müşterisini
+    /// gösteriyor ya da gönderen adının bütün token'ları açıklamada geçiyor. Kuralın tek yeri: öğretme (<see cref="LinkAsync"/>) ve
+    /// değerlendirmenin doğrulaması (<see cref="ConfirmsAsync"/>) kullanır.</summary>
+    private static bool VerifiedLink(bool confirmsProposal, string? payerName, BankTransaction tx)
+        => confirmsProposal || NamesPayer(PayerTokens(payerName), tx.Description);
 
     /// <summary>Öneri <paramref name="customer"/>'ı gösteriyor mu (sınıf özeti, "Kişi düzeyi karşılaştırma"; S2b planı Karar 4):
     /// öneri yoksa hayır, aynı Id ise evet; değilse yalnız kişi düzeyi eşleştiricinin satırında
