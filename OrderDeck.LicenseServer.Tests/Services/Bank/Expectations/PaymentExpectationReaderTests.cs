@@ -338,6 +338,69 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Bütün siparişleri iptal edilen kayıt, tutarı hesaplanamasa da kapanır (Karar 8b; §2.1 "iptalle hiç kalmamış istek açık
+    /// sayılmaz"): siparişli kirasız kayıt (PT, TBB ve istekteki fiyatlar boş) ve S3a öncesi kira (istekteki fiyatlar ve kargo
+    /// değerleri boş). Çekirdek ikisini hesaplanamayan sayar, etkin tutarları istenen tutardır; iptallerden önce açık ve
+    /// güvenilmezdirler (kirada tek kol "kümesi değişmiş"). Üç sipariş de iptal edilince etkin tutar 0'dır: kayıt listelenmez,
+    /// kişide açık güvenilmez kayıt kalmaz (kalsaydı kira, kümesi değiştiği için güvenilmez tek açık istek olarak "Evet"te seçili
+    /// gelirdi). Ödenmişse kalan eksidir, "fazla ödenmiş görünüyor" işaretli listelenir. Bir siparişi sunucuda bulunmayan kayıt
+    /// iptallerle kapanmaz: o siparişin iptal edildiği bilinmez.
+    /// </summary>
+    [Fact]
+    public async Task Tutari_hesaplanamayan_kayit_da_butun_siparisi_iptalle_kapanir()
+    {
+        using (var k = new Kit())
+        {
+            var orders = k.AddOrders();
+            var r = k.AddBackfill(orders, T(1), net: 380m);
+
+            (await k.ReadAsync(Now)).AnyOpenUnreliable.Should().BeTrue("siparişli kirasız kayıt açık ve güvenilmez");
+
+            foreach (var order in orders) k.Cancel(order, T(2));
+            var x = await k.ReadAsync(Now);
+
+            x.Rows.Should().BeEmpty("bütün siparişleri iptal edilen kirasız kayıt kapanır");
+            x.AnyOpenUnreliable.Should().BeFalse("kapanmış kayıt kişide sayılmaz");
+
+            k.Allocate(r, 380m, T(1.5));
+
+            Row(await k.ReadAsync(Now), r).Should().BeEquivalentTo(
+                new { Requested = 380m, Effective = 0m, Remaining = -380m, OverpaidLooking = true },
+                "ödenmiş ve bütün siparişleri iptal edilmiş istek fazla ödenmiş görünür");
+        }
+
+        using (var k = new Kit())
+        {
+            var orders = k.AddOrders();
+            var a = k.AddLease(orders, T(1));
+            k.ClearRequestValues(a);
+
+            var before = await k.ReadAsync(Now);
+
+            Row(before, a).Should().BeEquivalentTo(new { Effective = 380m, Remaining = 380m, Unreliable = true },
+                "S3a öncesi kirada etkin tutar istenen tutardır, küme bilinmez");
+            before.AnyOpenUnreliable.Should().BeTrue();
+
+            foreach (var order in orders) k.Cancel(order, T(2));
+            var x = await k.ReadAsync(Now);
+
+            x.Rows.Should().BeEmpty("bütün siparişleri iptal edilen S3a öncesi kira kapanır");
+            x.AnyOpenUnreliable.Should().BeFalse("kapanmış kayıt kişide sayılmaz");
+        }
+
+        using (var k = new Kit())
+        {
+            var orders = k.AddOrders(count: 2);
+            var r = k.AddBackfill([.. orders, Guid.NewGuid()], T(1), net: 380m);
+            foreach (var order in orders) k.Cancel(order, T(2));
+
+            Row(await k.ReadAsync(Now), r).Should().BeEquivalentTo(
+                new { Effective = 380m, Remaining = 380m, Unreliable = true },
+                "siparişi sunucuda bulunmayan kayıt iptallerle kapanmaz");
+        }
+    }
+
+    /// <summary>
     /// Tahsisi olan istekte bağa bakılmaz, kalan belirler (§16-5): 200 ödenmiş istekte A'yı seçmiş adım üç siparişi bağladı,
     /// kalan 180, işaretsiz. Onay geri alınınca (tahsis <c>ReversedAt</c>, adım <c>Closed</c>) kargoya verilmiş dosyadaki bağ
     /// durur ama bağlı sayılmaz: istek açık, kalan 380, işaretsiz.
@@ -479,6 +542,50 @@ public sealed class PaymentExpectationReaderTests
         var x = await k.ReadAsync(Now);
 
         x.Rows.Select(r => r.RecordId).Should().Equal(records.Skip(1), "en eski kapsam düşer");
+    }
+
+    /// <summary>
+    /// 20 kapsam sınırı yalnız listenindir (Karar 8j); kişinin bayrakları (§5-5, §5-6(c)) süresi geçmemiş her kapsamdan sayılır:
+    /// sık yayında süre 20'den çok kapsamı kapsar. En eski kapsamda (varsayılan yayın) A'ya 380 tahsis edildikten sonra B (A'nın
+    /// üçü + o4, 480) istendi, sonra o4'ün fiyatı 90'a indi: B açık (kalan 90), kümesi değiştiği için güvenilmez, ödemeden sonra
+    /// yinelenmiş; kişinin TT satırına yayından sonra tahsissiz bir ödeme onaylandı. 20 yeni kapsam onu listeden çıkarır,
+    /// bayraklardan çıkarmaz. B'nin süresi geçince üç bayrak da düşer; sınırın bir tik öncesinde durur.
+    /// </summary>
+    [Fact]
+    public async Task Yirmi_kapsam_siniri_yalniz_listenin_suresi_gecmemis_eski_kapsam_bayraga_girer()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        k.Allocate(a, 380m, T(1.5));
+        var added = k.AddOrder();
+        k.AddLease([.. orders, added], T(2));
+        k.SetPrice(added, 90m);
+        k.AddApprovedPayment(k.Tt, T(0.5));
+        var newer = new List<Guid>();
+        for (var i = 0; i < PaymentExpectationReader.MaxScopes; i++)
+        {
+            var stream = k.AddStream(T(3 + i));
+            newer.Add(k.AddLease([k.AddOrder(stream: stream)], T(3.5 + i), scope: Kit.SessionScope(stream)));
+        }
+
+        var x = await k.ReadAsync(Now);
+
+        x.Rows.Select(r => r.RecordId).Should().Equal(newer, "liste en yeni 20 kapsamdır");
+        (x.AnyOpenUnreliable, x.RequestedAgainAfterPayment, x.UnallocatedSinceStream).Should().Be((true, true, true),
+            "listeden düşen ama süresi geçmemiş kapsam kişinin bayraklarında sayılır");
+
+        var expiresAt = T(2).AddDays(14);
+        var justBefore = await k.ReadAsync(expiresAt.AddTicks(-1));
+
+        (justBefore.AnyOpenUnreliable, justBefore.RequestedAgainAfterPayment, justBefore.UnallocatedSinceStream)
+            .Should().Be((true, true, true), "B'nin süresi henüz geçmedi");
+
+        var expired = await k.ReadAsync(expiresAt);
+
+        expired.Rows.Select(r => r.RecordId).Should().Equal(newer);
+        (expired.AnyOpenUnreliable, expired.RequestedAgainAfterPayment, expired.UnallocatedSinceStream)
+            .Should().Be((false, false, false), "süresi geçmiş kapsam bayrağa girmez");
     }
 
     /// <summary>
@@ -662,6 +769,18 @@ public sealed class PaymentExpectationReaderTests
         public void SetReceivedAt(Guid record, DateTimeOffset at)
         {
             _db.PaymentRequestRecords.Single(r => r.Id == record).FinishedAt = at;
+            _db.SaveChanges();
+        }
+
+        /// <summary>S3a öncesi kira (ya da geri alma penceresinde açılan): <c>begin</c> istekteki fiyatları ve kargo
+        /// değerlerini yazmadı.</summary>
+        public void ClearRequestValues(Guid record)
+        {
+            var r = _db.PaymentRequestRecords.Include(x => x.RecordOrders).Single(x => x.Id == record);
+            r.ShippingThresholdAtRequest = null;
+            r.ShippingFeeAtRequest = null;
+            r.RecipientPaysAtRequest = null;
+            foreach (var line in r.RecordOrders) line.PriceAtRequest = null;
             _db.SaveChanges();
         }
 

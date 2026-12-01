@@ -66,7 +66,8 @@ public enum AmountRuleOutcome
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
 /// </summary>
 /// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
-/// <param name="Rows">"Evet" listesinin satırları, istek anı (eşitlikte kayıt Id'si) sırasıyla.</param>
+/// <param name="Rows">"Evet" listesinin satırları (en çok <see cref="PaymentExpectationReader.MaxScopes"/> kapsam), istek anı
+/// (eşitlikte kayıt Id'si) sırasıyla. Kişinin bayrakları listede olmayan, süresi geçmemiş kapsamları da sayar.</param>
 /// <param name="LiveLease">Kişide canlı kira var (<c>Sending</c>, <c>LeaseUntil</c> ileride): <c>begin</c> net tutarı
 /// yazmadı, sunucudaki tutar önceki kaydınkidir (§2.1).</param>
 /// <param name="AnyOpenUnreliable">Kişide açık ve süresi geçmemiş güvenilmez kayıt var (§5-5).</param>
@@ -120,9 +121,12 @@ public sealed record PersonExpectations(
 /// borcu yeniden açmaz). Kalanı 0 ya da altında olan kayıt listelenmez; süresi geçmemişse bağsız siparişi varsa
 /// "ödenmiş görünüyor", kalanı eksiyse "fazla ödenmiş görünüyor" işaretiyle listelenir. Geri alınmamış tahsisi olmayan ve
 /// toplama giren siparişlerinin hepsi bağlı istek açık sayılmaz, "ödenmiş görünüyor" işaretlidir; siparişi olmayan ya da
-/// sunucuda bulunmayan kayıt bağla kapanmaz (Karar 8b: "hepsi bağlı" boş kümede doğru çıkardı), bütün siparişleri iptal
-/// edilen kaydın etkin tutarı 0'dır. Geri alınmış onayın adımının kurduğu ve hâlâ duran bağ bağlı sayılmaz, "Elle gir"in
-/// sonradan kurduğu bağ sayılır. En çok <see cref="MaxScopes"/> kapsam: en yeni isteğinin anına göre (Karar 8j).</para>
+/// sunucuda bulunmayan kayıt bağla kapanmaz (Karar 8b: "hepsi bağlı" boş kümede doğru çıkardı). Bütün siparişleri iptal
+/// edilen kayıt (en az bir sipariş varken ve hepsi sunucuda bulunurken) kapanır: siparişleri ve ücreti 0 sayılır, tutarı
+/// hesaplanamayan kayıtta da (boş <c>PriceAtRequest</c>, siparişli kirasız kayıt; etkin tutar 0); ödenmişse kalanı eksidir.
+/// Geri alınmış onayın adımının kurduğu ve hâlâ duran bağ bağlı sayılmaz, "Elle gir"in sonradan kurduğu bağ sayılır. En çok
+/// <see cref="MaxScopes"/> kapsam listelenir: en yeni isteğinin anına göre (Karar 8j). Sınır yalnız listenindir: kişinin
+/// bayrakları (§5-5, §5-6(c)) süresi geçmemiş her kapsamdan sayılır, sık yayında süre 20'den çok kapsamı kapsar.</para>
 ///
 /// <para><b>Güvenilmezlik (§2.1, Karar 8).</b> Kolların hepsi her satırda hesaplanır; kişide yalnız açık ve süresi geçmemiş
 /// kayıtta sayılır (<see cref="PersonExpectations.AnyOpenUnreliable"/>): (1) kapsam <c>cumulative</c> ya da <c>legacy</c>;
@@ -149,7 +153,7 @@ public sealed class PaymentExpectationReader(
     BankPaymentTraces traces,
     IOptions<BankOptions> bank)
 {
-    /// <summary>"Evet" listesinin en çok kapsam sayısı (§4.2, Karar 8j).</summary>
+    /// <summary>"Evet" listesinin en çok kapsam sayısı (§4.2, Karar 8j); kişinin bayraklarını sınırlamaz.</summary>
     public const int MaxScopes = 20;
 
     /// <summary>Okuyucunun kişisi yalnız asıl kayıtlardan (GUID) oluşur: GUID'siz sipariş müşterisi kişide sayılmaz.</summary>
@@ -171,9 +175,13 @@ public sealed class PaymentExpectationReader(
         var records = await RecordsOfAsync(licenseId, person, ct);
         var liveLease = records.Any(r => r.State == PaymentRequestState.Sending
                                          && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now));
+        var ttlDays = bank.Value.ExpectationTtlDays;
 
-        // Listelenebilir kayıtlar (etkin hâli Delivered ya da Unconfirmed) kapsamlarına göre, istek anı sırasıyla; kapsamın en
-        // yeni isteğine göre en yeni MaxScopes kapsam.
+        // Listelenebilir kayıtlar (etkin hâli Delivered ya da Unconfirmed) kapsamlarına göre, istek anı sırasıyla; kapsamlar en
+        // yeni isteklerine göre en yeniden eskiye. Liste en yeni MaxScopes kapsamdır (Karar 8j). Kişinin bayrakları bu sınırı
+        // tanımaz (sık yayında süre 20'den çok kapsamı kapsar); sınırın dışından yalnız en yeni isteğinin süresi geçmemiş
+        // kapsamlar okunur: bayrak yalnız açık ve süresi geçmemiş kayıtta sayılır, en yeni isteği geçmiş kapsamın her kaydı da
+        // geçmiştir.
         var scopes = records
             .Select(r => (Record: r, Effective: PaymentRequestRules.EffectiveState(
                 r.State, r.LeaseUntil, r.StartedAt, r.FinishedAt, now)))
@@ -182,13 +190,14 @@ public sealed class PaymentExpectationReader(
             .Select(g => g.OrderBy(x => x.Record.StartedAt).ThenBy(x => x.Record.Id).ToList())
             .OrderByDescending(g => g[^1].Record.StartedAt)
             .ThenByDescending(g => g[^1].Record.Id)
-            .Take(MaxScopes)
+            .Where((g, i) => i < MaxScopes || !IsExpired(g[^1].Record.StartedAt, now, ttlDays))
             .ToList();
         if (scopes.Count == 0) return Result(person, [], liveLease, false, false, false);
+        var inList = scopes.Take(MaxScopes).SelectMany(s => s.Select(x => x.Record.Id)).ToHashSet();
 
+        // Liste kuralını geçen değerlendirmeler, okunan bütün kapsamlardan; satırlar yalnız listedeki kapsamlardan.
         var read = await ReadDetailsAsync(licenseId, person, scopes.SelectMany(s => s.Select(x => x.Record)).ToList(), ct);
-        var ttlDays = bank.Value.ExpectationTtlDays;
-        var listed = scopes
+        var listable = scopes
             .SelectMany(scope => EvaluateScope(
                 scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(), read, now,
                 ttlDays))
@@ -197,11 +206,12 @@ public sealed class PaymentExpectationReader(
             .ThenBy(e => e.Record.Id)
             .ToList();
 
-        var approvals = await UnallocatedApprovalsAsync(licenseId, person, listed, read, ct);
+        var approvals = await UnallocatedApprovalsAsync(licenseId, person, listable, read, ct);
         bool PaidSinceStream(Evaluation e) =>
             e.Session is { } session && approvals.Any(approvedAt => approvedAt >= read.StreamStart(session));
 
-        var rows = listed
+        var rows = listable
+            .Where(e => inList.Contains(e.Record.Id))
             .Select(e => new ExpectationRow(
                 e.Record.Id,
                 e.Record.Version,
@@ -218,7 +228,7 @@ public sealed class PaymentExpectationReader(
                 OverpaidLooking: e.Remaining < 0m,
                 Selected: false))
             .ToList();
-        var open = listed.Where(e => e.Open && !e.Expired).ToList();
+        var open = listable.Where(e => e.Open && !e.Expired).ToList();
         return Result(person, rows, liveLease,
             anyOpenUnreliable: open.Any(e => e.Unreliable),
             requestedAgain: open.Any(e => e.RequestedAgain),
@@ -356,9 +366,9 @@ public sealed class PaymentExpectationReader(
         foreach (var record in candidates)
         {
             var allocations = mergedOrSplit ? read.Allocations[record.Id].ToList() : scopeAllocations;
-            var amounts = PaymentExpectationMath.Evaluate(record, read.Orders, read.Steps);
+            var amounts = AmountsOf(record, read);
             var remaining = PaymentExpectationMath.Remaining(amounts.Effective, allocations);
-            var expired = now >= record.StartedAt.AddDays(ttlDays);
+            var expired = IsExpired(record.StartedAt, now, ttlDays);
             var found = record.Orders.Count > 0 && record.Orders.All(l => read.Orders.ContainsKey(l.OrderId));
             var contributing = record.Orders
                 .Select(l => read.Orders.GetValueOrDefault(l.OrderId))
@@ -391,6 +401,30 @@ public sealed class PaymentExpectationReader(
                 PaymentRequestRules.SessionOf(record.ScopeKey));
         }
     }
+
+    /// <summary>
+    /// Kaydın tutarları (<see cref="PaymentExpectationMath.Evaluate"/>). Bütün siparişleri iptal edilen kayıt, tutarı
+    /// hesaplanamasa da kapanır (Karar 8b; §2.1 "iptalle hiç kalmamış istek açık sayılmaz"): çekirdek boş
+    /// <c>PriceAtRequest</c>'li kaydı (S3a öncesi kira, geri alma penceresi) ve siparişli kirasız kaydı hesaplanamayan sayar
+    /// (güncel net boş), etkin tutarı istenen tutardır; o tutarla kayıt açık kalır, kira kümesi değiştiği için güvenilmez tek
+    /// açık istek olarak "Evet"te seçili gelirdi. İptal edilen sipariş 0 sayılır ve ücret yoktur, yani etkin tutar istekteki
+    /// fiyatlardan bağımsız olarak 0'dır; ödenmişse kalan eksidir. Hesaplanan kayıttan farkı: istekte bakiyeden düşülen eksi
+    /// kalana yansımaz. Yalnız en az bir sipariş varken ve hepsi sunucuda bulunurken: siparişsiz ya da siparişi bulunmayan kayıt
+    /// hesaplanamayan kalır (o siparişin iptal edildiği bilinmez).
+    /// </summary>
+    private static RecordAmounts AmountsOf(ExpectationRecord record, Details read)
+    {
+        var amounts = PaymentExpectationMath.Evaluate(record, read.Orders, read.Steps);
+        var allCancelled = record.Orders.Count > 0
+                           && record.Orders.All(l => read.Orders.TryGetValue(l.OrderId, out var order)
+                                                     && order.CancelledAt is not null);
+        return amounts.CurrentNet is null && allCancelled ? amounts with { Effective = 0m, Fee = 0m } : amounts;
+    }
+
+    /// <summary>Süresi geçti (Karar 8a): şimdi ≥ istek anı + <paramref name="ttlDays"/> gün; sınır dahil, 0 ya da eksi TTL'de
+    /// hepsi geçmiştir.</summary>
+    private static bool IsExpired(DateTimeOffset requestedAt, DateTimeOffset now, int ttlDays) =>
+        now >= requestedAt.AddDays(ttlDays);
 
     /// <summary>Birleştir/Ayır: daha eski <paramref name="older"/>'ın en yeni <c>Delivered</c>'ın kümesinde olmayan ve hâlâ
     /// toplama giren (kişiden bağımsız, Karar 8d) siparişi var.</summary>
@@ -438,14 +472,15 @@ public sealed class PaymentExpectationReader(
     }
 
     /// <summary>
-    /// §5-6(c)'nin onay anları: listelenen <c>session:</c> satırlarının en eski yayın başlangıcından (yayın satırı yoksa alt
-    /// sınırsız) bu yana kişiye onaylanmış, tahsissiz ödemeler. Her satır ve kişinin izi kendi başlangıcıyla süzer; tek okuma
-    /// yeter, çünkü daha geç başlangıcın ödemeleri daha erkeninkinin alt kümesidir.
+    /// §5-6(c)'nin onay anları: liste kuralını geçen <c>session:</c> satırlarının (listenin sınırı dışındaki kapsamlar dahil)
+    /// en eski yayın başlangıcından (yayın satırı yoksa alt sınırsız) bu yana kişiye onaylanmış, tahsissiz ödemeler. Her satır
+    /// ve kişinin izi kendi başlangıcıyla süzer; tek okuma yeter, çünkü daha geç başlangıcın ödemeleri daha erkeninkinin alt
+    /// kümesidir.
     /// </summary>
     private async Task<IReadOnlyList<DateTimeOffset>> UnallocatedApprovalsAsync(
-        Guid licenseId, PersonRef person, IReadOnlyList<Evaluation> listed, Details read, CancellationToken ct)
+        Guid licenseId, PersonRef person, IReadOnlyList<Evaluation> listable, Details read, CancellationToken ct)
     {
-        var starts = listed
+        var starts = listable
             .Select(e => e.Session)
             .OfType<Guid>()
             .Select(read.StreamStart)
