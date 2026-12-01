@@ -357,6 +357,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.ObifinConnectionService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatcher>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatchReconciler>();
+        // Dekontun müşterisi ve çift ödeme izleri (spec 2026-10-10 §5-6; S3a): salt okunur, BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentTraces>();
         // Durdur/Etkinleştir/Kaldır ve sil, hizmet sonu yerel silmesi, hesap reddi (KVKK K-6, Ö-9, Ö-10). BankHasher İSTEMEZ
         // (bağdaştırıcı da istemez): anahtarsız modülde de durdurma ve silme çalışır.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankConnectionTerminator>();
