@@ -655,7 +655,10 @@ public sealed class PaymentExpectationReaderTests
     /// ve B: A'dan sonra 200 kalır). Yalnız A uygunken 150 eşit değildir: <c>Mismatch</c>, kalanı metnin X'i, A seçili (eksik
     /// ödeme). Uygun küme listenin sınırının dışındaki okunan kapsamları da kapsar (§4.2 "kişideki bütün asıl kayıtların",
     /// §5-5 "bütün uygun beklentilerin toplamı"): 21. kapsamdaki uygun beklenti havaleye tek eşitse kural onu seçer, seçim boş
-    /// kalır (seçilen kayıt listede olmalıdır; en eskiye düşülmez); toplam onu da sayar, seçim listedeki payıdır.
+    /// kalır (seçilen kayıt listede olmalıdır; en eskiye düşülmez); toplam onu da sayar, seçim listedeki payıdır. Kural, seçim
+    /// ve güncel borç etkin tutarı değil kalanı görür (§4.6.1-2): 100 tahsisli 380'lik A'nın kalanı 280'dir; 280 ona tek
+    /// eşittir (borç 280), 200'de <c>Mismatch</c>'in X'i 280'dir; B (300) eklenince toplam 580'dir, 290'da A'dan sonra
+    /// havaleden 10 kalır ve B de seçilir.
     /// </summary>
     [Fact]
     public async Task Varsayilan_secim_tam_esit_one_gecer_toplam_esitse_hepsi_degilse_en_eskiden()
@@ -712,6 +715,34 @@ public sealed class PaymentExpectationReaderTests
 
             x.Amount.Should().Be(AmountRuleOutcome.AllSumEqual, "toplam listenin dışındaki uygun beklentiyi de sayar");
             ShouldChoose(x, b);
+        }
+
+        using (var k = new Kit())
+        {
+            var a = k.AddLease(k.AddOrders(), T(1));
+            k.Allocate(a, 100m, T(2));
+
+            var x = await k.ReadAsync(Now, payment: 280m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.SingleEqual, "kural kalanla karşılaştırır: 380 − 100");
+            ShouldChoose(x, a);
+            x.CurrentDebt.Should().Be(280m, "güncel borç seçimin kalanıdır");
+
+            x = await k.ReadAsync(Now, payment: 200m);
+
+            (x.Amount, x.SingleRemaining).Should().Be((AmountRuleOutcome.Mismatch, (decimal?)280m), "metnin X'i kalandır");
+            ShouldChoose(x, a);
+
+            var b = k.AddLeaseInNewStream(T(3), count: 3);
+            x = await k.ReadAsync(Now, payment: 580m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.AllSumEqual, "toplam kalanlarındır: 280 + 300");
+            ShouldChoose(x, a, b);
+
+            x = await k.ReadAsync(Now, payment: 290m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.Ambiguous);
+            ShouldChoose(x, a, b);
         }
     }
 
@@ -804,7 +835,10 @@ public sealed class PaymentExpectationReaderTests
     /// <c>false</c>. Değişmemiş kümeli tek istek (H1, 380) tam eşit havaleyle seçilir: borç 380, <c>true</c>; eksik ödemede
     /// (200) de seçilir ve <c>true</c>'dur (küme istekten bilinir, adım <c>Shortage</c>'la sorulur). Bir iptal kümeyi kurala
     /// uyarak küçültür (H2, etkin 280): istek yalnız kümesi değiştiği için güvenilmez tek açık istektir, seçili gelir; ödeme
-    /// güncel borca eşitse (280) <c>true</c>, değilse (200) <c>false</c> (§2.6'nın lafzı, planın varsayılanı).
+    /// güncel borca eşitse (280) <c>true</c>, değilse (200) <c>false</c> (§2.6'nın lafzı, planın varsayılanı). Tasarımın örneği
+    /// (§4.6.1-2): iptalden sonra 100 ödenince kalan 180'dir; ikinci havalede güncel borç 180'dir (etkin tutar 280 değil),
+    /// 180'lik ödeme ona eşittir: <c>true</c>. Tahsis iptalden sonra olduğu için kapsam ödemeden sonra değişmiş sayılmaz,
+    /// istisna sürer.
     /// </summary>
     [Fact]
     public async Task Guncel_borc_ve_OrderSetReliable_varsayilan_secimden()
@@ -838,6 +872,13 @@ public sealed class PaymentExpectationReaderTests
 
         ShouldChoose(x, a);
         (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, false), "H2'de ödeme güncel borca eşit değil (Karar 9)");
+
+        k.Allocate(a, 100m, T(3));
+        x = await k.ReadAsync(Now, payment: 180m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((180m, true),
+            "güncel borç kalandır (280 − 100; tahsis iptalden sonra, 8. kol tutmaz), ödeme ona eşit");
     }
 
     /// <summary>Okuyucu DI kapsamından çözülür (kapsamlı bağımlılıkları ve <c>IOptions&lt;BankOptions&gt;</c>).</summary>

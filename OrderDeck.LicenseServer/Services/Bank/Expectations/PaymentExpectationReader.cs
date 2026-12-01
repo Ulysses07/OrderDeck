@@ -168,9 +168,11 @@ public sealed record PersonExpectations(
 /// düşülmez: tam eşit istek varken eski istek seçilseydi sahte <c>Shortage</c> doğardı. Tek istisna: yalnız kümesi değiştiği
 /// için (7. kol) güvenilmez olan istek kişinin tek açık isteğiyse işaretli ama seçili gelir; seçilmeseydi kargo kümesi
 /// <c>OrderSetUnknown</c>'a düşerdi. Süresi geçmiş açık istek de açıktır (tasarım ikisini birlikte isterken "açık ve süresi
-/// geçmemiş" der): hangi isteğin ödendiği belirsizken seçili gelmez. Güncel borç seçimin kalanlarından
-/// (<see cref="PaymentExpectationMath.CurrentDebt"/>), <c>OrderSetReliable</c> seçimden ve havaleden hesaplanır
-/// (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçim <c>false</c>).</para>
+/// geçmemiş" der): hangi isteğin ödendiği belirsizken seçili gelmez. Açık istekler okunan kapsamlarda sayılır: listenin
+/// sınırı dışında kalıp en yeni isteğinin süresi geçmiş kapsamlar okunmaz (Karar 8j), oradaki açık istek istisnayı
+/// engellemez. Güncel borç seçimin kalanlarından (<see cref="PaymentExpectationMath.CurrentDebt"/>),
+/// <c>OrderSetReliable</c> seçimden ve havaleden hesaplanır (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş
+/// seçim <c>false</c>).</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -320,8 +322,8 @@ public sealed class PaymentExpectationReader(
     /// <summary>
     /// Varsayılan seçim (§4.2; sınıf özeti, "Tutar kuralı ve varsayılan seçim"), istek anı (eşitlikte Id) sırasıyla.
     /// </summary>
-    /// <param name="listable">Liste kuralını geçen bütün değerlendirmeler (okunan bütün kapsamlardan): kişinin açık istekleri
-    /// bunlardır.</param>
+    /// <param name="listable">Liste kuralını geçen bütün değerlendirmeler (okunan bütün kapsamlardan): istisnanın saydığı açık
+    /// istekler bunlardır. Listenin sınırı dışında kalıp en yeni isteğinin süresi geçmiş kapsamlar okunmaz (Karar 8j).</param>
     /// <param name="eligible">Uygun beklentiler, istek anı sırasıyla.</param>
     /// <param name="picked">Tutar kuralının seçtikleri; kural seçmediyse boş.</param>
     /// <param name="payment">Havalenin tutarı.</param>
@@ -331,8 +333,8 @@ public sealed class PaymentExpectationReader(
         IReadOnlyList<Evaluation> listable, IReadOnlyList<Evaluation> eligible, IReadOnlyList<Evaluation> picked,
         decimal payment, Func<Evaluation, bool> selectable)
     {
-        // Yalnız kümesi değiştiği için güvenilmez istek kişinin tek açık isteğiyse (süresi geçmiş açık istek de sayılır)
-        // işaretli ama seçili gelir. O zaman uygun beklenti yoktur: kişinin tek açık isteği güvenilmezdir.
+        // Yalnız kümesi değiştiği için güvenilmez istek kişinin tek açık isteğiyse (okunan kapsamlarda; süresi geçmiş açık
+        // istek de sayılır) işaretli ama seçili gelir. O zaman uygun beklenti yoktur: kişinin tek açık isteği güvenilmezdir.
         if (listable.Where(e => e.Open).ToList() is [{ OnlySetChanged: true, Expired: false } only] && selectable(only))
             return [only];
 
