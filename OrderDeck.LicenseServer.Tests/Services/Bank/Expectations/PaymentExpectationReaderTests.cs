@@ -887,10 +887,11 @@ public sealed class PaymentExpectationReaderTests
     /// (§2.6, §11.4: ilk değerlendirme olayı kuralın seçeceği beklentileri kaydeder; varsayılan seçim ekranındır, §4.2). Kural
     /// seçtiğinde ikisi aynıdır: uygun A (t1, 200) ve B (t2, 300) ile 300 ⇒ B, 500 ⇒ A ve B (istek anı sırasıyla). Üç durumda
     /// ayrılır: (i) kural seçmez (400 ⇒ <c>Ambiguous</c>; yalnız A ile 150 ⇒ <c>Mismatch</c>), varsayılan seçim en eskiden dolar,
-    /// kuralınki boştur; (ii) kuralın seçtiği beklenti listenin sınırı dışındadır (21. kapsam): varsayılan seçim boş,
-    /// <c>OrderSetReliable</c> <c>false</c>; (iii) kuralın seçtiği satır §5-6(c) ile "ödenmiş görünüyor" işaretlidir: satır
-    /// seçilmemiş gelir. Öğe kaydın jetonunu ve kuralın kullandığı kalanı taşır (80 tahsisli 380'lik istek, 300'lük havale: kalan
-    /// 300, etkin tutar değil); istek yokken kuralın seçimi boştur.
+    /// kuralınki boştur; (ii) kuralın seçtiği beklenti listenin sınırı dışındadır (21. kapsam): tek eşitse (200) varsayılan seçim
+    /// boş, <c>OrderSetReliable</c> <c>false</c>; toplam eşitse (500) kuralın seçimi onu da kapsar, varsayılan seçim listedeki
+    /// payıdır; (iii) kuralın seçtiği satır §5-6(c) ile "ödenmiş görünüyor" işaretlidir: satır seçilmemiş gelir. Öğe kaydın
+    /// jetonunu ve kuralın kullandığı kalanı taşır: havaleyi değil (toplamda A 200, B 300), etkin tutarı değil (80 tahsisli
+    /// 380'lik istek, 300'lük havale: kalan 300); istek yokken kuralın seçimi boştur.
     /// </summary>
     [Fact]
     public async Task Kuralin_kendi_secimi_olcum_icin_varsayilan_secimden_ayri()
@@ -947,6 +948,17 @@ public sealed class PaymentExpectationReaderTests
             ShouldPick(x, a);
             ShouldChoose(x);
             x.OrderSetReliable.Should().BeFalse("varsayılan seçim boş (Karar 9)");
+
+            x = await k.ReadAsync(Now, payment: 500m);
+
+            x.Amount.Should().Be(AmountRuleOutcome.AllSumEqual);
+            x.RulePick.Should().Equal(
+                [
+                    new PickedExpectation(a, Version: 1, Remaining: 200m),
+                    new PickedExpectation(b, Version: 1, Remaining: 300m),
+                ],
+                "toplam listenin dışındaki A'yı da seçer; her öğe havaleyi (500) değil kendi kalanını taşır");
+            ShouldChoose(x, b);
         }
 
         using (var k = new Kit())
