@@ -908,6 +908,67 @@ public sealed class BankPaymentDecisionServiceTests
         (details.ReceiptPaymentId, details.GapId).Should().Be(((Guid?)laterReceipt.Id, (Guid?)gap.Id));
     }
 
+    /// <summary>Yöneticinin kaldırdığı doğrulanmış dekont bağı değerlendirmede geri kurulmaz (bağdaştırıcının sınıf özeti, "Kaldırma
+    /// dekontu ölçümden düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez; tasarım §3, §4.4). Bayrak kapalıyken (kill switch:
+    /// havale o sırada yalnız Banka Eşleştirme sayfasından yönetilir, S3a planı Karar 12) özetli havale gölgede yazılır, açıklamadaki
+    /// kullanıcı adı dekontun müşterisini önerir; onay işi dekontu doğrulanmış bağla bağlar ve IBAN'ı öğretir. Yönetici bağı kaldırır,
+    /// sayfa denetim satırını kaldırmadan sonra yazar: IBAN bağı silinir, dekont gap'e döner. Bayrak açılınca taramanın 1b'si satırı
+    /// seçer; gap planı havaleyi tek aday bulur ve öneri dekontun kişisidir, ama hareketin son elle eşleme/kaldırma denetimi kaldırma:
+    /// bağ kurulmaz, gap açık kalır, IBAN yeniden öğretilmez. Dekont doğrulanmamış gibi sorulur: <c>Awaiting</c>,
+    /// <c>ReceiptOtherCustomer</c>, dekont olayın <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, <c>WouldAutoApprove</c> yanlış.</summary>
+    [Fact]
+    public async Task Yoneticinin_kaldirdigi_dogrulanmis_dekont_bagi_bayrak_acilinca_kurulmaz_sorulur()
+    {
+        using var kit = new Kit(flag: false);
+        var named = kit.AddCustomer("ornek_musteri34");
+        var tx = kit.AddTx("HAVALE ornek_musteri34", amount: 455m, hash: NewHash());
+        (await kit.EvaluateAsync(tx)).Should().Be(BankEvaluationOutcome.Shadow, "ön koşul: bayrak kapalı, satır gölgede yazılır");
+        var receipt = kit.AddReceipt(named, 455m, tx.OccurredAt.AddMinutes(10));
+        await kit.ApproveAsync(receipt);
+        (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(new
+        {
+            PaymentId = (Guid?)receipt.Id,
+            ActualWpfCustomerId = (Guid?)named,
+            Status = PaymentMatchStatus.ConfirmedByHuman,
+            Decision = PaymentMatchDecision.None,
+        }, "ön koşul: onay işinin doğrulanmış bağı");
+        (await kit.Db.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.SourceBankTransactionId == tx.Id))
+            .Should().BeTrue("ön koşul: doğrulanmış bağ IBAN'ı öğretti");
+
+        await kit.UnmatchAsync(tx.Id);
+        kit.AddAudit(tx.Id, AuditEvents.BankMatchUnmatch, DateTimeOffset.UtcNow);
+        (await kit.Db.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.SourceBankTransactionId == tx.Id))
+            .Should().BeFalse("ön koşul: kaldırma IBAN bağını sildi");
+        var gap = await kit.GapAsync(receipt.Id);
+        (gap.ResolvedAt, gap.ResolvedBankTransactionId).Should().Be(((DateTimeOffset?)null, (Guid?)null),
+            "ön koşul: dekont gap'e döndü");
+        kit.EnableQuestions();
+
+        await kit.SweepAsync();
+
+        var row = await kit.RowAsync(tx.Id);
+        row.Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            PaymentId = (Guid?)null,
+            ActualWpfCustomerId = (Guid?)null,
+            DecidedAt = (DateTimeOffset?)null,
+            ProposedWpfCustomerId = (Guid?)named,
+        }, "yöneticinin kaldırdığı bağ kendiliğinden geri gelmez; öneri yine dekontun kişisi");
+        row.Status.Should().NotBe(PaymentMatchStatus.ConfirmedByHuman, "bağ kurulmadı");
+        BankAskReasons.Parse(row.AskReasons).Should().Contain(BankAskReason.ReceiptOtherCustomer, "dekont doğrulanmamış gibi sorulur");
+        var stillOpen = await kit.GapAsync(receipt.Id);
+        (stillOpen.ResolvedAt, stillOpen.ResolvedBankTransactionId).Should().Be(((DateTimeOffset?)null, (Guid?)null),
+            "gap açık kalır");
+        (await kit.Db.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.SourceBankTransactionId == tx.Id))
+            .Should().BeFalse("kaldırmanın sildiği IBAN bağı yeniden öğretilmez");
+        var evaluated = (await kit.EventsAsync()).Should().ContainSingle().Subject;
+        (evaluated.Action, evaluated.WouldAutoApprove).Should().Be((BankDecisionActions.Evaluated, (bool?)false));
+        var details = ReadDetails(evaluated);
+        (details.ReceiptPaymentId, details.GapId).Should().Be(((Guid?)receipt.Id, (Guid?)gap.Id),
+            "dekont aday, onu tutan gap olayda");
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Olayın <c>DetailsJson</c>'ı: özellik adları (telin biçimi), beklentiler, istenen, dekont ve gap.</summary>

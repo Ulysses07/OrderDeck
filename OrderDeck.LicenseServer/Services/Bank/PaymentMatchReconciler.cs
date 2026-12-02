@@ -138,7 +138,9 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// (<see cref="GapPlan"/>); <see cref="ConfirmsAsync"/> kurulacak bağın doğrulanmış olup olmadığını öğretme kuralıyla söyler,
 /// <see cref="ExistingLinkVerifiedAsync"/> önceden kurulmuş bağınkini (durum, dekontun gönderen adı ya da hareketin son elle eşleme
 /// denetimi; tasarım §3, §4.4); <see cref="LinkVerifiedAsync"/> doğrulanmış bağı verilen izlenen satıra yazar, kaydetmez. Plan/bağ
-/// ayrımı karar katmanı içindir (S3a planı Görev 10-11): değerlendirme bağı kararla aynı SaveChanges'te kurar. Gölge yolu aynı kalır:
+/// ayrımı karar katmanı içindir (S3a planı Görev 10-11): değerlendirme bağı kararla aynı SaveChanges'te kurar. Değerlendirmenin gap
+/// planı dalı (S3a planı Karar 4(6)) yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurmaz (<see cref="AdminUnlinkedAsync"/>):
+/// admin'in kaldırdığı bağ karar katmanında da kendiliğinden geri gelmez ("Kaldırma dekontu ölçümden düşürmez"). Gölge yolu aynı kalır:
 /// <see cref="TryResolveGapAsync"/> plan, bağ (<see cref="LinkAsync"/>), gap kapanışı ve kayıttır; onay bağdaştırması değişmez.</para>
 /// <para>Günlüğe açıklama, ad ya da IBAN yazılmaz; yalnız kimlikler.</para>
 /// </summary>
@@ -245,15 +247,32 @@ public sealed class PaymentMatchReconciler
             .Where(p => p.Id == paymentId && p.LicenseId == row.LicenseId)
             .Select(p => p.PayerName).FirstOrDefaultAsync(ct);
         if (NamesPayer(PayerTokens(payerName), tx.Description)) return true;
-        var target = tx.Id.ToString();
-        // Denetimin hedefi Banka Eşleştirme sayfasının yazdığı biçimde (Guid'in varsayılan biçimi); (TargetType, TargetId) indeksli.
-        // Eşit anda "bank.match.unmatch" azalan sırada önde gelir.
-        var latest = await _db.AuditLogs.AsNoTracking()
+        return await LatestLinkAuditAsync(tx.Id, ct) == AuditEvents.BankMatchManual;
+    }
+
+    /// <summary>Yönetici hareketin dekont bağını kaldırmış mı (sınıf özeti, "Kaldırma dekontu ölçümden düşürmez": admin'in kaldırdığı bağ
+    /// kendiliğinden geri gelmez): hareketin en yeni elle eşleme ya da kaldırma denetimi (<see cref="AuditEvents.BankMatchManual"/>,
+    /// <see cref="AuditEvents.BankMatchUnmatch"/>; hedefi hareket) kaldırma. Denetim yoksa ya da en yenisi elle eşlemeyse yanlış; aynı anlı
+    /// iki denetimde kaldırma önde (<see cref="ExistingLinkVerifiedAsync"/>'in kuralı). Karar katmanının gap planı dalı
+    /// (<see cref="BankPaymentDecisionService"/>; S3a planı Karar 4(6)) bununla yöneticinin bağ kaldırdığı harekete doğrulanmış bağ
+    /// kurmaz: gölge yolda kaldırılan hareketle gap çözümü bir daha koşmaz, karar katmanında ise taramanın 1b'si hareketin <c>None</c>
+    /// satırını yeniden değerlendirir. Banka Eşleştirme sayfası denetimi kaldırmadan SONRA ayrı kayıtla yazar: kaldırmanın commit'i ile
+    /// denetim arasındaki pencerede ve denetimi yazılamamış kaldırmada yanlış döner (bilinen kalıntı). Yazmaz, izlemez.</summary>
+    public async Task<bool> AdminUnlinkedAsync(BankTransaction tx, CancellationToken ct)
+        => await LatestLinkAuditAsync(tx.Id, ct) == AuditEvents.BankMatchUnmatch;
+
+    /// <summary>Hareketin en yeni elle eşleme ya da kaldırma denetiminin türü (<see cref="AuditEvents.BankMatchManual"/> ya da
+    /// <see cref="AuditEvents.BankMatchUnmatch"/>), yoksa null; <see cref="ExistingLinkVerifiedAsync"/> ve <see cref="AdminUnlinkedAsync"/>
+    /// aynı kuralla okur. Hedef Banka Eşleştirme sayfasının yazdığı biçimde (Guid'in varsayılan biçimi); (TargetType, TargetId) indeksli.
+    /// Eşit anda <see cref="AuditEvents.BankMatchUnmatch"/> azalan sırada önde gelir. İzlemez.</summary>
+    private async Task<string?> LatestLinkAuditAsync(Guid transactionId, CancellationToken ct)
+    {
+        var target = transactionId.ToString();
+        return await _db.AuditLogs.AsNoTracking()
             .Where(a => a.TargetType == AuditTargets.BankTransaction && a.TargetId == target
                         && (a.EventType == AuditEvents.BankMatchManual || a.EventType == AuditEvents.BankMatchUnmatch))
             .OrderByDescending(a => a.OccurredAt).ThenByDescending(a => a.EventType)
             .Select(a => a.EventType).FirstOrDefaultAsync(ct);
-        return latest == AuditEvents.BankMatchManual;
     }
 
     /// <summary>Doğrulanmış tek aday bağını verilen izlenen satıra kurar (sınıf özeti, "Plan ve bağ"; S3a planı Karar 4(6)): dekont,

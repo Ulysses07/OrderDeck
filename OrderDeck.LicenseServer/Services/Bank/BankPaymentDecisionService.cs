@@ -25,13 +25,14 @@ public enum BankEvaluationOutcome
     /// <summary>Dışlanan kod ya da TL/TRY olmayan hareket.</summary>
     Excluded,
 
-    /// <summary>Öneri ya da aday var: insana sorulur.</summary>
+    /// <summary>Öneri, aday ya da dekont adayı var ((4)'te çözülen ya da (6)'da bağlanmayan dekont): insana sorulur.</summary>
     Awaiting,
 
-    /// <summary>Öneri ve aday yok.</summary>
+    /// <summary>Sorulacak bir şey yok: (8) öneri, aday ve dekont adayı yok; (3) açıklaması silinmiş bağsız hareket; (5) yönetici
+    /// kararı taşıyan dekontsuz satır (önerisi kalır).</summary>
     Unmatched,
 
-    /// <summary>Onaylı bir dekonta bağlandı.</summary>
+    /// <summary>Dekonta bağlı kapandı: (6) doğrulanmış bağı kurdu ya da (3)/(4) önceden kurulmuş bağı kapattı; soru ve ödeme yok.</summary>
     ClosedByReceipt,
 
     /// <summary>Hareket artık yok (saklama işi ya da gölge sıfırlaması sildi): hiçbir şey yazılmadı.</summary>
@@ -43,7 +44,7 @@ public enum BankEvaluationOutcome
 }
 
 /// <summary>
-/// Havalenin değerlendirmesi (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme"; S3a planı Görev 10, Karar 1-5): sink
+/// Havalenin değerlendirmesi (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme"; S3a planı Görev 10-11, Karar 1-5 ve 19): sink
 /// (<see cref="MatchingBankTransactionSink"/>) ve telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen hareket için
 /// <see cref="EvaluateAsync"/>'i çağırır; <c>Decision</c> yazan tek servistir.
 /// <para><b>Hâl tek yerde, gölge yol birebir (Karar 1).</b> Önce lisansın hâli okunur (<see cref="BankQuestionGate.ReadAsync"/>;
@@ -92,7 +93,9 @@ public enum BankEvaluationOutcome
 /// dekont gap'i bu havaleyi tek aday buluyorsa ve bağ doğrulanmışsa (<see cref="PaymentMatchReconciler.ConfirmsAsync"/>: öneri
 /// dekontun kişisi ya da gönderen adı açıklamada) bağ, gap kapanışı ve IBAN (<c>HumanApproval</c>;
 /// <see cref="PaymentMatchReconciler.LinkVerifiedAsync"/>) kararla aynı kayıtta yazılır, sonuç <c>ClosedByReceipt</c>. Doğrulanmamışsa
-/// bağ kurulmaz, gap açık kalır, dekont adaydır ve koşul 8 tutmaz.
+/// bağ kurulmaz, gap açık kalır, dekont adaydır ve koşul 8 tutmaz. Hareketin son elle eşleme/kaldırma denetimi kaldırmaysa
+/// (<see cref="PaymentMatchReconciler.AdminUnlinkedAsync"/>) bağ doğrulanmış olsa da kurulmaz: yöneticinin kaldırdığı bağ
+/// kendiliğinden geri gelmez; dekont doğrulanmamış gibi sorulur.
 /// (7) Öneri, aday ya da doğrulanmamış dekont adayı varsa <c>Awaiting</c>, (8) yoksa <c>Unmatched</c>.</para>
 /// <para><b>Kural (soran dallar: (4)'ün çözülen kolu, (7), (8)).</b> <see cref="BankAutoApproveRule.Evaluate"/>'in girdisi: öneri
 /// kişisinde beklenti (<see cref="PaymentExpectationReader"/>, havalenin tutarıyla), çift ödeme izleri
@@ -303,7 +306,15 @@ public sealed class BankPaymentDecisionService(
         var computation = await matcher.ComputeAsync(tx, evidenceSuffix: null, ct);
         PaymentMatcher.Apply(row, computation);
         var plan = await reconciler.PlanGapAsync(tx, ct);
-        if (plan is not null && await reconciler.ConfirmsAsync(row, tx, plan.ReceiptCustomerId, plan.PayerName, ct))
+        // Yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurulmaz (bağdaştırıcının sınıf özeti, "Kaldırma dekontu ölçümden
+        // düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez; tasarım §3, §4.4). Gölge yolda kaldırılan hareketle gap çözümü
+        // bir daha koşmaz; burada taramanın 1b'si None satırı yeniden değerlendirir (kill switch'te sayfadan kaldırılan bağ, ya da sink
+        // düşmüşken onay işinin bağladığı satırdan kaldırılan bağ). Bağ kurulmaz, gap açık kalır, IBAN öğretilmez; dekont doğrulanmamış
+        // kolla aynı sonuçla sorulur, koşul 8 (ReceiptOtherCustomer) dahil: yöneticinin kaldırdığı dekont çözülmeden kural hiçbir zaman
+        // "otomatik onaylanır" dememeli (S6'da gerçek onay çift sayım olurdu; 6(b) dekont bir isteğe bağlıysa tutmayabilir), metin
+        // ("… adlı müşterinin dekontuyla aynı tutar") aynı kişide de doğrudur. Denetim yalnız plan ve doğrulama tuttuysa okunur.
+        if (plan is not null && await reconciler.ConfirmsAsync(row, tx, plan.ReceiptCustomerId, plan.PayerName, ct)
+            && !await reconciler.AdminUnlinkedAsync(tx, ct))
         {
             await reconciler.LinkVerifiedAsync(row, tx, plan, ct);
             return Verdict.ClosedByReceipt;

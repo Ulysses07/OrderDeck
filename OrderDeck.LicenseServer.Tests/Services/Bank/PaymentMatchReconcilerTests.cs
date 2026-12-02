@@ -2009,6 +2009,43 @@ public sealed class PaymentMatchReconcilerTests
     }
 
     [Fact]
+    public async Task Yoneticinin_bag_kaldirdigi_hareket_son_elle_esleme_ya_da_kaldirma_denetiminden_bilinir()
+    {
+        // AdminUnlinkedAsync: değerlendirmenin gap planı yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurmaz (sınıf özeti, "Kaldırma
+        // dekontu ölçümden düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez). Hareketin en yeni elle eşleme/kaldırma denetimi
+        // kaldırmaysa doğru; denetim yoksa, en yenisi elle eşlemeyse ya da yalnız başka hareketin kaldırma denetimi varsa yanlış. Aynı anlı
+        // iki denetimde kaldırma önde (ExistingLinkVerifiedAsync'in kuralı).
+        using var db = NewDb(); var s = SeedShopper(db);
+        var when = DateTimeOffset.UtcNow.AddHours(-3);
+        var recon = Recon(db);
+        BankTransaction Audited(params (string Event, int Hour)[] audits)
+        {
+            var tx = Tx(db, s.LicenseId, 500m, when, "EFT GELEN");
+            foreach (var (eventType, hour) in audits)
+                db.AuditLogs.Add(MatchAudit(tx.Id, eventType, when.AddHours(hour)));
+            db.SaveChanges();
+            return tx;
+        }
+        var manual = AuditEvents.BankMatchManual; var unmatch = AuditEvents.BankMatchUnmatch;
+        (string Case, BankTransaction Tx, bool Expected)[] cases =
+        [
+            ("denetim yok", Audited(), false),
+            ("yalnız elle eşleme", Audited((manual, 1)), false),
+            ("elle eşleme sonra kaldırma", Audited((manual, 1), (unmatch, 2)), true),
+            ("kaldırma sonra yeniden elle eşleme", Audited((manual, 1), (unmatch, 2), (manual, 3)), false),
+            ("aynı anda elle eşleme ve kaldırma", Audited((manual, 1), (unmatch, 1)), true),
+        ];
+        var foreign = Audited();
+        db.AuditLogs.Add(MatchAudit(Guid.NewGuid(), unmatch, when.AddHours(1)));
+        db.SaveChanges();
+
+        foreach (var (@case, tx, expected) in cases)
+            (await recon.AdminUnlinkedAsync(tx, CancellationToken.None)).Should().Be(expected, @case);
+        (await recon.AdminUnlinkedAsync(foreign, CancellationToken.None)).Should().BeFalse(
+            "yalnız başka hareketin kaldırma denetimi sayılmaz");
+    }
+
+    [Fact]
     public async Task Dogrulanmis_bag_verilen_satira_yazilir_gap_kapanir_kaydedilmez()
     {
         // LinkVerifiedAsync (S3a planı Karar 4(6)): doğrulanmış tek aday bağı değerlendirmenin izlediği satıra yazılır (dekont, gerçek
