@@ -55,17 +55,21 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <c>Decision</c> denetimi düz okumadır: RCSI'da uçuştaki (commit olmamış) karar yazımını görmez, onu eşleştiricinin kaydındaki
 /// jeton yakalar (<see cref="BankPaymentDecisionService"/> sınıf özeti, "RCSI'da hakem jetondur").</para>
 /// <para><b>3. aşama: eşleşmeyen havale IBAN değişince (tasarım §3 "Geçişler"; S3a planı Karar 15).</b> 2. aşamadan sonra
-/// <see cref="BankPaymentDecisionService.ReevaluateUnmatchedAsync"/> (yüzey <see cref="BankDecisionSurface.Sweep"/>): öneri, aday ya
-/// da dekont adayı çıkan satır soruya döner (<c>Awaiting</c>, revizyon +1, <c>Reevaluated</c>), çıkmayanın yalnız kanıtı ve jetonu
-/// yazılır; jeton bağdan yeni olur, sonraki koşu satırı seçmez (idempotent). Seçim: <c>enabled</c> lisans
-/// (<see cref="BankQuestionGate.EnabledLicenses"/>), <c>Decision = Unmatched</c>, karar anı ve dekont boş, gelen, tutarı sıfır
-/// olmayan, açıklaması silinmemiş, IBAN özetli, pencere <see cref="PaymentMatchReconciler.ReevaluationSince"/>, hareketin olaylarında
-/// <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz) ve 2. aşamanın (a) ölçütü
-/// (özetin aynı lisansta satırdan yeni bağı var, bağın özeti lisansta geçerli özetli bir harekette görünüyor). En yeniden başlanarak
-/// koşu başına en çok <see cref="MaxReevaluationsPerRun"/>; bu koşuda düşen hareket atlanır. Servis seçimi taze satırda yeniden
-/// sınar. Bilinen sınır: dışlama listesine değerlendirmeden sonra giren kodlu hareket seçimde elenmez (kod listesi ayardır, sorguya
-/// çevrilmez); servis ona dokunmaz, satırı bağdan eski kaldığı için her koşuda yeniden seçilir ve kotada yer kaplar. Dışlanan kodlu
-/// harekette yeni IBAN bağı nadirdir (elle eşleme dışlanan hareketten öğretmez).</para>
+/// <see cref="BankPaymentDecisionService.ReevaluateUnmatchedAsync"/> (yüzey <see cref="BankDecisionSurface.Sweep"/>): öneri ya da
+/// aday çıkan satır soruya döner (<c>Awaiting</c>, revizyon +1, <c>Reevaluated</c>), çıkmayanın yalnız kanıtı ve jetonu yazılır;
+/// jeton bağdan yeni olur, sonraki koşu satırı seçmez (idempotent). Servisin üçüncü ölçütü olan dekont adayı (gap planı) bu yolda
+/// bugün hep boştur: karar katmanındaki hareketi dekontun aday seçimi alınmış sayar (servisin sınıf özeti). Seçim: <c>enabled</c>
+/// lisans (<see cref="BankQuestionGate.EnabledLicenses"/>), <c>Decision = Unmatched</c>, karar anı ve dekont boş, dışlanmamış
+/// (eşleştiricinin kuralı, <see cref="PaymentMatcher.IsExcluded"/>: gelen, tutarı sıfır olmayan, kodu dışlama listesinde olmayan,
+/// para birimi TL/TRY), açıklaması silinmemiş, IBAN özetli, pencere <see cref="PaymentMatchReconciler.ReevaluationSince"/>,
+/// hareketin olaylarında <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz) ve
+/// 2. aşamanın (a) ölçütü (özetin aynı lisansta satırdan yeni bağı var, bağın özeti lisansta geçerli özetli bir harekette görünüyor).
+/// En yeniden başlanarak koşu başına en çok <see cref="MaxReevaluationsPerRun"/>; bu koşuda düşen hareket atlanır. Servis seçimi taze
+/// satırda yeniden sınar. Dışlama sorguda uygulanır: kod listesi ayardır, sorguya parametre olarak geçer (eşleştiricinin kümesi gibi
+/// kırpılmış ve harf duyarsız), para birimi eşleştiricinin kuralıyla (kırpılmış değer TL ya da TRY). Servis dışlanan satıra dokunmaz
+/// (yazmaz); seçim onu elemeseydi dışlama listesine değerlendirmeden sonra giren kodlu hareketin satırı bağdan eski kalır, her koşuda
+/// yeniden seçilip pencere boyunca kotada yer kaplardı. 2. aşama aynı sonucu eşleştiricinin <c>excluded:KOD</c> kanıtıyla alır; karar
+/// katmanındaki satıra o kanıt yazılmaz.</para>
 /// <para>Lisans süzgeci sorguyu (LicenseId, Direction, OccurredAt) indeksinde lisans başına aramaya çevirir (bağlantısız,
 /// durdurulmuş ya da yerel verisi silinmiş lisansın hareketi de gelmez). Tampon süre: uzun bir çekim hareketi kaydedip henüz sink'e vermemişken (çekim :05'te
 /// başlar, tarama :07'de) tarama aynı hareketi kapmasın; sink bir hareketi çekimden saniyeler sonra işler.</para>
@@ -91,7 +95,8 @@ public sealed class BankMatchSweepJob
     public const string LockResource = "bank-match-sweep";
     public const int LookbackDays = 30;
     public const int MaxPerRun = 500;
-    /// <summary>2. aşamada (IBAN hafızası değişince) koşu başına en çok yeniden değerlendirilen satır.</summary>
+    /// <summary>2. ve 3. aşamada (IBAN hafızası değişince), her biri için ayrı, koşu başına en çok yeniden değerlendirilen
+    /// satır.</summary>
     public const int MaxReevaluationsPerRun = 500;
     /// <summary>Bu kadar hareketten bir izleyici boşaltılır: öneri satırları koşu boyunca birikmesin.</summary>
     public const int TrackerClearInterval = 50;
@@ -276,10 +281,18 @@ public sealed class BankMatchSweepJob
         // Alt sorgular yerel değişkende (MatchingActive kalıbı): ifade lambda'nın içinde çağrılsaydı EF onu çeviremeyebilirdi.
         var enabledLicenses = BankQuestionGate.EnabledLicenses(_db, _bank).Select(l => l.Id);
         var refusals = BankPaymentDecisionService.RefusalEvents(_db);
+        // Dışlama listesi parametre olarak geçer, eşleştiricinin kümesiyle aynı biçimde (PaymentMatcher'ın kurucusu): boş değerler
+        // atılır, kırpılır, harf duyarsız karşılaştırılır (iki yan büyük harfe çevrilir).
+        var excludedCodes = _bank.ExcludedTransactionCodes
+            .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim().ToUpperInvariant()).Distinct().ToList();
         var unmatched = (await (from t in _db.BankTransactions.AsNoTracking()
                                 join m in _db.PaymentMatches.AsNoTracking() on t.Id equals m.BankTransactionId
                                 where enabledLicenses.Contains(t.LicenseId)
                                       && t.Direction == BankTransactionDirection.Incoming && t.Amount != 0 && t.OccurredAt >= since
+                                      // Dışlanmamış (sınıf özeti; PaymentMatcher.IsExcluded): yön ve sıfır tutar yukarıda, kod ve
+                                      // para birimi (PaymentMatcher.IsTryCurrency: kırpılmış değer TL ya da TRY) burada.
+                                      && !excludedCodes.Contains((t.TransactionCode ?? "").Trim().ToUpper())
+                                      && (t.Currency.Trim().ToUpper() == "TL" || t.Currency.Trim().ToUpper() == "TRY")
                                       && t.DescriptionPurgedAt == null && t.CounterpartyIbanHash != null
                                       && m.Decision == PaymentMatchDecision.Unmatched && m.DecidedAt == null && m.PaymentId == null
                                       // "Hayır" denmiş ya da onayı geri alınmış satır (sınıf özeti).

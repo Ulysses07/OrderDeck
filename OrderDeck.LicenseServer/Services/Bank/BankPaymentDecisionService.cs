@@ -126,8 +126,8 @@ public enum BankEvaluationOutcome
 /// requested, receiptPaymentId, gapId}</c>: <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
 /// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c> yeniden
-/// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz), öbür
-/// dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
+/// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz; o yolda plan
+/// bugün hep boştur, aşağıda), öbür dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
 /// <para><b><c>Unmatched → Awaiting</c> ayrı yoldan, kilit gevşemez (tasarım §3 "Geçişler"; Karar 15).</b> Karar katmanı kilidi
 /// <c>Unmatched</c>'ı da kapsar: eşleştirici, bağdaştırıcı ve taramanın 2. aşaması ona dokunmaz, <c>Decision ≠ None</c> denetimi
 /// "None ya da Unmatched" diye gevşetilmez. IBAN hafızası değişince eşleşmeyen havaleyi <see cref="ReevaluateUnmatchedAsync"/>
@@ -138,10 +138,15 @@ public enum BankEvaluationOutcome
 /// <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz, reddedilen müşteri yeniden
 /// sorulmaz). "Özetin aynı lisansta satırdan yeni bağı var" ölçütü tetiğindir (taramanın seçimi; "Evet"in öğrettiği bağ). Hesap
 /// eşleştiricinin <see cref="PaymentMatcher.ComputeAsync"/>'i, kanıt <see cref="PaymentMatcher.ReevaluationEvidenceSuffix"/> ekiyle;
-/// gap planı yalnız koşul 8'in girdisidir. Öneri, aday ya da dekont adayı (gap planı) çıkarsa satır <c>Awaiting</c> olur
-/// ((7) ile aynı ölçüt): hesap yazılır, revizyon bir artar, nedenler kuraldan yeniden, <c>DecidedVia</c> tetiğin yüzeyi, karar anı
-/// boş kalır (Karar 5); olay <c>Reevaluated</c>, <c>Evaluated</c>'ın alanları ve <c>DetailsJson</c> biçimiyle (kural hesaplandığı
-/// için beklenti ve <c>OrderSetReliable</c> önerinin kişisinden). Yeniden değerlendirme hiç otomatik onay üretmez:
+/// gap planı yalnız koşul 8'in girdisidir, bağ kurulmaz. Plan bu yolda bugün hep boş döner: satır karar katmanında olduğu için
+/// dekontun aday seçimi hareketi alınmış sayar (<c>taken</c>, bağdaştırıcıdaki kilit),
+/// <see cref="PaymentMatchReconciler.PlanGapAsync"/> onu tek aday bulamaz. Bu yüzden yeniden değerlendirmede koşul 8 tutmaz,
+/// <c>Reevaluated</c> olayının <c>receiptPaymentId</c>'si ve <c>gapId</c>'si boş kalır, soruya dönüş fiilen öneri ya da adayladır
+/// (tasarım §3'ün ölçütü); satırın dekont adayları listeye yalnız izlerden gelir (<see cref="BankPaymentTraces.ForTransferAsync"/>;
+/// S3a planı Görev 15). Öneri, aday ya da dekont adayı (gap planı) çıkarsa satır <c>Awaiting</c> olur ((7) ile aynı ölçüt): hesap
+/// yazılır, revizyon bir artar, nedenler kuraldan yeniden, <c>DecidedVia</c> tetiğin yüzeyi, karar anı boş kalır (Karar 5); olay
+/// <c>Reevaluated</c>, <c>Evaluated</c>'ın alanları ve <c>DetailsJson</c> biçimiyle (kural hesaplandığı için beklenti ve
+/// <c>OrderSetReliable</c> önerinin kişisinden). Yeniden değerlendirme hiç otomatik onay üretmez:
 /// <c>WouldAutoApprove</c> açıkça yanlıştır, kuralın sonucu değil (§3 "bir kez sorulmuş havale bir daha otomatik onaylanmaz").
 /// Hiçbiri çıkmazsa yalnız kanıt (ve jeton) yazılır: satır bağdan yeni olur, taramanın seçiminden düşer; revizyon ve olay yok.
 /// İşlem, paylaşımlı karar kilidi ve bir kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır: araya giren karar (ör.
@@ -214,9 +219,10 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary><c>Unmatched → Awaiting</c> (sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı yoldan"; Karar 15): IBAN hafızası değişince
-    /// eşleşmeyen havaleyi yeniden değerlendirir, öneri, aday ya da dekont adayı çıkarsa soruya döndürür. Hareket, hâl ve satır her
-    /// denemede taze okunur; işlem, paylaşımlı karar kilidi ve bir kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır
-    /// (Karar 2-3). Çağıranın bağlamında bekleyen değişiklik bulunmaz.</summary>
+    /// eşleşmeyen havaleyi yeniden değerlendirir, öneri, aday ya da dekont adayı çıkarsa soruya döndürür (dekont adayı, yani gap planı,
+    /// bu yolda bugün hep boştur: sınıf özeti). Hareket, hâl ve satır her denemede taze okunur; işlem, paylaşımlı karar kilidi ve bir
+    /// kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır (Karar 2-3). Çağıranın bağlamında bekleyen değişiklik
+    /// bulunmaz.</summary>
     /// <param name="transactionId">Hareket.</param>
     /// <param name="surface">Tetiğin yüzeyi (taramanın 3. aşaması <see cref="BankDecisionSurface.Sweep"/>); olayın yüzeyi ve satırın
     /// <c>DecidedVia</c>'sı olur.</param>
@@ -289,7 +295,7 @@ public sealed class BankPaymentDecisionService(
 
         var computation = await matcher.ComputeAsync(tx, PaymentMatcher.ReevaluationEvidenceSuffix, ct);
         // Gap planı yalnız koşul 8'in girdisidir: bağ kurulmaz, doğrulanmasına bakılmaz. Plan okumaları veritabanınındır: karar
-        // katmanındaki hareket dekontun aday seçiminde alınmış sayılır (taken), plan bugün bu yolda boş döner.
+        // katmanındaki hareket dekontun aday seçiminde alınmış sayılır (taken), plan bugün bu yolda hep boş döner (sınıf özeti).
         var plan = await reconciler.PlanGapAsync(tx, ct);
         if (computation.ProposedWpfCustomerId is null && computation.Candidates.Count == 0 && plan is null)
         {
@@ -519,7 +525,8 @@ public sealed class BankPaymentDecisionService(
     /// okunur; önerinin kişisinin beklentileri de döner (olayın ölçüm değerleri). Koşul 8'in girdisi
     /// (<paramref name="unverifiedGapReceipt"/>) dekont adayından: (4)'te çözülen dekont başka kişinin ya da öneri yok, (6)'da
     /// bağlanmayan gap planı (doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette), <c>Unmatched</c> yeniden değerlendirmesinin
-    /// gap planı (doğrulanmasına bakılmadan; bağ kurulmaz). <paramref name="releasedReceipt"/> (4)'ün aynı kayıtta çözdüğü dekonttur:
+    /// gap planı (doğrulanmasına bakılmadan; bağ kurulmaz; o yolda plan bugün hep boştur, girdi yanlış kalır: sınıf özeti).
+    /// <paramref name="releasedReceipt"/> (4)'ün aynı kayıtta çözdüğü dekonttur:
     /// §5-6(b)'nin izlerine ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
     private async Task<(BankRuleResult Rule, PersonExpectations? Person)> EvaluateRuleAsync(BankTransaction tx,
         MatchComputation computation, BankIbanState? ibanState, bool unverifiedGapReceipt, Payment? releasedReceipt,

@@ -644,6 +644,47 @@ public sealed class BankMatchSweepJobTests
         reads.Count.Should().Be(0, "2. aşamanın seçimi karar katmanındaki hareketi döndürmez");
     }
 
+    // ---- 3. aşama: eşleşmeyen havale IBAN değişince (S3a planı Görev 12, Karar 15) ----
+
+    [Theory]
+    [InlineData("CCP", "TL")]
+    [InlineData("FT", "USD")]
+    public async Task Tarama_dislanan_eslesmeyen_satiri_ucuncu_asamada_secmez(string code, string currency)
+    {
+        // Karar 15'in seçimi dışlanmamış satırdır (eşleştiricinin kuralı, PaymentMatcher.IsExcluded: kod dışlama listesinde ya da
+        // para birimi TL/TRY değil); kod listeye satır değerlendirildikten sonra girebilir. Servis dışlanan satıra dokunmaz (taze
+        // satırda yeniden sınar), ama seçim onu elemeseydi satır bağdan eski kaldığı için her saatlik koşuda yeniden seçilir,
+        // pencere boyunca koşunun kotasında (MaxReevaluationsPerRun) yer kaplardı. Seçim bu yüzden hareketin hiç okunmamasıyla
+        // gösterilir; aynı özetli dışlanmamış komşu seçilir ve soruya döner (seçim çalışıyor).
+        var reads = Reads.Reset();
+        using var db = NewDb(reads); var lic = EnabledLicense(db);
+        var customer = AddCustomer(db, lic, "ornek_musteri34");
+        var hash = NewHash();
+        var now = DateTimeOffset.UtcNow;
+        static PaymentMatch UnmatchedRow(DateTimeOffset evaluatedAt) => new()
+        {
+            Decision = PaymentMatchDecision.Unmatched, DecisionRevision = 1, DecidedVia = BankDecisionSurface.Sink,
+            Status = PaymentMatchStatus.NoProposal, Layer = PaymentMatchLayer.None, Evidence = "no-signal",
+            MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = evaluatedAt, UpdatedAt = evaluatedAt,
+        };
+        var excluded = HashedTx(db, lic, hash, TimeSpan.FromDays(2), UnmatchedRow(now.AddDays(-2)));
+        excluded.TransactionCode = code; excluded.Currency = currency;
+        var neighbour = HashedTx(db, lic, hash, TimeSpan.FromDays(3), UnmatchedRow(now.AddDays(-3)));
+        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == excluded.Id);
+        reads.Watch = excluded.Id;
+
+        await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == neighbour.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "dışlanmamış komşu seçilir, bağ öneri üretir");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == excluded.Id))
+            .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), "servis dışlanan satıra dokunmaz");
+        reads.Count.Should().Be(0, "3. aşamanın seçimi dışlanan hareketi döndürmez");
+    }
+
     // ---- 1b: değerlendirilmeyi bekleyenlerde hata sayımı (S3a planı Görev 10) ----
 
     [Fact]
