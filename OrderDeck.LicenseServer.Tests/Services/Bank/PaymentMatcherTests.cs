@@ -1047,18 +1047,25 @@ public sealed class PaymentMatcherTests
         row.UpdatedAt.Should().Be(eski);
     }
 
-    [Fact]
-    public async Task Karar_katmanindaki_satir_yeniden_hesaplanmaz()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Karar_katmanindaki_satir_yeniden_hesaplanmaz(PaymentMatchDecision decision)
     {
-        // K1 (tasarım §2.4): karar katmanındaki satırın önerisi yayıncının önündeki sorudur. Satır insan kararı değil (Proposed,
-        // karar anı ve dekont boş): insan kararı kilidi onu görmez. Açıklama başka müşteriyi gösterir, yeniden hesap öneriyi değiştirirdi.
+        // K1 (tasarım §2.4): karar katmanındaki satırın önerisi yayıncının önündeki sorudur ya da verilmiş kararın izidir. Kilit
+        // Decision ≠ None'dır, Unmatched'ı da kapsar (S3a): Unmatched → Awaiting ayrı yoldan gelir (BankPaymentDecisionService
+        // .ReevaluateUnmatchedAsync), kilit gevşemez. Satır insan kararı değil (Proposed, karar anı ve dekont boş): insan kararı
+        // kilidi onu görmez. Açıklama başka müşteriyi gösterir, yeniden hesap öneriyi değiştirirdi.
         using var db = NewDb(); var lic = Guid.NewGuid();
         var x = Customer(db, lic, "ornek_musteri34"); Customer(db, lic, "mehmet_k");
         var tx = Incoming(db, lic, "HAVALE mehmet_k");
         var t0 = DateTimeOffset.UtcNow.AddDays(-1);
         db.PaymentMatches.Add(new PaymentMatch
         {
-            Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, Decision = PaymentMatchDecision.Awaiting,
+            Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, Decision = decision,
             Status = PaymentMatchStatus.Proposed, ProposedWpfCustomerId = x.Id, Layer = PaymentMatchLayer.UsernameInDescription,
             Confidence = PaymentMatcher.UsernameConfidence, Evidence = "username=ornekmusteri34",
             MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = t0, UpdatedAt = t0,

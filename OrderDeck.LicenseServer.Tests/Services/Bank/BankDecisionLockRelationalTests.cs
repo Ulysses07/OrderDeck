@@ -16,14 +16,17 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 
 /// <summary>
 /// Karar katmanı kilidi (tasarım §2.4; S2b Görev 6) GERÇEK SQL Server'da. S2b'de prod'da <c>Decision ≠ None</c> satır yoktur
-/// (okuyucu önce): satırlar tohumlanır. (1) Kilidin üç sorgu koşulu SQL'e çevrilir ve Awaiting satırı eler: dekont adaylarının
+/// (okuyucu önce): satırlar tohumlanır. İlk üç test her karar katmanı durumuyla koşar (Awaiting, Unmatched, Excluded, Dismissed,
+/// ClosedByReceipt; S3a planı Görev 12): kilit <c>Decision ≠ None</c>'dır, Unmatched'ı da kapsar, onun yeniden değerlendirmesi ayrı
+/// yoldan gelir. (1) Kilidin üç sorgu koşulu SQL'e çevrilir ve karar katmanındaki satırı eler: dekont adaylarının
 /// <c>taken</c> kümesi (K3), aynı IBAN'ın yeniden değerlendirme seçimi (K4a) ve taramanın 2. aşaması (K5). Sütun dize saklanır;
 /// seçilen satırı eşleştirici yine dokunmadan döndüreceği için (K1) seçim, hareketin hiç okunmamasıyla gösterilir. (2) Eşleştiricinin
 /// okuduğu satır kaydından önce karar katmanına girerse jeton (UPDATE'in WHERE'indeki <c>UpdatedAt</c>) kaydı reddeder, taze satırda
 /// K1 dokunmaz. (3) Bağdaştırıcının seçtiği aday, satırı okunmadan hemen önce karar katmanına girerse bayat seçim (K2) bir kez yeniden
-/// denenir ve taze seçimi <c>taken</c> (K3) eler; komut kancası yalnız ilişkiselde var. Araya giren yazı ham SQL'dir
-/// (<c>N'Awaiting'</c>): okuyucu sütunun dize biçimini tanımalı. (4) Ölçümün süzgeci (S2b Görev 8) SQL'e çevrilir: karar dizesi,
-/// bağlı ödemenin kaynağı (alt sorgu) ve satır düzeyi bloğun boş sürümü. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// denenir ve taze seçimi <c>taken</c> (K3) eler; komut kancası yalnız ilişkiselde var. Araya giren yazı ham SQL'dir (karar dizesi,
+/// ör. <c>N'Awaiting'</c>): okuyucu sütunun dize biçimini tanımalı. (4) Ölçümün süzgeci (S2b Görev 8) SQL'e çevrilir: karar dizesi,
+/// bağlı ödemenin kaynağı (alt sorgu) ve satır düzeyi bloğun boş sürümü. Uçuştaki (commit olmamış) karar yazımı RCSI'da
+/// <see cref="BankDecisionTokenRcsiRelationalTests"/>'tedir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -43,27 +46,32 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
 
     public Task DisposeAsync() => Task.CompletedTask;
 
-    [Fact]
-    public async Task Decision_karsilastirmasi_SQLe_cevrilir()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Decision_karsilastirmasi_SQLe_cevrilir(PaymentMatchDecision decision)
     {
         Seeded s;
         await using (var seed = NewDb(interceptor: null)) s = await SeedAsync(seed, connected: true);
         var now = DateTimeOffset.UtcNow;
-        var awaiting = Incoming(s.LicenseId, 450m, now.AddDays(-1), "EFT GELEN", s.Hash);
+        var locked = Incoming(s.LicenseId, 450m, now.AddDays(-1), "EFT GELEN", s.Hash);
         var target = Incoming(s.LicenseId, 140m, now.AddHours(-2), "EFT GELEN", s.Hash);
-        var payment = Receipt(s, 450m, awaiting.OccurredAt.AddMinutes(10));
+        var payment = Receipt(s, 450m, locked.OccurredAt.AddMinutes(10));
         await using (var db = NewDb(interceptor: null))
         {
-            db.BankTransactions.AddRange(awaiting, target);
+            db.BankTransactions.AddRange(locked, target);
             // Bağdan önce hesaplanmış: elle eşlemenin öğreteceği bağ sonra kurulur, taramanın (a) koşulu tutar.
-            db.PaymentMatches.Add(AwaitingRow(s, awaiting.Id, now.AddDays(-2)));
+            db.PaymentMatches.Add(DecisionLayerRow(s, locked.Id, now.AddDays(-2), decision));
             db.Payments.Add(payment);
             await db.SaveChangesAsync();
         }
-        var before = await RowAsync(awaiting.Id);
-        var reads = new TransactionReads(awaiting.Id);
+        var before = await RowAsync(locked.Id);
+        var reads = Reads.Watch(locked.Id);
 
-        // K3: dekontun tek tutar ve zaman adayı Awaiting satırın hareketi.
+        // K3: dekontun tek tutar ve zaman adayı karar katmanındaki satırın hareketi.
         await using (var db = NewDb(reads)) await Recon(db).ReconcileApprovalAsync(payment, CancellationToken.None);
         reads.Count.Should().Be(0, "K3: dekontun aday sorgusu karar katmanındaki hareketi döndürmez");
         await using (var verify = NewDb(interceptor: null))
@@ -78,17 +86,22 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
                 .Should().Be(new ManualMatchResult(ManualMatchIbanOutcome.Learned));
         reads.Count.Should().Be(0, "K4a: aynı IBAN'ın yeniden değerlendirme seçimi karar katmanındaki hareketi döndürmez");
 
-        // K5: bağ artık satırın hesabından yeni.
+        // K5: bağ artık satırın hesabından yeni. Lisans enabled değil: Unmatched'ı 3. aşama da seçmez.
         await using (var db = NewDb(reads))
             (await BankServiceGraph.Build(db).Sweep.RunAsync(CancellationToken.None))
                 .Should().Be(0, "1. aşama: satırı olmayan hareket yok");
         reads.Count.Should().Be(0, "K5: taramanın 2. aşaması karar katmanındaki hareketi seçmez");
 
-        (await RowAsync(awaiting.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction));
+        (await RowAsync(locked.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction));
     }
 
-    [Fact]
-    public async Task Yeniden_hesap_okuduktan_sonra_karar_katmanina_giren_satira_dokunmaz()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Yeniden_hesap_okuduktan_sonra_karar_katmanina_giren_satira_dokunmaz(PaymentMatchDecision decision)
     {
         Seeded s;
         await using (var seed = NewDb(interceptor: null)) s = await SeedAsync(seed, connected: false);
@@ -106,23 +119,28 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         var enteredAt = DateTimeOffset.UtcNow;
-        var decision = new ConcurrentDecision(tx.Id, () => EnterDecisionLayerAsync(tx.Id, enteredAt));
-        await using var matcherDb = NewDb(decision);
+        var interleaved = new ConcurrentDecision(tx.Id, () => EnterDecisionLayerAsync(tx.Id, enteredAt, decision));
+        await using var matcherDb = NewDb(interleaved);
 
         var row = await Matcher(matcherDb).MatchAsync(tx, CancellationToken.None);
 
-        decision.Fired.Should().BeTrue("ön koşul: karar katmanına giriş eşleştiricinin okuması ile kaydı arasına girdi");
+        interleaved.Fired.Should().BeTrue("ön koşul: karar katmanına giriş eşleştiricinin okuması ile kaydı arasına girdi");
         await using var verify = NewDb(interceptor: null);
         var stored = await verify.PaymentMatches.AsNoTracking().SingleAsync();
         foreach (var m in new[] { row, stored })
             (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Evidence, m.UpdatedAt, m.MatcherVersion).Should().Be(
-                (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, (string?)"no-signal", enteredAt, (int?)null),
+                (decision, PaymentMatchStatus.NoProposal, (Guid?)null, (string?)"no-signal", enteredAt, (int?)null),
                 "jeton kaydı reddetti; taze satır karar katmanında, K1 dokunmaz");
         matcherDb.ChangeTracker.Entries<PaymentMatch>().Should().NotContain(e => e.State != EntityState.Unchanged);
     }
 
-    [Fact]
-    public async Task Aday_secildikten_sonra_karar_katmanina_giren_hareket_baglanmaz()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Aday_secildikten_sonra_karar_katmanina_giren_hareket_baglanmaz(PaymentMatchDecision decision)
     {
         Seeded s;
         await using (var seed = NewDb(interceptor: null)) s = await SeedAsync(seed, connected: false);
@@ -143,7 +161,7 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         var enteredAt = DateTimeOffset.UtcNow;
-        var hook = new BeforeTransactionRowRead(tx.Id, () => EnterDecisionLayerAsync(tx.Id, enteredAt));
+        var hook = new BeforeTransactionRowRead(tx.Id, () => EnterDecisionLayerAsync(tx.Id, enteredAt, decision));
         var log = new LogRecorder<PaymentMatchReconciler>();
         await using var jobDb = NewDb(hook);
 
@@ -157,7 +175,7 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
         (row.PaymentId, row.ActualWpfCustomerId, row.DecidedAt).Should().Be(((Guid?)null, (Guid?)null, (DateTimeOffset?)null),
             "karar katmanındaki havaleye dekont bağlanmaz");
         (row.Decision, row.Status, row.ProposedWpfCustomerId, row.Evidence, row.UpdatedAt, row.MatcherVersion).Should().Be(
-            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.Proposed, (Guid?)s.CustomerId, (string?)"username=ornekmusteri34",
+            (decision, PaymentMatchStatus.Proposed, (Guid?)s.CustomerId, (string?)"username=ornekmusteri34",
                 enteredAt, (int?)PaymentMatcher.PersonLevelVersion), "satır araya giren yazının bıraktığı gibi");
         var gap = (await verify.PaymentMatchGaps.AsNoTracking().ToListAsync())
             .Should().ContainSingle("K3: yeniden denemenin taze seçimi hareketi aday saymaz, dekont gap'e düşer").Subject;
@@ -241,12 +259,13 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
         return await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == transactionId);
     }
 
-    /// <summary>Karar katmanına giriş, ayrı bağlamdan ham SQL'le: dize değer, jeton ilerler.</summary>
-    private async Task EnterDecisionLayerAsync(Guid transactionId, DateTimeOffset at)
+    /// <summary>Karar katmanına giriş, ayrı bağlamdan ham SQL'le: dize değer (enum adı), jeton ilerler.</summary>
+    private async Task EnterDecisionLayerAsync(Guid transactionId, DateTimeOffset at, PaymentMatchDecision decision)
     {
         await using var other = NewDb(interceptor: null);
+        var value = decision.ToString();
         (await other.Database.ExecuteSqlInterpolatedAsync(
-                $"UPDATE [PaymentMatches] SET [Decision] = N'Awaiting', [UpdatedAt] = {at} WHERE [BankTransactionId] = {transactionId}"))
+                $"UPDATE [PaymentMatches] SET [Decision] = {value}, [UpdatedAt] = {at} WHERE [BankTransactionId] = {transactionId}"))
             .Should().Be(1);
     }
 
@@ -304,24 +323,42 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
         CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
     };
 
-    /// <summary>Karar katmanındaki satır: Awaiting, insan kararı yok (Proposed, karar anı ve dekont boş), öneri ikinci müşteri.</summary>
-    private static PaymentMatch AwaitingRow(Seeded s, Guid transactionId, DateTimeOffset computedAt) => new()
+    /// <summary>Karar katmanındaki satır: verilen karar, insan kararı yok (Proposed, karar anı ve dekont boş), öneri ikinci
+    /// müşteri.</summary>
+    private static PaymentMatch DecisionLayerRow(Seeded s, Guid transactionId, DateTimeOffset computedAt,
+        PaymentMatchDecision decision) => new()
     {
-        Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = transactionId, Decision = PaymentMatchDecision.Awaiting,
+        Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = transactionId, Decision = decision,
         Status = PaymentMatchStatus.Proposed, ProposedWpfCustomerId = s.OtherCustomerId, Layer = PaymentMatchLayer.NameAmount,
         Confidence = PaymentMatcher.NameConfidence, Evidence = "name:2", MatcherVersion = PaymentMatcher.PersonLevelVersion,
         CreatedAt = computedAt, UpdatedAt = computedAt,
     };
 
-    /// <summary>Verilen hareketin varlık olarak kaç kez okunduğunu sayar (izlenmeden okuma dahil): bir seçim sorgusu onu
+    /// <summary>Okuma sayacı, sınıf boyunca tek örnek. Tekil (singleton) kesmecidir: her yeni örnek EF'e yeni iç servis sağlayıcı
+    /// kurdurur (bağlamın <c>OnConfiguring</c>'i yüzünden iki), süreçte 20'yi aşan sağlayıcı <c>ManyServiceProvidersCreatedWarning</c>
+    /// ile düşer. Teorinin satırları aynı örneği paylaşır (koleksiyonun testleri sırayla koşar), her test
+    /// <see cref="TransactionReads.Watch"/> ile sıfırlar.</summary>
+    private static readonly TransactionReads Reads = new();
+
+    /// <summary>İzlenen hareketin varlık olarak kaç kez okunduğunu sayar (izlenmeden okuma dahil): bir seçim sorgusu onu
     /// döndürdüyse okunmuştur.</summary>
-    private sealed class TransactionReads(Guid transactionId) : IMaterializationInterceptor
+    private sealed class TransactionReads : IMaterializationInterceptor
     {
+        private Guid? _transactionId;
+
         public int Count { get; private set; }
+
+        /// <summary>İzlenecek hareketi verir, sayacı sıfırlar (paylaşılan örnek, testin başında).</summary>
+        public TransactionReads Watch(Guid transactionId)
+        {
+            _transactionId = transactionId;
+            Count = 0;
+            return this;
+        }
 
         public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
         {
-            if (entity is BankTransaction t && t.Id == transactionId) Count++;
+            if (entity is BankTransaction t && t.Id == _transactionId) Count++;
             return entity;
         }
     }

@@ -24,7 +24,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15 Testler, §3
 /// "önceden dekonta bağlanmış None satır", §4.4; S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan satır bayrak
 /// açılınca tarama 1b'de soru ve ödeme olmadan kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı işlemde çözülür
-/// (gap, satır ve olay) ve sorulur; sink düşerse onay işi bağlar, tarama kapatır. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// (gap, satır ve olay) ve sorulur; sink düşerse onay işi bağlar, tarama kapatır. (6) <c>Unmatched → Awaiting</c> (S3a planı Görev
+/// 12, Karar 15): yeniden değerlendirmenin kaydından önce yayıncının kapatması commit ederse jeton kaydı reddeder, yeniden deneme
+/// satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -338,6 +340,60 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             (BankDecisionSurface?)BankDecisionSurface.Sweep, (Guid?)receipt.Id));
         (await EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
         (await CountAsync(db => db.PaymentMatchGaps)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Unmatched_yeniden_degerlendirmesi_araya_giren_kapatmayla_carpisinca_dokunmaz()
+    {
+        var s = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        var tx = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash);
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            // Değerlendirmede öneri ve aday yoktu (Unmatched); bağ ondan sonra kuruldu ve öneri üretir.
+            db.PaymentMatches.Add(Row(s.LicenseId, tx, PaymentMatchDecision.Unmatched));
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, WpfCustomerId = s.CustomerId, IbanHash = hash, IbanMasked = "TR..",
+                LearnedFrom = IbanMemorySource.BankConfirm, CreatedAt = now.AddMinutes(-30), LastConfirmedAt = now.AddMinutes(-30),
+            });
+            await db.SaveChangesAsync();
+        }
+        var race = new RaceSaveHook();
+        race.Once(async () =>
+        {
+            // Yayıncı aynı anda "Müşteri ödemesi değil" der (Görev 17'nin dismiss'i; Karar 2: izlenen satır ve olay tek kayıtta,
+            // jeton ilerler) ve yeniden değerlendirmenin kaydından önce commit eder.
+            await using var panel = NewDb();
+            var row = await panel.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id);
+            row.Decision = PaymentMatchDecision.Dismissed;
+            row.DecisionRevision++;
+            row.DismissReason = BankDismissReason.OwnTransfer;
+            row.DecidedVia = BankDecisionSurface.Panel;
+            panel.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, CreatedAt = DateTimeOffset.UtcNow, TxId = tx.Id,
+                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Dismissed,
+                ReasonCode = "own-transfer", RuleVersion = BankAutoApproveRule.Version,
+            });
+            await panel.SaveChangesAsync();
+        });
+        await using var reevaluator = NewDb(race);
+
+        var reasked = await BankServiceGraph.Build(reevaluator, _bank).Decisions
+            .ReevaluateUnmatchedAsync(tx.Id, BankDecisionSurface.Sweep, CancellationToken.None);
+
+        reasked.Should().BeFalse("kapatma commit etti; yeniden deneme satırı Unmatched bulmadı");
+        race.ConcurrencyFailures.Should().Be(1, "jeton yeniden değerlendirmenin kaydını reddetti");
+        var stored = await RowAsync(tx.Id);
+        (stored.Decision, stored.DecisionRevision, stored.DismissReason, stored.Status, stored.ProposedWpfCustomerId, stored.Evidence)
+            .Should().Be((PaymentMatchDecision.Dismissed, 2, (BankDismissReason?)BankDismissReason.OwnTransfer,
+                PaymentMatchStatus.NoProposal, (Guid?)null, (string?)"no-signal"),
+                "satır kapatmanın bıraktığı gibi; yeniden değerlendirmenin hesabı yazılmadı");
+        (await EventsAsync()).Select(e => e.Action).Should().Equal(new[] { BankDecisionActions.Dismissed }, "Reevaluated yazılmaz");
+        reevaluator.ChangeTracker.Entries().Where(e => e.State != EntityState.Unchanged).Should().BeEmpty();
     }
 
     private sealed record Seeded(Guid LicenseId, Guid CustomerId, Guid ShopperId, Guid OtherCustomerId, Guid OtherShopperId);

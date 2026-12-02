@@ -25,8 +25,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// 1. aşamanın, yani gölge yolun sınırıdır: bayrak arada kapalıyken gölgede yazılmış <c>None</c> satırlar (bayrağı kapatıp açmak
 /// <c>Since</c>'i sıfırlamaz, tasarım §3) ve düşen ya da vazgeçilen (<see cref="BankEvaluationOutcome.GaveUp"/>) değerlendirmenin
 /// hareketi 30 günden eski olsa da değerlendirilir. Karar katmanına giren satır kuyruktan çıkar. Bu koşunun 1. aşamasında düşen
-/// hareket 1b'de atlanır: karar yolunda düşen hareket satırsız kalıp kuyruğa da girer, aynı koşuda yeniden denenseydi hata iki
-/// kez loglanıp sayılırdı; sonraki koşu yeniden dener. Vazgeçilen hareket atlanmaz, 1b onu aynı koşuda yeniden dener.</para>
+/// hareket 1b'de (ve 3. aşamada) atlanır: karar yolunda düşen hareket satırsız kalıp kuyruğa da girer, aynı koşuda yeniden
+/// denenseydi hata iki kez loglanıp sayılırdı; sonraki koşu yeniden dener. Vazgeçilen hareket atlanmaz, 1b onu aynı koşuda yeniden
+/// dener.</para>
 /// <para><b>2. aşama: IBAN hafızası değişince.</b> Eşleştirici hafızayı yalnız hesap anında okur. Kural: insan kararı olmayan bir
 /// satırın önerisi hafızanın GÜNCEL haliyle hesaplanmış olmalı. Elle eşleme ve kaldırma bunu anında uygular
 /// (<see cref="PaymentMatchReconciler"/>, "IBAN hafızası eski havalelere de uygulanır"); bu aşama telafisidir: o yeniden
@@ -49,8 +50,22 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// da 2. aşamada seçilmez: önerisi yayıncının önündeki sorudur. Eşleştirici ona yine dokunmazdı (aynı kilit); seçim onu baştan eler,
 /// yoksa bağdan eski kalan satır her koşuda yeniden seçilip kotada yer kaplardı. Kilidin öbür yerleri
 /// <see cref="PaymentMatchReconciler"/>'dadır (sınıf özeti, "Karar katmanı kilidi"). S2b'de prod'da böyle satır yoktur (okuyucu
-/// önce); tasarım §3'ün <c>Unmatched → Awaiting</c> yeniden değerlendirmesi S3a'da ayrı yoldan gelir. 1. aşama satırı olan hareketi
-/// zaten seçmez, 1b yalnız karar katmanına girmemiş satırı seçer.</para>
+/// önce). Kilit <c>Unmatched</c>'ı da kapsar: tasarım §3'ün <c>Unmatched → Awaiting</c> yeniden değerlendirmesi 3. aşamadır, ayrı
+/// yoldan (kilit gevşemez). 1. aşama satırı olan hareketi zaten seçmez, 1b yalnız karar katmanına girmemiş satırı seçer. Seçimin
+/// <c>Decision</c> denetimi düz okumadır: RCSI'da uçuştaki (commit olmamış) karar yazımını görmez, onu eşleştiricinin kaydındaki
+/// jeton yakalar (<see cref="BankPaymentDecisionService"/> sınıf özeti, "RCSI'da hakem jetondur").</para>
+/// <para><b>3. aşama: eşleşmeyen havale IBAN değişince (tasarım §3 "Geçişler"; S3a planı Karar 15).</b> 2. aşamadan sonra
+/// <see cref="BankPaymentDecisionService.ReevaluateUnmatchedAsync"/> (yüzey <see cref="BankDecisionSurface.Sweep"/>): öneri, aday ya
+/// da dekont adayı çıkan satır soruya döner (<c>Awaiting</c>, revizyon +1, <c>Reevaluated</c>), çıkmayanın yalnız kanıtı ve jetonu
+/// yazılır; jeton bağdan yeni olur, sonraki koşu satırı seçmez (idempotent). Seçim: <c>enabled</c> lisans
+/// (<see cref="BankQuestionGate.EnabledLicenses"/>), <c>Decision = Unmatched</c>, karar anı ve dekont boş, gelen, tutarı sıfır
+/// olmayan, açıklaması silinmemiş, IBAN özetli, pencere <see cref="PaymentMatchReconciler.ReevaluationSince"/>, hareketin olaylarında
+/// <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz) ve 2. aşamanın (a) ölçütü
+/// (özetin aynı lisansta satırdan yeni bağı var, bağın özeti lisansta geçerli özetli bir harekette görünüyor). En yeniden başlanarak
+/// koşu başına en çok <see cref="MaxReevaluationsPerRun"/>; bu koşuda düşen hareket atlanır. Servis seçimi taze satırda yeniden
+/// sınar. Bilinen sınır: dışlama listesine değerlendirmeden sonra giren kodlu hareket seçimde elenmez (kod listesi ayardır, sorguya
+/// çevrilmez); servis ona dokunmaz, satırı bağdan eski kaldığı için her koşuda yeniden seçilir ve kotada yer kaplar. Dışlanan kodlu
+/// harekette yeni IBAN bağı nadirdir (elle eşleme dışlanan hareketten öğretmez).</para>
 /// <para>Lisans süzgeci sorguyu (LicenseId, Direction, OccurredAt) indeksinde lisans başına aramaya çevirir (bağlantısız,
 /// durdurulmuş ya da yerel verisi silinmiş lisansın hareketi de gelmez). Tampon süre: uzun bir çekim hareketi kaydedip henüz sink'e vermemişken (çekim :05'te
 /// başlar, tarama :07'de) tarama aynı hareketi kapmasın; sink bir hareketi çekimden saniyeler sonra işler.</para>
@@ -59,13 +74,14 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// eskiden başlayan tarama kalıcı düşen tek bir harekette durup arkasındakileri aç bırakırdı. Yalnız ilk
 /// <see cref="MaxReportedFailures"/> hata Error düzeyinde loglanır ve istisnaya konur (gerisi Debug; toplam mesajda):
 /// eşleştiricideki bir hata her satırı düşürürse koşu yüzlerce yığın izi üretmesin. Art arda
-/// <see cref="ConsecutiveFailureLimit"/> hata zehirli satır değil kesintidir: aşama kesilir; 1. aşama kesilirse koşu kesilir (1b ve
-/// 2. aşama da koşmaz). Toplam ve raporlanan hatalar üç aşamada, ardışık sayaç 1. ve 2. aşamada ortaktır. 1b'nin ardışık sayacı
-/// kendinedir ve kesilmesi 2. aşamayı durdurmaz: kuyruğu yaşlanmaz, başında kalıcı düşen hareketler birikip her koşuda sınırı
-/// doldurabilir (1b'nin arkası bekler, koşu Failed görünür); ortak sayaçla tek lisansın verisi bütün lisansların 2. aşamasını
-/// süresiz durdururdu. Kesintiyse 2. aşama da sınırında kesilir. Yalnız işin kendi iptali döngüyü hemen keser, hata sayılmaz.
-/// Değerlendirmenin vazgeçmesi (<see cref="BankEvaluationOutcome.GaveUp"/>: iki çakışma, hiçbir şey yazılmadı) hata değildir;
-/// servis uyarı loglar.</para>
+/// <see cref="ConsecutiveFailureLimit"/> hata zehirli satır değil kesintidir: aşama kesilir; 1. aşama kesilirse koşu kesilir (1b, 2.
+/// ve 3. aşama da koşmaz), 2. aşama kesilirse 3. aşama koşmaz. Toplam, raporlanan hatalar ve bu koşuda düşen hareketler dört aşamada,
+/// ardışık sayaç 1., 2. ve 3. aşamada ortaktır. 1b'nin ardışık sayacı kendinedir ve kesilmesi 2. ve 3. aşamayı durdurmaz: kuyruğu
+/// yaşlanmaz, başında kalıcı düşen hareketler birikip her koşuda sınırı doldurabilir (1b'nin arkası bekler, koşu Failed görünür);
+/// ortak sayaçla tek lisansın verisi bütün lisansların 2. ve 3. aşamasını süresiz durdururdu. Kesintiyse 2. aşama da sınırında
+/// kesilir. Yalnız işin kendi iptali döngüyü hemen keser, hata sayılmaz. Değerlendirmenin vazgeçmesi
+/// (<see cref="BankEvaluationOutcome.GaveUp"/>: iki çakışma, hiçbir şey yazılmadı) ve yeniden değerlendirmenin iki çakışması hata
+/// değildir; servis uyarı loglar.</para>
 /// <para>Çekimle eşzamanlı koşabilir: aynı hareketi sink de değerlendiriyorsa gölgede eşleştirici tek satırda buluşturur, karar
 /// yolunda hareket başına tek satır indeksi kaybedeni yeniden denemeye düşürür ve o satıra dokunmaz (tek satır, tek olay).</para></summary>
 [DisableConcurrentExecution(LockResource, 300)]
@@ -103,7 +119,7 @@ public sealed class BankMatchSweepJob
         _db = db; _reconciler = reconciler; _decisions = decisions; _bank = bank.Value; _log = log;
     }
 
-    /// <summary>1. aşamada değerlendirilen hareket sayısını döner (1b'nin ve 2. aşamanın sayısı günlükte). Değerlendirmenin
+    /// <summary>1. aşamada değerlendirilen hareket sayısını döner (1b'nin, 2. ve 3. aşamanın sayısı günlükte). Değerlendirmenin
     /// vazgeçtiği ya da silinmiş bulduğu hareket sayılmaz.</summary>
     public async Task<int> RunAsync(CancellationToken ct = default)
     {
@@ -130,7 +146,7 @@ public sealed class BankMatchSweepJob
                 matched, failures.Failed);
 
         // 1b (sınıf özeti): karar bekleyenler, LookbackDays'siz; bu koşuda düşen hareket atlanır. Ardışık sayaç 1b'nin
-        // kendinedir: 1. aşamanınki 2. aşamaya olduğu gibi geçer, 1b'nin kesilmesi 2. aşamayı durdurmaz.
+        // kendinedir: 1. aşamanınki 2. ve 3. aşamaya olduğu gibi geçer, 1b'nin kesilmesi 2. ve 3. aşamayı durdurmaz.
         var queueAborted = false;
         if (!failures.Aborted)
         {
@@ -150,14 +166,21 @@ public sealed class BankMatchSweepJob
                     + "{Failed} düştü", evaluated, failures.Failed - failedBefore);
             if (queueAborted)
                 _log.LogWarning("Banka eşleştirme taraması: değerlendirilmeyi bekleyenlerde art arda {Limit} hata — 1b kesildi, "
-                    + "2. aşama koşuyor", ConsecutiveFailureLimit);
+                    + "2. ve 3. aşama koşuyor", ConsecutiveFailureLimit);
         }
 
+        var reevaluationSince = _reconciler.ReevaluationSince(now);
         var reevaluated = failures.Aborted ? 0
-            : await ReevaluateAfterIbanMemoryChangesAsync(matchingLicenses, _reconciler.ReevaluationSince(now), failures, ct);
+            : await ReevaluateAfterIbanMemoryChangesAsync(matchingLicenses, reevaluationSince, failures, ct);
         if (reevaluated > 0)
             _log.LogInformation("Banka eşleştirme taraması: IBAN hafızası değiştikten sonra {Reevaluated} kararsız satır yeniden "
                 + "değerlendirildi", reevaluated);
+
+        // 3. aşama (sınıf özeti): ardışık sayaç 1. ve 2. aşamayla ortak, biri kesildiyse koşmaz; bu koşuda düşen hareket atlanır.
+        var reasked = failures.Aborted ? 0 : await ReevaluateUnmatchedAfterIbanChangesAsync(reevaluationSince, failures, ct);
+        if (reasked > 0)
+            _log.LogInformation("Banka eşleştirme taraması: IBAN hafızası değiştikten sonra {Reasked} eşleşmeyen havale yeniden "
+                + "soruldu", reasked);
 
         if (failures.Aborted)
             _log.LogWarning("Banka eşleştirme taraması: art arda {Limit} hata — kesinti sayıldı, koşu kesildi", ConsecutiveFailureLimit);
@@ -246,6 +269,53 @@ public sealed class BankMatchSweepJob
         return reevaluated;
     }
 
+    /// <summary>3. aşama (sınıf özeti): IBAN hafızası değişince eşleşmeyen havale. Soruya dönen satır sayısını döner (yalnız kanıtı
+    /// yazılan, dokunulmayan ya da iki denemede çakışan satır sayılmaz).</summary>
+    private async Task<int> ReevaluateUnmatchedAfterIbanChangesAsync(DateTimeOffset since, Failures failures, CancellationToken ct)
+    {
+        // Alt sorgular yerel değişkende (MatchingActive kalıbı): ifade lambda'nın içinde çağrılsaydı EF onu çeviremeyebilirdi.
+        var enabledLicenses = BankQuestionGate.EnabledLicenses(_db, _bank).Select(l => l.Id);
+        var refusals = BankPaymentDecisionService.RefusalEvents(_db);
+        var unmatched = (await (from t in _db.BankTransactions.AsNoTracking()
+                                join m in _db.PaymentMatches.AsNoTracking() on t.Id equals m.BankTransactionId
+                                where enabledLicenses.Contains(t.LicenseId)
+                                      && t.Direction == BankTransactionDirection.Incoming && t.Amount != 0 && t.OccurredAt >= since
+                                      && t.DescriptionPurgedAt == null && t.CounterpartyIbanHash != null
+                                      && m.Decision == PaymentMatchDecision.Unmatched && m.DecidedAt == null && m.PaymentId == null
+                                      // "Hayır" denmiş ya da onayı geri alınmış satır (sınıf özeti).
+                                      && !refusals.Any(e => e.LicenseId == t.LicenseId && e.TxId == t.Id)
+                                      // 2. aşamanın (a) ölçütü.
+                                      && _db.CustomerIbanMemories.Any(b => b.LicenseId == t.LicenseId
+                                          && b.IbanHash == t.CounterpartyIbanHash && m.UpdatedAt < b.CreatedAt
+                                          && _db.BankTransactions.Any(v => v.LicenseId == b.LicenseId
+                                              && v.CounterpartyIbanHash == b.IbanHash && v.CounterpartyIbanHashValid))
+                                orderby t.OccurredAt descending, t.Id
+                                select t)
+                .Take(MaxReevaluationsPerRun)
+                .ToListAsync(ct))
+            .Where(t => !failures.Transactions.Contains(t.Id))
+            .ToList();
+
+        var reasked = 0;
+        for (var i = 0; i < unmatched.Count; i++)
+        {
+            var tx = unmatched[i];
+            try
+            {
+                if (await _decisions.ReevaluateUnmatchedAsync(tx.Id, BankDecisionSurface.Sweep, ct)) reasked++;
+                failures.Consecutive = 0;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                _db.ChangeTracker.Clear();
+                if (Fail(failures, ex, tx.Id, reevaluation: true)) break;
+            }
+            if ((i + 1) % TrackerClearInterval == 0) _db.ChangeTracker.Clear();
+        }
+        _db.ChangeTracker.Clear();
+        return reasked;
+    }
+
     /// <summary>Bir hareketin hatasını sayar, hareketi bu koşuda düşenlere ekler ve loglar (sınıf özeti); aşama kesilmeliyse
     /// true.</summary>
     private bool Fail(Failures failures, Exception ex, Guid transactionId, bool reevaluation)
@@ -264,14 +334,14 @@ public sealed class BankMatchSweepJob
         return failures.Aborted;
     }
 
-    /// <summary>Koşunun hata sayaçları (sınıf özeti): toplam, raporlananlar ve düşen hareketler üç aşamada ortak; ardışık sayaç
-    /// 1. ve 2. aşamada ortak, 1b kendi koşusu boyunca ayrı tutar.</summary>
+    /// <summary>Koşunun hata sayaçları (sınıf özeti): toplam, raporlananlar ve düşen hareketler dört aşamada ortak; ardışık sayaç
+    /// 1., 2. ve 3. aşamada ortak, 1b kendi koşusu boyunca ayrı tutar.</summary>
     private sealed class Failures
     {
         public int Failed { get; set; }
         public int Consecutive { get; set; }
         public List<Exception> Reported { get; } = new();
-        /// <summary>Bu koşuda düşen hareketler: 1b onları atlar.</summary>
+        /// <summary>Bu koşuda düşen hareketler: 1b ve 3. aşama onları atlar.</summary>
         public HashSet<Guid> Transactions { get; } = new();
         public bool Aborted => Consecutive >= ConsecutiveFailureLimit;
     }

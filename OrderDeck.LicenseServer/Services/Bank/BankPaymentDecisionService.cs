@@ -44,9 +44,10 @@ public enum BankEvaluationOutcome
 }
 
 /// <summary>
-/// Havalenin değerlendirmesi (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme"; S3a planı Görev 10-11, Karar 1-5 ve 19): sink
-/// (<see cref="MatchingBankTransactionSink"/>) ve telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen hareket için
-/// <see cref="EvaluateAsync"/>'i çağırır; <c>Decision</c> yazan tek servistir.
+/// Havalenin değerlendirmesi (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme" ve "Geçişler"; S3a planı Görev 10-12, Karar
+/// 1-5, 15 ve 19): sink (<see cref="MatchingBankTransactionSink"/>) ve telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen
+/// hareket için <see cref="EvaluateAsync"/>'i, taramanın 3. aşaması eşleşmeyen havale için <see cref="ReevaluateUnmatchedAsync"/>'i
+/// çağırır; <c>Decision</c> yazan tek servistir.
 /// <para><b>Hâl tek yerde, gölge yol birebir (Karar 1).</b> Önce lisansın hâli okunur (<see cref="BankQuestionGate.ReadAsync"/>;
 /// düz okuma, kill switch'in kilitli okuması S6'da). Lisans <c>enabled</c> değilse ya da hareket <c>BankQuestionsSince</c>'ten
 /// eskiyse (ya da <c>Since</c> boşsa) bugünkü <see cref="PaymentMatchReconciler.MatchAndResolveGapAsync"/> değiştirilmeden koşar;
@@ -59,6 +60,14 @@ public enum BankEvaluationOutcome
 /// İlişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak
 /// (<see cref="BankDecisionAppLock.AcquireSharedAsync"/>): karar yazarları birbirini beklemez, gölge sıfırlaması aynı kaynağı özel
 /// alır ve uçuştaki değerlendirmeyi bekler. InMemory'de işlem ve kilit yoktur.</para>
+/// <para><b>RCSI'da hakem jetondur (tasarım §2.4).</b> Karar katmanı kilidinin açık <c>Decision</c> denetimleri (eşleştiricinin
+/// yeniden hesabı, bağdaştırıcının aday seçimi ve bayat seçim denetimi, aynı IBAN'ın yeniden değerlendirmesi, taramanın 2. aşaması)
+/// satırı düz okur: prod'da RCSI açık, uçuştaki (commit olmamış) karar yazımını beklemezler ve satırın eski sürümünü görürler. Onu
+/// yalnız jeton yakalar: arka plan yazısının UPDATE'i satırın kilidinde bekler, commit'ten sonra WHERE'deki <c>UpdatedAt</c> tutmaz.
+/// Bu yüzden <c>Decision</c> yazan her yol satırı izleyerek yazar ve bağlam jetonu ilerletir; küme tabanlı <c>Decision</c> yazımı
+/// (<c>ExecuteUpdate</c>, ham <c>UPDATE … SET</c>) yoktur, olsaydı jetonu atlayıp bayat okumayla verilmiş arka plan yazısını
+/// kaydettirebilirdi (sözleşme testi <c>DecisionWriteConventionTests</c>, RCSI kanıtı
+/// <c>BankDecisionTokenRcsiRelationalTests</c>).</para>
 /// <para><b>Bir kez yeniden deneme, temiz izleyiciyle (Karar 3).</b> Tetikler: jeton çakışması, tekil indeks ihlali (2601/2627:
 /// hareket başına tek satır, filtreli <c>PaymentId</c>, gap, IBAN durumu, IBAN bağı), 547 (sıfırlama hareketi sildi) ve kilit zaman
 /// aşımı (<see cref="BankDecisionBusyException"/>). İzleyici boşaltılır (<c>ChangeTracker.Clear</c>), hareket, hâl ve satır taze
@@ -116,8 +125,27 @@ public enum BankEvaluationOutcome
 /// <c>DetailsJson</c> <c>{expectations:[{id, version, remaining}],
 /// requested, receiptPaymentId, gapId}</c>: <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
-/// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette), öbür dallarda boş. Olay ve satır
-/// ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
+/// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c> yeniden
+/// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz), öbür
+/// dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
+/// <para><b><c>Unmatched → Awaiting</c> ayrı yoldan, kilit gevşemez (tasarım §3 "Geçişler"; Karar 15).</b> Karar katmanı kilidi
+/// <c>Unmatched</c>'ı da kapsar: eşleştirici, bağdaştırıcı ve taramanın 2. aşaması ona dokunmaz, <c>Decision ≠ None</c> denetimi
+/// "None ya da Unmatched" diye gevşetilmez. IBAN hafızası değişince eşleşmeyen havaleyi <see cref="ReevaluateUnmatchedAsync"/>
+/// yeniden değerlendirir; tetik taramanın 3. aşaması (<see cref="BankMatchSweepJob"/>, saatlik) ve bağ öğreten "Evet" (S3b).
+/// Bağdaştırıcıya bağımlılık eklenmez: yönetici yolu yalnız <c>None</c> satırın bağını değiştirir (Karar 12), tarama telafi eder.
+/// Seçim, taze satırda yeniden sınanır: <c>enabled</c> lisans, <c>Decision = Unmatched</c>, dekont ve karar anı boş, açıklaması
+/// silinmemiş, dışlanmamış, <see cref="PaymentMatchReconciler.ReevaluationSince"/> penceresinde ve hareketin olaylarında
+/// <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz, reddedilen müşteri yeniden
+/// sorulmaz). "Özetin aynı lisansta satırdan yeni bağı var" ölçütü tetiğindir (taramanın seçimi; "Evet"in öğrettiği bağ). Hesap
+/// eşleştiricinin <see cref="PaymentMatcher.ComputeAsync"/>'i, kanıt <see cref="PaymentMatcher.ReevaluationEvidenceSuffix"/> ekiyle;
+/// gap planı yalnız koşul 8'in girdisidir. Öneri, aday ya da dekont adayı (gap planı) çıkarsa satır <c>Awaiting</c> olur
+/// ((7) ile aynı ölçüt): hesap yazılır, revizyon bir artar, nedenler kuraldan yeniden, <c>DecidedVia</c> tetiğin yüzeyi, karar anı
+/// boş kalır (Karar 5); olay <c>Reevaluated</c>, <c>Evaluated</c>'ın alanları ve <c>DetailsJson</c> biçimiyle (kural hesaplandığı
+/// için beklenti ve <c>OrderSetReliable</c> önerinin kişisinden). Yeniden değerlendirme hiç otomatik onay üretmez:
+/// <c>WouldAutoApprove</c> açıkça yanlıştır, kuralın sonucu değil (§3 "bir kez sorulmuş havale bir daha otomatik onaylanmaz").
+/// Hiçbiri çıkmazsa yalnız kanıt (ve jeton) yazılır: satır bağdan yeni olur, taramanın seçiminden düşer; revizyon ve olay yok.
+/// İşlem, paylaşımlı karar kilidi ve bir kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır: araya giren karar (ör.
+/// yayıncının kapatması) commit ederse jeton kaydı reddeder, yeniden deneme satırı <c>Unmatched</c> bulmaz ve dokunmaz.</para>
 /// </summary>
 public sealed class BankPaymentDecisionService(
     LicenseDbContext db,
@@ -133,6 +161,9 @@ public sealed class BankPaymentDecisionService(
 
     /// <summary>Eşleştiricinin kullanıcı adı ile IBAN çelişkisi kanıtının öneki (<c>conflict:username=…,iban-memory</c>).</summary>
     private const string ConflictEvidencePrefix = "conflict:";
+
+    /// <summary>Kanıt sütununun uzunluğu; <see cref="PaymentMatcher.Apply"/> da bu sınırda keser.</summary>
+    private const int EvidenceMaxLength = 500;
 
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -180,6 +211,111 @@ public sealed class BankPaymentDecisionService(
                 throw;
             }
         }
+    }
+
+    /// <summary><c>Unmatched → Awaiting</c> (sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı yoldan"; Karar 15): IBAN hafızası değişince
+    /// eşleşmeyen havaleyi yeniden değerlendirir, öneri, aday ya da dekont adayı çıkarsa soruya döndürür. Hareket, hâl ve satır her
+    /// denemede taze okunur; işlem, paylaşımlı karar kilidi ve bir kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır
+    /// (Karar 2-3). Çağıranın bağlamında bekleyen değişiklik bulunmaz.</summary>
+    /// <param name="transactionId">Hareket.</param>
+    /// <param name="surface">Tetiğin yüzeyi (taramanın 3. aşaması <see cref="BankDecisionSurface.Sweep"/>); olayın yüzeyi ve satırın
+    /// <c>DecidedVia</c>'sı olur.</param>
+    /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    /// <returns>true: satır soruya döndü (<c>Awaiting</c>, revizyon +1, <c>Reevaluated</c> olayı). false: hareket yok, lisans
+    /// <c>enabled</c> değil, satır seçimin dışında, iki denemede de çakıştı (hiçbir şey yazılmadı) ya da öneri ve aday çıkmadı (yalnız
+    /// kanıt yazıldı).</returns>
+    public async Task<bool> ReevaluateUnmatchedAsync(Guid transactionId, BankDecisionSurface surface, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId, ct);
+            if (fresh is null) return false;
+            if ((await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct)).State != BankQuestionState.Enabled)
+                return false;
+
+            await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+            try
+            {
+                if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, fresh.LicenseId, ct);
+                var reasked = await ReaskAsync(fresh, surface, ct);
+                await db.SaveChangesAsync(ct);
+                if (transaction is not null) await transaction.CommitAsync(ct);
+                return reasked;
+            }
+            catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
+            {
+                db.ChangeTracker.Clear();
+                // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
+                // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı).
+                reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
+                if (attempt == 2)
+                {
+                    // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                    log.LogWarning("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} iki denemede de eşzamanlı bir "
+                        + "yazıyla çakıştı ({ErrorType}); hiçbir şey yazılmadı, sonraki tarama yeniden dener", fresh.Id, ex.GetType().Name);
+                    return false;
+                }
+                log.LogInformation("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla "
+                    + "çakıştı ({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+            }
+            catch
+            {
+                // Düşen deneme izleyicide iz bırakmaz: kapsamın sonraki kaydı onu yeniden denemesin.
+                db.ChangeTracker.Clear();
+                throw;
+            }
+        }
+    }
+
+    /// <summary>"Hayır" denmiş ya da onayı geri alınmış hareketlerin olayları (tasarım §3: reddedilen müşteri yeniden sorulmaz; ayrım
+    /// olaylardan okunur, ayrı sütun yok). Birleştirilebilir sorgu: <see cref="ReevaluateUnmatchedAsync"/> ve taramanın 3. aşamasının
+    /// seçimi aynı kuralla okur ((LicenseId, TxId) indeksli).</summary>
+    internal static IQueryable<BankDecisionEvent> RefusalEvents(LicenseDbContext db) =>
+        db.BankDecisionEvents.Where(e => e.Action == BankDecisionActions.Declined || e.Action == BankDecisionActions.Reverted);
+
+    /// <summary><see cref="ReevaluateUnmatchedAsync"/>'in bir denemesi (sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı yoldan"): yalnız
+    /// izleyiciye yazar, kaydı çağıran yapar. Satır soruya döndüyse true.</summary>
+    private async Task<bool> ReaskAsync(BankTransaction tx, BankDecisionSurface surface, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var matcher = reconciler.Matcher;
+        var row = await db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct);
+        // Seçim taze satırda (seçimden sonra karar, dekont, silme ya da "Hayır" gelmiş olabilir). Kilit gevşemez: yalnız Unmatched;
+        // dekontu ya da karar anı olan satır insan kararının izidir.
+        if (row is not { Decision: PaymentMatchDecision.Unmatched, PaymentId: null, DecidedAt: null }
+            || tx.DescriptionPurgedAt is not null || matcher.IsExcluded(tx) || tx.OccurredAt < reconciler.ReevaluationSince(now)
+            || await RefusalEvents(db).AnyAsync(e => e.LicenseId == tx.LicenseId && e.TxId == tx.Id, ct))
+            return false;
+
+        var computation = await matcher.ComputeAsync(tx, PaymentMatcher.ReevaluationEvidenceSuffix, ct);
+        // Gap planı yalnız koşul 8'in girdisidir: bağ kurulmaz, doğrulanmasına bakılmaz. Plan okumaları veritabanınındır: karar
+        // katmanındaki hareket dekontun aday seçiminde alınmış sayılır (taken), plan bugün bu yolda boş döner.
+        var plan = await reconciler.PlanGapAsync(tx, ct);
+        if (computation.ProposedWpfCustomerId is null && computation.Candidates.Count == 0 && plan is null)
+        {
+            // Yalnız kanıt ve jeton: satır bağdan yeni olur, taramanın seçiminden düşer; revizyon ve olay yok. Kanıt aynı kalsa da
+            // jeton ilerler.
+            row.Evidence = computation.Evidence.Length > EvidenceMaxLength
+                ? computation.Evidence[..EvidenceMaxLength] : computation.Evidence;
+            row.UpdatedAt = now;
+            return false;
+        }
+
+        PaymentMatcher.Apply(row, computation);
+        var ibanState = tx.CounterpartyIbanHash is { } hash
+            ? await db.BankIbanStates.AsNoTracking().FirstOrDefaultAsync(s => s.LicenseId == tx.LicenseId && s.IbanHash == hash, ct)
+            : null;
+        var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, unverifiedGapReceipt: plan is not null,
+            releasedReceipt: null, now, ct);
+        row.Decision = PaymentMatchDecision.Awaiting;
+        row.DecisionRevision++;
+        row.AskReasons = BankAskReasons.Format(rule.Reasons);
+        row.DecidedVia = surface;
+        // Yeniden değerlendirme hiç otomatik onay üretmez (tasarım §3): ölçüm değeri açıkça yanlış, kuralın sonucu değil.
+        var verdict = new Verdict(PaymentMatchDecision.Awaiting, rule.Reasons, WouldAutoApprove: false, person, plan?.PaymentId,
+            plan?.GapId);
+        db.BankDecisionEvents.Add(DecisionEvent(BankDecisionActions.Reevaluated, tx, surface, now, row, verdict));
+        return true;
     }
 
     /// <summary>Gölge yol (Karar 1): bugünkü eşleştirme ve gap çözümü, ardından var olan IBAN durumunda son havale.</summary>
@@ -258,7 +394,7 @@ public sealed class BankPaymentDecisionService(
         row.AskReasons = BankAskReasons.Format(verdict.Reasons);
         row.DecidedVia = surface;
         if (ibanState is not null) Advance(ibanState, tx, now);
-        db.BankDecisionEvents.Add(EvaluatedEvent(tx, surface, now, row, verdict));
+        db.BankDecisionEvents.Add(DecisionEvent(BankDecisionActions.Evaluated, tx, surface, now, row, verdict));
         return verdict.Decision switch
         {
             PaymentMatchDecision.Excluded => BankEvaluationOutcome.Excluded,
@@ -382,8 +518,9 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Kuralın girdisini kurar ve değerlendirir (sınıf özeti, "Kural"). Kişiye bağlı girdiler (2-6) yalnız öneri varken
     /// okunur; önerinin kişisinin beklentileri de döner (olayın ölçüm değerleri). Koşul 8'in girdisi
     /// (<paramref name="unverifiedGapReceipt"/>) dekont adayından: (4)'te çözülen dekont başka kişinin ya da öneri yok, (6)'da
-    /// bağlanmayan gap planı (doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette). <paramref name="releasedReceipt"/> (4)'ün
-    /// aynı kayıtta çözdüğü dekonttur: §5-6(b)'nin izlerine ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
+    /// bağlanmayan gap planı (doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette), <c>Unmatched</c> yeniden değerlendirmesinin
+    /// gap planı (doğrulanmasına bakılmadan; bağ kurulmaz). <paramref name="releasedReceipt"/> (4)'ün aynı kayıtta çözdüğü dekonttur:
+    /// §5-6(b)'nin izlerine ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
     private async Task<(BankRuleResult Rule, PersonExpectations? Person)> EvaluateRuleAsync(BankTransaction tx,
         MatchComputation computation, BankIbanState? ibanState, bool unverifiedGapReceipt, Payment? releasedReceipt,
         DateTimeOffset now, CancellationToken ct)
@@ -447,9 +584,10 @@ public sealed class BankPaymentDecisionService(
         : evidence.StartsWith(ConflictEvidencePrefix, StringComparison.Ordinal) ? [BankAskReason.IbanOtherCustomer]
         : [];
 
-    /// <summary>İlk değerlendirme olayı (sınıf özeti, "Yazım"): satırın dal sonrası önerisi ve nedenleri, dalın ölçüm değeri, kuralın
-    /// kişisi ve dekont adayı.</summary>
-    private static BankDecisionEvent EvaluatedEvent(BankTransaction tx, BankDecisionSurface surface, DateTimeOffset now,
+    /// <summary>Değerlendirme olayı (sınıf özeti, "Yazım"): ilk değerlendirmede <see cref="BankDecisionActions.Evaluated"/>,
+    /// <c>Unmatched → Awaiting</c>'de <see cref="BankDecisionActions.Reevaluated"/> (aynı alanlar ve <c>DetailsJson</c> biçimi): satırın
+    /// dal sonrası önerisi ve nedenleri, dalın ölçüm değeri, kuralın kişisi ve dekont adayı.</summary>
+    private static BankDecisionEvent DecisionEvent(string action, BankTransaction tx, BankDecisionSurface surface, DateTimeOffset now,
         PaymentMatch row, Verdict verdict)
     {
         var person = verdict.Person;
@@ -466,7 +604,7 @@ public sealed class BankPaymentDecisionService(
             ExpectationId = picked.Count == 1 ? picked[0].RecordId : null,
             ActorKind = BankDecisionActorKind.System,
             Surface = surface,
-            Action = BankDecisionActions.Evaluated,
+            Action = action,
             RuleVersion = BankAutoApproveRule.Version,
             WouldAutoApprove = verdict.WouldAutoApprove,
             OrderSetReliable = person?.OrderSetReliable,
@@ -481,9 +619,10 @@ public sealed class BankPaymentDecisionService(
         ex is DbUpdateConcurrencyException or BankDecisionBusyException
             or DbUpdateException { InnerException: SqlException { Number: 2601 or 2627 or 547 } };
 
-    /// <summary>Bir dalın sonucu (sınıf özeti, "Dallar"): karar, sorma nedenleri, ölçüm değeri (Karar 19), kuralın okuduğu kişinin
-    /// beklentileri (yalnız kuralı hesaplayan dallarda; olayın beklenti alanları) ve dekont adayı (olayın <c>receiptPaymentId</c>'si,
-    /// onu tutan gap <c>gapId</c>).</summary>
+    /// <summary>Bir dalın sonucu (sınıf özeti, "Dallar"; <c>Unmatched → Awaiting</c>'de yeniden değerlendirmenin): karar, sorma
+    /// nedenleri, ölçüm değeri (Karar 19; yeniden değerlendirmede açıkça yanlış), kuralın okuduğu kişinin beklentileri (yalnız kuralı
+    /// hesaplayan dallarda; olayın beklenti alanları) ve dekont adayı (olayın <c>receiptPaymentId</c>'si, onu tutan gap
+    /// <c>gapId</c>).</summary>
     private sealed record Verdict(PaymentMatchDecision Decision, IReadOnlyList<BankAskReason> Reasons, bool? WouldAutoApprove,
         PersonExpectations? Person = null, Guid? ReceiptPaymentId = null, Guid? GapId = null)
     {
@@ -497,7 +636,8 @@ public sealed class BankPaymentDecisionService(
         public static readonly Verdict Unmatched = new(PaymentMatchDecision.Unmatched, [], WouldAutoApprove: false);
     }
 
-    /// <summary><c>Evaluated</c> olayının <c>DetailsJson</c>'ı: yalnız Id, sürüm ve tutar (§2.6). Adlar küçük harfle başlar.</summary>
+    /// <summary><c>Evaluated</c> ve <c>Reevaluated</c> olaylarının <c>DetailsJson</c>'ı: yalnız Id, sürüm ve tutar (§2.6). Adlar küçük
+    /// harfle başlar.</summary>
     private sealed record EvaluationDetails(
         IReadOnlyList<EvaluationDetails.Pick> Expectations,
         decimal? Requested,

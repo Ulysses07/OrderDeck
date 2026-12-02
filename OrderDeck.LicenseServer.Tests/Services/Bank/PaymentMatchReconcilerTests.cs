@@ -1542,15 +1542,17 @@ public sealed class PaymentMatchReconcilerTests
     }
 
     // ---- Karar katmanı kilidi (S2b; tasarım §2.4): Decision ≠ None satıra hiçbir arka plan yolu dokunmaz ----
+    // Kilit Unmatched'ı da kapsar (S3a): Unmatched → Awaiting ayrı yoldan gelir (BankPaymentDecisionService.ReevaluateUnmatchedAsync).
 
-    /// <summary>Karar katmanındaki satır (S3a yazacak; S2b'de prod'da yok): Awaiting, insan kararı yok (Proposed, karar anı ve dekont
-    /// boş), öneri <paramref name="proposed"/>, jeton bir gün önce. Kaydeder, izlenmeyen kopyasını döner.</summary>
-    private static PaymentMatch AwaitingRow(LicenseDbContext db, Guid lic, BankTransaction tx, Guid proposed)
+    /// <summary>Karar katmanındaki satır (S3a yazar): verilen karar, insan kararı yok (Proposed, karar anı ve dekont boş), öneri
+    /// <paramref name="proposed"/>, jeton bir gün önce. Kaydeder, izlenmeyen kopyasını döner.</summary>
+    private static PaymentMatch DecisionLayerRow(LicenseDbContext db, Guid lic, BankTransaction tx, Guid proposed,
+        PaymentMatchDecision decision)
     {
         var t0 = DateTimeOffset.UtcNow.AddDays(-1);
         db.PaymentMatches.Add(new PaymentMatch
         {
-            Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, Decision = PaymentMatchDecision.Awaiting,
+            Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, Decision = decision,
             Status = PaymentMatchStatus.Proposed, ProposedWpfCustomerId = proposed, Layer = PaymentMatchLayer.NameAmount,
             Confidence = PaymentMatcher.NameConfidence, Evidence = "name:2", MatcherVersion = PaymentMatcher.PersonLevelVersion,
             CreatedAt = t0, UpdatedAt = t0,
@@ -1559,8 +1561,13 @@ public sealed class PaymentMatchReconcilerTests
         return db.PaymentMatches.AsNoTracking().Single(m => m.BankTransactionId == tx.Id);
     }
 
-    [Fact]
-    public async Task Karar_katmanindaki_hareket_dekontun_adayi_olmaz()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Karar_katmanindaki_hareket_dekontun_adayi_olmaz(PaymentMatchDecision decision)
     {
         // K3 (tasarım §2.4, §4.4): gecikmeli bağdaştırma karar katmanındaki havaleye bağ kurmaz, öneri dekontun müşterisi olsa da.
         // taken kümesi onu dışlar, dekont gap'e düşer. Dışlanmasaydı bayat seçim denetimi (K2) iki denemeyi de düşürür, dekont ne
@@ -1568,7 +1575,7 @@ public sealed class PaymentMatchReconcilerTests
         using var db = NewDb(); var s = SeedShopper(db);
         var when = DateTimeOffset.UtcNow.AddHours(-2);
         var tx = Tx(db, s.LicenseId, 420m, when, "HAVALE ornek_musteri34");
-        var before = AwaitingRow(db, s.LicenseId, tx, s.WpfCustomerId);
+        var before = DecisionLayerRow(db, s.LicenseId, tx, s.WpfCustomerId, decision);
         var payment = Approved(db, s.LicenseId, s.ShopperId, 420m, when.AddMinutes(10));
 
         await Recon(db).ReconcileApprovalAsync(payment, CancellationToken.None);
@@ -1578,38 +1585,48 @@ public sealed class PaymentMatchReconcilerTests
         (gap.PaymentId, gap.Reason, gap.ResolvedAt).Should().Be((payment.Id, PaymentMatchGapReason.NoCandidate, (DateTimeOffset?)null));
     }
 
-    [Fact]
-    public async Task Elle_esleme_karar_katmanindaki_ayni_IBAN_satirini_yeniden_degerlendirmez()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Elle_esleme_karar_katmanindaki_ayni_IBAN_satirini_yeniden_degerlendirmez(PaymentMatchDecision decision)
     {
         // K4a: elle eşleme bağ öğrenince aynı IBAN'ın kararsız satırları yeniden değerlendirilir; karar katmanındaki satır seçilmez.
         // Seçilseydi eşleştirici (K1) ona yine dokunmaz, sayaç (K4b) da saymazdı; ama tetiğin kotasında yer kaplardı. Seçim bu
         // yüzden hareketin hiç okunmamasıyla gösterilir.
-        var reads = new TransactionReads();
+        var reads = Reads.Reset();
         using var db = NewDb(reads); var s = SeedShopper(db);
         var other = OtherCustomer(db, s.LicenseId, "mehmet_k");
         var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
         var now = DateTimeOffset.UtcNow;
-        var awaiting = Tx(db, s.LicenseId, 100m, now.AddDays(-3), "EFT GELEN", hash);
-        var before = AwaitingRow(db, s.LicenseId, awaiting, other.Id);
+        var locked = Tx(db, s.LicenseId, 100m, now.AddDays(-3), "EFT GELEN", hash);
+        var before = DecisionLayerRow(db, s.LicenseId, locked, other.Id, decision);
         var target = Tx(db, s.LicenseId, 140m, now.AddHours(-2), "EFT GELEN", hash);
-        reads.Watch = awaiting.Id;
+        reads.Watch = locked.Id;
 
         var result = await Recon(db).ManualMatchAsync(s.LicenseId, target.Id, s.WpfCustomerId, CancellationToken.None);
 
         result.Should().Be(new ManualMatchResult(ManualMatchIbanOutcome.Learned), "bağ öğrenildi, yeniden değerlendirilen satır yok");
-        (await RowAsync(db, awaiting)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction));
+        (await RowAsync(db, locked)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction));
         reads.Count.Should().Be(0, "aynı IBAN'ın seçimi karar katmanındaki hareketi döndürmez");
     }
 
-    [Fact]
-    public async Task Karar_katmanindaki_satir_yeniden_degerlendirilmis_sayilmaz()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Karar_katmanindaki_satir_yeniden_degerlendirilmis_sayilmaz(PaymentMatchDecision decision)
     {
         // K4b: eşleştirici karar katmanındaki satırı dokunmadan döndürür (K1), durumu Proposed kalır. Dönüş sayaçları besler (sayfa
         // bildirimi, tarama günlüğü): sayılsaydı dokunulmayan soru yeniden değerlendirilmiş görünürdü.
         using var db = NewDb(); var s = SeedShopper(db);
         var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
         var tx = Tx(db, s.LicenseId, 140m, DateTimeOffset.UtcNow.AddDays(-1), "EFT GELEN", hash);
-        var before = AwaitingRow(db, s.LicenseId, tx, s.WpfCustomerId);
+        var before = DecisionLayerRow(db, s.LicenseId, tx, s.WpfCustomerId, decision);
 
         (await Recon(db).ReevaluateUndecidedAsync(tx, CancellationToken.None)).Should().BeNull();
 
@@ -2092,12 +2109,26 @@ public sealed class PaymentMatchReconcilerTests
         OccurredAt = at, AdminId = Guid.NewGuid(), AdminUsername = "admin",
     };
 
+    /// <summary>K4a'nın okuma sayacı, sınıf boyunca tek örnek. Tekil (singleton) kesmecidir: her yeni örnek EF'e yeni iç servis
+    /// sağlayıcı kurdurur (bağlamın <c>OnConfiguring</c>'i yüzünden iki), süreçte 20'yi aşan sağlayıcı
+    /// <c>ManyServiceProvidersCreatedWarning</c> ile düşer. Teorinin satırları aynı örneği paylaşır (sınıfın testleri sırayla koşar),
+    /// her test başta sıfırlar.</summary>
+    private static readonly TransactionReads Reads = new();
+
     /// <summary>İzlenen hareketin varlık olarak kaç kez okunduğunu sayar (izlenmeden okuma dahil): bir seçim sorgusu onu döndürdüyse
     /// okunmuştur. Kilitli satırı eşleştirici yine dokunmadan döndürdüğü için seçim sonuç durumunda görünmez; sayaç görünür kılar.</summary>
     private sealed class TransactionReads : IMaterializationInterceptor
     {
         public Guid? Watch { get; set; }
         public int Count { get; private set; }
+
+        /// <summary>İzlenen hareketi ve sayacı sıfırlar (paylaşılan örnek, testin başında).</summary>
+        public TransactionReads Reset()
+        {
+            Watch = null;
+            Count = 0;
+            return this;
+        }
 
         public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
         {
