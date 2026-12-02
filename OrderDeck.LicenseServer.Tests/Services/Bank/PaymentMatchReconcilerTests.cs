@@ -31,9 +31,13 @@ public sealed class PaymentMatchReconcilerTests
         return new LicenseDbContext(options.Options);
     }
 
-    private static PaymentMatchReconciler Recon(LicenseDbContext db, ILogger<PaymentMatchReconciler>? log = null)
-        => new(db, new PaymentMatcher(db, Options.Create(new BankOptions()), NullLogger<PaymentMatcher>.Instance),
-            Options.Create(new BankOptions()), log ?? NullLogger<PaymentMatchReconciler>.Instance);
+    /// <param name="bank">Eşleştiriciye ve bağdaştırıcıya verilen seçenekler; boşsa varsayılan. Varsayılanın anahtarı boştur
+    /// (<see cref="BankHasher.IsValidKey"/> yanlış): <see cref="BankQuestionGate"/> o seçeneklerle bayrak açık lisansı
+    /// Stopped okur. Karar katmanının Enabled hâlini kuran test geçerli anahtar verir.</param>
+    private static PaymentMatchReconciler Recon(LicenseDbContext db, ILogger<PaymentMatchReconciler>? log = null,
+        BankOptions? bank = null)
+        => new(db, new PaymentMatcher(db, Options.Create(bank ?? new BankOptions()), NullLogger<PaymentMatcher>.Instance),
+            Options.Create(bank ?? new BankOptions()), log ?? NullLogger<PaymentMatchReconciler>.Instance);
 
     private sealed record Seed(Guid LicenseId, Guid ShopperId, Guid WpfCustomerId);
 
@@ -1950,7 +1954,10 @@ public sealed class PaymentMatchReconcilerTests
         // (koruma) Red satırın kararına bakar, bayrağa ve pencereye değil (plan Karar 12): soruları açılmış (Since dolu) lisansta,
         // pencerede, henüz değerlendirilmemiş None satır bayrak açıkken de kapalıyken de bugünkü gibi elle eşlenir (IBAN öğrenilir)
         // ve kaldırılır; kill switch'te o havaleler yalnız buradan yönetilir. Pencerede elle eşleneni değerlendirme sonra kendi
-        // dalıyla karar katmanına alır (Karar 4(4)-(5); BankPaymentDecisionServiceTests).
+        // dalıyla karar katmanına alır (Karar 4(4)-(5); BankPaymentDecisionServiceTests). Bayrak açık satırı karar katmanının
+        // gerçek Enabled hâlidir (Karar 1'in tek hâl kaynağı BankQuestionGate; geçerli anahtar, eşleştirmeye açık bağlantı):
+        // Recon'un anahtarsız varsayılanıyla hâl Stopped olurdu, hâle ve pencereye bakan bir gerileme iki satırda da geçer, prod'da
+        // (anahtar geçerli) pencerede None satırı reddederdi.
         using var db = NewDb(); var s = SeedShopper(db);
         var now = DateTimeOffset.UtcNow;
         db.Licenses.Add(new License { Id = s.LicenseId, CustomerId = Guid.NewGuid(), LicenseKey = $"lk-{Guid.NewGuid():N}", SkuCode = "STD",
@@ -1961,7 +1968,12 @@ public sealed class PaymentMatchReconcilerTests
         db.SaveChanges();
         var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
         var tx = Tx(db, s.LicenseId, 470m, now.AddHours(-2), "EFT GELEN", hash);
-        var recon = Recon(db);
+        var bank = new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" };
+        var status = await BankQuestionGate.ReadAsync(db, s.LicenseId, bank, CancellationToken.None);
+        (status.State, tx.OccurredAt >= status.Since).Should().Be(
+            (questionsEnabled ? BankQuestionState.Enabled : BankQuestionState.Off, true),
+            "ön koşul: hâli yalnız bayrak değiştirir (açıkta Enabled), hareket pencerede");
+        var recon = Recon(db, bank: bank);
         (await recon.Matcher.MatchAsync(tx, CancellationToken.None)).Decision.Should().Be(PaymentMatchDecision.None,
             "ön koşul: pencerede, değerlendirilmemiş satır");
 
