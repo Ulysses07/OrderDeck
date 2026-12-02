@@ -1884,27 +1884,101 @@ public sealed class PaymentMatchReconcilerTests
             .Should().BeEquivalentTo(new[] { receipt.Id, unbound }, "banka ödemesine gap açılmaz");
     }
 
-    [Fact]
-    public async Task Banka_odemesine_bagli_satirin_kaldirilmasi_gap_acmaz()
+    // ---- Yönetici reddi (S3a; tasarım §4.4, plan Karar 12): karar katmanındaki satır elle eşlenmez, kaldırılmaz ----
+
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.Approved)]
+    public async Task Elle_esleme_ve_kaldirma_karar_katmaninda_reddedilir(PaymentMatchDecision decision)
     {
-        // Banka onayının satırı (karar katmanında, ödemesi Source = Bank) admin kaldırmasıyla bağını kaybeder, ödeme gap'e düşmez.
-        // Düşseydi banka onayı "havalesi bulunamayan dekont" sayılır, ölçüme girer, gap çözümü onu başka bir havaleye bağlardı.
-        // Satırları S3b yazar; S3b geri alınırsa S3a imajı (S2b'yi içerir) bu veriyle çalışır.
+        // Karar katmanındaki satırı (Decision ≠ None: yayıncının önündeki soru ya da verilmiş karar) Banka Eşleştirme sayfası ne elle
+        // eşler ne kaldırır: ikisi de DecisionLayerMessage ile reddedilir ve hiçbir şey yazmaz (satır, IBAN bağı, gap). Red karar anından
+        // ve dekont bağından bağımsızdır: karar anı boş soru elle eşlenseydi karar katmanının dışından karara bağlanır, kaldırılsaydı
+        // öneri boşalır, soru önerisiz kalırdı. Dekonta bağlı satırda elle eşleme AlreadyDecidedMessage'ı ("önce kaldırın") görmez:
+        // kaldırma da reddedilir. Kaldırma kararlı satırda dekontu gap'e döndürür, hareketten öğrenilen IBAN'ı silerdi. Banka onayının
+        // (Approved) ödemesinin gap'e dönmediğini Banka_odemesi_gap_e_donmez_dekont_ve_baglanmamis_Id_doner doğrudan sınar.
         using var db = NewDb(); var s = SeedShopper(db);
+        var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
         var when = DateTimeOffset.UtcNow.AddHours(-2);
-        var tx = Tx(db, s.LicenseId, 495m, when, "HAVALE ornek_musteri34");
-        var bank = BankPayment(db, s.LicenseId, tx);
-        db.PaymentMatches.Add(new PaymentMatch { Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = tx.Id,
-            Decision = PaymentMatchDecision.Approved, Status = PaymentMatchStatus.ConfirmedByHuman, ProposedWpfCustomerId = s.WpfCustomerId,
-            Layer = PaymentMatchLayer.UsernameInDescription, Confidence = PaymentMatcher.UsernameConfidence,
-            Evidence = "username=ornekmusteri34", MatcherVersion = PaymentMatcher.PersonLevelVersion, ActualWpfCustomerId = s.WpfCustomerId,
-            DecidedAt = when, PaymentId = bank.Id, CreatedAt = when, UpdatedAt = when });
+        var tx = Tx(db, s.LicenseId, 465m, when, "HAVALE ornek_musteri34", hash);
+        DecisionLayerRow(db, s.LicenseId, tx, s.WpfCustomerId, decision);
+        if (decision is PaymentMatchDecision.ClosedByReceipt or PaymentMatchDecision.Approved)
+        {
+            // Kararlı satır: dekonta ya da banka onayının ödemesine bağlı, gerçek müşteri, karar anı ve IBAN işareti dolu; IBAN bu
+            // hareketten öğrenilmiş.
+            var payment = decision == PaymentMatchDecision.ClosedByReceipt
+                ? Approved(db, s.LicenseId, s.ShopperId, tx.Amount, when.AddMinutes(10))
+                : BankPayment(db, s.LicenseId, tx);
+            var row = db.PaymentMatches.Single(m => m.BankTransactionId == tx.Id);
+            row.Status = PaymentMatchStatus.ConfirmedByHuman; row.PaymentId = payment.Id; row.ActualWpfCustomerId = s.WpfCustomerId;
+            row.DecidedAt = when.AddMinutes(20); row.IbanConfirmedAt = when;
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = s.LicenseId, WpfCustomerId = s.WpfCustomerId,
+                IbanHash = hash, IbanMasked = "TR..", SourceBankTransactionId = tx.Id, CreatedAt = when, LastConfirmedAt = when,
+                LearnedFrom = decision == PaymentMatchDecision.ClosedByReceipt ? IbanMemorySource.HumanApproval : IbanMemorySource.BankConfirm });
+            db.SaveChanges();
+        }
+        var before = await RowAsync(db, tx);
+        var bondsBefore = await db.CustomerIbanMemories.AsNoTracking().ToListAsync();
+        var recon = Recon(db);
+
+        foreach (var (operation, act) in new (string, Func<Task>)[]
+                 {
+                     ("elle eşleme", () => recon.ManualMatchAsync(s.LicenseId, tx.Id, s.WpfCustomerId, CancellationToken.None)),
+                     ("kaldırma", () => recon.UnmatchAsync(s.LicenseId, tx.Id, CancellationToken.None)),
+                 })
+        {
+            (await act.Should().ThrowAsync<ObifinValidationException>(operation)).Which.Message
+                .Should().Be(PaymentMatchReconciler.DecisionLayerMessage, operation);
+            (await RowAsync(db, tx)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction),
+                $"{operation}: satır değişmez");
+            (await db.CustomerIbanMemories.AsNoTracking().ToListAsync()).Should().BeEquivalentTo(bondsBefore,
+                o => o.Excluding(m => m.License), $"{operation}: IBAN bağı değişmez");
+            (await db.PaymentMatchGaps.AsNoTracking().CountAsync()).Should().Be(0, $"{operation}: gap açılmaz");
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Elle_esleme_karar_penceresindeki_None_satirda_bugunku_gibi(bool questionsEnabled)
+    {
+        // (koruma) Red satırın kararına bakar, bayrağa ve pencereye değil (plan Karar 12): soruları açılmış (Since dolu) lisansta,
+        // pencerede, henüz değerlendirilmemiş None satır bayrak açıkken de kapalıyken de bugünkü gibi elle eşlenir (IBAN öğrenilir)
+        // ve kaldırılır; kill switch'te o havaleler yalnız buradan yönetilir. Pencerede elle eşleneni değerlendirme sonra kendi
+        // dalıyla karar katmanına alır (Karar 4(4)-(5); BankPaymentDecisionServiceTests).
+        using var db = NewDb(); var s = SeedShopper(db);
+        var now = DateTimeOffset.UtcNow;
+        db.Licenses.Add(new License { Id = s.LicenseId, CustomerId = Guid.NewGuid(), LicenseKey = $"lk-{Guid.NewGuid():N}", SkuCode = "STD",
+            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = questionsEnabled,
+            BankQuestionsSince = now.AddDays(-3) });
+        db.ObifinConnections.Add(new ObifinConnection { Id = Guid.NewGuid(), LicenseId = s.LicenseId, BaseUrl = "https://obifin.invalid",
+            UserCode = $"u-{Guid.NewGuid():N}", Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now });
         db.SaveChanges();
+        var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
+        var tx = Tx(db, s.LicenseId, 470m, now.AddHours(-2), "EFT GELEN", hash);
+        var recon = Recon(db);
+        (await recon.Matcher.MatchAsync(tx, CancellationToken.None)).Decision.Should().Be(PaymentMatchDecision.None,
+            "ön koşul: pencerede, değerlendirilmemiş satır");
 
-        await Recon(db).UnmatchAsync(s.LicenseId, tx.Id, CancellationToken.None);
+        var result = await recon.ManualMatchAsync(s.LicenseId, tx.Id, s.WpfCustomerId, CancellationToken.None);
 
-        (await RowAsync(db, tx)).PaymentId.Should().BeNull("bağ kalkar");
-        (await db.PaymentMatchGaps.CountAsync()).Should().Be(0, "banka ödemesine gap açılmaz");
+        result.Should().Be(new ManualMatchResult(ManualMatchIbanOutcome.Learned));
+        var row = await RowAsync(db, tx);
+        (row.Decision, row.Status, row.ActualWpfCustomerId).Should().Be(
+            (PaymentMatchDecision.None, PaymentMatchStatus.ManualOnly, (Guid?)s.WpfCustomerId));
+        row.DecidedAt.Should().NotBeNull();
+        (await db.CustomerIbanMemories.AsNoTracking().SingleAsync()).LearnedFrom.Should().Be(IbanMemorySource.ManualMatch);
+
+        (await recon.UnmatchAsync(s.LicenseId, tx.Id, CancellationToken.None)).Should().BeTrue("bağlantı açık: öneri yeniden hesaplandı");
+
+        row = await RowAsync(db, tx);
+        (row.Decision, row.Status, row.ActualWpfCustomerId, row.DecidedAt).Should().Be(
+            (PaymentMatchDecision.None, PaymentMatchStatus.NoProposal, (Guid?)null, (DateTimeOffset?)null));
+        (await db.CustomerIbanMemories.CountAsync()).Should().Be(0, "kaldırma hafıza satırını siler");
     }
 
     // ---- Plan ve bağ (S3a Görev 9): değerlendirme gap çözümünün seçimini yazmadan okur, doğrulanmış bağı kendi kaydında kurar ----

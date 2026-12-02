@@ -112,10 +112,15 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// durumu kararsız kalır). Öbür ikisi eşleştiricinin yeniden hesabı (<see cref="PaymentMatcher"/>) ve telafi taramasının 2. aşamasıdır
 /// (<see cref="BankMatchSweepJob"/>). Seçimler kilitli satırı baştan eler: eşleştirici ona yine dokunmazdı, ama seçilen satır tetiğin
 /// ve koşunun kotasında yer kaplardı. S2b'de prod'da böyle satır yoktur (okuyucu önce: satırı S3a yazar); tasarım §3'ün
-/// <c>Unmatched → Awaiting</c> yeniden değerlendirmesi S3a'da ayrı yoldan gelir. Elle eşleme ve kaldırma admin eylemidir, kilidin
-/// dışındadır (reddi S3b). Kaldırmadan sonraki yeniden hesap ise eşleştiricinin kilidine tabidir: karar katmanındaki satır
-/// kaldırmanın boşalttığı öneri alanlarıyla (öneri yok) kalır, <see cref="UnmatchAsync"/> yine true döner ve sayfa "öneri yeniden
-/// hesaplandı" der. S2b'de böyle satır olmadığı için uykudadır; S3a'da admin reddiyle birlikte ele alınır.</para>
+/// <c>Unmatched → Awaiting</c> yeniden değerlendirmesi S3a'da ayrı yoldan gelir. Elle eşleme ve kaldırma admin eylemidir, arka plan
+/// kilidinin dışındadır; karar katmanındaki satırı ise hiçbir şey yazmadan <see cref="DecisionLayerMessage"/> ile reddeder (tasarım
+/// §4.4, S3a planı Karar 12). Red karar anından ve dekont bağından bağımsızdır: karar anı boş soru elle eşlenseydi karar katmanının
+/// dışından karara bağlanır, kaldırılsaydı öneri boşalır, soru önerisiz kalırdı. Değerlendirilmemiş (None) satır bayraktan ve
+/// pencereden bağımsız bugünkü gibi elle eşlenir ve kaldırılır (bayrak kapalıyken o havaleler yalnız buradan yönetilir); pencerede
+/// elle eşleneni değerlendirme kendi dalıyla karar katmanına alır, karar ve öğrettiği bağ kalır
+/// (<see cref="BankPaymentDecisionService"/>). Kaldırmadan sonraki yeniden hesap eşleştiricinin kilidine tabidir: kaldırmanın
+/// kaydından sonra satırı değerlendirme karar katmanına alırsa eşleştirici ona dokunmaz (değerlendirmenin hesabı kalır),
+/// <see cref="UnmatchAsync"/> yine true döner.</para>
 /// <para><b>Kişi düzeyi karşılaştırma (tasarım §2.4; S2b).</b> Önerinin dekontun ya da elle eşlemenin müşterisini gösterip
 /// göstermediği satırın sürümüne bağlıdır (<see cref="PaymentMatch.MatcherVersion"/>, <see cref="SameProposalPersonAsync"/>): kişi
 /// düzeyi eşleştiricinin satırında (<see cref="PaymentMatcher.PersonLevelVersion"/>) aynı kişi yeter
@@ -160,6 +165,12 @@ public sealed class PaymentMatchReconciler
 
     /// <summary>Karara bağlanmış harekete elle eşleme denendi: yeniden karar önce kaldırmadan geçer.</summary>
     public const string AlreadyDecidedMessage = "Bu hareket zaten bir karara bağlı; önce kaldırın.";
+
+    /// <summary>Karar katmanındaki satıra (<see cref="PaymentMatch.Decision"/> ≠ None) elle eşleme ya da kaldırma denendi (sınıf
+    /// özeti, "Karar katmanı kilidi"; tasarım §4.4, S3a planı Karar 12): satır panelden ve WPF'ten yönetilir. Karar anından ve dekont
+    /// bağından bağımsızdır, <see cref="AlreadyDecidedMessage"/>'tan önce sınanır; yeniden denemede arada karar katmanına giren satır da
+    /// <see cref="ConflictMessage"/> değil bununla reddedilir.</summary>
+    public const string DecisionLayerMessage = "Bu hareket karar katmanında; panelden yönetin.";
 
     /// <summary>Durdurulmuş ya da yerel verisi silinmiş bağlantıda elle eşleme (KVKK K-6).</summary>
     public const string MatchingStoppedMessage =
@@ -306,8 +317,9 @@ public sealed class PaymentMatchReconciler
 
     /// <returns>Hareketin IBAN'ının öğrenilip öğrenilmediği; öğrenildiyse aynı IBAN'ın yeniden değerlendirilen kararsız
     /// satırları (sınıf özeti, "IBAN hafızası eski havalelere de uygulanır").</returns>
-    /// <exception cref="ObifinValidationException">Hareket ya da müşteri bu lisansta yok; ya da iki denemede de çakışma. Yeniden
-    /// değerlendirme düşerse fırlatılmaz: karar kaydedildi.</exception>
+    /// <exception cref="ObifinValidationException">Hareket ya da müşteri bu lisansta yok; satır karar katmanında
+    /// (<see cref="DecisionLayerMessage"/>); ya da iki denemede de çakışma. Yeniden değerlendirme düşerse fırlatılmaz: karar
+    /// kaydedildi.</exception>
     public async Task<ManualMatchResult> ManualMatchAsync(Guid licenseId, Guid transactionId, Guid wpfCustomerId, CancellationToken ct)
     {
         var attempt = new ManualMatchAttempt();
@@ -329,12 +341,13 @@ public sealed class PaymentMatchReconciler
     /// <param name="actor">Kaldırma IBAN bağını silerse (<see cref="RewindIbanConfirmationAsync"/>) imha kaydının yapanı: yönetici
     /// sayfası <c>DataDestruction.ActorOf(User)</c> geçirir (KVKK Ö-14; kim yaptığı 24 ayda budanan denetim satırına kalmasın).
     /// Boşsa <see cref="DataDestruction.AdminActor"/>.</param>
-    /// <returns>true: öneri yeniden hesaplandı (ya da hareketin satırı yoktu; karar katmanındaki satırda eşleştirici satıra
-    /// dokunmadan döner, yine true: sınıf özeti, "Karar katmanı kilidi"); false: kaldırma kaydedildi, öneri yeniden
-    /// hesaplanmadı — hesap düştü ya da bağlantı eşleştirmeye kapalı (sınıf özeti). Kaldırma bir IBAN bağını sildiyse o bağdan
-    /// gelen öneriler de geri alınır; bunun düşmesi dönüşü değiştirmez (telafi taraması tamamlar).</returns>
-    /// <exception cref="ObifinValidationException">Hareket bu lisansta yok; iki denemede de çakışma; ya da yeniden denemede
-    /// satırın insan kararı ilk denemenin gördüğünden farklı. Kaldırma kaydedildiyse fırlatılmaz.</exception>
+    /// <returns>true: öneri yeniden hesaplandı (ya da hareketin satırı yoktu; kaldırmanın kaydından sonra karar katmanına giren
+    /// satırda eşleştirici satıra dokunmadan döner, yine true: sınıf özeti, "Karar katmanı kilidi"); false: kaldırma kaydedildi,
+    /// öneri yeniden hesaplanmadı — hesap düştü ya da bağlantı eşleştirmeye kapalı (sınıf özeti). Kaldırma bir IBAN bağını sildiyse o
+    /// bağdan gelen öneriler de geri alınır; bunun düşmesi dönüşü değiştirmez (telafi taraması tamamlar).</returns>
+    /// <exception cref="ObifinValidationException">Hareket bu lisansta yok; satır karar katmanında (<see cref="DecisionLayerMessage"/>,
+    /// yeniden denemede de); iki denemede de çakışma; ya da yeniden denemede satırın insan kararı ilk denemenin gördüğünden farklı.
+    /// Kaldırma kaydedildiyse fırlatılmaz.</exception>
     public async Task<bool> UnmatchAsync(Guid licenseId, Guid transactionId, CancellationToken ct, string? actor = null)
     {
         var attempts = new UnmatchAttempts();
@@ -434,6 +447,10 @@ public sealed class PaymentMatchReconciler
         if (!await _db.WpfCustomerProjections.AnyAsync(c => c.Id == wpfCustomerId && c.LicenseId == licenseId && c.PurgedAt == null, ct))
             throw new ObifinValidationException("Müşteri bulunamadı.");
         var match = await _db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct) ?? await Matcher.MatchAsync(tx, ct);
+        // Karar katmanındaki satır buradan yönetilmez (sınıf özeti, "Karar katmanı kilidi"; tasarım §4.4). Karar anından ve dekont
+        // bağından önce sınanır: dekonta bağlı karar katmanı satırı da "önce kaldırın" değil bunu görür, kaldırma da reddedilir.
+        if (match is { Decision: not PaymentMatchDecision.None })
+            throw new ObifinValidationException(DecisionLayerMessage);
         // Karara bağlanmış satırın üstüne yazılmaz: onayla dekonta bağlı satır "Y'nin ödemesi X'in" derdi, elle verilmiş
         // karar da sessizce silinirdi. Yeniden karar önce kaldırmadan (UnmatchAsync) geçer.
         if (match.DecidedAt is not null || match.PaymentId is not null)
@@ -458,6 +475,11 @@ public sealed class PaymentMatchReconciler
         var tx = await _db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId && t.LicenseId == licenseId, ct)
             ?? throw new ObifinValidationException("Hareket bulunamadı.");
         var match = await _db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct);
+        // Karar katmanındaki satır kaldırılmaz (sınıf özeti, "Karar katmanı kilidi"; tasarım §4.4): kaldırma öneriyi boşaltır, soru
+        // önerisiz kalırdı. İnsan kararının karşılaştırmasından önce: yeniden denemede arada karar katmanına giren satır da çakışma
+        // değil bununla reddedilir.
+        if (match is { Decision: not PaymentMatchDecision.None })
+            throw new ObifinValidationException(DecisionLayerMessage);
         // Kaldırma admin'in gördüğü karara yöneliktir. Yeniden denemede karar değiştiyse (arada dekont bağlandı, karar
         // verildi ya da kaldırıldı) yeniden uygulanmaz: admin'in görmediği bir bağı kaldırıp dekontu yetim bırakırdı.
         var decision = new HumanDecision(match?.PaymentId, match?.ActualWpfCustomerId, match?.DecidedAt);

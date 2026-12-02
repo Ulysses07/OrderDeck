@@ -16,9 +16,9 @@ namespace OrderDeck.LicenseServer.Pages.Admin.BankaEslestirme;
 /// yok; bu sayfa Payment'a dokunmaz. [Authorize] yok — Program.cs `AuthorizeFolder("/Admin")`.
 /// <para>Karar yalnız <see cref="PaymentMatchReconciler"/>'dan yazılır: hareketin formdaki lisansa ait olduğunu, verilmiş bir
 /// kararın ezilmediğini ve eşzamanlılığı o denetler. Admin'e yalnız onun doğrulama mesajları
-/// (<see cref="ObifinValidationException"/>: hareket/müşteri yok, zaten karara bağlı, çakışma) gösterilir; başka her istisna
-/// programlama hatasıdır, yukarı gider (Obifin sayfasıyla aynı kural). Bildirime çevrilen hata günlüğe yalnız işleyici adı
-/// ve istisna türüyle düşer (<see cref="LogHandled"/>).</para>
+/// (<see cref="ObifinValidationException"/>: hareket/müşteri yok, zaten karara bağlı, karar katmanında, çakışma) gösterilir;
+/// başka her istisna programlama hatasıdır, yukarı gider (Obifin sayfasıyla aynı kural). Bildirime çevrilen hata günlüğe yalnız
+/// işleyici adı ve istisna türüyle düşer (<see cref="LogHandled"/>).</para>
 /// <para>Görünüme ham JSON ve IBAN/VKN hash'i çıkmaz (satır modeli onları taşımaz, sorgu okumaz); karşı IBAN yalnız
 /// maskeli. Açıklama ve kanıt admin'e gösterilir. KVKK'yla silinmiş müşterinin kullanıcı adı gösterilmez. Audit ayrıntısı
 /// yalnız müşteri kayıt numarasıdır (KVKK Ö-14; kullanıcı adı, açıklama, tutar, IBAN girmez); lisans seçili sayfanın her
