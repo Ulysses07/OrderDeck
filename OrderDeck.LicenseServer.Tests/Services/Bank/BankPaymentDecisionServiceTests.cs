@@ -564,7 +564,10 @@ public sealed class BankPaymentDecisionServiceTests
     /// <c>ManualOnly</c>; IBAN öğretildi, karar işaretli), sayfanın denetim satırı yazılamamış, onay işi aynı müşterinin dekontunu
     /// iliştirmiş. Bağ doğrulanmış değildir (durum, gönderen adı ve denetim tutmaz): çözülür, işaret de boşalır. Yeni hesap orada
     /// dekontun kişisini önerir: koşul 8 tutar, çözülen dekont §5-6(b)'nin izidir (<c>UnlinkedApprovedPayment</c>; kaydedilmiş hâl onu
-    /// hâlâ bu satıra bağlı gösterse de). Hiçbir yolda <c>PaymentId</c>'li <c>Awaiting</c> satır yok.</summary>
+    /// hâlâ bu satıra bağlı gösterse de). Gap çözümüyle kurulmuş bağı da plan dışı bir kol (koruma) sınar: dekont onayda adaysız
+    /// kalmış (<c>NoCandidate</c> gap'i), başka kişinin havalesi bayrak kapalıyken gölgede tek aday olarak bağlanmış; çözme var olan
+    /// gap'i yeniden açar (aynı Id, nedeni değişmez, ikinci gap yok), olayın <c>gapId</c>'si o gap. Hiçbir yolda <c>PaymentId</c>'li
+    /// <c>Awaiting</c> satır yok.</summary>
     [Fact]
     public async Task Onceden_dogrulanmis_bag_ClosedByReceipt_dogrulanmamis_bag_cozulur_Awaiting()
     {
@@ -665,6 +668,52 @@ public sealed class BankPaymentDecisionServiceTests
         unauditedRow.ProposedWpfCustomerId.Should().Be(other, "ön koşul: yeni hesap dekontun kişisini önerir");
         BankAskReasons.Parse(unauditedRow.AskReasons).Should().NotContain(BankAskReason.ReceiptOtherCustomer, "dekont önerinin kişisinin")
             .And.Contain(BankAskReason.UnlinkedApprovedPayment, "aynı kayıtta çözülen dekont kişinin bağsız onaylı ödemesi olur (§5-6(b))");
+
+        // Plan dışı kol (inceleme, koruma): gap çözümüyle kurulmuş bağ. Yukarıdaki bağlar onay anında kuruldu, dekontların gap'i
+        // yoktu, çözme yeni UnlinkedByAdmin gap'i yazdı. Burada dekont onayda adaysız kalır (NoCandidate gap'i), başka kişinin aynı
+        // tutarlı havalesi bayrak kapalıyken gölgede gelir, gap çözümü onu tek aday bulup yalnız tutar ve zamanla bağlar. Bayrak
+        // açılınca çözme var olan gap'i yeniden açar; olayın gapId'si izleyicideki o (değişmiş) gap'tir.
+        var gapReceipt = kit.AddReceipt(other, 490m, DateTimeOffset.UtcNow.AddHours(-3));
+        await kit.ApproveAsync(gapReceipt);
+        var openGap = await kit.GapAsync(gapReceipt.Id);
+        (openGap.Reason, openGap.ResolvedAt).Should().Be((PaymentMatchGapReason.NoCandidate, (DateTimeOffset?)null),
+            "ön koşul: onayda aday yoktu");
+        kit.DisableQuestions();
+        var gapLinked = kit.AddTx("HAVALE ornek_musteri34", gapReceipt.PaidAt.AddHours(1), amount: 490m);
+        (await kit.EvaluateAsync(gapLinked)).Should().Be(BankEvaluationOutcome.Shadow);
+        (await kit.RowAsync(gapLinked.Id)).Should().BeEquivalentTo(new
+        {
+            PaymentId = (Guid?)gapReceipt.Id,
+            ActualWpfCustomerId = (Guid?)other,
+            Status = PaymentMatchStatus.Contradicted,
+            Decision = PaymentMatchDecision.None,
+        }, "ön koşul: gölgenin gap çözümü yalnız tutar ve zamanla bağladı");
+        var gapResolved = await kit.GapAsync(gapReceipt.Id);
+        (gapResolved.Id, gapResolved.ResolvedBankTransactionId).Should().Be((openGap.Id, (Guid?)gapLinked.Id), "ön koşul: gap çözüldü");
+        kit.EnableQuestions();
+
+        (await kit.EvaluateAsync(gapLinked)).Should().Be(BankEvaluationOutcome.Awaiting);
+
+        var unlinked = await kit.RowAsync(gapLinked.Id);
+        unlinked.Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            PaymentId = (Guid?)null,
+            ActualWpfCustomerId = (Guid?)null,
+            DecidedAt = (DateTimeOffset?)null,
+            Status = PaymentMatchStatus.Proposed,
+            ProposedWpfCustomerId = (Guid?)named,
+        }, "gap çözümünün doğrulanmamış bağı da çözülür");
+        BankAskReasons.Parse(unlinked.AskReasons).Should().Contain(BankAskReason.ReceiptOtherCustomer);
+        (await kit.Db.PaymentMatchGaps.AsNoTracking().CountAsync(g => g.PaymentId == gapReceipt.Id))
+            .Should().Be(1, "var olan gap yeniden açılır, ikinci gap yazılmaz");
+        var reopened = await kit.GapAsync(gapReceipt.Id);
+        (reopened.Id, reopened.Reason, reopened.ResolvedAt, reopened.ResolvedBankTransactionId).Should().Be(
+            (openGap.Id, PaymentMatchGapReason.NoCandidate, (DateTimeOffset?)null, (Guid?)null),
+            "aynı gap açılır, nedeni değişmez");
+        var reopenedDetails = ReadDetails(await kit.EventAsync(gapLinked.Id));
+        (reopenedDetails.ReceiptPaymentId, reopenedDetails.GapId).Should().Be(((Guid?)gapReceipt.Id, (Guid?)openGap.Id),
+            "olayın gap'i yeniden açılan gap");
     }
 
     /// <summary>Açıklaması silinmiş <c>None</c> satır (Karar 4(3); tasarım §3, §12): önerisi hesaplanmaz. Dekonta bağlıysa
@@ -1070,6 +1119,13 @@ public sealed class BankPaymentDecisionServiceTests
         public void EnableQuestions()
         {
             Db.Licenses.Single(l => l.Id == LicenseId).BankQuestionsEnabled = true;
+            Db.SaveChanges();
+        }
+
+        /// <summary>Lisansın soru bayrağını kapatır (kill switch); <c>Since</c> değişmez.</summary>
+        public void DisableQuestions()
+        {
+            Db.Licenses.Single(l => l.Id == LicenseId).BankQuestionsEnabled = false;
             Db.SaveChanges();
         }
 
