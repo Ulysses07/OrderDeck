@@ -1,8 +1,9 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Havale listesi ve sayacının teli (banka havalesi spec'i 2026-10-10 §6; S3a planı Görev 15). Alan adları camelCase yazılır; enum
-// değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19). Hash,
-// RawJson, gönderen adı ve vergi özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır (Services/Bank).
+// Havale listesinin, sayacının, "Başka müşteri" seçicisinin ve requests'in teli (banka havalesi spec'i 2026-10-10 §6; S3a planı
+// Görev 15-16). Alan adları camelCase yazılır; enum değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi
+// değil" gerekçesi kebab'dır (Karar 19); müşteri Id'leri projeksiyon Id'sinin hex'idir ("N"). Hash, RawJson, gönderen adı ve vergi
+// özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama BankCustomerSearch (Services/Bank).
 
 /// <summary>Sayaç (<c>GET /api/panel/bank-transfers/count</c>; <c>sales/state</c>'in <c>bank</c> alanı, §6, §8).</summary>
 /// <param name="Enabled">Soru hâli <c>enabled</c> (§2.7).</param>
@@ -66,10 +67,11 @@ public sealed record BankTransferItem(
 /// <summary>Sorma nedeni: kod (<c>BankAskReason</c>, küçük harf) ve metin (§5.2; panel ve WPF aynı metni gösterir).</summary>
 public sealed record BankAskReasonDto(string Code, string Text);
 
-/// <summary>Havalenin "Evet" bilgisi (§4.2, §4.4).</summary>
-/// <param name="RequestInProgress">Önerinin kişisine şu anda ödeme isteği gönderiliyor (canlı kira, §5.2).</param>
-/// <param name="Rows">Önerinin kişisinin istekleri ve havaleye göre varsayılan seçim; önerisiz ve eşleşmeyen satırda boş.</param>
-/// <param name="Receipts">Aday dekontlar, ödeme anı (eşitlikte Id) sırasıyla.</param>
+/// <summary>Havalenin "Evet" bilgisi (§4.2, §4.4): listede önerinin kişisinin, <c>GET {id}/requests</c>'te seçilen kişinin.</summary>
+/// <param name="RequestInProgress">Kişiye şu anda ödeme isteği gönderiliyor (canlı kira, §5.2).</param>
+/// <param name="Rows">Kişinin istekleri ve havaleye göre varsayılan seçim; listede önerisiz ve eşleşmeyen satırda boş.</param>
+/// <param name="Receipts">Aday dekontlar (kişinin ya da müşterisi bilinmeyenler ve ilk değerlendirmenin dekontu), ödeme anı
+/// (eşitlikte Id) sırasıyla.</param>
 public sealed record BankRequestsDto(
     bool RequestInProgress,
     IReadOnlyList<BankRequestRowDto> Rows,
@@ -100,3 +102,13 @@ public sealed record BankReceiptDto(Guid PaymentId, string Status, decimal Amoun
 /// <summary>Müşteri: projeksiyon Id'sinin hex'i ("N"), kullanıcı adı ve platform. Kayıt bulunamazsa (birleştirilmiş kopya, başka
 /// lisans) kullanıcı adı ve platform boş; silinmişse (KVKK) yalnız kullanıcı adı boş.</summary>
 public sealed record BankCustomerRef(string Id, string? Username, string? Platform);
+
+/// <summary>"Başka müşteri" seçicisinin isteği (<c>POST /api/panel/bank-transfers/customers</c>, §6): sorgu gövdededir, URL'de
+/// değil (ad parçası erişim günlüğüne girmez).</summary>
+/// <param name="Q">Kullanıcı adının, ad soyadın ya da görünen adın parçası.</param>
+public sealed record BankCustomerSearchRequest(string? Q);
+
+/// <summary>Seçicinin bir sonucu (§6): yalnız asıl, silinmemiş kayıt. <paramref name="Id"/> projeksiyon Id'sinin hex'idir ("N";
+/// <see cref="BankCustomerRef"/> ile aynı biçim, <c>requests</c>'in <c>wpfCustomerId</c>'si).</summary>
+/// <param name="Name">Ad soyad; boşsa görünen ad.</param>
+public sealed record BankCustomerHitDto(string Id, string Username, string? Name, string Platform);

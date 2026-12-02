@@ -56,6 +56,13 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// önerilmez); dekontlar olayın dekontu ∪ müşterisi bilinmeyenler (§3 <c>Unmatched → ClosedByReceipt</c>). Onaylananlar ve
 /// kapatılanlarda istek ve aday yoktur.</para>
 ///
+/// <para><b>Seçilen kişinin istekleri (§6 <c>requests</c>, §4.2, §4.4; Görev 16).</b> "Başka müşteri", aday seçimi ve elle
+/// eşlemede seçilen kişinin istek satırları ve bu havaleye göre varsayılan seçim (<see cref="PaymentExpectationReader"/>; canlı
+/// kira <c>RequestInProgress</c>), listedeki alanlarla; dekontlar listenin kuralıyla: olayın dekontu (kişisine bakılmadan, hâlâ
+/// aday ise) ∪ seçilen kişinin ya da müşterisi bilinmeyen adaylar. Kişi asıl kayıttır, kopyayı ve kiracı yalıtımını uç çözer
+/// (<c>CustomerIdResolver.LocateForTenantAsync</c> kiracının Id'sini ister); hâl kapısını da uç sınar. Okuyucu yalnız hareketin
+/// lisansta olduğuna bakar. Hareket metni ve IBAN dönmez, okuma denetimi yazmaz (Karar 18).</para>
+///
 /// <para><b>Okuma denetimi (Karar 18).</b> Liste en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı: banka lisansı,
 /// hareket Id'siz, aktör (<see cref="BankActor"/>), <c>ReasonCode</c> = durum, <c>DetailsJson</c> yalnız listelenen hareket
 /// Id'leri, <c>RuleVersion</c> kuralınki. Boş sayfa ve sayaç yazmaz (gösterilen kişisel veri yok; sayaç 30 sn'de bir gelir).</para>
@@ -154,6 +161,30 @@ public sealed class BankTransferReader(
         return new BankTransferPage(items,
             hasMore ? TickCursor.Encode(state == ApprovedState ? rows[^1].DecidedAt!.Value : rows[^1].OccurredAt, rows[^1].TxId)
                 : null);
+    }
+
+    /// <summary>Seçilen kişinin istekleri ve havalenin aday dekontları (sınıf özeti, "Seçilen kişinin istekleri"); hareket lisansta
+    /// değilse null.</summary>
+    /// <param name="licenseId">Banka lisansı (<see cref="BankLicenseAsync"/>).</param>
+    /// <param name="txId">Banka hareketi (<c>BankTransactionId</c>).</param>
+    /// <param name="customerId">Seçilen kişinin bir asıl kaydı (çağıran kopyayı çözer).</param>
+    /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<BankRequestsDto?> RequestsAsync(Guid licenseId, Guid txId, Guid customerId, DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var tx = await db.BankTransactions.AsNoTracking()
+            .Where(t => t.LicenseId == licenseId && t.Id == txId)
+            .Select(t => new { t.Amount, t.OccurredAt })
+            .SingleOrDefaultAsync(ct);
+        if (tx is null) return null;
+        var evaluation = (await LastEvaluationsAsync(licenseId, [txId], ct)).GetValueOrDefault(txId);
+        List<Guid> eventReceiptIds = evaluation?.ReceiptPaymentId is { } receiptId ? [receiptId] : [];
+        var eventReceipts = await EventReceiptsAsync(licenseId, eventReceiptIds, ct);
+        var person = await expectations.ReadAsync(licenseId, customerId, tx.Amount, now, ct);
+        var requests = await RequestsPartAsync(licenseId, person, tx.Amount, tx.OccurredAt, evaluation, eventReceipts, ct);
+        var customers = await CustomerRefsAsync(licenseId, requests.Receipts.Select(r => r.CustomerId).OfType<Guid>(), ct);
+        return RequestsDto(requests, id => id is { } known ? customers[known] : null);
     }
 
     /// <summary>Banka lisansları (sınıf özeti, "Panel lisansı"): bağlantılı ya da <c>Since</c>'i dolu; süre ve iptal süzgeci yok.</summary>
@@ -274,16 +305,7 @@ public sealed class BankTransferReader(
                 PersonExpectations? person = state == AwaitingState && row.ProposedWpfCustomerId is { } proposed
                     ? await expectations.ReadAsync(license, proposed, row.Amount, now, ct)
                     : null;
-                var traced = await traces.ForTransferAsync(license, person?.Person, row.Amount, row.OccurredAt, ct);
-                var fromEvent = evaluation?.ReceiptPaymentId is { } receiptId
-                                && eventReceipts.TryGetValue(receiptId, out var known) && known.Candidate
-                    ? new[] { known.Receipt }
-                    : Array.Empty<ReceiptCandidate>();
-                requests = new RequestsPart(person?.LiveLease == true, person?.Rows ?? Array.Empty<ExpectationRow>(),
-                    traced.Receipts.Concat(fromEvent)
-                        .DistinctBy(r => r.PaymentId)
-                        .OrderBy(r => r.PaidAt).ThenBy(r => r.PaymentId)
-                        .ToList());
+                requests = await RequestsPartAsync(license, person, row.Amount, row.OccurredAt, evaluation, eventReceipts, ct);
             }
             parts.Add((row, evaluation, candidates, requests));
         }
@@ -317,14 +339,7 @@ public sealed class BankTransferReader(
                     .Select(reason => new BankAskReasonDto(Lower(reason),
                         BankAskReasonTexts.Text(reason, p.Evaluation?.Requested, p.Row.Amount, receiptUsername)))
                     .ToList(),
-                p.Requests is { } requests
-                    ? new BankRequestsDto(requests.RequestInProgress,
-                        requests.Rows.Select(e => new BankRequestRowDto(e.RecordId, e.Version, e.ScopeKey, Lower(e.State),
-                            e.Requested, e.Effective, e.Remaining, e.RequestedAt, e.FinishedAt, e.Unreliable, e.Expired,
-                            e.PaidLooking, e.OverpaidLooking, e.Selected)).ToList(),
-                        requests.Receipts.Select(c => new BankReceiptDto(c.PaymentId, Lower(c.Status), c.Amount, c.PaidAt,
-                            RefOf(c.CustomerId))).ToList())
-                    : null,
+                p.Requests is { } requests ? RequestsDto(requests, RefOf) : null,
                 p.Row.DismissReason is { } dismissReason ? DismissReasonCode(dismissReason) : null,
                 p.Row.DecidedAt);
         }).ToList();
@@ -370,6 +385,35 @@ public sealed class BankTransferReader(
             new ReceiptCandidate(f.Payment.Id, f.Payment.Status, f.Payment.Amount, f.Payment.PaidAt, customers[f.Payment.Id]),
             f.Payment.Status == PaymentStatus.Pending || (f.Payment.Status == PaymentStatus.Approved && !f.Linked)));
     }
+
+    /// <summary>Havalenin istekleri ve aday dekontları, listenin ve <see cref="RequestsAsync"/>'in tek kuralı (sınıf özeti,
+    /// "Nedenler ve dekont"): kişinin istek satırları ve canlı kirası (kişi yoksa boş); dekontlar olayın dekontu (kişisine
+    /// bakılmadan, hâlâ aday ise) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları (kişinin ya da müşterisi
+    /// bilinmeyen; kişi yoksa yalnız bilinmeyen), ödeme anı (eşitlikte Id) sırasıyla.</summary>
+    private async Task<RequestsPart> RequestsPartAsync(Guid license, PersonExpectations? person, decimal amount,
+        DateTimeOffset occurredAt, EvaluationDetails? evaluation,
+        Dictionary<Guid, (ReceiptCandidate Receipt, bool Candidate)> eventReceipts, CancellationToken ct)
+    {
+        var traced = await traces.ForTransferAsync(license, person?.Person, amount, occurredAt, ct);
+        var fromEvent = evaluation?.ReceiptPaymentId is { } receiptId
+                        && eventReceipts.TryGetValue(receiptId, out var known) && known.Candidate
+            ? new[] { known.Receipt }
+            : Array.Empty<ReceiptCandidate>();
+        return new RequestsPart(person?.LiveLease == true, person?.Rows ?? Array.Empty<ExpectationRow>(),
+            traced.Receipts.Concat(fromEvent)
+                .DistinctBy(r => r.PaymentId)
+                .OrderBy(r => r.PaidAt).ThenBy(r => r.PaymentId)
+                .ToList());
+    }
+
+    /// <summary>İsteklerin teli: istek hâli ve dekont durumu küçük harf, dekontun müşterisi <paramref name="refOf"/>'tan.</summary>
+    private static BankRequestsDto RequestsDto(RequestsPart requests, Func<Guid?, BankCustomerRef?> refOf) =>
+        new(requests.RequestInProgress,
+            requests.Rows.Select(e => new BankRequestRowDto(e.RecordId, e.Version, e.ScopeKey, Lower(e.State),
+                e.Requested, e.Effective, e.Remaining, e.RequestedAt, e.FinishedAt, e.Unreliable, e.Expired,
+                e.PaidLooking, e.OverpaidLooking, e.Selected)).ToList(),
+            requests.Receipts.Select(c => new BankReceiptDto(c.PaymentId, Lower(c.Status), c.Amount, c.PaidAt,
+                refOf(c.CustomerId))).ToList());
 
     /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
     /// platform boş, silinmişse kullanıcı adı boş.</summary>
@@ -425,7 +469,7 @@ public sealed class BankTransferReader(
         PaymentMatchLayer Layer, string? AskReasons, BankDismissReason? DismissReason, DateTimeOffset? DecidedAt, decimal Amount,
         DateTimeOffset OccurredAt, string? IbanMasked, string? Description, DateTimeOffset? DescriptionPurgedAt);
 
-    /// <summary>Satırın istekleri ve aday dekontları (henüz telde değil).</summary>
+    /// <summary>Havalenin istekleri ve aday dekontları (henüz telde değil; <see cref="RequestsPartAsync"/>).</summary>
     private sealed record RequestsPart(bool RequestInProgress, IReadOnlyList<ExpectationRow> Rows,
         IReadOnlyList<ReceiptCandidate> Receipts);
 
