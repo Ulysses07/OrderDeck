@@ -129,8 +129,9 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary><c>awaiting</c> en eskiden (<c>OccurredAt</c> artan, eşitlikte hareket Id'si) <c>TickCursor</c> imleciyle
     /// sayfalanır; başka hâlin ve başka kiracının satırı gelmez. Alanlar §6'nın listesidir: gönderen adı, IBAN ve vergi özeti ve
-    /// RawJson yanıtta yoktur (ne alan adı ne değer), açıklama maskeli, IBAN yalnız maske. Geçersiz ya da eksik <c>state</c> 400
-    /// <c>invalid-state</c>.</summary>
+    /// RawJson yanıtta yoktur (ne alan adı ne değer), açıklama maskeli, IBAN yalnız maske. Silinmiş müşteriyi gösteren önerinin
+    /// kullanıcı adı dönmez, Id'si ve platformu döner: silme projeksiyonda kullanıcı adını korur (tasarım §12; plan dışı kol,
+    /// koruma). Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</summary>
     [Fact]
     public async Task Awaiting_en_eskiden_imlecle_sayfalanir_hash_RawJson_ad_donmez()
     {
@@ -144,6 +145,17 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var taxIdHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
         var rawMarker = $"raw-{Guid.NewGuid():N}";
         var description = $"HAVALE {iban} {NewLetters(6)}";
+        // Önerinin müşterisi silinmiş: kimlik kuralının ulaşmadığı satır (ör. silme ∥ değerlendirme penceresi, Karar 20).
+        var purgedUsername = NewUsername();
+        var purged = await AddCustomerAsync(license, purgedUsername);
+        await WithDbAsync(async db =>
+        {
+            var projection = await db.WpfCustomerProjections.SingleAsync(c => c.Id == purged);
+            projection.MarkPurged(now);
+            await db.SaveChangesAsync();
+            (projection.PurgedAt, projection.Username).Should().Be(((DateTimeOffset?)now, purgedUsername),
+                "ön koşul: silme kullanıcı adını korur");
+        });
         var oldest = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-5), tx: t =>
         {
             t.Description = description;
@@ -153,6 +165,10 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             t.CounterpartyName = payerName;
             t.CounterpartyTaxIdHash = taxIdHash;
             t.RawJson = $"{{\"marker\":\"{rawMarker}\"}}";
+        }, row: m =>
+        {
+            m.ProposedWpfCustomerId = purged;
+            m.Layer = PaymentMatchLayer.UsernameInDescription;
         });
         var tieAt = now.AddHours(-3);
         var tied = new[]
@@ -181,8 +197,10 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         item.Description.Should().Be(BankDescriptionMasker.Mask(description)).And.NotContain(iban, "açıklama maskeli döner");
         item.IbanMasked.Should().Be(BankHasher.MaskIban(iban));
         item.DescriptionPurged.Should().BeFalse();
-        foreach (var leaked in new[] { payerName, ibanHash, taxIdHash, rawMarker, iban })
-            body.Should().NotContain(leaked, "gönderen adı, özetler, RawJson ve IBAN yanıtta yok");
+        item.Proposal.Should().Be(new BankCustomerRef(purged.ToString("N"), null, Platform),
+            "silinmiş müşterinin kullanıcı adı dönmez; Id ve platform döner");
+        foreach (var leaked in new[] { payerName, ibanHash, taxIdHash, rawMarker, iban, purgedUsername })
+            body.Should().NotContain(leaked, "gönderen adı, özetler, RawJson, IBAN ve silinmiş müşterinin kullanıcı adı yanıtta yok");
         using (var doc = JsonDocument.Parse(body))
             doc.RootElement.GetProperty("items")[0].EnumerateObject().Select(p => p.Name).Should().Equal(
                 "id", "decisionRevision", "decision", "amount", "occurredAt", "ibanMasked", "description", "descriptionPurged",
@@ -269,7 +287,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
     /// <summary>İlk değerlendirmenin dekontu (olayın <c>receiptPaymentId</c>'si) kişisine bakılmadan adaydır (§4.4, Karar 19):
     /// Karar 4(6)'nın bağlanmayan gap dekontu (başka kişinin, <c>ReceiptOtherCustomer</c>, metinde dekontun müşterisinin kullanıcı
     /// adı) ve Karar 4(4)'ün çözülen dekontu. Önerinin kişisinin bekleyen dekontu izlerden gelir; başka kişinin bekleyen dekontu
-    /// aday değildir.</summary>
+    /// aday değildir. Olayın dekontu yalnız hâlâ adayken listelenir (§4.4'ün aday dekontu: bekleyen ya da hiçbir harekete
+    /// bağlanmamış onaylı): dekontun kişisinin havalesi onu bağlayınca ilk sorunun adaylarından düşer (plan dışı kol, koruma).</summary>
     [Fact]
     public async Task Ilk_degerlendirmenin_dekontu_kisisine_bakilmadan_listelenir()
     {
@@ -316,6 +335,18 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             new BankAskReasonDto("receiptothercustomer", $"{otherUsername} adlı müşterinin dekontuyla aynı tutar"));
         items[1].Requests!.Receipts.Should().Equal(
             new BankReceiptDto(unlinkedReceipt.Id, "approved", 470m, unlinkedReceipt.PaidAt, otherRef));
+
+        // Dekontun kişisinin aynı tutarlı havalesi gelir: gap'in tek adayı o, bağ doğrulanmış (öneri dekontun kişisi), dekont ona
+        // bağlanır. İlk sorunun olayı dekontu göstermeyi sürdürür; dekont artık aday değildir, izlerden de gelmez.
+        var claimed = await AddTxAsync(license, now.AddHours(-1), 480m, $"HAVALE {otherUsername}");
+        (await EvaluateAsync(claimed)).Should().Be(BankEvaluationOutcome.ClosedByReceipt);
+        (await RowAsync(claimed.Id)).PaymentId.Should().Be(othersReceipt.Id, "ön koşul: olayın dekontu başka harekete bağlandı");
+        Details(await LastEvaluationAsync(planned.Id)).GetProperty("receiptPaymentId").GetGuid()
+            .Should().Be(othersReceipt.Id, "ön koşul: ilk sorunun son olayı dekontu hâlâ gösterir");
+        var afterClaim = (await ListAsync(tenant.Client, "awaiting")).Items;
+        afterClaim.Select(i => i.Id).Should().Equal(planned.Id, linked.Id);
+        afterClaim[0].Requests!.Receipts.Should().Equal(
+            new BankReceiptDto(namedPending.Id, "pending", 480m, namedPending.PaidAt, namedRef));
     }
 
     /// <summary>Önerisiz soruda (kullanıcı adı A'yı, IBAN B'yi gösteriyor) kişi adayları döner (önce kullanıcı adının kişisi) ve
