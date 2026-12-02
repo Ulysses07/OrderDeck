@@ -1,9 +1,10 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Havale listesinin, sayacının, "Başka müşteri" seçicisinin ve requests'in teli (banka havalesi spec'i 2026-10-10 §6; S3a planı
-// Görev 15-16). Alan adları camelCase yazılır; enum değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi
-// değil" gerekçesi kebab'dır (Karar 19); müşteri Id'leri projeksiyon Id'sinin hex'idir ("N"). Hash, RawJson, gönderen adı ve vergi
-// özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama BankCustomerSearch (Services/Bank).
+// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore) teli (banka
+// havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17). Alan adları camelCase yazılır; enum değerleri küçük harf dizedir
+// (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19); müşteri Id'leri projeksiyon Id'sinin
+// hex'idir ("N"). Hash, RawJson, gönderen adı ve vergi özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama
+// BankCustomerSearch, kararlar BankPaymentDecisionService (Services/Bank).
 
 /// <summary>Sayaç (<c>GET /api/panel/bank-transfers/count</c>; <c>sales/state</c>'in <c>bank</c> alanı, §6, §8).</summary>
 /// <param name="Enabled">Soru hâli <c>enabled</c> (§2.7).</param>
@@ -112,3 +113,21 @@ public sealed record BankCustomerSearchRequest(string? Q);
 /// <see cref="BankCustomerRef"/> ile aynı biçim, <c>requests</c>'in <c>wpfCustomerId</c>'si).</summary>
 /// <param name="Name">Ad soyad; boşsa görünen ad.</param>
 public sealed record BankCustomerHitDto(string Id, string Username, string? Name, string Platform);
+
+/// <summary>"Hayır" ve "Geri aç"ın isteği (<c>POST {id}/decline</c>, <c>POST {id}/restore</c>; §3, §6). İkisi de zorunludur; biri
+/// yoksa 400 <c>invalid-request</c> (boş değer kendiliğinden 0 ve boş Guid olurdu: boş istek kimliği her yinelemeyi aynı istek
+/// sayardı).</summary>
+/// <param name="DecisionRevision">Ekranda görülen karar jetonu (listenin <c>decisionRevision</c>'ı).</param>
+/// <param name="RequestId">İstemcinin ürettiği istek kimliği: yinelenen istek ilk yanıtı alır (§3).</param>
+public sealed record BankDecisionRequest(int? DecisionRevision, Guid? RequestId);
+
+/// <summary>"Müşteri ödemesi değil"in isteği (<c>POST {id}/dismiss</c>; §6, §12).</summary>
+/// <param name="Reason">Gerekçe, kebab: <c>own-transfer</c>, <c>marketplace-payout</c>, <c>refund</c>, <c>other</c>.</param>
+/// <param name="Note">Serbest not: yalnız <c>other</c>'da, en çok 300 karakter; olaya yazılmaz, hareketle birlikte silinir.</param>
+/// <param name="DecisionRevision">Ekranda görülen karar jetonu.</param>
+/// <param name="RequestId">İstemcinin ürettiği istek kimliği.</param>
+public sealed record BankDismissRequest(string? Reason, string? Note, int? DecisionRevision, Guid? RequestId);
+
+/// <summary>Karar uçlarının 200 yanıtı (§3, Karar 19): yazılan karar (küçük harf) ve yeni revizyon. Aynı istek kimliği yinelenirse
+/// ilk yanıt döner (kararın olayından), araya başka karar girse de.</summary>
+public sealed record BankDecisionResultDto(string Decision, int DecisionRevision);

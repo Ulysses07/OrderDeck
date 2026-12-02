@@ -44,9 +44,11 @@ public enum BankEvaluationOutcome
 }
 
 /// <summary>
-/// Havalenin değerlendirmesi (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme" ve "Geçişler"; S3a planı Görev 10-12, Karar
-/// 1-5, 15 ve 19): sink (<see cref="MatchingBankTransactionSink"/>) ve telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen
-/// hareket için <see cref="EvaluateAsync"/>'i, taramanın 3. aşaması eşleşmeyen havale için <see cref="ReevaluateUnmatchedAsync"/>'i
+/// Havalenin değerlendirmesi ve insan kararları (banka havalesi spec'i 2026-10-10 §3 "İlk değerlendirme", "Geçişler" ve "Jeton,
+/// requestId ve 409", §6; S3a planı Görev 10-12 ve 17, Karar 1-6, 15 ve 19): sink (<see cref="MatchingBankTransactionSink"/>) ve
+/// telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen hareket için <see cref="EvaluateAsync"/>'i, taramanın 3. aşaması
+/// eşleşmeyen havale için <see cref="ReevaluateUnmatchedAsync"/>'i, panelin ve WPF'in karar uçları
+/// (<c>PanelBankTransfersController</c>) <see cref="DeclineAsync"/>, <see cref="DismissAsync"/> ve <see cref="RestoreAsync"/>'u
 /// çağırır; <c>Decision</c> yazan tek servistir.
 /// <para><b>Hâl tek yerde, gölge yol birebir (Karar 1).</b> Önce lisansın hâli okunur (<see cref="BankQuestionGate.ReadAsync"/>;
 /// düz okuma, kill switch'in kilitli okuması S6'da). Lisans <c>enabled</c> değilse ya da hareket <c>BankQuestionsSince</c>'ten
@@ -151,6 +153,32 @@ public enum BankEvaluationOutcome
 /// Hiçbiri çıkmazsa yalnız kanıt (ve jeton) yazılır: satır bağdan yeni olur, taramanın seçiminden düşer; revizyon ve olay yok.
 /// İşlem, paylaşımlı karar kilidi ve bir kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır: araya giren karar (ör.
 /// yayıncının kapatması) commit ederse jeton kaydı reddeder, yeniden deneme satırı <c>Unmatched</c> bulmaz ve dokunmaz.</para>
+/// <para><b>İnsan kararları: "Hayır", "Müşteri ödemesi değil", "Geri aç" (tasarım §3 "Jeton, requestId ve 409", §6; Karar 2, 3, 5,
+/// 6, 19).</b> Uç banka lisansını ve hâli sınar; servis aynı iskeletle yazar (<see cref="InDecisionTransactionAsync{T}"/>: işlem,
+/// paylaşımlı karar kilidi, tek SaveChanges, bir kez yeniden deneme). Her denemede hareket taze okunur: yoksa ya da banka lisansında
+/// değilse bulunamadı (404); hâl yeniden okunur (uçla karar arasındaki <c>disable</c> ya da durdurma: <c>stopped</c> 409
+/// <c>matching-stopped</c>, <c>off</c> 409 <c>questions-off</c>). Sonra sıra şarttır (Karar 6): önce satır, sonra bu hareketin bu
+/// istek kimliğiyle yazılmış olayı; varsa ilk yanıt döner (200, Karar 19: olayın <c>DetailsJson</c>'ındaki
+/// <c>{decision, decisionRevision}</c>, araya başka karar girse de) ve hiçbir şey yazılmaz. RCSI'da yinelenen istek (WPF'in
+/// dayanıklılık katmanı) ilkinin commit'ini iki okuma arasında ya da jeton çakışmasından sonraki denemede görür, kendi yanıtına 409
+/// almaz. Gönderilen revizyon güncel değilse taze satır <c>Awaiting</c> ise 409 <c>stale</c> (insan yanıtı satırı
+/// <c>Awaiting</c>'den çıkarır, hiçbir insan eylemi oraya getirmez: revizyonu sistem artırmıştır, "başka yerde yanıtlandı" yanlış
+/// olurdu; tasarımdan ayrılır), değilse 409 <c>already-decided</c>: satırın kararı, revizyonu, <c>DecidedVia</c>'sı ve kararın anı
+/// (hareketin son olayının anı, Karar 5; S3a'da hareketin her olayı onun kararını yazar). Geçersiz geçiş (decline yalnız
+/// <c>Awaiting</c>'den, dismiss <c>Awaiting</c> ya da <c>Unmatched</c>'ten, restore <c>Dismissed</c>'tan) revizyon tutsa da 409
+/// <c>stale</c>; satırı olmayan ya da karar katmanına girmemiş (<c>None</c>) hareket de: kimse karar vermedi, "başka yerde
+/// yanıtlandı" yanlış olurdu. Revizyon aynı, jeton değişmişse (saklama işinin kanıt boşaltması, KVKK silmesi, birleştirme) kayıt
+/// düşer, bir kez taze satırla yeniden denenir; yine çakışırsa 409 <c>stale</c> ve hiçbir şey yazılmaz (Karar 3).
+/// Karar satırı izleyerek, olayla tek SaveChanges'te yazılır: revizyon +1, <c>DecidedVia</c> çağıranın yüzeyi; karar anı yazılmaz
+/// (Karar 5). Olay aktörü, personel Id'sini, yüzeyi (<see cref="BankActor"/>) ve istek kimliğini taşır; <c>DetailsJson</c> yalnız
+/// <c>{decision, decisionRevision}</c>, ham açıklama, ad, IBAN ve not yazılmaz (§2.6, §12). "Hayır" satırı <c>Unmatched</c> yapar,
+/// öneri alanları ve sorma nedenleri boşalır, <c>Status = NoProposal</c> (bugünkü kaldırma kuralı); olayın müşterisi reddedilen
+/// öneridir ve <see cref="RefusalEvents"/> o havaleyi bir daha sordurmaz. Öneriyi IBAN hafızası destekliyor ve hareketin özeti varsa
+/// IBAN durumu <c>Disputed</c> olur (§2.5): satır yoksa yazılır, varsa işaretlenir; son havale
+/// <c>max(eski, min(OccurredAt, şimdi))</c>. Eşzamanlı ilk ekleme tekil indekste düşer, yeniden deneme var olan satırı işaretler.
+/// "Müşteri ödemesi değil" gerekçeyi ve yalnız <c>Other</c>'da en çok <see cref="DismissNoteMaxLength"/> karakterlik notu satıra
+/// yazar, olay gerekçenin adını (<c>ReasonCode</c>) taşır, notu taşımaz. "Geri aç" satırı <c>Unmatched</c> yapar, gerekçe ve not
+/// boşalır (veri küçültme). Öneri alanlarına yalnız "Hayır" dokunur.</para>
 /// </summary>
 public sealed class BankPaymentDecisionService(
     LicenseDbContext db,
@@ -170,6 +198,9 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Kanıt sütununun uzunluğu; <see cref="PaymentMatcher.Apply"/> da bu sınırda keser.</summary>
     private const int EvidenceMaxLength = 500;
 
+    /// <summary>"Müşteri ödemesi değil" notunun en çok uzunluğu (tasarım §6; <c>PaymentMatch.DismissNote</c> sütunu da bu kadar).</summary>
+    public const int DismissNoteMaxLength = 300;
+
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
 
     /// <summary>Hareketi değerlendirir (sınıf özeti). Hareket her denemede taze okunur; yalnız Id'si kullanılır.</summary>
@@ -184,7 +215,7 @@ public sealed class BankPaymentDecisionService(
                 var status = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
                 return status.State == BankQuestionState.Enabled && status.Since is { } since && fresh.OccurredAt >= since
                     ? null
-                    : await ShadowAsync(fresh, status.State, ct);
+                    : new Bypass<BankEvaluationOutcome>(await ShadowAsync(fresh, status.State, ct));
             },
             decide: fresh => DecideAsync(fresh, surface, ct),
             gaveUp: BankEvaluationOutcome.GaveUp,
@@ -219,7 +250,7 @@ public sealed class BankPaymentDecisionService(
             gate: async fresh =>
             {
                 var status = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
-                return status.State == BankQuestionState.Enabled ? null : false;
+                return status.State == BankQuestionState.Enabled ? null : new Bypass<bool>(false);
             },
             decide: fresh => ReaskAsync(fresh, surface, ct),
             gaveUp: false,
@@ -239,30 +270,200 @@ public sealed class BankPaymentDecisionService(
             },
             ct);
 
+    /// <summary>"Hayır" (sınıf özeti, "İnsan kararları"; tasarım §6 decline): yalnız <c>Awaiting</c>'den; satır <c>Unmatched</c>,
+    /// öneri alanları ve sorma nedenleri boşalır (<c>Status = NoProposal</c>), olay <see cref="BankDecisionActions.Declined"/>
+    /// (müşterisi reddedilen öneri). Öneriyi IBAN hafızası destekliyor ve hareketin özeti varsa IBAN durumu <c>Disputed</c> olur.</summary>
+    /// <param name="licenseId">Banka lisansı; hareket onda olmalı.</param>
+    /// <param name="txId">Banka hareketi.</param>
+    /// <param name="revision">Ekranda görülen karar jetonu.</param>
+    /// <param name="requestId">İstemcinin ürettiği istek kimliği; yinelenen istek ilk yanıtı alır.</param>
+    /// <param name="actor">Çağıran: olayın aktörü, satırın <c>DecidedVia</c>'sı.</param>
+    /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    public Task<BankDecisionReply> DeclineAsync(Guid licenseId, Guid txId, int revision, Guid requestId, BankActor actor,
+        CancellationToken ct) =>
+        HumanDecisionAsync(licenseId, txId, revision, requestId, actor, BankDecisionActions.Declined,
+            from: decision => decision == PaymentMatchDecision.Awaiting,
+            apply: async (tx, row, now) =>
+            {
+                // Reddedilen öneri, boşaltmadan önce: olayın müşterisi (reddedilen müşteri yeniden sorulmaz).
+                var rejected = row.ProposedWpfCustomerId;
+                if (row.SupportedByIbanMemory && tx.CounterpartyIbanHash is { } hash) await DisputeIbanAsync(tx, hash, now, ct);
+                ClearProposal(row);
+                row.Status = PaymentMatchStatus.NoProposal;
+                row.AskReasons = null;
+                row.Decision = PaymentMatchDecision.Unmatched;
+                return new HumanChange(rejected, ReasonCode: null);
+            },
+            ct);
+
+    /// <summary>"Müşteri ödemesi değil" (sınıf özeti, "İnsan kararları"; tasarım §6 dismiss): <c>Awaiting</c> ya da
+    /// <c>Unmatched</c>'ten; satır <c>Dismissed</c>, gerekçe ve not yazılır, olay <see cref="BankDecisionActions.Dismissed"/>
+    /// (<c>ReasonCode</c> gerekçenin adı; not olaya yazılmaz). Öbür parametreler <see cref="DeclineAsync"/>'inkilerdir.</summary>
+    /// <param name="reason">Gerekçe (kapalı küme).</param>
+    /// <param name="note">Serbest not: yalnız <see cref="BankDismissReason.Other"/>'da, en çok <see cref="DismissNoteMaxLength"/>
+    /// karakter (uç doğrular; burada çiğnenirse <see cref="ArgumentException"/>).</param>
+    public Task<BankDecisionReply> DismissAsync(Guid licenseId, Guid txId, int revision, Guid requestId, BankDismissReason reason,
+        string? note, BankActor actor, CancellationToken ct)
+    {
+        if (note is not null && reason != BankDismissReason.Other)
+            throw new ArgumentException("Not yalnız Other gerekçesinde yazılır.", nameof(note));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(note?.Length ?? 0, DismissNoteMaxLength, nameof(note));
+        return HumanDecisionAsync(licenseId, txId, revision, requestId, actor, BankDecisionActions.Dismissed,
+            from: decision => decision is PaymentMatchDecision.Awaiting or PaymentMatchDecision.Unmatched,
+            apply: (_, row, _) =>
+            {
+                row.Decision = PaymentMatchDecision.Dismissed;
+                row.DismissReason = reason;
+                row.DismissNote = note;
+                return Task.FromResult(new HumanChange(Customer: null, ReasonCode: reason.ToString()));
+            },
+            ct);
+    }
+
+    /// <summary>"Geri aç" (sınıf özeti, "İnsan kararları"; tasarım §3 <c>Dismissed → Unmatched</c>): yalnız <c>Dismissed</c>'tan;
+    /// satır <c>Unmatched</c>, gerekçe ve not boşalır, olay <see cref="BankDecisionActions.Restored"/>. Parametreler
+    /// <see cref="DeclineAsync"/>'inkilerdir.</summary>
+    public Task<BankDecisionReply> RestoreAsync(Guid licenseId, Guid txId, int revision, Guid requestId, BankActor actor,
+        CancellationToken ct) =>
+        HumanDecisionAsync(licenseId, txId, revision, requestId, actor, BankDecisionActions.Restored,
+            from: decision => decision == PaymentMatchDecision.Dismissed,
+            apply: (_, row, _) =>
+            {
+                row.Decision = PaymentMatchDecision.Unmatched;
+                row.DismissReason = null;
+                row.DismissNote = null;
+                return Task.FromResult(new HumanChange(Customer: null, ReasonCode: null));
+            },
+            ct);
+
+    /// <summary>İnsan kararlarının ortak yolu (sınıf özeti, "İnsan kararları"; Karar 6): iskeletin kapısı (hareket banka lisansında mı,
+    /// hâl) ve denemesi (satır, aynı isteğin ilk yanıtı, revizyon, geçiş, yazım).</summary>
+    /// <param name="action">Olayın adı.</param>
+    /// <param name="from">Geçişin izinli olduğu kararlar.</param>
+    /// <param name="apply">Kararı izlenen satıra yazar (revizyon, <c>DecidedVia</c> ve olay buradadır); olayın müşterisini ve gerekçe
+    /// kodunu döner.</param>
+    private Task<BankDecisionReply> HumanDecisionAsync(Guid licenseId, Guid txId, int revision, Guid requestId, BankActor actor,
+        string action, Func<PaymentMatchDecision, bool> from,
+        Func<BankTransaction, PaymentMatch, DateTimeOffset, Task<HumanChange>> apply, CancellationToken ct) =>
+        InDecisionTransactionAsync(txId,
+            missing: Bare(BankDecisionReplyKind.NotFound),
+            gate: async fresh =>
+            {
+                if (fresh.LicenseId != licenseId) return new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.NotFound));
+                return (await BankQuestionGate.ReadAsync(db, licenseId, bank.Value, ct)).State switch
+                {
+                    BankQuestionState.Enabled => null,
+                    BankQuestionState.Stopped => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.MatchingStopped)),
+                    _ => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.QuestionsOff)),
+                };
+            },
+            decide: async fresh =>
+            {
+                // Sıra şart (Karar 6): önce satır, sonra bu isteğin olayı. Ters sırada RCSI'da yinelenen istek ilkinin commit'ini
+                // iki okuma arasında görüp kendi yanıtına already-decided alırdı.
+                var row = await db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == fresh.Id, ct);
+                if (await FirstReplyAsync(fresh, requestId, ct) is { } first) return first;
+                if (row is null || row.Decision == PaymentMatchDecision.None) return Bare(BankDecisionReplyKind.Stale);
+                if (row.DecisionRevision != revision)
+                    return row.Decision == PaymentMatchDecision.Awaiting
+                        ? Bare(BankDecisionReplyKind.Stale)
+                        : new BankDecisionReply(BankDecisionReplyKind.AlreadyDecided, row.Decision, row.DecisionRevision,
+                            row.DecidedVia, await LastDecisionAtAsync(fresh, ct));
+                if (!from(row.Decision)) return Bare(BankDecisionReplyKind.Stale);
+
+                var now = DateTimeOffset.UtcNow;
+                var change = await apply(fresh, row, now);
+                row.DecisionRevision++;
+                row.DecidedVia = actor.Surface;
+                db.BankDecisionEvents.Add(HumanEvent(action, fresh, actor, requestId, now, row, change));
+                return new BankDecisionReply(BankDecisionReplyKind.Ok, row.Decision, row.DecisionRevision, row.DecidedVia, now);
+            },
+            gaveUp: Bare(BankDecisionReplyKind.Stale),
+            conflicted: (fresh, ex, final) =>
+            {
+                // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                if (final)
+                    log.LogWarning("Havale kararı ({Action}): hareket {TransactionId} iki denemede de eşzamanlı bir yazıyla çakıştı "
+                        + "({ErrorType}); hiçbir şey yazılmadı, 409 stale", action, fresh.Id, ex.GetType().Name);
+                else
+                    log.LogInformation("Havale kararı ({Action}): hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı "
+                        + "({ErrorType}); taze okumayla bir kez yeniden deneniyor", action, fresh.Id, ex.GetType().Name);
+            },
+            ct);
+
+    /// <summary>Aynı isteğin ilk yanıtı (Karar 6, 19): bu hareketin bu istek kimliğiyle yazılmış ilk karar olayının
+    /// <c>{decision, decisionRevision}</c>'ı; yoksa null.</summary>
+    private async Task<BankDecisionReply?> FirstReplyAsync(BankTransaction tx, Guid requestId, CancellationToken ct)
+    {
+        var events = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == tx.LicenseId && e.RequestId == requestId && e.TxId == tx.Id)
+            .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id)
+            .Select(e => new { e.DetailsJson, e.Surface, e.CreatedAt })
+            .ToListAsync(ct);
+        foreach (var e in events)
+        {
+            var details = e.DetailsJson is null
+                ? null
+                : JsonSerializer.Deserialize<HumanDecisionDetails>(e.DetailsJson, DetailsJsonOptions);
+            if (details is { Decision: { } name, DecisionRevision: { } decisionRevision }
+                && Enum.TryParse<PaymentMatchDecision>(name, ignoreCase: true, out var decision))
+                return new BankDecisionReply(BankDecisionReplyKind.Ok, decision, decisionRevision, e.Surface, e.CreatedAt);
+        }
+        return null;
+    }
+
+    /// <summary>Kararın anı (Karar 5): hareketin son olayının anı (S3a'da hareketin her olayı onun kararını yazar); olayı yoksa
+    /// null.</summary>
+    private Task<DateTimeOffset?> LastDecisionAtAsync(BankTransaction tx, CancellationToken ct) =>
+        db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == tx.LicenseId && e.TxId == tx.Id)
+            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+            .Select(e => (DateTimeOffset?)e.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>"Hayır"ın IBAN durumu (§2.5): satır yoksa <c>Disputed</c> yazılır, varsa işaretlenir; son havale
+    /// <c>max(eski, min(OccurredAt, şimdi))</c>. İzleyiciye yazar; eşzamanlı ilk ekleme kayıtta tekil indekse çarpar (2601) ve
+    /// iskelet bir kez yeniden dener, ikinci deneme var olan satırı işaretler.</summary>
+    private async Task DisputeIbanAsync(BankTransaction tx, string hash, DateTimeOffset now, CancellationToken ct)
+    {
+        var state = await db.BankIbanStates.FirstOrDefaultAsync(s => s.LicenseId == tx.LicenseId && s.IbanHash == hash, ct);
+        if (state is null)
+        {
+            db.BankIbanStates.Add(new BankIbanState
+            {
+                Id = Guid.NewGuid(), LicenseId = tx.LicenseId, IbanHash = hash, Disputed = true,
+                LastTransferAt = tx.OccurredAt < now ? tx.OccurredAt : now, UpdatedAt = now,
+            });
+            return;
+        }
+        state.Disputed = true;
+        Advance(state, tx, now);
+    }
+
     /// <summary>Karar yazımının ortak iskeleti (sınıf özeti, "Tek kayıt, işlem ve paylaşımlı kilit" ve "Bir kez yeniden deneme, temiz
-    /// izleyiciyle"; Karar 2-3): <see cref="EvaluateAsync"/> ve <see cref="ReevaluateUnmatchedAsync"/> bunun üzerinden yazar. Her
-    /// denemede hareket taze okunur ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı
-    /// alınarak deneme yalnız izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
+    /// izleyiciyle"; Karar 2-3): <see cref="EvaluateAsync"/>, <see cref="ReevaluateUnmatchedAsync"/> ve insan kararları
+    /// (<see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>) bunun üzerinden yazar. Her denemede
+    /// hareket taze okunur ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak
+    /// deneme yalnız izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
     /// (<see cref="IsRetryable"/>) izleyici boşaltılır ve bir kez yeniden denenir; ikinci başarısızlıkta hiçbir şey yazılmamıştır.
     /// Başka her hata izleyici boşaltılıp çağırana çıkar.</summary>
     /// <param name="transactionId">Hareket.</param>
     /// <param name="missing">Hareket yoksa (saklama işi ya da gölge sıfırlaması sildi) dönen sonuç.</param>
-    /// <param name="gate">Hâl kapısı, taze harekette ve işlemden önce: işlemsiz dönülecek sonuç (gölge yol, <c>enabled</c> olmayan
-    /// lisans) ya da karar yoluna girilecekse null.</param>
+    /// <param name="gate">Hâl kapısı, taze harekette ve işlemden önce: işlemsiz dönülecek sonuç (<see cref="Bypass{T}"/>: gölge yol,
+    /// <c>enabled</c> olmayan lisans, başka lisansın hareketi) ya da karar yoluna girilecekse null.</param>
     /// <param name="decide">Bir deneme: yalnız izleyiciye yazar.</param>
     /// <param name="gaveUp">İki denemede de çakıştıysa dönen sonuç.</param>
     /// <param name="conflicted">Her çakışmada, izleyici boşaltıldıktan sonra (taze hareket, hata, son deneme mi): log ve önbellek.
     /// Log yalnız hareket Id'si ve hata türünü taşır (§12).</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
-    private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<T?>> gate,
+    private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<Bypass<T>?>> gate,
         Func<BankTransaction, Task<T>> decide, T gaveUp, Action<BankTransaction, Exception, bool> conflicted, CancellationToken ct)
-        where T : struct
     {
         for (var attempt = 1; ; attempt++)
         {
             var fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId, ct);
             if (fresh is null) return missing;
-            if (await gate(fresh) is { } bypass) return bypass;
+            if (await gate(fresh) is { } bypass) return bypass.Result;
 
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
             try
@@ -636,10 +837,47 @@ public sealed class BankPaymentDecisionService(
         };
     }
 
+    /// <summary>İnsan kararının olayı (sınıf özeti, "İnsan kararları"): aktör, personel Id'si, yüzey ve istek kimliği; müşteri ("Hayır"da
+    /// reddedilen öneri) ve gerekçe kodu kararın. <c>DetailsJson</c> yalnız yeni karar ve revizyon (Karar 19: aynı isteğin yanıtı
+    /// buradan kurulur); kuralın ölçüm alanları boştur, ham açıklama, ad, IBAN ve not yazılmaz.</summary>
+    private static BankDecisionEvent HumanEvent(string action, BankTransaction tx, BankActor actor, Guid requestId,
+        DateTimeOffset now, PaymentMatch row, HumanChange change) => new()
+    {
+        Id = Guid.NewGuid(),
+        LicenseId = tx.LicenseId,
+        CreatedAt = now,
+        TxId = tx.Id,
+        ActorKind = actor.Kind,
+        OperatorId = actor.OperatorId,
+        Surface = actor.Surface,
+        Action = action,
+        ReasonCode = change.ReasonCode,
+        RequestId = requestId,
+        RuleVersion = BankAutoApproveRule.Version,
+        WpfCustomerId = change.Customer,
+        DetailsJson = JsonSerializer.Serialize(
+            new HumanDecisionDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision), DetailsJsonOptions),
+    };
+
+    /// <summary>Yanıtı yalnız türüyle taşıyan sonuç (kararın alanları boş).</summary>
+    private static BankDecisionReply Bare(BankDecisionReplyKind kind) => new(kind, null, null, null, null);
+
     /// <summary>Tek kayıtta yeniden denenebilir hata (Karar 3): jeton, tekil indeks, 547 ya da karar kilidi zaman aşımı.</summary>
     private static bool IsRetryable(Exception ex) =>
         ex is DbUpdateConcurrencyException or BankDecisionBusyException
             or DbUpdateException { InnerException: SqlException { Number: 2601 or 2627 or 547 } };
+
+    /// <summary>Hâl kapısının işlemsiz sonucu (<see cref="InDecisionTransactionAsync{T}"/>): kapı onu dönerse karar yoluna girilmez,
+    /// null dönerse girilir. Sarmalayıcı, sonuç değer tipi de (değerlendirme) başvuru tipi de (insan kararının yanıtı) olabilsin
+    /// diye.</summary>
+    private readonly record struct Bypass<T>(T Result);
+
+    /// <summary>İnsan kararının olaya giden alanları: müşteri ("Hayır"da reddedilen öneri) ve gerekçe kodu.</summary>
+    private sealed record HumanChange(Guid? Customer, string? ReasonCode);
+
+    /// <summary>İnsan kararı olayının <c>DetailsJson</c>'ı (Karar 19): yeni karar (küçük harf) ve revizyon; aynı isteğin yanıtı buradan
+    /// kurulur. Adlar küçük harfle başlar.</summary>
+    private sealed record HumanDecisionDetails(string? Decision, int? DecisionRevision);
 
     /// <summary>Bir dalın sonucu (sınıf özeti, "Dallar"; <c>Unmatched → Awaiting</c>'de yeniden değerlendirmenin): karar, sorma
     /// nedenleri, ölçüm değeri (Karar 19; yeniden değerlendirmede açıkça yanlış), kuralın okuduğu kişinin beklentileri (yalnız kuralı
