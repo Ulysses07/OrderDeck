@@ -111,7 +111,8 @@ public sealed class UnmatchedReevaluationTests
 
     /// <summary>"Hayır" denmiş (Görev 17'nin decline'ı: öneri boşalmış, olay <c>Declined</c>) ve onayı geri alınmış (S3b: olay
     /// <c>Reverted</c>) eşleşmeyen satırlar; bağ satırlardan yeni ve öneri üretirdi. Reddedilen müşteri yeniden sorulmaz (tasarım
-    /// §3): açık API yanlış döner, tarama seçmez; satırlar ve olaylar aynı.</summary>
+    /// §3): açık API yanlış döner, tarama dokunmaz; satırlar ve olaylar aynı. Taramanın seçiminin bu satırları hiç okumadığı
+    /// <see cref="BankMatchSweepJobTests"/>'te.</summary>
     [Fact]
     public async Task Hayir_denmis_ya_da_geri_alinmis_satira_dokunulmaz()
     {
@@ -141,7 +142,8 @@ public sealed class UnmatchedReevaluationTests
 
     /// <summary>Karar 15'in seçimi: açıklaması silinmiş (saklama ya da KVKK silmesi), dışlanan kodlu (dışlama listesine
     /// değerlendirmeden sonra girmiş), yeniden değerlendirme penceresinin dışında ve <c>enabled</c> olmayan lisanstaki eşleşmeyen
-    /// satırlar; her birinde lisansın bağı satırdan yeni. Açık API yanlış döner, tarama dokunmaz: satırlar aynı, olay yok.</summary>
+    /// satırlar; her birinde lisansın bağı satırdan yeni. Açık API yanlış döner, tarama dokunmaz: satırlar aynı, olay yok.
+    /// Taramanın seçiminin bu satırları hiç okumadığı <see cref="BankMatchSweepJobTests"/>'te.</summary>
     [Fact]
     public async Task Aciklamasi_silinmis_dislanan_pencere_disi_ve_enabled_olmayan_satira_dokunulmaz()
     {

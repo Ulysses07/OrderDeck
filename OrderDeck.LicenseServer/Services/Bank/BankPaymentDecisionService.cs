@@ -176,53 +176,36 @@ public sealed class BankPaymentDecisionService(
     /// <param name="tx">Gelen hareket.</param>
     /// <param name="surface">Çağıran (<see cref="BankDecisionSurface.Sink"/>, <see cref="BankDecisionSurface.Sweep"/>).</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
-    public async Task<BankEvaluationOutcome> EvaluateAsync(BankTransaction tx, BankDecisionSurface surface, CancellationToken ct)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            var fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tx.Id, ct);
-            if (fresh is null) return BankEvaluationOutcome.Missing;
-            var status = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
-            if (status.State != BankQuestionState.Enabled || status.Since is not { } since || fresh.OccurredAt < since)
-                return await ShadowAsync(fresh, status.State, ct);
-
-            await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
-            try
+    public Task<BankEvaluationOutcome> EvaluateAsync(BankTransaction tx, BankDecisionSurface surface, CancellationToken ct) =>
+        InDecisionTransactionAsync(tx.Id,
+            missing: BankEvaluationOutcome.Missing,
+            gate: async fresh =>
             {
-                if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, fresh.LicenseId, ct);
-                var outcome = await DecideAsync(fresh, surface, ct);
-                await db.SaveChangesAsync(ct);
-                if (transaction is not null) await transaction.CommitAsync(ct);
-                return outcome;
-            }
-            catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
+                var status = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
+                return status.State == BankQuestionState.Enabled && status.Since is { } since && fresh.OccurredAt >= since
+                    ? null
+                    : await ShadowAsync(fresh, status.State, ct);
+            },
+            decide: fresh => DecideAsync(fresh, surface, ct),
+            gaveUp: BankEvaluationOutcome.GaveUp,
+            conflicted: (fresh, ex, final) =>
             {
-                db.ChangeTracker.Clear();
-                if (attempt == 2)
-                {
-                    // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                if (final)
                     log.LogWarning("Havale değerlendirmesi: hareket {TransactionId} iki denemede de eşzamanlı bir yazıyla çakıştı "
                         + "({ErrorType}); hiçbir şey yazılmadı, telafi taraması (bank-match-sweep) yeniden dener",
                         fresh.Id, ex.GetType().Name);
-                    return BankEvaluationOutcome.GaveUp;
-                }
-                log.LogInformation("Havale değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı ({ErrorType}); "
-                    + "taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
-            }
-            catch
-            {
-                // Düşen deneme izleyicide iz bırakmaz: kapsamın sonraki kaydı onu yeniden denemesin.
-                db.ChangeTracker.Clear();
-                throw;
-            }
-        }
-    }
+                else
+                    log.LogInformation("Havale değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı "
+                        + "({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+            },
+            ct);
 
     /// <summary><c>Unmatched → Awaiting</c> (sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı yoldan"; Karar 15): IBAN hafızası değişince
     /// eşleşmeyen havaleyi yeniden değerlendirir, öneri, aday ya da dekont adayı çıkarsa soruya döndürür (dekont adayı, yani gap planı,
     /// bu yolda bugün hep boştur: sınıf özeti). Hareket, hâl ve satır her denemede taze okunur; işlem, paylaşımlı karar kilidi ve bir
-    /// kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır (Karar 2-3). Çağıranın bağlamında bekleyen değişiklik
-    /// bulunmaz.</summary>
+    /// kez yeniden deneme <see cref="EvaluateAsync"/>'inkiyle aynıdır, ortak iskeletten (<see cref="InDecisionTransactionAsync{T}"/>;
+    /// Karar 2-3). Çağıranın bağlamında bekleyen değişiklik bulunmaz.</summary>
     /// <param name="transactionId">Hareket.</param>
     /// <param name="surface">Tetiğin yüzeyi (taramanın 3. aşaması <see cref="BankDecisionSurface.Sweep"/>); olayın yüzeyi ve satırın
     /// <c>DecidedVia</c>'sı olur.</param>
@@ -230,39 +213,71 @@ public sealed class BankPaymentDecisionService(
     /// <returns>true: satır soruya döndü (<c>Awaiting</c>, revizyon +1, <c>Reevaluated</c> olayı). false: hareket yok, lisans
     /// <c>enabled</c> değil, satır seçimin dışında, iki denemede de çakıştı (hiçbir şey yazılmadı) ya da öneri ve aday çıkmadı (yalnız
     /// kanıt yazıldı).</returns>
-    public async Task<bool> ReevaluateUnmatchedAsync(Guid transactionId, BankDecisionSurface surface, CancellationToken ct)
+    public Task<bool> ReevaluateUnmatchedAsync(Guid transactionId, BankDecisionSurface surface, CancellationToken ct) =>
+        InDecisionTransactionAsync(transactionId,
+            missing: false,
+            gate: async fresh =>
+            {
+                var status = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
+                return status.State == BankQuestionState.Enabled ? null : false;
+            },
+            decide: fresh => ReaskAsync(fresh, surface, ct),
+            gaveUp: false,
+            conflicted: (fresh, ex, final) =>
+            {
+                // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
+                // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı).
+                reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
+                // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                if (final)
+                    log.LogWarning("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} iki denemede de "
+                        + "eşzamanlı bir yazıyla çakıştı ({ErrorType}); hiçbir şey yazılmadı, sonraki tarama yeniden dener",
+                        fresh.Id, ex.GetType().Name);
+                else
+                    log.LogInformation("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı "
+                        + "bir yazıyla çakıştı ({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+            },
+            ct);
+
+    /// <summary>Karar yazımının ortak iskeleti (sınıf özeti, "Tek kayıt, işlem ve paylaşımlı kilit" ve "Bir kez yeniden deneme, temiz
+    /// izleyiciyle"; Karar 2-3): <see cref="EvaluateAsync"/> ve <see cref="ReevaluateUnmatchedAsync"/> bunun üzerinden yazar. Her
+    /// denemede hareket taze okunur ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı
+    /// alınarak deneme yalnız izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
+    /// (<see cref="IsRetryable"/>) izleyici boşaltılır ve bir kez yeniden denenir; ikinci başarısızlıkta hiçbir şey yazılmamıştır.
+    /// Başka her hata izleyici boşaltılıp çağırana çıkar.</summary>
+    /// <param name="transactionId">Hareket.</param>
+    /// <param name="missing">Hareket yoksa (saklama işi ya da gölge sıfırlaması sildi) dönen sonuç.</param>
+    /// <param name="gate">Hâl kapısı, taze harekette ve işlemden önce: işlemsiz dönülecek sonuç (gölge yol, <c>enabled</c> olmayan
+    /// lisans) ya da karar yoluna girilecekse null.</param>
+    /// <param name="decide">Bir deneme: yalnız izleyiciye yazar.</param>
+    /// <param name="gaveUp">İki denemede de çakıştıysa dönen sonuç.</param>
+    /// <param name="conflicted">Her çakışmada, izleyici boşaltıldıktan sonra (taze hareket, hata, son deneme mi): log ve önbellek.
+    /// Log yalnız hareket Id'si ve hata türünü taşır (§12).</param>
+    /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<T?>> gate,
+        Func<BankTransaction, Task<T>> decide, T gaveUp, Action<BankTransaction, Exception, bool> conflicted, CancellationToken ct)
+        where T : struct
     {
         for (var attempt = 1; ; attempt++)
         {
             var fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId, ct);
-            if (fresh is null) return false;
-            if ((await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct)).State != BankQuestionState.Enabled)
-                return false;
+            if (fresh is null) return missing;
+            if (await gate(fresh) is { } bypass) return bypass;
 
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
             try
             {
                 if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, fresh.LicenseId, ct);
-                var reasked = await ReaskAsync(fresh, surface, ct);
+                var result = await decide(fresh);
                 await db.SaveChangesAsync(ct);
                 if (transaction is not null) await transaction.CommitAsync(ct);
-                return reasked;
+                return result;
             }
             catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
             {
                 db.ChangeTracker.Clear();
-                // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
-                // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı).
-                reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
-                if (attempt == 2)
-                {
-                    // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
-                    log.LogWarning("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} iki denemede de eşzamanlı bir "
-                        + "yazıyla çakıştı ({ErrorType}); hiçbir şey yazılmadı, sonraki tarama yeniden dener", fresh.Id, ex.GetType().Name);
-                    return false;
-                }
-                log.LogInformation("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla "
-                    + "çakıştı ({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+                conflicted(fresh, ex, attempt == 2);
+                if (attempt == 2) return gaveUp;
             }
             catch
             {

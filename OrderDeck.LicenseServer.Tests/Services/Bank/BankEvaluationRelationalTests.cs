@@ -362,8 +362,13 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         var race = new RaceSaveHook();
-        race.Once(async () =>
+        race.Once(async saving =>
         {
+            // Kanca soruya döndüren kayıtta olmalı: kurulum öneri üretmeseydi "yalnız kanıt" kaydı da jetonla reddedilir, aşağıdaki
+            // iddialar Reevaluated yolu hiç koşmadan tutardı.
+            saving.ChangeTracker.Entries<BankDecisionEvent>().Should().Contain(
+                e => e.State == EntityState.Added && e.Entity.Action == BankDecisionActions.Reevaluated,
+                "kanca yeniden değerlendirmenin Reevaluated kaydında tetiklenmeli");
             // Yayıncı aynı anda "Müşteri ödemesi değil" der (Görev 17'nin dismiss'i; Karar 2: izlenen satır ve olay tek kayıtta,
             // jeton ilerler) ve yeniden değerlendirmenin kaydından önce commit eder.
             await using var panel = NewDb();
