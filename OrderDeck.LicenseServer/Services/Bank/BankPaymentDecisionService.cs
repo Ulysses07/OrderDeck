@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
@@ -81,7 +82,9 @@ public enum BankEvaluationOutcome
 /// yazılır, Karar 19), karar alanları (dekont, gerçek müşteri, karar anı, IBAN doğrulama işareti) boşalır, hesap yazılır, satır
 /// <c>Awaiting</c> olur. Çözülen dekont adaydır ve koşul 8'in girdisidir: kişisi önerinin kişisi değilse, bilinmiyorsa ya da öneri
 /// yoksa <c>ReceiptOtherCustomer</c>. Girdi gap planından gelmez: aynı kayıtta açılan gap planda görünmez, plan da kaydedilmiş
-/// dekont bağını görüp vazgeçer. <c>PaymentId</c>'si dolu satır hiçbir yolda <c>Awaiting</c> olmaz.
+/// dekont bağını görüp vazgeçer. Öneri varken çözülen dekont koşul 6(b)'nin de girdisidir: commit'ten sonra bağsız onaylı ödemedir,
+/// ama izler kaydedilmiş hâli okuyup onu bu satıra bağlı görür; izin kuralı ona ayrıca uygulanır. <c>PaymentId</c>'si dolu satır
+/// hiçbir yolda <c>Awaiting</c> olmaz.
 /// (5) Karar anı dolu, dekontu yok (pencerede, değerlendirmeden önce yönetici elle eşlemesi, Karar 12): <c>Unmatched</c>, alanlar
 /// kalır, uyarı logu (yalnız hareket Id'si).
 /// (6) Eşleştiricinin hesabı (<see cref="PaymentMatcher.ComputeAsync"/>; izleyiciye dokunmaz) satıra yazılır
@@ -93,7 +96,7 @@ public enum BankEvaluationOutcome
 /// (7) Öneri, aday ya da doğrulanmamış dekont adayı varsa <c>Awaiting</c>, (8) yoksa <c>Unmatched</c>.</para>
 /// <para><b>Kural (soran dallar: (4)'ün çözülen kolu, (7), (8)).</b> <see cref="BankAutoApproveRule.Evaluate"/>'in girdisi: öneri
 /// kişisinde beklenti (<see cref="PaymentExpectationReader"/>, havalenin tutarıyla), çift ödeme izleri
-/// (<see cref="BankPaymentTraces.ForTransferAsync"/>), asıl kayıt, satış senkronu hazırlığı
+/// (<see cref="BankPaymentTraces.ForTransferAsync"/>; (4)'ün aynı kayıtta çözdüğü dekont dahil), asıl kayıt, satış senkronu hazırlığı
 /// (<see cref="SalesModeGate.AutoApproveReadyAsync"/>), IBAN durumu ve dekont adayı (koşul 8); önerisizde adayın nedenleri kanıttan
 /// (<c>iban-memory-shared:</c> → <c>IbanShared</c>, <c>conflict:</c> → <c>IbanOtherCustomer</c>). <c>BankAutoApproveEnabled</c>
 /// açık ve kural tutsa da S3a onaylamaz (S6): kuralın sonucu yalnız olayın ölçüm değeridir (<c>WouldAutoApprove</c>). Öbür dallarda
@@ -307,7 +310,8 @@ public sealed class BankPaymentDecisionService(
         }
 
         // (7) Öneri, aday ya da doğrulanmamış dekont adayı: sorulur (koşul 8 tutmaz); (8) yoksa eşleşmeyen.
-        var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, unverifiedGapReceipt: plan is not null, now, ct);
+        var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, unverifiedGapReceipt: plan is not null,
+            releasedReceipt: null, now, ct);
         var asked = computation.ProposedWpfCustomerId is not null || computation.Candidates.Count > 0 || plan is not null;
         return new Verdict(asked ? PaymentMatchDecision.Awaiting : PaymentMatchDecision.Unmatched, rule.Reasons,
             rule.WouldAutoApprove, person, plan?.PaymentId, plan?.GapId);
@@ -318,14 +322,13 @@ public sealed class BankPaymentDecisionService(
     /// 8'in girdisidir: dekontun kişisi önerinin kişisi değilse, bilinmiyorsa ya da öneri yoksa tutmaz. Dekontun müşterisi bağlantıdan
     /// kanıt kuralıyla çözülür (<see cref="ShopperCustomerResolver.PaymentCustomerAsync"/>; gap planının ve bağdaştırmanın kuralı),
     /// karşılaştırma kişi düzeyindedir (<see cref="PaymentMatchReconciler.ConfirmsAsync"/>). Gönderen adı burada açıklamada geçmez
-    /// (geçseydi bağ doğrulanmış sayılırdı): sınama kişiye iner.</summary>
+    /// (geçseydi bağ doğrulanmış sayılırdı): sınama kişiye iner. Öneri varken çözülen dekont koşul 6(b)'nin de girdisidir
+    /// (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
     private async Task<Verdict> UnlinkAndAskAsync(BankTransaction tx, PaymentMatch row, Guid paymentId, BankIbanState? ibanState,
         DateTimeOffset now, CancellationToken ct)
     {
         var receipt = await db.Payments.AsNoTracking()
-            .Where(p => p.Id == paymentId && p.LicenseId == tx.LicenseId)
-            .Select(p => new { p.ShopperId, p.PayerName })
-            .FirstOrDefaultAsync(ct);
+            .FirstOrDefaultAsync(p => p.Id == paymentId && p.LicenseId == tx.LicenseId, ct);
         await reconciler.ReturnPaymentsToGapsAsync(tx.LicenseId, [paymentId], ct);
         // Yazılan ya da yeniden açılan gap izleyicide (banka onaylı ödeme gap'e dönmez: o zaman boş).
         var gapId = db.PaymentMatchGaps.Local.FirstOrDefault(g => g.PaymentId == paymentId)?.Id;
@@ -339,7 +342,7 @@ public sealed class BankPaymentDecisionService(
         if (receipt is not null
             && await ShopperCustomerResolver.PaymentCustomerAsync(db, tx.LicenseId, receipt.ShopperId, ct) is { } receiptCustomer)
             otherCustomer = !await reconciler.ConfirmsAsync(row, tx, receiptCustomer, receipt.PayerName, ct);
-        var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, otherCustomer, now, ct);
+        var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, otherCustomer, receipt, now, ct);
         return new Verdict(PaymentMatchDecision.Awaiting, rule.Reasons, rule.WouldAutoApprove, person, paymentId, gapId);
     }
 
@@ -364,17 +367,20 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Kuralın girdisini kurar ve değerlendirir (sınıf özeti, "Kural"). Kişiye bağlı girdiler (2-6) yalnız öneri varken
     /// okunur; önerinin kişisinin beklentileri de döner (olayın ölçüm değerleri). Koşul 8'in girdisi
     /// (<paramref name="unverifiedGapReceipt"/>) dekont adayından: (4)'te çözülen dekont başka kişinin ya da öneri yok, (6)'da
-    /// doğrulanmamış gap planı.</summary>
+    /// doğrulanmamış gap planı. <paramref name="releasedReceipt"/> (4)'ün aynı kayıtta çözdüğü dekonttur: §5-6(b)'nin izlerine
+    /// ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
     private async Task<(BankRuleResult Rule, PersonExpectations? Person)> EvaluateRuleAsync(BankTransaction tx,
-        MatchComputation computation, BankIbanState? ibanState, bool unverifiedGapReceipt, DateTimeOffset now, CancellationToken ct)
+        MatchComputation computation, BankIbanState? ibanState, bool unverifiedGapReceipt, Payment? releasedReceipt,
+        DateTimeOffset now, CancellationToken ct)
     {
         PersonExpectations? person = null;
         TransferTraces? transfer = null;
-        bool canonical = false, salesSyncReady = false;
+        bool canonical = false, salesSyncReady = false, releasedTrace = false;
         if (computation.ProposedWpfCustomerId is { } proposed)
         {
             person = await expectations.ReadAsync(tx.LicenseId, proposed, tx.Amount, now, ct);
             transfer = await traces.ForTransferAsync(tx.LicenseId, person.Person, tx.Amount, tx.OccurredAt, ct);
+            releasedTrace = releasedReceipt is not null && await ReleasedReceiptIsTraceAsync(tx, person.Person, releasedReceipt, ct);
             // Asıl kayıt: birleştirilmemiş (varsayılan süzgeç) ve silinmemiş (koşul 4).
             canonical = await db.WpfCustomerProjections.AsNoTracking()
                 .AnyAsync(p => p.Id == proposed && p.LicenseId == tx.LicenseId && p.PurgedAt == null, ct);
@@ -397,12 +403,27 @@ public sealed class BankPaymentDecisionService(
             LiveLease: person?.LiveLease == true,
             SalesSyncReady: salesSyncReady,
             PendingReceipt: transfer?.PendingReceipt == true,
-            UnlinkedApprovedPayment: transfer?.UnlinkedApprovedPayment == true,
+            UnlinkedApprovedPayment: transfer?.UnlinkedApprovedPayment == true || releasedTrace,
             UnallocatedSinceStream: person?.UnallocatedSinceStream == true,
             Age: now - tx.OccurredAt,
             UnverifiedGapReceipt: unverifiedGapReceipt,
             CandidateReasons: person is null ? CandidateReasons(computation.Evidence) : []);
         return (BankAutoApproveRule.Evaluate(input), person);
+    }
+
+    /// <summary>§5-6(b), (4)'ün aynı kayıtta çözdüğü dekont için (sınıf özeti, "Dallar"): dekont commit'ten sonra hiçbir harekete
+    /// bağlı olmaz, ama <see cref="BankPaymentTraces.ForTransferAsync"/> kaydedilmiş hâli okur, onu bu satıra bağlı görüp izlere
+    /// almaz. İzin kuralı aynen uygulanır: aynı tutar, ödeme anı havalenin ±2 günü (sınır dahil), onaylı, banka hareketine
+    /// bağlanmamış, müşterisi (<see cref="BankPaymentTraces.CustomersOfAsync"/>, izlerin kuralı) kişinin bir kaydı ya da bilinmeyen.
+    /// Bekleyen dekont (a) bağa bakılmadan izdir, ayrıca sınanmaz.</summary>
+    private async Task<bool> ReleasedReceiptIsTraceAsync(BankTransaction tx, PersonRef person, Payment receipt, CancellationToken ct)
+    {
+        if (receipt.Status != PaymentStatus.Approved || receipt.BankTransactionId is not null || receipt.Amount != tx.Amount
+            || receipt.PaidAt < tx.OccurredAt - PaymentMatchReconciler.CandidateWindow
+            || receipt.PaidAt > tx.OccurredAt + PaymentMatchReconciler.CandidateWindow)
+            return false;
+        var customer = (await traces.CustomersOfAsync(tx.LicenseId, [receipt], ct))[receipt.Id];
+        return customer is not { } known || person.Members.Contains(known);
     }
 
     /// <summary>Önerisiz satırın aday nedenleri, eşleştiricinin kanıtından (sınıf özeti, "Dallar").</summary>

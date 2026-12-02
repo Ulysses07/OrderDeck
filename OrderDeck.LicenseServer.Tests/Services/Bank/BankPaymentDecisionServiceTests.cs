@@ -562,8 +562,9 @@ public sealed class BankPaymentDecisionServiceTests
     /// <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, nedenlerde <c>ReceiptOtherCustomer</c>. Tutar ve zaman bağı IBAN
     /// öğretmediği için IBAN işareti orada zaten boştur; işaretin boşalmasını plan dışı bir kol sınar: yönetici elle eşlemiş (öneri yok,
     /// <c>ManualOnly</c>; IBAN öğretildi, karar işaretli), sayfanın denetim satırı yazılamamış, onay işi aynı müşterinin dekontunu
-    /// iliştirmiş. Bağ doğrulanmış değildir (durum, gönderen adı ve denetim tutmaz): çözülür, işaret de boşalır. Hiçbir yolda
-    /// <c>PaymentId</c>'li <c>Awaiting</c> satır yok.</summary>
+    /// iliştirmiş. Bağ doğrulanmış değildir (durum, gönderen adı ve denetim tutmaz): çözülür, işaret de boşalır. Yeni hesap orada
+    /// dekontun kişisini önerir: koşul 8 tutar, çözülen dekont §5-6(b)'nin izidir (<c>UnlinkedApprovedPayment</c>; kaydedilmiş hâl onu
+    /// hâlâ bu satıra bağlı gösterse de). Hiçbir yolda <c>PaymentId</c>'li <c>Awaiting</c> satır yok.</summary>
     [Fact]
     public async Task Onceden_dogrulanmis_bag_ClosedByReceipt_dogrulanmamis_bag_cozulur_Awaiting()
     {
@@ -658,6 +659,12 @@ public sealed class BankPaymentDecisionServiceTests
         (await kit.GapAsync(unauditedReceipt.Id)).Reason.Should().Be(PaymentMatchGapReason.UnlinkedByAdmin);
         (await kit.RowsAsync()).Should().NotContain(m => m.Decision == PaymentMatchDecision.Awaiting && m.PaymentId != null,
             "PaymentId'si dolu satır hiçbir yolda soru olmaz");
+        // Koşul 6(b) (inceleme): yeni hesap elle eşlemenin öğrettiği bağdan dekontun kişisini önerir, koşul 8 tutar. Çözülen dekont
+        // commit'ten sonra aynı kişinin bağsız onaylı ödemesidir; kaydedilmiş hâl onu hâlâ bu satıra bağlı gösterse de iz sayılır.
+        var unauditedRow = await kit.RowAsync(unaudited.Id);
+        unauditedRow.ProposedWpfCustomerId.Should().Be(other, "ön koşul: yeni hesap dekontun kişisini önerir");
+        BankAskReasons.Parse(unauditedRow.AskReasons).Should().NotContain(BankAskReason.ReceiptOtherCustomer, "dekont önerinin kişisinin")
+            .And.Contain(BankAskReason.UnlinkedApprovedPayment, "aynı kayıtta çözülen dekont kişinin bağsız onaylı ödemesi olur (§5-6(b))");
     }
 
     /// <summary>Açıklaması silinmiş <c>None</c> satır (Karar 4(3); tasarım §3, §12): önerisi hesaplanmaz. Dekonta bağlıysa
