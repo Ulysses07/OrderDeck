@@ -381,7 +381,7 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             {
                 Id = Guid.NewGuid(), LicenseId = s.LicenseId, CreatedAt = DateTimeOffset.UtcNow, TxId = tx.Id,
                 ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Dismissed,
-                ReasonCode = "own-transfer", RuleVersion = BankAutoApproveRule.Version,
+                ReasonCode = BankDismissReason.OwnTransfer.ToString(), RuleVersion = BankAutoApproveRule.Version,
             });
             await panel.SaveChangesAsync();
         });
