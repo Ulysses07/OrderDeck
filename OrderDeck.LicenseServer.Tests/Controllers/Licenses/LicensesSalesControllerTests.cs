@@ -479,10 +479,11 @@ public sealed class LicensesSalesControllerTests
     /// <summary>
     /// Eklemeli <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Görev 15, Karar 16): isteğin kendi lisansının
     /// sayacı (kiracının panel lisansı kuralı değil), sahip penceresiyle, okuma denetimi yazmadan; alan yanıtın sonundadır.
-    /// Bağlantısız ve <c>Since</c>'siz lisansta null; bağlantısız ama <c>Since</c>'li, bayrağı açık lisansta <c>stopped</c>;
-    /// <c>enabled</c> lisansta soru sayısı ve sahibin 30 günlük Onaylananlar'ı (<c>revertable</c>). Sayaç düşerse alan null, eski
-    /// alanlar aynen döner (30 sn'lik kalp atışı banka yüzünden düşmez); uyarı logu yalnız lisans Id'sini ve istisna türünü
-    /// taşır.
+    /// Bağlantısız ve <c>Since</c>'siz lisansta null; bağlantılı ama <c>Since</c>'siz lisansta (bayrak hiç açılmamış:
+    /// <c>DecisionLayerReady</c> false iken prod'daki tek hâl) dolu ve <c>off</c>; bağlantısız ama <c>Since</c>'li, bayrağı açık
+    /// lisansta <c>stopped</c>; <c>enabled</c> lisansta soru sayısı ve sahibin 30 günlük Onaylananlar'ı (<c>revertable</c>).
+    /// Sayaç düşerse alan null, eski alanlar aynen döner (30 sn'lik kalp atışı banka yüzünden düşmez); uyarı logu yalnız lisans
+    /// Id'sini ve istisna türünü taşır.
     /// </summary>
     [Fact]
     public async Task Sales_state_bank_alanini_tasir_bankasiz_lisansta_null_sayac_duserse_eski_alanlar_doner()
@@ -496,6 +497,13 @@ public sealed class LicensesSalesControllerTests
             (last.Name, last.Value.ValueKind).Should().Be(("bank", System.Text.Json.JsonValueKind.Null),
                 "alan sona eklenir; bağlantısız ve Since'siz lisansta null");
         }
+
+        var (connectedClient, connectedOnly) = await SetupAsync(_defaults);
+        await SeedBankAsync(_defaults, connectedOnly, connected: true, questions: false);
+        (await GateAsync(_defaults, connectedOnly)).Should().Be(BankQuestionState.Off, "ön koşul: bayrak hiç açılmamış");
+        (await StateAsync(connectedClient, connectedOnly)).Bank.Should().Be(new BankCountDto(Enabled: false, Stopped: false,
+            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+            "bağlantılı ama Since'siz lisans: alan dolu, off");
 
         var (stoppedClient, stopped) = await SetupAsync(_defaults);
         await SeedBankAsync(_defaults, stopped, connected: false);
@@ -560,16 +568,19 @@ public sealed class LicensesSalesControllerTests
         public BankOptions Value => throw new InvalidOperationException(Message);
     }
 
-    /// <summary>Lisansın havale sorularını açar (bayrak, <c>Since</c> üç gün önce); <paramref name="connected"/> ise eşleştirmeye
-    /// açık bir bağlantı ekler. Kimlik alanları üretilir.</summary>
-    private static async Task SeedBankAsync(ApiFactory factory, Guid licenseId, bool connected)
+    /// <summary><paramref name="questions"/> ise lisansın havale sorularını açar (bayrak, <c>Since</c> üç gün önce; değilse ikisine
+    /// dokunmaz); <paramref name="connected"/> ise eşleştirmeye açık bir bağlantı ekler. Kimlik alanları üretilir.</summary>
+    private static async Task SeedBankAsync(ApiFactory factory, Guid licenseId, bool connected, bool questions = true)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var now = DateTimeOffset.UtcNow;
         var license = await db.Licenses.SingleAsync(l => l.Id == licenseId);
-        license.BankQuestionsEnabled = true;
-        license.BankQuestionsSince = now.AddDays(-3);
+        if (questions)
+        {
+            license.BankQuestionsEnabled = true;
+            license.BankQuestionsSince = now.AddDays(-3);
+        }
         if (connected)
             db.ObifinConnections.Add(new ObifinConnection
             {

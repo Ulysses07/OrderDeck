@@ -74,7 +74,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary><c>enabled</c> değilken (§2.7): soru listeleri boş sayfa döner (409 yalnız karar uçlarında), Onaylananlar açık ama
     /// yalnız ödeme alanlarıyla (açıklama, maskeli IBAN, öneri, nedenler, adaylar ve istekler yok); sayaçta <c>enabled</c> yanlış,
-    /// soru sayıları 0, <c>revertable</c> hâlden bağımsız.</summary>
+    /// soru sayıları 0, <c>revertable</c> hâlden bağımsız. Okuma denetimi (Karar 18, §12) hâlden bağımsızdır: satır dönen Onaylananlar
+    /// tek <c>ListViewed</c> yazar (müşteri ödemesinin tutarı ve anı gösterildi), boş soru listeleri yazmaz.</summary>
     [Theory]
     [InlineData("off")]
     [InlineData("stopped")]
@@ -119,10 +120,22 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             page.Items.Should().BeEmpty(state);
             page.NextCursor.Should().BeNull(state);
         }
+        (await ListViewedAsync(license)).Should().BeEmpty("boş soru listeleri okuma denetimi yazmaz");
         var approved = (await ListAsync(tenant.Client, "approved")).Items.Should().ContainSingle().Subject;
         approved.Should().BeEquivalentTo(new BankTransferItem(closed.Id, 1, "closedbyreceipt", closed.Amount, closed.OccurredAt,
             IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: null, Layer: null, Candidates: [],
             AskReasons: [], Requests: null, DismissReason: null, DecidedAt: decidedAt));
+        var viewed = (await ListViewedAsync(license))
+            .Should().ContainSingle("enabled değilken de satır dönen Onaylananlar okuma denetimi yazar (Karar 18)").Subject;
+        viewed.Should().BeEquivalentTo(new
+        {
+            TxId = (Guid?)null,
+            ReasonCode = "approved",
+            ActorKind = BankDecisionActorKind.Owner,
+            OperatorId = (Guid?)null,
+            Surface = BankDecisionSurface.Panel,
+        });
+        TxIdsOf(viewed).Should().Equal(closed.Id);
         (await CountAsync(tenant.Client)).Should().Be(new BankCountDto(Enabled: false, Stopped: stopped, Revertable: true,
             Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false));
     }
@@ -131,7 +144,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
     /// sayfalanır; başka hâlin ve başka kiracının satırı gelmez. Alanlar §6'nın listesidir: gönderen adı, IBAN ve vergi özeti ve
     /// RawJson yanıtta yoktur (ne alan adı ne değer), açıklama maskeli, IBAN yalnız maske. Silinmiş müşteriyi gösteren önerinin
     /// kullanıcı adı dönmez, Id'si ve platformu döner: silme projeksiyonda kullanıcı adını korur (tasarım §12; plan dışı kol,
-    /// koruma). Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</summary>
+    /// koruma). Çözülemeyen imleç (biçimi bozuk ya da anı <c>DateTimeOffset</c> aralığı dışında, ör. <c>-1|…</c>) baştan başlar,
+    /// 500 değil. Geçersiz ya da eksik <c>state</c> 400 <c>invalid-state</c>.</summary>
     [Fact]
     public async Task Awaiting_en_eskiden_imlecle_sayfalanir_hash_RawJson_ad_donmez()
     {
@@ -191,6 +205,9 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var second = await ListAsync(tenant.Client, "awaiting", cursor: first.NextCursor, take: 2);
         second.Items.Select(i => i.Id).Should().Equal(tied[1].Id, newest.Id);
         second.NextCursor.Should().BeNull("son sayfa");
+        foreach (var unreadable in new[] { $"-1|{Guid.NewGuid():N}", $"{long.MaxValue}|{Guid.NewGuid():N}", "bogus" })
+            (await ListAsync(tenant.Client, "awaiting", cursor: unreadable, take: 2)).Items.Select(i => i.Id)
+                .Should().Equal(new[] { oldest.Id, tied[0].Id }, "çözülemeyen imleç ({0}) baştan başlar", unreadable);
 
         var item = first.Items[0];
         (item.Decision, item.DecisionRevision, item.Amount, item.OccurredAt).Should().Be(("awaiting", 1, oldest.Amount, oldest.OccurredAt));
@@ -565,7 +582,9 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary>Panel lisansı (Karar 16): kiracının bağlantılı ya da <c>Since</c>'li lisanslarından <c>IssuedAt</c> en eskisi; süresi
     /// dolmuş olsa da (Onaylananlar her hâlde açık). Bağlantısı silinmiş, bayrağı açık lisans <c>stopped</c>'tır, Onaylananlar
-    /// açıktır. Böyle lisansı olmayan kiracıda sayaç boş (false, 0, null), listeler boş.</summary>
+    /// açıktır. Bağlantılı ama <c>Since</c>'siz lisans (bayrak hiç açılmamış: <c>DecisionLayerReady</c> false iken prod'daki tek
+    /// hâl) seçime yalnız bağlantı kolundan girer, <c>Since</c>'li daha yeni lisansın önünde: sayaç <c>off</c>, <c>lastBankDataAt</c>
+    /// son çekimden, Onaylananlar açık. Böyle lisansı olmayan kiracıda sayaç boş (false, 0, null), listeler boş.</summary>
     [Fact]
     public async Task Panel_lisansi_baglantili_ya_da_Sinceli_en_eskisi_bankasiz_kiracida_sayac_bos()
     {
@@ -593,6 +612,19 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false));
         (await ListAsync(orphaned.Client, "approved")).Items.Select(i => i.Id).Should().Equal(closed.Id);
         (await ListAsync(orphaned.Client, "awaiting")).Items.Should().BeEmpty();
+
+        var connectedOnly = await TenantAsync();
+        var polledAt = now.AddMinutes(-7);
+        var connectedLicense = await AddLicenseAsync(connectedOnly.CustomerId, flag: false, withSince: false,
+            issuedAt: now.AddDays(-50), lastPolledAt: polledAt);
+        var sinceLicense = await AddLicenseAsync(connectedOnly.CustomerId, issuedAt: now.AddDays(-20));
+        (await GateAsync(connectedLicense)).Should().Be(BankQuestionState.Off, "ön koşul: bağlantılı, bayrak hiç açılmamış");
+        (await GateAsync(sinceLicense)).Should().Be(BankQuestionState.Enabled, "ön koşul: daha yeni, Since'li");
+        var connectedClosed = await AddClosedAsync(connectedLicense, now.AddDays(-2));
+        await AddClosedAsync(sinceLicense, now.AddDays(-1));
+        (await CountAsync(connectedOnly.Client)).Should().Be(new BankCountDto(Enabled: false, Stopped: false, Revertable: true,
+            Awaiting: 0, Unmatched: 0, LastBankDataAt: polledAt, StuckCount: 0, ShippingPending: 0, FeedStale: false));
+        (await ListAsync(connectedOnly.Client, "approved")).Items.Select(i => i.Id).Should().Equal(connectedClosed.Id);
 
         var plain = await TenantAsync();
         var plainLicense = await AddLicenseAsync(plain.CustomerId, flag: false, withSince: false, connection: null);

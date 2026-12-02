@@ -133,7 +133,7 @@ public sealed class BankTransferReader(
     /// <summary>Listenin bir sayfası (sınıf özeti, "Liste"); satır dönerse okuma denetimini yazar.</summary>
     /// <param name="licenseId">Banka lisansı (<see cref="BankLicenseAsync"/>).</param>
     /// <param name="state"><see cref="States"/>'ten biri.</param>
-    /// <param name="cursor">Önceki sayfanın imleci; boş ya da çözülemiyorsa baştan.</param>
+    /// <param name="cursor">Önceki sayfanın imleci; boş ya da çözülemiyorsa (biçimi bozuk ya da anı aralık dışı) baştan.</param>
     /// <param name="take">Sayfa boyu, en az 1 (uç kırpar).</param>
     /// <param name="actor">Çağıran: okuma denetiminin aktörü; personelde Onaylananlar penceresi 48 saat.</param>
     /// <param name="ct">İptal.</param>
@@ -208,7 +208,10 @@ public sealed class BankTransferReader(
                      join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
                      where t.LicenseId == license
                      select new { Match = m, Tx = t };
-        var hasCursor = TickCursor.TryDecode(cursor, out var ticks, out var after);
+        // Anı DateTimeOffset aralığı dışındaki imleç (ör. "-1|…") de çözülemeyen sayılır: TryDecode yalnız biçime bakar, an
+        // kurulamazdı (500); liste baştan başlar.
+        var hasCursor = TickCursor.TryDecode(cursor, out var ticks, out var after)
+                        && ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
         var at = hasCursor ? new DateTimeOffset(ticks, TimeSpan.Zero) : default;
         var ordered = state switch
         {
