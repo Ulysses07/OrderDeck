@@ -1908,8 +1908,10 @@ public sealed class ShopperPurgeServiceTests
     {
         // Revizyon yalnız kural yazınca artar. Özeti iki kişi paylaşıyor (dar tekil S3b'de düşer; InMemory onu uygulamaz, çift bağ
         // tohumlanır): A'nın silmesi soruyu önerisiz bırakır (öneri A'nın IG'sine, kalan bağ B'nin), revizyon bir artar. B'nin silmesi
-        // aynı özetin satırına kuralı ikinci kez uygular: öneri ve kanıt zaten boş, kural yazmaz; revizyon yeniden artmaz, jeton
-        // ilerlemez, satır olduğu gibi kalır.
+        // aynı özetin satırına kuralı ikinci kez uygular: ilk uygulama IBAN izini de götürdü (katman yok, IBAN desteği yok, kanıt
+        // boş), kural satıra girmez; revizyon yeniden artmaz, jeton ilerlemez, satır olduğu gibi kalır. İzi okunup hedefi kalmayan
+        // soru (kanıtını kimlik kuralı önce boşaltmış) BankSubjectRequestServiceTests'te:
+        // Silme_onerisiz_sorunun_IBAN_kanitini_kimlik_kurali_bosaltir_nedenler_ve_revizyon_kalir.
         using var db = NewDb();
         var s = SeedSiblingBond(db);
         var b = SeedShopper(db);

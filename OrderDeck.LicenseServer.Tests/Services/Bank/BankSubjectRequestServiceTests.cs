@@ -863,6 +863,53 @@ public sealed class BankSubjectRequestServiceTests
     }
 
     [Fact]
+    public async Task Silme_onerisiz_sorunun_IBAN_kanitini_kimlik_kurali_bosaltir_nedenler_ve_revizyon_kalir()
+    {
+        // (koruma) Plan dışı (Görev 18 incelemesi). Madde 11'in sınırı (S3a planı Karar 11: nedenler iner, revizyon artar, yalnız
+        // kural yazınca). Bağ TT'de, açıklamadaki kullanıcı adı başka bir kişinin (IG): eşleştirici öneri üretmez, kanıt
+        // "conflict:username=…,iban-memory"; soru kanıttan doğan nedenle sorulur (IbanOtherCustomer). Önerisiz sorunun IBAN izi
+        // yalnız kanıttadır ve talep kanıtı kimlik kuralıyla önce boşaltır (satır bağın müşterisini göstermez: yalnız kanıt). Öneri
+        // kuralı izi kanıtın okunduğu hâlinden görür ama boşaltacak öneri ya da kanıt kalmamıştır, yazmaz: karar, nedenler ve
+        // revizyon kalır, olay yazılmaz; satır yalnız kanıt kaydında, bir kez. Tetiği okunan IBAN izine genişletmek Karar 11'i
+        // değiştirir (sahibin kararı, PR gövdesi); karar değişirse bu test ters döner.
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        Projection(db, lic, "instagram", "ornek_musteri34");
+        var tt = Projection(db, lic, "tiktok", "baska_hesap77");
+        db.CustomerIbanMemories.Add(Memory(lic, tt.Id, iban));
+        var tx = Tx(lic, iban, description: "HAVALE ornek_musteri34");
+        db.BankTransactions.Add(tx);
+        await db.SaveChangesAsync();
+        var row = await Matcher(db).MatchAsync(tx, CancellationToken.None);
+        (row.Status, row.ProposedWpfCustomerId, row.Evidence).Should().Be(
+            (PaymentMatchStatus.NoProposal, (Guid?)null, "conflict:username=ornekmusteri34,iban-memory"),
+            "ön koşul: kullanıcı adı ile IBAN bağı ayrı kişilerde, öneri yok");
+        var reasons = BankAskReasons.Format([BankAskReason.IbanOtherCustomer]);
+        (row.Decision, row.DecisionRevision, row.AskReasons, row.DecidedVia) =
+            (PaymentMatchDecision.Awaiting, 1, reasons, BankDecisionSurface.Sink);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync();
+        (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, (string?)null),
+            "soru kalır, kanıtı kimlik kuralı boşaltır");
+        (m.AskReasons, m.DecisionRevision).Should().Be((reasons, 1),
+            "öneri kuralı yazmadı (hedef kalmadı): kanıttan doğan neden ve revizyon kalır");
+        (await db.BankDecisionEvents.AsNoTracking().AnyAsync()).Should().BeFalse("karar değişmedi: olay yazılmaz");
+        result.Matches.Should().Be(1);
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.RequestId == r.Id).ToDictionaryAsync(x => x.Target, x => x.RowCount))
+            .Should().BeEquivalentTo(new Dictionary<string, int>
+            {
+                [BankSubjectScrub.IbanMemoryTarget] = 1, [BankSubjectScrub.TransactionTextTarget] = 1,
+                [BankSubjectScrub.MatchEvidenceTarget] = 1, [BankSubjectRequestService.IbanHashTarget] = 1,
+            }, "satır yalnız kanıt kaydında, bir kez sayılır");
+    }
+
+    [Fact]
     public async Task Silme_baska_ozetin_hareketinin_IBAN_onerisine_dokunmaz()
     {
         // (koruma) Kural yalnız talebin özetinden gelen hareketlerin satırlarına: başka IBAN'ın bağı ve ondan doğan öneri kalır,
