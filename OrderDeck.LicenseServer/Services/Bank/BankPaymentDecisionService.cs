@@ -104,7 +104,10 @@ public enum BankEvaluationOutcome
 /// nedenler, <c>WouldAutoApprove</c> (Karar 19: <c>Awaiting</c>'de kuralın sonucu, <c>Unmatched</c> ve <c>ClosedByReceipt</c>'te
 /// yanlış, <c>Excluded</c>'da boş), <c>RuleVersion</c>; kuralı hesaplayan dallarda tutar kuralının kendi seçimi
 /// (<see cref="PersonExpectations.RulePick"/>; tek seçimde <c>ExpectationId</c>) ve <c>OrderSetReliable</c> (varsayılan seçimin
-/// kümesi, Karar 9; öneri yoksa boş), öbürlerinde bunlar boş. <c>DetailsJson</c> <c>{expectations:[{id, version, remaining}],
+/// kümesi, Karar 9; öneri yoksa boş), öbürlerinde bunlar boş, satırın önerisi dolu olsa da: Karar 9'un "öneri varken dolu" kuralı
+/// yalnız kuralı hesaplayan dallarda geçerlidir (<c>ClosedByReceipt</c>, (5)'in <c>Unmatched</c>'i ve <c>Excluded</c> soru değildir,
+/// "Evet" ve kart yoktur). Olayı okuyan ölçüm <c>WpfCustomerId</c> doluysa <c>OrderSetReliable</c>'ın da dolu olduğunu varsaymaz.
+/// <c>DetailsJson</c> <c>{expectations:[{id, version, remaining}],
 /// requested, receiptPaymentId, gapId}</c>: <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
 /// (6)'da doğrulanmamış planın dekontu), öbür dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>

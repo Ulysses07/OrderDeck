@@ -480,7 +480,8 @@ public sealed class BankPaymentDecisionServiceTests
     /// açıklamada yok: bağ doğrulanmamış, kurulmaz; gap açık kalır, satır <c>Awaiting</c>, <c>PaymentId</c> boş, koşul 8 tutmaz
     /// (<c>ReceiptOtherCustomer</c>), dekont olayın <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de. Öneri dekontun kişisiyse bağ
     /// doğrulanmıştır: bağ, gap kapanışı ve IBAN (<c>HumanApproval</c>) kararla aynı kayıtta, <c>ClosedByReceipt</c>,
-    /// <c>WouldAutoApprove</c> yanlış (Karar 19); dekont satırın kendisinde, olayın dekont alanları boş.</summary>
+    /// <c>WouldAutoApprove</c> yanlış (Karar 19), <c>OrderSetReliable</c> öneri dolu olsa da boş (kural hesaplanmaz); dekont satırın
+    /// kendisinde, olayın dekont alanları boş.</summary>
     [Fact]
     public async Task Dogrulanmamis_tek_aday_gap_baglanmaz_ReceiptOtherCustomer()
     {
@@ -548,6 +549,7 @@ public sealed class BankPaymentDecisionServiceTests
         var closedEvent = await kit.EventAsync(verified.Id);
         (closedEvent.WouldAutoApprove, closedEvent.AskReasons, closedEvent.WpfCustomerId)
             .Should().Be(((bool?)false, (string?)null, (Guid?)named));
+        closedEvent.OrderSetReliable.Should().BeNull("kural hesaplanmaz: öneri dolu olsa da ölçüm değeri boş, Karar 9 soran dallarda");
         var closedDetails = ReadDetails(closedEvent);
         (closedDetails.ReceiptPaymentId, closedDetails.GapId)
             .Should().Be(((Guid?)null, (Guid?)null), "doğrulanmış dekont satırın kendisinde");
@@ -557,8 +559,11 @@ public sealed class BankPaymentDecisionServiceTests
     /// bağlamış. Öneri dekontun kişisi (<c>ConfirmedByHuman</c>): bağ doğrulanmış, <c>ClosedByReceipt</c>, alanlar aynı, dekont gap'e
     /// dönmez. Başka kişinin dekontu yalnız tutar ve zamanla (<c>Contradicted</c>): aynı kayıtta bağ çözülür (dekont, gerçek müşteri,
     /// karar anı ve IBAN işareti boş, dekont <c>UnlinkedByAdmin</c> gap'iyle açık), hesap yazılır, satır <c>Awaiting</c>; dekont olayın
-    /// <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, nedenlerde <c>ReceiptOtherCustomer</c>. Hiçbir yolda <c>PaymentId</c>'li
-    /// <c>Awaiting</c> satır yok.</summary>
+    /// <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, nedenlerde <c>ReceiptOtherCustomer</c>. Tutar ve zaman bağı IBAN
+    /// öğretmediği için IBAN işareti orada zaten boştur; işaretin boşalmasını plan dışı bir kol sınar: yönetici elle eşlemiş (öneri yok,
+    /// <c>ManualOnly</c>; IBAN öğretildi, karar işaretli), sayfanın denetim satırı yazılamamış, onay işi aynı müşterinin dekontunu
+    /// iliştirmiş. Bağ doğrulanmış değildir (durum, gönderen adı ve denetim tutmaz): çözülür, işaret de boşalır. Hiçbir yolda
+    /// <c>PaymentId</c>'li <c>Awaiting</c> satır yok.</summary>
     [Fact]
     public async Task Onceden_dogrulanmis_bag_ClosedByReceipt_dogrulanmamis_bag_cozulur_Awaiting()
     {
@@ -622,6 +627,35 @@ public sealed class BankPaymentDecisionServiceTests
         (resolvedEvent.WpfCustomerId, resolvedEvent.AskReasons).Should().Be(((Guid?)named, resolved.AskReasons));
         var details = ReadDetails(resolvedEvent);
         (details.ReceiptPaymentId, details.GapId).Should().Be(((Guid?)othersReceipt.Id, (Guid?)gap.Id));
+
+        // Plan dışı kol (inceleme): yalnız tutar ve zamanla kurulan bağ IBAN öğretmez, yukarıda karar işareti zaten boştu. İşaretin
+        // boşalmasını bu kol sınar: sink düşmüşken yönetici elle eşledi (öneri yok, ManualOnly; IBAN öğretildi, karar işaretli),
+        // sayfanın BankMatchManual denetimi yazılamadı, onay işi aynı müşterinin dekontunu iliştirdi.
+        var unaudited = kit.AddTx("EFT GELEN", amount: 480m, hash: NewHash());
+        await kit.ManualMatchAsync(unaudited.Id, other);
+        var unauditedReceipt = kit.AddReceipt(other, 480m, unaudited.OccurredAt.AddMinutes(10));
+        await kit.ApproveAsync(unauditedReceipt);
+        var unauditedBefore = await kit.RowAsync(unaudited.Id);
+        unauditedBefore.Should().BeEquivalentTo(new
+        {
+            PaymentId = (Guid?)unauditedReceipt.Id,
+            ActualWpfCustomerId = (Guid?)other,
+            Status = PaymentMatchStatus.ManualOnly,
+            Decision = PaymentMatchDecision.None,
+        }, "ön koşul: dekont denetimi yazılamamış yönetici kararına iliştirildi");
+        unauditedBefore.IbanConfirmedAt.Should().NotBeNull("ön koşul: elle eşleme IBAN'ı öğretti, karar işaretli");
+
+        (await kit.EvaluateAsync(unaudited)).Should().Be(BankEvaluationOutcome.Awaiting);
+
+        (await kit.RowAsync(unaudited.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            PaymentId = (Guid?)null,
+            ActualWpfCustomerId = (Guid?)null,
+            DecidedAt = (DateTimeOffset?)null,
+            IbanConfirmedAt = (DateTimeOffset?)null,
+        }, "denetimsiz karar doğrulama değildir: bağ çözülür, kararın IBAN işareti de boşalır");
+        (await kit.GapAsync(unauditedReceipt.Id)).Reason.Should().Be(PaymentMatchGapReason.UnlinkedByAdmin);
         (await kit.RowsAsync()).Should().NotContain(m => m.Decision == PaymentMatchDecision.Awaiting && m.PaymentId != null,
             "PaymentId'si dolu satır hiçbir yolda soru olmaz");
     }
