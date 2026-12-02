@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -1981,6 +1982,69 @@ public sealed class PaymentMatchReconcilerTests
         (await db.CustomerIbanMemories.CountAsync()).Should().Be(0, "kaldırma hafıza satırını siler");
     }
 
+    [Fact]
+    public async Task Kaldirmanin_yeniden_denemesinde_arada_karar_katmanina_giren_satir_cakisma_degil_karar_katmani_mesajiyla_reddedilir()
+    {
+        // Kaldırmada karar katmanı denetimi insan kararının karşılaştırmasından önce gelir (DecisionLayerMessage'ın özeti): yeniden
+        // denemede arada karar katmanına giren satır ConflictMessage'ı ("sayfayı yenileyip yeniden deneyin") değil DecisionLayerMessage'ı
+        // alır; yenilemek işe yaramaz, satır artık panelden yönetilir. Sıra yalnız değerlendirme insan kararının alanlarını değiştirince
+        // fark eder; burada Karar 4(4)'ün doğrulanmamış kolu. Gölge yolu dekontu yalnız tutar ve zamanla bağlamış; kaldırmanın ilk
+        // denemesi bu bağı okur, kaydından hemen önce değerlendirme (ör. taramanın 1b'si) dekontu gap'e döndürür, karar alanlarını
+        // boşaltır, satırı Awaiting yapar (BankPaymentDecisionService.UnlinkAndAskAsync; ayrı bağlamın yazısıyla benzetilir). İlk kayıt
+        // düşer, yeniden deneme reddeder ve hiçbir şey yazmaz: değerlendirmenin bıraktığı satır (jetonu dahil), gap ve IBAN bağı kalır.
+        var root = new InMemoryDatabaseRoot(); var name = $"recon-{Guid.NewGuid():N}";
+        LicenseDbContext Shared(IInterceptor? interceptor = null)
+        {
+            var options = new DbContextOptionsBuilder<LicenseDbContext>().UseInMemoryDatabase(name, root);
+            if (interceptor is not null) options.AddInterceptors(interceptor);
+            return new LicenseDbContext(options.Options);
+        }
+        static async Task<(PaymentMatch Row, List<PaymentMatchGap> Gaps, List<CustomerIbanMemory> Bonds)> StateAsync(
+            LicenseDbContext ctx, BankTransaction t)
+            => (await RowAsync(ctx, t), await ctx.PaymentMatchGaps.AsNoTracking().ToListAsync(),
+                await ctx.CustomerIbanMemories.AsNoTracking().ToListAsync());
+        using var db = Shared(); var s = SeedShopper(db);
+        var when = DateTimeOffset.UtcNow.AddHours(-2);
+        var tx = Tx(db, s.LicenseId, 455m, when, "EFT GELEN", Hasher.HashIban(BankHasherTests.TestIban()));
+        var recon = Recon(db);
+        await recon.Matcher.MatchAsync(tx, CancellationToken.None);
+        await recon.ReconcileApprovalAsync(Approved(db, s.LicenseId, s.ShopperId, tx.Amount, when.AddMinutes(10)), CancellationToken.None);
+        var linked = await RowAsync(db, tx);
+        (linked.Decision, linked.Status, linked.ActualWpfCustomerId, linked.IbanConfirmedAt).Should().Be(
+            (PaymentMatchDecision.None, PaymentMatchStatus.ManualOnly, (Guid?)s.WpfCustomerId, (DateTimeOffset?)null),
+            "ön koşul: değerlendirilmemiş satırda doğrulanmamış dekont bağı");
+        linked.PaymentId.Should().NotBeNull();
+        (PaymentMatch Row, List<PaymentMatchGap> Gaps, List<CustomerIbanMemory> Bonds)? evaluated = null;
+        var race = new UnmatchSaveConflict(async () =>
+        {
+            // Değerlendirmenin tek kaydı: dekont gap'e döner, karar alanları boşalır, hesap yazılır, satır sorulur; jeton ilerler.
+            using var evaluation = Shared();
+            var evaluator = Recon(evaluation);
+            var row = await evaluation.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id);
+            await evaluator.ReturnPaymentsToGapsAsync(s.LicenseId, [row.PaymentId!.Value], CancellationToken.None);
+            row.PaymentId = null; row.ActualWpfCustomerId = null; row.DecidedAt = null; row.IbanConfirmedAt = null;
+            PaymentMatcher.Apply(row, await evaluator.Matcher.ComputeAsync(tx, null, CancellationToken.None));
+            row.Decision = PaymentMatchDecision.Awaiting; row.DecisionRevision = 1;
+            await evaluation.SaveChangesAsync();
+            evaluated = await StateAsync(evaluation, tx);
+        });
+        using var admin = Shared(race);
+        var log = new LogRecorder<PaymentMatchReconciler>();
+
+        var act = () => Recon(admin, log).UnmatchAsync(s.LicenseId, tx.Id, CancellationToken.None);
+
+        (await act.Should().ThrowAsync<ObifinValidationException>()).Which.Message.Should().Be(
+            PaymentMatchReconciler.DecisionLayerMessage, "insan kararı ilk denemenin gördüğünden farklı, ama satır karar katmanında");
+        race.Fired.Should().Be(1);
+        log.Entries.Should().Contain(e => e.Message.Contains("yeniden deneniyor"), "red yeniden denemeden gelir");
+        var expected = evaluated!.Value;
+        expected.Gaps.Should().ContainSingle("ön koşul: değerlendirme dekontu gap'e döndürdü");
+        var final = await StateAsync(db, tx);
+        final.Row.Should().BeEquivalentTo(expected.Row, o => o.Excluding(m => m.BankTransaction), "satır değişmez, jetonu da");
+        final.Gaps.Should().BeEquivalentTo(expected.Gaps, o => o.Excluding(g => g.License), "gap değişmez, ikincisi yazılmaz");
+        final.Bonds.Should().BeEquivalentTo(expected.Bonds, o => o.Excluding(m => m.License), "IBAN bağı değişmez");
+    }
+
     // ---- Plan ve bağ (S3a Görev 9): değerlendirme gap çözümünün seçimini yazmadan okur, doğrulanmış bağı kendi kaydında kurar ----
 
     [Fact]
@@ -2248,6 +2312,28 @@ public sealed class PaymentMatchReconcilerTests
                          && e.OriginalValues.GetValue<DateTimeOffset?>(nameof(PaymentMatch.DecidedAt)) is not null))
                 Rows.Add(new UnmatchWrite(e.Entity.BankTransactionId, e.Entity.MatcherVersion, e.Entity.SupportedByIbanMemory));
             return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    /// <summary>Kaldırmanın kendi kaydından (insan kararı kalkan satır: karar anı dolu → boş) hemen önce öteki bağlamın yazısını
+    /// koşturur, sonra o kaydı jeton çakışmasıyla düşürür; bir kez. InMemory jetonu uygular ama işlemsel değildir: düşen kaydın
+    /// eklediği gap depoda kalırdı (SQL Server'da kayıt bütünüyle geri alınır); kayıt burada hiç koşmaz.</summary>
+    private sealed class UnmatchSaveConflict(Func<Task> interleave) : SaveChangesInterceptor
+    {
+        public int Fired { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Fired == 0 && eventData.Context!.ChangeTracker.Entries<PaymentMatch>().Any(e => e.State == EntityState.Modified
+                    && e.Entity.DecidedAt is null
+                    && e.OriginalValues.GetValue<DateTimeOffset?>(nameof(PaymentMatch.DecidedAt)) is not null))
+            {
+                Fired++;
+                await interleave();
+                throw new DbUpdateConcurrencyException("Jeton çakışması benzetimi");
+            }
+            return result;
         }
     }
 }
