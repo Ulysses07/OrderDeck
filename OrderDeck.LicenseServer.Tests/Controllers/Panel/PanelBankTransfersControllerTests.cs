@@ -40,7 +40,8 @@ public sealed class BankTransfersApiFactory : ApiFactory
 /// ama <c>enabled</c> değilken yalnız ödeme alanlarıyla döner; hash, RawJson ve gönderen adı hiç dönmez, açıklama maskelidir.
 /// Nedenlerin kodları satırdan, metin değişkenleri ve ilk değerlendirmenin dekontu hareketin son <c>Evaluated</c>/<c>Reevaluated</c>
 /// olayındandır. Satır dönen liste <c>ListViewed</c> yazar. Panel lisansı kiracının bağlantılı ya da <c>Since</c>'li lisanslarının en
-/// eskisidir. Seçici, <c>requests</c> ve karar uçları yalnız <c>enabled</c>'da 200, öbür hâllerde 409; karar uçlarının 409 ayrımı,
+/// eskisidir. Seçici, <c>requests</c> ve karar uçları yalnız <c>enabled</c>'da 200, öbür hâllerde 409 (karar servisi hâli kendi
+/// denemesinde de okur; o kol servis doğrudan çağrılarak sınanır); karar uçlarının 409 ayrımı,
 /// aynı <c>requestId</c>'nin ilk yanıtı, gerekçe ve not kuralları ve olayın aktörü burada, eşzamanlılıkları
 /// <see cref="PanelBankTransferDecisionConcurrencyTests"/>'te (SQL Server). Tohumlar üretilir (kimlik, kullanıcı adı, ad, IBAN, özet);
 /// "enabled" hâlini sınayan her test önce kapının gerçek hâlini (<see cref="BankQuestionGate.ReadAsync"/>) iddia eder.
@@ -984,6 +985,68 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         }
         (await DecisionRawAsync(stranger.Client, strangerTx.Id, uc, revision: 1)).StatusCode
             .Should().Be(HttpStatusCode.OK, "ön koşul: başka kiracı kendi hareketine karar verir");
+    }
+
+    /// <summary>Servis hâli kendi denemesinde yeniden okur (§2.7, Karar 16; KVKK K-6): uçun kapısıyla karar arasında bağlantı
+    /// durdurulur ya da sorular kapanırsa karar yazılmaz. Uç kapısı bu hâllerde önce 409 döndüğü için bu kol yalnız servis doğrudan
+    /// çağrılınca görünür: <c>stopped</c>'ta (bayrak açık, bağlantı durdurulmuş ya da silinmiş)
+    /// <see cref="BankDecisionReplyKind.MatchingStopped"/>, <c>off</c>'ta <see cref="BankDecisionReplyKind.QuestionsOff"/>; yanıtta
+    /// kararın alanları boş, satır (karar, revizyon, jeton dahil) ve olaylar değişmez. Aynı kurulum <c>enabled</c>'da yazar: sonuç
+    /// kurulumdan değil hâlden gelir.</summary>
+    [Theory]
+    [InlineData("decline")]
+    [InlineData("dismiss")]
+    [InlineData("restore")]
+    public async Task Servis_hali_denemesinde_yeniden_okur_stopped_MatchingStopped_off_QuestionsOff_yazmaz(string uc)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var from = uc == "restore" ? PaymentMatchDecision.Dismissed : PaymentMatchDecision.Awaiting;
+        var tenant = await TenantAsync();
+
+        async Task<BankDecisionReply> DecideDirectAsync(Guid license, Guid txId)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var decisions = scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>();
+            var actor = new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
+            var requestId = Guid.NewGuid();
+            return uc switch
+            {
+                "decline" => await decisions.DeclineAsync(license, txId, 1, requestId, actor, CancellationToken.None),
+                "dismiss" => await decisions.DismissAsync(license, txId, 1, requestId, BankDismissReason.OwnTransfer, null, actor,
+                    CancellationToken.None),
+                _ => await decisions.RestoreAsync(license, txId, 1, requestId, actor, CancellationToken.None),
+            };
+        }
+
+        var cases = new (string Hal, bool Flag, ObifinConnectionStatus? Connection, BankQuestionState State,
+            BankDecisionReplyKind Kind)[]
+        {
+            ("bağlantı durdurulmuş", true, ObifinConnectionStatus.Disabled, BankQuestionState.Stopped,
+                BankDecisionReplyKind.MatchingStopped),
+            ("bağlantı silinmiş, bayrak açık", true, null, BankQuestionState.Stopped, BankDecisionReplyKind.MatchingStopped),
+            ("bayrak kapalı", false, ObifinConnectionStatus.Verified, BankQuestionState.Off, BankDecisionReplyKind.QuestionsOff),
+            ("enabled", true, ObifinConnectionStatus.Verified, BankQuestionState.Enabled, BankDecisionReplyKind.Ok),
+        };
+        foreach (var c in cases)
+        {
+            var license = await AddLicenseAsync(tenant.CustomerId, c.Flag, connection: c.Connection);
+            (await GateAsync(license)).Should().Be(c.State, "ön koşul: {0}", c.Hal);
+            var tx = await AddTransferAsync(license, from, now.AddHours(-1),
+                row: m => m.DismissReason = from == PaymentMatchDecision.Dismissed ? BankDismissReason.Refund : null);
+            var before = await RowAsync(tx.Id);
+
+            var reply = await DecideDirectAsync(license, tx.Id);
+
+            if (c.Kind == BankDecisionReplyKind.Ok)
+            {
+                reply.Kind.Should().Be(BankDecisionReplyKind.Ok, "kontrol: aynı kurulum enabled'da yazar");
+                (await DecisionEventsAsync(tx.Id)).Should().ContainSingle("kontrol");
+                continue;
+            }
+            reply.Should().Be(new BankDecisionReply(c.Kind, null, null, null, null), c.Hal);
+            (await RowAsync(tx.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), c.Hal);
+            (await DecisionEventsAsync(tx.Id)).Should().BeEmpty(c.Hal);
+        }
     }
 
     /// <summary>"Hayır" (§6 decline, Karar 19): satır <c>Unmatched</c>, revizyon +1, <c>DecidedVia</c> çağıranın yüzeyi; öneri alanları

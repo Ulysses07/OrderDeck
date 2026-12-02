@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -26,7 +27,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <c>already-decided</c> alır; tek olay. (2) Revizyon aynı, jeton değişmişse (saklama işinin kanıt boşaltması) kayıt bir kez taze
 /// satırla yeniden denenir; ikinci çakışmada 409 <c>stale</c>, hiçbir şey yazılmaz. (3) Aynı <c>requestId</c>'li iki istek: ikincisi
 /// ilkinin kaydından önce biter, ilki jetonda düşer ve yeniden denemede kendi isteğinin olayını bulur; ikisi de 200 ve aynı yanıt,
-/// tek olay. (4) Aynı IBAN'a iki "Hayır": IBAN durumunun ilk eklemesi tekil indekste (2601) düşer, yeniden deneme var olan satırı
+/// tek olay. İlkinin commit'i ikincinin iki okuması (satır, olay) arasına düşerse ikinci eski satırı ve ilkinin olayını görür, yine
+/// 200 ve ilk yanıt: Karar 6'nın sırasını bu sabitler (ters sırada 409 <c>already-decided</c> alırdı; <see cref="ReplayReadWindow"/>).
+/// (4) Aynı IBAN'a iki "Hayır": IBAN durumunun ilk eklemesi tekil indekste (2601) düşer, yeniden deneme var olan satırı
 /// işaretler. (5) "Hayır" ile değerlendirmenin son havale yazımı aynı IBAN durumunda çarpışır; iki yönde de ikisi kalır. (6) "Hayır"
 /// denmiş havale dekont onayıyla kapanmaz (bağdaştırıcı karar katmanındaki hareketi aday saymaz). Yarışlar sıraya dayanır
 /// (<see cref="RaceSaveHook"/>; paylaşımlı karar kilitleri birbirini beklemez); sekiz istek gerçekten eşzamanlıdır, ısınma turu ilk
@@ -169,6 +172,59 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
         var expected = new BankDecisionResultDto("unmatched", 2);
         (await first.Content.ReadFromJsonAsync<BankDecisionResultDto>()).Should().Be(expected);
         (await second.Content.ReadFromJsonAsync<BankDecisionResultDto>()).Should().Be(expected, "ikisi de ilk yanıtı alır");
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.DecisionRevision).Should().Be((PaymentMatchDecision.Unmatched, 2));
+        (await EventsAsync(tx.Id)).Should().ContainSingle().Which.Should().BeEquivalentTo(new
+        {
+            Action = BankDecisionActions.Declined,
+            RequestId = (Guid?)requestId,
+        });
+    }
+
+    /// <summary>Karar 6'nın sırası (önce satır, sonra bu isteğin olayı): yinelenen istek ilkinin commit'ini iki okuması arasında
+    /// görür. İlk istek kaydının başında tutulur (satırı ve olayı henüz yazılmadı); yineleme kararın iki okumasından birincisini
+    /// bitirir, ikincisinin önünde durur (<see cref="ReplayReadWindow"/>, okuma sırasına bakmaz); ilk istek yazar ve commit eder,
+    /// yineleme öbür okumayı ancak ondan sonra yapar. Satır önce okunduğu için yineleme eski satırı ve ilkinin olayını görür: 200 ve
+    /// ilk yanıt, hiçbir şey yazmaz. Sıra ters olsaydı olayı göremez, kararlı satırı görür ve kendi yanıtına 409
+    /// <c>already-decided</c> alırdı.</summary>
+    [Fact]
+    public async Task Ayni_requestIdli_ikinci_Hayir_ilkinin_commitini_iki_okuma_arasinda_gorurse_200_ilk_yanit_tek_Declined()
+    {
+        var s = await SeedAsync();
+        var tx = await AddProposedAsync(s, DateTimeOffset.UtcNow.AddHours(-1));
+        var requestId = Guid.NewGuid();
+        var replay = NewClient(s.Jwt);
+        var window = _factory.Window;
+        Task<HttpResponseMessage>? second = null;
+        var firedOnDecline = false;
+        _factory.Hook.Once(async saving =>
+        {
+            firedOnDecline = saving.ChangeTracker.Entries<BankDecisionEvent>()
+                .Any(e => e.State == EntityState.Added && e.Entity.Action == BankDecisionActions.Declined);
+            // WPF'in dayanıklılık katmanı aynı POST'u yineler. İlki ancak yineleme iki okumasının arasına varınca yazar (yineleme
+            // oraya varmadan biterse de bırakılır; iddialar düşer).
+            window.Arm(saving, tx.Id, requestId);
+            second = DeclineAsync(replay, tx.Id, revision: 1, requestId);
+            await Task.WhenAny(window.BetweenReads, second);
+        });
+
+        var first = await DeclineAsync(s.Client, tx.Id, revision: 1, requestId);
+        // İlk istek commit etmeden bittiyse yineleme pencerede asılı kalmasın.
+        window.Release();
+        second.Should().NotBeNull("kanca ilk isteğin kaydında tetiklenmeli");
+        var replayed = await second!;
+        window.Disarm();
+
+        firedOnDecline.Should().BeTrue("kanca ilk isteğin karar kaydında tetiklenmeli");
+        window.SecondReadAfterCommit.Should().BeTrue("ilkinin commit'i yinelemenin iki okuması arasına düşmeli");
+        first.StatusCode.Should().Be(HttpStatusCode.OK, await first.Content.ReadAsStringAsync());
+        replayed.StatusCode.Should().Be(HttpStatusCode.OK,
+            "yineleme satırı commit'ten önce, kendi isteğinin olayını sonra okudu; kendi yanıtına 409 almaz: "
+            + await replayed.Content.ReadAsStringAsync());
+        var expected = new BankDecisionResultDto("unmatched", 2);
+        (await first.Content.ReadFromJsonAsync<BankDecisionResultDto>()).Should().Be(expected);
+        (await replayed.Content.ReadFromJsonAsync<BankDecisionResultDto>()).Should().Be(expected, "ikisi de ilk yanıtı alır");
+        _factory.Hook.ConcurrencyFailures.Should().Be(0, "ilkinin kaydı çakışmadı; yineleme yazmaya hiç girişmedi");
         var row = await RowAsync(tx.Id);
         (row.Decision, row.DecisionRevision).Should().Be((PaymentMatchDecision.Unmatched, 2));
         (await EventsAsync(tx.Id)).Should().ContainSingle().Which.Should().BeEquivalentTo(new
@@ -509,14 +565,87 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
     private Task<List<BankIbanState>> IbanStatesAsync(Guid license) =>
         WithDbAsync(db => db.BankIbanStates.AsNoTracking().Where(x => x.LicenseId == license).ToListAsync());
 
-    /// <summary><see cref="RelationalApiFactory"/> + paylaşılan yarış kancası ve düşen kayıtların SQL Server hata numaraları.</summary>
+    /// <summary><see cref="RelationalApiFactory"/> + paylaşılan yarış kancası, düşen kayıtların SQL Server hata numaraları ve
+    /// yinelenen isteğin okuma penceresi.</summary>
     private sealed class DecisionApiFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public RaceSaveHook Hook { get; } = new();
 
         public FailedSaves Failures { get; } = new();
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Failures);
+        public ReplayReadWindow Window { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(Hook, Failures, Window);
+    }
+
+    /// <summary>
+    /// Karar 6'nın penceresi: <see cref="Arm"/>'dan sonra ilk istek DIŞINDAKİ bağlamın, kararın iki okumasından (hareketin satırı,
+    /// bu istek kimliğinin olayı) İKİNCİSİNİ ilk isteğin işlemi commit edene dek bekletir. Okuma sırasına bakmaz: hangisi önce gelirse
+    /// commit'ten önce, öbürü commit'ten sonra koşar; sıra ters çevrilse test düşer. Commit'i yalnız ilk isteğin bağlamı işaretler.
+    /// Kurulmamışken her komutu olduğu gibi geçirir.
+    /// </summary>
+    private sealed class ReplayReadWindow : DbCommandInterceptor, IDbTransactionInterceptor
+    {
+        private readonly TaskCompletionSource _between = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DbContext? _first;
+        private Guid _txId;
+        private Guid _requestId;
+        private int _reads;
+        private int _committedByFirst;
+        private int _secondReadAfterCommit;
+
+        /// <summary>Yineleme birinci okumasını bitirdi, ikincisinin önünde bekliyor.</summary>
+        public Task BetweenReads => _between.Task;
+
+        /// <summary>Yinelemenin ikinci okuması ilk isteğin commit'inden sonra koştu (güvenlik bırakmasından sonra değil).</summary>
+        public bool SecondReadAfterCommit => Volatile.Read(ref _secondReadAfterCommit) == 1;
+
+        /// <summary>Pencereyi kurar: <paramref name="first"/> kaydı tutulan ilk isteğin bağlamı.</summary>
+        public void Arm(DbContext first, Guid txId, Guid requestId)
+        {
+            _txId = txId;
+            _requestId = requestId;
+            Volatile.Write(ref _first, first);
+        }
+
+        /// <summary>Güvenlik: ilk istek commit etmeden bittiyse bekleyen yinelemeyi bırakır (test asılı kalmaz, iddialar düşer).</summary>
+        public void Release() => _committed.TrySetResult();
+
+        public void Disarm() => Volatile.Write(ref _first, null);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _first) is { } first && !ReferenceEquals(eventData.Context, first) && IsDecisionRead(command)
+                && Interlocked.Increment(ref _reads) == 2)
+            {
+                _between.TrySetResult();
+                await _committed.Task;
+                Volatile.Write(ref _secondReadAfterCommit, Volatile.Read(ref _committedByFirst));
+            }
+            return result;
+        }
+
+        public Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _first) is { } first && ReferenceEquals(eventData.Context, first))
+            {
+                Volatile.Write(ref _committedByFirst, 1);
+                _committed.TrySetResult();
+            }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Kararın iki okumasından biri: hareketin satırı (hareket Id'si parametresiyle) ya da bu istek kimliğinin olayı.</summary>
+        private bool IsDecisionRead(DbCommand command) =>
+            (command.CommandText.Contains("FROM [PaymentMatches]", StringComparison.Ordinal) && Carries(command, _txId))
+            || (command.CommandText.Contains("FROM [BankDecisionEvents]", StringComparison.Ordinal) && Carries(command, _requestId));
+
+        private static bool Carries(DbCommand command, Guid value) =>
+            command.Parameters.Cast<DbParameter>().Any(p => p.Value is Guid id && id == value);
     }
 
     /// <summary>Düşen kayıtların SQL Server hata numaraları, eşzamanlı isteklerden (jeton çakışması bu olaya uğramaz).</summary>
