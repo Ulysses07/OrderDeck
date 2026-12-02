@@ -325,8 +325,9 @@ public sealed class ShopperPurgeService
         //       için yukarıdaki kurallara takılmaz; hareketin metni silindiğinden tarama da onu yeniden hesaplamaz, öneri kalırdı.
         //       Kural kimlik kuralından SONRA, özetin kalan bağının müşterisine giden öneriye dokunmadan: kararsız satırda öneri,
         //       kararlı satırda (kişinin dekontu havaleyi TT'ye ya da IG'ye bağlamış; başka bir kişiye karar da) yalnız öneri
-        //       alanları boşalır, karar ve ölçüm kalır. Açıklama silindiği için yeniden hesap yok. Karar katmanındaki satır kalır
-        //       (Karar 7; silmenin o soruyu ne yapacağı S3a'da kararlaştırılır).
+        //       alanları boşalır, karar ve ölçüm kalır. Açıklama silindiği için yeniden hesap yok. Karar katmanındaki satırda da
+        //       (madde 11, S3a): soru kalır, önerisiz sorulur (soruda nedenler önerisiz alt kümeye iner, revizyon bir artar;
+        //       yeniden denemede tazelenen satıra bir kez); kimlik kuralının karar satırı S4'te.
         //     - Dışlanan hareket (kod ya da TL/TRY dışı para birimi, PaymentMatcher.IsExcluded) kullanıcı adı aramasına girmez:
         //       eşleştirici ona öneri ve kullanıcı adı kanıtı yazmaz ("excluded:{neden}"). Açıklaması yalnız silinen bir bağın
         //       özetinden geliyorsa burada gider, yoksa eşleşmeyen açıklamanın saklamasıyla (BankDataRetentionJob 3. adım,

@@ -229,7 +229,8 @@ public sealed class BankSubjectRequestService
     /// kanıtın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır yeniden hesaplanmaz, öneri yok
     /// kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
     /// (<see cref="PaymentMatchReconciler.ReevaluateUndecidedAsync"/>) açıklaması silinmiş harekete dokunmaz. Karar katmanındaki
-    /// satırın önerisi kalır (Karar 7; silmenin o soruyu ne yapacağı S3a'da kararlaştırılır).</item>
+    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur (soruda nedenler önerisiz alt kümeye iner, revizyon bir artar);
+    /// kimlik kuralının karar satırı S4'te.</item>
     /// <item>Kararın müşterisi boşalan havalenin elle eşleme denetim satırında o müşterinin (ve ona birleştirilmiş kopyaların)
     /// kimliği silinir (<see cref="BankSubjectScrub.ManualMatchAudit"/>); kişinin başka havalelerinin satırı kalır (talep bu IBAN'ın
     /// verisidir).</item>
@@ -313,7 +314,7 @@ public sealed class BankSubjectRequestService
         foreach (var m in evidenceOnly) BankSubjectScrub.MatchEvidence(m, now);
         // S2b planı Karar 7: kimlik kuralından SONRA aynı hareketlerin bütün satırlarında IBAN'dan türeyen öneri de gider
         // (kişinin öbür satırına ya da kopyadaki bağın asıl kaydına giden öneri kimlik kuralına takılmaz): kararsız ve kararlı
-        // satırda, karar katmanı hariç. İz kanıtın okunduğu hâlinden: kimlik kuralı kanıtı az önce boşalttı.
+        // satırda, karar katmanındaki satırda da (madde 11). İz kanıtın okunduğu hâlinden: kimlik kuralı kanıtı az önce boşalttı.
         // Talep özetin bütün bağlarını siler: kalan bağ yok. Açıklama da silindiği için satır yeniden hesaplanmaz, öneri yok kalır.
         var ibanDerived = matches.Select(m => (Match: m, Target: BankSubjectScrub.IbanDerivedProposal(_db, m, [], now)))
             .Where(x => x.Target is not null).ToList();

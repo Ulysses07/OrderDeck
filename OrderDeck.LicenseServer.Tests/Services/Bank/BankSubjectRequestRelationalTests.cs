@@ -156,4 +156,92 @@ public sealed class BankSubjectRequestRelationalTests : IAsyncLifetime
             .Where(a => a.Id == ofSubject.Id || a.Id == ofCopy.Id || a.Id == ofOther.Id).ToDictionaryAsync(a => a.Id, a => a.Details);
         (audits[ofSubject.Id], audits[ofCopy.Id], audits[ofOther.Id]).Should().Be(((string?)null, (string?)null, ofOther.Details));
     }
+
+    [Fact]
+    public async Task IBAN_talebi_karar_katmanindaki_soruyu_birakir_oneriyi_bosaltir()
+    {
+        // Madde 11 gerçek SQL Server'da (göçlerle kurulmuş şema; karar ve nedenler metin sütunu): talebin silmesi yayıncının önündeki
+        // sorudaki IBAN'dan türeyen öneriyi boşaltır, soru kalır. Öneri bağın kişisinin öbür satırına (aynı grup), IBAN destekli;
+        // havale 4 günlük. Nedenler önerisiz alt kümeye iner (yaş kalır), revizyon bir artar, olay yazılmaz; satır imha kaydında bir
+        // kez.
+        var iban = BankHasherTests.TestIban();
+        Guid lic, rowId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var hasher = scope.ServiceProvider.GetRequiredService<BankHasher>();
+            var now = DateTimeOffset.UtcNow;
+            var customer = new Customer { Id = Guid.NewGuid(), Email = $"bs-{Guid.NewGuid():N}@example.test", Name = "Bs",
+                PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now };
+            lic = Guid.NewGuid();
+            db.Customers.Add(customer);
+            db.Licenses.Add(new License { Id = lic, CustomerId = customer.Id, LicenseKey = "bs-" + Guid.NewGuid().ToString("N")[..12],
+                SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1) });
+            var group = $"G-{Guid.NewGuid():N}";
+            var ig = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = lic, Platform = "instagram",
+                Username = "ornek_musteri34", GroupId = group, UpdatedAt = now.AddDays(-5) };
+            var tt = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = lic, Platform = "tiktok",
+                Username = "baska_hesap77", GroupId = group, UpdatedAt = now.AddDays(-5) };
+            db.WpfCustomerProjections.AddRange(ig, tt);
+            var tx = new BankTransaction
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, ObifinId = 1, ObifinAccountId = 6, BankaKodu = "qnb",
+                Direction = BankTransactionDirection.Incoming, Amount = 125.5m, Currency = "TL", OccurredAt = now.AddDays(-4),
+                FetchedAt = now.AddDays(-4), Description = "HAVALE ornek_musteri34", CounterpartyName = "Ad Soyad", RawJson = "{}",
+                CounterpartyIbanHash = hasher.HashIban(iban), CounterpartyIbanMasked = BankHasher.MaskIban(iban),
+                CounterpartyIbanHashValid = true,
+            };
+            db.BankTransactions.Add(tx);
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = tt.Id,
+                IbanHash = hasher.HashIban(iban)!, IbanMasked = BankHasher.MaskIban(iban), LearnedFrom = IbanMemorySource.HumanApproval,
+                CreatedAt = now.AddDays(-10) });
+            var row = new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, ProposedWpfCustomerId = ig.Id,
+                Layer = PaymentMatchLayer.UsernameInDescription, Confidence = PaymentMatcher.BothConfidence, SupportedByIbanMemory = true,
+                Evidence = $"username={BankTextNormalizer.UsernameKey(ig.Username)};iban-memory", Status = PaymentMatchStatus.Proposed,
+                MatcherVersion = PaymentMatcher.PersonLevelVersion, Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1,
+                AskReasons = BankAskReasons.Format([BankAskReason.IbanNotConfirmed, BankAskReason.TooOld]),
+                DecidedVia = BankDecisionSurface.Sink, CreatedAt = now.AddDays(-4), UpdatedAt = now.AddDays(-4),
+            };
+            rowId = row.Id;
+            db.PaymentMatches.Add(row);
+            await db.SaveChangesAsync();
+        }
+        Guid requestId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<BankSubjectRequestService>();
+            var request = await service.CreateAsync(scope.ServiceProvider.GetRequiredService<BankHasher>(), lic, iban,
+                BankSubjectRequestKind.Erasure, new DateOnly(2026, 10, 19), "yonetici-1", CancellationToken.None);
+            await service.VerifyAsync(request.Id, BankSubjectVerification.RegisteredContactAndBankDocument, "yonetici-1",
+                CancellationToken.None);
+            requestId = request.Id;
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var result = await scope.ServiceProvider.GetRequiredService<BankSubjectRequestService>()
+                .EraseAsync(requestId, "yonetici-1", CancellationToken.None);
+            result.Matches.Should().Be(1);
+        }
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var m = await vdb.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == rowId);
+        (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.SupportedByIbanMemory, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, false,
+                (string?)null), "soru kalır, silinen bağdan türeyen öneri gider");
+        (m.AskReasons, m.DecisionRevision, m.MatcherVersion).Should().Be(
+            (BankAskReasons.Format([BankAskReason.TooOld]), 2, (int?)PaymentMatcher.PersonLevelVersion),
+            "öneriden doğan neden gider, yaş kalır; revizyon bir artar, sürüm kalır");
+        (await vdb.BankDecisionEvents.AsNoTracking().AnyAsync(e => e.LicenseId == lic)).Should().BeFalse("olay yazılmaz");
+        (await vdb.DataDestructionRecords.AsNoTracking().Where(x => x.RequestId == requestId)
+                .ToDictionaryAsync(x => x.Target, x => x.RowCount))
+            .Should().BeEquivalentTo(new Dictionary<string, int>
+            {
+                [BankSubjectScrub.IbanMemoryTarget] = 1, [BankSubjectScrub.TransactionTextTarget] = 1,
+                [BankSubjectScrub.LinkedMatchTarget] = 1, [BankSubjectRequestService.IbanHashTarget] = 1,
+            }, "önerisi boşalan satır kimlik ve kanıt kaydında, bir kez sayılır");
+    }
 }

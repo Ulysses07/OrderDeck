@@ -1537,8 +1537,8 @@ public sealed class ShopperPurgeServiceTests
     }
 
     // ── S2b planı Karar 7 (sahip kararı 27.11.2026): silinen bağların özetinden gelen havalelerin IBAN'dan türeyen v2 önerisi de
-    //    boşalır (kararsız ve kararlı satırda; karar katmanı hariç); özetin kalan bağının müşterisine giden öneri ve IBAN izi
-    //    olmayan öneri kalır.
+    //    boşalır (kararsız ve kararlı satırda; karar katmanındaki satırda da, madde 11: soru kalır, önerisiz sorulur); özetin kalan
+    //    bağının müşterisine giden öneri ve IBAN izi olmayan öneri kalır.
 
     /// <summary>Görev 10 sondasının (i) durumu: kişinin IG ve TT satırı aynı grupta, bağ TT'de (özet <c>Hash</c>), shopper'ın
     /// bağlantısı TT'de. Özetten gelen havalenin açıklamasında IG'nin kullanıcı adı var.</summary>
@@ -1744,25 +1744,201 @@ public sealed class ShopperPurgeServiceTests
         afterPurge.Legacy.Should().BeEquivalentTo(before.Legacy);
     }
 
-    [Fact]
-    public async Task Silinen_bagin_ozetinden_dogan_IBAN_onerisi_karar_katmanindaki_satirda_kalir()
+    // ── Madde 11 (sahip kararı 30.11.2026; S3a planı Karar 11): kural yayıncının önündeki soruda da uygulanır. Soru kalır, önerisiz
+    //    sorulur; kural yazınca soruda nedenler §5.1'in önerisiz alt kümesine iner (yalnız ReceiptOtherCustomer ve TooOld kalır) ve
+    //    revizyon bir artar. Karar kalır, olay yazılmaz. Kimlik kuralının karar satırı S4'te.
+
+    /// <summary>Özetten gelen satırın IG'ye IBAN destekli v2 önerisi (<see cref="SeedRowFromHash"/>; kullanıcı adı ve IBAN aynı
+    /// kişide, katman kullanıcı adı).</summary>
+    private static PaymentMatch SeedIbanSupportedRowFromHash(LicenseDbContext db, SiblingBond s)
     {
-        // (koruma) Kural karar katmanına dokunmaz (S2b planı Karar 7): o sorunun IBAN destekli önerisi yayıncının önündedir, silmede
-        // ne olacağı S3a'da kararlaştırılır. Satır silmenin öbür kurallarına da takılmaz (ne bağlantının kimliğini ne TT'nin
-        // kullanıcı adını taşır): aynen kalır, kanıtı saklamanın sonraki koşusuna dek durur.
-        using var db = NewDb();
-        var s = SeedSiblingBond(db);
         var row = SeedRowFromHash(db, s, s.Ig, $"username={BankTextNormalizer.UsernameKey("ornek_musteri34")};iban-memory");
         row.Layer = PaymentMatchLayer.UsernameInDescription;
         row.Confidence = PaymentMatcher.BothConfidence;
         row.SupportedByIbanMemory = true;
-        row.Decision = PaymentMatchDecision.Awaiting;
+        return row;
+    }
+
+    /// <summary>Satırı değerlendirmenin yazdığı alanlarla karar katmanına alır: karar, ilk revizyon, nedenler, yüzey. Karar anını
+    /// değerlendirme yazmaz (S3a planı Karar 5); dekont bağı ve karar anı çağıranda.</summary>
+    private static void Decide(PaymentMatch row, PaymentMatchDecision decision, params BankAskReason[] reasons)
+    {
+        row.Decision = decision;
+        row.DecisionRevision = 1;
+        row.AskReasons = BankAskReasons.Format(reasons);
+        row.DecidedVia = BankDecisionSurface.Sink;
+    }
+
+    [Fact]
+    public async Task Silinen_bagin_ozetinden_dogan_IBAN_onerisi_karar_katmanindaki_satirda_bosalir_soru_kalir()
+    {
+        // Satır silmenin öbür kurallarına takılmaz (ne bağlantının kimliğini ne TT'nin kullanıcı adını taşır); yalnız IBAN'dan türeyen
+        // öneri kuralı yazar. S3a'nın sorusunda karar anı boş: kararsız kol (öneri, katman, güven, IBAN desteği ve kanıt gider). Soru
+        // kalır, önerisiz sorulur; öneriden doğan neden öneriyle gider, revizyon bir artar (bayat ekrandan bu öneriye verilecek
+        // "Evet" 409 alır). Karar kalır, olay yazılmaz, sürüm kalır; satır imha kaydında bir kez.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        Decide(row, PaymentMatchDecision.Awaiting, BankAskReason.IbanNotConfirmed);
         await db.SaveChangesAsync();
-        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
 
         await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
 
-        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id)).Should().BeEquivalentTo(before);
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.SupportedByIbanMemory, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, false,
+                (string?)null), "soru kalır, silinen bağdan türeyen öneri gider");
+        (m.AskReasons, m.DecisionRevision, m.MatcherVersion).Should().Be(
+            ((string?)null, 2, (int?)PaymentMatcher.PersonLevelVersion), "öneriden doğan neden gider, revizyon bir artar");
+        (await db.BankDecisionEvents.AsNoTracking().AnyAsync()).Should().BeFalse("karar değişmedi: olay yazılmaz");
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.LinkedMatchTarget)
+                .Select(r => r.RowCount).ToListAsync())
+            .Should().Equal([1], "önerisi boşalan satır kimlik ve kanıt kaydında, bir kez");
+        (await db.DataDestructionRecords.AsNoTracking().AnyAsync(r => r.Target == BankSubjectScrub.MatchEvidenceTarget))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Yalniz_adayli_soruda_kanit_bosalir_revizyon_artar()
+    {
+        // Ortak IBAN'da eşleştirici öneri yerine aday üretir (kanıt "iban-memory-shared:{n}", kişi sayısı); öneri yokken neden
+        // kanıttan doğar (IbanShared). Dar tekil (LicenseId, IbanHash) S3b'de düşer; InMemory onu uygulamaz, öbür kişinin bağı aynı
+        // özete tohumlanır. Silinen bağın izi yalnız kanıttadır: kanıt gider (satır yalnız kanıt kaydında), soru kalır, kanıttan
+        // doğan neden kanıtla gider, revizyon bir artar. Öbür kişinin bağı kalır.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var other = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = s.License.Id, Platform = "instagram",
+            Username = "mehmet_k", UpdatedAt = DateTimeOffset.UtcNow.AddDays(-5) };
+        db.WpfCustomerProjections.Add(other);
+        var otherBond = new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = s.License.Id, WpfCustomerId = other.Id,
+            IbanHash = s.Hash, IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = DateTimeOffset.UtcNow };
+        db.CustomerIbanMemories.Add(otherBond);
+        var tx = BankTx(s.License, s.Hash);
+        var row = BankMatch(tx, PaymentMatchStatus.NoProposal, proposed: null, actual: null);
+        (row.Layer, row.Confidence, row.Evidence, row.MatcherVersion) =
+            (PaymentMatchLayer.None, 0m, "iban-memory-shared:2", PaymentMatcher.PersonLevelVersion);
+        Decide(row, PaymentMatchDecision.Awaiting, BankAskReason.IbanShared);
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(row);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, (string?)null), "soru kalır, kanıt gider");
+        (m.AskReasons, m.DecisionRevision).Should().Be(((string?)null, 2), "kanıttan doğan neden kanıtla gider, revizyon bir artar");
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.MatchEvidenceTarget)
+                .Select(r => r.RowCount).ToListAsync())
+            .Should().Equal([1]);
+        (await db.DataDestructionRecords.AsNoTracking().AnyAsync(r => r.Target == BankSubjectScrub.LinkedMatchTarget))
+            .Should().BeFalse("kimliği boşalan satır yok");
+        (await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync()).Should().Equal([otherBond.Id]);
+    }
+
+    [Fact]
+    public async Task Silmede_dekont_ve_yas_nedenleri_kalir()
+    {
+        // §5.1'in önerisiz nedenleri: öneri yokken soru yalnız dekonttan (başka kişinin doğrulanmamış dekontuyla aynı tutar) ve
+        // yaştan (3 günden eski) sorulur; ikisi IBAN'dan doğmaz. Havale 4 günlük, başka kişinin onaylı dekontu aynı tutarla gap'te.
+        // Kural soruyu önerisiz bırakınca öneriden doğan neden öneriyle gider, dekont ve yaş kalır; revizyon bir artar. Dekont
+        // adayı yerinde kalır: kalan neden hâlâ doğrudur.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        Decide(row, PaymentMatchDecision.Awaiting,
+            BankAskReason.IbanNotConfirmed, BankAskReason.ReceiptOtherCustomer, BankAskReason.TooOld);
+        var tx = db.BankTransactions.Local.Single(t => t.Id == row.BankTransactionId);
+        tx.OccurredAt = DateTimeOffset.UtcNow.AddDays(-4);
+        var receipt = SeedPayment(db, SeedShopper(db), s.License, $"receipts/{Guid.NewGuid():N}.pdf");
+        (receipt.Amount, receipt.PaidAt, receipt.Status, receipt.ApprovedAt) =
+            (tx.Amount, tx.OccurredAt, PaymentStatus.Approved, tx.OccurredAt.AddHours(1));
+        db.PaymentMatchGaps.Add(new PaymentMatchGap { Id = Guid.NewGuid(), LicenseId = s.License.Id, PaymentId = receipt.Id,
+            Reason = PaymentMatchGapReason.NoCandidate, CreatedAt = tx.OccurredAt.AddHours(1) });
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        (m.Decision, m.ProposedWpfCustomerId, m.SupportedByIbanMemory, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, (Guid?)null, false, (string?)null), "soru kalır, silinen bağdan türeyen öneri gider");
+        m.AskReasons.Should().Be(BankAskReasons.Format([BankAskReason.ReceiptOtherCustomer, BankAskReason.TooOld]),
+            "dekont ve yaş IBAN'dan doğmaz, kalır");
+        m.DecisionRevision.Should().Be(2);
+        (await db.PaymentMatchGaps.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull("dekont adayı gap'te kalır");
+    }
+
+    [Fact]
+    public async Task ClosedByReceipt_satirda_kararli_kol_revizyon_degismez()
+    {
+        // Dekontla kapanan satır karar katmanındadır, karar anı doludur: kararlı kol. Öneri, IBAN desteği ve kanıt gider; gerçek
+        // müşteri, dekont bağı, durum, katman, güven, karar anı, IBAN doğrulama işareti, nedenler ve revizyon kalır (soru değil:
+        // nedenler inmez, revizyon artmaz). Dekontla kapanan satır ölçümde sayılır: iki kutu silmeden önceki gibidir. İşaret dolu
+        // tohumlanır: boş olsaydı onu boşaltan bir kural da aynı satırı bırakırdı.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        var tx = db.BankTransactions.Local.Single(t => t.Id == row.BankTransactionId);
+        (row.PaymentId, row.ActualWpfCustomerId, row.DecidedAt, row.IbanConfirmedAt, row.Status) =
+            (Guid.NewGuid(), s.Ig, DateTimeOffset.UtcNow.AddHours(-1), tx.OccurredAt, PaymentMatchStatus.ConfirmedByHuman);
+        Decide(row, PaymentMatchDecision.ClosedByReceipt);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+        var metricsBefore = await MetricsAsync(db, s.License.Id);
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        (m.ProposedWpfCustomerId, m.SupportedByIbanMemory, m.Evidence).Should().Be(((Guid?)null, false, (string?)null),
+            "silinen bağdan türeyen öneri dekontla kapanan satırda da gider");
+        m.Should().BeEquivalentTo(before, o => o.Excluding(x => x.ProposedWpfCustomerId).Excluding(x => x.SupportedByIbanMemory)
+            .Excluding(x => x.Evidence).Excluding(x => x.UpdatedAt),
+            "gerçek müşteri, dekont bağı, durum, karar anı, nedenler ve revizyon kalır");
+        var metricsAfter = await MetricsAsync(db, s.License.Id);
+        metricsAfter.Current.Should().BeEquivalentTo(metricsBefore.Current, "ölçüm durumdan, katmandan ve gerçek müşteriden okunur");
+        metricsAfter.Legacy.Should().BeEquivalentTo(metricsBefore.Legacy);
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.LinkedMatchTarget)
+                .Select(r => r.RowCount).ToListAsync())
+            .Should().Equal([1]);
+    }
+
+    [Fact]
+    public async Task Kural_ikinci_kez_uygulaninca_revizyon_bir_kez_artar()
+    {
+        // Revizyon yalnız kural yazınca artar. Özeti iki kişi paylaşıyor (dar tekil S3b'de düşer; InMemory onu uygulamaz, çift bağ
+        // tohumlanır): A'nın silmesi soruyu önerisiz bırakır (öneri A'nın IG'sine, kalan bağ B'nin), revizyon bir artar. B'nin silmesi
+        // aynı özetin satırına kuralı ikinci kez uygular: öneri ve kanıt zaten boş, kural yazmaz; revizyon yeniden artmaz, jeton
+        // ilerlemez, satır olduğu gibi kalır.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var b = SeedShopper(db);
+        var bCustomer = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = s.License.Id, Platform = "instagram",
+            Username = "mehmet_k", UpdatedAt = DateTimeOffset.UtcNow.AddDays(-5) };
+        db.WpfCustomerProjections.Add(bCustomer);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = b.Id, LicenseId = s.License.Id, Platform = "instagram", Username = bCustomer.Username,
+            WpfCustomerId = bCustomer.Id, JoinedAt = DateTimeOffset.UtcNow,
+        });
+        db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = s.License.Id,
+            WpfCustomerId = bCustomer.Id, IbanHash = s.Hash, IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval,
+            CreatedAt = DateTimeOffset.UtcNow });
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        Decide(row, PaymentMatchDecision.Awaiting, BankAskReason.IbanNotConfirmed);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+        db.ChangeTracker.Clear();
+        var afterFirst = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+        (afterFirst.ProposedWpfCustomerId, afterFirst.Evidence, afterFirst.DecisionRevision).Should().Be(
+            ((Guid?)null, (string?)null, 2), "ilk silme kuralı uygular");
+
+        await Build(db).Service.PurgeAsync(b.Id, default);
+
+        (await db.CustomerIbanMemories.AsNoTracking().AnyAsync()).Should().BeFalse("ikinci silme B'nin bağını da sildi");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id)).Should().BeEquivalentTo(afterFirst,
+            "kural ikinci kez yazmaz: revizyon bir kez artar");
     }
 
     [Fact]

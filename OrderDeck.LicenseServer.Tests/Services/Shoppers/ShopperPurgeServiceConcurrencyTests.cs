@@ -271,6 +271,52 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Karar_katmanindaki_IBAN_turevli_satirla_carpisan_silme_oneriyi_bosaltir_revizyonu_bir_kez_artirir()
+    {
+        // Madde 11'in yeniden denemesi (S3a planı Karar 11): satır yayıncının önündeki soru (karar anı boş), önerisi silinen bağdan
+        // türemiş. İlk deneme kuralı uygular (revizyon izleyicide artar); kaydından hemen önce ayrı bir bağlam satıra yazar (nedenler
+        // değişir, jeton ilerler). Kayıt düşer, işlemle birlikte geri alınır. Yeniden deneme satırı tazeler, kuralı taze satıra
+        // uygular: öneri gider, nedenler eşzamanlı yazanınkinden önerisiz alt kümeye iner, revizyon taze satırınkinden bir artar
+        // (ilk denemenin artışı geri alındı, iki kez sayılmaz). Karar kalır, olay yazılmaz; imha kaydı ilk okumanınkidir.
+        var s = await SeedSiblingBondAsync();
+        await using (var seed = NewDb(interceptor: null))
+        {
+            var m = await seed.PaymentMatches.SingleAsync(x => x.Id == s.RowId);
+            (m.Decision, m.DecisionRevision, m.AskReasons, m.DecidedVia) = (PaymentMatchDecision.Awaiting, 1,
+                BankAskReasons.Format([BankAskReason.IbanNotConfirmed]), BankDecisionSurface.Sink);
+            await seed.SaveChangesAsync();
+        }
+        var write = new BeforeMatchUpdate(async () =>
+        {
+            await using var other = NewDb(interceptor: null);
+            var m = await other.PaymentMatches.SingleAsync(x => x.Id == s.RowId);
+            m.AskReasons = BankAskReasons.Format([BankAskReason.IbanNotConfirmed, BankAskReason.TooOld]);
+            m.UpdatedAt = DateTimeOffset.UtcNow;
+            await other.SaveChangesAsync();
+        });
+        await using var db = NewDb(write);
+
+        var result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        write.Fired.Should().Be(1, "yeniden deneme eşzamanlı yazıyla bir kez daha karşılaşmadı");
+        await using var verify = NewDb(interceptor: null);
+        var row = await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.RowId);
+        (row.Decision, row.Status, row.ProposedWpfCustomerId, row.Layer, row.Confidence, row.SupportedByIbanMemory, row.Evidence)
+            .Should().Be((PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m,
+                false, (string?)null), "soru kalır, silinen bağdan türeyen öneri gider");
+        (row.AskReasons, row.DecisionRevision).Should().Be((BankAskReasons.Format([BankAskReason.TooOld]), 2),
+            "kural taze satıra uygulandı: nedenler eşzamanlı yazanınkinden, revizyon bir kez arttı");
+        (await verify.BankDecisionEvents.AsNoTracking().AnyAsync(e => e.LicenseId == s.LicenseId)).Should().BeFalse(
+            "karar değişmedi: olay yazılmaz");
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("[Silindi]");
+        (await verify.DataDestructionRecords.AsNoTracking()
+                .Where(r => r.SubjectId == s.ShopperId && r.Target == BankSubjectScrub.LinkedMatchTarget).Select(r => r.RowCount)
+                .ToListAsync())
+            .Should().Equal([1]);
+    }
+
+    [Fact]
     public async Task Eszamanli_bag_IBAN_onerili_satiri_silinen_kisiye_baglarsa_yeniden_deneme_karari_ve_oneriyi_bosaltir()
     {
         // (i) durumunda silme satırları okuduktan sonra dekont bağdaştırması IBAN önerili satırı (T0) silinen kişinin TT satırına
