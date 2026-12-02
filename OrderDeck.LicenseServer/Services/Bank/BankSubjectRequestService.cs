@@ -229,8 +229,10 @@ public sealed class BankSubjectRequestService
     /// kanıtın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır yeniden hesaplanmaz, öneri yok
     /// kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
     /// (<see cref="PaymentMatchReconciler.ReevaluateUndecidedAsync"/>) açıklaması silinmiş harekete dokunmaz. Karar katmanındaki
-    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur (soruda nedenler önerisiz alt kümeye iner, revizyon bir artar);
-    /// kimlik kuralının karar satırı S4'te.</item>
+    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur; bu kural sorunun önerisini boşaltınca nedenler önerisiz alt kümeye
+    /// iner, revizyon bir artar. Önerisiz sorunun izi yalnız kanıttadır ve kanıtı bir üstteki kural boşaltır: bu kural ona yazmaz,
+    /// nedenler (kanıttan doğanlar dahil) ve revizyon kalır (S3a planı Karar 11: yalnız kural yazınca). Kimlik kuralının karar
+    /// satırı S4'te.</item>
     /// <item>Kararın müşterisi boşalan havalenin elle eşleme denetim satırında o müşterinin (ve ona birleştirilmiş kopyaların)
     /// kimliği silinir (<see cref="BankSubjectScrub.ManualMatchAudit"/>); kişinin başka havalelerinin satırı kalır (talep bu IBAN'ın
     /// verisidir).</item>

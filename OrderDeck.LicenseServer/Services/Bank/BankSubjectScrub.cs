@@ -127,9 +127,12 @@ public static class BankSubjectScrub
     /// alt kümesine iner: eski nedenlerden yalnız <see cref="BankAskReason.ReceiptOtherCustomer"/> ve
     /// <see cref="BankAskReason.TooOld"/> kalır (öneriden ve kanıttan doğanlar öneriyle gider; dekont ve yaş IBAN'dan doğmaz), boş küme
     /// null. <see cref="PaymentMatch.DecisionRevision"/> bir artar: bayat ekrandan silinen bağın türettiği öneriye verilecek "Evet"
-    /// 409 alır (tasarım §3). Yalnız kural yazınca; yeniden uygulama revizyonu bir daha artırmaz. Karar kalır, olay yazılmaz; revizyon
-    /// izlenen satırda yazılır, jeton kayıtta ilerler. Öbür kararlarda (eşleşmeyen, kapatılmış, dekontla kapanan) nedenler, revizyon ve
-    /// gerekçe kalır.</para>
+    /// 409 alır (tasarım §3). Yalnız kural yazınca; yeniden uygulama revizyonu bir daha artırmaz. Önerisiz sorunun izi yalnız
+    /// kanıttadır: kanıtını kimlik kuralı önce boşalttıysa (IBAN talebinde kanıtlı her satır; KVKK silmesinde silinen kişinin
+    /// kullanıcı adı anahtarı kanıtta geçen satır ve yeniden denemede tazelenen her satır) hedef kalmaz, kural yazmaz: kanıttan
+    /// doğan nedenler (<see cref="BankAskReason.IbanShared"/>, <see cref="BankAskReason.IbanOtherCustomer"/>) ve revizyon kalır.
+    /// Karar kalır, olay yazılmaz; revizyon izlenen satırda yazılır, jeton kayıtta ilerler. Öbür kararlarda (eşleşmeyen, kapatılmış,
+    /// dekontla kapanan) nedenler, revizyon ve gerekçe kalır.</para>
     /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ satır düzeyinde
     /// karşılaştırılır: kalan bağ kişinin başka satırındaysa öneri fazla boşalır (temkinli yön); dar tekil
     /// <c>(LicenseId, IbanHash)</c> dururken kalan bağ olmaz. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol
