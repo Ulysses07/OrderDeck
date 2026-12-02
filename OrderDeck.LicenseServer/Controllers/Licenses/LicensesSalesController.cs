@@ -2,9 +2,11 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Stock;
@@ -46,6 +48,7 @@ public sealed class LicensesSalesController : ControllerBase
     private readonly ShipmentAmountDeriver _shipmentAmounts;
     private readonly StockLedgerWriter _ledger;
     private readonly CustomerIdResolver _customerIds;
+    private readonly BankTransferReader _bank;
     private readonly SalesSyncOptions _options;
     private readonly ILogger<LicensesSalesController> _log;
 
@@ -57,6 +60,7 @@ public sealed class LicensesSalesController : ControllerBase
         ShipmentAmountDeriver shipmentAmounts,
         StockLedgerWriter ledger,
         CustomerIdResolver customerIds,
+        BankTransferReader bank,
         IOptions<SalesSyncOptions> options,
         ILogger<LicensesSalesController> log)
     {
@@ -67,6 +71,7 @@ public sealed class LicensesSalesController : ControllerBase
         _shipmentAmounts = shipmentAmounts;
         _ledger = ledger;
         _customerIds = customerIds;
+        _bank = bank;
         _options = options.Value;
         _log = log;
     }
@@ -161,6 +166,9 @@ public sealed class LicensesSalesController : ControllerBase
     /// <param name="ForceEndSilenceMinutes">Sunucunun <c>force-end</c> ve Y8 devralma kararında kullandığı sahip
     /// sessizliği eşiği (<c>SalesSync:ForceEndSilenceMinutes</c>). İstemci "Yayını bitir…" eylemini bu değere göre
     /// açar (§5.7); sabit 15 yazılırsa ayar değiştiğinde çip ile sunucu ayrışır.</param>
+    /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16): bu lisansın kendi sayacı,
+    /// sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF bilinmeyen alanı yok
+    /// sayar. Bağlantısız ve <c>Since</c>'siz lisansta ya da sayaç düşerse null.</param>
     public sealed record SalesStateDto(
         int Mode,
         DateTimeOffset? ModeChangedAt,
@@ -169,7 +177,8 @@ public sealed class LicensesSalesController : ControllerBase
         ShippingSettingsDto? Shipping,
         bool ScrubOrderTextOnPurge,
         int ForceEndSilenceMinutes,
-        IReadOnlyList<LegacyMachineDto> LegacyMachines);
+        IReadOnlyList<LegacyMachineDto> LegacyMachines,
+        BankCountDto? Bank);
 
     /// <summary>
     /// Lisansın satış senkronu durumu (§4.5). Kalp atışı oturum satırına değil kopya satırına yazılır: canlı
@@ -211,6 +220,7 @@ public sealed class LicensesSalesController : ControllerBase
             .Where(s => s.LicenseId == licenseId)
             .Select(s => new ShippingSettingsDto(s.Version, s.FreeShippingThreshold, s.ShippingFee))
             .SingleOrDefaultAsync(ct);
+        var legacyMachines = await LegacyMachinesAsync(licenseId, ct);
 
         return Ok(new SalesStateDto(
             (int)license.SalesSyncMode,
@@ -220,7 +230,29 @@ public sealed class LicensesSalesController : ControllerBase
             shipping,
             _options.ScrubOrderTextOnPurge,
             _options.ForceEndSilenceMinutes,
-            await LegacyMachinesAsync(licenseId, ct)));
+            legacyMachines,
+            await BankCountAsync(licenseId, ct)));
+    }
+
+    /// <summary>
+    /// <c>sales/state</c>'in <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §8; S3a planı Karar 16): WPF sayacı ayrı yoklamasız
+    /// bu 30 saniyelik kalp atışından okur. İsteğin kendi lisansının sayacıdır (panelin kiracı kuralı değil), sahip penceresiyle;
+    /// okuma denetimi yazmaz (Karar 18). Sayaç düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
+    /// (§12: istisna metni veri taşıyabilir): kalp atışı ve eski alanlar banka yüzünden düşmez. İptal yutulmaz.
+    /// </summary>
+    private async Task<BankCountDto?> BankCountAsync(Guid licenseId, CancellationToken ct)
+    {
+        try
+        {
+            return await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(
+                "sales/state: havale sayacı hesaplanamadı, bank alanı boş döndü (lisans {LicenseId}, {ExceptionType})",
+                licenseId, ex.GetType().Name);
+            return null;
+        }
     }
 
     // ─── changes ──────────────────────────────────────────────────────────

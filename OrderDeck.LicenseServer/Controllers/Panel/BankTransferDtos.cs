@@ -1,0 +1,102 @@
+namespace OrderDeck.LicenseServer.Controllers.Panel;
+
+// Havale listesi ve sayacının teli (banka havalesi spec'i 2026-10-10 §6; S3a planı Görev 15). Alan adları camelCase yazılır; enum
+// değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19). Hash,
+// RawJson, gönderen adı ve vergi özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır (Services/Bank).
+
+/// <summary>Sayaç (<c>GET /api/panel/bank-transfers/count</c>; <c>sales/state</c>'in <c>bank</c> alanı, §6, §8).</summary>
+/// <param name="Enabled">Soru hâli <c>enabled</c> (§2.7).</param>
+/// <param name="Stopped">Bayrak açık, <c>enabled</c> tutmuyor (bağlantı durdurulmuş, silinmiş ya da banka anahtarı yok).</param>
+/// <param name="Revertable">Onaylananlar kümesi boş değil (listeyle aynı sorgu, rol penceresiyle), hâlden bağımsız.</param>
+/// <param name="Awaiting">Onay bekleyen havale sayısı (rozet); <c>enabled</c> değilken 0.</param>
+/// <param name="Unmatched">Eşleşmeyen havale sayısı; <c>enabled</c> değilken 0.</param>
+/// <param name="LastBankDataAt">Bağlantının son çekimi ile etkin hesapların banka senkronunun en eskisi; girdilerden biri boşsa boş
+/// (veri yok = bayat).</param>
+/// <param name="StuckCount">Değerlendirilmeyi bekleyen hareketler (§3; çekimi 15 dakikadan eski).</param>
+/// <param name="ShippingPending">Bekleyen kargo adımları (§4.6.3).</param>
+/// <param name="FeedStale">"Banka verisi gelmiyor" şeridi: <c>enabled</c> ∧ (<paramref name="LastBankDataAt"/> boş ya da
+/// <c>Bank:StaleFeedAfterMinutes</c>'ten eski ∨ <paramref name="StuckCount"/> &gt; 0) (Karar 17).</param>
+public sealed record BankCountDto(
+    bool Enabled,
+    bool Stopped,
+    bool Revertable,
+    int Awaiting,
+    int Unmatched,
+    DateTimeOffset? LastBankDataAt,
+    int StuckCount,
+    int ShippingPending,
+    bool FeedStale);
+
+/// <summary>Havale listesinin bir sayfası; <paramref name="NextCursor"/> boşsa son sayfa.</summary>
+public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, string? NextCursor);
+
+/// <summary>Listenin bir havalesi (§6, §7). <c>enabled</c> değilken (yalnız Onaylananlar) yalnız ödeme alanları doludur: Id, revizyon,
+/// karar, tutar, an ve karar anı; açıklama, maske, öneri, nedenler, adaylar ve istekler boştur.</summary>
+/// <param name="Id">Banka hareketi (<c>BankTransactionId</c>); karar uçlarının <c>{id}</c>'si.</param>
+/// <param name="DecisionRevision">Karar jetonu (§3): mutasyon istekleri bunu taşır.</param>
+/// <param name="Decision">Karar, küçük harf (<c>awaiting</c>, <c>unmatched</c>, <c>closedbyreceipt</c>, <c>dismissed</c>).</param>
+/// <param name="IbanMasked">Gönderen IBAN'ının maskesi; özet hiç dönmez.</param>
+/// <param name="Description">Maskeli açıklama; silinmişse boş (<paramref name="DescriptionPurged"/>).</param>
+/// <param name="DescriptionPurged">Açıklama saklama süresi doldu ("açıklama saklama süresi doldu").</param>
+/// <param name="Proposal">Önerilen müşteri (asıl kayıt).</param>
+/// <param name="Layer">Önerinin katmanı, küçük harf; öneri yoksa boş.</param>
+/// <param name="Candidates">"Bu havale kimin?" adayları: yalnız önerisiz <c>awaiting</c> satırda (§2.4).</param>
+/// <param name="AskReasons">Sorma nedenleri: kod (küçük harf) ve sunucunun metni (§5.2).</param>
+/// <param name="Requests">Önerinin istekleri ve aday dekontlar: <c>awaiting</c> ve <c>unmatched</c>'te (§4.2, §4.4).</param>
+/// <param name="DismissReason">"Müşteri ödemesi değil" gerekçesi, kebab (<c>own-transfer</c>, <c>marketplace-payout</c>,
+/// <c>refund</c>, <c>other</c>).</param>
+/// <param name="DecidedAt">Dekont ya da elle bağın anı (Karar 5); Onaylananlar bu ana göre sıralanır.</param>
+public sealed record BankTransferItem(
+    Guid Id,
+    int DecisionRevision,
+    string Decision,
+    decimal Amount,
+    DateTimeOffset OccurredAt,
+    string? IbanMasked,
+    string? Description,
+    bool DescriptionPurged,
+    BankCustomerRef? Proposal,
+    string? Layer,
+    IReadOnlyList<BankCustomerRef> Candidates,
+    IReadOnlyList<BankAskReasonDto> AskReasons,
+    BankRequestsDto? Requests,
+    string? DismissReason,
+    DateTimeOffset? DecidedAt);
+
+/// <summary>Sorma nedeni: kod (<c>BankAskReason</c>, küçük harf) ve metin (§5.2; panel ve WPF aynı metni gösterir).</summary>
+public sealed record BankAskReasonDto(string Code, string Text);
+
+/// <summary>Havalenin "Evet" bilgisi (§4.2, §4.4).</summary>
+/// <param name="RequestInProgress">Önerinin kişisine şu anda ödeme isteği gönderiliyor (canlı kira, §5.2).</param>
+/// <param name="Rows">Önerinin kişisinin istekleri ve havaleye göre varsayılan seçim; önerisiz ve eşleşmeyen satırda boş.</param>
+/// <param name="Receipts">Aday dekontlar, ödeme anı (eşitlikte Id) sırasıyla.</param>
+public sealed record BankRequestsDto(
+    bool RequestInProgress,
+    IReadOnlyList<BankRequestRowDto> Rows,
+    IReadOnlyList<BankReceiptDto> Receipts);
+
+/// <summary>Bir istek satırı: beklenti okuyucusunun satırı (<c>ExpectationRow</c>), hâli küçük harf.</summary>
+public sealed record BankRequestRowDto(
+    Guid RecordId,
+    int Version,
+    string ScopeKey,
+    string State,
+    decimal? Requested,
+    decimal? Effective,
+    decimal? Remaining,
+    DateTimeOffset RequestedAt,
+    DateTimeOffset? FinishedAt,
+    bool Unreliable,
+    bool Expired,
+    bool PaidLooking,
+    bool OverpaidLooking,
+    bool Selected);
+
+/// <summary>Aday dekont: bekleyen ya da hiçbir harekete bağlanmamış onaylı ödeme (§4.4); müşterisi bilinmiyorsa
+/// <paramref name="Customer"/> boş.</summary>
+/// <param name="Status">Ödemenin durumu, küçük harf (<c>pending</c>, <c>approved</c>).</param>
+public sealed record BankReceiptDto(Guid PaymentId, string Status, decimal Amount, DateTimeOffset PaidAt, BankCustomerRef? Customer);
+
+/// <summary>Müşteri: projeksiyon Id'sinin hex'i ("N"), kullanıcı adı ve platform. Kayıt bulunamazsa (birleştirilmiş kopya, başka
+/// lisans) kullanıcı adı ve platform boş; silinmişse (KVKK) yalnız kullanıcı adı boş.</summary>
+public sealed record BankCustomerRef(string Id, string? Username, string? Platform);

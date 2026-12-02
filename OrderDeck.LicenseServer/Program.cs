@@ -364,6 +364,9 @@ public class Program
         // Havalenin değerlendirmesi (spec 2026-10-10 §3 "İlk değerlendirme"; S3a): sink ve tarama çağırır; gölge yol ya da tek
         // kayıtta karar. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentDecisionService>();
+        // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
+        // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferReader>();
         // Durdur/Etkinleştir/Kaldır ve sil, hizmet sonu yerel silmesi, hesap reddi (KVKK K-6, Ö-9, Ö-10). BankHasher İSTEMEZ
         // (bağdaştırıcı da istemez): anahtarsız modülde de durdurma ve silme çalışır.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankConnectionTerminator>();
