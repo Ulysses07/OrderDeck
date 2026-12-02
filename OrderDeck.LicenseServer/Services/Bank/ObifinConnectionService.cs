@@ -77,10 +77,16 @@ public sealed class ObifinConnectionService
     /// <summary>Banka kararı olan lisansta kimlik değişimi (<see cref="ShadowResetRefusedException"/>; tasarım §13). Onay metni
     /// değildir: kutu bu reddi açmaz.</summary>
     public const string ShadowResetRefusedMessage = "Bu lisansta banka kararları var; kimlik değişikliği banka verisini sıfırlayamaz. Kimlik değişimi ayrı bir yeniden anahtarlama işlemidir.";
-    /// <summary>Onaylı sıfırlamanın eşleşme silmesi yeniden denemede de eşzamanlı bir eşleştirme yazısına takıldı; hiçbir
-    /// şey kaydedilmedi.</summary>
+    /// <summary>Onaylı sıfırlamanın eşleşme silmesi yeniden denemede de eşzamanlı bir eşleştirme yazısına takıldı ya da kimlik
+    /// değişimi lisansın banka karar kilidini <see cref="ResetLockTimeout"/> içinde alamadı (uçuştaki karar yazımları bitmedi; S3a
+    /// planı Karar 2); hiçbir şey kaydedilmedi.</summary>
     public const string ConcurrentMatchWriteMessage =
         "Eşzamanlı bir eşleştirme yazımı nedeniyle işlem tamamlanamadı; yeniden deneyin.";
+    /// <summary>Kimlik değişiminin özel karar kilidini bekleme sınırı (<see cref="UpsertAsync"/> özeti; S3a planı Karar 2): uçuştaki
+    /// karar yazımları kısa işlemlerdir, sıfırlama nadir bir yönetici işlemidir ve bekleyebilir. Karar yazarlarının sınırı
+    /// <c>SalesCommandLock.DefaultTimeout</c>'tur: sıfırlama kilidi tutarken gelen yazım onu bekler, alamazsa bir kez yeniden
+    /// dener.</summary>
+    public static readonly TimeSpan ResetLockTimeout = TimeSpan.FromSeconds(30);
     /// <summary>Lisansı biten bağlantının <c>LastError</c> metni (admin ekranında görünür).</summary>
     public const string LicenseEndedMessage = "Lisans sona erdi ya da iptal edildi; banka çekimi durduruldu.";
     /// <summary>KVKK K-3 öneri 3: banka modülü yayıncının veri sorumlusu bilgileri toplanmadan açılmaz
@@ -312,15 +318,27 @@ public sealed class ObifinConnectionService
     /// (varsayılan — güvenli olan) HİÇBİR ŞEY değiştirilmeden <see cref="ShadowResetConfirmationRequiredException"/>
     /// fırlatılır; bu karar tablo başına "var mı" sorgularıyla verilir, satırlar (ham JSON dahil) yüklenmez. Satırlar
     /// yalnız izin varken yüklenir ve silinen, yüklenen kümedir. Silinecek satır yoksa onay gerekmez (imleç yine
-    /// sıfırlanır). İki yol da bir anlık görüntüye bakar: denetimden sonra eklenen satırlar için güvence vermez. Yüklenen bir
-    /// eşleşmeye kayıttan önce eşzamanlı yazılırsa silme bir kez yeniden denenir (bkz. <see cref="SaveAsync"/>).</para>
+    /// sıfırlanır). Gölge satırda iki yol da bir anlık görüntüye bakar: çekim, eşleştirici ve bağdaştırıcı karar kilidini almaz,
+    /// denetimden sonra eklenen gölge satır için güvence yoktur (karar için vardır, aşağıda). Yüklenen bir eşleşmeye kayıttan önce
+    /// eşzamanlı yazılırsa silme bir kez yeniden denenir (bkz. <see cref="SaveAsync"/>).</para>
     /// <para><b>Banka kararı olan lisansta kimlik değişimi reddedilir</b> (tasarım §13; S2b): karar katmanına girmiş bir eşleşme satırı
     /// ya da banka onaylı bir ödeme varsa <see cref="ShadowResetRefusedException"/> (<see cref="ShadowResetRefusedMessage"/>) izinden
     /// (<paramref name="allowShadowReset"/>) önce ve bağlantıya dokunmadan fırlatılır. O satırlar finansal karardır: yeniden doldurulan
     /// hareket yeni Obifin numarasıyla gelip yeniden sorulur ya da otomatik onaylanır, ikinci bir ödeme ve push doğardı. Kimlik değişimi
-    /// ayrı bir yeniden anahtarlama işlemidir. Ret de anlık görüntüdür; silmenin yeniden denemesi kayıttan önce bir kez daha sorar.
-    /// Aynı kimliğe yeni parola reddedilmez; başka silme yolları (hesap reddi, "Kaldır ve sil", hizmet sonu, 180. gün, IBAN talebi)
-    /// reddedilmez (§12).</para>
+    /// ayrı bir yeniden anahtarlama işlemidir. Aynı kimliğe yeni parola reddedilmez; başka silme yolları (hesap reddi, "Kaldır ve sil",
+    /// hizmet sonu, 180. gün, IBAN talebi) reddedilmez (§12).</para>
+    /// <para><b>Ret düz bir okumaya dayanmaz: kimlik değişimi açık işlemde ve özel karar kilidiyle koşar</b> (tasarım §13; S3a planı
+    /// Karar 2). İlişkisel sağlayıcıda işlem açılır ve lisansın banka karar kilidi ret denetiminden önce özel alınır
+    /// (<see cref="BankDecisionAppLock.AcquireExclusiveAsync"/>, en çok <see cref="ResetLockTimeout"/>); ret denetimi, onay denetimi ya
+    /// da yükleme, silme ve kimlik kaydı (<see cref="SaveAsync"/>'in yeniden denemesi dahil) aynı işlemde koşar, commit sonda. Karar
+    /// yazarları aynı kaynağı paylaşımlı alarak yazar (<see cref="BankDecisionAppLock"/>): sıfırlama uçuştaki karar yazımının işlemi
+    /// bitene dek bekler ve ret denetimi onun commit'ini görür (prod'da RCSI açık; düz okuma görmezdi). Kilit tutulurken karar
+    /// yazılamaz: bekleyen yazım sıfırlamanın commit'inden sonra silinen hareketi bulamaz (547 ya da hareket yok), kaskad jetonsuz bir
+    /// kararı silmez. Böylece S2b'nin üç deliği kapanır: denetimle yükleme arasında commit olan karar, yüklemeden sonra doğup kaskadla
+    /// silinen satır, RCSI'da görünmeyen uçuştaki karar. Kilit süresinde alınamazsa <see cref="ConcurrentMatchWriteMessage"/>; ret, onay
+    /// isteği ya da hata yolunda işlem geri alınır, hiçbir şey yazılmaz. Silmenin yeniden denemesi (kilidi almayan bir yazıyla jeton
+    /// çakışması) ret denetimini kayıttan önce bir kez daha sorar. Aynı kimliğe yeni parola, ilk kayıt ve
+    /// <see cref="PurgedCredentialChangeMessage"/> reddi işlem ve kilit almaz; InMemory'de işlem ve kilit yoktur.</para>
     /// <para>Yerel banka verisi hizmet sonunda silinmiş bağlantıda (<see cref="ObifinConnection.BankDataPurgedAt"/> dolu) kimlik
     /// değişimi reddedilir (<see cref="PurgedCredentialChangeMessage"/>; karar 21(a)): önce "Kaldır ve sil".</para>
     /// <para><paramref name="actor"/>: gölge veri silmesinin kalıcı imha kaydındaki yapan — yönetici sayfası
@@ -387,18 +405,26 @@ public sealed class ObifinConnectionService
             // değişmez; aynı kimliğe yeni parola/anahtar kimlik değişimi değildir, kaydedilir.
             if (credentialChanged && conn.BankDataPurgedAt is not null)
                 throw new ObifinValidationException(PurgedCredentialChangeMessage);
-            if (credentialChanged)
-            {
-                // Tasarım §13 (S2b): banka kararı olan lisansta sıfırlama reddedilir, izinden önce ve bağlantıya dokunmadan (özet).
-                if (await HasBankDecisionsAsync(licenseId, ct))
-                    throw new ShadowResetRefusedException();
-                // İzin yoksa yalnız "var mı" sorulur (satır yüklenmez): varsa onay istenir, yoksa silinecek bir şey yoktur
-                // (boş küme; imleç yine sıfırlanır). İzin varsa satırlar yüklenir, silinen yüklenen kümedir. Bağlantıya
-                // henüz dokunulmadı.
-                if (!allowShadowReset && await HasShadowRowsAsync(licenseId, ct))
-                    throw new ShadowResetConfirmationRequiredException();
-                shadow = allowShadowReset ? await LoadShadowRowsAsync(licenseId, ct) : ShadowRows.Empty;
-            }
+        }
+        // Tasarım §13, S3a planı Karar 2: kimlik değişimi ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi özel alınarak
+        // koşar (özet); kilit ret denetiminden önce. Denetimler, yükleme, silme ve kayıt bu işlemde, commit sonda; ret ya da hata
+        // yolunda işlem kapanırken geri alınır. Aynı kimliğe yeni parola ve ilk kayıt işlem ve kilit almaz.
+        await using var transaction = credentialChanged && _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
+        if (transaction is not null) await AcquireResetLockAsync(licenseId, ct);
+        if (credentialChanged)
+        {
+            // Tasarım §13 (S2b): banka kararı olan lisansta sıfırlama reddedilir, izinden önce ve bağlantıya dokunmadan (özet). Kilit
+            // tutuluyor: uçuştaki karar yazımı bitti (denetim commit'ini görür), yenisi sıfırlama bitene dek yazamaz.
+            if (await HasBankDecisionsAsync(licenseId, ct))
+                throw new ShadowResetRefusedException();
+            // İzin yoksa yalnız "var mı" sorulur (satır yüklenmez): varsa onay istenir, yoksa silinecek bir şey yoktur
+            // (boş küme; imleç yine sıfırlanır). İzin varsa satırlar yüklenir, silinen yüklenen kümedir. Bağlantıya
+            // henüz dokunulmadı.
+            if (!allowShadowReset && await HasShadowRowsAsync(licenseId, ct))
+                throw new ShadowResetConfirmationRequiredException();
+            shadow = allowShadowReset ? await LoadShadowRowsAsync(licenseId, ct) : ShadowRows.Empty;
         }
         conn.BaseUrl = explicitBaseUrl ?? _opt.DefaultBaseUrl;
         conn.UserCode = userCode;
@@ -416,9 +442,31 @@ public sealed class ObifinConnectionService
         conn.Status = stayDisabled ? ObifinConnectionStatus.Disabled : ObifinConnectionStatus.Unverified;
         if (!stayDisabled) ClearServiceEnd(conn);
         conn.UpdatedAt = now;
-        // Silme + kimlik yazımı tek SaveChanges = tek işlem: yarım kalmış sıfırlama olmaz.
+        // Silme + kimlik yazımı tek SaveChanges (kimlik değişiminde açık işlemde, yeniden deneme dahil): yarım kalmış sıfırlama
+        // olmaz.
         await SaveAsync(licenseId, shadow, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return new ObifinUpsertResult(conn, shadow?.Any ?? false);
+    }
+
+    /// <summary>Kimlik değişiminin özel karar kilidi (<see cref="UpsertAsync"/> özeti; S3a planı Karar 2): açık işlemde alınır, uçuştaki
+    /// karar yazımlarının işlemlerini en çok <see cref="ResetLockTimeout"/> bekler. Alınamazsa (zaman aşımı, iptal ya da kilitlenme
+    /// kurbanı) <see cref="ConcurrentMatchWriteMessage"/>: hiçbir şey yazılmamıştır, çağıranın işlemi geri alınır.</summary>
+    private async Task AcquireResetLockAsync(Guid licenseId, CancellationToken ct)
+    {
+        try
+        {
+            await BankDecisionAppLock.AcquireExclusiveAsync(_db, licenseId, ResetLockTimeout, ct);
+        }
+        catch (BankDecisionBusyException)
+        {
+            _log.LogWarning("Obifin kimliği değişti — lisans={LicenseId}: banka karar kilidi {Seconds} sn içinde alınamadı (uçuştaki "
+                + "karar yazımı); hiçbir şey kaydedilmedi", licenseId, ResetLockTimeout.TotalSeconds);
+            // Düşen sıfırlama izleyicide iz bırakmaz (SaveAsync'in kuralı). Kilit her değişiklikten önce alınır; kapsamın sonraki bir
+            // kaydı yine de bir şey yazmasın.
+            _db.ChangeTracker.Clear();
+            throw new ObifinValidationException(ConcurrentMatchWriteMessage);
+        }
     }
 
     /// <summary>Kimlik kaydını (ve varsa gölge veri silmesini) tek SaveChanges'te yazar. <see cref="PaymentMatch.UpdatedAt"/>
@@ -428,7 +476,12 @@ public sealed class ObifinConnectionService
     /// bir kez daha sorulur (varsa izleyici boşaltılır ve <see cref="ShadowResetRefusedException"/>; tasarım §13), silme
     /// BİR kez yeniden denenir; ikinci çakışma admin'e gösterilebilir <see cref="ConcurrentMatchWriteMessage"/> olur ve düşen
     /// sıfırlama izleyiciden atılır (kapsamın sonraki bir SaveChanges'i onu tamamlamasın). Başka bir varlığın çakışması
-    /// eskisi gibi yukarı gider.</summary>
+    /// eskisi gibi yukarı gider.
+    /// <para>Kimlik değişiminde çağıranın açık işleminde, özel karar kilidi tutulurken koşar (<see cref="UpsertAsync"/> özeti; S3a planı
+    /// Karar 2): jeton tazelemesi, ikinci ret denetimi ve yeniden deneme de bu işlemdedir. Düşen kayıt EF'in kayıt noktasına döner,
+    /// yeniden deneme aynı işlemde yazar; commit'i çağıran yapar, ret ya da ikinci çakışmada işlem geri alınır. Jeton çakışması
+    /// karar kilidini almayan yazılardan gelir (gölge eşleştirme ve tarama, dekont bağdaştırması, admin): karar yazarı kilit
+    /// tutulurken yazamaz.</para></summary>
     private async Task SaveAsync(Guid licenseId, ShadowRows? shadow, CancellationToken ct)
     {
         try
