@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +21,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// Değerlendirme dekont onayının bağdaştırmasıyla yarışır: değerlendirme önce commit ederse eşleştiricinin satırı 2601'le
 /// kazananı döner, bağdaştırıcının bayat seçimi (K2) bir kez yeniden denenir ve <c>taken</c> (K3) hareketi eler, dekont gap'e
 /// düşer. (4) Taramanın 1b kuyruğu (<see cref="BankEvaluationQueue.Pending"/>) SQL'e çevrilir. Yarışlar sıraya dayanır
-/// (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15 Testler, §3
+/// "önceden dekonta bağlanmış None satır", §4.4; S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan satır bayrak
+/// açılınca tarama 1b'de soru ve ödeme olmadan kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı işlemde çözülür
+/// (gap, satır ve olay) ve sorulur; sink düşerse onay işi bağlar, tarama kapatır. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -223,6 +227,119 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             .Should().Be(0, "anahtar geçersizse hiçbir lisans enabled değil");
     }
 
+    [Fact]
+    public async Task Bayrak_kapaliyken_dekonta_baglanan_satir_bayrak_acilinca_soru_ve_odeme_olmadan_kapanir()
+    {
+        var s = await SeedAsync(enabled: false);
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        // Önerinin müşterisinin dekontu: bağ doğrulanmış (ConfirmedByHuman).
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, tx.OccurredAt.AddMinutes(10));
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        await using (var sinkDb = NewDb())
+            (await BankServiceGraph.Build(sinkDb, _bank).Decisions.EvaluateAsync(tx, BankDecisionSurface.Sink, CancellationToken.None))
+                .Should().Be(BankEvaluationOutcome.Shadow, "bayrak kapalı: sink gölgede yazar");
+        await ApproveAsync(receipt);
+        var linked = await RowAsync(tx.Id);
+        (linked.PaymentId, linked.Status, linked.Decision).Should().Be(
+            ((Guid?)receipt.Id, PaymentMatchStatus.ConfirmedByHuman, PaymentMatchDecision.None), "ön koşul: onay işi bağladı");
+        var payments = await CountAsync(db => db.Payments);
+        await EnableAsync(s.LicenseId);
+
+        await SweepAsync();
+
+        var row = await RowAsync(tx.Id);
+        row.Should().BeEquivalentTo(linked, o => o.Excluding(m => m.BankTransaction).Excluding(m => m.Decision)
+            .Excluding(m => m.DecisionRevision).Excluding(m => m.DecidedVia).Excluding(m => m.UpdatedAt), "bağ kalır");
+        (row.Decision, row.DecisionRevision, row.DecidedVia, row.AskReasons).Should().Be((PaymentMatchDecision.ClosedByReceipt, 1,
+            (BankDecisionSurface?)BankDecisionSurface.Sweep, (string?)null), "tarama 1b doğrulanmış bağı soru olmadan kapatır");
+        var evaluated = (await EventsAsync()).Should().ContainSingle().Subject;
+        (evaluated.TxId, evaluated.Surface, evaluated.WouldAutoApprove, evaluated.AskReasons).Should().Be(
+            ((Guid?)tx.Id, BankDecisionSurface.Sweep, (bool?)false, (string?)null));
+        (await CountAsync(db => db.Payments)).Should().Be(payments, "ikinci ödeme yazılmaz");
+        (await CountAsync(db => db.PaymentMatchGaps)).Should().Be(0, "dekont gap'e dönmez");
+    }
+
+    [Fact]
+    public async Task Yalniz_tutar_ve_zamanla_baglanmis_baska_kisinin_satiri_cozulur_sorulur()
+    {
+        var s = await SeedAsync(enabled: false);
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        // Başka kişinin dekontu: tek tutar ve zaman adayı bu hareket, gönderen adı açıklamada yok.
+        var receipt = Receipt(s.LicenseId, s.OtherShopperId, 450m, tx.OccurredAt.AddMinutes(10));
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        await using (var sinkDb = NewDb())
+            (await BankServiceGraph.Build(sinkDb, _bank).Decisions.EvaluateAsync(tx, BankDecisionSurface.Sink, CancellationToken.None))
+                .Should().Be(BankEvaluationOutcome.Shadow);
+        await ApproveAsync(receipt);
+        var linked = await RowAsync(tx.Id);
+        (linked.PaymentId, linked.ActualWpfCustomerId, linked.Status, linked.Decision).Should().Be(
+            ((Guid?)receipt.Id, (Guid?)s.OtherCustomerId, PaymentMatchStatus.Contradicted, PaymentMatchDecision.None),
+            "ön koşul: yalnız tutar ve zamanla bağ");
+        var payments = await CountAsync(db => db.Payments);
+        await EnableAsync(s.LicenseId);
+
+        await SweepAsync();
+
+        var row = await RowAsync(tx.Id);
+        row.Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            DecisionRevision = 1,
+            DecidedVia = (BankDecisionSurface?)BankDecisionSurface.Sweep,
+            PaymentId = (Guid?)null,
+            ActualWpfCustomerId = (Guid?)null,
+            DecidedAt = (DateTimeOffset?)null,
+            IbanConfirmedAt = (DateTimeOffset?)null,
+            Status = PaymentMatchStatus.Proposed,
+            ProposedWpfCustomerId = (Guid?)s.CustomerId,
+        }, "doğrulanmamış bağ çözülür, satır sorulur");
+        BankAskReasons.Parse(row.AskReasons).Should().Contain(BankAskReason.ReceiptOtherCustomer);
+        var gap = (await GapsAsync()).Should().ContainSingle("dekont gap'e döner").Subject;
+        (gap.PaymentId, gap.Reason, gap.ResolvedAt, gap.ResolvedBankTransactionId).Should().Be(
+            (receipt.Id, PaymentMatchGapReason.UnlinkedByAdmin, (DateTimeOffset?)null, (Guid?)null));
+        var evaluated = (await EventsAsync()).Should().ContainSingle().Subject;
+        ReceiptOf(evaluated).Should().Be(((Guid?)receipt.Id, (Guid?)gap.Id), "dekont aday, onu tutan gap olayda");
+        (await CountAsync(db => db.Payments)).Should().Be(payments);
+    }
+
+    [Fact]
+    public async Task Sink_duserse_onay_isi_baglar_tarama_kapatir()
+    {
+        var s = await SeedAsync();
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, tx.OccurredAt.AddMinutes(10));
+        // Sink düştü: hareketin satırı yok.
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        await ApproveAsync(receipt);
+        var linked = await RowAsync(tx.Id);
+        (linked.PaymentId, linked.Status, linked.Decision).Should().Be(
+            ((Guid?)receipt.Id, PaymentMatchStatus.ConfirmedByHuman, PaymentMatchDecision.None),
+            "ön koşul: onay işi satırı yazıp bağladı, karar katmanının dışında");
+
+        await SweepAsync();
+
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.DecisionRevision, row.DecidedVia, row.PaymentId).Should().Be((PaymentMatchDecision.ClosedByReceipt, 1,
+            (BankDecisionSurface?)BankDecisionSurface.Sweep, (Guid?)receipt.Id));
+        (await EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
+        (await CountAsync(db => db.PaymentMatchGaps)).Should().Be(0);
+    }
+
     private sealed record Seeded(Guid LicenseId, Guid CustomerId, Guid ShopperId, Guid OtherCustomerId, Guid OtherShopperId);
 
     private LicenseDbContext NewDb(params IInterceptor[] interceptors)
@@ -326,6 +443,60 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
     {
         await using var db = NewDb();
         return await db.PaymentMatchGaps.AsNoTracking().SingleAsync(g => g.Id == id);
+    }
+
+    private async Task<List<PaymentMatchGap>> GapsAsync()
+    {
+        await using var db = NewDb();
+        return await db.PaymentMatchGaps.AsNoTracking().ToListAsync();
+    }
+
+    private async Task<PaymentMatch> RowAsync(Guid transactionId)
+    {
+        await using var db = NewDb();
+        return await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == transactionId);
+    }
+
+    private async Task<List<BankDecisionEvent>> EventsAsync()
+    {
+        await using var db = NewDb();
+        return await db.BankDecisionEvents.AsNoTracking().ToListAsync();
+    }
+
+    private async Task<int> CountAsync<T>(Func<LicenseDbContext, IQueryable<T>> set)
+    {
+        await using var db = NewDb();
+        return await set(db).CountAsync();
+    }
+
+    /// <summary>Dekont onayının bağdaştırma işi, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>).</summary>
+    private async Task ApproveAsync(Payment receipt)
+    {
+        await using var db = NewDb();
+        await BankServiceGraph.Build(db, _bank).Reconciler.ReconcileApprovalAsync(receipt, CancellationToken.None);
+    }
+
+    /// <summary>Lisansın soru bayrağını açar; <c>Since</c> değişmez (bayrağı kapatıp açmak onu sıfırlamaz, tasarım §3).</summary>
+    private async Task EnableAsync(Guid licenseId)
+    {
+        await using var db = NewDb();
+        await db.Licenses.Where(l => l.Id == licenseId).ExecuteUpdateAsync(u => u.SetProperty(l => l.BankQuestionsEnabled, true));
+    }
+
+    /// <summary>Telafi taraması kendi bağlamında (1b: <see cref="BankEvaluationQueue.Pending"/>).</summary>
+    private async Task SweepAsync()
+    {
+        await using var db = NewDb();
+        await BankServiceGraph.Build(db, _bank).Sweep.RunAsync(CancellationToken.None);
+    }
+
+    /// <summary>Olayın <c>DetailsJson</c>'ındaki dekont adayı ve onu tutan gap.</summary>
+    private static (Guid? ReceiptPaymentId, Guid? GapId) ReceiptOf(BankDecisionEvent e)
+    {
+        using var document = JsonDocument.Parse(e.DetailsJson!);
+        static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
+        return (GuidOrNull(document.RootElement.GetProperty("receiptPaymentId")),
+            GuidOrNull(document.RootElement.GetProperty("gapId")));
     }
 
     /// <summary>Kurulduğu sürece eklenmeyi bekleyen her olayın adını sütun sınırının (32) bir fazlasına uzatır: olayın kaydı SQL
