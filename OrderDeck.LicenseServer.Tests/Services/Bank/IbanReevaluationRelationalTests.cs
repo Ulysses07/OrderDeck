@@ -94,7 +94,7 @@ public sealed class IbanReevaluationRelationalTests : IAsyncLifetime
         }
 
         await using (var db = NewDb(interceptor: null))
-            (await new BankMatchSweepJob(db, Recon(db), NullLogger<BankMatchSweepJob>.Instance).RunAsync(CancellationToken.None))
+            (await BankServiceGraph.Build(db).Sweep.RunAsync(CancellationToken.None))
                 .Should().Be(0, "1. aşama: satırı olmayan hareket yok");
 
         await using var verify = NewDb(interceptor: null);

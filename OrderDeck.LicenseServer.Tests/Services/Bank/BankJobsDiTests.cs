@@ -62,6 +62,7 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
         sp.GetRequiredService<ObifinAccountRefreshJob>().Should().NotBeNull();
         sp.GetRequiredService<BankDataRetentionJob>().Should().NotBeNull();
         sp.GetRequiredService<BankMatchSweepJob>().Should().NotBeNull();
+        sp.GetRequiredService<BankPaymentDecisionService>().Should().NotBeNull("sink ve tarama değerlendirmeyi çağırır");
         sp.GetRequiredService<PaymentMatcher>().Should().NotBeNull();
         sp.GetRequiredService<ObifinConnectionService>().Should().NotBeNull();
         sp.GetRequiredService<BankHasher>().Should().NotBeNull("Testing'de HashKey ApiFactory'den gelir");

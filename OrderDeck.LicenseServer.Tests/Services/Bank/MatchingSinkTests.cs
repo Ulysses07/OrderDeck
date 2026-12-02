@@ -66,7 +66,8 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
         }
     }
 
-    /// <summary>Üretimdeki kayıtların eşleştirme için gereken kısmı; her çağrı kendi InMemory veritabanı.</summary>
+    /// <summary>Üretimin değerlendirme kayıtları (<see cref="BankServiceGraph.AddTo"/>); her çağrı kendi InMemory veritabanı. Lisans
+    /// tohumlanmaz: değerlendirme gölge yoldadır, bugünkü davranış birebir (koruma).</summary>
     private static ServiceProvider Provider(IInterceptor? interceptor = null)
     {
         var name = $"sink-{Guid.NewGuid():N}";
@@ -77,9 +78,7 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
             o.UseInMemoryDatabase(name);
             if (interceptor is not null) o.AddInterceptors(interceptor);
         });
-        services.AddOptions<BankOptions>();
-        services.AddScoped<PaymentMatcher>();
-        services.AddScoped<PaymentMatchReconciler>();
+        BankServiceGraph.AddTo(services);
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
     }
 

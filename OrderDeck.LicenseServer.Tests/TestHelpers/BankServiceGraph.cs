@@ -1,0 +1,54 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+
+namespace OrderDeck.LicenseServer.Tests.TestHelpers;
+
+/// <summary>
+/// Havale değerlendirmesinin servis grafiği, testler için tek yerde (S3a planı Görev 10): eşleştirici, bağdaştırıcı, beklenti
+/// okuyucusu, izler, karar servisi ve tarama. <see cref="Build"/> grafiği verilen bağlamla doğrudan kurar (üretimdeki gibi hepsi
+/// aynı kapsamlı bağlamı paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka kayıtlarının değerlendirme için gereken
+/// kısmını DI'a ekler (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız burası değişir.
+/// </summary>
+internal static class BankServiceGraph
+{
+    /// <summary>Grafiği <paramref name="db"/> ile kurar. Ayarlar verilmezse varsayılanlar: anahtarsız banka ayarı (hiçbir lisans
+    /// <c>enabled</c> olmaz, gölge yol) ve alt sınırsız satış senkronu.</summary>
+    public static (PaymentMatcher Matcher, PaymentMatchReconciler Reconciler, BankPaymentDecisionService Decisions,
+        BankMatchSweepJob Sweep) Build(LicenseDbContext db, BankOptions? bank = null, SalesSyncOptions? sales = null)
+    {
+        var bankOptions = Options.Create(bank ?? new BankOptions());
+        var matcher = new PaymentMatcher(db, bankOptions, NullLogger<PaymentMatcher>.Instance);
+        var reconciler = new PaymentMatchReconciler(db, matcher, bankOptions, NullLogger<PaymentMatchReconciler>.Instance);
+        var ids = new CustomerIdResolver(db);
+        var traces = new BankPaymentTraces(db);
+        var expectations = new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bankOptions);
+        var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, bankOptions,
+            Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
+        var sweep = new BankMatchSweepJob(db, reconciler, decisions, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
+        return (matcher, reconciler, decisions, sweep);
+    }
+
+    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder). Bağlam ve günlük
+    /// çağıranındır.</summary>
+    public static IServiceCollection AddTo(IServiceCollection services)
+    {
+        services.AddOptions<BankOptions>();
+        services.AddOptions<SalesSyncOptions>();
+        services.AddScoped<CustomerIdResolver>();
+        services.AddScoped<PaymentPersonResolver>();
+        services.AddScoped<PaymentMatcher>();
+        services.AddScoped<PaymentMatchReconciler>();
+        services.AddScoped<BankPaymentTraces>();
+        services.AddScoped<PaymentExpectationReader>();
+        services.AddScoped<BankPaymentDecisionService>();
+        services.AddScoped<BankMatchSweepJob>();
+        return services;
+    }
+}

@@ -8,6 +8,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
@@ -61,12 +62,15 @@ public sealed class BankMatchSweepJobTests
         return new LicenseDbContext(options.Options);
     }
 
-    /// <summary>Üretimdeki gibi: iş, bağdaştırıcı ve eşleştirici aynı kapsamlı bağlamı paylaşır.</summary>
+    /// <summary>Üretimdeki gibi: iş, karar servisi, bağdaştırıcı ve eşleştirici aynı kapsamlı bağlamı paylaşır
+    /// (<see cref="BankServiceGraph"/>). Lisans tohumlanmaz: değerlendirme gölge yoldadır, 1b'nin kuyruğu boştur (koruma).</summary>
     private static BankMatchSweepJob Job(LicenseDbContext db, ILogger<BankMatchSweepJob>? log = null)
-        => new(db, new PaymentMatchReconciler(db,
-                new PaymentMatcher(db, Options.Create(new BankOptions()), NullLogger<PaymentMatcher>.Instance),
-                Options.Create(new BankOptions()), NullLogger<PaymentMatchReconciler>.Instance),
-            log ?? NullLogger<BankMatchSweepJob>.Instance);
+    {
+        var graph = BankServiceGraph.Build(db);
+        return log is null
+            ? graph.Sweep
+            : new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, Options.Create(new BankOptions()), log);
+    }
 
     /// <summary>Obifin bağlantısı olan bir lisans (kaydetmez): tarama yalnız bunların hareketlerine bakar. Kimlik alanı
     /// üretilir.</summary>

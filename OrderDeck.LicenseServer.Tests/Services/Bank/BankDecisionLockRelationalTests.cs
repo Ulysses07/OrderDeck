@@ -80,7 +80,7 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
 
         // K5: bağ artık satırın hesabından yeni.
         await using (var db = NewDb(reads))
-            (await new BankMatchSweepJob(db, Recon(db), NullLogger<BankMatchSweepJob>.Instance).RunAsync(CancellationToken.None))
+            (await BankServiceGraph.Build(db).Sweep.RunAsync(CancellationToken.None))
                 .Should().Be(0, "1. aşama: satırı olmayan hareket yok");
         reads.Count.Should().Be(0, "K5: taramanın 2. aşaması karar katmanındaki hareketi seçmez");
 
