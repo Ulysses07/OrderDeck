@@ -472,11 +472,11 @@ public sealed class ObifinConnectionService
     /// <summary>Kimlik kaydını (ve varsa gölge veri silmesini) tek SaveChanges'te yazar. <see cref="PaymentMatch.UpdatedAt"/>
     /// eşzamanlılık jetonudur: yüklenen eşleşmenin DELETE'i <c>WHERE UpdatedAt = özgün</c> taşır. Yüklemeden sonra çekimin
     /// eşleştiricisi, telafi taraması, dekont bağdaştırması ya da admin satıra yazdıysa kayıt DbUpdateConcurrencyException'la
-    /// düşer ve bütün işlem geri alınır. Çakışan girdilerin HEPSİ eşleşmeyse eşleşmelerin jetonu DB'den tazelenir, banka kararı
-    /// bir kez daha sorulur (varsa izleyici boşaltılır ve <see cref="ShadowResetRefusedException"/>; tasarım §13), silme
-    /// BİR kez yeniden denenir; ikinci çakışma admin'e gösterilebilir <see cref="ConcurrentMatchWriteMessage"/> olur ve düşen
-    /// sıfırlama izleyiciden atılır (kapsamın sonraki bir SaveChanges'i onu tamamlamasın). Başka bir varlığın çakışması
-    /// eskisi gibi yukarı gider.
+    /// düşer ve yazdıkları geri alınır (ilişkisel yolda EF'in kayıt noktasına; çağıranın işlemi açık kalır, aşağıda). Çakışan
+    /// girdilerin HEPSİ eşleşmeyse eşleşmelerin jetonu DB'den tazelenir, banka kararı bir kez daha sorulur (varsa izleyici
+    /// boşaltılır ve <see cref="ShadowResetRefusedException"/>; tasarım §13), silme BİR kez yeniden denenir; ikinci çakışma
+    /// admin'e gösterilebilir <see cref="ConcurrentMatchWriteMessage"/> olur ve düşen sıfırlama izleyiciden atılır (kapsamın
+    /// sonraki bir SaveChanges'i onu tamamlamasın). Başka bir varlığın çakışması eskisi gibi yukarı gider.
     /// <para>Kimlik değişiminde çağıranın açık işleminde, özel karar kilidi tutulurken koşar (<see cref="UpsertAsync"/> özeti; S3a planı
     /// Karar 2): jeton tazelemesi, ikinci ret denetimi ve yeniden deneme de bu işlemdedir. Düşen kayıt EF'in kayıt noktasına döner,
     /// yeniden deneme aynı işlemde yazar; commit'i çağıran yapar, ret ya da ikinci çakışmada işlem geri alınır. Jeton çakışması

@@ -27,9 +27,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// alır, değerlendirme aynı kaynağı paylaşımlı alarak yazar. Uçuştaki değerlendirme commit etmeden sıfırlama başlamaz, commit'ten
 /// sonra ret denetimi kararı görür ve reddeder; sıfırlama kilidi tutarken gelen değerlendirme onun commit'ini bekler ve silinen
 /// harekete yazmaz. Prod'da RCSI açık, düz okuma uçuştaki kararı görmez; RCSI kapalı veritabanında okuma satır kilidinde bekler ve
-/// ilk test boşuna geçerdi: önkoşul iki testin de başında sınanır. Bekleme <see cref="BlockedRequestProbe"/> ile görülür, sabit süre
-/// yok; sonuç önce, bekleme en sonda iddia edilir. Jeton testlerinin karşı yazıları kilit almaz (düz EF): özel kilitte
-/// beklemezler.</para>
+/// ilk test boşuna geçerdi: önkoşul iki testin de başında sınanır. Kilit süresinde alınamazsa yönetici
+/// <see cref="ObifinConnectionService.ConcurrentMatchWriteMessage"/> görür: süre üretim sabitidir
+/// (<see cref="ObifinConnectionService.ResetLockTimeout"/>), o test bu kadar sürer ve RCSI'ya dayanmaz. Bekleme
+/// <see cref="BlockedRequestProbe"/> ile görülür, sabit süre yok; sonuç önce, bekleme en sonda iddia edilir. Jeton testlerinin karşı
+/// yazıları kilit almaz (düz EF): özel kilitte beklemezler.</para>
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -311,6 +313,37 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
         (await verify.BankTransactions.AsNoTracking().CountAsync(t => t.LicenseId == s.LicenseId)).Should().Be(0,
             "sıfırlama hareketi sildi");
         waited.Should().BeTrue("değerlendirme sıfırlamanın özel karar kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Karar_kilidi_suresinde_alinamazsa_admin_mesaji_verir_hicbir_sey_yazilmaz()
+    {
+        // (koruma) Uçuştaki bir karar yazımının işlemi ResetLockTimeout içinde bitmez (burada test sonuna dek açık): sıfırlama özel
+        // kilidi alamaz, yönetici sayfası 500 yerine ConcurrentMatchWriteMessage gösterir (Karar 2). Kilit her değişiklikten önce
+        // alınır: hiçbir şey silinmez, kimlik yazılmaz, düşen sıfırlama izleyicide kalmaz. Süre üretim sabitidir, test o kadar
+        // sürer; testi kısaltmak için sabit değiştirilmez.
+        var s = await SeedAsync();
+        await using var decision = NewDb(interceptor: null);
+        await using var inFlight = await decision.Database.BeginTransactionAsync();
+        await BankDecisionAppLock.AcquireSharedAsync(decision, s.LicenseId, CancellationToken.None);
+        await using var resetDb = NewDb(interceptor: null);
+
+        var reset = Task.Run(() => Svc(resetDb).UpsertWithResultAsync(s.LicenseId, "", $"api-{Guid.NewGuid():N}@x",
+            password: null, apiKey: null, CancellationToken.None, allowShadowReset: true));
+        var waited = await BlockedRequestProbe.WaitsOnAsync(_connStr,
+            ((SqlConnection)decision.Database.GetDbConnection()).ServerProcessId, reset, WaitLimit);
+
+        var act = () => reset.WaitAsync(ObifinConnectionService.ResetLockTimeout + WaitLimit);
+        await act.Should().ThrowAsync<ObifinValidationException>()
+            .WithMessage(ObifinConnectionService.ConcurrentMatchWriteMessage);
+        resetDb.ChangeTracker.HasChanges().Should().BeFalse("düşen sıfırlama kapsamın sonraki bir kaydında tamamlanmaz");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.PaymentMatches.AsNoTracking().CountAsync(m => m.Id == s.MatchId)).Should().Be(1, "hiçbir şey silinmedi");
+        (await verify.BankTransactions.AsNoTracking().CountAsync(t => t.Id == s.TransactionId)).Should().Be(1);
+        (await verify.ObifinConnections.AsNoTracking().SingleAsync(c => c.LicenseId == s.LicenseId)).UserCode
+            .Should().Be(s.UserCode, "kimlik yazılmadı");
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0);
+        waited.Should().BeTrue("sıfırlama uçuştaki karar yazımının kilidinde bekledi");
     }
 
     /// <summary>Karar katmanına giriş gibi (S3a'nın değerlendirmesi, S3b'nin "Evet"i): satıra ayrı bir bağlamda karar yazar, jetonu
