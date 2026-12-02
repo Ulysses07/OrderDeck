@@ -250,14 +250,18 @@ public sealed class PaymentMatchReconciler
         return await LatestLinkAuditAsync(tx.Id, ct) == AuditEvents.BankMatchManual;
     }
 
-    /// <summary>Yönetici hareketin dekont bağını kaldırmış mı (sınıf özeti, "Kaldırma dekontu ölçümden düşürmez": admin'in kaldırdığı bağ
-    /// kendiliğinden geri gelmez): hareketin en yeni elle eşleme ya da kaldırma denetimi (<see cref="AuditEvents.BankMatchManual"/>,
-    /// <see cref="AuditEvents.BankMatchUnmatch"/>; hedefi hareket) kaldırma. Denetim yoksa ya da en yenisi elle eşlemeyse yanlış; aynı anlı
-    /// iki denetimde kaldırma önde (<see cref="ExistingLinkVerifiedAsync"/>'in kuralı). Karar katmanının gap planı dalı
-    /// (<see cref="BankPaymentDecisionService"/>; S3a planı Karar 4(6)) bununla yöneticinin bağ kaldırdığı harekete doğrulanmış bağ
-    /// kurmaz: gölge yolda kaldırılan hareketle gap çözümü bir daha koşmaz, karar katmanında ise taramanın 1b'si hareketin <c>None</c>
-    /// satırını yeniden değerlendirir. Banka Eşleştirme sayfası denetimi kaldırmadan SONRA ayrı kayıtla yazar: kaldırmanın commit'i ile
-    /// denetim arasındaki pencerede ve denetimi yazılamamış kaldırmada yanlış döner (bilinen kalıntı). Yazmaz, izlemez.</summary>
+    /// <summary>Yöneticinin bu hareketteki son eylemi kaldırma mı (elle karar ya da dekont bağı; sınıf özeti, "Kaldırma dekontu
+    /// ölçümden düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez): hareketin en yeni elle eşleme ya da kaldırma denetimi
+    /// (<see cref="AuditEvents.BankMatchManual"/>, <see cref="AuditEvents.BankMatchUnmatch"/>; hedefi hareket) kaldırma. Denetim yoksa
+    /// ya da en yenisi elle eşlemeyse yanlış; aynı anlı iki denetimde kaldırma önde (<see cref="ExistingLinkVerifiedAsync"/>'in kuralı).
+    /// Banka Eşleştirme sayfası kaldırma denetimini her kaldırmada yazar; denetim kaldırılanın dekont bağı mı dekontsuz elle karar mı
+    /// olduğunu taşımaz, ikisinde de doğru. Karar katmanının gap planı dalı (<see cref="BankPaymentDecisionService"/>; S3a planı Karar
+    /// 4(6)) bununla yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurmaz. Gölge yolda kaldırılan hareketle gap çözümü normalde
+    /// bir daha koşmaz (sink hareketi bir kez alır, taramanın 1. aşaması satırı olan hareketi seçmez); karar katmanında ise taramanın
+    /// 1b'si hareketin <c>None</c> satırını yeniden değerlendirir. Bilinen kalıntılar: sayfa denetimi kaldırmadan SONRA ayrı kayıtla
+    /// yazar, kaldırmanın commit'i ile denetim arasındaki pencerede ve denetimi yazılamamış kaldırmada yanlış döner; 1b hareketi
+    /// seçtikten sonra bayrak kapanırsa hareket gölge yola düşer, oradaki gap çözümü bu denetime bakmaz ve bağı geri kurabilir. Yazmaz,
+    /// izlemez.</summary>
     public async Task<bool> AdminUnlinkedAsync(BankTransaction tx, CancellationToken ct)
         => await LatestLinkAuditAsync(tx.Id, ct) == AuditEvents.BankMatchUnmatch;
 

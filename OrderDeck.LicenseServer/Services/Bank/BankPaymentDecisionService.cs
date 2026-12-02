@@ -94,9 +94,9 @@ public enum BankEvaluationOutcome
 /// dekontun kişisi ya da gönderen adı açıklamada) bağ, gap kapanışı ve IBAN (<c>HumanApproval</c>;
 /// <see cref="PaymentMatchReconciler.LinkVerifiedAsync"/>) kararla aynı kayıtta yazılır, sonuç <c>ClosedByReceipt</c>. Doğrulanmamışsa
 /// bağ kurulmaz, gap açık kalır, dekont adaydır ve koşul 8 tutmaz. Hareketin son elle eşleme/kaldırma denetimi kaldırmaysa
-/// (<see cref="PaymentMatchReconciler.AdminUnlinkedAsync"/>) bağ doğrulanmış olsa da kurulmaz: yöneticinin kaldırdığı bağ
-/// kendiliğinden geri gelmez; dekont doğrulanmamış gibi sorulur.
-/// (7) Öneri, aday ya da doğrulanmamış dekont adayı varsa <c>Awaiting</c>, (8) yoksa <c>Unmatched</c>.</para>
+/// (kaldırılan dekont bağı ya da dekontsuz elle karar; <see cref="PaymentMatchReconciler.AdminUnlinkedAsync"/>) bağ doğrulanmış
+/// olsa da kurulmaz: yöneticinin kaldırdığı bağ kendiliğinden geri gelmez; dekont doğrulanmamış gibi sorulur.
+/// (7) Öneri, aday ya da bağlanmayan dekont adayı varsa <c>Awaiting</c>, (8) yoksa <c>Unmatched</c>.</para>
 /// <para><b>Kural (soran dallar: (4)'ün çözülen kolu, (7), (8)).</b> <see cref="BankAutoApproveRule.Evaluate"/>'in girdisi: öneri
 /// kişisinde beklenti (<see cref="PaymentExpectationReader"/>, havalenin tutarıyla), çift ödeme izleri
 /// (<see cref="BankPaymentTraces.ForTransferAsync"/>; (4)'ün aynı kayıtta çözdüğü dekont dahil), asıl kayıt, satış senkronu hazırlığı
@@ -116,7 +116,8 @@ public enum BankEvaluationOutcome
 /// <c>DetailsJson</c> <c>{expectations:[{id, version, remaining}],
 /// requested, receiptPaymentId, gapId}</c>: <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
-/// (6)'da doğrulanmamış planın dekontu), öbür dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
+/// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette), öbür dallarda boş. Olay ve satır
+/// ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
 /// </summary>
 public sealed class BankPaymentDecisionService(
     LicenseDbContext db,
@@ -307,12 +308,15 @@ public sealed class BankPaymentDecisionService(
         PaymentMatcher.Apply(row, computation);
         var plan = await reconciler.PlanGapAsync(tx, ct);
         // Yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurulmaz (bağdaştırıcının sınıf özeti, "Kaldırma dekontu ölçümden
-        // düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez; tasarım §3, §4.4). Gölge yolda kaldırılan hareketle gap çözümü
-        // bir daha koşmaz; burada taramanın 1b'si None satırı yeniden değerlendirir (kill switch'te sayfadan kaldırılan bağ, ya da sink
-        // düşmüşken onay işinin bağladığı satırdan kaldırılan bağ). Bağ kurulmaz, gap açık kalır, IBAN öğretilmez; dekont doğrulanmamış
-        // kolla aynı sonuçla sorulur, koşul 8 (ReceiptOtherCustomer) dahil: yöneticinin kaldırdığı dekont çözülmeden kural hiçbir zaman
-        // "otomatik onaylanır" dememeli (S6'da gerçek onay çift sayım olurdu; 6(b) dekont bir isteğe bağlıysa tutmayabilir), metin
-        // ("… adlı müşterinin dekontuyla aynı tutar") aynı kişide de doğrudur. Denetim yalnız plan ve doğrulama tuttuysa okunur.
+        // düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez; tasarım §3, §4.4). Normal gölge yolunda kaldırılan hareketle gap
+        // çözümü bir daha koşmaz (sink hareketi bir kez alır, taramanın 1. aşaması satırı olan hareketi seçmez); burada taramanın 1b'si
+        // None satırı yeniden değerlendirir (kill switch'te sayfadan kaldırılan bağ, ya da sink düşmüşken onay işinin bağladığı satırdan
+        // kaldırılan bağ). Bağ kurulmaz, gap açık kalır, IBAN öğretilmez; dekont doğrulanmamış kolla aynı sonuçla sorulur, koşul 8
+        // (ReceiptOtherCustomer) dahil: yöneticinin kaldırdığı dekont çözülmeden kural hiçbir zaman "otomatik onaylanır" dememeli (S6'da
+        // gerçek onay çift sayım olurdu; 6(b) dekont bir isteğe bağlıysa tutmayabilir), metin ("… adlı müşterinin dekontuyla aynı
+        // tutar") aynı kişide de doğrudur. Kaldırma denetimi kaldırılanın dekont bağı mı dekontsuz elle karar mı olduğunu taşımaz:
+        // dekontsuz elle kararı kaldırılmış harekete de bağ kurulmaz; bilinçli ve tutucudur, bedeli fazladan bir sorudur. Denetim yalnız
+        // plan ve doğrulama tuttuysa okunur.
         if (plan is not null && await reconciler.ConfirmsAsync(row, tx, plan.ReceiptCustomerId, plan.PayerName, ct)
             && !await reconciler.AdminUnlinkedAsync(tx, ct))
         {
@@ -320,7 +324,7 @@ public sealed class BankPaymentDecisionService(
             return Verdict.ClosedByReceipt;
         }
 
-        // (7) Öneri, aday ya da doğrulanmamış dekont adayı: sorulur (koşul 8 tutmaz); (8) yoksa eşleşmeyen.
+        // (7) Öneri, aday ya da bağlanmayan dekont adayı: sorulur (koşul 8 tutmaz); (8) yoksa eşleşmeyen.
         var (rule, person) = await EvaluateRuleAsync(tx, computation, ibanState, unverifiedGapReceipt: plan is not null,
             releasedReceipt: null, now, ct);
         var asked = computation.ProposedWpfCustomerId is not null || computation.Candidates.Count > 0 || plan is not null;
@@ -378,8 +382,8 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Kuralın girdisini kurar ve değerlendirir (sınıf özeti, "Kural"). Kişiye bağlı girdiler (2-6) yalnız öneri varken
     /// okunur; önerinin kişisinin beklentileri de döner (olayın ölçüm değerleri). Koşul 8'in girdisi
     /// (<paramref name="unverifiedGapReceipt"/>) dekont adayından: (4)'te çözülen dekont başka kişinin ya da öneri yok, (6)'da
-    /// doğrulanmamış gap planı. <paramref name="releasedReceipt"/> (4)'ün aynı kayıtta çözdüğü dekonttur: §5-6(b)'nin izlerine
-    /// ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
+    /// bağlanmayan gap planı (doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette). <paramref name="releasedReceipt"/> (4)'ün
+    /// aynı kayıtta çözdüğü dekonttur: §5-6(b)'nin izlerine ayrıca katılır (<see cref="ReleasedReceiptIsTraceAsync"/>).</summary>
     private async Task<(BankRuleResult Rule, PersonExpectations? Person)> EvaluateRuleAsync(BankTransaction tx,
         MatchComputation computation, BankIbanState? ibanState, bool unverifiedGapReceipt, Payment? releasedReceipt,
         DateTimeOffset now, CancellationToken ct)

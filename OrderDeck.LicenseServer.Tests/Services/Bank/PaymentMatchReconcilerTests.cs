@@ -2035,8 +2035,9 @@ public sealed class PaymentMatchReconcilerTests
             ("kaldırma sonra yeniden elle eşleme", Audited((manual, 1), (unmatch, 2), (manual, 3)), false),
             ("aynı anda elle eşleme ve kaldırma", Audited((manual, 1), (unmatch, 1)), true),
         ];
+        // Başka hareketin kaldırma denetimi depodaki en yeni denetimdir: hedef süzgeci olmasa bu durum kendi başına doğru dönerdi.
         var foreign = Audited();
-        db.AuditLogs.Add(MatchAudit(Guid.NewGuid(), unmatch, when.AddHours(1)));
+        db.AuditLogs.Add(MatchAudit(Guid.NewGuid(), unmatch, when.AddHours(4)));
         db.SaveChanges();
 
         foreach (var (@case, tx, expected) in cases)
