@@ -24,7 +24,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// hareketleri; en eskiden başlanarak koşu başına en çok <see cref="MaxPerRun"/>, aynı yoldan. <see cref="LookbackDays"/> yalnız
 /// 1. aşamanın, yani gölge yolun sınırıdır: bayrak arada kapalıyken gölgede yazılmış <c>None</c> satırlar (bayrağı kapatıp açmak
 /// <c>Since</c>'i sıfırlamaz, tasarım §3) ve düşen ya da vazgeçilen (<see cref="BankEvaluationOutcome.GaveUp"/>) değerlendirmenin
-/// hareketi 30 günden eski olsa da değerlendirilir. Karar katmanına giren satır kuyruktan çıkar.</para>
+/// hareketi 30 günden eski olsa da değerlendirilir. Karar katmanına giren satır kuyruktan çıkar. Bu koşunun 1. aşamasında düşen
+/// hareket 1b'de atlanır: karar yolunda düşen hareket satırsız kalıp kuyruğa da girer, aynı koşuda yeniden denenseydi hata iki
+/// kez loglanıp sayılırdı; sonraki koşu yeniden dener. Vazgeçilen hareket atlanmaz, 1b onu aynı koşuda yeniden dener.</para>
 /// <para><b>2. aşama: IBAN hafızası değişince.</b> Eşleştirici hafızayı yalnız hesap anında okur. Kural: insan kararı olmayan bir
 /// satırın önerisi hafızanın GÜNCEL haliyle hesaplanmış olmalı. Elle eşleme ve kaldırma bunu anında uygular
 /// (<see cref="PaymentMatchReconciler"/>, "IBAN hafızası eski havalelere de uygulanır"); bu aşama telafisidir: o yeniden
@@ -57,9 +59,13 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// eskiden başlayan tarama kalıcı düşen tek bir harekette durup arkasındakileri aç bırakırdı. Yalnız ilk
 /// <see cref="MaxReportedFailures"/> hata Error düzeyinde loglanır ve istisnaya konur (gerisi Debug; toplam mesajda):
 /// eşleştiricideki bir hata her satırı düşürürse koşu yüzlerce yığın izi üretmesin. Art arda
-/// <see cref="ConsecutiveFailureLimit"/> hata zehirli satır değil kesintidir: koşu kesilir (1b ve 2. aşama da koşmaz). Sayaçlar
-/// üç aşamada ortaktır. Yalnız işin kendi iptali döngüyü hemen keser, hata sayılmaz. Değerlendirmenin vazgeçmesi
-/// (<see cref="BankEvaluationOutcome.GaveUp"/>: iki çakışma, hiçbir şey yazılmadı) hata değildir; servis uyarı loglar.</para>
+/// <see cref="ConsecutiveFailureLimit"/> hata zehirli satır değil kesintidir: aşama kesilir; 1. aşama kesilirse koşu kesilir (1b ve
+/// 2. aşama da koşmaz). Toplam ve raporlanan hatalar üç aşamada, ardışık sayaç 1. ve 2. aşamada ortaktır. 1b'nin ardışık sayacı
+/// kendinedir ve kesilmesi 2. aşamayı durdurmaz: kuyruğu yaşlanmaz, başında kalıcı düşen hareketler birikip her koşuda sınırı
+/// doldurabilir (1b'nin arkası bekler, koşu Failed görünür); ortak sayaçla tek lisansın verisi bütün lisansların 2. aşamasını
+/// süresiz durdururdu. Kesintiyse 2. aşama da sınırında kesilir. Yalnız işin kendi iptali döngüyü hemen keser, hata sayılmaz.
+/// Değerlendirmenin vazgeçmesi (<see cref="BankEvaluationOutcome.GaveUp"/>: iki çakışma, hiçbir şey yazılmadı) hata değildir;
+/// servis uyarı loglar.</para>
 /// <para>Çekimle eşzamanlı koşabilir: aynı hareketi sink de değerlendiriyorsa gölgede eşleştirici tek satırda buluşturur, karar
 /// yolunda hareket başına tek satır indeksi kaybedeni yeniden denemeye düşürür ve o satıra dokunmaz (tek satır, tek olay).</para></summary>
 [DisableConcurrentExecution(LockResource, 300)]
@@ -75,7 +81,7 @@ public sealed class BankMatchSweepJob
     public const int TrackerClearInterval = 50;
     /// <summary>Koşu başına Error düzeyinde loglanan ve <see cref="AggregateException"/>'a konan en fazla hata.</summary>
     public const int MaxReportedFailures = 5;
-    /// <summary>Arada tek başarı olmadan bu kadar hata: kesinti sayılır, koşu kesilir.</summary>
+    /// <summary>Arada tek başarı olmadan bu kadar hata: kesinti sayılır, aşama kesilir (1. aşamada koşu; sınıf özeti).</summary>
     public const int ConsecutiveFailureLimit = 20;
     /// <summary>Çekimden bu kadar süre geçmemiş hareket taranmaz: sink'in sırasındadır.</summary>
     public static readonly TimeSpan FetchGrace = TimeSpan.FromMinutes(15);
@@ -123,18 +129,28 @@ public sealed class BankMatchSweepJob
             _log.LogInformation("Banka eşleştirme taraması: {Matched} kaçırılmış hareket değerlendirildi, {Failed} düştü",
                 matched, failures.Failed);
 
-        // 1b (sınıf özeti): karar bekleyenler, LookbackDays'siz.
+        // 1b (sınıf özeti): karar bekleyenler, LookbackDays'siz; bu koşuda düşen hareket atlanır. Ardışık sayaç 1b'nin
+        // kendinedir: 1. aşamanınki 2. aşamaya olduğu gibi geçer, 1b'nin kesilmesi 2. aşamayı durdurmaz.
+        var queueAborted = false;
         if (!failures.Aborted)
         {
-            var failedBefore = failures.Failed;
-            var pending = await BankEvaluationQueue.Pending(_db, _bank, now).AsNoTracking()
-                .OrderBy(t => t.OccurredAt).ThenBy(t => t.Id)
-                .Take(MaxPerRun)
-                .ToListAsync(ct);
+            var pending = (await BankEvaluationQueue.Pending(_db, _bank, now).AsNoTracking()
+                    .OrderBy(t => t.OccurredAt).ThenBy(t => t.Id)
+                    .Take(MaxPerRun)
+                    .ToListAsync(ct))
+                .Where(t => !failures.Transactions.Contains(t.Id))
+                .ToList();
+            var (failedBefore, consecutiveBefore) = (failures.Failed, failures.Consecutive);
+            failures.Consecutive = 0;
             var evaluated = await EvaluateAllAsync(pending, failures, ct);
+            queueAborted = failures.Aborted;
+            failures.Consecutive = consecutiveBefore;
             if (pending.Count > 0)
                 _log.LogInformation("Banka eşleştirme taraması: değerlendirilmeyi bekleyen {Evaluated} hareket değerlendirildi, "
                     + "{Failed} düştü", evaluated, failures.Failed - failedBefore);
+            if (queueAborted)
+                _log.LogWarning("Banka eşleştirme taraması: değerlendirilmeyi bekleyenlerde art arda {Limit} hata — 1b kesildi, "
+                    + "2. aşama koşuyor", ConsecutiveFailureLimit);
         }
 
         var reevaluated = failures.Aborted ? 0
@@ -148,6 +164,7 @@ public sealed class BankMatchSweepJob
         if (failures.Failed > 0)
             throw new AggregateException(
                 $"Banka eşleştirme taraması {failures.Failed} harekette düştü"
+                + (queueAborted ? $"; değerlendirilmeyi bekleyenlerde art arda {ConsecutiveFailureLimit} hata, 1b kesildi" : "")
                 + (failures.Aborted ? $"; art arda {ConsecutiveFailureLimit} hata, koşu kesildi" : "")
                 + $" (ilk {failures.Reported.Count} hata içeride).", failures.Reported);
         return matched;
@@ -229,11 +246,13 @@ public sealed class BankMatchSweepJob
         return reevaluated;
     }
 
-    /// <summary>Bir hareketin hatasını sayar ve loglar (sınıf özeti); koşu kesilmeliyse true.</summary>
+    /// <summary>Bir hareketin hatasını sayar, hareketi bu koşuda düşenlere ekler ve loglar (sınıf özeti); aşama kesilmeliyse
+    /// true.</summary>
     private bool Fail(Failures failures, Exception ex, Guid transactionId, bool reevaluation)
     {
         failures.Failed++;
         failures.Consecutive++;
+        failures.Transactions.Add(transactionId);
         var level = failures.Reported.Count < MaxReportedFailures ? LogLevel.Error : LogLevel.Debug;
         if (level == LogLevel.Error) failures.Reported.Add(ex);
         if (reevaluation)
@@ -245,12 +264,15 @@ public sealed class BankMatchSweepJob
         return failures.Aborted;
     }
 
-    /// <summary>Koşunun iki aşamasında ortak hata sayaçları.</summary>
+    /// <summary>Koşunun hata sayaçları (sınıf özeti): toplam, raporlananlar ve düşen hareketler üç aşamada ortak; ardışık sayaç
+    /// 1. ve 2. aşamada ortak, 1b kendi koşusu boyunca ayrı tutar.</summary>
     private sealed class Failures
     {
         public int Failed { get; set; }
         public int Consecutive { get; set; }
         public List<Exception> Reported { get; } = new();
+        /// <summary>Bu koşuda düşen hareketler: 1b onları atlar.</summary>
+        public HashSet<Guid> Transactions { get; } = new();
         public bool Aborted => Consecutive >= ConsecutiveFailureLimit;
     }
 }
