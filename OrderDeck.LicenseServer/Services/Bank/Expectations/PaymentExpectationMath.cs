@@ -26,7 +26,8 @@ public sealed record RecordAmounts(decimal? Effective, decimal Fee, bool H1, boo
 /// siparişin payı hayalet kalan olurdu: kayıt 14 gün açık görünür, sonraki "Evet"te seçili gelirdi. Kalan, güncel borç, liste ve
 /// varsayılan seçim, tahsis ve fazla, §5-5 eşitliği ve dekont onayının tahsisi aynı değeri görür.</para>
 /// <para>S3d H1/H2, <see cref="CurrentDebt"/> ve <see cref="OrderSetReliable"/>'ı buradan çağırır (Karar 9): adımın nedenini
-/// (§4.6.1-3) aynı çekirdeğin H1/H2'si ve güncel borcuyla kurar, <see cref="OrderSetReliable"/>'ı olay değeri için kullanır.</para>
+/// (§4.6.1-3) aynı çekirdeğin H1/H2'si ve güncel borcuyla kurar, <see cref="OrderSetReliable"/>'ı olay değeri için kullanır;
+/// cevap 2 olduğu için S3d onu küme-bilinir sınaması olarak da kullanabilir.</para>
 /// </summary>
 public static class PaymentExpectationMath
 {
@@ -162,11 +163,10 @@ public static class PaymentExpectationMath
     /// Seçimin sipariş kümesi kargoya kart açılmadan, kendiliğinden bağlanabilir mi (§2.6'nın ölçüm değeri, S3a planı Karar 9):
     /// seçim boş değil; her kayıt kira (<c>Lease</c>), <c>session:</c> kapsamlı, etkin hâli <c>Delivered</c> ya da
     /// <c>Unconfirmed</c>; her kayıtta H1 ya da H2; H1'siz (yalnız kurala uyarak küçülmüş) kayıt varsa ödeme seçimin güncel
-    /// borcuna kuruşu kuruşuna eşit (§2.6'nın lafzı, planın varsayılanı). Değişmemiş kümede (H1) eksik ödeme de <c>true</c>'dur:
-    /// küme istekten bilinir, adım <c>Shortage</c>'la sorulur, sipariş seçme kartı açılmaz (§4.6.1-2/3). Tek tanım burasıdır;
-    /// değerlendirme olayı ve S3d buradan çağırır.
-    /// <para><b>Sahibe tek soru (Karar 9):</b> küçülmüş istekte eksik ödeme de bağlanabilir sayılsın mı ("ödeme borçtan büyük
-    /// değil")? Cevap evetse yalnız son koşul değişir.</para>
+    /// borcundan büyük değil (Karar 9, cevap 2; §2.6'nın "eşit" lafzından ayrılır, metni docs işinde). Eksik ödemede küme
+    /// istekten bilinir: adım <c>Shortage</c>'la sorulur, sipariş seçme kartı açılmaz (§4.6.1-2/3); değişmemiş kümede (H1) de
+    /// küçülmüşte de <c>true</c>'dur. Küçülmüş kümede fazla ödemede neden <c>OrdersChanged</c>'dır, kart açılır (§4.6.1-2):
+    /// <c>false</c>. Tek tanım burasıdır; değerlendirme olayı ve S3d buradan çağırır.
     /// </summary>
     /// <param name="selection">Varsayılan seçimin kayıtları ve tutarları.</param>
     /// <param name="payment">Havalenin tutarı.</param>
@@ -188,7 +188,7 @@ public static class PaymentExpectationMath
             anyShrunk = true;
         }
 
-        return !anyShrunk || payment == currentDebt;
+        return !anyShrunk || payment <= currentDebt;
     }
 
     /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0.</summary>

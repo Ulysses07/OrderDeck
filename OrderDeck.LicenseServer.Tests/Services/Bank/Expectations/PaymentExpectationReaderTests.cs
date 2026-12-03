@@ -835,11 +835,12 @@ public sealed class PaymentExpectationReaderTests
     /// Güncel borç ve <c>OrderSetReliable</c> varsayılan seçimden (§2.6, §4.6.1-2; Karar 9): istek yokken seçim boş, borç 0,
     /// <c>false</c>. Değişmemiş kümeli tek istek (H1, 380) tam eşit havaleyle seçilir: borç 380, <c>true</c>; eksik ödemede
     /// (200) de seçilir ve <c>true</c>'dur (küme istekten bilinir, adım <c>Shortage</c>'la sorulur). Bir iptal kümeyi kurala
-    /// uyarak küçültür (H2, etkin 280): istek yalnız kümesi değiştiği için güvenilmez tek açık istektir, seçili gelir; ödeme
-    /// güncel borca eşitse (280) <c>true</c>, değilse (200) <c>false</c> (§2.6'nın lafzı, planın varsayılanı). Tasarımın örneği
-    /// (§4.6.1-2): iptalden sonra 100 ödenince kalan 180'dir; ikinci havalede güncel borç 180'dir (etkin tutar 280 değil),
-    /// 180'lik ödeme ona eşittir: <c>true</c>. Tahsis iptalden sonra olduğu için kapsam ödemeden sonra değişmiş sayılmaz,
-    /// istisna sürer.
+    /// uyarak küçültür (H2, etkin 280): istek yalnız kümesi değiştiği için güvenilmez tek açık istektir, her tutarda seçili
+    /// gelir; ödeme güncel borçtan büyük değilse <c>true</c> (280 eşit; 200 eksik: H1'deki gibi küme istekten bilinir, adım
+    /// <c>Shortage</c>'la sorulur; Karar 9'un cevabı 2, §2.6'nın "eşit" lafzından ayrılır), büyükse (300) <c>false</c> (neden
+    /// <c>OrdersChanged</c>, kart açılır). Tasarımın örneği (§4.6.1-2): iptalden sonra 100 ödenince kalan 180'dir; ikinci
+    /// havalede güncel borç 180'dir (etkin tutar 280 değil), 180'lik ödeme ona eşittir: <c>true</c>. Tahsis iptalden sonra
+    /// olduğu için kapsam ödemeden sonra değişmiş sayılmaz, istisna sürer.
     /// </summary>
     [Fact]
     public async Task Guncel_borc_ve_OrderSetReliable_varsayilan_secimden()
@@ -869,10 +870,15 @@ public sealed class PaymentExpectationReaderTests
         ShouldChoose(x, a);
         (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, true), "H2 ve ödeme güncel borca eşit");
 
+        x = await k.ReadAsync(Now, payment: 300m);
+
+        ShouldChoose(x, a);
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, false), "H2'de fazla ödeme: OrdersChanged, kart açılır");
+
         x = await k.ReadAsync(Now, payment: 200m);
 
         ShouldChoose(x, a);
-        (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, false), "H2'de ödeme güncel borca eşit değil (Karar 9)");
+        (x.CurrentDebt, x.OrderSetReliable).Should().Be((280m, true), "H2'de eksik ödemede de küme istekten bilinir (Karar 9)");
 
         k.Allocate(a, 100m, T(3));
         x = await k.ReadAsync(Now, payment: 180m);

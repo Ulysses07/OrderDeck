@@ -275,7 +275,9 @@ public sealed class PaymentExpectationMathTests
     /// <summary>
     /// <c>OrderSetReliable</c> (§2.6, Karar 9): seçim boş değil; her kayıt kira, <c>session:</c> kapsamlı, <c>Delivered</c> ya da
     /// <c>Unconfirmed</c>; her kayıtta H1 ya da H2; H1'siz (yalnız kurala uyarak küçülmüş) kayıt varsa ödeme seçimin güncel
-    /// borcuna eşit (§2.6 "eşit"; Karar 9'un sahip sorusuna bağlı, Görev 7'de de). Değişmemiş kümede eksik ödeme de
+    /// borcundan büyük değil (Karar 9'un cevabı 2; §2.6'nın "eşit" lafzından ayrılır, Görev 7'de de): eksik ödemede küme istekten
+    /// bilinir, adım <c>Shortage</c>'la sorulur; fazla ödemede neden <c>OrdersChanged</c>'dır, kart açılır (§4.6.1-2). Karışık
+    /// seçimde de aynı: iki borcun toplamından eksik ödeme <c>true</c>, fazlası <c>false</c>. Değişmemiş kümede eksik ödeme de
     /// <c>true</c>. Kira, kapsam ve hâl kolları H1'li kayıtla sınanır: <c>false</c>'u yalnız o koşul verir.
     /// </summary>
     [Theory]
@@ -283,10 +285,11 @@ public sealed class PaymentExpectationMathTests
     [InlineData("H1, eksik ödeme", true)]
     [InlineData("H1, Unconfirmed", true)]
     [InlineData("H2, ödeme = borç", true)]
-    [InlineData("H2, ödeme < borç", false)]
+    [InlineData("H2, ödeme < borç", true)]
     [InlineData("H2, ödeme > borç", false)]
     [InlineData("H1 ve H2, ödeme = iki borcun toplamı", true)]
-    [InlineData("H1 ve H2, ödeme = yalnız H1'in borcu", false)]
+    [InlineData("H1 ve H2, eksik ödeme (yalnız H1'in borcu)", true)]
+    [InlineData("H1 ve H2, ödeme > iki borcun toplamı", false)]
     [InlineData("Record", false)]
     [InlineData("cumulative", false)]
     [InlineData("legacy", false)]
@@ -308,7 +311,8 @@ public sealed class PaymentExpectationMathTests
             "H2, ödeme < borç" => (Selection(shrunk), 200m),
             "H2, ödeme > borç" => (Selection(shrunk), 380m),
             "H1 ve H2, ödeme = iki borcun toplamı" => (Selection(unchanged, shrunk), 660m),
-            "H1 ve H2, ödeme = yalnız H1'in borcu" => (Selection(unchanged, shrunk), 380m),
+            "H1 ve H2, eksik ödeme (yalnız H1'in borcu)" => (Selection(unchanged, shrunk), 380m),
+            "H1 ve H2, ödeme > iki borcun toplamı" => (Selection(unchanged, shrunk), 700m),
             "Record" => (Selection(unchanged.WithRecord(r => r with { Kind = PaymentRequestKind.Record })), 380m),
             "cumulative" => (Selection(unchanged.WithRecord(r => r with { ScopeKey = PaymentRequestRules.CumulativeScope })), 380m),
             "legacy" => (Selection(unchanged.WithRecord(r => r with { ScopeKey = PaymentRequestRules.LegacyScope })), 380m),
