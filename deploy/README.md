@@ -715,9 +715,15 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >
 > S2b imajının gölge sıfırlaması (Obifin kimlik değişimi) karar kilidini
 > almaz: pencerede kimlik değişimi yapılmaz. Karar satırları doğduktan sonra
-> (S4) S2b öncesi imaja dönülmez: karar satırını eşleştirici, bağdaştırıcı, iki
-> yeniden değerlendirme ve tarama yeniden yazmaz (beş kilit), bu kilitler
-> S2b'yle geldi.
+> (S4) S3a öncesi imaja (S2b imajı dahil) dönülmez. Karar satırını
+> eşleştirici, bağdaştırıcı, iki yeniden değerlendirme ve tarama yeniden
+> yazmaz (beş kilit); bu kilitler S2b'yle geldi. Satırın iki koruması ise
+> S3a'yla geldi: Banka Eşleştirme sayfası karar satırında elle eşlemeyi ve
+> kaldırmayı reddeder (S3a planı Karar 12); KVKK silmesi ve IBAN talebi
+> karar satırındaki IBAN'dan türeyen öneriyi de boşaltır (Karar 11, spec §16
+> madde 11). S2b imajında sayfa satırı `Decision`'a dokunmadan elle eşler ya
+> da kaldırır (kaldırma dekontu gap'e döndürür, `ClosedByReceipt` satır
+> dekontsuz kalır); silme ve talep o öneriyi bırakır.
 
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
