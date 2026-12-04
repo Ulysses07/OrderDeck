@@ -26,8 +26,13 @@ public sealed record PlatformStat(string Platform, int Confirmed, int Contradict
 /// dekont onaylı (satır bir dekonta bağlı: <see cref="PaymentMatch.PaymentId"/> dolu ve ödeme banka onayından doğmamış,
 /// "Süzgeç"; <see cref="ReceiptConfirmed"/>, <see cref="ReceiptContradicted"/>) ve yalnız sayfa (<see cref="PageConfirmed"/>,
 /// <see cref="PageContradicted"/>). Panelde dekont onayı öneri görülmeden verilir; dekontun müşterisi satırın gerçek
-/// müşterisidir, aynı müşteriye elle verilmiş karara sonradan iliştirilen dekont da öyle: bağımsız kanıttır. Sayfadaki elle
-/// eşleme ise öneriye bakarak verilir, öneriye eşit elle eşleme doğrulandı sayılır (çapalı). Faz 2 eşiği
+/// müşterisidir: bağımsız kanıttır. Aynı kişiye (kişinin öbür satırına da; S3b planı Görev 4) elle verilmiş karara sonradan
+/// iliştirilen dekont da öyle sayılır: satırın gerçek müşterisi ve durumu kararınki kalır, dekontun müşterisi onunla aynı kişidir;
+/// kişi düzeyinde hesaplanmış durum (güncel sürüm) dekontun kendi bağıyla aynı sonucu verir. Boş sürümlü (satır düzeyi; "Süzgeç")
+/// blokta durum kararın müşterisinin satır düzeyi karşılaştırmasıdır, dekontunki değil: öneri dekontun satırını gösterse de karar
+/// kişinin öbür satırına verildiyse iliştirilen dekont <see cref="ReceiptContradicted"/>'e girer (S3b'den önce dekont bu havaleye
+/// bağlanmaz, karar sayfa kararı kalırdı; hacmi ihmal edilebilir: dekontun ödeme anı S2b öncesi bir havalenin ±2 gününde olmalı).
+/// Sayfadaki elle eşleme ise öneriye bakarak verilir, öneriye eşit elle eşleme doğrulandı sayılır (çapalı). Faz 2 eşiği
 /// (<see cref="MeetsPhase2Threshold"/>) gölge isabeti bilgisidir, otomatik onayın kapısı değildir (kapı §16-6'nın pilot
 /// sayaçlarıdır; tasarım §4.5); bağımsız kanıtı ölçer: yalnız dekont onaylı kararlardan hesaplanır, sayfa kararları ayrı
 /// gösterilir, ne örnekleme ne orana girer.</para>

@@ -610,16 +610,21 @@ public sealed class PaymentMatchReconciler
         var taken = _db.PaymentMatches
             .Where(m => m.LicenseId == licenseId && (m.PaymentId != null || m.Decision != PaymentMatchDecision.None))
             .Select(m => m.BankTransactionId);
-        var rows = await _db.BankTransactions.AsNoTracking()
-            .Where(t => t.LicenseId == licenseId && t.Direction == BankTransactionDirection.Incoming
-                        && t.Amount == amount && t.OccurredAt >= windowStart && t.OccurredAt <= windowEnd && !taken.Contains(t.Id))
-            // Satırın insan kararı (karar anı, gerçek müşteri) aynı sorguda; satırı olmayan harekette boş.
-            .Select(t => new
-            {
-                Tx = t,
-                Human = _db.PaymentMatches.Where(m => m.BankTransactionId == t.Id)
-                    .Select(m => new { m.DecidedAt, m.ActualWpfCustomerId }).FirstOrDefault(),
-            })
+        // Satırın insan kararı (karar anı, gerçek müşteri) aynı sorguda, satıra sol birleşimle (hareket başına tek satır:
+        // BankTransactionId tekil); satırı olmayan harekette boş. İlişkili FirstOrDefault alt sorgusu SQL Server'da lisans süzgeçsiz
+        // bütün PaymentMatches üzerinde ROW_NUMBER'lı türetilmiş tabloya çevrilirdi.
+        var rows = await (from t in _db.BankTransactions.AsNoTracking()
+                          where t.LicenseId == licenseId && t.Direction == BankTransactionDirection.Incoming
+                                && t.Amount == amount && t.OccurredAt >= windowStart && t.OccurredAt <= windowEnd
+                                && !taken.Contains(t.Id)
+                          join m in _db.PaymentMatches on t.Id equals m.BankTransactionId into matches
+                          from m in matches.DefaultIfEmpty()
+                          select new
+                          {
+                              Tx = t,
+                              DecidedAt = m == null ? null : m.DecidedAt,
+                              ActualWpfCustomerId = m == null ? null : m.ActualWpfCustomerId,
+                          })
             .ToListAsync(ct);
         var candidates = new List<BankTransaction>(rows.Count);
         foreach (var row in rows)
@@ -627,9 +632,8 @@ public sealed class PaymentMatchReconciler
             // Eşleştiricinin dışladığı hareket (POS tahsilatı vb.) müşteri havalesi değildir. Ad daraltmasından ÖNCE atılır:
             // aynı tutarlı bir POS tahsilatı havaleyi belirsizliğe düşürmesin, tek başına da dekonta bağlanmasın.
             if (Matcher.IsExcluded(row.Tx)) continue;
-            // Başka kişinin kararı alınmıştır (bayat seçim denetimiyle aynı kural).
-            if (row.Human is { } human
-                && await DecidedForOtherPersonAsync(licenseId, human.DecidedAt, human.ActualWpfCustomerId, wpfCustomerId, ct)) continue;
+            // Başka kişinin kararı alınmıştır (bayat seçim denetimiyle aynı kural); satırsız ya da kararsız harekette yanlış.
+            if (await DecidedForOtherPersonAsync(licenseId, row.DecidedAt, row.ActualWpfCustomerId, wpfCustomerId, ct)) continue;
             candidates.Add(row.Tx);
         }
 
