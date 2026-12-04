@@ -88,7 +88,7 @@ public enum BankEvaluationOutcome
 /// bağdaştırmasıyla kurulmuş) §4.4'ün doğrulama kuralıyla değerlendirilir
 /// (<see cref="PaymentMatchReconciler.ExistingLinkVerifiedAsync"/>: durum <c>ConfirmedByHuman</c>, dekontun gönderen adı
 /// açıklamada ya da dekont yönetici elle eşlemesine iliştirilmiş, yani hareketin en yeni elle eşleme ya da kaldırma denetimi elle
-/// eşleme; bağdaştırıcı kararlı satıra yalnız aynı müşterinin dekontunu iliştirir, Karar 12). Bağ doğrulanmışsa
+/// eşleme; bağdaştırıcı kararlı satıra yalnız aynı kişinin dekontunu iliştirir, Karar 12). Bağ doğrulanmışsa
 /// <c>ClosedByReceipt</c>: soru ve ödeme yok, alanlar kalır. Değilse bağ aynı kayıtta çözülür: dekont gap'e döner
 /// (<see cref="PaymentMatchReconciler.ReturnPaymentsToGapsAsync"/>; gap'i varsa yeniden açılır, yoksa <c>UnlinkedByAdmin</c> gap'i
 /// yazılır, Karar 19), karar alanları (dekont, gerçek müşteri, karar anı, IBAN doğrulama işareti) boşalır, hesap yazılır, satır
