@@ -1,10 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Shoppers;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -2156,5 +2159,79 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
         body.RetroactiveMatches.Should().Be(1);
         (await LinkTargetAsync(linkId)).Should().NotBeNull("bağ kayıtlı");
         (await PaymentAsync(paymentId)).WpfCustomerId.Should().BeNull("yeniden yazım düştü");
+    }
+
+    // ── S3b (spec 2026-10-10 §9, S3b planı Karar 21): IBAN tekiline çarpan kayıt ────────────────────────────────────────
+    // Dar IBAN tekili düştü; tekil olan geniş (LicenseId, IbanHash, WpfCustomerId). Birleştirici kopyanın bağını asıl kayda
+    // taşırken ikizi okumada arar; okumadan sonra aynı özeti asıl kayda öğreten bir yazım kaydı bu indekse çarptırır.
+
+    /// <summary>SQL Server'ın tekil indeks iletisi (2601), indeks <see cref="CustomerIbanIndex.Name"/>; anahtar değerleri
+    /// üretilmiş.</summary>
+    private static DbUpdateException IbanIndexViolation() => new("kayıt düştü", SqlExceptionFactory.Create(2601,
+        $"Cannot insert duplicate key row in object 'dbo.CustomerIbanMemories' with unique index '{CustomerIbanIndex.Name}'. "
+        + $"The duplicate key value is ({Guid.NewGuid()}, {Guid.NewGuid():N}{Guid.NewGuid():N}, {Guid.NewGuid()})."));
+
+    /// <summary>Kayıt IBAN tekiline (<see cref="CustomerIbanIndex"/>) çarparsa parti kimlik indeksindeki gibi taze okumayla
+    /// BİR kez yeniden uygulanır (Karar 21): ilk kayıt çarpınca 200; yeniden deneme de çarpınca 409 sync-conflict ve izleyici
+    /// boş (yarım uygulanmış parti bu istekteki sonraki bir kayıtla diske inmesin). Bugünkü akışlarda bu hataya yalnız
+    /// birleştirme işi çarpar; senkron için savunmadır, çarpma yapay (InMemory tekil indeksi uygulamaz; gerçek indeksle
+    /// <see cref="WpfCustomerSyncRetryTests"/>). Yakalanmasa 500 dönerdi, istemci aynı partiyi sonsuza dek yeniden
+    /// gönderirdi.</summary>
+    [Fact]
+    public async Task Iban_tekiline_carpan_parti_bir_kez_yeniden_uygulanir_ikincide_409()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var url = $"/api/v1/licenses/{licenseId}/wpf-customers/sync";
+        var accessor = _factory.Services.GetRequiredService<IHttpContextAccessor>();
+        var saves = 0;
+        var violations = 0;
+        int? trackedAtResponse = null;
+        _factory.Hook.BeforeSave = () =>
+        {
+            if (++saves > violations) return Task.CompletedTask;
+            // Çarpmadan sonra uç ya yeniden dener ya da yanıt verir: uçtaki bağlamın izleyicisi yanıt başlarken okunur
+            // (istek kapsamı henüz açık; kapsamlı bağlam uçtakiyle aynı örnek).
+            var http = accessor.HttpContext!;
+            var requestDb = http.RequestServices.GetRequiredService<LicenseDbContext>();
+            http.Response.OnStarting(() =>
+            {
+                trackedAtResponse = requestDb.ChangeTracker.Entries().Count();
+                return Task.CompletedTask;
+            });
+            throw IbanIndexViolation();
+        };
+        var retried = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        try
+        {
+            // İlk kayıt çarpar: parti taze okumayla bir kez daha uygulanır ve iner.
+            violations = 1;
+            var ok = await client.PostAsJsonAsync(url,
+                new { customers = new[] { MakeSyncItem(retried, "tiktok", $"u-{Guid.NewGuid():N}") } });
+            ok.StatusCode.Should().Be(HttpStatusCode.OK, await ok.Content.ReadAsStringAsync());
+            (await ok.Content.ReadFromJsonAsync<SyncResponse>())!.Synced.Should().Be(1);
+            saves.Should().Be(2, "ilk kayıt çarptı, tek yeniden deneme indi");
+
+            // Yeniden deneme de çarpar: 409, üçüncü deneme yok, izleyici boş.
+            saves = 0;
+            violations = 2;
+            trackedAtResponse = null;
+            var conflict = await client.PostAsJsonAsync(url,
+                new { customers = new[] { MakeSyncItem(rejected, "tiktok", $"u-{Guid.NewGuid():N}") } });
+            conflict.StatusCode.Should().Be(HttpStatusCode.Conflict, await conflict.Content.ReadAsStringAsync());
+            (await conflict.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("sync-conflict");
+            saves.Should().Be(2, "tek yeniden deneme hakkı");
+            trackedAtResponse.Should().Be(0, "yarım uygulanmış parti izleyicide bırakılmaz");
+        }
+        finally
+        {
+            _factory.Hook.Reset();
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                .Where(p => p.LicenseId == licenseId).Select(p => p.Id).ToListAsync())
+            .Should().Equal(new[] { retried }, "yeniden denenen parti bir kez yazıldı, reddedilen hiç");
     }
 }

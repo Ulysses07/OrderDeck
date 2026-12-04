@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Services.Privacy;
@@ -252,6 +253,17 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // asıl kaydı bulur: bu Id kopya + yönlendirme olur, ya da açılan satır
         // geçiciyse devralınır. Günlüğe yalnız sayı ve lisans Id'si — ihlalin
         // iletisi anahtarın değerini (kullanıcı adı) taşır.
+        //
+        // IBAN tekili ihlali de aynı kollarla (spec 2026-10-10 §9, banka
+        // havalesi S3b planı Karar 21; CustomerIbanIndex): birleştirici kopyanın
+        // bağını asıl kayda taşırken aynı özetli ikizi okumada arar; okumadan
+        // sonra aynı özeti asıl kayda öğreten bir yazım (gölge öğrenme, "Evet")
+        // kaydı geniş tekile çarptırır. Taze okumada birleştirici ikizi görür,
+        // tek bağa indirir; ikinci çarpma 409. Bugünkü akışlarda bu hataya
+        // yalnız birleştirme işi çarpar (orada grup geri alınır): burada
+        // savunmadır. Yakalanmasa 500 olurdu, istemci aynı partiyi sonsuza dek
+        // yeniden gönderirdi. Günlüğe yalnız sayı ve lisans Id'si — iletide
+        // IBAN özeti ve müşteri Id'si var.
         BatchOutcome outcome;
         for (var attempt = 1; ; attempt++)
         {
@@ -292,6 +304,23 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 _db.ChangeTracker.Clear();
                 _logger.LogWarning(
                     "Müşteri senkronu yeniden denemede de eşzamanlı açılan bir asıl kayda çarptı (lisans {LicenseId}, {Count} öğe); 409 dönülüyor",
+                    licenseId, items.Count);
+                return SyncConflict();
+            }
+            catch (DbUpdateException ex) when (attempt < MaxAttempts && CustomerIbanIndex.IsViolation(ex))
+            {
+                _logger.LogInformation(
+                    "Müşteri senkronu eşzamanlı öğretilen bir IBAN bağına çarptı (lisans {LicenseId}, {Count} öğe); parti taze okumayla bir kez yeniden uygulanıyor",
+                    licenseId, items.Count);
+                _db.ChangeTracker.Clear();
+            }
+            catch (DbUpdateException ex) when (CustomerIbanIndex.IsViolation(ex))
+            {
+                // İstemci partiyi yeniden gönderir; o zaman birleştirici
+                // aradaki bağı ikiz olarak görür.
+                _db.ChangeTracker.Clear();
+                _logger.LogWarning(
+                    "Müşteri senkronu yeniden denemede de eşzamanlı öğretilen bir IBAN bağına çarptı (lisans {LicenseId}, {Count} öğe); 409 dönülüyor",
                     licenseId, items.Count);
                 return SyncConflict();
             }
