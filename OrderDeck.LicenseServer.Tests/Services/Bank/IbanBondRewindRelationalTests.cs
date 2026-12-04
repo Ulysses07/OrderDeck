@@ -19,7 +19,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// kalan doğrulamaları bulan birleştirme sorgusu, eşzamanlılık jetonu ve işlemsel geri alma. InMemory işlemsel değildir:
 /// düşen bir denemenin imha kaydı orada depoda kalır; yeniden denemede tek kayıt yazıldığı ancak burada sınanır. Aynı özette
 /// kişinin iki satırının çifti (dar tekil S3b göçüyle düştü) de burada, göçlerin kurduğu şemada: geri sarma kararın satırındaki
-/// çifti bulur (S3b planı Karar 1).</summary>
+/// çifti bulur ve yalnız o satırın kalan doğrulamasına geri çeker (S3b planı Karar 1).</summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
@@ -166,7 +166,8 @@ public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
         // S3b planı Karar 1: çift satır başınadır, K-6 satır düzeyinde kalır. IG kararı IG'nin çiftini öğretti; TT kararı kişi
         // düzeyinde çelişki değildir, TT'nin çiftini öğretir (aynı özete aynı kişinin ikinci çifti: dar tekil göçle düştü). TT
         // kararının kaldırılması yalnız kendi satırındaki çifti siler; IG'nin çifti, öğreten havalesi ve süresi aynı kalır. Öğretilen
-        // çift öğreten kararla gider, imha kaydı yazılmaz.
+        // çift öğreten kararla gider, imha kaydı yazılmaz. Geri sarmanın araması ve sayımı burada koşmaz (silinen çifti Deleted
+        // bulur): onları tazelenen çiftlerle bir sonraki test sabitler.
         var (s, ttId) = await SeedTwoRowPersonAsync();
         var igTx = await TxAsync(s, 40);
         var ttTx = await TxAsync(s, 3);
@@ -190,6 +191,58 @@ public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
         (bond.WpfCustomerId, bond.SourceBankTransactionId, bond.LastConfirmedAt).Should().Be(
             (s.WpfCustomerId, (Guid?)igTx.Id, (DateTimeOffset?)igTx.OccurredAt), "IG'nin çifti aynı");
         (await vdb.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Kisinin_iki_satirinda_kaldirma_yalniz_kararin_satirindaki_cifti_o_satirin_kalan_dogrulamasina_geri_ceker()
+    {
+        // S3b planı Karar 1 (Review Focus 4): K-6'nın araması (RewindIbanConfirmationAsync) ve kalan doğrulama sayımı
+        // (RemainingConfirmationsAsync) satır düzeyindedir. Bir önceki testte kaldırılan karar çifti öğretmişti: çift öğreten
+        // havaleyle silinir, geri sarma onu Deleted bulup çıkar; arama ya da sayım kişi düzeyine kaysa da sonuç aynı kalırdı. Burada
+        // iki satırın çifti de tazelenmiştir, kaldırılan tazeleme yalnız geri sarmadan geçer. Kişi düzeyi sayım öbür satırın
+        // doğrulamasını kalan sayıp kaldırılan satırın çiftini geri çekmezdi (TT'ninki IG'nin -3 günlük tazelemesiyle -10 günde
+        // kalırdı). Özet düzeyi ya da kişi düzeyi arama öbür satırın çiftini bulursa kararın satırındakini yerinde bırakırdı: ilk
+        // kaldırmada TT'nin çifti kişinin en yeni çifti değildir; özet düzeyi aramanın hangi satırı önce bulacağı belirsiz olduğundan
+        // kaldırma iki satırda da yapılır.
+        var (s, ttId) = await SeedTwoRowPersonAsync();
+        var igLearn = await TxAsync(s, 40);
+        var ttLearn = await TxAsync(s, 30);
+        var ttRefresh = await TxAsync(s, 10);
+        var igRefresh = await TxAsync(s, 3);
+        (await ManualMatchAsync(s, igLearn)).Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+        (await ManualMatchAsync(s, ttLearn, ttId)).Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+        (await ManualMatchAsync(s, ttRefresh, ttId)).Iban.Should().Be(ManualMatchIbanOutcome.Refreshed);
+        (await ManualMatchAsync(s, igRefresh)).Iban.Should().Be(ManualMatchIbanOutcome.Refreshed);
+        (await BondStartsAsync()).Should().BeEquivalentTo(new Dictionary<Guid, DateTimeOffset?>
+        {
+            [s.WpfCustomerId] = igRefresh.OccurredAt, [ttId] = ttRefresh.OccurredAt,
+        }, "ön koşul: iki satırın çifti de kendi tazelemesinde");
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
+                .UnmatchAsync(s.LicenseId, ttRefresh.Id, CancellationToken.None, Guid.NewGuid().ToString());
+        (await BondStartsAsync()).Should().BeEquivalentTo(new Dictionary<Guid, DateTimeOffset?>
+        {
+            [s.WpfCustomerId] = igRefresh.OccurredAt, [ttId] = ttLearn.OccurredAt,
+        }, "TT'nin çifti TT'nin kalan doğrulamasına (öğreten havalesi) döner, IG'nin doğrulamaları sayılmaz; IG'nin çifti aynı");
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
+                .UnmatchAsync(s.LicenseId, igRefresh.Id, CancellationToken.None, Guid.NewGuid().ToString());
+        (await BondStartsAsync()).Should().BeEquivalentTo(new Dictionary<Guid, DateTimeOffset?>
+        {
+            [s.WpfCustomerId] = igLearn.OccurredAt, [ttId] = ttLearn.OccurredAt,
+        }, "IG'nin çifti IG'nin kalan doğrulamasına döner, TT'nin öğretmesi sayılmaz; TT'nin çifti aynı");
+        using var verify = _factory.Services.CreateScope();
+        (await verify.ServiceProvider.GetRequiredService<LicenseDbContext>().DataDestructionRecords.AsNoTracking()
+            .CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0, "geri çekme veri silmez");
+
+        async Task<Dictionary<Guid, DateTimeOffset?>> BondStartsAsync()
+        {
+            using var scope = _factory.Services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().CustomerIbanMemories.AsNoTracking()
+                .Where(m => m.LicenseId == s.LicenseId).ToDictionaryAsync(m => m.WpfCustomerId, m => m.LastConfirmedAt);
+        }
     }
 
     /// <summary>Bir eşleşmeyi değiştiren İLK kayıttan hemen önce başka bir bağlamda o hareketin kanıtını boşaltır (saklama işi
