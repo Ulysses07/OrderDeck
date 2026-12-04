@@ -146,8 +146,11 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// <see cref="LearnIbanAsync"/>'in çelişkisi kişi düzeyindedir (aşağıda, "IBAN çifti satır başınadır"). Dekont adaylarının
 /// <c>taken</c> kümesi, bayat seçim denetimi ve iliştirme de kişi düzeyindedir (S3b planı Görev 4;
 /// <see cref="DecidedForOtherPersonAsync"/>): karşılaştırılan öneri değil elle kararın müşterisidir, satırın sürümüne bakılmaz.
-/// Aynı kişinin öbür satırına elle verilmiş havaleye dekont iliştirilir, gap açılmaz; satır düzeyinde karar başkasının sayılır,
-/// dekont gap'e düşerdi.</para>
+/// Aynı kişinin öbür satırına elle verilmiş havale dekontun adayıdır (satır düzeyinde başkasının kararı sayılır, aday olmazdı):
+/// tek aday kalır ya da ad daraltması onu seçerse dekont ona yalnız iliştirilir, gap açılmaz. Bedeli: pencerede aynı tutarlı bağsız
+/// ikinci bir havale varsa ve ad daraltması ikisini ayıramıyorsa dekont <see cref="PaymentMatchGapReason.AmbiguousCandidates"/>
+/// gap'ine düşer, gap çözümü de bu belirsizlikte bağ kurmaz; satır düzeyinde o havale tek aday kalır, dekont ona bağlanırdı
+/// (havale başka bir müşterinin olabilir: temkinli yön, açık gap sayısı bu durumda artar).</para>
 /// <para><b>IBAN çifti satır başınadır, çelişki kişi düzeyindedir (tasarım §2.4, §2.5; S3b planı Karar 1-3).</b> Dar tekil
 /// <c>(LicenseId, IbanHash)</c> S3b göçüyle düştü; tekil olan geniş indekstir, çift (özet, satır)'dır. Gölge öğrenme
 /// (<see cref="LearnIbanAsync"/>: dekont bağdaştırması, gap çözümü, elle eşleme) bu satırın çiftini tazeler; çifti yoksa özetin sayılan
