@@ -259,8 +259,9 @@ public static class PaymentExpectationMath
     ///   (§5-6).</item>
     /// </list>
     /// Tam eşitliğe aralıktan önce bakılır: aynı adımda bakılsaydı biri küçülmüş iki açık istekte öbürüne tam eşit dekont iki
-    /// eşleşme bulur, hiç tahsis edilmezdi. Bir adımda birden çok eşleşme o adımı tutturmaz, sıradakine geçilir (§5-5'in tutar
-    /// kuralı gibi). Kalanı 0 ya da altındaki küçülmemiş birim ve kalanı bilinmeyen birim hiçbir adımda sayılmaz. Tutar 0 ya da
+    /// eşleşme bulur, hiç tahsis edilmezdi. Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez (sahip kararı
+    /// madde 9'un ilkesi): güçlü kanıt (tam eşitlik ya da tek aralık) belirsizken daha zayıf kurala düşmek parayı tahminle bir
+    /// isteğe yazardı. Kalanı 0 ya da altındaki küçülmemiş birim ve kalanı bilinmeyen birim hiçbir adımda sayılmaz. Tutar 0 ya da
     /// altındaysa (gönderimde tutarı okunamayan dekont 0 yazılır) kural tahsis üretmez: aralık ya da kısmi kural 0'lık satır
     /// yazardı.
     /// </summary>
@@ -274,12 +275,15 @@ public static class PaymentExpectationMath
         var known = InOrder(units).Where(u => u.Remaining is not null).ToList();
         var open = known.Where(u => u.Remaining > 0m).ToList();
 
-        if (open.Where(u => u.Remaining == amount).ToList() is [var equal])
-            return [new AllocationLine(equal.Representative, amount)];
+        var equal = open.Where(u => u.Remaining == amount).ToList();
+        if (equal.Count > 1) return null;
+        if (equal is [var single]) return [new AllocationLine(single.Representative, amount)];
 
-        if (known.Where(u => u is { Shrunk: true, NetAmount: { } net } && u.Remaining <= amount && amount <= net - u.Paid)
-                .ToList() is [var shrunk])
-            return [new AllocationLine(shrunk.Representative, amount)];
+        var inRange = known
+            .Where(u => u is { Shrunk: true, NetAmount: { } net } && u.Remaining <= amount && amount <= net - u.Paid)
+            .ToList();
+        if (inRange.Count > 1) return null;
+        if (inRange is [var shrunk]) return [new AllocationLine(shrunk.Representative, amount)];
 
         var openSum = open.Sum(u => u.Remaining.GetValueOrDefault());
         var widest = openSum + known.Sum(u => ShrinkShare(u, Math.Max(u.Remaining.GetValueOrDefault(), 0m)));

@@ -117,7 +117,7 @@ public sealed class PaymentAllocationMathTests
 
     /// <summary>Kalanı tutara eşit tek birime aralıktan önce bakılır (§4.2): A 280/380 + B 300, 300 ⇒ B 300. Aynı adımda bakılsaydı
     /// 300 A'nın [280, 380] aralığında da olduğu için iki eşleşme bulunur, hiç tahsis edilmezdi. Eşit birim tek olmalıdır: 300'lük
-    /// iki açık birimde 300 ⇒ tahsis yok (iki eşleşme sıradaki kurala geçer; toplam 600, açık birim iki). İlk eşleşme alınsaydı
+    /// iki açık birimde 300 ⇒ tahsis yok (iki eşleşme belirsizliktir, sıradaki kurala geçilmez). İlk eşleşme alınsaydı
     /// dekont tahmin edilen isteğe yazılırdı.</summary>
     [Fact]
     public void Dekont_tam_esit_tek_birim_araliktan_once()
@@ -135,7 +135,7 @@ public sealed class PaymentAllocationMathTests
     /// <summary>Tutar tek küçülmüş birimin [kalan, <c>NetAmount</c> − ödenmiş] aralığındaysa hepsi ona yazılır, kalanı eksiye iner:
     /// A 280/380, 380 ⇒ A 380 (aralığın üst ucu); 280 ⇒ A 280 (kalana eşit). Başka açık birim varken de: A 280/380 + B 300, 350 ⇒
     /// A 350 (açıkların toplamı 580'in altında, açık birim iki: aralık kuralı olmasa tahsis yok). Aralığında olan küçülmüş birim
-    /// tek olmalıdır: A 280/380 + C 280/380, 380 ⇒ tahsis yok (iki eşleşme; toplam 560 &gt; 380, açık birim iki).</summary>
+    /// tek olmalıdır: A 280/380 + C 280/380, 380 ⇒ tahsis yok (iki eşleşme belirsizliktir, sıradaki kurala geçilmez).</summary>
     [Fact]
     public void Dekont_tek_kuculmus_birimin_araliginda_hepsi_ona()
     {
@@ -187,6 +187,26 @@ public sealed class PaymentAllocationMathTests
         var first = Normal(hour: 1, 300m);
         var second = Normal(hour: 2, 200m);
         PaymentExpectationMath.AllocateReceipt([first.Unit(), second.Unit()], 100m).Should().BeNull();
+    }
+
+    /// <summary>
+    /// Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez: tahsis yok (sahip kararı madde 9'un ilkesi: sunucu
+    /// hangi siparişin ödendiğini bilemiyorsa kendisi bağlamaz). A 300 + B 300 (ikisi açık) + C 280/380, 300 ⇒ tahsis yok:
+    /// eşitlik adımı iki eşleşme bulur; aralık adımına geçilseydi 300 C'ye yazılırdı. Kalanı 0 iki küçülmüş birim (280/380, 280
+    /// ödenmiş; aralık [0, 100]), 80 ⇒ tahsis yok: aralık adımı iki eşleşme bulur; toplam adımına geçilseydi 80 en eskiye
+    /// yazılırdı.
+    /// </summary>
+    [Fact]
+    public void Dekont_bir_adimda_birden_cok_eslesme_varsa_sonraki_adima_gecilmez_tahsis_yok()
+    {
+        var a = Normal(hour: 1, 300m);
+        var b = Normal(hour: 2, 300m);
+        var c = Shrunk(hour: 3);
+        PaymentExpectationMath.AllocateReceipt([a.Unit(), b.Unit(), c.Unit()], 300m).Should().BeNull();
+
+        var older = Shrunk(hour: 1);
+        var newer = Shrunk(hour: 2);
+        PaymentExpectationMath.AllocateReceipt([older.Unit(paid: 280m), newer.Unit(paid: 280m)], 80m).Should().BeNull();
     }
 
     /// <summary>Tutarı 0 olan dekont (gönderimde tutarı okunamayan dekont 0 yazılır) tahsis üretmez: kalanı 0 küçülmüş birimin
