@@ -260,8 +260,10 @@ public static class PaymentExpectationMath
     /// </list>
     /// Tam eşitliğe aralıktan önce bakılır: aynı adımda bakılsaydı biri küçülmüş iki açık istekte öbürüne tam eşit dekont iki
     /// eşleşme bulur, hiç tahsis edilmezdi. Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez (sahip kararı
-    /// madde 9'un ilkesi): güçlü kanıt (tam eşitlik ya da tek aralık) belirsizken daha zayıf kurala düşmek parayı tahminle bir
-    /// isteğe yazardı. Kalanı 0 ya da altındaki küçülmemiş birim ve kalanı bilinmeyen birim hiçbir adımda sayılmaz. Tutar 0 ya da
+    /// §16-9'un ilkesi): güçlü kanıt (tam eşitlik ya da tek aralık) belirsizken daha zayıf kurala düşmek parayı tahminle bir
+    /// isteğe yazardı. Tutar açıkların toplamına tam eşit olsa da geçilmez: toplam, aralığı tutan küçülmüş birimlerden birinin
+    /// küçülmeden önceki kalanına da denk gelebilir (160'tan 80'e küçülmüş iki birim, 160'lık dekont: ikisi mi, biri mi
+    /// ödendi bilinmez). Kalanı 0 ya da altındaki küçülmemiş birim ve kalanı bilinmeyen birim hiçbir adımda sayılmaz. Tutar 0 ya da
     /// altındaysa (gönderimde tutarı okunamayan dekont 0 yazılır) kural tahsis üretmez: aralık ya da kısmi kural 0'lık satır
     /// yazardı.
     /// </summary>

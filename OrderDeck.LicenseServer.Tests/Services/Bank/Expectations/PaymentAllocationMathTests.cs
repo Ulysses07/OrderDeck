@@ -190,11 +190,12 @@ public sealed class PaymentAllocationMathTests
     }
 
     /// <summary>
-    /// Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez: tahsis yok (sahip kararı madde 9'un ilkesi: sunucu
+    /// Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez: tahsis yok (sahip kararı §16-9'un ilkesi: sunucu
     /// hangi siparişin ödendiğini bilemiyorsa kendisi bağlamaz). A 300 + B 300 (ikisi açık) + C 280/380, 300 ⇒ tahsis yok:
     /// eşitlik adımı iki eşleşme bulur; aralık adımına geçilseydi 300 C'ye yazılırdı. Kalanı 0 iki küçülmüş birim (280/380, 280
     /// ödenmiş; aralık [0, 100]), 80 ⇒ tahsis yok: aralık adımı iki eşleşme bulur; toplam adımına geçilseydi 80 en eskiye
-    /// yazılırdı.
+    /// yazılırdı. 160'tan 80'e küçülmüş iki açık birim, 160 ⇒ tahsis yok, tutar açıkların toplamına tam eşit olsa da: 160 ikisinin
+    /// güncel kalanı da, birinin küçülmeden önceki tutarı da olabilir; toplam adımına geçilseydi ikisi de ödenmiş görünürdü.
     /// </summary>
     [Fact]
     public void Dekont_bir_adimda_birden_cok_eslesme_varsa_sonraki_adima_gecilmez_tahsis_yok()
@@ -207,6 +208,10 @@ public sealed class PaymentAllocationMathTests
         var older = Shrunk(hour: 1);
         var newer = Shrunk(hour: 2);
         PaymentExpectationMath.AllocateReceipt([older.Unit(paid: 280m), newer.Unit(paid: 280m)], 80m).Should().BeNull();
+
+        var first = Shrunk(hour: 1, effective: 80m, net: 160m);
+        var second = Shrunk(hour: 2, effective: 80m, net: 160m);
+        PaymentExpectationMath.AllocateReceipt([first.Unit(), second.Unit()], 160m).Should().BeNull();
     }
 
     /// <summary>Tutarı 0 olan dekont (gönderimde tutarı okunamayan dekont 0 yazılır) tahsis üretmez: kalanı 0 küçülmüş birimin
