@@ -4,7 +4,7 @@ namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 
 // Beklenti çekirdeğinin (PaymentExpectationMath) girdisi: okuyucunun veritabanından okuyup doldurduğu, veritabanından bağımsız
 // anlık görüntü (banka havalesi spec'i 2026-10-10 §2.1, §4.6.1-2). Çekirdek saf kalır; okuyucu (S3a planı Görev 6) ve S3d
-// aynı görüntüyü kurar.
+// aynı görüntüyü kurar. Tahsis kuralının birimi (AllocationUnit, §4.2) bu görüntüden kurulur (S3b planı Görev 6).
 
 /// <summary>
 /// Bir ödeme isteği kaydı (<see cref="PaymentRequestRecord"/>), yani beklenti (spec §2.1).
@@ -100,3 +100,31 @@ public sealed record ExpectationStepOrder(
     Guid? BoundShipmentId,
     DateTimeOffset? BoundSetAt,
     bool StepLive);
+
+/// <summary>
+/// Tahsis kuralının birimi (<see cref="PaymentExpectationMath.AllocateConfirm"/>,
+/// <see cref="PaymentExpectationMath.AllocateReceipt"/>; spec §4.2, §2.2, S3b planı Karar 8-9): kişi×kapsam, Birleştir/Ayır
+/// kapsamında (§2.1) kayıt. Kalan birimindir, tahsis temsilcisine yazılır.
+/// </summary>
+/// <param name="Key">Birimin anahtarı: kişi×kapsamda yayının Guid'iyle normalleştirilmiş kapsam, Birleştir/Ayır kapsamında kayıt.
+/// Kural okumaz; yazıcı kayıt jetonlarını onunla eşler.</param>
+/// <param name="Representative">Tahsisin yazıldığı kayıt (tahsisin <c>ExpectationId</c>'si); birimi kuran seçer ("Evet"te
+/// seçilenlerin istek anına göre en yenisi, S3b planı Karar 8).</param>
+/// <param name="RequestedAt">Birimin istek anı: kural birimleri buna, eşitlikte <paramref name="Representative"/>'e göre sıralar
+/// (en eskiden; okuyucunun sırası).</param>
+/// <param name="Remaining">Birimin kalanı (<see cref="PaymentExpectationMath.Remaining"/>): kişi×kapsamda kapsamın, Birleştir/Ayır
+/// kapsamında kaydın. Boş: etkin tutar bilinmiyor, birim tahsis almaz.</param>
+/// <param name="NetAmount">İstenen net tutar: küçülme payının tavanı (küçülmeden önceki kalan
+/// <c>NetAmount − Paid</c>).</param>
+/// <param name="Paid">Birimin geri alınmamış, parası gelmiş tahsisleri (<c>Payment</c> + <c>OffBank</c>). Ödemesiz kapanış
+/// (<c>Waived</c>, <c>Cancelled</c>) sayılmaz; küçülme payının onları sayıp saymayacağı S5'te.</param>
+/// <param name="Shrunk">Küçülmüş: etkin tutar <paramref name="NetAmount"/>'tan küçük (§4.2, §4.6.1-2). Küçülme payını yalnız
+/// küçülmüş birim alır.</param>
+public sealed record AllocationUnit(
+    string Key,
+    Guid Representative,
+    DateTimeOffset RequestedAt,
+    decimal? Remaining,
+    decimal? NetAmount,
+    decimal Paid,
+    bool Shrunk);
