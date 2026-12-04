@@ -21,6 +21,17 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <param name="ReceiptCustomerId">Dekontun müşterisi, bağlantıdan kanıt kuralıyla çözülmüş (<see cref="ShopperCustomerResolver"/>).</param>
 public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid ReceiptCustomerId);
 
+/// <summary>"Evet"in IBAN çifti (<see cref="PaymentMatchReconciler.ConfirmIbanAsync"/>; tasarım §2.5, S3b planı Karar 2).</summary>
+/// <param name="Taught">Çift eklendi ya da yükseltildi: özet geçerli IBAN'dan, hareket dışlanmamış. Yanlışsa hiçbir şey yazılmadı,
+/// karar işaretlenmedi; çağıran <see cref="BankIbanState"/>'e dokunmaz (<c>Disputed</c> yeni bir <c>BankConfirm</c>'e dek kalır).</param>
+/// <param name="MemoryId">Eklenen ya da yükseltilen çift (olayın <c>memoryId</c>'si); öğretmediyse null.</param>
+/// <param name="PriorSource">Yükseltilen çiftin önceki kaynağı (olayın <c>learnedFrom</c>'u, yalnız denetim izi); yeni çiftte ve
+/// öğretmediyse null.</param>
+/// <param name="Learned">Yeni çift eklendi; yanlışsa var olan çift yükseltildi (ya da öğretilmedi).</param>
+/// <param name="PersonCount">Özetin sayılan bağlarının kişi sayısı (<see cref="IbanBondPersons"/>), kendi kişisi dahil (yeni çift
+/// okumada yoktur), kaynağa bakılmadan: iki ya da daha çoksa çağıran <c>Shared</c> yazar. Öğretmediyse 0.</param>
+public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemorySource? PriorSource, bool Learned, int PersonCount);
+
 /// <summary>
 /// İnsan kararını gölge önerisine bağlar (spec §6). Aday = aynı lisans, gelen, tutar eşit,
 /// ±2 gün, henüz bir dekonta bağlanmamış, başka bir müşteriye karar verilmemiş ve eşleştiricinin dışlamadığı
@@ -64,8 +75,8 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// işlem okuduğu satır kaydetmeden önce değiştiyse (DbUpdateConcurrencyException: eşleştiricinin yeniden hesabı, başka bir
 /// insan kararı), seçtiği aday seçimle satırın izlenerek okunması arasında başka bir karara bağlandıysa (bayat seçim;
 /// jeton bu pencereyi görmez) ya da tekil bir indekse takıldıysa (DbUpdateException: aynı dekont iki harekete —
-/// filtreli PaymentId indeksi —, aynı dekonta ikinci gap, aynı IBAN'a ikinci hafıza satırı) denemenin izi atılır ve işlem
-/// BİR kez baştan koşar:
+/// filtreli PaymentId indeksi —, aynı dekonta ikinci gap, aynı satıra aynı IBAN'ın ikinci çifti — geniş tekil
+/// <c>(LicenseId, IbanHash, WpfCustomerId)</c>) denemenin izi atılır ve işlem BİR kez baştan koşar:
 /// başındaki "zaten bağlı / gap var / hafıza var" denetimleri eşzamanlı yazanın sonucunu görür, yani indeks ihlali "zaten
 /// bağlı" olarak sessizce sonuçlanır. İkinci çakışmada vazgeçilir: iş yolları (<see cref="ReconcileApprovalAsync"/>,
 /// <see cref="TryResolveGapAsync"/>) uyarı loglar, admin yolları (<see cref="ManualMatchAsync"/>,
@@ -131,9 +142,21 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// Kişi <c>GroupId</c>'dir; WPF onu doğrulanmamış kayıt formu telefonuyla da birleştirir. Yanlış grupta yalnız tutar ve zamana
 /// dayanan tek aday bağı da doğrulanmış sayılır, havalenin IBAN'ı dekontun satırına (başka bir insanın) öğrenilir; bağ satıra
 /// yazıldığı için Ayır onu geri almaz, kaldırma siler (S2b planı Karar 4; sahip kararı, PR gövdesi).
-/// Dekont adaylarının <c>taken</c> kümesi, bayat seçim denetimi ve <see cref="LearnIbanAsync"/>'in başka satıra kayıtlı bağı (aynı
-/// kişinin öbür satırındaki bağ da <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>) satır düzeyinde kalır: ikinci bağ dar
-/// tekil indeks <c>(LicenseId, IbanHash)</c> dururken yazılamaz; kişi düzeyine S3b alır.</para>
+/// <see cref="LearnIbanAsync"/>'in çelişkisi kişi düzeyindedir (aşağıda, "IBAN çifti satır başınadır"). Dekont adaylarının
+/// <c>taken</c> kümesi ve bayat seçim denetimi satır düzeyinde kalır.</para>
+/// <para><b>IBAN çifti satır başınadır, çelişki kişi düzeyindedir (tasarım §2.4, §2.5; S3b planı Karar 1-3).</b> Dar tekil
+/// <c>(LicenseId, IbanHash)</c> S3b göçüyle düştü; tekil olan geniş indekstir, çift (özet, satır)'dır. Gölge öğrenme
+/// (<see cref="LearnIbanAsync"/>: dekont bağdaştırması, gap çözümü, elle eşleme) bu satırın çiftini tazeler; çifti yoksa özetin sayılan
+/// bağları (<see cref="IbanBondPersons"/>, eşleştiricinin IBAN kümesinin kuralı) yalnız bu kişideyse ya da hiç yoksa bu satıra çift
+/// yazar: aynı kişinin öbür satırının çifti çelişki değildir, yanına bu satırınki doğar (kişinin aynı özette birden çok çifti olur;
+/// öneri satırı <see cref="PaymentMatcher"/>'da). Sayılmayan bağ (geçici ya da silinmiş kopyada, silinmiş asıl kayıtta) da engel
+/// değildir. Başka kişinin sayılan bağı <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>'dır: gölge ikinci kişiye bağ
+/// öğretmez (tasarım §2.5'in <c>Shared</c>'i IBAN "iki farklı kişi için onaylanınca" yazılır; gölge bağı ilk onay sayılmaz, §16-3).
+/// "Evet" (<see cref="ConfirmIbanAsync"/>) başka kişinin çiftine bakmadan öğretir; kişi sayımı aynı kuraldır. K-6
+/// (<see cref="RewindIbanConfirmationAsync"/>'in araması, <see cref="RemainingConfirmationsAsync"/>) satır düzeyinde kalır: çifti o
+/// satıra verilmiş kararlar doğrular; kişi düzeyi sayım öbür satırın kararlarıyla çifti yaşatırdı (geç silme). Eşzamanlı iki gölge
+/// öğrenme iki kişiye çift yazabilir (oku-sonra-ekle; RCSI'da kilitsiz okuma öbürünü görmez): bilinen kalıntı, sonucu fazladan soru.
+/// Aynı satıra eşzamanlı iki öğrenme ise geniş tekilde çarpışır; yeniden deneme çifti bulup tazeler.</para>
 /// <para><b>Dekontun müşterisi bağlantıdan kanıt kuralıyla çözülür</b> (tasarım §2.5; <see cref="ShopperCustomerResolver"/>): kopyada
 /// kalmış bağlantı asıl kayda, birleştirilmiş geçici kopyadaki bağlantı yalnız shopper'ın telefonu asıl kaydı kanıtlıyorsa; kanıtsızsa
 /// müşteri bilinmez. Onay bağdaştırması ve gap çözümü o zaman "bağ yok" yolundadır: gap yazılmaz, o shopper'ın açık gap'i bu yoldan
@@ -293,7 +316,7 @@ public sealed class PaymentMatchReconciler
     /// <summary>Doğrulanmış tek aday bağını verilen izlenen satıra kurar (sınıf özeti, "Plan ve bağ"; S3a planı Karar 4(6)): dekont,
     /// gerçek müşteri (dekontunki), karar anı ve öneriyle karşılaştırmanın durumu (<see cref="LinkAsync"/>'in kuralı); IBAN
     /// <see cref="LearnIbanAsync"/>'in kuralıyla öğretilir ya da bağ tazelenir (<see cref="IbanMemorySource.HumanApproval"/>; özetsiz,
-    /// geçersiz özetli hareket ve başka müşteriye kayıtlı bağ öğretmez); gap çözülür. Kaydetmez: çağıranın tek SaveChanges'i satırı,
+    /// geçersiz özetli hareket ve başka kişinin sayılan bağı öğretmez); gap çözülür. Kaydetmez: çağıranın tek SaveChanges'i satırı,
     /// gap'i ve bağı kararla birlikte yazar. Bağın doğrulanmışlığını (<see cref="ConfirmsAsync"/>) çağıran sınar; satırın karar katmanı
     /// alanlarına dokunmaz.</summary>
     public async Task LinkVerifiedAsync(PaymentMatch row, BankTransaction tx, GapPlan plan, CancellationToken ct)
@@ -661,46 +684,102 @@ public sealed class PaymentMatchReconciler
             && await Matcher.SamePersonAsync(match.LicenseId, proposed, customer, ct);
     }
 
-    /// <summary>Doğrulanmış bağdan IBAN'ı öğretir; aynı müşteriye kayıtlı bağı tazeler (KVKK K-6: bağ son doğrulanmış havaleden
-    /// 12 ay yaşar, <see cref="CustomerIbanMemory.LastConfirmedAt"/>). Süre havalenin işlem tarihinden işler, doğrulama anından
-    /// değil: politikadaki bütün banka süreleri gibi. Bağı doğrulayan karar (<paramref name="match"/>) işaretlenir
-    /// (<see cref="PaymentMatch.IbanConfirmedAt"/>): kaldırmada bağın süresi yalnız işaretli kararlardan geri hesaplanır.
-    /// IBAN'sız hareket ve başka müşteriye kayıtlı bağ doğrulama değildir, işaretlenmez. Özeti geçerli IBAN'dan üretilmemiş
-    /// hareket (<see cref="BankTransaction.CounterpartyIbanHashValid"/> false: KVKK Ö-7 kesme anından önce çekilmiş) ne öğretir ne
-    /// tazeler. Sonucu döner (elle eşlemenin bildirimi; dekont onayı yolu kullanmaz).</summary>
+    /// <summary>Gölge öğrenme (sınıf özeti, "IBAN çifti satır başınadır"; S3b planı Karar 1): doğrulanmış bağdan ya da elle
+    /// eşlemeden IBAN'ı <paramref name="wpfCustomerId"/>'nin satırına öğretir. Bu satırın çifti varsa tazelenir (KVKK K-6: bağ son
+    /// doğrulanmış havaleden 12 ay yaşar, <see cref="CustomerIbanMemory.LastConfirmedAt"/>); kaynağı ve öğreten havalesi değişmez.
+    /// Yoksa özetin sayılan bağları (<see cref="IbanBondPersons"/>) yalnız bu kişideyse ya da hiç yoksa bu satıra çift yazılır: aynı
+    /// kişinin öbür satırının çifti çelişki değildir. Başka kişinin sayılan bağı varsa
+    /// <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>: gölge ikinci kişiye bağ öğretmez. Süre havalenin işlem tarihinden
+    /// işler, doğrulama anından değil: politikadaki bütün banka süreleri gibi. Bağı doğrulayan karar (<paramref name="match"/>)
+    /// işaretlenir (<see cref="PaymentMatch.IbanConfirmedAt"/>): kaldırmada bağın süresi yalnız işaretli kararlardan geri hesaplanır.
+    /// IBAN'sız hareket ve çelişki doğrulama değildir, işaretlenmez. Özeti geçerli IBAN'dan üretilmemiş hareket
+    /// (<see cref="BankTransaction.CounterpartyIbanHashValid"/> false: KVKK Ö-7 kesme anından önce çekilmiş) ne öğretir ne tazeler.
+    /// Sonucu döner (elle eşlemenin bildirimi; dekont onayı yolu kullanmaz).</summary>
     private async Task<ManualMatchIbanOutcome> LearnIbanAsync(PaymentMatch match, BankTransaction tx, Guid wpfCustomerId,
         IbanMemorySource source, CancellationToken ct)
     {
         // Banka karşı IBAN'ı boş ya da maskeli gönderdi: özet yok (ObifinPollJob, BankHasher.NormalizeIban).
-        if (tx.CounterpartyIbanHash is null) return ManualMatchIbanOutcome.NoValidIban;
+        if (tx.CounterpartyIbanHash is not { } hash) return ManualMatchIbanOutcome.NoValidIban;
         // KVKK Ö-7: yalnız geçerli IBAN'dan üretilmiş özet öğretir. Kesme anından (Görev 11) önce çekilen hareketin özeti maskeli
         // IBAN'dan olabilir; --reset-iban-memory hafızayı silse de o özet buradan geri gelirdi.
         if (!tx.CounterpartyIbanHashValid) return ManualMatchIbanOutcome.LegacyHash;
         var now = DateTimeOffset.UtcNow;
         var confirmedAt = ConfirmedAt(tx, now);
-        var existing = await _db.CustomerIbanMemories.FirstOrDefaultAsync(m => m.LicenseId == tx.LicenseId && m.IbanHash == tx.CounterpartyIbanHash, ct);
-        if (existing is not null)
+        if (await PairAsync(tx.LicenseId, hash, wpfCustomerId, ct) is { } existing)
         {
-            if (existing.WpfCustomerId != wpfCustomerId)
-            {
-                _log.LogWarning("IBAN hafızası çelişkisi: hareket {TransactionId} başka müşteriye kayıtlı IBAN'dan geldi", tx.Id);
-                return ManualMatchIbanOutcome.ConflictOtherCustomer;
-            }
-            // Aynı müşteriye her doğrulama süreyi tazeler. Saklamanın başlangıcı (LastConfirmedAt, yoksa CreatedAt; saklama işiyle
-            // aynı ifade) yalnız ileri gider: daha eski bir havalenin geç doğrulanması onu geri çekmez. Karar yine de
-            // işaretlenir: daha yeni doğrulama kaldırılırsa bu havale kalan doğrulamadır.
+            // Bu satıra her doğrulama süreyi tazeler. Saklamanın başlangıcı (LastConfirmedAt, yoksa CreatedAt; saklama işiyle aynı
+            // ifade) yalnız ileri gider: daha eski bir havalenin geç doğrulanması onu geri çekmez. Karar yine de işaretlenir: daha
+            // yeni doğrulama kaldırılırsa bu havale kalan doğrulamadır.
             if ((existing.LastConfirmedAt ?? existing.CreatedAt) < confirmedAt) existing.LastConfirmedAt = confirmedAt;
             match.IbanConfirmedAt = confirmedAt;
             return ManualMatchIbanOutcome.Refreshed;
         }
+        // Çelişki kişi düzeyindedir (Karar 1): aynı kişinin öbür satırının ve sayılmayan (geçici ya da silinmiş kopyadaki, silinmiş
+        // asıl kayıttaki) bağ engel değildir. Oku-sonra-ekle: eşzamanlı iki öğretim iki kişiye çift yazabilir (sınıf özeti).
+        var person = await IbanBondPersons.PersonOfAsync(_db, tx.LicenseId, wpfCustomerId, ct);
+        if ((await IbanBondPersons.ReadAsync(_db, tx.LicenseId, hash, ct)).Any(b => !string.Equals(b.PersonKey, person, StringComparison.Ordinal)))
+        {
+            _log.LogWarning("IBAN hafızası çelişkisi: hareket {TransactionId} başka kişiye kayıtlı IBAN'dan geldi", tx.Id);
+            return ManualMatchIbanOutcome.ConflictOtherCustomer;
+        }
         _db.CustomerIbanMemories.Add(new CustomerIbanMemory
         {
-            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = wpfCustomerId, IbanHash = tx.CounterpartyIbanHash,
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = wpfCustomerId, IbanHash = hash,
             IbanMasked = tx.CounterpartyIbanMasked ?? "?", LearnedFrom = source, SourceBankTransactionId = tx.Id, CreatedAt = now,
             LastConfirmedAt = confirmedAt,
         });
         match.IbanConfirmedAt = confirmedAt;
         return ManualMatchIbanOutcome.Learned;
+    }
+
+    /// <summary>"Evet"in IBAN çifti (tasarım §2.5; S3b planı Karar 2). Yalnız özeti geçerli IBAN'dan üretilmiş
+    /// (<see cref="BankTransaction.CounterpartyIbanHashValid"/>) ve dışlanmamış (<see cref="PaymentMatcher.IsExcluded"/>) harekette
+    /// öğretir. <paramref name="customer"/>'ın satırının çifti varsa kaynağı <see cref="IbanMemorySource.BankConfirm"/>'e yükselir,
+    /// süresi <see cref="LearnIbanAsync"/>'in kuralıyla yalnız ileri gider, öğreten havale ve <c>CreatedAt</c> değişmez; yoksa
+    /// <c>BankConfirm</c> çift eklenir (öğreten havale bu hareket). Başka kişinin çifti engel değildir: iki kişiye onaylanan IBAN'a
+    /// <c>Shared</c>'i çağıran yazar (<see cref="IbanConfirmOutcome.PersonCount"/>; sayım <see cref="IbanBondPersons"/>'ın kuralı,
+    /// kaynağa bakılmaz). Karar işaretlenir (<see cref="PaymentMatch.IbanConfirmedAt"/>), süre ilerlemese de: daha yeni doğrulama geri
+    /// alınırsa bu havale kalan doğrulamadır. Öğretmeyen "Evet" hiçbir şey yazmaz, işaretlemez.
+    /// <para><see cref="BankIbanState"/>'i servis yazar; bu yöntem kaydetmez, çifti izleyiciye ekler ya da değiştirir. Çiftte jeton
+    /// yoktur: eşzamanlı iki tazelemede süre yalnız geri gidebilir (erken silme, güvenli yön). Aynı satıra eşzamanlı ikinci ekleme
+    /// geniş tekilde (LicenseId, IbanHash, WpfCustomerId) 2601 alır; çağıranın yeniden denemesi çifti bulur ve yükseltir.</para></summary>
+    /// <param name="row">"Evet"in verildiği eşleşme satırı (izlenen); yalnız <see cref="PaymentMatch.IbanConfirmedAt"/> yazılır.</param>
+    /// <param name="customer">Onaylanan asıl kayıt.</param>
+    public async Task<IbanConfirmOutcome> ConfirmIbanAsync(PaymentMatch row, BankTransaction tx, Guid customer, CancellationToken ct)
+    {
+        if (tx.CounterpartyIbanHash is not { } hash || !tx.CounterpartyIbanHashValid || Matcher.IsExcluded(tx))
+            return new IbanConfirmOutcome(Taught: false, MemoryId: null, PriorSource: null, Learned: false, PersonCount: 0);
+        var now = DateTimeOffset.UtcNow;
+        var confirmedAt = ConfirmedAt(tx, now);
+        // Kendi kişisi de sayılır: yeni çift okumada yoktur, var olan çift sayılmayan bir kayıtta olabilir.
+        var persons = (await IbanBondPersons.ReadAsync(_db, tx.LicenseId, hash, ct)).Select(b => b.PersonKey)
+            .Append(await IbanBondPersons.PersonOfAsync(_db, tx.LicenseId, customer, ct))
+            .Distinct(StringComparer.Ordinal).Count();
+        row.IbanConfirmedAt = confirmedAt;
+        if (await PairAsync(tx.LicenseId, hash, customer, ct) is { } pair)
+        {
+            var prior = pair.LearnedFrom;
+            pair.LearnedFrom = IbanMemorySource.BankConfirm;
+            if ((pair.LastConfirmedAt ?? pair.CreatedAt) < confirmedAt) pair.LastConfirmedAt = confirmedAt;
+            return new IbanConfirmOutcome(Taught: true, pair.Id, prior, Learned: false, persons);
+        }
+        var created = new CustomerIbanMemory
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = customer, IbanHash = hash,
+            IbanMasked = tx.CounterpartyIbanMasked ?? "?", LearnedFrom = IbanMemorySource.BankConfirm, SourceBankTransactionId = tx.Id,
+            CreatedAt = now, LastConfirmedAt = confirmedAt,
+        };
+        _db.CustomerIbanMemories.Add(created);
+        return new IbanConfirmOutcome(Taught: true, created.Id, PriorSource: null, Learned: true, persons);
+    }
+
+    /// <summary>Satırın çifti: (lisans, özet, müşteri), izlenerek. İzleyicide silinmek üzere işaretli (Deleted) çift yok sayılır
+    /// (<see cref="IbanBondPersons"/>'ın kuralı): kayıttan sonra yoktur.</summary>
+    private async Task<CustomerIbanMemory?> PairAsync(Guid licenseId, string hash, Guid customer, CancellationToken ct)
+    {
+        var pair = await _db.CustomerIbanMemories.FirstOrDefaultAsync(m => m.LicenseId == licenseId && m.IbanHash == hash
+            && m.WpfCustomerId == customer, ct);
+        return pair is not null && _db.Entry(pair).State != EntityState.Deleted ? pair : null;
     }
 
     /// <summary>Yeniden değerlendirme penceresinin başı (sınıf özeti): <see cref="BankMatchSweepJob.LookbackDays"/> ile eşleşmeyen
@@ -928,7 +1007,9 @@ public sealed class PaymentMatchReconciler
 
     /// <summary>Bir denemeyi koşar; çakışma, bayat seçim ya da tekil indeks ihlalinde (bkz. sınıf özeti) izini atıp BİR kez
     /// yeniden dener. false: iki denemede de satır okunduktan (ya da seçildikten) sonra değişti. Başka her hata (ikinci
-    /// indeks ihlali dahil) izi atılıp fırlatılır.</summary>
+    /// indeks ihlali dahil) izi atılıp fırlatılır. IBAN çiftinde ihlal yalnız aynı satıra eşzamanlı ikinci öğretimdir (geniş tekil
+    /// <c>(LicenseId, IbanHash, WpfCustomerId)</c>): yeniden deneme satırın çiftini bulur ve tazeler. İki kişiye eşzamanlı öğretim
+    /// indekse takılmaz (sınıf özeti, "IBAN çifti satır başınadır").</summary>
     private async Task<bool> RetryOnceAsync(Func<Task> attempt, CancellationToken ct)
     {
         for (var i = 1; ; i++)

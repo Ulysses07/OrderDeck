@@ -1297,13 +1297,12 @@ public sealed class PaymentMatchReconcilerTests
     [InlineData(ManualMatchIbanOutcome.LegacyHash)]
     [InlineData(ManualMatchIbanOutcome.Excluded)]
     [InlineData(ManualMatchIbanOutcome.NoValidIban)]
-    [InlineData(ManualMatchIbanOutcome.ConflictOtherCustomer)]
     public async Task IBAN_ogrenilmeyen_elle_esleme_yeniden_degerlendirme_tetiklemez_ve_nedenini_soyler(ManualMatchIbanOutcome outcome)
     {
-        // Kesmeden önce çekilmiş özet (KVKK Ö-7), dışlanan kod (POS), IBAN'sız ya da maskeli havale (özet yok) ve başka müşteriye
-        // kayıtlı IBAN hiçbir şey öğretmez: aynı IBAN'ın satırlarına dokunulmaz. Sayfa nedeni gösterir.
+        // Kesmeden önce çekilmiş özet (KVKK Ö-7), dışlanan kod (POS) ve IBAN'sız ya da maskeli havale (özet yok) hiçbir şey öğretmez:
+        // aynı IBAN'ın satırlarına dokunulmaz. Sayfa nedeni gösterir. Başka kişiye kayıtlı IBAN'ın kolu S3b'de kişi düzeyine geçti
+        // (Golge_ogrenme_kisi_duzeyinde; S3b planı Karar 1).
         using var db = NewDb(); var s = SeedShopper(db);
-        var other = OtherCustomer(db, s.LicenseId, "mehmet_k");
         var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
         var now = DateTimeOffset.UtcNow;
         var recon = Recon(db);
@@ -1312,12 +1311,6 @@ public sealed class PaymentMatchReconcilerTests
         var target = Tx(db, s.LicenseId, 140m, now.AddHours(-2), "EFT GELEN", outcome == ManualMatchIbanOutcome.NoValidIban ? null : hash,
             code: outcome == ManualMatchIbanOutcome.Excluded ? "CCP" : null);
         if (outcome == ManualMatchIbanOutcome.LegacyHash) { target.CounterpartyIbanHashValid = false; db.SaveChanges(); }
-        if (outcome == ManualMatchIbanOutcome.ConflictOtherCustomer)
-        {
-            db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = s.LicenseId, WpfCustomerId = other.Id,
-                IbanHash = hash, IbanMasked = "TR..", LearnedFrom = IbanMemorySource.ManualMatch, CreatedAt = now });
-            db.SaveChanges();
-        }
 
         var result = await recon.ManualMatchAsync(s.LicenseId, target.Id, s.WpfCustomerId, CancellationToken.None);
 
@@ -1681,6 +1674,84 @@ public sealed class PaymentMatchReconcilerTests
         var bond = await db.CustomerIbanMemories.AsNoTracking().SingleAsync();
         (bond.WpfCustomerId, bond.LearnedFrom, bond.SourceBankTransactionId).Should().Be(
             (a.Tt.WpfCustomerId, IbanMemorySource.HumanApproval, (Guid?)tx.Id), "bağ dekontun satırında");
+    }
+
+    [Theory]
+    [InlineData("bag-yok")]
+    [InlineData("ayni-satir")]
+    [InlineData("ayni-kisinin-obur-satiri")]
+    [InlineData("baska-kisi")]
+    public async Task Golge_ogrenme_kisi_duzeyinde(string durum)
+    {
+        // S3b planı Karar 1: IBAN çifti satır başınadır, çelişki kişi düzeyindedir. Elle eşleme havaleyi kişinin TT satırına verir.
+        // Bu satırın çifti varsa tazelenir (süre ileri; kaynak, öğreten havale ve CreatedAt aynı). Yoksa özetin sayılan bağları yalnız
+        // bu kişideyse ya da hiç yoksa bu satıra çift yazılır: aynı kişinin öbür satırının (IG) çifti artık çelişki değildir (S2b'de
+        // ConflictOtherCustomer'dı), yanına TT'nin çifti doğar, IG'ninki aynı kalır. Başka kişinin sayılan bağı çelişkidir: gölge
+        // ikinci kişiye bağ öğretmez; karar yazılır ama işaretlenmez, aynı IBAN'ın satırları yeniden değerlendirilmez (eski
+        // IBAN_ogrenilmeyen_elle_esleme... teorisinin ConflictOtherCustomer satırı bu kollara ayrıldı).
+        using var db = NewDb(); var a = SeedTwoRowPerson(db);
+        var lic = a.Tt.LicenseId;
+        var other = OtherCustomer(db, lic, $"u_{Guid.NewGuid():N}");
+        var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
+        var now = DateTimeOffset.UtcNow;
+        Guid? holder = durum switch
+        {
+            "bag-yok" => null,
+            "ayni-satir" => a.Tt.WpfCustomerId,
+            "ayni-kisinin-obur-satiri" => a.IgId,
+            "baska-kisi" => other.Id,
+            _ => throw new ArgumentOutOfRangeException(nameof(durum)),
+        };
+        if (holder is { } h)
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = h, IbanHash = hash,
+                IbanMasked = "TR..", LearnedFrom = IbanMemorySource.HumanApproval, SourceBankTransactionId = Guid.NewGuid(),
+                CreatedAt = now.AddDays(-40), LastConfirmedAt = now.AddDays(-30) });
+        db.SaveChanges();
+        var prior = await db.CustomerIbanMemories.AsNoTracking().SingleOrDefaultAsync();
+        var recon = Recon(db);
+        var older = await UndecidedAsync(db, recon, lic, hash, now.AddDays(-5));
+        var olderBefore = await RowAsync(db, older);
+        var tx = Tx(db, lic, 140m, now.AddHours(-2), "EFT GELEN", hash);
+
+        var result = await recon.ManualMatchAsync(lic, tx.Id, a.Tt.WpfCustomerId, CancellationToken.None);
+
+        var decision = await RowAsync(db, tx);
+        decision.ActualWpfCustomerId.Should().Be(a.Tt.WpfCustomerId, "karar her durumda yazılır");
+        var pairs = await db.CustomerIbanMemories.AsNoTracking().ToListAsync();
+        var ttPair = pairs.SingleOrDefault(m => m.WpfCustomerId == a.Tt.WpfCustomerId);
+        switch (durum)
+        {
+            case "bag-yok":
+                result.Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+                pairs.Should().ContainSingle();
+                (ttPair!.LearnedFrom, ttPair.SourceBankTransactionId, ttPair.LastConfirmedAt).Should().Be(
+                    (IbanMemorySource.ManualMatch, (Guid?)tx.Id, (DateTimeOffset?)tx.OccurredAt));
+                break;
+            case "ayni-satir":
+                result.Iban.Should().Be(ManualMatchIbanOutcome.Refreshed);
+                pairs.Should().ContainSingle();
+                ttPair.Should().BeEquivalentTo(prior!, o => o.Excluding(m => m.LastConfirmedAt).Excluding(m => m.License),
+                    "kaynak, öğreten havale ve CreatedAt aynı");
+                ttPair!.LastConfirmedAt.Should().Be(tx.OccurredAt, "süre ileri");
+                break;
+            case "ayni-kisinin-obur-satiri":
+                result.Iban.Should().Be(ManualMatchIbanOutcome.Learned, "aynı kişinin öbür satırının çifti çelişki değil");
+                pairs.Should().HaveCount(2);
+                pairs.Single(m => m.WpfCustomerId == a.IgId).Should().BeEquivalentTo(prior!, o => o.Excluding(m => m.License),
+                    "IG'nin çifti aynı");
+                (ttPair!.LearnedFrom, ttPair.SourceBankTransactionId, ttPair.LastConfirmedAt).Should().Be(
+                    (IbanMemorySource.ManualMatch, (Guid?)tx.Id, (DateTimeOffset?)tx.OccurredAt), "bu satıra ikinci çift");
+                break;
+            case "baska-kisi":
+                result.Should().Be(new ManualMatchResult(ManualMatchIbanOutcome.ConflictOtherCustomer), "yeniden değerlendirme yok");
+                pairs.Should().ContainSingle().Which.Should().BeEquivalentTo(prior!, o => o.Excluding(m => m.License),
+                    "başka kişinin çifti ezilmez");
+                ttPair.Should().BeNull("gölge ikinci kişiye bağ öğretmez");
+                (await RowAsync(db, older)).Should().BeEquivalentTo(olderBefore, o => o.Excluding(m => m.BankTransaction));
+                break;
+        }
+        decision.IbanConfirmedAt.Should().Be(durum == "baska-kisi" ? null : (DateTimeOffset?)tx.OccurredAt,
+            "yalnız bağı doğrulayan karar işaretlenir");
     }
 
     [Fact]

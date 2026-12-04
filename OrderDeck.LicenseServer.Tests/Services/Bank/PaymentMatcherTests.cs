@@ -711,8 +711,8 @@ public sealed class PaymentMatcherTests
         m.MatcherVersion.Should().Be(PaymentMatcher.PersonLevelVersion, "(koruma) silme sürümü değiştirmez");
     }
 
-    // ── IBAN kişi kümesi (S2b; tasarım §2.4, §2.5): özetin bütün bağları kişiye toplanır. InMemory'de dar tekil yok, çift bağ
-    //    tohumlanır (S3b şeması); prod'da dar tekil durdukça küme en çok bir kişidir.
+    // ── IBAN kişi kümesi (S2b; tasarım §2.4, §2.5): özetin bütün bağları kişiye toplanır. Dar tekil S3b göçüyle düştü: aynı özete
+    //    birden çok satırın ve kişinin çifti prod'da da yazılır (S3b planı Karar 1-3; sayım kuralı IbanBondPersons'ta).
 
     [Fact]
     public async Task Ortak_IBAN_kullanici_adinin_kisisini_iceriyorsa_oneri_odur()
@@ -810,6 +810,33 @@ public sealed class PaymentMatcherTests
         IbanMemory(db, lic, large.Id, tie, at); IbanMemory(db, lic, small.Id, tie, at);
         (await matcher.MatchAsync(Incoming(db, lic, "EFT GELEN aciklamasiz", tie), CancellationToken.None)).ProposedWpfCustomerId
             .Should().Be(small.Id);
+    }
+
+    [Fact]
+    public async Task Kullanici_adi_kisinin_eski_bagli_satirini_vurursa_oneri_o_satir()
+    {
+        // S3b planı Karar 3: kişinin aynı özette birden çok çifti olur (gölge öğrenme aynı kişinin öbür satırına da yazar). Kullanıcı
+        // adı kişinin birden çok satırını vurursa öneri, vurulanlardan bu IBAN'daki bağı en yeni olan satırdır, hiçbiri bağlı değilse
+        // en küçük Id. Kişinin üç satırı: IG (bağı eski, ad vurur), X (bağsız, ad vurur, "N"i IG'ninkinden küçük), TT (bağı en yeni,
+        // ad vurmaz). Yalnız kişinin en yeni bağının satırına (TT) bakılsaydı, TT vurulanlar arasında olmadığı için en küçük Id (X)
+        // önerilirdi. Kanıttaki kullanıcı adı anahtarı önerilen satırınkidir.
+        using var db = NewDb(); var lic = Guid.NewGuid();
+        var group = $"G-{Guid.NewGuid():N}";
+        var first = Customer(db, lic, $"u_{Guid.NewGuid():N}", groupId: group, platform: "instagram");
+        var second = Customer(db, lic, $"u_{Guid.NewGuid():N}", groupId: group);
+        var (x, ig) = ReferenceEquals(SmallestN(first, second), first) ? (first, second) : (second, first);
+        var tt = Customer(db, lic, $"u_{Guid.NewGuid():N}", groupId: group, platform: "tiktok");
+        var hash = NewHash(); var now = DateTimeOffset.UtcNow;
+        IbanMemory(db, lic, ig.Id, hash, now.AddDays(-30)); IbanMemory(db, lic, tt.Id, hash, now.AddDays(-2));
+        var tx = Incoming(db, lic, $"HAVALE {ig.Username} {x.Username}", hash);
+        var matcher = Matcher(db);
+
+        var m = await matcher.MatchAsync(tx, CancellationToken.None);
+
+        (m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.SupportedByIbanMemory).Should().Be((PaymentMatchStatus.Proposed,
+            (Guid?)ig.Id, PaymentMatchLayer.UsernameInDescription, PaymentMatcher.BothConfidence, true));
+        m.Evidence.Should().Be($"username={BankTextNormalizer.UsernameKey(ig.Username)};iban-memory");
+        (await matcher.CandidatePersonsAsync(tx, CancellationToken.None)).Should().Equal(ig.Id);
     }
 
     [Fact]

@@ -17,7 +17,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <summary>Eşleme kaldırılınca IBAN bağının süresinin geri çekilmesi ve kalan doğrulama yoksa bağın imha kaydıyla silinmesi
 /// (KVKK K-6; <c>PaymentMatchReconciler.RewindIbanConfirmationAsync</c>) gerçek SQL Server'da: göçlerle kurulmuş şema,
 /// kalan doğrulamaları bulan birleştirme sorgusu, eşzamanlılık jetonu ve işlemsel geri alma. InMemory işlemsel değildir:
-/// düşen bir denemenin imha kaydı orada depoda kalır; yeniden denemede tek kayıt yazıldığı ancak burada sınanır.</summary>
+/// düşen bir denemenin imha kaydı orada depoda kalır; yeniden denemede tek kayıt yazıldığı ancak burada sınanır. Aynı özette
+/// kişinin iki satırının çifti (dar tekil S3b göçüyle düştü) de burada, göçlerin kurduğu şemada: geri sarma kararın satırındaki
+/// çifti bulur (S3b planı Karar 1).</summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
@@ -72,11 +74,29 @@ public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
         return tx;
     }
 
-    private async Task ManualMatchAsync(Seeded s, BankTransaction tx)
+    /// <summary>İki satırlı kişi: tohumun müşterisi (IG) ile aynı üretilmiş <c>GroupId</c>'yi paylaşan TT satırı (tasarım §2 "Kişi").
+    /// Dönen tohumun <see cref="Seeded.WpfCustomerId"/>'si IG'dir.</summary>
+    private async Task<(Seeded Ig, Guid TtId)> SeedTwoRowPersonAsync()
+    {
+        var s = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = await db.WpfCustomerProjections.SingleAsync(c => c.Id == s.WpfCustomerId);
+        ig.Platform = "instagram"; ig.GroupId = group;
+        var tt = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = s.LicenseId, Platform = "tiktok",
+            Username = $"u_{Guid.NewGuid():N}", GroupId = group, UpdatedAt = DateTimeOffset.UtcNow };
+        db.WpfCustomerProjections.Add(tt);
+        await db.SaveChangesAsync();
+        return (s, tt.Id);
+    }
+
+    /// <param name="customer">Kararın müşterisi; boşsa tohumunki.</param>
+    private async Task<ManualMatchResult> ManualMatchAsync(Seeded s, BankTransaction tx, Guid? customer = null)
     {
         using var scope = _factory.Services.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
-            .ManualMatchAsync(s.LicenseId, tx.Id, s.WpfCustomerId, CancellationToken.None);
+        return await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
+            .ManualMatchAsync(s.LicenseId, tx.Id, customer ?? s.WpfCustomerId, CancellationToken.None);
     }
 
     [Fact]
@@ -138,6 +158,38 @@ public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
         (record.Target, record.Action, record.RowCount, record.Trigger, record.Actor).Should().Be(("CustomerIbanMemories",
             DataDestruction.Actions.Deleted, 1, DataDestruction.Triggers.Retention, actor));
         record.Criterion.Should().Be("LastConfirmedAt+12ay, kaldırma, kalan doğrulama yok");
+    }
+
+    [Fact]
+    public async Task Kisi_duzeyi_ogrenmeden_sonra_kaldirma_yalniz_kararin_satirindaki_bagi_geri_sarar()
+    {
+        // S3b planı Karar 1: çift satır başınadır, K-6 satır düzeyinde kalır. IG kararı IG'nin çiftini öğretti; TT kararı kişi
+        // düzeyinde çelişki değildir, TT'nin çiftini öğretir (aynı özete aynı kişinin ikinci çifti: dar tekil göçle düştü). TT
+        // kararının kaldırılması yalnız kendi satırındaki çifti siler; IG'nin çifti, öğreten havalesi ve süresi aynı kalır. Öğretilen
+        // çift öğreten kararla gider, imha kaydı yazılmaz.
+        var (s, ttId) = await SeedTwoRowPersonAsync();
+        var igTx = await TxAsync(s, 40);
+        var ttTx = await TxAsync(s, 3);
+        (await ManualMatchAsync(s, igTx)).Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+        (await ManualMatchAsync(s, ttTx, ttId)).Iban.Should().Be(ManualMatchIbanOutcome.Learned,
+            "ön koşul: aynı kişinin öbür satırının çifti çelişki değil (S2b'de ConflictOtherCustomer)");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.CustomerIbanMemories.AsNoTracking().Where(m => m.LicenseId == s.LicenseId).Select(m => m.WpfCustomerId).ToListAsync())
+                .Should().BeEquivalentTo(new[] { s.WpfCustomerId, ttId }, "ön koşul: aynı özette kişinin iki satırının çifti");
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
+                .UnmatchAsync(s.LicenseId, ttTx.Id, CancellationToken.None, Guid.NewGuid().ToString());
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var bond = await vdb.CustomerIbanMemories.AsNoTracking().SingleAsync(m => m.LicenseId == s.LicenseId);
+        (bond.WpfCustomerId, bond.SourceBankTransactionId, bond.LastConfirmedAt).Should().Be(
+            (s.WpfCustomerId, (Guid?)igTx.Id, (DateTimeOffset?)igTx.OccurredAt), "IG'nin çifti aynı");
+        (await vdb.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0);
     }
 
     /// <summary>Bir eşleşmeyi değiştiren İLK kayıttan hemen önce başka bir bağlamda o hareketin kanıtını boşaltır (saklama işi

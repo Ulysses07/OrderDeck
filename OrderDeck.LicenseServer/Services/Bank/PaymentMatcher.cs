@@ -43,8 +43,9 @@ public sealed record MatchComputation(Guid? ProposedWpfCustomerId, string? Propo
 /// (<see cref="PersonMembership.IsGrouped"/>); anahtar <see cref="PaymentPersonKey.ForCanonical"/>, aday sorgusunun okuduğu
 /// <c>GroupId</c>'den. Aynı kişinin IG ve TT satırı belirsizlik, kullanıcı adının bir satırı ile IBAN'ın öbür satırı çelişki
 /// üretmez. Kanıttaki sayılar (<c>ambiguous:{n}</c>, <c>ambiguous-name:{n}</c>) kişi sayısıdır. Kişi bir asıl kaydıyla önerilir:
-/// kullanıcı adında vuran satır, kişinin birden çok satırı vurduysa kişinin IBAN kümesindeki satırı aralarındaysa o, yoksa en küçük
-/// Id; yalnız IBAN'da kişinin son doğrulaması en yeni bağının asıl kaydı (eşitlikte küçük Id); ad katmanında en küçük Id. "En küçük"
+/// kullanıcı adında vuran satır, kişinin birden çok satırı vurduysa vurulanlardan bu IBAN'daki bağı en yeni olan (kişinin aynı özette
+/// birden çok çifti olabilir; S3b planı Karar 3), hiçbiri bağlı değilse en küçük Id; yalnız IBAN'da kişinin son doğrulaması en yeni
+/// bağının asıl kaydı (eşitlikte küçük Id); ad katmanında en küçük Id. "En küçük"
 /// Id'nin "N" biçiminin ordinal karşılaştırmasıdır ve bellekte yapılır, SQL'de sıralanmaz (uniqueidentifier sırası
 /// <see cref="Guid.CompareTo(Guid)"/>'nunkinden farklıdır); kanıttaki
 /// kullanıcı adı anahtarı önerilen satırınkidir. Her yazım satıra <see cref="PersonLevelVersion"/> yazar
@@ -56,12 +57,15 @@ public sealed record MatchComputation(Guid? ProposedWpfCustomerId, string? Propo
 /// bütün bağları (sırasız tek satır okuması yok). Her bağ <see cref="CustomerIdResolver.ChainOfAsync"/> ile asıl kayda çözülür; zinciri
 /// geçici ya da silinmiş kopyadan geçen ya da aday olmayan bir kayda (silinmiş, başka lisansın, adım sınırında kalan) varan bağ
 /// sayılmaz (silinmiş kopya tasarım §2.5'tir; geçici kopya S2b planı Karar 7'dir: göç telefon kanıtını sınayamaz, bağ kanıtsız
-/// kişinin havalesinden öğrenilmiş olabilir). Kişi başına son doğrulaması (<c>LastConfirmedAt ?? CreatedAt</c>) en yeni bağın asıl kaydı alınır, kişiler de buna göre
+/// kişinin havalesinden öğrenilmiş olabilir). Sayım kuralı tek yerdedir (<see cref="IbanBondPersons"/>; S3b planı Karar 3): gölge
+/// öğrenmenin çelişkisi ve "Evet"in kişi sayımı da onu kullanır; varışın kişisi bu geçişin aday listesinden okunur. Kişi başına son
+/// doğrulaması (<c>LastConfirmedAt ?? CreatedAt</c>) en yeni bağın asıl kaydı alınır, kişiler de buna göre
 /// sıralanır (en yeni önde, eşitlikte "N" ordinal artan; bellekte). Kullanıcı adının kişisi kümedeyse öneri odur (0.98; küme birden çok
 /// kişi olsa da, küme büyüklüğü kanıta girmez), değilse çelişki; kullanıcı adı yokken tek kişilik küme 0.85, birden çok kişilik küme
 /// öneri üretmez (<c>iban-memory-shared:{n}</c>, kişi sayısı). Hangi kişi olduğu tahmin edilmez: adaylar
-/// <see cref="CandidatePersonsAsync"/>'tedir. Dar tekil indeks <c>(LicenseId, IbanHash)</c> S3b'ye kadar durduğu için prod'da küme en
-/// çok bir kişidir; kod S3b şemasına (bir özetin birden çok müşteride bağı) hazırdır.</para>
+/// <see cref="CandidatePersonsAsync"/>'tedir. Dar tekil indeks <c>(LicenseId, IbanHash)</c> S3b göçüyle (<c>BankSharedIbanS3b</c>)
+/// düştü: bir özete birden çok satırın ve kişinin çifti yazılır (gölge öğrenme aynı kişinin öbür satırına, "Evet" başka kişiye de;
+/// <see cref="PaymentMatchReconciler"/>).</para>
 /// <para><b>Para birimi (tasarım §3).</b> Para birimi TL/TRY olmayan hareket müşteri havalesi sayılmaz: yön, sıfır tutar ve
 /// dışlanan koddan sonra dışlanır, kanıtı <c>excluded:currency</c> (<see cref="CurrencyExclusion"/>). Değer
 /// (<see cref="BankTransaction.Currency"/>) <see cref="ObifinClient"/>'tan kırpılmış ama harfi normalleştirilmemiş gelir, boşu
@@ -343,12 +347,14 @@ public sealed class PaymentMatcher
         return hits;
     }
 
-    /// <summary>Kullanıcı adının (tek) kişisinin öneri satırı (sınıf özeti, "Kişi"): vurulan satırlardan kişinin IBAN kümesindeki
-    /// satırı, yoksa en küçük Id.</summary>
+    /// <summary>Kullanıcı adının (tek) kişisinin öneri satırı (sınıf özeti, "Kişi"; S3b planı Karar 3): vurulan satırlardan kişinin
+    /// bu IBAN'daki bağı en yeni olan (<see cref="IbanPerson.BondedRows"/>'un sırası), hiçbiri bağlı değilse en küçük Id. Yalnız kişinin
+    /// en yeni bağının satırına bakılsaydı, o satır vurulmadığında bağlı bir vurulan satır varken en küçük Id önerilirdi.</summary>
     private static Candidate UsernameRow(List<Candidate> byUsername, IReadOnlyList<IbanPerson> ibanPersons)
     {
-        var bonded = ibanPersons.Where(p => p.PersonKey == byUsername[0].PersonKey).Select(p => (Guid?)p.RowId).FirstOrDefault();
-        return (bonded is { } id ? byUsername.FirstOrDefault(c => c.Id == id) : null) ?? SmallestId(byUsername);
+        var person = ibanPersons.FirstOrDefault(p => p.PersonKey == byUsername[0].PersonKey);
+        var bonded = person?.BondedRows.Select(id => byUsername.FirstOrDefault(c => c.Id == id)).FirstOrDefault(c => c is not null);
+        return bonded ?? SmallestId(byUsername);
     }
 
     /// <summary>Aday kişilerin satırları (<see cref="CandidatePersonsAsync"/>): kullanıcı adının (tek) kişisinin öneri satırı, sonra
@@ -368,38 +374,29 @@ public sealed class PaymentMatcher
     }
 
     /// <summary>IBAN kümesinin bir kişisi: kişi anahtarı, son doğrulaması en yeni bağının asıl kaydı ve o an, sayılan bağlarından en az
-    /// birinin kaynağı <see cref="IbanMemorySource.BankConfirm"/> mı (tasarım §5.1 koşul 3).</summary>
-    private sealed record IbanPerson(string PersonKey, Guid RowId, DateTimeOffset LastConfirmed, bool HasBankConfirm);
+    /// birinin kaynağı <see cref="IbanMemorySource.BankConfirm"/> mı (tasarım §5.1 koşul 3) ve bu IBAN'a bağlı asıl kayıtları (bağı en
+    /// yeni önde, eşitlikte "N" ordinal artan; kullanıcı adının öneri satırı, <see cref="UsernameRow"/>).</summary>
+    private sealed record IbanPerson(string PersonKey, Guid RowId, DateTimeOffset LastConfirmed, bool HasBankConfirm,
+        IReadOnlyList<Guid> BondedRows);
 
-    /// <summary>Katman 2, IBAN kümesi (sınıf özeti, "IBAN kümesi"): özetin bütün bağları asıl kayda çözülür, geçici ya da silinmiş
-    /// kopyadan geçen ve aday olmayan kayda varan bağ sayılmaz. Kişi başına son doğrulaması en yeni bağın asıl kaydı; kişiler son
-    /// doğrulaması en yeni önde, eşitlikte asıl kaydın "N"i ordinal artan. Sıralama bellekte; sorguda ORDER BY yok. Bağın kaynağı
-    /// (<see cref="CustomerIbanMemory.LearnedFrom"/>) da okunur: kişinin sayılan bağlarından biri <c>BankConfirm</c> mı (sayılmayan
-    /// bağın kaynağı sayılmaz).</summary>
+    /// <summary>Katman 2, IBAN kümesi (sınıf özeti, "IBAN kümesi"): sayılan bağlar <see cref="IbanBondPersons"/>'ın kuralıyla (geçici ya
+    /// da silinmiş kopyadan geçen ve aday olmayan kayda varan bağ sayılmaz), varışın kişisi bu geçişin aday listesinden. Kişi başına son
+    /// doğrulaması en yeni bağın asıl kaydı; kişiler son doğrulaması en yeni önde, eşitlikte asıl kaydın "N"i ordinal artan. Sıralama
+    /// bellekte; sorguda ORDER BY yok. Bağın kaynağı (<see cref="CustomerIbanMemory.LearnedFrom"/>) da okunur: kişinin sayılan
+    /// bağlarından biri <c>BankConfirm</c> mı (sayılmayan bağın kaynağı sayılmaz).</summary>
     private async Task<IReadOnlyList<IbanPerson>> IbanPersonsAsync(BankTransaction tx, IReadOnlyList<Candidate> candidates,
         CancellationToken ct)
     {
         if (tx.CounterpartyIbanHash is null) return [];
-        var bonds = await _db.CustomerIbanMemories.AsNoTracking()
-            .Where(m => m.LicenseId == tx.LicenseId && m.IbanHash == tx.CounterpartyIbanHash)
-            .Select(m => new { m.WpfCustomerId, Confirmed = m.LastConfirmedAt ?? m.CreatedAt, m.LearnedFrom })
-            .ToListAsync(ct);
-        if (bonds.Count == 0) return [];
-        // Zincir kuralı tek yerde (CustomerIdResolver); eşleştiricinin kurucusu ve DI kaydı bu yüzden değişmez.
-        var chains = await new CustomerIdResolver(_db).ChainOfAsync(tx.LicenseId, bonds.Select(b => b.WpfCustomerId), ct);
-        var counted = new List<(Candidate Row, DateTimeOffset Confirmed, bool BankConfirm)>();
-        foreach (var bond in bonds)
-        {
-            var chain = chains[bond.WpfCustomerId];
-            if (chain.ViaProvisionalCopy || chain.ViaPurgedCopy) continue;
-            var row = candidates.FirstOrDefault(c => c.Id == chain.Canonical);
-            if (row is not null) counted.Add((row, bond.Confirmed, bond.LearnedFrom == IbanMemorySource.BankConfirm));
-        }
-        return counted.GroupBy(r => r.Row.PersonKey, StringComparer.Ordinal)
+        var bonds = await IbanBondPersons.ReadAsync(_db, tx.LicenseId, tx.CounterpartyIbanHash,
+            id => candidates.FirstOrDefault(c => c.Id == id)?.PersonKey, ct);
+        return bonds.GroupBy(b => b.PersonKey, StringComparer.Ordinal)
             .Select(person =>
             {
-                var newest = person.OrderByDescending(r => r.Confirmed).ThenBy(r => r.Row.Id.ToString("N"), StringComparer.Ordinal).First();
-                return new IbanPerson(person.Key, newest.Row.Id, newest.Confirmed, person.Any(r => r.BankConfirm));
+                var newestFirst = person.OrderByDescending(b => b.Confirmed).ThenBy(b => b.Canonical.ToString("N"), StringComparer.Ordinal)
+                    .ToList();
+                return new IbanPerson(person.Key, newestFirst[0].Canonical, newestFirst[0].Confirmed,
+                    person.Any(b => b.LearnedFrom == IbanMemorySource.BankConfirm), newestFirst.Select(b => b.Canonical).Distinct().ToList());
             })
             .OrderByDescending(p => p.LastConfirmed).ThenBy(p => p.RowId.ToString("N"), StringComparer.Ordinal)
             .ToList();
