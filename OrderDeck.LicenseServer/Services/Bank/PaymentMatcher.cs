@@ -10,6 +10,26 @@ using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>
+/// Eşleştiricinin bir hareket için hesabı (<see cref="PaymentMatcher.ComputeAsync"/>; sınıf özeti, "Hesap ve kayıt"). Öneri, katman,
+/// güven, kanıt, durum ve IBAN desteği satıra yazılır (<see cref="PaymentMatcher.Apply"/>); kişi, dışlama nedeni, IBAN kümesi ve adaylar
+/// karar katmanının girdisidir, satıra yazılmaz.
+/// </summary>
+/// <param name="ProposedWpfCustomerId">Önerilen asıl kayıt; öneri yoksa null.</param>
+/// <param name="ProposedPersonKey">Önerinin kişisi (<see cref="PaymentPersonKey.ForCanonical"/>; sınıf özeti, "Kişi"); öneri yoksa
+/// null.</param>
+/// <param name="Evidence">Kanıt; yeniden değerlendirme eki dahil, kesilmemiş (<see cref="PaymentMatcher.Apply"/> keser).</param>
+/// <param name="Exclusion">Dışlama nedeni (kanıttaki <c>excluded:{neden}</c>); dışlanmamış harekette null.</param>
+/// <param name="IbanPersonCount">IBAN kümesinin kişi sayısı: özetin sayılan bağlarının toplandığı kişiler (sınıf özeti, "IBAN kümesi";
+/// tasarım §5.1 koşul 3). Dışlanan harekette 0.</param>
+/// <param name="ProposedPersonHasBankConfirm">Önerinin kişisinin bu IBAN'daki sayılan bağlarından en az birinin kaynağı
+/// <see cref="IbanMemorySource.BankConfirm"/> (koşul 3); öneri yoksa yanlış.</param>
+/// <param name="Candidates">Aday kişiler, her biri bir asıl kaydıyla (<see cref="PaymentMatcher.CandidatePersonsAsync"/>'in listesi,
+/// aynı geçişten).</param>
+public sealed record MatchComputation(Guid? ProposedWpfCustomerId, string? ProposedPersonKey, PaymentMatchLayer Layer, decimal Confidence,
+    string Evidence, PaymentMatchStatus Status, bool SupportedByIbanMemory, string? Exclusion, int IbanPersonCount,
+    bool ProposedPersonHasBankConfirm, IReadOnlyList<Guid> Candidates);
+
+/// <summary>
 /// Gölge eşleştirme (spec §6). Yalnız <see cref="PaymentMatch"/> yazar; Payment'a dokunmaz.
 /// Katmanlar: (1) açıklamada kullanıcı adı — tek kişi 0.90; (2) IBAN hafızası 0.85; ikisi aynı kişiyi
 /// gösterirse 0.98; çelişirse öneri yok; (3) ad benzerliği yalnız 0.50 (17.09 kararı: tutar ayırt edici değil).
@@ -63,6 +83,13 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// kapsamı, dekont onayı sonrası bağdaştırma işi (<see cref="PaymentMatchReconcileJob"/>) ya da admin isteği. Kapsamı
 /// başkasıyla paylaşabileceği için kaydedemediği öneriyi izlemede bırakmaz, yoksa kapsamın sonraki her SaveChanges'i onu
 /// yeniden dener (bkz. <see cref="SaveAsync"/>).</para>
+/// <para><b>Hesap ve kayıt (S3a).</b> Hesap (<see cref="ComputeAsync"/>) kayıttan ayrıdır: satırı okumaz, izleyiciye dokunmaz,
+/// kaydetmez, insan kararı ve karar katmanı kilidine bakmaz. Sonucu (<see cref="MatchComputation"/>) satıra yazılanların yanında karar
+/// katmanının girdilerini de taşır: önerinin kişisi, dışlama nedeni, IBAN kümesinin kişi sayısı, önerinin kişisinin
+/// <see cref="IbanMemorySource.BankConfirm"/> bağı (tasarım §5.1 koşul 3) ve adaylar (<see cref="CandidatePersonsAsync"/> aynı geçişin
+/// adaylarıdır). <see cref="Apply"/> hesabı satıra yazar. Gölge yolu (<see cref="MatchAsync"/>, <see cref="ReevaluateAsync"/>) satır,
+/// kilit, hesap, yazım ve kayıttır; davranışı aynıdır. Hesap/kayıt ayrımı karar katmanı içindir (S3a planı Görev 10-11): değerlendirme
+/// hesabı, gap planını ve kararı tek SaveChanges'te yazar; gölge yolu aynı kalır.</para>
 /// <para><b>Karar katmanı kilidi (tasarım §2.4).</b> <see cref="PaymentMatch.Decision"/> ≠ None satır insan kararı gibi yeniden
 /// hesaplanmaz (sink, tarama, yeniden değerlendirme): önerisi yayıncının önündeki sorudur. Kilidin öbür yerleri
 /// <see cref="PaymentMatchReconciler"/> (sınıf özeti, "Karar katmanı kilidi") ve <see cref="BankMatchSweepJob"/>'tadır. S2b'de prod'da
@@ -156,6 +183,77 @@ public sealed class PaymentMatcher
     /// değerlendirme çakışmadan sonra çağırır; karşı yazan bir KVKK silmesiyse silinen müşteri önbellekte aday kalmasın.</summary>
     public void ForgetCandidates(Guid licenseId) => _candidates.Remove(licenseId);
 
+    /// <summary>Hareketin hesabı (sınıf özeti, "Hesap ve kayıt"): <see cref="MatchAsync"/>'in katmanları, aynı kanıt biçimleri,
+    /// adaylar, IBAN kümesinin kişi sayısı ve önerinin kişisinin <c>BankConfirm</c> bağı. Satırı okumaz, izleyiciye dokunmaz, kaydetmez;
+    /// insan kararı ve karar katmanı kilidine bakmaz, onlar çağıranındır. <paramref name="evidenceSuffix"/> dışlanmamış hareketin kanıtının
+    /// sonuna eklenir (<see cref="ReevaluationEvidenceSuffix"/>); dışlama kararı hafızadan bağımsızdır, eki almaz.</summary>
+    public async Task<MatchComputation> ComputeAsync(BankTransaction tx, string? evidenceSuffix, CancellationToken ct)
+    {
+        // Çekim işi giden ve sıfır tutarlı hareketi buraya vermez; yine de gelirse öneri üretilmez. Dışlanan harekette aday da yok.
+        var exclusion = ExclusionReason(tx);
+        if (exclusion is not null)
+            return new MatchComputation(null, null, PaymentMatchLayer.None, 0m, $"excluded:{exclusion}", PaymentMatchStatus.NoProposal,
+                SupportedByIbanMemory: false, Exclusion: exclusion, IbanPersonCount: 0, ProposedPersonHasBankConfirm: false, Candidates: []);
+        // Buradan sonraki her sonuç IBAN hafızasının o anki haline bağlı olabilir: yeniden değerlendirmede ek alır.
+        var suffix = evidenceSuffix ?? "";
+
+        var candidates = await CandidatesAsync(tx.LicenseId, ct);
+        var text = BankTextNormalizer.Tokenize(tx.Description);
+
+        // Katman 1 — kullanıcı adı.
+        var byUsername = UsernameHits(candidates, text.Tokens);
+
+        // Katman 2 — IBAN hafızası: özetin bütün bağlarının kişi kümesi (sınıf özeti, "IBAN kümesi").
+        var ibanPersons = await IbanPersonsAsync(tx, candidates, ct);
+
+        // Katmanlar satır değil kişi sayar (sınıf özeti, "Kişi"); kanıttaki sayı kişi sayısıdır. Adaylar aynı geçişten: kullanıcı adı
+        // birden çok kişiye düşünce yok (CandidatePersonsAsync).
+        var usernamePersons = PersonCount(byUsername);
+        IReadOnlyList<Guid> people = usernamePersons > 1 ? [] : CandidateRows(byUsername, ibanPersons);
+        MatchComputation WithoutProposal(string evidence) => new(null, null, PaymentMatchLayer.None, 0m, evidence + suffix,
+            PaymentMatchStatus.NoProposal, SupportedByIbanMemory: false, Exclusion: null, ibanPersons.Count,
+            ProposedPersonHasBankConfirm: false, people);
+        MatchComputation WithProposal(Guid rowId, string personKey, PaymentMatchLayer layer, decimal confidence, string evidence,
+            bool supportedByIban) => new(rowId, personKey, layer, confidence, evidence + suffix, PaymentMatchStatus.Proposed,
+            supportedByIban, Exclusion: null, ibanPersons.Count,
+            ibanPersons.Any(p => p.PersonKey == personKey && p.HasBankConfirm), people);
+
+        if (usernamePersons > 1) return WithoutProposal($"ambiguous:{usernamePersons}");
+        if (usernamePersons == 1)
+        {
+            var ibanInPerson = ibanPersons.Any(p => p.PersonKey == byUsername[0].PersonKey);
+            var row = UsernameRow(byUsername, ibanPersons);
+            var key = row.Key;
+            // Kanıttaki kullanıcı adı biçimleri KVKK silmesinde (ShopperPurgeService 3b) tam anahtarla aranır: anahtardan sonra
+            // son, ';' ya da ','. Biçim değişirse orası da değişir. Yeniden değerlendirme eki ';' ile başlar.
+            if (ibanPersons.Count > 0 && !ibanInPerson) return WithoutProposal($"conflict:username={key},iban-memory");
+            // Küme birden çok kişi olsa da kullanıcı adının kişisi içindeyse öneri odur; küme büyüklüğü kanıta girmez.
+            return WithProposal(row.Id, row.PersonKey, PaymentMatchLayer.UsernameInDescription,
+                ibanInPerson ? BothConfidence : UsernameConfidence, ibanInPerson ? $"username={key};iban-memory" : $"username={key}",
+                supportedByIban: ibanInPerson);
+        }
+        if (ibanPersons.Count == 1)
+            return WithProposal(ibanPersons[0].RowId, ibanPersons[0].PersonKey, PaymentMatchLayer.IbanMemory, IbanConfidence, "iban-memory",
+                supportedByIban: true);
+        // Hangi kişi olduğu tahmin edilmez (tasarım §2.4): adaylar CandidatePersonsAsync'te. Kanıt "iban-memory" alt dizesini taşır:
+        // tarama (2. aşama) bağ silinince satırı yeniden yakalar.
+        if (ibanPersons.Count > 1) return WithoutProposal($"iban-memory-shared:{ibanPersons.Count}");
+
+        // Katman 3 — ad benzerliği (yalnız öneri).
+        var nameHits = candidates
+            .Where(c => c.NameTokens.Count >= 2 && ContainsSequence(text.Tokens, c.NameTokens))
+            .ToList();
+        var namePersons = PersonCount(nameHits);
+        if (namePersons == 1)
+        {
+            // Ad kanıta yazılmaz (kişisel veri, silme yolunun dışında kalırdı): yalnız eşleşen token sayısı.
+            var row = SmallestId(nameHits);
+            return WithProposal(row.Id, row.PersonKey, PaymentMatchLayer.NameAmount, NameConfidence, $"name:{row.NameTokens.Count}",
+                supportedByIban: false);
+        }
+        return WithoutProposal(namePersons > 1 ? $"ambiguous-name:{namePersons}" : "no-signal");
+    }
+
     /// <summary>İki müşteri Id'si aynı kişi mi (sınıf özeti, "Kişi"): aynı Id, ya da ikisi de lisansın adayı ve kişi anahtarları
     /// ordinal eşit. Aday olmayan Id'de (silinmiş, kopya, başka lisansın ya da bilinmeyen Id) kişi okunmaz, karşılaştırma satır
     /// düzeyidir. Kişi düzeyi (<see cref="PersonLevelVersion"/>) önerinin dekontun müşterisiyle karşılaştırılması içindir
@@ -178,24 +276,9 @@ public sealed class PaymentMatcher
     /// <summary>Havalenin aday kişileri, her biri bir asıl kaydıyla (tasarım §2.4; sınıf özeti, "IBAN kümesi"): önce kullanıcı adının
     /// kişisinin satırı (öneri satırıyla aynı kural), sonra IBAN kümesindeki öbür kişiler kümenin sırasıyla; en çok
     /// <see cref="MaxCandidatePersons"/>. Dışlanan harekette ve kullanıcı adı birden çok kişiye düşünce boş (§3 <c>Unmatched</c>).
-    /// Saklanmaz, okunurken hesaplanır; S2b'de çağıranı yok, ucu S3a'da.</summary>
+    /// Saklanmaz, okunurken hesaplanır: <see cref="ComputeAsync"/>'in adaylarıdır (aynı geçiş, sınıf özeti "Hesap ve kayıt").</summary>
     public async Task<IReadOnlyList<Guid>> CandidatePersonsAsync(BankTransaction tx, CancellationToken ct)
-    {
-        if (IsExcluded(tx)) return [];
-        var candidates = await CandidatesAsync(tx.LicenseId, ct);
-        var byUsername = UsernameHits(candidates, BankTextNormalizer.Tokenize(tx.Description).Tokens);
-        if (PersonCount(byUsername) > 1) return [];
-        var ibanPersons = await IbanPersonsAsync(tx, candidates, ct);
-        var result = new List<Guid>();
-        string? usernamePerson = null;
-        if (byUsername.Count > 0)
-        {
-            usernamePerson = byUsername[0].PersonKey;
-            result.Add(UsernameRow(byUsername, ibanPersons).Id);
-        }
-        result.AddRange(ibanPersons.Where(p => p.PersonKey != usernamePerson).Select(p => p.RowId));
-        return result.Take(MaxCandidatePersons).ToList();
-    }
+        => (await ComputeAsync(tx, null, ct)).Candidates;
 
     /// <summary>Hareket müşteri havalesi sayılmaz mı: giden, sıfır tutarlı, işlem kodu
     /// <see cref="BankOptions.ExcludedTransactionCodes"/>'ta (POS tahsilatı vb.) ya da para birimi TL/TRY değil (sınıf özeti,
@@ -222,6 +305,7 @@ public sealed class PaymentMatcher
             || string.Equals(value, "TRY", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Gölge yolunun tek hesabı (sınıf özeti, "Hesap ve kayıt"): satır, kilit, hesap, yazım, kayıt.</summary>
     private async Task<PaymentMatch> MatchOnceAsync(BankTransaction tx, string? evidenceSuffix, CancellationToken ct)
     {
         var match = await _db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct)
@@ -230,84 +314,7 @@ public sealed class PaymentMatcher
         if (match.Status is PaymentMatchStatus.ConfirmedByHuman or PaymentMatchStatus.Contradicted or PaymentMatchStatus.ManualOnly
             || match.Decision != PaymentMatchDecision.None)
             return match;
-
-        // Çekim işi giden ve sıfır tutarlı hareketi buraya vermez; yine de gelirse öneri üretilmez.
-        var exclusion = ExclusionReason(tx);
-        if (exclusion is not null)
-        {
-            Set(match, null, PaymentMatchLayer.None, 0m, $"excluded:{exclusion}", PaymentMatchStatus.NoProposal, supportedByIban: false);
-            return await SaveAsync(match, ct);
-        }
-        // Buradan sonraki her sonuç IBAN hafızasının o anki haline bağlı olabilir: yeniden değerlendirmede ek alır.
-        var suffix = evidenceSuffix ?? "";
-
-        var candidates = await CandidatesAsync(tx.LicenseId, ct);
-        var text = BankTextNormalizer.Tokenize(tx.Description);
-
-        // Katman 1 — kullanıcı adı.
-        var byUsername = UsernameHits(candidates, text.Tokens);
-
-        // Katman 2 — IBAN hafızası: özetin bütün bağlarının kişi kümesi (sınıf özeti, "IBAN kümesi").
-        var ibanPersons = await IbanPersonsAsync(tx, candidates, ct);
-
-        // Katmanlar satır değil kişi sayar (sınıf özeti, "Kişi"); kanıttaki sayı kişi sayısıdır.
-        var usernamePersons = PersonCount(byUsername);
-        if (usernamePersons > 1)
-        {
-            Set(match, null, PaymentMatchLayer.None, 0m, $"ambiguous:{usernamePersons}{suffix}", PaymentMatchStatus.NoProposal,
-                supportedByIban: false);
-            return await SaveAsync(match, ct);
-        }
-        if (usernamePersons == 1)
-        {
-            var ibanInPerson = ibanPersons.Any(p => p.PersonKey == byUsername[0].PersonKey);
-            var row = UsernameRow(byUsername, ibanPersons);
-            var key = row.Key;
-            // Kanıttaki kullanıcı adı biçimleri KVKK silmesinde (ShopperPurgeService 3b) tam anahtarla aranır: anahtardan sonra
-            // son, ';' ya da ','. Biçim değişirse orası da değişir. Yeniden değerlendirme eki ';' ile başlar.
-            if (ibanPersons.Count > 0 && !ibanInPerson)
-            {
-                Set(match, null, PaymentMatchLayer.None, 0m, $"conflict:username={key},iban-memory{suffix}", PaymentMatchStatus.NoProposal,
-                    supportedByIban: false);
-                return await SaveAsync(match, ct);
-            }
-            // Küme birden çok kişi olsa da kullanıcı adının kişisi içindeyse öneri odur; küme büyüklüğü kanıta girmez.
-            Set(match, row.Id, PaymentMatchLayer.UsernameInDescription, ibanInPerson ? BothConfidence : UsernameConfidence,
-                (ibanInPerson ? $"username={key};iban-memory" : $"username={key}") + suffix, PaymentMatchStatus.Proposed,
-                supportedByIban: ibanInPerson);
-            return await SaveAsync(match, ct);
-        }
-        if (ibanPersons.Count == 1)
-        {
-            Set(match, ibanPersons[0].RowId, PaymentMatchLayer.IbanMemory, IbanConfidence, "iban-memory" + suffix,
-                PaymentMatchStatus.Proposed, supportedByIban: true);
-            return await SaveAsync(match, ct);
-        }
-        if (ibanPersons.Count > 1)
-        {
-            // Hangi kişi olduğu tahmin edilmez (tasarım §2.4): adaylar CandidatePersonsAsync'te. Kanıt "iban-memory" alt dizesini
-            // taşır: tarama (2. aşama) bağ silinince satırı yeniden yakalar.
-            Set(match, null, PaymentMatchLayer.None, 0m, $"iban-memory-shared:{ibanPersons.Count}{suffix}", PaymentMatchStatus.NoProposal,
-                supportedByIban: false);
-            return await SaveAsync(match, ct);
-        }
-
-        // Katman 3 — ad benzerliği (yalnız öneri).
-        var nameHits = candidates
-            .Where(c => c.NameTokens.Count >= 2 && ContainsSequence(text.Tokens, c.NameTokens))
-            .ToList();
-        var namePersons = PersonCount(nameHits);
-        if (namePersons == 1)
-        {
-            // Ad kanıta yazılmaz (kişisel veri, silme yolunun dışında kalırdı): yalnız eşleşen token sayısı.
-            var row = SmallestId(nameHits);
-            Set(match, row.Id, PaymentMatchLayer.NameAmount, NameConfidence, $"name:{row.NameTokens.Count}{suffix}",
-                PaymentMatchStatus.Proposed, supportedByIban: false);
-            return await SaveAsync(match, ct);
-        }
-        Set(match, null, PaymentMatchLayer.None, 0m,
-            (namePersons > 1 ? $"ambiguous-name:{namePersons}" : "no-signal") + suffix, PaymentMatchStatus.NoProposal,
-            supportedByIban: false);
+        Apply(match, await ComputeAsync(tx, evidenceSuffix, ct));
         return await SaveAsync(match, ct);
     }
 
@@ -338,40 +345,63 @@ public sealed class PaymentMatcher
 
     /// <summary>Kullanıcı adının (tek) kişisinin öneri satırı (sınıf özeti, "Kişi"): vurulan satırlardan kişinin IBAN kümesindeki
     /// satırı, yoksa en küçük Id.</summary>
-    private static Candidate UsernameRow(List<Candidate> byUsername,
-        IReadOnlyList<(string PersonKey, Guid RowId, DateTimeOffset LastConfirmed)> ibanPersons)
+    private static Candidate UsernameRow(List<Candidate> byUsername, IReadOnlyList<IbanPerson> ibanPersons)
     {
         var bonded = ibanPersons.Where(p => p.PersonKey == byUsername[0].PersonKey).Select(p => (Guid?)p.RowId).FirstOrDefault();
         return (bonded is { } id ? byUsername.FirstOrDefault(c => c.Id == id) : null) ?? SmallestId(byUsername);
     }
 
+    /// <summary>Aday kişilerin satırları (<see cref="CandidatePersonsAsync"/>): kullanıcı adının (tek) kişisinin öneri satırı, sonra
+    /// IBAN kümesinin öbür kişileri kümenin sırasıyla; en çok <see cref="MaxCandidatePersons"/>. Kullanıcı adı birden çok kişiye düşünce
+    /// çağıran boş verir.</summary>
+    private static List<Guid> CandidateRows(List<Candidate> byUsername, IReadOnlyList<IbanPerson> ibanPersons)
+    {
+        var result = new List<Guid>();
+        string? usernamePerson = null;
+        if (byUsername.Count > 0)
+        {
+            usernamePerson = byUsername[0].PersonKey;
+            result.Add(UsernameRow(byUsername, ibanPersons).Id);
+        }
+        result.AddRange(ibanPersons.Where(p => p.PersonKey != usernamePerson).Select(p => p.RowId));
+        return result.Take(MaxCandidatePersons).ToList();
+    }
+
+    /// <summary>IBAN kümesinin bir kişisi: kişi anahtarı, son doğrulaması en yeni bağının asıl kaydı ve o an, sayılan bağlarından en az
+    /// birinin kaynağı <see cref="IbanMemorySource.BankConfirm"/> mı (tasarım §5.1 koşul 3).</summary>
+    private sealed record IbanPerson(string PersonKey, Guid RowId, DateTimeOffset LastConfirmed, bool HasBankConfirm);
+
     /// <summary>Katman 2, IBAN kümesi (sınıf özeti, "IBAN kümesi"): özetin bütün bağları asıl kayda çözülür, geçici ya da silinmiş
     /// kopyadan geçen ve aday olmayan kayda varan bağ sayılmaz. Kişi başına son doğrulaması en yeni bağın asıl kaydı; kişiler son
-    /// doğrulaması en yeni önde, eşitlikte asıl kaydın "N"i ordinal artan. Sıralama bellekte; sorguda ORDER BY yok.</summary>
-    private async Task<IReadOnlyList<(string PersonKey, Guid RowId, DateTimeOffset LastConfirmed)>> IbanPersonsAsync(
-        BankTransaction tx, IReadOnlyList<Candidate> candidates, CancellationToken ct)
+    /// doğrulaması en yeni önde, eşitlikte asıl kaydın "N"i ordinal artan. Sıralama bellekte; sorguda ORDER BY yok. Bağın kaynağı
+    /// (<see cref="CustomerIbanMemory.LearnedFrom"/>) da okunur: kişinin sayılan bağlarından biri <c>BankConfirm</c> mı (sayılmayan
+    /// bağın kaynağı sayılmaz).</summary>
+    private async Task<IReadOnlyList<IbanPerson>> IbanPersonsAsync(BankTransaction tx, IReadOnlyList<Candidate> candidates,
+        CancellationToken ct)
     {
         if (tx.CounterpartyIbanHash is null) return [];
         var bonds = await _db.CustomerIbanMemories.AsNoTracking()
             .Where(m => m.LicenseId == tx.LicenseId && m.IbanHash == tx.CounterpartyIbanHash)
-            .Select(m => new { m.WpfCustomerId, Confirmed = m.LastConfirmedAt ?? m.CreatedAt })
+            .Select(m => new { m.WpfCustomerId, Confirmed = m.LastConfirmedAt ?? m.CreatedAt, m.LearnedFrom })
             .ToListAsync(ct);
         if (bonds.Count == 0) return [];
         // Zincir kuralı tek yerde (CustomerIdResolver); eşleştiricinin kurucusu ve DI kaydı bu yüzden değişmez.
         var chains = await new CustomerIdResolver(_db).ChainOfAsync(tx.LicenseId, bonds.Select(b => b.WpfCustomerId), ct);
-        var counted = new List<(Candidate Row, DateTimeOffset Confirmed)>();
+        var counted = new List<(Candidate Row, DateTimeOffset Confirmed, bool BankConfirm)>();
         foreach (var bond in bonds)
         {
             var chain = chains[bond.WpfCustomerId];
             if (chain.ViaProvisionalCopy || chain.ViaPurgedCopy) continue;
             var row = candidates.FirstOrDefault(c => c.Id == chain.Canonical);
-            if (row is not null) counted.Add((row, bond.Confirmed));
+            if (row is not null) counted.Add((row, bond.Confirmed, bond.LearnedFrom == IbanMemorySource.BankConfirm));
         }
-        static IOrderedEnumerable<(Candidate Row, DateTimeOffset Confirmed)> NewestFirst(
-            IEnumerable<(Candidate Row, DateTimeOffset Confirmed)> rows)
-            => rows.OrderByDescending(r => r.Confirmed).ThenBy(r => r.Row.Id.ToString("N"), StringComparer.Ordinal);
-        return NewestFirst(counted.GroupBy(r => r.Row.PersonKey, StringComparer.Ordinal).Select(person => NewestFirst(person).First()))
-            .Select(r => (r.Row.PersonKey, r.Row.Id, r.Confirmed))
+        return counted.GroupBy(r => r.Row.PersonKey, StringComparer.Ordinal)
+            .Select(person =>
+            {
+                var newest = person.OrderByDescending(r => r.Confirmed).ThenBy(r => r.Row.Id.ToString("N"), StringComparer.Ordinal).First();
+                return new IbanPerson(person.Key, newest.Row.Id, newest.Confirmed, person.Any(r => r.BankConfirm));
+            })
+            .OrderByDescending(p => p.LastConfirmed).ThenBy(p => p.RowId.ToString("N"), StringComparer.Ordinal)
             .ToList();
     }
 
@@ -472,14 +502,15 @@ public sealed class PaymentMatcher
         return false;
     }
 
-    /// <summary>Hesabı satıra yazar; her yazım sürümü de yazar (sınıf özeti, "Kişi"). <paramref name="supportedByIban"/>: öneri
-    /// kişisi IBAN hafızasında (<see cref="PaymentMatch.SupportedByIbanMemory"/>).</summary>
-    private static void Set(PaymentMatch m, Guid? customer, PaymentMatchLayer layer, decimal confidence, string evidence, PaymentMatchStatus status,
-        bool supportedByIban)
+    /// <summary>Hesabı (<see cref="ComputeAsync"/>) satıra yazar: öneri, katman, güven, kanıt (500 karaktere kesilir), durum, IBAN
+    /// desteği (<see cref="PaymentMatch.SupportedByIbanMemory"/>: öneri kişisi IBAN hafızasında) ve jetonun anı; her yazım sürümü de
+    /// yazar (sınıf özeti, "Kişi"). Karar alanlarına, dekonta ve insan kararına dokunmaz, kaydetmez (sınıf özeti, "Hesap ve
+    /// kayıt").</summary>
+    public static void Apply(PaymentMatch m, MatchComputation c)
     {
-        m.ProposedWpfCustomerId = customer; m.Layer = layer; m.Confidence = confidence;
-        m.Evidence = evidence.Length > 500 ? evidence[..500] : evidence; m.Status = status;
-        m.SupportedByIbanMemory = supportedByIban; m.MatcherVersion = PersonLevelVersion; m.UpdatedAt = DateTimeOffset.UtcNow;
+        m.ProposedWpfCustomerId = c.ProposedWpfCustomerId; m.Layer = c.Layer; m.Confidence = c.Confidence;
+        m.Evidence = c.Evidence.Length > 500 ? c.Evidence[..500] : c.Evidence; m.Status = c.Status;
+        m.SupportedByIbanMemory = c.SupportedByIbanMemory; m.MatcherVersion = PersonLevelVersion; m.UpdatedAt = DateTimeOffset.UtcNow;
     }
 
     /// <summary>Kaydeder; başarısız kayıt izlemede iz bırakmaz. Eşleştiricinin kapsamı paylaşılabilir: öneri

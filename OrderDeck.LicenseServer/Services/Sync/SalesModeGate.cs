@@ -35,6 +35,8 @@ namespace OrderDeck.LicenseServer.Services.Sync;
 ///
 /// <para><b>Kişisel veri yok.</b> Sonuç yalnız Id, sayı, tutar, sürüm ve zaman taşır; makine adı, müşteri, ad ve metin
 /// okunmaz.</para>
+///
+/// <para>1. ve 2. madde havale sorularının otomatik onay hazırlığında da kullanılır (<see cref="AutoApproveReadyAsync"/>).</para>
 /// </summary>
 public static class SalesModeGate
 {
@@ -304,6 +306,27 @@ public static class SalesModeGate
                     accepted.Contains(s.Id));
             })
             .ToList();
+    }
+
+    /// <summary>
+    /// Havalenin otomatik onayı için satış senkronu hazırlığı (spec 2026-10-10 §5.1 koşul 5'in son maddesi; S3a planı Görev 5):
+    /// lisansın modu On ve 1. (istemci sürümü) ile 2. (kopyalar) madde tutuyor, <see cref="EvaluateAsync"/>'in aynı iki
+    /// denetimiyle. Ayrı bir "W2+" kapısı yoktur: ikinci bir denetim bununla ayrışırdı. 3-6. maddeler girmez,
+    /// <see cref="SalesAuditReport"/> koşmaz: değerlendirme her havalede çağırır. Lisans yoksa false. Tutmazsa havale
+    /// <c>SalesSyncNotReady</c> ile sorulur; mod kapanınca otomatik onay da durur.
+    /// </summary>
+    public static async Task<bool> AutoApproveReadyAsync(
+        LicenseDbContext db, Guid licenseId, SalesSyncOptions options, DateTimeOffset now, CancellationToken ct)
+    {
+        var license = await db.Licenses.AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => new { l.SalesSyncMode })
+            .SingleOrDefaultAsync(ct);
+        if (license?.SalesSyncMode != SalesSyncMode.On) return false;
+
+        var since = now - RecentWindow;
+        return (await ClientVersionsAsync(db, licenseId, options, since, ct)).Passes
+            && (await ReplicasAsync(db, licenseId, since, ct)).Passes;
     }
 
     private static async Task<ClientVersionCheck> ClientVersionsAsync(

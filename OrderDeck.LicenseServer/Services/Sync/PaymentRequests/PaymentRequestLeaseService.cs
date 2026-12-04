@@ -332,13 +332,28 @@ public sealed class PaymentRequestLeaseService
         // (f) Sunucu toplamı: istemcinin sipariş kümesi ve ürün toplamı sunucununkiyle aynı olmalı (M11). Üyeler istemcinin
         // üyeleri: (b)'den sonra sunucunun canlı üyeleri zaten onlarda. İstemcide olmayan silinmiş üyenin (§15-7)
         // siparişi sayılsaydı istemci onu hiç saymadığı için stale-total kalıcı olurdu.
-        if (await CheckServerTotalAsync(licenseId, begin, person.Members, expired, ct) is { } staleTotal)
-            return staleTotal;
+        var (staleTotal, counted) = await CheckServerTotalAsync(licenseId, begin, person.Members, expired, ct);
+        if (staleTotal is not null) return staleTotal;
 
         // (g) Kargo ayarı: tutar lisansın güncel ayarıyla hesaplanmış olmalı (§6.2).
-        if (await CheckShippingAsync(licenseId, begin, expired, ct) is { } settingsStale) return settingsStale;
+        var (settingsStale, current) = await CheckShippingAsync(licenseId, begin, expired, ct);
+        if (settingsStale is not null) return settingsStale;
 
         // (h) Kira: kayıt, üyeleri ve kapsadığı siparişler tek SaveChanges'te.
+        //
+        // İstekteki fiyat ve kargo değerleri (banka havalesi spec'i 2026-10-10 §4.6.1-2, S3a): kaydın borcu (etkin
+        // tutar, H1/H2) istekteki siparişlerden her okumada hesaplanır ve sipariş başına istek anındaki fiyatı ister.
+        // PriceSetAt yetmez: canlı yayının ve mod On'da kendi yayınının fiyat düzeltmesi push'la damgasız gider. Ücret
+        // de istekteki ayardan doğar: bugünkü ayar okunsaydı sonraki bir ayar kaydı doğmuş ve ödenmiş ücreti siler ya
+        // da hiç istenmemiş ücret yazardı. Eşik ve ücret (g)'nin okuduğu ayarın değerleridir (satır yoksa ikisi de
+        // boş), alıcı-öder isteğin değeri.
+        //
+        // Fiyat (f)'nin AYNI okumasından gelir, siparişler yeniden okunmaz. Değişmez: Σ PriceAtRequest = ProductTotal.
+        // (f) sunucunun kümesini istemcinin kümesine, fiyat toplamını ProductTotal'a kuruşu kuruşuna eşitledi; her
+        // istek siparişi o okumada sayıldı. Siparişler payreq kilidinin altında değildir (kilit kişi×kapsamı sıraya
+        // sokar, siparişleri değil): yeniden okumak (f)'den sonra commit edilen bir fiyat düzeltmesini kayda alır,
+        // istekteki fiyatlar istemcinin istediği toplamdan ayrışırdı.
+        var byId = counted.ToDictionary(c => c.Id);
         var stored = PaymentPersonResolver.StorableMembers(members);
         var machine = await _db.WpfReplicas.AsNoTracking()
             .Where(r => r.LicenseId == licenseId && r.ReplicaId == begin.ReplicaId)
@@ -359,6 +374,9 @@ public sealed class PaymentRequestLeaseService
             ProductTotal = begin.ProductTotal,
             TotalBeforeBalance = begin.TotalBeforeBalance,
             ShippingSettingsVersion = begin.ShippingSettingsVersion,
+            ShippingThresholdAtRequest = current.FreeShippingThreshold,
+            ShippingFeeAtRequest = current.Fee,
+            RecipientPaysAtRequest = begin.RecipientPays,
             RequestHash = begin.RequestHash,
             StartedAt = now,
             LeaseUntil = now + LeaseDuration,
@@ -366,7 +384,12 @@ public sealed class PaymentRequestLeaseService
                 .Select(m => new PaymentRequestMember { LicenseId = licenseId, WpfCustomerId = m, ScopeKey = begin.ScopeKey })
                 .ToList(),
             RecordOrders = begin.OrderIds
-                .Select(o => new PaymentRequestRecordOrder { LicenseId = licenseId, OrderId = o })
+                .Select(o => new PaymentRequestRecordOrder
+                {
+                    LicenseId = licenseId,
+                    OrderId = o,
+                    PriceAtRequest = byId[o].Price,
+                })
                 .ToList(),
         };
         _db.PaymentRequestRecords.Add(record);
@@ -551,14 +574,14 @@ public sealed class PaymentRequestLeaseService
     /// kuruşuna eşit olmalı; aksi hâlde 409 <c>stale-total {serverTotal, liveElsewhere}</c>. Küme karşılaştırması toplamı
     /// eşit iki farklı kümeyi de (biri iptal, biri yeni etiket) yakalar. Hiçbir şey yazmaz.
     /// </summary>
-    /// <returns>Ret; tutuyorsa null.</returns>
-    private async Task<PaymentRequestFailed?> CheckServerTotalAsync(
+    /// <returns>Ret (tutuyorsa null) ve sayılan siparişler: tutuyorsa (h) istekteki fiyatı bu okumadan yazar.</returns>
+    private async Task<(PaymentRequestFailed? Failure, IReadOnlyList<CountedOrder> Counted)> CheckServerTotalAsync(
         Guid licenseId, BeginInput begin, IReadOnlyList<string> members, int expired, CancellationToken ct)
     {
         var counted = await ServerOrdersAsync(licenseId, begin.ScopeKey, members, ct);
         var serverTotal = counted.Sum(o => o.Price);
         var serverIds = counted.Select(o => o.Id).ToHashSet();
-        if (serverTotal == begin.ProductTotal && serverIds.SetEquals(begin.OrderIds)) return null;
+        if (serverTotal == begin.ProductTotal && serverIds.SetEquals(begin.OrderIds)) return (null, counted);
 
         var clientIds = begin.OrderIds.ToHashSet();
         var serverOnly = counted.Where(o => !clientIds.Contains(o.Id)).ToList();
@@ -571,9 +594,10 @@ public sealed class PaymentRequestLeaseService
             + "replica={ReplicaId}, record={RecordId})",
             counted.Count, clientIds.Count, serverOnly.Count, clientOnly, liveElsewhere?.Count ?? 0, expired, licenseId,
             begin.ReplicaId, begin.RecordId);
-        return Fail(StatusCodes.Status409Conflict, CodeStaleTotal,
+        return (Fail(StatusCodes.Status409Conflict, CodeStaleTotal,
             "Bu bilgisayardaki toplam sunucununkiyle tutmuyor; satışlar eşitlenip yeniden denenmeli.",
-            new Dictionary<string, object?> { ["serverTotal"] = serverTotal, ["liveElsewhere"] = liveElsewhere });
+            new Dictionary<string, object?> { ["serverTotal"] = serverTotal, ["liveElsewhere"] = liveElsewhere }),
+            counted);
     }
 
     /// <summary>
@@ -590,6 +614,8 @@ public sealed class PaymentRequestLeaseService
     ///   <item>Toplama katkısı var (<see cref="LabelRules.Contribution"/>): basılmış, iptal edilmemiş, geçici yedek
     ///   değil.</item>
     /// </list>
+    /// Üyelik ve katkı süzgeci ortaktır (<see cref="PaymentRequestRules.IsPersonOrder"/>): banka havalesinin beklenti
+    /// okuyucusu ve kargo adımı aynı kuralı çağırır.
     /// </summary>
     private async Task<IReadOnlyList<CountedOrder>> ServerOrdersAsync(
         Guid licenseId, string scopeKey, IReadOnlyList<string> members, CancellationToken ct)
@@ -614,14 +640,9 @@ public sealed class PaymentRequestLeaseService
 
         var canonical = await _customerIds.CanonicalHexOfAsync(licenseId, orders.Select(o => o.CustomerId), ct);
         return orders
-            .Where(o => IsMember(canonical[o.CustomerId]) && LabelRules.Contribution(o.ToLabelFacts()).Count == 1)
+            .Where(o => IsPersonOrder(canonical[o.CustomerId], guidMembers, rawMembers, o))
             .Select(o => new CountedOrder(o.Id, o.Price, o.SessionId!.Value))
             .ToList();
-
-        bool IsMember(string customerId) =>
-            PaymentPersonKey.TryParseGuid(customerId, out var id)
-                ? guidMembers.Contains(id)
-                : rawMembers.Contains(customerId);
     }
 
     /// <summary>
@@ -657,15 +678,16 @@ public sealed class PaymentRequestLeaseService
     /// 409 <c>settings-stale {current}</c>. Yerel ayarla hesaplanmış tutar doğru sürüm numarasıyla da geçemez: aynı kişiye
     /// iki bilgisayarın farklı kargo istemesi böyle kapanır. Hiçbir şey yazmaz.
     /// </summary>
-    /// <returns>Ret; tutuyorsa null.</returns>
-    private async Task<PaymentRequestFailed?> CheckShippingAsync(
+    /// <returns>Ret (tutuyorsa null) ve okunan güncel ayar: tutuyorsa (h) istekteki eşiği ve ücreti ondan
+    /// yazar.</returns>
+    private async Task<(PaymentRequestFailed? Failure, LicenseShippingSettingsStore.Snapshot Current)> CheckShippingAsync(
         Guid licenseId, BeginInput begin, int expired, CancellationToken ct)
     {
         var current = await LicenseShippingSettingsStore.ReadAsync(_db, licenseId, ct);
         var versionMatches = begin.ShippingSettingsVersion == current.Version;
         if (versionMatches
             && begin.TotalBeforeBalance == begin.ProductTotal + ShippingFee(current, begin.ProductTotal, begin.RecipientPays))
-            return null;
+            return (null, current);
 
         _log.LogInformation(
             "payment-requests/begin: kargo ayarı tutmuyor, 409 settings-stale — istemcinin sürümü {ClientVersion}, güncel "
@@ -673,9 +695,10 @@ public sealed class PaymentRequestLeaseService
             + "replica={ReplicaId}, record={RecordId})",
             begin.ShippingSettingsVersion, current.Version, versionMatches, expired, licenseId, begin.ReplicaId,
             begin.RecordId);
-        return Fail(StatusCodes.Status409Conflict, CodeSettingsStale,
+        return (Fail(StatusCodes.Status409Conflict, CodeSettingsStale,
             "Kargo ayarı değişti; tutar güncel ayarla yeniden hesaplanmalı.",
-            new Dictionary<string, object?> { ["current"] = current });
+            new Dictionary<string, object?> { ["current"] = current }),
+            current);
     }
 
     /// <summary>

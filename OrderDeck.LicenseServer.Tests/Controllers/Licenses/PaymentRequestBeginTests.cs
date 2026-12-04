@@ -307,6 +307,68 @@ public sealed class PaymentRequestBeginTests : IClassFixture<SalesSyncConfigured
         rawSaved.OwnerWpfCustomerId.Should().Be(raw);
     }
 
+    /// <summary>
+    /// Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): kira, (f)'nin saydığı fiyatları sipariş başına
+    /// (<c>PriceAtRequest</c>), (g)'nin okuduğu kargo ayarını (eşik, ücret) ve isteğin alıcı-öder değerini yazar;
+    /// Σ <c>PriceAtRequest</c> = <c>ProductTotal</c>. Değerler istek anınındır: sonra ayar 1000/60'a, bir siparişin
+    /// fiyatı 150'ye değişse de kayıt aynı kalır (etkin tutar istekteki değerlerden hesaplanır; sonraki ayar kaydı
+    /// doğmuş ücreti silmez, fiyat düzeltmesi istenen fiyatı değiştirmez).
+    /// </summary>
+    [Fact]
+    public async Task Kira_istekteki_fiyatlari_ve_kargo_ayarini_yazar()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        await kit.SeedShippingAsync(2, threshold: 500m, fee: 40m);
+        var owner = Kit.NewId();
+        var first = await kit.SeedOrderAsync(owner, 120m);
+        var second = await kit.SeedOrderAsync(owner, 80m);
+
+        var lease = await BeginOkAsync(kit, Kit.Body(Guid.NewGuid(), Guid.NewGuid(), owner, [owner],
+            orderIds: [first.Id, second.Id], productTotal: 200m, totalBeforeBalance: 240m, recipientPays: false,
+            shippingSettingsVersion: 2));
+
+        ShouldCarryRequestValues((await kit.RecordAsync(lease.RecordId))!);
+        await kit.Sales.WithDbAsync(async db =>
+        {
+            var settings = (await db.LicenseShippingSettings.FindAsync(kit.LicenseId))!;
+            settings.FreeShippingThreshold = 1000m;
+            settings.ShippingFee = 60m;
+            settings.Version = 3;
+            (await db.Orders.FindAsync(first.Id))!.Price = 150m;
+        });
+        ShouldCarryRequestValues((await kit.RecordAsync(lease.RecordId))!);
+
+        void ShouldCarryRequestValues(PaymentRequestRecord record)
+        {
+            record.RecordOrders.ToDictionary(o => o.OrderId, o => o.PriceAtRequest).Should().BeEquivalentTo(
+                new Dictionary<Guid, decimal?> { [first.Id] = 120m, [second.Id] = 80m });
+            record.RecordOrders.Sum(o => o.PriceAtRequest).Should().Be(record.ProductTotal);
+            record.ShippingThresholdAtRequest.Should().Be(500m);
+            record.ShippingFeeAtRequest.Should().Be(40m);
+            record.RecipientPaysAtRequest.Should().BeFalse();
+        }
+    }
+
+    /// <summary>
+    /// Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): kargo ayarı satırı yokken (sürüm 0, kargo kapalı) eşik ve ücret
+    /// boş yazılır; alıcı-öder isteğin değeridir (<c>begin</c>'de zorunlu, kargo kapalıyken de dolu). Boş eşik bu
+    /// yüzden S3a öncesi kaydın işareti değildir.
+    /// </summary>
+    [Fact]
+    public async Task Ayar_satiri_yokken_esik_ve_ucret_bos_alici_oder_istegin_degeri()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var owner = Kit.NewId();
+        var order = await kit.SeedOrderAsync(owner, 90m);
+
+        var lease = await BeginOkAsync(kit, Kit.Body(Guid.NewGuid(), Guid.NewGuid(), owner, [owner],
+            orderIds: [order.Id], productTotal: 90m, recipientPays: true));
+
+        var record = await kit.RecordAsync(lease.RecordId);
+        (record!.ShippingThresholdAtRequest, record.ShippingFeeAtRequest, record.RecipientPaysAtRequest)
+            .Should().Be(((decimal?)null, (decimal?)null, (bool?)true));
+    }
+
     // ── (a) yeniden oynatma ──────────────────────────────────────────────────
 
     /// <summary>§6.4-a, §15-21: yanıtı kaybolan <c>begin</c> aynı gövdeyle yinelenir — kayıtlı sonuç, ikinci satır yok.

@@ -689,6 +689,42 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >   aynıdır, tekil indekslere takılmaz. `RederivePaymentCustomers` elle
 >   koşulmaz: kanıtlı geçici kopyanın değerini de NULL'a çeker.
 
+> **UYARI — Banka Faz 2 S3a tabanı (değerlendirme, beklenti ve havale
+> soruları, spec 2026-10-10 §4.6.1-2, §14, §15).** S3a göçü
+> (`BankExpectationsS3a`) yalnız genişletir: dört NULL sütun
+> (`PaymentRequestRecordOrders.PriceAtRequest`; `PaymentRequestRecords`'ta
+> `ShippingThresholdAtRequest`, `ShippingFeeAtRequest`,
+> `RecipientPaysAtRequest`) ve `PaymentShipmentStepOrders.RecordId` NULL'a
+> izin verir. Otomatik geri alma (yukarıdaki workflow) güvenli: S2b imajı yeni
+> sütunları vermez (NULL kalır) ve adım siparişini okumaz
+> (`BankExpectationsS3aMigrationTests`). Göçün `Down`'u kullanılmaz.
+>
+> Geri alma penceresinde açılan kiraların (`Kind = 0`) `PriceAtRequest`'i ve
+> kargo değerleri boş kalır: S2b imajının `begin`'i yazmaz, geri doldurma yok.
+> S3a geri gelince bu kiralarda H1/H2 tutmaz, ücret doğmaz, etkin tutar
+> istenen tutardır ve kira güvenilmez sayılır (kümesi değişmiş; temkinli yön,
+> fazladan soru). Kalıntı beklentinin süresiyle (`ExpectationTtlDays`,
+> varsayılan 14 gün) biter. Sayım (salt okunur, S3a yeniden yayınlanmadan
+> önce koşulur):
+> `SELECT COUNT(*) FROM PaymentRequestRecords WHERE Kind = 0 AND StartedAt >= '<geri alma anı>'`
+>
+> Prod'da karar satırı, karar olayı ve `BankIbanStates` satırı yoktur: karar
+> katmanı bu sürümde kapalı (`DecisionLayerReady`), hiçbir lisans havale
+> sorularına açılamaz; okuma denetimi yalnız satır dönen listede yazılır ve
+> listeler boştur. Geri alınacak karar verisi yok.
+>
+> S2b imajının gölge sıfırlaması (Obifin kimlik değişimi) karar kilidini
+> almaz: pencerede kimlik değişimi yapılmaz. Karar satırları doğduktan sonra
+> (S4) S3a öncesi imaja (S2b imajı dahil) dönülmez. Karar satırını
+> eşleştirici, bağdaştırıcı, iki yeniden değerlendirme ve tarama yeniden
+> yazmaz (beş kilit); bu kilitler S2b'yle geldi. Satırın iki koruması ise
+> S3a'yla geldi: Banka Eşleştirme sayfası karar satırında elle eşlemeyi ve
+> kaldırmayı reddeder (S3a planı Karar 12); KVKK silmesi ve IBAN talebi
+> karar satırındaki IBAN'dan türeyen öneriyi de boşaltır (Karar 11, spec §16
+> madde 11). S2b imajında sayfa satırı `Decision`'a dokunmadan elle eşler ya
+> da kaldırır (kaldırma dekontu gap'e döndürür, `ClosedByReceipt` satır
+> dekontsuz kalır); silme ve talep o öneriyi bırakır.
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık

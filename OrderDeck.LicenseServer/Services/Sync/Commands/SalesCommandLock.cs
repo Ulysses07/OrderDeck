@@ -28,6 +28,16 @@ public static class SalesCommandLock
     /// <summary><c>sp_getapplock</c>'un <c>@Resource</c> sınırı (nvarchar(255)).</summary>
     public const int MaxResourceLength = 255;
 
+    /// <summary>Özel kip (varsayılan): aynı kaynağı başka hiçbir işlem tutamaz.</summary>
+    public const string ExclusiveMode = "Exclusive";
+
+    /// <summary>Paylaşımlı kip: paylaşımlı tutanlar birbirini beklemez, özel kip hepsini bekler (banka karar kilidi,
+    /// <c>BankDecisionAppLock</c>).</summary>
+    public const string SharedMode = "Shared";
+
+    /// <summary>Kilit komutunun süresinde kilit bekleme süresinin üstüne bırakılan pay, saniye.</summary>
+    private const int CommandTimeoutMarginSeconds = 5;
+
     /// <summary>
     /// Bir yayının kilit adı: o yayında bir kodun planını kurup ona göre fiyat yazan komutlar (<c>set-code-price</c>)
     /// bunu alır. Anahtar koda değil yayına bağlıdır: kod harf duyarsız eşleşir (<c>LabelRules.SameCode</c>) ve kod
@@ -50,13 +60,16 @@ public static class SalesCommandLock
     /// <summary>
     /// Kilidi açık işlemde alır. İşlem yoksa (ilişkisel sağlayıcıda) programlama hatasıdır: kilit bir şeyi korumazdı.
     /// </summary>
+    /// <param name="lockMode">Yalnız <see cref="ExclusiveMode"/> (varsayılan) ya da <see cref="SharedMode"/>.</param>
     /// <exception cref="SalesCommandRejection">Zaman aşımı, iptal ya da kilitlenme: 409 <c>stale</c>.</exception>
     public static async Task AcquireAsync(
-        LicenseDbContext db, string resource, TimeSpan timeout, CancellationToken ct)
+        LicenseDbContext db, string resource, TimeSpan timeout, CancellationToken ct, string lockMode = ExclusiveMode)
     {
         ArgumentException.ThrowIfNullOrEmpty(resource);
         if (resource.Length > MaxResourceLength)
             throw new ArgumentException($"Kilit adı en çok {MaxResourceLength} karakter.", nameof(resource));
+        if (lockMode is not (ExclusiveMode or SharedMode))
+            throw new ArgumentException($"Kilit kipi yalnız {ExclusiveMode} ya da {SharedMode}.", nameof(lockMode));
         if (!db.Database.IsRelational()) return;
 
         var transaction = db.Database.CurrentTransaction
@@ -68,7 +81,7 @@ public static class SalesCommandLock
             DECLARE @result int;
             EXEC @result = sys.sp_getapplock
                 @Resource = @resource,
-                @LockMode = 'Exclusive',
+                @LockMode = @mode,
                 @LockOwner = 'Transaction',
                 @LockTimeout = @timeout;
             SELECT @result;
@@ -79,11 +92,25 @@ public static class SalesCommandLock
         resourceParameter.Size = MaxResourceLength;
         resourceParameter.Value = resource;
         command.Parameters.Add(resourceParameter);
+        // sp_getapplock'un @LockMode'u varchar(32), @Resource gibi nvarchar değil.
+        var modeParameter = command.CreateParameter();
+        modeParameter.ParameterName = "@mode";
+        modeParameter.DbType = DbType.AnsiString;
+        modeParameter.Size = 32;
+        modeParameter.Value = lockMode;
+        command.Parameters.Add(modeParameter);
+        var timeoutMs = (int)Math.Clamp(timeout.TotalMilliseconds, 0, int.MaxValue);
         var timeoutParameter = command.CreateParameter();
         timeoutParameter.ParameterName = "@timeout";
         timeoutParameter.DbType = DbType.Int32;
-        timeoutParameter.Value = (int)Math.Clamp(timeout.TotalMilliseconds, 0, int.MaxValue);
+        timeoutParameter.Value = timeoutMs;
         command.Parameters.Add(timeoutParameter);
+        // ADO.NET'in komut süresi (varsayılan 30 sn ya da bağlantı dizesinin "Command Timeout"u) kilit beklemesinden kısaysa
+        // beklemeyi SqlException'la keserdi: çağıranın tanıdığı ret (409 stale) yerine işlenmemiş bir hata. Süre kilit süresi
+        // artı paya uzatılır, hiç kısaltılmaz (bugünkü 5 sn'lik çağıranlar 30 sn'de kalır); 0 (sınırsız) sınırlı olur, bekleme
+        // zaten kilit süresiyle sınırlıdır.
+        command.CommandTimeout = Math.Max(
+            command.CommandTimeout, (int)Math.Ceiling(timeoutMs / 1000d) + CommandTimeoutMarginSeconds);
 
         var raw = await command.ExecuteScalarAsync(ct);
         if (raw is not int code)

@@ -16,9 +16,9 @@ namespace OrderDeck.LicenseServer.Pages.Admin.BankaEslestirme;
 /// yok; bu sayfa Payment'a dokunmaz. [Authorize] yok — Program.cs `AuthorizeFolder("/Admin")`.
 /// <para>Karar yalnız <see cref="PaymentMatchReconciler"/>'dan yazılır: hareketin formdaki lisansa ait olduğunu, verilmiş bir
 /// kararın ezilmediğini ve eşzamanlılığı o denetler. Admin'e yalnız onun doğrulama mesajları
-/// (<see cref="ObifinValidationException"/>: hareket/müşteri yok, zaten karara bağlı, çakışma) gösterilir; başka her istisna
-/// programlama hatasıdır, yukarı gider (Obifin sayfasıyla aynı kural). Bildirime çevrilen hata günlüğe yalnız işleyici adı
-/// ve istisna türüyle düşer (<see cref="LogHandled"/>).</para>
+/// (<see cref="ObifinValidationException"/>: hareket/müşteri yok, zaten karara bağlı, karar katmanında, çakışma) gösterilir;
+/// başka her istisna programlama hatasıdır, yukarı gider (Obifin sayfasıyla aynı kural). Bildirime çevrilen hata günlüğe yalnız
+/// işleyici adı ve istisna türüyle düşer (<see cref="LogHandled"/>).</para>
 /// <para>Görünüme ham JSON ve IBAN/VKN hash'i çıkmaz (satır modeli onları taşımaz, sorgu okumaz); karşı IBAN yalnız
 /// maskeli. Açıklama ve kanıt admin'e gösterilir. KVKK'yla silinmiş müşterinin kullanıcı adı gösterilmez. Audit ayrıntısı
 /// yalnız müşteri kayıt numarasıdır (KVKK Ö-14; kullanıcı adı, açıklama, tutar, IBAN girmez); lisans seçili sayfanın her
@@ -52,9 +52,7 @@ public class IndexModel : PageModel
     /// <summary>Sayfa numarasının üst sınırı: (PageNo - 1) * PageSize int'te taşıp negatif Skip üretmesin.</summary>
     public const int MaxPageNo = 100_000;
 
-    /// <summary>Müşteri aramasının en kısa sorgusu, normalleştirilmiş harf/rakam sayısıyla (<see cref="BankTextNormalizer"/>):
-    /// "@a" ya da "z." tek harftir, lisansın yarısını getirirdi.</summary>
-    public const int CustomerSearchMinLength = 2;
+    /// <summary>Elle eşle kutusunun müşteri aramasında en çok sonuç (<see cref="BankCustomerSearch"/>; panelin seçicisi 20).</summary>
     public const int CustomerSearchMaxResults = 10;
 
     // Elle eşlemenin bildirimi (ManualMatchedMessage): karar her durumda yazılır; bildirim IBAN'ın öğrenilip öğrenilmediğini ve
@@ -138,10 +136,6 @@ public class IndexModel : PageModel
         public bool IsLinked => PaymentId is not null
             || Status is PaymentMatchStatus.ConfirmedByHuman or PaymentMatchStatus.Contradicted or PaymentMatchStatus.ManualOnly;
     }
-
-    /// <summary>Müşteri aramasının bir sonucu; yanıtta yalnız bunlar ("kullanıcı adı · ad · platform" ve seçim için kimlik).
-    /// <paramref name="Name"/> ad soyad, yoksa görünen ad.</summary>
-    public sealed record CustomerHit(Guid Id, string Username, string? Name, string Platform);
 
     [BindProperty(SupportsGet = true)] public Guid LicenseId { get; set; }
     [BindProperty(SupportsGet = true)] public int PageNo { get; set; } = 1;
@@ -271,48 +265,17 @@ public class IndexModel : PageModel
     }
 
     /// <summary>Elle eşle kutusunun müşteri araması (JSON). Lisans HAREKETTEN türetilir, formdaki lisans okunmaz: yalnız o
-    /// lisansın silinmemiş asıl kayıtları (kopyalar sorgu filtresiyle dışarıda) aranır; bilinmeyen hareket boş döner.
-    /// <para>Eşleme <see cref="BankTextNormalizer"/>'la (eşleştiricinin normalleştirmesi: Türkçe karakter, büyük/küçük harf,
-    /// ayraç farkı yok): sorgunun her parçası kullanıcı adında, ad soyadda ya da görünen adda geçmeli. Kural Türkçe
-    /// katlama istediği için SQL'de değil bellekte koşar — <see cref="PaymentMatcher"/> da lisansın müşterilerini böyle
-    /// okur. Sıra: kullanıcı adı sorguyla başlayanlar, sonra kullanıcı adında geçenler, sonra adda geçenler; her grupta
-    /// kullanıcı adına göre. Normalleşmiş sorgu <see cref="CustomerSearchMinLength"/> karakterden kısaysa boş.</para>
+    /// lisansın silinmemiş asıl kayıtları aranır; bilinmeyen hareket boş döner. Arama gövdesi (eşleme, sıra, en kısa sorgu)
+    /// panelin "Başka müşteri" seçicisiyle ortaktır (<see cref="BankCustomerSearch"/>); burada en çok
+    /// <see cref="CustomerSearchMaxResults"/> sonuç, yanıtın biçimi <see cref="BankCustomerHit"/> (Id tireli).
     /// <para>Sorgu da sonuç da günlüğe yazılmaz; POST olduğu için URL'de de taşınmaz (sınıf özeti).</para></summary>
     public async Task<IActionResult> OnPostCustomerSearchAsync(string? q, CancellationToken ct)
     {
-        var query = BankTextNormalizer.Tokenize(q);
-        if (query.Joined.Length < CustomerSearchMinLength) return new JsonResult(Array.Empty<CustomerHit>());
         var licenseId = await _db.BankTransactions.AsNoTracking()
             .Where(t => t.Id == TransactionId && t.Direction == BankTransactionDirection.Incoming)
             .Select(t => (Guid?)t.LicenseId).FirstOrDefaultAsync(ct);
-        if (licenseId is null) return new JsonResult(Array.Empty<CustomerHit>());
-
-        var rows = await _db.WpfCustomerProjections.AsNoTracking()
-            .Where(c => c.LicenseId == licenseId && c.PurgedAt == null)
-            .Select(c => new { c.Id, c.Username, c.FullName, c.DisplayName, c.Platform }).ToListAsync(ct);
-        var hits = new List<(int Rank, CustomerHit Hit)>();
-        foreach (var r in rows)
-        {
-            var username = BankTextNormalizer.Tokenize(r.Username).Joined;
-            int rank;
-            if (username.StartsWith(query.Joined, StringComparison.Ordinal)) rank = 0;
-            else if (query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal))) rank = 1;
-            else
-            {
-                var fullName = BankTextNormalizer.Tokenize(r.FullName).Joined;
-                var displayName = BankTextNormalizer.Tokenize(r.DisplayName).Joined;
-                if (!query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal)
-                        || fullName.Contains(t, StringComparison.Ordinal) || displayName.Contains(t, StringComparison.Ordinal)))
-                    continue;
-                rank = 2;
-            }
-            hits.Add((rank, new CustomerHit(r.Id, r.Username,
-                string.IsNullOrWhiteSpace(r.FullName) ? r.DisplayName : r.FullName, r.Platform)));
-        }
-        return new JsonResult(hits
-            .OrderBy(h => h.Rank).ThenBy(h => h.Hit.Username, StringComparer.Ordinal)
-            .ThenBy(h => h.Hit.Platform, StringComparer.Ordinal).ThenBy(h => h.Hit.Id)
-            .Take(CustomerSearchMaxResults).Select(h => h.Hit).ToList());
+        if (licenseId is not { } license) return new JsonResult(Array.Empty<BankCustomerHit>());
+        return new JsonResult(await BankCustomerSearch.SearchAsync(_db, license, q, CustomerSearchMaxResults, ct));
     }
 
     public async Task<IActionResult> OnPostUnmatchAsync()

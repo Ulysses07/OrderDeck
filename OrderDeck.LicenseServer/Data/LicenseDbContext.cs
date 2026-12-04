@@ -775,6 +775,11 @@ public class LicenseDbContext : DbContext
             b.Property(r => r.TotalBeforeBalance).HasPrecision(18, 2);
             b.Property(r => r.NetAmount).HasPrecision(18, 2);
             b.Property(r => r.AppliedAmount).HasPrecision(18, 2);
+            // İstekteki kargo ayarı (banka havalesi S3a, spec 2026-10-10 §4.6.1-2): begin yazar. Boş = S3a öncesi kira,
+            // kirasız kayıt, geri alma penceresi ya da istek anında kargo kapalı; S3a kirasını boş eşik değil
+            // RecipientPaysAtRequest ayırır.
+            b.Property(r => r.ShippingThresholdAtRequest).HasPrecision(18, 2);
+            b.Property(r => r.ShippingFeeAtRequest).HasPrecision(18, 2);
             b.Property(r => r.RequestHash).HasMaxLength(PaymentRequestRecord.HashLength).IsFixedLength().IsRequired();
             // DEFAULT 0: kolonu vermeyen ham INSERT (CLI, test) ona düşer.
             b.Property(r => r.Version).HasDefaultValue(0).IsConcurrencyToken();
@@ -801,10 +806,11 @@ public class LicenseDbContext : DbContext
             b.HasIndex(m => new { m.LicenseId, m.WpfCustomerId, m.ScopeKey });
         });
 
-        // İsteğin kapsadığı siparişler (Covers, §6.4).
+        // İsteğin kapsadığı siparişler (Covers, §6.4). PriceAtRequest: istek anındaki fiyat (banka havalesi S3a).
         mb.Entity<PaymentRequestRecordOrder>(b =>
         {
             b.HasKey(o => new { o.RecordId, o.OrderId });
+            b.Property(o => o.PriceAtRequest).HasPrecision(18, 2);
         });
 
         mb.Entity<Shopper>(b =>

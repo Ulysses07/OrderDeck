@@ -3,11 +3,18 @@ using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -467,6 +474,152 @@ public sealed class LicensesSalesControllerTests
         state.LegacyMachines.Select(m => m.MachineName).Should().Equal("PC-ESKI");
     }
 
+    // ── bank ─────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Eklemeli <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Görev 15, Karar 16): isteğin kendi lisansının
+    /// sayacı (kiracının panel lisansı kuralı değil), sahip penceresiyle, okuma denetimi yazmadan; alan yanıtın sonundadır.
+    /// Bağlantısız ve <c>Since</c>'siz lisansta null; bağlantılı ama <c>Since</c>'siz lisansta (bayrak hiç açılmamış:
+    /// <c>DecisionLayerReady</c> false iken prod'daki tek hâl) dolu ve <c>off</c>; bağlantısız ama <c>Since</c>'li, bayrağı açık
+    /// lisansta <c>stopped</c>; <c>enabled</c> lisansta soru sayısı ve sahibin 30 günlük Onaylananlar'ı (<c>revertable</c>).
+    /// Sayaç düşerse alan null, eski alanlar aynen döner (30 sn'lik kalp atışı banka yüzünden düşmez); uyarı logu yalnız lisans
+    /// Id'sini ve istisna türünü taşır.
+    /// </summary>
+    [Fact]
+    public async Task Sales_state_bank_alanini_tasir_bankasiz_lisansta_null_sayac_duserse_eski_alanlar_doner()
+    {
+        var (client, bankless) = await SetupAsync(_defaults);
+        var raw = await SendAsync(client, HttpMethod.Get, $"/api/v1/licenses/{bankless}/sales/state");
+        raw.StatusCode.Should().Be(HttpStatusCode.OK);
+        using (var doc = System.Text.Json.JsonDocument.Parse(await raw.Content.ReadAsStringAsync()))
+        {
+            var last = doc.RootElement.EnumerateObject().Last();
+            (last.Name, last.Value.ValueKind).Should().Be(("bank", System.Text.Json.JsonValueKind.Null),
+                "alan sona eklenir; bağlantısız ve Since'siz lisansta null");
+        }
+
+        var (connectedClient, connectedOnly) = await SetupAsync(_defaults);
+        await SeedBankAsync(_defaults, connectedOnly, connected: true, questions: false);
+        (await GateAsync(_defaults, connectedOnly)).Should().Be(BankQuestionState.Off, "ön koşul: bayrak hiç açılmamış");
+        (await StateAsync(connectedClient, connectedOnly)).Bank.Should().Be(new BankCountDto(Enabled: false, Stopped: false,
+            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+            "bağlantılı ama Since'siz lisans: alan dolu, off");
+
+        var (stoppedClient, stopped) = await SetupAsync(_defaults);
+        await SeedBankAsync(_defaults, stopped, connected: false);
+        (await StateAsync(stoppedClient, stopped)).Bank.Should().Be(new BankCountDto(Enabled: false, Stopped: true,
+            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+            "bağlantısız ama Since'li, bayrağı açık lisans");
+
+        var (enabledClient, enabled) = await SetupAsync(_defaults);
+        await SeedBankAsync(_defaults, enabled, connected: true);
+        (await GateAsync(_defaults, enabled)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        await SeedTransferAsync(_defaults, enabled, PaymentMatchDecision.Awaiting, decidedAt: null);
+        await SeedTransferAsync(_defaults, enabled, PaymentMatchDecision.ClosedByReceipt, DateTimeOffset.UtcNow.AddDays(-29));
+        var bank = (await StateAsync(enabledClient, enabled)).Bank;
+        bank.Should().NotBeNull();
+        (bank!.Enabled, bank.Stopped, bank.Awaiting, bank.Revertable).Should().Be((true, false, 1, true),
+            "sahip penceresi 30 gün: −29 günlük kapanış geri alınabilir");
+        using (var scope = _defaults.Services.CreateScope())
+            (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().BankDecisionEvents
+                .CountAsync(e => e.LicenseId == enabled)).Should().Be(0, "sales/state okuma denetimi yazmaz");
+
+        using var broken = new BrokenBankCounterApiFactory();
+        var (brokenClient, brokenLicense) = await SetupAsync(broken);
+        await SeedBankAsync(broken, brokenLicense, connected: true);
+
+        var fallback = await StateAsync(brokenClient, brokenLicense);
+
+        fallback.Bank.Should().BeNull("sayaç düştü");
+        (fallback.Mode, fallback.ForceEndSilenceMinutes, fallback.ScrubOrderTextOnPurge).Should().Be((0, 15, true),
+            "eski alanlar aynen döner");
+        fallback.LiveSessions.Should().BeEmpty();
+        fallback.LegacyMachines.Should().BeEmpty();
+        var warning = broken.Logs.Entries
+            .Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Message.Contains(brokenLicense.ToString())).Subject;
+        warning.Message.Should().Contain(nameof(InvalidOperationException))
+            .And.NotContain(BrokenBankOptions.Message, "istisna metni loga yazılmaz (yalnız Id ve tür)");
+    }
+
+    /// <summary>Banka sayacını düşüren fabrika: <c>sales/state</c>'in okuyucusu banka ayarını okurken atar; günlükleri toplar.</summary>
+    private sealed class BrokenBankCounterApiFactory : ApiFactory
+    {
+        public CapturingLoggerProvider Logs { get; } = new();
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureLogging(l => l.AddProvider(Logs));
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<BankTransferReader>();
+                services.AddScoped(sp => new BankTransferReader(
+                    sp.GetRequiredService<LicenseDbContext>(), sp.GetRequiredService<PaymentMatcher>(),
+                    sp.GetRequiredService<BankPaymentTraces>(), sp.GetRequiredService<PaymentExpectationReader>(),
+                    new BrokenBankOptions()));
+            });
+        }
+    }
+
+    private sealed class BrokenBankOptions : IOptions<BankOptions>
+    {
+        public const string Message = "banka ayari okunamadi (test)";
+
+        public BankOptions Value => throw new InvalidOperationException(Message);
+    }
+
+    /// <summary><paramref name="questions"/> ise lisansın havale sorularını açar (bayrak, <c>Since</c> üç gün önce; değilse ikisine
+    /// dokunmaz); <paramref name="connected"/> ise eşleştirmeye açık bir bağlantı ekler. Kimlik alanları üretilir.</summary>
+    private static async Task SeedBankAsync(ApiFactory factory, Guid licenseId, bool connected, bool questions = true)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var license = await db.Licenses.SingleAsync(l => l.Id == licenseId);
+        if (questions)
+        {
+            license.BankQuestionsEnabled = true;
+            license.BankQuestionsSince = now.AddDays(-3);
+        }
+        if (connected)
+            db.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+                Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+            });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Gelen hareket ve karar katmanındaki satırı (kaydeder).</summary>
+    private static async Task SeedTransferAsync(ApiFactory factory, Guid licenseId, PaymentMatchDecision decision,
+        DateTimeOffset? decidedAt)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var at = DateTimeOffset.UtcNow.AddHours(-1);
+        var tx = new BankTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 100m, Currency = "TL", OccurredAt = at,
+            Description = "EFT", TransactionCode = "FT", FetchedAt = at,
+        };
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+            Decision = decision, DecisionRevision = 1, DecidedAt = decidedAt, CreatedAt = at, UpdatedAt = at,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task<BankQuestionState> GateAsync(ApiFactory factory, Guid licenseId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var bank = scope.ServiceProvider.GetRequiredService<IOptions<BankOptions>>().Value;
+        return (await BankQuestionGate.ReadAsync(scope.ServiceProvider.GetRequiredService<LicenseDbContext>(), licenseId, bank,
+            CancellationToken.None)).State;
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record HelloBody(
@@ -491,7 +644,8 @@ public sealed class LicensesSalesControllerTests
         object? Shipping,
         bool ScrubOrderTextOnPurge,
         int ForceEndSilenceMinutes,
-        List<LegacyMachineBody> LegacyMachines);
+        List<LegacyMachineBody> LegacyMachines,
+        BankCountDto? Bank);
 
     private sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,

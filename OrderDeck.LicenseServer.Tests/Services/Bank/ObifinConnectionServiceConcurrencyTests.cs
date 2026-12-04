@@ -1,5 +1,7 @@
+using System.Data.Common;
 using FluentAssertions;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -21,6 +23,15 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// yazımıyla birlikte bütün silme geri alınır. Servis eşleşmelerin jetonunu tazeleyip bir kez yeniden siler; ikinci
 /// çakışma admin'e gösterilebilir <see cref="ObifinValidationException"/> olur. InMemory'de SaveChanges işlem değildir
 /// (çakışmadan önceki silmeler kalır); geri almanın kendisi burada gerçek. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// <para>Karar kilidi (S3a planı Görev 13, Karar 2; tasarım §13): kimlik değişimi açık işlemde lisansın banka karar kilidini özel
+/// alır, değerlendirme aynı kaynağı paylaşımlı alarak yazar. Uçuştaki değerlendirme commit etmeden sıfırlama başlamaz, commit'ten
+/// sonra ret denetimi kararı görür ve reddeder; sıfırlama kilidi tutarken gelen değerlendirme onun commit'ini bekler ve silinen
+/// harekete yazmaz. Prod'da RCSI açık, düz okuma uçuştaki kararı görmez; RCSI kapalı veritabanında okuma satır kilidinde bekler ve
+/// ilk test boşuna geçerdi: önkoşul iki testin de başında sınanır. Kilit süresinde alınamazsa yönetici
+/// <see cref="ObifinConnectionService.ConcurrentMatchWriteMessage"/> görür: süre üretim sabitidir
+/// (<see cref="ObifinConnectionService.ResetLockTimeout"/>), o test bu kadar sürer ve RCSI'ya dayanmaz. Bekleme
+/// <see cref="BlockedRequestProbe"/> ile görülür, sabit süre yok; sonuç önce, bekleme en sonda iddia edilir. Jeton testlerinin karşı
+/// yazıları kilit almaz (düz EF): özel kilitte beklemezler.</para>
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -28,8 +39,14 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
 {
     private static readonly IDataProtectionProvider Protection = new EphemeralDataProtectionProvider();
 
+    // Bekleyen isteğin ya da bekletilen kaydın görülmesi için üst sınır: bu sürede ne bekleyen ne biten iş testi düşürür.
+    private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
     private readonly SqlServerContainerFixture _sql;
     private string _connStr = null!;
+
+    /// <summary>Değerlendirmenin banka ayarı: geçerli anahtar (32 bayttan uzun, üretilir); yoksa hiçbir lisans <c>enabled</c> olmaz.</summary>
+    private readonly BankOptions _bank = new() { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
 
     public ObifinConnectionServiceConcurrencyTests(SqlServerContainerFixture sql) => _sql = sql;
 
@@ -193,6 +210,142 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
         (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0);
     }
 
+    // ---- Karar kilidi (S3a planı Görev 13, Karar 2; tasarım §13): kimlik değişimi açık işlemde karar kilidini özel alır ----
+
+    [Fact]
+    public async Task Ucustaki_degerlendirme_bitmeden_sifirlama_baslamaz_kararla_reddedilir()
+    {
+        // Değerlendirme (açık işlem, paylaşımlı karar kilidi) yeni satırı ve olayı kaydetti, commit'ten önce bekletiliyor: RCSI'da düz
+        // okuma onu görmez. Sıfırlama özel kilitte bekler; commit'ten sonra ret denetimi kararı görür ve reddeder. Kilitsiz sıfırlama
+        // kararı görmeden hareketi yükler, silmesinin kaskadı satırın kilidinde bekler ve commit'ten sonra kararı jetonsuz silerdi.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedQuestionAsync();
+        var hold = new HoldBeforeCommit();
+        var evaluation = Task.Run(async () =>
+        {
+            await using var evaluator = NewDb(hold);
+            return await BankServiceGraph.Build(evaluator, _bank).Decisions
+                .EvaluateAsync(s.Transaction, BankDecisionSurface.Sink, CancellationToken.None);
+        });
+        await using var resetDb = NewDb(interceptor: null);
+        Task<ObifinUpsertResult> reset;
+        bool waited;
+        try
+        {
+            // Değerlendirme kaydetti ve commit'ten önce bekliyor; düştüyse istisnası burada görünür.
+            if (await Task.WhenAny(hold.Held, evaluation).WaitAsync(WaitLimit) == evaluation) await evaluation;
+            var session = await hold.Held.WaitAsync(WaitLimit);
+            reset = Task.Run(() => Svc(resetDb).UpsertWithResultAsync(s.LicenseId, "", $"api-{Guid.NewGuid():N}@x",
+                password: null, apiKey: null, CancellationToken.None, allowShadowReset: true));
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, session, reset, WaitLimit);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        var outcome = await evaluation.WaitAsync(WaitLimit);
+
+        outcome.Should().Be(BankEvaluationOutcome.Unmatched, "değerlendirme kararını commit etti");
+        var act = () => reset.WaitAsync(WaitLimit);
+        (await act.Should().ThrowAsync<ShadowResetRefusedException>()).Which.Message
+            .Should().Be(ObifinConnectionService.ShadowResetRefusedMessage);
+        resetDb.ChangeTracker.HasChanges().Should().BeFalse("reddedilen sıfırlama kapsamın sonraki bir kaydında tamamlanmaz");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.BankTransactions.AsNoTracking().CountAsync(t => t.Id == s.Transaction.Id)).Should().Be(1, "hareket silinmedi");
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == s.Transaction.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Unmatched, "karar silinmedi");
+        (await verify.BankDecisionEvents.AsNoTracking().Where(e => e.LicenseId == s.LicenseId).ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(
+                new { TxId = (Guid?)s.Transaction.Id, Action = BankDecisionActions.Evaluated }, "olay yerinde");
+        (await verify.ObifinConnections.AsNoTracking().SingleAsync(c => c.LicenseId == s.LicenseId)).UserCode
+            .Should().Be(s.UserCode, "kimlik yazılmadı");
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId))
+            .Should().Be(0, "imha kaydı yok");
+        waited.Should().BeTrue("sıfırlama uçuştaki değerlendirmenin işleminde bekledi");
+    }
+
+    [Fact]
+    public async Task Sifirlama_kilidi_tutarken_gelen_degerlendirme_silinen_harekete_yazmaz()
+    {
+        // Sıfırlama gölge silmesini kaydetmeden hemen önce değerlendirme başlar: hareketi taze okur (henüz yerinde), karar kilidini
+        // paylaşımlı almak ister ve sıfırlamanın özel kilidinde bekler. Sıfırlamanın commit'inden sonra kaydı 547'yle düşer (hareket
+        // silindi), yeniden deneme hareketi bulamaz: Missing, satır ve olay yok. Kilitsiz sıfırlamada değerlendirme beklemeden yazar,
+        // kaskad yeni satırı jetonsuz siler, olay yetim kalırdı.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedQuestionAsync();
+        Task<BankEvaluationOutcome>? evaluation = null;
+        var waited = false;
+        var race = new RaceSaveHook();
+        race.Once(async saving =>
+        {
+            saving.ChangeTracker.Entries<BankTransaction>().Should().Contain(
+                e => e.State == EntityState.Deleted && e.Entity.Id == s.Transaction.Id,
+                "kanca sıfırlamanın gölge silmesini yazan kayıtta tetiklenmeli");
+            evaluation = Task.Run(async () =>
+            {
+                await using var evaluator = NewDb(interceptor: null);
+                return await BankServiceGraph.Build(evaluator, _bank).Decisions
+                    .EvaluateAsync(s.Transaction, BankDecisionSurface.Sweep, CancellationToken.None);
+            });
+            // Değerlendirmenin bitmesi beklenmez (kilit sıfırlamada; beklemek kilitlenme olurdu): onun sıfırlamanın oturumunda beklediği
+            // ya da bittiği görülür, kanca döner. Açık işlemi olmayan (kilitsiz) sıfırlama hiçbir kilit tutmaz ve oturumu yoktur:
+            // değerlendirme onu beklemeden biter, kanca bitmesini bekler.
+            if (saving.Database.CurrentTransaction is null)
+                await evaluation.WaitAsync(WaitLimit);
+            else
+                waited = await BlockedRequestProbe.WaitsOnAsync(_connStr,
+                    ((SqlConnection)saving.Database.GetDbConnection()).ServerProcessId, evaluation, WaitLimit);
+        });
+        await using var resetDb = NewDb(race);
+
+        var result = await Svc(resetDb).UpsertWithResultAsync(s.LicenseId, "", $"api-{Guid.NewGuid():N}@x", password: null,
+            apiKey: null, CancellationToken.None, allowShadowReset: true);
+        evaluation.Should().NotBeNull("kanca tetiklendi");
+        var outcome = await evaluation!.WaitAsync(WaitLimit);
+
+        result.ShadowDataReset.Should().BeTrue("sıfırlama yazıldı");
+        await using var verify = NewDb(interceptor: null);
+        (outcome,
+                await verify.PaymentMatches.AsNoTracking().CountAsync(m => m.LicenseId == s.LicenseId),
+                await verify.BankDecisionEvents.AsNoTracking().CountAsync(e => e.LicenseId == s.LicenseId))
+            .Should().Be((BankEvaluationOutcome.Missing, 0, 0),
+                "değerlendirme silinen harekete yazmadı: satır doğmadı, olay yetim kalmadı");
+        (await verify.BankTransactions.AsNoTracking().CountAsync(t => t.LicenseId == s.LicenseId)).Should().Be(0,
+            "sıfırlama hareketi sildi");
+        waited.Should().BeTrue("değerlendirme sıfırlamanın özel karar kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Karar_kilidi_suresinde_alinamazsa_admin_mesaji_verir_hicbir_sey_yazilmaz()
+    {
+        // (koruma) Uçuştaki bir karar yazımının işlemi ResetLockTimeout içinde bitmez (burada test sonuna dek açık): sıfırlama özel
+        // kilidi alamaz, yönetici sayfası 500 yerine ConcurrentMatchWriteMessage gösterir (Karar 2). Kilit her değişiklikten önce
+        // alınır: hiçbir şey silinmez, kimlik yazılmaz, düşen sıfırlama izleyicide kalmaz. Süre üretim sabitidir, test o kadar
+        // sürer; testi kısaltmak için sabit değiştirilmez.
+        var s = await SeedAsync();
+        await using var decision = NewDb(interceptor: null);
+        await using var inFlight = await decision.Database.BeginTransactionAsync();
+        await BankDecisionAppLock.AcquireSharedAsync(decision, s.LicenseId, CancellationToken.None);
+        await using var resetDb = NewDb(interceptor: null);
+
+        var reset = Task.Run(() => Svc(resetDb).UpsertWithResultAsync(s.LicenseId, "", $"api-{Guid.NewGuid():N}@x",
+            password: null, apiKey: null, CancellationToken.None, allowShadowReset: true));
+        var waited = await BlockedRequestProbe.WaitsOnAsync(_connStr,
+            ((SqlConnection)decision.Database.GetDbConnection()).ServerProcessId, reset, WaitLimit);
+
+        var act = () => reset.WaitAsync(ObifinConnectionService.ResetLockTimeout + WaitLimit);
+        await act.Should().ThrowAsync<ObifinValidationException>()
+            .WithMessage(ObifinConnectionService.ConcurrentMatchWriteMessage);
+        resetDb.ChangeTracker.HasChanges().Should().BeFalse("düşen sıfırlama kapsamın sonraki bir kaydında tamamlanmaz");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.PaymentMatches.AsNoTracking().CountAsync(m => m.Id == s.MatchId)).Should().Be(1, "hiçbir şey silinmedi");
+        (await verify.BankTransactions.AsNoTracking().CountAsync(t => t.Id == s.TransactionId)).Should().Be(1);
+        (await verify.ObifinConnections.AsNoTracking().SingleAsync(c => c.LicenseId == s.LicenseId)).UserCode
+            .Should().Be(s.UserCode, "kimlik yazılmadı");
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.LicenseId == s.LicenseId)).Should().Be(0);
+        waited.Should().BeTrue("sıfırlama uçuştaki karar yazımının kilidinde bekledi");
+    }
+
     /// <summary>Karar katmanına giriş gibi (S3a'nın değerlendirmesi, S3b'nin "Evet"i): satıra ayrı bir bağlamda karar yazar, jetonu
     /// ilerletir.</summary>
     private async Task DecideConcurrentlyAsync(Seeded s)
@@ -251,6 +404,40 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
     {
         await using var db = NewDb(interceptor: null);
         var now = DateTimeOffset.UtcNow;
+        var (licenseId, userCode) = await SeedLicenseAsync(db, now, questionsSince: null);
+        var tx = Incoming(licenseId, now);
+        var match = new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, BankTransactionId = tx.Id, Layer = PaymentMatchLayer.None,
+            Evidence = "no-signal", Status = PaymentMatchStatus.NoProposal, CreatedAt = now, UpdatedAt = now,
+        };
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(match);
+        await db.SaveChangesAsync();
+        return new Seeded(licenseId, userCode, tx.Id, match.Id);
+    }
+
+    private sealed record QuestionSeeded(Guid LicenseId, string UserCode, BankTransaction Transaction);
+
+    /// <summary>Havale soruları açık lisans (bayrak ve <c>Since</c>; bağlantı eşleştirmeye açık, anahtar <see cref="_bank"/>'ta:
+    /// değerlendirme karar yolunda yazar) ve eşleşme satırı olmayan gelen bir hareket: değerlendirme satırı yeni doğurur. Açıklamada
+    /// sinyal, lisansta müşteri ve dekont yok: karar <c>Unmatched</c>. Kimlik alanları üretilir.</summary>
+    private async Task<QuestionSeeded> SeedQuestionAsync()
+    {
+        await using var db = NewDb(interceptor: null);
+        var now = DateTimeOffset.UtcNow;
+        var (licenseId, userCode) = await SeedLicenseAsync(db, now, questionsSince: now.AddDays(-3));
+        var tx = Incoming(licenseId, now);
+        db.BankTransactions.Add(tx);
+        await db.SaveChangesAsync();
+        return new QuestionSeeded(licenseId, userCode, tx);
+    }
+
+    /// <summary>Müşteri, lisans ve doğrulanmamış Obifin bağlantısı (kaydedilir). <paramref name="questionsSince"/> verilirse lisansta
+    /// havale soruları açık. Kimlik alanları üretilir.</summary>
+    private static async Task<(Guid LicenseId, string UserCode)> SeedLicenseAsync(LicenseDbContext db, DateTimeOffset now,
+        DateTimeOffset? questionsSince)
+    {
         var customer = new Customer
         {
             Id = Guid.NewGuid(), Email = $"o-{Guid.NewGuid():N}@example.com", Name = "Yayinci",
@@ -260,6 +447,7 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
         {
             Id = Guid.NewGuid(), CustomerId = customer.Id, LicenseKey = $"obifin-{Guid.NewGuid():N}", SkuCode = "STD",
             ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30),
+            BankQuestionsEnabled = questionsSince is not null, BankQuestionsSince = questionsSince,
         };
         db.Customers.Add(customer);
         db.Licenses.Add(license);
@@ -269,21 +457,40 @@ public sealed class ObifinConnectionServiceConcurrencyTests : IAsyncLifetime
         var userCode = $"api-{Guid.NewGuid():N}@x";
         await Svc(db).UpsertAsync(license.Id, "", userCode, $"pw-{Guid.NewGuid():N}", $"k-{Guid.NewGuid():N}",
             CancellationToken.None);
-        var tx = new BankTransaction
+        return (license.Id, userCode);
+    }
+
+    private static BankTransaction Incoming(Guid licenseId, DateTimeOffset now) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+        BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 120m, Currency = "TL",
+        OccurredAt = now.AddHours(-1), Description = "EFT GELEN", TransactionCode = "FT", FetchedAt = now,
+    };
+
+    /// <summary>Önkoşul: karar kilidi testleri satır sürümlü okumaya dayanır (prod'da RCSI açık); kapalı veritabanında düz okuma
+    /// uçuştaki satırın kilidinde bekler ve ilk test boşuna geçerdi.</summary>
+    private async Task RcsiShouldBeOnAsync()
+        => (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("önkoşul: veritabanında RCSI açık");
+
+    /// <summary>Değerlendirmenin işlemini commit'ten hemen önce bir kez bekletir: yeni satır ve olay kaydedilmiş, işlem (paylaşımlı karar
+    /// kilidi ve satırın kilidi) açık. Bekletilen işlemin oturumu <see cref="Held"/>'dadır; test <see cref="Release"/> diyene dek
+    /// commit edilmez.</summary>
+    private sealed class HoldBeforeCommit : DbTransactionInterceptor
+    {
+        private readonly TaskCompletionSource<int> _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Commit'i bekletilen işlemin oturumu (SPID).</summary>
+        public Task<int> Held => _held.Task;
+
+        public void Release() => _released.TrySetResult();
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
         {
-            Id = Guid.NewGuid(), LicenseId = license.Id, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
-            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 120m, Currency = "TL",
-            OccurredAt = now.AddHours(-1), Description = "EFT GELEN", TransactionCode = "FT", FetchedAt = now,
-        };
-        var match = new PaymentMatch
-        {
-            Id = Guid.NewGuid(), LicenseId = license.Id, BankTransactionId = tx.Id, Layer = PaymentMatchLayer.None,
-            Evidence = "no-signal", Status = PaymentMatchStatus.NoProposal, CreatedAt = now, UpdatedAt = now,
-        };
-        db.BankTransactions.Add(tx);
-        db.PaymentMatches.Add(match);
-        await db.SaveChangesAsync();
-        return new Seeded(license.Id, userCode, tx.Id, match.Id);
+            if (_held.TrySetResult(((SqlConnection)transaction.Connection!).ServerProcessId)) await _released.Task;
+            return result;
+        }
     }
 
     private static ObifinConnectionService Svc(LicenseDbContext db)

@@ -94,6 +94,22 @@ public sealed class PaymentRequestRecord
     /// <summary>Tutarın hesaplandığı lisans kargo ayarı sürümü (<see cref="LicenseShippingSettings.Version"/>).</summary>
     public int? ShippingSettingsVersion { get; set; }
 
+    /// <summary>İstek anındaki ücretsiz kargo eşiği (<see cref="LicenseShippingSettings.FreeShippingThreshold"/>; banka havalesi
+    /// spec'i 2026-10-10 §4.6.1-2): değeri <c>begin</c> yazar. Boş: S3a öncesi kira, kirasız kayıt, geri alma penceresi ya da
+    /// istek anında kargo kapalıydı (ayarın eşiği ve ücreti boş ya da ayar satırı yok). Bu yüzden boş eşik S3a öncesi kaydın
+    /// işareti değildir: S3a kirasını kayıtta <see cref="RecipientPaysAtRequest"/>, siparişte
+    /// <see cref="PaymentRequestRecordOrder.PriceAtRequest"/> ayırır.</summary>
+    public decimal? ShippingThresholdAtRequest { get; set; }
+
+    /// <summary>İstek anındaki kargo ücreti ayarı (<see cref="LicenseShippingSettings.ShippingFee"/>; kayda hesaplanan ücret
+    /// değil): değeri <c>begin</c> yazar. Boşu <see cref="ShippingThresholdAtRequest"/> gibi; kargo kapalıyken ikisi birlikte
+    /// boştur.</summary>
+    public decimal? ShippingFeeAtRequest { get; set; }
+
+    /// <summary>İstekteki alıcı-öder değeri (<c>begin</c>'in <c>recipientPays</c>'i; <c>begin</c>'de zorunlu, kargo kapalıyken
+    /// de yazılır). Boş: S3a öncesi kira, kirasız kayıt ya da geri alma penceresi.</summary>
+    public bool? RecipientPaysAtRequest { get; set; }
+
     /// <summary>Kanonik isteğin SHA-256 özeti: yeniden oynatma ile <c>content-conflict</c>'i ayırır (§6.4-a).</summary>
     public byte[] RequestHash { get; set; } = [];
 

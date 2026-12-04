@@ -13,10 +13,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// banka veri talebi aracı (BankSubjectRequestService) aynı kuralları kullanır. Yeniden uygulanabilir (idempotent); kaydetmez.
 /// <para>Hareket: açıklama, gönderen adı ve ham kayıt silinir; tutar, tarih, kısaltılmış IBAN ve tanıma kodu kalır (özetin
 /// silinmesi avukat kararı). Eşleşme: kişinin müşteri kimliği ve gerekçe metni silinir; satır ölçüm kaydı olarak kalır, ölçüm
-/// sonucu durumdan okunur (<see cref="PaymentMatchMetrics"/>). Silinen bağın özetinden gelen hareketin karar katmanına girmemiş
-/// satırında (kararsız ya da kararlı) IBAN'dan türeyen öneri de gider (<see cref="IbanDerivedProposal"/>): kişi düzeyi eşleştirici
-/// bağı kişinin öbür satırına ve kopyadaki bağı asıl kayda sayar, kimlik kuralı o öneriyi bulmaz. Elle eşleme denetimi: satır kalır,
-/// müşteriyi gösteren ayrıntı silinir (<see cref="ManualMatchAudits"/>).</para>
+/// sonucu durumdan okunur (<see cref="PaymentMatchMetrics"/>). Silinen bağın özetinden gelen hareketin satırında (kararsız ya da
+/// kararlı) IBAN'dan türeyen öneri de gider (<see cref="IbanDerivedProposal"/>): kişi düzeyi eşleştirici bağı kişinin öbür satırına ve
+/// kopyadaki bağı asıl kayda sayar, kimlik kuralı o öneriyi bulmaz. Karar katmanındaki satırda da (madde 11, S3a): soru kalır,
+/// önerisiz sorulur; kimlik kuralının karar satırı S4'te. Elle eşleme denetimi: satır kalır, müşteriyi gösteren ayrıntı silinir
+/// (<see cref="ManualMatchAudits"/>).</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -101,8 +102,10 @@ public static class BankSubjectScrub
     /// Kişi düzeyi eşleştirici bağı kişinin öbür satırına (aynı <c>GroupId</c>) ve kopyadaki bağı asıl kayda sayar: öneri bağın
     /// müşterisini değil kişinin başka bir kaydını gösterebilir, kimlik kuralı (<see cref="MatchForCustomer"/>) onu bulmaz, öneri
     /// "IBAN destekli" kalırdı. Kimlik kuralından SONRA çağrılır.
-    /// <para>Kural karar katmanına girmemiş satıra uygulanır: karar katmanındaki satırın önerisi yayıncının önündeki sorudur, silmede
-    /// ne olacağı S3a'da kararlaştırılır. IBAN'dan türeyen iz: katman IBAN hafızası, IBAN desteği ya da kanıtta
+    /// <para>Karar katmanındaki satırda da (madde 11, S3a; sahip kararı 30.11.2026, tasarım §16-11; S3a planı Karar 11): soru kalır,
+    /// önerisiz sorulur, yayıncı müşteriyi kendisi seçer; kimlik kuralının karar satırı S4'te. Kol yine karar anından seçilir, karar
+    /// katmanı onu yazmaz (S3a planı Karar 5): S3a'nın sorusunda boştur (kararsız kol), dekontla kapanan satırda doludur (kararlı
+    /// kol). IBAN'dan türeyen iz: katman IBAN hafızası, IBAN desteği ya da kanıtta
     /// <c>iban-memory</c>. Kanıt satırın okunduğu hâlinden (izlenen satırın özgün değeri) okunur: kimlik kuralı kanıtı önce
     /// boşaltır (IBAN talebinde kanıtlı her satırda); boşalmış hâlinden okunsaydı izi yalnız kanıtta olan satır kurala girmezdi.
     /// Önerilen müşteri özetin silinmeden kalan bir bağının müşterisi değilse:</para>
@@ -120,6 +123,16 @@ public static class BankSubjectScrub
     /// bir sonraki koşuda boşaltıp aynı hâle getirirdi (IBAN talebinde kimlik kuralı kanıtı zaten boşaltır): kural en çok zamanı
     /// öne çeker, son hâl aynıdır. <see cref="MatchForCustomer"/>'ın kararlı kolunun eşi.</item>
     /// </list>
+    /// <para>Kural yazdıysa ve satır soruysa (<see cref="PaymentMatchDecision.Awaiting"/>) sorma nedenleri tasarım §5.1'in önerisiz
+    /// alt kümesine iner: eski nedenlerden yalnız <see cref="BankAskReason.ReceiptOtherCustomer"/> ve
+    /// <see cref="BankAskReason.TooOld"/> kalır (öneriden ve kanıttan doğanlar öneriyle gider; dekont ve yaş IBAN'dan doğmaz), boş küme
+    /// null. <see cref="PaymentMatch.DecisionRevision"/> bir artar: bayat ekrandan silinen bağın türettiği öneriye verilecek "Evet"
+    /// 409 alır (tasarım §3). Yalnız kural yazınca; yeniden uygulama revizyonu bir daha artırmaz. Önerisiz sorunun izi yalnız
+    /// kanıttadır: kanıtını kimlik kuralı önce boşalttıysa (IBAN talebinde kanıtlı her satır; KVKK silmesinde silinen kişinin
+    /// kullanıcı adı anahtarı kanıtta geçen satır ve yeniden denemede tazelenen her satır) hedef kalmaz, kural yazmaz: kanıttan
+    /// doğan nedenler (<see cref="BankAskReason.IbanShared"/>, <see cref="BankAskReason.IbanOtherCustomer"/>) ve revizyon kalır.
+    /// Karar kalır, olay yazılmaz; revizyon izlenen satırda yazılır, jeton kayıtta ilerler. Öbür kararlarda (eşleşmeyen, kapatılmış,
+    /// dekontla kapanan) nedenler, revizyon ve gerekçe kalır.</para>
     /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ satır düzeyinde
     /// karşılaştırılır: kalan bağ kişinin başka satırındaysa öneri fazla boşalır (temkinli yön); dar tekil
     /// <c>(LicenseId, IbanHash)</c> dururken kalan bağ olmaz. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol
@@ -132,7 +145,6 @@ public static class BankSubjectScrub
     public static string? IbanDerivedProposal(LicenseDbContext db, PaymentMatch match,
         IReadOnlyCollection<Guid> remainingBondCustomers, DateTimeOffset now)
     {
-        if (match.Decision != PaymentMatchDecision.None) return null;
         var evidenceAsRead = db.Entry(match).Property(m => m.Evidence).OriginalValue;
         var ibanTrace = match.Layer == PaymentMatchLayer.IbanMemory || match.SupportedByIbanMemory
             || evidenceAsRead?.Contains(IbanMemoryEvidence, StringComparison.Ordinal) == true;
@@ -156,6 +168,15 @@ public static class BankSubjectScrub
         match.ProposedWpfCustomerId = null;
         match.SupportedByIbanMemory = false;
         match.Evidence = null;
+        if (match.Decision == PaymentMatchDecision.Awaiting)
+        {
+            // Madde 11: soru önerisiz kalır. Öneriden ve kanıttan doğan nedenler öneriyle gider, dekont ve yaş IBAN'dan doğmaz;
+            // revizyon bayat ekrandan bu öneriye verilecek "Evet"i düşürür. Buraya yalnız kural yazınca gelinir (öneri ve kanıtı boş
+            // satır yukarıda döndü): yeniden uygulama revizyonu bir daha artırmaz.
+            match.AskReasons = BankAskReasons.Format(BankAskReasons.Parse(match.AskReasons)
+                .Where(r => r is BankAskReason.ReceiptOtherCustomer or BankAskReason.TooOld));
+            match.DecisionRevision++;
+        }
         match.UpdatedAt = now;
         return target;
     }

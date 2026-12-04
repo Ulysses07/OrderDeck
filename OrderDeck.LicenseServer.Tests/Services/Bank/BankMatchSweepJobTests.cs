@@ -8,19 +8,23 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 
 public sealed class BankMatchSweepJobTests
 {
-    /// <summary>Her SaveChanges'te izlenen satır sayısını kaydeder; istenirse belirli bir hareketin (ya da her hareketin)
-    /// önerisini düşürür, ya da başarılı kayıttan sonra işin token'ını iptal eder.</summary>
+    /// <summary>Her SaveChanges'te izlenen satır sayısını kaydeder; istenirse belirli bir hareketin, belirli hareketlerin (ya da
+    /// her hareketin) satır kaydını düşürür ve düşürdüğü kaydı sayar, ya da başarılı kayıttan sonra işin token'ını iptal
+    /// eder.</summary>
     private sealed class SaveProbe : SaveChangesInterceptor
     {
         public List<int> TrackedPerSave { get; } = new();
         public Guid? FailFor { get; set; }
+        public IReadOnlySet<Guid>? FailForAny { get; set; }
         public bool FailAll { get; set; }
+        public int Thrown { get; private set; }
         public CancellationTokenSource? CancelAfterSave { get; set; }
 
         public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
@@ -28,8 +32,12 @@ public sealed class BankMatchSweepJobTests
         {
             var tracker = eventData.Context!.ChangeTracker;
             TrackedPerSave.Add(tracker.Entries().Count());
-            if (FailAll || (FailFor is { } id && tracker.Entries<PaymentMatch>().Any(e => e.Entity.BankTransactionId == id)))
+            if (FailAll || tracker.Entries<PaymentMatch>().Any(e => e.Entity.BankTransactionId == FailFor
+                    || FailForAny?.Contains(e.Entity.BankTransactionId) == true))
+            {
+                Thrown++;
                 throw new InvalidOperationException("db gitti");
+            }
             return ValueTask.FromResult(result);
         }
 
@@ -61,12 +69,24 @@ public sealed class BankMatchSweepJobTests
         return new LicenseDbContext(options.Options);
     }
 
-    /// <summary>Üretimdeki gibi: iş, bağdaştırıcı ve eşleştirici aynı kapsamlı bağlamı paylaşır.</summary>
+    /// <summary>Üretimdeki gibi: iş, karar servisi, bağdaştırıcı ve eşleştirici aynı kapsamlı bağlamı paylaşır
+    /// (<see cref="BankServiceGraph"/>). Lisans tohumlanmaz: değerlendirme gölge yoldadır, 1b'nin kuyruğu boştur (koruma).</summary>
     private static BankMatchSweepJob Job(LicenseDbContext db, ILogger<BankMatchSweepJob>? log = null)
-        => new(db, new PaymentMatchReconciler(db,
-                new PaymentMatcher(db, Options.Create(new BankOptions()), NullLogger<PaymentMatcher>.Instance),
-                Options.Create(new BankOptions()), NullLogger<PaymentMatchReconciler>.Instance),
-            log ?? NullLogger<BankMatchSweepJob>.Instance);
+    {
+        var graph = BankServiceGraph.Build(db);
+        return log is null
+            ? graph.Sweep
+            : new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, Options.Create(new BankOptions()), log);
+    }
+
+    /// <summary>Karar yolundaki tarama: geçerli (üretilmiş) banka anahtarıyla iş ve karar servisi; <see cref="EnabledLicense"/>
+    /// lisansının <c>Since</c>'ten yeni hareketleri karar yolundan değerlendirilir (1. aşama ve 1b).</summary>
+    private static BankMatchSweepJob DecisionJob(LicenseDbContext db, ILogger<BankMatchSweepJob> log)
+    {
+        var bank = new BankOptions { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
+        var graph = BankServiceGraph.Build(db, bank);
+        return new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, Options.Create(bank), log);
+    }
 
     /// <summary>Obifin bağlantısı olan bir lisans (kaydetmez): tarama yalnız bunların hareketlerine bakar. Kimlik alanı
     /// üretilir.</summary>
@@ -77,6 +97,20 @@ public sealed class BankMatchSweepJobTests
         {
             Id = Guid.NewGuid(), LicenseId = lic, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
             Status = ObifinConnectionStatus.Verified, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        return lic;
+    }
+
+    /// <summary>Karar katmanı açık lisans (kaydetmez): bağlantı (<see cref="ConnectedLicense"/>), bayrak ve 60 gün önceki
+    /// <c>Since</c>. Kimlik alanları üretilir.</summary>
+    private static Guid EnabledLicense(LicenseDbContext db)
+    {
+        var lic = ConnectedLicense(db);
+        var now = DateTimeOffset.UtcNow;
+        db.Licenses.Add(new License
+        {
+            Id = lic, CustomerId = Guid.NewGuid(), LicenseKey = $"sw-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+            IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = true, BankQuestionsSince = now.AddDays(-60),
         });
         return lic;
     }
@@ -572,13 +606,19 @@ public sealed class BankMatchSweepJobTests
             (PaymentMatchStatus.NoProposal, (Guid?)null, "no-signal" + PaymentMatcher.ReevaluationEvidenceSuffix));
     }
 
-    [Fact]
-    public async Task Tarama_karar_katmanindaki_satiri_ikinci_asamada_secmez()
+    [Theory]
+    [InlineData(PaymentMatchDecision.Awaiting)]
+    [InlineData(PaymentMatchDecision.Unmatched)]
+    [InlineData(PaymentMatchDecision.Excluded)]
+    [InlineData(PaymentMatchDecision.Dismissed)]
+    [InlineData(PaymentMatchDecision.ClosedByReceipt)]
+    public async Task Tarama_karar_katmanindaki_satiri_ikinci_asamada_secmez(PaymentMatchDecision decision)
     {
         // K5 (tasarım §2.4): karar katmanındaki satır bağdan önce hesaplanmış olsa da 2. aşamada seçilmez. Seçilseydi eşleştirici
         // (K1) ona yine dokunmazdı; ama bağdan eski kalan satır her koşuda yeniden seçilip koşunun kotasında yer kaplardı. Seçim
-        // bu yüzden hareketin hiç okunmamasıyla gösterilir.
-        var reads = new TransactionReads();
+        // bu yüzden hareketin hiç okunmamasıyla gösterilir. Kilit Unmatched'ı da kapsar: onun yeniden değerlendirmesi 3. aşamadır,
+        // yalnız enabled lisansta (bu lisans enabled değil, 3. aşama da seçmez).
+        var reads = Reads.Reset();
         using var db = NewDb(reads); var lic = ConnectedLicense(db);
         var customer = AddCustomer(db, lic, "ornek_musteri34");
         var other = AddCustomer(db, lic, "mehmet_k");
@@ -586,23 +626,277 @@ public sealed class BankMatchSweepJobTests
         var now = DateTimeOffset.UtcNow;
         var source = HashedTx(db, lic, hash, TimeSpan.FromDays(2), DecidedFor(customer.Id, now.AddHours(-3)));
         Bond(db, lic, customer.Id, hash, now.AddHours(-3), source.Id);
-        var awaiting = HashedTx(db, lic, hash, TimeSpan.FromDays(8), new PaymentMatch
+        var locked = HashedTx(db, lic, hash, TimeSpan.FromDays(8), new PaymentMatch
         {
-            Decision = PaymentMatchDecision.Awaiting, Status = PaymentMatchStatus.Proposed, ProposedWpfCustomerId = other.Id,
+            Decision = decision, Status = PaymentMatchStatus.Proposed, ProposedWpfCustomerId = other.Id,
             Layer = PaymentMatchLayer.NameAmount, Confidence = PaymentMatcher.NameConfidence, Evidence = "name:2",
             MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = now.AddDays(-8), UpdatedAt = now.AddDays(-8),
         });
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
-        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == awaiting.Id);
-        reads.Watch = awaiting.Id;
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == locked.Id);
+        reads.Watch = locked.Id;
 
         await Job(db).RunAsync(CancellationToken.None);
 
-        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == awaiting.Id))
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == locked.Id))
             .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction));
         reads.Count.Should().Be(0, "2. aşamanın seçimi karar katmanındaki hareketi döndürmez");
     }
+
+    // ---- 3. aşama: eşleşmeyen havale IBAN değişince (S3a planı Görev 12, Karar 15) ----
+
+    /// <summary>Değerlendirmede öneri ve aday çıkmamış eşleşmeyen satır (kaydetmez): kişi düzeyi sürüm, revizyon 1, jeton
+    /// <paramref name="evaluatedAt"/>.</summary>
+    private static PaymentMatch UnmatchedRow(DateTimeOffset evaluatedAt) => new()
+    {
+        Decision = PaymentMatchDecision.Unmatched, DecisionRevision = 1, DecidedVia = BankDecisionSurface.Sink,
+        Status = PaymentMatchStatus.NoProposal, Layer = PaymentMatchLayer.None, Evidence = "no-signal",
+        MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = evaluatedAt, UpdatedAt = evaluatedAt,
+    };
+
+    [Theory]
+    [InlineData("CCP", "TL")]
+    [InlineData("FT", "USD")]
+    public async Task Tarama_dislanan_eslesmeyen_satiri_ucuncu_asamada_secmez(string code, string currency)
+    {
+        // Karar 15'in seçimi dışlanmamış satırdır (eşleştiricinin kuralı, PaymentMatcher.IsExcluded: kod dışlama listesinde ya da
+        // para birimi TL/TRY değil); kod listeye satır değerlendirildikten sonra girebilir. Servis dışlanan satıra dokunmaz (taze
+        // satırda yeniden sınar), ama seçim onu elemeseydi satır bağdan eski kaldığı için her saatlik koşuda yeniden seçilir,
+        // pencere boyunca koşunun kotasında (MaxReevaluationsPerRun) yer kaplardı. Seçim bu yüzden hareketin hiç okunmamasıyla
+        // gösterilir; aynı özetli dışlanmamış komşu seçilir ve soruya döner (seçim çalışıyor).
+        var reads = Reads.Reset();
+        using var db = NewDb(reads); var lic = EnabledLicense(db);
+        var customer = AddCustomer(db, lic, "ornek_musteri34");
+        var hash = NewHash();
+        var now = DateTimeOffset.UtcNow;
+        var excluded = HashedTx(db, lic, hash, TimeSpan.FromDays(2), UnmatchedRow(now.AddDays(-2)));
+        excluded.TransactionCode = code; excluded.Currency = currency;
+        var neighbour = HashedTx(db, lic, hash, TimeSpan.FromDays(3), UnmatchedRow(now.AddDays(-3)));
+        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == excluded.Id);
+        reads.Watch = excluded.Id;
+
+        await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == neighbour.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "dışlanmamış komşu seçilir, bağ öneri üretir");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == excluded.Id))
+            .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), "servis dışlanan satıra dokunmaz");
+        reads.Count.Should().Be(0, "3. aşamanın seçimi dışlanan hareketi döndürmez");
+    }
+
+    [Theory]
+    [InlineData("declined")]
+    [InlineData("reverted")]
+    [InlineData("purged")]
+    [InlineData("outside")]
+    [InlineData("decided")]
+    public async Task Tarama_reddedilmis_aciklamasi_silinmis_pencere_disi_ya_da_karar_anli_eslesmeyen_satiri_ucuncu_asamada_secmez(
+        string hal)
+    {
+        // Karar 15'in seçiminin öbür süzgeçleri: hareketin olaylarında Declined ya da Reverted yok ("Hayır" denmiş ya da onayı geri
+        // alınmış satır, tasarım §3), açıklaması silinmemiş, ReevaluationSince penceresinde, karar anı boş (Karar 4(5): değerlendirmeden
+        // önce yönetici kararı, dekontsuz). Servis bu satırları taze satırda yeniden sınar, yazmadan yanlış döner; seçim onları
+        // elemeseydi satır bağdan eski kaldığı için her saatlik koşuda yeniden seçilip koşunun kotasında (MaxReevaluationsPerRun)
+        // yer kaplardı. Dışlama testinin kalıbı: seçim hareketin hiç okunmamasıyla gösterilir, aynı özetli komşu soruya döner.
+        var reads = Reads.Reset();
+        using var db = NewDb(reads); var lic = EnabledLicense(db);
+        var customer = AddCustomer(db, lic, "ornek_musteri34");
+        var hash = NewHash();
+        var now = DateTimeOffset.UtcNow;
+        // Pencere saklama sınırından bir gün içeride (PaymentMatchReconciler.ReevaluationSince; 2. aşamanın sınır satırı gibi).
+        var age = hal == "outside" ? TimeSpan.FromDays(BankMatchSweepJob.LookbackDays - 0.5) : TimeSpan.FromDays(2);
+        var row = UnmatchedRow(now - age);
+        var skipped = HashedTx(db, lic, hash, age, row);
+        switch (hal)
+        {
+            case "declined" or "reverted":
+                db.BankDecisionEvents.Add(new BankDecisionEvent
+                {
+                    Id = Guid.NewGuid(), LicenseId = lic, CreatedAt = now.AddDays(-1), TxId = skipped.Id,
+                    ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
+                    Action = hal == "declined" ? BankDecisionActions.Declined : BankDecisionActions.Reverted,
+                    RuleVersion = BankAutoApproveRule.Version,
+                });
+                break;
+            case "purged":
+                skipped.Description = null; skipped.DescriptionPurgedAt = now.AddDays(-1);
+                break;
+            case "decided":
+                row.Status = PaymentMatchStatus.ManualOnly; row.ActualWpfCustomerId = customer.Id;
+                row.DecidedAt = now.AddDays(-3);
+                break;
+        }
+        var neighbour = HashedTx(db, lic, hash, TimeSpan.FromDays(3), UnmatchedRow(now.AddDays(-3)));
+        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == skipped.Id);
+        reads.Watch = skipped.Id;
+
+        await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == neighbour.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "aynı özetli komşu seçilir, bağ öneri üretir");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == skipped.Id))
+            .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), "servis bu satıra dokunmaz");
+        reads.Count.Should().Be(0, "3. aşamanın seçimi bu hareketi döndürmez");
+    }
+
+    // ---- 1b: değerlendirilmeyi bekleyenlerde hata sayımı (S3a planı Görev 10) ----
+
+    [Fact]
+    public async Task Birinci_asamada_dusen_hareket_ayni_kosuda_1bde_yeniden_denenmez_bir_kez_sayilir()
+    {
+        // Karar yolunda düşen hareket satırsız kalır ve 1b'nin kuyruğuna da girer. Aynı koşuda yeniden denenseydi hata iki kez
+        // loglanır ve sayılırdı: Error kotasında iki yer, "harekette düştü" hareketi değil denemeyi sayardı. Sonraki koşu dener.
+        var probe = new SaveProbe();
+        using var db = NewDb(probe); var lic = EnabledLicense(db);
+        var poisoned = Tx(lic, "HAVALE siparis", TimeSpan.FromDays(5));
+        db.BankTransactions.Add(poisoned);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        probe.FailFor = poisoned.Id;
+        var log = new LogRecorder();
+
+        var act = () => DecisionJob(db, log).RunAsync(CancellationToken.None);
+
+        (await act.Should().ThrowAsync<AggregateException>()).Which.Message.Should().Contain("taraması 1 harekette düştü");
+        probe.Thrown.Should().Be(1, "1b bu koşunun 1. aşamasında düşen hareketi yeniden denemez");
+        log.Errors.Should().ContainSingle().Which.Message.Should().Contain(poisoned.Id.ToString());
+
+        probe.FailFor = null;
+        (await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None)).Should().Be(1, "sonraki koşu yeniden dener");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync()).Decision.Should().Be(PaymentMatchDecision.Unmatched);
+    }
+
+    [Fact]
+    public async Task Bekleme_kuyrugunun_basindaki_kalici_hatalar_yalniz_1bi_keser_ikinci_ve_ucuncu_asama_kosar()
+    {
+        // 1b'nin kuyruğu yaşlanmaz (LookbackDays yok): karar yolunda kalıcı düşen hareketler kuyruğun başında birikir. Ardışık
+        // sayaç 1. aşamayla ortak olsaydı her koşu kesilir, bir lisansın verisi bütün lisansların 2. aşamasını (IBAN hafızası
+        // telafisi) ve 3. aşamasını (eşleşmeyen havalenin soruya dönüşü) durdururdu. 1b yine sınırında kesilir: kesinti de böyle
+        // görünür.
+        var probe = new SaveProbe();
+        using var db = NewDb(probe);
+        var enabled = EnabledLicense(db);
+        var poisoned = Enumerable.Range(0, BankMatchSweepJob.ConsecutiveFailureLimit + 1)
+            .Select(i => Tx(enabled, "HAVALE siparis", TimeSpan.FromDays(40) - TimeSpan.FromMinutes(i)))
+            .ToList();
+        db.BankTransactions.AddRange(poisoned);
+        // Aynı lisansta bağdan eski eşleşmeyen havale: 3. aşama soruya döndürür.
+        var enabledCustomer = AddCustomer(db, enabled, "ornek_musteri34");
+        var hash = NewHash();
+        var unmatched = HashedTx(db, enabled, hash, TimeSpan.FromDays(2), UnmatchedRow(DateTimeOffset.UtcNow.AddDays(-2)));
+        Bond(db, enabled, enabledCustomer.Id, hash, DateTimeOffset.UtcNow.AddHours(-1), source: null);
+        // Karar katmanı kapalı başka bir lisansta silinmiş bağdan kalmış öneri: 2. aşama geri alır.
+        var other = ConnectedLicense(db);
+        var customer = AddCustomer(db, other, "ornek_musteri34");
+        var orphan = HashedTx(db, other, NewHash(), TimeSpan.FromDays(4),
+            Undecided(DateTimeOffset.UtcNow.AddDays(-1), "iban-memory", customer.Id));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        probe.FailForAny = poisoned.Select(t => t.Id).ToHashSet();
+
+        var act = () => DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<AggregateException>()).Which;
+        probe.Thrown.Should().Be(BankMatchSweepJob.ConsecutiveFailureLimit, "1b art arda hatada kesilir");
+        var row = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == orphan.Id);
+        (row.Status, row.ProposedWpfCustomerId, row.Evidence).Should().Be(
+            (PaymentMatchStatus.NoProposal, (Guid?)null, "no-signal" + PaymentMatcher.ReevaluationEvidenceSuffix),
+            "1b'nin kesilmesi 2. aşamayı durdurmaz");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == unmatched.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "1b'nin kesilmesi 3. aşamayı da durdurmaz");
+        thrown.Message.Should().Contain($"taraması {BankMatchSweepJob.ConsecutiveFailureLimit} harekette düştü")
+            .And.NotContain("koşu kesildi", "yalnız 1b kesildi");
+    }
+
+    [Fact]
+    public async Task Ikinci_asama_art_arda_hatada_kesilirse_ucuncu_asama_kosmaz()
+    {
+        // Ardışık sayaç 1., 2. ve 3. aşamada ortak: 2. aşamadaki art arda hata kesintidir (DB gitti), 3. aşama koşmaz; koşsaydı
+        // kesintide bir aşama daha sınırına dek hata üretip loglardı. Kesinti geçince sonraki koşu 3. aşamayı koşar (satır seçilir).
+        var probe = new SaveProbe();
+        using var db = NewDb(probe);
+        var enabled = EnabledLicense(db);
+        var customer = AddCustomer(db, enabled, "ornek_musteri34");
+        var hash = NewHash();
+        var now = DateTimeOffset.UtcNow;
+        var unmatched = HashedTx(db, enabled, hash, TimeSpan.FromDays(2), UnmatchedRow(now.AddDays(-2)));
+        Bond(db, enabled, customer.Id, hash, now.AddHours(-1), source: null);
+        // Karar katmanı kapalı başka bir lisansta silinmiş bağlardan kalmış öneriler: 2. aşama hepsini seçer, hepsi düşer.
+        var other = ConnectedLicense(db);
+        var otherCustomer = AddCustomer(db, other, "mehmet_k");
+        var orphans = Enumerable.Range(0, BankMatchSweepJob.ConsecutiveFailureLimit + 1)
+            .Select(i => HashedTx(db, other, NewHash(), TimeSpan.FromDays(4) - TimeSpan.FromMinutes(i),
+                Undecided(now.AddDays(-1), "iban-memory", otherCustomer.Id)))
+            .ToList();
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == unmatched.Id);
+        probe.FailForAny = orphans.Select(t => t.Id).ToHashSet();
+
+        var act = () => DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<AggregateException>()).Which;
+        probe.Thrown.Should().Be(BankMatchSweepJob.ConsecutiveFailureLimit, "2. aşama art arda hatada kesilir");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == unmatched.Id))
+            .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), "2. aşama kesilince 3. aşama koşmaz");
+        thrown.Message.Should().Contain("koşu kesildi");
+
+        probe.FailForAny = null;
+        await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == unmatched.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "kesinti geçince 3. aşama satırı soruya döndürür");
+    }
+
+    [Fact]
+    public async Task Ucuncu_asamada_dusen_hareket_raporlanir_siradakini_bekletmez()
+    {
+        // 3. aşamanın hatası öbür aşamalarınki gibi: loglanır (hareket Id'si), sayılır, sıradakine geçilir, sonda tek
+        // AggregateException (Hangfire koşuyu Failed gösterir); düşen kayıt hiçbir şey yazmaz, sonraki koşu yeniden dener.
+        var probe = new SaveProbe();
+        using var db = NewDb(probe); var lic = EnabledLicense(db);
+        var customer = AddCustomer(db, lic, "ornek_musteri34");
+        var hash = NewHash();
+        var now = DateTimeOffset.UtcNow;
+        // En yeniden başlanır: düşen hareket önce denenir.
+        var poisoned = HashedTx(db, lic, hash, TimeSpan.FromDays(2), UnmatchedRow(now.AddDays(-2)));
+        var next = HashedTx(db, lic, hash, TimeSpan.FromDays(3), UnmatchedRow(now.AddDays(-3)));
+        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == poisoned.Id);
+        probe.FailFor = poisoned.Id;
+        var log = new LogRecorder();
+
+        var act = () => DecisionJob(db, log).RunAsync(CancellationToken.None);
+
+        (await act.Should().ThrowAsync<AggregateException>()).Which.Message.Should().Contain("taraması 1 harekette düştü");
+        probe.Thrown.Should().Be(1);
+        log.Errors.Should().ContainSingle().Which.Message.Should().Contain(poisoned.Id.ToString());
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == poisoned.Id))
+            .Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), "düşen kayıt hiçbir şey yazmaz");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == next.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "düşen hareket sıradakini bekletmez");
+
+        probe.FailFor = null;
+        await DecisionJob(db, new LogRecorder()).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == poisoned.Id)).Decision
+            .Should().Be(PaymentMatchDecision.Awaiting, "sonraki koşu yeniden dener");
+    }
+
+    /// <summary>K5'in okuma sayacı, sınıf boyunca tek örnek. Tekil (singleton) kesmecidir: her yeni örnek EF'e yeni iç servis
+    /// sağlayıcı kurdurur (bağlamın <c>OnConfiguring</c>'i yüzünden iki), süreçte 20'yi aşan sağlayıcı
+    /// <c>ManyServiceProvidersCreatedWarning</c> ile düşer. Teorinin satırları aynı örneği paylaşır (sınıfın testleri sırayla koşar),
+    /// her test başta sıfırlar.</summary>
+    private static readonly TransactionReads Reads = new();
 
     /// <summary>İzlenen hareketin varlık olarak kaç kez okunduğunu sayar (izlenmeden okuma dahil): bir seçim sorgusu onu döndürdüyse
     /// okunmuştur. Kilitli satırı eşleştirici yine dokunmadan döndürdüğü için seçim sonuç durumunda görünmez; sayaç görünür kılar.</summary>
@@ -610,6 +904,14 @@ public sealed class BankMatchSweepJobTests
     {
         public Guid? Watch { get; set; }
         public int Count { get; private set; }
+
+        /// <summary>İzlenen hareketi ve sayacı sıfırlar (paylaşılan örnek, testin başında).</summary>
+        public TransactionReads Reset()
+        {
+            Watch = null;
+            Count = 0;
+            return this;
+        }
 
         public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
         {

@@ -1,5 +1,6 @@
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 
@@ -96,6 +97,54 @@ public static class PaymentRequestRules
     /// </summary>
     public static bool IsExpiredLease(PaymentRequestState state, DateTimeOffset? leaseUntil, DateTimeOffset now) =>
         state == PaymentRequestState.Sending && (leaseUntil is null || leaseUntil <= now);
+
+    /// <summary>
+    /// Kaydın okuyucuya görünen (etkin) hâli ve kapanış anı (§6.4 "Teslim kaydı olmadan dolan kira"; banka havalesi spec'i
+    /// 2026-10-10 §2.1 "etkin hâl"): süresi dolmuş <c>Sending</c> kira (<see cref="IsExpiredLease"/>) satırı yazılmadan
+    /// <c>Unconfirmed</c>'dır, kapanış anı kiranın dolduğu an (yoksa başlangıç); başka her kayıt olduğu gibi. Liste ucu ve
+    /// beklenti okuyucusu (banka havalesi S3a) aynı kuralı buradan çağırır.
+    /// </summary>
+    public static (PaymentRequestState State, DateTimeOffset? FinishedAt) EffectiveState(
+        PaymentRequestState state,
+        DateTimeOffset? leaseUntil,
+        DateTimeOffset startedAt,
+        DateTimeOffset? finishedAt,
+        DateTimeOffset now) =>
+        IsExpiredLease(state, leaseUntil, now)
+            ? (PaymentRequestState.Unconfirmed, leaseUntil ?? startedAt)
+            : (state, finishedAt);
+
+    /// <summary>
+    /// Kişinin siparişi mi (§6.4-f): müşterisi kişinin üyesi (<see cref="IsMemberCustomer"/>) ve sipariş toplama giriyor
+    /// (<see cref="Contributes"/>). <c>begin</c>'in sunucu toplamı (f), beklenti okuyucusu (banka havalesi S3a) ve kargo
+    /// adımı (S3d) "kişinin siparişi"ni aynı kuralla sayar; ikisi ayrışsaydı <c>begin</c>'in doğruladığı küme okumada
+    /// başka görünürdü.
+    /// </summary>
+    /// <param name="canonicalCustomerId">Siparişin <c>CustomerId</c>'si asıl kayda çözülmüş
+    /// (<c>CustomerIdResolver.CanonicalHexOfAsync</c>): kopyanın Id'siyle saklanmış sipariş de sayılır.</param>
+    /// <param name="guidMembers">Kişinin GUID'li üyeleri (asıl kayıtlar).</param>
+    /// <param name="rawMembers">Kişinin GUID'siz üyeleri, ordinal.</param>
+    /// <param name="order">Sipariş.</param>
+    public static bool IsPersonOrder(
+        string canonicalCustomerId, IReadOnlySet<Guid> guidMembers, IReadOnlySet<string> rawMembers, Order order) =>
+        IsMemberCustomer(canonicalCustomerId, guidMembers, rawMembers) && Contributes(order);
+
+    /// <summary>
+    /// <see cref="IsPersonOrder"/>'ın üyelik yarısı: GUID'li müşteri asıl kaydın Id'siyle GUID'li üyelerle, GUID'siz müşteri
+    /// ham Id'siyle ORDINAL eşleşir (sunucu GUID olmayan değeri aynen saklıyor; SQL'in harf duyarsız getirdiği aday bellekte
+    /// yeniden denetlenir).
+    /// </summary>
+    public static bool IsMemberCustomer(
+        string canonicalCustomerId, IReadOnlySet<Guid> guidMembers, IReadOnlySet<string> rawMembers) =>
+        PaymentPersonKey.TryParseGuid(canonicalCustomerId, out var id)
+            ? guidMembers.Contains(id)
+            : rawMembers.Contains(canonicalCustomerId);
+
+    /// <summary>
+    /// <see cref="IsPersonOrder"/>'ın katkı yarısı: sipariş hâlâ toplama giriyor (<see cref="LabelRules.Contribution"/>:
+    /// basılmış, iptal edilmemiş, geçici yedek değil); kişiden bağımsız (banka havalesi S3a planı Karar 8d).
+    /// </summary>
+    public static bool Contributes(Order order) => LabelRules.Contribution(order.ToLabelFacts()).Count == 1;
 
     /// <summary>Tutar: 0 ya da daha büyük, en çok iki ondalıklı, decimal(18,2)'ye sığar.</summary>
     public static bool IsMoney(decimal? value) =>

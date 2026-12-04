@@ -55,6 +55,7 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _factory.Hook.Disarm();
+        _factory.Queries.Disarm();
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
@@ -511,6 +512,48 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
             .Should().BeEquivalentTo([counted.Id, viaCopy.Id]);
     }
 
+    // ── Banka havalesi S3a: istekteki fiyat (f)'nin okumasından ───────────────
+
+    /// <summary>
+    /// Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): istekteki fiyat (f)'nin sunucu toplamını doğruladığı AYNI
+    /// okumadan yazılır. Siparişler kişi×kapsam kilidinin altında değildir: (h) fiyatı yeniden okusaydı (f)'den sonra
+    /// commit edilen bir fiyat düzeltmesi kayda girer, Σ <c>PriceAtRequest</c> = <c>ProductTotal</c> bozulurdu. Kanca
+    /// (f)'nin [Orders] okumasında kendini sonraki [Orders] okumasına kurar; o okuma olursa bir siparişin fiyatını ayrı
+    /// bir bağlamdan 999 yapar. Kanca hiç ateşlenmez, kayıt okunan fiyatları taşır.
+    /// </summary>
+    [Fact]
+    public async Task Siparis_okumasindan_sonra_degisen_fiyat_istekteki_fiyati_degistirmez()
+    {
+        var owner = Kit.NewId();
+        var first = await _kit.SeedOrderAsync(owner, 120m);
+        var second = await _kit.SeedOrderAsync(owner, 80m);
+        var armed = false;
+        var fired = false;
+        _factory.Queries.Arm(IsOrdersRead, () =>
+        {
+            armed = true;
+            _factory.Queries.Arm(IsOrdersRead, async () =>
+            {
+                fired = true;
+                await using var db = NewDb();
+                await db.Orders.Where(o => o.Id == first.Id)
+                    .ExecuteUpdateAsync(u => u.SetProperty(o => o.Price, 999m));
+            });
+            return Task.CompletedTask;
+        });
+
+        var lease = await BeginOkAsync(Kit.Body(Guid.NewGuid(), _pcA, owner, [owner], orderIds: [first.Id, second.Id],
+            productTotal: 200m));
+        _factory.Queries.Disarm();
+
+        armed.Should().BeTrue("(f)'nin sipariş okuması kancayı kurmalı");
+        fired.Should().BeFalse("istekteki fiyat (f)'nin okumasından yazılır, siparişler yeniden okunmaz");
+        var record = await _kit.RecordAsync(lease.RecordId);
+        record!.RecordOrders.ToDictionary(o => o.OrderId, o => o.PriceAtRequest).Should().BeEquivalentTo(
+            new Dictionary<Guid, decimal?> { [first.Id] = 120m, [second.Id] = 80m });
+        record.RecordOrders.Sum(o => o.PriceAtRequest).Should().Be(record.ProductTotal);
+    }
+
     // ── §10.1-28 (begin): mod Off ─────────────────────────────────────────────
 
     /// <summary>§10.1-28, §15-54: mod Off'ta <c>begin</c> SQL Server'da da 409 <c>mode-off</c>; kayıt yok, kalp atışı
@@ -578,6 +621,10 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
 
     private static List<Guid> PriorIds(System.Text.Json.JsonElement problem) =>
         problem.GetProperty("priors").EnumerateArray().Select(p => p.GetProperty("id").GetGuid()).ToList();
+
+    /// <summary>Sipariş tablosunun okuması; ad köşeli parantezle eşlenir (<c>[PaymentRequestRecordOrders]</c>
+    /// değil).</summary>
+    private static bool IsOrdersRead(string sql) => sql.Contains("[Orders]", StringComparison.Ordinal);
 
     /// <summary>İki istekten tam olarak biri kirayı yazdı, öbürü 409 <c>in-progress-elsewhere</c> ile kazananı gördü; tek
     /// Sending satırı.</summary>
@@ -730,11 +777,15 @@ public sealed class PaymentRequestBeginRelationalTests : IAsyncLifetime
     {
         public RivalHook Hook { get; } = new(connectionString);
 
+        /// <summary>Sıralı okuma kancası (<see cref="ReadQueryHook"/>): kurulmadıkça etkisiz.</summary>
+        public ReadQueryHook Queries { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(Hook, Queries);
     }
 }

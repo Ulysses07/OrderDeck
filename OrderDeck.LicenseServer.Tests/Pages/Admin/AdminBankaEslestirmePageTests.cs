@@ -640,6 +640,42 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Sayfa_karar_katmani_mesajini_gosterir()
+    {
+        // Karar katmanındaki satır (Decision ≠ None; tasarım §4.4, S3a planı Karar 12): karar anı boş soru. Elle eşleme ve kaldırma
+        // servisin DecisionLayerMessage'ını hata şeridinde gösterir; satır değişmez, denetim (BankMatchManual, BankMatchUnmatch)
+        // yazılmaz.
+        var (lic, txId, wpfId) = await SeedAsync();
+        PaymentMatch before;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var at = DateTimeOffset.UtcNow.AddMinutes(-30);
+            db.PaymentMatches.Add(new PaymentMatch { Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = txId,
+                Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1, Status = PaymentMatchStatus.Proposed,
+                ProposedWpfCustomerId = wpfId, Layer = PaymentMatchLayer.NameAmount, Confidence = PaymentMatcher.NameConfidence,
+                Evidence = "name:2", MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = at, UpdatedAt = at });
+            await db.SaveChangesAsync();
+            before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == txId);
+        }
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+        var path = PathFor(lic);
+
+        foreach (var handler in new[] { "ManualMatch", "Unmatch" })
+        {
+            var post = await PostAsync(client, handler, lic, txId, customerId: handler == "ManualMatch" ? wpfId : null);
+
+            post.StatusCode.Should().Be(HttpStatusCode.Redirect, handler);
+            (await ToastAsync(client, path, "danger")).Should().Be(PaymentMatchReconciler.DecisionLayerMessage, handler);
+            (await MatchAsync(txId)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction), $"{handler}: satır değişmez");
+        }
+        using var verify = _factory.Services.CreateScope();
+        (await verify.ServiceProvider.GetRequiredService<LicenseDbContext>().AuditLogs.AsNoTracking()
+                .CountAsync(a => a.TargetType == AuditTargets.BankTransaction && a.TargetId == txId.ToString()))
+            .Should().Be(0, "reddedilen elle eşleme ve kaldırma denetim yazmaz");
+    }
+
+    [Fact]
     public async Task Ham_JSON_ve_hashler_sayfaya_cikmaz_karsi_IBAN_yalniz_maskeli()
     {
         var (lic, _, _) = await SeedAsync();

@@ -33,14 +33,16 @@ public sealed class PaymentRequestBackfillTests : IClassFixture<ApiFactory>, ICl
 
     private static readonly DateTimeOffset At = DateTimeOffset.UtcNow.AddDays(-20);
 
-    /// <summary>Kaydın yazılabilir bütün alanları, üye ve sipariş kümeleri sıralı metin olarak (değer eşitliği).</summary>
+    /// <summary>Kaydın yazılabilir bütün alanları, üye ve sipariş kümeleri (siparişin istekteki fiyatıyla) sıralı metin
+    /// olarak (değer eşitliği).</summary>
     private static string Snapshot(PaymentRequestRecord r) => string.Join("|",
         r.LicenseId, r.PersonKey, Convert.ToHexString(r.PersonKeyHash), r.ScopeKey, r.OwnerWpfCustomerId, r.ReplicaId,
         r.MachineName, r.Kind, r.State, r.ProductTotal, r.TotalBeforeBalance, r.NetAmount, r.AppliedAmount,
-        r.FullyFromBalance, r.ShippingSettingsVersion, Convert.ToHexString(r.RequestHash), r.StartedAt.UtcTicks,
-        r.LeaseUntil?.UtcTicks, r.FinishedAt?.UtcTicks, r.Version,
+        r.FullyFromBalance, r.ShippingSettingsVersion, r.ShippingThresholdAtRequest, r.ShippingFeeAtRequest,
+        r.RecipientPaysAtRequest, Convert.ToHexString(r.RequestHash), r.StartedAt.UtcTicks, r.LeaseUntil?.UtcTicks,
+        r.FinishedAt?.UtcTicks, r.Version,
         string.Join(",", r.Members.Select(m => m.WpfCustomerId).Order(StringComparer.Ordinal)),
-        string.Join(",", r.RecordOrders.Select(o => o.OrderId).Order()));
+        string.Join(",", r.RecordOrders.OrderBy(o => o.OrderId).Select(o => $"{o.OrderId}:{o.PriceAtRequest}")));
 
     // ── Yazım ────────────────────────────────────────────────────────────────
 
@@ -399,6 +401,53 @@ public sealed class PaymentRequestBackfillTests : IClassFixture<ApiFactory>, ICl
         var saved = (await kit.RecordsAsync()).Should().ContainSingle().Subject;
         saved.NetAmount.Should().Be(10m);
         saved.Members.Select(m => m.WpfCustomerId).Should().BeEquivalentTo([owner, extra]);
+    }
+
+    // ── İstekteki fiyat ve kargo değerleri (banka havalesi S3a) ──────────────
+
+    /// <summary>
+    /// (koruma) Banka havalesi spec'i 2026-10-10 §4.6.1-2 (S3a): istekteki fiyatı ve kargo değerlerini yalnız kiranın
+    /// ilk yazımı yazar. <c>begin</c>'in yeniden oynatması ikinci satır yazmaz, kayda dokunmaz (arada ayar ve fiyat
+    /// değişse de); geri doldurma (kirasız kayıt) dördünü de boş bırakır: istek anındaki değer bilinemez, kirasız
+    /// kaydın tutarı ve kümesi doğrulanmadı.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_oynatma_ve_geri_doldurma_yeni_alanlari_yazmaz()
+    {
+        var kit = await Kit.CreateAsync(_configured);
+        await kit.SeedShippingAsync(2, threshold: 500m, fee: 40m);
+        var owner = Kit.NewId();
+        var order = await kit.SeedOrderAsync(owner, 120m);
+        var lease = Kit.Body(Guid.NewGuid(), Guid.NewGuid(), owner, [owner], orderIds: [order.Id], productTotal: 120m,
+            totalBeforeBalance: 160m, shippingSettingsVersion: 2);
+        var leaseId = (Guid)lease["recordId"]!;
+        var begin = await kit.BeginAsync(lease);
+        begin.StatusCode.Should().Be(HttpStatusCode.OK, await begin.Content.ReadAsStringAsync());
+        var written = Snapshot((await kit.RecordAsync(leaseId))!);
+        await kit.Sales.WithDbAsync(async db =>
+        {
+            var settings = (await db.LicenseShippingSettings.FindAsync(kit.LicenseId))!;
+            settings.FreeShippingThreshold = 1000m;
+            settings.ShippingFee = 60m;
+            settings.Version = 3;
+            (await db.Orders.FindAsync(order.Id))!.Price = 150m;
+        });
+
+        var replay = await kit.BeginAsync(lease);
+        var backfilled = Guid.NewGuid();
+        var backfill = await kit.BackfillAsync(Kit.BackfillBody(Guid.NewGuid(),
+            Kit.BackfillItem(backfilled, owner, [owner], At, orderIds: [order.Id], netAmount: 150m)));
+
+        replay.StatusCode.Should().Be(HttpStatusCode.OK, await replay.Content.ReadAsStringAsync());
+        Snapshot((await kit.RecordAsync(leaseId))!).Should().Be(written, "yeniden oynatma hiçbir şey yazmaz");
+        backfill.StatusCode.Should().Be(HttpStatusCode.OK, await backfill.Content.ReadAsStringAsync());
+        (await kit.RecordsAsync()).Select(r => r.Id)
+            .Should().BeEquivalentTo([leaseId, backfilled], "ikinci kira satırı yok");
+        var record = await kit.RecordAsync(backfilled);
+        record!.Kind.Should().Be(PaymentRequestKind.Record);
+        (record.ShippingThresholdAtRequest, record.ShippingFeeAtRequest, record.RecipientPaysAtRequest)
+            .Should().Be(((decimal?)null, (decimal?)null, (bool?)null));
+        record.RecordOrders.Should().ContainSingle().Which.PriceAtRequest.Should().BeNull();
     }
 
     // ── Kapılar ──────────────────────────────────────────────────────────────

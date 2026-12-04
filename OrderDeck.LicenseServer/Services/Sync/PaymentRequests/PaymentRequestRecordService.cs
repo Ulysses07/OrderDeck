@@ -286,12 +286,14 @@ public sealed class PaymentRequestRecordService
 
     /// <summary>
     /// Süresi dolmuş <c>Sending</c> kira (<c>LeaseUntil ≤ şimdi</c>; <c>begin</c>'in c adımıyla aynı kural)
-    /// <c>Unconfirmed</c>, kapanış anı kiranın dolduğu an; başka her kayıt olduğu gibi.
+    /// <c>Unconfirmed</c>, kapanış anı kiranın dolduğu an; başka her kayıt olduğu gibi. Kural ortaktır
+    /// (<see cref="PaymentRequestRules.EffectiveState"/>): banka havalesinin beklenti okuyucusu da aynı etkin hâli görür.
     /// </summary>
-    private static EffectiveRecord Effective(PaymentRequestRecord record, DateTimeOffset now) =>
-        IsExpiredLease(record.State, record.LeaseUntil, now)
-            ? new EffectiveRecord(record, PaymentRequestState.Unconfirmed, record.LeaseUntil ?? record.StartedAt)
-            : new EffectiveRecord(record, record.State, record.FinishedAt);
+    private static EffectiveRecord Effective(PaymentRequestRecord record, DateTimeOffset now)
+    {
+        var (state, finishedAt) = EffectiveState(record.State, record.LeaseUntil, record.StartedAt, record.FinishedAt, now);
+        return new EffectiveRecord(record, state, finishedAt);
+    }
 
     // ── backfill ───────────────────────────────────────────────────────────
 

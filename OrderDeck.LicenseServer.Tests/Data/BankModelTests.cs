@@ -445,4 +445,24 @@ public sealed class BankModelTests
         var p = DesignModel().FindEntityType(entity)!.FindProperty(property)!;
         (p.GetPrecision(), p.GetScale()).Should().Be(((int?)18, (int?)2));
     }
+
+    /// <summary>İstekteki fiyat ve kargo değerleri (S3a; spec §4.6.1-2, §14): değeri <c>begin</c> yazar, boş = S3a öncesi kira,
+    /// kirasız kayıt ya da geri alma penceresi; eşik ve ücret istek anında kargo kapalıyken de boş. Geri doldurma yok: S3a öncesi
+    /// kayıtta değer bilinemez.</summary>
+    [Theory]
+    [InlineData(typeof(PaymentRequestRecordOrder), nameof(PaymentRequestRecordOrder.PriceAtRequest))]
+    [InlineData(typeof(PaymentRequestRecord), nameof(PaymentRequestRecord.ShippingThresholdAtRequest))]
+    [InlineData(typeof(PaymentRequestRecord), nameof(PaymentRequestRecord.ShippingFeeAtRequest))]
+    public void Istekteki_fiyat_ve_kargo_tutarlari_bos_olabilir_18_2_saklanir(Type entity, string property)
+    {
+        var p = SqlServerDesignModel().FindEntityType(entity)!.FindProperty(property)!;
+        (p.IsNullable, p.GetPrecision(), p.GetScale()).Should().Be((true, (int?)18, (int?)2));
+    }
+
+    /// <summary>Boş <c>RecordId</c>'yi S3d yazar; boş bırakılabilmesi ondan önce gelir, yoksa S3d geri alınınca önceki imaj S3d'nin
+    /// yazdığı satırda düşerdi (spec §14).</summary>
+    [Fact]
+    public void Adim_siparisinin_istek_kaydi_bos_olabilir() =>
+        SqlServerDesignModel().FindEntityType(typeof(PaymentShipmentStepOrder))!
+            .FindProperty(nameof(PaymentShipmentStepOrder.RecordId))!.IsNullable.Should().BeTrue();
 }

@@ -615,7 +615,7 @@ internal static class BankDecisionsS2aMigrationScenario
         State = PaymentShipmentStepState.Waiting, CreatedAt = DateTimeOffset.UtcNow, StateChangedAt = DateTimeOffset.UtcNow,
     };
 
-    private static async Task<Guid> InsertAccountAsync(SqlConnection conn)
+    internal static async Task<Guid> InsertAccountAsync(SqlConnection conn)
     {
         var id = Guid.NewGuid();
         await ExecAsync(conn, """
@@ -627,7 +627,7 @@ internal static class BankDecisionsS2aMigrationScenario
         return id;
     }
 
-    private static async Task<Guid> InsertPreS2aLicenseAsync(SqlConnection conn, Guid accountId)
+    internal static async Task<Guid> InsertPreS2aLicenseAsync(SqlConnection conn, Guid accountId)
     {
         var id = Guid.NewGuid();
         var now = DateTimeOffset.UtcNow;
@@ -704,7 +704,7 @@ internal static class BankDecisionsS2aMigrationScenario
         return stamps;
     }
 
-    private static async Task<List<string>> ColumnsAsync(SqlConnection conn, string table)
+    internal static async Task<List<string>> ColumnsAsync(SqlConnection conn, string table)
     {
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @t";
