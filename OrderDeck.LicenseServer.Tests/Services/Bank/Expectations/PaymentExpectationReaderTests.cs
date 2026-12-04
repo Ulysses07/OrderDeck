@@ -22,18 +22,20 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Expectations;
 /// borç ve <c>OrderSetReliable</c> (Görev 7); tutar kuralının ölçüm için ayrıca verilen kendi seçimi (§2.6, §11.4). Kayıt
 /// varsayılanı Görev 4'ünki: üç sipariş 100'den ve ücret 80
 /// (PT 300, TBB 380, Net 380; istekte eşik 500, ücret 80, alıcı-öder false); yayın s0'da başlar, ilk istek t1 = s0 + 1 sa.
-/// Kişi aynı üretilmiş <c>GroupId</c>'deki IG ve TT satırıdır, okuma IG'den yapılır. Tahsisi ilk S3b, adımı S3d yazar;
-/// burada testler tohumlar. InMemory; sorguların SQL'e çevrilmesi <see cref="PaymentExpectationReaderRelationalTests"/>'te.
+/// Kişi aynı üretilmiş <c>GroupId</c>'deki IG ve TT satırıdır, okuma IG'den yapılır. Tahsisi yazıcı
+/// (<see cref="PaymentAllocationWriter"/>, S3b), adımı S3d yazar; burada testler tohumlar. Tahsis görüntüsü (S3b planı Görev 6)
+/// burada, birimleri ve yazıcı <see cref="PaymentAllocationWriterTests"/>'te (aynı <see cref="Kit"/>). InMemory; sorguların SQL'e
+/// çevrilmesi <see cref="PaymentExpectationReaderRelationalTests"/>'te.
 /// </summary>
 public sealed class PaymentExpectationReaderTests
 {
     /// <summary>Yayının başlangıcı (s0).</summary>
-    private static readonly DateTimeOffset S0 = new(2026, 11, 2, 20, 0, 0, TimeSpan.FromHours(3));
+    internal static readonly DateTimeOffset S0 = new(2026, 11, 2, 20, 0, 0, TimeSpan.FromHours(3));
 
     /// <summary>Okuma anı: bütün isteklerden sonra, hiçbirinin süresi geçmemiş.</summary>
-    private static readonly DateTimeOffset Now = S0.AddDays(1);
+    internal static readonly DateTimeOffset Now = S0.AddDays(1);
 
-    private static DateTimeOffset T(double hours) => S0.AddHours(hours);
+    internal static DateTimeOffset T(double hours) => S0.AddHours(hours);
 
     /// <summary>
     /// "En yeni" istek anına göredir, <c>FinishedAt</c>'e göre değil (§2.1): A t1'de istenip t3'te bitirildi (geç
@@ -1001,6 +1003,111 @@ public sealed class PaymentExpectationReaderTests
         }
     }
 
+    /// <summary>
+    /// Tahsis görüntüsü (S3b planı Görev 6, Karar 8, 17): okunan her kayıt bir tahsis satırıdır, birimi kişi×kapsamdır (yayının
+    /// Guid'iyle normalleştirilmiş kapsam). D (t1) ve ondan yeni U (t2, <c>Unconfirmed</c>) aynı birimdedir. Kapsamın vazgeçilmiş
+    /// X'i (t1,5) geri alınmamış tahsisi (100) yüzünden okunur; tahsisi birimin parası gelmiş tutarındadır, kendisi satır değildir
+    /// ve jetonlara girmez. Jetonlar okunan sürümledir (D 3, U 1). Birleştir/Ayır kapsamında (A {o1, o2}, B {o3}; §2.1) birim
+    /// kayıttır: iki ayrı birim, ikisinin de jetonları kapsamın iki kaydı.
+    /// </summary>
+    [Fact]
+    public async Task Tahsis_goruntusu_birimleri_ve_kapsamin_vazgecilmemis_kayitlari()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var d = k.AddLease(orders, T(1));
+        var x = k.AddLease(orders, T(1.5), state: PaymentRequestState.Sending, leaseUntil: T(1.5).AddMinutes(2));
+        k.Allocate(x, 100m, T(1.6));
+        k.Abandon(x, T(1.7));
+        var u = k.AddLease(orders, T(2), state: PaymentRequestState.Unconfirmed);
+        k.SetVersion(d, 3);
+        var scope = Kit.SessionScope(k.Stream);
+
+        var p = await k.ReadAsync(Now);
+
+        p.Allocation.Select(r => (r.RecordId, r.UnitKey)).Should().Equal(new[] { (d, scope), (u, scope) },
+            "okunan her kayıt bir satırdır, D ile U aynı kişi×kapsam birimi; vazgeçilmiş X satır değildir");
+        Allocation(p, d).Should().BeEquivalentTo(new
+        {
+            RequestedAt = T(1), Session = true, Effective = 380m, NetAmount = 380m, Paid = 100m, Remaining = 280m,
+            Eligible = false, OnlySetChanged = false, Expired = false, Listed = true,
+        }, "vazgeçilmiş kaydın tahsisi kişi×kapsamındır; kendisinden yeni Unconfirmed varken D güvenilmez");
+        Allocation(p, u).Should().BeEquivalentTo(new { RequestedAt = T(2), Paid = 100m, Remaining = 280m, Listed = true });
+        p.Tokens.Keys.Should().BeEquivalentTo(new[] { scope });
+        p.Tokens[scope].Should().Equal(new[] { new RecordToken(d, 3), new RecordToken(u, 1) },
+            "jetonlar kapsamın vazgeçilmemiş kayıtlarıdır, okunan sürümle");
+
+        var stream = k.AddStream(T(3));
+        var (o1, o2, o3) = (k.AddOrder(stream: stream), k.AddOrder(stream: stream), k.AddOrder(stream: stream));
+        var a = k.AddLease([o1, o2], T(3.5), scope: Kit.SessionScope(stream), threshold: null, fee: null);
+        var b = k.AddLease([o3], T(4), scope: Kit.SessionScope(stream), threshold: null, fee: null);
+
+        p = await k.ReadAsync(Now);
+
+        var (unitA, unitB) = (Allocation(p, a).UnitKey, Allocation(p, b).UnitKey);
+        unitA.Should().NotBe(unitB, "Birleştir/Ayır kapsamında birim kayıttır");
+        new[] { unitA, unitB }.Should().NotContain(Kit.SessionScope(stream));
+        (Allocation(p, a).Remaining, Allocation(p, b).Remaining).Should().Be(((decimal?)200m, (decimal?)100m),
+            "kalan kayıt düzeyindedir");
+        p.Tokens[unitA].Should().Equal(new[] { new RecordToken(a, 1), new RecordToken(b, 1) },
+            "kayıt biriminin jetonları da kapsamın vazgeçilmemiş bütün kayıtlarıdır");
+        p.Tokens[unitB].Should().Equal(p.Tokens[unitA]);
+        p.Tokens[scope].Should().Equal(new RecordToken(d, 3), new RecordToken(u, 1));
+    }
+
+    /// <summary>
+    /// Kapanmış isteğin geri alınabilir tahsisi salt okunur gelir (tasarım §4.2, §6 <c>requests</c>; S3b planı Görev 6, Karar
+    /// 17): okunan kapsamlarda kalanı 0 ya da altında ve süresi geçmemiş kayıtların birimindeki geri alınmamış, ödemesi banka
+    /// kaynaklı olmayan <c>Payment</c> tahsisleri, listede olsun olmasın. Dönenler: R1 (kalan 0, bağsız siparişli, listede
+    /// "ödenmiş görünüyor"), R2 (bir iptalden sonra 380 ödenmiş küçülmüş kayıt, kalan −100; tahsisin ödemesi S3b öncesi dekont,
+    /// onay kaynağı boş) ve R3 (kalan 0, siparişleri tahsisten sonra bağlandı: listede değil). Dönmeyenler: R1'in geri alınmış
+    /// tahsisi, süresi geçmiş R4'ünki, "Evet"le onaylanmış ödemenin (banka kaynaklı) kapattığı R5'inki ve kalanı açık R6'nın
+    /// kısmi tahsisi.
+    /// </summary>
+    [Fact]
+    public async Task Kapanmis_istegin_dekont_tahsisi_salt_okunur_banka_tahsisi_degil()
+    {
+        using var k = new Kit();
+        var r1 = k.AddLeaseInNewStream(T(1));
+        var reversed = k.Allocate(r1, 50m, T(1.2), payment: k.AddPayment(PaymentApprovalSource.ReceiptHuman, 50m, T(1.2)));
+        k.Reverse(reversed, T(1.3));
+        var closedR1 = k.Allocate(r1, 300m, T(1.5), payment: k.AddPayment(PaymentApprovalSource.ReceiptHuman, 300m, T(1.5)));
+
+        var shrunk = k.AddStream(T(2));
+        var shrunkOrders = new[] { k.AddOrder(stream: shrunk), k.AddOrder(stream: shrunk), k.AddOrder(stream: shrunk) };
+        var r2 = k.AddLease(shrunkOrders, T(2.5), scope: Kit.SessionScope(shrunk));
+        k.Cancel(shrunkOrders[0], T(2.6));
+        var closedR2 = k.Allocate(r2, 380m, T(2.7), payment: k.AddPayment(source: null, 380m, T(2.7)));
+
+        var r3 = k.AddLeaseInNewStream(T(3));
+        var closedR3 = k.Allocate(r3, 300m, T(3.5), payment: k.AddPayment(PaymentApprovalSource.ReceiptHuman, 300m, T(3.5)));
+        foreach (var order in k.OrdersOf(r3)) k.Bind(order, T(3.6));
+
+        var r4 = k.AddLeaseInNewStream(S0.AddDays(-20));
+        k.Allocate(r4, 300m, S0.AddDays(-19),
+            payment: k.AddPayment(PaymentApprovalSource.ReceiptHuman, 300m, S0.AddDays(-19)));
+
+        var r5 = k.AddLeaseInNewStream(T(4));
+        k.Allocate(r5, 300m, T(4.5), payment: k.AddPayment(PaymentApprovalSource.BankHuman, 300m, T(4.5)));
+
+        var r6 = k.AddLeaseInNewStream(T(5));
+        k.Allocate(r6, 100m, T(5.5), payment: k.AddPayment(PaymentApprovalSource.ReceiptHuman, 100m, T(5.5)));
+
+        var p = await k.ReadAsync(Now);
+
+        p.Closed.Should().Equal(
+            new ReversibleAllocation(closedR1.Id, r1, PaymentAllocationKind.Payment, 300m),
+            new ReversibleAllocation(closedR2.Id, r2, PaymentAllocationKind.Payment, 380m),
+            new ReversibleAllocation(closedR3.Id, r3, PaymentAllocationKind.Payment, 300m));
+        Row(p, r1).Should().BeEquivalentTo(new { Remaining = 0m, PaidLooking = true }, "kapattığı istek listede kalır");
+        Row(p, r2).Should().BeEquivalentTo(new { Effective = 280m, Remaining = -100m, OverpaidLooking = true });
+        p.Rows.Should().NotContain(r => r.RecordId == r3, "siparişleri bağlı kapanmış istek listelenmez");
+        Allocation(p, r3).Should().BeEquivalentTo(new { Remaining = 0m, Listed = false });
+        Allocation(p, r4).Should().BeEquivalentTo(new { Remaining = 0m, Expired = true }, "süresi geçmiş kaydınki dönmez");
+        Allocation(p, r5).Remaining.Should().Be(0m, "banka kaynaklı ödemenin tahsisi yalnız havalenin geri alınmasıyla");
+        Allocation(p, r6).Remaining.Should().Be(200m, "kalanı açık istek kapanmamıştır");
+    }
+
     /// <summary>Okuyucu DI kapsamından çözülür (kapsamlı bağımlılıkları ve <c>IOptions&lt;BankOptions&gt;</c>).</summary>
     [Fact]
     public void Okuyucu_DI_kapsamindan_cozulur()
@@ -1013,6 +1120,10 @@ public sealed class PaymentExpectationReaderTests
 
     private static ExpectationRow Row(PersonExpectations expectations, Guid record) =>
         expectations.Rows.Should().ContainSingle(r => r.RecordId == record).Which;
+
+    /// <summary>Kaydın tahsis görüntüsündeki satırı (<see cref="PersonExpectations.Allocation"/>).</summary>
+    internal static AllocationRow Allocation(PersonExpectations expectations, Guid record) =>
+        expectations.Allocation.Should().ContainSingle(r => r.RecordId == record).Which;
 
     /// <summary>Varsayılan seçim verilen kayıtlardır, istek anı sırasıyla: <see cref="PersonExpectations.Chosen"/> ve
     /// <c>Selected</c> satırlar aynı kayıtlar (kayıt verilmezse ikisi de boş).</summary>
@@ -1036,9 +1147,10 @@ public sealed class PaymentExpectationReaderTests
 
     /// <summary>
     /// Tek lisanslı InMemory dünyası: kişi (IG ve TT aynı üretilmiş <c>GroupId</c>'de), başka bir kişinin satırı ve s0'da
-    /// başlayan yayın. Kimlik alanları üretilir, kişisel veri yok. Her yazım hemen kaydedilir; okuyucu izlemesiz okur.
+    /// başlayan yayın. Kimlik alanları üretilir, kişisel veri yok. Her yazım hemen kaydedilir; okuyucu izlemesiz okur. Yazıcı
+    /// testleri (<see cref="PaymentAllocationWriterTests"/>) aynı dünyayı ve bağlamı (<see cref="Db"/>) kullanır.
     /// </summary>
-    private sealed class Kit : IDisposable
+    internal sealed class Kit : IDisposable
     {
         /// <summary>Okumanın varsayılan havale tutarı: tutar kuralı ve seçim buna göredir (Görev 7); Görev 6'nın testleri
         /// onları okumaz.</summary>
@@ -1069,6 +1181,9 @@ public sealed class PaymentExpectationReaderTests
 
         /// <summary>Varsayılan yayın (s0).</summary>
         public Guid Stream { get; }
+
+        /// <summary>Dünyanın bağlamı: yazıcı tahsisi ve jetonu bunun izleyicisine yazar, test kaydeder.</summary>
+        public LicenseDbContext Db => _db;
 
         public static string SessionScope(Guid stream) => $"{PaymentRequestRules.SessionScopePrefix}{stream:N}";
 
@@ -1248,15 +1363,17 @@ public sealed class PaymentExpectationReaderTests
             o.ShipmentSetAt = null;
         });
 
-        /// <summary>Tahsis (kaydeder). Ödemesi tohumlanmaz: okuyucu tahsisin ödemesini okumaz; §5-6(c)'nin onaylı ödemesi
-        /// <see cref="AddApprovedPayment"/> ile ayrıca eklenir.</summary>
+        /// <summary>Tahsis (kaydeder; izlenen satırı döner). Ödeme verilmezse tohumlanmaz: okuyucu tahsisin ödemesine yalnız
+        /// salt okunur tahsis satırı için bakar (banka kaynaklı mı), ödemesiz tahsis banka kaynaklı sayılmaz. §5-6(c)'nin onaylı
+        /// ödemesi <see cref="AddApprovedPayment"/> ile ayrıca eklenir.</summary>
         public PaymentExpectationAllocation Allocate(
-            Guid record, decimal amount, DateTimeOffset at, PaymentAllocationKind kind = PaymentAllocationKind.Payment)
+            Guid record, decimal amount, DateTimeOffset at, PaymentAllocationKind kind = PaymentAllocationKind.Payment,
+            Payment? payment = null)
         {
             var allocation = new PaymentExpectationAllocation
             {
                 Id = Guid.NewGuid(), LicenseId = LicenseId,
-                PaymentId = kind == PaymentAllocationKind.Payment ? Guid.NewGuid() : null,
+                PaymentId = kind == PaymentAllocationKind.Payment ? payment?.Id ?? Guid.NewGuid() : null,
                 ExpectationId = record, Kind = kind, Amount = amount, CreatedAt = at,
             };
             _db.PaymentExpectationAllocations.Add(allocation);
@@ -1327,6 +1444,21 @@ public sealed class PaymentExpectationReaderTests
         {
             payment.ApprovedAt = at;
             _db.SaveChanges();
+        }
+
+        /// <summary>Onaylı, müşterisiz ödeme (kaydeder), verilen onay kaynağıyla: tahsisin ödemesi olarak (<see cref="Allocate"/>);
+        /// müşterisiz olduğu için §5-6(c)'nin izine girmez.</summary>
+        public Payment AddPayment(PaymentApprovalSource? source, decimal amount, DateTimeOffset approvedAt)
+        {
+            var payment = new Payment
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, Amount = amount, PaidAt = approvedAt,
+                ReferansNo = $"r-{Guid.NewGuid():N}", Status = PaymentStatus.Approved, ApprovalSource = source,
+                ApprovedAt = approvedAt, CreatedAt = approvedAt, UpdatedAt = approvedAt,
+            };
+            _db.Payments.Add(payment);
+            _db.SaveChanges();
+            return payment;
         }
 
         public void ChangeShippingSettings(decimal threshold, decimal fee)

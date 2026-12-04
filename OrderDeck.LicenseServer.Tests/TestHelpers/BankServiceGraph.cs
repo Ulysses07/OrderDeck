@@ -35,8 +35,8 @@ internal static class BankServiceGraph
         return (matcher, reconciler, decisions, sweep);
     }
 
-    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder). Bağlam ve günlük
-    /// çağıranındır.</summary>
+    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı
+    /// dahil (S3b). Bağlam ve günlük çağıranındır.</summary>
     public static IServiceCollection AddTo(IServiceCollection services)
     {
         services.AddOptions<BankOptions>();
@@ -47,6 +47,7 @@ internal static class BankServiceGraph
         services.AddScoped<PaymentMatchReconciler>();
         services.AddScoped<BankPaymentTraces>();
         services.AddScoped<PaymentExpectationReader>();
+        services.AddScoped<PaymentAllocationWriter>();
         services.AddScoped<BankPaymentDecisionService>();
         services.AddScoped<BankMatchSweepJob>();
         return services;
