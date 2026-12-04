@@ -597,7 +597,7 @@ internal static class BankDecisionsS2aMigrationScenario
 
     internal static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
-    private static CustomerIbanMemory Memory(Guid licenseId, Guid customerId, string ibanHash, Guid? sourceId = null) => new()
+    internal static CustomerIbanMemory Memory(Guid licenseId, Guid customerId, string ibanHash, Guid? sourceId = null) => new()
     {
         Id = Guid.NewGuid(), LicenseId = licenseId, WpfCustomerId = customerId, IbanHash = ibanHash, IbanMasked = "TR**",
         LearnedFrom = IbanMemorySource.HumanApproval, SourceBankTransactionId = sourceId, CreatedAt = DateTimeOffset.UtcNow,
@@ -750,7 +750,7 @@ internal static class BankDecisionsS2aMigrationScenario
         return keys;
     }
 
-    private static async Task<SqlException> SqlErrorAsync(Func<Task> act)
+    internal static async Task<SqlException> SqlErrorAsync(Func<Task> act)
     {
         var thrown = await Record.ExceptionAsync(act);
         var error = (thrown is DbUpdateException update ? update.InnerException : thrown) as SqlException;

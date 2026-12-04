@@ -21,9 +21,12 @@ public enum PaymentAllocationKind
 /// Bir beklentinin, yani ödeme isteği kaydının kapatılan tutarı (banka havalesi spec'i 2026-10-10 §2.2). Bir ödeme birden
 /// çok beklentiyi, bir beklenti birden çok ödemeyi kapatabilir. Geri alma satırı silmez, <see cref="ReversedAt"/> yazar.
 ///
+/// <para><see cref="ReversedAt"/> eşzamanlılık jetonudur (S3b planı Karar 17, 20): aynı tahsisi geri alan iki yol (onayın
+/// geri alınması, tek tahsisin geri alınması) satırda çarpışır, kaybedenin kaydı düşer. Özgün değer boştur, kazanan doldurur;
+/// başka alan jeton değildir.</para>
+///
 /// <para>Tek FK ödemeyedir (kaskad). Licenses'a FK yoktur: ikinci kaskad yolunu SQL Server reddeder (1785). Ödemesiz satır
-/// bu yüzden lisans silmesinde kaskadla gitmez, onu yayıncı silmesi açıkça siler (S4). S2a'da hiçbir kod okumaz ve
-/// yazmaz.</para>
+/// bu yüzden lisans silmesinde kaskadla gitmez, onu yayıncı silmesi açıkça siler (S4).</para>
 /// </summary>
 public sealed class PaymentExpectationAllocation
 {

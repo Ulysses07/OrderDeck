@@ -1385,10 +1385,8 @@ public class LicenseDbContext : DbContext
         {
             b.HasKey(m => m.Id);
             b.HasOne(m => m.License).WithMany().HasForeignKey(m => m.LicenseId).OnDelete(DeleteBehavior.Cascade);
-            // Bir IBAN aynı anda tek müşteriye ait olabilir.
-            b.HasIndex(m => new { m.LicenseId, m.IbanHash }).IsUnique();
-            // Üstteki dar indeks S3b'de düşer, o zamana dek iki müşteriye eşzamanlı öğretmenin tek hakemidir. Sonra bir IBAN
-            // birden çok müşteriye bağlanabilir (spec 2026-10-10 §2.5); tekil olan bu geniş indekstir.
+            // Bir IBAN birden çok müşteriye bağlanabilir (spec 2026-10-10 §2.5); tekil olan bu geniş indekstir. Dar tekil
+            // (LicenseId, IbanHash) BankSharedIbanS3b göçüyle düştü.
             b.HasIndex(m => new { m.LicenseId, m.IbanHash, m.WpfCustomerId }).IsUnique();
             b.HasIndex(m => new { m.LicenseId, m.WpfCustomerId });
             b.Property(m => m.IbanHash).HasMaxLength(64).IsRequired();
@@ -1452,6 +1450,8 @@ public class LicenseDbContext : DbContext
             b.HasOne(a => a.Payment).WithMany().HasForeignKey(a => a.PaymentId).OnDelete(DeleteBehavior.Cascade);
             b.Property(a => a.Kind).HasConversion<string>().HasMaxLength(16).IsRequired();
             b.Property(a => a.Amount).HasPrecision(18, 2);
+            // Geri alma jetonu: aynı tahsisi geri alan iki yol satırda çarpışır (özgün değer boş, kazanan doldurur).
+            b.Property(a => a.ReversedAt).IsConcurrencyToken();
             b.HasIndex(a => new { a.LicenseId, a.ExpectationId });
             b.ToTable(tb => tb.HasCheckConstraint("CK_PaymentExpectationAllocations_Kind_Payment",
                 "([Kind] = N'Payment' AND [PaymentId] IS NOT NULL) OR ([Kind] <> N'Payment' AND [PaymentId] IS NULL)"));

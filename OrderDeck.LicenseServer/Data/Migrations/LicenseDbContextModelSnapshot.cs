@@ -639,9 +639,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("LicenseId", "IbanHash")
-                        .IsUnique();
-
                     b.HasIndex("LicenseId", "WpfCustomerId");
 
                     b.HasIndex("LicenseId", "IbanHash", "WpfCustomerId")
@@ -2465,6 +2462,7 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<DateTimeOffset?>("ReversedAt")
+                        .IsConcurrencyToken()
                         .HasColumnType("datetimeoffset");
 
                     b.HasKey("Id");
