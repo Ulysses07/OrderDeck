@@ -127,6 +127,7 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         var licenseId = await SeedLicenseAsync(customerId);
         var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        var username = $"u-{Guid.NewGuid():N}";
         var provisionalId = Guid.NewGuid();
         var bondId = Guid.NewGuid();
         var learnedAt = DateTimeOffset.UtcNow.AddDays(-10);
@@ -136,7 +137,7 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
             // Shopper'ın açtığı geçici satır ve dekont onayıyla öğrenilmiş bağı.
             db.WpfCustomerProjections.Add(new WpfCustomerProjection
             {
-                Id = provisionalId, LicenseId = licenseId, Platform = "tiktok", Username = "deniz",
+                Id = provisionalId, LicenseId = licenseId, Platform = "tiktok", Username = username,
                 CreatedByShopper = true, UpdatedAt = DateTimeOffset.UtcNow,
             });
             db.CustomerIbanMemories.Add(new CustomerIbanMemory
@@ -149,8 +150,9 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         var w = Guid.NewGuid();
         _ibanRival.Arm(licenseId, w, hash);
 
+        // Harf farkı bilerek: devralma kimlik anahtarıyla eşleşir (IdentityKeyOf küçük harfe indirir).
         var resp = await client.PostAsJsonAsync($"/api/v1/licenses/{licenseId}/wpf-customers/sync",
-            new { customers = new[] { Item(w, "Deniz") } });
+            new { customers = new[] { Item(w, username.ToUpperInvariant()) } });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
         _ibanRival.Fired.Should().BeTrue("rakip yazım gerçekten araya girdi");
