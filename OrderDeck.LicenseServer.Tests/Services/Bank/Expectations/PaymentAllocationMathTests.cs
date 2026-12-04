@@ -116,7 +116,9 @@ public sealed class PaymentAllocationMathTests
     // ── Dekont onayı (Karar 9) ───────────────────────────────────────────
 
     /// <summary>Kalanı tutara eşit tek birime aralıktan önce bakılır (§4.2): A 280/380 + B 300, 300 ⇒ B 300. Aynı adımda bakılsaydı
-    /// 300 A'nın [280, 380] aralığında da olduğu için iki eşleşme bulunur, hiç tahsis edilmezdi.</summary>
+    /// 300 A'nın [280, 380] aralığında da olduğu için iki eşleşme bulunur, hiç tahsis edilmezdi. Eşit birim tek olmalıdır: 300'lük
+    /// iki açık birimde 300 ⇒ tahsis yok (iki eşleşme sıradaki kurala geçer; toplam 600, açık birim iki). İlk eşleşme alınsaydı
+    /// dekont tahmin edilen isteğe yazılırdı.</summary>
     [Fact]
     public void Dekont_tam_esit_tek_birim_araliktan_once()
     {
@@ -124,10 +126,16 @@ public sealed class PaymentAllocationMathTests
         var b = Normal(hour: 2, 300m);
 
         PaymentExpectationMath.AllocateReceipt([a.Unit(), b.Unit()], 300m).Should().Equal(b.Line(300m));
+
+        var first = Normal(hour: 1, 300m);
+        var second = Normal(hour: 2, 300m);
+        PaymentExpectationMath.AllocateReceipt([first.Unit(), second.Unit()], 300m).Should().BeNull();
     }
 
     /// <summary>Tutar tek küçülmüş birimin [kalan, <c>NetAmount</c> − ödenmiş] aralığındaysa hepsi ona yazılır, kalanı eksiye iner:
-    /// A 280/380, 380 ⇒ A 380 (aralığın üst ucu); 280 ⇒ A 280 (kalana eşit).</summary>
+    /// A 280/380, 380 ⇒ A 380 (aralığın üst ucu); 280 ⇒ A 280 (kalana eşit). Başka açık birim varken de: A 280/380 + B 300, 350 ⇒
+    /// A 350 (açıkların toplamı 580'in altında, açık birim iki: aralık kuralı olmasa tahsis yok). Aralığında olan küçülmüş birim
+    /// tek olmalıdır: A 280/380 + C 280/380, 380 ⇒ tahsis yok (iki eşleşme; toplam 560 &gt; 380, açık birim iki).</summary>
     [Fact]
     public void Dekont_tek_kuculmus_birimin_araliginda_hepsi_ona()
     {
@@ -135,6 +143,12 @@ public sealed class PaymentAllocationMathTests
 
         PaymentExpectationMath.AllocateReceipt([a.Unit()], 380m).Should().Equal(a.Line(380m));
         PaymentExpectationMath.AllocateReceipt([a.Unit()], 280m).Should().Equal(a.Line(280m));
+
+        var b = Normal(hour: 2, 300m);
+        PaymentExpectationMath.AllocateReceipt([a.Unit(), b.Unit()], 350m).Should().Equal(a.Line(350m));
+
+        var c = Shrunk(hour: 3);
+        PaymentExpectationMath.AllocateReceipt([a.Unit(), c.Unit()], 380m).Should().BeNull();
     }
 
     /// <summary>Kalanı 0 ya da altında olan küçülmüş birim de adaydır (§4.2): A 280/380, 280 ödenmiş (kalan 0; aralık [0, 100]),
