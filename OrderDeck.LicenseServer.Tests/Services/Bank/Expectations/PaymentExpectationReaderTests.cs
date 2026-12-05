@@ -1008,7 +1008,10 @@ public sealed class PaymentExpectationReaderTests
     /// Guid'iyle normalleştirilmiş kapsam). D (t1) ve ondan yeni U (t2, <c>Unconfirmed</c>) aynı birimdedir. Kapsamın vazgeçilmiş
     /// X'i (t1,5) geri alınmamış tahsisi (100) yüzünden okunur; tahsisi birimin parası gelmiş tutarındadır, kendisi satır değildir
     /// ve jetonlara girmez. Jetonlar okunan sürümledir (D 3, U 1). Birleştir/Ayır kapsamında (A {o1, o2}, B {o3}; §2.1) birim
-    /// kayıttır: iki ayrı birim, ikisinin de jetonları kapsamın iki kaydı.
+    /// kayıttır: iki ayrı birim, ikisinin de jetonları kapsamın iki kaydı. Jetonlar değerlendirilen satırlarla sınırlı değildir
+    /// (§5.3 "vazgeçilmemiş bütün kayıtlar"): üçüncü yayında en yeni <c>Delivered</c> E'den (t6) eski <c>Unconfirmed</c> V (t5,5,
+    /// sürüm 2) ve canlı kira F tahsis satırı değildir ama jetondadır. <c>finish</c> ikisini de yazabilir (jetonu artırır,
+    /// kapsamın görüntüsünü değiştirebilir); "Evet" ile <c>finish</c> ancak bu jetonlarla çarpışır.
     /// </summary>
     [Fact]
     public async Task Tahsis_goruntusu_birimleri_ve_kapsamin_vazgecilmemis_kayitlari()
@@ -1053,6 +1056,23 @@ public sealed class PaymentExpectationReaderTests
             "kayıt biriminin jetonları da kapsamın vazgeçilmemiş bütün kayıtlarıdır");
         p.Tokens[unitB].Should().Equal(p.Tokens[unitA]);
         p.Tokens[scope].Should().Equal(new RecordToken(d, 3), new RecordToken(u, 1));
+
+        var late = k.AddStream(T(5));
+        var lateScope = Kit.SessionScope(late);
+        var lateOrders = new[] { k.AddOrder(stream: late), k.AddOrder(stream: late), k.AddOrder(stream: late) };
+        var v = k.AddLease(lateOrders, T(5.5), scope: lateScope, state: PaymentRequestState.Unconfirmed);
+        var e = k.AddLease(lateOrders, T(6), scope: lateScope);
+        var f = k.AddLease(lateOrders, Now.AddMinutes(-1), scope: lateScope, state: PaymentRequestState.Sending,
+            leaseUntil: Now.AddMinutes(1));
+        k.SetVersion(v, 2);
+
+        p = await k.ReadAsync(Now);
+
+        p.LiveLease.Should().BeTrue("F canlı kiradır");
+        p.Allocation.Where(r => r.UnitKey == lateScope).Select(r => r.RecordId).Should().Equal(new[] { e },
+            "en yeni Delivered'dan eski Unconfirmed ve canlı kira değerlendirilmez, tahsis satırı değildir");
+        p.Tokens[lateScope].Should().Equal(new[] { new RecordToken(v, 2), new RecordToken(e, 1), new RecordToken(f, 1) },
+            "jetonlar kapsamın vazgeçilmemiş bütün kayıtlarıdır: değerlendirilmeyen eski kayıt ve canlı kira dahil");
     }
 
     /// <summary>

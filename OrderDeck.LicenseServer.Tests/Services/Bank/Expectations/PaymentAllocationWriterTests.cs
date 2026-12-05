@@ -164,14 +164,17 @@ public sealed class PaymentAllocationWriterTests
     /// <summary>
     /// Geri alma (S3b planı Karar 13, 17): tahsis <c>ReversedAt</c> alır; tahsisin kaydının kapsamındaki ve üyeleri kişiyle
     /// kesişen vazgeçilmemiş kayıtların jetonu bir artar (okuyucunun kişi kuralı: üye kesişimi, kopyalar ve grup). Tahsis
-    /// vazgeçilmiş X'tedir (üyesi yalnız IG): D (IG + TT) ve U (üyesi yalnız TT, aynı kişinin öbür satırı) artar; X, aynı
-    /// kapsamdaki başka kişinin O'su ve başka yayının W'si aynı kalır. Kaydetmez. Geri alınmış tahsis yeniden geri alınmaz.
+    /// vazgeçilmiş X'tedir (üyesi yalnız IG): D (IG + TT) ve U (üyesi yalnız TT, aynı kişinin öbür satırı) artar; okuyucunun
+    /// değerlendirmediği ama jetonuna koyduğu D'den eski <c>Unconfirmed</c> V ve geri alma anında canlı kira F de artar
+    /// (<c>finish</c> ile geri alma bu jetonlarda çarpışır). X, aynı kapsamdaki başka kişinin O'su ve başka yayının W'si aynı
+    /// kalır. Kaydetmez. Geri alınmış tahsis yeniden geri alınmaz.
     /// </summary>
     [Fact]
     public async Task Geri_alma_kapsamin_vazgecilmemis_kayitlarinin_jetonunu_artirir()
     {
         using var k = new Kit();
         var orders = k.AddOrders();
+        var v = k.AddLease(orders, T(0.5), state: PaymentRequestState.Unconfirmed);
         var d = k.AddLease(orders, T(1));
         var x = k.AddLease(orders, T(1.5), state: PaymentRequestState.Sending, leaseUntil: T(1.5).AddMinutes(2),
             members: [k.Ig]);
@@ -180,17 +183,19 @@ public sealed class PaymentAllocationWriterTests
         var u = k.AddLease(orders, T(2), state: PaymentRequestState.Unconfirmed, members: [k.Tt]);
         var o = k.AddLease([k.AddOrder(customer: k.Other)], T(2.5), members: [k.Other]);
         var w = k.AddLeaseInNewStream(T(3));
+        var f = k.AddLease(orders, T(6).AddMinutes(-1), state: PaymentRequestState.Sending, leaseUntil: T(6).AddMinutes(1));
         var writer = new PaymentAllocationWriter(k.Db);
 
         await writer.ReverseAsync([allocation], T(6), CancellationToken.None);
 
-        Versions(k, d, u, x, o, w).Should().Equal(new[] { 1, 1, 1, 1, 1 }, "yazıcı kaydetmez");
+        Versions(k, v, d, u, f, x, o, w).Should().Equal(new[] { 1, 1, 1, 1, 1, 1, 1 }, "yazıcı kaydetmez");
 
         await k.Db.SaveChangesAsync();
 
         (await k.Db.PaymentExpectationAllocations.AsNoTracking().SingleAsync()).ReversedAt.Should().Be(T(6));
-        Versions(k, d, u, x, o, w).Should().Equal(new[] { 2, 2, 1, 1, 1 },
-            "kapsamın kişiyle kesişen vazgeçilmemiş kayıtları artar; vazgeçilmiş, başka kişinin ve başka kapsamın kaydı aynı");
+        Versions(k, v, d, u, f, x, o, w).Should().Equal(new[] { 2, 2, 2, 2, 1, 1, 1 },
+            "kapsamın kişiyle kesişen vazgeçilmemiş bütün kayıtları (eski Unconfirmed ve canlı kira dahil) artar; vazgeçilmiş, "
+            + "başka kişinin ve başka kapsamın kaydı aynı");
 
         var again = () => writer.ReverseAsync([allocation], T(7), CancellationToken.None);
 
