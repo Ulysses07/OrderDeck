@@ -19,13 +19,16 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// doğrulanmış bağda (öneri dekontun kişisi ya da gönderen adı açıklamada; yöneticinin kaldırdığı bağ değil) ya da aynı kişiye elle
 /// karar verilmiş <c>None</c> satırda bağ, IBAN (<c>HumanApproval</c>), <c>ClosedByReceipt</c> ve <c>Evaluated</c> olayı tek kayıtta
 /// (ara <c>None</c> satırı yok, tarama beklenmez); doğrulanmamış ya da yöneticinin kaldırdığı adayda bağ kurulmaz, dekont
-/// <c>AmbiguousCandidates</c> gap'ine düşer. Öbür hâllerde (lisans <c>enabled</c> değil, aday yok ya da birden çok, aday
-/// <c>Since</c>'ten eski; servis yazamadıysa da) bugünkü gölge bağdaştırma koşar
-/// (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>): satır karar katmanının dışında bağlanır ya da dekont gap'e düşer.
-/// Taramanın 1b'sinin "önceden dekonta bağlanmış <c>None</c> satır" dalı bayrak kapalıyken kurulmuş bağlar için yedek kalır.</para>
+/// <c>AmbiguousCandidates</c> gap'ine düşer; arada planın tek adayı başka bir harekete dönerse ya da aday silinirse servis kapıyı ve
+/// planı yeni aday için baştan okur. Öbür hâllerde (lisans <c>enabled</c> değil, aday yok ya da birden çok, aday <c>Since</c>'ten
+/// eski) bugünkü gölge bağdaştırma koşar (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>): satır karar katmanının dışında
+/// bağlanır ya da dekont gap'e düşer. Taramanın 1b'sinin "önceden dekonta bağlanmış <c>None</c> satır" dalı bayrak kapalıyken
+/// kurulmuş bağlar için yedek kalır.</para>
 /// <para>İdempotent (ödemenin gap'i ya da bağlı eşleşmesi varsa, ya da ödeme bir harekete bağlıysa bir şey yazılmaz; bkz.
-/// <see cref="PaymentMatchReconciler.PlanApprovalAsync"/>): Hangfire yeniden denemesi ve çift teslim güvenli. İkinci eşzamanlılık
-/// çakışmasında bağdaştırıcı uyarı loglayıp vazgeçer, iş başarıyla biter.</para></summary>
+/// <see cref="PaymentMatchReconciler.PlanApprovalAsync"/>): Hangfire yeniden denemesi ve çift teslim güvenli. Gölge yolda ikinci
+/// eşzamanlılık çakışmasında bağdaştırıcı uyarı loglayıp vazgeçer, iş başarıyla biter. <c>enabled</c> dalı yazamazsa (iki denemede de
+/// çakıştı ya da plan yine değişti) gölge yola düşülmez: servis <see cref="ReceiptReconcileConflictException"/> fırlatır, iş başarısız
+/// olur ve Hangfire yeniden dener.</para></summary>
 [AutomaticRetry(Attempts = 3)]
 public sealed class PaymentMatchReconcileJob
 {
@@ -59,7 +62,7 @@ public sealed class PaymentMatchReconcileJob
         // (ObifinConnectionService.MatchingActive). Bağlantısız lisansta da koşulmaz: banka hareketi yoktur, her onay anlamsız bir
         // NoCandidate gap'i yazıp ölçümü kirletirdi.
         if (await ObifinConnectionService.MatchingStateAsync(_db, payment.LicenseId, ct) != true) return;
-        // enabled dalı (Karar 12); yazmadıysa bugünkü gölge yolu.
+        // enabled dalı (Karar 12); dalın hâli değilse bugünkü gölge yolu. Dal yazamazsa istisna buradan çıkar (Hangfire yeniden dener).
         if (await _decisions.ReconcileReceiptAsync(paymentId, ct)) return;
         await _reconciler.ReconcileApprovalAsync(payment, ct);
     }

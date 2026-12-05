@@ -21,14 +21,17 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <c>Since</c>'ten yeni doğrulanmış tek adayı kararla aynı kayıtta kapatır), iki sırada; kaybedenin kaydı hareket başına tek satır
 /// indeksinde (2601) düşer. Değerlendirme önce commit ederse işin yeniden denemesinin planı hareketi alınmış sayar (<c>taken</c>,
 /// K3), iş gölge yola düşer, dekont gap'e düşer; iş önce commit ederse değerlendirmenin yeniden denemesi satırı karar katmanında
-/// bulur (<c>AlreadyDecided</c>). (4) Taramanın 1b kuyruğu (<see cref="BankEvaluationQueue.Pending"/>) SQL'e çevrilir. Yarışlar
-/// sıraya dayanır (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15
-/// Testler, §3 "önceden dekonta bağlanmış None satır", §4.4; S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan
-/// satır bayrak açılınca tarama 1b'de soru ve ödeme olmadan kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı
-/// işlemde çözülür (gap, satır ve olay) ve sorulur; sink düşerse onay işi satırı kararla aynı kayıtta kapatır, tarama dokunmaz (S3b
-/// planı Görev 11). (6) <c>Unmatched → Awaiting</c> (S3a planı Görev
-/// 12, Karar 15): yeniden değerlendirmenin kaydından önce yayıncının kapatması commit ederse jeton kaydı reddeder, yeniden deneme
-/// satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// bulur (<c>AlreadyDecided</c>). Yarış planın tek adayını başka bir havaleye çevirirse ya da adayı silerse iş gölge yola düşmez,
+/// kapıyı ve planı yeni aday için baştan okur, Karar 12'yi onda uygular; iki denemede de çakışırsa hiçbir şey yazılmaz, istisna
+/// işten çıkar (Hangfire yeniden dener), yeniden koşu kapatır (plan dışı, Görev 11 incelemesi). (4) Taramanın 1b kuyruğu
+/// (<see cref="BankEvaluationQueue.Pending"/>) SQL'e çevrilir. Yarışlar sıraya dayanır (<see cref="RaceSaveHook"/>): paylaşımlı
+/// karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15 Testler, §3 "önceden dekonta bağlanmış None satır", §4.4;
+/// S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan satır bayrak açılınca tarama 1b'de soru ve ödeme olmadan
+/// kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı işlemde çözülür (gap, satır ve olay) ve sorulur; sink
+/// düşerse onay işi satırı kararla aynı kayıtta kapatır, tarama dokunmaz (S3b planı Görev 11). (6) <c>Unmatched → Awaiting</c> (S3a
+/// planı Görev 12, Karar 15): yeniden değerlendirmenin kaydından önce yayıncının kapatması commit ederse jeton kaydı reddeder,
+/// yeniden deneme satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. Testcontainers kullanır; CI ubuntu işinde
+/// koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -226,6 +229,160 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
                 Surface = BankDecisionSurface.ReceiptApproval,
             });
         }
+    }
+
+    /// <summary>(3) Plan dışı (Görev 11 incelemesi; Karar 12: "kapı ve plan her denemede yeniden okunur", tasarım §4.4: "<c>enabled</c>
+    /// iken … doğrulanmamışsa bağ kurmaz"). Sink'i düşmüş iki havale (satırsız, <c>Since</c>'ten yeni, aynı tutar); dekontun gönderen
+    /// adı yalnız ilkinin açıklamasında, plan ad daraltmasıyla ilkini seçer. İşin kaydından önce değerlendirme ilkini karar katmanına
+    /// alır, işin kaydı hareket başına tek satır indeksinde (2601) düşer; yeniden denemenin planında tek aday ikincisidir. İş gölge yola
+    /// düşmez: kapıyı ve planı ikinci aday için baştan okur, Karar 12'yi onda uygular. Doğrulanmamış adaya bağ kurulmaz, satırı
+    /// yazılmaz, dekont <c>AmbiguousCandidates</c> gap'ine düşer; doğrulanmış aday (öneri dekontun müşterisi) kararla aynı kayıtta
+    /// kapanır. İki kolda da karar katmanının dışında dekonta bağlı satır (ara <c>None</c>) yok.</summary>
+    [Theory]
+    [InlineData("dogrulanmamis")]
+    [InlineData("dogrulanmis")]
+    public async Task Yaris_planin_tek_adayini_degistirirse_is_yeni_adayi_dalda_isler_ara_None_satiri_yok(string kol)
+    {
+        var s = await SeedAsync();
+        var at = DateTimeOffset.UtcNow.AddHours(-1);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, at.AddMinutes(10));
+        var first = Incoming(s.LicenseId, 450m, at, $"HAVALE {receipt.PayerName}", hash: null);
+        var second = Incoming(s.LicenseId, 450m, at.AddMinutes(5),
+            kol == "dogrulanmis" ? "HAVALE ornek_musteri34" : $"EFT GELEN {Guid.NewGuid():N}", hash: null);
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.AddRange(first, second);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        var race = new RaceSaveHook();
+        var failures = new FailedSaves();
+        BankEvaluationOutcome? evaluated = null;
+        race.Once(async () =>
+        {
+            await using var sinkDb = NewDb();
+            evaluated = await BankServiceGraph.Build(sinkDb, _bank).Decisions
+                .EvaluateAsync(first, BankDecisionSurface.Sink, CancellationToken.None);
+        });
+
+        await using (var jobDb = NewDb(race, failures))
+            await BankServiceGraph.Build(jobDb, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
+
+        failures.Numbers.Should().Equal(new int?[] { 2601 }, "hareket başına tek satır indeksi işin ilk adaydaki kaydını reddetti");
+        evaluated.Should().Be(BankEvaluationOutcome.Unmatched, "değerlendirme işin kaydından önce ilk adayı karar katmanına aldı");
+        (await RowAsync(first.Id)).PaymentId.Should().BeNull("karar katmanındaki havaleye dekont bağlanmaz");
+        var events = await EventsAsync();
+        if (kol == "dogrulanmamis")
+        {
+            (await CountAsync(db => db.PaymentMatches.Where(m => m.BankTransactionId == second.Id)))
+                .Should().Be(0, "doğrulanmamış yeni adaya bağ kurulmaz, satırını değerlendirme yazar (gölge None satırı yok)");
+            var gap = (await GapsAsync()).Should().ContainSingle("dekont gap'e düşer").Subject;
+            (gap.PaymentId, gap.Reason, gap.ResolvedAt).Should().Be(
+                (receipt.Id, PaymentMatchGapReason.AmbiguousCandidates, (DateTimeOffset?)null));
+            events.Should().ContainSingle("tek olay değerlendirmenin").Which.TxId.Should().Be(first.Id);
+        }
+        else
+        {
+            var row = await RowAsync(second.Id);
+            (row.Decision, row.DecisionRevision, row.DecidedVia, row.PaymentId, row.ActualWpfCustomerId).Should().Be(
+                (PaymentMatchDecision.ClosedByReceipt, 1, (BankDecisionSurface?)BankDecisionSurface.ReceiptApproval,
+                    (Guid?)receipt.Id, (Guid?)s.CustomerId), "doğrulanmış yeni aday kararla aynı kayıtta kapanır");
+            (await GapsAsync()).Should().BeEmpty("dekont bağlı");
+            events.Select(e => (e.TxId, e.Surface)).Should().BeEquivalentTo(new[]
+            {
+                ((Guid?)first.Id, BankDecisionSurface.Sink), ((Guid?)second.Id, BankDecisionSurface.ReceiptApproval),
+            });
+        }
+    }
+
+    /// <summary>(3) Plan dışı (Görev 11 incelemesi; Karar 12): planın tek adayı işin kaydından önce silinir (saklama işi ya da gölge
+    /// sıfırlaması), kayıt yabancı anahtarda (547) düşer, yeniden denemede hareket yoktur. İş gölge yola düşmez: kapıyı ve planı baştan
+    /// okur, kalan tek adayda Karar 12'yi uygular. Kalan aday doğrulanmamış: bağ ve satır yok, dekont <c>AmbiguousCandidates</c>
+    /// gap'ine düşer.</summary>
+    [Fact]
+    public async Task Planin_tek_adayi_silinirse_is_kalan_adayi_dalda_isler()
+    {
+        var s = await SeedAsync();
+        var at = DateTimeOffset.UtcNow.AddHours(-1);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, at.AddMinutes(10));
+        var first = Incoming(s.LicenseId, 450m, at, $"HAVALE {receipt.PayerName}", hash: null);
+        var second = Incoming(s.LicenseId, 450m, at.AddMinutes(5), $"EFT GELEN {Guid.NewGuid():N}", hash: null);
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.AddRange(first, second);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        var race = new RaceSaveHook();
+        var failures = new FailedSaves();
+        race.Once(async () =>
+        {
+            await using var retention = NewDb();
+            await retention.BankTransactions.Where(t => t.Id == first.Id).ExecuteDeleteAsync();
+        });
+
+        await using (var jobDb = NewDb(race, failures))
+            await BankServiceGraph.Build(jobDb, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
+
+        failures.Numbers.Should().Equal(new int?[] { 547 }, "silinen adayın satırı yabancı anahtarda düştü");
+        (await CountAsync(db => db.PaymentMatches)).Should().Be(0,
+            "silinen adayın satırı yazılmadı; doğrulanmamış kalan adaya bağ kurulmaz (gölge None satırı yok)");
+        var gap = (await GapsAsync()).Should().ContainSingle("dekont gap'e düşer").Subject;
+        (gap.PaymentId, gap.Reason, gap.ResolvedAt).Should().Be(
+            (receipt.Id, PaymentMatchGapReason.AmbiguousCandidates, (DateTimeOffset?)null));
+        (await EventsAsync()).Should().BeEmpty();
+    }
+
+    /// <summary>(3) Plan dışı (Görev 11 incelemesi; Karar 12, S3a Karar 2: kilitsiz yazılan satırı eşzamanlı sıfırlama kaskadla jetonsuz
+    /// silerdi; tasarım §4.4). Tek aday <c>Since</c>'ten yeni, gölge satırı duruyor (bayrak kapalıyken gelmiş); işin iki denemesi de
+    /// satırın jetonunda düşer (saklama işinin kanıt boşaltması her kayıttan önce commit eder). İş kilitsiz gölge yola düşmez: hiçbir şey
+    /// yazılmaz, istisna işten çıkar ve Hangfire yeniden dener (<c>[AutomaticRetry]</c>); yeniden koşu satırı kararla aynı kayıtta
+    /// kapatır.</summary>
+    [Fact]
+    public async Task Iki_denemede_de_cakisan_is_golge_yola_dusmez_hicbir_sey_yazmaz_yeniden_kosu_kapatir()
+    {
+        var s = await SeedAsync();
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, tx.OccurredAt.AddMinutes(10));
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(Row(s.LicenseId, tx, PaymentMatchDecision.None));
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        var before = await RowAsync(tx.Id);
+        var race = new RaceSaveHook();
+        var touches = 0;
+        race.Always(async () =>
+        {
+            if (++touches > 2) return;
+            await using var retention = NewDb();
+            var stored = await retention.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id);
+            stored.Evidence = null;
+            stored.UpdatedAt = DateTimeOffset.UtcNow;
+            await retention.SaveChangesAsync();
+        });
+
+        await using (var jobDb = NewDb(race))
+        {
+            var run = () => BankServiceGraph.Build(jobDb, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
+            await run.Should().ThrowAsync<ReceiptReconcileConflictException>("iş başarısız olur, Hangfire yeniden dener");
+        }
+
+        race.ConcurrencyFailures.Should().Be(2, "iki deneme de satırın jetonunda düştü");
+        (await RowAsync(tx.Id)).Should().BeEquivalentTo(before,
+            o => o.Excluding(m => m.Evidence).Excluding(m => m.UpdatedAt).Excluding(m => m.BankTransaction),
+            "gölge bağ yok: satır aynı, yalnız kanıt boşaltması yazıldı");
+        (await GapsAsync()).Should().BeEmpty();
+        (await EventsAsync()).Should().BeEmpty();
+
+        await ApproveAsync(receipt); // Hangfire'ın yeniden denemesi
+
+        var closed = await RowAsync(tx.Id);
+        (closed.Decision, closed.DecisionRevision, closed.PaymentId).Should().Be(
+            (PaymentMatchDecision.ClosedByReceipt, 1, (Guid?)receipt.Id), "yeniden koşu kararla aynı kayıtta kapatır");
+        (await EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.ReceiptApproval);
     }
 
     [Fact]

@@ -238,8 +238,8 @@ public sealed class PaymentMatchReconciler
     }
 
     /// <summary>Onay bağdaştırmasının gölge yolu (sınıf özeti, "Plan ve bağ"): plan (<see cref="PlanApprovalAsync"/>), tek adayda bağ
-    /// (<see cref="LinkAsync"/>), aday yoksa ya da birden çoksa gap; kayıt. Dekont onayının işi karar servisinin <c>enabled</c> dalı
-    /// yazmadığında koşar (<see cref="PaymentMatchReconcileJob"/>).</summary>
+    /// (<see cref="LinkAsync"/>), aday yoksa ya da birden çoksa gap; kayıt. Dekont onayının işi, hâl karar servisinin <c>enabled</c>
+    /// dalının değilse koşar (<see cref="PaymentMatchReconcileJob"/>; dal yazamazsa bu yol koşmaz, iş yeniden denenir).</summary>
     public async Task ReconcileApprovalAsync(Payment payment, CancellationToken ct)
     {
         if (!await RetryOnceAsync(() => ReconcileApprovalOnceAsync(payment, ct), ct))
