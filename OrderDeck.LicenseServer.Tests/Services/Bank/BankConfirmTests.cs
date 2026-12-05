@@ -1008,8 +1008,9 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     /// satır yazılmaz. Dekont onaylanır (<c>BankHuman</c>, onayın anı, onaylayan kiracı; personelde personel) ve harekete bağlanır;
     /// müşterisine (türetme kuralının alanı; burada kişinin TT satırı) dokunulmaz. Karar satırı <c>Approved</c>, ödemesi dekont,
     /// gerçek müşteri seçilen asıl kayıt (IG); IBAN Karar 2 ile; tahsis, kargo adımı ve olay dekontun Id'siyle (tür
-    /// <c>receipt-approve</c>). Commit'ten sonra dekont onayının bugünkü etkileri: etiket (shopper'ın telefonu) ve push ("Dekontun
-    /// onaylandı."); gölge bağdaştırma işi zamanlanmaz. Aynı <c>requestId</c>'nin tekrarı ilk yanıtı alır, push ve etiket yinelenmez.
+    /// <c>receipt-approve</c>). Commit'ten sonra etiket (shopper'ın telefonu; shopper'sız dekontta "Evet"in kuralıyla onaylanan asıl
+    /// kaydın telefonu, tasarım §4.1) ve dekont onayının bugünkü push'u ("Dekontun onaylandı."; shopper'sız dekontta yok); gölge
+    /// bağdaştırma işi zamanlanmaz. Aynı <c>requestId</c>'nin tekrarı ilk yanıtı alır, push ve etiket yinelenmez.
     /// Elle eşlenmiş <c>Unmatched</c> satırda başka kişinin elle kararının öğrettiği çift önce silinir (Karar 2): yeni müşteriye
     /// <c>BankConfirm</c> çifti, <c>Shared</c> yazılmaz.</summary>
     [Fact]
@@ -1104,6 +1105,30 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         PushesFor(receipt.Id).Should().ContainSingle("tekrar push göndermez");
         (await LabelsAsync(conversation)).Should().BeEmpty("tekrar etiket koşmaz");
         (await EventsAsync(tx.Id)).Should().ContainSingle("tekrar olay yazmaz");
+
+        // Shopper'sız ve müşterisi bilinmeyen bekleyen dekont: etiket "Evet"in kuralıyla onaylanan asıl kaydın telefonundan
+        // (tasarım §4.1: ShopperId yoksa TryApplyAndSaveByWpfCustomersAsync), push yok; tekrarında etiket yinelenmez.
+        var payerPhone = TestPhone.NewE164();
+        var payer = await AddCustomerAsync(license, shape: c => c.Phone = payerPhone);
+        var payerConversation = await AddConversationAsync(license, payerPhone);
+        var bareTx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), row: m => Propose(m, payer));
+        var bareReceipt = await AddReceiptAsync(license, PaymentStatus.Pending, now.AddHours(-3));
+        var bareBody = ConfirmBody(payer, 1, Guid.NewGuid(), receipt: bareReceipt.Id);
+
+        (await ConfirmOkAsync(tenant.Client, bareTx.Id, bareBody)).Should().Be(new BankDecisionResultDto("approved", 2));
+
+        var bareApproved = await PaymentAsync(bareReceipt.Id);
+        (bareApproved.Status, bareApproved.BankTransactionId, bareApproved.ShopperId, bareApproved.WpfCustomerId)
+            .Should().Be((PaymentStatus.Approved, (Guid?)bareTx.Id, (Guid?)null, (Guid?)null),
+                "ön koşul: shopper'sız, müşterisi bilinmeyen dekont onaylandı");
+        (await LabelsAsync(payerConversation)).Should().Equal(new[] { label },
+            "shopper'sız dekontta etiket onaylanan asıl kaydın telefonuyla");
+        PushesFor(bareReceipt.Id).Should().BeEmpty("shopper'sız dekontta push yok");
+
+        await RemoveLabelsAsync(payerConversation);
+        (await ConfirmOkAsync(tenant.Client, bareTx.Id, bareBody)).Should().Be(new BankDecisionResultDto("approved", 2),
+            "yinelenen istek ilk yanıtı alır");
+        (await LabelsAsync(payerConversation)).Should().BeEmpty("tekrar etiket koşmaz");
 
         // Elle eşlenmiş Unmatched satır, personel: başka kişinin elle kararının öğrettiği çift önce silinir (Karar 2).
         var staff = await StaffClientAsync(tenant.Client);

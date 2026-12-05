@@ -26,7 +26,8 @@ public sealed class PaymentDecisionEffects(
     /// (eski WhatsApp akışından gelen dekont ya da shopper'ı çözülemeyen banka satırı) <paramref name="customerFallback"/>
     /// verilmişse onun "N" hex'iyle WPF müşteri yolu kullanılır
     /// (<see cref="LabelRuleApplier.TryApplyAndSaveByWpfCustomersAsync"/>: projeksiyonun telefonu; tasarım §4.1); ikisi de yoksa
-    /// sessizce atlanır. Dekont kararı yedek vermez (bugünkü davranış), "Evet" onaylanan asıl kaydı verir.
+    /// sessizce atlanır. Panelden dekont kararı (<see cref="PaymentApprovalService"/>) yedek vermez (bugünkü davranış); "Evet"
+    /// onaylanan asıl kaydı verir, "Bu dekontu onayla"nın dekontunda da (S3b planı Karar 10).
     /// </summary>
     /// <param name="payment">Kararı commit edilmiş ödeme.</param>
     /// <param name="customerFallback">Shopper'sız ödemede etiketin müşterisi (asıl kayıt); yoksa null.</param>
@@ -53,7 +54,8 @@ public sealed class PaymentDecisionEffects(
     /// Yayıncı dekontu onayladıktan / reddettikten sonra shopper'a push. ShopperId NULL ise legacy WhatsApp akışından gelen
     /// dekont — kimseye bildirim yok. NotificationsEnabledPayments kapalıysa skip. Best-effort: fail throw etmez, çağıranın
     /// yanıtını engellemez. Gövdede tutar ve ret gerekçesi yok (KVKK K-5): FCM üçüncü taraf, ayrıntı uygulamada. Banka
-    /// satırının push'u S3c'de (tasarım §15): "Evet" bunu çağırmaz.
+    /// satırının push'u S3c'de (tasarım §15): "Evet" banka satırı için bunu çağırmaz; "Bu dekontu onayla" (bekleyen dekontun
+    /// "Evet"le onayı) dekont onayı olduğu için çağırır (S3b planı Karar 10).
     /// </summary>
     /// <param name="payment">Kararı commit edilmiş ödeme.</param>
     /// <param name="approved">Onay mı, ret mi.</param>

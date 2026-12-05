@@ -39,8 +39,9 @@ public enum BankDecisionReplyKind
     AlreadyDecided,
 
     /// <summary>Revizyon güncel değil ve satır <c>Awaiting</c> (revizyonu sistem artırdı), geçersiz geçiş, karar katmanına girmemiş
-    /// satır, "Evet"te dekonta bağlı satır, canlı kira ya da listede olmayan veya sürümü değişmiş istek, ya da iki denemede de
-    /// eşzamanlı yazı (409 <c>stale</c>): liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
+    /// satır, "Evet"te dekonta bağlı satır, canlı kira, listede olmayan veya sürümü değişmiş istek ya da dekont kolunda havalenin
+    /// aday dekontu olmayan veya hâli denemeler arasında değişen dekont (S3b planı Karar 10), ya da iki denemede de eşzamanlı yazı
+    /// (409 <c>stale</c>): liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
     Stale,
 
     /// <summary>Lisans <c>stopped</c> (409 <c>matching-stopped</c>; KVKK K-6).</summary>
@@ -52,8 +53,9 @@ public enum BankDecisionReplyKind
     /// <summary>Hareket yok ya da banka lisansında değil (404, Karar 16); "Evet"te müşteri lisansta yok.</summary>
     NotFound,
 
-    /// <summary>Seçilen müşterinin asıl kaydı KVKK silmesiyle silinmiş (<c>PurgedAt</c> dolu; S3b planı Karar 4, 6): 409
-    /// <c>wpf-customer-purged</c>, hiçbir şey yazılmaz. Panelin yayıncı silmesindeki 410 <c>customer-purged</c>'dan ayrı ad.</summary>
+    /// <summary>Seçilen müşterinin ya da "Bu dekontun havalesi"nde kararın müşterisinin (dekontunki, S3b planı Karar 10) asıl kaydı
+    /// KVKK silmesiyle silinmiş (<c>PurgedAt</c> dolu; S3b planı Karar 4, 6): 409 <c>wpf-customer-purged</c>, hiçbir şey yazılmaz.
+    /// Panelin yayıncı silmesindeki 410 <c>customer-purged</c>'dan ayrı ad.</summary>
     CustomerPurged,
 
     /// <summary>İstek bu havalenin ancak serviste belli olan durumuyla geçersiz (400 <c>invalid-request</c>; S3b planı Karar 4).

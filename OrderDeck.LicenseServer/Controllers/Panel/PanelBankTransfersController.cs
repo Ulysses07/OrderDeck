@@ -45,7 +45,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   not boşalır.</item>
 ///   <item><c>POST {id}/confirm {wpfCustomerId, decisionRevision, requestId, receiptPaymentId?, paymentRequests[{id, version}],
 ///   shownOverpayment?, shownRemaining?}</c> — "Evet", "Başka müşteri", aday seçimi ve elle eşleme: seçilen müşteriye banka
-///   ödemesi, havale <c>Approved</c> (aşağıda, "Evet").</item>
+///   ödemesi, havale <c>Approved</c>; dekont kolları (<c>receiptPaymentId</c>): "Bu dekontu onayla" bekleyen dekontu onaylar (yeni
+///   ödeme yok, havale <c>Approved</c>), "Bu dekontun havalesi" havaleyi onaylı dekonta bağlar (<c>ClosedByReceipt</c>) (aşağıda,
+///   "Evet").</item>
 /// </list>
 /// <para><b>Üç hâl (§2.7).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız <c>enabled</c>'da dolar;
 /// <c>stopped</c> ve <c>off</c>'ta boş sayfa döner (409 yalnız karar uçlarında). Onaylananlar her hâlde açıktır (geri alma oradan),
@@ -63,16 +65,18 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>stale</c>, değilse 409 <c>already-decided</c> (uzantılar <c>decision</c>, <c>decisionRevision</c>, <c>decidedVia</c>,
 /// <c>decidedAt</c>: kararın anı hareketin son olayından, Karar 5); geçersiz geçiş ve iki denemede de eşzamanlı yazı da 409
 /// <c>stale</c>. Olay aktörü <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</para>
-/// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7).</b> Sıra: gövde (400 <c>invalid-request</c>: <c>wpfCustomerId</c>
+/// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7, 10).</b> Sıra: gövde (400 <c>invalid-request</c>: <c>wpfCustomerId</c>
 /// çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok, seçilen bir istekte Id ya
 /// da sürüm yok, Id yinelenmiş; satır sayısına tavan yok: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler, listede olmayan
 /// Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri (<see cref="CustomerIdResolver.LocateForTenantAsync"/>:
 /// kiracının banka lisansında olmalı, değilse 404; kopya asıl kayda çözülür), servis
 /// (<see cref="BankPaymentDecisionService.ConfirmAsync"/>). Revizyon, <c>requestId</c> ve geçiş öbür karar uçlarının kuralıdır;
-/// ek olarak dekonta bağlı satır, kişide canlı kira ve listede olmayan ya da sürümü değişmiş istek 409 <c>stale</c>, asıl kaydı
-/// silinmiş müşteri (servis deneme içinde yeniden çözer) 409 <c>wpf-customer-purged</c>; servisin 400'ü
-/// (<see cref="BankDecisionReplyKind.InvalidRequest"/>) <c>invalid-request</c>'tir. <c>shown*</c> S5'e dek okunmaz. Başarı 200
-/// <see cref="BankDecisionResultDto"/> (<c>approved</c>). İmha kaydının yapanı <see cref="DataDestruction.ActorOf"/>'tan.</para>
+/// ek olarak dekonta bağlı satır, kişide canlı kira, listede olmayan ya da sürümü değişmiş istek ve dekont kolunda havalenin aday
+/// dekontu olmayan ya da denemeler arasında hâli değişen dekont 409 <c>stale</c>, asıl kaydı silinmiş müşteri (servis deneme içinde
+/// yeniden çözer; "Bu dekontun havalesi"nde kararın müşterisi, dekontunki, de) 409 <c>wpf-customer-purged</c>; servisin 400'ü
+/// (<see cref="BankDecisionReplyKind.InvalidRequest"/>: seçilen istekli "Bu dekontun havalesi") <c>invalid-request</c>'tir.
+/// <c>shown*</c> S5'e dek okunmaz. Başarı 200 <see cref="BankDecisionResultDto"/>: <c>approved</c>, "Bu dekontun havalesi"nde
+/// <c>closedbyreceipt</c>. İmha kaydının yapanı <see cref="DataDestruction.ActorOf"/>'tan.</para>
 /// <para><b>Onaylananlar S3a'da yalnız <c>ClosedByReceipt</c>'tir</b> (Karar 19): son 30 gün, personelde son 48 saat (§7), karar
 /// anına göre. §6 bankadan onaylanan ödemeleri de (<c>Payment</c>, <c>ApprovalSource</c> <c>BankHuman</c>/<c>BankAuto</c>) sayar; S3a
 /// banka onayı yazmaz, onları <c>Payment</c>'tan okumak S3b'nin işidir. <c>revertable</c> aynı sorgudur.</para>
