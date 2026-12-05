@@ -423,13 +423,21 @@ public sealed class BankPaymentDecisionService(
     /// <summary>"Evet"in commit sonrası etkileri (tasarım §4.1; S3b planı Görev 8, Karar 24), sırasıyla: banka satırının
     /// <c>PaymentApproved</c> etiketi (shopper'ın telefonu; shopper'sız satırda onaylanan asıl kaydın telefonu,
     /// <see cref="PaymentDecisionEffects.LabelAsync"/>) ve "Evet" çift öğrettiyse ya da tazelediyse aynı özetin eşleşmeyen
-    /// satırlarının yeniden değerlendirmesi (<see cref="ReevaluateSameIbanUnmatchedAsync"/>). Shopper push'u (S3c) ve gölge
-    /// bağdaştırma işi yok (§4.1: <c>PaymentMatchReconcileJob</c> zamanlanmaz). Karar commit edilmiştir; bunlar onu geri almaz.</summary>
+    /// satırlarının yeniden değerlendirmesi (<see cref="ReevaluateSameIbanUnmatchedAsync"/>; önce izleyici boşaltılır, etiketin
+    /// düşen kaydı onun işlemine taşınmaz). Shopper push'u (S3c) ve gölge bağdaştırma işi yok (§4.1:
+    /// <c>PaymentMatchReconcileJob</c> zamanlanmaz). Karar commit edilmiştir; bunlar onu geri almaz.</summary>
     private async Task AfterConfirmAsync(ConfirmFollowUp followUp, BankDecisionSurface surface, CancellationToken ct)
     {
         await effects.LabelAsync(followUp.Payment, followUp.Customer, WaLabelEvent.PaymentApproved, ct);
         if (followUp.ReevaluateHash is { } hash)
+        {
+            // Etiket kaydı düşerse uygulayıcı hatayı yutar ama eklediği satırı izleyicide bırakır; ReevaluateUnmatchedAsync
+            // çağıranın bağlamında bekleyen değişiklik istemez (ilk hedefin kaydı satırı alakasız bir karar işleminde yeniden
+            // denerdi: tekil indekste 2601, yanıltıcı çakışma logu ve boşa bir deneme). Karar commit edildi; buradan sonra
+            // yalnız izin alanları okunur.
+            db.ChangeTracker.Clear();
             await ReevaluateSameIbanUnmatchedAsync(followUp.Payment.LicenseId, followUp.TransactionId, hash, surface, ct);
+        }
     }
 
     /// <summary>

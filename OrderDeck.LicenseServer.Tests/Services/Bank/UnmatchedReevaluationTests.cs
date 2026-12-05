@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -10,6 +11,7 @@ using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -308,6 +310,39 @@ public sealed class UnmatchedReevaluationTests
             .Should().BeEmpty("dışlanan satıra olay yazılmaz");
     }
 
+    /// <summary>"Evet"in etiketi yeniden değerlendirme tetiğine taşınmaz (S3b planı Görev 8, Karar 24): etiket kaydı düşerse
+    /// (eşzamanlı "Evet"in aynı sohbete koyduğu etiketle tekil indekste 2601, zaman aşımı) etiket uygulayıcısı hatayı yutar ama
+    /// eklediği satır izleyicide kalır; tetiğin hedeflerinin kaydı onu alakasız bir karar işleminde yeniden denememeli. Shopper'sız
+    /// banka satırının etiketi onaylanan asıl kaydın telefonuyla denenir, kaydı kancayla düşer: "Evet" 200, aynı özetin eşleşmeyen
+    /// satırı soruya döner, sonraki hiçbir kayıt etiket satırı taşımaz, etiket yazılmaz (kaybı uyarıdır).</summary>
+    [Fact]
+    public async Task Evet_tetigi_yazilamayan_etiketi_yeniden_degerlendirmenin_kaydina_tasimaz()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var kit = new Kit();
+        var phone = TestPhone.NewE164();
+        var customer = kit.AddCustomer("ornek_musteri34", phone: phone);
+        kit.AddLabelRule(WaLabelEvent.PaymentApproved);
+        kit.AddConversation(phone);
+        var hash = NewHash();
+        var confirmed = kit.AddTx("EFT GELEN", occurredAt: now.AddMinutes(-30), hash: hash);
+        var reasked = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-2), hash: hash);
+        foreach (var tx in new[] { confirmed, reasked }) kit.AddUnmatchedRow(tx, revision: 1);
+        var labelSaves = new FailFirstLabelSave();
+
+        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1, labelSaves)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        labelSaves.Failed.Should().Be(1, "ön koşul: etiket denendi, kaydı düştü");
+        (await kit.RowAsync(reasked.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            DecisionRevision = 2,
+            ProposedWpfCustomerId = (Guid?)customer,
+        }, "tetik koştu: aynı özetin eşleşmeyen satırı soruya döner");
+        labelSaves.Carried.Should().Be(0, "düşen etiket satırı yeniden değerlendirmenin kaydına taşınmaz");
+        (await kit.Db.WaConversationLabels.AsNoTracking().CountAsync()).Should().Be(0, "düşen etiket sonradan yazılmaz");
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Şimdi, <paramref name="at"/>'tan kesin sonraysa; değilse <paramref name="at"/>'tan bir tik sonra. Bağın satırlardan
@@ -341,6 +376,42 @@ public sealed class UnmatchedReevaluationTests
         Guid? ReceiptPaymentId,
         Guid? GapId);
 
+    /// <summary>Etiket satırı taşıyan ilk kaydı düşürür (etiket uygulayıcısı yutar; eşzamanlı "Evet"in 2601'inin ya da zaman
+    /// aşımının yerine), sonra etiket satırı taşıyan kayıtları sayar ve düşürmeden geçirir.</summary>
+    private sealed class FailFirstLabelSave : SaveChangesInterceptor
+    {
+        /// <summary>Düşürülen etiket kaydı sayısı.</summary>
+        public int Failed { get; private set; }
+
+        /// <summary>Düşüşten sonra etiket satırı taşıyan kayıt sayısı.</summary>
+        public int Carried { get; private set; }
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+        {
+            Inspect(eventData);
+            return base.SavingChanges(eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Inspect(eventData);
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+
+        private void Inspect(DbContextEventData eventData)
+        {
+            if (eventData.Context?.ChangeTracker.Entries<WaConversationLabel>().Any(e => e.State == EntityState.Added) != true)
+                return;
+            if (Failed == 0)
+            {
+                Failed++;
+                throw new DbUpdateException("Test: etiket kaydı düştü.");
+            }
+            Carried++;
+        }
+    }
+
     /// <summary>
     /// Lisans (bayrak, <c>Since</c> 60 gün önce, satış senkronu kipi, otomatik onay bayrağı), Obifin bağlantısı ve geçerli banka
     /// anahtarı; tek InMemory deposu. <see cref="Db"/> tohum ve doğrulama içindir (doğrulama izlemesiz okur); her değerlendirme,
@@ -370,8 +441,13 @@ public sealed class UnmatchedReevaluationTests
 
         public void Dispose() => Db.Dispose();
 
-        public LicenseDbContext NewDb()
-            => new(new DbContextOptionsBuilder<LicenseDbContext>().UseInMemoryDatabase(_name, _root).Options);
+        /// <summary>Aynı depoya yeni bağlam; <paramref name="interceptor"/> verilirse kayıtlarına takılır.</summary>
+        public LicenseDbContext NewDb(IInterceptor? interceptor = null)
+        {
+            var options = new DbContextOptionsBuilder<LicenseDbContext>().UseInMemoryDatabase(_name, _root);
+            if (interceptor is not null) options.AddInterceptors(interceptor);
+            return new(options.Options);
+        }
 
         public async Task<BankEvaluationOutcome> EvaluateAsync(BankTransaction tx)
         {
@@ -388,10 +464,12 @@ public sealed class UnmatchedReevaluationTests
                 .ReevaluateUnmatchedAsync(transactionId, surface, CancellationToken.None);
         }
 
-        /// <summary>"Evet" (S3b) kendi bağlamında, üretimdeki grafikle: sahip, panel; istek seçimi boş, istek kimliği üretilir.</summary>
-        public async Task<BankDecisionReply> ConfirmAsync(Guid transactionId, Guid customer, int revision)
+        /// <summary>"Evet" (S3b) kendi bağlamında, üretimdeki grafikle: sahip, panel; istek seçimi boş, istek kimliği üretilir.
+        /// <paramref name="interceptor"/> verilirse bağlamın kayıtlarına takılır (commit sonrası etkiler dahil).</summary>
+        public async Task<BankDecisionReply> ConfirmAsync(Guid transactionId, Guid customer, int revision,
+            IInterceptor? interceptor = null)
         {
-            await using var db = NewDb();
+            await using var db = NewDb(interceptor);
             return await BankServiceGraph.Build(db, Bank, Sales).Decisions.ConfirmAsync(LicenseId, transactionId,
                 new BankConfirmInput(customer, revision, Guid.NewGuid(), null, []),
                 new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
@@ -427,16 +505,44 @@ public sealed class UnmatchedReevaluationTests
             return id;
         }
 
-        public Guid AddCustomer(string username, Guid? licenseId = null, bool purged = false)
+        public Guid AddCustomer(string username, Guid? licenseId = null, bool purged = false, string? phone = null)
         {
             var id = Guid.NewGuid();
             Db.WpfCustomerProjections.Add(new WpfCustomerProjection
             {
-                Id = id, LicenseId = licenseId ?? LicenseId, Platform = "youtube", Username = username,
+                Id = id, LicenseId = licenseId ?? LicenseId, Platform = "youtube", Username = username, Phone = phone,
                 UpdatedAt = DateTimeOffset.UtcNow, PurgedAt = purged ? DateTimeOffset.UtcNow : null,
             });
             Db.SaveChanges();
             return id;
+        }
+
+        /// <summary>Lisansa bir etiket ve olayın kuralı (kaydeder).</summary>
+        public void AddLabelRule(WaLabelEvent eventKey)
+        {
+            var label = Guid.NewGuid();
+            var now = DateTimeOffset.UtcNow;
+            Db.WaLabels.Add(new WaLabel
+            {
+                Id = label, LicenseId = LicenseId, Name = $"etiket-{Guid.NewGuid():N}", Color = WaLabelColors.Palette[0],
+                CreatedAt = now,
+            });
+            Db.WaLabelRules.Add(new WaLabelRule
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, EventKey = eventKey, WaLabelId = label, CreatedAt = now,
+            });
+            Db.SaveChanges();
+        }
+
+        /// <summary>Telefonun WhatsApp sohbeti (kaydeder).</summary>
+        public void AddConversation(string phone)
+        {
+            Db.WaConversations.Add(new WaConversation
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, CustomerPhone = LabelRuleApplier.ToConversationPhone(phone)!,
+                PhoneNumberId = "PNID_1", Status = "open", CreatedAt = DateTimeOffset.UtcNow,
+            });
+            Db.SaveChanges();
         }
 
         /// <summary>Gelen hareket (kaydeder): çekim anı işlem anı, özet geçerli IBAN'dan. <paramref name="descriptionPurged"/> ise

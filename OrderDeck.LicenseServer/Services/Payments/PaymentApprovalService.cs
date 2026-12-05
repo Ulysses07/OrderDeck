@@ -33,8 +33,8 @@ public enum PaymentDecisionOutcome
 /// <item>Shopper'a bildirim (<see cref="PaymentDecisionEffects.NotifyShopperAsync"/>).</item>
 /// </list>
 /// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz. Etiket ve bildirim ödeme kararının ortak etkileridir
-/// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") da onları kullanır; adımlar ve sıraları
-/// burada aynıdır.
+/// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") etiketi kullanır, banka satırının push'u
+/// S3c'de (tasarım §15); adımlar ve sıraları burada aynıdır.
 /// </summary>
 public sealed class PaymentApprovalService
 {
