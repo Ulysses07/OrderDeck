@@ -77,9 +77,10 @@ public enum BankEvaluationOutcome
 /// hareketi sildi), kilit zaman aşımı (<see cref="BankDecisionBusyException"/>) ve kilitlenme kurbanı (1205; S3b planı Karar 4: "Evet"
 /// çok tablolu yazar; kayıttaki ya da kilitli okumadaki). İzleyici boşaltılır (<c>ChangeTracker.Clear</c>), hareket, hâl ve satır taze
 /// okunur, iş baştan kurulur; bağdaştırıcının iz atması olayı ve IBAN durumunu kapsamadığı için kullanılmaz. İkinci başarısızlıkta
-/// hiçbir şey yazılmaz, uyarı logu yalnız hareket Id'si ve hata türünü taşır (§12), satır <c>None</c> kalır ve taramanın 1b'si
-/// telafi eder (<see cref="BankEvaluationOutcome.GaveUp"/>). Başka her hata izleyici boşaltılıp çağırana çıkar. Çağıranın
-/// bağlamında bekleyen değişiklik bulunmaz (sink alt kapsamı, tarama, istek kapsamı).</para>
+/// hiçbir şey yazılmaz, uyarı logu yalnız hareket Id'sini, hata türünü ve SQL numarasını taşır (§12; S3b planı Karar 4: numara
+/// kayıttaki kilitlenme kurbanını tekil indeks ihlalinden ayırır, tür adı ikisinde de <see cref="DbUpdateException"/>), satır
+/// <c>None</c> kalır ve taramanın 1b'si telafi eder (<see cref="BankEvaluationOutcome.GaveUp"/>). Başka her hata izleyici
+/// boşaltılıp çağırana çıkar. Çağıranın bağlamında bekleyen değişiklik bulunmaz (sink alt kapsamı, tarama, istek kapsamı).</para>
 /// <para><b>Dallar (Karar 4), sırasıyla; ilk tutan karar verir.</b> (1) Satır karar katmanındaysa dokunulmaz (idempotens).
 /// (2) Dışlanan hareket (<see cref="PaymentMatcher.IsExcluded"/>: kod, yön, sıfır tutar ya da TL/TRY olmayan para birimi;
 /// açıklamadan bağımsız) <c>Excluded</c> olur: kanıt <c>excluded:{neden}</c>, öneri ve aday yok, kural hesaplanmaz. İnsan kararı
@@ -242,14 +243,16 @@ public sealed class BankPaymentDecisionService(
             gaveUp: BankEvaluationOutcome.GaveUp,
             conflicted: (fresh, ex, final) =>
             {
-                // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4: 1205'i tekil indeks ihlalinden ayırır): istisna
+                // iletisi değer taşıyabilir (§12).
                 if (final)
                     log.LogWarning("Havale değerlendirmesi: hareket {TransactionId} iki denemede de eşzamanlı bir yazıyla çakıştı "
-                        + "({ErrorType}); hiçbir şey yazılmadı, telafi taraması (bank-match-sweep) yeniden dener",
-                        fresh.Id, ex.GetType().Name);
+                        + "({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, telafi taraması (bank-match-sweep) yeniden dener",
+                        fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
                 else
                     log.LogInformation("Havale değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı "
-                        + "({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+                        + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name,
+                        SqlNumberOf(ex));
             },
             ct);
 
@@ -280,14 +283,15 @@ public sealed class BankPaymentDecisionService(
                 // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
                 // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı).
                 reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
-                // Mesaj DEĞİL yalnız tür adı: istisna iletisi değer taşıyabilir (§12).
+                // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4): istisna iletisi değer taşıyabilir (§12).
                 if (final)
                     log.LogWarning("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} iki denemede de "
-                        + "eşzamanlı bir yazıyla çakıştı ({ErrorType}); hiçbir şey yazılmadı, sonraki tarama yeniden dener",
-                        fresh.Id, ex.GetType().Name);
+                        + "eşzamanlı bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, sonraki tarama "
+                        + "yeniden dener", fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
                 else
                     log.LogInformation("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı "
-                        + "bir yazıyla çakıştı ({ErrorType}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name);
+                        + "bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", fresh.Id,
+                        ex.GetType().Name, SqlNumberOf(ex));
             },
             ct);
 
@@ -619,7 +623,8 @@ public sealed class BankPaymentDecisionService(
     /// <param name="decide">Bir deneme: yalnız izleyiciye yazar.</param>
     /// <param name="gaveUp">İki denemede de çakıştıysa dönen sonuç.</param>
     /// <param name="conflicted">Her çakışmada, izleyici boşaltıldıktan sonra (taze hareket, hata, son deneme mi): log ve önbellek.
-    /// Log yalnız hareket Id'si ve hata türünü (insan kararlarında eylemi ve SQL numarasını da) taşır (§12).</param>
+    /// Log yalnız hareket Id'sini, hata türünü ve SQL numarasını (insan kararlarında eylemi de) taşır (§12; S3b planı
+    /// Karar 4).</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
     private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<Bypass<T>?>> gate,
         Func<BankTransaction, Task<T>> decide, T gaveUp, Action<BankTransaction, Exception, bool> conflicted, CancellationToken ct)

@@ -343,8 +343,9 @@ public sealed class BankPaymentDecisionServiceTests
     }
 
     /// <summary>Kayıt iki kez jetonla çakışır (Karar 3): bir kez temiz izleyiciyle yeniden denenir, ikincide hiçbir şey yazılmaz
-    /// (<see cref="BankEvaluationOutcome.GaveUp"/>); uyarı logunun özellikleri yalnız hareket Id'si ve hata türü (tasarım §12).
-    /// Ardından taramanın 1b'si satırsız hareketi değerlendirir: hareket 1. aşamanın 30 günlük penceresinin dışında.</summary>
+    /// (<see cref="BankEvaluationOutcome.GaveUp"/>); uyarı logunun özellikleri yalnız hareket Id'si, hata türü ve SQL numarası
+    /// (jetonda boş; tasarım §12, S3b planı Karar 4). Ardından taramanın 1b'si satırsız hareketi değerlendirir: hareket 1. aşamanın
+    /// 30 günlük penceresinin dışında.</summary>
     [Fact]
     public async Task Iki_cakismada_hicbir_sey_yazilmaz_GaveUp_log_yalniz_Id()
     {
@@ -371,12 +372,63 @@ public sealed class BankPaymentDecisionServiceTests
             {
                 ["TransactionId"] = tx.Id,
                 ["ErrorType"] = nameof(DbUpdateConcurrencyException),
+                ["SqlNumber"] = null,
             });
 
         (await kit.SweepAsync()).Should().Be(0, "1. aşama 30 günden eski hareketi seçmez");
         var row = (await kit.RowsAsync()).Should().ContainSingle().Subject;
         (row.Decision, row.DecidedVia).Should().Be((PaymentMatchDecision.Awaiting, (BankDecisionSurface?)BankDecisionSurface.Sweep));
         (await kit.EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
+    }
+
+    /// <summary>Kilitlenme kurbanı (1205; S3b planı Karar 4, iskelet ortak): kayıttaki <c>DbUpdateException { Inner: 1205 }</c> ilk
+    /// değerlendirmede de <c>Unmatched → Awaiting</c>'de de bir kez yeniden denenir, ikincide hiçbir şey yazılmaz. İki yolun çakışma
+    /// logu (bilgi ve uyarı) SQL numarasını taşır: tür adı tekil indeks ihlalinde (2601/2627), 547'de ve kayıttaki 1205'te aynıdır
+    /// (<c>DbUpdateException</c>), 1205'i onlardan yalnız numara ayırır. İleti ve istisna yazılmaz (tasarım §12).</summary>
+    [Fact]
+    public async Task Kilitlenme_kurbani_1205_iki_degerlendirme_yolunda_yeniden_denenir_log_SQL_numarasini_tasir()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var kit = new Kit();
+        var customer = kit.AddCustomer("ornek_musteri34");
+        var hash = NewHash();
+        var evaluated = kit.AddTx("HAVALE ornek_musteri34");
+        var unmatched = kit.AddTx("EFT GELEN", now.AddHours(-2), hash: hash);
+        (await kit.EvaluateAsync(unmatched)).Should().Be(BankEvaluationOutcome.Unmatched, "ön koşul: kullanıcı adı ve IBAN bağı yok");
+        // Bağ sonradan gelir: yeniden değerlendirme öneri bulur, satırı soruya döndürüp olay yazmak ister.
+        kit.AddBond(customer, hash, IbanMemorySource.BankConfirm);
+        var rows = await kit.RowsAsync();
+        var deadlocks = new ConcurrencyConflicts(times: 4, () => new DbUpdateException("test: kilitlenme kurbanı",
+            SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim.")));
+        var log = new StateRecorder<BankPaymentDecisionService>();
+
+        await using (var sp = kit.Provider(s => s.AddSingleton<ILogger<BankPaymentDecisionService>>(log), deadlocks))
+        {
+            await using (var scope = sp.CreateAsyncScope())
+                (await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>()
+                        .EvaluateAsync(evaluated, BankDecisionSurface.Sink, CancellationToken.None))
+                    .Should().Be(BankEvaluationOutcome.GaveUp);
+            await using (var scope = sp.CreateAsyncScope())
+                (await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>()
+                        .ReevaluateUnmatchedAsync(unmatched.Id, BankDecisionSurface.Sweep, CancellationToken.None))
+                    .Should().BeFalse("iki denemede de düştü");
+        }
+
+        deadlocks.Thrown.Should().Be(4, "her yol 1205'i bir kez yeniden dener");
+        (await kit.RowsAsync()).Should().BeEquivalentTo(rows, o => o.Excluding(m => m.BankTransaction),
+            "ikinci başarısızlıkta hiçbir şey yazılmaz");
+        (await kit.EventsAsync()).Should().ContainSingle("yalnız ön koşulun olayı").Which.TxId.Should().Be(unmatched.Id);
+        log.Entries.Select(e => e.Level)
+            .Should().Equal(LogLevel.Information, LogLevel.Warning, LogLevel.Information, LogLevel.Warning);
+        log.Entries.Should().OnlyContain(e => e.Exception == null, "istisnanın iletisi değer taşıyabilir");
+        log.Entries.Select(e => e.Properties.Where(p => p.Key != "{OriginalFormat}").ToDictionary(p => p.Key, p => p.Value))
+            .Should().BeEquivalentTo(new[] { evaluated.Id, evaluated.Id, unmatched.Id, unmatched.Id }
+                .Select(id => new Dictionary<string, object?>
+                {
+                    ["TransactionId"] = id,
+                    ["ErrorType"] = nameof(DbUpdateException),
+                    ["SqlNumber"] = 1205,
+                }), o => o.WithStrictOrdering());
     }
 
     /// <summary>Taramanın 1b'si (<see cref="BankEvaluationQueue.Pending"/>): <c>enabled</c> lisansta <c>Since</c>'ten yeni, satırı
@@ -1009,8 +1061,9 @@ public sealed class BankPaymentDecisionServiceTests
         }
     }
 
-    /// <summary>Olay yazan ilk <paramref name="times"/> kaydı jeton çakışmasıyla düşürür (satır okunduktan sonra değişti).</summary>
-    private sealed class ConcurrencyConflicts(int times) : SaveChangesInterceptor
+    /// <summary>Olay yazan ilk <paramref name="times"/> kaydı düşürür: varsayılan jeton çakışması (satır okunduktan sonra değişti),
+    /// <paramref name="error"/> verilirse onun ürettiği hata (ör. kayıttaki kilitlenme kurbanı).</summary>
+    private sealed class ConcurrencyConflicts(int times, Func<Exception>? error = null) : SaveChangesInterceptor
     {
         public int Thrown { get; private set; }
 
@@ -1021,7 +1074,7 @@ public sealed class BankPaymentDecisionServiceTests
                 && eventData.Context!.ChangeTracker.Entries<BankDecisionEvent>().Any(e => e.State == EntityState.Added))
             {
                 Thrown++;
-                throw new DbUpdateConcurrencyException("test: satır okunduktan sonra değişti");
+                throw error?.Invoke() ?? new DbUpdateConcurrencyException("test: satır okunduktan sonra değişti");
             }
             return ValueTask.FromResult(result);
         }
