@@ -52,7 +52,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <c>RequestInProgress</c>); önerisiz satırda istek satırı yok, kişi adayları <see cref="PaymentMatcher.CandidatePersonsAsync"/>'ten.
 /// Dekont adayları olayın dekontu (kişisine bakılmadan; ilk değerlendirmenin dekontu, hâlâ aday ise: bekleyen ya da hiçbir harekete
 /// bağlanmamış onaylı) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları (önerinin kişisinin ya da müşterisi
-/// bilinmeyen; önerisizde yalnız bilinmeyen). <c>unmatched</c>'te kişi adayı ve istek satırı hesaplanmaz (reddedilen müşteri yeniden
+/// bilinmeyen; önerisizde yalnız bilinmeyen). Kural tek yerdedir (<see cref="ReceiptCandidatesAsync"/>): <c>requests</c> ve "Evet"in
+/// dekont kolları da onu okur (S3b planı Görev 9). <c>unmatched</c>'te kişi adayı ve istek satırı hesaplanmaz (reddedilen müşteri yeniden
 /// önerilmez); dekontlar olayın dekontu ∪ müşterisi bilinmeyenler (§3 <c>Unmatched → ClosedByReceipt</c>). Onaylananlar ve
 /// kapatılanlarda istek ve aday yoktur.</para>
 ///
@@ -178,13 +179,35 @@ public sealed class BankTransferReader(
             .Select(t => new { t.Amount, t.OccurredAt })
             .SingleOrDefaultAsync(ct);
         if (tx is null) return null;
+        var person = await expectations.ReadAsync(licenseId, customerId, tx.Amount, now, ct);
+        var receipts = await ReceiptCandidatesAsync(licenseId, person.Person, tx.Amount, tx.OccurredAt, txId, ct);
+        var requests = new RequestsPart(person.LiveLease, person.Rows, receipts);
+        var customers = await CustomerRefsAsync(licenseId, receipts.Select(r => r.CustomerId).OfType<Guid>(), ct);
+        return RequestsDto(requests, id => id is { } known ? customers[known] : null);
+    }
+
+    /// <summary>Havalenin aday dekontları (sınıf özeti, "Nedenler ve dekont"; tasarım §4.4 "Evet" sayfası, S3b planı Görev 9): olayın
+    /// dekontu (hareketin son <see cref="BankDecisionActions.Evaluated"/>/<see cref="BankDecisionActions.Reevaluated"/> olayının
+    /// <c>receiptPaymentId</c>'si; ilk değerlendirmede bu havaleyi tek aday bulan gap'in dekontu, kişisine bakılmadan, hâlâ aday ise:
+    /// bekleyen ya da hiçbir harekete bağlanmamış onaylı) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları (aynı tutar,
+    /// ±2 gün, <paramref name="person"/>'ın ya da müşterisi bilinmeyen; kişi yoksa yalnız bilinmeyen), ödeme anı (eşitlikte Id)
+    /// sırasıyla; müşteri izlerin kuralıyla çözülür (<see cref="BankPaymentTraces.CustomersOfAsync"/>). Tek kuraldır: <c>requests</c>,
+    /// liste (sayfanın olaylarını toplu okuyarak, <see cref="ReceiptCandidatesFromAsync"/>) ve "Evet"in dekont kolları
+    /// (<see cref="BankPaymentDecisionService.ConfirmAsync"/>) aynısını okur. İzlemez, yazmaz; hareketin lisansta olduğuna çağıran
+    /// bakar.</summary>
+    /// <param name="licenseId">Hareketin lisansı.</param>
+    /// <param name="person">Seçilen kişi; yoksa (önerisiz satır) yalnız müşterisi bilinmeyen dekontlar ve olayın dekontu.</param>
+    /// <param name="amount">Havalenin tutarı.</param>
+    /// <param name="occurredAt">Havalenin işlem anı.</param>
+    /// <param name="txId">Hareket: olayın dekontu onun son değerlendirme olayından.</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<IReadOnlyList<ReceiptCandidate>> ReceiptCandidatesAsync(Guid licenseId, PersonRef? person, decimal amount,
+        DateTimeOffset occurredAt, Guid txId, CancellationToken ct)
+    {
         var evaluation = (await LastEvaluationsAsync(licenseId, [txId], ct)).GetValueOrDefault(txId);
         List<Guid> eventReceiptIds = evaluation?.ReceiptPaymentId is { } receiptId ? [receiptId] : [];
         var eventReceipts = await EventReceiptsAsync(licenseId, eventReceiptIds, ct);
-        var person = await expectations.ReadAsync(licenseId, customerId, tx.Amount, now, ct);
-        var requests = await RequestsPartAsync(licenseId, person, tx.Amount, tx.OccurredAt, evaluation, eventReceipts, ct);
-        var customers = await CustomerRefsAsync(licenseId, requests.Receipts.Select(r => r.CustomerId).OfType<Guid>(), ct);
-        return RequestsDto(requests, id => id is { } known ? customers[known] : null);
+        return await ReceiptCandidatesFromAsync(licenseId, person, amount, occurredAt, evaluation, eventReceipts, ct);
     }
 
     /// <summary>Banka lisansları (sınıf özeti, "Panel lisansı"): bağlantılı ya da <c>Since</c>'i dolu; süre ve iptal süzgeci yok.</summary>
@@ -386,24 +409,31 @@ public sealed class BankTransferReader(
             f.Payment.Status == PaymentStatus.Pending || (f.Payment.Status == PaymentStatus.Approved && !f.Linked)));
     }
 
-    /// <summary>Havalenin istekleri ve aday dekontları, listenin ve <see cref="RequestsAsync"/>'in tek kuralı (sınıf özeti,
-    /// "Nedenler ve dekont"): kişinin istek satırları ve canlı kirası (kişi yoksa boş); dekontlar olayın dekontu (kişisine
-    /// bakılmadan, hâlâ aday ise) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları (kişinin ya da müşterisi
-    /// bilinmeyen; kişi yoksa yalnız bilinmeyen), ödeme anı (eşitlikte Id) sırasıyla.</summary>
+    /// <summary>Listenin satırının istekleri ve aday dekontları (sınıf özeti, "Nedenler ve dekont"): kişinin istek satırları ve canlı
+    /// kirası (kişi yoksa boş); dekontlar <see cref="ReceiptCandidatesAsync"/>'in kuralıyla, sayfanın toplu okunmuş olaylarından.</summary>
     private async Task<RequestsPart> RequestsPartAsync(Guid license, PersonExpectations? person, decimal amount,
         DateTimeOffset occurredAt, EvaluationDetails? evaluation,
+        Dictionary<Guid, (ReceiptCandidate Receipt, bool Candidate)> eventReceipts, CancellationToken ct) =>
+        new(person?.LiveLease == true, person?.Rows ?? Array.Empty<ExpectationRow>(),
+            await ReceiptCandidatesFromAsync(license, person?.Person, amount, occurredAt, evaluation, eventReceipts, ct));
+
+    /// <summary><see cref="ReceiptCandidatesAsync"/>'in kuralı, hareketin son değerlendirme olayı (<paramref name="evaluation"/>) ve
+    /// olayların dekontları (<paramref name="eventReceipts"/>, <see cref="EventReceiptsAsync"/>) okunmuşken: olayın dekontu (kişisine
+    /// bakılmadan, hâlâ aday ise) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları, Id'ye göre tekil, ödeme anı
+    /// (eşitlikte Id) sırasıyla. Kuralın tek yeri: liste sayfanın olaylarını toplu okuyup bunu satır başına çağırır.</summary>
+    private async Task<IReadOnlyList<ReceiptCandidate>> ReceiptCandidatesFromAsync(Guid license, PersonRef? person,
+        decimal amount, DateTimeOffset occurredAt, EvaluationDetails? evaluation,
         Dictionary<Guid, (ReceiptCandidate Receipt, bool Candidate)> eventReceipts, CancellationToken ct)
     {
-        var traced = await traces.ForTransferAsync(license, person?.Person, amount, occurredAt, ct);
+        var traced = await traces.ForTransferAsync(license, person, amount, occurredAt, ct);
         var fromEvent = evaluation?.ReceiptPaymentId is { } receiptId
                         && eventReceipts.TryGetValue(receiptId, out var known) && known.Candidate
             ? new[] { known.Receipt }
             : Array.Empty<ReceiptCandidate>();
-        return new RequestsPart(person?.LiveLease == true, person?.Rows ?? Array.Empty<ExpectationRow>(),
-            traced.Receipts.Concat(fromEvent)
-                .DistinctBy(r => r.PaymentId)
-                .OrderBy(r => r.PaidAt).ThenBy(r => r.PaymentId)
-                .ToList());
+        return traced.Receipts.Concat(fromEvent)
+            .DistinctBy(r => r.PaymentId)
+            .OrderBy(r => r.PaidAt).ThenBy(r => r.PaymentId)
+            .ToList();
     }
 
     /// <summary>İsteklerin teli: istek hâli ve dekont durumu küçük harf, dekontun müşterisi <paramref name="refOf"/>'tan.</summary>

@@ -16,7 +16,8 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 
 /// <summary>
 /// Havale değerlendirmesinin servis grafiği, testler için tek yerde (S3a planı Görev 10): eşleştirici, bağdaştırıcı, beklenti
-/// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), karar servisi ve tarama. <see cref="Build"/> grafiği verilen
+/// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), havale okuyucusu ("Evet"in dekont adayları, S3b), karar servisi ve
+/// tarama. <see cref="Build"/> grafiği verilen
 /// bağlamla doğrudan kurar (üretimdeki gibi hepsi aynı kapsamlı bağlamı paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka
 /// kayıtlarının değerlendirme için gereken kısmını DI'a ekler (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız
 /// burası değişir.
@@ -38,15 +39,16 @@ internal static class BankServiceGraph
         var expectations = new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bankOptions);
         var effects = new PaymentDecisionEffects(db, push ?? new RecordingNotificationSender(),
             new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance), NullLogger<PaymentDecisionEffects>.Instance);
+        var reader = new BankTransferReader(db, matcher, traces, expectations, bankOptions);
         var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,
-            bankOptions, Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
+            reader, bankOptions, Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
         var sweep = new BankMatchSweepJob(db, reconciler, decisions, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
         return (matcher, reconciler, decisions, sweep);
     }
 
-    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı ve
-    /// ödeme kararı etkileri dahil (S3b). Bağlam ve günlük çağıranındır; etiket uygulayıcısı ve push çağıran kaydetmediyse eklenir
-    /// (push kaydedici).</summary>
+    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı, ödeme
+    /// kararı etkileri ve havale okuyucusu dahil (S3b). Bağlam ve günlük çağıranındır; etiket uygulayıcısı ve push çağıran
+    /// kaydetmediyse eklenir (push kaydedici).</summary>
     public static IServiceCollection AddTo(IServiceCollection services)
     {
         services.AddOptions<BankOptions>();
@@ -61,6 +63,7 @@ internal static class BankServiceGraph
         services.TryAddScoped<LabelRuleApplier>();
         services.TryAddSingleton<INotificationSender>(new RecordingNotificationSender());
         services.AddScoped<PaymentDecisionEffects>();
+        services.AddScoped<BankTransferReader>();
         services.AddScoped<BankPaymentDecisionService>();
         services.AddScoped<BankMatchSweepJob>();
         return services;

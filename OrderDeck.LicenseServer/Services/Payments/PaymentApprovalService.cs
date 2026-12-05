@@ -92,6 +92,27 @@ public sealed class PaymentApprovalService
         return PaymentDecisionOutcome.Decided;
     }
 
+    /// <summary>Onay damgası (banka havalesi spec'i 2026-10-10 §2.3, §11.1; S3b planı Görev 9, Karar 10, 11 h): durum
+    /// <c>Approved</c>, onayın anı, onaylayan kiracı, personelde personel, onayın kaynağı ve güncelleme anı, tek anla. Yalnız bu
+    /// alanları yazar; jeton (<c>Status</c>) çağıranın izlenen okumasının değeridir, kaydı çağıran yapar. Bugün yalnız havale onayının
+    /// "Bu dekontu onayla" kolu çağırır (<see cref="PaymentApprovalSource.BankHuman"/>,
+    /// <see cref="Bank.BankPaymentDecisionService.ConfirmAsync"/>); düz dekont onayı (<see cref="ApproveAsync"/>) kendi damgasını
+    /// yazar, <see cref="PaymentApprovalSource.ReceiptHuman"/> ile buna geçmesi S3b planı Görev 10'dadır.</summary>
+    /// <param name="p">İzlenen ödeme.</param>
+    /// <param name="tenant">Kiracı (lisans sahibi): <c>ApprovedByCustomerId</c>.</param>
+    /// <param name="operatorId">Personel onayında personel, sahipte boş.</param>
+    /// <param name="source">Onayın kaynağı.</param>
+    /// <param name="now">Onayın anı.</param>
+    public static void StampApproval(Payment p, Guid tenant, Guid? operatorId, PaymentApprovalSource source, DateTimeOffset now)
+    {
+        p.Status = PaymentStatus.Approved;
+        p.ApprovedAt = now;
+        p.ApprovedByCustomerId = tenant;
+        p.ApprovedByOperatorId = operatorId;
+        p.ApprovalSource = source;
+        p.UpdatedAt = now;
+    }
+
     /// <param name="customerId">Bkz. <see cref="ApproveAsync"/>.</param>
     /// <param name="reason">Serbest metin; boşsa gerekçesiz ret, 500 karakterden uzunu kesilir.</param>
     public async Task<PaymentDecisionOutcome> RejectAsync(

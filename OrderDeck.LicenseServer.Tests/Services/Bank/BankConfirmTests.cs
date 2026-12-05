@@ -6,6 +6,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Controllers.Panel;
@@ -16,6 +17,7 @@ using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.Controllers.Panel;
@@ -30,8 +32,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// (<c>Source = Bank</c>) ve karar satırı, satırın durumu, silinmiş müşteri reddi (<c>requests</c> dahil), dekonta bağlı ya da
 /// geçişi geçersiz satır, canlı kira ve seçilen kayıtların sürümü, revizyon ve <c>requestId</c> sırası, <c>ShopperId</c>'nin
 /// kanıt kuralı. Görev 8: tahsis ve kayıt jetonu (Karar 8), kargo adımı (Karar 25), IBAN çifti ve IBAN durumu (Karar 2), elle
-/// eşlenmiş satırda önceki kararın izinin sarılması, olayın türü ve geri kalanı (Karar 26), commit sonrası etiket (§4.1); dekont
-/// kolları Görev 9'da. Hâl ve kiracı yalıtımı, stok personeli ve olayın aktörü öbür karar uçlarıyla birlikte
+/// eşlenmiş satırda önceki kararın izinin sarılması, olayın türü ve geri kalanı (Karar 26), commit sonrası etiket (§4.1). Görev 9:
+/// dekont kolları (§4.4 "Evet" sayfası, Karar 10): "Bu dekontu onayla", "Bu dekontun havalesi", aday kuralı, kararın müşterisi,
+/// aday dekont varken düz "Evet". Hâl ve kiracı yalıtımı, stok personeli ve olayın aktörü öbür karar uçlarıyla birlikte
 /// <see cref="PanelBankTransfersControllerTests"/>'te; yeniden değerlendirme tetiği (Karar 24) <see cref="UnmatchedReevaluationTests"/>'te.
 /// Tohumlar üretilir (kimlik, kullanıcı adı, telefon, özet); "enabled" hâlini sınayan her test önce kapının gerçek hâlini iddia eder.
 /// </summary>
@@ -1001,6 +1004,499 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (await EventsAsync(late.Id)).Should().BeEmpty();
     }
 
+    /// <summary>"Bu dekontu onayla" (tasarım §4.4 "Evet" sayfası; S3b planı Görev 9, Karar 10, 2, 26): bekleyen aday dekont için yeni
+    /// satır yazılmaz. Dekont onaylanır (<c>BankHuman</c>, onayın anı, onaylayan kiracı; personelde personel) ve harekete bağlanır;
+    /// müşterisine (türetme kuralının alanı; burada kişinin TT satırı) dokunulmaz. Karar satırı <c>Approved</c>, ödemesi dekont,
+    /// gerçek müşteri seçilen asıl kayıt (IG); IBAN Karar 2 ile; tahsis, kargo adımı ve olay dekontun Id'siyle (tür
+    /// <c>receipt-approve</c>). Commit'ten sonra dekont onayının bugünkü etkileri: etiket (shopper'ın telefonu) ve push ("Dekontun
+    /// onaylandı."); gölge bağdaştırma işi zamanlanmaz. Aynı <c>requestId</c>'nin tekrarı ilk yanıtı alır, push ve etiket yinelenmez.
+    /// Elle eşlenmiş <c>Unmatched</c> satırda başka kişinin elle kararının öğrettiği çift önce silinir (Karar 2): yeni müşteriye
+    /// <c>BankConfirm</c> çifti, <c>Shared</c> yazılmaz.</summary>
+    [Fact]
+    public async Task Bekleyen_dekontu_onayla_yeni_satir_yok_dekont_BankHuman_ve_harekete_bagli()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var label = await AddLabelRuleAsync(license, WaLabelEvent.PaymentApproved);
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = await AddCustomerAsync(license, "instagram", c => c.GroupId = group);
+        var tt = await AddCustomerAsync(license, "tiktok", c => c.GroupId = group);
+        var shopper = await AddShopperLinkAsync(license, tt);
+        var shopperPhone = await WithDbAsync(db => db.Shoppers.AsNoTracking()
+            .Where(s => s.Id == shopper).Select(s => s.Phone).SingleAsync());
+        var conversation = await AddConversationAsync(license, shopperPhone);
+        var stream = await AddStreamAsync(license, now.AddHours(-6));
+        var record = await AddLeaseAsync(license, ig, stream, [await AddOrderAsync(license, ig, stream, 250m)], now.AddHours(-5));
+        var hash = NewHash();
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1), 250m, row: m => Propose(m, ig),
+            shape: Iban(hash));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Pending, now.AddHours(-2), 250m, customer: tt, shopper: shopper);
+        (await RequestsAsync(tenant.Client, tx.Id, ig)).Receipts.Select(r => (r.PaymentId, r.Status))
+            .Should().Contain((receipt.Id, "pending"), "ön koşul: kişinin TT satırının bekleyen dekontu aday");
+        var requestId = Guid.NewGuid();
+        var body = ConfirmBody(ig, 1, requestId, [new RecordToken(record, 1)], receipt.Id);
+
+        var reply = await ConfirmOkAsync(tenant.Client, tx.Id, body);
+        reply.Should().Be(new BankDecisionResultDto("approved", 2));
+
+        var confirmed = (await EventsAsync(tx.Id)).Should().ContainSingle().Subject;
+        (await PaymentsAsync(license)).Should().ContainSingle("yeni satır yazılmaz").Which.Should().BeEquivalentTo(new
+        {
+            Id = receipt.Id,
+            Source = PaymentSource.Receipt,
+            Status = PaymentStatus.Approved,
+            ApprovalSource = (PaymentApprovalSource?)PaymentApprovalSource.BankHuman,
+            ApprovedAt = (DateTimeOffset?)confirmed.CreatedAt,
+            ApprovedByCustomerId = (Guid?)tenant.CustomerId,
+            ApprovedByOperatorId = (Guid?)null,
+            BankTransactionId = (Guid?)tx.Id,
+            WpfCustomerId = (Guid?)tt,
+            ShopperId = (Guid?)shopper,
+            Amount = 250m,
+            PaidAt = receipt.PaidAt,
+            ReferansNo = receipt.ReferansNo,
+            CreatedAt = receipt.CreatedAt,
+            UpdatedAt = confirmed.CreatedAt,
+        }, "dekont onaylanır ve harekete bağlanır; müşterisine dokunulmaz");
+        (await RowAsync(tx.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Approved,
+            DecisionRevision = 2,
+            Status = PaymentMatchStatus.ConfirmedByHuman,
+            PaymentId = (Guid?)receipt.Id,
+            ActualWpfCustomerId = (Guid?)ig,
+            DecidedAt = (DateTimeOffset?)confirmed.CreatedAt,
+            DecidedVia = (BankDecisionSurface?)BankDecisionSurface.Panel,
+        });
+        (await AllocationsAsync(receipt.Id)).Select(a => (a.ExpectationId, a.Kind, a.Amount, a.ReversedAt))
+            .Should().Equal(new[] { (record, PaymentAllocationKind.Payment, 250m, (DateTimeOffset?)null) }, "tahsis dekontun Id'siyle");
+        (await StepsAsync(receipt.Id)).Should().ContainSingle("kargo adımı dekontun Id'siyle")
+            .Which.CustomerKey.Should().Be(ig.ToString("N"));
+        confirmed.Should().BeEquivalentTo(new
+        {
+            Action = BankDecisionActions.Confirmed,
+            PaymentId = (Guid?)receipt.Id,
+            WpfCustomerId = (Guid?)ig,
+            RequestId = (Guid?)requestId,
+            ExpectationId = (Guid?)record,
+        });
+        var details = ConfirmDetailsOf(confirmed);
+        (details.Decision, details.Revision, details.Kind).Should().Be(("approved", 2, "receipt-approve"));
+        details.Expectations.Should().Equal(new[] { (record, 1, 250m) });
+        var bond = (await BondsAsync(license, hash)).Should().ContainSingle("IBAN Karar 2 ile").Subject;
+        (bond.Id, bond.WpfCustomerId, bond.LearnedFrom).Should().Be((details.MemoryId!.Value, ig, IbanMemorySource.BankConfirm));
+        (await IbanStateAsync(license, hash)).Should().BeEquivalentTo(new { Disputed = false, Shared = false });
+
+        var pushes = PushesFor(receipt.Id);
+        pushes.Should().ContainSingle("dekont onayının bugünkü push'u").Which.Should().BeEquivalentTo(new
+        {
+            ShopperIds = new[] { shopper },
+            Body = PaymentPushTexts.PaymentApprovedPushBody,
+        });
+        pushes.Single().Data!["type"].Should().Be("payment-approved");
+        (await LabelsAsync(conversation)).Should().Equal(new[] { label }, "etiket shopper'ın telefonuyla");
+        ReconcileJobs(receipt.Id).Should().Be(0, "gölge bağdaştırma işi zamanlanmaz");
+
+        await RemoveLabelsAsync(conversation);
+        (await ConfirmOkAsync(tenant.Client, tx.Id, body)).Should().Be(reply, "yinelenen istek ilk yanıtı alır");
+        PushesFor(receipt.Id).Should().ContainSingle("tekrar push göndermez");
+        (await LabelsAsync(conversation)).Should().BeEmpty("tekrar etiket koşmaz");
+        (await EventsAsync(tx.Id)).Should().ContainSingle("tekrar olay yazmaz");
+
+        // Elle eşlenmiş Unmatched satır, personel: başka kişinin elle kararının öğrettiği çift önce silinir (Karar 2).
+        var staff = await StaffClientAsync(tenant.Client);
+        var manual = await AddCustomerAsync(license);
+        var chosen = await AddCustomerAsync(license);
+        var manualHash = NewHash();
+        var manualAt = now.AddHours(-4);
+        var manualTx = await AddTransferAsync(license, PaymentMatchDecision.Unmatched, manualAt, shape: Iban(manualHash),
+            row: m => DecideManually(m, manual, manualAt));
+        await AddBondAsync(license, manual, manualHash, IbanMemorySource.ManualMatch, manualTx.Id, manualAt.AddMinutes(30),
+            manualAt);
+        var chosenReceipt = await AddReceiptAsync(license, PaymentStatus.Pending, manualAt.AddHours(-1), customer: chosen);
+
+        (await ConfirmOkAsync(staff.Client, manualTx.Id, ConfirmBody(chosen, 1, receipt: chosenReceipt.Id)))
+            .Should().Be(new BankDecisionResultDto("approved", 2));
+
+        (await BondsAsync(license, manualHash)).Select(m => (m.WpfCustomerId, m.LearnedFrom, m.SourceBankTransactionId))
+            .Should().Equal(new[] { (chosen, IbanMemorySource.BankConfirm, (Guid?)manualTx.Id) },
+                "elle kararın öğrettiği çift silinir, yeni müşteriye BankConfirm çifti");
+        (await IbanStateAsync(license, manualHash))!.Shared.Should().BeFalse("silinen çift kişi sayımına girmez");
+        var approved = await PaymentAsync(chosenReceipt.Id);
+        (approved.Status, approved.ApprovalSource, approved.ApprovedByCustomerId, approved.ApprovedByOperatorId,
+                approved.BankTransactionId, approved.WpfCustomerId)
+            .Should().Be((PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.BankHuman, (Guid?)tenant.CustomerId,
+                (Guid?)staff.OperatorId, (Guid?)manualTx.Id, (Guid?)chosen), "personelde onaylayan personel");
+        var manualRow = await RowAsync(manualTx.Id);
+        (manualRow.Decision, manualRow.PaymentId, manualRow.ActualWpfCustomerId)
+            .Should().Be((PaymentMatchDecision.Approved, (Guid?)chosenReceipt.Id, (Guid?)chosen));
+    }
+
+    /// <summary>"Bu dekontun havalesi" (tasarım §4.4; S3b planı Görev 9, Karar 10, 2, 4): onaylı ve hiçbir harekete bağlanmamış aday
+    /// dekont havalenin kendisidir: satır <c>ClosedByReceipt</c> (ödemesi dekont, gerçek müşteri dekontunki, karar anı, durum, revizyon
+    /// +1), dekontun açık gap'i çözülür; yeni ödeme, tahsis ve kargo adımı yok, dekonta dokunulmaz (<c>BankTransactionId</c>
+    /// yazılmaz). <c>Awaiting</c> satırdan, geri alınmış ve elle eşlenmiş <c>Unmatched</c> satırdan geçer; elle eşlenmiş satırda başka
+    /// kişinin elle kararının öğrettiği çift önce silinir ve kişi sayımına girmez (Karar 2): dekontun müşterisine çelişkisiz çift
+    /// doğar. IBAN öbür <c>ClosedByReceipt</c> yolları gibi <c>HumanApproval</c> öğretilir, IBAN durumu yazılmaz (önceki
+    /// <c>Disputed</c> kalır). Olay <c>Confirmed</c>, tür <c>receipt-link</c>. Seçilen istekle (dolu <c>paymentRequests</c>) 400
+    /// <c>invalid-request</c>, hiçbir şey yazılmaz.</summary>
+    [Fact]
+    public async Task Dekontun_havalesi_ClosedByReceipt_gap_cozulur_odeme_tahsis_adim_yok()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var customer = await AddCustomerAsync(license);
+        var stream = await AddStreamAsync(license, now.AddHours(-9));
+        var record = await AddLeaseAsync(license, customer, stream, [await AddOrderAsync(license, customer, stream, 100m)],
+            now.AddHours(-8));
+
+        // Awaiting soru; dekontun açık gap'i ve önceki Disputed IBAN durumu.
+        var hash = NewHash();
+        await AddIbanStateAsync(license, hash, disputed: true, lastTransferAt: now.AddDays(-3));
+        var stateBefore = await IbanStateAsync(license, hash);
+        var awaiting = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), shape: Iban(hash),
+            row: m => Propose(m, customer));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-4), customer: customer);
+        var gap = await AddGapAsync(license, receipt.Id);
+
+        // Geri alınmış Unmatched soru (revizyon 3, geri alınmış banka satırı Rejected); müşterisi bilinmeyen, gap'siz dekont.
+        var reverted = await AddTransferAsync(license, PaymentMatchDecision.Unmatched, now.AddHours(-2),
+            row: m => m.DecisionRevision = 3);
+        await AddRejectedBankPaymentAsync(license, reverted, customer, n: 1);
+        var revertedReceipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-2.5));
+
+        // Elle eşlenmiş Unmatched soru: başka kişinin elle kararı ve öğrettiği çift; dekont seçilen müşterinin.
+        var manual = await AddCustomerAsync(license);
+        var receiptOwner = await AddCustomerAsync(license);
+        var manualHash = NewHash();
+        var manualAt = now.AddHours(-1);
+        var manualTx = await AddTransferAsync(license, PaymentMatchDecision.Unmatched, manualAt, shape: Iban(manualHash),
+            row: m => DecideManually(m, manual, manualAt));
+        await AddBondAsync(license, manual, manualHash, IbanMemorySource.ManualMatch, manualTx.Id, manualAt.AddMinutes(30),
+            manualAt);
+        var manualReceipt = await AddReceiptAsync(license, PaymentStatus.Approved, manualAt.AddHours(-1), customer: receiptOwner);
+
+        var paymentsBefore = await PaymentsAsync(license);
+        var receiptsBefore = new Dictionary<Guid, Payment>();
+        foreach (var r in new[] { receipt, revertedReceipt, manualReceipt })
+            receiptsBefore[r.Id] = await PaymentAsync(r.Id);
+
+        var rowBefore = await RowAsync(awaiting.Id);
+        var invalid = await ConfirmRawAsync(tenant.Client, awaiting.Id,
+            ConfirmBody(customer, 1, requests: [new RecordToken(record, 1)], receipt: receipt.Id));
+        invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest, "ödeme, tahsis ve adım yok: seçilen istek geçersiz");
+        (await TitleAsync(invalid)).Should().Be("invalid-request");
+        (await RowAsync(awaiting.Id)).Should().BeEquivalentTo(rowBefore, o => o.Excluding(m => m.BankTransaction), "400 yazmaz");
+        (await EventsAsync(awaiting.Id)).Should().BeEmpty("400 olay yazmaz");
+        (await GapAsync(gap)).ResolvedAt.Should().BeNull("400 gap'i çözmez");
+
+        (await ConfirmOkAsync(tenant.Client, awaiting.Id, ConfirmBody(customer, 1, receipt: receipt.Id)))
+            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 2));
+
+        var confirmed = (await EventsAsync(awaiting.Id)).Should().ContainSingle().Subject;
+        (await RowAsync(awaiting.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.ClosedByReceipt,
+            DecisionRevision = 2,
+            Status = PaymentMatchStatus.ConfirmedByHuman,
+            PaymentId = (Guid?)receipt.Id,
+            ActualWpfCustomerId = (Guid?)customer,
+            DecidedAt = (DateTimeOffset?)confirmed.CreatedAt,
+            DecidedVia = (BankDecisionSurface?)BankDecisionSurface.Panel,
+            IbanConfirmedAt = (DateTimeOffset?)awaiting.OccurredAt,
+        });
+        (await GapAsync(gap)).Should().BeEquivalentTo(new
+        {
+            ResolvedBankTransactionId = (Guid?)awaiting.Id,
+            ResolvedAt = (DateTimeOffset?)confirmed.CreatedAt,
+        }, "dekontun açık gap'i çözülür");
+        var bond = (await BondsAsync(license, hash)).Should().ContainSingle().Subject;
+        bond.Should().BeEquivalentTo(new
+        {
+            WpfCustomerId = customer,
+            LearnedFrom = IbanMemorySource.HumanApproval,
+            SourceBankTransactionId = (Guid?)awaiting.Id,
+        }, "öbür ClosedByReceipt yolları gibi gölge öğrenme");
+        (await IbanStateAsync(license, hash)).Should().BeEquivalentTo(stateBefore, o => o.Excluding(s => s!.License),
+            "IBAN durumu yazılmaz, önceki Disputed kalır");
+        confirmed.Should().BeEquivalentTo(new
+        {
+            Action = BankDecisionActions.Confirmed,
+            PaymentId = (Guid?)receipt.Id,
+            WpfCustomerId = (Guid?)customer,
+            ExpectationId = (Guid?)null,
+        });
+        var details = ConfirmDetailsOf(confirmed);
+        (details.Decision, details.Revision, details.Kind).Should().Be(("closedbyreceipt", 2, "receipt-link"));
+        details.Expectations.Should().BeEmpty();
+        (details.MemoryId, details.LearnedFrom).Should().Be(((Guid?)bond.Id, (string?)null));
+
+        (await ConfirmOkAsync(tenant.Client, reverted.Id, ConfirmBody(customer, 3, receipt: revertedReceipt.Id)))
+            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 4), "geri alınmış Unmatched satırdan");
+        var revertedRow = await RowAsync(reverted.Id);
+        (revertedRow.Decision, revertedRow.PaymentId, revertedRow.ActualWpfCustomerId, revertedRow.Status)
+            .Should().Be((PaymentMatchDecision.ClosedByReceipt, (Guid?)revertedReceipt.Id, (Guid?)customer,
+                PaymentMatchStatus.ManualOnly), "müşterisi bilinmeyen dekontta kararın müşterisi isteğinki");
+
+        (await ConfirmOkAsync(tenant.Client, manualTx.Id, ConfirmBody(receiptOwner, 1, receipt: manualReceipt.Id)))
+            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 2), "elle eşlenmiş Unmatched satırdan");
+        var manualRow = await RowAsync(manualTx.Id);
+        (manualRow.Decision, manualRow.PaymentId, manualRow.ActualWpfCustomerId)
+            .Should().Be((PaymentMatchDecision.ClosedByReceipt, (Guid?)manualReceipt.Id, (Guid?)receiptOwner));
+        (await BondsAsync(license, manualHash)).Select(m => (m.WpfCustomerId, m.LearnedFrom, m.SourceBankTransactionId))
+            .Should().Equal(new[] { (receiptOwner, IbanMemorySource.HumanApproval, (Guid?)manualTx.Id) },
+                "elle kararın öğrettiği çift önce silinir ve sayılmaz: dekontun müşterisine çelişkisiz HumanApproval çifti");
+        (await IbanStateAsync(license, manualHash)).Should().BeNull("IBAN durumu yazılmaz");
+
+        (await PaymentsAsync(license)).Select(p => p.Id).Should().BeEquivalentTo(paymentsBefore.Select(p => p.Id),
+            "yeni ödeme yazılmaz");
+        foreach (var (id, before) in receiptsBefore)
+        {
+            (await PaymentAsync(id)).Should().BeEquivalentTo(before, o => o.Excluding(p => p.License),
+                "dekonta dokunulmaz, BankTransactionId yazılmaz");
+            (await AllocationsAsync(id)).Should().BeEmpty("tahsis yok");
+            (await StepsAsync(id)).Should().BeEmpty("kargo adımı yok");
+        }
+    }
+
+    /// <summary>Aday olmayan dekont (tasarım §4.4 "Evet" sayfası; S3b planı Karar 10, Review Focus 2): başka kişinin, tutarı farklı,
+    /// ödeme anı ±2 günün dışında (2 gün 1 dakika), harekete bağlı ya da reddedilmiş dekontla (ve bilinmeyen Id'yle) dekont kolu 409
+    /// <c>stale</c>; hiçbir şey yazılmaz: satır, olay ve dekontlar aynı. Aynı soruya seçilen kişinin aday dekontu geçer (kontrol).</summary>
+    [Fact]
+    public async Task Aday_olmayan_dekont_stale()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var customer = await AddCustomerAsync(license);
+        var other = await AddCustomerAsync(license);
+        var at = now.AddHours(-3);
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, at, 300m, row: m => Propose(m, customer));
+        var othersPending = await AddReceiptAsync(license, PaymentStatus.Pending, at.AddHours(-1), 300m, customer: other);
+        var otherAmount = await AddReceiptAsync(license, PaymentStatus.Pending, at.AddHours(-1), 299m, customer: customer);
+        var outside = await AddReceiptAsync(license, PaymentStatus.Pending,
+            at - PaymentMatchReconciler.CandidateWindow - TimeSpan.FromMinutes(1), 300m, customer: customer);
+        var linked = await AddReceiptAsync(license, PaymentStatus.Approved, at.AddHours(-1), 300m, customer: customer);
+        await AddTransferAsync(license, PaymentMatchDecision.ClosedByReceipt, at.AddMinutes(-30), 300m, row: m =>
+        {
+            m.PaymentId = linked.Id;
+            m.ActualWpfCustomerId = customer;
+            m.DecidedAt = at.AddMinutes(-20);
+            m.Status = PaymentMatchStatus.ConfirmedByHuman;
+        });
+        var rejected = await AddReceiptAsync(license, PaymentStatus.Rejected, at.AddHours(-1), 300m, customer: customer);
+        (await RequestsAsync(tenant.Client, tx.Id, customer)).Receipts.Should().BeEmpty("ön koşul: hiçbiri aday değil");
+        var rowBefore = await RowAsync(tx.Id);
+        var paymentsBefore = await PaymentsAsync(license);
+
+        foreach (var (why, receiptId) in new[]
+                 {
+                     ("başka kişinin", othersPending.Id), ("tutarı farklı", otherAmount.Id), ("2 gün 1 dakika", outside.Id),
+                     ("harekete bağlı", linked.Id), ("reddedilmiş", rejected.Id), ("bilinmeyen", Guid.NewGuid()),
+                 })
+            await ExpectConfirmConflictAsync(tenant.Client, tx.Id, ConfirmBody(customer, 1, receipt: receiptId), "stale", why);
+
+        (await RowAsync(tx.Id)).Should().BeEquivalentTo(rowBefore, o => o.Excluding(m => m.BankTransaction), "409 yazmaz");
+        (await EventsAsync(tx.Id)).Should().BeEmpty("409 olay yazmaz");
+        (await PaymentsAsync(license)).Should().BeEquivalentTo(paymentsBefore, o => o.Excluding(p => p.License),
+            "dekontlara dokunulmaz, ödeme yazılmaz");
+
+        var control = await AddReceiptAsync(license, PaymentStatus.Pending, at.AddHours(-1), 300m, customer: customer);
+        (await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(customer, 1, receipt: control.Id)))
+            .Should().Be(new BankDecisionResultDto("approved", 2), "kontrol: seçilen kişinin aday dekontu");
+    }
+
+    /// <summary>İlk değerlendirmenin başka kişideki dekontu (tasarım §4.4: ilk değerlendirmede bu havaleyi tek aday bulan gap'in dekontu
+    /// kişisine bakılmadan adaydır; S3b planı Karar 10): sayfa A'nın (önerisi A), dekont B'nin. "Bu dekontun havalesi"nde kararın
+    /// müşterisi dekontun müşterisidir: gerçek müşteri B, durum B'ye göre (<c>Contradicted</c>), <c>HumanApproval</c> çifti B'ye, A'ya
+    /// çift yok, olayın müşterisi B, dekontun gap'i çözülür. A canlıyken dekontun müşterisi silinmişse 409 <c>wpf-customer-purged</c>,
+    /// hiçbir şey yazılmaz (Karar 6'nın reddi kararın müşterisine de).</summary>
+    [Fact]
+    public async Task Ilk_degerlendirmenin_baska_kisideki_dekontu_aday_karar_ve_IBAN_dekontun_kisisine()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var a = await AddCustomerAsync(license);
+        var b = await AddCustomerAsync(license);
+        var hash = NewHash();
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), shape: Iban(hash),
+            row: m => Propose(m, a));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-4), customer: b);
+        var gap = await AddGapAsync(license, receipt.Id);
+        await AddEvaluationAsync(license, tx, receipt.Id, gap);
+        (await RequestsAsync(tenant.Client, tx.Id, a)).Receipts.Select(r => r.PaymentId)
+            .Should().Equal(new[] { receipt.Id }, "ön koşul: ilk değerlendirmenin dekontu kişisine bakılmadan aday");
+
+        (await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(a, 1, receipt: receipt.Id)))
+            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 2));
+
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.PaymentId, row.ActualWpfCustomerId, row.Status).Should().Be((PaymentMatchDecision.ClosedByReceipt,
+            (Guid?)receipt.Id, (Guid?)b, PaymentMatchStatus.Contradicted), "karar dekontun kişisine, durum B'ye göre");
+        (await BondsAsync(license, hash)).Select(m => (m.WpfCustomerId, m.LearnedFrom))
+            .Should().Equal(new[] { (b, IbanMemorySource.HumanApproval) }, "çift B'ye, A'ya yok");
+        (await EventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Confirmed).Should().ContainSingle()
+            .Which.WpfCustomerId.Should().Be(b, "olayın müşterisi B");
+        (await GapAsync(gap)).ResolvedBankTransactionId.Should().Be(tx.Id, "dekontun gap'i çözülür");
+
+        // A canlı, dekontun müşterisi silinmiş: hiçbir şey yazılmaz.
+        var purged = await AddCustomerAsync(license);
+        var purgedHash = NewHash();
+        var purgedTx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2), shape: Iban(purgedHash),
+            row: m => Propose(m, a));
+        var purgedReceipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-2.5), customer: purged);
+        var purgedGap = await AddGapAsync(license, purgedReceipt.Id);
+        await AddEvaluationAsync(license, purgedTx, purgedReceipt.Id, purgedGap);
+        await WithDbAsync(async db =>
+        {
+            (await db.WpfCustomerProjections.SingleAsync(c => c.Id == purged)).MarkPurged(now);
+            await db.SaveChangesAsync();
+        });
+        var rowBefore = await RowAsync(purgedTx.Id);
+        var eventsBefore = await EventsAsync(purgedTx.Id);
+        var receiptBefore = await PaymentAsync(purgedReceipt.Id);
+
+        var problem = await ExpectConfirmConflictAsync(tenant.Client, purgedTx.Id, ConfirmBody(a, 1, receipt: purgedReceipt.Id),
+            "wpf-customer-purged", "kararın müşterisi (dekontunki) silinmiş");
+        problem.GetProperty("detail").GetString().Should().Be("Müşteri silinmiş; başka müşteri seçin.");
+        (await RowAsync(purgedTx.Id)).Should().BeEquivalentTo(rowBefore, o => o.Excluding(m => m.BankTransaction), "409 yazmaz");
+        (await EventsAsync(purgedTx.Id)).Should().BeEquivalentTo(eventsBefore, o => o.Excluding(e => e.License), "409 olay yazmaz");
+        (await BondsAsync(license, purgedHash)).Should().BeEmpty("409 çift yazmaz");
+        (await GapAsync(purgedGap)).ResolvedAt.Should().BeNull("409 gap'i çözmez");
+        (await PaymentAsync(purgedReceipt.Id)).Should().BeEquivalentTo(receiptBefore, o => o.Excluding(p => p.License));
+    }
+
+    /// <summary>Müşterisi bilinmeyen dekontun havalesi (S3b planı Karar 10): dekontun müşterisi çözülemiyorsa (saklı müşteri ve shopper
+    /// yok) kararın müşterisi isteğin asıl kaydıdır: kopya Id'siyle gelen isteğin asıl kaydına gerçek müşteri, <c>HumanApproval</c>
+    /// çifti ve olayın müşterisi; önerisiz satırda durum <c>ManualOnly</c>. İsteğin müşterisi silinmişse 409
+    /// <c>wpf-customer-purged</c>, hiçbir şey yazılmaz.</summary>
+    [Fact]
+    public async Task Musterisi_bilinmeyen_dekontun_havalesi_istegin_musterisine()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var canonical = await AddCustomerAsync(license);
+        var copy = await AddCustomerAsync(license, shape: c => c.MergedIntoId = canonical);
+        var hash = NewHash();
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), shape: Iban(hash));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-4));
+
+        (await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(copy, 1, receipt: receipt.Id)))
+            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 2));
+
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.PaymentId, row.ActualWpfCustomerId, row.Status).Should().Be((PaymentMatchDecision.ClosedByReceipt,
+            (Guid?)receipt.Id, (Guid?)canonical, PaymentMatchStatus.ManualOnly), "kararın müşterisi isteğin asıl kaydı");
+        (await BondsAsync(license, hash)).Select(m => (m.WpfCustomerId, m.LearnedFrom))
+            .Should().Equal(new[] { (canonical, IbanMemorySource.HumanApproval) }, "çift isteğin asıl kaydına");
+        (await EventsAsync(tx.Id)).Should().ContainSingle().Which.WpfCustomerId.Should().Be(canonical);
+
+        var gone = await AddCustomerAsync(license);
+        await WithDbAsync(async db =>
+        {
+            (await db.WpfCustomerProjections.SingleAsync(c => c.Id == gone)).MarkPurged(now);
+            await db.SaveChangesAsync();
+        });
+        var goneHash = NewHash();
+        var goneTx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2), shape: Iban(goneHash));
+        var goneReceipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-2.5));
+        var rowBefore = await RowAsync(goneTx.Id);
+        var receiptBefore = await PaymentAsync(goneReceipt.Id);
+
+        await ExpectConfirmConflictAsync(tenant.Client, goneTx.Id, ConfirmBody(gone, 1, receipt: goneReceipt.Id),
+            "wpf-customer-purged", "isteğin müşterisi silinmiş");
+        (await RowAsync(goneTx.Id)).Should().BeEquivalentTo(rowBefore, o => o.Excluding(m => m.BankTransaction), "409 yazmaz");
+        (await EventsAsync(goneTx.Id)).Should().BeEmpty();
+        (await BondsAsync(license, goneHash)).Should().BeEmpty();
+        (await PaymentAsync(goneReceipt.Id)).Should().BeEquivalentTo(receiptBefore, o => o.Excluding(p => p.License));
+    }
+
+    /// <summary>Aday dekont varken düz "Evet" (tasarım §4.4: "Düz 'Evet' yine seçilebilir (iki ayrı ödeme)"): dekont kolu seçilmeden
+    /// onaylanan havaleye banka satırı yazılır, karar satırı ona bağlanır; bekleyen ve onaylı aday dekontlar olduğu gibi kalır.</summary>
+    [Fact]
+    public async Task Aday_dekont_varken_duz_Evet_iki_ayri_odeme()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var customer = await AddCustomerAsync(license);
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), row: m => Propose(m, customer));
+        var pending = await AddReceiptAsync(license, PaymentStatus.Pending, now.AddHours(-4), customer: customer);
+        var approved = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-5), customer: customer);
+        (await RequestsAsync(tenant.Client, tx.Id, customer)).Receipts.Select(r => r.PaymentId)
+            .Should().BeEquivalentTo(new[] { pending.Id, approved.Id }, "ön koşul: iki dekont da aday");
+        var pendingBefore = await PaymentAsync(pending.Id);
+        var approvedBefore = await PaymentAsync(approved.Id);
+
+        (await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(customer, 1)))
+            .Should().Be(new BankDecisionResultDto("approved", 2));
+
+        var bank = (await BankPaymentsAsync(tx.Id)).Should().ContainSingle("banka satırı yazılır").Subject;
+        bank.Source.Should().Be(PaymentSource.Bank);
+        (await RowAsync(tx.Id)).PaymentId.Should().Be(bank.Id);
+        (await PaymentAsync(pending.Id)).Should().BeEquivalentTo(pendingBefore, o => o.Excluding(p => p.License),
+            "bekleyen dekont olduğu gibi kalır");
+        (await PaymentAsync(approved.Id)).Should().BeEquivalentTo(approvedBefore, o => o.Excluding(p => p.License),
+            "onaylı dekont olduğu gibi kalır");
+        (await PaymentsAsync(license)).Should().HaveCount(3, "iki ayrı ödeme: dekontlar ve banka satırı");
+    }
+
+    /// <summary>"Bu dekontu onayla" dekontun <c>Status</c> jetonunda kaybederse (kaydından önce dekont panelden onaylandı; tasarım §5.3,
+    /// S3b planı Karar 10 ve Görev 17'nin "confirm kaybederse stale"i): iskeletin yeniden denemesi dekontu onaylı ve bağsız bulur ama
+    /// kolu sessizce "Bu dekontun havalesi"ne çevirmez: 409 <c>stale</c>, hiçbir şey yazılmaz (ekran bayattır). Yarış, ilk kaydın
+    /// önünde panel onayını yazıp jeton çakışmasını fırlatan bir kesmeciyle kurulur (InMemory'de işlem yoktur, kayıt yazmadan düşer).</summary>
+    [Fact]
+    public async Task Bekleyen_dekont_jetonda_kaybedilirse_yeniden_deneme_kolu_degistirmez_stale()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var customer = await AddCustomerAsync(license);
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), row: m => Propose(m, customer));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Pending, now.AddHours(-4), customer: customer);
+        var rowBefore = await RowAsync(tx.Id);
+        var panelApproval = new RaceBeforeFirstSave(() => WithDbAsync(async db =>
+        {
+            var r = await db.Payments.SingleAsync(p => p.Id == receipt.Id);
+            r.Status = PaymentStatus.Approved;
+            r.ApprovedAt = now;
+            r.ApprovedByCustomerId = tenant.CustomerId;
+            r.UpdatedAt = now;
+            await db.SaveChangesAsync();
+        }));
+
+        using var scope = _factory.Services.CreateScope();
+        var options = scope.ServiceProvider.GetRequiredService<DbContextOptions<LicenseDbContext>>();
+        var bank = scope.ServiceProvider.GetRequiredService<IOptions<BankOptions>>().Value;
+        await using var raced = new LicenseDbContext(
+            new DbContextOptionsBuilder<LicenseDbContext>(options).AddInterceptors(panelApproval).Options);
+        var reply = await BankServiceGraph.Build(raced, bank).Decisions.ConfirmAsync(license, tx.Id,
+            new BankConfirmInput(customer, 1, Guid.NewGuid(), receipt.Id, []),
+            new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), tenant.CustomerId,
+            DataDestruction.AdminActor, CancellationToken.None);
+
+        panelApproval.Fired.Should().Be(2, "ön koşul: ilk kayıt panel onayına kaybetti, yeniden deneme koştu");
+        reply.Kind.Should().Be(BankDecisionReplyKind.Stale, "denemeler arasında dekontun hâli değişti: ekran bayat");
+        (await RowAsync(tx.Id)).Should().BeEquivalentTo(rowBefore, o => o.Excluding(m => m.BankTransaction), "409 yazmaz");
+        (await EventsAsync(tx.Id)).Should().BeEmpty();
+        var after = await PaymentAsync(receipt.Id);
+        (after.Status, after.ApprovalSource, after.BankTransactionId)
+            .Should().Be((PaymentStatus.Approved, (PaymentApprovalSource?)null, (Guid?)null), "yalnız panelin onayı");
+        (await AllocationsAsync(receipt.Id)).Should().BeEmpty();
+        (await StepsAsync(receipt.Id)).Should().BeEmpty();
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Tenant(HttpClient Client, Guid CustomerId);
@@ -1422,6 +1918,92 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         return receipt;
     }
 
+    /// <summary>Dekont (kaydeder): durum, ödeme anı ve tutar; müşteri (<c>WpfCustomerId</c>) ve shopper verilmezse bilinmeyen.
+    /// Onaylı dekont bugünkü düz onayın damgasıyla (kaynak boş), reddedilmiş dekont ret anıyla.</summary>
+    private async Task<Payment> AddReceiptAsync(Guid license, PaymentStatus status, DateTimeOffset paidAt, decimal amount = 100m,
+        Guid? customer = null, Guid? shopper = null)
+    {
+        var receipt = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = license, Amount = amount, PaidAt = paidAt, ReferansNo = $"r-{Guid.NewGuid():N}",
+            Status = status, WpfCustomerId = customer, ShopperId = shopper,
+            ApprovedAt = status == PaymentStatus.Approved ? paidAt.AddMinutes(30) : null,
+            RejectedAt = status == PaymentStatus.Rejected ? paidAt.AddMinutes(30) : null,
+            CreatedAt = paidAt, UpdatedAt = paidAt.AddMinutes(30),
+        };
+        await WithDbAsync(async db =>
+        {
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        });
+        return receipt;
+    }
+
+    private Task<Payment> PaymentAsync(Guid paymentId) =>
+        WithDbAsync(db => db.Payments.AsNoTracking().SingleAsync(p => p.Id == paymentId));
+
+    /// <summary>Dekontun açık gap'i (kaydeder); Id'si döner.</summary>
+    private async Task<Guid> AddGapAsync(Guid license, Guid paymentId)
+    {
+        var id = Guid.NewGuid();
+        await WithDbAsync(async db =>
+        {
+            db.PaymentMatchGaps.Add(new PaymentMatchGap
+            {
+                Id = id, LicenseId = license, PaymentId = paymentId, Reason = PaymentMatchGapReason.NoCandidate,
+                CreatedAt = DateTimeOffset.UtcNow.AddHours(-1),
+            });
+            await db.SaveChangesAsync();
+        });
+        return id;
+    }
+
+    private Task<PaymentMatchGap> GapAsync(Guid gapId) =>
+        WithDbAsync(db => db.PaymentMatchGaps.AsNoTracking().SingleAsync(g => g.Id == gapId));
+
+    /// <summary>Hareketin ilk değerlendirme olayı (kaydeder): olayın dekont adayı (<c>receiptPaymentId</c>) ve onu tutan gap, servisin
+    /// <c>DetailsJson</c> biçimiyle (<c>{expectations, requested, receiptPaymentId, gapId}</c>).</summary>
+    private Task AddEvaluationAsync(Guid license, BankTransaction tx, Guid receiptPaymentId, Guid? gapId) =>
+        WithDbAsync(async db =>
+        {
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = license, CreatedAt = tx.FetchedAt, TxId = tx.Id,
+                ActorKind = BankDecisionActorKind.System, Surface = BankDecisionSurface.Sink, Action = BankDecisionActions.Evaluated,
+                RuleVersion = BankAutoApproveRule.Version, WouldAutoApprove = false,
+                DetailsJson = JsonSerializer.Serialize(
+                    new { expectations = Array.Empty<object>(), requested = (decimal?)null, receiptPaymentId, gapId },
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+            });
+            await db.SaveChangesAsync();
+        });
+
+    /// <summary>Ödemenin shopper push'ları (<c>data.paymentId</c>).</summary>
+    private List<RecordingNotificationSender.ShopperNotification> PushesFor(Guid paymentId) =>
+        _factory.Push.SentToShoppers
+            .Where(n => n.Data is { } data && data.TryGetValue("paymentId", out var id) && id == paymentId.ToString())
+            .ToList();
+
+    /// <summary>Yarışın kaybedeni: ilk kayıttan önce bir kez rakip yazıyı (kendi bağlamında) koşar ve jeton çakışmasını fırlatır;
+    /// kayıt hiçbir şey yazmadan düşer, iskeletin yeniden denemesi rakibin yazısını görür. Her kayıt denemesini sayar.</summary>
+    private sealed class RaceBeforeFirstSave(Func<Task> rival) : SaveChangesInterceptor
+    {
+        private int _fired;
+
+        public int Fired => Volatile.Read(ref _fired);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _fired) == 1)
+            {
+                await rival();
+                throw new DbUpdateConcurrencyException("test: dekont okunduktan sonra panelden onaylandı");
+            }
+            return result;
+        }
+    }
+
     /// <summary>Geri alınmış "Evet"in banka satırı (kaydeder): <c>Rejected</c>, n'inci banka satırı.</summary>
     private Task AddRejectedBankPaymentAsync(Guid license, BankTransaction tx, Guid customer, int n) =>
         WithDbAsync(async db =>
@@ -1525,18 +2107,20 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         return doc.RootElement.TryGetProperty("title", out var title) ? title.GetString() : null;
     }
 
-    /// <summary>"Evet"in gövdesi: müşteri seçicinin hex'iyle, istek kimliği verilmezse üretilir.</summary>
+    /// <summary>"Evet"in gövdesi: müşteri seçicinin hex'iyle, istek kimliği verilmezse üretilir; <paramref name="receipt"/> dekont kolu
+    /// (<c>receiptPaymentId</c>), düz "Evet"te boş.</summary>
     private static object ConfirmBody(Guid customer, int revision, Guid? requestId = null,
-        IReadOnlyList<RecordToken>? requests = null) =>
-        ConfirmBody(customer.ToString("N"), revision, requestId, requests);
+        IReadOnlyList<RecordToken>? requests = null, Guid? receipt = null) =>
+        ConfirmBody(customer.ToString("N"), revision, requestId, requests, receipt);
 
     private static object ConfirmBody(string customer, int revision, Guid? requestId = null,
-        IReadOnlyList<RecordToken>? requests = null) =>
+        IReadOnlyList<RecordToken>? requests = null, Guid? receipt = null) =>
         new
         {
             wpfCustomerId = customer,
             decisionRevision = revision,
             requestId = requestId ?? Guid.NewGuid(),
+            receiptPaymentId = receipt,
             paymentRequests = (requests ?? []).Select(r => new { id = r.Id, version = r.Version }).ToArray(),
         };
 

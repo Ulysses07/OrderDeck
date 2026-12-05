@@ -737,8 +737,10 @@ public sealed class PaymentMatchReconciler
     /// işaretlenir (<see cref="PaymentMatch.IbanConfirmedAt"/>): kaldırmada bağın süresi yalnız işaretli kararlardan geri hesaplanır.
     /// IBAN'sız hareket ve çelişki doğrulama değildir, işaretlenmez. Özeti geçerli IBAN'dan üretilmemiş hareket
     /// (<see cref="BankTransaction.CounterpartyIbanHashValid"/> false: KVKK Ö-7 kesme anından önce çekilmiş) ne öğretir ne tazeler.
-    /// Sonucu döner (elle eşlemenin bildirimi; dekont onayı yolu kullanmaz).</summary>
-    private async Task<ManualMatchIbanOutcome> LearnIbanAsync(PaymentMatch match, BankTransaction tx, Guid wpfCustomerId,
+    /// Dışlanan hareketi sınamaz (çağıranın işi). Karar servisinin "Bu dekontun havalesi" kolu da bununla öğretir
+    /// (<see cref="IbanMemorySource.HumanApproval"/>; S3b planı Karar 10): öbür <c>ClosedByReceipt</c> yolları gibi, kaydetmez. Sonucu
+    /// döner (elle eşlemenin bildirimi ve "Bu dekontun havalesi" olayının çifti; dekont onayı yolu kullanmaz).</summary>
+    internal async Task<ManualMatchIbanOutcome> LearnIbanAsync(PaymentMatch match, BankTransaction tx, Guid wpfCustomerId,
         IbanMemorySource source, CancellationToken ct)
     {
         // Banka karşı IBAN'ı boş ya da maskeli gönderdi: özet yok (ObifinPollJob, BankHasher.NormalizeIban).

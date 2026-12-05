@@ -368,7 +368,8 @@ public class Program
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Expectations.PaymentAllocationWriter>();
         // Havalenin değerlendirmesi (spec 2026-10-10 §3 "İlk değerlendirme"; S3a) ve insan kararları ("Evet" dahil, S3b): sink ve
-        // tarama çağırır; gölge yol ya da tek kayıtta karar. Tahsis yazıcısını ve ödeme kararı etkilerini (etiket) kullanır.
+        // tarama çağırır; gölge yol ya da tek kayıtta karar. Tahsis yazıcısını, ödeme kararı etkilerini (etiket, dekont push'u) ve
+        // "Evet"in dekont adayları için havale okuyucusunu (BankTransferReader; okuyucu servise bağımlı değil) kullanır.
         // BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentDecisionService>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
