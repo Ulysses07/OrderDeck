@@ -341,9 +341,12 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
         var declined = await DeclineAsync(s.Client, tx.Id, revision: 1);
         declined.StatusCode.Should().Be(HttpStatusCode.OK, await declined.Content.ReadAsStringAsync());
         var receipt = await AddReceiptAsync(s, 450m, tx.OccurredAt.AddMinutes(10));
-        // Kontrol: karar katmanına girmemiş aynı biçimli havaleye dekont bağlanır (kurulum bağlanabilir bir dekont kurar).
-        var control = await AddIncomingAsync(s.License, now.AddHours(-1), hash: null, amount: 470m);
-        var controlReceipt = await AddReceiptAsync(s, 470m, control.OccurredAt.AddMinutes(10));
+        // Kontrol: karar katmanına girmemiş aynı biçimli havaleye dekont bağlanır (kurulum bağlanabilir bir dekont kurar). Onay işi
+        // enabled lisansta Since'ten yeni adaya yalnız doğrulanmış bağı kurar (S3b planı Karar 12): kontrolün dekontunun gönderen adı
+        // havalenin açıklamasında geçer.
+        var payer = $"Alici {Letters(8)}";
+        var control = await AddIncomingAsync(s.License, now.AddHours(-1), hash: null, amount: 470m, description: $"EFT GELEN {payer}");
+        var controlReceipt = await AddReceiptAsync(s, 470m, control.OccurredAt.AddMinutes(10), payer);
 
         await ApproveAsync(receipt);
         await ApproveAsync(controlReceipt);
@@ -441,15 +444,16 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
         return doc.RootElement.Clone();
     }
 
-    /// <summary>Gelen hareket (kaydeder), satırsız; özet verilirse geçerli IBAN'dan.</summary>
+    /// <summary>Gelen hareket (kaydeder), satırsız; özet verilirse geçerli IBAN'dan. Açıklama verilmezse üretilir.</summary>
     private async Task<BankTransaction> AddIncomingAsync(Guid license, DateTimeOffset occurredAt, string? hash,
-        decimal amount = 300m)
+        decimal amount = 300m, string? description = null)
     {
         var tx = new BankTransaction
         {
             Id = Guid.NewGuid(), LicenseId = license, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
             BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL",
-            OccurredAt = occurredAt, Description = $"EFT GELEN {Letters(6)}", TransactionCode = "FT", FetchedAt = occurredAt,
+            OccurredAt = occurredAt, Description = description ?? $"EFT GELEN {Letters(6)}", TransactionCode = "FT",
+            FetchedAt = occurredAt,
             CounterpartyIbanHash = hash, CounterpartyIbanHashValid = hash is not null,
         };
         await WithDbAsync(async db =>
@@ -499,13 +503,13 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
             await db.SaveChangesAsync();
         });
 
-    /// <summary>Müşterinin shopper'ından onaylı dekont (kaydeder); gönderen adı boş.</summary>
-    private async Task<Payment> AddReceiptAsync(Seeded s, decimal amount, DateTimeOffset paidAt)
+    /// <summary>Müşterinin shopper'ından onaylı dekont (kaydeder); gönderen adı verilmezse boş.</summary>
+    private async Task<Payment> AddReceiptAsync(Seeded s, decimal amount, DateTimeOffset paidAt, string payerName = "")
     {
         var now = DateTimeOffset.UtcNow;
         var receipt = new Payment
         {
-            Id = Guid.NewGuid(), LicenseId = s.License, ShopperId = s.Shopper, WpfCustomerId = s.Customer, PayerName = "",
+            Id = Guid.NewGuid(), LicenseId = s.License, ShopperId = s.Shopper, WpfCustomerId = s.Customer, PayerName = payerName,
             Amount = amount, PaidAt = paidAt, ReferansNo = $"r-{Guid.NewGuid():N}", Status = PaymentStatus.Approved,
             ApprovedAt = now, CreatedAt = now, UpdatedAt = now,
         };
@@ -517,12 +521,13 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
         return receipt;
     }
 
-    /// <summary>Dekont onayının bağdaştırma işi, kendi kapsamında.</summary>
+    /// <summary>Dekont onayının bağdaştırma işi, kendi kapsamında, üretimin DI'ından (<see cref="PaymentMatchReconcileJob"/>, S3b planı
+    /// Görev 11: <c>enabled</c> lisansta <c>Since</c>'ten yeni tek adayda karar servisi, öbür hâllerde gölge yolu).</summary>
     private async Task ApproveAsync(Payment receipt)
     {
         using var scope = _factory.Services.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<PaymentMatchReconciler>()
-            .ReconcileApprovalAsync(receipt, CancellationToken.None);
+        await scope.ServiceProvider.GetRequiredService<PaymentMatchReconcileJob>()
+            .RunAsync(receipt.Id, CancellationToken.None);
     }
 
     /// <summary>Havalenin değerlendirmesi, üretimin grafiğiyle kendi kapsamında (sink yüzeyi).</summary>

@@ -3,7 +3,6 @@ using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
@@ -18,13 +17,16 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// sink"): InMemory işlem, uygulama kilidi ve tekil indeks uygulamaz. (1) Olay yazılamazsa (sütuna sığmaz) satır, karar ve IBAN
 /// durumu da yazılmaz: tek kayıt, tek işlem. (2) Sink ile tarama aynı hareketi değerlendirir: rakip önce commit eder, hareket
 /// başına tek satır indeksi (2601) kaydı reddeder, yeniden deneme taze satırı karar katmanında bulur; tek satır, tek olay. (3)
-/// Değerlendirme dekont onayının bağdaştırmasıyla yarışır: değerlendirme önce commit ederse eşleştiricinin satırı 2601'le
-/// kazananı döner, bağdaştırıcının bayat seçimi (K2) bir kez yeniden denenir ve <c>taken</c> (K3) hareketi eler, dekont gap'e
-/// düşer. (4) Taramanın 1b kuyruğu (<see cref="BankEvaluationQueue.Pending"/>) SQL'e çevrilir. Yarışlar sıraya dayanır
-/// (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15 Testler, §3
-/// "önceden dekonta bağlanmış None satır", §4.4; S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan satır bayrak
-/// açılınca tarama 1b'de soru ve ödeme olmadan kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı işlemde çözülür
-/// (gap, satır ve olay) ve sorulur; sink düşerse onay işi bağlar, tarama kapatır. (6) <c>Unmatched → Awaiting</c> (S3a planı Görev
+/// Değerlendirme dekont onayının bağdaştırma işiyle yarışır (S3b planı Görev 11, Karar 12: <c>enabled</c> lisansta iş
+/// <c>Since</c>'ten yeni doğrulanmış tek adayı kararla aynı kayıtta kapatır), iki sırada; kaybedenin kaydı hareket başına tek satır
+/// indeksinde (2601) düşer. Değerlendirme önce commit ederse işin yeniden denemesinin planı hareketi alınmış sayar (<c>taken</c>,
+/// K3), iş gölge yola düşer, dekont gap'e düşer; iş önce commit ederse değerlendirmenin yeniden denemesi satırı karar katmanında
+/// bulur (<c>AlreadyDecided</c>). (4) Taramanın 1b kuyruğu (<see cref="BankEvaluationQueue.Pending"/>) SQL'e çevrilir. Yarışlar
+/// sıraya dayanır (<see cref="RaceSaveHook"/>): paylaşımlı karar kilitleri birbirini beklemez. (5) Dekont ve havale (tasarım §15
+/// Testler, §3 "önceden dekonta bağlanmış None satır", §4.4; S3a planı Görev 11, Karar 4(4)): bayrak kapalıyken dekonta bağlanan
+/// satır bayrak açılınca tarama 1b'de soru ve ödeme olmadan kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı
+/// işlemde çözülür (gap, satır ve olay) ve sorulur; sink düşerse onay işi satırı kararla aynı kayıtta kapatır, tarama dokunmaz (S3b
+/// planı Görev 11). (6) <c>Unmatched → Awaiting</c> (S3a planı Görev
 /// 12, Karar 15): yeniden değerlendirmenin kaydından önce yayıncının kapatması commit ederse jeton kaydı reddeder, yeniden deneme
 /// satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
@@ -147,8 +149,16 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         sinkDb.ChangeTracker.Entries().Where(e => e.State != EntityState.Unchanged).Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task Degerlendirme_ile_onay_bagdastirmasi_yarisinda_dekont_gape_duser()
+    /// <summary>(3) Değerlendirme ile dekont onayının bağdaştırma işi aynı harekette (S3b planı Görev 11, Karar 12), iki sırada.
+    /// Hareketin satırı yok, tek aday <c>Since</c>'ten yeni ve bağ doğrulanmış (öneri dekontun müşterisi): iş onu kararla aynı kayıtta
+    /// kapatır, değerlendirme soru yazar; kaybedenin kaydı hareket başına tek satır indeksinde (2601) düşer. Değerlendirme önce: işin
+    /// yeniden denemesinin planı hareketi alınmış sayar (<c>taken</c>, K3), iş gölge yola düşer, dekont gap'e düşer, soruya dekont
+    /// bağlanmaz. İş önce: değerlendirmenin yeniden denemesi satırı karar katmanında bulur (<c>AlreadyDecided</c>); dekont bağlı, gap
+    /// yok, tek olay işin <c>Evaluated</c>'ı.</summary>
+    [Theory]
+    [InlineData("degerlendirme-once")]
+    [InlineData("is-once")]
+    public async Task Degerlendirme_ile_onay_bagdastirmasi_yarisinda_dekont_gape_duser(string sira)
     {
         var s = await SeedAsync();
         var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
@@ -161,35 +171,61 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         var race = new RaceSaveHook();
+        var failures = new FailedSaves();
         BankEvaluationOutcome? evaluated = null;
-        race.Once(async () =>
+        if (sira == "degerlendirme-once")
         {
-            await using var sinkDb = NewDb();
+            race.Once(async () =>
+            {
+                await using var sinkDb = NewDb();
+                evaluated = await BankServiceGraph.Build(sinkDb, _bank).Decisions
+                    .EvaluateAsync(tx, BankDecisionSurface.Sink, CancellationToken.None);
+            });
+            await using var jobDb = NewDb(race, failures);
+            await BankServiceGraph.Build(jobDb, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
+        }
+        else
+        {
+            race.Once(async () =>
+            {
+                await using var jobDb = NewDb();
+                await BankServiceGraph.Build(jobDb, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
+            });
+            await using var sinkDb = NewDb(race, failures);
             evaluated = await BankServiceGraph.Build(sinkDb, _bank).Decisions
                 .EvaluateAsync(tx, BankDecisionSurface.Sink, CancellationToken.None);
-        });
-        var matcherLog = new LogRecorder<PaymentMatcher>();
-        var reconcilerLog = new LogRecorder<PaymentMatchReconciler>();
-        await using var jobDb = NewDb(race);
-        var reconciler = new PaymentMatchReconciler(jobDb, new PaymentMatcher(jobDb, Options.Create(_bank), matcherLog),
-            Options.Create(_bank), reconcilerLog);
+        }
 
-        await reconciler.ReconcileApprovalAsync(receipt, CancellationToken.None);
-
-        evaluated.Should().Be(BankEvaluationOutcome.Awaiting, "değerlendirme bağdaştırmanın kaydından önce commit etti");
-        matcherLog.Entries.Should().Contain(e => e.Message.Contains("eşzamanlı başka bir çağrı yazdı"),
-            "MatchAsync 2601: kazananın satırı döner");
-        reconcilerLog.Entries.Where(e => e.Message.Contains("yeniden deneniyor")).Should().ContainSingle()
-            .Which.Message.Should().Contain("StaleCandidateException", "K2: kazanan satır karar katmanında");
+        failures.Numbers.Should().Equal(new int?[] { 2601 }, "hareket başına tek satır indeksi kaybedenin kaydını reddetti");
         await using var verify = NewDb();
         var row = await verify.PaymentMatches.AsNoTracking().SingleAsync();
-        (row.Decision, row.PaymentId, row.ActualWpfCustomerId, row.DecidedAt).Should().Be(
-            (PaymentMatchDecision.Awaiting, (Guid?)null, (Guid?)null, (DateTimeOffset?)null), "soruya dekont bağlanmaz");
-        var gap = (await verify.PaymentMatchGaps.AsNoTracking().ToListAsync())
-            .Should().ContainSingle("K3: yeniden denemenin seçimi hareketi aday saymaz, dekont gap'e düşer").Subject;
-        (gap.PaymentId, gap.Reason, gap.ResolvedAt).Should().Be(
-            (receipt.Id, PaymentMatchGapReason.NoCandidate, (DateTimeOffset?)null));
-        (await verify.BankDecisionEvents.AsNoTracking().CountAsync()).Should().Be(1);
+        var gaps = await verify.PaymentMatchGaps.AsNoTracking().ToListAsync();
+        var events = await verify.BankDecisionEvents.AsNoTracking().ToListAsync();
+        if (sira == "degerlendirme-once")
+        {
+            evaluated.Should().Be(BankEvaluationOutcome.Awaiting, "değerlendirme işin kaydından önce commit etti");
+            (row.Decision, row.PaymentId, row.ActualWpfCustomerId, row.DecidedAt).Should().Be(
+                (PaymentMatchDecision.Awaiting, (Guid?)null, (Guid?)null, (DateTimeOffset?)null), "soruya dekont bağlanmaz");
+            var gap = gaps.Should().ContainSingle("K3: yeniden denemenin planı hareketi aday saymaz, iş gölge yolda dekontu gap'e "
+                + "düşürür").Subject;
+            (gap.PaymentId, gap.Reason, gap.ResolvedAt).Should().Be(
+                (receipt.Id, PaymentMatchGapReason.NoCandidate, (DateTimeOffset?)null));
+            events.Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sink, "tek olay değerlendirmenin");
+        }
+        else
+        {
+            evaluated.Should().Be(BankEvaluationOutcome.AlreadyDecided, "iş değerlendirmenin kaydından önce kapattı");
+            (row.Decision, row.DecisionRevision, row.DecidedVia, row.PaymentId, row.ActualWpfCustomerId).Should().Be(
+                (PaymentMatchDecision.ClosedByReceipt, 1, (BankDecisionSurface?)BankDecisionSurface.ReceiptApproval,
+                    (Guid?)receipt.Id, (Guid?)s.CustomerId), "iş doğrulanmış bağı kararla aynı kayıtta kapattı");
+            gaps.Should().BeEmpty("dekont bağlı");
+            events.Should().ContainSingle("tek olay işin").Which.Should().BeEquivalentTo(new
+            {
+                Action = BankDecisionActions.Evaluated,
+                ActorKind = BankDecisionActorKind.System,
+                Surface = BankDecisionSurface.ReceiptApproval,
+            });
+        }
     }
 
     [Fact]
@@ -314,8 +350,12 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         (await CountAsync(db => db.Payments)).Should().Be(payments);
     }
 
+    /// <summary>(5) Sink düştü (hareketin satırı yok), dekont onaylandı (S3b planı Görev 11, Karar 12; tasarım §4.4: "<c>enabled</c>
+    /// iken … doğrulanmış bağda <c>Decision = ClosedByReceipt</c>'i aynı SaveChanges'te yazar"): onay işi tek adayı (<c>Since</c>'ten
+    /// yeni, öneri dekontun müşterisi) kararla aynı kayıtta kapatır, ara <c>None</c> satırı yok (S3a'da iş bağlıyor, tarama 1b
+    /// kapatıyordu). Tarama karar katmanındaki satıra dokunmaz: satır, olay ve gap aynı kalır.</summary>
     [Fact]
-    public async Task Sink_duserse_onay_isi_baglar_tarama_kapatir()
+    public async Task Sink_duserse_onay_isi_kapatir_tarama_dokunmaz()
     {
         var s = await SeedAsync();
         var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
@@ -328,17 +368,21 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
         await ApproveAsync(receipt);
-        var linked = await RowAsync(tx.Id);
-        (linked.PaymentId, linked.Status, linked.Decision).Should().Be(
-            ((Guid?)receipt.Id, PaymentMatchStatus.ConfirmedByHuman, PaymentMatchDecision.None),
-            "ön koşul: onay işi satırı yazıp bağladı, karar katmanının dışında");
+        var closed = await RowAsync(tx.Id);
+        (closed.PaymentId, closed.Status, closed.Decision, closed.DecisionRevision, closed.DecidedVia).Should().Be(
+            ((Guid?)receipt.Id, PaymentMatchStatus.ConfirmedByHuman, PaymentMatchDecision.ClosedByReceipt, 1,
+                (BankDecisionSurface?)BankDecisionSurface.ReceiptApproval),
+            "ön koşul: onay işi satırı kararla aynı kayıtta kapattı");
+        var evaluated = (await EventsAsync()).Should().ContainSingle().Subject;
+        (evaluated.Action, evaluated.ActorKind, evaluated.Surface, evaluated.TxId).Should().Be((BankDecisionActions.Evaluated,
+            BankDecisionActorKind.System, BankDecisionSurface.ReceiptApproval, (Guid?)tx.Id));
+        closed.CreatedAt.Should().Be(evaluated.CreatedAt, "ara None satırı yok: satır olayla aynı kayıtta doğdu");
 
         await SweepAsync();
 
-        var row = await RowAsync(tx.Id);
-        (row.Decision, row.DecisionRevision, row.DecidedVia, row.PaymentId).Should().Be((PaymentMatchDecision.ClosedByReceipt, 1,
-            (BankDecisionSurface?)BankDecisionSurface.Sweep, (Guid?)receipt.Id));
-        (await EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
+        (await RowAsync(tx.Id)).Should().BeEquivalentTo(closed, o => o.Excluding(m => m.BankTransaction),
+            "tarama karar katmanındaki satıra dokunmaz");
+        (await EventsAsync()).Should().ContainSingle("tarama olay yazmaz");
         (await CountAsync(db => db.PaymentMatchGaps)).Should().Be(0);
     }
 
@@ -530,11 +574,13 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         return await set(db).CountAsync();
     }
 
-    /// <summary>Dekont onayının bağdaştırma işi, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>).</summary>
+    /// <summary>Dekont onayının bağdaştırma işi, kendi bağlamında (<see cref="PaymentMatchReconcileJob"/>, S3b planı Görev 11:
+    /// <c>enabled</c> lisansta <c>Since</c>'ten yeni tek adayda karar servisi, öbür hâllerde gölge yolu
+    /// <see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>).</summary>
     private async Task ApproveAsync(Payment receipt)
     {
         await using var db = NewDb();
-        await BankServiceGraph.Build(db, _bank).Reconciler.ReconcileApprovalAsync(receipt, CancellationToken.None);
+        await BankServiceGraph.Build(db, _bank).Job.RunAsync(receipt.Id, CancellationToken.None);
     }
 
     /// <summary>Lisansın soru bayrağını açar; <c>Since</c> değişmez (bayrağı kapatıp açmak onu sıfırlamaz, tasarım §3).</summary>

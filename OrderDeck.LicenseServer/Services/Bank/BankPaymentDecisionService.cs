@@ -55,8 +55,9 @@ public enum BankEvaluationOutcome
 /// eşleşmeyen havale için <see cref="ReevaluateUnmatchedAsync"/>'i, panelin ve WPF'in karar uçları
 /// (<c>PanelBankTransfersController</c>) <see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>'u ve
 /// "Evet"i (<see cref="ConfirmAsync"/>, S3b), panelin dekont onayı (<see cref="PaymentApprovalService"/>) dekont onayının yazımını ve
-/// banka yan etkilerini (<see cref="ApproveReceiptAsync"/>, S3b: Aynı/Ayrı ödeme, soru kapanışı, tahsis) çağırır; <c>Decision</c>
-/// yazan tek servistir.
+/// banka yan etkilerini (<see cref="ApproveReceiptAsync"/>, S3b: Aynı/Ayrı ödeme, soru kapanışı, tahsis), dekont onayının gecikmeli
+/// bağdaştırma işi (<see cref="PaymentMatchReconcileJob"/>) <c>enabled</c> dalını (<see cref="ReconcileReceiptAsync"/>, S3b) çağırır;
+/// <c>Decision</c> yazan tek servistir.
 /// <para><b>Hâl tek yerde, gölge yol birebir (Karar 1).</b> Önce lisansın hâli okunur (<see cref="BankQuestionGate.ReadAsync"/>;
 /// düz okuma, kill switch'in kilitli okuması S6'da). Lisans <c>enabled</c> değilse ya da hareket <c>BankQuestionsSince</c>'ten
 /// eskiyse (ya da <c>Since</c> boşsa) bugünkü <see cref="PaymentMatchReconciler.MatchAndResolveGapAsync"/> değiştirilmeden koşar;
@@ -93,8 +94,10 @@ public enum BankEvaluationOutcome
 /// (3) Açıklaması silinmiş hareketin önerisi hesaplanmaz (tasarım §3, §12): dekonta bağlıysa <c>ClosedByReceipt</c>, bağın alanları
 /// kalır; değilse <c>Unmatched</c> ve gölgeden kalan öneri boşalır (decline kuralı: öneri, katman, güven, kanıt, IBAN desteği;
 /// silinen metnin izi kalmaz). Satırı olmayan hareketin satırı öneri yok olarak doğar.
-/// (4) <b>Önceden dekonta bağlanmış <c>None</c> satır</b> (tasarım §3; bağ bayrak kapalıyken ya da sink düşmüşken onay
-/// bağdaştırmasıyla kurulmuş) §4.4'ün doğrulama kuralıyla değerlendirilir
+/// (4) <b>Önceden dekonta bağlanmış <c>None</c> satır</b> (tasarım §3; bağ bayrak kapalıyken onay bağdaştırmasıyla kurulmuş: S3b'den
+/// beri <c>enabled</c> lisansta <c>Since</c>'ten yeni tek adayı, sink düşmüş olsa da, onay işi kararla aynı kayıtta kapatır,
+/// <see cref="ReconcileReceiptAsync"/>; bu dal bayrak kapalıyken kurulmuş bağlar için yedek kalır) §4.4'ün doğrulama kuralıyla
+/// değerlendirilir
 /// (<see cref="PaymentMatchReconciler.ExistingLinkVerifiedAsync"/>: durum <c>ConfirmedByHuman</c>, dekontun gönderen adı
 /// açıklamada ya da dekont yönetici elle eşlemesine iliştirilmiş, yani hareketin en yeni elle eşleme ya da kaldırma denetimi elle
 /// eşleme; bağdaştırıcı kararlı satıra yalnız aynı kişinin dekontunu iliştirir, Karar 12). Bağ doğrulanmışsa
@@ -282,6 +285,26 @@ public enum BankEvaluationOutcome
 /// dekont taze okunur, beklemede değilse <c>not-pending</c>, değilse bir kez daha; ikinci düşüş
 /// <see cref="PaymentDecisionOutcome.Conflict"/> (409 <c>stale</c>, 500 değil). Döngü dekont üzerinden kurulur (iskeletin hareket
 /// okuması yok); kayıt, işlem ve yeniden deneme kuralı iskeletinkidir.</para>
+/// <para><b>Gecikmeli bağdaştırmanın <c>enabled</c> dalı (tasarım §4.4; S3b planı Görev 11, Karar 12; S3a'dan devir).</b> Dekont
+/// onayının işi (<see cref="PaymentMatchReconcileJob"/>) önce <see cref="ReconcileReceiptAsync"/>'e sorar. Önce kapı okunur: lisans
+/// <c>enabled</c> değilse plan okunmaz, işlem ve kilit açılmaz, hiçbir şey yazılmaz. Dekont onaylı, lisans <c>enabled</c> ve onay
+/// bağdaştırmasının planındaki (<see cref="PaymentMatchReconciler.PlanApprovalAsync"/>, gölge yolunun seçimi) tek aday <c>Since</c>'ten
+/// yeniyse yazım adayın hareketinde iskeletle yapılır (<see cref="InDecisionTransactionAsync{T}"/>: işlem, paylaşımlı karar kilidi, tek
+/// SaveChanges, bir kez yeniden deneme; kilitsiz yazılan satırı eşzamanlı gölge sıfırlaması kaskadla jetonsuz silerdi, S3a Karar 2).
+/// Kapı ve plan her denemede yeniden okunur; satır plandan önce izlenerek okunur (aradaki karar planda adayı eler, sonrakini jeton ya da
+/// hareket başına tek satır indeksi düşürür). Tek aday artık bu hareket değilse hiçbir şey yazılmaz. Satırı olmayan aday (sink düştü)
+/// kararla doğar: ara <c>None</c> satırı yok. Satıra değerlendirmenin (6)'sı gibi hesap yazılır (insan kararı taşıyan satıra ve
+/// açıklaması silinmiş harekete yazılmaz). Bağ doğrulanmışsa (<see cref="PaymentMatchReconciler.ConfirmsAsync"/>: öneri dekontun kişisi
+/// ya da gönderen adı açıklamada; yöneticinin bu hareketteki son eylemi kaldırma değil, <see cref="PaymentMatchReconciler.AdminUnlinkedAsync"/>)
+/// ya da satırda aynı kişiye elle verilmiş karar varsa (başka kişininkini plan eler) bağ
+/// (<see cref="PaymentMatchReconciler.AttachVerifiedAsync"/>: elle kararda yalnız iliştirme, değilse gerçek müşteri dekontunki ve IBAN
+/// <c>HumanApproval</c>), <c>ClosedByReceipt</c>, revizyon 1, <c>DecidedVia = ReceiptApproval</c>, IBAN durumunun son havalesi ve
+/// <c>Evaluated</c> olayı (System, <c>ReceiptApproval</c>; (6)'nın <c>ClosedByReceipt</c> alanlarıyla) tek kayıtta. Doğrulanmamış ya da
+/// yöneticinin kaldırdığı adayda bağ kurulmaz (ikincisi tasarımdan ayrılır, §4.4; S3a Görev 11b'nin uzantısı): satıra dokunulmaz
+/// (hesabını değerlendirme yazar, dekont onun gap planında adaydır), dekontun gap'i <see cref="PaymentMatchGapReason.AmbiguousCandidates"/>
+/// (yeni enum değeri geri dönülen imajı okumada düşürürdü). Öbür hâller (lisans <c>enabled</c> değil, plan yok, aday yok ya da birden
+/// çok, aday <c>Since</c>'ten eski, denemede plan değişti ya da iki denemede de çakıştı) bugünkü gölge yoludur: servis false döner, iş
+/// <see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>'i koşar.</para>
 /// </summary>
 public sealed class BankPaymentDecisionService(
     LicenseDbContext db,
@@ -482,6 +505,123 @@ public sealed class BankPaymentDecisionService(
         if (reply is { Kind: BankDecisionReplyKind.Ok, Replayed: false } && attempt.FollowUp is { } followUp)
             await AfterConfirmAsync(followUp, actor.Surface, ct);
         return reply;
+    }
+
+    /// <summary>Gecikmeli bağdaştırmanın <c>enabled</c> dalı (sınıf özeti, "Gecikmeli bağdaştırmanın <c>enabled</c> dalı"; tasarım
+    /// §4.4; S3b planı Görev 11, Karar 12): dekont onayının işi (<see cref="PaymentMatchReconcileJob"/>) önce buna sorar. Dekont onaylı,
+    /// lisans <c>enabled</c> ve onay bağdaştırmasının planındaki (<see cref="PaymentMatchReconciler.PlanApprovalAsync"/>) tek aday
+    /// <c>Since</c>'ten yeniyse yazım adayın hareketinde iskeletle yapılır (<see cref="InDecisionTransactionAsync{T}"/>; kapı ve plan her
+    /// denemede yeniden okunur): doğrulanmış bağda ya da aynı kişiye elle karar verilmiş <c>None</c> satırda bağ, <c>ClosedByReceipt</c> ve
+    /// <c>Evaluated</c>; doğrulanmamış ya da yöneticinin kaldırdığı adayda yalnız dekontun gap'i.</summary>
+    /// <param name="paymentId">Dekont.</param>
+    /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    /// <returns>true: dal yazdı (bağ ve karar ya da gap). false: hiçbir şey yazılmadı, iş bugünkü gölge yolunu
+    /// (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>) koşar — dekont onaylı değil, lisans <c>enabled</c> değil (kapı
+    /// okumasının ötesinde sorgu, işlem ve kilit yok), plan yok, tek aday yok ya da <c>Since</c>'ten eski, denemede plan değişti ya da iki
+    /// denemede de çakıştı.</returns>
+    public async Task<bool> ReconcileReceiptAsync(Guid paymentId, CancellationToken ct)
+    {
+        var payment = await db.Payments.AsNoTracking().FirstOrDefaultAsync(p => p.Id == paymentId, ct);
+        if (payment is not { Status: PaymentStatus.Approved }) return false;
+        // Kapı önce (Karar 12): enabled olmayan lisansta bugünkü yol aynen koşar; plan, işlem ve kilit yok.
+        var status = await BankQuestionGate.ReadAsync(db, payment.LicenseId, bank.Value, ct);
+        if (status is not { State: BankQuestionState.Enabled, Since: { } since }) return false;
+        if (await reconciler.PlanApprovalAsync(payment, ct) is not { Candidates: [var candidate] } || candidate.OccurredAt < since)
+            return false;
+        var handled = await InDecisionTransactionAsync(candidate.Id,
+            missing: false,
+            gate: async fresh =>
+            {
+                var current = await BankQuestionGate.ReadAsync(db, fresh.LicenseId, bank.Value, ct);
+                return current.State == BankQuestionState.Enabled && current.Since is { } freshSince && fresh.OccurredAt >= freshSince
+                    ? null
+                    : new Bypass<bool>(false);
+            },
+            decide: fresh => ReconcileReceiptOnceAsync(paymentId, fresh, ct),
+            gaveUp: false,
+            conflicted: (fresh, ex, final) =>
+            {
+                // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
+                // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı; yeniden deneme hesabı baştan kurar).
+                reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
+                // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4): istisna iletisi değer taşıyabilir (§12).
+                if (final)
+                    log.LogWarning("Onay bağdaştırması: ödeme {PaymentId}, hareket {TransactionId} iki denemede de eşzamanlı bir "
+                        + "yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); karar yazılmadı, gölge yola düşülüyor", paymentId, fresh.Id,
+                        ex.GetType().Name, SqlNumberOf(ex));
+                else
+                    log.LogInformation("Onay bağdaştırması: ödeme {PaymentId}, hareket {TransactionId} kaydı eşzamanlı bir yazıyla "
+                        + "çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", paymentId, fresh.Id,
+                        ex.GetType().Name, SqlNumberOf(ex));
+            },
+            ct);
+        // Dal yazmadıysa iş aynı bağlamda gölge yolunu koşar: denemenin izlediği (bayat olabilecek) satır ona taşınmasın.
+        if (!handled) db.ChangeTracker.Clear();
+        return handled;
+    }
+
+    /// <summary><see cref="ReconcileReceiptAsync"/>'in bir denemesi (sınıf özeti, "Gecikmeli bağdaştırmanın <c>enabled</c> dalı"): yalnız
+    /// izleyiciye yazar, kaydı iskelet yapar. Planın tek adayı artık bu hareket değilse (ya da dekont onaylı değilse) hiçbir şey yazmadan
+    /// false döner.</summary>
+    private async Task<bool> ReconcileReceiptOnceAsync(Guid paymentId, BankTransaction tx, CancellationToken ct)
+    {
+        // Satır plandan ÖNCE izlenerek okunur (jetonu okunduğu andaki değeriyle): RCSI'da her deyim kendi başındaki commit'leri görür.
+        // Bu okumadan önce commit eden karar (değerlendirme, insan kararı, başka dekontun bağı) planın aday seçiminde hareketi eler;
+        // sonra commit edeni jeton (satır yokken hareket başına tek satır indeksi) düşürür. Sıra ters olsaydı iki okuma arasında commit
+        // eden değerlendirmenin sorusu planda aday kalır, izlenen okuma onun jetonunu özgün değer alır ve kayıt soruyu ezerdi.
+        var row = await db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct);
+        var payment = await db.Payments.AsNoTracking().FirstOrDefaultAsync(p => p.Id == paymentId, ct);
+        if (payment is not { Status: PaymentStatus.Approved }
+            || await reconciler.PlanApprovalAsync(payment, ct) is not { Candidates: [var candidate] } plan
+            || candidate.Id != tx.Id)
+            return false;
+
+        var now = DateTimeOffset.UtcNow;
+        // Satırı yoksa (sink düştü) kararla doğar: ara None satırı yok.
+        var created = row is null;
+        row ??= new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+            CreatedAt = now, UpdatedAt = now,
+        };
+        // Aynı kişiye elle verilmiş karar (karar anı dolu; başka kişinin kararını plan eler): bağ doğrulanmış sayılır.
+        var manual = row.DecidedAt is not null;
+        // Değerlendirmenin (6)'sı gibi hesap satıra yazılır; insan kararı taşıyan satıra yazılmaz (eşleştiricinin kilidi), açıklaması
+        // silinmiş hareketin önerisi hesaplanmaz (§3, §12).
+        if (!HoldsHumanDecision(row) && tx.DescriptionPurgedAt is null)
+            PaymentMatcher.Apply(row, await reconciler.Matcher.ComputeAsync(tx, evidenceSuffix: null, ct));
+        var verified = manual
+            || (await reconciler.ConfirmsAsync(row, tx, plan.ReceiptCustomerId, payment.PayerName, ct)
+                && !await reconciler.AdminUnlinkedAsync(tx, ct));
+        if (!verified)
+        {
+            // Bağ kurulmaz (§4.4: "doğrulanmamışsa bağ kurmaz, gap bırakır"; yöneticinin kaldırdığı bağ kendiliğinden geri gelmez):
+            // satıra dokunulmaz, hesabını değerlendirme yazar ve dekont onun gap planında aday olur.
+            if (!created) db.Entry(row).State = EntityState.Detached;
+            db.PaymentMatchGaps.Add(new PaymentMatchGap
+            {
+                Id = Guid.NewGuid(), LicenseId = payment.LicenseId, PaymentId = payment.Id,
+                Reason = PaymentMatchGapReason.AmbiguousCandidates, CreatedAt = now,
+            });
+            log.LogInformation("Onay bağdaştırması: ödeme {PaymentId} tek adayı hareket {TransactionId}; bağ doğrulanmadı ya da "
+                + "yönetici kaldırmıştı, bağ kurulmadı, gap yazıldı", payment.Id, tx.Id);
+            return true;
+        }
+
+        if (created) db.PaymentMatches.Add(row);
+        await reconciler.AttachVerifiedAsync(row, tx, payment.Id, plan.ReceiptCustomerId, ct);
+        row.Decision = PaymentMatchDecision.ClosedByReceipt;
+        row.DecisionRevision = 1;
+        row.AskReasons = null;
+        row.DecidedVia = BankDecisionSurface.ReceiptApproval;
+        // IBAN durumunun son havalesi her değerlendirmede, kaydın içinde ilerler (§2.5; satır yoksa yaratılmaz): tarama bu satırı bir
+        // daha değerlendirmez.
+        if (tx.CounterpartyIbanHash is { } hash
+            && await db.BankIbanStates.FirstOrDefaultAsync(s => s.LicenseId == tx.LicenseId && s.IbanHash == hash, ct) is { } ibanState)
+            Advance(ibanState, tx, now);
+        db.BankDecisionEvents.Add(DecisionEvent(BankDecisionActions.Evaluated, tx, BankDecisionSurface.ReceiptApproval, now, row,
+            Verdict.ClosedByReceipt));
+        return true;
     }
 
     /// <summary>Dekont onayı (sınıf özeti, "Dekont onayı"; tasarım §4.4, §2.7, §5.3; S3b planı Görev 10, Karar 9, 11; kontrolcü kararı
@@ -1275,10 +1415,11 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Karar yazımının ortak iskeleti (sınıf özeti, "Tek kayıt, işlem ve paylaşımlı kilit" ve "Bir kez yeniden deneme, temiz
-    /// izleyiciyle"; Karar 2-3): <see cref="EvaluateAsync"/>, <see cref="ReevaluateUnmatchedAsync"/> ve insan kararları
-    /// (<see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>, <see cref="ConfirmAsync"/>) bunun üzerinden
-    /// yazar. Her denemede hareket taze okunur ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi
-    /// paylaşımlı alınarak deneme yalnız izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
+    /// izleyiciyle"; Karar 2-3): <see cref="EvaluateAsync"/>, <see cref="ReevaluateUnmatchedAsync"/>, insan kararları
+    /// (<see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>, <see cref="ConfirmAsync"/>) ve gecikmeli
+    /// bağdaştırmanın <c>enabled</c> dalı (<see cref="ReconcileReceiptAsync"/>) bunun üzerinden yazar. Her denemede hareket taze okunur
+    /// ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak deneme yalnız
+    /// izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
     /// (<see cref="IsRetryable"/>) izleyici boşaltılır ve bir kez yeniden denenir; ikinci başarısızlıkta hiçbir şey yazılmamıştır.
     /// Başka her hata izleyici boşaltılıp çağırana çıkar.</summary>
     /// <param name="transactionId">Hareket.</param>
@@ -1535,8 +1676,8 @@ public sealed class BankPaymentDecisionService(
         // Yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurulmaz (bağdaştırıcının sınıf özeti, "Kaldırma dekontu ölçümden
         // düşürmez": admin'in kaldırdığı bağ kendiliğinden geri gelmez; tasarım §3, §4.4). Normal gölge yolunda kaldırılan hareketle gap
         // çözümü bir daha koşmaz (sink hareketi bir kez alır, taramanın 1. aşaması satırı olan hareketi seçmez); burada taramanın 1b'si
-        // None satırı yeniden değerlendirir (kill switch'te sayfadan kaldırılan bağ, ya da sink düşmüşken onay işinin bağladığı satırdan
-        // kaldırılan bağ). Bağ kurulmaz, gap açık kalır, IBAN öğretilmez; dekont doğrulanmamış kolla aynı sonuçla sorulur, koşul 8
+        // None satırı yeniden değerlendirir (kill switch'te sayfadan kaldırılan bağ, ya da bayrak kapalıyken onay işinin bağladığı
+        // satırdan kaldırılan bağ). Bağ kurulmaz, gap açık kalır, IBAN öğretilmez; dekont doğrulanmamış kolla aynı sonuçla sorulur, koşul 8
         // (ReceiptOtherCustomer) dahil: yöneticinin kaldırdığı dekont çözülmeden kural hiçbir zaman "otomatik onaylanır" dememeli (S6'da
         // gerçek onay çift sayım olurdu; 6(b) dekont bir isteğe bağlıysa tutmayabilir), metin ("… adlı müşterinin dekontuyla aynı
         // tutar") aynı kişide de doğrudur. Kaldırma denetimi kaldırılanın dekont bağı mı dekontsuz elle karar mı olduğunu taşımaz:

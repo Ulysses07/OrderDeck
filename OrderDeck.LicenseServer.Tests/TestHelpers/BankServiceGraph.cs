@@ -16,8 +16,8 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 
 /// <summary>
 /// Havale değerlendirmesinin servis grafiği, testler için tek yerde (S3a planı Görev 10): eşleştirici, bağdaştırıcı, beklenti
-/// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), havale okuyucusu ("Evet"in dekont adayları, S3b), karar servisi ve
-/// tarama. <see cref="Build"/> grafiği verilen
+/// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), havale okuyucusu ("Evet"in dekont adayları, S3b), karar servisi,
+/// tarama ve dekont onayının bağdaştırma işi (S3b planı Görev 11: iş karar servisine sorar). <see cref="Build"/> grafiği verilen
 /// bağlamla doğrudan kurar (üretimdeki gibi hepsi aynı kapsamlı bağlamı paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka
 /// kayıtlarının değerlendirme için gereken kısmını DI'a ekler (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız
 /// burası değişir.
@@ -28,8 +28,8 @@ internal static class BankServiceGraph
     /// <c>enabled</c> olmaz, gölge yol) ve alt sınırsız satış senkronu; push verilmezse kaydedici (gönderilen bildirim yalnız
     /// belleğe).</summary>
     public static (PaymentMatcher Matcher, PaymentMatchReconciler Reconciler, BankPaymentDecisionService Decisions,
-        BankMatchSweepJob Sweep) Build(LicenseDbContext db, BankOptions? bank = null, SalesSyncOptions? sales = null,
-        INotificationSender? push = null)
+        BankMatchSweepJob Sweep, PaymentMatchReconcileJob Job) Build(LicenseDbContext db, BankOptions? bank = null,
+        SalesSyncOptions? sales = null, INotificationSender? push = null)
     {
         var bankOptions = Options.Create(bank ?? new BankOptions());
         var matcher = new PaymentMatcher(db, bankOptions, NullLogger<PaymentMatcher>.Instance);
@@ -43,7 +43,8 @@ internal static class BankServiceGraph
         var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,
             reader, bankOptions, Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
         var sweep = new BankMatchSweepJob(db, reconciler, decisions, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
-        return (matcher, reconciler, decisions, sweep);
+        var job = new PaymentMatchReconcileJob(db, reconciler, decisions, NullLogger<PaymentMatchReconcileJob>.Instance);
+        return (matcher, reconciler, decisions, sweep, job);
     }
 
     /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı, ödeme

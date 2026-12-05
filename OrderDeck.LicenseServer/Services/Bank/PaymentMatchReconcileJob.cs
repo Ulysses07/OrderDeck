@@ -6,15 +6,25 @@ using OrderDeck.LicenseServer.Domain;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
 
-/// <summary>Dekont onayından sonra gölge bağdaştırma (spec §6). Onay isteği bağdaştırmayı beklemez ve onun hatasıyla
-/// düşmez: <c>PaymentApprovalService.ApproveAsync</c> onay kaydedildikten sonra bu işi <see cref="ApprovalDelay"/> sonrasına
-/// zamanlar.
+/// <summary>Dekont onayından sonra gecikmeli bağdaştırma (spec §6; banka havalesi spec'i 2026-10-10 §4.4). Onay isteği bağdaştırmayı
+/// beklemez ve onun hatasıyla düşmez: <c>PaymentApprovalService.ApproveAsync</c> onay kaydedildikten sonra bu işi
+/// <see cref="ApprovalDelay"/> sonrasına zamanlar.
 /// <para>Yalnız hâlâ Approved olan ödeme ve eşleştirmeye açık Obifin bağlantısı
 /// (<see cref="ObifinConnectionService.MatchingActive"/>) olan lisans işlenir: bağlantısız lisansta banka hareketi yoktur, her
 /// onay anlamsız bir NoCandidate gap'i yazıp ölçümü kirletirdi. Durdurulmuş ya da yerel verisi silinmiş bağlantıda saklı hareket
 /// işlenmez (KVKK K-6); verisi silinmiş bağlantıda her onay yeni bir gap yazardı.</para>
-/// <para>İdempotent (ödemenin gap'i ya da bağlı eşleşmesi varsa bir şey yazılmaz; bkz.
-/// <see cref="PaymentMatchReconciler"/>): Hangfire yeniden denemesi ve çift teslim güvenli. İkinci eşzamanlılık
+/// <para><b><c>enabled</c> dalı (tasarım §4.4: "<c>enabled</c> iken aynı doğrulama kuralına uyar"; S3b planı Görev 11, Karar 12).</b>
+/// İş önce karar servisine sorar (<see cref="BankPaymentDecisionService.ReconcileReceiptAsync"/>). Lisans <c>enabled</c> ve onay
+/// bağdaştırmasının tek adayı <c>Since</c>'ten yeniyse servis yazar, adayın hareketinde işlem ve paylaşımlı karar kilidi içinde:
+/// doğrulanmış bağda (öneri dekontun kişisi ya da gönderen adı açıklamada; yöneticinin kaldırdığı bağ değil) ya da aynı kişiye elle
+/// karar verilmiş <c>None</c> satırda bağ, IBAN (<c>HumanApproval</c>), <c>ClosedByReceipt</c> ve <c>Evaluated</c> olayı tek kayıtta
+/// (ara <c>None</c> satırı yok, tarama beklenmez); doğrulanmamış ya da yöneticinin kaldırdığı adayda bağ kurulmaz, dekont
+/// <c>AmbiguousCandidates</c> gap'ine düşer. Öbür hâllerde (lisans <c>enabled</c> değil, aday yok ya da birden çok, aday
+/// <c>Since</c>'ten eski; servis yazamadıysa da) bugünkü gölge bağdaştırma koşar
+/// (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>): satır karar katmanının dışında bağlanır ya da dekont gap'e düşer.
+/// Taramanın 1b'sinin "önceden dekonta bağlanmış <c>None</c> satır" dalı bayrak kapalıyken kurulmuş bağlar için yedek kalır.</para>
+/// <para>İdempotent (ödemenin gap'i ya da bağlı eşleşmesi varsa, ya da ödeme bir harekete bağlıysa bir şey yazılmaz; bkz.
+/// <see cref="PaymentMatchReconciler.PlanApprovalAsync"/>): Hangfire yeniden denemesi ve çift teslim güvenli. İkinci eşzamanlılık
 /// çakışmasında bağdaştırıcı uyarı loglayıp vazgeçer, iş başarıyla biter.</para></summary>
 [AutomaticRetry(Attempts = 3)]
 public sealed class PaymentMatchReconcileJob
@@ -28,11 +38,13 @@ public sealed class PaymentMatchReconcileJob
 
     private readonly LicenseDbContext _db;
     private readonly PaymentMatchReconciler _reconciler;
+    private readonly BankPaymentDecisionService _decisions;
     private readonly ILogger<PaymentMatchReconcileJob> _log;
 
-    public PaymentMatchReconcileJob(LicenseDbContext db, PaymentMatchReconciler reconciler, ILogger<PaymentMatchReconcileJob> log)
+    public PaymentMatchReconcileJob(LicenseDbContext db, PaymentMatchReconciler reconciler, BankPaymentDecisionService decisions,
+        ILogger<PaymentMatchReconcileJob> log)
     {
-        _db = db; _reconciler = reconciler; _log = log;
+        _db = db; _reconciler = reconciler; _decisions = decisions; _log = log;
     }
 
     public async Task RunAsync(Guid paymentId, CancellationToken ct)
@@ -47,6 +59,8 @@ public sealed class PaymentMatchReconcileJob
         // (ObifinConnectionService.MatchingActive). Bağlantısız lisansta da koşulmaz: banka hareketi yoktur, her onay anlamsız bir
         // NoCandidate gap'i yazıp ölçümü kirletirdi.
         if (await ObifinConnectionService.MatchingStateAsync(_db, payment.LicenseId, ct) != true) return;
+        // enabled dalı (Karar 12); yazmadıysa bugünkü gölge yolu.
+        if (await _decisions.ReconcileReceiptAsync(paymentId, ct)) return;
         await _reconciler.ReconcileApprovalAsync(payment, ct);
     }
 }
