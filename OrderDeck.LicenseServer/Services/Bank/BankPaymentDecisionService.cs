@@ -435,11 +435,14 @@ public sealed class BankPaymentDecisionService(
     /// "Evet"in yeniden değerlendirme tetiği (S3b planı Karar 24; S3a Karar 15; sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı
     /// yoldan"): commit'ten sonra aynı lisans ve özetin eşleşmeyen satırları en yeniden başlayarak, en çok
     /// <see cref="PaymentMatchReconciler.MaxReevaluationsPerTrigger"/> satır, <see cref="ReevaluateUnmatchedAsync"/> ile (kendi
-    /// işlemi, kilidi ve yeniden denemesiyle). Seçim Karar 15'inkidir (gelen, sıfır olmayan tutar, açıklaması silinmemiş, karar anı ve
-    /// dekont boş, pencere <see cref="PaymentMatchReconciler.ReevaluationSince"/>, "Hayır" denmiş ya da geri alınmış satır yok); "özetin
-    /// satırdan yeni bağı" ölçütünün yerini "Evet"in öğrettiği ya da tazelediği bağ alır. Servis her satırı taze okuyup yeniden sınar
-    /// (dışlanan kod ve <c>enabled</c> dahil). Gölgedeki <c>None</c> satırlar tetiklenmez: onları taramanın 2. aşaması yakalar.
-    /// Düşerse kararı geri almaz: uyarı logu yalnız hareket Id'sini ve hata türünü taşır (§12), sonraki tarama telafi eder.
+    /// işlemi, kilidi ve yeniden denemesiyle). Seçim Karar 15'inkidir (dışlanmamış, <see cref="PaymentMatcher.IsExcluded"/>: gelen,
+    /// sıfır olmayan tutar, kodu dışlama listesinde olmayan, para birimi TL/TRY; açıklaması silinmemiş, karar anı ve dekont boş, pencere
+    /// <see cref="PaymentMatchReconciler.ReevaluationSince"/>, "Hayır" denmiş ya da geri alınmış satır yok); "özetin satırdan yeni bağı"
+    /// ölçütünün yerini "Evet"in öğrettiği ya da tazelediği bağ alır. Dışlama sorguda, taramanın 3. aşamasıyla aynı yüklemle
+    /// (<see cref="BankMatchSweepJob"/>): servis dışlanan satıra yazmaz; seçim onu elemeseydi tetik başına sınırda yer kaplar, arkasındaki
+    /// dışlanmamış satır bu tetikte soruya dönmezdi (kod listeye satır değerlendirildikten sonra girebilir). Servis her satırı taze
+    /// okuyup yeniden sınar (dışlama ve <c>enabled</c> dahil). Gölgedeki <c>None</c> satırlar tetiklenmez: onları taramanın 2. aşaması
+    /// yakalar. Düşerse kararı geri almaz: uyarı logu yalnız hareket Id'sini ve hata türünü taşır (§12), sonraki tarama telafi eder.
     /// </summary>
     private async Task ReevaluateSameIbanUnmatchedAsync(Guid licenseId, Guid triggerTransactionId, string ibanHash,
         BankDecisionSurface surface, CancellationToken ct)
@@ -448,10 +451,18 @@ public sealed class BankPaymentDecisionService(
         {
             var since = reconciler.ReevaluationSince(DateTimeOffset.UtcNow);
             var refusals = RefusalEvents(db);
+            // Dışlama listesi parametre olarak geçer, taramanın 3. aşamasındaki gibi (eşleştiricinin kümesiyle aynı biçimde: boş
+            // değerler atılır, kırpılır, harf duyarsız karşılaştırılır; iki yan büyük harfe çevrilir).
+            var excludedCodes = bank.Value.ExcludedTransactionCodes
+                .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim().ToUpperInvariant()).Distinct().ToList();
             var targets = await (from t in db.BankTransactions.AsNoTracking()
                                  join m in db.PaymentMatches.AsNoTracking() on t.Id equals m.BankTransactionId
                                  where t.LicenseId == licenseId && t.CounterpartyIbanHash == ibanHash && t.Id != triggerTransactionId
                                        && t.Direction == BankTransactionDirection.Incoming && t.Amount != 0 && t.OccurredAt >= since
+                                       // Dışlanmamış (yöntemin özeti; PaymentMatcher.IsExcluded): yön ve sıfır tutar yukarıda, kod
+                                       // ve para birimi (PaymentMatcher.IsTryCurrency: kırpılmış değer TL ya da TRY) burada.
+                                       && !excludedCodes.Contains((t.TransactionCode ?? "").Trim().ToUpper())
+                                       && (t.Currency.Trim().ToUpper() == "TL" || t.Currency.Trim().ToUpper() == "TRY")
                                        && t.DescriptionPurgedAt == null
                                        && m.Decision == PaymentMatchDecision.Unmatched && m.DecidedAt == null && m.PaymentId == null
                                        && !refusals.Any(e => e.LicenseId == t.LicenseId && e.TxId == t.Id)

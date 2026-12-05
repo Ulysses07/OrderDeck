@@ -263,6 +263,51 @@ public sealed class UnmatchedReevaluationTests
             .Select(e => e.Action).Should().Equal(new[] { BankDecisionActions.Declined }, "yalnız tohumlanan olay");
     }
 
+    /// <summary>"Evet" tetiğinin seçimi Karar 15'inkidir, "dışlanmamış" dahil (S3b planı Karar 24; taramanın 3. aşamasıyla aynı
+    /// yüklem, <see cref="PaymentMatcher.IsExcluded"/>): kodu dışlama listesinde (listeye satır değerlendirildikten sonra girmiş) ya
+    /// da para birimi TL/TRY olmayan eşleşmeyen satır seçilmez. Servis onu taze satırda yeniden sınar ve yazmadan döner; seçim onu
+    /// elemeseydi tetik başına sınırda (<see cref="PaymentMatchReconciler.MaxReevaluationsPerTrigger"/>) yer kaplar, arkasındaki
+    /// dışlanmamış satır bu tetikte soruya dönmezdi. Sınır kadar dışlanan satır, hepsi aynı özetin dışlanmamış satırından yeni: "Evet"
+    /// çift öğretince dışlanmamış satır soruya döner, dışlanan satırlar dokunulmadan kalır, onlara olay yazılmaz.</summary>
+    [Theory]
+    [InlineData("CCP", "TL")]
+    [InlineData("FT", "USD")]
+    public async Task Evet_tetigi_dislanan_eslesmeyen_satiri_secmez_sinirda_yer_kaplamaz(string code, string currency)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var kit = new Kit();
+        var customer = kit.AddCustomer("ornek_musteri34");
+        var hash = NewHash();
+        var confirmed = kit.AddTx("EFT GELEN", occurredAt: now.AddMinutes(-30), hash: hash);
+        kit.AddUnmatchedRow(confirmed, revision: 1);
+        // En yeniden başlayan seçimde dışlanan satırların hepsi dışlanmamış satırdan önce gelir.
+        var excluded = new HashSet<Guid>();
+        for (var i = 0; i < PaymentMatchReconciler.MaxReevaluationsPerTrigger; i++)
+        {
+            var tx = kit.AddTx("POS TAHSILAT", occurredAt: now.AddHours(-1).AddMinutes(-i), hash: hash, code: code,
+                currency: currency);
+            kit.AddUnmatchedRow(tx, revision: 1);
+            excluded.Add(tx.Id);
+        }
+        var reasked = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-3), hash: hash);
+        kit.AddUnmatchedRow(reasked, revision: 1);
+        var before = (await kit.RowsAsync()).ToDictionary(m => m.BankTransactionId);
+
+        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.RowAsync(reasked.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            DecisionRevision = 2,
+            ProposedWpfCustomerId = (Guid?)customer,
+        }, "dışlanan satırlar sınırda yer kaplamaz: dışlanmamış satır seçilir, yeni bağ öneri üretir");
+        foreach (var row in (await kit.RowsAsync()).Where(m => excluded.Contains(m.BankTransactionId)))
+            row.Should().BeEquivalentTo(before[row.BankTransactionId], o => o.Excluding(m => m.BankTransaction),
+                "dışlanan satıra dokunulmaz");
+        (await kit.EventsAsync()).Where(e => e.TxId is { } id && excluded.Contains(id))
+            .Should().BeEmpty("dışlanan satıra olay yazılmaz");
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Şimdi, <paramref name="at"/>'tan kesin sonraysa; değilse <paramref name="at"/>'tan bir tik sonra. Bağın satırlardan
@@ -397,7 +442,8 @@ public sealed class UnmatchedReevaluationTests
         /// <summary>Gelen hareket (kaydeder): çekim anı işlem anı, özet geçerli IBAN'dan. <paramref name="descriptionPurged"/> ise
         /// açıklaması silinmiş (saklama ya da KVKK silmesi).</summary>
         public BankTransaction AddTx(string description, DateTimeOffset? occurredAt = null, decimal amount = 100m,
-            string? hash = null, string code = "FT", bool descriptionPurged = false, Guid? licenseId = null)
+            string? hash = null, string code = "FT", bool descriptionPurged = false, Guid? licenseId = null,
+            string currency = "TL")
         {
             var now = DateTimeOffset.UtcNow;
             var at = occurredAt ?? now.AddHours(-1);
@@ -405,7 +451,7 @@ public sealed class UnmatchedReevaluationTests
             {
                 Id = Guid.NewGuid(), LicenseId = licenseId ?? LicenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000),
                 ObifinAccountId = 1, BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount,
-                Currency = "TL", OccurredAt = at, Description = descriptionPurged ? null : description,
+                Currency = currency, OccurredAt = at, Description = descriptionPurged ? null : description,
                 DescriptionPurgedAt = descriptionPurged ? now : null, TransactionCode = code, FetchedAt = at,
                 CounterpartyIbanHash = hash, CounterpartyIbanHashValid = hash is not null,
             };
