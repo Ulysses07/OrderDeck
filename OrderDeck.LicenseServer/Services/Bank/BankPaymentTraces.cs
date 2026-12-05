@@ -29,6 +29,12 @@ public sealed record TransferTraces(
     bool PendingReceipt, bool UnlinkedApprovedPayment, IReadOnlyList<ReceiptCandidate> Receipts);
 
 /// <summary>
+/// Dekont onayında Aynı/Ayrı ödeme sorusunun adayı (§4.4; S3b planı Karar 11 a): banka kaynaklı onaylı ödeme (banka satırı ya da
+/// "Evet"le onaylanmış dekont). Yalnız Id, tutar, ödeme anı ve onay kaynağı: ad ve IBAN taşımaz.
+/// </summary>
+public sealed record BankApprovedCandidate(Guid PaymentId, decimal Amount, DateTimeOffset PaidAt, PaymentApprovalSource Source);
+
+/// <summary>
 /// Dekontun müşterisi ve çift ödeme izleri (spec 2026-10-10 §5.1 koşul 6, §4.4; S3a planı Görev 5, Karar 13). İzler kişinin
 /// <b>bütün</b> asıl kayıtlarında aranır: dekont ya da ödeme kişinin başka bir satırına yazılmış olabilir.
 /// <list type="bullet">
@@ -47,7 +53,9 @@ public sealed record TransferTraces(
 /// (a) ve (b) <see cref="ForTransferAsync"/>'tadır; adayları da döndürür, "Evet" sayfası onları gösterir (§4.4). Öneri yoksa
 /// kişi de yoktur: yalnız müşterisi bilinmeyen dekont izdir. İzler yalnız otomatik onayı durdurur (havale sorulur), insan
 /// "Evet"ini engellemez. Salt okunur: izlemesiz okur, yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz
-/// (değerlendirmenin kaydında yalnız kendi değişiklikleri bekler, Karar 3).
+/// (değerlendirmenin kaydında yalnız kendi değişiklikleri bekler, Karar 3). Tek istisna dekont onayının Aynı/Ayrı aramasıdır
+/// (<see cref="BankApprovedLikeAsync"/>): <c>Payments</c>'ı kilitli okur, uçuştaki yazımı bekler, okumadan sonra kilit
+/// tutmaz.
 ///
 /// <para><b>Dekontun müşterisi (Karar 13; §2.3).</b> <see cref="Payment.WpfCustomerId"/> saklı Id'dir.
 /// <see cref="CustomersOfAsync"/> onu <see cref="ShopperCustomerResolver.ResolveLinkAsync"/>'in kanıt kuralıyla çözer,
@@ -151,6 +159,40 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
             receipts.Any(r => r.Status == PaymentStatus.Pending),
             receipts.Any(r => r.Status == PaymentStatus.Approved),
             receipts);
+    }
+
+    /// <summary>
+    /// Dekont onayının Aynı/Ayrı ödeme adayları (tasarım §4.4, §2.7: üç hâlde de; S3b planı Görev 10, Karar 11 a-c): aynı tutar,
+    /// ödeme anı <paramref name="paidAt"/> ±2 gün (sınır dahil; <see cref="PaymentMatchReconciler.CandidateWindow"/>), banka
+    /// kaynaklı onaylı ödeme (<c>Approved</c> ∧ <see cref="Payment.ApprovalSource"/> <see cref="PaymentApprovalSource.BankHuman"/> ya
+    /// da <see cref="PaymentApprovalSource.BankAuto"/>: banka satırı ve "Evet" dekontu; <c>ClosedByReceipt</c> dekontu ve düz dekont
+    /// onayı değil), <paramref name="excludePaymentId"/> hariç. Arama §4.4'ün lafzıyla: <paramref name="person"/> doluysa (dekontun
+    /// kişisi çözüldü) yalnız müşterisi (<see cref="CustomersOfAsync"/>) o kişinin bir kaydı olan ödeme, müşterisi bilinmeyen değil
+    /// (sabit fiyatlı satışta aynı tutarda çok dekont olur: müşterisiz tek onay her dekonta seçim sordururdu); boşsa lisansın bütün
+    /// banka kaynaklı ödemeleri, müşterisizler dahil. Ödeme anı (eşitlikte Id) sırasıyla.
+    /// <para><b>Kilitli okuma (Karar 11 c).</b> <c>Payments</c> <c>READCOMMITTEDLOCK</c> ile okunur
+    /// (<see cref="ReadCommittedLock.WithReadCommittedLock{T}"/>): RCSI'da düz okuma uçuştaki (commit olmamış) "Evet"in banka
+    /// satırını görmez, dekont aynı parayı ikinci kez onaylardı; kilitli okuma onun satır kilidinde bekler ve commit'ten sonra
+    /// görür. Okuma bittikten sonra kilit tutulmaz; çağıran onu kendi yazımlarından önce yapar (sonrasında kilitlenmeye açılırdı).
+    /// InMemory'de kilit yoktur. İzlemez, yazmaz.</para>
+    /// </summary>
+    public async Task<IReadOnlyList<BankApprovedCandidate>> BankApprovedLikeAsync(Guid licenseId, PersonRef? person,
+        decimal amount, DateTimeOffset paidAt, Guid excludePaymentId, CancellationToken ct)
+    {
+        var windowStart = paidAt - PaymentMatchReconciler.CandidateWindow;
+        var windowEnd = paidAt + PaymentMatchReconciler.CandidateWindow;
+        var payments = await db.Payments.WithReadCommittedLock().AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && p.Id != excludePaymentId && p.Status == PaymentStatus.Approved
+                        && (p.ApprovalSource == PaymentApprovalSource.BankHuman || p.ApprovalSource == PaymentApprovalSource.BankAuto)
+                        && p.Amount == amount && p.PaidAt >= windowStart && p.PaidAt <= windowEnd)
+            .ToListAsync(ct);
+        if (payments.Count == 0) return [];
+        var customers = person is null ? null : await CustomersOfAsync(licenseId, payments, ct);
+        return payments
+            .Where(p => customers is null || (customers[p.Id] is { } customer && person!.Members.Contains(customer)))
+            .OrderBy(p => p.PaidAt).ThenBy(p => p.Id)
+            .Select(p => new BankApprovedCandidate(p.Id, p.Amount, p.PaidAt, p.ApprovalSource!.Value))
+            .ToList();
     }
 
     /// <summary>

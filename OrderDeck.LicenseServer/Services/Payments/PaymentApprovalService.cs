@@ -2,6 +2,7 @@ using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 
@@ -21,18 +22,50 @@ public enum PaymentDecisionOutcome
     /// <summary>Ödeme zaten karara bağlanmış ya da yarışan başka bir karar kazandı; veritabanına hiçbir şey yazılmadı, yan etki
     /// yok. Yarış kaybında ödeme bağlamda değişmiş hâlde kalır: aynı <c>LicenseDbContext</c> ile yeniden kaydedilmez.</summary>
     NotPending,
+
+    /// <summary>Dekont onayında aynı tutarda, ±2 gün içinde, dekontun kişisinde banka kaynaklı onaylı ödeme var ve istek seçim
+    /// taşımıyor ya da "Ayrı ödeme"nin gösterdiği adaylar güncel değil (banka havalesi spec'i 2026-10-10 §4.4; S3b planı Karar 11
+    /// d): hiçbir şey yazılmadı, yan etki yok; güncel adaylar <see cref="ReceiptApprovalResult.Candidates"/>'tadır (409
+    /// <c>bank-payment-choice-required</c>).</summary>
+    BankChoiceRequired,
+
+    /// <summary>"Aynı ödeme": dekont banka ödemesinin tekrarı sayılıp sabit gerekçeyle reddedildi, olay iki ödemeyi bağladı (§4.4);
+    /// gölge bağdaştırma işi, etiket ve push yok (204).</summary>
+    SameAsBank,
+
+    /// <summary>Bayat seçim ya da iki denemede de eşzamanlı yazı (S3b planı Karar 11 d, f; kontrolcü kararı K-10a): "Aynı ödeme"nin
+    /// taşıdığı Id güncel aday değil ya da kilitli okumada artık onaylı ve banka kaynaklı değil, ya da yeniden denenebilir hata iki
+    /// kez düştü; hiçbir şey yazılmadı (409 <c>stale</c>).</summary>
+    Conflict,
 }
 
+/// <summary>Dekont onayında Aynı/Ayrı ödeme seçimi (banka havalesi spec'i 2026-10-10 §4.4; S3b planı Karar 11 d; uç gövdesi
+/// <c>bankChoice</c>, <c>bankPaymentIds</c>, kontrolcü kararı K-10a).</summary>
+/// <param name="Same">"Aynı ödeme" (<c>same</c>); yanlışsa "Ayrı ödeme" (<c>separate</c>).</param>
+/// <param name="BankPaymentIds">"Aynı"da tek Id: dekontun tekrarı olduğu banka ödemesi (güncel aday olmalı). "Ayrı"da ekranda
+/// gösterilen adayların Id'leri (güncel adaylar bunların alt kümesi olmalı).</param>
+public sealed record ReceiptBankChoice(bool Same, IReadOnlyList<Guid> BankPaymentIds);
+
+/// <summary>Dekont onayının sonucu (<see cref="PaymentApprovalService.ApproveAsync"/>,
+/// <see cref="BankPaymentDecisionService.ApproveReceiptAsync"/>).</summary>
+/// <param name="Outcome">Sonucun türü.</param>
+/// <param name="Candidates"><see cref="PaymentDecisionOutcome.BankChoiceRequired"/>'da güncel banka kaynaklı adaylar (ödeme anı,
+/// eşitlikte Id sırasıyla); öbür sonuçlarda boş.</param>
+public sealed record ReceiptApprovalResult(PaymentDecisionOutcome Outcome, IReadOnlyList<BankApprovedCandidate> Candidates);
+
 /// <summary>
-/// Dekont kararının (onay/ret) tek çekirdeği (spec 2026-10-10 §4.1). Adımların sırası sözleşmedir:
+/// Dekont kararının (onay/ret) tek girişi (spec 2026-10-10 §4.1). Adımların sırası sözleşmedir:
 /// <list type="number">
-/// <item>Karar kaydı, <c>Payment.Status</c> eşzamanlılık jetonuyla: tek karar kazanır.</item>
+/// <item>Karar kaydı, <c>Payment.Status</c> eşzamanlılık jetonuyla: tek karar kazanır. Onayın yazımını ve banka yan etkilerini
+/// (Aynı/Ayrı ödeme, sorunun dekontla kapanması, dekont tahsisi; §4.4, §2.7) karar servisi yapar
+/// (<see cref="BankPaymentDecisionService.ApproveReceiptAsync"/>, S3b planı Görev 10, Karar 11); ret burada yazılır.</item>
 /// <item>Yalnız onayda: gecikmeli gölge bağdaştırma (<see cref="ScheduleShadowReconcile"/>).</item>
 /// <item>Müşterinin sohbetine otomatik etiket (<see cref="PaymentDecisionEffects.LabelAsync"/>; dekont yedek müşteri
 /// vermez).</item>
 /// <item>Shopper'a bildirim (<see cref="PaymentDecisionEffects.NotifyShopperAsync"/>).</item>
 /// </list>
-/// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz. Etiket ve bildirim ödeme kararının ortak etkileridir
+/// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz; "Aynı ödeme"de (<see cref="PaymentDecisionOutcome.SameAsBank"/>) ve
+/// seçim istenen ya da bayat istekte hiçbiri koşmaz. Etiket ve bildirim ödeme kararının ortak etkileridir
 /// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") etiketi kullanır, banka satırının push'u
 /// S3c'de (tasarım §15); adımlar ve sıraları burada aynıdır.
 /// </summary>
@@ -42,62 +75,56 @@ public sealed class PaymentApprovalService
     private readonly PaymentDecisionEffects _effects;
     private readonly ILogger<PaymentApprovalService> _log;
     private readonly IBackgroundJobClient _jobs;
+    private readonly BankPaymentDecisionService _decisions;
 
     public PaymentApprovalService(
         LicenseDbContext db,
         PaymentDecisionEffects effects,
         ILogger<PaymentApprovalService> log,
-        IBackgroundJobClient jobs)
+        IBackgroundJobClient jobs,
+        BankPaymentDecisionService decisions)
     {
         _db = db;
         _effects = effects;
         _log = log;
         _jobs = jobs;
+        _decisions = decisions;
     }
 
+    /// <summary>Dekont onayı (sınıf özeti): yazımı ve banka yan etkileri karar servisinde
+    /// (<see cref="BankPaymentDecisionService.ApproveReceiptAsync"/>: bankasız lisansta bugünkü yol; banka lisansında Aynı/Ayrı
+    /// araması, bayrak açıkken soru kapanışı ve tahsis). Yalnız onay yazıldıysa (<see cref="PaymentDecisionOutcome.Decided"/>)
+    /// commit'ten sonra bugünkü sırayla gölge bağdaştırma işi, etiket (yedeksiz) ve push.</summary>
     /// <param name="customerId">Yayıncının (lisans sahibinin) kimliği; personel oturumunda da odur
     /// (<c>TenantClaims.GetTenantCustomerId</c>).</param>
-    public async Task<PaymentDecisionOutcome> ApproveAsync(Guid paymentId, Guid customerId, CancellationToken ct)
+    /// <param name="operatorId">Personel oturumunda personelin Id'si (<c>TenantClaims.GetOperatorId</c>), sahipte boş: onayın
+    /// <c>ApprovedByOperatorId</c>'si ve banka olaylarının aktörü (personel <c>Staff</c>, sahip <c>Owner</c>; yüzey
+    /// <see cref="BankDecisionSurface.ReceiptApproval"/>).</param>
+    /// <param name="choice">Aynı/Ayrı ödeme seçimi; gövdesiz istekte boş.</param>
+    public async Task<ReceiptApprovalResult> ApproveAsync(Guid paymentId, Guid customerId, Guid? operatorId,
+        ReceiptBankChoice? choice, CancellationToken ct)
     {
-        var payment = await _db.Payments
-            .Include(p => p.License)
-            .FirstOrDefaultAsync(p => p.Id == paymentId && p.License.CustomerId == customerId, ct);
-        if (payment is null) return PaymentDecisionOutcome.NotFound;
+        var actor = new BankActor(operatorId is null ? BankDecisionActorKind.Owner : BankDecisionActorKind.Staff, operatorId,
+            BankDecisionSurface.ReceiptApproval);
+        var result = await _decisions.ApproveReceiptAsync(paymentId, customerId, choice, actor, ct);
+        if (result.Outcome != PaymentDecisionOutcome.Decided) return result;
 
-        if (payment.Status != PaymentStatus.Pending)
-            return PaymentDecisionOutcome.NotPending;
-
-        var now = DateTimeOffset.UtcNow;
-        payment.Status = PaymentStatus.Approved;
-        payment.ApprovedAt = now;
-        payment.ApprovedByCustomerId = customerId;
-        payment.UpdatedAt = now;
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            // Status jetonu (bkz. LicenseDbContext): biz okuduktan sonra
-            // yarışan başka bir karar kazandı. Etiket/push yalnız kazanandan
-            // gider; buradan sessizce NotPending dönüyoruz — pending kontrolündeki
-            // sonucun aynısı, istemci iki durumu ayırt etmek zorunda değil.
-            return PaymentDecisionOutcome.NotPending;
-        }
-
-        // Onay commit edildi. Ölçüm etiket ve bildirimden ÖNCE zamanlanır (bkz. ScheduleShadowReconcile).
-        ScheduleShadowReconcile(payment.Id);
+        // Onay commit edildi. Ölçüm etiket ve bildirimden ÖNCE zamanlanır (bkz. ScheduleShadowReconcile). Ödeme karar servisinin
+        // izlediği satırdır (aynı kapsamlı bağlam): okuma yinelenmez.
+        ScheduleShadowReconcile(paymentId);
+        var payment = await _db.Payments.FindAsync([paymentId], ct)
+            ?? throw new InvalidOperationException("Onaylanan dekont izleyicide yok.");
         await _effects.LabelAsync(payment, customerFallback: null, WaLabelEvent.PaymentApproved, ct);
         await _effects.NotifyShopperAsync(payment, approved: true, ct);
-        return PaymentDecisionOutcome.Decided;
+        return result;
     }
 
-    /// <summary>Onay damgası (banka havalesi spec'i 2026-10-10 §2.3, §11.1; S3b planı Görev 9, Karar 10, 11 h): durum
+    /// <summary>Onay damgası (banka havalesi spec'i 2026-10-10 §2.3, §11.1; S3b planı Görev 9-10, Karar 10, 11 h): durum
     /// <c>Approved</c>, onayın anı, onaylayan kiracı, personelde personel, onayın kaynağı ve güncelleme anı, tek anla. Yalnız bu
-    /// alanları yazar; jeton (<c>Status</c>) çağıranın izlenen okumasının değeridir, kaydı çağıran yapar. Bugün yalnız havale onayının
-    /// "Bu dekontu onayla" kolu çağırır (<see cref="PaymentApprovalSource.BankHuman"/>,
-    /// <see cref="Bank.BankPaymentDecisionService.ConfirmAsync"/>); düz dekont onayı (<see cref="ApproveAsync"/>) kendi damgasını
-    /// yazar, <see cref="PaymentApprovalSource.ReceiptHuman"/> ile buna geçmesi S3b planı Görev 10'dadır.</summary>
+    /// alanları yazar; jeton (<c>Status</c>) çağıranın izlenen okumasının değeridir, kaydı çağıran yapar. Havale onayının "Bu dekontu
+    /// onayla" kolu (<see cref="PaymentApprovalSource.BankHuman"/>, <see cref="Bank.BankPaymentDecisionService.ConfirmAsync"/>) ve
+    /// düz dekont onayı (<see cref="PaymentApprovalSource.ReceiptHuman"/>,
+    /// <see cref="Bank.BankPaymentDecisionService.ApproveReceiptAsync"/>) çağırır.</summary>
     /// <param name="p">İzlenen ödeme.</param>
     /// <param name="tenant">Kiracı (lisans sahibi): <c>ApprovedByCustomerId</c>.</param>
     /// <param name="operatorId">Personel onayında personel, sahipte boş.</param>
@@ -141,7 +168,8 @@ public sealed class PaymentApprovalService
         }
         catch (DbUpdateConcurrencyException)
         {
-            // Yarışan karar kazandı — bkz. ApproveAsync'teki açıklama.
+            // Status jetonu (bkz. LicenseDbContext): biz okuduktan sonra yarışan başka bir karar kazandı. Etiket/push yalnız
+            // kazanandan gider; pending kontrolündeki sonucun aynısı, istemci iki durumu ayırt etmek zorunda değil.
             return PaymentDecisionOutcome.NotPending;
         }
 
