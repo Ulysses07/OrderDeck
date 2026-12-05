@@ -70,8 +70,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>wpfCustomerId</c> çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok,
 /// seçilen bir istekte Id ya da sürüm yok, Id yinelenmiş, <c>receiptPaymentId</c> varken <c>receiptStatus</c> tam olarak
 /// <c>pending</c> ya da <c>approved</c> değil — ordinal, büyük-küçük harf duyarlı: <c>requests</c> küçük harf yazar — ya da
-/// <c>receiptPaymentId</c> yokken <c>receiptStatus</c> dolu; satır sayısına tavan yok: Birleştir/Ayır kapsamı kalanı olan her kaydı
-/// ayrı listeler, listede olmayan Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri
+/// <c>receiptPaymentId</c> yokken <c>receiptStatus</c> gönderilmiş (boş dize dahil); satır sayısına tavan yok: Birleştir/Ayır
+/// kapsamı kalanı olan her kaydı ayrı listeler, listede olmayan Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri
 /// (<see cref="CustomerIdResolver.LocateForTenantAsync"/>: kiracının banka lisansında olmalı, değilse 404; kopya asıl kayda çözülür),
 /// servis (<see cref="BankPaymentDecisionService.ConfirmAsync"/>). Revizyon, <c>requestId</c> ve geçiş öbür karar uçlarının
 /// kuralıdır; ek olarak dekonta bağlı satır, kişide canlı kira, listede olmayan ya da sürümü değişmiş istek ve dekont kolunda
@@ -243,7 +243,7 @@ public sealed class PanelBankTransfersController(
             || !TryReceiptStatus(request, out var receiptStatus))
             return Problem(title: "invalid-request",
                 detail: "wpfCustomerId, decisionRevision ve requestId gerekli; seçilen her istek Id ve sürüm taşır, Id yinelenmez; "
-                    + "receiptPaymentId varsa receiptStatus pending ya da approved, yoksa receiptStatus boş.",
+                    + "receiptPaymentId varsa receiptStatus pending ya da approved, yoksa receiptStatus gönderilmez.",
                 statusCode: StatusCodes.Status400BadRequest);
         var tenant = User.GetTenantCustomerId();
         var license = await reader.BankLicenseAsync(tenant, ct);
@@ -260,8 +260,8 @@ public sealed class PanelBankTransfersController(
     }
 
     /// <summary>Dekontun jetonu (sınıf özeti, "Evet"; S3b Görev 9 eki K-9a): <c>receiptPaymentId</c> doluysa <c>receiptStatus</c>
-    /// tam olarak <c>pending</c> ya da <c>approved</c> olmalı (<see cref="ReceiptStatuses"/>), boşsa <c>receiptStatus</c> da boş. Tutmazsa
-    /// false: uç 400 <c>invalid-request</c> döner, hiçbir şey yazılmaz.</summary>
+    /// tam olarak <c>pending</c> ya da <c>approved</c> olmalı (<see cref="ReceiptStatuses"/>), boşsa <c>receiptStatus</c> gönderilmez
+    /// (null; boş dize de tutmaz). Tutmazsa false: uç 400 <c>invalid-request</c> döner, hiçbir şey yazılmaz.</summary>
     /// <param name="request">"Evet"in gövdesi.</param>
     /// <param name="status">Eşlenen hâl; dekontsuz istekte ya da false'ta boş.</param>
     private static bool TryReceiptStatus(BankConfirmRequest request, out PaymentStatus? status)

@@ -115,14 +115,15 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
 
     /// <summary>Dekontun jetonu gövdede (Görev 9 eki K-9a; sınıf özeti "Karar uçları"): <c>receiptPaymentId</c> varken
     /// <c>receiptStatus</c> tam olarak <c>pending</c> ya da <c>approved</c> olmalı (ordinal: <c>requests</c> küçük harf yazar),
-    /// <c>receiptPaymentId</c> yokken <c>receiptStatus</c> da yok. Jetonsuz dekont kolu, telde olmayan ya da büyük harfli hâl
-    /// ve dekontsuz hâl 400 <c>invalid-request</c>; hiçbir şey yazılmaz: satır, olay, dekont, ödeme, tahsis, kargo adımı ve IBAN
-    /// çifti aynı. Dekont bekleyen aday dekonttur: doğru jetonla "Bu dekontu onayla" geçerdi.</summary>
+    /// <c>receiptPaymentId</c> yokken <c>receiptStatus</c> gönderilmez. Jetonsuz dekont kolu, telde olmayan ya da büyük harfli hâl
+    /// ve dekontsuz hâl (boş dize dahil) 400 <c>invalid-request</c>; hiçbir şey yazılmaz: satır, olay, dekont, ödeme, tahsis, kargo
+    /// adımı ve IBAN çifti aynı. Dekont bekleyen aday dekonttur: doğru jetonla "Bu dekontu onayla" geçerdi.</summary>
     [Theory]
     [InlineData("hal-yok")]
     [InlineData("rejected")]
     [InlineData("buyuk-harf")]
     [InlineData("dekontsuz-hal")]
+    [InlineData("dekontsuz-bos-dize")]
     public async Task Dekont_jetonu_govdede_eksik_ya_da_gecersizse_400_hicbir_sey_yazilmaz(string kol)
     {
         var tenant = await TenantAsync();
@@ -142,6 +143,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             "rejected" => ConfirmBody(customer, 1, receipt: receipt.Id, receiptStatus: "rejected"),
             "buyuk-harf" => ConfirmBody(customer, 1, receipt: receipt.Id, receiptStatus: "Pending"),
             "dekontsuz-hal" => ConfirmBody(customer, 1, receiptStatus: "pending"),
+            "dekontsuz-bos-dize" => ConfirmBody(customer, 1, receiptStatus: ""),
             _ => throw new ArgumentOutOfRangeException(nameof(kol), kol, null),
         };
         var rowBefore = await RowAsync(tx.Id);

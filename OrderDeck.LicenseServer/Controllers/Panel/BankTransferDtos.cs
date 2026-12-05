@@ -147,7 +147,8 @@ public sealed record BankDecisionResultDto(string Decision, int DecisionRevision
 /// <param name="ReceiptStatus">Dekontun ekranda görülen hâli: <c>requests</c>'in gösterdiği durum (<see cref="BankReceiptDto.Status"/>),
 /// küçük harf <c>pending</c> ya da <c>approved</c>, tam olarak (büyük-küçük harf duyarlı). Dekontun jetonudur (karar satırının
 /// <paramref name="DecisionRevision"/>'ı, kayıtların sürümü gibi; S3b Görev 9 eki K-9a): <paramref name="ReceiptPaymentId"/> doluysa
-/// zorunlu, boşsa boş; değilse 400 <c>invalid-request</c>. Okunan hâl farklıysa 409 <c>stale</c>, hiçbir şey yazılmaz.</param>
+/// zorunlu, boşsa alan gönderilmez (null; boş dize de 400); değilse 400 <c>invalid-request</c>. Okunan hâl farklıysa 409
+/// <c>stale</c>, hiçbir şey yazılmaz.</param>
 /// <param name="PaymentRequests">Seçilen istekler (<c>requests</c>'in satırları, sürümleriyle); boş ya da yok: seçim yok. Satır sayısına
 /// tavan yoktur: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler; listede olmayan Id 409 <c>stale</c>'dir.</param>
 /// <param name="ShownOverpayment">Ekranda gösterilen fazla; S5'e dek kabul edilir, okunmaz.</param>
