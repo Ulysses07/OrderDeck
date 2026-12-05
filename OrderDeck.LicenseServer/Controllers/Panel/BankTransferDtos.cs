@@ -137,7 +137,8 @@ public sealed record BankDecisionResultDto(string Decision, int DecisionRevision
 /// <summary>"Evet"in isteği (<c>POST {id}/confirm</c>; §6, S3b planı Karar 5): "Evet", "Başka müşteri", aday seçimi, elle eşleme ve
 /// dekont kolları. <paramref name="WpfCustomerId"/>, <paramref name="DecisionRevision"/> ve <paramref name="RequestId"/> zorunludur;
 /// biri yoksa, müşteri Id'si çözülemezse, seçilen bir istekte Id ya da sürüm yoksa, Id yinelenirse ya da dekontun jetonu
-/// (<paramref name="ReceiptStatus"/>) dekont koluyla birlikte gelmezse 400 <c>invalid-request</c>.</summary>
+/// (<paramref name="ReceiptStatus"/>) dekont koluyla birlikte gelmezse ya da <c>pending</c> ve <c>approved</c> dışında bir değer
+/// taşırsa 400 <c>invalid-request</c>.</summary>
 /// <param name="WpfCustomerId">Seçilen müşteri, dize: seçicinin hex'i ("N") ya da tireli (<c>Guid.TryParse</c>). Alan
 /// <see cref="Guid"/> olsaydı System.Text.Json yalnız tireli biçimi okurdu; kopya Id'si asıl kayda çözülür.</param>
 /// <param name="DecisionRevision">Ekranda görülen karar jetonu.</param>
