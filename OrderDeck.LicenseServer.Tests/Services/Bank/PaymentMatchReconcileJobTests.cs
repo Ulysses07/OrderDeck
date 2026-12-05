@@ -199,12 +199,18 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
     /// <c>Decision = ClosedByReceipt</c>'i aynı SaveChanges'te yazar"; S3b planı Görev 11, Karar 12): sink düşmüş (hareketin satırı yok),
     /// tek aday <c>Since</c>'ten yeni, bağ doğrulanmış (öneri dekontun müşterisi). İş karar servisine sorar: satır, bağ, IBAN
     /// (<c>HumanApproval</c>), <c>ClosedByReceipt</c>, revizyon 1, <c>DecidedVia = ReceiptApproval</c> ve <c>Evaluated</c> (System)
-    /// tek kayıtta; ara <c>None</c> satırı yok (satır olayla aynı kayıtta doğar, taramayı beklemez). Yeniden koşu bir şey yazmaz.</summary>
+    /// tek kayıtta; ara <c>None</c> satırı yok (satır olayla aynı kayıtta doğar, taramayı beklemez). Özetin IBAN durumunun son havalesi
+    /// aynı kayıtta ilerler (§2.5: satır kapandıktan sonra sink ve tarama <c>AlreadyDecided</c> döner, bu havale onu bir daha
+    /// ilerletmez), itirazı kalkmaz (<c>ClosedByReceipt</c> yazan yol IBAN durumunun kararına dokunmaz, Karar 10 ve 14; plan dışı,
+    /// Görev 11 incelemesi). Yeniden koşu bir şey yazmaz.</summary>
     [Fact]
     public async Task Enabled_lisansta_dogrulanmis_tek_aday_tek_kayitta_ClosedByReceipt()
     {
         var s = await SeedAsync(PaymentStatus.Approved, questions: (true, DateTimeOffset.UtcNow.AddDays(-3)), shadowRow: false);
         (await GateAsync(s.LicenseId)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        // Özetin IBAN durumu: son havalesi bu havaleden eski, itirazlı.
+        var hash = s.Tx.CounterpartyIbanHash!;
+        await AddIbanStateAsync(s.LicenseId, hash, s.Tx.OccurredAt.AddDays(-10), disputed: true);
 
         await RunAsync(s.PaymentId);
 
@@ -236,6 +242,9 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
         (await BondsAsync(s.LicenseId)).Select(b => (b.WpfCustomerId, b.LearnedFrom, b.SourceBankTransactionId))
             .Should().Equal(new[] { (s.WpfCustomerId, IbanMemorySource.HumanApproval, (Guid?)s.Tx.Id) }, "doğrulanmış bağ öğretir");
         (await GapsAsync(s.PaymentId)).Should().BeEmpty();
+        (await IbanStateAsync(s.LicenseId, hash)).Should().BeEquivalentTo(
+            new { LastTransferAt = s.Tx.OccurredAt, Disputed = true, Shared = false },
+            "son havale kararla aynı kayıtta ilerler (sonra sink ve tarama AlreadyDecided döner); itiraz kalkmaz (Karar 10, 14)");
 
         await RunAsync(s.PaymentId); // Hangfire yeniden denemesi / çift teslim
 
@@ -248,7 +257,8 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
     /// S3a Görev 11b'nin uzantısı, tasarımdan ayrılır): tek aday <c>Since</c>'ten yeni ama (a) bağ doğrulanmamış (açıklamada kullanıcı
     /// adı ve gönderen adı yok; sink düşmüş, satırı yok) ya da (b) yöneticinin bu hareketteki son eylemi kaldırma (açıklama kullanıcı
     /// adını taşır, bağ doğrulanmış olurdu; gölge satırı duruyor). Bağ kurulmaz, dekont <c>AmbiguousCandidates</c> gap'ine düşer;
-    /// satır yazılmaz ya da dokunulmaz, olay ve IBAN bağı yok.</summary>
+    /// satır yazılmaz ya da dokunulmaz, olay ve IBAN bağı yok. İş değerlendirme yazmadığı için özetin IBAN durumunun son havalesi de
+    /// ilerlemez: onu satırı yazan değerlendirme ilerletir (plan dışı, Görev 11 incelemesi).</summary>
     [Fact]
     public async Task Dogrulanmamis_ya_da_yoneticinin_kaldirdigi_tek_aday_baglanmaz_gap_AmbiguousCandidates()
     {
@@ -258,6 +268,9 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
         var unlinked = await SeedAsync(PaymentStatus.Approved, questions: (true, since));
         await AddAuditAsync(unlinked.Tx.Id, AuditEvents.BankMatchUnmatch, DateTimeOffset.UtcNow.AddMinutes(-30));
         var unlinkedBefore = await RowAsync(unlinked.Tx.Id);
+        // Özetlerin IBAN durumu: son havalesi bu havalelerden eski.
+        foreach (var seeded in new[] { unverified, unlinked })
+            await AddIbanStateAsync(seeded.LicenseId, seeded.Tx.CounterpartyIbanHash!, seeded.Tx.OccurredAt.AddDays(-10));
 
         await RunAsync(unverified.PaymentId);
         await RunAsync(unlinked.PaymentId);
@@ -272,6 +285,8 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
                 (PaymentMatchGapReason.AmbiguousCandidates, (DateTimeOffset?)null, (Guid?)null), why);
             (await EventsAsync(s.LicenseId)).Should().BeEmpty(why);
             (await BondsAsync(s.LicenseId)).Should().BeEmpty($"{why}: bağ yok, IBAN öğrenilmez");
+            (await IbanStateAsync(s.LicenseId, s.Tx.CounterpartyIbanHash!)).LastTransferAt.Should().Be(
+                s.Tx.OccurredAt.AddDays(-10), $"{why}: iş değerlendirme yazmaz, son havaleyi satırı yazan değerlendirme ilerletir");
         }
     }
 
@@ -439,4 +454,19 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
     private Task<List<CustomerIbanMemory>> BondsAsync(Guid license) =>
         WithDbAsync(db => db.CustomerIbanMemories.AsNoTracking().Where(m => m.LicenseId == license)
             .OrderBy(m => m.CreatedAt).ToListAsync());
+
+    /// <summary>Özetin IBAN durumu (kaydeder): paylaşılmamış; verilirse itirazlı.</summary>
+    private Task AddIbanStateAsync(Guid license, string hash, DateTimeOffset lastTransferAt, bool disputed = false) =>
+        WithDbAsync(async db =>
+        {
+            db.BankIbanStates.Add(new BankIbanState
+            {
+                Id = Guid.NewGuid(), LicenseId = license, IbanHash = hash, Disputed = disputed, LastTransferAt = lastTransferAt,
+                UpdatedAt = lastTransferAt,
+            });
+            return await db.SaveChangesAsync();
+        });
+
+    private Task<BankIbanState> IbanStateAsync(Guid license, string hash) =>
+        WithDbAsync(db => db.BankIbanStates.AsNoTracking().SingleAsync(x => x.LicenseId == license && x.IbanHash == hash));
 }

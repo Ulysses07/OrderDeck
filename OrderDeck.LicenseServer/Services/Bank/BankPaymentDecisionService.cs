@@ -96,8 +96,8 @@ public enum BankEvaluationOutcome
 /// silinen metnin izi kalmaz). Satırı olmayan hareketin satırı öneri yok olarak doğar.
 /// (4) <b>Önceden dekonta bağlanmış <c>None</c> satır</b> (tasarım §3; bağ bayrak kapalıyken onay bağdaştırmasıyla kurulmuş: S3b'den
 /// beri <c>enabled</c> lisansta <c>Since</c>'ten yeni tek adayı, sink düşmüş olsa da, onay işi kararla aynı kayıtta kapatır,
-/// <see cref="ReconcileReceiptAsync"/>; bu dal bayrak kapalıyken kurulmuş bağlar için yedek kalır) §4.4'ün doğrulama kuralıyla
-/// değerlendirilir
+/// <see cref="ReconcileReceiptAsync"/>; bu dal bayrak kapalıyken kurulmuş bağlar ve onay işinin bilinen kalıntısı için yedek kalır,
+/// aşağıda "Gecikmeli bağdaştırmanın <c>enabled</c> dalı") §4.4'ün doğrulama kuralıyla değerlendirilir
 /// (<see cref="PaymentMatchReconciler.ExistingLinkVerifiedAsync"/>: durum <c>ConfirmedByHuman</c>, dekontun gönderen adı
 /// açıklamada ya da dekont yönetici elle eşlemesine iliştirilmiş, yani hareketin en yeni elle eşleme ya da kaldırma denetimi elle
 /// eşleme; bağdaştırıcı kararlı satıra yalnız aynı kişinin dekontunu iliştirir, Karar 12). Bağ doğrulanmışsa
@@ -307,7 +307,16 @@ public enum BankEvaluationOutcome
 /// çok, aday <c>Since</c>'ten eski) bugünkü gölge yoludur: servis false döner, iş
 /// <see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>'i koşar. Dalın hâli yazılamazsa (iki denemede de çakıştı ya da plan son
 /// turda da değişti) gölge yola düşülmez: o yol kilitsizdir (S3a Karar 2) ve doğrulanmamış bağı da kurar (tasarım §4.4). Hiçbir şey
-/// yazılmaz, servis <see cref="ReceiptReconcileConflictException"/> fırlatır, Hangfire işi yeniden dener.</para>
+/// yazılmaz, servis <see cref="ReceiptReconcileConflictException"/> fırlatır, Hangfire işi yeniden dener.
+/// <b>Bilinen kalıntı: iki plan okuması arasındaki pencere.</b> <c>enabled</c> lisansta servis dalın hâlini görmeyip false dönünce
+/// (planda tek aday yok ya da aday <c>Since</c>'ten eski; işlem içindeki plan da tek adaysız dönebilir) iş gölge yolunu kilitsiz koşar
+/// ve gölge yolu planı yeniden okur. Arada bir değerlendirme adaylardan birini karar katmanına alırsa ya da sink'i henüz koşmamış yeni bir havale gelirse
+/// gölge planda <c>Since</c>'ten yeni tek aday kalabilir: gölge bağ ona doğrulanmamış bağı da kurar, karar katmanının dışında dekonta
+/// bağlı <c>None</c> satır doğar. Telafisi taramanın 1b'sinin (4) dalıdır: bağ doğrulanmışsa <c>ClosedByReceipt</c>; değilse bağ
+/// çözülür ve dekontun gap'i yoksa nedeni <see cref="PaymentMatchGapReason.UnlinkedByAdmin"/> olur, yönetici bağı kaldırmamış olsa da
+/// (yeni neden geri dönülen imajı okumada düşürürdü, S3a planı Karar 19). Pencereyi kapatmak (ör. <c>enabled</c> lisansta
+/// <c>Since</c>'ten yeni adaylı her hâli dalda, kilit altında gap'le bitirmek) Karar 12'nin "öbür hâller bugünkü gölge yolu" kuralını
+/// değiştirir; plan sahibinin kararıdır.</para>
 /// </summary>
 public sealed class BankPaymentDecisionService(
     LicenseDbContext db,

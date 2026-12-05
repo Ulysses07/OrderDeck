@@ -607,8 +607,11 @@ public sealed class BankPaymentDecisionServiceTests
             .Should().Be(((Guid?)null, (Guid?)null), "doğrulanmış dekont satırın kendisinde");
     }
 
-    /// <summary>Önceden dekonta bağlanmış <c>None</c> satır (Karar 4(4); tasarım §3, §4.4): sink düşmüş, onay işi satırı kendisi yazıp
-    /// bağlamış. Öneri dekontun kişisi (<c>ConfirmedByHuman</c>): bağ doğrulanmış, <c>ClosedByReceipt</c>, alanlar aynı, dekont gap'e
+    /// <summary>Önceden dekonta bağlanmış <c>None</c> satır (Karar 4(4); tasarım §3, §4.4): sink düşmüş, onay işinin gölge yolu satırı
+    /// kendisi yazıp bağlamış (<see cref="Kit.ApproveAsync"/>; prod'da bayrak kapalıyken kurulmuş bağ ya da işin iki plan okuması
+    /// arasındaki yarışın kalıntısı: S3b'den beri <c>enabled</c> lisansta iş <c>Since</c>'ten yeni tek adayı önce karar servisine
+    /// sorar, S3b planı Karar 12). Öneri dekontun kişisi (<c>ConfirmedByHuman</c>): bağ doğrulanmış, <c>ClosedByReceipt</c>, alanlar
+    /// aynı, dekont gap'e
     /// dönmez. Başka kişinin dekontu yalnız tutar ve zamanla (<c>Contradicted</c>): aynı kayıtta bağ çözülür (dekont, gerçek müşteri,
     /// karar anı ve IBAN işareti boş, dekont <c>UnlinkedByAdmin</c> gap'iyle açık), hesap yazılır, satır <c>Awaiting</c>; dekont olayın
     /// <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, nedenlerde <c>ReceiptOtherCustomer</c>. Tutar ve zaman bağı IBAN
@@ -1270,7 +1273,13 @@ public sealed class BankPaymentDecisionServiceTests
             return receipt;
         }
 
-        /// <summary>Dekont onayının bağdaştırma işi, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>).</summary>
+        /// <summary>Dekont onayı işinin yalnız GÖLGE yolu, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>:
+        /// plan, tek adaya karar katmanının dışında bağ, değilse gap); işin kendisi (<see cref="PaymentMatchReconcileJob"/>) değil.
+        /// Gerçek iş S3b'den beri (planı Görev 11, Karar 12) önce karar servisine sorar: <c>enabled</c> lisansta <c>Since</c>'ten yeni
+        /// tek adayın doğrulanmış bağını kararla aynı kayıtta kapatır, doğrulanmamışa bağ kurmaz. Bu yüzden <c>enabled</c> kit'te bu
+        /// yolun kurduğu dekonta bağlı <c>None</c> satır prod'da yalnız bayrak kapalıyken kurulmuş bağın (ya da işin iki plan okuması
+        /// arasındaki yarışın kalıntısının) karşılığıdır: değerlendirmenin (4) dalının girdisi olarak kurulur, işin bugünkü sonucu
+        /// sayılmaz. İşin kendisi <c>PaymentMatchReconcileJobTests</c>'te.</summary>
         public async Task ApproveAsync(Payment receipt)
         {
             await using var db = NewDb();

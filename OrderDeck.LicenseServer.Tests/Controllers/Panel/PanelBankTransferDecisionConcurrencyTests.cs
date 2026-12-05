@@ -352,7 +352,7 @@ public sealed class PanelBankTransferDecisionConcurrencyTests : IAsyncLifetime
         await ApproveAsync(controlReceipt);
 
         (await RowAsync(control.Id)).PaymentId.Should().Be(controlReceipt.Id,
-            "ön koşul: karar katmanı dışındaki tek tutar ve zaman adayına dekont bağlanır");
+            "ön koşul: karar katmanına girmemiş, doğrulanmış tek adaya dekont bağlanır (iş kararla kapatır)");
         (await RowAsync(tx.Id)).Should().BeEquivalentTo(new
         {
             Decision = PaymentMatchDecision.Unmatched,

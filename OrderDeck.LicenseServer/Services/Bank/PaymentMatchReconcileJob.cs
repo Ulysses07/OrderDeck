@@ -23,7 +23,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// planı yeni aday için baştan okur. Öbür hâllerde (lisans <c>enabled</c> değil, aday yok ya da birden çok, aday <c>Since</c>'ten
 /// eski) bugünkü gölge bağdaştırma koşar (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>): satır karar katmanının dışında
 /// bağlanır ya da dekont gap'e düşer. Taramanın 1b'sinin "önceden dekonta bağlanmış <c>None</c> satır" dalı bayrak kapalıyken
-/// kurulmuş bağlar için yedek kalır.</para>
+/// kurulmuş bağlar ve şu bilinen kalıntı için yedek kalır: <c>enabled</c> lisansta servis false döndükten sonra gölge yolu planı
+/// kilitsiz yeniden okur; arada bir değerlendirme adaylardan birini karar katmanına alırsa ya da sink'i henüz koşmamış yeni bir havale
+/// gelirse gölge planda <c>Since</c>'ten yeni tek aday kalabilir ve gölge bağ ona doğrulanmamış bağı da kurar. 1b doğrulanmamış bağı
+/// çözer, dekontun gap'i yoksa nedeni <c>UnlinkedByAdmin</c> olur (karar servisinin sınıf özeti; pencereyi kapatmak Karar 12'yi
+/// değiştirir).</para>
 /// <para>İdempotent (ödemenin gap'i ya da bağlı eşleşmesi varsa, ya da ödeme bir harekete bağlıysa bir şey yazılmaz; bkz.
 /// <see cref="PaymentMatchReconciler.PlanApprovalAsync"/>): Hangfire yeniden denemesi ve çift teslim güvenli. Gölge yolda ikinci
 /// eşzamanlılık çakışmasında bağdaştırıcı uyarı loglayıp vazgeçer, iş başarıyla biter. <c>enabled</c> dalı yazamazsa (iki denemede de

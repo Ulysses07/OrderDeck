@@ -190,7 +190,8 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// kararla aynı kayıtta kapatır: doğrulanmış bağda (ya da aynı kişiye elle karar verilmiş <c>None</c> satırda) bağ ve
 /// <c>ClosedByReceipt</c>, doğrulanmamış ya da yöneticinin kaldırdığı adayda bağ yok, dekont gap'e düşer. Öbür hâllerde gölge yolu
 /// (<see cref="ReconcileApprovalAsync"/>: plan, bağ ya da gap, kayıt) bugünkü gibidir; taramanın 1b'sinin "önceden dekonta bağlanmış
-/// <c>None</c> satır" dalı bayrak kapalıyken kurulmuş bağlar için yedek kalır.</para>
+/// <c>None</c> satır" dalı bayrak kapalıyken kurulmuş bağlar ve onay işinin iki plan okuması arasındaki yarışının kalıntısı (karar
+/// servisinin sınıf özeti, "Bilinen kalıntı") için yedek kalır.</para>
 /// <para>Günlüğe açıklama, ad ya da IBAN yazılmaz; yalnız kimlikler.</para>
 /// </summary>
 public sealed class PaymentMatchReconciler

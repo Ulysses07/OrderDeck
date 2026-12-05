@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -30,8 +33,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// kapanır; yalnız tutar ve zamanla bağlanmış başka kişinin satırı aynı işlemde çözülür (gap, satır ve olay) ve sorulur; sink
 /// düşerse onay işi satırı kararla aynı kayıtta kapatır, tarama dokunmaz (S3b planı Görev 11). (6) <c>Unmatched → Awaiting</c> (S3a
 /// planı Görev 12, Karar 15): yeniden değerlendirmenin kaydından önce yayıncının kapatması commit ederse jeton kaydı reddeder,
-/// yeniden deneme satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. Testcontainers kullanır; CI ubuntu işinde
-/// koşar.
+/// yeniden deneme satırı <c>Unmatched</c> bulmaz ve dokunmaz, <c>Reevaluated</c> yazılmaz. (7) Onay işinin canlı yüzeyi (S3b planı
+/// Karar 12, Review Focus 5; plan dışı, Görev 11 incelemesi): <c>enabled</c> olmayan lisansta karar servisi işlem açmaz ve kapının
+/// ötesini okumaz, iş bugünkü gölge yolunu koşar. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -602,6 +606,47 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         reevaluator.ChangeTracker.Entries().Where(e => e.State != EntityState.Unchanged).Should().BeEmpty();
     }
 
+    /// <summary>(7) Plan dışı (Görev 11 incelemesi; kontrolcü notu, Review Focus 5: merge'le canlı yüzey). Dekont onayının işi prod'da
+    /// her onaydan sonra koşar ve önce karar servisine sorar (<see cref="BankPaymentDecisionService.ReconcileReceiptAsync"/>); prod'da
+    /// hiçbir lisans <c>enabled</c> değildir. Bayrağı kapalı lisansta (<c>Since</c> ve eşleştirmeye açık bağlantı duruyor) servis yalnız
+    /// dekontu ve kapıyı okuyup false döner: işlem açmaz (paylaşımlı karar kilidinin <c>sp_getapplock</c>'u yalnız açık işlemde alınır),
+    /// plan, satır ve hareket okunmaz. Ardından iş bugünkü gölge yolunu koşar: dekont tek adaya karar katmanının dışında bağlanır, olay
+    /// yok. Aday Karar 12'nin dalındadır (<c>Since</c>'ten yeni, öneri dekontun müşterisi): kapı plandan sonra okunsaydı plan okunur,
+    /// işlemin içinde okunsaydı işlem açılırdı. InMemory koruması
+    /// (<c>PaymentMatchReconcileJobTests.Since_oncesi_aday_ve_enabled_olmayan_lisans_golge_yolu</c>) yalnız sonucu sabitler: orada işlem
+    /// ve kilit hiç yoktur.</summary>
+    [Fact]
+    public async Task Enabled_olmayan_lisansta_onay_isinin_sorusu_islem_acmaz_kapinin_otesini_okumaz()
+    {
+        var s = await SeedAsync(enabled: false);
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        // Önerinin müşterisinin dekontu: tek tutar ve zaman adayı bu hareket.
+        var receipt = Receipt(s.LicenseId, s.ShopperId, 450m, tx.OccurredAt.AddMinutes(10));
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        var probe = new CommandProbe();
+
+        await using (var db = NewDb(probe))
+            (await BankServiceGraph.Build(db, _bank).Decisions.ReconcileReceiptAsync(receipt.Id, CancellationToken.None))
+                .Should().BeFalse("enabled olmayan lisans dalın hâli değil: iş bugünkü gölge yolunu koşar");
+
+        probe.Transactions.Should().Be(0, "işlem açılmaz: paylaşımlı karar kilidi yalnız açık işlemde alınır");
+        probe.Commands.Should().HaveCount(2, "kapı okumasının ötesinde sorgu yok: dekont ve lisansın soru hâli");
+        probe.Tables.Should().BeEquivalentTo(new[] { "Payments", "Licenses" }, "plan, satır ve hareket okunmaz");
+
+        await ApproveAsync(receipt);
+
+        var row = await RowAsync(tx.Id);
+        (row.PaymentId, row.Decision, row.DecisionRevision).Should().Be(((Guid?)receipt.Id, PaymentMatchDecision.None, 0),
+            "iş gölge yolunu koştu: bağ karar katmanının dışında");
+        (await EventsAsync()).Should().BeEmpty("gölge yolu olay yazmaz");
+        (await GapsAsync()).Should().BeEmpty();
+    }
+
     private sealed record Seeded(Guid LicenseId, Guid CustomerId, Guid ShopperId, Guid OtherCustomerId, Guid OtherShopperId);
 
     private LicenseDbContext NewDb(params IInterceptor[] interceptors)
@@ -794,6 +839,52 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         {
             Numbers.Add((eventData.Exception.InnerException as SqlException)?.Number);
             return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>Bağlamın EF komutlarını (okuma, yazma, skaler) ve başlattığı işlemleri sayar. Ham ADO.NET komutu (ör. karar kilidinin
+    /// <c>sp_getapplock</c>'u, <see cref="BankDecisionAppLock"/>) görünmez; kilit yalnız açık işlemde alınır, işlem sayısı onu da
+    /// kapsar.</summary>
+    private sealed class CommandProbe : DbCommandInterceptor, IDbTransactionInterceptor
+    {
+        private readonly ConcurrentQueue<string> _commands = new();
+        private int _transactions;
+
+        public IReadOnlyList<string> Commands => _commands.ToArray();
+
+        /// <summary>Komutların okuduğu tablolar (<c>FROM</c> ve <c>JOIN</c> adları), tekil.</summary>
+        public IReadOnlyList<string> Tables => _commands
+            .SelectMany(c => Regex.Matches(c, @"(?:FROM|JOIN) \[(\w+)\]").Select(m => m.Groups[1].Value))
+            .Distinct().ToList();
+
+        public int Transactions => Volatile.Read(ref _transactions);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            _commands.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            _commands.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<object> result, CancellationToken cancellationToken = default)
+        {
+            _commands.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public ValueTask<DbTransaction> TransactionStartedAsync(DbConnection connection, TransactionEndEventData eventData,
+            DbTransaction result, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _transactions);
+            return ValueTask.FromResult(result);
         }
     }
 }
