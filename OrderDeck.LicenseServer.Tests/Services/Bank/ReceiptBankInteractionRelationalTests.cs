@@ -26,10 +26,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <c>already-decided</c>; "Evet" önce onaylarsa dekontun yeniden denemesi onun ödemesini aday bulur, seçim ister. (3) İki dekont aynı
 /// soruyu kapatamaz: kaybedenin yeniden denemesi soruyu kapalı bulur, düz onaylar. (4) "Tümünü onayla" (panelin eşzamanlı istekleri)
 /// seçim isteyeni atlar, öbürleri 204. Plan dışı: (5) "Aynı ödeme" banka ödemesini kilitli (<c>UPDLOCK</c>) okur, taramanın değerine
-/// güvenmez: arada geri alınan ödemede 409 <c>stale</c> (Karar 11 d; K-10a); (6) bankasız lisans ve adaysız, bayrağı kapalı banka
-/// lisansı işlem açmaz (Karar 11 g), kilitli arama yalnız banka lisansında koşar. Yarışlar sıraya dayanır (<see cref="RaceSaveHook"/>,
-/// <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile; sabit süre yok, sonuç önce, bekleme en
-/// sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// güvenmez: taramadan sonra reddedilen ödemenin commit'ini bekler, 409 <c>stale</c> (Karar 11 d; K-10a); (6) bankasız lisans ve
+/// adaysız, bayrağı kapalı banka lisansı işlem açmaz (Karar 11 g), kilitli arama yalnız banka lisansında koşar. Yarışlar sıraya
+/// dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile;
+/// sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -267,9 +267,10 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
     }
 
     /// <summary>(5) "Aynı ödeme" banka ödemesini kilitli okur (S3b planı Karar 11 d; kontrolcü kararı K-10a; plan dışı test): aday
-    /// taramasından sonra, kilitli okumadan hemen önce banka ödemesi geri alınır (rakip commit eder). Kilitli okuma onu onaylı
-    /// görmez: 409 <c>stale</c> (<see cref="PaymentDecisionOutcome.Conflict"/>), dekont bekler, olay yazılmaz. Taramanın değerine
-    /// güvenseydi dekont dayanaksız reddedilirdi.</summary>
+    /// taramasından sonra, kilitli okumadan hemen önce rakip (geri almanın yerine) banka ödemesini reddeder; yazımı yapılmış,
+    /// commit'i tutuluyor. Okuma <c>UPDLOCK</c>'la rakibin satır kilidinde bekler, commit'ten sonra ödemeyi onaylı görmez: 409
+    /// <c>stale</c> (<see cref="PaymentDecisionOutcome.Conflict"/>), dekont bekler, olay yazılmaz. Taramanın değerine güvenseydi ya
+    /// da kilitsiz okusaydı (RCSI'da ifadenin başındaki son commit: ödeme onaylı) dekont dayanaksız reddedilirdi.</summary>
     [Fact]
     public async Task Ayni_odeme_kilitli_okumada_banka_odemesi_artik_onayli_degilse_stale()
     {
@@ -278,26 +279,52 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         var now = DateTimeOffset.UtcNow;
         var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-2));
         var bank = await AddBankPaymentAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-3));
+        var pause = new CommitPause();
+        Task? revert = null;
         var hook = new ReadQueryHook();
-        var reverted = false;
         hook.Arm(sql => sql.Contains("UPDLOCK", StringComparison.Ordinal), async () =>
         {
-            await using var db = NewDb();
-            var payment = await db.Payments.SingleAsync(p => p.Id == bank.Id);
-            payment.Status = PaymentStatus.Rejected;
-            payment.RejectedAt = DateTimeOffset.UtcNow;
-            payment.UpdatedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync();
-            reverted = true;
+            revert = Task.Run(async () =>
+            {
+                await using var db = NewDb(pause);
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                var payment = await db.Payments.SingleAsync(p => p.Id == bank.Id);
+                payment.Status = PaymentStatus.Rejected;
+                payment.RejectedAt = DateTimeOffset.UtcNow;
+                payment.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync();
+                await transaction.CommitAsync();
+            });
+            // Kilitli okuma rakip yazıp commit'te durunca koşar; rakip düşerse hatası onay isteğinden yüzeye çıkar.
+            if (await Task.WhenAny(pause.Paused, revert).WaitAsync(WaitLimit) == revert) await revert;
         });
-        await using var approving = NewDb(hook);
+        Task<ReceiptApprovalResult>? approve = null;
+        bool waited;
+        try
+        {
+            approve = Task.Run(async () =>
+            {
+                await using var db = NewDb(hook);
+                return await ApproveAsync(db, s, receipt.Id, new ReceiptBankChoice(Same: true, BankPaymentIds: [bank.Id]));
+            });
+            // Onay rakip commit'te durmadan biterse (kanca tetiklenmedi ya da rakip düştü) hatası burada yüzeye çıkar.
+            if (await Task.WhenAny(pause.Paused, approve).WaitAsync(WaitLimit) == approve) await approve;
+            pause.Paused.IsCompleted.Should().BeTrue("ön koşul: rakip kilitli okumadan önce yazdı, commit'i tutuluyor");
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, await pause.Paused, approve, WaitLimit);
+        }
+        finally
+        {
+            pause.Release();
+        }
+        var result = await approve!.WaitAsync(WaitLimit);
+        await revert!.WaitAsync(WaitLimit);
 
-        var result = await ApproveAsync(approving, s, receipt.Id, new ReceiptBankChoice(Same: true, BankPaymentIds: [bank.Id]));
-
-        reverted.Should().BeTrue("ön koşul: banka ödemesi taramadan sonra, kilitli okumadan önce geri alındı");
-        result.Outcome.Should().Be(PaymentDecisionOutcome.Conflict, "kilitli okuma banka ödemesini onaylı görmedi");
+        (await PaymentAsync(bank.Id)).Status.Should().Be(PaymentStatus.Rejected, "ön koşul: rakip banka ödemesini reddetti");
+        result.Outcome.Should().Be(PaymentDecisionOutcome.Conflict,
+            "kilitli okuma rakibin commit'ini bekledi ve banka ödemesini onaylı görmedi");
         (await PaymentAsync(receipt.Id)).Status.Should().Be(PaymentStatus.Pending, "dekont reddedilmez");
         (await LicenseEventsAsync(s.LicenseId)).Should().BeEmpty("olay yazılmaz");
+        waited.Should().BeTrue("kilitli okuma rakibin satır kilidinde bekledi");
     }
 
     /// <summary>(6) İşlem ve paylaşımlı kilit yalnız bayrak açıkken ya da banka adayı varken (S3b planı Karar 11 g; Review Focus 5;

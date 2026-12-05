@@ -17,8 +17,14 @@ namespace OrderDeck.LicenseServer.Data;
 /// ipucu tablo başvurusunda kalır. InMemory sağlayıcıda ham SQL yok: kaynak tablonun kendisidir (orada eşzamanlılık da
 /// yok).</para>
 ///
-/// <para>Bekleyen okuma hiçbir kilit tutmamalı. İşlemin içinde, kendi yazımlarından sonra yapılan kilitli okuma
-/// kilitlenmeye (1205) açılır; bugünkü çağıranlar okumayı işlem açılmadan yapar.</para>
+/// <para>Bekleyen okuma, beklediği işlemin de bekleyebileceği bir kilit tutmamalı: işlemin içinde, kendi yazımlarından sonra
+/// yapılan kilitli okuma kilitlenmeye (1205) açılır. Satış senkronunun çağıranları (oturum ve lisans modu okumaları) okumayı
+/// işlem açılmadan yapar. Dekont onayının Aynı/Ayrı araması
+/// (<see cref="Services.Bank.BankPaymentTraces.BankApprovedLikeAsync"/>; S3b planı Karar 11 c) bayrak açıkken ya da aday varken
+/// karar işleminin içinde okur: paylaşımlı banka karar kilidinden (<see cref="Services.Bank.BankDecisionAppLock"/>) sonra,
+/// kendi yazımlarından önce; beklerken yalnız o kilidi tutar. Döngü kurulmaz: bu kaynağı alan her yol (karar yazarları
+/// paylaşımlı, gölge sıfırlaması özel) onu işleminin başında, hiçbir şey yazmadan alır. Kilitlenme yine de olursa karar servisi
+/// 1205'i yeniden denenebilir sayar ve bir kez daha dener.</para>
 /// </summary>
 public static class ReadCommittedLock
 {

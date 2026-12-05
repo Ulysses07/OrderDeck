@@ -221,22 +221,26 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
     /// ("Bu ödeme banka havalesiyle zaten onaylandı") <c>Rejected</c> olur, ret anı olayın anıdır (geri alma "Aynı ödeme" dekontunu
     /// bununla bulur, Karar 13), onaylayan kiracı reddeden olarak yazılır, onay alanları boş kalır. Ret push'u, etiket ve gölge
     /// bağdaştırma işi yok. Olay <c>SameAsBankPayment</c>: hareket yok (karar anını bozmaz), ödeme dekont, ilgili ödeme banka ödemesi,
-    /// aktör ve yüzey <c>ReceiptApproval</c>; müşteri ve istek kimliği yok. Banka ödemesi aynı kalır. Üç hâlde de: sahipte
-    /// <c>enabled</c>, personelde <c>off</c> lisans (olayda personelin Id'si).</summary>
+    /// aktör ve yüzey <c>ReceiptApproval</c>; müşteri ve istek kimliği yok. Banka ödemesi aynı kalır. Üç hâlde de (tasarım §2.7; her
+    /// hâlde önce kapının gerçek hâli iddia edilir): sahipte <c>enabled</c> ve <c>stopped</c>, personelde <c>off</c> lisans (olayda
+    /// personelin Id'si).</summary>
     [Fact]
     public async Task Ayni_odeme_dekontu_sabit_gerekceyle_kapatir_push_etiket_is_yok_olay_iki_odemeyi_baglar()
     {
         var tenant = await TenantAsync();
         var enabledLicense = await AddLicenseAsync(tenant.CustomerId, Enabled);
+        var stoppedLicense = await AddLicenseAsync(tenant.CustomerId, Stopped);
         var offLicense = await AddLicenseAsync(tenant.CustomerId, Off);
-        // Operatör kiracının lisansında açılır; onay ucu kiracı kuralıyla okur, her iki lisansın dekontuna da yetkilidir.
+        // Operatör kiracının lisansında açılır; onay ucu kiracı kuralıyla okur, kiracının her lisansının dekontuna yetkilidir.
         var staff = await StaffClientAsync(tenant.Client);
-        foreach (var (hal, license, client, operatorId) in new[]
+        foreach (var (hal, license, state, client, operatorId) in new[]
                  {
-                     (Enabled, enabledLicense, tenant.Client, (Guid?)null),
-                     (Off, offLicense, staff.Client, (Guid?)staff.OperatorId),
+                     (Enabled, enabledLicense, BankQuestionState.Enabled, tenant.Client, (Guid?)null),
+                     (Stopped, stoppedLicense, BankQuestionState.Stopped, tenant.Client, (Guid?)null),
+                     (Off, offLicense, BankQuestionState.Off, staff.Client, (Guid?)staff.OperatorId),
                  })
         {
+            (await GateAsync(license)).Should().Be(state, $"{hal}: ön koşul");
             var now = DateTimeOffset.UtcNow;
             var approvedLabel = await AddLabelRuleAsync(license, WaLabelEvent.PaymentApproved);
             var rejectedLabel = await AddLabelRuleAsync(license, WaLabelEvent.PaymentRejected);
