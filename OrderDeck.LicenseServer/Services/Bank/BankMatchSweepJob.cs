@@ -65,11 +65,13 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// hareketin olaylarında <c>Declined</c> ya da <c>Reverted</c> yok ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz) ve
 /// 2. aşamanın (a) ölçütü (özetin aynı lisansta satırdan yeni bağı var, bağın özeti lisansta geçerli özetli bir harekette görünüyor).
 /// En yeniden başlanarak koşu başına en çok <see cref="MaxReevaluationsPerRun"/>; bu koşuda düşen hareket atlanır. Servis seçimi taze
-/// satırda yeniden sınar. Dışlama sorguda uygulanır: kod listesi ayardır, sorguya parametre olarak geçer (eşleştiricinin kümesi gibi
-/// kırpılmış ve harf duyarsız), para birimi eşleştiricinin kuralıyla (kırpılmış değer TL ya da TRY). Servis dışlanan satıra dokunmaz
-/// (yazmaz); seçim onu elemeseydi dışlama listesine değerlendirmeden sonra giren kodlu hareketin satırı bağdan eski kalır, her koşuda
-/// yeniden seçilip pencere boyunca kotada yer kaplardı. 2. aşama aynı sonucu eşleştiricinin <c>excluded:KOD</c> kanıtıyla alır; karar
-/// katmanındaki satıra o kanıt yazılmaz.</para>
+/// satırda yeniden sınar. Seçimin (a) ölçütü, lisans kümesi ve IBAN özeti dışındaki kısmı "Evet"in yeniden değerlendirme tetiğiyle
+/// (S3b planı Karar 24) tek sorgudur (<see cref="BankPaymentDecisionService.UnmatchedReevaluationRows"/>): ikisi ayrışamaz. Dışlama
+/// sorguda uygulanır: kod listesi ayardır, sorguya parametre olarak geçer (eşleştiricinin kümesi gibi kırpılmış ve harf duyarsız),
+/// para birimi eşleştiricinin kuralıyla (kırpılmış değer TL ya da TRY). Servis dışlanan satıra dokunmaz (yazmaz); seçim onu elemeseydi
+/// dışlama listesine değerlendirmeden sonra giren kodlu hareketin satırı bağdan eski kalır, her koşuda yeniden seçilip pencere
+/// boyunca kotada yer kaplardı. 2. aşama aynı sonucu eşleştiricinin <c>excluded:KOD</c> kanıtıyla alır; karar katmanındaki satıra o
+/// kanıt yazılmaz.</para>
 /// <para>Lisans süzgeci sorguyu (LicenseId, Direction, OccurredAt) indeksinde lisans başına aramaya çevirir (bağlantısız,
 /// durdurulmuş ya da yerel verisi silinmiş lisansın hareketi de gelmez). Tampon süre: uzun bir çekim hareketi kaydedip henüz sink'e vermemişken (çekim :05'te
 /// başlar, tarama :07'de) tarama aynı hareketi kapmasın; sink bir hareketi çekimden saniyeler sonra işler.</para>
@@ -280,30 +282,17 @@ public sealed class BankMatchSweepJob
     {
         // Alt sorgular yerel değişkende (MatchingActive kalıbı): ifade lambda'nın içinde çağrılsaydı EF onu çeviremeyebilirdi.
         var enabledLicenses = BankQuestionGate.EnabledLicenses(_db, _bank).Select(l => l.Id);
-        var refusals = BankPaymentDecisionService.RefusalEvents(_db);
-        // Dışlama listesi parametre olarak geçer, eşleştiricinin kümesiyle aynı biçimde (PaymentMatcher'ın kurucusu): boş değerler
-        // atılır, kırpılır, harf duyarsız karşılaştırılır (iki yan büyük harfe çevrilir).
-        var excludedCodes = _bank.ExcludedTransactionCodes
-            .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim().ToUpperInvariant()).Distinct().ToList();
-        var unmatched = (await (from t in _db.BankTransactions.AsNoTracking()
-                                join m in _db.PaymentMatches.AsNoTracking() on t.Id equals m.BankTransactionId
-                                where enabledLicenses.Contains(t.LicenseId)
-                                      && t.Direction == BankTransactionDirection.Incoming && t.Amount != 0 && t.OccurredAt >= since
-                                      // Dışlanmamış (sınıf özeti; PaymentMatcher.IsExcluded): yön ve sıfır tutar yukarıda, kod ve
-                                      // para birimi (PaymentMatcher.IsTryCurrency: kırpılmış değer TL ya da TRY) burada.
-                                      && !excludedCodes.Contains((t.TransactionCode ?? "").Trim().ToUpper())
-                                      && (t.Currency.Trim().ToUpper() == "TL" || t.Currency.Trim().ToUpper() == "TRY")
-                                      && t.DescriptionPurgedAt == null && t.CounterpartyIbanHash != null
-                                      && m.Decision == PaymentMatchDecision.Unmatched && m.DecidedAt == null && m.PaymentId == null
-                                      // "Hayır" denmiş ya da onayı geri alınmış satır (sınıf özeti).
-                                      && !refusals.Any(e => e.LicenseId == t.LicenseId && e.TxId == t.Id)
-                                      // 2. aşamanın (a) ölçütü.
-                                      && _db.CustomerIbanMemories.Any(b => b.LicenseId == t.LicenseId
-                                          && b.IbanHash == t.CounterpartyIbanHash && m.UpdatedAt < b.CreatedAt
-                                          && _db.BankTransactions.Any(v => v.LicenseId == b.LicenseId
-                                              && v.CounterpartyIbanHash == b.IbanHash && v.CounterpartyIbanHashValid))
-                                orderby t.OccurredAt descending, t.Id
-                                select t)
+        // Karar 15'in ortak seçimi (dışlanmamış, açıklaması silinmemiş, Unmatched, karar anı ve dekont boş, pencere, "Hayır" denmiş
+        // ya da geri alınmış satır yok) "Evet"in tetiğiyle tek sorgudan (sınıf özeti); burada lisans kümesi, IBAN özeti ve 2. aşamanın
+        // (a) ölçütü.
+        var unmatched = (await BankPaymentDecisionService.UnmatchedReevaluationRows(_db, _bank, since)
+                .Where(r => enabledLicenses.Contains(r.Transaction.LicenseId) && r.Transaction.CounterpartyIbanHash != null
+                            && _db.CustomerIbanMemories.Any(b => b.LicenseId == r.Transaction.LicenseId
+                                && b.IbanHash == r.Transaction.CounterpartyIbanHash && r.Match.UpdatedAt < b.CreatedAt
+                                && _db.BankTransactions.Any(v => v.LicenseId == b.LicenseId
+                                    && v.CounterpartyIbanHash == b.IbanHash && v.CounterpartyIbanHashValid)))
+                .OrderByDescending(r => r.Transaction.OccurredAt).ThenBy(r => r.Transaction.Id)
+                .Select(r => r.Transaction)
                 .Take(MaxReevaluationsPerRun)
                 .ToListAsync(ct))
             .Where(t => !failures.Transactions.Contains(t.Id))

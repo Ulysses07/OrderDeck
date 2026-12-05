@@ -886,14 +886,18 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
 
     /// <summary>Olayın türü ve <c>reeval</c>'ı (tasarım §2.6, §11.4; S3b planı Karar 26): öneri onaylanınca <c>proposal</c>, öneri
     /// varken başka müşteri <c>other-customer</c>, önerisiz soruda adaylardan biri <c>candidate</c>, öbürü (eşleşmeyen satırda seçici)
-    /// <c>manual</c>; kanıtı <c>;reeval</c> ekli (IBAN hafızası değişince üretilmiş) öneride <c>reeval</c> doğru. <c>DetailsJson</c>
-    /// Karar 26'nın anahtarlarını taşır; ham açıklama, kullanıcı adı, IBAN özeti ve maskeli IBAN yazılmaz.</summary>
+    /// <c>manual</c>; kanıtı <c>;reeval</c> ekli (IBAN hafızası değişince üretilmiş) öneride <c>reeval</c> doğru. Önerisiz satırda kanıt
+    /// ekli olsa da (sonuçsuz ya da yalnız aday üreten yeniden değerlendirme) yanlış: §11.4 yalnız sonradan üretilmiş öneriye verilen
+    /// kararları ayrı sayar. <c>DetailsJson</c> Karar 26'nın anahtarlarını taşır; ham açıklama, kullanıcı adı, IBAN özeti ve maskeli
+    /// IBAN yazılmaz.</summary>
     [Theory]
     [InlineData("proposal")]
     [InlineData("other-customer")]
     [InlineData("candidate")]
     [InlineData("manual")]
     [InlineData("reeval")]
+    [InlineData("candidate-reeval")]
+    [InlineData("manual-reeval")]
     public async Task Olay_turu_ve_reeval(string kind)
     {
         var tenant = await TenantAsync();
@@ -903,21 +907,27 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         var proposed = await AddCustomerAsync(license);
         var other = await AddCustomerAsync(license);
         var hash = NewHash();
-        if (kind == "candidate")
+        if (kind is "candidate" or "candidate-reeval")
         {
             await AddBondAsync(license, proposed, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-4), now.AddDays(-4));
             await AddBondAsync(license, other, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-3), now.AddDays(-3));
         }
+        const string reeval = PaymentMatcher.ReevaluationEvidenceSuffix;
         (PaymentMatchDecision Decision, Action<PaymentMatch> Row, Guid Chosen, string Kind, bool Reeval) setup = kind switch
         {
             "proposal" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), proposed, "proposal", false),
             "reeval" => (PaymentMatchDecision.Awaiting, m =>
             {
                 Propose(m, proposed);
-                m.Evidence += PaymentMatcher.ReevaluationEvidenceSuffix;
+                m.Evidence += reeval;
             }, proposed, "proposal", true),
             "other-customer" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), other, "other-customer", false),
             "candidate" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2", other, "candidate", false),
+            // Yalnız aday üreten yeniden değerlendirmenin sorusu: öneri yok, kanıt ekli.
+            "candidate-reeval" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2" + reeval, other,
+                "candidate", false),
+            // Sonuçsuz yeniden değerlendirmenin eşleşmeyen satırı (yalnız kanıt yazılır): öneri yok, kanıt ekli.
+            "manual-reeval" => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal" + reeval, other, "manual", false),
             _ => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal", other, "manual", false),
         };
         var (decision, shapeRow, chosen, expectedKind, expectedReeval) = setup;
