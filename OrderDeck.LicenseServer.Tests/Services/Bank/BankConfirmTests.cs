@@ -1165,8 +1165,9 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     /// yazılmaz). <c>Awaiting</c> satırdan, geri alınmış ve elle eşlenmiş <c>Unmatched</c> satırdan geçer; elle eşlenmiş satırda başka
     /// kişinin elle kararının öğrettiği çift önce silinir ve kişi sayımına girmez (Karar 2): dekontun müşterisine çelişkisiz çift
     /// doğar. IBAN öbür <c>ClosedByReceipt</c> yolları gibi <c>HumanApproval</c> öğretilir, IBAN durumu yazılmaz (önceki
-    /// <c>Disputed</c> kalır). Olay <c>Confirmed</c>, tür <c>receipt-link</c>. Seçilen istekle (dolu <c>paymentRequests</c>) 400
-    /// <c>invalid-request</c>, hiçbir şey yazılmaz.</summary>
+    /// <c>Disputed</c> kalır). Olay <c>Confirmed</c>, tür <c>receipt-link</c>. Aynı <c>requestId</c>'nin tekrarı (Karar 5) ilk yanıtı
+    /// (<c>closedbyreceipt</c>, revizyon 2) olaydan alır, hiçbir şey yazmaz: satır, olay, gap ve çift aynı kalır. Seçilen istekle (dolu
+    /// <c>paymentRequests</c>) 400 <c>invalid-request</c>, hiçbir şey yazılmaz.</summary>
     [Fact]
     public async Task Dekontun_havalesi_ClosedByReceipt_gap_cozulur_odeme_tahsis_adim_yok()
     {
@@ -1219,8 +1220,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (await EventsAsync(awaiting.Id)).Should().BeEmpty("400 olay yazmaz");
         (await GapAsync(gap)).ResolvedAt.Should().BeNull("400 gap'i çözmez");
 
-        (await ConfirmOkAsync(tenant.Client, awaiting.Id, ConfirmBody(customer, 1, receipt: receipt.Id)))
-            .Should().Be(new BankDecisionResultDto("closedbyreceipt", 2));
+        var linkBody = ConfirmBody(customer, 1, Guid.NewGuid(), receipt: receipt.Id);
+        (await ConfirmOkAsync(tenant.Client, awaiting.Id, linkBody)).Should().Be(new BankDecisionResultDto("closedbyreceipt", 2));
 
         var confirmed = (await EventsAsync(awaiting.Id)).Should().ContainSingle().Subject;
         (await RowAsync(awaiting.Id)).Should().BeEquivalentTo(new
@@ -1259,6 +1260,19 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (details.Decision, details.Revision, details.Kind).Should().Be(("closedbyreceipt", 2, "receipt-link"));
         details.Expectations.Should().BeEmpty();
         (details.MemoryId, details.LearnedFrom).Should().Be(((Guid?)bond.Id, (string?)null));
+
+        // Aynı requestId'nin tekrarı (WPF'in dayanıklılık katmanı; Karar 5): ilk yanıt olayın "closedbyreceipt"inden, hiçbir şey
+        // yazılmaz. Olaydan okunamasaydı satırın revizyonu (2) istekte (1) tutmaz, satır Awaiting değil: 409 already-decided.
+        var linkedRow = await RowAsync(awaiting.Id);
+        var linkedGap = await GapAsync(gap);
+        (await ConfirmOkAsync(tenant.Client, awaiting.Id, linkBody)).Should().Be(new BankDecisionResultDto("closedbyreceipt", 2),
+            "yinelenen istek ilk yanıtı alır");
+        (await RowAsync(awaiting.Id)).Should().BeEquivalentTo(linkedRow, o => o.Excluding(m => m.BankTransaction),
+            "tekrar satırı yazmaz: revizyon 2 kalır");
+        (await EventsAsync(awaiting.Id)).Should().ContainSingle("tekrar olay yazmaz");
+        (await GapAsync(gap)).Should().BeEquivalentTo(linkedGap, o => o.Excluding(g => g.License), "tekrar gap'e dokunmaz");
+        (await BondsAsync(license, hash)).Should().ContainSingle("tekrar çift yazmaz")
+            .Which.Should().BeEquivalentTo(bond, o => o.Excluding(m => m.License), "tekrar çifte dokunmaz");
 
         (await ConfirmOkAsync(tenant.Client, reverted.Id, ConfirmBody(customer, 3, receipt: revertedReceipt.Id)))
             .Should().Be(new BankDecisionResultDto("closedbyreceipt", 4), "geri alınmış Unmatched satırdan");

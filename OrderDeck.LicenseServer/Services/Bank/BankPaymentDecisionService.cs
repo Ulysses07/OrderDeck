@@ -227,7 +227,12 @@ public enum BankEvaluationOutcome
 /// (<see cref="BankTransferReader.ReceiptCandidatesAsync"/>, listenin ve <c>requests</c>'in kuralı: aynı tutar, ±2 gün, seçilen kişinin
 /// ya da müşterisi bilinmeyen, bekleyen ya da hiçbir harekete bağlanmamış onaylı; ilk değerlendirmenin dekontu kişisine bakılmadan);
 /// değilse ya da hâli bu isteğin önceki denemesinde okunandan farklıysa <c>stale</c>, hiçbir şey yazılmaz: yeniden deneme kolu sessizce
-/// değiştirmez (jetonda kaybedilen panel onayından sonra ekran bayattır). Kol dekontun hâlinden çıkar.
+/// değiştirmez (jetonda kaybedilen panel onayından sonra ekran bayattır). Kol dekontun hâlinden çıkar; telde ekranın gördüğü hâl
+/// yoktur, bu koruma yalnız denemeler arasındadır. İsteğin ilk okumasından önce commit eden dekont kararı (ör. panel onayı) baştan
+/// onaylı dekonttan ayırt edilemez: ekran "Bu dekontu onayla"yı gösterse de dekont onaylı ve bağsız okunur, istek "Bu dekontun
+/// havalesi" olur ve o kolun kuralıyla yanıtlanır (seçilen istek varsa 400 <c>invalid-request</c>, yoksa bağ kurulur: 200
+/// <c>closedbyreceipt</c>). Aynı bayat ekranın yanıtı böylece yarışın sırasına bağlıdır (409, 400 ya da 200); para yine bir kez
+/// onaylanır (dekontun tek onayı, havale ona bağlanır). Her bayat ekranda 409 için telde kolun beklenen hâli gerekirdi.
 /// <b>Bekleyen dekontta "Bu dekontu onayla":</b> yeni satır yazılmaz; dekont <c>BankHuman</c> damgasıyla onaylanır
 /// (<see cref="PaymentApprovalService.StampApproval"/>: onayın anı, onaylayan kiracı, personelde personel) ve harekete bağlanır
 /// (<c>BankTransactionId</c>); müşterisine (türetme kuralının alanı) dokunulmaz. Kararın müşterisi seçilen asıl kayıttır; karar
@@ -639,8 +644,9 @@ public sealed class BankPaymentDecisionService(
     /// (<see cref="BankTransferReader.ReceiptCandidatesAsync"/>; bulunamayan ya da başka lisansın dekontu da) null: çağıran
     /// <c>stale</c> döner, hiçbir şey yazılmaz. İzlenen okuma ile aday okuması arasında hâli değiştiyse (ayrı deyimler) ya da hâli bu
     /// isteğin önceki denemesinde okunandan farklıysa da null: kol dekontun hâlinden çıkar, yeniden deneme onu sessizce değiştirmez
-    /// (jetonda kaybedilen panel onayından sonra "Bu dekontu onayla" "Bu dekontun havalesi"ne dönmez; ekran bayattır). Dekontun aday
-    /// kuralıyla çözülen müşterisi de döner (bilinmiyorsa boş). Yazmaz; okunan hâli <paramref name="attempt"/>'te bırakır.</summary>
+    /// (jetonda kaybedilen panel onayından sonra "Bu dekontu onayla" "Bu dekontun havalesi"ne dönmez; ekran bayattır). İlk okumadan
+    /// önce commit eden karar bu korumanın dışındadır (telde ekranın gördüğü hâl yok; sınıf özeti). Dekontun aday kuralıyla çözülen
+    /// müşterisi de döner (bilinmiyorsa boş). Yazmaz; okunan hâli <paramref name="attempt"/>'te bırakır.</summary>
     private async Task<ConfirmReceipt?> CandidateReceiptAsync(BankTransaction tx, Guid receiptId, PersonRef person,
         ConfirmAttempt attempt, CancellationToken ct)
     {
