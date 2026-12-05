@@ -1,10 +1,11 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore) teli (banka
-// havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17). Alan adları camelCase yazılır; enum değerleri küçük harf dizedir
-// (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19); müşteri Id'leri projeksiyon Id'sinin
-// hex'idir ("N"). Hash, RawJson, gönderen adı ve vergi özeti hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama
-// BankCustomerSearch, kararlar BankPaymentDecisionService (Services/Bank).
+// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore, confirm)
+// teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7). Alan adları camelCase yazılır; enum
+// değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19); müşteri
+// Id'leri projeksiyon Id'sinin hex'idir ("N"; confirm'ün gövdesi tireliyi de okur). Hash, RawJson, gönderen adı ve vergi özeti
+// hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama BankCustomerSearch, kararlar BankPaymentDecisionService
+// (Services/Bank).
 
 /// <summary>Sayaç (<c>GET /api/panel/bank-transfers/count</c>; <c>sales/state</c>'in <c>bank</c> alanı, §6, §8).</summary>
 /// <param name="Enabled">Soru hâli <c>enabled</c> (§2.7).</param>
@@ -131,3 +132,29 @@ public sealed record BankDismissRequest(string? Reason, string? Note, int? Decis
 /// <summary>Karar uçlarının 200 yanıtı (§3, Karar 19): yazılan karar (küçük harf) ve yeni revizyon. Aynı istek kimliği yinelenirse
 /// ilk yanıt döner (kararın olayından), araya başka karar girse de.</summary>
 public sealed record BankDecisionResultDto(string Decision, int DecisionRevision);
+
+/// <summary>"Evet"in isteği (<c>POST {id}/confirm</c>; §6, S3b planı Karar 5): "Evet", "Başka müşteri", aday seçimi, elle eşleme ve
+/// dekont kolları. <paramref name="WpfCustomerId"/>, <paramref name="DecisionRevision"/> ve <paramref name="RequestId"/> zorunludur;
+/// biri yoksa, müşteri Id'si çözülemezse, seçilen bir istekte Id ya da sürüm yoksa ya da Id yinelenirse 400
+/// <c>invalid-request</c>.</summary>
+/// <param name="WpfCustomerId">Seçilen müşteri, dize: seçicinin hex'i ("N") ya da tireli (<c>Guid.TryParse</c>). Alan
+/// <see cref="Guid"/> olsaydı System.Text.Json yalnız tireli biçimi okurdu; kopya Id'si asıl kayda çözülür.</param>
+/// <param name="DecisionRevision">Ekranda görülen karar jetonu.</param>
+/// <param name="RequestId">İstemcinin ürettiği istek kimliği (boş Guid geçersiz): yinelenen istek ilk yanıtı alır (§3).</param>
+/// <param name="ReceiptPaymentId">Dekont kolu: "Bu dekontu onayla" ya da "Bu dekontun havalesi" (§4.4); düz "Evet"te boş.</param>
+/// <param name="PaymentRequests">Seçilen istekler (<c>requests</c>'in satırları, sürümleriyle); boş ya da yok: seçim yok. Satır sayısına
+/// tavan yoktur: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler; listede olmayan Id 409 <c>stale</c>'dir.</param>
+/// <param name="ShownOverpayment">Ekranda gösterilen fazla; S5'e dek kabul edilir, okunmaz.</param>
+/// <param name="ShownRemaining">Ekranda gösterilen kalan; S5'e dek kabul edilir, okunmaz.</param>
+public sealed record BankConfirmRequest(
+    string? WpfCustomerId,
+    int? DecisionRevision,
+    Guid? RequestId,
+    Guid? ReceiptPaymentId,
+    IReadOnlyList<BankConfirmRequestRow>? PaymentRequests,
+    decimal? ShownOverpayment,
+    decimal? ShownRemaining);
+
+/// <summary>"Evet"te seçilen bir istek: kayıt Id'si ve ekranda görülen sürümü (<c>PaymentRequestRecord.Version</c>); ikisi de
+/// zorunlu.</summary>
+public sealed record BankConfirmRequestRow(Guid? Id, int? Version);

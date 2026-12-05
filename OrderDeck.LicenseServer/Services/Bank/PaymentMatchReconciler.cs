@@ -332,7 +332,7 @@ public sealed class PaymentMatchReconciler
         var now = DateTimeOffset.UtcNow;
         row.PaymentId = plan.PaymentId; row.UpdatedAt = now;
         row.ActualWpfCustomerId = plan.ReceiptCustomerId; row.DecidedAt = now;
-        (row.Status, _) = await LinkStatusAsync(row, plan.ReceiptCustomerId, ct);
+        (row.Status, _) = await HumanStatusAsync(row, plan.ReceiptCustomerId, ct);
         await LearnIbanAsync(row, tx, plan.ReceiptCustomerId, IbanMemorySource.HumanApproval, ct);
         var gap = await _db.PaymentMatchGaps.FirstAsync(g => g.Id == plan.GapId, ct);
         gap.ResolvedBankTransactionId = tx.Id; gap.ResolvedAt = now;
@@ -677,7 +677,7 @@ public sealed class PaymentMatchReconciler
         match.ActualWpfCustomerId = wpfCustomerId; match.DecidedAt = now;
         // Öneri dekontun müşterisini gösteriyor mu: satırın sürümüne göre aynı kişi ya da aynı satır (sınıf özeti, "Kişi düzeyi
         // karşılaştırma"). Durum da doğrulanmış bağ koşulu da bunu kullanır.
-        (match.Status, var confirmsProposal) = await LinkStatusAsync(match, wpfCustomerId, ct);
+        (match.Status, var confirmsProposal) = await HumanStatusAsync(match, wpfCustomerId, ct);
         // Yalnız doğrulanmış bağ öğretir (sınıf özeti): tutar ve zamandan ibaret bağ başka müşterinin havalesi olabilir.
         if (VerifiedLink(confirmsProposal, payerName, tx))
             await LearnIbanAsync(match, tx, wpfCustomerId, IbanMemorySource.HumanApproval, ct);
@@ -695,11 +695,13 @@ public sealed class PaymentMatchReconciler
         => decidedAt is not null
            && (decidedFor is not { } customer || !await Matcher.SamePersonAsync(licenseId, customer, receiptCustomer, ct));
 
-    /// <summary>Dekont bağının durumu (sınıf özeti, "Kişi düzeyi karşılaştırma"): öneri yoksa <see cref="PaymentMatchStatus.ManualOnly"/>,
-    /// öneri dekontun müşterisini gösteriyorsa <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, değilse
-    /// <see cref="PaymentMatchStatus.Contradicted"/>; önerinin müşteriyi gösterip göstermediği de döner (doğrulanmış bağ koşulu).
-    /// <see cref="LinkAsync"/> ve <see cref="LinkVerifiedAsync"/> aynı kuralla yazar.</summary>
-    private async Task<(PaymentMatchStatus Status, bool ConfirmsProposal)> LinkStatusAsync(PaymentMatch match, Guid customer,
+    /// <summary>İnsan kararının (dekont bağı ya da "Evet") satıra yazılan durumu (sınıf özeti, "Kişi düzeyi karşılaştırma"; tasarım
+    /// §3 <c>Approved</c>): öneri yoksa <see cref="PaymentMatchStatus.ManualOnly"/>, öneri <paramref name="customer"/>'ı
+    /// gösteriyorsa <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, değilse <see cref="PaymentMatchStatus.Contradicted"/>;
+    /// önerinin müşteriyi gösterip göstermediği de döner (doğrulanmış bağ koşulu). <see cref="LinkAsync"/>,
+    /// <see cref="LinkVerifiedAsync"/> ve karar servisinin "Evet"i (<see cref="BankPaymentDecisionService.ConfirmAsync"/>, S3b
+    /// planı Görev 7) aynı kuralla yazar. Yazmaz.</summary>
+    public async Task<(PaymentMatchStatus Status, bool ConfirmsProposal)> HumanStatusAsync(PaymentMatch match, Guid customer,
         CancellationToken ct)
     {
         var confirmsProposal = await SameProposalPersonAsync(match, customer, ct);

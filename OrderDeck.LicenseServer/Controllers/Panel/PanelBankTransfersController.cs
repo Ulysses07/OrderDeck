@@ -1,19 +1,23 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Privacy;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>
 /// Banka havalesi soruları: liste, sayaç, "Başka müşteri" seçicisi, seçilen kişinin istekleri ve karar uçları ("Hayır", "Müşteri
-/// ödemesi değil", "Geri aç") (banka havalesi spec'i 2026-10-10 §3, §6, §2.7, §4.2, §4.4, §12; S3a planı Görev 15-17, Karar 5, 6,
-/// 16-19). Panel ve WPF aynı uçları Bearer-Customer jetonuyla çağırır. Okumayı <see cref="BankTransferReader"/>, müşteri aramasını
-/// <see cref="BankCustomerSearch"/>, kararları <see cref="BankPaymentDecisionService"/> yapar ("Evet" ve geri alma S3b'de).
+/// ödemesi değil", "Geri aç", "Evet") (banka havalesi spec'i 2026-10-10 §3, §6, §2.7, §4.2, §4.4, §12; S3a planı Görev 15-17, Karar
+/// 5, 6, 16-19; S3b planı Görev 7, Karar 4-7). Panel ve WPF aynı uçları Bearer-Customer jetonuyla çağırır. Okumayı
+/// <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>, kararları
+/// <see cref="BankPaymentDecisionService"/> yapar (geri alma S3b'de).
 /// <list type="bullet">
 ///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — <c>awaiting</c> ve <c>unmatched</c>
 ///   en eskiden (<c>OccurredAt</c>), <c>dismissed</c> en yeniden, <c>approved</c> karar anı (<c>DecidedAt</c>) en yeniden; eşitlikte
@@ -29,7 +33,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   aynı alanlar; dekont adayları seçilen kişinin ya da müşterisi bilinmeyenler ve ilk değerlendirmenin dekontu (§4.4). <c>{id}</c>
 ///   = <c>BankTransactionId</c>, hareket banka lisansında olmalı; <c>wpfCustomerId</c> kiracının banka lisansındaki kaydı
 ///   olmalı, kopya Id'si asıl kayda çözülür (<see cref="CustomerIdResolver.LocateForTenantAsync"/>; sahiplik kopyanın kendi
-///   lisansından). Biri tutmazsa 404.</item>
+///   lisansından). Biri tutmazsa 404. Asıl kayıt KVKK silmesiyle silinmişse (<c>PurgedAt</c>) 409 <c>wpf-customer-purged</c>
+///   ("Müşteri silinmiş; başka müşteri seçin."; S3b planı Karar 4, 6).</item>
 ///   <item><c>POST {id}/decline {decisionRevision, requestId}</c> — "Hayır": havale <c>Unmatched</c>'e düşer, öneri ve nedenler
 ///   boşalır; öneriyi IBAN hafızası destekliyorsa IBAN <c>Disputed</c> olur.</item>
 ///   <item><c>POST {id}/dismiss {reason, note?, decisionRevision, requestId}</c> — "Müşteri ödemesi değil": gerekçe kebab
@@ -38,12 +43,17 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   boşlukları kırpılır, boş not yok sayılır), olaya yazılmaz.</item>
 ///   <item><c>POST {id}/restore {decisionRevision, requestId}</c> — "Geri aç": kapatılan havale <c>Unmatched</c>'e döner, gerekçe ve
 ///   not boşalır.</item>
+///   <item><c>POST {id}/confirm {wpfCustomerId, decisionRevision, requestId, receiptPaymentId?, paymentRequests[{id, version}],
+///   shownOverpayment?, shownRemaining?}</c> — "Evet", "Başka müşteri", aday seçimi ve elle eşleme: seçilen müşteriye banka
+///   ödemesi, havale <c>Approved</c> (aşağıda, "Evet").</item>
 /// </list>
 /// <para><b>Üç hâl (§2.7).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız <c>enabled</c>'da dolar;
 /// <c>stopped</c> ve <c>off</c>'ta boş sayfa döner (409 yalnız karar uçlarında). Onaylananlar her hâlde açıktır (geri alma oradan),
 /// <c>enabled</c> değilken yalnız ödeme alanlarıyla: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler dönmez.
-/// Seçici, <c>requests</c>, decline, dismiss ve restore karar ucudur (<see cref="BankQuestionGate.ReadAsync"/>): <c>stopped</c>'ta
-/// 409 <c>matching-stopped</c> (KVKK K-6: durdurulan bağlantının verisi işlenmez), <c>off</c>'ta 409 <c>questions-off</c>.</para>
+/// Seçici, <c>requests</c>, decline, dismiss, restore ve confirm karar ucudur (<see cref="BankQuestionGate.ReadAsync"/>):
+/// <c>stopped</c>'ta 409 <c>matching-stopped</c> (KVKK K-6: durdurulan bağlantının verisi işlenmez), <c>off</c>'ta 409
+/// <c>questions-off</c>. <c>DecisionLayerReady</c> false kaldıkça hiçbir lisans <c>enabled</c> olmaz: prod'da "Evet" 409
+/// <c>questions-off</c>'tur.</para>
 /// <para><b>Karar uçları (§3 "Jeton, requestId ve 409", Karar 6, 16, 19).</b> <c>{id}</c> = <c>BankTransactionId</c>. Sıra: gövde
 /// (400), banka lisansı (yoksa 404, Karar 16), hâl (409), servis (hareket banka lisansında değilse 404; servis hâli kendi
 /// denemesinde yeniden okur). Gövde hataları 400: <c>decisionRevision</c> ya da <c>requestId</c> yoksa (boş Guid de)
@@ -53,6 +63,16 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>stale</c>, değilse 409 <c>already-decided</c> (uzantılar <c>decision</c>, <c>decisionRevision</c>, <c>decidedVia</c>,
 /// <c>decidedAt</c>: kararın anı hareketin son olayından, Karar 5); geçersiz geçiş ve iki denemede de eşzamanlı yazı da 409
 /// <c>stale</c>. Olay aktörü <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</para>
+/// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7).</b> Sıra: gövde (400 <c>invalid-request</c>: <c>wpfCustomerId</c>
+/// çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok, seçilen bir istekte Id ya
+/// da sürüm yok, Id yinelenmiş; satır sayısına tavan yok: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler, listede olmayan
+/// Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri (<see cref="CustomerIdResolver.LocateForTenantAsync"/>:
+/// kiracının banka lisansında olmalı, değilse 404; kopya asıl kayda çözülür), servis
+/// (<see cref="BankPaymentDecisionService.ConfirmAsync"/>). Revizyon, <c>requestId</c> ve geçiş öbür karar uçlarının kuralıdır;
+/// ek olarak dekonta bağlı satır, kişide canlı kira ve listede olmayan ya da sürümü değişmiş istek 409 <c>stale</c>, asıl kaydı
+/// silinmiş müşteri (servis deneme içinde yeniden çözer) 409 <c>wpf-customer-purged</c>; servisin 400'ü
+/// (<see cref="BankDecisionReplyKind.InvalidRequest"/>) <c>invalid-request</c>'tir. <c>shown*</c> S5'e dek okunmaz. Başarı 200
+/// <see cref="BankDecisionResultDto"/> (<c>approved</c>). İmha kaydının yapanı <see cref="DataDestruction.ActorOf"/>'tan.</para>
 /// <para><b>Onaylananlar S3a'da yalnız <c>ClosedByReceipt</c>'tir</b> (Karar 19): son 30 gün, personelde son 48 saat (§7), karar
 /// anına göre. §6 bankadan onaylanan ödemeleri de (<c>Payment</c>, <c>ApprovalSource</c> <c>BankHuman</c>/<c>BankAuto</c>) sayar; S3a
 /// banka onayı yazmaz, onları <c>Payment</c>'tan okumak S3b'nin işidir. <c>revertable</c> aynı sorgudur.</para>
@@ -128,7 +148,7 @@ public sealed class PanelBankTransfersController(
     }
 
     /// <summary>Seçilen kişinin istekleri (sınıf özeti): banka lisansı yoksa, hareket ya da müşteri banka lisansında değilse 404;
-    /// <c>enabled</c> değilse 409.</summary>
+    /// <c>enabled</c> değilse ya da asıl kayıt silinmişse 409.</summary>
     /// <param name="id">Banka hareketi (<c>BankTransactionId</c>).</param>
     /// <param name="wpfCustomerId">Seçilen müşteri: projeksiyon Id'si (seçicinin hex'i ya da tireli), kopya da olabilir.</param>
     /// <param name="ct">İptal.</param>
@@ -142,6 +162,7 @@ public sealed class PanelBankTransfersController(
         if (await customerIds.LocateForTenantAsync(tenant, wpfCustomerId, ct) is not { } customer
             || customer.LicenseId != licenseId)
             return NotFound();
+        if (await PurgedAsync(licenseId, customer.CanonicalId, ct)) return CustomerPurged();
         var requests = await reader.RequestsAsync(licenseId, id, customer.CanonicalId, DateTimeOffset.UtcNow, ct);
         return requests is null ? NotFound() : Ok(requests);
     }
@@ -187,6 +208,35 @@ public sealed class PanelBankTransfersController(
         DecideAsync(request.DecisionRevision, request.RequestId,
             (licenseId, revision, requestId, actor) => decisions.RestoreAsync(licenseId, id, revision, requestId, actor, ct), ct);
 
+    /// <summary>"Evet" (sınıf özeti, "Evet"): gövde, banka lisansı, hâl, müşteri, servis.</summary>
+    /// <param name="id">Banka hareketi (<c>BankTransactionId</c>).</param>
+    /// <param name="request">Seçilen müşteri, karar jetonu, istek kimliği, dekont kolu ve seçilen istekler.</param>
+    /// <param name="ct">İptal.</param>
+    [HttpPost("{id:guid}/confirm")]
+    public async Task<IActionResult> Confirm(Guid id, [FromBody] BankConfirmRequest request, CancellationToken ct)
+    {
+        var rows = request.PaymentRequests ?? [];
+        if (!Guid.TryParse(request.WpfCustomerId, out var wpfCustomerId)
+            || request.DecisionRevision is not { } revision || request.RequestId is not { } key || key == Guid.Empty
+            || rows.Any(r => r?.Id is null || r.Version is null)
+            || rows.Select(r => r.Id).Distinct().Count() != rows.Count)
+            return Problem(title: "invalid-request",
+                detail: "wpfCustomerId, decisionRevision ve requestId gerekli; seçilen her istek Id ve sürüm taşır, Id yinelenmez.",
+                statusCode: StatusCodes.Status400BadRequest);
+        var tenant = User.GetTenantCustomerId();
+        var license = await reader.BankLicenseAsync(tenant, ct);
+        if (license is not { } licenseId) return NotFound();
+        if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
+        if (await customerIds.LocateForTenantAsync(tenant, wpfCustomerId, ct) is not { } customer
+            || customer.LicenseId != licenseId)
+            return NotFound();
+
+        var input = new BankConfirmInput(customer.CanonicalId, revision, key, request.ReceiptPaymentId,
+            rows.Select(r => new RecordToken(r.Id.GetValueOrDefault(), r.Version.GetValueOrDefault())).ToList());
+        return Reply(await decisions.ConfirmAsync(licenseId, id, input,
+            BankActor.From(User, Request.Headers.UserAgent.ToString()), tenant, DataDestruction.ActorOf(User), ct));
+    }
+
     /// <summary>Karar uçlarının ortak yolu (sınıf özeti, "Karar uçları"): gövde, banka lisansı, hâl, servis ve yanıtın HTTP'si.</summary>
     /// <param name="decisionRevision">Gövdenin karar jetonu.</param>
     /// <param name="requestId">Gövdenin istek kimliği.</param>
@@ -202,19 +252,24 @@ public sealed class PanelBankTransfersController(
         if (license is not { } licenseId) return NotFound();
         if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
 
-        var reply = await decide(licenseId, revision, key, BankActor.From(User, Request.Headers.UserAgent.ToString()));
-        return reply.Kind switch
-        {
-            BankDecisionReplyKind.Ok =>
-                Ok(new BankDecisionResultDto(reply.Decision!.Value.ToString().ToLowerInvariant(), reply.DecisionRevision!.Value)),
-            BankDecisionReplyKind.AlreadyDecided => AlreadyDecided(reply),
-            BankDecisionReplyKind.Stale => Problem(title: "stale", detail: "Havale bu arada değişti; listeyi yenileyin.",
-                statusCode: StatusCodes.Status409Conflict),
-            BankDecisionReplyKind.MatchingStopped => MatchingStopped(),
-            BankDecisionReplyKind.QuestionsOff => QuestionsOff(),
-            _ => NotFound(),
-        };
+        return Reply(await decide(licenseId, revision, key, BankActor.From(User, Request.Headers.UserAgent.ToString())));
     }
+
+    /// <summary>Karar servisinin yanıtının HTTP'si (sınıf özeti, "Karar uçları" ve "Evet").</summary>
+    private IActionResult Reply(BankDecisionReply reply) => reply.Kind switch
+    {
+        BankDecisionReplyKind.Ok =>
+            Ok(new BankDecisionResultDto(reply.Decision!.Value.ToString().ToLowerInvariant(), reply.DecisionRevision!.Value)),
+        BankDecisionReplyKind.AlreadyDecided => AlreadyDecided(reply),
+        BankDecisionReplyKind.Stale => Problem(title: "stale", detail: "Havale bu arada değişti; listeyi yenileyin.",
+            statusCode: StatusCodes.Status409Conflict),
+        BankDecisionReplyKind.MatchingStopped => MatchingStopped(),
+        BankDecisionReplyKind.QuestionsOff => QuestionsOff(),
+        BankDecisionReplyKind.CustomerPurged => CustomerPurged(),
+        BankDecisionReplyKind.InvalidRequest => Problem(title: "invalid-request",
+            detail: "İstek bu havalenin durumuyla geçersiz.", statusCode: StatusCodes.Status400BadRequest),
+        _ => NotFound(),
+    };
 
     /// <summary>409 <c>already-decided</c> (sınıf özeti, "Karar uçları"): kararın ne olduğu, revizyonu, nerede ve ne zaman verildiği
     /// (enum'lar küçük harf).</summary>
@@ -246,4 +301,15 @@ public sealed class PanelBankTransfersController(
     /// <summary>409 <c>questions-off</c> (sınıf özeti, "Üç hâl").</summary>
     private ObjectResult QuestionsOff() =>
         Problem(title: "questions-off", detail: "Havale soruları kapalı.", statusCode: StatusCodes.Status409Conflict);
+
+    /// <summary>409 <c>wpf-customer-purged</c> (sınıf özeti, <c>requests</c> ve "Evet"; S3b planı Karar 4, 6): panelin yayıncı
+    /// silmesindeki 410 <c>customer-purged</c>'dan ayrı ad.</summary>
+    private ObjectResult CustomerPurged() =>
+        Problem(title: "wpf-customer-purged", detail: "Müşteri silinmiş; başka müşteri seçin.",
+            statusCode: StatusCodes.Status409Conflict);
+
+    /// <summary>Asıl kayıt KVKK silmesiyle silinmiş mi (<c>PurgedAt</c> dolu; <c>requests</c>'in reddi, S3b planı Karar 4, 6).</summary>
+    private Task<bool> PurgedAsync(Guid licenseId, Guid canonicalId, CancellationToken ct) =>
+        db.WpfCustomerProjections.AsNoTracking()
+            .AnyAsync(p => p.LicenseId == licenseId && p.Id == canonicalId && p.PurgedAt != null, ct);
 }

@@ -28,4 +28,33 @@ public static class BankDecisionActions
 
     /// <summary>Havale listesi açıldı ve en az bir satır döndü (okuma denetimi, spec §6, §12).</summary>
     public const string ListViewed = nameof(ListViewed);
+
+    /// <summary>İnsan havaleyi onayladı ("Evet", "Başka müşteri", aday seçimi, elle eşleme ve dekont kolları; spec §2.6, §6
+    /// <c>confirm</c>): <c>DetailsJson</c> en az <c>{decision, decisionRevision}</c> (aynı isteğin yanıtı buradan).</summary>
+    public const string Confirmed = nameof(Confirmed);
+
+    /// <summary>Dekont onayı aynı tutarlı tek soruyu kapattı (spec §4.4, §11.4).</summary>
+    public const string ReceiptClosed = nameof(ReceiptClosed);
+
+    /// <summary>Dekont onayında "Aynı ödeme": dekont banka ödemesinin tekrarı sayılıp reddedildi (spec §4.4). <c>TxId</c> boş:
+    /// hareketin kararı değildir.</summary>
+    public const string SameAsBankPayment = nameof(SameAsBankPayment);
+
+    /// <summary>Tek tahsis geri alındı (spec §6 <c>allocations/{id}/reverse</c>). <c>TxId</c> boş.</summary>
+    public const string AllocationReversed = nameof(AllocationReversed);
+
+    /// <summary>Hareketin kararını yazan olaylar (S3b planı Karar 19): <c>already-decided</c>'ın kararın anı ve Onaylananlar'ın
+    /// onaylayanı yalnız bunlardan okunur. <c>TxId</c> taşıyan karar dışı olay (ör. <see cref="ListViewed"/>, ileride eklenen ya da
+    /// geri dönülen imajın bilmediği ad) karar anını değiştirmez. Sorguda <c>ToArray()</c> ile kullanılır.</summary>
+    public static readonly IReadOnlySet<string> DecisionActions = new HashSet<string>(StringComparer.Ordinal)
+    {
+        Evaluated,
+        Reevaluated,
+        Declined,
+        Dismissed,
+        Restored,
+        Confirmed,
+        ReceiptClosed,
+        Reverted,
+    };
 }

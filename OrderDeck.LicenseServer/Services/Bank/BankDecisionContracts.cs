@@ -1,14 +1,15 @@
 using System.Security.Claims;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>
 /// Havale uçlarını çağıran (banka havalesi spec'i 2026-10-10 §2.6, §11.1; S3a planı Görev 15, 17): olay satırının aktörü, personel
-/// Id'si ve yüzeyi. Okuma denetimi (<c>ListViewed</c>, Karar 18) ve karar olayları (decline, dismiss, restore) aynı kuralla yazar;
-/// kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur.
+/// Id'si ve yüzeyi. Okuma denetimi (<c>ListViewed</c>, Karar 18) ve karar olayları (decline, dismiss, restore; S3b'de "Evet") aynı
+/// kuralla yazar; kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur.
 /// </summary>
 /// <param name="Kind">Personel <see cref="BankDecisionActorKind.Staff"/>, sahip <see cref="BankDecisionActorKind.Owner"/> (WPF tenant
 /// jetonuyla çağırır, kararı sahibindir).</param>
@@ -27,7 +28,7 @@ public sealed record BankActor(BankDecisionActorKind Kind, Guid? OperatorId, Ban
 }
 
 /// <summary>Karar ucunun sonucunun türü (banka havalesi spec'i 2026-10-10 §3 "Jeton, requestId ve 409"; S3a planı Görev 17, Karar 3,
-/// 6, 16): uç onu HTTP yanıtına çevirir.</summary>
+/// 6, 16; S3b planı Karar 4): uç onu HTTP yanıtına çevirir.</summary>
 public enum BankDecisionReplyKind
 {
     /// <summary>Karar yazıldı ya da aynı <c>requestId</c>'nin ilk yanıtı (200; yinelenen istek hiçbir şey yazmaz).</summary>
@@ -38,7 +39,8 @@ public enum BankDecisionReplyKind
     AlreadyDecided,
 
     /// <summary>Revizyon güncel değil ve satır <c>Awaiting</c> (revizyonu sistem artırdı), geçersiz geçiş, karar katmanına girmemiş
-    /// satır ya da iki denemede de eşzamanlı yazı (409 <c>stale</c>): liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
+    /// satır, "Evet"te dekonta bağlı satır, canlı kira ya da listede olmayan veya sürümü değişmiş istek, ya da iki denemede de
+    /// eşzamanlı yazı (409 <c>stale</c>): liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
     Stale,
 
     /// <summary>Lisans <c>stopped</c> (409 <c>matching-stopped</c>; KVKK K-6).</summary>
@@ -47,11 +49,20 @@ public enum BankDecisionReplyKind
     /// <summary>Lisans <c>off</c> (409 <c>questions-off</c>).</summary>
     QuestionsOff,
 
-    /// <summary>Hareket yok ya da banka lisansında değil (404, Karar 16).</summary>
+    /// <summary>Hareket yok ya da banka lisansında değil (404, Karar 16); "Evet"te müşteri lisansta yok.</summary>
     NotFound,
+
+    /// <summary>Seçilen müşterinin asıl kaydı KVKK silmesiyle silinmiş (<c>PurgedAt</c> dolu; S3b planı Karar 4, 6): 409
+    /// <c>wpf-customer-purged</c>, hiçbir şey yazılmaz. Panelin yayıncı silmesindeki 410 <c>customer-purged</c>'dan ayrı ad.</summary>
+    CustomerPurged,
+
+    /// <summary>İstek bu havalenin ancak serviste belli olan durumuyla geçersiz (400 <c>invalid-request</c>; S3b planı Karar 4).
+    /// Gövdenin biçim hatası ucun kendi 400'üdür.</summary>
+    InvalidRequest,
 }
 
-/// <summary>Karar ucunun sonucu (<c>BankPaymentDecisionService.DeclineAsync</c>, <c>DismissAsync</c>, <c>RestoreAsync</c>).</summary>
+/// <summary>Karar ucunun sonucu (<c>BankPaymentDecisionService.DeclineAsync</c>, <c>DismissAsync</c>, <c>RestoreAsync</c>,
+/// <c>ConfirmAsync</c>).</summary>
 /// <param name="Kind">Sonucun türü.</param>
 /// <param name="Decision"><see cref="BankDecisionReplyKind.Ok"/>'ta yazılan karar (yinelenen istekte ilk yanıtınki),
 /// <see cref="BankDecisionReplyKind.AlreadyDecided"/>'da satırın kararı; öbürlerinde boş.</param>
@@ -59,5 +70,21 @@ public enum BankDecisionReplyKind
 /// <param name="DecidedVia">Kararın verildiği yer (satırın <c>DecidedVia</c>'sı ya da ilk yanıtın olayının yüzeyi).</param>
 /// <param name="DecidedAt">Kararın anı: hareketin son karar olayından (Karar 5; satırın <c>DecidedAt</c>'i dekont ya da elle bağın
 /// anıdır, insan kararları onu yazmaz).</param>
+/// <param name="Replayed">Yanıt aynı <c>requestId</c>'nin ilk yanıtıdır (hareketin olayından), bu istek hiçbir şey yazmadı
+/// (S3b planı Karar 5): commit sonrası etkiler (etiket, push, yeniden değerlendirme) yalnız yeni yazımda koşar (tasarım §3).
+/// Öbür sonuçlarda yanlış.</param>
 public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchDecision? Decision, int? DecisionRevision,
-    BankDecisionSurface? DecidedVia, DateTimeOffset? DecidedAt);
+    BankDecisionSurface? DecidedVia, DateTimeOffset? DecidedAt, bool Replayed = false);
+
+/// <summary>"Evet"in girdisi (<c>BankPaymentDecisionService.ConfirmAsync</c>; tasarım §6 <c>confirm</c>, S3b planı Karar 5): uç gövdeyi
+/// doğrulayıp müşteriyi kiracının banka lisansında bulduktan sonra kurar.</summary>
+/// <param name="CustomerId">Seçilen müşteri (uçta asıl kayda çözülmüş; servis deneme içinde yeniden çözer: birleştirme yarışı,
+/// Karar 6).</param>
+/// <param name="Revision">Ekranda görülen karar jetonu.</param>
+/// <param name="RequestId">İstemcinin ürettiği istek kimliği; yinelenen istek ilk yanıtı alır.</param>
+/// <param name="ReceiptPaymentId">Dekont kolu ("Bu dekontu onayla", "Bu dekontun havalesi"; S3b planı Görev 9, Karar 10); düz "Evet"te
+/// boş.</param>
+/// <param name="Requests">Seçilen istekler sürümleriyle (<c>PaymentRequestRecord.Version</c>): her biri seçilen kişinin listesinde ve
+/// sürümü eşit olmalı, değilse 409 <c>stale</c>; Id'ler yinelenmez (uç 400 döner).</param>
+public sealed record BankConfirmInput(Guid CustomerId, int Revision, Guid RequestId, Guid? ReceiptPaymentId,
+    IReadOnlyList<RecordToken> Requests);
