@@ -104,7 +104,8 @@ public sealed class BankConfirmIbanStateRelationalTests : IAsyncLifetime
     /// <summary>Karar servisinin "Evet"i verilen bağlamda (sahip, panel; seçim yok, dekont kolu yok).</summary>
     private Task<BankDecisionReply> ConfirmAsync(LicenseDbContext db, Seeded s, BankTransaction tx, Guid customer) =>
         BankServiceGraph.Build(db, _bank).Decisions.ConfirmAsync(s.LicenseId, tx.Id,
-            new BankConfirmInput(customer, Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null, Requests: []),
+            new BankConfirmInput(customer, Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null, ReceiptStatus: null,
+                Requests: []),
             new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), s.OwnerId, DataDestruction.AdminActor,
             CancellationToken.None);
 

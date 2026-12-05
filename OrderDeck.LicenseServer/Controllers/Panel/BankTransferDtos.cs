@@ -98,7 +98,8 @@ public sealed record BankRequestRowDto(
 
 /// <summary>Aday dekont: bekleyen ya da hiçbir harekete bağlanmamış onaylı ödeme (§4.4); müşterisi bilinmiyorsa
 /// <paramref name="Customer"/> boş.</summary>
-/// <param name="Status">Ödemenin durumu, küçük harf (<c>pending</c>, <c>approved</c>).</param>
+/// <param name="Status">Ödemenin durumu, küçük harf (<c>pending</c>, <c>approved</c>); <c>confirm</c>'ün dekont kolu onu dekontun
+/// jetonu olarak geri gönderir (<see cref="BankConfirmRequest.ReceiptStatus"/>).</param>
 public sealed record BankReceiptDto(Guid PaymentId, string Status, decimal Amount, DateTimeOffset PaidAt, BankCustomerRef? Customer);
 
 /// <summary>Müşteri: projeksiyon Id'sinin hex'i ("N"), kullanıcı adı ve platform. Kayıt bulunamazsa (birleştirilmiş kopya, başka
@@ -135,13 +136,17 @@ public sealed record BankDecisionResultDto(string Decision, int DecisionRevision
 
 /// <summary>"Evet"in isteği (<c>POST {id}/confirm</c>; §6, S3b planı Karar 5): "Evet", "Başka müşteri", aday seçimi, elle eşleme ve
 /// dekont kolları. <paramref name="WpfCustomerId"/>, <paramref name="DecisionRevision"/> ve <paramref name="RequestId"/> zorunludur;
-/// biri yoksa, müşteri Id'si çözülemezse, seçilen bir istekte Id ya da sürüm yoksa ya da Id yinelenirse 400
-/// <c>invalid-request</c>.</summary>
+/// biri yoksa, müşteri Id'si çözülemezse, seçilen bir istekte Id ya da sürüm yoksa, Id yinelenirse ya da dekontun jetonu
+/// (<paramref name="ReceiptStatus"/>) dekont koluyla birlikte gelmezse 400 <c>invalid-request</c>.</summary>
 /// <param name="WpfCustomerId">Seçilen müşteri, dize: seçicinin hex'i ("N") ya da tireli (<c>Guid.TryParse</c>). Alan
 /// <see cref="Guid"/> olsaydı System.Text.Json yalnız tireli biçimi okurdu; kopya Id'si asıl kayda çözülür.</param>
 /// <param name="DecisionRevision">Ekranda görülen karar jetonu.</param>
 /// <param name="RequestId">İstemcinin ürettiği istek kimliği (boş Guid geçersiz): yinelenen istek ilk yanıtı alır (§3).</param>
 /// <param name="ReceiptPaymentId">Dekont kolu: "Bu dekontu onayla" ya da "Bu dekontun havalesi" (§4.4); düz "Evet"te boş.</param>
+/// <param name="ReceiptStatus">Dekontun ekranda görülen hâli: <c>requests</c>'in gösterdiği durum (<see cref="BankReceiptDto.Status"/>),
+/// küçük harf <c>pending</c> ya da <c>approved</c>, tam olarak (büyük-küçük harf duyarlı). Dekontun jetonudur (karar satırının
+/// <paramref name="DecisionRevision"/>'ı, kayıtların sürümü gibi; S3b Görev 9 eki K-9a): <paramref name="ReceiptPaymentId"/> doluysa
+/// zorunlu, boşsa boş; değilse 400 <c>invalid-request</c>. Okunan hâl farklıysa 409 <c>stale</c>, hiçbir şey yazılmaz.</param>
 /// <param name="PaymentRequests">Seçilen istekler (<c>requests</c>'in satırları, sürümleriyle); boş ya da yok: seçim yok. Satır sayısına
 /// tavan yoktur: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler; listede olmayan Id 409 <c>stale</c>'dir.</param>
 /// <param name="ShownOverpayment">Ekranda gösterilen fazla; S5'e dek kabul edilir, okunmaz.</param>
@@ -151,6 +156,7 @@ public sealed record BankConfirmRequest(
     int? DecisionRevision,
     Guid? RequestId,
     Guid? ReceiptPaymentId,
+    string? ReceiptStatus,
     IReadOnlyList<BankConfirmRequestRow>? PaymentRequests,
     decimal? ShownOverpayment,
     decimal? ShownRemaining);

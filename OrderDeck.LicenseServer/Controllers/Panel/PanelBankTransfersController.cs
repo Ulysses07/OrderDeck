@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
@@ -43,11 +44,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   boşlukları kırpılır, boş not yok sayılır), olaya yazılmaz.</item>
 ///   <item><c>POST {id}/restore {decisionRevision, requestId}</c> — "Geri aç": kapatılan havale <c>Unmatched</c>'e döner, gerekçe ve
 ///   not boşalır.</item>
-///   <item><c>POST {id}/confirm {wpfCustomerId, decisionRevision, requestId, receiptPaymentId?, paymentRequests[{id, version}],
-///   shownOverpayment?, shownRemaining?}</c> — "Evet", "Başka müşteri", aday seçimi ve elle eşleme: seçilen müşteriye banka
-///   ödemesi, havale <c>Approved</c>; dekont kolları (<c>receiptPaymentId</c>): "Bu dekontu onayla" bekleyen dekontu onaylar (yeni
-///   ödeme yok, havale <c>Approved</c>), "Bu dekontun havalesi" havaleyi onaylı dekonta bağlar (<c>ClosedByReceipt</c>) (aşağıda,
-///   "Evet").</item>
+///   <item><c>POST {id}/confirm {wpfCustomerId, decisionRevision, requestId, receiptPaymentId?, receiptStatus?,
+///   paymentRequests[{id, version}], shownOverpayment?, shownRemaining?}</c> — "Evet", "Başka müşteri", aday seçimi ve elle eşleme:
+///   seçilen müşteriye banka ödemesi, havale <c>Approved</c>; dekont kolları (<c>receiptPaymentId</c> ve dekontun ekranda görülen
+///   hâli <c>receiptStatus</c>): "Bu dekontu onayla" bekleyen dekontu onaylar (yeni ödeme yok, havale <c>Approved</c>), "Bu dekontun
+///   havalesi" havaleyi onaylı dekonta bağlar (<c>ClosedByReceipt</c>) (aşağıda, "Evet").</item>
 /// </list>
 /// <para><b>Üç hâl (§2.7).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız <c>enabled</c>'da dolar;
 /// <c>stopped</c> ve <c>off</c>'ta boş sayfa döner (409 yalnız karar uçlarında). Onaylananlar her hâlde açıktır (geri alma oradan),
@@ -65,18 +66,23 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>stale</c>, değilse 409 <c>already-decided</c> (uzantılar <c>decision</c>, <c>decisionRevision</c>, <c>decidedVia</c>,
 /// <c>decidedAt</c>: kararın anı hareketin son olayından, Karar 5); geçersiz geçiş ve iki denemede de eşzamanlı yazı da 409
 /// <c>stale</c>. Olay aktörü <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</para>
-/// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7, 10).</b> Sıra: gövde (400 <c>invalid-request</c>: <c>wpfCustomerId</c>
-/// çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok, seçilen bir istekte Id ya
-/// da sürüm yok, Id yinelenmiş; satır sayısına tavan yok: Birleştir/Ayır kapsamı kalanı olan her kaydı ayrı listeler, listede olmayan
-/// Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri (<see cref="CustomerIdResolver.LocateForTenantAsync"/>:
-/// kiracının banka lisansında olmalı, değilse 404; kopya asıl kayda çözülür), servis
-/// (<see cref="BankPaymentDecisionService.ConfirmAsync"/>). Revizyon, <c>requestId</c> ve geçiş öbür karar uçlarının kuralıdır;
-/// ek olarak dekonta bağlı satır, kişide canlı kira, listede olmayan ya da sürümü değişmiş istek ve dekont kolunda havalenin aday
-/// dekontu olmayan ya da denemeler arasında hâli değişen dekont 409 <c>stale</c>, asıl kaydı silinmiş müşteri (servis deneme içinde
-/// yeniden çözer; "Bu dekontun havalesi"nde kararın müşterisi, dekontunki, de) 409 <c>wpf-customer-purged</c>; servisin 400'ü
-/// (<see cref="BankDecisionReplyKind.InvalidRequest"/>: seçilen istekli "Bu dekontun havalesi") <c>invalid-request</c>'tir.
-/// <c>shown*</c> S5'e dek okunmaz. Başarı 200 <see cref="BankDecisionResultDto"/>: <c>approved</c>, "Bu dekontun havalesi"nde
-/// <c>closedbyreceipt</c>. İmha kaydının yapanı <see cref="DataDestruction.ActorOf"/>'tan.</para>
+/// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7, 10; Görev 9 eki K-9a).</b> Sıra: gövde (400 <c>invalid-request</c>:
+/// <c>wpfCustomerId</c> çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok,
+/// seçilen bir istekte Id ya da sürüm yok, Id yinelenmiş, <c>receiptPaymentId</c> varken <c>receiptStatus</c> tam olarak
+/// <c>pending</c> ya da <c>approved</c> değil — ordinal, büyük-küçük harf duyarlı: <c>requests</c> küçük harf yazar — ya da
+/// <c>receiptPaymentId</c> yokken <c>receiptStatus</c> dolu; satır sayısına tavan yok: Birleştir/Ayır kapsamı kalanı olan her kaydı
+/// ayrı listeler, listede olmayan Id servisin <c>stale</c>'idir), banka lisansı (404), hâl (409), müşteri
+/// (<see cref="CustomerIdResolver.LocateForTenantAsync"/>: kiracının banka lisansında olmalı, değilse 404; kopya asıl kayda çözülür),
+/// servis (<see cref="BankPaymentDecisionService.ConfirmAsync"/>). Revizyon, <c>requestId</c> ve geçiş öbür karar uçlarının
+/// kuralıdır; ek olarak dekonta bağlı satır, kişide canlı kira, listede olmayan ya da sürümü değişmiş istek ve dekont kolunda
+/// havalenin aday dekontu olmayan ya da okunan hâli ekranda görülenden (<c>receiptStatus</c>: dekontun jetonu) farklı dekont 409
+/// <c>stale</c>: jeton her denemede sınanır, dekont kararı isteğin ilk okumasından önce de denemeler arasında da commit etse yanıt
+/// aynıdır, bayat ekran hep 409 alır (panelin onayı bu soruyu kapattıysa revizyon sınaması önce gelir). Asıl kaydı silinmiş
+/// müşteri (servis deneme içinde yeniden çözer; "Bu dekontun havalesi"nde kararın müşterisi, dekontunki, de) 409
+/// <c>wpf-customer-purged</c>; servisin 400'ü (<see cref="BankDecisionReplyKind.InvalidRequest"/>: jetonu tutan, seçilen istekli "Bu
+/// dekontun havalesi"; yalnız gerçek istemci hatası) <c>invalid-request</c>'tir. <c>shown*</c> S5'e dek okunmaz. Başarı 200
+/// <see cref="BankDecisionResultDto"/>: <c>approved</c>, "Bu dekontun havalesi"nde <c>closedbyreceipt</c>. İmha kaydının yapanı
+/// <see cref="DataDestruction.ActorOf"/>'tan.</para>
 /// <para><b>Onaylananlar S3a'da yalnız <c>ClosedByReceipt</c>'tir</b> (Karar 19): son 30 gün, personelde son 48 saat (§7), karar
 /// anına göre. §6 bankadan onaylanan ödemeleri de (<c>Payment</c>, <c>ApprovalSource</c> <c>BankHuman</c>/<c>BankAuto</c>) sayar; S3a
 /// banka onayı yazmaz, onları <c>Payment</c>'tan okumak S3b'nin işidir. <c>revertable</c> aynı sorgudur.</para>
@@ -114,6 +120,15 @@ public sealed class PanelBankTransfersController(
             ["marketplace-payout"] = BankDismissReason.MarketplacePayout,
             ["refund"] = BankDismissReason.Refund,
             ["other"] = BankDismissReason.Other,
+        };
+
+    /// <summary>Dekontun jetonunun teli (S3b Görev 9 eki K-9a): <c>requests</c>'in yazdığı dekont durumu
+    /// (<see cref="BankReceiptDto.Status"/>), küçük harf; büyük-küçük harf duyarlı (ordinal).</summary>
+    private static readonly IReadOnlyDictionary<string, PaymentStatus> ReceiptStatuses =
+        new Dictionary<string, PaymentStatus>(StringComparer.Ordinal)
+        {
+            ["pending"] = PaymentStatus.Pending,
+            ["approved"] = PaymentStatus.Approved,
         };
 
     /// <summary>Havale listesinin bir sayfası (sınıf özeti).</summary>
@@ -214,7 +229,8 @@ public sealed class PanelBankTransfersController(
 
     /// <summary>"Evet" (sınıf özeti, "Evet"): gövde, banka lisansı, hâl, müşteri, servis.</summary>
     /// <param name="id">Banka hareketi (<c>BankTransactionId</c>).</param>
-    /// <param name="request">Seçilen müşteri, karar jetonu, istek kimliği, dekont kolu ve seçilen istekler.</param>
+    /// <param name="request">Seçilen müşteri, karar jetonu, istek kimliği, dekont kolu ve jetonu (dekontun ekranda görülen hâli),
+    /// seçilen istekler.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/confirm")]
     public async Task<IActionResult> Confirm(Guid id, [FromBody] BankConfirmRequest request, CancellationToken ct)
@@ -223,9 +239,11 @@ public sealed class PanelBankTransfersController(
         if (!Guid.TryParse(request.WpfCustomerId, out var wpfCustomerId)
             || request.DecisionRevision is not { } revision || request.RequestId is not { } key || key == Guid.Empty
             || rows.Any(r => r?.Id is null || r.Version is null)
-            || rows.Select(r => r.Id).Distinct().Count() != rows.Count)
+            || rows.Select(r => r.Id).Distinct().Count() != rows.Count
+            || !TryReceiptStatus(request, out var receiptStatus))
             return Problem(title: "invalid-request",
-                detail: "wpfCustomerId, decisionRevision ve requestId gerekli; seçilen her istek Id ve sürüm taşır, Id yinelenmez.",
+                detail: "wpfCustomerId, decisionRevision ve requestId gerekli; seçilen her istek Id ve sürüm taşır, Id yinelenmez; "
+                    + "receiptPaymentId varsa receiptStatus pending ya da approved, yoksa receiptStatus boş.",
                 statusCode: StatusCodes.Status400BadRequest);
         var tenant = User.GetTenantCustomerId();
         var license = await reader.BankLicenseAsync(tenant, ct);
@@ -235,10 +253,24 @@ public sealed class PanelBankTransfersController(
             || customer.LicenseId != licenseId)
             return NotFound();
 
-        var input = new BankConfirmInput(customer.CanonicalId, revision, key, request.ReceiptPaymentId,
+        var input = new BankConfirmInput(customer.CanonicalId, revision, key, request.ReceiptPaymentId, receiptStatus,
             rows.Select(r => new RecordToken(r.Id.GetValueOrDefault(), r.Version.GetValueOrDefault())).ToList());
         return Reply(await decisions.ConfirmAsync(licenseId, id, input,
             BankActor.From(User, Request.Headers.UserAgent.ToString()), tenant, DataDestruction.ActorOf(User), ct));
+    }
+
+    /// <summary>Dekontun jetonu (sınıf özeti, "Evet"; S3b Görev 9 eki K-9a): <c>receiptPaymentId</c> doluysa <c>receiptStatus</c>
+    /// tam olarak <c>pending</c> ya da <c>approved</c> olmalı (<see cref="ReceiptStatuses"/>), boşsa <c>receiptStatus</c> da boş. Tutmazsa
+    /// false: uç 400 <c>invalid-request</c> döner, hiçbir şey yazılmaz.</summary>
+    /// <param name="request">"Evet"in gövdesi.</param>
+    /// <param name="status">Eşlenen hâl; dekontsuz istekte ya da false'ta boş.</param>
+    private static bool TryReceiptStatus(BankConfirmRequest request, out PaymentStatus? status)
+    {
+        status = null;
+        if (request.ReceiptPaymentId is null) return request.ReceiptStatus is null;
+        if (request.ReceiptStatus is null || !ReceiptStatuses.TryGetValue(request.ReceiptStatus, out var shown)) return false;
+        status = shown;
+        return true;
     }
 
     /// <summary>Karar uçlarının ortak yolu (sınıf özeti, "Karar uçları"): gövde, banka lisansı, hâl, servis ve yanıtın HTTP'si.</summary>

@@ -471,7 +471,7 @@ public sealed class UnmatchedReevaluationTests
         {
             await using var db = NewDb(interceptor);
             return await BankServiceGraph.Build(db, Bank, Sales).Decisions.ConfirmAsync(LicenseId, transactionId,
-                new BankConfirmInput(customer, revision, Guid.NewGuid(), null, []),
+                new BankConfirmInput(customer, revision, Guid.NewGuid(), null, null, []),
                 new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
                 DataDestruction.AdminActor, CancellationToken.None);
         }

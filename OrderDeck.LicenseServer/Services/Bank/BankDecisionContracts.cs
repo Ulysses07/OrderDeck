@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
@@ -40,8 +41,9 @@ public enum BankDecisionReplyKind
 
     /// <summary>Revizyon güncel değil ve satır <c>Awaiting</c> (revizyonu sistem artırdı), geçersiz geçiş, karar katmanına girmemiş
     /// satır, "Evet"te dekonta bağlı satır, canlı kira, listede olmayan veya sürümü değişmiş istek ya da dekont kolunda havalenin
-    /// aday dekontu olmayan veya hâli denemeler arasında değişen dekont (S3b planı Karar 10), ya da iki denemede de eşzamanlı yazı
-    /// (409 <c>stale</c>): liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
+    /// aday dekontu olmayan veya okunan hâli ekranda görülenden (dekontun jetonu, <see cref="BankConfirmInput.ReceiptStatus"/>) farklı
+    /// dekont (S3b planı Karar 10, Görev 9 eki K-9a; her denemede sınanır), ya da iki denemede de eşzamanlı yazı (409 <c>stale</c>):
+    /// liste yenilenir, "başka yerde yanıtlandı" denmez.</summary>
     Stale,
 
     /// <summary>Lisans <c>stopped</c> (409 <c>matching-stopped</c>; KVKK K-6).</summary>
@@ -86,7 +88,11 @@ public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchD
 /// <param name="RequestId">İstemcinin ürettiği istek kimliği; yinelenen istek ilk yanıtı alır.</param>
 /// <param name="ReceiptPaymentId">Dekont kolu ("Bu dekontu onayla", "Bu dekontun havalesi"; S3b planı Görev 9, Karar 10); düz "Evet"te
 /// boş.</param>
+/// <param name="ReceiptStatus">Dekontun ekranda görülen hâli (telin <c>receiptStatus</c>'u: <see cref="PaymentStatus.Pending"/> ya da
+/// <see cref="PaymentStatus.Approved"/>): dekontun jetonu (Görev 9 eki K-9a), <paramref name="ReceiptPaymentId"/> ile birlikte dolu ya
+/// da boş (uç ikisini birlikte doğrular). Her denemede dekontun okunan hâliyle karşılaştırılır; farklıysa 409 <c>stale</c>, hiçbir şey
+/// yazılmaz. Jetonsuz dekont kolu hiçbir hâlle eşleşmez.</param>
 /// <param name="Requests">Seçilen istekler sürümleriyle (<c>PaymentRequestRecord.Version</c>): her biri seçilen kişinin listesinde ve
 /// sürümü eşit olmalı, değilse 409 <c>stale</c>; Id'ler yinelenmez (uç 400 döner).</param>
 public sealed record BankConfirmInput(Guid CustomerId, int Revision, Guid RequestId, Guid? ReceiptPaymentId,
-    IReadOnlyList<RecordToken> Requests);
+    PaymentStatus? ReceiptStatus, IReadOnlyList<RecordToken> Requests);
