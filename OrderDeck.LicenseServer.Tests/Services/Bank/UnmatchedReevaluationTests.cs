@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -17,7 +18,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <summary>
 /// <c>Unmatched → Awaiting</c> (banka havalesi spec'i 2026-10-10 §3 "Geçişler"; S3a planı Görev 12, Karar 15): IBAN hafızası
 /// değişince eşleşmeyen havale öneri ya da aday alırsa soruya döner. Ayrı yoldandır
-/// (<see cref="BankPaymentDecisionService.ReevaluateUnmatchedAsync"/>; tetik taramanın 3. aşaması ve S3b'nin "Evet"i için açık API),
+/// (<see cref="BankPaymentDecisionService.ReevaluateUnmatchedAsync"/>; tetik taramanın 3. aşaması ve çift öğreten "Evet", S3b planı
+/// Karar 24),
 /// karar katmanı kilidi gevşemez. Revizyon artar, nedenler kuraldan yeniden, kanıt <c>;reeval</c>, olay <c>Reevaluated</c>
 /// (<c>Evaluated</c>'ın <c>DetailsJson</c> biçimiyle); yeniden değerlendirme otomatik onay üretmez (<c>WouldAutoApprove</c> yanlış,
 /// ödeme yok). "Hayır" denmiş ya da onayı geri alınmış satıra, açıklaması silinmiş, dışlanan, pencere dışı ve <c>enabled</c> olmayan
@@ -205,6 +207,62 @@ public sealed class UnmatchedReevaluationTests
             "tarama satırı ikinci kez seçmez");
     }
 
+    /// <summary>"Evet"in yeniden değerlendirme tetiği (S3b planı Karar 24; S3a Karar 15): "Evet" çift öğretince, commit'ten sonra aynı
+    /// özetin eşleşmeyen satırı (Karar 15'in seçimi) soruya döner: <c>Awaiting</c>, revizyon +1, öneri yeni bağdan, kanıt
+    /// <c>;reeval</c>, yüzey "Evet"inki, olay <c>Reevaluated</c>. "Hayır" denmiş satır, gölgedeki <c>None</c> satır (taramanın 2.
+    /// aşamasının işi) ve başka özetin satırı dokunulmadan kalır.</summary>
+    [Fact]
+    public async Task Evet_cift_ogretince_ayni_ozetin_Unmatched_satiri_soruya_doner_Hayir_denmis_donmez()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var kit = new Kit();
+        var customer = kit.AddCustomer("ornek_musteri34");
+        var hash = NewHash();
+        var confirmed = kit.AddTx("EFT GELEN", occurredAt: now.AddMinutes(-30), hash: hash);
+        var reasked = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-2), hash: hash);
+        var declined = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-3), hash: hash);
+        var shadow = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-4), hash: hash);
+        var otherHash = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-2.5), hash: NewHash());
+        foreach (var tx in new[] { confirmed, reasked, declined, otherHash }) kit.AddUnmatchedRow(tx, revision: 1);
+        kit.AddEvent(declined, BankDecisionActions.Declined);
+        kit.AddShadowRow(shadow);
+        var before = (await kit.RowsAsync()).ToDictionary(m => m.BankTransactionId);
+
+        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.Db.CustomerIbanMemories.AsNoTracking().Where(m => m.IbanHash == hash).Select(m => m.WpfCustomerId).ToListAsync())
+            .Should().Equal(new[] { customer }, "ön koşul: \"Evet\" çifti öğretti");
+        (await kit.RowAsync(reasked.Id)).Should().BeEquivalentTo(new
+        {
+            Decision = PaymentMatchDecision.Awaiting,
+            DecisionRevision = 2,
+            Status = PaymentMatchStatus.Proposed,
+            ProposedWpfCustomerId = (Guid?)customer,
+            Layer = PaymentMatchLayer.IbanMemory,
+            Evidence = "iban-memory" + PaymentMatcher.ReevaluationEvidenceSuffix,
+            DecidedVia = (BankDecisionSurface?)BankDecisionSurface.Panel,
+            DecidedAt = (DateTimeOffset?)null,
+            PaymentId = (Guid?)null,
+        }, "aynı özetin eşleşmeyen satırı soruya döner");
+        (await kit.EventsAsync()).Where(e => e.TxId == reasked.Id).Should().ContainSingle()
+            .Which.Should().BeEquivalentTo(new
+            {
+                Action = BankDecisionActions.Reevaluated,
+                ActorKind = BankDecisionActorKind.System,
+                Surface = BankDecisionSurface.Panel,
+                WouldAutoApprove = (bool?)false,
+                WpfCustomerId = (Guid?)customer,
+            });
+        foreach (var (tx, because) in new[]
+                 {
+                     (declined, "\"Hayır\" denmiş satır yeniden sorulmaz"), (shadow, "gölgedeki None satır tetiklenmez"),
+                     (otherHash, "başka özet"),
+                 })
+            (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(before[tx.Id], o => o.Excluding(m => m.BankTransaction), because);
+        (await kit.EventsAsync()).Where(e => e.TxId == declined.Id || e.TxId == shadow.Id || e.TxId == otherHash.Id)
+            .Select(e => e.Action).Should().Equal(new[] { BankDecisionActions.Declined }, "yalnız tohumlanan olay");
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Şimdi, <paramref name="at"/>'tan kesin sonraysa; değilse <paramref name="at"/>'tan bir tik sonra. Bağın satırlardan
@@ -285,6 +343,16 @@ public sealed class UnmatchedReevaluationTests
                 .ReevaluateUnmatchedAsync(transactionId, surface, CancellationToken.None);
         }
 
+        /// <summary>"Evet" (S3b) kendi bağlamında, üretimdeki grafikle: sahip, panel; istek seçimi boş, istek kimliği üretilir.</summary>
+        public async Task<BankDecisionReply> ConfirmAsync(Guid transactionId, Guid customer, int revision)
+        {
+            await using var db = NewDb();
+            return await BankServiceGraph.Build(db, Bank, Sales).Decisions.ConfirmAsync(LicenseId, transactionId,
+                new BankConfirmInput(customer, revision, Guid.NewGuid(), null, []),
+                new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
+                DataDestruction.AdminActor, CancellationToken.None);
+        }
+
         /// <summary>Telafi taraması kendi bağlamında.</summary>
         public async Task SweepAsync()
         {
@@ -355,6 +423,19 @@ public sealed class UnmatchedReevaluationTests
                 Id = Guid.NewGuid(), LicenseId = tx.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
                 Layer = PaymentMatchLayer.None, Evidence = evidence, MatcherVersion = PaymentMatcher.PersonLevelVersion,
                 Decision = PaymentMatchDecision.Unmatched, DecisionRevision = revision, DecidedVia = BankDecisionSurface.Panel,
+                CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+            });
+            Db.SaveChanges();
+        }
+
+        /// <summary>Gölgedeki (karar katmanına girmemiş, <c>None</c>) satır (kaydeder): öneri yok, kişi düzeyi sürüm, jeton çekim
+        /// anı.</summary>
+        public void AddShadowRow(BankTransaction tx)
+        {
+            Db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = tx.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+                Layer = PaymentMatchLayer.None, Evidence = "no-signal", MatcherVersion = PaymentMatcher.PersonLevelVersion,
                 CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
             });
             Db.SaveChanges();

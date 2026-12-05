@@ -1,27 +1,34 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Payments;
+using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+using OrderDeck.LicenseServer.Services.WhatsApp;
 
 namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 
 /// <summary>
 /// Havale değerlendirmesinin servis grafiği, testler için tek yerde (S3a planı Görev 10): eşleştirici, bağdaştırıcı, beklenti
-/// okuyucusu, izler, karar servisi ve tarama. <see cref="Build"/> grafiği verilen bağlamla doğrudan kurar (üretimdeki gibi hepsi
-/// aynı kapsamlı bağlamı paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka kayıtlarının değerlendirme için gereken
-/// kısmını DI'a ekler (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız burası değişir.
+/// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), karar servisi ve tarama. <see cref="Build"/> grafiği verilen
+/// bağlamla doğrudan kurar (üretimdeki gibi hepsi aynı kapsamlı bağlamı paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka
+/// kayıtlarının değerlendirme için gereken kısmını DI'a ekler (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız
+/// burası değişir.
 /// </summary>
 internal static class BankServiceGraph
 {
     /// <summary>Grafiği <paramref name="db"/> ile kurar. Ayarlar verilmezse varsayılanlar: anahtarsız banka ayarı (hiçbir lisans
-    /// <c>enabled</c> olmaz, gölge yol) ve alt sınırsız satış senkronu.</summary>
+    /// <c>enabled</c> olmaz, gölge yol) ve alt sınırsız satış senkronu; push verilmezse kaydedici (gönderilen bildirim yalnız
+    /// belleğe).</summary>
     public static (PaymentMatcher Matcher, PaymentMatchReconciler Reconciler, BankPaymentDecisionService Decisions,
-        BankMatchSweepJob Sweep) Build(LicenseDbContext db, BankOptions? bank = null, SalesSyncOptions? sales = null)
+        BankMatchSweepJob Sweep) Build(LicenseDbContext db, BankOptions? bank = null, SalesSyncOptions? sales = null,
+        INotificationSender? push = null)
     {
         var bankOptions = Options.Create(bank ?? new BankOptions());
         var matcher = new PaymentMatcher(db, bankOptions, NullLogger<PaymentMatcher>.Instance);
@@ -29,14 +36,17 @@ internal static class BankServiceGraph
         var ids = new CustomerIdResolver(db);
         var traces = new BankPaymentTraces(db);
         var expectations = new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bankOptions);
-        var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, bankOptions,
-            Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
+        var effects = new PaymentDecisionEffects(db, push ?? new RecordingNotificationSender(),
+            new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance), NullLogger<PaymentDecisionEffects>.Instance);
+        var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,
+            bankOptions, Options.Create(sales ?? new SalesSyncOptions()), NullLogger<BankPaymentDecisionService>.Instance);
         var sweep = new BankMatchSweepJob(db, reconciler, decisions, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
         return (matcher, reconciler, decisions, sweep);
     }
 
-    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı
-    /// dahil (S3b). Bağlam ve günlük çağıranındır.</summary>
+    /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı ve
+    /// ödeme kararı etkileri dahil (S3b). Bağlam ve günlük çağıranındır; etiket uygulayıcısı ve push çağıran kaydetmediyse eklenir
+    /// (push kaydedici).</summary>
     public static IServiceCollection AddTo(IServiceCollection services)
     {
         services.AddOptions<BankOptions>();
@@ -48,6 +58,9 @@ internal static class BankServiceGraph
         services.AddScoped<BankPaymentTraces>();
         services.AddScoped<PaymentExpectationReader>();
         services.AddScoped<PaymentAllocationWriter>();
+        services.TryAddScoped<LabelRuleApplier>();
+        services.TryAddSingleton<INotificationSender>(new RecordingNotificationSender());
+        services.AddScoped<PaymentDecisionEffects>();
         services.AddScoped<BankPaymentDecisionService>();
         services.AddScoped<BankMatchSweepJob>();
         return services;

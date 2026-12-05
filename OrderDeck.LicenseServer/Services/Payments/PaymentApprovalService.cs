@@ -3,7 +3,6 @@ using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank;
-using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 
 namespace OrderDeck.LicenseServer.Services.Payments;
@@ -29,29 +28,29 @@ public enum PaymentDecisionOutcome
 /// <list type="number">
 /// <item>Karar kaydı, <c>Payment.Status</c> eşzamanlılık jetonuyla: tek karar kazanır.</item>
 /// <item>Yalnız onayda: gecikmeli gölge bağdaştırma (<see cref="ScheduleShadowReconcile"/>).</item>
-/// <item>Müşterinin sohbetine otomatik etiket (<see cref="ApplyConversationLabelAsync"/>).</item>
-/// <item>Shopper'a bildirim (<see cref="NotifyShopperPaymentDecisionAsync"/>).</item>
+/// <item>Müşterinin sohbetine otomatik etiket (<see cref="PaymentDecisionEffects.LabelAsync"/>; dekont yedek müşteri
+/// vermez).</item>
+/// <item>Shopper'a bildirim (<see cref="PaymentDecisionEffects.NotifyShopperAsync"/>).</item>
 /// </list>
-/// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz.
+/// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz. Etiket ve bildirim ödeme kararının ortak etkileridir
+/// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") da onları kullanır; adımlar ve sıraları
+/// burada aynıdır.
 /// </summary>
 public sealed class PaymentApprovalService
 {
     private readonly LicenseDbContext _db;
-    private readonly INotificationSender _push;
-    private readonly LabelRuleApplier _labels;
+    private readonly PaymentDecisionEffects _effects;
     private readonly ILogger<PaymentApprovalService> _log;
     private readonly IBackgroundJobClient _jobs;
 
     public PaymentApprovalService(
         LicenseDbContext db,
-        INotificationSender push,
-        LabelRuleApplier labels,
+        PaymentDecisionEffects effects,
         ILogger<PaymentApprovalService> log,
         IBackgroundJobClient jobs)
     {
         _db = db;
-        _push = push;
-        _labels = labels;
+        _effects = effects;
         _log = log;
         _jobs = jobs;
     }
@@ -88,8 +87,8 @@ public sealed class PaymentApprovalService
 
         // Onay commit edildi. Ölçüm etiket ve bildirimden ÖNCE zamanlanır (bkz. ScheduleShadowReconcile).
         ScheduleShadowReconcile(payment.Id);
-        await ApplyConversationLabelAsync(payment, WaLabelEvent.PaymentApproved, ct);
-        await NotifyShopperPaymentDecisionAsync(payment, approved: true, ct);
+        await _effects.LabelAsync(payment, customerFallback: null, WaLabelEvent.PaymentApproved, ct);
+        await _effects.NotifyShopperAsync(payment, approved: true, ct);
         return PaymentDecisionOutcome.Decided;
     }
 
@@ -125,8 +124,8 @@ public sealed class PaymentApprovalService
             return PaymentDecisionOutcome.NotPending;
         }
 
-        await ApplyConversationLabelAsync(payment, WaLabelEvent.PaymentRejected, ct);
-        await NotifyShopperPaymentDecisionAsync(payment, approved: false, ct);
+        await _effects.LabelAsync(payment, customerFallback: null, WaLabelEvent.PaymentRejected, ct);
+        await _effects.NotifyShopperAsync(payment, approved: false, ct);
         return PaymentDecisionOutcome.Decided;
     }
 
@@ -152,77 +151,6 @@ public sealed class PaymentApprovalService
             // yazılmaz). Mesaj DEĞİL yalnız tür adı: kuyruk deposunun istisnası bağlantı ayrıntısı taşıyabilir.
             _log.LogWarning("Gölge eşleştirme işi zamanlanamadı (ödeme {PaymentId}): {ErrorType}",
                 paymentId, ex.GetType().Name);
-        }
-    }
-
-    /// <summary>
-    /// Karar sonrası müşterinin WhatsApp sohbetine otomatik etiket.
-    ///
-    /// <para>Ödeme SaveChanges'inden SONRA çağrılır: etiket yazılamasa bile
-    /// onay kaydı yerinde kalır. Telefon kaynağı <c>Shopper.Phone</c> —
-    /// ShopperId null ise (eski WhatsApp akışından gelen dekont) elimizde
-    /// telefon yoktur, sessizce atlanır.</para>
-    /// </summary>
-    private async Task ApplyConversationLabelAsync(
-        Payment payment, WaLabelEvent eventKey, CancellationToken ct)
-    {
-        if (payment.ShopperId is null) return;
-
-        var phone = await _db.Shoppers
-            .Where(s => s.Id == payment.ShopperId.Value)
-            .Select(s => s.Phone)
-            .FirstOrDefaultAsync(ct);
-
-        await _labels.TryApplyAndSaveAsync(payment.LicenseId, eventKey, phone, ct);
-    }
-
-    /// <summary>
-    /// Yayıncı dekontu onayladıktan / reddettikten sonra shopper'a push.
-    /// ShopperId NULL ise legacy WhatsApp akışından gelen dekont — kimseye
-    /// bildirim yok. NotificationsEnabledPayments kapalıysa skip. Best-effort:
-    /// fail throw etmez, çağıranın yanıtını engellemez.
-    /// Gövdede tutar ve ret gerekçesi yok (KVKK K-5): FCM üçüncü taraf, ayrıntı uygulamada.
-    /// </summary>
-    private async Task NotifyShopperPaymentDecisionAsync(
-        Payment payment, bool approved, CancellationToken ct)
-    {
-        if (payment.ShopperId is null) return;
-
-        try
-        {
-            var shopper = await _db.Shoppers
-                .Where(s => s.Id == payment.ShopperId.Value
-                    && s.DeletedAt == null
-                    && s.NotificationsEnabledPayments)
-                .Select(s => new { s.Id })
-                .FirstOrDefaultAsync(ct);
-            if (shopper is null) return;
-
-            var broadcasterName = await _db.Licenses
-                .Where(l => l.Id == payment.LicenseId)
-                .Select(l => l.Customer.Name)
-                .FirstOrDefaultAsync(ct) ?? "Yayıncı";
-
-            // KVKK K-5: tutar ve ret gerekçesi FCM'ye gitmez; yayıncı adı (başlık) ve olgu kalır.
-            var title = broadcasterName;
-            var body = approved ? PaymentPushTexts.PaymentApprovedPushBody : PaymentPushTexts.PaymentRejectedPushBody;
-
-            await _push.SendToShoppersAsync(
-                new[] { shopper.Id },
-                title: title,
-                body: body,
-                data: new Dictionary<string, string>
-                {
-                    ["type"] = approved ? "payment-approved" : "payment-rejected",
-                    ["paymentId"] = payment.Id.ToString(),
-                    ["licenseId"] = payment.LicenseId.ToString(),
-                },
-                ct: ct);
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex,
-                "Shopper payment decision push failed for payment={PaymentId}", payment.Id);
         }
     }
 }

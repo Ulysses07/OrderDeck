@@ -175,6 +175,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.ShopperPayments.ShopperPaymentSubmissionService>();
         // Dekont kararının (onay/ret) tek çekirdeği: karar kaydı ve yan etkileri.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Payments.PaymentApprovalService>();
+        // Ödeme kararının commit sonrası etkileri (etiket, shopper push'u): dekont kararı ve havale onayı ("Evet", S3b) aynı yerden.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Payments.PaymentDecisionEffects>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Shoppers.ShopperPurgeService>();
         builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Privacy.TcknProtector>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentityMerger>();
@@ -365,8 +367,9 @@ public class Program
         // kayıt jetonu artışı yalnız buradandır (finish ve kiranın süre dolumu jetonu kendi yazımlarında artırır); kaydetmez,
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Expectations.PaymentAllocationWriter>();
-        // Havalenin değerlendirmesi (spec 2026-10-10 §3 "İlk değerlendirme"; S3a): sink ve tarama çağırır; gölge yol ya da tek
-        // kayıtta karar. BankHasher İSTEMEZ.
+        // Havalenin değerlendirmesi (spec 2026-10-10 §3 "İlk değerlendirme"; S3a) ve insan kararları ("Evet" dahil, S3b): sink ve
+        // tarama çağırır; gölge yol ya da tek kayıtta karar. Tahsis yazıcısını ve ödeme kararı etkilerini (etiket) kullanır.
+        // BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentDecisionService>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
         // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
