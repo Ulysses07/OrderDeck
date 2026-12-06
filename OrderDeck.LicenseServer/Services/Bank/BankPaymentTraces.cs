@@ -44,7 +44,8 @@ public sealed record BankApprovedCandidate(Guid PaymentId, decimal Amount, DateT
 ///   <item>(b) Bağsız onaylı ödeme (<see cref="TransferTraces.UnlinkedApprovedPayment"/>): aynı tutar ve pencere, müşterisi
 ///   kişinin bir kaydı ya da bilinmeyen, hiçbir harekete bağlanmamış (<see cref="Payment.BankTransactionId"/> boş ve hiçbir
 ///   eşleşme satırı onu taşımıyor). Kanıtı düşen bağın ve silinen shopper'ın onaylı dekontu müşterisizdir (§2.3, §12);
-///   sayılmasaydı aynı havale ikinci kez otomatik onaylanabilirdi.</item>
+///   sayılmasaydı aynı havale ikinci kez otomatik onaylanabilirdi. Silinen müşterinin banka satırı da müşterisizdir (S3b planı
+///   Karar 22) ama hareketini taşır: iz değildir, hareketi silindikten sonra da (alan FK'sız kalır); süzgeç gerekmez.</item>
 ///   <item>(c) Tahsissiz onaylı ödeme (<see cref="UnallocatedApprovedAsync"/>): verilen başlangıçtan (kişinin açık
 ///   beklentilerinden birinin yayın başlangıcı; çağıran verir, §4.2) bu yana kişinin bir kaydına onaylanmış, hâlâ onaylı (geri
 ///   alma ödemeyi <c>Approved</c>'dan çıkarır, §11.2) ve geri alınmamış tahsisi olmayan ödeme. Müşterisi bilinmeyen sayılmaz:
@@ -71,8 +72,14 @@ public sealed record BankApprovedCandidate(Guid PaymentId, decimal Amount, DateT
 /// etmez: dekont bilinmeyen kalır, (a) ve (b)'de herkese izdir, bedeli fazladan sorudur
 /// (<c>PaymentSubmitConcurrencyTests.Gonderim_cozdukten_sonra_bag_baska_kayda_tasinirsa_dekont_musterisiz_kalir</c> sabitler).
 /// (i) Kanıtı düşen bağın dekontlarını boşaltan <c>CustomerIdentityMerger.UnbindPaymentsAsync</c>'in okuma→kayıt penceresi
-/// (o aralıkta commit olan gönderim asıl kayıtta kalır) S3b'ye kalır: S3b o yolu dekonta indirirken boşaltmayı kayıt anında
-/// küme tabanlı yapar. S3a otomatik onaylamaz; iz yalnız soruyu etkiler.</para>
+/// (o aralıkta commit olan gönderim kesilen bağın müşterisinde kalırdı) S3b'de kapandı (S3b planı Karar 22): izlenen boşaltma
+/// yalnız dekonta iner, kesmenin işleminde kayıttan sonra küme tabanlı UPDATE
+/// (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c>; koşul yalnız Payments'ta: lisans, shopper, bağlantının
+/// veritabanındaki müşterisi, Source = Receipt) okumadan sonra commit olan gönderimi yakalar; kesmeden sonra commit edeni
+/// gönderimin kendi denetimi (<see cref="ShopperCustomerResolver.ClearIfLinkChangedAsync"/>) temizler. Müşteri senkronu
+/// kesme olan partide işlem açar, birleştirme işi grubun işleminde koşar
+/// (<c>PaymentSubmitConcurrencyTests.Kesmenin_okumasindan_sonra_commit_olan_gonderim_musterisiz_kalir</c> iki sırayı
+/// sabitler).</para>
 /// </summary>
 public sealed class BankPaymentTraces(LicenseDbContext db)
 {

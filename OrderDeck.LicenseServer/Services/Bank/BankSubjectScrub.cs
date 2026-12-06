@@ -4,6 +4,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -133,13 +134,16 @@ public static class BankSubjectScrub
     /// doğan nedenler (<see cref="BankAskReason.IbanShared"/>, <see cref="BankAskReason.IbanOtherCustomer"/>) ve revizyon kalır.
     /// Karar kalır, olay yazılmaz; revizyon izlenen satırda yazılır, jeton kayıtta ilerler. Öbür kararlarda (eşleşmeyen, kapatılmış,
     /// dekontla kapanan) nedenler, revizyon ve gerekçe kalır.</para>
-    /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ satır düzeyinde
-    /// karşılaştırılır: kalan bağ kişinin başka satırındaysa öneri fazla boşalır (temkinli yön); dar tekil
-    /// <c>(LicenseId, IbanHash)</c> dururken kalan bağ olmaz. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol
-    /// yalnız karar anı boş satıra uygulanır. Yeniden uygulanabilir.
+    /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ kişi düzeyinde
+    /// karşılaştırılır (S3b planı Karar 22; dar tekil <c>(LicenseId, IbanHash)</c> S3b'nin göçüyle düştü, özetin silinmeden kalan
+    /// bağı olabilir): çağıran kalan bağların kişilerinin üye kümesini verir (<see cref="IbanDerivedProposalsAsync"/>), öneri o
+    /// kişilerden birinin kaydına (kişinin öbür satırı, olağan kopyadaki bağın asıl kaydı) gidiyorsa kalır: eşleştirici aynı bağla
+    /// aynı öneriyi yeniden üretirdi. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol yalnız karar anı boş satıra
+    /// uygulanır. Yeniden uygulanabilir.
     /// </summary>
     /// <param name="db">Satırı izleyen bağlam: kanıtın okunduğu hâli oradan.</param>
-    /// <param name="remainingBondCustomers">Satırın hareketinin özetinin silinmeden kalan bağlarının müşterileri.</param>
+    /// <param name="remainingBondCustomers">Satırın hareketinin özetinin silinmeden kalan bağlarının kişilerinin üyeleri; boş:
+    /// kalan bağ yok (IBAN talebi özetin bütün bağlarını siler).</param>
     /// <returns>Satıra yazdıysa imha kaydının hedefi: öneri boşaldıysa <see cref="LinkedMatchTarget"/>, yalnız kanıt boşaldıysa
     /// <see cref="MatchEvidenceTarget"/>; dokunmadıysa null.</returns>
     public static string? IbanDerivedProposal(LicenseDbContext db, PaymentMatch match,
@@ -186,8 +190,16 @@ public static class BankSubjectScrub
     /// silinmiş olabilir, yalnız lisansı, özeti ve kimliği okunur) özetlerinden gelen hareketlerin eşleşme satırlarına uygular.
     /// Satırlar izlenerek okunur; izlenen satır izleyicideki değeriyle döner (kimlik çözümlemesi), kural onu çağıranın öbür
     /// kurallarından SONRAki haliyle, kanıtını okunduğu hâliyle görür. Bekleyen yazısı olmayan izlenen satır da DB'den tazelenmez:
-    /// yeniden deneyen çağıran onu önce ayırır. Kalan bağlar izlenmeden okunur, silinenler kimlikle dışlanır. Kaydetmez. Yazılan
-    /// satırları ve imha kaydı hedeflerini döner. KVKK silmesi (ShopperPurgeService) kullanır.
+    /// yeniden deneyen çağıran onu önce ayırır. Kaydetmez. Yazılan satırları ve imha kaydı hedeflerini döner. KVKK silmesi
+    /// (ShopperPurgeService) kullanır.
+    /// <para><b>Kalan bağ kişi düzeyinde (S3b planı Karar 22).</b> Özetin silinmeden kalan bağları eşleştiricinin sayım kuralıyla
+    /// kişiye çözülür (<see cref="IbanBondPersons"/>: izlemez; silinmek üzere işaretli bağ sayılmaz, silinenler ayrıca kimlikle
+    /// dışlanır): zinciri geçici ya da silinmiş kopyadan geçen ya da silinmemiş asıl kayda varmayan bağ sayılmaz. Kurala kalan
+    /// kişilerin üye kümesi verilir: bağın vardığı asıl kayıt ve gruptaysa grubunun silinmemiş asıl kayıtları
+    /// (<see cref="PersonMembership"/>; kişi anahtarının sınıflaması). Satır düzeyinde kalan bağ kişinin öbür satırındayken ya da
+    /// olağan kopyadayken öneri fazla boşalırdı. Bilinen kalıntı (S4): bu silmede asıl kaydı silinen kişinin öbür kopyasındaki bağ
+    /// (silme onu bugün aramaz; S4 birleştirilmiş kopyalarla arayıp silecek) okumada henüz silinmemiş asıl kayda varır ve sayılır,
+    /// o kişinin öbür satırına giden öneri kalır.</para>
     /// </summary>
     public static async Task<List<(PaymentMatch Match, string Target)>> IbanDerivedProposalsAsync(LicenseDbContext db,
         IEnumerable<CustomerIbanMemory> deletedBonds, DateTimeOffset now, CancellationToken ct)
@@ -198,12 +210,9 @@ public static class BankSubjectScrub
             var licenseId = license.Key;
             var deletedIds = license.Select(b => b.Id).ToHashSet();
             var hashes = license.Select(b => b.IbanHash).Distinct(StringComparer.Ordinal).ToList();
-            var remaining = (await db.CustomerIbanMemories.AsNoTracking()
-                    .Where(b => b.LicenseId == licenseId && hashes.Contains(b.IbanHash))
-                    .Select(b => new { b.Id, b.IbanHash, b.WpfCustomerId })
-                    .ToListAsync(ct))
-                .Where(b => !deletedIds.Contains(b.Id))
-                .ToLookup(b => b.IbanHash, b => b.WpfCustomerId, StringComparer.Ordinal);
+            var remaining = new Dictionary<string, IReadOnlyCollection<Guid>>(StringComparer.Ordinal);
+            foreach (var hash in hashes)
+                remaining[hash] = await RemainingBondMembersAsync(db, licenseId, hash, deletedIds, ct);
             var rows = await (from m in db.PaymentMatches
                               join t in db.BankTransactions on m.BankTransactionId equals t.Id
                               where t.LicenseId == licenseId && t.CounterpartyIbanHash != null
@@ -211,10 +220,31 @@ public static class BankSubjectScrub
                               select new { Match = m, Hash = t.CounterpartyIbanHash })
                 .ToListAsync(ct);
             foreach (var row in rows)
-                if (IbanDerivedProposal(db, row.Match, remaining[row.Hash!].ToList(), now) is { } target)
+                if (IbanDerivedProposal(db, row.Match, remaining[row.Hash!], now) is { } target)
                     written.Add((row.Match, target));
         }
         return written;
+    }
+
+    /// <summary>Özetin silinmeden kalan bağlarının kişilerinin üyeleri (<see cref="IbanDerivedProposalsAsync"/>'in kuralı): sayılan
+    /// her bağın vardığı asıl kayıt ve asıl kaydın grubunun silinmemiş asıl kayıtları. İzlemez.</summary>
+    private static async Task<IReadOnlyCollection<Guid>> RemainingBondMembersAsync(LicenseDbContext db, Guid licenseId,
+        string hash, IReadOnlySet<Guid> deletedIds, CancellationToken ct)
+    {
+        var canonicals = (await IbanBondPersons.ReadAsync(db, licenseId, hash, ct))
+            .Where(b => !deletedIds.Contains(b.MemoryId))
+            .Select(b => b.Canonical)
+            .ToHashSet();
+        if (canonicals.Count == 0) return canonicals;
+        var ids = canonicals.ToList();
+        var groups = await db.WpfCustomerProjections.AsNoTracking()
+            .Where(c => c.LicenseId == licenseId && ids.Contains(c.Id))
+            .Select(c => c.GroupId)
+            .ToListAsync(ct);
+        foreach (var group in groups.Where(PersonMembership.IsGrouped).Distinct(StringComparer.Ordinal))
+            foreach (var member in await PersonMembership.GroupMembersAsync(db, licenseId, group!, ct))
+                if (!member.Purged) canonicals.Add(member.Id);
+        return canonicals;
     }
 
     /// <summary>Elle eşleme denetim satırının ayrıntısının imha kaydı hedefi. bank-data-cleanup'ın eski satır çevirmesi de bunu

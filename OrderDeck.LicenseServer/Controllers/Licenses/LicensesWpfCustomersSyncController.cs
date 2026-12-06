@@ -149,8 +149,12 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// <param name="TakenOver">Yayıncının satırına devredilen geçici kayıt sayısı.</param>
     /// <param name="UntrustedAliasPushes">Asıl kayda hiçbir şey yazılmayan
     /// geçici kökenli kopya gönderimi sayısı.</param>
+    /// <param name="UnboundLinks">Kesilen bağların küme boşaltma anahtarları
+    /// (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>); boşsa
+    /// partide kanıt kaybı yok ve kayıt bugünkü gibi işlemsiz.</param>
     private sealed record BatchOutcome(
-        int Synced, List<SyncRedirect> Redirects, int LinksUnbound, int TakenOver, int UntrustedAliasPushes);
+        int Synced, List<SyncRedirect> Redirects, int LinksUnbound, int TakenOver, int UntrustedAliasPushes,
+        IReadOnlyList<UnboundLink> UnboundLinks);
 
     [HttpPost("sync")]
     public async Task<IActionResult> Sync(Guid licenseId, [FromBody] SyncRequest req, CancellationToken ct)
@@ -264,13 +268,39 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // savunmadır. Yakalanmasa 500 olurdu, istemci aynı partiyi sonsuza dek
         // yeniden gönderirdi. Günlüğe yalnız sayı ve lisans Id'si — iletide
         // IBAN özeti ve müşteri Id'si var.
+        //
+        // Kanıt kaybı olan parti (banka havalesi S3b planı Karar 22) kendi
+        // işleminde kaydeder: kayıt, kayıttan sonraki küme UPDATE'i
+        // (CustomerIdentityMerger.ClearUnboundPaymentsAsync: okumadan sonra
+        // commit olan dekontu yakalar) ve commit birlikte. İşlem deneme
+        // başınadır ve await using ile kapanır: düşen deneme bütünüyle geri
+        // alınır, izleyici temizlenir, yeniden deneme yeni işlem açar ve UPDATE'i
+        // yalnız kendi kesmeleriyle koşar. Kesme olmayan parti bugünkü gibidir:
+        // işlem yok, UPDATE yok, ek sorgu yok.
+        //
+        // Kilitlenme kurbanı (1205) yalnız kesme olan partide yeniden denenir:
+        // işlem bağlantının X kilidini tutarken dekontlarda U kilidi ister,
+        // gönderimin denetimi ters sırayla kilitleyebilir (ClearUnboundPaymentsAsync
+        // özeti). Varsayılan yürütme stratejisi 1205'i InvalidOperationException'a
+        // sarar (PersonBalance.IsDeadlock iki biçimi de tanır). Taze okumayla bir
+        // kez daha, ikincide 409. Kesme olmayan partinin bu yolla doğan bir
+        // kilitlenmesi yok; orada hata bugünkü gibi yukarı çıkar.
         BatchOutcome outcome;
         for (var attempt = 1; ; attempt++)
         {
+            var cutting = false;
             try
             {
                 outcome = await ApplyBatchAsync(licenseId, items, ids, ct);
-                await _db.SaveChangesAsync(ct);
+                if (outcome.UnboundLinks.Count == 0)
+                {
+                    await _db.SaveChangesAsync(ct);
+                }
+                else
+                {
+                    cutting = true;
+                    await SaveWithUnboundPaymentsAsync(outcome.UnboundLinks, ct);
+                }
                 break;
             }
             catch (DbUpdateConcurrencyException ex) when (attempt < MaxAttempts)
@@ -321,6 +351,22 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 _db.ChangeTracker.Clear();
                 _logger.LogWarning(
                     "Müşteri senkronu yeniden denemede de eşzamanlı öğretilen bir IBAN bağına çarptı (lisans {LicenseId}, {Count} öğe); 409 dönülüyor",
+                    licenseId, items.Count);
+                return SyncConflict();
+            }
+            catch (Exception ex) when (cutting && attempt < MaxAttempts && PersonBalance.IsDeadlock(ex))
+            {
+                _logger.LogInformation(
+                    "Müşteri senkronu kanıt kaybı olan partide kilitlenme kurbanı oldu (lisans {LicenseId}, {Count} öğe); parti taze okumayla bir kez yeniden uygulanıyor",
+                    licenseId, items.Count);
+                _db.ChangeTracker.Clear();
+            }
+            catch (Exception ex) when (cutting && PersonBalance.IsDeadlock(ex))
+            {
+                // İşlem geri alındı; izleyici boş bırakılır (yukarıdaki gerekçe).
+                _db.ChangeTracker.Clear();
+                _logger.LogWarning(
+                    "Müşteri senkronu kanıt kaybı olan partide yeniden denemede de kilitlenme kurbanı oldu (lisans {LicenseId}, {Count} öğe); 409 dönülüyor",
                     licenseId, items.Count);
                 return SyncConflict();
             }
@@ -691,10 +737,25 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         foreach (var (from, to) in newAliases.Concat(takenOver))
             await _merger.RepointReferencesAsync(licenseId, from, to, ct);
 
+        var unboundLinks = new List<UnboundLink>();
         var linksUnbound = await ReproveLinksAsync(
-            licenseId, reprove.Values, takenOver.Select(t => t.From).ToList(), ct);
+            licenseId, reprove.Values, takenOver.Select(t => t.From).ToList(), unboundLinks, ct);
 
-        return new BatchOutcome(synced, redirects, linksUnbound, takenOver.Count, untrustedAliasPushes);
+        return new BatchOutcome(synced, redirects, linksUnbound, takenOver.Count, untrustedAliasPushes, unboundLinks);
+    }
+
+    /// <summary>
+    /// Kanıt kaybı olan partinin kaydı (banka havalesi S3b planı Karar 22): bir işlemde SaveChanges, ardından kesilen bağların
+    /// küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>), sonra commit. İşlem await using ile
+    /// kapanır: herhangi bir adım düşerse bütünü geri alınır, hata çağırana (Sync'in yeniden deneme kollarına) çıkar. InMemory'de
+    /// işlem yok, küme UPDATE'i de iş yapmaz.
+    /// </summary>
+    private async Task SaveWithUnboundPaymentsAsync(IReadOnlyCollection<UnboundLink> unboundLinks, CancellationToken ct)
+    {
+        await using var transaction = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        await _db.SaveChangesAsync(ct);
+        await _merger.ClearUnboundPaymentsAsync(unboundLinks, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
     }
 
     /// <summary>Kimlik: (küçük harf platform, kimlik anahtarı). Öğe
@@ -745,8 +806,11 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// (<see cref="WpfCustomerLinkMatcher.PhoneProves"/>); veremeyen beklemeye
     /// düşer (WpfCustomerId = null). Normal akışlar — geriye dönük eşleştirme,
     /// telefon doğrulaması — yayıncının telefonu eşleşince yeniden bağlar.
-    /// Müşterisini düşen bağlantıdan almış dekont da müşterisiz kalır
-    /// (<see cref="CustomerIdentityMerger.UnbindPaymentsAsync"/>).
+    /// Müşterisini düşen bağlantıdan almış dekont da müşterisiz kalır, banka
+    /// satırı kalır (<see cref="CustomerIdentityMerger.UnbindPaymentsAsync"/>,
+    /// S3b planı Karar 22); kesilen bağın küme boşaltma anahtarı
+    /// <paramref name="unboundLinks"/>'e eklenir (kayıttan sonra, aynı işlemde:
+    /// <see cref="SaveWithUnboundPaymentsAsync"/>).
     /// SaveChanges ÇAĞIRMAZ: değişiklikler partiyle aynı kayıtta; yeniden
     /// deneme bunu da taze okumayla baştan yapar.
     ///
@@ -766,7 +830,7 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// (yeni asıl kayıt) göre verilir.</param>
     private async Task<int> ReproveLinksAsync(
         Guid licenseId, IReadOnlyCollection<WpfCustomerProjection> rows,
-        IReadOnlyCollection<Guid> movedFrom, CancellationToken ct)
+        IReadOnlyCollection<Guid> movedFrom, List<UnboundLink> unboundLinks, CancellationToken ct)
     {
         if (rows.Count == 0) return 0;
         var byId = rows.ToDictionary(r => r.Id);
@@ -783,7 +847,7 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             if (row.Link.WpfCustomerId is not { } id || !byId.TryGetValue(id, out var projection)) continue;
             if (WpfCustomerLinkMatcher.PhoneProves(projection.Phone, row.Phone, row.PhoneVerifiedAt)) continue;
             row.Link.WpfCustomerId = null;
-            await _merger.UnbindPaymentsAsync(row.Link, id, ct);
+            if (await _merger.UnbindPaymentsAsync(row.Link, id, ct) is { } unboundLink) unboundLinks.Add(unboundLink);
             unbound++;
         }
         return unbound;

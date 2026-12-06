@@ -6,6 +6,13 @@ using OrderDeck.LicenseServer.Domain.Bank;
 namespace OrderDeck.LicenseServer.Services.CustomerSync;
 
 /// <summary>
+/// Kanıtı düşen bağlantının küme boşaltma anahtarı (<see cref="CustomerIdentityMerger.UnbindPaymentsAsync"/> döner,
+/// <see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/> kullanır): lisans, shopper ve bağlantının veritabanındaki
+/// (kesmeden önceki) müşterisi.
+/// </summary>
+public sealed record UnboundLink(Guid LicenseId, Guid ShopperId, Guid BoundTo);
+
+/// <summary>
 /// Bir müşteri kopyasına (fromId) bağlı her şeyi asıl kayda (toId) taşır.
 /// Değişiklikleri yalnız izlemeye ekler; SaveChanges çağırmaz — çağıran kendi
 /// işlem sınırında kaydeder (sync ucu aynı istekte, birleştirme işi grup
@@ -24,8 +31,9 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// Gerekçe RepointReferencesAsync'in bakiye bloğunda.
 ///
 /// IBAN bağı (banka havalesi onayı, spec 2026-10-10 §9): asıl kayıtta aynı özetli bağ varsa ikisi tek satıra iner; ikisi
-/// de asıl kayda geçseydi geniş tekil (LicenseId, IbanHash, WpfCustomerId) kaydı 2601'le düşürürdü. Çift ancak dar tekil
-/// (LicenseId, IbanHash) düşünce (S3b) doğar. Kural tek kayıttakinin eşidir: orada ikinci öğrenme yeni satır açmaz, ilk
+/// de asıl kayda geçseydi geniş tekil (LicenseId, IbanHash, WpfCustomerId) kaydı 2601'le düşürürdü. Dar tekil
+/// (LicenseId, IbanHash) S3b'nin göçüyle (BankSharedIbanS3b) düştü: aynı özet kopyada ve asıl kayıtta birer bağ taşıyabilir,
+/// çift doğar ve kural canlıdır. Kural tek kayıttakinin eşidir: orada ikinci öğrenme yeni satır açmaz, ilk
 /// öğrenilen satırı tazeler. Kalan satırı <see cref="PreferBond"/> seçer (eski olan); Id'si, CreatedAt'i, öğreten havalesi
 /// (SourceBankTransactionId) ve maskesi değişmez. İkisinden biri BankConfirm ise kaynağı BankConfirm olur (tasarım §2.5'in
 /// "Evet" upsert'i). Son doğrulaması LearnIbanAsync'teki gibi yalnız ileri gider: düşeninki kalanın başlangıcından
@@ -41,7 +49,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 ///
 /// Dekontun müşterisi (Payment.WpfCustomerId) çevrilir, başka alanı yazılmaz. Payment.Status eşzamanlılık jetonudur: okuma
 /// ile kayıt arasında karara bağlanan dekont DbUpdateConcurrencyException üretir. Onu çağıran ele alır: müşteri senkronu
-/// partiyi taze okumayla bir kez yeniden uygular (ikincide 409), birleştirme işi grubu geri alır ve sayar.
+/// partiyi taze okumayla bir kez yeniden uygular (ikincide 409), birleştirme işi grubu geri alır ve sayar. Banka satırı
+/// (Source = Bank) da çevrilir: müşterisi insan kararının asıl kaydıdır, kopyada kalmamalı.
 /// </summary>
 public sealed class CustomerIdentityMerger
 {
@@ -204,28 +213,65 @@ public sealed class CustomerIdentityMerger
     }
 
     /// <summary>
-    /// Kanıtı düşen Shopper bağlantısının eşi (spec 2026-10-10 §2.3, §12): müşterisini o bağlantıdan almış dekontlarda
-    /// Payment.WpfCustomerId boşalır. Onlar shopper'ın, bağlantının veritabanındaki (bu kayıttan önceki) müşterisine bağlı
-    /// dekontlarıdır: birleştirici bağlantıyla birlikte onları da <paramref name="customerId"/>'ye çevirdi (yerinde kanıt
-    /// isteyen bağlantıda ikisi aynı kayıt). Kalsaydı kanıtsız kişinin dekontu birleştirmeyle gerçek müşteriye geçerdi.
-    /// Shopper'ın o kayda zaten bağlı dekontu kalır: müşterisi başka bir bağlantısından geldi, o bağa bu işlem dokunmadı
-    /// (türetme kuralı, ResolveWpfCustomerAsync: en yeni müşterili bağ). Süzgeç veritabanındaki değere bakar (taşınan
-    /// bağlantı da dekont da orada hâlâ eski kimliktedir), karar izlenen değere. SaveChanges çağırmaz; UpdatedAt ilerlemez
-    /// (payments/since imleci), Status jetonuna dokunulmaz.
+    /// Kanıtı düşen Shopper bağlantısının eşi (spec 2026-10-10 §2.3, §12; banka havalesi S3b planı Karar 22): müşterisini o
+    /// bağlantıdan almış dekontlarda Payment.WpfCustomerId boşalır. Onlar shopper'ın, bağlantının veritabanındaki (bu kayıttan
+    /// önceki) müşterisine bağlı dekontlarıdır: birleştirici bağlantıyla birlikte onları da <paramref name="customerId"/>'ye
+    /// çevirdi (yerinde kanıt isteyen bağlantıda ikisi aynı kayıt). Kalsaydı kanıtsız kişinin dekontu birleştirmeyle gerçek
+    /// müşteriye geçerdi. Yalnız dekont (Source = Receipt): banka satırının müşterisi bağdan türemez, insanın "Evet"inin
+    /// seçtiği kayıttır; kanıt kaybı onu düşürmez (birleştirici onu da asıl kayda çevirir). Shopper'ın o kayda zaten bağlı
+    /// dekontu kalır: müşterisi başka bir bağlantısından geldi, o bağa bu işlem dokunmadı (türetme kuralı,
+    /// ResolveWpfCustomerAsync: en yeni müşterili bağ). Süzgeç veritabanındaki değere bakar (taşınan bağlantı da
+    /// dekont da orada hâlâ eski kimliktedir), karar izlenen değere. SaveChanges çağırmaz; UpdatedAt ilerlemez (payments/since
+    /// imleci), Status jetonuna dokunulmaz.
+    /// <para>İzlenen boşaltma yalnız okumanın gördüğü dekontlara uygulanır. Okumadan sonra, kesmenin kaydından önce commit olan
+    /// gönderim (müşterisini kesilen bağdan almış dekont) izleyicide yoktur: dönen anahtarla <see cref="ClearUnboundPaymentsAsync"/>
+    /// onu kayıttan sonra, kesmenin işleminde yakalar (S3a planı Karar 13-i'nin penceresi).</para>
     /// </summary>
     /// <param name="link">Kanıtı düşen bağlantı; WpfCustomerId'si boşaltılmış olabilir, veritabanındaki değeri okunur.</param>
     /// <param name="customerId">Bağlantının boşaltılmadan önceki (izlenen) müşterisi.</param>
-    public async Task UnbindPaymentsAsync(ShopperBroadcasterLink link, Guid customerId, CancellationToken ct)
+    /// <returns>Küme boşaltmanın anahtarı (bağlantının veritabanındaki müşterisiyle); bağlantı veritabanında zaten müşterisizse
+    /// null: ondan müşteri türeyen dekont yoktur.</returns>
+    public async Task<UnboundLink?> UnbindPaymentsAsync(ShopperBroadcasterLink link, Guid customerId, CancellationToken ct)
     {
         // Skaler okuma kimlik çözümüne girmez: izlenen örneğin değerini değil, veritabanındakini verir.
         var boundTo = await _db.ShopperBroadcasterLinks
             .Where(l => l.Id == link.Id).Select(l => l.WpfCustomerId).SingleOrDefaultAsync(ct);
-        if (boundTo is null) return;
+        if (boundTo is not { } bound) return null;
         var payments = await _db.Payments
-            .Where(p => p.LicenseId == link.LicenseId && p.ShopperId == link.ShopperId && p.WpfCustomerId == boundTo)
+            .Where(p => p.LicenseId == link.LicenseId && p.ShopperId == link.ShopperId && p.WpfCustomerId == bound
+                        && p.Source == PaymentSource.Receipt)
             .ToListAsync(ct);
         foreach (var p in payments.Where(p => p.WpfCustomerId == customerId))
             p.WpfCustomerId = null;
+        return new UnboundLink(link.LicenseId, link.ShopperId, bound);
+    }
+
+    /// <summary>
+    /// Kanıt kaybının okuma→kayıt penceresini kapatır (S3a planı Karar 13-i; banka havalesi S3b planı Karar 22): kesmenin
+    /// kaydından SONRA, aynı işlemde, her anahtar için
+    /// <c>UPDATE Payments SET WpfCustomerId = NULL WHERE LicenseId = @l AND ShopperId = @s AND WpfCustomerId = @b AND
+    /// Source = N'Receipt'</c>. <see cref="UnbindPaymentsAsync"/>'in okumasından sonra commit olan gönderim izleyicide yoktur;
+    /// müşterisini veritabanındaki bağdan (@b) almıştır, bu UPDATE onu yakalar. Kesmeden SONRA commit eden gönderimi gönderimin
+    /// kendi denetimi temizler (ShopperCustomerResolver.ClearIfLinkChangedAsync, bağlantıyı kilitli okur). Koşul yalnız
+    /// Payments'tadır, bağlantı tablosuna birleşim yok; izlenen boşaltmanın yazdığı tek sütunu yazar: UpdatedAt (payments/since
+    /// imleci) ilerlemez, Status jetonuna dokunulmaz, damga yok. ExecuteUpdate: Source'un metin dönüşümünü EF yapar.
+    /// <para>Çağıran kesmenin işleminde, kayıttan sonra ve commit'ten önce çağırır: müşteri senkronu kesme olan partide işlem
+    /// açar, birleştirme işi grubun işleminde. İşlem düşerse UPDATE de geri alınır.</para>
+    /// <para><b>Kilit sırası.</b> UPDATE bağlantının X kilidi tutulurken shopper'ın dekontlarında U kilidi ister (RCSI'da da:
+    /// güncellemenin satır seçimi kilitli tarar). Gönderimin denetimi önce dekontu U kilidiyle okuyup bağlantıyı sonra kilitli
+    /// okursa (plan) iki işlem birbirini bekler, SQL Server birini kilitlenme kurbanı seçer (1205). Kurban çoğunlukla günlüğe hiç
+    /// yazmamış denetimdir (gönderimin 12b adımı yakalar); dekont bu UPDATE'le boşalır. Kesme kurban olursa müşteri senkronu
+    /// partiyi bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar.</para>
+    /// InMemory'de iş yok: ExecuteUpdate yok, eşzamanlı yazım da yok.
+    /// </summary>
+    public async Task ClearUnboundPaymentsAsync(IReadOnlyCollection<UnboundLink> links, CancellationToken ct)
+    {
+        if (!_db.Database.IsRelational()) return;
+        foreach (var link in links.Distinct())
+            await _db.Payments
+                .Where(p => p.LicenseId == link.LicenseId && p.ShopperId == link.ShopperId && p.WpfCustomerId == link.BoundTo
+                            && p.Source == PaymentSource.Receipt)
+                .ExecuteUpdateAsync(u => u.SetProperty(p => p.WpfCustomerId, (Guid?)null), ct);
     }
 
     /// <summary>
@@ -235,8 +281,8 @@ public sealed class CustomerIdentityMerger
     /// satırın kaynağını BankConfirm'e yükseltip süresini tazeler; öğreten havale (SourceBankTransactionId) ve CreatedAt
     /// değişmez. Yükseltmeyi çağıran yapar. "BankConfirm önce" seçimi kopyanın daha yeni onayını tutardı: kalan satırın öğreten
     /// havalesi ve CreatedAt'i, eşleme kaldırmanın ve yeni onayın sonucu tek kayıttakinden ayrışırdı (S2a incelemesinin
-    /// SharedConfirm ölçümü). Eşlik iki satırın bugünkü hâline göredir (sınırları sınıf özetinde). Çift ancak dar tekil düşünce
-    /// (S3b) doğar, kural orada canlanır.
+    /// SharedConfirm ölçümü). Eşlik iki satırın bugünkü hâline göredir (sınırları sınıf özetinde). Dar tekil düştüğü için (S3b)
+    /// çift doğabilir: kural canlıdır.
     /// </summary>
     private static (CustomerIbanMemory Keep, CustomerIbanMemory Drop) PreferBond(CustomerIbanMemory a, CustomerIbanMemory b)
     {

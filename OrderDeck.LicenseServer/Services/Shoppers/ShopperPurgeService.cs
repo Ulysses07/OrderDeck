@@ -201,7 +201,11 @@ public sealed class ShopperPurgeService
         //    silmede ödemeler Payment.ShopperId bağıyla yeniden bulunur, kişisel
         //    alanı zaten boş olan sayılmaz. Sayım boşaltmadan ÖNCE.
         //    Dekontun müşterisi (WpfCustomerId) de boşalır: bağ S2a geri doldurmasıyla geldi (banka havalesi onayı, spec
-        //    2026-10-10 §12) ve projeksiyon kullanıcı adını koruduğu için kişiye çözülürdü. Banka satırını bulma S4'te.
+        //    2026-10-10 §12) ve projeksiyon kullanıcı adını koruduğu için kişiye çözülürdü. Banka satırında da (Source = Bank,
+        //    "Evet"in yazdığı ödeme) aynı kural, Source süzülmez (S3b planı Karar 22): silinen müşterinin ödemesi müşteri kaydına
+        //    bağlı kalmaz, ShopperId kalır; satır Onaylananlar'da müşterisiz görünür ve geri alınabilir. Bayraktan önce prod'da
+        //    banka satırı yok; sahip S4'ten önce bu kuralı değiştirebilir. ShopperId'si boş banka satırını WpfCustomerId ile
+        //    bulmak S4'te (§12).
         //    Okunan değer boş olsa da yazılır (IsModified): EF değişmeyen boş değeri UPDATE'e koymaz, oysa bu okumadan sonra
         //    commit olan bir yeniden yazım (geriye dönük eşleştirme, telefon doğrulaması:
         //    ShopperCustomerResolver.RederivePaymentsAsync) müşteriyi dekonta geri yazmış olabilir; zorunlu yazım onu da
@@ -323,7 +327,9 @@ public sealed class ShopperPurgeService
         //       kişinin öbür satırına (aynı GroupId) ve kopyadaki bağı asıl kayda sayar: bağ TT satırında, kullanıcı adı IG
         //       satırındaysa öneri IG'yi "IBAN destekli" gösterir. Satır silinen kimliklere ve kullanıcı adı anahtarına bakmadığı
         //       için yukarıdaki kurallara takılmaz; hareketin metni silindiğinden tarama da onu yeniden hesaplamaz, öneri kalırdı.
-        //       Kural kimlik kuralından SONRA, özetin kalan bağının müşterisine giden öneriye dokunmadan: kararsız satırda öneri,
+        //       Kural kimlik kuralından SONRA, özetin kalan bağının kişisine giden öneriye dokunmadan (kişi düzeyi, S3b planı
+        //       Karar 22: kalan bağ kişinin öbür satırında ya da olağan kopyasında olabilir; BankSubjectScrub.IbanDerivedProposalsAsync,
+        //       IbanBondPersons'ın sayım kuralıyla): kararsız satırda öneri,
         //       kararlı satırda (kişinin dekontu havaleyi TT'ye ya da IG'ye bağlamış; başka bir kişiye karar da) yalnız öneri
         //       alanları boşalır, karar ve ölçüm kalır. Açıklama silindiği için yeniden hesap yok. Karar katmanındaki satırda da
         //       (madde 11, S3a): soru kalır, önerisiz sorulur; kural soruya yazınca nedenler önerisiz alt kümeye iner, revizyon

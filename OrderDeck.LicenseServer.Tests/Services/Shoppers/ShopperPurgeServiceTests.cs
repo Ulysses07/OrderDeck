@@ -1362,6 +1362,40 @@ public sealed class ShopperPurgeServiceTests
         PaymentRecords().Should().HaveCount(2, "tekrarlanan silmede boşaltılacak alan kalmadı");
     }
 
+    [Fact]
+    public async Task Silme_banka_satirinin_musterisini_bosaltir_ShopperId_kalir()
+    {
+        // (koruma) Banka havalesi onayı S3b planı Karar 22: silmenin 2. adımı banka satırında da (Source = Bank; havaleye verilen
+        // "Evet"in yazdığı ödeme, Karar 7) müşteriyi boşaltır, dekontla aynı kural: silinen müşterinin ödemesi müşteri kaydına bağlı
+        // kalmaz. ShopperId kalır (mali kayıt kişiye bağlı kalır; sınıf özeti), onay, tutar ve hareket bağı da. Kod değişmedi: adım 2
+        // Source süzmez. Banka satırını WpfCustomerId ile bulmak (ShopperId'si boş banka satırı) S4'te.
+        using var db = NewDb();
+        var (shopper, license, purgedId) = SeedLinkedShopper(db);
+        var approvedAt = DateTimeOffset.UtcNow.AddDays(-1);
+        var bank = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, ShopperId = shopper.Id, WpfCustomerId = purgedId, Amount = 250m,
+            PaidAt = approvedAt.AddHours(-1), ReferansNo = $"bank:{Guid.NewGuid():N}:1", Status = PaymentStatus.Approved,
+            ApprovedAt = approvedAt, Source = PaymentSource.Bank, ApprovalSource = PaymentApprovalSource.BankHuman,
+            BankTransactionId = Guid.NewGuid(), CreatedAt = approvedAt, UpdatedAt = approvedAt,
+        };
+        var receipt = SeedPayment(db, shopper, license, $"payments/{Guid.NewGuid():N}.pdf");
+        receipt.WpfCustomerId = purgedId;
+        db.Payments.Add(bank);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(shopper.Id, default);
+
+        var rows = await db.Payments.AsNoTracking().Where(p => p.ShopperId == shopper.Id).ToDictionaryAsync(p => p.Id);
+        rows.Should().HaveCount(2, "ShopperId bağı kalır: ödemeler shopper'la bulunur");
+        rows[bank.Id].WpfCustomerId.Should().BeNull("silinen müşterinin banka ödemesi de müşteri kaydına bağlı kalmaz");
+        (rows[bank.Id].Status, rows[bank.Id].Source, rows[bank.Id].ApprovalSource, rows[bank.Id].BankTransactionId,
+                rows[bank.Id].Amount)
+            .Should().Be((PaymentStatus.Approved, PaymentSource.Bank, (PaymentApprovalSource?)PaymentApprovalSource.BankHuman,
+                bank.BankTransactionId, 250m), "onay, tutar ve hareket bağı mali kayıt olarak kalır");
+        rows[receipt.Id].WpfCustomerId.Should().BeNull("dekontla aynı kural");
+    }
+
     /// <summary>Görev 16'dan sonraki elle eşleme denetim satırı; ayrıntı sayfanın AuditService'le yazdığı metin
     /// (<c>AdminBankaEslestirmePageTests</c> aynı metni sabitler).</summary>
     private static AuditLogEntry ManualMatchAudit(Guid txId, Guid wpfCustomerId) => new()
@@ -1802,7 +1836,7 @@ public sealed class ShopperPurgeServiceTests
     public async Task Yalniz_adayli_soruda_kanit_bosalir_revizyon_artar()
     {
         // Ortak IBAN'da eşleştirici öneri yerine aday üretir (kanıt "iban-memory-shared:{n}", kişi sayısı); öneri yokken neden
-        // kanıttan doğar (IbanShared). Dar tekil (LicenseId, IbanHash) S3b'de düşer; InMemory onu uygulamaz, öbür kişinin bağı aynı
+        // kanıttan doğar (IbanShared). Dar tekil (LicenseId, IbanHash) S3b'nin göçüyle düştü; öbür kişinin bağı aynı
         // özete tohumlanır. Silinen bağın izi yalnız kanıttadır: kanıt gider (satır yalnız kanıt kaydında), soru kalır, kanıttan
         // doğan neden kanıtla gider, revizyon bir artar. Öbür kişinin bağı kalır.
         using var db = NewDb();
@@ -1906,8 +1940,8 @@ public sealed class ShopperPurgeServiceTests
     [Fact]
     public async Task Kural_ikinci_kez_uygulaninca_revizyon_bir_kez_artar()
     {
-        // Revizyon yalnız kural yazınca artar. Özeti iki kişi paylaşıyor (dar tekil S3b'de düşer; InMemory onu uygulamaz, çift bağ
-        // tohumlanır): A'nın silmesi soruyu önerisiz bırakır (öneri A'nın IG'sine, kalan bağ B'nin), revizyon bir artar. B'nin silmesi
+        // Revizyon yalnız kural yazınca artar. Özeti iki kişi paylaşıyor (dar tekil S3b'nin göçüyle düştü; çift bağ tohumlanır):
+        // A'nın silmesi soruyu önerisiz bırakır (öneri A'nın IG'sine, kalan bağ başka kişinin, B'nin), revizyon bir artar. B'nin silmesi
         // aynı özetin satırına kuralı ikinci kez uygular: ilk uygulama IBAN izini de götürdü (katman yok, IBAN desteği yok, kanıt
         // boş), kural satıra girmez; revizyon yeniden artmaz, jeton ilerlemez, satır olduğu gibi kalır. İzi okunup hedefi kalmayan
         // soru (kanıtını kimlik kuralı önce boşaltmış) BankSubjectRequestServiceTests'te:
@@ -1992,9 +2026,11 @@ public sealed class ShopperPurgeServiceTests
     [Fact]
     public async Task Ozetin_kalan_baginin_musterisine_giden_IBAN_onerisi_kalir()
     {
-        // (koruma) Özetin silinmeyen bağı varsa (dar tekil (LicenseId, IbanHash) S3b'de düşer; InMemory onu uygulamaz, çift bağ
-        // tohumlanır) o bağın müşterisine giden öneri bağdan türemiş olsa da kalır: bağ yerinde. Karşılaştırma satır düzeyidir.
-        // Kararsız satırda da, o müşteriye verilmiş kararda da.
+        // (koruma) Özetin silinmeyen bağı varsa (dar tekil (LicenseId, IbanHash) S3b'nin göçüyle düştü; çift bağ tohumlanır) o
+        // bağın müşterisine giden öneri bağdan türemiş olsa da kalır: bağ yerinde. Karşılaştırma kişi düzeyindedir (S3b planı
+        // Karar 22): bağın kendi satırı kişinin üyesidir; kişinin öbür satırı ve kopyaları
+        // Kalan_bag_kisinin_obur_satirindaysa_oneri_kalir_baska_kisideyse_bosalir'de. Kararsız satırda da, o müşteriye verilmiş
+        // kararda da.
         using var db = NewDb();
         var s = SeedSiblingBond(db);
         var keeper = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = s.License.Id, Platform = "instagram",
@@ -2023,5 +2059,61 @@ public sealed class ShopperPurgeServiceTests
             .Should().BeEquivalentTo(before);
         (await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync()).Should().Equal([keeperBond.Id],
             "silinen kişinin bağı gider, öbür kişinin bağı kalır");
+    }
+
+    [Theory]
+    [InlineData("kisinin-obur-satiri", true)]
+    [InlineData("kisinin-olagan-kopyasi", true)]
+    [InlineData("kisinin-gecici-kopyasi", false)]
+    [InlineData("kisinin-silinmis-kopyasi", false)]
+    [InlineData("baska-kisi", false)]
+    public async Task Kalan_bag_kisinin_obur_satirindaysa_oneri_kalir_baska_kisideyse_bosalir(string holderKind, bool kept)
+    {
+        // Banka havalesi onayı S3b planı Karar 22 (tasarım §12: "dar indeks düşünce kişi düzeyine alınması S3b'de"): özetin
+        // silinmeden kalan bağı kişi düzeyinde karşılaştırılır, eşleştiricinin sayım kuralıyla (IbanBondPersons). Silinen bağ
+        // TT'de, öneri kişinin IG satırına (IBAN destekli v2). Kalan bağ kişinin öbür satırındaysa (aynı grup) ya da IG'nin
+        // olağan kopyasındaysa (zincir asıl kayda varır) öneri kalır: eşleştirici aynı bağla aynı öneriyi yeniden üretirdi. Geçici
+        // ya da silinmiş kopyadaki bağ sayılmaz, başka kişinin bağı IG'yi desteklemez: öneri boşalır. Satır düzeyinde (S3b öncesi)
+        // ilk iki durumda da boşalırdı (temkinli yön, fazla boşaltma).
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var group = db.WpfCustomerProjections.Local.Single(c => c.Id == s.Ig).GroupId;
+        var holder = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = s.License.Id, Platform = "youtube",
+            Username = $"u_{Guid.NewGuid():N}", UpdatedAt = DateTimeOffset.UtcNow.AddDays(-5) };
+        switch (holderKind)
+        {
+            case "kisinin-obur-satiri":
+                holder.GroupId = group;
+                break;
+            case "kisinin-olagan-kopyasi":
+                holder.MergedIntoId = s.Ig;
+                break;
+            case "kisinin-gecici-kopyasi":
+                (holder.MergedIntoId, holder.CreatedByShopper) = (s.Ig, true);
+                break;
+            case "kisinin-silinmis-kopyasi":
+                (holder.MergedIntoId, holder.PurgedAt) = (s.Ig, DateTimeOffset.UtcNow.AddDays(-1));
+                break;
+        }
+        db.WpfCustomerProjections.Add(holder);
+        var remaining = new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = s.License.Id, WpfCustomerId = holder.Id,
+            IbanHash = s.Hash, IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = DateTimeOffset.UtcNow };
+        db.CustomerIbanMemories.Add(remaining);
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        if (kept)
+            m.Should().BeEquivalentTo(before, "kalan bağ önerinin kişisinde: satıra yazılmaz");
+        else
+            (m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.SupportedByIbanMemory, m.Evidence).Should().Be(
+                (PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, false, (string?)null),
+                "kalan bağ önerinin kişisini desteklemiyor: silinen bağdan türeyen öneri gider");
+        (await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync()).Should().Equal([remaining.Id],
+            "silinen kişinin bağı gider, kalan bağ yerinde");
     }
 }
