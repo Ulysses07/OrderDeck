@@ -10,13 +10,16 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <summary>
 /// Havale uçlarını çağıran (banka havalesi spec'i 2026-10-10 §2.6, §11.1; S3a planı Görev 15, 17): olay satırının aktörü, personel
 /// Id'si ve yüzeyi. Okuma denetimi (<c>ListViewed</c>, Karar 18) ve karar olayları (decline, dismiss, restore, "Evet", geri alma,
-/// tahsis geri alması ve dekont onayının olayları) aynı kuralla yazar; kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur.
+/// tahsis geri alması) aynı kuralla yazar (<see cref="From"/>); kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur. Dekont onayının
+/// olayları (<see cref="Payments.PaymentApprovalService.ApproveAsync"/>) aktörü ve personel Id'sini aynı kuralla, yüzeyi iki aktörde de
+/// <see cref="BankDecisionSurface.ReceiptApproval"/> ile yazar; dekontla kapanan sorunun <c>DecidedVia</c>'sı da odur.
 /// </summary>
 /// <param name="Kind">Personel <see cref="BankDecisionActorKind.Staff"/>, sahip <see cref="BankDecisionActorKind.Owner"/> (WPF tenant
 /// jetonuyla çağırır, kararı sahibindir).</param>
 /// <param name="OperatorId">Personelin Id'si (<see cref="TenantClaims.GetOperatorId"/>); sahipte boş.</param>
-/// <param name="Surface">Personel hep <see cref="BankDecisionSurface.Panel"/>; sahip User-Agent'ında WPF sürümü varsa
-/// <see cref="BankDecisionSurface.Wpf"/>, yoksa <see cref="BankDecisionSurface.Panel"/>.</param>
+/// <param name="Surface">Uçlarda (<see cref="From"/>) personel hep <see cref="BankDecisionSurface.Panel"/>; sahip User-Agent'ında WPF
+/// sürümü varsa <see cref="BankDecisionSurface.Wpf"/>, yoksa <see cref="BankDecisionSurface.Panel"/>. Dekont onayında hep
+/// <see cref="BankDecisionSurface.ReceiptApproval"/>.</param>
 public sealed record BankActor(BankDecisionActorKind Kind, Guid? OperatorId, BankDecisionSurface Surface)
 {
     /// <summary>İsteğin aktörü: operatör jetonu personeldir (stok personeli uçlara hiç giremez), değilse sahiptir; sahibin yüzeyi
