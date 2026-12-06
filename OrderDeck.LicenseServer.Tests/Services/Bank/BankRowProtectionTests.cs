@@ -24,7 +24,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <c>PanelPaymentsControllerTests.Liste_banka_satirini_dondurmez</c>,
 /// <c>PanelSearchControllerTests.Arama_banka_referansiyla_dekontu_listeden_dusurmez</c>,
 /// <c>LicensesPaymentsSyncControllerTests.Sync_banka_satirinin_alanlarini_ezmez</c>,
-/// <c>PaymentMatchMetricsTests.Banka_odemesine_bagli_satir_dekont_onayli_sayilmaz</c>). Burada aynı okuyucular "Evet"in uçtan yazdığı
+/// <c>PaymentMatchMetricsTests.Banka_odemesine_bagli_satir_dekont_onayli_sayilmaz</c>); "Evet" dekontunun gap kuralı da S3b Görev 4'te
+/// tohumlu damgayla (<c>PaymentMatchReconcilerTests.Evetle_onaylanan_dekont_gape_donmez</c>). Burada aynı okuyucular "Evet"in uçtan yazdığı
 /// satırla (<c>BankPaymentDecisionService.ConfirmAsync</c>: düz "Evet"in banka satırı, "Bu dekontu onayla"nın <c>BankHuman</c> dekontu,
 /// geri alınmış banka satırı) koşar: yazıcının alanları okuyucuların süzgeçlerinden kaçarsa (ör. <c>Source</c>, <c>BankTransactionId</c>,
 /// karar katmanındaki satır) bu sınıf yakalar. (1) Gap yalnız dekont içindir: onay işi ve kaldırma kuralı banka satırına ve "Evet"
