@@ -33,9 +33,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// indeksten geçer. (6) Geri alınmış havale dekont onayıyla kapanmaz (bağdaştırıcı karar katmanındaki hareketi aday saymaz;
 /// <see cref="PanelBankTransferDecisionConcurrencyTests"/>'in "Hayır" ikizi). (7) Geri alma ile saklama işinin 180. gün silmesi
 /// (S3b planı Görev 13, Karar 15), iki sırada: silme önce ⇒ ilk deneme jetonda düşer, ikinci deneme hareketsiz ödeme yolunda; geri
-/// alma önce ⇒ silme jetonda düşer, sonraki koşu siler. Yarışlar sıraya dayanır (<see cref="RaceSaveHook"/>,
-/// commit kancası), bekleme <see cref="BlockedRequestProbe"/> ile; sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler
-/// üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// alma önce ⇒ silme jetonda düşer, sonraki koşu siler. (8) Silme iskeletin hareket okumasından sonra, geri almanın satır okumasından
+/// önce commit ederse ilk deneme satırı da hareketi de bulamaz, yeniden denenir; ikinci deneme hareketsiz ödeme yolunda. Yarışlar
+/// sıraya dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, commit kancası), bekleme <see cref="BlockedRequestProbe"/>
+/// ile; sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -379,6 +380,8 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
             (await ConfirmAsync(db, s, tx, s.Customer)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: banka ödemesi");
         var payment = (await BankPaymentsOfAsync(tx.Id)).Single();
         await ExpireAsync(tx.Id);
+        // Yalnız geri-alma-once'de ölçülür; iddiası sonuçlardan sonra, en sonda.
+        bool? waited = null;
 
         if (sira == "silme-once")
         {
@@ -401,7 +404,6 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
             var pause = new CommitPause();
             Task<BankRevertReply>? revert = null;
             Task? retention = null;
-            bool waited;
             try
             {
                 revert = Task.Run(async () =>
@@ -437,11 +439,53 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
                 (BankDecisionReplyKind.AlreadyDecided, (PaymentMatchDecision?)null, (int?)null,
                     (BankDecisionSurface?)BankDecisionSurface.Panel),
                 "hareketsiz yolda kaybeden: ödeme onaylı değil, hareketin Reverted olayı bulunur");
-            waited.Should().BeTrue("saklama işinin silmesi geri almanın satır kilidinde bekledi");
         }
         (await PaymentAsync(payment.Id)).Status.Should().Be(PaymentStatus.Rejected, sira);
         (await TransferEventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Reverted)
             .Should().ContainSingle(sira).Which.PaymentId.Should().Be(payment.Id);
+        if (sira == "geri-alma-once")
+            waited.Should().BeTrue("saklama işinin silmesi geri almanın satır kilidinde bekledi");
+    }
+
+    /// <summary>(8) Geri alma ile saklama silmesinin (7)'deki <c>silme-once</c>'nin erken penceresi (S3b planı Görev 13, Karar 15:
+    /// silme önce commit ederse ikinci deneme ödeme yolundadır): saklama işi karar kilidini almaz, silme iskeletin hareket
+    /// okumasından SONRA, geri almanın satır okumasından ÖNCE commit eder. İlk deneme hareket yolundadır ama satırı bulamaz; hareketi
+    /// işlem içinde yeniden okur, o da yoktur: deneme yeniden denenebilir hatayla çıkar, iskeletin ikinci denemesi hareketi bulamaz ve
+    /// ödeme yolunda geri alır (200, karar ve revizyon boş, ödeme <c>Rejected</c>, tek <c>Reverted</c> olayı). Satırsız deneme
+    /// <c>stale</c> dönseydi geri alma 409 alır, ödeme onaylı kalırdı. Sıra <see cref="ReadQueryHook"/> ile: silme ilk
+    /// <c>PaymentMatches</c> okumasından (geri almanın satır okuması, yalnız hareket yolunda) hemen önce.</summary>
+    [Fact]
+    public async Task Saklama_silmesi_satir_okumasindan_once_commit_ederse_geri_alma_odeme_yolunda()
+    {
+        await RcsiShouldBeOnAsync();
+        var s = await SeedAsync();
+        var tx = await AddAwaitingAsync(s.LicenseId, DateTimeOffset.UtcNow.AddHours(-2), 450m, s.Customer);
+        await using (var db = NewDb())
+            (await ConfirmAsync(db, s, tx, s.Customer)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: banka ödemesi");
+        var payment = (await BankPaymentsOfAsync(tx.Id)).Single();
+        await ExpireAsync(tx.Id);
+        var hook = new ReadQueryHook();
+        var deleted = false;
+        hook.Arm(sql => sql.Contains("FROM [PaymentMatches]", StringComparison.Ordinal), async () =>
+        {
+            await RunRetentionAsync();
+            deleted = true;
+        });
+
+        BankRevertReply reverted;
+        await using (var db = NewDb(hook))
+            reverted = await RevertAsync(db, s, tx, revision: 2);
+
+        reverted.Should().BeEquivalentTo(new
+        {
+            Kind = BankDecisionReplyKind.Ok, Decision = (PaymentMatchDecision?)null, DecisionRevision = (int?)null,
+            PaymentStatus = (PaymentStatus?)PaymentStatus.Rejected,
+        }, "ilk deneme satırı da hareketi de bulamadı, ikinci deneme ödeme yolunda geri aldı");
+        deleted.Should().BeTrue("silme hareket yolundaki satır okumasından hemen önce commit etti");
+        (await TransactionExistsAsync(tx.Id)).Should().BeFalse("saklama işi hareketi sildi");
+        (await PaymentAsync(payment.Id)).Status.Should().Be(PaymentStatus.Rejected);
+        (await TransferEventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Reverted)
+            .Should().ContainSingle().Which.PaymentId.Should().Be(payment.Id);
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

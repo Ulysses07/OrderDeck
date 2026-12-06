@@ -317,7 +317,8 @@ public enum BankEvaluationOutcome
 /// geri alma aynı uçtan ödeme yoluyla koşar, yalnız karar satırı maddesi atlanır ve havale yeniden onaylanamaz. İskelet hareketi
 /// bulamayınca bu yolu aynı denemede, aynı işlem, rota lisansının paylaşımlı karar kilidi, tek SaveChanges ve bir kez yeniden deneme
 /// kuralıyla koşar (<see cref="InDecisionTransactionAsync{T}"/>): silme hareket yolundaki ilk denemenin kaydından önce commit ederse
-/// kayıt satırın jetonunda düşer, ikinci deneme ödeme yolundadır; silme geri almadan sonra gelirse satırın jetonunda düşer, saklama
+/// kayıt satırın jetonunda düşer (satırın okumasından da önceyse deneme satırı bulamaz, hareketi işlem içinde yeniden okur ve yeniden
+/// denenebilir hatayla çıkar), ikinci deneme ödeme yolundadır; silme geri almadan sonra gelirse satırın jetonunda düşer, saklama
 /// işi sonraki koşuda siler. Jeton <c>Payment.Status</c>'tur, revizyon okunmaz (satır yok; revizyonsuz istek geçerlidir). Sıra: (1)
 /// ödeme (lisans, <c>BankTransactionId</c> = rota Id'si, banka kaynaklı, <c>Approved</c>; en çok bir) <c>UPDLOCK</c>'la ve izlenerek;
 /// (2) bu isteğin <c>Reverted</c> olayı varsa ilk yanıt; (3) ödeme yoksa hareketin son <c>Reverted</c> olayı varsa
@@ -1390,10 +1391,11 @@ public sealed class BankPaymentDecisionService(
 
     /// <summary><see cref="RevertAsync"/>'in bir denemesi (sınıf özeti, "Geri alma ve bağ kaldırma"): yalnız izleyiciye yazar, kaydı
     /// iskelet yapar. Sıra S3a Karar 6'nınkidir (S3b Karar 4): satır (izlenen), bu isteğin <c>Reverted</c> olayı (ilk yanıt), satırsız
-    /// ya da <c>None</c> satırda <c>stale</c>, revizyon (<c>Awaiting</c>'de <c>stale</c>, değilse <c>already-decided</c>), geçiş:
-    /// <c>Approved</c>/<c>AutoApproved</c> geri alınır, <c>ClosedByReceipt</c>'in bağı kaldırılır, öbürleri <c>stale</c>. Reddedilen
-    /// deneme izleyiciye hiçbir şey yazmaz: bütün sınamalar yazımdan öncedir. Yazan deneme commit sonrası etiketin girdisini
-    /// <paramref name="attempt"/>'e bırakır (her deneme önce boşaltır).</summary>
+    /// denemede hareket işlem içinde yeniden okunur (yoksa iskeletin okumasından sonra silindi: yeniden denenebilir hata, ikinci deneme
+    /// hareketsiz yolda, Karar 15), satırsız ya da <c>None</c> satırda <c>stale</c>, revizyon (<c>Awaiting</c>'de <c>stale</c>, değilse
+    /// <c>already-decided</c>), geçiş: <c>Approved</c>/<c>AutoApproved</c> geri alınır, <c>ClosedByReceipt</c>'in bağı kaldırılır,
+    /// öbürleri <c>stale</c>. Reddedilen deneme izleyiciye hiçbir şey yazmaz: bütün sınamalar yazımdan öncedir. Yazan deneme commit
+    /// sonrası etiketin girdisini <paramref name="attempt"/>'e bırakır (her deneme önce boşaltır).</summary>
     private async Task<BankRevertReply> RevertOnceAsync(BankTransaction tx, BankRevertReason reason, int revision, Guid requestId,
         BankActor actor, string destructionActor, RevertAttempt attempt, CancellationToken ct)
     {
@@ -1402,6 +1404,12 @@ public sealed class BankPaymentDecisionService(
         // görüp kendi yanıtına already-decided alırdı.
         var row = await db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct);
         if (await FirstRevertReplyAsync(tx.LicenseId, tx.Id, requestId, ct) is { } first) return first;
+        // Satırsız deneme: silme yolları (saklama işi, hesap reddi, "Kaldır ve sil") karar kilidini almaz, satırı hareketle aynı kayıtta
+        // siler. Hareket iskeletin okumasından sonra silindiyse işlem içinde de yoktur: deneme yeniden denenebilir hatayla çıkar,
+        // iskeletin ikinci denemesi hareketsiz yoldadır (Karar 15). Hareket duruyorsa satırsız harekette karar yok: stale.
+        if (row is null && !await db.BankTransactions.AnyAsync(t => t.Id == tx.Id, ct))
+            throw new DbUpdateConcurrencyException(
+                "Hareket iskeletin okumasından sonra silindi; geri alma hareketsiz yolda yeniden kurulur.");
         // Karar katmanına girmemiş satır (prod'daki bütün satırlar, DecisionLayerReady false): kimse onaylamadı, geri alınacak yok.
         if (row is null || row.Decision == PaymentMatchDecision.None) return RevertBare(BankDecisionReplyKind.Stale);
         if (row.DecisionRevision != revision)
@@ -1978,7 +1986,8 @@ public sealed class BankPaymentDecisionService(
     /// Başka her hata izleyici boşaltılıp çağırana çıkar. Hareket yoksa ve çağıran hareketsiz yolu verdiyse
     /// (<paramref name="missingDecide"/>; yalnız geri alma, S3b planı Görev 13, Karar 15) yol aynı denemede, aynı işlem, rota lisansının
     /// paylaşımlı kilidi, kayıt ve yeniden deneme kuralıyla <paramref name="decide"/>'ın yerinde koşar (kapı yok: sınayacağı hareket yok):
-    /// hareketi silme ilk denemenin kaydından önce commit ederse kayıt jetonda düşer, ikinci deneme hareketsiz yoldadır. Yol verilmemişse
+    /// hareketi silme ilk denemenin kaydından önce commit ederse kayıt jetonda düşer (satır okumasından da önceyse geri almanın denemesi
+    /// hareketi yeniden okuyup yeniden denenebilir hatayla çıkar), ikinci deneme hareketsiz yoldadır. Yol verilmemişse
     /// hareketsiz istek bugünkü gibi işlemsiz, kilitsiz ve kayıtsız <paramref name="missing"/> döner.</summary>
     /// <param name="transactionId">Hareket.</param>
     /// <param name="missing">Hareket yoksa (saklama işi, hesap reddi, "Kaldır ve sil", hizmet sonu ya da gölge sıfırlaması sildi) ve
