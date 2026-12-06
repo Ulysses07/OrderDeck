@@ -76,8 +76,9 @@ public enum BankDecisionReplyKind
 /// <see cref="BankDecisionReplyKind.AlreadyDecided"/>'da satırın kararı; öbürlerinde boş.</param>
 /// <param name="DecisionRevision">Kararla aynı kuralla: yeni ya da satırın revizyonu.</param>
 /// <param name="DecidedVia">Kararın verildiği yer (satırın <c>DecidedVia</c>'sı ya da ilk yanıtın olayının yüzeyi).</param>
-/// <param name="DecidedAt">Kararın anı: hareketin son karar olayından (Karar 5; satırın <c>DecidedAt</c>'i dekont ya da elle bağın
-/// anıdır, insan kararları onu yazmaz).</param>
+/// <param name="DecidedAt">Kararın anı: hareketin son karar olayından (Karar 5; S3b planı Karar 19:
+/// <c>BankDecisionActions.DecisionActions</c>, karar dışı olay sayılmaz; satırın <c>DecidedAt</c>'i dekont ya da elle bağın anıdır,
+/// insan kararları onu yazmaz).</param>
 /// <param name="Replayed">Yanıt aynı <c>requestId</c>'nin ilk yanıtıdır (hareketin olayından), bu istek hiçbir şey yazmadı
 /// (S3b planı Karar 5): commit sonrası etkiler (etiket, push, yeniden değerlendirme) yalnız yeni yazımda koşar (tasarım §3).
 /// Öbür sonuçlarda yanlış.</param>
@@ -85,8 +86,13 @@ public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchD
     BankDecisionSurface? DecidedVia, DateTimeOffset? DecidedAt, bool Replayed = false);
 
 /// <summary>Geri almanın ve bağ kaldırmanın sonucu (<c>BankPaymentDecisionService.RevertAsync</c>; tasarım §6 <c>revert</c>, §11.2,
-/// §11.3; S3b planı Görev 12, Karar 13, 14, 16). Uç onu HTTP yanıtına çevirir: <see cref="BankDecisionReplyKind.Ok"/> 200
-/// <c>{decision, decisionRevision, paymentStatus, shipmentDecisionKept, shipped}</c>.</summary>
+/// §11.3; S3b planı Görev 12, 13, Karar 13, 14, 15, 16). Uç onu HTTP yanıtına çevirir: <see cref="BankDecisionReplyKind.Ok"/> 200
+/// <c>{decision, decisionRevision, paymentStatus, shipmentDecisionKept, shipped}</c>. Hareket silinmişse ödeme yolu koşar (Karar 15):
+/// 200'de karar ve revizyon boş (karar satırı hareketle silindi), <see cref="DecidedVia"/> geri alanın yüzeyi; aynı onayı geri alan
+/// kaybeden ikinci istek <see cref="BankDecisionReplyKind.AlreadyDecided"/> alır (409 <c>already-decided</c>; karar ve revizyon boş,
+/// yüzey ve an hareketin son <c>Reverted</c> olayından); ödeme de olay da yoksa <see cref="BankDecisionReplyKind.NotFound"/> (404).
+/// Onaylananlar'da hareketi silinmiş onay "banka hareketi silindi" (<c>transactionDeleted</c>) ve revizyonsuz döner; geri almadan sonra
+/// listeden kalkar (S3b planı Görev 15).</summary>
 /// <param name="Kind">Sonucun türü: <see cref="BankDecisionReplyKind.Ok"/>, <see cref="BankDecisionReplyKind.AlreadyDecided"/>,
 /// <see cref="BankDecisionReplyKind.Stale"/>, <see cref="BankDecisionReplyKind.NotFound"/>,
 /// <see cref="BankDecisionReplyKind.InvalidRequest"/> ya da <see cref="BankDecisionReplyKind.RevertWindow"/> (geri alma üç hâlde de
@@ -101,7 +107,7 @@ public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchD
 /// <param name="Shipped">Adımın kurduğu bağın dosyası kargolanmış (verisi S3d; S3b'de hep yanlış).</param>
 /// <param name="DecidedVia">Kararın verildiği yer (satırın <c>DecidedVia</c>'sı ya da ilk yanıtın olayının yüzeyi).</param>
 /// <param name="DecidedAt">Kararın anı: yeni yazımda geri almanın anı, ilk yanıtta olayın, <c>already-decided</c>'da hareketin son
-/// olayının anı.</param>
+/// karar olayının anı (S3b planı Karar 19; hareketi silinmiş onayda son <c>Reverted</c> olayının).</param>
 /// <param name="Replayed">Yanıt aynı <c>requestId</c>'nin ilk yanıtıdır (<c>Reverted</c> olayından), bu istek hiçbir şey yazmadı:
 /// commit sonrası etiket yalnız yeni yazımda koşar (S3b planı Karar 5).</param>
 public sealed record BankRevertReply(BankDecisionReplyKind Kind, PaymentMatchDecision? Decision, int? DecisionRevision,

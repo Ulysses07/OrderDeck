@@ -179,7 +179,8 @@ public enum BankEvaluationOutcome
 /// almaz. Gönderilen revizyon güncel değilse taze satır <c>Awaiting</c> ise 409 <c>stale</c> (insan yanıtı satırı
 /// <c>Awaiting</c>'den çıkarır, hiçbir insan eylemi oraya getirmez: revizyonu sistem artırmıştır, "başka yerde yanıtlandı" yanlış
 /// olurdu; tasarımdan ayrılır), değilse 409 <c>already-decided</c>: satırın kararı, revizyonu, <c>DecidedVia</c>'sı ve kararın anı
-/// (hareketin son olayının anı, Karar 5; S3a'da hareketin her olayı onun kararını yazar). Geçersiz geçiş (decline yalnız
+/// (hareketin son karar olayının anı, Karar 5; S3b planı Karar 19: <see cref="BankDecisionActions.DecisionActions"/>, <c>TxId</c>
+/// taşıyan karar dışı olay sayılmaz; <see cref="LastDecisionAtAsync"/>). Geçersiz geçiş (decline yalnız
 /// <c>Awaiting</c>'den, dismiss <c>Awaiting</c> ya da <c>Unmatched</c>'ten, restore <c>Dismissed</c>'tan) revizyon tutsa da 409
 /// <c>stale</c>; satırı olmayan ya da karar katmanına girmemiş (<c>None</c>) hareket de: kimse karar vermedi, "başka yerde
 /// yanıtlandı" yanlış olurdu. Revizyon aynı, jeton değişmişse (saklama işinin kanıt boşaltması, KVKK silmesi, birleştirme) kayıt
@@ -193,8 +194,9 @@ public enum BankEvaluationOutcome
 /// <c>max(eski, min(OccurredAt, şimdi))</c>. Eşzamanlı ilk ekleme tekil indekste düşer, yeniden deneme var olan satırı işaretler.
 /// "Müşteri ödemesi değil" gerekçeyi ve yalnız <c>Other</c>'da en çok <see cref="DismissNoteMaxLength"/> karakterlik notu satıra
 /// yazar, olay gerekçenin adını (<c>ReasonCode</c>) taşır, notu taşımaz. "Geri aç" satırı <c>Unmatched</c> yapar, gerekçe ve not
-/// boşalır (veri küçültme). Öneri alanlarına yalnız "Hayır" dokunur. Çakışma logu eylemi, hareket Id'sini, hata türünü ve SQL
-/// numarasını taşır (S3b planı Karar 4).</para>
+/// boşalır (veri küçültme); öneri alanları ve sorma nedenleri decline'ın kuralıyla boşalır (S3b planı Karar 23: §3'te
+/// <c>Unmatched</c> = öneri ve aday yok; geri açılan satır yeni bağda yeniden sorulabilir). Öneri alanlarına "Hayır" ve "Geri aç"
+/// dokunur. Çakışma logu eylemi, hareket Id'sini, hata türünü ve SQL numarasını taşır (S3b planı Karar 4).</para>
 /// <para><b>"Evet" (tasarım §3, §4.1, §6 <c>confirm</c>; S3b planı Görev 7, Karar 4-7).</b> İnsan kararlarının iskeleti ve sırası
 /// (<see cref="ConfirmAsync"/>): hâl kapısı, satır, aynı isteğin ilk yanıtı (<see cref="BankDecisionReply.Replayed"/>: commit sonrası
 /// etkiler yalnız yeni yazımda koşar, Karar 5), satırsız ya da <c>None</c>'da <c>stale</c>, revizyon (<c>Awaiting</c>'de
@@ -263,9 +265,9 @@ public enum BankEvaluationOutcome
 /// onayının yazımı (<see cref="ApproveReceiptAsync"/>; commit sonrası iş, etiket ve push'u <see cref="PaymentApprovalService"/> koşar,
 /// yalnız onayda). Düz dekont onayı <see cref="PaymentApprovalSource.ReceiptHuman"/> damgası yazar
 /// (<see cref="PaymentApprovalService.StampApproval"/>: onaylayan kiracı, personelde personel; Karar 11 h). <b>Bankasız lisans</b>
-/// (bağlantısız ve <c>Since</c>'siz; banka kaynaklı ödeme yalnız <c>enabled</c> lisansta doğar, <c>Since</c> hiç boşalmaz) bugünkü
-/// yolu koşar: banka okuması, işlem ve kilit yok, jeton çakışması <c>not-pending</c> (Karar 11 g); orada aday olamadığı için "Aynı"
-/// bayat seçimdir (409 <c>stale</c>), "Ayrı" düz onaydır. <b>Banka lisansında</b> Aynı/Ayrı
+/// (bağlantısız, <c>Since</c>'siz ve banka ödemesiz: tanım panelin lisansıyla tek, <see cref="BankTransferReader.BankLicenses"/>;
+/// kontrolcü kararı K-15a, S3b Görev 15) bugünkü yolu koşar: banka okuması, işlem ve kilit yok, jeton çakışması <c>not-pending</c>
+/// (Karar 11 g); orada aday olamadığı için "Aynı" bayat seçimdir (409 <c>stale</c>), "Ayrı" düz onaydır. <b>Banka lisansında</b> Aynı/Ayrı
 /// araması üç hâlde de koşar (<see cref="BankPaymentTraces.BankApprovedLikeAsync"/>: aynı tutar, ±2 gün, dekontun kişisinin banka
 /// kaynaklı onaylı ödemesi, kişisi bilinmeyen dekontta lisansın hepsi; Karar 11 a-b): <c>Payments</c> kilitli okunur, uçuştaki
 /// "Evet"in ödemesini bekler (Karar 11 c). İşlem ve paylaşımlı karar kilidi yalnız bayrak açıkken (<c>enabled</c>, <c>stopped</c>) ya
@@ -551,9 +553,11 @@ public sealed class BankPaymentDecisionService(
             ct);
     }
 
-    /// <summary>"Geri aç" (sınıf özeti, "İnsan kararları"; tasarım §3 <c>Dismissed → Unmatched</c>): yalnız <c>Dismissed</c>'tan;
-    /// satır <c>Unmatched</c>, gerekçe ve not boşalır, olay <see cref="BankDecisionActions.Restored"/>. Parametreler
-    /// <see cref="DeclineAsync"/>'inkilerdir.</summary>
+    /// <summary>"Geri aç" (sınıf özeti, "İnsan kararları"; tasarım §3 <c>Dismissed → Unmatched</c>; S3b planı Karar 23): yalnız
+    /// <c>Dismissed</c>'tan; satır <c>Unmatched</c>, gerekçe ve not boşalır, öneri alanları ve sorma nedenleri decline'ın kuralıyla
+    /// boşalır (§3: <c>Unmatched</c> = öneri ve aday yok; eşleşmeyenler listesi nedenleri satırdan okur, kalkan önerinin nedenini
+    /// gösterirdi), olay <see cref="BankDecisionActions.Restored"/>. Geri açılan satırda "Hayır" ya da geri alma olayı yoktur: yeni bağda
+    /// yeniden değerlendirme onu yine sorabilir (S3a Karar 15). Parametreler <see cref="DeclineAsync"/>'inkilerdir.</summary>
     public Task<BankDecisionReply> RestoreAsync(Guid licenseId, Guid txId, int revision, Guid requestId, BankActor actor,
         CancellationToken ct) =>
         HumanDecisionAsync(licenseId, txId, revision, requestId, actor, BankDecisionActions.Restored,
@@ -563,6 +567,8 @@ public sealed class BankPaymentDecisionService(
                 row.Decision = PaymentMatchDecision.Unmatched;
                 row.DismissReason = null;
                 row.DismissNote = null;
+                ClearProposal(row);
+                row.AskReasons = null;
                 return Task.FromResult(new HumanChange(Customer: null, ReasonCode: null));
             },
             ct);
@@ -928,15 +934,14 @@ public sealed class BankPaymentDecisionService(
         for (var attempt = 1; ; attempt++)
         {
             // Dekont izlenerek (Status jetonu okunduğu andaki değeriyle) ve lisansın banka lisansı olup olmadığı tek sorguda: bankasız
-            // lisansın yolu bugünkü tek okumayı yapar. Banka lisansı S3a Karar 16'nın kuralıyla: bağlantılı ya da Since'li (banka
-            // kaynaklı ödeme yalnız enabled lisansta doğar; Since hiç boşalmaz).
+            // lisansın yolu bugünkü tek okumayı yapar. Banka lisansı panelin tanımıyla, tek yerden (BankTransferReader.BankLicenses;
+            // kontrolcü kararı K-15a): bağlantılı, Since'li ya da banka ödemesi olan. Ayrı tanımda banka ödemesi olan ama Since'i ve
+            // bağlantısı olmayan lisansta Aynı/Ayrı araması atlanır, para iki kez onaylanabilirdi (Review Focus 2). Tanım izleme işleci
+            // taşımaz: alt sorgu dekontun izlenmesini bozmaz.
+            var bankLicenses = BankTransferReader.BankLicenses(db);
             var read = await db.Payments
                 .Where(p => p.Id == paymentId && p.License.CustomerId == tenantCustomerId)
-                .Select(p => new
-                {
-                    Receipt = p,
-                    BankLicense = p.License.BankQuestionsSince != null || db.ObifinConnections.Any(c => c.LicenseId == p.LicenseId),
-                })
+                .Select(p => new { Receipt = p, BankLicense = bankLicenses.Any(l => l.Id == p.LicenseId) })
                 .FirstOrDefaultAsync(ct);
             if (read is null) return ReceiptReply(PaymentDecisionOutcome.NotFound);
             if (read.Receipt.Status != PaymentStatus.Pending) return ReceiptReply(PaymentDecisionOutcome.NotPending);
@@ -1836,10 +1841,11 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Personel penceresi (Karar 16; tasarım §7): personel onayın anından <see cref="BankTransferReader.StaffApprovedWindow"/>
-    /// (48 saat) eskiyse geri alamaz; anı bilinmeyen onayı da (temkinli). Sahip ve öbür aktörlerin sunucu penceresi yok.</summary>
+    /// (48 saat) eskiyse geri alamaz; anı bilinmeyen onayı da (temkinli). Sahip ve öbür aktörlerin sunucu penceresi yok. Kural
+    /// Onaylananlar'ın personel penceresiyle tektir (<see cref="BankTransferReader.InApprovedWindow"/>; S3b Görev 15): listede ve
+    /// sayacın <c>revertable</c>'ında görünen onayı personel geri alabilir, görünmeyeni alamaz.</summary>
     private static bool StaffWindowClosed(BankActor actor, DateTimeOffset? approvedAt, DateTimeOffset now) =>
-        actor.Kind == BankDecisionActorKind.Staff
-        && (approvedAt is not { } at || at < now - BankTransferReader.StaffApprovedWindow);
+        actor.Kind == BankDecisionActorKind.Staff && !BankTransferReader.InApprovedWindow(approvedAt, staff: true, now);
 
     /// <summary>Aynı isteğin geri almasının ilk yanıtı (S3a Karar 6, 19; S3b Görev 12-13): bu hareketin (silinmiş olabilir: olayın
     /// <c>TxId</c>'si FK'sız) bu istek kimliğiyle yazılmış ilk <c>Reverted</c> olayının <c>DetailsJson</c>'ından karar, revizyon
@@ -2105,14 +2111,20 @@ public sealed class BankPaymentDecisionService(
         return null;
     }
 
-    /// <summary>Kararın anı (Karar 5): hareketin son olayının anı (S3a'da hareketin her olayı onun kararını yazar); olayı yoksa
-    /// null.</summary>
-    private Task<DateTimeOffset?> LastDecisionAtAsync(BankTransaction tx, CancellationToken ct) =>
-        db.BankDecisionEvents.AsNoTracking()
-            .Where(e => e.LicenseId == tx.LicenseId && e.TxId == tx.Id)
+    /// <summary>Kararın anı (Karar 5; S3b planı Karar 19): hareketin son karar olayının anı (<see cref="BankDecisionActions.DecisionActions"/>
+    /// beyaz listesi); <c>TxId</c> taşıyan karar dışı olay (ileride eklenen ya da geri dönülen imajın bilmediği ad) sayılmaz. Karar
+    /// olayı yoksa null. <c>already-decided</c>'ın <c>decidedAt</c>'i için bütün karar uçları (decline, dismiss, restore, confirm:
+    /// <see cref="HumanRowAsync"/>; geri alma: <see cref="RevertOnceAsync"/>) bunu okur; Onaylananlar'ın onaylayanı aynı listeyle
+    /// (<see cref="BankTransferReader"/>).</summary>
+    private Task<DateTimeOffset?> LastDecisionAtAsync(BankTransaction tx, CancellationToken ct)
+    {
+        var actions = BankDecisionActions.DecisionActions.ToArray();
+        return db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == tx.LicenseId && e.TxId == tx.Id && actions.Contains(e.Action))
             .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
             .Select(e => (DateTimeOffset?)e.CreatedAt)
             .FirstOrDefaultAsync(ct);
+    }
 
     /// <summary>"Hayır"ın ve geri almanın IBAN durumu (§2.5): satır yoksa <c>Disputed</c> yazılır, varsa işaretlenir; son havale
     /// <c>max(eski, min(OccurredAt, şimdi))</c>. İzleyiciye yazar; eşzamanlı ilk ekleme kayıtta tekil indekse çarpar (2601) ve

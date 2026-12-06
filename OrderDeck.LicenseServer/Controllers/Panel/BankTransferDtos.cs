@@ -1,7 +1,7 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 // Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore, confirm,
-// revert) teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7, 12). Alan adları camelCase
+// revert) teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7, 12, 15). Alan adları camelCase
 // yazılır; enum değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" ve geri alma gerekçeleri
 // kebab'dır (S3a Karar 19, S3b Karar 4); müşteri
 // Id'leri projeksiyon Id'sinin hex'idir ("N"; confirm'ün gövdesi tireliyi de okur). Hash, RawJson, gönderen adı ve vergi özeti
@@ -34,25 +34,53 @@ public sealed record BankCountDto(
 /// <summary>Havale listesinin bir sayfası; <paramref name="NextCursor"/> boşsa son sayfa.</summary>
 public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, string? NextCursor);
 
-/// <summary>Listenin bir havalesi (§6, §7). <c>enabled</c> değilken (yalnız Onaylananlar) yalnız ödeme alanları doludur: Id, revizyon,
-/// karar, tutar, an ve karar anı; açıklama, maske, öneri, nedenler, adaylar ve istekler boştur.</summary>
-/// <param name="Id">Banka hareketi (<c>BankTransactionId</c>); karar uçlarının <c>{id}</c>'si.</param>
-/// <param name="DecisionRevision">Karar jetonu (§3): mutasyon istekleri bunu taşır.</param>
-/// <param name="Decision">Karar, küçük harf (<c>awaiting</c>, <c>unmatched</c>, <c>closedbyreceipt</c>, <c>dismissed</c>).</param>
+/// <summary>Listenin bir havalesi (§6, §7; S3b planı Karar 18). <c>enabled</c> değilken (yalnız Onaylananlar) yalnız ödeme alanları
+/// doludur: Id, revizyon, karar, tutar, an, onay anı ve Onaylananlar'ın ödeme alanları (kaynak, onaylayan, ödeme, müşteri, hareketin
+/// silindiği, kargo adımı); açıklama, maske, öneri, elle eşlemenin müşterisi, nedenler, adaylar ve istekler boştur. Onaylananlar iki
+/// kaynaklıdır: bankadan onaylanan ödemeler (<c>Payment</c>: <c>Approved</c> ∧ <c>BankHuman</c>/<c>BankAuto</c>; hareketi silinmiş
+/// olan da, yalnız ödeme alanlarıyla) ve dekonta bağlı kapanan havaleler (<c>ClosedByReceipt</c>). Yeni alanlar sondadır (P1 ve B-W1
+/// onları sırayla okumaz; S3d sona <c>shipmentReason</c> ve <c>shipmentDifference</c> ekler).</summary>
+/// <param name="Id">Banka hareketi (<c>BankTransactionId</c>); karar uçlarının <c>{id}</c>'si. Hareketi silinmiş banka ödemesinde de
+/// hareketin Id'si (FK'sız; geri alma onunla çağrılır, §11.2).</param>
+/// <param name="DecisionRevision">Karar jetonu (§3): mutasyon istekleri bunu taşır. Yalnız hareketi silinmiş banka ödemesinde boş
+/// (karar satırı hareketle silindi; geri almanın jetonu <c>Payment.Status</c>, §6).</param>
+/// <param name="Decision">Karar, küçük harf (<c>awaiting</c>, <c>unmatched</c>, <c>approved</c>, <c>autoapproved</c>,
+/// <c>closedbyreceipt</c>, <c>dismissed</c>). Hareketi silinmiş banka ödemesinde ödemenin kaynağından: <c>BankAuto</c>'da
+/// <c>autoapproved</c>, değilse <c>approved</c>.</param>
+/// <param name="Amount">Havalenin tutarı; hareketi silinmiş banka ödemesinde ödemeninki.</param>
+/// <param name="OccurredAt">Havalenin işlem anı; hareketi silinmiş banka ödemesinde ödemenin ödeme anı.</param>
 /// <param name="IbanMasked">Gönderen IBAN'ının maskesi; özet hiç dönmez.</param>
 /// <param name="Description">Maskeli açıklama; silinmişse boş (<paramref name="DescriptionPurged"/>).</param>
 /// <param name="DescriptionPurged">Açıklama saklama süresi doldu ("açıklama saklama süresi doldu").</param>
 /// <param name="Proposal">Önerilen müşteri (asıl kayıt).</param>
+/// <param name="ManualCustomer">Eşleşmeyenler'de elle eşlenmiş satırın (karar anı dolu, dekontu yok; S3b planı Karar 2, 18)
+/// yöneticinin seçtiği müşterisi (<c>ActualWpfCustomerId</c>), önerinin (<paramref name="Proposal"/>) yanında: silinmişse kullanıcı adı
+/// yok, KVKK boşalttıysa boş. Öbür satırlarda ve listelerde boş.</param>
 /// <param name="Layer">Önerinin katmanı, küçük harf; öneri yoksa boş.</param>
 /// <param name="Candidates">"Bu havale kimin?" adayları: yalnız önerisiz <c>awaiting</c> satırda (§2.4).</param>
 /// <param name="AskReasons">Sorma nedenleri: kod (küçük harf) ve sunucunun metni (§5.2).</param>
 /// <param name="Requests">Önerinin istekleri ve aday dekontlar: <c>awaiting</c> ve <c>unmatched</c>'te (§4.2, §4.4).</param>
 /// <param name="DismissReason">"Müşteri ödemesi değil" gerekçesi, kebab (<c>own-transfer</c>, <c>marketplace-payout</c>,
 /// <c>refund</c>, <c>other</c>).</param>
-/// <param name="DecidedAt">Dekont ya da elle bağın anı (Karar 5); Onaylananlar bu ana göre sıralanır.</param>
+/// <param name="DecidedAt">Soru listelerinde dekont ya da elle bağın anı (Karar 5). Onaylananlar'da onay anı: banka ödemesinde
+/// <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; liste bu ana göre sıralanır.</param>
+/// <param name="ApprovalSource">Onaylananlar'da ödemenin onay kaynağı, küçük harf (<c>bankhuman</c>, <c>bankauto</c>;
+/// <c>ClosedByReceipt</c>'te dekontunki: <c>receipthuman</c> ya da S3b öncesi dekontta boş); öbür listelerde boş.</param>
+/// <param name="ApprovedBy">Onaylananlar'da onaylayan: hareketin son karar olayının aktörü, küçük harf (<c>owner</c>, <c>staff</c>,
+/// <c>system</c>; S3b planı Karar 19: karar dışı olay sayılmaz); olayı yoksa ve öbür listelerde boş.</param>
+/// <param name="PaymentId">Onaylananlar'da onaylanan ödeme (banka satırı, "Evet"le onaylanan dekont ya da <c>ClosedByReceipt</c>'in
+/// dekontu); öbür listelerde boş.</param>
+/// <param name="Customer">Onaylananlar'da ödemenin müşterisi (<c>Payment.WpfCustomerId</c>; ödeme alanıdır: <c>enabled</c> değilken
+/// de döner). Silinmişse kullanıcı adı yok; müşteri bağı boşalmışsa (shopper silmesinin 2. adımı, S3b planı Karar 22) ya da
+/// dekontun müşterisi bilinmiyorsa boş; öbür listelerde boş.</param>
+/// <param name="TransactionDeleted">Banka hareketi silindi ("banka hareketi silindi"; saklama işi, hesap reddi, "Kaldır ve sil"):
+/// öğe yalnız ödeme alanlarıyla döner, geri alma revizyonsuz çağrılır (§6, §11.2).</param>
+/// <param name="ShipmentState">Onaylananlar'da ödemenin kargo adımlarının en acilinin hâli, küçük harf (karar bekleyen
+/// <c>needsdecision</c>/<c>boundneedsdecision</c> &gt; <c>waiting</c> &gt; <c>reverting</c> &gt; <c>bound</c> &gt; <c>closed</c>); adım
+/// yoksa ve öbür listelerde boş.</param>
 public sealed record BankTransferItem(
     Guid Id,
-    int DecisionRevision,
+    int? DecisionRevision,
     string Decision,
     decimal Amount,
     DateTimeOffset OccurredAt,
@@ -60,12 +88,19 @@ public sealed record BankTransferItem(
     string? Description,
     bool DescriptionPurged,
     BankCustomerRef? Proposal,
+    BankCustomerRef? ManualCustomer,
     string? Layer,
     IReadOnlyList<BankCustomerRef> Candidates,
     IReadOnlyList<BankAskReasonDto> AskReasons,
     BankRequestsDto? Requests,
     string? DismissReason,
-    DateTimeOffset? DecidedAt);
+    DateTimeOffset? DecidedAt,
+    string? ApprovalSource,
+    string? ApprovedBy,
+    Guid? PaymentId,
+    BankCustomerRef? Customer,
+    bool TransactionDeleted,
+    string? ShipmentState);
 
 /// <summary>Sorma nedeni: kod (<c>BankAskReason</c>, küçük harf) ve metin (§5.2; panel ve WPF aynı metni gösterir).</summary>
 public sealed record BankAskReasonDto(string Code, string Text);

@@ -1,8 +1,11 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Data.SqlTypes;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Controllers.Panel;
@@ -21,11 +24,15 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>
-/// <see cref="BankTransferReader"/>'ın liste ve sayaç sorguları GERÇEK SQL Server'da (S3a planı Görev 15): InMemory sorguyu C#'ta
-/// koşar; birleşim, imleç karşılaştırması (<c>Guid.CompareTo</c>), boş değerli tarih penceresi, alt sorgu ve listede arama SQL'e
-/// çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya yazılır; SQL'in sonucu
-/// beklenene, InMemory'ninki SQL'inkine eşit. Eşit anlı iki satırın Id'leri iki sağlayıcının sırasında da aynı sırada üretilir
-/// (SQL Server <c>uniqueidentifier</c>'ı .NET'ten farklı sıralar). Testcontainers kullanır; CI ubuntu işinde koşar.
+/// <see cref="BankTransferReader"/>'ın liste ve sayaç sorguları GERÇEK SQL Server'da (S3a planı Görev 15; S3b planı Görev 15): InMemory
+/// sorguyu C#'ta koşar; birleşim, sol birleşim, imleç karşılaştırması (<c>Guid.CompareTo</c>), boş değerli tarih penceresi, alt sorgu
+/// (EXISTS) ve listede arama SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya
+/// yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Eşit anlı iki sorunun Id'leri iki sağlayıcının sırasında da aynı
+/// sırada üretilir (SQL Server <c>uniqueidentifier</c>'ı .NET'ten farklı sıralar). S3b: Onaylananlar'ın iki kaynağının (banka ödemesi,
+/// <c>ClosedByReceipt</c>) bellekteki birleşimi sağlayıcının Guid sırasıyladır (Karar 18): eşit anlı banka ödemesi ve kapanışın Id'leri
+/// bilerek iki sağlayıcıda ters sıralanır, her sağlayıcının sayfaları kendi sırasıyla beklenir (birleşim <c>Guid.CompareTo</c> ile
+/// yapılsaydı SQL'de sayfa sınırında öğe kaybolurdu). Panel lisansının banka ödemesi kolu bir EXISTS'tir: komut metni ve iki banka
+/// ödemeli lisansın tek dönmesi bunu gösterir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -59,14 +66,48 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         var fromMemory = await s.RunAsync(memory);
 
         s.AssertExpected(fromSql);
-        fromMemory.Should().BeEquivalentTo(fromSql, o => o.WithStrictOrdering());
+        fromMemory.Should().BeEquivalentTo(fromSql, o => o.WithStrictOrdering().Excluding(r => r.MergeApproved));
+        s.AssertMerged(fromSql.MergeApproved, relational: true);
+        s.AssertMerged(fromMemory.MergeApproved, relational: false);
+
+        // Panel lisansının banka ödemesi kolu (S3b Karar 18; kontrolcü notu c): satır çoğaltan birleşim değil EXISTS, yüklemi filtreli
+        // indeksinkini (LicenseId, BankTransactionId) WHERE BankTransactionId IS NOT NULL içerir.
+        var probe = new CommandProbe();
+        await using (var probed = NewSqlDb(probe))
+            (await Scenario.NewReader(probed).BankLicenseAsync(s.PaymentOnlyTenant, CancellationToken.None))
+                .Should().Be(s.PaymentOnlyLicense);
+        var command = probe.Commands.Should().ContainSingle("panel lisansı tek sorgudur").Subject;
+        command.Should().MatchRegex(@"EXISTS \(\s*SELECT 1\s+FROM \[Payments\] AS \[\w+\]\s+WHERE [^)]*\[BankTransactionId\] IS NOT NULL",
+            "banka ödemesi kolu filtreli indeksin yüklemiyle bir EXISTS");
+        command.Should().NotContain("JOIN", "lisansı banka ödemesi sayısınca çoğaltan birleşim yok");
     }
 
-    private LicenseDbContext NewSqlDb() =>
-        new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connStr).Options);
+    private LicenseDbContext NewSqlDb(IInterceptor? interceptor = null)
+    {
+        var options = new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connStr);
+        if (interceptor is not null) options.AddInterceptors(interceptor);
+        return new LicenseDbContext(options.Options);
+    }
+
+    /// <summary>Bağlamın okuma komutlarının metni (EF'in ürettiği SQL).</summary>
+    private sealed class CommandProbe : DbCommandInterceptor
+    {
+        private readonly ConcurrentQueue<string> _commands = new();
+
+        public IReadOnlyList<string> Commands => _commands.ToArray();
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            _commands.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
 
     /// <summary>Okumaların sonucu: panel lisansı, iki rolün sayacı, iki lisansın <c>sales/state</c> sayacı, sayfalar ve yazılan
-    /// okuma denetimleri (durum, aktör, listelenen Id'ler; an hariç).</summary>
+    /// okuma denetimleri (durum, aktör, listelenen Id'ler; an hariç). S3b: ikinci kiracının Onaylananlar sayfaları (1'lik; sırası
+    /// sağlayıcınınki, iki sağlayıcı arasında karşılaştırılmaz) ve sayacı; üçüncü kiracının yalnız banka ödemesiyle banka lisansı olan
+    /// lisansı, sayacı ve paylaşılan tanımın (<see cref="BankTransferReader.BankLicenses"/>) o kiracıda döndürdüğü lisanslar.</summary>
     private sealed record Results(
         Guid? BankLicense,
         BankCountDto OwnerCount,
@@ -78,7 +119,12 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         IReadOnlyList<BankTransferPage> Dismissed,
         IReadOnlyList<BankTransferPage> OwnerApproved,
         BankTransferPage StaffApproved,
-        IReadOnlyList<ViewedEvent> Viewed);
+        IReadOnlyList<ViewedEvent> Viewed,
+        IReadOnlyList<BankTransferPage> MergeApproved,
+        BankCountDto MergeCount,
+        Guid? PaymentOnlyBankLicense,
+        BankCountDto? PaymentOnlyCount,
+        IReadOnlyList<Guid> PaymentOnlyLicenses);
 
     private sealed record ViewedEvent(string? ReasonCode, BankDecisionActorKind Actor, Guid? OperatorId, BankDecisionSurface Surface,
         IReadOnlyList<Guid> TxIds);
@@ -87,8 +133,11 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
     /// Kiracının üç lisansı: bankasız en eski, banka lisansı (enabled; panel lisansı), daha yeni <c>Since</c>'li. Banka lisansında
     /// A (kullanıcı adı, istek kaydı) ve B (IBAN bağı); üç soru (öneri A'lı, önerisiz çelişki, açıklaması silinmiş; ikisi eşit
     /// anlı), "Hayır" denmiş bir eşleşmeyen, iki kapatılan, dört dekonta bağlı kapanmış (−47 sa, −49 sa, −29 gün, −31 gün), iki
-    /// takılı hareket (satırsız ve <c>None</c>), dekontlar ve iki bekleyen kargo adımı. <see cref="SeedAsync"/> her çağrıda yeni
-    /// varlıklar kurar.
+    /// takılı hareket (satırsız ve <c>None</c>), dekontlar ve iki bekleyen kargo adımı. S3b (Görev 15): ikinci kiracının banka
+    /// lisansında Onaylananlar'ın iki kaynağı: T+1 sa otomatik onayın hareketi silinmiş banka satırı, T'de eşit anlı banka satırı
+    /// (hareketi duruyor; aynı hareketin geri alınmış eski satırı da var) ve dekonta bağlı kapanış (Id'leri iki sağlayıcıda ters
+    /// sıralı), T−1 sa ödemesiz kapanış, pencere dışında (−31 gün) banka satırı; üçüncü kiracının bağlantısız, <c>Since</c>'siz,
+    /// iki geri alınmış banka satırı olan lisansı. <see cref="SeedAsync"/> her çağrıda yeni varlıklar kurar.
     /// </summary>
     private sealed class Scenario
     {
@@ -127,6 +176,23 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         private readonly Guid _stepPayment = Guid.NewGuid();
         private readonly string _iban = BankHasherTests.TestIban();
 
+        // S3b (Görev 15): ikinci kiracının banka lisansı (Onaylananlar'ın iki kaynağı) ve üçüncü kiracının banka ödemeli lisansı.
+        private readonly Guid _tenant2 = Guid.NewGuid();
+        private readonly Guid _merge = Guid.NewGuid();
+        private readonly Guid _mergeCustomer = Guid.NewGuid();
+        private readonly string _mergeUsername = $"alici_{Letters(10)}";
+        private readonly Guid _mergeBank;
+        private readonly Guid _mergeClosed;
+        private readonly Guid _mergeDeleted = Guid.NewGuid();
+        private readonly Guid _mergeOlder = Guid.NewGuid();
+        private readonly Guid _mergeStale = Guid.NewGuid();
+        private readonly Guid _mergeBankPayment = Guid.NewGuid();
+        private readonly Guid _mergeRejectedPayment = Guid.NewGuid();
+        private readonly Guid _mergeReceipt = Guid.NewGuid();
+        private readonly Guid _mergeDeletedPayment = Guid.NewGuid();
+        private readonly Guid _tenant3 = Guid.NewGuid();
+        private readonly Guid _paymentOnly = Guid.NewGuid();
+
         public Scenario()
         {
             // Eşit anlı iki sorunun Id'leri iki sağlayıcının sırasında da aynı sırada.
@@ -137,12 +203,29 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 second = Guid.NewGuid();
             } while (first.CompareTo(second) >= 0 || new SqlGuid(first).CompareTo(new SqlGuid(second)) >= 0);
             (_conflict, _purged) = (first, second);
+
+            // Onaylananlar'ın eşit anlı banka satırı ve kapanışı iki sağlayıcıda TERS sırada (S3b Karar 18): .NET'te banka satırının
+            // Id'si küçük, SQL Server'ın uniqueidentifier sırasında büyük. Birleşim sağlayıcının sırasıyla yapılmazsa SQL'de sayfa
+            // sınırında öğe kaybolur; aynı sırada üretilselerdi iki sıra ayrılmaz, yanlış birleşim de geçerdi.
+            do
+            {
+                first = Guid.NewGuid();
+                second = Guid.NewGuid();
+            } while (first.CompareTo(second) >= 0 || new SqlGuid(first).CompareTo(new SqlGuid(second)) <= 0);
+            (_mergeBank, _mergeClosed) = (first, second);
         }
+
+        /// <summary>Üçüncü kiracı: yalnız banka ödemesiyle banka lisansı olan lisansın sahibi.</summary>
+        public Guid PaymentOnlyTenant => _tenant3;
+
+        /// <summary>Üçüncü kiracının bağlantısız, <c>Since</c>'siz, banka ödemeli lisansı.</summary>
+        public Guid PaymentOnlyLicense => _paymentOnly;
 
         private DateTimeOffset ProposedAt => _now.AddHours(-5);
         private DateTimeOffset TieAt => _now.AddHours(-3);
         private DateTimeOffset DeclinedAt => _now.AddHours(-2);
         private DateTimeOffset LastSync => _now.AddMinutes(-20);
+        private DateTimeOffset MergeAt => _now.AddHours(-2);
 
         private static string Letters(int length) =>
             new(Enumerable.Range(0, length).Select(_ => (char)('a' + Random.Shared.Next(26))).ToArray());
@@ -240,27 +323,173 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             AddStep(db, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.RetryExhausted);
             AddStep(db, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.SessionLive);
             AddStep(db, PaymentShipmentStepState.Closed, PaymentShipmentStepReason.ModeOff);
+            SeedApprovedSources(db);
             await db.SaveChangesAsync();
+        }
+
+        /// <summary>S3b (Görev 15): ikinci kiracının banka lisansında Onaylananlar'ın iki kaynağı ve üçüncü kiracının banka ödemeli
+        /// lisansı (sınıf özeti). İlk kiracının verisine dokunmaz: S3a'nın beklentileri aynı kalır.</summary>
+        private void SeedApprovedSources(LicenseDbContext db)
+        {
+            db.Customers.Add(new Customer { Id = _tenant2, Email = $"t-{_tenant2:N}@example.invalid", CreatedAt = _now });
+            db.Licenses.Add(new License
+            {
+                Id = _merge, CustomerId = _tenant2, LicenseKey = $"bt-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+                IssuedAt = _now.AddDays(-50), ExpiresAt = _now.AddDays(30), BankQuestionsEnabled = true,
+                BankQuestionsSince = _now.AddDays(-3),
+            });
+            db.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = _merge, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+                Status = ObifinConnectionStatus.Verified, LastPolledAt = _now.AddMinutes(-10), CreatedAt = _now, UpdatedAt = _now,
+            });
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = _mergeCustomer, LicenseId = _merge, Platform = "instagram", Username = _mergeUsername, UpdatedAt = _now,
+            });
+
+            // T'de banka satırı, hareketi duruyor: aynı hareketin geri alınmış eski satırı (Rejected) ve onaylı yenisi; karar satırı
+            // Approved, ödemesi yenisi. Onaylayan sahip (Confirmed), kargo adımlarının en acili Waiting.
+            AddMergeTransfer(db, _mergeBank, MergeAt.AddMinutes(-30), 210m, PaymentMatchDecision.Approved, MergeAt, _mergeBankPayment,
+                m =>
+                {
+                    m.ProposedWpfCustomerId = _mergeCustomer;
+                    m.Status = PaymentMatchStatus.ConfirmedByHuman;
+                    m.Layer = PaymentMatchLayer.UsernameInDescription;
+                    m.ActualWpfCustomerId = _mergeCustomer;
+                    m.DecisionRevision = 4;
+                });
+            AddBankPayment(db, _mergeRejectedPayment, _mergeBank, 210m, MergeAt.AddMinutes(-30), _mergeCustomer,
+                PaymentApprovalSource.BankHuman, PaymentStatus.Rejected, MergeAt.AddMinutes(-20), 1);
+            AddBankPayment(db, _mergeBankPayment, _mergeBank, 210m, MergeAt.AddMinutes(-30), _mergeCustomer,
+                PaymentApprovalSource.BankHuman, PaymentStatus.Approved, MergeAt, 2);
+            AddMergeEvent(db, _mergeBank, BankDecisionActions.Confirmed, BankDecisionActorKind.Owner, MergeAt);
+            AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Reverting);
+            AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Waiting);
+
+            // T'de dekonta bağlı kapanış (değerlendirme kapattı: onaylayan sistem), dekontu düz onaylı.
+            AddMergeTransfer(db, _mergeClosed, MergeAt.AddMinutes(-40), 220m, PaymentMatchDecision.ClosedByReceipt, MergeAt,
+                _mergeReceipt, m =>
+                {
+                    m.Status = PaymentMatchStatus.ConfirmedByHuman;
+                    m.ActualWpfCustomerId = _mergeCustomer;
+                });
+            db.Payments.Add(new Payment
+            {
+                Id = _mergeReceipt, LicenseId = _merge, WpfCustomerId = _mergeCustomer, PayerName = "", Amount = 220m,
+                PaidAt = MergeAt.AddMinutes(-60), ReferansNo = $"r-{_mergeReceipt:N}", Status = PaymentStatus.Approved,
+                ApprovalSource = PaymentApprovalSource.ReceiptHuman, ApprovedAt = MergeAt.AddMinutes(-50),
+                CreatedAt = MergeAt.AddMinutes(-60), UpdatedAt = MergeAt.AddMinutes(-50),
+            });
+            AddMergeEvent(db, _mergeClosed, BankDecisionActions.Evaluated, BankDecisionActorKind.System, MergeAt);
+
+            // T+1 sa otomatik onay, hareketi silinmiş (hareket ve karar satırı yok, olay yok), müşteri bağı boş; adımların en acili Bound.
+            AddBankPayment(db, _mergeDeletedPayment, _mergeDeleted, 230m, MergeAt.AddMinutes(30), null, PaymentApprovalSource.BankAuto,
+                PaymentStatus.Approved, MergeAt.AddHours(1), 1);
+            AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Closed);
+            AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Bound);
+
+            // T−1 sa ödemesiz kapanış; pencere dışında (−31 gün) onaylı banka satırı.
+            AddMergeTransfer(db, _mergeOlder, MergeAt.AddHours(-1.5), 240m, PaymentMatchDecision.ClosedByReceipt, MergeAt.AddHours(-1),
+                null, m => m.Status = PaymentMatchStatus.ConfirmedByHuman);
+            var staleAt = _now.AddDays(-31);
+            AddMergeTransfer(db, _mergeStale, staleAt.AddMinutes(-30), 250m, PaymentMatchDecision.Approved, staleAt, null, null);
+            AddBankPayment(db, Guid.NewGuid(), _mergeStale, 250m, staleAt.AddMinutes(-30), _mergeCustomer,
+                PaymentApprovalSource.BankHuman, PaymentStatus.Approved, staleAt, 1);
+
+            // Üçüncü kiracı: bağlantısız, Since'siz, bayrağı kapalı; iki geri alınmış banka satırı (BankTransactionId dolu).
+            db.Customers.Add(new Customer { Id = _tenant3, Email = $"t-{_tenant3:N}@example.invalid", CreatedAt = _now });
+            db.Licenses.Add(new License
+            {
+                Id = _paymentOnly, CustomerId = _tenant3, LicenseKey = $"bt-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+                IssuedAt = _now.AddDays(-40), ExpiresAt = _now.AddDays(30), BankQuestionsEnabled = false, BankQuestionsSince = null,
+            });
+            foreach (var n in new[] { 1, 2 })
+            {
+                var payment = Guid.NewGuid();
+                db.Payments.Add(new Payment
+                {
+                    Id = payment, LicenseId = _paymentOnly, Source = PaymentSource.Bank, Status = PaymentStatus.Rejected,
+                    ApprovalSource = PaymentApprovalSource.BankHuman, Amount = 100m * n, PaidAt = _now.AddDays(-n), PayerName = "",
+                    ReferansNo = $"bank:{payment:N}:1", BankTransactionId = Guid.NewGuid(), ApprovedAt = _now.AddDays(-n),
+                    RejectedAt = _now.AddDays(-n).AddHours(1), CreatedAt = _now.AddDays(-n), UpdatedAt = _now.AddDays(-n),
+                });
+            }
+        }
+
+        private void AddMergeTransfer(LicenseDbContext db, Guid id, DateTimeOffset occurredAt, decimal amount,
+            PaymentMatchDecision decision, DateTimeOffset decidedAt, Guid? paymentId, Action<PaymentMatch>? row)
+        {
+            db.BankTransactions.Add(new BankTransaction
+            {
+                Id = id, LicenseId = _merge, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+                BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL",
+                OccurredAt = occurredAt, Description = $"HAVALE {_mergeUsername}", TransactionCode = "FT", FetchedAt = occurredAt,
+                CounterpartyName = $"Gonderen {Letters(6)}", RawJson = $"{{\"r\":\"{Letters(8)}\"}}",
+            });
+            var match = new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = _merge, BankTransactionId = id, Status = PaymentMatchStatus.NoProposal,
+                Layer = PaymentMatchLayer.None, Decision = decision, DecisionRevision = 1, DecidedAt = decidedAt, PaymentId = paymentId,
+                DecidedVia = BankDecisionSurface.Panel, MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = occurredAt,
+                UpdatedAt = decidedAt,
+            };
+            row?.Invoke(match);
+            db.PaymentMatches.Add(match);
+        }
+
+        private void AddBankPayment(LicenseDbContext db, Guid id, Guid txId, decimal amount, DateTimeOffset paidAt, Guid? customer,
+            PaymentApprovalSource source, PaymentStatus status, DateTimeOffset approvedAt, int n) =>
+            db.Payments.Add(new Payment
+            {
+                Id = id, LicenseId = _merge, Source = PaymentSource.Bank, Status = status, ApprovalSource = source, Amount = amount,
+                PaidAt = paidAt, PayerName = "", ReferansNo = $"bank:{txId:N}:{n}", WpfCustomerId = customer, BankTransactionId = txId,
+                ApprovedAt = approvedAt, RejectedAt = status == PaymentStatus.Rejected ? approvedAt.AddMinutes(5) : null,
+                CreatedAt = approvedAt, UpdatedAt = approvedAt,
+            });
+
+        private void AddMergeEvent(LicenseDbContext db, Guid txId, string action, BankDecisionActorKind actor, DateTimeOffset at) =>
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = _merge, CreatedAt = at, TxId = txId, ActorKind = actor,
+                Surface = actor == BankDecisionActorKind.System ? BankDecisionSurface.Sink : BankDecisionSurface.Panel, Action = action,
+                RuleVersion = BankAutoApproveRule.Version,
+            });
+
+        private void AddMergeStep(LicenseDbContext db, Guid paymentId, PaymentShipmentStepState state) =>
+            db.PaymentShipmentSteps.Add(new PaymentShipmentStep
+            {
+                Id = Guid.NewGuid(), PaymentId = paymentId, LicenseId = _merge, CustomerKey = Guid.NewGuid().ToString("N"),
+                State = state, CreatedAt = _now, StateChangedAt = _now,
+            });
+
+        /// <summary>Sağlayıcının ürettiği okuyucu (üretimin bileşenleriyle; banka anahtarı üretilir).</summary>
+        public static BankTransferReader NewReader(LicenseDbContext db)
+        {
+            var bank = Options.Create(new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" });
+            var ids = new CustomerIdResolver(db);
+            var traces = new BankPaymentTraces(db);
+            return new BankTransferReader(db, new PaymentMatcher(db, bank, NullLogger<PaymentMatcher>.Instance), traces,
+                new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bank), bank);
         }
 
         public async Task<Results> RunAsync(LicenseDbContext db)
         {
             var bank = Options.Create(new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" });
-            var ids = new CustomerIdResolver(db);
-            var traces = new BankPaymentTraces(db);
-            var reader = new BankTransferReader(db, new PaymentMatcher(db, bank, NullLogger<PaymentMatcher>.Instance), traces,
-                new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bank), bank);
+            var reader = NewReader(db);
             var ct = CancellationToken.None;
             (await BankQuestionGate.ReadAsync(db, _license, bank.Value, ct)).State
+                .Should().Be(BankQuestionState.Enabled, "ön koşul");
+            (await BankQuestionGate.ReadAsync(db, _merge, bank.Value, ct)).State
                 .Should().Be(BankQuestionState.Enabled, "ön koşul");
             var owner = new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
             var staff = new BankActor(BankDecisionActorKind.Staff, _operator, BankDecisionSurface.Panel);
 
-            async Task<IReadOnlyList<BankTransferPage>> PagesAsync(string state, int take, BankActor actor)
+            async Task<IReadOnlyList<BankTransferPage>> PagesAsync(Guid license, string state, int take, BankActor actor)
             {
-                var pages = new List<BankTransferPage> { await reader.ListAsync(_license, state, null, take, actor, ct) };
-                while (pages[^1].NextCursor is { } cursor)
-                    pages.Add(await reader.ListAsync(_license, state, cursor, take, actor, ct));
+                var pages = new List<BankTransferPage> { await reader.ListAsync(license, state, null, take, actor, ct) };
+                while (pages[^1].NextCursor is { } cursor && pages.Count < 20)
+                    pages.Add(await reader.ListAsync(license, state, cursor, take, actor, ct));
                 return pages;
             }
 
@@ -270,12 +499,17 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 await reader.CountAsync(_license, staff: true, _now, ct),
                 await reader.LicenseCountAsync(_bankless, _now, ct),
                 await reader.LicenseCountAsync(_license, _now, ct),
-                await PagesAsync("awaiting", 2, owner),
+                await PagesAsync(_license, "awaiting", 2, owner),
                 await reader.ListAsync(_license, "unmatched", null, 50, owner, ct),
-                await PagesAsync("dismissed", 1, owner),
-                await PagesAsync("approved", 2, owner),
+                await PagesAsync(_license, "dismissed", 1, owner),
+                await PagesAsync(_license, "approved", 2, owner),
                 await reader.ListAsync(_license, "approved", null, 50, staff, ct),
-                []);
+                [],
+                await PagesAsync(_merge, "approved", 1, owner),
+                await reader.CountAsync(_merge, staff: false, _now, ct),
+                await reader.BankLicenseAsync(_tenant3, ct),
+                await reader.LicenseCountAsync(_paymentOnly, _now, ct),
+                await BankTransferReader.BankLicenses(db).Where(l => l.CustomerId == _tenant3).Select(l => l.Id).ToListAsync(ct));
             var viewed = (await db.BankDecisionEvents.AsNoTracking()
                     .Where(e => e.LicenseId == _license && e.Action == BankDecisionActions.ListViewed)
                     .ToListAsync())
@@ -329,7 +563,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             (purged.Description, purged.DescriptionPurged).Should().Be(((string?)null, true));
 
             var declined = r.Unmatched.Items.Should().ContainSingle().Subject;
-            (declined.Id, declined.DecisionRevision).Should().Be((_declined, 2));
+            (declined.Id, declined.DecisionRevision).Should().Be((_declined, (int?)2));
             declined.Candidates.Should().BeEmpty();
             declined.Requests!.Rows.Should().BeEmpty();
             declined.Requests.Receipts.Select(x => (x.PaymentId, x.Customer)).Should().Equal(
@@ -349,6 +583,56 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 ("approved", BankDecisionActorKind.Owner, null), ("approved", BankDecisionActorKind.Staff, _operator));
             r.Viewed[0].TxIds.Should().Equal(_proposed, _conflict);
             r.Viewed[7].TxIds.Should().Equal(_h47);
+
+            // S3b (Görev 15): panel lisansının banka ödemesi kolu, Onaylananlar'ın sayacı.
+            r.PaymentOnlyBankLicense.Should().Be(_paymentOnly, "bağlantısız ve Since'siz, banka ödemeli lisans banka lisansıdır");
+            r.PaymentOnlyLicenses.Should().Equal(new[] { _paymentOnly }, "EXISTS: iki banka ödemesi lisansı çoğaltmaz");
+            r.PaymentOnlyCount.Should().Be(new BankCountDto(Enabled: false, Stopped: false, Revertable: false, Awaiting: 0,
+                Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+                "geri alınmış banka satırları Onaylananlar'da yok");
+            (r.MergeCount.Enabled, r.MergeCount.Revertable).Should().Be((true, true));
+        }
+
+        /// <summary>Onaylananlar'ın iki kaynağının birleşimi (S3b Karar 18), bir sağlayıcının sonucu: T+1 sa hareketi silinmiş otomatik
+        /// onay, T'de eşit anlı banka satırı ve kapanış SAĞLAYICININ Guid sırasıyla (SQL Server'da banka satırı önce, .NET'te kapanış),
+        /// T−1 sa ödemesiz kapanış; 1'lik sayfalarda kayıp ve tekrar yok, imleç (onay anı, hareket Id'si). Pencere dışı ve geri alınmış
+        /// banka satırı yok; aynı hareketin eski satırı öğeyi çoğaltmaz (sol birleşimler hareket ve karar satırı başına tek).</summary>
+        public void AssertMerged(IReadOnlyList<BankTransferPage> pages, bool relational)
+        {
+            var tied = relational ? new[] { _mergeBank, _mergeClosed } : new[] { _mergeClosed, _mergeBank };
+            var expected = new[] { _mergeDeleted }.Concat(tied).Append(_mergeOlder).ToList();
+            var because = relational ? "SQL Server'ın uniqueidentifier sırası" : "InMemory'nin Guid.CompareTo sırası";
+            pages.SelectMany(p => p.Items.Select(i => i.Id)).Should().Equal(expected, "{0}; sayfa sınırında kayıp ve tekrar yok",
+                because);
+            pages.Should().HaveCount(4).And.AllSatisfy(p => p.Items.Should().ContainSingle());
+            foreach (var page in pages.SkipLast(1))
+                page.NextCursor.Should().Be(TickCursor.Encode(page.Items[0].DecidedAt!.Value, page.Items[0].Id));
+            pages[^1].NextCursor.Should().BeNull();
+
+            var items = pages.SelectMany(p => p.Items).ToDictionary(i => i.Id);
+            var customer = new BankCustomerRef(_mergeCustomer.ToString("N"), _mergeUsername, "instagram");
+            var description = BankDescriptionMasker.Mask($"HAVALE {_mergeUsername}");
+            items[_mergeDeleted].Should().BeEquivalentTo(new BankTransferItem(_mergeDeleted, null, "autoapproved", 230m,
+                MergeAt.AddMinutes(30), IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: null,
+                ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
+                DecidedAt: MergeAt.AddHours(1), ApprovalSource: "bankauto", ApprovedBy: null, PaymentId: _mergeDeletedPayment,
+                Customer: null, TransactionDeleted: true, ShipmentState: "bound"), "hareketi silinmiş: yalnız ödeme alanları");
+            items[_mergeBank].Should().BeEquivalentTo(new BankTransferItem(_mergeBank, 4, "approved", 210m,
+                MergeAt.AddMinutes(-30), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: customer,
+                ManualCustomer: null, Layer: "usernameindescription", Candidates: [], AskReasons: [], Requests: null,
+                DismissReason: null, DecidedAt: MergeAt, ApprovalSource: "bankhuman", ApprovedBy: "owner",
+                PaymentId: _mergeBankPayment, Customer: customer, TransactionDeleted: false, ShipmentState: "waiting"));
+            items[_mergeClosed].Should().BeEquivalentTo(new BankTransferItem(_mergeClosed, 1, "closedbyreceipt", 220m,
+                MergeAt.AddMinutes(-40), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: null,
+                ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
+                DecidedAt: MergeAt, ApprovalSource: "receipthuman", ApprovedBy: "system", PaymentId: _mergeReceipt,
+                Customer: customer, TransactionDeleted: false, ShipmentState: null));
+            items[_mergeOlder].Should().BeEquivalentTo(new
+            {
+                DecisionRevision = (int?)1, Decision = "closedbyreceipt", Amount = 240m, DecidedAt = (DateTimeOffset?)MergeAt.AddHours(-1),
+                ApprovalSource = (string?)null, ApprovedBy = (string?)null, PaymentId = (Guid?)null, Customer = (BankCustomerRef?)null,
+                TransactionDeleted = false, ShipmentState = (string?)null,
+            });
         }
 
         private void AddLicense(LicenseDbContext db, Guid id, DateTimeOffset issuedAt, bool flag, DateTimeOffset? since) =>

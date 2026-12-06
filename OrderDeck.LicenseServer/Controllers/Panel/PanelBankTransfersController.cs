@@ -16,13 +16,14 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <summary>
 /// Banka havalesi soruları: liste, sayaç, "Başka müşteri" seçicisi, seçilen kişinin istekleri, karar uçları ("Hayır", "Müşteri
 /// ödemesi değil", "Geri aç", "Evet") ve geri alma (banka havalesi spec'i 2026-10-10 §3, §6, §2.7, §4.2, §4.4, §11.2, §11.3, §12; S3a
-/// planı Görev 15-17, Karar 5, 6, 16-19; S3b planı Görev 7, 12, Karar 4-7, 13, 14, 16). Panel ve WPF aynı uçları Bearer-Customer
-/// jetonuyla çağırır. Okumayı <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>, kararları ve geri
-/// almayı <see cref="BankPaymentDecisionService"/> yapar.
+/// planı Görev 15-17, Karar 5, 6, 16-19; S3b planı Görev 7, 12, 13, 15, Karar 4-7, 13-16, 18, 19, 23). Panel ve WPF aynı uçları
+/// Bearer-Customer jetonuyla çağırır. Okumayı <see cref="BankTransferReader"/>, müşteri aramasını <see cref="BankCustomerSearch"/>,
+/// kararları ve geri almayı <see cref="BankPaymentDecisionService"/> yapar.
 /// <list type="bullet">
 ///   <item><c>GET ?state=awaiting|unmatched|approved|dismissed&amp;cursor=&amp;take=50</c> — <c>awaiting</c> ve <c>unmatched</c>
-///   en eskiden (<c>OccurredAt</c>), <c>dismissed</c> en yeniden, <c>approved</c> karar anı (<c>DecidedAt</c>) en yeniden; eşitlikte
-///   hareket Id'si, <c>TickCursor</c> imleci (Karar 19). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi verir, sayfanın her
+///   en eskiden (<c>OccurredAt</c>), <c>dismissed</c> en yeniden, <c>approved</c> onay anı en yeniden (banka ödemesinde
+///   <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>; S3b Karar 18); eşitlikte hareket Id'si, <c>TickCursor</c> imleci
+///   (Karar 19; S3a'nın biçimi). <c>take</c> 1-50'ye kırpılır: §6 yalnız varsayılan 50'yi verir, sayfanın her
 ///   satırı önerinin istekleri, izleri ve adayları için ayrı okumalar ister; daha büyük sayfa yalnız yanıtı uzatırdı. Geçersiz ya da
 ///   eksik <c>state</c> 400 <c>invalid-state</c>.</item>
 ///   <item><c>GET count</c> — sayaç (§6): her hâlde döner, okuma denetimi yazmaz.</item>
@@ -54,7 +55,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// </list>
 /// <para><b>Üç hâl (§2.7).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız <c>enabled</c>'da dolar;
 /// <c>stopped</c> ve <c>off</c>'ta boş sayfa döner (409 yalnız karar uçlarında). Onaylananlar her hâlde açıktır (geri alma oradan),
-/// <c>enabled</c> değilken yalnız ödeme alanlarıyla: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler dönmez.
+/// <c>enabled</c> değilken yalnız ödeme alanlarıyla: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler dönmez;
+/// Onaylananlar'ın ödeme alanları (müşteri, kaynak, onaylayan, ödeme, "banka hareketi silindi", kargo adımı) döner (S3b Karar 18).
 /// Seçici, <c>requests</c>, decline, dismiss, restore ve confirm karar ucudur (<see cref="BankQuestionGate.ReadAsync"/>):
 /// <c>stopped</c>'ta 409 <c>matching-stopped</c> (KVKK K-6: durdurulan bağlantının verisi işlenmez), <c>off</c>'ta 409
 /// <c>questions-off</c>. <c>DecisionLayerReady</c> false kaldıkça hiçbir lisans <c>enabled</c> olmaz: prod'da "Evet" 409
@@ -66,8 +68,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>note-not-allowed</c>, uzun not <c>note-too-long</c>. Başarı 200 <see cref="BankDecisionResultDto"/> (yeni karar ve revizyon);
 /// aynı <c>requestId</c> yinelenirse ilk yanıt döner, hiçbir şey yazılmaz. Revizyon güncel değilse satır <c>Awaiting</c> ise 409
 /// <c>stale</c>, değilse 409 <c>already-decided</c> (uzantılar <c>decision</c>, <c>decisionRevision</c>, <c>decidedVia</c>,
-/// <c>decidedAt</c>: kararın anı hareketin son olayından, Karar 5); geçersiz geçiş ve iki denemede de eşzamanlı yazı da 409
-/// <c>stale</c>. Olay aktörü <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</para>
+/// <c>decidedAt</c>: kararın anı hareketin son karar olayından, Karar 5; S3b Karar 19: karar dışı olay sayılmaz); geçersiz geçiş ve
+/// iki denemede de eşzamanlı yazı da 409 <c>stale</c>. "Geri aç" öneriyi ve sorma nedenlerini de boşaltır (S3b Karar 23). Olay
+/// aktörü <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</para>
 /// <para><b>"Evet" (§6 <c>confirm</c>; S3b planı Karar 4-7, 10; Görev 9 eki K-9a).</b> Sıra: gövde (400 <c>invalid-request</c>:
 /// <c>wpfCustomerId</c> çözülemez — dize, <c>Guid.TryParse</c> ile hex "N" ya da tireli —, revizyon ya da <c>requestId</c> yok,
 /// seçilen bir istekte Id ya da sürüm yok, Id yinelenmiş, <c>receiptPaymentId</c> varken <c>receiptStatus</c> tam olarak
@@ -92,15 +95,25 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// yoksa ya da boşsa <c>invalid-request</c>), banka lisansı (yoksa 404; bankasız kiracıda başka sorgu yok), servis
 /// (<see cref="BankPaymentDecisionService.RevertAsync"/>: hareket banka lisansında değilse 404, hareket duruyorken
 /// <c>decisionRevision</c> yoksa 400 <c>invalid-request</c>; revizyon, <c>requestId</c> ve 409'lar öbür karar uçlarının kuralı, karar
-/// katmanına girmemiş satır <c>stale</c>; personel 48 saatten eski onayı geri alamaz, 403 <c>revert-window</c>). Başarı 200
-/// <see cref="BankRevertResultDto"/> (<c>unmatched</c>, yeni revizyon, ödemenin yeni hâli, kargo alanları). İmha kaydının yapanı
-/// <see cref="DataDestruction.ActorOf"/>'tan. Prod'da karar katmanında satır olmadığı için uç verisizdir: <c>stale</c> ya da 404.</para>
-/// <para><b>Onaylananlar S3a'da yalnız <c>ClosedByReceipt</c>'tir</b> (Karar 19): son 30 gün, personelde son 48 saat (§7), karar
-/// anına göre. §6 bankadan onaylanan ödemeleri de (<c>Payment</c>, <c>ApprovalSource</c> <c>BankHuman</c>/<c>BankAuto</c>) sayar; S3a
-/// banka onayı yazmaz, onları <c>Payment</c>'tan okumak S3b'nin işidir. <c>revertable</c> aynı sorgudur.</para>
-/// <para><b>Panel lisansı (Karar 16).</b> Kiracının bağlantılı ya da <c>BankQuestionsSince</c>'i dolu lisanslarından <c>IssuedAt</c>
-/// en eskisi; süre ve iptal süzgeci yok (<see cref="PanelLicenseScope"/> süresi dolmuş lisansı dışlardı, Onaylananlar her hâlde
-/// açık). Böyle lisans yoksa sayaç <c>false</c>/0/boş, listeler ve seçici boş, <c>requests</c> 404.</para>
+/// katmanına girmemiş satır <c>stale</c>; personel 48 saatten eski onayı geri alamaz, 403 <c>revert-window</c>: kural Onaylananlar'ın
+/// personel penceresiyle tek, <see cref="BankTransferReader.InApprovedWindow"/>). Başarı 200 <see cref="BankRevertResultDto"/>
+/// (<c>unmatched</c>, yeni revizyon, ödemenin yeni hâli, kargo alanları). Hareket silinmişse (saklama işi, hesap reddi, "Kaldır ve
+/// sil") ödeme yolu koşar (S3b Görev 13, Karar 15): 200, karar ve revizyon boş (<c>DecidedVia</c> geri alanın yüzeyi; istek
+/// revizyonsuzdur, jeton <c>Payment.Status</c>); aynı onayı geri alan kaybeden ikinci istek 409 <c>already-decided</c> alır (karar ve
+/// revizyon boş, yüzey ve an hareketin son <c>Reverted</c> olayından); ödeme de olay da yoksa 404. İmha kaydının yapanı
+/// <see cref="DataDestruction.ActorOf"/>'tan. Prod'da karar katmanında satır ve banka kaynaklı ödeme olmadığı için uç verisizdir:
+/// <c>stale</c> ya da 404.</para>
+/// <para><b>Onaylananlar (S3b Karar 18; S3a Karar 19'un genişlemesi).</b> İki kaynak, tek imleç: bankadan onaylanan ödemeler
+/// (<c>Payment</c>: <c>Approved</c> ∧ <c>ApprovalSource</c> <c>BankHuman</c>/<c>BankAuto</c>; hareketi silinmiş olan da, yalnız ödeme
+/// alanları ve "banka hareketi silindi" notuyla, revizyonsuz) ve <c>ClosedByReceipt</c> satırları; son 30 gün, personelde son 48
+/// saat (§7), onay anına göre. Öğe ödemenin kaynağını, onaylayanı (hareketin son karar olayının aktörü), ödemeyi, ödemenin
+/// müşterisini, hareketin silindiğini ve en acil kargo adımını taşır. <c>revertable</c> aynı sorgulardır. Eşleşmeyenler'de elle
+/// eşlenmiş satır yöneticinin seçtiği müşteriyi önerinin yanında taşır (<c>manualCustomer</c>, S3b Karar 2).</para>
+/// <para><b>Panel lisansı (S3a Karar 16; S3b Karar 18).</b> Kiracının bağlantılı, <c>BankQuestionsSince</c>'i dolu ya da banka
+/// ödemesi olan lisanslarından <c>IssuedAt</c> en eskisi; süre ve iptal süzgeci yok (<see cref="PanelLicenseScope"/> süresi dolmuş
+/// lisansı dışlardı, Onaylananlar her hâlde açık). Tanım dekont onayının banka lisansıyla tektir
+/// (<see cref="BankTransferReader.BankLicenses"/>). Böyle lisans yoksa sayaç <c>false</c>/0/boş, listeler ve seçici boş,
+/// <c>requests</c> 404.</para>
 /// <para><b>Okuma denetimi (Karar 18; §6, §12).</b> Liste en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı
 /// yazılır (aktör, personel Id'si, yüzey, durum, listelenen hareket Id'leri; <see cref="BankActor.From"/>); boş sayfa, sayaç,
 /// seçici ve <c>requests</c> yazmaz (hareket metni ve IBAN döndürmezler). Kod ve metinler, maskeleme ve alan kuralları

@@ -1,3 +1,4 @@
+using System.Data.SqlTypes;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -11,39 +12,56 @@ using OrderDeck.LicenseServer.Services.Pagination;
 namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>
-/// Havale listesi ve sayacı (banka havalesi spec'i 2026-10-10 §6, §2.7, §4.4, §5.2, §12; S3a planı Görev 15, Karar 16-19): panel ucu
-/// (<c>PanelBankTransfersController</c>) ve <c>sales/state</c>'in <c>bank</c> alanı okur. Tek yazımı okuma denetimidir
-/// (<see cref="BankDecisionActions.ListViewed"/>); öbür okumalar izlemesizdir, çağıranın bağlamına izlenen satır bırakmaz.
-/// <see cref="BankHasher"/> istemez: anahtarsız modülde kapı lisansı <c>stopped</c> sayar (<see cref="BankQuestionGate"/>), sayaç
-/// ve Onaylananlar yine döner.
+/// Havale listesi ve sayacı (banka havalesi spec'i 2026-10-10 §6, §2.7, §4.4, §5.2, §12; S3a planı Görev 15, Karar 16-19; S3b planı
+/// Görev 15, Karar 2, 18, 19): panel ucu (<c>PanelBankTransfersController</c>) ve <c>sales/state</c>'in <c>bank</c> alanı okur. Tek
+/// yazımı okuma denetimidir (<see cref="BankDecisionActions.ListViewed"/>); öbür okumalar izlemesizdir, çağıranın bağlamına izlenen
+/// satır bırakmaz. <see cref="BankHasher"/> istemez: anahtarsız modülde kapı lisansı <c>stopped</c> sayar
+/// (<see cref="BankQuestionGate"/>), sayaç ve Onaylananlar yine döner.
 ///
-/// <para><b>Panel lisansı (Karar 16).</b> Kiracının bağlantılı (<c>ObifinConnection</c>) ya da <c>BankQuestionsSince</c>'i dolu
-/// (bayrak bir kez açılmış) lisanslarından <c>IssuedAt</c> en eskisi; süre ve iptal süzgeci yok (Onaylananlar her hâlde açık,
-/// süresi dolmuş lisansta da geri alma gerekir). Bağlantısı silinmiş, bayrağı açık lisans kapıda <c>stopped</c>'tır. Böyle lisans
-/// yoksa sayaç <c>false</c>/0/boş. <c>sales/state</c> kiracı kuralını değil isteğin kendi lisansını okur
-/// (<see cref="LicenseCountAsync"/>): aynı süzgeçle, bağlantısız ve <c>Since</c>'siz lisansta boş.</para>
+/// <para><b>Panel lisansı (S3a Karar 16; S3b Karar 18).</b> Kiracının bağlantılı (<c>ObifinConnection</c>), <c>BankQuestionsSince</c>'i
+/// dolu (bayrak bir kez açılmış) ya da banka ödemesi olan (<c>Payment.BankTransactionId</c> dolu: banka satırı ya da "Evet"le
+/// onaylanmış dekont, geri alınmışı dahil) lisanslarından <c>IssuedAt</c> en eskisi; süre ve iptal süzgeci yok (Onaylananlar her
+/// hâlde açık, süresi dolmuş lisansta da geri alma gerekir). Banka ödemesi kolu bir EXISTS'tir (lisansı ödeme sayısınca çoğaltmaz;
+/// filtreli indeks <c>(LicenseId, BankTransactionId)</c> karşılar). Tanım tek yerdedir (<see cref="BankLicenses"/>; kontrolcü kararı
+/// K-15a): dekont onayının "banka lisansı mı" okuması da onu kullanır, ikisi ayrışamaz. Bağlantısı silinmiş, bayrağı açık lisans
+/// kapıda <c>stopped</c>'tır. Böyle lisans yoksa sayaç <c>false</c>/0/boş. <c>sales/state</c> kiracı kuralını değil isteğin kendi
+/// lisansını okur (<see cref="LicenseCountAsync"/>): aynı tanımla; bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta boş.</para>
 ///
 /// <para><b>Sayaç (§6, Karar 17).</b> Hâl kapıdan (<see cref="BankQuestionGate.ReadAsync"/>). <c>awaiting</c>, <c>unmatched</c> ve
 /// <c>stuckCount</c> yalnız <c>enabled</c>'da sayılır (soru listeleri öbür hâllerde boştur). <c>stuckCount</c> =
 /// <see cref="BankEvaluationQueue.Pending"/> (taramanın 1b'siyle aynı sorgu; çekimi <see cref="BankMatchSweepJob.FetchGrace"/>'ten
 /// eski). <c>lastBankDataAt</c> bağlantının son çekimi ile etkin hesapların banka senkronunun en eskisi; girdilerden biri boşsa
 /// boş (veri yok = bayat). <c>feedStale</c> = <c>enabled</c> ∧ (boş ∨ <see cref="BankOptions.StaleFeedAfter"/>'dan eski ∨
-/// takılı hareket var): eşik sunucu ayarıdır, istemci sabit yazmaz. <c>revertable</c> Onaylananlar'ın aynı sorgusudur, rol
-/// penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, üç hâlde de sayılır (kart kill switch'te
-/// de görünür; S3b'ye dek adım yok, 0).</para>
+/// takılı hareket var): eşik sunucu ayarıdır, istemci sabit yazmaz. <c>revertable</c> Onaylananlar'ın iki kaynağının aynı
+/// sorgularıdır (EXISTS), rol penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, üç hâlde de
+/// sayılır (kart kill switch'te de görünür).</para>
 ///
 /// <para><b>Liste (§6, Karar 18-19).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız
-/// <c>enabled</c>'da dolar; öbür hâllerde boş sayfa. Onaylananlar (<c>approved</c>) S3a'da yalnız <c>ClosedByReceipt</c>'tir: karar
-/// anı (<c>DecidedAt</c>; dekont ya da elle bağın anı, Karar 5) son 30 günde, personelde son 48 saatte (§7); bankadan onaylanan
-/// ödemeleri <c>Payment</c>'tan okumak S3b'nin işidir. Sıralar: <c>awaiting</c>/<c>unmatched</c> <c>OccurredAt</c> artan,
-/// <c>dismissed</c> <c>OccurredAt</c> azalan, <c>approved</c> <c>DecidedAt</c> azalan; eşitlikte hareket Id'si, imleç
-/// <see cref="TickCursor"/> (<c>UpdatedAt</c> saklama işiyle ilerler, sıra anahtarı olamaz). <c>enabled</c> değilken Onaylananlar
-/// yalnız ödeme alanlarıyla döner: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler yoktur (§2.7).</para>
+/// <c>enabled</c>'da dolar; öbür hâllerde boş sayfa. Onaylananlar (<c>approved</c>) iki kaynaklı, tek imleçlidir (S3b Karar 18):
+/// bankadan onaylanan ödemeler (<c>Payment</c>: <c>Approved</c> ∧ <c>BankHuman</c>/<c>BankAuto</c>, harekete bağlı; hareket ve karar
+/// satırı sol birleşimle: hareketi silinmişse yalnız ödeme alanları ve "banka hareketi silindi") ve <c>ClosedByReceipt</c> satırları.
+/// Onay anı banka ödemesinde <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c> (dekont ya da elle bağın anı, Karar 5); son
+/// 30 günde, personelde son 48 saatte (§7; pencere <see cref="ApprovedWindowStart"/>, geri alma ucunun personel penceresiyle tek
+/// kural). Sıralar: <c>awaiting</c>/<c>unmatched</c> <c>OccurredAt</c> artan, <c>dismissed</c> <c>OccurredAt</c> azalan,
+/// <c>approved</c> onay anı azalan; eşitlikte hareket Id'si, imleç <see cref="TickCursor"/> (an, hareket Id'si; S3a'nın biçimi, açık
+/// panelin eski imleci aynı sırayı sürdürür; <c>UpdatedAt</c> saklama işiyle ilerler, sıra anahtarı olamaz). Onaylananlar'ın iki
+/// kaynağı ayrı sorgularda sayfa boyu + 1 okunur ve bellekte sağlayıcının Guid sırasıyla birleşir (<see cref="GuidOrder"/>:
+/// ilişkiselde SQL Server'ın <c>uniqueidentifier</c> sırası, InMemory'de <see cref="Guid.CompareTo(Guid)"/>): kaynakların kendi sırası
+/// ve imleç süzgeci sağlayıcınınkidir, başka sırayla birleşen sayfa sınırında öğe kaybeder ya da yineler. <c>enabled</c> değilken
+/// Onaylananlar yalnız ödeme alanlarıyla döner: hareket metni, maskeli IBAN, öneri, nedenler, adaylar ve istekler yoktur (§2.7);
+/// Onaylananlar'ın ödeme alanları (aşağıda) döner.</para>
 ///
 /// <para><b>Alanlar (§6, §12).</b> Açıklama maskelenir (<see cref="BankDescriptionMasker.Mask"/>; kayıtta zaten maskelidir, maske
 /// idempotenttir), silinmişse boş ve "silindi" işaretli; IBAN yalnız saklı maskesiyle. Gönderen adı, IBAN ve vergi özeti ve RawJson
 /// sorguya bile girmez (aday hesabının hareketi dışında: eşleştirici hareketin tamamını okur, tele hiçbiri yazılmaz). Müşteri
-/// projeksiyon Id'sinin hex'i, kullanıcı adı ve platformuyla döner; silinmiş müşterinin kullanıcı adı dönmez.</para>
+/// projeksiyon Id'sinin hex'i, kullanıcı adı ve platformuyla döner; silinmiş müşterinin kullanıcı adı dönmez. Eşleşmeyenler'de elle
+/// eşlenmiş satır (karar anı dolu, dekontu yok; S3b Karar 2) yöneticinin seçtiği müşteriyi (<c>ActualWpfCustomerId</c>) önerinin
+/// yanında taşır (<c>manualCustomer</c>; KVKK boşalttıysa boş); öbür satırlarda ve listelerde boş. Onaylananlar'ın ödeme alanları
+/// (S3b Karar 18; <c>enabled</c> değilken de): ödemenin onay kaynağı (<c>ClosedByReceipt</c>'te dekontunki), onaylayan (hareketin son
+/// karar olayının aktörü, <see cref="BankDecisionActions.DecisionActions"/>: karar dışı olay sayılmaz; Karar 19), ödeme, ödemenin
+/// müşterisi (<c>Payment.WpfCustomerId</c>; karar satırının <c>ActualWpfCustomerId</c>'si değil: KVKK'nın boşalttığı bağı geri
+/// getirmezdi), hareketin silindiği ve ödemenin en acil kargo adımının hâli (<see cref="MostUrgentState"/>); onaylayan ve kargo
+/// sayfa başına iki toplu okumadan (<see cref="ApprovalsAsync"/>). Revizyon yalnız hareketi silinmiş banka ödemesinde boştur.</para>
 ///
 /// <para><b>Nedenler ve dekont (Karar 19, §4.4).</b> Kodlar satırın <c>AskReasons</c>'ından (madde 11 ve "Hayır" onu değiştirir),
 /// metin değişkenleri (<c>requested</c>, dekontun müşterisinin kullanıcı adı) ve dekont adayı hareketin son
@@ -98,18 +116,37 @@ public sealed class BankTransferReader(
 
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
 
-    /// <summary>Kiracının panel lisansı (sınıf özeti, Karar 16); yoksa null.</summary>
+    /// <summary>SQL Server'ın <c>uniqueidentifier</c> sırası (<see cref="SqlGuid"/>; .NET'in <see cref="Guid.CompareTo(Guid)"/>'sundan
+    /// farklı: önce son altı bayt).</summary>
+    private static readonly IComparer<Guid> SqlGuidOrder =
+        Comparer<Guid>.Create((x, y) => new SqlGuid(x).CompareTo(new SqlGuid(y)));
+
+    /// <summary>Onaylananlar'ın rol penceresinin başı (tasarım §6, §7; S3b planı Karar 16, 18): personelde
+    /// <see cref="StaffApprovedWindow"/> (48 saat), sahipte <see cref="OwnerApprovedWindow"/> (30 gün) önce. Onay anı (banka ödemesinde
+    /// <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>) bundan eski değilse onay pencerededir (<see cref="InApprovedWindow"/>):
+    /// liste ve sayacın <c>revertable</c>'ı bu sınırla sorgular (<c>an &gt;= başı</c>), geri alma ucunun personel penceresi
+    /// (<c>BankPaymentDecisionService</c>, 403 <c>revert-window</c>) aynı kuralı okur. Ayrı hesaplansalar personelde düğme görünür ama uç
+    /// 403 verirdi.</summary>
+    public static DateTimeOffset ApprovedWindowStart(bool staff, DateTimeOffset now) =>
+        now - (staff ? StaffApprovedWindow : OwnerApprovedWindow);
+
+    /// <summary>Onay anı rol penceresinde mi (<see cref="ApprovedWindowStart"/>, sınır dahil; listenin ve sayacın sorgusundaki
+    /// yüklemle aynı). Anı bilinmeyen onay pencerede değildir (temkinli: liste onu göstermez, personel onu geri alamaz).</summary>
+    public static bool InApprovedWindow(DateTimeOffset? approvedAt, bool staff, DateTimeOffset now) =>
+        approvedAt is { } at && at >= ApprovedWindowStart(staff, now);
+
+    /// <summary>Kiracının panel lisansı (sınıf özeti, "Panel lisansı"); yoksa null.</summary>
     public Task<Guid?> BankLicenseAsync(Guid tenant, CancellationToken ct) =>
-        BankLicenses()
+        BankLicenses(db).AsNoTracking()
             .Where(l => l.CustomerId == tenant)
             .OrderBy(l => l.IssuedAt).ThenBy(l => l.Id)
             .Select(l => (Guid?)l.Id)
             .FirstOrDefaultAsync(ct);
 
-    /// <summary><c>sales/state</c>'in sayacı: lisansın kendi sayacı, sahip penceresiyle; bağlantısız ve <c>Since</c>'siz lisansta
-    /// null (sınıf özeti, "Panel lisansı").</summary>
+    /// <summary><c>sales/state</c>'in sayacı: lisansın kendi sayacı, sahip penceresiyle; banka lisansı değilse (bağlantısız,
+    /// <c>Since</c>'siz ve banka ödemesiz) null (sınıf özeti, "Panel lisansı").</summary>
     public async Task<BankCountDto?> LicenseCountAsync(Guid licenseId, DateTimeOffset now, CancellationToken ct) =>
-        await BankLicenses().AnyAsync(l => l.Id == licenseId, ct)
+        await BankLicenses(db).AsNoTracking().AnyAsync(l => l.Id == licenseId, ct)
             ? await CountAsync(licenseId, staff: false, now, ct)
             : null;
 
@@ -121,12 +158,14 @@ public sealed class BankTransferReader(
         var options = bank.Value;
         var state = (await BankQuestionGate.ReadAsync(db, license, options, ct)).State;
         var enabled = state == BankQuestionState.Enabled;
-        var awaiting = enabled ? await Rows(license, AwaitingState, staff, now).CountAsync(ct) : 0;
-        var unmatched = enabled ? await Rows(license, UnmatchedState, staff, now).CountAsync(ct) : 0;
+        var awaiting = enabled ? await Decided(license, PaymentMatchDecision.Awaiting).CountAsync(ct) : 0;
+        var unmatched = enabled ? await Decided(license, PaymentMatchDecision.Unmatched).CountAsync(ct) : 0;
         var stuck = enabled
             ? await BankEvaluationQueue.Pending(db, options, now).CountAsync(t => t.LicenseId == license, ct)
             : 0;
-        var revertable = await Approved(license, staff, now).AnyAsync(ct);
+        // Onaylananlar'ın iki kaynağı, listenin sorgularıyla ve rol penceresiyle (Karar 18): önce bugünkü kapanış sorgusu.
+        var since = ApprovedWindowStart(staff, now);
+        var revertable = await ApprovedClosures(license, since).AnyAsync(ct) || await ApprovedPayments(license, since).AnyAsync(ct);
         var lastBankDataAt = await LastBankDataAtAsync(license, ct);
         var shippingPending = await db.PaymentShipmentSteps.AsNoTracking()
             .CountAsync(s => s.LicenseId == license
@@ -160,7 +199,10 @@ public sealed class BankTransferReader(
         var rows = await PageAsync(licenseId, state, cursor, take + 1, actor.Kind == BankDecisionActorKind.Staff, now, ct);
         var hasMore = rows.Count > take;
         if (hasMore) rows.RemoveAt(rows.Count - 1);
-        var items = enabled ? await DetailedAsync(licenseId, state, rows, now, ct) : rows.Select(PaymentFieldsOnly).ToList();
+        var approvals = state == ApprovedState ? await ApprovalsAsync(licenseId, rows, ct) : null;
+        var items = enabled
+            ? await DetailedAsync(licenseId, state, rows, approvals, now, ct)
+            : await PaymentFieldsOnlyAsync(licenseId, rows, approvals ?? Approvals.None, ct);
         if (items.Count > 0) await AuditAsync(licenseId, state, items, actor, now, ct);
         return new BankTransferPage(items,
             hasMore ? TickCursor.Encode(state == ApprovedState ? rows[^1].DecidedAt!.Value : rows[^1].OccurredAt, rows[^1].TxId)
@@ -213,32 +255,46 @@ public sealed class BankTransferReader(
         return await ReceiptCandidatesFromAsync(licenseId, person, amount, occurredAt, evaluation, eventReceipts, ct);
     }
 
-    /// <summary>Banka lisansları (sınıf özeti, "Panel lisansı"): bağlantılı ya da <c>Since</c>'i dolu; süre ve iptal süzgeci yok.</summary>
-    private IQueryable<License> BankLicenses() =>
-        db.Licenses.AsNoTracking()
-            .Where(l => l.BankQuestionsSince != null || db.ObifinConnections.Any(c => c.LicenseId == l.Id));
+    /// <summary>
+    /// Banka lisansları (sınıf özeti, "Panel lisansı"; S3a Karar 16, S3b Karar 18; kontrolcü kararı K-15a: tek tanım): bağlantılı,
+    /// <c>Since</c>'i dolu ya da banka ödemesi olan (<c>Payment.BankTransactionId</c> dolu; EXISTS, filtreli indeks
+    /// <c>(LicenseId, BankTransactionId)</c> karşılar); süre ve iptal süzgeci yok. Panelin ve <c>sales/state</c>'in lisansı ile dekont
+    /// onayının "banka lisansı mı" okuması (<c>BankPaymentDecisionService.ApproveReceiptAsync</c>) bunu kullanır: ayrı tanımlarda
+    /// banka ödemesi olan ama <c>Since</c>'i ve bağlantısı olmayan lisansta dekont onayı Aynı/Ayrı aramasını atlar, para iki kez
+    /// onaylanabilirdi. Birleştirilebilir sorgudur ve izleme işleci taşımaz: dekont onayı onu izlenen sorgusunun içinde alt sorgu olarak
+    /// okur (alt sorgudaki <c>AsNoTracking</c> bütün sorguyu izlemesiz yapar, dekontun <c>Status</c> jetonu kaybolurdu); çağıran
+    /// gerekirse dış sorguda izlemeyi kapatır.
+    /// </summary>
+    public static IQueryable<License> BankLicenses(LicenseDbContext db) =>
+        db.Licenses.Where(l => l.BankQuestionsSince != null
+                               || db.ObifinConnections.Any(c => c.LicenseId == l.Id)
+                               || db.Payments.Any(p => p.LicenseId == l.Id && p.BankTransactionId != null));
 
-    /// <summary>Durumun satırları; Onaylananlar rol penceresiyle (<see cref="Approved"/>).</summary>
-    private IQueryable<PaymentMatch> Rows(Guid license, string state, bool staff, DateTimeOffset now) => state switch
-    {
-        AwaitingState => Decided(license, PaymentMatchDecision.Awaiting),
-        UnmatchedState => Decided(license, PaymentMatchDecision.Unmatched),
-        DismissedState => Decided(license, PaymentMatchDecision.Dismissed),
-        ApprovedState => Approved(license, staff, now),
-        _ => throw new ArgumentOutOfRangeException(nameof(state), state, null),
-    };
-
+    /// <summary>Soru listesinin (ve sayacın) satırları: lisansta verilen kararda.</summary>
     private IQueryable<PaymentMatch> Decided(Guid license, PaymentMatchDecision decision) =>
         db.PaymentMatches.AsNoTracking().Where(m => m.LicenseId == license && m.Decision == decision);
 
-    /// <summary>Onaylananlar (S3a'da yalnız <c>ClosedByReceipt</c>, Karar 19): karar anı rol penceresinde. <c>revertable</c> da
-    /// bunu sorar.</summary>
-    private IQueryable<PaymentMatch> Approved(Guid license, bool staff, DateTimeOffset now)
-    {
-        var since = now - (staff ? StaffApprovedWindow : OwnerApprovedWindow);
-        return db.PaymentMatches.AsNoTracking()
+    /// <summary>Onaylananlar'ın dekonta bağlı kaynağı (sınıf özeti, "Liste"; S3a Karar 19): <c>ClosedByReceipt</c>, karar anı
+    /// <paramref name="since"/>'ten (<see cref="ApprovedWindowStart"/>) eski değil. <c>revertable</c> da bunu sorar.</summary>
+    private IQueryable<PaymentMatch> ApprovedClosures(Guid license, DateTimeOffset since) =>
+        db.PaymentMatches.AsNoTracking()
             .Where(m => m.LicenseId == license && m.Decision == PaymentMatchDecision.ClosedByReceipt && m.DecidedAt >= since);
-    }
+
+    /// <summary>Onaylananlar'ın banka ödemesi kaynağı (sınıf özeti, "Liste"; S3b Karar 18): onaylı, banka kaynaklı (<c>BankHuman</c>,
+    /// <c>BankAuto</c>: banka satırı ya da "Evet"le onaylanan dekont), harekete bağlı (hareket silinmiş olabilir: FK yok, §13), onay
+    /// anı <paramref name="since"/>'ten (<see cref="ApprovedWindowStart"/>) eski değil. <c>BankTransactionId</c> yüklemi filtreli indeksi
+    /// <c>(LicenseId, BankTransactionId)</c> kullandırır. <c>revertable</c> da bunu sorar.</summary>
+    private IQueryable<Payment> ApprovedPayments(Guid license, DateTimeOffset since) =>
+        db.Payments.AsNoTracking()
+            .Where(p => p.LicenseId == license && p.BankTransactionId != null && p.Status == PaymentStatus.Approved
+                        && (p.ApprovalSource == PaymentApprovalSource.BankHuman
+                            || p.ApprovalSource == PaymentApprovalSource.BankAuto)
+                        && p.ApprovedAt >= since);
+
+    /// <summary>Sağlayıcının Guid sırası (sınıf özeti, "Liste"; S3b Karar 18): ilişkiselde SQL Server'ın <c>uniqueidentifier</c> sırası
+    /// (<see cref="SqlGuidOrder"/>), InMemory'de <see cref="Guid.CompareTo(Guid)"/>. Onaylananlar'ın iki kaynağının bellekteki
+    /// birleşimi bunu kullanır: kaynakların sırası ve imleç süzgeci veritabanınındır.</summary>
+    private IComparer<Guid> GuidOrder() => db.Database.IsRelational() ? SqlGuidOrder : Comparer<Guid>.Default;
 
     /// <summary>Bağlantının son çekimi ile etkin hesapların banka senkronunun en eskisi; bağlantı yoksa ya da girdilerden biri boşsa
     /// null (sınıf özeti, "Sayaç").</summary>
@@ -257,54 +313,224 @@ public sealed class BankTransferReader(
         return synced.Select(s => s!.Value).Append(lastPolled).Min();
     }
 
-    /// <summary>Sayfanın satırları, sıra ve imleçle (sınıf özeti, "Liste"); hareketin yalnız gösterilen sütunları okunur.</summary>
+    /// <summary>Sayfanın satırları, sıra ve imleçle (sınıf özeti, "Liste"); hareketin yalnız gösterilen sütunları okunur.
+    /// Onaylananlar iki kaynaklıdır (<see cref="ApprovedPageAsync"/>).</summary>
     private async Task<List<PageRow>> PageAsync(Guid license, string state, string? cursor, int take, bool staff,
         DateTimeOffset now, CancellationToken ct)
     {
-        var joined = from m in Rows(license, state, staff, now)
-                     join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
-                     where t.LicenseId == license
-                     select new { Match = m, Tx = t };
         // Anı DateTimeOffset aralığı dışındaki imleç (ör. "-1|…") de çözülemeyen sayılır: TryDecode yalnız biçime bakar, an
         // kurulamazdı (500); liste baştan başlar.
         var hasCursor = TickCursor.TryDecode(cursor, out var ticks, out var after)
                         && ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
         var at = hasCursor ? new DateTimeOffset(ticks, TimeSpan.Zero) : default;
-        var ordered = state switch
+        if (state == ApprovedState)
+            return await ApprovedPageAsync(license, hasCursor, at, after, take, ApprovedWindowStart(staff, now), ct);
+
+        var decision = state switch
         {
-            AwaitingState or UnmatchedState => (hasCursor
-                    ? joined.Where(x => x.Tx.OccurredAt > at
-                                        || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) > 0))
-                    : joined)
-                .OrderBy(x => x.Tx.OccurredAt).ThenBy(x => x.Match.BankTransactionId),
-            DismissedState => (hasCursor
+            AwaitingState => PaymentMatchDecision.Awaiting,
+            UnmatchedState => PaymentMatchDecision.Unmatched,
+            DismissedState => PaymentMatchDecision.Dismissed,
+            _ => throw new ArgumentOutOfRangeException(nameof(state), state, null),
+        };
+        var joined = from m in Decided(license, decision)
+                     join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
+                     where t.LicenseId == license
+                     select new { Match = m, Tx = t };
+        var ordered = state == DismissedState
+            ? (hasCursor
                     ? joined.Where(x => x.Tx.OccurredAt < at
                                         || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) < 0))
                     : joined)
-                .OrderByDescending(x => x.Tx.OccurredAt).ThenByDescending(x => x.Match.BankTransactionId),
-            _ => (hasCursor
-                    ? joined.Where(x => x.Match.DecidedAt < at
-                                        || (x.Match.DecidedAt == at && x.Match.BankTransactionId.CompareTo(after) < 0))
+                .OrderByDescending(x => x.Tx.OccurredAt).ThenByDescending(x => x.Match.BankTransactionId)
+            : (hasCursor
+                    ? joined.Where(x => x.Tx.OccurredAt > at
+                                        || (x.Tx.OccurredAt == at && x.Match.BankTransactionId.CompareTo(after) > 0))
                     : joined)
-                .OrderByDescending(x => x.Match.DecidedAt).ThenByDescending(x => x.Match.BankTransactionId),
-        };
+                .OrderBy(x => x.Tx.OccurredAt).ThenBy(x => x.Match.BankTransactionId);
         return await ordered
             .Take(take)
             .Select(x => new PageRow(x.Match.BankTransactionId, x.Match.DecisionRevision, x.Match.Decision,
-                x.Match.ProposedWpfCustomerId, x.Match.Layer, x.Match.AskReasons, x.Match.DismissReason, x.Match.DecidedAt,
-                x.Tx.Amount, x.Tx.OccurredAt, x.Tx.CounterpartyIbanMasked, x.Tx.Description, x.Tx.DescriptionPurgedAt))
+                x.Match.ProposedWpfCustomerId, x.Match.ActualWpfCustomerId, x.Match.Layer, x.Match.AskReasons,
+                x.Match.DismissReason, x.Match.DecidedAt, x.Tx.Amount, x.Tx.OccurredAt, x.Tx.CounterpartyIbanMasked,
+                x.Tx.Description, x.Tx.DescriptionPurgedAt, x.Match.PaymentId, null, null, false))
             .ToListAsync(ct);
     }
 
-    /// <summary><c>enabled</c> değilken Onaylananlar'ın öğesi: yalnız ödeme alanları (§2.7).</summary>
-    private static BankTransferItem PaymentFieldsOnly(PageRow row) =>
-        new(row.TxId, row.DecisionRevision, Lower(row.Decision), row.Amount, row.OccurredAt, IbanMasked: null, Description: null,
-            DescriptionPurged: false, Proposal: null, Layer: null, Candidates: [], AskReasons: [], Requests: null,
-            DismissReason: null, DecidedAt: row.DecidedAt);
+    /// <summary>
+    /// Onaylananlar'ın sayfası (sınıf özeti, "Liste"; S3b Karar 18): iki kaynak ayrı sorgularda, onay anı azalan ve hareket Id'si
+    /// azalan sırada, imleç süzgeciyle, en çok <paramref name="take"/> (çağıranın sayfa boyu + 1) satır; bellekte sağlayıcının Guid
+    /// sırasıyla (<see cref="GuidOrder"/>) birleşir ve kırpılır. Banka ödemesinde hareket ve karar satırı sol birleşimle okunur (ikisi de
+    /// hareket başına tek: satır çoğalmaz; aynı hareketin geri alınmış eski banka satırı onaylı olmadığı için kaynağa girmez): hareket
+    /// yoksa tutar ve an ödemeden, maske ve açıklama boş, "silindi" işaretli; karar satırı yoksa revizyon ve öneri boş. Dekonta bağlı
+    /// kapanışta dekont sol birleşimle (kaynak ve müşteri onun; S3a'nın ödemesiz satırında boş). Satırın onay anı
+    /// <see cref="PageRow.DecidedAt"/>'tedir.
+    /// </summary>
+    private async Task<List<PageRow>> ApprovedPageAsync(Guid license, bool hasCursor, DateTimeOffset at, Guid after, int take,
+        DateTimeOffset since, CancellationToken ct)
+    {
+        var payments = ApprovedPayments(license, since);
+        if (hasCursor)
+            payments = payments.Where(p => p.ApprovedAt < at
+                                           || (p.ApprovedAt == at && p.BankTransactionId!.Value.CompareTo(after) < 0));
+        var fromPayments = await (
+                from p in payments
+                join t in db.BankTransactions.AsNoTracking() on p.BankTransactionId equals (Guid?)t.Id into txs
+                from t in txs.DefaultIfEmpty()
+                join m in db.PaymentMatches.AsNoTracking() on p.BankTransactionId equals (Guid?)m.BankTransactionId into rows
+                from m in rows.DefaultIfEmpty()
+                orderby p.ApprovedAt descending, p.BankTransactionId descending
+                select new PageRow(
+                    p.BankTransactionId!.Value,
+                    m == null ? (int?)null : m.DecisionRevision,
+                    m == null ? (PaymentMatchDecision?)null : m.Decision,
+                    m == null ? null : m.ProposedWpfCustomerId,
+                    m == null ? null : m.ActualWpfCustomerId,
+                    m == null ? PaymentMatchLayer.None : m.Layer,
+                    m == null ? null : m.AskReasons,
+                    m == null ? null : m.DismissReason,
+                    p.ApprovedAt,
+                    t == null ? p.Amount : t.Amount,
+                    t == null ? p.PaidAt : t.OccurredAt,
+                    t == null ? null : t.CounterpartyIbanMasked,
+                    t == null ? null : t.Description,
+                    t == null ? null : t.DescriptionPurgedAt,
+                    p.Id,
+                    p.ApprovalSource,
+                    p.WpfCustomerId,
+                    t == null))
+            .Take(take)
+            .ToListAsync(ct);
 
-    /// <summary><c>enabled</c>'da sayfanın öğeleri (sınıf özeti, "Alanlar", "Nedenler ve dekont").</summary>
+        var closures = ApprovedClosures(license, since);
+        if (hasCursor)
+            closures = closures.Where(m => m.DecidedAt < at || (m.DecidedAt == at && m.BankTransactionId.CompareTo(after) < 0));
+        var fromClosures = await (
+                from m in closures
+                join t in db.BankTransactions.AsNoTracking() on m.BankTransactionId equals t.Id
+                where t.LicenseId == license
+                join p in db.Payments.AsNoTracking() on m.PaymentId equals (Guid?)p.Id into receipts
+                from p in receipts.DefaultIfEmpty()
+                orderby m.DecidedAt descending, m.BankTransactionId descending
+                select new PageRow(m.BankTransactionId, m.DecisionRevision, m.Decision, m.ProposedWpfCustomerId,
+                    m.ActualWpfCustomerId, m.Layer, m.AskReasons, m.DismissReason, m.DecidedAt, t.Amount, t.OccurredAt,
+                    t.CounterpartyIbanMasked, t.Description, t.DescriptionPurgedAt, m.PaymentId,
+                    p == null ? null : p.ApprovalSource,
+                    p == null ? null : p.WpfCustomerId,
+                    false))
+            .Take(take)
+            .ToListAsync(ct);
+
+        return fromPayments.Concat(fromClosures)
+            .OrderByDescending(r => r.DecidedAt!.Value)
+            .ThenByDescending(r => r.TxId, GuidOrder())
+            .Take(take)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Onaylananlar'ın sayfa başına okunan ekleri (sınıf özeti, "Alanlar"; S3b Karar 18, 19), iki toplu okumayla (satır başına sorgu
+    /// yok): onaylayan = hareketin son karar olayının (<see cref="BankDecisionActions.DecisionActions"/>; an, eşitlikte Id) aktörü,
+    /// <c>TxId</c>'li karar dışı olay sayılmaz (hareket silinse de olaylar kalır: FK yok); kargo = ödemenin adımlarının en acilinin hâli
+    /// (<see cref="MostUrgentState"/>). İzlemez.
+    /// </summary>
+    private async Task<Approvals> ApprovalsAsync(Guid license, IReadOnlyList<PageRow> rows, CancellationToken ct)
+    {
+        if (rows.Count == 0) return Approvals.None;
+        var txIds = rows.Select(r => r.TxId).ToList();
+        var actions = BankDecisionActions.DecisionActions.ToArray();
+        var events = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == license && e.TxId != null && txIds.Contains(e.TxId.Value) && actions.Contains(e.Action))
+            .Select(e => new { TxId = e.TxId!.Value, e.CreatedAt, e.Id, e.ActorKind })
+            .ToListAsync(ct);
+        var approvedBy = events
+            .GroupBy(e => e.TxId)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id).First().ActorKind);
+
+        var shipment = new Dictionary<Guid, PaymentShipmentStepState>();
+        var paymentIds = rows.Select(r => r.PaymentId).OfType<Guid>().Distinct().ToList();
+        if (paymentIds.Count > 0)
+        {
+            var steps = await db.PaymentShipmentSteps.AsNoTracking()
+                .Where(s => s.LicenseId == license && paymentIds.Contains(s.PaymentId))
+                .Select(s => new { s.PaymentId, s.State })
+                .ToListAsync(ct);
+            foreach (var payment in steps.GroupBy(s => s.PaymentId))
+                shipment[payment.Key] = MostUrgentState(payment.Select(s => s.State));
+        }
+        return new Approvals(approvedBy, shipment);
+    }
+
+    /// <summary>
+    /// Ödemenin kargo adımlarının en acilinin hâli (S3b planı Karar 18; S3d sözleşmesi, S3d planı Karar 28'in sırasıyla tutarlı):
+    /// karar bekleyen (<c>NeedsDecision</c>, <c>BoundNeedsDecision</c>; ikisi birlikteyse <c>NeedsDecision</c>) &gt; <c>Waiting</c> &gt;
+    /// <c>Reverting</c> &gt; <c>Bound</c> &gt; <c>Closed</c>; bilinmeyen değer en sonda. S3d bunu
+    /// <c>PaymentShipmentStepRules.MostUrgent</c> ile değiştirir (bekleyenleri nedene göre de sıralar); S3b'de adımlar pratikte
+    /// <c>Waiting</c> ya da <c>Reverting</c>'dir. En az bir hâl verilir.
+    /// </summary>
+    private static PaymentShipmentStepState MostUrgentState(IEnumerable<PaymentShipmentStepState> states) =>
+        states.OrderBy(UrgencyRank).ThenBy(s => s).First();
+
+    /// <summary><see cref="MostUrgentState"/>'in sırası: küçük değer daha acil.</summary>
+    private static int UrgencyRank(PaymentShipmentStepState state) => state switch
+    {
+        PaymentShipmentStepState.NeedsDecision or PaymentShipmentStepState.BoundNeedsDecision => 0,
+        PaymentShipmentStepState.Waiting => 1,
+        PaymentShipmentStepState.Reverting => 2,
+        PaymentShipmentStepState.Bound => 3,
+        PaymentShipmentStepState.Closed => 4,
+        _ => int.MaxValue,
+    };
+
+    /// <summary><c>enabled</c> değilken Onaylananlar'ın öğeleri (§2.7; S3b Karar 18): yalnız ödeme alanları ve Onaylananlar'ın ödeme
+    /// alanları (<see cref="WithApproval"/>; müşteri ödemenin müşterisi).</summary>
+    private async Task<List<BankTransferItem>> PaymentFieldsOnlyAsync(Guid license, IReadOnlyList<PageRow> rows,
+        Approvals approvals, CancellationToken ct)
+    {
+        var customers = await CustomerRefsAsync(license, rows.Select(r => r.CustomerId).OfType<Guid>(), ct);
+        BankCustomerRef? RefOf(Guid? id) => id is { } known ? customers[known] : null;
+        return rows.Select(row => WithApproval(PaymentFieldsOnly(row), row, approvals, RefOf)).ToList();
+    }
+
+    /// <summary><c>enabled</c> değilken öğenin ödeme alanları (§2.7): Id, revizyon, karar, tutar, an ve onay anı; öbürleri boş.</summary>
+    private static BankTransferItem PaymentFieldsOnly(PageRow row) =>
+        new(row.TxId, row.DecisionRevision, WireDecision(row), row.Amount, row.OccurredAt, IbanMasked: null, Description: null,
+            DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null,
+            DismissReason: null, DecidedAt: row.DecidedAt, ApprovalSource: null, ApprovedBy: null, PaymentId: null, Customer: null,
+            TransactionDeleted: false, ShipmentState: null);
+
+    /// <summary>Onaylananlar öğesinin ödeme alanları (sınıf özeti, "Alanlar"; S3b Karar 18), iki hâlde de: ödemenin onay kaynağı,
+    /// onaylayan, ödeme, ödemenin müşterisi (<paramref name="refOf"/>'tan), hareketin silindiği ve en acil kargo adımının hâli.</summary>
+    private static BankTransferItem WithApproval(BankTransferItem item, PageRow row, Approvals approvals,
+        Func<Guid?, BankCustomerRef?> refOf) =>
+        item with
+        {
+            ApprovalSource = row.ApprovalSource is { } source ? Lower(source) : null,
+            ApprovedBy = approvals.ApprovedBy.TryGetValue(row.TxId, out var actor) ? Lower(actor) : null,
+            PaymentId = row.PaymentId,
+            Customer = refOf(row.CustomerId),
+            TransactionDeleted = row.TransactionDeleted,
+            ShipmentState = row.PaymentId is { } paymentId && approvals.Shipment.TryGetValue(paymentId, out var step)
+                ? Lower(step)
+                : null,
+        };
+
+    /// <summary>Öğenin kararı, küçük harf: satırınki; hareketi silinmiş banka ödemesinde (karar satırı yok) ödemenin kaynağından
+    /// (<c>BankAuto</c> ⇒ <c>autoapproved</c>, değilse <c>approved</c>).</summary>
+    private static string WireDecision(PageRow row) =>
+        Lower(row.Decision ?? (row.ApprovalSource == PaymentApprovalSource.BankAuto
+            ? PaymentMatchDecision.AutoApproved
+            : PaymentMatchDecision.Approved));
+
+    /// <summary>Eşleşmeyenler'de elle eşlenmiş satırın yöneticinin seçtiği müşterisi (S3b Karar 2, 18): yalnız <c>unmatched</c>
+    /// listesinde, karar anı dolu ve dekontsuz satırda <c>ActualWpfCustomerId</c> (KVKK boşalttıysa boş); öbürlerinde boş.</summary>
+    private static Guid? ManualCustomerOf(string state, PageRow row) =>
+        state == UnmatchedState && row.DecidedAt is not null && row.PaymentId is null ? row.ActualWpfCustomerId : null;
+
+    /// <summary><c>enabled</c>'da sayfanın öğeleri (sınıf özeti, "Alanlar", "Nedenler ve dekont"); Onaylananlar'da ödeme alanlarıyla
+    /// (<paramref name="approvals"/> doluysa, <see cref="WithApproval"/>).</summary>
     private async Task<List<BankTransferItem>> DetailedAsync(Guid license, string state, IReadOnlyList<PageRow> rows,
-        DateTimeOffset now, CancellationToken ct)
+        Approvals? approvals, DateTimeOffset now, CancellationToken ct)
     {
         var evaluations = await LastEvaluationsAsync(license, rows.Select(r => r.TxId).ToList(), ct);
         var eventReceipts = await EventReceiptsAsync(license,
@@ -339,6 +565,8 @@ public sealed class BankTransferReader(
         var customers = await CustomerRefsAsync(license,
             parts.SelectMany(p => p.Candidates
                     .Concat(p.Row.ProposedWpfCustomerId is { } proposal ? new[] { proposal } : Array.Empty<Guid>())
+                    .Concat(ManualCustomerOf(state, p.Row) is { } manual ? new[] { manual } : Array.Empty<Guid>())
+                    .Concat(approvals is not null && p.Row.CustomerId is { } payer ? new[] { payer } : Array.Empty<Guid>())
                     .Concat(p.Requests?.Receipts.Select(r => r.CustomerId).OfType<Guid>() ?? Enumerable.Empty<Guid>()))
                 .Concat(eventReceipts.Values.Select(r => r.Receipt.CustomerId).OfType<Guid>()),
             ct);
@@ -349,16 +577,17 @@ public sealed class BankTransferReader(
             var receiptUsername = p.Evaluation?.ReceiptPaymentId is { } receiptId && eventReceipts.TryGetValue(receiptId, out var r)
                 ? RefOf(r.Receipt.CustomerId)?.Username
                 : null;
-            return new BankTransferItem(
+            var item = new BankTransferItem(
                 p.Row.TxId,
                 p.Row.DecisionRevision,
-                Lower(p.Row.Decision),
+                WireDecision(p.Row),
                 p.Row.Amount,
                 p.Row.OccurredAt,
                 p.Row.IbanMasked,
                 p.Row.DescriptionPurgedAt is null ? BankDescriptionMasker.Mask(p.Row.Description) : null,
                 p.Row.DescriptionPurgedAt is not null,
                 RefOf(p.Row.ProposedWpfCustomerId),
+                RefOf(ManualCustomerOf(state, p.Row)),
                 p.Row.ProposedWpfCustomerId is null || p.Row.Layer == PaymentMatchLayer.None ? null : Lower(p.Row.Layer),
                 p.Candidates.Select(c => customers[c]).ToList(),
                 BankAskReasons.Parse(p.Row.AskReasons)
@@ -367,7 +596,14 @@ public sealed class BankTransferReader(
                     .ToList(),
                 p.Requests is { } requests ? RequestsDto(requests, RefOf) : null,
                 p.Row.DismissReason is { } dismissReason ? DismissReasonCode(dismissReason) : null,
-                p.Row.DecidedAt);
+                p.Row.DecidedAt,
+                ApprovalSource: null,
+                ApprovedBy: null,
+                PaymentId: null,
+                Customer: null,
+                TransactionDeleted: false,
+                ShipmentState: null);
+            return approvals is null ? item : WithApproval(item, p.Row, approvals, RefOf);
         }).ToList();
     }
 
@@ -502,10 +738,32 @@ public sealed class BankTransferReader(
         _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, null),
     };
 
-    /// <summary>Sayfanın satırı: kararın ve hareketin yalnız gösterilen alanları.</summary>
-    private sealed record PageRow(Guid TxId, int DecisionRevision, PaymentMatchDecision Decision, Guid? ProposedWpfCustomerId,
-        PaymentMatchLayer Layer, string? AskReasons, BankDismissReason? DismissReason, DateTimeOffset? DecidedAt, decimal Amount,
-        DateTimeOffset OccurredAt, string? IbanMasked, string? Description, DateTimeOffset? DescriptionPurgedAt);
+    /// <summary>Sayfanın satırı: kararın, hareketin ve (Onaylananlar'da) ödemenin yalnız gösterilen alanları.</summary>
+    /// <param name="DecisionRevision">Karar satırının revizyonu; hareketi silinmiş banka ödemesinde (satır yok) boş.</param>
+    /// <param name="Decision">Karar satırının kararı; hareketi silinmiş banka ödemesinde boş (<see cref="WireDecision"/>).</param>
+    /// <param name="DecidedAt">Soru listelerinde satırın karar anı; Onaylananlar'da onay anı (banka ödemesinde <c>ApprovedAt</c>):
+    /// sıra ve imleç anahtarı.</param>
+    /// <param name="Amount">Hareketin tutarı; hareketi silinmiş banka ödemesinde ödemeninki.</param>
+    /// <param name="OccurredAt">Hareketin işlem anı; hareketi silinmiş banka ödemesinde ödemenin ödeme anı.</param>
+    /// <param name="PaymentId">Satırın ya da Onaylananlar'da onaylanan ödemenin Id'si.</param>
+    /// <param name="ApprovalSource">Onaylananlar'da ödemenin onay kaynağı.</param>
+    /// <param name="CustomerId">Onaylananlar'da ödemenin müşterisi (<c>Payment.WpfCustomerId</c>).</param>
+    /// <param name="TransactionDeleted">Banka ödemesinin hareketi yok (silindi).</param>
+    private sealed record PageRow(Guid TxId, int? DecisionRevision, PaymentMatchDecision? Decision, Guid? ProposedWpfCustomerId,
+        Guid? ActualWpfCustomerId, PaymentMatchLayer Layer, string? AskReasons, BankDismissReason? DismissReason,
+        DateTimeOffset? DecidedAt, decimal Amount, DateTimeOffset OccurredAt, string? IbanMasked, string? Description,
+        DateTimeOffset? DescriptionPurgedAt, Guid? PaymentId, PaymentApprovalSource? ApprovalSource, Guid? CustomerId,
+        bool TransactionDeleted);
+
+    /// <summary>Onaylananlar'ın sayfa başına okunan ekleri (<see cref="ApprovalsAsync"/>): onaylayan (hareket → son karar olayının
+    /// aktörü) ve kargo (ödeme → en acil adımın hâli).</summary>
+    private sealed record Approvals(IReadOnlyDictionary<Guid, BankDecisionActorKind> ApprovedBy,
+        IReadOnlyDictionary<Guid, PaymentShipmentStepState> Shipment)
+    {
+        /// <summary>Boş ekler: satırsız sayfa.</summary>
+        public static readonly Approvals None = new(new Dictionary<Guid, BankDecisionActorKind>(),
+            new Dictionary<Guid, PaymentShipmentStepState>());
+    }
 
     /// <summary>Havalenin istekleri, aday dekontları ve kapanmış isteklerin geri alınabilir tahsisleri (henüz telde değil;
     /// <see cref="RequestsPartAsync"/>).</summary>
