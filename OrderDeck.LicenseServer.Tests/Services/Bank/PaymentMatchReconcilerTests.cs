@@ -2081,8 +2081,8 @@ public sealed class PaymentMatchReconcilerTests
 
     // ---- Gap yalnız dekont içindir (S2b; tasarım §4.4, plan Karar 12): banka onaylı ödeme gap'e dönmez ----
 
-    /// <summary>Banka onayının ödemesi (S3b yazar; S2b'de prod'da yok), tasarım §2.3'ün biçiminde: hareketin tutarı ve anı, adsız,
-    /// PDF'siz. Kaydeder.</summary>
+    /// <summary>Banka onayının ödemesi ("Evet" yazar; prod'da karar katmanı açılana dek yok), tasarım §2.3'ün biçiminde: hareketin
+    /// tutarı ve anı, adsız, PDF'siz. Kaydeder.</summary>
     private static Payment BankPayment(LicenseDbContext db, Guid lic, BankTransaction tx)
     {
         var now = DateTimeOffset.UtcNow;

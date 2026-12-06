@@ -133,7 +133,7 @@ public class PanelSearchControllerTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Arama_banka_referansiyla_dekontu_listeden_dusurmez()
     {
-        // Banka satırının referansı "bank:{hareket}:{n}" (tasarım §2.3; satırları S3b yazar): kısa bir arama ondaki hex'e de vurur.
+        // Banka satırının referansı "bank:{hareket}:{n}" (tasarım §2.3; satırı "Evet" yazar): kısa bir arama ondaki hex'e de vurur.
         // Adsız ve daha yeni on banka satırı 10'luk listeyi doldurup aynı terimle bulunan dekontu düşürürdü; banka onayları yalnız
         // havale listesinde görünür. Terim (t) ve değerler üretilir.
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);

@@ -356,7 +356,7 @@ public sealed class BankPaymentTracesTests
         Guid? shopperId = null)
         => AddPayment(db, licenseId, customer, PaymentStatus.Approved, 500m, approvedAt, shopperId, approvedAt: approvedAt);
 
-    /// <summary>Ödemenin bir beklentiye tahsisi (S3b yazar; S3a'da testler tohumlar).</summary>
+    /// <summary>Ödemenin bir beklentiye tahsisi (üretimde <c>PaymentAllocationWriter</c> yazar; burada tohumlanır).</summary>
     private static void Allocate(LicenseDbContext db, Guid licenseId, Payment payment, DateTimeOffset? reversedAt)
     {
         db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation

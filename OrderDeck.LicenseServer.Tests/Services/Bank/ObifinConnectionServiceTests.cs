@@ -619,8 +619,9 @@ public sealed class ObifinConnectionServiceTests
 
     // ---- Sıfırlama reddi (S2b; tasarım §13): banka kararı olan lisansta kimlik değişimi gölge veriyi silmez ----
 
-    /// <summary>Banka onayının ödemesi (S3b yazar; S2b'de prod'da yok), tasarım §2.3'ün biçiminde. Hareketi 180. günde silinmiş
-    /// olabilir: ödeme hareketsiz yaşar (§12). Eklenir, kaydedilmez.</summary>
+    /// <summary>Banka onayının ödemesi (<c>BankHuman</c>'ı "Evet" yazar, bu tohumun <c>BankAuto</c>'su S6'nın otomatik onayıdır;
+    /// prod'da henüz yok), tasarım §2.3'ün biçiminde. Hareketi 180. günde silinmiş olabilir: ödeme hareketsiz yaşar (§12).
+    /// Eklenir, kaydedilmez.</summary>
     private static Payment BankPayment(Guid lic)
     {
         var txId = Guid.NewGuid();

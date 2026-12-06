@@ -1101,7 +1101,7 @@ public sealed class BankConnectionTerminatorTests
     public async Task Hesap_reddi_banka_odemeli_eslesmeye_gap_acmaz()
     {
         // Gap yalnız dekont içindir (tasarım §4.4; S2b): reddedilen hesabın havalesi banka onayıyla ödemeye dönmüşse (Source = Bank;
-        // satırları S3b yazar) eşleşme hareketle silinir, ödeme hareketsiz yaşar (§12) ama gap'e düşmez. "Evet"le onaylanmış dekont da
+        // satırı "Evet" yazar) eşleşme hareketle silinir, ödeme hareketsiz yaşar (§12) ama gap'e düşmez. "Evet"le onaylanmış dekont da
         // (Source = Receipt, ApprovalSource BankHuman; S3b planı Görev 4) banka onaylıdır, harekete bağlıdır, gap'e düşmez. GapsReopened
         // yalnız düz dekontu sayar (bağdaştırıcının kaldırma kuralı, ortak).
         using var db = NewDb(); var client = new TerminatorObifin();

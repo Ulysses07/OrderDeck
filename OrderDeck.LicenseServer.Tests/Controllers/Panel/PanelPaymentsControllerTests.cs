@@ -400,7 +400,7 @@ public class PanelPaymentsControllerTests : IClassFixture<ApiFactory>
         await db.SaveChangesAsync();
     }
 
-    // ─── Banka satırı (S2b; tasarım §2.3): satırları S3b yazar, okuyucu önce ────
+    // ─── Banka satırı (S2b; tasarım §2.3): banka satırını "Evet" yazar (karar servisi) ────
 
     /// <summary>Banka onayının ödemesi, tasarım §2.3'ün biçiminde (adsız, PDF'siz, referansı <c>bank:</c>). Değerler üretilir.</summary>
     private async Task<Guid> SeedBankPaymentAsync(Guid licenseId, PaymentStatus status)
