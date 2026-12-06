@@ -592,7 +592,7 @@ adım (izlemesiz; lisansın değilse NotFound) → aynı requestId'nin ShipmentD
 
 ### Task 13: Yarışlar gerçek SQL Server'da (9 sa)
 
-**Files:** Create `T/Controllers/Licenses/SalesCommandsRelationalTests.ShippingSteps.cs` (partial: `CommandHookFactory`, problar), `T/Controllers/Panel/ShippingStepRaceTests.cs` (`DecisionApiFactory` deseni, ısınma turu). Üretim kodu yalnız düşen testin gösterdiği yerde.
+**Files:** Create `T/Controllers/Licenses/SalesCommandsRelationalTests.ShippingSteps.cs` (partial: `CommandHookFactory`, problar), `T/Controllers/Panel/ShippingStepRaceTests.cs` (`DecisionApiFactory` deseni, ısınma turu). Üretim kodu yalnız düşen testin gösterdiği yerde. Desen S3b Görev 17'de doğdu: `PanelBankTransferConfirmConcurrencyTests`'in özel iç sınıfı `DecisionApiFactory` = `RelationalApiFactory` + `RaceSaveHook Hook` (kayıttan hemen önce rakip, `ConcurrencyFailures`) + `ReadQueryHook Queries` (verilen komuttan hemen önce rakip) + `SaveFailureLog Failures` (`TestHelpers/SaveFailureLog.cs`: düşen kayıtların SQL numaraları, 2601/2627/547/1205); ısınma turu `Iki_PCden_ayni_anda_Evet_tek_odeme`'de. Sınıf özel olduğu için `ShippingStepRaceTests` kendi küçük iç fabrikasını aynı üç kancayla kurar.
 
 - [ ] **Step 1: Testleri yaz**
 
