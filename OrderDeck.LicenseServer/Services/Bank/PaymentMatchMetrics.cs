@@ -50,7 +50,7 @@ public sealed record PlatformStat(string Platform, int Confirmed, int Contradict
 /// bekleyen önerilerin sonradan üretilenidir (telafi taramasının geriye dönük doldurması "Bekleyen öneri"yi sıçratır).</para>
 /// <para><b>Süzgeç (tasarım §4.5; S2b).</b> Yalnız karar katmanına girmemiş ya da dekontla kapanmış satırlar sayılır
 /// (<c>Decision ∈ {None, ClosedByReceipt}</c>). Bağlı ödemesinin kaynağı dekont olmayan (<see cref="Payment.Source"/> ≠
-/// <see cref="PaymentSource.Receipt"/>: banka onayı, S3b) karar dekont onaylı sayılmaz; ödeme satırı bulunamayan bağ (FK'sız)
+/// <see cref="PaymentSource.Receipt"/>: "Evet"in yazdığı banka satırı) karar dekont onaylı sayılmaz; ödeme satırı bulunamayan bağ (FK'sız)
 /// bugünkü gibi dekont sayılır (S2b planı Karar 12). Süzülmeseydi karar katmanının ve banka onayının kararları gölge önerinin
 /// isabeti sayılır, eşik kendi kendini doğrulardı. Satırlar tek eşleştirici sürümündendir (<see cref="PaymentMatch.MatcherVersion"/>):
 /// güncel kişi düzeyi sayılır, boş sürümlü (satır düzeyi, S2b öncesi) satırların kararları ayrı gösterilir; karışsaydı nüfus

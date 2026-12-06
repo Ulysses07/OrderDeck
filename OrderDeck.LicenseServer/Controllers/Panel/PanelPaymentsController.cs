@@ -72,8 +72,8 @@ public sealed class PanelPaymentsController : ControllerBase
         var customerId = User.GetTenantCustomerId();
         take = Math.Clamp(take, 1, 200);
 
-        // Yalnız dekont (izin listesi; tasarım §2.3, S2b): banka onayları havale listesinde görünür. Banka satırlarını S3b yazar,
-        // okuyucu önce gelir.
+        // Yalnız dekont (izin listesi; tasarım §2.3, S2b): banka onayları havale listesinde (Onaylananlar) görünür. Banka satırını
+        // "Evet" yazar (karar servisi).
         var query = _db.Payments
             .Where(p => p.License.CustomerId == customerId && p.Source == PaymentSource.Receipt);
 

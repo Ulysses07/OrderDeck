@@ -3,7 +3,8 @@ namespace OrderDeck.LicenseServer.Domain.Bank;
 /// <summary>
 /// <see cref="BankDecisionEvent.Action"/>'ın adları (banka havalesi spec'i 2026-10-10 §2.6, §11.1; S3a). Ad = değer: dize
 /// saklanır, yazılmış ad değişmez (geri alınan imaj bilmediği adı düşmeden okur). Her PR kendi adını ekler;
-/// <see cref="Reverted"/>'i S3b yazar, S3a okur ("Hayır" denmiş ya da onayı geri alınmış satıra dokunulmaz, spec §3).
+/// <see cref="Reverted"/>'i geri alma ve bağ kaldırma yazar (S3b), S3a imajı da okur ("Hayır" denmiş ya da onayı geri alınmış
+/// satıra dokunulmaz, spec §3).
 /// </summary>
 public static class BankDecisionActions
 {
@@ -23,7 +24,8 @@ public static class BankDecisionActions
     /// <summary>"Müşteri ödemesi değil" geri alındı.</summary>
     public const string Restored = nameof(Restored);
 
-    /// <summary>Onay geri alındı (S3b yazar).</summary>
+    /// <summary>Onay geri alındı ya da dekont bağı kaldırıldı (spec §11.2, §11.3; <c>DetailsJson.kind</c> <c>revert</c> ya da
+    /// <c>unlink</c>).</summary>
     public const string Reverted = nameof(Reverted);
 
     /// <summary>Havale listesi açıldı ve en az bir satır döndü (okuma denetimi, spec §6, §12).</summary>

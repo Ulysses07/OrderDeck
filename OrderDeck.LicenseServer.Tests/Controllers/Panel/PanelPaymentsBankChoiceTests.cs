@@ -31,8 +31,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// ödemesinin yalnız kişisi bilinmeyen dekontta aday oluşu; gövdenin geçersiz birleşimleri (K-10a); bankasız lisansın bugünkü yolu
 /// (koruma) ve yeniden denenebilir hatanın <c>not-pending</c> sayılmaması (bir kez daha, ikincide 409 <c>stale</c>). Soru kapanışı ve
 /// dekont tahsisi <see cref="Services.Payments.PaymentApprovalServiceTests"/>'te, gerçek SQL Server yarışları
-/// <see cref="Services.Bank.ReceiptBankInteractionRelationalTests"/>'te. Tohumlar üretilir (kimlik, kullanıcı adı, telefon); "enabled"
-/// hâlini sınayan her test önce kapının gerçek hâlini iddia eder.
+/// <see cref="Services.Bank.ReceiptBankInteractionRelationalTests"/>'te. Tohumlar üretilir (kimlik, kullanıcı adı, telefon). Aday
+/// sorusunu, "Ayrı"yı, "Aynı"yı ve kişi düzeyini sınayan testler önce kapının gerçek hâlini iddia eder. Yeniden deneme
+/// (<c>Jeton_cakismasi_...</c>), gövde (<c>Gecersiz_secim_govdesi_...</c>) ve bayat seçim (<c>Ayri_secim_aday_kalmadiysa_...</c>)
+/// testleri <c>enabled</c> lisans kursa da kapıyı iddia etmez: iddiaları hâle bağlı değildir (Aynı/Ayrı araması üç hâlde de koşar,
+/// §2.7; yeniden deneme bayrağı kapalı banka lisansında da aynıdır).
 /// </summary>
 public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBankChoiceTests.ChoiceApiFactory>
 {

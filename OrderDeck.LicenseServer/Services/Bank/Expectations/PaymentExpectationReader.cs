@@ -182,9 +182,9 @@ public sealed record PersonExpectations(
 /// 2026-10-10 §2.1, §4.2, §5-5; S3a planı Görev 6-7, Karar 7-9). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur;
 /// tutarları saf çekirdek hesaplar (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar.
 /// Salt okunur: izlemesiz okur, yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
-/// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/> (S3b), adımı S3d yazar.</b> Tahsis yazan yollar karar katmanı açılana
-/// dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve kargo adımı yoktur, kalan etkin tutardır, bağlar "Elle
-/// gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
+/// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/>, kargo adımını <c>PaymentShipmentSteps</c> yazar (adımın nedeni ve kararı
+/// S3d).</b> Tahsis yazan yollar karar katmanı açılana dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve kargo
+/// adımı yoktur, kalan etkin tutardır, bağlar "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
 ///
 /// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).
 /// Kayıtlar <c>PersonKey</c> ile değil üye kesişimiyle bulunur: üyelerin "N" hex'i kopyalarıyla

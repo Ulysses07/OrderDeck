@@ -9,8 +9,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>
 /// Havale uçlarını çağıran (banka havalesi spec'i 2026-10-10 §2.6, §11.1; S3a planı Görev 15, 17): olay satırının aktörü, personel
-/// Id'si ve yüzeyi. Okuma denetimi (<c>ListViewed</c>, Karar 18) ve karar olayları (decline, dismiss, restore; S3b'de "Evet") aynı
-/// kuralla yazar; kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur.
+/// Id'si ve yüzeyi. Okuma denetimi (<c>ListViewed</c>, Karar 18) ve karar olayları (decline, dismiss, restore, "Evet", geri alma,
+/// tahsis geri alması ve dekont onayının olayları) aynı kuralla yazar; kararın yüzeyi satırın <c>DecidedVia</c>'sı da olur.
 /// </summary>
 /// <param name="Kind">Personel <see cref="BankDecisionActorKind.Staff"/>, sahip <see cref="BankDecisionActorKind.Owner"/> (WPF tenant
 /// jetonuyla çağırır, kararı sahibindir).</param>
