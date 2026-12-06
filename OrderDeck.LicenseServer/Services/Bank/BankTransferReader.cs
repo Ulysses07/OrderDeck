@@ -49,7 +49,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// metin değişkenleri (<c>requested</c>, dekontun müşterisinin kullanıcı adı) ve dekont adayı hareketin son
 /// <see cref="BankDecisionActions.Evaluated"/>/<see cref="BankDecisionActions.Reevaluated"/> olayının <c>DetailsJson</c>'ından.
 /// <c>awaiting</c>'de istekler önerinin kişisinindir (<see cref="PaymentExpectationReader"/>; canlı kira
-/// <c>RequestInProgress</c>); önerisiz satırda istek satırı yok, kişi adayları <see cref="PaymentMatcher.CandidatePersonsAsync"/>'ten.
+/// <c>RequestInProgress</c>, kapanmış isteklerin salt okunur tahsisleri <c>Allocations</c>); önerisiz satırda istek ve tahsis satırı yok,
+/// kişi adayları <see cref="PaymentMatcher.CandidatePersonsAsync"/>'ten.
 /// Dekont adayları olayın dekontu (kişisine bakılmadan; ilk değerlendirmenin dekontu, hâlâ aday ise: bekleyen ya da hiçbir harekete
 /// bağlanmamış onaylı) ∪ <see cref="BankPaymentTraces.ForTransferAsync"/>'in adayları (önerinin kişisinin ya da müşterisi
 /// bilinmeyen; önerisizde yalnız bilinmeyen). Kural tek yerdedir (<see cref="ReceiptCandidatesAsync"/>): <c>requests</c> ve "Evet"in
@@ -60,9 +61,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <para><b>Seçilen kişinin istekleri (§6 <c>requests</c>, §4.2, §4.4; Görev 16).</b> "Başka müşteri", aday seçimi ve elle
 /// eşlemede seçilen kişinin istek satırları ve bu havaleye göre varsayılan seçim (<see cref="PaymentExpectationReader"/>; canlı
 /// kira <c>RequestInProgress</c>), listedeki alanlarla; dekontlar listenin kuralıyla: olayın dekontu (kişisine bakılmadan, hâlâ
-/// aday ise) ∪ seçilen kişinin ya da müşterisi bilinmeyen adaylar. Kişi asıl kayıttır, kopyayı ve kiracı yalıtımını uç çözer
-/// (<c>CustomerIdResolver.LocateForTenantAsync</c> kiracının Id'sini ister); hâl kapısını da uç sınar. Okuyucu yalnız hareketin
-/// lisansta olduğuna bakar. Hareket metni ve IBAN dönmez, okuma denetimi yazmaz (Karar 18).</para>
+/// aday ise) ∪ seçilen kişinin ya da müşterisi bilinmeyen adaylar. Kapanmış isteklerin geri alınabilir tahsisleri salt okunur satır
+/// olarak döner (<c>Allocations</c>: okuyucunun <see cref="PersonExpectations.Closed"/>'ı, banka kaynaklı ödemeninki yok; "Tahsisi geri
+/// al" <c>payment-expectations/allocations/{id}/reverse</c>'tür; S3b planı Görev 14, Karar 17). Kişi asıl kayıttır, kopyayı ve
+/// kiracı yalıtımını uç çözer (<c>CustomerIdResolver.LocateForTenantAsync</c> kiracının Id'sini ister); hâl kapısını da uç sınar.
+/// Okuyucu yalnız hareketin lisansta olduğuna bakar. Hareket metni ve IBAN dönmez, okuma denetimi yazmaz (Karar 18).</para>
 ///
 /// <para><b>Okuma denetimi (Karar 18).</b> Liste en az bir satır döndürünce sayfa başına bir <c>ListViewed</c> olayı: banka lisansı,
 /// hareket Id'siz, aktör (<see cref="BankActor"/>), <c>ReasonCode</c> = durum, <c>DetailsJson</c> yalnız listelenen hareket
@@ -181,7 +184,7 @@ public sealed class BankTransferReader(
         if (tx is null) return null;
         var person = await expectations.ReadAsync(licenseId, customerId, tx.Amount, now, ct);
         var receipts = await ReceiptCandidatesAsync(licenseId, person.Person, tx.Amount, tx.OccurredAt, txId, ct);
-        var requests = new RequestsPart(person.LiveLease, person.Rows, receipts);
+        var requests = new RequestsPart(person.LiveLease, person.Rows, receipts, person.Closed);
         var customers = await CustomerRefsAsync(licenseId, receipts.Select(r => r.CustomerId).OfType<Guid>(), ct);
         return RequestsDto(requests, id => id is { } known ? customers[known] : null);
     }
@@ -409,13 +412,15 @@ public sealed class BankTransferReader(
             f.Payment.Status == PaymentStatus.Pending || (f.Payment.Status == PaymentStatus.Approved && !f.Linked)));
     }
 
-    /// <summary>Listenin satırının istekleri ve aday dekontları (sınıf özeti, "Nedenler ve dekont"): kişinin istek satırları ve canlı
-    /// kirası (kişi yoksa boş); dekontlar <see cref="ReceiptCandidatesAsync"/>'in kuralıyla, sayfanın toplu okunmuş olaylarından.</summary>
+    /// <summary>Listenin satırının istekleri ve aday dekontları (sınıf özeti, "Nedenler ve dekont"): kişinin istek satırları, canlı
+    /// kirası ve kapanmış isteklerinin geri alınabilir tahsisleri (kişi yoksa boş); dekontlar <see cref="ReceiptCandidatesAsync"/>'in
+    /// kuralıyla, sayfanın toplu okunmuş olaylarından.</summary>
     private async Task<RequestsPart> RequestsPartAsync(Guid license, PersonExpectations? person, decimal amount,
         DateTimeOffset occurredAt, EvaluationDetails? evaluation,
         Dictionary<Guid, (ReceiptCandidate Receipt, bool Candidate)> eventReceipts, CancellationToken ct) =>
         new(person?.LiveLease == true, person?.Rows ?? Array.Empty<ExpectationRow>(),
-            await ReceiptCandidatesFromAsync(license, person?.Person, amount, occurredAt, evaluation, eventReceipts, ct));
+            await ReceiptCandidatesFromAsync(license, person?.Person, amount, occurredAt, evaluation, eventReceipts, ct),
+            person?.Closed ?? Array.Empty<ReversibleAllocation>());
 
     /// <summary><see cref="ReceiptCandidatesAsync"/>'in kuralı, hareketin son değerlendirme olayı (<paramref name="evaluation"/>) ve
     /// olayların dekontları (<paramref name="eventReceipts"/>, <see cref="EventReceiptsAsync"/>) okunmuşken: olayın dekontu (kişisine
@@ -436,14 +441,17 @@ public sealed class BankTransferReader(
             .ToList();
     }
 
-    /// <summary>İsteklerin teli: istek hâli ve dekont durumu küçük harf, dekontun müşterisi <paramref name="refOf"/>'tan.</summary>
+    /// <summary>İsteklerin teli: istek hâli, dekont durumu ve tahsisin türü küçük harf, dekontun müşterisi <paramref name="refOf"/>'tan;
+    /// salt okunur tahsis satırları okuyucunun sırasıyla (S3b planı Görev 14, Karar 17).</summary>
     private static BankRequestsDto RequestsDto(RequestsPart requests, Func<Guid?, BankCustomerRef?> refOf) =>
         new(requests.RequestInProgress,
             requests.Rows.Select(e => new BankRequestRowDto(e.RecordId, e.Version, e.ScopeKey, Lower(e.State),
                 e.Requested, e.Effective, e.Remaining, e.RequestedAt, e.FinishedAt, e.Unreliable, e.Expired,
                 e.PaidLooking, e.OverpaidLooking, e.Selected)).ToList(),
             requests.Receipts.Select(c => new BankReceiptDto(c.PaymentId, Lower(c.Status), c.Amount, c.PaidAt,
-                refOf(c.CustomerId))).ToList());
+                refOf(c.CustomerId))).ToList(),
+            requests.Allocations.Select(a => new BankAllocationRowDto(a.AllocationId, a.RecordId, Lower(a.Kind), a.Amount))
+                .ToList());
 
     /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
     /// platform boş, silinmişse kullanıcı adı boş.</summary>
@@ -499,9 +507,10 @@ public sealed class BankTransferReader(
         PaymentMatchLayer Layer, string? AskReasons, BankDismissReason? DismissReason, DateTimeOffset? DecidedAt, decimal Amount,
         DateTimeOffset OccurredAt, string? IbanMasked, string? Description, DateTimeOffset? DescriptionPurgedAt);
 
-    /// <summary>Havalenin istekleri ve aday dekontları (henüz telde değil; <see cref="RequestsPartAsync"/>).</summary>
+    /// <summary>Havalenin istekleri, aday dekontları ve kapanmış isteklerin geri alınabilir tahsisleri (henüz telde değil;
+    /// <see cref="RequestsPartAsync"/>).</summary>
     private sealed record RequestsPart(bool RequestInProgress, IReadOnlyList<ExpectationRow> Rows,
-        IReadOnlyList<ReceiptCandidate> Receipts);
+        IReadOnlyList<ReceiptCandidate> Receipts, IReadOnlyList<ReversibleAllocation> Allocations);
 
     /// <summary>Değerlendirme olayının <c>DetailsJson</c>'ından okunan iki alan (servisin biçimi: <c>{expectations, requested,
     /// receiptPaymentId, gapId}</c>, camelCase).</summary>

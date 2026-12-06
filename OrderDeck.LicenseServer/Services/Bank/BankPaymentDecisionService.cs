@@ -54,8 +54,9 @@ public enum BankEvaluationOutcome
 /// telafi taraması (<see cref="BankMatchSweepJob"/>) her gelen hareket için <see cref="EvaluateAsync"/>'i, taramanın 3. aşaması
 /// eşleşmeyen havale için <see cref="ReevaluateUnmatchedAsync"/>'i, panelin ve WPF'in karar uçları
 /// (<c>PanelBankTransfersController</c>) <see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>'u,
-/// "Evet"i (<see cref="ConfirmAsync"/>, S3b) ve geri almayı (<see cref="RevertAsync"/>, S3b), panelin dekont onayı
-/// (<see cref="PaymentApprovalService"/>) dekont onayının yazımını ve
+/// "Evet"i (<see cref="ConfirmAsync"/>, S3b) ve geri almayı (<see cref="RevertAsync"/>, S3b), beklenti ucu
+/// (<c>PanelPaymentExpectationsController</c>) tek tahsisin geri alınmasını (<see cref="ReverseAllocationAsync"/>, S3b), panelin dekont
+/// onayı (<see cref="PaymentApprovalService"/>) dekont onayının yazımını ve
 /// banka yan etkilerini (<see cref="ApproveReceiptAsync"/>, S3b: Aynı/Ayrı ödeme, soru kapanışı, tahsis), dekont onayının gecikmeli
 /// bağdaştırma işi (<see cref="PaymentMatchReconcileJob"/>) <c>enabled</c> dalını (<see cref="ReconcileReceiptAsync"/>, S3b) çağırır;
 /// <c>Decision</c> yazan tek servistir.
@@ -334,6 +335,27 @@ public enum BankEvaluationOutcome
 /// silinmiş") ve özeti <c>Disputed</c> olur; yoksa hareketin son <c>Confirmed</c> olayının <c>memoryId</c>'sindeki çift duruyorsa yalnız
 /// özeti <c>Disputed</c> olur, çift geri sarılmaz ve silinmez; <c>memoryId</c> kalıcı işaretçi değildir, ikisi de yoksa özet bilinmez,
 /// <c>Disputed</c> yazılmaz. Özet olaya yazılmaz (§2.6).</para>
+/// <para><b>Tek tahsisin geri alınması (tasarım §6 <c>allocations/{id}/reverse</c>, §5.3, §4.2, §2.7; S3b planı Görev 14, Karar 17,
+/// 20).</b> <see cref="ReverseAllocationAsync"/> yanlış onaylanan dekontun tahsisini tek başına geri alır: ödeme onaylı kalır, istek
+/// yeniden açılır (tahsissiz ödeme yüzünden işaretli ve seçilmemiş gelir, §4.2). Yalnız sahip (uç sınar); üç hâlde açık (hâl okunmaz;
+/// prod'da tahsis yoktur: dekont tahsisi bayrak açıkken, "Evet" yalnız <c>enabled</c>'da yazar, <c>DecisionLayerReady</c> false; her
+/// çağrı yazımsız bulunamadı döner). Hareket yoktur; iskeletin kuralları tahsis üzerinden kurulur: tahsisin lisansı kiracının
+/// lisanslarında izlemesiz bulunur (yoksa bulunamadı, işlem ve kilit yok), işlem ve o lisansın paylaşımlı karar kilidi, tek
+/// SaveChanges, <see cref="IsRetryable"/>'da temiz izleyiciyle bir kez yeniden deneme, ikinci düşüşte <c>stale</c> (iptal yeniden
+/// denenmez). Sıra (Karar 17; S3a Karar 6), ilk denemede de yeniden denemede de: tahsis satırı (izlenen; <c>ReversedAt</c> jetonu),
+/// bu isteğin <see cref="BankDecisionActions.AllocationReversed"/> olayı (idempotens <c>(LicenseId, RequestId)</c> + olayın
+/// <c>allocationId</c>'si; varsa ilk yanıt, hiçbir şey yazılmaz), tür <c>Payment</c> değilse bulunamadı (ödemesiz türler S5'e dek
+/// yazılmaz), geri alınmışsa <c>stale</c>, ödemesi bankadan onaylanmışsa <c>use-bank-revert</c> (Karar 11 a: onaylı ∧
+/// <c>BankHuman</c>/<c>BankAuto</c>, "Evet" dekontu dahil; kaynağı boş S3b öncesi dekont ve <c>ClosedByReceipt</c> dekontu değil:
+/// tahsisi yalnız havale onayının geri alınmasıyla, §6). Ters sırada RCSI'da yinelenen istek ilkinin commit'ini iki okuma arasında
+/// görüp kendi geri almasına <c>stale</c> alırdı. Yazım: <c>ReversedAt</c> ve tahsisin kapsamının vazgeçilmemiş kayıtlarının jetonu
+/// okunan sürümden +1 (<see cref="PaymentAllocationWriter.ReverseAsync"/>: aynı kapsamı yazan "Evet" ya da dekont onayı kayıt jetonunda
+/// çarpışır, kaybeden baştan kurulur; "Evet" bayat ekranla <c>stale</c> alır, geri almanın girdisi kayıt sürümü taşımaz), olay
+/// <see cref="BankDecisionActions.AllocationReversed"/> (<c>TxId</c> boş: hareketin kararı değil, karar anı bozulmaz; ödeme, beklenti,
+/// aktör, yüzey, istek kimliği; <c>DetailsJson</c> <c>{allocationId, amount}</c>; ad, telefon, IBAN ve müşteri yok). Ödemenin
+/// <c>ApprovalSource</c>'u düz okunur: onu yazan her yol bekleyen dekontu onaylar ya da ödemenin tahsislerini aynı kayıtta geri alır,
+/// canlı tahsisin ödemesinde değişmez; eşzamanlı havale geri almasını tahsisin <c>ReversedAt</c> jetonu düşürür. Commit sonrası etki
+/// yok.</para>
 /// <para><b>Gecikmeli bağdaştırmanın <c>enabled</c> dalı (tasarım §4.4; S3b planı Görev 11, Karar 12; S3a'dan devir).</b> Dekont
 /// onayının işi (<see cref="PaymentMatchReconcileJob"/>) önce <see cref="ReconcileReceiptAsync"/>'e sorar. Önce kapı okunur: lisans
 /// <c>enabled</c> değilse plan okunmaz, işlem ve kilit açılmaz, hiçbir şey yazılmaz. Dekont onaylı, lisans <c>enabled</c> ve onay
@@ -622,6 +644,102 @@ public sealed class BankPaymentDecisionService(
         if (reply is { Kind: BankDecisionReplyKind.Ok, Replayed: false } && attempt.FollowUp is { } followUp)
             await AfterRevertAsync(followUp, ct);
         return reply;
+    }
+
+    /// <summary>Tek tahsisin geri alınması (sınıf özeti, "Tek tahsisin geri alınması"; tasarım §6 <c>allocations/{id}/reverse</c>,
+    /// §5.3; S3b planı Görev 14, Karar 17, 20): kiracının lisansındaki <c>Payment</c> türlü, geri alınmamış ve ödemesi bankadan
+    /// onaylanmamış tahsis <c>ReversedAt</c> alır, kapsamının vazgeçilmemiş kayıtlarının jetonu artar
+    /// (<see cref="PaymentAllocationWriter.ReverseAsync"/>), <see cref="BankDecisionActions.AllocationReversed"/> olayı yazılır; tek
+    /// SaveChanges, işlemde ve tahsisin lisansının paylaşımlı karar kilidiyle; jeton çakışmasında temiz izleyiciyle bir kez yeniden,
+    /// ikinci düşüşte <see cref="AllocationReverseKind.Stale"/>. Üç hâlde de açıktır (§2.7: hâl okunmaz). Commit sonrası etki
+    /// yok.</summary>
+    /// <param name="tenant">Kiracı (lisans sahibi; uç yalnız sahibi geçirir): tahsis onun bir lisansında olmalı, değilse
+    /// bulunamadı.</param>
+    /// <param name="allocationId">Tahsis (<c>requests</c>'in salt okunur tahsis satırının Id'si).</param>
+    /// <param name="requestId">İstemcinin ürettiği istek kimliği; yinelenen istek ilk yanıtı alır (<c>AllocationReversed</c>
+    /// olayından), hiçbir şey yazmaz.</param>
+    /// <param name="actor">Çağıran: olayın aktörü, personel Id'si ve yüzeyi.</param>
+    /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    public async Task<AllocationReverseReply> ReverseAllocationAsync(Guid tenant, Guid allocationId, Guid requestId, BankActor actor,
+        CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            // Tahsisin lisansı, kiracının lisanslarında, izlemesiz ve işlemden önce (iskeletin taze hareket okuması gibi): karar kilidi
+            // onun lisansınındır. Yoksa (bilinmeyen tahsis ya da başka kiracınınki) işlem, kilit ve yazım yok.
+            var located = await db.PaymentExpectationAllocations.AsNoTracking()
+                .Where(a => a.Id == allocationId && db.Licenses.Any(l => l.Id == a.LicenseId && l.CustomerId == tenant))
+                .Select(a => (Guid?)a.LicenseId)
+                .FirstOrDefaultAsync(ct);
+            if (located is not { } licenseId) return AllocationReverseBare(AllocationReverseKind.NotFound);
+
+            await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+            try
+            {
+                // Karar katmanına yazar (olay, kapsam jetonları): dekont onayının kolu gibi lisansın paylaşımlı karar kilidi (S3a Karar
+                // 2); gölge sıfırlamasının özel kilidi uçuştaki geri almayı bekler.
+                if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, licenseId, ct);
+                // Sıra şart (Karar 17; S3a Karar 6): önce tahsis satırı (izlenen; ReversedAt jetonu okunduğu andaki değeriyle), sonra
+                // bu isteğin olayı, ilk denemede de jeton çakışmasından sonraki denemede de. Ters sırada RCSI'da yinelenen istek ilkinin
+                // commit'ini iki okuma arasında görür (olay henüz yok, satır geri alınmış) ve kendi geri almasına stale alırdı.
+                var allocation = await db.PaymentExpectationAllocations
+                    .FirstOrDefaultAsync(a => a.Id == allocationId && a.LicenseId == licenseId, ct);
+                // Okumalar arasında silindi (ödemenin kaskadı, lisans silmesi): bulunamadı.
+                if (allocation is null) return AllocationReverseBare(AllocationReverseKind.NotFound);
+                if (await FirstAllocationReplyAsync(licenseId, allocationId, requestId, ct) is { } first) return first;
+                // Ödemesiz türler ("Kalanı sil", "İptal", banka dışı kapanış) S5'e dek yazılmaz; geri almaları S5'te.
+                if (allocation.Kind != PaymentAllocationKind.Payment) return AllocationReverseBare(AllocationReverseKind.NotFound);
+                // Geri alınmış tahsiste başka istek kimliği: ekran bayat, anı ezilmez.
+                if (allocation.ReversedAt is not null) return AllocationReverseBare(AllocationReverseKind.Stale);
+                // Bankadan onaylanmış ödemenin tahsisi yalnız havale onayının geri alınmasıyla (§6: kargo adımı ve fazla ona bağlı).
+                // Düz okuma yeter: ApprovalSource'u yazan her yol bekleyen dekontu onaylar ya da ödemenin tahsislerini aynı kayıtta
+                // geri alır, canlı tahsisin ödemesinde değişmez; okumadan sonra commit eden havale geri almasını ReversedAt jetonu
+                // düşürür.
+                if (await BankSourcedAsync(licenseId, allocation.PaymentId, ct))
+                    return AllocationReverseBare(AllocationReverseKind.UseBankRevert);
+
+                var now = DateTimeOffset.UtcNow;
+                IReadOnlyList<PaymentExpectationAllocation> reversed = [allocation];
+                // ReversedAt = şimdi; tahsisin kapsamının vazgeçilmemiş kayıtları taze okunur, jetonları okunan sürümden +1 (Karar 17;
+                // jeton artışının tek yeri yazıcıdır). Aynı kapsamı yazan eşzamanlı "Evet" ya da dekont onayı bu jetonda çarpışır.
+                await allocations.ReverseAsync(reversed, now, ct);
+                db.BankDecisionEvents.Add(new BankDecisionEvent
+                {
+                    Id = Guid.NewGuid(),
+                    LicenseId = licenseId,
+                    CreatedAt = now,
+                    // Hareketin kararı değildir: karar anı ve Onaylananlar'ın onaylayanı bozulmaz (DecisionActions'ta yok).
+                    TxId = null,
+                    PaymentId = allocation.PaymentId,
+                    ExpectationId = allocation.ExpectationId,
+                    ActorKind = actor.Kind,
+                    OperatorId = actor.OperatorId,
+                    Surface = actor.Surface,
+                    Action = BankDecisionActions.AllocationReversed,
+                    RequestId = requestId,
+                    RuleVersion = BankAutoApproveRule.Version,
+                    // Yalnız Id ve tutar (§2.6): ad, telefon, IBAN ve müşteri yazılmaz.
+                    DetailsJson = JsonSerializer.Serialize(new AllocationReversedDetails(allocation.Id, allocation.Amount),
+                        DetailsJsonOptions),
+                });
+                await db.SaveChangesAsync(ct);
+                if (transaction is not null) await transaction.CommitAsync(ct);
+                return new AllocationReverseReply(AllocationReverseKind.Ok, allocation.Id, now);
+            }
+            catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
+            {
+                // Temiz izleyiciyle baştan kurulur (§4.1: "yeniden yükle, deltayı ekle" yok); ikinci düşüş 409 stale.
+                db.ChangeTracker.Clear();
+                LogAllocationConflict(allocationId, ex, final: attempt == 2);
+                if (attempt == 2) return AllocationReverseBare(AllocationReverseKind.Stale);
+            }
+            catch
+            {
+                // Düşen deneme izleyicide iz bırakmaz: kapsamın sonraki kaydı onu yeniden denemesin.
+                db.ChangeTracker.Clear();
+                throw;
+            }
+        }
     }
 
     /// <summary>Gecikmeli bağdaştırmanın <c>enabled</c> dalı (sınıf özeti, "Gecikmeli bağdaştırmanın <c>enabled</c> dalı"; tasarım
@@ -1767,6 +1885,51 @@ public sealed class BankPaymentDecisionService(
     private static BankRevertReply RevertBare(BankDecisionReplyKind kind) =>
         new(kind, null, null, null, ShipmentDecisionKept: false, Shipped: false, null, null, Replayed: false);
 
+    /// <summary>Yalnız türüyle tahsis geri alması yanıtı (tahsis ve an boş).</summary>
+    private static AllocationReverseReply AllocationReverseBare(AllocationReverseKind kind) => new(kind, null, null);
+
+    /// <summary>Aynı isteğin tahsis geri almasının ilk yanıtı (sınıf özeti, "Tek tahsisin geri alınması"; Karar 17: idempotens
+    /// <c>(LicenseId, RequestId)</c> + olayın <c>allocationId</c>'si): bu lisansta bu istek kimliğiyle yazılmış, <c>DetailsJson</c>'ı bu
+    /// tahsisi taşıyan ilk <see cref="BankDecisionActions.AllocationReversed"/> olayının anı (geri almanın anı); yoksa null. Aynı istek
+    /// kimliği başka bir tahsiste ilk yanıt değildir.</summary>
+    private async Task<AllocationReverseReply?> FirstAllocationReplyAsync(Guid licenseId, Guid allocationId, Guid requestId,
+        CancellationToken ct)
+    {
+        var events = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == licenseId && e.RequestId == requestId && e.Action == BankDecisionActions.AllocationReversed)
+            .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id)
+            .Select(e => new { e.DetailsJson, e.CreatedAt })
+            .ToListAsync(ct);
+        foreach (var e in events)
+            if (e.DetailsJson is not null
+                && JsonSerializer.Deserialize<AllocationReversedDetails>(e.DetailsJson, DetailsJsonOptions)?.AllocationId
+                == allocationId)
+                return new AllocationReverseReply(AllocationReverseKind.Ok, allocationId, e.CreatedAt);
+        return null;
+    }
+
+    /// <summary>Ödeme bankadan onaylanmış mı (S3b planı Karar 11 a: onaylı ∧ <c>BankHuman</c>/<c>BankAuto</c>; "Evet" dekontu dahil,
+    /// <c>ClosedByReceipt</c> dekontu ve kaynağı boş S3b öncesi dekont değil): okuyucunun salt okunur tahsis satırının kuralı
+    /// (<see cref="PersonExpectations.Closed"/>). Ödemesiz tahsiste (S5 türleri) yanlış. Düz okuma, yazmaz.</summary>
+    private async Task<bool> BankSourcedAsync(Guid licenseId, Guid? paymentId, CancellationToken ct) =>
+        paymentId is { } id
+        && await db.Payments.AsNoTracking().AnyAsync(p => p.Id == id && p.LicenseId == licenseId
+                                                          && p.Status == PaymentStatus.Approved
+                                                          && (p.ApprovalSource == PaymentApprovalSource.BankHuman
+                                                              || p.ApprovalSource == PaymentApprovalSource.BankAuto), ct);
+
+    /// <summary>Tahsis geri almasının çakışma logu (sınıf özeti, "Tek tahsisin geri alınması"): yalnız tahsis Id'si, hata türü ve SQL
+    /// numarası (S3b planı Karar 4). Mesaj DEĞİL: istisna iletisi değer taşıyabilir (§12).</summary>
+    private void LogAllocationConflict(Guid allocationId, Exception ex, bool final)
+    {
+        if (final)
+            log.LogWarning("Tahsis geri alması: tahsis {AllocationId} iki denemede de eşzamanlı bir yazıyla çakıştı ({ErrorType}, SQL "
+                + "{SqlNumber}); hiçbir şey yazılmadı, 409 stale", allocationId, ex.GetType().Name, SqlNumberOf(ex));
+        else
+            log.LogInformation("Tahsis geri alması: tahsis {AllocationId} kaydı eşzamanlı bir yazıyla çakıştı ({ErrorType}, SQL "
+                + "{SqlNumber}); taze okumayla bir kez yeniden deneniyor", allocationId, ex.GetType().Name, SqlNumberOf(ex));
+    }
+
     /// <summary>Bir kararın IBAN izini kaldırma kuralıyla sarar (<c>PaymentMatchReconciler</c>'ın kaldırma kuralı; S3b planı Karar 2,
     /// 13 ve 14; "Evet"in elle kararı ezmesi, onayın geri alınması ve dekont bağının kaldırılması kullanır, <see cref="RevertAsync"/>):
     /// bu havalenin öğrettiği çift (<c>SourceBankTransactionId</c>)
@@ -2555,6 +2718,11 @@ public sealed class BankPaymentDecisionService(
     /// <c>memoryId</c>'si): hareketi silinmiş onayın geri alması özeti onun çiftinden bulur (Karar 15; kalıcı işaretçi değildir, §11.2).
     /// Öbür anahtarlar okunmaz.</summary>
     private sealed record ConfirmedMemory(Guid? MemoryId);
+
+    /// <summary>Tek tahsisin geri alınmasının <see cref="BankDecisionActions.AllocationReversed"/> olayının <c>DetailsJson</c>'ı (tasarım
+    /// §2.6; S3b planı Karar 17): geri alınan tahsis (aynı isteğin ilk yanıtı onunla eşlenir) ve tutarı. Yalnız Id ve tutar; ad, telefon
+    /// ve IBAN yazılmaz. Adlar küçük harfle başlar.</summary>
+    private sealed record AllocationReversedDetails(Guid AllocationId, decimal Amount);
 
     /// <summary>Geri almanın türleri (olayın <c>kind</c>'ı): onayın geri alınması (<c>revert</c>, Karar 13) ve dekont bağının
     /// kaldırılması (<c>unlink</c>, Karar 14).</summary>

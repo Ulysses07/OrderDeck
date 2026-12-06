@@ -108,6 +108,35 @@ public sealed record BankRevertReply(BankDecisionReplyKind Kind, PaymentMatchDec
     PaymentStatus? PaymentStatus, bool ShipmentDecisionKept, bool Shipped, BankDecisionSurface? DecidedVia,
     DateTimeOffset? DecidedAt, bool Replayed);
 
+/// <summary>Tek tahsisin geri alınmasının sonucunun türü (<c>BankPaymentDecisionService.ReverseAllocationAsync</c>; tasarım §6
+/// <c>allocations/{id}/reverse</c>; S3b planı Görev 14, Karar 17): uç onu HTTP yanıtına çevirir. Uç üç hâlde de açıktır (§2.7): hâl
+/// 409'u yoktur.</summary>
+public enum AllocationReverseKind
+{
+    /// <summary>Tahsis geri alındı ya da aynı <c>requestId</c>'nin ilk yanıtı (200; yinelenen istek hiçbir şey yazmaz).</summary>
+    Ok,
+
+    /// <summary>Tahsis yok, kiracının lisansında değil ya da türü <c>Payment</c> değil (404; ödemesiz türler S5'e dek yazılmaz).</summary>
+    NotFound,
+
+    /// <summary>Tahsisin ödemesi bankadan onaylanmış (onaylı ∧ <c>BankHuman</c>/<c>BankAuto</c>: banka satırı ya da "Evet" dekontu;
+    /// S3b planı Karar 11 a): tahsisi yalnız havale onayının geri alınmasıyla geri alınır (409 <c>use-bank-revert</c>, §6: kargo adımı
+    /// ve fazla ona bağlıdır). Hiçbir şey yazılmaz.</summary>
+    UseBankRevert,
+
+    /// <summary>Tahsis başka bir istekle geri alınmış ya da iki denemede de eşzamanlı bir yazıyla çakıştı (409 <c>stale</c>): liste
+    /// yenilenir.</summary>
+    Stale,
+}
+
+/// <summary>Tek tahsisin geri alınmasının sonucu (<c>BankPaymentDecisionService.ReverseAllocationAsync</c>; tasarım §6; S3b planı
+/// Görev 14, Karar 17). Uç <see cref="AllocationReverseKind.Ok"/>'u 200 <c>{allocationId, reversedAt}</c>'ye çevirir.</summary>
+/// <param name="Kind">Sonucun türü.</param>
+/// <param name="AllocationId"><see cref="AllocationReverseKind.Ok"/>'ta geri alınan tahsis; öbürlerinde boş.</param>
+/// <param name="ReversedAt"><see cref="AllocationReverseKind.Ok"/>'ta geri almanın anı (tahsisin <c>ReversedAt</c>'i; yinelenen
+/// istekte ilk yanıtınki, <c>AllocationReversed</c> olayından); öbürlerinde boş.</param>
+public sealed record AllocationReverseReply(AllocationReverseKind Kind, Guid? AllocationId, DateTimeOffset? ReversedAt);
+
 /// <summary>"Evet"in girdisi (<c>BankPaymentDecisionService.ConfirmAsync</c>; tasarım §6 <c>confirm</c>, S3b planı Karar 5): uç gövdeyi
 /// doğrulayıp müşteriyi kiracının banka lisansında bulduktan sonra kurar.</summary>
 /// <param name="CustomerId">Seçilen müşteri (uçta asıl kayda çözülmüş; servis deneme içinde yeniden çözer: birleştirme yarışı,

@@ -75,10 +75,24 @@ public sealed record BankAskReasonDto(string Code, string Text);
 /// <param name="Rows">Kişinin istekleri ve havaleye göre varsayılan seçim; listede önerisiz ve eşleşmeyen satırda boş.</param>
 /// <param name="Receipts">Aday dekontlar (kişinin ya da müşterisi bilinmeyenler ve ilk değerlendirmenin dekontu), ödeme anı
 /// (eşitlikte Id) sırasıyla.</param>
+/// <param name="Allocations">Kişinin kapanmış isteklerinin geri alınabilir tahsisleri, salt okunur (§6 <c>requests</c>, §4.2; S3b planı
+/// Görev 14, Karar 17): kalanı 0 ya da altında ve süresi geçmemiş kayıtların (listede olsun olmasın) geri alınmamış, ödemesi bankadan
+/// onaylanmamış tahsisleri, yazılış anı (eşitlikte tahsis Id'si) sırasıyla; "Tahsisi geri al" satırın <c>id</c>'siyle
+/// <c>payment-expectations/allocations/{id}/reverse</c>'u çağırır. Listede önerisiz ve eşleşmeyen satırda boş.</param>
 public sealed record BankRequestsDto(
     bool RequestInProgress,
     IReadOnlyList<BankRequestRowDto> Rows,
-    IReadOnlyList<BankReceiptDto> Receipts);
+    IReadOnlyList<BankReceiptDto> Receipts,
+    IReadOnlyList<BankAllocationRowDto> Allocations);
+
+/// <summary>Kapanmış isteğin geri alınabilir tahsisi, salt okunur (§6 <c>requests</c>; beklenti okuyucusunun
+/// <c>ReversibleAllocation</c>'ı).</summary>
+/// <param name="Id">Tahsis: tek tahsisin geri alınmasının <c>{id}</c>'si.</param>
+/// <param name="RecordId">Tahsisin yazıldığı kayıt (kapanmış kaydın biriminde; kapsamın listelenmeyen ya da vazgeçilmiş bir kaydı
+/// olabilir).</param>
+/// <param name="Kind">Tür, küçük harf: S3b'de <c>payment</c> (ödemesiz türler S5'te).</param>
+/// <param name="Amount">Tutar.</param>
+public sealed record BankAllocationRowDto(Guid Id, Guid RecordId, string Kind, decimal Amount);
 
 /// <summary>Bir istek satırı: beklenti okuyucusunun satırı (<c>ExpectationRow</c>), hâli küçük harf.</summary>
 public sealed record BankRequestRowDto(

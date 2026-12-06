@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
@@ -11,8 +12,10 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Payments;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -27,7 +30,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// soruyu kapatamaz: kaybedenin yeniden denemesi soruyu kapalı bulur, düz onaylar. (4) "Tümünü onayla" (panelin eşzamanlı istekleri)
 /// seçim isteyeni atlar, öbürleri 204. Plan dışı: (5) "Aynı ödeme" banka ödemesini kilitli (<c>UPDLOCK</c>) okur, taramanın değerine
 /// güvenmez: taramadan sonra reddedilen ödemenin commit'ini bekler, 409 <c>stale</c> (Karar 11 d; K-10a); (6) bankasız lisans ve
-/// adaysız, bayrağı kapalı banka lisansı işlem açmaz (Karar 11 g), kilitli arama yalnız banka lisansında koşar. Yarışlar sıraya
+/// adaysız, bayrağı kapalı banka lisansı işlem açmaz (Karar 11 g), kilitli arama yalnız banka lisansında koşar. Tek tahsisin geri
+/// alınması (S3b planı Görev 14, Karar 17): (7) dekont tahsisinin geri alınması ile "Evet" ("Bu dekontu onayla") aynı kişi×kapsamın
+/// kayıt jetonunda çarpışır, iki sırada; (8) aynı <c>requestId</c>'li ikinci geri alma ilkinin commit'ini iki okuması arasında
+/// görürse 200 ve ilk yanıt, tek olay (Karar 17'nin sırası: önce tahsis satırı, sonra bu isteğin olayı). Yarışlar sıraya
 /// dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile;
 /// sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
@@ -356,6 +362,141 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         }
     }
 
+    /// <summary>(7) Tek tahsisin geri alınması ile "Evet" aynı kişi×kapsamda (tasarım §5.3: tahsis yazan ya da geri alan her yol
+    /// kişi×kapsamın kayıt jetonunu artırır; S3b planı Görev 14, Karar 17; Review Focus 1), iki sırada. Kişinin 300'lük kaydını panelden
+    /// onaylanan 300'lük dekont kapattı (Karar 9'un tahsisi; kaydın jetonu 2, kayıt bağsız siparişiyle "ödenmiş görünüyor" listede).
+    /// Yarışan "Evet" kolu "Bu dekontu onayla"dır (Görev 9'un dekont kolu; tahsis ve jeton yazımı düz "Evet"inkiyle aynı satırlar):
+    /// aynı kişiye 300'lük havale başka bir bekleyen dekontla onaylanır, kayıt ekranda görülen sürümle (2) seçilir; aynı anda sahip ilk
+    /// dekontun tahsisini geri alır. Hakem iki yazımın da dokunduğu kayıt jetonudur (<c>PaymentRequestRecord.Version</c>); ödemenin
+    /// <c>ApprovalSource</c>'u canlı tahsiste değişmez (onu yazan her yol bekleyen dekontu onaylar ya da tahsisleri aynı kayıtta geri
+    /// alır), düz okuması kararı vermez. <c>geri-alma-once</c>: geri alma "Evet"in kaydından önce commit eder; "Evet"in kaydı kayıt
+    /// jetonunda düşer, yeniden denemesi seçilen kaydın sürümünü değişmiş bulur: 409 <c>stale</c>, dekont bekler, karar satırı ve olay
+    /// yok; tek kazanan geri alma. <c>evet-once</c>: "Evet" geri almanın kaydından önce commit eder; geri almanın kaydı aynı jetonda
+    /// düşer, yeniden denemesi taze sürümle geri alır (girdisi, tahsis ve istek kimliği, "Evet"ten sonra da geçerlidir; Karar 17 kayıt
+    /// sürümü taşımaz): jetonun tek kazananı "Evet", kaybeden baştan kurulur (§4.1), güncelleme kaybolmaz (jeton 4). İki sırada da
+    /// tek <c>AllocationReversed</c> olayı.</summary>
+    [Theory]
+    [InlineData("geri-alma-once")]
+    [InlineData("evet-once")]
+    public async Task Tahsis_geri_almasi_ile_Evet_tek_kazanan(string sira)
+    {
+        await RcsiShouldBeOnAsync();
+        var s = await SeedAsync();
+        var (record, _, allocation) = await ReceiptAllocationAsync(s, 300m);
+        var now = DateTimeOffset.UtcNow;
+        var tx = await AddAwaitingAsync(s.LicenseId, now.AddHours(-3), 300m, proposed: s.Customer);
+        var pending = await AddReceiptAsync(s.LicenseId, s.Customer, 300m, now.AddHours(-2));
+        var hook = new RaceSaveHook();
+        BankDecisionReply? confirmed = null;
+        AllocationReverseReply? reversed = null;
+        if (sira == "geri-alma-once")
+        {
+            hook.Once(async () =>
+            {
+                await using var db = NewDb();
+                reversed = await ReverseAllocationAsync(db, s, allocation.Id, Guid.NewGuid());
+            });
+            await using var confirming = NewDb(hook);
+            confirmed = await ConfirmReceiptAsync(confirming, s, tx, pending.Id, [new RecordToken(record, 2)]);
+        }
+        else
+        {
+            hook.Once(async () =>
+            {
+                await using var db = NewDb();
+                confirmed = await ConfirmReceiptAsync(db, s, tx, pending.Id, [new RecordToken(record, 2)]);
+            });
+            await using var reversing = NewDb(hook);
+            reversed = await ReverseAllocationAsync(reversing, s, allocation.Id, Guid.NewGuid());
+        }
+
+        confirmed.Should().NotBeNull(sira);
+        reversed.Should().NotBeNull(sira);
+        reversed!.Kind.Should().Be(AllocationReverseKind.Ok, sira);
+        var receipt = await PaymentAsync(pending.Id);
+        if (sira == "geri-alma-once")
+        {
+            confirmed!.Kind.Should().Be(BankDecisionReplyKind.Stale, "Evet'in okuduğu kayıt sürümü değişti: bayat ekran yazmaz");
+            (receipt.Status, receipt.ApprovalSource, receipt.BankTransactionId).Should().Be(
+                (PaymentStatus.Pending, (PaymentApprovalSource?)null, (Guid?)null), "dekont bekler");
+            (await RowAsync(tx.Id)).Should().BeEquivalentTo(new
+            {
+                Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1, PaymentId = (Guid?)null,
+            }, "karar satırı aynı");
+            (await TransferEventsAsync(tx.Id)).Should().BeEmpty("kaybeden Evet olay yazmaz");
+            (await VersionAsync(record)).Should().Be(3, "jetonu yalnız geri alma artırdı");
+        }
+        else
+        {
+            confirmed!.Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Evet yazıldı");
+            (receipt.Status, receipt.ApprovalSource, receipt.BankTransactionId).Should().Be(
+                (PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.BankHuman, (Guid?)tx.Id));
+            (await AllocationsOfPaymentAsync(pending.Id)).Should().BeEmpty(
+                "Evet kaydın kalanını tahsisle 0 okudu: küçülmemiş seçim tahsis almaz");
+            (await TransferEventsAsync(tx.Id)).Select(e => e.Action).Should().Equal(BankDecisionActions.Confirmed);
+            (await VersionAsync(record)).Should().Be(4,
+                "geri almanın yeniden denemesi Evet'in yazdığı sürümden artırdı: güncelleme kaybolmadı");
+        }
+        (await AllocationAsync(allocation.Id)).ReversedAt.Should().Be(reversed.ReversedAt, sira);
+        (await LicenseEventsAsync(s.LicenseId)).Where(e => e.Action == BankDecisionActions.AllocationReversed)
+            .Should().ContainSingle(sira);
+        hook.ConcurrencyFailures.Should().Be(1, $"{sira}: kaybedenin kaydı kayıt jetonunda düştü");
+    }
+
+    /// <summary>(8) Karar 17'nin sırası (önce tahsis satırı, sonra bu isteğin <c>AllocationReversed</c> olayı; S3a Karar 6 emsali):
+    /// yinelenen istek (WPF'in dayanıklılık katmanı) ilkinin commit'ini iki okuması arasında görür. İlk geri alma kaydının başında
+    /// tutulur (tahsisi ve olayı henüz yazılmadı); yineleme işlem içindeki iki okumasından birincisini bitirir, ikincisinin önünde durur
+    /// (<see cref="AllocationReplayWindow"/>, okuma sırasına bakmaz); ilk istek yazar ve commit eder, yineleme öbür okumayı ancak ondan
+    /// sonra yapar. Tahsis satırı önce okunduğu için yineleme geri alınmamış satırı ve ilkinin olayını görür: 200 ve ilk yanıt (aynı
+    /// geri alma anı), hiçbir şey yazmaz, tek olay, jeton bir kez artar. Sıra ters olsaydı olayı göremez, geri alınmış satırı görür ve
+    /// kendi isteğine 409 <c>stale</c> alırdı.</summary>
+    [Fact]
+    public async Task Ayni_requestIdli_ikinci_geri_alma_ilkinin_commitini_iki_okuma_arasinda_gorurse_200_tek_olay()
+    {
+        await RcsiShouldBeOnAsync();
+        var s = await SeedAsync();
+        var (record, _, allocation) = await ReceiptAllocationAsync(s, 300m);
+        var requestId = Guid.NewGuid();
+        var window = new AllocationReplayWindow();
+        var hook = new RaceSaveHook();
+        Task<AllocationReverseReply>? second = null;
+        var firedOnReversal = false;
+        hook.Once(async saving =>
+        {
+            firedOnReversal = saving.ChangeTracker.Entries<BankDecisionEvent>()
+                .Any(e => e.State == EntityState.Added && e.Entity.Action == BankDecisionActions.AllocationReversed);
+            // Yineleme ilkinin kaydı tutulurken başlar; ilki ancak yineleme iki okumasının arasına varınca yazar (yineleme oraya
+            // varmadan biterse de bırakılır; iddialar düşer).
+            window.Arm(saving, allocation.Id, requestId);
+            second = Task.Run(async () =>
+            {
+                await using var db = NewDb(window);
+                return await ReverseAllocationAsync(db, s, allocation.Id, requestId);
+            });
+            await Task.WhenAny(window.BetweenReads, second).WaitAsync(WaitLimit);
+        });
+
+        AllocationReverseReply first;
+        await using (var reversing = NewDb(hook, window))
+            first = await ReverseAllocationAsync(reversing, s, allocation.Id, requestId);
+        // İlk istek commit etmeden bittiyse yineleme pencerede asılı kalmasın.
+        window.Release();
+        second.Should().NotBeNull("kanca ilk geri almanın kaydında tetiklenmeli");
+        var replayed = await second!.WaitAsync(WaitLimit);
+        window.Disarm();
+
+        firedOnReversal.Should().BeTrue("kanca ilk geri almanın kaydında tetiklenmeli");
+        window.SecondReadAfterCommit.Should().BeTrue("ilkinin commit'i yinelemenin iki okuması arasına düşmeli");
+        first.Kind.Should().Be(AllocationReverseKind.Ok);
+        replayed.Should().Be(first,
+            "yineleme tahsis satırını commit'ten önce, kendi isteğinin olayını sonra okudu; kendi isteğine 409 almaz, ilk yanıtı alır");
+        hook.ConcurrencyFailures.Should().Be(0, "ilkinin kaydı çakışmadı");
+        (await LicenseEventsAsync(s.LicenseId)).Where(e => e.Action == BankDecisionActions.AllocationReversed)
+            .Should().ContainSingle("yineleme yazmaya girişmedi").Which.RequestId.Should().Be(requestId);
+        (await AllocationAsync(allocation.Id)).ReversedAt.Should().Be(first.ReversedAt);
+        (await VersionAsync(record)).Should().Be(3, "kapsam jetonu bir kez arttı");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Seeded(Guid OwnerId, Guid LicenseId, Guid Customer, Guid Other);
@@ -390,6 +531,112 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         ReceiptBankChoice? choice = null) =>
         BankServiceGraph.Build(db, _bank).Decisions.ApproveReceiptAsync(receiptId, s.OwnerId, choice, OwnerApproving,
             CancellationToken.None);
+
+    /// <summary>Karar servisinin "Bu dekontu onayla"sı verilen bağlamda (sahip, panel; ilk müşteriye, revizyon 1, dekontun ekranda
+    /// görülen hâli <c>pending</c>, seçilen istekler sürümleriyle).</summary>
+    private Task<BankDecisionReply> ConfirmReceiptAsync(LicenseDbContext db, Seeded s, BankTransaction tx, Guid receiptId,
+        IReadOnlyList<RecordToken> requests) =>
+        BankServiceGraph.Build(db, _bank).Decisions.ConfirmAsync(s.LicenseId, tx.Id,
+            new BankConfirmInput(s.Customer, Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: receiptId,
+                ReceiptStatus: PaymentStatus.Pending, Requests: requests),
+            OwnerAtPanel, s.OwnerId, DataDestruction.AdminActor, CancellationToken.None);
+
+    /// <summary>Karar servisinin tek tahsis geri alması verilen bağlamda (kiracı, sahip, panel).</summary>
+    private Task<AllocationReverseReply> ReverseAllocationAsync(LicenseDbContext db, Seeded s, Guid allocationId,
+        Guid requestId) =>
+        BankServiceGraph.Build(db, _bank).Decisions.ReverseAllocationAsync(s.OwnerId, allocationId, requestId, OwnerAtPanel,
+            CancellationToken.None);
+
+    /// <summary>Düz dekont onayının tahsisi, gerçek yoldan (Karar 9): ilk müşterinin yeni yayınında tek siparişli teslim edilmiş kira
+    /// (tutar <paramref name="amount"/>) ve aynı tutarlı bekleyen dekont; dekont karar servisinden onaylanır (lisans <c>enabled</c>:
+    /// kalanı dekonta eşit tek birim), tahsis dekontun Id'siyle kayda yazılır, kaydın jetonu 2 olur. O anda aynı tutarda açık soru
+    /// yoktur (soru kapanışı denenmez).</summary>
+    private async Task<(Guid Record, Payment Receipt, PaymentExpectationAllocation Allocation)> ReceiptAllocationAsync(Seeded s,
+        decimal amount)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var stream = await AddStreamAsync(s.LicenseId, now.AddHours(-8));
+        var record = await AddLeaseAsync(s.LicenseId, s.Customer, stream,
+            [await AddOrderAsync(s.LicenseId, s.Customer, stream, amount)], now.AddHours(-7));
+        var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, amount, now.AddHours(-6));
+        await using (var db = NewDb())
+            (await ApproveAsync(db, s, receipt.Id)).Outcome.Should().Be(PaymentDecisionOutcome.Decided, "ön koşul: dekont onaylandı");
+        var allocation = (await AllocationsOfPaymentAsync(receipt.Id)).Should().ContainSingle("ön koşul: Karar 9'un tahsisi").Subject;
+        (allocation.ExpectationId, allocation.Amount).Should().Be((record, amount), "ön koşul");
+        (await VersionAsync(record)).Should().Be(2, "ön koşul: tahsis kapsamın jetonunu artırdı");
+        return (record, await PaymentAsync(receipt.Id), allocation);
+    }
+
+    private async Task<Guid> AddStreamAsync(Guid licenseId, DateTimeOffset startedAt)
+    {
+        var id = Guid.NewGuid();
+        await using var db = NewDb();
+        db.StreamSessions.Add(new StreamSession { Id = id, LicenseId = licenseId, StartedAt = startedAt, UpdatedAt = startedAt });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    /// <summary>Müşterinin yayındaki basılmış, iptal edilmemiş siparişi (kaydeder).</summary>
+    private async Task<Guid> AddOrderAsync(Guid licenseId, Guid customer, Guid stream, decimal price)
+    {
+        var id = Guid.NewGuid();
+        var at = DateTimeOffset.UtcNow.AddHours(-9);
+        await using var db = NewDb();
+        db.Orders.Add(new Order
+        {
+            Id = id, LicenseId = licenseId, SessionId = stream, CustomerId = customer.ToString("N"), Platform = "youtube",
+            Username = $"u_{id:N}", Price = price, AddedAt = at, PrintedAt = at, UpdatedAt = at,
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    /// <summary>Teslim edilmiş kira (kaydeder): kişi tek kayıt, istenen Σ fiyat, istekteki fiyatlar siparişlerin bugünkü fiyatı;
+    /// sürüm 1.</summary>
+    private async Task<Guid> AddLeaseAsync(Guid licenseId, Guid customer, Guid stream, IReadOnlyList<Guid> orders,
+        DateTimeOffset at)
+    {
+        var id = Guid.NewGuid();
+        var hex = customer.ToString("N");
+        var scope = $"{PaymentRequestRules.SessionScopePrefix}{stream:N}";
+        var personKey = PaymentPersonKey.ForCanonical(customer, null);
+        await using var db = NewDb();
+        var prices = await db.Orders.Where(o => orders.Contains(o.Id)).ToDictionaryAsync(o => o.Id, o => o.Price);
+        var total = prices.Values.Sum();
+        db.PaymentRequestRecords.Add(new PaymentRequestRecord
+        {
+            Id = id, LicenseId = licenseId, PersonKey = personKey, PersonKeyHash = PaymentPersonKey.Hash(personKey),
+            ScopeKey = scope, OwnerWpfCustomerId = hex, ReplicaId = Guid.NewGuid(), Kind = PaymentRequestKind.Lease,
+            State = PaymentRequestState.Delivered, RequestHash = SHA256.HashData(id.ToByteArray()), StartedAt = at, Version = 1,
+            ProductTotal = total, TotalBeforeBalance = total, NetAmount = total, AppliedAmount = 0m, FullyFromBalance = false,
+            RecipientPaysAtRequest = false, LeaseUntil = at + PaymentRequestLeaseService.LeaseDuration,
+            FinishedAt = at.AddMinutes(1),
+            Members = [new PaymentRequestMember { LicenseId = licenseId, WpfCustomerId = hex, ScopeKey = scope }],
+            RecordOrders = orders
+                .Select(o => new PaymentRequestRecordOrder { LicenseId = licenseId, OrderId = o, PriceAtRequest = prices[o] })
+                .ToList(),
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    private async Task<int> VersionAsync(Guid recordId)
+    {
+        await using var db = NewDb();
+        return await db.PaymentRequestRecords.AsNoTracking().Where(r => r.Id == recordId).Select(r => r.Version).SingleAsync();
+    }
+
+    private async Task<PaymentExpectationAllocation> AllocationAsync(Guid allocationId)
+    {
+        await using var db = NewDb();
+        return await db.PaymentExpectationAllocations.AsNoTracking().SingleAsync(a => a.Id == allocationId);
+    }
+
+    private async Task<List<PaymentExpectationAllocation>> AllocationsOfPaymentAsync(Guid paymentId)
+    {
+        await using var db = NewDb();
+        return await db.PaymentExpectationAllocations.AsNoTracking().Where(a => a.PaymentId == paymentId).ToListAsync();
+    }
 
     /// <summary>Kiracı (verilmezse yazılır), lisansı ve iki ayrı kişi (grupsuz iki müşteri). Lisans <c>enabled</c> (bayrak,
     /// <c>Since</c>, eşleştirmeye açık bağlantı), <c>off</c> (bayrak kapalı, <c>Since</c> ve bağlantı duruyor) ya da <c>bankasiz</c>
@@ -545,6 +792,80 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
             await _release.Task;
             return result;
         }
+    }
+
+    /// <summary>
+    /// Karar 17'nin penceresi (<see cref="Controllers.Panel.PanelBankTransferDecisionConcurrencyTests"/>'in okuma penceresinin tahsis
+    /// karşılığı): <see cref="Arm"/>'dan sonra ilk istek DIŞINDAKİ bağlamın, tahsis geri almasının işlem içindeki iki okumasından
+    /// (tahsis satırı, tahsis Id'si parametresiyle; bu istek kimliğinin olayı) İKİNCİSİNİ ilk isteğin işlemi commit edene dek bekletir.
+    /// Okuma sırasına bakmaz: hangisi önce gelirse commit'ten önce, öbürü commit'ten sonra koşar; sıra ters çevrilse test düşer.
+    /// İşlemden önceki izlemesiz okuma (tahsisin lisansı, karar kilidi için) sayılmaz. Commit'i yalnız ilk isteğin bağlamı işaretler.
+    /// Kurulmamışken her komutu olduğu gibi geçirir.
+    /// </summary>
+    private sealed class AllocationReplayWindow : DbCommandInterceptor, IDbTransactionInterceptor
+    {
+        private readonly TaskCompletionSource _between = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DbContext? _first;
+        private Guid _allocationId;
+        private Guid _requestId;
+        private int _reads;
+        private int _committedByFirst;
+        private int _secondReadAfterCommit;
+
+        /// <summary>Yineleme birinci okumasını bitirdi, ikincisinin önünde bekliyor.</summary>
+        public Task BetweenReads => _between.Task;
+
+        /// <summary>Yinelemenin ikinci okuması ilk isteğin commit'inden sonra koştu (güvenlik bırakmasından sonra değil).</summary>
+        public bool SecondReadAfterCommit => Volatile.Read(ref _secondReadAfterCommit) == 1;
+
+        /// <summary>Pencereyi kurar: <paramref name="first"/> kaydı tutulan ilk isteğin bağlamı.</summary>
+        public void Arm(DbContext first, Guid allocationId, Guid requestId)
+        {
+            _allocationId = allocationId;
+            _requestId = requestId;
+            Volatile.Write(ref _first, first);
+        }
+
+        /// <summary>Güvenlik: ilk istek commit etmeden bittiyse bekleyen yinelemeyi bırakır (test asılı kalmaz, iddialar düşer).</summary>
+        public void Release() => _committed.TrySetResult();
+
+        public void Disarm() => Volatile.Write(ref _first, null);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _first) is { } first && !ReferenceEquals(eventData.Context, first) && IsDecisionRead(command)
+                && Interlocked.Increment(ref _reads) == 2)
+            {
+                _between.TrySetResult();
+                await _committed.Task;
+                Volatile.Write(ref _secondReadAfterCommit, Volatile.Read(ref _committedByFirst));
+            }
+            return result;
+        }
+
+        public Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _first) is { } first && ReferenceEquals(eventData.Context, first))
+            {
+                Volatile.Write(ref _committedByFirst, 1);
+                _committed.TrySetResult();
+            }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Geri almanın işlem içindeki iki okumasından biri: tahsis satırı ya da bu istek kimliğinin olayı.</summary>
+        private bool IsDecisionRead(DbCommand command) =>
+            command.Transaction is not null
+            && ((command.CommandText.Contains("FROM [PaymentExpectationAllocations]", StringComparison.Ordinal)
+                 && Carries(command, _allocationId))
+                || (command.CommandText.Contains("FROM [BankDecisionEvents]", StringComparison.Ordinal)
+                    && Carries(command, _requestId)));
+
+        private static bool Carries(DbCommand command, Guid value) =>
+            command.Parameters.Cast<DbParameter>().Any(p => p.Value is Guid id && id == value);
     }
 
     /// <summary>Bağlamın EF komutlarını ve başlattığı işlemleri sayar (ham ADO.NET komutu, ör. uygulama kilidi, görünmez; kilit yalnız
