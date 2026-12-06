@@ -725,6 +725,40 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > da kaldırır (kaldırma dekontu gap'e döndürür, `ClosedByReceipt` satır
 > dekontsuz kalır); silme ve talep o öneriyi bırakır.
 
+> **UYARI — Banka Faz 2 S3b tabanı (onay, tahsis ve geri alma, spec
+> 2026-10-10 §2.5, §14, §15).** S3b göçü (`BankSharedIbanS3b`) dar IBAN
+> tekilini (`IX_CustomerIbanMemories_LicenseId_IbanHash`) düşürür: bir IBAN
+> birden çok müşteriye bağlanabilir; aynı müşteriye ikinci bağ geniş tekilde
+> yine 2601 alır. Genişletme değil gevşetme. Tahsise eşzamanlılık jetonu
+> ekler (`PaymentExpectationAllocations.ReversedAt`; şema işlemi yok, yalnız
+> model). Otomatik geri alma (yukarıdaki workflow) S3a imajını çalıştırır,
+> göç kalır: S3a imajı çok bağa hazırdır (`BankSharedIbanS3bMigrationTests`).
+> Göçün `Down`'u kullanılmaz.
+>
+> Pencerede S3a imajının kalıntıları (hiçbiri yanlış veri yazmaz):
+> - IBAN öğretimi (`LearnIbanAsync`) özetin bağlarından sırasız tek satır
+>   okur: çok bağlı özette başka müşterinin satırına denk gelirse tazelemesi
+>   ya da öğretmesi gereken yerde çelişki döner. Bağ tazelenmez, erken
+>   silinir (temkinli yön).
+> - Eşzamanlı iki öğretim iki müşteriye bağ yazabilir (fazladan soru).
+> - Müşteri senkronu IBAN 2601'inde 500 döner (S3b: bir kez yeniden dener,
+>   ikincide 409 `sync-conflict`).
+> - Kanıt kaybı (`UnbindPaymentsAsync`) banka satırını da boşaltır (prod'da
+>   banka satırı yok).
+> - Dekontun aday seçimi satır düzeyine döner (fazladan gap).
+> - Pencerede onaylanan dekontun `ApprovalSource`'u boş kalır (S3b öncesi
+>   dekont gibi sayılır, banka kaynaklı değil).
+>
+> Pencere sayımı (salt okunur, S3b yeniden yayınlanmadan önce koşulur; birden
+> çok müşteriye bağlı özet sayısı, sırasız okumanın etkilediği özetler):
+> `SELECT COUNT(*) FROM (SELECT LicenseId, IbanHash FROM CustomerIbanMemories GROUP BY LicenseId, IbanHash HAVING COUNT(DISTINCT WpfCustomerId) > 1) x`
+>
+> Prod'da banka satırı, tahsis, kargo adımı, `BankConfirm` bağı ve karar
+> olayı yoktur: karar katmanı bu sürümde kapalı (`DecisionLayerReady`),
+> geri alınacak karar verisi yok. S2b öncesi imaja (#571'den eski) dönülmez:
+> o imajın eşleştiricisi özetin tek bağını okur (`FirstOrDefault`), çok bağlı
+> özette rastgele bir müşteriye IBAN önerisi yapar.
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık
