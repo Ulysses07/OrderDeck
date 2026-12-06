@@ -503,10 +503,11 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
     }
 
     /// <summary>Kargo adımları (tasarım §4.6.5, §11.2; Karar 13): bu ödemenin açık adımları <c>Reverting</c>, jeton +1, hâl anı ve
-    /// sıradaki deneme geri almanın anı, deneme sayısı 0; verilmiş karar, neden ve donmuş siparişler yerinde (kargo bağı ve kararın
-    /// etkisi koşucuda, S3d). Önceki döngünün kapanmış adımına dokunulmaz. Yanıtın <c>shipmentDecisionKept</c>'i kararlı bir adımda
-    /// (burada tohumlanmış <c>Decision</c>) doğru, <c>shipped</c> S3b'de hep yanlış (verisi S3d); olay aynı değerleri ve adım Id'lerini
-    /// taşır.</summary>
+    /// sıradaki deneme geri almanın anı, deneme sayısı 0; verilmiş karar ve donmuş siparişler yerinde (kargo bağı ve kararın etkisi
+    /// koşucuda, S3d). Önceki döngünün kapanmış adımına dokunulmaz. Yanıtın <c>shipmentDecisionKept</c>'i kararlı bir adımda (burada
+    /// bağlanmış adıma tohumlanmış <c>Decision</c>: <c>Bound</c> + <c>Hold</c>, uygulanmış karar) doğru, <c>shipped</c> S3b'de hep
+    /// yanlış (verisi S3d); olay aynı değerleri ve adım Id'lerini taşır. Geri almadaki neden (<c>Reason</c>) kuralı S3d'de, burada
+    /// sınanmaz.</summary>
     [Fact]
     public async Task Kargo_adimlari_Reverting_yanit_kargo_alanlari()
     {
@@ -526,13 +527,13 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         var decidedPayment = (await BankPaymentsAsync(decided.Id)).Single();
         var step = (await StepsAsync(decidedPayment.Id)).Should().ContainSingle().Subject;
         step.Orders.Should().HaveCount(2, "ön koşul: donmuş küme");
-        // Verilmiş kargo kararı S3d'de doğar; burada tohumlanır.
+        // Bağlanmış adımda verilmiş kargo kararı (Bound + Hold) S3d'de doğar; burada tohumlanır. Nedeni boş kalır (bağlı adım).
         var nextAttempt = now.AddHours(3);
         await WithDbAsync(async db =>
         {
             var tracked = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == step.Id);
+            tracked.State = PaymentShipmentStepState.Bound;
             tracked.Decision = PaymentShipmentStepDecision.Hold;
-            tracked.Reason = PaymentShipmentStepReason.SessionLive;
             tracked.Attempts = 2;
             tracked.NextAttemptAt = nextAttempt;
             tracked.Version = 4;
@@ -565,10 +566,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             NextAttemptAt = (DateTimeOffset?)reverted.CreatedAt,
             Attempts = 0,
             Decision = (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Hold,
-            Reason = (PaymentShipmentStepReason?)PaymentShipmentStepReason.SessionLive,
             CustomerKey = step.CustomerKey,
             CreatedAt = step.CreatedAt,
-        }, "adım Reverting; karar, neden ve doğuş yerinde");
+        }, "adım Reverting; karar ve doğuş yerinde");
         after.Single(s => s.Id == step.Id).Orders.Should().BeEquivalentTo(step.Orders, o => o.Excluding(x => x.Step),
             "donmuş siparişler ve bağları yerinde (çözme koşucuda)");
         after.Single(s => s.Id == closedBefore.Id).Should().BeEquivalentTo(closedBefore, o => o.Excluding(s => s.Payment),

@@ -66,8 +66,9 @@ public static class PaymentShipmentSteps
     /// <summary>
     /// Geri alınan ödemenin adımlarını <c>Reverting</c> yapar (sınıf özeti, "Geri alma"; kaydetmez): adım izlenen olmalıdır; jeton
     /// (<see cref="PaymentShipmentStep.Version"/>) +1 (koşucunun ya da kararın eşzamanlı yazısı kayıtta düşer), hâl anı ve sıradaki
-    /// deneme geri almanın anı, deneme sayısı 0 (koşucu hemen alır). Neden, verilmiş karar ve donmuş siparişlere (bağ alanları dahil)
-    /// dokunulmaz: bağı ve kararın etkisini koşucu ele alır (S3d).
+    /// deneme geri almanın anı, deneme sayısı 0 (koşucu hemen alır). Verilmiş karara ve donmuş siparişlere (bağ alanları dahil)
+    /// dokunulmaz: kargo bağı ve kararın etkisi koşucuda (S3d). Neden (<see cref="PaymentShipmentStep.Reason"/>) S3b'de değişmez;
+    /// geri almadaki neden kuralı S3d'de.
     /// </summary>
     /// <param name="steps">Ödemenin açık (geri alınmakta ya da kapanmış olmayan), izlenen adımları.</param>
     /// <param name="now">Geri almanın anı.</param>
