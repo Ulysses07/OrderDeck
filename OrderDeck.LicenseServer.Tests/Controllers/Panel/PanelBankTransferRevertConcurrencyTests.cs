@@ -23,10 +23,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// Görev 12, Karar 13, Review Focus 1 ve 3) yarışları ve şema kısıtları GERÇEK SQL Server'da, RCSI açık: InMemory işlem, satır kilidi,
 /// uygulama kilidi ve tekil indeks uygulamaz. (1) Geri alma ile aynı kişi×kapsamdaki "Evet" kayıt jetonunda çarpışır: "Evet"in okuduğu
 /// sürümü geri alma artırır, "Evet" bayat ekranla tahsis yazamaz (409 <c>stale</c>), tek kazanan. (2) Aynı revizyonla iki eşzamanlı
-/// geri almadan biri yazar; öbürü banka ödemesinin kilitli okumasında kazananın commit'ini bekler, ödemeyi artık onaylı görmez,
-/// yeniden denemede satırı kararlı bulur: 409 <c>already-decided</c>, tek olay. (3) Geri alma ile dekont onayının "Aynı ödeme"si banka
-/// ödemesinin satırında <c>UPDLOCK</c>'la sıralanır, iki sırada da dekont dayanaksız <c>Rejected</c> kalmaz: "Aynı" önce ⇒ geri alma
-/// onun kilidinde bekler, "Aynı ödeme" olaylarını commit'ten sonra okur ve dekontu açar; geri alma önce ⇒ "Aynı" 409 <c>stale</c>.
+/// geri almadan biri yazar; öbürü kazananın kilidinde commit'i bekler, yeniden denemede satırı kararlı bulur: 409
+/// <c>already-decided</c>, tek olay (bekleme noktası sınanmaz). (3) Geri alma ile dekont onayının "Aynı ödeme"si banka ödemesinin
+/// satırında <c>UPDLOCK</c>'la sıralanır, iki sırada da dekont dayanaksız <c>Rejected</c> kalmaz: "Aynı" önce ⇒ geri alma onun
+/// kilidinde bekler, "Aynı ödeme" olaylarını commit'ten sonra okur ve dekontu açar (geri almanın <c>UPDLOCK</c>'unu bu sıra
+/// kanıtlar); geri alma önce ⇒ "Aynı" 409 <c>stale</c>.
 /// (4) Geri alınan "Evet" dekontunun adımı <c>Reverting</c>'te beklerken aynı dekonta yeniden "Evet" yeni adım yazar (filtreli tekil
 /// <c>UX_PaymentShipmentSteps_Open</c>). (5) Geri almadan sonra başka müşteriye onayın banka satırı <c>bank:{tx:N}:2</c> gerçek tekil
 /// indeksten geçer. (6) Geri alınmış havale dekont onayıyla kapanmaz (bağdaştırıcı karar katmanındaki hareketi aday saymaz;
@@ -112,9 +113,12 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
     }
 
     /// <summary>(2) Aynı revizyonla iki eşzamanlı geri alma (iki PC): ilki yazar ve commit'i tutulur; ikincisi satırı (RCSI'da eski
-    /// sürümüyle, onaylı) okur, banka ödemesinin kilitli okumasında ilkinin satır kilidinde bekler. İlki commit edince ödemeyi artık
-    /// onaylı görmez: deneme temiz izleyiciyle yeniden kurulur, taze satır revizyonu tutmaz: 409 <c>already-decided</c>
-    /// (<c>unmatched</c>, 3). Tek <c>Reverted</c> olayı; ödeme bir kez reddedildi, adım ve tahsis bir kez geri alındı.</summary>
+    /// sürümüyle, onaylı) okur ve ilkinin kilidinde bekler. İlki commit edince ikincinin denemesi çakışmayla düşer, temiz izleyiciyle
+    /// yeniden kurulur, taze satır revizyonu tutmaz: 409 <c>already-decided</c> (<c>unmatched</c>, 3). Tek <c>Reverted</c> olayı;
+    /// ödeme bir kez reddedildi, adım ve tahsis bir kez geri alındı. Bekleme noktası sınanmaz: <see cref="BlockedRequestProbe"/> yalnız
+    /// kazananın oturumunda beklendiğini görür. Bugün kaybeden banka ödemesinin <c>UPDLOCK</c>'lu okumasında bekler; kilit kalksa
+    /// kaydın ilk UPDATE'inde bekler, jetonda düşer ve bu testin iddiaları yine tutardı. Geri almanın <c>UPDLOCK</c>'unun kanıtı
+    /// <see cref="Geri_alma_ile_Ayni_odeme_sirali"/>'nin <c>ayni-once</c> sırasıdır.</summary>
     [Fact]
     public async Task Iki_eszamanli_geri_almadan_biri_200_oburu_already_decided()
     {
@@ -159,13 +163,13 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
         first.Kind.Should().Be(BankDecisionReplyKind.Ok);
         (second.Kind, second.Decision, second.DecisionRevision).Should().Be(
             (BankDecisionReplyKind.AlreadyDecided, (PaymentMatchDecision?)PaymentMatchDecision.Unmatched, (int?)3),
-            "kaybeden kilitli okumada kazananın commit'ini bekledi, yeniden denemede satırı kararlı buldu");
+            "kaybeden kazananın commit'ini bekledi, yeniden denemede satırı kararlı buldu");
         (await TransferEventsAsync(tx.Id)).Count(e => e.Action == BankDecisionActions.Reverted).Should().Be(1, "tek olay");
         (await PaymentAsync(payment.Id)).Status.Should().Be(PaymentStatus.Rejected);
         (await StepsAsync(payment.Id)).Single().Version.Should().Be(stepBefore.Version + 1, "adım bir kez geri alındı");
         (await RecordAllocationsAsync(record)).Should().ContainSingle().Which.ReversedAt.Should().NotBeNull();
         (await VersionAsync(record)).Should().Be(3, "kapsam jetonu bir kez arttı");
-        waited.Should().BeTrue("kaybeden banka ödemesinin kilitli okumasında kazananın satır kilidinde bekledi");
+        waited.Should().BeTrue("kaybeden kazananın kilidinde bekledi");
     }
 
     /// <summary>(3) Geri alma ile "Aynı ödeme" aynı banka ödemesinde sıralanır (Karar 11 d ve 13; Review Focus 3). <c>ayni-once</c>:
