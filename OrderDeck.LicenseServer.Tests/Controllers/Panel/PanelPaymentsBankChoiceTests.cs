@@ -29,8 +29,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// gösterilen Id'leri taşır, arada yeni aday doğduysa yine 409; "Aynı" güncel adaylardan birini taşır, dekontu sabit gerekçeyle
 /// kapatır (push, etiket ve iş yok, olay iki ödemeyi bağlar). Kişi düzeyi (IG dekontu, TT havalesi) ve müşterisi bilinmeyen banka
 /// ödemesinin yalnız kişisi bilinmeyen dekontta aday oluşu; gövdenin geçersiz birleşimleri (K-10a); bankasız lisansın bugünkü yolu
-/// (koruma) ve yeniden denenebilir hatanın <c>not-pending</c> sayılmaması (bir kez daha, ikincide 409 <c>stale</c>). Soru kapanışı ve
-/// dekont tahsisi <see cref="Services.Payments.PaymentApprovalServiceTests"/>'te, gerçek SQL Server yarışları
+/// (koruma) ve yeniden denenebilir hatanın <c>not-pending</c> sayılmaması (bir kez daha, ikincide 409 <c>stale</c>); takvimin ucundaki
+/// ödeme anının aday penceresini taşırmaması (inceleme bulgusu). Soru kapanışı ve dekont tahsisi
+/// <see cref="Services.Payments.PaymentApprovalServiceTests"/>'te, gerçek SQL Server yarışları
 /// <see cref="Services.Bank.ReceiptBankInteractionRelationalTests"/>'te. Tohumlar üretilir (kimlik, kullanıcı adı, telefon). Aday
 /// sorusunu, "Ayrı"yı, "Aynı"yı ve kişi düzeyini sınayan testler önce kapının gerçek hâlini iddia eder. Yeniden deneme
 /// (<c>Jeton_cakismasi_...</c>), gövde (<c>Gecersiz_secim_govdesi_...</c>) ve bayat seçim (<c>Ayri_secim_aday_kalmadiysa_...</c>)
@@ -533,6 +534,39 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
         }
         (await LicenseEventsAsync(license)).Should().BeEmpty("bayat seçim olay yazmaz");
         (await PaymentAsync(candidateBank.Id)).Status.Should().Be(PaymentStatus.Approved);
+    }
+
+    /// <summary>Takvimin ucundaki ödeme anı (inceleme bulgusu; plan dışı test): shopper ucu geçmiş tarihi reddetmez, WPF senkronu ödeme
+    /// anını olduğu gibi yazar. ±2 günlük aday penceresi tarihi taşırmaz (<see cref="PaymentMatchReconciler.CandidateWindowBounds"/>):
+    /// banka lisansında (bayrağı kapalı, prod'daki gibi, ve <c>enabled</c>: soru kapanışının penceresi de) ödeme anı 0001-01-01 ya da
+    /// 9999-12-31 olan bekleyen dekontun gövdesiz onayı 204, dekont <c>ReceiptHuman</c> ile onaylı; ardından gecikmeli bağdaştırma işi
+    /// (dekontun aday hareketleri, S3b öncesi pencere) aynı dekontta düşmez. Taşan pencere <c>ArgumentOutOfRangeException</c> atardı:
+    /// onay 500, dekont hiç onaylanamazdı.</summary>
+    [Theory]
+    [InlineData(Off, "takvimin-basi")]
+    [InlineData(Off, "takvimin-sonu")]
+    [InlineData(Enabled, "takvimin-basi")]
+    [InlineData(Enabled, "takvimin-sonu")]
+    public async Task Odeme_ani_takvimin_ucundaki_dekont_banka_lisansinda_onaylanir_gecikmeli_is_dusmez(string hal, string uc)
+    {
+        var paidAt = uc == "takvimin-basi" ? DateTimeOffset.MinValue : new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.Zero);
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId, hal);
+        (await GateAsync(license)).Should().Be(hal == Enabled ? BankQuestionState.Enabled : BankQuestionState.Off, "ön koşul");
+        var customer = await AddCustomerAsync(license);
+        var (shopper, _) = await AddShopperLinkAsync(license, customer);
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Pending, paidAt, 250m, customer, shopper);
+
+        var resp = await ApproveAsync(tenant.Client, receipt.Id);
+
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+        var approved = await PaymentAsync(receipt.Id);
+        (approved.Status, approved.ApprovalSource).Should().Be(
+            (PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.ReceiptHuman));
+        using var scope = _factory.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<PaymentMatchReconcileJob>();
+        var run = () => job.RunAsync(receipt.Id, CancellationToken.None);
+        await run.Should().NotThrowAsync("gecikmeli işin aday penceresi de taşmaz");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

@@ -1120,8 +1120,7 @@ public sealed class BankPaymentDecisionService(
     /// <param name="customer">Dekontun kişisinin asıl kaydı (izlerin kuralıyla çözülmüş).</param>
     private async Task CloseQuestionAsync(Payment receipt, Guid customer, BankActor actor, DateTimeOffset now, CancellationToken ct)
     {
-        var windowStart = receipt.PaidAt - PaymentMatchReconciler.CandidateWindow;
-        var windowEnd = receipt.PaidAt + PaymentMatchReconciler.CandidateWindow;
+        var (windowStart, windowEnd) = PaymentMatchReconciler.CandidateWindowBounds(receipt.PaidAt);
         var transfers = db.BankTransactions
             .Where(t => t.LicenseId == receipt.LicenseId && t.Amount == receipt.Amount && t.OccurredAt >= windowStart
                         && t.OccurredAt <= windowEnd)
@@ -2554,9 +2553,9 @@ public sealed class BankPaymentDecisionService(
     /// Bekleyen dekont (a) bağa bakılmadan izdir, ayrıca sınanmaz.</summary>
     private async Task<bool> ReleasedReceiptIsTraceAsync(BankTransaction tx, PersonRef person, Payment receipt, CancellationToken ct)
     {
+        var (windowStart, windowEnd) = PaymentMatchReconciler.CandidateWindowBounds(tx.OccurredAt);
         if (receipt.Status != PaymentStatus.Approved || receipt.BankTransactionId is not null || receipt.Amount != tx.Amount
-            || receipt.PaidAt < tx.OccurredAt - PaymentMatchReconciler.CandidateWindow
-            || receipt.PaidAt > tx.OccurredAt + PaymentMatchReconciler.CandidateWindow)
+            || receipt.PaidAt < windowStart || receipt.PaidAt > windowEnd)
             return false;
         var customer = (await traces.CustomersOfAsync(tx.LicenseId, [receipt], ct))[receipt.Id];
         return customer is not { } known || person.Members.Contains(known);

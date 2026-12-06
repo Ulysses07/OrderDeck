@@ -198,6 +198,27 @@ public sealed class PaymentMatchReconciler
 {
     public static readonly TimeSpan CandidateWindow = TimeSpan.FromDays(2);
 
+    /// <summary>
+    /// <paramref name="at"/>'in ±<see cref="CandidateWindow"/> aday penceresinin sınırları (dahil), UTC'de
+    /// <see cref="DateTimeOffset.MinValue"/> ve <see cref="DateTimeOffset.MaxValue"/>'ya kırpılmış. Dekontun ödeme anı takvimin ucunda
+    /// olabilir (shopper ucu geçmiş tarihi reddetmez, WPF senkronu anı olduğu gibi yazar): <c>an ± pencere</c> taşınca
+    /// <see cref="ArgumentOutOfRangeException"/> atar, dekont onayı 500 dönerdi (inceleme bulgusu). Normal anda sınırlar aynı anlardır,
+    /// yalnız ofsetleri UTC'dir (sorgular anı karşılaştırır). <see cref="CandidateWindow"/> ile tarih aritmetiği yapan her yer bunu
+    /// kullanır.
+    /// </summary>
+    public static (DateTimeOffset Start, DateTimeOffset End) CandidateWindowBounds(DateTimeOffset at)
+    {
+        var ticks = at.UtcTicks;
+        var window = CandidateWindow.Ticks;
+        var start = ticks - DateTimeOffset.MinValue.UtcTicks < window
+            ? DateTimeOffset.MinValue
+            : new DateTimeOffset(ticks - window, TimeSpan.Zero);
+        var end = DateTimeOffset.MaxValue.UtcTicks - ticks < window
+            ? DateTimeOffset.MaxValue
+            : new DateTimeOffset(ticks + window, TimeSpan.Zero);
+        return (start, end);
+    }
+
     /// <summary>Bir elle eşlemenin ya da kaldırmanın yeniden değerlendirdiği en çok satır; kalanını telafi taraması yapar.</summary>
     public const int MaxReevaluationsPerTrigger = 100;
 
@@ -291,7 +312,7 @@ public sealed class PaymentMatchReconciler
         // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantının hareketi gap çözmez (sınıf özeti).
         if (await ObifinConnectionService.MatchingStateAsync(_db, tx.LicenseId, ct) == false) return null;
         if (await _db.PaymentMatches.AnyAsync(m => m.BankTransactionId == tx.Id && m.PaymentId != null, ct)) return null;
-        var windowStart = tx.OccurredAt - CandidateWindow; var windowEnd = tx.OccurredAt + CandidateWindow;
+        var (windowStart, windowEnd) = CandidateWindowBounds(tx.OccurredAt);
         // Bağlı ödemenin açık gap'i (iki eşzamanlı bağdaştırmanın biri gap, biri bağ yazdıysa) aday değildir: onu ikinci bir
         // harekete bağlamak filtreli PaymentId indeksine takılırdı.
         var open = await (from g in _db.PaymentMatchGaps
@@ -658,7 +679,7 @@ public sealed class PaymentMatchReconciler
     private async Task<List<BankTransaction>> CandidatesAsync(Guid licenseId, decimal amount, DateTimeOffset paidAt,
         string payerName, Guid wpfCustomerId, CancellationToken ct)
     {
-        var windowStart = paidAt - CandidateWindow; var windowEnd = paidAt + CandidateWindow;
+        var (windowStart, windowEnd) = CandidateWindowBounds(paidAt);
         // Dekonta bağlanmış ve karar katmanındaki havale alınmıştır (tasarım §2.4, §4.4): öneri dekontun müşterisi olsa da bağ
         // kurulmaz. Kararın kişiye bağlı kısmı (karar anı dolu satır) satır okunduktan sonra sınanır: kişi kuralı GroupId'nin
         // ordinal eşitliğidir, SQL'de değil bellekte (PaymentMatcher.SamePersonAsync).

@@ -148,8 +148,7 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
     public async Task<TransferTraces> ForTransferAsync(
         Guid licenseId, PersonRef? person, decimal amount, DateTimeOffset occurredAt, CancellationToken ct)
     {
-        var windowStart = occurredAt - PaymentMatchReconciler.CandidateWindow;
-        var windowEnd = occurredAt + PaymentMatchReconciler.CandidateWindow;
+        var (windowStart, windowEnd) = PaymentMatchReconciler.CandidateWindowBounds(occurredAt);
         var payments = await db.Payments.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.Amount == amount && p.PaidAt >= windowStart && p.PaidAt <= windowEnd
                         && (p.Status == PaymentStatus.Pending
@@ -196,8 +195,7 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
     public async Task<IReadOnlyList<BankApprovedCandidate>> BankApprovedLikeAsync(Guid licenseId, PersonRef? person,
         decimal amount, DateTimeOffset paidAt, Guid excludePaymentId, CancellationToken ct)
     {
-        var windowStart = paidAt - PaymentMatchReconciler.CandidateWindow;
-        var windowEnd = paidAt + PaymentMatchReconciler.CandidateWindow;
+        var (windowStart, windowEnd) = PaymentMatchReconciler.CandidateWindowBounds(paidAt);
         var payments = await db.Payments.WithReadCommittedLock().AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.BankTransactionId != null && p.Id != excludePaymentId
                         && p.Status == PaymentStatus.Approved
