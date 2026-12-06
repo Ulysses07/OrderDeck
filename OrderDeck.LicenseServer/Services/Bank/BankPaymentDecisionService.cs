@@ -311,6 +311,26 @@ public enum BankEvaluationOutcome
 /// sar, dekont açık gap'e), dekontun onayına ve tahsisine dokunulmaz, <c>Disputed</c> yazılmaz; satır <c>Unmatched</c>, olay türü
 /// <c>unlink</c>; personel penceresi satırın <c>DecidedAt</c>'inden. İki yolda da geri alınan satır <see cref="RefusalEvents"/>
 /// yüzünden kendiliğinden yeniden sorulmaz; yeniden onay "Evet"le, yeni revizyonla verilir (banka satırı <c>n+1</c>).</para>
+/// <para><b>Hareketi silinmiş onay (tasarım §11.2, §12, §13, §6 <c>revert</c>; S3b planı Görev 13, Karar 15).</b> Saklama işi (180.
+/// gün), hesap reddi, "Kaldır ve sil" ve hizmet sonu hareketi karar satırıyla birlikte siler, reddedilmez (§12). Ödemenin
+/// <c>BankTransactionId</c>'si ve olayın <c>TxId</c>'si FK'sız Guid'dir (§13): ödeme, tahsis, kargo adımı ve olay hareketsiz yaşar,
+/// geri alma aynı uçtan ödeme yoluyla koşar, yalnız karar satırı maddesi atlanır ve havale yeniden onaylanamaz. İskelet hareketi
+/// bulamayınca bu yolu aynı denemede, aynı işlem, rota lisansının paylaşımlı karar kilidi, tek SaveChanges ve bir kez yeniden deneme
+/// kuralıyla koşar (<see cref="InDecisionTransactionAsync{T}"/>): silme hareket yolundaki ilk denemenin kaydından önce commit ederse
+/// kayıt satırın jetonunda düşer, ikinci deneme ödeme yolundadır; silme geri almadan sonra gelirse satırın jetonunda düşer, saklama
+/// işi sonraki koşuda siler. Jeton <c>Payment.Status</c>'tur, revizyon okunmaz (satır yok; revizyonsuz istek geçerlidir). Sıra: (1)
+/// ödeme (lisans, <c>BankTransactionId</c> = rota Id'si, banka kaynaklı, <c>Approved</c>; en çok bir) <c>UPDLOCK</c>'la ve izlenerek;
+/// (2) bu isteğin <c>Reverted</c> olayı varsa ilk yanıt; (3) ödeme yoksa hareketin son <c>Reverted</c> olayı varsa
+/// <c>already-decided</c> (yüzeyi ve anı olaydan, karar ve revizyon boş; "Evet" dekontunun hareket bağı geri almada boşaldığı için
+/// kaybeden ödeme aramasıyla bulunmaz); (4) yoksa bulunamadı (prod'da banka kaynaklı ödeme ve <c>Reverted</c> olayı yok: her çağrı
+/// yazımsız 404). <c>ClosedByReceipt</c> onayının hareketi silinmişse kaldırılacak bağ kalmaz: dekont banka kaynaklı değildir, 404.
+/// Yazım onayın geri alınmasının ortak gövdesidir ("Aynı ödeme" dekontları, ödeme, tahsisler, kargo adımları, olay, banka satırında
+/// commit sonrası etiket; <see cref="RevertPaymentAsync"/>): olayın <c>TxId</c>'si rota Id'si, müşterisi ödemenin müşterisi, karar ve
+/// revizyonu boş; yanıtın kararı ve revizyonu boş, <c>DecidedVia</c> geri alanın yüzeyi. IBAN geri sarılamaz (kararın işareti satırla
+/// gitti): bu havalenin öğrettiği çift duruyorsa imha kaydıyla silinir (tetik <c>retention</c>, ölçüt "geri alma, öğreten havale
+/// silinmiş") ve özeti <c>Disputed</c> olur; yoksa hareketin son <c>Confirmed</c> olayının <c>memoryId</c>'sindeki çift duruyorsa yalnız
+/// özeti <c>Disputed</c> olur, çift geri sarılmaz ve silinmez; <c>memoryId</c> kalıcı işaretçi değildir, ikisi de yoksa özet bilinmez,
+/// <c>Disputed</c> yazılmaz. Özet olaya yazılmaz (§2.6).</para>
 /// <para><b>Gecikmeli bağdaştırmanın <c>enabled</c> dalı (tasarım §4.4; S3b planı Görev 11, Karar 12; S3a'dan devir).</b> Dekont
 /// onayının işi (<see cref="PaymentMatchReconcileJob"/>) önce <see cref="ReconcileReceiptAsync"/>'e sorar. Önce kapı okunur: lisans
 /// <c>enabled</c> değilse plan okunmaz, işlem ve kilit açılmaz, hiçbir şey yazılmaz. Dekont onaylı, lisans <c>enabled</c> ve onay
@@ -368,6 +388,10 @@ public sealed class BankPaymentDecisionService(
     /// (S3b planı Karar 14; kaldırmanın kuralı).</summary>
     private const string UnlinkDestructionReason = "bağ kaldırma";
 
+    /// <summary>Hareketi silinmiş onayın geri alması bu havalenin öğrettiği çifti silerken imha kaydının ölçütü (S3b planı Karar 15;
+    /// <see cref="DisputeMissingTransactionIbanAsync"/>): öğreten havale saklama süresiyle silindi, çift kararla birlikte gider.</summary>
+    private const string MissingTransactionRevertReason = "geri alma, öğreten havale silinmiş";
+
     /// <summary>Eşleştiricinin kullanıcı adsız ortak IBAN kanıtının öneki (<c>iban-memory-shared:{n}</c>).</summary>
     private const string SharedIbanEvidencePrefix = "iban-memory-shared:";
 
@@ -398,17 +422,17 @@ public sealed class BankPaymentDecisionService(
             },
             decide: fresh => DecideAsync(fresh, surface, ct),
             gaveUp: BankEvaluationOutcome.GaveUp,
-            conflicted: (fresh, ex, final) =>
+            conflicted: (id, _, ex, final) =>
             {
                 // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4: 1205'i tekil indeks ihlalinden ayırır): istisna
                 // iletisi değer taşıyabilir (§12).
                 if (final)
                     log.LogWarning("Havale değerlendirmesi: hareket {TransactionId} iki denemede de eşzamanlı bir yazıyla çakıştı "
                         + "({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, telafi taraması (bank-match-sweep) yeniden dener",
-                        fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
+                        id, ex.GetType().Name, SqlNumberOf(ex));
                 else
                     log.LogInformation("Havale değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı "
-                        + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", fresh.Id, ex.GetType().Name,
+                        + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", id, ex.GetType().Name,
                         SqlNumberOf(ex));
             },
             ct);
@@ -435,19 +459,19 @@ public sealed class BankPaymentDecisionService(
             },
             decide: fresh => ReaskAsync(fresh, surface, ct),
             gaveUp: false,
-            conflicted: (fresh, ex, final) =>
+            conflicted: (id, license, ex, final) =>
             {
                 // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
                 // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı).
-                reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
+                reconciler.Matcher.ForgetCandidates(license);
                 // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4): istisna iletisi değer taşıyabilir (§12).
                 if (final)
                     log.LogWarning("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} iki denemede de "
                         + "eşzamanlı bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, sonraki tarama "
-                        + "yeniden dener", fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
+                        + "yeniden dener", id, ex.GetType().Name, SqlNumberOf(ex));
                 else
                     log.LogInformation("Eşleşmeyen havalenin yeniden değerlendirmesi: hareket {TransactionId} kaydı eşzamanlı "
-                        + "bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", fresh.Id,
+                        + "bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", id,
                         ex.GetType().Name, SqlNumberOf(ex));
             },
             ct);
@@ -544,7 +568,7 @@ public sealed class BankPaymentDecisionService(
             gate: fresh => HumanGateAsync(licenseId, fresh, ct),
             decide: fresh => ConfirmOnceAsync(fresh, input, actor, tenantCustomerId, destructionActor, attempt, ct),
             gaveUp: Bare(BankDecisionReplyKind.Stale),
-            conflicted: (fresh, ex, final) => LogHumanConflict(BankDecisionActions.Confirmed, fresh, ex, final),
+            conflicted: (id, _, ex, final) => LogHumanConflict(BankDecisionActions.Confirmed, id, ex, final),
             ct);
         // Commit sonrası etkiler yalnız yeni yazımda (Karar 5; tasarım §3: yinelenen istek hiçbir şey yazmaz). Denemenin izi yalnız
         // kaydı commit edilen denemenindir: düşen deneme Ok dönmez, yeniden deneme izi baştan kurar.
@@ -553,36 +577,43 @@ public sealed class BankPaymentDecisionService(
         return reply;
     }
 
-    /// <summary>Geri alma ve bağ kaldırma, hareket duruyorken (sınıf özeti, "Geri alma ve bağ kaldırma"; tasarım §6 <c>revert</c>,
-    /// §11.2, §11.3; S3b planı Görev 12, Karar 13, 14, 16): <c>Approved</c>/<c>AutoApproved</c> satırda onayı geri alır (banka satırı
-    /// <c>Rejected</c> ya da "Evet" dekontu <c>Pending</c>, "Aynı ödeme" dekontları <c>Pending</c>, satır <c>Unmatched</c>, IBAN izi ve
-    /// <c>Disputed</c>, tahsisler ve kayıt jetonları, kargo adımları <c>Reverting</c>, <c>Reverted</c> olayı), <c>ClosedByReceipt</c>
-    /// satırda dekont bağını kaldırır (satır <c>Unmatched</c>, dekont gap'e, IBAN kaldırmanın kuralıyla, olay <c>Reverted</c> türü
-    /// <c>unlink</c>); hepsi tek SaveChanges'te. Üç hâlde de açıktır (§2.7: hâl okunmaz). Commit'ten sonra, yalnız yeni yazımda
+    /// <summary>Geri alma ve bağ kaldırma (sınıf özeti, "Geri alma ve bağ kaldırma" ve "Hareketi silinmiş onay"; tasarım §6
+    /// <c>revert</c>, §11.2, §11.3, §13; S3b planı Görev 12-13, Karar 13-16). Hareket duruyorken <c>Approved</c>/<c>AutoApproved</c>
+    /// satırda onayı geri alır (banka satırı <c>Rejected</c> ya da "Evet" dekontu <c>Pending</c>, "Aynı ödeme" dekontları
+    /// <c>Pending</c>, satır <c>Unmatched</c>, IBAN izi ve <c>Disputed</c>, tahsisler ve kayıt jetonları, kargo adımları
+    /// <c>Reverting</c>, <c>Reverted</c> olayı), <c>ClosedByReceipt</c> satırda dekont bağını kaldırır (satır <c>Unmatched</c>, dekont
+    /// gap'e, IBAN kaldırmanın kuralıyla, olay <c>Reverted</c> türü <c>unlink</c>). Hareket silinmişse banka kaynaklı onayı ödeme
+    /// yoluyla geri alır (Karar 15: ödeme <c>BankTransactionId</c>'siyle bulunur; satır maddesi atlanır, IBAN özeti çiftten
+    /// <c>Disputed</c>), bulamazsa kaybedeni (hareketin <c>Reverted</c> olayı) <c>already-decided</c> ile ayırır, ikisi de yoksa
+    /// bulunamadı. Hepsi tek SaveChanges'te. Üç hâlde de açıktır (§2.7: hâl okunmaz). Commit'ten sonra, yalnız yeni yazımda
     /// (<see cref="BankRevertReply.Replayed"/> yanlış), banka satırının <c>PaymentRejected</c> etiketi; push yok.</summary>
-    /// <param name="licenseId">Banka lisansı (uç kiracının banka lisansını verir); hareket onda olmalı, değilse bulunamadı.</param>
-    /// <param name="txId">Banka hareketi.</param>
+    /// <param name="licenseId">Banka lisansı (uç kiracının banka lisansını verir; rota lisansı): hareket onda olmalı, değilse
+    /// bulunamadı; hareket silinmişse ödeme bu lisansta aranır ve karar kilidi bu lisansınkidir.</param>
+    /// <param name="txId">Banka hareketi (rota Id'si; silinmiş olabilir).</param>
     /// <param name="reason">Gerekçe (kapalı küme): olayın <c>ReasonCode</c>'u adıdır; banka satırının ret metni tek ve sabittir,
     /// <see cref="BankRevertReason.WrongCustomer"/>'da banka satırının shopper'ı boşalır.</param>
     /// <param name="revision">Ekranda görülen karar jetonu; hareket duruyorsa zorunlu (yoksa
-    /// <see cref="BankDecisionReplyKind.InvalidRequest"/>, hiçbir şey okunmaz ve yazılmaz).</param>
+    /// <see cref="BankDecisionReplyKind.InvalidRequest"/>, hiçbir şey okunmaz ve yazılmaz). Hareketi silinmiş onayda karar satırı
+    /// yoktur, okunmaz (jeton <c>Payment.Status</c>, §6).</param>
     /// <param name="requestId">İstemcinin ürettiği istek kimliği; yinelenen istek ilk yanıtı alır (<c>Reverted</c> olayından).</param>
     /// <param name="actor">Çağıran: olayın aktörü ve satırın <c>DecidedVia</c>'sı; personelde 48 saat penceresi (Karar 16).</param>
-    /// <param name="destructionActor">Tazelenen çiftin kalan doğrulaması yoksa çift silinirken imha kaydının yapanı (uç
-    /// <c>DataDestruction.ActorOf(User)</c> geçirir).</param>
+    /// <param name="destructionActor">Bir IBAN çifti imha kaydıyla silinirse (tazelenen çiftin kalan doğrulaması yok; hareketi silinmiş
+    /// onayda öğretilen çift) imha kaydının yapanı (uç <c>DataDestruction.ActorOf(User)</c> geçirir).</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
     public async Task<BankRevertReply> RevertAsync(Guid licenseId, Guid txId, BankRevertReason reason, int? revision, Guid requestId,
         BankActor actor, string destructionActor, CancellationToken ct)
     {
         var attempt = new RevertAttempt();
         var reply = await InDecisionTransactionAsync(txId,
-            // Hareketi silinmiş onayın ödeme yolu Görev 13'te; o gelene dek hareketsiz geri alma bulunamadı.
+            // Hareketsiz yol verildiği için kullanılmaz (iskelet onu yalnız yol verilmemişse döner).
             missing: RevertBare(BankDecisionReplyKind.NotFound),
             gate: fresh => Task.FromResult(RevertGate(licenseId, fresh, revision)),
             decide: fresh => RevertOnceAsync(fresh, reason, revision!.Value, requestId, actor, destructionActor, attempt, ct),
             gaveUp: RevertBare(BankDecisionReplyKind.Stale),
-            conflicted: (fresh, ex, final) => LogHumanConflict(BankDecisionActions.Reverted, fresh, ex, final),
-            ct);
+            conflicted: (id, _, ex, final) => LogHumanConflict(BankDecisionActions.Reverted, id, ex, final),
+            ct,
+            routeLicenseId: licenseId,
+            missingDecide: () => RevertMissingOnceAsync(licenseId, txId, reason, requestId, actor, destructionActor, attempt, ct));
         // Commit sonrası etiket yalnız yeni yazımda (Karar 5; tasarım §3: yinelenen istek hiçbir şey yazmaz). İz yalnız kaydı commit
         // edilen denemenindir: düşen deneme Ok dönmez, yeniden deneme izi baştan kurar.
         if (reply is { Kind: BankDecisionReplyKind.Ok, Replayed: false } && attempt.FollowUp is { } followUp)
@@ -630,20 +661,20 @@ public sealed class BankPaymentDecisionService(
                 },
                 decide: fresh => ReconcileReceiptOnceAsync(paymentId, fresh, ct),
                 gaveUp: ReceiptReconcileStep.GaveUp,
-                conflicted: (fresh, ex, final) =>
+                conflicted: (id, license, ex, final) =>
                 {
                     // Karşı yazan bir KVKK silmesiyse silinen müşteri eşleştiricinin önbelleğinde aday kalmasın
                     // (PaymentMatchReconciler.ReevaluateUndecidedAsync'in kuralı; yeniden deneme hesabı baştan kurar).
-                    reconciler.Matcher.ForgetCandidates(fresh.LicenseId);
+                    reconciler.Matcher.ForgetCandidates(license);
                     // Mesaj DEĞİL yalnız tür adı ve SQL numarası (S3b planı Karar 4): istisna iletisi değer taşıyabilir (§12).
                     if (final)
                         log.LogWarning("Onay bağdaştırması: ödeme {PaymentId}, hareket {TransactionId} iki denemede de eşzamanlı bir "
                             + "yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); karar yazılmadı, gölge yola düşülmüyor, iş yeniden "
-                            + "denenecek", paymentId, fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
+                            + "denenecek", paymentId, id, ex.GetType().Name, SqlNumberOf(ex));
                     else
                         log.LogInformation("Onay bağdaştırması: ödeme {PaymentId}, hareket {TransactionId} kaydı eşzamanlı bir "
                             + "yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", paymentId,
-                            fresh.Id, ex.GetType().Name, SqlNumberOf(ex));
+                            id, ex.GetType().Name, SqlNumberOf(ex));
                 },
                 ct);
             if (step == ReceiptReconcileStep.Written) return true;
@@ -1370,7 +1401,7 @@ public sealed class BankPaymentDecisionService(
         // Sıra şart: önce satır, sonra bu isteğin olayı. Ters sırada RCSI'da yinelenen istek ilkinin commit'ini iki okuma arasında
         // görüp kendi yanıtına already-decided alırdı.
         var row = await db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct);
-        if (await FirstRevertReplyAsync(tx, requestId, ct) is { } first) return first;
+        if (await FirstRevertReplyAsync(tx.LicenseId, tx.Id, requestId, ct) is { } first) return first;
         // Karar katmanına girmemiş satır (prod'daki bütün satırlar, DecisionLayerReady false): kimse onaylamadı, geri alınacak yok.
         if (row is null || row.Decision == PaymentMatchDecision.None) return RevertBare(BankDecisionReplyKind.Stale);
         if (row.DecisionRevision != revision)
@@ -1392,8 +1423,9 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Onayın geri alınması (sınıf özeti, "Geri alma ve bağ kaldırma"; tasarım §11.2, Karar 13): banka kaynaklı ödeme satır,
     /// istek kimliği ve revizyon sınamalarından sonra, "Aynı ödeme" olaylarından önce <c>UPDLOCK</c>'la (izlenerek) okunur. Artık onaylı
     /// ve banka kaynaklı değilse satır bayat okunmuştur (eşzamanlı geri alma; RCSI'da satırın eski sürümü): iskelet temiz izleyiciyle
-    /// yeniden dener. Personel penceresi ödemenin <c>ApprovedAt</c>'inden (Karar 16). Sonra yazımlar, izleyiciye: "Aynı ödeme" dekontları,
-    /// ödeme, IBAN izi ve <c>Disputed</c>, satır, tahsisler, kargo adımları, olay; banka satırında commit sonrası etiketin girdisi.</summary>
+    /// yeniden dener. Personel penceresi ödemenin <c>ApprovedAt</c>'inden (Karar 16). Sonra yazımlar, izleyiciye: IBAN izi ve
+    /// <c>Disputed</c>, satır, ardından onayın geri alınmasının ortak gövdesi (<see cref="RevertPaymentAsync"/>: "Aynı ödeme"
+    /// dekontları, ödeme, tahsisler, kargo adımları, olay; banka satırında commit sonrası etiketin girdisi).</summary>
     private async Task<BankRevertReply> RevertApprovalAsync(BankTransaction tx, PaymentMatch row, BankRevertReason reason,
         Guid requestId, BankActor actor, string destructionActor, RevertAttempt attempt, DateTimeOffset now, CancellationToken ct)
     {
@@ -1412,7 +1444,132 @@ public sealed class BankPaymentDecisionService(
                 "Banka kaynaklı ödeme satır okunduktan sonra değişti; geri alma taze satırla yeniden kurulur.");
         if (StaffWindowClosed(actor, payment.ApprovedAt, now)) return RevertBare(BankDecisionReplyKind.RevertWindow);
 
-        var reopened = await ReopenSameAsBankReceiptsAsync(tx.LicenseId, paymentId, now, ct);
+        // IBAN (§11.2, Karar 13): öğretilen çift silinir, tazelenen geri çekilir (satırın müşterisi ve işareti boşalmadan önce);
+        // özet varsa koşulsuz Disputed, Shared kalır.
+        await RewindDecisionIbanAsync(tx, row, RevertDestructionReason, destructionActor, ct);
+        if (tx.CounterpartyIbanHash is { } hash) await DisputeIbanAsync(tx, hash, now, ct);
+        ClearDecision(row, actor.Surface);
+        return await RevertPaymentAsync(tx.LicenseId, tx.Id, payment, row, reason, requestId, actor, attempt, now, ct);
+    }
+
+    /// <summary>Hareketi silinmiş onayın geri alınmasının bir denemesi (sınıf özeti, "Hareketi silinmiş onay"; tasarım §11.2, §6
+    /// <c>revert</c>, §13; S3b planı Görev 13, Karar 15): iskelet hareketi bulamayınca aynı işlem, rota lisansının paylaşımlı kilidi ve
+    /// yeniden deneme kuralıyla koşar; yalnız izleyiciye yazar. Sıra: (1) banka kaynaklı onaylı ödeme <c>UPDLOCK</c>'la, izlenerek
+    /// (<see cref="LockedApprovedBankPaymentAsync"/>; jeton <c>Payment.Status</c>); (2) bu isteğin <c>Reverted</c> olayı varsa ilk
+    /// yanıt (S3a Karar 6'nın sırası: önce ödeme, sonra olay; RCSI'da yinelenen istek ilkinin commit'ini kilitte bekleyip görür);
+    /// (3) ödeme yoksa hareketin son <c>Reverted</c> olayı varsa <c>already-decided</c> (yüzeyi ve anı olaydan; karar satırı yok,
+    /// karar ve revizyon boş); (4) yoksa bulunamadı. Prod'da banka kaynaklı ödeme ve <c>Reverted</c> olayı yoktur: her çağrı (4)'te
+    /// yazımsız döner. Sonra personel penceresi (ödemenin <c>ApprovedAt</c>'i, Karar 16), IBAN
+    /// (<see cref="DisputeMissingTransactionIbanAsync"/>) ve onayın geri alınmasının ortak gövdesi (<see cref="RevertPaymentAsync"/>;
+    /// karar satırı ve revizyon yok). Revizyon okunmaz: silinen satırla gitti.</summary>
+    private async Task<BankRevertReply> RevertMissingOnceAsync(Guid licenseId, Guid txId, BankRevertReason reason, Guid requestId,
+        BankActor actor, string destructionActor, RevertAttempt attempt, CancellationToken ct)
+    {
+        attempt.FollowUp = null;
+        var payment = await LockedApprovedBankPaymentAsync(licenseId, txId, ct);
+        if (await FirstRevertReplyAsync(licenseId, txId, requestId, ct) is { } first) return first;
+        if (payment is null)
+        {
+            // Kaybeden: eşzamanlı ya da önceki geri alma commit etti. "Evet" dekontunun hareket bağı geri almada boşaldığı için ödeme
+            // aramasıyla bulunmaz; ayrım hareketin olayından.
+            var last = await db.BankDecisionEvents.AsNoTracking()
+                .Where(e => e.LicenseId == licenseId && e.TxId == txId && e.Action == BankDecisionActions.Reverted)
+                .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+                .Select(e => new { e.Surface, e.CreatedAt })
+                .FirstOrDefaultAsync(ct);
+            return last is null
+                ? RevertBare(BankDecisionReplyKind.NotFound)
+                : new BankRevertReply(BankDecisionReplyKind.AlreadyDecided, Decision: null, DecisionRevision: null,
+                    PaymentStatus: null, ShipmentDecisionKept: false, Shipped: false, last.Surface, last.CreatedAt, Replayed: false);
+        }
+        var now = DateTimeOffset.UtcNow;
+        if (StaffWindowClosed(actor, payment.ApprovedAt, now)) return RevertBare(BankDecisionReplyKind.RevertWindow);
+        await DisputeMissingTransactionIbanAsync(licenseId, txId, destructionActor, now, ct);
+        return await RevertPaymentAsync(licenseId, txId, payment, row: null, reason, requestId, actor, attempt, now, ct);
+    }
+
+    /// <summary>Hareketi silinmiş onayın ödemesi (Karar 15, (1)): lisansta <c>BankTransactionId</c>'si rota Id'si olan banka kaynaklı
+    /// (<c>BankHuman</c>, <c>BankAuto</c>) onaylı ödeme; en çok bir (yeniden onay ancak geri almadan sonra). Aday Id'si
+    /// <c>(LicenseId, BankTransactionId)</c> indeksinden düz okumayla bulunur, satır birincil anahtarla <c>UPDLOCK</c>'la ve izlenerek
+    /// okunur (<see cref="LockedBankPaymentAsync"/>, Görev 12'nin yardımcısı; kilit indeks taramasına yayılmaz) ve koşullar kilitli
+    /// okumada yeniden sınanır: uçuştaki geri alma ya da "Aynı ödeme" commit edene dek beklenir, artık onaylı değilse yoktur (sonraki
+    /// olay okumaları onun commit'ini görür). Silinen hareketin yeni onayı doğamaz (onay hareketi okur). Açık işlemde çağrılır. Yoksa
+    /// null.</summary>
+    private async Task<Payment?> LockedApprovedBankPaymentAsync(Guid licenseId, Guid txId, CancellationToken ct)
+    {
+        var candidate = await db.Payments.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && p.BankTransactionId == txId && p.Status == PaymentStatus.Approved
+                        && (p.ApprovalSource == PaymentApprovalSource.BankHuman
+                            || p.ApprovalSource == PaymentApprovalSource.BankAuto))
+            .Select(p => (Guid?)p.Id)
+            .FirstOrDefaultAsync(ct);
+        if (candidate is not { } paymentId) return null;
+        return await LockedBankPaymentAsync(licenseId, paymentId, track: true, ct) is
+            {
+                Status: PaymentStatus.Approved,
+                ApprovalSource: PaymentApprovalSource.BankHuman or PaymentApprovalSource.BankAuto,
+            } payment
+            && payment.BankTransactionId == txId
+            ? payment
+            : null;
+    }
+
+    /// <summary>Hareketi silinmiş onayın IBAN izi (Karar 15; tasarım §11.2, §2.5, §2.6). Kararın satırı ve işareti hareketle silindi:
+    /// iz geri sarılamaz. Bu havalenin öğrettiği çift (<c>SourceBankTransactionId</c> rota Id'si) duruyorsa imha kaydıyla silinir
+    /// (hedef <c>CustomerIbanMemories</c>, tetik <c>retention</c>, ölçüt <see cref="MissingTransactionRevertReason"/>, yapan
+    /// <paramref name="destructionActor"/>: öğreten havale saklama süresiyle silindi) ve özeti <c>Disputed</c> olur. Yoksa hareketin son
+    /// <c>Confirmed</c> olayının <c>memoryId</c>'sindeki çift duruyorsa yalnız onun özeti <c>Disputed</c> olur; çift geri sarılmaz ve
+    /// silinmez ("Evet"in tazeleyip <c>BankConfirm</c>'e yükselttiği çift 180. günde silinmez, <c>Disputed</c>'sız kalsaydı aynı
+    /// müşteriye otomatik onay doğabilirdi; §11.2 her geri almada <c>Disputed</c> ister). <c>memoryId</c> kalıcı işaretçi değildir
+    /// (birleştirmenin tekilleştirmesi satırı silebilir): ikisi de yoksa özet bilinmez, <c>Disputed</c> yazılmaz. Özet olaya yazılmaz.
+    /// IBAN durumunun son havalesi çiftin son doğrulamasından (o özetten gelmiş bir havalenin işlem anı) ve yalnız ileri.
+    /// İzleyiciye yazar.</summary>
+    private async Task DisputeMissingTransactionIbanAsync(Guid licenseId, Guid txId, string destructionActor, DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var taught = await db.CustomerIbanMemories
+            .Where(m => m.LicenseId == licenseId && m.SourceBankTransactionId == txId)
+            .ToListAsync(ct);
+        if (taught.Count > 0)
+        {
+            db.CustomerIbanMemories.RemoveRange(taught);
+            DataDestruction.Record(db, licenseId, "CustomerIbanMemories", DataDestruction.Actions.Deleted, taught.Count,
+                MissingTransactionRevertReason, DataDestruction.Triggers.Retention, destructionActor);
+            foreach (var pair in taught.DistinctBy(m => m.IbanHash, StringComparer.Ordinal))
+                await DisputeIbanAsync(licenseId, pair.IbanHash, pair.LastConfirmedAt ?? pair.CreatedAt, now, ct);
+            return;
+        }
+        var details = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == licenseId && e.TxId == txId && e.Action == BankDecisionActions.Confirmed)
+            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+            .Select(e => e.DetailsJson)
+            .FirstOrDefaultAsync(ct);
+        if (details is null
+            || JsonSerializer.Deserialize<ConfirmedMemory>(details, DetailsJsonOptions)?.MemoryId is not { } memoryId)
+            return;
+        var marked = await db.CustomerIbanMemories.AsNoTracking()
+            .Where(m => m.LicenseId == licenseId && m.Id == memoryId)
+            .Select(m => new { m.IbanHash, ConfirmedAt = m.LastConfirmedAt ?? m.CreatedAt })
+            .FirstOrDefaultAsync(ct);
+        if (marked is not null) await DisputeIbanAsync(licenseId, marked.IbanHash, marked.ConfirmedAt, now, ct);
+    }
+
+    /// <summary>Onayın geri alınmasının iki yolda ortak gövdesi (sınıf özeti, "Geri alma ve bağ kaldırma" ve "Hareketi silinmiş onay";
+    /// Karar 13, 15): banka kaynaklı ödeme kilitli ve izlenerek okunmuş, IBAN izi ve (hareket duruyorsa) karar satırı yazılmış olarak
+    /// gelir. "Aynı ödeme" dekontları açılır (<see cref="ReopenSameAsBankReceiptsAsync"/>; ödemenin kilitli okumasından SONRA); banka
+    /// satırı <c>Rejected</c> (tek sabit metin, ret eden kiracı, <c>WrongCustomer</c>'da shopper boşalır; onayın alanları, hareket bağı
+    /// ve <c>ReferansNo</c> kalır), "Evet" dekontu <c>Pending</c> (hareketten ayrılır, onay alanları boşalır); geri alınmamış tahsisler
+    /// <c>ReversedAt</c> ve kapsam jetonları (<see cref="PaymentAllocationWriter.ReverseAsync"/>); açık kargo adımları <c>Reverting</c>
+    /// (<see cref="PaymentShipmentSteps.Revert"/>; kargo bağı ve verilmiş kararın etkisi koşucuda, S3d); olay
+    /// <see cref="BankDecisionActions.Reverted"/> (<c>TxId</c> rota Id'si: hareket silinse de dolu, FK yok; müşterisi ödemenin
+    /// müşterisi; <c>DetailsJson</c>'da karar ve revizyon satırınki, satır yoksa boş); banka satırında commit sonrası etiketin girdisi.
+    /// Yanıtın kargo alanları buradan (S3d tek yerde değiştirir). Yalnız izleyiciye yazar.</summary>
+    /// <param name="row">Hareket duruyorsa geri alınmış karar satırı (<c>Unmatched</c>, yeni revizyon, <c>DecidedVia</c> geri alanın
+    /// yüzeyi); hareket silinmişse boş: yanıtın kararı ve revizyonu boş, <c>DecidedVia</c> geri alanın yüzeyi.</param>
+    private async Task<BankRevertReply> RevertPaymentAsync(Guid licenseId, Guid txId, Payment payment, PaymentMatch? row,
+        BankRevertReason reason, Guid requestId, BankActor actor, RevertAttempt attempt, DateTimeOffset now, CancellationToken ct)
+    {
+        var reopened = await ReopenSameAsBankReceiptsAsync(licenseId, payment.Id, now, ct);
         var shopperBefore = payment.ShopperId;
         var bankRow = payment.Source == PaymentSource.Bank;
         if (bankRow)
@@ -1422,7 +1579,7 @@ public sealed class BankPaymentDecisionService(
             payment.Status = PaymentStatus.Rejected;
             payment.RejectedAt = now;
             payment.RejectedByCustomerId = await db.Licenses.AsNoTracking()
-                .Where(l => l.Id == tx.LicenseId).Select(l => (Guid?)l.CustomerId).FirstOrDefaultAsync(ct);
+                .Where(l => l.Id == licenseId).Select(l => (Guid?)l.CustomerId).FirstOrDefaultAsync(ct);
             payment.RejectReason = BankPaymentTexts.RevertRejectReason;
             if (reason == BankRevertReason.WrongCustomer) payment.ShopperId = null;
         }
@@ -1438,19 +1595,13 @@ public sealed class BankPaymentDecisionService(
         }
         payment.UpdatedAt = now;
 
-        // IBAN (§11.2, Karar 13): öğretilen çift silinir, tazelenen geri çekilir (satırın müşterisi ve işareti boşalmadan önce);
-        // özet varsa koşulsuz Disputed, Shared kalır.
-        await RewindDecisionIbanAsync(tx, row, RevertDestructionReason, destructionActor, ct);
-        if (tx.CounterpartyIbanHash is { } hash) await DisputeIbanAsync(tx, hash, now, ct);
-        ClearDecision(row, actor.Surface);
-
         var reversed = await db.PaymentExpectationAllocations
-            .Where(a => a.LicenseId == tx.LicenseId && a.PaymentId == paymentId && a.ReversedAt == null)
+            .Where(a => a.LicenseId == licenseId && a.PaymentId == payment.Id && a.ReversedAt == null)
             .OrderBy(a => a.CreatedAt).ThenBy(a => a.Id)
             .ToListAsync(ct);
         if (reversed.Count > 0) await allocations.ReverseAsync(reversed, now, ct);
         var steps = await db.PaymentShipmentSteps
-            .Where(s => s.LicenseId == tx.LicenseId && s.PaymentId == paymentId
+            .Where(s => s.LicenseId == licenseId && s.PaymentId == payment.Id
                         && s.State != PaymentShipmentStepState.Reverting && s.State != PaymentShipmentStepState.Closed)
             .OrderBy(s => s.CustomerKey)
             .ToListAsync(ct);
@@ -1458,14 +1609,15 @@ public sealed class BankPaymentDecisionService(
         var decisionKept = steps.Any(s => s.Decision is not null);
         PaymentShipmentSteps.Revert(steps, now);
 
-        var details = new RevertDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision, StatusName(payment.Status),
-            RevertKinds.Revert, reversed.Select(a => new RevertDetails.Allocation(a.Id, a.ExpectationId, a.Amount)).ToList(),
+        var details = new RevertDetails(row?.Decision.ToString().ToLowerInvariant(), row?.DecisionRevision,
+            StatusName(payment.Status), RevertKinds.Revert,
+            reversed.Select(a => new RevertDetails.Allocation(a.Id, a.ExpectationId, a.Amount)).ToList(),
             steps.Select(s => s.Id).ToList(), reopened, decisionKept, Shipped: false);
-        db.BankDecisionEvents.Add(HumanEvent(BankDecisionActions.Reverted, tx, actor, requestId, now, row,
-            new HumanChange(payment.WpfCustomerId, ReasonCode: reason.ToString(), PaymentId: payment.Id, Details: details)));
+        db.BankDecisionEvents.Add(HumanEvent(BankDecisionActions.Reverted, licenseId, txId, actor, requestId, now, details,
+            new HumanChange(payment.WpfCustomerId, ReasonCode: reason.ToString(), PaymentId: payment.Id)));
         attempt.FollowUp = bankRow ? new RevertFollowUp(payment.LicenseId, payment.Id, shopperBefore, payment.WpfCustomerId) : null;
-        return new BankRevertReply(BankDecisionReplyKind.Ok, row.Decision, row.DecisionRevision, payment.Status, decisionKept,
-            Shipped: false, row.DecidedVia, now, Replayed: false);
+        return new BankRevertReply(BankDecisionReplyKind.Ok, row?.Decision, row?.DecisionRevision, payment.Status, decisionKept,
+            Shipped: false, row?.DecidedVia ?? actor.Surface, now, Replayed: false);
     }
 
     /// <summary>Dekont bağının kaldırılması (sınıf özeti, "Geri alma ve bağ kaldırma"; tasarım §11.3, Karar 14): personel penceresi
@@ -1561,13 +1713,14 @@ public sealed class BankPaymentDecisionService(
         actor.Kind == BankDecisionActorKind.Staff
         && (approvedAt is not { } at || at < now - BankTransferReader.StaffApprovedWindow);
 
-    /// <summary>Aynı isteğin geri almasının ilk yanıtı (S3a Karar 6, 19; S3b Görev 12): bu hareketin bu istek kimliğiyle yazılmış ilk
-    /// <c>Reverted</c> olayının <c>DetailsJson</c>'ından karar, revizyon, ödeme hâli ve kargo alanları, yüzeyi ve anı olayın
-    /// (<see cref="BankRevertReply.Replayed"/>); yoksa null.</summary>
-    private async Task<BankRevertReply?> FirstRevertReplyAsync(BankTransaction tx, Guid requestId, CancellationToken ct)
+    /// <summary>Aynı isteğin geri almasının ilk yanıtı (S3a Karar 6, 19; S3b Görev 12-13): bu hareketin (silinmiş olabilir: olayın
+    /// <c>TxId</c>'si FK'sız) bu istek kimliğiyle yazılmış ilk <c>Reverted</c> olayının <c>DetailsJson</c>'ından karar, revizyon
+    /// (hareketi silinmiş onayda boş), ödeme hâli ve kargo alanları, yüzeyi ve anı olayın (<see cref="BankRevertReply.Replayed"/>);
+    /// yoksa null.</summary>
+    private async Task<BankRevertReply?> FirstRevertReplyAsync(Guid licenseId, Guid txId, Guid requestId, CancellationToken ct)
     {
         var events = await db.BankDecisionEvents.AsNoTracking()
-            .Where(e => e.LicenseId == tx.LicenseId && e.RequestId == requestId && e.TxId == tx.Id
+            .Where(e => e.LicenseId == licenseId && e.RequestId == requestId && e.TxId == txId
                         && e.Action == BankDecisionActions.Reverted)
             .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id)
             .Select(e => new { e.DetailsJson, e.Surface, e.CreatedAt })
@@ -1705,7 +1858,7 @@ public sealed class BankPaymentDecisionService(
                 return new BankDecisionReply(BankDecisionReplyKind.Ok, row.Decision, row.DecisionRevision, row.DecidedVia, now);
             },
             gaveUp: Bare(BankDecisionReplyKind.Stale),
-            conflicted: (fresh, ex, final) => LogHumanConflict(action, fresh, ex, final),
+            conflicted: (id, _, ex, final) => LogHumanConflict(action, id, ex, final),
             ct);
 
     /// <summary>İnsan kararlarının hâl kapısı (sınıf özeti, "İnsan kararları"), taze harekette ve işlemden önce: hareket banka
@@ -1742,18 +1895,18 @@ public sealed class BankPaymentDecisionService(
         return from(row.Decision) ? (row, null) : (null, Bare(BankDecisionReplyKind.Stale));
     }
 
-    /// <summary>İnsan kararının çakışma logu (sınıf özeti, "İnsan kararları"): yalnız eylem, hareket Id'si, hata türü ve SQL numarası
-    /// (S3b planı Karar 4: kilitlenme kurbanı 1205'i tekil indeks ihlalinden ayırır). Mesaj DEĞİL: istisna iletisi değer taşıyabilir
-    /// (§12).</summary>
-    private void LogHumanConflict(string action, BankTransaction fresh, Exception ex, bool final)
+    /// <summary>İnsan kararının çakışma logu (sınıf özeti, "İnsan kararları"): yalnız eylem, hareket Id'si (hareketi silinmiş onayın
+    /// geri almasında rota Id'si), hata türü ve SQL numarası (S3b planı Karar 4: kilitlenme kurbanı 1205'i tekil indeks ihlalinden
+    /// ayırır). Mesaj DEĞİL: istisna iletisi değer taşıyabilir (§12).</summary>
+    private void LogHumanConflict(string action, Guid transactionId, Exception ex, bool final)
     {
         if (final)
             log.LogWarning("Havale kararı ({Action}): hareket {TransactionId} iki denemede de eşzamanlı bir yazıyla çakıştı "
-                + "({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, 409 stale", action, fresh.Id, ex.GetType().Name,
+                + "({ErrorType}, SQL {SqlNumber}); hiçbir şey yazılmadı, 409 stale", action, transactionId, ex.GetType().Name,
                 SqlNumberOf(ex));
         else
             log.LogInformation("Havale kararı ({Action}): hareket {TransactionId} kaydı eşzamanlı bir yazıyla çakıştı "
-                + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", action, fresh.Id, ex.GetType().Name,
+                + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", action, transactionId, ex.GetType().Name,
                 SqlNumberOf(ex));
     }
 
@@ -1788,23 +1941,30 @@ public sealed class BankPaymentDecisionService(
             .Select(e => (DateTimeOffset?)e.CreatedAt)
             .FirstOrDefaultAsync(ct);
 
-    /// <summary>"Hayır"ın IBAN durumu (§2.5): satır yoksa <c>Disputed</c> yazılır, varsa işaretlenir; son havale
+    /// <summary>"Hayır"ın ve geri almanın IBAN durumu (§2.5): satır yoksa <c>Disputed</c> yazılır, varsa işaretlenir; son havale
     /// <c>max(eski, min(OccurredAt, şimdi))</c>. İzleyiciye yazar; eşzamanlı ilk ekleme kayıtta tekil indekse çarpar (2601) ve
     /// iskelet bir kez yeniden dener, ikinci deneme var olan satırı işaretler.</summary>
-    private async Task DisputeIbanAsync(BankTransaction tx, string hash, DateTimeOffset now, CancellationToken ct)
+    private Task DisputeIbanAsync(BankTransaction tx, string hash, DateTimeOffset now, CancellationToken ct) =>
+        DisputeIbanAsync(tx.LicenseId, hash, tx.OccurredAt, now, ct);
+
+    /// <summary><see cref="DisputeIbanAsync(BankTransaction, string, DateTimeOffset, CancellationToken)"/>'un hareketsiz biçimi
+    /// (hareketi silinmiş onayın geri alması, Karar 15): son havale <c>max(eski, min(<paramref name="transferAt"/>, şimdi))</c>,
+    /// <paramref name="transferAt"/> o özetten gelmiş bir havalenin işlem anı.</summary>
+    private async Task DisputeIbanAsync(Guid licenseId, string hash, DateTimeOffset transferAt, DateTimeOffset now,
+        CancellationToken ct)
     {
-        var state = await db.BankIbanStates.FirstOrDefaultAsync(s => s.LicenseId == tx.LicenseId && s.IbanHash == hash, ct);
+        var at = transferAt < now ? transferAt : now;
+        var state = await db.BankIbanStates.FirstOrDefaultAsync(s => s.LicenseId == licenseId && s.IbanHash == hash, ct);
         if (state is null)
         {
             db.BankIbanStates.Add(new BankIbanState
             {
-                Id = Guid.NewGuid(), LicenseId = tx.LicenseId, IbanHash = hash, Disputed = true,
-                LastTransferAt = tx.OccurredAt < now ? tx.OccurredAt : now, UpdatedAt = now,
+                Id = Guid.NewGuid(), LicenseId = licenseId, IbanHash = hash, Disputed = true, LastTransferAt = at, UpdatedAt = now,
             });
             return;
         }
         state.Disputed = true;
-        Advance(state, tx, now);
+        if (at > state.LastTransferAt) state.LastTransferAt = at;
     }
 
     /// <summary>Karar yazımının ortak iskeleti (sınıf özeti, "Tek kayıt, işlem ve paylaşımlı kilit" ve "Bir kez yeniden deneme, temiz
@@ -1815,31 +1975,44 @@ public sealed class BankPaymentDecisionService(
     /// ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak deneme yalnız
     /// izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
     /// (<see cref="IsRetryable"/>) izleyici boşaltılır ve bir kez yeniden denenir; ikinci başarısızlıkta hiçbir şey yazılmamıştır.
-    /// Başka her hata izleyici boşaltılıp çağırana çıkar.</summary>
+    /// Başka her hata izleyici boşaltılıp çağırana çıkar. Hareket yoksa ve çağıran hareketsiz yolu verdiyse
+    /// (<paramref name="missingDecide"/>; yalnız geri alma, S3b planı Görev 13, Karar 15) yol aynı denemede, aynı işlem, rota lisansının
+    /// paylaşımlı kilidi, kayıt ve yeniden deneme kuralıyla <paramref name="decide"/>'ın yerinde koşar (kapı yok: sınayacağı hareket yok):
+    /// hareketi silme ilk denemenin kaydından önce commit ederse kayıt jetonda düşer, ikinci deneme hareketsiz yoldadır. Yol verilmemişse
+    /// hareketsiz istek bugünkü gibi işlemsiz, kilitsiz ve kayıtsız <paramref name="missing"/> döner.</summary>
     /// <param name="transactionId">Hareket.</param>
-    /// <param name="missing">Hareket yoksa (saklama işi ya da gölge sıfırlaması sildi) dönen sonuç.</param>
+    /// <param name="missing">Hareket yoksa (saklama işi, hesap reddi, "Kaldır ve sil", hizmet sonu ya da gölge sıfırlaması sildi) ve
+    /// hareketsiz yol verilmemişse dönen sonuç.</param>
     /// <param name="gate">Hâl kapısı, taze harekette ve işlemden önce: işlemsiz dönülecek sonuç (<see cref="Bypass{T}"/>: gölge yol,
     /// <c>enabled</c> olmayan lisans, başka lisansın hareketi) ya da karar yoluna girilecekse null.</param>
     /// <param name="decide">Bir deneme: yalnız izleyiciye yazar.</param>
     /// <param name="gaveUp">İki denemede de çakıştıysa dönen sonuç.</param>
-    /// <param name="conflicted">Her çakışmada, izleyici boşaltıldıktan sonra (taze hareket, hata, son deneme mi): log ve önbellek.
-    /// Log yalnız hareket Id'sini, hata türünü ve SQL numarasını (insan kararlarında eylemi de) taşır (§12; S3b planı
-    /// Karar 4).</param>
+    /// <param name="conflicted">Her çakışmada, izleyici boşaltıldıktan sonra (hareketin Id'si, lisansı — hareketsiz yolda rota
+    /// lisansı —, hata, son deneme mi): log ve önbellek. Log yalnız hareket Id'sini, hata türünü ve SQL numarasını (insan kararlarında
+    /// eylemi de) taşır (§12; S3b planı Karar 4).</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    /// <param name="routeLicenseId">Rota lisansı (uçun banka lisansı): hareketsiz yolun karar kilidi. <paramref name="missingDecide"/>
+    /// ile birlikte verilir.</param>
+    /// <param name="missingDecide">Hareketsiz yolun bir denemesi: yalnız izleyiciye yazar. Verilmezse hareketsiz istek
+    /// <paramref name="missing"/> döner.</param>
     private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<Bypass<T>?>> gate,
-        Func<BankTransaction, Task<T>> decide, T gaveUp, Action<BankTransaction, Exception, bool> conflicted, CancellationToken ct)
+        Func<BankTransaction, Task<T>> decide, T gaveUp, Action<Guid, Guid, Exception, bool> conflicted, CancellationToken ct,
+        Guid? routeLicenseId = null, Func<Task<T>>? missingDecide = null)
     {
+        if (missingDecide is not null && routeLicenseId is null)
+            throw new ArgumentException("Hareketsiz yol rota lisansıyla verilir.", nameof(routeLicenseId));
         for (var attempt = 1; ; attempt++)
         {
             var fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId, ct);
-            if (fresh is null) return missing;
-            if (await gate(fresh) is { } bypass) return bypass.Result;
+            if (fresh is null && missingDecide is null) return missing;
+            if (fresh is not null && await gate(fresh) is { } bypass) return bypass.Result;
+            var licenseId = fresh?.LicenseId ?? routeLicenseId!.Value;
 
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
             try
             {
-                if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, fresh.LicenseId, ct);
-                var result = await decide(fresh);
+                if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, licenseId, ct);
+                var result = fresh is not null ? await decide(fresh) : await missingDecide!();
                 await db.SaveChangesAsync(ct);
                 if (transaction is not null) await transaction.CommitAsync(ct);
                 return result;
@@ -1847,7 +2020,7 @@ public sealed class BankPaymentDecisionService(
             catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
             {
                 db.ChangeTracker.Clear();
-                conflicted(fresh, ex, attempt == 2);
+                conflicted(transactionId, licenseId, ex, attempt == 2);
                 if (attempt == 2) return gaveUp;
             }
             catch
@@ -2246,12 +2419,20 @@ public sealed class BankPaymentDecisionService(
     /// soru kapanışında IBAN çifti (<see cref="ReceiptClosedDetails"/>). Kuralın ölçüm alanları boştur, ham açıklama, ad, IBAN ve not
     /// yazılmaz.</summary>
     private static BankDecisionEvent HumanEvent(string action, BankTransaction tx, BankActor actor, Guid? requestId,
-        DateTimeOffset now, PaymentMatch row, HumanChange change) => new()
+        DateTimeOffset now, PaymentMatch row, HumanChange change) =>
+        HumanEvent(action, tx.LicenseId, tx.Id, actor, requestId, now,
+            change.Details ?? new HumanDecisionDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision), change);
+
+    /// <summary>İnsan kararının olayı, hareket ve satır olmadan (yukarıdakinin gövdesi; hareketi silinmiş onayın geri alması da yazar,
+    /// S3b planı Görev 13: <c>TxId</c> rota Id'si, FK'sız): <paramref name="details"/> <c>DetailsJson</c>'a kendi türüyle yazılır,
+    /// <paramref name="change"/>'in öbür alanları olaya.</summary>
+    private static BankDecisionEvent HumanEvent(string action, Guid licenseId, Guid txId, BankActor actor, Guid? requestId,
+        DateTimeOffset now, object details, HumanChange change) => new()
     {
         Id = Guid.NewGuid(),
-        LicenseId = tx.LicenseId,
+        LicenseId = licenseId,
         CreatedAt = now,
-        TxId = tx.Id,
+        TxId = txId,
         PaymentId = change.PaymentId,
         ExpectationId = change.ExpectationId,
         ActorKind = actor.Kind,
@@ -2262,10 +2443,7 @@ public sealed class BankPaymentDecisionService(
         RequestId = requestId,
         RuleVersion = BankAutoApproveRule.Version,
         WpfCustomerId = change.Customer,
-        DetailsJson = change.Details is { } details
-            ? JsonSerializer.Serialize(details, details.GetType(), DetailsJsonOptions)
-            : JsonSerializer.Serialize(
-                new HumanDecisionDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision), DetailsJsonOptions),
+        DetailsJson = JsonSerializer.Serialize(details, details.GetType(), DetailsJsonOptions),
     };
 
     /// <summary>Yanıtı yalnız türüyle taşıyan sonuç (kararın alanları boş).</summary>
@@ -2361,6 +2539,11 @@ public sealed class BankPaymentDecisionService(
     {
         public sealed record Allocation(Guid Id, Guid ExpectationId, decimal Amount);
     }
+
+    /// <summary>"Evet"in <c>Confirmed</c> olayının <c>DetailsJson</c>'ından yalnız IBAN çifti (<see cref="ConfirmDetails"/>'in
+    /// <c>memoryId</c>'si): hareketi silinmiş onayın geri alması özeti onun çiftinden bulur (Karar 15; kalıcı işaretçi değildir, §11.2).
+    /// Öbür anahtarlar okunmaz.</summary>
+    private sealed record ConfirmedMemory(Guid? MemoryId);
 
     /// <summary>Geri almanın türleri (olayın <c>kind</c>'ı): onayın geri alınması (<c>revert</c>, Karar 13) ve dekont bağının
     /// kaldırılması (<c>unlink</c>, Karar 14).</summary>
