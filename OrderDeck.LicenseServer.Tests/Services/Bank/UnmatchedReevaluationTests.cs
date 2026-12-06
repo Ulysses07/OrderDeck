@@ -113,10 +113,10 @@ public sealed class UnmatchedReevaluationTests
         (await kit.EventsAsync()).Should().HaveCount(4, "iki Evaluated, iki Reevaluated");
     }
 
-    /// <summary>"Hayır" denmiş (Görev 17'nin decline'ı: öneri boşalmış, olay <c>Declined</c>) ve onayı geri alınmış (S3b: olay
-    /// <c>Reverted</c>) eşleşmeyen satırlar; bağ satırlardan yeni ve öneri üretirdi. Reddedilen müşteri yeniden sorulmaz (tasarım
-    /// §3): açık API yanlış döner, tarama dokunmaz; satırlar ve olaylar aynı. Taramanın seçiminin bu satırları hiç okumadığı
-    /// <see cref="BankMatchSweepJobTests"/>'te.</summary>
+    /// <summary>"Hayır" denmiş (Görev 17'nin decline'ı: öneri boşalmış, olay <c>Declined</c>) ve onayı gerçekten geri alınmış (S3b Görev
+    /// 12: "Evet", sonra geri alma; satır <c>Unmatched</c>, olay <c>Reverted</c>) eşleşmeyen satırlar; bağ satırlardan yeni ve öneri
+    /// üretirdi. Reddedilen müşteri yeniden sorulmaz (tasarım §3): açık API yanlış döner, tarama dokunmaz; satırlar ve olaylar aynı.
+    /// Taramanın seçiminin bu satırları hiç okumadığı <see cref="BankMatchSweepJobTests"/>'te.</summary>
     [Fact]
     public async Task Hayir_denmis_ya_da_geri_alinmis_satira_dokunulmaz()
     {
@@ -128,9 +128,12 @@ public sealed class UnmatchedReevaluationTests
         var reverted = kit.AddTx("EFT GELEN", occurredAt: now.AddHours(-2), hash: hash);
         kit.AddUnmatchedRow(declined, revision: 2, evidence: null);
         kit.AddEvent(declined, BankDecisionActions.Declined);
-        kit.AddUnmatchedRow(reverted, revision: 3);
-        kit.AddEvent(reverted, BankDecisionActions.Reverted);
-        kit.AddBond(customer, hash, IbanMemorySource.BankConfirm, now.AddMinutes(-30));
+        kit.AddUnmatchedRow(reverted, revision: 1);
+        (await kit.ConfirmAsync(reverted.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Evet");
+        (await kit.RevertAsync(reverted.Id, revision: 2)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: geri alındı");
+        (await kit.RowAsync(reverted.Id)).Decision.Should().Be(PaymentMatchDecision.Unmatched, "ön koşul");
+        // Bağ geri almadan (satırların jetonundan) yeni: Evet'in öğrettiği çift geri almayla silindi.
+        kit.AddBond(customer, hash, IbanMemorySource.BankConfirm, After((await kit.RowsAsync()).Max(m => m.UpdatedAt)));
         var rows = (await kit.RowsAsync()).ToDictionary(m => m.BankTransactionId);
         var events = await kit.EventsAsync();
 
@@ -474,6 +477,17 @@ public sealed class UnmatchedReevaluationTests
                 new BankConfirmInput(customer, revision, Guid.NewGuid(), null, null, []),
                 new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
                 DataDestruction.AdminActor, CancellationToken.None);
+        }
+
+        /// <summary>Geri alma (S3b Görev 12) kendi bağlamında, üretimdeki grafikle: sahip, panel, gerekçe yanlış müşteri; istek kimliği
+        /// üretilir.</summary>
+        public async Task<BankRevertReply> RevertAsync(Guid transactionId, int revision)
+        {
+            await using var db = NewDb();
+            return await BankServiceGraph.Build(db, Bank, Sales).Decisions.RevertAsync(LicenseId, transactionId,
+                BankRevertReason.WrongCustomer, revision, Guid.NewGuid(),
+                new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), DataDestruction.AdminActor,
+                CancellationToken.None);
         }
 
         /// <summary>Telafi taraması kendi bağlamında.</summary>

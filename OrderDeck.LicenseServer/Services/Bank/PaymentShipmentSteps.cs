@@ -26,6 +26,10 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <para><b>Neden yok.</b> Adım <c>Waiting</c>, <c>Reason</c> boş, <c>NextAttemptAt</c> onayın anı. Neden ve karar isteyen doğum
 /// (<c>Shortage</c>, <c>OrderSetUnknown</c>, <c>OrdersChanged</c>, <c>RecipientPays</c>) S3d'dedir; nedensiz <c>Waiting</c> adım bekleyen
 /// sayılmaz (<c>shippingPending</c>'e girmez, §4.6.3). Düz dekont onayı adım yazmaz (§1).</para>
+/// <para><b>Geri alma (§4.6.5, §11.2; S3b planı Görev 12, Karar 13).</b> Onayın geri alınması ödemenin açık adımlarını aynı
+/// SaveChanges'te <see cref="Revert"/> ile <c>Reverting</c> yapar; adımın kurduğu bağı commit'ten sonra koşucu çözer ya da kapsayan
+/// adıma devreder, bağlanmamış adımı <c>Closed</c> yapar (S3d). Adım <c>Reverting</c>'te beklerken aynı ödeme ve müşteri satırına yeni
+/// adım yazılabilir: tekil adım indeksi <c>Reverting</c> ve <c>Closed</c>'u süzer (geri alınan dekont yeniden onaylanabilir).</para>
 /// </summary>
 public static class PaymentShipmentSteps
 {
@@ -57,6 +61,31 @@ public static class PaymentShipmentSteps
                 .ToList();
         db.PaymentShipmentSteps.AddRange(steps);
         return steps;
+    }
+
+    /// <summary>
+    /// Geri alınan ödemenin adımlarını <c>Reverting</c> yapar (sınıf özeti, "Geri alma"; kaydetmez): adım izlenen olmalıdır; jeton
+    /// (<see cref="PaymentShipmentStep.Version"/>) +1 (koşucunun ya da kararın eşzamanlı yazısı kayıtta düşer), hâl anı ve sıradaki
+    /// deneme geri almanın anı, deneme sayısı 0 (koşucu hemen alır). Neden, verilmiş karar ve donmuş siparişlere (bağ alanları dahil)
+    /// dokunulmaz: bağı ve kararın etkisini koşucu ele alır (S3d).
+    /// </summary>
+    /// <param name="steps">Ödemenin açık (geri alınmakta ya da kapanmış olmayan), izlenen adımları.</param>
+    /// <param name="now">Geri almanın anı.</param>
+    /// <exception cref="ArgumentException">Adımlardan biri zaten <c>Reverting</c> ya da <c>Closed</c>: hâl anını ezmek denetim izini
+    /// bozardı; hiçbir adım değiştirilmez.</exception>
+    public static void Revert(IEnumerable<PaymentShipmentStep> steps, DateTimeOffset now)
+    {
+        var open = steps.ToList();
+        if (open.Any(s => s.State is PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed))
+            throw new ArgumentException("Geri alınmakta olan ya da kapanmış adım yeniden geri alınmaz.", nameof(steps));
+        foreach (var step in open)
+        {
+            step.State = PaymentShipmentStepState.Reverting;
+            step.Version++;
+            step.StateChangedAt = now;
+            step.NextAttemptAt = now;
+            step.Attempts = 0;
+        }
     }
 
     /// <summary>Donmuş küme (sınıf özeti, "Donmuş küme sunucudan gelir"): seçilen kira kayıtlarının kişide kalan, toplama giren

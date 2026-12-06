@@ -1,8 +1,9 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore, confirm)
-// teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7). Alan adları camelCase yazılır; enum
-// değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" gerekçesi kebab'dır (Karar 19); müşteri
+// Havale listesinin, sayacının, "Başka müşteri" seçicisinin, requests'in ve karar uçlarının (decline, dismiss, restore, confirm,
+// revert) teli (banka havalesi spec'i 2026-10-10 §3, §6; S3a planı Görev 15-17, S3b planı Görev 7, 12). Alan adları camelCase
+// yazılır; enum değerleri küçük harf dizedir (ToString().ToLowerInvariant()), "Müşteri ödemesi değil" ve geri alma gerekçeleri
+// kebab'dır (S3a Karar 19, S3b Karar 4); müşteri
 // Id'leri projeksiyon Id'sinin hex'idir ("N"; confirm'ün gövdesi tireliyi de okur). Hash, RawJson, gönderen adı ve vergi özeti
 // hiçbir zaman tele girmez (§6). Okuyucu BankTransferReader'dır, arama BankCustomerSearch, kararlar BankPaymentDecisionService
 // (Services/Bank).
@@ -166,3 +167,22 @@ public sealed record BankConfirmRequest(
 /// <summary>"Evet"te seçilen bir istek: kayıt Id'si ve ekranda görülen sürümü (<c>PaymentRequestRecord.Version</c>); ikisi de
 /// zorunlu.</summary>
 public sealed record BankConfirmRequestRow(Guid? Id, int? Version);
+
+/// <summary>Geri almanın ve bağ kaldırmanın isteği (<c>POST {id}/revert</c>; §6, §11.2, §11.3; S3b planı Görev 12, Karar 4, 13,
+/// 14).</summary>
+/// <param name="Reason">Gerekçe, kebab: <c>wrong-customer</c>, <c>not-customer-payment</c>, <c>bank-returned</c>,
+/// <c>data-subject-objection</c> ("İlgili kişi itirazı"), <c>other</c>; büyük-küçük harf ve kenar boşluğu önemsenmez. Yoksa ya da
+/// kümede değilse 400 <c>invalid-reason</c>.</param>
+/// <param name="DecisionRevision">Ekranda görülen karar jetonu: hareket duruyorsa zorunlu (servis sınar, yoksa 400
+/// <c>invalid-request</c>); hareketi silinmiş onayda yoktur (jeton <c>Payment.Status</c>, §6).</param>
+/// <param name="RequestId">İstemcinin ürettiği istek kimliği (boş Guid geçersiz, yoksa 400 <c>invalid-request</c>): yinelenen istek
+/// ilk yanıtı alır (§3).</param>
+public sealed record BankRevertRequest(string? Reason, int? DecisionRevision, Guid? RequestId);
+
+/// <summary>Geri almanın 200 yanıtı (§6, §11.2; S3b planı Görev 12): satırın yeni kararı (küçük harf, <c>unmatched</c>) ve revizyonu,
+/// ödemenin yeni hâli (küçük harf: banka satırında <c>rejected</c>, "Evet" dekontunda <c>pending</c>, bağ kaldırmada dekontun
+/// değişmeyen <c>approved</c>'ı), adımda verilmiş kargo kararının durup durmadığı ve kargolanmış dosya (§4.6.7; verisi S3d). Aynı
+/// istek kimliği yinelenirse ilk yanıt döner (<c>Reverted</c> olayından). Karar ve revizyon hareketi silinmiş onayda boştur (Görev
+/// 13).</summary>
+public sealed record BankRevertResultDto(string? Decision, int? DecisionRevision, string PaymentStatus,
+    bool ShipmentDecisionKept, bool Shipped);

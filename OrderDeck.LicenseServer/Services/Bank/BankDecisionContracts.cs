@@ -60,9 +60,13 @@ public enum BankDecisionReplyKind
     /// Panelin yayıncı silmesindeki 410 <c>customer-purged</c>'dan ayrı ad.</summary>
     CustomerPurged,
 
-    /// <summary>İstek bu havalenin ancak serviste belli olan durumuyla geçersiz (400 <c>invalid-request</c>; S3b planı Karar 4).
-    /// Gövdenin biçim hatası ucun kendi 400'üdür.</summary>
+    /// <summary>İstek bu havalenin ancak serviste belli olan durumuyla geçersiz (400 <c>invalid-request</c>; S3b planı Karar 4):
+    /// seçilen istekli "Bu dekontun havalesi", hareket varken revizyonsuz geri alma. Gövdenin biçim hatası ucun kendi 400'üdür.</summary>
     InvalidRequest,
+
+    /// <summary>Personel 48 saatten eski onayı geri alamaz (403 <c>revert-window</c>; S3b planı Karar 16, tasarım §7): onayın anı
+    /// banka kaynaklı ödemede <c>ApprovedAt</c>, <c>ClosedByReceipt</c>'te <c>DecidedAt</c>. Hiçbir şey yazılmaz.</summary>
+    RevertWindow,
 }
 
 /// <summary>Karar ucunun sonucu (<c>BankPaymentDecisionService.DeclineAsync</c>, <c>DismissAsync</c>, <c>RestoreAsync</c>,
@@ -79,6 +83,30 @@ public enum BankDecisionReplyKind
 /// Öbür sonuçlarda yanlış.</param>
 public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchDecision? Decision, int? DecisionRevision,
     BankDecisionSurface? DecidedVia, DateTimeOffset? DecidedAt, bool Replayed = false);
+
+/// <summary>Geri almanın ve bağ kaldırmanın sonucu (<c>BankPaymentDecisionService.RevertAsync</c>; tasarım §6 <c>revert</c>, §11.2,
+/// §11.3; S3b planı Görev 12, Karar 13, 14, 16). Uç onu HTTP yanıtına çevirir: <see cref="BankDecisionReplyKind.Ok"/> 200
+/// <c>{decision, decisionRevision, paymentStatus, shipmentDecisionKept, shipped}</c>.</summary>
+/// <param name="Kind">Sonucun türü: <see cref="BankDecisionReplyKind.Ok"/>, <see cref="BankDecisionReplyKind.AlreadyDecided"/>,
+/// <see cref="BankDecisionReplyKind.Stale"/>, <see cref="BankDecisionReplyKind.NotFound"/>,
+/// <see cref="BankDecisionReplyKind.InvalidRequest"/> ya da <see cref="BankDecisionReplyKind.RevertWindow"/> (geri alma üç hâlde de
+/// açıktır: hâl 409'u dönmez).</param>
+/// <param name="Decision"><see cref="BankDecisionReplyKind.Ok"/>'ta satırın yeni kararı (<c>Unmatched</c>; yinelenen istekte ilk
+/// yanıtınki), <see cref="BankDecisionReplyKind.AlreadyDecided"/>'da satırın kararı; öbürlerinde boş.</param>
+/// <param name="DecisionRevision">Kararla aynı kuralla: yeni ya da satırın revizyonu.</param>
+/// <param name="PaymentStatus">Geri alınan ödemenin yeni hâli: banka satırı <c>Rejected</c>, "Evet" dekontu <c>Pending</c>, bağ
+/// kaldırmada dekontun değişmeyen <c>Approved</c>'ı; yalnız <see cref="BankDecisionReplyKind.Ok"/>'ta.</param>
+/// <param name="ShipmentDecisionKept">Geri alınan adımlardan birinde verilmiş kargo kararı var (S3b'de yer tutucu: adımın kararı
+/// doluysa doğru; S3d yeniden tanımlar, kargo bağı ve kararın etkisi koşucuda).</param>
+/// <param name="Shipped">Adımın kurduğu bağın dosyası kargolanmış (verisi S3d; S3b'de hep yanlış).</param>
+/// <param name="DecidedVia">Kararın verildiği yer (satırın <c>DecidedVia</c>'sı ya da ilk yanıtın olayının yüzeyi).</param>
+/// <param name="DecidedAt">Kararın anı: yeni yazımda geri almanın anı, ilk yanıtta olayın, <c>already-decided</c>'da hareketin son
+/// olayının anı.</param>
+/// <param name="Replayed">Yanıt aynı <c>requestId</c>'nin ilk yanıtıdır (<c>Reverted</c> olayından), bu istek hiçbir şey yazmadı:
+/// commit sonrası etiket yalnız yeni yazımda koşar (S3b planı Karar 5).</param>
+public sealed record BankRevertReply(BankDecisionReplyKind Kind, PaymentMatchDecision? Decision, int? DecisionRevision,
+    PaymentStatus? PaymentStatus, bool ShipmentDecisionKept, bool Shipped, BankDecisionSurface? DecidedVia,
+    DateTimeOffset? DecidedAt, bool Replayed);
 
 /// <summary>"Evet"in girdisi (<c>BankPaymentDecisionService.ConfirmAsync</c>; tasarım §6 <c>confirm</c>, S3b planı Karar 5): uç gövdeyi
 /// doğrulayıp müşteriyi kiracının banka lisansında bulduktan sonra kurar.</summary>

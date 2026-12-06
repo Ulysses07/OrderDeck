@@ -19,7 +19,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// kalan doğrulamaları bulan birleştirme sorgusu, eşzamanlılık jetonu ve işlemsel geri alma. InMemory işlemsel değildir:
 /// düşen bir denemenin imha kaydı orada depoda kalır; yeniden denemede tek kayıt yazıldığı ancak burada sınanır. Aynı özette
 /// kişinin iki satırının çifti (dar tekil S3b göçüyle düştü) de burada, göçlerin kurduğu şemada: geri sarma kararın satırındaki
-/// çifti bulur ve yalnız o satırın kalan doğrulamasına geri çeker (S3b planı Karar 1).</summary>
+/// çifti bulur ve yalnız o satırın kalan doğrulamasına geri çeker (S3b planı Karar 1). Havale onayının geri alınması da aynı kuralı
+/// kullanır (S3b planı Görev 12, Karar 13): "Evet"in tazelediği çift kalan doğrulamaya döner, kalan yoksa imha kaydıyla silinir.</summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
@@ -243,6 +244,143 @@ public sealed class IbanBondRewindRelationalTests : IAsyncLifetime
             return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().CustomerIbanMemories.AsNoTracking()
                 .Where(m => m.LicenseId == s.LicenseId).ToDictionaryAsync(m => m.WpfCustomerId, m => m.LastConfirmedAt);
         }
+    }
+
+    [Fact]
+    public async Task Geri_alma_tazelenen_cifti_kalan_dogrulamaya_ceker_kalan_yoksa_imha_kaydiyla_siler()
+    {
+        // S3b planı Görev 12, Karar 13 (tasarım §11.2: "IBAN bağı koşulsuz silinmez"): "Evet"in tazelediği (gölgede elle eşlemeyle
+        // öğrenilmiş, BankConfirm'e yükselmiş) çiftin süresi geri almada kaldırmanın kuralıyla (RewindIbanConfirmationsAsync) kalan
+        // doğrulamaya geri çekilir, LearnedFrom inmez, imha kaydı yazılmaz. Öğreten havale 180 günlük kuralla silinmişse kalan
+        // doğrulama yoktur: çift imha kaydıyla silinir (tetik retention, yapan geri alanın kimliği, ölçüt "geri alma"); kayıt
+        // geri almayla aynı işlemdedir. İkisinde de IBAN durumu Disputed. Göçlerle kurulmuş şemada, kalan doğrulamaları bulan
+        // birleştirme sorgusuyla.
+        var pulled = await SeedAsync();
+        await EnableAsync(pulled);
+        var first = await TxAsync(pulled, 40);
+        var last = await TxAsync(pulled, 3);
+        (await ManualMatchAsync(pulled, first)).Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+        await AddAwaitingRowAsync(pulled, last);
+        (await ConfirmAsync(pulled, last)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Evet");
+        (await BondAsync(pulled)).Should().BeEquivalentTo(new
+        {
+            LearnedFrom = IbanMemorySource.BankConfirm, LastConfirmedAt = (DateTimeOffset?)last.OccurredAt,
+        }, "ön koşul: Evet çifti yükseltti ve tazeledi");
+
+        (await RevertAsync(pulled, last, Guid.NewGuid().ToString())).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await BondAsync(pulled)).Should().BeEquivalentTo(new
+        {
+            LearnedFrom = IbanMemorySource.BankConfirm,
+            SourceBankTransactionId = (Guid?)first.Id,
+            LastConfirmedAt = (DateTimeOffset?)first.OccurredAt,
+        }, "süre kalan doğrulamaya geri çekilir, LearnedFrom inmez");
+        (await DestructionsAsync(pulled)).Should().BeEmpty("geri çekme veri silmez");
+        (await IbanStateAsync(pulled))!.Disputed.Should().BeTrue();
+
+        var deleted = await SeedAsync();
+        await EnableAsync(deleted);
+        var source = await TxAsync(deleted, 200);
+        var refreshing = await TxAsync(deleted, 3);
+        (await ManualMatchAsync(deleted, source)).Iban.Should().Be(ManualMatchIbanOutcome.Learned);
+        await AddAwaitingRowAsync(deleted, refreshing);
+        (await ConfirmAsync(deleted, refreshing)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Evet");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.PaymentMatches.RemoveRange(await db.PaymentMatches.Where(m => m.BankTransactionId == source.Id).ToListAsync());
+            db.BankTransactions.Remove(await db.BankTransactions.SingleAsync(t => t.Id == source.Id));
+            await db.SaveChangesAsync(); // saklama işinin 180 günlük silmesi
+        }
+        var actor = Guid.NewGuid().ToString();
+
+        (await RevertAsync(deleted, refreshing, actor)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await vdb.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == deleted.LicenseId))
+            .Should().Be(0, "kalan doğrulama yok: çift silinir");
+        var record = (await DestructionsAsync(deleted)).Should().ContainSingle().Subject;
+        (record.Target, record.Action, record.RowCount, record.Trigger, record.Actor).Should().Be(("CustomerIbanMemories",
+            DataDestruction.Actions.Deleted, 1, DataDestruction.Triggers.Retention, actor));
+        record.Criterion.Should().Be("LastConfirmedAt+12ay, geri alma, kalan doğrulama yok");
+        (await IbanStateAsync(deleted))!.Disputed.Should().BeTrue();
+    }
+
+    /// <summary>Tohumun lisansını <c>enabled</c> yapar (kaydeder): bayrak açık, <c>Since</c> 300 gün önce, eşleştirmeye açık
+    /// bağlantı ("Evet" yalnız <c>enabled</c>'da yazar; fabrikanın banka anahtarı geçerli).</summary>
+    private async Task EnableAsync(Seeded s)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var license = await db.Licenses.SingleAsync(l => l.Id == s.LicenseId);
+        license.BankQuestionsEnabled = true;
+        license.BankQuestionsSince = now.AddDays(-300);
+        db.ObifinConnections.Add(new ObifinConnection
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+            Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Hareketin soru satırı (kaydeder): tohumun müşterisine öneri, <c>Awaiting</c>, revizyon 1.</summary>
+    private async Task AddAwaitingRowAsync(Seeded s, BankTransaction tx)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.PaymentMatches.Add(new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = tx.Id, ProposedWpfCustomerId = s.WpfCustomerId,
+            Status = PaymentMatchStatus.Proposed, Layer = PaymentMatchLayer.UsernameInDescription,
+            Confidence = PaymentMatcher.UsernameConfidence, Evidence = "username", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+            Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1, DecidedVia = BankDecisionSurface.Sink,
+            CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Karar servisinin "Evet"i (sahip, panel; seçim yok), kendi kapsamında.</summary>
+    private async Task<BankDecisionReply> ConfirmAsync(Seeded s, BankTransaction tx)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>().ConfirmAsync(s.LicenseId, tx.Id,
+            new BankConfirmInput(s.WpfCustomerId, 1, Guid.NewGuid(), null, null, []),
+            new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
+            DataDestruction.AdminActor, CancellationToken.None);
+    }
+
+    /// <summary>Karar servisinin geri alması (sahip, panel, gerekçe yanlış müşteri; "Evet"ten sonraki revizyon 2), kendi
+    /// kapsamında; <paramref name="actor"/> imha kaydının yapanı.</summary>
+    private async Task<BankRevertReply> RevertAsync(Seeded s, BankTransaction tx, string actor)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>().RevertAsync(s.LicenseId, tx.Id,
+            BankRevertReason.WrongCustomer, 2, Guid.NewGuid(),
+            new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), actor, CancellationToken.None);
+    }
+
+    /// <summary>Tohumun müşterisinin tek IBAN bağı.</summary>
+    private async Task<CustomerIbanMemory> BondAsync(Seeded s)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().CustomerIbanMemories.AsNoTracking()
+            .SingleAsync(m => m.LicenseId == s.LicenseId && m.WpfCustomerId == s.WpfCustomerId);
+    }
+
+    private async Task<List<DataDestructionRecord>> DestructionsAsync(Seeded s)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().DataDestructionRecords.AsNoTracking()
+            .Where(r => r.LicenseId == s.LicenseId).ToListAsync();
+    }
+
+    private async Task<BankIbanState?> IbanStateAsync(Seeded s)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().BankIbanStates.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.LicenseId == s.LicenseId && x.IbanHash == s.Hash);
     }
 
     /// <summary>Bir eşleşmeyi değiştiren İLK kayıttan hemen önce başka bir bağlamda o hareketin kanıtını boşaltır (saklama işi
