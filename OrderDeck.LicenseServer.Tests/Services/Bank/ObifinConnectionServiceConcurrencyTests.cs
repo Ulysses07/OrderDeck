@@ -26,13 +26,13 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <para>Karar kilidi (S3a planı Görev 13, Karar 2; tasarım §13): kimlik değişimi açık işlemde lisansın banka karar kilidini özel
 /// alır, değerlendirme aynı kaynağı paylaşımlı alarak yazar. Uçuştaki değerlendirme ya da "Evet" (S3b planı Görev 17: banka satırı)
 /// commit etmeden sıfırlama başlamaz, commit'ten sonra ret denetimi kararı ya da banka satırını görür ve reddeder; sıfırlama kilidi
-/// tutarken gelen değerlendirme onun commit'ini bekler ve silinen
-/// harekete yazmaz. Prod'da RCSI açık, düz okuma uçuştaki kararı görmez; RCSI kapalı veritabanında okuma satır kilidinde bekler ve
-/// ilk test boşuna geçerdi: önkoşul iki testin de başında sınanır. Kilit süresinde alınamazsa yönetici
-/// <see cref="ObifinConnectionService.ConcurrentMatchWriteMessage"/> görür: süre üretim sabitidir
-/// (<see cref="ObifinConnectionService.ResetLockTimeout"/>), o test bu kadar sürer ve RCSI'ya dayanmaz. Bekleme
-/// <see cref="BlockedRequestProbe"/> ile görülür, sabit süre yok; sonuç önce, bekleme en sonda iddia edilir. Jeton testlerinin karşı
-/// yazıları kilit almaz (düz EF): özel kilitte beklemezler.</para>
+/// tutarken gelen değerlendirme onun commit'ini bekler ve silinen harekete yazmaz. Prod'da RCSI açık, düz okuma uçuştaki kararı
+/// görmez; RCSI kapalı veritabanında okuma satır kilidinde bekler ve ilk test boşuna geçerdi: önkoşul RCSI'ya dayanan üç testin
+/// başında sınanır. Kilit süresinde alınamazsa yönetici <see cref="ObifinConnectionService.ConcurrentMatchWriteMessage"/> görür:
+/// süre üretim sabitidir (<see cref="ObifinConnectionService.ResetLockTimeout"/>), o test bu kadar sürer ve RCSI'ya dayanmaz.
+/// Bekleme <see cref="BlockedRequestProbe"/> ile, uçuştaki "Evet" testinde uygulama kilidine özgü <see cref="AppLockWaiterProbe"/>
+/// ile görülür, sabit süre yok; sonuç önce, bekleme en sonda iddia edilir. Jeton testlerinin karşı yazıları kilit almaz (düz EF):
+/// özel kilitte beklemezler.</para>
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
