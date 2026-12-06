@@ -16,14 +16,18 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   <c>{id}</c> = tahsis (<c>bank-transfers/{id}/requests</c>'in ve listenin <c>allocations</c> satırının <c>id</c>'si). Başarı 200
 ///   <see cref="AllocationReverseResultDto"/>.</item>
 /// </list>
-/// <para><b>Sıra ve kodlar (Karar 4, 17).</b> Yalnız sahip: personel 403 <c>owner-only</c> (panelin mevcut deseni; yetki gövdeden
-/// önce); stok personeli 403 <c>stock-staff-forbidden</c> (uç <c>[AllowStockStaff]</c> taşımaz, <see cref="StockStaffScopeFilter"/>).
+/// <para><b>Sıra ve kodlar (Karar 4, 17).</b> Yalnız sahip: personel 403 <c>owner-only</c> (panelin mevcut deseni; eylemin ilk
+/// sınaması); stok personeli 403 <c>stock-staff-forbidden</c> (uç <c>[AllowStockStaff]</c> taşımaz, <see cref="StockStaffScopeFilter"/>).
 /// Gövde: <c>requestId</c> yoksa ya da boş Guid ise 400 <c>invalid-request</c>. Servis: tahsis kiracının bir lisansında değilse,
 /// bilinmiyorsa ya da türü <c>Payment</c> değilse (ödemesiz türler S5'e dek yazılmaz) 404; ödemesi bankadan onaylanmışsa (onaylı ∧
 /// <c>BankHuman</c>/<c>BankAuto</c>: banka satırı ya da "Evet" dekontu; Karar 11 a) 409 <c>use-bank-revert</c> (§6: tahsisi yalnız
 /// havale onayının geri alınmasıyla, kargo adımı ve fazla ona bağlıdır); geri alınmış tahsiste başka <c>requestId</c> ya da iki
 /// denemede de eşzamanlı yazı 409 <c>stale</c>. Aynı <c>requestId</c> yinelenirse ilk yanıt döner (aynı geri alma anı), hiçbir şey
 /// yazılmaz. Reddedilen istek hiçbir şey yazmaz.</para>
+/// <para><b>Gövde bağlaması <c>owner-only</c>'den önce.</b> Sahip sınaması eylemin içindedir, <c>requestId</c> sınamasından önce.
+/// Bağlanamayan gövde (boş ya da geçersiz JSON, Guid olmayan <c>requestId</c>) eyleme ulaşmaz, <c>[ApiController]</c> reddeder: 400
+/// <c>ValidationProblem</c> (içerik türü eksik ya da JSON değilse 415); personel de <c>owner-only</c> değil bunu alır. Hiçbir şey
+/// yazılmaz.</para>
 /// <para><b>Üç hâlde açık (§2.7).</b> Hâl kapısı yok: beklenti uçları banka hareketine dokunmaz, sorular kapalıyken ya da bağlantı
 /// durdurulmuşken de yanlış tahsis geri alınabilir. Prod'da tahsis yoktur (dekont tahsisi bayrak açıkken, "Evet" yalnız
 /// <c>enabled</c>'da yazar; <c>DecisionLayerReady</c> false): uç verisizdir, her çağrı yazımsız 404.</para>
@@ -34,7 +38,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
 public sealed class PanelPaymentExpectationsController(BankPaymentDecisionService decisions) : ControllerBase
 {
-    /// <summary>Tek tahsisin geri alınması (sınıf özeti): yetki, gövde, servis; hâl kapısı yok.</summary>
+    /// <summary>Tek tahsisin geri alınması (sınıf özeti): gövde bağlaması (çerçeve), sahip, <c>requestId</c>, servis; hâl kapısı
+    /// yok.</summary>
     /// <param name="id">Tahsis (<c>PaymentExpectationAllocation.Id</c>).</param>
     /// <param name="request">İstek kimliği.</param>
     /// <param name="ct">İptal.</param>

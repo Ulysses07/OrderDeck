@@ -45,10 +45,12 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
     public PanelPaymentExpectationsControllerTests(ApiFactory factory) => _factory = factory;
 
-    /// <summary>Yalnız sahip (tasarım §6; S3b planı Karar 4, 17): personel 403 <c>owner-only</c> (panelin mevcut deseni; yetki gövdeden
-    /// önce, gövdesi bozuk personel isteği de 403), stok personeli 403 <c>stock-staff-forbidden</c> (uç <c>[AllowStockStaff]</c>
-    /// taşımaz). Sahibin gövde hataları 400 <c>invalid-request</c>: <c>requestId</c> yok ya da boş Guid. Reddedilen istek hiçbir şey
-    /// yazmaz (tahsis, kayıt jetonu, olay); sahip 200 alır.</summary>
+    /// <summary>Yalnız sahip (tasarım §6; S3b planı Karar 4, 17): personel 403 <c>owner-only</c> (panelin mevcut deseni; eylemin ilk
+    /// sınaması: <c>requestId</c>'siz personel isteği de 403), stok personeli 403 <c>stock-staff-forbidden</c> (uç
+    /// <c>[AllowStockStaff]</c> taşımaz). Sahibin <c>requestId</c> hataları 400 <c>invalid-request</c>: <c>requestId</c> yok ya da boş
+    /// Guid. Bağlanamayan gövde (Guid olmayan <c>requestId</c>) eyleme ulaşmaz: personel de <c>owner-only</c> değil,
+    /// <c>[ApiController]</c>'ın 400 <c>ValidationProblem</c>'ını alır (koruma). Reddedilen istek hiçbir şey yazmaz (tahsis, kayıt
+    /// jetonu, olay); sahip 200 alır.</summary>
     [Fact]
     public async Task Tahsis_geri_almasi_yalniz_sahip_personel_403()
     {
@@ -64,7 +66,13 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
             HttpStatusCode.Forbidden, "owner-only", "personel");
         denied.GetProperty("detail").GetString().Should().Be(OwnerOnlyDetail);
         await ExpectProblemAsync(await ReverseRawAsync(staff, allocation.Id, new { }), HttpStatusCode.Forbidden, "owner-only",
-            "gövdesi bozuk personel isteği: yetki gövdeden önce");
+            "requestId'siz personel isteği: sahip sınaması requestId sınamasından önce");
+        var unbound = await ReverseRawAsync(staff, allocation.Id, new { requestId = "bozuk" });
+        var unboundJson = await unbound.Content.ReadAsStringAsync();
+        unbound.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"bağlanamayan gövde eyleme ulaşmaz: {unboundJson}");
+        using (var doc = JsonDocument.Parse(unboundJson))
+            doc.RootElement.TryGetProperty("errors", out _).Should().BeTrue(
+                $"personel de owner-only değil, [ApiController]'ın ValidationProblem'ını alır: {unboundJson}");
         await ExpectProblemAsync(await ReverseRawAsync(stock, allocation.Id, ReverseBody()), HttpStatusCode.Forbidden,
             "stock-staff-forbidden", "stok personeli");
         foreach (var (why, body) in new (string, object)[]
