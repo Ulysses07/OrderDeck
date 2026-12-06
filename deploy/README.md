@@ -747,7 +747,8 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >   banka satırı yok).
 > - Dekontun aday seçimi satır düzeyine döner (fazladan gap).
 > - Pencerede onaylanan dekontun `ApprovalSource`'u boş kalır (S3b öncesi
->   dekont gibi sayılır, banka kaynaklı değil).
+>   dekont gibi sayılır, banka kaynaklı değil); personel onayında
+>   `ApprovedByOperatorId` da boş kalır (onaylayan personel kayıtta yok).
 >
 > Pencere sayımı (salt okunur, S3b yeniden yayınlanmadan önce koşulur; birden
 > çok müşteriye bağlı özet sayısı, sırasız okumanın etkilediği özetler):
