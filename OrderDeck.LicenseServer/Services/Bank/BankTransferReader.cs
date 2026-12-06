@@ -19,13 +19,14 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (<see cref="BankQuestionGate"/>), sayaç ve Onaylananlar yine döner.
 ///
 /// <para><b>Panel lisansı (S3a Karar 16; S3b Karar 18).</b> Kiracının bağlantılı (<c>ObifinConnection</c>), <c>BankQuestionsSince</c>'i
-/// dolu (bayrak bir kez açılmış) ya da banka ödemesi olan (<c>Payment.BankTransactionId</c> dolu: banka satırı ya da "Evet"le
-/// onaylanmış dekont, geri alınmışı dahil) lisanslarından <c>IssuedAt</c> en eskisi; süre ve iptal süzgeci yok (Onaylananlar her
-/// hâlde açık, süresi dolmuş lisansta da geri alma gerekir). Banka ödemesi kolu bir EXISTS'tir (lisansı ödeme sayısınca çoğaltmaz;
-/// filtreli indeks <c>(LicenseId, BankTransactionId)</c> karşılar). Tanım tek yerdedir (<see cref="BankLicenses"/>; kontrolcü kararı
-/// K-15a): dekont onayının "banka lisansı mı" okuması da onu kullanır, ikisi ayrışamaz. Bağlantısı silinmiş, bayrağı açık lisans
-/// kapıda <c>stopped</c>'tır. Böyle lisans yoksa sayaç <c>false</c>/0/boş. <c>sales/state</c> kiracı kuralını değil isteğin kendi
-/// lisansını okur (<see cref="LicenseCountAsync"/>): aynı tanımla; bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta boş.</para>
+/// dolu (bayrak bir kez açılmış) ya da banka ödemesi olan (<c>Payment.BankTransactionId</c> dolu: banka satırı, geri alınmışı dahil,
+/// ya da "Evet"le onaylanmış dekont; geri alınan dekont hareketten ayrılır, sayılmaz) lisanslarından <c>IssuedAt</c> en eskisi;
+/// süre ve iptal süzgeci yok (Onaylananlar her hâlde açık, süresi dolmuş lisansta da geri alma gerekir). Banka ödemesi kolu bir
+/// EXISTS'tir (lisansı ödeme sayısınca çoğaltmaz; filtreli indeks <c>(LicenseId, BankTransactionId)</c> karşılar). Tanım tek yerdedir
+/// (<see cref="BankLicenses"/>; kontrolcü kararı K-15a): dekont onayının "banka lisansı mı" okuması da onu kullanır, ikisi ayrışamaz.
+/// Bağlantısı silinmiş, bayrağı açık lisans kapıda <c>stopped</c>'tır. Böyle lisans yoksa sayaç <c>false</c>/0/boş. <c>sales/state</c>
+/// kiracı kuralını değil isteğin kendi lisansını okur (<see cref="LicenseCountAsync"/>): aynı tanımla; bağlantısız, <c>Since</c>'siz
+/// ve banka ödemesiz lisansta boş.</para>
 ///
 /// <para><b>Sayaç (§6, Karar 17).</b> Hâl kapıdan (<see cref="BankQuestionGate.ReadAsync"/>). <c>awaiting</c>, <c>unmatched</c> ve
 /// <c>stuckCount</c> yalnız <c>enabled</c>'da sayılır (soru listeleri öbür hâllerde boştur). <c>stuckCount</c> =
