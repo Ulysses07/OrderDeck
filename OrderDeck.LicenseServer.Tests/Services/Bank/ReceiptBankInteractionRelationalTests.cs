@@ -33,7 +33,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// adaysız, bayrağı kapalı banka lisansı işlem açmaz (Karar 11 g), kilitli arama yalnız banka lisansında koşar. Tek tahsisin geri
 /// alınması (S3b planı Görev 14, Karar 17): (7) dekont tahsisinin geri alınması ile "Evet" ("Bu dekontu onayla") aynı kişi×kapsamın
 /// kayıt jetonunda çarpışır, iki sırada; (8) aynı <c>requestId</c>'li ikinci geri alma ilkinin commit'ini iki okuması arasında
-/// görürse 200 ve ilk yanıt, tek olay (Karar 17'nin sırası: önce tahsis satırı, sonra bu isteğin olayı). Yarışlar sıraya
+/// görürse 200 ve ilk yanıt, tek olay (Karar 17'nin sırası: önce tahsis satırı, sonra bu isteğin olayı). İnceleme bulgusu: (9) kilitli
+/// arama yalnız lisansın harekete bağlı ödemelerini okur, banka dışı onaylı dekontun satır kilidinde beklemez. Yarışlar sıraya
 /// dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile;
 /// sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
@@ -42,6 +43,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
 {
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>Kalabalık lisans geçmişinin onaylı dekont sayısı (<see cref="AddApprovedHistoryAsync"/>): az satırlı tabloda iyileştirici
+    /// süzgece bakmadan kümelenmiş indeksi tarar; bu kadar satırda (500'ü aşar, eski istatistik de tazelenir) aramanın prod'daki planı
+    /// seçilir.</summary>
+    private const int HistorySize = 600;
 
     private readonly SqlServerContainerFixture _sql;
     private string _connStr = null!;
@@ -72,12 +78,17 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
     /// <summary>(1) Uçuştaki "Evet" (öneri başka kişide, "Başka müşteri" ile dekontun kişisine; banka ödemesini yazdı, commit'i tutuluyor)
     /// varken aynı tutarlı dekont onaylanır: arama <c>Payments</c>'ı kilitli okuduğu için "Evet"in yeni satırında bekler; commit'ten
     /// sonra banka ödemesini görür ve seçim ister, dekont bekler. Soru dekontun kişisine önerili değildir: kapanış denenmez, bekleme ve
-    /// sonuç yalnız aramanındır (düz okuma beklemez, ödemeyi görmez, dekontu onaylardı).</summary>
-    [Fact]
-    public async Task Dekont_onayi_ucustaki_Evetin_odemesini_bekler_secim_ister()
+    /// sonuç yalnız aramanındır (düz okuma beklemez, ödemeyi görmez, dekontu onaylardı). İki kol: geçmişsiz lisans ve kalabalık
+    /// geçmişli lisans (<see cref="HistorySize"/>; aramanın prod'daki planı, (9)'daki gibi filtreli <c>(LicenseId,
+    /// BankTransactionId)</c> indeksi): "Evet"in satırı o indekse X kilitli bir anahtar ekler, arama onda da bekler (Karar 11 c).</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(HistorySize)]
+    public async Task Dekont_onayi_ucustaki_Evetin_odemesini_bekler_secim_ister(int history)
     {
         await RcsiShouldBeOnAsync();
         var s = await SeedAsync();
+        await AddApprovedHistoryAsync(s.LicenseId, history);
         var now = DateTimeOffset.UtcNow;
         var tx = await AddAwaitingAsync(s.LicenseId, now.AddHours(-3), 450m, proposed: s.Other);
         var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-2));
@@ -497,6 +508,53 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         (await VersionAsync(record)).Should().Be(3, "kapsam jetonu bir kez arttı");
     }
 
+    /// <summary>(9) Plan dışı, inceleme bulgusu: bayrağı kapalı banka lisansında (prod'daki banka lisansı; işlem ve kilit yok, Karar 11
+    /// g) Aynı/Ayrı'nın kilitli araması yalnız lisansın harekete bağlı ödemelerini okur (<c>BankTransactionId</c> dolu: filtreli
+    /// <c>(LicenseId, BankTransactionId)</c> indeksi). Lisansın kalabalık geçmişindeki banka dışı onaylı dekontlardan biri başka bir
+    /// oturumun açık işleminde X kilitli (WPF <c>payments/sync</c>'in <c>UpdatedAt</c> yazımı gibi, commit edilmemiş): dekont onayı o
+    /// kilit tutulurken biter, 204, dekont <c>ReceiptHuman</c> ile onaylı. Süzgeçsiz arama lisansın bütün onaylı dekontlarını kilitli
+    /// okur, o satırın kilidinde beklerdi (bedeli lisansın geçmişiyle büyür).</summary>
+    [Fact]
+    public async Task Bayragi_kapali_banka_lisansinda_kilitli_arama_banka_disi_onayli_dekontun_kilidinde_beklemez()
+    {
+        await RcsiShouldBeOnAsync();
+        var (_, tenant, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var s = await SeedAsync("off", ownerId: tenant);
+        var history = await AddApprovedHistoryAsync(s.LicenseId, HistorySize);
+        var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, DateTimeOffset.UtcNow.AddHours(-2));
+        await using var holder = new SqlConnection(_connStr);
+        await holder.OpenAsync();
+        await using var held = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using (var update = holder.CreateCommand())
+        {
+            update.Transaction = held;
+            update.CommandText = "UPDATE [Payments] SET [UpdatedAt] = SYSDATETIMEOFFSET() WHERE [Id] = @id";
+            update.Parameters.AddWithValue("@id", history[history.Count / 2]);
+            (await update.ExecuteNonQueryAsync()).Should().Be(1, "ön koşul: banka dışı onaylı dekont X kilitli");
+        }
+        var client = NewClient(jwt);
+        Task<HttpResponseMessage>? approve = null;
+        bool waited, finishedWhileHeld;
+        try
+        {
+            approve = client.PostAsync($"/api/panel/payments/{receipt.Id}/approve", null);
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, holder.ServerProcessId, approve, WaitLimit);
+            finishedWhileHeld = approve.IsCompleted;
+        }
+        finally
+        {
+            await held.RollbackAsync();
+        }
+        var resp = await approve!.WaitAsync(WaitLimit);
+
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+        var approved = await PaymentAsync(receipt.Id);
+        (approved.Status, approved.ApprovalSource).Should().Be(
+            (PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.ReceiptHuman));
+        finishedWhileHeld.Should().BeTrue("onay, banka dışı dekontun kilidi tutulurken bitti");
+        waited.Should().BeFalse("kilitli arama banka dışı onaylı dekontun satır kilidinde beklemedi");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Seeded(Guid OwnerId, Guid LicenseId, Guid Customer, Guid Other);
@@ -720,6 +778,30 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         db.Payments.Add(receipt);
         await db.SaveChangesAsync();
         return receipt;
+    }
+
+    /// <summary>Lisansın geçmişi (kaydeder): <paramref name="count"/> banka dışı onaylı dekont (<c>ReceiptHuman</c>, harekete bağlı değil),
+    /// müşterisiz, testlerin tutarından ve penceresinden uzak (100, 30 gün önce). Id'ler kayıt sırasıyla.</summary>
+    private async Task<List<Guid>> AddApprovedHistoryAsync(Guid licenseId, int count)
+    {
+        var ids = new List<Guid>(count);
+        if (count == 0) return ids;
+        var start = DateTimeOffset.UtcNow.AddDays(-30);
+        await using var db = NewDb();
+        for (var i = 0; i < count; i++)
+        {
+            var id = Guid.NewGuid();
+            var paidAt = start.AddMinutes(i);
+            db.Payments.Add(new Payment
+            {
+                Id = id, LicenseId = licenseId, PayerName = "", Amount = 100m, PaidAt = paidAt, ReferansNo = $"r-{id:N}",
+                Status = PaymentStatus.Approved, ApprovalSource = PaymentApprovalSource.ReceiptHuman, ApprovedAt = paidAt.AddHours(1),
+                CreatedAt = paidAt, UpdatedAt = paidAt.AddHours(1),
+            });
+            ids.Add(id);
+        }
+        await db.SaveChangesAsync();
+        return ids;
     }
 
     /// <summary>Onaylı banka satırı (kaydeder; tasarım §2.3'ün biçimi, <c>BankHuman</c>), müşterisi <paramref name="customer"/>.</summary>

@@ -182,6 +182,16 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
     /// satırını görmez, dekont aynı parayı ikinci kez onaylardı; kilitli okuma onun satır kilidinde bekler ve commit'ten sonra
     /// görür. Okuma bittikten sonra kilit tutulmaz; çağıran onu kendi yazımlarından önce yapar (sonrasında kilitlenmeye açılırdı).
     /// InMemory'de kilit yoktur. İzlemez, yazmaz.</para>
+    /// <para><b>Yalnız harekete bağlı ödeme (inceleme bulgusu).</b> Banka kaynaklı onaylı ödemenin
+    /// <see cref="Payment.BankTransactionId"/>'si hep doludur: <see cref="PaymentApprovalSource.BankHuman"/> yazan iki yol (banka
+    /// satırı ve "Bu dekontu onayla") onu aynı anda yazar; onu boşaltan tek yol geri almadır, o da ödemeyi <c>Pending</c> yapıp
+    /// kaynağı boşaltır; alanın FK'sı yok, hareket silinince değer kalır. <see cref="PaymentApprovalSource.BankAuto"/>'yu bugün hiçbir
+    /// yol yazmaz: yazacak yol (S6) aynı değişmezi korumalı, yoksa onun ödemesi aday olmaz. Süzgeç sonucu değiştirmez, kilitli okumayı
+    /// daraltır: sorgu filtreli <c>(LicenseId, BankTransactionId)</c> indeksini kullanır, lisansın yalnız harekete bağlı ödemelerini
+    /// okur. Süzgeçsiz okuma lisansın bütün onaylı dekontlarını kilitli okur, bayrak kapalıyken de her dekont onayında WPF
+    /// <c>payments/sync</c>'in (onaylı dekontlara 200 satıra dek tek işlemde yazar) kilitlerinde beklerdi; bedeli lisansın geçmişiyle
+    /// büyürdü. Uçuştaki "Evet"in INSERT'i ve "Bu dekontu onayla"nın UPDATE'i filtreli indekse X kilitli anahtar ekler: kilitli okuma
+    /// onu yine bekler (Karar 11 c).</para>
     /// </summary>
     public async Task<IReadOnlyList<BankApprovedCandidate>> BankApprovedLikeAsync(Guid licenseId, PersonRef? person,
         decimal amount, DateTimeOffset paidAt, Guid excludePaymentId, CancellationToken ct)
@@ -189,7 +199,8 @@ public sealed class BankPaymentTraces(LicenseDbContext db)
         var windowStart = paidAt - PaymentMatchReconciler.CandidateWindow;
         var windowEnd = paidAt + PaymentMatchReconciler.CandidateWindow;
         var payments = await db.Payments.WithReadCommittedLock().AsNoTracking()
-            .Where(p => p.LicenseId == licenseId && p.Id != excludePaymentId && p.Status == PaymentStatus.Approved
+            .Where(p => p.LicenseId == licenseId && p.BankTransactionId != null && p.Id != excludePaymentId
+                        && p.Status == PaymentStatus.Approved
                         && (p.ApprovalSource == PaymentApprovalSource.BankHuman || p.ApprovalSource == PaymentApprovalSource.BankAuto)
                         && p.Amount == amount && p.PaidAt >= windowStart && p.PaidAt <= windowEnd)
             .ToListAsync(ct);
