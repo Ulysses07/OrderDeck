@@ -51,8 +51,10 @@ namespace OrderDeck.LicenseServer.Services.ShopperLinking;
 /// (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c>; okuma→kayıt penceresini kapatır): kilitlenme dalı onlarla doğabilir.
 /// Kurban çoğunlukla günlüğe hiç yazmamış denetimdir (gönderimin 12b adımı ya da <see cref="TryRederivePaymentsAsync"/> yakalar),
 /// dekontu kesmenin UPDATE'i boşaltır; kesme kurban olursa müşteri senkronu bir kez yeniden dener, birleştirme işi grubu geri
-/// alır ve sayar. Kesenlerle kalan pencere yine ikinci daldır: küme UPDATE'i commit'ten önce koşar, commit'ten sonra yazan
-/// yeniden yazımı yakalamaz.</para>
+/// alır ve sayar. Aynı UPDATE silmeyle de döngü kurabilir: silme shopper'ın dekontlarını bağlantısından önce kilitler, kesmenin
+/// işlemi bağlantıyı tutarken dekontları ister. Kesme kurban olursa aynı yollar; silme kurban olursa 1205 yakalanmaz, silme
+/// geri alınır ve talep işlenmemiş kalır (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c> özeti). Kesenlerle kalan
+/// pencere yine ikinci daldır: küme UPDATE'i commit'ten önce koşar, commit'ten sonra yazan yeniden yazımı yakalamaz.</para>
 /// </summary>
 public static class ShopperCustomerResolver
 {

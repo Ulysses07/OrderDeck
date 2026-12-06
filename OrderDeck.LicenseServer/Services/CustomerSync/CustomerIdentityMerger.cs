@@ -264,7 +264,14 @@ public sealed class CustomerIdentityMerger
     /// güncellemenin satır seçimi kilitli tarar). Gönderimin denetimi önce dekontu U kilidiyle okuyup bağlantıyı sonra kilitli
     /// okursa (plan) iki işlem birbirini bekler, SQL Server birini kilitlenme kurbanı seçer (1205). Kurban çoğunlukla günlüğe hiç
     /// yazmamış denetimdir (gönderimin 12b adımı yakalar); dekont bu UPDATE'le boşalır. Kesme kurban olursa müşteri senkronu
-    /// partiyi bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar.</para>
+    /// partiyi bir kez yeniden dener, birleştirme işi grubu geri alır ve sayar. İkinci eş aynı shopper'ın KVKK silmesidir
+    /// (ShopperPurgeService): tek SaveChanges'i EF'in tablo adı sırasıyla önce shopper'ın bütün dekontlarını (adım 2), sonra
+    /// bağlantılarını yazar, yani bu işlemin tersine kilitler. Bu UPDATE yokken (S3b'den önce) silme de kesme de Payments'ı
+    /// bağlantıdan önce yazıyordu, bu çiftte döngü yoktu. SQL Server geri alması en ucuz olanı (günlüğe en az yazmışı) seçer:
+    /// silme çok tabloya yazdığı için kurban çoğunlukla kesmedir (yukarıdaki yollar), kesmenin işlemi daha çok yazdıysa (büyük
+    /// senkron partisi) silme de olabilir. Silme 1205'i yakalamaz (SaveAsync yalnız DbUpdateConcurrencyException'ı yeniden
+    /// dener): silmenin kaydı geri alınır, hata yönetici sayfasına çıkar, talep işlenmemiş kalır ve yönetici yeniden basar
+    /// (bilinen kalıntı).</para>
     /// InMemory'de iş yok: ExecuteUpdate yok, eşzamanlı yazım da yok.
     /// </summary>
     public async Task ClearUnboundPaymentsAsync(IReadOnlyCollection<UnboundLink> links, CancellationToken ct)
