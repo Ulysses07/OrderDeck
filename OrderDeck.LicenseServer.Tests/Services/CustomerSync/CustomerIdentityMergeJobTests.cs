@@ -386,14 +386,17 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         Guid lic;
         WpfCustomerProjection a1, a2, b1, b2;
         var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        // Üretilmiş kullanıcı adları; ikizi yalnız harf farkıyla aynı kişi (kimlik anahtarı küçük harf).
+        var userA = $"u-{Guid.NewGuid():N}";
+        var userB = $"u-{Guid.NewGuid():N}";
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
             lic = await NewLicenseAsync(db);
-            a1 = Row(lic, "derin", t0);
-            a2 = Row(lic, "Derin", t0.AddDays(1));
-            b1 = Row(lic, "ozan", t0);
-            b2 = Row(lic, "Ozan", t0.AddDays(1));
+            a1 = Row(lic, userA, t0);
+            a2 = Row(lic, userA.ToUpperInvariant(), t0.AddDays(1));
+            b1 = Row(lic, userB, t0);
+            b2 = Row(lic, userB.ToUpperInvariant(), t0.AddDays(1));
             db.WpfCustomerProjections.AddRange(a1, a2, b1, b2);
             await db.SaveChangesAsync();
         }
@@ -683,9 +686,11 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var lic = await NewLicenseAsync(db);
         var t0 = DateTimeOffset.UtcNow.AddDays(-10);
-        var wpf = Row(lic, "nehir", t0.AddDays(3));
+        // Üretilmiş kullanıcı adı; geçici satır yalnız harf farkıyla aynı kişi (kimlik anahtarı küçük harf).
+        var user = $"u-{Guid.NewGuid():N}";
+        var wpf = Row(lic, user, t0.AddDays(3));
         wpf.Phone = NewPhone();
-        var provisional = ProvisionalRow(lic, "Nehir", t0, NewPhone());
+        var provisional = ProvisionalRow(lic, user.ToUpperInvariant(), t0, NewPhone());
         db.WpfCustomerProjections.AddRange(wpf, provisional);
         db.Orders.Add(OrderFor(lic, wpf, t0));
         var linkId = AddVerifiedShopperLink(db, lic, provisional, provisional.Phone!);

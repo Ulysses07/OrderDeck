@@ -20,7 +20,10 @@ public sealed record UnboundLink(Guid LicenseId, Guid ShopperId, Guid BoundTo);
 ///
 /// İzlenen güncelleme kullanılıyor, ExecuteUpdate değil: InMemory test
 /// sağlayıcısı ExecuteUpdate desteklemiyor ve hacim küçük (kişi başına
-/// birkaç düzine satır).
+/// birkaç düzine satır). Tek istisna <see cref="ClearUnboundPaymentsAsync"/>:
+/// izlemeye eklemez, yalnız ilişkisel sağlayıcıda, çağıranın işleminde ve
+/// kayıttan sonra küme UPDATE'i (ExecuteUpdate) koşar (banka havalesi S3b
+/// planı Karar 22); InMemory'de bir şey yapmaz.
 ///
 /// Bilerek taşınmayan: SmsCampaignRecipient.WpfCustomerId — gönderim anının
 /// denetim kaydı; o an hangi kayda gidildiyse o kalır.
