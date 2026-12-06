@@ -38,8 +38,9 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// doludur: Id, revizyon, karar, tutar, an, onay anı ve Onaylananlar'ın ödeme alanları (kaynak, onaylayan, ödeme, müşteri, hareketin
 /// silindiği, kargo adımı); açıklama, maske, öneri, elle eşlemenin müşterisi, nedenler, adaylar ve istekler boştur. Onaylananlar iki
 /// kaynaklıdır: bankadan onaylanan ödemeler (<c>Payment</c>: <c>Approved</c> ∧ <c>BankHuman</c>/<c>BankAuto</c>; hareketi silinmiş
-/// olan da, yalnız ödeme alanlarıyla) ve dekonta bağlı kapanan havaleler (<c>ClosedByReceipt</c>). Yeni alanlar sondadır (P1 ve B-W1
-/// onları sırayla okumaz; S3d sona <c>shipmentReason</c> ve <c>shipmentDifference</c> ekler).</summary>
+/// olan da, yalnız ödeme alanlarıyla) ve dekonta bağlı kapanan havaleler (<c>ClosedByReceipt</c>). Onaylananlar'ın ödeme alanları
+/// sondadır, elle eşlemenin müşterisi (<c>manualCustomer</c>) önerinin (<c>proposal</c>) ardındadır (P1 ve B-W1 alanları sırayla
+/// okumaz; S3d sona <c>shipmentReason</c> ve <c>shipmentDifference</c> ekler).</summary>
 /// <param name="Id">Banka hareketi (<c>BankTransactionId</c>); karar uçlarının <c>{id}</c>'si. Hareketi silinmiş banka ödemesinde de
 /// hareketin Id'si (FK'sız; geri alma onunla çağrılır, §11.2).</param>
 /// <param name="DecisionRevision">Karar jetonu (§3): mutasyon istekleri bunu taşır. Yalnız hareketi silinmiş banka ödemesinde boş

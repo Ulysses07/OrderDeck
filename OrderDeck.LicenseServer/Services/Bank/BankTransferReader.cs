@@ -60,8 +60,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// yanında taşır (<c>manualCustomer</c>; KVKK boşalttıysa boş); öbür satırlarda ve listelerde boş. Onaylananlar'ın ödeme alanları
 /// (S3b Karar 18; <c>enabled</c> değilken de): ödemenin onay kaynağı (<c>ClosedByReceipt</c>'te dekontunki), onaylayan (hareketin son
 /// karar olayının aktörü, <see cref="BankDecisionActions.DecisionActions"/>: karar dışı olay sayılmaz; Karar 19), ödeme, ödemenin
-/// müşterisi (<c>Payment.WpfCustomerId</c>; karar satırının <c>ActualWpfCustomerId</c>'si değil: KVKK'nın boşalttığı bağı geri
-/// getirmezdi), hareketin silindiği ve ödemenin en acil kargo adımının hâli (<see cref="MostUrgentState"/>); onaylayan ve kargo
+/// müşterisi (<c>Payment.WpfCustomerId</c>; karar satırının <c>ActualWpfCustomerId</c>'si değil: ondan okumak KVKK'nın boşalttığı bağı
+/// geri getirebilirdi), hareketin silindiği ve ödemenin en acil kargo adımının hâli (<see cref="MostUrgentState"/>); onaylayan ve kargo
 /// sayfa başına iki toplu okumadan (<see cref="ApprovalsAsync"/>). Revizyon yalnız hareketi silinmiş banka ödemesinde boştur.</para>
 ///
 /// <para><b>Nedenler ve dekont (Karar 19, §4.4).</b> Kodlar satırın <c>AskReasons</c>'ından (madde 11 ve "Hayır" onu değiştirir),
