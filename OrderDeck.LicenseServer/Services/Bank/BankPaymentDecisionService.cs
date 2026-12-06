@@ -324,7 +324,9 @@ public enum BankEvaluationOutcome
 /// (2) bu isteğin <c>Reverted</c> olayı varsa ilk yanıt; (3) ödeme yoksa hareketin son <c>Reverted</c> olayı varsa
 /// <c>already-decided</c> (yüzeyi ve anı olaydan, karar ve revizyon boş; "Evet" dekontunun hareket bağı geri almada boşaldığı için
 /// kaybeden ödeme aramasıyla bulunmaz); (4) yoksa bulunamadı (prod'da banka kaynaklı ödeme ve <c>Reverted</c> olayı yok: her çağrı
-/// yazımsız 404). <c>ClosedByReceipt</c> onayının hareketi silinmişse kaldırılacak bağ kalmaz: dekont banka kaynaklı değildir, 404.
+/// yazımsız 404). <c>ClosedByReceipt</c> onayının hareketi silinmişse kaldırılacak bağ kalmaz ve dekont banka kaynaklı olmadığı için
+/// (1)'de bulunmaz: hareketin <c>Reverted</c> olayı yoksa 404; önceki bir geri almanın ya da bağ kaldırmanın olayı varsa (3)'ten
+/// <c>already-decided</c>, yüzeyi ve anı o eski olaydan (ör. "Evet", geri alma, "Bu dekontun havalesi", silme).
 /// Yazım onayın geri alınmasının ortak gövdesidir ("Aynı ödeme" dekontları, ödeme, tahsisler, kargo adımları, olay, banka satırında
 /// commit sonrası etiket; <see cref="RevertPaymentAsync"/>): olayın <c>TxId</c>'si rota Id'si, müşterisi ödemenin müşterisi, karar ve
 /// revizyonu boş; yanıtın kararı ve revizyonu boş, <c>DecidedVia</c> geri alanın yüzeyi. IBAN geri sarılamaz (kararın işareti satırla

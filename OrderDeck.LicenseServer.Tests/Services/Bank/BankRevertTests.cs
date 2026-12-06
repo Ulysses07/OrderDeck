@@ -1017,8 +1017,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
 
         (await PaymentAsync(bank.Id)).Should().BeEquivalentTo(new
         {
-            Status = PaymentStatus.Approved, BankTransactionId = (Guid?)bankTx.Id,
-        }, $"ön koşul ({yol}): ödeme hareketsiz yaşar");
+            Status = PaymentStatus.Approved, BankTransactionId = (Guid?)bankTx.Id, ShopperId = (Guid?)shopper,
+        }, $"ön koşul ({yol}): ödeme hareketsiz yaşar, shopper'ı dolu (WrongCustomer onu boşaltır)");
         (await PaymentAsync(receipt.Id)).Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Approved, BankTransactionId = (Guid?)receiptTx.Id,
