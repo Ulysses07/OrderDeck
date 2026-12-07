@@ -320,8 +320,8 @@ public enum BankEvaluationOutcome
 /// kaldırma ve hareketi silinmiş onayın geri alması bir IBAN bağını sildiyse, o bağdan türeyen öbür öneriler aynı kayıtta KVKK silmesinin
 /// kuralıyla boşalır (son inceleme bulgusu B3; kontrolcü kararı: tasarım §3'e dördüncü istisna, metni <c>docs(bank)</c> işinde):
 /// soru önerisiz kalır, revizyon artar, bayat ekranın "Evet"i 409 <c>stale</c> alır; kişinin başka bağı öneriyi destekliyorsa kalır.
-/// Kural aynen uygulandığı için önerisiz sorunun IBAN'dan türeyen kanıtı ve ondan doğan neden de gider, kalan bağlar onu yine doğursa
-/// da (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
+/// Önerisiz soruya dokunulmaz: IBAN'dan türeyen kanıtı ve ondan doğan uyarı kalır. Eşzamanlı değerlendirmeye karşı kalan pencere
+/// belgeli (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
 /// <para><b>Hareketi silinmiş onay (tasarım §11.2, §12, §13, §6 <c>revert</c>; S3b planı Görev 13, Karar 15).</b> Saklama işi (180.
 /// gün), hesap reddi, "Kaldır ve sil" ve hizmet sonu hareketi karar satırıyla birlikte siler, reddedilmez (§12). Ödemenin
 /// <c>BankTransactionId</c>'si ve olayın <c>TxId</c>'si FK'sız Guid'dir (§13): ödeme, tahsis, kargo adımı ve olay hareketsiz yaşar,
@@ -1985,15 +1985,15 @@ public sealed class BankPaymentDecisionService(
     /// §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, geri alma ve bağ kaldırma; metni
     /// <c>docs(bank)</c> işinde). Kararın IBAN izinin sarılması (<see cref="RewindDecisionIbanAsync"/>; hareketi silinmiş onayda
     /// <see cref="DisputeMissingTransactionIbanAsync"/>) bir bağı sildiyse (izleyicide silinmek üzere işaretli; sarılan kararın bağı
-    /// hareketin özetindedir), o özetin öbür satırlarına KVKK silmesinin öneri kuralı aynı kayıtta uygulanır
+    /// hareketin özetindedir), o özetin öbür önerili satırlarına KVKK silmesinin öneri kuralı aynı kayıtta uygulanır
     /// (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>, satır hâlleri KVKK'nınki): önerilen kişinin kalan bağı yoksa öneri
     /// boşalır, soruda nedenler önerisiz alt kümeye iner ve revizyon +1 (bayat ekranın "Evet"i 409 <c>stale</c>, kişiye ikinci yanlış
-    /// banka ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Önerisiz kol da KVKK'nınkidir: önerisiz satırın IBAN'dan
-    /// türeyen kanıtı (<c>iban-memory-shared:{n}</c>, <c>conflict:username=…,iban-memory</c>) kalan bağlar onu yine doğursa da boşalır,
-    /// soruda kanıttan doğan neden düşer ve revizyon +1 (bilinen ve kabul edilen yan etki; ayrıntısı
-    /// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen yalnız geri çekildi) kural
-    /// koşmaz: bağ yaşıyor, öneri bayat değil (KVKK silmesi de kuralı yalnız silinen bağın özetine uygular). Geri alınan hareketin
-    /// satırı seçilmez; olay yazılmaz. İzleyiciye yazar.</summary>
+    /// banka ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Önerisiz satır seçilmez: IBAN'dan türeyen kanıtı ve
+    /// soruda ondan doğan uyarı kalır (KVKK'nın önerisiz kolu burada koşmaz). Eşzamanlı değerlendirmeye karşı bir pencere kalır: geri
+    /// almanın commit'inden önce silinen bağı okuyup satırını geri almanın okumasından sonra commit eden değerlendirme o kişiyi
+    /// önerir (gerekçeler ve kalan pencere <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen
+    /// yalnız geri çekildi) kural koşmaz: bağ yaşıyor, öneri bayat değil (KVKK silmesi de kuralı yalnız silinen bağın özetine uygular).
+    /// Geri alınan hareketin satırı seçilmez; olay yazılmaz. İzleyiciye yazar.</summary>
     private async Task ClearRewoundIbanProposalsAsync(Guid licenseId, Guid revertedTxId, DateTimeOffset now, CancellationToken ct)
     {
         var hashes = db.ChangeTracker.Entries<CustomerIbanMemory>()
@@ -2266,11 +2266,13 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Ödemelerin güncelleme anı kayıt anında (son inceleme bulgusu B2; <see cref="ReverseSyncCursor"/>). Karar işlemleri
-    /// anı (<c>now</c>) başta alır; ardından kilitli okumalar (<c>UPDLOCK</c>, paylaşımlı karar kilidi) ve çok tablolu kayıt gelir. Ödemenin
-    /// <c>UpdatedAt</c>'i işlemin başındaki an olsaydı commit o andan kararlılık ufkundan (5 sn) sonra olduğunda satır WPF'in
-    /// <c>payments/since</c> imlecinin gerisine düşer, masaüstü değişikliği hiç görmezdi (karara bağlanmış dekonta bir daha dokunulmaz,
-    /// kendiliğinden onarılmaz). Kayıttan hemen önce izlenen her eklenmiş ya da değişmiş ödemenin <c>UpdatedAt</c>'i tek anla şimdi olur;
-    /// onayın ve reddin anı (<c>ApprovedAt</c>, <c>RejectedAt</c>), olayların anı ve öbür alanlar kararın anında kalır. Karar iskeleti
+    /// anı (<c>now</c>) paylaşımlı karar kilidini aldıktan sonra alır; ardından okumalar ve çok tablolu kayıt gelir. Andan sonraki
+    /// okumalardan biri kilitlidir: banka ödemesinin <c>UPDLOCK</c>'lu okuması (hareketi duran onayın geri alınması, "Aynı ödeme")
+    /// uçuştaki rakibin commit'ini bekler. Ödemenin <c>UpdatedAt</c>'i kararın anı olsaydı commit o andan kararlılık ufkundan (5 sn)
+    /// sonra olduğunda satır WPF'in <c>payments/since</c> imlecinin gerisine düşer, masaüstü değişikliği hiç görmezdi (karara bağlanmış
+    /// dekonta bir daha dokunulmaz, kendiliğinden onarılmaz). Kayıttan hemen önce izlenen her eklenmiş ya da değişmiş ödemenin
+    /// <c>UpdatedAt</c>'i tek anla şimdi olur; onayın ve reddin anı (<c>ApprovedAt</c>, <c>RejectedAt</c>), olayların anı ve öbür alanlar
+    /// kararın anında kalır. Karar iskeleti
     /// (<see cref="InDecisionTransactionAsync{T}"/>) ve banka lisansında dekont onayının işlemli kaydı
     /// (<see cref="ApproveBankReceiptOnceAsync"/>) çağırır. Canlı iki yol (bankasız lisansın ve bayrağı kapalı, adaysız banka lisansının
     /// dekont onayı) anı zaten kayıttan hemen önce alır, ona dokunulmaz.</summary>

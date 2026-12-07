@@ -19,11 +19,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// öneri satırda kalsaydı bayat ekrandan verilen "Evet" C'ye ikinci, yanlış bir banka ödemesi yazardı. Aynı kayıtta KVKK silmesinin
 /// kuralı uygulanır (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; kalan bağın kişileri <see cref="IbanBondPersons"/>'ın
 /// sayımıyla, silinen çift sayılmaz): öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1; bayat "Evet" 409 <c>stale</c>,
-/// yazım yok. C'nin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez. Kalan bağ yalnız öneriyi
-/// korur: önerisiz sorunun IBAN'dan türeyen kanıtı ve ondan doğan neden, kalan bağlar onu yine doğursa da gider (tanım testi; KVKK'nın
-/// önerisiz kolu aynen). InMemory, üretimdeki
-/// grafikle (<see cref="BankServiceGraph"/>); lisans <c>enabled</c> tohumlanır (bayrak, <c>Since</c>, bağlantı, geçerli üretilmiş
-/// banka anahtarı). Kimlikler, özetler ve kullanıcı adları üretilir.
+/// yazım yok. C'nin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez. Önerisiz soruya
+/// dokunulmaz: IBAN'dan türeyen kanıtı, ondan doğan neden ve revizyonu kalır (tanım testi; KVKK'nın önerisiz kolu geri almada koşmaz).
+/// InMemory, üretimdeki grafikle (<see cref="BankServiceGraph"/>); lisans <c>enabled</c> tohumlanır (bayrak, <c>Since</c>, bağlantı,
+/// geçerli üretilmiş banka anahtarı). Kimlikler, özetler ve kullanıcı adları üretilir.
 /// </summary>
 public sealed class BankRevertIbanProposalTests
 {
@@ -168,16 +167,18 @@ public sealed class BankRevertIbanProposalTests
         await ShouldBeClearedAsync(kit, asked, before);
     }
 
-    /// <summary>Önerisiz kol da KVKK'nınkidir (tanım testi: kural aynen uygulanır, bilinen ve kabul edilen yan etki). Özet D ve E'ye
-    /// bağlı. Kullanıcı adsız T4 önerisiz sorudur: kanıtı <c>iban-memory-shared:2</c>, nedeni <c>IbanShared</c>. Açıklaması U'nun
-    /// kullanıcı adını taşıyan T5'in IBAN'ı U'da değil: kanıtı <c>conflict:username=…,iban-memory</c>, nedeni <c>IbanOtherCustomer</c>.
-    /// T1'e C için "Evet" C/H çiftini öğretir, geri alma onu siler. Kalan bağlar (D, E) iki kanıtı da yine doğururdu (özet hâlâ ortak,
-    /// IBAN hâlâ U'da değil; özet durumu <c>Shared</c> kalır), ama kalan bağ yalnız öneriyi korur: önerisiz sorunun IBAN'dan türeyen
-    /// kanıtı boşalır, kanıttan doğan neden düşer, revizyon +1 (eski revizyonla seçim 409 <c>stale</c>, banka ödemesi yazılmaz). Kolu
-    /// silinen bağa dayanan satırlarla daraltmak KVKK'nın lafzından ayrılır, ayrı bir karardır: o karar verilirse bu test tersine
-    /// döner.</summary>
+    /// <summary>Önerisiz soruya dokunulmaz (tanım testi): KVKK'nın önerisiz kolu (önerisiz satırın IBAN'dan türeyen kanıtının
+    /// boşalması) geri almada koşmaz. Özet D ve E'ye bağlı. Kullanıcı adsız T4 önerisiz sorudur: kanıtı <c>iban-memory-shared:2</c>,
+    /// nedeni <c>IbanShared</c>. Açıklaması U'nun kullanıcı adını taşıyan T5'in IBAN'ı U'da değil: kanıtı
+    /// <c>conflict:username=…,iban-memory</c>, nedeni <c>IbanOtherCustomer</c>. T1'e C için "Evet" C/H çiftini öğretir; ardından gelen T6
+    /// ilk değerlendirmesinde özeti üç kişide görür (<c>iban-memory-shared:3</c>: kanıtı silinecek çifte dayanır). Geri alma C/H'yi
+    /// siler; üç sorunun kanıtı, nedeni ve revizyonu değişmez (açık ekran bayat sayılmaz). Önerisiz soruda yanlış banka ödemesi tehlikesi
+    /// yok (yayıncı kişiyi kendisi seçer); kalan bağların yine doğurduğu uyarı silinseydi paylaşımlı IBAN'da en gerekli yerde kaybolur,
+    /// satırın nedenleri özet durumuyla (<c>Shared</c> kalır) çelişirdi. Bedeli T6: kanıtı silinen kişiyi de sayar, uyarı fazla kalır
+    /// (temkinli yön; soru yeniden değerlendirilmez). Önceki kural (KVKK'nınki aynen) üçünün kanıtını ve nedenini boşaltıp revizyonu
+    /// artırıyordu.</summary>
     [Fact]
-    public async Task Geri_alma_onerisiz_sorunun_IBAN_kanitini_kalan_baglar_yine_dogursa_da_bosaltir()
+    public async Task Geri_alma_onerisiz_sorunun_IBAN_kanitina_nedenine_ve_revizyonuna_dokunmaz()
     {
         using var kit = new Kit();
         var now = DateTimeOffset.UtcNow;
@@ -189,17 +190,20 @@ public sealed class BankRevertIbanProposalTests
         foreach (var person in bonded) kit.AddBond(person, hash, IbanMemorySource.HumanApproval, now.AddDays(-5));
         var shared = kit.AddTx(now.AddHours(-3), hash, amount: 250m);
         var conflict = kit.AddTx(now.AddHours(-2), hash, amount: 300m, description: $"HAVALE {username}");
+        foreach (var tx in new[] { shared, conflict })
+            (await kit.EvaluateAsync(tx)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: önerisiz, adaylı soru");
+        var confirmed = kit.AddTx(now.AddMinutes(-30), hash);
+        kit.AddUnmatchedRow(confirmed);
+        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var late = kit.AddTx(now.AddMinutes(-10), hash, amount: 350m);
+        (await kit.EvaluateAsync(late)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: önerisiz, adaylı soru");
         var asked = new[]
         {
             (Tx: shared, Evidence: "iban-memory-shared:2", Reason: BankAskReason.IbanShared),
             (Tx: conflict, Evidence: $"conflict:username={BankTextNormalizer.UsernameKey(username)},iban-memory",
                 Reason: BankAskReason.IbanOtherCustomer),
+            (Tx: late, Evidence: "iban-memory-shared:3", Reason: BankAskReason.IbanShared),
         };
-        foreach (var (tx, _, _) in asked)
-            (await kit.EvaluateAsync(tx)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: önerisiz, adaylı soru");
-        var confirmed = kit.AddTx(now.AddMinutes(-30), hash);
-        kit.AddUnmatchedRow(confirmed);
-        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
         var before = new Dictionary<Guid, PaymentMatch>();
         foreach (var (tx, evidence, reason) in asked)
         {
@@ -211,7 +215,7 @@ public sealed class BankRevertIbanProposalTests
                 ProposedWpfCustomerId = (Guid?)null,
                 Evidence = evidence,
                 AskReasons = reason.ToString(),
-            }, $"ön koşul: {reason} kanıttan doğar, Evet'in tetiği soruya dokunmaz");
+            }, $"ön koşul: önerisiz soru, {reason} kanıttan doğar (Evet'in tetiği soruya dokunmaz)");
         }
 
         (await kit.RevertAsync(confirmed.Id, revision: 2)).Kind.Should().Be(BankDecisionReplyKind.Ok);
@@ -221,22 +225,8 @@ public sealed class BankRevertIbanProposalTests
         (await kit.Db.BankIbanStates.AsNoTracking().SingleAsync(s => s.LicenseId == kit.LicenseId && s.IbanHash == hash))
             .Shared.Should().BeTrue("ön koşul: geri alma Shared'i indirmez");
         foreach (var (tx, _, reason) in asked)
-        {
-            (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(new
-            {
-                Decision = PaymentMatchDecision.Awaiting,
-                DecisionRevision = before[tx.Id].DecisionRevision + 1,
-                Status = PaymentMatchStatus.NoProposal,
-                ProposedWpfCustomerId = (Guid?)null,
-                Evidence = (string?)null,
-                AskReasons = (string?)null,
-                DecidedAt = (DateTimeOffset?)null,
-                PaymentId = (Guid?)null,
-            }, $"kalan bağ yalnız öneriyi korur: önerisiz sorunun IBAN kanıtı ve {reason}, kalan bağlar onu yine doğursa da gider");
-            (await kit.ConfirmAsync(tx.Id, bonded[0], before[tx.Id].DecisionRevision)).Kind.Should().Be(BankDecisionReplyKind.Stale,
-                "revizyon arttı: bayat ekranın seçimi düşer");
-            (await kit.BankPaymentsAsync(tx.Id)).Should().BeEmpty("banka ödemesi yazılmaz");
-        }
+            (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(before[tx.Id], o => o.Excluding(m => m.BankTransaction),
+                $"önerisiz soruya dokunulmaz: kanıt, {reason} ve revizyon kalır");
     }
 
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";

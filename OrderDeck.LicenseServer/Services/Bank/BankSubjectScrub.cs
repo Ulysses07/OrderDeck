@@ -21,8 +21,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (<see cref="ManualMatchAudits"/>).</para>
 /// <para>IBAN'dan türeyen öneri kuralını havale kararının geri alınması ve dekont bağının kaldırılması da kullanır
 /// (<see cref="RewoundBondProposalsAsync"/>; son inceleme bulgusu B3): kararla silinen bağın özetinden gelen öbür satırların önerisi
-/// aynı kuralla boşalır. Kural aynen uygulandığı için önerisiz satırın IBAN'dan türeyen kanıtı da (soruda ondan doğan nedenle) gider,
-/// kalan bağlar onu yine doğursa da.</para>
+/// aynı kuralla boşalır. Yalnız önerili satırlara uygulanır: önerisiz satırın IBAN'dan türeyen kanıtı ve soruda ondan doğan neden
+/// kalır.</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -236,20 +236,29 @@ public static class BankSubjectScrub
     /// alınması, dekont bağının kaldırılması ve hareketi silinmiş onayın geri alınması kararın IBAN bağını silebilir; aynı özetten gelen
     /// öbür hareketlerin satırları önerilerini o bağdan almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez değerlendirilen
     /// havale kişiyi "IBAN hafızası" ile, uyarısız önerir; bayat ekrandan verilecek "Evet" o kişiye ikinci, yanlış bir banka ödemesi
-    /// yazardı). Kural ve satır hâlleri KVKK silmesininkidir (<see cref="IbanDerivedProposalsAsync"/>'in seçimi: özetin bütün satırları;
-    /// kararsız ve kararlı kollar, soruda nedenler ve revizyon): önerilen kişi özetin silinmeden kalan bağlarının kişileri
+    /// yazardı). Özetin önerili satırlarına KVKK silmesinin kuralı satır hâlleriyle uygulanır (kararsız ve kararlı kollar, soruda
+    /// nedenler ve revizyon; <see cref="IbanDerivedProposalsAsync"/>'inkiler): önerilen kişi özetin silinmeden kalan bağlarının kişileri
     /// (<see cref="RemainingBondMembersAsync"/>) arasında değilse öneri boşalır, kişi hâlâ başka bir bağla destekleniyorsa kalır. Silinen
     /// bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz. Geri alınan hareketin satırı
     /// (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi kuralı boşalttı. Satırlar izlenerek okunur; olay yazılmaz.
     /// Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
-    /// <para><b>Önerisiz kol da aynen (bilinen ve kabul edilen yan etki).</b> Kalan bağlar yalnız öneriyi korur. Önerisiz satırın
-    /// IBAN'dan türeyen kanıtı (<c>iban-memory-shared:{n}</c>, <c>conflict:username=…,iban-memory</c>; <see cref="IbanDerivedProposal"/>'ın
-    /// kanıt hedefi) silinen bağa dayansın dayanmasın boşalır, kalan bağlar onu yine doğursa da (özet hâlâ birden çok kişide, IBAN hâlâ
-    /// kullanıcı adının kişisinde değil); soruda kanıttan doğan neden (<see cref="BankAskReason.IbanShared"/>,
-    /// <see cref="BankAskReason.IbanOtherCustomer"/>) düşer, revizyon +1 olur. Satır yeniden değerlendirilmez, öneri yazılmaz; adaylar
-    /// listede okumada hesaplanır, kalır (<see cref="PaymentMatcher.CandidatePersonsAsync"/>). Bedeli önerisiz sorunun uyarı nedenidir.
-    /// Kural KVKK'nınki aynen kalsın diye böyledir; kolu silinen bağa dayanan satırlarla daraltmak KVKK'nın lafzından ayrılır, ayrı bir
-    /// karardır.</para>
+    /// <para><b>Önerisiz satır seçilmez.</b> KVKK'nın önerisiz kolu (önerisiz satırın IBAN'dan türeyen kanıtının boşalması) silinen
+    /// kişinin izini temizler; geri almada silinecek kişi verisi yoktur, önerisiz soruda yanlış banka ödemesi tehlikesi de (yayıncı kişiyi
+    /// kendisi seçer). Kol koşsaydı kalan bağların yine doğurduğu kanıtı (<c>iban-memory-shared:{n}</c>,
+    /// <c>conflict:username=…,iban-memory</c>) ve ondan doğan uyarıyı (<see cref="BankAskReason.IbanShared"/>,
+    /// <see cref="BankAskReason.IbanOtherCustomer"/>) da silerdi: paylaşımlı IBAN'da yanlış kişiye verilmiş "Evet"in geri alınmasında,
+    /// uyarının en gerekli olduğu yerde. Satırın nedenleri özet durumuyla da çelişirdi (geri alma <c>Shared</c>'i indirmez), revizyon
+    /// artışı açık ekranları boşuna 409'a düşürürdü. Bedeli: kanıtı silinen bağa dayanan önerisiz sorunun uyarısı fazla kalır (ör.
+    /// <c>iban-memory-shared:{n}</c> silinen kişiyi de sayar); temkinli yön, soru yeniden değerlendirilmez (tasarım §3).</para>
+    /// <para><b>Kalan pencere.</b> Satırlar RCSI'da kilitsiz okunur; kuralın yazmadığı satıra UPDATE gitmez, jetonu sınanmaz. Aynı
+    /// özete eşzamanlı öneri yazan değerlendirme (yeni havalenin ilk değerlendirmesi, taramanın 3. aşaması ya da başka bir "Evet"in
+    /// tetiği; geri alma gibi yalnız paylaşımlı karar kilidini alır) silinmekte olan bağı geri almanın commit'inden önce okur, satırını
+    /// geri almanın okumasından sonra commit ederse geri alma o satırı izsiz (ya da hiç) görmüş olur: satır silinmiş bağın kişisini
+    /// "IBAN hafızası" ile önerir. Bu satırda bayat ekran güvencesi (409 <c>stale</c>) işlemez, ekran taze ama öneri bayattır; IBAN
+    /// durumunu da geri almanın commit'inden önce okuduysa <c>Disputed</c> nedeni çıkmaz (bağ kaldırma durumu hiç yazmaz). KVKK
+    /// silmesinin kuralında da aynı pencere var (silme karar kilidini almaz). Pencere dar. Kapatmak özet başına sıralama ister (ör. geri
+    /// alma ve bağ kaldırma özetin IBAN durumu satırını her zaman değişmiş işaretler, <c>ConfirmIbanState</c>'in deseni; IBAN
+    /// hafızasından öneri yazan değerlendirme aynı satırı izleyip işaretler).</para>
     /// </summary>
     public static async Task<List<PaymentMatch>> RewoundBondProposalsAsync(LicenseDbContext db, Guid licenseId, string hash,
         Guid exceptTransactionId, DateTimeOffset now, CancellationToken ct)
@@ -262,7 +271,8 @@ public static class BankSubjectScrub
             .ToListAsync(ct);
         var written = new List<PaymentMatch>();
         foreach (var row in rows)
-            if (IbanDerivedProposal(db, row, remaining, now) is not null)
+            // Önerisiz satır seçilmez (özet): KVKK'nın önerisiz kolu burada koşmaz. Öneri izlenen satırın değerinden okunur.
+            if (row.ProposedWpfCustomerId is not null && IbanDerivedProposal(db, row, remaining, now) is not null)
                 written.Add(row);
         return written;
     }
