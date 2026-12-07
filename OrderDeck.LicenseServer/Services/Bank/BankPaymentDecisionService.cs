@@ -319,8 +319,9 @@ public enum BankEvaluationOutcome
 /// yüzünden kendiliğinden yeniden sorulmaz; yeniden onay "Evet"le, yeni revizyonla verilir (banka satırı <c>n+1</c>). Geri alma, bağ
 /// kaldırma ve hareketi silinmiş onayın geri alması bir IBAN bağını sildiyse, o bağdan türeyen öbür öneriler aynı kayıtta KVKK silmesinin
 /// kuralıyla boşalır (son inceleme bulgusu B3; kontrolcü kararı: tasarım §3'e dördüncü istisna, metni <c>docs(bank)</c> işinde):
-/// soru önerisiz kalır, revizyon artar, bayat ekranın "Evet"i 409 <c>stale</c> alır; kişinin başka bağı öneriyi destekliyorsa kalır
-/// (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
+/// soru önerisiz kalır, revizyon artar, bayat ekranın "Evet"i 409 <c>stale</c> alır; kişinin başka bağı öneriyi destekliyorsa kalır.
+/// Kural aynen uygulandığı için önerisiz sorunun IBAN'dan türeyen kanıtı ve ondan doğan neden de gider, kalan bağlar onu yine doğursa
+/// da (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
 /// <para><b>Hareketi silinmiş onay (tasarım §11.2, §12, §13, §6 <c>revert</c>; S3b planı Görev 13, Karar 15).</b> Saklama işi (180.
 /// gün), hesap reddi, "Kaldır ve sil" ve hizmet sonu hareketi karar satırıyla birlikte siler, reddedilmez (§12). Ödemenin
 /// <c>BankTransactionId</c>'si ve olayın <c>TxId</c>'si FK'sız Guid'dir (§13): ödeme, tahsis, kargo adımı ve olay hareketsiz yaşar,
@@ -1987,7 +1988,10 @@ public sealed class BankPaymentDecisionService(
     /// hareketin özetindedir), o özetin öbür satırlarına KVKK silmesinin öneri kuralı aynı kayıtta uygulanır
     /// (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>, satır hâlleri KVKK'nınki): önerilen kişinin kalan bağı yoksa öneri
     /// boşalır, soruda nedenler önerisiz alt kümeye iner ve revizyon +1 (bayat ekranın "Evet"i 409 <c>stale</c>, kişiye ikinci yanlış
-    /// banka ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Bağ silinmediyse (tazelenen yalnız geri çekildi) kural
+    /// banka ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Önerisiz kol da KVKK'nınkidir: önerisiz satırın IBAN'dan
+    /// türeyen kanıtı (<c>iban-memory-shared:{n}</c>, <c>conflict:username=…,iban-memory</c>) kalan bağlar onu yine doğursa da boşalır,
+    /// soruda kanıttan doğan neden düşer ve revizyon +1 (bilinen ve kabul edilen yan etki; ayrıntısı
+    /// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen yalnız geri çekildi) kural
     /// koşmaz: bağ yaşıyor, öneri bayat değil (KVKK silmesi de kuralı yalnız silinen bağın özetine uygular). Geri alınan hareketin
     /// satırı seçilmez; olay yazılmaz. İzleyiciye yazar.</summary>
     private async Task ClearRewoundIbanProposalsAsync(Guid licenseId, Guid revertedTxId, DateTimeOffset now, CancellationToken ct)

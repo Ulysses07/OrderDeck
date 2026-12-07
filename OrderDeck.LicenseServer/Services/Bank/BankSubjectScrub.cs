@@ -21,7 +21,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (<see cref="ManualMatchAudits"/>).</para>
 /// <para>IBAN'dan türeyen öneri kuralını havale kararının geri alınması ve dekont bağının kaldırılması da kullanır
 /// (<see cref="RewoundBondProposalsAsync"/>; son inceleme bulgusu B3): kararla silinen bağın özetinden gelen öbür satırların önerisi
-/// aynı kuralla boşalır.</para>
+/// aynı kuralla boşalır. Kural aynen uygulandığı için önerisiz satırın IBAN'dan türeyen kanıtı da (soruda ondan doğan nedenle) gider,
+/// kalan bağlar onu yine doğursa da.</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -241,6 +242,14 @@ public static class BankSubjectScrub
     /// bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz. Geri alınan hareketin satırı
     /// (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi kuralı boşalttı. Satırlar izlenerek okunur; olay yazılmaz.
     /// Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
+    /// <para><b>Önerisiz kol da aynen (bilinen ve kabul edilen yan etki).</b> Kalan bağlar yalnız öneriyi korur. Önerisiz satırın
+    /// IBAN'dan türeyen kanıtı (<c>iban-memory-shared:{n}</c>, <c>conflict:username=…,iban-memory</c>; <see cref="IbanDerivedProposal"/>'ın
+    /// kanıt hedefi) silinen bağa dayansın dayanmasın boşalır, kalan bağlar onu yine doğursa da (özet hâlâ birden çok kişide, IBAN hâlâ
+    /// kullanıcı adının kişisinde değil); soruda kanıttan doğan neden (<see cref="BankAskReason.IbanShared"/>,
+    /// <see cref="BankAskReason.IbanOtherCustomer"/>) düşer, revizyon +1 olur. Satır yeniden değerlendirilmez, öneri yazılmaz; adaylar
+    /// listede okumada hesaplanır, kalır (<see cref="PaymentMatcher.CandidatePersonsAsync"/>). Bedeli önerisiz sorunun uyarı nedenidir.
+    /// Kural KVKK'nınki aynen kalsın diye böyledir; kolu silinen bağa dayanan satırlarla daraltmak KVKK'nın lafzından ayrılır, ayrı bir
+    /// karardır.</para>
     /// </summary>
     public static async Task<List<PaymentMatch>> RewoundBondProposalsAsync(LicenseDbContext db, Guid licenseId, string hash,
         Guid exceptTransactionId, DateTimeOffset now, CancellationToken ct)

@@ -19,7 +19,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// öneri satırda kalsaydı bayat ekrandan verilen "Evet" C'ye ikinci, yanlış bir banka ödemesi yazardı. Aynı kayıtta KVKK silmesinin
 /// kuralı uygulanır (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; kalan bağın kişileri <see cref="IbanBondPersons"/>'ın
 /// sayımıyla, silinen çift sayılmaz): öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1; bayat "Evet" 409 <c>stale</c>,
-/// yazım yok. C'nin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez. InMemory, üretimdeki
+/// yazım yok. C'nin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez. Kalan bağ yalnız öneriyi
+/// korur: önerisiz sorunun IBAN'dan türeyen kanıtı ve ondan doğan neden, kalan bağlar onu yine doğursa da gider (tanım testi; KVKK'nın
+/// önerisiz kolu aynen). InMemory, üretimdeki
 /// grafikle (<see cref="BankServiceGraph"/>); lisans <c>enabled</c> tohumlanır (bayrak, <c>Since</c>, bağlantı, geçerli üretilmiş
 /// banka anahtarı). Kimlikler, özetler ve kullanıcı adları üretilir.
 /// </summary>
@@ -166,6 +168,77 @@ public sealed class BankRevertIbanProposalTests
         await ShouldBeClearedAsync(kit, asked, before);
     }
 
+    /// <summary>Önerisiz kol da KVKK'nınkidir (tanım testi: kural aynen uygulanır, bilinen ve kabul edilen yan etki). Özet D ve E'ye
+    /// bağlı. Kullanıcı adsız T4 önerisiz sorudur: kanıtı <c>iban-memory-shared:2</c>, nedeni <c>IbanShared</c>. Açıklaması U'nun
+    /// kullanıcı adını taşıyan T5'in IBAN'ı U'da değil: kanıtı <c>conflict:username=…,iban-memory</c>, nedeni <c>IbanOtherCustomer</c>.
+    /// T1'e C için "Evet" C/H çiftini öğretir, geri alma onu siler. Kalan bağlar (D, E) iki kanıtı da yine doğururdu (özet hâlâ ortak,
+    /// IBAN hâlâ U'da değil; özet durumu <c>Shared</c> kalır), ama kalan bağ yalnız öneriyi korur: önerisiz sorunun IBAN'dan türeyen
+    /// kanıtı boşalır, kanıttan doğan neden düşer, revizyon +1 (eski revizyonla seçim 409 <c>stale</c>, banka ödemesi yazılmaz). Kolu
+    /// silinen bağa dayanan satırlarla daraltmak KVKK'nın lafzından ayrılır, ayrı bir karardır: o karar verilirse bu test tersine
+    /// döner.</summary>
+    [Fact]
+    public async Task Geri_alma_onerisiz_sorunun_IBAN_kanitini_kalan_baglar_yine_dogursa_da_bosaltir()
+    {
+        using var kit = new Kit();
+        var now = DateTimeOffset.UtcNow;
+        var username = $"u_{Guid.NewGuid():N}";
+        kit.AddCustomer(username: username);
+        var bonded = new[] { kit.AddCustomer(), kit.AddCustomer() };
+        var customer = kit.AddCustomer();
+        var hash = NewHash();
+        foreach (var person in bonded) kit.AddBond(person, hash, IbanMemorySource.HumanApproval, now.AddDays(-5));
+        var shared = kit.AddTx(now.AddHours(-3), hash, amount: 250m);
+        var conflict = kit.AddTx(now.AddHours(-2), hash, amount: 300m, description: $"HAVALE {username}");
+        var asked = new[]
+        {
+            (Tx: shared, Evidence: "iban-memory-shared:2", Reason: BankAskReason.IbanShared),
+            (Tx: conflict, Evidence: $"conflict:username={BankTextNormalizer.UsernameKey(username)},iban-memory",
+                Reason: BankAskReason.IbanOtherCustomer),
+        };
+        foreach (var (tx, _, _) in asked)
+            (await kit.EvaluateAsync(tx)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: önerisiz, adaylı soru");
+        var confirmed = kit.AddTx(now.AddMinutes(-30), hash);
+        kit.AddUnmatchedRow(confirmed);
+        (await kit.ConfirmAsync(confirmed.Id, customer, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var before = new Dictionary<Guid, PaymentMatch>();
+        foreach (var (tx, evidence, reason) in asked)
+        {
+            before[tx.Id] = await kit.RowAsync(tx.Id);
+            before[tx.Id].Should().BeEquivalentTo(new
+            {
+                Decision = PaymentMatchDecision.Awaiting,
+                Status = PaymentMatchStatus.NoProposal,
+                ProposedWpfCustomerId = (Guid?)null,
+                Evidence = evidence,
+                AskReasons = reason.ToString(),
+            }, $"ön koşul: {reason} kanıttan doğar, Evet'in tetiği soruya dokunmaz");
+        }
+
+        (await kit.RevertAsync(confirmed.Id, revision: 2)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.BondsAsync(hash)).Select(b => b.WpfCustomerId).Should().BeEquivalentTo(bonded,
+            "ön koşul: öğretilen C/H silindi; kalan bağlar özeti D ile E arasında ortak kılar, IBAN U'da değil");
+        (await kit.Db.BankIbanStates.AsNoTracking().SingleAsync(s => s.LicenseId == kit.LicenseId && s.IbanHash == hash))
+            .Shared.Should().BeTrue("ön koşul: geri alma Shared'i indirmez");
+        foreach (var (tx, _, reason) in asked)
+        {
+            (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(new
+            {
+                Decision = PaymentMatchDecision.Awaiting,
+                DecisionRevision = before[tx.Id].DecisionRevision + 1,
+                Status = PaymentMatchStatus.NoProposal,
+                ProposedWpfCustomerId = (Guid?)null,
+                Evidence = (string?)null,
+                AskReasons = (string?)null,
+                DecidedAt = (DateTimeOffset?)null,
+                PaymentId = (Guid?)null,
+            }, $"kalan bağ yalnız öneriyi korur: önerisiz sorunun IBAN kanıtı ve {reason}, kalan bağlar onu yine doğursa da gider");
+            (await kit.ConfirmAsync(tx.Id, bonded[0], before[tx.Id].DecisionRevision)).Kind.Should().Be(BankDecisionReplyKind.Stale,
+                "revizyon arttı: bayat ekranın seçimi düşer");
+            (await kit.BankPaymentsAsync(tx.Id)).Should().BeEmpty("banka ödemesi yazılmaz");
+        }
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Satır C'yi "IBAN hafızası" ile öneren sorudur (karar anı ve dekont boş).</summary>
@@ -297,27 +370,28 @@ public sealed class BankRevertIbanProposalTests
         public Task<List<BankDecisionEvent>> EventsAsync(Guid txId) =>
             Db.BankDecisionEvents.AsNoTracking().Where(e => e.TxId == txId).ToListAsync();
 
-        /// <summary>Müşteri kaydı (kaydeder); <paramref name="mergedInto"/> verilirse onun olağan kopyası. Kullanıcı adı üretilir.</summary>
-        public Guid AddCustomer(Guid? mergedInto = null)
+        /// <summary>Müşteri kaydı (kaydeder); <paramref name="mergedInto"/> verilirse onun olağan kopyası. Kullanıcı adı verilmezse
+        /// üretilir.</summary>
+        public Guid AddCustomer(Guid? mergedInto = null, string? username = null)
         {
             var id = Guid.NewGuid();
             Db.WpfCustomerProjections.Add(new WpfCustomerProjection
             {
-                Id = id, LicenseId = LicenseId, Platform = "youtube", Username = $"u_{Guid.NewGuid():N}", MergedIntoId = mergedInto,
-                UpdatedAt = DateTimeOffset.UtcNow.AddDays(-10),
+                Id = id, LicenseId = LicenseId, Platform = "youtube", Username = username ?? $"u_{Guid.NewGuid():N}",
+                MergedIntoId = mergedInto, UpdatedAt = DateTimeOffset.UtcNow.AddDays(-10),
             });
             Db.SaveChanges();
             return id;
         }
 
         /// <summary>Gelen havale (kaydeder): çekim anı işlem anı, özet geçerli IBAN'dan, dışlanmamış kod, TL.</summary>
-        public BankTransaction AddTx(DateTimeOffset occurredAt, string hash, decimal amount = 100m)
+        public BankTransaction AddTx(DateTimeOffset occurredAt, string hash, decimal amount = 100m, string description = "EFT GELEN")
         {
             var tx = new BankTransaction
             {
                 Id = Guid.NewGuid(), LicenseId = LicenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
                 BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL",
-                OccurredAt = occurredAt, Description = "EFT GELEN", TransactionCode = "FT", FetchedAt = occurredAt,
+                OccurredAt = occurredAt, Description = description, TransactionCode = "FT", FetchedAt = occurredAt,
                 CounterpartyIbanHash = hash, CounterpartyIbanHashValid = true, CounterpartyIbanMasked = "TR.. **** 1234",
             };
             Db.BankTransactions.Add(tx);
