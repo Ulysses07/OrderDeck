@@ -50,12 +50,19 @@ public static class SalesCommandLock
 
     /// <summary>
     /// Bir müşterinin kargo dosyalarının kilit adı (§4.6 <c>ship:{lisans}:{asıl müşteri}</c>): müşterinin havuzunu
-    /// okuyup ona göre dosya açan ya da karar veren komutlar (<c>attach-shipment</c>, <c>shipment-decision</c>) bunu
-    /// alır. Müşteri asıl kaydın Id'sidir (<c>CustomerIdResolver</c>); GUID'siz yerel Id ham değeriyle girer
-    /// (<c>Orders.CustomerId</c> en çok 64 karakter, ad sınırın altında kalır).
+    /// okuyup ona göre dosya açan ya da karar veren komutlar (<c>attach-shipment</c>, <c>shipment-decision</c>) ve banka
+    /// havalesinin kargo adımını bağlayan ya da kararlayan yollar (koşucu, <c>decide</c>) bunu alır. Müşteri asıl kaydın
+    /// Id'sidir (<c>CustomerIdResolver</c>).
+    ///
+    /// <para><b>Ad tek yerde normalleştirilir</b> (banka havalesi S3d planı Karar 11): GUID'li ("N" biçimli) Id küçük harf
+    /// "N"ye çevrilir, GUID'siz yerel Id ham değeriyle girer (<c>Orders.CustomerId</c> en çok 64 karakter, ad sınırın altında
+    /// kalır; tireli yazım GUID sayılmaz, <c>CustomerIdResolver.CanonicalHexOfAsync</c> gibi). Kargo adımının müşteri anahtarı
+    /// küçük harftir, <c>CanonicalHexOfAsync</c> ise asıl kaydı saklandığı harfle döndürür ve <c>sp_getapplock</c> adları ikili
+    /// karşılaştırır: aynı müşteriyi farklı harfle yazan iki yol iki ayrı kilit alıp birbirini beklemezdi. Bugünkü WPF Id'yi
+    /// küçük harf gönderir: kilit adı değişmez.</para>
     /// </summary>
     public static string ShipmentResource(Guid licenseId, string customerId) =>
-        $"ship:{licenseId:N}:{customerId}";
+        $"ship:{licenseId:N}:{(Guid.TryParseExact(customerId, "N", out var id) ? id.ToString("N") : customerId)}";
 
     /// <summary>
     /// Kilidi açık işlemde alır. İşlem yoksa (ilişkisel sağlayıcıda) programlama hatasıdır: kilit bir şeyi korumazdı.

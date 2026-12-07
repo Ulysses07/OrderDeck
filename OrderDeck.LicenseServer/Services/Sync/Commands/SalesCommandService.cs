@@ -37,9 +37,10 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   etkilemez.</item>
 ///   <item><b>Uygulama</b>, tek işlemde ve tek SaveChanges'te: işleyici görünürlüğü (409 <c>session-live</c>) ve
 ///   beklenen sürümü (409 <c>stale</c>) denetler, alanları ve birim damgalarını sunucu saatiyle yazar; hat değişen
-///   siparişlerin bağlı türetilmiş dosyalarını yeniden türetir (K7; dosyalar bağlı siparişlerden önce yüklenir), stok
-///   defterini birleşik durumdan yazar (yalnız ürünü bilinen siparişte) ve günlük satırını ekler. İşleyici işlem kapsamlı
-///   uygulama kilidi alabilir (<see cref="SalesCommandScope.AcquireLockAsync"/>).</item>
+///   siparişlerin bağlı türetilmiş dosyalarını yeniden türetir (K7, <see cref="SalesCommandScope.RederiveAffectedAsync"/>;
+///   dosyalar bağlı siparişlerden önce yüklenir), stok defterini birleşik durumdan yazar (yalnız ürünü bilinen siparişte)
+///   ve günlük satırını ekler. İşleyici işlem kapsamlı uygulama kilidi alabilir
+///   (<see cref="SalesCommandScope.AcquireLockAsync"/>).</item>
 ///   <item><b>Yarış.</b> Jeton çakışması (<see cref="DbUpdateConcurrencyException"/>) işlemi tümüyle geri alır, 409
 ///   <c>stale</c> ve taze satırlar döner. Aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası (jeton ya da günlüğün
 ///   birincil anahtarı) günlük yeniden okunarak oynatılır: komut bir kez uygulanır, iki istek de aynı sonucu alır.
@@ -207,20 +208,10 @@ public sealed class SalesCommandService
             var outcome = await command.ExecuteAsync(scope, ct);
             var changes = scope.Changes;
 
-            // K7: değişen birimin bağlı türetilmiş dosyaları aynı yazımda. Dosyalar türetmenin okuduğu bağlı
-            // siparişlerden ÖNCE yüklenir (sıra ve jeton gerekçesi ShipmentAmountDeriver'da); hedef siparişler zaten
-            // kendi jetonları altında. İşleyicinin bu komutta kendisi türettiği dosya (kargo komutları) yeniden
-            // türetilmez: son bağ değişikliğinden sonra türetildi, sürümü komut başına bir kez ilerler.
-            var affected = changes
-                .SelectMany(c => ShipmentAmountDeriver.AffectedBy(c.ShipmentBefore, c.Order.ShipmentId, c.Units))
-                .Except(scope.DerivedShipmentIds)
-                .Distinct()
-                .ToList();
-            var shipments = await _shipmentAmounts.LoadAsync(licenseId, affected, ct);
-            foreach (var (id, tracked) in scope.TrackedShipments) shipments.TryAdd(id, tracked);
-            var derivedHere = await _shipmentAmounts.DeriveAsync(
-                licenseId, shipments, affected, scope.TrackedOrders, now, ct);
-            var derived = scope.DerivedShipmentIds.Concat(derivedHere).Distinct().ToList();
+            // K7: değişen birimin bağlı türetilmiş dosyaları aynı yazımda; dosyalar türetmenin okuduğu bağlı
+            // siparişlerden ÖNCE yüklenir, işleyicinin bu komutta kendisi türettiği dosya yeniden türetilmez. Kural
+            // kapsamdadır (RederiveAffectedAsync): banka havalesinin kargo adımı (koşucu, decide) aynısını çağırır.
+            var (shipments, derived) = await scope.RederiveAffectedAsync(ct);
 
             // Defter birleşik durumdan ve siparişlerle aynı SaveChanges'te (orders/sync'in gerekçesi): ürünü bilinmeyen
             // siparişin defterde satırı yoktur.

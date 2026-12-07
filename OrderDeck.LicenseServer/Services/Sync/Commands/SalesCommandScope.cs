@@ -8,8 +8,8 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// <summary>
 /// Bir komutun uygulama kapsamı (spec 2026-10-13 §4.6 adım 3–5): işleyicinin kullandığı ortak denetimler ve yazım
 /// kaydı. Hepsi aynı DbContext'te ve servisin açtığı işlemde; denetimlerin her biri ret olarak
-/// <see cref="SalesCommandRejection"/> atar, hiçbiri yazmaz. Kaydetmeyi, defteri, dosya türetmesini ve günlüğü servis
-/// yapar.
+/// <see cref="SalesCommandRejection"/> atar, hiçbiri yazmaz. Kaydetmeyi, defteri ve günlüğü servis yapar; dosya türetmesini
+/// (K7) servis işleyiciden sonra <see cref="RederiveAffectedAsync"/> ile çağırır.
 /// </summary>
 public sealed class SalesCommandScope
 {
@@ -62,6 +62,21 @@ public sealed class SalesCommandScope
     public async Task<IReadOnlyDictionary<Guid, Order>> LoadOrdersAsync(
         IReadOnlyCollection<Guid> orderIds, CancellationToken ct)
     {
+        var loaded = await TryLoadOrdersAsync(orderIds, ct);
+        var unknown = orderIds.Where(id => !loaded.ContainsKey(id)).Distinct().ToList();
+        if (unknown.Count > 0) throw SalesCommandRejection.UnknownOrders(unknown);
+        return loaded;
+    }
+
+    /// <summary>
+    /// <see cref="LoadOrdersAsync"/> gibi izleyerek yükler ve kargo bağının yükleme anındaki değerini K7 için saklar; yalnız
+    /// bulunamayan siparişi atlar, <c>unknown-order</c> atmaz: banka havalesinin kargo adımı (koşucu, <c>decide</c>) donmuş
+    /// siparişlerini yükler, silinmiş sipariş süzgeçte düşer (S3d planı Görev 3). Aynı sipariş ikinci kez okunmaz.
+    /// </summary>
+    /// <returns>Bulunan siparişler, Id'leriyle.</returns>
+    public async Task<IReadOnlyDictionary<Guid, Order>> TryLoadOrdersAsync(
+        IReadOnlyCollection<Guid> orderIds, CancellationToken ct)
+    {
         var missing = orderIds.Where(id => !_orders.ContainsKey(id)).Distinct().ToList();
         if (missing.Count > 0)
         {
@@ -75,9 +90,7 @@ public sealed class SalesCommandScope
             }
         }
 
-        var unknown = orderIds.Where(id => !_orders.ContainsKey(id)).Distinct().ToList();
-        if (unknown.Count > 0) throw SalesCommandRejection.UnknownOrders(unknown);
-        return orderIds.Distinct().ToDictionary(id => id, id => _orders[id]);
+        return orderIds.Distinct().Where(_orders.ContainsKey).ToDictionary(id => id, id => _orders[id]);
     }
 
     /// <summary>
@@ -424,9 +437,9 @@ public sealed class SalesCommandScope
     /// Dosyaları şimdi, bu kapsamın izlediği siparişlerin birleşik hâliyle yeniden türetir
     /// (<see cref="ShipmentAmountDeriver.DeriveAsync"/>): yalnız türetilmiş (<c>AmountDerivedAt</c> dolu) ve Shipped
     /// olmayanlar; <c>Version</c> bir artar, <c>UpdatedAt</c> = <see cref="Now"/>. İşleyici dosyanın bağlı siparişlerine
-    /// son değişikliğini yaptıktan SONRA çağırır: servisin K7 adımı burada türetilen dosyayı yeniden türetmez (sürüm
-    /// komut başına bir kez ilerler). Kargoya verilecek dosya, durumu değişmeden önce türetilir — Shipped dosya
-    /// türetilmez, tutarı o anda donar (DM7).
+    /// son değişikliğini yaptıktan SONRA çağırır: K7 adımı (<see cref="RederiveAffectedAsync"/>) burada türetilen dosyayı
+    /// yeniden türetmez (sürüm komut başına bir kez ilerler). Kargoya verilecek dosya, durumu değişmeden önce türetilir —
+    /// Shipped dosya türetilmez, tutarı o anda donar (DM7).
     /// </summary>
     /// <returns>Türetilen dosyalar.</returns>
     public async Task<IReadOnlyList<Guid>> DeriveShipmentsAsync(IEnumerable<Shipment> shipments, CancellationToken ct)
@@ -446,6 +459,36 @@ public sealed class SalesCommandScope
             if (!_derivedShipments.Contains(id)) _derivedShipments.Add(id);
         }
         return derived;
+    }
+
+    /// <summary>
+    /// K7 (§4.2, §7.2; banka havalesi S3d planı Karar 12): değişen siparişlerin (<see cref="Changes"/>) bağlı
+    /// türetilmiş dosyalarını aynı yazımda yeniden türetir; fiyat, iptal, yedek ya da bağ değiştiyse önceki ve sonraki
+    /// bağ (<see cref="ShipmentAmountDeriver.AffectedBy"/>). Dosyalar türetmenin okuduğu bağlı siparişlerden ÖNCE
+    /// izlenerek yüklenir (sıra ve jeton gerekçesi <see cref="ShipmentAmountDeriver"/>'da); hedef siparişler zaten kendi
+    /// jetonları altında. Kapsamın yüklediği ya da açtığı dosyalar aynı nesneleriyle eklenir; tutar kapsamın izlediği
+    /// siparişlerin birleşik hâlinden. İşleyicinin bu komutta kendisi türettiği dosya (<see cref="DeriveShipmentsAsync"/>,
+    /// kargo komutları) yeniden türetilmez: son bağ değişikliğinden sonra türetildi, sürümü komut başına bir kez ilerler.
+    /// <para>Kaydetmez ve stok defterine dokunmaz: komut hattı defteri ayrıca yazar, kargo adımının bağ yazımı defteri
+    /// değiştirmez (<c>LedgerOrderState</c> bağı taşımaz). Komut hattı (<see cref="SalesCommandService"/>) işleyiciden
+    /// sonra çağırır; banka havalesinin kargo adımı (koşucu, <c>decide</c>) aynısını çağırır, çözülen bağın eski dosyası
+    /// da türetilir.</para>
+    /// </summary>
+    /// <returns><c>Shipments</c>: yüklenen ve kapsamın izlediği dosyalar (yanıtın sürüm ve tutarları bunlardan okunur);
+    /// <c>Derived</c>: işleyicinin ve bu adımın türettiği dosyalar, türetme sırasıyla, tekil.</returns>
+    internal async Task<(IReadOnlyDictionary<Guid, Shipment> Shipments, IReadOnlyList<Guid> Derived)>
+        RederiveAffectedAsync(CancellationToken ct)
+    {
+        var affected = Changes
+            .SelectMany(c => ShipmentAmountDeriver.AffectedBy(c.ShipmentBefore, c.Order.ShipmentId, c.Units))
+            .Except(_derivedShipments)
+            .Distinct()
+            .ToList();
+        var shipments = await _shipmentAmounts.LoadAsync(LicenseId, affected, ct);
+        foreach (var (id, tracked) in _shipments) shipments.TryAdd(id, tracked);
+        var derivedHere = await _shipmentAmounts.DeriveAsync(LicenseId, shipments, affected, _orders.Values, Now, ct);
+        var derived = _derivedShipments.Concat(derivedHere).Distinct().ToList();
+        return (shipments, derived);
     }
 
     /// <summary>
