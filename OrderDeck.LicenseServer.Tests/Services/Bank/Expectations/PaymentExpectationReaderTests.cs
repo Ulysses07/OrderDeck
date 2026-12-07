@@ -19,7 +19,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Expectations;
 /// Beklenti okuyucusu (<see cref="PaymentExpectationReader"/>; banka havalesi spec'i 2026-10-10 §2.1, §4.2, §5-5, §5-6(c),
 /// §15 "Beklentide ayrıca" ve "Küçülen küme"; S3a planı Görev 6-7, Karar 7-9): kişinin istek kayıtlarından kapsam başına
 /// beklenti, kalan, güvenilmezlik kolları, liste kuralı ve işaretler; havaleye göre tutar kuralı, varsayılan seçim, güncel
-/// borç ve <c>OrderSetReliable</c> (Görev 7); tutar kuralının ölçüm için ayrıca verilen kendi seçimi (§2.6, §11.4). Kayıt
+/// borç ve <c>OrderSetReliable</c> (Görev 7); tutar kuralının ölçüm için ayrıca verilen kendi seçimi (§2.6, §11.4); kargo adımının
+/// doğum girdisi olan kayıt olguları (<see cref="PersonExpectations.Facts"/>, S3d planı Görev 2). Kayıt
 /// varsayılanı Görev 4'ünki: üç sipariş 100'den ve ücret 80
 /// (PT 300, TBB 380, Net 380; istekte eşik 500, ücret 80, alıcı-öder false); yayın s0'da başlar, ilk istek t1 = s0 + 1 sa.
 /// Kişi aynı üretilmiş <c>GroupId</c>'deki IG ve TT satırıdır, okuma IG'den yapılır. Tahsisi yazıcı
@@ -913,6 +914,49 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Kayıt olguları (<see cref="PersonExpectations.Facts"/>; S3d planı Görev 2, Karar 5): kargo adımının doğum nedeninin girdisi,
+    /// okunan her kayıt için (listede olmayan dahil) okuyucunun tutarları ve istekten düşen sipariş sayısı; istek yokken boş. A (t1,
+    /// {o1, o2, o3}): o1 iptal edildi, o2'nin müşterisi kişinin dışına çıktı (iptalsiz) ⇒ etkin 280 (kişiden çıkan sayılır), ücret
+    /// 80, güncel net 180, H1 ve H2 yok, düşen 2. Kirasız K (yeni yayında {o4, o5}, Net 200) bütün siparişleri iptal edilince
+    /// kapanır: listelenmez ama olgusu vardır; tutarı okuyucunun kuralıyla etkin 0 ve ücretsizdir (çekirdek tek başına istenen
+    /// 200'ü verirdi), düşen 2. Olgunun kaydı değerlendirmenin anlık görüntüsüdür; tutarı satırınkiyle aynıdır.
+    /// </summary>
+    [Fact]
+    public async Task Okuyucu_kayit_tutarlarini_ve_dusen_siparis_sayisini_verir()
+    {
+        using var k = new Kit();
+
+        (await k.ReadAsync(Now)).Facts.Should().BeEmpty("okunacak kapsam yok");
+
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        k.Cancel(orders[0], T(2));
+        k.SetCustomer(orders[1], k.Other);
+        var stream = k.AddStream(T(3));
+        var cancelled = new[] { k.AddOrder(stream: stream), k.AddOrder(stream: stream) };
+        var r = k.AddBackfill(cancelled, T(4), net: 200m, scope: Kit.SessionScope(stream));
+        foreach (var order in cancelled) k.Cancel(order, T(5));
+
+        var x = await k.ReadAsync(Now);
+
+        x.Rows.Should().ContainSingle().Which.RecordId.Should().Be(a, "bütün siparişi iptal edilen kayıt kapanır, listelenmez");
+        x.Facts.Keys.Should().BeEquivalentTo(new[] { a, r }, "okunan her kayıt, listede olmayan dahil");
+        x.Facts[a].Should().BeEquivalentTo(new
+        {
+            Record = new { Id = a, Kind = PaymentRequestKind.Lease, State = PaymentRequestState.Delivered },
+            Amounts = new RecordAmounts(Effective: 280m, Fee: 80m, H1: false, H2: false, CurrentNet: 180m),
+            DroppedOrders = 2,
+        });
+        x.Facts[a].Amounts.Effective.Should().Be(Row(x, a).Effective, "olgu satırla aynı değerlendirmeden");
+        x.Facts[r].Should().BeEquivalentTo(new
+        {
+            Record = new { Id = r, Kind = PaymentRequestKind.Record, State = PaymentRequestState.Delivered },
+            Amounts = new RecordAmounts(Effective: 0m, Fee: 0m, H1: false, H2: false, CurrentNet: null),
+            DroppedOrders = 2,
+        }, "bütün siparişi iptal edilen kayıt okuyucunun kuralıyla etkin 0 ve ücretsiz");
+    }
+
+    /// <summary>
     /// Tutar kuralının kendi seçimi (<see cref="PersonExpectations.RulePick"/>) ölçüm içindir, varsayılan seçimden ayrıdır
     /// (§2.6, §11.4: ilk değerlendirme olayı kuralın seçeceği beklentileri kaydeder; varsayılan seçim ekranındır, §4.2). Kural
     /// seçtiğinde ikisi aynıdır: uygun A (t1, 200) ve B (t2, 300) ile 300 ⇒ B, 500 ⇒ A ve B (istek anı sırasıyla). Üç durumda
@@ -1391,6 +1435,10 @@ public sealed class PaymentExpectationReaderTests
         });
 
         public void SetPrice(Guid order, decimal price) => UpdateOrder(order, o => o.Price = price);
+
+        /// <summary>Siparişin müşterisi değişir (birleştirme, Ayır): başka kişiye geçen sipariş iptal edilmeden kişiden
+        /// çıkar.</summary>
+        public void SetCustomer(Guid order, Guid customer) => UpdateOrder(order, o => o.CustomerId = customer.ToString("N"));
 
         /// <summary>Adımsız kargo bağı ("Elle gir" ya da başka bilgisayar); damga verilmezse damgasız (mod Off).</summary>
         public void Bind(Guid order, DateTimeOffset? setAt) => UpdateOrder(order, o =>
