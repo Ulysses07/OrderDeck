@@ -67,7 +67,8 @@ public static class PaymentShipmentStepRules
     private static readonly PaymentShipmentStepDecision[] ThresholdDecisions =
         [PaymentShipmentStepDecision.ShipNow, PaymentShipmentStepDecision.Hold];
 
-    /// <summary>Boş seçimin tek kararı: <c>normal</c> adımı kapatır (bağlanacak bir şey yok).</summary>
+    /// <summary>Boş seçimin tek kararı: <c>normal</c> adımı <c>Bound</c> yapar (Karar 13; <c>Closed</c> geri almanın sonudur),
+    /// bağlanacak bir şey yok.</summary>
     private static readonly PaymentShipmentStepDecision[] EmptySelectionDecisions = [PaymentShipmentStepDecision.Normal];
 
     /// <summary>Öbür nedenlerin kararları: kargo kartının üç düğmesi.</summary>

@@ -32,9 +32,12 @@ public sealed class PaymentShipmentStepRulesTests
     /// (eşik 1000), bir iptal ⇒ 880 (ücret istekteki eşikten doğar); 2×100 + 80, bir iptal ⇒ 180; fiyat 100→50 ⇒ 330. 950 + 60
     /// ücretsizken 60 iptal: güncel net 1030 > 1010, H2 değil ⇒ her tutarda <c>OrdersChanged</c>. Kuralın tutmadığı değişimler:
     /// iptalsiz kişiden çıkış, fiyat artışı (damgasız push dahil: çekirdek damgaya bakmaz), boş <c>PriceAtRequest</c>, toplamı
-    /// aynı takas. İstekten sonra eklenen sipariş neden değildir. Boş seçim, <c>cumulative</c>, <c>legacy</c> ve kirasız kayıt ⇒
-    /// <c>OrderSetUnknown</c>. Sıra: kirasız kayıt fazla ödemeli H2'nin <c>OrdersChanged</c>'ından önce gelir; eksik ödeme alıcı-öder
-    /// sorusundan önce gelir; tam ödemede alıcı-öder koşulu <c>RecipientPays</c>'tir.
+    /// aynı takas. İstekten sonra eklenen sipariş neden değildir. Kümesi bilinen kayıt kira + <c>session:</c> + etkin
+    /// <c>Delivered</c> ya da <c>Unconfirmed</c>'dır: değişmemiş, tam ödenmiş <c>Unconfirmed</c> kira kendiliğinden bağlanır. Boş
+    /// seçim, <c>cumulative</c>, <c>legacy</c>, kirasız ve etkin hâli <c>Sending</c> olan kayıt ⇒ <c>OrderSetUnknown</c>. Sıra:
+    /// kirasız kayıt fazla ödemeli H2'nin <c>OrdersChanged</c>'ından, kümesi bilinmeyen kayıt eksik ödemenin <c>Shortage</c>'ından
+    /// önce gelir (<c>Shortage</c> yalnız seçimi baştan sona kira + <c>session:</c> olan onayda doğar, Karar 1); eksik ödeme
+    /// alıcı-öder sorusundan önce gelir; tam ödemede alıcı-öder koşulu <c>RecipientPays</c>'tir.
     /// </summary>
     private static readonly string[] BirthCaseNames =
     [
@@ -53,11 +56,14 @@ public sealed class PaymentShipmentStepRulesTests
         "boş PriceAtRequest",
         "takas 100→120 + 100→80",
         "istekten sonra eklenen sipariş",
+        "Unconfirmed kira, H1, tam ödeme",
         "boş seçim",
         "cumulative",
         "legacy",
         "kirasız",
+        "etkin Sending",
         "sıra: kirasız + fazla ödemeli H2",
+        "sıra: cumulative (H1) + eksik ödeme",
         "sıra: H1, eksik ödeme ve alıcı-öder koşulu",
         "H1, tam ödeme ve alıcı-öder koşulu",
     ];
@@ -423,14 +429,21 @@ public sealed class PaymentShipmentStepRulesTests
             "takas 100→120 + 100→80" =>
                 Case([unchanged.Reprice(0, 120m).Reprice(1, 80m)], 360m, PaymentShipmentStepReason.OrdersChanged),
             "istekten sonra eklenen sipariş" => Case([unchanged.WithNewOrder(250m)], 380m, null),
+            "Unconfirmed kira, H1, tam ödeme" =>
+                Case([unchanged.WithRecord(r => r with { State = PaymentRequestState.Unconfirmed })], 380m, null),
             "boş seçim" => Case([], 380m, PaymentShipmentStepReason.OrderSetUnknown),
             "cumulative" => Case([unchanged.WithRecord(r => r with { ScopeKey = PaymentRequestRules.CumulativeScope })], 380m,
                 PaymentShipmentStepReason.OrderSetUnknown),
             "legacy" => Case([unchanged.WithRecord(r => r with { ScopeKey = PaymentRequestRules.LegacyScope })], 380m,
                 PaymentShipmentStepReason.OrderSetUnknown),
             "kirasız" => Case([Backfill(380m)], 380m, PaymentShipmentStepReason.OrderSetUnknown),
+            "etkin Sending" => Case([unchanged.WithRecord(r => r with { State = PaymentRequestState.Sending })], 380m,
+                PaymentShipmentStepReason.OrderSetUnknown),
             "sıra: kirasız + fazla ödemeli H2" =>
                 Case([Backfill(380m), oneCancelled], 700m, PaymentShipmentStepReason.OrderSetUnknown),
+            "sıra: cumulative (H1) + eksik ödeme" =>
+                Case([unchanged.WithRecord(r => r with { ScopeKey = PaymentRequestRules.CumulativeScope })], 300m,
+                    PaymentShipmentStepReason.OrderSetUnknown),
             "sıra: H1, eksik ödeme ve alıcı-öder koşulu" =>
                 Case([unchanged], 300m, PaymentShipmentStepReason.Shortage, recipientPaysQuestion: true),
             "H1, tam ödeme ve alıcı-öder koşulu" =>
