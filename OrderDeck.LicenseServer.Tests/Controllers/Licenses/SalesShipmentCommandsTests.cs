@@ -661,10 +661,14 @@ public sealed class SalesShipmentCommandsTests
 
     /// <summary>
     /// Havale soruları bir kez açılmış lisansta (<c>BankQuestionsSince</c> dolu) <c>attach-shipment</c>, User-Agent sürümü
-    /// <c>OrderDeck:Bank:MinClientVersion</c>'dan (testte 0.9.20) eski ya da okunamayan istemciye 409
-    /// <c>client-update-required</c> döner, metin satış kapısınınki (bugünkü WPF tanır); ayar tanımsızsa yeni istemciye de
-    /// (kapalı-hata, Error logu). Hiçbir şey yazılmaz: dosya, bağ ve günlük yok. Since boş lisansta (bugünkü hâl) ve
+    /// <c>OrderDeck:Bank:MinClientVersion</c>'dan (testte 0.9.20) eski istemciye 409 <c>client-update-required</c> döner
+    /// (Information logu), metin satış kapısınınki (bugünkü WPF tanır); ayar tanımsızsa yeni istemciye de (kapalı-hata,
+    /// Error logu). Hiçbir şey yazılmaz: dosya, bağ ve günlük yok. Since boş lisansta (bugünkü hâl) ve
     /// <c>shipment-decision</c>'da kapı yoktur; mod Off'un 409 <c>mode-off</c>'u kapıdan önce gelir (koruma).
+    /// "UA yok" da koruma vakasıdır, banka kapısına ulaşmaz: eksik User-Agent'ı satış kapısı
+    /// (<c>SalesSync:MinClientVersion</c>) banka kapısından önce aynı kod ve metinle reddeder, banka kapısının logu
+    /// yazılmaz. Satış kapısını geçen her istemcinin sürümü okunabildiği için banka kapısının "sürüm okunamıyor" kolu
+    /// (kapalı-hata savunması) HTTP'den sınanamaz.
     /// </summary>
     [Theory]
     [InlineData("Since dolu, UA 0.9.11")]
@@ -730,6 +734,10 @@ public sealed class SalesShipmentCommandsTests
         if (vaka == "Since dolu, UA 0.9.11")
             _bank.Log.Entries.Should().Contain(e => e.Level == LogLevel.Information
                 && e.Message.Contains("Bank:MinClientVersion") && e.Message.Contains(kit.LicenseId.ToString()));
+        if (vaka == "UA yok")
+            _bank.Log.Entries.Should().NotContain(
+                e => e.Message.Contains("Bank:MinClientVersion") && e.Message.Contains(kit.LicenseId.ToString()),
+                "eksik User-Agent'ı satış kapısı reddeder, istek banka kapısına ulaşmaz");
     }
 
     /// <summary>
