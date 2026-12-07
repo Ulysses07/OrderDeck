@@ -1,3 +1,5 @@
+using OrderDeck.LicenseServer.Services.Sync;
+
 namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>`OrderDeck:Bank` bölümü. <see cref="HashKey"/> .env'den gelir (Bitwarden'da yedek);
@@ -48,4 +50,17 @@ public sealed class BankOptions
 
     /// <summary><see cref="StaleFeedAfterMinutes"/> süre olarak.</summary>
     public TimeSpan StaleFeedAfter => TimeSpan.FromMinutes(StaleFeedAfterMinutes);
+
+    /// <summary>
+    /// B-W1'in (kargo kararı kartını ve "Elle gir"in seçim listesini taşıyan ilk WPF sürümü) numarası — spec 2026-10-10
+    /// §4.6.7, §2.7 (S3d planı Karar 3-4). Havale soruları bir kez açılmış lisansta (<c>BankQuestionsSince</c> dolu)
+    /// <c>attach-shipment</c>, User-Agent sürümü bundan eski ya da okunamayan istemciye 409 <c>client-update-required</c>
+    /// döner: eski WPF mod On'da "Elle gir"de bütün bağsızları gönderir. Boş ya da ayrıştırılamayan değer de kapıyı kapatır
+    /// (kapalı-hata) ve <c>bank-questions enable --apply</c>'ı reddettirir (üçüncü koşul). Metin: compose'daki boş varsayılan
+    /// güvenlidir. Prod'da compose ortamından (<c>OrderDeck__Bank__MinClientVersion</c>).
+    /// </summary>
+    public string? MinClientVersion { get; set; }
+
+    /// <summary>Alt sınırın ayrıştırılmış hâli; boş ya da ayrıştırılamıyorsa null (kapı kapalı).</summary>
+    public ClientVersion? ParseMinClientVersion() => ClientVersion.Parse(MinClientVersion);
 }

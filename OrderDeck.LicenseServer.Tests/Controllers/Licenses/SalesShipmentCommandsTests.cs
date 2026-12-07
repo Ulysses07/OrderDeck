@@ -1,7 +1,9 @@
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.WhatsApp;
@@ -12,18 +14,67 @@ using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestK
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 
 /// <summary>
+/// <see cref="SalesSyncConfiguredApiFactory"/>'nin satış senkronu ayarları + banka kapısının alt sınırı
+/// (<c>OrderDeck:Bank:MinClientVersion</c> = <see cref="BankMinClientVersion"/>, B-W1'in yerine; S3d planı Karar 3) ve
+/// uygulamanın günlükleri (<see cref="Log"/>). Kitin varsayılan User-Agent'ı (<c>SalesCommandTestKit.WpfUserAgent</c>,
+/// 0.9.11) satış kapısını geçer, banka kapısını geçmez.
+/// </summary>
+public class BankGateApiFactory : ApiFactory
+{
+    public const string BankMinClientVersion = "0.9.20";
+
+    public LogRecorderProvider Log { get; } = new();
+
+    /// <summary>Banka kapısının alt sınırı; null ise anahtar hiç yazılmaz (tanımsız).</summary>
+    protected virtual string? BankMin => BankMinClientVersion;
+
+    protected override IDictionary<string, string?> ExtraConfig
+    {
+        get
+        {
+            var config = new Dictionary<string, string?>
+            {
+                ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+                ["SalesSync:ScrubOrderTextOnPurge"] = "true",
+            };
+            if (BankMin is { } min) config["OrderDeck:Bank:MinClientVersion"] = min;
+            return config;
+        }
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureLogging(l => l.AddProvider(Log));
+    }
+}
+
+/// <summary><see cref="BankGateApiFactory"/>, banka kapısının alt sınırı tanımsız (B-W1 yayımlanmadan önceki prod).</summary>
+public sealed class BankGateUnsetApiFactory : BankGateApiFactory
+{
+    protected override string? BankMin => null;
+}
+
+/// <summary>
 /// Sunucuya ait kargo komutları — spec 2026-10-13 §4.6 (<c>attach-shipment</c>, <c>shipment-decision</c>), §7.1–§7.3
 /// (sahip kararı Y5 ve sayısal örnek), DM7, M13, M22, U12, §10.2 (InMemory). Eşzamanlılık (§10.1-6, -7), kargoya verme
 /// ve onarım işi (§10.1-19) ve kabul edilmiş dosya (§10.1-27) gerçek SQL Server'da
-/// (<see cref="SalesCommandsRelationalTests"/>).
+/// (<see cref="SalesCommandsRelationalTests"/>). "Elle gir"in işaretli alt kümesi ve <c>Bank:MinClientVersion</c> kapısı
+/// spec 2026-10-10 §4.6.7'den (S3d planı Karar 2-3).
 /// </summary>
-public sealed class SalesShipmentCommandsTests : IClassFixture<SalesSyncConfiguredApiFactory>
+public sealed class SalesShipmentCommandsTests
+    : IClassFixture<SalesSyncConfiguredApiFactory>, IClassFixture<BankGateApiFactory>
 {
     private static readonly DateTimeOffset StartedAt = Kit.StartedAt;
 
     private readonly SalesSyncConfiguredApiFactory _factory;
+    private readonly BankGateApiFactory _bank;
 
-    public SalesShipmentCommandsTests(SalesSyncConfiguredApiFactory factory) => _factory = factory;
+    public SalesShipmentCommandsTests(SalesSyncConfiguredApiFactory factory, BankGateApiFactory bank)
+    {
+        _factory = factory;
+        _bank = bank;
+    }
 
     // ── attach-shipment ──────────────────────────────────────────────────────
 
@@ -464,6 +515,254 @@ public sealed class SalesShipmentCommandsTests : IClassFixture<SalesSyncConfigur
 
         (await LabelCountAsync(kit, conversationId)).Should().Be(0);
         _factory.Push.Sent.Where(n => n.CustomerId == kit.CustomerId).Should().BeEmpty();
+    }
+
+    // ── attach-shipment: işaretli alt küme (S3d planı Karar 2) ───────────────
+
+    /// <summary>
+    /// İşaretli yük (<c>subset: true</c>; B-W1'in "Elle gir" seçim listesi, spec 2026-10-10 §4.6.7): <c>expected</c> aday
+    /// kümesinin alt kümesiyse ve sürümleri tutuyorsa yalnız o bağlanır; yanıtın <c>changed</c>'i bağlananlardır. Aday
+    /// olup seçilmeyen sipariş ve kargo ücreti satırı bağsız kalır, sürümü değişmez.
+    /// </summary>
+    [Fact]
+    public async Task Isaretli_attach_yalniz_secilenleri_baglar_yanit_baglananlari_doner()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var a = await kit.SeedOrderAsync(session, o => { o.CustomerId = customer; o.Price = 300m; });
+        var b = await kit.SeedOrderAsync(session, o => { o.CustomerId = customer; o.Price = 200m; });
+        var fee = await kit.SeedOrderAsync(session, o =>
+        {
+            o.CustomerId = customer;
+            o.Price = 60m;
+            o.IsShippingFee = true;
+            o.PrintedAt = null;
+        });
+        var proposed = Guid.NewGuid();
+
+        var resp = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), customer, proposed, [(a.Id, a.SyncVersion)]));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        var reply = await Kit.ReadAsync(resp);
+        reply.Status.Should().Be("applied");
+        reply.Result.GetProperty("shipmentId").GetGuid().Should().Be(proposed);
+        Guids(reply.Result, "changed").Should().Equal(a.Id);
+        reply.Result.GetProperty("pool").GetDecimal().Should().Be(300m);
+        reply.Orders.Select(o => o.Id).Should().Equal(a.Id);
+        (await kit.OrderAsync(a.Id)).Should().BeEquivalentTo(new { ShipmentId = (Guid?)proposed, SyncVersion = 2 });
+        foreach (var order in new[] { b, fee })
+            (await kit.OrderAsync(order.Id)).Should().BeEquivalentTo(
+                new { ShipmentId = (Guid?)null, SyncVersion = 1, ShipmentSetAt = (DateTimeOffset?)null });
+        (await kit.ShipmentAsync(proposed)).CumulativeAmount.Should().Be(300m);
+        (await kit.LogsAsync()).Should().ContainSingle().Which.Status.Should().Be("applied");
+    }
+
+    /// <summary>
+    /// İşaretli yükte aday olmayan (iptal edilmiş) ya da sürümü tutmayan Id 409 <c>stale</c>: yanıt işaretsiz yükteki gibi
+    /// sunucunun güncel kümesini (<c>candidates</c>) ve adayların ve beklenen satırların güncel hâlini (<c>current</c>)
+    /// taşır. Hiçbir şey yazılmaz: dosya açılmaz, bağ ve günlük yok.
+    /// </summary>
+    [Fact]
+    public async Task Isaretli_attach_aday_olmayan_ya_da_bayat_surumlu_Id_409_stale_candidates_ve_current_korunur()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var a = await kit.SeedOrderAsync(session, o => o.CustomerId = customer);
+        var b = await kit.SeedOrderAsync(session, o => o.CustomerId = customer);
+        var cancelled = await kit.SeedOrderAsync(session, o =>
+        {
+            o.CustomerId = customer;
+            o.CancelledAt = StartedAt.AddHours(1);
+        });
+        var cases = new (string Why, (Guid Id, int Version)[] Expected)[]
+        {
+            ("aday olmayan", [(a.Id, 1), (cancelled.Id, 1)]),
+            ("bayat sürüm", [(a.Id, 0)]),
+        };
+
+        foreach (var (why, expected) in cases)
+        {
+            var resp = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), customer, Guid.NewGuid(), expected));
+
+            resp.StatusCode.Should().Be(HttpStatusCode.Conflict, why);
+            var problem = await Kit.ProblemAsync(resp);
+            problem.GetProperty("title").GetString().Should().Be("stale", why);
+            problem.GetProperty("candidates").EnumerateArray()
+                .Select(c => (c.GetProperty("orderId").GetGuid(), c.GetProperty("version").GetInt32()))
+                .Should().Equal(new[] { (a.Id, 1), (b.Id, 1) }.OrderBy(c => c.Item1), why);
+            problem.GetProperty("current").EnumerateArray().Select(o => o.GetProperty("id").GetGuid())
+                .Should().Contain(new[] { a.Id, b.Id }.Concat(expected.Select(e => e.Id)), why);
+        }
+
+        (await kit.ShipmentsOfAsync(customer)).Should().BeEmpty();
+        foreach (var order in new[] { a, b, cancelled })
+            (await kit.OrderAsync(order.Id)).Should().BeEquivalentTo(
+                new { ShipmentId = (Guid?)null, SyncVersion = 1 });
+        (await kit.LogsAsync()).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// İşaretli yükte boş <c>expected</c> alt küme sayılmaz, eşitlik kuralına düşer: aday varken 409 <c>stale</c> (hiçbir
+    /// şey bağlanmaz), aday yokken komut etkisizdir (<c>unchanged</c>, dosya açılmaz).
+    /// </summary>
+    [Fact]
+    public async Task Isaretli_bos_expected_esitlik_kuralinda()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var withCandidate = NewCustomer();
+        var a = await kit.SeedOrderAsync(await kit.SeedSessionAsync(Kit.Phase.Released), o => o.CustomerId = withCandidate);
+
+        var stale = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), withCandidate, Guid.NewGuid(), []));
+
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict, await stale.Content.ReadAsStringAsync());
+        var problem = await Kit.ProblemAsync(stale);
+        problem.GetProperty("title").GetString().Should().Be("stale");
+        problem.GetProperty("candidates").EnumerateArray().Select(c => c.GetProperty("orderId").GetGuid())
+            .Should().Equal(a.Id);
+        (await kit.OrderAsync(a.Id)).Should().BeEquivalentTo(new { ShipmentId = (Guid?)null, SyncVersion = 1 });
+        (await kit.ShipmentsOfAsync(withCandidate)).Should().BeEmpty();
+
+        var withoutCandidate = NewCustomer();
+
+        var unchanged = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), withoutCandidate, Guid.NewGuid(), []));
+
+        unchanged.StatusCode.Should().Be(HttpStatusCode.OK, await unchanged.Content.ReadAsStringAsync());
+        var reply = await Kit.ReadAsync(unchanged);
+        reply.Status.Should().Be("unchanged");
+        reply.Result.TryGetProperty("shipmentId", out _).Should().BeFalse("dosya açılmadı");
+        (await kit.ShipmentsOfAsync(withoutCandidate)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// İşaret kanonik yüke yalnız true iken girer: işaretsiz yükün özeti bugünkü istemcinin gönderdiği yükünkiyle aynıdır
+    /// (deploy sınırındaki yeniden gönderim yeniden oynatılır, content-conflict olmaz). İşaretli yükün özeti farklıdır.
+    /// </summary>
+    [Fact]
+    public void Isaretsiz_yukun_ozeti_degismez()
+    {
+        var customer = NewCustomer();
+        var proposed = Guid.NewGuid();
+        var replica = Guid.NewGuid();
+        IReadOnlyList<SalesCommandExpected> expected = [new(Guid.NewGuid(), 1), new(Guid.NewGuid(), 2)];
+        var today = SalesCommandHash.Compute(AttachShipmentCommandHandler.KindName, replica,
+            new { customerId = customer, proposedShipmentId = proposed }, expected);
+
+        SalesCommandHash.Compute(AttachShipmentCommandHandler.KindName, replica,
+                new AttachShipmentCommandHandler.Payload(customer, proposed), expected)
+            .Should().Equal(today);
+        SalesCommandHash.Compute(AttachShipmentCommandHandler.KindName, replica,
+                new AttachShipmentCommandHandler.Payload(customer, proposed, Subset: true), expected)
+            .Should().NotEqual(today);
+    }
+
+    // ── attach-shipment: Bank:MinClientVersion kapısı (S3d planı Karar 3) ───
+
+    /// <summary>
+    /// Havale soruları bir kez açılmış lisansta (<c>BankQuestionsSince</c> dolu) <c>attach-shipment</c>, User-Agent sürümü
+    /// <c>OrderDeck:Bank:MinClientVersion</c>'dan (testte 0.9.20) eski ya da okunamayan istemciye 409
+    /// <c>client-update-required</c> döner, metin satış kapısınınki (bugünkü WPF tanır); ayar tanımsızsa yeni istemciye de
+    /// (kapalı-hata, Error logu). Hiçbir şey yazılmaz: dosya, bağ ve günlük yok. Since boş lisansta (bugünkü hâl) ve
+    /// <c>shipment-decision</c>'da kapı yoktur; mod Off'un 409 <c>mode-off</c>'u kapıdan önce gelir (koruma).
+    /// </summary>
+    [Theory]
+    [InlineData("Since dolu, UA 0.9.11")]
+    [InlineData("UA yok")]
+    [InlineData("ayar tanımsız")]
+    [InlineData("UA 0.9.20")]
+    [InlineData("Since boş, UA 0.9.11")]
+    [InlineData("shipment-decision, Since dolu, UA 0.9.11")]
+    [InlineData("mod Off")]
+    public async Task Banka_kapisi(string vaka)
+    {
+        await using var unset = vaka == "ayar tanımsız" ? new BankGateUnsetApiFactory() : null;
+        var factory = unset ?? _bank;
+        var kit = await Kit.CreateAsync(factory, vaka == "mod Off" ? SalesSyncMode.Off : SalesSyncMode.On);
+        if (vaka != "Since boş, UA 0.9.11") await OpenBankQuestionsAsync(kit);
+        var userAgent = vaka switch
+        {
+            "UA yok" => null,
+            "ayar tanımsız" or "UA 0.9.20" => $"OrderDeck-WPF/{BankGateApiFactory.BankMinClientVersion}",
+            _ => Kit.WpfUserAgent,
+        };
+        var customer = NewCustomer();
+        var order = await kit.SeedOrderAsync(await kit.SeedSessionAsync(Kit.Phase.Released), o => o.CustomerId = customer);
+
+        if (vaka.StartsWith("shipment-decision", StringComparison.Ordinal))
+        {
+            var file = await kit.SeedShipmentAsync(customer, ShipmentStatus.Pending, 100m, derived: true);
+
+            var decided = await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), file.Id, "hold", 1), userAgent);
+
+            decided.StatusCode.Should().Be(HttpStatusCode.OK, await decided.Content.ReadAsStringAsync());
+            (await kit.ShipmentAsync(file.Id)).Status.Should().Be(ShipmentStatus.Held);
+            return;
+        }
+
+        var resp = await kit.SendAsync(kit.AttachShipment(Guid.NewGuid(), customer, Guid.NewGuid(), [order]), userAgent);
+
+        if (vaka is "UA 0.9.20" or "Since boş, UA 0.9.11")
+        {
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+            (await kit.OrderAsync(order.Id)).ShipmentId.Should().NotBeNull();
+            return;
+        }
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        var problem = await Kit.ProblemAsync(resp);
+        if (vaka == "mod Off")
+        {
+            problem.GetProperty("title").GetString().Should().Be("mode-off");
+        }
+        else
+        {
+            problem.GetProperty("title").GetString().Should().Be("client-update-required");
+            problem.GetProperty("detail").GetString().Should().Be("Bu işlem için uygulamanın güncel sürümü gerekiyor.");
+        }
+        (await kit.ShipmentsOfAsync(customer)).Should().BeEmpty();
+        (await kit.OrderAsync(order.Id)).Should().BeEquivalentTo(
+            new { ShipmentId = (Guid?)null, SyncVersion = 1, ShipmentSetAt = (DateTimeOffset?)null });
+        (await kit.LogsAsync()).Should().BeEmpty();
+        if (vaka == "ayar tanımsız")
+            unset!.Log.Entries.Should().Contain(e => e.Level == LogLevel.Error
+                && e.Message.Contains("Bank:MinClientVersion") && e.Message.Contains(kit.LicenseId.ToString()));
+        if (vaka == "Since dolu, UA 0.9.11")
+            _bank.Log.Entries.Should().Contain(e => e.Level == LogLevel.Information
+                && e.Message.Contains("Bank:MinClientVersion") && e.Message.Contains(kit.LicenseId.ToString()));
+    }
+
+    /// <summary>
+    /// Kapı yeniden oynatmadan SONRA gelir: sorular açılmadan uygulanmış komutun yinelenmesi, sorular açıldıktan sonra eski
+    /// istemciden gelse de yazmaz ve ilk yanıtını alır (200). Aynı istemcinin yeni komutu kapıya takılır.
+    /// </summary>
+    [Fact]
+    public async Task Banka_kapisi_yeniden_oynatmadan_sonra_ilk_yanit_doner()
+    {
+        var kit = await Kit.CreateAsync(_bank);
+        var customer = NewCustomer();
+        var order = await kit.SeedOrderAsync(await kit.SeedSessionAsync(Kit.Phase.Released), o => o.CustomerId = customer);
+        var proposed = Guid.NewGuid();
+        var body = kit.AttachShipment(Guid.NewGuid(), customer, proposed, [order]);
+        var first = await kit.SendAsync(body);
+        first.StatusCode.Should().Be(HttpStatusCode.OK, await first.Content.ReadAsStringAsync());
+        var applied = await Kit.ReadAsync(first);
+        await OpenBankQuestionsAsync(kit);
+
+        var replay = await kit.SendAsync(body);
+
+        replay.StatusCode.Should().Be(HttpStatusCode.OK, await replay.Content.ReadAsStringAsync());
+        var replayed = await Kit.ReadAsync(replay);
+        replayed.Status.Should().Be("applied");
+        replayed.Result.GetRawText().Should().Be(applied.Result.GetRawText());
+        (await kit.ShipmentsOfAsync(customer)).Select(s => s.Id).Should().Equal(proposed);
+        (await kit.LogsAsync()).Should().ContainSingle();
+
+        var fresh = await kit.SendAsync(kit.AttachShipment(Guid.NewGuid(), customer, Guid.NewGuid(), []));
+
+        fresh.StatusCode.Should().Be(HttpStatusCode.Conflict, await fresh.Content.ReadAsStringAsync());
+        (await Kit.ProblemAsync(fresh)).GetProperty("title").GetString().Should().Be("client-update-required");
+        (await kit.LogsAsync()).Should().ContainSingle();
     }
 
     // ── shipment-decision ────────────────────────────────────────────────────
@@ -969,6 +1268,20 @@ public sealed class SalesShipmentCommandsTests : IClassFixture<SalesSyncConfigur
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string NewCustomer() => Guid.NewGuid().ToString("N");
+
+    /// <summary>İşaretli <c>attach-shipment</c> (<c>subset: true</c>, B-W1'in yükü); <c>expected</c> seçilen Id ve
+    /// sürümler.</summary>
+    private static object AttachSubset(
+        Kit kit, Guid commandId, string customerId, Guid proposedShipmentId,
+        IEnumerable<(Guid Id, int Version)> expected) =>
+        kit.Body(commandId, "attach-shipment", new { customerId, proposedShipmentId, subset = true }, expected);
+
+    /// <summary>Havale soruları bir kez açılmış lisans: kapı yalnız <c>BankQuestionsSince</c>'e bakar (bayrak kapalı
+    /// kalabilir; kapatmak Since'i sıfırlamaz).</summary>
+    private static Task OpenBankQuestionsAsync(Kit kit) =>
+        kit.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).BankQuestionsSince =
+            DateTimeOffset.UtcNow.AddDays(-1));
 
     /// <summary>
     /// <c>ShipmentStatusChanged</c> kuralı ve müşterinin WhatsApp sohbeti (telefon projeksiyonda). Kişisel alanlar

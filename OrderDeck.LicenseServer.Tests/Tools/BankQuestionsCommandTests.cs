@@ -20,6 +20,9 @@ namespace OrderDeck.LicenseServer.Tests.Tools;
 /// </summary>
 public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
 {
+    /// <summary><c>OrderDeck:Bank:MinClientVersion</c>'ın geçerli bir değeri (B-W1'in yerine; S3d planı Karar 4).</summary>
+    private const string BankMin = "0.9.20";
+
     private readonly ApiFactory _factory;
 
     public BankQuestionsCommandTests(ApiFactory factory) => _factory = factory;
@@ -80,14 +83,16 @@ public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
         return (l.BankQuestionsEnabled, l.BankQuestionsSince, l.BankAutoApproveEnabled);
     }
 
-    private async Task<(int Exit, string Output, string Error)> RunAsync(ToggleArgs args, bool decisionLayerReady = true)
+    private async Task<(int Exit, string Output, string Error)> RunAsync(
+        ToggleArgs args, bool decisionLayerReady = true, string? bankMinClientVersion = BankMin)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var output = new StringWriter();
         var error = new StringWriter();
         var exit = args.Enable
-            ? await BankQuestionsCommand.RunEnableAsync(db, args, decisionLayerReady, output, error, default)
+            ? await BankQuestionsCommand.RunEnableAsync(
+                db, args, decisionLayerReady, bankMinClientVersion, output, error, default)
             : await BankQuestionsCommand.RunDisableAsync(db, args, output, error, default);
         return (exit, output.ToString(), error.ToString());
     }
@@ -123,7 +128,7 @@ public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
         }
     }
 
-    /// <summary>Kuru koşu iki koşulu basar, koşul tutmasa da 0 döner, hiçbir şey yazmaz.</summary>
+    /// <summary>Kuru koşu üç koşulu basar, koşul tutmasa da 0 döner, hiçbir şey yazmaz.</summary>
     [Fact]
     public async Task Kuru_enable_mod_Off_TUTMUYOR_basar_0_doner_yazmaz()
     {
@@ -138,30 +143,71 @@ public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTMUYOR (Off)",
             "Koşul 2 — karar katmanı bu sürümde: TUTMUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             "Sonuç: koşul 1, 2 tutmuyor",
             "Kuru çalıştırma: hiçbir şey yazılmadı. Açmak için --apply ekle.");
         (await FlagsAsync(kit)).Should().Be((false, (DateTimeOffset?)null, false));
     }
 
-    /// <summary>Kip Off iken <c>--apply</c> reddedilir; karar katmanı da yoksa (S2a'nın gerçek hâli) iki koşul birlikte
-    /// sayılır.</summary>
-    [Theory]
-    [InlineData(true, "TUTUYOR", "1")]
-    [InlineData(false, "TUTMUYOR", "1, 2")]
-    public async Task Mod_Off_iken_apply_1_yazmaz(bool decisionLayerReady, string layer, string failing)
+    /// <summary>S3d planı Karar 4: üçüncü koşul "tanımlı ve ayrıştırılabilir"dir, değer B-W1 sürümüyle karşılaştırılmaz.
+    /// Kuru koşu satırı değeriyle basar (boş ya da tanımsızsa "boş"); koşul tutmasa da 0, hiçbir şey yazılmaz.</summary>
+    [Fact]
+    public async Task Kuru_enable_kosul_3_satirini_basar()
     {
-        var kit = await LicenseAsync(SalesSyncMode.Off);
+        var cases = new (string? Value, string Line, string Result)[]
+        {
+            (BankMin, "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)", "Sonuç: bütün koşullar tutuyor"),
+            (null, "Koşul 3 — Bank:MinClientVersion tanımlı: TUTMUYOR (boş)", "Sonuç: koşul 3 tutmuyor"),
+            ("", "Koşul 3 — Bank:MinClientVersion tanımlı: TUTMUYOR (boş)", "Sonuç: koşul 3 tutmuyor"),
+            ("B-W1", "Koşul 3 — Bank:MinClientVersion tanımlı: TUTMUYOR (ayrıştırılamıyor)", "Sonuç: koşul 3 tutmuyor"),
+        };
+
+        foreach (var (value, line, result) in cases)
+        {
+            var kit = await LicenseAsync(SalesSyncMode.On);
+
+            var (exit, output, error) = await RunAsync(
+                new ToggleArgs(Enable: true, kit.LicenseId, Apply: false), decisionLayerReady: true, value);
+
+            exit.Should().Be(0, error);
+            error.Should().BeEmpty();
+            Body(output, apply: false, "enable").Should().Equal(
+                $"Lisans: {kit.LicenseId}",
+                "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
+                "Koşul 2 — karar katmanı bu sürümde: TUTUYOR",
+                line,
+                "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
+                result,
+                "Kuru çalıştırma: hiçbir şey yazılmadı. Açmak için --apply ekle.");
+            (await FlagsAsync(kit)).Should().Be((false, (DateTimeOffset?)null, false));
+        }
+    }
+
+    /// <summary>Koşulu tutmayan <c>--apply</c> reddedilir: kip Off iken; karar katmanı da yoksa (S2a'nın gerçek hâli) iki
+    /// koşul birlikte sayılır. <c>Bank:MinClientVersion</c> tanımsızken koşul 1 ve 2 tutsa da 1, hiçbir şey yazılmaz
+    /// (S3d planı Karar 4).</summary>
+    [Theory]
+    [InlineData(SalesSyncMode.Off, true, BankMin, "TUTMUYOR (Off)", "TUTUYOR", "TUTUYOR (0.9.20)", "1")]
+    [InlineData(SalesSyncMode.Off, false, BankMin, "TUTMUYOR (Off)", "TUTMUYOR", "TUTUYOR (0.9.20)", "1, 2")]
+    [InlineData(SalesSyncMode.Off, false, null, "TUTMUYOR (Off)", "TUTMUYOR", "TUTMUYOR (boş)", "1, 2, 3")]
+    [InlineData(SalesSyncMode.On, true, null, "TUTUYOR (On)", "TUTUYOR", "TUTMUYOR (boş)", "3")]
+    public async Task Mod_Off_iken_apply_1_yazmaz(
+        SalesSyncMode mode, bool decisionLayerReady, string? bankMin, string modeVerdict, string layer,
+        string bankVerdict, string failing)
+    {
+        var kit = await LicenseAsync(mode);
 
         var (exit, output, error) = await RunAsync(
-            new ToggleArgs(Enable: true, kit.LicenseId, Apply: true), decisionLayerReady);
+            new ToggleArgs(Enable: true, kit.LicenseId, Apply: true), decisionLayerReady, bankMin);
 
         exit.Should().Be(1, output);
         error.Should().Be(Line($"Havale soruları açılmadı: koşul {failing} tutmuyor; hiçbir şey yazılmadı."));
         Body(output, apply: true, "enable").Should().Equal(
             $"Lisans: {kit.LicenseId}",
-            "Koşul 1 — satış senkronu modu On: TUTMUYOR (Off)",
+            $"Koşul 1 — satış senkronu modu On: {modeVerdict}",
             $"Koşul 2 — karar katmanı bu sürümde: {layer}",
+            $"Koşul 3 — Bank:MinClientVersion tanımlı: {bankVerdict}",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             $"Sonuç: koşul {failing} tutmuyor");
         (await FlagsAsync(kit)).Should().Be((false, (DateTimeOffset?)null, false));
@@ -183,6 +229,7 @@ public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
             "Koşul 2 — karar katmanı bu sürümde: TUTMUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             "Sonuç: koşul 2 tutmuyor");
         (await FlagsAsync(kit)).Should().Be((false, (DateTimeOffset?)null, false), "bayrak kapalı, Since boş kalır");

@@ -35,6 +35,27 @@ public sealed class BankQuestionsDeployTests
             .And.Contain("# OrderDeck__Bank__StaleFeedAfterMinutes=120");
     }
 
+    /// <summary>S3d: banka kapısının alt sınırı (B-W1 sürümü) metindir, boş varsayılan güvenlidir: boş değeri kapı ve
+    /// <c>bank-questions enable</c> "tanımsız" okur (enable reddeder, sorular açılmış lisansta "Elle gir" 409). <c>:?</c>
+    /// eksik <c>.env</c> satırında CI'ın <c>docker compose config -q</c> kapısını düşürüp her deploy'u kilitlerdi.</summary>
+    [Fact]
+    public void Compose_MinClientVersion_bos_varsayilanla_gecirir()
+    {
+        var compose = ReadRepoFile("deploy/docker-compose.yml");
+
+        compose.Should().Contain("      OrderDeck__Bank__MinClientVersion: \"${OrderDeck__Bank__MinClientVersion:-}\"")
+            .And.NotContain("${OrderDeck__Bank__MinClientVersion:?");
+    }
+
+    /// <summary>Şablonda satır kapalı (<c># </c>): B-W1 yayımlanıp üç PC güncellenince yazılır (pilotun işletim adımı).</summary>
+    [Fact]
+    public void README_env_sablonunda_MinClientVersion_satiri_var()
+    {
+        var readme = ReadRepoFile("deploy/README.md");
+
+        readme.Should().Contain("# OrderDeck__Bank__MinClientVersion=");
+    }
+
     /// <summary>Havale sorularını yalnız CLI açar ve kapatır; açılışın ve kill switch'in komutu ile S2a'nın geri alma
     /// uyarısı (eski imajda komut ikinci bir sunucu süreci başlatır, pencerenin iki kalıntısı) README'de bulunmalı. Deploy
     /// geri alması veritabanını geri yüklemez: pencerede silinen shopper'ların listesi imha kaydından çıkar (özet

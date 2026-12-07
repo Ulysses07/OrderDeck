@@ -153,6 +153,13 @@ OrderDeck__Bank__HashKey=
 # Havale onayı: ödeme isteğinin ömrü (gün) ve banka verisinin bayatlık eşiği (dakika).
 # OrderDeck__Bank__ExpectationTtlDays=14
 # OrderDeck__Bank__StaleFeedAfterMinutes=120
+# Havale soruları: B-W1'in (kargo kararı kartını ve "Elle gir" seçim listesini
+# taşıyan ilk Velopack sürümü) numarası. Boşken `bank-questions enable --apply`
+# reddeder (koşul 3). Havale soruları bir kez açılmış lisansta bundan eski WPF'in
+# "Elle gir"i (attach-shipment) 409 client-update-required alır; satır sonradan
+# boşaltılırsa o lisansta bütün "Elle gir"ler 409 döner (kapalı-hata, Error logu).
+# B-W1 yayımlanıp üç PC güncellenince sürümü yaz ve `docker compose up -d license-server`.
+# OrderDeck__Bank__MinClientVersion=
 # Veri sorumlusu kapısı (KVKK K-3): yazılmazsa "true" (fail-closed). Yalnız pilot
 # geçişinde, geçici olarak; aşağıda "Veri sorumlusu kapısı".
 # Obifin__RequireDataControllerProfile=false

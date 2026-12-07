@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 
@@ -7,7 +8,8 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 
 /// <summary>
 /// <c>attach-shipment</c> komutu — spec 2026-10-13 §4.6 tablosu, §7.1, §7.2, DM7, M22, §15-44, §15-53. Yük
-/// <c>{customerId, proposedShipmentId}</c>; <c>expected</c> istemcinin gördüğü bağlanmamış aday kümesidir (Id ve sürüm).
+/// <c>{customerId, proposedShipmentId, subset?}</c>; <c>expected</c> istemcinin gördüğü bağlanmamış aday kümesidir (Id ve
+/// sürüm), işaretli yükte (<c>subset: true</c>) onun bağlanacak alt kümesi (spec 2026-10-10 §4.6.7; S3d planı Karar 2).
 /// Yerel ayna <c>ShipmentService.GetOrCreateOpenShipment</c> + <c>AttachLabels</c>, adaylar
 /// <c>LabelRepository.GetUnattachedByCustomer</c>. Mod On'da dekont ekranının kargo adımı budur; kargo bağı her oturum
 /// hâlinde sunucunundur (K4), bu yüzden siparişlerin yayın görünürlüğü yerine aday süzgeci uygulanır (§4.6 adım 3).
@@ -23,19 +25,27 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   <c>stale</c> ve güncel küme; hiçbir şey yazılmaz. Küme <see cref="SalesCommandService.MaxSetOrders"/>'ı aşarsa
 ///   (istemci onu eksiksiz gönderemez) kalıcı 409 <c>too-many-candidates</c>. Aday yoksa (ve <c>expected</c> boşsa)
 ///   komut etkisizdir: dosya açılmaz.</item>
+///   <item><b>İşaretli yük</b> (<c>subset: true</c>, B-W1'in "Elle gir" seçim listesi): boş olmayan <c>expected</c>
+///   adayların alt kümesi olmalıdır; her Id aday ve sürümü güncelse yalnız onlar bağlanır, aday olup seçilmeyen sipariş
+///   <c>stale</c> nedeni değildir. Aday olmayan ya da sürümü tutmayan Id aynı 409 <c>stale</c>'dir (güncel küme ve
+///   satırlarla). Boş <c>expected</c> işaretli yükte de eşitlik kuralına düşer. İşaretsiz yük bugünkü eşitlikte kalır:
+///   bugünkü WPF <c>expected</c>'ı yerel bağsızlardan kurar ve <c>stale</c>'de sunucunun kümesiyle bir kez yeniden
+///   gönderir; ona alt küme kabul edilseydi yerel kümesi sunucununkinin öz alt kümesiyken (başka PC'nin yeni devredilen
+///   yayını henüz inmemiş) yalnız o kısım bağlanır, kalan sessizce bağsız kalırdı.</item>
 ///   <item><b>Hedef</b>: en yeni (<see cref="SalesCommandScope.NewestFirst"/>) türetilmiş (<c>AmountDerivedAt</c> dolu)
 ///   Pending/Held dosya. <c>--accept-shipment</c> ile kabul edilmiş (türetilmemiş) dosya hiç seçilmez (§4.10-6). Yoksa
 ///   <c>proposedShipmentId</c> ile açılır: Pending, sunucu saatiyle <c>CreatedAt</c> ve <c>AmountDerivedAt</c>,
 ///   <c>OriginReplicaId</c> = çağıran, asıl müşteri. Id sunucuda (herhangi bir lisansta) varsa 409
 ///   <c>content-conflict</c>; eşzamanlı çakışmayı servis aynı rete çevirir (500 olmaz).</item>
-///   <item><b>Bağlama</b>: adaylara <c>ShipmentId</c>, birim damgası <c>ShipmentSetAt</c> (sunucu saati), sürüm bir
-///   artar. Tutar türetilir (DM7; <see cref="SalesCommandScope.DeriveShipmentsAsync"/>), dosyanın sürümü bir artar,
-///   <c>CommandedAt</c> basılır.</item>
+///   <item><b>Bağlama</b>: bağlanacaklara (eşitlikte bütün adaylar, işaretli yükte seçilenler) <c>ShipmentId</c>, birim
+///   damgası <c>ShipmentSetAt</c> (sunucu saati), sürüm bir artar. Tutar türetilir (DM7;
+///   <see cref="SalesCommandScope.DeriveShipmentsAsync"/>), dosyanın sürümü bir artar, <c>CommandedAt</c> basılır.</item>
 /// </list>
-/// Sonuç: <c>shipmentId</c> ve havuz — müşterinin bütün Pending/Held dosyalarının toplamı (kabul edilmiş dosya saklanan
-/// tutarıyla); yanıtın <c>shipments</c>'ı havuzun dosyalarıdır. Yanıttaki havuzu servis commit'ten sonra bu güncel
-/// dosyalardan yeniden hesaplar (<see cref="SalesCommandResult.Pool"/>): hedef dışındaki açık dosya ship kilidi
-/// almayan bir yazıcıyla (<c>cancel</c>, sahibin push'u; K7) eşzamanlı türetilebilir. Bildirim yok (durum değişmez).
+/// Sonuç: bağlananlar (<c>changed</c>), <c>shipmentId</c> ve havuz — müşterinin bütün Pending/Held dosyalarının toplamı
+/// (kabul edilmiş dosya saklanan tutarıyla); yanıtın <c>shipments</c>'ı havuzun dosyalarıdır. Yanıttaki havuzu servis
+/// commit'ten sonra bu güncel dosyalardan yeniden hesaplar (<see cref="SalesCommandResult.Pool"/>): hedef dışındaki açık
+/// dosya ship kilidi almayan bir yazıcıyla (<c>cancel</c>, sahibin push'u; K7) eşzamanlı türetilebilir. Bildirim yok
+/// (durum değişmez).
 /// </summary>
 public sealed class AttachShipmentCommandHandler : ISalesCommandHandler
 {
@@ -50,13 +60,22 @@ public sealed class AttachShipmentCommandHandler : ISalesCommandHandler
 
     public string Kind => KindName;
 
-    /// <summary><c>expected</c> aday kümesinin tamamıdır: tavan <see cref="SalesCommandService.MaxSetOrders"/>.</summary>
+    /// <summary><c>expected</c> aday kümesinin tamamı (işaretli yükte alt kümesi): tavan
+    /// <see cref="SalesCommandService.MaxSetOrders"/>.</summary>
     public int MaxExpected => SalesCommandService.MaxSetOrders;
 
-    /// <summary>Kanonik yük: müşteri Id'si verildiği gibi (asıl kayda uygulamada çözülür) ve önerilen dosya Id'si.</summary>
-    public sealed record Payload(string CustomerId, Guid ProposedShipmentId);
+    /// <summary>
+    /// Kanonik yük: müşteri Id'si verildiği gibi (asıl kayda uygulamada çözülür), önerilen dosya Id'si ve alt küme işareti.
+    /// İşaret yalnız true iken yazılır (<see cref="JsonIgnoreCondition.WhenWritingDefault"/>): işaretsiz yükün özeti bugünkü
+    /// istemcinin gönderdiği yükünkiyle aynı kalır; deploy sınırındaki yeniden gönderim yeniden oynatılır, WPF'in test ikizi
+    /// değişmez.
+    /// </summary>
+    public sealed record Payload(
+        string CustomerId,
+        Guid ProposedShipmentId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Subset = false);
 
-    private sealed record Body(string? CustomerId, Guid? ProposedShipmentId);
+    private sealed record Body(string? CustomerId, Guid? ProposedShipmentId, bool? Subset);
 
     public bool TryParse(
         JsonElement payload,
@@ -79,7 +98,7 @@ public sealed class AttachShipmentCommandHandler : ISalesCommandHandler
 
         // Yanıtın (ve yeniden oynatmanın) satırları: istemcinin gördüğü aday kümesi. Küme uyuşursa bağlananlar budur.
         var orderIds = expected.Select(e => e.OrderId).Order().ToList();
-        command = new Command(new Payload(body.CustomerId, proposed), orderIds, _customerIds);
+        command = new Command(new Payload(body.CustomerId, proposed, body.Subset ?? false), orderIds, _customerIds);
         return true;
     }
 
@@ -101,20 +120,29 @@ public sealed class AttachShipmentCommandHandler : ISalesCommandHandler
             var candidates = await scope.LoadAttachCandidatesAsync(customer, ct);
             if (candidates.Count > SalesCommandService.MaxSetOrders)
                 throw SalesCommandRejection.TooManyCandidates(candidates.Count, SalesCommandService.MaxSetOrders);
-            if (!scope.MatchesExpected(candidates))
+
+            // İşaretli ve boş olmayan expected: adayların seçilenleri. Eşitlik denetimi alt kümeyi de sınar: beklenen her
+            // Id aday ve sürümü güncel değilse sayılar tutmaz. Aksi hâlde bütün adaylar (bugünkü eşitlik).
+            IReadOnlyList<Order> bound = candidates;
+            if (payload.Subset && orderIds.Count > 0)
+            {
+                var selected = orderIds.ToHashSet();
+                bound = candidates.Where(o => selected.Contains(o.Id)).ToList();
+            }
+            if (!scope.MatchesExpected(bound))
                 throw SalesCommandRejection.CandidatesStale(
                     candidates.Select(o => new SalesCommandExpected(o.Id, o.SyncVersion)).ToList(),
                     candidates.Select(o => o.Id).Concat(orderIds).Distinct().ToList());
 
-            if (candidates.Count == 0)
+            if (bound.Count == 0)
                 return Pooled(new SalesCommandOutcome([], []), open);
 
             // Açılan dosya open'ın başına eklenir: havuz onu da sayar.
             var target = await ShipmentBindCore.BindAsync(
-                scope, customer, open, candidates, payload.ProposedShipmentId, scope.ReplicaId, ct);
+                scope, customer, open, bound, payload.ProposedShipmentId, scope.ReplicaId, ct);
 
             return Pooled(
-                new SalesCommandOutcome(candidates.Select(o => o.Id).ToList(), []) { ShipmentId = target.Id },
+                new SalesCommandOutcome(bound.Select(o => o.Id).ToList(), []) { ShipmentId = target.Id },
                 open);
         }
 

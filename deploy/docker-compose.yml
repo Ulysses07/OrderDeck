@@ -209,6 +209,13 @@ services:
       # `:-`: eksik .env satırı `config -q` kapısını düşürüp deploy'u kilitlemesin.
       OrderDeck__Bank__ExpectationTtlDays: "${OrderDeck__Bank__ExpectationTtlDays:-14}"
       OrderDeck__Bank__StaleFeedAfterMinutes: "${OrderDeck__Bank__StaleFeedAfterMinutes:-120}"
+      # Havale sorularının "Elle gir" kapısı (spec 2026-10-10 §4.6.7, §2.7):
+      # B-W1 sürümü (kargo kararı kartını taşıyan ilk WPF). Havale soruları bir
+      # kez açılmış lisansta bundan eski WPF'in attach-shipment'ı 409
+      # client-update-required alır; boşken `bank-questions enable --apply`
+      # reddeder. Metin: boş varsayılan güvenli (kapı ve enable "tanımsız"
+      # okur). `:?` DEĞİL `:-`: eksik satır `config -q` kapısını düşürmesin.
+      OrderDeck__Bank__MinClientVersion: "${OrderDeck__Bank__MinClientVersion:-}"
       # Veri sorumlusu kapısı (KVKK K-3, karar 23): yayıncının veri sorumlusu
       # bilgisi yoksa Obifin'e ilk kayıt, Doğrula ve Banka ekle reddedilir.
       # Yalnız pilot geçişinde .env'e `Obifin__RequireDataControllerProfile=false`
