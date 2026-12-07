@@ -96,7 +96,8 @@ public sealed class AttachShipmentCommandHandler : ISalesCommandHandler
             return false;
         }
 
-        // Yanıtın (ve yeniden oynatmanın) satırları: istemcinin gördüğü aday kümesi. Küme uyuşursa bağlananlar budur.
+        // Yanıtın (ve yeniden oynatmanın) satırları: istemcinin gördüğü aday kümesi (işaretli yükte bağlanacak
+        // seçilenler). Küme uyuşursa bağlananlar budur.
         var orderIds = expected.Select(e => e.OrderId).Order().ToList();
         command = new Command(new Payload(body.CustomerId, proposed, body.Subset ?? false), orderIds, _customerIds);
         return true;
