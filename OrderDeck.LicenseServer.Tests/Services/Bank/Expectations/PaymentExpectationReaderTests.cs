@@ -466,6 +466,28 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Kartta aday olup seçilmeyen donmuş satır (<c>Excluded</c>, §4.6.2; S3d) etkin tutarın <c>PriceAtApproval</c> kuralına
+    /// girmez (Karar 8e): koşucu ve bağ devri onu bağlamaz, okuyucu yalnız bağlı ve canlı adımın satırını sayar. 3×100 + 80'lik
+    /// istekte o1'in <c>Excluded</c> ve bağsız satırının <c>PriceAtApproval</c>'ı 50 ⇒ etkin 380. Koruma kolu: aynı satır bağlı
+    /// olsaydı 50 sayılırdı (330). Satırı ayıran bağdır, okuyucu <c>Excluded</c>'a bakmaz: S3d geri alınınca sütunu bilmeyen
+    /// önceki imaj da aynı tutarı bulur.
+    /// </summary>
+    [Fact]
+    public async Task Excluded_satir_PriceAtApprovala_girmez()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        var step = k.AddStep([orders[0]], a, T(3), excluded: true, priceAtApproval: 50m);
+
+        Row(await k.ReadAsync(Now), a).Effective.Should().Be(380m, "Excluded satır bağsızdır, onay fiyatı borca girmez");
+
+        k.BindStep(step, T(4));
+
+        Row(await k.ReadAsync(Now), a).Effective.Should().Be(330m, "aynı satır bağlı olsaydı onay fiyatı sayılırdı");
+    }
+
+    /// <summary>
     /// Liste kuralı (§4.2): 380 ödenmiş ve üç siparişi bağlı istek kapanmıştır, listelenmez. Bir siparişi bağsızsa kalan 0 ile
     /// "ödenmiş görünüyor" işaretli listelenir; ödemeden sonra o sipariş iptal edilince kalan −100 ile "fazla ödenmiş
     /// görünüyor" işaretli. Süresi geçmiş kapanmış istek listelenmez.
@@ -1408,29 +1430,43 @@ public sealed class PaymentExpectationReaderTests
         }
 
         /// <summary>Siparişleri bağlamış canlı kargo adımı (kaydeder): adım satırları siparişin bağıyla aynı dosya ve damgayı
-        /// taşır, <c>PriceAtApproval</c> siparişin bugünkü fiyatıdır.</summary>
-        public PaymentShipmentStep AddStep(IReadOnlyList<Guid> orders, Guid? record, DateTimeOffset boundAt)
+        /// taşır, <c>PriceAtApproval</c> verilmezse siparişin bugünkü fiyatıdır. <paramref name="excluded"/> satırlar kartta aday
+        /// olup seçilmeyen donmuş satırdır (§4.6.2): koşucu ve devir onları bağlamaz, satır da sipariş de bağsız kalır.</summary>
+        public PaymentShipmentStep AddStep(
+            IReadOnlyList<Guid> orders, Guid? record, DateTimeOffset boundAt, bool excluded = false,
+            decimal? priceAtApproval = null)
         {
-            var shipment = Guid.NewGuid();
             var step = new PaymentShipmentStep
             {
                 Id = Guid.NewGuid(), PaymentId = Guid.NewGuid(), LicenseId = LicenseId, CustomerKey = Ig.ToString("N"),
                 State = PaymentShipmentStepState.Bound, CreatedAt = boundAt, StateChangedAt = boundAt,
             };
             foreach (var id in orders)
-            {
-                var order = _db.Orders.Single(o => o.Id == id);
-                order.ShipmentId = shipment;
-                order.ShipmentSetAt = boundAt;
                 step.Orders.Add(new PaymentShipmentStepOrder
                 {
-                    OrderId = id, LicenseId = LicenseId, RecordId = record, PriceAtApproval = order.Price,
-                    BoundShipmentId = shipment, BoundSetAt = boundAt,
+                    OrderId = id, LicenseId = LicenseId, RecordId = record,
+                    PriceAtApproval = priceAtApproval ?? _db.Orders.Single(o => o.Id == id).Price, Excluded = excluded,
                 });
-            }
             _db.PaymentShipmentSteps.Add(step);
-            _db.SaveChanges();
+            if (excluded) _db.SaveChanges();
+            else BindStep(step, boundAt);
             return step;
+        }
+
+        /// <summary>Adımın bütün satırlarını ve siparişlerini yeni bir dosyaya bağlar (kaydeder): satır siparişin bağıyla aynı
+        /// dosya ve damgayı taşır. <c>Excluded</c> işaretine dokunmaz.</summary>
+        public void BindStep(PaymentShipmentStep step, DateTimeOffset boundAt)
+        {
+            var shipment = Guid.NewGuid();
+            foreach (var row in step.Orders)
+            {
+                var order = _db.Orders.Single(o => o.Id == row.OrderId);
+                order.ShipmentId = shipment;
+                order.ShipmentSetAt = boundAt;
+                row.BoundShipmentId = shipment;
+                row.BoundSetAt = boundAt;
+            }
+            _db.SaveChanges();
         }
 
         public void SetStepRecord(PaymentShipmentStep step, Guid? record)

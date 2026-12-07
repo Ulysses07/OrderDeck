@@ -132,9 +132,10 @@ public sealed class PaymentShipmentStepOrder
 
     public Guid LicenseId { get; set; }
 
-    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız. Boş hâlini S3d yazar; boş
-    /// bırakılabilmesi önce gelir (S3a), yoksa S3d geri alınınca önceki imaj o satırda düşerdi (spec §14). İlk okuyanı
-    /// güvenilmezlik kuralıdır (§2.1).</summary>
+    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız. Boş hâlini kart seçimi
+    /// (<c>decide</c>, spec §4.6.2) yazar: seçimdeki kayıtların hiçbiri siparişi içermiyorsa. Boş bırakılabilmesi önce geldi
+    /// (S3a), yoksa S3d geri alınınca önceki imaj o satırda düşerdi (spec §14). İlk okuyanı güvenilmezlik kuralıdır
+    /// (§2.1).</summary>
     public Guid? RecordId { get; set; }
 
     /// <summary>Onay anındaki fiyat: sonradan düzeltilen siparişin ödendiği fiyat budur.</summary>
@@ -145,4 +146,9 @@ public sealed class PaymentShipmentStepOrder
     public Guid? BoundShipmentId { get; set; }
 
     public DateTimeOffset? BoundSetAt { get; set; }
+
+    /// <summary>Kartta aday olup seçilmeyen donmuş satır (spec §4.6.2): koşucu ve bağ devri bağlamaz; bağlanmadığı için etkin
+    /// tutarın <see cref="PriceAtApproval"/> kuralına girmez (S3a Karar 8e). Sütun NOT NULL DEFAULT 0 (göç
+    /// <c>BankShippingStepsS3d</c>): önceki imaj sütunu okumaz, INSERT'ini DEFAULT karşılar (§14).</summary>
+    public bool Excluded { get; set; }
 }

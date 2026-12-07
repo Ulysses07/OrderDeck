@@ -464,4 +464,18 @@ public sealed class BankModelTests
     public void Adim_siparisinin_istek_kaydi_bos_olabilir() =>
         SqlServerDesignModel().FindEntityType(typeof(PaymentShipmentStepOrder))!
             .FindProperty(nameof(PaymentShipmentStepOrder.RecordId))!.IsNullable.Should().BeTrue();
+
+    /// <summary>Kartta aday olup seçilmeyen donmuş satırın işareti (S3d; spec §4.6.2-3, §14): zorunlu bool, yeni satırda false.
+    /// Model varsayılanı yok, düz bool (S2a'nın <c>SupportedByIbanMemory</c>'si gibi): NOT NULL DEFAULT 0'ı göçün
+    /// <c>AddColumn</c>'u verir, yalnız sütunu bilmeyen (geri alınan) imajın INSERT'i için; yeni kod değeri her INSERT'te
+    /// yazar.</summary>
+    [Fact]
+    public void Adim_siparisinin_Excluded_alani_zorunlu_varsayilani_false()
+    {
+        var p = SqlServerDesignModel().FindEntityType(typeof(PaymentShipmentStepOrder))!
+            .FindProperty(nameof(PaymentShipmentStepOrder.Excluded))!;
+        (p.ClrType, p.IsNullable, p.ValueGenerated).Should().Be((typeof(bool), false, ValueGenerated.Never));
+        p.TryGetDefaultValue(out _).Should().BeFalse("düz bool: DB varsayılanını model değil göç verir");
+        new PaymentShipmentStepOrder().Excluded.Should().BeFalse();
+    }
 }
