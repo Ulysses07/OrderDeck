@@ -326,9 +326,10 @@ public enum BankEvaluationOutcome
 /// Boşaltma ilkellerin içinde, sonlarındadır (<see cref="ClearRewoundIbanProposalsAsync"/>): <see cref="RewindDecisionIbanAsync"/>'i
 /// dört yol çağırır ("Evet"in ve "Bu dekontun havalesi"nin elle kararı başka müşteriye çevirerek ezmesi, hareketi duran onayın geri
 /// alınması, bağ kaldırma), <see cref="DisputeMissingTransactionIbanAsync"/>'i hareketi silinmiş onayın geri alınması. IBAN izini saran
-/// hiçbir yol kuralı atlayamaz ya da iki kez koşturamaz. Ezme kollarında boşaltma yeni çift öğretilmeden önce koşar: kalan bağ kümesi
-/// sarmadan sonra veritabanında kalan bağlardır; yeni müşteriyi o anda var olmayan bir bağdan öneren satır da boşalır (önerisi
-/// silinmiş bir bağdan gelir, bayattır). Aynı müşteriye verilen "Evet" izi sarmaz, kural koşmaz. Önerisiz soruya dokunulmaz:
+/// hiçbir yol kuralı atlayamaz ya da iki kez koşturamaz. Ezme kollarında boşaltma yeni çift öğretilmeden önce koşar. Kalan bağ kümesi
+/// sarmadan sonra veritabanında kalan bağlardır: veritabanından okunur, kaydedilmemiş yeni çifti saymaz. Bu yüzden yeni müşteriyi o
+/// anda var olmayan bir bağdan öneren satır da boşalır (önerisi silinmiş bir bağdan gelir, bayattır); sıra bunu belirlemez, çift önce
+/// öğretilseydi de okumada olmazdı. Aynı müşteriye verilen "Evet" izi sarmaz, kural koşmaz. Önerisiz soruya dokunulmaz:
 /// IBAN'dan türeyen kanıtı ve ondan doğan uyarı kalır. Eşzamanlı değerlendirmeye karşı kalan pencere belgeli
 /// (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
 /// <para><b>Hareketi silinmiş onay (tasarım §11.2, §12, §13, §6 <c>revert</c>; S3b planı Görev 13, Karar 15).</b> Saklama işi (180.
@@ -1989,8 +1990,9 @@ public sealed class BankPaymentDecisionService(
     /// kararın işareti (<c>IbanConfirmedAt</c>) boşalır. K-6 satır düzeyindedir (Karar 1): çift, kararın satırının
     /// (<c>ActualWpfCustomerId</c>) çiftidir. Sarma bir bağı sildiyse o bağdan türeyen öbür öneriler burada, aynı kayıtta boşalır
     /// (<see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulguları B3 ve C1; hareketin satırı seçilmez): kural IBAN izini saran
-    /// ilkelin içindedir, onu çağıran hiçbir yol atlayamaz. Ezme kollarında boşaltma yeni çift öğretilmeden ÖNCE koşar ("Evet"te
-    /// <see cref="PaymentMatchReconciler.ConfirmIbanAsync"/>, "Bu dekontun havalesi"nde <see cref="LearnReceiptIbanAsync"/>). Satırın
+    /// ilkelin içindedir, onu çağıran hiçbir yol atlayamaz. Ezme kollarında boşaltma yeni çift öğretilmeden önce koşar ("Evet"te
+    /// <see cref="PaymentMatchReconciler.ConfirmIbanAsync"/>, "Bu dekontun havalesi"nde <see cref="LearnReceiptIbanAsync"/>); sıra
+    /// kalan bağ kümesini değiştirmez: küme veritabanından okunur, kaydedilmemiş yeni çifti saymaz. Satırın
     /// müşterisi ve işareti değiştirilmeden önce çağrılır. <c>Disputed</c> yazmaz (çağıranın kararı). Silinen çift izleyicide
     /// <c>Deleted</c>'dır: aynı denemenin kişi sayımı onu saymaz (<see cref="IbanBondPersons"/>). İzleyiciye yazar, kaydetmez.</summary>
     /// <param name="reason">İmha kaydının ölçütündeki gerekçe.</param>
@@ -2020,9 +2022,11 @@ public sealed class BankPaymentDecisionService(
     /// (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>, satır hâlleri KVKK'nınki): önerilen kişinin kalan bağı yoksa öneri
     /// boşalır, soruda nedenler önerisiz alt kümeye iner ve revizyon +1 (bayat ekranın "Evet"i 409 <c>stale</c>, kişiye yanlış bir banka
     /// ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Kalan bağ kümesi sarmadan sonra veritabanında kalan bağlardır:
-    /// ezme kollarında kural yeni çift öğretilmeden önce koştuğu için yeni müşteriyi o anda var olmayan bir bağdan öneren satır da
-    /// boşalır. Bu bilerek böyledir: böyle bir satırın önerisi zaten silinmiş bir bağdan gelir, bayattır (yeni çiftten öneriyi ancak yeni
-    /// bir değerlendirme doğurur). Önerisiz satır seçilmez: IBAN'dan türeyen kanıtı ve soruda ondan doğan uyarı kalır (KVKK'nın önerisiz
+    /// <see cref="IbanBondPersons"/> veritabanından okur, izleyicide bekleyen eklenmiş çifti görmez. Bu yüzden ezme kollarında yeni
+    /// müşteriyi o anda var olmayan bir bağdan öneren satır da boşalır. Kural ezme kollarında yeni çift öğretilmeden önce koşar, ama bu
+    /// sonucu sıra belirlemez: çift önce öğretilseydi de kaydedilmemiş olduğu için sayılmazdı. Bu bilerek böyledir: böyle bir satırın
+    /// önerisi zaten silinmiş bir bağdan gelir, bayattır (yeni çiftten öneriyi ancak yeni bir değerlendirme doğurur). Önerisiz satır
+    /// seçilmez: IBAN'dan türeyen kanıtı ve soruda ondan doğan uyarı kalır (KVKK'nın önerisiz
     /// kolu burada koşmaz). Eşzamanlı değerlendirmeye karşı bir pencere kalır: kararın commit'inden önce silinen bağı okuyup satırını
     /// kararın okumasından sonra commit eden değerlendirme o kişiyi önerir (gerekçeler ve kalan pencere
     /// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen yalnız geri çekildi; aynı müşteriye

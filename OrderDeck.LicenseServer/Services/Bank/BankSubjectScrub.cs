@@ -242,9 +242,10 @@ public static class BankSubjectScrub
     /// almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez değerlendirilen havale kişiyi "IBAN hafızası" ile, uyarısız
     /// önerir; bayat ekrandan verilecek "Evet" o kişiye yanlış bir banka ödemesi yazardı). Karar servisi bunu izi saran iki ilkelin
     /// sonunda çağırır (<c>BankPaymentDecisionService.RewindDecisionIbanAsync</c>, <c>DisputeMissingTransactionIbanAsync</c>): yol kuralı
-    /// atlayamaz. Ezme kollarında çağrı yeni çift öğretilmeden önce gelir: kalan bağ kümesi sarmadan sonra veritabanında kalan
-    /// bağlardır, yeni müşteriyi o anda var olmayan bir bağdan öneren satırın önerisi silinmiş bir bağdan gelir ve boşalır. Yönetici
-    /// kaldırması (<c>PaymentMatchReconciler.UnmatchAsync</c>) kuralı kaldırmanın kaydında, yalnız karar katmanındaki satırlara uygular
+    /// atlayamaz. Ezme kollarında çağrı yeni çift öğretilmeden önce gelir. Kalan bağ kümesi sarmadan sonra veritabanında kalan
+    /// bağlardır: okuma veritabanınındır, kaydedilmemiş yeni çifti saymaz (sıra bunu belirlemez). Bu yüzden yeni müşteriyi o anda var
+    /// olmayan bir bağdan öneren satırın önerisi silinmiş bir bağdan gelir ve boşalır. Yönetici kaldırması
+    /// (<c>PaymentMatchReconciler.UnmatchAsync</c>) kuralı kaldırmanın kaydında, yalnız karar katmanındaki satırlara uygular
     /// (<paramref name="decisionLayerOnly"/>); kararsız (<c>None</c>) satır bugünkü yolda kalır, kural ona yazmaz (canlı veri
     /// değişmez; prod'da karar katmanı satırı yok). Bugünkü yol her kararsız satırı düzeltmez: kayıttan sonraki yeniden hesap ve
     /// telafi taramasının 2. aşaması yalnız yeniden hesap penceresindeki satırları alır
@@ -255,8 +256,11 @@ public static class BankSubjectScrub
     /// kalır. Silinen bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz.
     /// Sarılan hareketin satırı (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi yazımı belirler. Satırlar izlenerek
     /// okunur; olay yazılmaz. Önce satırlar okunur, kalan bağlar yalnız önerili satır varsa: önerili satırı olmayan özet (karar
-    /// katmanı satırı olmayan lisansta yönetici kaldırmasının her özeti) yalnız satır okumasına mal olur. Kaydetmez: çağıranın tek
-    /// SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
+    /// katmanı satırı olmayan lisansta yönetici kaldırmasının her özeti) yalnız satır okumasına mal olur. Satırın lisansı da süzülür:
+    /// satırı yazan her yol hareketin lisansını yazar, anlam değişmez; ama yönetici kaldırmasının okuması ancak bu koşulla
+    /// <c>(LicenseId, Decision)</c> indeksinde aranabilir, karar katmanı satırı olmayan lisansta hemen boş döner. Koşul olmasaydı lisans
+    /// yalnız hareket tarafında kalır (<c>CounterpartyIbanHash</c> indeksi yok), okuma lisansın bütün hareketlerini ya da bütün
+    /// lisansların o indeksini tarardı. Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
     /// <para><b>Önerisiz satır seçilmez.</b> KVKK'nın önerisiz kolu (önerisiz satırın IBAN'dan türeyen kanıtının boşalması) silinen
     /// kişinin izini temizler; geri almada silinecek kişi verisi yoktur, önerisiz soruda yanlış banka ödemesi tehlikesi de (yayıncı kişiyi
     /// kendisi seçer). Kol koşsaydı kalan bağların yine doğurduğu kanıtı (<c>iban-memory-shared:{n}</c>,
@@ -283,9 +287,12 @@ public static class BankSubjectScrub
     public static async Task<List<PaymentMatch>> RewoundBondProposalsAsync(LicenseDbContext db, Guid licenseId, string hash,
         Guid exceptTransactionId, DateTimeOffset now, bool decisionLayerOnly, CancellationToken ct)
     {
+        // Satırın lisansı da süzülür (özet): hareketinkiyle aynıdır, ama karar katmanı süzgeci ancak bu koşulla
+        // (LicenseId, Decision) indeksinde aranabilir. Gereksiz görünse de kaldırılmasın.
         var query = from m in db.PaymentMatches
                     join t in db.BankTransactions on m.BankTransactionId equals t.Id
-                    where t.LicenseId == licenseId && t.CounterpartyIbanHash == hash && t.Id != exceptTransactionId
+                    where m.LicenseId == licenseId && t.LicenseId == licenseId && t.CounterpartyIbanHash == hash
+                          && t.Id != exceptTransactionId
                     select m;
         // Yönetici kaldırması yalnız karar katmanına yazar (özet): süzgeç sorguda.
         if (decisionLayerOnly) query = query.Where(m => m.Decision != PaymentMatchDecision.None);
