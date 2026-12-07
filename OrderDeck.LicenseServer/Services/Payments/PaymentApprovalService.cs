@@ -124,7 +124,10 @@ public sealed class PaymentApprovalService
     /// alanları yazar; jeton (<c>Status</c>) çağıranın izlenen okumasının değeridir, kaydı çağıran yapar. Havale onayının "Bu dekontu
     /// onayla" kolu (<see cref="PaymentApprovalSource.BankHuman"/>, <see cref="Bank.BankPaymentDecisionService.ConfirmAsync"/>) ve
     /// düz dekont onayı (<see cref="PaymentApprovalSource.ReceiptHuman"/>,
-    /// <see cref="Bank.BankPaymentDecisionService.ApproveReceiptAsync"/>) çağırır.</summary>
+    /// <see cref="Bank.BankPaymentDecisionService.ApproveReceiptAsync"/>) çağırır. Karar işlemlerinde ("Bu dekontu onayla" ve banka
+    /// lisansında dekont onayının işlemli kaydı) ödemenin güncelleme anı kayıttan hemen önce yeniden damgalanır
+    /// (<c>BankPaymentDecisionService.StampPaymentsAtSave</c>; son inceleme bulgusu B2): orada onayın anından biraz sonradır. Canlı
+    /// dekont onaylarında (bankasız lisans; bayrağı kapalı, adaysız banka lisansı) ikisi eşittir.</summary>
     /// <param name="p">İzlenen ödeme.</param>
     /// <param name="tenant">Kiracı (lisans sahibi): <c>ApprovedByCustomerId</c>.</param>
     /// <param name="operatorId">Personel onayında personel, sahipte boş.</param>
