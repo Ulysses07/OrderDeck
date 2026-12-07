@@ -152,7 +152,8 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// kişinin kalan bağı yoksa soruda öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1 (bayat "Evet" 409 <c>stale</c>);
 /// kararlı satırda yalnız öneri, IBAN desteği ve kanıt boşalır; kişi başka bir bağla destekleniyorsa öneri kalır. Süzgeç sorgudadır:
 /// kararsız satır bugünkü yolda kalır (kayıttan sonraki yeniden hesap), kural ona yazmaz; prod'da karar katmanı satırı yok, canlı
-/// davranış değişmez. Durdurulmuş bağlantıda da koşar (yukarıda, "Durdurulmuş bağlantı"). Eşzamanlı değerlendirmeye karşı kalan pencere
+/// veri değişmez: bağ silen kaldırmaya özet başına yalnız süzgeçli satır okuması eklenir (önerili satır yoksa kalan bağlar okunmaz).
+/// Durdurulmuş bağlantıda da koşar (yukarıda, "Durdurulmuş bağlantı"). Eşzamanlı değerlendirmeye karşı kalan pencere
 /// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te belgeli (kaldırma karar kilidini almaz).</para>
 /// <para><b>Kişi düzeyi karşılaştırma (tasarım §2.4; S2b).</b> Önerinin dekontun ya da elle eşlemenin müşterisini gösterip
 /// göstermediği satırın sürümüne bağlıdır (<see cref="PaymentMatch.MatcherVersion"/>, <see cref="SameProposalPersonAsync"/>): kişi
@@ -642,9 +643,11 @@ public sealed class PaymentMatchReconciler
         }
         // Silinen bağdan türeyen karar katmanı önerileri bu kayıtta boşalır (son inceleme bulgusu C2; sınıf özeti, "Karar katmanı
         // kilidi"): kayıttan sonraki yeniden hesap kilitli satıra dokunmaz, bayat ekranın "Evet"i silinen bağın kişisine yanlış bir
-        // banka ödemesi yazardı. Yalnız karar katmanı satırları (süzgeç sorguda): kararsız satırları yeniden hesap düzeltir. Kaldırılan
-        // hareketin satırı seçilmez. Durdurulmuş bağlantıda da koşar: yalnız türemiş veriyi boşaltır, öğretmez (K-6). Yeniden denemede
-        // Discard bu satırları da ayırır (bütün PaymentMatch girdileri), deneme onları taze okur.
+        // banka ödemesi yazardı. Yalnız karar katmanı satırları (süzgeç sorguda): kararsız satır bugünkü yolda kalır (yeniden hesap
+        // yalnız penceresindekini alır, pencere dışındakine ne o ne bu kural dokunur). Önerili satır yoksa kalan bağlar okunmaz: karar
+        // katmanı satırı olmayan lisansta kaldırmaya yalnız süzgeçli okuma eklenir. Kaldırılan hareketin satırı seçilmez. Durdurulmuş
+        // bağlantıda da koşar: yalnız türemiş veriyi boşaltır, öğretmez (K-6). Yeniden denemede Discard bu satırları da ayırır (bütün
+        // PaymentMatch girdileri), deneme onları taze okur.
         foreach (var deletedHash in attempts.DeletedBonds)
             await BankSubjectScrub.RewoundBondProposalsAsync(_db, licenseId, deletedHash, tx.Id, now, decisionLayerOnly: true, ct);
         await _db.SaveChangesAsync(ct);
