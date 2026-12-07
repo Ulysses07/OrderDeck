@@ -19,6 +19,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// kopyadaki bağı asıl kayda sayar, kimlik kuralı o öneriyi bulmaz. Karar katmanındaki satırda da (madde 11, S3a): soru kalır,
 /// önerisiz sorulur; kimlik kuralının karar satırı S4'te. Elle eşleme denetimi: satır kalır, müşteriyi gösteren ayrıntı silinir
 /// (<see cref="ManualMatchAudits"/>).</para>
+/// <para>IBAN'dan türeyen öneri kuralını havale kararının geri alınması ve dekont bağının kaldırılması da kullanır
+/// (<see cref="RewoundBondProposalsAsync"/>; son inceleme bulgusu B3): kararla silinen bağın özetinden gelen öbür satırların önerisi
+/// aynı kuralla boşalır.</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -223,6 +226,35 @@ public static class BankSubjectScrub
                 if (IbanDerivedProposal(db, row.Match, remaining[row.Hash!], now) is { } target)
                     written.Add((row.Match, target));
         }
+        return written;
+    }
+
+    /// <summary>
+    /// <see cref="IbanDerivedProposal"/>'ın geri alma ve bağ kaldırma eşi (son inceleme bulgusu B3; kontrolcü kararı: tasarım §3'ün
+    /// "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, metni <c>docs(bank)</c> işinde). Havale onayının geri
+    /// alınması, dekont bağının kaldırılması ve hareketi silinmiş onayın geri alınması kararın IBAN bağını silebilir; aynı özetten gelen
+    /// öbür hareketlerin satırları önerilerini o bağdan almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez değerlendirilen
+    /// havale kişiyi "IBAN hafızası" ile, uyarısız önerir; bayat ekrandan verilecek "Evet" o kişiye ikinci, yanlış bir banka ödemesi
+    /// yazardı). Kural ve satır hâlleri KVKK silmesininkidir (<see cref="IbanDerivedProposalsAsync"/>'in seçimi: özetin bütün satırları;
+    /// kararsız ve kararlı kollar, soruda nedenler ve revizyon): önerilen kişi özetin silinmeden kalan bağlarının kişileri
+    /// (<see cref="RemainingBondMembersAsync"/>) arasında değilse öneri boşalır, kişi hâlâ başka bir bağla destekleniyorsa kalır. Silinen
+    /// bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz. Geri alınan hareketin satırı
+    /// (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi kuralı boşalttı. Satırlar izlenerek okunur; olay yazılmaz.
+    /// Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
+    /// </summary>
+    public static async Task<List<PaymentMatch>> RewoundBondProposalsAsync(LicenseDbContext db, Guid licenseId, string hash,
+        Guid exceptTransactionId, DateTimeOffset now, CancellationToken ct)
+    {
+        var remaining = await RemainingBondMembersAsync(db, licenseId, hash, new HashSet<Guid>(), ct);
+        var rows = await (from m in db.PaymentMatches
+                          join t in db.BankTransactions on m.BankTransactionId equals t.Id
+                          where t.LicenseId == licenseId && t.CounterpartyIbanHash == hash && t.Id != exceptTransactionId
+                          select m)
+            .ToListAsync(ct);
+        var written = new List<PaymentMatch>();
+        foreach (var row in rows)
+            if (IbanDerivedProposal(db, row, remaining, now) is not null)
+                written.Add(row);
         return written;
     }
 
