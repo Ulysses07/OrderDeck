@@ -19,10 +19,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// kopyadaki bağı asıl kayda sayar, kimlik kuralı o öneriyi bulmaz. Karar katmanındaki satırda da (madde 11, S3a): soru kalır,
 /// önerisiz sorulur; kimlik kuralının karar satırı S4'te. Elle eşleme denetimi: satır kalır, müşteriyi gösteren ayrıntı silinir
 /// (<see cref="ManualMatchAudits"/>).</para>
-/// <para>IBAN'dan türeyen öneri kuralını havale kararının geri alınması ve dekont bağının kaldırılması da kullanır
-/// (<see cref="RewoundBondProposalsAsync"/>; son inceleme bulgusu B3): kararla silinen bağın özetinden gelen öbür satırların önerisi
-/// aynı kuralla boşalır. Yalnız önerili satırlara uygulanır: önerisiz satırın IBAN'dan türeyen kanıtı ve soruda ondan doğan neden
-/// kalır.</para>
+/// <para>IBAN'dan türeyen öneri kuralını bir kararın IBAN izini saran yollar da kullanır (<see cref="RewoundBondProposalsAsync"/>; son
+/// inceleme bulguları B3 ve C1): havale kararının geri alınması, dekont bağının kaldırılması ve "Evet"in ya da "Bu dekontun
+/// havalesi"nin elle kararı ezmesi. Kararla silinen bağın özetinden gelen öbür satırların önerisi aynı kuralla boşalır; çağrı karar
+/// servisinde izi saran ilkelin içindedir, yol onu atlayamaz. Yalnız önerili satırlara uygulanır: önerisiz satırın IBAN'dan türeyen
+/// kanıtı ve soruda ondan doğan neden kalır.</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -231,17 +232,21 @@ public static class BankSubjectScrub
     }
 
     /// <summary>
-    /// <see cref="IbanDerivedProposal"/>'ın geri alma ve bağ kaldırma eşi (son inceleme bulgusu B3; kontrolcü kararı: tasarım §3'ün
-    /// "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, metni <c>docs(bank)</c> işinde). Havale onayının geri
-    /// alınması, dekont bağının kaldırılması ve hareketi silinmiş onayın geri alınması kararın IBAN bağını silebilir; aynı özetten gelen
-    /// öbür hareketlerin satırları önerilerini o bağdan almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez değerlendirilen
-    /// havale kişiyi "IBAN hafızası" ile, uyarısız önerir; bayat ekrandan verilecek "Evet" o kişiye ikinci, yanlış bir banka ödemesi
-    /// yazardı). Özetin önerili satırlarına KVKK silmesinin kuralı satır hâlleriyle uygulanır (kararsız ve kararlı kollar, soruda
-    /// nedenler ve revizyon; <see cref="IbanDerivedProposalsAsync"/>'inkiler): önerilen kişi özetin silinmeden kalan bağlarının kişileri
-    /// (<see cref="RemainingBondMembersAsync"/>) arasında değilse öneri boşalır, kişi hâlâ başka bir bağla destekleniyorsa kalır. Silinen
-    /// bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz. Geri alınan hareketin satırı
-    /// (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi kuralı boşalttı. Satırlar izlenerek okunur; olay yazılmaz.
-    /// Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
+    /// <see cref="IbanDerivedProposal"/>'ın, bir kararın IBAN izini saran yollardaki eşi (son inceleme bulguları B3 ve C1; kontrolcü
+    /// kararı: tasarım §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, ezme kollarını da kapsar; metni
+    /// <c>docs(bank)</c> işinde). Havale onayının geri alınması, dekont bağının kaldırılması, hareketi silinmiş onayın geri alınması ve
+    /// "Evet"in ya da "Bu dekontun havalesi"nin elle kararı başka müşteriye çevirerek ezmesi kararın IBAN bağını silebilir; aynı özetten
+    /// gelen öbür hareketlerin satırları önerilerini o bağdan almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez
+    /// değerlendirilen havale kişiyi "IBAN hafızası" ile, uyarısız önerir; bayat ekrandan verilecek "Evet" o kişiye yanlış bir banka
+    /// ödemesi yazardı). Karar servisi bunu izi saran iki ilkelin sonunda çağırır (<c>BankPaymentDecisionService.RewindDecisionIbanAsync</c>,
+    /// <c>DisputeMissingTransactionIbanAsync</c>): yol kuralı atlayamaz. Ezme kollarında çağrı yeni çift öğretilmeden önce gelir: kalan
+    /// bağ kümesi sarmadan sonra veritabanında kalan bağlardır, yeni müşteriyi o anda var olmayan bir bağdan öneren satırın önerisi
+    /// silinmiş bir bağdan gelir ve boşalır. Özetin önerili satırlarına KVKK silmesinin kuralı satır hâlleriyle uygulanır (kararsız ve
+    /// kararlı kollar, soruda nedenler ve revizyon; <see cref="IbanDerivedProposalsAsync"/>'inkiler): önerilen kişi özetin silinmeden
+    /// kalan bağlarının kişileri (<see cref="RemainingBondMembersAsync"/>) arasında değilse öneri boşalır, kişi hâlâ başka bir bağla
+    /// destekleniyorsa kalır. Silinen bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz.
+    /// Sarılan hareketin satırı (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi yazımı belirler. Satırlar izlenerek
+    /// okunur; olay yazılmaz. Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
     /// <para><b>Önerisiz satır seçilmez.</b> KVKK'nın önerisiz kolu (önerisiz satırın IBAN'dan türeyen kanıtının boşalması) silinen
     /// kişinin izini temizler; geri almada silinecek kişi verisi yoktur, önerisiz soruda yanlış banka ödemesi tehlikesi de (yayıncı kişiyi
     /// kendisi seçer). Kol koşsaydı kalan bağların yine doğurduğu kanıtı (<c>iban-memory-shared:{n}</c>,
@@ -255,8 +260,9 @@ public static class BankSubjectScrub
     /// tetiği; geri alma gibi yalnız paylaşımlı karar kilidini alır) silinmekte olan bağı geri almanın commit'inden önce okur, satırını
     /// geri almanın okumasından sonra commit ederse geri alma o satırı izsiz (ya da hiç) görmüş olur: satır silinmiş bağın kişisini
     /// "IBAN hafızası" ile önerir. Bu satırda bayat ekran güvencesi (409 <c>stale</c>) işlemez, ekran taze ama öneri bayattır; IBAN
-    /// durumunu da geri almanın commit'inden önce okuduysa <c>Disputed</c> nedeni çıkmaz (bağ kaldırma durumu hiç yazmaz). KVKK
-    /// silmesinin kuralında da aynı pencere var (silme karar kilidini almaz). Pencere dar. Kapatmak özet başına sıralama ister (ör. geri
+    /// durumunu da geri almanın commit'inden önce okuduysa <c>Disputed</c> nedeni çıkmaz (bağ kaldırma durumu hiç yazmaz). Ezme
+    /// kollarında da aynı pencere var (onlar da yalnız paylaşımlı karar kilidini alır). KVKK silmesinin kuralında da aynı pencere var
+    /// (silme karar kilidini almaz). Pencere dar. Kapatmak özet başına sıralama ister (ör. geri
     /// alma ve bağ kaldırma özetin IBAN durumu satırını her zaman değişmiş işaretler, <c>ConfirmIbanState</c>'in deseni; IBAN
     /// hafızasından öneri yazan değerlendirme aynı satırı izleyip işaretler).</para>
     /// </summary>

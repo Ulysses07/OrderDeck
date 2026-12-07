@@ -12,17 +12,21 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 
 /// <summary>
-/// Geri alma ve bağ kaldırma, sildikleri IBAN bağından türeyen öbür önerileri boşaltır (son inceleme bulgusu B3; kontrolcü kararı:
-/// tasarım §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, metni <c>docs(bank)</c> işinde). "Evet" C
-/// için çift öğretir; aynı özetin öbür havalesi (tetikle yeniden değerlendirilen ya da sonradan ilk kez değerlendirilen) C'yi "IBAN
-/// hafızası" ile, uyarısız önerir. Onay geri alınınca (dekont bağı kaldırılınca, hareketi silinmiş onay geri alınınca da) çift silinir;
-/// öneri satırda kalsaydı bayat ekrandan verilen "Evet" C'ye ikinci, yanlış bir banka ödemesi yazardı. Aynı kayıtta KVKK silmesinin
-/// kuralı uygulanır (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; kalan bağın kişileri <see cref="IbanBondPersons"/>'ın
+/// Bir kararın IBAN izini saran yollar (geri alma, bağ kaldırma, hareketi silinmiş onayın geri alınması; "Evet"in ve "Bu dekontun
+/// havalesi"nin elle kararı ezmesi) sildikleri IBAN bağından türeyen öbür önerileri boşaltır (son inceleme bulguları B3 ve C1;
+/// kontrolcü kararı: tasarım §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, ezme kollarını da kapsar;
+/// metni <c>docs(bank)</c> işinde; boşaltma izi saran ilkelin içinde). "Evet" C için çift öğretir; aynı özetin öbür havalesi (tetikle
+/// yeniden değerlendirilen ya da sonradan ilk kez değerlendirilen) C'yi "IBAN hafızası" ile, uyarısız önerir. Onay geri alınınca
+/// (dekont bağı kaldırılınca, hareketi silinmiş onay geri alınınca da) çift silinir; öneri satırda kalsaydı bayat ekrandan verilen
+/// "Evet" C'ye ikinci, yanlış bir banka ödemesi yazardı. Elle eşlemenin D için öğrettiği çift de, "Evet" ya da "Bu dekontun havalesi"
+/// elle kararı başka müşteriye çevirerek ezince silinir; ondan türeyen D önerisi aynı biçimde bayat kalırdı. Aynı kayıtta KVKK
+/// silmesinin kuralı uygulanır (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; kalan bağın kişileri <see cref="IbanBondPersons"/>'ın
 /// sayımıyla, silinen çift sayılmaz): öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1; bayat "Evet" 409 <c>stale</c>,
-/// yazım yok. C'nin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez. Önerisiz soruya
-/// dokunulmaz: IBAN'dan türeyen kanıtı, ondan doğan neden ve revizyonu kalır (tanım testi; KVKK'nın önerisiz kolu geri almada koşmaz).
-/// InMemory, üretimdeki grafikle (<see cref="BankServiceGraph"/>); lisans <c>enabled</c> tohumlanır (bayrak, <c>Since</c>, bağlantı,
-/// geçerli üretilmiş banka anahtarı). Kimlikler, özetler ve kullanıcı adları üretilir.
+/// yazım yok. Önerilen kişinin aynı özete başka bir bağı kalıyorsa (olağan kopyadaki bağ) öneri ve revizyon değişmez; aynı müşteriye
+/// verilen "Evet" izi sarmaz, kural koşmaz. Önerisiz soruya dokunulmaz: IBAN'dan türeyen kanıtı, ondan doğan neden ve revizyonu kalır
+/// (tanım testi; KVKK'nın önerisiz kolu geri almada koşmaz). InMemory, üretimdeki grafikle (<see cref="BankServiceGraph"/>); lisans
+/// <c>enabled</c> tohumlanır (bayrak, <c>Since</c>, bağlantı, geçerli üretilmiş banka anahtarı). Kimlikler, özetler ve kullanıcı adları
+/// üretilir.
 /// </summary>
 public sealed class BankRevertIbanProposalTests
 {
@@ -229,6 +233,122 @@ public sealed class BankRevertIbanProposalTests
                 $"önerisiz soruya dokunulmaz: kanıt, {reason} ve revizyon kalır");
     }
 
+    /// <summary>"Evet"in ezme kolu (son inceleme bulgusu C1; S3b planı Karar 2): T1 değerlendirmeden önce D'ye elle eşlenmiş eşleşmeyen
+    /// satırdır (karar anı dolu, dekontsuz), elle eşleme D/H çiftini öğretmiş. Sonra gelen T2 ilk değerlendirmesinde D'yi "IBAN
+    /// hafızası" ile önerir. T1'e C için "Evet" elle kararı ezer: izi kaldırma kuralıyla sarılır, D/H silinir, C/H öğretilir; T2'nin
+    /// önerisi aynı kayıtta boşalır, revizyon +1. T2'ye eski revizyonla "Evet" 409 <c>stale</c>: D'ye banka ödemesi, olay ve çift
+    /// yazılmaz. Düzeltmeden önce öneri kalıyor, bayat ekranın "Evet"i D'ye yanlış bir banka ödemesi yazıyordu.</summary>
+    [Fact]
+    public async Task Evet_elle_karari_ezince_silinen_cifte_dayanan_oneriyi_bosaltir_bayat_Evet_409()
+    {
+        using var kit = new Kit();
+        var now = DateTimeOffset.UtcNow;
+        var manual = kit.AddCustomer();
+        var chosen = kit.AddCustomer();
+        var hash = NewHash();
+        var overridden = kit.AddTx(now.AddHours(-2), hash);
+        kit.AddManualUnmatchedRow(overridden, manual);
+        var later = kit.AddTx(now.AddMinutes(-30), hash, amount: 250m);
+        (await kit.EvaluateAsync(later)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: yeni havale soru");
+        var before = await kit.RowAsync(later.Id);
+        ShouldBeIbanQuestion(before, manual, "ön koşul: yeni havale D'yi elle eşlemenin öğrettiği çiftten önerir");
+
+        (await kit.ConfirmAsync(overridden.Id, chosen, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.BondsAsync(hash)).Select(b => (b.WpfCustomerId, b.LearnedFrom, b.SourceBankTransactionId)).Should().Equal(
+            new[] { (chosen, IbanMemorySource.BankConfirm, (Guid?)overridden.Id) },
+            "ön koşul: elle kararın öğrettiği D/H silindi, C/H öğretildi");
+        await ShouldBeClearedAsync(kit, later, before);
+        await StaleConfirmShouldNotWriteAsync(kit, later, manual, before.DecisionRevision, hash);
+    }
+
+    /// <summary>"Bu dekontun havalesi"nin ezme kolu (son inceleme bulgusu C1; S3b planı Karar 2, 10): kurulum "Evet"in ezme kolununki.
+    /// T1'e müşterisi C olan onaylı, hiçbir harekete bağlanmamış aday dekontla "Bu dekontun havalesi" elle kararı ezer: D/H silinir,
+    /// gölge öğrenme C/H'yi öğretir (<c>HumanApproval</c>); T2'nin önerisi aynı kayıtta boşalır, revizyon +1; eski revizyonla "Evet" 409
+    /// <c>stale</c>, yazım yok.</summary>
+    [Fact]
+    public async Task Bu_dekontun_havalesi_elle_karari_ezince_silinen_cifte_dayanan_oneriyi_bosaltir_bayat_Evet_409()
+    {
+        using var kit = new Kit();
+        var now = DateTimeOffset.UtcNow;
+        var manual = kit.AddCustomer();
+        var chosen = kit.AddCustomer();
+        var hash = NewHash();
+        var overridden = kit.AddTx(now.AddHours(-2), hash);
+        kit.AddManualUnmatchedRow(overridden, manual);
+        var later = kit.AddTx(now.AddMinutes(-30), hash, amount: 250m);
+        (await kit.EvaluateAsync(later)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: yeni havale soru");
+        var before = await kit.RowAsync(later.Id);
+        ShouldBeIbanQuestion(before, manual, "ön koşul: yeni havale D'yi elle eşlemenin öğrettiği çiftten önerir");
+        var receipt = kit.AddApprovedReceipt(chosen, overridden.Amount, overridden.OccurredAt.AddMinutes(10));
+
+        (await kit.ConfirmAsync(overridden.Id, chosen, revision: 1, receipt.Id, PaymentStatus.Approved)).Decision
+            .Should().Be(PaymentMatchDecision.ClosedByReceipt, "ön koşul: Bu dekontun havalesi");
+
+        (await kit.BondsAsync(hash)).Select(b => (b.WpfCustomerId, b.LearnedFrom, b.SourceBankTransactionId)).Should().Equal(
+            new[] { (chosen, IbanMemorySource.HumanApproval, (Guid?)overridden.Id) },
+            "ön koşul: elle kararın öğrettiği D/H silindi, gölge öğrenme C/H'yi öğretti");
+        await ShouldBeClearedAsync(kit, later, before);
+        await StaleConfirmShouldNotWriteAsync(kit, later, manual, before.DecisionRevision, hash);
+    }
+
+    /// <summary>Ezme kolunun korunan kolu (koruma): D'nin aynı özete başka bir bağı da var (D'nin olağan kopyasında, başka bir havaleden,
+    /// T0'dan öğrenilmiş; zincir asıl kayda varır, <see cref="IbanBondPersons"/> onu D'ye sayar). T1'e C için "Evet" elle kararın
+    /// öğrettiği D/H'yi siler, ama kalan bağ D'yi destekler: T2'nin önerisi, nedenleri ve revizyonu değişmez (eşleştirici aynı bağla
+    /// aynı öneriyi yeniden üretirdi).</summary>
+    [Fact]
+    public async Task Evet_elle_karari_ezince_kisinin_kalan_bagi_onerisini_destekliyorsa_oneri_ve_revizyon_degismez()
+    {
+        using var kit = new Kit();
+        var now = DateTimeOffset.UtcNow;
+        var manual = kit.AddCustomer();
+        var copy = kit.AddCustomer(mergedInto: manual);
+        var chosen = kit.AddCustomer();
+        var hash = NewHash();
+        var teaching = kit.AddTx(now.AddDays(-5), hash);
+        kit.AddBond(copy, hash, IbanMemorySource.ManualMatch, now.AddDays(-5), sourceTx: teaching.Id);
+        var overridden = kit.AddTx(now.AddHours(-2), hash);
+        kit.AddManualUnmatchedRow(overridden, manual);
+        var later = kit.AddTx(now.AddMinutes(-30), hash, amount: 250m);
+        (await kit.EvaluateAsync(later)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: yeni havale soru");
+        var before = await kit.RowAsync(later.Id);
+        ShouldBeIbanQuestion(before, manual, "ön koşul: yeni havale D'yi IBAN hafızasıyla önerir");
+
+        (await kit.ConfirmAsync(overridden.Id, chosen, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.BondsAsync(hash)).Select(b => (b.WpfCustomerId, b.SourceBankTransactionId)).Should().BeEquivalentTo(new[]
+        {
+            (copy, (Guid?)teaching.Id), (chosen, (Guid?)overridden.Id),
+        }, "ön koşul: elle kararın öğrettiği D/H silindi, kopyadaki bağ kalır, C/H öğretildi");
+        (await kit.RowAsync(later.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction),
+            "kalan bağ D'yi destekliyor: öneri, nedenler ve revizyon değişmez");
+    }
+
+    /// <summary>Aynı müşteri (koruma; S3b planı Karar 2): T1'e D için "Evet" elle kararı başka müşteriye çevirmez, ize dokunulmaz: D/H
+    /// silinmez, "Evet"in kuralıyla yükselir. Bağ silinmediği için kural koşmaz: T2'nin önerisi, nedenleri ve revizyonu değişmez.</summary>
+    [Fact]
+    public async Task Evet_ayni_musteriye_verilince_iz_sarilmaz_oneri_ve_revizyon_degismez()
+    {
+        using var kit = new Kit();
+        var now = DateTimeOffset.UtcNow;
+        var manual = kit.AddCustomer();
+        var hash = NewHash();
+        var overridden = kit.AddTx(now.AddHours(-2), hash);
+        kit.AddManualUnmatchedRow(overridden, manual);
+        var later = kit.AddTx(now.AddMinutes(-30), hash, amount: 250m);
+        (await kit.EvaluateAsync(later)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: yeni havale soru");
+        var before = await kit.RowAsync(later.Id);
+        ShouldBeIbanQuestion(before, manual, "ön koşul: yeni havale D'yi elle eşlemenin öğrettiği çiftten önerir");
+
+        (await kit.ConfirmAsync(overridden.Id, manual, revision: 1)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+
+        (await kit.BondsAsync(hash)).Select(b => (b.WpfCustomerId, b.LearnedFrom, b.SourceBankTransactionId)).Should().Equal(
+            new[] { (manual, IbanMemorySource.BankConfirm, (Guid?)overridden.Id) },
+            "ön koşul: aynı müşteride iz sarılmaz, çift yükselir");
+        (await kit.RowAsync(later.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction),
+            "bağ silinmedi: öneri, nedenler ve revizyon değişmez");
+    }
+
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
     /// <summary>Satır C'yi "IBAN hafızası" ile öneren sorudur (karar anı ve dekont boş).</summary>
@@ -263,19 +383,20 @@ public sealed class BankRevertIbanProposalTests
             PaymentId = (Guid?)null,
         }, "silinen bağdan türeyen öneri boşalır: soru önerisiz sorulur, bayat ekranın revizyonu tutmaz");
 
-    /// <summary>Bayat ekrandan (öneri boşalmadan önceki revizyonla) C'ye "Evet": 409 <c>stale</c>; banka ödemesi, karar olayı ve çift
-    /// yazılmaz.</summary>
+    /// <summary>Bayat ekrandan (öneri boşalmadan önceki revizyonla) önerilmiş kişiye "Evet": 409 <c>stale</c>; banka ödemesi, karar olayı
+    /// ve çift yazılmaz (özetin bağları aynı kalır).</summary>
     private static async Task StaleConfirmShouldNotWriteAsync(Kit kit, BankTransaction tx, Guid customer, int shownRevision,
         string hash)
     {
         var events = (await kit.EventsAsync(tx.Id)).Count;
+        var bonds = await kit.BondsAsync(hash);
 
         (await kit.ConfirmAsync(tx.Id, customer, shownRevision)).Kind.Should().Be(BankDecisionReplyKind.Stale,
-            "bayat ekranın Evet'i C'ye ikinci banka ödemesi yazmaz");
+            "bayat ekranın Evet'i silinen bağın kişisine yanlış bir banka ödemesi yazmaz");
 
         (await kit.BankPaymentsAsync(tx.Id)).Should().BeEmpty("banka ödemesi yazılmaz");
         (await kit.EventsAsync(tx.Id)).Should().HaveCount(events, "karar olayı yazılmaz");
-        (await kit.BondsAsync(hash)).Should().BeEmpty("çift yeniden öğretilmez");
+        (await kit.BondsAsync(hash)).Should().BeEquivalentTo(bonds, o => o.Excluding(m => m.License), "çift yazılmaz");
     }
 
     /// <summary>
@@ -402,17 +523,42 @@ public sealed class BankRevertIbanProposalTests
             Db.SaveChanges();
         }
 
-        /// <summary>IBAN bağı (kaydeder), kurulma ve son doğrulama anı <paramref name="at"/>, öğreten havalesiz; Id'si döner.</summary>
-        public Guid AddBond(Guid customer, string hash, IbanMemorySource source, DateTimeOffset at)
+        /// <summary>IBAN bağı (kaydeder), kurulma ve son doğrulama anı <paramref name="at"/>; öğreten havale
+        /// <paramref name="sourceTx"/> (verilmezse yok). Id'si döner.</summary>
+        public Guid AddBond(Guid customer, string hash, IbanMemorySource source, DateTimeOffset at, Guid? sourceTx = null)
         {
             var id = Guid.NewGuid();
             Db.CustomerIbanMemories.Add(new CustomerIbanMemory
             {
                 Id = id, LicenseId = LicenseId, WpfCustomerId = customer, IbanHash = hash, IbanMasked = "TR..", LearnedFrom = source,
-                CreatedAt = at, LastConfirmedAt = at,
+                SourceBankTransactionId = sourceTx, CreatedAt = at, LastConfirmedAt = at,
             });
             Db.SaveChanges();
             return id;
+        }
+
+        /// <summary>Değerlendirmeden önce yöneticinin elle eşlediği, değerlendirmenin karar katmanına aldığı eşleşmeyen satır (kaydeder;
+        /// S3b planı Karar 2): <c>Unmatched</c>, önerisiz (<c>ManualOnly</c>), gerçek müşteri <paramref name="customer"/>, karar anı
+        /// (işlem anından 20 dakika sonra) ve IBAN işareti (işlem anı) dolu, dekont yok, revizyon 1; elle eşlemenin öğrettiği çift
+        /// (<c>ManualMatch</c>, öğreten havale bu hareket, kurulma anı karar anı, son doğrulama işlem anı).</summary>
+        public void AddManualUnmatchedRow(BankTransaction tx, Guid customer)
+        {
+            var decidedAt = tx.OccurredAt.AddMinutes(20);
+            Db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = tx.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.ManualOnly,
+                Layer = PaymentMatchLayer.None, Evidence = "no-signal", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                ActualWpfCustomerId = customer, DecidedAt = decidedAt, IbanConfirmedAt = tx.OccurredAt,
+                Decision = PaymentMatchDecision.Unmatched, DecisionRevision = 1, DecidedVia = BankDecisionSurface.Sink,
+                CreatedAt = tx.FetchedAt, UpdatedAt = decidedAt,
+            });
+            Db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = customer, IbanHash = tx.CounterpartyIbanHash!,
+                IbanMasked = "TR..", LearnedFrom = IbanMemorySource.ManualMatch, SourceBankTransactionId = tx.Id,
+                CreatedAt = decidedAt, LastConfirmedAt = tx.OccurredAt,
+            });
+            Db.SaveChanges();
         }
 
         /// <summary>Düz onayla onaylanmış, hiçbir harekete bağlanmamış dekont (kaydeder; <c>ReceiptHuman</c>).</summary>

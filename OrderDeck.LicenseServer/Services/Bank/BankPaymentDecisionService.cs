@@ -209,7 +209,8 @@ public enum BankEvaluationOutcome
 /// sürümü değiştiyse <c>stale</c> (Karar 5). Bütün sınamalar yazımdan öncedir; yazım tek SaveChanges'tedir (§4.1'in sırası, S3b
 /// planı Görev 8): (1) elle eşlenmiş <c>Unmatched</c> satırda (karar anı dolu, dekontsuz) önceki karar başka müşteri satırındaysa izi
 /// kaldırma kuralıyla sarılır (Karar 2; satır düzeyi, aynı kişinin öbür satırı da; öğretilen çift imhasız silinir, tazelenen geri
-/// çekilir, kalanı yoksa imha kaydıyla silinir), aynı satırda ize dokunulmaz; (2) banka satırı (<c>Source = Bank</c>,
+/// çekilir, kalanı yoksa imha kaydıyla silinir; silinen bağdan türeyen öbür öneriler boşalır: "Geri alma ve bağ kaldırma"daki
+/// "Silinen bağdan türeyen öneriler"), aynı satırda ize dokunulmaz; (2) banka satırı (<c>Source = Bank</c>,
 /// <c>Approved</c>, <c>BankHuman</c>, tutar ve ödeme anı hareketin, gönderen adı ve <c>PdfHash</c> boş,
 /// <c>ReferansNo = bank:{tx:N}:{n}</c>, n = 1 + o harekete yazılmış banka satırı, <c>Rejected</c> dahil; onaylayan kiracı, personelde
 /// personel; müşteri asıl kayıt; <c>ShopperId</c> kanıtla seçilen kayda çözülen ayrılmamış bağlantıların tek shopper'ı, yoksa ya da
@@ -261,7 +262,8 @@ public enum BankEvaluationOutcome
 /// dışlanan harekette öğretilmez), IBAN durumuna dokunulmaz: <c>BankConfirm</c> öğretseydi bağ kaldırmadan sonra yükseltme ve kalkan
 /// <c>Disputed</c> geri alınmış karardan kalırdı. Olayın türü <c>receipt-link</c>, seçilen istek yok; commit sonrası etki yok (dekontun
 /// onayı ve etkileri zaten oldu; yeni bağı taramanın 3. aşaması görür). İki kol da elle eşlenmiş satırda kararın müşterisi önceki
-/// kararınkinden farklıysa önceki kararın izini önce sarar (Karar 2).</para>
+/// kararınkinden farklıysa önceki kararın izini önce sarar (Karar 2) ve silinen bağdan türeyen öbür önerileri boşaltır ("Geri alma ve
+/// bağ kaldırma"daki "Silinen bağdan türeyen öneriler").</para>
 /// <para><b>Dekont onayı (tasarım §4.4, §2.7, §5.3; S3b planı Görev 10, Karar 9, 11; kontrolcü kararı K-10a).</b> Panelin dekont
 /// onayının yazımı (<see cref="ApproveReceiptAsync"/>; commit sonrası iş, etiket ve push'u <see cref="PaymentApprovalService"/> koşar,
 /// yalnız onayda). Düz dekont onayı <see cref="PaymentApprovalSource.ReceiptHuman"/> damgası yazar
@@ -316,12 +318,19 @@ public enum BankEvaluationOutcome
 /// yok), push yok. <c>ClosedByReceipt</c> satırda dekont bağı kaldırılır (§11.3): kaldırmanın kuralı (öğretilen sil, tazelenen geri
 /// sar, dekont açık gap'e), dekontun onayına ve tahsisine dokunulmaz, <c>Disputed</c> yazılmaz; satır <c>Unmatched</c>, olay türü
 /// <c>unlink</c>; personel penceresi satırın <c>DecidedAt</c>'inden. İki yolda da geri alınan satır <see cref="RefusalEvents"/>
-/// yüzünden kendiliğinden yeniden sorulmaz; yeniden onay "Evet"le, yeni revizyonla verilir (banka satırı <c>n+1</c>). Geri alma, bağ
-/// kaldırma ve hareketi silinmiş onayın geri alması bir IBAN bağını sildiyse, o bağdan türeyen öbür öneriler aynı kayıtta KVKK silmesinin
-/// kuralıyla boşalır (son inceleme bulgusu B3; kontrolcü kararı: tasarım §3'e dördüncü istisna, metni <c>docs(bank)</c> işinde):
-/// soru önerisiz kalır, revizyon artar, bayat ekranın "Evet"i 409 <c>stale</c> alır; kişinin başka bağı öneriyi destekliyorsa kalır.
-/// Önerisiz soruya dokunulmaz: IBAN'dan türeyen kanıtı ve ondan doğan uyarı kalır. Eşzamanlı değerlendirmeye karşı kalan pencere
-/// belgeli (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
+/// yüzünden kendiliğinden yeniden sorulmaz; yeniden onay "Evet"le, yeni revizyonla verilir (banka satırı <c>n+1</c>).
+/// <b>Silinen bağdan türeyen öneriler (son inceleme bulguları B3 ve C1; kontrolcü kararı: tasarım §3'e dördüncü istisna, ezme
+/// kollarını da kapsar; metni <c>docs(bank)</c> işinde).</b> Bir kararın IBAN izini saran iki ilkel bir IBAN bağını sildiyse, o bağdan
+/// türeyen öbür öneriler aynı kayıtta KVKK silmesinin kuralıyla boşalır: soru önerisiz kalır, revizyon artar, bayat ekranın "Evet"i
+/// 409 <c>stale</c> alır, silinen bağın kişisine yanlış bir banka ödemesi yazılmaz; kişinin başka bağı öneriyi destekliyorsa kalır.
+/// Boşaltma ilkellerin içinde, sonlarındadır (<see cref="ClearRewoundIbanProposalsAsync"/>): <see cref="RewindDecisionIbanAsync"/>'i
+/// dört yol çağırır ("Evet"in ve "Bu dekontun havalesi"nin elle kararı başka müşteriye çevirerek ezmesi, hareketi duran onayın geri
+/// alınması, bağ kaldırma), <see cref="DisputeMissingTransactionIbanAsync"/>'i hareketi silinmiş onayın geri alınması. IBAN izini saran
+/// hiçbir yol kuralı atlayamaz ya da iki kez koşturamaz. Ezme kollarında boşaltma yeni çift öğretilmeden önce koşar: kalan bağ kümesi
+/// sarmadan sonra veritabanında kalan bağlardır; yeni müşteriyi o anda var olmayan bir bağdan öneren satır da boşalır (önerisi
+/// silinmiş bir bağdan gelir, bayattır). Aynı müşteriye verilen "Evet" izi sarmaz, kural koşmaz. Önerisiz soruya dokunulmaz:
+/// IBAN'dan türeyen kanıtı ve ondan doğan uyarı kalır. Eşzamanlı değerlendirmeye karşı kalan pencere belgeli
+/// (<see cref="ClearRewoundIbanProposalsAsync"/>).</para>
 /// <para><b>Hareketi silinmiş onay (tasarım §11.2, §12, §13, §6 <c>revert</c>; S3b planı Görev 13, Karar 15).</b> Saklama işi (180.
 /// gün), hesap reddi, "Kaldır ve sil" ve hizmet sonu hareketi karar satırıyla birlikte siler, reddedilmez (§12). Ödemenin
 /// <c>BankTransactionId</c>'si ve olayın <c>TxId</c>'si FK'sız Guid'dir (§13): ödeme, tahsis, kargo adımı ve olay hareketsiz yaşar,
@@ -1299,9 +1308,11 @@ public sealed class BankPaymentDecisionService(
 
         // Elle eşlenmiş Unmatched satırın (karar anı dolu, dekontsuz) kararı başka müşteri satırındaysa izi önce kaldırma
         // kuralıyla sarılır (Karar 2; satır düzeyi, Karar 1: aynı kişinin öbür satırı da): başka kişide kalsaydı yeni kişinin çifti
-        // Shared yazardı. Aynı satırda ize dokunulmaz: çifti aşağıda "Evet"in kuralı yükseltir ya da tazeler.
+        // Shared yazardı. İlkel sildiği bağdan türeyen öbür önerileri de boşaltır, yeni çift öğretilmeden önce (B3, C1): bayat
+        // ekranın "Evet"i silinen bağın kişisine yanlış bir banka ödemesi yazmasın. Aynı satırda ize dokunulmaz (boşaltma da yok):
+        // çifti aşağıda "Evet"in kuralı yükseltir ya da tazeler.
         if (row.DecidedAt is not null && row.ActualWpfCustomerId != customer)
-            await RewindDecisionIbanAsync(tx, row, ManualDecisionOverriddenReason, destructionActor, ct);
+            await RewindDecisionIbanAsync(tx, row, ManualDecisionOverriddenReason, destructionActor, now, ct);
 
         Payment payment;
         if (receipt is null)
@@ -1397,8 +1408,9 @@ public sealed class BankPaymentDecisionService(
     /// (ödeme, tahsis ve adım yok; jeton tuttuktan sonra: yalnız gerçek istemci hatası). Kararın müşterisi dekontun çözülen müşterisi
     /// (bilinmiyorsa isteğin asıl kaydı), asıl kayda çözülür, silinmişse reddedilir. Satır <c>ClosedByReceipt</c> (dekont, gerçek
     /// müşteri, karar anı, durum, revizyon +1, yüzey), IBAN gölge öğrenmeyle, dekontun açık gap'i çözülür, <c>Confirmed</c> olayı (tür
-    /// <c>receipt-link</c>); dekonta dokunulmaz. Önceki elle kararın izi kararın müşterisi başkaysa önce sarılır (Karar 2). Yalnız
-    /// izleyiciye yazar; commit sonrası etki yok.</summary>
+    /// <c>receipt-link</c>); dekonta dokunulmaz. Önceki elle kararın izi kararın müşterisi başkaysa önce sarılır (Karar 2), silinen
+    /// bağdan türeyen öbür öneriler aynı ilkelde boşalır (<see cref="RewindDecisionIbanAsync"/>; B3, C1). Yalnız izleyiciye yazar;
+    /// commit sonrası etki yok.</summary>
     private async Task<BankDecisionReply> LinkReceiptAsync(BankTransaction tx, PaymentMatch row, ConfirmReceipt link,
         Guid requestCustomer, BankConfirmInput input, BankActor actor, string destructionActor, DateTimeOffset now,
         CancellationToken ct)
@@ -1416,9 +1428,10 @@ public sealed class BankPaymentDecisionService(
         var reeval = ReevaluatedProposal(row);
 
         // Elle eşlenmiş Unmatched satır: önceki kararın izi kaldırma kuralıyla önce sarılır (Karar 2); silinen çift aşağıdaki gölge
-        // öğrenmenin kişi sayımına girmez, başka kişide kalsaydı dekontun müşterisinin çifti çelişkiye düşerdi.
+        // öğrenmenin kişi sayımına girmez, başka kişide kalsaydı dekontun müşterisinin çifti çelişkiye düşerdi. İlkel sildiği bağdan
+        // türeyen öbür önerileri de boşaltır, gölge öğrenmeden önce (B3, C1). Aynı müşteride sarma ve boşaltma yok.
         if (row.DecidedAt is not null && row.ActualWpfCustomerId != customer)
-            await RewindDecisionIbanAsync(tx, row, ManualDecisionOverriddenReason, destructionActor, ct);
+            await RewindDecisionIbanAsync(tx, row, ManualDecisionOverriddenReason, destructionActor, now, ct);
 
         (row.Status, _) = await reconciler.HumanStatusAsync(row, customer, ct);
         row.Decision = PaymentMatchDecision.ClosedByReceipt;
@@ -1592,9 +1605,9 @@ public sealed class BankPaymentDecisionService(
                 "Banka kaynaklı ödeme satır okunduktan sonra değişti; geri alma taze satırla yeniden kurulur.");
         if (StaffWindowClosed(actor, payment.ApprovedAt, now)) return RevertBare(BankDecisionReplyKind.RevertWindow);
 
-        // IBAN (§11.2, Karar 13): öğretilen çift silinir, tazelenen geri çekilir (satırın müşterisi ve işareti boşalmadan önce);
-        // özet varsa koşulsuz Disputed, Shared kalır.
-        await RewindDecisionIbanAsync(tx, row, RevertDestructionReason, destructionActor, ct);
+        // IBAN (§11.2, Karar 13): öğretilen çift silinir, tazelenen geri çekilir (satırın müşterisi ve işareti boşalmadan önce),
+        // silinen bağdan türeyen öbür öneriler ilkelin içinde boşalır (B3, C1); özet varsa koşulsuz Disputed, Shared kalır.
+        await RewindDecisionIbanAsync(tx, row, RevertDestructionReason, destructionActor, now, ct);
         if (tx.CounterpartyIbanHash is { } hash) await DisputeIbanAsync(tx, hash, now, ct);
         ClearDecision(row, actor.Surface);
         return await RevertPaymentAsync(tx.LicenseId, tx.Id, payment, row, reason, requestId, actor, attempt, now, ct);
@@ -1670,8 +1683,11 @@ public sealed class BankPaymentDecisionService(
     /// silinmez ("Evet"in tazeleyip <c>BankConfirm</c>'e yükselttiği çift 180. günde silinmez, <c>Disputed</c>'sız kalsaydı aynı
     /// müşteriye otomatik onay doğabilirdi; §11.2 her geri almada <c>Disputed</c> ister). <c>memoryId</c> kalıcı işaretçi değildir
     /// (birleştirmenin tekilleştirmesi satırı silebilir): ikisi de yoksa özet bilinmez, <c>Disputed</c> yazılmaz. Özet olaya yazılmaz.
-    /// IBAN durumunun son havalesi çiftin son doğrulamasından (o özetten gelmiş bir havalenin işlem anı) ve yalnız ileri.
-    /// İzleyiciye yazar.</summary>
+    /// IBAN durumunun son havalesi çiftin son doğrulamasından (o özetten gelmiş bir havalenin işlem anı) ve yalnız ileri. Sonunda,
+    /// her yolda, silinen çiftten türeyen öbür öneriler aynı kayıtta boşalır (<see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme
+    /// bulguları B3 ve C1: kural IBAN izini saran ilkelin içinde, çağıran atlayamaz; hareketin satırı silinmiştir). Çift silinmediyse
+    /// (yalnız <c>memoryId</c>'nin özeti <c>Disputed</c> olduysa ya da özet bilinmiyorsa) silinen bağ yoktur, kural koşmaz. İzleyiciye
+    /// yazar.</summary>
     private async Task DisputeMissingTransactionIbanAsync(Guid licenseId, Guid txId, string destructionActor, DateTimeOffset now,
         CancellationToken ct)
     {
@@ -1685,27 +1701,34 @@ public sealed class BankPaymentDecisionService(
                 MissingTransactionRevertReason, DataDestruction.Triggers.Retention, destructionActor);
             foreach (var pair in taught.DistinctBy(m => m.IbanHash, StringComparer.Ordinal))
                 await DisputeIbanAsync(licenseId, pair.IbanHash, pair.LastConfirmedAt ?? pair.CreatedAt, now, ct);
-            return;
         }
-        var details = await db.BankDecisionEvents.AsNoTracking()
-            .Where(e => e.LicenseId == licenseId && e.TxId == txId && e.Action == BankDecisionActions.Confirmed)
-            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
-            .Select(e => e.DetailsJson)
-            .FirstOrDefaultAsync(ct);
-        if (details is null
-            || JsonSerializer.Deserialize<ConfirmedMemory>(details, DetailsJsonOptions)?.MemoryId is not { } memoryId)
-            return;
-        var marked = await db.CustomerIbanMemories.AsNoTracking()
-            .Where(m => m.LicenseId == licenseId && m.Id == memoryId)
-            .Select(m => new { m.IbanHash, ConfirmedAt = m.LastConfirmedAt ?? m.CreatedAt })
-            .FirstOrDefaultAsync(ct);
-        if (marked is not null) await DisputeIbanAsync(licenseId, marked.IbanHash, marked.ConfirmedAt, now, ct);
+        else
+        {
+            var details = await db.BankDecisionEvents.AsNoTracking()
+                .Where(e => e.LicenseId == licenseId && e.TxId == txId && e.Action == BankDecisionActions.Confirmed)
+                .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+                .Select(e => e.DetailsJson)
+                .FirstOrDefaultAsync(ct);
+            if (details is not null
+                && JsonSerializer.Deserialize<ConfirmedMemory>(details, DetailsJsonOptions)?.MemoryId is { } memoryId)
+            {
+                var marked = await db.CustomerIbanMemories.AsNoTracking()
+                    .Where(m => m.LicenseId == licenseId && m.Id == memoryId)
+                    .Select(m => new { m.IbanHash, ConfirmedAt = m.LastConfirmedAt ?? m.CreatedAt })
+                    .FirstOrDefaultAsync(ct);
+                if (marked is not null) await DisputeIbanAsync(licenseId, marked.IbanHash, marked.ConfirmedAt, now, ct);
+            }
+        }
+        // Silinen çiftten türeyen öbür öneriler aynı kayıtta boşalır (B3, C1): kural ilkelin içinde, hiçbir çağıran onu atlayamaz.
+        await ClearRewoundIbanProposalsAsync(licenseId, txId, now, ct);
     }
 
     /// <summary>Onayın geri alınmasının iki yolda ortak gövdesi (sınıf özeti, "Geri alma ve bağ kaldırma" ve "Hareketi silinmiş onay";
     /// Karar 13, 15): banka kaynaklı ödeme kilitli ve izlenerek okunmuş, IBAN izi ve (hareket duruyorsa) karar satırı yazılmış olarak
-    /// gelir. Önce IBAN izinin sildiği bağdan türeyen öbür öneriler boşalır (<see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme
-    /// bulgusu B3). "Aynı ödeme" dekontları açılır (<see cref="ReopenSameAsBankReceiptsAsync"/>; ödemenin kilitli okumasından SONRA); banka
+    /// gelir. IBAN izinin sildiği bağdan türeyen öbür öneriler de boşalmış gelir: boşaltma izi saran ilkelin içindedir
+    /// (<see cref="RewindDecisionIbanAsync"/> ya da <see cref="DisputeMissingTransactionIbanAsync"/>, ikisinin sonunda
+    /// <see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulguları B3 ve C1), burada yinelenmez. "Aynı ödeme" dekontları açılır
+    /// (<see cref="ReopenSameAsBankReceiptsAsync"/>; ödemenin kilitli okumasından SONRA); banka
     /// satırı <c>Rejected</c> (tek sabit metin, ret eden kiracı, <c>WrongCustomer</c>'da shopper boşalır; onayın alanları, hareket bağı
     /// ve <c>ReferansNo</c> kalır), "Evet" dekontu <c>Pending</c> (hareketten ayrılır, onay alanları boşalır); geri alınmamış tahsisler
     /// <c>ReversedAt</c> ve kapsam jetonları (<see cref="PaymentAllocationWriter.ReverseAsync"/>); açık kargo adımları <c>Reverting</c>
@@ -1718,9 +1741,8 @@ public sealed class BankPaymentDecisionService(
     private async Task<BankRevertReply> RevertPaymentAsync(Guid licenseId, Guid txId, Payment payment, PaymentMatch? row,
         BankRevertReason reason, Guid requestId, BankActor actor, RevertAttempt attempt, DateTimeOffset now, CancellationToken ct)
     {
-        // IBAN izi iki yolda da sarıldı (RewindDecisionIbanAsync ya da DisputeMissingTransactionIbanAsync): silinen bağdan türeyen
-        // öbür öneriler aynı kayıtta boşalır (B3).
-        await ClearRewoundIbanProposalsAsync(licenseId, txId, now, ct);
+        // IBAN izi ve onun sildiği bağdan türeyen öbür önerilerin boşalması iki yolda da ilkelin içinde yapıldı
+        // (RewindDecisionIbanAsync ya da DisputeMissingTransactionIbanAsync; B3, C1): burada yinelenmez.
         var reopened = await ReopenSameAsBankReceiptsAsync(licenseId, payment.Id, now, ct);
         var shopperBefore = payment.ShopperId;
         var bankRow = payment.Source == PaymentSource.Bank;
@@ -1778,8 +1800,9 @@ public sealed class BankPaymentDecisionService(
     /// (<see cref="PaymentMatchReconciler.ReturnPaymentsToGapsAsync"/>), onayına ve tahsisine dokunulmaz. IBAN durumu yazılmaz
     /// (<c>Disputed</c> yok: dekont bağının kaldırılması bir kişi önerisinin reddi değil; <c>ClosedByReceipt</c> yazan hiçbir yol ona
     /// dokunmaz, Karar 10). Satır <c>Unmatched</c>, olay <c>Reverted</c> türü <c>unlink</c> (<see cref="RefusalEvents"/> onu tanır:
-    /// satır kendiliğinden yeniden sorulmaz). Silinen bağdan türeyen öbür öneriler aynı kayıtta boşalır
-    /// (<see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulgusu B3). Commit sonrası etki yok. Yalnız izleyiciye yazar.</summary>
+    /// satır kendiliğinden yeniden sorulmaz). Silinen bağdan türeyen öbür öneriler aynı kayıtta, izi saran ilkelin içinde boşalır
+    /// (<see cref="RewindDecisionIbanAsync"/>, sonunda <see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulguları B3 ve C1).
+    /// Commit sonrası etki yok. Yalnız izleyiciye yazar.</summary>
     private async Task<BankRevertReply> UnlinkReceiptAsync(BankTransaction tx, PaymentMatch row, BankRevertReason reason,
         Guid requestId, BankActor actor, string destructionActor, DateTimeOffset now, CancellationToken ct)
     {
@@ -1791,11 +1814,10 @@ public sealed class BankPaymentDecisionService(
                 .Select(p => new { p.Status, p.WpfCustomerId })
                 .FirstOrDefaultAsync(ct)
             : null;
-        await RewindDecisionIbanAsync(tx, row, UnlinkDestructionReason, destructionActor, ct);
+        // Kaldırmanın kuralı; silinen bağdan türeyen öbür öneriler ilkelin içinde boşalır (B3, C1).
+        await RewindDecisionIbanAsync(tx, row, UnlinkDestructionReason, destructionActor, now, ct);
         if (receiptId is { } linked) await reconciler.ReturnPaymentsToGapsAsync(tx.LicenseId, [linked], ct);
         ClearDecision(row, actor.Surface);
-        // Silinen bağdan türeyen öbür öneriler aynı kayıtta boşalır (B3).
-        await ClearRewoundIbanProposalsAsync(tx.LicenseId, tx.Id, now, ct);
 
         // Dekontun hâli değişmez (onaylıdır; bağın dekontu bulunamazsa da onaylı sayılır: bağ yalnız onaylı dekonta kurulur).
         var status = receipt?.Status ?? PaymentStatus.Approved;
@@ -1959,17 +1981,22 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Bir kararın IBAN izini kaldırma kuralıyla sarar (<c>PaymentMatchReconciler</c>'ın kaldırma kuralı; S3b planı Karar 2,
-    /// 13 ve 14; "Evet"in elle kararı ezmesi, onayın geri alınması ve dekont bağının kaldırılması kullanır, <see cref="RevertAsync"/>):
-    /// bu havalenin öğrettiği çift (<c>SourceBankTransactionId</c>)
-    /// imhasız silinir (tasarım §3: iptal bayrağı değil, silme); kararın işaretinin tazelediği, başka havalenin öğrettiği çiftin süresi
-    /// kalan doğrulamalara geri çekilir, kalan yoksa imha kaydıyla silinir (<see cref="PaymentMatchReconciler.RewindIbanConfirmationsAsync"/>;
-    /// tetik <c>retention</c>, yapan <paramref name="destructionActor"/>); kararın işareti (<c>IbanConfirmedAt</c>) boşalır. K-6 satır
-    /// düzeyindedir (Karar 1): çift, kararın satırının (<c>ActualWpfCustomerId</c>) çiftidir. Satırın müşterisi ve işareti
-    /// değiştirilmeden önce çağrılır. <c>Disputed</c> yazmaz (çağıranın kararı). Silinen çift izleyicide <c>Deleted</c>'dır: aynı
-    /// denemenin kişi sayımı onu saymaz (<see cref="IbanBondPersons"/>). İzleyiciye yazar, kaydetmez.</summary>
+    /// 13 ve 14). Dört yol kullanır: "Evet"in ve "Bu dekontun havalesi"nin elle kararı ezmesi (<see cref="ConfirmAsync"/>), hareketi duran
+    /// onayın geri alınması ve dekont bağının kaldırılması (<see cref="RevertAsync"/>). Bu havalenin öğrettiği çift
+    /// (<c>SourceBankTransactionId</c>) imhasız silinir (tasarım §3: iptal bayrağı değil, silme); kararın işaretinin tazelediği, başka
+    /// havalenin öğrettiği çiftin süresi kalan doğrulamalara geri çekilir, kalan yoksa imha kaydıyla silinir
+    /// (<see cref="PaymentMatchReconciler.RewindIbanConfirmationsAsync"/>; tetik <c>retention</c>, yapan <paramref name="destructionActor"/>);
+    /// kararın işareti (<c>IbanConfirmedAt</c>) boşalır. K-6 satır düzeyindedir (Karar 1): çift, kararın satırının
+    /// (<c>ActualWpfCustomerId</c>) çiftidir. Sarma bir bağı sildiyse o bağdan türeyen öbür öneriler burada, aynı kayıtta boşalır
+    /// (<see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulguları B3 ve C1; hareketin satırı seçilmez): kural IBAN izini saran
+    /// ilkelin içindedir, onu çağıran hiçbir yol atlayamaz. Ezme kollarında boşaltma yeni çift öğretilmeden ÖNCE koşar ("Evet"te
+    /// <see cref="PaymentMatchReconciler.ConfirmIbanAsync"/>, "Bu dekontun havalesi"nde <see cref="LearnReceiptIbanAsync"/>). Satırın
+    /// müşterisi ve işareti değiştirilmeden önce çağrılır. <c>Disputed</c> yazmaz (çağıranın kararı). Silinen çift izleyicide
+    /// <c>Deleted</c>'dır: aynı denemenin kişi sayımı onu saymaz (<see cref="IbanBondPersons"/>). İzleyiciye yazar, kaydetmez.</summary>
     /// <param name="reason">İmha kaydının ölçütündeki gerekçe.</param>
+    /// <param name="now">Kararın anı: boşalan önerilerin güncelleme anı.</param>
     private async Task RewindDecisionIbanAsync(BankTransaction tx, PaymentMatch row, string reason, string destructionActor,
-        CancellationToken ct)
+        DateTimeOffset now, CancellationToken ct)
     {
         var learned = await db.CustomerIbanMemories
             .Where(m => m.LicenseId == tx.LicenseId && m.SourceBankTransactionId == tx.Id)
@@ -1979,21 +2006,29 @@ public sealed class BankPaymentDecisionService(
         await reconciler.RewindIbanConfirmationsAsync([(row, tx)], t => t.Id == removedId, reason,
             DataDestruction.Triggers.Retention, destructionActor, ct);
         row.IbanConfirmedAt = null;
+        // Silinen bağdan türeyen öbür öneriler aynı kayıtta boşalır (B3, C1): kural ilkelin içinde, hiçbir çağıran onu atlayamaz.
+        await ClearRewoundIbanProposalsAsync(tx.LicenseId, tx.Id, now, ct);
     }
 
-    /// <summary>Bu denemenin sildiği IBAN bağından türeyen öbür önerilerin boşalması (son inceleme bulgusu B3; kontrolcü kararı: tasarım
-    /// §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, geri alma ve bağ kaldırma; metni
-    /// <c>docs(bank)</c> işinde). Kararın IBAN izinin sarılması (<see cref="RewindDecisionIbanAsync"/>; hareketi silinmiş onayda
-    /// <see cref="DisputeMissingTransactionIbanAsync"/>) bir bağı sildiyse (izleyicide silinmek üzere işaretli; sarılan kararın bağı
-    /// hareketin özetindedir), o özetin öbür önerili satırlarına KVKK silmesinin öneri kuralı aynı kayıtta uygulanır
+    /// <summary>IBAN izini saran ilkelin sildiği bağdan türeyen öbür önerilerin boşalması (son inceleme bulguları B3 ve C1; kontrolcü
+    /// kararı: tasarım §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna: geri alma, bağ kaldırma ve
+    /// "Evet"in ya da "Bu dekontun havalesi"nin elle kararı ezmesi; metni <c>docs(bank)</c> işinde). Yalnız iki ilkel, sonlarında çağırır:
+    /// <see cref="RewindDecisionIbanAsync"/> (ezme kolları, hareketi duran onayın geri alınması, bağ kaldırma) ve hareketi silinmiş
+    /// onayda <see cref="DisputeMissingTransactionIbanAsync"/>. Kural böylece IBAN izini saran her yolda koşar; çağıran onu ne atlayabilir
+    /// ne iki kez çağırır. İlkel bir bağı sildiyse (izleyicide silinmek üzere işaretli; sarılan kararın bağı hareketin özetindedir), o
+    /// özetin öbür önerili satırlarına KVKK silmesinin öneri kuralı aynı kayıtta uygulanır
     /// (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>, satır hâlleri KVKK'nınki): önerilen kişinin kalan bağı yoksa öneri
-    /// boşalır, soruda nedenler önerisiz alt kümeye iner ve revizyon +1 (bayat ekranın "Evet"i 409 <c>stale</c>, kişiye ikinci yanlış
-    /// banka ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Önerisiz satır seçilmez: IBAN'dan türeyen kanıtı ve
-    /// soruda ondan doğan uyarı kalır (KVKK'nın önerisiz kolu burada koşmaz). Eşzamanlı değerlendirmeye karşı bir pencere kalır: geri
-    /// almanın commit'inden önce silinen bağı okuyup satırını geri almanın okumasından sonra commit eden değerlendirme o kişiyi
-    /// önerir (gerekçeler ve kalan pencere <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen
-    /// yalnız geri çekildi) kural koşmaz: bağ yaşıyor, öneri bayat değil (KVKK silmesi de kuralı yalnız silinen bağın özetine uygular).
-    /// Geri alınan hareketin satırı seçilmez; olay yazılmaz. İzleyiciye yazar.</summary>
+    /// boşalır, soruda nedenler önerisiz alt kümeye iner ve revizyon +1 (bayat ekranın "Evet"i 409 <c>stale</c>, kişiye yanlış bir banka
+    /// ödemesi yazılmaz); kişi başka bir bağla destekleniyorsa öneri kalır. Kalan bağ kümesi sarmadan sonra veritabanında kalan bağlardır:
+    /// ezme kollarında kural yeni çift öğretilmeden önce koştuğu için yeni müşteriyi o anda var olmayan bir bağdan öneren satır da
+    /// boşalır. Bu bilerek böyledir: böyle bir satırın önerisi zaten silinmiş bir bağdan gelir, bayattır (yeni çiftten öneriyi ancak yeni
+    /// bir değerlendirme doğurur). Önerisiz satır seçilmez: IBAN'dan türeyen kanıtı ve soruda ondan doğan uyarı kalır (KVKK'nın önerisiz
+    /// kolu burada koşmaz). Eşzamanlı değerlendirmeye karşı bir pencere kalır: kararın commit'inden önce silinen bağı okuyup satırını
+    /// kararın okumasından sonra commit eden değerlendirme o kişiyi önerir (gerekçeler ve kalan pencere
+    /// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te). Bağ silinmediyse (tazelenen yalnız geri çekildi; aynı müşteriye
+    /// "Evet" izi hiç sarmaz) kural koşmaz: bağ yaşıyor, öneri bayat değil (KVKK silmesi de kuralı yalnız silinen bağın özetine uygular).
+    /// Sarılan hareketin satırı (<paramref name="revertedTxId"/>) seçilmez: onu kararın kendi yazımı belirler. Olay yazılmaz. İzleyiciye
+    /// yazar.</summary>
     private async Task ClearRewoundIbanProposalsAsync(Guid licenseId, Guid revertedTxId, DateTimeOffset now, CancellationToken ct)
     {
         var hashes = db.ChangeTracker.Entries<CustomerIbanMemory>()
