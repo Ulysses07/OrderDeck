@@ -52,16 +52,6 @@ public sealed class BankModelTests
     }
 
     [Fact]
-    public void CustomerIbanMemory_lisans_icinde_iban_hash_tekil()
-    {
-        using var db = NewDb();
-        var et = db.Model.FindEntityType(typeof(CustomerIbanMemory))!;
-        et.GetIndexes().Should().Contain(i => i.IsUnique
-            && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "LicenseId", "IbanHash" }),
-            "bir IBAN aynı anda tek müşteriye ait olabilir");
-    }
-
-    [Fact]
     public void Ham_iban_alani_yok_yalniz_hash_ve_maske()
     {
         using var db = NewDb();
@@ -322,11 +312,13 @@ public sealed class BankModelTests
         (l.BankQuestionsEnabled, l.BankAutoApproveEnabled, l.BankQuestionsSince).Should().Be((false, false, (DateTimeOffset?)null));
     }
 
+    /// <summary>Bir IBAN birden çok kişiye bağlanabilir (spec 2026-10-10 §2.5): tekil olan yalnız (lisans, özet, müşteri). Dar
+    /// (LicenseId, IbanHash) tekili S3b göçüyle (<c>BankSharedIbanS3b</c>) düştü.</summary>
     [Fact]
-    public void CustomerIbanMemory_dar_tekil_yaninda_lisans_ozet_musteri_de_tekil() =>
+    public void CustomerIbanMemory_tekil_yalniz_lisans_ozet_musteri() =>
         DesignModel().FindEntityType(typeof(CustomerIbanMemory))!.GetIndexes().Where(i => i.IsUnique)
             .Select(i => string.Join(",", i.Properties.Select(p => p.Name)))
-            .Should().BeEquivalentTo("LicenseId,IbanHash", "LicenseId,IbanHash,WpfCustomerId"); // dar olan S3b'de düşer
+            .Should().ContainSingle().Which.Should().Be("LicenseId,IbanHash,WpfCustomerId");
 
     [Fact]
     public void Karar_olayinin_tek_FKsi_lisans_ve_RequestId_tekil_degil()
@@ -409,6 +401,13 @@ public sealed class BankModelTests
             "([Kind] = N'Payment' AND [PaymentId] IS NOT NULL) OR ([Kind] <> N'Payment' AND [PaymentId] IS NULL)");
         et.GetIndexes().Should().Contain(i => i.Properties.Select(p => p.Name).SequenceEqual(new[] { "LicenseId", "ExpectationId" }));
     }
+
+    /// <summary>Geri alma jetonu (S3b planı Karar 17, 20): aynı tahsisi geri alan iki yol satırda çarpışır; özgün değer boştur,
+    /// kazanan doldurur. Başka alan jeton değildir.</summary>
+    [Fact]
+    public void Tahsisin_geri_alma_ani_eszamanlilik_jetonu() =>
+        DesignModel().FindEntityType(typeof(PaymentExpectationAllocation))!.GetProperties().Where(p => p.IsConcurrencyToken)
+            .Select(p => p.Name).Should().ContainSingle().Which.Should().Be(nameof(PaymentExpectationAllocation.ReversedAt));
 
     [Fact]
     public void Kargo_adimi_odeme_musteri_basina_tek_acik_kapanan_ve_cozulen_engellemez()

@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -76,7 +77,10 @@ public sealed class PanelPaymentsShadowReconcileTests : IClassFixture<ApiFactory
     }
 
     /// <param name="withShopper">Dekont bir shopper'dan: onay sonrası etiket adımı telefonu istek jetonuyla sorgular.</param>
-    private static async Task<(HttpClient Client, Guid PaymentId)> SeedAsync(ApiFactory factory, bool withShopper = false)
+    /// <param name="lisans">Lisansın banka hâli: <c>bankasiz</c> (bağlantısız, <c>Since</c>'siz), <c>kapali-banka</c> (bağlantılı ve
+    /// <c>Since</c>'li, bayrak kapalı: prod'daki banka lisansı) ya da <c>enabled</c> (bayrak da açık). Banka kaynaklı aday yok.</param>
+    private static async Task<(HttpClient Client, Guid PaymentId)> SeedAsync(ApiFactory factory, bool withShopper = false,
+        string lisans = "bankasiz")
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
         using var scope = factory.Services.CreateScope();
@@ -85,8 +89,15 @@ public sealed class PanelPaymentsShadowReconcileTests : IClassFixture<ApiFactory
         var license = new License
         {
             Id = Guid.NewGuid(), LicenseKey = "LDK-REC-" + Guid.NewGuid().ToString("N"), CustomerId = customerId, SkuCode = "STD",
-            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30),
+            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = lisans == "enabled",
+            BankQuestionsSince = lisans == "bankasiz" ? null : now.AddDays(-3),
         };
+        if (lisans != "bankasiz")
+            db.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = license.Id, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+                Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+            });
         DomainShopper? shopper = withShopper
             ? new DomainShopper
             {
@@ -116,10 +127,15 @@ public sealed class PanelPaymentsShadowReconcileTests : IClassFixture<ApiFactory
             .Where(j => j.Value.Job.Type == typeof(PaymentMatchReconcileJob) && j.Value.Job.Args.Contains((object)paymentId))
             .Select(j => j.Value).ToList();
 
-    [Fact]
-    public async Task Onay_golge_bagdastirma_isini_gecikmeli_bir_kez_zamanlar()
+    /// <summary>Bankasız lisansta ve adaysız banka lisansında (bayrak kapalı ya da açık; S3b planı Karar 11 g, Review Focus 5) dekont
+    /// onayı işi bugünkü gibi gecikmeli bir kez zamanlar; ikinci onay 409, iş yinelenmez.</summary>
+    [Theory]
+    [InlineData("bankasiz")]
+    [InlineData("kapali-banka")]
+    [InlineData("enabled")]
+    public async Task Onay_golge_bagdastirma_isini_gecikmeli_bir_kez_zamanlar(string lisans)
     {
-        var (client, paymentId) = await SeedAsync(_factory);
+        var (client, paymentId) = await SeedAsync(_factory, lisans: lisans);
         var before = DateTime.UtcNow;
 
         var resp = await client.PostAsync($"/api/panel/payments/{paymentId}/approve", null);

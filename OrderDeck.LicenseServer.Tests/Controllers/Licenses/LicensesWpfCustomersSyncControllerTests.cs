@@ -1,10 +1,14 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Shoppers;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -2068,6 +2072,121 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
         (await PaymentAsync(viaActive)).WpfCustomerId.Should().Be(other, "başka kayda bağlı dekont");
     }
 
+    /// <summary>Banka havalesi onayı S3b planı Karar 22: kanıt kaybı yalnız dekontu boşaltır. Shopper'ın geçici satıra bağlı
+    /// dekontu ve onaylı banka satırı (Source = Bank: havaleye verilen "Evet"in müşterisi) var; bağlantı yayıncının telefonunu
+    /// kanıtlayamayıp düşünce dekont müşterisiz kalır, banka satırının müşterisi insan kararınındır, kalır: kendi Id'siyle yazımda
+    /// S'de, devralmada birleştiricinin çevirdiği W'de. UpdatedAt (payments/since imleci) ve Status değişmez. InMemory izlenen
+    /// boşaltmayı sınar; kayıttan sonraki küme UPDATE'i gerçek SQL Server'da (<see cref="WpfCustomerSyncRetryTests"/>).</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Kanit_kaybi_yalniz_dekontu_bosaltir_banka_satiri_kalir(bool takeover)
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var username = $"u-{Guid.NewGuid():N}";
+        var s = await SeedProvisionalAsync(licenseId, username);
+        var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var receipt = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at);
+        var bank = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, at, PaymentStatus.Approved, PaymentSource.Bank);
+        var target = takeover ? Guid.NewGuid() : s.ProjectionId;
+
+        await PostAsync(client, licenseId, BroadcasterItem(2, target, username, "Yayıncının Kaydı", NewPhone()));
+
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull("bağlantı yayıncının telefonunu kanıtlamıyor");
+        var cut = await PaymentAsync(receipt);
+        cut.WpfCustomerId.Should().BeNull("dekontun müşterisi kanıtı düşen bağdan geldi");
+        var kept = await PaymentAsync(bank);
+        kept.WpfCustomerId.Should().Be(target, "banka satırının müşterisi insan kararınındır, kanıt kaybı dokunmaz");
+        (cut.Status, kept.Status).Should().Be((PaymentStatus.Pending, PaymentStatus.Approved), "Status jetondur, dokunulmaz");
+        (cut.UpdatedAt, kept.UpdatedAt).Should().Be((at, at), "payments/since imleci UpdatedAt'tir");
+    }
+
+    /// <summary>SQL Server'ın kilitlenme kurbanı hatası (1205), varsayılan yürütme stratejisinin sardığı biçimde:
+    /// EnableRetryOnFailure yokken geçici hata DbUpdateException olarak değil, InvalidOperationException'a sarılı gelir.</summary>
+    private static InvalidOperationException DeadlockVictim() => new("geçici hata",
+        new DbUpdateException("kayıt düştü", SqlExceptionFactory.Create(1205, "kilitlenme kurbanı")));
+
+    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu: kilitlenme). Kesme olan partide kayıt ve küme UPDATE'i tek işlemdedir;
+    /// işlem bağlantının X kilidini tutarken Payments'ta U kilidi ister, gönderimin denetimi ters sırayla kilitler: kurban olursa
+    /// (1205) parti taze okumayla BİR kez yeniden uygulanır, yeniden deneme de düşerse 409 sync-conflict ve izleyici boş. Kesme
+    /// olmayan parti bugünkü gibidir: kilitlenmeyi yeniden denemez, hata yukarı çıkar. InMemory'de işlem ve küme UPDATE'i yok;
+    /// kurban yapay (kayıt kancası).</summary>
+    [Fact]
+    public async Task Kesmeli_partide_kilitlenme_bir_kez_yeniden_denenir_ikincide_409_kesmesizde_denenmez()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var url = $"/api/v1/licenses/{licenseId}/wpf-customers/sync";
+        var accessor = _factory.Services.GetRequiredService<IHttpContextAccessor>();
+        var saves = 0;
+        var deadlocks = 0;
+        int? trackedAtResponse = null;
+        _factory.Hook.BeforeSave = () =>
+        {
+            if (++saves > deadlocks) return Task.CompletedTask;
+            var http = accessor.HttpContext!;
+            var requestDb = http.RequestServices.GetRequiredService<LicenseDbContext>();
+            http.Response.OnStarting(() =>
+            {
+                trackedAtResponse = requestDb.ChangeTracker.Entries().Count();
+                return Task.CompletedTask;
+            });
+            throw DeadlockVictim();
+        };
+        // Geçici satırın kendi Id'siyle, başka telefonla yazım: bağlantı kanıt veremez, kesilir.
+        var retriedName = $"u-{Guid.NewGuid():N}";
+        var retried = await SeedProvisionalAsync(licenseId, retriedName);
+        var retriedReceipt = await SeedPaymentAsync(licenseId, retried.ShopperId, retried.ProjectionId, DateTimeOffset.UtcNow);
+        var rejectedName = $"u-{Guid.NewGuid():N}";
+        var rejected = await SeedProvisionalAsync(licenseId, rejectedName);
+        var rejectedReceipt = await SeedPaymentAsync(licenseId, rejected.ShopperId, rejected.ProjectionId, DateTimeOffset.UtcNow);
+        try
+        {
+            // İlk kayıt kurban: parti taze okumayla bir kez daha uygulanır ve iner.
+            saves = 0;
+            deadlocks = 1;
+            var ok = await client.PostAsJsonAsync(url,
+                new { customers = new[] { BroadcasterItem(2, retried.ProjectionId, retriedName, null, NewPhone()) } });
+            ok.StatusCode.Should().Be(HttpStatusCode.OK, await ok.Content.ReadAsStringAsync());
+            saves.Should().Be(2, "ilk kayıt kurban oldu, tek yeniden deneme indi");
+
+            // Yeniden deneme de kurban: 409, üçüncü deneme yok, izleyici boş.
+            saves = 0;
+            deadlocks = 2;
+            trackedAtResponse = null;
+            var conflict = await client.PostAsJsonAsync(url,
+                new { customers = new[] { BroadcasterItem(2, rejected.ProjectionId, rejectedName, null, NewPhone()) } });
+            conflict.StatusCode.Should().Be(HttpStatusCode.Conflict, await conflict.Content.ReadAsStringAsync());
+            (await conflict.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("sync-conflict");
+            saves.Should().Be(2, "tek yeniden deneme hakkı");
+            trackedAtResponse.Should().Be(0, "yarım uygulanmış parti izleyicide bırakılmaz");
+
+            // Kesme olmayan parti: kol devreye girmez, kilitlenme bugünkü gibi yukarı çıkar.
+            saves = 0;
+            deadlocks = 1;
+            HttpResponseMessage? plain = null;
+            try
+            {
+                plain = await client.PostAsJsonAsync(url,
+                    new { customers = new[] { MakeSyncItem(Guid.NewGuid(), "tiktok", $"u-{Guid.NewGuid():N}") } });
+            }
+            catch (InvalidOperationException ex) when (PersonBalance.IsDeadlock(ex))
+            {
+                // TestServer yakalanmayan hatayı çağırana iletebilir: yanıt yok.
+            }
+            if (plain is not null) plain.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+            saves.Should().Be(1, "kesmesiz parti kilitlenmeyi yeniden denemez");
+        }
+        finally
+        {
+            _factory.Hook.Reset();
+        }
+
+        (await LinkTargetAsync(retried.LinkId)).Should().BeNull();
+        (await PaymentAsync(retriedReceipt)).WpfCustomerId.Should().BeNull("yeniden deneme kesmeyi kaydetti");
+        (await LinkTargetAsync(rejected.LinkId)).Should().Be(rejected.ProjectionId, "reddedilen parti hiçbir şey yazmadı");
+        (await PaymentAsync(rejectedReceipt)).WpfCustomerId.Should().Be(rejected.ProjectionId);
+    }
+
     // ── S2b (spec 2026-10-10 §2.3, S2b planı Karar 10): yeniden bağlamada dekontun yeniden yazımı ────────────────────────
     // Geriye dönük eşleştirme bağı kaydettikten SONRA shopper'ın o lisanstaki dekontlarını türetme kuralıyla yeniden yazar:
     // bağsız gönderilmiş ya da bağı düşüp boşalmış dekont müşterisini alır.
@@ -2156,5 +2275,79 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
         body.RetroactiveMatches.Should().Be(1);
         (await LinkTargetAsync(linkId)).Should().NotBeNull("bağ kayıtlı");
         (await PaymentAsync(paymentId)).WpfCustomerId.Should().BeNull("yeniden yazım düştü");
+    }
+
+    // ── S3b (spec 2026-10-10 §9, S3b planı Karar 21): IBAN tekiline çarpan kayıt ────────────────────────────────────────
+    // Dar IBAN tekili düştü; tekil olan geniş (LicenseId, IbanHash, WpfCustomerId). Birleştirici kopyanın bağını asıl kayda
+    // taşırken ikizi okumada arar; okumadan sonra aynı özeti asıl kayda öğreten bir yazım kaydı bu indekse çarptırır.
+
+    /// <summary>SQL Server'ın tekil indeks iletisi (2601), indeks <see cref="CustomerIbanIndex.Name"/>; anahtar değerleri
+    /// üretilmiş.</summary>
+    private static DbUpdateException IbanIndexViolation() => new("kayıt düştü", SqlExceptionFactory.Create(2601,
+        $"Cannot insert duplicate key row in object 'dbo.CustomerIbanMemories' with unique index '{CustomerIbanIndex.Name}'. "
+        + $"The duplicate key value is ({Guid.NewGuid()}, {Guid.NewGuid():N}{Guid.NewGuid():N}, {Guid.NewGuid()})."));
+
+    /// <summary>Kayıt IBAN tekiline (<see cref="CustomerIbanIndex"/>) çarparsa parti kimlik indeksindeki gibi taze okumayla
+    /// BİR kez yeniden uygulanır (Karar 21): ilk kayıt çarpınca 200; yeniden deneme de çarpınca 409 sync-conflict ve izleyici
+    /// boş (yarım uygulanmış parti bu istekteki sonraki bir kayıtla diske inmesin). Bugünkü akışlarda bu hataya yalnız
+    /// birleştirme işi çarpar; senkron için savunmadır, çarpma yapay (InMemory tekil indeksi uygulamaz; gerçek indeksle
+    /// <see cref="WpfCustomerSyncRetryTests"/>). Yakalanmasa 500 dönerdi, istemci aynı partiyi sonsuza dek yeniden
+    /// gönderirdi.</summary>
+    [Fact]
+    public async Task Iban_tekiline_carpan_parti_bir_kez_yeniden_uygulanir_ikincide_409()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var url = $"/api/v1/licenses/{licenseId}/wpf-customers/sync";
+        var accessor = _factory.Services.GetRequiredService<IHttpContextAccessor>();
+        var saves = 0;
+        var violations = 0;
+        int? trackedAtResponse = null;
+        _factory.Hook.BeforeSave = () =>
+        {
+            if (++saves > violations) return Task.CompletedTask;
+            // Çarpmadan sonra uç ya yeniden dener ya da yanıt verir: uçtaki bağlamın izleyicisi yanıt başlarken okunur
+            // (istek kapsamı henüz açık; kapsamlı bağlam uçtakiyle aynı örnek).
+            var http = accessor.HttpContext!;
+            var requestDb = http.RequestServices.GetRequiredService<LicenseDbContext>();
+            http.Response.OnStarting(() =>
+            {
+                trackedAtResponse = requestDb.ChangeTracker.Entries().Count();
+                return Task.CompletedTask;
+            });
+            throw IbanIndexViolation();
+        };
+        var retried = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        try
+        {
+            // İlk kayıt çarpar: parti taze okumayla bir kez daha uygulanır ve iner.
+            violations = 1;
+            var ok = await client.PostAsJsonAsync(url,
+                new { customers = new[] { MakeSyncItem(retried, "tiktok", $"u-{Guid.NewGuid():N}") } });
+            ok.StatusCode.Should().Be(HttpStatusCode.OK, await ok.Content.ReadAsStringAsync());
+            (await ok.Content.ReadFromJsonAsync<SyncResponse>())!.Synced.Should().Be(1);
+            saves.Should().Be(2, "ilk kayıt çarptı, tek yeniden deneme indi");
+
+            // Yeniden deneme de çarpar: 409, üçüncü deneme yok, izleyici boş.
+            saves = 0;
+            violations = 2;
+            trackedAtResponse = null;
+            var conflict = await client.PostAsJsonAsync(url,
+                new { customers = new[] { MakeSyncItem(rejected, "tiktok", $"u-{Guid.NewGuid():N}") } });
+            conflict.StatusCode.Should().Be(HttpStatusCode.Conflict, await conflict.Content.ReadAsStringAsync());
+            (await conflict.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("sync-conflict");
+            saves.Should().Be(2, "tek yeniden deneme hakkı");
+            trackedAtResponse.Should().Be(0, "yarım uygulanmış parti izleyicide bırakılmaz");
+        }
+        finally
+        {
+            _factory.Hook.Reset();
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                .Where(p => p.LicenseId == licenseId).Select(p => p.Id).ToListAsync())
+            .Should().Equal(new[] { retried }, "yeniden denenen parti bir kez yazıldı, reddedilen hiç");
     }
 }

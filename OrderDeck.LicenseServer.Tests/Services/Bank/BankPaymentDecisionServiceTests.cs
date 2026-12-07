@@ -343,8 +343,9 @@ public sealed class BankPaymentDecisionServiceTests
     }
 
     /// <summary>Kayıt iki kez jetonla çakışır (Karar 3): bir kez temiz izleyiciyle yeniden denenir, ikincide hiçbir şey yazılmaz
-    /// (<see cref="BankEvaluationOutcome.GaveUp"/>); uyarı logunun özellikleri yalnız hareket Id'si ve hata türü (tasarım §12).
-    /// Ardından taramanın 1b'si satırsız hareketi değerlendirir: hareket 1. aşamanın 30 günlük penceresinin dışında.</summary>
+    /// (<see cref="BankEvaluationOutcome.GaveUp"/>); uyarı logunun özellikleri yalnız hareket Id'si, hata türü ve SQL numarası
+    /// (jetonda boş; tasarım §12, S3b planı Karar 4). Ardından taramanın 1b'si satırsız hareketi değerlendirir: hareket 1. aşamanın
+    /// 30 günlük penceresinin dışında.</summary>
     [Fact]
     public async Task Iki_cakismada_hicbir_sey_yazilmaz_GaveUp_log_yalniz_Id()
     {
@@ -371,12 +372,71 @@ public sealed class BankPaymentDecisionServiceTests
             {
                 ["TransactionId"] = tx.Id,
                 ["ErrorType"] = nameof(DbUpdateConcurrencyException),
+                ["SqlNumber"] = null,
             });
 
         (await kit.SweepAsync()).Should().Be(0, "1. aşama 30 günden eski hareketi seçmez");
         var row = (await kit.RowsAsync()).Should().ContainSingle().Subject;
         (row.Decision, row.DecidedVia).Should().Be((PaymentMatchDecision.Awaiting, (BankDecisionSurface?)BankDecisionSurface.Sweep));
         (await kit.EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
+    }
+
+    /// <summary>Kilitlenme kurbanı (1205; S3b planı Karar 4, iskelet ortak), kayıttaki iki biçimiyle: prod'un varsayılan yürütme
+    /// stratejisinin sardığı <c>InvalidOperationException → DbUpdateException { Inner: 1205 }</c> (<c>sarili</c>; inceleme bulgusu:
+    /// süzgeç bu biçimi tanımıyordu) ve sarmalamayan stratejinin <c>DbUpdateException { Inner: 1205 }</c>'i (<c>ciplak</c>). İkisi de
+    /// ilk değerlendirmede de <c>Unmatched → Awaiting</c>'de de bir kez yeniden denenir, ikincide hiçbir şey yazılmaz. İki yolun
+    /// çakışma logu (bilgi ve uyarı) hata türünü ve SQL numarasını taşır: çıplak biçimde tür adı tekil indeks ihlalinde (2601/2627) ve
+    /// 547'de de aynıdır (<c>DbUpdateException</c>), 1205'i onlardan numara ayırır; sarılı biçimde numara iç istisnadan okunur.
+    /// İleti ve istisna yazılmaz (tasarım §12). InMemory'de strateji sarmaz, sarılı biçim kancadan hazır gelir; gerçek strateji hattı
+    /// <see cref="BankDecisionDeadlockRelationalTests"/>'te.</summary>
+    [Theory]
+    [InlineData("sarili")]
+    [InlineData("ciplak")]
+    public async Task Kilitlenme_kurbani_1205_iki_degerlendirme_yolunda_yeniden_denenir_log_SQL_numarasini_tasir(string bicim)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var kit = new Kit();
+        var customer = kit.AddCustomer("ornek_musteri34");
+        var hash = NewHash();
+        var evaluated = kit.AddTx("HAVALE ornek_musteri34");
+        var unmatched = kit.AddTx("EFT GELEN", now.AddHours(-2), hash: hash);
+        (await kit.EvaluateAsync(unmatched)).Should().Be(BankEvaluationOutcome.Unmatched, "ön koşul: kullanıcı adı ve IBAN bağı yok");
+        // Bağ sonradan gelir: yeniden değerlendirme öneri bulur, satırı soruya döndürüp olay yazmak ister.
+        kit.AddBond(customer, hash, IbanMemorySource.BankConfirm);
+        var rows = await kit.RowsAsync();
+        Func<Exception> save = () => new DbUpdateException("test: kilitlenme kurbanı",
+            SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim."));
+        var deadlocks = new ConcurrencyConflicts(times: 4,
+            bicim == "sarili" ? () => new InvalidOperationException("test: geçici hata", save()) : save);
+        var log = new StateRecorder<BankPaymentDecisionService>();
+
+        await using (var sp = kit.Provider(s => s.AddSingleton<ILogger<BankPaymentDecisionService>>(log), deadlocks))
+        {
+            await using (var scope = sp.CreateAsyncScope())
+                (await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>()
+                        .EvaluateAsync(evaluated, BankDecisionSurface.Sink, CancellationToken.None))
+                    .Should().Be(BankEvaluationOutcome.GaveUp);
+            await using (var scope = sp.CreateAsyncScope())
+                (await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>()
+                        .ReevaluateUnmatchedAsync(unmatched.Id, BankDecisionSurface.Sweep, CancellationToken.None))
+                    .Should().BeFalse("iki denemede de düştü");
+        }
+
+        deadlocks.Thrown.Should().Be(4, "her yol 1205'i bir kez yeniden dener");
+        (await kit.RowsAsync()).Should().BeEquivalentTo(rows, o => o.Excluding(m => m.BankTransaction),
+            "ikinci başarısızlıkta hiçbir şey yazılmaz");
+        (await kit.EventsAsync()).Should().ContainSingle("yalnız ön koşulun olayı").Which.TxId.Should().Be(unmatched.Id);
+        log.Entries.Select(e => e.Level)
+            .Should().Equal(LogLevel.Information, LogLevel.Warning, LogLevel.Information, LogLevel.Warning);
+        log.Entries.Should().OnlyContain(e => e.Exception == null, "istisnanın iletisi değer taşıyabilir");
+        log.Entries.Select(e => e.Properties.Where(p => p.Key != "{OriginalFormat}").ToDictionary(p => p.Key, p => p.Value))
+            .Should().BeEquivalentTo(new[] { evaluated.Id, evaluated.Id, unmatched.Id, unmatched.Id }
+                .Select(id => new Dictionary<string, object?>
+                {
+                    ["TransactionId"] = id,
+                    ["ErrorType"] = bicim == "sarili" ? nameof(InvalidOperationException) : nameof(DbUpdateException),
+                    ["SqlNumber"] = 1205,
+                }), o => o.WithStrictOrdering());
     }
 
     /// <summary>Taramanın 1b'si (<see cref="BankEvaluationQueue.Pending"/>): <c>enabled</c> lisansta <c>Since</c>'ten yeni, satırı
@@ -555,8 +615,11 @@ public sealed class BankPaymentDecisionServiceTests
             .Should().Be(((Guid?)null, (Guid?)null), "doğrulanmış dekont satırın kendisinde");
     }
 
-    /// <summary>Önceden dekonta bağlanmış <c>None</c> satır (Karar 4(4); tasarım §3, §4.4): sink düşmüş, onay işi satırı kendisi yazıp
-    /// bağlamış. Öneri dekontun kişisi (<c>ConfirmedByHuman</c>): bağ doğrulanmış, <c>ClosedByReceipt</c>, alanlar aynı, dekont gap'e
+    /// <summary>Önceden dekonta bağlanmış <c>None</c> satır (Karar 4(4); tasarım §3, §4.4): sink düşmüş, onay işinin gölge yolu satırı
+    /// kendisi yazıp bağlamış (<see cref="Kit.ApproveAsync"/>; prod'da bayrak kapalıyken kurulmuş bağ ya da işin iki plan okuması
+    /// arasındaki yarışın kalıntısı: S3b'den beri <c>enabled</c> lisansta iş <c>Since</c>'ten yeni tek adayı önce karar servisine
+    /// sorar, S3b planı Karar 12). Öneri dekontun kişisi (<c>ConfirmedByHuman</c>): bağ doğrulanmış, <c>ClosedByReceipt</c>, alanlar
+    /// aynı, dekont gap'e
     /// dönmez. Başka kişinin dekontu yalnız tutar ve zamanla (<c>Contradicted</c>): aynı kayıtta bağ çözülür (dekont, gerçek müşteri,
     /// karar anı ve IBAN işareti boş, dekont <c>UnlinkedByAdmin</c> gap'iyle açık), hesap yazılır, satır <c>Awaiting</c>; dekont olayın
     /// <c>receiptPaymentId</c>'sinde, gap'i <c>gapId</c>'de, nedenlerde <c>ReceiptOtherCustomer</c>. Tutar ve zaman bağı IBAN
@@ -1009,8 +1072,9 @@ public sealed class BankPaymentDecisionServiceTests
         }
     }
 
-    /// <summary>Olay yazan ilk <paramref name="times"/> kaydı jeton çakışmasıyla düşürür (satır okunduktan sonra değişti).</summary>
-    private sealed class ConcurrencyConflicts(int times) : SaveChangesInterceptor
+    /// <summary>Olay yazan ilk <paramref name="times"/> kaydı düşürür: varsayılan jeton çakışması (satır okunduktan sonra değişti),
+    /// <paramref name="error"/> verilirse onun ürettiği hata (ör. kayıttaki kilitlenme kurbanı).</summary>
+    private sealed class ConcurrencyConflicts(int times, Func<Exception>? error = null) : SaveChangesInterceptor
     {
         public int Thrown { get; private set; }
 
@@ -1021,7 +1085,7 @@ public sealed class BankPaymentDecisionServiceTests
                 && eventData.Context!.ChangeTracker.Entries<BankDecisionEvent>().Any(e => e.State == EntityState.Added))
             {
                 Thrown++;
-                throw new DbUpdateConcurrencyException("test: satır okunduktan sonra değişti");
+                throw error?.Invoke() ?? new DbUpdateConcurrencyException("test: satır okunduktan sonra değişti");
             }
             return ValueTask.FromResult(result);
         }
@@ -1217,7 +1281,13 @@ public sealed class BankPaymentDecisionServiceTests
             return receipt;
         }
 
-        /// <summary>Dekont onayının bağdaştırma işi, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>).</summary>
+        /// <summary>Dekont onayı işinin yalnız GÖLGE yolu, kendi bağlamında (<see cref="PaymentMatchReconciler.ReconcileApprovalAsync"/>:
+        /// plan, tek adaya karar katmanının dışında bağ, değilse gap); işin kendisi (<see cref="PaymentMatchReconcileJob"/>) değil.
+        /// Gerçek iş S3b'den beri (planı Görev 11, Karar 12) önce karar servisine sorar: <c>enabled</c> lisansta <c>Since</c>'ten yeni
+        /// tek adayın doğrulanmış bağını kararla aynı kayıtta kapatır, doğrulanmamışa bağ kurmaz. Bu yüzden <c>enabled</c> kit'te bu
+        /// yolun kurduğu dekonta bağlı <c>None</c> satır prod'da yalnız bayrak kapalıyken kurulmuş bağın (ya da işin iki plan okuması
+        /// arasındaki yarışın kalıntısının) karşılığıdır: değerlendirmenin (4) dalının girdisi olarak kurulur, işin bugünkü sonucu
+        /// sayılmaz. İşin kendisi <c>PaymentMatchReconcileJobTests</c>'te.</summary>
         public async Task ApproveAsync(Payment receipt)
         {
             await using var db = NewDb();

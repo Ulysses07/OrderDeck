@@ -5,7 +5,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// bildirimi).</summary>
 public enum ManualMatchIbanOutcome
 {
-    /// <summary>Yeni bağ yazıldı; aynı IBAN'ın kararsız satırları yeniden değerlendirildi.</summary>
+    /// <summary>Yeni bağ bu müşterinin satırına yazıldı (özetin sayılan bağı yoktu ya da yalnız bu kişideydi: aynı kişinin öbür
+    /// satırının bağı çelişki değildir, S3b planı Karar 1); aynı IBAN'ın kararsız satırları yeniden değerlendirildi.</summary>
     Learned,
     /// <summary>Bağ zaten bu müşteriye kayıtlıydı; süresi tazelendi (KVKK K-6). Bağ değişmez: yalnız bağdan önce hesaplanmış
     /// kararsız satırlar yeniden değerlendirildi.</summary>
@@ -18,7 +19,8 @@ public enum ManualMatchIbanOutcome
     /// karşı IBAN genellikle üye iş yeri havuz hesabıdır) ya da TL/TRY dışı para birimi. Müşteri havalesi sayılmaz, IBAN'ı
     /// öğretilmez.</summary>
     Excluded,
-    /// <summary>IBAN başka bir müşteriye kayıtlı: bağ ezilmez.</summary>
+    /// <summary>IBAN'ın sayılan bağı başka bir kişide (<see cref="IbanBondPersons"/>; S3b planı Karar 1): gölge ikinci kişiye bağ
+    /// öğretmez, bağ ezilmez. Aynı kişinin öbür satırının bağı buraya düşmez (<see cref="Learned"/>).</summary>
     ConflictOtherCustomer,
 }
 

@@ -13,16 +13,16 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 
 /// <summary>
-/// Kişi düzeyi IBAN okuyucusu (S2b Görev 5) GERÇEK SQL Server'da. (1) S3b şemasında (dar tekil düşmüş, <see cref="SharedIbanSchema"/>)
-/// iki kişiye bağlı özet her koşuda aynı sonucu verir: öneri yok, adaylar son doğrulamaya göre. Sıralama bellekte yapılır, SQL'in doğal
-/// okuma sırasına bırakılmaz: test en yeni doğrulamayı doğal okumada sonda gelen bağa yazar. (2) S2b şemasında dar tekil durur: aynı
-/// özete ikinci müşteri yazılamaz, prod'da küme en çok bir kişidir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// Kişi düzeyi IBAN okuyucusu (S2b Görev 5) GERÇEK SQL Server'da, S3b şemasında (dar tekil <c>BankSharedIbanS3b</c> göçüyle düştü).
+/// (1) İki kişiye bağlı özet her koşuda aynı sonucu verir: öneri yok, adaylar son doğrulamaya göre. Sıralama bellekte yapılır, SQL'in
+/// doğal okuma sırasına bırakılmaz: test en yeni doğrulamayı doğal okumada sonda gelen bağa yazar. (2) Aynı özete ikinci kişinin bağı
+/// yazılır; aynı müşteriye ikinci bağı geniş tekil reddeder. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
 public sealed class SharedIbanMatcherRelationalTests : IAsyncLifetime
 {
-    private const string NarrowIbanIndex = "IX_CustomerIbanMemories_LicenseId_IbanHash";
+    private const string WideIbanIndex = "IX_CustomerIbanMemories_LicenseId_IbanHash_WpfCustomerId";
     private readonly SqlServerContainerFixture _sql;
     private string _connStr = null!;
 
@@ -40,7 +40,6 @@ public sealed class SharedIbanMatcherRelationalTests : IAsyncLifetime
     [Fact]
     public async Task Iki_kisiye_bagli_ozet_her_kosuda_ayni_sirayla_okunur()
     {
-        await SharedIbanSchema.ApplyAsync(_connStr);
         Seeded s;
         await using (var seed = NewDb()) s = await SeedAsync(seed);
         Guid[] expected;
@@ -54,7 +53,7 @@ public sealed class SharedIbanMatcherRelationalTests : IAsyncLifetime
                 .Where(b => b.LicenseId == s.LicenseId && b.IbanHash == s.Hash)
                 .Select(b => new { b.Id, b.WpfCustomerId, Confirmed = b.LastConfirmedAt ?? b.CreatedAt })
                 .ToListAsync();
-            natural.Should().HaveCount(2, "ön koşul: dar tekil düşmüş şemada iki kişiye bağlı özet");
+            natural.Should().HaveCount(2, "ön koşul: iki kişiye bağlı özet");
             var now = DateTimeOffset.UtcNow;
             await db.CustomerIbanMemories.Where(b => b.Id == natural[0].Id)
                 .ExecuteUpdateAsync(u => u.SetProperty(b => b.LastConfirmedAt, now.AddDays(-10)));
@@ -78,20 +77,31 @@ public sealed class SharedIbanMatcherRelationalTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Dar_tekil_dururken_ikinci_bag_2601()
+    public async Task Ikinci_kisinin_bagi_yazilir_ayni_musterinin_ikinci_bagi_genis_tekilde_2601()
     {
-        // (koruma) S2b şeması: dar tekil (LicenseId, IbanHash) S3b'ye kadar durur; aynı özete ikinci müşterinin bağı yazılamaz.
+        // S3b şeması: dar tekil (LicenseId, IbanHash) düştü, aynı özete ikinci kişinin bağı yazılır; tekil olan (lisans, özet,
+        // müşteri)'dir.
         Seeded s;
         await using (var seed = NewDb()) s = await SeedAsync(seed);
 
+        await using (var db = NewDb())
+        {
+            db.CustomerIbanMemories.Add(Bond(s.LicenseId, s.Second, s.Hash));
+            await db.SaveChangesAsync();
+        }
+        await using (var db = NewDb())
+            (await db.CustomerIbanMemories.AsNoTracking().Where(b => b.LicenseId == s.LicenseId && b.IbanHash == s.Hash)
+                    .Select(b => b.WpfCustomerId).ToListAsync())
+                .Should().BeEquivalentTo([s.First, s.Second]);
+
         await using var rival = NewDb();
-        rival.CustomerIbanMemories.Add(Bond(s.LicenseId, s.Second, s.Hash));
+        rival.CustomerIbanMemories.Add(Bond(s.LicenseId, s.First, s.Hash));
         var thrown = await Record.ExceptionAsync(() => rival.SaveChangesAsync());
 
         var error = (thrown as DbUpdateException)?.InnerException as SqlException;
         error.Should().NotBeNull("veritabanı reddetmeli, dönen: {0}", thrown);
         error!.Number.Should().Be(2601);
-        error.Message.Should().Contain($"'{NarrowIbanIndex}'", "reddeden geniş tekil değil dar tekildir");
+        error.Message.Should().Contain($"'{WideIbanIndex}'", "aynı müşteriye ikinci bağı geniş tekil reddeder");
     }
 
     private sealed record Seeded(Guid LicenseId, Guid First, Guid Second, string Hash, Guid TxId);

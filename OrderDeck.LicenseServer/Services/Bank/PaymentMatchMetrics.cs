@@ -26,8 +26,13 @@ public sealed record PlatformStat(string Platform, int Confirmed, int Contradict
 /// dekont onaylı (satır bir dekonta bağlı: <see cref="PaymentMatch.PaymentId"/> dolu ve ödeme banka onayından doğmamış,
 /// "Süzgeç"; <see cref="ReceiptConfirmed"/>, <see cref="ReceiptContradicted"/>) ve yalnız sayfa (<see cref="PageConfirmed"/>,
 /// <see cref="PageContradicted"/>). Panelde dekont onayı öneri görülmeden verilir; dekontun müşterisi satırın gerçek
-/// müşterisidir, aynı müşteriye elle verilmiş karara sonradan iliştirilen dekont da öyle: bağımsız kanıttır. Sayfadaki elle
-/// eşleme ise öneriye bakarak verilir, öneriye eşit elle eşleme doğrulandı sayılır (çapalı). Faz 2 eşiği
+/// müşterisidir: bağımsız kanıttır. Aynı kişiye (kişinin öbür satırına da; S3b planı Görev 4) elle verilmiş karara sonradan
+/// iliştirilen dekont da öyle sayılır: satırın gerçek müşterisi ve durumu kararınki kalır, dekontun müşterisi onunla aynı kişidir;
+/// kişi düzeyinde hesaplanmış durum (güncel sürüm) dekontun kendi bağıyla aynı sonucu verir. Boş sürümlü (satır düzeyi; "Süzgeç")
+/// blokta durum kararın müşterisinin satır düzeyi karşılaştırmasıdır, dekontunki değil: öneri dekontun satırını gösterse de karar
+/// kişinin öbür satırına verildiyse iliştirilen dekont <see cref="ReceiptContradicted"/>'e girer (S3b'den önce dekont bu havaleye
+/// bağlanmaz, karar sayfa kararı kalırdı; hacmi ihmal edilebilir: dekontun ödeme anı S2b öncesi bir havalenin ±2 gününde olmalı).
+/// Sayfadaki elle eşleme ise öneriye bakarak verilir, öneriye eşit elle eşleme doğrulandı sayılır (çapalı). Faz 2 eşiği
 /// (<see cref="MeetsPhase2Threshold"/>) gölge isabeti bilgisidir, otomatik onayın kapısı değildir (kapı §16-6'nın pilot
 /// sayaçlarıdır; tasarım §4.5); bağımsız kanıtı ölçer: yalnız dekont onaylı kararlardan hesaplanır, sayfa kararları ayrı
 /// gösterilir, ne örnekleme ne orana girer.</para>
@@ -45,7 +50,7 @@ public sealed record PlatformStat(string Platform, int Confirmed, int Contradict
 /// bekleyen önerilerin sonradan üretilenidir (telafi taramasının geriye dönük doldurması "Bekleyen öneri"yi sıçratır).</para>
 /// <para><b>Süzgeç (tasarım §4.5; S2b).</b> Yalnız karar katmanına girmemiş ya da dekontla kapanmış satırlar sayılır
 /// (<c>Decision ∈ {None, ClosedByReceipt}</c>). Bağlı ödemesinin kaynağı dekont olmayan (<see cref="Payment.Source"/> ≠
-/// <see cref="PaymentSource.Receipt"/>: banka onayı, S3b) karar dekont onaylı sayılmaz; ödeme satırı bulunamayan bağ (FK'sız)
+/// <see cref="PaymentSource.Receipt"/>: "Evet"in yazdığı banka satırı) karar dekont onaylı sayılmaz; ödeme satırı bulunamayan bağ (FK'sız)
 /// bugünkü gibi dekont sayılır (S2b planı Karar 12). Süzülmeseydi karar katmanının ve banka onayının kararları gölge önerinin
 /// isabeti sayılır, eşik kendi kendini doğrulardı. Satırlar tek eşleştirici sürümündendir (<see cref="PaymentMatch.MatcherVersion"/>):
 /// güncel kişi düzeyi sayılır, boş sürümlü (satır düzeyi, S2b öncesi) satırların kararları ayrı gösterilir; karışsaydı nüfus

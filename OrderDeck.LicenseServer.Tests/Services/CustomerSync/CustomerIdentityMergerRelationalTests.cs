@@ -24,8 +24,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync;
 /// kaydı — A7'nin koştuğu durum.
 /// <para>Çift IBAN bağı (banka havalesi S2a) da burada: geniş tekil
 /// (LicenseId, IbanHash, WpfCustomerId) ve EF'in DELETE/UPDATE sırası InMemory'de
-/// yok. O testler dar indeksi düşürür (<see cref="SharedIbanSchema"/>): çift bağ
-/// yalnız orada var olabilir.</para>
+/// yok. Çift bağ gerçek şemada tohumlanır: dar tekil (LicenseId, IbanHash)
+/// <c>BankSharedIbanS3b</c> göçüyle düştü.</para>
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -130,7 +130,6 @@ public sealed class CustomerIdentityMergerRelationalTests : IAsyncLifetime
     [Fact]
     public async Task Ayni_ozetli_uc_bag_tek_SaveChangeste_tekillesir()
     {
-        await SharedIbanSchema.ApplyAsync(_cs);
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var licenseId = await SeedLicenseAsync(db);
@@ -168,7 +167,6 @@ public sealed class CustomerIdentityMergerRelationalTests : IAsyncLifetime
     public async Task Kopyanin_satiri_kalirken_asil_satir_once_silinir()
     {
         // Kalan kopyanın (daha eski) satırı: UPDATE asıl kaydın satırı silinmeden giderse geniş tekile çarpar (2601).
-        await SharedIbanSchema.ApplyAsync(_cs);
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var licenseId = await SeedLicenseAsync(db);

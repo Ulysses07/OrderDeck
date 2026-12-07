@@ -278,7 +278,8 @@ public sealed class BankSubjectRequestService
         var licenseId = request.LicenseId;
         var hash = request.IbanHash;
 
-        // Lisans + özet tekil (CustomerIbanMemories dizini): en çok bir müşteri. Kural yine her biri için uygulanır.
+        // Dar tekil (LicenseId, IbanHash) S3b'nin göçüyle düştü: özetin birden çok müşteride bağı olabilir (tekil olan
+        // (LicenseId, IbanHash, WpfCustomerId)). Kural her biri için uygulanır; talep özetin bütün bağlarını siler.
         var memories = await _db.CustomerIbanMemories
             .Where(m => m.LicenseId == licenseId && m.IbanHash == hash).ToListAsync(ct);
         var customers = memories.Select(m => m.WpfCustomerId).ToHashSet();

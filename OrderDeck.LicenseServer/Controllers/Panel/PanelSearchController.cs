@@ -109,7 +109,7 @@ public sealed class PanelSearchController : ControllerBase
             .ToListAsync(ct);
 
         // ─── Payments by ReferansNo or PayerName ──────────────────────
-        // Yalnız dekont (tasarım §2.3, S2b; banka satırlarını S3b yazar, okuyucu önce): banka satırının "bank:{hareket}:{n}"
+        // Yalnız dekont (tasarım §2.3, S2b; banka satırını "Evet" yazar, karar servisi): banka satırının "bank:{hareket}:{n}"
         // referansı kısa aramaya vurur, adsız satırlar dekontları 10'luk listeden düşürürdü.
         var payments = await _db.Payments
             .Where(p => licenseIds.Contains(p.LicenseId) && p.Source == PaymentSource.Receipt

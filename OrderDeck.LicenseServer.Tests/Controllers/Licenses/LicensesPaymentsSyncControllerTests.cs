@@ -452,7 +452,7 @@ public class LicensesPaymentsSyncControllerTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Sync_banka_satirinin_alanlarini_ezmez()
     {
-        // Banka onayının satırı (Source = Bank; S3b yazar, okuyucu önce) hareketin tutarını ve anını taşır, adı ve PDF'i yoktur
+        // Banka onayının satırı (Source = Bank; "Evet" yazar, karar servisi) hareketin tutarını ve anını taşır, adı ve PDF'i yoktur
         // (tasarım §2.3). WPF onu payments/since'ten alır; yeniden gönderirse dört alan ezilmez. Geri alınan banka onayı Rejected kalır:
         // onu durum değil kaynak korur. Yönerge bugünkü gibi yazılır (plan Karar 12, 14).
         var (client, _, licenseId) = await SetupAsync();

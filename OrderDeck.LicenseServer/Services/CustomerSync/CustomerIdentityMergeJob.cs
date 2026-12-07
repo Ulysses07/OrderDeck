@@ -81,7 +81,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 ///
 /// <para>Grup başına ayrı işlem. Eşzamanlılık çakışması (bu arada bir KVKK
 /// silmesi, bakiye uygulaması, sipariş senkronu) ya da başka bir veritabanı
-/// hatası (kilitlenme 1205, zaman aşımı, eşzamanlı bakiye uygulamasının açtığı
+/// hatası (kilitlenme 1205, yürütme stratejisinin InvalidOperationException'a
+/// sardığı biçimiyle de; zaman aşımı; eşzamanlı bakiye uygulamasının açtığı
 /// satıra 2601 …) o grubu geri alır ve sayılır; günlüğe yalnız istisna tipi ve
 /// SQL hata numarası yazılır (iletisi tekil anahtar değerini — telefon olabilir
 /// — taşıyabilir). İş sıradaki gruba geçer; yeniden koşmak yalnız kalanları
@@ -303,6 +304,14 @@ public sealed class CustomerIdentityMergeJob
             {
                 Skipped(licenseId, ex, tally);
             }
+            catch (InvalidOperationException ex) when (PersonBalance.IsDeadlock(ex))
+            {
+                // Kilitlenme kurbanı (1205): varsayılan yürütme stratejisi (EnableRetryOnFailure yok) geçici hatayı
+                // DbUpdateException olarak değil, InvalidOperationException'a sarılı fırlatır; yukarıdaki iki kol onu tutmaz.
+                // Kanıt kaybının küme UPDATE'i bağlantının kilidinden sonra dekontu kilitler (S3b planı Karar 22,
+                // CustomerIdentityMerger.ClearUnboundPaymentsAsync): grup geri alınır ve sayılır, iş sıradakine geçer.
+                Skipped(licenseId, ex, tally);
+            }
             finally
             {
                 _db.ChangeTracker.Clear();
@@ -517,6 +526,7 @@ public sealed class CustomerIdentityMergeJob
             await UnionGroupsAsync(licenseId, canonical, groupBefore, others, now, ct);
         // Kaydedilecek telefona karşı (bkz. sınıf dokümanı).
         var groupUnbound = 0; // yalnız işlem başarılıysa toplama eklenir
+        var unboundLinks = new List<UnboundLink>();
         foreach (var link in provisionalLinks)
         {
             if (canonical.CreatedByShopper
@@ -524,8 +534,9 @@ public sealed class CustomerIdentityMergeJob
             {
                 link.WpfCustomerId = null; // beklemeye: normal kanıt akışları yeniden bağlar
                 // Müşterisini bu bağdan almış dekont da müşterisiz: birleştirici onu bağla birlikte kopyadan asıl kayda
-                // çevirdi. Asıl kayda zaten bağlı dekontun bağı başkadır, kalır (UnbindPaymentsAsync).
-                await _merger.UnbindPaymentsAsync(link, canonical.Id, ct);
+                // çevirdi. Asıl kayda zaten bağlı dekontun bağı başkadır, kalır; banka satırı da kalır (UnbindPaymentsAsync,
+                // S3b planı Karar 22). Okumadan sonra commit olan dekontu kayıttan sonraki küme UPDATE'i yakalar (aşağıda).
+                if (await _merger.UnbindPaymentsAsync(link, canonical.Id, ct) is { } unbound) unboundLinks.Add(unbound);
                 groupUnbound++;
             }
         }
@@ -537,6 +548,9 @@ public sealed class CustomerIdentityMergeJob
         if (becomesPurged) canonical.UpdatedAt = now;
         _db.Entry(canonical).Property(c => c.PurgedAt).IsModified = true;
         await _db.SaveChangesAsync(ct);
+        // Kanıt kaybının okuma→kayıt penceresi (S3b planı Karar 22): grubun işleminde, kayıttan sonra ve commit'ten önce. Grup
+        // düşerse UPDATE de geri alınır.
+        if (unboundLinks.Count > 0) await _merger.ClearUnboundPaymentsAsync(unboundLinks, ct);
         await tx.CommitAsync(ct);
         tally.Unbound += groupUnbound;
     }

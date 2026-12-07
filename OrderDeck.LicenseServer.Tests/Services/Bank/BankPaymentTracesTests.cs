@@ -106,6 +106,71 @@ public sealed class BankPaymentTracesTests
     }
 
     /// <summary>
+    /// (koruma) Banka havalesi onayı S3b planı Karar 22 ve 11 b: silinen müşterinin "Evet"le onaylanmış banka satırı (Source = Bank,
+    /// <see cref="PaymentApprovalSource.BankHuman"/>; KVKK silmesinin 2. adımı müşterisini boşalttı, ShopperId kaldı) müşterisi
+    /// bilinmeyen ödemedir, ama hareketi taşır (<see cref="Payment.BankTransactionId"/>): (b) izi değildir, "Evet" sayfasının
+    /// adayı da değildir, hareketi 180. günde silindikten sonra da (alan FK'sız kalır; okuyucuya süzgeç eklenmedi). Dekont
+    /// onayının Aynı/Ayrı araması (<see cref="BankPaymentTraces.BankApprovedLikeAsync"/>) onu yalnız kişisi çözülemeyen dekonta
+    /// döner; kişisi çözülen dekontta müşterisi bilinmeyen banka ödemesi aday değildir.
+    /// </summary>
+    [Fact]
+    public async Task Silinmis_musterinin_banka_onayi_b_izi_ve_Evet_adayi_degil_Ayni_Ayri_adayi()
+    {
+        using var db = NewDb();
+        var s = SeedPeople(db);
+        var shopper = AddShopper(db, TestPhone.NewE164(), verified: true);
+        var tx = new BankTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000),
+            ObifinAccountId = 1, BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = Amount,
+            Currency = "TL", OccurredAt = s.OccurredAt, FetchedAt = s.OccurredAt,
+        };
+        db.BankTransactions.Add(tx);
+        db.SaveChanges();
+        var bank = AddPayment(db, s.LicenseId, null, PaymentStatus.Approved, Amount, s.OccurredAt, shopper,
+            bankTransactionId: tx.Id);
+        bank.Source = PaymentSource.Bank;
+        bank.ApprovalSource = PaymentApprovalSource.BankHuman;
+        bank.ReferansNo = $"bank:{tx.Id:N}:1";
+        db.PaymentMatches.Add(new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.ConfirmedByHuman,
+            Decision = PaymentMatchDecision.Approved, PaymentId = bank.Id, DecidedAt = s.OccurredAt, CreatedAt = s.OccurredAt,
+            UpdatedAt = s.OccurredAt,
+        });
+        db.SaveChanges();
+
+        await AssertNotTraceAsync("hareket dururken");
+
+        db.BankTransactions.Remove(tx);
+        db.PaymentMatches.RemoveRange(db.PaymentMatches.Where(m => m.BankTransactionId == tx.Id));
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == bank.Id)).BankTransactionId.Should().Be(tx.Id,
+            "ödemenin hareket bağı FK'sızdır: hareket silinse de kalır");
+
+        await AssertNotTraceAsync("hareket silindikten sonra");
+
+        var receiptPaidAt = s.OccurredAt.AddHours(2);
+        var excluded = Guid.NewGuid();
+        (await Traces(db).BankApprovedLikeAsync(s.LicenseId, s.Person, Amount, receiptPaidAt, excluded, CancellationToken.None))
+            .Should().BeEmpty("dekontun kişisi çözüldü: müşterisi bilinmeyen banka ödemesi aday değil");
+        (await Traces(db).BankApprovedLikeAsync(s.LicenseId, null, Amount, receiptPaidAt, excluded, CancellationToken.None))
+            .Should().Equal(new BankApprovedCandidate(bank.Id, Amount, s.OccurredAt, PaymentApprovalSource.BankHuman));
+
+        async Task AssertNotTraceAsync(string because)
+        {
+            foreach (var person in new PersonRef?[] { s.Person, null })
+            {
+                var traces = await Traces(db).ForTransferAsync(s.LicenseId, person, Amount, s.OccurredAt, CancellationToken.None);
+                (traces.PendingReceipt, traces.UnlinkedApprovedPayment).Should().Be((false, false),
+                    "banka satırı hareketi taşır, (b) izi değil ({0})", because);
+                traces.Receipts.Should().BeEmpty("\"Evet\" sayfasının adayı değil ({0})", because);
+            }
+        }
+    }
+
+    /// <summary>
     /// Saklı Id kanıt kuralıyla çözülür (Karar 13; <c>ShopperCustomerResolver.ResolveLinkAsync</c>): birleştirilmiş geçici
     /// kopyadan (Kp → P) geçen zincir yalnız dekontun shopper'ının doğrulanmış telefonu P'yi kanıtlıyorsa P'dir; başka telefon,
     /// doğrulanmamış telefon ya da shopper'sız dekont bilinmeyendir (null). Geçici olmayan kopya (K → P) kanıtsız P'ye çözülür,
@@ -291,7 +356,7 @@ public sealed class BankPaymentTracesTests
         Guid? shopperId = null)
         => AddPayment(db, licenseId, customer, PaymentStatus.Approved, 500m, approvedAt, shopperId, approvedAt: approvedAt);
 
-    /// <summary>Ödemenin bir beklentiye tahsisi (S3b yazar; S3a'da testler tohumlar).</summary>
+    /// <summary>Ödemenin bir beklentiye tahsisi (üretimde <c>PaymentAllocationWriter</c> yazar; burada tohumlanır).</summary>
     private static void Allocate(LicenseDbContext db, Guid licenseId, Payment payment, DateTimeOffset? reversedAt)
     {
         db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation

@@ -17,8 +17,21 @@ namespace OrderDeck.LicenseServer.Data;
 /// ipucu tablo başvurusunda kalır. InMemory sağlayıcıda ham SQL yok: kaynak tablonun kendisidir (orada eşzamanlılık da
 /// yok).</para>
 ///
-/// <para>Bekleyen okuma hiçbir kilit tutmamalı. İşlemin içinde, kendi yazımlarından sonra yapılan kilitli okuma
-/// kilitlenmeye (1205) açılır; bugünkü çağıranlar okumayı işlem açılmadan yapar.</para>
+/// <para>Kilitli okuma okuduğu her satırın kilidinde bekler: süzgeç okunan satırları bir indeksle daraltmalı, yoksa sorgu
+/// ilgisiz satırların uçuştaki yazımlarını da bekler. Dekont onayının Aynı/Ayrı araması bu yüzden yalnız harekete bağlı
+/// ödemeleri okur (<c>BankTransactionId</c> dolu, filtreli <c>(LicenseId, BankTransactionId)</c> indeksi): lisansın banka dışı
+/// onaylı dekontlarının kilitlerinde (WPF <c>payments/sync</c>'in yazımları) beklemez, uçuştaki "Evet"in yeni satırında
+/// bekler.</para>
+///
+/// <para>Bekleyen okuma, beklediği işlemin de bekleyebileceği bir kilit tutmamalı: işlemin içinde, kendi yazımlarından sonra
+/// yapılan kilitli okuma kilitlenmeye (1205) açılır. Satış senkronunun çağıranları (oturum ve lisans modu okumaları) okumayı
+/// işlem açılmadan yapar. Dekont onayının Aynı/Ayrı araması
+/// (<see cref="Services.Bank.BankPaymentTraces.BankApprovedLikeAsync"/>; S3b planı Karar 11 c) bayrak açıkken ya da aday varken
+/// karar işleminin içinde okur: paylaşımlı banka karar kilidinden (<see cref="Services.Bank.BankDecisionAppLock"/>) sonra,
+/// kendi yazımlarından önce; beklerken yalnız o kilidi tutar. Döngü kurulmaz: bu kaynağı alan her yol (karar yazarları
+/// paylaşımlı, gölge sıfırlaması özel) onu işleminin başında, hiçbir şey yazmadan alır. Kilitlenme yine de olursa karar servisi
+/// 1205'i, varsayılan yürütme stratejisinin <see cref="InvalidOperationException"/>'a sardığı biçimde de, yeniden denenebilir sayar
+/// ve bir kez daha dener (<see cref="Services.Bank.BankPaymentDecisionService.IsRetryable"/>).</para>
 /// </summary>
 public static class ReadCommittedLock
 {

@@ -92,7 +92,7 @@ public sealed class PaymentRederivationRelationalTests : IAsyncLifetime
     }
 
     /// <summary>Tohumun shopper×lisansına <paramref name="source"/> kaynaklı, müşterisi <paramref name="customerId"/> olan
-    /// bir ödeme ekler; banka satırı onaylıdır (S3b'nin yazacağı biçim).</summary>
+    /// bir ödeme ekler; banka satırı onaylıdır ("Evet" banka satırını onaylı yazar).</summary>
     private async Task<Guid> AddPaymentAsync(Seed s, PaymentSource source, Guid? customerId)
     {
         using var scope = _factory.Services.CreateScope();

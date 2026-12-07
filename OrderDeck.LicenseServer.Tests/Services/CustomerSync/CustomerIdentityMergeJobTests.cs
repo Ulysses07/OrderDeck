@@ -375,6 +375,64 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         }
     }
 
+    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu: kilitlenme). Kanıt kaybının küme UPDATE'i bağlantının X kilidini tutarken
+    /// Payments'ta U kilidi ister; gönderimin denetimi dekontta U kilidi tutup bağlantıyı kilitli okuyorsa döngü kurulur (1205).
+    /// Varsayılan yürütme stratejisi (EnableRetryOnFailure yok) 1205'i DbUpdateException olarak değil, InvalidOperationException'a
+    /// sarılı fırlatır: grubun geri alma yolu (DbUpdateException ve SqlException) onu tutmazdı, iş bütünüyle düşerdi. Kurban
+    /// grup geri alınır ve sayılır, iş sıradaki gruba geçer; yeniden koşu tamamlar.</summary>
+    [Fact]
+    public async Task Kilitlenme_kurbani_grup_geri_alinir_sayilir_is_devam_eder()
+    {
+        Guid lic;
+        WpfCustomerProjection a1, a2, b1, b2;
+        var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        // Üretilmiş kullanıcı adları; ikizi yalnız harf farkıyla aynı kişi (kimlik anahtarı küçük harf).
+        var userA = $"u-{Guid.NewGuid():N}";
+        var userB = $"u-{Guid.NewGuid():N}";
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            lic = await NewLicenseAsync(db);
+            a1 = Row(lic, userA, t0);
+            a2 = Row(lic, userA.ToUpperInvariant(), t0.AddDays(1));
+            b1 = Row(lic, userB, t0);
+            b2 = Row(lic, userB.ToUpperInvariant(), t0.AddDays(1));
+            db.WpfCustomerProjections.AddRange(a1, a2, b1, b2);
+            await db.SaveChangesAsync();
+        }
+
+        // Grubun kaydı kilitlenme kurbanı olur: SQL Server'ın 1205'i, stratejinin sardığı biçimde.
+        var hook = new SaveHookInterceptor();
+        await using var hooked = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseSqlServer(_cs).AddInterceptors(hook).Options);
+        var fired = false;
+        hook.BeforeSave = () =>
+        {
+            if (fired || !hooked.ChangeTracker.Entries<WpfCustomerProjection>().Any(e => e.Entity.Id == a2.Id))
+                return Task.CompletedTask;
+            fired = true;
+            throw new InvalidOperationException("geçici hata",
+                new DbUpdateException("kayıt düştü", SqlExceptionFactory.Create(1205, "kilitlenme kurbanı")));
+        };
+
+        var first = await new CustomerIdentityMergeJob(hooked, new CustomerIdentityMerger(hooked))
+            .RunAsync(lic, apply: true, default);
+
+        fired.Should().BeTrue();
+        first.Groups.Should().Be(2);
+        first.FailedGroups.Should().Be(1, "kurban grup sayılır, iş durmaz");
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var rows = await vdb.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .Where(p => p.LicenseId == lic).ToDictionaryAsync(p => p.Id);
+        rows[a2.Id].MergedIntoId.Should().BeNull("kurban grup bütünüyle geri alındı");
+        rows[b2.Id].MergedIntoId.Should().Be(b1.Id, "öteki grup birleşti");
+        (await Job(vdb).RunAsync(lic, apply: true, default)).FailedGroups.Should().Be(0, "yeniden koşu tamamlar");
+        vdb.ChangeTracker.Clear();
+        (await vdb.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == a2.Id))
+            .MergedIntoId.Should().Be(a1.Id);
+    }
+
     // ── A5c: Shopper'ın açtığı GEÇİCİ kayıt ─────────────────────────────────
     // Geçici satırın ad/telefon/adresi kaydolanın KENDİ beyanı, bağlantısı
     // kanıtsız. Yayıncının satırı varken asıl kayıt olamaz; ondan yalnız
@@ -616,6 +674,59 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         rows.Values.Should().OnlyContain(p => (p.UpdatedAt - t0).Duration() < TimeSpan.FromMilliseconds(1),
             "payments/since imleci UpdatedAt'tir");
     }
+
+    /// <summary>Banka havalesi onayı S3b planı Karar 22: aynı shopper'ın onaylı banka satırı (Source = Bank; havaleye verilen
+    /// "Evet"in müşterisi) geçici kopyada. Birleştirici onu dekont gibi asıl kayda çevirir; bağlantı kanıt veremeyip düşünce
+    /// yalnız dekont müşterisiz kalır, banka satırının müşterisi insan kararınındır, kalır. İzlenen boşaltma da kayıttan sonraki
+    /// küme UPDATE'i de yalnız Source = Receipt'e yazar. UpdatedAt (payments/since imleci) ve Status (jeton) değişmez.</summary>
+    [Fact]
+    public async Task Kanit_kaybi_yalniz_dekontu_bosaltir_banka_satiri_kalir()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var lic = await NewLicenseAsync(db);
+        var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        // Üretilmiş kullanıcı adı; geçici satır yalnız harf farkıyla aynı kişi (kimlik anahtarı küçük harf).
+        var user = $"u-{Guid.NewGuid():N}";
+        var wpf = Row(lic, user, t0.AddDays(3));
+        wpf.Phone = NewPhone();
+        var provisional = ProvisionalRow(lic, user.ToUpperInvariant(), t0, NewPhone());
+        db.WpfCustomerProjections.AddRange(wpf, provisional);
+        db.Orders.Add(OrderFor(lic, wpf, t0));
+        var linkId = AddVerifiedShopperLink(db, lic, provisional, provisional.Phone!);
+        var shopperId = db.ShopperBroadcasterLinks.Local.Single(l => l.Id == linkId).ShopperId;
+        var receipt = ShopperReceipt(lic, shopperId, provisional.Id, t0);
+        var bank = BankRow(lic, shopperId, provisional.Id, t0);
+        db.Payments.AddRange(receipt, bank);
+        await db.SaveChangesAsync();
+
+        var report = await Job(db).RunAsync(lic, apply: true, default);
+
+        report.FailedGroups.Should().Be(0);
+        report.PaymentsToMove.Should().Be(2);
+        report.LinksUnbound.Should().Be(1, "geçici kopyadan taşınan bağ asıl kaydın telefonunu kanıtlamıyor");
+        db.ChangeTracker.Clear();
+        (await LinkTargetAsync(db, linkId)).Should().BeNull();
+        var rows = await db.Payments.AsNoTracking().Where(p => p.LicenseId == lic).ToDictionaryAsync(p => p.Id);
+        rows[receipt.Id].WpfCustomerId.Should().BeNull("dekontun müşterisi kanıtı düşen bağdan geldi");
+        rows[bank.Id].WpfCustomerId.Should().Be(wpf.Id,
+            "banka satırının müşterisi insan kararınındır: birleştirici asıl kayda çevirir, kanıt kaybı dokunmaz");
+        (rows[bank.Id].Status, rows[bank.Id].Source, rows[bank.Id].ShopperId).Should().Be(
+            (PaymentStatus.Approved, PaymentSource.Bank, (Guid?)shopperId));
+        rows[receipt.Id].Status.Should().Be(PaymentStatus.Pending, "Status jetondur, dokunulmaz");
+        rows.Values.Should().OnlyContain(p => (p.UpdatedAt - t0).Duration() < TimeSpan.FromMilliseconds(1),
+            "payments/since imleci UpdatedAt'tir");
+    }
+
+    /// <summary>Shopper'ın onaylı banka satırı (S3b'nin "Evet"inin yazdığı biçim: Source = Bank, BankHuman, hareketi taşır;
+    /// ReferansNo banka biçiminde, üretilmiş).</summary>
+    private static Payment BankRow(Guid license, Guid shopperId, Guid customerId, DateTimeOffset at) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = license, ShopperId = shopperId, WpfCustomerId = customerId,
+        ReferansNo = $"bank:{Guid.NewGuid():N}:1", Amount = 10m, PaidAt = at, CreatedAt = at, UpdatedAt = at,
+        Status = PaymentStatus.Approved, ApprovedAt = at, Source = PaymentSource.Bank,
+        ApprovalSource = PaymentApprovalSource.BankHuman, BankTransactionId = Guid.NewGuid(),
+    };
 
     [Theory]
     [InlineData(true)]

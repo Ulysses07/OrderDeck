@@ -15,19 +15,32 @@ namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 /// kayıtta boş.</param>
 public sealed record RecordAmounts(decimal? Effective, decimal Fee, bool H1, bool H2, decimal? CurrentNet);
 
+/// <summary>Tahsis kuralının bir satırı (<see cref="PaymentExpectationMath.AllocateConfirm"/>,
+/// <see cref="PaymentExpectationMath.AllocateReceipt"/>): birimin temsilcisine yazılacak tutar. Birim başına en çok bir satır,
+/// tutar 0'dan büyük.</summary>
+/// <param name="RecordId">Kayıt (<see cref="AllocationUnit.Representative"/>): tahsisin <c>ExpectationId</c>'si.</param>
+/// <param name="Amount">Tutar.</param>
+public sealed record AllocationLine(Guid RecordId, decimal Amount);
+
 /// <summary>
-/// Beklentinin saf çekirdeği (banka havalesi spec'i 2026-10-10 §2.1, §4.6.1-2, §18.10; S3a planı Karar 8-9): kaydın etkin tutarı,
-/// kalanı, sipariş kümesinin H1/H2 hâli, seçimin güncel borcu ve <c>OrderSetReliable</c>. Veritabanı okumaz, yazmaz; girdisi
-/// okuyucunun anlık görüntüsüdür (<see cref="ExpectationRecord"/>). Tutarlar <c>decimal</c>, eşitlik tam: tolerans ve yuvarlama
-/// yok.
+/// Beklentinin saf çekirdeği (banka havalesi spec'i 2026-10-10 §2.1, §4.2, §4.6.1-2, §18.10; S3a planı Karar 8-9, S3b planı
+/// Karar 8-9): kaydın etkin tutarı, kalanı, sipariş kümesinin H1/H2 hâli, seçimin güncel borcu, <c>OrderSetReliable</c> ve tahsis
+/// kuralı (havalenin ve dekont onayının hangi birime ne kadar yazacağı). Veritabanı okumaz, yazmaz; girdisi okuyucunun anlık
+/// görüntüsüdür (<see cref="ExpectationRecord"/>, <see cref="AllocationUnit"/>). Tutarlar <c>decimal</c>, eşitlik tam: tolerans ve
+/// yuvarlama yok.
 /// <para><b>Etkin tutar her okumada hesaplanır, hiçbir yere yazılmaz (§4.6.1-2, §18.10).</b> Küçülme bir tahsis satırı olarak
 /// saklansaydı her "Evet"te yeniden yazılır, iptal geri alınınca ya da ödemeden sonra ücret doğunca bayatlar, başka kayda
 /// (<c>Unconfirmed</c> kayıt, Birleştir/Ayır) yazılınca iki kez düşülürdü. Kalan <c>NetAmount</c>'tan hesaplansaydı iptal edilen
 /// siparişin payı hayalet kalan olurdu: kayıt 14 gün açık görünür, sonraki "Evet"te seçili gelirdi. Kalan, güncel borç, liste ve
 /// varsayılan seçim, tahsis ve fazla, §5-5 eşitliği ve dekont onayının tahsisi aynı değeri görür.</para>
-/// <para>S3d H1/H2, <see cref="CurrentDebt"/> ve <see cref="OrderSetReliable"/>'ı buradan çağırır (Karar 9): adımın nedenini
-/// (§4.6.1-3) aynı çekirdeğin H1/H2'si ve güncel borcuyla kurar, <see cref="OrderSetReliable"/>'ı olay değeri için kullanır;
-/// cevap 2 olduğu için S3d onu küme-bilinir sınaması olarak da kullanabilir.</para>
+/// <para><b>Tahsis yazan kod ayrı hesap kurmaz (§4.2, S3b planı Karar 8-9).</b> Birimin kalanı <see cref="Remaining"/>'dendir,
+/// küçülme payı <c>NetAmount</c> eksi parası gelmiş tahsislerdir; hangi birime ne kadar yazılacağını yalnız
+/// <see cref="AllocateConfirm"/> ("Evet") ve <see cref="AllocateReceipt"/> (dekont onayı) söyler. Yazıcı birimleri okuyucunun
+/// görüntüsünden kurar ve satırları yazar, tutarı kendisi hesaplamaz: iki hesap ayrışsaydı liste ile tahsis farklı kalan
+/// görürdü.</para>
+/// <para>S3d H1/H2, <see cref="CurrentDebt"/> ve <see cref="OrderSetReliable"/>'ı buradan çağırır (S3a planı Karar 9): adımın
+/// nedenini (§4.6.1-3) aynı çekirdeğin H1/H2'si ve güncel borcuyla kurar, <see cref="OrderSetReliable"/>'ı olay değeri için
+/// kullanır; cevap 2 olduğu için S3d onu küme-bilinir sınaması olarak da kullanabilir.</para>
 /// </summary>
 public static class PaymentExpectationMath
 {
@@ -191,6 +204,98 @@ public static class PaymentExpectationMath
         return !anyShrunk || payment <= currentDebt;
     }
 
+    /// <summary>
+    /// Havalenin ("Evet") tahsisi (§4.2, §2.2; S3b planı Karar 8). Birimler istek anı (eşitlikte temsilcinin Id'si) sırasıyla, en
+    /// eskiden. <b>Faz 1:</b> kalanı 0'dan büyük birimlere kalanlarına dek; sonuncusu kısmen kapanabilir (eksik ödeme).
+    /// <b>Faz 2:</b> havale seçilen kalanları aşıyorsa artan, aynı sırayla küçülmüş birimlere (<see cref="AllocationUnit.Shrunk"/>)
+    /// parası gelmiş tahsisleri <c>NetAmount</c>'a varana dek yazılır (<c>NetAmount − Paid</c>, faz 1'in yazdığı dahil), kalanı 0
+    /// ya da altında olsa da; kalan eksiye iner ("X ₺ fazla ödenmiş görünüyor", §2.1). Yoksa iptalden sonra istenen tutarı ödeyen
+    /// müşterinin parasının bir kısmı kayda bağlanmaz, iptal geri alınınca tam ödenmiş istek yeniden açılırdı. Bundan da artan
+    /// yazılmaz (fazla, S5). Kalanı 0 ya da altındaki küçülmemiş birim tahsis almaz (seçimi yalnız bağsız siparişlerini kargo adımına
+    /// verir), kalanı bilinmeyen birim de almaz. Kalan birimin tahsislerinden hesaplandığı için küçülme ikinci ödemede bir daha
+    /// düşmez (§18.10).
+    /// </summary>
+    /// <param name="units">Seçilen birimler (yalnız <c>session:</c>; birimi kuran süzer).</param>
+    /// <param name="amount">Havalenin tutarı.</param>
+    /// <returns>Birim başına temsilciye tek satır, birimlerin sırasıyla; tahsis yoksa boş.</returns>
+    public static IReadOnlyList<AllocationLine> AllocateConfirm(IReadOnlyList<AllocationUnit> units, decimal amount)
+    {
+        var ordered = InOrder(units);
+        var taken = new decimal[ordered.Count];
+        var left = amount;
+
+        for (var i = 0; i < ordered.Count && left > 0m; i++)
+        {
+            if (ordered[i].Remaining is not { } remaining || remaining <= 0m) continue;
+            taken[i] = Math.Min(remaining, left);
+            left -= taken[i];
+        }
+
+        for (var i = 0; i < ordered.Count && left > 0m; i++)
+        {
+            var share = Math.Min(ShrinkShare(ordered[i], taken[i]), left);
+            taken[i] += share;
+            left -= share;
+        }
+
+        return ordered
+            .Select((unit, i) => (unit.Representative, Amount: taken[i]))
+            .Where(x => x.Amount > 0m)
+            .Select(x => new AllocationLine(x.Representative, x.Amount))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Dekont onayının tahsisi (§4.2 son paragrafı; S3b planı Karar 9). İlk tutan kural:
+    /// <list type="number">
+    ///   <item>Kalanı tutara eşit tek birim: hepsi ona.</item>
+    ///   <item>Tutar tek bir küçülmüş birimin [kalan, <c>NetAmount − Paid</c>] aralığında (iki uç dahil): hepsi ona, kalanı eksiye
+    ///   iner. Kalanı 0 ya da altındaki küçülmüş birim de adaydır.</item>
+    ///   <item>Tutar açıkların (kalanı 0'dan büyük birimler) toplamı ile o toplama küçülmüş birimlerin küçülme paylarının eklendiği
+    ///   toplam arasında (iki uç dahil): hepsi, <see cref="AllocateConfirm"/>'ün iki fazıyla (açıklar kalanlarına dek, artan aynı
+    ///   sırayla küçülmüşlere).</item>
+    ///   <item>Tek açık birim var ve tutar onun kalanından küçük: kısmen ona.</item>
+    ///   <item>Yoksa kural tahsis üretmez (null): beklenti açık kalır, müşteride "beklentiye bağlanmamış onaylı ödeme" oluşur
+    ///   (§5-6).</item>
+    /// </list>
+    /// Tam eşitliğe aralıktan önce bakılır: aynı adımda bakılsaydı biri küçülmüş iki açık istekte öbürüne tam eşit dekont iki
+    /// eşleşme bulur, hiç tahsis edilmezdi. Bir adımda birden çok eşleşme belirsizliktir, sonraki adıma geçilmez (sahip kararı
+    /// §16-9'un ilkesi): güçlü kanıt (tam eşitlik ya da tek aralık) belirsizken daha zayıf kurala düşmek parayı tahminle bir
+    /// isteğe yazardı. Tutar açıkların toplamına tam eşit olsa da geçilmez: toplam, aralığı tutan küçülmüş birimlerden birinin
+    /// küçülmeden önceki kalanına da denk gelebilir (160'tan 80'e küçülmüş iki birim, 160'lık dekont: ikisi mi, biri mi
+    /// ödendi bilinmez). Kalanı 0 ya da altındaki küçülmemiş birim ve kalanı bilinmeyen birim hiçbir adımda sayılmaz. Tutar 0 ya da
+    /// altındaysa (gönderimde tutarı okunamayan dekont 0 yazılır) kural tahsis üretmez: aralık ya da kısmi kural 0'lık satır
+    /// yazardı.
+    /// </summary>
+    /// <param name="units">Aday birimler; birimi kuran seçer (S3b planı Karar 9).</param>
+    /// <param name="amount">Dekontun tutarı.</param>
+    /// <returns>Birim başına temsilciye tek satır; kural tahsis üretemezse null.</returns>
+    public static IReadOnlyList<AllocationLine>? AllocateReceipt(IReadOnlyList<AllocationUnit> units, decimal amount)
+    {
+        if (amount <= 0m) return null;
+
+        var known = InOrder(units).Where(u => u.Remaining is not null).ToList();
+        var open = known.Where(u => u.Remaining > 0m).ToList();
+
+        var equal = open.Where(u => u.Remaining == amount).ToList();
+        if (equal.Count > 1) return null;
+        if (equal is [var single]) return [new AllocationLine(single.Representative, amount)];
+
+        var inRange = known
+            .Where(u => u is { Shrunk: true, NetAmount: { } net } && u.Remaining <= amount && amount <= net - u.Paid)
+            .ToList();
+        if (inRange.Count > 1) return null;
+        if (inRange is [var shrunk]) return [new AllocationLine(shrunk.Representative, amount)];
+
+        var openSum = open.Sum(u => u.Remaining.GetValueOrDefault());
+        var widest = openSum + known.Sum(u => ShrinkShare(u, Math.Max(u.Remaining.GetValueOrDefault(), 0m)));
+        if (openSum <= amount && amount <= widest) return AllocateConfirm(known, amount);
+
+        if (open is [var only] && amount < only.Remaining) return [new AllocationLine(only.Representative, amount)];
+
+        return null;
+    }
+
     /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0.</summary>
     private static decimal RequestedFee(ExpectationRecord r) =>
         r is { ProductTotal: { } productTotal, TotalBeforeBalance: { } beforeBalance } && beforeBalance > productTotal
@@ -212,4 +317,14 @@ public static class PaymentExpectationMath
 
         return prices;
     }
+
+    /// <summary>Tahsis kuralının sırası: istek anı, eşitlikte temsilcinin Id'si (en eskiden; okuyucunun sırası).</summary>
+    private static List<AllocationUnit> InOrder(IReadOnlyList<AllocationUnit> units) =>
+        units.OrderBy(u => u.RequestedAt).ThenBy(u => u.Representative).ToList();
+
+    /// <summary>Küçülme payı (S3b planı Karar 8): küçülmüş birimin, bu tahsiste ona yazılan <paramref name="taken"/>'dan sonra
+    /// parası gelmiş tahsisleri <c>NetAmount</c>'a varana dek alabileceği, en az 0. Küçülmemiş ya da kalanı bilinmeyen birimde
+    /// 0.</summary>
+    private static decimal ShrinkShare(AllocationUnit unit, decimal taken) =>
+        unit is { Shrunk: true, Remaining: not null, NetAmount: { } net } ? Math.Max(0m, net - unit.Paid - taken) : 0m;
 }

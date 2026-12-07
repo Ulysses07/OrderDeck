@@ -21,9 +21,27 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <param name="ReceiptCustomerId">Dekontun müşterisi, bağlantıdan kanıt kuralıyla çözülmüş (<see cref="ShopperCustomerResolver"/>).</param>
 public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid ReceiptCustomerId);
 
+/// <summary>Onay bağdaştırmasının seçimi (<see cref="PaymentMatchReconciler.PlanApprovalAsync"/>; bağdaştırıcının sınıf özeti, "Plan ve
+/// bağ"; S3b planı Görev 11): dekontun müşterisi ve aday hareketleri.</summary>
+/// <param name="ReceiptCustomerId">Dekontun müşterisi, bağlantıdan kanıt kuralıyla çözülmüş (<see cref="ShopperCustomerResolver"/>).</param>
+/// <param name="Candidates">Dekontun aday hareketleri, onaydaki kuralla (tek aday bağlanır; yoksa ya da birden çoksa gölge yolu gap
+/// yazar).</param>
+public sealed record ApprovalPlan(Guid ReceiptCustomerId, IReadOnlyList<BankTransaction> Candidates);
+
+/// <summary>"Evet"in IBAN çifti (<see cref="PaymentMatchReconciler.ConfirmIbanAsync"/>; tasarım §2.5, S3b planı Karar 2).</summary>
+/// <param name="Taught">Çift eklendi ya da yükseltildi: özet geçerli IBAN'dan, hareket dışlanmamış. Yanlışsa hiçbir şey yazılmadı,
+/// karar işaretlenmedi; çağıran <see cref="BankIbanState"/>'e dokunmaz (<c>Disputed</c> yeni bir <c>BankConfirm</c>'e dek kalır).</param>
+/// <param name="MemoryId">Eklenen ya da yükseltilen çift (olayın <c>memoryId</c>'si); öğretmediyse null.</param>
+/// <param name="PriorSource">Yükseltilen çiftin önceki kaynağı (olayın <c>learnedFrom</c>'u, yalnız denetim izi); yeni çiftte ve
+/// öğretmediyse null.</param>
+/// <param name="Learned">Yeni çift eklendi; yanlışsa var olan çift yükseltildi (ya da öğretilmedi).</param>
+/// <param name="PersonCount">Özetin sayılan bağlarının kişi sayısı (<see cref="IbanBondPersons"/>), kendi kişisi dahil (yeni çift
+/// okumada yoktur), kaynağa bakılmadan: iki ya da daha çoksa çağıran <c>Shared</c> yazar. Öğretmediyse 0.</param>
+public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemorySource? PriorSource, bool Learned, int PersonCount);
+
 /// <summary>
 /// İnsan kararını gölge önerisine bağlar (spec §6). Aday = aynı lisans, gelen, tutar eşit,
-/// ±2 gün, henüz bir dekonta bağlanmamış, başka bir müşteriye karar verilmemiş ve eşleştiricinin dışlamadığı
+/// ±2 gün, henüz bir dekonta bağlanmamış, başka bir kişiye karar verilmemiş ve eşleştiricinin dışlamadığı
 /// (<see cref="PaymentMatcher.IsExcluded"/>: POS tahsilatı vb. müşteri havalesi değildir). Tek aday → bağla; çoklu → gönderen
 /// adının tüm tokenları açıklamada geçen TEK aday; hâlâ çoklu/yok → PaymentMatchGap. Ret hiçbir şey yapmaz. Elle eşleme
 /// dışlanan kodlu hareketi de kabul eder: admin'in açık kararıdır. Onun karşı IBAN'ını ise öğretmez: POS mutabakatının
@@ -36,8 +54,9 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// ve admin kaldırana dek sonraki havalelere yanlış öneri üretirdi. Doğrulanmamış bağ yine kurulur ve karşılaştırılır
 /// (ölçüm), yalnız öğretmez; günlüğe yalnız kimlikler yazılır. Onay işinin gecikmesi
 /// (<see cref="PaymentMatchReconcileJob.ApprovalDelay"/>) bu tek adayların çoğunu baştan önler.</para>
-/// <para><b>Bir insan kararı ötekini ezmez.</b> Başka müşteriye elle verilmiş hareket onayda aday değildir; aynı müşteriye
-/// verilmişse dekont satıra yalnız iliştirilir, kararın durumu ve anı korunur. Kararın kilidi <see cref="PaymentMatch.DecidedAt"/>'tir,
+/// <para><b>Bir insan kararı ötekini ezmez.</b> Başka kişiye elle verilmiş hareket onayda aday değildir; aynı kişiye (dekontun
+/// satırı ya da kişinin öbür satırı; aşağıda "Kişi düzeyi karşılaştırma") verilmişse dekont satıra yalnız iliştirilir, kararın
+/// durumu, müşterisi ve anı korunur. Kararın kilidi <see cref="PaymentMatch.DecidedAt"/>'tir,
 /// müşteri değil: KVKK silmesi kararın müşterisini boşaltır, anını ve sonucunu ölçüm için bırakır
 /// (<see cref="BankSubjectScrub.MatchForCustomer"/>); o satır da başka bir kişinin kararıdır, kimsenin dekontuna aday olmaz
 /// (yoksa silinen kişinin havalesi başka müşterinin ödemesi sayılırdı). Elle eşleme yalnız karara bağlanmamış
@@ -58,14 +77,16 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// çözümü hiçbir şey yazmaz, elle eşleme <see cref="MatchingStoppedMessage"/> fırlatır: saklı hareket işlenmez, IBAN öğrenilmez,
 /// LastConfirmedAt tazelenmez, verisi silinmiş bağlantıda gap birikmez. Bağlantısı hiç olmayan lisans bugünkü gibi. Kaldırma
 /// açık kalır (bağ siler), ama ardından yeniden hesap koşmaz: saklı hareketin açıklamasından ve IBAN hafızasından yeni öneri
-/// yazmak durdurulmuş bağlantının verisini işlemek olurdu. Satır öneri yok kalır, <see cref="UnmatchAsync"/> false döner.</para>
+/// yazmak durdurulmuş bağlantının verisini işlemek olurdu. Satır öneri yok kalır, <see cref="UnmatchAsync"/> false döner. Silinen
+/// bağdan türeyen karar katmanı önerilerinin boşalması (aşağıda, "Karar katmanı kilidi") durdurulmuş bağlantıda da koşar: yalnız
+/// türemiş veriyi boşaltır, hiçbir şey öğretmez ve saklı veriden öneri yazmaz (K-6'nın yasakladığı öğrenmedir).</para>
 /// <para><see cref="BankHasher"/> istemez: yalnız harekette ve hafızada saklı hash'leri karşılaştırır.</para>
 /// <para><b>Eşzamanlılık.</b> <see cref="PaymentMatch.UpdatedAt"/> eşzamanlılık jetonudur; her kayıtta DbContext ilerletir. Bir
 /// işlem okuduğu satır kaydetmeden önce değiştiyse (DbUpdateConcurrencyException: eşleştiricinin yeniden hesabı, başka bir
-/// insan kararı), seçtiği aday seçimle satırın izlenerek okunması arasında başka bir karara bağlandıysa (bayat seçim;
-/// jeton bu pencereyi görmez) ya da tekil bir indekse takıldıysa (DbUpdateException: aynı dekont iki harekete —
-/// filtreli PaymentId indeksi —, aynı dekonta ikinci gap, aynı IBAN'a ikinci hafıza satırı) denemenin izi atılır ve işlem
-/// BİR kez baştan koşar:
+/// insan kararı), seçtiği aday seçimle satırın izlenerek okunması arasında dekonta ya da başka kişinin kararına bağlandıysa
+/// (bayat seçim; jeton bu pencereyi görmez) ya da tekil bir indekse takıldıysa (DbUpdateException: aynı dekont iki harekete —
+/// filtreli PaymentId indeksi —, aynı dekonta ikinci gap, aynı satıra aynı IBAN'ın ikinci çifti — geniş tekil
+/// <c>(LicenseId, IbanHash, WpfCustomerId)</c>) denemenin izi atılır ve işlem BİR kez baştan koşar:
 /// başındaki "zaten bağlı / gap var / hafıza var" denetimleri eşzamanlı yazanın sonucunu görür, yani indeks ihlali "zaten
 /// bağlı" olarak sessizce sonuçlanır. İkinci çakışmada vazgeçilir: iş yolları (<see cref="ReconcileApprovalAsync"/>,
 /// <see cref="TryResolveGapAsync"/>) uyarı loglar, admin yolları (<see cref="ManualMatchAsync"/>,
@@ -89,7 +110,9 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// kapsamın sonraki SaveChanges'i onu yeniden denemez. Hareketler izlenmeden okunur.</para>
 /// <para><b>IBAN hafızası eski havalelere de uygulanır.</b> Eşleştirici hafızayı yalnız hesap anında okur. Elle eşleme YENİ bir
 /// bağ yazınca ya da kaldırma bir bağı silince (öğretilmiş satır ya da süre geri çekmesinin silmesi), aynı lisans ve IBAN
-/// özetinin kararsız satırları hafızanın güncel haliyle yeniden hesaplanır (<see cref="ReevaluateUndecidedAsync"/>). Elle eşleme
+/// özetinin kararsız satırları hafızanın güncel haliyle yeniden hesaplanır (<see cref="ReevaluateUndecidedAsync"/>; karar
+/// katmanındaki satırlar yeniden hesaplanmaz, kaldırmanın sildiği bağdan türeyen önerileri kaldırmanın kaydında boşalır: aşağıda,
+/// "Karar katmanı kilidi"). Elle eşleme
 /// var olan bağı TAZELEYİNCE yalnız bağdan önce hesaplanmış kararsız satırlar (satırın jetonu bağın oluşturulmasından eski):
 /// bağ değişmez, ondan sonra hesaplananlar onu zaten gördü; bağ dekont onayıyla öğrenildiyse ya da bu kuraldan önce kurulduysa
 /// öncekiler taramayı beklemesin. Kararsız: öneri ya da öneri yok, karar anı ve dekont boş, karar katmanında değil (aşağıda);
@@ -120,7 +143,19 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// elle eşleneni değerlendirme kendi dalıyla karar katmanına alır, karar ve öğrettiği bağ kalır
 /// (<see cref="BankPaymentDecisionService"/>). Kaldırmadan sonraki yeniden hesap eşleştiricinin kilidine tabidir: kaldırmanın
 /// kaydından sonra satırı değerlendirme karar katmanına alırsa eşleştirici ona dokunmaz (değerlendirmenin hesabı kalır),
-/// <see cref="UnmatchAsync"/> yine true döner.</para>
+/// <see cref="UnmatchAsync"/> yine true döner. Kaldırma bir IBAN bağını sildiyse (öğretilmiş satır ya da süre geri çekmesinin silmesi)
+/// o bağdan türeyen karar katmanı önerileri ise kaldırmanın kaydında, aynı SaveChanges'te boşalır (son inceleme bulgusu C2; kontrolcü
+/// kararı: tasarım §3'ün dördüncü istisnasına yönetici kaldırması da girer, yalnız karar katmanı satırları; metni <c>docs(bank)</c>
+/// işinde): kayıttan sonraki yeniden hesap kilitli satıra dokunmaz, öneri kalsaydı bayat ekranın "Evet"i silinen bağın kişisine yanlış
+/// bir banka ödemesi yazardı. Kural karar servisinin geri almasınınkidir (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>,
+/// KVKK silmesinin öneri kuralı, yalnız önerili satırlar): özetin kaldırılan hareket dışındaki karar katmanı satırlarında önerilen
+/// kişinin kalan bağı yoksa soruda öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1 (bayat "Evet" 409 <c>stale</c>);
+/// kararlı satırda yalnız öneri, IBAN desteği ve kanıt boşalır; kişi başka bir bağla destekleniyorsa öneri kalır. Süzgeç sorgudadır:
+/// kararsız satır bugünkü yolda kalır (kayıttan sonraki yeniden hesap yalnız penceresindekini alır; yukarıda, "IBAN hafızası eski
+/// havalelere de uygulanır"), kural ona yazmaz; prod'da karar katmanı satırı yok, canlı veri değişmez: bağ silen kaldırmaya özet
+/// başına yalnız süzgeçli satır okuması eklenir (<c>(LicenseId, Decision)</c> indeksinde aranabilir; önerili satır yoksa kalan bağlar
+/// okunmaz). Durdurulmuş bağlantıda da koşar (yukarıda, "Durdurulmuş bağlantı"). Eşzamanlı değerlendirmeye karşı kalan pencere
+/// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te belgeli (kaldırma karar kilidini almaz).</para>
 /// <para><b>Kişi düzeyi karşılaştırma (tasarım §2.4; S2b).</b> Önerinin dekontun ya da elle eşlemenin müşterisini gösterip
 /// göstermediği satırın sürümüne bağlıdır (<see cref="PaymentMatch.MatcherVersion"/>, <see cref="SameProposalPersonAsync"/>): kişi
 /// düzeyi eşleştiricinin satırında (<see cref="PaymentMatcher.PersonLevelVersion"/>) aynı kişi yeter
@@ -131,9 +166,27 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// Kişi <c>GroupId</c>'dir; WPF onu doğrulanmamış kayıt formu telefonuyla da birleştirir. Yanlış grupta yalnız tutar ve zamana
 /// dayanan tek aday bağı da doğrulanmış sayılır, havalenin IBAN'ı dekontun satırına (başka bir insanın) öğrenilir; bağ satıra
 /// yazıldığı için Ayır onu geri almaz, kaldırma siler (S2b planı Karar 4; sahip kararı, PR gövdesi).
-/// Dekont adaylarının <c>taken</c> kümesi, bayat seçim denetimi ve <see cref="LearnIbanAsync"/>'in başka satıra kayıtlı bağı (aynı
-/// kişinin öbür satırındaki bağ da <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>) satır düzeyinde kalır: ikinci bağ dar
-/// tekil indeks <c>(LicenseId, IbanHash)</c> dururken yazılamaz; kişi düzeyine S3b alır.</para>
+/// <see cref="LearnIbanAsync"/>'in çelişkisi kişi düzeyindedir (aşağıda, "IBAN çifti satır başınadır"). Dekont adaylarının
+/// <c>taken</c> kümesi, bayat seçim denetimi ve iliştirme de kişi düzeyindedir (S3b planı Görev 4;
+/// <see cref="DecidedForOtherPersonAsync"/>): karşılaştırılan öneri değil elle kararın müşterisidir, satırın sürümüne bakılmaz.
+/// Aynı kişinin öbür satırına elle verilmiş havale dekontun adayıdır (satır düzeyinde başkasının kararı sayılır, aday olmazdı):
+/// tek aday kalır ya da ad daraltması onu seçerse dekont ona yalnız iliştirilir, gap açılmaz. Bedeli: pencerede aynı tutarlı bağsız
+/// ikinci bir havale varsa ve ad daraltması ikisini ayıramıyorsa dekont <see cref="PaymentMatchGapReason.AmbiguousCandidates"/>
+/// gap'ine düşer, gap çözümü de bu belirsizlikte bağ kurmaz; satır düzeyinde o havale tek aday kalır, dekont ona bağlanırdı
+/// (havale başka bir müşterinin olabilir: temkinli yön, açık gap sayısı bu durumda artar).</para>
+/// <para><b>IBAN çifti satır başınadır, çelişki kişi düzeyindedir (tasarım §2.4, §2.5; S3b planı Karar 1-3).</b> Dar tekil
+/// <c>(LicenseId, IbanHash)</c> S3b göçüyle düştü; tekil olan geniş indekstir, çift (özet, satır)'dır. Gölge öğrenme
+/// (<see cref="LearnIbanAsync"/>: dekont bağdaştırması, gap çözümü, elle eşleme) bu satırın çiftini tazeler; çifti yoksa özetin sayılan
+/// bağları (<see cref="IbanBondPersons"/>, eşleştiricinin IBAN kümesinin kuralı) yalnız bu kişideyse ya da hiç yoksa bu satıra çift
+/// yazar: aynı kişinin öbür satırının çifti çelişki değildir, yanına bu satırınki doğar (kişinin aynı özette birden çok çifti olur;
+/// öneri satırı <see cref="PaymentMatcher"/>'da). Sayılmayan bağ (geçici ya da silinmiş kopyada, silinmiş asıl kayıtta) da engel
+/// değildir. Başka kişinin sayılan bağı <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>'dır: gölge ikinci kişiye bağ
+/// öğretmez (tasarım §2.5'in <c>Shared</c>'i IBAN "iki farklı kişi için onaylanınca" yazılır; gölge bağı ilk onay sayılmaz, §16-3).
+/// "Evet" (<see cref="ConfirmIbanAsync"/>) başka kişinin çiftine bakmadan öğretir; kişi sayımı aynı kuraldır. K-6
+/// (<see cref="RewindIbanConfirmationAsync"/>'in araması, <see cref="RemainingConfirmationsAsync"/>) satır düzeyinde kalır: çifti o
+/// satıra verilmiş kararlar doğrular; kişi düzeyi sayım öbür satırın kararlarıyla çifti yaşatırdı (geç silme). Eşzamanlı iki gölge
+/// öğrenme iki kişiye çift yazabilir (oku-sonra-ekle; RCSI'da kilitsiz okuma öbürünü görmez): bilinen kalıntı, sonucu fazladan soru.
+/// Aynı satıra eşzamanlı iki öğrenme ise geniş tekilde çarpışır; yeniden deneme çifti bulup tazeler.</para>
 /// <para><b>Dekontun müşterisi bağlantıdan kanıt kuralıyla çözülür</b> (tasarım §2.5; <see cref="ShopperCustomerResolver"/>): kopyada
 /// kalmış bağlantı asıl kayda, birleştirilmiş geçici kopyadaki bağlantı yalnız shopper'ın telefonu asıl kaydı kanıtlıyorsa; kanıtsızsa
 /// müşteri bilinmez. Onay bağdaştırması ve gap çözümü o zaman "bağ yok" yolundadır: gap yazılmaz, o shopper'ın açık gap'i bu yoldan
@@ -146,12 +199,41 @@ public sealed record GapPlan(Guid GapId, Guid PaymentId, string PayerName, Guid 
 /// ayrımı karar katmanı içindir (S3a planı Görev 10-11): değerlendirme bağı kararla aynı SaveChanges'te kurar. Değerlendirmenin gap
 /// planı dalı (S3a planı Karar 4(6)) yöneticinin bağ kaldırdığı harekete doğrulanmış bağ kurmaz (<see cref="AdminUnlinkedAsync"/>):
 /// admin'in kaldırdığı bağ karar katmanında da kendiliğinden geri gelmez ("Kaldırma dekontu ölçümden düşürmez"). Gölge yolu aynı kalır:
-/// <see cref="TryResolveGapAsync"/> plan, bağ (<see cref="LinkAsync"/>), gap kapanışı ve kayıttır; onay bağdaştırması değişmez.</para>
+/// <see cref="TryResolveGapAsync"/> plan, bağ (<see cref="LinkAsync"/>), gap kapanışı ve kayıttır. Onay bağdaştırması da aynı ayrımla
+/// (tasarım §4.4; S3b planı Görev 11, Karar 12): <see cref="PlanApprovalAsync"/> seçimi yazmadan verir (<see cref="ApprovalPlan"/>),
+/// <see cref="AttachVerifiedAsync"/> doğrulanmış bağı verilen izlenen satıra yazar (<see cref="LinkAsync"/>'in yazımı, gap'siz), kaydetmez.
+/// <c>enabled</c> lisansta <c>Since</c>'ten yeni tek adayı karar servisi (<see cref="BankPaymentDecisionService.ReconcileReceiptAsync"/>)
+/// kararla aynı kayıtta kapatır: doğrulanmış bağda (ya da aynı kişiye elle karar verilmiş <c>None</c> satırda) bağ ve
+/// <c>ClosedByReceipt</c>, doğrulanmamış ya da yöneticinin kaldırdığı adayda bağ yok, dekont gap'e düşer. Öbür hâllerde gölge yolu
+/// (<see cref="ReconcileApprovalAsync"/>: plan, bağ ya da gap, kayıt) bugünkü gibidir; taramanın 1b'sinin "önceden dekonta bağlanmış
+/// <c>None</c> satır" dalı bayrak kapalıyken kurulmuş bağlar ve onay işinin iki plan okuması arasındaki yarışının kalıntısı (karar
+/// servisinin sınıf özeti, "Bilinen kalıntı") için yedek kalır.</para>
 /// <para>Günlüğe açıklama, ad ya da IBAN yazılmaz; yalnız kimlikler.</para>
 /// </summary>
 public sealed class PaymentMatchReconciler
 {
     public static readonly TimeSpan CandidateWindow = TimeSpan.FromDays(2);
+
+    /// <summary>
+    /// <paramref name="at"/>'in ±<see cref="CandidateWindow"/> aday penceresinin sınırları (dahil), UTC'de
+    /// <see cref="DateTimeOffset.MinValue"/> ve <see cref="DateTimeOffset.MaxValue"/>'ya kırpılmış. Dekontun ödeme anı takvimin ucunda
+    /// olabilir (shopper ucu geçmiş tarihi reddetmez, WPF senkronu anı olduğu gibi yazar): <c>an ± pencere</c> taşınca
+    /// <see cref="ArgumentOutOfRangeException"/> atar, dekont onayı 500 dönerdi (inceleme bulgusu). Normal anda sınırlar aynı anlardır,
+    /// yalnız ofsetleri UTC'dir (sorgular anı karşılaştırır). <see cref="CandidateWindow"/> ile tarih aritmetiği yapan her yer bunu
+    /// kullanır.
+    /// </summary>
+    public static (DateTimeOffset Start, DateTimeOffset End) CandidateWindowBounds(DateTimeOffset at)
+    {
+        var ticks = at.UtcTicks;
+        var window = CandidateWindow.Ticks;
+        var start = ticks - DateTimeOffset.MinValue.UtcTicks < window
+            ? DateTimeOffset.MinValue
+            : new DateTimeOffset(ticks - window, TimeSpan.Zero);
+        var end = DateTimeOffset.MaxValue.UtcTicks - ticks < window
+            ? DateTimeOffset.MaxValue
+            : new DateTimeOffset(ticks + window, TimeSpan.Zero);
+        return (start, end);
+    }
 
     /// <summary>Bir elle eşlemenin ya da kaldırmanın yeniden değerlendirdiği en çok satır; kalanını telafi taraması yapar.</summary>
     public const int MaxReevaluationsPerTrigger = 100;
@@ -193,11 +275,44 @@ public sealed class PaymentMatchReconciler
         await TryResolveGapAsync(tx, ct);
     }
 
+    /// <summary>Onay bağdaştırmasının gölge yolu (sınıf özeti, "Plan ve bağ"): plan (<see cref="PlanApprovalAsync"/>), tek adayda bağ
+    /// (<see cref="LinkAsync"/>), aday yoksa ya da birden çoksa gap; kayıt. Dekont onayının işi, hâl karar servisinin <c>enabled</c>
+    /// dalının değilse koşar (<see cref="PaymentMatchReconcileJob"/>; dal yazamazsa bu yol koşmaz, iş yeniden denenir).</summary>
     public async Task ReconcileApprovalAsync(Payment payment, CancellationToken ct)
     {
         if (!await RetryOnceAsync(() => ReconcileApprovalOnceAsync(payment, ct), ct))
             _log.LogWarning("Gölge bağdaştırma: ödeme {PaymentId} iki denemede de eşzamanlı bir yazıyla çakıştı; vazgeçildi",
                 payment.Id);
+    }
+
+    /// <summary>Onay bağdaştırmasının seçimi, yazmadan (sınıf özeti, "Plan ve bağ"; S3b planı Görev 11): bağlantı eşleştirmeye kapalı
+    /// değil, dekontun müşterisi çözülüyor, dekont zaten bağlı değil ve gap'i yok; değilse null. Bağlı: bir harekete bağlanmış
+    /// (<see cref="Payment.BankTransactionId"/> dolu: "Evet"le onaylanmış dekont, banka satırı) ya da bir eşleşme satırı onu taşıyor
+    /// (gölge bağ, dekont onayının kapattığı soru, "Bu dekontun havalesi"). Adaylar onaydaki kuralla (<see cref="CandidatesAsync"/>),
+    /// sayısına bakılmadan döner. Okumalar izlenmez ve veritabanınındır. Gölge yolu (<see cref="ReconcileApprovalAsync"/>) ve karar
+    /// servisinin <c>enabled</c> dalı (<see cref="BankPaymentDecisionService.ReconcileReceiptAsync"/>) aynı seçimi kullanır: ikisi
+    /// ayrışamaz.</summary>
+    public async Task<ApprovalPlan?> PlanApprovalAsync(Payment payment, CancellationToken ct)
+    {
+        // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantıda saklı hareket işlenmez; verisi silinmiş bağlantıda her onay
+        // yeni bir gap yazardı (sınıf özeti). Bağlantısız lisans (null) bugünkü gibi.
+        if (await ObifinConnectionService.MatchingStateAsync(_db, payment.LicenseId, ct) == false) return null;
+        var wpfCustomerId = await ResolveWpfCustomerAsync(payment.ShopperId, payment.LicenseId, ct);
+        if (wpfCustomerId is null)
+        {
+            _log.LogInformation("Reconcile: shopper→WPF müşteri bağı yok (ödeme {PaymentId})", payment.Id);
+            return null;
+        }
+        // İdempotent: iş yeniden koşsa da, eşzamanlı bir koşu (ya da gap çözümü) kazanmış olsa da ikinci satır yazılmaz.
+        if (payment.BankTransactionId is not null
+            || await _db.PaymentMatchGaps.AnyAsync(g => g.PaymentId == payment.Id, ct)
+            || await _db.PaymentMatches.AnyAsync(m => m.PaymentId == payment.Id, ct))
+        {
+            _log.LogDebug("Reconcile: ödeme {PaymentId} zaten bağlı ya da gap'i var", payment.Id);
+            return null;
+        }
+        return new ApprovalPlan(wpfCustomerId.Value, await CandidatesAsync(payment.LicenseId, payment.Amount, payment.PaidAt,
+            payment.PayerName, wpfCustomerId.Value, ct));
     }
 
     /// <summary>Gap çözümünün seçimi, yazmadan (sınıf özeti, "Plan ve bağ"; <see cref="TryResolveGapAsync"/>'in seçimi): hareket
@@ -213,7 +328,7 @@ public sealed class PaymentMatchReconciler
         // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantının hareketi gap çözmez (sınıf özeti).
         if (await ObifinConnectionService.MatchingStateAsync(_db, tx.LicenseId, ct) == false) return null;
         if (await _db.PaymentMatches.AnyAsync(m => m.BankTransactionId == tx.Id && m.PaymentId != null, ct)) return null;
-        var windowStart = tx.OccurredAt - CandidateWindow; var windowEnd = tx.OccurredAt + CandidateWindow;
+        var (windowStart, windowEnd) = CandidateWindowBounds(tx.OccurredAt);
         // Bağlı ödemenin açık gap'i (iki eşzamanlı bağdaştırmanın biri gap, biri bağ yazdıysa) aday değildir: onu ikinci bir
         // harekete bağlamak filtreli PaymentId indeksine takılırdı.
         var open = await (from g in _db.PaymentMatchGaps
@@ -248,7 +363,8 @@ public sealed class PaymentMatchReconciler
     /// 4(4)): satır <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, dekontun gönderen adı açıklamada geçiyor ya da dekont yönetici
     /// elle eşlemesine iliştirilmiş: hareketin en yeni elle eşleme ya da kaldırma denetimi (<see cref="AuditEvents.BankMatchManual"/>,
     /// <see cref="AuditEvents.BankMatchUnmatch"/>; hedefi hareket) elle eşleme. <see cref="LinkAsync"/> kararlı satıra yalnız aynı
-    /// müşterinin dekontunu iliştirir (Karar 12). Aynı anlı iki denetimde kaldırma önde sayılır: belirsizlik doğrulama değildir.
+    /// kişinin (satırın ya da kişinin öbür satırının) dekontunu iliştirir (Karar 12; S3b planı Görev 4). Aynı anlı iki denetimde
+    /// kaldırma önde sayılır: belirsizlik doğrulama değildir.
     /// Dekontu olmayan satırda yanlış. Yazmaz.</summary>
     public async Task<bool> ExistingLinkVerifiedAsync(PaymentMatch row, BankTransaction tx, CancellationToken ct)
     {
@@ -293,7 +409,7 @@ public sealed class PaymentMatchReconciler
     /// <summary>Doğrulanmış tek aday bağını verilen izlenen satıra kurar (sınıf özeti, "Plan ve bağ"; S3a planı Karar 4(6)): dekont,
     /// gerçek müşteri (dekontunki), karar anı ve öneriyle karşılaştırmanın durumu (<see cref="LinkAsync"/>'in kuralı); IBAN
     /// <see cref="LearnIbanAsync"/>'in kuralıyla öğretilir ya da bağ tazelenir (<see cref="IbanMemorySource.HumanApproval"/>; özetsiz,
-    /// geçersiz özetli hareket ve başka müşteriye kayıtlı bağ öğretmez); gap çözülür. Kaydetmez: çağıranın tek SaveChanges'i satırı,
+    /// geçersiz özetli hareket ve başka kişinin sayılan bağı öğretmez); gap çözülür. Kaydetmez: çağıranın tek SaveChanges'i satırı,
     /// gap'i ve bağı kararla birlikte yazar. Bağın doğrulanmışlığını (<see cref="ConfirmsAsync"/>) çağıran sınar; satırın karar katmanı
     /// alanlarına dokunmaz.</summary>
     public async Task LinkVerifiedAsync(PaymentMatch row, BankTransaction tx, GapPlan plan, CancellationToken ct)
@@ -301,10 +417,28 @@ public sealed class PaymentMatchReconciler
         var now = DateTimeOffset.UtcNow;
         row.PaymentId = plan.PaymentId; row.UpdatedAt = now;
         row.ActualWpfCustomerId = plan.ReceiptCustomerId; row.DecidedAt = now;
-        (row.Status, _) = await LinkStatusAsync(row, plan.ReceiptCustomerId, ct);
+        (row.Status, _) = await HumanStatusAsync(row, plan.ReceiptCustomerId, ct);
         await LearnIbanAsync(row, tx, plan.ReceiptCustomerId, IbanMemorySource.HumanApproval, ct);
         var gap = await _db.PaymentMatchGaps.FirstAsync(g => g.Id == plan.GapId, ct);
         gap.ResolvedBankTransactionId = tx.Id; gap.ResolvedAt = now;
+    }
+
+    /// <summary>Onay bağdaştırmasının doğrulanmış bağını verilen izlenen satıra yazar (sınıf özeti, "Plan ve bağ"; S3b planı Görev 11,
+    /// Karar 12): <see cref="LinkAsync"/>'in yazımı, gap'siz (onay bağdaştırmasının dekontunun gap'i yoktur, <see cref="PlanApprovalAsync"/>).
+    /// Dekont bağlanır. Satırda aynı kişiye elle verilmiş karar varsa (gerçek müşteri dolu) dekont yalnız iliştirilir: kararın durumu,
+    /// müşterisi, anı ve IBAN işareti admin'inki kalır, IBAN'ı elle eşleme kararın satırına zaten öğretti. Yoksa gerçek müşteri dekontunki,
+    /// karar anı, öneriyle karşılaştırmanın durumu (<see cref="HumanStatusAsync"/>) ve IBAN <see cref="LearnIbanAsync"/>'in kuralıyla
+    /// (<see cref="IbanMemorySource.HumanApproval"/>; özetsiz, geçersiz özetli hareket ve başka kişinin sayılan bağı öğretmez). Bağın
+    /// doğrulanmışlığını ve adayın hâlâ seçilebilir olduğunu çağıran sınar; satırın karar katmanı alanlarına dokunmaz, kaydetmez.</summary>
+    public async Task AttachVerifiedAsync(PaymentMatch row, BankTransaction tx, Guid paymentId, Guid receiptCustomer,
+        CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        row.PaymentId = paymentId; row.UpdatedAt = now;
+        if (row.ActualWpfCustomerId is not null) return;
+        row.ActualWpfCustomerId = receiptCustomer; row.DecidedAt = now;
+        (row.Status, _) = await HumanStatusAsync(row, receiptCustomer, ct);
+        await LearnIbanAsync(row, tx, receiptCustomer, IbanMemorySource.HumanApproval, ct);
     }
 
     /// <summary>Yeni gelen hareket: aynı tutar ±2 gün, tek AÇIK gap → bağla ve gap'i çöz. Çoklu → bekle.</summary>
@@ -344,7 +478,11 @@ public sealed class PaymentMatchReconciler
     /// <returns>true: öneri yeniden hesaplandı (ya da hareketin satırı yoktu; kaldırmanın kaydından sonra karar katmanına giren
     /// satırda eşleştirici satıra dokunmadan döner, yine true: sınıf özeti, "Karar katmanı kilidi"); false: kaldırma kaydedildi,
     /// öneri yeniden hesaplanmadı — hesap düştü ya da bağlantı eşleştirmeye kapalı (sınıf özeti). Kaldırma bir IBAN bağını sildiyse o
-    /// bağdan gelen öneriler de geri alınır; bunun düşmesi dönüşü değiştirmez (telafi taraması tamamlar).</returns>
+    /// bağdan türeyen karar katmanı önerileri kaldırmanın kaydında boşalır (sınıf özeti, "Karar katmanı kilidi"). Aynı özetin kararsız
+    /// satırlarından yalnız yeniden hesap penceresindekiler (<see cref="ReevaluationSince"/>) tetiğin kotasıyla
+    /// (<see cref="MaxReevaluationsPerTrigger"/>) kayıttan sonra yeniden hesaplanır; pencere dışındakinin silinen bağdan türeyen önerisi
+    /// kalır (sınıf özeti, "IBAN hafızası eski havalelere de uygulanır"). Bu yeniden hesabın düşmesi dönüşü değiştirmez: telafi
+    /// taramasının 2. aşaması tamamlar, o da aynı pencereyle sınırlıdır.</returns>
     /// <exception cref="ObifinValidationException">Hareket bu lisansta yok; satır karar katmanında (<see cref="DecisionLayerMessage"/>,
     /// yeniden denemede de); iki denemede de çakışma; ya da yeniden denemede satırın insan kararı ilk denemenin gördüğünden farklı.
     /// Kaldırma kaydedildiyse fırlatılmaz.</exception>
@@ -355,8 +493,10 @@ public sealed class PaymentMatchReconciler
         if (!await RetryOnceAsync(() => UnmatchOnceAsync(licenseId, transactionId, by, attempts, ct), ct))
             throw new ObifinValidationException(ConflictMessage);
         var recomputed = attempts.Recompute is not { } tx || await RecomputeAfterUnmatchAsync(licenseId, tx, ct);
-        // Kaldırma bir bağı sildiyse o bağdan gelen öneriler geri alınır (sınıf özeti). Durdurulmuş bağlantıda koşmaz; düşerse
-        // telafi taraması ("iban-memory" kanıtlı, bağı olmayan satır) tamamlar.
+        // Kaldırma bir bağı sildiyse aynı özetin kararsız satırlarından yalnız yeniden hesap penceresindekiler (ReevaluationSince),
+        // tetiğin kotasıyla yeniden hesaplanır (sınıf özeti; karar katmanındakiler kaldırmanın kaydında boşaldı); pencere dışındakinin
+        // silinen bağdan türeyen önerisi kalır. Durdurulmuş bağlantıda koşmaz; düşerse telafi taramasının 2. aşaması ("iban-memory"
+        // kanıtlı, bağı olmayan satır) tamamlar, o da aynı pencereyle sınırlı.
         foreach (var hash in attempts.DeletedBonds)
             await TryReevaluateSameIbanAsync(licenseId, hash, transactionId, null, onlyComputedBeforeBond: false, ct);
         return recomputed;
@@ -392,23 +532,12 @@ public sealed class PaymentMatchReconciler
         }
     }
 
+    /// <summary>Gölge yolunun onay bağdaştırması (sınıf özeti, "Plan ve bağ"): plan, tek adayda bağ (<see cref="LinkAsync"/>), değilse
+    /// gap; kayıt.</summary>
     private async Task ReconcileApprovalOnceAsync(Payment payment, CancellationToken ct)
     {
-        // KVKK K-6: durdurulmuş ya da yerel verisi silinmiş bağlantıda saklı hareket işlenmez; verisi silinmiş bağlantıda her onay
-        // yeni bir gap yazardı (sınıf özeti). Bağlantısız lisans (null) bugünkü gibi.
-        if (await ObifinConnectionService.MatchingStateAsync(_db, payment.LicenseId, ct) == false) return;
-        var wpfCustomerId = await ResolveWpfCustomerAsync(payment.ShopperId, payment.LicenseId, ct);
-        if (wpfCustomerId is null) { _log.LogInformation("Reconcile: shopper→WPF müşteri bağı yok (ödeme {PaymentId})", payment.Id); return; }
-        // İdempotent: iş yeniden koşsa da, eşzamanlı bir koşu (ya da gap çözümü) kazanmış olsa da ikinci satır yazılmaz.
-        if (await _db.PaymentMatchGaps.AnyAsync(g => g.PaymentId == payment.Id, ct)
-            || await _db.PaymentMatches.AnyAsync(m => m.PaymentId == payment.Id, ct))
-        {
-            _log.LogDebug("Reconcile: ödeme {PaymentId} zaten bağlı ya da gap'i var", payment.Id);
-            return;
-        }
-
-        var candidates = await CandidatesAsync(payment.LicenseId, payment.Amount, payment.PaidAt, payment.PayerName,
-            wpfCustomerId.Value, ct);
+        if (await PlanApprovalAsync(payment, ct) is not { } plan) return;
+        var candidates = plan.Candidates;
         if (candidates.Count != 1)
         {
             _db.PaymentMatchGaps.Add(new PaymentMatchGap { Id = Guid.NewGuid(), LicenseId = payment.LicenseId, PaymentId = payment.Id,
@@ -417,7 +546,7 @@ public sealed class PaymentMatchReconciler
             return;
         }
 
-        await LinkAsync(candidates[0], payment.Id, payment.PayerName, wpfCustomerId.Value, ct);
+        await LinkAsync(candidates[0], payment.Id, payment.PayerName, plan.ReceiptCustomerId, ct);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -486,8 +615,9 @@ public sealed class PaymentMatchReconciler
         if (attempts.Seen is null) attempts.Seen = decision;
         else if (attempts.Seen != decision) throw new ObifinValidationException(ConflictMessage);
 
-        // Bu denemenin sildiği bağlar (öğretilmiş satır ya da süre geri çekmesinin silmesi): kaydedilirse UnmatchAsync onların
-        // önerilerini geri alır. Yeniden deneme baştan sayar.
+        // Bu denemenin sildiği bağlar (öğretilmiş satır ya da süre geri çekmesinin silmesi). İki okuyanı var: deneme kayıttan önce
+        // karar katmanı kuralı için (aşağıda, aynı SaveChanges), kaydedilirse UnmatchAsync kararsız satırların yeniden hesabı için
+        // (yalnız yeniden hesap penceresindekiler, tetiğin kotasıyla). Yeniden deneme baştan sayar.
         attempts.DeletedBonds.Clear();
         var learned = await _db.CustomerIbanMemories.Where(m => m.LicenseId == licenseId && m.SourceBankTransactionId == tx.Id).ToListAsync(ct);
         _db.CustomerIbanMemories.RemoveRange(learned); // spec §3: iptal bayrağı değil, silme
@@ -503,9 +633,9 @@ public sealed class PaymentMatchReconciler
                     DataDestruction.Triggers.Retention, actor, ct))
                 attempts.DeletedBonds.Add(hash);
         }
+        var now = DateTimeOffset.UtcNow;
         if (match is not null)
         {
-            var now = DateTimeOffset.UtcNow;
             // Dekont ölçümde kalır (sınıf özeti; kural ReturnPaymentsToGapsAsync'te, hesap reddiyle ortak).
             if (match.PaymentId is { } paymentId) await ReturnPaymentsToGapsAsync(licenseId, [paymentId], ct);
             match.PaymentId = null; match.ActualWpfCustomerId = null; match.DecidedAt = null; match.IbanConfirmedAt = null;
@@ -517,6 +647,15 @@ public sealed class PaymentMatchReconciler
             match.SupportedByIbanMemory = false;
             match.UpdatedAt = now;
         }
+        // Silinen bağdan türeyen karar katmanı önerileri bu kayıtta boşalır (son inceleme bulgusu C2; sınıf özeti, "Karar katmanı
+        // kilidi"): kayıttan sonraki yeniden hesap kilitli satıra dokunmaz, bayat ekranın "Evet"i silinen bağın kişisine yanlış bir
+        // banka ödemesi yazardı. Yalnız karar katmanı satırları (süzgeç sorguda): kararsız satır bugünkü yolda kalır (yeniden hesap
+        // yalnız penceresindekini alır, pencere dışındakine ne o ne bu kural dokunur). Önerili satır yoksa kalan bağlar okunmaz: karar
+        // katmanı satırı olmayan lisansta kaldırmaya yalnız süzgeçli okuma eklenir ((LicenseId, Decision) indeksinde aranabilir, boş).
+        // Kaldırılan hareketin satırı seçilmez. Durdurulmuş bağlantıda da koşar: yalnız türemiş veriyi boşaltır, öğretmez (K-6).
+        // Yeniden denemede Discard bu satırları da ayırır (bütün PaymentMatch girdileri), deneme onları taze okur.
+        foreach (var deletedHash in attempts.DeletedBonds)
+            await BankSubjectScrub.RewoundBondProposalsAsync(_db, licenseId, deletedHash, tx.Id, now, decisionLayerOnly: true, ct);
         await _db.SaveChangesAsync(ct);
         // Kaydedildi: yeniden hesap bu denemenin dışında, UnmatchAsync'te koşar (sınıf özeti).
         attempts.Recompute = match is not null ? tx : null;
@@ -528,18 +667,24 @@ public sealed class PaymentMatchReconciler
     /// kaldırma (<see cref="UnmatchAsync"/>) ve hesap reddi (<c>BankConnectionTerminator.RejectAccountAsync</c>) kullanır, biri
     /// değişirse öbürü ayrışmasın. Değişen ve eklenen satır izlenir, kaydetmez: çağıranın SaveChanges'i bağın kaldırılmasıyla
     /// birlikte yazar. Açılan ya da yazılan gap sayısını döner.
-    /// <para><b>Gap yalnız dekont içindir</b> (tasarım §4.4; S2b): banka onaylı ödeme (<see cref="PaymentSource.Bank"/>) gap'e
-    /// dönmez, sayılmaz. Satırı bulunamayan Id bugünkü gibi dekont sayılır (bağ FK'sız; S2b planı Karar 12). Banka satırlarını S3b
-    /// yazar; okuyucu önce gelir, S3b geri alınırsa önceki imaj onların verisiyle çalışır.</para></summary>
+    /// <para><b>Gap yalnız düz dekont içindir</b> (tasarım §4.4; S2b, S3b planı Görev 4): banka onaylı ödeme gap'e dönmez,
+    /// sayılmaz: banka satırı (<see cref="Payment.Source"/> ≠ <see cref="PaymentSource.Receipt"/>) ve "Evet"le onaylanmış dekont
+    /// (<see cref="Payment.ApprovalSource"/> <see cref="PaymentApprovalSource.BankHuman"/> ya da
+    /// <see cref="PaymentApprovalSource.BankAuto"/>). "Evet" dekontu bir harekete bağlıdır (<see cref="Payment.BankTransactionId"/>):
+    /// gap'e dönseydi gap çözümü onu başka harekete bağlar, <c>BankTransactionId</c> eskisini gösterirdi. Satırı bulunamayan Id
+    /// bugünkü gibi dekont sayılır (bağ FK'sız; S2b planı Karar 12). Banka satırlarını ve "Evet" dekontunu karar katmanının onay
+    /// yazımı yazar; karar katmanı açılana dek prod'da ikisi de yoktur.</para></summary>
     public async Task<int> ReturnPaymentsToGapsAsync(Guid licenseId, IReadOnlyCollection<Guid> paymentIds, CancellationToken ct)
     {
         var ids = paymentIds.Distinct().ToList();
         if (ids.Count == 0) return 0;
-        // Banka olduğu bilinen ödeme çıkar, bulunamayan kalır (özet).
-        var notReceipts = await _db.Payments
-            .Where(p => ids.Contains(p.Id) && p.LicenseId == licenseId && p.Source != PaymentSource.Receipt)
+        // Banka onaylı olduğu bilinen ödeme ("Evet" dekontu dahil) çıkar, bulunamayan kalır (özet).
+        var bankApproved = await _db.Payments
+            .Where(p => ids.Contains(p.Id) && p.LicenseId == licenseId
+                        && (p.Source != PaymentSource.Receipt || p.ApprovalSource == PaymentApprovalSource.BankHuman
+                            || p.ApprovalSource == PaymentApprovalSource.BankAuto))
             .Select(p => p.Id).ToListAsync(ct);
-        ids = ids.Except(notReceipts).ToList();
+        ids = ids.Except(bankApproved).ToList();
         if (ids.Count == 0) return 0;
         var existing = await _db.PaymentMatchGaps.Where(g => ids.Contains(g.PaymentId)).ToListAsync(ct);
         foreach (var gap in existing) { gap.ResolvedAt = null; gap.ResolvedBankTransactionId = null; }
@@ -557,31 +702,48 @@ public sealed class PaymentMatchReconciler
         => ShopperCustomerResolver.PaymentCustomerAsync(_db, licenseId, shopperId, ct);
 
     /// <summary>Dekontun aday hareketleri (sınıf özeti): aynı lisans, gelen, tutar eşit, ödeme anının ±2 günü; bir dekonta
-    /// bağlanmış, başka müşteriye karar verilmiş (karar anı dolu, müşterisi bu dekontunki değil — KVKK silmesiyle boşalmış
-    /// müşteri dahil), karar katmanındaki (sınıf özeti, "Karar katmanı kilidi") ya da eşleştiricinin dışladığı
-    /// (<see cref="PaymentMatcher.IsExcluded"/>) hareket aday değildir. Birden çok aday kalırsa gönderen adının tüm
-    /// token'larını açıklamasında taşıyan TEK aday seçilir; seçilemezse liste olduğu gibi döner. Onay da gap çözümü de bunu
-    /// kullanır: ikisi aynı kuralla karar verir.</summary>
+    /// bağlanmış, karar katmanındaki (sınıf özeti, "Karar katmanı kilidi"), başka kişiye karar verilmiş (karar anı dolu, müşterisi
+    /// dekontun kişisinin üyesi değil — KVKK silmesiyle boşalmış müşteri dahil; <see cref="DecidedForOtherPersonAsync"/>) ya da
+    /// eşleştiricinin dışladığı (<see cref="PaymentMatcher.IsExcluded"/>) hareket aday değildir. Aynı kişiye (dekontun satırı ya da
+    /// kişinin öbür satırı) karar verilmiş hareket adaydır, bağ ona dekontu yalnız iliştirir (<see cref="LinkAsync"/>). Birden çok
+    /// aday kalırsa gönderen adının tüm token'larını açıklamasında taşıyan TEK aday seçilir; seçilemezse liste olduğu gibi döner.
+    /// Onay da gap çözümü de bunu kullanır: ikisi aynı kuralla karar verir.</summary>
     private async Task<List<BankTransaction>> CandidatesAsync(Guid licenseId, decimal amount, DateTimeOffset paidAt,
         string payerName, Guid wpfCustomerId, CancellationToken ct)
     {
-        var windowStart = paidAt - CandidateWindow; var windowEnd = paidAt + CandidateWindow;
-        // Karar kilidi DecidedAt'tir, müşteri değil: KVKK silmesi kararın müşterisini boşaltır, anını bırakır
-        // (BankSubjectScrub.MatchForCustomer). Müşterisi boş karar da başka bir kişinin kararıdır (EF null != X'i doğru çevirir).
-        // Karar katmanındaki havale de alınmıştır (tasarım §2.4, §4.4): öneri dekontun müşterisi olsa da bağ kurulmaz.
+        var (windowStart, windowEnd) = CandidateWindowBounds(paidAt);
+        // Dekonta bağlanmış ve karar katmanındaki havale alınmıştır (tasarım §2.4, §4.4): öneri dekontun müşterisi olsa da bağ
+        // kurulmaz. Kararın kişiye bağlı kısmı (karar anı dolu satır) satır okunduktan sonra sınanır: kişi kuralı GroupId'nin
+        // ordinal eşitliğidir, SQL'de değil bellekte (PaymentMatcher.SamePersonAsync).
         var taken = _db.PaymentMatches
-            .Where(m => m.LicenseId == licenseId
-                        && (m.PaymentId != null || (m.DecidedAt != null && m.ActualWpfCustomerId != wpfCustomerId)
-                            || m.Decision != PaymentMatchDecision.None))
+            .Where(m => m.LicenseId == licenseId && (m.PaymentId != null || m.Decision != PaymentMatchDecision.None))
             .Select(m => m.BankTransactionId);
-        var candidates = (await _db.BankTransactions.AsNoTracking()
-                .Where(t => t.LicenseId == licenseId && t.Direction == BankTransactionDirection.Incoming
-                            && t.Amount == amount && t.OccurredAt >= windowStart && t.OccurredAt <= windowEnd && !taken.Contains(t.Id))
-                .ToListAsync(ct))
+        // Satırın insan kararı (karar anı, gerçek müşteri) aynı sorguda, satıra sol birleşimle (hareket başına tek satır:
+        // BankTransactionId tekil); satırı olmayan harekette boş. İlişkili FirstOrDefault alt sorgusu SQL Server'da lisans süzgeçsiz
+        // bütün PaymentMatches üzerinde ROW_NUMBER'lı türetilmiş tabloya çevrilirdi.
+        var rows = await (from t in _db.BankTransactions.AsNoTracking()
+                          where t.LicenseId == licenseId && t.Direction == BankTransactionDirection.Incoming
+                                && t.Amount == amount && t.OccurredAt >= windowStart && t.OccurredAt <= windowEnd
+                                && !taken.Contains(t.Id)
+                          join m in _db.PaymentMatches on t.Id equals m.BankTransactionId into matches
+                          from m in matches.DefaultIfEmpty()
+                          select new
+                          {
+                              Tx = t,
+                              DecidedAt = m == null ? null : m.DecidedAt,
+                              ActualWpfCustomerId = m == null ? null : m.ActualWpfCustomerId,
+                          })
+            .ToListAsync(ct);
+        var candidates = new List<BankTransaction>(rows.Count);
+        foreach (var row in rows)
+        {
             // Eşleştiricinin dışladığı hareket (POS tahsilatı vb.) müşteri havalesi değildir. Ad daraltmasından ÖNCE atılır:
             // aynı tutarlı bir POS tahsilatı havaleyi belirsizliğe düşürmesin, tek başına da dekonta bağlanmasın.
-            .Where(t => !Matcher.IsExcluded(t))
-            .ToList();
+            if (Matcher.IsExcluded(row.Tx)) continue;
+            // Başka kişinin kararı alınmıştır (bayat seçim denetimiyle aynı kural); satırsız ya da kararsız harekette yanlış.
+            if (await DecidedForOtherPersonAsync(licenseId, row.DecidedAt, row.ActualWpfCustomerId, wpfCustomerId, ct)) continue;
+            candidates.Add(row.Tx);
+        }
 
         if (candidates.Count > 1)
         {
@@ -608,21 +770,22 @@ public sealed class PaymentMatchReconciler
     private async Task LinkAsync(BankTransaction tx, Guid paymentId, string? payerName, Guid wpfCustomerId, CancellationToken ct)
     {
         var match = await _db.PaymentMatches.FirstOrDefaultAsync(m => m.BankTransactionId == tx.Id, ct) ?? await Matcher.MatchAsync(tx, ct);
-        // Aday seçimi satırı izlemeden okudu; arada başka bir karara bağlandıysa ya da karar katmanına girdiyse seçim bayattır,
-        // yeniden deneme taze seçer. Buradan kayda kadarki pencereyi jeton korur. Ölçüt aday seçimininkiyle aynı: kilit DecidedAt
-        // (KVKK silmesinin müşterisini boşalttığı karar da başkasınındır) ve karar katmanı (sınıf özeti).
-        if (match.PaymentId is not null || (match.DecidedAt is not null && match.ActualWpfCustomerId != wpfCustomerId)
-            || match.Decision != PaymentMatchDecision.None)
+        // Aday seçimi satırı izlemeden okudu; arada dekonta ya da başka kişinin kararına bağlandıysa ya da karar katmanına girdiyse
+        // seçim bayattır, yeniden deneme taze seçer. Buradan kayda kadarki pencereyi jeton korur. Ölçüt aday seçimininkiyle aynı:
+        // karar katmanı (sınıf özeti) ve kişi düzeyinde karar kilidi (DecidedForOtherPersonAsync; KVKK silmesinin müşterisini
+        // boşalttığı karar da başkasınındır).
+        if (match.PaymentId is not null || match.Decision != PaymentMatchDecision.None
+            || await DecidedForOtherPersonAsync(match.LicenseId, match.DecidedAt, match.ActualWpfCustomerId, wpfCustomerId, ct))
             throw new StaleCandidateException();
         var now = DateTimeOffset.UtcNow;
         match.PaymentId = paymentId; match.UpdatedAt = now;
-        // Aynı müşteriye elle verilmiş karar: dekont yalnız iliştirilir. Kararın durumu ve anı admin'inki kalır; IBAN'ı elle
-        // eşleme zaten öğretti.
+        // Aynı kişiye (dekontun satırı ya da kişinin öbür satırı) elle verilmiş karar: dekont yalnız iliştirilir. Kararın durumu,
+        // müşterisi ve anı admin'inki kalır; IBAN'ı elle eşleme kararın satırına zaten öğretti.
         if (match.ActualWpfCustomerId is not null) return;
         match.ActualWpfCustomerId = wpfCustomerId; match.DecidedAt = now;
         // Öneri dekontun müşterisini gösteriyor mu: satırın sürümüne göre aynı kişi ya da aynı satır (sınıf özeti, "Kişi düzeyi
         // karşılaştırma"). Durum da doğrulanmış bağ koşulu da bunu kullanır.
-        (match.Status, var confirmsProposal) = await LinkStatusAsync(match, wpfCustomerId, ct);
+        (match.Status, var confirmsProposal) = await HumanStatusAsync(match, wpfCustomerId, ct);
         // Yalnız doğrulanmış bağ öğretir (sınıf özeti): tutar ve zamandan ibaret bağ başka müşterinin havalesi olabilir.
         if (VerifiedLink(confirmsProposal, payerName, tx))
             await LearnIbanAsync(match, tx, wpfCustomerId, IbanMemorySource.HumanApproval, ct);
@@ -631,11 +794,22 @@ public sealed class PaymentMatchReconciler
                 + "IBAN öğrenilmedi", tx.Id, paymentId);
     }
 
-    /// <summary>Dekont bağının durumu (sınıf özeti, "Kişi düzeyi karşılaştırma"): öneri yoksa <see cref="PaymentMatchStatus.ManualOnly"/>,
-    /// öneri dekontun müşterisini gösteriyorsa <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, değilse
-    /// <see cref="PaymentMatchStatus.Contradicted"/>; önerinin müşteriyi gösterip göstermediği de döner (doğrulanmış bağ koşulu).
-    /// <see cref="LinkAsync"/> ve <see cref="LinkVerifiedAsync"/> aynı kuralla yazar.</summary>
-    private async Task<(PaymentMatchStatus Status, bool ConfirmsProposal)> LinkStatusAsync(PaymentMatch match, Guid customer,
+    /// <summary>Satırın kararı dekontun kişisi dışında birinin mi (sınıf özeti, "Bir insan kararı ötekini ezmez"; tasarım §4.4, S3b
+    /// planı Görev 4): karar anı dolu ve müşterisi boş (KVKK silmesinin boşalttığı karar başkasınındır) ya da dekontun müşterisiyle
+    /// aynı kişi değil (<see cref="PaymentMatcher.SamePersonAsync"/>: aynı Id ya da aynı kişi anahtarı). Kararsız satırda yanlış.
+    /// Aday seçimi (<see cref="CandidatesAsync"/>) ve bayat seçim denetimi (<see cref="LinkAsync"/>) aynı kuralla eler.</summary>
+    private async Task<bool> DecidedForOtherPersonAsync(Guid licenseId, DateTimeOffset? decidedAt, Guid? decidedFor,
+        Guid receiptCustomer, CancellationToken ct)
+        => decidedAt is not null
+           && (decidedFor is not { } customer || !await Matcher.SamePersonAsync(licenseId, customer, receiptCustomer, ct));
+
+    /// <summary>İnsan kararının (dekont bağı ya da "Evet") satıra yazılan durumu (sınıf özeti, "Kişi düzeyi karşılaştırma"; tasarım
+    /// §3 <c>Approved</c>): öneri yoksa <see cref="PaymentMatchStatus.ManualOnly"/>, öneri <paramref name="customer"/>'ı
+    /// gösteriyorsa <see cref="PaymentMatchStatus.ConfirmedByHuman"/>, değilse <see cref="PaymentMatchStatus.Contradicted"/>;
+    /// önerinin müşteriyi gösterip göstermediği de döner (doğrulanmış bağ koşulu). <see cref="LinkAsync"/>,
+    /// <see cref="LinkVerifiedAsync"/> ve karar servisinin "Evet"i (<see cref="BankPaymentDecisionService.ConfirmAsync"/>, S3b
+    /// planı Görev 7) aynı kuralla yazar. Yazmaz.</summary>
+    public async Task<(PaymentMatchStatus Status, bool ConfirmsProposal)> HumanStatusAsync(PaymentMatch match, Guid customer,
         CancellationToken ct)
     {
         var confirmsProposal = await SameProposalPersonAsync(match, customer, ct);
@@ -661,46 +835,104 @@ public sealed class PaymentMatchReconciler
             && await Matcher.SamePersonAsync(match.LicenseId, proposed, customer, ct);
     }
 
-    /// <summary>Doğrulanmış bağdan IBAN'ı öğretir; aynı müşteriye kayıtlı bağı tazeler (KVKK K-6: bağ son doğrulanmış havaleden
-    /// 12 ay yaşar, <see cref="CustomerIbanMemory.LastConfirmedAt"/>). Süre havalenin işlem tarihinden işler, doğrulama anından
-    /// değil: politikadaki bütün banka süreleri gibi. Bağı doğrulayan karar (<paramref name="match"/>) işaretlenir
-    /// (<see cref="PaymentMatch.IbanConfirmedAt"/>): kaldırmada bağın süresi yalnız işaretli kararlardan geri hesaplanır.
-    /// IBAN'sız hareket ve başka müşteriye kayıtlı bağ doğrulama değildir, işaretlenmez. Özeti geçerli IBAN'dan üretilmemiş
-    /// hareket (<see cref="BankTransaction.CounterpartyIbanHashValid"/> false: KVKK Ö-7 kesme anından önce çekilmiş) ne öğretir ne
-    /// tazeler. Sonucu döner (elle eşlemenin bildirimi; dekont onayı yolu kullanmaz).</summary>
-    private async Task<ManualMatchIbanOutcome> LearnIbanAsync(PaymentMatch match, BankTransaction tx, Guid wpfCustomerId,
+    /// <summary>Gölge öğrenme (sınıf özeti, "IBAN çifti satır başınadır"; S3b planı Karar 1): doğrulanmış bağdan ya da elle
+    /// eşlemeden IBAN'ı <paramref name="wpfCustomerId"/>'nin satırına öğretir. Bu satırın çifti varsa tazelenir (KVKK K-6: bağ son
+    /// doğrulanmış havaleden 12 ay yaşar, <see cref="CustomerIbanMemory.LastConfirmedAt"/>); kaynağı ve öğreten havalesi değişmez.
+    /// Yoksa özetin sayılan bağları (<see cref="IbanBondPersons"/>) yalnız bu kişideyse ya da hiç yoksa bu satıra çift yazılır: aynı
+    /// kişinin öbür satırının çifti çelişki değildir. Başka kişinin sayılan bağı varsa
+    /// <see cref="ManualMatchIbanOutcome.ConflictOtherCustomer"/>: gölge ikinci kişiye bağ öğretmez. Süre havalenin işlem tarihinden
+    /// işler, doğrulama anından değil: politikadaki bütün banka süreleri gibi. Bağı doğrulayan karar (<paramref name="match"/>)
+    /// işaretlenir (<see cref="PaymentMatch.IbanConfirmedAt"/>): kaldırmada bağın süresi yalnız işaretli kararlardan geri hesaplanır.
+    /// IBAN'sız hareket ve çelişki doğrulama değildir, işaretlenmez. Özeti geçerli IBAN'dan üretilmemiş hareket
+    /// (<see cref="BankTransaction.CounterpartyIbanHashValid"/> false: KVKK Ö-7 kesme anından önce çekilmiş) ne öğretir ne tazeler.
+    /// Dışlanan hareketi sınamaz (çağıranın işi). Karar servisinin "Bu dekontun havalesi" kolu da bununla öğretir
+    /// (<see cref="IbanMemorySource.HumanApproval"/>; S3b planı Karar 10): öbür <c>ClosedByReceipt</c> yolları gibi, kaydetmez. Sonucu
+    /// döner (elle eşlemenin bildirimi ve "Bu dekontun havalesi" olayının çifti; dekont onayı yolu kullanmaz).</summary>
+    internal async Task<ManualMatchIbanOutcome> LearnIbanAsync(PaymentMatch match, BankTransaction tx, Guid wpfCustomerId,
         IbanMemorySource source, CancellationToken ct)
     {
         // Banka karşı IBAN'ı boş ya da maskeli gönderdi: özet yok (ObifinPollJob, BankHasher.NormalizeIban).
-        if (tx.CounterpartyIbanHash is null) return ManualMatchIbanOutcome.NoValidIban;
+        if (tx.CounterpartyIbanHash is not { } hash) return ManualMatchIbanOutcome.NoValidIban;
         // KVKK Ö-7: yalnız geçerli IBAN'dan üretilmiş özet öğretir. Kesme anından (Görev 11) önce çekilen hareketin özeti maskeli
         // IBAN'dan olabilir; --reset-iban-memory hafızayı silse de o özet buradan geri gelirdi.
         if (!tx.CounterpartyIbanHashValid) return ManualMatchIbanOutcome.LegacyHash;
         var now = DateTimeOffset.UtcNow;
         var confirmedAt = ConfirmedAt(tx, now);
-        var existing = await _db.CustomerIbanMemories.FirstOrDefaultAsync(m => m.LicenseId == tx.LicenseId && m.IbanHash == tx.CounterpartyIbanHash, ct);
-        if (existing is not null)
+        if (await PairAsync(tx.LicenseId, hash, wpfCustomerId, ct) is { } existing)
         {
-            if (existing.WpfCustomerId != wpfCustomerId)
-            {
-                _log.LogWarning("IBAN hafızası çelişkisi: hareket {TransactionId} başka müşteriye kayıtlı IBAN'dan geldi", tx.Id);
-                return ManualMatchIbanOutcome.ConflictOtherCustomer;
-            }
-            // Aynı müşteriye her doğrulama süreyi tazeler. Saklamanın başlangıcı (LastConfirmedAt, yoksa CreatedAt; saklama işiyle
-            // aynı ifade) yalnız ileri gider: daha eski bir havalenin geç doğrulanması onu geri çekmez. Karar yine de
-            // işaretlenir: daha yeni doğrulama kaldırılırsa bu havale kalan doğrulamadır.
+            // Bu satıra her doğrulama süreyi tazeler. Saklamanın başlangıcı (LastConfirmedAt, yoksa CreatedAt; saklama işiyle aynı
+            // ifade) yalnız ileri gider: daha eski bir havalenin geç doğrulanması onu geri çekmez. Karar yine de işaretlenir: daha
+            // yeni doğrulama kaldırılırsa bu havale kalan doğrulamadır.
             if ((existing.LastConfirmedAt ?? existing.CreatedAt) < confirmedAt) existing.LastConfirmedAt = confirmedAt;
             match.IbanConfirmedAt = confirmedAt;
             return ManualMatchIbanOutcome.Refreshed;
         }
+        // Çelişki kişi düzeyindedir (Karar 1): aynı kişinin öbür satırının ve sayılmayan (geçici ya da silinmiş kopyadaki, silinmiş
+        // asıl kayıttaki) bağ engel değildir. Oku-sonra-ekle: eşzamanlı iki öğretim iki kişiye çift yazabilir (sınıf özeti).
+        var person = await IbanBondPersons.PersonOfAsync(_db, tx.LicenseId, wpfCustomerId, ct);
+        if ((await IbanBondPersons.ReadAsync(_db, tx.LicenseId, hash, ct)).Any(b => !string.Equals(b.PersonKey, person, StringComparison.Ordinal)))
+        {
+            _log.LogWarning("IBAN hafızası çelişkisi: hareket {TransactionId} başka kişiye kayıtlı IBAN'dan geldi", tx.Id);
+            return ManualMatchIbanOutcome.ConflictOtherCustomer;
+        }
         _db.CustomerIbanMemories.Add(new CustomerIbanMemory
         {
-            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = wpfCustomerId, IbanHash = tx.CounterpartyIbanHash,
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = wpfCustomerId, IbanHash = hash,
             IbanMasked = tx.CounterpartyIbanMasked ?? "?", LearnedFrom = source, SourceBankTransactionId = tx.Id, CreatedAt = now,
             LastConfirmedAt = confirmedAt,
         });
         match.IbanConfirmedAt = confirmedAt;
         return ManualMatchIbanOutcome.Learned;
+    }
+
+    /// <summary>"Evet"in IBAN çifti (tasarım §2.5; S3b planı Karar 2). Yalnız özeti geçerli IBAN'dan üretilmiş
+    /// (<see cref="BankTransaction.CounterpartyIbanHashValid"/>) ve dışlanmamış (<see cref="PaymentMatcher.IsExcluded"/>) harekette
+    /// öğretir. <paramref name="customer"/>'ın satırının çifti varsa kaynağı <see cref="IbanMemorySource.BankConfirm"/>'e yükselir,
+    /// süresi <see cref="LearnIbanAsync"/>'in kuralıyla yalnız ileri gider, öğreten havale ve <c>CreatedAt</c> değişmez; yoksa
+    /// <c>BankConfirm</c> çift eklenir (öğreten havale bu hareket). Başka kişinin çifti engel değildir: iki kişiye onaylanan IBAN'a
+    /// <c>Shared</c>'i çağıran yazar (<see cref="IbanConfirmOutcome.PersonCount"/>; sayım <see cref="IbanBondPersons"/>'ın kuralı,
+    /// kaynağa bakılmaz). Karar işaretlenir (<see cref="PaymentMatch.IbanConfirmedAt"/>), süre ilerlemese de: daha yeni doğrulama geri
+    /// alınırsa bu havale kalan doğrulamadır. Öğretmeyen "Evet" hiçbir şey yazmaz, işaretlemez.
+    /// <para><see cref="BankIbanState"/>'i servis yazar; bu yöntem kaydetmez, çifti izleyiciye ekler ya da değiştirir. Çiftte jeton
+    /// yoktur: eşzamanlı iki tazelemede süre yalnız geri gidebilir (erken silme, güvenli yön). Aynı satıra eşzamanlı ikinci ekleme
+    /// geniş tekilde (LicenseId, IbanHash, WpfCustomerId) 2601 alır; çağıranın yeniden denemesi çifti bulur ve yükseltir.</para></summary>
+    /// <param name="row">"Evet"in verildiği eşleşme satırı (izlenen); yalnız <see cref="PaymentMatch.IbanConfirmedAt"/> yazılır.</param>
+    /// <param name="customer">Onaylanan asıl kayıt.</param>
+    public async Task<IbanConfirmOutcome> ConfirmIbanAsync(PaymentMatch row, BankTransaction tx, Guid customer, CancellationToken ct)
+    {
+        if (tx.CounterpartyIbanHash is not { } hash || !tx.CounterpartyIbanHashValid || Matcher.IsExcluded(tx))
+            return new IbanConfirmOutcome(Taught: false, MemoryId: null, PriorSource: null, Learned: false, PersonCount: 0);
+        var now = DateTimeOffset.UtcNow;
+        var confirmedAt = ConfirmedAt(tx, now);
+        // Kendi kişisi de sayılır: yeni çift okumada yoktur, var olan çift sayılmayan bir kayıtta olabilir.
+        var persons = (await IbanBondPersons.ReadAsync(_db, tx.LicenseId, hash, ct)).Select(b => b.PersonKey)
+            .Append(await IbanBondPersons.PersonOfAsync(_db, tx.LicenseId, customer, ct))
+            .Distinct(StringComparer.Ordinal).Count();
+        row.IbanConfirmedAt = confirmedAt;
+        if (await PairAsync(tx.LicenseId, hash, customer, ct) is { } pair)
+        {
+            var prior = pair.LearnedFrom;
+            pair.LearnedFrom = IbanMemorySource.BankConfirm;
+            if ((pair.LastConfirmedAt ?? pair.CreatedAt) < confirmedAt) pair.LastConfirmedAt = confirmedAt;
+            return new IbanConfirmOutcome(Taught: true, pair.Id, prior, Learned: false, persons);
+        }
+        var created = new CustomerIbanMemory
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = customer, IbanHash = hash,
+            IbanMasked = tx.CounterpartyIbanMasked ?? "?", LearnedFrom = IbanMemorySource.BankConfirm, SourceBankTransactionId = tx.Id,
+            CreatedAt = now, LastConfirmedAt = confirmedAt,
+        };
+        _db.CustomerIbanMemories.Add(created);
+        return new IbanConfirmOutcome(Taught: true, created.Id, PriorSource: null, Learned: true, persons);
+    }
+
+    /// <summary>Satırın çifti: (lisans, özet, müşteri), izlenerek. İzleyicide silinmek üzere işaretli (Deleted) çift yok sayılır
+    /// (<see cref="IbanBondPersons"/>'ın kuralı): kayıttan sonra yoktur.</summary>
+    private async Task<CustomerIbanMemory?> PairAsync(Guid licenseId, string hash, Guid customer, CancellationToken ct)
+    {
+        var pair = await _db.CustomerIbanMemories.FirstOrDefaultAsync(m => m.LicenseId == licenseId && m.IbanHash == hash
+            && m.WpfCustomerId == customer, ct);
+        return pair is not null && _db.Entry(pair).State != EntityState.Deleted ? pair : null;
     }
 
     /// <summary>Yeniden değerlendirme penceresinin başı (sınıf özeti): <see cref="BankMatchSweepJob.LookbackDays"/> ile eşleşmeyen
@@ -928,7 +1160,9 @@ public sealed class PaymentMatchReconciler
 
     /// <summary>Bir denemeyi koşar; çakışma, bayat seçim ya da tekil indeks ihlalinde (bkz. sınıf özeti) izini atıp BİR kez
     /// yeniden dener. false: iki denemede de satır okunduktan (ya da seçildikten) sonra değişti. Başka her hata (ikinci
-    /// indeks ihlali dahil) izi atılıp fırlatılır.</summary>
+    /// indeks ihlali dahil) izi atılıp fırlatılır. IBAN çiftinde ihlal yalnız aynı satıra eşzamanlı ikinci öğretimdir (geniş tekil
+    /// <c>(LicenseId, IbanHash, WpfCustomerId)</c>): yeniden deneme satırın çiftini bulur ve tazeler. İki kişiye eşzamanlı öğretim
+    /// indekse takılmaz (sınıf özeti, "IBAN çifti satır başınadır").</summary>
     private async Task<bool> RetryOnceAsync(Func<Task> attempt, CancellationToken ct)
     {
         for (var i = 1; ; i++)
@@ -975,7 +1209,8 @@ public sealed class PaymentMatchReconciler
     private readonly record struct HumanDecision(Guid? PaymentId, Guid? ActualWpfCustomerId, DateTimeOffset? DecidedAt);
 
     /// <summary>Kaldırmanın denemeleri arasında taşınan durum: ilk denemenin gördüğü insan kararı, kaydedilen denemenin
-    /// yeniden hesaplatacağı hareket (satırı yoksa null) ve sildiği IBAN bağlarının özetleri.</summary>
+    /// yeniden hesaplatacağı hareket (satırı yoksa null) ve sildiği IBAN bağlarının özetleri (denemenin içinde karar katmanı önerilerinin
+    /// boşalması, kayıttan sonra kararsız satırların yeniden hesabı onları okur).</summary>
     private sealed class UnmatchAttempts
     {
         public HumanDecision? Seen { get; set; }

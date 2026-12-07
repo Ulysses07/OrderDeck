@@ -12,9 +12,9 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 
 /// <summary>
-/// <see cref="BankPaymentTraces"/>'in üç sorgusu ve <see cref="SalesModeGate.AutoApproveReadyAsync"/> GERÇEK SQL Server'da
-/// (S3a planı Görev 5): InMemory sorguyu C#'ta koşar; alt sorgu, boş değerli karşılaştırma ve listede arama SQL'e
-/// çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya yazılır; SQL'in sonucu
+/// <see cref="BankPaymentTraces"/>'in sorguları ve <see cref="SalesModeGate.AutoApproveReadyAsync"/> GERÇEK SQL Server'da
+/// (S3a planı Görev 5; Aynı/Ayrı araması S3b Görev 16): InMemory sorguyu C#'ta koşar, kilitli okumayı da atlar; alt sorgu, boş
+/// değerli karşılaştırma, listede arama ve ham kaynağın üstüne kurulan sorgu SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya yazılır; SQL'in sonucu
 /// beklenene, InMemory'ninki SQL'inkine eşit. Senaryo <see cref="BankPaymentTracesTests"/>'in kollarını birlikte taşır.
 /// Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
@@ -63,6 +63,8 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
         AssertSame(actual.Unproposed, expected.Unproposed);
         actual.Unallocated.Should().Equal(expected.Unallocated);
         actual.Ready.Should().Equal(expected.Ready);
+        actual.BankLikeForPerson.Should().Equal(expected.BankLikeForPerson);
+        actual.BankLikeForUnknown.Should().Equal(expected.BankLikeForUnknown);
     }
 
     private static void AssertSame(TransferTraces actual, TransferTraces expected)
@@ -72,24 +74,30 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
         actual.Receipts.Should().Equal(expected.Receipts);
     }
 
-    /// <summary>Dört okumanın sonucu: bütün ödemelerin müşterisi, öneri kişisinin ve önerisiz havalenin izleri, yayın
-    /// başından beri tahsissiz onaylı ödemeler ve dört lisansın hazırlığı.</summary>
+    /// <summary>Okumaların sonucu: bütün ödemelerin müşterisi, öneri kişisinin ve önerisiz havalenin izleri, yayın
+    /// başından beri tahsissiz onaylı ödemeler, dört lisansın hazırlığı ve dekont onayının Aynı/Ayrı araması (kişisi çözülen
+    /// ve çözülemeyen dekont için).</summary>
     private sealed record Results(
         IReadOnlyDictionary<Guid, Guid?> Customers,
         TransferTraces WithPerson,
         TransferTraces Unproposed,
         IReadOnlyList<Guid> Unallocated,
-        IReadOnlyList<bool> Ready);
+        IReadOnlyList<bool> Ready,
+        IReadOnlyList<BankApprovedCandidate> BankLikeForPerson,
+        IReadOnlyList<BankApprovedCandidate> BankLikeForUnknown);
 
     /// <param name="Resolves">Okuyucunun bu ödemeye vermesi beklenen müşteri (null = bilinmeyen).</param>
     private sealed record PaymentSpec(
         Guid Id, Guid? Stored, Guid? Resolves, PaymentStatus Status, decimal Amount, DateTimeOffset PaidAt,
-        DateTimeOffset? ApprovedAt, Guid? ShopperId, Guid? BankTransactionId);
+        DateTimeOffset? ApprovedAt, Guid? ShopperId, Guid? BankTransactionId, PaymentSource Source = PaymentSource.Receipt,
+        PaymentApprovalSource? ApprovalSource = null);
 
     /// <summary>
     /// Kişi {IG, TT} (aynı üretilmiş <c>GroupId</c>), başka kişi, P ve P'ye birleştirilmiş geçici kopya Kp, IG'nin geçici
     /// olmayan kopyası, TT'nin geçici kopyası; Kp'yi kanıtlayan ve kanıtlamayan iki shopper. (a)/(b) ödemeleri havalenin
-    /// tutarında (380), (c) ödemeleri başka tutarda (500). Ana lisans hazır; ayrıca mod Off, eski etkinleştirmeli ve
+    /// tutarında (380), (c) ödemeleri başka tutarda (500). Silinen müşterinin "Evet"le onaylanmış banka satırı (S3b planı
+    /// Karar 22: müşterisi boş, ShopperId kalır; hareketi silinmiş, alan FK'sız kalır) (b) izi değildir, Aynı/Ayrı aramasında
+    /// yalnız kişisi çözülemeyen dekonta adaydır (Karar 11 b). Ana lisans hazır; ayrıca mod Off, eski etkinleştirmeli ve
     /// <c>featureLevel</c> 2 kopyalı üç lisans. <see cref="SeedAsync"/> her çağrıda yeni varlıklar kurar.
     /// </summary>
     private sealed class Scenario
@@ -121,7 +129,10 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
         private readonly SalesSyncOptions _options = new() { MinClientVersion = MinVersion };
         private readonly List<PaymentSpec> _payments = [];
         private readonly PaymentSpec _unknownPending, _unlinked, _ttPending, _kpUnproven, _edge, _matchLinked;
-        private readonly PaymentSpec _atStart, _counted, _viaCopy, _reversed, _allocated;
+        private readonly PaymentSpec _atStart, _counted, _viaCopy, _reversed, _allocated, _purgedBank;
+
+        /// <summary>Aynı/Ayrı aramasının dışladığı (onaylanmakta olan) dekont; satırı yok.</summary>
+        private readonly Guid _approvingReceipt = Guid.NewGuid();
 
         public Scenario()
         {
@@ -141,6 +152,9 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
             Add(_tt, _tt, PaymentStatus.Pending, Amount + 1m, occurred.AddMinutes(15));
             _kpUnproven = Add(_kp, null, PaymentStatus.Pending, Amount, occurred.AddHours(3), shopperId: _stranger);
             Add(_kp, _p, PaymentStatus.Pending, Amount, occurred.AddHours(4), shopperId: _prover);
+            _purgedBank = Add(null, null, PaymentStatus.Approved, Amount, occurred.AddMinutes(45), beforeStream,
+                shopperId: _stranger, bankTransactionId: Guid.NewGuid(), source: PaymentSource.Bank,
+                approvalSource: PaymentApprovalSource.BankHuman);
 
             _counted = Add(_tt, _tt, PaymentStatus.Approved, OtherAmount, occurred, Since.AddHours(1));
             _atStart = Add(_ig, _ig, PaymentStatus.Approved, OtherAmount, occurred, Since);
@@ -161,10 +175,12 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
         private PersonRef Person => new(PaymentPersonKey.ForCanonical(_ig, _group), new HashSet<Guid> { _ig, _tt });
 
         private PaymentSpec Add(Guid? stored, Guid? resolves, PaymentStatus status, decimal amount, DateTimeOffset paidAt,
-            DateTimeOffset? approvedAt = null, Guid? shopperId = null, Guid? bankTransactionId = null)
+            DateTimeOffset? approvedAt = null, Guid? shopperId = null, Guid? bankTransactionId = null,
+            PaymentSource source = PaymentSource.Receipt, PaymentApprovalSource? approvalSource = null)
         {
             var spec = new PaymentSpec(Guid.NewGuid(), stored, resolves, status, amount, paidAt,
-                status == PaymentStatus.Approved ? approvedAt ?? _now : null, shopperId, bankTransactionId);
+                status == PaymentStatus.Approved ? approvedAt ?? _now : null, shopperId, bankTransactionId, source,
+                approvalSource);
             _payments.Add(spec);
             return spec;
         }
@@ -178,7 +194,9 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
                 ]),
             new TransferTraces(true, false, [Candidate(_unknownPending), Candidate(_kpUnproven)]),
             [_atStart.Id, _counted.Id, _viaCopy.Id, _reversed.Id],
-            [true, false, false, false]);
+            [true, false, false, false],
+            [],
+            [new BankApprovedCandidate(_purgedBank.Id, _purgedBank.Amount, _purgedBank.PaidAt, PaymentApprovalSource.BankHuman)]);
 
         private static ReceiptCandidate Candidate(PaymentSpec p) => new(p.Id, p.Status, p.Amount, p.PaidAt, p.Resolves);
 
@@ -189,12 +207,17 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
             var ready = new List<bool>();
             foreach (var license in new[] { _license, _offLicense, _oldClientLicense, _lowLevelLicense })
                 ready.Add(await SalesModeGate.AutoApproveReadyAsync(db, license, _options, _now, CancellationToken.None));
+            var receiptPaidAt = OccurredAt.AddHours(2);
             return new Results(
                 await traces.CustomersOfAsync(_license, payments, CancellationToken.None),
                 await traces.ForTransferAsync(_license, Person, Amount, OccurredAt, CancellationToken.None),
                 await traces.ForTransferAsync(_license, null, Amount, OccurredAt, CancellationToken.None),
                 await traces.UnallocatedApprovedAsync(_license, Person, Since, CancellationToken.None),
-                ready);
+                ready,
+                await traces.BankApprovedLikeAsync(_license, Person, Amount, receiptPaidAt, _approvingReceipt,
+                    CancellationToken.None),
+                await traces.BankApprovedLikeAsync(_license, null, Amount, receiptPaidAt, _approvingReceipt,
+                    CancellationToken.None));
         }
 
         /// <summary>Senaryonun satırları; kimlik alanları üretilmiştir, kişisel veri yok.</summary>
@@ -221,7 +244,8 @@ public sealed class BankPaymentTracesRelationalTests : IAsyncLifetime
                 {
                     Id = p.Id, LicenseId = _license, WpfCustomerId = p.Stored, ShopperId = p.ShopperId, Amount = p.Amount,
                     PaidAt = p.PaidAt, ReferansNo = $"r-{p.Id:N}", Status = p.Status, ApprovedAt = p.ApprovedAt,
-                    BankTransactionId = p.BankTransactionId, CreatedAt = _now, UpdatedAt = _now,
+                    BankTransactionId = p.BankTransactionId, Source = p.Source, ApprovalSource = p.ApprovalSource,
+                    CreatedAt = _now, UpdatedAt = _now,
                 });
             db.BankTransactions.Add(new BankTransaction
             {

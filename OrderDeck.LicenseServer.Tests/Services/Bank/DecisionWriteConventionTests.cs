@@ -10,7 +10,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// (<see cref="BankDecisionTokenRcsiRelationalTests"/>). İzlenen satırda bağlam jetonu kendiliğinden ilerletir; küme tabanlı yazım
 /// (<c>ExecuteUpdate</c>'in <c>SetProperty</c>'si ya da ham SQL <c>UPDATE … SET</c>) onu atlayabilir ve arka plan yazısının bayat
 /// okumayla verdiği kararı kaydettirirdi. Sunucu kodunda <c>Decision</c> ve <c>DecisionRevision</c>'a böyle yazım yoktur; kaynak
-/// taranır (göçler hariç; <c>GroupIdWriteConventionTests</c> deseni). Küme tabanlı yazım gerekirse (S3b) <c>UpdatedAt</c>'le
+/// taranır (göçler hariç; <c>GroupIdWriteConventionTests</c> deseni). Küme tabanlı yazım gerekirse <c>UpdatedAt</c>'le
 /// birlikte yazılır ve bu test o yazımı açıkça tanıyacak biçimde güncellenir. Test kodundaki ham UPDATE taranmaz.
 /// </summary>
 public sealed class DecisionWriteConventionTests

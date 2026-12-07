@@ -596,4 +596,57 @@ public sealed class CustomerIdentityMergerTests : IClassFixture<ApiFactory>
         rows.Values.Should().OnlyContain(p => p.UpdatedAt == at,
             "payments/since imleci UpdatedAt'tir: ilerlese dekontlar bütün bilgisayarlara yeniden inerdi");
     }
+
+    /// <summary>Banka havalesi onayı S3b planı Karar 22 (birleştiricinin sözleşmesi): kanıtı düşen bağlantının eşi yalnız dekontu
+    /// boşaltır, banka satırının müşterisi kalır; küme boşaltmanın anahtarını bağlantının VERİTABANINDAKİ müşterisiyle döner
+    /// (izlenen değer birleştiricinin çevirdiği asıl kayıttır, geç dekont ise eski kimliği taşır). Bağlantı veritabanında zaten
+    /// müşterisizse anahtar yok. InMemory'de küme UPDATE'i iş yapmaz (ExecuteUpdate yok); gerçek SQL Server'da
+    /// CustomerIdentityMergeJobTests, WpfCustomerSyncRetryTests ve PaymentSubmitConcurrencyTests.</summary>
+    [Fact]
+    public async Task Kanit_kaybi_yalniz_dekontu_bosaltir_anahtari_veritabanindaki_bagla_doner()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var (license, canonical, copy) = await SeedPairAsync(db);
+        var shopperId = Guid.NewGuid();
+        var link = new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopperId, LicenseId = license.Id, Platform = "tiktok", Username = copy.Username,
+            WpfCustomerId = copy.Id, JoinedAt = DateTimeOffset.UtcNow,
+        };
+        var pending = new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopperId, LicenseId = license.Id, Platform = "instagram",
+            Username = $"u-{Guid.NewGuid():N}", JoinedAt = DateTimeOffset.UtcNow,
+        };
+        var at = DateTimeOffset.UtcNow.AddDays(-5);
+        var receipt = Receipt(license.Id, copy.Id, PaymentStatus.Pending, at);
+        receipt.ShopperId = shopperId;
+        var bank = Receipt(license.Id, copy.Id, PaymentStatus.Approved, at);
+        (bank.ShopperId, bank.Source, bank.ApprovalSource) = (shopperId, PaymentSource.Bank, PaymentApprovalSource.BankHuman);
+        db.ShopperBroadcasterLinks.AddRange(link, pending);
+        db.Payments.AddRange(receipt, bank);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var merger = new CustomerIdentityMerger(db);
+        await merger.RepointReferencesAsync(license.Id, copy.Id, canonical.Id, default);
+        var tracked = await db.ShopperBroadcasterLinks.SingleAsync(l => l.Id == link.Id);
+        tracked.WpfCustomerId.Should().Be(canonical.Id, "ön koşul: birleştirici bağlantıyı asıl kayda çevirdi (izlenen değer)");
+        tracked.WpfCustomerId = null;
+        var unbound = await merger.UnbindPaymentsAsync(tracked, canonical.Id, default);
+        var none = await merger.UnbindPaymentsAsync(
+            await db.ShopperBroadcasterLinks.SingleAsync(l => l.Id == pending.Id), canonical.Id, default);
+        await db.SaveChangesAsync();
+        await merger.ClearUnboundPaymentsAsync([unbound!], default);
+        db.ChangeTracker.Clear();
+
+        unbound.Should().Be(new UnboundLink(license.Id, shopperId, copy.Id), "anahtar bağlantının veritabanındaki müşterisidir");
+        none.Should().BeNull("bağlantı veritabanında zaten müşterisiz: ondan müşteri türeyen dekont yok");
+        var rows = await db.Payments.Where(p => p.LicenseId == license.Id).ToDictionaryAsync(p => p.Id);
+        rows[receipt.Id].WpfCustomerId.Should().BeNull("dekontun müşterisi kanıtı düşen bağdan geldi");
+        rows[bank.Id].WpfCustomerId.Should().Be(canonical.Id,
+            "banka satırı kalır: birleştirici asıl kayda çevirdi, kanıt kaybı dokunmadı");
+        rows.Values.Should().OnlyContain(p => p.UpdatedAt == at, "payments/since imleci UpdatedAt'tir");
+    }
 }

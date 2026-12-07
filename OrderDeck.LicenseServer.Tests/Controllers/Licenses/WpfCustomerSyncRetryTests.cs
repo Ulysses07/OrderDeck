@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
@@ -6,6 +8,8 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -14,7 +18,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <summary>
 /// Sync ucu eşzamanlılık çakışmasında partiyi 409'la reddetmez, BİR KEZ taze
 /// okumayla baştan uygular (A5 — A4 kalite incelemesi: çakışmanın tipik
-/// kaynağı birleştiricinin dokunduğu bir sipariş satırı).
+/// kaynağı birleştiricinin dokunduğu bir sipariş satırı). IBAN tekiline
+/// çarpan kayıt da öyle (banka havalesi S3b planı Karar 21, tasarım §9).
+/// Kanıt kaybı olan partinin işlemi ve kayıttan sonraki küme UPDATE'i
+/// (S3b planı Karar 22) ve kesme olmayan partinin bugünkü yolu da burada.
 ///
 /// <para>Gerçek SQL Server şart: InMemory'de kayıt işlemi yok — çakışan bir
 /// SaveChanges'in o ana kadar uyguladığı satırlar geri alınmaz ve yeniden
@@ -30,6 +37,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
 {
     private readonly SqlServerContainerFixture _sql;
     private readonly RivalOrderWriteInterceptor _rival = new();
+    private readonly RivalIbanWriteInterceptor _ibanRival = new();
+    private readonly SyncProbe _probe = new();
     private RetryRelationalFactory _factory = null!;
 
     public WpfCustomerSyncRetryTests(SqlServerContainerFixture sql) => _sql = sql;
@@ -38,7 +47,8 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
     {
         var cs = await _sql.CreateDatabaseAsync();
         _rival.ConnectionString = cs;
-        _factory = new RetryRelationalFactory(cs, _rival);
+        _ibanRival.ConnectionString = cs;
+        _factory = new RetryRelationalFactory(cs, _rival, _ibanRival, _probe);
     }
 
     public Task DisposeAsync()
@@ -106,6 +116,261 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
             .Where(p => p.LicenseId == licenseId).ToListAsync();
         rows.Should().HaveCount(2, "ilk denemenin kopya satırı geri alındı, yeniden deneme bir kez ekledi");
         rows.Single(p => p.Id == b).MergedIntoId.Should().Be(a);
+    }
+
+    /// <summary>
+    /// Karar 21 (tasarım §9): devralmada geçici satırın (S) IBAN bağı yayıncının yeni satırına (W) taşınır. Senkron okuduktan
+    /// SONRA, kaydetmeden ÖNCE başka bir yazım W'ye aynı özetli bağ öğretir: ilk kayıt geniş IBAN tekiline
+    /// (<see cref="CustomerIbanIndex"/>) 2601'le çarpar, işlem geri alınır. Parti taze okumayla bir kez daha uygulanır;
+    /// birleştirici bu kez ikizi görür ve tek bağa indirir (eski bağ kalır, CustomerIdentityMerger.PreferBond). Yakalanmasa
+    /// 500 dönerdi, istemci aynı partiyi sonsuza dek yeniden gönderirdi. Yapay: bugünkü akışlarda bu hataya yalnız birleştirme
+    /// işi çarpar, senkron için savunmadır.
+    /// </summary>
+    [Fact]
+    public async Task Iban_tekiline_eszamanli_ogretilen_cift_yeniden_denemede_tekillesir_200()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        var username = $"u-{Guid.NewGuid():N}";
+        var provisionalId = Guid.NewGuid();
+        var bondId = Guid.NewGuid();
+        var learnedAt = DateTimeOffset.UtcNow.AddDays(-10);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            // Shopper'ın açtığı geçici satır ve dekont onayıyla öğrenilmiş bağı.
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = provisionalId, LicenseId = licenseId, Platform = "tiktok", Username = username,
+                CreatedByShopper = true, UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = bondId, LicenseId = licenseId, WpfCustomerId = provisionalId, IbanHash = hash, IbanMasked = "TR..",
+                LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = learnedAt, LastConfirmedAt = learnedAt,
+            });
+            await db.SaveChangesAsync();
+        }
+        var w = Guid.NewGuid();
+        _ibanRival.Arm(licenseId, w, hash);
+
+        // Harf farkı bilerek: devralma kimlik anahtarıyla eşleşir (IdentityKeyOf küçük harfe indirir).
+        var resp = await client.PostAsJsonAsync($"/api/v1/licenses/{licenseId}/wpf-customers/sync",
+            new { customers = new[] { Item(w, username.ToUpperInvariant()) } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        _ibanRival.Fired.Should().BeTrue("rakip yazım gerçekten araya girdi");
+        _ibanRival.Violations.Should().Be(1, "ilk kayıt IBAN tekiline çarptı, yeniden deneme indi");
+        (await resp.Content.ReadFromJsonAsync<SyncBody>())!.Redirects.Should().BeEmpty("devralmada W asıl kayıt");
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var bond = (await vdb.CustomerIbanMemories.AsNoTracking()
+                .Where(m => m.LicenseId == licenseId && m.IbanHash == hash).ToListAsync())
+            .Should().ContainSingle("yeniden deneme ikizi tekilleştirdi").Subject;
+        bond.WpfCustomerId.Should().Be(w);
+        bond.Id.Should().Be(bondId, "eski bağ kalır: Id'si ve öğreten havalesi değişmez");
+        (await vdb.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == provisionalId))
+            .MergedIntoId.Should().Be(w, "geçici satır yayıncının satırına devredildi");
+    }
+
+    // ── S3b Görev 16 (banka havalesi S3b planı Karar 22; S3a planı Karar 13-i): kanıt kaybı yalnız dekontu ve kayıt anında
+    //    boşaltır. Kesme olan partide işlem kaydı, kayıttan sonraki küme UPDATE'ini (CustomerIdentityMerger.ClearUnboundPaymentsAsync)
+    //    ve commit'i kapsar; kesme olmayan parti bugünkü gibidir (canlı yüzey). Yarış: PaymentSubmitConcurrencyTests.
+
+    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu: canlı yüzey). Kanıt kaybı olmayan parti bugünkü gibidir: işlem açılmaz, küme
+    /// UPDATE'i koşmaz, Payments'a hiç sorgu gitmez. Geçici satıra kendi Id'siyle, shopper'ın telefonuyla yazım: bağlantı yeniden
+    /// kanıt ister ve verir (okunur, kesilmez). Kayıt tek deyimdir (satırın UPDATE'i): EF kendi işlemini de açmaz.</summary>
+    [Fact]
+    public async Task Kesmesiz_parti_bugunku_gibi_islem_acmaz_Payments_e_dokunmaz()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        var s = await SeedProvisionalAsync(licenseId);
+        var receipt = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, PaymentSource.Receipt);
+
+        _probe.Reset();
+        var resp = await client.PostAsJsonAsync(Url(licenseId),
+            new { customers = new[] { PhoneWrite(s.ProjectionId, s.Username, s.ShopperPhone) } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        var events = _probe.Events;
+        events.Should().Contain(e => e.Contains("FROM [ShopperBroadcasterLinks]"), "bağlantı yeniden kanıt istedi");
+        events.Should().Contain(e => e.Contains("UPDATE [WpfCustomerProjections]"), "parti kaydedildi");
+        events.Should().NotContain(SyncProbe.Started, "kesme yok: işlem açılmaz");
+        events.Should().NotContain(e => e.Contains("[Payments]"), "kesme yok: dekont okuması ve küme UPDATE'i yok");
+        (await LinkTargetAsync(s.LinkId)).Should().Be(s.ProjectionId, "bağlantı kanıtı verdi");
+        (await PaymentAsync(receipt)).WpfCustomerId.Should().Be(s.ProjectionId);
+    }
+
+    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu) ve Karar 22'nin küme UPDATE'i gerçek SQL Server'da. Kesme olan partide tek
+    /// işlem kaydı, küme UPDATE'ini ve commit'i kapsar: UPDATE bağlantının kaydından sonra, commit'ten önce koşar; koşulu yalnız
+    /// Payments'tadır, Source'u EF metne çevirir. Geçici satıra kendi Id'siyle başka telefonla yazımda birleştirici yoktur: banka
+    /// satırı kesilen bağın müşterisinde (S) durur; izlenen boşaltma da küme UPDATE'i de yalnız dekontu boşaltır, banka satırının
+    /// müşterisi kalır. UpdatedAt (payments/since imleci) ve Status değişmez.</summary>
+    [Fact]
+    public async Task Kesmeli_parti_kaydi_ve_kume_UPDATEini_tek_islemde_kosar_banka_satiri_kalir()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        var s = await SeedProvisionalAsync(licenseId);
+        var receipt = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, PaymentSource.Receipt);
+        var bank = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, PaymentSource.Bank);
+        var before = await PaymentAsync(receipt);
+
+        _probe.Reset();
+        var resp = await client.PostAsJsonAsync(Url(licenseId),
+            new { customers = new[] { PhoneWrite(s.ProjectionId, s.Username, TestPhone.NewE164()) } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull("bağlantı yeni telefonu kanıtlamıyor");
+        var cut = await PaymentAsync(receipt);
+        cut.WpfCustomerId.Should().BeNull("dekontun müşterisi kanıtı düşen bağdan geldi");
+        (cut.Status, cut.UpdatedAt).Should().Be((before.Status, before.UpdatedAt), "Status jetondur, UpdatedAt imleçtir");
+        var kept = await PaymentAsync(bank);
+        kept.WpfCustomerId.Should().Be(s.ProjectionId,
+            "banka satırının müşterisi insan kararınındır: izlenen boşaltma da küme UPDATE'i de ona dokunmaz");
+        kept.Status.Should().Be(PaymentStatus.Approved);
+
+        var events = _probe.Events.ToList();
+        var trace = string.Join("\n---\n", events);
+        events.Count(e => e == SyncProbe.Started).Should().Be(1, trace);
+        events.Count(e => e == SyncProbe.Committed).Should().Be(1, trace);
+        var start = events.IndexOf(SyncProbe.Started);
+        var save = events.FindIndex(e => e.Contains("UPDATE [ShopperBroadcasterLinks]"));
+        var clear = events.FindIndex(SyncProbe.IsUnboundClear);
+        var commit = events.IndexOf(SyncProbe.Committed);
+        (start < save && save < clear && clear < commit).Should().BeTrue(
+            "işlem kaydı, kayıttan sonraki küme UPDATE'ini ve commit'i kapsar:\n" + trace);
+        events[clear].Should().Contain("N'Receipt'", "koşul yalnız Payments'ta, Source metin olarak");
+        events[clear].Should().NotContain("JOIN", "bağlantı tablosuna birleşim yok");
+    }
+
+    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu). Kesme olan partinin kaydı jetonda çakışırsa (eşzamanlı orders/sync)
+    /// denemenin işlemi geri alınır (await using), izleyici temizlenir; yeniden deneme taze okumayla YENİ işlem açar ve küme
+    /// UPDATE'ini yalnız kendi kesmeleriyle, bir kez koşar. Devralma: geçici satırın siparişi, dekontu ve bağlantısı yayıncının
+    /// satırına (W) taşınır, bağlantı W'nin telefonunu kanıtlayamaz.</summary>
+    [Fact]
+    public async Task Kesmeli_parti_cakisirsa_yeniden_deneme_yeni_islemde_kume_UPDATEini_bir_kez_kosar()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+        var s = await SeedProvisionalAsync(licenseId);
+        var receipt = await SeedPaymentAsync(licenseId, s.ShopperId, s.ProjectionId, PaymentSource.Receipt);
+        var orderId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Orders.Add(new Order
+            {
+                Id = orderId, LicenseId = licenseId, CustomerId = s.ProjectionId.ToString("N"), Platform = "tiktok",
+                Username = s.Username, MessageText = "A1", Price = 10m, AddedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+        var w = Guid.NewGuid();
+        _rival.Arm(orderId, rivalPrice: 25m);
+
+        _probe.Reset();
+        var resp = await client.PostAsJsonAsync(Url(licenseId),
+            new { customers = new[] { PhoneWrite(w, s.Username, TestPhone.NewE164()) } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        _rival.Fired.Should().BeTrue("rakip yazım gerçekten araya girdi");
+        _rival.SavesWithMovedOrder.Should().Be(2, "ilk kayıt çakıştı, yeniden deneme indi");
+        var events = _probe.Events.ToList();
+        var trace = string.Join("\n---\n", events);
+        events.Count(e => e == SyncProbe.Started).Should().Be(2, "her deneme kendi işlemini açar:\n" + trace);
+        events.Count(e => e == SyncProbe.Committed).Should().Be(1, "yalnız yeniden deneme commit eder:\n" + trace);
+        events.Count(SyncProbe.IsUnboundClear).Should().Be(1, "küme UPDATE'i yalnız inen denemede koşar:\n" + trace);
+        events.FindIndex(SyncProbe.IsUnboundClear).Should().BeGreaterThan(events.LastIndexOf(SyncProbe.Started),
+            "yeniden denemenin işleminde:\n" + trace);
+
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull();
+        (await PaymentAsync(receipt)).WpfCustomerId.Should().BeNull("yeniden deneme kesmeyi taze okumayla uyguladı");
+        using var verify = _factory.Services.CreateScope();
+        var order = await verify.ServiceProvider.GetRequiredService<LicenseDbContext>().Orders.AsNoTracking()
+            .SingleAsync(o => o.Id == orderId);
+        (order.CustomerId, order.Price).Should().Be((w.ToString("N"), 25m), "taşıma taze satıra uygulandı");
+    }
+
+    private static string Url(Guid licenseId) => $"/api/v1/licenses/{licenseId}/wpf-customers/sync";
+
+    /// <summary>Yayıncının damgalı telefonla gönderimi (format 2).</summary>
+    private static object PhoneWrite(Guid id, string username, string phone)
+    {
+        var t = DateTimeOffset.UtcNow;
+        return new { id, platform = "tiktok", username, phone, updatedAt = t, format = 2, phoneChangedAt = t };
+    }
+
+    private sealed record ProvisionalSeed(Guid ProjectionId, Guid LinkId, Guid ShopperId, string ShopperPhone, string Username);
+
+    /// <summary>Shopper kaydının açtığı geçici satır (S): telefonu doğrulanmış shopper'ın beyanı, bağlantı S'ye kanıtsız bağlı.
+    /// Kimlik alanları ve telefon üretilir.</summary>
+    private async Task<ProvisionalSeed> SeedProvisionalAsync(Guid licenseId)
+    {
+        var phone = TestPhone.NewE164();
+        var username = $"u-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var shopper = new OrderDeck.LicenseServer.Domain.Shopper
+        {
+            Id = Guid.NewGuid(), Phone = phone, PhoneVerifiedAt = now, PasswordHash = $"h-{Guid.NewGuid():N}",
+            CreatedAt = now, UpdatedAt = now,
+        };
+        var projectionId = Guid.NewGuid();
+        var linkId = Guid.NewGuid();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Shoppers.Add(shopper);
+        db.WpfCustomerProjections.Add(new WpfCustomerProjection
+        {
+            Id = projectionId, LicenseId = licenseId, Platform = "tiktok", Username = username, Phone = phone,
+            CreatedByShopper = true, UpdatedAt = now,
+        });
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = linkId, ShopperId = shopper.Id, LicenseId = licenseId, Platform = "tiktok", Username = username,
+            WpfCustomerId = projectionId, JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return new ProvisionalSeed(projectionId, linkId, shopper.Id, phone, username);
+    }
+
+    /// <summary>Shopper'ın bekleyen dekontu ya da "Evet"le onaylanmış banka satırı (Source = Bank, BankHuman, hareketi taşır);
+    /// zaman damgaları geçmişte, ReferansNo üretilmiş.</summary>
+    private async Task<Guid> SeedPaymentAsync(Guid licenseId, Guid shopperId, Guid customerId, PaymentSource source)
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-2);
+        var bank = source == PaymentSource.Bank;
+        var payment = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ShopperId = shopperId, WpfCustomerId = customerId, Amount = 10m,
+            PaidAt = at, ReferansNo = bank ? $"bank:{Guid.NewGuid():N}:1" : $"r-{Guid.NewGuid():N}",
+            Status = bank ? PaymentStatus.Approved : PaymentStatus.Pending, ApprovedAt = bank ? at : null, Source = source,
+            ApprovalSource = bank ? PaymentApprovalSource.BankHuman : null, BankTransactionId = bank ? Guid.NewGuid() : null,
+            CreatedAt = at, UpdatedAt = at,
+        };
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Payments.Add(payment);
+        await db.SaveChangesAsync();
+        return payment.Id;
+    }
+
+    private async Task<Payment> PaymentAsync(Guid paymentId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Payments.AsNoTracking()
+            .SingleAsync(p => p.Id == paymentId);
+    }
+
+    private async Task<Guid?> LinkTargetAsync(Guid linkId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ShopperBroadcasterLinks.AsNoTracking()
+            .SingleAsync(l => l.Id == linkId)).WpfCustomerId;
     }
 
     private async Task<Guid> SeedLicenseAsync(Guid customerId)
@@ -182,10 +447,120 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
         }
     }
 
-    private sealed class RetryRelationalFactory(string connectionString, RivalOrderWriteInterceptor rival)
+    /// <summary>
+    /// Bağı W'ye taşıyan kayıtta (izleyicide WpfCustomerId'si W olan değişmiş bir IBAN bağı) EF kayıt işlemini açmadan ÖNCE,
+    /// AYRI bir bağlamdan W'ye aynı özetli bağ yazar: okumadan sonra eşzamanlı öğretilen çift. Rakip commit olur, taşımanın
+    /// UPDATE'i geniş tekile 2601'le çarpar, işlem geri alınır. Tek sefer; rakip bağlam bu kesmeciyi taşımaz. Çarpmaları
+    /// SaveChangesFailedAsync sayar: tekil ihlali (jeton çakışmasının tersine) o olaya uğrar.
+    /// </summary>
+    private sealed class RivalIbanWriteInterceptor : SaveChangesInterceptor
+    {
+        private (Guid LicenseId, Guid WpfCustomerId, string IbanHash)? _target;
+        private int _fired;
+        private int _violations;
+
+        public string ConnectionString { get; set; } = "";
+        public bool Fired => Volatile.Read(ref _fired) == 1;
+        public int Violations => Volatile.Read(ref _violations);
+
+        public void Arm(Guid licenseId, Guid wpfCustomerId, string ibanHash) => _target = (licenseId, wpfCustomerId, ibanHash);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_target is { } t
+                && eventData.Context is { } ctx
+                && ctx.ChangeTracker.Entries<CustomerIbanMemory>()
+                    .Any(e => e.State == EntityState.Modified && e.Entity.WpfCustomerId == t.WpfCustomerId)
+                && Interlocked.Exchange(ref _fired, 1) == 0)
+            {
+                await using var rival = new LicenseDbContext(
+                    new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(ConnectionString).Options);
+                var now = DateTimeOffset.UtcNow;
+                rival.CustomerIbanMemories.Add(new CustomerIbanMemory
+                {
+                    Id = Guid.NewGuid(), LicenseId = t.LicenseId, WpfCustomerId = t.WpfCustomerId, IbanHash = t.IbanHash,
+                    IbanMasked = "TR..", LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = now, LastConfirmedAt = now,
+                });
+                await rival.SaveChangesAsync(cancellationToken);
+            }
+
+            return result;
+        }
+
+        public override Task SaveChangesFailedAsync(
+            DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Exception is DbUpdateException ex && CustomerIbanIndex.IsViolation(ex))
+                Interlocked.Increment(ref _violations);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// Fabrikanın bağlamlarının EF komutlarını (okuma, yazma, skaler) ve işlem olaylarını (başlama, commit) geliş sırasıyla kaydeder;
+    /// EF'in kaydın kendi açtığı işlemi de görür. Ham ADO.NET komutu görünmez. Rakip yazımların kendi bağlamı bu kesmeciyi
+    /// taşımaz. İstekten hemen önce <see cref="Reset"/>: tohumun ve kimlik doğrulamanın komutları sayılmaz.
+    /// </summary>
+    private sealed class SyncProbe : DbCommandInterceptor, IDbTransactionInterceptor
+    {
+        public const string Started = "işlem:başladı";
+        public const string Committed = "işlem:commit";
+
+        private readonly ConcurrentQueue<string> _events = new();
+
+        public IReadOnlyList<string> Events => _events.ToArray();
+
+        public void Reset() => _events.Clear();
+
+        /// <summary>Kanıt kaybının kayıttan sonraki küme UPDATE'i (CustomerIdentityMerger.ClearUnboundPaymentsAsync): EF'in
+        /// ExecuteUpdate biçimi, takma adlı Payments.</summary>
+        public static bool IsUnboundClear(string commandText) =>
+            commandText.Contains("UPDATE [p]", StringComparison.Ordinal)
+            && commandText.Contains("FROM [Payments] AS [p]", StringComparison.Ordinal);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            _events.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            _events.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<object> result, CancellationToken cancellationToken = default)
+        {
+            _events.Enqueue(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+
+        public ValueTask<DbTransaction> TransactionStartedAsync(DbConnection connection, TransactionEndEventData eventData,
+            DbTransaction result, CancellationToken cancellationToken = default)
+        {
+            _events.Enqueue(Started);
+            return ValueTask.FromResult(result);
+        }
+
+        public Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            _events.Enqueue(Committed);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class RetryRelationalFactory(string connectionString, params IInterceptor[] interceptors)
         : RelationalApiFactory(connectionString)
     {
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt)
-            => opt.AddInterceptors(rival);
+            => opt.AddInterceptors(interceptors);
     }
 }

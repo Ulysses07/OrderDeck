@@ -4,6 +4,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -18,6 +19,13 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// kopyadaki bağı asıl kayda sayar, kimlik kuralı o öneriyi bulmaz. Karar katmanındaki satırda da (madde 11, S3a): soru kalır,
 /// önerisiz sorulur; kimlik kuralının karar satırı S4'te. Elle eşleme denetimi: satır kalır, müşteriyi gösteren ayrıntı silinir
 /// (<see cref="ManualMatchAudits"/>).</para>
+/// <para>IBAN'dan türeyen öneri kuralını bir kararın IBAN izini saran yollar da kullanır (<see cref="RewoundBondProposalsAsync"/>; son
+/// inceleme bulguları B3, C1 ve C2): havale kararının geri alınması, dekont bağının kaldırılması, "Evet"in ya da "Bu dekontun
+/// havalesi"nin elle kararı ezmesi ve yönetici sayfasında eşlemeyi kaldırma. Kararla silinen bağın özetinden gelen öbür satırların
+/// önerisi aynı kuralla boşalır; çağrı karar servisinde izi saran ilkelin içindedir, yol onu atlayamaz. Yönetici kaldırması kuralı
+/// yalnız karar katmanındaki satırlara uygular; kararsız (<c>None</c>) satır bugünkü yolda kalır (kayıttan sonraki yeniden hesap
+/// yalnız penceresindekini alır, pencere dışındakine ne o ne bu kural dokunur). Yalnız önerili satırlara uygulanır: önerisiz satırın
+/// IBAN'dan türeyen kanıtı ve soruda ondan doğan neden kalır.</para>
 /// </summary>
 public static class BankSubjectScrub
 {
@@ -133,13 +141,16 @@ public static class BankSubjectScrub
     /// doğan nedenler (<see cref="BankAskReason.IbanShared"/>, <see cref="BankAskReason.IbanOtherCustomer"/>) ve revizyon kalır.
     /// Karar kalır, olay yazılmaz; revizyon izlenen satırda yazılır, jeton kayıtta ilerler. Öbür kararlarda (eşleşmeyen, kapatılmış,
     /// dekontla kapanan) nedenler, revizyon ve gerekçe kalır.</para>
-    /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ satır düzeyinde
-    /// karşılaştırılır: kalan bağ kişinin başka satırındaysa öneri fazla boşalır (temkinli yön); dar tekil
-    /// <c>(LicenseId, IbanHash)</c> dururken kalan bağ olmaz. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol
-    /// yalnız karar anı boş satıra uygulanır. Yeniden uygulanabilir.
+    /// Sürüm kalır: silme yeniden hesap değildir. Öneri ve kanıtı zaten boş satıra yazılmaz. Kalan bağ kişi düzeyinde
+    /// karşılaştırılır (S3b planı Karar 22; dar tekil <c>(LicenseId, IbanHash)</c> S3b'nin göçüyle düştü, özetin silinmeden kalan
+    /// bağı olabilir): çağıran kalan bağların kişilerinin üye kümesini verir (<see cref="IbanDerivedProposalsAsync"/>), öneri o
+    /// kişilerden birinin kaydına (kişinin öbür satırı, olağan kopyadaki bağın asıl kaydı) gidiyorsa kalır: eşleştirici aynı bağla
+    /// aynı öneriyi yeniden üretirdi. Gerçek müşterisi dolu satırda karar anı da doludur: kararsız kol yalnız karar anı boş satıra
+    /// uygulanır. Yeniden uygulanabilir.
     /// </summary>
     /// <param name="db">Satırı izleyen bağlam: kanıtın okunduğu hâli oradan.</param>
-    /// <param name="remainingBondCustomers">Satırın hareketinin özetinin silinmeden kalan bağlarının müşterileri.</param>
+    /// <param name="remainingBondCustomers">Satırın hareketinin özetinin silinmeden kalan bağlarının kişilerinin üyeleri; boş:
+    /// kalan bağ yok (IBAN talebi özetin bütün bağlarını siler).</param>
     /// <returns>Satıra yazdıysa imha kaydının hedefi: öneri boşaldıysa <see cref="LinkedMatchTarget"/>, yalnız kanıt boşaldıysa
     /// <see cref="MatchEvidenceTarget"/>; dokunmadıysa null.</returns>
     public static string? IbanDerivedProposal(LicenseDbContext db, PaymentMatch match,
@@ -186,8 +197,16 @@ public static class BankSubjectScrub
     /// silinmiş olabilir, yalnız lisansı, özeti ve kimliği okunur) özetlerinden gelen hareketlerin eşleşme satırlarına uygular.
     /// Satırlar izlenerek okunur; izlenen satır izleyicideki değeriyle döner (kimlik çözümlemesi), kural onu çağıranın öbür
     /// kurallarından SONRAki haliyle, kanıtını okunduğu hâliyle görür. Bekleyen yazısı olmayan izlenen satır da DB'den tazelenmez:
-    /// yeniden deneyen çağıran onu önce ayırır. Kalan bağlar izlenmeden okunur, silinenler kimlikle dışlanır. Kaydetmez. Yazılan
-    /// satırları ve imha kaydı hedeflerini döner. KVKK silmesi (ShopperPurgeService) kullanır.
+    /// yeniden deneyen çağıran onu önce ayırır. Kaydetmez. Yazılan satırları ve imha kaydı hedeflerini döner. KVKK silmesi
+    /// (ShopperPurgeService) kullanır.
+    /// <para><b>Kalan bağ kişi düzeyinde (S3b planı Karar 22).</b> Özetin silinmeden kalan bağları eşleştiricinin sayım kuralıyla
+    /// kişiye çözülür (<see cref="IbanBondPersons"/>: izlemez; silinmek üzere işaretli bağ sayılmaz, silinenler ayrıca kimlikle
+    /// dışlanır): zinciri geçici ya da silinmiş kopyadan geçen ya da silinmemiş asıl kayda varmayan bağ sayılmaz. Kurala kalan
+    /// kişilerin üye kümesi verilir: bağın vardığı asıl kayıt ve gruptaysa grubunun silinmemiş asıl kayıtları
+    /// (<see cref="PersonMembership"/>; kişi anahtarının sınıflaması). Satır düzeyinde kalan bağ kişinin öbür satırındayken ya da
+    /// olağan kopyadayken öneri fazla boşalırdı. Bilinen kalıntı (S4): bu silmede asıl kaydı silinen kişinin öbür kopyasındaki bağ
+    /// (silme onu bugün aramaz; S4 birleştirilmiş kopyalarla arayıp silecek) okumada henüz silinmemiş asıl kayda varır ve sayılır,
+    /// o kişinin öbür satırına giden öneri kalır.</para>
     /// </summary>
     public static async Task<List<(PaymentMatch Match, string Target)>> IbanDerivedProposalsAsync(LicenseDbContext db,
         IEnumerable<CustomerIbanMemory> deletedBonds, DateTimeOffset now, CancellationToken ct)
@@ -198,12 +217,9 @@ public static class BankSubjectScrub
             var licenseId = license.Key;
             var deletedIds = license.Select(b => b.Id).ToHashSet();
             var hashes = license.Select(b => b.IbanHash).Distinct(StringComparer.Ordinal).ToList();
-            var remaining = (await db.CustomerIbanMemories.AsNoTracking()
-                    .Where(b => b.LicenseId == licenseId && hashes.Contains(b.IbanHash))
-                    .Select(b => new { b.Id, b.IbanHash, b.WpfCustomerId })
-                    .ToListAsync(ct))
-                .Where(b => !deletedIds.Contains(b.Id))
-                .ToLookup(b => b.IbanHash, b => b.WpfCustomerId, StringComparer.Ordinal);
+            var remaining = new Dictionary<string, IReadOnlyCollection<Guid>>(StringComparer.Ordinal);
+            foreach (var hash in hashes)
+                remaining[hash] = await RemainingBondMembersAsync(db, licenseId, hash, deletedIds, ct);
             var rows = await (from m in db.PaymentMatches
                               join t in db.BankTransactions on m.BankTransactionId equals t.Id
                               where t.LicenseId == licenseId && t.CounterpartyIbanHash != null
@@ -211,10 +227,106 @@ public static class BankSubjectScrub
                               select new { Match = m, Hash = t.CounterpartyIbanHash })
                 .ToListAsync(ct);
             foreach (var row in rows)
-                if (IbanDerivedProposal(db, row.Match, remaining[row.Hash!].ToList(), now) is { } target)
+                if (IbanDerivedProposal(db, row.Match, remaining[row.Hash!], now) is { } target)
                     written.Add((row.Match, target));
         }
         return written;
+    }
+
+    /// <summary>
+    /// <see cref="IbanDerivedProposal"/>'ın, bir kararın IBAN izini saran yollardaki eşi (son inceleme bulguları B3, C1 ve C2; kontrolcü
+    /// kararı: tasarım §3'ün "<c>Awaiting</c> satırın önerisini değiştirmez" kuralına dördüncü istisna, ezme kollarını ve yönetici
+    /// kaldırmasını da kapsar; metni <c>docs(bank)</c> işinde). Havale onayının geri alınması, dekont bağının kaldırılması, hareketi
+    /// silinmiş onayın geri alınması, "Evet"in ya da "Bu dekontun havalesi"nin elle kararı başka müşteriye çevirerek ezmesi ve yönetici
+    /// sayfasında eşlemeyi kaldırma kararın IBAN bağını silebilir; aynı özetten gelen öbür hareketlerin satırları önerilerini o bağdan
+    /// almış olabilir ("Evet"in tetiğiyle yeniden ya da sonradan ilk kez değerlendirilen havale kişiyi "IBAN hafızası" ile, uyarısız
+    /// önerir; bayat ekrandan verilecek "Evet" o kişiye yanlış bir banka ödemesi yazardı). Karar servisi bunu izi saran iki ilkelin
+    /// sonunda çağırır (<c>BankPaymentDecisionService.RewindDecisionIbanAsync</c>, <c>DisputeMissingTransactionIbanAsync</c>): yol kuralı
+    /// atlayamaz. Ezme kollarında çağrı yeni çift öğretilmeden önce gelir. Kalan bağ kümesi sarmadan sonra veritabanında kalan
+    /// bağlardır: okuma veritabanınındır, kaydedilmemiş yeni çifti saymaz (sıra bunu belirlemez). Bu yüzden yeni müşteriyi o anda var
+    /// olmayan bir bağdan öneren satırın önerisi silinmiş bir bağdan gelir ve boşalır. Yönetici kaldırması
+    /// (<c>PaymentMatchReconciler.UnmatchAsync</c>) kuralı kaldırmanın kaydında, yalnız karar katmanındaki satırlara uygular
+    /// (<paramref name="decisionLayerOnly"/>); kararsız (<c>None</c>) satır bugünkü yolda kalır, kural ona yazmaz (canlı veri
+    /// değişmez; prod'da karar katmanı satırı yok). Bugünkü yol her kararsız satırı düzeltmez: kayıttan sonraki yeniden hesap ve
+    /// telafi taramasının 2. aşaması yalnız yeniden hesap penceresindeki satırları alır
+    /// (<c>PaymentMatchReconciler.ReevaluationSince</c>, kotalarıyla), pencere dışındaki kararsız satırın silinen bağdan türeyen
+    /// önerisi kalır. Özetin önerili satırlarına KVKK silmesinin kuralı satır hâlleriyle uygulanır (kararsız ve kararlı kollar, soruda
+    /// nedenler ve revizyon; <see cref="IbanDerivedProposalsAsync"/>'inkiler): önerilen kişi özetin silinmeden kalan bağlarının
+    /// kişileri (<see cref="RemainingBondMembersAsync"/>) arasında değilse öneri boşalır, kişi hâlâ başka bir bağla destekleniyorsa
+    /// kalır. Silinen bağ çağıranın izleyicisinde silinmek üzere işaretlidir: <see cref="IbanBondPersons"/> onu saymaz.
+    /// Sarılan hareketin satırı (<paramref name="exceptTransactionId"/>) seçilmez: onu kararın kendi yazımı belirler. Satırlar izlenerek
+    /// okunur; olay yazılmaz. Önce satırlar okunur, kalan bağlar yalnız önerili satır varsa: önerili satırı olmayan özet (karar
+    /// katmanı satırı olmayan lisansta yönetici kaldırmasının her özeti) yalnız satır okumasına mal olur. Satırın lisansı da süzülür:
+    /// satırı yazan her yol hareketin lisansını yazar, anlam değişmez; ama yönetici kaldırmasının okuması ancak bu koşulla
+    /// <c>(LicenseId, Decision)</c> indeksinde aranabilir, karar katmanı satırı olmayan lisansta hemen boş döner. Koşul olmasaydı lisans
+    /// yalnız hareket tarafında kalır (<c>CounterpartyIbanHash</c> indeksi yok), okuma lisansın bütün hareketlerini ya da bütün
+    /// lisansların o indeksini tarardı. Kaydetmez: çağıranın tek SaveChanges'i kararla birlikte yazar. Yazılan satırları döner.
+    /// <para><b>Önerisiz satır seçilmez.</b> KVKK'nın önerisiz kolu (önerisiz satırın IBAN'dan türeyen kanıtının boşalması) silinen
+    /// kişinin izini temizler; geri almada silinecek kişi verisi yoktur, önerisiz soruda yanlış banka ödemesi tehlikesi de (yayıncı kişiyi
+    /// kendisi seçer). Kol koşsaydı kalan bağların yine doğurduğu kanıtı (<c>iban-memory-shared:{n}</c>,
+    /// <c>conflict:username=…,iban-memory</c>) ve ondan doğan uyarıyı (<see cref="BankAskReason.IbanShared"/>,
+    /// <see cref="BankAskReason.IbanOtherCustomer"/>) da silerdi: paylaşımlı IBAN'da yanlış kişiye verilmiş "Evet"in geri alınmasında,
+    /// uyarının en gerekli olduğu yerde. Satırın nedenleri özet durumuyla da çelişirdi (geri alma <c>Shared</c>'i indirmez), revizyon
+    /// artışı açık ekranları boşuna 409'a düşürürdü. Bedeli: kanıtı silinen bağa dayanan önerisiz sorunun uyarısı fazla kalır (ör.
+    /// <c>iban-memory-shared:{n}</c> silinen kişiyi de sayar); temkinli yön, soru yeniden değerlendirilmez (tasarım §3).</para>
+    /// <para><b>Kalan pencere.</b> Satırlar RCSI'da kilitsiz okunur; kuralın yazmadığı satıra UPDATE gitmez, jetonu sınanmaz. Aynı
+    /// özete eşzamanlı öneri yazan değerlendirme (yeni havalenin ilk değerlendirmesi, taramanın 3. aşaması ya da başka bir "Evet"in
+    /// tetiği; geri alma gibi yalnız paylaşımlı karar kilidini alır) silinmekte olan bağı geri almanın commit'inden önce okur, satırını
+    /// geri almanın okumasından sonra commit ederse geri alma o satırı izsiz (ya da hiç) görmüş olur: satır silinmiş bağın kişisini
+    /// "IBAN hafızası" ile önerir. Bu satırda bayat ekran güvencesi (409 <c>stale</c>) işlemez, ekran taze ama öneri bayattır; IBAN
+    /// durumunu da geri almanın commit'inden önce okuduysa <c>Disputed</c> nedeni çıkmaz (bağ kaldırma durumu hiç yazmaz). Ezme
+    /// kollarında da aynı pencere var (onlar da yalnız paylaşımlı karar kilidini alır). Yönetici kaldırmasında da (karar kilidini hiç
+    /// almaz) ve KVKK silmesinin kuralında da (silme karar kilidini almaz) aynı pencere var. Pencere dar. Kapatmak özet başına sıralama
+    /// ister (ör. geri alma ve bağ kaldırma özetin IBAN durumu satırını her zaman değişmiş işaretler, <c>ConfirmIbanState</c>'in deseni;
+    /// IBAN hafızasından öneri yazan değerlendirme aynı satırı izleyip işaretler).</para>
+    /// </summary>
+    /// <param name="decisionLayerOnly">Yalnız karar katmanındaki satırlar (<see cref="PaymentMatch.Decision"/> ≠ <c>None</c>; süzgeç
+    /// sorguda, kararsız satır okunmaz): yönetici kaldırması verir (<c>PaymentMatchReconciler.UnmatchAsync</c>), onun kararsız
+    /// satırları bugünkü yolda kalır (yukarıda: yeniden hesap yalnız penceresindekini alır). Karar servisinin ilkelleri yanlış verir
+    /// (kararsız satır da seçilir).</param>
+    public static async Task<List<PaymentMatch>> RewoundBondProposalsAsync(LicenseDbContext db, Guid licenseId, string hash,
+        Guid exceptTransactionId, DateTimeOffset now, bool decisionLayerOnly, CancellationToken ct)
+    {
+        // Satırın lisansı da süzülür (özet): hareketinkiyle aynıdır, ama karar katmanı süzgeci ancak bu koşulla
+        // (LicenseId, Decision) indeksinde aranabilir. Gereksiz görünse de kaldırılmasın.
+        var query = from m in db.PaymentMatches
+                    join t in db.BankTransactions on m.BankTransactionId equals t.Id
+                    where m.LicenseId == licenseId && t.LicenseId == licenseId && t.CounterpartyIbanHash == hash
+                          && t.Id != exceptTransactionId
+                    select m;
+        // Yönetici kaldırması yalnız karar katmanına yazar (özet): süzgeç sorguda.
+        if (decisionLayerOnly) query = query.Where(m => m.Decision != PaymentMatchDecision.None);
+        // Önerisiz satır seçilmez (özet): KVKK'nın önerisiz kolu burada koşmaz. Öneri izlenen satırın değerinden okunur.
+        var proposed = (await query.ToListAsync(ct)).Where(m => m.ProposedWpfCustomerId is not null).ToList();
+        var written = new List<PaymentMatch>();
+        // Kalan bağlar yalnız önerili satır varsa okunur (özet).
+        if (proposed.Count == 0) return written;
+        var remaining = await RemainingBondMembersAsync(db, licenseId, hash, new HashSet<Guid>(), ct);
+        foreach (var row in proposed)
+            if (IbanDerivedProposal(db, row, remaining, now) is not null)
+                written.Add(row);
+        return written;
+    }
+
+    /// <summary>Özetin silinmeden kalan bağlarının kişilerinin üyeleri (<see cref="IbanDerivedProposalsAsync"/>'in kuralı): sayılan
+    /// her bağın vardığı asıl kayıt ve asıl kaydın grubunun silinmemiş asıl kayıtları. İzlemez.</summary>
+    private static async Task<IReadOnlyCollection<Guid>> RemainingBondMembersAsync(LicenseDbContext db, Guid licenseId,
+        string hash, IReadOnlySet<Guid> deletedIds, CancellationToken ct)
+    {
+        var canonicals = (await IbanBondPersons.ReadAsync(db, licenseId, hash, ct))
+            .Where(b => !deletedIds.Contains(b.MemoryId))
+            .Select(b => b.Canonical)
+            .ToHashSet();
+        if (canonicals.Count == 0) return canonicals;
+        var ids = canonicals.ToList();
+        var groups = await db.WpfCustomerProjections.AsNoTracking()
+            .Where(c => c.LicenseId == licenseId && ids.Contains(c.Id))
+            .Select(c => c.GroupId)
+            .ToListAsync(ct);
+        foreach (var group in groups.Where(PersonMembership.IsGrouped).Distinct(StringComparer.Ordinal))
+            foreach (var member in await PersonMembership.GroupMembersAsync(db, licenseId, group!, ct))
+                if (!member.Purged) canonicals.Add(member.Id);
+        return canonicals;
     }
 
     /// <summary>Elle eşleme denetim satırının ayrıntısının imha kaydı hedefi. bank-data-cleanup'ın eski satır çevirmesi de bunu

@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -142,6 +143,43 @@ public class PanelPaymentsControllerTests : IClassFixture<ApiFactory>
         payment.ApprovedByCustomerId.Should().Be(customerId);
     }
 
+    /// <summary>Merge'le canlı yüzey (S3b planı Görev 10, Karar 11 g-h, Review Focus 5): panelin bugünkü isteği (axios, veri yok:
+    /// gövdesiz, Content-Type'sız) bankasız lisansta, adaysız banka lisansında (bayrak kapalı: prod'daki banka lisansı) ve
+    /// <c>enabled</c> lisansta bugünkü gibi 204 döner. Düz dekont onayı <c>ApprovalSource = ReceiptHuman</c> yazar (tasarım §2.3,
+    /// §11.1); onaylayan kiracı ikisinde de, <c>ApprovedByOperatorId</c> personelde personelin Id'si, sahipte boş.</summary>
+    [Theory]
+    [InlineData("bankasiz")]
+    [InlineData("kapali-banka")]
+    [InlineData("enabled")]
+    public async Task Govdesiz_onay_bugunku_gibi_204_ReceiptHuman_ve_personelde_operator(string lisans)
+    {
+        var (owner, customerId, licenseId) = await CreateAuthedCustomerWithLicenseAsync();
+        await ShapeBankAsync(licenseId, lisans);
+        var staff = await PanelOperatorHelper.StaffClientAsync(_factory, owner);
+        var operatorId = await OperatorIdAsync(licenseId);
+        var byOwner = await SeedPaymentAsync(licenseId, PaymentStatus.Pending);
+        var byStaff = await SeedPaymentAsync(licenseId, PaymentStatus.Pending);
+
+        var ownerResp = await owner.PostAsync($"/api/panel/payments/{byOwner}/approve", null);
+        var staffResp = await staff.PostAsync($"/api/panel/payments/{byStaff}/approve", null);
+
+        foreach (var resp in new[] { ownerResp, staffResp })
+        {
+            resp.RequestMessage!.Content.Should().BeNull("panelin isteği gövdesiz ve Content-Type'sız");
+            resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+        }
+        var approvedByOwner = await ReadPaymentAsync(byOwner);
+        (approvedByOwner.Status, approvedByOwner.ApprovalSource, approvedByOwner.ApprovedByCustomerId,
+                approvedByOwner.ApprovedByOperatorId)
+            .Should().Be((PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.ReceiptHuman, (Guid?)customerId,
+                (Guid?)null), "sahipte personel boş");
+        var approvedByStaff = await ReadPaymentAsync(byStaff);
+        (approvedByStaff.Status, approvedByStaff.ApprovalSource, approvedByStaff.ApprovedByCustomerId,
+                approvedByStaff.ApprovedByOperatorId)
+            .Should().Be((PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.ReceiptHuman, (Guid?)customerId,
+                (Guid?)operatorId), "personelde personelin Id'si");
+    }
+
     [Fact]
     public async Task Approve_returns_409_for_already_decided_payment()
     {
@@ -266,6 +304,8 @@ public class PanelPaymentsControllerTests : IClassFixture<ApiFactory>
         before.Status = PaymentStatus.Approved;
         before.ApprovedAt = after.UpdatedAt;
         before.ApprovedByCustomerId = customerId;
+        // Düz dekont onayının kaynağı (S3b planı Karar 11 h); sahipte personel boş kalır.
+        before.ApprovalSource = PaymentApprovalSource.ReceiptHuman;
         before.UpdatedAt = after.UpdatedAt;
         after.Should().BeEquivalentTo(before);
     }
@@ -329,9 +369,38 @@ public class PanelPaymentsControllerTests : IClassFixture<ApiFactory>
 
         (await ReadPaymentAsync(approved)).ApprovedByCustomerId.Should().Be(customerId);
         (await ReadPaymentAsync(rejected)).RejectedByCustomerId.Should().Be(customerId);
+        // Personelin onayı personelin Id'sini de taşır (tasarım §2.3, §11.1; S3b planı Karar 11 h).
+        (await ReadPaymentAsync(approved)).ApprovedByOperatorId.Should().Be(await OperatorIdAsync(licenseId));
     }
 
-    // ─── Banka satırı (S2b; tasarım §2.3): satırları S3b yazar, okuyucu önce ────
+    /// <summary>Lisansın tek personel operatörünün Id'si (<see cref="PanelOperatorHelper.StaffClientAsync"/> açar).</summary>
+    private async Task<Guid> OperatorIdAsync(Guid licenseId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.OperatorUsers.AsNoTracking().Where(o => o.LicenseId == licenseId).Select(o => o.Id).SingleAsync();
+    }
+
+    /// <summary>Lisansın banka hâli (kaydeder): <c>bankasiz</c> dokunulmaz (bağlantısız, <c>Since</c>'siz); <c>kapali-banka</c>
+    /// bağlantılı ve <c>Since</c>'li, bayrak kapalı (prod'daki banka lisansı); <c>enabled</c> ayrıca bayrak açık.</summary>
+    private async Task ShapeBankAsync(Guid licenseId, string lisans)
+    {
+        if (lisans == "bankasiz") return;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var license = await db.Licenses.SingleAsync(l => l.Id == licenseId);
+        license.BankQuestionsSince = now.AddDays(-3);
+        license.BankQuestionsEnabled = lisans == "enabled";
+        db.ObifinConnections.Add(new ObifinConnection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+            Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    // ─── Banka satırı (S2b; tasarım §2.3): banka satırını "Evet" yazar (karar servisi) ────
 
     /// <summary>Banka onayının ödemesi, tasarım §2.3'ün biçiminde (adsız, PDF'siz, referansı <c>bank:</c>). Değerler üretilir.</summary>
     private async Task<Guid> SeedBankPaymentAsync(Guid licenseId, PaymentStatus status)

@@ -127,6 +127,144 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
         AssertSame(fromMemory, fromSql);
     }
 
+    /// <summary>
+    /// Okuyucunun S3b sorguları (tahsis görüntüsü, jetonlar, salt okunur tahsis satırları ve tahsisin ödemesinin banka kaynaklı
+    /// olup olmadığının EXISTS'i; S3b planı Görev 6) ve yazıcının kapsam kümesi
+    /// (<see cref="PaymentAllocationWriter.ScopeRecordsAsync"/>) gerçek SQL'de. Aynı senaryo (<see cref="AllocationScenario"/>)
+    /// InMemory'de de koşar: SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit.
+    /// </summary>
+    [Fact]
+    public async Task Okuyucunun_yeni_sorgulari_SQLe_cevrilir()
+    {
+        var s = new AllocationScenario();
+        await using (var seed = NewSqlDb()) await s.SeedAsync(seed);
+        await using var memory = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseInMemoryDatabase($"allocation-reader-sql-{Guid.NewGuid():N}").Options);
+        await s.SeedAsync(memory);
+
+        await using var sql = NewSqlDb();
+        var fromSql = await s.RunAsync(sql);
+        var fromMemory = await s.RunAsync(memory);
+
+        s.AssertExpected(fromSql);
+        fromMemory.Read.Allocation.Should().Equal(fromSql.Read.Allocation);
+        fromMemory.Read.Tokens.Should().BeEquivalentTo(fromSql.Read.Tokens, o => o.WithStrictOrdering());
+        fromMemory.Read.Closed.Should().Equal(fromSql.Read.Closed);
+        fromMemory.ScopeOfA.Should().Equal(fromSql.ScopeOfA);
+        fromMemory.ScopeOfGAndC2.Should().Equal(fromSql.ScopeOfGAndC2);
+    }
+
+    /// <summary>
+    /// Kayıt jetonu okuyucunun gördüğü sürümle artar (S3b planı Karar 8; tasarım §5.3). Araya yazım yokken akış geçer: A 1 → 2,
+    /// 200'lük tahsis yazılır. Sonra yeniden okunur (A 2), okumadan sonra ayrı bir bağlam <c>Version + 1</c> commit eder: yazıcının
+    /// kaydı <see cref="DbUpdateConcurrencyException"/> ile düşer, ikinci tahsis yazılmaz. Yazıcı kaydı izleyerek yeniden okur ama
+    /// jetonun özgün değerini okuyucunun sürümüne çeker: yeniden okunan sürümle artsaydı arada commit olan yazımı görmeden geçerdi
+    /// (RCSI'da kilitsiz okuma onu beklemez).
+    /// </summary>
+    [Fact]
+    public async Task Yazici_jetonu_okuyucunun_surumuyle_artirir_arada_artan_kayit_duser()
+    {
+        var license = Guid.NewGuid();
+        var (ig, stream, request, payment) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await SeedSingleLeaseAsync(license, ig, stream, request, payment);
+
+        await using (var db = NewSqlDb())
+        {
+            var p = await Reader(db).ReadAsync(license, ig, 200m, Now, CancellationToken.None);
+            await AllocateAsync(db, p, license, payment, request, 200m, T(3));
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = NewSqlDb())
+            (await db.PaymentRequestRecords.SingleAsync(r => r.Id == request)).Version.Should().Be(2,
+                "jeton okuyucunun sürümünden bir artar");
+
+        await using (var db = NewSqlDb())
+        {
+            var p = await Reader(db).ReadAsync(license, ig, 180m, Now, CancellationToken.None);
+            await using (var other = NewSqlDb())
+            {
+                var record = await other.PaymentRequestRecords.SingleAsync(r => r.Id == request);
+                record.Version++;
+                await other.SaveChangesAsync();
+            }
+            await AllocateAsync(db, p, license, payment, request, 180m, T(4));
+            var save = () => db.SaveChangesAsync();
+
+            await save.Should().ThrowAsync<DbUpdateConcurrencyException>("kayıt okunduktan sonra başka bağlamda yazıldı");
+        }
+
+        await using (var db = NewSqlDb())
+        {
+            (await db.PaymentExpectationAllocations.Select(a => a.Amount).ToListAsync()).Should().Equal(
+                new[] { 200m }, "düşen kayıt tahsis yazmaz");
+            (await db.PaymentRequestRecords.SingleAsync(r => r.Id == request)).Version.Should().Be(3,
+                "yalnız araya giren yazım arttırdı");
+        }
+    }
+
+    /// <summary>
+    /// Aynı tahsisi geri alan iki yol satırda çarpışır (S3b planı Karar 17, 20; tasarım §6, §11.2). İki bağlam tahsisi geri
+    /// alınmamışken okur; biri geri alıp kaydeder (A 1 → 2), öbürü ondan sonra geri alır. İkincinin kapsam jetonu taze okunduğu
+    /// için tutar, ama tahsisin <c>ReversedAt</c> jetonu (özgün değer boş) tutmaz: kayıt
+    /// <see cref="DbUpdateConcurrencyException"/> ile düşer; ilk geri almanın anı ve tek jeton artışı kalır.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_tahsisin_iki_geri_almasindan_biri_jetonda_duser()
+    {
+        var license = Guid.NewGuid();
+        var (ig, stream, request, payment) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await SeedSingleLeaseAsync(license, ig, stream, request, payment);
+        Guid allocation;
+        await using (var db = NewSqlDb())
+        {
+            allocation = Seed.Allocation(db, license, payment, request, 380m, T(3));
+            await db.SaveChangesAsync();
+        }
+
+        await using var first = NewSqlDb();
+        await using var second = NewSqlDb();
+        var mine = await first.PaymentExpectationAllocations.SingleAsync(a => a.Id == allocation);
+        var theirs = await second.PaymentExpectationAllocations.SingleAsync(a => a.Id == allocation);
+
+        await new PaymentAllocationWriter(first).ReverseAsync([mine], T(5), CancellationToken.None);
+        await first.SaveChangesAsync();
+        await new PaymentAllocationWriter(second).ReverseAsync([theirs], T(6), CancellationToken.None);
+        var save = () => second.SaveChangesAsync();
+
+        await save.Should().ThrowAsync<DbUpdateConcurrencyException>("tahsis okunduktan sonra geri alındı");
+        await using var check = NewSqlDb();
+        (await check.PaymentExpectationAllocations.SingleAsync()).ReversedAt.Should().Be(T(5));
+        (await check.PaymentRequestRecords.SingleAsync(r => r.Id == request)).Version.Should().Be(2,
+            "düşen geri alma jetonu artırmaz");
+    }
+
+    /// <summary>Tek kişilik (IG, grupsuz) lisans: yayın, üç sipariş (100'den), A kirası (t1; 380, sürüm 1) ve tahsislerin
+    /// ödemesi olarak "Evet"le onaylanmış bir ödeme.</summary>
+    private async Task SeedSingleLeaseAsync(Guid license, Guid ig, Guid stream, Guid request, Guid payment)
+    {
+        var orders = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        await using var db = NewSqlDb();
+        Seed.Tenant(db, license, Guid.NewGuid());
+        Seed.Customer(db, license, ig, group: null);
+        Seed.Stream(db, license, stream, S0);
+        foreach (var order in orders) Seed.Order(db, license, order, stream, ig, 100m);
+        Seed.Lease(db, license, request, Seed.SessionScope(stream), T(1), orders, 100m, [ig]);
+        Seed.ApprovedPayment(db, license, payment, ig, 380m, T(2), PaymentApprovalSource.BankHuman);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>"Evet"in akışı (kaydetmez): seçilen kaydın birimi, kuralın satırları ve birimin okunan jetonlarıyla yazım.</summary>
+    private static async Task AllocateAsync(
+        LicenseDbContext db, PersonExpectations read, Guid license, Guid payment, Guid record, decimal amount,
+        DateTimeOffset at)
+    {
+        var units = PaymentAllocationWriter.ConfirmUnits(read, [record]);
+        await new PaymentAllocationWriter(db).WriteAsync(
+            license, payment, PaymentExpectationMath.AllocateConfirm(units, amount), units.SelectMany(u => read.Tokens[u.Key]),
+            at, CancellationToken.None);
+    }
+
     private LicenseDbContext NewSqlDb() =>
         new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connStr).Options);
 
@@ -287,6 +425,125 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// Tahsis görüntüsünün senaryosu (S3b planı Görev 6). Kişi {IG, TT} (aynı üretilmiş <c>GroupId</c>) ve başka bir kişi; üç
+    /// yayın:
+    /// <list type="bullet">
+    ///   <item>S1: A (t1, {o0, o1, o2} 380, sürüm 2); R1 (dekont, <c>ReceiptHuman</c>) 380 tahsisli (t1,5), R0'ın 50'lik
+    ///   tahsisi geri alınmış. Kalan 0, bağsız siparişli: listede; R1'in tahsisi salt okunur döner. Başka kişinin H'si (t3)
+    ///   okunmaz, A'nın kapsam kümesine de girmez.</item>
+    ///   <item>S2: B (t3, {o3, o4, o5} 380). Vazgeçilmiş G (t2,5, üyesi yalnız TT, kapsamı büyük harfle yazılmış) R2 (dekont)
+    ///   ile 80 tahsisli; K ("Evet", <c>BankHuman</c>) B'ye 300. Kalan 0: birimin tahsisi olarak R2'nin G'deki tahsisi döner,
+    ///   K'ninki dönmez (banka kaynaklı); jeton yalnız B'dir (G vazgeçilmiş). G'nin kapsam kümesi B'dir.</item>
+    ///   <item>S3 (Birleştir): C1 (t4, {o6, o7} 280) ve C2 (t5, {o8} 180), üyesi IG. Birim kayıttır; iki birimin jetonu C1 ve
+    ///   C2, C2'nin kapsam kümesi de.</item>
+    /// </list>
+    /// <see cref="SeedAsync"/> her çağrıda aynı Id'lerle yeni varlıklar kurar.
+    /// </summary>
+    private sealed class AllocationScenario
+    {
+        private readonly Guid _tenant = Guid.NewGuid();
+        private readonly Guid _license = Guid.NewGuid();
+        private readonly Guid _ig = Guid.NewGuid();
+        private readonly Guid _tt = Guid.NewGuid();
+        private readonly Guid _other = Guid.NewGuid();
+        private readonly Guid _s1 = Guid.NewGuid();
+        private readonly Guid _s2 = Guid.NewGuid();
+        private readonly Guid _s3 = Guid.NewGuid();
+        private readonly Guid[] _o = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToArray();
+        private readonly Guid _a = Guid.NewGuid();
+        private readonly Guid _b = Guid.NewGuid();
+        private readonly Guid _g = Guid.NewGuid();
+        private readonly Guid _h = Guid.NewGuid();
+        private readonly Guid _c1 = Guid.NewGuid();
+        private readonly Guid _c2 = Guid.NewGuid();
+        private readonly Guid _r0 = Guid.NewGuid();
+        private readonly Guid _r1 = Guid.NewGuid();
+        private readonly Guid _r2 = Guid.NewGuid();
+        private readonly Guid _k = Guid.NewGuid();
+        private readonly Guid _r1Allocation = Guid.NewGuid();
+        private readonly Guid _r2Allocation = Guid.NewGuid();
+        private readonly string _group = $"G-{Guid.NewGuid():N}";
+
+        public async Task<(PersonExpectations Read, IReadOnlyList<RecordToken> ScopeOfA,
+            IReadOnlyList<RecordToken> ScopeOfGAndC2)> RunAsync(LicenseDbContext db)
+        {
+            var read = await Reader(db).ReadAsync(_license, _ig, 380m, Now, CancellationToken.None);
+            var writer = new PaymentAllocationWriter(db);
+            return (read,
+                await writer.ScopeRecordsAsync(_license, [_a], CancellationToken.None),
+                await writer.ScopeRecordsAsync(_license, [_g, _c2], CancellationToken.None));
+        }
+
+        public void AssertExpected(
+            (PersonExpectations Read, IReadOnlyList<RecordToken> ScopeOfA, IReadOnlyList<RecordToken> ScopeOfGAndC2) actual)
+        {
+            var (s1, s2, s3) = (Seed.SessionScope(_s1), Seed.SessionScope(_s2), Seed.SessionScope(_s3));
+            var p = actual.Read;
+            p.Allocation.Select(r => r.RecordId).Should().Equal(_a, _b, _c1, _c2);
+            p.Allocation[0].Should().Be(
+                new AllocationRow(_a, s1, T(1), true, 380m, 380m, 380m, 0m, false, false, false, Listed: true));
+            p.Allocation[1].Should().Be(
+                new AllocationRow(_b, s2, T(3), true, 380m, 380m, 380m, 0m, false, false, false, Listed: true));
+            var (c1, c2) = (p.Allocation[2], p.Allocation[3]);
+            (c1 with { UnitKey = s3 }).Should().Be(
+                new AllocationRow(_c1, s3, T(4), true, 280m, 280m, 0m, 280m, false, false, false, Listed: true));
+            (c2 with { UnitKey = s3 }).Should().Be(
+                new AllocationRow(_c2, s3, T(5), true, 180m, 180m, 0m, 180m, false, false, false, Listed: true));
+            new[] { c1.UnitKey, c2.UnitKey }.Should().OnlyHaveUniqueItems().And.NotContain(new[] { s1, s2, s3 },
+                "Birleştir kapsamında birim kayıttır");
+
+            p.Tokens.Keys.Should().BeEquivalentTo(new[] { s1, s2, c1.UnitKey, c2.UnitKey });
+            p.Tokens[s1].Should().Equal(new RecordToken(_a, 2));
+            p.Tokens[s2].Should().Equal(new RecordToken(_b, 1));
+            p.Tokens[c1.UnitKey].Should().Equal(new RecordToken(_c1, 1), new RecordToken(_c2, 1));
+            p.Tokens[c2.UnitKey].Should().Equal(p.Tokens[c1.UnitKey]);
+
+            p.Closed.Should().Equal(
+                new ReversibleAllocation(_r1Allocation, _a, PaymentAllocationKind.Payment, 380m),
+                new ReversibleAllocation(_r2Allocation, _g, PaymentAllocationKind.Payment, 80m));
+
+            actual.ScopeOfA.Should().Equal(new RecordToken(_a, 2));
+            actual.ScopeOfGAndC2.Should().Equal(new RecordToken(_b, 1), new RecordToken(_c1, 1), new RecordToken(_c2, 1));
+        }
+
+        public async Task SeedAsync(LicenseDbContext db)
+        {
+            Seed.Tenant(db, _license, _tenant);
+            Seed.Customer(db, _license, _ig, _group);
+            Seed.Customer(db, _license, _tt, _group);
+            Seed.Customer(db, _license, _other, group: null);
+            Seed.Stream(db, _license, _s1, S0);
+            Seed.Stream(db, _license, _s2, T(2));
+            Seed.Stream(db, _license, _s3, T(3.5));
+
+            for (var n = 0; n < 3; n++) Seed.Order(db, _license, _o[n], _s1, _ig, 100m);
+            for (var n = 3; n < 6; n++) Seed.Order(db, _license, _o[n], _s2, _tt, 100m);
+            for (var n = 6; n < 9; n++) Seed.Order(db, _license, _o[n], _s3, _ig, 100m);
+            Seed.Order(db, _license, _o[9], _s1, _other, 100m);
+
+            Seed.Lease(db, _license, _a, Seed.SessionScope(_s1), T(1), _o[..3], 100m, [_ig, _tt]);
+            db.PaymentRequestRecords.Local.Single(r => r.Id == _a).Version = 2;
+            Seed.Lease(db, _license, _h, Seed.SessionScope(_s1), T(3), [_o[9]], 100m, [_other]);
+            Seed.Lease(db, _license, _b, Seed.SessionScope(_s2), T(3), _o[3..6], 100m, [_ig, _tt]);
+            Seed.Lease(db, _license, _g,
+                $"{PaymentRequestRules.SessionScopePrefix}{_s2.ToString("N").ToUpperInvariant()}", T(2.5), [_o[3]], 100m,
+                [_tt], state: PaymentRequestState.Abandoned);
+            Seed.Lease(db, _license, _c1, Seed.SessionScope(_s3), T(4), _o[6..8], 100m, [_ig]);
+            Seed.Lease(db, _license, _c2, Seed.SessionScope(_s3), T(5), [_o[8]], 100m, [_ig]);
+
+            Seed.ApprovedPayment(db, _license, _r0, _other, 50m, T(1.2), PaymentApprovalSource.ReceiptHuman);
+            Seed.Allocation(db, _license, _r0, _a, 50m, T(1.2), reversedAt: T(1.3));
+            Seed.ApprovedPayment(db, _license, _r1, _ig, 380m, T(1.5), PaymentApprovalSource.ReceiptHuman);
+            Seed.Allocation(db, _license, _r1, _a, 380m, T(1.5), id: _r1Allocation);
+            Seed.ApprovedPayment(db, _license, _r2, _tt, 80m, T(2.6), PaymentApprovalSource.ReceiptHuman);
+            Seed.Allocation(db, _license, _r2, _g, 80m, T(2.6), id: _r2Allocation);
+            Seed.ApprovedPayment(db, _license, _k, _tt, 300m, T(3.5), PaymentApprovalSource.BankHuman);
+            Seed.Allocation(db, _license, _k, _b, 300m, T(3.5));
+            await db.SaveChangesAsync();
+        }
+    }
+
     /// <summary>Tohum yazıcıları (kaydetmez). Kimlik alanları üretilir, kişisel veri yok.</summary>
     private static class Seed
     {
@@ -365,22 +622,30 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
             db.PaymentRequestRecords.Add(record);
         }
 
+        /// <summary>Onaylı ödeme; onay kaynağı verilmezse boş (S3b öncesi dekont).</summary>
         public static void ApprovedPayment(
-            LicenseDbContext db, Guid license, Guid id, Guid customer, decimal amount, DateTimeOffset approvedAt) =>
+            LicenseDbContext db, Guid license, Guid id, Guid customer, decimal amount, DateTimeOffset approvedAt,
+            PaymentApprovalSource? source = null) =>
             db.Payments.Add(new Payment
             {
                 Id = id, LicenseId = license, WpfCustomerId = customer, Amount = amount, PaidAt = approvedAt,
-                ReferansNo = $"r-{id:N}", Status = PaymentStatus.Approved, ApprovedAt = approvedAt, CreatedAt = approvedAt,
-                UpdatedAt = approvedAt,
+                ReferansNo = $"r-{id:N}", Status = PaymentStatus.Approved, ApprovalSource = source, ApprovedAt = approvedAt,
+                CreatedAt = approvedAt, UpdatedAt = approvedAt,
             });
 
-        public static void Allocation(
-            LicenseDbContext db, Guid license, Guid payment, Guid record, decimal amount, DateTimeOffset at) =>
-            db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation
+        /// <summary><c>Payment</c> tahsisi; Id'si (verilmezse üretilir) döner.</summary>
+        public static Guid Allocation(
+            LicenseDbContext db, Guid license, Guid payment, Guid record, decimal amount, DateTimeOffset at,
+            Guid? id = null, DateTimeOffset? reversedAt = null)
+        {
+            var allocation = new PaymentExpectationAllocation
             {
-                Id = Guid.NewGuid(), LicenseId = license, PaymentId = payment, ExpectationId = record,
-                Kind = PaymentAllocationKind.Payment, Amount = amount, CreatedAt = at,
-            });
+                Id = id ?? Guid.NewGuid(), LicenseId = license, PaymentId = payment, ExpectationId = record,
+                Kind = PaymentAllocationKind.Payment, Amount = amount, CreatedAt = at, ReversedAt = reversedAt,
+            };
+            db.PaymentExpectationAllocations.Add(allocation);
+            return allocation.Id;
+        }
 
         private static PaymentRequestRecord NewRecord(
             Guid license, Guid id, string scope, PaymentRequestKind kind, PaymentRequestState state, DateTimeOffset at,

@@ -8,6 +8,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -702,6 +703,8 @@ public sealed class BankMatchSweepJobTests
         // önce yönetici kararı, dekontsuz). Servis bu satırları taze satırda yeniden sınar, yazmadan yanlış döner; seçim onları
         // elemeseydi satır bağdan eski kaldığı için her saatlik koşuda yeniden seçilip koşunun kotasında (MaxReevaluationsPerRun)
         // yer kaplardı. Dışlama testinin kalıbı: seçim hareketin hiç okunmamasıyla gösterilir, aynı özetli komşu soruya döner.
+        // Geri alınmış satır tohumlanmış olayla değil gerçek geri almayla kurulur (S3b Görev 12): banka satırıyla onaylı satır geri
+        // alınır, satır Unmatched olur, olay Reverted; bağ geri almadan (satırın jetonundan) yenidir.
         var reads = Reads.Reset();
         using var db = NewDb(reads); var lic = EnabledLicense(db);
         var customer = AddCustomer(db, lic, "ornek_musteri34");
@@ -713,14 +716,25 @@ public sealed class BankMatchSweepJobTests
         var skipped = HashedTx(db, lic, hash, age, row);
         switch (hal)
         {
-            case "declined" or "reverted":
+            case "declined":
                 db.BankDecisionEvents.Add(new BankDecisionEvent
                 {
                     Id = Guid.NewGuid(), LicenseId = lic, CreatedAt = now.AddDays(-1), TxId = skipped.Id,
                     ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
-                    Action = hal == "declined" ? BankDecisionActions.Declined : BankDecisionActions.Reverted,
-                    RuleVersion = BankAutoApproveRule.Version,
+                    Action = BankDecisionActions.Declined, RuleVersion = BankAutoApproveRule.Version,
                 });
+                break;
+            case "reverted":
+                var bankPayment = new Payment
+                {
+                    Id = Guid.NewGuid(), LicenseId = lic, Source = PaymentSource.Bank, Status = PaymentStatus.Approved,
+                    ApprovalSource = PaymentApprovalSource.BankHuman, Amount = skipped.Amount, PaidAt = skipped.OccurredAt,
+                    PayerName = "", ReferansNo = $"bank:{skipped.Id:N}:1", WpfCustomerId = customer.Id, BankTransactionId = skipped.Id,
+                    ApprovedAt = now - age, CreatedAt = now - age, UpdatedAt = now - age,
+                };
+                db.Payments.Add(bankPayment);
+                row.Decision = PaymentMatchDecision.Approved; row.DecisionRevision = 2; row.Status = PaymentMatchStatus.ManualOnly;
+                row.PaymentId = bankPayment.Id; row.ActualWpfCustomerId = customer.Id; row.DecidedAt = now - age;
                 break;
             case "purged":
                 skipped.Description = null; skipped.DescriptionPurgedAt = now.AddDays(-1);
@@ -731,7 +745,21 @@ public sealed class BankMatchSweepJobTests
                 break;
         }
         var neighbour = HashedTx(db, lic, hash, TimeSpan.FromDays(3), UnmatchedRow(now.AddDays(-3)));
-        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var bondAt = now.AddHours(-1);
+        if (hal == "reverted")
+        {
+            var reverted = await BankServiceGraph.Build(db).Decisions.RevertAsync(lic, skipped.Id, BankRevertReason.WrongCustomer,
+                2, Guid.NewGuid(), new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel),
+                DataDestruction.AdminActor, CancellationToken.None);
+            reverted.Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: onay geri alındı");
+            db.ChangeTracker.Clear();
+            var revertedRow = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == skipped.Id);
+            revertedRow.Decision.Should().Be(PaymentMatchDecision.Unmatched, "ön koşul");
+            bondAt = revertedRow.UpdatedAt.AddSeconds(1);
+        }
+        Bond(db, lic, customer.Id, hash, bondAt, source: null);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == skipped.Id);

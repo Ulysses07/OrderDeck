@@ -166,9 +166,9 @@ public sealed class LicensesSalesController : ControllerBase
     /// <param name="ForceEndSilenceMinutes">Sunucunun <c>force-end</c> ve Y8 devralma kararında kullandığı sahip
     /// sessizliği eşiği (<c>SalesSync:ForceEndSilenceMinutes</c>). İstemci "Yayını bitir…" eylemini bu değere göre
     /// açar (§5.7); sabit 15 yazılırsa ayar değiştiğinde çip ile sunucu ayrışır.</param>
-    /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16): bu lisansın kendi sayacı,
-    /// sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF bilinmeyen alanı yok
-    /// sayar. Bağlantısız ve <c>Since</c>'siz lisansta ya da sayaç düşerse null.</param>
+    /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16, S3b planı Karar 18): bu
+    /// lisansın kendi sayacı, sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF
+    /// bilinmeyen alanı yok sayar. Bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta ya da sayaç düşerse null.</param>
     public sealed record SalesStateDto(
         int Mode,
         DateTimeOffset? ModeChangedAt,

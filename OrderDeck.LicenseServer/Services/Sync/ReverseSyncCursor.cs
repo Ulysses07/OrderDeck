@@ -34,9 +34,17 @@ namespace OrderDeck.LicenseServer.Services.Sync;
 /// yazma işleminin damgasını okumasıyla commit etmesi arasındaki en uzun
 /// aralığı örtmeli; dekont onayı tek satırlık bir UPDATE, batch push ise en
 /// fazla 200 satırlık tek bir SaveChanges — ikisi de milisaniye mertebesinde,
-/// 5 saniye üç basamak pay bırakıyor. Bedeli doğrudan kullanıcıya yansıdığı
-/// için de kısa tutuldu: mobilde verilen onayın masaüstüne düşmesi bu ufuk
-/// kadar gecikir. Stokta 60 saniye kabul edilebilirdi çünkü orada gecikme
+/// 5 saniye üç basamak pay bırakıyor. Banka havalesi karar işlemleri (geri
+/// alma, "Aynı ödeme", banka lisansında dekont onayı, "Evet"; bkz.
+/// <c>BankPaymentDecisionService</c>) tek UPDATE değil: çok tablolu yazar.
+/// Paylaşımlı karar kilidini kararın anından önce alırlar, ama andan sonra
+/// da kilit bekleyebilirler (ör. geri alma ve "Aynı ödeme" banka ödemesinin
+/// satırını <c>UPDLOCK</c>'la okur). Bu yüzden ödemenin <c>UpdatedAt</c>'ini
+/// kararın anıyla değil, kayıt anında, SaveChanges'ten hemen önce
+/// damgalarlar: damga ile commit arasında yalnız kaydın kendisi kalır,
+/// varsayım onlar için de tutar. Bedeli doğrudan kullanıcıya yansıdığı için
+/// de kısa tutuldu: mobilde verilen onayın masaüstüne düşmesi bu ufuk kadar
+/// gecikir. Stokta 60 saniye kabul edilebilirdi çünkü orada gecikme
 /// görünmez; dekontta görünür.</para>
 /// </summary>
 public static class ReverseSyncCursor

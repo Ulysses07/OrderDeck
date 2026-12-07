@@ -72,6 +72,60 @@ public enum AmountRuleOutcome
 public sealed record PickedExpectation(Guid RecordId, int Version, decimal Remaining);
 
 /// <summary>
+/// Kaydın okunduğu andaki jetonu (<see cref="PaymentRequestRecord.Version"/>; <see cref="PersonExpectations.Tokens"/>): tahsis
+/// yazımı jetonu bu sürümden artırır, okumadan sonra yazılmış kayıt kaydı düşürür (S3b planı Karar 8; spec §5.3).
+/// </summary>
+/// <param name="Id">Kayıt.</param>
+/// <param name="Version">Okunan sürüm.</param>
+public sealed record RecordToken(Guid Id, int Version);
+
+/// <summary>
+/// Okunan bir kaydın tahsis görüntüsü (<see cref="PersonExpectations.Allocation"/>; S3b planı Karar 8-9): "Evet"in ve dekont
+/// onayının tahsis birimi (<see cref="AllocationUnit"/>) bu satırlardan kurulur, ayrı hesap kurulmaz.
+/// </summary>
+/// <param name="RecordId">Kayıt; birimin temsilcisi olursa tahsisin <c>ExpectationId</c>'si.</param>
+/// <param name="UnitKey">Birim: kişi×kapsamda yayının Guid'iyle normalleştirilmiş kapsam (en yeni <c>Delivered</c> ile ondan yeni
+/// <c>Unconfirmed</c> aynı birimdedir), Birleştir/Ayır kapsamında (§2.1) kayda özgü anahtar. Jetonlar
+/// (<see cref="PersonExpectations.Tokens"/>) bununla eşlenir.</param>
+/// <param name="RequestedAt">İstek anı.</param>
+/// <param name="Session">Kapsam <c>session:</c>: yalnız o tahsis alır (§4.2 "<c>cumulative</c> ve <c>legacy</c> seçimi tahsis
+/// üretmez").</param>
+/// <param name="Effective">Etkin tutar (<see cref="ExpectationRow.Effective"/>).</param>
+/// <param name="NetAmount">İstenen net tutar: küçülme payının tavanı.</param>
+/// <param name="Paid">Birimin geri alınmamış, parası gelmiş tahsisleri (<c>Payment</c> + <c>OffBank</c>): kişi×kapsamda kapsamın
+/// (vazgeçilmiş kayıtlarınkiler dahil), Birleştir/Ayır kapsamında kaydın.</param>
+/// <param name="Remaining">Birimin kalanı (<see cref="ExpectationRow.Remaining"/>); etkin tutar bilinmiyorsa boş.</param>
+/// <param name="Eligible">Uygun beklenti (§4.2): açık, süresi geçmemiş, güvenilir ve <c>session:</c> kapsamlı.</param>
+/// <param name="OnlySetChanged">Yalnız kümesi değiştiği için güvenilmez (sınıf özeti, "Güvenilmezlik", 7. kol).</param>
+/// <param name="Expired">Süresi geçti.</param>
+/// <param name="Listed">"Evet" listesinde (<see cref="PersonExpectations.Rows"/>): liste kuralını geçer ve listenin sınırı
+/// içindedir. "Evet" yalnız listedeki kaydı seçer; dekont onayının adayı listeye bakmaz (Karar 9).</param>
+public sealed record AllocationRow(
+    Guid RecordId,
+    string UnitKey,
+    DateTimeOffset RequestedAt,
+    bool Session,
+    decimal? Effective,
+    decimal? NetAmount,
+    decimal Paid,
+    decimal? Remaining,
+    bool Eligible,
+    bool OnlySetChanged,
+    bool Expired,
+    bool Listed);
+
+/// <summary>
+/// Kapanmış isteğin geri alınabilir tahsisi, salt okunur (<see cref="PersonExpectations.Closed"/>; spec §4.2, §6 <c>requests</c>
+/// ve <c>allocations/{id}/reverse</c>; S3b planı Karar 17).
+/// </summary>
+/// <param name="AllocationId">Tahsis; tek tahsisin geri alınması bununla çağrılır.</param>
+/// <param name="RecordId">Tahsisin yazıldığı kayıt (<c>ExpectationId</c>): kapanmış kaydın biriminde, kapsamın vazgeçilmiş ya da
+/// listelenmeyen bir kaydı olabilir.</param>
+/// <param name="Kind">Tür: S3b'de <c>Payment</c>; ödemesiz türler S5'te.</param>
+/// <param name="Amount">Tutar.</param>
+public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount);
+
+/// <summary>
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
 /// </summary>
 /// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
@@ -99,6 +153,13 @@ public sealed record PickedExpectation(Guid RecordId, int Version, decimal Remai
 /// <see cref="AmountRuleOutcome.AllSumEqual"/>'da bütün uygun beklentiler (listenin sınırı dışındakiler dahil); öbür
 /// sonuçlarda ve okunacak kapsam yokken boş. İstek anı (eşitlikte kayıt Id'si) sırasıyla, <c>Chosen</c> ile aynı kural.
 /// Listenin sınırı ve işaret süzmez: <c>Chosen</c>'dan farkı budur.</param>
+/// <param name="Allocation">Tahsis görüntüsü (sınıf özeti, "Tahsis görüntüsü"): okunan her kayıt, listede olmayanlar dahil, istek
+/// anı (eşitlikte kayıt Id'si) sırasıyla. "Evet"in ve dekont onayının birimleri buradan kurulur
+/// (<see cref="PaymentAllocationWriter.ConfirmUnits"/>, <see cref="PaymentAllocationWriter.ReceiptUnits"/>).</param>
+/// <param name="Tokens">Birim (<see cref="AllocationRow.UnitKey"/>) → kapsamın vazgeçilmemiş bütün kayıtları, okunan sürümle,
+/// istek anı sırasıyla: yazıcının kayıt jetonu (<see cref="PaymentAllocationWriter.WriteAsync"/>; §5.3).</param>
+/// <param name="Closed">Kapanmış isteklerin geri alınabilir tahsisleri (§6 <c>requests</c>'in salt okunur satırı), yazılış anı
+/// (eşitlikte tahsis Id'si) sırasıyla.</param>
 public sealed record PersonExpectations(
     PersonRef Person,
     IReadOnlyList<ExpectationRow> Rows,
@@ -111,15 +172,19 @@ public sealed record PersonExpectations(
     IReadOnlyList<Guid> Chosen,
     decimal CurrentDebt,
     bool OrderSetReliable,
-    IReadOnlyList<PickedExpectation> RulePick);
+    IReadOnlyList<PickedExpectation> RulePick,
+    IReadOnlyList<AllocationRow> Allocation,
+    IReadOnlyDictionary<string, IReadOnlyList<RecordToken>> Tokens,
+    IReadOnlyList<ReversibleAllocation> Closed);
 
 /// <summary>
 /// Kişinin istek kayıtlarından beklentiler, kalanlar, "Evet" listesi ve havaleye göre varsayılan seçim (banka havalesi spec'i
 /// 2026-10-10 §2.1, §4.2, §5-5; S3a planı Görev 6-7, Karar 7-9). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur;
 /// tutarları saf çekirdek hesaplar (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar.
 /// Salt okunur: izlemesiz okur, yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
-/// <para><b>Tahsisi ilk S3b, adımı S3d yazar.</b> S3a'da prod'da tahsis ve kargo adımı yoktur: kalan etkin tutardır, bağlar
-/// "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
+/// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/>, kargo adımını <c>PaymentShipmentSteps</c> yazar (adımın nedeni ve kararı
+/// S3d).</b> Tahsis yazan yollar karar katmanı açılana dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve kargo
+/// adımı yoktur, kalan etkin tutardır, bağlar "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
 ///
 /// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).
 /// Kayıtlar <c>PersonKey</c> ile değil üye kesişimiyle bulunur: üyelerin "N" hex'i kopyalarıyla
@@ -191,6 +256,20 @@ public sealed record PersonExpectations(
 /// ekranındır, güncel borç ve <c>OrderSetReliable</c> ondan hesaplanır (§2.6 "varsayılan seçimin sipariş kümesi"). Güncel
 /// borç seçimin kalanlarından (<see cref="PaymentExpectationMath.CurrentDebt"/>), <c>OrderSetReliable</c> seçimden ve
 /// havaleden hesaplanır (<see cref="PaymentExpectationMath.OrderSetReliable"/>; boş seçim <c>false</c>).</para>
+///
+/// <para><b>Tahsis görüntüsü (§4.2, §5.3, §6 <c>requests</c>; S3b planı Karar 8, 9, 17).</b> Tahsis yazıcısının girdisi aynı
+/// okumadandır, ayrı hesap kurulmaz. <see cref="PersonExpectations.Allocation"/> okunan kapsamlarda değerlendirilen her kayıttır,
+/// listede olmayanlar dahil (kalanı 0, siparişleri bağlı küçülmüş kayıt listelenmez ama dekontun adayıdır): birimi kişi×kapsamdır
+/// (yayının Guid'iyle normalleştirilmiş kapsam), Birleştir/Ayır kapsamında kayıttır; kalanı ve parası gelmiş tutarı birimin
+/// tahsislerinden. <see cref="PersonExpectations.Tokens"/> birim başına kapsamın vazgeçilmemiş bütün kayıtlarıdır (canlı kira
+/// dahil), okunan sürümle: yazıcı jetonu bu sürümden artırır, okumadan sonra yazılmış kayıt (eşzamanlı tahsis, <c>finish</c>)
+/// kaydı düşürür; toplam kişi×kapsam düzeyinde olduğu için yalnız seçilen kaydın jetonu aynı kapsamın öbür kaydını seçen
+/// eşzamanlı onayı görmezdi (§5.3). <see cref="PersonExpectations.Closed"/> kalanı 0 ya da altında ve süresi geçmemiş kayıtların
+/// (listede olsun olmasın) birimindeki geri alınmamış, ödemesi banka kaynaklı olmayan <c>Payment</c> tahsisleridir: "Tahsisi geri
+/// al"ın salt okunur satırı (§6). Düz dekont onayı siparişi bağlamadığı için kapattığı kayıt çoğu zaman bağsız siparişle listede
+/// kalır, tahsisi yine döner; hatırlatmadan sonra tahsis kapsamın eski kaydında olabilir, birimin tahsisi olarak döner. Banka
+/// kaynaklı ödemenin (onaylı, <c>BankHuman</c> ya da <c>BankAuto</c>; S3b planı Karar 11 a) tahsisi yalnız havalenin geri
+/// alınmasıyla geri alınır (§2.2).</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -205,6 +284,14 @@ public sealed class PaymentExpectationReader(
     /// <summary>Okuyucunun kişisi yalnız asıl kayıtlardan (GUID) oluşur: GUID'siz sipariş müşterisi kişide sayılmaz.</summary>
     private static readonly IReadOnlySet<string> NoRawMembers = new HashSet<string>(StringComparer.Ordinal);
 
+    /// <summary>Okunacak kapsamı olmayan kişinin jetonları (salt okunur, paylaşılır).</summary>
+    private static readonly IReadOnlyDictionary<string, IReadOnlyList<RecordToken>> NoTokens =
+        new Dictionary<string, IReadOnlyList<RecordToken>>(StringComparer.Ordinal);
+
+    /// <summary>Birleştir/Ayır kapsamında kayıt biriminin anahtarının öneki: geçerli bir kapsam anahtarı (<c>session:</c>,
+    /// <c>cumulative</c>, <c>legacy</c>, <c>legacy:</c>) bununla başlamaz, kapsam birimiyle çakışmaz.</summary>
+    private const string RecordUnitPrefix = "record:";
+
     /// <summary>
     /// Kişinin beklentileri, havaleye göre tutar kuralı, varsayılan seçim, güncel borç ve <c>OrderSetReliable</c> (sınıf
     /// özeti).
@@ -217,7 +304,7 @@ public sealed class PaymentExpectationReader(
     public async Task<PersonExpectations> ReadAsync(
         Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct)
     {
-        var person = await PersonAsync(licenseId, canonicalCustomerId, ct);
+        var person = await PersonOfAsync(licenseId, canonicalCustomerId, ct);
         var records = await RecordsOfAsync(licenseId, person, ct);
         var liveLease = records.Any(r => r.State == PaymentRequestState.Sending
                                          && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now));
@@ -248,19 +335,20 @@ public sealed class PaymentExpectationReader(
             .ToLookup(r => ScopeOf(r.ScopeKey), StringComparer.Ordinal);
         IEnumerable<PaymentRequestRecord> AbandonedWith(PaymentRequestRecord record) => abandoned[ScopeOf(record.ScopeKey)];
 
-        // Liste kuralını geçen değerlendirmeler, okunan bütün kapsamlardan; satırlar yalnız listedeki kapsamlardan.
+        // Okunan bütün kapsamların değerlendirmeleri (tahsis görüntüsü hepsidir); liste kuralını geçenler de okunan bütün
+        // kapsamlardan, satırlar yalnız listedeki kapsamlardan.
         var read = await ReadDetailsAsync(
             licenseId, person,
             scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), ct);
-        var listable = scopes
+        var evaluations = scopes
             .SelectMany(scope => EvaluateScope(
                 scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
                 AbandonedWith(scope[0].Record).Select(r => read.Snapshot(r, r.State, r.FinishedAt)).ToList(),
                 read, now, ttlDays))
-            .Where(e => e.Listed)
             .OrderBy(e => e.Record.StartedAt)
             .ThenBy(e => e.Record.Id)
             .ToList();
+        var listable = evaluations.Where(e => e.Listed).ToList();
 
         var approvals = await UnallocatedApprovalsAsync(licenseId, person, listable, read, ct);
         bool PaidSinceStream(Evaluation e) =>
@@ -299,6 +387,7 @@ public sealed class PaymentExpectationReader(
                 Selected: chosen.Contains(e.Record.Id)))
             .ToList();
         var open = listable.Where(e => e.Open && !e.Expired).ToList();
+        var (allocation, tokens, closed) = AllocationView(evaluations, records, inList, read);
         return new PersonExpectations(
             person, rows, liveLease,
             AnyOpenUnreliable: open.Any(e => e.Unreliable),
@@ -310,15 +399,69 @@ public sealed class PaymentExpectationReader(
             currentDebt,
             PaymentExpectationMath.OrderSetReliable(
                 selection.Select(e => (e.Record, e.Amounts)).ToList(), payment, currentDebt),
-            rulePick);
+            rulePick,
+            allocation,
+            tokens,
+            closed);
     }
 
     /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
-    /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>.</summary>
+    /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>; tahsis görüntüsü boş.</summary>
     private static PersonExpectations NoRequests(PersonRef person, bool liveLease) =>
         new(person, [], liveLease, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false, UnallocatedSinceStream: false,
             AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false,
-            RulePick: []);
+            RulePick: [], Allocation: [], Tokens: NoTokens, Closed: []);
+
+    /// <summary>
+    /// Tahsis görüntüsü (sınıf özeti, "Tahsis görüntüsü"): okunan her kaydın satırı; birim başına kapsamın vazgeçilmemiş bütün
+    /// kayıtlarının okunan jetonu; kalanı 0 ya da altında ve süresi geçmemiş kayıtların birimindeki geri alınmamış, ödemesi banka
+    /// kaynaklı olmayan <c>Payment</c> tahsisleri.
+    /// </summary>
+    /// <param name="evaluations">Okunan bütün kapsamların değerlendirmeleri, istek anı (eşitlikte Id) sırasıyla.</param>
+    /// <param name="records">Kişinin okunan kayıtları (<see cref="RecordsOfAsync"/>): jetonlar bunların okunan sürümüdür.</param>
+    /// <param name="inList">Listenin sınırındaki kapsamların kayıtları.</param>
+    /// <param name="read">Okumanın anlık görüntüsü (tahsislerin Id'si ve ödemesinin banka kaynaklı olup olmadığı).</param>
+    private static (List<AllocationRow> Allocation, Dictionary<string, IReadOnlyList<RecordToken>> Tokens,
+        List<ReversibleAllocation> Closed) AllocationView(
+            IReadOnlyList<Evaluation> evaluations, IReadOnlyList<PaymentRequestRecord> records, IReadOnlySet<Guid> inList,
+            Details read)
+    {
+        var allocation = evaluations
+            .Select(e => new AllocationRow(
+                e.Record.Id, e.UnitKey, e.Record.StartedAt, e.Session is not null, e.Amounts.Effective, e.Record.NetAmount,
+                e.Paid, e.Remaining, e.Eligible, e.OnlySetChanged, e.Expired,
+                Listed: e.Listed && inList.Contains(e.Record.Id)))
+            .ToList();
+
+        // Kapsamın vazgeçilmemiş bütün kayıtları (canlı kira dahil), okunan sürümle; birimler kapsamlarının listesini paylaşır.
+        var scopeTokens = records
+            .Where(r => r.State != PaymentRequestState.Abandoned)
+            .GroupBy(r => ScopeOf(r.ScopeKey), StringComparer.Ordinal)
+            .ToDictionary(
+                g => g.Key,
+                g => (IReadOnlyList<RecordToken>)g
+                    .OrderBy(r => r.StartedAt).ThenBy(r => r.Id)
+                    .Select(r => new RecordToken(r.Id, r.Version))
+                    .ToList(),
+                StringComparer.Ordinal);
+        var tokens = evaluations
+            .GroupBy(e => e.UnitKey, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => scopeTokens[ScopeOf(g.First().Record.ScopeKey)], StringComparer.Ordinal);
+
+        // Birimin tahsisleri kalanı belirleyenlerdir: kişi×kapsamda kapsamın kayıtlarınınki (vazgeçilmişler dahil), Birleştir/Ayır
+        // kapsamında kaydınki. Her tahsis tek kayıttadır; kayıtlar tekilleşince tahsisler de tekildir.
+        var closed = evaluations
+            .Where(e => e.Remaining <= 0m && !e.Expired)
+            .SelectMany(e => e.UnitRecords)
+            .Distinct()
+            .SelectMany(read.StoredAllocationsOf)
+            .Where(a => a.ReversedAt is null && a.Kind == PaymentAllocationKind.Payment && !a.BankSourced)
+            .OrderBy(a => a.CreatedAt)
+            .ThenBy(a => a.Id)
+            .Select(a => new ReversibleAllocation(a.Id, a.ExpectationId, a.Kind, a.Amount))
+            .ToList();
+        return (allocation, tokens, closed);
+    }
 
     /// <summary>
     /// §5-5'in tutar kuralı (Karar 7), uygun beklentilerin kalanları üzerinden, kuruşu kuruşuna: havaleye eşit tam olarak bir
@@ -378,8 +521,17 @@ public sealed class PaymentExpectationReader(
         return selection;
     }
 
-    /// <summary>Kişi: asıl kaydın grubu (silinmişler dahil, kopyalar hariç); grupsuzsa yalnız kayıt.</summary>
-    private async Task<PersonRef> PersonAsync(Guid licenseId, Guid canonicalCustomerId, CancellationToken ct)
+    /// <summary>Kişi: asıl kaydın grubu (silinmişler dahil, kopyalar hariç); grupsuzsa yalnız kayıt (sınıf özeti, "Okuma").</summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="canonicalCustomerId">Kişinin bir asıl kaydı (çağıran çözer; kopya değil).</param>
+    /// <param name="ct">İptal.</param>
+    public Task<PersonRef> PersonOfAsync(Guid licenseId, Guid canonicalCustomerId, CancellationToken ct) =>
+        ReadPersonAsync(db, licenseId, canonicalCustomerId, ct);
+
+    /// <summary><see cref="PersonOfAsync"/>'in kuralı, bağlamla: tahsis yazıcısının kapsam kümesi
+    /// (<see cref="PaymentAllocationWriter.ScopeRecordsAsync"/>) kaydın kişisini aynı kuralla kurar.</summary>
+    internal static async Task<PersonRef> ReadPersonAsync(
+        LicenseDbContext db, Guid licenseId, Guid canonicalCustomerId, CancellationToken ct)
     {
         var groupId = await db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.Id == canonicalCustomerId)
@@ -396,17 +548,7 @@ public sealed class PaymentExpectationReader(
     /// alınmamış tahsisi varsa gelir: beklenti değildir, tahsisi kişi×kapsamın tahsisidir.</summary>
     private async Task<List<PaymentRequestRecord>> RecordsOfAsync(Guid licenseId, PersonRef person, CancellationToken ct)
     {
-        var lookup = await people.WithCopiesAsync(
-            licenseId, person.Members.Select(m => m.ToString("N")).Order(StringComparer.Ordinal).ToList(), ct);
-        var lookupSet = lookup.ToHashSet(StringComparer.Ordinal);
-        var recordIds = (await db.PaymentRequestMembers.AsNoTracking()
-                .Where(m => m.LicenseId == licenseId && lookup.Contains(m.WpfCustomerId))
-                .Select(m => new { m.RecordId, m.WpfCustomerId })
-                .ToListAsync(ct))
-            .Where(m => lookupSet.Contains(m.WpfCustomerId))
-            .Select(m => m.RecordId)
-            .Distinct()
-            .ToList();
+        var recordIds = await MemberRecordIdsAsync(db, people, licenseId, person.Members, ct);
         if (recordIds.Count == 0) return [];
         return await db.PaymentRequestRecords.AsNoTracking()
             .Where(r => r.LicenseId == licenseId && recordIds.Contains(r.Id)
@@ -415,6 +557,27 @@ public sealed class PaymentExpectationReader(
                                                                          && a.ExpectationId == r.Id
                                                                          && a.ReversedAt == null)))
             .ToListAsync(ct);
+    }
+
+    /// <summary>
+    /// Üyeleri kişinin asıl kayıtlarıyla kesişen kayıtların Id'leri (sınıf özeti, "Okuma"): üyelerin "N" hex'i kopyalarıyla
+    /// (<see cref="PaymentPersonResolver.WithCopiesAsync"/>; birleştirme kayıtları yeniden anahtarlamaz), SQL harf duyarsız
+    /// getirir, eşitlik bellekte ordinal. Tahsis yazıcısının kapsam kümesi aynı kuralla arar.
+    /// </summary>
+    internal static async Task<List<Guid>> MemberRecordIdsAsync(
+        LicenseDbContext db, PaymentPersonResolver people, Guid licenseId, IEnumerable<Guid> members, CancellationToken ct)
+    {
+        var lookup = await people.WithCopiesAsync(
+            licenseId, members.Select(m => m.ToString("N")).Distinct().Order(StringComparer.Ordinal).ToList(), ct);
+        var lookupSet = lookup.ToHashSet(StringComparer.Ordinal);
+        return (await db.PaymentRequestMembers.AsNoTracking()
+                .Where(m => m.LicenseId == licenseId && lookup.Contains(m.WpfCustomerId))
+                .Select(m => new { m.RecordId, m.WpfCustomerId })
+                .ToListAsync(ct))
+            .Where(m => lookupSet.Contains(m.WpfCustomerId))
+            .Select(m => m.RecordId)
+            .Distinct()
+            .ToList();
     }
 
     /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri,
@@ -439,10 +602,22 @@ public sealed class PaymentExpectationReader(
             .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
             .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
             .ToListAsync(ct);
-        var allocations = await db.PaymentExpectationAllocations.AsNoTracking()
-            .Where(a => a.LicenseId == licenseId && recordIds.Contains(a.ExpectationId))
-            .Select(a => new ExpectationAllocation(a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt))
-            .ToListAsync(ct);
+        // Tahsisin ödemesi banka kaynaklı mı (onaylı ve BankHuman ya da BankAuto; S3b planı Karar 11 a): salt okunur tahsis
+        // satırı onu saymaz (Karar 17). Ödemesiz tahsis (S5 türleri) banka kaynaklı değildir.
+        var allocations = (await db.PaymentExpectationAllocations.AsNoTracking()
+                .Where(a => a.LicenseId == licenseId && recordIds.Contains(a.ExpectationId))
+                .Select(a => new
+                {
+                    a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt,
+                    BankSourced = db.Payments.Any(p => p.Id == a.PaymentId
+                                                       && p.Status == PaymentStatus.Approved
+                                                       && (p.ApprovalSource == PaymentApprovalSource.BankHuman
+                                                           || p.ApprovalSource == PaymentApprovalSource.BankAuto)),
+                })
+                .ToListAsync(ct))
+            .Select(a => new StoredAllocation(
+                a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt, a.BankSourced))
+            .ToList();
         var sessions = records.Select(r => PaymentRequestRules.SessionOf(r.ScopeKey)).OfType<Guid>().Distinct().ToList();
         var streams = await db.StreamSessions.AsNoTracking()
             .Where(s => s.LicenseId == licenseId && sessions.Contains(s.Id))
@@ -483,7 +658,9 @@ public sealed class PaymentExpectationReader(
 
     /// <summary>
     /// Bir kapsamın değerlendirilen kayıtları (sınıf özeti, "Liste" ve "Güvenilmezlik"); listelenip listelenmeyeceğine
-    /// çağıran <see cref="Evaluation.Listed"/> ile bakar.
+    /// çağıran <see cref="Evaluation.Listed"/> ile bakar. Her değerlendirme tahsis birimini de taşır (sınıf özeti, "Tahsis
+    /// görüntüsü"): kişi×kapsamda kapsam, Birleştir/Ayır kapsamında kayıt; birimin parası gelmiş tutarı ve kalanı belirleyen
+    /// tahsislerin kayıtları.
     /// </summary>
     /// <param name="records">Kapsamın listelenebilir kayıtları, istek anı (eşitlikte Id) sırasıyla.</param>
     /// <param name="abandoned">Kapsamın geri alınmamış tahsisi olan vazgeçilmiş kayıtları: listelenmez, "en yeni"ye ve
@@ -507,6 +684,8 @@ public sealed class PaymentExpectationReader(
         var changedAfterPayment = allocatedRecords.Any(r => CancelledAfterAllocation(r, read));
         var scopeAllocations = allocatedRecords.SelectMany(r => read.Allocations[r.Id]).ToList();
         var newest = records[^1].StartedAt;
+        var scopeUnit = ScopeOf(records[0].ScopeKey);
+        var scopeRecords = allocatedRecords.Select(r => r.Id).ToList();
 
         IEnumerable<ExpectationRecord> candidates = mergedOrSplit
             ? records
@@ -551,7 +730,13 @@ public sealed class PaymentExpectationReader(
                 Unreliable: setChanged || unreliableOtherwise,
                 OnlySetChanged: setChanged && !unreliableOtherwise,
                 ordersBound, hasUnbound, requestedAgain,
-                PaymentRequestRules.SessionOf(record.ScopeKey));
+                PaymentRequestRules.SessionOf(record.ScopeKey),
+                UnitKey: mergedOrSplit ? RecordUnitPrefix + record.Id.ToString("N") : scopeUnit,
+                Paid: allocations
+                    .Where(a => a.ReversedAt is null
+                                && a.Kind is PaymentAllocationKind.Payment or PaymentAllocationKind.OffBank)
+                    .Sum(a => a.Amount),
+                UnitRecords: mergedOrSplit ? [record.Id] : scopeRecords);
         }
     }
 
@@ -650,8 +835,9 @@ public sealed class PaymentExpectationReader(
     }
 
     /// <summary>Kapsamın gruplama anahtarı: <c>session:</c> kapsamı yayının Guid'iyle (aynı yayının harfle ayrılan iki yazımı
-    /// tek kapsamdır), öbürleri (<c>cumulative</c>, <c>legacy</c>, <c>legacy:{anahtar}</c>) yazıldığı gibi, ordinal.</summary>
-    private static string ScopeOf(string scopeKey) =>
+    /// tek kapsamdır), öbürleri (<c>cumulative</c>, <c>legacy</c>, <c>legacy:{anahtar}</c>) yazıldığı gibi, ordinal. Kişi×kapsam
+    /// biriminin anahtarıdır; tahsis yazıcısının kapsam kümesi de kapsamları bununla karşılaştırır.</summary>
+    internal static string ScopeOf(string scopeKey) =>
         PaymentRequestRules.SessionOf(scopeKey) is { } session
             ? PaymentRequestRules.SessionScopePrefix + session.ToString("N")
             : scopeKey;
@@ -665,6 +851,11 @@ public sealed class PaymentExpectationReader(
     /// <param name="RequestedAgain">Açık, süresi geçmemiş, kalanı 0'ın üstünde ve tahsislerinden parası gelmiş biri kapsamın en
     /// yeni isteğinden eski (Karar 8i).</param>
     /// <param name="Session">Kapsamın yayını; <c>session:</c> değilse boş.</param>
+    /// <param name="UnitKey">Tahsis birimi (<see cref="AllocationRow.UnitKey"/>): kişi×kapsamda normalleştirilmiş kapsam,
+    /// Birleştir/Ayır kapsamında kayda özgü anahtar.</param>
+    /// <param name="Paid">Birimin geri alınmamış, parası gelmiş tahsisleri (<c>Payment</c> + <c>OffBank</c>).</param>
+    /// <param name="UnitRecords">Kalanı belirleyen tahsislerin kayıtları: kişi×kapsamda kapsamın kayıtları (tahsisli
+    /// vazgeçilmişler dahil), Birleştir/Ayır kapsamında kayıt.</param>
     private sealed record Evaluation(
         ExpectationRecord Record,
         RecordAmounts Amounts,
@@ -675,7 +866,10 @@ public sealed class PaymentExpectationReader(
         bool OrdersBound,
         bool HasUnboundOrder,
         bool RequestedAgain,
-        Guid? Session)
+        Guid? Session,
+        string UnitKey,
+        decimal Paid,
+        IReadOnlyList<Guid> UnitRecords)
     {
         /// <summary>Açık (§2.1): kalanı 0'ın üstünde (ya da bilinmiyor) ve siparişleri bağlı değil; süreden bağımsız.</summary>
         public bool Open => (Remaining is null || Remaining > 0m) && !OrdersBound;
@@ -688,6 +882,18 @@ public sealed class PaymentExpectationReader(
         public bool Eligible => Remaining > 0m && !OrdersBound && !Expired && !Unreliable && Session is not null;
     }
 
+    /// <summary>Okunan bir tahsis, salt okunur tahsis satırının alanlarıyla: Id ve ödemesinin banka kaynaklı olup olmadığı
+    /// (çekirdeğin girdisi <see cref="ExpectationAllocation"/> onları taşımaz).</summary>
+    /// <param name="BankSourced">Ödemesi onaylı ve <c>BankHuman</c> ya da <c>BankAuto</c> (S3b planı Karar 11 a).</param>
+    private sealed record StoredAllocation(
+        Guid Id,
+        Guid ExpectationId,
+        PaymentAllocationKind Kind,
+        decimal Amount,
+        DateTimeOffset CreatedAt,
+        DateTimeOffset? ReversedAt,
+        bool BankSourced);
+
     /// <summary>Okumanın anlık görüntüsü: seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri,
     /// adımları, tahsisleri ve yayınları.</summary>
     private sealed class Details
@@ -697,13 +903,14 @@ public sealed class PaymentExpectationReader(
         private readonly IReadOnlyDictionary<Guid, DateTimeOffset> _streams;
         private readonly ILookup<Guid, ExpectationStepOrder> _stepsByOrder;
         private readonly ILookup<Guid, Guid> _recordsByOrder;
+        private readonly ILookup<Guid, StoredAllocation> _stored;
 
         public Details(
             IReadOnlyDictionary<Guid, IReadOnlyList<ExpectationRecordOrder>> lines,
             IReadOnlySet<Guid> membersOutside,
             IReadOnlyDictionary<Guid, ExpectationOrder> orders,
             IReadOnlyList<ExpectationStepOrder> steps,
-            IReadOnlyList<ExpectationAllocation> allocations,
+            IReadOnlyList<StoredAllocation> allocations,
             IReadOnlyDictionary<Guid, DateTimeOffset> streams)
         {
             _lines = lines;
@@ -711,7 +918,10 @@ public sealed class PaymentExpectationReader(
             _streams = streams;
             Orders = orders;
             Steps = steps;
-            Allocations = allocations.ToLookup(a => a.ExpectationId);
+            Allocations = allocations
+                .Select(a => new ExpectationAllocation(a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt))
+                .ToLookup(a => a.ExpectationId);
+            _stored = allocations.ToLookup(a => a.ExpectationId);
             _stepsByOrder = steps.ToLookup(s => s.OrderId);
             _recordsByOrder = lines
                 .SelectMany(kv => kv.Value.Select(l => (l.OrderId, Record: kv.Key)))
@@ -726,6 +936,9 @@ public sealed class PaymentExpectationReader(
 
         /// <summary>Kayıt başına tahsisler (geri alınmışlar dahil).</summary>
         public ILookup<Guid, ExpectationAllocation> Allocations { get; }
+
+        /// <summary>Kaydın tahsisleri (geri alınmışlar dahil), Id'leri ve ödemelerinin kaynağıyla.</summary>
+        public IEnumerable<StoredAllocation> StoredAllocationsOf(Guid record) => _stored[record];
 
         public ExpectationRecord Snapshot(PaymentRequestRecord r, PaymentRequestState state, DateTimeOffset? finishedAt) => new(
             r.Id, r.Version, r.Kind, state, r.ScopeKey, r.StartedAt, finishedAt, r.LeaseUntil, r.ProductTotal,

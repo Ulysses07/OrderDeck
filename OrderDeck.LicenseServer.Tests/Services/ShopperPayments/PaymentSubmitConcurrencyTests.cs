@@ -1,9 +1,12 @@
+using System.Net;
+using System.Net.Http.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.ShopperPayments;
@@ -236,6 +239,153 @@ public sealed class PaymentSubmitConcurrencyTests : IAsyncLifetime
         (await ShopperCustomerResolver.PaymentCustomerAsync(verify.ServiceProvider.GetRequiredService<LicenseDbContext>(),
                 seed.LicenseId, seed.ShopperId, default))
             .Should().Be(successor, "türetme kuralı bugün yeni asıl kaydı verir; dekont onu sonradan almaz");
+    }
+
+    /// <summary>
+    /// Banka havalesi onayı S3b planı Karar 22 (S3a planı Karar 13-i'nin penceresi): kanıt kaybının kesmesi shopper'ın dekontlarını
+    /// okur, sonra kaydeder; gönderim müşteriyi kesilen bağdan çözer. Kesen yol müşteri senkronu (geçici satıra kendi Id'siyle başka
+    /// telefon) ya da birleştirme işidir ("@" ikizi grubu: geçici "@ad" kopyaya döner, bağlantısı asıl kaydın telefonunu
+    /// kanıtlayamaz). İki sıra <see cref="RaceSaveHook"/> ile sabitlenir:
+    /// <list type="bullet">
+    /// <item>kesmeden-sonra: gönderim kesme commit olduktan sonra kaydeder; gönderimin kendi denetimi (12b,
+    /// <c>ShopperCustomerResolver.ClearIfLinkChangedAsync</c>) bağın değiştiğini görür, boşaltır (S2b).</item>
+    /// <item>okuma-ile-kayit-arasinda: gönderim kesmenin okumasından sonra, kaydından önce commit eder; denetimi bağı hâlâ yerinde
+    /// görür, kesmenin izlenen boşaltması dekontu hiç okumadı. Kesmenin işleminde kayıttan sonra koşan küme UPDATE'i
+    /// (<c>CustomerIdentityMerger.ClearUnboundPaymentsAsync</c>) yakalar; o olmasa dekont kesilen bağın müşterisinde kalırdı.</item>
+    /// </list>
+    /// Geç satırın Status'u (jeton) ve UpdatedAt'i (payments/since imleci) değişmez.
+    /// </summary>
+    [Theory]
+    [InlineData("senkron", "kesmeden-sonra")]
+    [InlineData("senkron", "okuma-ile-kayit-arasinda")]
+    [InlineData("birlestirme", "kesmeden-sonra")]
+    [InlineData("birlestirme", "okuma-ile-kayit-arasinda")]
+    public async Task Kesmenin_okumasindan_sonra_commit_olan_gonderim_musterisiz_kalir(string cutter, string order)
+    {
+        var s = await SeedCutAsync(cutter);
+        var fired = false;
+        Guid? lateCustomer = null;
+        if (order == "kesmeden-sonra")
+        {
+            _factory.Hook.Once(async saving =>
+            {
+                saving.ChangeTracker.Entries<Payment>().Should().Contain(e => e.State == EntityState.Added,
+                    "kanca gönderimin kaydında tetiklenmeli");
+                await s.Cut();
+                fired = true;
+            });
+            (await SubmitInOwnScopeAsync(s.ShopperId, s.LicenseId, NewPdfHash(), NewReferansNo())).Error.Should().BeNull();
+        }
+        else
+        {
+            _factory.Hook.Once(async saving =>
+            {
+                saving.ChangeTracker.Entries<ShopperBroadcasterLink>().Should().Contain(
+                    e => e.State == EntityState.Modified && e.Entity.Id == s.LinkId && e.Entity.WpfCustomerId == null,
+                    "kanca kesmenin kaydında, bağlantı boşaltıldıktan sonra tetiklenmeli");
+                (await SubmitInOwnScopeAsync(s.ShopperId, s.LicenseId, NewPdfHash(), NewReferansNo())).Error.Should().BeNull();
+                lateCustomer = await PaymentCustomerAsync(s.ShopperId);
+                fired = true;
+            });
+            await s.Cut();
+            lateCustomer.Should().Be(s.CutCustomerId,
+                "gönderim kesilen bağın müşterisini yazdı; denetimi bağı henüz yerinde gördü");
+        }
+
+        fired.Should().BeTrue();
+        using var verify = _factory.Services.CreateScope();
+        var payment = await verify.ServiceProvider.GetRequiredService<LicenseDbContext>().Payments.AsNoTracking()
+            .SingleAsync(p => p.ShopperId == s.ShopperId);
+        payment.WpfCustomerId.Should().BeNull("dekont kesilen bağın müşterisinde kalmaz");
+        payment.Status.Should().Be(PaymentStatus.Pending, "Status jetondur, dokunulmaz");
+        payment.UpdatedAt.Should().Be(payment.CreatedAt, "payments/since imleci UpdatedAt'tir: ilerlemez");
+        (await LinkTargetAsync(s.LinkId)).Should().BeNull("bağlantı kesildi");
+    }
+
+    /// <param name="CutCustomerId">Kesilen bağın müşterisi (bağlantının kesmeden önceki değeri).</param>
+    /// <param name="Cut">Kesmeyi koşar ve sonucunu sınar.</param>
+    private sealed record CutScenario(Guid LicenseId, Guid ShopperId, Guid LinkId, Guid CutCustomerId, Func<Task> Cut);
+
+    /// <summary>
+    /// Kanıt kaybının iki keseni için tohum: telefonu doğrulanmış shopper, bağlantısı geçici bir satırda. "senkron": geçici satır
+    /// (S) asıl kayıt; kesme senkronun S'ye kendi Id'siyle, başka telefonla yazımı (lisans, istemcinin müşterisinin). "birlestirme":
+    /// yayıncının satırı (W, başka telefon) ve geçici "@" ikizi (Sp; B1 tekil indeksi farklı anahtarı kabul eder); kesme birleştirme
+    /// işinin "@" ikizi kipi. Kimlik alanları ve telefonlar üretilir.
+    /// </summary>
+    private async Task<CutScenario> SeedCutAsync(string cutter)
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var shopperPhone = TestPhone.NewE164();
+        var username = $"u{Guid.NewGuid():N}";
+        var license = new License
+        {
+            Id = Guid.NewGuid(), LicenseKey = "key-" + Guid.NewGuid().ToString("N"), CustomerId = customerId, SkuCode = "STD",
+            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1),
+        };
+        var shopper = new Shopper
+        {
+            Id = Guid.NewGuid(), Phone = shopperPhone, PhoneVerifiedAt = now, PasswordHash = $"h-{Guid.NewGuid():N}",
+            CreatedAt = now, UpdatedAt = now,
+        };
+        var provisional = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok",
+            Username = cutter == "senkron" ? username : "@" + username, Phone = shopperPhone, CreatedByShopper = true,
+            UpdatedAt = now,
+        };
+        var link = new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = "tiktok",
+            Username = provisional.Username, WpfCustomerId = provisional.Id, JoinedAt = now,
+        };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.AddRange(license, shopper, provisional, link);
+            if (cutter == "birlestirme")
+                db.WpfCustomerProjections.Add(new WpfCustomerProjection
+                {
+                    Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok", Username = username,
+                    Phone = TestPhone.NewE164(), UpdatedAt = now,
+                });
+            await db.SaveChangesAsync();
+        }
+
+        Func<Task> cut = cutter == "senkron"
+            ? async () =>
+            {
+                var t = DateTimeOffset.UtcNow;
+                var resp = await client.PostAsJsonAsync($"/api/v1/licenses/{license.Id}/wpf-customers/sync", new
+                {
+                    customers = new[]
+                    {
+                        new
+                        {
+                            id = provisional.Id, platform = "tiktok", username, phone = TestPhone.NewE164(), updatedAt = t,
+                            format = 2, phoneChangedAt = t,
+                        },
+                    },
+                });
+                resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+            }
+            : async () =>
+            {
+                using var scope = _factory.Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+                var report = await new CustomerIdentityMergeJob(db, new CustomerIdentityMerger(db))
+                    .RunAsync(license.Id, apply: true, default, atTwins: true);
+                (report.Groups, report.FailedGroups, report.LinksUnbound).Should().Be((1, 0, 1),
+                    "\"@\" ikizi grubu birleşir, geçici kopyanın bağlantısı asıl kaydın telefonunu kanıtlayamaz");
+            };
+        return new CutScenario(license.Id, shopper.Id, link.Id, provisional.Id, cut);
+    }
+
+    private async Task<Guid?> LinkTargetAsync(Guid linkId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().ShopperBroadcasterLinks.AsNoTracking()
+            .SingleAsync(l => l.Id == linkId)).WpfCustomerId;
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
