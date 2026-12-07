@@ -205,8 +205,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             RejectReason = BankPaymentTexts.RevertRejectReason,
             ShopperId = (Guid?)null,
             WpfCustomerId = (Guid?)customer,
-            UpdatedAt = reverted.CreatedAt,
         }, "WrongCustomer: satır shopper'dan kaybolur, müşterisi kalır");
+        wrongAfter.UpdatedAt.Should().BeOnOrAfter(reverted.CreatedAt,
+            "güncelleme anı kayıt anında damgalanır (WPF'in ters senkron imleci; B2), ret anı kararın anı");
         var returnedAfter = await PaymentAsync(returnedBefore.Id);
         (returnedAfter.Status, returnedAfter.RejectReason, returnedAfter.ShopperId, returnedAfter.WpfCustomerId).Should().Be(
             (PaymentStatus.Rejected, BankPaymentTexts.RevertRejectReason, (Guid?)shopper, (Guid?)customer),
@@ -260,7 +261,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             .Should().Be(new BankRevertResultDto("unmatched", 3, "pending", false, false));
 
         var reverted = (await EventsAsync(tx.Id)).Last();
-        (await PaymentAsync(receipt.Id)).Should().BeEquivalentTo(new
+        var receiptAfter = await PaymentAsync(receipt.Id);
+        receiptAfter.Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Pending,
             BankTransactionId = (Guid?)null,
@@ -274,8 +276,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             WpfCustomerId = (Guid?)customer,
             ShopperId = (Guid?)shopper,
             Source = PaymentSource.Receipt,
-            UpdatedAt = reverted.CreatedAt,
         }, "dekont incelemeye döner: hiç bakılmamış dekont reddedilmiş görünmez");
+        receiptAfter.UpdatedAt.Should().BeOnOrAfter(reverted.CreatedAt, "güncelleme anı kayıt anında damgalanır (B2)");
         (await RowAsync(tx.Id)).PaymentId.Should().BeNull();
         (await WithDbAsync(db => db.PaymentMatchGaps.AsNoTracking().AnyAsync(g => g.PaymentId == receipt.Id)))
             .Should().BeFalse("bekleyen dekont gap'e girmez");
@@ -321,7 +323,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             .Should().Be(new BankRevertResultDto("unmatched", 3, "rejected", false, false));
 
         var reverted = (await EventsAsync(tx.Id)).Last();
-        (await PaymentAsync(same.Id)).Should().BeEquivalentTo(new
+        var sameAfter = await PaymentAsync(same.Id);
+        sameAfter.Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Pending,
             RejectedAt = (DateTimeOffset?)null,
@@ -329,8 +332,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             RejectReason = (string?)null,
             ApprovedAt = (DateTimeOffset?)null,
             ApprovalSource = (PaymentApprovalSource?)null,
-            UpdatedAt = reverted.CreatedAt,
         }, "reddin dayanağı kalktı: dekont yeniden incelemeye döner");
+        sameAfter.UpdatedAt.Should().BeOnOrAfter(reverted.CreatedAt, "güncelleme anı kayıt anında damgalanır (B2)");
         (await PaymentAsync(human.Id)).Should().BeEquivalentTo(humanBefore, o => o.Excluding(p => p.License),
             "olayı olmayan ret insanındır, dokunulmaz");
         (await PaymentAsync(sameOther.Id)).Should().BeEquivalentTo(sameOtherBefore, o => o.Excluding(p => p.License),
@@ -1031,7 +1034,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
 
         var bankReverted = (await EventsAsync(bankTx.Id)).Should().HaveCount(2).And.Subject.Last();
         var receiptReverted = (await EventsAsync(receiptTx.Id)).Should().HaveCount(2).And.Subject.Last();
-        (await PaymentAsync(bank.Id)).Should().BeEquivalentTo(new
+        var bankAfter = await PaymentAsync(bank.Id);
+        bankAfter.Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Rejected,
             RejectedAt = (DateTimeOffset?)bankReverted.CreatedAt,
@@ -1041,9 +1045,10 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             WpfCustomerId = (Guid?)customer,
             BankTransactionId = (Guid?)bankTx.Id,
             ApprovalSource = (PaymentApprovalSource?)PaymentApprovalSource.BankHuman,
-            UpdatedAt = bankReverted.CreatedAt,
         }, $"{yol}: banka satırı tek sabit metinle reddedilir, hareket bağı ve onayın alanları kalır");
-        (await PaymentAsync(receipt.Id)).Should().BeEquivalentTo(new
+        bankAfter.UpdatedAt.Should().BeOnOrAfter(bankReverted.CreatedAt, $"{yol}: güncelleme anı kayıt anında damgalanır (B2)");
+        var receiptAfter = await PaymentAsync(receipt.Id);
+        receiptAfter.Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Pending,
             BankTransactionId = (Guid?)null,
@@ -1054,8 +1059,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
             RejectReason = (string?)null,
             WpfCustomerId = (Guid?)customer,
             ShopperId = (Guid?)shopper,
-            UpdatedAt = receiptReverted.CreatedAt,
         }, $"{yol}: Evet dekontu incelemeye döner");
+        receiptAfter.UpdatedAt.Should().BeOnOrAfter(receiptReverted.CreatedAt,
+            $"{yol}: güncelleme anı kayıt anında damgalanır (B2)");
         (await PaymentAsync(same.Id)).Should().BeEquivalentTo(new
         {
             Status = PaymentStatus.Pending, RejectedAt = (DateTimeOffset?)null, RejectReason = (string?)null,

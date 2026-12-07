@@ -34,9 +34,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <see cref="PanelBankTransferDecisionConcurrencyTests"/>'in "Hayır" ikizi). (7) Geri alma ile saklama işinin 180. gün silmesi
 /// (S3b planı Görev 13, Karar 15), iki sırada: silme önce ⇒ ilk deneme jetonda düşer, ikinci deneme hareketsiz ödeme yolunda; geri
 /// alma önce ⇒ silme jetonda düşer, sonraki koşu siler. (8) Silme iskeletin hareket okumasından sonra, geri almanın satır okumasından
-/// önce commit ederse ilk deneme satırı da hareketi de bulamaz, yeniden denenir; ikinci deneme hareketsiz ödeme yolunda. Yarışlar
-/// sıraya dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, commit kancası), bekleme <see cref="BlockedRequestProbe"/>
-/// ile; sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// önce commit ederse ilk deneme satırı da hareketi de bulamaz, yeniden denenir; ikinci deneme hareketsiz ödeme yolunda. Son inceleme
+/// bulgusu: (9) geri alma ödemelerin <c>UpdatedAt</c>'ini kilit beklemesinden sonra, kayıt anında damgalar (WPF'in ters senkron
+/// imleci). Yarışlar sıraya dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, commit kancası), bekleme
+/// <see cref="BlockedRequestProbe"/> ile; sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers
+/// kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -486,6 +488,77 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
         (await PaymentAsync(payment.Id)).Status.Should().Be(PaymentStatus.Rejected);
         (await TransferEventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Reverted)
             .Should().ContainSingle().Which.PaymentId.Should().Be(payment.Id);
+    }
+
+    /// <summary>(9) Son inceleme bulgusu B2 (uyuyan yüzey): geri alma anını banka ödemesinin <c>UPDLOCK</c>'lu okumasından önce alır;
+    /// kilit uzun beklerse commit o andan WPF'in kararlılık ufkundan
+    /// (<see cref="OrderDeck.LicenseServer.Services.Sync.ReverseSyncCursor.StabilityHorizon"/>, 5 sn) sonra olabilir. Ödemenin <c>UpdatedAt</c>'i işlemin başındaki an olsaydı satır <c>payments/since</c> imlecinin gerisine düşer,
+    /// masaüstü geri almayı hiç görmezdi (kendiliğinden onarılmaz). Rakip "Aynı ödeme" banka ödemesini <c>UPDLOCK</c>'la okudu, kaydı
+    /// tutuluyor (<see cref="RaceSaveHook"/>); geri alma aynı satırın kilidinde bekler (<see cref="BlockedRequestProbe"/>). Test bırakma
+    /// anını (T) kaydedip kancayı bırakır: kayıttan sonra banka ödemesinin ve açılan "Aynı ödeme" dekontunun <c>UpdatedAt</c>'i T'den
+    /// önce değildir. Ret anı ve olayın anı geri almanın anı kalır (T'den önce: an beklemeden önce alındı).</summary>
+    [Fact]
+    public async Task Geri_alma_odemelerin_UpdatedAtini_kilit_beklemesinden_sonra_kayit_aninda_damgalar()
+    {
+        await RcsiShouldBeOnAsync();
+        var s = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var tx = await AddAwaitingAsync(s.LicenseId, now.AddHours(-3), 450m, s.Customer);
+        await using (var db = NewDb())
+            (await ConfirmAsync(db, s, tx, s.Customer)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: banka ödemesi");
+        var bank = (await BankPaymentsOfAsync(tx.Id)).Single();
+        var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, PaymentStatus.Pending, 450m, now.AddHours(-2));
+        var held = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hook = new RaceSaveHook();
+        hook.Once(async saving =>
+        {
+            // "Aynı" banka ödemesini UPDLOCK'la okudu (kilit commit'e dek tutulur); kaydı burada, yazmadan önce tutulur.
+            held.TrySetResult(((SqlConnection)saving.Database.GetDbConnection()).ServerProcessId);
+            await release.Task;
+        });
+        Task<ReceiptApprovalResult>? approve = null;
+        Task<BankRevertReply>? revert = null;
+        DateTimeOffset released;
+        bool waited;
+        try
+        {
+            approve = Task.Run(async () =>
+            {
+                await using var db = NewDb(hook);
+                return await ApproveAsync(db, s, receipt.Id, new ReceiptBankChoice(Same: true, BankPaymentIds: [bank.Id]));
+            });
+            // Rakip kayıtta tutulmadan biterse (kanca tetiklenmedi ya da rakip düştü) hatası burada yüzeye çıkar.
+            if (await Task.WhenAny(held.Task, approve).WaitAsync(WaitLimit) == approve) await approve;
+            var session = await held.Task;
+            revert = Task.Run(async () =>
+            {
+                await using var db = NewDb();
+                return await RevertAsync(db, s, tx, revision: 2);
+            });
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, session, revert, WaitLimit);
+        }
+        finally
+        {
+            released = DateTimeOffset.UtcNow;
+            release.TrySetResult();
+        }
+        var approved = await approve!.WaitAsync(WaitLimit);
+        var reverted = await revert!.WaitAsync(WaitLimit);
+
+        approved.Outcome.Should().Be(PaymentDecisionOutcome.SameAsBank, "ön koşul: Aynı ödeme yazıldı");
+        reverted.Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var revertedEvent = (await TransferEventsAsync(tx.Id)).Single(e => e.Action == BankDecisionActions.Reverted);
+        revertedEvent.CreatedAt.Should().BeBefore(released, "ön koşul: geri almanın anı kilit beklemesinden önce alındı");
+        var bankAfter = await PaymentAsync(bank.Id);
+        (bankAfter.Status, bankAfter.RejectedAt).Should().Be((PaymentStatus.Rejected, (DateTimeOffset?)revertedEvent.CreatedAt),
+            "ret anı geri almanın anı kalır");
+        bankAfter.UpdatedAt.Should().BeOnOrAfter(released,
+            "banka ödemesi kayıt anında damgalanır: commit ufkun ötesinde olsa da satır imlecin gerisine düşmez");
+        var receiptAfter = await PaymentAsync(receipt.Id);
+        receiptAfter.Status.Should().Be(PaymentStatus.Pending, "ön koşul: Aynı ödeme dekontu açıldı");
+        receiptAfter.UpdatedAt.Should().BeOnOrAfter(released, "açılan dekont da kayıt anında damgalanır");
+        waited.Should().BeTrue("geri almanın kilitli okuması Aynı'nın UPDLOCK'unda bekledi");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

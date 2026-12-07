@@ -36,10 +36,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// alınması (S3b planı Görev 14, Karar 17): (7) dekont tahsisinin geri alınması ile "Evet" ("Bu dekontu onayla") aynı kişi×kapsamın
 /// kayıt jetonunda çarpışır, iki sırada; (8) aynı <c>requestId</c>'li ikinci geri alma ilkinin commit'ini iki okuması arasında
 /// görürse 200 ve ilk yanıt, tek olay (Karar 17'nin sırası: önce tahsis satırı, sonra bu isteğin olayı). İnceleme bulgusu: (9) kilitli
-/// arama yalnız lisansın harekete bağlı ödemelerini okur, banka dışı onaylı dekontun satır kilidinde beklemez. Son inceleme bulgusu:
-/// (10) soru kapanışında hareket iki okuma arasında silinirse panelin dekont onayı yeniden denenir, 204. Yarışlar sıraya dayanır
-/// (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile; sabit süre
-/// yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// arama yalnız lisansın harekete bağlı ödemelerini okur, banka dışı onaylı dekontun satır kilidinde beklemez. Son inceleme bulguları:
+/// (10) soru kapanışında hareket iki okuma arasında silinirse panelin dekont onayı yeniden denenir, 204; (11) aynı banka ödemesine iki
+/// "Aynı ödeme" sıralanır, bekleyenin dekontunun <c>UpdatedAt</c>'i kilit beklemesinden sonra, kayıt anında damgalanır. Yarışlar sıraya
+/// dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile;
+/// sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -606,6 +607,75 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         (await LicenseEventsAsync(s.LicenseId)).Should().BeEmpty("silinen soru kapanmaz: ReceiptClosed yazılmaz");
         await using var verify = NewDb();
         (await verify.BankTransactions.AsNoTracking().AnyAsync(t => t.Id == tx.Id)).Should().BeFalse("ön koşul: hareket silindi");
+    }
+
+    /// <summary>(11) Son inceleme bulgusu B2 (uyuyan yüzey): "Aynı ödeme" anını banka ödemesinin <c>UPDLOCK</c>'lu okumasından önce
+    /// alır (Karar 11 d); kilit uzun beklerse commit o andan WPF'in kararlılık ufkundan
+    /// (<see cref="OrderDeck.LicenseServer.Services.Sync.ReverseSyncCursor.StabilityHorizon"/>, 5 sn) sonra olabilir. Dekontun
+    /// <c>UpdatedAt</c>'i işlemin başındaki an olsaydı satır <c>payments/since</c> imlecinin gerisine düşer, masaüstü reddi hiç görmezdi.
+    /// Aynı banka ödemesine başka bir dekontun "Aynı"sı onu kilitli okudu, kaydı tutuluyor (<see cref="RaceSaveHook"/>); bu dekontun
+    /// "Aynı"sı aynı satırın kilidinde bekler (<see cref="BlockedRequestProbe"/>). Test bırakma anını (T) kaydedip kancayı bırakır:
+    /// kayıttan sonra dekontun <c>UpdatedAt</c>'i T'den önce değildir; ret anı olayın anı kalır (T'den önce; geri alma "Aynı ödeme"
+    /// dekontunu onunla bulur, Karar 13).</summary>
+    [Fact]
+    public async Task Ayni_odeme_dekontun_UpdatedAtini_kilit_beklemesinden_sonra_kayit_aninda_damgalar()
+    {
+        await RcsiShouldBeOnAsync();
+        var s = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var bank = await AddBankPaymentAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-3));
+        var rival = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-2));
+        var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-1));
+        var choice = new ReceiptBankChoice(Same: true, BankPaymentIds: [bank.Id]);
+        var held = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hook = new RaceSaveHook();
+        hook.Once(async saving =>
+        {
+            // Rakip "Aynı" banka ödemesini UPDLOCK'la okudu (kilit commit'e dek tutulur); kaydı burada, yazmadan önce tutulur.
+            held.TrySetResult(((SqlConnection)saving.Database.GetDbConnection()).ServerProcessId);
+            await release.Task;
+        });
+        Task<ReceiptApprovalResult>? first = null;
+        Task<ReceiptApprovalResult>? second = null;
+        DateTimeOffset released;
+        bool waited;
+        try
+        {
+            first = Task.Run(async () =>
+            {
+                await using var db = NewDb(hook);
+                return await ApproveAsync(db, s, rival.Id, choice);
+            });
+            // Rakip kayıtta tutulmadan biterse (kanca tetiklenmedi ya da rakip düştü) hatası burada yüzeye çıkar.
+            if (await Task.WhenAny(held.Task, first).WaitAsync(WaitLimit) == first) await first;
+            var session = await held.Task;
+            second = Task.Run(async () =>
+            {
+                await using var db = NewDb();
+                return await ApproveAsync(db, s, receipt.Id, choice);
+            });
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, session, second, WaitLimit);
+        }
+        finally
+        {
+            released = DateTimeOffset.UtcNow;
+            release.TrySetResult();
+        }
+        var rivalResult = await first!.WaitAsync(WaitLimit);
+        var result = await second!.WaitAsync(WaitLimit);
+
+        (rivalResult.Outcome, result.Outcome).Should().Be((PaymentDecisionOutcome.SameAsBank, PaymentDecisionOutcome.SameAsBank),
+            "ön koşul: iki dekont da aynı banka ödemesi sayıldı");
+        var closure = (await LicenseEventsAsync(s.LicenseId))
+            .Single(e => e.Action == BankDecisionActions.SameAsBankPayment && e.PaymentId == receipt.Id);
+        closure.CreatedAt.Should().BeBefore(released, "ön koşul: 'Aynı'nın anı kilit beklemesinden önce alındı");
+        var rejected = await PaymentAsync(receipt.Id);
+        (rejected.Status, rejected.RejectedAt).Should().Be((PaymentStatus.Rejected, (DateTimeOffset?)closure.CreatedAt),
+            "ret anı olayın anı kalır");
+        rejected.UpdatedAt.Should().BeOnOrAfter(released,
+            "dekont kayıt anında damgalanır: commit ufkun ötesinde olsa da satır imlecin gerisine düşmez");
+        waited.Should().BeTrue("'Aynı'nın kilitli okuması rakibin UPDLOCK'unda bekledi");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

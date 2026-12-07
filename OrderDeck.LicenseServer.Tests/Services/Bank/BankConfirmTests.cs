@@ -204,11 +204,12 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             ShopperId = (Guid?)null,
             ShipmentDirective = ShipmentDirective.Normal,
             CreatedAt = confirmed.CreatedAt,
-            UpdatedAt = confirmed.CreatedAt,
             RejectedAt = (DateTimeOffset?)null,
             RejectedByCustomerId = (Guid?)null,
             RejectReason = (string?)null,
         });
+        payment.UpdatedAt.Should().BeOnOrAfter(confirmed.CreatedAt,
+            "güncelleme anı kayıt anında damgalanır (WPF'in ters senkron imleci; B2), onayın ve doğuşun anı kararın anı");
         (await RowAsync(tx.Id)).Should().BeEquivalentTo(new
         {
             Decision = PaymentMatchDecision.Approved,
@@ -1093,7 +1094,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         reply.Should().Be(new BankDecisionResultDto("approved", 2));
 
         var confirmed = (await EventsAsync(tx.Id)).Should().ContainSingle().Subject;
-        (await PaymentsAsync(license)).Should().ContainSingle("yeni satır yazılmaz").Which.Should().BeEquivalentTo(new
+        var stamped = (await PaymentsAsync(license)).Should().ContainSingle("yeni satır yazılmaz").Subject;
+        stamped.Should().BeEquivalentTo(new
         {
             Id = receipt.Id,
             Source = PaymentSource.Receipt,
@@ -1109,8 +1111,9 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             PaidAt = receipt.PaidAt,
             ReferansNo = receipt.ReferansNo,
             CreatedAt = receipt.CreatedAt,
-            UpdatedAt = confirmed.CreatedAt,
         }, "dekont onaylanır ve harekete bağlanır; müşterisine dokunulmaz");
+        stamped.UpdatedAt.Should().BeOnOrAfter(confirmed.CreatedAt,
+            "güncelleme anı kayıt anında damgalanır (B2), onayın anı kararın anı");
         (await RowAsync(tx.Id)).Should().BeEquivalentTo(new
         {
             Decision = PaymentMatchDecision.Approved,

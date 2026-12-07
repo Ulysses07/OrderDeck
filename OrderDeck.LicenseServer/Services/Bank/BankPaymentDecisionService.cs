@@ -1037,6 +1037,8 @@ public sealed class BankPaymentDecisionService(
         {
             if (!await SameAsBankAsync(receipt, tenant, choice.BankPaymentIds[0], candidates, actor, now, ct))
                 return ReceiptReply(PaymentDecisionOutcome.Conflict);
+            // Dekontun güncelleme anı kayıt anında: an kilitli okumadan önce alındı (B2).
+            StampPaymentsAtSave();
             await db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
             return ReceiptReply(PaymentDecisionOutcome.SameAsBank);
@@ -1052,6 +1054,8 @@ public sealed class BankPaymentDecisionService(
             if (state == BankQuestionState.Enabled) await CloseQuestionAsync(receipt, receiptCustomer, actor, now, ct);
             if (flagOn) await AllocateReceiptAsync(receipt, receiptCustomer, now, ct);
         }
+        // Onayın anı (ApprovedAt) kalır; güncelleme anı kayıt anında (B2): arada soru kapanışı ve tahsisin okumaları var.
+        StampPaymentsAtSave();
         await db.SaveChangesAsync(ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
         return ReceiptReply(PaymentDecisionOutcome.Decided);
@@ -2205,6 +2209,7 @@ public sealed class BankPaymentDecisionService(
             {
                 if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, licenseId, ct);
                 var result = fresh is not null ? await decide(fresh) : await missingDecide!();
+                StampPaymentsAtSave();
                 await db.SaveChangesAsync(ct);
                 if (transaction is not null) await transaction.CommitAsync(ct);
                 return result;
@@ -2222,6 +2227,23 @@ public sealed class BankPaymentDecisionService(
                 throw;
             }
         }
+    }
+
+    /// <summary>Ödemelerin güncelleme anı kayıt anında (son inceleme bulgusu B2; <see cref="ReverseSyncCursor"/>). Karar işlemleri
+    /// anı (<c>now</c>) başta alır; ardından kilitli okumalar (<c>UPDLOCK</c>, paylaşımlı karar kilidi) ve çok tablolu kayıt gelir. Ödemenin
+    /// <c>UpdatedAt</c>'i işlemin başındaki an olsaydı commit o andan kararlılık ufkundan (5 sn) sonra olduğunda satır WPF'in
+    /// <c>payments/since</c> imlecinin gerisine düşer, masaüstü değişikliği hiç görmezdi (karara bağlanmış dekonta bir daha dokunulmaz,
+    /// kendiliğinden onarılmaz). Kayıttan hemen önce izlenen her eklenmiş ya da değişmiş ödemenin <c>UpdatedAt</c>'i tek anla şimdi olur;
+    /// onayın ve reddin anı (<c>ApprovedAt</c>, <c>RejectedAt</c>), olayların anı ve öbür alanlar kararın anında kalır. Karar iskeleti
+    /// (<see cref="InDecisionTransactionAsync{T}"/>) ve banka lisansında dekont onayının işlemli kaydı
+    /// (<see cref="ApproveBankReceiptOnceAsync"/>) çağırır. Canlı iki yol (bankasız lisansın ve bayrağı kapalı, adaysız banka lisansının
+    /// dekont onayı) anı zaten kayıttan hemen önce alır, ona dokunulmaz.</summary>
+    private void StampPaymentsAtSave()
+    {
+        var at = DateTimeOffset.UtcNow;
+        foreach (var entry in db.ChangeTracker.Entries<Payment>())
+            if (entry.State is EntityState.Added or EntityState.Modified)
+                entry.Entity.UpdatedAt = at;
     }
 
     /// <summary>"Hayır" denmiş ya da onayı geri alınmış hareketlerin olayları (tasarım §3: reddedilen müşteri yeniden sorulmaz; ayrım

@@ -278,9 +278,10 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
             receiptBefore.RejectedAt = linked.CreatedAt;
             receiptBefore.RejectedByCustomerId = tenant.CustomerId;
             receiptBefore.RejectReason = SameReason;
-            receiptBefore.UpdatedAt = linked.CreatedAt;
-            closed.Should().BeEquivalentTo(receiptBefore, o => o.Excluding(p => p.License),
+            closed.Should().BeEquivalentTo(receiptBefore, o => o.Excluding(p => p.License).Excluding(p => p.UpdatedAt),
                 $"{hal}: dekont sabit gerekçeyle kapanır, onay alanları boş");
+            closed.UpdatedAt.Should().BeOnOrAfter(linked.CreatedAt,
+                $"{hal}: güncelleme anı kayıt anında damgalanır (B2), ret anı olayın anı");
             (await PaymentAsync(bank.Id)).Should().BeEquivalentTo(bankBefore, o => o.Excluding(p => p.License),
                 $"{hal}: banka ödemesi aynı");
             PushesFor(receipt.Id).Should().BeEmpty($"{hal}: ret push'u yok");
