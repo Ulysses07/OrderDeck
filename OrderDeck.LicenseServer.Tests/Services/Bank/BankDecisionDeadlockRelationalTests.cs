@@ -38,6 +38,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// kararın paylaşımlı uygulama kilidini özel ister; SQL Server "Evet"i kurban seçer ve işlemini (paylaşımlı kilit dahil) geri alır.
 /// Sunucunun geri aldığı işlemin atılması istisna fırlatmaz, yeniden deneme yeni işlemde başarır; log gerçek 1205'in sarılı geldiğini
 /// gösterir.</item>
+/// <item>Test yardımcısı (<see cref="SaveFailureLog"/>): (2)'nin deseninde düşen kaydın numarası sarılı biçimde de 1205.</item>
 /// </list>
 /// Bekleme <see cref="BlockedRequestProbe"/> ile, sabit süre yok; sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir.
 /// Testcontainers kullanır; CI ubuntu işinde koşar.
@@ -197,6 +198,32 @@ public sealed class BankDecisionDeadlockRelationalTests : IAsyncLifetime
         _factory.Deadlock.Injected.Should().Be(0, "kanca kurulmadı: 1205 sunucudan geldi");
         granted.Should().Be(1, "tutucu özel kilidi bekledikten sonra aldı: sunucu kurbanın işlemini paylaşımlı kilidiyle geri aldı");
         waited.Should().BeTrue("Evet tutucunun satır kilidinde bekledi");
+    }
+
+    /// <summary>(4) Test yardımcısı, son inceleme bulgusu B4: <see cref="SaveFailureLog"/> düşen kaydın SQL numarasını varsayılan yürütme
+    /// stratejisinin sardığı biçimde de yazar. (2)'nin deseni: uyuyan "Evet"in ilk kaydının banka satırı komutu kilitlenme kurbanı olur
+    /// (komut kancası, sunucuya gitmez); <c>SaveChangesFailed</c>'e gelen istisna <c>IOE → DbUpdateException → SqlException(1205)</c>.
+    /// Düşen tek kayıt 1205 taşır. Yardımcı yalnız doğrudan iç istisnaya bakınca numara boş kaydediliyordu (özeti 1205'i kaydettiğini
+    /// söylerken); sarılmayan 2601/2627/547'yi zaten yazıyordu (<c>PanelBankTransferConfirmConcurrencyTests</c>).</summary>
+    [Fact]
+    public async Task SaveFailureLog_yurutme_stratejisinin_sardigi_1205i_numarasiyla_kaydeder()
+    {
+        var (_, tenant, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var s = await SeedAsync(tenant, enabled: true);
+        (await GateAsync(s.LicenseId)).Should().Be(BankQuestionState.Enabled, "ön koşul: bayrak ve Since tohumlandı");
+        var tx = await AddAwaitingAsync(s.LicenseId, DateTimeOffset.UtcNow.AddHours(-3), 450m, proposed: s.Customer);
+        var failed = _factory.Failures.Numbers.Count;
+
+        _factory.Deadlock.Arm(DeadlockInjector.IsBankPaymentInsert, times: 1);
+        var reply = await ConfirmAsync(s, tx);
+        _factory.Deadlock.Disarm();
+
+        reply.Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: yeniden deneme yeni işlemde başardı");
+        _factory.Deadlock.Injected.Should().Be(1, "ön koşul: ilk kaydın banka satırı komutu kurban oldu");
+        TransferConflictLines(tx.Id).Should().ContainSingle().Which.Message.Should().Contain(WrappedDeadlock,
+            "ön koşul: 1205 varsayılan stratejinin sardığı biçimde geldi");
+        _factory.Failures.Numbers.Skip(failed).Should().Equal(new int?[] { 1205 },
+            "düşen kayıt, zincirdeki SqlException'ın numarasını taşır");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
@@ -435,15 +462,18 @@ public sealed class BankDecisionDeadlockRelationalTests : IAsyncLifetime
         }
     }
 
-    /// <summary>İlişkisel fabrika + komut kancası (uygulamanın her bağlamında; kurulmamışken şeffaf) + karar servisinin günlüğü.</summary>
+    /// <summary>İlişkisel fabrika + komut kancası (uygulamanın her bağlamında; kurulmamışken şeffaf) + düşen kayıtların SQL
+    /// numaraları (<see cref="SaveFailureLog"/>; boşken şeffaf) + karar servisinin günlüğü.</summary>
     private sealed class DeadlockFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public DeadlockInjector Deadlock { get; } = new();
 
+        public SaveFailureLog Failures { get; } = new();
+
         /// <summary>Çakışma satırları yalnız günlükte: <see cref="BankPaymentDecisionService"/>'in satırları.</summary>
         public LogRecorder<BankPaymentDecisionService> Log { get; } = new();
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Deadlock);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Deadlock, Failures);
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
