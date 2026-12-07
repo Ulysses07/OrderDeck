@@ -77,7 +77,9 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// çözümü hiçbir şey yazmaz, elle eşleme <see cref="MatchingStoppedMessage"/> fırlatır: saklı hareket işlenmez, IBAN öğrenilmez,
 /// LastConfirmedAt tazelenmez, verisi silinmiş bağlantıda gap birikmez. Bağlantısı hiç olmayan lisans bugünkü gibi. Kaldırma
 /// açık kalır (bağ siler), ama ardından yeniden hesap koşmaz: saklı hareketin açıklamasından ve IBAN hafızasından yeni öneri
-/// yazmak durdurulmuş bağlantının verisini işlemek olurdu. Satır öneri yok kalır, <see cref="UnmatchAsync"/> false döner.</para>
+/// yazmak durdurulmuş bağlantının verisini işlemek olurdu. Satır öneri yok kalır, <see cref="UnmatchAsync"/> false döner. Silinen
+/// bağdan türeyen karar katmanı önerilerinin boşalması (aşağıda, "Karar katmanı kilidi") durdurulmuş bağlantıda da koşar: yalnız
+/// türemiş veriyi boşaltır, hiçbir şey öğretmez ve saklı veriden öneri yazmaz (K-6'nın yasakladığı öğrenmedir).</para>
 /// <para><see cref="BankHasher"/> istemez: yalnız harekette ve hafızada saklı hash'leri karşılaştırır.</para>
 /// <para><b>Eşzamanlılık.</b> <see cref="PaymentMatch.UpdatedAt"/> eşzamanlılık jetonudur; her kayıtta DbContext ilerletir. Bir
 /// işlem okuduğu satır kaydetmeden önce değiştiyse (DbUpdateConcurrencyException: eşleştiricinin yeniden hesabı, başka bir
@@ -108,7 +110,9 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// kapsamın sonraki SaveChanges'i onu yeniden denemez. Hareketler izlenmeden okunur.</para>
 /// <para><b>IBAN hafızası eski havalelere de uygulanır.</b> Eşleştirici hafızayı yalnız hesap anında okur. Elle eşleme YENİ bir
 /// bağ yazınca ya da kaldırma bir bağı silince (öğretilmiş satır ya da süre geri çekmesinin silmesi), aynı lisans ve IBAN
-/// özetinin kararsız satırları hafızanın güncel haliyle yeniden hesaplanır (<see cref="ReevaluateUndecidedAsync"/>). Elle eşleme
+/// özetinin kararsız satırları hafızanın güncel haliyle yeniden hesaplanır (<see cref="ReevaluateUndecidedAsync"/>; karar
+/// katmanındaki satırlar yeniden hesaplanmaz, kaldırmanın sildiği bağdan türeyen önerileri kaldırmanın kaydında boşalır: aşağıda,
+/// "Karar katmanı kilidi"). Elle eşleme
 /// var olan bağı TAZELEYİNCE yalnız bağdan önce hesaplanmış kararsız satırlar (satırın jetonu bağın oluşturulmasından eski):
 /// bağ değişmez, ondan sonra hesaplananlar onu zaten gördü; bağ dekont onayıyla öğrenildiyse ya da bu kuraldan önce kurulduysa
 /// öncekiler taramayı beklemesin. Kararsız: öneri ya da öneri yok, karar anı ve dekont boş, karar katmanında değil (aşağıda);
@@ -139,7 +143,17 @@ public sealed record IbanConfirmOutcome(bool Taught, Guid? MemoryId, IbanMemoryS
 /// elle eşleneni değerlendirme kendi dalıyla karar katmanına alır, karar ve öğrettiği bağ kalır
 /// (<see cref="BankPaymentDecisionService"/>). Kaldırmadan sonraki yeniden hesap eşleştiricinin kilidine tabidir: kaldırmanın
 /// kaydından sonra satırı değerlendirme karar katmanına alırsa eşleştirici ona dokunmaz (değerlendirmenin hesabı kalır),
-/// <see cref="UnmatchAsync"/> yine true döner.</para>
+/// <see cref="UnmatchAsync"/> yine true döner. Kaldırma bir IBAN bağını sildiyse (öğretilmiş satır ya da süre geri çekmesinin silmesi)
+/// o bağdan türeyen karar katmanı önerileri ise kaldırmanın kaydında, aynı SaveChanges'te boşalır (son inceleme bulgusu C2; kontrolcü
+/// kararı: tasarım §3'ün dördüncü istisnasına yönetici kaldırması da girer, yalnız karar katmanı satırları; metni <c>docs(bank)</c>
+/// işinde): kayıttan sonraki yeniden hesap kilitli satıra dokunmaz, öneri kalsaydı bayat ekranın "Evet"i silinen bağın kişisine yanlış
+/// bir banka ödemesi yazardı. Kural karar servisinin geri almasınınkidir (<see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>,
+/// KVKK silmesinin öneri kuralı, yalnız önerili satırlar): özetin kaldırılan hareket dışındaki karar katmanı satırlarında önerilen
+/// kişinin kalan bağı yoksa soruda öneri boşalır, nedenler önerisiz alt kümeye iner, revizyon +1 (bayat "Evet" 409 <c>stale</c>);
+/// kararlı satırda yalnız öneri, IBAN desteği ve kanıt boşalır; kişi başka bir bağla destekleniyorsa öneri kalır. Süzgeç sorgudadır:
+/// kararsız satır bugünkü yolda kalır (kayıttan sonraki yeniden hesap), kural ona yazmaz; prod'da karar katmanı satırı yok, canlı
+/// davranış değişmez. Durdurulmuş bağlantıda da koşar (yukarıda, "Durdurulmuş bağlantı"). Eşzamanlı değerlendirmeye karşı kalan pencere
+/// <see cref="BankSubjectScrub.RewoundBondProposalsAsync"/>'te belgeli (kaldırma karar kilidini almaz).</para>
 /// <para><b>Kişi düzeyi karşılaştırma (tasarım §2.4; S2b).</b> Önerinin dekontun ya da elle eşlemenin müşterisini gösterip
 /// göstermediği satırın sürümüne bağlıdır (<see cref="PaymentMatch.MatcherVersion"/>, <see cref="SameProposalPersonAsync"/>): kişi
 /// düzeyi eşleştiricinin satırında (<see cref="PaymentMatcher.PersonLevelVersion"/>) aynı kişi yeter
@@ -462,7 +476,8 @@ public sealed class PaymentMatchReconciler
     /// <returns>true: öneri yeniden hesaplandı (ya da hareketin satırı yoktu; kaldırmanın kaydından sonra karar katmanına giren
     /// satırda eşleştirici satıra dokunmadan döner, yine true: sınıf özeti, "Karar katmanı kilidi"); false: kaldırma kaydedildi,
     /// öneri yeniden hesaplanmadı — hesap düştü ya da bağlantı eşleştirmeye kapalı (sınıf özeti). Kaldırma bir IBAN bağını sildiyse o
-    /// bağdan gelen öneriler de geri alınır; bunun düşmesi dönüşü değiştirmez (telafi taraması tamamlar).</returns>
+    /// bağdan gelen öneriler de geri alınır: karar katmanındakiler kaldırmanın kaydında boşalır (sınıf özeti, "Karar katmanı kilidi"),
+    /// kararsızlar kayıttan sonra yeniden hesaplanır; bunun düşmesi dönüşü değiştirmez (telafi taraması tamamlar).</returns>
     /// <exception cref="ObifinValidationException">Hareket bu lisansta yok; satır karar katmanında (<see cref="DecisionLayerMessage"/>,
     /// yeniden denemede de); iki denemede de çakışma; ya da yeniden denemede satırın insan kararı ilk denemenin gördüğünden farklı.
     /// Kaldırma kaydedildiyse fırlatılmaz.</exception>
@@ -473,8 +488,9 @@ public sealed class PaymentMatchReconciler
         if (!await RetryOnceAsync(() => UnmatchOnceAsync(licenseId, transactionId, by, attempts, ct), ct))
             throw new ObifinValidationException(ConflictMessage);
         var recomputed = attempts.Recompute is not { } tx || await RecomputeAfterUnmatchAsync(licenseId, tx, ct);
-        // Kaldırma bir bağı sildiyse o bağdan gelen öneriler geri alınır (sınıf özeti). Durdurulmuş bağlantıda koşmaz; düşerse
-        // telafi taraması ("iban-memory" kanıtlı, bağı olmayan satır) tamamlar.
+        // Kaldırma bir bağı sildiyse o bağdan gelen kararsız öneriler yeniden hesaplanır (sınıf özeti; karar katmanındakiler kaldırmanın
+        // kaydında boşaldı). Durdurulmuş bağlantıda koşmaz; düşerse telafi taraması ("iban-memory" kanıtlı, bağı olmayan satır)
+        // tamamlar.
         foreach (var hash in attempts.DeletedBonds)
             await TryReevaluateSameIbanAsync(licenseId, hash, transactionId, null, onlyComputedBeforeBond: false, ct);
         return recomputed;
@@ -610,9 +626,9 @@ public sealed class PaymentMatchReconciler
                     DataDestruction.Triggers.Retention, actor, ct))
                 attempts.DeletedBonds.Add(hash);
         }
+        var now = DateTimeOffset.UtcNow;
         if (match is not null)
         {
-            var now = DateTimeOffset.UtcNow;
             // Dekont ölçümde kalır (sınıf özeti; kural ReturnPaymentsToGapsAsync'te, hesap reddiyle ortak).
             if (match.PaymentId is { } paymentId) await ReturnPaymentsToGapsAsync(licenseId, [paymentId], ct);
             match.PaymentId = null; match.ActualWpfCustomerId = null; match.DecidedAt = null; match.IbanConfirmedAt = null;
@@ -624,6 +640,13 @@ public sealed class PaymentMatchReconciler
             match.SupportedByIbanMemory = false;
             match.UpdatedAt = now;
         }
+        // Silinen bağdan türeyen karar katmanı önerileri bu kayıtta boşalır (son inceleme bulgusu C2; sınıf özeti, "Karar katmanı
+        // kilidi"): kayıttan sonraki yeniden hesap kilitli satıra dokunmaz, bayat ekranın "Evet"i silinen bağın kişisine yanlış bir
+        // banka ödemesi yazardı. Yalnız karar katmanı satırları (süzgeç sorguda): kararsız satırları yeniden hesap düzeltir. Kaldırılan
+        // hareketin satırı seçilmez. Durdurulmuş bağlantıda da koşar: yalnız türemiş veriyi boşaltır, öğretmez (K-6). Yeniden denemede
+        // Discard bu satırları da ayırır (bütün PaymentMatch girdileri), deneme onları taze okur.
+        foreach (var deletedHash in attempts.DeletedBonds)
+            await BankSubjectScrub.RewoundBondProposalsAsync(_db, licenseId, deletedHash, tx.Id, now, decisionLayerOnly: true, ct);
         await _db.SaveChangesAsync(ct);
         // Kaydedildi: yeniden hesap bu denemenin dışında, UnmatchAsync'te koşar (sınıf özeti).
         attempts.Recompute = match is not null ? tx : null;
@@ -1177,7 +1200,8 @@ public sealed class PaymentMatchReconciler
     private readonly record struct HumanDecision(Guid? PaymentId, Guid? ActualWpfCustomerId, DateTimeOffset? DecidedAt);
 
     /// <summary>Kaldırmanın denemeleri arasında taşınan durum: ilk denemenin gördüğü insan kararı, kaydedilen denemenin
-    /// yeniden hesaplatacağı hareket (satırı yoksa null) ve sildiği IBAN bağlarının özetleri.</summary>
+    /// yeniden hesaplatacağı hareket (satırı yoksa null) ve sildiği IBAN bağlarının özetleri (denemenin içinde karar katmanı önerilerinin
+    /// boşalması, kayıttan sonra kararsız satırların yeniden hesabı onları okur).</summary>
     private sealed class UnmatchAttempts
     {
         public HumanDecision? Seen { get; set; }

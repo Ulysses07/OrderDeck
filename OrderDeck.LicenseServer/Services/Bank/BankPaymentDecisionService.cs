@@ -2037,7 +2037,7 @@ public sealed class BankPaymentDecisionService(
             .Distinct(StringComparer.Ordinal)
             .ToList();
         foreach (var hash in hashes)
-            await BankSubjectScrub.RewoundBondProposalsAsync(db, licenseId, hash, revertedTxId, now, ct);
+            await BankSubjectScrub.RewoundBondProposalsAsync(db, licenseId, hash, revertedTxId, now, decisionLayerOnly: false, ct);
     }
 
     /// <summary>"Evet"in banka satırı (sınıf özeti, "Evet"; tasarım §2.3, Karar 7), izleyiciye eklenmemiş. <c>ShipmentDirective</c>
