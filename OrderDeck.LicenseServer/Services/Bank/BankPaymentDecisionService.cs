@@ -288,8 +288,10 @@ public enum BankEvaluationOutcome
 /// <c>stopped</c>) dekontun kişisine tahsis (Karar 9), tahsis alan birimlerin kapsam jetonları okunan sürümden +1 (§5.3). Hepsi tek
 /// kayıtta. Yeniden denenebilir hata (<see cref="IsRetryable"/>) <c>not-pending</c> sayılmaz (§5.3, Karar 11 f): izleyici boşaltılır,
 /// dekont taze okunur, beklemede değilse <c>not-pending</c>, değilse bir kez daha; ikinci düşüş
-/// <see cref="PaymentDecisionOutcome.Conflict"/> (409 <c>stale</c>, 500 değil). Döngü dekont üzerinden kurulur (iskeletin hareket
-/// okuması yok); kayıt, işlem ve yeniden deneme kuralı iskeletinkidir.</para>
+/// <see cref="PaymentDecisionOutcome.Conflict"/> (409 <c>stale</c>, 500 değil). Soru kapanışının seçtiği sorunun hareketi, sorular
+/// okunduktan sonra silinmişse (silme yolları karar kilidini almaz; geri almanın aynı penceresi gibi) deneme
+/// <see cref="DbUpdateConcurrencyException"/> ile yeniden denenebilir çıkar: ikinci denemede soru hareketle silinmiştir, onay sürer.
+/// Döngü dekont üzerinden kurulur (iskeletin hareket okuması yok); kayıt, işlem ve yeniden deneme kuralı iskeletinkidir.</para>
 /// <para><b>Geri alma ve bağ kaldırma (tasarım §11.2, §11.3, §6 <c>revert</c>, §2.7; S3b planı Görev 12, Karar 13, 14, 16).</b>
 /// <see cref="RevertAsync"/> verilmiş kararı düzelten uçtur: üç hâlde de açık, kapısı yalnız banka lisansı (hâl okunmaz; prod'da
 /// karar katmanında satır yoktur, her çağrı yazımsız <c>stale</c> ya da 404 döner). İnsan kararlarının iskeleti ve sırası (işlem,
@@ -1116,8 +1118,10 @@ public sealed class BankPaymentDecisionService(
     /// ödeme dekont, gerçek müşteri dekontun kişisinin asıl kaydı, karar anı, durum, revizyon +1, yüzey; IBAN gölge öğrenmeyle
     /// (<see cref="LearnReceiptIbanAsync"/>: <c>HumanApproval</c>, dışlanan harekette yok; IBAN durumuna dokunulmaz); olay
     /// <see cref="BankDecisionActions.ReceiptClosed"/>. Satır izlenerek yazılır (jeton): uçuştaki "Evet" ya da başka dekont kaydı
-    /// düşürür. Önceki elle karar sarılmaz: açık sorunun karar anı hep boştur (S3a Karar 5), seçim onu da süzer. İzleyiciye
-    /// yazar.</summary>
+    /// düşürür. Önceki elle karar sarılmaz: açık sorunun karar anı hep boştur (S3a Karar 5), seçim onu da süzer. Sorunun hareketi
+    /// ayrı deyimde okunur: silme yolları (saklama işi, hesap reddi, "Kaldır ve sil") karar kilidini almaz, hareketi ve satırı arada
+    /// silip commit edebilir; RCSI'da hareket bulunamazsa <see cref="DbUpdateConcurrencyException"/> (geri almanın aynı penceresi gibi
+    /// yeniden denenebilir): çağıranın taze denemesinde soru hareketle silinmiştir. İzleyiciye yazar.</summary>
     /// <param name="customer">Dekontun kişisinin asıl kaydı (izlerin kuralıyla çözülmüş).</param>
     private async Task CloseQuestionAsync(Payment receipt, Guid customer, BankActor actor, DateTimeOffset now, CancellationToken ct)
     {
@@ -1135,7 +1139,9 @@ public sealed class BankPaymentDecisionService(
             if (await reconciler.HumanStatusAsync(row, customer, ct) is { ConfirmsProposal: true } human)
                 mine.Add((row, human.Status));
         if (mine is not [var (question, status)]) return;
-        var tx = await db.BankTransactions.AsNoTracking().FirstAsync(t => t.Id == question.BankTransactionId, ct);
+        var tx = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == question.BankTransactionId, ct)
+            ?? throw new DbUpdateConcurrencyException(
+                "Sorunun hareketi sorular okunduktan sonra silindi; dekont onayı taze okumayla yeniden kurulur.");
         if (await reconciler.AdminUnlinkedAsync(tx, ct)) return;
 
         question.Status = status;

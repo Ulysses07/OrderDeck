@@ -8,6 +8,8 @@ using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
@@ -34,9 +36,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// alınması (S3b planı Görev 14, Karar 17): (7) dekont tahsisinin geri alınması ile "Evet" ("Bu dekontu onayla") aynı kişi×kapsamın
 /// kayıt jetonunda çarpışır, iki sırada; (8) aynı <c>requestId</c>'li ikinci geri alma ilkinin commit'ini iki okuması arasında
 /// görürse 200 ve ilk yanıt, tek olay (Karar 17'nin sırası: önce tahsis satırı, sonra bu isteğin olayı). İnceleme bulgusu: (9) kilitli
-/// arama yalnız lisansın harekete bağlı ödemelerini okur, banka dışı onaylı dekontun satır kilidinde beklemez. Yarışlar sıraya
-/// dayanır (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile;
-/// sabit süre yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// arama yalnız lisansın harekete bağlı ödemelerini okur, banka dışı onaylı dekontun satır kilidinde beklemez. Son inceleme bulgusu:
+/// (10) soru kapanışında hareket iki okuma arasında silinirse panelin dekont onayı yeniden denenir, 204. Yarışlar sıraya dayanır
+/// (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>, işlem kancası), bekleme <see cref="BlockedRequestProbe"/> ile; sabit süre
+/// yok, sonuç önce, bekleme en sonda iddia edilir. Değerler üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -51,7 +54,10 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
 
     private readonly SqlServerContainerFixture _sql;
     private string _connStr = null!;
-    private RelationalApiFactory _factory = null!;
+
+    /// <summary>Uygulamanın her bağlamına bağlı okuma kancası (<see cref="ReadHookRelationalApiFactory.Queries"/>); kurulmamışken
+    /// şeffaftır.</summary>
+    private ReadHookRelationalApiFactory _factory = null!;
 
     /// <summary>Geçerli banka anahtarı (32 bayttan uzun), üretilir: bayraklı ve bağlantılı lisans <c>enabled</c> olur.</summary>
     private readonly BankOptions _bank = new() { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
@@ -64,13 +70,14 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _connStr = await _sql.CreateDatabaseAsync();
-        _factory = new RelationalApiFactory(_connStr);
+        _factory = new ReadHookRelationalApiFactory(_connStr);
         // Sunucu açılışı göçleri uygular; doğrudan bağlamlar aynı şemayı kullanır.
         _ = _factory.Services;
     }
 
     public Task DisposeAsync()
     {
+        _factory.Queries.Disarm();
         _factory.Dispose();
         return Task.CompletedTask;
     }
@@ -555,6 +562,52 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
         waited.Should().BeFalse("kilitli arama banka dışı onaylı dekontun satır kilidinde beklemedi");
     }
 
+    /// <summary>(10) Son inceleme bulgusu (uyuyan yüzey): soru kapanışı (Karar 11 e) açık soruları bir deyimde, seçilen sorunun
+    /// hareketini ayrı deyimde okur. Silme yolları (saklama işi, hesap reddi, "Kaldır ve sil") karar kilidini almaz: hareket ve satırı iki
+    /// okuma arasında başka bağlantıda silinip commit edilir, RCSI'da ikinci okuma hareketi bulamaz. Panelin dekont onayı (<c>enabled</c>
+    /// banka lisansı, dekontun kişisine önerili tek soru) bunu geri almanın aynı penceresi gibi yeniden denenebilir çakışma sayar
+    /// (Karar 11 f): izleyici boşaltılır, dekont taze okunur, ikinci denemede kapanacak soru yoktur (hareketle silindi), dekont düz
+    /// onaylanır: 204, <c>ReceiptHuman</c>, olay yok. Hareketin okuması <c>FirstAsync</c>'ken boş sonuç
+    /// <see cref="InvalidOperationException"/> atıyordu; <c>IsRetryable</c> onu tanımadığı için istek 500 alıyordu. Sıra
+    /// <see cref="ReadQueryHook"/> zinciriyle: silme, açık soruların okumasından sonraki ilk hareket okumasından hemen önce.</summary>
+    [Fact]
+    public async Task Soru_kapanisinda_hareket_iki_okuma_arasinda_silinirse_dekont_onayi_yeniden_denenir_204()
+    {
+        await RcsiShouldBeOnAsync();
+        var (_, tenant, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var s = await SeedAsync(ownerId: tenant);
+        (await GateAsync(s.LicenseId)).Should().Be(BankQuestionState.Enabled, "ön koşul: bayrak ve Since tohumlandı");
+        var now = DateTimeOffset.UtcNow;
+        var tx = await AddAwaitingAsync(s.LicenseId, now.AddHours(-3), 450m, proposed: s.Customer);
+        var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, 450m, now.AddHours(-2));
+        var questionsRead = false;
+        var deleted = false;
+        _factory.Queries.Arm(IsOpenQuestionsRead, () =>
+        {
+            questionsRead = true;
+            // Açık sorular bu komutla okunur; sıradaki hareket okumasından hemen önce silme yolu hareketi ve satırını siler.
+            _factory.Queries.Arm(sql => sql.Contains("FROM [BankTransactions]", StringComparison.Ordinal), async () =>
+            {
+                await DeleteTransactionAsync(tx.Id);
+                deleted = true;
+            });
+            return Task.CompletedTask;
+        });
+
+        var resp = await NewClient(jwt).PostAsync($"/api/panel/payments/{receipt.Id}/approve", null);
+        _factory.Queries.Disarm();
+
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
+        (questionsRead, deleted).Should().Be((true, true),
+            "silme açık soruların okumasından sonra, hareketin okumasından önce commit etti");
+        var approved = await PaymentAsync(receipt.Id);
+        (approved.Status, approved.ApprovalSource).Should().Be(
+            (PaymentStatus.Approved, (PaymentApprovalSource?)PaymentApprovalSource.ReceiptHuman), "ikinci deneme düz onayladı");
+        (await LicenseEventsAsync(s.LicenseId)).Should().BeEmpty("silinen soru kapanmaz: ReceiptClosed yazılmaz");
+        await using var verify = NewDb();
+        (await verify.BankTransactions.AsNoTracking().AnyAsync(t => t.Id == tx.Id)).Should().BeFalse("ön koşul: hareket silindi");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record Seeded(Guid OwnerId, Guid LicenseId, Guid Customer, Guid Other);
@@ -576,6 +629,32 @@ public sealed class ReceiptBankInteractionRelationalTests : IAsyncLifetime
     /// <summary>Önkoşul: aramanın ve kapanışın düz okumaları satır sürümlüdür; RCSI kapalı veritabanında test bir şey kanıtlamaz.</summary>
     private async Task RcsiShouldBeOnAsync() =>
         (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("önkoşul: veritabanında RCSI açık");
+
+    /// <summary>Lisansın gerçek soru hâli, uygulamanın banka ayarıyla (uç onu okur).</summary>
+    private async Task<BankQuestionState> GateAsync(Guid licenseId)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var bank = scope.ServiceProvider.GetRequiredService<IOptions<BankOptions>>().Value;
+        return (await BankQuestionGate.ReadAsync(scope.ServiceProvider.GetRequiredService<LicenseDbContext>(), licenseId, bank,
+            CancellationToken.None)).State;
+    }
+
+    /// <summary>Soru kapanışının açık soru okuması (önerisi olan satırlar, tutar ve pencere hareketlerin alt sorgusundan).</summary>
+    private static bool IsOpenQuestionsRead(string sql) =>
+        sql.Contains("FROM [PaymentMatches]", StringComparison.Ordinal)
+        && sql.Contains("[ProposedWpfCustomerId] IS NOT NULL", StringComparison.Ordinal)
+        && sql.Contains("[BankTransactions]", StringComparison.Ordinal);
+
+    /// <summary>Silme yolunun yerine (saklama işi, hesap reddi, "Kaldır ve sil" karar kilidini almaz): hareketi ve karar satırını
+    /// başka bağlantıda, tek işlemde siler ve commit eder.</summary>
+    private async Task DeleteTransactionAsync(Guid txId)
+    {
+        await using var db = NewDb();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        (await db.PaymentMatches.Where(m => m.BankTransactionId == txId).ExecuteDeleteAsync()).Should().Be(1);
+        (await db.BankTransactions.Where(t => t.Id == txId).ExecuteDeleteAsync()).Should().Be(1);
+        await transaction.CommitAsync();
+    }
 
     /// <summary>Karar servisinin "Evet"i verilen bağlamda (sahip, panel; seçim yok, dekont kolu yok).</summary>
     private Task<BankDecisionReply> ConfirmAsync(LicenseDbContext db, Seeded s, BankTransaction tx, Guid customer) =>
