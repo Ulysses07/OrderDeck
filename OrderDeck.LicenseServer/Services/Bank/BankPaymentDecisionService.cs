@@ -83,11 +83,12 @@ public enum BankEvaluationOutcome
 /// <para><b>Bir kez yeniden deneme, temiz izleyiciyle (Karar 3).</b> Tetikler: jeton çakışması, tekil indeks ihlali (2601/2627:
 /// hareket başına tek satır, filtreli <c>PaymentId</c>, gap, IBAN durumu, IBAN bağı, "Evet"in <c>ReferansNo</c>'su), 547 (sıfırlama
 /// hareketi sildi), kilit zaman aşımı (<see cref="BankDecisionBusyException"/>) ve kilitlenme kurbanı (1205; S3b planı Karar 4: "Evet"
-/// çok tablolu yazar; kayıttaki ya da kilitli okumadaki). İzleyici boşaltılır (<c>ChangeTracker.Clear</c>), hareket, hâl ve satır taze
-/// okunur, iş baştan kurulur; bağdaştırıcının iz atması olayı ve IBAN durumunu kapsamadığı için kullanılmaz. İkinci başarısızlıkta
-/// hiçbir şey yazılmaz, uyarı logu yalnız hareket Id'sini, hata türünü ve SQL numarasını taşır (§12; S3b planı Karar 4: numara
-/// kayıttaki kilitlenme kurbanını tekil indeks ihlalinden ayırır, tür adı ikisinde de <see cref="DbUpdateException"/>), satır
-/// <c>None</c> kalır ve taramanın 1b'si telafi eder (<see cref="BankEvaluationOutcome.GaveUp"/>). Başka her hata izleyici
+/// çok tablolu yazar; kayıttaki ya da kilitli okumadaki, varsayılan yürütme stratejisinin sardığı biçimde de: <see cref="IsRetryable"/>).
+/// İzleyici boşaltılır (<c>ChangeTracker.Clear</c>), hareket, hâl ve satır taze okunur, iş baştan kurulur; bağdaştırıcının iz atması
+/// olayı ve IBAN durumunu kapsamadığı için kullanılmaz. İkinci başarısızlıkta hiçbir şey yazılmaz, uyarı logu yalnız hareket Id'sini,
+/// hata türünü ve SQL numarasını taşır (§12; S3b planı Karar 4: numara kilitlenme kurbanını tekil indeks ihlalinden ayırır; tür adı
+/// varsayılan stratejide <see cref="InvalidOperationException"/>, sarmalamayan stratejide ikisinde de <see cref="DbUpdateException"/>),
+/// satır <c>None</c> kalır ve taramanın 1b'si telafi eder (<see cref="BankEvaluationOutcome.GaveUp"/>). Başka her hata izleyici
 /// boşaltılıp çağırana çıkar. Çağıranın bağlamında bekleyen değişiklik bulunmaz (sink alt kapsamı, tarama, istek kapsamı).</para>
 /// <para><b>Dallar (Karar 4), sırasıyla; ilk tutan karar verir.</b> (1) Satır karar katmanındaysa dokunulmaz (idempotens).
 /// (2) Dışlanan hareket (<see cref="PaymentMatcher.IsExcluded"/>: kod, yön, sıfır tutar ya da TL/TRY olmayan para birimi;
@@ -2635,18 +2636,28 @@ public sealed class BankPaymentDecisionService(
     private static BankDecisionReply Bare(BankDecisionReplyKind kind) => new(kind, null, null, null, null);
 
     /// <summary>Tek kayıtta yeniden denenebilir hata (Karar 3; S3b planı Karar 4): jeton, tekil indeks, 547, karar kilidi zaman aşımı
-    /// ya da kilitlenme kurbanı (1205; çok tablolu yazım: kayıttaki <see cref="DbUpdateException"/> ve kilitli okumanın çıplak
-    /// <see cref="SqlException"/>'ı).</summary>
-    private static bool IsRetryable(Exception ex) =>
+    /// ya da kilitlenme kurbanı (1205; "Evet" çok tablolu yazar, kilitli okuma da kurban olabilir). 1205'in biçimleri tek kuraldan,
+    /// <see cref="PersonBalance.IsDeadlock"/>'tan: varsayılan yürütme stratejisi (<c>UseSqlServer</c>, <c>EnableRetryOnFailure</c> yok)
+    /// 1205'i geçici hata sayıp <see cref="InvalidOperationException"/>'a sarar, kayıtta <c>IOE → DbUpdateException → SqlException</c>,
+    /// sorgu komutunda <c>IOE → SqlException</c>; satırlar okunurken (stratejinin dışı) çıplak <see cref="SqlException"/>, sarmalamayan
+    /// stratejide çıplak <see cref="DbUpdateException"/>. Yalnız sarılmamış biçimlere bakan süzgeç gerçek kilitlenmeyi yeniden denemez,
+    /// istek 500 alırdı (inceleme bulgusu). Öbür numaralar geçici sayılmaz, strateji onları sarmaz. Sunucu kurbanın işlemini geri
+    /// almıştır: çağıranların işlemi atması istisna fırlatmaz, yeniden deneme yeni işlem açar.
+    /// <para><b>Neden <c>public</c>:</b> sarılı biçim yalnız gerçek SQL Server hattında doğar; sınıflama saf fonksiyon olarak da
+    /// sınanır. Sunucu projesinde <c>InternalsVisibleTo</c> yok (kalıp <c>PanelNetgsmAccountController</c>'daki gibi).</para></summary>
+    public static bool IsRetryable(Exception ex) =>
         ex is DbUpdateConcurrencyException or BankDecisionBusyException
-            or DbUpdateException { InnerException: SqlException { Number: 2601 or 2627 or 547 or 1205 } }
-            or SqlException { Number: 1205 };
+            or DbUpdateException { InnerException: SqlException { Number: 2601 or 2627 or 547 } }
+        || PersonBalance.IsDeadlock(ex);
 
-    /// <summary>Hatanın SQL Server numarası (çıplak ya da kaydın iç istisnası), yoksa null: yalnız çakışma logu için.</summary>
-    private static int? SqlNumberOf(Exception ex) => ex switch
+    /// <summary>Hatanın SQL Server numarası (çıplak, kaydın iç istisnası ya da yürütme stratejisinin sardığı biçimde; bkz.
+    /// <see cref="IsRetryable"/>), yoksa null: yalnız çakışma logu için. Sarılı 1205 logda 1205 yazar, tür adı sarandır
+    /// (<see cref="InvalidOperationException"/>). <c>public</c>: <see cref="IsRetryable"/>'daki neden.</summary>
+    public static int? SqlNumberOf(Exception ex) => ex switch
     {
         SqlException sql => sql.Number,
         DbUpdateException { InnerException: SqlException inner } => inner.Number,
+        InvalidOperationException { InnerException: { } wrapped } => SqlNumberOf(wrapped),
         _ => null,
     };
 

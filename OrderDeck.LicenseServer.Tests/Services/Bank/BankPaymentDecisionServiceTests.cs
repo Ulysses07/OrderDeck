@@ -381,12 +381,18 @@ public sealed class BankPaymentDecisionServiceTests
         (await kit.EventsAsync()).Should().ContainSingle().Which.Surface.Should().Be(BankDecisionSurface.Sweep);
     }
 
-    /// <summary>Kilitlenme kurbanı (1205; S3b planı Karar 4, iskelet ortak): kayıttaki <c>DbUpdateException { Inner: 1205 }</c> ilk
-    /// değerlendirmede de <c>Unmatched → Awaiting</c>'de de bir kez yeniden denenir, ikincide hiçbir şey yazılmaz. İki yolun çakışma
-    /// logu (bilgi ve uyarı) SQL numarasını taşır: tür adı tekil indeks ihlalinde (2601/2627), 547'de ve kayıttaki 1205'te aynıdır
-    /// (<c>DbUpdateException</c>), 1205'i onlardan yalnız numara ayırır. İleti ve istisna yazılmaz (tasarım §12).</summary>
-    [Fact]
-    public async Task Kilitlenme_kurbani_1205_iki_degerlendirme_yolunda_yeniden_denenir_log_SQL_numarasini_tasir()
+    /// <summary>Kilitlenme kurbanı (1205; S3b planı Karar 4, iskelet ortak), kayıttaki iki biçimiyle: prod'un varsayılan yürütme
+    /// stratejisinin sardığı <c>InvalidOperationException → DbUpdateException { Inner: 1205 }</c> (<c>sarili</c>; inceleme bulgusu:
+    /// süzgeç bu biçimi tanımıyordu) ve sarmalamayan stratejinin <c>DbUpdateException { Inner: 1205 }</c>'i (<c>ciplak</c>). İkisi de
+    /// ilk değerlendirmede de <c>Unmatched → Awaiting</c>'de de bir kez yeniden denenir, ikincide hiçbir şey yazılmaz. İki yolun
+    /// çakışma logu (bilgi ve uyarı) hata türünü ve SQL numarasını taşır: çıplak biçimde tür adı tekil indeks ihlalinde (2601/2627) ve
+    /// 547'de de aynıdır (<c>DbUpdateException</c>), 1205'i onlardan numara ayırır; sarılı biçimde numara iç istisnadan okunur.
+    /// İleti ve istisna yazılmaz (tasarım §12). InMemory'de strateji sarmaz, sarılı biçim kancadan hazır gelir; gerçek strateji hattı
+    /// <see cref="BankDecisionDeadlockRelationalTests"/>'te.</summary>
+    [Theory]
+    [InlineData("sarili")]
+    [InlineData("ciplak")]
+    public async Task Kilitlenme_kurbani_1205_iki_degerlendirme_yolunda_yeniden_denenir_log_SQL_numarasini_tasir(string bicim)
     {
         var now = DateTimeOffset.UtcNow;
         using var kit = new Kit();
@@ -398,8 +404,10 @@ public sealed class BankPaymentDecisionServiceTests
         // Bağ sonradan gelir: yeniden değerlendirme öneri bulur, satırı soruya döndürüp olay yazmak ister.
         kit.AddBond(customer, hash, IbanMemorySource.BankConfirm);
         var rows = await kit.RowsAsync();
-        var deadlocks = new ConcurrencyConflicts(times: 4, () => new DbUpdateException("test: kilitlenme kurbanı",
-            SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim.")));
+        Func<Exception> save = () => new DbUpdateException("test: kilitlenme kurbanı",
+            SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim."));
+        var deadlocks = new ConcurrencyConflicts(times: 4,
+            bicim == "sarili" ? () => new InvalidOperationException("test: geçici hata", save()) : save);
         var log = new StateRecorder<BankPaymentDecisionService>();
 
         await using (var sp = kit.Provider(s => s.AddSingleton<ILogger<BankPaymentDecisionService>>(log), deadlocks))
@@ -426,7 +434,7 @@ public sealed class BankPaymentDecisionServiceTests
                 .Select(id => new Dictionary<string, object?>
                 {
                     ["TransactionId"] = id,
-                    ["ErrorType"] = nameof(DbUpdateException),
+                    ["ErrorType"] = bicim == "sarili" ? nameof(InvalidOperationException) : nameof(DbUpdateException),
                     ["SqlNumber"] = 1205,
                 }), o => o.WithStrictOrdering());
     }

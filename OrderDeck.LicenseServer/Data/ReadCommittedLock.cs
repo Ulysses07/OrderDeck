@@ -30,7 +30,8 @@ namespace OrderDeck.LicenseServer.Data;
 /// karar işleminin içinde okur: paylaşımlı banka karar kilidinden (<see cref="Services.Bank.BankDecisionAppLock"/>) sonra,
 /// kendi yazımlarından önce; beklerken yalnız o kilidi tutar. Döngü kurulmaz: bu kaynağı alan her yol (karar yazarları
 /// paylaşımlı, gölge sıfırlaması özel) onu işleminin başında, hiçbir şey yazmadan alır. Kilitlenme yine de olursa karar servisi
-/// 1205'i yeniden denenebilir sayar ve bir kez daha dener.</para>
+/// 1205'i, varsayılan yürütme stratejisinin <see cref="InvalidOperationException"/>'a sardığı biçimde de, yeniden denenebilir sayar
+/// ve bir kez daha dener (<see cref="Services.Bank.BankPaymentDecisionService.IsRetryable"/>).</para>
 /// </summary>
 public static class ReadCommittedLock
 {

@@ -378,18 +378,26 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
     /// <summary>Yeniden denenebilir hata <c>not-pending</c> sayılmaz (tasarım §5.3; S3b planı Karar 11 f): banka lisansında (bayrak
     /// kapalıyken, prod'daki gibi, ve <c>enabled</c>) dekont onayının kaydı jeton çakışması, 2601 ya da 1205 ile düşerse izleyici
     /// temizlenir ve dekont taze okunur. Dekont hâlâ bekliyorsa bir kez daha denenir: bir düşüşte 204 (<c>ReceiptHuman</c>), iki
-    /// düşüşte 409 <c>stale</c>, hiçbir şey yazılmaz; dekont arada başka kararla kapandıysa 409 <c>not-pending</c>. 500 yok.</summary>
+    /// düşüşte 409 <c>stale</c>, hiçbir şey yazılmaz; dekont arada başka kararla kapandıysa 409 <c>not-pending</c>. 500 yok. 1205 iki
+    /// biçimde: sarmalamayan stratejinin <c>DbUpdateException</c>'ı ve prod'un varsayılan yürütme stratejisinin onu sardığı
+    /// <c>InvalidOperationException</c> (<c>1205-sarili</c>; inceleme bulgusu: süzgeç bu biçimi tanımıyordu, istek 500 alıyordu).
+    /// InMemory'de strateji sarmaz, sarılı biçim kancadan hazır gelir; gerçek strateji hattı
+    /// <see cref="Services.Bank.BankDecisionDeadlockRelationalTests"/>'te.</summary>
     [Theory]
     [InlineData("jeton")]
     [InlineData("2601")]
     [InlineData("1205")]
+    [InlineData("1205-sarili")]
     public async Task Jeton_cakismasi_not_pending_sayilmaz_dekont_beklemedeyse_bir_kez_daha_ikincide_409_stale(string hata)
     {
+        Func<Exception> deadlock = () =>
+            new DbUpdateException("test: kilitlenme kurbanı", SqlExceptionFactory.Create(1205, "test: kilitlenme"));
         Func<Exception> error = hata switch
         {
             "jeton" => () => new DbUpdateConcurrencyException("test: jeton çakışması"),
             "2601" => () => new DbUpdateException("test: tekil indeks", SqlExceptionFactory.Create(2601, "test: tekil indeks")),
-            _ => () => new DbUpdateException("test: kilitlenme kurbanı", SqlExceptionFactory.Create(1205, "test: kilitlenme")),
+            "1205" => deadlock,
+            _ => () => new InvalidOperationException("test: geçici hata", deadlock()),
         };
         var tenant = await TenantAsync();
         foreach (var hal in new[] { Off, Enabled })
