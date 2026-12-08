@@ -16,6 +16,7 @@ using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
@@ -1069,6 +1070,50 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (await EventsAsync(late.Id)).Should().BeEmpty();
     }
 
+    /// <summary>Kargo koşucusunun commit sonrası tetiği (tasarım §4.6.1-4; S3d planı Görev 7, Karar 7): "Evet"in nedensiz
+    /// (<c>Waiting</c>) adımları commit'ten sonra tek Hangfire işine (<c>PaymentShipmentStepJob.RunStepsAsync</c>, adım Id'leriyle)
+    /// kuyruklanır: kişinin IG ve TT satırının iki adımı tek işte. Yinelenen istek (aynı <c>requestId</c>, ilk yanıt) yeniden kuyruğa
+    /// almaz; karar bekleyen adım (<c>NeedsDecision</c>: istek seçilmedi, <c>OrderSetUnknown</c>) koşucuya gitmez.</summary>
+    [Fact]
+    public async Task Evet_commit_sonrasi_nedensiz_adimlari_kuyruga_alir_yinelenen_istekte_ve_NeedsDecisionda_almaz()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = await AddCustomerAsync(license, "instagram", c => c.GroupId = group);
+        var tt = await AddCustomerAsync(license, "tiktok", c => c.GroupId = group);
+        var stream = await AddStreamAsync(license, now.AddHours(-6));
+        var igOrder = await AddOrderAsync(license, ig, stream, 100m);
+        var ttOrder = await AddOrderAsync(license, tt, stream, 150m);
+        var lease = await AddRecordAsync(license, ig, SessionScope(stream), [igOrder, ttOrder], now.AddHours(-5), members: [ig, tt]);
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2), 250m);
+        var requestId = Guid.NewGuid();
+        var body = ConfirmBody(ig, 1, requestId, requests: [new RecordToken(lease, 1)]);
+
+        var first = await ConfirmOkAsync(tenant.Client, tx.Id, body);
+
+        var payment = (await BankPaymentsAsync(tx.Id)).Should().ContainSingle().Subject;
+        var steps = await StepsAsync(payment.Id);
+        steps.Select(s => (s.State, s.Reason)).Should().Equal(
+            new[] { (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null),
+                (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null) },
+            "ön koşul: IG ve TT satırının iki nedensiz adımı");
+        var ids = steps.Select(s => s.Id).ToList();
+        StepRuns(ids).Should().ContainSingle("commit'ten sonra tek iş").Which.Should().BeEquivalentTo(ids, "adımların ikisi de işte");
+
+        (await ConfirmOkAsync(tenant.Client, tx.Id, body)).Should().Be(first, "yinelenen istek ilk yanıtı alır");
+        StepRuns(ids).Should().ContainSingle("yinelenen istek yeniden kuyruğa almaz");
+
+        var unselected = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
+        await ConfirmOkAsync(tenant.Client, unselected.Id, ConfirmBody(ig, 1));
+        var asking = (await StepsAsync((await BankPaymentsAsync(unselected.Id)).Single().Id)).Should().ContainSingle().Subject;
+        (asking.State, asking.Reason).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown), "ön koşul");
+        StepRuns([asking.Id]).Should().BeEmpty("karar bekleyen adım koşucuya gitmez");
+    }
+
     /// <summary>"Bu dekontu onayla" (tasarım §4.4 "Evet" sayfası; S3b planı Görev 9, Karar 10, 2, 26): bekleyen aday dekont için yeni
     /// satır yazılmaz. Dekont onaylanır (<c>BankHuman</c>, onayın anı, onaylayan kiracı; personelde personel) ve harekete bağlanır;
     /// müşterisine (türetme kuralının alanı; burada kişinin TT satırı) dokunulmaz. Karar satırı <c>Approved</c>, ödemesi dekont,
@@ -1969,6 +2014,20 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             job is not null && job.Type == typeof(PaymentMatchReconcileJob) && job.Args.Contains((object)paymentId);
         return monitoring.ScheduledJobs(0, 1000).Count(j => ForPayment(j.Value.Job))
                + monitoring.EnqueuedJobs("default", 0, 1000).Count(j => ForPayment(j.Value.Job));
+    }
+
+    /// <summary>Kuyruktaki kargo koşucusu işlerinin (<c>PaymentShipmentStepJob.RunStepsAsync</c>) adım Id'leri: verilen adımlardan
+    /// birini taşıyanlar, iş başına bir dizi.</summary>
+    private List<Guid[]> StepRuns(IReadOnlyCollection<Guid> stepIds)
+    {
+        var monitoring = _factory.Services.GetRequiredService<JobStorage>().GetMonitoringApi();
+        return monitoring.EnqueuedJobs("default", 0, 1000)
+            .Select(j => j.Value.Job)
+            .Where(job => job is not null && job.Type == typeof(PaymentShipmentStepJob)
+                          && job.Method.Name == nameof(PaymentShipmentStepJob.RunStepsAsync))
+            .Select(job => (Guid[])job.Args[0])
+            .Where(ids => ids.Any(stepIds.Contains))
+            .ToList();
     }
 
     private async Task<Guid> AddStreamAsync(Guid license, DateTimeOffset startedAt)

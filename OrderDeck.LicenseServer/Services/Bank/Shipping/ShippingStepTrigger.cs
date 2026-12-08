@@ -1,0 +1,40 @@
+using Hangfire;
+
+namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
+
+/// <summary>
+/// Kargo koşucusunun commit sonrası tetiği (banka havalesi spec'i 2026-10-10 §4.6.1-4; S3d planı Görev 7, Karar 7): adımı yazan
+/// kayıt commit edildikten sonra adım Id'lerini Hangfire kuyruğuna alır
+/// (<see cref="PaymentShipmentStepJob.RunStepsAsync"/>; Hangfire'ın DI kapsamında koşar). İstek içinde koşucu çağrılmaz: yanıt
+/// <c>ship</c> kilidinin beklemesine bağlanmaz; <c>Testing</c>'de Hangfire sunucusu yok, kuyruktaki iş koşmaz (testler koşucuyu
+/// doğrudan çağırır). Bugünkü çağıran "Evet"tir (<see cref="BankPaymentDecisionService.ConfirmAsync"/>: yalnız yeni yazımda,
+/// nedensiz <c>Waiting</c> adımlar).
+/// <para><b>Kuyruğa alınamazsa</b> (Hangfire deposu yazılamadı) hata yutulur ve günlüğe yazılır: karar commit edilmiştir, geri
+/// alınmaz; adım vadesi gelmiş <c>Waiting</c> olarak durur, 5 dakikalık iş (<see cref="PaymentShipmentStepJob.RunAsync"/>) onu alır.
+/// Günlük yalnız sayı, adım Id'si, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir.</para>
+/// </summary>
+public sealed class ShippingStepTrigger(IBackgroundJobClient jobs, ILogger<ShippingStepTrigger> log)
+{
+    /// <summary>Adımları tek Hangfire işinde koşucuya verir (sınıf özeti); boşsa hiçbir şey yapmaz. Hata çağırana çıkmaz.</summary>
+    /// <param name="stepIds">Commit edilmiş adımların Id'leri (yinelenen bir kez).</param>
+    public void Enqueue(IReadOnlyCollection<Guid> stepIds)
+    {
+        if (stepIds.Count == 0) return;
+
+        // Hangfire arayüz tipini açamaz: işin girdisi dizidir.
+        var ids = stepIds.Distinct().ToArray();
+        try
+        {
+            jobs.Enqueue<PaymentShipmentStepJob>(j => j.RunStepsAsync(ids, CancellationToken.None));
+        }
+        catch (Exception ex)
+        {
+            // Mesaj DEĞİL yalnız tür adı ve SQL numarası (karar servisinin commit sonrası kuralı).
+            log.LogWarning(
+                "Kargo tetiği: {Count} adım kuyruğa alınamadı ({Error}, sql={SqlNumber}); karar kalıcı, 5 dakikalık iş ({JobId}) " +
+                "vadesi gelen adımı alır — adımlar={StepIds}",
+                ids.Length, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex), PaymentShipmentStepJob.JobId,
+                string.Join(",", ids));
+        }
+    }
+}

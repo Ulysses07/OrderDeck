@@ -376,6 +376,11 @@ public class Program
         // dosyasına bağlar; satış senkronunun ortak çekirdeklerini (ShipmentBindCore, ShipmentDecisionCore) komut hattı dışında
         // kullanır. Soruların bayrağına, banka anahtarına ve bağlantıya bakmaz: BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepRunner>();
+        // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-4/5, §14; S3d): vadesi gelen adımları koşucuya
+        // verir, kapanmış dosyada karar sorusunu kaldırır, bir günü geçen adımı yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.
+        // Commit sonrası tetik (S3d Karar 7) adımları Hangfire kuyruğuna alır; alamazsa log, iş telafi eder. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob>();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepTrigger>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
         // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferReader>();
@@ -1199,6 +1204,10 @@ public class Program
             // ScheduleSalesSyncJobs'ta.
             ScheduleSalesSyncJobs(manager, scope.ServiceProvider.GetRequiredService<IBackgroundJobClient>());
 
+            // Kargo adımının 5 dakikalık işi (1-59/5) ve günlük uyarısı (05:23 UTC): banka anahtarından ve soru bayrağından bağımsız
+            // kaydolur; takvim ve gerekçe ScheduleShippingStepJobs'ta.
+            ScheduleShippingStepJobs(manager);
+
             // Ortak bakiye denetimi (04:58 UTC): takvim ve gerekçe SchedulePersonBalanceJobs'ta.
             SchedulePersonBalanceJobs(manager);
 
@@ -1430,6 +1439,31 @@ public class Program
             OrderDeck.LicenseServer.Services.Sync.SalesCommandLogRetentionJob.JobId,
             j => j.RunAsync(CancellationToken.None),
             OrderDeck.LicenseServer.Services.Sync.SalesCommandLogRetentionJob.Cron);
+    }
+
+    /// <summary>
+    /// Kargo adımının Hangfire takvimi (banka havalesi spec'i 2026-10-10 §4.6.1-4/5, §14 "Gözlem", §2.7; S3d planı Görev 7, Karar 25,
+    /// 26; saatler UTC).
+    /// <para><c>shipping-steps</c> 5 dakikada bir, dakika 1, 6, 11, … 56'da (<c>1-59/5</c>): 5 dakikalık ızgaranın (obifin-poll,
+    /// SMS ve İYS işleri) ve saatlik :02, :07, :13, :25 işlerinin dışında; günlük işlerin dakikalarına da (03:00–03:50, 04:xx, 05:17)
+    /// denk gelmez. Commit sonrası tetiğin kaçırdığı, yayın devrini bekleyen (sıradaki deneme +4 dk: bir sonraki tıkta vadeli, S3d Karar
+    /// 8), mod Off'ta bekleyen, deneme sınırı aşılmış ve geri alınan adımları ve kapanmış dosyadaki karar sorusunu işler.</para>
+    /// <para><c>shipping-steps-alert</c> günde bir, 05:23'te: yayın penceresi (TR 20:00–01:00) dışında, 05:17 hizmet sonu silmesinden
+    /// sonra; 05:20/05:25 ızgarasına ve 05:21/05:26 kargo tıklarına denk gelmez. Bir günü geçen adımı yöneticiye yazar (Karar 25).</para>
+    /// <para>Kayıt banka anahtarından ve soru bayrağından bağımsızdır (<see cref="ScheduleBankJobs"/>'ın anahtar dalının dışında; §2.7):
+    /// koşucu onaylanmış ya da geri alınmış ödemenin adımını her durumda bitirir, süresi dolmuş lisansın adımı da işlenir. Açılışta
+    /// kuyruğa alınmaz: vadesi gelen adımı ilk tık alır. Adım yokken iş boş tabloyu filtreli indeksle tarar, uyarı e-posta göndermez.</para>
+    /// </summary>
+    public static void ScheduleShippingStepJobs(IRecurringJobManager manager)
+    {
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob>(
+            OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob.JobId,
+            j => j.RunAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob.Cron);
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob>(
+            OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob.AlertJobId,
+            j => j.AlertAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob.AlertCron);
     }
 
     /// <summary>
