@@ -930,8 +930,9 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
     /// Aynı müşteride önce <c>Reverting</c> (§4.6.1-4; plan Görev 8 Step 3): koşucu bir <c>Waiting</c> adımdan önce aynı asıl
     /// müşterinin <c>Reverting</c> adımlarını veritabanından okur (tetik yalnız yeni adımı verse, vadeleri gelmemiş olsa da) ve ayrı
     /// işlemde önce onları koşar: eski adımın bağı yeni adıma geçer, yeni adım <c>NothingToBind</c>'e düşmeden kendi bağıyla
-    /// <c>Bound</c>. Eski adım bitmezse (deneme düşmesi: yarış kancası kapanışın kaydını jetonla düşürür) yeni adım o koşuda bağlamaz,
-    /// sıradaki denemesi 4 dk sonra; eski adım bitince yeni adım bağlanır.
+    /// <c>Bound</c>. Eski adım bitmezse (deneme düşmesi: yarış kancası kapanışın kaydını jetonla düşürür) yeni adım o koşuda bağlamaz
+    /// ve koşusu sayılır (kontrolcü kararı 2, Karar 9'a ek): deneme sayısı 1, neden değişmez, sıradaki denemesi 4 dk sonra, sonuç
+    /// <see cref="StepRunOutcome.Retried"/>; eski adım bitince yeni adım bağlanır, deneme 0.
     /// </summary>
     [Fact]
     public async Task Waiting_adimdan_once_ayni_musterinin_Reverting_adimi_kosar_bitmezse_dort_dakika_bekler()
@@ -984,27 +985,86 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
             _factory.Hook.Disarm();
         }
 
-        deferred.Should().Be(StepRunOutcome.Waiting, "eski adım bitmedi: yeni adım bu koşuda bağlamaz");
+        deferred.Should().Be(StepRunOutcome.Retried, "eski adım bitmedi: yeni adım bu koşuda bağlamaz, koşusu sayılır");
         (await RunnerSeed.LoadStepAsync(kit, stuck.Step)).Should().BeEquivalentTo(new
         {
             State = PaymentShipmentStepState.Reverting, Attempts = 1,
         }, "eski adımın denemeleri düştü, sayıldı");
         var deferredStep = await RunnerSeed.LoadStepAsync(kit, waiting);
-        (deferredStep.State, deferredStep.Reason, deferredStep.Version).Should().Be(
-            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, waitingBefore.Version + 1));
+        (deferredStep.State, deferredStep.Reason, deferredStep.Attempts, deferredStep.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, 1, waitingBefore.Version + 1),
+            "ertelenen adımın koşusu sayıldı, neden değişmedi");
         deferredStep.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.RetryDelay)
             .And.BeOnOrBefore(after + PaymentShipmentStepRunner.RetryDelay);
         deferredStep.Orders.Single().BoundShipmentId.Should().BeNull("bağlamadı");
 
         (await RunAsync(waiting)).Should().Be(StepRunOutcome.Bound, "eski adım bitince yeni adım bağlanır");
         (await RunnerSeed.LoadStepAsync(kit, stuck.Step)).State.Should().Be(PaymentShipmentStepState.Closed);
+        (await RunnerSeed.LoadStepAsync(kit, waiting)).Attempts.Should().Be(0, "başarıda deneme 0");
+    }
+
+    /// <summary>
+    /// Geri alınan adımın ardında ertelenen adım da sayılır (kontrolcü kararı 2, Karar 9'a ek): eski adım deneme düşmesiyle bitmezse
+    /// ertelenen <c>Waiting</c> adımın koşusu deneme sınırının kuralıyla sayılır; on ikinci sayımda neden <c>RetryExhausted</c>,
+    /// sıradaki deneme 1 sa sonra, sonuç <see cref="StepRunOutcome.Exhausted"/>. Adım bekleyen sayılır (listede ve günlük uyarıda
+    /// görünür), bağlamaz; eski bağ yerinde kalır.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_musterinin_Reverting_adimi_bitmezse_ertelenen_adim_12de_RetryExhausted_bekler()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var customer = RunnerSeed.NewCustomer();
+        var stuck = await BoundAsync(kit, customer, session, null, 100m);
+        await RevertStepsAsync(kit, stuck.Payment);
+        var waiting = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), customer,
+            [new(stuck.Orders[0], 100m)], s => s.Attempts = PaymentShipmentStepRunner.ExhaustAfter - 1);
+        var waitingBefore = await RunnerSeed.LoadStepAsync(kit, waiting);
+        void Arm() => _factory.Hook.Once(context =>
+        {
+            Arm();
+            return context.ChangeTracker.Entries<PaymentShipmentStep>()
+                .Any(e => e.Entity.Id == stuck.Step && e.Entity.State == PaymentShipmentStepState.Closed)
+                ? throw new DbUpdateConcurrencyException("Eşzamanlı yazım (test kancası).")
+                : Task.CompletedTask;
+        });
+        Arm();
+        StepRunOutcome outcome;
+        DateTimeOffset before, after;
+        try
+        {
+            before = DateTimeOffset.UtcNow;
+            outcome = await RunAsync(waiting);
+            after = DateTimeOffset.UtcNow;
+        }
+        finally
+        {
+            _factory.Hook.Disarm();
+        }
+
+        outcome.Should().Be(StepRunOutcome.Exhausted, "eski adım bitmedi; ertelenen adımın on ikinci sayımı");
+        (await RunnerSeed.LoadStepAsync(kit, stuck.Step)).Should().BeEquivalentTo(new
+        {
+            State = PaymentShipmentStepState.Reverting, Attempts = 1,
+        }, "eski adımın denemeleri düştü, sayıldı");
+        var exhausted = await RunnerSeed.LoadStepAsync(kit, waiting);
+        (exhausted.State, exhausted.Reason, exhausted.Attempts, exhausted.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)PaymentShipmentStepReason.RetryExhausted,
+                PaymentShipmentStepRunner.ExhaustAfter, waitingBefore.Version + 1));
+        exhausted.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.ExhaustedDelay)
+            .And.BeOnOrBefore(after + PaymentShipmentStepRunner.ExhaustedDelay);
+        PaymentShipmentStepRules.IsPending(exhausted).Should().BeTrue(
+            "Waiting + RetryExhausted bekleyen sayılır (§4.6.3): listede ve günlük uyarıda görünür");
+        exhausted.Orders.Single().BoundShipmentId.Should().BeNull("bağlamadı");
+        (await kit.OrderAsync(stuck.Orders[0])).ShipmentId.Should().Be(stuck.File, "eski bağ yerinde kalır");
     }
 
     /// <summary>
     /// Aynı müşteride önce <c>Reverting</c>, mod Off (§4.6.1-4, §4.6.1-7): eski adım önce koşar ve <c>Reverting</c>/<c>ModeOff</c> ile
     /// bekler; ardındaki <c>Waiting</c> adım o koşuda bağlamaz ve kendi denemesi koşmasa da <c>ModeOff</c> ile bekler (adım
     /// <c>ModeOff</c> ile listede kalır: bekleyen sayılır, iş masaüstünde "Elle gir" ile yapılır), sıradaki deneme 4 dk sonra, jeton
-    /// + 1. Mod On'a dönünce eski adım önce kapanır, bağ yeni adıma geçer, neden kalkar.
+    /// + 1; koşusu sayılmaz (deneme sayısı 0: kontrolcü kararı 2'nin mod Off istisnası). Mod On'a dönünce eski adım önce kapanır, bağ
+    /// yeni adıma geçer, neden kalkar.
     /// </summary>
     [Fact]
     public async Task Mod_Offta_ayni_musterinin_Reverting_adiminin_ardindaki_Waiting_adim_ModeOff_bekler()
@@ -1028,8 +1088,8 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
             State = PaymentShipmentStepState.Reverting, Reason = (PaymentShipmentStepReason?)PaymentShipmentStepReason.ModeOff,
         }, "eski adım önce koştu, mod Off'ta bekler");
         var waiting = await RunnerSeed.LoadStepAsync(kit, fresh);
-        (waiting.State, waiting.Reason, waiting.Version).Should().Be((PaymentShipmentStepState.Waiting,
-            (PaymentShipmentStepReason?)PaymentShipmentStepReason.ModeOff, freshBefore.Version + 1));
+        (waiting.State, waiting.Reason, waiting.Attempts, waiting.Version).Should().Be((PaymentShipmentStepState.Waiting,
+            (PaymentShipmentStepReason?)PaymentShipmentStepReason.ModeOff, 0, freshBefore.Version + 1), "mod Off'ta koşu sayılmaz");
         waiting.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.RetryDelay)
             .And.BeOnOrBefore(after + PaymentShipmentStepRunner.RetryDelay);
         PaymentShipmentStepRules.IsPending(waiting).Should().BeTrue(
@@ -1047,9 +1107,9 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
     /// <summary>
     /// Aynı müşteride önce <c>Reverting</c>, kalıcı hata (kontrolcü kararı, Karar 9'a ek): eski adımın koşusu yeniden denenemeyen
     /// istisnayla düşerse (yarış kancası kapanışın kaydını <see cref="InvalidOperationException"/> ile düşürür; deneme sayısının ve
-    /// ertelemenin küçük kayıtları geçer) eski adımın koşusu sayılır, ardındaki <c>Waiting</c> adım o koşuda bağlamaz, sıradaki
-    /// denemesi 4 dk sonra (jeton + 1, neden değişmez), sonra özgün istisna aynen yeniden fırlar (işin adım yalıtımı onu loglar). Eski
-    /// adım bitince yeni adım bağlanır.
+    /// ertelemenin küçük kayıtları geçer) eski adımın koşusu sayılır, ardındaki <c>Waiting</c> adım o koşuda bağlamaz, onun koşusu da
+    /// sayılır (kontrolcü kararı 2: deneme sayısı 1, sıradaki denemesi 4 dk sonra, jeton + 1, neden değişmez), sonra özgün istisna
+    /// aynen yeniden fırlar (işin adım yalıtımı onu loglar). Eski adım bitince yeni adım bağlanır.
     /// </summary>
     [Fact]
     public async Task Ayni_musterinin_Reverting_adimi_kalici_hatayla_duserse_Waiting_adim_dort_dakika_bekler_istisna_yine_firlar()
@@ -1090,9 +1150,9 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
             State = PaymentShipmentStepState.Reverting, Attempts = 1,
         }, "eski adımın koşusu kalıcı hatayla düştü, sayıldı");
         var deferred = await RunnerSeed.LoadStepAsync(kit, waiting);
-        (deferred.State, deferred.Reason, deferred.Version).Should().Be(
-            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, waitingBefore.Version + 1),
-            "yeni adım bu koşuda bağlamaz, neden değişmez");
+        (deferred.State, deferred.Reason, deferred.Attempts, deferred.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, 1, waitingBefore.Version + 1),
+            "yeni adım bu koşuda bağlamaz, koşusu sayılır, neden değişmez");
         deferred.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.RetryDelay)
             .And.BeOnOrBefore(after + PaymentShipmentStepRunner.RetryDelay);
         deferred.Orders.Single().BoundShipmentId.Should().BeNull("bağlamadı");
