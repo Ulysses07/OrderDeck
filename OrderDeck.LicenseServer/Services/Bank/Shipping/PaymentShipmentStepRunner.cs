@@ -26,8 +26,8 @@ public enum StepRunOutcome
     ModeOff,
 
     /// <summary>Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, adım <c>Waiting</c>/<c>SessionLive</c>. Ya da aynı asıl
-    /// müşterinin geri alınan adımı bu koşuda bitmedi: adım bağlamadı, sıradaki denemesi
-    /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
+    /// müşterinin geri alınan adımı bu koşuda bitmedi (deneme düşmesi; mod Off'ta sonuç <see cref="StepRunOutcome.ModeOff"/>): adım
+    /// bağlamadı, sıradaki denemesi <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     Waiting,
 
     /// <summary>Adım <c>Bound</c>.</summary>
@@ -64,7 +64,9 @@ public enum StepRunOutcome
 /// geçer. Biri bitmezse (<c>ModeOff</c>, deneme düşmesi, kalıcı hata) <c>Waiting</c> adım o koşuda bağlamaz, sıradaki denemesi
 /// <see cref="RetryDelay"/> sonra (adımın jetonuyla); yoksa eski bağ yeni adımın siparişini düşürür (<c>BoundElsewhere</c>; kalan
 /// ödemesi <c>Reverting</c> adımın bağını saymaz), adım <c>NothingToBind</c>'e düşer, sonra devirle bağ ona geçip boş kart
-/// sordururdu.</para>
+/// sordururdu. Mod Off'ta nedeni de <c>ModeOff</c> olur (§4.6.1-7: adım <c>ModeOff</c> ile listede kalır; geri alınan adım aynı
+/// lisansın modunu okudu, kendi denemesi de aynısını yazardı). Deneme düşmesinde ve kalıcı hatada nedeni ve deneme sayısı değişmez
+/// (kendi denemesi koşmadı): sayılan ve ≈ bir saatte <c>RetryExhausted</c> ile bekleyen görünen geri alınan adımdır.</para>
 ///
 /// <para><b>Bir deneme (tek işlem).</b> Adım izlemesiz okunur; işlem açılır, mod kilitli okunur (<see cref="ReadCommittedLock"/>:
 /// uçuştaki <c>disable</c>'ın commit'ini bekler; işlemin başında, yazımdan önce). Mod Off ise adım <c>ModeOff</c> ile bekler
@@ -145,8 +147,9 @@ public enum StepRunOutcome
 /// sıradaki deneme <see cref="ExhaustedDelay"/> sonra. Kalıcı (yeniden denenemeyen, iptal olmayan) hata da koşuyu sayar (kontrolcü
 /// kararı, Karar 9'a ek): deneme kesilir, aynı küçük yazım yapılır (12'de <c>RetryExhausted</c>), sonra özgün istisna aynen yeniden
 /// fırlar (işin adım yalıtımı onu loglar, Hangfire koşuyu <c>Failed</c> gösterir); küçük yazım da düşerse uyarı logu, özgün istisna yine
-/// fırlar. Böylece kalıcı hatayla düşen adım da ≈ bir saatte bekleyen sayılır, listede ve günlük uyarıda görünür. <c>Waiting</c> ve
-/// <c>Reverting</c> için geçerlidir. Adım sessizce kapanmaz, listede görünür (§4.6.6-6).</para>
+/// fırlar. Böylece kalıcı hatayla düşen adım da ≈ bir saatte bekleyen sayılır, listede ve günlük uyarıda görünür (geri alınan adımın
+/// ardında ertelenen adım sayılmaz: "Aynı müşteride önce <c>Reverting</c>"). <c>Waiting</c> ve <c>Reverting</c> için geçerlidir. Adım
+/// sessizce kapanmaz, listede görünür (§4.6.6-6).</para>
 ///
 /// <para>Bağlam kapsamla paylaşılır: her deneme izleyiciyi temizleyerek başlar (aynı kapsamda sırayla koşan adımların izlenen
 /// satırları birbirine karışmasın); çağıranın bekleyen değişikliği olmamalı. Log yalnız sayı ve Id yazar.</para>
@@ -181,8 +184,9 @@ public sealed class PaymentShipmentStepRunner(
 
     /// <summary>
     /// Adımı bir kez koşturur (sınıf özeti): <c>Waiting</c> adımdan önce aynı asıl müşterinin <c>Reverting</c> adımları kendi
-    /// koşularıyla ("Aynı müşteride önce <c>Reverting</c>"; biri bitmezse bu adım bağlamaz, <see cref="StepRunOutcome.Waiting"/>);
-    /// sonra en çok <see cref="AttemptsPerRun"/> deneme ve deneme sınırı yazımı. Kalıcı hata koşuyu sayar ve yeniden fırlar.
+    /// koşularıyla ("Aynı müşteride önce <c>Reverting</c>"; biri bitmezse bu adım bağlamaz, <see cref="StepRunOutcome.Waiting"/>, mod
+    /// Off'ta <see cref="StepRunOutcome.ModeOff"/>); sonra en çok <see cref="AttemptsPerRun"/> deneme ve deneme sınırı yazımı. Kalıcı
+    /// hata koşuyu sayar ve yeniden fırlar.
     /// </summary>
     /// <param name="stepId">Adım.</param>
     /// <param name="ct">İptal.</param>
@@ -205,12 +209,12 @@ public sealed class PaymentShipmentStepRunner(
                     log.LogWarning(
                         "Kargo adımı {StepId}: aynı müşterinin geri alınan adımı {RevertingStepId} kalıcı hatayla düştü ({Error}); bu adım bu koşuda bağlanmaz",
                         stepId, reverting, ex.GetType().Name);
-                    await DeferBehindRevertingAsync(stepId, reverting, ct);
+                    await DeferBehindRevertingAsync(stepId, reverting, modeOff: false, ct);
                     throw;
                 }
 
                 if (outcome is not (StepRunOutcome.Closed or StepRunOutcome.Skipped))
-                    return await DeferBehindRevertingAsync(stepId, reverting, ct);
+                    return await DeferBehindRevertingAsync(stepId, reverting, outcome == StepRunOutcome.ModeOff, ct);
             }
 
         return await RunOneAsync(stepId, ct);
@@ -304,11 +308,13 @@ public sealed class PaymentShipmentStepRunner(
 
     /// <summary>
     /// Aynı müşterinin geri alınan adımı bitmedi (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>"): <c>Waiting</c> adım bu koşuda
-    /// bağlamaz, sıradaki denemesi <see cref="RetryDelay"/> sonra; ayrı küçük yazımda, adımın jetonuyla (+ 1). Adım artık
-    /// <c>Waiting</c> değilse ya da yazım düşerse (eşzamanlı yazım, bağlantı) hiçbir şey yazılmaz, log; sonraki koşu taze okur. Hata
-    /// çağırana çıkmaz.
+    /// bağlamaz, sıradaki denemesi <see cref="RetryDelay"/> sonra; ayrı küçük yazımda, adımın jetonuyla (+ 1). Geri alınan adım mod Off'u
+    /// gördüyse (<paramref name="modeOff"/>: aynı lisansın modu) neden <c>ModeOff</c>, sonuç <see cref="StepRunOutcome.ModeOff"/>
+    /// (§4.6.1-7: adım <c>ModeOff</c> ile listede kalır; kendi denemesi de aynısını yazardı); değilse neden ve deneme sayısı değişmez.
+    /// Adım artık <c>Waiting</c> değilse ya da yazım düşerse (eşzamanlı yazım, bağlantı) hiçbir şey yazılmaz, log; sonraki koşu taze
+    /// okur. Hata çağırana çıkmaz.
     /// </summary>
-    private async Task<StepRunOutcome> DeferBehindRevertingAsync(Guid stepId, Guid revertingId, CancellationToken ct)
+    private async Task<StepRunOutcome> DeferBehindRevertingAsync(Guid stepId, Guid revertingId, bool modeOff, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
         try
@@ -316,13 +322,14 @@ public sealed class PaymentShipmentStepRunner(
             var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == stepId, ct);
             if (step is not { State: PaymentShipmentStepState.Waiting }) return StepRunOutcome.Skipped;
 
+            if (modeOff) step.Reason = PaymentShipmentStepReason.ModeOff;
             step.NextAttemptAt = DateTimeOffset.UtcNow + RetryDelay;
             step.Version++;
             await db.SaveChangesAsync(ct);
             log.LogInformation(
-                "Kargo adımı {StepId}: aynı müşterinin geri alınan adımı {RevertingStepId} bitmedi; bu koşuda bağlanmaz, sıradaki deneme {NextAttemptAt:O}",
-                stepId, revertingId, step.NextAttemptAt);
-            return StepRunOutcome.Waiting;
+                "Kargo adımı {StepId}: aynı müşterinin geri alınan adımı {RevertingStepId} bitmedi{ModeOff}; bu koşuda bağlanmaz, sıradaki deneme {NextAttemptAt:O}",
+                stepId, revertingId, modeOff ? " (mod Off)" : "", step.NextAttemptAt);
+            return modeOff ? StepRunOutcome.ModeOff : StepRunOutcome.Waiting;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
