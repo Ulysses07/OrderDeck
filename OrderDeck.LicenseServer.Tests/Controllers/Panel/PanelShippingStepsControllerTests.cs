@@ -140,7 +140,8 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     /// düşürünce de 80 (birim okunuyor: <c>Shortage</c> izleyicisinin birim kuralı, Karar 19); <c>pool</c> koşucunun (d)'sindeki
     /// havuz (müşteri satırının açık dosyaları, adımın açık dosyası dahil); <c>live</c> devredilmemiş yayının siparişi;
     /// <c>selectable</c> seçimli neden; <c>allowedDecisions</c> nedenin kararları (eşikte <c>ship-now</c>, <c>hold</c>;
-    /// <c>Waiting</c> adımda yok: <c>decide</c> 409); <c>shipment</c> adımın dosyası (Id, sürüm, durum, tutar; dosyasız adımda boş).
+    /// <c>Waiting</c> adımda yok: <c>decide</c> 409); <c>shipment</c> adımın dosyası (Id, sürüm, durum, tutar; dosyasız adımda boş;
+    /// birden çok dosyada koşucunun seçimi: açık olanların en yenisi, daha yeni kargolanmış dosya değil; açık yoksa en yenisi).
     /// Görev 9'un <c>BoundNeedsDecision(RecipientPays)</c> hâli doğumdaki <c>RecipientPays</c>'in kuralıyla (aynı kararlar ve borç).
     /// Karar teli Karar 13 ile: bağlı adımda uygulanmış karar (<c>hold</c>) olduğu gibi.
     /// </summary>
@@ -204,6 +205,10 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         var waiting = await StepAsync(kit, heldCustomer, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.ModeOff,
             DateTimeOffset.UtcNow.AddMinutes(-5));
 
+        // Birden çok dosya: adımın kurduğu bağlar eski açık dosyada ve daha yeni kargolanmış dosyada; ya da ikisi de kapalı.
+        var openAndShipped = await TwoFileStepAsync(kit, released, ShipmentStatus.Pending, ShipmentStatus.Shipped);
+        var bothClosed = await TwoFileStepAsync(kit, released, ShipmentStatus.Shipped, ShipmentStatus.RecipientPays);
+
         var items = (await ListAsync(kit.Client)).Items.ToDictionary(i => i.Id);
         items[shortage.Id].Should().BeEquivalentTo(new ShippingStepItemDto(shortage.Id, shortage.Version, "needsdecision", "shortage",
             Decision: null, shortage.PaymentId, 500m, new BankCustomerRef(Hex(shortCustomer), shortUsername, Instagram),
@@ -224,6 +229,12 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         (thresholdItem.State, thresholdItem.Reason, thresholdItem.Pool, thresholdItem.OrderCount, thresholdItem.Selectable)
             .Should().Be(("boundneedsdecision", "threshold", (decimal?)600m, 3, false));
         thresholdItem.AllowedDecisions.Should().Equal("ship-now", "hold");
+
+        items[openAndShipped.Step].Shipment.Should().Be(
+            new ShippingStepShipmentDto(openAndShipped.Older.Id, 4, "pending", 100m),
+            "birden çok dosyada koşucunun seçimi: açık olanların en yenisi, daha yeni kargolanmış dosya değil");
+        items[bothClosed.Step].Shipment.Should().Be(
+            new ShippingStepShipmentDto(bothClosed.Newer.Id, 7, "recipientpays", 150m), "açık dosya yoksa en yenisi");
 
         var birth = items[payer.Id];
         (birth.Reason, birth.Debt, birth.Selectable, birth.Shipment).Should().Be(
@@ -629,6 +640,30 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
             }
         });
         return file;
+    }
+
+    /// <summary>Kendi müşterisi ve ödemesiyle seçimsiz bağlı adım (<c>BoundNeedsDecision(OrdersChanged)</c>): iki siparişinin her biri
+    /// adımın kurduğu bağla (satır ve sipariş aynı dosya ve damga) ayrı bir dosyada; eski dosya altı saat önce açıldı (sürüm 4, 100),
+    /// yeni dosya iki saat önce (sürüm 7, 150). Adım ve dosyalar.</summary>
+    private static async Task<(Guid Step, Shipment Older, Shipment Newer)> TwoFileStepAsync(Kit kit, Guid session,
+        ShipmentStatus olderStatus, ShipmentStatus newerStatus)
+    {
+        var customer = Hex(await CustomerAsync(kit, NewUsername()));
+        var now = DateTimeOffset.UtcNow;
+        var older = await kit.SeedShipmentAsync(customer, olderStatus, 100m, derived: true, version: 4, createdAt: now.AddHours(-6));
+        var newer = await kit.SeedShipmentAsync(customer, newerStatus, 150m, derived: true, version: 7, createdAt: now.AddHours(-2));
+        var rows = new List<RunnerSeed.Row>();
+        foreach (var file in new[] { older, newer })
+        {
+            var order = await RunnerSeed.OrderAsync(kit, session, customer, file.CumulativeAmount,
+                o => (o.ShipmentId, o.ShipmentSetAt) = (file.Id, file.CreatedAt));
+            rows.Add(new RunnerSeed.Row(order.Id, order.Price, BoundShipmentId: file.Id, BoundSetAt: file.CreatedAt));
+        }
+
+        var step = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 250m), customer, rows, s =>
+            (s.State, s.Reason, s.NextAttemptAt) =
+            (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.OrdersChanged, null));
+        return (step, older, newer);
     }
 
     /// <summary>"Evet" karar servisinden (sahip, panel; uç yok): havale ve <c>Awaiting</c> satırı yazılır, kayıtlar bugünkü

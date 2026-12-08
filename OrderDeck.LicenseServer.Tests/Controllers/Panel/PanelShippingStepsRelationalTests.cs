@@ -25,7 +25,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <summary>
 /// Kargo adımı listesinin ve aday ucunun sorguları GERÇEK SQL Server'da (S3d planı Görev 10, Karar 10, 22): InMemory sorguyu C#'ta
 /// koşar; bekleyen adımın ifadesi (<c>PaymentShipmentStepRules.Pending</c>), ödemeyle birleşim, adımın dosyası, havuz, beklenti okuması,
-/// borcun birim haritası ve kişinin aday siparişleri SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez
+/// borcun birim haritası, kişinin aday siparişleri, onayın seçimi (<c>inRequest</c>, ön işaretin (a)'sı) ve kayıtların işaretleri
+/// (okunmayan kaydın tahsis birimi dahil) SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez
 /// üretilir) iki sağlayıcıya yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Siparişin müşterisi SQL'de adımın
 /// müşteri satırıyla karşılaştırılmaz (<c>CustomerKey</c> BIN2, <c>Orders.CustomerId</c> varsayılan harman: doğrudan karşılaştırma 468;
 /// S2a devri): kişinin Id'leri sorguya parametreyle girer, eşitlik bellekte; komut metni bunu gösterir. Sayaç aynı ifadeyi okur
@@ -101,13 +102,18 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
         }
     }
 
-    /// <summary>Okumaların sonucu: liste, seçimli adımın adayları ve sayacın <c>shippingPending</c>'i.</summary>
-    private sealed record Results(ShippingStepListDto List, ShippingCandidatesResult Candidates, int ShippingPending);
+    /// <summary>Okumaların sonucu: liste, seçimli adımın adayları, sayacın <c>shippingPending</c>'i ve A'nın okumasının tahsis
+    /// görüntüsü (kayıt, kalan; aday ucunun ön koşulu).</summary>
+    private sealed record Results(ShippingStepListDto List, ShippingCandidatesResult Candidates, int ShippingPending,
+        IReadOnlyList<(Guid Record, decimal? Remaining)> CardRead);
 
     /// <summary>
-    /// Banka lisansı (mod On, kargo ayarı 1000/80). Kişi A (IG) + B (TT, aynı grup) + A'ya birleşmiş kopya: A'nın siparişsiz
-    /// <c>NeedsDecision(OrderSetUnknown)</c> adımı (aday ucu); devredilmiş yayında A'nın 100'lüğü, kopyanın 100'lüğü, ücret satırı,
-    /// iptal edilmiş ve A'nın açık 100'lük dosyasına bağlı sipariş; canlı yayında B'nin 100'lüğü. D'nin 5×100 + 80 isteği, 500'lük
+    /// Banka lisansı (mod On, kargo ayarı 1000/80). Kişi A (IG) + B (TT, aynı grup) + A'ya birleşmiş kopya; devredilmiş yayında
+    /// A'nın 100'lüğü, kopyanın 100'lüğü, ücret satırı, iptal edilmiş ve A'nın açık 100'lük dosyasına bağlı sipariş; canlı yayında
+    /// B'nin 100'lüğü. A'nın <c>NeedsDecision(OrdersChanged)</c> adımı (aday ucu): A'nın 100'lüğü ve sonradan iptal edilen siparişin
+    /// isteği (2×100 + 80) iptalle 180'e küçüldü, 300'lük ödeme seçti (donmuş satır A'nın 100'lüğü), tahsis 180 ve <c>Confirmed</c>
+    /// olayı; aynı kapsamdan bir saat önce A'nın ve kopyanın 100'lüğü yeniden istendi (2×100 + 80): onaydaki kayıt okumada yok,
+    /// birimin kalanı 280 − 180, tahsisin birimi okunmayan kaydın kapsamından. D'nin 5×100 + 80 isteği, 500'lük
     /// ödemesi, tahsisi ve <c>Confirmed</c> olayı, <c>NeedsDecision(Shortage)</c> adımı; aynı kapsamdan bir saat önce yeniden istendi:
     /// onaydaki kayıt "en yeni"den düşer, borç birim haritasıyla kapsamın en yeni satırından (80). E'nin 600'lük açık dosyasına bağlı
     /// üç 200'lük siparişi ve <c>BoundNeedsDecision(Threshold)</c> adımı. Bekleyen sayılmayan <c>Waiting/SessionLive</c> ve
@@ -139,6 +145,8 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
         private readonly Guid _boundA = Guid.NewGuid();
         private readonly Guid _fileA = Guid.NewGuid();
         private readonly Guid _fileE = Guid.NewGuid();
+        private readonly Guid _requestA = Guid.NewGuid();
+        private readonly Guid _againA = Guid.NewGuid();
         private readonly Guid _recordD = Guid.NewGuid();
         private readonly Guid _againD = Guid.NewGuid();
         private readonly List<Guid> _ordersD = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToList();
@@ -187,31 +195,24 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             AddOrder(db, _orderA, _released, Hex(_a), 100m);
             AddOrder(db, _orderCopy, _released, Hex(_copy), 100m);
             AddOrder(db, _fee, _released, Hex(_a), 80m, o => o.IsShippingFee = true);
-            AddOrder(db, _cancelled, _released, Hex(_a), 100m, o => o.CancelledAt = o.CancelSetAt = _now.AddHours(-3));
+            AddOrder(db, _cancelled, _released, Hex(_a), 100m, o => o.CancelledAt = o.CancelSetAt = _now.AddHours(-4));
             AddOrder(db, _boundA, _released, Hex(_a), 100m, o => (o.ShipmentId, o.ShipmentSetAt) = (_fileA, BoundAt));
             AddOrder(db, _orderB, _live, Hex(_b), 100m);
             AddFile(db, _fileA, Hex(_a), 100m, version: 1);
+
+            // A'nın onayı: 2×100 + 80, iptalle 180'e küçüldü, 300 ⇒ OrdersChanged; aynı kapsamdan yeniden istendi, kalan 100.
+            AddRecord(db, _requestA, Hex(_a), [_orderA, _cancelled], productTotal: 200m, fee: 80m);
             AddPayment(db, _cardPayment, _a, 300m);
-            AddStep(db, _card, _cardPayment, Hex(_a), PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrderSetUnknown,
-                _now.AddHours(-3), []);
+            AddConfirmation(db, _cardPayment, _requestA, 180m, _now.AddHours(-3));
+            AddStep(db, _card, _cardPayment, Hex(_a), PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrdersChanged,
+                _now.AddHours(-3), [(_orderA, (Guid?)_requestA, 100m, (Guid?)null, (DateTimeOffset?)null)]);
+            AddRecord(db, _againA, Hex(_a), [_orderA, _orderCopy], productTotal: 200m, fee: 80m, requestedAt: _now.AddHours(-1));
 
             // D: 5×100 + 80, 500 ⇒ Shortage, kalan 80.
             foreach (var order in _ordersD) AddOrder(db, order, _released, Hex(_d), 100m);
             AddRecord(db, _recordD, Hex(_d), _ordersD, productTotal: 500m, fee: 80m);
             AddPayment(db, _shortPayment, _d, 500m);
-            db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation
-            {
-                Id = Guid.NewGuid(), LicenseId = _license, PaymentId = _shortPayment, ExpectationId = _recordD,
-                Kind = PaymentAllocationKind.Payment, Amount = 500m, CreatedAt = _now.AddHours(-2),
-            });
-            db.BankDecisionEvents.Add(new BankDecisionEvent
-            {
-                Id = Guid.NewGuid(), LicenseId = _license, CreatedAt = _now.AddHours(-2), PaymentId = _shortPayment,
-                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Confirmed,
-                RuleVersion = BankAutoApproveRule.Version,
-                DetailsJson = JsonSerializer.Serialize(new { expectations = new[] { new { id = _recordD, version = 1, allocated = 500m } } },
-                    new JsonSerializerOptions(JsonSerializerDefaults.Web)),
-            });
+            AddConfirmation(db, _shortPayment, _recordD, 500m, _now.AddHours(-2));
             AddStep(db, _shortage, _shortPayment, Hex(_d), PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.Shortage,
                 _now.AddHours(-2), _ordersD.Select(o => (o, (Guid?)_recordD, 100m, (Guid?)null, (DateTimeOffset?)null)).ToList());
             AddRecord(db, _againD, Hex(_d), _ordersD, productTotal: 500m, fee: 80m, requestedAt: _now.AddHours(-1));
@@ -246,7 +247,10 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
                 expectations).ReadAsync(_license, _card, ct);
             var count = await new BankTransferReader(db, new PaymentMatcher(db, bank, NullLogger<PaymentMatcher>.Instance), traces,
                 expectations, bank).CountAsync(_license, staff: false, _now, ct);
-            return new Results(list, candidates, count.ShippingPending);
+            var cardRead = (await expectations.ReadAsync(_license, _a, 0m, _now, ct)).Allocation
+                .Select(a => (a.RecordId, a.Remaining))
+                .ToList();
+            return new Results(list, candidates, count.ShippingPending, cardRead);
         }
 
         public void AssertExpected(Results r)
@@ -257,9 +261,9 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             var items = r.List.Items.ToDictionary(i => i.Id);
             items[_card].Should().BeEquivalentTo(new
             {
-                State = "needsdecision", Reason = (string?)"ordersetunknown", Amount = 300m,
+                State = "needsdecision", Reason = (string?)"orderschanged", Amount = 300m,
                 Customer = new BankCustomerRef(Hex(_a), _usernameA, "instagram"), Shipment = (ShippingStepShipmentDto?)null,
-                OrderCount = 0, Live = false, Selectable = true, Debt = (decimal?)null, Pool = (decimal?)100m,
+                OrderCount = 1, Live = false, Selectable = true, Debt = (decimal?)null, Pool = (decimal?)100m,
             });
             items[_shortage].Should().BeEquivalentTo(new
             {
@@ -277,6 +281,8 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             });
             items[_threshold].AllowedDecisions.Should().Equal("ship-now", "hold");
 
+            r.CardRead.Should().Equal(new[] { (_againA, (decimal?)100m) },
+                "ön koşul: onaydaki kayıt okumada yok (aynı kapsamın daha yeni isteği), birimin kalanı 280 − 180");
             r.Candidates.Kind.Should().Be(ShippingCandidatesKind.Ok);
             var c = r.Candidates.Candidates!;
             c.Orders.Select(o => o.Id).Should().BeEquivalentTo(new[] { _orderA, _orderCopy, _fee, _orderB });
@@ -284,12 +290,20 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             (byId[_orderB].Live, byId[_orderB].CustomerId).Should().Be((true, Hex(_b)));
             (byId[_orderCopy].Live, byId[_orderCopy].CustomerId).Should().Be((false, Hex(_a)), "kopya Id'li sipariş asıl kaydın satırıyla");
             byId[_fee].IsShippingFee.Should().BeTrue();
+            c.Orders.Select(o => (o.Id, o.InRequest, o.UnallocatedRequest, o.PaidRequest)).Should().BeEquivalentTo(new[]
+            {
+                (_orderA, true, false, false), (_orderCopy, false, false, false), (_fee, false, false, false),
+                (_orderB, false, false, false),
+            }, "seçim Confirmed olayından; açık birimin tahsisi okunmayan kayıttan (aynı kapsamın yeniden isteği)");
+            c.PreMarked.Should().BeEquivalentTo(new ShippingPreMarkDto(ShippingPreMark.RequestKind, new[] { _orderA }),
+                o => o.WithStrictOrdering(), "(a): seçilen kaydın aday siparişi, kapsamı session:");
+            c.ShortBy.Should().BeNull("session: seçimde (a) koşulsuz");
             c.Streams.Should().BeEquivalentTo(new[]
             {
                 new ShippingStreamDto(_live, LiveStart, Live: true, OrderCount: 1, Total: 100m),
                 new ShippingStreamDto(_released, ReleasedStart, Live: false, OrderCount: 2, Total: 200m),
             }, o => o.WithStrictOrdering());
-            (c.Reason, c.Payment, c.Shipping).Should().Be(("ordersetunknown", 300m, new ShippingRulesDto(1000m, 80m, false)));
+            (c.Reason, c.Payment, c.Shipping).Should().Be(("orderschanged", 300m, new ShippingRulesDto(1000m, 80m, false)));
         }
 
         private static string Hex(Guid id) => id.ToString("N");
@@ -330,6 +344,23 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
                 ReferansNo = $"r-{id:N}", Status = PaymentStatus.Approved, ApprovedAt = _now.AddHours(-3), CreatedAt = _now.AddHours(-3),
                 UpdatedAt = _now.AddHours(-3),
             });
+
+        /// <summary>"Evet"in izi, aynı anla: ödemenin kayda tahsisi ve seçimi taşıyan <c>Confirmed</c> olayı (Karar 1).</summary>
+        private void AddConfirmation(LicenseDbContext db, Guid payment, Guid record, decimal allocated, DateTimeOffset at)
+        {
+            db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation
+            {
+                Id = Guid.NewGuid(), LicenseId = _license, PaymentId = payment, ExpectationId = record,
+                Kind = PaymentAllocationKind.Payment, Amount = allocated, CreatedAt = at,
+            });
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = _license, CreatedAt = at, PaymentId = payment, ActorKind = BankDecisionActorKind.Owner,
+                Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Confirmed, RuleVersion = BankAutoApproveRule.Version,
+                DetailsJson = JsonSerializer.Serialize(new { expectations = new[] { new { id = record, version = 1, allocated } } },
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+            });
+        }
 
         /// <summary>Teslim edilmiş kira kaydı (<c>session:</c>, devredilmiş yayın), istekteki fiyatlar 100'lük; istek anı verilmezse beş
         /// saat önce.</summary>
