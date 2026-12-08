@@ -14,9 +14,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <summary>
 /// Kargo bağının tek süzgeci (<see cref="ShippingOrderFilter"/>) ile <c>attach-shipment</c>'ın SQL süzgecinin
 /// (<c>SalesCommandScope.LoadAttachCandidatesAsync</c>) eşdeğerliği gerçek SQL Server'da (banka havalesi spec'i 2026-10-10 §4.6.2 H3/H4;
-/// S3d planı Görev 3, Karar 10). SQL süzgeci değişmez; koşucu, <c>candidates</c> ve <c>decide</c> bellekteki süzgeci okur. İkisinin
-/// bağlanabilir kümesi çağıranın kendi yayını yokken aynıdır (süzgeçte "kendi yayın" kavramı yok); eşdeğerlik attach'ın kendi kuralıyla
-/// kanıtlanır: süzgecin bağlanabilir kümesi işaretsiz attach'ın <c>expected</c>'i olur.
+/// S3d planı Görev 3, Karar 10). SQL süzgeci değişmez; koşucu, <c>candidates</c> ve <c>decide</c> bellekteki süzgeci okur. Matristeki
+/// siparişlerde (müşterisi asıl kaydın GUID'li Id'siyle saklanmış) ikisinin bağlanabilir kümesi çağıranın kendi yayını yokken aynıdır
+/// (süzgeçte "kendi yayın" kavramı yok); kopya Id'siyle saklanmış siparişte ve GUID'siz Id'nin harf farkında ayrılırlar (süzgecin
+/// özeti). Eşdeğerlik attach'ın kendi kuralıyla kanıtlanır: süzgecin bağlanabilir kümesi işaretsiz attach'ın <c>expected</c>'i olur.
 /// </summary>
 public sealed partial class SalesCommandsRelationalTests
 {

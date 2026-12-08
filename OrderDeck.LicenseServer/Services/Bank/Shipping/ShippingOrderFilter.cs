@@ -55,9 +55,16 @@ public enum ShippingOrderVerdict
 /// (<see cref="SalesCommandScope.LoadAttachCandidatesAsync"/>) çağıran kopyanın kendi canlı yayınını da aday sayar; bu süzgeç
 /// saymaz: koşucunun kopyası <see cref="Guid.Empty"/>'dir, <c>candidates</c> ve <c>decide</c> çağıran kopyayı taşımaz (§6
 /// gövdesinde <c>replicaId</c> yok). Yayını açan PC'nin kendi devredilmemiş yayını da <c>Live</c> gelir, bağ devirde kurulur
-/// (tasarımdan ayrılır: §4.6.2 Aday, §6 <c>live</c>; yön güvenli, bağ gecikir, yanlış kurulmaz). Çağıranın kendi yayını yokken iki
-/// süzgecin bağlanabilir kümesi aynıdır: SQL süzgeci değişmez, eşdeğerliği ilişkisel test sabitler
-/// (<c>SalesCommandsRelationalTests.Suzgecin_baglanabilir_kumesi_attach_adaylariyla_ayni</c>).</para>
+/// (tasarımdan ayrılır: §4.6.2 Aday, §6 <c>live</c>; yön güvenli, bağ gecikir, yanlış kurulmaz).</para>
+///
+/// <para><b>SQL süzgeciyle eşdeğerlik.</b> SQL süzgeci değişmez. Aynı müşteri için ve çağıranın kendi yayını yokken siparişin öbür
+/// koşulları iki süzgeçte aynıdır; müşteri ise ayrı eşlenir. SQL süzgeci saklanan Id'yi attach'ın çözdüğü asıl kayıtla varsayılan
+/// harmanda (CI_AS) karşılaştırır; burada çağıran saklanan Id'yi asıl kayda çözer, süzgeç onu adım anahtarı biçiminde ordinal
+/// karşılaştırır (aşağıda Harman). Bağlanabilir küme bu yüzden iki durumda ayrılır: kopya Id'siyle saklanmış sipariş burada
+/// bağlanabilir, SQL süzgecinde aday değildir; GUID'siz yerel Id'nin harmanın eşit saydığı ama ordinal olarak farklı yazımı (harf
+/// farkı gibi) SQL süzgecinde aday, burada başka müşteridir (kilit adının kuralı, Karar 11). GUID'li Id'nin harf farkı ikisinde de
+/// aynı müşteridir. İlişkisel test eşdeğerliği yalnız kendi matrisi için sabitler
+/// (<c>SalesCommandsRelationalTests.Suzgecin_baglanabilir_kumesi_attach_adaylariyla_ayni</c>); bu iki durum matriste yoktur.</para>
 ///
 /// <para><b>Harman.</b> Siparişin müşterisi SQL'de adımın müşteri satırıyla karşılaştırılmaz ya da birleştirilmez:
 /// <c>PaymentShipmentStep.CustomerKey</c> <c>Latin1_General_100_BIN2</c>, <c>Orders.CustomerId</c> varsayılan harmandadır, doğrudan

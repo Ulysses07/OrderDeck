@@ -9,8 +9,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// Kargo bağının tek sipariş süzgeci (<see cref="ShippingOrderFilter"/>; banka havalesi spec'i 2026-10-10 §4.6.2 H3/H4, §4.6.1-4;
 /// S3d planı Görev 3, Karar 10). Saf: sipariş, yayın ve müşterinin asıl kaydı bellekte kurulur, veritabanı yok. Taban satır
 /// bağlanabilir (bağsız, iptalsiz, yedek değil, kaynaklı, devredilmiş yayında, asıl kaydı beklenen kümede); her vaka tabandan
-/// sapanı söyler. <c>attach-shipment</c>'ın SQL süzgeciyle eşdeğerliği gerçek SQL Server'da
-/// (<c>SalesCommandsRelationalTests.Suzgecin_baglanabilir_kumesi_attach_adaylariyla_ayni</c>).
+/// sapanı söyler. <c>attach-shipment</c>'ın SQL süzgeciyle eşdeğerliği (ilişkisel testin matrisi için; ayrıldıkları iki durum
+/// süzgecin özetinde) gerçek SQL Server'da (<c>SalesCommandsRelationalTests.Suzgecin_baglanabilir_kumesi_attach_adaylariyla_ayni</c>).
 /// </summary>
 public sealed class ShippingOrderFilterTests
 {
@@ -19,9 +19,11 @@ public sealed class ShippingOrderFilterTests
     /// <summary>
     /// Devredilmiş yayının siparişi bağlanabilir; canlı ya da devrediliyor yayınınki <c>Live</c> (bağ devirde). İptal, başka dosyaya
     /// bağlı, geçici yedek, kaynaksız (<c>OriginReplicaId</c> boş), yayınsız (<c>SessionId</c> boş) ya da yayını bulunmayan, asıl kaydı
-    /// kümede olmayan ve bulunmayan sipariş düşme nedeniyle döner. Kargo ücreti satırı bağlanabilir. Müşteri asıl kayıttan sınanır:
-    /// kopya Id'siyle saklanmış sipariş düşmez, asıl kaydın büyük harfli yazımı da kümededir. Birden çok neden tutarsa ilki döner
-    /// (iptal başka dosyada ve kişiden çıkmış olsa da iptaldir).
+    /// kümede olmayan ve bulunmayan sipariş düşme nedeniyle döner; verilen yayın satırı başka yayının ya da başka lisansınsa yayın
+    /// bilinmiyor sayılır. Kargo ücreti satırı bağlanabilir. Müşteri asıl kayıttan sınanır: kopya Id'siyle saklanmış sipariş düşmez,
+    /// GUID'li asıl kaydın büyük harfli yazımı da kümededir; GUID'siz yerel müşteri ham ve ordinal sınanır (kilit adının kuralı, Karar
+    /// 11): aynı yazımı bağlanabilir, harfi farklı yazımı başka müşteridir. Birden çok neden tutarsa ilki döner (iptal başka dosyada
+    /// ve kişiden çıkmış olsa da iptaldir).
     /// </summary>
     [Theory]
     [InlineData("devredilmiş")]
@@ -33,9 +35,13 @@ public sealed class ShippingOrderFilterTests
     [InlineData("OriginReplicaId boş")]
     [InlineData("SessionId boş")]
     [InlineData("yayını bulunmayan")]
+    [InlineData("yayın satırı başka yayının")]
+    [InlineData("yayın satırı başka lisansın")]
     [InlineData("asıl kaydı kümede olmayan")]
     [InlineData("kopya Id'li, asıl kaydı kümede")]
     [InlineData("asıl kaydı büyük harfli")]
+    [InlineData("GUID'siz yerel müşteri")]
+    [InlineData("GUID'siz, harfi farklı")]
     [InlineData("bulunmayan")]
     [InlineData("ücret satırı")]
     [InlineData("iptal, başka dosyada ve kişiden çıkmış")]
@@ -43,6 +49,8 @@ public sealed class ShippingOrderFilterTests
     {
         var customer = Guid.NewGuid().ToString("N");
         var customers = new HashSet<string>(StringComparer.Ordinal) { customer };
+        // GUID olmayan yerel müşteri Id'si: "N" biçimine uymaz, asıl kayda çözülmez, ham kalır.
+        var localCustomer = $"yerel-{Guid.NewGuid():N}";
         var licenseId = Guid.NewGuid();
         var session = new StreamSession
         {
@@ -112,6 +120,14 @@ public sealed class ShippingOrderFilterTests
                 sessionOf = null;
                 expected = ShippingOrderVerdict.UnknownOrigin;
                 break;
+            case "yayın satırı başka yayının":
+                session.Id = Guid.NewGuid();
+                expected = ShippingOrderVerdict.UnknownOrigin;
+                break;
+            case "yayın satırı başka lisansın":
+                session.LicenseId = Guid.NewGuid();
+                expected = ShippingOrderVerdict.UnknownOrigin;
+                break;
             case "asıl kaydı kümede olmayan":
                 order.CustomerId = Guid.NewGuid().ToString("N");
                 canonical = order.CustomerId;
@@ -125,6 +141,20 @@ public sealed class ShippingOrderFilterTests
                 order.CustomerId = customer.ToUpperInvariant();
                 canonical = order.CustomerId;
                 expected = ShippingOrderVerdict.Bindable;
+                break;
+            case "GUID'siz yerel müşteri":
+                customers.Clear();
+                customers.Add(localCustomer);
+                order.CustomerId = localCustomer;
+                canonical = localCustomer;
+                expected = ShippingOrderVerdict.Bindable;
+                break;
+            case "GUID'siz, harfi farklı":
+                customers.Clear();
+                customers.Add(localCustomer);
+                order.CustomerId = localCustomer.ToUpperInvariant();
+                canonical = order.CustomerId;
+                expected = ShippingOrderVerdict.OtherCustomer;
                 break;
             case "bulunmayan":
                 subject = null;
