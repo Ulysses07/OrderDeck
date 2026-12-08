@@ -229,10 +229,12 @@ public sealed record BankConfirmRequestRow(Guid? Id, int? Version);
 /// ilk yanıtı alır (§3).</param>
 public sealed record BankRevertRequest(string? Reason, int? DecisionRevision, Guid? RequestId);
 
-/// <summary>Geri almanın 200 yanıtı (§6, §11.2; S3b planı Görev 12): satırın yeni kararı (küçük harf, <c>unmatched</c>) ve revizyonu,
-/// ödemenin yeni hâli (küçük harf: banka satırında <c>rejected</c>, "Evet" dekontunda <c>pending</c>, bağ kaldırmada dekontun
-/// değişmeyen <c>approved</c>'ı), adımda verilmiş kargo kararının durup durmadığı ve kargolanmış dosya (§4.6.7; verisi S3d). Aynı
-/// istek kimliği yinelenirse ilk yanıt döner (<c>Reverted</c> olayından). Karar ve revizyon hareketi silinmiş onayda boştur (Görev
-/// 13).</summary>
+/// <summary>Geri almanın 200 yanıtı (§6, §11.2; S3b planı Görev 12; S3d planı Görev 8, Karar 13, 17): satırın yeni kararı (küçük harf,
+/// <c>unmatched</c>) ve revizyonu, ödemenin yeni hâli (küçük harf: banka satırında <c>rejected</c>, "Evet" dekontunda <c>pending</c>,
+/// bağ kaldırmada dekontun değişmeyen <c>approved</c>'ı) ve kargonun üç alanı (geri alma anındaki tahmin;
+/// <c>Services.Bank.BankRevertReply</c>): adımın uyguladığı kargo kararı bir dosyada duruyor (<c>shipmentDecisionKept</c>; yanlış "geri
+/// alınıyor" demek değildir, yalnız doğru metne çevrilir), adımın bağının dosyası kargolanmış (<c>shipped</c>), bu onayın kart
+/// kararı alıcı ödemeli işaretini açmış (<c>recipientPaysFlagSet</c>; işareti masaüstü kaldırır). Aynı istek kimliği yinelenirse ilk
+/// yanıt döner (<c>Reverted</c> olayından). Karar ve revizyon hareketi silinmiş onayda boştur (Görev 13).</summary>
 public sealed record BankRevertResultDto(string? Decision, int? DecisionRevision, string PaymentStatus,
-    bool ShipmentDecisionKept, bool Shipped);
+    bool ShipmentDecisionKept, bool Shipped, bool RecipientPaysFlagSet);

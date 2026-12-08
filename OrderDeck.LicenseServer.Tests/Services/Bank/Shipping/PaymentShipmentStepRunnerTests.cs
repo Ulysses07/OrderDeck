@@ -643,8 +643,11 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
 
     /// <summary>
     /// Kalan ödemesi yalnız aynı kapsamın canlı adımının bağıyla tutar (§4.6.1-5; Görev 6 "Kalan ödemesi"): öbür adımın satırı başka
-    /// kapsamdaki bir kayıttan geliyorsa, ya da öbür adım geri alınıyorsa (<c>Reverting</c>) ya da kapanmışsa (<c>Closed</c>)
-    /// istisna tutmaz; bu ödemenin kendi kapsamına geri alınmamış tahsisi olsa da adım <c>NeedsDecision(NothingToBind)</c>.
+    /// kapsamdaki bir kayıttan geliyorsa ya da öbür adım kapanmışsa (<c>Closed</c>) istisna tutmaz; bu ödemenin kendi kapsamına geri
+    /// alınmamış tahsisi olsa da adım <c>NeedsDecision(NothingToBind)</c>. Öbür adım geri alınıyorsa (<c>Reverting</c>) koşucu onu bu
+    /// adımdan önce işler (§4.6.1-4 "aynı müşteride önce <c>Reverting</c>"; Görev 8): bağ kapsayan bu adıma geçer, adım kalan
+    /// ödemesiyle değil kendi (devredilen) bağıyla <c>Bound</c>, satırları bağlı; Görev 6'da bu vaka <c>NothingToBind</c>'di (plan
+    /// gereği değişen).
     /// </summary>
     [Theory]
     [InlineData("başka kapsam")]
@@ -672,6 +675,17 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         await RunnerSeed.AllocateAsync(kit, rest, record, 80m, now.AddHours(-3));
         var stepId = await RunnerSeed.StepAsync(kit, rest, customer,
             [new(first.Id, 100m, record), new(second.Id, 100m, record)]);
+
+        if (vaka == "Reverting")
+        {
+            (await RunAsync(stepId)).Should().Be(StepRunOutcome.Bound, "önce geri alınan adım işlendi, bağ bu adıma geçti");
+            (await RunnerSeed.LoadStepAsync(kit, other)).State.Should().Be(PaymentShipmentStepState.Closed);
+            var moved = await RunnerSeed.LoadStepAsync(kit, stepId);
+            (moved.State, moved.Reason).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null));
+            moved.Orders.Should().OnlyContain(o => o.BoundShipmentId != null,
+                "kalan ödemesi değil: adım devredilen bağı kendi satırlarında taşır");
+            return;
+        }
 
         (await RunAsync(stepId)).Should().Be(StepRunOutcome.NeedsDecision, vaka);
 
@@ -1091,6 +1105,64 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         var bound = await RunnerSeed.LoadStepAsync(kit, stepId);
         (bound.State, bound.Reason, bound.Attempts).Should().Be(
             (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, 0), "başarıda deneme 0, neden yeni hâlden");
+    }
+
+    /// <summary>
+    /// Kalıcı hata da koşuyu sayar (kontrolcü kararı, Karar 9'a ek; Görev 7 spec incelemesinin 4. bulgusu): yeniden denenemeyen
+    /// istisna (yarış kancası bağ kaydını <see cref="InvalidOperationException"/> ile düşürür; deneme sayısının küçük kaydı geçer)
+    /// koşuyu tek denemede bitirir, deneme sayısı adım jetonuyla + 1, sıradaki deneme 4 dk sonra, neden değişmez; özgün istisna
+    /// aynen yeniden fırlar (işin adım yalıtımı onu Error loglar, Hangfire koşuyu <c>Failed</c> gösterir). On ikinci düşüşte neden
+    /// <c>RetryExhausted</c> (bekleyen sayılır: listede ve günlük uyarıda görünür), sıradaki deneme 1 sa sonra. Düşen denemenin
+    /// yazımı kalmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kalici_hata_kosuyu_sayar_istisna_yine_firlar_12de_RetryExhausted()
+    {
+        using var factory = new RaceApiFactory();
+        var kit = await Kit.CreateAsync(factory);
+        var customer = RunnerSeed.NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var order = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var stepId = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), customer, [new(order.Id, 100m)]);
+        var failures = 0;
+        void Arm() => factory.Hook.Once(context =>
+        {
+            Arm();
+            if (!context.ChangeTracker.Entries<BankDecisionEvent>().Any(e => e.State == EntityState.Added))
+                return Task.CompletedTask;
+            failures++;
+            throw new InvalidOperationException("Kalıcı hata (test kancası).");
+        });
+        Arm();
+
+        var before = DateTimeOffset.UtcNow;
+        var first = () => RunAsync(factory, stepId);
+        (await first.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("Kalıcı hata (test kancası).",
+            "özgün istisna aynen fırlar");
+        var after = DateTimeOffset.UtcNow;
+
+        failures.Should().Be(1, "kalıcı hata yeniden denenmez");
+        var counted = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (counted.State, counted.Reason, counted.Attempts, counted.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, 1, 1), "koşu sayıldı, neden değişmedi");
+        counted.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.RetryDelay)
+            .And.BeOnOrBefore(after + PaymentShipmentStepRunner.RetryDelay);
+        PaymentShipmentStepRules.IsPending(counted).Should().BeFalse("ön koşul: nedensiz Waiting bekleyen değil");
+        (await kit.OrderAsync(order.Id)).ShipmentId.Should().BeNull("düşen denemenin yazımı kalmaz");
+
+        await RunnerSeed.SetAttemptsAsync(kit, stepId, PaymentShipmentStepRunner.ExhaustAfter - 1);
+        before = DateTimeOffset.UtcNow;
+        var twelfth = () => RunAsync(factory, stepId);
+        await twelfth.Should().ThrowAsync<InvalidOperationException>();
+        after = DateTimeOffset.UtcNow;
+        factory.Hook.Disarm();
+
+        var exhausted = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (exhausted.State, exhausted.Reason, exhausted.Attempts).Should().Be((PaymentShipmentStepState.Waiting,
+            (PaymentShipmentStepReason?)PaymentShipmentStepReason.RetryExhausted, PaymentShipmentStepRunner.ExhaustAfter));
+        exhausted.NextAttemptAt.Should().BeOnOrAfter(before + PaymentShipmentStepRunner.ExhaustedDelay)
+            .And.BeOnOrBefore(after + PaymentShipmentStepRunner.ExhaustedDelay);
+        PaymentShipmentStepRules.IsPending(exhausted).Should().BeTrue("RetryExhausted bekleyen sayılır (§4.6.3, Karar 25)");
     }
 
     /// <summary>

@@ -25,7 +25,9 @@ public enum StepRunOutcome
     /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     ModeOff,
 
-    /// <summary>Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, adım <c>Waiting</c>/<c>SessionLive</c>.</summary>
+    /// <summary>Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, adım <c>Waiting</c>/<c>SessionLive</c>. Ya da aynı asıl
+    /// müşterinin geri alınan adımı bu koşuda bitmedi: adım bağlamadı, sıradaki denemesi
+    /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     Waiting,
 
     /// <summary>Adım <c>Bound</c>.</summary>
@@ -35,7 +37,8 @@ public enum StepRunOutcome
     /// (<c>OrdersChanged</c>, <c>Threshold</c>).</summary>
     NeedsDecision,
 
-    /// <summary>Geri alınan onayın adımı kapandı.</summary>
+    /// <summary>Geri alınan onayın adımı kapandı: bağı çözüldü, devredildi ya da kargolanmış dosyada kaldı; kararı dokunulmamış
+    /// dosyada geri çevrildi.</summary>
     Closed,
 
     /// <summary>Denemelerin hepsi yeniden denenebilir hatayla düştü: deneme sayısı arttı, sıradaki deneme
@@ -47,12 +50,21 @@ public enum StepRunOutcome
 }
 
 /// <summary>
-/// Onaylanan ödemenin kargo adımını bağlayan koşucu (banka havalesi spec'i 2026-10-10 §4.6.1-4/5/6/7, §4.6.4, §4.6.6; S3d planı Görev 6,
-/// Karar 7-12, 15, 17 a, 21 b). Adım "Evet"in SaveChanges'inde doğar; bağı commit'ten sonra, komut hattının dışında koşucu kurar:
-/// kimlik ve sürüm kapısı panelden ve otomatik onaydan geçilemez, günlüğe sahte kopya yazılırdı. Çağıranı iş ve commit sonrası tetiktir
-/// (Hangfire'ın DI kapsamında); istek içinde koşmaz, yanıt <c>ship</c> kilidinin beklemesine bağlanmaz (Karar 7). Soruların bayrağına,
-/// banka anahtarına ve bağlantı durumuna bakmaz: onaylanmış ödemenin adımı her durumda biter. Yalnız <c>Waiting</c> adımı işler; geri
-/// alınan onayın adımı (<c>Reverting</c>: çözme, bağ devri ve kararın geri çevrilmesi) bu sürümde işlenmez, öbür hâller atlanır.
+/// Onaylanan ödemenin kargo adımını bağlayan, geri alınan onayın adımını çözen koşucu (banka havalesi spec'i 2026-10-10 §4.6.1-4/5/6/7,
+/// §4.6.4, §4.6.5, §4.6.6; S3d planı Görev 6, 8, Karar 7-17, 21 b; soru 8 = 2). Adım "Evet"in SaveChanges'inde doğar, geri almanın
+/// SaveChanges'inde <c>Reverting</c> olur; bağı commit'ten sonra, komut hattının dışında koşucu kurar ve çözer: kimlik ve sürüm kapısı
+/// panelden ve otomatik onaydan geçilemez, günlüğe sahte kopya yazılırdı. Çağıranı iş ve commit sonrası tetiktir (Hangfire'ın DI
+/// kapsamında); istek içinde koşmaz, yanıt <c>ship</c> kilidinin beklemesine bağlanmaz (Karar 7). Soruların bayrağına, banka anahtarına
+/// ve bağlantı durumuna bakmaz: onaylanmış ya da geri alınmış ödemenin adımı her durumda biter. <c>Waiting</c> ve <c>Reverting</c> adımı
+/// işler, öbür hâller atlanır.
+///
+/// <para><b>Aynı müşteride önce <c>Reverting</c> (§4.6.1-4).</b> Bir <c>Waiting</c> adımın denemelerinden ve işleminden önce aynı asıl
+/// müşterinin <c>Reverting</c> adımları veritabanından okunur (tetik yalnız yeni adımı verse, vadeleri gelmemiş olsa da; müşteri
+/// anahtarı asıl kayda tek çözümle) ve her biri kendi koşusuyla, ayrı işlemlerde önce koşar: eski adımın bağı kapsayan yeni adıma
+/// geçer. Biri bitmezse (<c>ModeOff</c>, deneme düşmesi, kalıcı hata) <c>Waiting</c> adım o koşuda bağlamaz, sıradaki denemesi
+/// <see cref="RetryDelay"/> sonra (adımın jetonuyla); yoksa eski bağ yeni adımın siparişini düşürür (<c>BoundElsewhere</c>; kalan
+/// ödemesi <c>Reverting</c> adımın bağını saymaz), adım <c>NothingToBind</c>'e düşer, sonra devirle bağ ona geçip boş kart
+/// sordururdu.</para>
 ///
 /// <para><b>Bir deneme (tek işlem).</b> Adım izlemesiz okunur; işlem açılır, mod kilitli okunur (<see cref="ReadCommittedLock"/>:
 /// uçuştaki <c>disable</c>'ın commit'ini bekler; işlemin başında, yazımdan önce). Mod Off ise adım <c>ModeOff</c> ile bekler
@@ -99,6 +111,29 @@ public enum StepRunOutcome
 /// Bağlanan, devir bekleyen ve nedenine göre düşen sayıları <c>ShipmentBound</c> olayına yazılır (bir şey bağlandıysa ya da adım
 /// beklemekten çıktıysa).</para>
 ///
+/// <para><b>Geri alma (<c>Reverting</c>; §4.6.5, Karar 13-17).</b> Aynı deneme iskeleti (mod, müşteri, kilit, adımın ve müşterinin
+/// yeniden okunması, açık ve bağ dosyaları); mod Off'ta adım <c>Reverting</c>/<c>ModeOff</c> ile bekler (bekleyen sayılır), kararın
+/// geri çevrilmesi de. Sonra: (1) adımın kargo kararı kaydı olaylarından okunur (<see cref="PaymentShipmentSteps.ShippingRecordsAsync"/>;
+/// kilitten ve adımın yeniden okunmasından sonra, izlemesiz) ve kayıtlı dosyalar bağdan bağımsız, siparişlerden ÖNCE izlenerek yüklenir
+/// (jeton sırası; kalan ödemesinde karar başka adımın dosyasına uygulanmış olabilir). (2) Karar, satırların bağ işinden ÖNCE geri
+/// çevrilir (Karar 17 c; soru 8 = 2): dosya başına <see cref="ShipmentDecisionEffects.Plan"/> (adımın etkileri yeniden eskiye); ölçüt
+/// <c>Status</c> + <c>CommandedAt</c>, kararın bıraktığı hâldeki kargolanmamış dosya en eski çözülen etkinin <c>before</c>'una döner:
+/// <c>Status</c>, <c>HeldAt</c> ve <c>CommandedAt</c> önceki değerine yazılır (boşsa geri çevirmenin anı: damga düşmez, açılış
+/// penceresinin damgalı dosyayı atlama kuralı korunur); dosya değişmiş bildirilir (sürüm artar, akıştan iner). <c>CommandedAt</c>'i
+/// yalnız iki kargo çekirdeği basar: sonradan verilen her insan kararı ve başkasının her yeni bağı kararı durdurur, fiyat, iptal ve
+/// PC'lerin çekmesi durdurmaz. <c>HeldAt</c> ölçüt değildir: mod Off push'u WPF'in saniyelik değerini her gönderimde geri yazar,
+/// dokunulmamış dosya dokunulmuş sayılırdı. Müşterisi kilidin asıl kaydına çözülmeyen ya da bulunmayan dosya hâlsizdir: karar kalır.
+/// Dosya kuralı bağdan bağımsızdır: hiç bağlanmamış adımın (seçimsiz <c>decide</c>, kalan ödemesi) kararı da, kapsayan adıma devredilen
+/// bağın dosyası da döner. Durumu bir etkiyle değişmiş dosyalar <c>ShipmentDecisionReverted {files[{id, outcome, status}]}</c>'a
+/// yazılır (<c>restored</c>, <c>kept</c>, <c>shipped</c>). (3) <c>Excluded</c> olmayan her satır: bağı adımın değilse (satırın bağı
+/// siparişinkine eşit değil: "Elle gir", başka PC, başka adım) dokunulmaz; dosya kargolanmışsa bağ kalır
+/// (<c>ShipmentKeptShipped</c>, Karar 16); değilse siparişi kapsayan canlı başka adım varsa bağ ona geçer (Karar 14:
+/// <c>Excluded</c> olmayan ve bağsız satır, <c>CreatedAt</c> en eski, eşitlikte Id; hedef satıra siparişin bağı yazılır, hedefin
+/// jetonu + 1, hâli değişmez; <c>ShipmentBondMoved</c>); yoksa çözülür (<c>ShipmentId</c> boş, <c>ShipmentSetAt</c> sunucu saati;
+/// <c>PaidPrice</c> yalnız adımın yazdığıysa silinir, <c>PriceSetAt</c> çözme anı, Karar 15; <c>ShipmentUnbound</c>). (4) Saklı karar
+/// ve devri bekleyen seçim düşer, adım <c>Closed</c> (satır silinmez); eski dosya K7 ile türetilir. Eşik yeniden sorulmaz (Karar 17 e).
+/// Durumu değişen dosya varsa commit'ten sonra <c>ShipmentStatusChanged</c>.</para>
+///
 /// <para><b>Commit.</b> Son SaveChanges'ten sonra, commit'ten önce müşteri bir kez daha çözülür: değiştiyse işlem geri alınır, izleyici
 /// temizlenir (<see cref="ShipmentDecisionEffects.Collect"/>'in özgün değerleri de) ve deneme baştan kurulur. Birleştirici <c>ship</c>
 /// kilidi almaz: okumayla kayıt arasında bitmiş bir birleştirme dosyayı kopyada, siparişi asılda bırakırdı. Dosyanın durumu
@@ -107,7 +142,11 @@ public enum StepRunOutcome
 /// <para><b>Deneme sınırı (Karar 9).</b> Koşu başına en çok <see cref="AttemptsPerRun"/> deneme; jeton, 1205, 2601/2627 ve kilit zaman
 /// aşımı yeniden denenir (izleyici temizlenir, baştan). Hepsi düşerse ayrı küçük yazımda adım jetonuyla deneme sayısı + 1, sıradaki
 /// deneme <see cref="RetryDelay"/> sonra; sayı <see cref="ExhaustAfter"/>'a varınca neden <c>RetryExhausted</c> (bekleyen sayılır),
-/// sıradaki deneme <see cref="ExhaustedDelay"/> sonra. Adım sessizce kapanmaz, listede görünür (§4.6.6-6).</para>
+/// sıradaki deneme <see cref="ExhaustedDelay"/> sonra. Kalıcı (yeniden denenemeyen, iptal olmayan) hata da koşuyu sayar (kontrolcü
+/// kararı, Karar 9'a ek): deneme kesilir, aynı küçük yazım yapılır (12'de <c>RetryExhausted</c>), sonra özgün istisna aynen yeniden
+/// fırlar (işin adım yalıtımı onu loglar, Hangfire koşuyu <c>Failed</c> gösterir); küçük yazım da düşerse uyarı logu, özgün istisna yine
+/// fırlar. Böylece kalıcı hatayla düşen adım da ≈ bir saatte bekleyen sayılır, listede ve günlük uyarıda görünür. <c>Waiting</c> ve
+/// <c>Reverting</c> için geçerlidir. Adım sessizce kapanmaz, listede görünür (§4.6.6-6).</para>
 ///
 /// <para>Bağlam kapsamla paylaşılır: her deneme izleyiciyi temizleyerek başlar (aynı kapsamda sırayla koşan adımların izlenen
 /// satırları birbirine karışmasın); çağıranın bekleyen değişikliği olmamalı. Log yalnız sayı ve Id yazar.</para>
@@ -141,27 +180,55 @@ public sealed class PaymentShipmentStepRunner(
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Adımı bir kez koşturur (sınıf özeti): en çok <see cref="AttemptsPerRun"/> deneme, sonra deneme sınırı yazımı.
+    /// Adımı bir kez koşturur (sınıf özeti): <c>Waiting</c> adımdan önce aynı asıl müşterinin <c>Reverting</c> adımları kendi
+    /// koşularıyla ("Aynı müşteride önce <c>Reverting</c>"; biri bitmezse bu adım bağlamaz, <see cref="StepRunOutcome.Waiting"/>);
+    /// sonra en çok <see cref="AttemptsPerRun"/> deneme ve deneme sınırı yazımı. Kalıcı hata koşuyu sayar ve yeniden fırlar.
     /// </summary>
     /// <param name="stepId">Adım.</param>
     /// <param name="ct">İptal.</param>
     public async Task<StepRunOutcome> RunAsync(Guid stepId, CancellationToken ct)
     {
+        var head = await db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => s.Id == stepId)
+            .Select(s => new { s.LicenseId, s.State, s.CustomerKey })
+            .SingleOrDefaultAsync(ct);
+        if (head is { State: PaymentShipmentStepState.Waiting })
+            foreach (var reverting in await RevertingOfSameCustomerAsync(head.LicenseId, head.CustomerKey, ct))
+            {
+                StepRunOutcome outcome;
+                try
+                {
+                    outcome = await RunOneAsync(reverting, ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log.LogWarning(
+                        "Kargo adımı {StepId}: aynı müşterinin geri alınan adımı {RevertingStepId} kalıcı hatayla düştü ({Error}); bu adım bu koşuda bağlanmaz",
+                        stepId, reverting, ex.GetType().Name);
+                    await DeferBehindRevertingAsync(stepId, reverting, ct);
+                    throw;
+                }
+
+                if (outcome is not (StepRunOutcome.Closed or StepRunOutcome.Skipped))
+                    return await DeferBehindRevertingAsync(stepId, reverting, ct);
+            }
+
+        return await RunOneAsync(stepId, ct);
+    }
+
+    /// <summary>Adımın kendi koşusu (sınıf özeti, "Bir deneme", "Deneme sınırı"): en çok <see cref="AttemptsPerRun"/> deneme; hepsi
+    /// yeniden denenebilir hatayla düşerse deneme sınırı yazımı. Kalıcı hata denemeyi keser, koşuyu sayar (kontrolcü kararı, Karar 9'a
+    /// ek) ve özgün istisna aynen yeniden fırlar.</summary>
+    private async Task<StepRunOutcome> RunOneAsync(Guid stepId, CancellationToken ct)
+    {
         Exception? failure = null;
         for (var attempt = 1; attempt <= AttemptsPerRun; attempt++)
         {
             db.ChangeTracker.Clear();
+            Run? run;
             try
             {
-                if (await AttemptAsync(stepId, ct) is { } run)
-                {
-                    await AfterCommitAsync(stepId, run, ct);
-                    return run.Outcome;
-                }
-
-                log.LogInformation(
-                    "Kargo adımı {StepId}: müşteri kayıttan sonra başka asıl kayda çözüldü (birleştirme), deneme {Attempt} geri alındı",
-                    stepId, attempt);
+                run = await AttemptAsync(stepId, ct);
             }
             catch (Exception ex) when (IsRetryable(ex) && !ct.IsCancellationRequested)
             {
@@ -169,11 +236,105 @@ public sealed class PaymentShipmentStepRunner(
                 log.LogInformation(
                     "Kargo adımı {StepId}: deneme {Attempt} eşzamanlı yazıma çarptı ({Error}, sql={SqlNumber})",
                     stepId, attempt, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex));
+                continue;
             }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                await CountPermanentFailureAsync(stepId, ex, ct);
+                throw;
+            }
+
+            if (run is not null)
+            {
+                await AfterCommitAsync(stepId, run, ct);
+                return run.Outcome;
+            }
+
+            log.LogInformation(
+                "Kargo adımı {StepId}: müşteri kayıttan sonra başka asıl kayda çözüldü (birleştirme), deneme {Attempt} geri alındı",
+                stepId, attempt);
         }
 
         db.ChangeTracker.Clear();
         return await RecordFailureAsync(stepId, failure, ct);
+    }
+
+    /// <summary>
+    /// Kalıcı hata koşuyu sayar (sınıf özeti, "Deneme sınırı"; kontrolcü kararı, Karar 9'a ek): izleyici temizlenir, deneme sınırı
+    /// yazımı (<see cref="RecordFailureAsync"/>: deneme sayısı + 1, 12'de <c>RetryExhausted</c>). O yazım da düşerse (bağlantı yok,
+    /// jeton) yalnız uyarı logu: kaydın hatası özgün istisnayı örtmez, çağıran onu yine fırlatır.
+    /// </summary>
+    private async Task CountPermanentFailureAsync(Guid stepId, Exception failure, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        try
+        {
+            await RecordFailureAsync(stepId, failure, ct);
+        }
+        catch (Exception ex)
+        {
+            db.ChangeTracker.Clear();
+            log.LogWarning(
+                "Kargo adımı {StepId}: kalıcı hatadan ({Error}) sonra deneme sayısı yazılamadı ({RecordError}, sql={SqlNumber}); özgün hata yine fırlar",
+                stepId, failure.GetType().Name, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex));
+        }
+    }
+
+    /// <summary>
+    /// Aynı asıl müşterinin geri alınan adımları (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>"): lisansın <c>Reverting</c>
+    /// adımları, vadesine bakılmadan, doğuş sırasıyla (eşitlikte Id); müşteri anahtarları asıl kayda tek çözümle. İzlemesiz okur.
+    /// </summary>
+    private async Task<IReadOnlyList<Guid>> RevertingOfSameCustomerAsync(Guid licenseId, string customerKey, CancellationToken ct)
+    {
+        var reverting = await db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && s.State == PaymentShipmentStepState.Reverting)
+            .OrderBy(s => s.CreatedAt).ThenBy(s => s.Id)
+            .Select(s => new { s.Id, s.CustomerKey })
+            .ToListAsync(ct);
+        if (reverting.Count == 0) return [];
+
+        var canonical = await customerIds.CanonicalHexOfAsync(licenseId,
+            reverting.Select(s => s.CustomerKey).Append(customerKey), ct);
+        var customer = KeyOf(canonical[customerKey]);
+        return reverting
+            .Where(s => string.Equals(KeyOf(canonical[s.CustomerKey]), customer, StringComparison.Ordinal))
+            .Select(s => s.Id)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Aynı müşterinin geri alınan adımı bitmedi (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>"): <c>Waiting</c> adım bu koşuda
+    /// bağlamaz, sıradaki denemesi <see cref="RetryDelay"/> sonra; ayrı küçük yazımda, adımın jetonuyla (+ 1). Adım artık
+    /// <c>Waiting</c> değilse ya da yazım düşerse (eşzamanlı yazım, bağlantı) hiçbir şey yazılmaz, log; sonraki koşu taze okur. Hata
+    /// çağırana çıkmaz.
+    /// </summary>
+    private async Task<StepRunOutcome> DeferBehindRevertingAsync(Guid stepId, Guid revertingId, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        try
+        {
+            var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == stepId, ct);
+            if (step is not { State: PaymentShipmentStepState.Waiting }) return StepRunOutcome.Skipped;
+
+            step.NextAttemptAt = DateTimeOffset.UtcNow + RetryDelay;
+            step.Version++;
+            await db.SaveChangesAsync(ct);
+            log.LogInformation(
+                "Kargo adımı {StepId}: aynı müşterinin geri alınan adımı {RevertingStepId} bitmedi; bu koşuda bağlanmaz, sıradaki deneme {NextAttemptAt:O}",
+                stepId, revertingId, step.NextAttemptAt);
+            return StepRunOutcome.Waiting;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            log.LogWarning(
+                "Kargo adımı {StepId}: geri alınan adımın ardında bekleme yazılamadı ({Error}, sql={SqlNumber}); sonraki koşu taze okur",
+                stepId, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex));
+            return StepRunOutcome.Skipped;
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+        }
     }
 
     /// <summary>Bir deneme, tek işlemde (sınıf özeti, "Bir deneme"). Müşteri kayıttan sonra başka asıl kayda çözüldüyse boş: işlem
@@ -184,7 +345,7 @@ public sealed class PaymentShipmentStepRunner(
             .Where(s => s.Id == stepId)
             .Select(s => new { s.LicenseId, s.State, s.CustomerKey })
             .SingleOrDefaultAsync(ct);
-        if (head is null || head.State != PaymentShipmentStepState.Waiting)
+        if (head is null || head.State is not (PaymentShipmentStepState.Waiting or PaymentShipmentStepState.Reverting))
             return new Run(StepRunOutcome.Skipped, head?.LicenseId ?? Guid.Empty);
 
         var licenseId = head.LicenseId;
@@ -208,10 +369,14 @@ public sealed class PaymentShipmentStepRunner(
         if (await CanonicalAsync(licenseId, step.CustomerKey, ct) != customer) return null;
 
         // Dosyalar siparişlerden ÖNCE (jeton sırası, ShipmentAmountDeriver): müşterinin açık dosyaları ve adımın kurduğu bağların
-        // dosyaları (bu koşuda bağlanacak bir şey kalmasa da saklı kararın ve eşiğin dosyası onlardandır).
+        // dosyaları (bu koşuda bağlanacak bir şey kalmasa da saklı kararın ve eşiğin dosyası onlardandır). Geri alınan adımın kayıtlı
+        // dosyaları da siparişlerden önce (RevertAsync).
         var open = (await scope.LoadOpenShipmentsAsync(customer, null, ct)).ToList();
         var bondFiles = await scope.LoadShipmentsAsync(
             step.Orders.Where(o => o.BoundShipmentId is not null).Select(o => o.BoundShipmentId!.Value), ct);
+        if (step.State == PaymentShipmentStepState.Reverting)
+            return await RevertAsync(scope, step, customer, bondFiles, transaction, now, ct);
+
         var rows = step.Orders.Where(o => !o.Excluded).OrderBy(o => o.OrderId).ToList();
         var orders = await scope.TryLoadOrdersAsync(rows.Select(r => r.OrderId).ToList(), ct);
         var sessions = await SessionsAsync(licenseId, orders.Values, ct);
@@ -324,12 +489,15 @@ public sealed class PaymentShipmentStepRunner(
         return new Run(OutcomeOf(state), licenseId, statusChanged, lines.Bindable.Count, lines.Live, lines.Dropped.Count);
     }
 
-    /// <summary>Mod Off (§4.6.1-7): adım <c>ModeOff</c> ile bekler, sıradaki deneme <see cref="RetryDelay"/> sonra, jeton + 1.</summary>
+    /// <summary>Mod Off (§4.6.1-7): adım <c>ModeOff</c> ile bekler (<c>Waiting</c> ya da <c>Reverting</c>; geri alınan adımın kararının
+    /// geri çevrilmesi de bekler), sıradaki deneme <see cref="RetryDelay"/> sonra (5 dakikalık iş onu her tıkta yeniden seçmez), jeton
+    /// + 1.</summary>
     private async Task<Run> WaitModeOffAsync(
         Guid stepId, Guid licenseId, DateTimeOffset now, IDbContextTransaction? transaction, CancellationToken ct)
     {
         var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == stepId, ct);
-        if (step is null || step.State != PaymentShipmentStepState.Waiting) return new Run(StepRunOutcome.Skipped, licenseId);
+        if (step is null || step.State is not (PaymentShipmentStepState.Waiting or PaymentShipmentStepState.Reverting))
+            return new Run(StepRunOutcome.Skipped, licenseId);
 
         step.Reason = PaymentShipmentStepReason.ModeOff;
         step.NextAttemptAt = now + RetryDelay;
@@ -339,12 +507,171 @@ public sealed class PaymentShipmentStepRunner(
         return new Run(StepRunOutcome.ModeOff, licenseId);
     }
 
-    /// <summary>Deneme sınırı (sınıf özeti, "Deneme sınırı"): ayrı küçük yazımda, adım jetonuyla.</summary>
+    /// <summary>
+    /// Geri alınan onayın adımı (sınıf özeti, "Geri alma"): kayıt, kayıtlı dosyalar (siparişlerden önce), kararın geri çevrilmesi
+    /// (satırlardan önce), satırların bağı (kargolanmışta kalır, kapsayan adıma geçer ya da çözülür), adım <c>Closed</c>, K7, olaylar,
+    /// tek kayıt; müşteri kayıttan sonra yeniden çözülür (değiştiyse boş: işlem geri alınır, deneme baştan), commit.
+    /// </summary>
+    private async Task<Run?> RevertAsync(SalesCommandScope scope, PaymentShipmentStep step, string customer,
+        IReadOnlyDictionary<Guid, Shipment> bondFiles, IDbContextTransaction? transaction, DateTimeOffset now, CancellationToken ct)
+    {
+        var licenseId = step.LicenseId;
+        var record = (await PaymentShipmentSteps.ShippingRecordsAsync(db, licenseId, step.PaymentId, [step.Id], log, ct))[step.Id];
+        var recorded = await scope.LoadShipmentsAsync(record.EffectsNewestFirst.Select(e => e.ShipmentId), ct);
+        var rows = step.Orders.Where(o => !o.Excluded).OrderBy(o => o.OrderId).ToList();
+        var orders = await scope.TryLoadOrdersAsync(rows.Select(r => r.OrderId).ToList(), ct);
+
+        // (Karar 17 c) Karar satırların bağ işinden ÖNCE: dosya kuralı bağdan bağımsızdır.
+        var undo = await UndoDecisionAsync(scope, step, customer, record, recorded, now, ct);
+
+        var own = rows.Where(r => orders.TryGetValue(r.OrderId, out var o) && SetByStep(r, o)).ToList();
+        var shipped = own
+            .Where(r => bondFiles.GetValueOrDefault(r.BoundShipmentId!.Value) is { Status: ShipmentStatus.Shipped })
+            .Select(r => r.OrderId)
+            .ToHashSet();
+        var targets = await BondTargetsAsync(step, own.Where(r => !shipped.Contains(r.OrderId)).ToList(), orders, ct);
+        var kept = new Dictionary<Guid, int>();
+        var moved = new Dictionary<(Guid File, Guid Step), int>();
+        var unbound = new Dictionary<Guid, int>();
+        var movedTo = new HashSet<Guid>();
+        foreach (var row in own)
+        {
+            var order = orders[row.OrderId];
+            var file = order.ShipmentId!.Value;
+            if (shipped.Contains(row.OrderId))
+            {
+                // Karar 16: kargolanmış dosyada bağ kalır; isteğin kalanı açık görünür (okuyucu Closed adımın bağını saymaz).
+                kept[file] = kept.GetValueOrDefault(file) + 1;
+                continue;
+            }
+
+            if (targets.TryGetValue(row.OrderId, out var target))
+            {
+                // Karar 14: bağ kapsayan en eski canlı adıma geçer; sipariş ve dosya değişmez, hedefin hâli değişmez.
+                target.BoundShipmentId = order.ShipmentId;
+                target.BoundSetAt = order.ShipmentSetAt;
+                if (movedTo.Add(target.StepId)) target.Step.Version++;
+                moved[(file, target.StepId)] = moved.GetValueOrDefault((file, target.StepId)) + 1;
+                continue;
+            }
+
+            // Çözme (§4.6.5, Karar 15): damga silinmez, sunucu saatiyle ilerler; PaidPrice yalnız adımın yazdığıysa silinir.
+            var paidByStep = order.PriceSetAt == row.BoundSetAt && order.PaidPrice == row.PriceAtApproval;
+            order.ShipmentId = null;
+            order.ShipmentSetAt = scope.Now;
+            scope.MarkChanged(order, OrderUnit.Shipment);
+            if (paidByStep)
+            {
+                order.PaidPrice = null;
+                order.PriceSetAt = scope.Now;
+                scope.MarkChanged(order, OrderUnit.Price);
+            }
+            unbound[file] = unbound.GetValueOrDefault(file) + 1;
+        }
+
+        // Saklı karar ve devri bekleyen seçim düşer (satır silinmez); eşik yeniden sorulmaz (Karar 17 e).
+        step.Decision = null;
+        step.State = PaymentShipmentStepState.Closed;
+        step.Reason = null;
+        step.NextAttemptAt = null;
+        step.Attempts = 0;
+        step.StateChangedAt = now;
+        step.Version++;
+        await scope.RederiveAffectedAsync(ct);
+        if (undo.Files.Count > 0)
+            AddEvent(step, BankDecisionActions.ShipmentDecisionReverted, now, new RevertedDetails(undo.Files));
+        foreach (var (file, count) in kept)
+            AddEvent(step, BankDecisionActions.ShipmentKeptShipped, now, new FileOrdersDetails(file, count));
+        foreach (var ((file, to), count) in moved)
+            AddEvent(step, BankDecisionActions.ShipmentBondMoved, now, new MovedDetails(file, to, count));
+        foreach (var (file, count) in unbound)
+            AddEvent(step, BankDecisionActions.ShipmentUnbound, now, new FileOrdersDetails(file, count));
+        await db.SaveChangesAsync(ct);
+
+        if (await CanonicalAsync(licenseId, step.CustomerKey, ct) != customer) return null;
+        if (transaction is not null) await transaction.CommitAsync(ct);
+        return new Run(StepRunOutcome.Closed, licenseId, undo.StatusChanged ? customer : null,
+            Unbound: unbound.Values.Sum(), Moved: moved.Values.Sum(), Kept: kept.Values.Sum(), Restored: undo.Restored);
+    }
+
+    /// <summary>
+    /// Kararın geri çevrilmesi (Karar 17 c; sınıf özeti, "Geri alma" 2): adımın etkileri dosya başına (ilk görülme sırasıyla)
+    /// <see cref="ShipmentDecisionEffects.Plan"/>'a verilir. Bulunmayan ya da müşterisi kilidin asıl kaydına çözülmeyen dosya (tek
+    /// <see cref="CustomerIdResolver.CanonicalHexOfAsync"/>) hâlsizdir. Yazılacak hâl dosyaya konur (<c>Status</c>, <c>HeldAt</c>,
+    /// <c>CommandedAt</c>), dosya değişmiş bildirilir. Sonuçlu dosyalar olayın girdisidir (durum kodu yazımdan sonraki hâl; bulunmayan
+    /// dosyada boş).
+    /// </summary>
+    private async Task<DecisionUndoSummary> UndoDecisionAsync(SalesCommandScope scope, PaymentShipmentStep step, string customer,
+        StepShippingRecord record, IReadOnlyDictionary<Guid, Shipment> recorded, DateTimeOffset now, CancellationToken ct)
+    {
+        if (record.EffectsNewestFirst.Count == 0) return new DecisionUndoSummary([], false, 0);
+
+        var canonical = recorded.Count == 0
+            ? new Dictionary<string, string>()
+            : await customerIds.CanonicalHexOfAsync(step.LicenseId, recorded.Values.Select(s => s.CustomerId), ct);
+        var lockCustomer = KeyOf(customer);
+        var files = new List<RevertedFile>();
+        var statusChanged = false;
+        var restored = 0;
+        foreach (var byFile in record.EffectsNewestFirst.GroupBy(e => e.ShipmentId))
+        {
+            var file = recorded.GetValueOrDefault(byFile.Key);
+            var current = file is not null
+                          && string.Equals(KeyOf(canonical[file.CustomerId]), lockCustomer, StringComparison.Ordinal)
+                ? new ShipmentFileState(file.Status, file.HeldAt, file.CommandedAt)
+                : null;
+            var plan = ShipmentDecisionEffects.Plan(byFile.Key, current, byFile.ToList(), now);
+            if (plan.Write is { } write && file is not null)
+            {
+                statusChanged |= file.Status != write.Status;
+                file.Status = write.Status;
+                file.HeldAt = write.HeldAt;
+                file.CommandedAt = write.CommandedAt;
+                scope.MarkShipmentChanged(file);
+            }
+
+            if (plan.Outcome is not { } outcome) continue;
+            if (outcome == DecisionUndoOutcome.Restored) restored++;
+            files.Add(new RevertedFile(byFile.Key, outcome.ToString().ToLowerInvariant(),
+                file is null ? null : ShipmentDecisionEffects.StatusCode(file.Status)));
+        }
+
+        return new DecisionUndoSummary(files, statusChanged, restored);
+    }
+
+    /// <summary>
+    /// Bağ devrinin hedefleri (Karar 14; sınıf özeti, "Geri alma" 3), sipariş başına: aynı siparişi <c>Excluded</c> olmayan ve bağsız
+    /// (bağ alanları siparişin bugünkü bağı değil: boş ya da bayat) satırında taşıyan canlı (<c>Reverting</c>/<c>Closed</c> değil) başka
+    /// adımların satırlarından adımın <c>CreatedAt</c>'i en eski, eşitlikte Id. Satırlar adımlarıyla birlikte izlenerek okunur: devir
+    /// hedef satıra yazar ve hedefin jetonunu artırır. Aynı sipariş aynı müşteri satırıdır: kilit aynı.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<Guid, PaymentShipmentStepOrder>> BondTargetsAsync(PaymentShipmentStep step,
+        IReadOnlyList<PaymentShipmentStepOrder> movable, IReadOnlyDictionary<Guid, Order> orders, CancellationToken ct)
+    {
+        if (movable.Count == 0) return new Dictionary<Guid, PaymentShipmentStepOrder>();
+
+        var licenseId = step.LicenseId;
+        var stepId = step.Id;
+        var orderIds = movable.Select(r => r.OrderId).ToList();
+        var candidates = await db.PaymentShipmentStepOrders
+            .Include(o => o.Step)
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && o.StepId != stepId && !o.Excluded
+                        && o.Step.State != PaymentShipmentStepState.Reverting && o.Step.State != PaymentShipmentStepState.Closed)
+            .ToListAsync(ct);
+        return candidates
+            .Where(o => !SetByStep(o, orders[o.OrderId]))
+            .GroupBy(o => o.OrderId)
+            .ToDictionary(g => g.Key, g => g.OrderBy(o => o.Step.CreatedAt).ThenBy(o => o.StepId).First());
+    }
+
+    /// <summary>Deneme sınırı (sınıf özeti, "Deneme sınırı"): ayrı küçük yazımda, adım jetonuyla; <c>Waiting</c> ya da
+    /// <c>Reverting</c> adımda (geri alınan adım da <c>RetryExhausted</c> ile bekleyen sayılır).</summary>
     private async Task<StepRunOutcome> RecordFailureAsync(Guid stepId, Exception? failure, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == stepId, ct);
-        if (step is null || step.State != PaymentShipmentStepState.Waiting) return StepRunOutcome.Skipped;
+        if (step is null || step.State is not (PaymentShipmentStepState.Waiting or PaymentShipmentStepState.Reverting))
+            return StepRunOutcome.Skipped;
 
         step.Attempts++;
         step.Version++;
@@ -383,9 +710,14 @@ public sealed class PaymentShipmentStepRunner(
             await labels.TryApplyAndSaveByWpfCustomersAsync(run.LicenseId, WaLabelEvent.ShipmentStatusChanged, [customer], ct);
         if (run.Outcome == StepRunOutcome.Skipped) return;
 
-        log.LogInformation(
-            "Kargo adımı {StepId}: {Outcome} — {Bound} sipariş bağlandı, {Live} devir bekliyor, {Dropped} düştü (license={LicenseId})",
-            stepId, run.Outcome, run.Bound, run.Live, run.Dropped, run.LicenseId);
+        if (run.Outcome == StepRunOutcome.Closed)
+            log.LogInformation(
+                "Kargo adımı {StepId}: Closed — {Unbound} bağ çözüldü, {Moved} bağ devredildi, {Kept} bağ kargolanmış dosyada kaldı, {Restored} dosyada karar geri çevrildi (license={LicenseId})",
+                stepId, run.Unbound, run.Moved, run.Kept, run.Restored, run.LicenseId);
+        else
+            log.LogInformation(
+                "Kargo adımı {StepId}: {Outcome} — {Bound} sipariş bağlandı, {Live} devir bekliyor, {Dropped} düştü (license={LicenseId})",
+                stepId, run.Outcome, run.Bound, run.Live, run.Dropped, run.LicenseId);
     }
 
     /// <summary>Satırların sınıfı (sınıf özeti, "Bir deneme"): adımın bağı, bağlanabilir, devir bekleyen sayısı ve düşenler.</summary>
@@ -620,6 +952,7 @@ public sealed class PaymentShipmentStepRunner(
     {
         PaymentShipmentStepState.Waiting => StepRunOutcome.Waiting,
         PaymentShipmentStepState.Bound => StepRunOutcome.Bound,
+        PaymentShipmentStepState.Closed => StepRunOutcome.Closed,
         _ => StepRunOutcome.NeedsDecision,
     };
 
@@ -630,9 +963,34 @@ public sealed class PaymentShipmentStepRunner(
         || ex is SalesCommandRejection { Code: SalesCommandRejection.CodeStale or SalesCommandRejection.CodeContentConflict };
 
     /// <summary>Bir koşunun sonucu, commit sonrası işi ve logu için.</summary>
-    /// <param name="StatusChangedCustomer">Saklı kararla bir dosyanın durumu değiştiyse müşteri (etiket kuralı).</param>
+    /// <param name="StatusChangedCustomer">Saklı kararla ya da kararın geri çevrilmesiyle bir dosyanın durumu değiştiyse müşteri
+    /// (etiket kuralı).</param>
+    /// <param name="Unbound">Geri almada çözülen bağ sayısı.</param>
+    /// <param name="Moved">Geri almada kapsayan adıma devredilen bağ sayısı.</param>
+    /// <param name="Kept">Geri almada kargolanmış dosyada kalan bağ sayısı.</param>
+    /// <param name="Restored">Geri almada kararın geri çevrildiği (önceki hâline dönen) dosya sayısı.</param>
     private sealed record Run(
-        StepRunOutcome Outcome, Guid LicenseId, string? StatusChangedCustomer = null, int Bound = 0, int Live = 0, int Dropped = 0);
+        StepRunOutcome Outcome, Guid LicenseId, string? StatusChangedCustomer = null, int Bound = 0, int Live = 0, int Dropped = 0,
+        int Unbound = 0, int Moved = 0, int Kept = 0, int Restored = 0);
+
+    /// <summary>Kararın geri çevrilmesinin sonucu (<see cref="UndoDecisionAsync"/>): olayın dosyaları, bir dosyanın durumu değişti mi
+    /// (etiket) ve dönen dosya sayısı.</summary>
+    private sealed record DecisionUndoSummary(IReadOnlyList<RevertedFile> Files, bool StatusChanged, int Restored);
+
+    /// <summary><c>ShipmentDecisionReverted</c> olayının <c>DetailsJson</c>'ı (Karar 17 d): durumu bir etkiyle değişmiş dosyalar.</summary>
+    private sealed record RevertedDetails(IReadOnlyList<RevertedFile> Files);
+
+    /// <summary><see cref="RevertedDetails"/>'in dosyası: Id, sonuç (<c>restored</c>, <c>kept</c>, <c>shipped</c>) ve geri
+    /// çevirmeden sonraki durum (küçük harf kod; bulunmayan dosyada boş).</summary>
+    private sealed record RevertedFile(Guid Id, string Outcome, string? Status);
+
+    /// <summary><c>ShipmentUnbound</c> ve <c>ShipmentKeptShipped</c> olaylarının <c>DetailsJson</c>'ı: bağın dosyası ve sipariş
+    /// sayısı.</summary>
+    private sealed record FileOrdersDetails(Guid ShipmentId, int Orders);
+
+    /// <summary><c>ShipmentBondMoved</c> olayının <c>DetailsJson</c>'ı (Karar 14): devredilen bağın dosyası, hedef adım ve sipariş
+    /// sayısı.</summary>
+    private sealed record MovedDetails(Guid ShipmentId, Guid ToStepId, int Orders);
 
     /// <summary>Bir satır, siparişi (bulunmadıysa boş) ve süzgecin sınıfı (adımın bağında boş).</summary>
     private sealed record Line(PaymentShipmentStepOrder Row, Order? Order, ShippingOrderVerdict? Verdict);

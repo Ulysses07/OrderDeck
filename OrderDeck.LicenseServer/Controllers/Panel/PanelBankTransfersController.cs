@@ -97,7 +97,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>decisionRevision</c> yoksa 400 <c>invalid-request</c>; revizyon, <c>requestId</c> ve 409'lar öbür karar uçlarının kuralı, karar
 /// katmanına girmemiş satır <c>stale</c>; personel 48 saatten eski onayı geri alamaz, 403 <c>revert-window</c>: kural Onaylananlar'ın
 /// personel penceresiyle tek, <see cref="BankTransferReader.InApprovedWindow"/>). Başarı 200 <see cref="BankRevertResultDto"/>
-/// (<c>unmatched</c>, yeni revizyon, ödemenin yeni hâli, kargo alanları). Hareket silinmişse (saklama işi, hesap reddi, "Kaldır ve
+/// (<c>unmatched</c>, yeni revizyon, ödemenin yeni hâli, kargonun üç alanı: <c>shipmentDecisionKept</c>, <c>shipped</c>,
+/// <c>recipientPaysFlagSet</c>; S3d planı Görev 8). Hareket silinmişse (saklama işi, hesap reddi, "Kaldır ve
 /// sil") ödeme yolu koşar (S3b Görev 13, Karar 15): 200, karar ve revizyon boş (<c>DecidedVia</c> geri alanın yüzeyi; istek
 /// revizyonsuzdur, jeton <c>Payment.Status</c>); aynı onayı geri alan kaybeden ikinci istek 409 <c>already-decided</c> alır (karar ve
 /// revizyon boş, yüzey ve an hareketin son <c>Reverted</c> olayından); ödeme de olay da yoksa 404. İmha kaydının yapanı
@@ -322,7 +323,7 @@ public sealed class PanelBankTransfersController(
     {
         BankDecisionReplyKind.Ok => Ok(new BankRevertResultDto(reply.Decision?.ToString().ToLowerInvariant(),
             reply.DecisionRevision, reply.PaymentStatus!.Value.ToString().ToLowerInvariant(), reply.ShipmentDecisionKept,
-            reply.Shipped)),
+            reply.Shipped, reply.RecipientPaysFlagSet)),
         BankDecisionReplyKind.AlreadyDecided => AlreadyDecided(reply.Decision, reply.DecisionRevision, reply.DecidedVia,
             reply.DecidedAt),
         BankDecisionReplyKind.Stale => Problem(title: "stale", detail: "Havale bu arada değişti; listeyi yenileyin.",

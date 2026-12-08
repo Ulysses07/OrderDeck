@@ -46,9 +46,11 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 ///
 /// <para><b>Hata yalıtımı</b> (<see cref="BankMatchSweepJob"/>'ın kalıbı): bir adımın hatası sıradakini bekletmez. Hata adımın
 /// Id'siyle loglanır (ilk <see cref="MaxReportedFailures"/>'i Error, gerisi Debug), sıradakine geçilir, sonda tek
-/// <see cref="AggregateException"/> (Hangfire koşuyu <c>Failed</c> gösterir); düşen adımın yazımı kalmaz, sonraki koşu yeniden alır.
-/// Koşucunun yeniden denenebilir çakışmaları kendi içindedir (deneme sınırı, Karar 9): buraya yalnız kalıcı hata çıkar. Yalnız işin
-/// kendi iptali döngüyü hemen keser, hata sayılmaz.</para>
+/// <see cref="AggregateException"/> (Hangfire koşuyu <c>Failed</c> gösterir); düşen denemenin yazımı kalmaz, sonraki koşu yeniden alır.
+/// Koşucunun yeniden denenebilir çakışmaları kendi içindedir (deneme sınırı, Karar 9): buraya yalnız kalıcı hata çıkar. Koşucu onu da
+/// önce koşu sayar (kontrolcü kararı, Karar 9'a ek: deneme sayısı + 1, sıradaki deneme 4 dk sonra, 12'de <c>RetryExhausted</c> ile
+/// bekleyen sayılır, listede ve günlük uyarıda görünür, saatte bir denenir; bu küçük yazım da düşerse yalnız uyarı logu), sonra özgün
+/// istisnayı aynen fırlatır. Yalnız işin kendi iptali döngüyü hemen keser, hata sayılmaz.</para>
 ///
 /// <para><b>Günlük uyarı (Karar 25; §14 "Gözlem").</b> Bir günü geçen (<c>StateChangedAt</c>; <c>NextAttemptAt</c> saatte bir ilerler)
 /// bekleyen adım (<see cref="PaymentShipmentStepRules.Pending"/>: kart, menü sayısı ve liste aynı ifadeyi okur) ve bir günü geçen

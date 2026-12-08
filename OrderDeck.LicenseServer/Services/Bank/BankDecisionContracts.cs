@@ -89,8 +89,12 @@ public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchD
     BankDecisionSurface? DecidedVia, DateTimeOffset? DecidedAt, bool Replayed = false);
 
 /// <summary>Geri almanın ve bağ kaldırmanın sonucu (<c>BankPaymentDecisionService.RevertAsync</c>; tasarım §6 <c>revert</c>, §11.2,
-/// §11.3; S3b planı Görev 12, 13, Karar 13, 14, 15, 16). Uç onu HTTP yanıtına çevirir: <see cref="BankDecisionReplyKind.Ok"/> 200
-/// <c>{decision, decisionRevision, paymentStatus, shipmentDecisionKept, shipped}</c>. Hareket silinmişse ödeme yolu koşar (Karar 15):
+/// §11.3; S3b planı Görev 12, 13, Karar 13, 14, 15, 16; S3d planı Görev 8, Karar 13, 17). Uç onu HTTP yanıtına çevirir:
+/// <see cref="BankDecisionReplyKind.Ok"/> 200 <c>{decision, decisionRevision, paymentStatus, shipmentDecisionKept, shipped,
+/// recipientPaysFlagSet}</c>. Üç kargo alanı geri alma anındaki tahmindir (<c>PaymentShipmentSteps.RevertEffectsAsync</c>, adımlar
+/// <c>Reverting</c> olmadan önce): kargo bağının çözülmesi ya da devri ve kargo kararının geri çevrilmesi commit'ten sonra koşucudadır,
+/// son söz koşucunun olaylarınındır (<c>ShipmentKeptShipped</c>, <c>ShipmentDecisionReverted</c>). Hareket silinmişse ödeme yolu koşar
+/// (Karar 15):
 /// 200'de karar ve revizyon boş (karar satırı hareketle silindi), <see cref="DecidedVia"/> geri alanın yüzeyi; aynı onayı geri alan
 /// kaybeden ikinci istek <see cref="BankDecisionReplyKind.AlreadyDecided"/> alır (409 <c>already-decided</c>; karar ve revizyon boş,
 /// yüzey ve an hareketin son <c>Reverted</c> olayından); ödeme de olay da yoksa <see cref="BankDecisionReplyKind.NotFound"/> (404).
@@ -105,17 +109,26 @@ public sealed record BankDecisionReply(BankDecisionReplyKind Kind, PaymentMatchD
 /// <param name="DecisionRevision">Kararla aynı kuralla: yeni ya da satırın revizyonu.</param>
 /// <param name="PaymentStatus">Geri alınan ödemenin yeni hâli: banka satırı <c>Rejected</c>, "Evet" dekontu <c>Pending</c>, bağ
 /// kaldırmada dekontun değişmeyen <c>Approved</c>'ı; yalnız <see cref="BankDecisionReplyKind.Ok"/>'ta.</param>
-/// <param name="ShipmentDecisionKept">Geri alınan adımlardan birinde verilmiş kargo kararı var (S3b'de yer tutucu: adımın kararı
-/// doluysa doğru; S3d yeniden tanımlar, kargo bağı ve kararın etkisi koşucuda).</param>
-/// <param name="Shipped">Adımın kurduğu bağın dosyası kargolanmış (verisi S3d; S3b'de hep yanlış).</param>
+/// <param name="ShipmentDecisionKept">Geri alınan adımlardan birinin uyguladığı kargo kararı geri alma anında bir dosyada
+/// dönmeyecek görünüyor (S3d planı Karar 13, 17; soru 8 = 2): kayıtlı adımda Karar 17'nin planı güncel dosya satırlarıyla bir etkinin
+/// durumunu değiştirdiği dosyayı döndürmüyor (sonradan dokunulmuş: <c>Kept</c>, kargolanmış: <c>Shipped</c>); kayıtsız adımda
+/// (olaylarının hiçbirinde etki kaydı yok) önceki hâl <c>Bound</c>/<c>BoundNeedsDecision</c> ∧ karar <c>hold</c>,
+/// <c>recipient-pays</c> ya da <c>ship-now</c>. Yanlış "karar geri alınıyor" demek değildir: kararsız adımda (siparişsiz dahil),
+/// <c>normal</c>'de, saklı kararda ve bağ kaldırmada da yanlış; arayüz yalnız doğruyu metne çevirir.</param>
+/// <param name="Shipped">Geri alınan adımlardan birinin kurduğu bağın (satırın bağı siparişinkine eşit) dosyası geri alma anında
+/// kargolanmış: koşucu o bağı çözmez (Karar 16).</param>
 /// <param name="DecidedVia">Kararın verildiği yer (satırın <c>DecidedVia</c>'sı ya da ilk yanıtın olayının yüzeyi).</param>
 /// <param name="DecidedAt">Kararın anı: yeni yazımda geri almanın anı, ilk yanıtta olayın, <c>already-decided</c>'da hareketin son
 /// karar olayının anı (S3b planı Karar 19; hareketi silinmiş onayda son <c>Reverted</c> olayının).</param>
 /// <param name="Replayed">Yanıt aynı <c>requestId</c>'nin ilk yanıtıdır (<c>Reverted</c> olayından), bu istek hiçbir şey yazmadı:
-/// commit sonrası etiket yalnız yeni yazımda koşar (S3b planı Karar 5).</param>
+/// commit sonrası etiket ve koşucunun tetiği yalnız yeni yazımda koşar (S3b planı Karar 5).</param>
+/// <param name="RecipientPaysFlagSet">Geri alınan adımlardan birinin kart kararı (<c>decide</c>) <c>recipient-pays</c> vermiş
+/// (uygulanmış ya da saklı) ve kişinin alıcı-öder bayrağı o karardan önce kapalıymış (olayın <c>recipientPaysFlagBefore</c>'u):
+/// masaüstü bayrağı decide başarısında kurduğu için açık kalmıştır, sunucu yazmaz; işareti kaldıran düğme masaüstündedir (S3d planı
+/// Karar 17 d). Varsayılan değerli son parametre: geri almanın öbür yanıtlarında yanlış.</param>
 public sealed record BankRevertReply(BankDecisionReplyKind Kind, PaymentMatchDecision? Decision, int? DecisionRevision,
     PaymentStatus? PaymentStatus, bool ShipmentDecisionKept, bool Shipped, BankDecisionSurface? DecidedVia,
-    DateTimeOffset? DecidedAt, bool Replayed);
+    DateTimeOffset? DecidedAt, bool Replayed, bool RecipientPaysFlagSet = false);
 
 /// <summary>Tek tahsisin geri alınmasının sonucunun türü (<c>BankPaymentDecisionService.ReverseAllocationAsync</c>; tasarım §6
 /// <c>allocations/{id}/reverse</c>; S3b planı Görev 14, Karar 17): uç onu HTTP yanıtına çevirir. Uç üç hâlde de açıktır (§2.7): hâl

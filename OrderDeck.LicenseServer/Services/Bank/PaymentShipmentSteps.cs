@@ -36,6 +36,28 @@ public sealed record ShippingBirth(
     PaymentShipmentStepReason? Reason, bool OrderSetReliable, IReadOnlyList<ShrinkTrace> Shrunk, decimal? Difference);
 
 /// <summary>
+/// Geri alma yanıtının kargo alanları (<see cref="PaymentShipmentSteps.RevertEffectsAsync"/>; banka havalesi spec'i 2026-10-10 §11.2;
+/// S3d planı Görev 8, Karar 13, 17): geri alma anındaki tahmin; son söz koşucunun olaylarınındır.
+/// </summary>
+/// <param name="ShipmentDecisionKept">Adımlardan birinin uyguladığı kargo kararı bir dosyada dönmeyecek görünüyor (sonradan dokunulmuş
+/// ya da kargolanmış), kayıtsız adımda önceki hâlden yedek.</param>
+/// <param name="Shipped">Adımlardan birinin kurduğu bağın dosyası kargolanmış.</param>
+/// <param name="RecipientPaysFlagSet">Adımlardan birinin kart kararı <c>recipient-pays</c> vermiş ve kişinin alıcı-öder bayrağı ondan
+/// önce kapalıymış (masaüstü bayrağı kurdu).</param>
+public sealed record RevertEffects(bool ShipmentDecisionKept, bool Shipped, bool RecipientPaysFlagSet);
+
+/// <summary>
+/// Bir adımın kargo kararı kaydı (<see cref="PaymentShipmentSteps.ShippingRecordsAsync"/>; S3d planı Karar 17 a, d): olaylarındaki
+/// etkiler ve alıcı-öder ipucu.
+/// </summary>
+/// <param name="Recorded">Adımın bir olayında (<c>ShipmentDecided</c> ya da <c>ShipmentDecisionApplied</c>) <c>effects</c> anahtarı
+/// var (boş liste dahil). Yanlışsa adım kayıtsızdır: geri alma yanıtı önceki hâlden tahmin eder, koşucu dosyaya dokunmaz.</param>
+/// <param name="EffectsNewestFirst">Etkiler, olayların yeniden eskiye sırasıyla (aynı olayın etkileri yazıldığı sırayla).</param>
+/// <param name="RecipientPaysFlagSet">Adımın bir <c>ShipmentDecided</c>'ı <c>recipient-pays</c> ve <c>recipientPaysFlagBefore</c>
+/// yanlış: masaüstü bayrağı decide başarısında kurdu (Karar 17 d).</param>
+public sealed record StepShippingRecord(bool Recorded, IReadOnlyList<ShipmentEffect> EffectsNewestFirst, bool RecipientPaysFlagSet);
+
+/// <summary>
 /// Onaylanan ödemenin kargo adımlarının doğumu ve yazıcı yardımcısı (banka havalesi spec'i 2026-10-10 §4.6.1-1/2/3, §4.6.3; S3b
 /// planı Karar 25; S3d planı Görev 5, Karar 1, 5, 6): "Evet"in tek SaveChanges'i ödemeyle birlikte ödeme × müşteri satırı başına bir
 /// adımı nedeniyle ve donmuş siparişlerini yazar, bağı commit'ten sonra koşucu kurar (S3d). Kaydetmez: izleyiciye ekler, karar
@@ -69,10 +91,13 @@ public sealed record ShippingBirth(
 /// <para><b>Seçim olaydadır (Karar 1).</b> Onayda seçilen kayıtlar ödemenin en yeni <c>Confirmed</c> olayının
 /// <c>expectations[].id</c>'sinden okunur (<see cref="SelectionOfAsync"/>): donmuş satırlar yalnız kira + <c>session:</c> kayıtlarını
 /// taşır; <c>cumulative</c>, <c>legacy</c> ve kirasız seçimin tek izi olaydır.</para>
-/// <para><b>Geri alma (§4.6.5, §11.2; S3b planı Görev 12, Karar 13).</b> Onayın geri alınması ödemenin açık adımlarını aynı
-/// SaveChanges'te <see cref="Revert"/> ile <c>Reverting</c> yapar; adımın kurduğu bağı commit'ten sonra koşucu çözer ya da kapsayan
-/// adıma devreder, bağlanmamış adımı <c>Closed</c> yapar (S3d). Adım <c>Reverting</c>'te beklerken aynı ödeme ve müşteri satırına yeni
-/// adım yazılabilir: tekil adım indeksi <c>Reverting</c> ve <c>Closed</c>'u süzer (geri alınan dekont yeniden onaylanabilir).</para>
+/// <para><b>Geri alma (§4.6.5, §11.2; S3b planı Görev 12, Karar 13; S3d planı Görev 8, Karar 13-17).</b> Onayın geri alınması ödemenin
+/// açık adımlarını aynı SaveChanges'te <see cref="Revert"/> ile <c>Reverting</c> yapar; adımın kurduğu bağı commit'ten sonra koşucu
+/// çözer ya da kapsayan adıma devreder, adımın uyguladığı kargo kararını kargolanmamış ve sonradan dokunulmamış dosyada geri çevirir
+/// (soru 8 = 2; kayıt olaydadır, <see cref="ShippingRecordsAsync"/>), adımı <c>Closed</c> yapar. Geri alma yanıtının kargo alanları
+/// <see cref="RevertEffectsAsync"/>'tendir (<see cref="Revert"/>'ten önce). Adım <c>Reverting</c>'te beklerken aynı ödeme ve müşteri
+/// satırına yeni adım yazılabilir: tekil adım indeksi <c>Reverting</c> ve <c>Closed</c>'u süzer (geri alınan dekont yeniden
+/// onaylanabilir).</para>
 /// </summary>
 public static class PaymentShipmentSteps
 {
@@ -81,6 +106,12 @@ public static class PaymentShipmentSteps
 
     /// <summary><c>Confirmed</c> olayının <c>DetailsJson</c>'ı tel adlarıyla (karar servisinin yazdığı biçim).</summary>
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Olayı olmayan ya da hiçbir olayında etki kaydı bulunmayan adımın kaydı.</summary>
+    private static readonly StepShippingRecord Unrecorded = new(false, [], false);
+
+    /// <summary><c>recipient-pays</c> kararının teli (kart kararının <c>decision</c>'ı).</summary>
+    private static readonly string RecipientPaysWire = PaymentShipmentStepRules.Wire(PaymentShipmentStepDecision.RecipientPays);
 
     /// <summary>
     /// "Evet"in kargo adımının doğumu (sınıf özeti, "Doğum"): ödemenin adımlarının nedeni, seçilen kümenin <c>OrderSetReliable</c>'ı,
@@ -193,9 +224,11 @@ public static class PaymentShipmentSteps
     /// <summary>
     /// Geri alınan ödemenin adımlarını <c>Reverting</c> yapar (sınıf özeti, "Geri alma"; kaydetmez): adım izlenen olmalıdır; jeton
     /// (<see cref="PaymentShipmentStep.Version"/>) +1 (koşucunun ya da kararın eşzamanlı yazısı kayıtta düşer), hâl anı ve sıradaki
-    /// deneme geri almanın anı, deneme sayısı 0 (koşucu hemen alır). Verilmiş karara ve donmuş siparişlere (bağ alanları dahil)
-    /// dokunulmaz: kargo bağı ve kararın etkisi koşucuda (S3d). Neden (<see cref="PaymentShipmentStep.Reason"/>) S3b'de değişmez;
-    /// geri almadaki neden kuralı S3d'de.
+    /// deneme geri almanın anı, deneme sayısı 0 (koşucu hemen alır), neden (<see cref="PaymentShipmentStep.Reason"/>) boşalır: eski
+    /// <c>ModeOff</c>/<c>RetryExhausted</c> bekleyen sayılmasın, karar sorusu kalmasın (S3d planı Karar 13). Verilmiş karara ve donmuş
+    /// siparişlere (bağ alanları dahil) dokunulmaz: kargo bağının çözülmesi ya da devri ve kargo kararının geri çevrilmesi koşucuda
+    /// (S3d planı Görev 8, Karar 14-17; soru 8 = 2). Yanıtın kargo alanları için <see cref="RevertEffectsAsync"/> bundan ÖNCE çağrılır
+    /// (önceki hâli okur).
     /// </summary>
     /// <param name="steps">Ödemenin açık (geri alınmakta ya da kapanmış olmayan), izlenen adımları.</param>
     /// <param name="now">Geri almanın anı.</param>
@@ -209,11 +242,159 @@ public static class PaymentShipmentSteps
         foreach (var step in open)
         {
             step.State = PaymentShipmentStepState.Reverting;
+            step.Reason = null;
             step.Version++;
             step.StateChangedAt = now;
             step.NextAttemptAt = now;
             step.Attempts = 0;
         }
+    }
+
+    /// <summary>
+    /// Adımların kargo kararı kayıtları (S3d planı Karar 17 a, d; sınıf özeti, "Geri alma"): ödemenin adımlara bağlı
+    /// <c>ShipmentDecided</c> (decide) ve <c>ShipmentDecisionApplied</c> (koşucunun saklı kararı uygulaması) olaylarından, yeniden
+    /// eskiye (<c>CreatedAt</c>, sonra Id azalan). Kayıt <see cref="ShipmentDecisionEffects.TryRead"/> ile okunur: bir olayda
+    /// <c>effects</c> anahtarı varsa adım kayıtlıdır; bozuk JSON ya da bozuk kayıt kayıtsız sayılır ve <paramref name="log"/>'a Error
+    /// (yalnız olay ve adım Id'si) yazılır. Alıcı-öder ipucu yalnız <c>ShipmentDecided</c>'dan (<c>decision</c>
+    /// <c>recipient-pays</c> ∧ <c>recipientPaysFlagBefore</c> yanlış), adımın <c>Decision</c>'ından asla: kararı düşmüş adımda
+    /// (<c>NothingToBind</c>, kapanmış dosya) bayrak yine masaüstünde açık kalmıştır. İzlemesiz okur (<c>PaymentId</c> indeksi),
+    /// yazmaz; sınıf statiktir, çağıran (koşucu, karar servisi) kendi günlüğünü geçirir.
+    /// </summary>
+    /// <param name="db">Bağlam.</param>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="paymentId">Adımların ödemesi.</param>
+    /// <param name="stepIds">Adımlar.</param>
+    /// <param name="log">Bozuk kaydın günlüğü.</param>
+    /// <param name="ct">İptal.</param>
+    /// <returns>Her adım için bir kayıt (olayı olmayan adım kayıtsız).</returns>
+    public static async Task<IReadOnlyDictionary<Guid, StepShippingRecord>> ShippingRecordsAsync(LicenseDbContext db,
+        Guid licenseId, Guid paymentId, IReadOnlyCollection<Guid> stepIds, ILogger log, CancellationToken ct)
+    {
+        var ids = stepIds.Distinct().ToList();
+        var records = ids.ToDictionary(id => id, _ => Unrecorded);
+        if (ids.Count == 0) return records;
+
+        var events = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.PaymentId == paymentId && e.LicenseId == licenseId && e.StepId != null && ids.Contains(e.StepId.Value)
+                        && (e.Action == BankDecisionActions.ShipmentDecided
+                            || e.Action == BankDecisionActions.ShipmentDecisionApplied))
+            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+            .Select(e => new { e.Id, StepId = e.StepId!.Value, e.Action, e.DetailsJson })
+            .ToListAsync(ct);
+        foreach (var group in events.GroupBy(e => e.StepId))
+        {
+            var recorded = false;
+            var flagSet = false;
+            var effects = new List<ShipmentEffect>();
+            foreach (var e in group)
+            {
+                bool hasEffects;
+                IReadOnlyList<ShipmentEffect> read;
+                bool setsFlag;
+                try
+                {
+                    hasEffects = ShipmentDecisionEffects.TryRead(e.DetailsJson, out read);
+                    var decided = e.Action == BankDecisionActions.ShipmentDecided && e.DetailsJson is not null
+                        ? JsonSerializer.Deserialize<DecidedFlag>(e.DetailsJson, DetailsJsonOptions)
+                        : null;
+                    setsFlag = decided is { RecipientPaysFlagBefore: false }
+                               && string.Equals(decided.Decision, RecipientPaysWire, StringComparison.Ordinal);
+                }
+                catch (JsonException)
+                {
+                    log.LogError(
+                        "Kargo adımı {StepId}: olay {EventId} kargo kararının kaydı okunamadı (bozuk ayrıntı); kayıtsız sayıldı",
+                        e.StepId, e.Id);
+                    continue;
+                }
+
+                recorded |= hasEffects;
+                flagSet |= setsFlag;
+                effects.AddRange(read);
+            }
+
+            records[group.Key] = new StepShippingRecord(recorded, effects, flagSet);
+        }
+
+        return records;
+    }
+
+    /// <summary>
+    /// Geri alma yanıtının kargo alanları (S3d planı Görev 8, Karar 13, 17; sınıf özeti, "Geri alma"): <see cref="Revert"/>'ten ÖNCE
+    /// (adımlar önceki hâliyle), <c>ship</c> kilidi alınmadan, izlemesiz okumayla; geri alma ile koşu arasındaki yazım tahmini iki yönde
+    /// değiştirebilir, son söz koşucunun olaylarınındır. <c>ShipmentDecisionKept</c>: kayıtlı adımda (<see cref="ShippingRecordsAsync"/>)
+    /// adımın etkileri dosya başına <see cref="ShipmentDecisionEffects.Plan"/>'a güncel dosya satırlarıyla verilir (koşucunun kuralı:
+    /// bulunmayan ya da müşterisi adımın asıl kaydına çözülmeyen dosya hâlsiz), sonuçlardan biri <c>Kept</c> ya da <c>Shipped</c> ise
+    /// doğru; kayıtsız adımda yedek <see cref="PaymentShipmentStepRules.DecisionKept"/> (önceki hâl ve karar). <c>Shipped</c>: adımın
+    /// kurduğu bağın (<c>Excluded</c> olmayan satırın bağı siparişinkine eşit) dosyası kargolanmış. <c>RecipientPaysFlagSet</c>:
+    /// kayıtlardan (Karar 17 d). Yazmaz.
+    /// </summary>
+    /// <param name="db">Karar servisinin bağlamı (açık işlemde olabilir).</param>
+    /// <param name="steps">Ödemenin açık (geri alınmakta ya da kapanmış olmayan) adımları, önceki hâlleriyle; hepsi aynı ödemenin.</param>
+    /// <param name="log">Bozuk kaydın günlüğü (<see cref="ShippingRecordsAsync"/>).</param>
+    /// <param name="ct">İptal.</param>
+    /// <exception cref="ArgumentException">Adımlar farklı ödemelerin.</exception>
+    public static async Task<RevertEffects> RevertEffectsAsync(LicenseDbContext db, IReadOnlyList<PaymentShipmentStep> steps,
+        ILogger log, CancellationToken ct)
+    {
+        if (steps.Count == 0) return new RevertEffects(false, false, false);
+        var licenseId = steps[0].LicenseId;
+        var paymentId = steps[0].PaymentId;
+        if (steps.Any(s => s.LicenseId != licenseId || s.PaymentId != paymentId))
+            throw new ArgumentException("Geri alma yanıtının adımları tek ödemenin olmalı.", nameof(steps));
+
+        var stepIds = steps.Select(s => s.Id).ToList();
+        var records = await ShippingRecordsAsync(db, licenseId, paymentId, stepIds, log, ct);
+        var rows = await db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(o => stepIds.Contains(o.StepId) && !o.Excluded && o.BoundShipmentId != null && o.BoundSetAt != null)
+            .Select(o => new { o.OrderId, o.BoundShipmentId, o.BoundSetAt })
+            .ToListAsync(ct);
+        var orderIds = rows.Select(r => r.OrderId).Distinct().ToList();
+        var orders = await db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
+            .Select(o => new { o.Id, o.ShipmentId, o.ShipmentSetAt })
+            .ToDictionaryAsync(o => o.Id, ct);
+        var ownFiles = rows
+            .Where(r => orders.TryGetValue(r.OrderId, out var o) && o.ShipmentId == r.BoundShipmentId && o.ShipmentSetAt == r.BoundSetAt)
+            .Select(r => r.BoundShipmentId!.Value)
+            .Distinct()
+            .ToList();
+        var fileIds = ownFiles
+            .Concat(records.Values.SelectMany(r => r.EffectsNewestFirst).Select(e => e.ShipmentId))
+            .Distinct()
+            .ToList();
+        var files = await db.Shipments.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && fileIds.Contains(s.Id))
+            .Select(s => new { s.Id, s.CustomerId, s.Status, s.HeldAt, s.CommandedAt })
+            .ToDictionaryAsync(s => s.Id, ct);
+        var shipped = ownFiles.Any(id => files.TryGetValue(id, out var f) && f.Status == ShipmentStatus.Shipped);
+
+        // Müşteri tek çözümle (koşucunun kuralı): dosyanın müşterisi adımın asıl kaydına çözülmezse dosya hâlsiz, karar durur.
+        var canonical = await new CustomerIdResolver(db).CanonicalHexOfAsync(licenseId,
+            steps.Select(s => s.CustomerKey).Concat(files.Values.Select(f => f.CustomerId)), ct);
+        var kept = false;
+        foreach (var step in steps)
+        {
+            var record = records[step.Id];
+            if (!record.Recorded)
+            {
+                kept |= PaymentShipmentStepRules.DecisionKept(step.State, step.Decision);
+                continue;
+            }
+
+            var customer = CustomerKeyOf(canonical[step.CustomerKey]);
+            foreach (var byFile in record.EffectsNewestFirst.GroupBy(e => e.ShipmentId))
+            {
+                var current = files.TryGetValue(byFile.Key, out var f)
+                              && string.Equals(CustomerKeyOf(canonical[f.CustomerId]), customer, StringComparison.Ordinal)
+                    ? new ShipmentFileState(f.Status, f.HeldAt, f.CommandedAt)
+                    : null;
+                var plan = ShipmentDecisionEffects.Plan(byFile.Key, current, byFile.ToList(), DateTimeOffset.UtcNow);
+                kept |= plan.Outcome is DecisionUndoOutcome.Kept or DecisionUndoOutcome.Shipped;
+            }
+        }
+
+        return new RevertEffects(kept, shipped, records.Values.Any(r => r.RecipientPaysFlagSet));
     }
 
     /// <summary>Donmuş küme (sınıf özeti, "Donmuş küme sunucudan gelir"): seçilen kira kayıtlarının kişide kalan, toplama giren
@@ -296,6 +477,10 @@ public static class PaymentShipmentSteps
 
     /// <summary>Donmuş kümenin bir siparişi: müşteri satırı, onu içeren seçilenlerin en yenisi ve onay anındaki fiyat.</summary>
     private sealed record FrozenOrder(Guid OrderId, string CustomerKey, Guid RecordId, decimal Price);
+
+    /// <summary>Kart kararının (<c>ShipmentDecided</c>) <c>DetailsJson</c>'ından yalnız karar ve kişinin alıcı-öder bayrağının
+    /// karardan önceki değeri (Karar 17 d); öbür anahtarlar okunmaz.</summary>
+    private sealed record DecidedFlag(string? Decision, bool? RecipientPaysFlagBefore);
 
     /// <summary><c>Confirmed</c> olayının <c>DetailsJson</c>'ından yalnız seçilen kayıtlar (<c>expectations[].id</c>); öbür
     /// anahtarlar okunmaz.</summary>
