@@ -27,7 +27,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// (<c>cause: shortage-settled</c>). Kümenin değişmesiyle (iptal) kapanan kalanı 5 dakikalık iş kaldırır. Onayın ya da tek tahsisin
 /// geri alınması kalanı 0'ın üstüne büyütünce o birimi seçmiş başka ödemenin, dosyası kargolanmamış canlı adımı <c>Shortage</c> ile
 /// yeniden sorulur (<c>cause: shortage-reopened</c>). Koşucu <c>Shortage</c>'a verilmiş saklı kararı uygulamadan önce kalanı yeniden
-/// okur. "Evet", geri alma, dekont onayı ve tek tahsisin geri alınması karar servisinden (uç olmadan), koşucu ve iş DI'dan; adım,
+/// okur. Kalan her yolda adımın jetonundan sonra okunur (tahsisin bayat okuması aradaki geri almayı kaçırmaz). Kalkınca öbür nedenler
+/// yeniden bakılır (alıcı ödemeli kişide <c>RecipientPays</c>). "Evet", geri alma, dekont onayı ve tek tahsisin geri alınması karar
+/// servisinden (uç olmadan), izleyici, koşucu ve iş DI'dan; adım,
 /// ödeme, tahsis ve saklı karar gereken yerde doğrudan tohumlanır (<see cref="RunnerSeed"/>; kart kararı <c>decide</c> Görev 11'de:
 /// saklı kararın olayı <c>ShipmentDecided</c>, yanıtlanan neden <c>ReasonCode</c>'da). Varsayılan istek 5×100 + 80 (net 580), lisansın
 /// bugünkü kargo ayarı eşik 1000 / ücret 80. İşi koşturan testler kendi fabrikasında (iş bütün lisansları tarar). Tohumlar üretilir
@@ -57,7 +59,9 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
     /// <c>ShipmentStepChanged</c> (<c>needsdecision/shortage → waiting</c>), ikinci adımla aynı commit sonrası işte kuyruklanır. Bağlı
     /// adım (geri almayla yeniden sorulmuş biçim) kalkınca koşucunun (d) kuralıyla <c>Bound</c>; havuz lisansın eşiğindeyse
     /// <c>BoundNeedsDecision(Threshold)</c>; koşucuya verilmez. 380 → 280 (bir iptal, kurala uyarak küçülmüş): 100 ⇒ <c>Shortage</c>
-    /// (kalan 180); 180 ⇒ güncel borç 180 (80 değil: nedensiz doğar), soru kalkar, kalan 0.
+    /// (kalan 180); 180 ⇒ güncel borç 180 (80 değil: nedensiz doğar), soru kalkar, kalan 0. Alıcı ödemeli kişinin kargo istenmemiş
+    /// isteğinde (500, eşiğin altında) 400 ⇒ <c>Shortage</c> (alıcı-öderden önce gelir); 100 ⇒ kalkınca öbür nedenler yeniden bakılır:
+    /// <c>NeedsDecision(RecipientPays)</c>, bağlıda <c>BoundNeedsDecision(RecipientPays)</c>; koşucuya verilmez.
     /// </summary>
     [Fact]
     public async Task Ikinci_Evet_ilk_adimin_Shortage_sorusunu_ayni_kayitta_kaldirir()
@@ -132,6 +136,33 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
         var shrunkLifted = await RunnerSeed.LoadStepAsync(kit, shortStep.Id);
         (shrunkLifted.State, shrunkLifted.Reason, shrunkLifted.Version).Should().Be(
             (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, shortStep.Version + 1));
+
+        // Alıcı ödemeli kişi, kargo istenmemiş istek (5×100, net 500; lisansın eşiğinin altında): kalkınca öbür nedenler yeniden
+        // bakılır (Karar 19, 6), alıcı-öder sorulur: bağsızda NeedsDecision, bağlıda BoundNeedsDecision. Soru bekleyen adım koşucuya
+        // verilmez.
+        foreach (var bind in new[] { false, true })
+        {
+            var why = bind ? "bağlı adım" : "bağsız adım";
+            var c = await CustomerAsync(kit);
+            await SetRecipientPaysAsync(kit, c);
+            var (_, r) = await SeedRequestAsync(kit, session, c, fee: 0m);
+            var s = (await ConfirmAsync(_factory, kit, c, 400m, r)).Steps.Single();
+            s.Reason.Should().Be(PaymentShipmentStepReason.Shortage, $"ön koşul ({why}): 400 < 500; Shortage alıcı-öderden önce gelir");
+            if (bind) await BindWhileAskingAsync(kit, s.Id);
+            var asking = await RunnerSeed.LoadStepAsync(kit, s.Id);
+
+            await ConfirmAsync(_factory, kit, c, 100m, r);
+
+            (await RunnerSeed.RemainingAsync(_factory, kit, Hex(c), r)).Should().Be(0m, why);
+            var state = bind ? PaymentShipmentStepState.BoundNeedsDecision : PaymentShipmentStepState.NeedsDecision;
+            var reasked = await RunnerSeed.LoadStepAsync(kit, s.Id);
+            (reasked.State, reasked.Reason, reasked.Version, reasked.NextAttemptAt).Should().Be(
+                (state, (PaymentShipmentStepReason?)PaymentShipmentStepReason.RecipientPays, asking.Version + 1, (DateTimeOffset?)null),
+                $"{why}: Shortage kalktı, alıcı-öder sorusu tutuyor");
+            ChangeOf((await RunnerSeed.EventsAsync(kit, s.Id)).Single(e => e.Action == BankDecisionActions.ShipmentStepChanged))
+                .Should().Be(new StepChange(Code(asking.State), "shortage", Code(state), "recipientpays", Settled), why);
+            StepRuns(_factory, [s.Id]).Should().BeEmpty($"{why}: soru bekleyen adım koşucuya verilmez");
+        }
     }
 
     /// <summary>
@@ -507,7 +538,10 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
     /// karar boş, dosya <c>Pending</c>, <c>ShipmentDecisionApplied</c> yok); aynısı nedensiz 80'in adımı kümeyi önce bağlarsa da (kalan
     /// ödemesi yolu: (a)); 100'lük iptal (kalan −20) ⇒ karar düşer, normal bağ, onaydan sonraki iptal sorulur
     /// (<c>BoundNeedsDecision(OrdersChanged)</c>, Karar 21 b). <c>RecipientPays</c>'e verilmiş saklı karar kalır; okunmayan birimde
-    /// (okuyucunun 20 kapsam ve süre sınırı dışında) karar uygulanır.
+    /// (okuyucunun 20 kapsam ve süre sınırı dışında) karar uygulanır. Alıcı ödemeli kişinin kargo istenmemiş isteğinde (500, eşiğin
+    /// altında; 400 ödendi, ikinci "Evet" 100, kişi bayrağı ikinci ödemenin adımı nedensiz doğduktan sonra açılır) karar düşünce
+    /// "kalkınca" dalı öbür nedenlere bakar: (c)'de de (a)'da da <c>BoundNeedsDecision(RecipientPays)</c>, dosya <c>Pending</c>,
+    /// <c>ShipmentDecisionApplied</c> yok.
     /// </summary>
     [Theory]
     [InlineData("ikinci Evet")]
@@ -515,15 +549,20 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
     [InlineData("iptal")]
     [InlineData("RecipientPays nedeni")]
     [InlineData("okunmayan birim")]
+    [InlineData("ikinci Evet, alıcı ödemeli kişi")]
+    [InlineData("ikinci Evet, kalan ödemesi önce bağlar, alıcı ödemeli kişi")]
     public async Task Kalkan_Shortagein_saklanmis_karari_duser_baska_nedeninki_kalir(string yol)
     {
         var kit = await BankKitAsync(_factory);
         var live = await kit.SeedSessionAsync(Kit.Phase.Live);
         var now = DateTimeOffset.UtcNow;
         var unread = yol == "okunmayan birim";
+        var recipientPays = yol.EndsWith("alıcı ödemeli kişi", StringComparison.Ordinal);
+        var restFirst = yol.StartsWith("ikinci Evet, kalan ödemesi önce bağlar", StringComparison.Ordinal);
         var customer = await CustomerAsync(kit);
-        var (orders, record) = await SeedRequestAsync(kit, live, customer, at: unread ? now.AddDays(-30) : now.AddHours(-5));
-        var paidAmount = unread ? 580m : 500m;
+        var (orders, record) = await SeedRequestAsync(kit, live, customer, at: unread ? now.AddDays(-30) : now.AddHours(-5),
+            fee: recipientPays ? 0m : 80m);
+        var paidAmount = unread ? 580m : recipientPays ? 400m : 500m;
         var payment = await RunnerSeed.PaymentAsync(kit, paidAmount);
         await RunnerSeed.AllocateAsync(kit, payment, record, paidAmount, unread ? now.AddDays(-29) : now.AddHours(-3));
         var stepId = await RunnerSeed.StepAsync(kit, payment, Hex(customer), orders.Select(o => new RunnerSeed.Row(o.Id, 100m, record)),
@@ -537,21 +576,25 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
             PaymentShipmentStepDecision.RecipientPays, now.AddHours(-1));
         var stored = await RunnerSeed.LoadStepAsync(kit, stepId);
         Guid? restStep = null;
-        if (yol is "ikinci Evet" or "ikinci Evet, kalan ödemesi önce bağlar" or "RecipientPays nedeni")
+        if (yol is "ikinci Evet" or "ikinci Evet, kalan ödemesi önce bağlar" or "RecipientPays nedeni" || recipientPays)
         {
-            restStep = (await ConfirmAsync(_factory, kit, customer, 80m, record)).Steps.Single().Id;
+            restStep = (await ConfirmAsync(_factory, kit, customer, recipientPays ? 100m : 80m, record)).Steps.Single().Id;
             (await RunnerSeed.LoadStepAsync(kit, stepId)).Should().BeEquivalentTo(
                 new { stored.State, stored.Reason, stored.Decision, stored.Version },
                 "bekleyen sayılmayan adımı tahsis taramaz: saklı karar yalnız uygulanırken etkilidir");
         }
+        // Bayrak ikinci ödemenin adımı nedensiz doğduktan sonra (alıcı ödemeli kişide doğum RecipientPays sorardı, kalan ödemesi
+        // kümeyi bağlayamazdı); kalkınca dalı onu koşuda okur.
+        if (recipientPays) await SetRecipientPaysAsync(kit, customer);
         if (yol == "iptal") await RunnerSeed.CancelAsync(kit, orders[4].Id, now.AddMinutes(-30), stamped: true);
         if (unread) await CrowdOutAsync(kit, customer);
         else
             (await RunnerSeed.RemainingAsync(_factory, kit, Hex(customer), record)).Should().Be(yol == "iptal" ? -20m : 0m,
                 $"ön koşul ({yol})");
         await RunnerSeed.ReleaseAsync(kit, live);
-        if (yol == "ikinci Evet, kalan ödemesi önce bağlar")
-            (await RunAsync(_factory, restStep!.Value)).Should().Be(StepRunOutcome.Bound, "ön koşul: nedensiz 80'in adımı kümeyi bağlar");
+        if (restFirst)
+            (await RunAsync(_factory, restStep!.Value)).Should().Be(StepRunOutcome.Bound,
+                "ön koşul: nedensiz ikinci ödemenin adımı kümeyi bağlar");
 
         var outcome = await RunAsync(_factory, stepId);
 
@@ -581,6 +624,16 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
                 foreach (var order in orders.Take(4))
                     (await kit.OrderAsync(order.Id)).ShipmentId.Should().Be(file.Id, "siparişler bağlı");
                 (await kit.OrderAsync(orders[4].Id)).ShipmentId.Should().BeNull("iptal edilen bağlanmaz");
+                break;
+            case "ikinci Evet, alıcı ödemeli kişi":
+            case "ikinci Evet, kalan ödemesi önce bağlar, alıcı ödemeli kişi":
+                outcome.Should().Be(StepRunOutcome.NeedsDecision, yol);
+                (step.State, step.Reason, step.Decision).Should().Be(
+                    (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.RecipientPays,
+                        (PaymentShipmentStepDecision?)null),
+                    $"{yol}: kalan 0, karar düşer; kalkınca öbür nedenler yeniden bakılır, alıcı-öder sorusu tutuyor (Karar 19)");
+                applied.Should().BeEmpty($"{yol}: saklı karar uygulanmadı");
+                file.Status.Should().Be(ShipmentStatus.Pending, yol);
                 break;
             default:
                 outcome.Should().Be(StepRunOutcome.Bound, yol);
@@ -626,6 +679,60 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
         (await RunnerSeed.EventsAsync(kit, steps["okunmayan"])).Should().BeEmpty();
         (await ChangesAsync(kit, steps["okunan"])).First().Should().Be(
             new StepChange("needsdecision", "shortage", "waiting", null, Settled), "sınır içinde kalan 0 okunur, soru kalkar");
+    }
+
+    /// <summary>
+    /// Tahsisin kaldırması kalanı adımın jetonundan SONRA okur (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması
+    /// jetonda düşer)"; 5 dakikalık işin sırası). "Evet" ödeyen kişiyi işlemin başında okur, bekleyen adımı tahsisten sonra yükler;
+    /// karar kilidi paylaşımlıdır. Arada başka birimin geri alınması commit ederse (o birimin kalanı 0'ın üstüne çıkar, onu seçmiş adım
+    /// hâli aynı yeniden sorulur, jetonu + 1) adım yeni jetonla yüklenir: bayat okumayla karar verilseydi kayıt jetonda düşmez, soru
+    /// kalkar, koşucu ödenmemiş birimin siparişlerini bağlardı (yeniden soran yol kalmaz). Sıra belirlenimli kurulur: izleyiciye
+    /// geri almadan önce alınmış ödeme öncesi okuma verilir. İlk ödemenin adımı eski isteğin (5×100 + 80) ve yeni isteğin
+    /// (100 + 80) birimlerini seçer; 100 ⇒ <c>Shortage</c>; eski birimi 480'lik ikinci ödeme kapatır (yeni birim 180 eksik, soru
+    /// sürer); "Evet"in okuması alınır; ikinci ödeme geri alınır (eski birim 480 açık); yeni birimi kapatan 180'lik tahsis soruyu
+    /// kaldırmaz: hâl, neden ve jeton geri almanınki, kaldırma olayı yok, tetik yok.
+    /// </summary>
+    [Fact]
+    public async Task Tahsisin_bayat_okumasi_baska_birimin_geri_alinmasini_kacirmaz()
+    {
+        var kit = await BankKitAsync(_factory);
+        var customer = await CustomerAsync(kit);
+        var (_, olderRecord) = await SeedRequestAsync(kit, await kit.SeedSessionAsync(Kit.Phase.Released), customer,
+            at: DateTimeOffset.UtcNow.AddHours(-6));
+        var (_, newerRecord) = await SeedRequestAsync(kit, await kit.SeedSessionAsync(Kit.Phase.Released), customer, count: 1);
+        var asked = (await ConfirmAsync(_factory, kit, customer, 100m, olderRecord, newerRecord)).Steps.Single();
+        asked.Reason.Should().Be(PaymentShipmentStepReason.Shortage, "ön koşul: 100 < 580 + 180");
+        var closing = await ConfirmAsync(_factory, kit, customer, 480m, olderRecord);
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(customer), olderRecord)).Should().Be(0m, "ön koşul: ikinci ödeme kapattı");
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(customer), newerRecord)).Should().Be(180m, "ön koşul: yeni birim eksik");
+        (await RunnerSeed.LoadStepAsync(kit, asked.Id)).Reason.Should().Be(PaymentShipmentStepReason.Shortage, "ön koşul: soru sürer");
+
+        PersonExpectations stale;
+        using (var scope = _factory.Services.CreateScope())
+            stale = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
+                kit.LicenseId, customer, 180m, DateTimeOffset.UtcNow, CancellationToken.None);
+        await RevertAsync(_factory, kit, closing.TxId);
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(customer), olderRecord)).Should().Be(480m, "ön koşul: geri alma açtı");
+        var reasked = await RunnerSeed.LoadStepAsync(kit, asked.Id);
+        (reasked.State, reasked.Reason, reasked.Version).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage, asked.Version + 1),
+            "ön koşul: geri alma hâli aynı yeniden sordu, jeton + 1");
+
+        IReadOnlyList<Guid> waiting;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var lines = PaymentExpectationMath.AllocateConfirm(PaymentAllocationWriter.ConfirmUnits(stale, [newerRecord]), 180m);
+            lines.Should().Equal(new[] { new AllocationLine(newerRecord, 180m) }, "ön koşul: tahsis yeni birimi kapatır");
+            waiting = await scope.ServiceProvider.GetRequiredService<ShortageTracker>().LiftOnAllocationAsync(
+                kit.LicenseId, stale, lines, Guid.NewGuid(), DateTimeOffset.UtcNow, CancellationToken.None);
+            await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().SaveChangesAsync();
+        }
+
+        waiting.Should().BeEmpty("soru kalkmadı: tetik yok");
+        var kept = await RunnerSeed.LoadStepAsync(kit, asked.Id);
+        (kept.State, kept.Reason, kept.Version).Should().Be((reasked.State, reasked.Reason, reasked.Version),
+            "eski birimin 480'lik kalanı adımın jetonundan sonra okunur: soru kalır");
+        (await ChangesAsync(kit, asked.Id)).Should().BeEmpty("kaldırma olayı yok");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
@@ -677,16 +784,25 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
 
     private static string Hex(Guid customer) => customer.ToString("N");
 
-    /// <summary>Müşterinin yayında 100'lük siparişleri ve onları isteyen kira kaydı (<see cref="RunnerSeed.RequestAsync"/>: kargo 80
-    /// istendi; varsayılan beş sipariş, beş saat önce).</summary>
+    /// <summary>Müşterinin yayında 100'lük siparişleri ve onları isteyen kira kaydı (<see cref="RunnerSeed.RequestAsync"/>: istenen
+    /// kargo <paramref name="fee"/>, varsayılan 80; 0 kargo istenmemiş istektir; varsayılan beş sipariş, beş saat önce).</summary>
     private static async Task<(List<Order> Orders, Guid Record)> SeedRequestAsync(
-        Kit kit, Guid session, Guid customer, int count = 5, DateTimeOffset? at = null)
+        Kit kit, Guid session, Guid customer, int count = 5, DateTimeOffset? at = null, decimal fee = 80m)
     {
         var orders = new List<Order>();
         for (var i = 0; i < count; i++) orders.Add(await RunnerSeed.OrderAsync(kit, session, Hex(customer), 100m));
-        return (orders, await RunnerSeed.RequestAsync(kit, Hex(customer), session, orders, fee: 80m,
+        return (orders, await RunnerSeed.RequestAsync(kit, Hex(customer), session, orders, fee,
             at ?? DateTimeOffset.UtcNow.AddHours(-5)));
     }
+
+    /// <summary>Müşterinin alıcı ödemeli bayrağı (masaüstünün yapışkan bayrağı, kendi damgasıyla; Karar 6'nın kişi bayrağı).</summary>
+    private static Task SetRecipientPaysAsync(Kit kit, Guid customer) =>
+        kit.WithDbAsync(async db =>
+        {
+            var projection = await db.WpfCustomerProjections.SingleAsync(p => p.LicenseId == kit.LicenseId && p.Id == customer);
+            projection.RecipientPaysActive = true;
+            projection.RecipientPaysChangedAt = DateTimeOffset.UtcNow;
+        });
 
     /// <summary>Kişinin <see cref="PaymentExpectationReader.MaxScopes"/> yeni kapsamı (her biri kendi yayınında, siparişsiz, bir saat
     /// önce): eski ve süresi geçmiş kapsam okuyucunun sınırı dışında kalır.</summary>

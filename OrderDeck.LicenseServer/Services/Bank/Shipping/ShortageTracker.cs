@@ -31,9 +31,10 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// görülmez).</para>
 ///
 /// <para><b>Kalkma (Karar 19).</b> Ödemenin seçtiği her birimin kalanı 0 ya da altında. Yerleri: tahsis ("Evet" ve bayrak açıkken
-/// dekont onayının tahsisi; <see cref="LiftOnAllocationAsync"/>, aynı SaveChanges: kalan okuyucunun ödeme öncesi okumasının birim
-/// kalanına bu yazımın tahsisi eklenerek), 5 dakikalık iş (<see cref="LiftSettledAsync"/>: kümenin değişmesi, iptal ve fiyat
-/// indirimi; ödeme başına bir okuma) ve <c>decide</c> (Karar 20, Görev 11; <see cref="LiftIfSettledAsync"/>). Kalkınca öbür nedenler
+/// dekont onayının tahsisi; <see cref="LiftOnAllocationAsync"/>, aynı SaveChanges: kalan adımın kişisinin jetondan sonraki okumasının
+/// birim kalanına bu yazımın kaydedilmemiş tahsisi eklenerek; çağıranın ödeme öncesi okuması yalnız aday ödemeleri seçer), 5 dakikalık
+/// iş (<see cref="LiftSettledAsync"/>: kümenin değişmesi, iptal ve fiyat indirimi; ödeme başına bir okuma) ve <c>decide</c> (Karar 20,
+/// Görev 11; <see cref="LiftIfSettledAsync"/>). Kalkınca öbür nedenler
 /// yeniden bakılır: alıcı-öder sorusu tutarsa (<see cref="PaymentShipmentSteps.RecipientPaysQuestionAsync"/>, lisansın bugünkü ayarıyla)
 /// adım <c>RecipientPays</c> ile sorulur (bağlıysa <c>BoundNeedsDecision</c>, değilse <c>NeedsDecision</c>); yoksa bağlı adım
 /// koşucunun (d) kuralıyla (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; adımın dosyası açık, havuz müşteri satırının
@@ -60,6 +61,14 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// okumayla kaldırması jetonda düşer); olay yalnız hâl ya da neden değişince. Kişi geri alınan tahsisin kaydının üyelerinin asıl
 /// kayıtlarının kişisidir; aday adımlar o kişinin kayıtlarından bulunur. İptalin geri alınması soru doğurmaz.</para>
 ///
+/// <para><b>Okuma sırası (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması jetonda düşer)").</b> Kaldırma kararının
+/// kalanı her yolda adım izlenerek yüklendikten (jeton) SONRA okunur: 5 dakikalık iş adımları yükleyip okur, koşucu adımı kilit
+/// altında okuduktan sonra okutur, tahsis aday ödemenin adımının kişisini yeniden okur. RCSI'da her deyim kendi başındaki commit'leri
+/// görür: jetondan önce commit eden geri alma okumada görünür, sonrakini jeton düşürür (yeniden sorma jetonu koşulsuz artırır). Karar
+/// kilidi paylaşımlıdır, iki yazarı sıralamaz: tahsis "Evet"in ödeme öncesi okumasıyla karar verseydi, o okumayla adımın yüklenmesi
+/// arasında commit eden başka birimin geri alınması kaçar, adım yeni jetonla yüklendiği için kayıt geçer, koşucu ödenmemiş birimin
+/// siparişlerini bağlardı (yeniden soran yol kalmazdı).</para>
+///
 /// <para><b>Adımın dosyası</b> işin ve koşucunun tek kuralıdır (<see cref="PaymentShipmentSteps.StepFilesAsync"/>: kendi bağları,
 /// yoksa kümenin bugünkü dosyaları, yoksa satırların kayıtlı bağı; <c>ProposedShipmentId</c> asla): açık olanların en yenisi, açık yoksa
 /// en yenisi. Kalan ödemesinin kendi bağı olmayan adımında bu kümenin dosyasıdır.</para>
@@ -80,10 +89,12 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <summary>
     /// Tahsiste kalkma (sınıf özeti, "Kalkma"): lisansın başka ödemelerinin bekleyen <c>Shortage</c> adımlarından birimleri bu yazımın
     /// tahsis aldığı birimlerden birini içeren ve bütün birimlerinin kalanı bu yazımla 0'a ya da altına inenler kalkar. Adımlar izlenerek
-    /// yüklenir (jeton bu okumadandır), izleyiciye yazılır.
+    /// yüklenir (jeton bu okumadandır), izleyiciye yazılır. Kalan jetondan SONRA okunur (sınıf özeti, "Okuma sırası"): aday ödeme başına
+    /// adımın kişisi yeniden okunur, bu yazımın kaydedilmemiş tahsisi eklenir.
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
-    /// <param name="person">Ödeyen kişinin ödeme öncesi okuması (tahsis yazılmadan önce).</param>
+    /// <param name="person">Ödeyen kişinin ödeme öncesi okuması (tahsis yazılmadan, adımlar yüklenmeden önce): yalnız aday ödemeleri
+    /// seçer (bu yazımın tahsis aldığı bir birimi seçmiş olanlar; birim üyeliği). Kalkma kararı ona dayanmaz: kalanı bayat olabilir.</param>
     /// <param name="lines">Bu yazımın tahsis satırları (<see cref="PaymentExpectationMath.AllocateConfirm"/>,
     /// <see cref="PaymentExpectationMath.AllocateReceipt"/>).</param>
     /// <param name="payingPaymentId">Tahsisi yazan ödeme: kendi adımları taranmaz.</param>
@@ -101,21 +112,28 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             .ToListAsync(ct);
         if (asking.Count == 0) return [];
 
+        // Adaylar çağıranın okumasıyla seçilir (yalnız birim üyeliği, kalana bakılmaz): birimine dokunulmayan ödemede kişi yeniden
+        // okunmaz.
         var map = await UnitMapAsync(licenseId, person, ct);
-        var added = lines
-            .Where(l => map.ContainsKey(l.RecordId))
-            .GroupBy(l => map[l.RecordId], StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Sum(l => l.Amount), StringComparer.Ordinal);
+        var added = AddedOf(lines, map);
         if (added.Count == 0) return [];
 
         var records = await RecordsOfPaymentsAsync(licenseId, asking.Select(s => s.PaymentId).Distinct().ToList(), ct);
         var waiting = new List<Guid>();
         foreach (var payment in asking.GroupBy(s => s.PaymentId))
         {
-            var units = UnitsOf(person, map, records[payment.Key]);
-            if (!units.Units.Any(u => added.ContainsKey(u.Key)) || !Settled(person, units, added)) continue;
+            if (!UnitsOf(person, map, records[payment.Key]).Units.Any(u => added.ContainsKey(u.Key))) continue;
+
+            // Karar jetondan sonraki okumayla (Okuma sırası): ödeme öncesi okuma adımdan önceydi; aradaki geri alma başka birimin kalanını
+            // büyütüp adımın jetonunu artırdıysa adım yeni jetonla yüklendi, bayat kalanla verilen karar kayıtta düşmezdi.
             var steps = payment.ToList();
-            await LiftAsync(steps, person, units, now, ct);
+            var fresh = await PersonOfAsync(steps[0], now, ct);
+            if (fresh is null) continue;
+            var freshMap = await UnitMapAsync(licenseId, fresh, ct);
+            var delta = AddedOf(lines, freshMap);
+            var units = UnitsOf(fresh, freshMap, records[payment.Key]);
+            if (!units.Units.Any(u => delta.ContainsKey(u.Key)) || !Settled(fresh, units, delta)) continue;
+            await LiftAsync(steps, fresh, units, now, ct);
             waiting.AddRange(steps.Where(s => s.State == PaymentShipmentStepState.Waiting).Select(s => s.Id));
         }
 
@@ -413,6 +431,14 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// altında.</summary>
     private static bool Settled(PersonExpectations person, PaymentUnits units, IReadOnlyDictionary<string, decimal>? delta) =>
         units.Complete && units.Units.All(u => RemainingAfter(person, u, delta?.GetValueOrDefault(u.Key) ?? 0m) is <= 0m);
+
+    /// <summary>Bu yazımın tahsis farkı, okumanın birimleri başına (sınıf özeti, "Olay ve kalan"): birime bağlanamayan satır
+    /// sayılmaz.</summary>
+    private static Dictionary<string, decimal> AddedOf(IReadOnlyList<AllocationLine> lines, IReadOnlyDictionary<Guid, string> map) =>
+        lines
+            .Where(l => map.ContainsKey(l.RecordId))
+            .GroupBy(l => map[l.RecordId], StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Sum(l => l.Amount), StringComparer.Ordinal);
 
     /// <summary>Birimin kalanı, parası gelmiş tahsislerine <paramref name="paidDelta"/> eklenerek (sınıf özeti, "Olay ve kalan"):
     /// temsilcinin etkin tutarı ve birimin parası gelmiş tahsisleriyle <see cref="PaymentExpectationMath.Remaining"/>. Etkin tutar
