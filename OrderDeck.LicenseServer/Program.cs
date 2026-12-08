@@ -372,6 +372,10 @@ public class Program
         // "Evet"in dekont adayları için havale okuyucusunu (BankTransferReader; okuyucu servise bağımlı değil) kullanır.
         // BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentDecisionService>();
+        // Kargo adımının koşucusu (spec 2026-10-10 §4.6.1-4/5; S3d): onaylanan ödemenin siparişlerini commit'ten sonra kargo
+        // dosyasına bağlar; satış senkronunun ortak çekirdeklerini (ShipmentBindCore, ShipmentDecisionCore) komut hattı dışında
+        // kullanır. Soruların bayrağına, banka anahtarına ve bağlantıya bakmaz: BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepRunner>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
         // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferReader>();

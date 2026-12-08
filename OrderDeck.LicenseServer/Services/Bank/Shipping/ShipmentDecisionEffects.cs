@@ -1,4 +1,6 @@
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 
 namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
@@ -48,8 +50,9 @@ public sealed record DecisionUndo(Guid ShipmentId, DecisionUndoOutcome? Outcome,
 /// Kargo kararının dosyalardaki etkisi (S3d planı Karar 17; soru 8 = 2, sahip kararı 05.12.2026): onay geri alınınca onayın
 /// adımda uyguladığı kargo kararı (<c>hold</c>, <c>recipient-pays</c>, eşikte <c>hold</c>; aynı kararla müşterinin değişen öbür açık
 /// dosyaları dahil) dosya kargolanmamış ve kararın bıraktığı hâldeyse geri çevrilir. Şema yok: kayıt olaydadır (<c>decide</c>'ın
-/// <c>ShipmentDecided</c>'ı, koşucunun <c>ShipmentDecisionApplied</c>'ı). Saf: veritabanı okumaz, yazmaz; kaydı çağıran toplar
-/// (<c>Collect</c>, Görev 6) ve okur, planı koşucu uygular (Görev 8).
+/// <c>ShipmentDecided</c>'ı, koşucunun <c>ShipmentDecisionApplied</c>'ı). Veritabanını sorgulamaz, yazmaz: kaydı
+/// <see cref="Collect"/> bağlamın izleyicisinden (EF özgün değerleri) toplar, olayı çağıran yazar ve okur, planı koşucu uygular
+/// (Görev 8).
 ///
 /// <para><b>Kararın bıraktığı hâl (Karar 17 b).</b> Dosyanın <c>Status</c>'ü ve <c>CommandedAt</c>'i etkinin <c>after</c>'ına
 /// eşit. Adımın o dosyadaki etkileri yeniden eskiye çözülür: çözülen etki dosyanın hâlini <c>before</c>'una çeker, sonraki (daha
@@ -99,6 +102,39 @@ public static class ShipmentDecisionEffects
     /// <c>Effects</c> alanına yazılır.</summary>
     public static IReadOnlyList<EffectDetails> ToDetails(IEnumerable<ShipmentEffect> effects) =>
         effects.Select(e => new EffectDetails(e.ShipmentId, DetailsOf(e.Before), DetailsOf(e.After))).ToList();
+
+    /// <summary>
+    /// Kapsamın değiştirdiği dosyaların etkileri (Karar 17 a), verilen sırayla: izlenen her dosyanın <c>Status</c>, <c>HeldAt</c> ve
+    /// <c>CommandedAt</c>'i EF'in özgün değeriyle karşılaştırılır, biri farklıysa bir etki (yalnız damgası değişen bağ hedefi dahil:
+    /// aynı adımın sonraki kararı zinciri koparmasın); kapsamın açtığı (<c>Added</c>) dosyada önceki hâl <c>Pending</c>/boş/boş.
+    /// Sorgu yok, yalnız izleyici okunur. Aynı denemede SaveChanges'ten ÖNCE çağrılır: kayıt özgün değerleri şimdikilere eşitler, sonra
+    /// çağrılırsa etki görünmez (yeniden denemede izleyici temizlenir). Koşucu ve <c>decide</c> kapsamın izlediği dosyalarla çağırır
+    /// (<c>SalesCommandScope.TrackedShipments</c>).
+    /// </summary>
+    /// <param name="db">Dosyaları izleyen bağlam.</param>
+    /// <param name="tracked">Bağlamın izlediği dosyalar.</param>
+    /// <exception cref="ArgumentException">Dosyalardan biri bağlamda izlenmiyor (ya da silinmek üzere).</exception>
+    public static IReadOnlyList<ShipmentEffect> Collect(LicenseDbContext db, IEnumerable<Shipment> tracked)
+    {
+        var effects = new List<ShipmentEffect>();
+        foreach (var shipment in tracked)
+        {
+            var entry = db.Entry(shipment);
+            var before = entry.State switch
+            {
+                EntityState.Added => new ShipmentFileState(ShipmentStatus.Pending, null, null),
+                EntityState.Unchanged or EntityState.Modified => new ShipmentFileState(
+                    entry.Property(s => s.Status).OriginalValue,
+                    entry.Property(s => s.HeldAt).OriginalValue,
+                    entry.Property(s => s.CommandedAt).OriginalValue),
+                _ => throw new ArgumentException("Etki yalnız bağlamın izlediği dosyadan toplanır.", nameof(tracked)),
+            };
+            var after = new ShipmentFileState(shipment.Status, shipment.HeldAt, shipment.CommandedAt);
+            if (before != after) effects.Add(new ShipmentEffect(shipment.Id, before, after));
+        }
+
+        return effects;
+    }
 
     /// <summary>
     /// Olay ayrıntısındaki etkileri okur (sınıf özeti, "Kayıt biçimi"), yazıldıkları sırayla.
