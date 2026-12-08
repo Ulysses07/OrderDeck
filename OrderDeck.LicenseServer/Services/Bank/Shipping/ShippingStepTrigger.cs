@@ -11,7 +11,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// nedensiz <c>Waiting</c> adımlar).
 /// <para><b>Kuyruğa alınamazsa</b> (Hangfire deposu yazılamadı) hata yutulur ve günlüğe yazılır: karar commit edilmiştir, geri
 /// alınmaz; adım vadesi gelmiş <c>Waiting</c> olarak durur, 5 dakikalık iş (<see cref="PaymentShipmentStepJob.RunAsync"/>) onu alır.
-/// Günlük yalnız sayı, adım Id'si, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir.</para>
+/// Günlük yalnız sayı, adım Id'si, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir. Tür ve numara
+/// istemcinin sarmalayıcısından (<see cref="BackgroundJobClientException"/>) değil, sarılan nedenden okunur.</para>
 /// </summary>
 public sealed class ShippingStepTrigger(IBackgroundJobClient jobs, ILogger<ShippingStepTrigger> log)
 {
@@ -29,11 +30,14 @@ public sealed class ShippingStepTrigger(IBackgroundJobClient jobs, ILogger<Shipp
         }
         catch (Exception ex)
         {
-            // Mesaj DEĞİL yalnız tür adı ve SQL numarası (karar servisinin commit sonrası kuralı).
+            // Mesaj DEĞİL yalnız tür adı ve SQL numarası (karar servisinin commit sonrası kuralı). Hangfire'ın istemcisi deponun
+            // hatasını hep BackgroundJobClientException'a sarar (IBackgroundJobClient.Create'in sözleşmesi): sarmalayıcının adı ve
+            // numarasızlığı teşhise bir şey katmaz, ikisi sarılan nedenden okunur.
+            var cause = ex is BackgroundJobClientException { InnerException: { } inner } ? inner : ex;
             log.LogWarning(
                 "Kargo tetiği: {Count} adım kuyruğa alınamadı ({Error}, sql={SqlNumber}); karar kalıcı, 5 dakikalık iş ({JobId}) " +
                 "vadesi gelen adımı alır — adımlar={StepIds}",
-                ids.Length, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex), PaymentShipmentStepJob.JobId,
+                ids.Length, cause.GetType().Name, BankPaymentDecisionService.SqlNumberOf(cause), PaymentShipmentStepJob.JobId,
                 string.Join(",", ids));
         }
     }

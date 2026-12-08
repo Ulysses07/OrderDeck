@@ -2,9 +2,9 @@ using System.Text.Json;
 using FluentAssertions;
 using Hangfire;
 using Hangfire.MemoryStorage;
-using Hangfire.States;
 using Hangfire.Storage;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -637,8 +637,10 @@ public sealed class PaymentShipmentStepJobTests : IClassFixture<ShippingJobApiFa
 
     /// <summary>
     /// Tetik kuyruğa alamazsa (Hangfire deposu yazılamadı) hata yutulur ve günlüğe yazılır, karar kalır (Karar 7): "Evet" commit
-    /// edilmiştir, yanıt <c>Ok</c>, satır <c>Approved</c>, nedensiz adım vadesi gelmiş <c>Waiting</c> olarak durur. Günlükte adımın Id'si
-    /// ve hatanın türü, istisnanın iletisi yok. 5 dakikalık iş telafi eder: sonraki koşu adımı bağlar.
+    /// edilmiştir, yanıt <c>Ok</c>, satır <c>Approved</c>, nedensiz adım vadesi gelmiş <c>Waiting</c> olarak durur. Hata gerçek Hangfire
+    /// istemcisinden geçer (<see cref="FailingJobStorage"/>): istemci deponun hatasını üretimdeki gibi
+    /// <see cref="BackgroundJobClientException"/>'a sarar. Günlükte adımın Id'si, sarılan nedenin türü ve SQL numarası (sarmalayıcınınki
+    /// değil), istisnanın iletisi yok. 5 dakikalık iş telafi eder: sonraki koşu adımı bağlar.
     /// </summary>
     [Fact]
     public async Task Tetik_kuyruga_alamazsa_log_karar_kalir()
@@ -657,8 +659,9 @@ public sealed class PaymentShipmentStepJobTests : IClassFixture<ShippingJobApiFa
         step.NextAttemptAt.Should().NotBeNull().And.BeOnOrBefore(DateTimeOffset.UtcNow, "vadesi gelmiş: 5 dakikalık iş alır");
         var warning = factory.Log.Entries.Should().ContainSingle(e => e.Category == typeof(ShippingStepTrigger).FullName).Subject;
         warning.Level.Should().Be(LogLevel.Warning);
-        warning.Message.Should().Contain(step.Id.ToString()).And.Contain(nameof(InvalidOperationException))
-            .And.NotContain(FailingJobClient.Message, "istisnanın iletisi değer taşıyabilir: yalnız tür adı");
+        warning.Message.Should().Contain(step.Id.ToString()).And.Contain(nameof(SqlException), "sarılan nedenin türü")
+            .And.Contain($"sql={FailingJobStorage.SqlNumber}", "sarılan nedenin SQL numarası")
+            .And.NotContain(FailingJobStorage.Message, "istisnanın iletisi değer taşıyabilir: yalnız tür adı ve numara");
         warning.Exception.Should().BeNull("istisna nesnesi de günlüğe konmaz");
 
         await RunJobAsync(factory);
@@ -787,20 +790,25 @@ public sealed class PaymentShipmentStepJobTests : IClassFixture<ShippingJobApiFa
             new Dictionary<string, string?>(base.ExtraConfig) { ["OrderDeck:Bank:HashKey"] = "" };
     }
 
-    /// <summary>Hangfire istemcisi kuyruğa alamaz: tetiğin hatası.</summary>
+    /// <summary>Hangfire istemcisi kuyruğa alamaz: tetiğin hatası. İstemci gerçektir, deposu düşer (<see cref="FailingJobStorage"/>):
+    /// hata tetiğe üretimdeki biçimde, <see cref="BackgroundJobClientException"/>'a sarılı ulaşır.</summary>
     private sealed class FailingQueueApiFactory : ShippingJobApiFactory
     {
-        protected override IBackgroundJobClient? JobClient { get; } = new FailingJobClient();
+        protected override IBackgroundJobClient? JobClient { get; } = new BackgroundJobClient(new FailingJobStorage());
     }
 
-    /// <summary>Her yazımda düşen Hangfire istemcisi (deposu yazılamıyor).</summary>
-    private sealed class FailingJobClient : IBackgroundJobClient
+    /// <summary>Her bağlantıda düşen Hangfire deposu. Prod'un deposu SQL Server'dır: yazılamayınca <see cref="SqlException"/>, burada
+    /// SqlClient'ın zaman aşımı numarasıyla. İletisi günlüğe sızmamalı.</summary>
+    private sealed class FailingJobStorage : JobStorage
     {
         public const string Message = "Hangfire deposuna yazılamadı (test)";
 
-        public string Create(Hangfire.Common.Job job, IState state) => throw new InvalidOperationException(Message);
+        /// <summary>SqlClient'ın komut zaman aşımı numarası.</summary>
+        public const int SqlNumber = -2;
 
-        public bool ChangeState(string jobId, IState state, string expectedState) => throw new InvalidOperationException(Message);
+        public override IMonitoringApi GetMonitoringApi() => throw SqlExceptionFactory.Create(SqlNumber, Message);
+
+        public override IStorageConnection GetConnection() => throw SqlExceptionFactory.Create(SqlNumber, Message);
     }
 }
 
