@@ -156,6 +156,29 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         waited.Should().BeTrue("koşucu ship kilidini attach ile aynı adla ister ve bekler");
     }
 
+    /// <summary>
+    /// Onaydan sonraki iptalin kalanı koşunun kendi bağlarını görür (Karar 21 b; §4.6.1-5 "adım bağlandıktan sonra"): kalan, bağlar
+    /// kaydedildikten sonra aynı işlemde okunur; okuyucu işlemin commit olmamış bağlarını ve onay fiyatlarını görür. İstek X 100 +
+    /// Y 100 + Z 50 + 80, X onaydan önce 20'ye indi (250 ödendi, onay fiyatı 20), onaydan sonra Z iptal edildi ve X 100'e döndü:
+    /// bağsızken kalan +30, bağdan sonra −50 ⇒ <c>BoundNeedsDecision(OrdersChanged)</c>; bağ ve hâl birlikte commit olur.
+    /// </summary>
+    [Fact]
+    public async Task Onaydan_sonraki_iptalin_kalani_islemin_kendi_baglarini_gorur()
+    {
+        var seeded = await RunnerSeed.RepricedThenCancelledAsync(_kit);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, seeded.Customer, seeded.Record)).Should().Be(30m,
+            "ön koşul: bağsız satırın onay fiyatı (20) sayılmaz");
+
+        (await RunAsync(seeded.Step)).Should().Be(StepRunOutcome.NeedsDecision);
+
+        var step = await RunnerSeed.LoadStepAsync(_kit, seeded.Step);
+        (step.State, step.Reason, step.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrdersChanged, 1),
+            "kalan bağdan sonra okundu (−50); hâl aynı işlemde, jeton bir kez");
+        (await _kit.OrderAsync(seeded.Repriced)).ShipmentId.Should().Be(step.ProposedShipmentId);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, seeded.Customer, seeded.Record)).Should().Be(-50m);
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();

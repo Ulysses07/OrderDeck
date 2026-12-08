@@ -506,16 +506,18 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     }
 
     /// <summary>
-    /// Hepsi düşen kümede saklı karar uygulanmaz, düşer (§4.6.1-5, §4.6.2 "Canlı yayın"): adımın bu koşuda bağı da kurduğu bağ da
-    /// yok, kararın dosyası yok. Kalan ödemesinde adım <c>Bound</c>, tahsis geri alınmışsa <c>NeedsDecision(NothingToBind)</c>; iki
-    /// yolda da <c>Decision</c> boşalır: <c>Bound</c> adımda kalan karar uygulanmış okunurdu (Karar 13), <c>NothingToBind</c>'de
-    /// operatör seçimli kartla yeniden karar verir. Karar kümenin bağlı olduğu öbür adımın dosyasına da uygulanmaz: durumu,
-    /// <c>HeldAt</c>'i ve komut damgası aynı, <c>ShipmentDecisionApplied</c> yazılmaz.
+    /// Hepsi düşen kümede saklı karar (§4.6.1-5, §4.6.2; Karar 23): adımın bu koşuda bağı da kurduğu bağ da yok. Kalan ödemesinde
+    /// bağlama yapılmaz, karar kümenin bağlı olduğu dosyaya uygulanır (§4.6.2): öbür adımın <c>Pending</c> dosyası <c>Held</c> (bekletme
+    /// anı ve komut damgası koşunun anı), adım <c>Bound</c>, <c>Decision</c> uygulanmış karar olarak durur (Karar 13),
+    /// <c>ShipmentDecisionApplied</c> etkiyi taşır; siparişlerin bağına dokunulmaz. Kümenin dosyası kapanmışsa (alıcı ödemeli) karar
+    /// uygulanmaz, düşer: kapanmış dosya saklı kararla yeniden açılmaz. Tahsis geri alınmışsa adım <c>NeedsDecision(NothingToBind)</c>:
+    /// dosya yok, karar düşer, operatör seçimli kartla yeniden karar verir.
     /// </summary>
     [Theory]
     [InlineData("kalan ödemesi")]
+    [InlineData("dosya kapalı")]
     [InlineData("tahsis geri alınmış")]
-    public async Task Hepsi_dusen_kumede_saklanan_karar_uygulanmaz_duser(string vaka)
+    public async Task Hepsi_dusen_kumede_saklanan_karar_kalan_odemesinde_kumenin_acik_dosyasina_uygulanir_yoksa_duser(string vaka)
     {
         var kit = await Kit.CreateAsync(_factory);
         var session = await kit.SeedSessionAsync(Kit.Phase.Released);
@@ -530,6 +532,7 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         await RunnerSeed.AllocateAsync(kit, earlier, record, 200m, now.AddHours(-5));
         await RunnerSeed.BoundStepAsync(kit, earlier, customer, record, [first, second], now.AddHours(-4));
         var file = (await kit.OrderAsync(first.Id)).ShipmentId!.Value;
+        if (vaka == "dosya kapalı") await RunnerSeed.SetFileStatusAsync(kit, file, ShipmentStatus.RecipientPays);
         var rest = await RunnerSeed.PaymentAsync(kit, 80m);
         await RunnerSeed.AllocateAsync(kit, rest, record, 80m, now.AddHours(-3), reversedAt: reversed ? now.AddHours(-2) : null);
         var stepId = await RunnerSeed.StepAsync(kit, rest, customer,
@@ -538,15 +541,228 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         (await RunAsync(stepId)).Should().Be(reversed ? StepRunOutcome.NeedsDecision : StepRunOutcome.Bound, vaka);
 
         var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        var events = await RunnerSeed.EventsAsync(kit, stepId);
+        foreach (var order in new[] { first, second })
+            (await kit.OrderAsync(order.Id)).Should().BeEquivalentTo(new { ShipmentId = (Guid?)file, SyncVersion = 1 },
+                $"{vaka}: bağlama yapılmaz, siparişin bağına dokunulmaz");
+        if (vaka == "kalan ödemesi")
+        {
+            (step.State, step.Reason, step.Decision).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null,
+                (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Hold), "karar uygulandı, adımda uygulanmış karar olarak durur");
+            var applied = events.Should().ContainSingle(e => e.Action == BankDecisionActions.ShipmentDecisionApplied).Subject;
+            var at = applied.CreatedAt;
+            (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
+                new { Status = ShipmentStatus.Held, HeldAt = (DateTimeOffset?)at, CommandedAt = (DateTimeOffset?)at },
+                "karar kümenin bağlı olduğu dosyaya uygulanır");
+            ShipmentDecisionEffects.TryRead(applied.DetailsJson, out var effects).Should().BeTrue("olay kayıtlıdır");
+            effects.Should().BeEquivalentTo(new[]
+            {
+                new ShipmentEffect(file, new ShipmentFileState(ShipmentStatus.Pending, null, null),
+                    new ShipmentFileState(ShipmentStatus.Held, at, at)),
+            });
+            return;
+        }
+
         (step.State, step.Reason, step.Decision).Should().Be(reversed
                 ? (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.NothingToBind, (PaymentShipmentStepDecision?)null)
                 : (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)null),
-            $"{vaka}: adımın dosyası yok, saklı karar uygulanmadan düşer");
+            $"{vaka}: kararın açık dosyası yok, saklı karar uygulanmadan düşer");
         (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
-            new { Status = ShipmentStatus.Pending, HeldAt = (DateTimeOffset?)null, CommandedAt = (DateTimeOffset?)null },
-            $"{vaka}: karar öbür adımın dosyasına uygulanmaz");
-        (await RunnerSeed.EventsAsync(kit, stepId)).Should().NotContain(
-            e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka);
+            new
+            {
+                Status = reversed ? ShipmentStatus.Pending : ShipmentStatus.RecipientPays,
+                HeldAt = (DateTimeOffset?)null,
+                CommandedAt = (DateTimeOffset?)null,
+            },
+            $"{vaka}: dosyaya dokunulmaz");
+        events.Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka);
+    }
+
+    /// <summary>
+    /// İki ödemenin saklı kararı aynı kümede (§4.6.2 "Yayın henüz devredilmediyse", Karar 23): 3×100 + 80'lik istekte 200 ve 100
+    /// ödendi (ikisi de eksik), kararlar canlı yayında verildi: birincisine <c>normal</c>, ikincisine <c>hold</c> saklandı. Devirde
+    /// hangi adım önce koşarsa koşsun dosya aynı hâli bırakır: önce koşan kümeyi bağlar, öbürü kalan ödemesiyle <c>Bound</c> olur ve
+    /// kararı kümenin bağlı olduğu dosyaya uygulanır; <c>hold</c> bir kez uygulanır, dosya <c>Held</c>, iki adımda da karar durur. Karar
+    /// devirden sonra verilseydi <c>decide</c> da onu aynı dosyaya uygulardı (Karar 23'ün seçimsiz kuralı).
+    /// </summary>
+    [Theory]
+    [InlineData("hold önce")]
+    [InlineData("normal önce")]
+    public async Task Iki_adimin_saklanan_karari_ayni_kumede_isleme_sirasindan_bagimsiz(string sira)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var live = await kit.SeedSessionAsync(Kit.Phase.Live);
+        var now = DateTimeOffset.UtcNow;
+        var customer = RunnerSeed.NewCustomer();
+        var orders = new List<Order>();
+        for (var i = 0; i < 3; i++) orders.Add(await RunnerSeed.OrderAsync(kit, live, customer, 100m));
+        var record = await RunnerSeed.RequestAsync(kit, customer, live, orders, fee: 80m, now.AddHours(-5));
+        var rows = orders.Select(o => new RunnerSeed.Row(o.Id, 100m, record)).ToList();
+        var normalPayment = await RunnerSeed.PaymentAsync(kit, 200m);
+        await RunnerSeed.AllocateAsync(kit, normalPayment, record, 200m, now.AddHours(-4));
+        var normalStep = await RunnerSeed.StepAsync(kit, normalPayment, customer, rows, s =>
+        {
+            s.Decision = PaymentShipmentStepDecision.Normal;
+            s.Reason = PaymentShipmentStepReason.SessionLive;
+        });
+        var holdPayment = await RunnerSeed.PaymentAsync(kit, 100m);
+        await RunnerSeed.AllocateAsync(kit, holdPayment, record, 100m, now.AddHours(-3));
+        var holdStep = await RunnerSeed.StepAsync(kit, holdPayment, customer, rows, s =>
+        {
+            s.Decision = PaymentShipmentStepDecision.Hold;
+            s.Reason = PaymentShipmentStepReason.SessionLive;
+        });
+        await RunnerSeed.ReleaseAsync(kit, live);
+
+        var (firstRun, secondRun) = sira == "hold önce" ? (holdStep, normalStep) : (normalStep, holdStep);
+        (await RunAsync(firstRun)).Should().Be(StepRunOutcome.Bound, sira);
+        (await RunAsync(secondRun)).Should().Be(StepRunOutcome.Bound, $"{sira}: kalan ödemesi");
+
+        var file = (await kit.OrderAsync(orders[0].Id)).ShipmentId!.Value;
+        foreach (var order in orders)
+            (await kit.OrderAsync(order.Id)).ShipmentId.Should().Be(file, $"{sira}: küme tek dosyaya bağlanır");
+        var applied = (await RunnerSeed.EventsAsync(kit, holdStep)).Should()
+            .ContainSingle(e => e.Action == BankDecisionActions.ShipmentDecisionApplied, sira).Subject;
+        (await RunnerSeed.EventsAsync(kit, normalStep)).Should().NotContain(
+            e => e.Action == BankDecisionActions.ShipmentDecisionApplied, $"{sira}: normal'de çekirdek koşmaz");
+        (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
+            new
+            {
+                Status = ShipmentStatus.Held,
+                HeldAt = (DateTimeOffset?)applied.CreatedAt,
+                CommandedAt = (DateTimeOffset?)applied.CreatedAt,
+            },
+            $"{sira}: hold kümenin dosyasına bir kez uygulanır");
+        var held = await RunnerSeed.LoadStepAsync(kit, holdStep);
+        var normal = await RunnerSeed.LoadStepAsync(kit, normalStep);
+        (held.State, held.Decision, normal.State, normal.Decision).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Hold,
+                PaymentShipmentStepState.Bound, (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Normal),
+            $"{sira}: iki adımda da karar uygulanmış olarak durur");
+    }
+
+    /// <summary>
+    /// Kalan ödemesi yalnız aynı kapsamın canlı adımının bağıyla tutar (§4.6.1-5; Görev 6 "Kalan ödemesi"): öbür adımın satırı başka
+    /// kapsamdaki bir kayıttan geliyorsa, ya da öbür adım geri alınıyorsa (<c>Reverting</c>) ya da kapanmışsa (<c>Closed</c>)
+    /// istisna tutmaz; bu ödemenin kendi kapsamına geri alınmamış tahsisi olsa da adım <c>NeedsDecision(NothingToBind)</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("başka kapsam")]
+    [InlineData("Reverting")]
+    [InlineData("Closed")]
+    public async Task Kalan_odemesi_yalniz_ayni_kapsamin_canli_adiminin_bagiyla_tutar(string vaka)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var customer = RunnerSeed.NewCustomer();
+        var first = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var second = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var record = await RunnerSeed.RequestAsync(kit, customer, session, [first, second], fee: 80m, now.AddHours(-6));
+        var otherRecord = vaka == "başka kapsam"
+            ? await RunnerSeed.RequestAsync(kit, customer, Guid.NewGuid(), [first, second], fee: 80m, now.AddHours(-7))
+            : record;
+        var earlier = await RunnerSeed.PaymentAsync(kit, 200m);
+        await RunnerSeed.AllocateAsync(kit, earlier, otherRecord, 200m, now.AddHours(-5));
+        var other = await RunnerSeed.BoundStepAsync(kit, earlier, customer, otherRecord, [first, second], now.AddHours(-4));
+        if (vaka is "Reverting" or "Closed")
+            await RunnerSeed.SetStateAsync(kit, other,
+                vaka == "Reverting" ? PaymentShipmentStepState.Reverting : PaymentShipmentStepState.Closed);
+        var rest = await RunnerSeed.PaymentAsync(kit, 80m);
+        await RunnerSeed.AllocateAsync(kit, rest, record, 80m, now.AddHours(-3));
+        var stepId = await RunnerSeed.StepAsync(kit, rest, customer,
+            [new(first.Id, 100m, record), new(second.Id, 100m, record)]);
+
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.NeedsDecision, vaka);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.NothingToBind),
+            $"{vaka}: kalan ödemesi değil");
+    }
+
+    /// <summary>
+    /// Önceki koşunun kurduğu bağ adımın bağıdır; bu koşuda bağ yoksa saklı kararın dosyası odur (sınıf özeti, "Yeni hâl" c):
+    /// <c>SessionLive</c> koşusu A'yı P'ye bağlar, saklı <c>hold</c> bekler. Devirden önce B başka yoldan bağlanır (sonra kargolanır)
+    /// ya da onaydan önceki iptali sonradan gelir. İkinci koşuda bağlanacak sipariş kalmaz: A'nın satırı adımın bağıdır (siparişin bağı
+    /// satırınkine eşit), düşen sayılmaz; adım <c>NothingToBind</c> olmaz, <c>Bound</c>, <c>hold</c> P'ye bir kez uygulanır.
+    /// </summary>
+    [Theory]
+    [InlineData("başka yoldan bağlandı")]
+    [InlineData("onaydan önce iptal")]
+    public async Task Bu_kosuda_bag_yoksa_saklanan_karar_adimin_onceki_baginin_dosyasina_uygulanir(string vaka)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = RunnerSeed.NewCustomer();
+        var released = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var live = await kit.SeedSessionAsync(Kit.Phase.Live);
+        var handed = await RunnerSeed.OrderAsync(kit, released, customer, 100m);
+        var waiting = await RunnerSeed.OrderAsync(kit, live, customer, 100m);
+        var stepId = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 200m), customer,
+            [new(handed.Id, 100m), new(waiting.Id, 100m)], s =>
+            {
+                s.Decision = PaymentShipmentStepDecision.Hold;
+                s.Reason = PaymentShipmentStepReason.SessionLive;
+            });
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.Waiting, "ön koşul: A P'ye bağlandı, B devri bekliyor");
+        var file = (await kit.OrderAsync(handed.Id)).ShipmentId!.Value;
+        if (vaka == "başka yoldan bağlandı")
+        {
+            var shipped = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Shipped, Kit.StartedAt.AddHours(1));
+            await RunnerSeed.BindAsync(kit, waiting.Id, shipped, DateTimeOffset.UtcNow);
+        }
+        else
+        {
+            var created = (await RunnerSeed.LoadStepAsync(kit, stepId)).CreatedAt;
+            await RunnerSeed.CancelAsync(kit, waiting.Id, created.AddMinutes(-30), stamped: true);
+        }
+        await RunnerSeed.ReleaseAsync(kit, live);
+
+        (await RunAsync(stepId)).Should().Be(StepRunOutcome.Bound, vaka);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason, step.Decision).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null,
+            (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Hold), $"{vaka}: A'nın satırı adımın bağı, NothingToBind değil");
+        var events = await RunnerSeed.EventsAsync(kit, stepId);
+        var applied = events.Should().ContainSingle(e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka).Subject;
+        (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
+            new
+            {
+                Status = ShipmentStatus.Held,
+                HeldAt = (DateTimeOffset?)applied.CreatedAt,
+                CommandedAt = (DateTimeOffset?)applied.CreatedAt,
+            },
+            $"{vaka}: hold adımın önceki bağının dosyasına uygulanır");
+        var second = RunnerSeed.BoundOf(events.Where(e => e.Action == BankDecisionActions.ShipmentBound).MaxBy(e => e.CreatedAt)!);
+        (second.ShipmentId, second.Bound, second.Live).Should().Be(((Guid?)null, 0, 0), vaka);
+        second.Dropped.Should().Equal(
+            new Dictionary<string, int> { [vaka == "başka yoldan bağlandı" ? "boundelsewhere" : "cancelled"] = 1 },
+            $"{vaka}: A adımın bağıdır, düşen sayılmaz");
+    }
+
+    /// <summary>
+    /// Onaydan sonraki iptalin kalanı bu koşunun bağlarıyla okunur (Karar 21 b; §4.6.1-5 "adım bağlandıktan sonra"): istek X 100 +
+    /// Y 100 + Z 50 + 80; X onaydan önce 20'ye indi (etkin 250, 250 ödendi, adımın satırında onay fiyatı 20); adımın doğuşundan sonra
+    /// Z iptal edildi, X 100'e döndü. Bağsızken kalan +30 görünür (bağsız satırın onay fiyatı sayılmaz); koşucu X'i bağlayınca onay
+    /// fiyatı sayılır, kalan −50 (ödenmiş ürün iptal edildi) ⇒ <c>BoundNeedsDecision(OrdersChanged)</c>. Kalan bağlar kaydedilmeden
+    /// okunsaydı soru kaçardı.
+    /// </summary>
+    [Fact]
+    public async Task Onaydan_sonraki_iptalin_kalani_bu_kosunun_baglariyla_okunur()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var seeded = await RunnerSeed.RepricedThenCancelledAsync(kit);
+        (await RemainingAsync(kit, seeded.Customer, seeded.Record)).Should().Be(30m,
+            "ön koşul: bağsız satırın onay fiyatı (20) sayılmaz");
+
+        (await RunAsync(seeded.Step)).Should().Be(StepRunOutcome.NeedsDecision);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, seeded.Step);
+        (step.State, step.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrdersChanged),
+            "bağdan sonra kalan −50: ödenmiş ürün onaydan sonra iptal edildi");
+        (await kit.OrderAsync(seeded.Repriced)).ShipmentId.Should().Be(step.ProposedShipmentId, "X bu koşuda bağlandı");
+        (await RemainingAsync(kit, seeded.Customer, seeded.Record)).Should().Be(-50m, "bağlı canlı adımın onay fiyatı (20) sayılır");
     }
 
     /// <summary>
@@ -919,14 +1135,8 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         return await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(stepId, CancellationToken.None);
     }
 
-    /// <summary>Kaydın biriminin kalanı, okuyucudan (tahsis görüntüsü).</summary>
-    private async Task<decimal?> RemainingAsync(Kit kit, string customer, Guid record)
-    {
-        using var scope = _factory.Services.CreateScope();
-        var read = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
-            kit.LicenseId, Guid.ParseExact(customer, "N"), 0m, DateTimeOffset.UtcNow, CancellationToken.None);
-        return read.Allocation.Single(r => r.RecordId == record).Remaining;
-    }
+    private Task<decimal?> RemainingAsync(Kit kit, string customer, Guid record) =>
+        RunnerSeed.RemainingAsync(_factory, kit, customer, record);
 
     private static Task<int> LabelCountAsync(Kit kit, Guid conversation) =>
         kit.ReadDbAsync(db => db.WaConversationLabels.CountAsync(x => x.ConversationId == conversation));
@@ -1169,6 +1379,49 @@ internal static class RunnerSeed
 
     public static Task SetAttemptsAsync(Kit kit, Guid stepId, int attempts) =>
         kit.WithDbAsync(async db => (await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId)).Attempts = attempts);
+
+    /// <summary>Adımın hâli (yalnız <c>State</c>; bağ alanları ve satırlar olduğu gibi).</summary>
+    public static Task SetStateAsync(Kit kit, Guid stepId, PaymentShipmentStepState state) =>
+        kit.WithDbAsync(async db => (await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId)).State = state);
+
+    /// <summary>Dosyanın durumu (masaüstünün kararı; komut damgası ve sürüm olduğu gibi).</summary>
+    public static Task SetFileStatusAsync(Kit kit, Guid shipment, ShipmentStatus status) =>
+        kit.WithDbAsync(async db => (await db.Shipments.SingleAsync(s => s.Id == shipment)).Status = status);
+
+    /// <summary>
+    /// Onaydan önce fiyatı düşüp ödenen, onaydan sonra kardeşi iptal edilen ve fiyatı geri dönen küme (Karar 21 b'nin kalanı): istek
+    /// X 100 + Y 100 + Z 50 + 80; X onaydan önce 20'ye indi, etkin 250 ödendi (adımın satırında X'in onay fiyatı 20, doğuşu iki saat
+    /// önce); bir saat önce Z iptal edildi (damgalı), X 100'e döndü. Bağsız kalan +30, X bağlanınca −50.
+    /// </summary>
+    /// <returns>Müşteri, kayıt, nedensiz <c>Waiting</c> adım ve fiyatı dönen X.</returns>
+    public static async Task<(string Customer, Guid Record, Guid Step, Guid Repriced)> RepricedThenCancelledAsync(Kit kit)
+    {
+        var customer = NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var repriced = await OrderAsync(kit, session, customer, 100m);
+        var kept = await OrderAsync(kit, session, customer, 100m);
+        var cancelled = await OrderAsync(kit, session, customer, 50m);
+        var record = await RequestAsync(kit, customer, session, [repriced, kept, cancelled], fee: 80m, now.AddHours(-5));
+        await SetPriceAsync(kit, repriced.Id, 20m);
+        var payment = await PaymentAsync(kit, 250m);
+        await AllocateAsync(kit, payment, record, 250m, now.AddHours(-3));
+        var stepId = await StepAsync(kit, payment, customer,
+            [new(repriced.Id, 20m, record), new(kept.Id, 100m, record), new(cancelled.Id, 50m, record)],
+            s => s.CreatedAt = s.StateChangedAt = now.AddHours(-2));
+        await CancelAsync(kit, cancelled.Id, now.AddHours(-1), stamped: true);
+        await SetPriceAsync(kit, repriced.Id, 100m);
+        return (customer, record, stepId, repriced.Id);
+    }
+
+    /// <summary>Kaydın biriminin kalanı, okuyucudan (tahsis görüntüsü), fabrikanın yeni bir kapsamında.</summary>
+    public static async Task<decimal?> RemainingAsync(ApiFactory factory, Kit kit, string customer, Guid record)
+    {
+        using var scope = factory.Services.CreateScope();
+        var read = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
+            kit.LicenseId, Guid.ParseExact(customer, "N"), 0m, DateTimeOffset.UtcNow, CancellationToken.None);
+        return read.Allocation.Single(r => r.RecordId == record).Remaining;
+    }
 
     /// <summary>Lisansın bugünkü kargo ayarı (satır yoksa sürüm 1).</summary>
     public static Task ShippingAsync(Kit kit, decimal threshold, decimal fee) =>
