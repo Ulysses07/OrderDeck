@@ -385,6 +385,11 @@ public class Program
         // Commit sonrası tetik (S3d Karar 7) adımları Hangfire kuyruğuna alır; alamazsa log, iş telafi eder. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepTrigger>();
+        // Kargo adımı listesi ve sipariş seçme kartının adayları (spec 2026-10-10 §6 shipping-steps, §4.6.2; S3d Görev 10): panel ve
+        // WPF okur; salt okunur, kilit almaz. Aday kümesinin kodu decide'ın (Görev 11) kilit altındaki doğrulamasıyla tektir (H4).
+        // Soruların hâline bakmaz (üç hâlde açık): BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepReader>();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepCandidates>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
         // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferReader>();

@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Pagination;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -34,8 +35,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// eski). <c>lastBankDataAt</c> bağlantının son çekimi ile etkin hesapların banka senkronunun en eskisi; girdilerden biri boşsa
 /// boş (veri yok = bayat). <c>feedStale</c> = <c>enabled</c> ∧ (boş ∨ <see cref="BankOptions.StaleFeedAfter"/>'dan eski ∨
 /// takılı hareket var): eşik sunucu ayarıdır, istemci sabit yazmaz. <c>revertable</c> Onaylananlar'ın iki kaynağının aynı
-/// sorgularıdır (EXISTS), rol penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, üç hâlde de
-/// sayılır (kart kill switch'te de görünür).</para>
+/// sorgularıdır (EXISTS), rol penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, kargo adımı
+/// listesiyle ve kartla tek ifade (<see cref="PaymentShipmentStepRules.Pending"/>; S3d planı Görev 10), üç hâlde de sayılır (kart kill
+/// switch'te de görünür).</para>
 ///
 /// <para><b>Liste (§6, Karar 18-19).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız
 /// <c>enabled</c>'da dolar; öbür hâllerde boş sayfa. Onaylananlar (<c>approved</c>) iki kaynaklı, tek imleçlidir (S3b Karar 18):
@@ -168,13 +170,10 @@ public sealed class BankTransferReader(
         var since = ApprovedWindowStart(staff, now);
         var revertable = await ApprovedClosures(license, since).AnyAsync(ct) || await ApprovedPayments(license, since).AnyAsync(ct);
         var lastBankDataAt = await LastBankDataAtAsync(license, ct);
+        // Bekleyen adım listeyle ve kartla tek ifadedir (S3d planı Görev 10, Karar 22).
         var shippingPending = await db.PaymentShipmentSteps.AsNoTracking()
-            .CountAsync(s => s.LicenseId == license
-                             && (s.State == PaymentShipmentStepState.NeedsDecision
-                                 || s.State == PaymentShipmentStepState.BoundNeedsDecision
-                                 || ((s.State == PaymentShipmentStepState.Waiting || s.State == PaymentShipmentStepState.Reverting)
-                                     && (s.Reason == PaymentShipmentStepReason.ModeOff
-                                         || s.Reason == PaymentShipmentStepReason.RetryExhausted))), ct);
+            .Where(s => s.LicenseId == license)
+            .CountAsync(PaymentShipmentStepRules.Pending, ct);
         var feedStale = enabled
                         && (lastBankDataAt is not { } last || last < now - options.StaleFeedAfter || stuck > 0);
         return new BankCountDto(enabled, state == BankQuestionState.Stopped, revertable, awaiting, unmatched, lastBankDataAt, stuck,
@@ -692,8 +691,14 @@ public sealed class BankTransferReader(
 
     /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
     /// platform boş, silinmişse kullanıcı adı boş.</summary>
-    private async Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(Guid license, IEnumerable<Guid> ids,
-        CancellationToken ct)
+    private Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(Guid license, IEnumerable<Guid> ids, CancellationToken ct) =>
+        CustomerRefsAsync(db, license, ids, ct);
+
+    /// <summary>Müşteri başvurularının tek kuralı (sınıf özeti, "Alanlar"; kargo adımı listesinin müşterisi de bunu okur, S3d planı
+    /// Görev 10): Id projeksiyon Id'sinin hex'i ("N"); asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
+    /// platform boş, silinmişse kullanıcı adı boş. İzlemesiz okur.</summary>
+    internal static async Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(LicenseDbContext db, Guid license,
+        IEnumerable<Guid> ids, CancellationToken ct)
     {
         var wanted = ids.Distinct().ToList();
         if (wanted.Count == 0) return new Dictionary<Guid, BankCustomerRef>();

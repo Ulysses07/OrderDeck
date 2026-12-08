@@ -1,0 +1,714 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Controllers.Panel;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using Xunit;
+using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
+
+namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
+
+/// <summary>
+/// Kargo adımı listesi ve sipariş seçme kartının aday ucu (<c>GET /api/panel/bank-transfers/shipping-steps?state=pending</c>,
+/// <c>GET …/shipping-steps/{stepId}/candidates</c>; banka havalesi spec'i 2026-10-10 §6, §2.7, §4.6.2 "Sipariş seçimi", §4.6.3; S3d
+/// planı Görev 10, Karar 10, 22, 24), InMemory. Liste bekleyen adımlardır (sayaçla tek ifade), üç hâlde de açıktır, stok personeline
+/// kapalıdır; öğe müşterinin kullanıcı adını taşır (silinmişte boş), ad ve mesaj metni hiçbir uçta dönmez. Aday ucu yalnız seçimli
+/// nedenli <c>NeedsDecision</c> adımda açıktır: kişinin bütün asıl kayıtlarının (ve kopyalarının) bağsız, iptalsiz, yedek olmayan,
+/// kaynağı ve yayını bilinen siparişleri, bütün yayınlardan; devredilmemiş yayının siparişi <c>live</c>, kayıtların işaretleri
+/// (<c>inRequest</c>, <c>unallocatedRequest</c>, <c>paidRequest</c>) ve <c>blocked</c> kişinin kayıtlarından ve ödemenin öbür
+/// adımlarından. "Evet" karar servisinden (uç olmadan), adım ve tahsis gereken yerde doğrudan tohumlanır
+/// (<see cref="RunnerSeed"/>); lisansın bugünkü kargo ayarı eşik 1000, ücret 80. SQL Server çevirisi
+/// <see cref="PanelShippingStepsRelationalTests"/>'te. Tohumlar üretilir (kimlik, kullanıcı adı, ad).
+/// </summary>
+public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransfersApiFactory>
+{
+    private const string Route = "/api/panel/bank-transfers/shipping-steps";
+    private const string PendingUrl = Route + "?state=pending";
+    private const string Instagram = "instagram";
+    private const string Tiktok = "tiktok";
+
+    private static readonly BankActor OwnerAtPanel = new(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
+
+    private static readonly string[] CardDecisions = ["normal", "hold", "recipient-pays"];
+
+    private readonly BankTransfersApiFactory _factory;
+
+    public PanelShippingStepsControllerTests(BankTransfersApiFactory factory) => _factory = factory;
+
+    /// <summary>
+    /// Liste (§6, §4.6.3, Karar 22): bekleyen adımlar (<c>NeedsDecision</c>, <c>BoundNeedsDecision</c>; <c>Waiting</c>/
+    /// <c>Reverting</c> + <c>ModeOff</c>/<c>RetryExhausted</c>), <c>StateChangedAt</c> sırasıyla; <c>SessionLive</c>, nedensiz
+    /// <c>Waiting</c>, <c>Bound</c>, <c>Closed</c> ve nedensiz <c>Reverting</c> yok, başka kiracının adımı yok. Öğe sayısı sayacın
+    /// <c>shippingPending</c>'ine eşit (tek ifade). Müşteri Onaylananlar'ınki gibi: Id, kullanıcı adı, platform; silinmiş müşteride
+    /// kullanıcı adı boş; ad (FullName) yanıtta hiç geçmez. Liste ve aday ucu üç hâlde de açık (§2.7: <c>enabled</c>, <c>stopped</c>,
+    /// <c>off</c>); personel 200, stok personeli 403 <c>stock-staff-forbidden</c>. <c>state</c> yalnız <c>pending</c>, değilse ya da
+    /// yoksa 400 <c>invalid-state</c>. Banka lisansı olmayan kiracıda liste boş, aday ucu 404.
+    /// </summary>
+    [Fact]
+    public async Task Liste_bekleyen_tanimi_sayacla_ayni_uc_halde_acik_stok_personeli_403_kullanici_adi_var_ad_yok()
+    {
+        var kit = await BankKitAsync();
+        var now = DateTimeOffset.UtcNow;
+        var username = NewUsername();
+        var fullName = $"Ad {NewLetters(8)} Soyad {NewLetters(8)}";
+        var alive = await CustomerAsync(kit, username, fullName: fullName);
+        var goneUsername = NewUsername();
+        var gone = await CustomerAsync(kit, goneUsername);
+        await kit.WithDbAsync(async db =>
+            (await db.WpfCustomerProjections.SingleAsync(p => p.Id == gone)).MarkPurged(now.AddMinutes(-5)));
+
+        var asking = await StepAsync(kit, alive, PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrdersChanged,
+            now.AddHours(-4));
+        var bound = await StepAsync(kit, alive, PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Shortage,
+            now.AddHours(-3));
+        var modeOff = await StepAsync(kit, gone, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.ModeOff, now.AddHours(-2));
+        var exhausted = await StepAsync(kit, alive, PaymentShipmentStepState.Reverting, PaymentShipmentStepReason.RetryExhausted,
+            now.AddHours(-1));
+        foreach (var (state, reason) in new (PaymentShipmentStepState, PaymentShipmentStepReason?)[]
+                 {
+                     (PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.SessionLive),
+                     (PaymentShipmentStepState.Waiting, null),
+                     (PaymentShipmentStepState.Bound, null),
+                     (PaymentShipmentStepState.Closed, PaymentShipmentStepReason.ModeOff),
+                     (PaymentShipmentStepState.Reverting, null),
+                 })
+            await StepAsync(kit, alive, state, reason, now.AddMinutes(-30));
+        var stranger = await BankKitAsync();
+        await StepAsync(stranger, await CustomerAsync(stranger, NewUsername()), PaymentShipmentStepState.NeedsDecision,
+            PaymentShipmentStepReason.OrdersChanged, now.AddHours(-5));
+        var expected = new[] { asking, bound, modeOff, exhausted };
+
+        var resp = await kit.Client.GetAsync(PendingUrl);
+        var body = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        var list = JsonSerializer.Deserialize<ShippingStepListDto>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        list.Items.Select(i => i.Id).Should().Equal(expected, "bekleyenler, StateChangedAt sırasıyla");
+        (await CountAsync(kit.Client)).ShippingPending.Should().Be(list.Items.Count, "sayaçla aynı ifade");
+        list.Items[0].Customer.Should().Be(new BankCustomerRef(Hex(alive), username, Instagram));
+        list.Items[2].Customer.Should().Be(new BankCustomerRef(Hex(gone), null, Instagram), "silinmiş müşterinin kullanıcı adı yok");
+        body.Should().NotContain(fullName, "ad hiçbir uçta dönmez").And.NotContain(goneUsername);
+
+        var staff = await OperatorClientAsync(kit.Client, OperatorRoles.Staff);
+        (await ListAsync(staff)).Items.Select(i => i.Id).Should().Equal(expected, "personel listeyi okur (§16-1)");
+        (await staff.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK);
+        var stock = await OperatorClientAsync(kit.Client, OperatorRoles.Stock);
+        foreach (var url in new[] { PendingUrl, $"{Route}/{asking}/candidates" })
+        {
+            var denied = await stock.GetAsync(url);
+            denied.StatusCode.Should().Be(HttpStatusCode.Forbidden, url);
+            (await TitleAsync(denied)).Should().Be("stock-staff-forbidden", url);
+        }
+
+        (await kit.Client.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK, "enabled");
+        foreach (var hal in new[] { "stopped", "off" })
+        {
+            (await SetGateAsync(kit, hal)).Should().Be(hal == "stopped" ? BankQuestionState.Stopped : BankQuestionState.Off,
+                "ön koşul");
+            (await ListAsync(kit.Client)).Items.Select(i => i.Id).Should().Equal(expected, hal);
+            (await kit.Client.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK, hal);
+        }
+
+        foreach (var url in new[] { $"{Route}?state=waiting", Route, $"{Route}?state=" })
+        {
+            var invalid = await kit.Client.GetAsync(url);
+            invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest, url);
+            (await TitleAsync(invalid)).Should().Be("invalid-state", url);
+        }
+        (await ListAsync(kit.Client, "?state=PENDING")).Items.Should().HaveCount(expected.Length, "büyük-küçük harf önemsenmez");
+
+        var (bankless, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        (await ListAsync(bankless)).Items.Should().BeEmpty("banka lisansı yok");
+        (await bankless.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    /// <summary>
+    /// Liste öğesinin kart girdileri (Karar 22; B-W1 çekmeceleri): <c>debt</c> seçimin okuma anındaki güncel borcu, ödemenin kendi
+    /// tahsisi düşülmüş (5×100 + 80'e 500 ⇒ 80), seçimli nedende boş; <c>pool</c> koşucunun (d)'sindeki havuz (müşteri satırının
+    /// açık dosyaları, adımın açık dosyası dahil); <c>live</c> devredilmemiş yayının siparişi; <c>selectable</c> seçimli neden;
+    /// <c>allowedDecisions</c> nedenin kararları (eşikte <c>ship-now</c>, <c>hold</c>; <c>Waiting</c> adımda yok: <c>decide</c> 409);
+    /// <c>shipment</c> adımın dosyası (Id, sürüm, durum, tutar; dosyasız adımda boş). Görev 9'un <c>BoundNeedsDecision(RecipientPays)</c>
+    /// hâli doğumdaki <c>RecipientPays</c>'in kuralıyla (aynı kararlar ve borç). Karar teli Karar 13 ile: bağlı adımda uygulanmış karar
+    /// (<c>hold</c>) olduğu gibi.
+    /// </summary>
+    [Fact]
+    public async Task Liste_ogesi_borc_havuz_canli_secimli_gecerli_kararlar_ve_dosya_surumu()
+    {
+        var kit = await BankKitAsync();
+        var released = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var live = await kit.SeedSessionAsync(Kit.Phase.Live);
+
+        // Shortage: 5×100 + 80, 500 ⇒ debt 80; müşterinin açık 120'lik dosyası havuzdadır; adımın dosyası yok.
+        var shortUsername = NewUsername();
+        var shortCustomer = await CustomerAsync(kit, shortUsername);
+        await RunnerSeed.FileWithOrdersAsync(kit, released, Hex(shortCustomer), 120m);
+        var (_, shortRecord) = await SeedRequestAsync(kit, released, shortCustomer);
+        var shortage = (await ConfirmAsync(kit, shortCustomer, 500m, shortRecord)).Steps.Should().ContainSingle().Subject;
+        shortage.Reason.Should().Be(PaymentShipmentStepReason.Shortage, "ön koşul: 500 < 580");
+
+        // Seçimli: istek seçilmeden ⇒ OrderSetUnknown, siparişsiz.
+        var unknownCustomer = await CustomerAsync(kit, NewUsername());
+        var unknown = (await ConfirmAsync(kit, unknownCustomer, 300m)).Steps.Should().ContainSingle().Subject;
+        unknown.Reason.Should().Be(PaymentShipmentStepReason.OrderSetUnknown, "ön koşul");
+
+        // Canlı yayının isteği: Shortage adımının siparişleri devir bekler.
+        var liveCustomer = await CustomerAsync(kit, NewUsername());
+        var (_, liveRecord) = await SeedRequestAsync(kit, live, liveCustomer);
+        var liveStep = (await ConfirmAsync(kit, liveCustomer, 500m, liveRecord)).Steps.Should().ContainSingle().Subject;
+
+        // Eşik: bağlı adım, dosyası 600, sürüm 3.
+        var thresholdCustomer = await CustomerAsync(kit, NewUsername());
+        var thresholdOrders = new List<Order>();
+        for (var i = 0; i < 3; i++) thresholdOrders.Add(await RunnerSeed.OrderAsync(kit, released, Hex(thresholdCustomer), 200m));
+        var threshold = await RunnerSeed.BoundStepAsync(kit, await RunnerSeed.PaymentAsync(kit, 600m), Hex(thresholdCustomer),
+            Guid.NewGuid(), thresholdOrders, DateTimeOffset.UtcNow.AddHours(-1));
+        await kit.WithDbAsync(async db =>
+        {
+            var step = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == threshold);
+            (step.State, step.Reason) = (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold);
+        });
+        var thresholdFile = (await kit.OrderAsync(thresholdOrders[0].Id)).ShipmentId!.Value;
+        await kit.WithDbAsync(async db =>
+        {
+            var file = await db.Shipments.SingleAsync(s => s.Id == thresholdFile);
+            (file.Version, file.CumulativeAmount) = (3, 600m);
+        });
+
+        // Alıcı ödemeli kişi, kargo istenmemiş 5×100 (istekteki eşik 500'de ücret doğmaz; bugünkü eşik 1000'in altında): 500 ⇒
+        // NeedsDecision(RecipientPays), kalan 0.
+        var payerCustomer = await CustomerAsync(kit, NewUsername());
+        await kit.WithDbAsync(async db =>
+            (await db.WpfCustomerProjections.SingleAsync(p => p.Id == payerCustomer)).RecipientPaysActive = true);
+        var (_, payerRecord) = await SeedRequestAsync(kit, released, payerCustomer, fee: 0m);
+        var payer = (await ConfirmAsync(kit, payerCustomer, 500m, payerRecord)).Steps.Should().ContainSingle().Subject;
+        payer.Reason.Should().Be(PaymentShipmentStepReason.RecipientPays, "ön koşul");
+
+        // Uygulanmış kararlı bağlı OrdersChanged ve mod Off'ta bekleyen Waiting.
+        var heldCustomer = await CustomerAsync(kit, NewUsername());
+        var held = await StepAsync(kit, heldCustomer, PaymentShipmentStepState.BoundNeedsDecision,
+            PaymentShipmentStepReason.OrdersChanged, DateTimeOffset.UtcNow.AddMinutes(-10),
+            s => s.Decision = PaymentShipmentStepDecision.Hold);
+        var waiting = await StepAsync(kit, heldCustomer, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.ModeOff,
+            DateTimeOffset.UtcNow.AddMinutes(-5));
+
+        var items = (await ListAsync(kit.Client)).Items.ToDictionary(i => i.Id);
+        items[shortage.Id].Should().BeEquivalentTo(new ShippingStepItemDto(shortage.Id, shortage.Version, "needsdecision", "shortage",
+            Decision: null, shortage.PaymentId, 500m, new BankCustomerRef(Hex(shortCustomer), shortUsername, Instagram),
+            Shipment: null, OrderCount: 5, Live: false, Selectable: false, AllowedDecisions: CardDecisions, Debt: 80m, Pool: 120m,
+            shortage.StateChangedAt), "500 + 80'e 500: borç 80; havuz müşterinin açık dosyası");
+
+        var selective = items[unknown.Id];
+        (selective.Selectable, selective.Debt, selective.Pool, selective.OrderCount, selective.Live, selective.Shipment)
+            .Should().Be((true, (decimal?)null, (decimal?)0m, 0, false, (ShippingStepShipmentDto?)null), "seçimli nedende borç boş");
+        selective.AllowedDecisions.Should().Equal(CardDecisions, "boş seçimin tek kararı (normal) kartın seçimindedir");
+
+        var liveItem = items[liveStep.Id];
+        (liveItem.Live, liveItem.Reason, liveItem.Debt).Should().Be((true, "shortage", (decimal?)80m),
+            "devredilmemiş yayının siparişi: karar saklanır");
+
+        var thresholdItem = items[threshold];
+        thresholdItem.Shipment.Should().Be(new ShippingStepShipmentDto(thresholdFile, 3, "pending", 600m));
+        (thresholdItem.State, thresholdItem.Reason, thresholdItem.Pool, thresholdItem.OrderCount, thresholdItem.Selectable)
+            .Should().Be(("boundneedsdecision", "threshold", (decimal?)600m, 3, false));
+        thresholdItem.AllowedDecisions.Should().Equal("ship-now", "hold");
+
+        var birth = items[payer.Id];
+        (birth.Reason, birth.Debt, birth.Selectable, birth.Shipment).Should().Be(
+            ("recipientpays", (decimal?)0m, false, (ShippingStepShipmentDto?)null), "ödeme borcu kapattı");
+        birth.AllowedDecisions.Should().Equal(CardDecisions);
+
+        items[held].Decision.Should().Be("hold", "bağlı adımda uygulanmış karar olduğu gibi (Karar 13)");
+        (items[held].Selectable, items[held].Debt).Should().Be((false, (decimal?)null),
+            "onaydan sonraki iptalin sorusu seçimsiz; Confirmed olayı yok: seçim bilinmiyor");
+        items[held].AllowedDecisions.Should().Equal(CardDecisions);
+        items[waiting].AllowedDecisions.Should().BeEmpty("Waiting adımda decide 409 stale");
+        (items[waiting].State, items[waiting].Reason).Should().Be(("waiting", "modeoff"));
+
+        // Görev 9'un hâli: aynı adım bağlanıp alıcı-öder sorusu bağlı adımda (dosyası açık) yeniden doğarsa doğumdaki kural.
+        var payerFile = await BindStepAsync(kit, payer.Id, Hex(payerCustomer), 500m);
+        await kit.WithDbAsync(async db =>
+            (await db.PaymentShipmentSteps.SingleAsync(s => s.Id == payer.Id)).State = PaymentShipmentStepState.BoundNeedsDecision);
+        var boundPayer = (await ListAsync(kit.Client)).Items.Single(i => i.Id == payer.Id);
+        (boundPayer.State, boundPayer.Reason, boundPayer.Debt, boundPayer.Selectable, boundPayer.Pool).Should().Be(
+            ("boundneedsdecision", "recipientpays", birth.Debt, false, (decimal?)500m));
+        boundPayer.AllowedDecisions.Should().Equal(birth.AllowedDecisions);
+        boundPayer.Shipment.Should().Be(new ShippingStepShipmentDto(payerFile, 1, "pending", 500m));
+    }
+
+    /// <summary>
+    /// Aday (§4.6.2 "Aday (H3)", Karar 10): kişinin bütün asıl kayıtlarının (IG ve TT satırı, grup) ve kopyalarının bağsız, iptalsiz,
+    /// geçici yedek olmayan, kaynağı (<c>OriginReplicaId</c>) ve yayını bilinen siparişleri, bütün yayınlardan; ücret satırı da.
+    /// Kopya Id'li sipariş asıl kaydın satırıyla gelir. Devredilmemiş yayının (canlı ya da devrediliyor) siparişi ve yayını
+    /// <c>live</c>. Yedek, kaynaksız, yayınsız, iptal edilmiş, bağlı ve başka müşterinin siparişi yok. Yayın toplamı ücret satırını
+    /// saymaz. Kullanıcı adı, görünen ad ve mesaj metni dönmez.
+    /// </summary>
+    [Fact]
+    public async Task Aday_kisi_duzeyinde_butun_yayinlardan_canli_isaretli_yedek_kaynaksiz_iptal_bagli_yok()
+    {
+        var kit = await BankKitAsync();
+        var group = $"g-{Guid.NewGuid():N}";
+        var ig = await CustomerAsync(kit, NewUsername(), groupId: group);
+        var tt = await CustomerAsync(kit, NewUsername(), platform: Tiktok, groupId: group);
+        var copy = await CustomerAsync(kit, NewUsername(), mergedInto: ig);
+        var other = await CustomerAsync(kit, NewUsername());
+        var released = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var liveSession = await kit.SeedSessionAsync(Kit.Phase.Live);
+        var handover = await kit.SeedSessionAsync(Kit.Phase.HandingOver);
+        await StartAsync(kit, liveSession, Kit.StartedAt.AddDays(1));
+        await StartAsync(kit, handover, Kit.StartedAt.AddDays(2));
+
+        var a = await RunnerSeed.OrderAsync(kit, released, Hex(ig), 100m, o => o.Platform = Instagram);
+        var fromCopy = await RunnerSeed.OrderAsync(kit, released, Hex(copy), 100m, o => o.Platform = Instagram);
+        var fee = await RunnerSeed.OrderAsync(kit, released, Hex(ig), 80m, o =>
+        {
+            o.Platform = Instagram;
+            o.IsShippingFee = true;
+        });
+        var b = await RunnerSeed.OrderAsync(kit, liveSession, Hex(tt), 100m, o => o.Platform = Tiktok);
+        var handed = await RunnerSeed.OrderAsync(kit, handover, Hex(ig), 100m, o => o.Platform = Instagram);
+        var file = await kit.SeedShipmentAsync(Hex(ig), ShipmentStatus.Pending, 0m, derived: true);
+        var dropped = new List<Order>
+        {
+            await RunnerSeed.OrderAsync(kit, released, Hex(ig), 100m, o => o.IsTentativeBackup = true),
+            await RunnerSeed.OrderAsync(kit, released, Hex(ig), 100m, o => o.OriginReplicaId = null),
+            await RunnerSeed.OrderAsync(kit, released, Hex(ig), 100m, o =>
+            {
+                o.CancelledAt = DateTimeOffset.UtcNow.AddHours(-1);
+                o.CancelSetAt = o.CancelledAt;
+            }),
+            await RunnerSeed.OrderAsync(kit, released, Hex(ig), 100m, o =>
+            {
+                o.ShipmentId = file.Id;
+                o.ShipmentSetAt = DateTimeOffset.UtcNow.AddHours(-1);
+            }),
+            await RunnerSeed.OrderAsync(kit, null, Hex(ig), 100m),
+            await RunnerSeed.OrderAsync(kit, released, Hex(other), 100m),
+        };
+        var step = (await ConfirmAsync(kit, ig, 300m)).Steps.Should().ContainSingle().Subject;
+        step.Reason.Should().Be(PaymentShipmentStepReason.OrderSetUnknown, "ön koşul");
+
+        var resp = await kit.Client.GetAsync($"{Route}/{step.Id}/candidates");
+        var body = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        var candidates = JsonSerializer.Deserialize<ShippingCandidatesDto>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+        ShippingCandidateDto Expected(Order o, Guid row, string platform, bool live) =>
+            new(o.Id, o.SyncVersion, Hex(row), platform, o.Code, o.Price, o.SessionId!.Value, o.IsShippingFee, InRequest: false,
+                UnallocatedRequest: false, PaidRequest: false, Blocked: false, Live: live);
+        candidates.Orders.Should().BeEquivalentTo(new[]
+        {
+            Expected(a, ig, Instagram, live: false),
+            Expected(fromCopy, ig, Instagram, live: false),
+            Expected(fee, ig, Instagram, live: false),
+            Expected(b, tt, Tiktok, live: true),
+            Expected(handed, ig, Instagram, live: true),
+        }, "kişi düzeyinde, bütün yayınlardan; kopya Id'li sipariş asıl kaydın satırıyla");
+        candidates.Orders.Select(o => o.Id).Should().NotIntersectWith(dropped.Select(o => o.Id));
+        candidates.Streams.Should().BeEquivalentTo(new[]
+        {
+            new ShippingStreamDto(handover, Kit.StartedAt.AddDays(2), Live: true, OrderCount: 1, Total: 100m),
+            new ShippingStreamDto(liveSession, Kit.StartedAt.AddDays(1), Live: true, OrderCount: 1, Total: 100m),
+            new ShippingStreamDto(released, Kit.StartedAt, Live: false, OrderCount: 2, Total: 200m),
+        }, o => o.WithStrictOrdering(), "en yeni yayın önce; toplam ücret satırını saymaz");
+        (candidates.StepVersion, candidates.Reason, candidates.Payment).Should().Be((step.Version, "ordersetunknown", 300m));
+        candidates.Shipping.Should().Be(new ShippingRulesDto(1000m, 80m, RecipientPays: false));
+        (candidates.PreMarked, candidates.ShortBy, candidates.OldestPrefix).Should().Be(
+            ((ShippingPreMarkDto?)null, (decimal?)null, (ShippingPrefixDto?)null), "istek yok, üç yayın; tam karşılayan önek yok");
+        candidates.LastStream.Should().Be(new ShippingLastStreamDto(handover, 100m, 80m, 120m));
+
+        foreach (var order in new[] { a, fromCopy, fee, b, handed })
+            body.Should().NotContain(order.Username).And.NotContain(order.DisplayName!).And.NotContain(order.MessageText);
+    }
+
+    /// <summary>
+    /// <c>paidRequest</c> ve <c>inRequest</c> kişinin kayıtlarından (§4.6.2 "Ödenmiş istekteki sipariş", Karar 1, 24): onayda seçilen
+    /// kayıtlarda olmayan ve onu içeren en yeni kaydı kapanmış sipariş (net 0, bakiyeden ödenmiş istek; başka ödemenin tahsisiyle
+    /// kapanmış istek) <c>paidRequest</c>, işaretsiz, toplamsız; (b)'yi bozmaz: kalan bağsızlar tek yayında işaretlenir. Onayda
+    /// seçilen kaydın (bu ödemenin tahsisiyle kapanmış olsa da) siparişi <c>paidRequest</c> değil, <c>inRequest</c>: seçim
+    /// <c>Confirmed</c> olayından; (a) kümesi işaretli, istek bu ödemenin tahsisini aldığı için <c>unallocatedRequest</c> değil.
+    /// </summary>
+    [Fact]
+    public async Task Aday_paidRequest_ve_inRequest_kayitlardan()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit, NewUsername());
+        var balanceSession = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var otherSession = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var freeSession = await kit.SeedSessionAsync(Kit.Phase.Released);
+        await StartAsync(kit, otherSession, Kit.StartedAt.AddDays(1));
+        await StartAsync(kit, freeSession, Kit.StartedAt.AddDays(2));
+
+        var (balanceOrders, balanceRecord) = await SeedRequestAsync(kit, balanceSession, customer, count: 1, fee: 0m);
+        await kit.WithDbAsync(async db =>
+        {
+            var record = await db.PaymentRequestRecords.SingleAsync(r => r.Id == balanceRecord);
+            (record.AppliedAmount, record.NetAmount, record.FullyFromBalance) = (100m, 0m, true);
+        });
+        var (otherOrders, otherRecord) = await SeedRequestAsync(kit, otherSession, customer, count: 1, fee: 0m);
+        await RunnerSeed.AllocateAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), otherRecord, 100m,
+            DateTimeOffset.UtcNow.AddHours(-2));
+        var f1 = await RunnerSeed.OrderAsync(kit, freeSession, Hex(customer), 100m);
+        var f2 = await RunnerSeed.OrderAsync(kit, freeSession, Hex(customer), 100m);
+        var step = (await ConfirmAsync(kit, customer, 280m)).Steps.Single();
+        step.Reason.Should().Be(PaymentShipmentStepReason.OrderSetUnknown, "ön koşul");
+
+        var candidates = await CandidatesAsync(kit.Client, step.Id);
+        var byId = candidates.Orders.ToDictionary(o => o.Id);
+        foreach (var paid in new[] { balanceOrders[0], otherOrders[0] })
+            (byId[paid.Id].PaidRequest, byId[paid.Id].InRequest, byId[paid.Id].UnallocatedRequest).Should().Be((true, false, false),
+                "en yeni kaydı kapanmış ve seçimde değil");
+        foreach (var free in new[] { f1, f2 })
+            (byId[free.Id].PaidRequest, byId[free.Id].InRequest, byId[free.Id].UnallocatedRequest).Should().Be((false, false, false));
+        candidates.PreMarked.Should().BeEquivalentTo(
+            new ShippingPreMarkDto("single-stream", new[] { f1.Id, f2.Id }.Order().ToList()), o => o.WithStrictOrdering(),
+            "paidRequest işaretsiz ve (b)'yi bozmaz: kalan bağsızlar tek yayında, 200 + 80 = 280");
+        candidates.Streams.Single(s => s.Id == balanceSession).Should().Be(
+            new ShippingStreamDto(balanceSession, Kit.StartedAt, false, OrderCount: 0, Total: 0m), "paidRequest toplamsız");
+
+        // Seçilen kayıt: q2'nin fiyatı istekten sonra arttı ⇒ OrdersChanged (seçimli); 280 kaydı bu ödemenin tahsisiyle kapatır.
+        var chosen = await CustomerAsync(kit, NewUsername());
+        var requestSession = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var (requested, record) = await SeedRequestAsync(kit, requestSession, chosen, count: 2);
+        await RunnerSeed.SetPriceAsync(kit, requested[1].Id, 120m);
+        var changed = (await ConfirmAsync(kit, chosen, 280m, record)).Steps.Single();
+        changed.Reason.Should().Be(PaymentShipmentStepReason.OrdersChanged, "ön koşul");
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(chosen), record)).Should().Be(0m, "ön koşul: bu ödeme kapattı");
+
+        var picked = await CandidatesAsync(kit.Client, changed.Id);
+        picked.Orders.Select(o => (o.Id, o.InRequest, o.PaidRequest, o.UnallocatedRequest)).Should().BeEquivalentTo(
+            requested.Select(o => (o.Id, true, false, false)), "seçilen kaydın siparişi: inRequest, paidRequest değil");
+        picked.PreMarked.Should().BeEquivalentTo(
+            new ShippingPreMarkDto("request", requested.Select(o => o.Id).Order().ToList()), o => o.WithStrictOrdering());
+    }
+
+    /// <summary>
+    /// <c>blocked</c> (§4.6.2 "Başka satırın adımı", "Satır başına kilit"): kişinin başka müşteri satırında bu ödemeye ait açık
+    /// adım varsa o satırın siparişleri <c>blocked</c> gelir ve işaret almaz (tek yayında yalnız kartın satırınınki işaretlenir).
+    /// Başka ödemenin açık adımı engellemez; satırın adımı kapanınca (<c>Closed</c>) engel kalkar.
+    /// </summary>
+    [Fact]
+    public async Task Baska_satirin_acik_adiminin_siparisi_blocked()
+    {
+        var kit = await BankKitAsync();
+        var group = $"g-{Guid.NewGuid():N}";
+        var ig = await CustomerAsync(kit, NewUsername(), groupId: group);
+        var tt = await CustomerAsync(kit, NewUsername(), platform: Tiktok, groupId: group);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var a1 = await RunnerSeed.OrderAsync(kit, session, Hex(ig), 100m);
+        var b1 = await RunnerSeed.OrderAsync(kit, session, Hex(tt), 100m);
+        var payment = await RunnerSeed.PaymentAsync(kit, 300m);
+        var card = await RunnerSeed.StepAsync(kit, payment, Hex(ig), [], s =>
+        {
+            (s.State, s.Reason, s.NextAttemptAt) = (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrderSetUnknown, null);
+        });
+        var ttStep = await RunnerSeed.StepAsync(kit, payment, Hex(tt), [new RunnerSeed.Row(b1.Id, 100m)]);
+        await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), Hex(tt), [new RunnerSeed.Row(b1.Id, 100m)]);
+
+        var blocked = await CandidatesAsync(kit.Client, card);
+        blocked.Orders.Single(o => o.Id == a1.Id).Blocked.Should().BeFalse("kartın kendi satırı");
+        blocked.Orders.Single(o => o.Id == b1.Id).Blocked.Should().BeTrue("TT satırının bu ödemeye açık adımı var");
+        blocked.PreMarked.Should().BeEquivalentTo(new ShippingPreMarkDto("single-stream", [a1.Id]), o => o.WithStrictOrdering(),
+            "blocked işaret almaz");
+
+        await RunnerSeed.SetStateAsync(kit, ttStep, PaymentShipmentStepState.Closed);
+        var free = await CandidatesAsync(kit.Client, card);
+        free.Orders.Single(o => o.Id == b1.Id).Blocked.Should().BeFalse("satırın adımı kapandı; başka ödemenin adımı engellemez");
+        free.PreMarked!.OrderIds.Should().BeEquivalentTo(new[] { a1.Id, b1.Id });
+    }
+
+    /// <summary>
+    /// <c>unallocatedRequest</c> (§4.6.2 "Tahsis ile kargo bağı ayrışabilir", §8; Karar 24): siparişi içeren en yeni kayıt açık ve
+    /// bu ödeme onun birimine tahsis yazmamışsa (istek seçilmemiş ya da başka ödemeyle kısmen tahsisli) işaretli; seçilip bu ödemenin
+    /// tahsisini almış (kalanı açık kalsa da) istekteki ve hiçbir istekte olmayan sipariş işaretsiz.
+    /// </summary>
+    [Fact]
+    public async Task Tahsis_yazmayan_istege_giren_siparis_isaretli()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit, NewUsername());
+        var sessions = new List<Guid>();
+        for (var i = 0; i < 4; i++)
+        {
+            var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+            await StartAsync(kit, session, Kit.StartedAt.AddDays(i));
+            sessions.Add(session);
+        }
+
+        var (unselected, _) = await SeedRequestAsync(kit, sessions[0], customer, count: 1, fee: 0m);
+        var (partial, partialRecord) = await SeedRequestAsync(kit, sessions[1], customer, count: 1, fee: 0m);
+        await RunnerSeed.AllocateAsync(kit, await RunnerSeed.PaymentAsync(kit, 50m), partialRecord, 50m,
+            DateTimeOffset.UtcNow.AddHours(-2));
+        var (selected, selectedRecord) = await SeedRequestAsync(kit, sessions[2], customer, count: 2);
+        await RunnerSeed.SetPriceAsync(kit, selected[1].Id, 120m);
+        var loose = await RunnerSeed.OrderAsync(kit, sessions[3], Hex(customer), 100m);
+        var step = (await ConfirmAsync(kit, customer, 100m, selectedRecord)).Steps.Single();
+        step.Reason.Should().Be(PaymentShipmentStepReason.OrdersChanged, "ön koşul");
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(customer), selectedRecord)).Should().Be(180m,
+            "ön koşul: bu ödemenin tahsisi aldı, kalan açık");
+
+        var byId = (await CandidatesAsync(kit.Client, step.Id)).Orders.ToDictionary(o => o.Id);
+        byId[unselected[0].Id].UnallocatedRequest.Should().BeTrue("seçilmemiş açık istek");
+        byId[partial[0].Id].UnallocatedRequest.Should().BeTrue("başka ödemeyle kısmen tahsisli");
+        foreach (var order in selected)
+            (byId[order.Id].UnallocatedRequest, byId[order.Id].InRequest).Should().Be((false, true), "bu ödemenin tahsisi var");
+        byId[loose.Id].UnallocatedRequest.Should().BeFalse("istekte değil");
+        byId.Values.Should().AllSatisfy(o => o.PaidRequest.Should().BeFalse());
+    }
+
+    /// <summary>
+    /// Aday ucunun retleri (§6; Karar 22): seçimsiz neden (<c>Shortage</c>), <c>BoundNeedsDecision</c> ve <c>Waiting</c> hâli 409
+    /// <c>stale</c>; satış senkronu kapalı 409 <c>mode-off</c>; aday sayısı <see cref="SalesCommandService.MaxSetOrders"/>'ı aşıyorsa
+    /// 409 <c>too-many-candidates</c>; başka kiracının adımı 404.
+    /// </summary>
+    [Theory]
+    [InlineData("secimsiz")]
+    [InlineData("bound")]
+    [InlineData("waiting")]
+    [InlineData("mode-off")]
+    [InlineData("tavan")]
+    [InlineData("baska-kiraci")]
+    public async Task Candidates_red(string vaka)
+    {
+        var kit = await BankKitAsync();
+        var owner = vaka == "baska-kiraci" ? await BankKitAsync() : kit;
+        var customer = await CustomerAsync(owner, NewUsername());
+        var (state, reason) = vaka switch
+        {
+            "secimsiz" => (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.Shortage),
+            "bound" => (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.OrdersChanged),
+            "waiting" => (PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.ModeOff),
+            _ => (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrderSetUnknown),
+        };
+        var step = await StepAsync(owner, customer, state, reason, DateTimeOffset.UtcNow.AddHours(-1));
+        if (vaka == "mode-off") await RunnerSeed.SetModeAsync(kit, SalesSyncMode.Off);
+        if (vaka == "tavan")
+            await kit.SeedOrdersAsync(await kit.SeedSessionAsync(Kit.Phase.Released), SalesCommandService.MaxSetOrders + 1,
+                o => o.CustomerId = Hex(customer));
+
+        var resp = await kit.Client.GetAsync($"{Route}/{step}/candidates");
+
+        var (status, title) = vaka switch
+        {
+            "mode-off" => (HttpStatusCode.Conflict, "mode-off"),
+            "tavan" => (HttpStatusCode.Conflict, "too-many-candidates"),
+            "baska-kiraci" => (HttpStatusCode.NotFound, (string?)null),
+            _ => (HttpStatusCode.Conflict, "stale"),
+        };
+        resp.StatusCode.Should().Be(status, vaka);
+        if (title is not null) (await TitleAsync(resp)).Should().Be(title, vaka);
+    }
+
+    // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>"Evet"in sonucu: hareket, ödeme ve doğan adımlar (müşteri satırına göre).</summary>
+    private sealed record Confirmed(Guid TxId, Guid PaymentId, IReadOnlyList<PaymentShipmentStep> Steps);
+
+    /// <summary>Kitin lisansı <c>enabled</c> (soru bayrağı, <c>Since</c> üç gün önce, eşleştirmeye açık bağlantı; panel lisansı);
+    /// bugünkü kargo ayarı eşik 1000, ücret 80; satış senkronu mod On. Kapının gerçek hâli iddia edilir.</summary>
+    private async Task<Kit> BankKitAsync()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
+            license.BankQuestionsEnabled = true;
+            license.BankQuestionsSince = now.AddDays(-3);
+            db.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+                Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+            });
+        });
+        (await GateAsync(kit.LicenseId)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        await RunnerSeed.ShippingAsync(kit, threshold: 1000m, fee: 80m);
+        return kit;
+    }
+
+    /// <summary>Lisansın gerçek soru hâli, fabrikanın banka ayarıyla.</summary>
+    private async Task<BankQuestionState> GateAsync(Guid license)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var bank = scope.ServiceProvider.GetRequiredService<IOptions<BankOptions>>().Value;
+        return (await BankQuestionGate.ReadAsync(scope.ServiceProvider.GetRequiredService<OrderDeck.LicenseServer.Data.LicenseDbContext>(),
+            license, bank, CancellationToken.None)).State;
+    }
+
+    /// <summary>Lisansı verilen hâle getirir: <c>stopped</c> bağlantıyı durdurur, <c>off</c> bayrağı da kapatır; gerçek hâli döner.</summary>
+    private async Task<BankQuestionState> SetGateAsync(Kit kit, string hal)
+    {
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.ObifinConnections.SingleAsync(c => c.LicenseId == kit.LicenseId)).Status = ObifinConnectionStatus.Disabled;
+            if (hal == "off") (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).BankQuestionsEnabled = false;
+        });
+        return await GateAsync(kit.LicenseId);
+    }
+
+    /// <summary>Müşteri projeksiyonu (kaydeder); Id'si. <paramref name="mergedInto"/> doluysa kopya.</summary>
+    private static async Task<Guid> CustomerAsync(Kit kit, string username, string platform = Instagram, string? groupId = null,
+        string? fullName = null, Guid? mergedInto = null)
+    {
+        var id = Guid.NewGuid();
+        await kit.WithDbAsync(db =>
+        {
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = kit.LicenseId, Platform = platform, Username = username, FullName = fullName, GroupId = groupId,
+                MergedIntoId = mergedInto, UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        });
+        return id;
+    }
+
+    /// <summary>Kendi ödemesiyle siparişsiz adım (<see cref="RunnerSeed.StepAsync"/>): hâl, neden ve hâl anı verilen.</summary>
+    private static async Task<Guid> StepAsync(Kit kit, Guid customer, PaymentShipmentStepState state, PaymentShipmentStepReason? reason,
+        DateTimeOffset stateChangedAt, Action<PaymentShipmentStep>? shape = null) =>
+        await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 100m), Hex(customer), [], s =>
+        {
+            (s.State, s.Reason, s.StateChangedAt) = (state, reason, stateChangedAt);
+            shape?.Invoke(s);
+        });
+
+    /// <summary>Yayının başlangıcı (kitin yayınları aynı anla başlar).</summary>
+    private static Task StartAsync(Kit kit, Guid session, DateTimeOffset startedAt) =>
+        kit.WithDbAsync(async db => (await db.StreamSessions.SingleAsync(s => s.Id == session)).StartedAt = startedAt);
+
+    /// <summary>Müşterinin yayında 100'lük siparişleri ve onları isteyen kira kaydı (<see cref="RunnerSeed.RequestAsync"/>: istenen kargo
+    /// <paramref name="fee"/>; varsayılan beş sipariş, beş saat önce).</summary>
+    private static async Task<(List<Order> Orders, Guid Record)> SeedRequestAsync(Kit kit, Guid session, Guid customer, int count = 5,
+        decimal fee = 80m)
+    {
+        var orders = new List<Order>();
+        for (var i = 0; i < count; i++) orders.Add(await RunnerSeed.OrderAsync(kit, session, Hex(customer), 100m));
+        return (orders, await RunnerSeed.RequestAsync(kit, Hex(customer), session, orders, fee, DateTimeOffset.UtcNow.AddHours(-5)));
+    }
+
+    /// <summary>Adımın bütün satırlarını yeni bir açık dosyaya bağlar (adımın kurduğu bağ: satır ve sipariş aynı dosya ve damga);
+    /// dosyanın Id'si.</summary>
+    private static async Task<Guid> BindStepAsync(Kit kit, Guid stepId, string customer, decimal amount)
+    {
+        var at = DateTimeOffset.UtcNow.AddMinutes(-20);
+        var file = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Pending, at);
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.Shipments.SingleAsync(s => s.Id == file)).CumulativeAmount = amount;
+            foreach (var row in await db.PaymentShipmentStepOrders.Where(o => o.StepId == stepId).ToListAsync())
+            {
+                (row.BoundShipmentId, row.BoundSetAt) = (file, at);
+                var order = await db.Orders.SingleAsync(o => o.Id == row.OrderId);
+                (order.ShipmentId, order.ShipmentSetAt) = (file, at);
+            }
+        });
+        return file;
+    }
+
+    /// <summary>"Evet" karar servisinden (sahip, panel; uç yok): havale ve <c>Awaiting</c> satırı yazılır, kayıtlar bugünkü
+    /// sürümleriyle seçilir; yanıt <c>Ok</c>.</summary>
+    private async Task<Confirmed> ConfirmAsync(Kit kit, Guid customer, decimal amount, params Guid[] records)
+    {
+        var tx = await TransferAsync(kit, amount);
+        var versions = await kit.ReadDbAsync(db => db.PaymentRequestRecords.AsNoTracking()
+            .Where(r => records.Contains(r.Id)).ToDictionaryAsync(r => r.Id, r => r.Version));
+        BankDecisionReply reply;
+        using (var scope = _factory.Services.CreateScope())
+            reply = await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>().ConfirmAsync(kit.LicenseId, tx,
+                new BankConfirmInput(customer, 1, Guid.NewGuid(), null, null,
+                    records.Select(r => new RecordToken(r, versions[r])).ToList()),
+                OwnerAtPanel, kit.CustomerId, DataDestruction.AdminActor, CancellationToken.None);
+        reply.Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Evet");
+        var payment = await kit.ReadDbAsync(db => db.Payments.AsNoTracking()
+            .Where(p => p.BankTransactionId == tx).Select(p => p.Id).SingleAsync());
+        var steps = await kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking().Include(s => s.Orders)
+            .Where(s => s.PaymentId == payment).OrderBy(s => s.CustomerKey).ToListAsync());
+        return new Confirmed(tx, payment, steps);
+    }
+
+    /// <summary>Gelen havale ve <c>Awaiting</c> eşleşme satırı (revizyon 1, öneri yok); hareketin Id'si.</summary>
+    private static async Task<Guid> TransferAsync(Kit kit, decimal amount)
+    {
+        var at = DateTimeOffset.UtcNow.AddHours(-1);
+        var tx = new BankTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = kit.LicenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL", OccurredAt = at,
+            Description = $"EFT {Guid.NewGuid():N}", TransactionCode = "FT", FetchedAt = at,
+        };
+        await kit.WithDbAsync(db =>
+        {
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+                Layer = PaymentMatchLayer.None, Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1,
+                DecidedVia = BankDecisionSurface.Sink, MatcherVersion = PaymentMatcher.PersonLevelVersion, CreatedAt = at, UpdatedAt = at,
+            });
+            return Task.CompletedTask;
+        });
+        return tx.Id;
+    }
+
+    /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemci. Giriş bilgisi üretilir.</summary>
+    private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string role)
+    {
+        var email = $"op-{Guid.NewGuid():N}@example.com";
+        var credential = $"pw-{Guid.NewGuid():N}";
+        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        var client = _factory.CreateClient();
+        var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
+        login.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", doc.RootElement.GetProperty("token").GetString());
+        return client;
+    }
+
+    private static async Task<ShippingStepListDto> ListAsync(HttpClient client, string query = "?state=pending")
+    {
+        var resp = await client.GetAsync(Route + query);
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        return (await resp.Content.ReadFromJsonAsync<ShippingStepListDto>())!;
+    }
+
+    private static async Task<ShippingCandidatesDto> CandidatesAsync(HttpClient client, Guid stepId)
+    {
+        var resp = await client.GetAsync($"{Route}/{stepId}/candidates");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        return (await resp.Content.ReadFromJsonAsync<ShippingCandidatesDto>())!;
+    }
+
+    private static async Task<BankCountDto> CountAsync(HttpClient client)
+    {
+        var resp = await client.GetAsync("/api/panel/bank-transfers/count");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        return (await resp.Content.ReadFromJsonAsync<BankCountDto>())!;
+    }
+
+    private static async Task<string?> TitleAsync(HttpResponseMessage resp)
+    {
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return doc.RootElement.GetProperty("title").GetString();
+    }
+
+    private static string Hex(Guid customer) => customer.ToString("N");
+
+    private static string NewLetters(int length) =>
+        new(Enumerable.Range(0, length).Select(_ => (char)('a' + Random.Shared.Next(26))).ToArray());
+
+    /// <summary>Üretilmiş kullanıcı adı.</summary>
+    private static string NewUsername() => $"alici_{NewLetters(10)}";
+}
