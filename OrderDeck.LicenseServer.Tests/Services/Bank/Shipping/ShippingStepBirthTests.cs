@@ -227,8 +227,9 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
     /// <summary>
     /// <c>RecipientPays</c> kişi düzeyindedir (Karar 6; §4.6.1-3): bayrak yalnız IG satırında açıkken kişinin ücretsiz isteği (IG ve
     /// TT siparişleri; lisansın bugünkü ayarı 500/80, ürün toplamı 200) ödenince IG ve TT adımı da <c>NeedsDecision(RecipientPays)</c>
-    /// doğar; satırdan okunsaydı TT adımı sorulmadan bağlanırdı. Kargosu istenmiş (TBB &gt; PT) istekte aynı bayrakla sorulmaz:
-    /// ücret iki kez alınırdı.
+    /// doğar; satırdan okunsaydı TT adımı sorulmadan bağlanırdı. Bayrak kişinin herhangi bir asıl kaydından okunur: istek TT'nin olup
+    /// onay da TT'ye verilince (bayrak ne onaylanan satırda ne isteğin sahibinde) soru yine doğar. Kargosu istenmiş (TBB &gt; PT)
+    /// istekte aynı bayrakla sorulmaz: ücret iki kez alınırdı.
     /// </summary>
     [Fact]
     public async Task RecipientPays_bayragi_yalniz_IG_satirinda_TT_adimi_da_sorulur_kargosu_istenmiste_sorulmaz()
@@ -237,26 +238,35 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
         var now = DateTimeOffset.UtcNow;
         await SetShippingAsync(license, 500m, 80m);
 
-        foreach (var (why, fee, payment, state, reason, wire) in new (string, decimal, decimal, PaymentShipmentStepState,
-                     PaymentShipmentStepReason?, string?)[]
+        foreach (var (why, onTt, fee, payment, state, reason, wire) in new (string, bool, decimal, decimal,
+                     PaymentShipmentStepState, PaymentShipmentStepReason?, string?)[]
                  {
-                     ("ücretsiz istek", 0m, 200m, PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.RecipientPays,
-                         "recipientpays"),
-                     ("kargosu istenmiş istek", 80m, 280m, PaymentShipmentStepState.Waiting, null, null),
+                     ("ücretsiz istek", false, 0m, 200m, PaymentShipmentStepState.NeedsDecision,
+                         PaymentShipmentStepReason.RecipientPays, "recipientpays"),
+                     ("ücretsiz istek, sahibi ve onaylanan TT", true, 0m, 200m, PaymentShipmentStepState.NeedsDecision,
+                         PaymentShipmentStepReason.RecipientPays, "recipientpays"),
+                     ("kargosu istenmiş istek", false, 80m, 280m, PaymentShipmentStepState.Waiting, null, null),
                  })
         {
             var (ig, tt) = await GroupedPersonAsync(license);
             await SetRecipientPaysAsync(ig);
+            // İsteğin sahibi ve onaylanan satır. TT kolunda bayrak ikisinde de yok: soruyu yalnız kişi düzeyindeki okuma doğurur.
+            var approved = onTt ? tt : ig;
+            (await WithDbAsync(db => db.WpfCustomerProjections.AsNoTracking()
+                    .Where(p => (p.Id == ig || p.Id == tt) && p.RecipientPaysActive).Select(p => p.Id).ToListAsync()))
+                .Should().Equal(new[] { ig }, $"{why}: ön koşul: bayrak yalnız IG satırında");
             var stream = await AddStreamAsync(license, now.AddHours(-6));
             var igOrder = await AddOrderAsync(license, ig, stream, 100m);
             var ttOrder = await AddOrderAsync(license, tt, stream, 100m);
-            var record = await AddRequestAsync(license, ig, SessionScope(stream), [igOrder, ttOrder], now.AddHours(-5),
+            var record = await AddRequestAsync(license, approved, SessionScope(stream), [igOrder, ttOrder], now.AddHours(-5),
                 fee: fee, threshold: fee > 0m ? 500m : null, feeSetting: fee > 0m ? 80m : null, members: [ig, tt]);
             var tx = await AddTransferAsync(license, now.AddHours(-1), payment);
 
-            await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(ig, 1, [new RecordToken(record, 1)]));
+            await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(approved, 1, [new RecordToken(record, 1)]));
 
-            var steps = await StepsAsync((await PaymentOfAsync(tx.Id)).Id);
+            var paid = await PaymentOfAsync(tx.Id);
+            paid.WpfCustomerId.Should().Be(approved, $"{why}: ön koşul: onay bu satıra verildi");
+            var steps = await StepsAsync(paid.Id);
             steps.Select(s => s.CustomerKey).Should().BeEquivalentTo(new[] { ig.ToString("N"), tt.ToString("N") }, why);
             foreach (var step in steps)
                 (step.State, step.Reason).Should().Be((state, reason), $"{why}: {step.CustomerKey}");
@@ -358,8 +368,9 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
     /// <summary>
     /// Seçim olaydan okunur (Karar 1; <c>PaymentShipmentSteps.SelectionOfAsync</c>): ödemenin en yeni <c>Confirmed</c> olayının
     /// <c>expectations[].id</c>'si, istek sırasıyla. Donmuş satırlar yalnız kira + <c>session:</c> kaydını taşır, <c>cumulative</c>
-    /// seçimin tek izi olaydır. "Bu dekontu onayla" geri alınıp aynı dekont başka istekle yeniden onaylanınca en yeni olayın seçimi
-    /// döner. Olayı olmayan ödemenin seçimi boş.
+    /// seçimin tek izi olaydır. "Bu dekontu onayla" geri alınınca dekontun Id'sini taşıyan en yeni olay <c>Reverted</c>'dır (seçim
+    /// taşımaz): seçim yine ilk onayınkidir. Aynı dekont başka istekle yeniden onaylanınca en yeni <c>Confirmed</c>'ın seçimi döner.
+    /// Olayı olmayan ödemenin seçimi boş.
     /// </summary>
     [Fact]
     public async Task Secim_olaydan_okunur_cumulative_dahil_yeniden_onayda_en_yenisi()
@@ -400,6 +411,14 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
             ConfirmBody(other, 1, [new RecordToken(firstRecord, 1)], receipt: receipt, receiptStatus: "pending"));
         (await SelectionOfAsync(license, receipt)).Should().Equal(new[] { firstRecord }, "ön koşul: ilk onayın seçimi");
         (await RevertOkAsync(tenant.Client, receiptTx.Id, 2)).Decision.Should().Be("unmatched", "ön koşul: onay geri alındı");
+        (await WithDbAsync(db => db.BankDecisionEvents.AsNoTracking()
+                .Where(e => e.PaymentId == receipt)
+                .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+                .Select(e => e.Action)
+                .FirstAsync()))
+            .Should().Be(BankDecisionActions.Reverted, "ön koşul: dekontun Id'sini taşıyan en yeni olay geri almanınki");
+        (await SelectionOfAsync(license, receipt)).Should().Equal(new[] { firstRecord },
+            "geri almanın olayı seçim taşımaz: seçim en yeni Confirmed olayından");
         var rows = (await RequestsAsync(tenant.Client, receiptTx.Id, other)).Rows;
         await ConfirmOkAsync(tenant.Client, receiptTx.Id,
             ConfirmBody(other, 3, [new RecordToken(secondRecord, rows.Single(r => r.RecordId == secondRecord).Version)],
