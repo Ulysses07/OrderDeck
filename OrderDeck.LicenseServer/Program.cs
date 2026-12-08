@@ -376,6 +376,10 @@ public class Program
         // dosyasına bağlar; satış senkronunun ortak çekirdeklerini (ShipmentBindCore, ShipmentDecisionCore) komut hattı dışında
         // kullanır. Soruların bayrağına, banka anahtarına ve bağlantıya bakmaz: BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepRunner>();
+        // Shortage kargo sorusu isteğin kalanını izler (spec 2026-10-10 §4.6.1-3; S3d Karar 19): tahsiste ("Evet", bayrak açıkken dekont
+        // onayı) kalkar, geri almada yeniden sorulur, koşucu saklı kararı uygulamadan önce ve 5 dakikalık iş kalanı yeniden okur. Karar
+        // servisi, koşucu ve iş kullanır; kaydetmez. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShortageTracker>();
         // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-4/5, §14; S3d): vadesi gelen adımları koşucuya
         // verir, kapanmış dosyada karar sorusunu kaldırır, bir günü geçen adımı yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.
         // Commit sonrası tetik (S3d Karar 7) adımları Hangfire kuyruğuna alır; alamazsa log, iş telafi eder. BankHasher İSTEMEZ.

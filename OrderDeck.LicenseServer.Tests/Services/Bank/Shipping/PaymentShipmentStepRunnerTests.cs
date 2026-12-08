@@ -450,7 +450,9 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     /// Kümenin hepsi düşerse adım sessizce <c>Bound</c> olmaz (§4.6.1-5, §4.6.6-6): "Elle gir"in bağladığı küme ⇒
     /// <c>NeedsDecision(NothingToBind)</c>, bekleyen, sıradaki deneme yok. Tek istisna kalan ödemesi: siparişler aynı kişi×kapsamın başka
     /// canlı adımının kurduğu bağla bağlı ve bu ödemenin o kapsamın bir kaydına geri alınmamış tahsisi var ⇒ <c>Bound</c>. Tahsis geri
-    /// alınmışsa istisna tutmaz.
+    /// alınmışsa istisna tutmaz. Kalan ödemesiyle <c>Bound</c> sonucunda da onaydan sonraki iptal sorulur (Karar 21 b; kontrolcü
+    /// kararı, Görev 6 karşı denetiminin minor'u): öbür adımın bağı yerindeyken adımın doğuşundan sonra iptal edilen sipariş (kalan
+    /// −100: ödenmiş ürün iptal edildi) ⇒ <c>BoundNeedsDecision(OrdersChanged)</c>.
     /// </summary>
     [Fact]
     public async Task Hepsi_dusen_kume_NothingToBind_kalan_odemesinde_Bound()
@@ -481,8 +483,9 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
         RunnerSeed.BoundOf((await RunnerSeed.EventsAsync(kit, manualStep)).Should().ContainSingle().Subject).Dropped
             .Should().Equal(new Dictionary<string, int> { ["boundelsewhere"] = 2 });
 
-        foreach (var reversed in new[] { false, true })
+        foreach (var vaka in new[] { "kalan ödemesi", "tahsis geri alınmış", "onaydan sonra iptal" })
         {
+            var reversed = vaka == "tahsis geri alınmış";
             var customer = RunnerSeed.NewCustomer();
             var first = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
             var second = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
@@ -494,14 +497,31 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
             await RunnerSeed.AllocateAsync(kit, rest, record, 80m, now.AddHours(-3), reversedAt: reversed ? now.AddHours(-2) : null);
             var stepId = await RunnerSeed.StepAsync(kit, rest, customer,
                 [new(first.Id, 100m, record), new(second.Id, 100m, record)]);
+            if (vaka == "onaydan sonra iptal")
+            {
+                // Adımın doğuşundan (iki saat önce) sonra, damgalı; öbür adımın bağı yerinde kalır (iptal bağı çözmez).
+                await RunnerSeed.CancelAsync(kit, second.Id, now.AddHours(-1), stamped: true);
+                (await RemainingAsync(kit, customer, record)).Should().Be(-100m, "ön koşul: etkin 180, ödenen 280");
+            }
 
-            (await RunAsync(stepId)).Should().Be(reversed ? StepRunOutcome.NeedsDecision : StepRunOutcome.Bound);
+            var expected = vaka switch
+            {
+                "kalan ödemesi" => (StepRunOutcome.Bound, PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null,
+                    "kalan ödemesi: öbür adımın bağı yeter"),
+                "tahsis geri alınmış" => (StepRunOutcome.NeedsDecision, PaymentShipmentStepState.NeedsDecision,
+                    PaymentShipmentStepReason.NothingToBind, "tahsisi geri alınmış ödeme kalan ödemesi değildir"),
+                _ => (StepRunOutcome.NeedsDecision, PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.OrdersChanged,
+                    "kalan ödemesiyle Bound sonucunda da onaydan sonraki iptal sorulur (Karar 21 b; kontrolcü kararı)"),
+            };
+            (await RunAsync(stepId)).Should().Be(expected.Item1, vaka);
 
             var step = await RunnerSeed.LoadStepAsync(kit, stepId);
-            (step.State, step.Reason).Should().Be(reversed
-                ? (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.NothingToBind)
-                : (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null),
-                reversed ? "tahsisi geri alınmış ödeme kalan ödemesi değildir" : "kalan ödemesi: öbür adımın bağı yeter");
+            (step.State, step.Reason).Should().Be((expected.Item2, expected.Item3), expected.Item4);
+            if (vaka == "onaydan sonra iptal")
+            {
+                step.Orders.Should().OnlyContain(o => o.BoundShipmentId == null, "bağlama yapılmaz: kalan ödemesi");
+                (await RunnerSeed.EventsAsync(kit, stepId)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied);
+            }
         }
     }
 

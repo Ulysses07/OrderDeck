@@ -50,8 +50,8 @@ public enum StepRunOutcome
 }
 
 /// <summary>
-/// Onaylanan ödemenin kargo adımını bağlayan, geri alınan onayın adımını çözen koşucu (banka havalesi spec'i 2026-10-10 §4.6.1-4/5/6/7,
-/// §4.6.4, §4.6.5, §4.6.6; S3d planı Görev 6, 8, Karar 7-17, 21 b; soru 8 = 2). Adım "Evet"in SaveChanges'inde doğar, geri almanın
+/// Onaylanan ödemenin kargo adımını bağlayan, geri alınan onayın adımını çözen koşucu (banka havalesi spec'i 2026-10-10 §4.6.1-3/4/5/6/7,
+/// §4.6.4, §4.6.5, §4.6.6; S3d planı Görev 6, 8, 9, Karar 7-17, 19, 21 b; soru 8 = 2). Adım "Evet"in SaveChanges'inde doğar, geri almanın
 /// SaveChanges'inde <c>Reverting</c> olur; bağı commit'ten sonra, komut hattının dışında koşucu kurar ve çözer: kimlik ve sürüm kapısı
 /// panelden ve otomatik onaydan geçilemez, günlüğe sahte kopya yazılırdı. Çağıranı iş ve commit sonrası tetiktir (Hangfire'ın DI
 /// kapsamında); istek içinde koşmaz, yanıt <c>ship</c> kilidinin beklemesine bağlanmaz (Karar 7). Soruların bayrağına, banka anahtarına
@@ -103,7 +103,8 @@ public enum StepRunOutcome
 /// saklı karar (c)'nin kuralıyla kümenin bağlı olduğu açık dosyaların en yenisine uygulanır (§4.6.2: "karar kümenin bağlı olduğu
 /// dosyaya uygulanır"; Karar 23'ün seçimsiz <c>decide</c>'ı da öyle yapar): aynı kümede iki adımın saklı kararı işleme sırasından
 /// bağımsız aynı dosya hâlini bırakır. Kümenin açık dosyası kalmadıysa (kargolanmış ya da alıcı ödemeli) karar düşer: kapanmış dosya
-/// saklı kararla yeniden açılmaz, <c>Bound</c> adımda kalan karar uygulanmış okunurdu (Karar 13). (b) Onaydan sonra iptal edilip
+/// saklı kararla yeniden açılmaz, <c>Bound</c> adımda kalan karar uygulanmış okunurdu (Karar 13). Kalan ödemesiyle <c>Bound</c>
+/// sonucunda da (b) sorulur (kontrolcü kararı; Görev 6 karşı denetiminin minor'u). (b) Onaydan sonra iptal edilip
 /// düşen sipariş (Karar 21 b): <c>BoundNeedsDecision(OrdersChanged)</c> yalnız satırının biriminin kalanı 0'ın altındayken (ödenmiş
 /// ürün iptal edildi), kart satırında (<c>RecordId</c> boş) ve kalan bilinmezken; "sonra" = <c>CancelSetAt</c> adımın son kart
 /// kararının (<c>ShipmentDecided</c>) anından, yoksa adımın doğuşundan sonra, damgasız iptal sonra sayılır. Kalan "adım bağlandıktan
@@ -116,7 +117,13 @@ public enum StepRunOutcome
 /// bağlanacak sipariş kalsaydı da karar kapanmış dosyaya değil, bağla birlikte yeni dosyaya inerdi. Çekirdek koştuysa
 /// <c>ShipmentDecisionApplied {decision, effects}</c> yazılır: etkiler
 /// kapsamın izlediği dosyalardan, SaveChanges'ten önce (<see cref="ShipmentDecisionEffects.Collect"/>; bu koşunun bağı dahil;
-/// Karar 17 a). Koşucu <c>ShipmentDecided</c> yazmaz. (d) Eşik: karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
+/// Karar 17 a). Koşucu <c>ShipmentDecided</c> yazmaz. Saklı kararın her uygulanışı ((a) ve (c)) önce kalanı yeniden okur
+/// (<see cref="ShortageTracker.LiftIfSettledAsync"/>; Karar 19): karar <c>Shortage</c>'a verilmiş (adımın son <c>ShipmentDecided</c>
+/// olayının <c>ReasonCode</c>'u) ve birimlerin kalanı 0 ya da altındaysa (tahsis ya da iptalle) karar uygulanmadan düşer ve adım
+/// "kalkınca" dalıyla biter: alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c>, yoksa (d), kalan ödemesinde kümenin
+/// dosyasıyla; okunmayan birimde ve başka nedene verilmiş kararda karar uygulanır. Okuma ilk kayıttan öncedir (Collect kayıttan önce
+/// kalır): bu koşunun bağları ve onay fiyatları görünmez, kalan yüksek okunabilir; o zaman karar uygulanır (temkinli yön). (d) Eşik:
+/// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
 /// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.
 /// Bağlanan, devir bekleyen ve nedenine göre düşen sayıları <c>ShipmentBound</c> olayına yazılır (bir şey bağlandıysa ya da adım
@@ -169,6 +176,7 @@ public sealed class PaymentShipmentStepRunner(
     SessionReleaser releaser,
     CustomerIdResolver customerIds,
     PaymentExpectationReader expectations,
+    ShortageTracker shortages,
     LabelRuleApplier labels,
     ILogger<PaymentShipmentStepRunner> log)
 {
@@ -452,8 +460,15 @@ public sealed class PaymentShipmentStepRunner(
                 // Kalan ödemesi: bağlama yok, saklı karar kümenin bağlı olduğu açık dosyaya (§4.6.2). Açık dosyası kalmamış kümede düşer:
                 // kapanmış dosya saklı kararla yeniden açılmaz, Bound adımda kalsa uygulanmış karar okunurdu (Karar 13).
                 state = PaymentShipmentStepState.Bound;
+                // (b) Kalan ödemesiyle Bound sonucunda da (kontrolcü kararı): onaydan sonra iptal edilip düşen sipariş varsa, kayıttan sonra.
+                cancelled = lines.Dropped.Any(l => l.Verdict == ShippingOrderVerdict.Cancelled);
                 if (SettledFile(lines.Dropped, open) is { } file)
-                    statusChanged = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+                {
+                    var stored = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+                    statusChanged = stored.StatusChanged;
+                    // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, kümenin dosyasıyla.
+                    if (stored.Lifted) (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
+                }
                 else
                     step.Decision = null;
             }
@@ -475,18 +490,17 @@ public sealed class PaymentShipmentStepRunner(
             // gibi düşer: kapanmış dosya saklı kararla yeniden açılmaz, Bound adımda kalsa uygulanmış karar okunurdu (Karar 13).
             var file = target ?? NewestOwnFile(lines.Own, bondFiles);
             if (file is not null)
-                statusChanged = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+            {
+                var stored = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+                statusChanged = stored.StatusChanged;
+                // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, önce öbür nedenler, sonra (d).
+                if (stored.Lifted)
+                    (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
+                else if (await AsksThresholdAsync(step, file, open, ct))
+                    (state, reason) = (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold);
+            }
             else
                 step.Decision = null;
-
-            var settings = await LicenseShippingSettingsStore.ReadAsync(db, licenseId, ct);
-            var poolFiles = file is null ? open : open.Append(file);
-            var pool = poolFiles.DistinctBy(s => s.Id).Where(IsOpen).Sum(s => s.CumulativeAmount);
-            if (PaymentShipmentStepRules.AsksThreshold(step.Decision, file is not null && IsOpen(file), pool, settings))
-            {
-                state = PaymentShipmentStepState.BoundNeedsDecision;
-                reason = PaymentShipmentStepReason.Threshold;
-            }
         }
 
         await scope.RederiveAffectedAsync(ct);
@@ -834,23 +848,54 @@ public sealed class PaymentShipmentStepRunner(
     }
 
     /// <summary>
-    /// Saklı kararı açık dosyaya uygular (sınıf özeti, "Yeni hâl" c): kararsız ya da <c>normal</c> adımda yazım yok. Dosyayı çağıran
-    /// seçer, yalnız açık olanı (<see cref="SettledFile"/>, <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran
-    /// düşürür. Açık olmayan dosyada yazmamak savunmadır: kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı.
-    /// Çekirdek koşunca <c>ShipmentDecisionApplied {decision, effects}</c>: etkiler kapsamın izlediği dosyalardan, SaveChanges'ten önce
-    /// (Karar 17 a). Bir dosyanın durumu değiştiyse müşteriyi döner (commit sonrası etiket kuralı).
+    /// Saklı kararı açık dosyaya uygular (sınıf özeti, "Yeni hâl" c): kararsız adımda yazım yok. Her uygulamadan önce kalan yeniden
+    /// okunur (<see cref="ShortageTracker.LiftIfSettledAsync"/>; Karar 19, Görev 6 karşı denetiminin F1'i: (a)'nın kalan ödemesi de
+    /// (c) de buradan geçer): karar <c>Shortage</c>'a verilmiş ve birimlerin kalanı 0 ya da altındaysa karar düşer, uygulanmaz; sonuç
+    /// <see cref="StoredDecision.Lifted"/>, "kalkınca" dalını çağıran kurar (<see cref="AfterShortageLiftAsync"/>). Okuma bu koşunun
+    /// ilk kaydından önce yapılır (Karar 17 a: <see cref="ShipmentDecisionEffects.Collect"/> kayıttan önce kalır): okuyucu bu koşunun
+    /// henüz kaydedilmemiş bağlarını ve onay fiyatlarını görmez, kalan yüksek okunabilir; o zaman soru kalkmış sayılmaz, karar uygulanır
+    /// (temkinli yön). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı (<see cref="SettledFile"/>,
+    /// <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran düşürür. Açık olmayan dosyada yazmamak savunmadır:
+    /// kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı. Çekirdek koşunca
+    /// <c>ShipmentDecisionApplied {decision, effects}</c>: etkiler kapsamın izlediği dosyalardan, SaveChanges'ten önce (Karar 17 a). Bir
+    /// dosyanın durumu değiştiyse müşteriyi döner (commit sonrası etiket kuralı).
     /// </summary>
-    private async Task<string?> ApplyStoredDecisionAsync(
+    private async Task<StoredDecision> ApplyStoredDecisionAsync(
         SalesCommandScope scope, PaymentShipmentStep step, string customer, Shipment file, DateTimeOffset now, CancellationToken ct)
     {
-        if (step.Decision is not { } decision || decision == PaymentShipmentStepDecision.Normal || !IsOpen(file))
-            return null;
+        if (step.Decision is not { } decision) return default;
+        if (await shortages.LiftIfSettledAsync(step, now, ct)) return new StoredDecision(null, Lifted: true);
+        if (decision == PaymentShipmentStepDecision.Normal || !IsOpen(file)) return default;
 
         var wire = PaymentShipmentStepRules.Wire(decision);
         var applied = await ShipmentDecisionCore.ApplyAsync(scope, customer, file, wire, ct);
         AddEvent(step, BankDecisionActions.ShipmentDecisionApplied, now, new AppliedDetails(
             wire, ShipmentDecisionEffects.ToDetails(ShipmentDecisionEffects.Collect(db, scope.TrackedShipments.Values))));
-        return applied.StatusChanged ? customer : null;
+        return new StoredDecision(applied.StatusChanged ? customer : null, Lifted: false);
+    }
+
+    /// <summary>
+    /// Kalkan <c>Shortage</c>'ın "kalkınca" dalı (Karar 19; sınıf özeti, "Yeni hâl"): saklı karar düştükten sonra öbür nedenler yeniden
+    /// bakılır, alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c> (<see cref="ShortageTracker.AsksRecipientPaysAsync"/>);
+    /// yoksa (d) eşik, verilen dosyayla (kalan ödemesinde kümenin dosyası, <see cref="SettledFile"/>; değilse adımın dosyası).
+    /// </summary>
+    private async Task<(PaymentShipmentStepState State, PaymentShipmentStepReason? Reason)> AfterShortageLiftAsync(
+        PaymentShipmentStep step, Shipment file, IEnumerable<Shipment> open, DateTimeOffset now, CancellationToken ct)
+    {
+        if (await shortages.AsksRecipientPaysAsync(step, now, ct))
+            return (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.RecipientPays);
+        return await AsksThresholdAsync(step, file, open, ct)
+            ? (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold)
+            : (PaymentShipmentStepState.Bound, null);
+    }
+
+    /// <summary>(d) Eşik (sınıf özeti, "Yeni hâl"; <see cref="PaymentShipmentStepRules.AsksThreshold"/>): karar yok ya da <c>normal</c>,
+    /// dosya açık, havuz (müşteri satırının açık dosyaları ve dosya) lisansın bugünkü eşiğinde. Ayar kilitsiz okunur.</summary>
+    private async Task<bool> AsksThresholdAsync(PaymentShipmentStep step, Shipment file, IEnumerable<Shipment> open, CancellationToken ct)
+    {
+        var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
+        var pool = open.Append(file).DistinctBy(s => s.Id).Where(IsOpen).Sum(s => s.CumulativeAmount);
+        return PaymentShipmentStepRules.AsksThreshold(step.Decision, IsOpen(file), pool, settings);
     }
 
     /// <summary>
@@ -1018,6 +1063,12 @@ public sealed class PaymentShipmentStepRunner(
     private sealed record Run(
         StepRunOutcome Outcome, Guid LicenseId, string? StatusChangedCustomer = null, int Bound = 0, int Live = 0, int Dropped = 0,
         int Unbound = 0, int Moved = 0, int Kept = 0, int Restored = 0);
+
+    /// <summary>Saklı karar uygulamasının sonucu (<see cref="ApplyStoredDecisionAsync"/>).</summary>
+    /// <param name="StatusChanged">Bir dosyanın durumu değiştiyse müşteri (etiket kuralı).</param>
+    /// <param name="Lifted">Karar <c>Shortage</c>'a verilmişti ve kalan kapandığı için uygulanmadan düştü (Karar 19): çağıran "kalkınca"
+    /// dalını kurar.</param>
+    private readonly record struct StoredDecision(string? StatusChanged, bool Lifted);
 
     /// <summary>Kararın geri çevrilmesinin sonucu (<see cref="UndoDecisionAsync"/>): olayın dosyaları, bir dosyanın durumu değişti mi
     /// (etiket) ve dönen dosya sayısı.</summary>

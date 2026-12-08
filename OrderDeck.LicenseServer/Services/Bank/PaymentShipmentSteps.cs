@@ -141,11 +141,7 @@ public static class PaymentShipmentSteps
         var units = PaymentAllocationWriter.ConfirmUnits(person, chosen);
         var debt = PaymentExpectationMath.CurrentDebt(units.Select(u => u.Remaining));
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, licenseId, ct);
-        var members = person.Person.Members.ToList();
-        var personRecipientPays = await db.WpfCustomerProjections.AsNoTracking()
-            .AnyAsync(p => p.LicenseId == licenseId && members.Contains(p.Id) && p.RecipientPaysActive, ct);
-        var recipientPaysQuestion = PaymentShipmentStepRules.RecipientPaysQuestion(personRecipientPays,
-            settings.FreeShippingThreshold, settings.Fee, units.Select(u => person.Facts[u.Representative]).ToList());
+        var recipientPaysQuestion = await RecipientPaysQuestionAsync(db, licenseId, person, units, settings, ct);
 
         var reason = PaymentShipmentStepRules.BirthReason(selection, payment, debt, recipientPaysQuestion);
         var reliable = PaymentExpectationMath.OrderSetReliable(
@@ -161,6 +157,89 @@ public static class PaymentShipmentSteps
         decimal? difference = reason == PaymentShipmentStepReason.OrdersChanged && payment > debt ? payment - debt : null;
         return new ShippingBirth(reason, reliable, shrunk, difference);
     }
+
+    /// <summary>
+    /// Alıcı-öder sorusu (Karar 6; sınıf özeti, "Doğum"): kişinin herhangi bir asıl kaydındaki alıcı ödemeli bayrağı (izlemesiz) ve
+    /// birim başına temsilcinin olgusu, verilen bugünkü kargo ayarıyla <see cref="PaymentShipmentStepRules.RecipientPaysQuestion"/>'a.
+    /// Doğum ve kalkan <c>Shortage</c>'ın "öbür nedenler yeniden bakılır"ı (<see cref="ShortageTracker"/>, S3d Karar 19) aynı okumayı
+    /// kullanır. Yazmaz.
+    /// </summary>
+    /// <param name="db">Bağlam.</param>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="person">Kişinin okuması (olgular ve asıl kayıtlar).</param>
+    /// <param name="units">Seçimin birimleri (<see cref="PaymentAllocationWriter.ConfirmUnits"/>): temsilcileri okumadadır.</param>
+    /// <param name="settings">Lisansın bugünkü kargo ayarı.</param>
+    /// <param name="ct">İptal.</param>
+    public static async Task<bool> RecipientPaysQuestionAsync(LicenseDbContext db, Guid licenseId, PersonExpectations person,
+        IReadOnlyList<AllocationUnit> units, LicenseShippingSettingsStore.Snapshot settings, CancellationToken ct)
+    {
+        var members = person.Person.Members.ToList();
+        var personRecipientPays = await db.WpfCustomerProjections.AsNoTracking()
+            .AnyAsync(p => p.LicenseId == licenseId && members.Contains(p.Id) && p.RecipientPaysActive, ct);
+        return PaymentShipmentStepRules.RecipientPaysQuestion(personRecipientPays,
+            settings.FreeShippingThreshold, settings.Fee, units.Select(u => person.Facts[u.Representative]).ToList());
+    }
+
+    /// <summary>
+    /// Adımların dosyaları (5 dakikalık işin ve <see cref="ShortageTracker"/>'ın tek kuralı; koşucunun bağ eşitliği, S3d Görev 7, 9),
+    /// <c>Excluded</c> olmayan satırlardan, sırayla: (1) kurduğu bağların dosyaları (satırın bağı siparişin bugünkü bağına eşit:
+    /// koşucunun ve okuyucunun <c>SetBy</c> eşitliği, §4.6.5); yoksa (2) kümenin siparişlerinin bugünkü dosyaları (kalan ödemesiyle bağlı
+    /// adımda "kümesinin başka adımca bağlandığı" dosya; mod Off push'unun başka dosyaya taşıdığı sipariş de buradan: push
+    /// <c>ShipmentSetAt</c>'e dokunmaz, K4, satır eski dosyayı gösterir); o da yoksa (3) satırların kayıtlı bağı (kargoya verilirken
+    /// iptal edilmiş siparişin bağı çözülür, <c>ShipmentShipping</c>). <c>ProposedShipmentId</c> okunmaz: yalnız son önerilen Id'nin
+    /// izidir. Her adım için bir giriş (bilinmiyorsa boş). İzlemesiz okur.
+    /// </summary>
+    /// <param name="db">Bağlam.</param>
+    /// <param name="stepIds">Adımlar.</param>
+    /// <param name="ct">İptal.</param>
+    public static async Task<IReadOnlyDictionary<Guid, IReadOnlyList<Guid>>> StepFilesAsync(LicenseDbContext db,
+        IReadOnlyList<Guid> stepIds, CancellationToken ct)
+    {
+        var rows = (await db.PaymentShipmentStepOrders.AsNoTracking()
+                .Where(o => stepIds.Contains(o.StepId) && !o.Excluded)
+                .Select(o => new StepRow(o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt))
+                .ToListAsync(ct))
+            .ToLookup(r => r.StepId);
+        var orderIds = rows.SelectMany(g => g).Select(r => r.OrderId).Distinct().ToList();
+        var orders = orderIds.Count == 0
+            ? new Dictionary<Guid, OrderBond>()
+            : await db.Orders.AsNoTracking()
+                .Where(o => orderIds.Contains(o.Id))
+                .Select(o => new OrderBond(o.Id, o.ShipmentId, o.ShipmentSetAt))
+                .ToDictionaryAsync(o => o.Id, ct);
+
+        return stepIds.Distinct().ToDictionary(id => id, id => FilesOf(rows[id], orders));
+    }
+
+    /// <summary>
+    /// <c>ShipmentStepChanged</c> olayı (S3d Karar 27; tek biçim): adım ve ödeme dolu, hareket ve müşteri boş, koşucunun aktörü
+    /// (<c>System</c>/<c>Runner</c>); <c>DetailsJson</c> <c>{fromState, fromReason, state, reason, cause}</c>, hâl ve neden küçük harf
+    /// kod, <paramref name="cause"/> küçük harf kebab (5 dakikalık işin <c>shipment-closed</c>'ı, <see cref="ShortageTracker"/>'ın
+    /// <c>shortage-settled</c> ve <c>shortage-reopened</c>'ı). Yeni hâl ve neden adımın bugünkü değerleridir (çağıran önce yazar).
+    /// Yalnız kod (§2.6). İzleyiciye eklenmez: çağıran ekler.
+    /// </summary>
+    /// <param name="step">Hâli değişmiş adım.</param>
+    /// <param name="fromState">Önceki hâl.</param>
+    /// <param name="fromReason">Önceki neden.</param>
+    /// <param name="cause">Değişimin nedeni.</param>
+    /// <param name="now">Olayın anı.</param>
+    public static BankDecisionEvent StepChangedEvent(PaymentShipmentStep step, PaymentShipmentStepState fromState,
+        PaymentShipmentStepReason? fromReason, string cause, DateTimeOffset now) => new()
+    {
+        Id = Guid.NewGuid(),
+        LicenseId = step.LicenseId,
+        CreatedAt = now,
+        PaymentId = step.PaymentId,
+        StepId = step.Id,
+        ActorKind = BankDecisionActorKind.System,
+        Surface = BankDecisionSurface.Runner,
+        Action = BankDecisionActions.ShipmentStepChanged,
+        RuleVersion = BankAutoApproveRule.Version,
+        DetailsJson = JsonSerializer.Serialize(
+            new StepChangedDetails(Code(fromState), fromReason is { } from ? Code(from) : null, Code(step.State),
+                step.Reason is { } reason ? Code(reason) : null, cause),
+            DetailsJsonOptions),
+    };
 
     /// <summary>
     /// Ödemenin adımlarını ve donmuş siparişlerini doğumun nedeniyle izleyiciye ekler (sınıf özeti; kaydetmez): neden yoksa
@@ -475,8 +554,42 @@ public static class PaymentShipmentSteps
         return step;
     }
 
+    /// <summary>Bir adımın dosyaları, <see cref="StepFilesAsync"/>'in sırasıyla: kurduğu bağlar, kümenin bugünkü dosyaları, satırların
+    /// kayıtlı bağı.</summary>
+    private static IReadOnlyList<Guid> FilesOf(IEnumerable<StepRow> rows, IReadOnlyDictionary<Guid, OrderBond> orders)
+    {
+        var lines = rows.Select(r => (Row: r, Order: orders.GetValueOrDefault(r.OrderId))).ToList();
+        var own = lines.Where(l => SetByStep(l.Row, l.Order)).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
+        if (own.Count > 0) return own;
+
+        var current = lines.Where(l => l.Order?.ShipmentId is not null).Select(l => l.Order!.ShipmentId!.Value).Distinct().ToList();
+        if (current.Count > 0) return current;
+
+        return lines.Where(l => l.Row.BoundShipmentId is not null).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
+    }
+
+    /// <summary>Satırın bağı siparişin bugünkü bağı mı: adımın kurduğu bağ (§4.6.5'in eşitliği; koşucunun ve okuyucunun
+    /// <c>SetBy</c>'ı). Bulunmayan siparişte hayır.</summary>
+    private static bool SetByStep(StepRow row, OrderBond? order) =>
+        order is not null
+        && row.BoundShipmentId is not null && row.BoundShipmentId == order.ShipmentId
+        && row.BoundSetAt is not null && row.BoundSetAt == order.ShipmentSetAt;
+
+    /// <summary>Hâlin ya da nedenin küçük harf kodu (olayların tel kuralı).</summary>
+    private static string Code(Enum value) => value.ToString().ToLowerInvariant();
+
     /// <summary>Donmuş kümenin bir siparişi: müşteri satırı, onu içeren seçilenlerin en yenisi ve onay anındaki fiyat.</summary>
     private sealed record FrozenOrder(Guid OrderId, string CustomerKey, Guid RecordId, decimal Price);
+
+    /// <summary>Adımın <c>Excluded</c> olmayan satırının sipariş ve bağ alanları (<see cref="StepFilesAsync"/>).</summary>
+    private sealed record StepRow(Guid StepId, Guid OrderId, Guid? BoundShipmentId, DateTimeOffset? BoundSetAt);
+
+    /// <summary>Siparişin bugünkü bağı (<see cref="StepFilesAsync"/>).</summary>
+    private sealed record OrderBond(Guid Id, Guid? ShipmentId, DateTimeOffset? ShipmentSetAt);
+
+    /// <summary><c>ShipmentStepChanged</c> olayının <c>DetailsJson</c>'ı (<see cref="StepChangedEvent"/>): önceki ve yeni hâl ile neden
+    /// (küçük harf kod) ve değişimin nedeni. Yalnız kod (§2.6).</summary>
+    private sealed record StepChangedDetails(string FromState, string? FromReason, string State, string? Reason, string Cause);
 
     /// <summary>Kart kararının (<c>ShipmentDecided</c>) <c>DetailsJson</c>'ından yalnız karar ve kişinin alıcı-öder bayrağının
     /// karardan önceki değeri (Karar 17 d); öbür anahtarlar okunmaz.</summary>

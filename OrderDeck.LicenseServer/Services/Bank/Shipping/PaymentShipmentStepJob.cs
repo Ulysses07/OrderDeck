@@ -1,19 +1,18 @@
-using System.Text.Json;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
-using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Observability;
 
 namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 
 /// <summary>
-/// Kargo adımının 5 dakikalık işi ve günlük uyarısı (banka havalesi spec'i 2026-10-10 §4.6.1-4/5, §4.6.2, §4.6.3, §14 "Gözlem",
-/// §2.7; S3d planı Görev 7, Karar 7, 8, 9, 25, 26). Üç giriş:
+/// Kargo adımının 5 dakikalık işi ve günlük uyarısı (banka havalesi spec'i 2026-10-10 §4.6.1-3/4/5, §4.6.2, §4.6.3, §14 "Gözlem",
+/// §2.7; S3d planı Görev 7, 9, Karar 7, 8, 9, 19, 25, 26). Üç giriş:
 /// <list type="bullet">
-/// <item><see cref="RunAsync"/> (<see cref="JobId"/>, 5 dakikada bir): önce kapanmış dosyada karar sorusu, sonra vadesi gelen adımlar
-/// koşucuya. Commit sonrası tetiğin kaçırdığını (süreç kuyruğa almadan çöktü, kuyruk yazılamadı), yayın devrini (<c>SessionLive</c>:
+/// <item><see cref="RunAsync"/> (<see cref="JobId"/>, 5 dakikada bir): önce kapanmış dosyada karar sorusu, sonra kalanı kapanan
+/// <c>Shortage</c> sorusu, sonra vadesi gelen adımlar koşucuya. Commit sonrası tetiğin kaçırdığını (süreç kuyruğa almadan çöktü,
+/// kuyruk yazılamadı), yayın devrini (<c>SessionLive</c>:
 /// sıradaki deneme +4 dk, işin bir sonraki tıkında vadeli; Karar 8; devir tetik değildir), mod On'a dönüşü (<c>ModeOff</c>), deneme
 /// sınırını (<c>RetryExhausted</c>: saatte bir; Karar 9) ve geri alınan onayın adımını (<c>Reverting</c>) yakalar.</item>
 /// <item><see cref="RunStepsAsync"/> (commit sonrası tetiğin işi, <see cref="ShippingStepTrigger"/>): verilen adımları koşucuya
@@ -42,7 +41,19 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// sayfalarla sonuna dek taranır: dosyası açık (yanıt bekleyen) eski sorular yenilerin kapanışını bekletmez. Okuma kilitsizdir;
 /// kapanış seçimde görülen jetonla yazılır: seçimden sonra adıma başka yazım (kart kararı, bağ devri, sorunun yeniden sorulması)
 /// dokunduysa kayıt yazılmaz, adım atlanır (hata sayılmaz), sonraki koşu taze okur. Siparişin ve dosyanın sonraki değişimi adımın
-/// jetonunu artırmaz: kural okunduğu andaki hâle uygulanır.</para>
+/// jetonunu artırmaz: kural okunduğu andaki hâle uygulanır. Adımın dosyası tek kuraldır
+/// (<see cref="PaymentShipmentSteps.StepFilesAsync"/>; <see cref="ShortageTracker"/> da onu okur).</para>
+///
+/// <para><b>Kalanı kapanan <c>Shortage</c> sorusu (§4.6.1-3, §18.10; Karar 19).</b> Kümenin değişmesiyle (iptal, fiyat indirimi;
+/// etkin tutar) kalanı 0'a ya da altına inen birimde bekleyen (<c>NeedsDecision</c> ya da <c>BoundNeedsDecision</c>) <c>Shortage</c>
+/// sorusu kalkar. Sorular <c>StateChangedAt</c> sırasıyla, <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır; ödeme başına bir
+/// kez: ödemenin bekleyen <c>Shortage</c> adımları izlenerek yüklenir (jeton bu okumadandır), sonra okuyucu bir kez okunur
+/// (<see cref="ShortageTracker.LiftSettledAsync"/>: kişi adımın asıl kaydının kişisi, birimler ödemenin adım satırlarının kayıtları;
+/// okunmayan birim bilinmiyor sayılır, soru kalkmaz). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
+/// koşunun vadeli taraması onu alır (tetik gerekmez). Kalkan bağlı adım koşucunun (d) kuralıyla <c>Bound</c> ya da
+/// <c>BoundNeedsDecision(Threshold)</c>; alıcı-öder sorusu yeniden bakılır. Olay <c>ShipmentStepChanged</c>
+/// (<c>cause: shortage-settled</c>). Kayıt ödeme başına kendi kaydıyla; jeton çakışması (eşzamanlı geri almanın koşulsuz yeniden
+/// sorması, "Evet"in kaldırması, kart kararı) hata sayılmaz, sonraki koşu taze okur.</para>
 ///
 /// <para><b>Hata yalıtımı</b> (<see cref="BankMatchSweepJob"/>'ın kalıbı): bir adımın hatası sıradakini bekletmez. Hata adımın
 /// Id'siyle loglanır (ilk <see cref="MaxReportedFailures"/>'i Error, gerisi Debug), sıradakine geçilir, sonda tek
@@ -66,6 +77,7 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 public sealed class PaymentShipmentStepJob(
     LicenseDbContext db,
     PaymentShipmentStepRunner runner,
+    ShortageTracker shortages,
     AdminJobAlerts alerts,
     ILogger<PaymentShipmentStepJob> log)
 {
@@ -97,12 +109,9 @@ public sealed class PaymentShipmentStepJob(
     /// <summary><c>ShipmentStepChanged</c>'in nedeni: adımın dosyası kapandı, karar sorusu kalktı.</summary>
     private const string ShipmentClosedCause = "shipment-closed";
 
-    /// <summary>Olayların <c>DetailsJson</c>'ı (karar servisinin ve koşucunun biçimi).</summary>
-    private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
-
     /// <summary>
-    /// Vadeli tarama (sınıf özeti): önce kapanmış dosyada karar sorusu, sonra vadesi gelen adımlar koşucuya. Bir adım düştüyse sonda
-    /// <see cref="AggregateException"/>.
+    /// Vadeli tarama (sınıf özeti): önce kapanmış dosyada karar sorusu, sonra kalanı kapanan <c>Shortage</c> sorusu, sonra vadesi gelen
+    /// adımlar koşucuya (kalkıp <c>Waiting</c> olan adımlar dahil). Bir adım düştüyse sonda <see cref="AggregateException"/>.
     /// </summary>
     /// <param name="ct">İşin iptali.</param>
     [DisableConcurrentExecution(300)]
@@ -111,6 +120,7 @@ public sealed class PaymentShipmentStepJob(
         var now = DateTimeOffset.UtcNow;
         var failures = new Failures();
         var closed = await CloseQuestionsOnClosedFilesAsync(now, failures, ct);
+        var lifted = await LiftSettledShortagesAsync(now, failures, ct);
 
         // IX_PaymentShipmentSteps_Due: süzgeci ([State] IN (N'Waiting', N'Reverting')) sabit hâller taşır, NextAttemptAt anahtardır.
         var due = await db.PaymentShipmentSteps.AsNoTracking()
@@ -122,10 +132,10 @@ public sealed class PaymentShipmentStepJob(
             .ToListAsync(ct);
         await RunEachAsync(due, failures, ct);
 
-        if (closed > 0 || due.Count > 0)
+        if (closed > 0 || lifted > 0 || due.Count > 0)
             log.LogInformation(
-                "Kargo adımı işi: {Due} vadeli adım koşucuya verildi, {Closed} karar sorusu dosyası kapandığı için kalktı, {Failed} adım düştü",
-                due.Count, closed, failures.Count);
+                "Kargo adımı işi: {Due} vadeli adım koşucuya verildi, {Closed} karar sorusu dosyası kapandığı için, {Lifted} Shortage sorusu kalan kapandığı için kalktı, {Failed} adım düştü",
+                due.Count, closed, lifted, failures.Count);
         ThrowIfFailed(failures);
     }
 
@@ -219,7 +229,7 @@ public sealed class PaymentShipmentStepJob(
     {
         if (page.Count == 0) return 0;
 
-        var files = await StepFilesAsync(page.Select(s => s.Id).ToList(), ct);
+        var files = await PaymentShipmentSteps.StepFilesAsync(db, page.Select(s => s.Id).ToList(), ct);
         var fileIds = files.Values.SelectMany(f => f).Distinct().ToList();
         var open = (await db.Shipments.AsNoTracking()
                 .Where(s => fileIds.Contains(s.Id) && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
@@ -255,51 +265,6 @@ public sealed class PaymentShipmentStepJob(
     }
 
     /// <summary>
-    /// Adımların dosyaları (sınıf özeti, "Kapanmış dosyada karar sorusu"), <c>Excluded</c> olmayan satırlardan: kurduğu bağların
-    /// dosyaları; yoksa kümenin siparişlerinin bugünkü dosyaları; o da yoksa satırların kayıtlı bağı. Her adım için bir giriş
-    /// (bilinmiyorsa boş). İzlemesiz okur.
-    /// </summary>
-    private async Task<IReadOnlyDictionary<Guid, IReadOnlyList<Guid>>> StepFilesAsync(
-        IReadOnlyList<Guid> stepIds, CancellationToken ct)
-    {
-        var rows = (await db.PaymentShipmentStepOrders.AsNoTracking()
-                .Where(o => stepIds.Contains(o.StepId) && !o.Excluded)
-                .Select(o => new StepRow(o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt))
-                .ToListAsync(ct))
-            .ToLookup(r => r.StepId);
-        var orderIds = rows.SelectMany(g => g).Select(r => r.OrderId).Distinct().ToList();
-        var orders = orderIds.Count == 0
-            ? new Dictionary<Guid, OrderBond>()
-            : await db.Orders.AsNoTracking()
-                .Where(o => orderIds.Contains(o.Id))
-                .Select(o => new OrderBond(o.Id, o.ShipmentId, o.ShipmentSetAt))
-                .ToDictionaryAsync(o => o.Id, ct);
-
-        return stepIds.ToDictionary(id => id, id => FilesOf(rows[id], orders));
-    }
-
-    /// <summary>Bir adımın dosyaları, <see cref="StepFilesAsync"/>'in sırasıyla: kurduğu bağlar, kümenin bugünkü dosyaları, satırların
-    /// kayıtlı bağı.</summary>
-    private static IReadOnlyList<Guid> FilesOf(IEnumerable<StepRow> rows, IReadOnlyDictionary<Guid, OrderBond> orders)
-    {
-        var lines = rows.Select(r => (Row: r, Order: orders.GetValueOrDefault(r.OrderId))).ToList();
-        var own = lines.Where(l => SetByStep(l.Row, l.Order)).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
-        if (own.Count > 0) return own;
-
-        var current = lines.Where(l => l.Order?.ShipmentId is not null).Select(l => l.Order!.ShipmentId!.Value).Distinct().ToList();
-        if (current.Count > 0) return current;
-
-        return lines.Where(l => l.Row.BoundShipmentId is not null).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
-    }
-
-    /// <summary>Satırın bağı siparişin bugünkü bağı mı: adımın kurduğu bağ (§4.6.5'in eşitliği; koşucunun ve okuyucunun
-    /// <c>SetBy</c>'ı). Bulunmayan siparişte hayır.</summary>
-    private static bool SetByStep(StepRow row, OrderBond? order) =>
-        order is not null
-        && row.BoundShipmentId is not null && row.BoundShipmentId == order.ShipmentId
-        && row.BoundSetAt is not null && row.BoundSetAt == order.ShipmentSetAt;
-
-    /// <summary>
     /// Adımın karar sorusunu kaldırır (sınıf özeti): adım izlenerek yeniden okunur; jetonu seçimde görülenden farklıysa (seçimden sonra
     /// başka yazım dokundu, dosya kümesi bayat olabilir) ya da hâli değiştiyse dokunulmaz (false); değilse <c>Bound</c>, neden boş, hâl
     /// anı <paramref name="now"/>, jeton + 1 ve <c>ShipmentStepChanged</c>, tek kayıtta (kaydı da jeton korur).
@@ -320,27 +285,90 @@ public sealed class PaymentShipmentStepJob(
         step.Reason = null;
         step.StateChangedAt = now;
         step.Version++;
-        db.BankDecisionEvents.Add(new BankDecisionEvent
-        {
-            Id = Guid.NewGuid(),
-            LicenseId = step.LicenseId,
-            CreatedAt = now,
-            PaymentId = step.PaymentId,
-            StepId = step.Id,
-            ActorKind = BankDecisionActorKind.System,
-            Surface = BankDecisionSurface.Runner,
-            Action = BankDecisionActions.ShipmentStepChanged,
-            RuleVersion = BankAutoApproveRule.Version,
-            DetailsJson = JsonSerializer.Serialize(
-                new StepChangedDetails(Code(PaymentShipmentStepState.BoundNeedsDecision), Code(from),
-                    Code(PaymentShipmentStepState.Bound), null, ShipmentClosedCause),
-                DetailsJsonOptions),
-        });
+        db.BankDecisionEvents.Add(PaymentShipmentSteps.StepChangedEvent(step, PaymentShipmentStepState.BoundNeedsDecision, from,
+            ShipmentClosedCause, now));
         await db.SaveChangesAsync(ct);
 
         log.LogInformation("Kargo adımı {StepId}: dosyası kapandı, {Reason} sorusu kalktı, adım Bound (license={LicenseId})",
             seen.Id, from, step.LicenseId);
         return true;
+    }
+
+    /// <summary>
+    /// Kalanı kapanan <c>Shortage</c> sorusu (sınıf özeti; Karar 19): bekleyen <c>Shortage</c> adımları <c>StateChangedAt</c> sırasıyla
+    /// (eşitlikte Id) <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır, ödeme başına bir kez kaldırma denenir
+    /// (<see cref="LiftPaymentAsync"/>), hata yalıtımıyla. Kalkan soru sayısını döner.
+    /// </summary>
+    private async Task<int> LiftSettledShortagesAsync(DateTimeOffset now, Failures failures, CancellationToken ct)
+    {
+        var lifted = 0;
+        var seen = new HashSet<Guid>();
+        ShortageStep? last = null;
+        while (true)
+        {
+            var asking = db.PaymentShipmentSteps.AsNoTracking()
+                .Where(s => (s.State == PaymentShipmentStepState.NeedsDecision || s.State == PaymentShipmentStepState.BoundNeedsDecision)
+                            && s.Reason == PaymentShipmentStepReason.Shortage);
+            if (last is not null)
+            {
+                var (afterAt, afterId) = (last.StateChangedAt, last.Id);
+                asking = asking.Where(s => s.StateChangedAt > afterAt
+                                           || (s.StateChangedAt == afterAt && s.Id.CompareTo(afterId) > 0));
+            }
+
+            var page = await asking
+                .OrderBy(s => s.StateChangedAt).ThenBy(s => s.Id)
+                .Select(s => new ShortageStep(s.Id, s.PaymentId, s.StateChangedAt))
+                .Take(BatchSize)
+                .ToListAsync(ct);
+            foreach (var first in page)
+            {
+                if (!seen.Add(first.PaymentId)) continue;
+                try
+                {
+                    lifted += await LiftPaymentAsync(first.PaymentId, now, ct);
+                }
+                catch (Exception ex) when (BankPaymentDecisionService.IsRetryable(ex) && !ct.IsCancellationRequested)
+                {
+                    // Adıma okumadan sonra başka bir yazım (geri almanın yeniden sorması, "Evet"in kaldırması, kart kararı) dokundu:
+                    // hata değil, sonraki koşu taze okur.
+                    log.LogInformation(
+                        "Kargo adımı {StepId}: Shortage sorusu kaldırılamadı, eşzamanlı yazım (sql={SqlNumber}); sonraki koşu taze okur",
+                        first.Id, BankPaymentDecisionService.SqlNumberOf(ex));
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    Fail(failures, ex, first.Id);
+                }
+                finally
+                {
+                    db.ChangeTracker.Clear();
+                }
+            }
+
+            if (page.Count < BatchSize) return lifted;
+            last = page[^1];
+        }
+    }
+
+    /// <summary>
+    /// Bir ödemenin bekleyen <c>Shortage</c> adımları (sınıf özeti, "Kalanı kapanan <c>Shortage</c> sorusu"): adımlar izlenerek yüklenir
+    /// (jeton), okuyucu bir kez okunur (<see cref="ShortageTracker.LiftSettledAsync"/>); kalkan varsa tek kayıt. Kalkan soru sayısını
+    /// döner.
+    /// </summary>
+    private async Task<int> LiftPaymentAsync(Guid paymentId, DateTimeOffset now, CancellationToken ct)
+    {
+        var steps = await db.PaymentShipmentSteps
+            .Where(s => s.PaymentId == paymentId
+                        && (s.State == PaymentShipmentStepState.NeedsDecision || s.State == PaymentShipmentStepState.BoundNeedsDecision)
+                        && s.Reason == PaymentShipmentStepReason.Shortage)
+            .ToListAsync(ct);
+        var lifted = await shortages.LiftSettledAsync(steps, now, ct);
+        if (lifted.Count == 0) return 0;
+
+        await db.SaveChangesAsync(ct);
+        log.LogInformation("Kargo ödemesi {PaymentId}: kalan kapandı, {Count} Shortage sorusu kalktı", paymentId, lifted.Count);
+        return lifted.Count;
     }
 
     /// <summary>Adımları sırayla koşucuya verir; hata yalıtımı sınıf özetinde. İzleyici her adımdan sonra boşaltılır.</summary>
@@ -389,9 +417,6 @@ public sealed class PaymentShipmentStepJob(
             .Select(g => new { LicenseId = g.Key, Count = g.Count() })
             .ToDictionaryAsync(x => x.LicenseId, x => x.Count, ct);
 
-    /// <summary>Hâlin ya da nedenin küçük harf kodu (olayların tel kuralı).</summary>
-    private static string Code(Enum value) => value.ToString().ToLowerInvariant();
-
     /// <summary>Koşunun hata sayaçları: toplam ve raporlananlar.</summary>
     private sealed class Failures
     {
@@ -403,13 +428,6 @@ public sealed class PaymentShipmentStepJob(
     /// <summary>Karar sorusu geçişinin seçtiği adım: Id, seçimde görülen jeton ve hâl anı (sayfa imleci).</summary>
     private sealed record AskingStep(Guid Id, int Version, DateTimeOffset StateChangedAt);
 
-    /// <summary>Adımın <c>Excluded</c> olmayan satırının sipariş ve bağ alanları.</summary>
-    private sealed record StepRow(Guid StepId, Guid OrderId, Guid? BoundShipmentId, DateTimeOffset? BoundSetAt);
-
-    /// <summary>Siparişin bugünkü bağı.</summary>
-    private sealed record OrderBond(Guid Id, Guid? ShipmentId, DateTimeOffset? ShipmentSetAt);
-
-    /// <summary><c>ShipmentStepChanged</c> olayının <c>DetailsJson</c>'ı: önceki ve yeni hâl ile neden (küçük harf kod) ve değişimin
-    /// nedeni (<c>shipment-closed</c>). Yalnız kod (§2.6).</summary>
-    private sealed record StepChangedDetails(string FromState, string? FromReason, string State, string? Reason, string Cause);
+    /// <summary><c>Shortage</c> kaldırma geçişinin seçtiği adım: Id, ödemesi ve hâl anı (sayfa imleci).</summary>
+    private sealed record ShortageStep(Guid Id, Guid PaymentId, DateTimeOffset StateChangedAt);
 }
