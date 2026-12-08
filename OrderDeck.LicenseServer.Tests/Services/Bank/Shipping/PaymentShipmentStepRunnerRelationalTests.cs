@@ -195,7 +195,8 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     /// Aynı müşteride önce <c>Reverting</c>'in kilit altındaki tamamlayıcısı (Görev 8 karşı denetiminin bulgu 1'i; §4.6.1-4, Karar 14):
     /// koşucunun ön geçişi kilitten ve işlemden önce okur, banka yolunun geri alması (<see cref="PaymentShipmentSteps.Revert"/>)
     /// <c>ship</c> kilidi almadan <c>Reverting</c> yazar. İki ödeme aynı kümeyi kapsar: P1'in ("Evet") adımı kümeyi bağlamış
-    /// (<c>Bound</c>); P2'nin adımı <c>Waiting</c> (saklı <c>hold</c>, deneme 1; ödemesinin kayda tahsisi var, geri alma onu
+    /// (<c>Bound</c>); P2'nin adımı <c>Waiting</c> (neden <c>ModeOff</c>: önceki koşusu mod Off'u gördü, mod artık On; saklı
+    /// <c>hold</c>; deneme 1: üçü de varsayılandan farklı, korundukları ayırt edilir; ödemesinin kayda tahsisi var, geri alma onu
     /// <c>Shortage</c> ile yeniden sormaz) ve kümesinin hepsi P1'in bağıyla düşer. P2'nin koşusu ön geçişten geçmiş ve kilidi almışken,
     /// kalan ödemesi sorgusundan hemen önce P1'in onayı karar servisinin gerçek yolundan, ayrı bağlam ve işlemde geri alınır ve commit
     /// edilir. Kalan ödemesi <c>Reverting</c> adımın bağını saymaz; yine de P2 <c>NothingToBind</c>'e düşmez: düşen siparişin bağı geri
@@ -225,10 +226,12 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         var p2 = await RunnerSeed.StepAsync(_kit, payment, customer, [new(first.Id, 100m, record), new(second.Id, 100m, record)],
             s =>
             {
+                s.Reason = PaymentShipmentStepReason.ModeOff;
                 s.Decision = PaymentShipmentStepDecision.Hold;
                 s.Attempts = 1;
             });
         var before = await RunnerSeed.LoadStepAsync(_kit, p2);
+        before.Reason.Should().NotBeNull("ön koşul: dolu neden; boş olsaydı aşağıdaki neden iddiası ayırt etmezdi");
         BankRevertReply? reverted = null;
         _factory.Queries.Arm(
             sql => sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)

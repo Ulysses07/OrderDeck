@@ -25,9 +25,10 @@ public enum StepRunOutcome
     /// ile bekler (bekleyen sayılır, koşu sayılmaz), sıradaki deneme <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     ModeOff,
 
-    /// <summary>Adım <c>Waiting</c> kaldı: devredilmemiş yayının siparişi kaldı (devredilenler bağlandı, neden <c>SessionLive</c>) ya
-    /// da düşen bir siparişin bağını ön geçişten sonra geri alınan (<c>Reverting</c>) bir adım kurmuştu (sınıf özeti, "Aynı müşteride
-    /// önce <c>Reverting</c>"): bağlama yok; neden, saklı karar ve deneme sayısı değişmedi (koşu sayılmaz), sıradaki deneme
+    /// <summary>Adım <c>Waiting</c> kaldı, iki anlamda. (1) Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, neden
+    /// <c>SessionLive</c>, saklı karar bekler, deneme sayısı 0, sıradaki deneme <see cref="PaymentShipmentStepRunner.LiveDelay"/>
+    /// sonra. (2) Düşen bir siparişin bağını ön geçişten sonra geri alınan (<c>Reverting</c>) bir adım kurmuştu (sınıf özeti, "Aynı
+    /// müşteride önce <c>Reverting</c>"): bağlama yok; neden, saklı karar ve deneme sayısı değişmedi (koşu sayılmaz), sıradaki deneme
     /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     Waiting,
 
