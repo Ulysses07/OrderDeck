@@ -506,6 +506,50 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     }
 
     /// <summary>
+    /// Hepsi düşen kümede saklı karar uygulanmaz, düşer (§4.6.1-5, §4.6.2 "Canlı yayın"): adımın bu koşuda bağı da kurduğu bağ da
+    /// yok, kararın dosyası yok. Kalan ödemesinde adım <c>Bound</c>, tahsis geri alınmışsa <c>NeedsDecision(NothingToBind)</c>; iki
+    /// yolda da <c>Decision</c> boşalır: <c>Bound</c> adımda kalan karar uygulanmış okunurdu (Karar 13), <c>NothingToBind</c>'de
+    /// operatör seçimli kartla yeniden karar verir. Karar kümenin bağlı olduğu öbür adımın dosyasına da uygulanmaz: durumu,
+    /// <c>HeldAt</c>'i ve komut damgası aynı, <c>ShipmentDecisionApplied</c> yazılmaz.
+    /// </summary>
+    [Theory]
+    [InlineData("kalan ödemesi")]
+    [InlineData("tahsis geri alınmış")]
+    public async Task Hepsi_dusen_kumede_saklanan_karar_uygulanmaz_duser(string vaka)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var reversed = vaka == "tahsis geri alınmış";
+
+        var customer = RunnerSeed.NewCustomer();
+        var first = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var second = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var record = await RunnerSeed.RequestAsync(kit, customer, session, [first, second], fee: 80m, now.AddHours(-6));
+        var earlier = await RunnerSeed.PaymentAsync(kit, 200m);
+        await RunnerSeed.AllocateAsync(kit, earlier, record, 200m, now.AddHours(-5));
+        await RunnerSeed.BoundStepAsync(kit, earlier, customer, record, [first, second], now.AddHours(-4));
+        var file = (await kit.OrderAsync(first.Id)).ShipmentId!.Value;
+        var rest = await RunnerSeed.PaymentAsync(kit, 80m);
+        await RunnerSeed.AllocateAsync(kit, rest, record, 80m, now.AddHours(-3), reversedAt: reversed ? now.AddHours(-2) : null);
+        var stepId = await RunnerSeed.StepAsync(kit, rest, customer,
+            [new(first.Id, 100m, record), new(second.Id, 100m, record)], s => s.Decision = PaymentShipmentStepDecision.Hold);
+
+        (await RunAsync(stepId)).Should().Be(reversed ? StepRunOutcome.NeedsDecision : StepRunOutcome.Bound, vaka);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason, step.Decision).Should().Be(reversed
+                ? (PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.NothingToBind, (PaymentShipmentStepDecision?)null)
+                : (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)null),
+            $"{vaka}: adımın dosyası yok, saklı karar uygulanmadan düşer");
+        (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
+            new { Status = ShipmentStatus.Pending, HeldAt = (DateTimeOffset?)null, CommandedAt = (DateTimeOffset?)null },
+            $"{vaka}: karar öbür adımın dosyasına uygulanmaz");
+        (await RunnerSeed.EventsAsync(kit, stepId)).Should().NotContain(
+            e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka);
+    }
+
+    /// <summary>
     /// "Elle gir"le önce bağlanmış ödemeye "Evet" (§4.6.7) ve mod On'a dönüş (§4.6.1-7): küme bağlanmış bulunur, <c>NothingToBind</c>
     /// bir kez sorulur; adım karar beklerken koşucu onu yeniden işlemez (ikinci koşu <c>Skipped</c>, yeni olay yok).
     /// </summary>

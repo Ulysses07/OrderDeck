@@ -245,6 +245,7 @@ public sealed class PaymentShipmentStepRunner(
             var settled = await SettledByOtherStepAsync(step, lines.Dropped, ct);
             state = settled ? PaymentShipmentStepState.Bound : PaymentShipmentStepState.NeedsDecision;
             reason = settled ? null : PaymentShipmentStepReason.NothingToBind;
+            // Adımın dosyası yok: saklı karar uygulanamaz ve iki yolda da düşer; Bound adımda kalsa uygulanmış karar okunurdu (Karar 13).
             step.Decision = null;
         }
         else
