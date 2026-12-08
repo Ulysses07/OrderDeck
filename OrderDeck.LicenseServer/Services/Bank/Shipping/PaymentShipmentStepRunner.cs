@@ -136,7 +136,9 @@ public enum StepRunOutcome
 /// olayının <c>ReasonCode</c>'u) ve birimlerin kalanı 0 ya da altındaysa (tahsis ya da iptalle) karar uygulanmadan düşer ve adım
 /// "kalkınca" dalıyla biter: alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c>, yoksa (d), kalan ödemesinde kümenin
 /// dosyasıyla; okunmayan birimde ve başka nedene verilmiş kararda karar uygulanır. Okuma ilk kayıttan öncedir (Collect kayıttan önce
-/// kalır): bu koşunun bağları ve onay fiyatları görünmez, kalan yüksek okunabilir; o zaman karar uygulanır (temkinli yön). (d) Eşik:
+/// kalır), ama bu denemenin bellekteki bağlarını ve onay fiyatlarını bindirmeyle görür (kontrolcü kararı 4, Karar 19'a ek): okuyucu
+/// adımın veritabanındaki satırları yerine bellektekileri okur, kalan kaydın yazacağı bağlarla okunur; "kalkınca" dalının alıcı-öder
+/// sorusu da öyle (<see cref="ShortageTracker"/>, "Saklı karar da düşer"). (d) Eşik:
 /// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
 /// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.
@@ -950,10 +952,12 @@ public sealed class PaymentShipmentStepRunner(
     /// okunur (<see cref="ShortageTracker.LiftIfSettledAsync"/>; Karar 19, Görev 6 karşı denetiminin F1'i: (a)'nın kalan ödemesi de
     /// (c) de buradan geçer): karar <c>Shortage</c>'a verilmiş ve birimlerin kalanı 0 ya da altındaysa karar düşer, uygulanmaz; sonuç
     /// <see cref="StoredDecision.Lifted"/>, "kalkınca" dalını çağıran kurar (<see cref="AfterShortageLiftAsync"/>). Okuma bu koşunun
-    /// ilk kaydından önce yapılır (Karar 17 a: <see cref="ShipmentDecisionEffects.Collect"/> kayıttan önce kalır): okuyucu bu koşunun
-    /// henüz kaydedilmemiş bağlarını ve onay fiyatlarını görmez, kalan yüksek okunabilir; o zaman soru kalkmış sayılmaz, karar uygulanır
-    /// (temkinli yön). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı (<see cref="SettledFile"/>,
-    /// <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran düşürür. Açık olmayan dosyada yazmamak savunmadır:
+    /// ilk kaydından önce yapılır (Karar 17 a: <see cref="ShipmentDecisionEffects.Collect"/> kayıttan önce kalır), ama izleyici adımın
+    /// bellekteki satırlarını bindirir (kontrolcü kararı 4): okuyucu bu koşunun henüz kaydedilmemiş bağlarını ve onay fiyatlarını görür.
+    /// Bindirmesiz okuma onaydan önce indirilip sonra yeniden artan fiyatta kalanı yüksek okur, karar uygulanır, müşteri ödediği kargoyu
+    /// kapıda bir daha öderdi (Karar 19'un önlediği sonuç). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı
+    /// (<see cref="SettledFile"/>, <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran düşürür. Açık olmayan
+    /// dosyada yazmamak savunmadır:
     /// kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı. Çekirdek koşunca
     /// <c>ShipmentDecisionApplied {decision, effects}</c>: etkiler kapsamın izlediği dosyalardan, SaveChanges'ten önce (Karar 17 a). Bir
     /// dosyanın durumu değiştiyse müşteriyi döner (commit sonrası etiket kuralı).
@@ -974,7 +978,8 @@ public sealed class PaymentShipmentStepRunner(
 
     /// <summary>
     /// Kalkan <c>Shortage</c>'ın "kalkınca" dalı (Karar 19; sınıf özeti, "Yeni hâl"): saklı karar düştükten sonra öbür nedenler yeniden
-    /// bakılır, alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c> (<see cref="ShortageTracker.AsksRecipientPaysAsync"/>);
+    /// bakılır, alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c> (<see cref="ShortageTracker.AsksRecipientPaysAsync"/>;
+    /// bu denemenin bellekteki bağlarıyla, kontrolcü kararı 4);
     /// yoksa (d) eşik, verilen dosyayla (kalan ödemesinde kümenin dosyası, <see cref="SettledFile"/>; değilse adımın dosyası). Dosya iki
     /// çağıranda da açıktır (<see cref="SettledFile"/> ve <see cref="NewestOwnFile"/> yalnız açık dosyayı, bu koşunun bağı açık dosyayı
     /// verir; karar düştüğü için yazılmadı): alıcı-öder sorusu izleyicinin kuralındaki gibi yalnız açık dosyada sorulur

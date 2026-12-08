@@ -139,6 +139,18 @@ public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, Paym
 public sealed record RecordFacts(ExpectationRecord Record, RecordAmounts Amounts, int DroppedOrders);
 
 /// <summary>
+/// Okumanın bindirmesi (<see cref="PaymentExpectationReader.ReadAsync"/>; S3d kontrolcü kararı 4, Karar 19'a ek): bir adımın
+/// bellekteki satırları. Okuma o adımın veritabanındaki satırları yerine bunları kullanır, aynı süzgeçle (okunan siparişler); öbür
+/// adımların satırları veritabanındandır. Kaydedilmemiş değişiklik yoksa sonuç bindirmesiz okumayla aynıdır. Koşucunun saklı karar
+/// uygulaması kalanı denemenin ilk kaydından önce okutur (Karar 17 a); bindirmesiz okuma o denemenin bellekte kurduğu bağları ve onay
+/// fiyatlarını görmez, etkin tutarı kaydın yazacağından farklı (çoğunlukla yüksek) okurdu (Karar 8e).
+/// </summary>
+/// <param name="StepId">Adım: veritabanındaki satırları okumaya girmez.</param>
+/// <param name="Rows">Adımın bütün satırları, bugünkü hâlleriyle; <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü
+/// hâlinden. Adım okunan lisansın olmalı (çağıran sağlar).</param>
+public sealed record ExpectationStepOverlay(Guid StepId, IReadOnlyList<ExpectationStepOrder> Rows);
+
+/// <summary>
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
 /// </summary>
 /// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
@@ -289,6 +301,12 @@ public sealed record PersonExpectations(
 /// kalır, tahsisi yine döner; hatırlatmadan sonra tahsis kapsamın eski kaydında olabilir, birimin tahsisi olarak döner. Banka
 /// kaynaklı ödemenin (onaylı, <c>BankHuman</c> ya da <c>BankAuto</c>; S3b planı Karar 11 a) tahsisi yalnız havalenin geri
 /// alınmasıyla geri alınır (§2.2).</para>
+///
+/// <para><b>Bindirme (S3d kontrolcü kararı 4).</b> Çağıran bir adımın bellekteki satırlarını verebilir
+/// (<see cref="ExpectationStepOverlay"/>): okuma o adımın veritabanındaki satırlarını okumaz, yerine bunları aynı süzgeçle (okunan
+/// siparişler) kullanır; öbür adımlar, siparişler ve tahsisler veritabanındandır. Koşucunun saklı karar uygulaması kalanı denemenin
+/// ilk kaydından önce okutur; adımın satırlarını o deneme bellekte bağlamıştır, etkin tutarın onay fiyatı kuralı (Karar 8e) onları
+/// ancak böyle görür. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -323,8 +341,11 @@ public sealed class PaymentExpectationReader(
     /// <param name="payment">Havalenin tutarı: tutar kuralı, varsayılan seçim ve <c>OrderSetReliable</c> buna göre.</param>
     /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
     /// <param name="ct">İptal.</param>
+    /// <param name="overlay">Bir adımın bellekteki satırları (sınıf özeti, "Bindirme"); boşsa adım satırlarının hepsi
+    /// veritabanından.</param>
     public async Task<PersonExpectations> ReadAsync(
-        Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct)
+        Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct,
+        ExpectationStepOverlay? overlay = null)
     {
         var person = await PersonOfAsync(licenseId, canonicalCustomerId, ct);
         var records = await RecordsOfAsync(licenseId, person, ct);
@@ -361,7 +382,7 @@ public sealed class PaymentExpectationReader(
         // kapsamlardan, satırlar yalnız listedeki kapsamlardan.
         var read = await ReadDetailsAsync(
             licenseId, person,
-            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), ct);
+            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), overlay, ct);
         var evaluations = scopes
             .SelectMany(scope => EvaluateScope(
                 scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
@@ -609,10 +630,11 @@ public sealed class PaymentExpectationReader(
             .ToList();
     }
 
-    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri,
-    /// tahsisleri ve yayınları.</summary>
+    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri (bindirmenin
+    /// adımınınkiler bellekten; sınıf özeti, "Bindirme"), tahsisleri ve yayınları.</summary>
     private async Task<Details> ReadDetailsAsync(
-        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, CancellationToken ct)
+        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, ExpectationStepOverlay? overlay,
+        CancellationToken ct)
     {
         var recordIds = records.Select(r => r.Id).ToList();
         var lines = await db.PaymentRequestRecordOrders.AsNoTracking()
@@ -627,10 +649,20 @@ public sealed class PaymentExpectationReader(
         var orders = await db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
             .ToListAsync(ct);
-        var steps = await db.PaymentShipmentStepOrders.AsNoTracking()
-            .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
-            .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
-            .ToListAsync(ct);
+        // Adım siparişleri; bindirmenin adımınınkiler veritabanından değil bellekten, aynı süzgeçle (okunan siparişler).
+        var steps = (await db.PaymentShipmentStepOrders.AsNoTracking()
+                .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
+                .Select(s => new
+                {
+                    s.StepId, s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State,
+                })
+                .ToListAsync(ct))
+            .Where(s => overlay is null || s.StepId != overlay.StepId)
+            .Select(s => new ExpectationStepOrder(
+                s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
+                StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
+            .Concat(overlay?.Rows.Where(r => orderIds.Contains(r.OrderId)) ?? [])
+            .ToList();
         // Tahsisin ödemesi banka kaynaklı mı (onaylı ve BankHuman ya da BankAuto; S3b planı Karar 11 a): salt okunur tahsis
         // satırı onu saymaz (Karar 17). Ödemesiz tahsis (S5 türleri) banka kaynaklı değildir.
         var allocations = (await db.PaymentExpectationAllocations.AsNoTracking()
@@ -676,11 +708,7 @@ public sealed class PaymentExpectationReader(
                 o.CancelSetAt,
                 o.ShipmentId,
                 o.ShipmentSetAt)),
-            steps
-                .Select(s => new ExpectationStepOrder(
-                    s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
-                    StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
-                .ToList(),
+            steps,
             allocations,
             streams);
     }

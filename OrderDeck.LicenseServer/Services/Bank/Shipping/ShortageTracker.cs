@@ -52,7 +52,12 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// yanıtladığı nedeni enum adıyla yazar) koşucu onu her uygulamadan önce kalanı yeniden okutur (<see cref="LiftIfSettledAsync"/>):
 /// kalan 0 ya da altındaysa karar boşalır, hâli koşucu kurar ("kalkınca" dalı, <see cref="AsksRecipientPaysAsync"/> ve (d)). Okunmayan
 /// birimde ve başka nedene verilmiş kararda karar uygulanır. Bekleyen sayılmayan bu adımı tahsis ve iş taramaz: karar yalnız
-/// uygulanırken etkilidir.</para>
+/// uygulanırken etkilidir. Okuma denemenin bellekteki bağlarını bindirmeyle görür (kontrolcü kararı 4;
+/// <see cref="ExpectationStepOverlay"/>): koşucunun (c) yolunda deneme adımın satırlarını bu okumadan önce bağlar ama kaydetmez
+/// (Karar 17 a: <c>Collect</c> kayıttan önce kalır); okuyucu adımın veritabanındaki satırları yerine bellektekileri okur, bağlı satırın
+/// onay fiyatı etkin tutara girer (Karar 8e). Bindirmesiz okuma onaydan önce indirilip sonra yeniden artan fiyatta kalanı yüksek okur,
+/// karar uygulanır, müşteri ödediği kargoyu kapıda bir daha öderdi. "Kalkınca" dalının alıcı-öder sorusu da aynı bindirmeyle okunur.
+/// Tahsis, iş ve yeniden sorma bindirmesiz okur: orada kaydedilmemiş bağ yoktur.</para>
 ///
 /// <para><b>Yeniden sorma (Karar 19; §4.6.5).</b> Onayın geri alınması ya da tek tahsisin geri alınması
 /// (<see cref="ReaskOnReversalAsync"/>; geri alınan tahsisler izlenmiş, kaydedilmemiştir: okuyucu "önce"yi görür, kalan = önceki +
@@ -197,7 +202,9 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// Adımın kalanını yeniden okur (sınıf özeti; <c>decide</c> ve koşucunun saklı karar uygulaması; 5 dakikalık iş ödeme başına
     /// <see cref="LiftSettledAsync"/> ile). Bekleyen <c>Shortage</c> adımında kalan kapandıysa adım kalkar ("Kalkma"; olay yazılır).
     /// <c>Waiting</c> adımda yalnız <c>Shortage</c>'a verilmiş saklı kararı boşaltır, hâli koşucu kurar ("Saklı karar da düşer"). Öbür
-    /// adımlarda hiçbir şey yapmaz. İzlenen adıma yazar.
+    /// adımlarda hiçbir şey yapmaz. Okuma her çağrıda adımın bellekteki satırlarını bindirir (<see cref="OverlayOfAsync"/>; kontrolcü
+    /// kararı 4): koşucunun denemesi satırları bu okumadan önce bellekte bağlar, kaydetmez (Karar 17 a); kaydedilmemiş değişiklik yoksa
+    /// okuma veritabanınınkiyle aynıdır. İzlenen adıma yazar.
     /// </summary>
     /// <param name="tracked">İzlenen adım.</param>
     /// <param name="now">Okumanın ve yazımın anı.</param>
@@ -205,10 +212,12 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <returns>Kalan kapandı ve adım kalktı (ya da saklı kararı düştü).</returns>
     public async Task<bool> LiftIfSettledAsync(PaymentShipmentStep tracked, DateTimeOffset now, CancellationToken ct)
     {
-        if (tracked.State != PaymentShipmentStepState.Waiting) return (await LiftSettledAsync([tracked], now, ct)).Count > 0;
+        if (tracked.State != PaymentShipmentStepState.Waiting)
+            return IsAskingShortage(tracked)
+                   && (await LiftSettledCoreAsync([tracked], now, await OverlayOfAsync(tracked, ct), ct)).Count > 0;
         if (tracked.Decision is null || !await DecidedForShortageAsync(tracked, ct)) return false;
 
-        var person = await PersonOfAsync(tracked, now, ct);
+        var person = await PersonOfAsync(tracked, now, ct, await OverlayOfAsync(tracked, ct));
         if (person is null) return false;
         var units = await UnitsOfPaymentAsync(tracked, person, ct);
         if (!Settled(person, units, null)) return false;
@@ -227,8 +236,14 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <param name="ct">İptal.</param>
     /// <returns>Kalkan adımlar.</returns>
     /// <exception cref="ArgumentException">Adımlar farklı ödemelerin.</exception>
-    public async Task<IReadOnlyList<Guid>> LiftSettledAsync(IReadOnlyList<PaymentShipmentStep> tracked, DateTimeOffset now,
-        CancellationToken ct)
+    public Task<IReadOnlyList<Guid>> LiftSettledAsync(IReadOnlyList<PaymentShipmentStep> tracked, DateTimeOffset now,
+        CancellationToken ct) =>
+        LiftSettledCoreAsync(tracked, now, overlay: null, ct);
+
+    /// <summary><see cref="LiftSettledAsync"/>'in gövdesi; okuma verilen bindirmeyle (<see cref="LiftIfSettledAsync"/>'in izlenen
+    /// adımı; 5 dakikalık işte boş: orada kaydedilmemiş bağ yok).</summary>
+    private async Task<IReadOnlyList<Guid>> LiftSettledCoreAsync(IReadOnlyList<PaymentShipmentStep> tracked, DateTimeOffset now,
+        ExpectationStepOverlay? overlay, CancellationToken ct)
     {
         var asking = tracked.Where(IsAskingShortage).ToList();
         if (asking.Count == 0) return [];
@@ -236,7 +251,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         if (asking.Any(s => s.LicenseId != first.LicenseId || s.PaymentId != first.PaymentId))
             throw new ArgumentException("Kaldırılacak adımlar tek ödemenin olmalı.", nameof(tracked));
 
-        var person = await PersonOfAsync(first, now, ct);
+        var person = await PersonOfAsync(first, now, ct, overlay);
         if (person is null) return [];
         var units = await UnitsOfPaymentAsync(first, person, ct);
         if (!Settled(person, units, null)) return [];
@@ -248,14 +263,17 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <summary>
     /// Kalkan <c>Shortage</c>'tan sonra alıcı-öder sorusu tutuyor mu (sınıf özeti, "Kalkma"; koşucu saklı kararı düşürdükten sonra
     /// "kalkınca" dalında sorar): adımın kişisi ve ödemenin birimleriyle, lisansın bugünkü ayarıyla. Kişi yoksa hayır. Dosyaya bakmaz:
-    /// bağlı adımda sorunun yalnız açık dosyada sorulması çağıranındır (koşucunun verdiği dosya açıktır). Yazmaz.
+    /// bağlı adımda sorunun yalnız açık dosyada sorulması çağıranındır (koşucunun verdiği dosya açıktır). Okuma
+    /// <see cref="LiftIfSettledAsync"/> gibi adımın bellekteki satırlarını bindirir (kontrolcü kararı 4): sonuç bağa bağlıdır, çünkü
+    /// istekte ücret istenmemiş kayıtta ücret etkin tutarın sayılan toplamından doğar (Karar 6: doğup ödenen ücret "istenip ödenmiş"
+    /// sayılır) ve denemenin bellekte bağladığı satırın onay fiyatı o toplamı eşiğin altına indirebilir. Yazmaz.
     /// </summary>
-    /// <param name="step">Adım.</param>
+    /// <param name="step">İzlenen adım.</param>
     /// <param name="now">Okumanın anı.</param>
     /// <param name="ct">İptal.</param>
     public async Task<bool> AsksRecipientPaysAsync(PaymentShipmentStep step, DateTimeOffset now, CancellationToken ct)
     {
-        var person = await PersonOfAsync(step, now, ct);
+        var person = await PersonOfAsync(step, now, ct, await OverlayOfAsync(step, ct));
         if (person is null) return false;
         var units = await UnitsOfPaymentAsync(step, person, ct);
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
@@ -333,13 +351,30 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     }
 
     /// <summary>Adımın kişisinin okuması (sınıf özeti, "Kişi ve birimler"): müşteri satırının asıl kaydının kişisi; GUID'siz yerel
-    /// müşteride boş.</summary>
-    private async Task<PersonExpectations?> PersonOfAsync(PaymentShipmentStep step, DateTimeOffset now, CancellationToken ct)
+    /// müşteride boş. Bindirme verilirse okuyucuya geçer (<see cref="OverlayOfAsync"/>).</summary>
+    private async Task<PersonExpectations?> PersonOfAsync(PaymentShipmentStep step, DateTimeOffset now, CancellationToken ct,
+        ExpectationStepOverlay? overlay = null)
     {
         var canonical = (await customerIds.CanonicalHexOfAsync(step.LicenseId, [step.CustomerKey], ct))[step.CustomerKey];
         return PaymentPersonKey.TryParseGuid(canonical, out var id)
-            ? await expectations.ReadAsync(step.LicenseId, id, 0m, now, ct)
+            ? await expectations.ReadAsync(step.LicenseId, id, 0m, now, ct, overlay)
             : null;
+    }
+
+    /// <summary>
+    /// İzlenen adımın bindirmesi (sınıf özeti, "Saklı karar da düşer"; kontrolcü kararı 4): bellekteki bütün satırları bugünkü
+    /// hâlleriyle (sipariş, kayıt, onay fiyatı, bağ), canlılık adımın bugünkü hâlinden (<c>Reverting</c>/<c>Closed</c> değil).
+    /// Satırlar yüklenmemişse önce yüklenir: eksik bindirme adımın veritabanındaki satırlarını okumadan düşürürdü. Kaydedilmemiş
+    /// değişiklik yoksa okuma veritabanınınkiyle aynıdır.
+    /// </summary>
+    private async Task<ExpectationStepOverlay> OverlayOfAsync(PaymentShipmentStep tracked, CancellationToken ct)
+    {
+        var rows = db.Entry(tracked).Collection(s => s.Orders);
+        if (!rows.IsLoaded) await rows.LoadAsync(ct);
+        var live = tracked.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed);
+        return new ExpectationStepOverlay(tracked.Id, tracked.Orders
+            .Select(o => new ExpectationStepOrder(o.OrderId, o.RecordId, o.PriceAtApproval, o.BoundShipmentId, o.BoundSetAt, live))
+            .ToList());
     }
 
     /// <summary>Kayıtların kişileri (sınıf özeti, "Yeniden sorma"): kayıtların üyelerinin asıl kayıtları, kişi başına bir okuma.</summary>
