@@ -87,8 +87,10 @@ public enum StepRunOutcome
 /// sonra" (§4.6.1-5) okunur: bu koşunun bağları kaydedildikten sonra, aynı işlemde; okuyucu onları ve onay fiyatlarını görür (bağsız
 /// satırın onay fiyatı sayılmaz, kayıttan önceki okuma kalanı büyük gösterip soruyu kaçırırdı). Soru doğarsa hâl ikinci küçük kayıtla
 /// yazılır (jeton bir kez artar), eşiğin yerine geçer (bekleyen neden önce sorulur, §4.6.1-6). Saklı karar yine uygulanır. (c) Saklı
-/// karar (<c>normal</c> dışı) adımın dosyasına (bu koşunun bağı, yoksa adımın en yeni bağı)
-/// <see cref="ShipmentDecisionCore.ApplyAsync"/>'le uygulanır; dosya kargolanmışsa yazılmaz. Çekirdek koştuysa
+/// karar (<c>normal</c> dışı) adımın açık dosyasına (bu koşunun bağı, yoksa adımın kurduğu bağların açık dosyalarının en yenisi)
+/// <see cref="ShipmentDecisionCore.ApplyAsync"/>'le uygulanır. Adımın açık dosyası kalmadıysa (masaüstü bu arada kargoladı ya da
+/// alıcı ödemeli yaptı) karar (a)'daki gibi düşer: kapanmış dosya saklı kararla yeniden açılmaz, masaüstünün sonraki kararı ezilmez;
+/// bağlanacak sipariş kalsaydı da karar kapanmış dosyaya değil, bağla birlikte yeni dosyaya inerdi. Çekirdek koştuysa
 /// <c>ShipmentDecisionApplied {decision, effects}</c> yazılır: etkiler
 /// kapsamın izlediği dosyalardan, SaveChanges'ten önce (<see cref="ShipmentDecisionEffects.Collect"/>; bu koşunun bağı dahil;
 /// Karar 17 a). Koşucu <c>ShipmentDecided</c> yazmaz. (d) Eşik: karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
@@ -275,8 +277,13 @@ public sealed class PaymentShipmentStepRunner(
             // (b) bu koşunun bağları kaydedildikten sonra okunur (aşağıda): iptal edilip düşen sipariş varsa.
             cancelled = lines.Dropped.Any(l => l.Verdict == ShippingOrderVerdict.Cancelled);
 
+            // (c) Saklı kararın dosyası: bu koşunun bağı, yoksa adımın kurduğu bağların açık dosyası. Açık dosyası kalmamış adımda (a)'daki
+            // gibi düşer: kapanmış dosya saklı kararla yeniden açılmaz, Bound adımda kalsa uygulanmış karar okunurdu (Karar 13).
             var file = target ?? NewestOwnFile(lines.Own, bondFiles);
-            if (file is not null) statusChanged = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+            if (file is not null)
+                statusChanged = await ApplyStoredDecisionAsync(scope, step, customer, file, now, ct);
+            else
+                step.Decision = null;
 
             var settings = await LicenseShippingSettingsStore.ReadAsync(db, licenseId, ct);
             var poolFiles = file is null ? open : open.Append(file);
@@ -428,11 +435,14 @@ public sealed class PaymentShipmentStepRunner(
         row.BoundShipmentId is not null && row.BoundShipmentId == order.ShipmentId
         && row.BoundSetAt is not null && row.BoundSetAt == order.ShipmentSetAt;
 
-    /// <summary>Adımın en yeni bağının dosyası (bu koşuda bağlanan yoksa saklı kararın ve eşiğin dosyası).</summary>
+    /// <summary>Adımın kurduğu bağların açık dosyalarının en yenisi (bu koşuda bağlanan yoksa saklı kararın ve eşiğin dosyası).
+    /// Kargolanmış ya da alıcı ödemeli dosya hedef olmaz (<see cref="SettledFile"/>'ın kuralı): masaüstünün kapattığı dosyayı saklı
+    /// karar yeniden açmaz.</summary>
     private static Shipment? NewestOwnFile(IEnumerable<Line> own, IReadOnlyDictionary<Guid, Shipment> files) =>
         SalesCommandScope.NewestFirst(own
                 .Select(l => files.GetValueOrDefault(l.Order!.ShipmentId!.Value))
                 .OfType<Shipment>()
+                .Where(IsOpen)
                 .DistinctBy(s => s.Id))
             .FirstOrDefault();
 
@@ -446,15 +456,16 @@ public sealed class PaymentShipmentStepRunner(
     }
 
     /// <summary>
-    /// Saklı kararı dosyaya uygular (sınıf özeti, "Yeni hâl" c): kararsız ya da <c>normal</c> adımda ve kargolanmış dosyada yazım yok.
+    /// Saklı kararı açık dosyaya uygular (sınıf özeti, "Yeni hâl" c): kararsız ya da <c>normal</c> adımda yazım yok. Dosyayı çağıran
+    /// seçer, yalnız açık olanı (<see cref="SettledFile"/>, <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran
+    /// düşürür. Açık olmayan dosyada yazmamak savunmadır: kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı.
     /// Çekirdek koşunca <c>ShipmentDecisionApplied {decision, effects}</c>: etkiler kapsamın izlediği dosyalardan, SaveChanges'ten önce
     /// (Karar 17 a). Bir dosyanın durumu değiştiyse müşteriyi döner (commit sonrası etiket kuralı).
     /// </summary>
     private async Task<string?> ApplyStoredDecisionAsync(
         SalesCommandScope scope, PaymentShipmentStep step, string customer, Shipment file, DateTimeOffset now, CancellationToken ct)
     {
-        if (step.Decision is not { } decision || decision == PaymentShipmentStepDecision.Normal
-            || file.Status == ShipmentStatus.Shipped)
+        if (step.Decision is not { } decision || decision == PaymentShipmentStepDecision.Normal || !IsOpen(file))
             return null;
 
         var wire = PaymentShipmentStepRules.Wire(decision);

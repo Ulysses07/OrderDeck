@@ -682,15 +682,21 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     }
 
     /// <summary>
-    /// Önceki koşunun kurduğu bağ adımın bağıdır; bu koşuda bağ yoksa saklı kararın dosyası odur (sınıf özeti, "Yeni hâl" c):
-    /// <c>SessionLive</c> koşusu A'yı P'ye bağlar, saklı <c>hold</c> bekler. Devirden önce B başka yoldan bağlanır (sonra kargolanır)
-    /// ya da onaydan önceki iptali sonradan gelir. İkinci koşuda bağlanacak sipariş kalmaz: A'nın satırı adımın bağıdır (siparişin bağı
-    /// satırınkine eşit), düşen sayılmaz; adım <c>NothingToBind</c> olmaz, <c>Bound</c>, <c>hold</c> P'ye bir kez uygulanır.
+    /// Önceki koşunun kurduğu bağ adımın bağıdır; bu koşuda bağ yoksa saklı kararın dosyası onun açık dosyasıdır (sınıf özeti, "Yeni
+    /// hâl" c): <c>SessionLive</c> koşusu A'yı P'ye bağlar, saklı <c>hold</c> bekler. Devirden önce B başka yoldan bağlanır (sonra
+    /// kargolanır) ya da onaydan önceki iptali sonradan gelir. İkinci koşuda bağlanacak sipariş kalmaz: A'nın satırı adımın bağıdır
+    /// (siparişin bağı satırınkine eşit), düşen sayılmaz; adım <c>NothingToBind</c> olmaz, <c>Bound</c>, <c>hold</c> P'ye bir kez
+    /// uygulanır. P bu arada masaüstünde kapandıysa (<c>recipient-pays</c> ya da <c>ship-now</c>) karar uygulanmaz, düşer ("Yeni hâl"
+    /// a'nın kuralı): kapanmış dosya saklı kararla yeniden açılmaz, masaüstünün sonraki kararı ezilmez; B bağlanabilir kalsaydı da karar
+    /// P'ye inmezdi, bağla birlikte yeni dosyaya giderdi
+    /// (<see cref="Kismen_baglanan_adimin_dosyasi_kapaninca_kalan_yeni_dosyaya_baglanir"/>).
     /// </summary>
     [Theory]
     [InlineData("başka yoldan bağlandı")]
     [InlineData("onaydan önce iptal")]
-    public async Task Bu_kosuda_bag_yoksa_saklanan_karar_adimin_onceki_baginin_dosyasina_uygulanir(string vaka)
+    [InlineData("recipient-pays")]
+    [InlineData("ship-now")]
+    public async Task Bu_kosuda_bag_yoksa_saklanan_karar_adimin_onceki_baginin_acik_dosyasina_uygulanir_yoksa_duser(string vaka)
     {
         var kit = await Kit.CreateAsync(_factory);
         var customer = RunnerSeed.NewCustomer();
@@ -706,6 +712,10 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
             });
         (await RunAsync(stepId)).Should().Be(StepRunOutcome.Waiting, "ön koşul: A P'ye bağlandı, B devri bekliyor");
         var file = (await kit.OrderAsync(handed.Id)).ShipmentId!.Value;
+        var closed = vaka is "recipient-pays" or "ship-now";
+        if (closed)
+            (await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), file, vaka, (await kit.ShipmentAsync(file)).Version)))
+                .StatusCode.Should().Be(System.Net.HttpStatusCode.OK, "ön koşul: masaüstü P'yi kart kararından sonra kapatır");
         if (vaka == "başka yoldan bağlandı")
         {
             var shipped = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Shipped, Kit.StartedAt.AddHours(1));
@@ -716,14 +726,32 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
             var created = (await RunnerSeed.LoadStepAsync(kit, stepId)).CreatedAt;
             await RunnerSeed.CancelAsync(kit, waiting.Id, created.AddMinutes(-30), stamped: true);
         }
+        var before = await kit.ShipmentAsync(file);
+        if (closed)
+            before.Status.Should().Be(vaka == "ship-now" ? ShipmentStatus.Shipped : ShipmentStatus.RecipientPays, "ön koşul");
         await RunnerSeed.ReleaseAsync(kit, live);
 
         (await RunAsync(stepId)).Should().Be(StepRunOutcome.Bound, vaka);
 
         var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        var events = await RunnerSeed.EventsAsync(kit, stepId);
+        var second = RunnerSeed.BoundOf(events.Where(e => e.Action == BankDecisionActions.ShipmentBound).MaxBy(e => e.CreatedAt)!);
+        (second.ShipmentId, second.Bound, second.Live).Should().Be(((Guid?)null, 0, 0), vaka);
+        second.Dropped.Should().Equal(
+            new Dictionary<string, int> { [vaka == "başka yoldan bağlandı" ? "boundelsewhere" : "cancelled"] = 1 },
+            $"{vaka}: A adımın bağıdır, düşen sayılmaz");
+        if (closed)
+        {
+            (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(new { before.Status, before.HeldAt, before.CommandedAt },
+                $"{vaka}: masaüstünün kapattığı dosyaya dokunulmaz, saklı kararla yeniden açılmaz");
+            events.Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka);
+            (step.State, step.Reason, step.Decision).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null,
+                (PaymentShipmentStepDecision?)null), $"{vaka}: adımın açık dosyası kalmadı, saklı karar uygulanmadan düşer");
+            return;
+        }
+
         (step.State, step.Reason, step.Decision).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null,
             (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Hold), $"{vaka}: A'nın satırı adımın bağı, NothingToBind değil");
-        var events = await RunnerSeed.EventsAsync(kit, stepId);
         var applied = events.Should().ContainSingle(e => e.Action == BankDecisionActions.ShipmentDecisionApplied, vaka).Subject;
         (await kit.ShipmentAsync(file)).Should().BeEquivalentTo(
             new
@@ -733,11 +761,6 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
                 CommandedAt = (DateTimeOffset?)applied.CreatedAt,
             },
             $"{vaka}: hold adımın önceki bağının dosyasına uygulanır");
-        var second = RunnerSeed.BoundOf(events.Where(e => e.Action == BankDecisionActions.ShipmentBound).MaxBy(e => e.CreatedAt)!);
-        (second.ShipmentId, second.Bound, second.Live).Should().Be(((Guid?)null, 0, 0), vaka);
-        second.Dropped.Should().Equal(
-            new Dictionary<string, int> { [vaka == "başka yoldan bağlandı" ? "boundelsewhere" : "cancelled"] = 1 },
-            $"{vaka}: A adımın bağıdır, düşen sayılmaz");
     }
 
     /// <summary>
