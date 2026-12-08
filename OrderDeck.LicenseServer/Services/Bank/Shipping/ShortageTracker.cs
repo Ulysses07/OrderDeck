@@ -34,15 +34,18 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// dekont onayının tahsisi; <see cref="LiftOnAllocationAsync"/>, aynı SaveChanges: kalan adımın kişisinin jetondan sonraki okumasının
 /// birim kalanına bu yazımın kaydedilmemiş tahsisi eklenerek; çağıranın ödeme öncesi okuması yalnız aday ödemeleri seçer), 5 dakikalık
 /// iş (<see cref="LiftSettledAsync"/>: kümenin değişmesi, iptal ve fiyat indirimi; ödeme başına bir okuma) ve <c>decide</c> (Karar 20,
-/// Görev 11; <see cref="LiftIfSettledAsync"/>). Kalkınca öbür nedenler
-/// yeniden bakılır: alıcı-öder sorusu tutarsa (<see cref="PaymentShipmentSteps.RecipientPaysQuestionAsync"/>, lisansın bugünkü ayarıyla)
-/// adım <c>RecipientPays</c> ile sorulur (bağlıysa <c>BoundNeedsDecision</c>, değilse <c>NeedsDecision</c>); yoksa bağlı adım
+/// Görev 11; <see cref="LiftIfSettledAsync"/>). Kalkınca öbür nedenler yeniden bakılır: alıcı-öder sorusu tutarsa
+/// (<see cref="PaymentShipmentSteps.RecipientPaysQuestionAsync"/>, lisansın bugünkü ayarıyla) adım <c>RecipientPays</c> ile sorulur:
+/// bağsızsa <c>NeedsDecision</c>, bağlıysa yalnız dosyası açıkken <c>BoundNeedsDecision</c> ((d)'nin dosya koşulu). Yoksa bağlı adım
 /// koşucunun (d) kuralıyla (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; adımın dosyası açık, havuz müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları, ayar ve havuz kilitsiz okunur, yalnız soru doğurur) <c>Bound</c> ya da
 /// <c>BoundNeedsDecision(Threshold)</c>; bağsız adım <c>Waiting</c>, sıradaki deneme ve hâl anı kaldırmanın anı (tetik çağıranındır).
 /// "Bağlı" adım hâlidir: <c>Bound</c>/<c>BoundNeedsDecision</c> (kalan ödemesiyle bağlı, satırları bağsız adım dahil). Koşucu
 /// <c>Bound</c> adımı işlemez, eşik burada sorulmazsa kaybolurdu; bağlı adımı <c>Waiting</c>'e döndürmek ise uygulanmış kararı saklı
-/// sanıp yeniden uygulatırdı (Karar 13).</para>
+/// sanıp yeniden uygulatırdı (Karar 13). Bağlı adımın sorusu dosyasınındır: kapanmış (alıcı ödemeli ya da kargolanmış) dosyaya karar
+/// uygulanamaz, alıcı-öder orada sorulmaz (geri almanın yeniden sorması yalnız kargolanmış dosyayı atlar: alıcı ödemeli dosyalı adım da
+/// buraya gelir). Kalıntı: soru açıkken dosya sonradan kapanırsa 5 dakikalık işin kapanış kuralı onu kaldırmaz (o kural
+/// <c>Threshold</c> ve <c>Shortage</c> içindir, Görev 7); soru kart kararına dek bekler.</para>
 ///
 /// <para><b>Saklı karar da düşer (Karar 19; Görev 6 karşı denetiminin F1'i).</b> <c>Waiting</c>/<c>SessionLive</c> adımda saklanmış
 /// karar <c>Shortage</c>'a verilmişse (adımın son <c>ShipmentDecided</c> olayının <c>ReasonCode</c>'u <c>Shortage</c>: kart kararı
@@ -244,7 +247,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>
     /// Kalkan <c>Shortage</c>'tan sonra alıcı-öder sorusu tutuyor mu (sınıf özeti, "Kalkma"; koşucu saklı kararı düşürdükten sonra
-    /// "kalkınca" dalında sorar): adımın kişisi ve ödemenin birimleriyle, lisansın bugünkü ayarıyla. Kişi yoksa hayır. Yazmaz.
+    /// "kalkınca" dalında sorar): adımın kişisi ve ödemenin birimleriyle, lisansın bugünkü ayarıyla. Kişi yoksa hayır. Dosyaya bakmaz:
+    /// bağlı adımda sorunun yalnız açık dosyada sorulması çağıranındır (koşucunun verdiği dosya açıktır). Yazmaz.
     /// </summary>
     /// <param name="step">Adım.</param>
     /// <param name="now">Okumanın anı.</param>
@@ -258,8 +262,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         return await PaymentShipmentSteps.RecipientPaysQuestionAsync(db, step.LicenseId, person, units.Units, settings, ct);
     }
 
-    /// <summary>Kalkan adımların yeni hâli (sınıf özeti, "Kalkma"): alıcı-öder sorusu, yoksa bağlı adımda (d), bağsız adımda
-    /// <c>Waiting</c>; hâl anı, jeton + 1, olay.</summary>
+    /// <summary>Kalkan adımların yeni hâli (sınıf özeti, "Kalkma"): alıcı-öder sorusu (bağlı adımda yalnız dosyası açıkken), yoksa
+    /// bağlı adımda (d), bağsız adımda <c>Waiting</c>; hâl anı, jeton + 1, olay.</summary>
     private async Task LiftAsync(IReadOnlyList<PaymentShipmentStep> steps, PersonExpectations person, PaymentUnits units,
         DateTimeOffset now, CancellationToken ct)
     {
@@ -270,7 +274,11 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         {
             var (fromState, fromReason) = (step.State, step.Reason);
             var bound = step.State == PaymentShipmentStepState.BoundNeedsDecision;
-            if (recipientPays)
+            // Bağlı adımın sorusu dosyasınındır: kapanmış (alıcı ödemeli ya da kargolanmış) dosyaya karar uygulanamaz; alıcı-öder de
+            // (d) gibi yalnız açık dosyada sorulur.
+            var file = bound ? await StepFileAsync(step, ct) : null;
+            var fileOpen = file is not null && IsOpen(file);
+            if (recipientPays && (!bound || fileOpen))
             {
                 step.State = bound ? PaymentShipmentStepState.BoundNeedsDecision : PaymentShipmentStepState.NeedsDecision;
                 step.Reason = PaymentShipmentStepReason.RecipientPays;
@@ -278,9 +286,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             }
             else if (bound)
             {
-                var file = await StepFileAsync(step, ct);
-                var asks = PaymentShipmentStepRules.AsksThreshold(step.Decision, file is not null && IsOpen(file),
-                    await PoolAsync(step, file, ct), settings);
+                var asks = PaymentShipmentStepRules.AsksThreshold(step.Decision, fileOpen, await PoolAsync(step, file, ct), settings);
                 step.State = asks ? PaymentShipmentStepState.BoundNeedsDecision : PaymentShipmentStepState.Bound;
                 step.Reason = asks ? PaymentShipmentStepReason.Threshold : null;
                 step.NextAttemptAt = null;

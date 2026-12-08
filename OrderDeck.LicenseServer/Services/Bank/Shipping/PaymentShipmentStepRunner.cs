@@ -877,7 +877,10 @@ public sealed class PaymentShipmentStepRunner(
     /// <summary>
     /// Kalkan <c>Shortage</c>'ın "kalkınca" dalı (Karar 19; sınıf özeti, "Yeni hâl"): saklı karar düştükten sonra öbür nedenler yeniden
     /// bakılır, alıcı-öder sorusu tutarsa <c>BoundNeedsDecision(RecipientPays)</c> (<see cref="ShortageTracker.AsksRecipientPaysAsync"/>);
-    /// yoksa (d) eşik, verilen dosyayla (kalan ödemesinde kümenin dosyası, <see cref="SettledFile"/>; değilse adımın dosyası).
+    /// yoksa (d) eşik, verilen dosyayla (kalan ödemesinde kümenin dosyası, <see cref="SettledFile"/>; değilse adımın dosyası). Dosya iki
+    /// çağıranda da açıktır (<see cref="SettledFile"/> ve <see cref="NewestOwnFile"/> yalnız açık dosyayı, bu koşunun bağı açık dosyayı
+    /// verir; karar düştüğü için yazılmadı): alıcı-öder sorusu izleyicinin kuralındaki gibi yalnız açık dosyada sorulur
+    /// (<see cref="ShortageTracker"/>, "Kalkma").
     /// </summary>
     private async Task<(PaymentShipmentStepState State, PaymentShipmentStepReason? Reason)> AfterShortageLiftAsync(
         PaymentShipmentStep step, Shipment file, IEnumerable<Shipment> open, DateTimeOffset now, CancellationToken ct)

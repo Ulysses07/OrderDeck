@@ -51,9 +51,9 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// (<see cref="ShortageTracker.LiftSettledAsync"/>: kişi adımın asıl kaydının kişisi, birimler ödemenin adım satırlarının kayıtları;
 /// okunmayan birim bilinmiyor sayılır, soru kalkmaz). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
 /// koşunun vadeli taraması onu alır (tetik gerekmez). Kalkan bağlı adım koşucunun (d) kuralıyla <c>Bound</c> ya da
-/// <c>BoundNeedsDecision(Threshold)</c>; alıcı-öder sorusu yeniden bakılır. Olay <c>ShipmentStepChanged</c>
-/// (<c>cause: shortage-settled</c>). Kayıt ödeme başına kendi kaydıyla; jeton çakışması (eşzamanlı geri almanın koşulsuz yeniden
-/// sorması, "Evet"in kaldırması, kart kararı) hata sayılmaz, sonraki koşu taze okur.</para>
+/// <c>BoundNeedsDecision(Threshold)</c>; alıcı-öder sorusu yeniden bakılır (bağlı adımda yalnız dosyası açıkken). Olay
+/// <c>ShipmentStepChanged</c> (<c>cause: shortage-settled</c>). Kayıt ödeme başına kendi kaydıyla; jeton çakışması (eşzamanlı geri
+/// almanın koşulsuz yeniden sorması, "Evet"in kaldırması, kart kararı) hata sayılmaz, sonraki koşu taze okur.</para>
 ///
 /// <para><b>Hata yalıtımı</b> (<see cref="BankMatchSweepJob"/>'ın kalıbı): bir adımın hatası sıradakini bekletmez. Hata adımın
 /// Id'siyle loglanır (ilk <see cref="MaxReportedFailures"/>'i Error, gerisi Debug), sıradakine geçilir, sonda tek
