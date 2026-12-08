@@ -173,9 +173,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     }
 
     /// <summary>
-    /// Adımın kalanını yeniden okur (sınıf özeti; iş, <c>decide</c> ve koşucunun saklı karar uygulaması). Bekleyen <c>Shortage</c>
-    /// adımında kalan kapandıysa adım kalkar ("Kalkma"; olay yazılır). <c>Waiting</c> adımda yalnız <c>Shortage</c>'a verilmiş saklı
-    /// kararı boşaltır, hâli koşucu kurar ("Saklı karar da düşer"). Öbür adımlarda hiçbir şey yapmaz. İzlenen adıma yazar.
+    /// Adımın kalanını yeniden okur (sınıf özeti; <c>decide</c> ve koşucunun saklı karar uygulaması; 5 dakikalık iş ödeme başına
+    /// <see cref="LiftSettledAsync"/> ile). Bekleyen <c>Shortage</c> adımında kalan kapandıysa adım kalkar ("Kalkma"; olay yazılır).
+    /// <c>Waiting</c> adımda yalnız <c>Shortage</c>'a verilmiş saklı kararı boşaltır, hâli koşucu kurar ("Saklı karar da düşer"). Öbür
+    /// adımlarda hiçbir şey yapmaz. İzlenen adıma yazar.
     /// </summary>
     /// <param name="tracked">İzlenen adım.</param>
     /// <param name="now">Okumanın ve yazımın anı.</param>
