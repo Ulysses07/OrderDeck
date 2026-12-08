@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
+using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -32,7 +33,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// kuralıyla <c>Unmatched</c>; IBAN (öğretilen silinir, tazelenen geri çekilir, <c>Disputed</c>, <c>Shared</c> ve
 /// <c>LearnedFrom</c> kalır); tahsisler <c>ReversedAt</c> ve kapsam jetonları; kargo adımları <c>Reverting</c> ve yanıtın kargo
 /// alanları; bağ kaldırma (dekont gap'e, onayı kalır, <c>Disputed</c> yok; üç <c>ClosedByReceipt</c> yolunda); commit sonrası
-/// <c>PaymentRejected</c> etiketi; personelin 48 saat penceresi; aynı <c>requestId</c>; geri almadan sonra başka müşteriye n+1;
+/// <c>PaymentRejected</c> etiketi ve <c>Reverting</c> adımların koşucu tetiği (S3d planı Görev 8, Karar 7); personelin 48 saat
+/// penceresi; aynı <c>requestId</c>; geri almadan sonra başka müşteriye n+1;
 /// silinmiş müşterinin banka onayı. Hareketi silinmiş onay (S3b planı Görev 13, Karar 15; tasarım §11.2, §13): hareketi üretimin
 /// silme yolları (saklama işi, hesap reddi, "Kaldır ve sil"; işlerin kodu değişmez, test yalnız senaryoyu kurar) siler, geri alma
 /// ödeme yolundan; öğretilen ve olayın <c>memoryId</c>'sindeki çift, kaybeden ve aynı <c>requestId</c>, <c>ClosedByReceipt</c> 404.
@@ -614,6 +616,78 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         details.Steps.Should().Equal(new[] { step.Id }, "olay geri alınan açık adımları taşır");
         (details.ShipmentDecisionKept, details.Shipped, details.RecipientPaysFlagSet).Should().Be(
             (expected.Kept, expected.Shipped, expected.FlagSet), $"{vaka}: olay yanıtın değerlerini taşır");
+    }
+
+    /// <summary>Kargo koşucusunun commit sonrası tetiği, geri almada (tasarım §4.6.1-4, §4.6.5; S3d planı Görev 8, Karar 7): onayın
+    /// geri alınması <c>Reverting</c> yaptığı adımları commit'ten sonra tek Hangfire işine (<c>PaymentShipmentStepJob.RunStepsAsync</c>,
+    /// adım Id'leriyle) kuyruklar: kişinin IG ve TT satırının iki adımı tek, yeni işte ("Evet"in tetiğinin işinin yanında); "Evet"te
+    /// kuyruğa girmeyen karar bekleyen adım (<c>NeedsDecision</c>: istek seçilmedi) da geri almada koşucuya gider. Yinelenen istek
+    /// (aynı <c>requestId</c>, ilk yanıt) yeniden kuyruğa almaz; bağ kaldırma (<c>ClosedByReceipt</c>: adıma dokunmaz, S3b Karar 14)
+    /// iş kuyruklamaz, boş iş de. "Evet"teki ikizi
+    /// <see cref="BankConfirmTests.Evet_commit_sonrasi_nedensiz_adimlari_kuyruga_alir_yinelenen_istekte_ve_NeedsDecisionda_almaz"/>.</summary>
+    [Fact]
+    public async Task Geri_alma_commit_sonrasi_Reverting_adimlari_kuyruga_alir_yinelenen_istekte_ve_bag_kaldirmada_almaz()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = await AddCustomerAsync(license, "instagram", c => c.GroupId = group);
+        var tt = await AddCustomerAsync(license, "tiktok", c => c.GroupId = group);
+        var stream = await AddStreamAsync(license, now.AddHours(-6));
+        var igOrder = await AddOrderAsync(license, ig, stream, 100m);
+        var ttOrder = await AddOrderAsync(license, tt, stream, 150m);
+        var lease = await AddRecordAsync(license, ig, SessionScope(stream), [igOrder, ttOrder], now.AddHours(-5), members: [ig, tt]);
+        var selected = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-3), 250m);
+        var unselected = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2));
+        await ConfirmOkAsync(tenant.Client, selected.Id, ConfirmBody(ig, 1, requests: [new RecordToken(lease, 1)]));
+        await ConfirmOkAsync(tenant.Client, unselected.Id, ConfirmBody(ig, 1));
+        var selectedPayment = (await BankPaymentsAsync(selected.Id)).Single();
+        var unselectedPayment = (await BankPaymentsAsync(unselected.Id)).Single();
+        var steps = await StepsAsync(selectedPayment.Id);
+        steps.Select(s => (s.State, s.Reason)).Should().Equal(
+            new[] { (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null),
+                (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null) },
+            "ön koşul: IG ve TT satırının iki nedensiz adımı");
+        var ids = steps.Select(s => s.Id).ToList();
+        var asking = (await StepsAsync(unselectedPayment.Id)).Should().ContainSingle().Subject;
+        (asking.State, asking.Reason).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown), "ön koşul");
+        StepRuns(ids).Should().ContainSingle("ön koşul: Evet'in tetiği nedensiz adımları bir kez kuyruğa aldı");
+        StepRuns([asking.Id]).Should().BeEmpty("ön koşul: karar bekleyen adım Evet'te kuyruğa girmez");
+        var requestId = Guid.NewGuid();
+
+        var first = await RevertOkAsync(tenant.Client, selected.Id, RevertBody("wrong-customer", 2, requestId));
+        await RevertOkAsync(tenant.Client, unselected.Id, RevertBody("other", 2));
+
+        (await StepsAsync(selectedPayment.Id)).Concat(await StepsAsync(unselectedPayment.Id)).Select(s => s.State)
+            .Should().OnlyContain(s => s == PaymentShipmentStepState.Reverting, "ön koşul: geri alma adımları Reverting yaptı");
+        var runs = StepRuns(ids);
+        runs.Should().HaveCount(2, "geri alma Evet'in işinin yanına tek iş ekler");
+        runs.Should().AllSatisfy(r => r.Should().BeEquivalentTo(ids, "Reverting adımların ikisi de aynı işte"));
+        StepRuns([asking.Id]).Should().ContainSingle("karar bekleyen adım da Reverting olur ve koşucuya gider")
+            .Which.Should().Equal(asking.Id);
+
+        (await RevertOkAsync(tenant.Client, selected.Id, RevertBody("wrong-customer", 2, requestId)))
+            .Should().Be(first, "yinelenen istek ilk yanıtı alır");
+        StepRuns(ids).Should().HaveCount(2, "yinelenen istek yeniden kuyruğa almaz");
+
+        var linkedCustomer = await AddCustomerAsync(license);
+        var linked = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1),
+            row: m => Propose(m, linkedCustomer));
+        var receipt = await AddReceiptAsync(license, PaymentStatus.Approved, now.AddHours(-2), customer: linkedCustomer);
+        await ConfirmOkAsync(tenant.Client, linked.Id,
+            ConfirmBody(linkedCustomer, 1, receipt: receipt.Id, receiptStatus: "approved"));
+        (await RowAsync(linked.Id)).Decision.Should().Be(PaymentMatchDecision.ClosedByReceipt, "ön koşul: Bu dekontun havalesi");
+        var licenseSteps = await WithDbAsync(db => db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => s.LicenseId == license).Select(s => s.Id).ToListAsync());
+        var runsBefore = StepRuns(licenseSteps).Count;
+
+        (await RevertOkAsync(tenant.Client, linked.Id, RevertBody("other", 2)))
+            .Should().Be(new BankRevertResultDto("unmatched", 3, "approved", false, false, false), "ön koşul: bağ kaldırma");
+
+        StepRuns(licenseSteps).Should().HaveCount(runsBefore, "bağ kaldırma adıma dokunmaz, iş kuyruklamaz");
     }
 
     /// <summary>Bağ kaldırma (tasarım §11.3; Karar 14), "Bu dekontun havalesi" ile kapanmış satırda: havale <c>Unmatched</c> (decline
@@ -1678,10 +1752,10 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
     private Task<Guid> AddLeaseAsync(Guid license, Guid customer, Guid stream, IReadOnlyList<Guid> orders, DateTimeOffset at) =>
         AddRecordAsync(license, customer, SessionScope(stream), orders, at);
 
-    /// <summary>Kira kaydı (kaydeder): sahip <paramref name="owner"/> tek üye; istekte kargo kapalı, istenen Σ fiyat (sipariş yoksa
-    /// 100), istekteki fiyatlar siparişlerin bugünkü fiyatı; sürüm 1, hâl <paramref name="state"/>.</summary>
+    /// <summary>Kira kaydı (kaydeder): sahip <paramref name="owner"/>, üyeler verilmezse yalnız sahip; istekte kargo kapalı, istenen
+    /// Σ fiyat (sipariş yoksa 100), istekteki fiyatlar siparişlerin bugünkü fiyatı; sürüm 1, hâl <paramref name="state"/>.</summary>
     private async Task<Guid> AddRecordAsync(Guid license, Guid owner, string scope, IReadOnlyList<Guid> orders, DateTimeOffset at,
-        PaymentRequestState state = PaymentRequestState.Delivered)
+        PaymentRequestState state = PaymentRequestState.Delivered, IReadOnlyList<Guid>? members = null)
     {
         var id = Guid.NewGuid();
         var hex = owner.ToString("N");
@@ -1698,7 +1772,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
                 Version = 1, ProductTotal = total, TotalBeforeBalance = total, NetAmount = total, AppliedAmount = 0m,
                 FullyFromBalance = false, RecipientPaysAtRequest = false,
                 LeaseUntil = at + PaymentRequestLeaseService.LeaseDuration, FinishedAt = at.AddMinutes(1),
-                Members = [new PaymentRequestMember { LicenseId = license, WpfCustomerId = hex, ScopeKey = scope }],
+                Members = (members ?? [owner])
+                    .Select(m => new PaymentRequestMember { LicenseId = license, WpfCustomerId = m.ToString("N"), ScopeKey = scope })
+                    .ToList(),
                 RecordOrders = orders
                     .Select(o => new PaymentRequestRecordOrder { LicenseId = license, OrderId = o, PriceAtRequest = prices[o] })
                     .ToList(),
@@ -1942,6 +2018,22 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         _factory.Push.SentToShoppers
             .Where(n => n.Data is { } data && data.TryGetValue("paymentId", out var id) && id == paymentId.ToString())
             .ToList();
+
+    /// <summary>Kuyruktaki kargo koşucusu işlerinin (<c>PaymentShipmentStepJob.RunStepsAsync</c>) adım Id'leri, iş başına bir dizi:
+    /// verilen adımlardan birini taşıyanlar ve boş diziler (tetik boş listeyi kuyruklamaz; boş iş adımsız geri almanın ya da bağ
+    /// kaldırmanın sızıntısı olurdu). Sınıfın öbür testlerinin işleri aynı depodadır (Hangfire sunucusu yok, iş koşmaz): adım
+    /// Id'leriyle ayrılır.</summary>
+    private List<Guid[]> StepRuns(IReadOnlyCollection<Guid> stepIds)
+    {
+        var monitoring = _factory.Services.GetRequiredService<JobStorage>().GetMonitoringApi();
+        return monitoring.EnqueuedJobs("default", 0, 1000)
+            .Select(j => j.Value.Job)
+            .Where(job => job is not null && job.Type == typeof(PaymentShipmentStepJob)
+                          && job.Method.Name == nameof(PaymentShipmentStepJob.RunStepsAsync))
+            .Select(job => (Guid[])job.Args[0])
+            .Where(ids => ids.Length == 0 || ids.Any(stepIds.Contains))
+            .ToList();
+    }
 
     /// <summary><c>Reverted</c> olayının <c>DetailsJson</c>'ı (S3b planı Görev 12; S3d planı Görev 8 <c>recipientPaysFlagSet</c>'i
     /// ekler): anahtarlar planın sırasıyla sabit.</summary>

@@ -11,7 +11,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// nedensiz <c>Waiting</c> adımlar) ve geri alma (<see cref="BankPaymentDecisionService.RevertAsync"/>: <c>Reverting</c> yapılan
 /// adımlar; S3d planı Görev 8).
 /// <para><b>Kuyruğa alınamazsa</b> (Hangfire deposu yazılamadı) hata yutulur ve günlüğe yazılır: karar commit edilmiştir, geri
-/// alınmaz; adım vadesi gelmiş <c>Waiting</c> olarak durur, 5 dakikalık iş (<see cref="PaymentShipmentStepJob.RunAsync"/>) onu alır.
+/// alınmaz; adım vadesi gelmiş <c>Waiting</c> ya da <c>Reverting</c> olarak durur, 5 dakikalık iş
+/// (<see cref="PaymentShipmentStepJob.RunAsync"/>) onu alır.
 /// Günlük yalnız sayı, adım Id'si, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir. Tür ve numara
 /// istemcinin sarmalayıcısından (<see cref="BackgroundJobClientException"/>) değil, sarılan nedenden okunur.</para>
 /// </summary>
