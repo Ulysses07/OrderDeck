@@ -51,8 +51,9 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
     /// banka satırı listede yok. <c>revertable</c> aynı sorgudur, role göre: yalnız 49 saatlik banka ödemesi olan lisansta personelde
     /// yanlış (boş liste okuma denetimi yazmaz), sahipte doğru. Satır dönen her sayfa tek <c>ListViewed</c> yazar (yalnız o sayfanın
     /// Id'leri). Banka ödemesinin öğesi: revizyon, karar, öneri ve katman satırdan; tutar, an ve maskeli açıklama hareketten; onay anı
-    /// <c>ApprovedAt</c>, kaynak <c>bankhuman</c>, onaylayan <c>owner</c>, ödeme, müşteri, hareket duruyor, kargo adımı <c>waiting</c>
-    /// (kümesiz onayın siparişsiz adımı). Ödemesiz kapanışın Onaylananlar alanları boş.</summary>
+    /// <c>ApprovedAt</c>, kaynak <c>bankhuman</c>, onaylayan <c>owner</c>, ödeme, müşteri, hareket duruyor, kargo adımı
+    /// <c>needsdecision</c> (kümesiz onayın siparişsiz adımı <c>OrderSetUnknown</c> ile doğar, S3d planı Görev 5; S3b'de
+    /// <c>waiting</c>). Ödemesiz kapanışın Onaylananlar alanları boş.</summary>
     [Fact]
     public async Task Approved_banka_odemeleri_ve_ClosedByReceipt_tek_imlecle()
     {
@@ -120,7 +121,7 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
             IbanMasked: null, Description: BankDescriptionMasker.Mask(tied[0].Description), DescriptionPurged: false,
             Proposal: customerRef, ManualCustomer: null, Layer: "usernameindescription", Candidates: [], AskReasons: [],
             Requests: null, DismissReason: null, DecidedAt: tieAt, ApprovalSource: "bankhuman", ApprovedBy: "owner",
-            PaymentId: bankPayment.Id, Customer: customerRef, TransactionDeleted: false, ShipmentState: "waiting"));
+            PaymentId: bankPayment.Id, Customer: customerRef, TransactionDeleted: false, ShipmentState: "needsdecision"));
         staffItems[0].Should().BeEquivalentTo(new
         {
             Id = c1.Id, DecisionRevision = (int?)1, Decision = "closedbyreceipt", DecidedAt = (DateTimeOffset?)c1At,
@@ -185,11 +186,11 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
                 Description: null, DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null, Candidates: [],
                 AskReasons: [], Requests: null, DismissReason: null, DecidedAt: approvedReceipt.ApprovedAt,
                 ApprovalSource: "bankhuman", ApprovedBy: "owner", PaymentId: receipt.Id, Customer: customerRef,
-                TransactionDeleted: true, ShipmentState: "waiting"),
+                TransactionDeleted: true, ShipmentState: "needsdecision"),
             new BankTransferItem(bankTx.Id, null, "approved", bank.Amount, bank.PaidAt, IbanMasked: null, Description: null,
                 DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [],
                 Requests: null, DismissReason: null, DecidedAt: bank.ApprovedAt, ApprovalSource: "bankhuman", ApprovedBy: "owner",
-                PaymentId: bank.Id, Customer: customerRef, TransactionDeleted: true, ShipmentState: "waiting"),
+                PaymentId: bank.Id, Customer: customerRef, TransactionDeleted: true, ShipmentState: "needsdecision"),
         }, o => o.WithStrictOrdering(), $"{yol}: hareketi silinmiş onay yalnız ödeme alanlarıyla, onay anı azalan");
         TxIdsOf((await ListViewedAsync(license)).Last()).Should().Equal(receiptTx.Id, bankTx.Id);
         (await CountAsync(tenant.Client)).Revertable.Should().BeTrue(yol);
@@ -343,7 +344,7 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
             new BankTransferItem(bankTx.Id, 2, "approved", 150m, bankTx.OccurredAt, IbanMasked: null, Description: null,
                 DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [],
                 Requests: null, DismissReason: null, DecidedAt: bank.ApprovedAt, ApprovalSource: "bankhuman", ApprovedBy: "owner",
-                PaymentId: bank.Id, Customer: customerRef, TransactionDeleted: false, ShipmentState: "waiting"),
+                PaymentId: bank.Id, Customer: customerRef, TransactionDeleted: false, ShipmentState: "needsdecision"),
         }, o => o.WithStrictOrdering(), $"{hal}: müşteri ve kaynak döner, açıklama ve maske yok");
         foreach (var leaked in new[] { iban, BankHasher.MaskIban(iban) })
             body.Should().NotContain(leaked, $"{hal}: hareket metni ve maskeli IBAN dönmez");

@@ -879,8 +879,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
     }
 
     /// <summary>Geri almadan sonra başka müşteriye onay (tasarım §11.2, §2.3, §4.6.3): satır <c>Unmatched</c>, yeni revizyonla "Evet"
-    /// geçer; yeni banka satırı <c>bank:{tx:N}:2</c> (geri alınmış satır n'e sayılır), yeni <c>Waiting</c> adım yeni ödemeyle; eski
-    /// satır <c>Rejected</c>, eski adım <c>Reverting</c> kalır.</summary>
+    /// geçer; yeni banka satırı <c>bank:{tx:N}:2</c> (geri alınmış satır n'e sayılır), yeni adım yeni ödemeyle (istek seçilmedi:
+    /// <c>NeedsDecision(OrderSetUnknown)</c>, S3d planı Görev 5; S3b'de <c>Waiting</c>); eski satır <c>Rejected</c>, eski adım
+    /// <c>Reverting</c> kalır.</summary>
     [Fact]
     public async Task Geri_al_sonra_baska_musteriye_onay_n_arti_bir_yeni_adim()
     {
@@ -920,7 +921,9 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         }, "eski adım Reverting kalır");
         (await StepsAsync(second.Id)).Should().ContainSingle().Which.Should().BeEquivalentTo(new
         {
-            State = PaymentShipmentStepState.Waiting, CustomerKey = rightCustomer.ToString("N"),
+            State = PaymentShipmentStepState.NeedsDecision,
+            Reason = (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown,
+            CustomerKey = rightCustomer.ToString("N"),
         }, "yeni adım yeni ödemeyle");
     }
 

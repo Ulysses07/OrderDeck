@@ -260,9 +260,10 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
     }
 
     /// <summary>(4) Geri alınan "Evet" dekontunun adımı <c>Reverting</c>'te beklerken (koşucu bağı henüz çözmedi, S3d) aynı dekonta yeniden
-    /// "Bu dekontu onayla": aynı ödeme ve müşteri satırına yeni <c>Waiting</c> adım yazılır. Tekil adım indeksi
-    /// (<c>UX_PaymentShipmentSteps_Open</c>) <c>Reverting</c>'i süzer: geri alma adımı gerçekten <c>Reverting</c> yazmasaydı yeni adım
-    /// 2601 ile düşer, "Evet" 409 <c>stale</c> alırdı.</summary>
+    /// "Bu dekontu onayla": aynı ödeme ve müşteri satırına yeni açık adım yazılır (istek seçilmedi: <c>NeedsDecision(OrderSetUnknown)</c>,
+    /// S3d planı Görev 5; S3b'de <c>Waiting</c>). Tekil adım indeksi (<c>UX_PaymentShipmentSteps_Open</c>) <c>Reverting</c>'i süzer,
+    /// <c>NeedsDecision</c>'ı süzmez: geri alma adımı gerçekten <c>Reverting</c> yazmasaydı yeni adım 2601 ile düşer, "Evet" 409
+    /// <c>stale</c> alırdı.</summary>
     [Fact]
     public async Task Reverting_surerken_ayni_dekonta_Evet_yeni_adim()
     {
@@ -289,8 +290,9 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
         steps.Should().HaveCount(2);
         steps.Single(x => x.Id == firstStep.Id).State.Should().Be(PaymentShipmentStepState.Reverting, "eski adım bekler");
         var fresh = steps.Single(x => x.Id != firstStep.Id);
-        (fresh.State, fresh.PaymentId, fresh.CustomerKey).Should().Be(
-            (PaymentShipmentStepState.Waiting, receipt.Id, firstStep.CustomerKey), "aynı ödeme ve müşteri satırına yeni adım");
+        (fresh.State, fresh.Reason, fresh.PaymentId, fresh.CustomerKey).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown, receipt.Id,
+                firstStep.CustomerKey), "aynı ödeme ve müşteri satırına yeni açık adım");
         (await PaymentAsync(receipt.Id)).Status.Should().Be(PaymentStatus.Approved);
     }
 
