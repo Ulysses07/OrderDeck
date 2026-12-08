@@ -38,7 +38,9 @@ public sealed record ShippingStepListDto(IReadOnlyList<ShippingStepItemDto> Item
 /// <c>normal</c>, <c>hold</c>, <c>recipient-pays</c> (seçimli nedende boş seçimin tek kararı <c>normal</c>'dir, kart uygular);
 /// <c>Waiting</c> ve <c>Reverting</c> adımda boş (<c>decide</c> 409 <c>stale</c>).</param>
 /// <param name="Debt">Seçimin okuma anındaki güncel borcu (Karar 5'in hesabı: onayda seçilen kayıtların birim kalanları, ödemenin kendi
-/// tahsisi düşülmüş; 500 + 80'e 500 ⇒ 80). Seçimli nedende, boş seçimde ve birimi okunmayan seçimde boş.</param>
+/// tahsisi düşülmüş; 500 + 80'e 500 ⇒ 80). Seçimli nedende, boş seçimde, GUID'siz yerel müşteride (kişi yok), hiçbir birime
+/// bağlanamayan seçili kayıtta (okunmayan birim), <c>session:</c> olmayan birimde (<c>cumulative</c>/<c>legacy</c>) ve kalanı
+/// bilinmeyen birimde boş: borç bilinmiyor (kural <c>ShippingStepReader</c> özetinin "Kartın girdileri"nde).</param>
 /// <param name="Pool">Müşteri satırının havuzu (koşucunun eşik kuralının girdisi): açık (<c>Pending</c>/<c>Held</c>) dosyalarının
 /// tutarı, adımın açık dosyası dahil.</param>
 /// <param name="StateChangedAt">Hâlin son değiştiği an (sıra anahtarı).</param>

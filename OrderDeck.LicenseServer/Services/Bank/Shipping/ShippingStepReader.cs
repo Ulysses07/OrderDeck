@@ -43,9 +43,9 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// kalanlarıyla <see cref="PaymentExpectationMath.CurrentDebt"/>; kalan ödemenin kendi tahsisi düşülmüş hâlidir (500 + 80'e 500 ⇒ 80;
 /// aynı kapsamdan yeniden istenince de 80). Liste ile <c>Shortage</c> izleyicisi aynı birimi ve aynı kalanı okur: izleyici soruyu
 /// açık tutarken liste borcu bilinmiyor demez. Kişi başına bir okuma ve bir birim haritası (bindirmesiz: kaydedilmemiş değişiklik yok).
-/// Seçimli nedende, boş seçimde, hiçbir birime bağlanamayan seçili kayıtta (Karar 19'un okunmayan birimi: okuyucunun 20 kapsam ve süre
-/// sınırının dışı; Birleştir/Ayır kapsamının okunmayan kaydı, başka kişinin kaydı), <c>session:</c> olmayan birimde
-/// (<c>cumulative</c>/<c>legacy</c>) ve kalanı bilinmeyen birimde boş: borç bilinmiyor. Görev 9'un
+/// Seçimli nedende, boş seçimde, GUID'siz yerel müşteride (kişi yok), hiçbir birime bağlanamayan seçili kayıtta (Karar 19'un okunmayan
+/// birimi: okuyucunun 20 kapsam ve süre sınırının dışı; Birleştir/Ayır kapsamının okunmayan kaydı, başka kişinin kaydı),
+/// <c>session:</c> olmayan birimde (<c>cumulative</c>/<c>legacy</c>) ve kalanı bilinmeyen birimde boş: borç bilinmiyor. Görev 9'un
 /// <c>BoundNeedsDecision(RecipientPays)</c>'i doğumdaki <c>RecipientPays</c>'in kuralıyla aynıdır.</para>
 /// </summary>
 public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver customerIds, PaymentExpectationReader expectations)
