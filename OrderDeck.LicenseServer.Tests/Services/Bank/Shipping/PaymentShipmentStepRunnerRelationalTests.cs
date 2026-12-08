@@ -3,9 +3,13 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Bank.Shipping;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -18,7 +22,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// 11): koşucunun sorguları SQL'e çevrilir ve müşteri değeri sorguya parametreyle girer (adımın <c>CustomerKey</c>'i BIN2, siparişin ve
 /// dosyanın müşterisi varsayılan harmanda: SQL'de karşılaştırılsaydı 468); <c>ship</c> kilidi <c>attach-shipment</c>'ınkiyle aynı
 /// addadır, tutulan kilit koşucuyu bekletir. Bekleme <see cref="AppLockWaiterProbe"/> ile görülür, sabit süre yok; önce sonuç, en sonda
-/// bekleme iddia edilir. Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
+/// bekleme iddia edilir. Ön geçişten sonra commit eden banka geri alması (Görev 8 karşı denetiminin bulgu 1'i, RCSI açık): sıra
+/// <see cref="ReadQueryHook"/> ile, geri alma karar servisinin gerçek yolundan (<see cref="BankServiceGraph"/>; kitin lisansı banka
+/// kararına açılır). Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -28,6 +34,11 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     /// <summary>Probun üst sınırı: tam paketin yükü altında da koşucunun kilitte görülmesine yeter. Bekleme süresi iddia
     /// edilmez.</summary>
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    private static readonly BankActor OwnerAtPanel = new(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel);
+
+    /// <summary>Geçerli banka anahtarı (32 bayttan uzun), üretilir: bayraklı ve bağlantılı lisans <c>enabled</c> olur.</summary>
+    private readonly BankOptions _bank = new() { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
 
     private readonly SqlServerContainerFixture _sql;
     private string _connectionString = null!;
@@ -46,6 +57,7 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _factory.Hook.Before = null;
+        _factory.Queries.Disarm();
         _kit.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
@@ -179,23 +191,180 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         (await RunnerSeed.RemainingAsync(_factory, _kit, seeded.Customer, seeded.Record)).Should().Be(-50m);
     }
 
+    /// <summary>
+    /// Aynı müşteride önce <c>Reverting</c>'in kilit altındaki tamamlayıcısı (Görev 8 karşı denetiminin bulgu 1'i; §4.6.1-4, Karar 14):
+    /// koşucunun ön geçişi kilitten ve işlemden önce okur, banka yolunun geri alması (<see cref="PaymentShipmentSteps.Revert"/>)
+    /// <c>ship</c> kilidi almadan <c>Reverting</c> yazar. İki ödeme aynı kümeyi kapsar: P1'in ("Evet") adımı kümeyi bağlamış
+    /// (<c>Bound</c>); P2'nin adımı <c>Waiting</c> (saklı <c>hold</c>, deneme 1; ödemesinin kayda tahsisi var, geri alma onu
+    /// <c>Shortage</c> ile yeniden sormaz) ve kümesinin hepsi P1'in bağıyla düşer. P2'nin koşusu ön geçişten geçmiş ve kilidi almışken,
+    /// kalan ödemesi sorgusundan hemen önce P1'in onayı karar servisinin gerçek yolundan, ayrı bağlam ve işlemde geri alınır ve commit
+    /// edilir. Kalan ödemesi <c>Reverting</c> adımın bağını saymaz; yine de P2 <c>NothingToBind</c>'e düşmez: düşen siparişin bağı geri
+    /// alınan adımın satırının bağıdır, adım bekler (neden, saklı karar ve deneme sayısı değişmez, sıradaki deneme 4 dk sonra, jeton
+    /// + 1, olay yok). P1'in adımı koşunca bağ P2'ye geçer; P2'nin sonraki koşusu kendi bağıyla <c>Bound</c>, saklı karar dosyaya iner.
+    /// </summary>
+    [Fact]
+    public async Task Geri_alma_on_gecisten_sonra_commit_edilirse_adim_bos_karta_dusmez_bekler()
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        var customer = RunnerSeed.NewCustomer();
+        await EnableBankAsync(customer);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var first = await RunnerSeed.OrderAsync(_kit, session, customer, 100m);
+        var second = await RunnerSeed.OrderAsync(_kit, session, customer, 100m);
+        var record = await RunnerSeed.RequestAsync(_kit, customer, session, [first, second], fee: 0m, now.AddHours(-5));
+        var tx = await AwaitingAsync(200m, customer);
+        (await ConfirmAsync(tx, customer, record)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: P1'in Evet'i");
+        var p1 = await _kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => s.Payment.BankTransactionId == tx).Select(s => s.Id).SingleAsync());
+        (await RunAsync(p1)).Should().Be(StepRunOutcome.Bound, "ön koşul: P1'in adımı kümeyi bağladı");
+        var bond = await _kit.OrderAsync(first.Id);
+        bond.ShipmentId.Should().NotBeNull("ön koşul");
+        var payment = await RunnerSeed.PaymentAsync(_kit, 200m);
+        await RunnerSeed.AllocateAsync(_kit, payment, record, 200m, now.AddHours(-1));
+        var p2 = await RunnerSeed.StepAsync(_kit, payment, customer, [new(first.Id, 100m, record), new(second.Id, 100m, record)],
+            s =>
+            {
+                s.Decision = PaymentShipmentStepDecision.Hold;
+                s.Attempts = 1;
+            });
+        var before = await RunnerSeed.LoadStepAsync(_kit, p2);
+        BankRevertReply? reverted = null;
+        _factory.Queries.Arm(
+            sql => sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
+                   && sql.Contains("[RecordId] IS NOT NULL", StringComparison.Ordinal),
+            async () => reverted = await RevertAsync(tx));
+
+        StepRunOutcome outcome;
+        DateTimeOffset started, ended;
+        try
+        {
+            started = DateTimeOffset.UtcNow;
+            outcome = await RunAsync(p2);
+            ended = DateTimeOffset.UtcNow;
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        reverted.Should().NotBeNull("kanca P2'nin kalan ödemesi sorgusundan hemen önce tetiklenmeli");
+        reverted!.Kind.Should().Be(BankDecisionReplyKind.Ok, "P1'in onayı geri alındı");
+        (await RunnerSeed.LoadStepAsync(_kit, p1)).State.Should().Be(PaymentShipmentStepState.Reverting,
+            "ön koşul: geri alma ön geçişten sonra commit etti, P1'in adımı henüz koşmadı");
+        outcome.Should().Be(StepRunOutcome.Waiting, "düşen siparişin bağı geri alınan adımın: boş karta düşmez, bekler");
+        var waiting = await RunnerSeed.LoadStepAsync(_kit, p2);
+        (waiting.State, waiting.Reason, waiting.Decision, waiting.Attempts, waiting.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, before.Reason, before.Decision, before.Attempts, before.Version + 1),
+            "neden, saklı karar ve deneme sayısı değişmez (koşu sayılmaz); jeton + 1");
+        waiting.NextAttemptAt.Should().BeOnOrAfter(started + PaymentShipmentStepRunner.RetryDelay)
+            .And.BeOnOrBefore(ended + PaymentShipmentStepRunner.RetryDelay);
+        waiting.Orders.Should().OnlyContain(o => o.BoundShipmentId == null, "bağlamadı");
+        (await RunnerSeed.EventsAsync(_kit, p2)).Should().BeEmpty("NothingToBind yazılmadı: ShipmentBound ya da başka olay yok");
+
+        (await RunAsync(p1)).Should().Be(StepRunOutcome.Closed, "geri alınan adım kapanır");
+        (await RunnerSeed.LoadStepAsync(_kit, p2)).Orders.Should().OnlyContain(
+            o => o.BoundShipmentId == bond.ShipmentId && o.BoundSetAt == bond.ShipmentSetAt, "bağ bekleyen adıma devredildi (Karar 14)");
+
+        (await RunAsync(p2)).Should().Be(StepRunOutcome.Bound, "sonraki deneme kendi bağını görür");
+        var bound = await RunnerSeed.LoadStepAsync(_kit, p2);
+        (bound.State, bound.Reason, bound.Attempts).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, 0));
+        foreach (var order in new[] { first, second })
+            (await _kit.OrderAsync(order.Id)).Should().BeEquivalentTo(new { bond.ShipmentId, bond.ShipmentSetAt },
+                "bağ çözülmedi, devredildi");
+        (await _kit.ShipmentAsync(bond.ShipmentId!.Value)).Status.Should().Be(ShipmentStatus.Held,
+            "saklı hold düşmedi, devirden sonra kümenin dosyasına uygulandı");
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(stepId, CancellationToken.None);
     }
 
-    /// <summary>Gerçek SQL Server fabrikası + satış senkronunun alt sürümü (kitin User-Agent'ı geçer) + kayıt kancası.</summary>
+    /// <summary>Fabrikanın kancalarından bağımsız bağlam (karar servisinin ayrı bağlamı ve işlemi).</summary>
+    private LicenseDbContext NewDb() =>
+        new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connectionString).Options);
+
+    /// <summary>Kitin lisansını banka kararına açar (bayrak, <c>Since</c> üç gün önce, eşleştirmeye açık Obifin bağlantısı) ve müşteriyi
+    /// lisansın projeksiyonuna yazar: "Evet" ve geri alma karar servisinin gerçek yolundan geçer. Kimlik alanları üretilir.</summary>
+    private async Task EnableBankAsync(string customer)
+    {
+        await _kit.WithDbAsync(async db =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var license = await db.Licenses.SingleAsync(l => l.Id == _kit.LicenseId);
+            license.BankQuestionsEnabled = true;
+            license.BankQuestionsSince = now.AddDays(-3);
+            db.ObifinConnections.Add(new ObifinConnection
+            {
+                Id = Guid.NewGuid(), LicenseId = _kit.LicenseId, BaseUrl = "https://example.invalid",
+                UserCode = $"u-{Guid.NewGuid():N}@x", Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+            });
+        });
+        await _kit.SeedProjectionAsync(Guid.ParseExact(customer, "N"));
+    }
+
+    /// <summary>Soru (kaydeder): gelen havale (iki saat önce, dışlanmamış kod, TL) ve satırı, öneri müşteri, <c>Awaiting</c>,
+    /// revizyon 1.</summary>
+    private async Task<Guid> AwaitingAsync(decimal amount, string customer)
+    {
+        var at = DateTimeOffset.UtcNow.AddHours(-2);
+        var tx = new BankTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = _kit.LicenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL", OccurredAt = at,
+            Description = "EFT GELEN", TransactionCode = "FT", FetchedAt = at,
+        };
+        await _kit.WithDbAsync(db =>
+        {
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = _kit.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.Proposed,
+                ProposedWpfCustomerId = Guid.ParseExact(customer, "N"), Layer = PaymentMatchLayer.NameAmount,
+                Confidence = PaymentMatcher.NameConfidence, Evidence = "name:2", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1, CreatedAt = at, UpdatedAt = at,
+            });
+            return Task.CompletedTask;
+        });
+        return tx.Id;
+    }
+
+    /// <summary>Karar servisinin "Evet"i, ayrı bağlamda (sahip, panel): kaydın sürüm 1'iyle seçilir.</summary>
+    private async Task<BankDecisionReply> ConfirmAsync(Guid txId, string customer, Guid record)
+    {
+        await using var db = NewDb();
+        return await BankServiceGraph.Build(db, _bank).Decisions.ConfirmAsync(_kit.LicenseId, txId,
+            new BankConfirmInput(Guid.ParseExact(customer, "N"), Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null,
+                ReceiptStatus: null, Requests: [new RecordToken(record, 1)]),
+            OwnerAtPanel, _kit.CustomerId, DataDestruction.AdminActor, CancellationToken.None);
+    }
+
+    /// <summary>Karar servisinin geri alması, ayrı bağlamda ve kendi işleminde (sahip, panel, gerekçe yanlış müşteri; "Evet"ten
+    /// sonra revizyon 2): ödemenin açık adımları <see cref="PaymentShipmentSteps.Revert"/> ile <c>Reverting</c>, commit.</summary>
+    private async Task<BankRevertReply> RevertAsync(Guid txId)
+    {
+        await using var db = NewDb();
+        return await BankServiceGraph.Build(db, _bank).Decisions.RevertAsync(_kit.LicenseId, txId, BankRevertReason.WrongCustomer,
+            revision: 2, Guid.NewGuid(), OwnerAtPanel, DataDestruction.AdminActor, CancellationToken.None);
+    }
+
+    /// <summary>Gerçek SQL Server fabrikası + satış senkronunun alt sürümü (kitin User-Agent'ı geçer) + kayıt ve okuma
+    /// kancaları.</summary>
     private sealed class RunnerFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public PredicateSaveHook Hook { get; } = new();
+
+        public ReadQueryHook Queries { get; } = new();
 
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>Yalnız <see cref="When"/>'i tutan kaydetmenin hemen öncesinde bir kez koşar; kanca gövdesi sürerken öbür kayıtlar

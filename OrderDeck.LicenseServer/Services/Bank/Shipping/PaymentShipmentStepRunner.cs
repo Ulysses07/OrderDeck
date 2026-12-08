@@ -25,7 +25,10 @@ public enum StepRunOutcome
     /// ile bekler (bekleyen sayılır, koşu sayılmaz), sıradaki deneme <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     ModeOff,
 
-    /// <summary>Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, adım <c>Waiting</c>/<c>SessionLive</c>.</summary>
+    /// <summary>Adım <c>Waiting</c> kaldı: devredilmemiş yayının siparişi kaldı (devredilenler bağlandı, neden <c>SessionLive</c>) ya
+    /// da düşen bir siparişin bağını ön geçişten sonra geri alınan (<c>Reverting</c>) bir adım kurmuştu (sınıf özeti, "Aynı müşteride
+    /// önce <c>Reverting</c>"): bağlama yok; neden, saklı karar ve deneme sayısı değişmedi (koşu sayılmaz), sıradaki deneme
+    /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     Waiting,
 
     /// <summary>Adım <c>Bound</c>.</summary>
@@ -75,7 +78,15 @@ public enum StepRunOutcome
 /// nedensiz <c>Waiting</c> kalır, hiç bekleyen sayılmaz, ne listede ne günlük uyarıda görünürdü; ön geçiş eşiği aşmış geri alınan adımı
 /// da her 4 dakikada yeniden koştururdu, sayım onu saatte bire indirir. Bilinen ve kabul edilen: aynı tıkta geri alınan adım hem kendi
 /// girişiyle hem ön geçişle koşarsa onun sayacı tıkta iki artabilir (≈ 30 dakikada <c>RetryExhausted</c>; görünürlük öne çekilir,
-/// zararsız).</para>
+/// zararsız). Ön geçişin okuması kilitten ve işlemden öncedir; banka yolu ise adımı <c>ship</c> kilidi almadan <c>Reverting</c> yapar
+/// (<see cref="PaymentShipmentSteps.Revert"/>): ön geçişten sonra, (a)'nın kalan ödemesi okumasından önce commit eden geri alma aynı
+/// boş kartı doğururdu. Kilit altındaki tamamlayıcı (a)'dadır (Görev 8 karşı denetiminin bulgu 1'i): kalan ödemesi tutmazsa,
+/// <c>NothingToBind</c> yazılmadan önce, düşenlerden bağı olan bir siparişin bugünkü bağı lisansın <c>Reverting</c> bir adımının aynı
+/// siparişli, <c>Excluded</c> olmayan satırının bağına (<c>BoundShipmentId</c>, <c>BoundSetAt</c>) eşitse adım <c>Waiting</c> kalır:
+/// neden, saklı karar ve deneme sayısı değişmez, sıradaki deneme <see cref="RetryDelay"/> sonra, jeton + 1; olay yazılmaz (log: adımın
+/// ve geri alınan adımın Id'si), sonuç <see cref="StepRunOutcome.Waiting"/>. Yeter, çünkü <c>Closed</c>'u yalnız aynı kilidi alan
+/// koşucu yazar: geri alınan adım kapanınca bağ devredilir, sonraki deneme kendi bağını görür. Sayılmaz: geri alınan adım henüz
+/// koşmadı; sonraki denemenin ön geçişi onu koşar, bitmezse yukarıdaki kural sayar (kontrolcü kararı 2).</para>
 ///
 /// <para><b>Bir deneme (tek işlem).</b> Adım izlemesiz okunur; işlem açılır, mod kilitli okunur (<see cref="ReadCommittedLock"/>:
 /// uçuştaki <c>disable</c>'ın commit'ini bekler; işlemin başında, yazımdan önce). Mod Off ise adım <c>ModeOff</c> ile bekler
@@ -96,7 +107,9 @@ public enum StepRunOutcome
 ///
 /// <para><b>Yeni hâl (§4.6.1-5/6).</b> Devredilmemiş yayının siparişi kaldıysa adım <c>Waiting</c>/<c>SessionLive</c>, sıradaki deneme
 /// <see cref="LiveDelay"/> sonra (iş 5 dakikada bir koşar ve vadeyi başında okur; Karar 8); saklı karar bekler. Değilse sırayla:
-/// (a) adımın hiçbir bağı yok ve hepsi düştü: kalan ödemesi ise <c>Bound</c>, değilse <c>NeedsDecision(NothingToBind)</c> (sessiz
+/// (a) adımın hiçbir bağı yok ve hepsi düştü: kalan ödemesi ise <c>Bound</c>; değilse düşen bir siparişin bağını <c>Reverting</c>
+/// bir adım kurduysa bekler (ön geçişten sonra commit eden geri alma: "Aynı müşteride önce <c>Reverting</c>"; neden, saklı karar ve
+/// deneme sayısı aynı, sıradaki deneme <see cref="RetryDelay"/> sonra, olay yok); yoksa <c>NeedsDecision(NothingToBind)</c> (sessiz
 /// kapanış yeni ödemenin siparişini bağsız bırakırdı; adımın dosyası yok, saklı karar düşer, operatör seçimli kartla yeniden karar
 /// verir). Kalan ödemesi: düşenlerin hepsi başka canlı adımın kurduğu bağla bağlı (okuyucunun <c>SetBy</c> eşitliği), o satırın kaydı bu
 /// satırınkiyle aynı normalleştirilmiş kapsamda ve bu ödemenin o kapsamın bir kaydına geri alınmamış tahsisi var. Bağlama yapılmaz;
@@ -472,6 +485,12 @@ public sealed class PaymentShipmentStepRunner(
                 else
                     step.Decision = null;
             }
+            else if (await RevertingBondOwnerAsync(step, lines.Dropped, ct) is { } reverting)
+            {
+                // Ön geçişten sonra commit eden geri alma (sınıf özeti, "Aynı müşteride önce Reverting"): bağ geri alınan adımın
+                // koşusunda devredilir; NothingToBind yazılsaydı devirle bu adıma geçip boş kart sordururdu. Adım bekler.
+                return await WaitBehindRevertingAsync(step, reverting, lines.Dropped.Count, transaction, now, ct);
+            }
             else
             {
                 // Adımın dosyası yok: saklı karar uygulanamaz, düşer; operatör seçimli kartla yeniden karar verir.
@@ -548,6 +567,32 @@ public sealed class PaymentShipmentStepRunner(
         await db.SaveChangesAsync(ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
         return new Run(StepRunOutcome.ModeOff, licenseId);
+    }
+
+    /// <summary>
+    /// Ön geçişten sonra geri alınan adımın ardında bekleme (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>" ve "Yeni hâl" a;
+    /// Görev 8 karşı denetiminin bulgu 1'i): adım <c>Waiting</c> kalır; neden, saklı karar ve deneme sayısı değişmez (koşu sayılmaz),
+    /// sıradaki deneme <see cref="RetryDelay"/> sonra, jeton + 1. Olay yazılmaz; log yalnız adımın ve geri alınan adımın Id'sini
+    /// yazar. Aynı kilit ve işlemde kaydeder, commit eder; bağ yazılmadığı için kayıttan sonraki müşteri çözümü gerekmez (sınıf özeti,
+    /// "Commit": o denetim bağın dosyasıyla siparişini aynı asıl kayıtta tutar). Sonuç <see cref="StepRunOutcome.Waiting"/>.
+    /// </summary>
+    /// <param name="step">İzlenen adım (kilit altında yeniden okunmuş).</param>
+    /// <param name="revertingId">Düşen siparişin bağını kurmuş geri alınan adım (<see cref="RevertingBondOwnerAsync"/>).</param>
+    /// <param name="dropped">Düşen satır sayısı (commit sonrası log).</param>
+    /// <param name="transaction">Denemenin işlemi (InMemory'de boş).</param>
+    /// <param name="now">Denemenin anı.</param>
+    /// <param name="ct">İptal.</param>
+    private async Task<Run> WaitBehindRevertingAsync(PaymentShipmentStep step, Guid revertingId, int dropped,
+        IDbContextTransaction? transaction, DateTimeOffset now, CancellationToken ct)
+    {
+        step.NextAttemptAt = now + RetryDelay;
+        step.Version++;
+        await db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
+        log.LogInformation(
+            "Kargo adımı {StepId}: düşen siparişin bağı geri alınan adım {RevertingStepId}'nin (ön geçişten sonra Reverting oldu); NothingToBind yazılmadı, adım bekler, sıradaki deneme {NextAttemptAt:O}",
+            step.Id, revertingId, step.NextAttemptAt);
+        return new Run(StepRunOutcome.Waiting, step.LicenseId, Dropped: dropped);
     }
 
     /// <summary>
@@ -949,6 +994,37 @@ public sealed class PaymentShipmentStepRunner(
                                && o.BoundSetAt == l.Order.ShipmentSetAt
                                && scopes.TryGetValue(o.RecordId, out var otherScope)
                                && string.Equals(otherScope, scope, StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Düşen siparişin bağını geri alınan bir adım mı kurdu (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>" ve "Yeni hâl" a):
+    /// düşenlerden bağı olan (<c>ShipmentId</c> ve <c>ShipmentSetAt</c> dolu) bir siparişin bugünkü bağı, lisansın <c>Reverting</c>
+    /// hâlindeki bir adımının aynı siparişli, <c>Excluded</c> olmayan satırının bağına (<c>BoundShipmentId</c>, <c>BoundSetAt</c>)
+    /// eşitse o adımın Id'si (birden çoksa en küçüğü), değilse boş. Kalan ödemesi tutmadıktan sonra, aynı kilit ve işlemde çağrılır;
+    /// izlemesiz okur.
+    /// </summary>
+    private async Task<Guid?> RevertingBondOwnerAsync(PaymentShipmentStep step, IReadOnlyList<Line> dropped, CancellationToken ct)
+    {
+        var bound = dropped
+            .Select(l => l.Order)
+            .OfType<Order>()
+            .Where(o => o.ShipmentId is not null && o.ShipmentSetAt is not null)
+            .ToList();
+        if (bound.Count == 0) return null;
+
+        var licenseId = step.LicenseId;
+        var orderIds = bound.Select(o => o.Id).ToList();
+        var rows = await db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && !o.Excluded
+                        && o.BoundShipmentId != null && o.BoundSetAt != null
+                        && o.Step.State == PaymentShipmentStepState.Reverting)
+            .Select(o => new { o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt })
+            .ToListAsync(ct);
+        return rows
+            .Where(r => bound.Any(o => o.Id == r.OrderId && o.ShipmentId == r.BoundShipmentId && o.ShipmentSetAt == r.BoundSetAt))
+            .OrderBy(r => r.StepId)
+            .Select(r => (Guid?)r.StepId)
+            .FirstOrDefault();
     }
 
     /// <summary>
