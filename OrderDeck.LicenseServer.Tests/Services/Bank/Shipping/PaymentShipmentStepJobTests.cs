@@ -281,6 +281,53 @@ public sealed class PaymentShipmentStepJobTests : IClassFixture<ShippingJobApiFa
     }
 
     /// <summary>
+    /// Bağlı adımın alıcı-öder sorusu da kapanmış dosyada kalkar (kontrolcü kararı 5, Görev 7'nin kapanış kuralına ek): Görev 9'un
+    /// "kalkınca" dalı <c>BoundNeedsDecision(RecipientPays)</c>'i yalnız adımın dosyası açıkken sorar; soru açıkken dosya kargolanır
+    /// ya da masaüstünde "Alıcı öder" yapılırsa kapanmış dosyaya karar uygulanamaz, soru <c>Threshold</c>'unki gibi kalkar: adım
+    /// <c>Bound</c>, neden boş, hâl anı koşunun anı, jeton + 1, olay <c>ShipmentStepChanged</c> (<c>cause: shipment-closed</c>).
+    /// Dosyası hâlâ açık (<c>Pending</c>, <c>Held</c>) aynı türden adım değişmez (koruma).
+    /// </summary>
+    [Theory]
+    [InlineData(ShipmentStatus.Shipped)]
+    [InlineData(ShipmentStatus.RecipientPays)]
+    public async Task Kapanmis_dosyada_bagli_adimin_alici_oder_sorusu_kalkar(ShipmentStatus closedAs)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var closing = await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.RecipientPays, closedAs);
+        var stillOpen = new List<(Guid Step, ShipmentStatus Status)>();
+        foreach (var status in new[] { ShipmentStatus.Pending, ShipmentStatus.Held })
+            stillOpen.Add(((await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.RecipientPays, status)).Step, status));
+
+        var before = DateTimeOffset.UtcNow;
+        await RunJobAsync(_factory);
+
+        var closed = await RunnerSeed.LoadStepAsync(kit, closing.Step);
+        (closed.State, closed.Reason, closed.Version, closed.NextAttemptAt).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, 1, (DateTimeOffset?)null),
+            $"dosya {closedAs}: kapanmış dosyaya alıcı-öder kararı uygulanamaz, soru kalkar");
+        closed.StateChangedAt.Should().BeOnOrAfter(before);
+        var changed = (await RunnerSeed.EventsAsync(kit, closing.Step)).Should().ContainSingle().Subject;
+        (changed.Action, changed.PaymentId, changed.ActorKind, changed.Surface, changed.CreatedAt).Should().Be(
+            (BankDecisionActions.ShipmentStepChanged, (Guid?)closing.Payment, BankDecisionActorKind.System, BankDecisionSurface.Runner,
+                closed.StateChangedAt));
+        using var document = JsonDocument.Parse(changed.DetailsJson!);
+        var root = document.RootElement;
+        (root.GetProperty("fromState").GetString(), root.GetProperty("fromReason").GetString(),
+                root.GetProperty("state").GetString(), root.GetProperty("reason").ValueKind, root.GetProperty("cause").GetString())
+            .Should().Be(("boundneedsdecision", "recipientpays", "bound", JsonValueKind.Null, "shipment-closed"));
+
+        foreach (var (stepId, status) in stillOpen)
+        {
+            var kept = await RunnerSeed.LoadStepAsync(kit, stepId);
+            (kept.State, kept.Reason, kept.Version).Should().Be(
+                (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.RecipientPays, 0),
+                $"dosya hâlâ açık ({status}): soru kalır");
+            (await RunnerSeed.EventsAsync(kit, stepId)).Should().BeEmpty($"dosya hâlâ açık ({status})");
+        }
+    }
+
+    /// <summary>
     /// Adımın dosyası koşucunun kuralıyla bulunur: kurduğu bağ, yani satırın bağı siparişin bugünkü bağına eşit (§4.6.5,
     /// <c>SetBy</c>). Mod Off push'u bağlı siparişi başka bir açık dosyaya taşır, <c>ShipmentSetAt</c>'e dokunmaz (K4): satır eski
     /// dosyayı göstermeye devam eder. Eski dosya kargolansa da soru kalır: adımın kurduğu bağ kalmadı, kümenin siparişi bugün açık

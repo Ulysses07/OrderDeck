@@ -44,8 +44,9 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <c>Bound</c> adımı işlemez, eşik burada sorulmazsa kaybolurdu; bağlı adımı <c>Waiting</c>'e döndürmek ise uygulanmış kararı saklı
 /// sanıp yeniden uygulatırdı (Karar 13). Bağlı adımın sorusu dosyasınındır: kapanmış (alıcı ödemeli ya da kargolanmış) dosyaya karar
 /// uygulanamaz, alıcı-öder orada sorulmaz (geri almanın yeniden sorması yalnız kargolanmış dosyayı atlar: alıcı ödemeli dosyalı adım da
-/// buraya gelir). Kalıntı: soru açıkken dosya sonradan kapanırsa 5 dakikalık işin kapanış kuralı onu kaldırmaz (o kural
-/// <c>Threshold</c> ve <c>Shortage</c> içindir, Görev 7); soru kart kararına dek bekler.</para>
+/// buraya gelir). Soru açıkken dosya sonradan kapanırsa (kargolandı ya da masaüstünde "Alıcı öder") 5 dakikalık işin kapanış kuralı
+/// onu da kaldırır, adım <c>Bound</c> olur (kontrolcü kararı 5; <see cref="PaymentShipmentStepJob"/>, "Kapanmış dosyada karar
+/// sorusu").</para>
 ///
 /// <para><b>Saklı karar da düşer (Karar 19; Görev 6 karşı denetiminin F1'i).</b> <c>Waiting</c>/<c>SessionLive</c> adımda saklanmış
 /// karar <c>Shortage</c>'a verilmişse (adımın son <c>ShipmentDecided</c> olayının <c>ReasonCode</c>'u <c>Shortage</c>: kart kararı

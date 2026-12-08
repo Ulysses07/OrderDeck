@@ -28,20 +28,24 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// Soruların bayrağına, banka anahtarına, bağlantıya ve lisansın süresine bakılmaz (§2.7, §4.6.1-4; Karar 26): onaylanmış ya da geri
 /// alınmış ödemenin adımı her durumda biter.</para>
 ///
-/// <para><b>Kapanmış dosyada karar sorusu (§4.6.2).</b> <c>Threshold</c> ya da <c>Shortage</c> bekleyen bağlı adımın
-/// (<c>BoundNeedsDecision</c>) dosyası artık <c>Pending</c> ya da <c>Held</c> değilse ("Elle gir" ya da başka adımın kararı kargoladı
-/// ya da alıcı ödemeli yaptı) soru kalkar: adım <c>Bound</c>, neden boşalır, hâl anı koşunun anı, jeton + 1, olay
-/// <c>ShipmentStepChanged</c> (<c>{fromState, fromReason, state, reason, cause}</c>, yalnız kod). Adımın dosyası, <c>Excluded</c>
-/// olmayan satırlardan, sırayla: (1) kurduğu bağların dosyaları (satırın bağı siparişin bugünkü bağına eşit: koşucunun ve okuyucunun
+/// <para><b>Kapanmış dosyada karar sorusu (§4.6.2).</b> <c>Threshold</c>, <c>Shortage</c> ya da <c>RecipientPays</c> bekleyen bağlı
+/// adımın (<c>BoundNeedsDecision</c>) dosyası artık <c>Pending</c> ya da <c>Held</c> değilse ("Elle gir", masaüstünün ya da başka
+/// adımın kararı kargoladı ya da alıcı ödemeli yaptı) soru kalkar, çünkü kapanmış dosyada dosya sorusunun anlamı kalmaz, karar
+/// uygulanamaz: adım <c>Bound</c>, neden boşalır, hâl anı koşunun anı, jeton + 1, olay <c>ShipmentStepChanged</c>
+/// (<c>{fromState, fromReason, state, reason, cause}</c>, yalnız kod). <c>RecipientPays</c> kontrolcü kararı 5'tir (Görev 7'nin
+/// kuralına ek): bağlı adımda onu <c>Shortage</c>'ın "kalkınca" dalı yalnız dosyası açıkken sorar (<see cref="ShortageTracker"/>,
+/// koşucu); soru açıkken dosya kapanırsa burada kalkar, kart kararına dek beklemez. Adımın dosyası, <c>Excluded</c> olmayan
+/// satırlardan, sırayla: (1) kurduğu bağların dosyaları (satırın bağı siparişin bugünkü bağına eşit: koşucunun ve okuyucunun
 /// <c>SetBy</c> eşitliği, §4.6.5); yoksa (2) kümenin siparişlerinin bugünkü dosyaları (kalan ödemesiyle bağlı adımda Karar 22'nin
 /// "kümesinin başka adımca bağlandığı" dosyası; mod Off push'unun başka dosyaya taşıdığı sipariş de buradan: push
 /// <c>ShipmentSetAt</c>'e dokunmaz, K4, satır eski dosyayı gösterir); o da yoksa (3) satırların kayıtlı bağı (kargoya verilirken
 /// iptal edilmiş siparişin bağı çözülür, <c>ShipmentShipping</c>). Biri açıksa soru kalır; dosyası bilinmeyen adımda kural
-/// uygulanmaz. <c>OrdersChanged</c> operatör görmeden kapanmaz. Sorular <c>StateChangedAt</c> sırasıyla, <see cref="BatchSize"/>'lık
-/// sayfalarla sonuna dek taranır: dosyası açık (yanıt bekleyen) eski sorular yenilerin kapanışını bekletmez. Okuma kilitsizdir;
-/// kapanış seçimde görülen jetonla yazılır: seçimden sonra adıma başka yazım (kart kararı, bağ devri, sorunun yeniden sorulması)
-/// dokunduysa kayıt yazılmaz, adım atlanır (hata sayılmaz), sonraki koşu taze okur. Siparişin ve dosyanın sonraki değişimi adımın
-/// jetonunu artırmaz: kural okunduğu andaki hâle uygulanır. Adımın dosyası tek kuraldır
+/// uygulanmaz. <c>OrdersChanged</c> operatör görmeden kapanmaz (<c>NothingToBind</c> gibi sipariş ve para sorusudur); bağsız adım
+/// (<c>NeedsDecision</c>, <c>RecipientPays</c> dahil) kapsam dışıdır: soracağı dosyası yoktur. Sorular <c>StateChangedAt</c>
+/// sırasıyla, <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır: dosyası açık (yanıt bekleyen) eski sorular yenilerin
+/// kapanışını bekletmez. Okuma kilitsizdir; kapanış seçimde görülen jetonla yazılır: seçimden sonra adıma başka yazım (kart kararı,
+/// bağ devri, sorunun yeniden sorulması) dokunduysa kayıt yazılmaz, adım atlanır (hata sayılmaz), sonraki koşu taze okur. Siparişin
+/// ve dosyanın sonraki değişimi adımın jetonunu artırmaz: kural okunduğu andaki hâle uygulanır. Adımın dosyası tek kuraldır
 /// (<see cref="PaymentShipmentSteps.StepFilesAsync"/>; <see cref="ShortageTracker"/> da onu okur).</para>
 ///
 /// <para><b>Kalanı kapanan <c>Shortage</c> sorusu (§4.6.1-3, §18.10; Karar 19).</b> Kümenin değişmesiyle (iptal, fiyat indirimi;
@@ -190,10 +194,10 @@ public sealed class PaymentShipmentStepJob(
     }
 
     /// <summary>
-    /// Kapanmış dosyada karar sorusu (sınıf özeti): <c>Threshold</c> ya da <c>Shortage</c> bekleyen bağlı adımlar <c>StateChangedAt</c>
-    /// sırasıyla (eşitlikte Id), <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır; dosyalarının hiçbiri açık olmayanlar
-    /// <c>Bound</c> olur. Adımları ve dosyaları izlemesiz okur; her kapanış kendi kaydıyla, seçimde görülen jetonla. Kalkan soru sayısını
-    /// döner.
+    /// Kapanmış dosyada karar sorusu (sınıf özeti): <c>Threshold</c>, <c>Shortage</c> ya da <c>RecipientPays</c> (kontrolcü kararı 5)
+    /// bekleyen bağlı adımlar <c>StateChangedAt</c> sırasıyla (eşitlikte Id), <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır;
+    /// dosyalarının hiçbiri açık olmayanlar <c>Bound</c> olur. Adımları ve dosyaları izlemesiz okur; her kapanış kendi kaydıyla, seçimde
+    /// görülen jetonla. Kalkan soru sayısını döner.
     /// </summary>
     private async Task<int> CloseQuestionsOnClosedFilesAsync(DateTimeOffset now, Failures failures, CancellationToken ct)
     {
@@ -203,7 +207,8 @@ public sealed class PaymentShipmentStepJob(
         {
             var asking = db.PaymentShipmentSteps.AsNoTracking()
                 .Where(s => s.State == PaymentShipmentStepState.BoundNeedsDecision
-                            && (s.Reason == PaymentShipmentStepReason.Threshold || s.Reason == PaymentShipmentStepReason.Shortage));
+                            && (s.Reason == PaymentShipmentStepReason.Threshold || s.Reason == PaymentShipmentStepReason.Shortage
+                                || s.Reason == PaymentShipmentStepReason.RecipientPays));
             if (last is not null)
             {
                 var (afterAt, afterId) = (last.StateChangedAt, last.Id);
@@ -276,6 +281,7 @@ public sealed class PaymentShipmentStepJob(
             {
                 State: PaymentShipmentStepState.BoundNeedsDecision,
                 Reason: PaymentShipmentStepReason.Threshold or PaymentShipmentStepReason.Shortage
+                    or PaymentShipmentStepReason.RecipientPays
             }
             || step.Version != seen.Version)
             return false;
