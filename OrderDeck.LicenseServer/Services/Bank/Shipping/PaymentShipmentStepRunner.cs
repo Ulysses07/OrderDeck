@@ -162,8 +162,12 @@ public enum StepRunOutcome
 /// (<c>ShipmentKeptShipped</c>, Karar 16); değilse siparişi kapsayan canlı başka adım varsa bağ ona geçer (Karar 14:
 /// <c>Excluded</c> olmayan ve bağsız satır, <c>CreatedAt</c> en eski, eşitlikte Id; hedef satıra siparişin bağı yazılır, hedefin
 /// jetonu + 1, hâli değişmez; <c>ShipmentBondMoved</c>); yoksa çözülür (<c>ShipmentId</c> boş, <c>ShipmentSetAt</c> sunucu saati;
-/// <c>PaidPrice</c> yalnız adımın yazdığıysa silinir, <c>PriceSetAt</c> çözme anı, Karar 15; <c>ShipmentUnbound</c>). (4) Saklı karar
-/// ve devri bekleyen seçim düşer, adım <c>Closed</c> (satır silinmez); eski dosya K7 ile türetilir. Eşik yeniden sorulmaz (Karar 17 e).
+/// <c>ShipmentUnbound</c>). Çözülen siparişin <c>PaidPrice</c>'ı yalnız bağın zinciri yazdıysa silinir, <c>PriceSetAt</c> çözme anı
+/// (Karar 15): damga bağ anı (<c>PriceSetAt == BoundSetAt</c>) ve <c>PaidPrice</c> bu satırın ya da aynı bağı (sipariş,
+/// <c>BoundShipmentId</c>, <c>BoundSetAt</c>) taşıyan başka bir adım satırının (hâl süzgeci yok) onay fiyatı. Devredilen bağ
+/// çözülünce ilk adımın yazdığı ödenen fiyat da silinir (kontrolcü kararı 3, Karar 15'e ek): devrin kaynak satırı bağ alanlarını
+/// korur, son halkanın onay fiyatı ilk adımınkinden farklı olabilir. (4) Saklı karar ve devri bekleyen seçim düşer, adım
+/// <c>Closed</c> (satır silinmez); eski dosya K7 ile türetilir. Eşik yeniden sorulmaz (Karar 17 e).
 /// Durumu değişen dosya varsa commit'ten sonra <c>ShipmentStatusChanged</c>.</para>
 ///
 /// <para><b>Commit.</b> Son SaveChanges'ten sonra, commit'ten önce müşteri bir kez daha çözülür: değiştiyse işlem geri alınır, izleyici
@@ -598,8 +602,10 @@ public sealed class PaymentShipmentStepRunner(
 
     /// <summary>
     /// Geri alınan onayın adımı (sınıf özeti, "Geri alma"): kayıt, kayıtlı dosyalar (siparişlerden önce), kararın geri çevrilmesi
-    /// (satırlardan önce), satırların bağı (kargolanmışta kalır, kapsayan adıma geçer ya da çözülür), adım <c>Closed</c>, K7, olaylar,
-    /// tek kayıt; müşteri kayıttan sonra yeniden çözülür (değiştiyse boş: işlem geri alınır, deneme baştan), commit.
+    /// (satırlardan önce), satırların bağı (kargolanmışta kalır, kapsayan adıma geçer ya da çözülür; çözülen siparişin
+    /// <c>PaidPrice</c>'ı yalnız bağın zinciri yazdıysa silinir, Karar 15; devredilen bağda ilk adımın yazdığı da, kontrolcü kararı 3,
+    /// Karar 15'e ek: <see cref="PaidByBondChainAsync"/>), adım <c>Closed</c>, K7, olaylar, tek kayıt; müşteri kayıttan sonra yeniden
+    /// çözülür (değiştiyse boş: işlem geri alınır, deneme baştan), commit.
     /// </summary>
     private async Task<Run?> RevertAsync(SalesCommandScope scope, PaymentShipmentStep step, string customer,
         IReadOnlyDictionary<Guid, Shipment> bondFiles, IDbContextTransaction? transaction, DateTimeOffset now, CancellationToken ct)
@@ -619,6 +625,8 @@ public sealed class PaymentShipmentStepRunner(
             .Select(r => r.OrderId)
             .ToHashSet();
         var targets = await BondTargetsAsync(step, own.Where(r => !shipped.Contains(r.OrderId)).ToList(), orders, ct);
+        var paidByChain = await PaidByBondChainAsync(step,
+            own.Where(r => !shipped.Contains(r.OrderId) && !targets.ContainsKey(r.OrderId)).ToList(), orders, ct);
         var kept = new Dictionary<Guid, int>();
         var moved = new Dictionary<(Guid File, Guid Step), int>();
         var unbound = new Dictionary<Guid, int>();
@@ -644,12 +652,12 @@ public sealed class PaymentShipmentStepRunner(
                 continue;
             }
 
-            // Çözme (§4.6.5, Karar 15): damga silinmez, sunucu saatiyle ilerler; PaidPrice yalnız adımın yazdığıysa silinir.
-            var paidByStep = order.PriceSetAt == row.BoundSetAt && order.PaidPrice == row.PriceAtApproval;
+            // Çözme (§4.6.5, Karar 15): damga silinmez, sunucu saatiyle ilerler; PaidPrice yalnız bağın zinciri yazdıysa silinir
+            // (kontrolcü kararı 3, Karar 15'e ek: devredilen bağda ilk adımın yazdığı da; PaidByBondChainAsync).
             order.ShipmentId = null;
             order.ShipmentSetAt = scope.Now;
             scope.MarkChanged(order, OrderUnit.Shipment);
-            if (paidByStep)
+            if (paidByChain.Contains(row.OrderId))
             {
                 order.PaidPrice = null;
                 order.PriceSetAt = scope.Now;
@@ -751,6 +759,50 @@ public sealed class PaymentShipmentStepRunner(
             .Where(o => !SetByStep(o, orders[o.OrderId]))
             .GroupBy(o => o.OrderId)
             .ToDictionary(g => g.Key, g => g.OrderBy(o => o.Step.CreatedAt).ThenBy(o => o.StepId).First());
+    }
+
+    /// <summary>
+    /// Çözülecek satırlardan <c>PaidPrice</c>'ı bağın zincirinin yazdığı siparişler (sınıf özeti, "Geri alma" 3; Karar 15, kontrolcü
+    /// kararı 3, Karar 15'e ek; Görev 8 karşı denetiminin bulgu 2'si): siparişin fiyat damgası satırın bağ anı
+    /// (<c>PriceSetAt == BoundSetAt</c>: fiyat birimini bağı kuran koşu bastı) ve <c>PaidPrice</c> ya bu satırın onay fiyatı ya da aynı
+    /// bağı (aynı sipariş, <c>BoundShipmentId</c> ve <c>BoundSetAt</c>) taşıyan başka bir adım satırının onay fiyatı. Devir bağı satırdan
+    /// satıra aynen yazar ve kaynak satır bağ alanlarını korur (Karar 14): zincirin her satırı bağı kuran satırın bağ alanlarını taşır,
+    /// ödenen fiyatı o satırın koşusu kendi onay fiyatıyla yazdı; zincirin son halkasının onay fiyatı ondan farklı olabilir (onay 100,
+    /// bağda fiyat 120 ⇒ <c>PaidPrice</c> 100; bağ onay fiyatı 120 olan adıma geçer). Hâl süzgeci yok: bağı kuran adım geri alınmış,
+    /// çoğunlukla <c>Closed</c>'dur. <c>Excluded</c> satır da sayılır: zincir yalnız bağ alanlarıyla tanımlanır. Kartta seçilmeyen satır
+    /// bağlanmaz ve devir almaz (bağı olmaz); aynı bağ alanlarını ancak zincirdeyken taşımış olabilir, o zaman onay fiyatı aynı
+    /// kanıttır. Süzgeç yalnız kanıt düşürürdü (bayat <c>PaidPrice</c> kalırdı), yanlış eşleşmeyi önlemezdi: damga koşulu yazımı bağ
+    /// anına zaten bağlar. Damgası bağ anı olmayan (push'la değişmiş, sonradan damgalanmış, önceden dolu) ya da boş <c>PaidPrice</c>
+    /// sayılmaz. Zincir yalnız kendi onay fiyatı tutmayan satırlar için okunur: tek toplu sorgu (yoksa sorgu yok), izlemesiz, aynı işlem
+    /// ve <c>ship</c> kilidi altında (zincirin bağ alanlarını yazan bağlama ve devir aynı müşterinin kilidini alır).
+    /// </summary>
+    /// <param name="step">Geri alınan adım.</param>
+    /// <param name="unbinding">Çözülecek satırlar: adımın bağı, dosyası kargolanmamış, devir hedefi yok.</param>
+    /// <param name="orders">Satırların siparişleri (izlenen, çözmeden önceki hâl).</param>
+    /// <param name="ct">İptal.</param>
+    private async Task<IReadOnlySet<Guid>> PaidByBondChainAsync(PaymentShipmentStep step,
+        IReadOnlyList<PaymentShipmentStepOrder> unbinding, IReadOnlyDictionary<Guid, Order> orders, CancellationToken ct)
+    {
+        var stamped = unbinding
+            .Where(r => orders[r.OrderId] is { PaidPrice: not null } order && order.PriceSetAt == r.BoundSetAt)
+            .ToList();
+        var paid = stamped.Where(r => orders[r.OrderId].PaidPrice == r.PriceAtApproval).Select(r => r.OrderId).ToHashSet();
+        var chained = stamped.Where(r => !paid.Contains(r.OrderId)).ToList();
+        if (chained.Count == 0) return paid;
+
+        var licenseId = step.LicenseId;
+        var stepId = step.Id;
+        var orderIds = chained.Select(r => r.OrderId).ToList();
+        var chain = await db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && o.StepId != stepId
+                        && o.BoundShipmentId != null && o.BoundSetAt != null)
+            .Select(o => new { o.OrderId, o.BoundShipmentId, o.BoundSetAt, o.PriceAtApproval })
+            .ToListAsync(ct);
+        foreach (var row in chained)
+            if (chain.Any(c => c.OrderId == row.OrderId && c.BoundShipmentId == row.BoundShipmentId && c.BoundSetAt == row.BoundSetAt
+                               && c.PriceAtApproval == orders[row.OrderId].PaidPrice))
+                paid.Add(row.OrderId);
+        return paid;
     }
 
     /// <summary>Deneme sınırı (sınıf özeti, "Deneme sınırı"): ayrı küçük yazımda, adım jetonuyla; <c>Waiting</c> ya da

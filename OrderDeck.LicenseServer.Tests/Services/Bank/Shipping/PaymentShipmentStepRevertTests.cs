@@ -313,8 +313,10 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
 
     /// <summary>
     /// <c>PaidPrice</c> (Karar 15): çözülen siparişte <c>PaidPrice</c> yalnız adımın yazdığıysa (<c>PriceSetAt == BoundSetAt</c> ∧
-    /// <c>PaidPrice == PriceAtApproval</c>) silinir ve <c>PriceSetAt</c> çözmenin anını alır. Önceden dolu <c>PaidPrice</c>, sonradan
-    /// fiyat damgası basılmış ya da sonradan değiştirilmiş ödenen fiyat kalır; fiyatı değişmemiş siparişe yazılmamıştı, yazılmaz.
+    /// <c>PaidPrice == PriceAtApproval</c>; devredilen bağda zincirin ilk adımının onay fiyatı da sayılır, kontrolcü kararı 3:
+    /// <see cref="Devredilen_bagin_cozulmesinde_ilk_adimin_yazdigi_odenen_fiyat_silinir"/>) silinir ve <c>PriceSetAt</c> çözmenin
+    /// anını alır. Önceden dolu <c>PaidPrice</c>, sonradan fiyat damgası basılmış ya da sonradan değiştirilmiş ödenen fiyat kalır
+    /// (başka adımda aynı bağı taşıyan satır yok); fiyatı değişmemiş siparişe yazılmamıştı, yazılmaz.
     /// </summary>
     [Fact]
     public async Task PaidPrice_yalniz_adimin_yazdigi_ise_silinir_PriceSetAt_cozme_ani()
@@ -363,6 +365,67 @@ public sealed class PaymentShipmentStepRevertTests : IClassFixture<ShippingJobAp
             new { PaidPrice = (decimal?)95m, PriceSetAt = (DateTimeOffset?)boundAt }, "ödenen fiyat sonradan değişmiş: kalır");
         foreach (var order in new[] { written, preset, unchanged, restamped, repaid })
             (await kit.OrderAsync(order.Id)).ShipmentId.Should().BeNull("hepsinin bağı çözülür");
+    }
+
+    /// <summary>
+    /// Devredilen bağın çözülmesinde ödenen fiyat (kontrolcü kararı 3, Karar 15'e ek; Görev 8 karşı denetiminin bulgu 2'si): A (onay
+    /// fiyatı 100) iki siparişi fiyat 120'deyken bağlar: <c>PaidPrice</c> 100, <c>PriceSetAt</c> bağ anı. Birinin fiyat damgası sonra
+    /// yeniden basılır (push). B aynı siparişleri bağsız, <c>Excluded</c> olmayan satırlarında onay fiyatı 120 ile taşır. A geri alınınca
+    /// bağ B'nin satırlarına geçer (Karar 14, <c>ShipmentBondMoved</c>; devrin kaynak satırı bağ alanlarını korur), siparişler değişmez.
+    /// B geri alınınca bağ çözülür: B'nin onay fiyatı (120) <c>PaidPrice</c>'a eşit değil, ama ödenen fiyatı aynı bağı (sipariş, dosya,
+    /// bağ anı) taşıyan zincirin ilk satırı (A'nın, <c>Closed</c>) yazdı: <c>PaidPrice</c> silinir, <c>PriceSetAt</c> çözme anı.
+    /// Silinmeseydi ödemesiz ve bağsız siparişte bayat 100 kalır, sonraki fiyat düzeltmesinin "ödendi, fark" hesabı onu kullanırdı.
+    /// Damgası yeniden basılmış siparişin <c>PaidPrice</c>'ı zincirde de kalır (<c>PriceSetAt == BoundSetAt</c> koşulu düşmez).
+    /// </summary>
+    [Fact]
+    public async Task Devredilen_bagin_cozulmesinde_ilk_adimin_yazdigi_odenen_fiyat_silinir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = RunnerSeed.NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var written = await RunnerSeed.OrderAsync(kit, session, customer, 120m);
+        var restamped = await RunnerSeed.OrderAsync(kit, session, customer, 120m);
+        var firstPayment = await RunnerSeed.PaymentAsync(kit, 200m);
+        var first = await RunnerSeed.StepAsync(kit, firstPayment, customer, [new(written.Id, 100m), new(restamped.Id, 100m)]);
+        (await RunAsync(first)).Should().Be(StepRunOutcome.Bound, "ön koşul: A bağladı");
+        var bond = await kit.OrderAsync(written.Id);
+        (bond.PaidPrice, bond.PriceSetAt).Should().Be(((decimal?)100m, bond.ShipmentSetAt),
+            "ön koşul: A onay fiyatını ödenen fiyat olarak yazdı, damga bağ anı");
+        var file = bond.ShipmentId!.Value;
+        var restampedAt = bond.ShipmentSetAt!.Value.AddSeconds(30);
+        await kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == restamped.Id)).PriceSetAt = restampedAt);
+        var secondPayment = await RunnerSeed.PaymentAsync(kit, 240m);
+        var second = await RunnerSeed.StepAsync(kit, secondPayment, customer, [new(written.Id, 120m), new(restamped.Id, 120m)]);
+
+        await RevertStepsAsync(kit, firstPayment);
+        (await RunAsync(first)).Should().Be(StepRunOutcome.Closed);
+
+        (await kit.OrderAsync(written.Id)).Should().BeEquivalentTo(new
+        {
+            ShipmentId = (Guid?)file, bond.ShipmentSetAt, PaidPrice = (decimal?)100m, bond.PriceSetAt,
+        }, "bağ çözülmez, B'ye devredilir: sipariş değişmez");
+        MovedOf((await RunnerSeed.EventsAsync(kit, first)).Single(e => e.Action == BankDecisionActions.ShipmentBondMoved))
+            .Should().Be((file, second, 2));
+        (await RunnerSeed.LoadStepAsync(kit, second)).Orders.Should().OnlyContain(o =>
+                o.BoundShipmentId == file && o.BoundSetAt == bond.ShipmentSetAt && o.PriceAtApproval == 120m,
+            "ön koşul: bağ B'nin satırlarına geçti; B'nin onay fiyatı ödenen fiyattan farklı");
+
+        await RevertStepsAsync(kit, secondPayment);
+        var before = DateTimeOffset.UtcNow;
+        (await RunAsync(second)).Should().Be(StepRunOutcome.Closed);
+        var after = DateTimeOffset.UtcNow;
+
+        var cleared = await kit.OrderAsync(written.Id);
+        cleared.ShipmentId.Should().BeNull("devredilen bağ çözülür");
+        cleared.PaidPrice.Should().BeNull("ödenen fiyatı zincirin ilk adımı (A) yazdı: bağla birlikte silinir");
+        cleared.PriceSetAt.Should().Be(cleared.ShipmentSetAt, "birim damgası çözme anını alır")
+            .And.BeOnOrAfter(before).And.BeOnOrBefore(after);
+        (await kit.OrderAsync(restamped.Id)).Should().BeEquivalentTo(new
+        {
+            ShipmentId = (Guid?)null, PaidPrice = (decimal?)100m, PriceSetAt = (DateTimeOffset?)restampedAt,
+        }, "damgası sonradan basılmış: zincirde de kalır");
+        CountOf((await RunnerSeed.EventsAsync(kit, second)).Single(e => e.Action == BankDecisionActions.ShipmentUnbound))
+            .Should().Be((file, 2));
     }
 
     /// <summary>

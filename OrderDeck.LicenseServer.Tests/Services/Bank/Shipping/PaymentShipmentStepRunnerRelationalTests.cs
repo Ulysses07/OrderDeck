@@ -280,6 +280,42 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
             "saklı hold düşmedi, devirden sonra kümenin dosyasına uygulandı");
     }
 
+    /// <summary>
+    /// Devredilen bağın çözülmesinde ödenen fiyatın zincir okuması (kontrolcü kararı 3, Karar 15'e ek) SQL Server'da çevrilir ve
+    /// zinciri bulur: A (onay fiyatı 100) fiyat 120'deyken bağlar (<c>PaidPrice</c> 100, <c>PriceSetAt</c> bağ anı); A geri alınınca bağ
+    /// B'nin satırına (onay fiyatı 120) geçer; B geri alınınca çözme aynı bağı taşıyan A'nın (<c>Closed</c>) satırını bulur,
+    /// <c>PaidPrice</c> silinir, damga çözme anı. Adımlar üretimin <see cref="PaymentShipmentSteps.Revert"/>'iyle geri alınır. Kurallar
+    /// <see cref="PaymentShipmentStepRevertTests"/>'te (InMemory).
+    /// </summary>
+    [Fact]
+    public async Task Devredilen_bagin_cozulmesinde_odenen_fiyatin_zincir_okumasi_SQLe_cevrilir()
+    {
+        var customer = RunnerSeed.NewCustomer();
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var order = await RunnerSeed.OrderAsync(_kit, session, customer, 120m);
+        var first = await RunnerSeed.StepAsync(_kit, await RunnerSeed.PaymentAsync(_kit, 100m), customer, [new(order.Id, 100m)]);
+        (await RunAsync(first)).Should().Be(StepRunOutcome.Bound, "ön koşul: A bağladı");
+        var bond = await _kit.OrderAsync(order.Id);
+        (bond.PaidPrice, bond.PriceSetAt).Should().Be(((decimal?)100m, bond.ShipmentSetAt), "ön koşul: A onay fiyatını yazdı");
+        var second = await RunnerSeed.StepAsync(_kit, await RunnerSeed.PaymentAsync(_kit, 120m), customer, [new(order.Id, 120m)]);
+        Task RevertStepAsync(Guid stepId) => _kit.WithDbAsync(async db => PaymentShipmentSteps.Revert(
+            await db.PaymentShipmentSteps.Where(s => s.Id == stepId).ToListAsync(), DateTimeOffset.UtcNow));
+
+        await RevertStepAsync(first);
+        (await RunAsync(first)).Should().Be(StepRunOutcome.Closed);
+        (await RunnerSeed.LoadStepAsync(_kit, second)).Orders.Single().Should().BeEquivalentTo(new
+        {
+            BoundShipmentId = bond.ShipmentId, BoundSetAt = bond.ShipmentSetAt,
+        }, "ön koşul: bağ B'nin satırına geçti (Karar 14)");
+        await RevertStepAsync(second);
+        (await RunAsync(second)).Should().Be(StepRunOutcome.Closed);
+
+        var cleared = await _kit.OrderAsync(order.Id);
+        (cleared.ShipmentId, cleared.PaidPrice).Should().Be(((Guid?)null, (decimal?)null),
+            "ödenen fiyatı zincirin ilk adımı yazdı: bağla birlikte silinir");
+        cleared.PriceSetAt.Should().Be(cleared.ShipmentSetAt, "birim damgası çözme anını alır");
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();
