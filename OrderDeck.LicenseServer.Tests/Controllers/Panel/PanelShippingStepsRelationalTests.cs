@@ -24,11 +24,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>
 /// Kargo adımı listesinin ve aday ucunun sorguları GERÇEK SQL Server'da (S3d planı Görev 10, Karar 10, 22): InMemory sorguyu C#'ta
-/// koşar; bekleyen adımın ifadesi (<c>PaymentShipmentStepRules.Pending</c>), ödemeyle birleşim, adımın dosyası, havuz, beklenti okuması
-/// ve kişinin aday siparişleri SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez üretilir) iki sağlayıcıya
-/// yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Siparişin müşterisi SQL'de adımın müşteri satırıyla
-/// karşılaştırılmaz (<c>CustomerKey</c> BIN2, <c>Orders.CustomerId</c> varsayılan harman: doğrudan karşılaştırma 468; S2a devri):
-/// kişinin Id'leri sorguya parametreyle girer, eşitlik bellekte; komut metni bunu gösterir. Sayaç aynı ifadeyi okur
+/// koşar; bekleyen adımın ifadesi (<c>PaymentShipmentStepRules.Pending</c>), ödemeyle birleşim, adımın dosyası, havuz, beklenti okuması,
+/// borcun birim haritası ve kişinin aday siparişleri SQL'e çevrilemezse ancak burada düşer. Aynı senaryo (Id'ler ve anlar bir kez
+/// üretilir) iki sağlayıcıya yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Siparişin müşterisi SQL'de adımın
+/// müşteri satırıyla karşılaştırılmaz (<c>CustomerKey</c> BIN2, <c>Orders.CustomerId</c> varsayılan harman: doğrudan karşılaştırma 468;
+/// S2a devri): kişinin Id'leri sorguya parametreyle girer, eşitlik bellekte; komut metni bunu gösterir. Sayaç aynı ifadeyi okur
 /// (<c>shippingPending</c> = liste). Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -108,9 +108,10 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
     /// Banka lisansı (mod On, kargo ayarı 1000/80). Kişi A (IG) + B (TT, aynı grup) + A'ya birleşmiş kopya: A'nın siparişsiz
     /// <c>NeedsDecision(OrderSetUnknown)</c> adımı (aday ucu); devredilmiş yayında A'nın 100'lüğü, kopyanın 100'lüğü, ücret satırı,
     /// iptal edilmiş ve A'nın açık 100'lük dosyasına bağlı sipariş; canlı yayında B'nin 100'lüğü. D'nin 5×100 + 80 isteği, 500'lük
-    /// ödemesi, tahsisi ve <c>Confirmed</c> olayı, <c>NeedsDecision(Shortage)</c> adımı. E'nin 600'lük açık dosyasına bağlı üç 200'lük
-    /// siparişi ve <c>BoundNeedsDecision(Threshold)</c> adımı. Bekleyen sayılmayan <c>Waiting/SessionLive</c> ve <c>Closed</c> adım.
-    /// <see cref="SeedAsync"/> her çağrıda yeni varlıklar kurar.
+    /// ödemesi, tahsisi ve <c>Confirmed</c> olayı, <c>NeedsDecision(Shortage)</c> adımı; aynı kapsamdan bir saat önce yeniden istendi:
+    /// onaydaki kayıt "en yeni"den düşer, borç birim haritasıyla kapsamın en yeni satırından (80). E'nin 600'lük açık dosyasına bağlı
+    /// üç 200'lük siparişi ve <c>BoundNeedsDecision(Threshold)</c> adımı. Bekleyen sayılmayan <c>Waiting/SessionLive</c> ve
+    /// <c>Closed</c> adım. <see cref="SeedAsync"/> her çağrıda yeni varlıklar kurar.
     /// </summary>
     private sealed class Scenario
     {
@@ -139,6 +140,7 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
         private readonly Guid _fileA = Guid.NewGuid();
         private readonly Guid _fileE = Guid.NewGuid();
         private readonly Guid _recordD = Guid.NewGuid();
+        private readonly Guid _againD = Guid.NewGuid();
         private readonly List<Guid> _ordersD = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToList();
         private readonly List<Guid> _ordersE = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToList();
         private readonly Guid _cardPayment = Guid.NewGuid();
@@ -212,6 +214,7 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             });
             AddStep(db, _shortage, _shortPayment, Hex(_d), PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.Shortage,
                 _now.AddHours(-2), _ordersD.Select(o => (o, (Guid?)_recordD, 100m, (Guid?)null, (DateTimeOffset?)null)).ToList());
+            AddRecord(db, _againD, Hex(_d), _ordersD, productTotal: 500m, fee: 80m, requestedAt: _now.AddHours(-1));
 
             // E: 600'lük açık dosyaya bağlı üç 200'lük ⇒ eşik.
             foreach (var order in _ordersE)
@@ -328,11 +331,12 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
                 UpdatedAt = _now.AddHours(-3),
             });
 
-        /// <summary>Teslim edilmiş kira kaydı (<c>session:</c>, devredilmiş yayın), istekteki fiyatlar 100'lük.</summary>
+        /// <summary>Teslim edilmiş kira kaydı (<c>session:</c>, devredilmiş yayın), istekteki fiyatlar 100'lük; istek anı verilmezse beş
+        /// saat önce.</summary>
         private void AddRecord(LicenseDbContext db, Guid id, string customer, IReadOnlyList<Guid> orders, decimal productTotal,
-            decimal fee)
+            decimal fee, DateTimeOffset? requestedAt = null)
         {
-            var at = _now.AddHours(-5);
+            var at = requestedAt ?? _now.AddHours(-5);
             var scope = $"{PaymentRequestRules.SessionScopePrefix}{_released:N}";
             var personKey = PaymentPersonKey.ForCanonical(Guid.ParseExact(customer, "N"), null);
             db.PaymentRequestRecords.Add(new PaymentRequestRecord

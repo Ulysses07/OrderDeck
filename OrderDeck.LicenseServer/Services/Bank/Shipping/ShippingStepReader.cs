@@ -36,12 +36,17 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <see cref="PaymentShipmentStepRules.AllowedDecisions"/> (boş olmayan seçimle; boş seçimin tek kararını kart uygular), <c>Waiting</c>
 /// ve <c>Reverting</c>'te boş (<c>decide</c> 409 <c>stale</c>). <c>pool</c>: koşucunun eşik kuralının havuzu, müşteri satırının
 /// (asıl kaydın) açık dosyalarının tutarı, adımın açık dosyası dahil; kilitsiz. <c>debt</c>: seçimin okuma anındaki güncel borcu (Karar
-/// 5'in hesabı): onayda seçilen kayıtlar (ödemenin en yeni <c>Confirmed</c> olayı; Karar 1) adımın kişisinin okumasında
-/// <see cref="PaymentAllocationWriter.ConfirmUnits"/>'in birimleri, kalanlarıyla <see cref="PaymentExpectationMath.CurrentDebt"/>;
-/// kalan ödemenin kendi tahsisi düşülmüş hâlidir (500 + 80'e 500 ⇒ 80). Kişi başına bir okuma (bindirmesiz: kaydedilmemiş değişiklik
-/// yok). Seçimli nedende, boş seçimde, okumada <c>session:</c> satırı olmayan seçili kayıtta (okuyucunun 20 kapsam ve süre sınırı,
-/// aynı kapsamın daha yeni isteğinin "en yeni"den düşürdüğü kayıt, <c>cumulative</c>/<c>legacy</c>) ve kalanı bilinmeyen birimde boş:
-/// borç bilinmiyor. Görev 9'un <c>BoundNeedsDecision(RecipientPays)</c>'i doğumdaki <c>RecipientPays</c>'in kuralıyla aynıdır.</para>
+/// 5'in hesabı): onayda seçilen kayıtlar (ödemenin en yeni <c>Confirmed</c> olayı; Karar 1) adımın kişisinin okumasında birimlerine
+/// <see cref="ShortageTracker"/>'ın kuralıyla bağlanır (<see cref="ShortageTracker.UnitMapAsync"/>, <see cref="ShortageTracker.UnitsOf"/>):
+/// okumadaki kayıt kendi birimiyle; okumada olmayan kayıt (aynı kapsamın daha yeni isteği onu "en yeni"den düşürdü, kayıt vazgeçildi)
+/// kişinin kaydıysa ve kapsamı okumanın bir kişi×kapsam birimiyse o birimle, temsilcisi kapsamın en yeni satırı. Borç birimlerin
+/// kalanlarıyla <see cref="PaymentExpectationMath.CurrentDebt"/>; kalan ödemenin kendi tahsisi düşülmüş hâlidir (500 + 80'e 500 ⇒ 80;
+/// aynı kapsamdan yeniden istenince de 80). Liste ile <c>Shortage</c> izleyicisi aynı birimi ve aynı kalanı okur: izleyici soruyu
+/// açık tutarken liste borcu bilinmiyor demez. Kişi başına bir okuma ve bir birim haritası (bindirmesiz: kaydedilmemiş değişiklik yok).
+/// Seçimli nedende, boş seçimde, hiçbir birime bağlanamayan seçili kayıtta (Karar 19'un okunmayan birimi: okuyucunun 20 kapsam ve süre
+/// sınırının dışı; Birleştir/Ayır kapsamının okunmayan kaydı, başka kişinin kaydı), <c>session:</c> olmayan birimde
+/// (<c>cumulative</c>/<c>legacy</c>) ve kalanı bilinmeyen birimde boş: borç bilinmiyor. Görev 9'un
+/// <c>BoundNeedsDecision(RecipientPays)</c>'i doğumdaki <c>RecipientPays</c>'in kuralıyla aynıdır.</para>
 /// </summary>
 public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver customerIds, PaymentExpectationReader expectations)
 {
@@ -92,7 +97,7 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
 
         var pools = new Dictionary<string, IReadOnlyList<Shipment>>(StringComparer.Ordinal);
         var selections = new Dictionary<Guid, IReadOnlyList<Guid>>();
-        var persons = new Dictionary<string, PersonExpectations>(StringComparer.Ordinal);
+        var persons = new Dictionary<string, PersonUnits>(StringComparer.Ordinal);
         var items = new List<ShippingStepItemDto>(steps.Count);
         foreach (var step in steps)
         {
@@ -172,12 +177,13 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
             .ToListAsync(ct);
 
     /// <summary>
-    /// Seçimin güncel borcu (sınıf özeti, "Kartın girdileri", <c>debt</c>; Karar 5, 22): ödemenin seçimi (ödeme başına bir okuma) ve
-    /// adımın kişisinin okuması (kişi başına bir okuma); boş seçimde, birimi okumada olmayan seçili kayıtta ya da kalanı bilinmeyen
-    /// birimde boş. GUID'siz yerel müşteride kişi yoktur: boş.
+    /// Seçimin güncel borcu (sınıf özeti, "Kartın girdileri", <c>debt</c>; Karar 5, 19, 22): ödemenin seçimi (ödeme başına bir okuma)
+    /// adımın kişisinin okumasında <see cref="ShortageTracker"/>'ın birim kuralıyla (kişi başına bir okuma ve bir birim haritası); boş
+    /// seçimde, hiçbir birime bağlanamayan seçili kayıtta, <c>session:</c> olmayan birimde ya da kalanı bilinmeyen birimde boş. GUID'siz
+    /// yerel müşteride kişi yoktur: boş.
     /// </summary>
     private async Task<decimal?> DebtAsync(Guid licenseId, Guid paymentId, string customer, DateTimeOffset now,
-        Dictionary<Guid, IReadOnlyList<Guid>> selections, Dictionary<string, PersonExpectations> persons, CancellationToken ct)
+        Dictionary<Guid, IReadOnlyList<Guid>> selections, Dictionary<string, PersonUnits> persons, CancellationToken ct)
     {
         if (!PaymentPersonKey.TryParseGuid(customer, out var canonical)) return null;
         if (!selections.TryGetValue(paymentId, out var selection))
@@ -186,11 +192,15 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
 
         var key = (await expectations.PersonOfAsync(licenseId, canonical, ct)).PersonKey;
         if (!persons.TryGetValue(key, out var person))
-            persons[key] = person = await expectations.ReadAsync(licenseId, canonical, 0m, now, ct);
-        var read = person.Allocation.Where(r => r.Session).Select(r => r.RecordId).ToHashSet();
-        if (!selection.All(read.Contains)) return null;
-        var units = PaymentAllocationWriter.ConfirmUnits(person, selection);
-        return units.Any(u => u.Remaining is null) ? null : PaymentExpectationMath.CurrentDebt(units.Select(u => u.Remaining));
+        {
+            var read = await expectations.ReadAsync(licenseId, canonical, 0m, now, ct);
+            persons[key] = person = new PersonUnits(read, await ShortageTracker.UnitMapAsync(db, customerIds, licenseId, read, ct));
+        }
+
+        var units = ShortageTracker.UnitsOf(person.Read, person.Map, selection);
+        return units.Complete && units.Units.All(u => u.Remaining is not null)
+            ? PaymentExpectationMath.CurrentDebt(units.Units.Select(u => u.Remaining))
+            : null;
     }
 
     private static bool IsOpen(Shipment shipment) => shipment.Status is ShipmentStatus.Pending or ShipmentStatus.Held;
@@ -205,4 +215,8 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
     /// <summary>Adımın listede okunan alanları (ödemenin tutarıyla).</summary>
     private sealed record Head(Guid Id, int Version, PaymentShipmentStepState State, PaymentShipmentStepReason? Reason,
         PaymentShipmentStepDecision? Decision, Guid PaymentId, decimal Amount, string CustomerKey, DateTimeOffset StateChangedAt);
+
+    /// <summary>Kişinin okuması (bindirmesiz) ve kayıtlarının birim haritası (<see cref="ShortageTracker.UnitMapAsync"/>); kişi başına
+    /// bir kez (<see cref="DebtAsync"/>).</summary>
+    private sealed record PersonUnits(PersonExpectations Read, IReadOnlyDictionary<Guid, string> Map);
 }

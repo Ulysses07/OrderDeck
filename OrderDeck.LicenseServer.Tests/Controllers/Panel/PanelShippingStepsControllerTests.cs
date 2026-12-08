@@ -136,12 +136,13 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
 
     /// <summary>
     /// Liste öğesinin kart girdileri (Karar 22; B-W1 çekmeceleri): <c>debt</c> seçimin okuma anındaki güncel borcu, ödemenin kendi
-    /// tahsisi düşülmüş (5×100 + 80'e 500 ⇒ 80), seçimli nedende boş; <c>pool</c> koşucunun (d)'sindeki havuz (müşteri satırının
-    /// açık dosyaları, adımın açık dosyası dahil); <c>live</c> devredilmemiş yayının siparişi; <c>selectable</c> seçimli neden;
-    /// <c>allowedDecisions</c> nedenin kararları (eşikte <c>ship-now</c>, <c>hold</c>; <c>Waiting</c> adımda yok: <c>decide</c> 409);
-    /// <c>shipment</c> adımın dosyası (Id, sürüm, durum, tutar; dosyasız adımda boş). Görev 9'un <c>BoundNeedsDecision(RecipientPays)</c>
-    /// hâli doğumdaki <c>RecipientPays</c>'in kuralıyla (aynı kararlar ve borç). Karar teli Karar 13 ile: bağlı adımda uygulanmış karar
-    /// (<c>hold</c>) olduğu gibi.
+    /// tahsisi düşülmüş (5×100 + 80'e 500 ⇒ 80), seçimli nedende boş; aynı kapsamın daha yeni isteği onaydaki kaydı "en yeni"den
+    /// düşürünce de 80 (birim okunuyor: <c>Shortage</c> izleyicisinin birim kuralı, Karar 19); <c>pool</c> koşucunun (d)'sindeki
+    /// havuz (müşteri satırının açık dosyaları, adımın açık dosyası dahil); <c>live</c> devredilmemiş yayının siparişi;
+    /// <c>selectable</c> seçimli neden; <c>allowedDecisions</c> nedenin kararları (eşikte <c>ship-now</c>, <c>hold</c>;
+    /// <c>Waiting</c> adımda yok: <c>decide</c> 409); <c>shipment</c> adımın dosyası (Id, sürüm, durum, tutar; dosyasız adımda boş).
+    /// Görev 9'un <c>BoundNeedsDecision(RecipientPays)</c> hâli doğumdaki <c>RecipientPays</c>'in kuralıyla (aynı kararlar ve borç).
+    /// Karar teli Karar 13 ile: bağlı adımda uygulanmış karar (<c>hold</c>) olduğu gibi.
     /// </summary>
     [Fact]
     public async Task Liste_ogesi_borc_havuz_canli_secimli_gecerli_kararlar_ve_dosya_surumu()
@@ -154,7 +155,7 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         var shortUsername = NewUsername();
         var shortCustomer = await CustomerAsync(kit, shortUsername);
         await RunnerSeed.FileWithOrdersAsync(kit, released, Hex(shortCustomer), 120m);
-        var (_, shortRecord) = await SeedRequestAsync(kit, released, shortCustomer);
+        var (shortOrders, shortRecord) = await SeedRequestAsync(kit, released, shortCustomer);
         var shortage = (await ConfirmAsync(kit, shortCustomer, 500m, shortRecord)).Steps.Should().ContainSingle().Subject;
         shortage.Reason.Should().Be(PaymentShipmentStepReason.Shortage, "ön koşul: 500 < 580");
 
@@ -245,6 +246,20 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
             ("boundneedsdecision", "recipientpays", birth.Debt, false, (decimal?)500m));
         boundPayer.AllowedDecisions.Should().Equal(birth.AllowedDecisions);
         boundPayer.Shipment.Should().Be(new ShippingStepShipmentDto(payerFile, 1, "pending", 500m));
+
+        // Operatör aynı yayından yeniden ödeme ister: aynı kapsamın daha yeni Delivered isteği onaydaki kaydı "en yeni"den düşürür,
+        // birim (kişi×kapsam) okunmaya devam eder. Borç Shortage izleyicisinin birim kuralıyla kapsamın en yeni satırından: 580 − 500.
+        var again = await RunnerSeed.RequestAsync(kit, Hex(shortCustomer), released, shortOrders, fee: 80m, DateTimeOffset.UtcNow);
+        PersonExpectations reread;
+        using (var scope = _factory.Services.CreateScope())
+            reread = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(kit.LicenseId, shortCustomer,
+                0m, DateTimeOffset.UtcNow, CancellationToken.None);
+        var newest = reread.Allocation.Should().ContainSingle("ön koşul: onaydaki kayıt okumada yok, kapsamın en yenisi yeni istek")
+            .Subject;
+        (newest.RecordId, newest.Remaining).Should().Be((again, (decimal?)80m), "ön koşul: ödemenin tahsisi kapsamdan düşülür");
+        var displaced = (await ListAsync(kit.Client)).Items.Single(i => i.Id == shortage.Id);
+        (displaced.State, displaced.Reason, displaced.Debt).Should().Be(("needsdecision", "shortage", (decimal?)80m),
+            "birim okunuyor: Karar 19'un okunmayan birimi değil, izleyicinin açık tuttuğu kalan");
     }
 
     /// <summary>

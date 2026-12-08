@@ -123,7 +123,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
         // Adaylar çağıranın okumasıyla seçilir (yalnız birim üyeliği, kalana bakılmaz): birimine dokunulmayan ödemede kişi yeniden
         // okunmaz.
-        var map = await UnitMapAsync(licenseId, person, ct);
+        var map = await UnitMapAsync(db, customerIds, licenseId, person, ct);
         var added = AddedOf(lines, map);
         if (added.Count == 0) return [];
 
@@ -138,7 +138,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             var steps = payment.ToList();
             var fresh = await PersonOfAsync(steps[0], now, ct);
             if (fresh is null) continue;
-            var freshMap = await UnitMapAsync(licenseId, fresh, ct);
+            var freshMap = await UnitMapAsync(db, customerIds, licenseId, fresh, ct);
             var delta = AddedOf(lines, freshMap);
             var units = UnitsOf(fresh, freshMap, records[payment.Key]);
             if (!units.Units.Any(u => delta.ContainsKey(u.Key)) || !Settled(fresh, units, delta)) continue;
@@ -167,7 +167,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
         foreach (var person in await PersonsOfRecordsAsync(licenseId, paid.Select(a => a.ExpectationId).Distinct().ToList(), now, ct))
         {
-            var map = await UnitMapAsync(licenseId, person, ct);
+            var map = await UnitMapAsync(db, customerIds, licenseId, person, ct);
             var removed = paid
                 .Where(a => map.ContainsKey(a.ExpectationId))
                 .GroupBy(a => map[a.ExpectationId], StringComparer.Ordinal)
@@ -401,9 +401,11 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>
     /// Kaydın birimi (sınıf özeti, "Kişi ve birimler"): okumanın tahsis görüntüsündeki kayıtlar kendi birimleriyle; kişinin öbür kayıtları
-    /// (her hâlde) kapsamı okumanın bir kişi×kapsam birimiyse o birimle. İzlemesiz okur.
+    /// (her hâlde) kapsamı okumanın bir kişi×kapsam birimiyse o birimle. Kargo listesinin borcu (<see cref="ShippingStepReader"/>,
+    /// <c>debt</c>) onayın seçimini aynı kuralla birimlere bağlar: liste ile izleyici aynı birimi ve kalanı okur. İzlemesiz okur.
     /// </summary>
-    private async Task<IReadOnlyDictionary<Guid, string>> UnitMapAsync(Guid licenseId, PersonExpectations person, CancellationToken ct)
+    internal static async Task<IReadOnlyDictionary<Guid, string>> UnitMapAsync(LicenseDbContext db, CustomerIdResolver customerIds,
+        Guid licenseId, PersonExpectations person, CancellationToken ct)
     {
         var map = person.Allocation.ToDictionary(r => r.RecordId, r => r.UnitKey);
         var units = person.Allocation.Select(r => r.UnitKey).ToHashSet(StringComparer.Ordinal);
@@ -429,7 +431,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <summary>Adımın ödemesinin birimleri (<see cref="UnitsOf"/>), kişinin okumasıyla.</summary>
     private async Task<PaymentUnits> UnitsOfPaymentAsync(PaymentShipmentStep step, PersonExpectations person, CancellationToken ct)
     {
-        var map = await UnitMapAsync(step.LicenseId, person, ct);
+        var map = await UnitMapAsync(db, customerIds, step.LicenseId, person, ct);
         var records = await RecordsOfPaymentsAsync(step.LicenseId, new[] { step.PaymentId }, ct);
         return UnitsOf(person, map, records[step.PaymentId]);
     }
@@ -449,11 +451,12 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     }
 
     /// <summary>
-    /// Ödemenin seçtiği birimler (sınıf özeti, "Kişi ve birimler"): kayıtların birimleri, "Evet"in birim kuralıyla
-    /// (<see cref="PaymentAllocationWriter.ConfirmUnits"/>; yalnız kapsamdan bulunan birimin temsilcisi kapsamın en yeni satırı). Bir kayıt
-    /// birime bağlanamadıysa, kayıt yoksa ya da birim <c>session:</c> değilse eksiktir (kalan bilinmez).
+    /// Ödemenin seçtiği birimler (sınıf özeti, "Kişi ve birimler"): kayıtların (burada ödemenin adımlarının satırlarındaki kayıtlar,
+    /// kargo listesinin borcunda onayın seçimi) birimleri, "Evet"in birim kuralıyla (<see cref="PaymentAllocationWriter.ConfirmUnits"/>;
+    /// yalnız kapsamdan bulunan birimin temsilcisi kapsamın en yeni satırı). Bir kayıt birime bağlanamadıysa, kayıt yoksa ya da birim
+    /// <c>session:</c> değilse eksiktir (kalan bilinmez).
     /// </summary>
-    private static PaymentUnits UnitsOf(PersonExpectations person, IReadOnlyDictionary<Guid, string> map, IReadOnlyList<Guid> records)
+    internal static PaymentUnits UnitsOf(PersonExpectations person, IReadOnlyDictionary<Guid, string> map, IReadOnlyList<Guid> records)
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var complete = records.Count > 0;
@@ -542,5 +545,5 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     private static bool IsOpen(Shipment shipment) => shipment.Status is ShipmentStatus.Pending or ShipmentStatus.Held;
 
     /// <summary>Ödemenin seçtiği birimler ve hepsinin okumada bulunup bulunmadığı (sınıf özeti, "Kişi ve birimler").</summary>
-    private sealed record PaymentUnits(IReadOnlyList<AllocationUnit> Units, bool Complete);
+    internal sealed record PaymentUnits(IReadOnlyList<AllocationUnit> Units, bool Complete);
 }
