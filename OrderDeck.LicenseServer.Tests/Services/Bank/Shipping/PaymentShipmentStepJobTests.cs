@@ -28,8 +28,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// <summary>
 /// Kargo adımının 5 dakikalık işi, commit sonrası tetiği ve günlük uyarısı (banka havalesi spec'i 2026-10-10 §4.6.1-4/5, §4.6.2,
 /// §4.6.3, §14 "Gözlem", §2.7; S3d planı Görev 7, Karar 7, 8, 9, 25, 26), InMemory: iş DI'ın yeni bir kapsamından çözülüp doğrudan
-/// çağrılır (<c>Testing</c>'de Hangfire sunucusu yok). İş vadesi gelen adımları bütün lisanslarda tarar: boş tablo, uyarının sayımı ve
-/// hata yalıtımı kendi fabrikalarında koşar; öbür testler adımlarını işin işleyeceği ya da hiç dokunmayacağı hâlde bırakır. Saatin
+/// çağrılır (<c>Testing</c>'de Hangfire sunucusu yok). İş vadesi gelen adımları bütün lisanslarda tarar: boş tablo, uyarının sayımı,
+/// hata yalıtımı ve karar sorusu geçişinin sayfalanması kendi fabrikalarında koşar; öbür testler adımlarını işin işleyeceği ya da hiç
+/// dokunmayacağı hâlde bırakır. Saatin
 /// ilerlemesi adımın vadesi geri çekilerek kurulur (iş ve koşucu sunucu saatini okur). Adım, ödeme ve dosya
 /// <see cref="RunnerSeed"/>'le, lisans, yayın ve sipariş <see cref="SalesCommandTestKit"/>'le; "Evet"in commit sonrası kuyruğu
 /// <see cref="BankConfirmTests"/>'te. Tohumlar üretilir (kimlik, adres).
@@ -277,6 +278,208 @@ public sealed class PaymentShipmentStepJobTests : IClassFixture<ShippingJobApiFa
             (await RunnerSeed.EventsAsync(kit, stepId)).Should().BeEmpty(why);
         }
         (await RunnerSeed.LoadStepAsync(kit, otherStep)).Version.Should().Be(0, "bağı kuran öbür adıma dokunulmaz");
+    }
+
+    /// <summary>
+    /// Adımın dosyası koşucunun kuralıyla bulunur: kurduğu bağ, yani satırın bağı siparişin bugünkü bağına eşit (§4.6.5,
+    /// <c>SetBy</c>). Mod Off push'u bağlı siparişi başka bir açık dosyaya taşır, <c>ShipmentSetAt</c>'e dokunmaz (K4): satır eski
+    /// dosyayı göstermeye devam eder. Eski dosya kargolansa da soru kalır: adımın kurduğu bağ kalmadı, kümenin siparişi bugün açık
+    /// dosyada.
+    /// </summary>
+    [Fact]
+    public async Task Mod_Off_pushunun_baska_acik_dosyaya_tasidigi_siparisin_eski_dosyasi_kargolansa_da_soru_kalir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var asking = await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.Threshold, ShipmentStatus.Shipped);
+        var step = await RunnerSeed.LoadStepAsync(kit, asking.Step);
+        var orderId = step.Orders.Single().OrderId;
+        var openFile = await RunnerSeed.FileAsync(kit, step.CustomerKey, ShipmentStatus.Pending, DateTimeOffset.UtcNow.AddMinutes(-20));
+        // Mod Off push'u (K4, OrderUnitMerge): yalnız ShipmentId yazılır, damga olduğu gibi kalır.
+        await kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == orderId)).ShipmentId = openFile);
+
+        await RunJobAsync(_factory);
+
+        var kept = await RunnerSeed.LoadStepAsync(kit, asking.Step);
+        (kept.State, kept.Reason, kept.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold, 0),
+            "adımın kurduğu bağ kalmadı, kümenin siparişi açık dosyada: soru kalır");
+        (await RunnerSeed.EventsAsync(kit, asking.Step)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Kargoya verilirken iptal edilmiş siparişin bağı çözülür (<c>ShipmentShipping.UnlinkCancelled</c>: <c>ShipmentId</c> boş, damga
+    /// kargolama anı): ne adımın kurduğu bağ ne kümenin bugünkü dosyası kalır, adımın dosyası satırın kayıtlı bağıdır. O dosya
+    /// kargolandı: soru kalkar (koruma: yalnız <c>SetBy</c>'a bakan kural adımı dosyasız bırakıp soruyu açık tutardı).
+    /// </summary>
+    [Fact]
+    public async Task Kargolamada_iptalle_bagi_cozulen_siparisin_dosyasi_kargolandiysa_soru_kalkar()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var asking = await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.Shortage, ShipmentStatus.Shipped);
+        var orderId = (await RunnerSeed.LoadStepAsync(kit, asking.Step)).Orders.Single().OrderId;
+        var shippedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await RunnerSeed.CancelAsync(kit, orderId, shippedAt.AddMinutes(-5), stamped: true);
+        await kit.WithDbAsync(async db =>
+        {
+            var order = await db.Orders.SingleAsync(o => o.Id == orderId);
+            var file = await db.Shipments.SingleAsync(s => s.Id == asking.File);
+            OrderDeck.LicenseServer.Services.Sync.ShipmentShipping.UnlinkCancelled([order], [file], shippedAt)
+                .Should().ContainSingle("ön koşul: kargolamada iptal edilenin bağı çözüldü");
+        });
+
+        await RunJobAsync(_factory);
+
+        var closed = await RunnerSeed.LoadStepAsync(kit, asking.Step);
+        (closed.State, closed.Reason, closed.Version).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, 1), "satırın kayıtlı bağının dosyası kargolandı");
+        (await RunnerSeed.EventsAsync(kit, asking.Step)).Should().ContainSingle()
+            .Which.Action.Should().Be(BankDecisionActions.ShipmentStepChanged);
+    }
+
+    /// <summary>
+    /// Kapanış seçimde görülen jetonla yazılır (sınıf özeti, "Kapanmış dosyada karar sorusu"): dosya kümesi okunduktan sonra adıma
+    /// başka bir yazım dokunduysa (burada bağ devri, Karar 14: siparişin açık dosyadaki bağı adımın bağsız satırına geçer, hâl aynı,
+    /// jeton + 1) soru bayat kümeyle kaldırılmaz; adım atlanır, olay yazılmaz. Sonraki koşu taze okur: devredilen bağın dosyası açık,
+    /// soru kalır. Rakip yazım işin önceki kapanışının kaydında koşar (<see cref="RaceSaveHook"/>: yarış sıraya dayanır).
+    /// </summary>
+    [Fact]
+    public async Task Kapanis_secimde_gorulen_jetonla_yazilir_arada_adima_yazim_dokunduysa_atlanir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var earlier = await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.Threshold, ShipmentStatus.Shipped);
+        await kit.WithDbAsync(async db =>
+            (await db.PaymentShipmentSteps.SingleAsync(s => s.Id == earlier.Step)).StateChangedAt = now.AddHours(-3));
+
+        // Sonraki adım: kendi bağının dosyası kargolandı; öbür siparişi başka bir bağla açık dosyada, satırı bağsız.
+        var customer = RunnerSeed.NewCustomer();
+        var own = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var other = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var boundAt = now.AddHours(-1);
+        var shippedFile = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Shipped, boundAt);
+        await RunnerSeed.BindAsync(kit, own.Id, shippedFile, boundAt);
+        var openFile = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Pending, boundAt);
+        var otherBoundAt = now.AddMinutes(-30);
+        await RunnerSeed.BindAsync(kit, other.Id, openFile, otherBoundAt);
+        var later = await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 200m), customer,
+            [new(own.Id, 100m, BoundShipmentId: shippedFile, BoundSetAt: boundAt), new(other.Id, 100m)], s =>
+            {
+                AskWhileBound(s, PaymentShipmentStepReason.Threshold);
+                s.StateChangedAt = now.AddHours(-2);
+            });
+
+        void Arm() => _factory.Hook.Once(async context =>
+        {
+            if (!context.ChangeTracker.Entries<PaymentShipmentStep>()
+                    .Any(e => e.Entity.Id == earlier.Step && e.State == EntityState.Modified))
+            {
+                Arm();
+                return;
+            }
+
+            await kit.WithDbAsync(async db =>
+            {
+                var step = await db.PaymentShipmentSteps.Include(s => s.Orders).SingleAsync(s => s.Id == later);
+                var row = step.Orders.Single(o => o.OrderId == other.Id);
+                row.BoundShipmentId = openFile;
+                row.BoundSetAt = otherBoundAt;
+                step.Version++;
+            });
+        });
+        Arm();
+        try
+        {
+            await RunJobAsync(_factory);
+        }
+        finally
+        {
+            _factory.Hook.Disarm();
+        }
+
+        (await RunnerSeed.LoadStepAsync(kit, earlier.Step)).State.Should().Be(PaymentShipmentStepState.Bound,
+            "ön koşul: rakip yazım önceki adımın kapanış kaydında koştu");
+        var skipped = await RunnerSeed.LoadStepAsync(kit, later);
+        (skipped.State, skipped.Reason, skipped.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold, 1),
+            "seçimden sonra adıma yazım dokundu: soru bayat dosya kümesiyle kaldırılmaz, jeton yalnız devrinki");
+        (await RunnerSeed.EventsAsync(kit, later)).Should().BeEmpty();
+
+        await RunJobAsync(_factory);
+
+        var fresh = await RunnerSeed.LoadStepAsync(kit, later);
+        (fresh.State, fresh.Reason, fresh.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold, 1),
+            "sonraki koşu taze okur: devredilen bağın dosyası açık, soru kalır");
+        (await RunnerSeed.EventsAsync(kit, later)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Karar sorusu geçişi sayfalarla sonuna dek tarar (sınıf özeti): dosyası hâlâ açık (yanıt bekleyen) bir sayfa dolusu
+    /// (<see cref="PaymentShipmentStepJob.BatchSize"/>) eski soru varken daha yeni ve dosyası kargolanmış adımın sorusu da aynı koşuda
+    /// kalkar; eski sorular kalır. Biriken sorular başka adımların kapanışını durdurmaz. Kendi fabrikasında (iş bütün lisansları
+    /// tarar).
+    /// </summary>
+    [Fact]
+    public async Task Karar_sorusu_gecisi_sayfalarla_sonuna_dek_tarar_dosyasi_acik_eski_sorular_yeniyi_bekletmez()
+    {
+        using var factory = new ShippingJobApiFactory();
+        var kit = await Kit.CreateAsync(factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var customer = RunnerSeed.NewCustomer();
+        var order = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var boundAt = now.AddHours(-6);
+        var heldFile = await RunnerSeed.FileAsync(kit, customer, ShipmentStatus.Held, boundAt, heldAt: boundAt);
+        await RunnerSeed.BindAsync(kit, order.Id, heldFile, boundAt);
+        var old = new List<Guid>();
+        await kit.WithDbAsync(db =>
+        {
+            for (var i = 0; i < PaymentShipmentStepJob.BatchSize; i++)
+            {
+                var payment = new Payment
+                {
+                    Id = Guid.NewGuid(), LicenseId = kit.LicenseId, Amount = 100m, PaidAt = boundAt,
+                    ReferansNo = $"r-{Guid.NewGuid():N}", Status = PaymentStatus.Approved, ApprovedAt = boundAt, CreatedAt = boundAt,
+                    UpdatedAt = boundAt,
+                };
+                var changedAt = now.AddHours(-5).AddSeconds(i);
+                var step = new PaymentShipmentStep
+                {
+                    Id = Guid.NewGuid(), PaymentId = payment.Id, LicenseId = kit.LicenseId, CustomerKey = customer,
+                    State = PaymentShipmentStepState.BoundNeedsDecision, Reason = PaymentShipmentStepReason.Threshold,
+                    CreatedAt = changedAt, StateChangedAt = changedAt,
+                };
+                step.Orders.Add(new PaymentShipmentStepOrder
+                {
+                    StepId = step.Id, OrderId = order.Id, LicenseId = kit.LicenseId, PriceAtApproval = 100m,
+                    BoundShipmentId = heldFile, BoundSetAt = boundAt,
+                });
+                db.Payments.Add(payment);
+                db.PaymentShipmentSteps.Add(step);
+                old.Add(step.Id);
+            }
+
+            return Task.CompletedTask;
+        });
+        var newer = await AskingBoundStepAsync(kit, session, PaymentShipmentStepReason.Shortage, ShipmentStatus.Shipped);
+
+        await RunJobAsync(factory);
+
+        var closed = await RunnerSeed.LoadStepAsync(kit, newer.Step);
+        (closed.State, closed.Reason, closed.Version).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, 1),
+            "ilk sayfanın ötesindeki, dosyası kargolanmış adımın sorusu da kalkar");
+        var kept = await kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => old.Contains(s.Id))
+            .Select(s => new { s.State, s.Reason, s.Version })
+            .ToListAsync());
+        kept.Should().HaveCount(PaymentShipmentStepJob.BatchSize)
+            .And.OnlyContain(s => s.State == PaymentShipmentStepState.BoundNeedsDecision
+                                  && s.Reason == PaymentShipmentStepReason.Threshold && s.Version == 0,
+                "dosyası açık (Held) eski sorular kalır");
     }
 
     /// <summary>

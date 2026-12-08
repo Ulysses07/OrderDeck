@@ -32,12 +32,17 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <para><b>Kapanmış dosyada karar sorusu (§4.6.2).</b> <c>Threshold</c> ya da <c>Shortage</c> bekleyen bağlı adımın
 /// (<c>BoundNeedsDecision</c>) dosyası artık <c>Pending</c> ya da <c>Held</c> değilse ("Elle gir" ya da başka adımın kararı kargoladı
 /// ya da alıcı ödemeli yaptı) soru kalkar: adım <c>Bound</c>, neden boşalır, hâl anı koşunun anı, jeton + 1, olay
-/// <c>ShipmentStepChanged</c> (<c>{fromState, fromReason, state, reason, cause}</c>, yalnız kod). Adımın dosyası kurduğu bağların
-/// dosyalarıdır (satırların <c>BoundShipmentId</c>'si); kendi bağı olmayan adımda (kalan ödemesiyle bağlı) kümenin bağlı olduğu
-/// dosyalardır (siparişlerin bugünkü <c>ShipmentId</c>'si, Karar 22'nin "kümesinin başka adımca bağlandığı" dosyası). Biri açıksa
-/// soru kalır; dosyası bilinmeyen adımda kural uygulanmaz. <c>OrdersChanged</c> operatör görmeden kapanmaz. Okuma kilitsizdir, yazım
-/// adımın jetonuyla: arada adıma başka yazım (kart kararı) dokunduysa kayıt düşer, adım bu koşuda atlanır (hata sayılmaz), sonraki
-/// koşu taze okur.</para>
+/// <c>ShipmentStepChanged</c> (<c>{fromState, fromReason, state, reason, cause}</c>, yalnız kod). Adımın dosyası, <c>Excluded</c>
+/// olmayan satırlardan, sırayla: (1) kurduğu bağların dosyaları (satırın bağı siparişin bugünkü bağına eşit: koşucunun ve okuyucunun
+/// <c>SetBy</c> eşitliği, §4.6.5); yoksa (2) kümenin siparişlerinin bugünkü dosyaları (kalan ödemesiyle bağlı adımda Karar 22'nin
+/// "kümesinin başka adımca bağlandığı" dosyası; mod Off push'unun başka dosyaya taşıdığı sipariş de buradan: push
+/// <c>ShipmentSetAt</c>'e dokunmaz, K4, satır eski dosyayı gösterir); o da yoksa (3) satırların kayıtlı bağı (kargoya verilirken
+/// iptal edilmiş siparişin bağı çözülür, <c>ShipmentShipping</c>). Biri açıksa soru kalır; dosyası bilinmeyen adımda kural
+/// uygulanmaz. <c>OrdersChanged</c> operatör görmeden kapanmaz. Sorular <c>StateChangedAt</c> sırasıyla, <see cref="BatchSize"/>'lık
+/// sayfalarla sonuna dek taranır: dosyası açık (yanıt bekleyen) eski sorular yenilerin kapanışını bekletmez. Okuma kilitsizdir;
+/// kapanış seçimde görülen jetonla yazılır: seçimden sonra adıma başka yazım (kart kararı, bağ devri, sorunun yeniden sorulması)
+/// dokunduysa kayıt yazılmaz, adım atlanır (hata sayılmaz), sonraki koşu taze okur. Siparişin ve dosyanın sonraki değişimi adımın
+/// jetonunu artırmaz: kural okunduğu andaki hâle uygulanır.</para>
 ///
 /// <para><b>Hata yalıtımı</b> (<see cref="BankMatchSweepJob"/>'ın kalıbı): bir adımın hatası sıradakini bekletmez. Hata adımın
 /// Id'siyle loglanır (ilk <see cref="MaxReportedFailures"/>'i Error, gerisi Debug), sıradakine geçilir, sonda tek
@@ -74,7 +79,8 @@ public sealed class PaymentShipmentStepJob(
     /// <summary>Günde bir, 05:23 UTC.</summary>
     public const string AlertCron = "23 5 * * *";
 
-    /// <summary>Koşu başına en çok bu kadar vadeli adım (ve bu kadar karar sorusu) işlenir; kalanı sonraki tık alır.</summary>
+    /// <summary>Koşu başına en çok bu kadar vadeli adım işlenir, kalanı sonraki tık alır; karar sorusu geçişinin sayfa boyu (sorular
+    /// sonuna dek taranır).</summary>
     public const int BatchSize = 200;
 
     /// <summary>Koşu başına Error düzeyinde loglanan ve <see cref="AggregateException"/>'a konan en fazla hata.</summary>
@@ -172,22 +178,46 @@ public sealed class PaymentShipmentStepJob(
     }
 
     /// <summary>
-    /// Kapanmış dosyada karar sorusu (sınıf özeti): <c>Threshold</c> ya da <c>Shortage</c> bekleyen bağlı adımlardan dosyalarının hiçbiri
-    /// açık olmayanlar <c>Bound</c> olur. Adımları ve dosyaları izlemesiz okur; her kapanış kendi kaydıyla, adımın jetonuyla. Kalkan soru
-    /// sayısını döner.
+    /// Kapanmış dosyada karar sorusu (sınıf özeti): <c>Threshold</c> ya da <c>Shortage</c> bekleyen bağlı adımlar <c>StateChangedAt</c>
+    /// sırasıyla (eşitlikte Id), <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır; dosyalarının hiçbiri açık olmayanlar
+    /// <c>Bound</c> olur. Adımları ve dosyaları izlemesiz okur; her kapanış kendi kaydıyla, seçimde görülen jetonla. Kalkan soru sayısını
+    /// döner.
     /// </summary>
     private async Task<int> CloseQuestionsOnClosedFilesAsync(DateTimeOffset now, Failures failures, CancellationToken ct)
     {
-        var asking = await db.PaymentShipmentSteps.AsNoTracking()
-            .Where(s => s.State == PaymentShipmentStepState.BoundNeedsDecision
-                        && (s.Reason == PaymentShipmentStepReason.Threshold || s.Reason == PaymentShipmentStepReason.Shortage))
-            .OrderBy(s => s.StateChangedAt).ThenBy(s => s.Id)
-            .Select(s => s.Id)
-            .Take(BatchSize)
-            .ToListAsync(ct);
-        if (asking.Count == 0) return 0;
+        var closed = 0;
+        AskingStep? last = null;
+        while (true)
+        {
+            var asking = db.PaymentShipmentSteps.AsNoTracking()
+                .Where(s => s.State == PaymentShipmentStepState.BoundNeedsDecision
+                            && (s.Reason == PaymentShipmentStepReason.Threshold || s.Reason == PaymentShipmentStepReason.Shortage));
+            if (last is not null)
+            {
+                var (afterAt, afterId) = (last.StateChangedAt, last.Id);
+                asking = asking.Where(s => s.StateChangedAt > afterAt
+                                           || (s.StateChangedAt == afterAt && s.Id.CompareTo(afterId) > 0));
+            }
 
-        var files = await StepFilesAsync(asking, ct);
+            var page = await asking
+                .OrderBy(s => s.StateChangedAt).ThenBy(s => s.Id)
+                .Select(s => new AskingStep(s.Id, s.Version, s.StateChangedAt))
+                .Take(BatchSize)
+                .ToListAsync(ct);
+            closed += await ClosePageAsync(page, now, failures, ct);
+            if (page.Count < BatchSize) return closed;
+            last = page[^1];
+        }
+    }
+
+    /// <summary>Bir sayfanın kapanışları (sınıf özeti): dosyası bilinen ve hiçbiri açık olmayan adımlar, hata yalıtımıyla. Kalkan soru
+    /// sayısını döner.</summary>
+    private async Task<int> ClosePageAsync(
+        IReadOnlyList<AskingStep> page, DateTimeOffset now, Failures failures, CancellationToken ct)
+    {
+        if (page.Count == 0) return 0;
+
+        var files = await StepFilesAsync(page.Select(s => s.Id).ToList(), ct);
         var fileIds = files.Values.SelectMany(f => f).Distinct().ToList();
         var open = (await db.Shipments.AsNoTracking()
                 .Where(s => fileIds.Contains(s.Id) && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
@@ -196,22 +226,22 @@ public sealed class PaymentShipmentStepJob(
             .ToHashSet();
 
         var closed = 0;
-        foreach (var stepId in asking.Where(id => files[id].Count > 0 && !files[id].Any(open.Contains)))
+        foreach (var seen in page.Where(s => files[s.Id].Count > 0 && !files[s.Id].Any(open.Contains)))
         {
             try
             {
-                if (await CloseQuestionAsync(stepId, now, ct)) closed++;
+                if (await CloseQuestionAsync(seen, now, ct)) closed++;
             }
             catch (Exception ex) when (BankPaymentDecisionService.IsRetryable(ex) && !ct.IsCancellationRequested)
             {
-                // Adıma bu arada başka bir yazım (kart kararı, geri alma) dokundu: hata değil, sonraki koşu taze okur.
+                // Adıma yeniden okumadan sonra başka bir yazım (kart kararı, geri alma) dokundu: hata değil, sonraki koşu taze okur.
                 log.LogInformation(
                     "Kargo adımı {StepId}: karar sorusu kaldırılamadı, eşzamanlı yazım (sql={SqlNumber}); sonraki koşu taze okur",
-                    stepId, BankPaymentDecisionService.SqlNumberOf(ex));
+                    seen.Id, BankPaymentDecisionService.SqlNumberOf(ex));
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
             {
-                Fail(failures, ex, stepId);
+                Fail(failures, ex, seen.Id);
             }
             finally
             {
@@ -223,50 +253,64 @@ public sealed class PaymentShipmentStepJob(
     }
 
     /// <summary>
-    /// Adımların dosyaları (sınıf özeti, "Kapanmış dosyada karar sorusu"): kurduğu bağların dosyaları; kendi bağı yoksa kümesinin
-    /// (<c>Excluded</c> olmayan satırlarının siparişlerinin) bağlı olduğu dosyalar. Her adım için bir giriş (bilinmiyorsa boş).
-    /// İzlemesiz okur.
+    /// Adımların dosyaları (sınıf özeti, "Kapanmış dosyada karar sorusu"), <c>Excluded</c> olmayan satırlardan: kurduğu bağların
+    /// dosyaları; yoksa kümenin siparişlerinin bugünkü dosyaları; o da yoksa satırların kayıtlı bağı. Her adım için bir giriş
+    /// (bilinmiyorsa boş). İzlemesiz okur.
     /// </summary>
     private async Task<IReadOnlyDictionary<Guid, IReadOnlyList<Guid>>> StepFilesAsync(
         IReadOnlyList<Guid> stepIds, CancellationToken ct)
     {
-        var rows = await db.PaymentShipmentStepOrders.AsNoTracking()
-            .Where(o => stepIds.Contains(o.StepId) && !o.Excluded)
-            .Select(o => new { o.StepId, o.OrderId, o.BoundShipmentId })
-            .ToListAsync(ct);
-        var own = rows.Where(r => r.BoundShipmentId is not null)
-            .GroupBy(r => r.StepId)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<Guid>)g.Select(r => r.BoundShipmentId!.Value).Distinct().ToList());
+        var rows = (await db.PaymentShipmentStepOrders.AsNoTracking()
+                .Where(o => stepIds.Contains(o.StepId) && !o.Excluded)
+                .Select(o => new StepRow(o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt))
+                .ToListAsync(ct))
+            .ToLookup(r => r.StepId);
+        var orderIds = rows.SelectMany(g => g).Select(r => r.OrderId).Distinct().ToList();
+        var orders = orderIds.Count == 0
+            ? new Dictionary<Guid, OrderBond>()
+            : await db.Orders.AsNoTracking()
+                .Where(o => orderIds.Contains(o.Id))
+                .Select(o => new OrderBond(o.Id, o.ShipmentId, o.ShipmentSetAt))
+                .ToDictionaryAsync(o => o.Id, ct);
 
-        var unboundOrders = rows.Where(r => !own.ContainsKey(r.StepId)).Select(r => r.OrderId).Distinct().ToList();
-        Dictionary<Guid, Guid> orderFiles = unboundOrders.Count == 0
-            ? new()
-            : (await db.Orders.AsNoTracking()
-                    .Where(o => unboundOrders.Contains(o.Id) && o.ShipmentId != null)
-                    .Select(o => new { o.Id, o.ShipmentId })
-                    .ToListAsync(ct))
-                .ToDictionary(o => o.Id, o => o.ShipmentId!.Value);
-
-        return stepIds.ToDictionary(id => id, id => own.TryGetValue(id, out var files)
-            ? files
-            : rows.Where(r => r.StepId == id && orderFiles.ContainsKey(r.OrderId))
-                .Select(r => orderFiles[r.OrderId])
-                .Distinct()
-                .ToList());
+        return stepIds.ToDictionary(id => id, id => FilesOf(rows[id], orders));
     }
 
-    /// <summary>
-    /// Adımın karar sorusunu kaldırır (sınıf özeti): adım izlenerek yeniden okunur, hâli değiştiyse dokunulmaz (false); değilse
-    /// <c>Bound</c>, neden boş, hâl anı <paramref name="now"/>, jeton + 1 ve <c>ShipmentStepChanged</c>, tek kayıtta.
-    /// </summary>
-    private async Task<bool> CloseQuestionAsync(Guid stepId, DateTimeOffset now, CancellationToken ct)
+    /// <summary>Bir adımın dosyaları, <see cref="StepFilesAsync"/>'in sırasıyla: kurduğu bağlar, kümenin bugünkü dosyaları, satırların
+    /// kayıtlı bağı.</summary>
+    private static IReadOnlyList<Guid> FilesOf(IEnumerable<StepRow> rows, IReadOnlyDictionary<Guid, OrderBond> orders)
     {
-        var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == stepId, ct);
+        var lines = rows.Select(r => (Row: r, Order: orders.GetValueOrDefault(r.OrderId))).ToList();
+        var own = lines.Where(l => SetByStep(l.Row, l.Order)).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
+        if (own.Count > 0) return own;
+
+        var current = lines.Where(l => l.Order?.ShipmentId is not null).Select(l => l.Order!.ShipmentId!.Value).Distinct().ToList();
+        if (current.Count > 0) return current;
+
+        return lines.Where(l => l.Row.BoundShipmentId is not null).Select(l => l.Row.BoundShipmentId!.Value).Distinct().ToList();
+    }
+
+    /// <summary>Satırın bağı siparişin bugünkü bağı mı: adımın kurduğu bağ (§4.6.5'in eşitliği; koşucunun ve okuyucunun
+    /// <c>SetBy</c>'ı). Bulunmayan siparişte hayır.</summary>
+    private static bool SetByStep(StepRow row, OrderBond? order) =>
+        order is not null
+        && row.BoundShipmentId is not null && row.BoundShipmentId == order.ShipmentId
+        && row.BoundSetAt is not null && row.BoundSetAt == order.ShipmentSetAt;
+
+    /// <summary>
+    /// Adımın karar sorusunu kaldırır (sınıf özeti): adım izlenerek yeniden okunur; jetonu seçimde görülenden farklıysa (seçimden sonra
+    /// başka yazım dokundu, dosya kümesi bayat olabilir) ya da hâli değiştiyse dokunulmaz (false); değilse <c>Bound</c>, neden boş, hâl
+    /// anı <paramref name="now"/>, jeton + 1 ve <c>ShipmentStepChanged</c>, tek kayıtta (kaydı da jeton korur).
+    /// </summary>
+    private async Task<bool> CloseQuestionAsync(AskingStep seen, DateTimeOffset now, CancellationToken ct)
+    {
+        var step = await db.PaymentShipmentSteps.SingleOrDefaultAsync(s => s.Id == seen.Id, ct);
         if (step is not
             {
                 State: PaymentShipmentStepState.BoundNeedsDecision,
                 Reason: PaymentShipmentStepReason.Threshold or PaymentShipmentStepReason.Shortage
-            })
+            }
+            || step.Version != seen.Version)
             return false;
 
         var from = step.Reason!.Value;
@@ -293,7 +337,7 @@ public sealed class PaymentShipmentStepJob(
         await db.SaveChangesAsync(ct);
 
         log.LogInformation("Kargo adımı {StepId}: dosyası kapandı, {Reason} sorusu kalktı, adım Bound (license={LicenseId})",
-            stepId, from, step.LicenseId);
+            seen.Id, from, step.LicenseId);
         return true;
     }
 
@@ -353,6 +397,15 @@ public sealed class PaymentShipmentStepJob(
 
         public List<Exception> Reported { get; } = [];
     }
+
+    /// <summary>Karar sorusu geçişinin seçtiği adım: Id, seçimde görülen jeton ve hâl anı (sayfa imleci).</summary>
+    private sealed record AskingStep(Guid Id, int Version, DateTimeOffset StateChangedAt);
+
+    /// <summary>Adımın <c>Excluded</c> olmayan satırının sipariş ve bağ alanları.</summary>
+    private sealed record StepRow(Guid StepId, Guid OrderId, Guid? BoundShipmentId, DateTimeOffset? BoundSetAt);
+
+    /// <summary>Siparişin bugünkü bağı.</summary>
+    private sealed record OrderBond(Guid Id, Guid? ShipmentId, DateTimeOffset? ShipmentSetAt);
 
     /// <summary><c>ShipmentStepChanged</c> olayının <c>DetailsJson</c>'ı: önceki ve yeni hâl ile neden (küçük harf kod) ve değişimin
     /// nedeni (<c>shipment-closed</c>). Yalnız kod (§2.6).</summary>
