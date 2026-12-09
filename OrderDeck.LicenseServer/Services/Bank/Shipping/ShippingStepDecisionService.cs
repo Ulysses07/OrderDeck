@@ -39,7 +39,8 @@ public enum ShippingDecideKind
     NotFound,
 
     /// <summary>Adım karar beklemiyor, jeton ya da dosyanın sürümü tutmuyor, seçim aday kümesinin alt kümesi değil, kalan kapandı
-    /// (Karar 20), küme boşaldı (<c>NothingToBind</c>) ya da iki denemede de eşzamanlı yazım (409 <c>stale</c>).</summary>
+    /// (Karar 20), küme boşaldı (<c>NothingToBind</c>), seçimsiz nedende düşen siparişin bağı geri alınan adımın (devir bekleniyor,
+    /// yazım yok) ya da iki denemede de eşzamanlı yazım (409 <c>stale</c>).</summary>
     Stale,
 
     /// <summary>Satış senkronu kapalı (409 <c>mode-off</c>).</summary>
@@ -91,8 +92,10 @@ public sealed record ShippingDecideReply(ShippingDecideKind Kind, ShippingDecide
 /// kaldırdı, yazım commit edilir, kalkan bağsız adım tetiğe girer, yanıt <see cref="ShippingDecideKind.Stale"/>, <c>LastRequestId</c> ve
 /// <c>ShipmentDecided</c> yazılmaz (ekrandaki eski karar uygulanmaz). Açık: aşağıdaki gibi. Belirsiz (bekleyen bağ, kardeşin ya da
 /// adımın kendi bağsız satırının, sonucu değiştirir; izleyici hiçbir şey yazmadı): akış dosya adımından geçer, yazım noktasında bağsız
-/// <c>NeedsDecision(Shortage)</c>'ın kararı uygulanmaz ve kaldırılmaz, saklanır (adım <c>Waiting</c>, neden boş, sıradaki deneme kararın
-/// anı; koşucu bağlayıp kontrolcü kararı 6'nın ertelemesiyle olgu üzerinden karar verir); bağlı <c>BoundNeedsDecision(Shortage)</c> ise
+/// <c>NeedsDecision(Shortage)</c>'ın kararı uygulanmaz ve kaldırılmaz, saklanır (adım <c>Waiting</c>; donmuş kümede devredilmemiş
+/// yayının siparişi varsa Karar 23'ün canlı kuralıyla neden <c>SessionLive</c>, sıradaki deneme kararın anı +
+/// <see cref="PaymentShipmentStepRunner.LiveDelay"/>: koşucuda da canlı önce gelir; yoksa neden boş, sıradaki deneme kararın anı;
+/// koşucu bağlayıp kontrolcü kararı 6'nın ertelemesiyle olgu üzerinden karar verir); bağlı <c>BoundNeedsDecision(Shortage)</c> ise
 /// <see cref="ShippingDecideKind.SiblingPending"/> (409 <c>sibling-pending</c>): yazım, olay ve <c>LastRequestId</c> yok (Karar 13: bağlı
 /// adım saklı karar tutmaz; uygulamak sıraya bağlı sonuç verirdi). Bu, Karar 22'nin kod listesinden bilinçli sapmadır (kontrolcü kararı
 /// 6 inceltmesi).</para>
@@ -120,11 +123,17 @@ public sealed record ShippingDecideReply(ShippingDecideKind Kind, ShippingDecide
 /// <c>Bound</c>, 200 <c>shipped</c> (kontrolcü notu v: koşucunun kapanmış dosya kuralıyla hizalı, adımın kararı yazılmaz, yanıtın kararı
 /// boş: uygulanmamış karar uygulanmış okunmaz ve masaüstü bayrağı kurmaz; alıcı ödemeli dosyaya ise karar uygulanır, insan kararıdır).
 /// Bağlanacaklardan biri canlıysa karar saklanır (<c>Waiting</c>/<c>SessionLive</c>). Bağlanabilir ve adımca bağlı hiçbir sipariş
-/// kalmadıysa (iptal, "Elle gir", silinme) karar uygulanmaz, adım <c>NeedsDecision(NothingToBind)</c>, kararı düşer, yazım commit edilir,
-/// <see cref="ShippingDecideKind.Stale"/>, <c>LastRequestId</c> ve olay yok. Yoksa bağlanabilir kalan bağlanır (hepsi bağlıysa bağlama
-/// yok), karar dosya yolunun dosyasına (yoksa bağın hedefine) uygulanır, adım <c>Bound</c>. Bilinen boşluk: düşen siparişin bağı
-/// geri alınan (<c>Reverting</c>) bir adımınsa koşucu beklerken <c>decide</c> <c>NothingToBind</c> yazar (koşucunun ön geçişi yok;
-/// operatör kartla karar verir).</para>
+/// kalmadıysa: düşen bir siparişin bugünkü bağı <c>Reverting</c> bir adımın <c>Excluded</c> olmayan satırının bağıysa (koşucunun kilit
+/// altındaki tamamlayıcısıyla ortak kural, <see cref="ShippingStepBinding.RevertingBondOwnerAsync"/>) bağ o adımın koşusunda kapsayan
+/// canlı adıma (çoğunlukla bu adıma) devredilir, karar sonra dosya yolundan verilir (Karar 14: <c>NeedsDecision</c> hedefi seçimsiz
+/// nedende dosya yolundan karar verir): yanıt <see cref="ShippingDecideKind.Stale"/>, yazım, olay ve <c>LastRequestId</c> yok
+/// (<c>NothingToBind</c> yazılsaydı kart seçimli olur, devredilen bağın dosyasına seçimsiz karar verilemezdi). Koşucunun ön geçişi
+/// <c>decide</c>'da yoktur (istek içinde koşucu koşmaz, Karar 7); geri almanın commit sonrası tetiği adımı saniyeler içinde koşturur.
+/// Kalan pencere koşucununkiyle aynıdır: bu denetimden sonra commit eden geri alma <c>NothingToBind</c> ve devirle seçimli karta varır
+/// (Karar 14'ün seçimli hedefi). Geri alınan adımın bağı da yoksa (iptal, "Elle gir", silinme) karar uygulanmaz, adım
+/// <c>NeedsDecision(NothingToBind)</c>, kararı düşer, yazım commit edilir, <see cref="ShippingDecideKind.Stale"/>, <c>LastRequestId</c>
+/// ve olay yok. Bağlanabilir ya da adımca bağlı sipariş varsa bağlanabilir kalan bağlanır (hepsi bağlıysa bağlama yok), karar dosya
+/// yolunun dosyasına (yoksa bağın hedefine) uygulanır, adım <c>Bound</c>.</para>
 ///
 /// <para><b>Karar ve eşik.</b> <c>normal</c> çekirdeği çağırmaz (<c>Held</c> dosya <c>Held</c> kalır, §4.6.6-5); öbürleri
 /// <see cref="ShipmentDecisionCore.ApplyAsync"/>'le (U12: hedef açıksa müşterinin öbür açık dosyaları da). Eşik yalnız <c>normal</c>
@@ -422,7 +431,7 @@ public sealed class ShippingStepDecisionService(
 
     /// <summary>
     /// Seçimsiz neden (sınıf özeti, "Seçimsiz neden"): dosyalar, donmuş kümenin süzgeci, dosya yolu, Belirsiz'in iki kolu, saklama,
-    /// <c>NothingToBind</c>, bağlama ve karar.
+    /// geri alınan adımın bağı (devir beklenir), <c>NothingToBind</c>, bağlama ve karar.
     /// </summary>
     private async Task<Write> UnselectiveAsync(SalesCommandScope scope, PaymentShipmentStep step, string customer,
         ShippingDecideInput input, ShortageLift lift, DateTimeOffset now, CancellationToken ct)
@@ -500,7 +509,8 @@ public sealed class ShippingStepDecisionService(
                 };
         }
 
-        // Kontrolcü kararı 6 inceltmesi: Belirsiz'de bağlı adım 409 sibling-pending, bağsız adım kararı saklar.
+        // Kontrolcü kararı 6 inceltmesi: Belirsiz'de bağlı adım 409 sibling-pending, bağsız adım kararı saklar (canlı sipariş varsa
+        // Karar 23'ün canlı kuralıyla SessionLive ve LiveDelay, koşucuda da canlı önce gelir; yoksa neden boş, şimdi).
         if (lift == ShortageLift.Undetermined)
         {
             if (step.State == PaymentShipmentStepState.BoundNeedsDecision) return new Write(ShippingDecideKind.SiblingPending);
@@ -512,6 +522,18 @@ public sealed class ShippingStepDecisionService(
         if (live > 0) return Stored(open, PaymentShipmentStepReason.SessionLive, now + PaymentShipmentStepRunner.LiveDelay, decided);
         if (bindable.Count == 0 && stepBound.Count == 0)
         {
+            // Düşen siparişin bağı geri alınan adımın (koşucunun kilit altındaki tamamlayıcısıyla ortak kural): bağ o adımın koşusunda
+            // kapsayan canlı adıma (çoğunlukla bu adıma) devredilir, karar sonra dosya yolundan verilir (Karar 14). NothingToBind
+            // yazılsaydı kart seçimli olur, devredilen bağın dosyasına seçimsiz karar verilemezdi. Yazım, olay ve LastRequestId yok.
+            if (await ShippingStepBinding.RevertingBondOwnerAsync(db, licenseId,
+                    rows.Select(r => orders.GetValueOrDefault(r.OrderId)), ct) is { } reverting)
+            {
+                log.LogInformation(
+                    "Kargo kararı {StepId}: düşen siparişin bağı geri alınan adım {RevertingStepId}'nin; NothingToBind yazılmadı, devir bekleniyor, 409 stale",
+                    step.Id, reverting);
+                return new Write(ShippingDecideKind.Stale);
+            }
+
             // Karar 23: bağlanabilir ve adımca bağlı sipariş kalmadı; karar uygulanmaz, operatör seçimli kartla karar verir.
             if (step.State != PaymentShipmentStepState.NeedsDecision || step.Reason != PaymentShipmentStepReason.NothingToBind)
                 step.StateChangedAt = now;

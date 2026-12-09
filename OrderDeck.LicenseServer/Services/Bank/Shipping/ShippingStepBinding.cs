@@ -8,10 +8,11 @@ using OrderDeck.Shared.Sales;
 namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 
 /// <summary>
-/// Kargo adımının bağlama yazımı: koşucunun (<see cref="PaymentShipmentStepRunner"/>) ve <c>decide</c>'ın
-/// (<see cref="ShippingStepDecisionService"/>) ortak yardımcısı (banka havalesi spec'i 2026-10-10 §4.6.4; S3d planı Görev 6, 11, Karar 9,
-/// 15). İkisi aynı kuralla bağlar: ayrı yazılan bağlama kuralı (dosyanın kaynağı, satırın bağı, ödenen fiyat) ayrışırdı. Koşucudan
-/// davranış değişmeden taşındı. Kaydetmez: kapsamın izleyicisine yazar, çağıranın kaydı kaydeder.
+/// Kargo adımının bağlama yazımı ve geri alınan adımın bağının okuması: koşucunun (<see cref="PaymentShipmentStepRunner"/>) ve
+/// <c>decide</c>'ın (<see cref="ShippingStepDecisionService"/>) ortak yardımcısı (banka havalesi spec'i 2026-10-10 §4.6.4, §4.6.5; S3d
+/// planı Görev 6, 11, Karar 9, 14, 15). İkisi aynı kuralla bağlar ve aynı kuralla <c>NothingToBind</c>'den önce geri alınan adımın bağını
+/// bekler: ayrı yazılan kural (dosyanın kaynağı, satırın bağı, ödenen fiyat, devredilecek bağ) ayrışırdı. Koşucudan davranış
+/// değişmeden taşındı. Kaydetmez: kapsamın izleyicisine yazar, çağıranın kaydı kaydeder.
 /// </summary>
 internal static class ShippingStepBinding
 {
@@ -51,6 +52,42 @@ internal static class ShippingStepBinding
         }
 
         return target;
+    }
+
+    /// <summary>
+    /// Düşen siparişin bağını geri alınan bir adım mı kurdu (koşucunun sınıf özeti, "Aynı müşteride önce <c>Reverting</c>" ve "Yeni
+    /// hâl" a; <c>decide</c>'ın sınıf özeti, "Seçimsiz neden"): düşenlerden bağı olan (<c>ShipmentId</c> ve <c>ShipmentSetAt</c> dolu)
+    /// bir siparişin bugünkü bağı, lisansın <c>Reverting</c> hâlindeki bir adımının aynı siparişli, <c>Excluded</c> olmayan satırının
+    /// bağına (<c>BoundShipmentId</c>, <c>BoundSetAt</c>) eşitse o adımın Id'si (birden çoksa en küçüğü), değilse boş. O bağ geri alınan
+    /// adımın koşusunda kapsayan canlı adıma devredilir (Karar 14): <c>NothingToBind</c> yazılsaydı devirle bağ taşıyan boş kart
+    /// sorulurdu. Çağıran aynı kilit ve işlemde, <c>NothingToBind</c>'i yazmadan önce çağırır. Koşucudan davranış değişmeden taşındı.
+    /// İzlemesiz okur.
+    /// </summary>
+    /// <param name="db">Bağlam.</param>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="dropped">Düşen satırların siparişleri (bulunmayan sipariş boş).</param>
+    /// <param name="ct">İptal.</param>
+    public static async Task<Guid?> RevertingBondOwnerAsync(LicenseDbContext db, Guid licenseId, IEnumerable<Order?> dropped,
+        CancellationToken ct)
+    {
+        var bound = dropped
+            .OfType<Order>()
+            .Where(o => o.ShipmentId is not null && o.ShipmentSetAt is not null)
+            .ToList();
+        if (bound.Count == 0) return null;
+
+        var orderIds = bound.Select(o => o.Id).ToList();
+        var rows = await db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && !o.Excluded
+                        && o.BoundShipmentId != null && o.BoundSetAt != null
+                        && o.Step.State == PaymentShipmentStepState.Reverting)
+            .Select(o => new { o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt })
+            .ToListAsync(ct);
+        return rows
+            .Where(r => bound.Any(o => o.Id == r.OrderId && o.ShipmentId == r.BoundShipmentId && o.ShipmentSetAt == r.BoundSetAt))
+            .OrderBy(r => r.StepId)
+            .Select(r => (Guid?)r.StepId)
+            .FirstOrDefault();
     }
 
     /// <summary>Yeniden denenebilir hata (Karar 9): karar servisinin kuralı (jeton, 2601/2627/547, 1205) ve <c>ship</c> kilidinin zaman

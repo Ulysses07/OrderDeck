@@ -494,10 +494,12 @@ public sealed class PaymentShipmentStepRunner(
                 else
                     step.Decision = null;
             }
-            else if (await RevertingBondOwnerAsync(step, lines.Dropped, ct) is { } reverting)
+            else if (await ShippingStepBinding.RevertingBondOwnerAsync(db, step.LicenseId, lines.Dropped.Select(l => l.Order), ct)
+                     is { } reverting)
             {
                 // Ön geçişten sonra commit eden geri alma (sınıf özeti, "Aynı müşteride önce Reverting"): bağ geri alınan adımın
-                // koşusunda devredilir; NothingToBind yazılsaydı devirle bu adıma geçip boş kart sordururdu. Adım bekler.
+                // koşusunda devredilir; NothingToBind yazılsaydı devirle bu adıma geçip boş kart sordururdu. Adım bekler (kural
+                // decide'la ortak: ShippingStepBinding).
                 return await WaitBehindRevertingAsync(step, reverting, lines.Dropped.Count, transaction, now, ct);
             }
             else
@@ -594,7 +596,8 @@ public sealed class PaymentShipmentStepRunner(
     /// "Commit": o denetim bağın dosyasıyla siparişini aynı asıl kayıtta tutar). Sonuç <see cref="StepRunOutcome.Waiting"/>.
     /// </summary>
     /// <param name="step">İzlenen adım (kilit altında yeniden okunmuş).</param>
-    /// <param name="revertingId">Düşen siparişin bağını kurmuş geri alınan adım (<see cref="RevertingBondOwnerAsync"/>).</param>
+    /// <param name="revertingId">Düşen siparişin bağını kurmuş geri alınan adım
+    /// (<see cref="ShippingStepBinding.RevertingBondOwnerAsync"/>).</param>
     /// <param name="dropped">Düşen satır sayısı (commit sonrası log).</param>
     /// <param name="transaction">Denemenin işlemi (InMemory'de boş).</param>
     /// <param name="now">Denemenin anı.</param>
@@ -1066,37 +1069,6 @@ public sealed class PaymentShipmentStepRunner(
                                && o.BoundSetAt == l.Order.ShipmentSetAt
                                && scopes.TryGetValue(o.RecordId, out var otherScope)
                                && string.Equals(otherScope, scope, StringComparison.Ordinal)));
-    }
-
-    /// <summary>
-    /// Düşen siparişin bağını geri alınan bir adım mı kurdu (sınıf özeti, "Aynı müşteride önce <c>Reverting</c>" ve "Yeni hâl" a):
-    /// düşenlerden bağı olan (<c>ShipmentId</c> ve <c>ShipmentSetAt</c> dolu) bir siparişin bugünkü bağı, lisansın <c>Reverting</c>
-    /// hâlindeki bir adımının aynı siparişli, <c>Excluded</c> olmayan satırının bağına (<c>BoundShipmentId</c>, <c>BoundSetAt</c>)
-    /// eşitse o adımın Id'si (birden çoksa en küçüğü), değilse boş. Kalan ödemesi tutmadıktan sonra, aynı kilit ve işlemde çağrılır;
-    /// izlemesiz okur.
-    /// </summary>
-    private async Task<Guid?> RevertingBondOwnerAsync(PaymentShipmentStep step, IReadOnlyList<Line> dropped, CancellationToken ct)
-    {
-        var bound = dropped
-            .Select(l => l.Order)
-            .OfType<Order>()
-            .Where(o => o.ShipmentId is not null && o.ShipmentSetAt is not null)
-            .ToList();
-        if (bound.Count == 0) return null;
-
-        var licenseId = step.LicenseId;
-        var orderIds = bound.Select(o => o.Id).ToList();
-        var rows = await db.PaymentShipmentStepOrders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && !o.Excluded
-                        && o.BoundShipmentId != null && o.BoundSetAt != null
-                        && o.Step.State == PaymentShipmentStepState.Reverting)
-            .Select(o => new { o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt })
-            .ToListAsync(ct);
-        return rows
-            .Where(r => bound.Any(o => o.Id == r.OrderId && o.ShipmentId == r.BoundShipmentId && o.ShipmentSetAt == r.BoundSetAt))
-            .OrderBy(r => r.StepId)
-            .Select(r => (Guid?)r.StepId)
-            .FirstOrDefault();
     }
 
     /// <summary>
