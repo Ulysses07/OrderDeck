@@ -27,8 +27,10 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <para><b>Dosya</b> adımın dosyasının tek kuralıdır (<see cref="PaymentShipmentSteps.StepFilesAsync"/>: koşucu, 5 dakikalık iş ve
 /// <see cref="ShortageTracker"/> aynısını okur): kurduğu bağların dosyaları (<c>SetBy</c> eşitliği), yoksa kümesinin bugünkü dosyaları
 /// (kalan ödemesinde "kümesinin başka adımca bağlandığı" dosya), yoksa satırların kayıtlı bağı; birden çoksa koşucunun seçimi: açık
-/// (<c>Pending</c>/<c>Held</c>) olanların en yenisi (<see cref="SalesCommandScope.NewestFirst"/>), açık yoksa en yenisi.
-/// <c>ProposedShipmentId</c> okunmaz (yalnız son önerilen Id'nin izidir). Dosyası bilinmeyen adımda boş.</para>
+/// (<c>Pending</c>/<c>Held</c>) olanların en yenisi (<see cref="SalesCommandScope.NewestFirst"/>), açık yoksa en yenisi
+/// (<see cref="PaymentShipmentSteps.StepFile"/>). <c>decide</c>'ın dosya yolu aynı dosyayı okur (Karar 22: masaüstünün gönderdiği
+/// <c>shipmentVersion</c> bu dosyanınki). <c>ProposedShipmentId</c> okunmaz (yalnız son önerilen Id'nin izidir). Dosyası bilinmeyen
+/// adımda boş.</para>
 ///
 /// <para><b>Kartın girdileri (Karar 22).</b> <c>live</c>: adımın <c>Excluded</c> olmayan bir siparişi tek süzgeçte
 /// (<see cref="ShippingOrderFilter.Classify"/>, beklenen küme adımın müşteri satırı) devredilmemiş yayında (karar saklanır).
@@ -143,12 +145,8 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
             .ToDictionaryAsync(s => s.Id, ct);
         var chosen = new Dictionary<Guid, Shipment>();
         foreach (var (stepId, ids) in byStep)
-        {
-            var mine = ids.Where(files.ContainsKey).Select(id => files[id]).ToList();
-            if ((SalesCommandScope.NewestFirst(mine.Where(IsOpen)).FirstOrDefault() ?? SalesCommandScope.NewestFirst(mine).FirstOrDefault())
-                is { } file)
+            if (PaymentShipmentSteps.StepFile(ids.Where(files.ContainsKey).Select(id => files[id])) is { } file)
                 chosen[stepId] = file;
-        }
 
         return chosen;
     }

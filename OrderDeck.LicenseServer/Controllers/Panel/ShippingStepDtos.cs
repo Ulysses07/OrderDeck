@@ -175,7 +175,8 @@ public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
 /// <param name="StepVersion">Adımın yeni jetonu.</param>
 /// <param name="Stored">Karar adımda saklandı (bağlama yok, koşucu uygulayacak): seçilen ya da bağlanacak bir sipariş devredilmemiş
 /// yayında ya da <c>Shortage</c>'ın sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı.</param>
-/// <param name="Shipped">Adımın dosyası zaten kargolanmış: karar yazılmadı, adım <c>Bound</c>.</param>
+/// <param name="Shipped">Adımın dosyası zaten kargolanmış ve kümenin bağlanacak kalanı yok: karar yazılmadı, adım <c>Bound</c>. Kalan
+/// varsa karar bağla birlikte kalanın dosyasına iner, alan false.</param>
 /// <param name="ShipmentId">Kararın uygulandığı (ya da kargolanmış bulunan) dosya; saklanan kararda ve boş seçimde boş.</param>
 /// <param name="ShipmentVersion">O dosyanın karardan sonraki sürümü.</param>
 /// <param name="Pool">Müşteri satırının havuzu: açık (<c>Pending</c>/<c>Held</c>) dosyalarının karardan sonraki tutarı.</param>

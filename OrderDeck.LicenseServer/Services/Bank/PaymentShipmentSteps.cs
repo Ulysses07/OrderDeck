@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -181,7 +182,8 @@ public static class PaymentShipmentSteps
     }
 
     /// <summary>
-    /// Adımların dosyaları (5 dakikalık işin ve <see cref="ShortageTracker"/>'ın tek kuralı; koşucunun bağ eşitliği, S3d Görev 7, 9),
+    /// Adımların dosyaları (5 dakikalık işin, <see cref="ShortageTracker"/>'ın, listenin <c>shipment</c>'ının ve <c>decide</c>'ın dosya
+    /// yolunun tek kuralı, seçimi <see cref="StepFile"/>; koşucunun bağ eşitliği, S3d Görev 7, 9-11),
     /// <c>Excluded</c> olmayan satırlardan, sırayla: (1) kurduğu bağların dosyaları (satırın bağı siparişin bugünkü bağına eşit:
     /// koşucunun ve okuyucunun <c>SetBy</c> eşitliği, §4.6.5); yoksa (2) kümenin siparişlerinin bugünkü dosyaları (kalan ödemesiyle bağlı
     /// adımda "kümesinin başka adımca bağlandığı" dosya; mod Off push'unun başka dosyaya taşıdığı sipariş de buradan: push
@@ -209,6 +211,20 @@ public static class PaymentShipmentSteps
                 .ToDictionaryAsync(o => o.Id, ct);
 
         return stepIds.Distinct().ToDictionary(id => id, id => FilesOf(rows[id], orders));
+    }
+
+    /// <summary>
+    /// Adımın dosyası, <see cref="StepFilesAsync"/>'in dosyalarından: açık (<c>Pending</c>/<c>Held</c>) olanların en yenisi, açık yoksa
+    /// en yenisi (<see cref="SalesCommandScope.NewestFirst"/>); dosya yoksa boş. Listenin <c>shipment</c>'ı, <c>decide</c>'ın dosya yolu
+    /// ve <see cref="ShortageTracker"/> bunu okur (S3d Karar 22: liste doluysa seçimsiz nedende <c>decide</c> onun sürümünü ister):
+    /// ayrı yazılan seçim ayrışınca masaüstünün listeden aldığı sürüm <c>decide</c>'da her denemede 409 <c>stale</c> alırdı.
+    /// </summary>
+    /// <param name="files">Adımın dosyaları (<see cref="StepFilesAsync"/>'in Id'leri; bulunanlar).</param>
+    public static Shipment? StepFile(IEnumerable<Shipment> files)
+    {
+        var list = files.ToList();
+        return SalesCommandScope.NewestFirst(list.Where(s => s.Status is ShipmentStatus.Pending or ShipmentStatus.Held)).FirstOrDefault()
+               ?? SalesCommandScope.NewestFirst(list).FirstOrDefault();
     }
 
     /// <summary>

@@ -776,8 +776,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         var files = await db.Shipments.AsNoTracking()
             .Where(s => s.LicenseId == licenseId && ids.Contains(s.Id))
             .ToListAsync(ct);
-        return SalesCommandScope.NewestFirst(files.Where(IsOpen)).FirstOrDefault()
-               ?? SalesCommandScope.NewestFirst(files).FirstOrDefault();
+        return PaymentShipmentSteps.StepFile(files);
     }
 
     /// <summary>Müşteri satırının havuzu (koşucunun (d)'si): adımın müşterisinin asıl kaydının açık dosyaları ve açıksa adımın dosyası,
