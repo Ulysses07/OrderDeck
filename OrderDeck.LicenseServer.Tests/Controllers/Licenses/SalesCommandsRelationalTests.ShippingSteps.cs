@@ -261,7 +261,8 @@ public sealed partial class SalesCommandsRelationalTests
     /// Masaüstünün <c>shipment-decision</c>'ı ∥ "Elle gir"in <c>attach-shipment</c>'ı (S1b'nin bıraktığı yarış; §10.1-6/7, §7.2), iki
     /// sırada; ikisi aynı <c>ship</c> kilidini alır. <c>attach önce</c>: attach yeni siparişi açık dosyaya bağlar (sürüm + 1), kargoya verme
     /// ekranın sürümüyle 409 <c>stale</c>. <c>ship-now önce</c>: dosya kargolanır, attach açık dosya bulamaz ve siparişi yeni dosyaya bağlar.
-    /// Sipariş iki dosyaya bağlanmaz.
+    /// Sipariş iki dosyaya bağlanmaz. İki komutun <c>ship</c> kilidi kalkarsa iki sıra da kırmızıdır: rakip beklemeden yazıp commit eder,
+    /// önce gelen komut kaydında dosyanın sürüm jetonuna çarpar ve 409 <c>stale</c> alır.
     /// </summary>
     [Theory]
     [InlineData("attach önce")]
