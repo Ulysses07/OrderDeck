@@ -25,8 +25,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// bekleme iddia edilir. Ön geçişten sonra commit eden banka geri alması (Görev 8 karşı denetiminin bulgu 1'i, RCSI açık): sıra
 /// <see cref="ReadQueryHook"/> ile, geri alma karar servisinin gerçek yolundan (<see cref="BankServiceGraph"/>; kitin lisansı banka
 /// kararına açılır). Kardeş adımın bağı <see cref="ShortageTracker"/>'ın kararı sürerken commit edilirse (kontrolcü kararı 6, E
-/// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. Bağlama kolunun
-/// kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
+/// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. <see cref="ShortageTracker"/>'ın
+/// dört girişinin (tahsis, geri alma, kalanın yeniden okunması, 5 dakikalık iş) sorguları gerçek veride çevrilir (S3d Görev 13'ün
+/// kontrolcü eki E1). Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -461,10 +462,150 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
             $"{yol}: TT bağlandı, onay fiyatı ürünleri 460'a indirir, ücret doğar");
     }
 
+    /// <summary>
+    /// Kontrolcü eki (E1; Görev 9'un endişesi): <see cref="ShortageTracker"/>'ın derin sorguları SQL Server'da çevrilir ve gerçek veride
+    /// karar verir; dört giriş en az birer kez, her birinin hâl iddiasıyla. Kişi A: 3×100 + 80 (380) isteğe 300'lük "Evet"
+    /// <c>NeedsDecision(Shortage)</c> doğurur. (1) Tahsiste kalkma (<see cref="ShortageTracker.LiftOnAllocationAsync"/>): kalan 80'i kapatan
+    /// ikinci "Evet" soruyu kaldırır; ödemenin bekleyen bağı (adımın kendi bağsız satırları, seçimsiz soru) süzgecin girdileriyle (sipariş,
+    /// yayın, asıl kayıt) okunur, öngörülü okuma da kapanır: adım <c>Waiting</c>, olay <c>shortage-settled</c>. Koşucu kümeyi bağlar.
+    /// (2) Geri almada yeniden sorma (<see cref="ShortageTracker.ReaskOnReversalAsync"/>): ikinci "Evet" geri alınınca birimin kalanı 80'e
+    /// büyür, bağlı adım <c>BoundNeedsDecision(Shortage)</c> (navigasyonlu <c>Contains</c>: ödemelerin adım satırları, kayıt kapsamı;
+    /// adımın dosyası). (3) <c>decide</c>'ın ve koşucunun okuması (<see cref="ShortageTracker.LiftIfSettledAsync"/>): bir sipariş iptal
+    /// edilince kalan −20, soru kalkar; bağlı adım (d)'nin kuralıyla <c>Bound</c> (adımın dosyası <c>StepFile</c>/<c>StepFilesAsync</c>, havuz).
+    /// (4) 5 dakikalık iş (<see cref="PaymentShipmentStepJob"/> → <see cref="ShortageTracker.LiftSettledAsync"/>): kişi B'nin 2×100 + 80
+    /// isteğine 200'lük "Evet" sorusu, bir siparişin iptaliyle kapanan kalan; işin taraması sayfa dolunca anahtar kümesi (keyset)
+    /// sorgusunu da koşar (aynı ödemenin 200 dolgu sorusu, kalanı bilinmeyen: kalkmaz). B'nin sorusu kalkar (<c>shortage-settled</c>),
+    /// aynı koşunun vadeli taraması bağlar, onaydan sonraki iptalin sorusu doğar (Karar 21 b); A'nın geri alınan adımı kapanır.
+    /// </summary>
+    [Fact]
+    public async Task Shortage_izleyicisinin_sorgulari_SQL_Serverda_cevrilir_ve_karar_verir()
+    {
+        var a = RunnerSeed.NewCustomer();
+        await EnableBankAsync(a);
+        await RunnerSeed.ShippingAsync(_kit, threshold: 1000m, fee: 80m);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var aOrders = new List<Order>();
+        for (var i = 0; i < 3; i++) aOrders.Add(await RunnerSeed.OrderAsync(_kit, session, a, 100m));
+        var aRecord = await RunnerSeed.RequestAsync(_kit, a, session, aOrders, fee: 80m, now.AddHours(-5));
+        (await ConfirmAsync(await AwaitingAsync(300m, a), a, aRecord)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul");
+        var asked = await StepOfTxAsync(a, payment: 300m);
+        (asked.State, asked.Reason).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage), "ön koşul: 300 < 380");
+
+        // (1) Tahsiste kalkma: kalan 80'i kapatan ikinci "Evet".
+        var closingTx = await AwaitingAsync(80m, a);
+        (await ConfirmAsync(closingTx, a, aRecord, version: 2)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var lifted = await RunnerSeed.LoadStepAsync(_kit, asked.Id);
+        (lifted.State, lifted.Reason, lifted.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, asked.Version + 1), "(1) tahsis soruyu kaldırdı");
+        (await CausesAsync(asked.Id)).Should().Equal(ShortageTracker.SettledCause);
+        (await RunAsync(asked.Id)).Should().Be(StepRunOutcome.Bound, "kalkan adım bağlanır");
+        var file = (await _kit.OrderAsync(aOrders[0].Id)).ShipmentId;
+        file.Should().NotBeNull();
+
+        // (2) Geri almada yeniden sorma: ikinci "Evet" geri alınır, birimin kalanı 80'e büyür.
+        (await RevertAsync(closingTx)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var reasked = await RunnerSeed.LoadStepAsync(_kit, asked.Id);
+        (reasked.State, reasked.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage),
+            "(2) bağlı adım yeniden soruldu");
+        (await CausesAsync(asked.Id)).Should().Equal(ShortageTracker.SettledCause, ShortageTracker.ReopenedCause);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, a, aRecord)).Should().Be(80m);
+
+        // (3) Kalanın yeniden okunması: bir sipariş iptal edilince kalan −20, soru kalkar.
+        await RunnerSeed.CancelAsync(_kit, aOrders[2].Id, DateTimeOffset.UtcNow, stamped: true);
+        ShortageLiftResult read;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var tracked = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == asked.Id);
+            read = await scope.ServiceProvider.GetRequiredService<ShortageTracker>().LiftIfSettledAsync(tracked, DateTimeOffset.UtcNow,
+                CancellationToken.None);
+            await db.SaveChangesAsync();
+        }
+        read.Outcome.Should().Be(ShortageLift.Lifted, "(3) kalan −20");
+        var settled = await RunnerSeed.LoadStepAsync(_kit, asked.Id);
+        (settled.State, settled.Reason, settled.Version).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, reasked.Version + 1),
+            "(3) bağlı adım (d)'nin kuralıyla: dosya açık, havuz eşiğin altında");
+        (await CausesAsync(asked.Id)).Should().Equal(
+            ShortageTracker.SettledCause, ShortageTracker.ReopenedCause, ShortageTracker.SettledCause);
+
+        // (4) 5 dakikalık iş: B'nin sorusu bir siparişin iptaliyle kapanır; dolgu soruları taramayı ikinci sayfaya taşır.
+        var b = RunnerSeed.NewCustomer();
+        await _kit.SeedProjectionAsync(Guid.ParseExact(b, "N"));
+        var bOrders = new List<Order>
+        {
+            await RunnerSeed.OrderAsync(_kit, session, b, 100m), await RunnerSeed.OrderAsync(_kit, session, b, 100m),
+        };
+        var bRecord = await RunnerSeed.RequestAsync(_kit, b, session, bOrders, fee: 80m, now.AddHours(-4));
+        (await ConfirmAsync(await AwaitingAsync(200m, b), b, bRecord)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var bAsked = await StepOfTxAsync(b, payment: 200m);
+        bAsked.Reason.Should().Be(PaymentShipmentStepReason.Shortage, "ön koşul: 200 < 280");
+        await RunnerSeed.CancelAsync(_kit, bOrders[1].Id, DateTimeOffset.UtcNow, stamped: true);
+        await SeedShortageFillersAsync(PaymentShipmentStepJob.BatchSize);
+        var revertedStep = await _kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking()
+            .Where(s => s.LicenseId == _kit.LicenseId && s.State == PaymentShipmentStepState.Reverting).Select(s => s.Id).SingleAsync());
+
+        await RunJobAsync();
+
+        (await CausesAsync(bAsked.Id)).Should().Equal([ShortageTracker.SettledCause], "(4) iş soruyu kaldırdı");
+        var bStep = await RunnerSeed.LoadStepAsync(_kit, bAsked.Id);
+        (bStep.State, bStep.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrdersChanged),
+            "(4) aynı koşunun vadeli taraması bağladı; onaydan sonra iptal edilen ödenmiş ürün soruyu doğurur (kalan −20)");
+        (await _kit.OrderAsync(bOrders[0].Id)).ShipmentId.Should().NotBeNull();
+        (await RunnerSeed.LoadStepAsync(_kit, revertedStep)).State.Should().Be(PaymentShipmentStepState.Closed,
+            "geri alınan ikinci ödemenin adımı da kapandı");
+        (await _kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking()
+                .CountAsync(s => s.LicenseId == _kit.LicenseId && s.Reason == PaymentShipmentStepReason.Shortage)))
+            .Should().Be(PaymentShipmentStepJob.BatchSize, "dolgu soruları kalanı bilinmediği için kalkmaz");
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(stepId, CancellationToken.None);
+    }
+
+    /// <summary>Müşterinin verilen tutarlı (banka) ödemesinin tek adımı, satırlarıyla.</summary>
+    private Task<PaymentShipmentStep> StepOfTxAsync(string customer, decimal payment) =>
+        _kit.ReadDbAsync(db => db.PaymentShipmentSteps.AsNoTracking().Include(s => s.Orders)
+            .SingleAsync(s => s.LicenseId == _kit.LicenseId && s.CustomerKey == customer && s.Payment.Amount == payment
+                              && s.Payment.BankTransactionId != null));
+
+    /// <summary>Adımın <c>ShipmentStepChanged</c> olaylarının nedeni (<c>cause</c>), yazılış sırasıyla.</summary>
+    private async Task<List<string>> CausesAsync(Guid stepId) =>
+        (await RunnerSeed.EventsAsync(_kit, stepId))
+        .Where(e => e.Action == BankDecisionActions.ShipmentStepChanged)
+        .Select(e =>
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(e.DetailsJson!);
+            return document.RootElement.GetProperty("cause").GetString()!;
+        })
+        .ToList();
+
+    /// <summary>
+    /// İşin <c>Shortage</c> taramasını ikinci sayfaya taşıyan dolgu soruları (kaydeder): tek ödemenin <paramref name="count"/> bağsız
+    /// <c>NeedsDecision(Shortage)</c> adımı, her biri ayrı (projeksiyonsuz, kayıtsız) müşteri satırında, satırsız: birimleri yok, kalan
+    /// bilinmiyor, kalkmaz. Hâl anları eskidir: ilk sayfa onlarla dolar.
+    /// </summary>
+    private async Task SeedShortageFillersAsync(int count)
+    {
+        var payment = await RunnerSeed.PaymentAsync(_kit, 1m);
+        var at = DateTimeOffset.UtcNow.AddDays(-2);
+        await _kit.WithDbAsync(db =>
+        {
+            for (var i = 0; i < count; i++)
+                db.PaymentShipmentSteps.Add(new PaymentShipmentStep
+                {
+                    Id = Guid.NewGuid(), PaymentId = payment, LicenseId = _kit.LicenseId, CustomerKey = RunnerSeed.NewCustomer(),
+                    State = PaymentShipmentStepState.NeedsDecision, Reason = PaymentShipmentStepReason.Shortage, CreatedAt = at,
+                    StateChangedAt = at.AddSeconds(i),
+                });
+            return Task.CompletedTask;
+        });
     }
 
     /// <summary>5 dakikalık işin vadeli taraması, fabrikanın yeni bir kapsamında (Hangfire'ın yaptığı gibi).</summary>
@@ -552,13 +693,13 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         return tx.Id;
     }
 
-    /// <summary>Karar servisinin "Evet"i, ayrı bağlamda (sahip, panel): kaydın sürüm 1'iyle seçilir.</summary>
-    private async Task<BankDecisionReply> ConfirmAsync(Guid txId, string customer, Guid record)
+    /// <summary>Karar servisinin "Evet"i, ayrı bağlamda (sahip, panel): kayıt verilen sürümüyle (varsayılan 1) seçilir.</summary>
+    private async Task<BankDecisionReply> ConfirmAsync(Guid txId, string customer, Guid record, int version = 1)
     {
         await using var db = NewDb();
         return await BankServiceGraph.Build(db, _bank).Decisions.ConfirmAsync(_kit.LicenseId, txId,
             new BankConfirmInput(Guid.ParseExact(customer, "N"), Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null,
-                ReceiptStatus: null, Requests: [new RecordToken(record, 1)]),
+                ReceiptStatus: null, Requests: [new RecordToken(record, version)]),
             OwnerAtPanel, _kit.CustomerId, DataDestruction.AdminActor, CancellationToken.None);
     }
 
