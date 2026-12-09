@@ -482,6 +482,39 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
     }
 
     /// <summary>
+    /// Eşik yeni bağ olmasa da sorulur (kontrolcü notu iii; §4.6.1-6): koşucunun iptal sorusu (Karar 21 b) eşiğin yerine geçer, eşik
+    /// sorusu onun ardında kalır. Seçimsiz <c>BoundNeedsDecision(OrdersChanged)</c> adımın kümesi kendi bağıyla bağlı: <c>normal</c>
+    /// bağlama yapmaz, ama müşteri satırının havuzu eşikteyse (iki 600'lük sipariş: 1200 ≥ 1000) adım
+    /// <c>BoundNeedsDecision(Threshold)</c> olur; eşiği yalnız yeni bağdan sonra soran kural ücretsiz kargo sorusunu sessizce kaybederdi.
+    /// Dosya ve bağlar değişmez (<c>normal</c> çekirdeği çağırmaz), olayın <c>effects</c>'i boş.
+    /// </summary>
+    [Fact]
+    public async Task Secimsiz_BoundNeedsDecision_OrdersChanged_normal_kararinda_yeni_bag_olmasa_da_esik_sorulur()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit);
+        var (stepId, file, orders) = await BoundAskingAsync(kit, customer, PaymentShipmentStepReason.OrdersChanged, count: 2,
+            price: 600m);
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        var before = await kit.ShipmentAsync(file);
+
+        var result = await OkAsync(await DecideAsync(kit, stepId, Body("normal", step.Version, shipmentVersion: before.Version)));
+
+        (result.State, result.Reason, result.Pool, result.ShipmentId, result.Decision).Should().Be(
+            ("boundneedsdecision", "threshold", (decimal?)1200m, (Guid?)file, "normal"));
+        var after = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (after.State, after.Reason, after.Decision, after.Version).Should().Be((PaymentShipmentStepState.BoundNeedsDecision,
+            (PaymentShipmentStepReason?)PaymentShipmentStepReason.Threshold,
+            (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.Normal, step.Version + 1));
+        var fileAfter = await kit.ShipmentAsync(file);
+        (fileAfter.Status, fileAfter.Version, fileAfter.CommandedAt).Should().Be(
+            (ShipmentStatus.Pending, before.Version, before.CommandedAt), "normal çekirdeği çağırmaz");
+        foreach (var order in orders) (await kit.OrderAsync(order.Id)).ShipmentId.Should().Be(file, "bağ değişmedi");
+        after.Orders.Should().OnlyContain(o => o.BoundShipmentId == file, "yeni bağ yok");
+        DetailsOf((await DecidedAsync(kit, stepId)).Single()).GetProperty("effects").GetArrayLength().Should().Be(0);
+    }
+
+    /// <summary>
     /// <c>decide</c> kalanı yeniden okur (Karar 20; §4.6.1-3): 5×100 + 80'e 500 ⇒ <c>NeedsDecision(Shortage)</c>; sonra bir sipariş
     /// iptal edildi (küme kurala uyarak küçüldü, etkin 480): kalan −20. Ekrandaki eski karar uygulanmaz: adım izleyicinin kuralıyla
     /// kalkar (bağsız: <c>Waiting</c>, jeton + 1, <c>ShipmentStepChanged</c> <c>shortage-settled</c>), yazım commit edilir, commit
