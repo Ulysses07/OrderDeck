@@ -25,7 +25,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// bekleme iddia edilir. Ön geçişten sonra commit eden banka geri alması (Görev 8 karşı denetiminin bulgu 1'i, RCSI açık): sıra
 /// <see cref="ReadQueryHook"/> ile, geri alma karar servisinin gerçek yolundan (<see cref="BankServiceGraph"/>; kitin lisansı banka
 /// kararına açılır). Kardeş adımın bağı <see cref="ShortageTracker"/>'ın kararı sürerken commit edilirse (kontrolcü kararı 6, E
-/// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. <see cref="ShortageTracker"/>'ın
+/// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. Kardeşin bağı yeniden
+/// sorma sürerken commit edilirse (kontrolcü kararı 9): tek tahsisin geri alınması karar servisinden, DI'ın kancalı kapsamında; kanca
+/// kardeşin koşusunu bekleyen bağ ön sorgusunun, düz ve öngörülü okumanın adım satırlarının ya da ödeme kümesi sorgusunun hemen
+/// öncesinde koşturur. <see cref="ShortageTracker"/>'ın
 /// dört girişinin (tahsis, geri alma, kalanın yeniden okunması, 5 dakikalık iş) sorguları gerçek veride çevrilir (S3d Görev 13'ün
 /// kontrolcü eki E1). Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
@@ -463,6 +466,88 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Kardeşin bağı yeniden sorma sürerken commit edilse de <c>Shortage</c> sorusu kaçmaz (kontrolcü kararı 9; son düzeltme turu (b),
+    /// RCSI açık): yeniden sorma bekleyen bağları bütün kişi okumalarından ÖNCE, lisans genelinden okur (<see cref="ShortageTracker"/>,
+    /// "Okuma sırası"). Ücretsiz istek yönü (Örnek 2'nin sayıları: 4 IG + 2 TT × 100, bir IG onaydan önce iptal, TT onaydan önce 80,
+    /// 480 + 20 ödendi, TT yeniden 100; lisansın bugünkü ayarı 1000/80, eşik sorusu doğmaz): IG adımı koşucuyla bağlandı (<c>Bound</c>),
+    /// TT kardeşi bağsız <c>Waiting</c> (yayın devredildi, vadesi ileride); 50'lik dekont da kayda tahsis edildi (kalan −50). Dekontun
+    /// tahsisi karar servisinden tek başına geri alınır (DI'ın kancalı kapsamı): TT bağsızken kalan 0, bağlıyken 40 (onay fiyatı ürünleri
+    /// 460'a indirir, 80 ücret doğar). TT'nin adımı verilen sorgunun hemen öncesinde ayrı bağlam ve işlemde koşar ve commit eder
+    /// (<see cref="ReadQueryHook"/>). Bekleyen bağ ön sorgusundan önce: ön sorgu TT'yi bekleyen görmez, düz okuma 40. Düz okumanın adım
+    /// satırlarından önce: düz okuma 40. Öngörülü okumanın adım satırlarından önce: düz okuma 0, öngörülü okuma ön sorgunun bekleyen bağıyla
+    /// 40; TT'nin jetonu bayat, ilk kayıt düşer, ikinci deneme taze okur (yanıtın <c>Ok</c>'u bunu da sabitler). Düz okumadan sonra, ödeme
+    /// kümesi sorgusundan önce: düz okuma 0, ön sorgu TT'yi düz okumadan önce bekleyen gördü, öngörülü okuma 40. Her anda iki adım
+    /// <c>BoundNeedsDecision(Shortage)</c>, son nedenleri <c>shortage-reopened</c>, kalan 40, tahsis geri alındı. Bekleyen bağlar düz
+    /// okumadan sonra okunsaydı ilk ve son anda düz okuma TT'yi bağsız (0), sorgu bağlı görür, bekleyen bağ yok sayılır, soru kaçardı:
+    /// sipariş 40 eksik ödemeyle kargoya çıkardı (yeniden soran yol yok).
+    /// </summary>
+    [Theory]
+    [InlineData("bekleyen bağ ön sorgusundan önce")]
+    [InlineData("düz okumanın adım satırlarından önce")]
+    [InlineData("öngörülü okumanın adım satırlarından önce")]
+    [InlineData("düz okumadan sonra, ödeme kümesinden önce")]
+    public async Task Yeniden_sorma_surerken_baglanan_kardes_Shortage_sorusunu_kacirtmaz(string an)
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        await RunnerSeed.ShippingAsync(_kit, threshold: 1000m, fee: 80m);
+        var s = await RunnerSeed.SiblingsAsync(_kit, fee: 0m, igOrders: 4, cancelledIg: 1, paid: 480m, more: 20m,
+            step => step.NextAttemptAt = DateTimeOffset.UtcNow.AddHours(1));
+        await RunnerSeed.ReleaseAsync(_kit, s.Session);
+        (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Bound, "ön koşul: IG adımı bağlandı");
+        var receipt = await RunnerSeed.PaymentAsync(_kit, 50m);
+        await RunnerSeed.AllocateAsync(_kit, receipt, s.Record, 50m, DateTimeOffset.UtcNow.AddHours(-1));
+        var allocation = await _kit.ReadDbAsync(db => db.PaymentExpectationAllocations.AsNoTracking()
+            .Where(a => a.PaymentId == receipt).Select(a => a.Id).SingleAsync());
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(-50m, "ön koşul: TT bağsız, 550 ödendi");
+        var readings = 0;
+        var readingsAtHook = -1;
+        Func<string, bool> when = an switch
+        {
+            "bekleyen bağ ön sorgusundan önce" => IsPendingQuery,
+            "düz okumanın adım satırlarından önce" => sql => IsReaderStepQuery(sql) && ++readings == 1,
+            "öngörülü okumanın adım satırlarından önce" => sql => IsReaderStepQuery(sql) && ++readings == 2,
+            _ => sql =>
+            {
+                if (IsReaderStepQuery(sql)) readings++;
+                return IsPaymentSetQuery(sql);
+            },
+        };
+        StepRunOutcome? sibling = null;
+        _factory.Queries.Arm(when, async () =>
+        {
+            readingsAtHook = readings;
+            sibling = await RunAsync(s.TtStep);
+        });
+
+        AllocationReverseReply reply;
+        try
+        {
+            reply = await ReverseAllocationAsync(allocation);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        sibling.Should().Be(StepRunOutcome.Bound, $"{an}: kanca TT'yi yeniden sorma sürerken bağlamalı");
+        if (an == "düz okumadan sonra, ödeme kümesinden önce")
+            readingsAtHook.Should().Be(1, "dördüncü an düz okumanın adım satırlarından sonra, öngörülü okumadan önce");
+        reply.Kind.Should().Be(AllocationReverseKind.Ok, $"{an}: geri alma commit etti");
+        foreach (var stepId in new[] { s.IgStep, s.TtStep })
+        {
+            var asked = await RunnerSeed.LoadStepAsync(_kit, stepId);
+            (asked.State, asked.Reason).Should().Be(
+                (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage),
+                $"{an}: bağlı TT'yle kalan 40, iki adım yeniden sorulur");
+            (await CausesAsync(stepId)).LastOrDefault().Should().Be(ShortageTracker.ReopenedCause, an);
+        }
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(40m,
+            $"{an}: TT bağlandı, onay fiyatı ürünleri 460'a indirir, ücret doğar; dekontun tahsisi geri alındı");
+        (await _kit.ReadDbAsync(db => db.PaymentExpectationAllocations.AsNoTracking()
+            .Where(a => a.Id == allocation).Select(a => a.ReversedAt).SingleAsync())).Should().NotBeNull(an);
+    }
+
+    /// <summary>
     /// Kontrolcü eki (E1; Görev 9'un endişesi): <see cref="ShortageTracker"/>'ın derin sorguları SQL Server'da çevrilir ve gerçek veride
     /// karar verir; dört giriş en az birer kez, her birinin hâl iddiasıyla. Kişi A: 3×100 + 80 (380) isteğe 300'lük "Evet"
     /// <c>NeedsDecision(Shortage)</c> doğurur. (1) Tahsiste kalkma (<see cref="ShortageTracker.LiftOnAllocationAsync"/>): kalan 80'i kapatan
@@ -644,6 +729,14 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         && sql.Contains("[PriceAtApproval]", StringComparison.Ordinal)
         && !sql.Contains("[Excluded]", StringComparison.Ordinal);
 
+    /// <summary>Yeniden sormanın ödeme kümesi sorgusu (<see cref="ShortageTracker.ReaskOnReversalAsync"/>): birimlerin kayıtlarını
+    /// taşıyan adım satırlarının ödemeleri, tekil (<c>DISTINCT</c>: ödemelerin kayıtlarının sorgusu da kayıtlı satırları okur, tekilliği
+    /// bellekte kurar).</summary>
+    private static bool IsPaymentSetQuery(string sql) =>
+        sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
+        && sql.Contains("DISTINCT", StringComparison.Ordinal)
+        && sql.Contains("[RecordId] IS NOT NULL", StringComparison.Ordinal);
+
     /// <summary>Fabrikanın kancalarından bağımsız bağlam (karar servisinin ayrı bağlamı ve işlemi).</summary>
     private LicenseDbContext NewDb() =>
         new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connectionString).Options);
@@ -701,6 +794,15 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
             new BankConfirmInput(Guid.ParseExact(customer, "N"), Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null,
                 ReceiptStatus: null, Requests: [new RecordToken(record, version)]),
             OwnerAtPanel, _kit.CustomerId, DataDestruction.AdminActor, CancellationToken.None);
+    }
+
+    /// <summary>Karar servisinin tek tahsis geri alması, DI'ın yeni kapsamında (fabrikanın kancalarıyla: <c>ShippingStepRaceTests</c>'in
+    /// deseni; kiracı kitin müşterisi, sahip, panel), kendi işleminde.</summary>
+    private async Task<AllocationReverseReply> ReverseAllocationAsync(Guid allocationId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>().ReverseAllocationAsync(_kit.CustomerId,
+            allocationId, Guid.NewGuid(), OwnerAtPanel, CancellationToken.None);
     }
 
     /// <summary>Karar servisinin geri alması, ayrı bağlamda ve kendi işleminde (sahip, panel, gerekçe yanlış müşteri; "Evet"ten
