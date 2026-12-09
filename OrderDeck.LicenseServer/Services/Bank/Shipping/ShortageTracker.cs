@@ -111,7 +111,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// sınıfıyla aynı girdiler, <see cref="ShippingOrderInputs"/>: sipariş ve yayınlar izlemesiz, siparişin müşterisi asıl kayda çözülür,
 /// beklenen küme adımın müşteri satırının asıl kaydı, adım anahtarı biçiminde) o adımın müşteri satırı için bağlanabilir ya da devirde
 /// gelmeli. İzlenen adım dahildir, satırları bellekten, öbürlerininki izlemesiz veritabanından (koşucuda izlenen adımın bağsız satırı
-/// yalnız düşmüş satırdır; <c>decide</c> bağlamadan önce okursa kendi satırları da öngörülür). (i) <c>Bound</c>,
+/// yalnız düşmüş satırdır; <c>decide</c> bağlamadan önce okursa kendi satırları da öngörülür; iş ve tahsiste bağsız soran adımın
+/// satırları da veritabanından öngörülür: <c>Shortage</c> seçimsizdir). (i) <c>Bound</c>,
 /// <c>BoundNeedsDecision</c>, <c>Reverting</c> ve <c>Closed</c> adımın satırı bekleyen değildir: bağlıysa veritabanından zaten okunur,
 /// geri alınan ve kapanan adım canlı değildir. (ii) Seçimli <c>NeedsDecision</c> bekleyen değildir: operatörün seçtiği satırın onay
 /// fiyatı <c>decide</c> anındaki fiyattır (Karar 23), etkin tutara bağsız satır gibi girer; bugünkü onay fiyatıyla öngörmek yanlış
@@ -120,15 +121,18 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// (iv) Bağ alanları dolu satır (devirle gelen bağ dahil) onay fiyatı kuralına zaten girer: öngörülü okumada da aynıdır. <i>İki
 /// okuma</i>: düz okuma bugünkü okumadır (izlenen adımın bindirmesiyle); öngörülü okuma onun bindirmesine bekleyen bağları ekler: bekleyen
 /// satır kendi onay fiyatıyla, canlı ve yer tutucu bağla bağlı sayılır (<see cref="SiblingRow"/>'un yer tutucusu: yalnız "bağlı"
-/// sınaması için, bayraklar değişmez). Bekleyen bağ sorgusu düz okumadan önce yapılır ("Okuma sırası"). Bekleyen bağ yoksa tek okuma
-/// yapılır (bugünkü yol; tek ek sorgu bekleyen bağ sorgusudur).
+/// sınaması için, bayraklar değişmez). Bekleyen bağ sorgusu düz okumadan önce yapılır ("Okuma sırası"). Bekleyen bağ yoksa okuyucu
+/// bir kez okunur (bugünkü yol); ek sorgu bekleyen bağ sorgusudur, aday satır varsa süzgecin girdileri de (sipariş, yayın, asıl kayıt)
+/// okunur.
 /// <i>Sonuç</i> üç değerlidir (<see cref="ShortageLift"/>): Kapandı, iki okumada da kalkma ölçütü tutar ve kalkınca alıcı-öder sorusunun
 /// cevabı (lisansın bugünkü ayarıyla) iki okumada aynıdır; Açık, ikisinde de tutmaz; Belirsiz, ayrışır. <i>Çağıranlar</i>: koşucunun saklı
 /// kararı Kapandı'da düşer, Açık'ta uygulanır, Belirsiz'de ertelenir (<see cref="PaymentShipmentStepRunner"/>: bu denemenin bağları
 /// kaydedilir, adım <c>Waiting</c> kalır, karar aynı, sıradaki deneme dört dakika sonra); 5 dakikalık iş, tahsis (bu yazımın farkı iki
 /// okumaya da eklenir) ve <c>decide</c> yalnız Kapandı'da kaldırır, Belirsiz'de hiçbir şey yazmaz (soru kalır; kardeş bağlanınca sonraki
-/// tık ya da koşucu karar verir); yeniden sorma iki okumadan birinde birimin kalanı 0'ın üstündeyse sorar (kaldırma yalnız Kapandı'da
-/// olduğu için sormak hiçbir sonucu kilitlemez; sormamak ücretsiz istek yönünde soruyu kaybettirirdi, yeniden soran başka yol yok).
+/// tık ya da koşucu karar verir; bekleyen satır bağsız soran adımın kendisininse, tek adımlı ödemede de, soru operatör kartı çözene ya
+/// da iki okuma aynı sonucu verene dek kalır: bilinen bekleme (1)'in tek adımlı karşılığı); yeniden sorma iki okumadan birinde
+/// birimin kalanı 0'ın üstündeyse sorar (kaldırma yalnız Kapandı'da olduğu için sormak hiçbir sonucu kilitlemez; sormamak ücretsiz istek
+/// yönünde soruyu kaybettirirdi, yeniden soran başka yol yok).
 /// Döngü kardeş bağlanınca biter: bekleyen kalmaz, iki okuma aynı olur (kardeş bağlayamadıkça sürer: (5)). <i>Bilinen bekleme</i>: (1)
 /// kardeş seçimsiz bir <c>NeedsDecision</c> kartıysa ve indirim sonucu değiştiriyorsa saklı karar operatör o kartı çözene dek bekler
 /// (kardeş listede görünür); (2) erteleme penceresinde dosya kargolanır ya da "Alıcı öder" yapılırsa saklı karar koşucunun kapanmış
@@ -472,9 +476,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>
     /// Kalkma kararı (sınıf özeti, "Kardeş adımlar"): düz okuma ve ondan ÖNCE okunmuş bekleyen bağlar verilir (sınıf özeti, "Okuma
-    /// sırası"); ödemenin bekleyen bağı yoksa karar yalnız düz okumadan verilir (bugünkü yol, tek okuma; tek ek sorgu bekleyen bağ
-    /// sorgusudur), varsa öngörülü okuma da yapılır. Kapandı: iki okumada da kalkma ölçütü tutar ve kalkınca alıcı-öder sorusunun cevabı
-    /// (lisansın bugünkü ayarıyla) iki okumada aynı; Açık: ikisinde de tutmaz; Belirsiz: ayrışır. Yazmaz.
+    /// sırası"); ödemenin bekleyen bağı yoksa karar yalnız düz okumadan verilir (bugünkü yol: okuyucu bir kez okunur; ek sorgular
+    /// <see cref="PendingAsync"/>'inkilerdir), varsa öngörülü okuma da yapılır. Kapandı: iki okumada da kalkma ölçütü tutar ve
+    /// kalkınca alıcı-öder sorusunun cevabı (lisansın bugünkü ayarıyla) iki okumada aynı; Açık: ikisinde de tutmaz; Belirsiz: ayrışır.
+    /// Yazmaz.
     /// </summary>
     /// <param name="first">Ödemenin adımı (lisansı).</param>
     /// <param name="plain">Düz okuma (izlenen adımın bindirmesiyle).</param>
@@ -520,9 +525,9 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// (<see cref="ShippingOrderFilter.Classify"/>; koşucunun satır sınıfıyla aynı girdiler) o adımın müşteri satırı için
     /// <see cref="ShippingOrderVerdict.Bindable"/> ya da <see cref="ShippingOrderVerdict.Live"/> gelen aday bekleyen bağdır. İzlenen
     /// adımın satırları bellekten (çağıran önce yükler: <see cref="OverlayOfAsync"/>), öbürlerininki tek sorguyla izlemesiz
-    /// veritabanından; aday yoksa başka sorgu yok. Bindirme izlenen adımı (varsa) ve bekleyen bağı olan adımları bütün satırlarıyla
-    /// taşır; bekleyen satır yer tutucu bağla bağlı ve canlı. Kalkma yolları onu düz okumadan önce çağırır (sınıf özeti, "Okuma
-    /// sırası"; yeniden sorma sonra: bilinen boşluk).
+    /// veritabanından; aday yoksa başka sorgu yok, varsa süzgecin girdileri (sipariş, yayın, asıl kayıt) okunur. Bindirme izlenen adımı
+    /// (varsa) ve bekleyen bağı olan adımları bütün satırlarıyla taşır; bekleyen satır yer tutucu bağla bağlı ve canlı. Kalkma yolları
+    /// onu düz okumadan önce çağırır (sınıf özeti, "Okuma sırası"; yeniden sorma sonra: bilinen boşluk).
     /// </summary>
     private async Task<PendingBindings> PendingAsync(Guid licenseId, Guid paymentId, PaymentShipmentStep? tracked, CancellationToken ct)
     {
