@@ -24,7 +24,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// addadır, tutulan kilit koşucuyu bekletir. Bekleme <see cref="AppLockWaiterProbe"/> ile görülür, sabit süre yok; önce sonuç, en sonda
 /// bekleme iddia edilir. Ön geçişten sonra commit eden banka geri alması (Görev 8 karşı denetiminin bulgu 1'i, RCSI açık): sıra
 /// <see cref="ReadQueryHook"/> ile, geri alma karar servisinin gerçek yolundan (<see cref="BankServiceGraph"/>; kitin lisansı banka
-/// kararına açılır). Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
+/// kararına açılır). Kardeş adımın bağı <see cref="ShortageTracker"/>'ın kararı sürerken commit edilirse (kontrolcü kararı 6, E
+/// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. Bağlama kolunun
+/// kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -353,11 +355,153 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(0m, "hepsi bağlandı");
     }
 
+    /// <summary>
+    /// Kardeşin bağı kararın okumaları sürerken commit edilse de saklı karar bayat okumayla uygulanmaz (kontrolcü kararı 6; E
+    /// incelemesinin bulgu 1'i, RCSI açık): izleyici bekleyen bağ sorgusunu düz okumadan ÖNCE yapar (<see cref="ShortageTracker"/>,
+    /// "Okuma sırası"). Örnek 1'in IG-önce vakası; TT'nin adımı IG'nin koşusu sürerken, verilen sorgunun hemen öncesinde ayrı bağlam ve
+    /// işlemde koşar ve commit eder (<see cref="ReadQueryHook"/>; iki adımın <c>ship</c> kilidi ayrı asıl kayıtlarındır). Bekleyen bağ
+    /// sorgusundan önce: sorgu da düz okuma da TT'yi bağlı görür (kalan 0), karar düşer. Sorgu düz okumadan sonra olsaydı düz okuma TT'yi
+    /// bağsız (kalan 40), sorgu bağlı görür, bekleyen bağ yok sayılır, karar bayat okumayla uygulanırdı: IG dosyası alıcı ödemeli olur,
+    /// müşteri kargo dahil ödemişken kargoyu kapıda bir daha öderdi. Düz okumanın adım satırlarından önce: sorgu TT'yi bekleyen görmüştür,
+    /// iki okuma da 0 okur, karar düşer. Öngörülü okumanın adım satırlarından önce: düz okuma TT'yi bağsız (40), öngörülü okuma 0 okur,
+    /// Belirsiz: karar ertelenir, sonraki deneme düşürür. Her anda <c>ShipmentDecisionApplied</c> yok; son hâl iki adım <c>Bound</c>,
+    /// karar boş, iki dosya <c>Pending</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("bekleyen bağ sorgusundan önce")]
+    [InlineData("düz okumanın adım satırlarından önce")]
+    [InlineData("öngörülü okumanın adım satırlarından önce")]
+    public async Task Karar_surerken_baglanan_kardes_sakli_karari_bayat_okumaya_birakmaz(string an)
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        var s = await RunnerSeed.StoredSiblingsAsync(_kit, fee: 80m, igOrders: 3, cancelledIg: 0, paid: 480m, more: 60m);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(40m, "ön koşul: TT bağsız");
+        var readings = 0;
+        Func<string, bool> when = an switch
+        {
+            "bekleyen bağ sorgusundan önce" => IsPendingQuery,
+            "düz okumanın adım satırlarından önce" => sql => IsReaderStepQuery(sql) && ++readings == 1,
+            _ => sql => IsReaderStepQuery(sql) && ++readings == 2,
+        };
+        StepRunOutcome? sibling = null;
+        _factory.Queries.Arm(when, async () => sibling = await RunAsync(s.TtStep));
+
+        StepRunOutcome first;
+        try
+        {
+            first = await RunAsync(s.IgStep);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        sibling.Should().Be(StepRunOutcome.Bound, $"{an}: kanca TT'yi IG'nin kararı sürerken bağlamalı (TT'nin kalanı 0)");
+        (await RunnerSeed.EventsAsync(_kit, s.IgStep)).Should().NotContain(
+            e => e.Action == BankDecisionActions.ShipmentDecisionApplied, $"{an}: saklı karar bayat okumayla uygulanmadı");
+        if (an == "öngörülü okumanın adım satırlarından önce")
+        {
+            first.Should().Be(StepRunOutcome.Waiting, "düz okuma TT'yi bağsız (40), öngörülü okuma 0: Belirsiz, karar ertelenir");
+            (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Bound, "sonraki deneme: TT bağlı, kalan 0, karar düşer");
+        }
+        else
+            first.Should().Be(StepRunOutcome.Bound, $"{an}: okumalar TT'yi bağlı görür (kalan 0), karar düşer");
+
+        await RunnerSeed.SiblingsSettledAsync(_kit, s, decision: null, ShipmentStatus.Pending, $"{an}: kalan 0, iki karar da düşer");
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(0m, "hepsi bağlandı");
+    }
+
+    /// <summary>
+    /// Kardeşin bağı kararın okumaları sürerken commit edilse de 5 dakikalık iş ve tahsis <c>Shortage</c> sorusunu bayat okumayla
+    /// kaldırmaz (kontrolcü kararı 6; E incelemesinin bulgu 1'i, RCSI açık). Ücretsiz istek yönü (Örnek 2'nin sayıları: 4 IG + 2 TT × 100,
+    /// bir IG onaydan önce iptal, TT onaydan önce 80, 480 ödendi, TT yeniden 100): IG adımı kendi bağıyla
+    /// <c>BoundNeedsDecision(Shortage)</c>, TT kardeşi bağsız <c>Waiting</c> (yayın devredildi, vadesi ileride). Bağsız TT'yle ürünler 500
+    /// (ücret yok), bağlı TT'yle 460 + 80. İş: 20 daha ödendi, düz okumada kalan 0, bağlı TT'yle 40. Tahsis: 20'lik "Evet" farkı düz
+    /// okumada kalanı kapatır (20 → 0), bağlı TT'yle 40 kalır. TT'nin adımı bekleyen bağ sorgusunun hemen öncesinde ayrı bağlam ve işlemde
+    /// koşar ve commit eder: sorgu ve düz okuma TT'yi bağlı görür, soru kalır (hâl, neden ve jeton aynı; kaldırma olayı yok). Sorgu düz
+    /// okumadan sonra olsaydı düz okuma TT'yi bağsız okur, sorgu bağlı görür, bekleyen bağ yok sayılır, soru bayat okumayla kalkardı
+    /// (müşteri 40 eksik ödemişken; yeniden soran yol yok).
+    /// </summary>
+    [Theory]
+    [InlineData("iş")]
+    [InlineData("tahsis")]
+    public async Task Karar_surerken_baglanan_kardes_Shortage_sorusunu_bayat_okumayla_kaldirtmaz(string yol)
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        var s = await RunnerSeed.SiblingsAsync(_kit, fee: 0m, igOrders: 4, cancelledIg: 1, paid: 480m, more: yol == "iş" ? 20m : 0m,
+            step => step.NextAttemptAt = DateTimeOffset.UtcNow.AddHours(1));
+        await _kit.WithDbAsync(async db =>
+            RunnerSeed.Ask(await db.PaymentShipmentSteps.SingleAsync(x => x.Id == s.IgStep), PaymentShipmentStepReason.Shortage));
+        await RunnerSeed.BindWhileAskingAsync(_kit, s.IgStep);
+        await RunnerSeed.ReleaseAsync(_kit, s.Session);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(yol == "iş" ? 0m : 20m,
+            $"ön koşul ({yol}): düz okuma, TT bağsız");
+        var asked = await RunnerSeed.LoadStepAsync(_kit, s.IgStep);
+        StepRunOutcome? sibling = null;
+        _factory.Queries.Arm(IsPendingQuery, async () => sibling = await RunAsync(s.TtStep));
+
+        try
+        {
+            if (yol == "iş") await RunJobAsync();
+            else await LiftOnConfirmAsync(s, 20m);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        sibling.Should().Be(StepRunOutcome.Bound, $"{yol}: kanca TT'yi karar sürerken bağlamalı");
+        var kept = await RunnerSeed.LoadStepAsync(_kit, s.IgStep);
+        (kept.State, kept.Reason, kept.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage, asked.Version),
+            $"{yol}: bağlı TT'yle kalan 40, soru kalır");
+        (await RunnerSeed.EventsAsync(_kit, s.IgStep)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentStepChanged,
+            $"{yol}: kaldırma olayı yok");
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(yol == "iş" ? 40m : 60m,
+            $"{yol}: TT bağlandı, onay fiyatı ürünleri 460'a indirir, ücret doğar");
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(stepId, CancellationToken.None);
     }
+
+    /// <summary>5 dakikalık işin vadeli taraması, fabrikanın yeni bir kapsamında (Hangfire'ın yaptığı gibi).</summary>
+    private async Task RunJobAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepJob>().RunAsync(CancellationToken.None);
+    }
+
+    /// <summary>"Evet"in tahsiste kaldırması, izleyiciden doğrudan (karar servisinin çağırdığı gibi; <see cref="ShortageTrackerTests"/>'in
+    /// bayat okuma testindeki kalıp): ödeyen kişinin ödeme öncesi okuması, kaydın birimine <paramref name="amount"/>'lık tahsis satırı,
+    /// başka bir ödemenin adına; izleyicinin yazımı kaydedilir (tahsis yazılmaz).</summary>
+    private async Task LiftOnConfirmAsync(RunnerSeed.Siblings s, decimal amount)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var now = DateTimeOffset.UtcNow;
+        var person = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
+            _kit.LicenseId, Guid.ParseExact(s.Ig, "N"), amount, now, CancellationToken.None);
+        var lines = PaymentExpectationMath.AllocateConfirm(PaymentAllocationWriter.ConfirmUnits(person, [s.Record]), amount);
+        lines.Should().Equal(new[] { new AllocationLine(s.Record, amount) }, "ön koşul: tahsis kaydın birimine");
+        await scope.ServiceProvider.GetRequiredService<ShortageTracker>().LiftOnAllocationAsync(
+            _kit.LicenseId, person, lines, Guid.NewGuid(), now, CancellationToken.None);
+        await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().SaveChangesAsync();
+    }
+
+    /// <summary>İzleyicinin bekleyen bağ sorgusu (<see cref="ShortageTracker"/>): adım satırları, adımın müşteri satırıyla
+    /// (<c>CustomerKey</c> yalnız adımda, <c>Excluded</c> yalnız satırda).</summary>
+    private static bool IsPendingQuery(string sql) =>
+        sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
+        && sql.Contains("[CustomerKey]", StringComparison.Ordinal)
+        && sql.Contains("[Excluded]", StringComparison.Ordinal);
+
+    /// <summary>Okuyucunun adım satırı sorgusu (<see cref="PaymentExpectationReader"/>): onay fiyatlı, <c>Excluded</c>'sız.</summary>
+    private static bool IsReaderStepQuery(string sql) =>
+        sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
+        && sql.Contains("[PriceAtApproval]", StringComparison.Ordinal)
+        && !sql.Contains("[Excluded]", StringComparison.Ordinal);
 
     /// <summary>Fabrikanın kancalarından bağımsız bağlam (karar servisinin ayrı bağlamı ve işlemi).</summary>
     private LicenseDbContext NewDb() =>

@@ -1195,6 +1195,58 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
         await SiblingsSettledAsync(kit, s, decision: null, ShipmentStatus.Pending, "IG'nin sonraki denemesi de kararı düşürdü");
     }
 
+    /// <summary>
+    /// Kalan ödemesi yolunda ((a)) da Belirsiz'de saklı karar ertelenir (kontrolcü kararı 6; E incelemesinin bulgu 4'ü). Örnek 1'in
+    /// sayıları (3 IG + 2 TT × 100 + 80; TT onaydan önce 80, 480 ödendi, iki karta "Alıcı öder" saklandı, TT yeniden 100); ikinci
+    /// ödemenin (60) IG siparişlerini kapsayan adımı onları önce bağlar. Birinci ödemenin IG adımı koşunca satırlarının hepsi o bağla düşer
+    /// (kalan ödemesi: bağlama yok, karar kümenin dosyasına uygulanacaktır); düz okumada kalan 40 (TT bağsız), öngörülü okumada 0 (TT'nin
+    /// bekleyen bağıyla): Belirsiz, karar ertelenir. Bu dalda bağ yoktur: <c>ShipmentBound</c> yazılmaz; adım <c>Waiting</c>, karar
+    /// aynı, neden boş, deneme 0, sıradaki deneme dört dakika sonra, jeton + 1, hâl anı aynı (Karar 21 b sorulmaz: bağlı hâl doğmaz);
+    /// <c>ShipmentDecisionApplied</c> yok, kümenin dosyası <c>Pending</c>. TT koşunca bekleyen bağ kalmaz (kalan 0), TT'nin kararı
+    /// düşer; IG'nin sonraki denemesi de düşürür, adım kümenin dosyasıyla <c>Bound</c>.
+    /// </summary>
+    [Fact]
+    public async Task Kalan_odemesi_yolunda_da_Belirsizde_sakli_karar_ertelenir()
+    {
+        var kit = await BankKitAsync(_factory);
+        var s = await RunnerSeed.StoredSiblingsAsync(kit, fee: 80m, igOrders: 3, cancelledIg: 0, paid: 480m, more: 0m);
+        var rest = await RunnerSeed.PaymentAsync(kit, 60m);
+        await RunnerSeed.AllocateAsync(kit, rest, s.Record, 60m, DateTimeOffset.UtcNow.AddHours(-2));
+        var restStep = await RunnerSeed.StepAsync(kit, rest, s.Ig, s.IgOrders.Select(o => new RunnerSeed.Row(o.Id, 100m, s.Record)));
+        (await RunAsync(_factory, restStep)).Should().Be(StepRunOutcome.Bound, "ön koşul: ikinci ödemenin adımı IG siparişlerini bağlar");
+        var cluster = (await kit.OrderAsync(s.IgOrders[0].Id)).ShipmentId!.Value;
+        (await AmountsAsync(_factory, kit, Guid.ParseExact(s.Ig, "N"), s.Record)).Remaining.Should().Be(40m, "ön koşul: TT bağsız");
+        var before = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+        var started = DateTimeOffset.UtcNow;
+
+        var deferred = await RunAsync(_factory, s.IgStep);
+
+        var ended = DateTimeOffset.UtcNow;
+        deferred.Should().Be(StepRunOutcome.Waiting, "kalan ödemesi; düz okumada kalan 40, öngörülü okumada 0: Belirsiz, ertelenir");
+        var waiting = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+        (waiting.State, waiting.Reason, waiting.Decision, waiting.Attempts, waiting.Version, waiting.StateChangedAt).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null,
+                (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.RecipientPays, 0, before.Version + 1, before.StateChangedAt),
+            "hâl değişmedi: karar aynı, neden boş, deneme 0 (erteleme sayılmaz), jeton + 1; Karar 21 b sorulmadı");
+        waiting.NextAttemptAt.Should().BeOnOrAfter(started + PaymentShipmentStepRunner.RetryDelay)
+            .And.BeOnOrBefore(ended + PaymentShipmentStepRunner.RetryDelay);
+        waiting.Orders.Should().OnlyContain(o => o.BoundShipmentId == null, "kalan ödemesi: bu adım bağlamadı");
+        (await RunnerSeed.EventsAsync(kit, s.IgStep)).Select(e => e.Action).Should().Equal(
+            new[] { BankDecisionActions.ShipmentDecided },
+            "yalnız kart kararı: bağ yok ve hâl Waiting, ShipmentBound yok; karar uygulanmadı, ShipmentDecisionApplied yok");
+        (await kit.ShipmentAsync(cluster)).Status.Should().Be(ShipmentStatus.Pending, "saklı karar kümenin dosyasına inmedi");
+
+        (await RunAsync(_factory, s.TtStep)).Should().Be(StepRunOutcome.Bound, "TT'nin bağıyla kalan 0, bekleyen bağ kalmadı");
+        (await RunAsync(_factory, s.IgStep)).Should().Be(StepRunOutcome.Bound, "sonraki deneme: kalan 0, karar düşer");
+
+        var settled = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+        (settled.State, settled.Reason, settled.Decision).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)null), "karar düştü");
+        (await RunnerSeed.EventsAsync(kit, s.IgStep)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied,
+            "saklı karar hiç uygulanmadı");
+        (await kit.ShipmentAsync(cluster)).Status.Should().Be(ShipmentStatus.Pending);
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>"Evet"in sonucu: hareket, ödeme ve ödemenin adımları (müşteri satırına göre).</summary>
@@ -1377,27 +1429,9 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
         return new PaidInTwo(customer, record, orders, first, second, file);
     }
 
-    /// <summary>Karar bekleyen adımı bağlıyken sorulmuş biçime getirir (kaydeder; geri almayla yeniden sorulan
-    /// <c>BoundNeedsDecision(Shortage)</c>): donmuş siparişler yeni, türetilmiş <c>Pending</c> bir dosyaya adımın bağıyla bağlanır
-    /// (tutar siparişlerin toplamı); jeton değişmez.</summary>
-    private static async Task BindWhileAskingAsync(Kit kit, Guid stepId)
-    {
-        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
-        var at = DateTimeOffset.UtcNow.AddMinutes(-30);
-        var file = await RunnerSeed.FileAsync(kit, step.CustomerKey, ShipmentStatus.Pending, at);
-        foreach (var row in step.Orders) await RunnerSeed.BindAsync(kit, row.OrderId, file, at);
-        await kit.WithDbAsync(async db =>
-        {
-            var tracked = await db.PaymentShipmentSteps.Include(s => s.Orders).SingleAsync(s => s.Id == stepId);
-            foreach (var row in tracked.Orders)
-            {
-                row.BoundShipmentId = file;
-                row.BoundSetAt = at;
-            }
-            tracked.State = PaymentShipmentStepState.BoundNeedsDecision;
-            (await db.Shipments.SingleAsync(s => s.Id == file)).CumulativeAmount = tracked.Orders.Sum(o => o.PriceAtApproval);
-        });
-    }
+    /// <summary>Karar bekleyen adımı bağlıyken sorulmuş biçime getirir (<see cref="RunnerSeed.BindWhileAskingAsync"/>: kaydeder, donmuş
+    /// siparişler yeni <c>Pending</c> dosyaya adımın bağıyla bağlanır, <c>BoundNeedsDecision</c>; jeton değişmez).</summary>
+    private static Task BindWhileAskingAsync(Kit kit, Guid stepId) => RunnerSeed.BindWhileAskingAsync(kit, stepId);
 
     /// <summary>Kart kararının olayı (<see cref="RunnerSeed.DecidedAsync"/>: yanıtlanan neden <c>ReasonCode</c>'da, karar kebab, etki
     /// boş), verilen anla.</summary>
@@ -1405,13 +1439,8 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
         PaymentShipmentStepDecision decision, DateTimeOffset at) =>
         RunnerSeed.DecidedAsync(kit, stepId, payment, answered, decision, at);
 
-    /// <summary>Adım karar bekler (bağlanmamış; sıradaki deneme boş).</summary>
-    private static void Ask(PaymentShipmentStep step, PaymentShipmentStepReason reason)
-    {
-        step.State = PaymentShipmentStepState.NeedsDecision;
-        step.Reason = reason;
-        step.NextAttemptAt = null;
-    }
+    /// <summary>Adım karar bekler (<see cref="RunnerSeed.Ask"/>: bağlanmamış; sıradaki deneme boş).</summary>
+    private static void Ask(PaymentShipmentStep step, PaymentShipmentStepReason reason) => RunnerSeed.Ask(step, reason);
 
     /// <summary>Koşucuyu DI'ın yeni bir kapsamından çözüp adımı koşturur (işin yaptığı gibi).</summary>
     private static async Task<StepRunOutcome> RunAsync(ApiFactory factory, Guid stepId)
@@ -1457,24 +1486,12 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
             .Where(ids => ids.Any(stepIds.Contains))
             .ToList();
 
-    /// <summary>Kardeş adımların son hâli (kontrolcü kararı 6'nın testleri): ikisi de <c>Bound</c>, neden boş, karar
-    /// <paramref name="decision"/> (uygulandıysa adım başına bir <c>ShipmentDecisionApplied</c>, düştüyse hiç); adımın bağlarının dosyası
-    /// tek ve durumu <paramref name="status"/>.</summary>
-    private static async Task SiblingsSettledAsync(Kit kit, RunnerSeed.Siblings s, PaymentShipmentStepDecision? decision,
-        ShipmentStatus status, string because)
-    {
-        foreach (var stepId in new[] { s.IgStep, s.TtStep })
-        {
-            var step = await RunnerSeed.LoadStepAsync(kit, stepId);
-            (step.State, step.Reason, step.Decision).Should().Be(
-                (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, decision), because);
-            var file = step.Orders.Select(o => o.BoundShipmentId).Distinct().Should().ContainSingle(because).Subject;
-            file.Should().NotBeNull(because);
-            (await kit.ShipmentAsync(file!.Value)).Status.Should().Be(status, because);
-            (await RunnerSeed.EventsAsync(kit, stepId)).Count(e => e.Action == BankDecisionActions.ShipmentDecisionApplied)
-                .Should().Be(decision is null ? 0 : 1, because);
-        }
-    }
+    /// <summary>Kardeş adımların son hâli (<see cref="RunnerSeed.SiblingsSettledAsync"/>: ikisi de <c>Bound</c>, neden boş, karar
+    /// <paramref name="decision"/>, uygulandıysa adım başına bir <c>ShipmentDecisionApplied</c>; dosya tek, durumu
+    /// <paramref name="status"/>).</summary>
+    private static Task SiblingsSettledAsync(Kit kit, RunnerSeed.Siblings s, PaymentShipmentStepDecision? decision,
+        ShipmentStatus status, string because) =>
+        RunnerSeed.SiblingsSettledAsync(kit, s, decision, status, because);
 
     /// <summary>Adımın <c>ShipmentStepChanged</c> olaylarının ayrıntıları, yazılış sırasıyla.</summary>
     private static async Task<List<StepChange>> ChangesAsync(Kit kit, Guid stepId) =>

@@ -98,7 +98,7 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// okumayla kaldırması jetonda düşer); olay yalnız hâl ya da neden değişince. Kişi geri alınan tahsisin kaydının üyelerinin asıl
 /// kayıtlarının kişisidir; aday adımlar o kişinin kayıtlarından bulunur. İptalin geri alınması soru doğurmaz. Kalan düz okumada 0'ın
 /// üstüne çıkmadıysa adımın ödemesinin öngörülü okumasına da bakılır: iki okumadan birinde 0'ın üstündeyse sorulur ("Kardeş
-/// adımlar").</para>
+/// adımlar"; bekleyen bağ sorgusu burada düz okumadan sonradır: bilinen boşluk).</para>
 ///
 /// <para><b>Kardeş adımlar (kontrolcü kararı 6; Karar 19'a ve kontrolcü kararı 4'e ek).</b> Ödeme birden çok müşteri satırına
 /// bölündüğünde (aynı kişinin iki asıl kaydı, örnek IG ve TT; doğum adımları müşteri satırına göre böler) her satırın ayrı adımı vardır;
@@ -120,7 +120,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// (iv) Bağ alanları dolu satır (devirle gelen bağ dahil) onay fiyatı kuralına zaten girer: öngörülü okumada da aynıdır. <i>İki
 /// okuma</i>: düz okuma bugünkü okumadır (izlenen adımın bindirmesiyle); öngörülü okuma onun bindirmesine bekleyen bağları ekler: bekleyen
 /// satır kendi onay fiyatıyla, canlı ve yer tutucu bağla bağlı sayılır (<see cref="SiblingRow"/>'un yer tutucusu: yalnız "bağlı"
-/// sınaması için, bayraklar değişmez). Bekleyen bağ yoksa tek okuma yapılır (bugünkü yol; tek ek sorgu bekleyen bağ sorgusudur).
+/// sınaması için, bayraklar değişmez). Bekleyen bağ sorgusu düz okumadan önce yapılır ("Okuma sırası"). Bekleyen bağ yoksa tek okuma
+/// yapılır (bugünkü yol; tek ek sorgu bekleyen bağ sorgusudur).
 /// <i>Sonuç</i> üç değerlidir (<see cref="ShortageLift"/>): Kapandı, iki okumada da kalkma ölçütü tutar ve kalkınca alıcı-öder sorusunun
 /// cevabı (lisansın bugünkü ayarıyla) iki okumada aynıdır; Açık, ikisinde de tutmaz; Belirsiz, ayrışır. <i>Çağıranlar</i>: koşucunun saklı
 /// kararı Kapandı'da düşer, Açık'ta uygulanır, Belirsiz'de ertelenir (<see cref="PaymentShipmentStepRunner"/>: bu denemenin bağları
@@ -128,11 +129,20 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// okumaya da eklenir) ve <c>decide</c> yalnız Kapandı'da kaldırır, Belirsiz'de hiçbir şey yazmaz (soru kalır; kardeş bağlanınca sonraki
 /// tık ya da koşucu karar verir); yeniden sorma iki okumadan birinde birimin kalanı 0'ın üstündeyse sorar (kaldırma yalnız Kapandı'da
 /// olduğu için sormak hiçbir sonucu kilitlemez; sormamak ücretsiz istek yönünde soruyu kaybettirirdi, yeniden soran başka yol yok).
-/// Döngü sonsuz değildir: kardeş bağlanınca bekleyen kalmaz, iki okuma aynı olur. <i>Bilinen bekleme</i>: (1) kardeş seçimsiz bir
-/// <c>NeedsDecision</c> kartıysa ve indirim sonucu değiştiriyorsa saklı karar operatör o kartı çözene dek bekler (kardeş listede
-/// görünür); (2) erteleme penceresinde dosya kargolanır ya da "Alıcı öder" yapılırsa saklı karar koşucunun kapanmış dosya kuralıyla
-/// düşer (yalnız Belirsiz'de); (3) kardeşin devredilmemiş yayında satırı varsa yayın devredilene dek bekler; (4) kargo listesinin borcu
-/// (<see cref="ShippingStepReader"/>, <c>debt</c>) düz okumadır, bilgi içindir.</para>
+/// Döngü kardeş bağlanınca biter: bekleyen kalmaz, iki okuma aynı olur (kardeş bağlayamadıkça sürer: (5)). <i>Bilinen bekleme</i>: (1)
+/// kardeş seçimsiz bir <c>NeedsDecision</c> kartıysa ve indirim sonucu değiştiriyorsa saklı karar operatör o kartı çözene dek bekler
+/// (kardeş listede görünür); (2) erteleme penceresinde dosya kargolanır ya da "Alıcı öder" yapılırsa saklı karar koşucunun kapanmış
+/// dosya kuralıyla düşer (yalnız Belirsiz'de); (3) kardeşin devredilmemiş yayında satırı varsa yayın devredilene dek bekler; (4) kargo
+/// listesinin borcu (<see cref="ShippingStepReader"/>, <c>debt</c>) düz okumadır, bilgi içindir; (5) bağlanabilir satırı olan
+/// <c>Waiting</c> kardeş bağlayamıyorsa (kalıcı hatayla düşüyor, <c>RetryExhausted</c>: listede ve günlük uyarıda görünür; ya da satış
+/// senkronu kapalı, <c>ModeOff</c>: iş ve tahsis modu okumaz) saklı karar da kaldırma da kardeş bağlanana dek bekler (Belirsiz'de
+/// koşucu erteler, iş ve tahsis kaldırmaz). <i>Bilinen boşluklar</i> (kontrolcü kararı bekliyor; E incelemesi): bekleyen bağ devirle
+/// gelecek bağı görmez: kardeş satırının siparişi lisansın geri alınan (<c>Reverting</c>) bir adımının bağındaysa satır başka bağ (iii)
+/// sayılır, kardeş <c>Bound</c>/<c>BoundNeedsDecision</c> ise (i) gereği zaten bekleyen değildir; oysa geri alınan adım koşunca bağ
+/// Karar 14'le kapsayan en eski canlı, bağsız satıra (çoğunlukla bu satıra) geçer, onay fiyatı (iv) gereği etkin tutara girer.
+/// Koşucunun ön geçişi yalnız izlenen adımın müşteri satırının geri alınan adımlarını koşturur: sonuç geri alınan adımın karardan önce
+/// mi sonra mı koştuğuna bağlı kalır. Yeniden sormada bekleyen bağ sorgusu düz okumadan sonradır ("Okuma sırası"): ikisinin arasında
+/// bağlanan kardeş ücretsiz istek yönünde soruyu kaçırabilir.</para>
 ///
 /// <para><b>Okuma sırası (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması jetonda düşer)").</b> Kaldırma kararının
 /// kalanı (bekleyen bağ sorgusu ve öngörülü okuma dahil) her yolda adım izlenerek yüklendikten (jeton) SONRA okunur: 5 dakikalık iş
@@ -141,7 +151,14 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// görür: jetondan önce commit eden geri alma okumada görünür, sonrakini jeton düşürür (yeniden sorma jetonu koşulsuz artırır). Karar
 /// kilidi paylaşımlıdır, iki yazarı sıralamaz: tahsis "Evet"in ödeme öncesi okumasıyla karar verseydi, o okumayla adımın yüklenmesi
 /// arasında commit eden başka birimin geri alınması kaçar, adım yeni jetonla yüklendiği için kayıt geçer, koşucu ödenmemiş birimin
-/// siparişlerini bağlardı (yeniden soran yol kalmazdı).</para>
+/// siparişlerini bağlardı (yeniden soran yol kalmazdı). Bekleyen bağ sorgusu da düz okumadan ÖNCE yapılır (kontrolcü kararı 6; E
+/// incelemesi); bu aralığı jeton korumaz: kardeşin commit'i izlenen adımın jetonuna dokunmaz. Canlı bir ödemede kardeş satırı yalnız
+/// bağsızdan bağlıya gider (bağın çözülmesi ödemenin geri alınmasıdır, izlenen adımın jetonunu da artırır): sorgudan sonra bağlanan
+/// kardeş düz okumada bağlı, öngörülü okumada yer tutucuyla aynı onay fiyatıyla görünür (iki okuma aynı), düz okumadan sonra bağlanan
+/// Belirsiz'e düşer (koşucu erteler, öbür yollar yazmaz). Sorgu düz okumadan sonra olsaydı arada commit eden kardeş düz okumada bağsız,
+/// sorguda bağlı görünür, bekleyen bağ yok sayılır, karar bayat düz okumadan verilirdi (indirim yönünde saklı karar uygulanır, ücretsiz
+/// istek yönünde soru kalkardı). Yeniden sormada düz okuma kişi başına ve ödeme kümesi bulunmadan önce yapılır, sorgu ondan sonradır
+/// (bilinen boşluk, "Kardeş adımlar").</para>
 ///
 /// <para><b>Adımın dosyası</b> işin ve koşucunun tek kuralıdır (<see cref="PaymentShipmentSteps.StepFilesAsync"/>: kendi bağları,
 /// yoksa kümenin bugünkü dosyaları, yoksa satırların kayıtlı bağı; <c>ProposedShipmentId</c> asla): açık olanların en yenisi, açık yoksa
@@ -164,8 +181,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// Tahsiste kalkma (sınıf özeti, "Kalkma"): lisansın başka ödemelerinin bekleyen <c>Shortage</c> adımlarından birimleri bu yazımın
     /// tahsis aldığı birimlerden birini içeren ve bütün birimlerinin kalanı bu yazımla 0'a ya da altına inenler kalkar. Adımlar izlenerek
     /// yüklenir (jeton bu okumadandır), izleyiciye yazılır. Kalan jetondan SONRA okunur (sınıf özeti, "Okuma sırası"): aday ödeme başına
-    /// adımın kişisi yeniden okunur, bu yazımın kaydedilmemiş tahsisi eklenir. Ödemenin bekleyen bağı varsa öngörülü okuma da (aynı farkla)
-    /// yapılır, yalnız Kapandı'da kalkar ("Kardeş adımlar").
+    /// önce ödemenin bekleyen bağları, sonra adımın kişisi yeniden okunur, bu yazımın kaydedilmemiş tahsisi eklenir. Ödemenin bekleyen bağı
+    /// varsa öngörülü okuma da (aynı farkla) yapılır, yalnız Kapandı'da kalkar ("Kardeş adımlar").
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="person">Ödeyen kişinin ödeme öncesi okuması (tahsis yazılmadan, adımlar yüklenmeden önce): yalnız aday ödemeleri
@@ -200,14 +217,16 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             if (!UnitsOf(person, map, records[payment.Key]).Units.Any(u => added.ContainsKey(u.Key))) continue;
 
             // Karar jetondan sonraki okumayla (Okuma sırası): ödeme öncesi okuma adımdan önceydi; aradaki geri alma başka birimin kalanını
-            // büyütüp adımın jetonunu artırdıysa adım yeni jetonla yüklendi, bayat kalanla verilen karar kayıtta düşmezdi.
+            // büyütüp adımın jetonunu artırdıysa adım yeni jetonla yüklendi, bayat kalanla verilen karar kayıtta düşmezdi. Bekleyen bağlar
+            // düz okumadan ÖNCE (Okuma sırası): arada bağlanan kardeş düz okumada bağsız, sorguda bağlı görünüp yok sayılmasın.
             var steps = payment.ToList();
-            var fresh = await ReadingAsync(steps[0], overlay: null, records[payment.Key], now, ct);
-            if (fresh is null) continue;
+            if (await RootOfAsync(steps[0], ct) is not { } root) continue;
+            var pending = await PendingAsync(licenseId, payment.Key, tracked: null, ct);
+            var fresh = await ReadingAsync(steps[0], root, overlay: null, records[payment.Key], now, ct);
             var delta = AddedOf(lines, fresh.Map);
             if (!fresh.Units.Units.Any(u => delta.ContainsKey(u.Key))) continue;
             // Yalnız Kapandı'da kalkar (sınıf özeti, "Kardeş adımlar"): bu yazımın farkı iki okumaya da eklenir.
-            if ((await JudgeAsync(steps[0], fresh, tracked: null, delta, now, ct)).Outcome != ShortageLift.Lifted) continue;
+            if ((await JudgeAsync(steps[0], fresh, pending, delta, now, ct)).Outcome != ShortageLift.Lifted) continue;
             await LiftAsync(steps, fresh.Person, fresh.Units, now, ct);
             waiting.AddRange(steps.Where(s => s.State == PaymentShipmentStepState.Waiting).Select(s => s.Id));
         }
@@ -218,7 +237,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <summary>
     /// Geri almada yeniden sorma (sınıf özeti, "Yeniden sorma"): geri alınan tahsislerin birimlerinden kalanı 0'ın üstüne çıkanları seçmiş
     /// başka ödemelerin canlı adımları <c>Shortage</c> ile sorulur; kalan düz okumada büyümediyse ödemenin öngörülü okumasına da bakılır
-    /// (sınıf özeti, "Kardeş adımlar"). Adımlar izlenerek yüklenir, izleyiciye yazılır.
+    /// (sınıf özeti, "Kardeş adımlar"; düz okuma kişi başına, ödeme kümesi bulunmadan önce yapılır, bekleyen bağ sorgusu ondan sonradır:
+    /// bilinen boşluk, "Okuma sırası"). Adımlar izlenerek yüklenir, izleyiciye yazılır.
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="reversed">Geri alınan tahsisler: izlenmiş, <c>ReversedAt</c>'leri yazılmış, kaydedilmemiş (okuyucu "önce"yi
@@ -273,8 +293,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <c>Waiting</c> adımda yalnız <c>Shortage</c>'a verilmiş saklı kararı boşaltır, hâli koşucu kurar ("Saklı karar da düşer"). Öbür
     /// adımlarda hiçbir şey yapmaz. Okuma her çağrıda adımın bellekteki satırlarını bindirir (<see cref="OverlayOfAsync"/>; kontrolcü
     /// kararı 4): koşucunun denemesi satırları bu okumadan önce bellekte bağlar, kaydetmez (Karar 17 a); kaydedilmemiş değişiklik yoksa
-    /// okuma veritabanınınkiyle aynıdır. Ödemenin bekleyen bağı varsa öngörülü okuma da yapılır; yalnız Kapandı'da yazar, Belirsiz'de
-    /// hiçbir şey yazmaz ("Kardeş adımlar"; kontrolcü kararı 6). İzlenen adıma yazar.
+    /// okuma veritabanınınkiyle aynıdır. Ödemenin bekleyen bağları düz okumadan önce okunur ("Okuma sırası"); varsa öngörülü okuma da
+    /// yapılır; yalnız Kapandı'da yazar, Belirsiz'de hiçbir şey yazmaz ("Kardeş adımlar"; kontrolcü kararı 6). İzlenen adıma yazar.
     /// </summary>
     /// <param name="tracked">İzlenen adım.</param>
     /// <param name="now">Okumanın ve yazımın anı.</param>
@@ -290,17 +310,22 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                 : new(ShortageLift.NotSettled);
         if (tracked.Decision is null || !await DecidedForShortageAsync(tracked, ct)) return new(ShortageLift.NotSettled);
 
-        var plain = await ReadingAsync(tracked, await OverlayOfAsync(tracked, ct), records: null, now, ct);
-        if (plain is null) return new(ShortageLift.NotSettled);
-        var result = await JudgeAsync(tracked, plain, tracked, delta: null, now, ct);
+        // Bindirme (satırları yükler; bekleyen bağ sorgusu izlenen adımın satırlarını bellekten okur), sonra bekleyen bağlar düz
+        // okumadan ÖNCE (sınıf özeti, "Okuma sırası").
+        var overlay = await OverlayOfAsync(tracked, ct);
+        if (await RootOfAsync(tracked, ct) is not { } root) return new(ShortageLift.NotSettled);
+        var pending = await PendingAsync(tracked.LicenseId, tracked.PaymentId, tracked, ct);
+        var plain = await ReadingAsync(tracked, root, overlay, records: null, now, ct);
+        var result = await JudgeAsync(tracked, plain, pending, delta: null, now, ct);
         if (result.Outcome == ShortageLift.Lifted) tracked.Decision = null;
         return result;
     }
 
     /// <summary>
-    /// Bir ödemenin bekleyen <c>Shortage</c> adımlarını kaldırmayı dener (sınıf özeti, "Kalkma"; 5 dakikalık iş): okuyucu ilk adımın
-    /// kişisi için okunur (ödemenin bekleyen bağı varsa öngörülü okuma da), ödemenin birimlerinin hepsinin kalanı Kapandı ise hepsi
-    /// kalkar ("Kardeş adımlar"). Bekleyen <c>Shortage</c> olmayan adım atlanır. İzlenen adımlara yazar.
+    /// Bir ödemenin bekleyen <c>Shortage</c> adımlarını kaldırmayı dener (sınıf özeti, "Kalkma"; 5 dakikalık iş): ödemenin bekleyen
+    /// bağları, sonra okuyucu ilk adımın kişisi için okunur ("Okuma sırası"; bekleyen bağ varsa öngörülü okuma da), ödemenin birimlerinin
+    /// hepsinin kalanı Kapandı ise hepsi kalkar ("Kardeş adımlar"). Bekleyen <c>Shortage</c> olmayan adım atlanır. İzlenen adımlara
+    /// yazar.
     /// </summary>
     /// <param name="tracked">İzlenen adımlar, hepsi aynı ödemenin.</param>
     /// <param name="now">Okumanın ve yazımın anı.</param>
@@ -312,7 +337,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         (await LiftSettledCoreAsync(tracked, overlaid: null, now, ct)).Lifted;
 
     /// <summary><see cref="LiftSettledAsync"/>'in gövdesi; düz okuma verilen adımın bindirmesiyle (<see cref="LiftIfSettledAsync"/>'in
-    /// izlenen adımı; 5 dakikalık işte boş: orada kaydedilmemiş bağ yok). Yalnız Kapandı'da kaldırır.</summary>
+    /// izlenen adımı; 5 dakikalık işte boş: orada kaydedilmemiş bağ yok), bekleyen bağlar ondan ÖNCE ("Okuma sırası"). Yalnız Kapandı'da
+    /// kaldırır.</summary>
     private async Task<(IReadOnlyList<Guid> Lifted, ShortageLiftResult Result)> LiftSettledCoreAsync(
         IReadOnlyList<PaymentShipmentStep> tracked, PaymentShipmentStep? overlaid, DateTimeOffset now, CancellationToken ct)
     {
@@ -322,9 +348,11 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         if (asking.Any(s => s.LicenseId != first.LicenseId || s.PaymentId != first.PaymentId))
             throw new ArgumentException("Kaldırılacak adımlar tek ödemenin olmalı.", nameof(tracked));
 
-        var plain = await ReadingAsync(first, overlaid is null ? null : await OverlayOfAsync(overlaid, ct), records: null, now, ct);
-        if (plain is null) return ([], new(ShortageLift.NotSettled));
-        var result = await JudgeAsync(first, plain, overlaid, delta: null, now, ct);
+        var overlay = overlaid is null ? null : await OverlayOfAsync(overlaid, ct);
+        if (await RootOfAsync(first, ct) is not { } root) return ([], new(ShortageLift.NotSettled));
+        var pending = await PendingAsync(first.LicenseId, first.PaymentId, overlaid, ct);
+        var plain = await ReadingAsync(first, root, overlay, records: null, now, ct);
+        var result = await JudgeAsync(first, plain, pending, delta: null, now, ct);
         if (result.Outcome != ShortageLift.Lifted) return ([], result);
 
         await LiftAsync(asking, plain.Person, plain.Units, now, ct);
@@ -345,8 +373,9 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <param name="ct">İptal.</param>
     public async Task<bool> AsksRecipientPaysAsync(PaymentShipmentStep step, DateTimeOffset now, CancellationToken ct)
     {
-        var reading = await ReadingAsync(step, await OverlayOfAsync(step, ct), records: null, now, ct);
-        if (reading is null) return false;
+        var overlay = await OverlayOfAsync(step, ct);
+        if (await RootOfAsync(step, ct) is not { } root) return false;
+        var reading = await ReadingAsync(step, root, overlay, records: null, now, ct);
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
         return await RecipientPaysAsync(step.LicenseId, reading, settings, ct);
     }
@@ -421,14 +450,20 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         db.BankDecisionEvents.Add(PaymentShipmentSteps.StepChangedEvent(step, fromState, fromReason, ReopenedCause, now));
     }
 
-    /// <summary>Adımın kişisinin düz okuması ve ödemenin birimleri (sınıf özeti, "Kişi ve birimler"): müşteri satırının asıl kaydının
-    /// kişisi (GUID'siz yerel müşteride boş), bindirme verilirse okuyucuya geçer (<see cref="OverlayOfAsync"/>); kayıtların birim
-    /// haritası; ödemenin kayıtları (verilmezse okunur) ve birimleri.</summary>
-    private async Task<Reading?> ReadingAsync(PaymentShipmentStep step, ExpectationStepOverlay? overlay, IReadOnlyList<Guid>? records,
-        DateTimeOffset now, CancellationToken ct)
+    /// <summary>Adımın kişisinin asıl kaydı (sınıf özeti, "Kişi ve birimler"): müşteri satırının asıl kaydı; GUID'siz yerel müşteride
+    /// boş (kişi yok, kalan bilinmez: okuma da bekleyen bağ sorgusu da yapılmaz).</summary>
+    private async Task<Guid?> RootOfAsync(PaymentShipmentStep step, CancellationToken ct)
     {
         var canonical = (await customerIds.CanonicalHexOfAsync(step.LicenseId, [step.CustomerKey], ct))[step.CustomerKey];
-        if (!PaymentPersonKey.TryParseGuid(canonical, out var root)) return null;
+        return PaymentPersonKey.TryParseGuid(canonical, out var root) ? root : null;
+    }
+
+    /// <summary>Adımın kişisinin düz okuması ve ödemenin birimleri (sınıf özeti, "Kişi ve birimler"): asıl kaydın
+    /// (<see cref="RootOfAsync"/>) kişisi, bindirme verilirse okuyucuya geçer (<see cref="OverlayOfAsync"/>); kayıtların birim
+    /// haritası; ödemenin kayıtları (verilmezse okunur) ve birimleri.</summary>
+    private async Task<Reading> ReadingAsync(PaymentShipmentStep step, Guid root, ExpectationStepOverlay? overlay,
+        IReadOnlyList<Guid>? records, DateTimeOffset now, CancellationToken ct)
+    {
         var person = await expectations.ReadAsync(step.LicenseId, root, 0m, now, ct, overlay);
         var map = await UnitMapAsync(db, customerIds, step.LicenseId, person, ct);
         records ??= (await RecordsOfPaymentsAsync(step.LicenseId, [step.PaymentId], ct))[step.PaymentId];
@@ -436,22 +471,21 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     }
 
     /// <summary>
-    /// Kalkma kararı (sınıf özeti, "Kardeş adımlar"): düz okuma verilir; ödemenin bekleyen bağı yoksa karar yalnız ondan verilir
-    /// (bugünkü yol, tek okuma; tek ek sorgu bekleyen bağ sorgusudur), varsa öngörülü okuma da yapılır. Kapandı: iki okumada da kalkma
-    /// ölçütü tutar ve kalkınca alıcı-öder sorusunun cevabı (lisansın bugünkü ayarıyla) iki okumada aynı; Açık: ikisinde de tutmaz;
-    /// Belirsiz: ayrışır. Yazmaz.
+    /// Kalkma kararı (sınıf özeti, "Kardeş adımlar"): düz okuma ve ondan ÖNCE okunmuş bekleyen bağlar verilir (sınıf özeti, "Okuma
+    /// sırası"); ödemenin bekleyen bağı yoksa karar yalnız düz okumadan verilir (bugünkü yol, tek okuma; tek ek sorgu bekleyen bağ
+    /// sorgusudur), varsa öngörülü okuma da yapılır. Kapandı: iki okumada da kalkma ölçütü tutar ve kalkınca alıcı-öder sorusunun cevabı
+    /// (lisansın bugünkü ayarıyla) iki okumada aynı; Açık: ikisinde de tutmaz; Belirsiz: ayrışır. Yazmaz.
     /// </summary>
-    /// <param name="first">Ödemenin adımı: bekleyen bağlar onun ödemesinindir.</param>
+    /// <param name="first">Ödemenin adımı (lisansı).</param>
     /// <param name="plain">Düz okuma (izlenen adımın bindirmesiyle).</param>
-    /// <param name="tracked">Satırları bellekten okunan izlenen adım; boşsa ödemenin bütün adımları veritabanından.</param>
+    /// <param name="pending">Ödemenin bekleyen bağları (<see cref="PendingAsync"/>), düz okumadan önce okunmuş.</param>
     /// <param name="delta">Bu yazımın tahsis farkı, birim başına (tahsiste); iki okumaya da eklenir.</param>
     /// <param name="now">Okumanın anı.</param>
     /// <param name="ct">İptal.</param>
-    private async Task<ShortageLiftResult> JudgeAsync(PaymentShipmentStep first, Reading plain, PaymentShipmentStep? tracked,
+    private async Task<ShortageLiftResult> JudgeAsync(PaymentShipmentStep first, Reading plain, PendingBindings pending,
         IReadOnlyDictionary<string, decimal>? delta, DateTimeOffset now, CancellationToken ct)
     {
         var settled = Settled(plain.Person, plain.Units, delta);
-        var pending = await PendingAsync(first.LicenseId, first.PaymentId, tracked, ct);
         if (pending.Overlay is null) return new(settled ? ShortageLift.Lifted : ShortageLift.NotSettled);
 
         var forward = await ForwardAsync(plain, first.LicenseId, pending.Overlay, now, ct);
@@ -485,8 +519,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// da seçimsiz <c>NeedsDecision</c> olan bir adımının <c>Excluded</c> olmayan, bağ alanları boş satırı. Siparişi süzgeçten
     /// (<see cref="ShippingOrderFilter.Classify"/>; koşucunun satır sınıfıyla aynı girdiler) o adımın müşteri satırı için
     /// <see cref="ShippingOrderVerdict.Bindable"/> ya da <see cref="ShippingOrderVerdict.Live"/> gelen aday bekleyen bağdır. İzlenen
-    /// adımın satırları bellekten, öbürlerininki tek sorguyla izlemesiz veritabanından; aday yoksa başka sorgu yok. Bindirme izlenen
-    /// adımı (varsa) ve bekleyen bağı olan adımları bütün satırlarıyla taşır; bekleyen satır yer tutucu bağla bağlı ve canlı.
+    /// adımın satırları bellekten (çağıran önce yükler: <see cref="OverlayOfAsync"/>), öbürlerininki tek sorguyla izlemesiz
+    /// veritabanından; aday yoksa başka sorgu yok. Bindirme izlenen adımı (varsa) ve bekleyen bağı olan adımları bütün satırlarıyla
+    /// taşır; bekleyen satır yer tutucu bağla bağlı ve canlı. Kalkma yolları onu düz okumadan önce çağırır (sınıf özeti, "Okuma
+    /// sırası"; yeniden sorma sonra: bilinen boşluk).
     /// </summary>
     private async Task<PendingBindings> PendingAsync(Guid licenseId, Guid paymentId, PaymentShipmentStep? tracked, CancellationToken ct)
     {
@@ -546,7 +582,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         reading.Units.Units.Any(u => removed.TryGetValue(u.Key, out var delta) && RemainingAfter(reading.Person, u, delta) is > 0m);
 
     /// <summary>Öngörülü okumada yeniden sorma ölçütü (sınıf özeti, "Kardeş adımlar"): ödemenin bekleyen bağı yoksa hayır (ek okuma
-    /// yok).</summary>
+    /// yok). Bekleyen bağ sorgusu düz okumadan sonradır (düz okuma kişi başına, ödeme kümesinden önce): ikisinin arasında bağlanan kardeş
+    /// yok sayılır (bilinen boşluk, "Okuma sırası").</summary>
     private async Task<bool> GrowsAheadAsync(Reading plain, Guid licenseId, Guid paymentId, IReadOnlyDictionary<string, decimal> removed,
         DateTimeOffset now, CancellationToken ct)
     {

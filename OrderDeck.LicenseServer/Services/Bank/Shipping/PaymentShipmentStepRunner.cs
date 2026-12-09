@@ -147,8 +147,10 @@ public enum StepRunOutcome
 /// <c>ShipmentBound</c>), adım <c>Waiting</c> kalır, karar aynı, neden boş, deneme sayısı 0, sıradaki deneme <see cref="RetryDelay"/>
 /// sonra, jeton + 1, hâl anı değişmez; <c>ShipmentDecisionApplied</c> yazılmaz, (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış
 /// kararı uygulanmış gösterirdi: Karar 13; sonraki deneme sorar); erteleme sayılmaz, log yalnız adımın Id'sini, bekleyen bağların
-/// sayılarını ve sıradaki denemeyi yazar; sonuç <see cref="StepRunOutcome.Waiting"/>. Döngü sonsuz değildir: kardeş bağlanınca
-/// bekleyen kalmaz, iki okuma aynı olur. (d) Eşik:
+/// sayılarını ve sıradaki denemeyi yazar; sonuç <see cref="StepRunOutcome.Waiting"/>. Döngü kardeş bağlanınca biter: bekleyen kalmaz,
+/// iki okuma aynı olur (bağlayamayan kardeşte, kalıcı hata ya da mod Off, karar onu bekler: <see cref="ShortageTracker"/>, "Kardeş
+/// adımlar", bilinen bekleme 5). Bekleyen bağlar düz okumadan önce okunur: karar sırasında commit eden kardeş bayat okumaya bırakılmaz
+/// (<see cref="ShortageTracker"/>, "Okuma sırası"). (d) Eşik:
 /// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
 /// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.

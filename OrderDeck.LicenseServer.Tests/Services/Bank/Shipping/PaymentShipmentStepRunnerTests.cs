@@ -1550,6 +1550,55 @@ internal static class RunnerSeed
         return siblings;
     }
 
+    /// <summary>Kardeş adımların son hâli (kontrolcü kararı 6'nın testleri): ikisi de <c>Bound</c>, neden boş, karar
+    /// <paramref name="decision"/> (uygulandıysa adım başına bir <c>ShipmentDecisionApplied</c>, düştüyse hiç); adımın bağlarının dosyası
+    /// tek ve durumu <paramref name="status"/>.</summary>
+    public static async Task SiblingsSettledAsync(Kit kit, Siblings s, PaymentShipmentStepDecision? decision, ShipmentStatus status,
+        string because)
+    {
+        foreach (var stepId in new[] { s.IgStep, s.TtStep })
+        {
+            var step = await LoadStepAsync(kit, stepId);
+            (step.State, step.Reason, step.Decision).Should().Be(
+                (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, decision), because);
+            var file = step.Orders.Select(o => o.BoundShipmentId).Distinct().Should().ContainSingle(because).Subject;
+            file.Should().NotBeNull(because);
+            (await kit.ShipmentAsync(file!.Value)).Status.Should().Be(status, because);
+            (await EventsAsync(kit, stepId)).Count(e => e.Action == BankDecisionActions.ShipmentDecisionApplied)
+                .Should().Be(decision is null ? 0 : 1, because);
+        }
+    }
+
+    /// <summary>Adım karar bekler (bağlanmamış; sıradaki deneme boş).</summary>
+    public static void Ask(PaymentShipmentStep step, PaymentShipmentStepReason reason)
+    {
+        step.State = PaymentShipmentStepState.NeedsDecision;
+        step.Reason = reason;
+        step.NextAttemptAt = null;
+    }
+
+    /// <summary>Karar bekleyen adımı bağlıyken sorulmuş biçime getirir (kaydeder; geri almayla yeniden sorulan
+    /// <c>BoundNeedsDecision(Shortage)</c>): donmuş siparişler yeni, türetilmiş <c>Pending</c> bir dosyaya adımın bağıyla bağlanır
+    /// (tutar siparişlerin toplamı); jeton değişmez.</summary>
+    public static async Task BindWhileAskingAsync(Kit kit, Guid stepId)
+    {
+        var step = await LoadStepAsync(kit, stepId);
+        var at = DateTimeOffset.UtcNow.AddMinutes(-30);
+        var file = await FileAsync(kit, step.CustomerKey, ShipmentStatus.Pending, at);
+        foreach (var row in step.Orders) await BindAsync(kit, row.OrderId, file, at);
+        await kit.WithDbAsync(async db =>
+        {
+            var tracked = await db.PaymentShipmentSteps.Include(s => s.Orders).SingleAsync(s => s.Id == stepId);
+            foreach (var row in tracked.Orders)
+            {
+                row.BoundShipmentId = file;
+                row.BoundSetAt = at;
+            }
+            tracked.State = PaymentShipmentStepState.BoundNeedsDecision;
+            (await db.Shipments.SingleAsync(s => s.Id == file)).CumulativeAmount = tracked.Orders.Sum(o => o.PriceAtApproval);
+        });
+    }
+
     public static Task SetPriceAsync(Kit kit, Guid order, decimal price) =>
         kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == order)).Price = price);
 
