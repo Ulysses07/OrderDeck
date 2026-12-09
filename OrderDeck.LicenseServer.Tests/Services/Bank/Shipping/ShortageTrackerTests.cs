@@ -1117,6 +1117,72 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
     }
 
     /// <summary>
+    /// Yeniden sormanın öngörülü okuması bekleyen kardeş adımı bütün satırlarıyla bindirir (kontrolcü kararı 9'un 2. eki; koruma):
+    /// bindirme okuyucuda adımın veritabanındaki satırlarının tamamının yerine geçer, bekleyen adımın bağlı satırı bindirmeden düşerse
+    /// onay fiyatı öngörülü okumada kaybolur. Ücretsiz istek: 4 IG + 2 TT siparişi × 100 (600, istekteki eşik 500); TT onaydan önce
+    /// 40'taydı (TT adımının iki satırının onay fiyatı 40), 480 + 60 ödendi, TT yeniden 100. IG adımı bağlandı (<c>Bound</c>); TT adımı
+    /// bekliyor (<c>Waiting</c>): ikinci TT siparişinin satırı önceki denemenin bağını taşır, ilki bağsız ve bağlanabilir (bekleyen bağ).
+    /// 50'lik dekont da kayda tahsis edildi (kalan −50). Dekontun tahsisi tek başına geri alınınca düz okumada ürünler 400 + 100 + 40 =
+    /// 540 (eşiğin üstünde, ücret yok), kalan 0; öngörülü okumada ilk TT siparişinin onay fiyatıyla 480, 80 ücret doğar, kalan 20: iki
+    /// adım <c>Shortage</c> ile sorulur (IG <c>BoundNeedsDecision</c>, TT <c>NeedsDecision</c>; jeton + 1, <c>shortage-reopened</c>).
+    /// Bindirme yalnız bekleyen satırı taşısaydı bağlı satır bugünkü fiyatıyla (100) sayılır, öngörülü okuma da 540 okur, soru kaçardı.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_sorma_ongorulu_okumasi_bekleyen_adimin_bagli_satirini_da_tasir()
+    {
+        var kit = await BankKitAsync(_factory);
+        var s = await RunnerSeed.SiblingsAsync(kit, fee: 0m, igOrders: 4, cancelledIg: 0, paid: 480m, more: 60m,
+            step => step.NextAttemptAt = DateTimeOffset.UtcNow.AddHours(1));
+        var boundAt = DateTimeOffset.UtcNow.AddMinutes(-30);
+        var file = await RunnerSeed.FileAsync(kit, s.Tt, ShipmentStatus.Pending, boundAt);
+        await RunnerSeed.BindAsync(kit, s.TtOrders[1].Id, file, boundAt);
+        await kit.WithDbAsync(async db =>
+        {
+            foreach (var row in await db.PaymentShipmentStepOrders.Where(o => o.StepId == s.TtStep).ToListAsync())
+            {
+                row.PriceAtApproval = 40m;
+                if (row.OrderId != s.TtOrders[1].Id) continue;
+                row.BoundShipmentId = file;
+                row.BoundSetAt = boundAt;
+            }
+        });
+        await RunnerSeed.ReleaseAsync(kit, s.Session);
+        (await RunAsync(_factory, s.IgStep)).Should().Be(StepRunOutcome.Bound, "ön koşul: IG adımı bağlandı");
+        var receipt = await RunnerSeed.PaymentAsync(kit, 50m);
+        await RunnerSeed.AllocateAsync(kit, receipt, s.Record, 50m, DateTimeOffset.UtcNow.AddHours(-1));
+        var allocation = await kit.ReadDbAsync(db => db.PaymentExpectationAllocations.AsNoTracking()
+            .Where(a => a.PaymentId == receipt).Select(a => a.Id).SingleAsync());
+        var person = Guid.ParseExact(s.Ig, "N");
+        (await AmountsAsync(_factory, kit, person, s.Record)).Should().Be(((decimal?)-50m, 0m),
+            "ön koşul: bağlı TT satırının onay fiyatıyla ürünler 540 (eşiğin üstünde), 590 ödendi");
+        var before = new Dictionary<Guid, PaymentShipmentStep>
+        {
+            [s.IgStep] = await RunnerSeed.LoadStepAsync(kit, s.IgStep),
+            [s.TtStep] = await RunnerSeed.LoadStepAsync(kit, s.TtStep),
+        };
+
+        AllocationReverseReply reply;
+        using (var scope = _factory.Services.CreateScope())
+            reply = await scope.ServiceProvider.GetRequiredService<BankPaymentDecisionService>().ReverseAllocationAsync(
+                kit.CustomerId, allocation, Guid.NewGuid(), OwnerAtPanel, CancellationToken.None);
+
+        reply.Kind.Should().Be(AllocationReverseKind.Ok);
+        (await AmountsAsync(_factory, kit, person, s.Record)).Should().Be(((decimal?)0m, 0m), "düz okumada kalan 0, ücret yok");
+        foreach (var (stepId, state, fromState) in new[]
+                 {
+                     (s.IgStep, PaymentShipmentStepState.BoundNeedsDecision, "bound"),
+                     (s.TtStep, PaymentShipmentStepState.NeedsDecision, "waiting"),
+                 })
+        {
+            var asked = await RunnerSeed.LoadStepAsync(kit, stepId);
+            (asked.State, asked.Reason, asked.Version).Should().Be(
+                (state, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage, before[stepId].Version + 1),
+                "öngörülü okumada bağlı TT satırının onay fiyatı da sayılır: kalan 20, yeniden sorulur");
+            (await ChangesAsync(kit, stepId)).Last().Should().Be(new StepChange(fromState, null, Code(state), "shortage", Reopened));
+        }
+    }
+
+    /// <summary>
     /// Düşmüş sınıflı kardeş satırı bekleyen bağ değildir, karar ertelenmez (kontrolcü kararı 6, tanım (iii); koruma): Örnek 1'de TT
     /// siparişleri koşudan önce iptal edildiyse (etkin 380, kalan −160) IG adımının kararı ilk koşuda düşer; "Elle gir"le başka dosyaya
     /// bağlandıysa (<c>BoundElsewhere</c>; TT'nin onay fiyatı hiç sayılmaz, kalan 40) karar ilk koşuda uygulanır. "Elle gir"de satır
