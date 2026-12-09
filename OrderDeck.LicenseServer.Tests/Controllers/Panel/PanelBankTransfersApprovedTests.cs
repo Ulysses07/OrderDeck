@@ -607,7 +607,10 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
     /// sonra da 20. (2) Kişinin IG ve TT satırını taşıyan 3×100 + 80'lik istekte IG'nin bir siparişi iptal edildi, 380 geldi (tahsis
     /// 380, kayıt kalanı −100): iki <c>OrdersChanged</c> kartı. IG kartı tahsisin kaydındaki siparişini ve istek dışı bir IG siparişini
     /// seçer (olay −180): TT kartı karar beklediği için Onaylananlar fark göstermez; TT kartı da aynısını seçince olay iki kartın
-    /// seçimini sayar (380 − 380 − 180 − 180 = −360), Onaylananlar onu gösterir.
+    /// seçimini sayar (380 − 380 − 180 − 180 = −360), Onaylananlar onu gösterir. (3) Aynı istek fazla ödemeyle: 560 geldi (tahsis 380,
+    /// artan 180 kayda yazılmaz). IG kartı yalnız tahsisin kaydındaki siparişini seçer (olay +180); TT kartı istek dışı bir TT siparişini
+    /// de seçince ödeme düzeyindeki fark 0 (560 − 380 − (100 + 80)): en yeni kart kararının farkı 0, Onaylananlar boş, IG kartının
+    /// daha eski +180'ine düşülmez.
     /// </summary>
     [Fact]
     public async Task Fark_kart_kararindan_ve_odeme_duzeyinde()
@@ -663,6 +666,32 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
         (await ShownDifferenceAsync(ttCard)).Should().Be(-360m, "ön koşul: ikinci kart iki kartın seçimini sayar");
         (await ShipmentAsync(kit.Client, tx)).Should().Be(("bound", (string?)null, (decimal?)-360m),
             "iki kartın seçimiyle, ödeme düzeyinde");
+
+        // (3) Fazla ödemede ilk kart +180, ikinci kart ödeme düzeyinde 0.
+        var overGroup = $"g-{Guid.NewGuid():N}";
+        var overIg = await AddCustomerAsync(kit.LicenseId, NewUsername(), "instagram", overGroup);
+        var overTt = await AddCustomerAsync(kit.LicenseId, NewUsername(), "tiktok", overGroup);
+        var overIgKept = (await OrdersAsync(kit, session, overIg, 1))[0];
+        var overIgCancelled = (await OrdersAsync(kit, session, overIg, 1))[0];
+        var overTtKept = (await OrdersAsync(kit, session, overTt, 1))[0];
+        var overRecord = await RequestAsync(kit, overIg, SessionScope(session), [overIgKept, overIgCancelled, overTtKept],
+            now.AddHours(-5), members: [overIg, overTt]);
+        await RunnerSeed.CancelAsync(kit, overIgCancelled.Id, now.AddHours(-4), stamped: true);
+        var overTtLoose = (await OrdersAsync(kit, session, overTt, 1))[0];
+        var overTx = await ConfirmedTransferAsync(kit, overIg, 560m, overRecord);
+        var overSteps = await StepsOfAsync(overTx);
+        overSteps.Should().HaveCount(2).And.OnlyContain(s => s.State == PaymentShipmentStepState.NeedsDecision
+            && s.Reason == PaymentShipmentStepReason.OrdersChanged, "ön koşul: kişinin iki satırı iki kart");
+        var overIgCard = overSteps.Single(s => s.CustomerKey == overIg.ToString("N")).Id;
+        var overTtCard = overSteps.Single(s => s.CustomerKey == overTt.ToString("N")).Id;
+
+        await DecideOkAsync(kit, overIgCard, "normal", [overIgKept]);
+        (await ShownDifferenceAsync(overIgCard)).Should().Be(180m,
+            "ön koşul: ilk kart yalnız tahsisin kaydındaki siparişini seçer: 560 − 380");
+        await DecideOkAsync(kit, overTtCard, "normal", [overTtKept, overTtLoose]);
+        (await ShownDifferenceAsync(overTtCard)).Should().Be(0m, "ön koşul: iki kartın seçimiyle 560 − 380 − (100 + 80)");
+        (await ShipmentAsync(kit.Client, overTx)).Should().Be(("bound", (string?)null, (decimal?)null),
+            "en yeni kart kararının farkı 0: boş, ilk kartın eski +180'ine düşülmez");
     }
 
     /// <summary>
