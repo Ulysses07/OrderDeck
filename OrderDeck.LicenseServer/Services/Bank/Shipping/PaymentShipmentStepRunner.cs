@@ -25,10 +25,13 @@ public enum StepRunOutcome
     /// ile bekler (bekleyen sayılır, koşu sayılmaz), sıradaki deneme <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     ModeOff,
 
-    /// <summary>Adım <c>Waiting</c> kaldı, iki anlamda. (1) Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, neden
+    /// <summary>Adım <c>Waiting</c> kaldı, üç anlamda. (1) Devredilmemiş yayının siparişi kaldı: devredilenler bağlandı, neden
     /// <c>SessionLive</c>, saklı karar bekler, deneme sayısı 0, sıradaki deneme <see cref="PaymentShipmentStepRunner.LiveDelay"/>
     /// sonra. (2) Düşen bir siparişin bağını ön geçişten sonra geri alınan (<c>Reverting</c>) bir adım kurmuştu (sınıf özeti, "Aynı
     /// müşteride önce <c>Reverting</c>"): bağlama yok; neden, saklı karar ve deneme sayısı değişmedi (koşu sayılmaz), sıradaki deneme
+    /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra. (3) <c>Shortage</c>'a verilmiş saklı kararın sonucu aynı ödemenin kardeş
+    /// adımlarının bağlanmasına bağlı (kontrolcü kararı 6; <see cref="ShortageLift.Undetermined"/>): bu denemenin bağları kaydedildi,
+    /// karar ertelendi (uygulanmadı, düşmedi), neden boş, deneme sayısı 0 (erteleme sayılmaz), sıradaki deneme
     /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
     Waiting,
 
@@ -138,7 +141,14 @@ public enum StepRunOutcome
 /// dosyasıyla; okunmayan birimde ve başka nedene verilmiş kararda karar uygulanır. Okuma ilk kayıttan öncedir (Collect kayıttan önce
 /// kalır), ama bu denemenin bellekteki bağlarını ve onay fiyatlarını bindirmeyle görür (kontrolcü kararı 4, Karar 19'a ek): okuyucu
 /// adımın veritabanındaki satırları yerine bellektekileri okur, kalan kaydın yazacağı bağlarla okunur; "kalkınca" dalının alıcı-öder
-/// sorusu da öyle (<see cref="ShortageTracker"/>, "Saklı karar da düşer"). (d) Eşik:
+/// sorusu da öyle (<see cref="ShortageTracker"/>, "Saklı karar da düşer"). Kararın sonucu aynı ödemenin kardeş adımlarının
+/// bağlanmasından bağımsızdır (kontrolcü kararı 6; <see cref="ShortageTracker"/>, "Kardeş adımlar"): kardeşin bekleyen bağıyla
+/// öngörülü okuma düz okumadan ayrışırsa (Belirsiz) karar ertelenir: bu denemenin bağları kaydedilir (bağ olduysa
+/// <c>ShipmentBound</c>), adım <c>Waiting</c> kalır, karar aynı, neden boş, deneme sayısı 0, sıradaki deneme <see cref="RetryDelay"/>
+/// sonra, jeton + 1, hâl anı değişmez; <c>ShipmentDecisionApplied</c> yazılmaz, (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış
+/// kararı uygulanmış gösterirdi: Karar 13; sonraki deneme sorar); erteleme sayılmaz, log yalnız adımın Id'sini, bekleyen bağların
+/// sayılarını ve sıradaki denemeyi yazar; sonuç <see cref="StepRunOutcome.Waiting"/>. Döngü sonsuz değildir: kardeş bağlanınca
+/// bekleyen kalmaz, iki okuma aynı olur. (d) Eşik:
 /// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
 /// (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; ayar kilitsiz okunur). (e) <c>Bound</c>. Başarılı koşuda deneme sayısı 0.
@@ -349,9 +359,9 @@ public sealed class PaymentShipmentStepRunner(
 
         var canonical = await customerIds.CanonicalHexOfAsync(licenseId,
             reverting.Select(s => s.CustomerKey).Append(customerKey), ct);
-        var customer = KeyOf(canonical[customerKey]);
+        var customer = ShippingOrderInputs.KeyOf(canonical[customerKey]);
         return reverting
-            .Where(s => string.Equals(KeyOf(canonical[s.CustomerKey]), customer, StringComparison.Ordinal))
+            .Where(s => string.Equals(ShippingOrderInputs.KeyOf(canonical[s.CustomerKey]), customer, StringComparison.Ordinal))
             .Select(s => s.Id)
             .ToList();
     }
@@ -436,11 +446,11 @@ public sealed class PaymentShipmentStepRunner(
 
         var rows = step.Orders.Where(o => !o.Excluded).OrderBy(o => o.OrderId).ToList();
         var orders = await scope.TryLoadOrdersAsync(rows.Select(r => r.OrderId).ToList(), ct);
-        var sessions = await SessionsAsync(licenseId, orders.Values, ct);
+        var sessions = await ShippingOrderInputs.SessionsAsync(db, licenseId, orders.Values, ct);
         var canonical = orders.Count == 0
             ? new Dictionary<string, string>()
             : await customerIds.CanonicalHexOfAsync(licenseId, orders.Values.Select(o => o.CustomerId), ct);
-        var lines = Sort(rows, orders, sessions, canonical, KeyOf(customer));
+        var lines = Sort(rows, orders, sessions, canonical, ShippingOrderInputs.KeyOf(customer));
 
         Shipment? target = null;
         if (lines.Bindable.Count > 0)
@@ -467,6 +477,7 @@ public sealed class PaymentShipmentStepRunner(
         DateTimeOffset? next = null;
         string? statusChanged = null;
         var cancelled = false;
+        ShortageLiftResult? deferred = null;
         if (lines.Live > 0)
         {
             state = PaymentShipmentStepState.Waiting;
@@ -488,6 +499,9 @@ public sealed class PaymentShipmentStepRunner(
                     statusChanged = stored.StatusChanged;
                     // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, kümenin dosyasıyla.
                     if (stored.Lifted) (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
+                    // Sonuç kardeş adımların bağlanmasına bağlı (kontrolcü kararı 6): erteleme, (b) bu koşuda sorulmaz.
+                    else if (stored.Deferred is { } waitFor)
+                        (state, next, cancelled, deferred) = (PaymentShipmentStepState.Waiting, now + RetryDelay, false, waitFor);
                 }
                 else
                     step.Decision = null;
@@ -522,6 +536,10 @@ public sealed class PaymentShipmentStepRunner(
                 // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, önce öbür nedenler, sonra (d).
                 if (stored.Lifted)
                     (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
+                // Sonuç kardeş adımların bağlanmasına bağlı (kontrolcü kararı 6): bu denemenin bağları kaydedilir, adım Waiting kalır,
+                // karar aynı; (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış kararı uygulanmış gösterirdi: Karar 13).
+                else if (stored.Deferred is { } waitFor)
+                    (state, next, cancelled, deferred) = (PaymentShipmentStepState.Waiting, now + RetryDelay, false, waitFor);
                 else if (await AsksThresholdAsync(step, file, open, ct))
                     (state, reason) = (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold);
             }
@@ -555,6 +573,10 @@ public sealed class PaymentShipmentStepRunner(
 
         if (await CanonicalAsync(licenseId, step.CustomerKey, ct) != customer) return null;
         if (transaction is not null) await transaction.CommitAsync(ct);
+        if (deferred is { } wait)
+            log.LogInformation(
+                "Kargo adımı {StepId}: Shortage'a verilmiş saklı karar ertelendi, sonuç kardeş adımların bağına bağlı ({PendingSteps} adımın {PendingRows} satırı bağlanmayı bekliyor); sıradaki deneme {NextAttemptAt:O}",
+                step.Id, wait.PendingSteps, wait.PendingRows, step.NextAttemptAt);
         return new Run(OutcomeOf(state), licenseId, statusChanged, lines.Bindable.Count, lines.Live, lines.Dropped.Count);
     }
 
@@ -708,7 +730,7 @@ public sealed class PaymentShipmentStepRunner(
         var canonical = recorded.Count == 0
             ? new Dictionary<string, string>()
             : await customerIds.CanonicalHexOfAsync(step.LicenseId, recorded.Values.Select(s => s.CustomerId), ct);
-        var lockCustomer = KeyOf(customer);
+        var lockCustomer = ShippingOrderInputs.KeyOf(customer);
         var files = new List<RevertedFile>();
         var statusChanged = false;
         var restored = 0;
@@ -716,7 +738,7 @@ public sealed class PaymentShipmentStepRunner(
         {
             var file = recorded.GetValueOrDefault(byFile.Key);
             var current = file is not null
-                          && string.Equals(KeyOf(canonical[file.CustomerId]), lockCustomer, StringComparison.Ordinal)
+                          && string.Equals(ShippingOrderInputs.KeyOf(canonical[file.CustomerId]), lockCustomer, StringComparison.Ordinal)
                 ? new ShipmentFileState(file.Status, file.HeldAt, file.CommandedAt)
                 : null;
             var plan = ShipmentDecisionEffects.Plan(byFile.Key, current, byFile.ToList(), now);
@@ -955,7 +977,9 @@ public sealed class PaymentShipmentStepRunner(
     /// ilk kaydından önce yapılır (Karar 17 a: <see cref="ShipmentDecisionEffects.Collect"/> kayıttan önce kalır), ama izleyici adımın
     /// bellekteki satırlarını bindirir (kontrolcü kararı 4): okuyucu bu koşunun henüz kaydedilmemiş bağlarını ve onay fiyatlarını görür.
     /// Bindirmesiz okuma onaydan önce indirilip sonra yeniden artan fiyatta kalanı yüksek okur, karar uygulanır, müşteri ödediği kargoyu
-    /// kapıda bir daha öderdi (Karar 19'un önlediği sonuç). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı
+    /// kapıda bir daha öderdi (Karar 19'un önlediği sonuç). Sonuç aynı ödemenin kardeş adımlarının bağlanmasına bağlıysa
+    /// (<see cref="ShortageLift.Undetermined"/>; kontrolcü kararı 6) karar ne uygulanır ne düşer: sonuç <see cref="StoredDecision.Deferred"/>,
+    /// ertelemeyi çağıran kurar (sınıf özeti, "Yeni hâl"). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı
     /// (<see cref="SettledFile"/>, <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran düşürür. Açık olmayan
     /// dosyada yazmamak savunmadır:
     /// kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı. Çekirdek koşunca
@@ -966,7 +990,9 @@ public sealed class PaymentShipmentStepRunner(
         SalesCommandScope scope, PaymentShipmentStep step, string customer, Shipment file, DateTimeOffset now, CancellationToken ct)
     {
         if (step.Decision is not { } decision) return default;
-        if (await shortages.LiftIfSettledAsync(step, now, ct)) return new StoredDecision(null, Lifted: true);
+        var check = await shortages.LiftIfSettledAsync(step, now, ct);
+        if (check.Outcome == ShortageLift.Lifted) return new StoredDecision(null, Lifted: true);
+        if (check.Outcome == ShortageLift.Undetermined) return new StoredDecision(null, Lifted: false, Deferred: check);
         if (decision == PaymentShipmentStepDecision.Normal || !IsOpen(file)) return default;
 
         var wire = PaymentShipmentStepRules.Wire(decision);
@@ -1132,17 +1158,6 @@ public sealed class PaymentShipmentStepRunner(
                ?? throw new InvalidOperationException("Bağlanabilir siparişlerin kaynağı bilinir; açılacak dosyanın kaynağı bulunamadı.");
     }
 
-    /// <summary>Siparişlerin yayınları, bu lisanstan, izlemesiz.</summary>
-    private async Task<IReadOnlyDictionary<Guid, StreamSession>> SessionsAsync(
-        Guid licenseId, IEnumerable<Order> orders, CancellationToken ct)
-    {
-        var ids = orders.Where(o => o.SessionId is not null).Select(o => o.SessionId!.Value).Distinct().ToList();
-        if (ids.Count == 0) return new Dictionary<Guid, StreamSession>();
-        return await db.StreamSessions.AsNoTracking()
-            .Where(s => s.LicenseId == licenseId && ids.Contains(s.Id))
-            .ToDictionaryAsync(s => s.Id, ct);
-    }
-
     private async Task<string> CanonicalAsync(Guid licenseId, string customerKey, CancellationToken ct) =>
         (await customerIds.CanonicalHexOfAsync(licenseId, [customerKey], ct))[customerKey];
 
@@ -1169,10 +1184,6 @@ public sealed class PaymentShipmentStepRunner(
             .GroupBy(l => l.Verdict!.Value)
             .OrderBy(g => g.Key)
             .ToDictionary(g => g.Key.ToString().ToLowerInvariant(), g => g.Count(), StringComparer.Ordinal);
-
-    /// <summary>Asıl kaydın adım anahtarı biçimi: GUID'li kayıt küçük harf "N", GUID'siz yerel müşteri ham.</summary>
-    private static string KeyOf(string customer) =>
-        PaymentPersonKey.TryParseGuid(customer, out var id) ? id.ToString("N") : customer;
 
     private static bool IsOpen(Shipment shipment) => shipment.Status is ShipmentStatus.Pending or ShipmentStatus.Held;
 
@@ -1205,7 +1216,10 @@ public sealed class PaymentShipmentStepRunner(
     /// <param name="StatusChanged">Bir dosyanın durumu değiştiyse müşteri (etiket kuralı).</param>
     /// <param name="Lifted">Karar <c>Shortage</c>'a verilmişti ve kalan kapandığı için uygulanmadan düştü (Karar 19): çağıran "kalkınca"
     /// dalını kurar.</param>
-    private readonly record struct StoredDecision(string? StatusChanged, bool Lifted);
+    /// <param name="Deferred">Karar <c>Shortage</c>'a verilmişti ve sonuç aynı ödemenin kardeş adımlarının bağlanmasına bağlı (kontrolcü
+    /// kararı 6: <see cref="ShortageLift.Undetermined"/>): karar uygulanmadı ve düşmedi, çağıran ertelemeyi kurar; bekleyen bağların
+    /// sayıları log içindir. Öbür sonuçlarda boş.</param>
+    private readonly record struct StoredDecision(string? StatusChanged, bool Lifted, ShortageLiftResult? Deferred = null);
 
     /// <summary>Kararın geri çevrilmesinin sonucu (<see cref="UndoDecisionAsync"/>): olayın dosyaları, bir dosyanın durumu değişti mi
     /// (etiket) ve dönen dosya sayısı.</summary>

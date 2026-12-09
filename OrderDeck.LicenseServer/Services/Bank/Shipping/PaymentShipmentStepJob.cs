@@ -53,7 +53,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// sorusu kalkar. Sorular <c>StateChangedAt</c> sırasıyla, <see cref="BatchSize"/>'lık sayfalarla sonuna dek taranır; ödeme başına bir
 /// kez: ödemenin bekleyen <c>Shortage</c> adımları izlenerek yüklenir (jeton bu okumadandır), sonra okuyucu bir kez okunur
 /// (<see cref="ShortageTracker.LiftSettledAsync"/>: kişi adımın asıl kaydının kişisi, birimler ödemenin adım satırlarının kayıtları;
-/// okunmayan birim bilinmiyor sayılır, soru kalkmaz). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
+/// okunmayan birim bilinmiyor sayılır, soru kalkmaz; ödemenin kardeş adımlarında bekleyen bağ varsa öngörülü okuma da yapılır, soru
+/// yalnız iki okumada da kapanınca kalkar: kontrolcü kararı 6). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
 /// koşunun vadeli taraması onu alır (tetik gerekmez). Kalkan bağlı adım koşucunun (d) kuralıyla <c>Bound</c> ya da
 /// <c>BoundNeedsDecision(Threshold)</c>; alıcı-öder sorusu yeniden bakılır (bağlı adımda yalnız dosyası açıkken). Olay
 /// <c>ShipmentStepChanged</c> (<c>cause: shortage-settled</c>). Kayıt ödeme başına kendi kaydıyla; jeton çakışması (eşzamanlı geri
@@ -359,8 +360,8 @@ public sealed class PaymentShipmentStepJob(
 
     /// <summary>
     /// Bir ödemenin bekleyen <c>Shortage</c> adımları (sınıf özeti, "Kalanı kapanan <c>Shortage</c> sorusu"): adımlar izlenerek yüklenir
-    /// (jeton), okuyucu bir kez okunur (<see cref="ShortageTracker.LiftSettledAsync"/>); kalkan varsa tek kayıt. Kalkan soru sayısını
-    /// döner.
+    /// (jeton), okuyucu bir kez okunur (<see cref="ShortageTracker.LiftSettledAsync"/>; kardeş adımlarda bekleyen bağ varsa öngörülü
+    /// okuma da); kalkan varsa tek kayıt. Kalkan soru sayısını döner.
     /// </summary>
     private async Task<int> LiftPaymentAsync(Guid paymentId, DateTimeOffset now, CancellationToken ct)
     {

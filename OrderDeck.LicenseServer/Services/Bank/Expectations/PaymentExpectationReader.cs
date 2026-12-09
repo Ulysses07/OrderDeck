@@ -139,16 +139,26 @@ public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, Paym
 public sealed record RecordFacts(ExpectationRecord Record, RecordAmounts Amounts, int DroppedOrders);
 
 /// <summary>
-/// Okumanın bindirmesi (<see cref="PaymentExpectationReader.ReadAsync"/>; S3d kontrolcü kararı 4, Karar 19'a ek): bir adımın
-/// bellekteki satırları. Okuma o adımın veritabanındaki satırları yerine bunları kullanır, aynı süzgeçle (okunan siparişler); öbür
-/// adımların satırları veritabanındandır. Kaydedilmemiş değişiklik yoksa sonuç bindirmesiz okumayla aynıdır. Koşucunun saklı karar
-/// uygulaması kalanı denemenin ilk kaydından önce okutur (Karar 17 a); bindirmesiz okuma o denemenin bellekte kurduğu bağları ve onay
-/// fiyatlarını görmez, etkin tutarı kaydın yazacağından farklı (çoğunlukla yüksek) okurdu (Karar 8e).
+/// Okumanın bindirmesi (<see cref="PaymentExpectationReader.ReadAsync"/>; S3d kontrolcü kararı 4 ve 6, Karar 19'a ek): bir ya da
+/// birkaç adımın satırları. Okuma bu adımların veritabanındaki satırları yerine bunları kullanır, aynı süzgeçle (okunan siparişler);
+/// öbür adımların satırları veritabanındandır. Kaydedilmemiş değişiklik yoksa tek adımlı bindirmenin sonucu bindirmesiz okumayla
+/// aynıdır. Koşucunun saklı karar uygulaması kalanı denemenin ilk kaydından önce okutur (Karar 17 a); bindirmesiz okuma o denemenin
+/// bellekte kurduğu bağları ve onay fiyatlarını görmez, etkin tutarı kaydın yazacağından farklı (çoğunlukla yüksek) okurdu (Karar 8e).
+/// Öngörülü okuma (kontrolcü kararı 6; <c>ShortageTracker</c>, "Kardeş adımlar") aynı ödemenin bekleyen bağı olan kardeş adımlarını
+/// da bindirir: bekleyen satır yer tutucu bağla bağlı ve canlı verilir, onay fiyatı etkin tutara girer.
 /// </summary>
-/// <param name="StepId">Adım: veritabanındaki satırları okumaya girmez.</param>
-/// <param name="Rows">Adımın bütün satırları, bugünkü hâlleriyle; <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü
-/// hâlinden. Adım okunan lisansın olmalı (çağıran sağlar).</param>
-public sealed record ExpectationStepOverlay(Guid StepId, IReadOnlyList<ExpectationStepOrder> Rows);
+/// <param name="StepIds">Bindirilen adımlar: veritabanındaki satırları okumaya girmez (tek <c>Contains</c> süzgeci, SQL'de).</param>
+/// <param name="Rows">Bu adımların bütün satırları; <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü hâlinden. Adımlar okunan
+/// lisansın olmalı (çağıran sağlar).</param>
+public sealed record ExpectationStepOverlay(IReadOnlyCollection<Guid> StepIds, IReadOnlyList<ExpectationStepOrder> Rows)
+{
+    /// <summary>Tek adımın bindirmesi (kontrolcü kararı 4): adımın bellekteki bütün satırları, bugünkü hâlleriyle.</summary>
+    /// <param name="stepId">Adım.</param>
+    /// <param name="rows">Adımın bütün satırları.</param>
+    public ExpectationStepOverlay(Guid stepId, IReadOnlyList<ExpectationStepOrder> rows) : this([stepId], rows)
+    {
+    }
+}
 
 /// <summary>
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
@@ -302,11 +312,14 @@ public sealed record PersonExpectations(
 /// kaynaklı ödemenin (onaylı, <c>BankHuman</c> ya da <c>BankAuto</c>; S3b planı Karar 11 a) tahsisi yalnız havalenin geri
 /// alınmasıyla geri alınır (§2.2).</para>
 ///
-/// <para><b>Bindirme (S3d kontrolcü kararı 4).</b> Çağıran bir adımın bellekteki satırlarını verebilir
-/// (<see cref="ExpectationStepOverlay"/>): okuma o adımın veritabanındaki satırlarını okumaz, yerine bunları aynı süzgeçle (okunan
-/// siparişler) kullanır; öbür adımlar, siparişler ve tahsisler veritabanındandır. Koşucunun saklı karar uygulaması kalanı denemenin
-/// ilk kaydından önce okutur; adımın satırlarını o deneme bellekte bağlamıştır, etkin tutarın onay fiyatı kuralı (Karar 8e) onları
-/// ancak böyle görür. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
+/// <para><b>Bindirme (S3d kontrolcü kararı 4 ve 6).</b> Çağıran bir ya da birkaç adımın satırlarını verebilir
+/// (<see cref="ExpectationStepOverlay"/>): okuma bu adımların veritabanındaki satırlarını okumaz (tek <c>Contains</c> süzgeciyle,
+/// SQL'de), yerine bunları aynı süzgeçle (okunan siparişler) kullanır; öbür adımlar, siparişler ve tahsisler veritabanındandır.
+/// Koşucunun saklı karar uygulaması kalanı denemenin ilk kaydından önce okutur; adımın satırlarını o deneme bellekte bağlamıştır, etkin
+/// tutarın onay fiyatı kuralı (Karar 8e) onları ancak böyle görür. <c>Shortage</c> izleyicisinin öngörülü okuması (kontrolcü kararı 6)
+/// aynı ödemenin kardeş adımlarını da bindirir: bekleyen satırı yer tutucu bağla bağlı verir, onay fiyatı etkin tutara girer; yer
+/// tutucu yalnız "bağlı" sınamasını geçer, <c>SetBy</c> eşitliği siparişin veritabanındaki bağına baktığı için bayrakları değiştirmez.
+/// Bindirme yoksa süzgeç eklenmez. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -341,7 +354,7 @@ public sealed class PaymentExpectationReader(
     /// <param name="payment">Havalenin tutarı: tutar kuralı, varsayılan seçim ve <c>OrderSetReliable</c> buna göre.</param>
     /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
     /// <param name="ct">İptal.</param>
-    /// <param name="overlay">Bir adımın bellekteki satırları (sınıf özeti, "Bindirme"); boşsa adım satırlarının hepsi
+    /// <param name="overlay">Bir ya da birkaç adımın satırları (sınıf özeti, "Bindirme"); boşsa adım satırlarının hepsi
     /// veritabanından.</param>
     public async Task<PersonExpectations> ReadAsync(
         Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct,
@@ -630,8 +643,8 @@ public sealed class PaymentExpectationReader(
             .ToList();
     }
 
-    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri (bindirmenin
-    /// adımınınkiler bellekten; sınıf özeti, "Bindirme"), tahsisleri ve yayınları.</summary>
+    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri (bindirilen
+    /// adımlarınkiler bindirmeden; sınıf özeti, "Bindirme"), tahsisleri ve yayınları.</summary>
     private async Task<Details> ReadDetailsAsync(
         Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, ExpectationStepOverlay? overlay,
         CancellationToken ct)
@@ -649,15 +662,19 @@ public sealed class PaymentExpectationReader(
         var orders = await db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
             .ToListAsync(ct);
-        // Adım siparişleri; bindirmenin adımınınkiler veritabanından değil bellekten, aynı süzgeçle (okunan siparişler).
-        var steps = (await db.PaymentShipmentStepOrders.AsNoTracking()
-                .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
-                .Select(s => new
-                {
-                    s.StepId, s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State,
-                })
+        // Adım siparişleri; bindirilen adımlarınkiler veritabanından değil bindirmeden, aynı süzgeçle (okunan siparişler). Bindirilen
+        // adımların veritabanındaki satırları tek Contains süzgeciyle SQL'de dışarıda kalır; bindirme yoksa süzgeç eklenmez.
+        var stepRows = db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId));
+        if (overlay is not null)
+        {
+            var overlaid = overlay.StepIds.Distinct().ToList();
+            stepRows = stepRows.Where(s => !overlaid.Contains(s.StepId));
+        }
+
+        var steps = (await stepRows
+                .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
                 .ToListAsync(ct))
-            .Where(s => overlay is null || s.StepId != overlay.StepId)
             .Select(s => new ExpectationStepOrder(
                 s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
                 StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))

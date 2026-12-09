@@ -1282,15 +1282,24 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
 
 /// <summary>
 /// Koşucu testlerinin tohumları (InMemory ve SQL Server; <see cref="PaymentShipmentStepRunnerRelationalTests"/> da kullanır): ödeme,
-/// adım, istek kaydı, tahsis, dosya, kart kararı olayı ve okuma yardımcıları. Lisans, yayın ve sipariş
+/// adım, istek kaydı, tahsis, dosya, kart kararı olayı, aynı ödemenin kardeş adımları ve okuma yardımcıları. Lisans, yayın ve sipariş
 /// <see cref="SalesCommandTestKit"/>'ten; her yazım kaydeder. Kimlikler üretilir (repo herkese açık).
 /// </summary>
 internal static class RunnerSeed
 {
+    /// <summary>Olayların <c>DetailsJson</c>'ı (karar servisinin biçimi).</summary>
+    private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
+
     /// <summary>Adımın donmuş satırı: sipariş, onay fiyatı, kayıt (boş: kart satırı), <c>Excluded</c> ve bağ alanları.</summary>
     public sealed record Row(
         Guid OrderId, decimal PriceAtApproval, Guid? RecordId = null, bool Excluded = false, Guid? BoundShipmentId = null,
         DateTimeOffset? BoundSetAt = null);
+
+    /// <summary>Aynı ödemenin kardeş adımları (<see cref="SiblingsAsync"/>): kişinin iki asıl kaydı ("N"), yayın, kira kaydı, IG ve TT
+    /// siparişleri (IG'nin iptal edilenleri başta), adımların ödemesi ve iki adım.</summary>
+    public sealed record Siblings(
+        string Ig, string Tt, Guid Session, Guid Record, Guid Payment, IReadOnlyList<Order> IgOrders, IReadOnlyList<Order> TtOrders,
+        Guid IgStep, Guid TtStep);
 
     /// <summary><c>ShipmentBound</c> olayının ayrıntısı: dosya, bağlanan, devir bekleyen ve düşen sayıları (düşme nedeninin küçük harf
     /// kodu → sayı).</summary>
@@ -1460,6 +1469,86 @@ internal static class RunnerSeed
             });
             return Task.CompletedTask;
         });
+
+    /// <summary>Kart kararının olayı (<c>ShipmentDecided</c>; <c>decide</c> Görev 11'de gelir), verilen anla: yanıtlanan neden
+    /// <c>ReasonCode</c>'da (enum adı), karar kebab, etki boş (saklanan karar dosyaya uygulanmadı).</summary>
+    public static Task DecidedAsync(Kit kit, Guid stepId, Guid payment, PaymentShipmentStepReason answered,
+        PaymentShipmentStepDecision decision, DateTimeOffset at) =>
+        kit.WithDbAsync(db =>
+        {
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, CreatedAt = at, PaymentId = payment, StepId = stepId,
+                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Wpf, Action = BankDecisionActions.ShipmentDecided,
+                RequestId = Guid.NewGuid(), RuleVersion = BankAutoApproveRule.Version, ReasonCode = answered.ToString(),
+                DetailsJson = JsonSerializer.Serialize(new
+                {
+                    decision = PaymentShipmentStepRules.Wire(decision),
+                    effects = Array.Empty<object>(),
+                    recipientPaysFlagBefore = decision == PaymentShipmentStepDecision.RecipientPays ? (bool?)false : null,
+                }, DetailsJsonOptions),
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>
+    /// Aynı ödemenin kardeş adımları (kontrolcü kararı 6; Örnek 1 ve 2'nin iskeleti). Aynı kişinin iki asıl kaydı (aynı grup: IG ve TT,
+    /// projeksiyonlarıyla), canlı yayında <paramref name="igOrders"/> IG ve iki TT siparişi (her biri 100) ve hepsini isteyen kira kaydı
+    /// (beş saat önce; <see cref="RequestAsync"/>: istekteki ayar 500/80, istenen kargo <paramref name="fee"/>, üye IG). İlk
+    /// <paramref name="cancelledIg"/> IG siparişi onaydan önce iptal edildi (damgalı; adıma girmez). TT siparişleri onaydan önce 80'e
+    /// indi; adımların ödemesi (<paramref name="paid"/>) kayda tahsis edildi ve ödemenin iki adımı doğdu (müşteri satırı başına: IG
+    /// onay fiyatı 100, TT 80; <paramref name="shape"/> ikisine de uygulanır); TT siparişleri yeniden 100 oldu; ikinci ödeme
+    /// (<paramref name="more"/>, adımsız; 0 ise yok) tahsis edildi. Yayın canlı kalır: devri çağıranındır.
+    /// </summary>
+    public static async Task<Siblings> SiblingsAsync(Kit kit, decimal fee, int igOrders, int cancelledIg, decimal paid, decimal more,
+        Action<PaymentShipmentStep>? shape = null)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var group = $"G-{Guid.NewGuid():N}";
+        var (ig, tt) = (Guid.NewGuid(), Guid.NewGuid());
+        await kit.WithDbAsync(db =>
+        {
+            foreach (var (id, platform) in new[] { (ig, "instagram"), (tt, "tiktok") })
+                db.WpfCustomerProjections.Add(new WpfCustomerProjection
+                {
+                    Id = id, LicenseId = kit.LicenseId, Platform = platform, Username = $"p-{Guid.NewGuid():N}", GroupId = group,
+                    UpdatedAt = now,
+                });
+            return Task.CompletedTask;
+        });
+        var (igHex, ttHex) = (ig.ToString("N"), tt.ToString("N"));
+        var session = await kit.SeedSessionAsync(Kit.Phase.Live);
+        var igList = new List<Order>();
+        for (var i = 0; i < igOrders; i++) igList.Add(await OrderAsync(kit, session, igHex, 100m));
+        var ttList = new List<Order> { await OrderAsync(kit, session, ttHex, 100m), await OrderAsync(kit, session, ttHex, 100m) };
+        var record = await RequestAsync(kit, igHex, session, [.. igList, .. ttList], fee, now.AddHours(-5));
+        foreach (var order in igList.Take(cancelledIg)) await CancelAsync(kit, order.Id, now.AddHours(-4), stamped: true);
+        foreach (var order in ttList) await SetPriceAsync(kit, order.Id, 80m);
+        var payment = await PaymentAsync(kit, paid);
+        await AllocateAsync(kit, payment, record, paid, now.AddHours(-3));
+        var igStep = await StepAsync(kit, payment, igHex, igList.Skip(cancelledIg).Select(o => new Row(o.Id, 100m, record)), shape);
+        var ttStep = await StepAsync(kit, payment, ttHex, ttList.Select(o => new Row(o.Id, 80m, record)), shape);
+        foreach (var order in ttList) await SetPriceAsync(kit, order.Id, 100m);
+        if (more > 0m) await AllocateAsync(kit, await PaymentAsync(kit, more), record, more, now.AddHours(-2));
+        return new Siblings(igHex, ttHex, session, record, payment, igList, ttList, igStep, ttStep);
+    }
+
+    /// <summary><see cref="SiblingsAsync"/>; iki karta oturum canlıyken "Alıcı öder" saklandı (<c>Waiting</c>/<c>SessionLive</c>, kart
+    /// kararının olayı bir saat önce, yanıtlanan neden <c>Shortage</c>), sonra yayın devredildi.</summary>
+    public static async Task<Siblings> StoredSiblingsAsync(Kit kit, decimal fee, int igOrders, int cancelledIg, decimal paid,
+        decimal more)
+    {
+        var siblings = await SiblingsAsync(kit, fee, igOrders, cancelledIg, paid, more, s =>
+        {
+            s.Reason = PaymentShipmentStepReason.SessionLive;
+            s.Decision = PaymentShipmentStepDecision.RecipientPays;
+        });
+        foreach (var step in new[] { siblings.IgStep, siblings.TtStep })
+            await DecidedAsync(kit, step, siblings.Payment, PaymentShipmentStepReason.Shortage, PaymentShipmentStepDecision.RecipientPays,
+                DateTimeOffset.UtcNow.AddHours(-1));
+        await ReleaseAsync(kit, siblings.Session);
+        return siblings;
+    }
 
     public static Task SetPriceAsync(Kit kit, Guid order, decimal price) =>
         kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == order)).Price = price);

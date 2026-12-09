@@ -316,6 +316,43 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         cleared.PriceSetAt.Should().Be(cleared.ShipmentSetAt, "birim damgası çözme anını alır");
     }
 
+    /// <summary>
+    /// Kardeş adımların bekleyen bağ okuması SQL Server'da çevrilir (kontrolcü kararı 6): bekleyen bağ sorgusu, süzgecin girdileri
+    /// (siparişler, yayınlar, asıl kayıt) ve çok adımlı bindirme (okuyucunun tek <c>Contains</c> süzgeci). Örnek 1'in IG-önce vakası:
+    /// IG adımının ilk koşusu ertelenir (düz okumada kalan 40, öngörülü okumada 0; bağları kaydedilir, <c>Waiting</c>, karar aynı),
+    /// TT koşunca karar düşer, IG'nin ikinci koşusu da düşürür; iki adım <c>Bound</c>, karar boş, <c>ShipmentDecisionApplied</c> yok,
+    /// iki dosya <c>Pending</c>. Kurallar <see cref="ShortageTrackerTests"/>'te (InMemory).
+    /// </summary>
+    [Fact]
+    public async Task Kardes_adimlarin_bekleyen_bag_okumasi_SQLe_cevrilir_ertelenen_karar_sonra_duser()
+    {
+        var s = await RunnerSeed.StoredSiblingsAsync(_kit, fee: 80m, igOrders: 3, cancelledIg: 0, paid: 480m, more: 60m);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(40m, "ön koşul: TT bağsız");
+
+        (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Waiting, "düz okumada kalan 40, öngörülü okumada 0: ertelenir");
+
+        var deferred = await RunnerSeed.LoadStepAsync(_kit, s.IgStep);
+        (deferred.State, deferred.Reason, deferred.Decision, deferred.Version).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null,
+                (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.RecipientPays, 1),
+            "karar aynı, neden boş, jeton + 1");
+        deferred.Orders.Should().OnlyContain(o => o.BoundShipmentId != null, "bu denemenin bağları kaydedildi");
+
+        (await RunAsync(s.TtStep)).Should().Be(StepRunOutcome.Bound, "TT'nin bağıyla kalan 0");
+        (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Bound, "sonraki deneme: kalan 0");
+
+        foreach (var stepId in new[] { s.IgStep, s.TtStep })
+        {
+            var step = await RunnerSeed.LoadStepAsync(_kit, stepId);
+            (step.State, step.Reason, step.Decision).Should().Be(
+                (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)null), "karar düştü");
+            var file = step.Orders.Select(o => o.BoundShipmentId).Distinct().Should().ContainSingle().Subject;
+            (await _kit.ShipmentAsync(file!.Value)).Status.Should().Be(ShipmentStatus.Pending);
+            (await RunnerSeed.EventsAsync(_kit, stepId)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied);
+        }
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(0m, "hepsi bağlandı");
+    }
+
     private async Task<StepRunOutcome> RunAsync(Guid stepId)
     {
         using var scope = _factory.Services.CreateScope();
