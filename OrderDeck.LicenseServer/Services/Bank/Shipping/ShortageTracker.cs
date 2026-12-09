@@ -699,6 +699,34 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         return new PaymentUnits(units, complete && units.Count == keys.Count);
     }
 
+    /// <summary>
+    /// Seçimin güncel borcu ve etkin ücreti (Görev 10'un borç kuralı, S3d Karar 5, 22; <c>decide</c>'ın olayı, Görev 11): onayda seçilen
+    /// kayıtlar adımın kişisinin okumasında (bindirmesiz) birimlerine bu sınıfın kuralıyla bağlanır (<see cref="UnitMapAsync"/>,
+    /// <see cref="UnitsOf"/>); borç <see cref="DebtOf"/>, ücret birim temsilcilerinin etkin tutarındaki ücretlerin toplamı
+    /// (<see cref="RecordAmounts.Fee"/>). Kargo listesinin <c>debt</c>'iyle aynı değerdir: liste kişi başına okumayı önbelleğe alır, karar
+    /// tek adım için okur. Seçim boşsa, kişi yoksa (GUID'siz yerel müşteri) ya da borç bilinmiyorsa ikisi de boş. Yazmaz.
+    /// </summary>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="canonicalCustomer">Adımın müşteri satırının asıl kaydı (<c>CanonicalHexOfAsync</c>).</param>
+    /// <param name="selection">Onayda seçilen kayıtlar (<see cref="PaymentShipmentSteps.SelectionOfAsync"/>).</param>
+    /// <param name="now">Okumanın anı.</param>
+    /// <param name="ct">İptal.</param>
+    internal async Task<(decimal? Debt, decimal? Fee)> SelectionDebtAsync(Guid licenseId, string canonicalCustomer,
+        IReadOnlyList<Guid> selection, DateTimeOffset now, CancellationToken ct)
+    {
+        if (selection.Count == 0 || !PaymentPersonKey.TryParseGuid(canonicalCustomer, out var root)) return (null, null);
+        var read = await expectations.ReadAsync(licenseId, root, 0m, now, ct);
+        var units = UnitsOf(read, await UnitMapAsync(db, customerIds, licenseId, read, ct), selection);
+        return DebtOf(units) is { } debt ? (debt, units.Units.Sum(u => read.Facts[u.Representative].Amounts.Fee)) : (null, null);
+    }
+
+    /// <summary>Birimlerin güncel borcu (Karar 5; kargo listesinin <c>debt</c>'i ve <c>decide</c>'ın olayı aynı kuralı okur): birimler
+    /// eksiksiz ve her kalan biliniyorsa <see cref="PaymentExpectationMath.CurrentDebt"/>, değilse boş.</summary>
+    internal static decimal? DebtOf(PaymentUnits units) =>
+        units.Complete && units.Units.All(u => u.Remaining is not null)
+            ? PaymentExpectationMath.CurrentDebt(units.Units.Select(u => u.Remaining))
+            : null;
+
     /// <summary>Kalkma ölçütü (sınıf özeti, "Kalkma"): birimler eksiksiz ve her birimin kalanı (bu yazımın farkıyla) 0 ya da
     /// altında.</summary>
     private static bool Settled(PersonExpectations person, PaymentUnits units, IReadOnlyDictionary<string, decimal>? delta) =>

@@ -197,10 +197,7 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
             persons[key] = person = new PersonUnits(read, await ShortageTracker.UnitMapAsync(db, customerIds, licenseId, read, ct));
         }
 
-        var units = ShortageTracker.UnitsOf(person.Read, person.Map, selection);
-        return units.Complete && units.Units.All(u => u.Remaining is not null)
-            ? PaymentExpectationMath.CurrentDebt(units.Units.Select(u => u.Remaining))
-            : null;
+        return ShortageTracker.DebtOf(ShortageTracker.UnitsOf(person.Read, person.Map, selection));
     }
 
     private static bool IsOpen(Shipment shipment) => shipment.Status is ShipmentStatus.Pending or ShipmentStatus.Held;

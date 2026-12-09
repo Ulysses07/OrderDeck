@@ -3,6 +3,8 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
+using Hangfire;
+using Hangfire.MemoryStorage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -17,6 +19,7 @@ using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
+using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -30,7 +33,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// üretilir) iki sağlayıcıya yazılır; SQL'in sonucu beklenene, InMemory'ninki SQL'inkine eşit. Siparişin müşterisi SQL'de adımın
 /// müşteri satırıyla karşılaştırılmaz (<c>CustomerKey</c> BIN2, <c>Orders.CustomerId</c> varsayılan harman: doğrudan karşılaştırma 468;
 /// S2a devri): kişinin Id'leri sorguya parametreyle girer, eşitlik bellekte; komut metni bunu gösterir. Sayaç aynı ifadeyi okur
-/// (<c>shippingPending</c> = liste). Testcontainers kullanır; CI ubuntu işinde koşar.
+/// (<c>shippingPending</c> = liste). Kararın (<c>decide</c>; Görev 11) aynı <c>requestId</c>'li iki eşzamanlı çağrısı da burada: ön
+/// denetim ile kilit altındaki yeniden denetim arasında commit eden birinci karar ikinciye ilk yanıtı verdirir (RCSI), kilidi bekleyen
+/// ikinci karar da öyle; tek olay, tek yazım. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -78,6 +83,94 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             "aday siparişlerin süzgeci tek sorgu").Subject;
         candidateQuery.Should().MatchRegex(@"\[CustomerId\] IN \((@|SELECT)", "kişinin Id'leri parametreyle")
             .And.Contain("@");
+    }
+
+    /// <summary>
+    /// Aynı <c>requestId</c>'li iki karar (S3a Karar 6'nın sırası; S3d planı Görev 11, Karar 22), RCSI önkoşuluyla: ikinci karar ön
+    /// okumalarını (adım, aynı isteğin olayı, mod) yaptıktan sonra, kilitli mod okumasından ve <c>ship</c> kilidinden önce birinci karar
+    /// commit eder (sıralı okuma kancası). İkincinin kilit altındaki yeniden okuması birincinin commit'ini görür: önce aynı isteğin
+    /// olayı ya da <c>LastRequestId</c> sınanır, 200 ve ilk yanıt; ikinci yazım ve olay yok. Sıra ters çevrilseydi (önce hâl ve jeton)
+    /// jeton tutmaz, 409 <c>stale</c> dönerdi.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_requestIdli_iki_decide_ikinci_okumalar_arasinda_commiti_gorurse_200_tek_olay()
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("ön koşul: RCSI açık");
+        var d = new DecideScenario();
+        await using (var seed = NewSqlDb()) await d.SeedAsync(seed);
+        var input = d.Input(Guid.NewGuid());
+        ShippingDecideReply? first = null;
+        var hook = new ReadQueryHook();
+        hook.Arm(sql => sql.Contains("READCOMMITTEDLOCK", StringComparison.Ordinal), async () =>
+        {
+            await using var rival = NewSqlDb();
+            first = await NewDecisions(rival).DecideAsync(d.License, d.Step, input, Owner, CancellationToken.None);
+        });
+
+        ShippingDecideReply second;
+        await using (var db = NewSqlDb(hook)) second = await NewDecisions(db).DecideAsync(d.License, d.Step, input, Owner, CancellationToken.None);
+
+        first.Should().NotBeNull("birinci karar ikincinin ön okumalarından sonra commit etti");
+        first!.Kind.Should().Be(ShippingDecideKind.Ok);
+        second.Kind.Should().Be(ShippingDecideKind.Ok, "aynı requestId: ilk yanıt");
+        second.Result.Should().Be(first.Result);
+        await d.AssertDecidedOnceAsync(() => NewSqlDb(), input.RequestId);
+    }
+
+    /// <summary>
+    /// Aynı <c>requestId</c>'li ikinci karar birincinin <c>ship</c> kilidini bekler (<see cref="AppLockWaiterProbe"/>): ön denetimi
+    /// geçer (birinci henüz kaydetmedi), kilitte bekler; birinci commit edince kilit altındaki yeniden okuma aynı isteğin olayını görür:
+    /// 200 ve ilk yanıt, ikinci yazım ve olay yok. Kilit altındaki denetim kalksaydı ikinci karar bayat jetonla ilerler, dosyanın
+    /// sürümünde 409 alır ya da ikinci olayı yazardı.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_requestIdli_ikinci_decide_ilkinin_ship_kilidini_bekleyince_200_tek_olay()
+    {
+        var d = new DecideScenario();
+        await using (var seed = NewSqlDb()) await d.SeedAsync(seed);
+        var input = d.Input(Guid.NewGuid());
+        Task<ShippingDecideReply>? second = null;
+        var save = new SaveHookInterceptor();
+        save.BeforeSave = async () =>
+        {
+            save.BeforeSave = null;
+            second = Task.Run(async () =>
+            {
+                await using var db = NewSqlDb();
+                return await NewDecisions(db).DecideAsync(d.License, d.Step, input, Owner, CancellationToken.None);
+            });
+            (await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, TimeSpan.FromSeconds(30), CancellationToken.None))
+                .Should().BeTrue("ikinci karar ship kilidini bekliyor");
+        };
+
+        ShippingDecideReply first;
+        await using (var db = NewSqlDb(save)) first = await NewDecisions(db).DecideAsync(d.License, d.Step, input, Owner, CancellationToken.None);
+        second.Should().NotBeNull();
+        var secondReply = await second!;
+
+        first.Kind.Should().Be(ShippingDecideKind.Ok);
+        secondReply.Kind.Should().Be(ShippingDecideKind.Ok, "kilit altında aynı isteğin olayı görüldü");
+        secondReply.Result.Should().Be(first.Result);
+        await d.AssertDecidedOnceAsync(() => NewSqlDb(), input.RequestId);
+    }
+
+    private static readonly BankActor Owner = new(BankDecisionActorKind.Owner, null, BankDecisionSurface.Wpf);
+
+    /// <summary>Kararın servis grafiği, verilen bağlamla (üretimdeki gibi hepsi aynı bağlamı paylaşır; günlükler boş, tetik kendi
+    /// bellek deposuna yazar).</summary>
+    private static ShippingStepDecisionService NewDecisions(LicenseDbContext db)
+    {
+        var bank = Options.Create(new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" });
+        var ids = new CustomerIdResolver(db);
+        var people = new PaymentPersonResolver(db, ids);
+        var expectations = new PaymentExpectationReader(db, people, ids, new BankPaymentTraces(db), bank);
+        var deriver = new ShipmentAmountDeriver(db);
+        var releaser = new SessionReleaser(db);
+        return new ShippingStepDecisionService(db, deriver, releaser, ids,
+            new ShippingStepCandidates(db, deriver, releaser, ids, people, expectations), new ShortageTracker(db, expectations, ids),
+            new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance),
+            new ShippingStepTrigger(new BackgroundJobClient(new MemoryStorage()), NullLogger<ShippingStepTrigger>.Instance),
+            NullLogger<ShippingStepDecisionService>.Instance);
     }
 
     private LicenseDbContext NewSqlDb(IInterceptor? interceptor = null)
@@ -401,6 +494,108 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
                     BoundShipmentId = row.Bound, BoundSetAt = row.BoundAt,
                 });
             db.PaymentShipmentSteps.Add(step);
+        }
+    }
+
+    /// <summary>
+    /// Kararın idempotens senaryosu: banka lisansı (mod On, kargo ayarı 1000/80), müşteri, devredilmiş yayında iki 100'lük sipariş adımın
+    /// kurduğu bağla türetilmiş açık bir dosyada (sürüm 1), kendi ödemesinin seçimsiz <c>BoundNeedsDecision(OrdersChanged)</c> adımı
+    /// (jeton 0). Karar: <c>hold</c>, dosyanın sürümüyle. Id'ler ve anlar bir kez üretilir.
+    /// </summary>
+    private sealed class DecideScenario
+    {
+        private readonly DateTimeOffset _now = DateTimeOffset.UtcNow;
+        private readonly Guid _tenant = Guid.NewGuid();
+        private readonly Guid _customer = Guid.NewGuid();
+        private readonly Guid _session = Guid.NewGuid();
+        private readonly Guid _file = Guid.NewGuid();
+        private readonly Guid _payment = Guid.NewGuid();
+        private readonly List<Guid> _orders = [Guid.NewGuid(), Guid.NewGuid()];
+
+        public Guid License { get; } = Guid.NewGuid();
+
+        public Guid Step { get; } = Guid.NewGuid();
+
+        private DateTimeOffset BoundAt => _now.AddHours(-1);
+
+        public ShippingDecideInput Input(Guid requestId) =>
+            new(PaymentShipmentStepDecision.Hold, StepVersion: 0, ShipmentVersion: 1, requestId, Orders: null);
+
+        public async Task SeedAsync(LicenseDbContext db)
+        {
+            var released = _now.AddDays(-1);
+            db.Customers.Add(new Customer { Id = _tenant, Email = $"t-{_tenant:N}@example.invalid", CreatedAt = _now });
+            db.Licenses.Add(new License
+            {
+                Id = License, CustomerId = _tenant, LicenseKey = $"ss-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+                IssuedAt = _now.AddDays(-100), ExpiresAt = _now.AddDays(30), BankQuestionsSince = _now.AddDays(-3),
+                SalesSyncMode = SalesSyncMode.On, SalesSyncModeChangedAt = _now.AddDays(-10),
+            });
+            db.LicenseShippingSettings.Add(new LicenseShippingSettings
+            {
+                LicenseId = License, FreeShippingThreshold = 1000m, ShippingFee = 80m, Version = 1, UpdatedAt = _now.AddDays(-5),
+                UpdatedBy = LicenseShippingSettings.UpdatedByCli,
+            });
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = _customer, LicenseId = License, Platform = "instagram", Username = $"alici_{Guid.NewGuid():N}", UpdatedAt = _now,
+            });
+            db.StreamSessions.Add(new StreamSession
+            {
+                Id = _session, LicenseId = License, StartedAt = released.AddHours(-2), EndedAt = released, ReleasedAt = released,
+                Platforms = "instagram", UpdatedAt = released,
+            });
+            db.Shipments.Add(new Shipment
+            {
+                Id = _file, LicenseId = License, CustomerId = _customer.ToString("N"), Status = ShipmentStatus.Pending,
+                CumulativeAmount = 200m, CreatedAt = BoundAt, UpdatedAt = BoundAt, Version = 1, AmountDerivedAt = BoundAt,
+                OriginReplicaId = _tenant,
+            });
+            foreach (var id in _orders)
+                db.Orders.Add(new Order
+                {
+                    Id = id, LicenseId = License, SessionId = _session, CustomerId = _customer.ToString("N"), Platform = "instagram",
+                    Username = $"u-{id:N}", MessageText = $"m-{id:N}", Code = "A1", Price = 100m, AddedAt = released.AddHours(-1),
+                    PrintedAt = released.AddHours(-1), UpdatedAt = released, SyncVersion = 1, OriginReplicaId = _tenant,
+                    SessionReleasedAt = released, ShipmentId = _file, ShipmentSetAt = BoundAt,
+                });
+            db.Payments.Add(new Payment
+            {
+                Id = _payment, LicenseId = License, WpfCustomerId = _customer, PayerName = "", Amount = 200m, PaidAt = _now.AddHours(-3),
+                ReferansNo = $"r-{_payment:N}", Status = PaymentStatus.Approved, ApprovedAt = _now.AddHours(-3), CreatedAt = _now.AddHours(-3),
+                UpdatedAt = _now.AddHours(-3),
+            });
+            var step = new PaymentShipmentStep
+            {
+                Id = Step, PaymentId = _payment, LicenseId = License, CustomerKey = _customer.ToString("N"),
+                State = PaymentShipmentStepState.BoundNeedsDecision, Reason = PaymentShipmentStepReason.OrdersChanged, Version = 0,
+                CreatedAt = _now.AddHours(-2), StateChangedAt = _now.AddHours(-2),
+            };
+            foreach (var id in _orders)
+                step.Orders.Add(new PaymentShipmentStepOrder
+                {
+                    StepId = Step, OrderId = id, LicenseId = License, PriceAtApproval = 100m, BoundShipmentId = _file, BoundSetAt = BoundAt,
+                });
+            db.PaymentShipmentSteps.Add(step);
+            await db.SaveChangesAsync();
+        }
+
+        /// <summary>Tek karar yazıldı: adımın tek <c>ShipmentDecided</c>'ı bu istekle, jeton bir kez arttı, dosya bir kez
+        /// <c>Held</c>.</summary>
+        public async Task AssertDecidedOnceAsync(Func<LicenseDbContext> open, Guid requestId)
+        {
+            await using var db = open();
+            var stepId = Step;
+            (await db.BankDecisionEvents.AsNoTracking()
+                    .Where(e => e.StepId == stepId && e.Action == BankDecisionActions.ShipmentDecided)
+                    .Select(e => e.RequestId)
+                    .ToListAsync())
+                .Should().Equal([requestId], "tek olay");
+            var step = await db.PaymentShipmentSteps.AsNoTracking().SingleAsync(s => s.Id == stepId);
+            (step.State, step.Version, step.LastRequestId).Should().Be(
+                (PaymentShipmentStepState.Bound, 1, (Guid?)requestId), "tek yazım");
+            var fileId = _file;
+            (await db.Shipments.AsNoTracking().SingleAsync(s => s.Id == fileId)).Status.Should().Be(ShipmentStatus.Held);
         }
     }
 }

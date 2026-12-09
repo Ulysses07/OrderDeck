@@ -454,25 +454,11 @@ public sealed class PaymentShipmentStepRunner(
             : await customerIds.CanonicalHexOfAsync(licenseId, orders.Values.Select(o => o.CustomerId), ct);
         var lines = Sort(rows, orders, sessions, canonical, ShippingOrderInputs.KeyOf(customer));
 
+        // Bağlama decide'la ortak kuraldır (ShippingStepBinding): kaynak, satırın bağı ve ödenen fiyat (Karar 9, 15).
         Shipment? target = null;
         if (lines.Bindable.Count > 0)
-        {
-            var proposed = Guid.NewGuid();
-            var bound = lines.Bindable.Select(l => l.Order!).ToList();
-            var origin = await OriginAsync(licenseId, proposed, bound, sessions, ct);
-            target = await ShipmentBindCore.BindAsync(scope, customer, open, bound, proposed, origin, ct);
-            step.ProposedShipmentId = proposed;
-            foreach (var line in lines.Bindable)
-            {
-                var order = line.Order!;
-                line.Row.BoundShipmentId = order.ShipmentId;
-                line.Row.BoundSetAt = order.ShipmentSetAt;
-                if (order.Price == line.Row.PriceAtApproval || order.PaidPrice is not null) continue;
-                order.PaidPrice = line.Row.PriceAtApproval;
-                order.PriceSetAt = scope.Now;
-                scope.MarkChanged(order, OrderUnit.Shipment, OrderUnit.Price);
-            }
-        }
+            target = await ShippingStepBinding.BindAsync(db, scope, step, customer, open,
+                lines.Bindable.Select(l => (l.Row, l.Order!)).ToList(), sessions, ct);
 
         PaymentShipmentStepState state;
         PaymentShipmentStepReason? reason = null;
@@ -1141,25 +1127,6 @@ public sealed class PaymentShipmentStepRunner(
         return after.Any(l => read.Allocation.FirstOrDefault(r => r.RecordId == l.Row.RecordId) is not { Remaining: >= 0m });
     }
 
-    /// <summary>Açılacak dosyanın kaynağı (§4.6.4): <see cref="SalesModeDisable"/>'ın kuralı, bağlanacak siparişlerle (yayının sahibi,
-    /// yoksa siparişin kaynağı; zincir en yeniye; payı büyük olan). Bağlanabilir siparişin kaynağı ve yayını doludur.</summary>
-    private async Task<Guid> OriginAsync(
-        Guid licenseId, Guid proposed, IReadOnlyList<Order> orders, IReadOnlyDictionary<Guid, StreamSession> sessions,
-        CancellationToken ct)
-    {
-        // Makine adı ve parmak izi okunmaz.
-        var replicas = await db.WpfReplicas.AsNoTracking()
-            .Where(r => r.LicenseId == licenseId)
-            .Select(r => new SalesModeDisable.ReplicaLink(r.ReplicaId, r.PreviousReplicaId, r.LastSeenAt))
-            .ToListAsync(ct);
-        var linked = orders
-            .Select(o => new SalesModeDisable.LinkedOrder(o.Id, proposed, sessions[o.SessionId!.Value].OwnerReplicaId,
-                o.OriginReplicaId, o.Price, o.CancelledAt is not null, o.IsTentativeBackup))
-            .ToList();
-        return SalesModeDisable.Build([new Shipment { Id = proposed }], linked, replicas).Shipments[0].NewOriginReplicaId
-               ?? throw new InvalidOperationException("Bağlanabilir siparişlerin kaynağı bilinir; açılacak dosyanın kaynağı bulunamadı.");
-    }
-
     private async Task<string> CanonicalAsync(Guid licenseId, string customerKey, CancellationToken ct) =>
         (await customerIds.CanonicalHexOfAsync(licenseId, [customerKey], ct))[customerKey];
 
@@ -1197,11 +1164,8 @@ public sealed class PaymentShipmentStepRunner(
         _ => StepRunOutcome.NeedsDecision,
     };
 
-    /// <summary>Yeniden denenebilir hata (Karar 9): karar servisinin kuralı (jeton, 2601/2627/547, 1205) ve <c>ship</c> kilidinin zaman
-    /// aşımı (<c>stale</c>); önerilen dosya Id'si eşzamanlı alınmışsa (<c>content-conflict</c>) yeni Id'yle yeniden denenir.</summary>
-    private static bool IsRetryable(Exception ex) =>
-        BankPaymentDecisionService.IsRetryable(ex)
-        || ex is SalesCommandRejection { Code: SalesCommandRejection.CodeStale or SalesCommandRejection.CodeContentConflict };
+    /// <summary>Yeniden denenebilir hata (Karar 9; decide'la ortak kural: <see cref="ShippingStepBinding.IsRetryable"/>).</summary>
+    private static bool IsRetryable(Exception ex) => ShippingStepBinding.IsRetryable(ex);
 
     /// <summary>Bir koşunun sonucu, commit sonrası işi ve logu için.</summary>
     /// <param name="StatusChangedCustomer">Saklı kararla ya da kararın geri çevrilmesiyle bir dosyanın durumu değiştiyse müşteri

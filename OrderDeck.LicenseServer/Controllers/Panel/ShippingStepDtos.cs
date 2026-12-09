@@ -1,11 +1,11 @@
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
-// Kargo adımı listesinin ve sipariş seçme kartının aday ucunun teli (banka havalesi spec'i 2026-10-10 §6, §4.6.2, §4.6.3; S3d planı
-// Görev 10, Karar 22). Alan adları camelCase; hâl ve neden küçük harf (ToString().ToLowerInvariant()), karar ve ön işaretin türü kebab
-// (S3a'nın tel kuralı: normal, hold, ship-now, recipient-pays; request, single-stream). Müşteri ve sipariş satırının Id'si projeksiyon
-// Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni hiçbir uçta dönmez; kullanıcı adı
-// yalnız listenin müşterisinde, aday ucunda hiç dönmez. Okuyucular Services/Bank/Shipping'dedir (ShippingStepReader,
-// ShippingStepCandidates, ShippingPreMark).
+// Kargo adımı listesinin, sipariş seçme kartının aday ucunun ve kararın teli (banka havalesi spec'i 2026-10-10 §6, §4.6.2, §4.6.3; S3d
+// planı Görev 10, 11, Karar 22). Alan adları camelCase; hâl ve neden küçük harf (ToString().ToLowerInvariant()), karar ve ön işaretin
+// türü kebab (S3a'nın tel kuralı: normal, hold, ship-now, recipient-pays; request, single-stream). Müşteri ve sipariş satırının Id'si
+// projeksiyon Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni hiçbir uçta dönmez;
+// kullanıcı adı yalnız listenin müşterisinde, aday ucunda ve kararda hiç dönmez. Okuyucular ve karar Services/Bank/Shipping'dedir
+// (ShippingStepReader, ShippingStepCandidates, ShippingPreMark, ShippingStepDecisionService).
 
 /// <summary>Bekleyen kargo adımlarının listesi (<c>GET /api/panel/bank-transfers/shipping-steps?state=pending</c>):
 /// <c>StateChangedAt</c> sırasıyla, en çok 200, sayfasız.</summary>
@@ -144,3 +144,54 @@ public sealed record ShippingPrefixDto(int OrderCount, decimal ProductTotal, dec
 
 /// <summary>Son yayın: yayın, ürün toplamı, istenecek ücret ve fark (ödeme − ürün toplamı − ücret).</summary>
 public sealed record ShippingLastStreamDto(Guid StreamId, decimal ProductTotal, decimal Fee, decimal Difference);
+
+/// <summary>
+/// Masaüstünün kargo kararı (<c>POST …/shipping-steps/{stepId}/decide</c>; §4.6.2, §6; S3d planı Görev 11, Karar 22). Sunucuda "hepsi"
+/// anlamı taşıyan alan yok: bilinmeyen alan (ör. <c>all</c>) yok sayılır, seçim yalnız <see cref="OrderIds"/>'tir.
+/// </summary>
+/// <param name="Decision">Karar, kebab: <c>normal</c>, <c>hold</c>, <c>ship-now</c>, <c>recipient-pays</c>.</param>
+/// <param name="StepVersion">Adımın jetonu (listenin <c>version</c>'ı ya da aday ucunun <c>stepVersion</c>'ı).</param>
+/// <param name="ShipmentVersion">Seçimsiz nedende adımın dosyası varsa zorunlu, dosyanın sürümü (listenin <c>shipment.version</c>'ı);
+/// seçimli nedende okunmaz.</param>
+/// <param name="RequestId">İstek kimliği: aynı kimlik 200 ve ilk yanıtı alır.</param>
+/// <param name="OrderIds">Seçimli nedende zorunlu (boş liste geçerli: boş seçim); seçimsiz nedende gelirse 400
+/// <c>orders-not-allowed</c>.</param>
+public sealed record ShippingDecideRequest(
+    string? Decision,
+    int? StepVersion,
+    int? ShipmentVersion,
+    Guid? RequestId,
+    IReadOnlyList<ShippingOrderTokenDto>? OrderIds);
+
+/// <summary>Seçilen sipariş: Id ve jeton (aday ucunun <c>version</c>'ı, <c>SyncVersion</c>; canlı siparişte okunmaz).</summary>
+public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
+
+/// <summary>
+/// Kararın yanıtı (200; aynı <c>requestId</c>'de ilk yanıt): WPF'in yapışkan alıcı-öder bayrağı ve "kazandın" mesajı için havuz,
+/// müşteri satırı ve uygulanan karar (§4.6.2; Karar 22).
+/// </summary>
+/// <param name="State">Adımın yeni hâli, küçük harf (<c>bound</c>, <c>boundneedsdecision</c>, <c>waiting</c>).</param>
+/// <param name="Reason">Yeni neden, küçük harf (<c>threshold</c>, <c>sessionlive</c>); yoksa boş.</param>
+/// <param name="StepVersion">Adımın yeni jetonu.</param>
+/// <param name="Stored">Karar adımda saklandı (bağlama yok, koşucu uygulayacak): seçilen ya da bağlanacak bir sipariş devredilmemiş
+/// yayında ya da <c>Shortage</c>'ın sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı.</param>
+/// <param name="Shipped">Adımın dosyası zaten kargolanmış: karar yazılmadı, adım <c>Bound</c>.</param>
+/// <param name="ShipmentId">Kararın uygulandığı (ya da kargolanmış bulunan) dosya; saklanan kararda ve boş seçimde boş.</param>
+/// <param name="ShipmentVersion">O dosyanın karardan sonraki sürümü.</param>
+/// <param name="Pool">Müşteri satırının havuzu: açık (<c>Pending</c>/<c>Held</c>) dosyalarının karardan sonraki tutarı.</param>
+/// <param name="CustomerKey">Adımın müşteri satırı (asıl kaydı, adım anahtarı biçiminde).</param>
+/// <param name="Decision">Uygulanan (ya da saklanan) karar, kebab; dosya kargolanmışsa boş (masaüstü bayrağı kurmaz).</param>
+/// <param name="Difference">Kart kararının ham farkı (ödeme − seçilen kümenin borcu: ürün toplamı + istenecek ücret); seçimsiz
+/// kararda boş.</param>
+public sealed record ShippingDecideResultDto(
+    string State,
+    string? Reason,
+    int StepVersion,
+    bool Stored,
+    bool Shipped,
+    Guid? ShipmentId,
+    int? ShipmentVersion,
+    decimal? Pool,
+    string CustomerKey,
+    string? Decision,
+    decimal? Difference);

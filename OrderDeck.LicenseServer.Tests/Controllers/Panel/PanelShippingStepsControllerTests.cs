@@ -29,9 +29,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// nedenli <c>NeedsDecision</c> adımda açıktır: kişinin bütün asıl kayıtlarının (ve kopyalarının) bağsız, iptalsiz, yedek olmayan,
 /// kaynağı ve yayını bilinen siparişleri, bütün yayınlardan; devredilmemiş yayının siparişi <c>live</c>, kayıtların işaretleri
 /// (<c>inRequest</c>, <c>unallocatedRequest</c>, <c>paidRequest</c>) ve <c>blocked</c> kişinin kayıtlarından ve ödemenin öbür
-/// adımlarından. "Evet" karar servisinden (uç olmadan), adım ve tahsis gereken yerde doğrudan tohumlanır
-/// (<see cref="RunnerSeed"/>); lisansın bugünkü kargo ayarı eşik 1000, ücret 80. SQL Server çevirisi
-/// <see cref="PanelShippingStepsRelationalTests"/>'te. Tohumlar üretilir (kimlik, kullanıcı adı, ad).
+/// adımlarından. Kararın ucu (<c>POST …/shipping-steps/{stepId}/decide</c>; Görev 11) burada yalnız teliyle, olayın aktörüyle, gövde
+/// 400'leriyle, 409 metinleriyle ve yetkisiyle; kuralları <see cref="ShippingStepDecideTests"/>'te. "Evet" karar servisinden (uç
+/// olmadan), adım ve tahsis gereken yerde doğrudan tohumlanır (<see cref="RunnerSeed"/>); lisansın bugünkü kargo ayarı eşik 1000, ücret
+/// 80. SQL Server çevirisi ve kararın eşzamanlı idempotensi <see cref="PanelShippingStepsRelationalTests"/>'te. Tohumlar üretilir
+/// (kimlik, kullanıcı adı, ad).
 /// </summary>
 public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransfersApiFactory>
 {
@@ -536,6 +538,101 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         if (title is not null) (await TitleAsync(resp)).Should().Be(title, vaka);
     }
 
+    /// <summary>
+    /// <c>decide</c>'ın teli ve yetkisi (§6, §4.6.2; S3d planı Görev 11, Karar 22, 27): yanıt alanları camelCase ve sırasıyla
+    /// (<c>state</c>, <c>reason</c>, <c>stepVersion</c>, <c>stored</c>, <c>shipped</c>, <c>shipmentId</c>, <c>shipmentVersion</c>,
+    /// <c>pool</c>, <c>customerKey</c>, <c>decision</c>, <c>difference</c>); hâl küçük harf, karar kebab, müşteri satırı adım anahtarı
+    /// biçiminde. Olay <c>ShipmentDecided</c>: aktör uçtan (<see cref="BankActor.From"/>: WPF User-Agent'lı sahip <c>Wpf</c>, personel
+    /// <c>Panel</c> ve Id'si), yanıtlanan neden <c>ReasonCode</c>'da enum adıyla; adım, ödeme ve istek kimliği dolu, hareket ve müşteri
+    /// boş. Gövdenin 400'leri adımdan önce (eksik <c>requestId</c>, bilinmeyen karar, sürümsüz sipariş); 409 metinleri (<c>stale</c>,
+    /// <c>mode-off</c>). Personel karar verir (§16-1), stok personeli 403 <c>stock-staff-forbidden</c>; banka lisansı olmayan kiracıda,
+    /// başka kiracının adımında ve bilinmeyen adımda 404.
+    /// </summary>
+    [Fact]
+    public async Task Decide_teli_olay_aktoru_govde_400leri_409_metinleri_ve_yetki()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit, NewUsername());
+        var (owned, file, payment) = await DecideStepAsync(kit, customer);
+        var requestId = Guid.NewGuid();
+
+        var resp = await PostDecideAsync(kit.Client, owned,
+            new { decision = "hold", stepVersion = 0, shipmentVersion = 1, requestId }, Kit.WpfUserAgent);
+
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        using (var doc = JsonDocument.Parse(raw))
+        {
+            var root = doc.RootElement;
+            root.EnumerateObject().Select(p => p.Name).Should().Equal("state", "reason", "stepVersion", "stored", "shipped",
+                "shipmentId", "shipmentVersion", "pool", "customerKey", "decision", "difference");
+            (root.GetProperty("state").GetString(), root.GetProperty("reason").ValueKind, root.GetProperty("stepVersion").GetInt32(),
+                    root.GetProperty("stored").GetBoolean(), root.GetProperty("shipped").GetBoolean(),
+                    root.GetProperty("shipmentId").GetGuid(), root.GetProperty("shipmentVersion").GetInt32(),
+                    root.GetProperty("pool").GetDecimal(), root.GetProperty("customerKey").GetString(),
+                    root.GetProperty("decision").GetString(), root.GetProperty("difference").ValueKind)
+                .Should().Be(("bound", JsonValueKind.Null, 1, false, false, file,
+                    await kit.ReadDbAsync(db => db.Shipments.Where(s => s.Id == file).Select(s => s.Version).SingleAsync()), 200m,
+                    Hex(customer), "hold", JsonValueKind.Null));
+        }
+        var decided = await kit.ReadDbAsync(db => db.BankDecisionEvents.AsNoTracking()
+            .SingleAsync(e => e.StepId == owned && e.Action == BankDecisionActions.ShipmentDecided));
+        (decided.ActorKind, decided.Surface, decided.OperatorId, decided.ReasonCode, decided.RequestId, decided.PaymentId,
+                decided.TxId, decided.WpfCustomerId)
+            .Should().Be((BankDecisionActorKind.Owner, BankDecisionSurface.Wpf, (Guid?)null, "OrdersChanged", (Guid?)requestId,
+                (Guid?)payment, (Guid?)null, (Guid?)null));
+
+        var staff = await OperatorClientAsync(kit.Client, OperatorRoles.Staff);
+        var (staffStep, _, _) = await DecideStepAsync(kit, customer);
+        (await PostDecideAsync(staff, staffStep, new { decision = "normal", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() },
+            userAgent: null)).StatusCode.Should().Be(HttpStatusCode.OK, "personel karar verir (§16-1)");
+        var byStaff = await kit.ReadDbAsync(db => db.BankDecisionEvents.AsNoTracking()
+            .SingleAsync(e => e.StepId == staffStep && e.Action == BankDecisionActions.ShipmentDecided));
+        (byStaff.ActorKind, byStaff.Surface).Should().Be((BankDecisionActorKind.Staff, BankDecisionSurface.Panel));
+        byStaff.OperatorId.Should().NotBeNull();
+        var stock = await OperatorClientAsync(kit.Client, OperatorRoles.Stock);
+        var denied = await PostDecideAsync(stock, staffStep, new { decision = "normal", stepVersion = 1, requestId = Guid.NewGuid() },
+            userAgent: null);
+        denied.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await TitleAsync(denied)).Should().Be("stock-staff-forbidden");
+
+        foreach (var (body, title) in new (object Body, string Title)[]
+                 {
+                     (new { decision = "hold", stepVersion = 0 }, "invalid-request"),
+                     (new { decision = "later", stepVersion = 0, requestId = Guid.NewGuid() }, "invalid-decision"),
+                     (new { decision = "normal", stepVersion = 0, requestId = Guid.NewGuid(), orderIds = new[] { new { id = Guid.NewGuid() } } },
+                         "invalid-request"),
+                 })
+        {
+            var invalid = await PostDecideAsync(kit.Client, Guid.NewGuid(), body, Kit.WpfUserAgent);
+            invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest, title);
+            (await TitleAsync(invalid)).Should().Be(title, "gövde adımdan önce sınanır");
+        }
+
+        var stale = await PostDecideAsync(kit.Client, owned,
+            new { decision = "hold", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() }, Kit.WpfUserAgent);
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await ProblemAsync(stale)).Should().Be(("stale", "Bilgi değişti; listeyi yenileyin."));
+        var (offStep, _, _) = await DecideStepAsync(kit, customer);
+        await RunnerSeed.SetModeAsync(kit, SalesSyncMode.Off);
+        var modeOff = await PostDecideAsync(kit.Client, offStep,
+            new { decision = "hold", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() }, Kit.WpfUserAgent);
+        modeOff.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await ProblemAsync(modeOff)).Should().Be(("mode-off", "Satış senkronu kapalı; 'Elle gir' kullanın."));
+
+        var stranger = await BankKitAsync();
+        var (foreign, _, _) = await DecideStepAsync(stranger, await CustomerAsync(stranger, NewUsername()));
+        var (bankless, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        foreach (var (client, stepId, why) in new[]
+                 {
+                     (bankless, owned, "banka lisansı yok"), (kit.Client, foreign, "başka kiracının adımı"),
+                     (kit.Client, Guid.NewGuid(), "bilinmeyen adım"),
+                 })
+            (await PostDecideAsync(client, stepId,
+                    new { decision = "hold", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() }, Kit.WpfUserAgent))
+                .StatusCode.Should().Be(HttpStatusCode.NotFound, why);
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>"Evet"in sonucu: hareket, ödeme ve doğan adımlar (müşteri satırına göre).</summary>
@@ -725,6 +822,43 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", doc.RootElement.GetProperty("token").GetString());
         return client;
+    }
+
+    /// <summary>Kendi ödemesiyle seçimsiz bağlı adım (<c>BoundNeedsDecision(OrdersChanged)</c>, jeton 0): devredilmiş yayında iki 100'lük
+    /// sipariş adımın kurduğu bağla yeni bir dosyada (sürüm 1, <c>Pending</c>, 200); adım, dosya ve ödeme.</summary>
+    private static async Task<(Guid Step, Guid File, Guid Payment)> DecideStepAsync(Kit kit, Guid customer)
+    {
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var orders = new List<Order>();
+        for (var i = 0; i < 2; i++) orders.Add(await RunnerSeed.OrderAsync(kit, session, Hex(customer), 100m));
+        var payment = await RunnerSeed.PaymentAsync(kit, 200m);
+        var step = await RunnerSeed.BoundStepAsync(kit, payment, Hex(customer), Guid.NewGuid(), orders, DateTimeOffset.UtcNow.AddHours(-1));
+        var file = (await kit.OrderAsync(orders[0].Id)).ShipmentId!.Value;
+        await kit.WithDbAsync(async db =>
+        {
+            var tracked = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == step);
+            (tracked.State, tracked.Reason, tracked.NextAttemptAt) =
+                (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.OrdersChanged, null);
+            (await db.Shipments.SingleAsync(s => s.Id == file)).CumulativeAmount = 200m;
+        });
+        return (step, file, payment);
+    }
+
+    /// <summary><c>decide</c> ucuna gövdeyi gönderir; User-Agent verilirse onunla (WPF sürümü sahibin yüzeyini <c>Wpf</c> yapar).</summary>
+    private static async Task<HttpResponseMessage> PostDecideAsync(HttpClient client, Guid stepId, object body, string? userAgent)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{Route}/{stepId}/decide")
+        {
+            Content = JsonContent.Create(body, body.GetType()),
+        };
+        if (userAgent is not null) request.Headers.UserAgent.ParseAdd(userAgent);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<(string? Title, string? Detail)> ProblemAsync(HttpResponseMessage resp)
+    {
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return (doc.RootElement.GetProperty("title").GetString(), doc.RootElement.GetProperty("detail").GetString());
     }
 
     private static async Task<ShippingStepListDto> ListAsync(HttpClient client, string query = "?state=pending")

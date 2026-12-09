@@ -390,6 +390,10 @@ public class Program
         // Soruların hâline bakmaz (üç hâlde açık): BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepReader>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepCandidates>();
+        // Masaüstünün kargo kararı ve sipariş seçimi (spec 2026-10-10 §4.6.2, §6 decide; S3d Görev 11): adımın satırının ship kilidi
+        // altında kümeyi bağlar ve kararı uygular (koşucunun çekirdekleriyle, komut hattı dışında), commit sonrası tetik ve etiket.
+        // Soruların hâline bakmaz (üç hâlde açık): BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepDecisionService>();
         // Havale listesi ve sayacı (spec 2026-10-10 §6, §8; S3a): panel ucu ve sales/state okur, liste okuma denetimini yazar.
         // BankHasher İSTEMEZ: anahtarsız modülde sayaç durdurulmuş ya da kapalı döner, sales/state düşmez.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferReader>();
