@@ -40,7 +40,7 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// kaynaklıdır: bankadan onaylanan ödemeler (<c>Payment</c>: <c>Approved</c> ∧ <c>BankHuman</c>/<c>BankAuto</c>; hareketi silinmiş
 /// olan da, yalnız ödeme alanlarıyla) ve dekonta bağlı kapanan havaleler (<c>ClosedByReceipt</c>). Onaylananlar'ın ödeme alanları
 /// sondadır, elle eşlemenin müşterisi (<c>manualCustomer</c>) önerinin (<c>proposal</c>) ardındadır (P1 ve B-W1 alanları sırayla
-/// okumaz; S3d sona <c>shipmentReason</c> ve <c>shipmentDifference</c> ekler).</summary>
+/// okumaz); en sondaki kargo nedeni ve farkı (<c>shipmentReason</c>, <c>shipmentDifference</c>) S3d'nindir (S3d planı Görev 12).</summary>
 /// <param name="Id">Banka hareketi (<c>BankTransactionId</c>); karar uçlarının <c>{id}</c>'si. Hareketi silinmiş banka ödemesinde de
 /// hareketin Id'si (FK'sız; geri alma onunla çağrılır, §11.2).</param>
 /// <param name="DecisionRevision">Karar jetonu (§3): mutasyon istekleri bunu taşır. Yalnız hareketi silinmiş banka ödemesinde boş
@@ -76,9 +76,19 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// dekontun müşterisi bilinmiyorsa boş; öbür listelerde boş.</param>
 /// <param name="TransactionDeleted">Banka hareketi silindi ("banka hareketi silindi"; saklama işi, hesap reddi, "Kaldır ve sil"):
 /// öğe yalnız ödeme alanlarıyla döner, geri alma revizyonsuz çağrılır (§6, §11.2).</param>
-/// <param name="ShipmentState">Onaylananlar'da ödemenin kargo adımlarının en acilinin hâli, küçük harf (karar bekleyen
-/// <c>needsdecision</c>/<c>boundneedsdecision</c> &gt; <c>waiting</c> &gt; <c>reverting</c> &gt; <c>bound</c> &gt; <c>closed</c>); adım
-/// yoksa ve öbür listelerde boş.</param>
+/// <param name="ShipmentState">Onaylananlar'da ödemenin kargo adımlarının en acilinin hâli, küçük harf (S3d planı Karar 28,
+/// <c>PaymentShipmentStepRules.MostUrgent</c>: karar bekleyen <c>needsdecision</c>/<c>boundneedsdecision</c> &gt; <c>modeoff</c> ya da
+/// <c>retryexhausted</c> nedeniyle duran &gt; canlı yayının devrini bekleyen (<c>sessionlive</c>) &gt; <c>waiting</c> &gt;
+/// <c>reverting</c> &gt; <c>bound</c> &gt; <c>closed</c>); adım yoksa ve öbür listelerde boş.</param>
+/// <param name="ShipmentReason">Aynı adımın nedeni, küçük harf (<c>sessionlive</c>: "yayın devredilince bağlanacak", <c>modeoff</c>,
+/// <c>retryexhausted</c>, <c>shortage</c>, <c>recipientpays</c>, <c>ordersetunknown</c>, <c>orderschanged</c>, <c>nothingtobind</c>,
+/// <c>threshold</c>); adım nedensizse, adım yoksa ve öbür listelerde boş (S3d planı Görev 12).</param>
+/// <param name="ShipmentDifference">Onaylananlar'da kart kararının farkı, ödeme düzeyinde (S3d planı Karar 21 a; S5'e kadar "X ₺ fark,
+/// bakiyeye yazılmadı"): ödemenin canlı adımlarının <c>shownDifference</c> taşıyan en yeni <c>ShipmentDecided</c> olayından (ödeme − bu
+/// ödemenin geri alınmamış tahsisleri − kartlarda seçilip bu tahsislerin kayıtlarında olmayan siparişlerin borcu). Kart kararı yoksa,
+/// fark 0 ise ya da ödemenin seçimli nedenle karar bekleyen adımı varken (IG ve TT kartı ayrı kararlanır) boş; sonraki eşik ya da
+/// seçimsiz karar onu değiştirmez. Tahsisin emdiği para burada görünmez: tek sinyal istek satırının eksi kalanıdır ("X ₺ fazla ödenmiş
+/// görünüyor", tasarım §18.10); öbür listelerde boş.</param>
 public sealed record BankTransferItem(
     Guid Id,
     int? DecisionRevision,
@@ -101,7 +111,9 @@ public sealed record BankTransferItem(
     Guid? PaymentId,
     BankCustomerRef? Customer,
     bool TransactionDeleted,
-    string? ShipmentState);
+    string? ShipmentState,
+    string? ShipmentReason,
+    decimal? ShipmentDifference);
 
 /// <summary>Sorma nedeni: kod (<c>BankAskReason</c>, küçük harf) ve metin (§5.2; panel ve WPF aynı metni gösterir).</summary>
 public sealed record BankAskReasonDto(string Code, string Text);

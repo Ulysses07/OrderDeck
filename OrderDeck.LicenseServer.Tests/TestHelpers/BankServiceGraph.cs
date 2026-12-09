@@ -43,7 +43,7 @@ internal static class BankServiceGraph
         var expectations = new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bankOptions);
         var effects = new PaymentDecisionEffects(db, push ?? new RecordingNotificationSender(),
             new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance), NullLogger<PaymentDecisionEffects>.Instance);
-        var reader = new BankTransferReader(db, matcher, traces, expectations, bankOptions);
+        var reader = new BankTransferReader(db, matcher, traces, expectations, bankOptions, NullLogger<BankTransferReader>.Instance);
         var trigger = new ShippingStepTrigger(jobs ?? new BackgroundJobClient(new MemoryStorage()),
             NullLogger<ShippingStepTrigger>.Instance);
         var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,

@@ -556,7 +556,7 @@ public sealed class LicensesSalesControllerTests
                 services.AddScoped(sp => new BankTransferReader(
                     sp.GetRequiredService<LicenseDbContext>(), sp.GetRequiredService<PaymentMatcher>(),
                     sp.GetRequiredService<BankPaymentTraces>(), sp.GetRequiredService<PaymentExpectationReader>(),
-                    new BrokenBankOptions()));
+                    new BrokenBankOptions(), sp.GetRequiredService<ILogger<BankTransferReader>>()));
             });
         }
     }

@@ -339,7 +339,7 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
             var candidates = await new ShippingStepCandidates(db, new ShipmentAmountDeriver(db), new SessionReleaser(db), ids, people,
                 expectations).ReadAsync(_license, _card, ct);
             var count = await new BankTransferReader(db, new PaymentMatcher(db, bank, NullLogger<PaymentMatcher>.Instance), traces,
-                expectations, bank).CountAsync(_license, staff: false, _now, ct);
+                expectations, bank, NullLogger<BankTransferReader>.Instance).CountAsync(_license, staff: false, _now, ct);
             var cardRead = (await expectations.ReadAsync(_license, _a, 0m, _now, ct)).Allocation
                 .Select(a => (a.RecordId, a.Remaining))
                 .ToList();
