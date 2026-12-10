@@ -101,7 +101,10 @@ public sealed class PaymentShipmentStep
 
     /// <summary>Son kart kararı (<c>decide</c>; S3d planı Karar 13): <c>Waiting</c> adımda saklı karardır (yayın
     /// devredilmeden verilmiş; koşucu devirde bir kez uygular, yeniden sormaz; <c>Shortage</c> kalkınca ya da yeniden
-    /// sorulunca düşer, Karar 19), <c>Bound</c>/<c>BoundNeedsDecision</c>'da uygulanmış karardır.</summary>
+    /// sorulunca düşer, Karar 19), <c>Bound</c>/<c>BoundNeedsDecision</c>'da uygulanmış karardır. İstisna kalansız kargolanmış
+    /// dosyadır: <c>decide</c> adımı <c>Bound</c> yapar (200 <c>shipped</c>) ama kararı bu alana yazmaz (kontrolcü notu v;
+    /// <c>ShippingStepDecisionService</c> özeti), alan önceki değerini (uygulanmış karar ya da boş) korur: uygulanmamış karar
+    /// uygulanmış okunmaz.</summary>
     public PaymentShipmentStepDecision? Decision { get; set; }
 
     /// <summary>Son karar isteğinin kimliği: yinelenen istek aynı sonucu alır.</summary>

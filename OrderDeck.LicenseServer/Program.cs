@@ -380,8 +380,9 @@ public class Program
         // onayı) kalkar, geri almada yeniden sorulur, koşucu saklı kararı uygulamadan önce ve 5 dakikalık iş kalanı yeniden okur. Karar
         // servisi, koşucu ve iş kullanır; kaydetmez. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShortageTracker>();
-        // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-4/5, §14; S3d): vadesi gelen adımları koşucuya
-        // verir, kapanmış dosyada karar sorusunu kaldırır, bir günü geçen adımı yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.
+        // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-3/4/5, §14; S3d): vadesi gelen adımları koşucuya
+        // verir, kapanmış dosyada karar sorusunu ve kalanı kapanan Shortage sorusunu (Karar 19) kaldırır, bir günü geçen adımı
+        // yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.
         // Commit sonrası tetik (S3d Karar 7) adımları Hangfire kuyruğuna alır; alamazsa log, iş telafi eder. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PaymentShipmentStepJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShippingStepTrigger>();
@@ -1455,12 +1456,13 @@ public class Program
     }
 
     /// <summary>
-    /// Kargo adımının Hangfire takvimi (banka havalesi spec'i 2026-10-10 §4.6.1-4/5, §14 "Gözlem", §2.7; S3d planı Görev 7, Karar 25,
-    /// 26; saatler UTC).
+    /// Kargo adımının Hangfire takvimi (banka havalesi spec'i 2026-10-10 §4.6.1-3/4/5, §14 "Gözlem", §2.7; S3d planı Görev 7, 9,
+    /// Karar 19, 25, 26; saatler UTC).
     /// <para><c>shipping-steps</c> 5 dakikada bir, dakika 1, 6, 11, … 56'da (<c>1-59/5</c>): 5 dakikalık ızgaranın (obifin-poll,
     /// SMS ve İYS işleri) ve saatlik :02, :07, :13, :25 işlerinin dışında; günlük işlerin dakikalarına da (03:00–03:50, 04:xx, 05:17)
     /// denk gelmez. Commit sonrası tetiğin kaçırdığı, yayın devrini bekleyen (sıradaki deneme +4 dk: bir sonraki tıkta vadeli, S3d Karar
-    /// 8), mod Off'ta bekleyen, deneme sınırı aşılmış ve geri alınan adımları ve kapanmış dosyadaki karar sorusunu işler.</para>
+    /// 8), mod Off'ta bekleyen, deneme sınırı aşılmış ve geri alınan adımları, kapanmış dosyadaki karar sorusunu ve kalanı kapanan
+    /// <c>Shortage</c> sorusunu (Karar 19; kalkıp <c>Waiting</c>'e dönen adım aynı tıkın vadeli taramasına girer) işler.</para>
     /// <para><c>shipping-steps-alert</c> günde bir, 05:23'te: yayın penceresi (TR 20:00–01:00) dışında, 05:17 hizmet sonu silmesinden
     /// sonra; 05:20/05:25 ızgarasına ve 05:21/05:26 kargo tıklarına denk gelmez. Bir günü geçen adımı yöneticiye yazar (Karar 25).</para>
     /// <para>Kayıt banka anahtarından ve soru bayrağından bağımsızdır (<see cref="ScheduleBankJobs"/>'ın anahtar dalının dışında; §2.7):

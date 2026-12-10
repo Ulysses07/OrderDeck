@@ -40,7 +40,8 @@ public enum StepRunOutcome
     Bound,
 
     /// <summary>Adım karar bekliyor: <c>NeedsDecision</c> (<c>NothingToBind</c>) ya da <c>BoundNeedsDecision</c>
-    /// (<c>OrdersChanged</c>, <c>Threshold</c>).</summary>
+    /// (<c>OrdersChanged</c>, <c>Threshold</c>, <c>RecipientPays</c>: <c>Shortage</c>'a verilmiş saklı karar kalan kapandığı için
+    /// düştüğünde, açık dosyada alıcı-öder sorusu; <see cref="ShortageTracker.AsksRecipientPaysAsync"/>, S3d Karar 19).</summary>
     NeedsDecision,
 
     /// <summary>Geri alınan onayın adımı kapandı: bağı çözüldü, devredildi ya da kargolanmış dosyada kaldı; kararı dokunulmamış
