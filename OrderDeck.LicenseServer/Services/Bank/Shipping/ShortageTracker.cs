@@ -115,8 +115,15 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// devriyle tek yüklem: <see cref="ShippingStepBinding.BondTargetRows"/>) arasında onay fiyatı min(güncel fiyat, istek fiyatı)'ndan küçük
 /// olan yoksa tavan yoktur; varsa en küçük aday onay fiyatıyla okunan sayılan_min eşiğin altına inmiyorsa, istekte ücret istenmişse ya
 /// da ücret B okumasında zaten doğmuşsa ("inmek" eşiği geçmektir: devir ücreti ikinci kez doğurmaz, etkin tutar en çok etkin_B olur)
-/// yine yoktur; iniyorsa tavan min(istenen, max(etkin_B, eşik + ücret − bakiyeden))'dir. Böylece −100 → −20 sorulmaz (aday sayılanı
-/// düşürmez ya da ücret zaten doğmuş), ücretsiz istekte ücret doğurabilen devir sorulur. Birimler her okumada o okumanın kendi
+/// yine yoktur; iniyorsa tavan min(istenen, max(etkin_B, min(eşik, sayılan_B − δ_min) + ücret − bakiyeden))'dir (kontrolcü kararı 13).
+/// Devir sayılanı sürekli değil ayrık adımlarla düşürür: devirli sipariş B okumasındaki sayılanından (m_o: okuyucunun kuralıyla min(güncel
+/// fiyat, istek fiyatı) ve canlı adımların bağlı satırlarının onay fiyatları) küçük bir aday onay fiyatına iner; δ_min, birimin
+/// temsilcisindeki devirli siparişlerde en küçük m_o − (m_o'dan küçük en büyük aday onay fiyatı)'dır. Ücret yalnız gerçek sayılan eşiğin
+/// altına inince doğar, gerçek sayılan ancak bir siparişin bir adaya inmesiyle düşer: ücretin doğduğu her sonuçta etkin tutar en çok
+/// min(eşik, sayılan_B − δ_min) + ücret − bakiyeden, doğmadığı sonuçta en çok etkin_B'dir. Tavan bu yüzden gerçek etkin tutarın üst
+/// sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz) ve eşik + ücret − bakiyeden'i aşmaz; δ_min ücretten küçük değilse etkin_B'dir.
+/// Böylece −100 → −20 sorulmaz (aday sayılanı düşürmez, ücret zaten doğmuş ya da en küçük düşüş ücretten küçük değil: 0 → −170 de),
+/// ücretsiz istekte ücret doğurabilen devir sorulur. Birimler her okumada o okumanın kendi
 /// birimlerinden anahtarla seçilir (okumalar ayrı deyimdir, arada kayıt kümesi değişebilir; öbür okumada olmayan birimde büyüme
 /// görülmez). Geri alınan ödemenin tahsis vermediği ama bağladığı birim (ödemenin o birimdeki temsilci kaydının bir siparişi geri
 /// alınacak adımın bağında; temsilci ödemenin seçimine bağlı olduğu için ödeme başına) de yargılanır, farkı 0'la: düz okumada kalanı 0
@@ -946,18 +953,29 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>
     /// Ücret tavanı, birim başına (sınıf özeti, "Yeniden sorma"; kontrolcü kararı 11 eki (iv): iki çürütücünün major'ı, tasarımın
-    /// tavanının daraltılmışı). Devir sayılanı yalnız düşürür; etkin tutarı B'ninkinin üstüne yalnız ücret doğumu çıkarır. Temsilcisinde
-    /// devir bekleyen siparişin Karar 14 adayları (<see cref="ShippingStepBinding.BondTargetRows"/>: canlı adımın <c>Excluded</c> olmayan,
-    /// siparişin bugünkü bağını taşımayan satırı, ödeme süzgeçsiz, geri alınacak adımlar hariç; koşucunun devriyle tek yüklem) arasında
-    /// onay fiyatı min(güncel fiyat, istek fiyatı)'ndan küçük olan yoksa tavan yok (devir sayılanı düşürmez). Varsa sayılan_min, B
-    /// bindirmesine siparişin en küçük aday onay fiyatıyla yer tutucu bağlı satır eklenerek okunur (okuyucunun tek kuralı); istekte ücret
-    /// istenmişse ya da sayılan_min eşiğin altına inmiyorsa (o okumada ücret doğmuyor) tavan yok; iniyorsa tavan = min(istenen,
-    /// max(etkin_B, eşik + ücret − bakiyeden)): gerçek sayılan B ile sayılan_min arasındadır, ücret doğduğunda etkin tutar eşiğin hemen
-    /// altındaki sayılanınkini aşamaz. "İniyorsa" eşiği geçmektir: B okumasında ücret zaten doğmuşsa (temsilcinin ücreti 0'dan büyük:
-    /// sayılan_B eşiğin altında) tavan yok; devir sayılanı yalnız düşürür, ücret ikinci kez doğmaz, gerçek etkin tutar en çok etkin_B'dir
-    /// (o da B okumasında sınandı). Tavan orada eşik + ücret − bakiyeden'i, yani etkin_B'nin üstünü okur, fazla ödemiş müşteriye sahte
-    /// soru doğururdu (Karar 19: −100 → −20 eksik değildir; kontrolcü kararı 11 incelemesi). Birimler anahtarla, her okumanın kendi
-    /// birimleriyle (<see cref="UnitsIn"/>). Hacim: yalnız devirli birimde, adaylar ve siparişler (parçalı) ve en çok bir okuma.
+    /// tavanının daraltılmışı; kontrolcü kararı 13: en küçük olası düşüş). Devir sayılanı yalnız düşürür; etkin tutarı B'ninkinin üstüne
+    /// yalnız ücret doğumu çıkarır. Temsilcisinde devir bekleyen siparişin Karar 14 adayları
+    /// (<see cref="ShippingStepBinding.BondTargetRows"/>: canlı adımın <c>Excluded</c> olmayan, siparişin bugünkü bağını taşımayan satırı,
+    /// ödeme süzgeçsiz, geri alınacak adımlar hariç; koşucunun devriyle tek yüklem) arasında onay fiyatı min(güncel fiyat, istek
+    /// fiyatı)'ndan küçük olan yoksa tavan yok (devir sayılanı düşürmez). Varsa sayılan_min, B bindirmesine siparişin en küçük aday onay
+    /// fiyatıyla yer tutucu bağlı satır eklenerek okunur (okuyucunun tek kuralı); istekte ücret istenmişse ya da sayılan_min eşiğin altına
+    /// inmiyorsa (o okumada ücret doğmuyor) tavan yok; iniyorsa tavan = min(istenen, max(etkin_B, min(eşik, sayılan_B − δ_min) + ücret −
+    /// bakiyeden)). Gerçek sayılan B ile sayılan_min arasında sürekli değer almaz: her devirli sipariş ya B okumasındaki sayılanında (m_o)
+    /// kalır ya da bir adayın onay fiyatına iner, düşüşü en az m_o − (m_o'dan küçük en büyük aday onay fiyatı)'dır; δ_min bunların birimin
+    /// temsilcisindeki en küçüğüdür (<see cref="SmallestDrop"/>). Ücret yalnız gerçek sayılan eşiğin altına inince doğar: ücretin doğduğu
+    /// her sonuçta gerçek sayılan eşiğin altında ve en çok sayılan_B − δ_min'dir, etkin tutar tavanı aşamaz; doğmadığı sonuçta etkin tutar
+    /// en çok etkin_B'dir. Tavan gerçek etkin tutarın üst sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz) ve eşik + ücret − bakiyeden'i
+    /// aşmaz; δ_min ücretten küçük değilse etkin_B'dir, hiçbir sipariş m_o'sunun altına inemiyorsa tavan yok. m_o okuyucunun kuralıyladır
+    /// (Karar 8e): min(güncel fiyat, istek fiyatı) ve geri alınacak adımların dışındaki canlı adımların bağ alanları dolu satırlarının onay
+    /// fiyatları, <c>Excluded</c> dahil (okuyucu ona bakmaz; aday sorgusu onu dışarıda bıraktığı için ayrı sorgu). Bayat bağlı satırı yok
+    /// sayan m_o düşüşü büyük okur, tavanı gerçek etkin tutarın altına indirir, soru kaybolurdu. sayılan_B = etkin_B + bakiyeden: B'de
+    /// ücret 0 iken etkin_B = min(istenen, sayılan_B − bakiyeden); istenene takılmışsa tavan zaten istenendir. "İniyorsa" eşiği geçmektir:
+    /// B okumasında ücret zaten doğmuşsa (temsilcinin ücreti 0'dan büyük: sayılan_B eşiğin altında) tavan yok; devir sayılanı yalnız
+    /// düşürür, ücret ikinci kez doğmaz, gerçek etkin tutar en çok etkin_B'dir (o da B okumasında sınandı). Tavan orada etkin_B'nin üstünü
+    /// okuyabilir (sayılan_B = etkin_B + bakiyeden yalnız B'de ücret 0 iken tutar), fazla ödemiş müşteriye sahte soru doğururdu (Karar 19:
+    /// −100 → −20 eksik değildir; kontrolcü kararı 11 incelemesi). Birimler anahtarla, her okumanın kendi birimleriyle
+    /// (<see cref="UnitsIn"/>). Hacim: yalnız devirli birimde, adaylar ve siparişler, tavan adayı varsa bağlı satırlar (parçalı) ve en çok
+    /// bir okuma.
     /// </summary>
     private async Task<IReadOnlyDictionary<string, decimal>> CeilingsAsync(Guid licenseId, Reading plain, Reading b,
         IReadOnlySet<string> keys, IReadOnlySet<Guid> held, ExpectationStepOverlay reverted,
@@ -983,22 +1001,44 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                          .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id))
                          .ToListAsync(ct))
                 orders[order.Id] = order;
-        var lowest = new Dictionary<Guid, decimal>();
+        // Karar 14 adaylarının onay fiyatları, sipariş başına (en küçüğü sayılan_min'e, hepsi δ_min'e; kontrolcü kararı 13).
+        var candidates = new Dictionary<Guid, List<decimal>>();
         foreach (var chunk in orders.Keys.Chunk(ShippingStepCandidates.LoadChunk))
             foreach (var row in await ShippingStepBinding.BondTargetRows(db.PaymentShipmentStepOrders.AsNoTracking(), licenseId, chunk,
                                  revertingSteps)
                              .Select(o => new { o.OrderId, o.PriceAtApproval, o.BoundShipmentId, o.BoundSetAt })
                              .ToListAsync(ct))
                 if (ShippingStepBinding.IsBondTarget(row.BoundShipmentId, row.BoundSetAt, orders[row.OrderId]))
-                    lowest[row.OrderId] = lowest.TryGetValue(row.OrderId, out var other)
-                        ? Math.Min(other, row.PriceAtApproval)
-                        : row.PriceAtApproval;
+                {
+                    if (!candidates.TryGetValue(row.OrderId, out var prices)) candidates[row.OrderId] = prices = [];
+                    prices.Add(row.PriceAtApproval);
+                }
+        var lowest = candidates.ToDictionary(kv => kv.Key, kv => kv.Value.Min());
         var lowering = feeless
             .Where(u => b.Person.Facts[u.Representative].Record.Orders.Any(o =>
                 held.Contains(o.OrderId) && o.PriceAtRequest is { } atRequest && lowest.TryGetValue(o.OrderId, out var candidate)
                 && orders.TryGetValue(o.OrderId, out var order) && candidate < Math.Min(order.Price, atRequest)))
             .ToDictionary(u => u.Key, StringComparer.Ordinal);
         if (lowering.Count == 0) return ceilings;
+
+        // m_o'nun bağlı satırları (okuyucunun kuralı, Karar 8e): geri alınacak adımların dışındaki canlı adımların bağ alanları dolu
+        // satırları, Excluded dahil (okuyucu ona bakmaz; aday sorgusu onu dışarıda bırakır). Sipariş başına en küçük onay fiyatı.
+        var except = revertingSteps.ToArray();
+        var bound = new Dictionary<Guid, decimal>();
+        foreach (var chunk in orders.Keys.Chunk(ShippingStepCandidates.LoadChunk))
+            foreach (var row in await db.PaymentShipmentStepOrders.AsNoTracking()
+                         .Where(o => o.LicenseId == licenseId && chunk.Contains(o.OrderId) && !except.Contains(o.StepId)
+                                     && o.BoundShipmentId != null && o.BoundSetAt != null
+                                     && o.Step.State != PaymentShipmentStepState.Reverting
+                                     && o.Step.State != PaymentShipmentStepState.Closed)
+                         .Select(o => new { o.OrderId, o.PriceAtApproval })
+                         .ToListAsync(ct))
+                bound[row.OrderId] = bound.TryGetValue(row.OrderId, out var other)
+                    ? Math.Min(other, row.PriceAtApproval)
+                    : row.PriceAtApproval;
+        var drops = lowering.ToDictionary(kv => kv.Key,
+            kv => SmallestDrop(b.Person.Facts[kv.Value.Representative].Record, held, orders, candidates, bound),
+            StringComparer.Ordinal);
 
         var least = await ForwardAsync(plain, licenseId, new ExpectationStepOverlay(reverted.StepIds,
             [
@@ -1015,10 +1055,47 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                 || record.ShippingThresholdAtRequest is not { } threshold
                 || RowOf(b.Person, lowering[u.Key]).Effective is not { } effective)
                 continue;
-            ceilings[u.Key] = Math.Min(asked, Math.Max(effective, threshold + fee - (total - asked)));
+            // Hiçbir devirli sipariş B'deki sayılanının altına inemiyorsa devir ücret doğuramaz: etkin tutar en çok etkin_B (B okumasında
+            // sınandı). B'de ücret 0: etkin_B = min(istenen, sayılan_B − bakiyeden); istenene takılmamışsa sayılan_B = etkin_B +
+            // bakiyeden, takılmışsa tavan zaten istenendir (iç terim sonucu değiştirmez).
+            if (drops[u.Key] is not { } drop) continue;
+            var fromBalance = total - asked;
+            ceilings[u.Key] = Math.Min(asked,
+                Math.Max(effective, Math.Min(threshold, effective + fromBalance - drop) + fee - fromBalance));
         }
 
         return ceilings;
+    }
+
+    /// <summary>
+    /// Birimin en küçük olası devir düşüşü (δ_min; <see cref="CeilingsAsync"/>, kontrolcü kararı 13): temsilci kaydın devir bekleyen
+    /// siparişlerinden Karar 14 adayı B okumasındaki sayılanının (m_o) altında olanlarda en küçük m_o − (m_o'dan küçük en büyük aday onay
+    /// fiyatı). Devir bir siparişi en çok bir adayın onay fiyatına indirir (sayılan o fiyatla m_o'nun küçüğüdür): sayılanı düşüren her
+    /// devir onu en az bu kadar düşürür. m_o okuyucunun kuralıyla (Karar 8e): min(güncel fiyat, istek fiyatı) ve
+    /// <paramref name="bound"/>'daki bağlı satırların onay fiyatı. Hiçbir sipariş düşemiyorsa boş. Kümede gerçekte düşemeyen sipariş
+    /// kalırsa (okumalar ayrı deyimdir, arada iptal edilmiş olabilir) en küçüğü yalnız küçültür: tavan büyür, temkinli yön.
+    /// </summary>
+    /// <param name="record">Birimin B okumasındaki temsilci kaydı.</param>
+    /// <param name="held">Devir bekleyen siparişler.</param>
+    /// <param name="orders">Siparişlerin bugünkü hâli.</param>
+    /// <param name="candidates">Karar 14 adaylarının onay fiyatları, sipariş başına.</param>
+    /// <param name="bound">Canlı adımların bağlı satırlarının en küçük onay fiyatı, sipariş başına (geri alınacak adımlar hariç).</param>
+    private static decimal? SmallestDrop(ExpectationRecord record, IReadOnlySet<Guid> held, IReadOnlyDictionary<Guid, Order> orders,
+        IReadOnlyDictionary<Guid, List<decimal>> candidates, IReadOnlyDictionary<Guid, decimal> bound)
+    {
+        decimal? smallest = null;
+        foreach (var line in record.Orders)
+        {
+            if (!held.Contains(line.OrderId) || line.PriceAtRequest is not { } atRequest
+                || !orders.TryGetValue(line.OrderId, out var order) || !candidates.TryGetValue(line.OrderId, out var prices))
+                continue;
+            var counted = Math.Min(order.Price, atRequest);
+            if (bound.TryGetValue(line.OrderId, out var approval)) counted = Math.Min(counted, approval);
+            if (prices.Where(p => p < counted).Select(p => (decimal?)p).Max() is not { } nearest) continue;
+            smallest = Math.Min(smallest ?? decimal.MaxValue, counted - nearest);
+        }
+
+        return smallest;
     }
 
     /// <summary>Geri alınacak adımların bindirmesi (yeniden sormanın B okuması; kontrolcü kararı 11 eki (iv)): bütün satırları (bağlı ve

@@ -633,10 +633,11 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     /// <summary>
     /// Yeniden sormanın devir sorguları SQL Server'da çevrilir ve karar verir (S3d kontrolcü kararı 11 eki (iv); E1'in eşi): geri
     /// alınacak adımları taşıyan devir görüntüleri, B okumasının bindirme satırları, B-öngörülü okuma (bekleyen bağla birleşik bindirme),
-    /// Karar 14 adaylarının koşucuyla ortak yüklemi ve ücret tavanının sayılan_min okuması (adımsız yer tutucu satır). Verisi
+    /// Karar 14 adaylarının koşucuyla ortak yüklemi, ücret tavanının sayılan_min okuması (adımsız yer tutucu satır) ve en küçük düşüşün
+    /// bağlı satır sorgusu (kontrolcü kararı 13). Verisi
     /// <c>ShortageTrackerTests.Yeniden_sormada_ucretsiz_istekte_devir_ucret_dogurabiliyorsa_sorar</c>'ınki: ücretsiz istek (4 IG + 2 TT ×
     /// 100, bir IG iptal, eşik 500), X'in TT adımı TT siparişlerini onay fiyatı 100 ile bağlamış, P'nin TT satırları onay fiyatı 80
-    /// (bağsız), tahsisler P 500 + X 20. X'in onayı geri alınınca (izleyiciye doğrudan, karar servisinin sırasıyla) tavanın kalanı 80:
+    /// (bağsız), tahsisler P 500 + X 20. X'in onayı geri alınınca (izleyiciye doğrudan, karar servisinin sırasıyla) tavanın kalanı 60:
     /// P'nin iki adımı <c>Shortage</c> ile sorulur, X'in adımı <c>Reverting</c>.
     /// </summary>
     [Fact]
@@ -655,7 +656,7 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
             var asked = await RunnerSeed.LoadStepAsync(_kit, stepId);
             (asked.State, asked.Reason).Should().Be(
                 (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage),
-                "tavanın kalanı 80: devir ürünleri eşiğin altına indirip ücret doğurabilir");
+                "tavanın kalanı 60: devir ürünleri eşiğin altına indirip ücret doğurabilir");
             (await CausesAsync(stepId)).Should().Equal(ShortageTracker.ReopenedCause);
         }
         (await RunnerSeed.LoadStepAsync(_kit, xStep)).State.Should().Be(PaymentShipmentStepState.Reverting);
