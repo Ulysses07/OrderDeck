@@ -502,6 +502,73 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     }
 
     /// <summary>
+    /// Onaydan sonraki iptalin satırının kaydı birime bağlanamıyorsa kalan bilinmez, sorulur (Karar 21 b'nin temkinli dalı; bütün dal
+    /// düzeltmesinin doğruluk incelemesi, bulgu 4): <see cref="Onaydan_sonra_iptal"/>'in "kalan 0" verisi (3×100 + 80, 280 ödendi,
+    /// adımın doğuşundan sonra bir iptal; kaydın kalanı okunabilseydi 0, sorulmazdı). (okunmayan kayıt) kayıt 30 gün önce, kişinin
+    /// <see cref="PaymentExpectationReader.MaxScopes"/> yeni kapsamı onu okuyucunun sınırı dışına iter: kayıt da kapsamı da okumada yok,
+    /// birim kuralı (<c>ShortageTracker.UnitMapAsync</c>) onu eşleyemez. (session: olmayan kayıt) kapsam <c>cumulative</c>: kayıt okumada
+    /// kendi birimiyle, kalanı 0, ama "Evet"in birim kuralı (<c>PaymentAllocationWriter.ConfirmUnits</c>) yalnız <c>session:</c> birimi
+    /// verir; eski kural (kaydın kendi tahsis satırı) sormazdı, birim kuralı bilinçli olarak sorar. İkisinde de
+    /// <c>BoundNeedsDecision(OrdersChanged)</c>, kalan bağlanır.
+    /// </summary>
+    [Theory]
+    [InlineData("okunmayan kayıt")]
+    [InlineData("session: olmayan kayıt")]
+    public async Task Onaydan_sonra_iptal_kaydi_birime_baglanamayan_satirda_sorar(string vaka)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = RunnerSeed.NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var now = DateTimeOffset.UtcNow;
+        var unread = vaka == "okunmayan kayıt";
+        var first = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var second = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var cancelled = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var record = await RunnerSeed.RequestAsync(kit, customer, session, [first, second, cancelled], fee: 80m,
+            unread ? now.AddDays(-30) : now.AddHours(-5));
+        if (!unread)
+            await kit.WithDbAsync(async db =>
+            {
+                var row = await db.PaymentRequestRecords.Include(r => r.Members).SingleAsync(r => r.Id == record);
+                row.ScopeKey = PaymentRequestRules.CumulativeScope;
+                foreach (var member in row.Members) member.ScopeKey = PaymentRequestRules.CumulativeScope;
+            });
+        var payment = await RunnerSeed.PaymentAsync(kit, 280m);
+        await RunnerSeed.AllocateAsync(kit, payment, record, 280m, unread ? now.AddDays(-29) : now.AddHours(-3));
+        var stepId = await RunnerSeed.StepAsync(kit, payment, customer,
+            [new(first.Id, 100m, record), new(second.Id, 100m, record), new(cancelled.Id, 100m, record)],
+            s => s.CreatedAt = s.StateChangedAt = now.AddHours(-2));
+        await RunnerSeed.CancelAsync(kit, cancelled.Id, now.AddHours(-1), stamped: true);
+        if (unread)
+            for (var i = 0; i < PaymentExpectationReader.MaxScopes; i++)
+                await RunnerSeed.RequestAsync(kit, customer, Guid.NewGuid(), [], fee: 0m, now.AddHours(-1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var read = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
+                kit.LicenseId, Guid.ParseExact(customer, "N"), 0m, DateTimeOffset.UtcNow, CancellationToken.None);
+            if (unread)
+                read.Allocation.Should().NotContain(r => r.RecordId == record, "ön koşul: kayıt okuyucunun sınırı dışında");
+            else
+                read.Allocation.Should().ContainSingle(r => r.RecordId == record).Which.Should().BeEquivalentTo(
+                    new { Session = false, Remaining = (decimal?)0m },
+                    "ön koşul: session: olmayan kayıt okumada, kendi kalanı 0 (eski kural sormazdı)");
+        }
+
+        var outcome = await RunAsync(stepId);
+
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrdersChanged),
+            $"{vaka}: kayıt birime bağlanamaz, kalan bilinmez: sorulur");
+        outcome.Should().Be(StepRunOutcome.NeedsDecision, vaka);
+        (await kit.OrderAsync(first.Id)).ShipmentId.Should().Be(step.ProposedShipmentId, $"{vaka}: kalan bağlanır");
+        (await kit.OrderAsync(second.Id)).ShipmentId.Should().Be(step.ProposedShipmentId, vaka);
+        (await kit.OrderAsync(cancelled.Id)).ShipmentId.Should().BeNull(vaka);
+        var bound = (await RunnerSeed.EventsAsync(kit, stepId)).Single(e => e.Action == BankDecisionActions.ShipmentBound);
+        RunnerSeed.BoundOf(bound).Dropped.Should().Equal(new Dictionary<string, int> { ["cancelled"] = 1 }, vaka);
+    }
+
+    /// <summary>
     /// Kümenin hepsi düşerse adım sessizce <c>Bound</c> olmaz (§4.6.1-5, §4.6.6-6): "Elle gir"in bağladığı küme ⇒
     /// <c>NeedsDecision(NothingToBind)</c>, bekleyen, sıradaki deneme yok. Tek istisna kalan ödemesi: siparişler aynı kişi×kapsamın başka
     /// canlı adımının kurduğu bağla bağlı ve bu ödemenin o kapsamın bir kaydına geri alınmamış tahsisi var ⇒ <c>Bound</c>. Tahsis geri

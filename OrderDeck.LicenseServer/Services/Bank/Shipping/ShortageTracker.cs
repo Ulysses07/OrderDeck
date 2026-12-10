@@ -123,7 +123,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// min(eşik, sayılan_B − δ_min) + ücret − bakiyeden, doğmadığı sonuçta en çok etkin_B'dir. Tavan bu yüzden gerçek etkin tutarın üst
 /// sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz) ve eşik + ücret − bakiyeden'i aşmaz; δ_min ücretten küçük değilse etkin_B'dir.
 /// Böylece −100 → −20 sorulmaz (aday sayılanı düşürmez, ücret zaten doğmuş ya da en küçük düşüş ücretten küçük değil: 0 → −170 de),
-/// ücretsiz istekte ücret doğurabilen devir sorulur. Birimler her okumada o okumanın kendi
+/// ücretsiz istekte ücret doğurabilen devir sorulur. Üst sınır gevşektir: en küçük düşüş ücretten küçük ama eşiği tek başına geçmiyorsa
+/// fazla ödemiş müşteriye sahte soru kalabilir ("Devir bekleyen bağ", "Bilinen boşluklar" (6)). Birimler her okumada o okumanın kendi
 /// birimlerinden anahtarla seçilir (okumalar ayrı deyimdir, arada kayıt kümesi değişebilir; öbür okumada olmayan birimde büyüme
 /// görülmez). Geri alınan ödemenin tahsis vermediği ama bağladığı birim (ödemenin o birimdeki temsilci kaydının bir siparişi geri
 /// alınacak adımın bağında; temsilci ödemenin seçimine bağlı olduğu için ödeme başına) de yargılanır, farkı 0'la: düz okumada kalanı 0
@@ -224,7 +225,21 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// devir kümesine girmez; D boşsa bugünkü kural düz okumayı kullanır. Karar 8e'nin onay fiyatı kuralı yalnız bağ alanlarının dolu ve
 /// adımın canlı olmasına bakar, bağ eşitliğine bakmaz: düz okuma o satırı canlı ve onay fiyatlı sayar, kayıttan sonra adım
 /// <c>Reverting</c> olur, onay fiyatı sayılmaz; onay fiyatı sayılandan küçükse etkin tutar büyür, soru kaybolabilir (yeniden soran yol
-/// yok). B okumasını bu satırlarla da tetiklemek kontrolcü kararı 11'in "D boşsa bugünkü kural"ını değiştirir.</para>
+/// yok). B okumasını bu satırlarla da tetiklemek kontrolcü kararı 11'in "D boşsa bugünkü kural"ını değiştirir. (5) Ücret tavanı B
+/// okumasından sonra ayrı deyimlerle okur (siparişler, bağlı satırlar, adaylar, sayılan_min okuması; <see cref="CeilingsAsync"/>). B
+/// okumasından sonra, aday sorgusundan önce commit eden devir (başka ödemenin geri alınan adımının koşusu; geri alma <c>ship</c>
+/// kilidi almaz) hedef satıra siparişin bağını yazar, satırı aday kümesinden çıkarır: B okuması devirden önceki sayılanı, aday
+/// sorgusu devrin düşüşünü görmez, tavan kurulmaz; ücretsiz istekte ücret doğuran devirde eksik ödemiş müşteri sorulmadan kalabilir
+/// (sormama yazımsızdır, jeton korumaz; yeniden soran yol yok). Bağlı satırlar adaylardan önce okunur: sonra okunsalardı pencere
+/// bağlı satır sorgusuna dek genişlerdi (arada commit eden devrin hedefi m_o'yu kendi onay fiyatına indirir, düşüşünü silerdi).
+/// Kapatmak B okumasını ve aday sorgusunu tek anlık görüntüye almayı ister (okuyucu çok deyimlidir). (6) Kontrolcü kararı 13'ün
+/// tavanı sahte soru yönünde gevşektir: δ_min eşiği tek başına geçmeyen bir düşüşten gelebilir. Örnek: m 300, adaylar {290, 100},
+/// sayılan_B 800, eşik 760, ücret 80, ödenen 800: δ_min 10, tavan min(eşik, 790) + 80 = 840, kalan 40, sorulur; oysa 290'a inen sipariş
+/// ücret doğurmaz (790, kalan −10), 100'e inen 680 olur (kalan −120), devirsiz 800 (kalan 0): hiçbir sonuçta eksik yok. Çok siparişte
+/// de aynıdır (A'nın düşüşü 20, B'ninki 250: yalnız A düşerse 780, ücret yok; B de düşerse en çok 550 + 80). Fazla ya da tam
+/// ödemiş müşteriye geçici <c>Shortage</c> kartı döner (Karar 19 sınıfı); devirden sonra 5 dakikalık iş kalanı kapanan soruyu
+/// kaldırır. Daraltma (ücretin doğduğu sonuçta toplam düşüş sayılan_B − eşik'ten büyüktür; sipariş başına bu sınırı aşan en küçük
+/// düşüş) kontrolcü kararı 13'ün formülünü değiştirir.</para>
 ///
 /// <para><b>Okuma sırası (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması jetonda düşer)").</b> Kaldırma kararının
 /// kalanı (bekleyen bağ sorgusu ve öngörülü okuma dahil) her yolda adım izlenerek yüklendikten (jeton) SONRA okunur: 5 dakikalık iş
@@ -973,9 +988,11 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// B okumasında ücret zaten doğmuşsa (temsilcinin ücreti 0'dan büyük: sayılan_B eşiğin altında) tavan yok; devir sayılanı yalnız
     /// düşürür, ücret ikinci kez doğmaz, gerçek etkin tutar en çok etkin_B'dir (o da B okumasında sınandı). Tavan orada etkin_B'nin üstünü
     /// okuyabilir (sayılan_B = etkin_B + bakiyeden yalnız B'de ücret 0 iken tutar), fazla ödemiş müşteriye sahte soru doğururdu (Karar 19:
-    /// −100 → −20 eksik değildir; kontrolcü kararı 11 incelemesi). Birimler anahtarla, her okumanın kendi birimleriyle
-    /// (<see cref="UnitsIn"/>). Hacim: yalnız devirli birimde, adaylar ve siparişler, tavan adayı varsa bağlı satırlar (parçalı) ve en çok
-    /// bir okuma.
+    /// −100 → −20 eksik değildir; kontrolcü kararı 11 incelemesi). Üst sınır sahte soru yönünde gevşek olabilir (δ_min eşiği tek başına
+    /// geçmeyen düşüşten gelir: sınıf özeti, "Bilinen boşluklar" (6)). Birimler anahtarla, her okumanın kendi birimleriyle
+    /// (<see cref="UnitsIn"/>). Sorgu sırası: siparişler, bağlı satırlar, adaylar, sayılan_min okuması; bağlı satırlar adaylardan önce,
+    /// arada commit eden devrin hedefi düşüşünü silmesin diye (açık pencere B okuması ile aday sorgusu arası: "Bilinen boşluklar" (5)).
+    /// Hacim: yalnız devirli birimde, siparişler, bağlı satırlar ve adaylar (parçalı), tavan adayı varsa en çok bir okuma.
     /// </summary>
     private async Task<IReadOnlyDictionary<string, decimal>> CeilingsAsync(Guid licenseId, Reading plain, Reading b,
         IReadOnlySet<string> keys, IReadOnlySet<Guid> held, ExpectationStepOverlay reverted,
@@ -1001,6 +1018,25 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                          .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id))
                          .ToListAsync(ct))
                 orders[order.Id] = order;
+        // m_o'nun bağlı satırları (okuyucunun kuralı, Karar 8e): geri alınacak adımların dışındaki canlı adımların bağ alanları dolu
+        // satırları, Excluded dahil (okuyucu ona bakmaz; aday sorgusu onu dışarıda bırakır). Sipariş başına en küçük onay fiyatı.
+        // Adaylardan ÖNCE okunur: devir (başka ödemenin geri alınan adımının koşusu; geri alma ship kilidi almaz) arada commit ederse
+        // hedef satır sonra okunan bağlı satırlarda m_o'yu kendi onay fiyatına indirir, düşüşünü siler, tavan kurulmaz, soru kaybolurdu.
+        // Böyle sırada arada commit eden devrin hedefi aday sorgusunda da yoktur: açık pencere B okuması ile aday sorgusu arasıdır
+        // (sınıf özeti, "Bilinen boşluklar" (5)).
+        var except = revertingSteps.ToArray();
+        var bound = new Dictionary<Guid, decimal>();
+        foreach (var chunk in orders.Keys.Chunk(ShippingStepCandidates.LoadChunk))
+            foreach (var row in await db.PaymentShipmentStepOrders.AsNoTracking()
+                         .Where(o => o.LicenseId == licenseId && chunk.Contains(o.OrderId) && !except.Contains(o.StepId)
+                                     && o.BoundShipmentId != null && o.BoundSetAt != null
+                                     && o.Step.State != PaymentShipmentStepState.Reverting
+                                     && o.Step.State != PaymentShipmentStepState.Closed)
+                         .Select(o => new { o.OrderId, o.PriceAtApproval })
+                         .ToListAsync(ct))
+                bound[row.OrderId] = bound.TryGetValue(row.OrderId, out var other)
+                    ? Math.Min(other, row.PriceAtApproval)
+                    : row.PriceAtApproval;
         // Karar 14 adaylarının onay fiyatları, sipariş başına (en küçüğü sayılan_min'e, hepsi δ_min'e; kontrolcü kararı 13).
         var candidates = new Dictionary<Guid, List<decimal>>();
         foreach (var chunk in orders.Keys.Chunk(ShippingStepCandidates.LoadChunk))
@@ -1021,21 +1057,6 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             .ToDictionary(u => u.Key, StringComparer.Ordinal);
         if (lowering.Count == 0) return ceilings;
 
-        // m_o'nun bağlı satırları (okuyucunun kuralı, Karar 8e): geri alınacak adımların dışındaki canlı adımların bağ alanları dolu
-        // satırları, Excluded dahil (okuyucu ona bakmaz; aday sorgusu onu dışarıda bırakır). Sipariş başına en küçük onay fiyatı.
-        var except = revertingSteps.ToArray();
-        var bound = new Dictionary<Guid, decimal>();
-        foreach (var chunk in orders.Keys.Chunk(ShippingStepCandidates.LoadChunk))
-            foreach (var row in await db.PaymentShipmentStepOrders.AsNoTracking()
-                         .Where(o => o.LicenseId == licenseId && chunk.Contains(o.OrderId) && !except.Contains(o.StepId)
-                                     && o.BoundShipmentId != null && o.BoundSetAt != null
-                                     && o.Step.State != PaymentShipmentStepState.Reverting
-                                     && o.Step.State != PaymentShipmentStepState.Closed)
-                         .Select(o => new { o.OrderId, o.PriceAtApproval })
-                         .ToListAsync(ct))
-                bound[row.OrderId] = bound.TryGetValue(row.OrderId, out var other)
-                    ? Math.Min(other, row.PriceAtApproval)
-                    : row.PriceAtApproval;
         var drops = lowering.ToDictionary(kv => kv.Key,
             kv => SmallestDrop(b.Person.Facts[kv.Value.Representative].Record, held, orders, candidates, bound),
             StringComparer.Ordinal);
@@ -1072,8 +1093,12 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// siparişlerinden Karar 14 adayı B okumasındaki sayılanının (m_o) altında olanlarda en küçük m_o − (m_o'dan küçük en büyük aday onay
     /// fiyatı). Devir bir siparişi en çok bir adayın onay fiyatına indirir (sayılan o fiyatla m_o'nun küçüğüdür): sayılanı düşüren her
     /// devir onu en az bu kadar düşürür. m_o okuyucunun kuralıyla (Karar 8e): min(güncel fiyat, istek fiyatı) ve
-    /// <paramref name="bound"/>'daki bağlı satırların onay fiyatı. Hiçbir sipariş düşemiyorsa boş. Kümede gerçekte düşemeyen sipariş
-    /// kalırsa (okumalar ayrı deyimdir, arada iptal edilmiş olabilir) en küçüğü yalnız küçültür: tavan büyür, temkinli yön.
+    /// <paramref name="bound"/>'daki bağlı satırların onay fiyatı. Hiçbir sipariş düşemiyorsa boş. Okumalar ayrı deyimdir, iki yönde
+    /// ayrışabilir. Kümede gerçekte düşemeyen sipariş kalırsa (arada iptal edilmiş olabilir) en küçüğü yalnız küçültür: tavan büyür,
+    /// temkinli yön. Ters yön: B okumasından sonra commit eden devrin hedefi aday değildir (siparişin bağını taşır), düşüşü görülmez;
+    /// bağlı satırlarda görülürse m_o'yu kendi onay fiyatına indirir. İkisi de tavanı siler, soru kaybolabilir. Bağlı satırlar adaylardan
+    /// önce okunur: ikincisi yalnız birincisiyle birlikte olur, pencere B okuması ile aday sorgusu arasıdır (sınıf özeti, "Bilinen
+    /// boşluklar" (5)).
     /// </summary>
     /// <param name="record">Birimin B okumasındaki temsilci kaydı.</param>
     /// <param name="held">Devir bekleyen siparişler.</param>

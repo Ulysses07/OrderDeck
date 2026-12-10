@@ -1700,6 +1700,62 @@ public sealed class ShortageTrackerTests : IClassFixture<ShippingJobApiFactory>
     }
 
     /// <summary>
+    /// Tavanın düşüşü siparişin m_o'sundan küçük en büyük adaydan, birimin düşüşü siparişlerin en küçüğünden ölçülür (S3d kontrolcü
+    /// kararı 13; bütün dal düzeltmesinin doğruluk incelemesi, bulgu 3). İki seçim de düşüşü büyütüp tavanı küçültseydi eksik ödemiş
+    /// müşteri sorulmadan kalırdı. <see cref="Yeniden_sormada_ucretsiz_istekte_tavan_en_kucuk_devir_dususuyle_sinirlanir"/>'ın verisi
+    /// (A 500, B 300, C 300; istenen 1100, ücretsiz istek; Pr (300) üçünü bağlamış; P1 (800) kalan ödemesiyle <c>Bound</c>, satırları
+    /// bağsız; C iptal; Pr geri alınınca B okumasında kalan 0); B'nin bir adayı da tahsissiz başka bir ödemenin, P1'inkinden yeni
+    /// <c>Bound</c> adımının bağsız kart satırıdır (onay fiyatı 50). Karar 14'ün hedefi en eski adayın, P1'in satırıdır. (aynı siparişe
+    /// iki aday) eşik 760; P1'in satırları A 500, B 250: B'nin adayları {250, 50}, m 300, en yakın alt aday 250, düşüş 50; tavan
+    /// min(1100, max(800, min(760, 750) + 80)) = 830, kalan 30: P1'in adımı <c>BoundNeedsDecision(Shortage)</c>, jeton + 1,
+    /// <c>shortage-reopened</c>; devirle gerçek sonuç 750 + 80 = 830, kalan 30. En küçük aday (50) alınsaydı düşüş 250, tavan 800, kalan 0:
+    /// sorulmazdı. (farklı düşüşlü iki sipariş) eşik 790; P1'in satırları A 480, B 300: A'nın düşüşü 20, B'nin (adayları {300, 50}) 250;
+    /// en küçüğü 20, tavan min(1100, max(800, min(790, 780) + 80)) = 860, kalan 60: sorulur; devirle gerçek sonuç 780 + 80 = 860, kalan
+    /// 60. Siparişlerin en büyük düşüşü alınsaydı tavan 800, kalan 0: sorulmazdı.
+    /// </summary>
+    [Theory]
+    [InlineData("aynı siparişe iki aday")]
+    [InlineData("farklı düşüşlü iki sipariş")]
+    public async Task Yeniden_sormada_tavanin_dususu_en_yakin_alt_adaydan_ve_en_kucuk_siparisten_olculur(string vaka)
+    {
+        var twoCandidates = vaka == "aynı siparişe iki aday";
+        var threshold = twoCandidates ? 760m : 790m;
+        var kit = await BankKitAsync(_factory);
+        await RunnerSeed.ShippingAsync(kit, threshold: threshold, fee: 80m);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var customer = await CustomerAsync(kit);
+        var orders = new List<Order>();
+        foreach (var price in new[] { 500m, 300m, 300m }) orders.Add(await RunnerSeed.OrderAsync(kit, session, Hex(customer), price));
+        var record = await RunnerSeed.RequestAsync(kit, Hex(customer), session, orders, fee: 0m, DateTimeOffset.UtcNow.AddHours(-5));
+        await kit.WithDbAsync(async db =>
+            (await db.PaymentRequestRecords.SingleAsync(r => r.Id == record)).ShippingThresholdAtRequest = threshold);
+        var pr = await PaymentWithStepAsync(kit, customer, record, 300m, orders.Select(o => (o, o.Price)).ToList(), bound: true);
+        var p1 = await PaymentWithStepAsync(kit, customer, record, 800m,
+            [(orders[0], twoCandidates ? 500m : 480m), (orders[1], twoCandidates ? 250m : 300m), (orders[2], 300m)], bound: false);
+        await RunnerSeed.StepAsync(kit, await RunnerSeed.PaymentAsync(kit, 50m), Hex(customer), [new RunnerSeed.Row(orders[1].Id, 50m)],
+            s =>
+            {
+                s.State = PaymentShipmentStepState.Bound;
+                s.CreatedAt = s.StateChangedAt = DateTimeOffset.UtcNow.AddHours(-1);
+            });
+        await RunnerSeed.CancelAsync(kit, orders[2].Id, DateTimeOffset.UtcNow.AddMinutes(-30), stamped: true);
+        (await AmountsAsync(_factory, kit, customer, record)).Should().Be(((decimal?)-300m, 0m),
+            $"{vaka}: ön koşul: Pr canlı, ürünler 800, eşikte, ücret yok");
+        var before = await RunnerSeed.LoadStepAsync(kit, p1.Step);
+
+        await ReaskRevertedAsync(_factory, kit, pr.Payment);
+
+        var after = await RunnerSeed.LoadStepAsync(kit, p1.Step);
+        (after.State, after.Reason, after.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage,
+                before.Version + 1),
+            twoCandidates
+                ? "B'nin düşüşü en yakın alt adaydan (300 − 250 = 50) ücretten küçük: devirle etkin 830, kalan 30; sorulur"
+                : "birimin düşüşü siparişlerin en küçüğü (A: 500 − 480 = 20): devirle etkin 860, kalan 60; sorulur");
+        (await ChangesAsync(kit, p1.Step)).Should().Equal(new StepChange("bound", null, "boundneedsdecision", "shortage", Reopened));
+    }
+
+    /// <summary>
     /// Yeniden sormada geri alınan ödemenin tahsis vermediği ama bağladığı birim de yargılanır (S3d kontrolcü kararı 11 eki (v); iki
     /// çürütücünün minor'ı). Kişinin iki yayını: U1 (100, ücretsiz) ve U2 (2×100 + 80). X (100) U1'e tahsis edildi ama adımı U2'nin
     /// siparişlerini bağladı (A'nın onay fiyatı 50, B 100); P (230) U2'ye tahsis edildi, adımı kalan ödemesiyle <c>Bound</c> (satırları

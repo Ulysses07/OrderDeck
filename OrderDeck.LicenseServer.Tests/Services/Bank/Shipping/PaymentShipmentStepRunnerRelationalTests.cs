@@ -32,7 +32,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// adımın koşusunu düz okumanın adım satırlarından ya da devrin son görüntüsünden hemen önce, ayrı bağlam ve işlemde koşturur.
 /// <see cref="ShortageTracker"/>'ın
 /// dört girişinin (tahsis, geri alma, kalanın yeniden okunması, 5 dakikalık iş) sorguları gerçek veride çevrilir (S3d Görev 13'ün
-/// kontrolcü eki E1); yeniden sormanın devir yolununkiler de (B okuması, Karar 14 adayları, ücret tavanı; kontrolcü kararı 11). Bağlama
+/// kontrolcü eki E1); yeniden sormanın devir yolununkiler de (B okuması, Karar 14 adayları, ücret tavanı; kontrolcü kararı 11; tavanın
+/// aday sorgusundan sonra commit eden devir, kontrolcü kararı 13). Bağlama
 /// kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
@@ -717,6 +718,94 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Yeniden sormanın ücret tavanı aday sorgusundan sonra commit eden devri kaçırmaz (S3d kontrolcü kararı 13; bütün dal
+    /// düzeltmesinin doğruluk incelemesi, bulgu 1; RCSI açık). Geri alma <c>ship</c> kilidi almaz: başka bir ödemenin geri alınan
+    /// adımının koşusu (Karar 14 devri) tavan sürerken commit edebilir. Devir hedef satıra siparişin bugünkü bağını yazar: satır artık
+    /// aday değildir, bağlı satır sorgusuna girer. Bağlı satırlar adaylardan sonra okunsaydı hedefin onay fiyatı siparişin B'deki
+    /// sayılanına (m_o) girer, kendi düşüşünü siler, tavan kurulmaz, eksik ödemiş müşteri sorulmazdı (sormama yazımsızdır, jeton
+    /// korumaz). Bağlı satırlar adaylardan önce okunur; açık pencere B okuması ile aday sorgusu arasıdır (<see cref="ShortageTracker"/>,
+    /// "Bilinen boşluklar" (5)). Veri: eşik 760, ücret 80; A 500, B 300, C 300 (istenen 1100, ücretsiz istek; C iptal). Q'nun geri
+    /// alınan (<c>Reverting</c>) adımı B'yi, Pr'nin (300) adımı A ve C'yi bağlamış; P1 (800) kalan ödemesiyle <c>Bound</c>, satırları
+    /// bağsız (A 500, C 300); tahsissiz başka bir ödemenin <c>Bound</c> adımının bağsız kart satırı B'nin adayıdır (onay fiyatı 250). Pr
+    /// geri alınınca B okumasında kalan 0. Kanca aday sorgusundan sonraki ilk sorgudan hemen önce Q'nun koşusunu taklit eder (ayrı bağlam
+    /// ve işlem): B'nin bağı kart satırına geçer, hedef adımın jetonu + 1, Q <c>Closed</c>. Düşüş 50, tavan min(1100, max(800, min(760,
+    /// 750) + 80)) = 830, kalan 30: P1'in adımı <c>BoundNeedsDecision(Shortage)</c>, <c>shortage-reopened</c>; gerçek son hâl de kalan 30
+    /// (B 250, ürünler 750, ücret 80).
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_sormanin_tavani_aday_sorgusundan_sonra_commit_eden_devri_kacirmaz()
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        await RunnerSeed.ShippingAsync(_kit, threshold: 760m, fee: 80m);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var customer = RunnerSeed.NewCustomer();
+        await _kit.SeedProjectionAsync(Guid.ParseExact(customer, "N"));
+        var orders = new List<Order>();
+        foreach (var price in new[] { 500m, 300m, 300m }) orders.Add(await RunnerSeed.OrderAsync(_kit, session, customer, price));
+        var (a, b, c) = (orders[0], orders[1], orders[2]);
+        var record = await RunnerSeed.RequestAsync(_kit, customer, session, orders, fee: 0m, DateTimeOffset.UtcNow.AddHours(-5));
+        await _kit.WithDbAsync(async db =>
+            (await db.PaymentRequestRecords.SingleAsync(r => r.Id == record)).ShippingThresholdAtRequest = 760m);
+        var (qStep, _) = await RunnerSeed.OtherPaymentBondAsync(_kit, customer, [b], revert: true);
+        var at = DateTimeOffset.UtcNow.AddHours(-2);
+        var pr = await RunnerSeed.PaymentAsync(_kit, 300m);
+        await RunnerSeed.AllocateAsync(_kit, pr, record, 300m, at);
+        var prStep = await RunnerSeed.BoundStepAsync(_kit, pr, customer, record, [a, c], at);
+        var p1 = await RunnerSeed.PaymentAsync(_kit, 800m);
+        await RunnerSeed.AllocateAsync(_kit, p1, record, 800m, at);
+        var p1Step = await RunnerSeed.StepAsync(_kit, p1, customer, [new(a.Id, 500m, record), new(c.Id, 300m, record)],
+            s => s.State = PaymentShipmentStepState.Bound);
+        var targetStep = await RunnerSeed.StepAsync(_kit, await RunnerSeed.PaymentAsync(_kit, 250m), customer, [new(b.Id, 250m)],
+            s => s.State = PaymentShipmentStepState.Bound);
+        await RunnerSeed.CancelAsync(_kit, c.Id, DateTimeOffset.UtcNow.AddMinutes(-30), stamped: true);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, customer, record)).Should().Be(-300m,
+            "ön koşul: Pr canlı, ürünler 800, eşikte, ücret yok");
+        var before = await RunnerSeed.LoadStepAsync(_kit, p1Step);
+        var targetsRead = false;
+        var fired = false;
+        _factory.Queries.Arm(sql =>
+        {
+            if (targetsRead) return true;
+            targetsRead = IsBondTargetQuery(sql);
+            return false;
+        }, async () =>
+        {
+            fired = true;
+            await using var db = NewDb();
+            var bond = await db.Orders.Where(o => o.Id == b.Id).Select(o => new { o.ShipmentId, o.ShipmentSetAt }).SingleAsync();
+            var target = await db.PaymentShipmentStepOrders.Include(o => o.Step)
+                .SingleAsync(o => o.StepId == targetStep && o.OrderId == b.Id);
+            target.BoundShipmentId = bond.ShipmentId;
+            target.BoundSetAt = bond.ShipmentSetAt;
+            target.Step.Version++;
+            var reverting = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == qStep);
+            reverting.State = PaymentShipmentStepState.Closed;
+            reverting.StateChangedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        });
+
+        try
+        {
+            await RunnerSeed.ReaskRevertedAsync(_factory, _kit, pr);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        fired.Should().BeTrue("kanca aday sorgusundan sonraki ilk sorgudan hemen önce koşmalı");
+        var asked = await RunnerSeed.LoadStepAsync(_kit, p1Step);
+        (asked.State, asked.Reason, asked.Version).Should().Be(
+            (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage,
+                before.Version + 1),
+            "devir B'yi 250'ye indirir: ürünler 750, ücret 80, etkin 830, kalan 30; sorulur");
+        (await CausesAsync(p1Step)).Should().Equal(ShortageTracker.ReopenedCause);
+        (await RunnerSeed.LoadStepAsync(_kit, prStep)).State.Should().Be(PaymentShipmentStepState.Reverting, "geri alma kaydedildi");
+        (await RunnerSeed.RemainingAsync(_factory, _kit, customer, record)).Should().Be(30m,
+            "gerçek hâl: devrin onay fiyatı sayılır, Pr'nin tahsisi geri alındı; eksik ödemiş müşteri");
+    }
+
+    /// <summary>
     /// Kontrolcü eki (E1; Görev 9'un endişesi): <see cref="ShortageTracker"/>'ın derin sorguları SQL Server'da çevrilir ve gerçek veride
     /// karar verir; dört giriş en az birer kez, her birinin hâl iddiasıyla. Kişi A: 3×100 + 80 (380) isteğe 300'lük "Evet"
     /// <c>NeedsDecision(Shortage)</c> doğurur. (1) Tahsiste kalkma (<see cref="ShortageTracker.LiftOnAllocationAsync"/>): kalan 80'i kapatan
@@ -913,6 +1002,18 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         sql.Contains("FROM [PaymentShipmentSteps]", StringComparison.Ordinal)
         && sql.Contains("N'Reverting'", StringComparison.Ordinal)
         && !sql.Contains("[CustomerKey]", StringComparison.Ordinal);
+
+    /// <summary>Karar 14'ün aday satırı sorgusu (<c>ShippingStepBinding.BondTargetRows</c>; yeniden sormanın ücret tavanında da): canlı
+    /// adımların (<c>Reverting</c>/<c>Closed</c> değil) <c>Excluded</c> olmayan satırları, onay fiyatı ve bağ alanlarıyla; müşteri
+    /// satırı ve kayıt yok (bekleyen bağ sorgusu <c>CustomerKey</c>'i, okuyucunun ve B bindirmesinin satır sorguları
+    /// <c>RecordId</c>'yi okur; devrin satır sorgusu adımın hâline bakmaz).</summary>
+    private static bool IsBondTargetQuery(string sql) =>
+        sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
+        && sql.Contains("[Excluded]", StringComparison.Ordinal)
+        && sql.Contains("N'Reverting'", StringComparison.Ordinal)
+        && sql.Contains("[PriceAtApproval]", StringComparison.Ordinal)
+        && !sql.Contains("[CustomerKey]", StringComparison.Ordinal)
+        && !sql.Contains("[RecordId]", StringComparison.Ordinal);
 
     /// <summary>Adımın onayı geri alınır, fabrikanın kancalarından bağımsız bağlamda ve kendi kaydıyla (üretimin
     /// <see cref="PaymentShipmentSteps.Revert"/>'i: <c>Reverting</c>, jeton + 1).</summary>
