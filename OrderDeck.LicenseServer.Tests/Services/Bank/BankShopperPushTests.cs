@@ -51,6 +51,14 @@ public sealed class BankShopperPushTests : IClassFixture<BankTransfersApiFactory
     public async Task Evet_banka_satirinin_shopperina_sabit_metin_baslik_yayinci_adi_data_dort_anahtar()
     {
         var tenant = await TenantAsync();
+        // CustomerAuthHelper her kiracıyı aynı adla kaydeder: başlığın başka lisansın ya da müşterinin adından okunması ayırt
+        // edilsin diye bu kiracının adı üretilir. Tam eşitlik başlığa tutar ya da başka bir şey eklenmediğini de gösterir.
+        var broadcasterName = $"yayinci-{Guid.NewGuid():N}";
+        await WithDbAsync(async db =>
+        {
+            (await db.Customers.SingleAsync(c => c.Id == tenant.CustomerId)).Name = broadcasterName;
+            await db.SaveChangesAsync();
+        });
         var license = await AddLicenseAsync(tenant.CustomerId);
         (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
         var amount = (decimal)Random.Shared.Next(1_000, 9_999);
@@ -63,16 +71,13 @@ public sealed class BankShopperPushTests : IClassFixture<BankTransfersApiFactory
 
         var payment = (await BankPaymentsAsync(tx.Id)).Should().ContainSingle().Subject;
         (payment.Source, payment.ShopperId).Should().Be((PaymentSource.Bank, (Guid?)shopper), "ön koşul: shopper'lı banka satırı");
-        var broadcasterName = await WithDbAsync(db => db.Licenses.AsNoTracking()
-            .Where(l => l.Id == license).Select(l => l.Customer.Name).SingleAsync());
 
         var push = PushesFor(payment.Id).Should().ContainSingle("Evet'in banka satırının onay push'u").Subject;
         push.ShopperIds.Should().BeEquivalentTo(new[] { shopper });
         push.Body.Should().Be(PaymentPushTexts.BankPaymentApprovedPushBody);
         push.Body.Should().NotContain("Dekont", "dekont yüklememiş müşteriye dekont metni gitmez (§10)")
             .And.NotContain(amountText, "tutar FCM'ye gitmez (KVKK K-5)");
-        push.Title.Should().Be(broadcasterName, "başlık yalnız yayıncı adı");
-        push.Title.Should().NotContain(amountText);
+        push.Title.Should().Be(broadcasterName, "başlık yalnız bu lisansın yayıncı adı");
         // data yükü de Google'a gider: tam küme, yalnız tür, kaynak ve takma kimlikler (§10).
         push.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "source", "paymentId", "licenseId" });
         push.Data!["type"].Should().Be("payment-approved", "eski sürümler doğru ekrana gitsin");
