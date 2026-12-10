@@ -341,16 +341,15 @@ public sealed class ShopperPaymentSubmissionService
         }
 
         // 13. Push notification to broadcaster (best-effort, don't throw)
+        //     Başlık ve gövde yalnız "Yeni dekont": ödeyen adı, tutar ve uyarı kodları FCM'ye ve kilit ekranına gitmez
+        //     (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6). Uyarının varlığı data'da (hasFraudFlags), kodları
+        //     uygulamada. Metin WPF senkronunun bildirimiyle ortak (BroadcasterPushTexts).
         try
         {
-            var title = "Yeni dekont";
-            var body = $"{effPayer ?? "(parse edilemedi)"}, {effAmount ?? 0:0.##}₺";
-            if (flags.Count > 0) body += $" (uyarılı: {string.Join(", ", flags)})";
-
             await _notificationSender.SendToCustomerAsync(
                 license!.CustomerId,
-                title,
-                body,
+                BroadcasterPushTexts.NewReceiptTitle,
+                BroadcasterPushTexts.NewReceiptBody(1),
                 new Dictionary<string, string>
                 {
                     ["type"] = "payment",

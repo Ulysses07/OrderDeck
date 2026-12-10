@@ -779,6 +779,40 @@ public sealed class ShopperPaymentSubmissionServiceTests
             .WhoseValue.Should().Be(result.PaymentId.ToString());
     }
 
+    // KVKK karar 9 (banka havalesi spec'i 2026-10-10 §6): yayıncının "Yeni dekont" bildirimi ödeyen adını, tutarı ve uyarı
+    // kodunu taşımaz (kilit ekranı ve FCM); uyarının varlığı data'da kalır (var/yok, kod değil).
+    [Fact]
+    public async Task Push_govdesi_ad_tutar_ve_uyari_kodu_tasimaz_hasFraudFlags_kalir()
+    {
+        await using var db = NewDb();
+        SeedSku(db);
+        var customer = SeedCustomer(db);
+        var shopper = SeedShopper(db);
+        var license = SeedLicense(db, customer.Id, iban: NewTrIban("00062"));
+        await db.SaveChangesAsync();
+
+        // Parser lisansınkinden FARKLI bir IBAN döner: iban-mismatch uyarısı.
+        var notifSender = new CapturingNotificationSender();
+        var parseResult = ParseResults.FullHigh(recipientIban: NewTrIban("00111"));
+        var svc = BuildService(db, new FakePdfDekontParser(parseResult), notifSender);
+        var payer = $"payer-{Guid.NewGuid():N}";
+
+        var result = await svc.SubmitAsync(
+            MakeInput(shopper.Id, license.Id, overrideAmount: 1234.56m, overridePayerName: payer), default);
+
+        result.FraudFlags.Should().Contain("iban-mismatch", "ön koşul: uyarılı dekont");
+        var notif = notifSender.Sent.Should().ContainSingle().Subject;
+        notif.CustomerId.Should().Be(customer.Id);
+        notif.Title.Should().Be("Yeni dekont");
+        notif.Body.Should().Be("Yeni dekont");
+        notif.Body.Should().NotContain(payer).And.NotContain("1234").And.NotContain("iban-mismatch");
+        notif.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "paymentId", "licenseId", "hasFraudFlags" });
+        notif.Data["type"].Should().Be("payment");
+        notif.Data["paymentId"].Should().Be(result.PaymentId.ToString());
+        notif.Data["licenseId"].Should().Be(license.Id.ToString());
+        notif.Data["hasFraudFlags"].Should().Be("true");
+    }
+
     // ─── 19. Push failure doesn't propagate ──────────────────────────────────
 
     [Fact]
