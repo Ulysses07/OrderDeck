@@ -41,8 +41,8 @@ public enum ShippingDecideKind
     /// <summary>Adım karar beklemiyor, jeton ya da dosyanın sürümü tutmuyor, seçim aday kümesinin alt kümesi değil, kalan kapandı
     /// (Karar 20), küme boşaldı (<c>NothingToBind</c>), seçimsiz nedende kalan yokken (dosya yok ya da kapanmış) kümenin bir
     /// siparişinin bağı geri alınan adımın (devir bekleniyor, yazım yok; Belirsiz kartta da: kontrolcü kararı 10) ya da iki denemede de
-    /// eşzamanlı yazım (409 <c>stale</c>). <c>Shortage</c> okumasının devir bekleyen bağı (okumanın bir siparişi, kümenin dışında da,
-    /// geri alınan adımın bağında; kontrolcü kararı 11) stale değildir, Belirsiz'dir: karar saklanır ya da
+    /// eşzamanlı yazım (409 <c>stale</c>). Bu devir beklemesine düşmeyen <c>Shortage</c> okumasının devir bekleyen bağı (okumanın bir
+    /// siparişi, kümenin dışında da, geri alınan adımın bağında; kontrolcü kararı 11) stale değildir, Belirsiz'dir: karar saklanır ya da
     /// <see cref="SiblingPending"/>.</summary>
     Stale,
 
