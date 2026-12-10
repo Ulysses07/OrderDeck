@@ -31,6 +31,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// hesabın satırlarını ne eski imleci ne eski kimliğin hatasını geri yazmalı: hareket/imleç/hata kaydeden HER
 /// SaveChanges'ten önce UserCode/BaseUrl/UpdatedAt taze okunur, biri değiştiyse kaydedilmez.</para>
 ///
+/// <para><b>Bağlantı sonu.</b> Çekimin gövdesi bir <c>try/finally</c> içindedir: bağlantının çekimi nasıl biterse bitsin (başarı,
+/// geçici ya da sınıf dışı hata, kimlik değişimi, Obifin reddi, iptal) sink'in <see cref="IBankTransactionSink.FlushAsync"/>'i bir
+/// kez, <see cref="CancellationToken.None"/> ile çağrılır; sink o bağlantıda doğan havale sorularını yayıncıya bildirir (S3c planı
+/// Karar 4). Flush fırlatmaz, asıl istisnanın yerine geçmez.</para>
+///
 /// <para><b>Ham JSON</b> saklanmadan önce beyaz listeye indirilir, açıklamaları maskelenir (<see cref="BankRawJsonRedactor"/>,
 /// KVKK Ö-2); IBAN özeti + maske DTO'nun ham değerinden üretilir. Karşı tarafın VKN/TCKN'si okunmaz ve yazılmaz (KVKK Ö-2).</para>
 /// </summary>
@@ -237,6 +242,14 @@ public sealed class ObifinPollJob
                 _log.LogError(recordEx, "Obifin çekimi: beklenmeyen hata bağlantıya yazılamadı — bağlantı={ConnectionId}", connectionId);
             }
             throw;
+        }
+        finally
+        {
+            // S3c planı Karar 4: sink'in bu bağlantıda biriktirdiği yeni havale soruları, çekim nasıl biterse bitsin (sonraki
+            // sayfanın hatası, kimlik değişimi, Obifin reddi, iptal) bildirilir: sayfalar ayrı commit edildi, tarama onları bir
+            // daha değerlendirmez. İptal edilemez jeton: işin jetonu iptalde bildiricinin kapı okumasını düşürür, kayıp kalıcı
+            // olurdu. FlushAsync fırlatmaz (sözleşme): asıl istisnayı maskelemez.
+            await _sink.FlushAsync(CancellationToken.None);
         }
     }
 
