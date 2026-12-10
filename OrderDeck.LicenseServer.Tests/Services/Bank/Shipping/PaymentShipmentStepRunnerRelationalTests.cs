@@ -662,6 +662,60 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Yeniden sormanın ikinci okumasında birim yoksa büyüme görülmez, geri alma hata vermez (S3d kontrolcü kararı 11 incelemesi; sınıf
+    /// özeti, "Kişi ve birimler"; RCSI açık). Düz okuma ile B okuması ayrı deyimlerdir, B okumasının birimleri düz okumanın birim
+    /// haritasıyla kurulur: arada kişinin kayıt kümesi değişirse birim B'de olmayabilir. Verisi
+    /// <see cref="Yeniden_sormanin_devir_sorgulari_SQL_Serverda_cevrilir_ve_karar_verir"/>'inki; kanca yeniden sormanın ödeme kümesi
+    /// sorgusundan hemen önce (düz okumadan sonra, B okumasından önce) kaydı ayrı bağlamda ve kendi işleminde vazgeçilmiş yapar: B
+    /// okumasında kapsam yok, birim düz okumanın haritasında kalır. Birim B'de, B-öngörülüde ve tavanda bulunmaz (kalanı bilinmeyen
+    /// birim, birimler eksik): P'nin iki adımı sorulmaz (<c>Waiting</c>, jeton aynı, olay yok), X'in adımı <c>Reverting</c>, geri alma
+    /// kaydedilir. Birim seçimi okumada birimi olmayan anahtarı atlamasaydı yeniden sorma <see cref="InvalidOperationException"/> ile
+    /// düşer, onayın geri alınması hata verirdi.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_sormanin_ikinci_okumasinda_birim_yoksa_buyume_gorulmez_hata_vermez()
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        var s = await RunnerSeed.SiblingsAsync(_kit, fee: 0m, igOrders: 4, cancelledIg: 1, paid: 500m, more: 0m);
+        var (xStep, _) = await RunnerSeed.OtherPaymentBondAsync(_kit, s.Tt, s.TtOrders, revert: false);
+        var x = (await RunnerSeed.LoadStepAsync(_kit, xStep)).PaymentId;
+        await RunnerSeed.AllocateAsync(_kit, x, s.Record, 20m, DateTimeOffset.UtcNow.AddHours(-1));
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(-20m, "ön koşul: X canlı, ürünler 500, ücret yok");
+        var before = new Dictionary<Guid, PaymentShipmentStep>
+        {
+            [s.IgStep] = await RunnerSeed.LoadStepAsync(_kit, s.IgStep),
+            [s.TtStep] = await RunnerSeed.LoadStepAsync(_kit, s.TtStep),
+        };
+        var fired = false;
+        _factory.Queries.Arm(IsPaymentSetQuery, async () =>
+        {
+            fired = true;
+            await using var db = NewDb();
+            (await db.PaymentRequestRecords.SingleAsync(r => r.Id == s.Record)).State = PaymentRequestState.Abandoned;
+            await db.SaveChangesAsync();
+        });
+
+        try
+        {
+            await RunnerSeed.ReaskRevertedAsync(_factory, _kit, x);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        fired.Should().BeTrue("kanca düz okumadan sonra, B okumasından önce koşmalı");
+        foreach (var (stepId, prior) in before)
+        {
+            var kept = await RunnerSeed.LoadStepAsync(_kit, stepId);
+            (kept.State, kept.Reason, kept.Version).Should().Be((prior.State, prior.Reason, prior.Version),
+                "birim B okumasında yok: büyüme görülmez, sorulmaz");
+            (await CausesAsync(stepId)).Should().BeEmpty();
+        }
+        (await RunnerSeed.LoadStepAsync(_kit, xStep)).State.Should().Be(PaymentShipmentStepState.Reverting, "geri alma kaydedildi");
+    }
+
+    /// <summary>
     /// Kontrolcü eki (E1; Görev 9'un endişesi): <see cref="ShortageTracker"/>'ın derin sorguları SQL Server'da çevrilir ve gerçek veride
     /// karar verir; dört giriş en az birer kez, her birinin hâl iddiasıyla. Kişi A: 3×100 + 80 (380) isteğe 300'lük "Evet"
     /// <c>NeedsDecision(Shortage)</c> doğurur. (1) Tahsiste kalkma (<see cref="ShortageTracker.LiftOnAllocationAsync"/>): kalan 80'i kapatan

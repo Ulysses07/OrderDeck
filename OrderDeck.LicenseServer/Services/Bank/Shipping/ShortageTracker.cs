@@ -106,7 +106,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// adımlar"; bekleyen bağlar ödeme kümesi bulunmadan, bütün kişi okumalarından ÖNCE lisans genelinden okunur ve ödeme başına seçilir:
 /// "Okuma sırası"). <i>Devirde</i> (S3d kontrolcü kararı 11 eki (iv), (v); son düzeltme turu (a')): onayın geri alınmasında ödemenin
 /// açık adımları bu kayıtta <c>Reverting</c> olur, yeniden sorma onlardan önce okur; düz okuma onların bağlı satırlarını canlı ve onay
-/// fiyatlı sayar. Bu adımlar (<c>revertingSteps</c>; tek tahsisin geri alınmasında yok) devir kümesine girer ("Devir bekleyen bağ").
+/// fiyatlı sayar. Bu adımlar (<c>revertingSteps</c>; tek tahsisin geri alınmasında yok) devir kümesine girer ("Devir bekleyen bağ";
+/// siparişin bugünkü bağını taşıyan satırlarıyla, bayat bağlı satır orada "Bilinen boşluklar" (4)).
 /// Ödemenin yargılanan birimlerinin temsilci siparişlerinden biri devir bekliyorsa (D) bugünkü kuralın yerine B okuması geçer: geri
 /// alınacak adımların bütün satırları canlı değil bindirilir, ödemenin bekleyen bağı varsa B-öngörülü okuma da yapılır (bindirmeler
 /// birleşir); kaldırılan birim B'de, B-öngörülüde ya da ücret tavanında kalanı 0'ın üstündeyse sorulur. <i>Ücret tavanı</i>: devir
@@ -118,9 +119,11 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// yine yoktur; iniyorsa tavan min(istenen, max(etkin_B, eşik + ücret − bakiyeden))'dir. Böylece −100 → −20 sorulmaz (aday sayılanı
 /// düşürmez ya da ücret zaten doğmuş), ücretsiz istekte ücret doğurabilen devir sorulur. Birimler her okumada o okumanın kendi
 /// birimlerinden anahtarla seçilir (okumalar ayrı deyimdir, arada kayıt kümesi değişebilir; öbür okumada olmayan birimde büyüme
-/// görülmez). Geri alınan ödemenin tahsis vermediği ama bağladığı birim (bir kaydının siparişi geri alınacak adımın bağında) de
-/// yargılanır, farkı 0'la: düz okumada kalanı 0 ya da altındaysa ve B'de, B-öngörülüde ya da tavanda 0'ın üstündeyse (geçiş) o birimi
-/// seçmiş ödemenin adımları sorulur. D boşsa bugünkü kural geçer.</para>
+/// görülmez). Geri alınan ödemenin tahsis vermediği ama bağladığı birim (ödemenin o birimdeki temsilci kaydının bir siparişi geri
+/// alınacak adımın bağında; temsilci ödemenin seçimine bağlı olduğu için ödeme başına) de yargılanır, farkı 0'la: düz okumada kalanı 0
+/// ya da altındaysa ve B'de, B-öngörülüde ya da tavanda 0'ın üstündeyse (geçiş) o birimi seçmiş ödemenin adımları sorulur. Birimin
+/// başka kaydının siparişi temsilcinin etkin tutarına girmez: o birim yargılansaydı başka bir geri alınan adımın devri, bu geri almayla
+/// ilgisiz bir soru doğururdu. D boşsa bugünkü kural geçer.</para>
 ///
 /// <para><b>Kardeş adımlar (kontrolcü kararı 6; Karar 19'a ve kontrolcü kararı 4'e ek).</b> Ödeme birden çok müşteri satırına
 /// bölündüğünde (aynı kişinin iki asıl kaydı, örnek IG ve TT; doğum adımları müşteri satırına göre böler) her satırın ayrı adımı vardır;
@@ -193,9 +196,12 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// ertelemez, B okumasıyla karar verir ("Yeniden sorma"). Kısa devre geri alınan adım kapanınca kalkar (geri almanın commit sonrası
 /// tetiği ve 5 dakikalık iş onu koşturur; koşusu izleyiciyi okumaz, iki taraf birbirini beklemez). Devir yokken de her karara iki küçük
 /// sorgu eklenir ("Okuma sırası"). <i>Bilinen bekleme</i> (6): geri alınan adım takılırsa (<c>RetryExhausted</c>, kalıcı hata) okumasında
-/// onun bağındaki sipariş olan saklı karar ve kaldırma bekler (bekçinin kesin Açık dediği durum dışında). Ertelenen adım nedensiz
-/// <c>Waiting</c>'tir, günlük uyarıda sayılmaz: takılan devrin görünürlüğü yalnız geri alınan adımın <c>RetryExhausted</c> hâlidir
-/// (liste ve günlük uyarı). Kargolanmış dosyada kalan devir bağı da (Karar 16) adım kapanana dek bekletir, sonucu değiştirmez.
+/// onun bağındaki sipariş olan saklı karar ve kaldırma bekler (bekçinin kesin Açık dediği durum dışında). Bekçi devirli siparişin
+/// sayılanı yerine üst sınırını (istek fiyatı) düşer, çünkü okuyucu sipariş başına sayılanı vermez: fiyatı istekten sonra inmiş devirli
+/// siparişte bekçi temkinli kalır, sayılanla kesin Açık olan durumu Belirsiz görebilir, takılan geri alınan adım kararı orada yine
+/// bekletir. Ertelenen adım nedensiz <c>Waiting</c>'tir, günlük uyarıda sayılmaz: takılan devrin görünürlüğü yalnız geri alınan adımın
+/// <c>RetryExhausted</c> hâlidir (liste ve günlük uyarı). Kargolanmış dosyada kalan devir bağı da (Karar 16) adım kapanana dek
+/// bekletir, sonucu değiştirmez.
 /// <i>Bilinen boşluklar</i>: (1) tahsislerinin hepsi önceden tek tek geri alınmış ödemenin onayı geri alınırsa geri alınan tahsis
 /// yoktur, yeniden sorma çağrılmaz: bağladığı birimin devirle büyüyen kalanını soran yol yok. (2) Ücret tavanının sayılan_min okuması
 /// B'den kurulur, ödemenin bekleyen bağlarını katmaz: bekleyen kardeş bağı ile devir sayılanı ancak birlikte eşiğin altına
@@ -207,7 +213,12 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// onay fiyatı); izleyicide çözülmez, izleyici en çok bağlayanı izler. (c1) Başka ödemenin bekleyen satırı öngörülmez: çözülebilir (+1
 /// sorgu: düz okumadan sonra okumanın siparişleriyle sorgu, başka canlı ödemenin satırı varsa düz okuma yenilenir) ama (c2)'yi
 /// çözmeyen kısmi bir yamadır. Para yönü: (c1)'de saklı "Beklet" tam ödemiş müşterinin dosyasını bekletir, "Alıcı öder" kargoyu kapıda
-/// ikinci kez ödetir. Kök çözüm sahip kararıdır (Karar 8e: onay fiyatı bağdan bağımsız; pilottan önce).</para>
+/// ikinci kez ödetir. Kök çözüm sahip kararıdır (Karar 8e: onay fiyatı bağdan bağımsız; pilottan önce). (4) Geri alınacak adımın
+/// bayat bağlı satırı (satırın bağı dolu ama siparişin bugünkü bağı başka: "Elle gir" ya da masaüstü siparişi başka dosyaya taşıdı)
+/// devir kümesine girmez; D boşsa bugünkü kural düz okumayı kullanır. Karar 8e'nin onay fiyatı kuralı yalnız bağ alanlarının dolu ve
+/// adımın canlı olmasına bakar, bağ eşitliğine bakmaz: düz okuma o satırı canlı ve onay fiyatlı sayar, kayıttan sonra adım
+/// <c>Reverting</c> olur, onay fiyatı sayılmaz; onay fiyatı sayılandan küçükse etkin tutar büyür, soru kaybolabilir (yeniden soran yol
+/// yok). B okumasını bu satırlarla da tetiklemek kontrolcü kararı 11'in "D boşsa bugünkü kural"ını değiştirir.</para>
 ///
 /// <para><b>Okuma sırası (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması jetonda düşer)").</b> Kaldırma kararının
 /// kalanı (bekleyen bağ sorgusu ve öngörülü okuma dahil) her yolda adım izlenerek yüklendikten (jeton) SONRA okunur: 5 dakikalık iş
@@ -377,8 +388,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                 .Where(a => map.ContainsKey(a.ExpectationId))
                 .GroupBy(a => map[a.ExpectationId], StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => -g.Sum(a => a.Amount), StringComparer.Ordinal);
-            // Geri alınan ödemenin tahsis vermediği ama bağladığı birimler de yargılanır, farkı 0'la (kontrolcü kararı 11 eki (v)): bir
-            // kaydının siparişlerinden biri geri alınacak adımın bağında olan birim. Ölçütü geçiştir (GrowsOnDevolutionAsync).
+            // Geri alınan ödemenin tahsis vermediği ama bağladığı birimler de yargılanır, farkı 0'la (kontrolcü kararı 11 eki (v)):
+            // temsilci kaydının siparişlerinden biri geri alınacak adımın bağında olan birim. Ölçütü geçiştir (GrowsOnDevolutionAsync).
+            // Temsilci ödemenin seçimine bağlıdır (UnitsOf): burada birimin okunan herhangi bir kaydına bakılır, yalnız ödemeleri bulmak
+            // için (üst küme); yargılanan küme ödeme başına temsilciyle süzülür.
             var widened = map
                 .Where(kv => !removed.ContainsKey(kv.Value) && person.Facts.TryGetValue(kv.Key, out var facts)
                              && facts.Record.Orders.Any(o => heldByReverted.Contains(o.OrderId)))
@@ -406,10 +419,17 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
             {
                 var plain = new Reading(root, person, map, records[payment.Key], UnitsOf(person, map, records[payment.Key]));
                 var bindings = pending.GetValueOrDefault(payment.Key) ?? PendingBindings.None;
+                // Genişleyen birim bu ödemenin temsilcisiyle (kontrolcü kararı 11 eki (v)): temsilcinin siparişlerinden biri geri
+                // alınacak adımın bağında. Başka kaydının siparişi temsilcinin etkin tutarına, dolayısıyla kalana girmez.
+                var spread = plain.Units.Units
+                    .Where(u => widened.Contains(u.Key)
+                                && plain.Person.Facts[u.Representative].Record.Orders.Any(o => heldByReverted.Contains(o.OrderId)))
+                    .Select(u => u.Key)
+                    .ToHashSet(StringComparer.Ordinal);
                 // D: yargılanan birimlerin temsilci siparişlerinden devir bekleyenler (kontrolcü kararı 11 eki (iv)). D boşsa bugünkü
                 // kural: iki okumadan birinde büyüyen birim sorar (sınıf özeti, "Kardeş adımlar"); öngörülü okuma yalnız düz okuma
                 // sormuyorsa ve ödemenin ön okumada bekleyen bağı varsa (yoksa ek okuma yok). D doluysa B okumasının kuralı.
-                var held = DevolvingOf(plain, devolving, judged);
+                var held = DevolvingOf(plain, devolving, removed.Keys.Concat(spread).ToHashSet(StringComparer.Ordinal));
                 bool asks;
                 if (held.Count == 0)
                     asks = Grows(plain, removed)
@@ -417,7 +437,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                 else
                 {
                     reverted ??= await RevertedRowsAsync(licenseId, revertingSteps, ct);
-                    asks = await GrowsOnDevolutionAsync(licenseId, plain, removed, widened, held, bindings, reverted, revertingSteps, now,
+                    asks = await GrowsOnDevolutionAsync(licenseId, plain, removed, spread, held, bindings, reverted, revertingSteps, now,
                         ct);
                 }
 
@@ -668,7 +688,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>Öngörülü okuma (sınıf özeti, "Kardeş adımlar"): düz okumanın kişisi verilen bindirmeyle yeniden okunur. Birim haritası ve
     /// ödemenin kayıtları düz okumanınkidir: iki okuma yalnız adım satırlarında ayrışır, okunan kayıtlar, kapsamlar ve birim anahtarları
-    /// adım satırına bakmaz; birimler (kalanlarıyla) bu okumadan.</summary>
+    /// adım satırına bakmaz; birimler (kalanlarıyla) bu okumadan. İki okuma ayrı deyimlerdir: arada kişinin kayıt kümesi değişip bir
+    /// birim bu okumada yoksa birimler eksiktir (<see cref="UnitsOf"/>; kalanı bilinmeyen birim).</summary>
     private async Task<Reading> ForwardAsync(Reading plain, Guid licenseId, ExpectationStepOverlay overlay, DateTimeOffset now,
         CancellationToken ct)
     {
@@ -868,7 +889,8 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// sayılan en çok sayılan kadar düşer, ücret yalnız düşüşte doğar ve etkin tutar istenen tavanında kalır; kalan en çok o kadar
     /// küçülür. Sipariş başına sayılan min(güncel fiyat, istek fiyatı, onay fiyatı)'dır; okuyucu sipariş başına sayılanı vermez, bekçi
     /// okumanın kendi kaydındaki istek fiyatını üst sınır olarak toplar (istek fiyatı boşsa kayıt hesaplanamaz, etkin tutar istenendir,
-    /// devirden etkilenmez: 0). Üst sınır bekçiyi yalnız temkinli kılar: kesin Açık dediği her durum kesin Açık'tır. Kalanı bilinmeyen
+    /// devirden etkilenmez: 0). Üst sınır bekçiyi yalnız temkinli kılar: kesin Açık dediği her durum kesin Açık'tır; fiyatı istekten
+    /// sonra inmiş devirli siparişte sayılanla kesin Açık olanı kaçırabilir (sınıf özeti, bilinen bekleme (6)). Kalanı bilinmeyen
     /// birim (etkin tutar boş: istenen tutar boş) de kesin Açık'tır: etkin tutarın boşluğu adım satırlarına bağlı değildir, devir ne
     /// getirirse getirsin kalan bilinmez, Kapandı hiç tutmaz.
     /// </summary>
@@ -913,7 +935,7 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// kendi kişisinden kurulur (<see cref="ForwardAsync"/>); birimin temsilcisi ve satırı o okumadandır. Düz okuma ile B, B-öngörülü ya
     /// da sayılan_min okuması ayrı deyimlerdir: arada kişinin kayıt kümesi değişirse (kayıt okuyucunun kapsam sınırından düşer,
     /// vazgeçilir) düz okumanın temsilcisi öbür okumada olmayabilir. Anahtar eşlemesi öbür okumanın kendi temsilcisini kullanır; birim
-    /// öbür okumada yoksa büyüme görülmez (kalanı bilinmeyen birim).
+    /// öbür okumada yoksa (<see cref="UnitsOf"/> onu atlar) büyüme görülmez (kalanı bilinmeyen birim).
     /// </summary>
     private static IEnumerable<AllocationUnit> UnitsIn(Reading reading, IReadOnlySet<string> keys) =>
         reading.Units.Units.Where(u => keys.Contains(u.Key));
@@ -1105,7 +1127,9 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// Ödemenin seçtiği birimler (sınıf özeti, "Kişi ve birimler"): kayıtların (burada ödemenin adımlarının satırlarındaki kayıtlar,
     /// kargo listesinin borcunda onayın seçimi) birimleri, "Evet"in birim kuralıyla (<see cref="PaymentAllocationWriter.ConfirmUnits"/>;
     /// yalnız kapsamdan bulunan birimin temsilcisi kapsamın en yeni satırı). Bir kayıt birime bağlanamadıysa, kayıt yoksa ya da birim
-    /// <c>session:</c> değilse eksiktir (kalan bilinmez).
+    /// <c>session:</c> değilse eksiktir (kalan bilinmez). Harita başka bir okumanınsa (<see cref="ForwardAsync"/>: öngörülü, B ve
+    /// sayılan_min okumaları düz okumanın haritasıyla kurulur) birim bu okumada olmayabilir (iki okuma ayrı deyimlerdir, arada kapsam
+    /// okuyucunun sınırından düşer ya da kaydı vazgeçilir): o birim atlanır, birimler eksiktir.
     /// </summary>
     internal static PaymentUnits UnitsOf(PersonExpectations person, IReadOnlyDictionary<Guid, string> map, IReadOnlyList<Guid> records)
     {
@@ -1118,7 +1142,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         var direct = person.Allocation.Where(r => records.Contains(r.RecordId)).ToList();
         var chosen = direct.Select(r => r.RecordId).ToHashSet();
         foreach (var key in keys.Where(k => direct.All(r => r.UnitKey != k)))
-            chosen.Add(person.Allocation.Where(r => r.UnitKey == key).OrderBy(r => r.RequestedAt).ThenBy(r => r.RecordId).Last().RecordId);
+            if (person.Allocation.Where(r => r.UnitKey == key).OrderBy(r => r.RequestedAt).ThenBy(r => r.RecordId).LastOrDefault()
+                is { } newest)
+                chosen.Add(newest.RecordId);
+            else complete = false;
         var units = PaymentAllocationWriter.ConfirmUnits(person, chosen);
         return new PaymentUnits(units, complete && units.Count == keys.Count);
     }
