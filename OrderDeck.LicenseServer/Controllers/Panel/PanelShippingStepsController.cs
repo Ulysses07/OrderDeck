@@ -30,10 +30,12 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   404; aynı <c>requestId</c> 200 ve ilk yanıt; nedene uymayan karar 400 <c>invalid-decision</c>, seçimli nedende <c>orderIds</c>
 ///   yoksa, yinelenen Id ya da aday tavanı 400 <c>invalid-request</c>, seçimsiz nedende <c>orderIds</c> 400 <c>orders-not-allowed</c>;
 ///   409 <c>stale</c> ("Bilgi değişti; listeyi yenileyin."), <c>mode-off</c> ("Satış senkronu kapalı; 'Elle gir' kullanın.") ve
-///   <c>sibling-pending</c> ("Siparişlerin bir kısmı henüz kargo dosyasına bağlanmadı; birazdan yeniden deneyin."; bağlı
-///   <c>Shortage</c> adımın sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı: kontrolcü kararı 6 inceltmesi, Karar 22'nin kod
-///   listesinden bilinçli sapma). "Zaten kargolandı" 200 + <c>shipped: true</c>. Aktör <see cref="BankActor.From"/>'dan (personel,
-///   sahip, WPF).</item>
+///   <c>sibling-pending</c> ("Siparişlerin bir kısmı henüz kargo dosyasına bağlanmadı; birazdan yeniden deneyin."; <c>Shortage</c>
+///   kararının sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı ve karar saklanamıyor: bağlı adımda, bağsız adımda da kümenin
+///   kalanı yoksa; kontrolcü kararı 6 inceltmesi ve 10, Karar 22'nin kod listesinden bilinçli sapma; B-W1 onu bağlı ve bağsız kartta
+///   tanımalı, bugün istemci yok). "Zaten kargolandı" 200 + <c>shipped: true</c>. Seçimsiz nedende dosya kapanmışken (kargolanmış ya
+///   da alıcı ödemeli) kalan bağlandıysa yanıtın <c>shipmentId</c>'si kararın indiği kalanın dosyasıdır, listedeki dosyadan farklıdır
+///   (kontrolcü kararı 7, 10). Aktör <see cref="BankActor.From"/>'dan (personel, sahip, WPF).</item>
 /// </list>
 /// <para><b>Üç hâl (§2.7).</b> Kargo adımı uçları verilmiş kararı düzeltir: üç hâlde de açıktır (<c>enabled</c>, <c>stopped</c>,
 /// <c>off</c>); soruların hâl kapısı yoktur. Kill switch onları da kapatsaydı takılı kargo adımı kapatılamazdı.</para>

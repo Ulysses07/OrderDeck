@@ -131,7 +131,9 @@ public enum StepRunOutcome
 /// karar (<c>normal</c> dışı) adımın açık dosyasına (bu koşunun bağı, yoksa adımın kurduğu bağların açık dosyalarının en yenisi)
 /// <see cref="ShipmentDecisionCore.ApplyAsync"/>'le uygulanır. Adımın açık dosyası kalmadıysa (masaüstü bu arada kargoladı ya da
 /// alıcı ödemeli yaptı) karar (a)'daki gibi düşer: kapanmış dosya saklı kararla yeniden açılmaz, masaüstünün sonraki kararı ezilmez;
-/// bağlanacak sipariş kalsaydı da karar kapanmış dosyaya değil, bağla birlikte yeni dosyaya inerdi. Çekirdek koştuysa
+/// bağlanacak sipariş kalsaydı da karar kapanmış dosyaya değil, bağla birlikte yeni dosyaya inerdi. Seçimsiz <c>decide</c>'ın dosya
+/// yolu da kalan varken aynı kuralı izler: dosya kapanmışsa karar ve eşik bağla birlikte kalanın dosyasına iner (kontrolcü kararı 7,
+/// 10; <see cref="ShippingStepDecisionService"/>). Çekirdek koştuysa
 /// <c>ShipmentDecisionApplied {decision, effects}</c> yazılır: etkiler
 /// kapsamın izlediği dosyalardan, SaveChanges'ten önce (<see cref="ShipmentDecisionEffects.Collect"/>; bu koşunun bağı dahil;
 /// Karar 17 a). Koşucu <c>ShipmentDecided</c> yazmaz. Saklı kararın her uygulanışı ((a) ve (c)) önce kalanı yeniden okur

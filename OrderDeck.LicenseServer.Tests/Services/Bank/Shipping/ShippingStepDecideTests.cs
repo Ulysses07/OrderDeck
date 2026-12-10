@@ -26,14 +26,16 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// inceltmesi), InMemory, uç üzerinden (WPF User-Agent'ıyla sahip). Geçerlilik ve doğrulama (aday kümesinin alt kümesi, devredilmiş
 /// siparişte sürüm, <c>blocked</c>), seçimli yazım (decide fiyatı, <c>RecordId</c> kuralı, <c>Excluded</c>, başka satırın yeni adımı,
 /// canlı siparişte saklama), seçimsiz dosya yolu (bağlı küme, kısmen bağlı, <c>NothingToBind</c>, geri alınan adımın bağı, kargolanmış
-/// dosya ve kalanı, listenin dosyasıyla tek kural), eşik, fark, <c>Shortage</c>'ın yeniden okunması (Karar 20 ve Belirsiz), idempotens,
-/// etiket ve olayın kaydı (<c>effects</c>, <c>recipientPaysFlagBefore</c>). "Evet" karar servisinden (uç olmadan); adım, ödeme, kayıt,
-/// tahsis ve <c>Confirmed</c> olayı gereken yerde doğrudan tohumlanır (<see cref="RunnerSeed"/>). Lisansın bugünkü kargo ayarı eşik
-/// 1000, ücret 80. Kimlik uç teli ve yetki
+/// ya da alıcı ödemeli dosya ve kalanı, listenin dosyasıyla tek kural), eşik, fark, <c>Shortage</c>'ın yeniden okunması (Karar 20 ve
+/// Belirsiz), idempotens, etiket ve olayın kaydı (<c>effects</c>, <c>recipientPaysFlagBefore</c>). Kapanmış dosyanın öbür kuralları
+/// (kalanın dosyasında eşik ve U12, kalansız alıcı ödemeli dosya, yaş ve sıra bağımlılıkları), devir beklemesi ve Belirsiz'in kalansız
+/// istisnası (kontrolcü kararı 10) <c>ShippingStepDecideTests.ClosedFile.cs</c>'te. "Evet" karar servisinden (uç olmadan); adım, ödeme,
+/// kayıt, tahsis ve <c>Confirmed</c> olayı gereken yerde doğrudan tohumlanır (<see cref="RunnerSeed"/>). Lisansın bugünkü kargo ayarı
+/// eşik 1000, ücret 80. Kimlik uç teli ve yetki
 /// <see cref="PanelShippingStepsControllerTests"/>'te, aynı <c>requestId</c>'li eşzamanlı iki karar
 /// <see cref="PanelShippingStepsRelationalTests"/>'te (SQL Server). Tohumlar üretilir (kimlik, kullanıcı adı).
 /// </summary>
-public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFactory>
+public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfersApiFactory>
 {
     private const string Route = "/api/panel/bank-transfers/shipping-steps";
     private const string WpfUserAgent = "OrderDeck-WPF/0.9.14";
@@ -784,19 +786,22 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
     }
 
     /// <summary>
-    /// Seçimsiz kararda dosya yolunun dosyası kargolanmış, kümenin bağlanacak kalanı var (Karar 23: "bağlanabilir kalan bağlanır";
-    /// §4.6.6-6): A ilk ödemenin adımıyla bağlandığı dosya kargolandı, B bağsız; ikinci ödemenin A + B <c>Shortage</c> kartına listenin
-    /// dosyasının (A'nınki) sürümüyle <c>hold</c>. Kargolanmış dosyaya karar yazılmaz (durumu, sürümü ve komut damgası aynı); karar
-    /// kapanmış dosyaya değil, bağla birlikte kalanın dosyasına iner (koşucunun kapanmış dosya kuralı). (baglanabilir) B yeni dosyaya
-    /// bağlanır, dosya <c>Held</c>, adım <c>Bound</c>, yanıt <c>shipped</c> değil. (canli) B devredilmemiş yayında: karar saklanır
-    /// (<c>Waiting</c>/<c>SessionLive</c>), B bağsız; yayın devredilince koşucu B'yi bağlar, saklı kararı B'nin dosyasına uygular.
-    /// Erken çıkılsaydı adım <c>Bound</c> olur, koşucu ve iş <c>Bound</c> adımı işlemez: ödenmiş B hiçbir listede görünmeden bağsız
-    /// kalırdı.
+    /// Seçimsiz kararda dosya yolunun dosyası kapanmış (kargolanmış ya da alıcı ödemeli), kümenin bağlanacak kalanı var (Karar 23:
+    /// "bağlanabilir kalan bağlanır"; §4.6.6-6; kontrolcü kararı 7, 10): A ilk ödemenin adımıyla bağlandığı dosya kargolandı ya da
+    /// masaüstünde "Alıcı öder" yapıldı, B bağsız; ikinci ödemenin A + B <c>Shortage</c> kartına listenin dosyasının (A'nınki) sürümüyle
+    /// <c>hold</c>. Kapanmış dosyaya karar yazılmaz (durumu, sürümü ve komut damgası aynı: masaüstünün "Alıcı öder"i ezilmez); karar bağla
+    /// birlikte kalanın dosyasına iner (koşucunun kapanmış dosya kuralı). (baglanabilir) B yeni dosyaya bağlanır (kapanmış dosya bağ
+    /// almaz), dosya <c>Held</c>, adım <c>Bound</c>, yanıt <c>shipped</c> değil ve kalanın dosyasını taşır. (canli) B devredilmemiş
+    /// yayında: karar saklanır (<c>Waiting</c>/<c>SessionLive</c>), B bağsız; yayın devredilince koşucu B'yi bağlar, saklı kararı B'nin
+    /// dosyasına uygular: karar devirden önce de sonra da kalanın dosyasına iner. Erken çıkılsaydı adım <c>Bound</c> olur, koşucu ve iş
+    /// <c>Bound</c> adımı işlemez: ödenmiş B hiçbir listede görünmeden bağsız kalırdı.
     /// </summary>
     [Theory]
-    [InlineData("baglanabilir")]
-    [InlineData("canli")]
-    public async Task Secimsiz_kararda_kargolanmis_dosyada_kalan_baglanir_karar_kalanin_dosyasina(string vaka)
+    [InlineData("baglanabilir", ShipmentStatus.Shipped)]
+    [InlineData("canli", ShipmentStatus.Shipped)]
+    [InlineData("baglanabilir", ShipmentStatus.RecipientPays)]
+    [InlineData("canli", ShipmentStatus.RecipientPays)]
+    public async Task Secimsiz_kararda_kargolanmis_dosyada_kalan_baglanir_karar_kalanin_dosyasina(string vaka, ShipmentStatus kapali)
     {
         var kit = await BankKitAsync();
         var customer = await CustomerAsync(kit);
@@ -808,7 +813,7 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
         await RunnerSeed.AllocateAsync(kit, firstPayment, record, 100m, DateTimeOffset.UtcNow.AddHours(-4));
         await RunnerSeed.BoundStepAsync(kit, firstPayment, customer, record, [a], DateTimeOffset.UtcNow.AddHours(-4));
         var fileA = (await kit.OrderAsync(a.Id)).ShipmentId!.Value;
-        await RunnerSeed.SetFileStatusAsync(kit, fileA, ShipmentStatus.Shipped);
+        await RunnerSeed.SetFileStatusAsync(kit, fileA, kapali);
         var secondPayment = await RunnerSeed.PaymentAsync(kit, 100m);
         await RunnerSeed.AllocateAsync(kit, secondPayment, record, 100m, DateTimeOffset.UtcNow.AddHours(-3));
         var stepId = await RunnerSeed.StepAsync(kit, secondPayment, customer,
@@ -817,7 +822,8 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
         var shipped = await kit.ShipmentAsync(fileA);
         var listed = await ListedShipmentAsync(kit, stepId);
         listed.Should().NotBeNull();
-        (listed!.Id, listed.Status).Should().Be((fileA, "shipped"), "ön koşul: listenin dosyası A'nın kargolanmış dosyası");
+        (listed!.Id, listed.Status).Should().Be((fileA, kapali.ToString().ToLowerInvariant()),
+            "ön koşul: listenin dosyası A'nın kapanmış dosyası");
         var requestId = Guid.NewGuid();
 
         var result = await OkAsync(await DecideAsync(kit, stepId,
@@ -844,7 +850,7 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
             (after.State, after.Reason).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null));
 
         var bFile = (await kit.OrderAsync(b.Id)).ShipmentId;
-        bFile.Should().NotBeNull("bağlanabilir kalan bağlanır (Karar 23)").And.NotBe(fileA, "kargolanmış dosya hedef olmaz");
+        bFile.Should().NotBeNull("bağlanabilir kalan bağlanır (Karar 23)").And.NotBe(fileA, "kapanmış dosya hedef olmaz");
         (await kit.ShipmentAsync(bFile!.Value)).Status.Should().Be(ShipmentStatus.Held, "karar bağla birlikte kalanın dosyasına");
         var rows = (await RunnerSeed.LoadStepAsync(kit, stepId)).Orders.ToDictionary(o => o.OrderId);
         (rows[a.Id].BoundShipmentId, rows[b.Id].BoundShipmentId).Should().Be(((Guid?)null, bFile),
@@ -854,7 +860,7 @@ public sealed class ShippingStepDecideTests : IClassFixture<BankTransfersApiFact
                 ("bound", false, false, bFile, "hold"));
         var fileNow = await kit.ShipmentAsync(fileA);
         (fileNow.Status, fileNow.Version, fileNow.CommandedAt).Should().Be(
-            (ShipmentStatus.Shipped, shipped.Version, shipped.CommandedAt), "kargolanmış dosyaya karar yazılmaz");
+            (kapali, shipped.Version, shipped.CommandedAt), "kapanmış dosyaya karar yazılmaz");
     }
 
     /// <summary>

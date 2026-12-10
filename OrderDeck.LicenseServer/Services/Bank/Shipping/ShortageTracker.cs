@@ -141,8 +141,10 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// Döngü kardeş bağlanınca biter: bekleyen kalmaz, iki okuma aynı olur (kardeş bağlayamadıkça sürer: (5)). <i>Bilinen bekleme</i>: (1)
 /// kardeş seçimsiz bir <c>NeedsDecision</c> kartıysa ve indirim sonucu değiştiriyorsa saklı karar operatör o kartı çözene dek bekler
 /// (kardeş listede görünür); (2) erteleme penceresinde dosya kargolanır ya da "Alıcı öder" yapılırsa saklı karar koşucunun kapanmış
-/// dosya kuralıyla düşer (yalnız Belirsiz'de); (3) kardeşin devredilmemiş yayında satırı varsa yayın devredilene dek bekler; (4) kargo
-/// listesinin borcu (<see cref="ShippingStepReader"/>, <c>debt</c>) düz okumadır, bilgi içindir; (5) bağlanabilir satırı olan
+/// dosya kuralıyla düşer (yalnız Belirsiz'de; <c>decide</c> Belirsiz'de kararı yalnız koşucunun bağlayacağı kalan varken saklar,
+/// kalansız adımda yazımsız 409 <c>sibling-pending</c> döner: kontrolcü kararı 10); (3) kardeşin devredilmemiş yayında satırı varsa
+/// yayın devredilene dek bekler; (4) kargo listesinin borcu (<see cref="ShippingStepReader"/>, <c>debt</c>) düz okumadır, bilgi
+/// içindir; (5) bağlanabilir satırı olan
 /// <c>Waiting</c> kardeş bağlayamıyorsa (kalıcı hatayla düşüyor, <c>RetryExhausted</c>: listede ve günlük uyarıda görünür; ya da satış
 /// senkronu kapalı, <c>ModeOff</c>: iş ve tahsis modu okumaz) saklı karar da kaldırma da kardeş bağlanana dek bekler (Belirsiz'de
 /// koşucu erteler, iş ve tahsis kaldırmaz). <i>Bilinen boşluklar</i> (kontrolcü kararı bekliyor; E incelemesi): bekleyen bağ devirle
