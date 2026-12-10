@@ -427,7 +427,8 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
         var (lic, _) = await EnabledLicenseAsync(sp);
         var txs = await AddIncomingAsync(sp, lic, "HAVALE ornek_musteri34", "HAVALE ornek_musteri34");
         var push = Push(sp);
-        var log = new LogRecorder<MatchingBankTransactionSink>();
+        // ErrorRecorder: TestHelpers.LogRecorder istisnayı saklamaz, "istisna nesnesi geçirilmez" iddiası onunla kırmızı veremez.
+        var log = new ErrorRecorder();
         using var sink = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), log);
         foreach (var tx in txs) await sink.OnNewIncomingAsync(tx, CancellationToken.None);
         (await DecisionsAsync(sp, lic)).Should().Equal(PaymentMatchDecision.Awaiting, PaymentMatchDecision.Awaiting);
@@ -435,12 +436,13 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
         var act = () => sink.FlushAsync(CancellationToken.None);
 
         await act.Should().NotThrowAsync();
-        var error = log.Entries.Where(e => e.Level >= LogLevel.Error).Should().ContainSingle().Subject;
+        var error = log.Errors.Should().ContainSingle().Subject;
         error.Message.Should().Contain("Bank transfer push failed: notifier not resolved").And.Contain($"{lic}:2");
+        error.Exception.Should().BeNull("yalnız tür adı yazılır, istisna nesnesi geçirilmez");
         push.Sent.Should().BeEmpty();
 
         await sink.FlushAsync(CancellationToken.None);
 
-        log.Entries.Where(e => e.Level >= LogLevel.Error).Should().ContainSingle("sayım düştü, ikinci flush sessiz");
+        log.Errors.Should().ContainSingle("sayım düştü, ikinci flush sessiz");
     }
 }
