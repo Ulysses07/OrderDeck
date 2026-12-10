@@ -5,8 +5,9 @@ namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 // Beklenti çekirdeğinin (PaymentExpectationMath) girdisi: okuyucunun veritabanından okuyup doldurduğu, veritabanından bağımsız
 // anlık görüntü (banka havalesi spec'i 2026-10-10 §2.1, §4.6.1-2). Çekirdek saf kalır; görüntüyü okuyucu kurar (S3a planı
 // Görev 6). S3d ayrı görüntü kurmadı: kargo adımı okuyucudan okur, adım satırlarını bindirmeyle (ExpectationStepOverlay) verir;
-// ShortageTracker yalnız yazımın tahsis farkını çekirdeğin Remaining'ine ekler. Tahsis kuralının birimi (AllocationUnit, §4.2)
-// bu görüntüden kurulur (S3b planı Görev 6).
+// ShortageTracker yazımın tahsis farkını çekirdeğin Remaining'ine ekler; devirde yeniden sormanın ücret tavanı (CeilingsAsync)
+// etkin tutarın üst sınırını kendisi kurar ve Remaining'e etkin tutar yerine onu verir. Tahsis kuralının birimi (AllocationUnit,
+// §4.2) bu görüntüden kurulur (S3b planı Görev 6).
 
 /// <summary>
 /// Bir ödeme isteği kaydı (<see cref="PaymentRequestRecord"/>), yani beklenti (spec §2.1).
