@@ -24,7 +24,11 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <c>CommandedAt</c>'tir (Karar 17 b): masaüstünün aynı türden kararı durumu değiştirmese de damgayı basar, geri çevirme ona dokunmaz.
 /// Kurulum sınıfın kitinden (mod On, bankasız lisans), adımlar <see cref="RunnerSeed"/> ile tohumlanır, koşucu DI'dan. Sıra
 /// <see cref="CommandHookFactory"/>'nin kancalarıyla (kayıttan ya da sorgudan hemen önce rakip); rakibin kilitte beklediği
-/// <see cref="AppLockWaiterProbe"/> ile görülür, sabit süre yok; önce sonuç, en sonda bekleme iddia edilir.
+/// <see cref="AppLockWaiterProbe"/> ile görülür, sabit süre yok; önce sonuç, en sonda bekleme iddia edilir. Kilit kancanın dönüşünde
+/// değil, tutan işlemin commit'inde bırakılır: o commit'ten hemen önce rakibin hâlâ beklediği bir kez daha yoklanır ve bekleme
+/// iddialarının ilki odur (kontrolcü eki d, <see cref="LockReleaseProbe"/>). Kilit bekleme sınırını aşan komut kilit bırakılmadan
+/// aynı başlıklı 409 <c>stale</c> ile döner, denemeleri tükenen koşucu kilit bırakılmadan döner; yoklama bunları dışarıda bırakır.
+/// İlk denemesi zaman aşımına uğrayıp sonraki denemesi bekleyen koşucunun sonucu yine kilit bırakıldıktan sonradır.
 /// </summary>
 public sealed partial class SalesCommandsRelationalTests
 {
@@ -64,6 +68,7 @@ public sealed partial class SalesCommandsRelationalTests
             {
                 attach = Task.Run(() => _kit.SendAsync(attachBody));
                 (waited, doneWhileHeld) = await LockWaitAsync(attach);
+                ProbeBeforeRelease();
             };
 
             (await RunStepAsync(step)).Should().Be(StepRunOutcome.Bound);
@@ -86,6 +91,7 @@ public sealed partial class SalesCommandsRelationalTests
             {
                 runner = Task.Run(() => RunStepAsync(step));
                 (waited, doneWhileHeld) = await LockWaitAsync(runner);
+                ProbeBeforeRelease();
             };
 
             await SendOkAsync(attachBody);
@@ -102,6 +108,8 @@ public sealed partial class SalesCommandsRelationalTests
         }
 
         (await _kit.ShipmentsOfAsync(customer)).Should().ContainSingle($"{sira}: sipariş iki dosyaya bağlanmaz");
+        _factory.Release.StillWaiting.Should().BeTrue(
+            $"{sira}: kaybeden kilit bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse($"{sira}: kaybeden önce girenin kilidi bırakılmadan bitmez");
         waited.Should().BeTrue($"{sira}: koşucu ve attach aynı ship kilidini ister");
     }
@@ -215,6 +223,7 @@ public sealed partial class SalesCommandsRelationalTests
         {
             runner = Task.Run(() => RunStepAsync(firstStep));
             (waited, doneWhileHeld) = await LockWaitAsync(runner);
+            ProbeBeforeRelease();
         };
 
         await SendOkAsync(_kit.ShipmentDecision(Guid.NewGuid(), firstOpen, "ship-now", (await _kit.ShipmentAsync(firstOpen)).Version));
@@ -224,6 +233,8 @@ public sealed partial class SalesCommandsRelationalTests
         var opened = (await _kit.OrderAsync(firstOrder.Id)).ShipmentId;
         opened.Should().NotBeNull().And.NotBe(firstOpen, "ship-now önce: koşucu yeni dosya açar");
         (await _kit.ShipmentAsync(firstOpen)).Should().BeEquivalentTo(new { Status = ShipmentStatus.Shipped, CumulativeAmount = 100m });
+        _factory.Release.StillWaiting.Should().BeTrue(
+            "ship-now önce: koşucu komutun kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse("ship-now önce: koşucu komutun kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("ship-now önce: koşucu ve shipment-decision aynı ship kilidini ister");
 
@@ -240,6 +251,7 @@ public sealed partial class SalesCommandsRelationalTests
         {
             command = Task.Run(() => _kit.SendAsync(_kit.ShipmentDecision(Guid.NewGuid(), secondOpen, "ship-now", screenVersion)));
             (waited, doneWhileHeld) = await LockWaitAsync(command);
+            ProbeBeforeRelease();
         };
 
         (await RunStepAsync(secondStep)).Should().Be(StepRunOutcome.Bound);
@@ -253,6 +265,8 @@ public sealed partial class SalesCommandsRelationalTests
         (await _kit.ShipmentAsync(secondOpen)).Should().BeEquivalentTo(new { Status = ShipmentStatus.Shipped, CumulativeAmount = 200m },
             "kargoya verme koşucunun yeni bağını da kapsar");
         (await _kit.OrderAsync(secondOrder.Id)).ShipmentId.Should().Be(secondOpen);
+        _factory.Release.StillWaiting.Should().BeTrue(
+            "koşucu önce: komut koşucunun kilidi bırakılmadan hemen önce hâlâ bekler: 409 zaman aşımından değil");
         doneWhileHeld.Should().BeFalse("koşucu önce: komut koşucunun kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("koşucu önce: komut ve koşucu aynı ship kilidini ister");
     }
@@ -284,6 +298,7 @@ public sealed partial class SalesCommandsRelationalTests
         {
             rival = Task.Run(() => _kit.SendAsync(sira == "attach önce" ? shipNowBody : attachBody));
             (waited, doneWhileHeld) = await LockWaitAsync(rival);
+            ProbeBeforeRelease();
         };
 
         await SendOkAsync(sira == "attach önce" ? attachBody : shipNowBody);
@@ -307,6 +322,8 @@ public sealed partial class SalesCommandsRelationalTests
                 "kargolanmış dosya yeni siparişi almaz");
             (await _kit.ShipmentsOfAsync(customer)).Should().HaveCount(2);
         }
+        _factory.Release.StillWaiting.Should().BeTrue(
+            $"{sira}: ikinci komut ilkinin kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse($"{sira}: ikinci komut ilkinin kilidi bırakılmadan bitmez");
         waited.Should().BeTrue($"{sira}: iki kargo komutu aynı ship kilidini ister");
     }
@@ -342,6 +359,7 @@ public sealed partial class SalesCommandsRelationalTests
             {
                 runner = Task.Run(() => RunStepAsync(held.Step));
                 (waited, doneWhileHeld) = await LockWaitAsync(runner);
+                ProbeBeforeRelease();
             };
 
             var command = await SendOkAsync(holdBody);
@@ -363,6 +381,7 @@ public sealed partial class SalesCommandsRelationalTests
             {
                 command = Task.Run(() => _kit.SendAsync(holdBody));
                 (waited, doneWhileHeld) = await LockWaitAsync(command);
+                ProbeBeforeRelease();
             };
 
             (await RunStepAsync(held.Step)).Should().Be(StepRunOutcome.Closed);
@@ -379,6 +398,8 @@ public sealed partial class SalesCommandsRelationalTests
 
         (await _kit.OrderAsync(held.Order)).ShipmentId.Should().BeNull($"{sira}: adımın kurduğu bağ çözüldü");
         (await RunnerSeed.LoadStepAsync(_kit, held.Step)).State.Should().Be(PaymentShipmentStepState.Closed);
+        _factory.Release.StillWaiting.Should().BeTrue(
+            $"{sira}: ikinci gelen ilkinin kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse($"{sira}: ikinci gelen ilkinin kilidi bırakılmadan bitmez");
         waited.Should().BeTrue($"{sira}: koşucu ve shipment-decision aynı ship kilidini ister");
     }
@@ -459,6 +480,13 @@ public sealed partial class SalesCommandsRelationalTests
         var waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connectionString, StepWaitLimit, CancellationToken.None);
         return (waited, rival.IsCompleted);
     }
+
+    /// <summary>Kanca gövdesinden (kontrolcü eki d): kilit kancanın dönüşünde değil, tutan işlemin commit'inde bırakılır; o commit'ten
+    /// hemen önce rakibin hâlâ kilitte beklediği yoklanır (<see cref="LockReleaseProbe"/>, sonuç <c>_factory.Release.StillWaiting</c>).
+    /// Tutan işlemin bağlamı kancayı tetikleyen kaydınkidir (<c>PredicateSaveHook.Saving</c>).</summary>
+    private void ProbeBeforeRelease() =>
+        _factory.Release.Arm(_factory.Hook.Saving ?? throw new InvalidOperationException("Yalnız kanca gövdesinden çağrılır."),
+            _connectionString, StepWaitLimit);
 
     /// <summary>Kaydedilmekte olan bağlam verilen adımı yazıyor mu (koşucunun kaydı).</summary>
     private static bool StepWrites(DbContext saving, Guid stepId) =>

@@ -39,10 +39,17 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// rakip (<see cref="ReadQueryHook"/>) ve düşen kayıtların SQL numaraları (<see cref="SaveFailureLog"/>); satış senkronunun ve banka
 /// kapısının alt sürümü kitin User-Agent'ına ayarlı. Yarışlar sıraya dayanır, sabit süre yok: rakip ya kancada baştan sona koşup commit
 /// eder ya da kancada başlatılır ve kilitte beklediği SQL Server'ın kendisinden görülür (<see cref="AppLockWaiterProbe"/>,
-/// <see cref="BlockedRequestProbe"/>); önce sonuç, en sonda bekleme iddia edilir. Kanca koşulu tutan ilk kayıtta tetiklenir
-/// (<see cref="BeforeSave"/>: isteğin kalp atışı gibi ön kayıtlar onu tüketmez). Kilitte bekleyecek rakip uç önce bir ısınma turundan
-/// geçer (<see cref="WarmUpDecideAsync"/>: jetonu tutmayan karar 409 <c>stale</c>, yazmaz): soğuk istek hattı kilidi tutan tarafı
-/// beklemesin. Kimlik, kullanıcı adı ve istek kimlikleri üretilir. Testcontainers kullanır; CI ubuntu işinde koşar.</para>
+/// <see cref="BlockedRequestProbe"/>); önce sonuç, en sonda bekleme iddia edilir. Kilidi tutan taraf bırakmadan hemen önce rakibin
+/// hâlâ beklediği bir kez daha yoklanır ve bekleme iddialarının ilki odur (kontrolcü eki d): kancada tutan işlemin commit'inden hemen
+/// önce (<see cref="LockReleaseProbe"/>), testin tuttuğu kilitte geri almadan hemen önce. Denemeleri kilit bekleme sınırında tükenip
+/// kilit bırakılmadan dönen sonuç (zaman aşımının 409 <c>stale</c>'i; <c>decide</c>'da kilit altındaki yeniden okumanınkiyle aynı
+/// gövde) böylece dışarıda kalır; ilk denemesi zaman aşımına uğrayıp sonraki denemesi bekleyen rakibin sonucu yine kilit
+/// bırakıldıktan sonradır. <c>disable</c> yarışının yoklaması zaten commit'in hemen öncesindedir (bekleme lisans satırının kilidinde,
+/// uygulama kilidinin zaman aşımı yolu yok). Kanca koşulu tutan ilk kayıtta tetiklenir
+/// (<see cref="BeforeSave(Func{DbContext, bool}, Func{Task})"/>: isteğin kalp atışı gibi ön kayıtlar onu tüketmez). Kilitte bekleyecek
+/// rakip uç önce bir ısınma turundan geçer (<see cref="WarmUpDecideAsync"/>: jetonu tutmayan karar 409 <c>stale</c>, yazmaz): soğuk
+/// istek hattı kilidi tutan tarafı beklemesin. Kimlik, kullanıcı adı ve istek kimlikleri üretilir. Testcontainers kullanır; CI ubuntu
+/// işinde koşar.</para>
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -76,6 +83,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
     {
         _factory.Hook.Disarm();
         _factory.Queries.Disarm();
+        _factory.Release.Disarm();
         _kit.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
@@ -116,11 +124,12 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         var loser = await RunnerSeed.StepAsync(_kit, second, customer, orders.Select(o => new RunnerSeed.Row(o.Id, 100m, record)));
         Task<StepRunOutcome>? rival = null;
         var (waited, doneWhileHeld) = (false, true);
-        BeforeSave(saving => WritesStep(saving, winner.Id), async () =>
+        BeforeSave(saving => WritesStep(saving, winner.Id), async saving =>
         {
             rival = Task.Run(() => RunAsync(loser));
             waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
             doneWhileHeld = rival.IsCompleted;
+            ProbeBeforeRelease(saving);
         });
 
         (await RunAsync(winner.Id)).Should().Be(StepRunOutcome.Bound);
@@ -149,6 +158,8 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         RunnerSeed.BoundOf((await RunnerSeed.EventsAsync(_kit, loser)).Should()
                 .ContainSingle(e => e.Action == BankDecisionActions.ShipmentBound).Subject)
             .Should().BeEquivalentTo(new RunnerSeed.BoundDetails(null, 0, 0, new Dictionary<string, int> { ["boundelsewhere"] = 2 }));
+        _factory.Release.StillWaiting.Should().BeTrue(
+            "kaybeden kazananın kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse("kaybeden kazananın kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("iki koşucu aynı ship kilidini ister");
     }
@@ -401,7 +412,9 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
     /// inceltmesi): kilit testin kendi işleminde tutulur, <c>decide</c> ön denetimi geçip kilitte bekler (<see cref="AppLockWaiterProbe"/>),
     /// kalan 80'i kapatan "Evet" commit eder (soru kalkar, jeton + 1), kilit bırakılır. Kilit altındaki yeniden okuma adımı soru beklemiyor
     /// bulur (bu yol jetona da düşebilir: ikisi de 409 <c>stale</c>): <c>RecipientPays</c> yok, dosya açılmadı, <c>ShipmentDecided</c> ve
-    /// <c>LastRequestId</c> yok.
+    /// <c>LastRequestId</c> yok. Kilit "Evet" sürerken de tutulur: geri almadan hemen önce kararın hâlâ beklediği yoklanır (kontrolcü eki
+    /// d). İki denemesi de kilit bekleme sınırında tükenen karar kilit bırakılmadan aynı 409 <c>stale</c> gövdesiyle dönerdi; ilk denemesi
+    /// zaman aşımına uğrayıp ikincisi bekliyorsa sonuç yine kilit bırakıldıktan sonraki yeniden okumadandır.
     /// </summary>
     [Fact]
     public async Task Decide_ship_kilidini_beklerken_Evet_Shortagei_kaldirirsa_409_stale()
@@ -412,7 +425,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         await WarmUpDecideAsync(asked.Id);
         BankDecisionReply confirmed;
         HttpResponseMessage decided;
-        bool waited, doneWhileHeld;
+        bool waited, doneWhileHeld, stillWaiting;
 
         await using (var holder = NewDb())
         await using (var held = await holder.Database.BeginTransactionAsync())
@@ -423,6 +436,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
             waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
             confirmed = await ConfirmTxAsync(tx, customer, [record]);
             doneWhileHeld = decide.IsCompleted;
+            stillWaiting = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
             await held.RollbackAsync();
             decided = await decide.WaitAsync(WaitLimit);
         }
@@ -434,6 +448,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
             (PaymentShipmentStepState.Waiting, (PaymentShipmentStepDecision?)null, (Guid?)null), "Evet kaldırdı, karar yazmadı");
         (await _kit.ShipmentsOfAsync(customer)).Should().BeEmpty("RecipientPays yok");
         (await RunnerSeed.EventsAsync(_kit, asked.Id)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecided);
+        stillWaiting.Should().BeTrue("karar kilit bırakılmadan hemen önce hâlâ bekler: 409 zaman aşımından değil, yeniden okumadan");
         doneWhileHeld.Should().BeFalse("karar kilit bırakılmadan bitmez");
         waited.Should().BeTrue("karar ön denetimi geçip ship kilidinde bekler");
     }
@@ -467,10 +482,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
 
         if (sira == "decide önce")
         {
-            BeforeSave(saving => Adds(saving, BankDecisionActions.ShipmentDecided), async () =>
+            BeforeSave(saving => Adds(saving, BankDecisionActions.ShipmentDecided), async saving =>
             {
                 rival = Task.Run(() => _kit.SendAsync(attachBody));
                 (waited, doneWhileHeld) = await WaitForLockAsync(rival);
+                ProbeBeforeRelease(saving);
             });
             decided = await DecideAsync(card, "normal", 0, orders: [(picked.Id, picked.SyncVersion)]);
             rival.Should().NotBeNull();
@@ -486,10 +502,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         }
         else
         {
-            BeforeSave(LogsCommand, async () =>
+            BeforeSave(LogsCommand, async saving =>
             {
                 rival = Task.Run(() => DecideAsync(card, "normal", 0, orders: [(picked.Id, picked.SyncVersion)]));
                 (waited, doneWhileHeld) = await WaitForLockAsync(rival);
+                ProbeBeforeRelease(saving);
             });
             attach = await _kit.SendAsync(attachBody);
             rival.Should().NotBeNull();
@@ -506,6 +523,8 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         }
 
         (await _kit.ShipmentsOfAsync(customer)).Should().ContainSingle($"{sira}: tek dosya");
+        _factory.Release.StillWaiting.Should().BeTrue(
+            $"{sira}: kaybeden kilit bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse($"{sira}: kaybeden önce girenin kilidi bırakılmadan bitmez");
         waited.Should().BeTrue($"{sira}: ikisi aynı ship kilidini ister");
     }
@@ -538,10 +557,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
 
         if (sira == "decide önce")
         {
-            BeforeSave(saving => Adds(saving, BankDecisionActions.ShipmentDecided), async () =>
+            BeforeSave(saving => Adds(saving, BankDecisionActions.ShipmentDecided), async saving =>
             {
                 runner = Task.Run(() => RunAsync(runnerStep));
                 (waited, doneWhileHeld) = await WaitForLockAsync(runner);
+                ProbeBeforeRelease(saving);
             });
             var result = await OkAsync(await DecideAsync(card, "normal", 0, orders: [(order.Id, order.SyncVersion)]));
             runner.Should().NotBeNull();
@@ -561,10 +581,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         }
         else
         {
-            BeforeSave(saving => WritesStep(saving, runnerStep), async () =>
+            BeforeSave(saving => WritesStep(saving, runnerStep), async saving =>
             {
                 decide = Task.Run(() => DecideAsync(card, "normal", 0, orders: [(order.Id, order.SyncVersion)]));
                 (waited, doneWhileHeld) = await WaitForLockAsync(decide);
+                ProbeBeforeRelease(saving);
             });
             (await RunAsync(runnerStep)).Should().Be(StepRunOutcome.Bound);
             decide.Should().NotBeNull();
@@ -579,6 +600,8 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         }
 
         (await _kit.ShipmentsOfAsync(customer)).Should().ContainSingle($"{sira}: tek dosya");
+        _factory.Release.StillWaiting.Should().BeTrue(
+            $"{sira}: kaybeden kilit bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse($"{sira}: kaybeden önce girenin kilidi bırakılmadan bitmez");
         waited.Should().BeTrue($"{sira}: ikisi aynı ship kilidini ister");
     }
@@ -603,10 +626,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         var proposed = Guid.NewGuid();
         Task<HttpResponseMessage>? decide = null;
         var (waited, doneWhileHeld) = (false, true);
-        BeforeSave(LogsCommand, async () =>
+        BeforeSave(LogsCommand, async saving =>
         {
             decide = Task.Run(() => DecideAsync(card, "normal", 0, orders: [(decidedOrder.Id, decidedOrder.SyncVersion)]));
             (waited, doneWhileHeld) = await WaitForLockAsync(decide);
+            ProbeBeforeRelease(saving);
         });
 
         var attach = await _kit.SendAsync(_kit.Body(Guid.NewGuid(), "attach-shipment",
@@ -622,6 +646,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         (await _kit.OrderAsync(attached.Id)).ShipmentId.Should().Be(proposed);
         (await _kit.OrderAsync(untouched.Id)).ShipmentId.Should().BeNull("hiçbirinin seçmediği sipariş bağsız");
         (await _kit.ShipmentsOfAsync(customer)).Should().ContainSingle();
+        _factory.Release.StillWaiting.Should().BeTrue("karar attach'ın kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse("karar attach'ın kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("karar ve attach aynı ship kilidini ister");
     }
@@ -672,10 +697,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         var ttFile = Guid.NewGuid();
         Task<StepRunOutcome>? runner = null;
         var (waited, doneWhileHeld) = (false, true);
-        BeforeSave(LogsCommand, async () =>
+        BeforeSave(LogsCommand, async saving =>
         {
             runner = Task.Run(() => RunAsync(ttStep.Id));
             (waited, doneWhileHeld) = await WaitForLockAsync(runner);
+            ProbeBeforeRelease(saving);
         });
         var attach = await _kit.SendAsync(_kit.Body(Guid.NewGuid(), "attach-shipment",
             new { customerId = tt, proposedShipmentId = ttFile, subset = true }, [(ttElse.Id, ttElse.SyncVersion)]));
@@ -684,6 +710,7 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         (await runner!).Should().Be(StepRunOutcome.Bound);
         (await _kit.OrderAsync(ttOrder.Id)).ShipmentId.Should().Be(ttFile, "koşucu attach'ın commit ettiği TT dosyasına bağlar");
         (await _kit.OrderAsync(ttElse.Id)).ShipmentId.Should().Be(ttFile);
+        _factory.Release.StillWaiting.Should().BeTrue("TT koşucusu TT kilidi bırakılmadan hemen önce hâlâ bekler (zaman aşımıyla dönmez)");
         doneWhileHeld.Should().BeFalse("TT koşucusu attach'ın TT kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("TT koşucusu TT kilidini ister");
 
@@ -901,10 +928,11 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         await WarmUpDecideAsync(stepId);
         Task<HttpResponseMessage>? decide = null;
         var (waited, doneWhileHeld) = (false, true);
-        BeforeSave(LogsCommand, async () =>
+        BeforeSave(LogsCommand, async saving =>
         {
             decide = Task.Run(() => DecideAsync(stepId, "hold", before.Version, shipmentVersion: version));
             (waited, doneWhileHeld) = await WaitForLockAsync(decide);
+            ProbeBeforeRelease(saving);
         });
 
         var command = await _kit.SendAsync(_kit.ShipmentDecision(Guid.NewGuid(), file, "ship-now", version));
@@ -920,6 +948,8 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
             before.State, before.Reason, before.Version, Decision = (PaymentShipmentStepDecision?)null, LastRequestId = (Guid?)null,
         }, "kaybeden karar yazmaz");
         (await RunnerSeed.EventsAsync(_kit, stepId)).Should().BeEmpty();
+        _factory.Release.StillWaiting.Should().BeTrue(
+            "karar komutun kilidi bırakılmadan hemen önce hâlâ bekler: 409 zaman aşımından değil, kilit altındaki dosya yolundan");
         doneWhileHeld.Should().BeFalse("karar komutun kilidi bırakılmadan bitmez");
         waited.Should().BeTrue("karar ve shipment-decision aynı ship kilidini ister");
     }
@@ -1238,10 +1268,14 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
     /// Kayıttan hemen önce bir kez, koşulu tutan ilk kayıtta (<see cref="RaceSaveHook.Once(Func{DbContext, Task})"/>): tutmayan kayıtta kanca
     /// yeniden kurulur; isteğin kalp atışı ya da başka bir ön kayıt onu tüketmez. Kanca gövdesi sürerken başka kayıt onu tetiklemez.
     /// </summary>
-    private void BeforeSave(Func<DbContext, bool> when, Func<Task> action) =>
+    private void BeforeSave(Func<DbContext, bool> when, Func<Task> action) => BeforeSave(when, _ => action());
+
+    /// <summary><see cref="BeforeSave(Func{DbContext, bool}, Func{Task})"/>; eylem kaydedilmekte olan bağlamı görür: kilidi tutan
+    /// işlemin bağlamıdır (<see cref="ProbeBeforeRelease"/>).</summary>
+    private void BeforeSave(Func<DbContext, bool> when, Func<DbContext, Task> action) =>
         _factory.Hook.Once(async saving =>
         {
-            if (when(saving)) await action();
+            if (when(saving)) await action(saving);
             else BeforeSave(when, action);
         });
 
@@ -1252,6 +1286,12 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         var waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
         return (waited, rival.IsCompleted);
     }
+
+    /// <summary>Kanca gövdesinden (kontrolcü eki d): kilit kancanın dönüşünde değil, tutan işlemin commit'inde bırakılır; o commit'ten
+    /// hemen önce rakibin hâlâ kilitte beklediği yoklanır (<see cref="LockReleaseProbe"/>, sonuç
+    /// <c>_factory.Release.StillWaiting</c>).</summary>
+    /// <param name="holder">Kancayı tetikleyen kaydın bağlamı: kilidi tutan işlemin bağlamı.</param>
+    private void ProbeBeforeRelease(DbContext holder) => _factory.Release.Arm(holder, _connStr, WaitLimit);
 
     /// <summary>Kaydedilmekte olan bağlamda verilen adlı olay ekleniyor mu: kancanın hangi kayıtta tetiklendiğini belirler.</summary>
     private static bool Adds(DbContext saving, string action) =>
@@ -1293,8 +1333,9 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
         new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_connStr).Options);
 
     /// <summary><see cref="RelationalApiFactory"/> + ortak yarış kancaları (<c>DecisionApiFactory</c>'nin deseni): kayıttan hemen önce
-    /// rakip (<see cref="RaceSaveHook"/>), verilen komuttan hemen önce rakip (<see cref="ReadQueryHook"/>) ve düşen kayıtların SQL
-    /// numaraları (<see cref="SaveFailureLog"/>); satış senkronunun ve banka kapısının (<c>attach-shipment</c>, Karar 3) alt sürümü kitin
+    /// rakip (<see cref="RaceSaveHook"/>), verilen komuttan hemen önce rakip (<see cref="ReadQueryHook"/>), düşen kayıtların SQL
+    /// numaraları (<see cref="SaveFailureLog"/>) ve kilidi tutan işlemin commit'inden hemen önceki yoklama
+    /// (<see cref="LockReleaseProbe"/>); satış senkronunun ve banka kapısının (<c>attach-shipment</c>, Karar 3) alt sürümü kitin
     /// User-Agent'ına ayarlı. Uygulamanın her bağlamına bağlanır; kurulmamışken şeffaftır.</summary>
     private sealed class RaceFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
@@ -1304,12 +1345,15 @@ public sealed class ShippingStepRaceTests : IAsyncLifetime
 
         public SaveFailureLog Failures { get; } = new();
 
+        public LockReleaseProbe Release { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
             ["OrderDeck:Bank:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries, Failures);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(Hook, Queries, Failures, Release);
     }
 }
