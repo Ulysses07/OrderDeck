@@ -70,23 +70,27 @@ public sealed class BankMatchSweepJobTests
         return new LicenseDbContext(options.Options);
     }
 
-    /// <summary>Üretimdeki gibi: iş, karar servisi, bağdaştırıcı ve eşleştirici aynı kapsamlı bağlamı paylaşır
-    /// (<see cref="BankServiceGraph"/>). Lisans tohumlanmaz: değerlendirme gölge yoldadır, 1b'nin kuyruğu boştur (koruma).</summary>
-    private static BankMatchSweepJob Job(LicenseDbContext db, ILogger<BankMatchSweepJob>? log = null)
+    /// <summary>Üretimdeki gibi: iş, karar servisi, bağdaştırıcı, eşleştirici ve bildirici aynı kapsamlı bağlamı paylaşır
+    /// (<see cref="BankServiceGraph"/>). Lisans tohumlanmaz: değerlendirme gölge yoldadır, 1b'nin kuyruğu boştur (koruma).
+    /// <paramref name="push"/> verilirse bildirimler ona gider.</summary>
+    private static BankMatchSweepJob Job(LicenseDbContext db, ILogger<BankMatchSweepJob>? log = null,
+        RecordingNotificationSender? push = null)
     {
-        var graph = BankServiceGraph.Build(db);
+        var graph = BankServiceGraph.Build(db, push: push);
         return log is null
             ? graph.Sweep
-            : new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, Options.Create(new BankOptions()), log);
+            : new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, graph.Notifier, Options.Create(new BankOptions()), log);
     }
 
-    /// <summary>Karar yolundaki tarama: geçerli (üretilmiş) banka anahtarıyla iş ve karar servisi; <see cref="EnabledLicense"/>
-    /// lisansının <c>Since</c>'ten yeni hareketleri karar yolundan değerlendirilir (1. aşama ve 1b).</summary>
-    private static BankMatchSweepJob DecisionJob(LicenseDbContext db, ILogger<BankMatchSweepJob> log)
+    /// <summary>Karar yolundaki tarama: geçerli (üretilmiş) banka anahtarıyla iş, karar servisi ve bildirici;
+    /// <see cref="EnabledLicense"/> lisansının <c>Since</c>'ten yeni hareketleri karar yolundan değerlendirilir (1. aşama ve 1b).
+    /// <paramref name="push"/> verilirse bildirimler ona gider.</summary>
+    private static BankMatchSweepJob DecisionJob(LicenseDbContext db, ILogger<BankMatchSweepJob> log,
+        RecordingNotificationSender? push = null)
     {
         var bank = new BankOptions { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
-        var graph = BankServiceGraph.Build(db, bank);
-        return new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, Options.Create(bank), log);
+        var graph = BankServiceGraph.Build(db, bank, push: push);
+        return new BankMatchSweepJob(db, graph.Reconciler, graph.Decisions, graph.Notifier, Options.Create(bank), log);
     }
 
     /// <summary>Obifin bağlantısı olan bir lisans (kaydetmez): tarama yalnız bunların hareketlerine bakar. Kimlik alanı
@@ -919,6 +923,115 @@ public sealed class BankMatchSweepJobTests
         (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == poisoned.Id)).Decision
             .Should().Be(PaymentMatchDecision.Awaiting, "sonraki koşu yeniden dener");
     }
+
+    // ---- Yayıncıya havale bildirimi (S3c planı Görev 4, Karar 4) ----
+
+    /// <summary>Koşuda yeni doğan <c>Awaiting</c>'ler lisans başına tek bildirimde birleşir (tasarım §6): A'da iki kullanıcı adlı
+    /// hareket (soru) ve bir sinyalsiz (<c>Unmatched</c>: sayılmaz), B'de bir kullanıcı adlı. Gövde yalnız sayı, alıcı lisansın
+    /// kiracısı. İkinci koşu yeni soru doğurmaz, bildirim de üretmez.</summary>
+    [Fact]
+    public async Task Karar_yolunda_yeni_Awaitingler_lisans_basina_tek_bildirim_Unmatched_sayilmaz()
+    {
+        using var db = NewDb();
+        var first = EnabledLicense(db);
+        var second = EnabledLicense(db);
+        AddCustomer(db, first, "ornek_musteri34");
+        AddCustomer(db, second, "ornek_musteri34");
+        db.BankTransactions.AddRange(
+            Tx(first, "HAVALE ornek_musteri34", TimeSpan.FromDays(3)), Tx(first, "HAVALE ornek_musteri34", TimeSpan.FromDays(2)),
+            Tx(first, "HAVALE siparis", TimeSpan.FromDays(1)), Tx(second, "HAVALE ornek_musteri34", TimeSpan.FromDays(2)));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var push = new RecordingNotificationSender();
+
+        await DecisionJob(db, new LogRecorder(), push).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().Select(m => m.Decision).ToListAsync()).Should().BeEquivalentTo(new[]
+        {
+            PaymentMatchDecision.Awaiting, PaymentMatchDecision.Awaiting, PaymentMatchDecision.Unmatched,
+            PaymentMatchDecision.Awaiting,
+        }, "ön koşul: üç soru, bir eşleşmeyen");
+        var firstTenant = await TenantOf(db, first);
+        var secondTenant = await TenantOf(db, second);
+        push.Sent.Select(n => (n.CustomerId, n.Body)).Should().BeEquivalentTo(new[]
+        {
+            (firstTenant, "2 havale onay bekliyor"),
+            (secondTenant, "1 havale onay bekliyor"),
+        }, "lisans başına tek bildirim; Unmatched sayılmaz");
+        push.Sent.Should().OnlyContain(n => n.Title == "Banka havalesi" && n.Data!["type"] == "bank-transfer");
+
+        await DecisionJob(db, new LogRecorder(), push).RunAsync(CancellationToken.None);
+
+        push.Sent.Should().HaveCount(2, "ikinci koşu yeni soru doğurmaz, bildirim üretmez");
+    }
+
+    /// <summary>Review Focus 1: koşu bir hareketin hatasıyla düşse de (sonda <see cref="AggregateException"/>) commit edilmiş
+    /// sorular bildirilir; bildirim <c>finally</c>'de, istisna işten çıkmadan önce gider. Tarama onları bir daha değerlendirmez
+    /// (<c>AlreadyDecided</c>): istisna bildirimi yutsaydı kayıp kalıcı olurdu.</summary>
+    [Fact]
+    public async Task Kosu_duserken_bile_bildirim_AggregateExceptiondan_once_gider()
+    {
+        var probe = new SaveProbe();
+        using var db = NewDb(probe); var lic = EnabledLicense(db);
+        AddCustomer(db, lic, "ornek_musteri34");
+        var poisoned = Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(5));
+        db.BankTransactions.AddRange(poisoned, Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(4)),
+            Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(3)));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        probe.FailFor = poisoned.Id;
+        var push = new RecordingNotificationSender();
+
+        var act = () => DecisionJob(db, new LogRecorder(), push).RunAsync(CancellationToken.None);
+
+        (await act.Should().ThrowAsync<AggregateException>()).Which.Message.Should().Contain("taraması 1 harekette düştü");
+        push.Sent.Should().ContainSingle("koşunun iki sorusu tek bildirimde").Which.Body.Should().Be("2 havale onay bekliyor");
+    }
+
+    /// <summary>Review Focus 1: işin kendi iptalinde de commit edilmiş soru bildirilir
+    /// (<see cref="Isin_kendi_iptali_dongu_ortasinda_hemen_yukari_cikar_hata_sayilmaz"/> düzeneği, karar yolunda): ilk sorunun
+    /// kaydından sonra iş iptal edilir, iş <see cref="OperationCanceledException"/> ile çıkar, bildirim yine gider. <c>finally</c>
+    /// iptal edilemez jeton geçirir; işin jetonu geçseydi kapı okuması iptalle düşer, bildirim kalıcı kaybolurdu.</summary>
+    [Fact]
+    public async Task Is_iptal_edilince_de_commit_edilen_soru_bildirilir()
+    {
+        var probe = new SaveProbe();
+        using var db = NewDb(probe); var lic = EnabledLicense(db);
+        AddCustomer(db, lic, "ornek_musteri34");
+        db.BankTransactions.AddRange(Enumerable.Range(0, 3)
+            .Select(i => Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(3) - TimeSpan.FromMinutes(i))));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        using var cts = new CancellationTokenSource();
+        probe.CancelAfterSave = cts;   // ilk sorunun kaydı commit edilince iş iptal edilir
+        var push = new RecordingNotificationSender();
+
+        var act = () => DecisionJob(db, new LogRecorder(), push).RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        (await db.PaymentMatches.AsNoTracking().Select(m => m.Decision).ToListAsync())
+            .Should().Equal(new[] { PaymentMatchDecision.Awaiting }, "ön koşul: iptalden önce tek soru commit edildi");
+        push.Sent.Should().ContainSingle().Which.Body.Should().Be("1 havale onay bekliyor");
+    }
+
+    /// <summary>Koruma kolu: gölge yolda (anahtarsız iş, soruları açık olmayan lisans) soru doğmaz, bildirim de yok.</summary>
+    [Fact]
+    public async Task Golge_yolda_bildirim_yok()
+    {
+        using var db = NewDb(); var lic = ConnectedLicense(db);
+        AddCustomer(db, lic, "ornek_musteri34");
+        db.BankTransactions.Add(Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(2)));
+        await db.SaveChangesAsync();
+        var push = new RecordingNotificationSender();
+
+        (await Job(db, push: push).RunAsync(CancellationToken.None)).Should().Be(1, "ön koşul: hareket gölgede değerlendirildi");
+
+        push.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>Lisansın kiracısı (bildirimin alıcısı).</summary>
+    private static Task<Guid> TenantOf(LicenseDbContext db, Guid lic) =>
+        db.Licenses.AsNoTracking().Where(l => l.Id == lic).Select(l => l.CustomerId).SingleAsync();
 
     /// <summary>K5'in okuma sayacı, sınıf boyunca tek örnek. Tekil (singleton) kesmecidir: her yeni örnek EF'e yeni iç servis
     /// sağlayıcı kurdurur (bağlamın <c>OnConfiguring</c>'i yüzünden iki), süreçte 20'yi aşan sağlayıcı

@@ -415,6 +415,9 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Observability.AdminJobAlerts>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Privacy.DataDestructionDigestJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankDataRetentionJob>();
+        // Yayıncıya havale bildirimi (spec 2026-10-10 §6 "Yayıncıya push"; S3c planı Karar 4): taramanın koşuda yeni doğan
+        // sorularını lisans başına tek bildirimle gönderir; gönderim anında hâli yeniden okur, hiç fırlatmaz. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferNotifier>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankMatchSweepJob>();
         // Hizmet sonu + 30 gün yerel silme ve Obifin tarafının hatırlatması (KVKK K-6, Ö-9). BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankServiceEndPurgeJob>();

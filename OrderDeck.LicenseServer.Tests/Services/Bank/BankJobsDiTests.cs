@@ -62,6 +62,7 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
         sp.GetRequiredService<ObifinAccountRefreshJob>().Should().NotBeNull();
         sp.GetRequiredService<BankDataRetentionJob>().Should().NotBeNull();
         sp.GetRequiredService<BankMatchSweepJob>().Should().NotBeNull();
+        sp.GetRequiredService<BankTransferNotifier>().Should().NotBeNull("tarama yeni havale sorularını yayıncıya bildirir");
         sp.GetRequiredService<BankPaymentDecisionService>().Should().NotBeNull("sink ve tarama değerlendirmeyi çağırır");
         sp.GetRequiredService<PaymentMatchReconcileJob>().Should().NotBeNull(
             "dekont onayı işi zamanlar; Hangfire kurucusunu (karar servisi dahil, S3b planı Görev 11) DI'dan çözer");

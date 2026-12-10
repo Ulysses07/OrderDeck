@@ -89,7 +89,15 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (<see cref="BankEvaluationOutcome.GaveUp"/>: iki çakışma, hiçbir şey yazılmadı) ve yeniden değerlendirmenin iki çakışması hata
 /// değildir; servis uyarı loglar.</para>
 /// <para>Çekimle eşzamanlı koşabilir: aynı hareketi sink de değerlendiriyorsa gölgede eşleştirici tek satırda buluşturur, karar
-/// yolunda hareket başına tek satır indeksi kaybedeni yeniden denemeye düşürür ve o satıra dokunmaz (tek satır, tek olay).</para></summary>
+/// yolunda hareket başına tek satır indeksi kaybedeni yeniden denemeye düşürür ve o satıra dokunmaz (tek satır, tek olay).</para>
+/// <para><b>Yayıncıya bildirim (tasarım §6 "Yayıncıya push"; S3c planı Karar 4).</b> Koşuda yeni doğan sorular lisans başına sayılır
+/// (<see cref="NewAwaitingTally"/>): 1. aşamanın ve 1b'nin <see cref="BankEvaluationOutcome.Awaiting"/>'i ile 3. aşamanın soruya
+/// dönen satırı; ikisi de commit'ten sonra döner. <c>Unmatched</c>, gölge yol ve 2. aşama sayılmaz. Sayım koşunun sonunda,
+/// <c>finally</c>'de tek çağrıyla <see cref="BankTransferNotifier"/>'a gider, iptal edilemez jetonla: koşunun
+/// <see cref="AggregateException"/>'ı, işin iptali ya da beklenmeyen hata commit edilmiş soruların bildirimini düşürmez (tarama onları
+/// bir daha değerlendirmez); bildirici fırlatmaz, asıl istisnayı maskelemez. "Evet"in yeniden değerlendirme tetiği
+/// (<see cref="BankPaymentDecisionService.ConfirmAsync"/>'in commit sonrası adımı) bu yoldan geçmez, bildirim üretmez: operatör
+/// listededir.</para></summary>
 [DisableConcurrentExecution(LockResource, 300)]
 [AutomaticRetry(Attempts = 0, OnAttemptsExceeded = AttemptsExceededAction.Fail)]
 public sealed class BankMatchSweepJob
@@ -117,18 +125,37 @@ public sealed class BankMatchSweepJob
     private readonly LicenseDbContext _db;
     private readonly PaymentMatchReconciler _reconciler;
     private readonly BankPaymentDecisionService _decisions;
+    private readonly BankTransferNotifier _notifier;
     private readonly BankOptions _bank;
     private readonly ILogger<BankMatchSweepJob> _log;
 
     public BankMatchSweepJob(LicenseDbContext db, PaymentMatchReconciler reconciler, BankPaymentDecisionService decisions,
-        IOptions<BankOptions> bank, ILogger<BankMatchSweepJob> log)
+        BankTransferNotifier notifier, IOptions<BankOptions> bank, ILogger<BankMatchSweepJob> log)
     {
-        _db = db; _reconciler = reconciler; _decisions = decisions; _bank = bank.Value; _log = log;
+        _db = db; _reconciler = reconciler; _decisions = decisions; _notifier = notifier; _bank = bank.Value; _log = log;
     }
 
     /// <summary>1. aşamada değerlendirilen hareket sayısını döner (1b'nin, 2. ve 3. aşamanın sayısı günlükte). Değerlendirmenin
-    /// vazgeçtiği ya da silinmiş bulduğu hareket sayılmaz.</summary>
+    /// vazgeçtiği ya da silinmiş bulduğu hareket sayılmaz. Koşunun yeni soruları her çıkışta (dönüş, hata, iptal) bildirilir
+    /// (sınıf özeti, "Yayıncıya bildirim").</summary>
     public async Task<int> RunAsync(CancellationToken ct = default)
+    {
+        var tally = new NewAwaitingTally();
+        try
+        {
+            return await RunStagesAsync(tally, ct);
+        }
+        finally
+        {
+            // Sorular commit edildi: iptal edilemez jeton (işin jetonu iptaldeyse kapı okuması düşer, bildirim kalıcı kaybolurdu).
+            // Bildirici fırlatmaz: asıl istisna (AggregateException, iptal) maskelenmez.
+            await _notifier.NotifyNewAwaitingAsync(tally.Drain(), CancellationToken.None);
+        }
+    }
+
+    /// <summary><see cref="RunAsync"/>'in gövdesi: dört aşama; 1. aşama, 1b ve 3. aşamanın yeni soruları
+    /// <paramref name="tally"/>'ye sayılır.</summary>
+    private async Task<int> RunStagesAsync(NewAwaitingTally tally, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var since = now.AddDays(-LookbackDays);
@@ -147,7 +174,7 @@ public sealed class BankMatchSweepJob
             .ToListAsync(ct);
 
         var failures = new Failures();
-        var matched = await EvaluateAllAsync(missed, failures, ct);
+        var matched = await EvaluateAllAsync(missed, failures, tally, ct);
         if (missed.Count > 0)
             _log.LogInformation("Banka eşleştirme taraması: {Matched} kaçırılmış hareket değerlendirildi, {Failed} düştü",
                 matched, failures.Failed);
@@ -165,7 +192,7 @@ public sealed class BankMatchSweepJob
                 .ToList();
             var (failedBefore, consecutiveBefore) = (failures.Failed, failures.Consecutive);
             failures.Consecutive = 0;
-            var evaluated = await EvaluateAllAsync(pending, failures, ct);
+            var evaluated = await EvaluateAllAsync(pending, failures, tally, ct);
             queueAborted = failures.Aborted;
             failures.Consecutive = consecutiveBefore;
             if (pending.Count > 0)
@@ -184,7 +211,8 @@ public sealed class BankMatchSweepJob
                 + "değerlendirildi", reevaluated);
 
         // 3. aşama (sınıf özeti): ardışık sayaç 1. ve 2. aşamayla ortak, biri kesildiyse koşmaz; bu koşuda düşen hareket atlanır.
-        var reasked = failures.Aborted ? 0 : await ReevaluateUnmatchedAfterIbanChangesAsync(reevaluationSince, failures, ct);
+        var reasked = failures.Aborted ? 0
+            : await ReevaluateUnmatchedAfterIbanChangesAsync(reevaluationSince, failures, tally, ct);
         if (reasked > 0)
             _log.LogInformation("Banka eşleştirme taraması: IBAN hafızası değiştikten sonra {Reasked} eşleşmeyen havale yeniden "
                 + "soruldu", reasked);
@@ -201,9 +229,11 @@ public sealed class BankMatchSweepJob
     }
 
     /// <summary>1. aşamanın ve 1b'nin döngüsü (sınıf özeti): her hareket <see cref="BankPaymentDecisionService.EvaluateAsync"/>'ten
-    /// geçer; hata sayılır ve sıradakine geçilir, izleyici <see cref="TrackerClearInterval"/> harekette bir boşaltılır.
-    /// Değerlendirilen (vazgeçilmeyen, silinmemiş) hareket sayısını döner.</summary>
-    private async Task<int> EvaluateAllAsync(IReadOnlyList<BankTransaction> transactions, Failures failures, CancellationToken ct)
+    /// geçer; hata sayılır ve sıradakine geçilir, izleyici <see cref="TrackerClearInterval"/> harekette bir boşaltılır. Commit
+    /// edilmiş <see cref="BankEvaluationOutcome.Awaiting"/> <paramref name="tally"/>'ye sayılır. Değerlendirilen (vazgeçilmeyen,
+    /// silinmemiş) hareket sayısını döner.</summary>
+    private async Task<int> EvaluateAllAsync(IReadOnlyList<BankTransaction> transactions, Failures failures,
+        NewAwaitingTally tally, CancellationToken ct)
     {
         var evaluated = 0;
         for (var i = 0; i < transactions.Count; i++)
@@ -211,9 +241,9 @@ public sealed class BankMatchSweepJob
             var tx = transactions[i];
             try
             {
-                if (await _decisions.EvaluateAsync(tx, BankDecisionSurface.Sweep, ct)
-                    is not (BankEvaluationOutcome.GaveUp or BankEvaluationOutcome.Missing))
-                    evaluated++;
+                var outcome = await _decisions.EvaluateAsync(tx, BankDecisionSurface.Sweep, ct);
+                if (outcome is not (BankEvaluationOutcome.GaveUp or BankEvaluationOutcome.Missing)) evaluated++;
+                if (outcome == BankEvaluationOutcome.Awaiting) tally.Add(tx.LicenseId);
                 failures.Consecutive = 0;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
@@ -277,8 +307,10 @@ public sealed class BankMatchSweepJob
     }
 
     /// <summary>3. aşama (sınıf özeti): IBAN hafızası değişince eşleşmeyen havale. Soruya dönen satır sayısını döner (yalnız kanıtı
-    /// yazılan, dokunulmayan ya da iki denemede çakışan satır sayılmaz).</summary>
-    private async Task<int> ReevaluateUnmatchedAfterIbanChangesAsync(DateTimeOffset since, Failures failures, CancellationToken ct)
+    /// yazılan, dokunulmayan ya da iki denemede çakışan satır sayılmaz); soruya dönen (commit edilmiş) satır
+    /// <paramref name="tally"/>'ye de sayılır.</summary>
+    private async Task<int> ReevaluateUnmatchedAfterIbanChangesAsync(DateTimeOffset since, Failures failures,
+        NewAwaitingTally tally, CancellationToken ct)
     {
         // Alt sorgular yerel değişkende (MatchingActive kalıbı): ifade lambda'nın içinde çağrılsaydı EF onu çeviremeyebilirdi.
         var enabledLicenses = BankQuestionGate.EnabledLicenses(_db, _bank).Select(l => l.Id);
@@ -304,7 +336,11 @@ public sealed class BankMatchSweepJob
             var tx = unmatched[i];
             try
             {
-                if (await _decisions.ReevaluateUnmatchedAsync(tx.Id, BankDecisionSurface.Sweep, ct)) reasked++;
+                if (await _decisions.ReevaluateUnmatchedAsync(tx.Id, BankDecisionSurface.Sweep, ct))
+                {
+                    reasked++;
+                    tally.Add(tx.LicenseId);
+                }
                 failures.Consecutive = 0;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
