@@ -99,7 +99,8 @@ public sealed class UnmatchedReevaluationTests
                 ReasonCode = (string?)null,
             }, surface.ToString());
             var details = ReadDetails(reevaluated);
-            details.Names.Should().Equal("expectations", "requested", "receiptPaymentId", "gapId");
+            details.Names.Should().Equal("decision", "expectations", "requested", "receiptPaymentId", "gapId");
+            details.Decision.Should().Be("awaiting", "yeniden değerlendirme hep soruya döner (S3c planı Karar 9 c)");
             details.Expectations.Should().Equal((record, 1, 300m));
             (details.Requested, details.ReceiptPaymentId, details.GapId).Should().Be(((decimal?)null, (Guid?)null, (Guid?)null));
         }
@@ -396,6 +397,7 @@ public sealed class UnmatchedReevaluationTests
         static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
         return new Details(
             root.EnumerateObject().Select(p => p.Name).ToList(),
+            root.TryGetProperty("decision", out var decision) ? decision.GetString() : null,
             root.GetProperty("expectations").EnumerateArray()
                 .Select(x => (x.GetProperty("id").GetGuid(), x.GetProperty("version").GetInt32(), x.GetProperty("remaining").GetDecimal()))
                 .ToList(),
@@ -406,6 +408,7 @@ public sealed class UnmatchedReevaluationTests
 
     private sealed record Details(
         IReadOnlyList<string> Names,
+        string? Decision,
         IReadOnlyList<(Guid Id, int Version, decimal Remaining)> Expectations,
         decimal? Requested,
         Guid? ReceiptPaymentId,

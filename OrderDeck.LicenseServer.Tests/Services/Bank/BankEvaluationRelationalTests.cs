@@ -226,12 +226,17 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
                 (PaymentMatchDecision.ClosedByReceipt, 1, (BankDecisionSurface?)BankDecisionSurface.ReceiptApproval,
                     (Guid?)receipt.Id, (Guid?)s.CustomerId), "iş doğrulanmış bağı kararla aynı kayıtta kapattı");
             gaps.Should().BeEmpty("dekont bağlı");
-            events.Should().ContainSingle("tek olay işin").Which.Should().BeEquivalentTo(new
+            var closed = events.Should().ContainSingle("tek olay işin").Subject;
+            closed.Should().BeEquivalentTo(new
             {
                 Action = BankDecisionActions.Evaluated,
                 ActorKind = BankDecisionActorKind.System,
                 Surface = BankDecisionSurface.ReceiptApproval,
             });
+            using var details = JsonDocument.Parse(closed.DetailsJson!);
+            details.RootElement.EnumerateObject().First().Name.Should().Be("decision", "karar ilk anahtar (S3c planı Karar 9 c)");
+            details.RootElement.GetProperty("decision").GetString().Should().Be("closedbyreceipt",
+                "onay bağdaştırmasının Evaluated'ı satırın vardığı kararı taşır");
         }
     }
 

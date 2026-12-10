@@ -130,9 +130,57 @@ public sealed class BankPaymentDecisionServiceTests
             ReasonCode = (string?)null,
         });
         var details = ReadDetails(evaluated);
-        details.Names.Should().Equal("expectations", "requested", "receiptPaymentId", "gapId");
+        details.Names.Should().Equal("decision", "expectations", "requested", "receiptPaymentId", "gapId");
+        details.Decision.Should().Be("awaiting", "olay satırın vardığı kararı taşır (S3c planı Karar 9 c)");
         details.Expectations.Should().BeEmpty("istek yok, kural seçmedi");
         (details.Requested, details.ReceiptPaymentId, details.GapId).Should().Be(((decimal?)null, (Guid?)null, (Guid?)null));
+    }
+
+    /// <summary>Olayın <c>decision</c>'ı (S3c planı Karar 9 c; ölçümün soru nüfusu): <c>Evaluated</c> satırın vardığı kararı küçük
+    /// harfle, <c>DetailsJson</c>'ın ilk anahtarı olarak yazar. Dört hâl: dışlanan hareket (kod <c>CCP</c>, varsayılan dışlama
+    /// listesi), sinyalsiz hareket (<c>no-signal</c>), önceden doğrulanmış dekont bağı ve kullanıcı adı önerisi. Kullanıcı adı
+    /// üretilir.</summary>
+    [Theory]
+    [InlineData("excluded")]
+    [InlineData("unmatched")]
+    [InlineData("closedbyreceipt")]
+    [InlineData("awaiting")]
+    public async Task Evaluated_olayi_satirin_vardigi_karari_yazar(string hal)
+    {
+        using var kit = new Kit();
+        var username = $"musteri_{Guid.NewGuid():N}";
+        var customer = kit.AddCustomer(username);
+        BankTransaction tx;
+        BankEvaluationOutcome expected;
+        switch (hal)
+        {
+            case "excluded":
+                tx = kit.AddTx($"POS {username}", hash: NewHash(), code: "CCP");
+                expected = BankEvaluationOutcome.Excluded;
+                break;
+            case "unmatched":
+                tx = kit.AddTx("EFT GELEN SIPARIS");
+                expected = BankEvaluationOutcome.Unmatched;
+                break;
+            case "closedbyreceipt":
+                tx = kit.AddTx($"HAVALE {username}", amount: 460m, hash: NewHash());
+                await kit.ApproveAsync(kit.AddReceipt(customer, 460m, tx.OccurredAt.AddMinutes(10)));
+                (await kit.RowAsync(tx.Id)).Status.Should().Be(PaymentMatchStatus.ConfirmedByHuman,
+                    "ön koşul: onay işinin doğrulanmış bağı");
+                expected = BankEvaluationOutcome.ClosedByReceipt;
+                break;
+            default:
+                tx = kit.AddTx($"HAVALE {username}", hash: NewHash());
+                expected = BankEvaluationOutcome.Awaiting;
+                break;
+        }
+
+        (await kit.EvaluateAsync(tx)).Should().Be(expected, hal);
+
+        (await kit.RowAsync(tx.Id)).Decision.ToString().ToLowerInvariant().Should().Be(hal, "ön koşul: satırın kararı");
+        var details = ReadDetails(await kit.EventAsync(tx.Id));
+        details.Names.Should().Equal(new[] { "decision", "expectations", "requested", "receiptPaymentId", "gapId" }, hal);
+        details.Decision.Should().Be(hal, "olay satırın vardığı kararı küçük harfle taşır");
     }
 
     /// <summary>Öneri ve aday yok (kanıt <c>no-signal</c>, <c>ambiguous:2</c>, <c>ambiguous-name:2</c>): <c>Unmatched</c>; olayda
@@ -1034,7 +1082,8 @@ public sealed class BankPaymentDecisionServiceTests
 
     private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
-    /// <summary>Olayın <c>DetailsJson</c>'ı: özellik adları (telin biçimi), beklentiler, istenen, dekont ve gap.</summary>
+    /// <summary>Olayın <c>DetailsJson</c>'ı: özellik adları (telin biçimi), karar (S3c; anahtarsızsa boş), beklentiler, istenen, dekont
+    /// ve gap.</summary>
     private static Details ReadDetails(BankDecisionEvent e)
     {
         using var document = JsonDocument.Parse(e.DetailsJson!);
@@ -1042,6 +1091,7 @@ public sealed class BankPaymentDecisionServiceTests
         static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
         return new Details(
             root.EnumerateObject().Select(p => p.Name).ToList(),
+            root.TryGetProperty("decision", out var decision) ? decision.GetString() : null,
             root.GetProperty("expectations").EnumerateArray()
                 .Select(x => (x.GetProperty("id").GetGuid(), x.GetProperty("version").GetInt32(), x.GetProperty("remaining").GetDecimal()))
                 .ToList(),
@@ -1052,6 +1102,7 @@ public sealed class BankPaymentDecisionServiceTests
 
     private sealed record Details(
         IReadOnlyList<string> Names,
+        string? Decision,
         IReadOnlyList<(Guid Id, int Version, decimal Remaining)> Expectations,
         decimal? Requested,
         Guid? ReceiptPaymentId,
