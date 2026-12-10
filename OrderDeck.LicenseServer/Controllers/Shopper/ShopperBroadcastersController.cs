@@ -304,6 +304,11 @@ public sealed class ShopperBroadcastersController : ControllerBase
 
     // ── GET /api/v1/shopper/broadcasters/{licenseId}/payments ────────────────
 
+    /// <param name="PayerName">Yalnız dekontta dolu; banka satırında boş (<see cref="PaymentSourceView"/>).</param>
+    /// <param name="ReferansNo">Yalnız dekontta dolu; banka satırında null: DB'deki iç referans (<c>bank:{txId}:{n}</c>)
+    /// shopper'a dönmez.</param>
+    /// <param name="Source">Satırın kaynağı: <c>receipt</c> ya da <c>bank</c> (spec 2026-10-10 §10). JSON adı
+    /// (<c>source</c>) Shopper'ın sözleşmesidir; eski istemci bu alanı yok sayar.</param>
     public sealed record PaymentItem(
         Guid Id,
         string PayerName,
@@ -314,9 +319,25 @@ public sealed class ShopperBroadcastersController : ControllerBase
         string? RejectReason,
         DateTimeOffset CreatedAt,
         DateTimeOffset? ApprovedAt,
-        DateTimeOffset? RejectedAt);
+        DateTimeOffset? RejectedAt,
+        string Source);
 
     public sealed record PaymentsResponse(PaymentItem[] Items, string? NextCursor);
+
+    /// <summary>
+    /// Ödeme kaynağının shopper'a giden kodu ve ödeyen alanlarının (ad, referans) görünürlüğü, tek eşlemeden (spec
+    /// 2026-10-10 §10). Gizlilik sunucuda, istemci sürümünden bağımsız sağlanır: banka satırında ad ve iç referans dönmez
+    /// (yanlış bir "Evet"te başka bir müşteri gerçek ödeyenin bilgisini görürdü). Kural <see cref="PaymentSource"/>'a
+    /// bakar, DB değerine değil; DB'deki referans değişmez (tekil indeks ve geri alma ona dayanır). "Evet"le onaylanan
+    /// dekont dekonttur (<see cref="PaymentSource.Receipt"/>): adı ve referansıyla döner. Yeni bir kaynak değeri iki
+    /// kararı birlikte ister; eşlenmemiş değer sessizce yanlış kod ya da açık referans üretmez, fırlatır.
+    /// </summary>
+    public static (string Code, bool ShowsPayerFields) PaymentSourceView(PaymentSource source) => source switch
+    {
+        PaymentSource.Receipt => ("receipt", true),
+        PaymentSource.Bank => ("bank", false),
+        _ => throw new ArgumentOutOfRangeException(nameof(source), source, "Eşlenmemiş ödeme kaynağı."),
+    };
 
     [HttpGet("{licenseId:guid}/payments")]
     public async Task<IActionResult> GetPayments(
@@ -379,6 +400,7 @@ public sealed class ShopperBroadcastersController : ControllerBase
                 p.CreatedAt,
                 p.ApprovedAt,
                 p.RejectedAt,
+                p.Source,
             })
             .ToListAsync(ct);
 
@@ -391,17 +413,23 @@ public sealed class ShopperBroadcastersController : ControllerBase
             nextCursor = TickCursor.Encode(last.CreatedAt, last.Id);
         }
 
-        var items = rows.Select(r => new PaymentItem(
-            r.Id,
-            r.PayerName,
-            r.Amount,
-            r.PaidAt,
-            r.ReferansNo,
-            r.Status.ToString().ToLowerInvariant(),
-            r.RejectReason,
-            r.CreatedAt,
-            r.ApprovedAt,
-            r.RejectedAt)).ToArray();
+        // 7. Ödeyen alanları kaynağa göre (PaymentSourceView): banka satırında ad ve iç referans dönmez.
+        var items = rows.Select(r =>
+        {
+            var view = PaymentSourceView(r.Source);
+            return new PaymentItem(
+                r.Id,
+                view.ShowsPayerFields ? r.PayerName : "",
+                r.Amount,
+                r.PaidAt,
+                view.ShowsPayerFields ? r.ReferansNo : null,
+                r.Status.ToString().ToLowerInvariant(),
+                r.RejectReason,
+                r.CreatedAt,
+                r.ApprovedAt,
+                r.RejectedAt,
+                view.Code);
+        }).ToArray();
 
         return Ok(new PaymentsResponse(items, nextCursor));
     }
