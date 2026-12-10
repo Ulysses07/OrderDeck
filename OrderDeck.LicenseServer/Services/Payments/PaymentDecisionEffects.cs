@@ -51,11 +51,15 @@ public sealed class PaymentDecisionEffects(
     }
 
     /// <summary>
-    /// Yayıncı dekontu onayladıktan / reddettikten sonra shopper'a push. ShopperId NULL ise legacy WhatsApp akışından gelen
-    /// dekont — kimseye bildirim yok. NotificationsEnabledPayments kapalıysa skip. Best-effort: fail throw etmez, çağıranın
-    /// yanıtını engellemez. Gövdede tutar ve ret gerekçesi yok (KVKK K-5): FCM üçüncü taraf, ayrıntı uygulamada. Banka
-    /// satırının push'u S3c'de (tasarım §15): "Evet" banka satırı için bunu çağırmaz; "Bu dekontu onayla" (bekleyen dekontun
-    /// "Evet"le onayı) dekont onayı olduğu için çağırır (S3b planı Karar 10).
+    /// Ödeme kararından sonra shopper'a push; metin ödemenin kaynağından (banka havalesi spec'i 2026-10-10 §10; S3c planı Karar 3).
+    /// Dekont (<see cref="PaymentSource.Receipt"/>): onayda ve retten sonra dekont metni, data <c>{type, paymentId, licenseId}</c>
+    /// (panelin dekont kararı ve "Bu dekontu onayla", S3b planı Karar 10). Banka satırı (<see cref="PaymentSource.Bank"/>): yalnız
+    /// onayda ("Evet"), gövde <see cref="PaymentPushTexts.BankPaymentApprovedPushBody"/> (dekontu olmayan satıra dekont metni
+    /// düşmez), data tam küme <c>{type=payment-approved, source=bank, paymentId, licenseId}</c> (eski sürümler türle doğru ekrana
+    /// gider); banka satırının reddi push üretmez (savunma: geri alma bunu çağırmaz, §10). Başlık yayıncı adı. ShopperId NULL ise
+    /// legacy WhatsApp akışından gelen dekont ya da shopper'ı çözülemeyen banka satırı — kimseye bildirim yok.
+    /// NotificationsEnabledPayments kapalıysa ya da shopper silinmişse skip. Best-effort: fail throw etmez, çağıranın yanıtını
+    /// engellemez. Gövdede tutar ve ret gerekçesi yok (KVKK K-5): FCM üçüncü taraf, ayrıntı uygulamada.
     /// </summary>
     /// <param name="payment">Kararı commit edilmiş ödeme.</param>
     /// <param name="approved">Onay mı, ret mi.</param>
@@ -63,6 +67,7 @@ public sealed class PaymentDecisionEffects(
     public async Task NotifyShopperAsync(Payment payment, bool approved, CancellationToken ct)
     {
         if (payment.ShopperId is null) return;
+        if (payment.Source == PaymentSource.Bank && !approved) return;
 
         try
         {
@@ -80,19 +85,13 @@ public sealed class PaymentDecisionEffects(
                 .FirstOrDefaultAsync(ct) ?? "Yayıncı";
 
             // KVKK K-5: tutar ve ret gerekçesi FCM'ye gitmez; yayıncı adı (başlık) ve olgu kalır.
-            var title = broadcasterName;
-            var body = approved ? PaymentPushTexts.PaymentApprovedPushBody : PaymentPushTexts.PaymentRejectedPushBody;
+            var (body, data) = ShopperMessage(payment, approved);
 
             await push.SendToShoppersAsync(
                 new[] { shopper.Id },
-                title: title,
+                title: broadcasterName,
                 body: body,
-                data: new Dictionary<string, string>
-                {
-                    ["type"] = approved ? "payment-approved" : "payment-rejected",
-                    ["paymentId"] = payment.Id.ToString(),
-                    ["licenseId"] = payment.LicenseId.ToString(),
-                },
+                data: data,
                 ct: ct);
         }
         catch (Exception ex)
@@ -101,4 +100,30 @@ public sealed class PaymentDecisionEffects(
                 "Shopper payment decision push failed for payment={PaymentId}", payment.Id);
         }
     }
+
+    /// <summary>Kaynağa göre gövde ve data (Karar 3). Dekontun metni ve data'sı bugünküyle birebir; banka satırı yalnız onayda gelir
+    /// (ret kolu <see cref="NotifyShopperAsync"/>'in başında döner). Bilinmeyen kaynak fırlatır: yeni kaynak kendi metnini almadan
+    /// bildirim göndermez (çağıranda uyarı olur).</summary>
+    private static (string Body, Dictionary<string, string> Data) ShopperMessage(Payment payment, bool approved) =>
+        payment.Source switch
+        {
+            PaymentSource.Receipt => (
+                approved ? PaymentPushTexts.PaymentApprovedPushBody : PaymentPushTexts.PaymentRejectedPushBody,
+                new Dictionary<string, string>
+                {
+                    ["type"] = approved ? "payment-approved" : "payment-rejected",
+                    ["paymentId"] = payment.Id.ToString(),
+                    ["licenseId"] = payment.LicenseId.ToString(),
+                }),
+            PaymentSource.Bank => (
+                PaymentPushTexts.BankPaymentApprovedPushBody,
+                new Dictionary<string, string>
+                {
+                    ["type"] = "payment-approved",
+                    ["source"] = "bank",
+                    ["paymentId"] = payment.Id.ToString(),
+                    ["licenseId"] = payment.LicenseId.ToString(),
+                }),
+            _ => throw new ArgumentOutOfRangeException(nameof(payment), payment.Source, "Bilinmeyen ödeme kaynağı."),
+        };
 }

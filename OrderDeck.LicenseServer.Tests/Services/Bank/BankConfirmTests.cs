@@ -1014,12 +1014,14 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             confirmed.DetailsJson.Should().NotContain(leaked, kind);
     }
 
-    /// <summary>Commit sonrası (tasarım §4.1; S3b planı Görev 8, Karar 5): banka satırının <c>PaymentApproved</c> etiketi shopper'ın
-    /// telefonuyla, shopper'sız satırda onaylanan asıl kaydın telefonuyla (<c>TryApplyAndSaveByWpfCustomersAsync</c>, hex). Shopper
-    /// push'u (S3c) ve gölge bağdaştırma işi yok. Aynı <c>requestId</c>'nin tekrarı (200, ilk yanıt) commit sonrası etkileri koşmaz:
-    /// silinen etiket geri gelmez, aynı özetin sonradan doğan eşleşmeyen satırı soruya dönmez.</summary>
+    /// <summary>Commit sonrası (tasarım §4.1, §10; S3b planı Görev 8, Karar 5; S3c planı Karar 3): banka satırının
+    /// <c>PaymentApproved</c> etiketi shopper'ın telefonuyla, shopper'sız satırda onaylanan asıl kaydın telefonuyla
+    /// (<c>TryApplyAndSaveByWpfCustomersAsync</c>, hex). Shopper'lı banka satırına banka onayının tek push'u
+    /// (<see cref="PaymentPushTexts.BankPaymentApprovedPushBody"/>; ayrıntısı <see cref="BankShopperPushTests"/>'te), shopper'sıza
+    /// yok; gölge bağdaştırma işi yok. Aynı <c>requestId</c>'nin tekrarı (200, ilk yanıt) commit sonrası etkileri koşmaz: silinen
+    /// etiket geri gelmez, push yinelenmez, aynı özetin sonradan doğan eşleşmeyen satırı soruya dönmez.</summary>
     [Fact]
-    public async Task Commit_sonrasi_etiket_telefonla_ya_da_musteri_hexiyle_push_ve_is_yok()
+    public async Task Commit_sonrasi_etiket_ve_banka_satirinin_push_u_gider_is_yok()
     {
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
@@ -1048,9 +1050,13 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (shopperPayment.ShopperId, customerPayment.ShopperId).Should().Be(((Guid?)shopper, (Guid?)null), "ön koşul");
         (await LabelsAsync(shopperConversation)).Should().Equal(new[] { label }, "shopper'ın telefonuyla");
         (await LabelsAsync(customerConversation)).Should().Equal(new[] { label }, "shopper'sız: asıl kaydın telefonuyla");
-        _factory.Push.SentToShoppers.Should().NotContain(n => n.ShopperIds.Contains(shopper)
-            || (n.Data != null && n.Data.Values.Contains(shopperPayment.Id.ToString()))
-            || (n.Data != null && n.Data.Values.Contains(customerPayment.Id.ToString())), "banka satırının push'u S3c'de");
+        PushesFor(shopperPayment.Id).Should().ContainSingle("shopper'lı banka satırının onay push'u").Which
+            .Should().BeEquivalentTo(new
+            {
+                ShopperIds = new[] { shopper },
+                Body = PaymentPushTexts.BankPaymentApprovedPushBody,
+            });
+        PushesFor(customerPayment.Id).Should().BeEmpty("shopper'sız banka satırına push yok");
         foreach (var payment in new[] { shopperPayment, customerPayment })
             ReconcileJobs(payment.Id).Should().Be(0, "gölge bağdaştırma işi zamanlanmaz (§4.1)");
 
@@ -1065,6 +1071,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
 
         (await LabelsAsync(shopperConversation)).Should().BeEmpty("tekrar etiket koşmaz");
         (await LabelsAsync(customerConversation)).Should().BeEmpty("tekrar etiket koşmaz");
+        PushesFor(shopperPayment.Id).Should().ContainSingle("tekrar push göndermez");
+        PushesFor(customerPayment.Id).Should().BeEmpty();
         (await RowAsync(late.Id)).Should().BeEquivalentTo(lateBefore, o => o.Excluding(m => m.BankTransaction),
             "tekrar yeniden değerlendirme koşmaz");
         (await EventsAsync(late.Id)).Should().BeEmpty();
