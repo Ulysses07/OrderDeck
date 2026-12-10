@@ -1,8 +1,11 @@
 namespace OrderDeck.LicenseServer.Services.Push;
 
-/// <summary>Yayıncıya (tenant'ın bütün cihazlarına, <see cref="INotificationSender.SendToCustomerAsync"/>) giden bildirimlerin
-/// metinleri tek yerde. Gövde Google FCM'ye ve kilit ekranına gider: ödeyen adı, tutar ve uyarı kodu YAZILMAZ, yalnız sayı
-/// (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6, §12). Ayrıntı uygulamada.</summary>
+/// <summary>Yayıncıya (tenant'ın bütün cihazlarına, <see cref="INotificationSender.SendToCustomerAsync"/>) giden bildirimlerden
+/// bu sınıftakilerin metinleri tek yerde. Gövde Google FCM'ye ve kilit ekranına gider: bu sınıftaki metinlere ödeyen adı, tutar
+/// ve uyarı kodu YAZILMAZ, yalnız sayı (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6, §12). Ayrıntı uygulamada.
+/// <para>Yayıncıya giden bildirimlerin hepsi burada değil, hepsi de arınmış değil: "Yeni sipariş"
+/// (<c>LicensesSessionsSyncController.BuildOrderNotification</c>) gövdesinde toplam tutar, destek talebi
+/// (<c>ShopperAuthController</c>) gövdesinde müşterinin adı hâlâ var; onlar ayrı bir KVKK işi.</para></summary>
 public static class BroadcasterPushTexts
 {
     /// <summary>"Yeni dekont" bildiriminin başlığı: WPF senkronu (<c>LicensesPaymentsSyncController</c>) ve uygulamadan
