@@ -960,10 +960,13 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     /// kararları ayrı sayar. <c>DetailsJson</c> Karar 26'nın anahtarlarını taşır; ham açıklama, kullanıcı adı, IBAN özeti ve maskeli
     /// IBAN yazılmaz. <c>confirmsProposal</c> (S3c planı Karar 9 c): seçilen kişi önerinin kişisi mi, kişi düzeyinde
     /// (<see cref="PaymentMatchReconciler.HumanStatusAsync"/>'in ikinci değeri): öneri ve önerinin kişisinin öbür satırı
-    /// (<c>same-person</c>) doğru, başka müşteri ve önerisiz satır yanlış; reeval kollarında da aynı kural.</summary>
+    /// (<c>same-person</c>: aynı <c>GroupId</c>'li TT satırı, kişi düzeyi karşılaştırma) doğru, başka müşteri ve önerisiz satır yanlış;
+    /// reeval kollarında da aynı kural. Önerinin kopya satırı (<c>merged-copy</c>, <c>MergedIntoId</c>) asıl kayda çözülür, Id eşitliğiyle
+    /// doğru.</summary>
     [Theory]
     [InlineData("proposal")]
     [InlineData("same-person")]
+    [InlineData("merged-copy")]
     [InlineData("other-customer")]
     [InlineData("candidate")]
     [InlineData("manual")]
@@ -976,7 +979,11 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         var license = await AddLicenseAsync(tenant.CustomerId);
         (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
         var now = DateTimeOffset.UtcNow;
-        var proposed = await AddCustomerAsync(license);
+        var group = $"G-{Guid.NewGuid():N}";
+        var proposed = await AddCustomerAsync(license, "instagram", c =>
+        {
+            if (kind == "same-person") c.GroupId = group;
+        });
         var other = await AddCustomerAsync(license);
         var hash = NewHash();
         if (kind is "candidate" or "candidate-reeval")
@@ -984,8 +991,13 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             await AddBondAsync(license, proposed, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-4), now.AddDays(-4));
             await AddBondAsync(license, other, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-3), now.AddDays(-3));
         }
-        // Önerinin kişisinin öbür satırı (kişi düzeyi): yalnız same-person kolunda seçilir.
+        // Önerinin kişisinin öbür satırı (aynı GroupId, kişi düzeyi): yalnız same-person kolunda seçilir. Asıl kayda çözülmez,
+        // karşılaştırma Id eşitliğinden geçmez, kişi düzeyi sürümün SamePersonAsync'ine düşer.
         var samePerson = kind == "same-person"
+            ? await AddCustomerAsync(license, "tiktok", c => c.GroupId = group)
+            : Guid.Empty;
+        // Önerinin kopya satırı: yalnız merged-copy kolunda seçilir; onay asıl kayda (öneriye) çözer.
+        var mergedCopy = kind == "merged-copy"
             ? await AddCustomerAsync(license, "instagram", c => c.MergedIntoId = proposed)
             : Guid.Empty;
         const string reeval = PaymentMatcher.ReevaluationEvidenceSuffix;
@@ -994,6 +1006,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             {
                 "proposal" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), proposed, "proposal", false, true),
                 "same-person" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), samePerson, "proposal", false, true),
+                "merged-copy" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), mergedCopy, "proposal", false, true),
                 "reeval" => (PaymentMatchDecision.Awaiting, m =>
                 {
                     Propose(m, proposed);
@@ -1021,7 +1034,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         var details = ConfirmDetailsOf(confirmed);
         (details.Kind, details.Reeval, details.ConfirmsProposal)
             .Should().Be((expectedKind, expectedReeval, expectedConfirmsProposal), kind);
-        // Kopya satır (same-person) birleştirme süzgecinin dışında: süzgeçsiz okunur.
+        // Kopya satır (merged-copy) birleştirme süzgecinin dışında: süzgeçsiz okunur.
         var username = await WithDbAsync(db => db.WpfCustomerProjections.AsNoTracking().IgnoreQueryFilters()
             .Where(c => c.Id == chosen).Select(c => c.Username).SingleAsync());
         foreach (var leaked in new[] { tx.Description!, username, hash, tx.CounterpartyIbanMasked! })
