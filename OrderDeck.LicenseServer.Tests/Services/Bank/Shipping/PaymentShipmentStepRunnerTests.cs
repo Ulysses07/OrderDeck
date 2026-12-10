@@ -1372,6 +1372,27 @@ internal static class RunnerSeed
             s => s.State = PaymentShipmentStepState.Bound);
     }
 
+    /// <summary>
+    /// Siparişleri başka bir ödemenin adımı bağlamış (<see cref="BoundStepAsync"/>: yeni açık dosya, onay fiyatı siparişin bugünkü
+    /// fiyatı, satırların kaydı üretilir, bağ iki saat önce); <paramref name="revert"/> ise o ödemenin onayı geri alınmış (üretimin
+    /// <see cref="PaymentShipmentSteps.Revert"/>'iyle <c>Reverting</c>, koşucusu henüz koşmadı). S3d kontrolcü kararı 11'in devir bekleyen
+    /// bağı. Adım ve dosya.
+    /// </summary>
+    public static async Task<(Guid Step, Guid File)> OtherPaymentBondAsync(Kit kit, string customer, IReadOnlyList<Order> orders,
+        bool revert)
+    {
+        var stepId = await BoundStepAsync(kit, await PaymentAsync(kit, orders.Sum(o => o.Price)), customer, Guid.NewGuid(), orders,
+            DateTimeOffset.UtcNow.AddHours(-2));
+        if (revert) await RevertStepAsync(kit, stepId);
+        return (stepId, (await kit.OrderAsync(orders[0].Id)).ShipmentId!.Value);
+    }
+
+    /// <summary>Adımın onayı geri alınır (üretimin <see cref="PaymentShipmentSteps.Revert"/>'i: <c>Reverting</c>, sıradaki deneme ve hâl
+    /// anı şimdi, jeton + 1; kaydeder).</summary>
+    public static Task RevertStepAsync(Kit kit, Guid stepId) =>
+        kit.WithDbAsync(async db =>
+            PaymentShipmentSteps.Revert([await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId)], DateTimeOffset.UtcNow));
+
     /// <summary>Adımsız bağ ("Elle gir" ya da mod Off'taki yerel yol).</summary>
     public static Task BindAsync(Kit kit, Guid order, Guid shipment, DateTimeOffset at) =>
         kit.WithDbAsync(async db =>
@@ -1665,6 +1686,31 @@ internal static class RunnerSeed
         await CancelAsync(kit, cancelled.Id, now.AddHours(-1), stamped: true);
         await SetPriceAsync(kit, repriced.Id, 100m);
         return (customer, record, stepId, repriced.Id);
+    }
+
+    /// <summary>
+    /// Onayın geri alınmasının yeniden sorması, izleyiciden doğrudan, karar servisinin sırasıyla
+    /// (<c>BankPaymentDecisionService.RevertPaymentAsync</c>; S3d kontrolcü kararı 11), fabrikanın yeni bir kapsamında: ödemenin açık adımları
+    /// önce okunur, geri alınmamış tahsisleri izlenerek <c>ReversedAt</c> alır (kaydedilmeden: okuyucu "önce"yi görür), açık adımlar geri
+    /// alınacak adımlar olarak verilir, yeniden sormadan sonra <c>Reverting</c> yazılır; tek kayıt.
+    /// </summary>
+    public static async Task ReaskRevertedAsync(ApiFactory factory, Kit kit, Guid payment)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var steps = await db.PaymentShipmentSteps
+            .Where(s => s.LicenseId == kit.LicenseId && s.PaymentId == payment
+                        && s.State != PaymentShipmentStepState.Reverting && s.State != PaymentShipmentStepState.Closed)
+            .ToListAsync();
+        var reversed = await db.PaymentExpectationAllocations
+            .Where(a => a.LicenseId == kit.LicenseId && a.PaymentId == payment && a.ReversedAt == null)
+            .ToListAsync();
+        foreach (var allocation in reversed) allocation.ReversedAt = now;
+        await scope.ServiceProvider.GetRequiredService<ShortageTracker>().ReaskOnReversalAsync(kit.LicenseId, reversed, payment,
+            steps.Select(s => s.Id).ToList(), now, CancellationToken.None);
+        PaymentShipmentSteps.Revert(steps, now);
+        await db.SaveChangesAsync();
     }
 
     /// <summary>Kaydın biriminin kalanı, okuyucudan (tahsis görüntüsü), fabrikanın yeni bir kapsamında.</summary>

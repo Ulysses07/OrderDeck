@@ -30,9 +30,10 @@ public enum StepRunOutcome
     /// sonra. (2) Düşen bir siparişin bağını ön geçişten sonra geri alınan (<c>Reverting</c>) bir adım kurmuştu (sınıf özeti, "Aynı
     /// müşteride önce <c>Reverting</c>"): bağlama yok; neden, saklı karar ve deneme sayısı değişmedi (koşu sayılmaz), sıradaki deneme
     /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra. (3) <c>Shortage</c>'a verilmiş saklı kararın sonucu aynı ödemenin kardeş
-    /// adımlarının bağlanmasına bağlı (kontrolcü kararı 6; <see cref="ShortageLift.Undetermined"/>): bu denemenin bağları kaydedildi,
-    /// karar ertelendi (uygulanmadı, düşmedi), neden boş, deneme sayısı 0 (erteleme sayılmaz), sıradaki deneme
-    /// <see cref="PaymentShipmentStepRunner.RetryDelay"/> sonra.</summary>
+    /// adımlarının bağlanmasına (kontrolcü kararı 6) ya da okumanın bir siparişinin geri alınan adımın koşusundaki bağ devrine (kontrolcü
+    /// kararı 11) bağlı (<see cref="ShortageLift.Undetermined"/>): bu denemenin bağları kaydedildi, karar ertelendi (uygulanmadı,
+    /// düşmedi), neden boş, deneme sayısı 0 (erteleme sayılmaz), sıradaki deneme <see cref="PaymentShipmentStepRunner.RetryDelay"/>
+    /// sonra.</summary>
     Waiting,
 
     /// <summary>Adım <c>Bound</c>.</summary>
@@ -144,14 +145,17 @@ public enum StepRunOutcome
 /// kalır), ama bu denemenin bellekteki bağlarını ve onay fiyatlarını bindirmeyle görür (kontrolcü kararı 4, Karar 19'a ek): okuyucu
 /// adımın veritabanındaki satırları yerine bellektekileri okur, kalan kaydın yazacağı bağlarla okunur; "kalkınca" dalının alıcı-öder
 /// sorusu da öyle (<see cref="ShortageTracker"/>, "Saklı karar da düşer"). Kararın sonucu aynı ödemenin kardeş adımlarının
-/// bağlanmasından bağımsızdır (kontrolcü kararı 6; <see cref="ShortageTracker"/>, "Kardeş adımlar"): kardeşin bekleyen bağıyla
-/// öngörülü okuma düz okumadan ayrışırsa (Belirsiz) karar ertelenir: bu denemenin bağları kaydedilir (bağ olduysa
-/// <c>ShipmentBound</c>), adım <c>Waiting</c> kalır, karar aynı, neden boş, deneme sayısı 0, sıradaki deneme <see cref="RetryDelay"/>
-/// sonra, jeton + 1, hâl anı değişmez; <c>ShipmentDecisionApplied</c> yazılmaz, (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış
-/// kararı uygulanmış gösterirdi: Karar 13; sonraki deneme sorar); erteleme sayılmaz, log yalnız adımın Id'sini, bekleyen bağların
-/// sayılarını ve sıradaki denemeyi yazar; sonuç <see cref="StepRunOutcome.Waiting"/>. Döngü kardeş bağlanınca biter: bekleyen kalmaz,
-/// iki okuma aynı olur (bağlayamayan kardeşte, kalıcı hata ya da mod Off, karar onu bekler: <see cref="ShortageTracker"/>, "Kardeş
-/// adımlar", bilinen bekleme 5). Bekleyen bağlar düz okumadan önce okunur: karar sırasında commit eden kardeş bayat okumaya bırakılmaz
+/// bağlanmasından (kontrolcü kararı 6; <see cref="ShortageTracker"/>, "Kardeş adımlar") ve geri alınan adımın bağ devrinden (kontrolcü
+/// kararı 11; <see cref="ShortageTracker"/>, "Devir bekleyen bağ") bağımsızdır: kardeşin bekleyen bağıyla öngörülü okuma düz okumadan
+/// ayrışırsa ya da okumanın bir siparişi geri alınan adımın bağındaysa ve kalan kesin Açık değilse (Belirsiz) karar ertelenir: bu
+/// denemenin bağları kaydedilir (bağ olduysa <c>ShipmentBound</c>), adım <c>Waiting</c> kalır, karar aynı, neden boş, deneme sayısı 0,
+/// sıradaki deneme <see cref="RetryDelay"/> sonra, jeton + 1, hâl anı değişmez; <c>ShipmentDecisionApplied</c> yazılmaz, (b) bu koşuda
+/// sorulmaz (bağlı hâl doğurur, uygulanmamış kararı uygulanmış gösterirdi: Karar 13; sonraki deneme sorar); erteleme sayılmaz, log
+/// yalnız adımın Id'sini, bekleyen bağların ve devir bekleyen siparişlerin sayılarını ve sıradaki denemeyi yazar; sonuç
+/// <see cref="StepRunOutcome.Waiting"/>. Döngü kardeş bağlanınca ya da geri alınan adım kapanınca biter: bekleyen ve devir bekleyen
+/// kalmaz (bağlayamayan kardeşte, kalıcı hata ya da mod Off, karar onu bekler: <see cref="ShortageTracker"/>, "Kardeş adımlar", bilinen
+/// bekleme 5; takılan geri alınan adımda bilinen bekleme 6). Bekleyen bağlar ve devrin ön görüntüsü düz okumadan önce, devrin son
+/// görüntüsü ondan sonra okunur: karar sırasında commit eden kardeş, geri alma ya da devir bayat okumaya bırakılmaz
 /// (<see cref="ShortageTracker"/>, "Okuma sırası"). (d) Eşik:
 /// karar yok ya da <c>normal</c>, dosya açık, havuz (müşteri satırının
 /// <c>Pending</c>/<c>Held</c> dosyaları) lisansın bugünkü eşiğinde ⇒ <c>BoundNeedsDecision(Threshold)</c>
@@ -489,7 +493,8 @@ public sealed class PaymentShipmentStepRunner(
                     statusChanged = stored.StatusChanged;
                     // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, kümenin dosyasıyla.
                     if (stored.Lifted) (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
-                    // Sonuç kardeş adımların bağlanmasına bağlı (kontrolcü kararı 6): erteleme, (b) bu koşuda sorulmaz.
+                    // Sonuç kardeş adımların bağlanmasına ya da bir bağın devrine bağlı (kontrolcü kararı 6, 11): erteleme, (b) bu
+                    // koşuda sorulmaz.
                     else if (stored.Deferred is { } waitFor)
                         (state, next, cancelled, deferred) = (PaymentShipmentStepState.Waiting, now + RetryDelay, false, waitFor);
                 }
@@ -528,8 +533,9 @@ public sealed class PaymentShipmentStepRunner(
                 // Shortage'a verilmiş saklı karar kalan kapandığı için düştü (Karar 19): "kalkınca" dalı, önce öbür nedenler, sonra (d).
                 if (stored.Lifted)
                     (state, reason) = await AfterShortageLiftAsync(step, file, open, now, ct);
-                // Sonuç kardeş adımların bağlanmasına bağlı (kontrolcü kararı 6): bu denemenin bağları kaydedilir, adım Waiting kalır,
-                // karar aynı; (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış kararı uygulanmış gösterirdi: Karar 13).
+                // Sonuç kardeş adımların bağlanmasına ya da bir bağın devrine bağlı (kontrolcü kararı 6, 11): bu denemenin bağları
+                // kaydedilir, adım Waiting kalır, karar aynı; (b) bu koşuda sorulmaz (bağlı hâl doğurur, uygulanmamış kararı uygulanmış
+                // gösterirdi: Karar 13).
                 else if (stored.Deferred is { } waitFor)
                     (state, next, cancelled, deferred) = (PaymentShipmentStepState.Waiting, now + RetryDelay, false, waitFor);
                 else if (await AsksThresholdAsync(step, file, open, ct))
@@ -567,8 +573,8 @@ public sealed class PaymentShipmentStepRunner(
         if (transaction is not null) await transaction.CommitAsync(ct);
         if (deferred is { } wait)
             log.LogInformation(
-                "Kargo adımı {StepId}: Shortage'a verilmiş saklı karar ertelendi, sonuç kardeş adımların bağına bağlı ({PendingSteps} adımın {PendingRows} satırı bağlanmayı bekliyor); sıradaki deneme {NextAttemptAt:O}",
-                step.Id, wait.PendingSteps, wait.PendingRows, step.NextAttemptAt);
+                "Kargo adımı {StepId}: Shortage'a verilmiş saklı karar ertelendi, sonuç kardeş adımların bağına ya da bağ devrine bağlı ({PendingSteps} adımın {PendingRows} satırı bağlanmayı, {DevolvingOrders} sipariş bağ devrini bekliyor); sıradaki deneme {NextAttemptAt:O}",
+                step.Id, wait.PendingSteps, wait.PendingRows, wait.DevolvingOrders, step.NextAttemptAt);
         return new Run(OutcomeOf(state), licenseId, statusChanged, lines.Bindable.Count, lines.Live, lines.Dropped.Count);
     }
 
@@ -756,24 +762,21 @@ public sealed class PaymentShipmentStepRunner(
     /// <summary>
     /// Bağ devrinin hedefleri (Karar 14; sınıf özeti, "Geri alma" 3), sipariş başına: aynı siparişi <c>Excluded</c> olmayan ve bağsız
     /// (bağ alanları siparişin bugünkü bağı değil: boş ya da bayat) satırında taşıyan canlı (<c>Reverting</c>/<c>Closed</c> değil) başka
-    /// adımların satırlarından adımın <c>CreatedAt</c>'i en eski, eşitlikte Id. Satırlar adımlarıyla birlikte izlenerek okunur: devir
-    /// hedef satıra yazar ve hedefin jetonunu artırır. Aynı sipariş aynı müşteri satırıdır: kilit aynı.
+    /// adımların satırlarından adımın <c>CreatedAt</c>'i en eski, eşitlikte Id. Aday yüklemi yeniden sormanın ücret tavanıyla ortaktır
+    /// (<see cref="ShippingStepBinding.BondTargetRows"/>, <see cref="ShippingStepBinding.IsBondTarget"/>; S3d kontrolcü kararı 11). Satırlar
+    /// adımlarıyla birlikte izlenerek okunur: devir hedef satıra yazar ve hedefin jetonunu artırır. Aynı sipariş aynı müşteri satırıdır:
+    /// kilit aynı.
     /// </summary>
     private async Task<IReadOnlyDictionary<Guid, PaymentShipmentStepOrder>> BondTargetsAsync(PaymentShipmentStep step,
         IReadOnlyList<PaymentShipmentStepOrder> movable, IReadOnlyDictionary<Guid, Order> orders, CancellationToken ct)
     {
         if (movable.Count == 0) return new Dictionary<Guid, PaymentShipmentStepOrder>();
 
-        var licenseId = step.LicenseId;
-        var stepId = step.Id;
-        var orderIds = movable.Select(r => r.OrderId).ToList();
-        var candidates = await db.PaymentShipmentStepOrders
-            .Include(o => o.Step)
-            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.OrderId) && o.StepId != stepId && !o.Excluded
-                        && o.Step.State != PaymentShipmentStepState.Reverting && o.Step.State != PaymentShipmentStepState.Closed)
+        var candidates = await ShippingStepBinding.BondTargetRows(db.PaymentShipmentStepOrders.Include(o => o.Step), step.LicenseId,
+                movable.Select(r => r.OrderId), [step.Id])
             .ToListAsync(ct);
         return candidates
-            .Where(o => !SetByStep(o, orders[o.OrderId]))
+            .Where(o => ShippingStepBinding.IsBondTarget(o.BoundShipmentId, o.BoundSetAt, orders[o.OrderId]))
             .GroupBy(o => o.OrderId)
             .ToDictionary(g => g.Key, g => g.OrderBy(o => o.Step.CreatedAt).ThenBy(o => o.StepId).First());
     }
@@ -970,9 +973,10 @@ public sealed class PaymentShipmentStepRunner(
     /// ilk kaydından önce yapılır (Karar 17 a: <see cref="ShipmentDecisionEffects.Collect"/> kayıttan önce kalır), ama izleyici adımın
     /// bellekteki satırlarını bindirir (kontrolcü kararı 4): okuyucu bu koşunun henüz kaydedilmemiş bağlarını ve onay fiyatlarını görür.
     /// Bindirmesiz okuma onaydan önce indirilip sonra yeniden artan fiyatta kalanı yüksek okur, karar uygulanır, müşteri ödediği kargoyu
-    /// kapıda bir daha öderdi (Karar 19'un önlediği sonuç). Sonuç aynı ödemenin kardeş adımlarının bağlanmasına bağlıysa
-    /// (<see cref="ShortageLift.Undetermined"/>; kontrolcü kararı 6) karar ne uygulanır ne düşer: sonuç <see cref="StoredDecision.Deferred"/>,
-    /// ertelemeyi çağıran kurar (sınıf özeti, "Yeni hâl"). <c>normal</c>'de çekirdek koşmaz. Dosyayı çağıran seçer, yalnız açık olanı
+    /// kapıda bir daha öderdi (Karar 19'un önlediği sonuç). Sonuç aynı ödemenin kardeş adımlarının bağlanmasına ya da bir bağın devrine
+    /// bağlıysa (<see cref="ShortageLift.Undetermined"/>; kontrolcü kararı 6, 11) karar ne uygulanır ne düşer: sonuç
+    /// <see cref="StoredDecision.Deferred"/>, ertelemeyi çağıran kurar (sınıf özeti, "Yeni hâl"). <c>normal</c>'de çekirdek koşmaz.
+    /// Dosyayı çağıran seçer, yalnız açık olanı
     /// (<see cref="SettledFile"/>, <see cref="NewestOwnFile"/>); açık dosyası kalmamış adımda kararı çağıran düşürür. Açık olmayan
     /// dosyada yazmamak savunmadır:
     /// kapanmış dosya yeniden açılmaz, çekirdeğin hedefi kargolanmamış olmalı. Çekirdek koşunca
@@ -1156,9 +1160,9 @@ public sealed class PaymentShipmentStepRunner(
     /// <param name="StatusChanged">Bir dosyanın durumu değiştiyse müşteri (etiket kuralı).</param>
     /// <param name="Lifted">Karar <c>Shortage</c>'a verilmişti ve kalan kapandığı için uygulanmadan düştü (Karar 19): çağıran "kalkınca"
     /// dalını kurar.</param>
-    /// <param name="Deferred">Karar <c>Shortage</c>'a verilmişti ve sonuç aynı ödemenin kardeş adımlarının bağlanmasına bağlı (kontrolcü
-    /// kararı 6: <see cref="ShortageLift.Undetermined"/>): karar uygulanmadı ve düşmedi, çağıran ertelemeyi kurar; bekleyen bağların
-    /// sayıları log içindir. Öbür sonuçlarda boş.</param>
+    /// <param name="Deferred">Karar <c>Shortage</c>'a verilmişti ve sonuç aynı ödemenin kardeş adımlarının bağlanmasına ya da bir bağın
+    /// devrine bağlı (kontrolcü kararı 6, 11: <see cref="ShortageLift.Undetermined"/>): karar uygulanmadı ve düşmedi, çağıran ertelemeyi
+    /// kurar; bekleyen bağların ve devir bekleyen siparişlerin sayıları log içindir. Öbür sonuçlarda boş.</param>
     private readonly record struct StoredDecision(string? StatusChanged, bool Lifted, ShortageLiftResult? Deferred = null);
 
     /// <summary>Kararın geri çevrilmesinin sonucu (<see cref="UndoDecisionAsync"/>): olayın dosyaları, bir dosyanın durumu değişti mi

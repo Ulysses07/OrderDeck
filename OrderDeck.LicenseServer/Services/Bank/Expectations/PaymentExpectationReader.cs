@@ -145,11 +145,15 @@ public sealed record RecordFacts(ExpectationRecord Record, RecordAmounts Amounts
 /// aynıdır. Koşucunun saklı karar uygulaması kalanı denemenin ilk kaydından önce okutur (Karar 17 a); bindirmesiz okuma o denemenin
 /// bellekte kurduğu bağları ve onay fiyatlarını görmez, etkin tutarı kaydın yazacağından farklı (çoğunlukla yüksek) okurdu (Karar 8e).
 /// Öngörülü okuma (kontrolcü kararı 6; <c>ShortageTracker</c>, "Kardeş adımlar") aynı ödemenin bekleyen bağı olan kardeş adımlarını
-/// da bindirir: bekleyen satır yer tutucu bağla bağlı ve canlı verilir, onay fiyatı etkin tutara girer.
+/// da bindirir: bekleyen satır yer tutucu bağla bağlı ve canlı verilir, onay fiyatı etkin tutara girer. Yeniden sormanın B okuması
+/// (kontrolcü kararı 11; <c>ShortageTracker</c>, "Yeniden sorma") başka bir ödemenin, bu kayıtta geri alınacak adımlarını bindirir:
+/// satırları bugünkü değerleriyle, canlı değil (<see cref="ExpectationStepOrder.StepLive"/> yanlış); ücret tavanının sayılan_min okuması
+/// devir bekleyen siparişe adımsız, yer tutucu bağlı ve canlı bir satır ekler (Karar 14 adayının en küçük onay fiyatıyla).
 /// </summary>
 /// <param name="StepIds">Bindirilen adımlar: veritabanındaki satırları okumaya girmez (tek <c>Contains</c> süzgeci, SQL'de).</param>
-/// <param name="Rows">Bu adımların bütün satırları; <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü hâlinden. Adımlar okunan
-/// lisansın olmalı (çağıran sağlar).</param>
+/// <param name="Rows">Bu adımların bütün satırları (ve varsa ücret tavanının adımsız yer tutucu satırları);
+/// <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü hâlinden, B okumasında geri alınacak adımda yanlış. Adımlar okunan lisansın
+/// olmalı (çağıran sağlar).</param>
 public sealed record ExpectationStepOverlay(IReadOnlyCollection<Guid> StepIds, IReadOnlyList<ExpectationStepOrder> Rows)
 {
     /// <summary>Tek adımın bindirmesi (kontrolcü kararı 4): adımın bellekteki bütün satırları, bugünkü hâlleriyle.</summary>
@@ -319,7 +323,9 @@ public sealed record PersonExpectations(
 /// tutarın onay fiyatı kuralı (Karar 8e) onları ancak böyle görür. <c>Shortage</c> izleyicisinin öngörülü okuması (kontrolcü kararı 6)
 /// aynı ödemenin kardeş adımlarını da bindirir: bekleyen satırı yer tutucu bağla bağlı verir, onay fiyatı etkin tutara girer; yer
 /// tutucu yalnız "bağlı" sınamasını geçer, <c>SetBy</c> eşitliği siparişin veritabanındaki bağına baktığı için bayrakları değiştirmez.
-/// Bindirme yoksa süzgeç eklenmez. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
+/// Başka bir ödemenin adımları da bindirilebilir: yeniden sormanın B okuması (kontrolcü kararı 11) bu kayıtta geri alınacak adımların
+/// satırlarını canlı değil (<c>StepLive</c> yanlış) verir, ücret tavanının sayılan_min okuması devir bekleyen siparişe adımsız, yer tutucu
+/// bağlı bir satır ekler. Bindirme yoksa süzgeç eklenmez. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,

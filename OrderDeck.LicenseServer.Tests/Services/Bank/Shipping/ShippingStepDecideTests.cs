@@ -1315,6 +1315,89 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
         (await DecidedAsync(kit, s.IgStep)).Should().ContainSingle();
     }
 
+    /// <summary>
+    /// <c>Shortage</c> kararı devir bekleyen bağda Belirsiz'dir (S3d kontrolcü kararı 11; <c>decide</c>'ın kolları kontrolcü kararı
+    /// 10'daki gibi). Örnek 1'in sayıları (IG ve TT; 3 IG + 2 TT × 100 + 80, TT onaydan önce 80; 480 + 60 ödendi; yayın devredildi). TT
+    /// siparişleri başka bir ödemenin, onayı geri alınmış TT adımının bağında (onay fiyatı 100); TT kardeşi bağsız <c>Waiting</c> (onay
+    /// fiyatı 80). Düz okumada kalan 40, devirden sonra 0: okumanın TT siparişleri devir bekliyor, kalan − devirli siparişlerin istek
+    /// fiyatları 0'ın altında (kesin Açık değil). (bağsız) IG <c>NeedsDecision(Shortage)</c>, kendi siparişleri bağlanabilir (kalan var):
+    /// "Alıcı öder" saklanır (200, <c>stored</c>, <c>waiting</c>; adım <c>Waiting</c>, karar saklı, sıradaki deneme kararın anı;
+    /// <c>ShipmentDecided</c> <c>stored: true</c>, <c>effects</c> boş; hiçbir şey bağlanmaz, dosya açılmaz). Geri alınan adım koşunca bağ
+    /// TT kardeşine geçer; IG'nin koşusu kalan 0 okur, karar düşer (adım <c>Bound</c>, dosya <c>Pending</c>,
+    /// <c>ShipmentDecisionApplied</c> yok). (bağlı) IG <c>BoundNeedsDecision(Shortage)</c> (kendi bağıyla, dosyası açık): bağlı adım saklı
+    /// karar tutmaz, 409 <c>sibling-pending</c>, yazım ve olay yok; devirden sonra aynı <c>requestId</c>'yle karar 409 <c>stale</c>
+    /// (Karar 20: kalan 0, soru kalktı, adım <c>Bound</c>). Kısa devre olmasaydı iki kolda da karar bayat okumayla uygulanırdı (IG dosyası
+    /// alıcı ödemeli, müşteri kargo dahil ödemişken kargoyu kapıda bir daha öder).
+    /// </summary>
+    [Theory]
+    [InlineData("bağsız")]
+    [InlineData("bağlı")]
+    public async Task Shortage_karari_devir_bekleyen_bagda_bagsizda_saklanir_baglida_409_sibling_pending(string vaka)
+    {
+        var kit = await BankKitAsync();
+        var s = await RunnerSeed.SiblingsAsync(kit, fee: 80m, igOrders: 3, cancelledIg: 0, paid: 480m, more: 60m);
+        await kit.WithDbAsync(async db =>
+            RunnerSeed.Ask(await db.PaymentShipmentSteps.SingleAsync(x => x.Id == s.IgStep), PaymentShipmentStepReason.Shortage));
+        var bound = vaka == "bağlı";
+        if (bound) await RunnerSeed.BindWhileAskingAsync(kit, s.IgStep);
+        await RunnerSeed.ReleaseAsync(kit, s.Session);
+        var (reverted, _) = await RunnerSeed.OtherPaymentBondAsync(kit, s.Tt, s.TtOrders, revert: true);
+        (await RunnerSeed.RemainingAsync(_factory, kit, s.Ig, s.Record)).Should().Be(40m,
+            "ön koşul: geri alınan adımın satırı canlı değil, kardeşin satırı bağsız");
+        var step = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+
+        if (!bound)
+        {
+            var started = DateTimeOffset.UtcNow;
+            var result = await OkAsync(await DecideAsync(kit, s.IgStep, Body("recipient-pays", step.Version)));
+            var ended = DateTimeOffset.UtcNow;
+
+            (result.State, result.Reason, result.Stored, result.Shipped, result.Decision, result.ShipmentId).Should().Be(
+                ("waiting", (string?)null, true, false, "recipient-pays", (Guid?)null), "devir bekleyen bağda Belirsiz, kalan var: saklanır");
+            var stored = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+            (stored.State, stored.Reason, stored.Decision).Should().Be((PaymentShipmentStepState.Waiting,
+                (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.RecipientPays));
+            stored.NextAttemptAt.Should().NotBeNull().And.BeOnOrAfter(started).And.BeOnOrBefore(ended);
+            foreach (var order in s.IgOrders) (await kit.OrderAsync(order.Id)).ShipmentId.Should().BeNull("hiçbir şey bağlanmaz");
+            (await kit.ShipmentsOfAsync(s.Ig)).Should().BeEmpty("dosyaya dokunulmadı");
+            var details = DetailsOf((await DecidedAsync(kit, s.IgStep)).Single());
+            (details.GetProperty("stored").GetBoolean(), details.GetProperty("effects").GetArrayLength()).Should().Be((true, 0));
+
+            (await RunAsync(reverted)).Should().Be(StepRunOutcome.Closed, "ön koşul: geri alınan adım kapandı, bağ TT kardeşine geçti");
+            (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Bound, "devralınan bağla kalan 0: saklı karar düşer");
+            var settled = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+            (settled.State, settled.Decision).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepDecision?)null));
+            var file = settled.Orders.Select(o => o.BoundShipmentId).Distinct().Should().ContainSingle().Subject!.Value;
+            (await kit.ShipmentAsync(file)).Status.Should().Be(ShipmentStatus.Pending);
+            (await RunnerSeed.EventsAsync(kit, s.IgStep)).Should().NotContain(e => e.Action == BankDecisionActions.ShipmentDecisionApplied);
+            return;
+        }
+
+        var ownFile = step.Orders.Select(o => o.BoundShipmentId).Distinct().Single()!.Value;
+        var fileBefore = await kit.ShipmentAsync(ownFile);
+        var body = Body("recipient-pays", step.Version, shipmentVersion: fileBefore.Version);
+
+        await SiblingPendingAsync(await DecideAsync(kit, s.IgStep, body));
+
+        var unchanged = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+        (unchanged.State, unchanged.Reason, unchanged.Decision, unchanged.Version, unchanged.LastRequestId).Should().Be(
+            (step.State, step.Reason, step.Decision, step.Version, step.LastRequestId), "bağlı adım saklı karar tutmaz: yazım yok");
+        (await RunnerSeed.EventsAsync(kit, s.IgStep)).Should().BeEmpty();
+        var fileNow = await kit.ShipmentAsync(ownFile);
+        (fileNow.Status, fileNow.Version).Should().Be((fileBefore.Status, fileBefore.Version));
+
+        (await RunAsync(reverted)).Should().Be(StepRunOutcome.Closed, "ön koşul: geri alınan adım kapandı, bağ TT kardeşine geçti");
+
+        var stale = await DecideAsync(kit, s.IgStep, body);
+
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict, await stale.Content.ReadAsStringAsync());
+        (await TitleAsync(stale)).Should().Be("stale", "Karar 20: devralınan bağla kalan 0, soru kalktı");
+        var lifted = await RunnerSeed.LoadStepAsync(kit, s.IgStep);
+        (lifted.State, lifted.Reason, lifted.LastRequestId).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, (Guid?)null));
+        (await DecidedAsync(kit, s.IgStep)).Should().BeEmpty();
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>Olaydaki bir etki (Karar 17 a): dosya, önce ve sonra (durum küçük harf kod, bekletme anı, komut damgası).</summary>

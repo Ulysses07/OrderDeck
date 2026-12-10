@@ -12,7 +12,10 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <c>decide</c>'ın (<see cref="ShippingStepDecisionService"/>) ortak yardımcısı (banka havalesi spec'i 2026-10-10 §4.6.4, §4.6.5; S3d
 /// planı Görev 6, 11, Karar 9, 14, 15). İkisi aynı kuralla bağlar ve aynı kuralla <c>NothingToBind</c>'den önce geri alınan adımın bağını
 /// bekler: ayrı yazılan kural (dosyanın kaynağı, satırın bağı, ödenen fiyat, devredilecek bağ) ayrışırdı. Koşucudan davranış
-/// değişmeden taşındı. Kaydetmez: kapsamın izleyicisine yazar, çağıranın kaydı kaydeder.
+/// değişmeden taşındı. <c>Shortage</c> izleyicisi de (<see cref="ShortageTracker"/>; kontrolcü kararı 11) aynı eşitliği lisans
+/// genelinde okur (<see cref="RevertingBondsAsync"/>: devir bekleyen bağ) ve yeniden sormanın ücret tavanı koşucunun Karar 14 devrinin
+/// aday yüklemini paylaşır (<see cref="BondTargetRows"/>, <see cref="IsBondTarget"/>). Kaydetmez: kapsamın izleyicisine yazar, çağıranın
+/// kaydı kaydeder.
 /// </summary>
 internal static class ShippingStepBinding
 {
@@ -62,7 +65,8 @@ internal static class ShippingStepBinding
     /// adımın koşusunda kapsayan canlı adıma devredilir (Karar 14): <c>NothingToBind</c> yazılsaydı devirle bağ taşıyan boş kart
     /// sorulurdu. Çağıran aynı kilit ve işlemde, <c>NothingToBind</c>'i yazmadan önce çağırır. <c>decide</c> onu daha geniş koşulla,
     /// kapanmış dosya kuralından ve Belirsiz'den önce çağırır (kalan yoksa ve dosya yoksa ya da kapanmışsa; kontrolcü kararı 10): devir
-    /// adıma açık dosyada bağ verebilir, kararın dosyası değişir. Koşucudan davranış değişmeden taşındı. İzlemesiz okur.
+    /// adıma açık dosyada bağ verebilir, kararın dosyası değişir. Koşucudan davranış değişmeden taşındı. Lisans geneli eşi
+    /// <see cref="RevertingBondsAsync"/>'tır (izleyicinin devir bekleyen bağı). İzlemesiz okur.
     /// </summary>
     /// <param name="db">Bağlam.</param>
     /// <param name="licenseId">Lisans.</param>
@@ -90,6 +94,91 @@ internal static class ShippingStepBinding
             .Select(r => (Guid?)r.StepId)
             .FirstOrDefault();
     }
+
+    /// <summary>
+    /// Devir bekleyen bağlar (<see cref="ShortageTracker"/>, "Devir bekleyen bağ"; S3d kontrolcü kararı 11), satırın adımı ve siparişi:
+    /// lisansın <c>Reverting</c> adımlarının ve <paramref name="revertingSoon"/>'un (bu kayıtta <c>Reverting</c> yazılacak, veritabanında
+    /// henüz canlı adımlar: yeniden sorma) <c>Excluded</c> olmayan, bağ alanları dolu satırlarından siparişin bugünkü bağı satırınkine
+    /// eşit ve siparişi iptal edilmemiş olanlar (<see cref="RevertingBondOwnerAsync"/>'ın eşitliği, lisans geneli; Karar 14'ün hedefi
+    /// hesaplanmaz). <paramref name="closedSince"/> verilirse o andan sonra <c>Closed</c> olan adımların <c>Excluded</c> olmayan, bağ
+    /// alanları dolu satırları da katılır (kontrolcü kararı 11 eki (i)): onlarda bağ eşitliği ve iptal aranmaz, çünkü koşu bağı çözmüş,
+    /// devretmiş ya da kargolanmış dosyada bırakmış olabilir (<c>Closed</c>'u yalnız koşucunun geri alma koşusu yazar). Sorgular: önce
+    /// adımlar (LicenseId, State) indeksiyle (<paramref name="revertingSoon"/> durum sorgusuna girmez, Id'leri zaten bilinir), sonra
+    /// satırlar adım Id'siyle, siparişler yalnız eşitlik gereken satır varsa; Id listeleri <see cref="ShippingStepCandidates.LoadChunk"/>'lık
+    /// parçalarla (SQL Server'ın 2100 parametre sınırı). Kapanmış adım eki lisansın bütün kapanmış adımlarını indeks aralığında tarar:
+    /// <c>Closed</c> yalnız geri alınan onaydan doğar (insan eylemi), aralık küçüktür. İzlemesiz okur.
+    /// </summary>
+    /// <param name="db">Bağlam.</param>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="revertingSoon">Bu kayıtta <c>Reverting</c> yazılacak adımlar (yeniden sorma); kalkma yollarında boş.</param>
+    /// <param name="closedSince">Son görüntüde ön görüntünün anı (kapanmış adım eki); ön görüntüde boş.</param>
+    /// <param name="ct">İptal.</param>
+    public static async Task<IReadOnlyList<(Guid StepId, Guid OrderId)>> RevertingBondsAsync(LicenseDbContext db, Guid licenseId,
+        IReadOnlyCollection<Guid> revertingSoon, DateTimeOffset? closedSince, CancellationToken ct)
+    {
+        var query = db.PaymentShipmentSteps.AsNoTracking().Where(s => s.LicenseId == licenseId);
+        query = closedSince is { } since
+            ? query.Where(s => s.State == PaymentShipmentStepState.Reverting
+                               || (s.State == PaymentShipmentStepState.Closed && s.StateChangedAt >= since))
+            : query.Where(s => s.State == PaymentShipmentStepState.Reverting);
+        var found = await query.Select(s => new { s.Id, s.State }).ToListAsync(ct);
+        var bonding = found.Where(s => s.State == PaymentShipmentStepState.Reverting).Select(s => s.Id).Concat(revertingSoon).ToHashSet();
+        var closed = found.Where(s => s.State == PaymentShipmentStepState.Closed && !bonding.Contains(s.Id)).Select(s => s.Id).ToList();
+        if (bonding.Count == 0 && closed.Count == 0) return [];
+
+        var rows = new List<(Guid StepId, Guid OrderId, Guid? BoundShipmentId, DateTimeOffset? BoundSetAt)>();
+        foreach (var chunk in bonding.Concat(closed).Chunk(ShippingStepCandidates.LoadChunk))
+            rows.AddRange((await db.PaymentShipmentStepOrders.AsNoTracking()
+                    .Where(o => o.LicenseId == licenseId && chunk.Contains(o.StepId) && !o.Excluded
+                                && o.BoundShipmentId != null && o.BoundSetAt != null)
+                    .Select(o => new { o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt })
+                    .ToListAsync(ct))
+                .Select(o => (o.StepId, o.OrderId, o.BoundShipmentId, o.BoundSetAt)));
+        var bonds = rows.Where(r => bonding.Contains(r.StepId)).ToList();
+        var closedBonds = rows.Where(r => !bonding.Contains(r.StepId)).Select(r => (r.StepId, r.OrderId)).ToList();
+        if (bonds.Count == 0) return closedBonds;
+
+        var orders = new Dictionary<Guid, (Guid? ShipmentId, DateTimeOffset? ShipmentSetAt, bool Cancelled)>();
+        foreach (var chunk in bonds.Select(r => r.OrderId).Distinct().Chunk(ShippingStepCandidates.LoadChunk))
+            foreach (var order in await db.Orders.AsNoTracking()
+                         .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id))
+                         .Select(o => new { o.Id, o.ShipmentId, o.ShipmentSetAt, o.CancelledAt })
+                         .ToListAsync(ct))
+                orders[order.Id] = (order.ShipmentId, order.ShipmentSetAt, order.CancelledAt is not null);
+        return bonds
+            .Where(r => orders.TryGetValue(r.OrderId, out var order) && !order.Cancelled
+                        && order.ShipmentId == r.BoundShipmentId && order.ShipmentSetAt == r.BoundSetAt)
+            .Select(r => (r.StepId, r.OrderId))
+            .Concat(closedBonds)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Karar 14'ün aday satırları, sorgunun yarısı (koşucunun bağ devri, <see cref="PaymentShipmentStepRunner"/> "Geri alma" 3; yeniden
+    /// sormanın ücret tavanı, <see cref="ShortageTracker"/> "Yeniden sorma"; S3d kontrolcü kararı 11: tek yüklem, iki yer ayrı yazsaydı
+    /// ayrışırdı): verilen siparişleri taşıyan, verilen adımların dışındaki canlı (<c>Reverting</c>/<c>Closed</c> olmayan) bir adımın
+    /// <c>Excluded</c> olmayan satırı; ödeme süzgeci yok. Bellekteki yarısı <see cref="IsBondTarget"/>. Listeler sorguya dizi olarak girer.
+    /// </summary>
+    /// <param name="rows">Satırların sorgusu (izlenen ya da izlemesiz; koşucu adımı da yükler).</param>
+    /// <param name="licenseId">Lisans.</param>
+    /// <param name="orderIds">Siparişler.</param>
+    /// <param name="exceptSteps">Aday olmayan adımlar (geri alınan adım ya da adımlar).</param>
+    public static IQueryable<PaymentShipmentStepOrder> BondTargetRows(IQueryable<PaymentShipmentStepOrder> rows, Guid licenseId,
+        IEnumerable<Guid> orderIds, IEnumerable<Guid> exceptSteps)
+    {
+        var orders = orderIds.ToArray();
+        var except = exceptSteps.ToArray();
+        return rows.Where(o => o.LicenseId == licenseId && orders.Contains(o.OrderId) && !except.Contains(o.StepId) && !o.Excluded
+                               && o.Step.State != PaymentShipmentStepState.Reverting && o.Step.State != PaymentShipmentStepState.Closed);
+    }
+
+    /// <summary>Karar 14'ün adayı, bellekteki yarısı (<see cref="BondTargetRows"/>): satır siparişin bugünkü bağını taşımıyor (bağ alanları
+    /// boş ya da bayat; §4.6.5'in eşitliği, okuyucunun <c>SetBy</c>'ı).</summary>
+    /// <param name="boundShipmentId">Satırın <c>BoundShipmentId</c>'si.</param>
+    /// <param name="boundSetAt">Satırın <c>BoundSetAt</c>'i.</param>
+    /// <param name="order">Satırın siparişi (bugünkü bağıyla).</param>
+    public static bool IsBondTarget(Guid? boundShipmentId, DateTimeOffset? boundSetAt, Order order) =>
+        boundShipmentId is null || boundShipmentId != order.ShipmentId || boundSetAt is null || boundSetAt != order.ShipmentSetAt;
 
     /// <summary>Yeniden denenebilir hata (Karar 9): karar servisinin kuralı (jeton, 2601/2627/547, 1205) ve <c>ship</c> kilidinin zaman
     /// aşımı (<c>stale</c>); önerilen dosya Id'si eşzamanlı alınmışsa (<c>content-conflict</c>) yeni Id'yle yeniden denenir.</summary>

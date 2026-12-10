@@ -31,7 +31,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///   yoksa, yinelenen Id ya da aday tavanı 400 <c>invalid-request</c>, seçimsiz nedende <c>orderIds</c> 400 <c>orders-not-allowed</c>;
 ///   409 <c>stale</c> ("Bilgi değişti; listeyi yenileyin."), <c>mode-off</c> ("Satış senkronu kapalı; 'Elle gir' kullanın.") ve
 ///   <c>sibling-pending</c> ("Siparişlerin bir kısmı henüz kargo dosyasına bağlanmadı; birazdan yeniden deneyin."; <c>Shortage</c>
-///   kararının sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı ve karar saklanamıyor: bağlı adımda, bağsız adımda da kümenin
+///   kararının sonucu aynı ödemenin kardeş adımlarının bağlanmasına ya da geri alınan bir adımın bağ devrine bağlı (kontrolcü kararı 11:
+///   devirde bağ vardır, devredilmektedir) ve karar saklanamıyor: bağlı adımda, bağsız adımda da kümenin
 ///   kalanı yoksa; kontrolcü kararı 6 inceltmesi ve 10, Karar 22'nin kod listesinden bilinçli sapma; B-W1 onu bağlı ve bağsız kartta
 ///   tanımalı, bugün istemci yok). "Zaten kargolandı" 200 + <c>shipped: true</c>. Seçimsiz nedende dosya kapanmışken (kargolanmış ya
 ///   da alıcı ödemeli) kalan bağlandıysa yanıtın <c>shipmentId</c>'si kararın indiği kalanın dosyasıdır, listedeki dosyadan farklıdır

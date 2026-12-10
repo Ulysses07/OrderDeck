@@ -296,8 +296,9 @@ public static class PaymentExpectationMath
         return null;
     }
 
-    /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0.</summary>
-    private static decimal RequestedFee(ExpectationRecord r) =>
+    /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0. Kargo izleyicisinin ücret tavanı da bunu
+    /// okur (istekte ücret istenmişse ücret sayılandan doğmaz).</summary>
+    internal static decimal RequestedFee(ExpectationRecord r) =>
         r is { ProductTotal: { } productTotal, TotalBeforeBalance: { } beforeBalance } && beforeBalance > productTotal
             ? beforeBalance - productTotal
             : 0m;

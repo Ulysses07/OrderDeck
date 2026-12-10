@@ -56,7 +56,9 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// okunmayan birim bilinmiyor sayılır, soru kalkmaz; ödemenin bekleyen bağı varsa, bağsız soran adımın kendi satırları dahil
 /// (<c>Shortage</c> seçimsizdir: tek adımlı ödemede de), öngörülü okuma da yapılır; soru yalnız Kapandı'da kalkar: iki okumada da kalkma
 /// ölçütü tutar ve kalkınca alıcı-öder cevabı aynıdır, Belirsiz'de hiçbir şey yazılmaz; kontrolcü kararı 6,
-/// <see cref="ShortageTracker"/>, "Kardeş adımlar"). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
+/// <see cref="ShortageTracker"/>, "Kardeş adımlar"; okumanın bir siparişi geri alınan adımın bağındaysa ve kalan kesin Açık değilse de
+/// Belirsiz: soru kalkmaz, geri alınan adım vadeliyse aynı tıkın vadeli taraması onu koşturur, sonraki tık devirden sonrakini okur;
+/// kontrolcü kararı 11, "Devir bekleyen bağ"). Kalkan bağsız adım <c>Waiting</c> olur, sıradaki denemesi koşunun anı: aynı
 /// koşunun vadeli taraması onu alır (tetik gerekmez). Kalkan bağlı adım koşucunun (d) kuralıyla <c>Bound</c> ya da
 /// <c>BoundNeedsDecision(Threshold)</c>; alıcı-öder sorusu yeniden bakılır (bağlı adımda yalnız dosyası açıkken). Olay
 /// <c>ShipmentStepChanged</c> (<c>cause: shortage-settled</c>). Kayıt ödeme başına kendi kaydıyla; jeton çakışması (eşzamanlı geri

@@ -41,7 +41,9 @@ public enum ShippingDecideKind
     /// <summary>Adım karar beklemiyor, jeton ya da dosyanın sürümü tutmuyor, seçim aday kümesinin alt kümesi değil, kalan kapandı
     /// (Karar 20), küme boşaldı (<c>NothingToBind</c>), seçimsiz nedende kalan yokken (dosya yok ya da kapanmış) kümenin bir
     /// siparişinin bağı geri alınan adımın (devir bekleniyor, yazım yok; Belirsiz kartta da: kontrolcü kararı 10) ya da iki denemede de
-    /// eşzamanlı yazım (409 <c>stale</c>).</summary>
+    /// eşzamanlı yazım (409 <c>stale</c>). <c>Shortage</c> okumasının devir bekleyen bağı (okumanın bir siparişi, kümenin dışında da,
+    /// geri alınan adımın bağında; kontrolcü kararı 11) stale değildir, Belirsiz'dir: karar saklanır ya da
+    /// <see cref="SiblingPending"/>.</summary>
     Stale,
 
     /// <summary>Satış senkronu kapalı (409 <c>mode-off</c>).</summary>
@@ -56,10 +58,12 @@ public enum ShippingDecideKind
     /// <summary>Seçimsiz nedende <c>orderIds</c> (400 <c>orders-not-allowed</c>).</summary>
     OrdersNotAllowed,
 
-    /// <summary><c>Shortage</c> kararının sonucu aynı ödemenin kardeş adımlarının bağlanmasına bağlı (Belirsiz) ve karar saklanamıyor:
-    /// adım bağlı (<c>BoundNeedsDecision(Shortage)</c>: bağlı adım saklı karar tutmaz) ya da bağsız adımın kalanı (bağlanabilir ya da
-    /// yayın devri bekleyen satırı) yok (saklanan karar koşucuda düşebilirdi; kontrolcü kararı 6 inceltmesi, 10; Karar 22'nin kod
-    /// listesinden bilinçli sapma): 409 <c>sibling-pending</c>, yazım yok.</summary>
+    /// <summary><c>Shortage</c> kararının sonucu aynı ödemenin kardeş adımlarının bağlanmasına ya da okumanın bir siparişinin geri alınan
+    /// adımın koşusundaki bağ devrine bağlı (Belirsiz; kontrolcü kararı 6, 11) ve karar saklanamıyor: adım bağlı
+    /// (<c>BoundNeedsDecision(Shortage)</c>: bağlı adım saklı karar tutmaz) ya da bağsız adımın kalanı (bağlanabilir ya da yayın devri
+    /// bekleyen satırı) yok (saklanan karar koşucuda düşebilirdi; kontrolcü kararı 6 inceltmesi, 10; Karar 22'nin kod listesinden bilinçli
+    /// sapma, devirde de): 409 <c>sibling-pending</c>, yazım yok. Metin "henüz bağlanmadı" der; devirde bağ vardır ama devredilmektedir
+    /// (B-W1 notu).</summary>
     SiblingPending,
 }
 
@@ -94,7 +98,8 @@ public sealed record ShippingDecideReply(ShippingDecideKind Kind, ShippingDecide
 /// <see cref="ShortageTracker.LiftIfSettledAsync"/> izlenen adımla (adımın bağsız satırları da öngörülür). Kapandı: izleyici adımı
 /// kaldırdı, yazım commit edilir, kalkan bağsız adım tetiğe girer, yanıt <see cref="ShippingDecideKind.Stale"/>, <c>LastRequestId</c> ve
 /// <c>ShipmentDecided</c> yazılmaz (ekrandaki eski karar uygulanmaz). Açık: aşağıdaki gibi. Belirsiz (bekleyen bağ, kardeşin ya da
-/// adımın kendi bağsız satırının, sonucu değiştirir; izleyici hiçbir şey yazmadı): akış dosya adımından, devir beklemesinden (yanıt
+/// adımın kendi bağsız satırının, sonucu değiştirir; ya da okumanın bir siparişi geri alınan adımın bağında ve kalan kesin Açık değil:
+/// sonuç bağ devrine bağlı, kontrolcü kararı 11; izleyici hiçbir şey yazmadı): akış dosya adımından, devir beklemesinden (yanıt
 /// <see cref="ShippingDecideKind.Stale"/>) ve kapanmış dosya kuralından geçer ("Seçimsiz neden"); yazım noktasında bağsız
 /// <c>NeedsDecision(Shortage)</c>'ın kararı, kümenin kalanı (bağlanabilir ya da yayın devri bekleyen satırı) varsa uygulanmaz ve
 /// kaldırılmaz, saklanır (adım <c>Waiting</c>; donmuş kümede devredilmemiş yayının siparişi varsa Karar 23'ün canlı kuralıyla neden
@@ -148,9 +153,10 @@ public sealed record ShippingDecideReply(ShippingDecideKind Kind, ShippingDecide
 /// yazılır, kart seçimli olur, devredilen bağın dosyasına seçimsiz karar verilemezdi; kapanmış dosyalı kartta kapanmış dosya kuralı
 /// işler (alıcı ödemeli dosyaya karar uygulanır, kargolanmışta adım <c>Bound</c>, 200 <c>shipped</c>), sonuç geri alınan adımın
 /// karardan önce mi sonra mı koştuğuna bağlı kalırdı. Kalan varken ya da dosya açıkken beklenmez: karar
-/// kalanın dosyasına ya da açık dosyaya iner, U12 açık devir dosyasını da kapsar (<c>Shortage</c>'ın devir bağımlılığı izleyicinin
-/// işidir: <see cref="ShortageTracker"/>, "Bilinen boşluklar"). Takılan geri alınan adım kartı bilinen bekleme 5 gibi bekletir
-/// (görünürlük geri alınan adımın <c>RetryExhausted</c>'ı). Koşucunun ön geçişi <c>decide</c>'da yoktur (istek içinde koşucu koşmaz, Karar 7); geri
+/// kalanın dosyasına ya da açık dosyaya iner, U12 açık devir dosyasını da kapsar (<c>Shortage</c>'ın devir bağımlılığını izleyicinin
+/// Belirsiz'i taşır: <see cref="ShortageTracker"/>, "Devir bekleyen bağ"; kontrolcü kararı 11). Takılan geri alınan adım kartı bilinen
+/// bekleme 5 gibi bekletir (görünürlük geri alınan adımın <c>RetryExhausted</c>'ı). Koşucunun ön geçişi <c>decide</c>'da yoktur (istek
+/// içinde koşucu koşmaz, Karar 7); geri
 /// almanın commit sonrası tetiği adımı saniyeler içinde koşturur. Kalan pencere koşucununkiyle aynıdır: bu denetimden sonra commit eden
 /// geri alma beklemeyi kaçırır (dosyasız kart <c>NothingToBind</c> ve devirle seçimli karta varır, Karar 14'ün seçimli hedefi;
 /// kapanmış dosyalı kartta kapanmış dosya kuralı işler). <i>Kapanmış dosya</i> (§4.6.2; kontrolcü kararı 7, 10): dosya açık değilse
@@ -584,10 +590,10 @@ public sealed class ShippingStepDecisionService(
                 };
         }
 
-        // Belirsiz (kontrolcü kararı 6 inceltmesi, 10): bağlı adım ve kalansız adım 409 sibling-pending, yazımsız (bağlı adım saklı karar
-        // tutmaz; saklama yalnız koşucunun bağlayacağı kalan varken işe yarar, kalansız saklanan karar koşucuda kaybolabilirdi). Bağsız
-        // adım kalan varken kararı saklar (canlı sipariş varsa Karar 23'ün canlı kuralıyla SessionLive ve LiveDelay, koşucuda da canlı
-        // önce gelir; yoksa neden boş, şimdi).
+        // Belirsiz (kontrolcü kararı 6 inceltmesi, 10; kardeşin bekleyen bağı ya da okumanın devir bekleyen bağı, kontrolcü kararı 11):
+        // bağlı adım ve kalansız adım 409 sibling-pending, yazımsız (bağlı adım saklı karar tutmaz; saklama yalnız koşucunun bağlayacağı
+        // kalan varken işe yarar, kalansız saklanan karar koşucuda kaybolabilirdi). Bağsız adım kalan varken kararı saklar (canlı sipariş
+        // varsa Karar 23'ün canlı kuralıyla SessionLive ve LiveDelay, koşucuda da canlı önce gelir; yoksa neden boş, şimdi).
         if (lift == ShortageLift.Undetermined)
         {
             if (step.State == PaymentShipmentStepState.BoundNeedsDecision || !hasRemainder)

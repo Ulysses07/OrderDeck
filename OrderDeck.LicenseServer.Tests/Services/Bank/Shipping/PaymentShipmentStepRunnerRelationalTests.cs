@@ -28,9 +28,12 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 /// incelemesinin bulgu 1'i): sıra yine <see cref="ReadQueryHook"/> ile, kardeşin koşusu ayrı bağlam ve işlemde. Kardeşin bağı yeniden
 /// sorma sürerken commit edilirse (kontrolcü kararı 9): tek tahsisin geri alınması karar servisinden, DI'ın kancalı kapsamında; kanca
 /// kardeşin koşusunu bekleyen bağ ön sorgusunun, düz ve öngörülü okumanın adım satırlarının ya da ödeme kümesi sorgusunun hemen
-/// öncesinde koşturur. <see cref="ShortageTracker"/>'ın
+/// öncesinde koşturur. Geri alma ya da devir saklı karar sürerken commit edilirse (kontrolcü kararı 11): kanca geri almayı ve geri alınan
+/// adımın koşusunu düz okumanın adım satırlarından ya da devrin son görüntüsünden hemen önce, ayrı bağlam ve işlemde koşturur.
+/// <see cref="ShortageTracker"/>'ın
 /// dört girişinin (tahsis, geri alma, kalanın yeniden okunması, 5 dakikalık iş) sorguları gerçek veride çevrilir (S3d Görev 13'ün
-/// kontrolcü eki E1). Bağlama kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
+/// kontrolcü eki E1); yeniden sormanın devir yolununkiler de (B okuması, Karar 14 adayları, ücret tavanı; kontrolcü kararı 11). Bağlama
+/// kolunun kuralları <see cref="PaymentShipmentStepRunnerTests"/>'te (InMemory). Tohumlar üretilir.
 /// Canlı yayın sırasında ÇALIŞTIRILMAZ.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -548,6 +551,117 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Geri alma ya da devir saklı karar sürerken commit edilse de karar bayat okumayla uygulanmaz (S3d kontrolcü kararı 11, RCSI açık):
+    /// izleyici devir bekleyen bağı iki kez okur, bekleyen bağ sorgusundan önce (ön görüntü) ve düz okumadan sonra (son görüntü; ön
+    /// görüntünün anından sonra kapanan adımların satırları dahil: eki (i)). Örnek 1'in IG-önce vakası
+    /// (<see cref="RunnerSeed.StoredSiblingsAsync"/>); TT siparişleri başka bir ödemenin TT adımının bağında (onay fiyatı 100), TT
+    /// kardeşinin satırları bağsız (onay fiyatı 80): devirden önce kalan 40, devirden sonra 0, doğru sonuç kararın düşmesidir. Sıra
+    /// <see cref="ReadQueryHook"/> ile; geri alma ve koşusu ayrı bağlam ve işlemde (TT'nin <c>ship</c> kilidi IG'ninkinden ayrı), sabit
+    /// bekleme yok. (1) Düz okumadan önce geri alma: adım başta canlı; kanca düz okumanın ilk adım satırı deyiminden hemen önce onayı geri
+    /// alır (A→B). Düz okuma bayat (geri alınan adımın satırı canlı değil, kardeşinki bağsız: kalan 40), son görüntü geri alınan adımı
+    /// görür. (2) Düz okumadan sonra devir: adım başta geri alınmış; kanca son görüntüden hemen önce onu koşturur (B→C) ve koşunun hâl
+    /// anını kararın başından önceye çeker (koşucunun hâl anı denemesinin başıdır: deneme ön görüntüden önce başlayıp düz okumadan sonra
+    /// commit edebilir). Düz okuma bayat (40); son görüntü kapanan adımı ekine almaz, ön görüntü yakalar. (3) Ön görüntü ile düz okuma
+    /// arasında geri alma ve koşusu: kanca düz okumanın ilk adım satırı deyiminden önce ikisini de commit eder; düz okuma devirden
+    /// sonrakini okur, son görüntünün kapanmış adım eki devri görür: karar ertelenir. (4) Düz okuma ile son görüntü arasında geri alma ve
+    /// koşusu: düz okuma geri almadan öncekini okur (adım canlı, onay fiyatı 100: kalan 40, bayat); ön görüntü adımı canlı, son görüntü
+    /// kapanmış görür, yalnız kapanmış adım eki yakalar. Dördünde de kanca koşar, IG'nin ilk koşusu ertelenir (<c>Waiting</c>, karar aynı,
+    /// <c>ShipmentDecisionApplied</c> yok); kalan adımlar koşunca son hâl iki adım <c>Bound</c>, karar boş, dosyalar <c>Pending</c>, kalan
+    /// 0.
+    /// </summary>
+    [Theory]
+    [InlineData("düz okumadan önce geri alma")]
+    [InlineData("düz okumadan sonra devir")]
+    [InlineData("ön görüntü ile düz okuma arasında geri alma ve koşusu")]
+    [InlineData("düz okuma ile son görüntü arasında geri alma ve koşusu")]
+    public async Task Karar_surerken_geri_alma_ya_da_devir_sakli_karari_bayat_okumaya_birakmaz(string an)
+    {
+        (await ReadCommittedSnapshot.IsOnAsync(_connectionString)).Should().BeTrue("önkoşul: veritabanında RCSI açık (prod gibi)");
+        var s = await RunnerSeed.StoredSiblingsAsync(_kit, fee: 80m, igOrders: 3, cancelledIg: 0, paid: 480m, more: 60m);
+        var revertedAtStart = an == "düz okumadan sonra devir";
+        var (other, _) = await RunnerSeed.OtherPaymentBondAsync(_kit, s.Tt, s.TtOrders, revert: revertedAtStart);
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(40m, "ön koşul: TT kardeşinin satırı bağsız");
+        var started = DateTimeOffset.UtcNow;
+        var readings = 0;
+        var snapshots = 0;
+        Func<string, bool> when = an is "düz okumadan önce geri alma" or "ön görüntü ile düz okuma arasında geri alma ve koşusu"
+            ? sql => IsReaderStepQuery(sql) && ++readings == 1
+            : sql =>
+            {
+                // Son görüntünün deyimi: ikinci devir sorgusu ya da kapanmış adım ekini taşıyan.
+                if (!IsDevolvingStepsQuery(sql)) return false;
+                snapshots++;
+                return snapshots == 2 || sql.Contains("[StateChangedAt]", StringComparison.Ordinal);
+            };
+        var fired = false;
+        StepRunOutcome? ran = null;
+        _factory.Queries.Arm(when, async () =>
+        {
+            fired = true;
+            if (!revertedAtStart) await RevertStepAsync(other);
+            if (an == "düz okumadan önce geri alma") return;
+            ran = await RunAsync(other);
+            if (revertedAtStart) await BackdateStateChangeAsync(other, started - TimeSpan.FromMinutes(1));
+        });
+
+        StepRunOutcome first;
+        try
+        {
+            first = await RunAsync(s.IgStep);
+        }
+        finally
+        {
+            _factory.Queries.Disarm();
+        }
+
+        fired.Should().BeTrue($"{an}: kanca IG'nin kararı sürerken koşmalı");
+        if (an != "düz okumadan önce geri alma") ran.Should().Be(StepRunOutcome.Closed, $"{an}: geri alınan adım kanca içinde kapandı");
+        first.Should().Be(StepRunOutcome.Waiting, $"{an}: okumanın TT siparişleri devir bekliyor (Belirsiz), karar ertelenir");
+        var deferred = await RunnerSeed.LoadStepAsync(_kit, s.IgStep);
+        (deferred.State, deferred.Decision).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepDecision?)PaymentShipmentStepDecision.RecipientPays), an);
+        (await RunnerSeed.EventsAsync(_kit, s.IgStep)).Should().NotContain(
+            e => e.Action == BankDecisionActions.ShipmentDecisionApplied, $"{an}: saklı karar bayat okumayla uygulanmadı");
+
+        if (an == "düz okumadan önce geri alma") (await RunAsync(other)).Should().Be(StepRunOutcome.Closed, "geri alınan adım kapanır");
+        (await RunAsync(s.TtStep)).Should().Be(StepRunOutcome.Bound, $"{an}: devralınan bağla kalan 0");
+        (await RunAsync(s.IgStep)).Should().Be(StepRunOutcome.Bound, $"{an}: kalan 0, karar düşer");
+        await RunnerSeed.SiblingsSettledAsync(_kit, s, decision: null, ShipmentStatus.Pending, $"{an}: kalan 0, iki karar da düşer");
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(0m, "devralınan bağın onay fiyatı sayılır");
+    }
+
+    /// <summary>
+    /// Yeniden sormanın devir sorguları SQL Server'da çevrilir ve karar verir (S3d kontrolcü kararı 11 eki (iv); E1'in eşi): geri
+    /// alınacak adımları taşıyan devir görüntüleri, B okumasının bindirme satırları, B-öngörülü okuma (bekleyen bağla birleşik bindirme),
+    /// Karar 14 adaylarının koşucuyla ortak yüklemi ve ücret tavanının sayılan_min okuması (adımsız yer tutucu satır). Verisi
+    /// <c>ShortageTrackerTests.Yeniden_sormada_ucretsiz_istekte_devir_ucret_dogurabiliyorsa_sorar</c>'ınki: ücretsiz istek (4 IG + 2 TT ×
+    /// 100, bir IG iptal, eşik 500), X'in TT adımı TT siparişlerini onay fiyatı 100 ile bağlamış, P'nin TT satırları onay fiyatı 80
+    /// (bağsız), tahsisler P 500 + X 20. X'in onayı geri alınınca (izleyiciye doğrudan, karar servisinin sırasıyla) tavanın kalanı 80:
+    /// P'nin iki adımı <c>Shortage</c> ile sorulur, X'in adımı <c>Reverting</c>.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_sormanin_devir_sorgulari_SQL_Serverda_cevrilir_ve_karar_verir()
+    {
+        var s = await RunnerSeed.SiblingsAsync(_kit, fee: 0m, igOrders: 4, cancelledIg: 1, paid: 500m, more: 0m);
+        var (xStep, _) = await RunnerSeed.OtherPaymentBondAsync(_kit, s.Tt, s.TtOrders, revert: false);
+        var x = (await RunnerSeed.LoadStepAsync(_kit, xStep)).PaymentId;
+        await RunnerSeed.AllocateAsync(_kit, x, s.Record, 20m, DateTimeOffset.UtcNow.AddHours(-1));
+        (await RunnerSeed.RemainingAsync(_factory, _kit, s.Ig, s.Record)).Should().Be(-20m, "ön koşul: X canlı, ürünler 500, ücret yok");
+
+        await RunnerSeed.ReaskRevertedAsync(_factory, _kit, x);
+
+        foreach (var stepId in new[] { s.IgStep, s.TtStep })
+        {
+            var asked = await RunnerSeed.LoadStepAsync(_kit, stepId);
+            (asked.State, asked.Reason).Should().Be(
+                (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage),
+                "tavanın kalanı 80: devir ürünleri eşiğin altına indirip ücret doğurabilir");
+            (await CausesAsync(stepId)).Should().Equal(ShortageTracker.ReopenedCause);
+        }
+        (await RunnerSeed.LoadStepAsync(_kit, xStep)).State.Should().Be(PaymentShipmentStepState.Reverting);
+    }
+
+    /// <summary>
     /// Kontrolcü eki (E1; Görev 9'un endişesi): <see cref="ShortageTracker"/>'ın derin sorguları SQL Server'da çevrilir ve gerçek veride
     /// karar verir; dört giriş en az birer kez, her birinin hâl iddiasıyla. Kişi A: 3×100 + 80 (380) isteğe 300'lük "Evet"
     /// <c>NeedsDecision(Shortage)</c> doğurur. (1) Tahsiste kalkma (<see cref="ShortageTracker.LiftOnAllocationAsync"/>): kalan 80'i kapatan
@@ -736,6 +850,32 @@ public sealed class PaymentShipmentStepRunnerRelationalTests : IAsyncLifetime
         sql.Contains("FROM [PaymentShipmentStepOrders]", StringComparison.Ordinal)
         && sql.Contains("DISTINCT", StringComparison.Ordinal)
         && sql.Contains("[RecordId] IS NOT NULL", StringComparison.Ordinal);
+
+    /// <summary>İzleyicinin devir anlık görüntüsünün adım sorgusu (<c>ShippingStepBinding.RevertingBondsAsync</c>; S3d kontrolcü kararı
+    /// 11): adımlar, geri alınan hâl, müşteri satırı yok (koşucunun ön geçişi <c>CustomerKey</c>'i de okur). Son görüntünün sorgusu ayrıca
+    /// kapanmış adım ekini (<c>[StateChangedAt]</c>) taşır.</summary>
+    private static bool IsDevolvingStepsQuery(string sql) =>
+        sql.Contains("FROM [PaymentShipmentSteps]", StringComparison.Ordinal)
+        && sql.Contains("N'Reverting'", StringComparison.Ordinal)
+        && !sql.Contains("[CustomerKey]", StringComparison.Ordinal);
+
+    /// <summary>Adımın onayı geri alınır, fabrikanın kancalarından bağımsız bağlamda ve kendi kaydıyla (üretimin
+    /// <see cref="PaymentShipmentSteps.Revert"/>'i: <c>Reverting</c>, jeton + 1).</summary>
+    private async Task RevertStepAsync(Guid stepId)
+    {
+        await using var db = NewDb();
+        PaymentShipmentSteps.Revert([await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId)], DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Adımın hâl anı verilen ana çekilir, fabrikanın kancalarından bağımsız bağlamda (jeton değişmez): koşunun denemesi o
+    /// anda başlamış sayılır.</summary>
+    private async Task BackdateStateChangeAsync(Guid stepId, DateTimeOffset at)
+    {
+        await using var db = NewDb();
+        (await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId)).StateChangedAt = at;
+        await db.SaveChangesAsync();
+    }
 
     /// <summary>Fabrikanın kancalarından bağımsız bağlam (karar servisinin ayrı bağlamı ve işlemi).</summary>
     private LicenseDbContext NewDb() =>

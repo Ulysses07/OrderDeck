@@ -326,7 +326,8 @@ public enum BankEvaluationOutcome
 /// özet varsa <c>Disputed</c>, <c>Shared</c> kalır. Ödemenin tahsisleri <c>ReversedAt</c> alır, kapsamların kayıt jetonları artar
 /// (<see cref="PaymentAllocationWriter.ReverseAsync"/>); aynı kapsamı kapatan öbür ödemenin artanı dağılmaz; kalanı 0'ın üstüne büyüyen
 /// birimi seçmiş başka ödemenin canlı adımı <c>Shortage</c> ile yeniden sorulur (<see cref="ShortageTracker.ReaskOnReversalAsync"/>; S3d
-/// Karar 19). Açık kargo adımları
+/// Karar 19). Ödemenin açık kargo adımları yeniden sormadan önce okunur ve izleyiciye geri alınacak adımlar olarak verilir: bağları
+/// devir bekler (kontrolcü kararı 11). Açık kargo adımları
 /// <c>Reverting</c> olur, nedenleri boşalır (<see cref="PaymentShipmentSteps.Revert"/>); adımın kurduğu bağın çözülmesi ya da kapsayan
 /// adıma devri ve adımın uyguladığı kargo kararının kargolanmamış, sonradan dokunulmamış dosyada geri çevrilmesi commit'ten sonra
 /// koşucudadır (S3d planı Görev 8, Karar 14-17; soru 8 = 2). Yanıtın kargo alanları (<c>shipmentDecisionKept</c>, <c>shipped</c>,
@@ -763,7 +764,7 @@ public sealed class BankPaymentDecisionService(
                 // Shortage kalanı izler (S3d Karar 19): tahsis izlendi, kaydedilmedi (okuyucu "önce"yi görür); kalanı 0'ın üstüne büyüyen
                 // birimi seçmiş adım Shortage ile yeniden sorulur. Tür Payment: ödemesi dolu. Yeniden denemede izleyiciyle birlikte
                 // silinir, baştan yazılır.
-                await shortages.ReaskOnReversalAsync(licenseId, reversed, allocation.PaymentId!.Value, now, ct);
+                await shortages.ReaskOnReversalAsync(licenseId, reversed, allocation.PaymentId!.Value, [], now, ct);
                 db.BankDecisionEvents.Add(new BankDecisionEvent
                 {
                     Id = Guid.NewGuid(),
@@ -1795,8 +1796,10 @@ public sealed class BankPaymentDecisionService(
     /// <see cref="ClearRewoundIbanProposalsAsync"/>; son inceleme bulguları B3 ve C1), burada yinelenmez. "Aynı ödeme" dekontları açılır
     /// (<see cref="ReopenSameAsBankReceiptsAsync"/>; ödemenin kilitli okumasından SONRA); banka
     /// satırı <c>Rejected</c> (tek sabit metin, ret eden kiracı, <c>WrongCustomer</c>'da shopper boşalır; onayın alanları, hareket bağı
-    /// ve <c>ReferansNo</c> kalır), "Evet" dekontu <c>Pending</c> (hareketten ayrılır, onay alanları boşalır); geri alınmamış tahsisler
-    /// <c>ReversedAt</c> ve kapsam jetonları (<see cref="PaymentAllocationWriter.ReverseAsync"/>); yanıtın kargo alanları açık kargo
+    /// ve <c>ReferansNo</c> kalır), "Evet" dekontu <c>Pending</c> (hareketten ayrılır, onay alanları boşalır); açık kargo adımları
+    /// izlenerek okunur; geri alınmamış tahsisler <c>ReversedAt</c> ve kapsam jetonları (<see cref="PaymentAllocationWriter.ReverseAsync"/>),
+    /// <c>Shortage</c> yeniden sorması (<see cref="ShortageTracker.ReaskOnReversalAsync"/>; açık adımlar geri alınacak adımlar olarak
+    /// verilir: bağları devir bekler, S3d kontrolcü kararı 11); yanıtın kargo alanları açık kargo
     /// adımlarının önceki hâlinden (<see cref="PaymentShipmentSteps.RevertEffectsAsync"/>, S3d planı Karar 13, 17), sonra adımlar
     /// <c>Reverting</c> (<see cref="PaymentShipmentSteps.Revert"/>; bağın çözülmesi ya da devri ve kararın geri çevrilmesi koşucuda);
     /// olay <see cref="BankDecisionActions.Reverted"/> (<c>TxId</c> rota Id'si: hareket silinse de dolu, FK yok; müşterisi ödemenin
@@ -1840,18 +1843,22 @@ public sealed class BankPaymentDecisionService(
             .Where(a => a.LicenseId == licenseId && a.PaymentId == payment.Id && a.ReversedAt == null)
             .OrderBy(a => a.CreatedAt).ThenBy(a => a.Id)
             .ToListAsync(ct);
-        if (reversed.Count > 0)
-        {
-            await allocations.ReverseAsync(reversed, now, ct);
-            // Shortage kalanı izler (S3d Karar 19): kalanı 0'ın üstüne büyüyen birimi seçmiş başka ödemenin canlı adımı Shortage ile
-            // yeniden sorulur; geri alınan tahsisler kaydedilmedi, okuyucu "önce"yi görür. Bu ödemenin adımları aşağıda Reverting olur.
-            await shortages.ReaskOnReversalAsync(licenseId, reversed, payment.Id, now, ct);
-        }
+        // Ödemenin açık adımları yeniden sormadan ÖNCE okunur (S3d kontrolcü kararı 11): bu kayıtta Reverting olacaklar, izleyici
+        // onların bağını devir bekleyen bağ sayar (yeniden sormanın B okuması: satırları canlı değil). Yalnız okuma öne alındı:
+        // yanıtın kargo alanları (RevertEffectsAsync) ve Revert'in sırası aynı, ikisi de yeniden sormadan sonra.
         var steps = await db.PaymentShipmentSteps
             .Where(s => s.LicenseId == licenseId && s.PaymentId == payment.Id
                         && s.State != PaymentShipmentStepState.Reverting && s.State != PaymentShipmentStepState.Closed)
             .OrderBy(s => s.CustomerKey)
             .ToListAsync(ct);
+        if (reversed.Count > 0)
+        {
+            await allocations.ReverseAsync(reversed, now, ct);
+            // Shortage kalanı izler (S3d Karar 19): kalanı 0'ın üstüne büyüyen birimi seçmiş başka ödemenin canlı adımı Shortage ile
+            // yeniden sorulur; geri alınan tahsisler kaydedilmedi, okuyucu "önce"yi görür. Bu ödemenin adımları aşağıda Reverting olur;
+            // izleyici onları bugünden geri alınmış sayar (kontrolcü kararı 11).
+            await shortages.ReaskOnReversalAsync(licenseId, reversed, payment.Id, steps.Select(s => s.Id).ToList(), now, ct);
+        }
         // Yanıtın kargo alanları Revert'ten ÖNCE (adımların önceki hâli), ship kilidi alınmadan, izlemesiz okumayla: geri alma
         // anındaki tahmin (S3d Karar 13, 17). Bağın çözülmesi ya da devri ve kararın geri çevrilmesi commit'ten sonra koşucuda.
         var shipping = await PaymentShipmentSteps.RevertEffectsAsync(db, steps, log, ct);
