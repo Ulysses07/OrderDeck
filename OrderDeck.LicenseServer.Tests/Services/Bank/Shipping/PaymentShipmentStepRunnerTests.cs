@@ -447,6 +447,61 @@ public sealed class PaymentShipmentStepRunnerTests : IClassFixture<SalesSyncConf
     }
 
     /// <summary>
+    /// Onaydan sonraki iptalin kalanı satırın biriminindir, kaydının kendi tahsis satırının değil (Karar 21 b; izleyicinin birim
+    /// kuralı, <c>ShortageTracker.UnitMapAsync</c>): R1 (A 300 + B 200, istenen 500) tam ödendi, adım canlı yayında A ve B'yi
+    /// R1'le dondurdu (<c>Waiting</c>/<c>SessionLive</c>). Aynı yayından daha yeni R2 (A, B, C; <c>Delivered</c>) R1'i okuyucunun
+    /// değerlendirmesinden düşürür (R1'in siparişleri R2'de: Birleştir/Ayır yok); B adımın doğuşundan sonra iptal edilir, yayın
+    /// devredilir. R1 tahsis görüntüsünde yoktur; birim kuralı onu kapsamın birimine bağlar, birimin kalanı R2'nin satırındandır.
+    /// C 300 ⇒ sayılan 600, kalan 100 ≥ 0 ⇒ sorulmaz, <c>Bound</c>. C 100 ⇒ sayılan 400 eşiğin (500) altında, ücret 80, etkin 480,
+    /// kalan −20 (ödenmiş ürün iptal edildi) ⇒ <c>BoundNeedsDecision(OrdersChanged)</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("kalan 100")]
+    [InlineData("kalan eksi")]
+    public async Task Onaydan_sonra_iptal_okumadan_dusen_kayitta_birimin_kalanina_bakar(string vaka)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var customer = RunnerSeed.NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Live);
+        var now = DateTimeOffset.UtcNow;
+        var a = await RunnerSeed.OrderAsync(kit, session, customer, 300m);
+        var b = await RunnerSeed.OrderAsync(kit, session, customer, 200m);
+        var first = await RunnerSeed.RequestAsync(kit, customer, session, [a, b], fee: 0m, now.AddHours(-5));
+        var payment = await RunnerSeed.PaymentAsync(kit, 500m);
+        await RunnerSeed.AllocateAsync(kit, payment, first, 500m, now.AddHours(-4));
+        var stepId = await RunnerSeed.StepAsync(kit, payment, customer, [new(a.Id, 300m, first), new(b.Id, 200m, first)], s =>
+        {
+            s.Reason = PaymentShipmentStepReason.SessionLive;
+            s.CreatedAt = s.StateChangedAt = now.AddHours(-4);
+        });
+        var c = await RunnerSeed.OrderAsync(kit, session, customer, vaka == "kalan 100" ? 300m : 100m);
+        var second = await RunnerSeed.RequestAsync(kit, customer, session, [a, b, c], fee: 0m, now.AddHours(-3));
+        await RunnerSeed.CancelAsync(kit, b.Id, now.AddHours(-1), stamped: true);
+        await RunnerSeed.ReleaseAsync(kit, session);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var read = await scope.ServiceProvider.GetRequiredService<PaymentExpectationReader>().ReadAsync(
+                kit.LicenseId, Guid.ParseExact(customer, "N"), 0m, DateTimeOffset.UtcNow, CancellationToken.None);
+            read.Allocation.Should().ContainSingle(vaka).Which.Should().BeEquivalentTo(
+                new { RecordId = second, Remaining = (decimal?)(vaka == "kalan 100" ? 100m : -20m) },
+                $"{vaka}: ön koşul: R2 R1'i değerlendirmeden düşürür, birimin kalanı R2'nin satırında");
+        }
+
+        var outcome = await RunAsync(stepId);
+
+        var asks = vaka == "kalan eksi";
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        (step.State, step.Reason).Should().Be(asks
+            ? (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.OrdersChanged)
+            : (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null), vaka);
+        outcome.Should().Be(asks ? StepRunOutcome.NeedsDecision : StepRunOutcome.Bound, vaka);
+        (await kit.OrderAsync(a.Id)).ShipmentId.Should().Be(step.ProposedShipmentId, $"{vaka}: kalan bağlanır");
+        (await kit.OrderAsync(b.Id)).ShipmentId.Should().BeNull(vaka);
+        var bound = (await RunnerSeed.EventsAsync(kit, stepId)).Single(e => e.Action == BankDecisionActions.ShipmentBound);
+        RunnerSeed.BoundOf(bound).Dropped.Should().Equal(new Dictionary<string, int> { ["cancelled"] = 1 }, vaka);
+    }
+
+    /// <summary>
     /// Kümenin hepsi düşerse adım sessizce <c>Bound</c> olmaz (§4.6.1-5, §4.6.6-6): "Elle gir"in bağladığı küme ⇒
     /// <c>NeedsDecision(NothingToBind)</c>, bekleyen, sıradaki deneme yok. Tek istisna kalan ödemesi: siparişler aynı kişi×kapsamın başka
     /// canlı adımının kurduğu bağla bağlı ve bu ödemenin o kapsamın bir kaydına geri alınmamış tahsisi var ⇒ <c>Bound</c>. Tahsis geri

@@ -1081,7 +1081,11 @@ public sealed class PaymentShipmentStepRunner(
     /// Onaydan sonraki iptal soruyu doğurur mu (Karar 21 b; sınıf özeti, "Yeni hâl" b): düşen iptallerden "sonra" olan (damgasız ya da
     /// adımın son kart kararından, yoksa doğuşundan sonra) bir satır kart satırıysa ya da biriminin kalanı bilinmiyor veya 0'ın
     /// altındaysa. Kalan, adımın müşterisinin kişisinin okumasından (izlemesiz, kilitsiz); çağıran bu koşunun bağlarını kaydettikten
-    /// sonra, aynı işlemde çağırır: okuyucu onları ve onay fiyatlarını görür. GUID'siz yerel müşteride kişi yoktur, kalan bilinmez.
+    /// sonra, aynı işlemde çağırır: okuyucu onları ve onay fiyatlarını görür. Satırın kaydı birimine izleyicinin kuralıyla bağlanır
+    /// (<see cref="ShortageTracker.UnitMapAsync"/>, <see cref="ShortageTracker.UnitsOf"/>; kargo listesinin borcu da öyle): okumanın
+    /// değerlendirmediği kayıt (aynı yayından daha yeni istek onu düşürdü) kapsamının birimine, kalan birimin temsilcisinin satırından;
+    /// her satır kendi biriminin kalanıyla. Kayıt birime bağlanamazsa (<c>session:</c> olmayan kapsam dahil) kalan bilinmez. GUID'siz
+    /// yerel müşteride kişi yoktur, kalan bilinmez.
     /// </summary>
     private async Task<bool> CancelAfterApprovalAsksAsync(
         PaymentShipmentStep step, string customer, IReadOnlyList<Line> dropped, DateTimeOffset now, CancellationToken ct)
@@ -1102,7 +1106,9 @@ public sealed class PaymentShipmentStepRunner(
         if (after.Any(l => l.Row.RecordId is null) || !PaymentPersonKey.TryParseGuid(customer, out var person)) return true;
 
         var read = await expectations.ReadAsync(licenseId, person, 0m, now, ct);
-        return after.Any(l => read.Allocation.FirstOrDefault(r => r.RecordId == l.Row.RecordId) is not { Remaining: >= 0m });
+        var map = await ShortageTracker.UnitMapAsync(db, customerIds, licenseId, read, ct);
+        return after.Any(l => ShortageTracker.UnitsOf(read, map, [l.Row.RecordId!.Value]) is not { Complete: true } units
+                              || units.Units.Any(u => u.Remaining is not >= 0m));
     }
 
     private async Task<string> CanonicalAsync(Guid licenseId, string customerKey, CancellationToken ct) =>
