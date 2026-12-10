@@ -121,11 +121,13 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// temsilcisindeki devirli siparişlerde en küçük m_o − (m_o'dan küçük en büyük aday onay fiyatı)'dır. Ücret yalnız gerçek sayılan eşiğin
 /// altına inince doğar, gerçek sayılan ancak bir siparişin bir adaya inmesiyle düşer: ücretin doğduğu her sonuçta etkin tutar en çok
 /// min(eşik, sayılan_B − δ_min) + ücret − bakiyeden, doğmadığı sonuçta en çok etkin_B'dir. Tavan bu yüzden gerçek etkin tutarın üst
-/// sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz) ve eşik + ücret − bakiyeden'i aşmaz; δ_min ücretten küçük değilse etkin_B'dir.
-/// Böylece −100 → −20 sorulmaz (aday sayılanı düşürmez, ücret zaten doğmuş ya da en küçük düşüş ücretten küçük değil: 0 → −170 de),
-/// ücretsiz istekte ücret doğurabilen devir sorulur. Üst sınır gevşektir: en küçük düşüş ücretten küçük ama eşiği tek başına geçmiyorsa
-/// fazla ödemiş müşteriye sahte soru kalabilir ("Devir bekleyen bağ", "Bilinen boşluklar" (6)). Birimler her okumada o okumanın kendi
-/// birimlerinden anahtarla seçilir (okumalar ayrı deyimdir, arada kayıt kümesi değişebilir; öbür okumada olmayan birimde büyüme
+/// sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz); iç terimi eşik + ücret − bakiyeden'i aşmaz (tavan eski tavanı,
+/// min(istenen, max(etkin_B, eşik + ücret − bakiyeden)), aşmaz; etkin_B o sınırın üstündeyse tavan etkin_B'dir); δ_min ücretten küçük
+/// değilse etkin_B'dir. Böylece −100 → −20 sorulmaz (aday sayılanı düşürmez, ücret zaten doğmuş ya da en küçük düşüş ücretten küçük
+/// değil: 0 → −170 de), ücretsiz istekte ücret doğurabilen devir sorulur. Üst sınır gevşektir: en küçük düşüş ücretten küçük ama
+/// eşiği tek başına geçmiyorsa fazla ödemiş müşteriye sahte soru kalabilir ("Devir bekleyen bağ", "Bilinen boşluklar" (6)). Birimler
+/// her okumada o okumanın kendi birimlerinden anahtarla seçilir (okumalar ayrı deyimdir, arada kayıt kümesi değişebilir; öbür okumada
+/// olmayan birimde büyüme
 /// görülmez). Geri alınan ödemenin tahsis vermediği ama bağladığı birim (ödemenin o birimdeki temsilci kaydının bir siparişi geri
 /// alınacak adımın bağında; temsilci ödemenin seçimine bağlı olduğu için ödeme başına) de yargılanır, farkı 0'la: düz okumada kalanı 0
 /// ya da altındaysa ve B'de, B-öngörülüde ya da tavanda 0'ın üstündeyse (geçiş) o birimi seçmiş ödemenin adımları sorulur. Birimin
@@ -238,8 +240,10 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// ücret doğurmaz (790, kalan −10), 100'e inen 680 olur (kalan −120), devirsiz 800 (kalan 0): hiçbir sonuçta eksik yok. Çok siparişte
 /// de aynıdır (A'nın düşüşü 20, B'ninki 250: yalnız A düşerse 780, ücret yok; B de düşerse en çok 550 + 80). Fazla ya da tam
 /// ödemiş müşteriye geçici <c>Shortage</c> kartı döner (Karar 19 sınıfı); devirden sonra 5 dakikalık iş kalanı kapanan soruyu
-/// kaldırır. Daraltma (ücretin doğduğu sonuçta toplam düşüş sayılan_B − eşik'ten büyüktür; sipariş başına bu sınırı aşan en küçük
-/// düşüş) kontrolcü kararı 13'ün formülünü değiştirir.</para>
+/// kaldırır. Geri alınan adım takılırsa kart bilinen bekleme (6) gibi kalır (okumanın siparişi devir bekler, kalan 0 ya da altında
+/// olduğu için bekçi kesin Açık demez, kaldırma Belirsiz'de bekler); bağsız adımda yeniden sorma saklı kararı ve deneme sayısını
+/// sıfırlar, kaldırma onları geri getirmez (adım nedensiz <c>Waiting</c> olur). Daraltma (ücretin doğduğu sonuçta toplam düşüş
+/// sayılan_B − eşik'ten büyüktür; sipariş başına bu sınırı aşan en küçük düşüş) kontrolcü kararı 13'ün formülünü değiştirir.</para>
 ///
 /// <para><b>Okuma sırası (Karar 19: "Version koşulsuz + 1 (işin bayat okumayla kaldırması jetonda düşer)").</b> Kaldırma kararının
 /// kalanı (bekleyen bağ sorgusu ve öngörülü okuma dahil) her yolda adım izlenerek yüklendikten (jeton) SONRA okunur: 5 dakikalık iş
@@ -979,8 +983,10 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// kalır ya da bir adayın onay fiyatına iner, düşüşü en az m_o − (m_o'dan küçük en büyük aday onay fiyatı)'dır; δ_min bunların birimin
     /// temsilcisindeki en küçüğüdür (<see cref="SmallestDrop"/>). Ücret yalnız gerçek sayılan eşiğin altına inince doğar: ücretin doğduğu
     /// her sonuçta gerçek sayılan eşiğin altında ve en çok sayılan_B − δ_min'dir, etkin tutar tavanı aşamaz; doğmadığı sonuçta etkin tutar
-    /// en çok etkin_B'dir. Tavan gerçek etkin tutarın üst sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz) ve eşik + ücret − bakiyeden'i
-    /// aşmaz; δ_min ücretten küçük değilse etkin_B'dir, hiçbir sipariş m_o'sunun altına inemiyorsa tavan yok. m_o okuyucunun kuralıyladır
+    /// en çok etkin_B'dir. Tavan gerçek etkin tutarın üst sınırıdır (eksik ödemiş müşteri sorulmadan kalmaz); iç terimi eşik + ücret −
+    /// bakiyeden'i aşmaz (tavan eski tavanı, min(istenen, max(etkin_B, eşik + ücret − bakiyeden)), aşmaz; etkin_B o sınırın üstündeyse
+    /// tavan etkin_B'dir); δ_min ücretten küçük değilse etkin_B'dir, hiçbir sipariş m_o'sunun altına inemiyorsa tavan yok. m_o okuyucunun
+    /// kuralıyladır
     /// (Karar 8e): min(güncel fiyat, istek fiyatı) ve geri alınacak adımların dışındaki canlı adımların bağ alanları dolu satırlarının onay
     /// fiyatları, <c>Excluded</c> dahil (okuyucu ona bakmaz; aday sorgusu onu dışarıda bıraktığı için ayrı sorgu). Bayat bağlı satırı yok
     /// sayan m_o düşüşü büyük okur, tavanı gerçek etkin tutarın altına indirir, soru kaybolurdu. sayılan_B = etkin_B + bakiyeden: B'de
@@ -1077,8 +1083,11 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
                 || RowOf(b.Person, lowering[u.Key]).Effective is not { } effective)
                 continue;
             // Hiçbir devirli sipariş B'deki sayılanının altına inemiyorsa devir ücret doğuramaz: etkin tutar en çok etkin_B (B okumasında
-            // sınandı). B'de ücret 0: etkin_B = min(istenen, sayılan_B − bakiyeden); istenene takılmamışsa sayılan_B = etkin_B +
-            // bakiyeden, takılmışsa tavan zaten istenendir (iç terim sonucu değiştirmez).
+            // sınandı). Tutarlı okumada buraya gelinmez: o durumda sayılan_min okuması B'ninkiyle aynıdır (sipariş başına min(m_o, en
+            // küçük aday) = m_o), ücret 0'dır, yukarıda döner. Dal yalnız deyimler arası yarışta tutar (B okumasından sonra bağlanan satır
+            // bağlı satırlarda m_o'yu indirir, sayılan_min okumasında ücret doğurur): bekçidir, testle sabitlenmez. B'de ücret 0:
+            // etkin_B = min(istenen, sayılan_B − bakiyeden); istenene takılmamışsa sayılan_B = etkin_B + bakiyeden, takılmışsa tavan zaten
+            // istenendir (iç terim sonucu değiştirmez).
             if (drops[u.Key] is not { } drop) continue;
             var fromBalance = total - asked;
             ceilings[u.Key] = Math.Min(asked,
@@ -1184,7 +1193,9 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
     /// <summary>
     /// Kaydın birimi (sınıf özeti, "Kişi ve birimler"): okumanın tahsis görüntüsündeki kayıtlar kendi birimleriyle; kişinin öbür kayıtları
     /// (her hâlde) kapsamı okumanın bir kişi×kapsam birimiyse o birimle. Kargo listesinin borcu (<see cref="ShippingStepReader"/>,
-    /// <c>debt</c>) onayın seçimini aynı kuralla birimlere bağlar: liste ile izleyici aynı birimi ve kalanı okur. İzlemesiz okur.
+    /// <c>debt</c>) onayın seçimini aynı kuralla birimlere bağlar: liste ile izleyici aynı birimi ve kalanı okur. Koşucunun onaydan
+    /// sonraki iptal sorusu da (Karar 21 b, <see cref="PaymentShipmentStepRunner"/>) düşen satırın kaydını bu kuralla birimine bağlar:
+    /// kural değişirse o soru da değişir. İzlemesiz okur.
     /// </summary>
     internal static async Task<IReadOnlyDictionary<Guid, string>> UnitMapAsync(LicenseDbContext db, CustomerIdResolver customerIds,
         Guid licenseId, PersonExpectations person, CancellationToken ct)
@@ -1226,11 +1237,12 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
 
     /// <summary>
     /// Ödemenin seçtiği birimler (sınıf özeti, "Kişi ve birimler"): kayıtların (burada ödemenin adımlarının satırlarındaki kayıtlar,
-    /// kargo listesinin borcunda onayın seçimi) birimleri, "Evet"in birim kuralıyla (<see cref="PaymentAllocationWriter.ConfirmUnits"/>;
-    /// yalnız kapsamdan bulunan birimin temsilcisi kapsamın en yeni satırı). Bir kayıt birime bağlanamadıysa, kayıt yoksa ya da birim
-    /// <c>session:</c> değilse eksiktir (kalan bilinmez). Harita başka bir okumanınsa (<see cref="ForwardAsync"/>: öngörülü, B ve
-    /// sayılan_min okumaları düz okumanın haritasıyla kurulur) birim bu okumada olmayabilir (iki okuma ayrı deyimlerdir, arada kapsam
-    /// okuyucunun sınırından düşer ya da kaydı vazgeçilir): o birim atlanır, birimler eksiktir.
+    /// kargo listesinin borcunda onayın seçimi, koşucuda onaydan sonra iptal edilip düşen satırın kaydı: Karar 21 b) birimleri, "Evet"in
+    /// birim kuralıyla (<see cref="PaymentAllocationWriter.ConfirmUnits"/>; yalnız kapsamdan bulunan birimin temsilcisi kapsamın en yeni
+    /// satırı). Bir kayıt birime bağlanamadıysa, kayıt yoksa ya da birim <c>session:</c> değilse eksiktir (kalan bilinmez). Harita
+    /// başka bir okumanınsa (<see cref="ForwardAsync"/>: öngörülü, B ve sayılan_min okumaları düz okumanın haritasıyla kurulur) birim
+    /// bu okumada olmayabilir (iki okuma ayrı deyimlerdir, arada kapsam okuyucunun sınırından düşer ya da kaydı vazgeçilir): o birim
+    /// atlanır, birimler eksiktir.
     /// </summary>
     internal static PaymentUnits UnitsOf(PersonExpectations person, IReadOnlyDictionary<Guid, string> map, IReadOnlyList<Guid> records)
     {
