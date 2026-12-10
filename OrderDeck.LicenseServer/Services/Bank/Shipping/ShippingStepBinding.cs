@@ -60,8 +60,9 @@ internal static class ShippingStepBinding
     /// bir siparişin bugünkü bağı, lisansın <c>Reverting</c> hâlindeki bir adımının aynı siparişli, <c>Excluded</c> olmayan satırının
     /// bağına (<c>BoundShipmentId</c>, <c>BoundSetAt</c>) eşitse o adımın Id'si (birden çoksa en küçüğü), değilse boş. O bağ geri alınan
     /// adımın koşusunda kapsayan canlı adıma devredilir (Karar 14): <c>NothingToBind</c> yazılsaydı devirle bağ taşıyan boş kart
-    /// sorulurdu. Çağıran aynı kilit ve işlemde, <c>NothingToBind</c>'i yazmadan önce çağırır. Koşucudan davranış değişmeden taşındı.
-    /// İzlemesiz okur.
+    /// sorulurdu. Çağıran aynı kilit ve işlemde, <c>NothingToBind</c>'i yazmadan önce çağırır. <c>decide</c> onu daha geniş koşulla,
+    /// kapanmış dosya kuralından ve Belirsiz'den önce çağırır (kalan yoksa ve dosya yoksa ya da kapanmışsa; kontrolcü kararı 10): devir
+    /// adıma açık dosyada bağ verebilir, kararın dosyası değişir. Koşucudan davranış değişmeden taşındı. İzlemesiz okur.
     /// </summary>
     /// <param name="db">Bağlam.</param>
     /// <param name="licenseId">Lisans.</param>

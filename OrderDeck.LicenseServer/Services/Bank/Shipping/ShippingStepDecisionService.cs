@@ -145,8 +145,9 @@ public sealed record ShippingDecideReply(ShippingDecideKind Kind, ShippingDecide
 /// (çoğunlukla bu adıma) devredilir, adım açık dosyada bağ alabilir, kararın dosyası değişir: karar devirden sonra dosya yolundan
 /// verilir (Karar 14: <c>NeedsDecision</c> hedefi seçimsiz nedende dosya yolundan karar verir), yanıt
 /// <see cref="ShippingDecideKind.Stale"/>, yazım, olay ve <c>LastRequestId</c> yok. Beklenmeseydi dosyasız kartta <c>NothingToBind</c>
-/// yazılır, kart seçimli olur, devredilen bağın dosyasına seçimsiz karar verilemezdi; kapanmış dosyalı kartta karar kapanmış dosyaya
-/// iner, sonuç geri alınan adımın karardan önce mi sonra mı koştuğuna bağlı kalırdı. Kalan varken ya da dosya açıkken beklenmez: karar
+/// yazılır, kart seçimli olur, devredilen bağın dosyasına seçimsiz karar verilemezdi; kapanmış dosyalı kartta kapanmış dosya kuralı
+/// işler (alıcı ödemeli dosyaya karar uygulanır, kargolanmışta adım <c>Bound</c>, 200 <c>shipped</c>), sonuç geri alınan adımın
+/// karardan önce mi sonra mı koştuğuna bağlı kalırdı. Kalan varken ya da dosya açıkken beklenmez: karar
 /// kalanın dosyasına ya da açık dosyaya iner, U12 açık devir dosyasını da kapsar (<c>Shortage</c>'ın devir bağımlılığı izleyicinin
 /// işidir: <see cref="ShortageTracker"/>, "Bilinen boşluklar"). Takılan geri alınan adım kartı bilinen bekleme 5 gibi bekletir
 /// (görünürlük geri alınan adımın <c>RetryExhausted</c>'ı). Koşucunun ön geçişi <c>decide</c>'da yoktur (istek içinde koşucu koşmaz, Karar 7); geri
