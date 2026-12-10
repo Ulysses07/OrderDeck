@@ -76,8 +76,10 @@ public enum PaymentShipmentStepDecision
 /// spec'i 2026-10-10 §4.6). Onayla aynı SaveChanges'te yazılır, bağı commit'ten sonra koşucu kurar. Geri alınan dekont aynı
 /// ödemeyle yeniden onaylanabilir; tekillik bu yüzden yalnız kapanmamış ve çözülmeyen adımdadır.
 ///
-/// <para>Tek FK ödemeyedir (kaskad); Licenses'a FK yoktur (ikinci kaskad yolunu SQL Server reddeder). S2a'da hiçbir kod
-/// okumaz ve yazmaz.</para>
+/// <para>Tek FK ödemeyedir (kaskad); Licenses'a FK yoktur (ikinci kaskad yolunu SQL Server reddeder). S2a'da şemaydı, okuyan
+/// ve yazan yoktu; S3b "Evet"te doğurdu ve geri almada <c>Reverting</c> yaptı, S3d nedeni, koşucuyu, <c>decide</c>'ı,
+/// <c>Shortage</c> izlemesini ve listeyi ekledi. Karar katmanı kapalıyken (<c>DecisionLayerReady</c>) prod'da adım
+/// doğmaz.</para>
 /// </summary>
 public sealed class PaymentShipmentStep
 {
@@ -97,7 +99,9 @@ public sealed class PaymentShipmentStep
     /// <summary>Açılacak dosya için önerilen Id (<c>attach-shipment</c> komutundaki gibi), FK'sız.</summary>
     public Guid? ProposedShipmentId { get; set; }
 
-    /// <summary>Yayın devredilmeden verilmiş karar: koşucu devirde uygular, yeniden sormaz.</summary>
+    /// <summary>Son kart kararı (<c>decide</c>; S3d planı Karar 13): <c>Waiting</c> adımda saklı karardır (yayın
+    /// devredilmeden verilmiş; koşucu devirde bir kez uygular, yeniden sormaz; <c>Shortage</c> kalkınca ya da yeniden
+    /// sorulunca düşer, Karar 19), <c>Bound</c>/<c>BoundNeedsDecision</c>'da uygulanmış karardır.</summary>
     public PaymentShipmentStepDecision? Decision { get; set; }
 
     /// <summary>Son karar isteğinin kimliği: yinelenen istek aynı sonucu alır.</summary>

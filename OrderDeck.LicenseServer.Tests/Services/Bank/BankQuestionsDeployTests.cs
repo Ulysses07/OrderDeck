@@ -59,9 +59,10 @@ public sealed class BankQuestionsDeployTests
     /// <summary>Havale sorularını yalnız CLI açar ve kapatır; açılışın ve kill switch'in komutu ile S2a'nın geri alma
     /// uyarısı (eski imajda komut ikinci bir sunucu süreci başlatır, pencerenin iki kalıntısı) README'de bulunmalı. Deploy
     /// geri alması veritabanını geri yüklemez: pencerede silinen shopper'ların listesi imha kaydından çıkar (özet
-    /// e-postaları yedekten dönüşün dayanağıdır, satır atlamaya açık). S2b, S3a ve S3b'nin geri alma blokları da bulunmalı
-    /// (S3a: pencerede açılan kiranın istekteki değerleri boş kalır; S3b: göç dar IBAN tekilini düşürür, geri dönülen S3a
-    /// imajı çok bağa hazırdır).</summary>
+    /// e-postaları yedekten dönüşün dayanağıdır, satır atlamaya açık). S2b, S3a, S3b ve S3d'nin geri alma blokları da
+    /// bulunmalı (S3a: pencerede açılan kiranın istekteki değerleri boş kalır; S3b: göç dar IBAN tekilini düşürür, geri dönülen
+    /// S3a imajı çok bağa hazırdır; S3d: önceki imajın koşucusu yok, adımlar ve kargo kararının geri çevrilmesi bekler) ve
+    /// <c>enable</c>'ın üçüncü koşulu (<c>Bank:MinClientVersion</c>; kuru koşunun "Koşul 3" satırı).</summary>
     [Fact]
     public void README_komutlari_ve_geri_alma_uyarisi_var()
     {
@@ -73,6 +74,8 @@ public sealed class BankQuestionsDeployTests
             .And.Contain("Banka Faz 2 S2b tabanı", "geri alma bölümünde S2b bloğu olmalı")
             .And.Contain("Banka Faz 2 S3a tabanı", "geri alma bölümünde S3a bloğu olmalı")
             .And.Contain("Banka Faz 2 S3b tabanı", "geri alma bölümünde S3b bloğu olmalı")
+            .And.Contain("Banka Faz 2 S3d tabanı", "geri alma bölümünde S3d bloğu olmalı")
+            .And.Contain("Koşul 3", "enable'ın üçüncü koşulu (Bank:MinClientVersion) ve kuru koşunun satırı yazılı olmalı")
             .And.Contain(
                 "`SELECT DISTINCT SubjectId FROM DataDestructionRecords WHERE [Trigger] = 'shopper-purge' AND OccurredAt >= '<geri alma anı>'`",
                 "pencerede silinenler imha kaydından listelenmeli");

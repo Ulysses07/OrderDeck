@@ -117,8 +117,8 @@ public static class PaymentRequestRules
     /// <summary>
     /// Kişinin siparişi mi (§6.4-f): müşterisi kişinin üyesi (<see cref="IsMemberCustomer"/>) ve sipariş toplama giriyor
     /// (<see cref="Contributes"/>). <c>begin</c>'in sunucu toplamı (f), beklenti okuyucusu (banka havalesi S3a) ve kargo
-    /// adımı (S3d) "kişinin siparişi"ni aynı kuralla sayar; ikisi ayrışsaydı <c>begin</c>'in doğruladığı küme okumada
-    /// başka görünürdü.
+    /// adımının donmuş kümesi (<c>PaymentShipmentSteps</c>; S3b'de bağlandı, S3d'nin doğumu da onu yazdı) "kişinin
+    /// siparişi"ni aynı kuralla sayar; biri ayrışsaydı <c>begin</c>'in doğruladığı küme okumada başka görünürdü.
     /// </summary>
     /// <param name="canonicalCustomerId">Siparişin <c>CustomerId</c>'si asıl kayda çözülmüş
     /// (<c>CustomerIdResolver.CanonicalHexOfAsync</c>): kopyanın Id'siyle saklanmış sipariş de sayılır.</param>
