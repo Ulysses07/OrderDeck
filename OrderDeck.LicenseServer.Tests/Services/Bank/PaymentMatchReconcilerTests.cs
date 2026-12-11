@@ -10,6 +10,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperPayments;
 using OrderDeck.LicenseServer.Services.Shoppers;
@@ -809,6 +810,43 @@ public sealed class PaymentMatchReconcilerTests
         (await db.CustomerIbanMemories.CountAsync()).Should().Be(0);
         // Bu silme bir düzeltme değil, saklama gerekçeli imha: başlangıç artık belirlenemiyor. Silme Yönetmeliği md. 7/3 her
         // silmenin kaydını ister; yöneticinin kimliği gelmediyse yapan "admin".
+        var record = await db.DataDestructionRecords.AsNoTracking().SingleAsync();
+        (record.LicenseId, record.Target, record.Action, record.RowCount, record.Trigger, record.Actor).Should().Be(
+            ((Guid?)s.LicenseId, "CustomerIbanMemories", DataDestruction.Actions.Deleted, 1, DataDestruction.Triggers.Retention,
+                DataDestruction.AdminActor));
+        record.Criterion.Should().Be("LastConfirmedAt+12ay, kaldırma, kalan doğrulama yok");
+    }
+
+    [Fact]
+    public async Task Gecici_kopya_birlestikten_sonra_bagi_tazeleyen_eslemenin_kaldirilmasi_kopyadaki_bagi_siler()
+    {
+        // Kontrolcü kararı 26 (KVKK K-6): geçici kopya K'nın bağı birleşmede K'da kalır (S4 planı Karar 9), bağı tazeleyen
+        // (doğrulayan) kararsız satır da bağla birlikte K'da kalır. Geri sarma bağı satırın Actual'ıyla arar: satır asıl kayıt W'ye
+        // taşınsaydı kaldırma K'nın bağını bulamaz, süresi artık doğrulanmış sayılmayan havalede kalan bağ silinmezdi. Öğreten havale
+        // 180 günlük kuralla silinmiş, kalan doğrulama yok: bağ imha kaydıyla silinir.
+        using var db = NewDb(); var s = SeedShopper(db);
+        var copy = await db.WpfCustomerProjections.SingleAsync(c => c.Id == s.WpfCustomerId);
+        copy.CreatedByShopper = true; // shopper'ın açtığı geçici kayıt
+        var canonical = OtherCustomer(db, s.LicenseId, "asil_kayit34");
+        var hash = Hasher.HashIban(BankHasherTests.TestIban())!;
+        var now = DateTimeOffset.UtcNow;
+        var source = Tx(db, s.LicenseId, 100m, now.AddDays(-200), "EFT GELEN", hash);
+        var refreshing = Tx(db, s.LicenseId, 120m, now.AddDays(-3), "EFT GELEN", hash);
+        var recon = Recon(db);
+        await recon.ManualMatchAsync(s.LicenseId, source.Id, copy.Id, CancellationToken.None);
+        await recon.ManualMatchAsync(s.LicenseId, refreshing.Id, copy.Id, CancellationToken.None);
+        db.PaymentMatches.RemoveRange(await db.PaymentMatches.Where(m => m.BankTransactionId == source.Id).ToListAsync());
+        db.BankTransactions.Remove(source);
+        await db.SaveChangesAsync(); // saklama işinin 180 günlük silmesi
+        await new CustomerIdentityMerger(db).RepointReferencesAsync(s.LicenseId, copy.Id, canonical.Id, CancellationToken.None);
+        copy.MergedIntoId = canonical.Id;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        (await db.CustomerIbanMemories.AsNoTracking().SingleAsync()).WpfCustomerId.Should().Be(copy.Id, "bağ geçici kopyada kalır");
+
+        await recon.UnmatchAsync(s.LicenseId, refreshing.Id, CancellationToken.None);
+
+        (await db.CustomerIbanMemories.CountAsync()).Should().Be(0, "bağı son doğrulayan kararın kaldırılması bağı geri sarar");
         var record = await db.DataDestructionRecords.AsNoTracking().SingleAsync();
         (record.LicenseId, record.Target, record.Action, record.RowCount, record.Trigger, record.Actor).Should().Be(
             ((Guid?)s.LicenseId, "CustomerIbanMemories", DataDestruction.Actions.Deleted, 1, DataDestruction.Triggers.Retention,

@@ -769,6 +769,37 @@ public sealed class CustomerIdentityMergerTests : IClassFixture<ApiFactory>
         counts.PaymentMatches.Should().Be(1);
     }
 
+    /// <summary>Kontrolcü kararı 26'nın ölçütü hareketin IBAN özetidir, satırın doğrulama işareti (IbanConfirmedAt) değil: bağın
+    /// özetli işaretsiz satırı da kopyada kalır (IBAN talebi onu bağın ham kişisiyle arar), bağsız özetin işaretli satırı taşınır.
+    /// Bir üstteki testte kalan satır hep işaretli, taşınan hep işaretsiz: işarete bakan bir ölçüt onu da geçerdi.</summary>
+    [Fact]
+    public async Task Gecici_kopyada_kalma_olcutu_ozettir_dogrulama_isareti_degil()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var (license, canonical, copy) = await SeedMergedCopyAsync(db, provisional: true);
+        var (bondHash, otherHash) = (NewIbanHash(), NewIbanHash());
+        var bond = Bond(license.Id, copy.Id, bondHash, DateTimeOffset.UtcNow.AddDays(-10),
+            lastConfirmedAt: DateTimeOffset.UtcNow.AddDays(-2));
+        var (bondTx, otherTx) = (BankTx(license.Id), BankTx(license.Id));
+        (bondTx.CounterpartyIbanHash, otherTx.CounterpartyIbanHash) = (bondHash, otherHash);
+        var bondUnconfirmed = DecisionRow(bondTx, PaymentMatchDecision.None, null, copy.Id);
+        var otherConfirmed = DecisionRow(otherTx, PaymentMatchDecision.None, null, copy.Id);
+        otherConfirmed.IbanConfirmedAt = DateTimeOffset.UtcNow.AddDays(-1);
+        db.BankTransactions.AddRange(bondTx, otherTx);
+        db.CustomerIbanMemories.Add(bond);
+        db.PaymentMatches.AddRange(bondUnconfirmed, otherConfirmed);
+
+        var counts = await SaveAndMergeAsync(db, license.Id, copy.Id, canonical.Id);
+
+        var rows = await db.PaymentMatches.Where(m => m.LicenseId == license.Id).ToDictionaryAsync(m => m.Id);
+        rows[bondUnconfirmed.Id].ActualWpfCustomerId.Should().Be(copy.Id,
+            "kopyada kalan bağın özetli satırı işaretsiz de olsa bağla birlikte kalır");
+        rows[otherConfirmed.Id].ActualWpfCustomerId.Should().Be(canonical.Id,
+            "kopyada bağı olmayan özetin satırı işaretli de olsa taşınır");
+        counts.PaymentMatches.Should().Be(1);
+    }
+
     [Fact]
     public async Task Gecici_olmayan_kopyanin_bagi_ve_karari_bugunku_gibi_tasinir()
     {
