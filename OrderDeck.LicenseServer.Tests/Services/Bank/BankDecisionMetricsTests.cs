@@ -278,6 +278,28 @@ public sealed class BankDecisionMetricsTests
         (v.AutoAgreement, v.AutoContradiction).Should().Be((1, 1), "otomatik olurdu alt kümesi");
     }
 
+    /// <summary>Karar 9 (e): uyum, çelişki ve yanıtsız ilk <c>Evaluated</c>'ın <c>RuleVersion</c>'ıyla gruplanır, kararın sürümüyle
+    /// değil; olay sayaçları ("Evet", "Hayır") olayın kendi sürümüyle. Sorusu sürüm 2'de sorulup sürüm 3 imajında yanıtlanan
+    /// hareketler: uyum ve çelişki sürüm 2'de, "Evet" ve "Hayır" sürüm 3'te.</summary>
+    [Fact]
+    public async Task Uyum_celiski_ilk_sorunun_RuleVersioninda_karar_olayi_kendi_surumunde()
+    {
+        using var store = new Store();
+        var agreed = Guid.NewGuid();
+        store.Add(store.Evaluated(agreed, "awaiting", ruleVersion: 2), store.Confirmed(agreed, "proposal", ruleVersion: 3));
+        var declined = Guid.NewGuid();
+        store.Add(store.Evaluated(declined, "awaiting", ruleVersion: 2),
+            store.Simple(BankDecisionActions.Declined, declined, ruleVersion: 3));
+
+        var asked = await store.VersionAsync(2);
+        var answered = await store.VersionAsync(3);
+
+        (asked.Asked, asked.Agreement, asked.Contradiction, asked.Unanswered, asked.Yes, asked.Declined)
+            .Should().Be((2, 1, 1, 0, 0, 0), "uyum ve çelişki ilk sorunun sürümünde");
+        (answered.Asked, answered.Agreement, answered.Contradiction, answered.Unanswered, answered.Yes, answered.Declined)
+            .Should().Be((0, 0, 0, 0, 1, 1), "olay sayaçları olayın kendi sürümünde");
+    }
+
     /// <summary>Karar 9 (e): "Bu dekontun havalesi" (<c>receipt-link</c>) dekontla kapanan kişiyle ölçülür, beklenti seçmez:
     /// <c>confirmsProposal</c> yanlışsa çelişki, doğruysa uyum (sorunun beklentisi dolu, kararınki boş olsa da);
     /// <c>ReceiptClosed</c> uyum (soru yalnız önerinin kişisinde kapanır).</summary>
@@ -522,9 +544,9 @@ public sealed class BankDecisionMetricsTests
 
         /// <summary>"Evet": üretimin <c>ConfirmDetails</c> biçimi (<paramref name="confirmsProposal"/> boşsa anahtar yazılmaz).</summary>
         public BankDecisionEvent Confirmed(Guid tx, string kind, bool? confirmsProposal = true, bool reeval = false,
-            bool? orderSet = null, Guid? customer = null, Guid[]? expectations = null) =>
+            bool? orderSet = null, Guid? customer = null, Guid[]? expectations = null, int ruleVersion = 1) =>
             Raw(BankDecisionActions.Confirmed, tx, ConfirmJson(kind, confirmsProposal, reeval, expectations ?? []),
-                orderSet: orderSet, customer: customer ?? Guid.NewGuid());
+                ruleVersion, orderSet: orderSet, customer: customer ?? Guid.NewGuid());
 
         public BankDecisionEvent ReceiptClosed(Guid tx) =>
             Raw(BankDecisionActions.ReceiptClosed, tx, JsonSerializer.Serialize(
