@@ -72,7 +72,17 @@ public enum BankEvaluationOutcome
 /// <see cref="PaymentMatch.UpdatedAt"/>, bağlam damgalar); satır, karar, IBAN durumu ve <c>Evaluated</c> olayı tek SaveChanges'te.
 /// İlişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak
 /// (<see cref="BankDecisionAppLock.AcquireSharedAsync"/>): karar yazarları birbirini beklemez, gölge sıfırlaması aynı kaynağı özel
-/// alır ve uçuştaki değerlendirmeyi bekler. InMemory'de işlem ve kilit yoktur.</para>
+/// alır ve uçuştaki değerlendirmeyi bekler. InMemory'de işlem ve kilit yoktur. <b>Kilitten sonra yeniden (S4 planı Karar 2 "Koşul",
+/// Karar 3).</b> Yazar kişiye, hâle ve harekete ait okumalarını kilitten SONRA yapar: iskelet hareketi kilitten sonra izlemesiz
+/// yeniden okur ve deneme onunla koşar (hareket artık yoksa hareketsiz yol ya da <c>missing</c>), ardından kilit altı kapı yeniden
+/// koşar. İnsan kararlarında (<see cref="DeclineAsync"/>, <see cref="DismissAsync"/>, <see cref="RestoreAsync"/>,
+/// <see cref="ConfirmAsync"/>) hâl kapısı ve açıkça onayı kaldırılmış hesap (hareketin lisansında ve <c>ObifinAccountId</c>'sinde
+/// <see cref="BankAccount"/> satırı var, <c>ApprovedAt</c> boş: 409 <c>matching-stopped</c>, K-6); değerlendirmede, <c>Unmatched →
+/// Awaiting</c>'de ve gecikmeli bağdaştırmada (orada <c>Since</c> sınaması da) aynı hâl ve hesap okuması, tutmazsa yazımsız sonuç
+/// (<see cref="BankEvaluationOutcome.GaveUp"/>, false, gölge yol). Silme, durdurma ya da hesap reddi kilidi özel alırsa uçuştaki
+/// yazım biter, sonraki yazar onun commit'ini görür: silinmiş açıklamadan kanıt, durdurulmuş bağlantıda karar yazılmaz. Kapsam
+/// dışı: üç hâlde açık uçlar (geri alma, bağ kaldırma; §2.7) kilit altı kapı almaz, yalnız yeniden okur. Dekont onayı kilitten sonra
+/// dekontu izlemesiz ayrı örnekle, hâli ve dekontun kişisini yeniden okur (<see cref="ApproveBankReceiptOnceAsync"/>).</para>
 /// <para><b>RCSI'da hakem jetondur (tasarım §2.4).</b> Karar katmanı kilidinin açık <c>Decision</c> denetimleri (eşleştiricinin
 /// yeniden hesabı, bağdaştırıcının aday seçimi ve bayat seçim denetimi, aynı IBAN'ın yeniden değerlendirmesi, taramanın 2. aşaması)
 /// satırı düz okur: prod'da RCSI açık, uçuştaki (commit olmamış) karar yazımını beklemezler ve satırın eski sürümünü görürler. Onu
@@ -511,7 +521,11 @@ public sealed class BankPaymentDecisionService(
                         + "({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", id, ex.GetType().Name,
                         SqlNumberOf(ex));
             },
-            ct);
+            ct,
+            // Kilit altı kapı (S4 planı Karar 3): satır yazılmaz, telafi taraması (1b) ve gölge yolu sonra telafi eder.
+            lockedGate: async fresh => await LockedEvaluationGateAsync(fresh, sinceBound: false, ct) is { } reason
+                ? new Bypass<BankEvaluationOutcome>(BankEvaluationOutcome.GaveUp, reason)
+                : null);
 
     /// <summary><c>Unmatched → Awaiting</c> (sınıf özeti, "<c>Unmatched → Awaiting</c> ayrı yoldan"; Karar 15): IBAN hafızası değişince
     /// eşleşmeyen havaleyi yeniden değerlendirir, öneri, aday ya da dekont adayı çıkarsa soruya döndürür (dekont adayı, yani gap planı,
@@ -550,7 +564,10 @@ public sealed class BankPaymentDecisionService(
                         + "bir yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", id,
                         ex.GetType().Name, SqlNumberOf(ex));
             },
-            ct);
+            ct,
+            lockedGate: async fresh => await LockedEvaluationGateAsync(fresh, sinceBound: false, ct) is { } reason
+                ? new Bypass<bool>(false, reason)
+                : null);
 
     /// <summary>"Hayır" (sınıf özeti, "İnsan kararları"; tasarım §6 decline): yalnız <c>Awaiting</c>'den; satır <c>Unmatched</c>,
     /// öneri alanları ve sorma nedenleri boşalır (<c>Status = NoProposal</c>), olay <see cref="BankDecisionActions.Declined"/>
@@ -650,7 +667,8 @@ public sealed class BankPaymentDecisionService(
             decide: fresh => ConfirmOnceAsync(fresh, input, actor, tenantCustomerId, destructionActor, attempt, ct),
             gaveUp: Bare(BankDecisionReplyKind.Stale),
             conflicted: (id, _, ex, final) => LogHumanConflict(BankDecisionActions.Confirmed, id, ex, final),
-            ct);
+            ct,
+            lockedGate: fresh => LockedHumanGateAsync(licenseId, fresh, ct));
         // Commit sonrası etkiler yalnız yeni yazımda (Karar 5; tasarım §3: yinelenen istek hiçbir şey yazmaz). Denemenin izi yalnız
         // kaydı commit edilen denemenindir: düşen deneme Ok dönmez, yeniden deneme izi baştan kurar.
         if (reply is { Kind: BankDecisionReplyKind.Ok, Replayed: false } && attempt.FollowUp is { } followUp)
@@ -864,7 +882,12 @@ public sealed class BankPaymentDecisionService(
                             + "yazıyla çakıştı ({ErrorType}, SQL {SqlNumber}); taze okumayla bir kez yeniden deneniyor", paymentId,
                             id, ex.GetType().Name, SqlNumberOf(ex));
                 },
-                ct);
+                ct,
+                // Kilit altı kapı (S4 planı Karar 3): kapının Since sınaması da kilit altında; durdurma ya da hesap reddi commit
+                // ettikten sonra bekleyen bağdaştırma ClosedByReceipt, bağ, IBAN durumu ve olay yazmaz (K-6).
+                lockedGate: async fresh => await LockedEvaluationGateAsync(fresh, sinceBound: true, ct) is { } reason
+                    ? new Bypass<ReceiptReconcileStep>(ReceiptReconcileStep.Shadow, reason)
+                    : null);
             if (step == ReceiptReconcileStep.Written) return true;
             // Dal yazmadı: denemenin izlediği (bayat olabilecek) satır sonraki tura ya da iş aynı bağlamda gölge yolunu koşarsa ona
             // taşınmasın.
@@ -1060,8 +1083,11 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Banka lisansında dekont onayının bir denemesi (sınıf özeti, "Dekont onayı"): hâl, dekontun kişisi, Aynı/Ayrı araması
-    /// ve seçim; bayrak açıkken ya da aday varken işlem ve paylaşımlı karar kilidi içinde yazım ve kayıt. Yeniden denenebilir hatayı
-    /// çağırana bırakır (izleyici orada boşaltılır).</summary>
+    /// ve seçim; bayrak açıkken ya da aday varken işlem ve paylaşımlı karar kilidi içinde yazım ve kayıt. Kilitten önceki hâl ve kişi
+    /// okuması yalnız işlem ve kilit açılıp açılmayacağını seçer (Karar 11 g); kilitten sonra dekont izlemesiz ayrı örnekle yeniden
+    /// okunur (beklemede değilse <see cref="PaymentDecisionOutcome.NotPending"/>, hiçbir şey yazılmaz), hâl, dekontun müşterisi ve
+    /// kişisi bu değerlerle yeniden çözülür; arama, soru kapanışı, tahsis ve IBAN yalnız kilit altındaki değerlerle yazılır (S4 planı
+    /// Karar 2 "Koşul", Karar 3 Step 0). Yeniden denenebilir hatayı çağırana bırakır (izleyici orada boşaltılır).</summary>
     private async Task<ReceiptApprovalResult> ApproveBankReceiptOnceAsync(Payment receipt, Guid tenant, ReceiptBankChoice? choice,
         BankActor actor, CancellationToken ct)
     {
@@ -1085,6 +1111,19 @@ public sealed class BankPaymentDecisionService(
 
         await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
         if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, receipt.LicenseId, ct);
+        // Kilitten sonra yeniden (S4 planı Karar 2 "Koşul", Karar 3 Step 0): özel kilidi tutan silme dekontun müşterisini boşaltıp
+        // commit etmiş, kilitsiz bir karar (ret, düz onay) dekontu karara bağlamış ya da hâl değişmiş olabilir; kilitten önceki okumalar
+        // RCSI'da onların öncesini gördü. Dekont AYRI, izlemesiz örnekle okunur: izlenen sorgu kimlik çözümlemesiyle aynı bayat örneği
+        // döndürür (müşteri çözümü bellekteki WpfCustomerId'yi okur), ReloadAsync ise Status jetonunun özgün değerini tazeler ve kilit
+        // beklenirken commit olmuş kilitsiz reddi onay kaydına çakışmasız ezdirirdi. İzlenen örneğin jetonu kilitten önceki değerinde
+        // kalır: araya giren karar kayıtta yine çakışır.
+        var current = await db.Payments.AsNoTracking().FirstOrDefaultAsync(p => p.Id == receipt.Id, ct);
+        if (current is null) return ReceiptReply(PaymentDecisionOutcome.NotFound);
+        if (current.Status != PaymentStatus.Pending) return ReceiptReply(PaymentDecisionOutcome.NotPending);
+        state = (await BankQuestionGate.ReadAsync(db, receipt.LicenseId, bank.Value, ct)).State;
+        flagOn = state != BankQuestionState.Off;
+        customer = (await traces.CustomersOfAsync(receipt.LicenseId, [current], ct))[current.Id];
+        person = customer is { } lockedKnown ? await expectations.PersonOfAsync(receipt.LicenseId, lockedKnown, ct) : null;
         // Arama işlemin içinde, yazımlardan önce (kilitli okuma; Karar 11 c): seçim güncel adaylarla sınanır.
         var candidates = await traces.BankApprovedLikeAsync(receipt.LicenseId, person, receipt.Amount, receipt.PaidAt, receipt.Id,
             ct);
@@ -2214,21 +2253,56 @@ public sealed class BankPaymentDecisionService(
             },
             gaveUp: Bare(BankDecisionReplyKind.Stale),
             conflicted: (id, _, ex, final) => LogHumanConflict(action, id, ex, final),
-            ct);
+            ct,
+            lockedGate: fresh => LockedHumanGateAsync(licenseId, fresh, ct));
 
     /// <summary>İnsan kararlarının hâl kapısı (sınıf özeti, "İnsan kararları"), taze harekette ve işlemden önce: hareket banka
     /// lisansında değilse bulunamadı (404), <c>stopped</c>'ta 409 <c>matching-stopped</c>, <c>off</c>'ta 409 <c>questions-off</c>;
     /// <c>enabled</c>'da null (karar yoluna girilir).</summary>
     private async Task<Bypass<BankDecisionReply>?> HumanGateAsync(Guid licenseId, BankTransaction fresh, CancellationToken ct)
     {
-        if (fresh.LicenseId != licenseId) return new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.NotFound));
+        if (fresh.LicenseId != licenseId) return new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.NotFound), "not-found");
         return (await BankQuestionGate.ReadAsync(db, licenseId, bank.Value, ct)).State switch
         {
             BankQuestionState.Enabled => null,
-            BankQuestionState.Stopped => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.MatchingStopped)),
-            _ => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.QuestionsOff)),
+            BankQuestionState.Stopped => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.MatchingStopped), "matching-stopped"),
+            _ => new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.QuestionsOff), "questions-off"),
         };
     }
+
+    /// <summary>İnsan kararlarının kilit altı kapısı (S4 planı Karar 3; <see cref="InDecisionTransactionAsync{T}"/>'in
+    /// <c>lockedGate</c>'i): kilitten sonra yeniden okunan harekette <see cref="HumanGateAsync"/> (yan etkisiz) ve açıkça onayı
+    /// kaldırılmış hesap (<see cref="RevokedAccountAsync"/>: 409 <c>matching-stopped</c>, K-6). Kilitten önceki kapıyı geçmiş karar,
+    /// kilidi durdurmanın ya da hesap reddinin commit'inden sonra alırsa burada durur.</summary>
+    private async Task<Bypass<BankDecisionReply>?> LockedHumanGateAsync(Guid licenseId, BankTransaction fresh, CancellationToken ct)
+    {
+        if (await HumanGateAsync(licenseId, fresh, ct) is { } bypass) return bypass;
+        return await RevokedAccountAsync(fresh, ct)
+            ? new Bypass<BankDecisionReply>(Bare(BankDecisionReplyKind.MatchingStopped), "account-revoked")
+            : null;
+    }
+
+    /// <summary>Değerlendirmenin, <c>Unmatched → Awaiting</c>'in ve gecikmeli bağdaştırmanın kilit altı kapısı (S4 planı Karar 3),
+    /// yan etkisiz hâl okuması: lisans <c>enabled</c> değilse, <paramref name="sinceBound"/> ise hareket <c>Since</c>'ten eskiyse (ya
+    /// da <c>Since</c> boşsa) ya da hareketin hesabının onayı açıkça kaldırılmışsa (<see cref="RevokedAccountAsync"/>) sabit neden,
+    /// değilse null (yazılır). Çağıran nedeni kendi yazımsız sonucuna sarar; gölge yolu ve taramanın 1b'si sonra telafi eder.</summary>
+    private async Task<string?> LockedEvaluationGateAsync(BankTransaction tx, bool sinceBound, CancellationToken ct)
+    {
+        var status = await BankQuestionGate.ReadAsync(db, tx.LicenseId, bank.Value, ct);
+        if (status.State != BankQuestionState.Enabled)
+            return status.State == BankQuestionState.Stopped ? "matching-stopped" : "questions-off";
+        if (sinceBound && (status.Since is not { } since || tx.OccurredAt < since)) return "before-since";
+        return await RevokedAccountAsync(tx, ct) ? "account-revoked" : null;
+    }
+
+    /// <summary>Hareketin hesabının onayı açıkça kaldırılmış mı (S4 planı Karar 3, K-6): hareketin lisansında ve
+    /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı var ve <c>ApprovedAt</c> boş. Satır (<c>LicenseId</c>,
+    /// <c>ObifinAccountId</c>) tekildir ve aynı Obifin kullanıcısı başka lisansta da kayıtlı olabilir: lisans süzgeçsiz yüklem başka
+    /// lisanstaki reddin satırıyla bu lisansın kararlarını durdururdu. Satır yoksa görüş yok (çekim yalnız onaylı hesabın hareketini
+    /// yazar; reddedilen hesabın satırı maske için kalır). Okur, yazmaz.</summary>
+    private Task<bool> RevokedAccountAsync(BankTransaction tx, CancellationToken ct) =>
+        db.BankAccounts.AsNoTracking().AnyAsync(a => a.LicenseId == tx.LicenseId && a.ObifinAccountId == tx.ObifinAccountId
+            && a.ApprovedAt == null, ct);
 
     /// <summary>İnsan kararlarının ortak sırası (sınıf özeti, "İnsan kararları"; Karar 6; "Evet" de, S3b planı Karar 4): satır
     /// (izlenen), bu isteğin ilk yanıtı, satırsız ya da <c>None</c> satırda <c>stale</c>, revizyon (<c>Awaiting</c>'de <c>stale</c>,
@@ -2334,7 +2408,10 @@ public sealed class BankPaymentDecisionService(
     /// <see cref="RevertAsync"/>) ve gecikmeli
     /// bağdaştırmanın <c>enabled</c> dalı (<see cref="ReconcileReceiptAsync"/>) bunun üzerinden yazar. Her denemede hareket taze okunur
     /// ve hâl kapısından geçer; ilişkisel sağlayıcıda açık işlemde ve lisansın karar kilidi paylaşımlı alınarak deneme yalnız
-    /// izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Yeniden denenebilir hatada
+    /// izleyiciye yazar, kayıt (tek SaveChanges) ve commit buradadır. Kilitten sonra hareket izlemesiz yeniden okunur ve deneme onunla
+    /// koşar; yoksa hareketsiz yola ya da <paramref name="missing"/>'e düşülür; ardından kilit altı kapı
+    /// (<paramref name="lockedGate"/>) yeniden koşar (S4 planı Karar 3): özel kilidi tutan silme, durdurma ya da hesap reddi commit
+    /// ettikten sonra deneme onun sonucunu görür, bayat okumayla yazmaz. Yeniden denenebilir hatada
     /// (<see cref="IsRetryable"/>) izleyici boşaltılır ve bir kez yeniden denenir; ikinci başarısızlıkta hiçbir şey yazılmamıştır.
     /// Başka her hata izleyici boşaltılıp çağırana çıkar. Hareket yoksa ve çağıran hareketsiz yolu verdiyse
     /// (<paramref name="missingDecide"/>; yalnız geri alma, S3b planı Görev 13, Karar 15) yol aynı denemede, aynı işlem, rota lisansının
@@ -2357,9 +2434,14 @@ public sealed class BankPaymentDecisionService(
     /// ile birlikte verilir.</param>
     /// <param name="missingDecide">Hareketsiz yolun bir denemesi: yalnız izleyiciye yazar. Verilmezse hareketsiz istek
     /// <paramref name="missing"/> döner.</param>
+    /// <param name="lockedGate">Kilit altı kapı (S4 planı Karar 3): kilitten sonra yeniden okunan harekette, <paramref name="decide"/>'dan
+    /// önce koşar, yan etkisizdir. <see cref="Bypass{T}"/> dönerse hiçbir şey yazılmadan çıkılır (işlem geri alınır) ve Information
+    /// logu yalnız lisansı, hareketi ve sabit nedeni taşır. Kilitten önceki <paramref name="gate"/>'i geçmiş karar, kilidi bir
+    /// durdurmanın, hesap reddinin ya da kill switch'in commit'inden sonra alırsa onu burada görür. Verilmezse (üç hâlde açık geri
+    /// alma) yalnız yeniden okuma yapılır.</param>
     private async Task<T> InDecisionTransactionAsync<T>(Guid transactionId, T missing, Func<BankTransaction, Task<Bypass<T>?>> gate,
         Func<BankTransaction, Task<T>> decide, T gaveUp, Action<Guid, Guid, Exception, bool> conflicted, CancellationToken ct,
-        Guid? routeLicenseId = null, Func<Task<T>>? missingDecide = null)
+        Guid? routeLicenseId = null, Func<Task<T>>? missingDecide = null, Func<BankTransaction, Task<Bypass<T>?>>? lockedGate = null)
     {
         if (missingDecide is not null && routeLicenseId is null)
             throw new ArgumentException("Hareketsiz yol rota lisansıyla verilir.", nameof(routeLicenseId));
@@ -2374,6 +2456,20 @@ public sealed class BankPaymentDecisionService(
             try
             {
                 if (transaction is not null) await BankDecisionAppLock.AcquireSharedAsync(db, licenseId, ct);
+                if (fresh is not null)
+                {
+                    // Kilitten sonra yeniden (S4 planı Karar 3): özel kilidi tutan silme commit etmiş olabilir; kilitten önceki okuma
+                    // RCSI'da onun öncesini gördü (bayat açıklama, silinmemiş hareket). Kilitten sonraki deyim commit'i görür. InMemory'de
+                    // de yapılır.
+                    fresh = await db.BankTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == transactionId, ct);
+                    if (fresh is null && missingDecide is null) return missing;
+                    if (fresh is not null && lockedGate is not null && await lockedGate(fresh) is { } refused)
+                    {
+                        log.LogInformation("Bank decision refused under lock (license={LicenseId}, tx={TransactionId}, reason={Reason})",
+                            licenseId, transactionId, refused.Reason ?? "gate");
+                        return refused.Result;
+                    }
+                }
                 var result = fresh is not null ? await decide(fresh) : await missingDecide!();
                 StampPaymentsAtSave();
                 await db.SaveChangesAsync(ct);
@@ -2861,8 +2957,9 @@ public sealed class BankPaymentDecisionService(
 
     /// <summary>Hâl kapısının işlemsiz sonucu (<see cref="InDecisionTransactionAsync{T}"/>): kapı onu dönerse karar yoluna girilmez,
     /// null dönerse girilir. Sarmalayıcı, sonuç değer tipi de (değerlendirme) başvuru tipi de (insan kararının yanıtı) olabilsin
-    /// diye.</summary>
-    private readonly record struct Bypass<T>(T Result);
+    /// diye. <paramref name="Reason"/> kilit altı kapının reddinde logun nedenidir (sabit kısa ad, değer taşımaz; S4 planı Karar 3);
+    /// kilitten önceki kapı onu kullanmaz.</summary>
+    private readonly record struct Bypass<T>(T Result, string? Reason = null);
 
     /// <summary>İnsan kararının olaya giden alanları: müşteri ("Hayır"da reddedilen öneri, "Evet"te ve soru kapanışında kararın asıl
     /// kaydı), gerekçe kodu, ödeme ("Evet"in banka satırı ya da dekont), beklenti ("Evet"te tek seçimde), <c>DetailsJson</c>'ın kaydı
