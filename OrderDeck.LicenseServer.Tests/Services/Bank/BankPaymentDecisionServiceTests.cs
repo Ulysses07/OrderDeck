@@ -130,7 +130,7 @@ public sealed class BankPaymentDecisionServiceTests
             ReasonCode = (string?)null,
         });
         var details = ReadDetails(evaluated);
-        details.Names.Should().Equal("decision", "expectations", "requested", "receiptPaymentId", "gapId");
+        details.Names.Should().Equal("decision", "proposed", "expectations", "requested", "receiptPaymentId", "gapId");
         details.Decision.Should().Be("awaiting", "olay satırın vardığı kararı taşır (S3c planı Karar 9 c)");
         details.Expectations.Should().BeEmpty("istek yok, kural seçmedi");
         (details.Requested, details.ReceiptPaymentId, details.GapId).Should().Be(((decimal?)null, (Guid?)null, (Guid?)null));
@@ -179,7 +179,8 @@ public sealed class BankPaymentDecisionServiceTests
 
         (await kit.RowAsync(tx.Id)).Decision.ToString().ToLowerInvariant().Should().Be(hal, "ön koşul: satırın kararı");
         var details = ReadDetails(await kit.EventAsync(tx.Id));
-        details.Names.Should().Equal(new[] { "decision", "expectations", "requested", "receiptPaymentId", "gapId" }, hal);
+        details.Names.Should().Equal(new[] { "decision", "proposed", "expectations", "requested", "receiptPaymentId", "gapId" },
+            hal);
         details.Decision.Should().Be(hal, "olay satırın vardığı kararı küçük harfle taşır");
     }
 

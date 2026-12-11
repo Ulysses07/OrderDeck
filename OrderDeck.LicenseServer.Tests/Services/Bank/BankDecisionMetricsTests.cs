@@ -433,6 +433,62 @@ public sealed class BankDecisionMetricsTests
         v.ConfirmedOrderSet.Should().Be(new BankTriCount(0, 0, 0));
     }
 
+    /// <summary>S4 planı Karar 7, Review Focus 5: KVKK silmesi olayın <c>WpfCustomerId</c>'sini boşaltır, olay kalır; ölçüm önerili
+    /// soruyu <c>proposed</c> anahtarından okur. Önerili ilk soru (<c>proposed</c> doğru, müşteri boşaltılmış) uyum/çelişki
+    /// nüfusundadır: "Evet" (<c>proposal</c>, <c>confirmsProposal</c> doğru, kümeler eşit) uyum, "Hayır" çelişki.</summary>
+    [Fact]
+    public async Task Onerili_soru_olayin_musterisi_bosalsa_da_uyum_celiskide_sayilir()
+    {
+        using var store = new Store();
+        var agreed = Guid.NewGuid();
+        store.Add(store.Evaluated(agreed, "awaiting", customer: null, proposed: true),
+            store.Confirmed(agreed, "proposal", confirmsProposal: true));
+        var declined = Guid.NewGuid();
+        store.Add(store.Evaluated(declined, "awaiting", customer: null, proposed: true),
+            store.Simple(BankDecisionActions.Declined, declined));
+
+        var v = await store.VersionAsync();
+
+        (v.Agreement, v.Contradiction, v.AgreementUnknown, v.Unanswered).Should().Be((1, 1, 0, 0));
+    }
+
+    /// <summary>S4 planı Karar 7: <c>proposed</c> yanlışsa olayın müşterisi dolu olsa da soru önerisizdir, uyum/çelişki dışı; yanıtsızı
+    /// yine yanıtsızda.</summary>
+    [Fact]
+    public async Task Proposed_false_olayda_musteri_dolu_olsa_da_onerisiz()
+    {
+        using var store = new Store();
+        var confirmed = Guid.NewGuid();
+        store.Add(store.Evaluated(confirmed, "awaiting", customer: Guid.NewGuid(), proposed: false),
+            store.Confirmed(confirmed, "proposal", confirmsProposal: true));
+        var declined = Guid.NewGuid();
+        store.Add(store.Evaluated(declined, "awaiting", customer: Guid.NewGuid(), proposed: false),
+            store.Simple(BankDecisionActions.Declined, declined));
+        store.Add(store.Evaluated(Guid.NewGuid(), "awaiting", customer: Guid.NewGuid(), proposed: false));
+
+        var v = await store.VersionAsync();
+
+        (v.Agreement, v.Contradiction, v.AgreementUnknown, v.Unanswered).Should().Be((0, 0, 0, 1));
+    }
+
+    /// <summary>(Koruma) S4 planı Karar 7: <c>proposed</c> anahtarsız olay (S3c imajının yazdığı) bugünkü kuralla okunur: müşteri
+    /// doluysa önerili, boşsa önerisiz.</summary>
+    [Fact]
+    public async Task Proposed_anahtarsiz_olayda_WpfCustomerId_kurali()
+    {
+        using var store = new Store();
+        var withCustomer = Guid.NewGuid();
+        store.Add(store.Evaluated(withCustomer, "awaiting", customer: Guid.NewGuid()),
+            store.Confirmed(withCustomer, "proposal", confirmsProposal: true));
+        var withoutCustomer = Guid.NewGuid();
+        store.Add(store.Evaluated(withoutCustomer, "awaiting", customer: null),
+            store.Simple(BankDecisionActions.Declined, withoutCustomer));
+
+        var v = await store.VersionAsync();
+
+        (v.Agreement, v.Contradiction, v.AgreementUnknown, v.Unanswered).Should().Be((1, 0, 0, 0));
+    }
+
     /// <summary>Uçtan uca (Review Focus 5 son madde): üretimin yazdığı olaylar (S3c Görev 6'nın iki anahtarı) ölçümün okuduğu
     /// biçimdedir. tx1 kullanıcı adlı → <c>EvaluateAsync</c> <c>Awaiting</c> → aynı kişiye <c>ConfirmAsync</c> (<c>proposal</c>; istek
     /// yok, iki küme boş): sorulan, "Evet" ve uyum. tx2 sinyalsiz → <c>Unmatched</c> → "Müşteri ödemesi değil" → geri aç: soru değil,
@@ -527,16 +583,18 @@ public sealed class BankDecisionMetricsTests
         };
 
         /// <summary>İlk değerlendirme: üretimin <c>EvaluationDetails</c> biçimi (<c>decision</c> boşsa anahtar yazılmaz: S3c'den önceki
-        /// imaj). Öneri verilmezse üretilir; <paramref name="customer"/> açıkça boş geçilirse önerisiz.</summary>
+        /// imaj; <paramref name="proposed"/> boşsa <c>proposed</c> anahtarı yazılmaz: S4'ten önceki imaj). Öneri verilmezse üretilir;
+        /// <paramref name="customer"/> açıkça boş geçilirse önerisiz.</summary>
         public BankDecisionEvent Evaluated(Guid tx, string? decision, bool? wouldAuto = false, bool? orderSet = null,
-            int ruleVersion = 1, DateTimeOffset? at = null, Guid? license = null, Guid[]? expectations = null) =>
-            Evaluated(tx, decision, Guid.NewGuid(), wouldAuto, orderSet, ruleVersion, at, license, expectations);
+            int ruleVersion = 1, DateTimeOffset? at = null, Guid? license = null, Guid[]? expectations = null,
+            bool? proposed = null) =>
+            Evaluated(tx, decision, Guid.NewGuid(), wouldAuto, orderSet, ruleVersion, at, license, expectations, proposed);
 
         public BankDecisionEvent Evaluated(Guid tx, string? decision, Guid? customer, bool? wouldAuto = false,
             bool? orderSet = null, int ruleVersion = 1, DateTimeOffset? at = null, Guid? license = null,
-            Guid[]? expectations = null) =>
-            Raw(BankDecisionActions.Evaluated, tx, EvaluationJson(decision, expectations ?? []), ruleVersion, wouldAuto, orderSet,
-                customer, at, license);
+            Guid[]? expectations = null, bool? proposed = null) =>
+            Raw(BankDecisionActions.Evaluated, tx, EvaluationJson(decision, expectations ?? [], proposed), ruleVersion, wouldAuto,
+                orderSet, customer, at, license);
 
         /// <summary><c>Unmatched → Awaiting</c>: <c>decision</c> hep <c>awaiting</c>, ölçüm değeri açıkça yanlış.</summary>
         public BankDecisionEvent Reevaluated(Guid tx, bool? wouldAuto = false) =>
@@ -565,14 +623,18 @@ public sealed class BankDecisionMetricsTests
         public BankDecisionEvent Simple(string action, Guid? tx, int ruleVersion = 1, DateTimeOffset? at = null) =>
             Raw(action, tx, JsonSerializer.Serialize(new { decision = "unmatched", decisionRevision = 2 }, Web), ruleVersion, at: at);
 
-        private static string EvaluationJson(string? decision, Guid[] expectations)
+        private static string EvaluationJson(string? decision, Guid[] expectations, bool? proposed = null)
         {
             var picks = expectations.Select(id => new { id, version = 1, remaining = 100m }).ToList();
-            return decision is null
-                ? JsonSerializer.Serialize(new { expectations = picks, requested = (decimal?)null, receiptPaymentId = (Guid?)null,
-                    gapId = (Guid?)null }, Web)
-                : JsonSerializer.Serialize(new { decision, expectations = picks, requested = (decimal?)null,
-                    receiptPaymentId = (Guid?)null, gapId = (Guid?)null }, Web);
+            return (decision, proposed) switch
+            {
+                (null, _) => JsonSerializer.Serialize(new { expectations = picks, requested = (decimal?)null,
+                    receiptPaymentId = (Guid?)null, gapId = (Guid?)null }, Web),
+                (_, null) => JsonSerializer.Serialize(new { decision, expectations = picks, requested = (decimal?)null,
+                    receiptPaymentId = (Guid?)null, gapId = (Guid?)null }, Web),
+                (_, { } value) => JsonSerializer.Serialize(new { decision, proposed = value, expectations = picks,
+                    requested = (decimal?)null, receiptPaymentId = (Guid?)null, gapId = (Guid?)null }, Web),
+            };
         }
 
         private static string ConfirmJson(string kind, bool? confirmsProposal, bool reeval, Guid[] expectations)

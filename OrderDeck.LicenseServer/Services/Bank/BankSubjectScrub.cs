@@ -42,6 +42,8 @@ public static class BankSubjectScrub
     /// <summary>Kişiye bağlı olmayan eşleşme satırında yalnız kanıt (<see cref="MatchEvidence"/>; önerisiz satırın IBAN'dan
     /// türeyen kanıtı da, <see cref="IbanDerivedProposal"/>).</summary>
     public const string MatchEvidenceTarget = "PaymentMatches.Evidence";
+    /// <summary>Karar olayının kişi alanı (<see cref="DecisionEvent"/>; eylem <c>Nulled</c>, olay kalır; S4 planı Karar 7).</summary>
+    public const string DecisionEventCustomerTarget = "BankDecisionEvents.WpfCustomerId";
 
     /// <summary>Eşleştiricinin IBAN hafızasından gelen kanıt biçimlerinin ortak alt dizesi (<c>iban-memory</c>,
     /// <c>username={anahtar};iban-memory</c>, <c>conflict:username={anahtar},iban-memory</c>, <c>iban-memory-shared:{n}</c>):
@@ -386,6 +388,18 @@ public static class BankSubjectScrub
     /// <summary>Denetim satırında müşterinin kimliği gider; satır (hangi yöneticinin hangi havaleyi ne zaman elle eşlediği)
     /// hesap verebilirlik için kalır.</summary>
     public static void ManualMatchAudit(AuditLogEntry audit) => audit.Details = null;
+
+    /// <summary>Lisansın, müşterisi bu kayıtlardan biri olan karar olayları (S4 planı Karar 7). Olay silinmez: silmek ölçümü ve geri
+    /// almanın kaybeden ayrımını bozar; yalnız kişi alanı boşalır (<see cref="DecisionEvent"/>). Ölçüm önerili soruyu olayın
+    /// <c>proposed</c> anahtarından okur (<see cref="BankDecisionMetrics"/>), kişi alanı boşalınca kaymaz. Kargo olayları müşteri
+    /// taşımaz, bu süzgece girmez.</summary>
+    public static IQueryable<BankDecisionEvent> DecisionEventsOf(IQueryable<BankDecisionEvent> events, Guid licenseId,
+        IReadOnlyCollection<Guid> customers) =>
+        events.Where(e => e.LicenseId == licenseId && e.WpfCustomerId != null && customers.Contains(e.WpfCustomerId.Value));
+
+    /// <summary>Olayın kişi alanı gider (<see cref="DecisionEventCustomerTarget"/>); eylem, an, hareket, ödeme ve ölçüm alanları
+    /// kalır.</summary>
+    public static void DecisionEvent(BankDecisionEvent e) => e.WpfCustomerId = null;
 
     /// <summary>
     /// Verilen asıl kayıtlar ve onlara birleştirilmiş kopyaları (eski Id'ler; asıl kayıtlar dahil). Kopyalar varsayılan

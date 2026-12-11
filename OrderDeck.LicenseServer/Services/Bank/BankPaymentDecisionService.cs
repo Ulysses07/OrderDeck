@@ -150,9 +150,10 @@ public enum BankEvaluationOutcome
 /// kümesi, Karar 9; öneri yoksa boş), öbürlerinde bunlar boş, satırın önerisi dolu olsa da: Karar 9'un "öneri varken dolu" kuralı
 /// yalnız kuralı hesaplayan dallarda geçerlidir (<c>ClosedByReceipt</c>, (5)'in <c>Unmatched</c>'i ve <c>Excluded</c> soru değildir,
 /// "Evet" ve kart yoktur). Olayı okuyan ölçüm <c>WpfCustomerId</c> doluysa <c>OrderSetReliable</c>'ın da dolu olduğunu varsaymaz.
-/// <c>DetailsJson</c> <c>{decision, expectations:[{id, version, remaining}],
+/// <c>DetailsJson</c> <c>{decision, proposed, expectations:[{id, version, remaining}],
 /// requested, receiptPaymentId, gapId}</c>: <c>decision</c> satırın vardığı karar, küçük harf (S3c planı Karar 9 c; ölçümün soru
-/// nüfusu; <c>Reevaluated</c>'da hep <c>awaiting</c>); <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
+/// nüfusu; <c>Reevaluated</c>'da hep <c>awaiting</c>); <c>proposed</c> satırın önerisi yazıldı mı (olayın <c>WpfCustomerId</c>'siyle
+/// aynı kaynak; KVKK silmesi o alanı boşaltır, ölçüm önerili soruyu buradan okur, S4 planı Karar 7); <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
 /// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c> yeniden
 /// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz; o yolda plan
@@ -2871,6 +2872,7 @@ public sealed class BankPaymentDecisionService(
         IReadOnlyList<PickedExpectation> picked = person is null ? [] : person.RulePick;
         var details = new EvaluationDetails(
             verdict.Decision.ToString().ToLowerInvariant(),
+            row.ProposedWpfCustomerId is not null,
             picked.Select(p => new EvaluationDetails.Pick(p.RecordId, p.Version, p.Remaining)).ToList(),
             person?.SingleRemaining, verdict.ReceiptPaymentId, verdict.GapId);
         return new BankDecisionEvent
@@ -3116,10 +3118,13 @@ public sealed class BankPaymentDecisionService(
 
     /// <summary><c>Evaluated</c> ve <c>Reevaluated</c> olaylarının <c>DetailsJson</c>'ı: satırın vardığı karar (<c>decision</c>, küçük
     /// harf: <c>awaiting</c>, <c>unmatched</c>, <c>closedbyreceipt</c>, <c>excluded</c>; <c>Reevaluated</c>'da hep <c>awaiting</c>; ilk
-    /// anahtar; ölçümün soru nüfusu, S3c planı Karar 9 c; S3c'den önceki olayda yok, okumada "bilinmiyor"), sonra yalnız Id, sürüm ve
+    /// anahtar; ölçümün soru nüfusu, S3c planı Karar 9 c; S3c'den önceki olayda yok, okumada "bilinmiyor"), satırın önerisi yazıldı mı
+    /// (<c>proposed</c>, ikinci anahtar; olayın <c>WpfCustomerId</c>'siyle aynı kaynak: KVKK silmesi o alanı boşaltır, ölçüm önerili
+    /// soruyu buradan okur, S4 planı Karar 7; S4'ten önceki olayda yok, okumada <c>WpfCustomerId</c> kuralı), sonra yalnız Id, sürüm ve
     /// tutar (§2.6). Adlar küçük harfle başlar.</summary>
     private sealed record EvaluationDetails(
         string Decision,
+        bool Proposed,
         IReadOnlyList<EvaluationDetails.Pick> Expectations,
         decimal? Requested,
         Guid? ReceiptPaymentId,

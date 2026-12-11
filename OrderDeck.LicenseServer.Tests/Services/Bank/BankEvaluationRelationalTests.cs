@@ -611,6 +611,68 @@ public sealed class BankEvaluationRelationalTests : IAsyncLifetime
         reevaluator.ChangeTracker.Entries().Where(e => e.State != EntityState.Unchanged).Should().BeEmpty();
     }
 
+    /// <summary>S4 planı Karar 7: <c>Evaluated</c> ve <c>Reevaluated</c>'ın <c>DetailsJson</c>'ında ilk anahtar <c>decision</c>, ikinci
+    /// <c>proposed</c> (satırın önerisi yazıldı mı; olayın <c>WpfCustomerId</c>'siyle aynı kaynak, KVKK silmesi o alanı boşaltınca
+    /// ölçüm buradan okur). Kullanıcı adlı havale önerili (<c>true</c>), sinyalsiz havale önerisiz (<c>false</c>); IBAN bağı sonradan
+    /// kurulan <c>Unmatched</c> satırın yeniden değerlendirmesi önerili <c>Reevaluated</c> yazar (<c>true</c>).</summary>
+    [Fact]
+    public async Task Evaluated_ve_Reevaluated_proposed_anahtari_ikinci_sirada_onerinin_varligi()
+    {
+        var s = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        var proposedTx = Incoming(s.LicenseId, 450m, now.AddHours(-1), "HAVALE ornek_musteri34", hash: null);
+        var silentTx = Incoming(s.LicenseId, 450m, now.AddHours(-1), $"EFT GELEN {Guid.NewGuid():N}", hash: null);
+        var unmatchedTx = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash);
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.AddRange(proposedTx, silentTx, unmatchedTx);
+            // Değerlendirmede öneri ve aday yoktu (Unmatched); bağ ondan sonra kuruldu ve öneri üretir.
+            db.PaymentMatches.Add(Row(s.LicenseId, unmatchedTx, PaymentMatchDecision.Unmatched));
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, WpfCustomerId = s.CustomerId, IbanHash = hash, IbanMasked = "TR..",
+                LearnedFrom = IbanMemorySource.BankConfirm, CreatedAt = now.AddMinutes(-30), LastConfirmedAt = now.AddMinutes(-30),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = NewDb())
+        {
+            var decisions = BankServiceGraph.Build(db, _bank).Decisions;
+            (await decisions.EvaluateAsync(proposedTx, BankDecisionSurface.Sink, CancellationToken.None))
+                .Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: kullanıcı adı önerisi");
+        }
+        await using (var db = NewDb())
+        {
+            var decisions = BankServiceGraph.Build(db, _bank).Decisions;
+            (await decisions.EvaluateAsync(silentTx, BankDecisionSurface.Sink, CancellationToken.None))
+                .Should().Be(BankEvaluationOutcome.Unmatched, "ön koşul: sinyal yok");
+        }
+        await using (var db = NewDb())
+            (await BankServiceGraph.Build(db, _bank).Decisions
+                    .ReevaluateUnmatchedAsync(unmatchedTx.Id, BankDecisionSurface.Sweep, CancellationToken.None))
+                .Should().BeTrue("ön koşul: IBAN bağı öneri üretti, satır soruya döndü");
+
+        var events = await EventsAsync();
+        var cases = new[]
+        {
+            (Tx: proposedTx.Id, Action: BankDecisionActions.Evaluated, Decision: "awaiting", Proposed: true),
+            (Tx: silentTx.Id, Action: BankDecisionActions.Evaluated, Decision: "unmatched", Proposed: false),
+            (Tx: unmatchedTx.Id, Action: BankDecisionActions.Reevaluated, Decision: "awaiting", Proposed: true),
+        };
+        foreach (var c in cases)
+        {
+            var e = events.Should().ContainSingle(x => x.TxId == c.Tx && x.Action == c.Action, c.Action).Subject;
+            e.WpfCustomerId.HasValue.Should().Be(c.Proposed, "proposed olayın WpfCustomerId'siyle aynı kaynaktan");
+            using var details = JsonDocument.Parse(e.DetailsJson!);
+            details.RootElement.EnumerateObject().Select(p => p.Name).Take(2).Should().Equal(new[] { "decision", "proposed" },
+                $"{c.Action}: karar ilk, önerinin varlığı ikinci anahtar");
+            details.RootElement.GetProperty("decision").GetString().Should().Be(c.Decision, c.Action);
+            details.RootElement.GetProperty("proposed").GetBoolean().Should().Be(c.Proposed, c.Action);
+        }
+    }
+
     /// <summary>(7) Plan dışı (Görev 11 incelemesi; kontrolcü notu, Review Focus 5: merge'le canlı yüzey). Dekont onayının işi prod'da
     /// her onaydan sonra koşar ve önce karar servisine sorar (<see cref="BankPaymentDecisionService.ReconcileReceiptAsync"/>); prod'da
     /// hiçbir lisans <c>enabled</c> değildir. Bayrağı kapalı lisansta (<c>Since</c> ve eşleştirmeye açık bağlantı duruyor) servis yalnız
