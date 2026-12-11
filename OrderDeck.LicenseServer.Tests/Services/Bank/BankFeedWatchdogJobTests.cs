@@ -1,4 +1,3 @@
-using System.Globalization;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -33,15 +32,13 @@ public sealed class BankFeedWatchdogJobTests
     /// <summary>09:41 UTC.</summary>
     private static readonly DateTimeOffset T0 = new(2026, 12, 10, 9, 41, 0, TimeSpan.Zero);
 
-    /// <summary>Sabit saat (<c>DataDestructionDigestJobTests</c> deseni). Yerel saat dilimi BİLEREK UTC+3: gövdedeki anlar UTC
-    /// yazılmalı.</summary>
+    /// <summary>Sabit saat (<c>DataDestructionDigestJobTests</c> deseni). İş yalnız <see cref="TimeProvider.GetUtcNow"/>'u okur;
+    /// gövdedeki anların UTC yazıldığını <see cref="E_posta_lisans_basina_satir_kisisel_veri_ve_LastError_metni_yok"/>'un UTC+3
+    /// ofsetli son çekimi kanıtlar.</summary>
     private sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider
     {
-        private static readonly TimeZoneInfo Plus3 = TimeZoneInfo.CreateCustomTimeZone("test+03", TimeSpan.FromHours(3),
-            "test+03", "test+03");
         public DateTimeOffset UtcNow { get; set; } = utcNow;
         public override DateTimeOffset GetUtcNow() => UtcNow;
-        public override TimeZoneInfo LocalTimeZone => Plus3;
     }
 
     [Fact]
@@ -158,7 +155,8 @@ public sealed class BankFeedWatchdogJobTests
     {
         var root = new InMemoryDatabaseRoot();
         var lastError = $"obifin-{Guid.NewGuid():N}";
-        var polled = T0.AddHours(-2);
+        // Son çekim UTC+3 ofsetiyle saklanır (07:41 UTC = 10:41 +03): gövde anı UTC'ye çevirip yazmalı.
+        var polled = T0.AddHours(-2).ToOffset(TimeSpan.FromHours(3));
         Guid first, second;
         await using (var seed = NewDb(root))
         {
@@ -176,7 +174,7 @@ public sealed class BankFeedWatchdogJobTests
         mail.Subject.Should().Be(BankFeedWatchdogJob.Subject).And.Be("[OrderDeck] Banka beslemesi uyarısı");
         var lines = new Dictionary<Guid, string>
         {
-            [first] = $"lisans {first:D}: stale, connection · son banka verisi {polled.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} UTC · takılı 0 · bağlantı failed",
+            [first] = $"lisans {first:D}: stale, connection · son banka verisi 2026-12-10 07:41 UTC · takılı 0 · bağlantı failed",
             [second] = $"lisans {second:D}: stale · son banka verisi yok · takılı 0 · bağlantı unverified",
         };
         mail.PlainBody.Split('\n').Should().Equal(
