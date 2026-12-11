@@ -57,7 +57,8 @@ public sealed class BankSubjectRequestService
         string? IbanMasked, string? Description, string? CounterpartyName, string? TransactionCode, string? BankReference,
         PaymentMatchStatus? MatchStatus, bool LinkedToCustomer);
 
-    /// <param name="LinkedReceipts">Bu havalelere eşleşme satırıyla bağlı dekont (ödeme) sayısı: dekontta ödeyenin adı ve dosyası
+    /// <param name="LinkedReceipts">Bu havalelere eşleşme satırıyla bağlı dekont (<see cref="PaymentSource.Receipt"/>; havale onayının
+    /// banka satırı sayılmaz) sayısı: dekontta ödeyenin adı ve dosyası
     /// durur, araç onları dışa aktarmaz ve silmez (<see cref="OtherCopiesNotice"/>). Sayı kişisel veri değil.</param>
     public sealed record Lookup(BankSubjectRequest Request, IReadOnlyList<TransactionRow> Transactions, int IbanMemories,
         int LinkedReceipts = 0);
@@ -116,7 +117,9 @@ public sealed class BankSubjectRequestService
             .Select(m => new { m.BankTransactionId, m.Status, m.PaymentId,
                 Linked = m.ActualWpfCustomerId != null || m.PaymentId != null })
             .ToDictionaryAsync(m => m.BankTransactionId, ct);
-        var receipts = matches.Values.Where(m => m.PaymentId != null).Select(m => m.PaymentId).Distinct().Count();
+        // Yalnız dekont (Source = Receipt) sayılır: havale onayının banka satırında ödeyen adı ve dosyası yok (silmeyle aynı ayrım).
+        var receipts = (await LinkedPaymentSourcesAsync(matches.Values.Select(m => m.PaymentId), ct))
+            .Count(s => s == PaymentSource.Receipt);
         var memories = await _db.CustomerIbanMemories
             .CountAsync(m => m.LicenseId == request.LicenseId && m.IbanHash == request.IbanHash, ct);
         var rows = txs.Select(t =>
@@ -126,6 +129,17 @@ public sealed class BankSubjectRequestService
                 t.CounterpartyName, t.TransactionCode, t.BankReference, m?.Status, m?.Linked ?? false);
         }).ToList();
         return new Lookup(request, rows, memories, receipts);
+    }
+
+    /// <summary>Eşleşme satırlarının bağlı olduğu ödemelerin kaynağı (her ödeme bir kez). Erişim (<see cref="FindAsync"/>) ve silme
+    /// aynı ayrımı yapar: <see cref="PaymentSource.Receipt"/> dekonttur (ödeyen adı ve dosyası durur), <see cref="PaymentSource.Bank"/>
+    /// havale onayının banka satırıdır (adı ve dosyası yok).</summary>
+    private async Task<List<PaymentSource>> LinkedPaymentSourcesAsync(IEnumerable<Guid?> paymentIds, CancellationToken ct)
+    {
+        var ids = paymentIds.Where(id => id != null).Select(id => id!.Value).Distinct().ToList();
+        return ids.Count == 0
+            ? []
+            : await _db.Payments.AsNoTracking().Where(p => ids.Contains(p.Id)).Select(p => p.Source).ToListAsync(ct);
     }
 
     /// <summary>Kimlik ve IBAN sahipliğinin doğrulama YÖNTEMİNİ kaydeder (KVKK Ö-11). Açık talepte, dışa aktarma ve silmeden önce
@@ -315,10 +329,7 @@ public sealed class BankSubjectRequestService
         var scrubbedTxs = txs.Where(BankSubjectScrub.HasText).ToList();
         // Havalelere bağlı ödemeler silinmez (ödeme kaydı; plan karar 33, S4 planı Karar 12): sonuç metni ve bildirim onları anar.
         // Dekont (ödeyen adı ve dosyası durur) ve havale onayının banka satırı (adı ve dosyası yok; müşterisi kalır) ayrı sayılır.
-        var paymentIds = matches.Where(m => m.PaymentId != null).Select(m => m.PaymentId!.Value).Distinct().ToList();
-        List<PaymentSource> paymentSources = paymentIds.Count == 0
-            ? []
-            : await _db.Payments.AsNoTracking().Where(p => paymentIds.Contains(p.Id)).Select(p => p.Source).ToListAsync(ct);
+        var paymentSources = await LinkedPaymentSourcesAsync(matches.Select(m => m.PaymentId), ct);
         var receipts = paymentSources.Count(s => s == PaymentSource.Receipt);
         var bankApprovals = paymentSources.Count(s => s == PaymentSource.Bank);
         var linked = matches.Where(m => customers.Any(c => BankSubjectScrub.References(m, c))).ToList();

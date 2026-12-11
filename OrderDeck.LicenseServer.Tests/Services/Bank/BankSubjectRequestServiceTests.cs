@@ -317,22 +317,27 @@ public sealed class BankSubjectRequestServiceTests
         // (Silme Yönetmeliği md. 12/1-c kısmi ret; gerekçe avukat kararı, plan karar 33). Sayı kişisel veri değil.
         using var db = NewDb(); var lic = SeedLicense(db);
         var iban = BankHasherTests.TestIban();
-        var paid = Tx(lic, iban); var unpaid = Tx(lic, iban);
-        db.BankTransactions.AddRange(paid, unpaid);
+        var paid = Tx(lic, iban); var unpaid = Tx(lic, iban); var bankApproved = Tx(lic, iban);
+        db.BankTransactions.AddRange(paid, unpaid, bankApproved);
         var receipt = Match(paid, actual: Guid.NewGuid());
         // Bağlı ödeme dekonttur (Source = Receipt): silme sonucu yalnız dekontu "bağlı dekont" sayar (S4 planı Karar 12).
         var receiptPayment = PaymentOf(lic, PaymentSource.Receipt);
-        db.Payments.Add(receiptPayment);
+        // Havale onayının banka satırı (Source = Bank) dekont değil: ödeyen adı ve dosyası yok. Erişim tarafı da onu "bağlı dekont"
+        // saymaz, dışa aktarım "dekonttaki ödeyen adı ve dosyası bu dosyada yok" cümlesini onun için kurmaz (kontrolcü kararı 30).
+        var bankPayment = PaymentOf(lic, PaymentSource.Bank);
+        db.Payments.AddRange(receiptPayment, bankPayment);
         receipt.PaymentId = receiptPayment.Id;
-        db.PaymentMatches.AddRange(receipt, Match(unpaid));
+        var bankMatch = Match(bankApproved, actual: Guid.NewGuid());
+        bankMatch.PaymentId = bankPayment.Id;
+        db.PaymentMatches.AddRange(receipt, Match(unpaid), bankMatch);
         await db.SaveChangesAsync();
         var access = await Service(db).CreateAsync(Hasher, lic, iban, BankSubjectRequestKind.Access, new DateOnly(2026, 10, 19),
             "admin", CancellationToken.None);
         await Service(db).VerifyAsync(access.Id, BankSubjectVerification.WetSignatureAndBankDocument, "admin", CancellationToken.None);
 
-        (await Service(db).FindAsync(access.Id, CancellationToken.None))!.LinkedReceipts.Should().Be(1);
+        (await Service(db).FindAsync(access.Id, CancellationToken.None))!.LinkedReceipts.Should().Be(1, "banka satırı dekont değil");
         var csv = Encoding.UTF8.GetString(await Service(db).ExportAsync(access.Id, CancellationToken.None));
-        csv.Should().Contain("# Bu havalelere bağlı dekont kaydı sayısı: 1");
+        csv.Should().Contain("# Bu havalelere bağlı dekont kaydı sayısı: 1 (");
 
         var erasure = await VerifiedErasureAsync(db, lic, iban);
         var result = await Service(db).EraseAsync(erasure.Id, "admin", CancellationToken.None);
