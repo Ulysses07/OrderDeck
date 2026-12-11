@@ -1120,6 +1120,10 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
         }
         var version1 = expected.Versions.Should().ContainSingle(v => v.RuleVersion == 1).Subject;
         CountersOf(version1).Values.Should().OnlyContain(n => n > 0, "tohum her kovadan olay içerir");
+        expected.DecisionLayer.Should().Equal(new BankDecisionLayerCount[]
+        {
+            new(PaymentMatchDecision.Awaiting, 2), new(PaymentMatchDecision.Approved, 1), new(PaymentMatchDecision.Dismissed, 1),
+        }, "tohum üç karar değeri yazar; boş liste görünümün data-decision döngüsünü sınamadan geçerdi");
         var client = await _factory.CreateLoggedInAdminClientAsync();
 
         var doc = await PageAsync(client, PathFor(lic));
