@@ -2077,6 +2077,65 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
             .Should().Be(w, "kararsız gölge satırı bugünkü gibi taşınır");
     }
 
+    /// <summary>Banka havalesi S4 planı Karar 8 ve 9: kanıtlı devralmadan sonra bağlantı yayıncının satırını (W) gösterir,
+    /// geçici satır (K1) W'ye birleşmiştir ve bağ ile karar satırı K1'de kalmıştır (Görev 5). Shopper silmesi K1'i geçici kopya
+    /// sınırının kullanıcı adı ölçütüyle bulur: K1'in (Platform, IdentityKey)'i shopper'ın bağlantısınınki (devralma ikisinin de
+    /// kullanıcı adını değiştirmez) ve lisansta başka shopper'ın aynı anahtarlı bağlantısı yok. Bağ silinir, kararın müşterisi
+    /// boşalır. Sınır bağlantının Id'siyle kurulsaydı K1 hiçbir bağlantının hedefi olmadığı için bulunmazdı.</summary>
+    [Fact]
+    public async Task Gecici_kopyada_kalan_bag_devralmadan_sonra_silinir()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var username = $"u-{Guid.NewGuid():N}";
+        var s = await SeedProvisionalAsync(licenseId, username);
+        var bondId = Guid.NewGuid();
+        var decisionId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            var tx = new BankTransaction
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000),
+                ObifinAccountId = 1, BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 10m,
+                Currency = "TL", OccurredAt = now, FetchedAt = now,
+            };
+            db.BankTransactions.Add(tx);
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = bondId, LicenseId = licenseId, WpfCustomerId = s.ProjectionId,
+                IbanHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}", IbanMasked = "TR..",
+                LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = now, LastConfirmedAt = now,
+            });
+            db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = decisionId, LicenseId = licenseId, BankTransactionId = tx.Id, ActualWpfCustomerId = s.ProjectionId,
+                Layer = PaymentMatchLayer.None, Status = PaymentMatchStatus.ManualOnly, Decision = PaymentMatchDecision.Approved,
+                DecidedAt = now, CreatedAt = now, UpdatedAt = now,
+            });
+            await db.SaveChangesAsync();
+        }
+        var w = Guid.NewGuid();
+        await PostAsync(client, licenseId, BroadcasterItem(2, w, username, "Yayıncının Kaydı", s.ShopperPhone));
+        (await LinkTargetAsync(s.LinkId)).Should().Be(w, "ön koşul: kanıtlı devralma, bağlantı W'ye taşındı");
+        using (var check = _factory.Services.CreateScope())
+        {
+            var cdb = check.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await cdb.CustomerIbanMemories.AsNoTracking().SingleAsync(m => m.Id == bondId)).WpfCustomerId
+                .Should().Be(s.ProjectionId, "ön koşul: bağ geçici satırda kaldı (Görev 5)");
+        }
+
+        using (var purge = _factory.Services.CreateScope())
+            await purge.ServiceProvider.GetRequiredService<ShopperPurgeService>().PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await vdb.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.Id == bondId))
+            .Should().BeFalse("geçici satırda kalan bağ silinen shopper'ındır");
+        (await vdb.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == decisionId)).ActualWpfCustomerId
+            .Should().BeNull("geçici satırı gösteren kararın müşterisi boşalır");
+    }
+
     [Fact]
     public async Task Kendi_Id_farkli_telefonda_dekont_musterisiz_kalir()
     {

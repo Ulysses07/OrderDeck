@@ -1277,6 +1277,9 @@ public sealed class ShopperPurgeServiceTests
             CreatedAt = DateTimeOffset.UtcNow });
         db.ShopperRefreshTokens.Add(new ShopperRefreshToken { Id = Guid.NewGuid(), ShopperId = shopper.Id,
             TokenHash = $"h-{Guid.NewGuid():N}", CreatedAt = DateTimeOffset.UtcNow, ExpiresAt = DateTimeOffset.UtcNow.AddDays(90) });
+        // S4 planı Karar 7 ve 8: yalnız müşteri kaydıyla bulunan banka ödemesi ve karar olayı da lisans başına kaydedilir.
+        db.Payments.Add(BankPaymentOf(first.Id, purgedId));
+        db.BankDecisionEvents.Add(EventOf(first.Id, BankDecisionActions.Evaluated, purgedId));
         await db.SaveChangesAsync();
         var actor = $"yonetici-{Guid.NewGuid():N}";
         var requestId = Guid.NewGuid();
@@ -1297,8 +1300,34 @@ public sealed class ShopperPurgeServiceTests
         Count("CustomerIbanMemories", first.Id).Should().Be(1);
         Count("ShopperRefreshTokens", null).Should().Be(1);
         Count("Shoppers.FullName+Phone+Address+Email+TcProtected", null).Should().Be(1);
-        records.Should().HaveCount(9, "IBAN hafızası bağlı satırlarda ikinci kez sayılmaz, boş adım kayıt yazmaz");
+        Count(ShopperPurgeService.PaymentCustomerTarget, first.Id).Should().Be(1);
+        Count(BankSubjectScrub.DecisionEventCustomerTarget, first.Id).Should().Be(1);
+        records.Should().HaveCount(11, "IBAN hafızası bağlı satırlarda ikinci kez sayılmaz, boş adım kayıt yazmaz");
     }
+
+    /// <summary>"Evet"in yazdığı banka satırı (<c>Source = Bank</c>), <c>ShopperId</c>'si boş: yalnız müşteri kaydıyla
+    /// (<c>WpfCustomerId</c>) bulunur. Ad alanı BİLEREK dolu: silme ona dokunmamalı (S4 planı Karar 8 (i)).</summary>
+    private static Payment BankPaymentOf(Guid licenseId, Guid? wpfCustomerId)
+    {
+        var approvedAt = DateTimeOffset.UtcNow.AddDays(-1);
+        return new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ShopperId = null, WpfCustomerId = wpfCustomerId, Amount = 250m,
+            PayerName = $"ad-{Guid.NewGuid():N}", PaidAt = approvedAt.AddHours(-1), ReferansNo = $"bank:{Guid.NewGuid():N}:1",
+            Status = PaymentStatus.Approved, ApprovedAt = approvedAt, Source = PaymentSource.Bank,
+            ApprovalSource = PaymentApprovalSource.BankHuman, BankTransactionId = Guid.NewGuid(), CreatedAt = approvedAt,
+            UpdatedAt = approvedAt,
+        };
+    }
+
+    /// <summary>Karar olayı (yalnız eklenir); ayrıntı Id ve sürüm taşır, kişi alanı <paramref name="wpfCustomerId"/>.</summary>
+    private static BankDecisionEvent EventOf(Guid licenseId, string action, Guid? wpfCustomerId) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, CreatedAt = DateTimeOffset.UtcNow.AddDays(-1), TxId = Guid.NewGuid(),
+        PaymentId = Guid.NewGuid(), ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
+        Action = action, RuleVersion = 1, WpfCustomerId = wpfCustomerId,
+        DetailsJson = action == BankDecisionActions.Evaluated ? """{"decision":"awaiting","proposed":true}""" : null,
+    };
 
     [Fact]
     public async Task Tekrarlanan_silme_yapilmamis_isi_imha_kaydina_yazmaz()
@@ -1368,7 +1397,8 @@ public sealed class ShopperPurgeServiceTests
         // (koruma) Banka havalesi onayı S3b planı Karar 22: silmenin 2. adımı banka satırında da (Source = Bank; havaleye verilen
         // "Evet"in yazdığı ödeme, Karar 7) müşteriyi boşaltır, dekontla aynı kural: silinen müşterinin ödemesi müşteri kaydına bağlı
         // kalmaz. ShopperId kalır (mali kayıt kişiye bağlı kalır; sınıf özeti), onay, tutar ve hareket bağı da. Kod değişmedi: adım 2
-        // Source süzmez. Banka satırını WpfCustomerId ile bulmak (ShopperId'si boş banka satırı) S4'te.
+        // Source süzmez. ShopperId'si boş banka satırını WpfCustomerId ile bulmak S4'te
+        // (ShopperIdsiz_banka_satiri_WpfCustomerId_ile_bulunur_yalniz_musteri_bagi_bosalir).
         using var db = NewDb();
         var (shopper, license, purgedId) = SeedLinkedShopper(db);
         var approvedAt = DateTimeOffset.UtcNow.AddDays(-1);
@@ -1445,9 +1475,12 @@ public sealed class ShopperPurgeServiceTests
     }
 
     /// <summary>Bağlantısı birleştirilmiş kopyada kalmış kişi (tasarım §2.5): C asıl kayıt, K ona birleştirilmiş kopya,
-    /// shopper'ın bağlantısı K'da. İkisinde de IBAN bağı ve onu gösteren eşleşme satırları var.</summary>
+    /// shopper'ın bağlantısı K'da. İkisinde de IBAN bağı ve onu gösteren eşleşme satırları var. K2 C'ye birleştirilmiş ikinci,
+    /// olağan (geçici olmayan) kopya: hiçbir bağlantı onu göstermez, bağı ve onu gösteren kararı yalnız kopya aramasıyla
+    /// (S4 planı Karar 8) bulunur.</summary>
     private sealed record CopyLink(
-        Shopper Shopper, Guid C, Guid K, Guid MemoryOfC, Guid MemoryOfK, Guid ProposedToC, Guid DecidedForC, Guid ProposedToK);
+        Shopper Shopper, Guid LicenseId, Guid C, Guid K, Guid MemoryOfC, Guid MemoryOfK, Guid ProposedToC, Guid DecidedForC,
+        Guid ProposedToK, Guid K2, Guid MemoryOfK2, Guid DecidedForK2);
 
     /// <param name="provisionalCopy">K shopper'ın açtığı geçici satır mı (<c>CreatedByShopper</c>).</param>
     /// <param name="phoneProves">C'nin telefonu shopper'ın doğrulanmış telefonu mu; değilse başka bir numara.</param>
@@ -1467,7 +1500,12 @@ public sealed class ShopperPurgeServiceTests
             Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok", Username = "ornek_k", Phone = shopper.Phone,
             MergedIntoId = c.Id, CreatedByShopper = provisionalCopy, UpdatedAt = stale,
         };
-        db.WpfCustomerProjections.AddRange(c, k);
+        var k2 = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok", Username = "ornek_k2", MergedIntoId = c.Id,
+            UpdatedAt = stale,
+        };
+        db.WpfCustomerProjections.AddRange(c, k, k2);
         db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
         {
             Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = "tiktok", Username = k.Username,
@@ -1492,9 +1530,10 @@ public sealed class ShopperPurgeServiceTests
             db.PaymentMatches.Add(match);
             return match;
         }
-        return new CopyLink(shopper, c.Id, k.Id, Memory(c.Id).Id, Memory(k.Id).Id,
+        return new CopyLink(shopper, license.Id, c.Id, k.Id, Memory(c.Id).Id, Memory(k.Id).Id,
             Match(PaymentMatchStatus.Proposed, c.Id, null).Id, Match(PaymentMatchStatus.ConfirmedByHuman, c.Id, c.Id).Id,
-            Match(PaymentMatchStatus.Proposed, k.Id, null).Id);
+            Match(PaymentMatchStatus.Proposed, k.Id, null).Id, k2.Id, Memory(k2.Id).Id,
+            Match(PaymentMatchStatus.ManualOnly, null, k2.Id).Id);
     }
 
     /// <summary>Silme bağlantıyı asıl kayda çözdü: C silinir, C'nin ve K'nın bağı gider, ikisini gösteren satırlar boşalır.</summary>
@@ -1561,9 +1600,10 @@ public sealed class ShopperPurgeServiceTests
         result!.ProjectionsScrubbed.Should().Be(0);
         var memories = await db.CustomerIbanMemories.AsNoTracking().Select(m => m.Id).ToListAsync();
         memories.Should().Contain(s.MemoryOfC, "gerçek müşterinin bağı kalır");
+        memories.Should().Contain(s.MemoryOfK2, "gerçek müşterinin öbür kopyası aranmaz: asıl kayda çözülmeyen bağlantı oraya ulaşmaz");
         memories.Should().NotContain(s.MemoryOfK, "kopyanın bağı silinen kişinindir");
         var matches = await db.PaymentMatches.AsNoTracking().ToDictionaryAsync(m => m.Id);
-        foreach (var id in new[] { s.ProposedToC, s.DecidedForC })
+        foreach (var id in new[] { s.ProposedToC, s.DecidedForC, s.DecidedForK2 })
         {
             matches[id].Should().BeEquivalentTo(matchesBefore[id], "gerçek müşterinin önerisi ve kararı yerinde");
         }
@@ -2228,5 +2268,374 @@ public sealed class ShopperPurgeServiceTests
                 "kalan bağ önerinin kişisini desteklemiyor: silinen bağdan türeyen öneri gider");
         (await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync()).Should().Equal([remaining.Id],
             "silinen kişinin bağı gider, kalan bağ yerinde");
+    }
+
+    // ── S4 planı Karar 7, 8 ve 19: silme ödemeyi müşteri kaydıyla da bulur; IBAN bağını, eşleşmeleri ve olayları kişinin
+    //    kayıtlarına birleştirilmiş kopyalarla arar (geçici kopya sınırıyla); olayın kişi alanı boşalır.
+
+    [Fact]
+    public async Task Kopyadaki_IBAN_bagi_ve_kopyayi_gosteren_karar_silmede_bulunur()
+    {
+        // Birleştirme bağı ve kararı asıl kayda taşır, ama taşımadan önce yazılmış (ya da S4'ten beri taşınmayan) satır eski
+        // Id'de kalır. Hiçbir bağlantının göstermediği olağan kopya K2 kişinin asıl kaydına (C) birleştirilmiş: bağı ve onu
+        // gösteren karar kişinindir. Bağ silinir, kararın müşterisi boşalır, ikisi de imha kaydında.
+        using var db = NewDb();
+        var s = SeedCopyLink(db, provisionalCopy: false, phoneProves: false);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        (await db.CustomerIbanMemories.AsNoTracking().Select(m => m.Id).ToListAsync())
+            .Should().NotContain(s.MemoryOfK2, "asıl kayda birleştirilmiş kopyanın bağı kişinindir");
+        var row = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.DecidedForK2);
+        (row.ActualWpfCustomerId, row.Status).Should().Be(((Guid?)null, PaymentMatchStatus.ManualOnly),
+            "kararın müşterisi boşalır, ölçüm sonucu durumdan okunur");
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == s.LicenseId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.IbanMemoryTarget).Which.RowCount
+            .Should().Be(3, "C'nin, K'nın ve K2'nin bağı");
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.LinkedMatchTarget).Which.RowCount
+            .Should().Be(4, "C'ye ve K'ya giden üç satır ve K2'nin kararı");
+    }
+
+    [Fact]
+    public async Task ShopperIdsiz_banka_satiri_WpfCustomerId_ile_bulunur_yalniz_musteri_bagi_bosalir()
+    {
+        // Tasarım §12 ve §2 madde 3: "Evet"in yazdığı banka satırının shopper'ı olmayabilir (müşteri kaydı bağlantısız). Satır
+        // kişinin kopyasını gösterir: müşteri bağı boşalır, banka satırında zaten ad yok; tutar, tarih, referans ve onay kalır.
+        using var db = NewDb();
+        var s = SeedCopyLink(db, provisionalCopy: false, phoneProves: false);
+        var bank = BankPaymentOf(s.LicenseId, s.K2);
+        db.Payments.Add(bank);
+        await db.SaveChangesAsync();
+        var before = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == bank.Id);
+
+        var result = await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var stored = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == bank.Id);
+        stored.WpfCustomerId.Should().BeNull("silinen kişinin kopyasını gösteren banka ödemesi müşteri kaydına bağlı kalmaz");
+        stored.Should().BeEquivalentTo(before, o => o.Excluding(p => p.WpfCustomerId).Excluding(p => p.UpdatedAt),
+            "ad, referans, tutar, shopper ve onay alanlarına dokunulmaz");
+        result!.PaymentsScrubbed.Should().Be(0, "kişisel alan kuralı uygulanmadı");
+        result.PaymentCustomersCleared.Should().Be(1);
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == s.LicenseId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == ShopperPurgeService.PaymentCustomerTarget).Which
+            .Should().BeEquivalentTo(new { Action = DataDestruction.Actions.Nulled, RowCount = 1 });
+        records.Should().NotContain(r => r.Target == "Payments.PersonalFields");
+    }
+
+    [Fact]
+    public async Task Baska_shopperin_dekontunda_yalniz_musteri_bagi_bosalir_ad_ve_dosya_kalir()
+    {
+        // S4 planı Karar 8 (ii): bağlantı tablosunda (LicenseId, WpfCustomerId) tekili yok; başka bir shopper'ın dekontu silinen
+        // müşteriyi gösterebilir. Dekont onun verisidir: adı, alıcı alanları, dosyası ve shopper bağı kalır, yalnız silinmiş
+        // müşteri kaydını gösteren bağ boşalır.
+        using var db = NewDb();
+        var (shopper, license, purgedId) = SeedLinkedShopper(db);
+        var other = SeedShopper(db);
+        var key = $"payments/{Guid.NewGuid():N}.pdf";
+        var receipt = SeedPayment(db, other, license, key);
+        (receipt.WpfCustomerId, receipt.RecipientIban, receipt.RecipientName, receipt.MediaContentType) =
+            (purgedId, $"iban-{Guid.NewGuid():N}", "Alıcı Adı", "application/pdf");
+        await db.SaveChangesAsync();
+        var before = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+        var (service, storage) = Build(db);
+        await storage.UploadAsync(key, [1, 2, 3], "application/pdf");
+
+        var result = await service.PurgeAsync(shopper.Id, default);
+
+        storage.Contains(key).Should().BeTrue("başka shopper'ın dekont dosyası silinmez");
+        var stored = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+        stored.WpfCustomerId.Should().BeNull();
+        stored.Should().BeEquivalentTo(before, o => o.Excluding(p => p.WpfCustomerId).Excluding(p => p.UpdatedAt),
+            "ad, alıcı alanları, dosya, shopper bağı ve PdfPurgedAt aynen");
+        (result!.PaymentsScrubbed, result.PdfsDeleted, result.PaymentCustomersCleared).Should().Be((0, 0, 1));
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == license.Id).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == ShopperPurgeService.PaymentCustomerTarget).Which.RowCount.Should().Be(1);
+        records.Should().NotContain(r => r.Target == "Payments.PersonalFields" || r.Target == ShopperPurgeService.MediaTarget);
+    }
+
+    [Fact]
+    public async Task ShopperIdsiz_dekont_WpfCustomerId_ile_bulunur_ad_medya_ve_R2_silinir()
+    {
+        // S4 planı Karar 8 (iii): eski WhatsApp akışının dekontunda shopper yok (ShopperId boş); müşterisi silinen kişinin kopyası.
+        // Satırın tek kişisi silinen müşteridir: 2. adımın bütün kuralı uygulanır (ad, alıcı ve medya alanları, müşteri bağı,
+        // depodaki dosya). Sayım 2. adımın hedefleriyle; ayrı müşteri bağı kaydı yok.
+        using var db = NewDb();
+        var s = SeedCopyLink(db, provisionalCopy: false, phoneProves: false);
+        var key = $"payments/{Guid.NewGuid():N}.pdf";
+        var legacy = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ShopperId = null, Source = PaymentSource.Receipt, WpfCustomerId = s.K2,
+            PayerName = "Örnek Müşteri", ReferansNo = "REF-9", Amount = 100m, RecipientIban = $"iban-{Guid.NewGuid():N}",
+            RecipientName = "Alıcı Adı", MediaObjectKey = key, MediaContentType = "application/pdf",
+            CreatedAt = DateTimeOffset.UtcNow.AddDays(-40), UpdatedAt = DateTimeOffset.UtcNow.AddDays(-40),
+        };
+        db.Payments.Add(legacy);
+        await db.SaveChangesAsync();
+        var (service, storage) = Build(db);
+        await storage.UploadAsync(key, [1, 2, 3], "application/pdf");
+
+        var result = await service.PurgeAsync(s.Shopper.Id, default);
+
+        storage.Contains(key).Should().BeFalse("silinen kişinin dekont dosyası depodan silinir");
+        var stored = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == legacy.Id);
+        (stored.PayerName, stored.RecipientIban, stored.RecipientName, stored.MediaObjectKey, stored.MediaContentType,
+                stored.WpfCustomerId)
+            .Should().Be(("", (string?)null, (string?)null, (string?)null, (string?)null, (Guid?)null));
+        stored.PdfPurgedAt.Should().NotBeNull("dosya silindi");
+        (stored.ShopperId, stored.ReferansNo, stored.Amount).Should().Be(((Guid?)null, "REF-9", 100m), "mali alanlar kalır");
+        (result!.PaymentsScrubbed, result.PdfsDeleted, result.PaymentCustomersCleared).Should().Be((1, 1, 0));
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == s.LicenseId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == "Payments.PersonalFields").Which.RowCount.Should().Be(1);
+        records.Should().ContainSingle(r => r.Target == ShopperPurgeService.MediaTarget).Which.RowCount.Should().Be(1);
+        records.Should().NotContain(r => r.Target == ShopperPurgeService.PaymentCustomerTarget);
+    }
+
+    [Fact]
+    public async Task Olaylarin_musterisi_kopyalarla_bosalir_baska_musterinin_olayi_kalir()
+    {
+        // S4 planı Karar 7 (S3a satır 623, S3b satır 503): karar olayı müşteriyi taşır; silme olayı silmez (ölçüm ve geri almanın
+        // kaybeden ayrımı), kişi alanını boşaltır. Kişinin asıl kaydı, bağlantının kopyası ve asıl kayda birleştirilmiş kopya
+        // aranır; altı tür de. Başka müşterinin, başka lisansın olayı ve müşteri taşımayan kargo olayı kalır.
+        using var db = NewDb();
+        var s = SeedCopyLink(db, provisionalCopy: false, phoneProves: false);
+        var otherLicense = SeedLicense(db);
+        var purged = new[]
+        {
+            EventOf(s.LicenseId, BankDecisionActions.Evaluated, s.K2),
+            EventOf(s.LicenseId, BankDecisionActions.Reevaluated, s.K),
+            EventOf(s.LicenseId, BankDecisionActions.Confirmed, s.C),
+            EventOf(s.LicenseId, BankDecisionActions.Declined, s.K2),
+            EventOf(s.LicenseId, BankDecisionActions.Reverted, s.C),
+            EventOf(s.LicenseId, BankDecisionActions.ReceiptClosed, s.K2),
+        };
+        var keptIds = new[]
+        {
+            EventOf(s.LicenseId, BankDecisionActions.Confirmed, Guid.NewGuid()),
+            EventOf(otherLicense.Id, BankDecisionActions.Confirmed, s.C),
+            EventOf(s.LicenseId, BankDecisionActions.ShipmentBound, null),
+        }.Select(e => { db.BankDecisionEvents.Add(e); return e.Id; }).ToList();
+        db.BankDecisionEvents.AddRange(purged);
+        await db.SaveChangesAsync();
+        var kept = await db.BankDecisionEvents.AsNoTracking().Where(e => keptIds.Contains(e.Id)).ToListAsync();
+        var purgedIds = purged.Select(p => p.Id).ToList();
+        var purgedBefore = await db.BankDecisionEvents.AsNoTracking().Where(e => purgedIds.Contains(e.Id)).ToListAsync();
+
+        var result = await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        var stored = await db.BankDecisionEvents.AsNoTracking().ToDictionaryAsync(e => e.Id);
+        foreach (var e in purgedBefore)
+        {
+            stored[e.Id].WpfCustomerId.Should().BeNull(e.Action);
+            stored[e.Id].Should().BeEquivalentTo(e, o => o.Excluding(x => x.WpfCustomerId),
+                "olay kalır: eylem, an, hareket, ödeme ve ayrıntı aynen ({0})", e.Action);
+        }
+        foreach (var e in kept)
+            stored[e.Id].Should().BeEquivalentTo(e, "başka müşterinin, başka lisansın ve kargonun olayı ({0})", e.Action);
+        result!.DecisionEventsCleared.Should().Be(6);
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                .ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(new
+            {
+                LicenseId = (Guid?)s.LicenseId, Action = DataDestruction.Actions.Nulled, RowCount = 6,
+                Trigger = DataDestruction.Triggers.ShopperPurge, SubjectId = (Guid?)s.Shopper.Id,
+            });
+    }
+
+    [Fact]
+    public async Task Tekrar_silme_bos_alanlari_saymaz()
+    {
+        // Tekrarlanan silme boşalmış müşteri bağını ve olay kişi alanını yeniden saymaz (adım 2'nin kuralı): kalıcı kayıt silmeyi
+        // iki kez yapılmış göstermesin. İlk silme bağlantıyı siler; ikinci silme aynı kimlik kümesine ulaşsın diye bağlantı
+        // yeniden eklenir (yoksa hiçbir şey aranmaz, test boşuna geçerdi).
+        using var db = NewDb();
+        var s = SeedCopyLink(db, provisionalCopy: false, phoneProves: false);
+        db.Payments.Add(BankPaymentOf(s.LicenseId, s.C));
+        db.BankDecisionEvents.Add(EventOf(s.LicenseId, BankDecisionActions.Confirmed, s.K2));
+        await db.SaveChangesAsync();
+        var service = Build(db).Service;
+        List<DataDestructionRecord> Records() => db.DataDestructionRecords.AsNoTracking()
+            .Where(r => r.Target == ShopperPurgeService.PaymentCustomerTarget
+                || r.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+            .ToList();
+
+        await service.PurgeAsync(s.Shopper.Id, default);
+        var first = Records();
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = s.Shopper.Id, LicenseId = s.LicenseId, Platform = "tiktok", Username = "ornek_k",
+            WpfCustomerId = s.K, JoinedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        await service.PurgeAsync(s.Shopper.Id, default);
+
+        Records().Should().BeEquivalentTo(first, "tekrarlanan silmede boşaltılacak müşteri bağı ve olay kişi alanı kalmadı");
+    }
+
+    [Fact]
+    public async Task TL_disi_havale_kullanici_adi_aramasina_girmez()
+    {
+        // (koruma; S4 planı Karar 8 sonucu: sorgu 5 yalnız TL gösterdi, arama genişlemez) Eşleştirici TL/TRY dışı havaleye öneri
+        // ve kullanıcı adı kanıtı yazmaz ("excluded:currency"): açıklaması silinen kişinin kullanıcı adını taşısa da silmenin
+        // kullanıcı adı aramasına girmez. Açıklaması eşleşmeyen açıklamanın saklamasıyla gider.
+        using var db = NewDb();
+        var (shopper, license, _) = SeedLinkedShopper(db);
+        var tx = BankTx(license);
+        tx.Currency = "USD";
+        var row = BankMatch(tx, PaymentMatchStatus.NoProposal, null, null);
+        (row.Layer, row.Confidence, row.Evidence) = (PaymentMatchLayer.None, 0m, $"excluded:{PaymentMatcher.CurrencyExclusion}");
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(row);
+        await db.SaveChangesAsync();
+        var before = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+
+        await Build(db).Service.PurgeAsync(shopper.Id, default);
+
+        (await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id)).Description.Should().Be("HAVALE ornek_m");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id)).Should().BeEquivalentTo(before);
+        (await db.DataDestructionRecords.AsNoTracking().AnyAsync(r => r.Target == BankSubjectScrub.TransactionTextTarget))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Ikinci_asama_b_silinen_bagin_hareketlerini_secmez_aciklama_bos()
+    {
+        // (koruma; S4 planı Karar 19, S3b satır 503) Kısmi silmede (özetin bağlarından yalnız silinen kişininki gider) taramanın
+        // 2. aşamasının (b) kolu tetiklenmez: silme bağın özetli hareketlerinin açıklamasını boşaltır, 2. aşama açıklaması
+        // silinmiş hareketi seçmez. Satır yeniden hesaplanmaz, silmenin bıraktığı hâlde kalır. Lisansın eşleştirmeye açık Obifin
+        // bağlantısı var: tarama lisansa bakar.
+        using var db = NewDb();
+        var (shopper, license, purgedId) = SeedLinkedShopper(db);
+        db.ObifinConnections.Add(new ObifinConnection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+            Status = ObifinConnectionStatus.Verified, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = license.Id, WpfCustomerId = purgedId,
+            IbanHash = hash, IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval,
+            CreatedAt = DateTimeOffset.UtcNow.AddDays(-10) });
+        var otherId = Guid.NewGuid();
+        db.WpfCustomerProjections.Add(new WpfCustomerProjection { Id = otherId, LicenseId = license.Id, Platform = "youtube",
+            Username = "baska_kisi55", UpdatedAt = DateTimeOffset.UtcNow.AddDays(-10) });
+        var tx = BankTx(license, hash);
+        var row = BankMatch(tx, PaymentMatchStatus.Proposed, otherId, null);
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(row);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(shopper.Id, default);
+        (await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id)).DescriptionPurgedAt
+            .Should().NotBeNull("silinen bağın özetli hareketinin açıklaması silmede boşalır");
+        var afterPurge = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+
+        await BankServiceGraph.Build(db).Sweep.RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id))
+            .Should().BeEquivalentTo(afterPurge, "2. aşama açıklaması silinmiş hareketi seçmez: satır yeniden hesaplanmaz");
+    }
+
+    [Fact]
+    public async Task Baska_shopperin_gecici_kopyasi_asil_kayda_birlesmis_olsa_da_bagi_karari_olayi_ve_dekont_bagi_kalir()
+    {
+        // (koruma; S4 planı Karar 8'in geçici kopya sınırı) Kopya araması geçici (CreatedByShopper) kopyayı yalnız silinen
+        // shopper'ın açtığı kopyaysa alır: kopyanın (Platform, IdentityKey)'i silinen shopper'ın o lisanstaki müşterili bir
+        // bağlantısınınki ve lisansta başka bir shopper'ın aynı anahtarlı bağlantısı yok. Kollar ayrı lisanslarda.
+        using var db = NewDb();
+        var (service, storage) = Build(db);
+        var stale = DateTimeOffset.UtcNow.AddDays(-5);
+        WpfCustomerProjection Projection(License license, string platform, string username, Guid? mergedInto = null)
+        {
+            var p = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = license.Id, Platform = platform, Username = username, MergedIntoId = mergedInto,
+                CreatedByShopper = mergedInto is not null, UpdatedAt = stale,
+            };
+            db.WpfCustomerProjections.Add(p);
+            return p;
+        }
+        void Link(Shopper shopper, License license, string platform, string username, Guid? customer, bool left = false)
+            => db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+            {
+                Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = platform, Username = username,
+                WpfCustomerId = customer, JoinedAt = stale, LeftAt = left ? stale.AddDays(1) : null,
+            });
+        Guid Bond(License license, Guid customer)
+        {
+            var bond = new CustomerIbanMemory
+            {
+                Id = Guid.NewGuid(), LicenseId = license.Id, WpfCustomerId = customer,
+                IbanHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}", IbanMasked = "TR12…345",
+                LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = stale,
+            };
+            db.CustomerIbanMemories.Add(bond);
+            return bond.Id;
+        }
+
+        // Kol 1 (aynı anahtar, kanıtsız devralmanın sonucu): S2 (TT, x) ile kaydolup K2'yi açtı; yayıncının W (TT, x) yazımı K2'yi
+        // devraldı, kanıt tutmadı, S2'nin bağlantısı boşaldı. S1 sonra (TT, x) ile W'ye kanıtlandı. K2'deki bağ, karar, olay ve
+        // dekont bağı S2'nindir. K1 (TT, x) de W'ye birleşmiş geçici kayıt (at-twins ya da A5c öncesi yol): o da kalır (bedel).
+        var l1 = SeedLicense(db);
+        var (s1, s2) = (SeedShopper(db), SeedShopper(db));
+        var x = $"u_{Guid.NewGuid():N}";
+        var w = Projection(l1, "tiktok", x);
+        var k2 = Projection(l1, "tiktok", x, w.Id);
+        var k1 = Projection(l1, "tiktok", x, w.Id);
+        Link(s2, l1, "tiktok", x, null);
+        Link(s1, l1, "tiktok", x, w.Id);
+        var (bondK2, bondK1) = (Bond(l1, k2.Id), Bond(l1, k1.Id));
+        var decisionTx = BankTx(l1);
+        var decision = BankMatch(decisionTx, PaymentMatchStatus.ManualOnly, null, k2.Id);
+        decision.Decision = PaymentMatchDecision.Approved;
+        db.BankTransactions.Add(decisionTx);
+        db.PaymentMatches.Add(decision);
+        var k2Event = EventOf(l1.Id, BankDecisionActions.Confirmed, k2.Id);
+        db.BankDecisionEvents.Add(k2Event);
+        var key = $"payments/{Guid.NewGuid():N}.pdf";
+        var s2Receipt = SeedPayment(db, s2, l1, key);
+        s2Receipt.WpfCustomerId = k2.Id;
+        await storage.UploadAsync(key, [1, 2, 3], "application/pdf");
+
+        // Kol 2 (anahtarın iki boyutu): S3'ün (TT, ad) bağlantısı C'yi gösterir. K1b (TT, ad), K3 (TT, "@ad"; at-twins'in
+        // ulaştırdığı durum) ve K4 (IG, ad) C'ye birleşmiş geçici kayıtlar; K3'ün ve K4'ün anahtarını hiçbir bağlantı taşımaz.
+        var l2 = SeedLicense(db);
+        var s3 = SeedShopper(db);
+        var ad = $"s_{Guid.NewGuid():N}";
+        var c = Projection(l2, "tiktok", ad);
+        Link(s3, l2, "tiktok", ad, c.Id);
+        var bondK1b = Bond(l2, Projection(l2, "tiktok", ad, c.Id).Id);
+        var bondK3 = Bond(l2, Projection(l2, "tiktok", "@" + ad, c.Id).Id);
+        var bondK4 = Bond(l2, Projection(l2, "instagram", ad, c.Id).Id);
+
+        // Kol 3 (sahte hesap kenarı): K5 (TT, ad5) C2'ye birleşmiş geçici kayıt, açanın bağlantısı yok (hesabı silinmiş). S4'ün
+        // beklemedeki (müşterisiz) (TT, ad5) bağlantısı ve ayrılmış müşterili (TT, ad4) bağlantısı; ikincisi C2'yi gösterir.
+        var l3 = SeedLicense(db);
+        var s4 = SeedShopper(db);
+        var (ad4, ad5) = ($"a_{Guid.NewGuid():N}", $"b_{Guid.NewGuid():N}");
+        var c2 = Projection(l3, "tiktok", ad4);
+        var bondK5 = Bond(l3, Projection(l3, "tiktok", ad5, c2.Id).Id);
+        Link(s4, l3, "tiktok", ad5, null);
+        Link(s4, l3, "tiktok", ad4, c2.Id, left: true);
+        await db.SaveChangesAsync();
+        var receiptBefore = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == s2Receipt.Id);
+
+        await service.PurgeAsync(s1.Id, default);
+        await service.PurgeAsync(s3.Id, default);
+        await service.PurgeAsync(s4.Id, default);
+
+        var bonds = await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync();
+        bonds.Should().Contain(bondK2, "kol 1: başka shopper'ın geçici kopyasının bağı");
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == decision.Id)).ActualWpfCustomerId
+            .Should().Be(k2.Id, "kol 1: başka shopper'ın kararı");
+        (await db.BankDecisionEvents.AsNoTracking().SingleAsync(e => e.Id == k2Event.Id)).WpfCustomerId
+            .Should().Be(k2.Id, "kol 1: başka shopper'ın olayı");
+        (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == s2Receipt.Id))
+            .Should().BeEquivalentTo(receiptBefore, "kol 1: başka shopper'ın dekontu ve müşteri bağı");
+        storage.Contains(key).Should().BeTrue("kol 1: başka shopper'ın dekont dosyası");
+        bonds.Should().Contain(bondK1, "kol 1: aynı anahtarı başka shopper da beyan etti, kendi geçici kopyası da girmez (bedel)");
+        bonds.Should().NotContain(bondK1b, "kol 2: silinen shopper'ın açtığı geçici kopya (anahtarı bağlantısınınki)");
+        bonds.Should().Contain(bondK3, "kol 2: anahtarı farklı (kullanıcı adı)");
+        bonds.Should().Contain(bondK4, "kol 2: anahtarı farklı (platform)");
+        bonds.Should().Contain(bondK5, "kol 3: beklemedeki bağlantının anahtarı ölçüte girmez");
     }
 }

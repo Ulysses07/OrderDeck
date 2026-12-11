@@ -240,9 +240,10 @@ public static class BankSubjectScrub
     /// dışlanır): zinciri geçici ya da silinmiş kopyadan geçen ya da silinmemiş asıl kayda varmayan bağ sayılmaz. Kurala kalan
     /// kişilerin üye kümesi verilir: bağın vardığı asıl kayıt ve gruptaysa grubunun silinmemiş asıl kayıtları
     /// (<see cref="PersonMembership"/>; kişi anahtarının sınıflaması). Satır düzeyinde kalan bağ kişinin öbür satırındayken ya da
-    /// olağan kopyadayken öneri fazla boşalırdı. Bilinen kalıntı (S4): bu silmede asıl kaydı silinen kişinin öbür kopyasındaki bağ
-    /// (silme onu bugün aramaz; S4 birleştirilmiş kopyalarla arayıp silecek) okumada henüz silinmemiş asıl kayda varır ve sayılır,
-    /// o kişinin öbür satırına giden öneri kalır.</para>
+    /// olağan kopyadayken öneri fazla boşalırdı. KVKK silmesi kişinin kayıtlarına birleştirilmiş kopyalardaki bağı da arar ve
+    /// siler (S4 planı Karar 8): o bağ <paramref name="deletedBonds"/>'dadır, kalan sayılmaz. Geçici kopya sınırının dışında kalan
+    /// bağ (başka bir shopper'ın da aynı anahtarla beyan ettiği, silinen shopper'ın açtığı geçici kopya) silinmez; zinciri geçici
+    /// kopyadan geçtiği için sayılmaz da.</para>
     /// </summary>
     public static async Task<List<(PaymentMatch Match, string Target)>> IbanDerivedProposalsAsync(LicenseDbContext db,
         IEnumerable<CustomerIbanMemory> deletedBonds, DateTimeOffset now, CancellationToken ct)
@@ -406,10 +407,25 @@ public static class BankSubjectScrub
     /// sorgulardan gizli; burada açıkça istenir ve zincir <see cref="SalesCustomerDirectory.MaxHops"/> adım geriye izlenir
     /// (CustomerIdResolver'ın ileri yönde izlediği kadar). Birleştirme eşleşmeyi ve IBAN bağını asıl kayda taşır, eski Id'yle
     /// yazılmış satırları taşımaz: geç sipariş ve birleştirmeden önce yazılmış elle eşleme denetimi (<see cref="ManualMatchAudits"/>;
-    /// elle eşleme o günkü asıl kaydı yazar). KVKK silmesi ve banka veri talebinin silmesi kullanır.
+    /// elle eşleme o günkü asıl kaydı yazar). Geçici (<c>CreatedByShopper</c>) kopyanın IBAN bağını ve karar satırını da taşımaz
+    /// (S4 planı Karar 9). KVKK silmesi ve banka veri talebinin silmesi kullanır. Kopyaları süzmez: KVKK silmesinin bağ, eşleşme,
+    /// olay ve ödeme araması geçici kopya sınırlı eşini kullanır.
+    /// </summary>
+    public static Task<HashSet<Guid>> WithMergedCopiesAsync(LicenseDbContext db, Guid licenseId, IEnumerable<Guid> canonical,
+        CancellationToken ct)
+        => WithMergedCopiesAsync(db, licenseId, canonical, allowedProvisional: null, ct);
+
+    /// <summary>
+    /// <see cref="WithMergedCopiesAsync(LicenseDbContext, Guid, IEnumerable{Guid}, CancellationToken)"/>, geçici kopya sınırıyla
+    /// (S4 planı Karar 8): geçici (<c>CreatedByShopper</c>) kopya kümeye yalnız (<c>Platform</c>, <c>IdentityKey</c>)'i
+    /// <paramref name="allowedProvisional"/>'dadır; girmeyen kopyanın ötesine atlanmaz (ona birleştirilmiş kopyalar da girmez).
+    /// Olağan kopya bugünkü gibi girer. Neden: birleştirme kopyayı açanı tutmaz (projeksiyonda yalnız bool var) ve başka bir
+    /// shopper'ın kanıtsız devralmayla asıl kayda birleşmiş geçici kopyası onun bağını, kararını ve dekont bağını taşır; izinli
+    /// kümeyi çağıran kurar (silinen shopper'ın müşterili bağlantılarının anahtarları, lisansta başka shopper'ın aynı anahtarlı
+    /// bağlantısı olanlar hariç). <paramref name="allowedProvisional"/> null: süzgeç yok (bugünkü kural).
     /// </summary>
     public static async Task<HashSet<Guid>> WithMergedCopiesAsync(LicenseDbContext db, Guid licenseId, IEnumerable<Guid> canonical,
-        CancellationToken ct)
+        IReadOnlySet<(string Platform, string IdentityKey)>? allowedProvisional, CancellationToken ct)
     {
         var ids = canonical.ToHashSet();
         var frontier = ids.ToList();
@@ -421,9 +437,14 @@ public static class BankSubjectScrub
                 .Where(p => p.LicenseId == licenseId
                     && p.MergedIntoId != null
                     && targets.Contains(p.MergedIntoId.Value))
-                .Select(p => p.Id)
+                .Select(p => new { p.Id, p.CreatedByShopper, p.Platform, p.IdentityKey })
                 .ToListAsync(ct);
-            frontier = copies.Where(ids.Add).ToList();
+            frontier = copies
+                .Where(c => allowedProvisional is null || !c.CreatedByShopper
+                    || allowedProvisional.Contains((c.Platform, c.IdentityKey)))
+                .Select(c => c.Id)
+                .Where(ids.Add)
+                .ToList();
         }
         return ids;
     }
