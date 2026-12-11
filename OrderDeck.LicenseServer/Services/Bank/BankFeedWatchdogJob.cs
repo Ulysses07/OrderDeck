@@ -22,8 +22,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// çekimde temizlenir; kalıcıysa bayatlık kolu yakalar).</item>
 /// </list>
 /// <para><b>Günde bir (Karar 8).</b> "Aynı durum" = lisans × neden. Son gönderimi <see cref="BankFeedAlert"/> tablosunda tutulur
-/// (kalıcı: deploy ve yeniden başlatma sıfırlamaz); son gönderimden <see cref="RepeatAfter"/> geçmeden (tam 24 saatte gider) aynı
-/// neden yeniden yazılmaz, yeni doğan neden hemen gider. Durum düzelince satır kalır, "düzeldi" e-postası yok.</para>
+/// (kalıcı: deploy ve yeniden başlatma sıfırlamaz); son gönderimden <see cref="RepeatAfter"/> eksi <see cref="RepeatSlack"/>
+/// (23,5 saat) geçmeden aynı neden yeniden yazılmaz, yeni doğan neden hemen gider. Pay (kontrolcü kararı 15): işaret koşunun
+/// başındaki an, Hangfire ertesi günün koşusunu birkaç saniye erken başlatabilir; pay olmasa uyarı bir saat kayar (25 saat) ve saat
+/// sürekli ileri kayardı. Pay saatlik takvimin yarısı: 24. saatin koşusu gider, 23,5 saatten önce ikinci uyarı gitmez. Durum
+/// düzelince satır kalır, "düzeldi" e-postası yok.</para>
 /// <para><b>Teslimi şart</b> (<see cref="AdminJobAlerts.SendOrThrowAsync"/>; <c>DataDestructionDigestJob</c> deseni). Koşu başına tek
 /// e-posta; işaretler gönderimden SONRA yazılır. Gönderim düşerse (SMTP hatası, <c>Admin:AlertEmail</c> boş) işaret yazılmaz, iş
 /// Failed, sonraki saat yeniden dener: tek bir SMTP hatası uyarıyı 24 saat susturmaz. E-posta gidip işaret yazılamazsa sonraki koşu
@@ -46,8 +49,13 @@ public sealed class BankFeedWatchdogJob(LicenseDbContext db, BankTransferReader 
 
     public const string Subject = "[OrderDeck] Banka beslemesi uyarısı";
 
-    /// <summary>Aynı lisans ve neden için iki e-posta arasındaki en kısa süre.</summary>
+    /// <summary>Aynı lisans ve neden için tekrar periyodu (günde bir); en kısa aralık bundan <see cref="RepeatSlack"/> kadar
+    /// azdır.</summary>
     public static readonly TimeSpan RepeatAfter = TimeSpan.FromHours(24);
+
+    /// <summary>Tekrar eşiğinin payı: saatlik takvimin (<see cref="Cron"/>) yarısı. Ertesi günün birkaç saniye erken başlayan
+    /// koşusu da uyarıyı gönderir; aynı durum için 23,5 saatten önce ikinci uyarı gitmez.</summary>
+    private static readonly TimeSpan RepeatSlack = TimeSpan.FromMinutes(30);
 
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
@@ -70,7 +78,7 @@ public sealed class BankFeedWatchdogJob(LicenseDbContext db, BankTransferReader 
             .ToDictionary(c => c.LicenseId, c => (c.Status, c.LastError));
         // İzlenerek okunur: vadesi gelen nedenin satırı gönderimden sonra güncellenir.
         var marks = await db.BankFeedAlerts.Where(a => licenseIds.Contains(a.LicenseId)).ToListAsync(ct);
-        var dueBefore = now - RepeatAfter;
+        var dueBefore = now - RepeatAfter + RepeatSlack;
 
         var lines = new List<string>();
         var sent = new List<(Guid LicenseId, BankFeedAlertReason Reason)>();

@@ -240,7 +240,7 @@ public sealed class BankFeedWatchdogJobTests
         (await RunAtAsync(T0.AddHours(23))).Should().Be(0);
         email.Sent.Should().HaveCount(2);
 
-        // Tam t0+24 sa: stale yeniden gider (sınır dahil); stuck'ın 24 saati dolmadı.
+        // Tam t0+24 sa: stale yeniden gider; stuck'ın 23 saati 23,5 saatlik en kısa aralığı doldurmadı.
         (await RunAtAsync(T0.AddHours(24))).Should().Be(1);
         email.Sent.Should().HaveCount(3);
         email.Sent.Where(m => m.PlainBody.Contains($"lisans {license:D}: stale ·")).Should().HaveCount(2);
@@ -249,6 +249,48 @@ public sealed class BankFeedWatchdogJobTests
             [BankFeedAlertReason.Stale] = T0.AddHours(24),
             [BankFeedAlertReason.Stuck] = T0.AddHours(1),
         });
+    }
+
+    [Fact]
+    public async Task Tekrar_uyari_birkac_saniye_erken_baslayan_24_saat_kosusunda_gider_23_5_saatten_once_gitmez()
+    {
+        // Hangfire koşuyu tam :12:00.000'da başlatmaz: işaret koşunun başındaki an, ertesi günün koşusu birkaç saniye erken
+        // başlayabilir. Pay olmadan uyarı bir saat kayar (25 saat) ve saat sürekli ileri kayardı (kontrolcü kararı 15).
+        var root = new InMemoryDatabaseRoot();
+        Guid license;
+        await using (var seed = NewDb(root))
+            license = await AddLicenseAsync(seed, lastPolled: null);
+        var email = new TestEmailSender();
+
+        async Task<int> RunAtAsync(DateTimeOffset at)
+        {
+            await using var db = NewDb(root);
+            return await Job(db, email, new FixedClock(at)).RunAsync();
+        }
+
+        async Task<DateTimeOffset> StaleMarkAsync()
+        {
+            await using var db = NewDb(root);
+            return (await db.BankFeedAlerts.AsNoTracking()
+                .SingleAsync(a => a.LicenseId == license && a.Reason == BankFeedAlertReason.Stale)).LastSentAt;
+        }
+
+        (await RunAtAsync(T0.AddSeconds(4))).Should().Be(1, "ilk koşu birkaç saniye geç başladı");
+
+        // 23 saat ve 23,5 saatin hemen öncesi: aynı durum için ikinci uyarı yok (§14 "günde bir kez").
+        (await RunAtAsync(T0.AddHours(23))).Should().Be(0);
+        (await RunAtAsync(T0.AddHours(23).AddMinutes(30).AddSeconds(3))).Should().Be(0, "23,5 saat dolmadı");
+        email.Sent.Should().ContainSingle();
+
+        // Ertesi günün koşusu ilkinden birkaç saniye erken başlar: yine de gider.
+        var nextDay = T0.AddHours(24).AddSeconds(-2);
+        (await RunAtAsync(nextDay)).Should().Be(1, "24. saatin koşusu birkaç saniye erken başlasa da gider");
+        email.Sent.Should().HaveCount(2);
+        (await StaleMarkAsync()).Should().Be(nextDay);
+
+        // Saat kaymaz: bir sonraki günün yine birkaç saniye erken başlayan koşusu da gider.
+        (await RunAtAsync(nextDay.AddHours(24).AddSeconds(-3))).Should().Be(1);
+        email.Sent.Should().HaveCount(3);
     }
 
     [Fact]
