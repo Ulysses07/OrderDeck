@@ -1082,35 +1082,68 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
             }
 
             // Her kovadan olay: ilk sorunun uyumu, çelişkisi, yanıtsızı ve anahtarsız sorusu; "Evet"in kolları; reeval kovaları.
+            // Kova başına hareket sayısı farklı: her sayaç (ve iki doğru / yanlış / boş üçlüsünün her değeri) ayrı bir sayı
+            // gösterir, görünümde iki sayacın yeri değişse test yakalar (aşağıdaki ön koşul). Yorumdaki sayılar beklenen değerdir.
             var seed = new DecisionSeed(lic);
+            void Times(int n, Action<Guid> chain)
+            {
+                for (var i = 0; i < n; i++) chain(Guid.NewGuid());
+            }
+            // Uyum 4 (otomatik olurdu 1).
             seed.Evaluated(marked.Id, "awaiting", customer.Id, wouldAuto: true, orderSet: true);
             seed.Confirmed(marked.Id, "proposal", orderSet: true);
-            var declined = Guid.NewGuid();
-            seed.Evaluated(declined, "awaiting", customer.Id, wouldAuto: true, orderSet: false);
-            seed.Simple(BankDecisionActions.Declined, declined);
-            seed.Evaluated(Guid.NewGuid(), "awaiting", customer.Id, wouldAuto: false);
-            var unknown = Guid.NewGuid();
-            seed.Evaluated(unknown, decision: null, customer.Id);
-            seed.Confirmed(unknown, "proposal");
-            foreach (var kind in new[] { "other-customer", "candidate", "manual", "receipt-approve", "receipt-link" })
-                seed.Confirmed(Guid.NewGuid(), kind, confirmsProposal: false, orderSet: false);
-            seed.Simple(BankDecisionActions.ReceiptClosed, Guid.NewGuid());
-            seed.Simple(BankDecisionActions.Dismissed, Guid.NewGuid());
-            seed.Reverted(Guid.NewGuid(), "revert");
-            seed.Reverted(Guid.NewGuid(), "unlink");
-            foreach (var after in new Action<Guid>[]
-                     {
-                         tx => seed.Confirmed(tx, "proposal"),
-                         tx => seed.Confirmed(tx, "other-customer", confirmsProposal: false),
-                         tx => seed.Simple(BankDecisionActions.ReceiptClosed, tx),
-                         tx => seed.Simple(BankDecisionActions.Declined, tx),
-                         tx => seed.Simple(BankDecisionActions.Dismissed, tx),
-                     })
+            Times(3, tx =>
             {
-                var tx = Guid.NewGuid();
-                seed.Reevaluated(tx);
-                after(tx);
-            }
+                seed.Evaluated(tx, "awaiting", customer.Id, wouldAuto: false, orderSet: true);
+                seed.Confirmed(tx, "proposal", orderSet: false);
+            });
+            // Çelişki ("Hayır") 5 (otomatik olurdu 2).
+            Times(2, tx =>
+            {
+                seed.Evaluated(tx, "awaiting", customer.Id, wouldAuto: true, orderSet: false);
+                seed.Simple(BankDecisionActions.Declined, tx);
+            });
+            Times(3, tx =>
+            {
+                seed.Evaluated(tx, "awaiting", customer.Id, wouldAuto: false, orderSet: null);
+                seed.Simple(BankDecisionActions.Declined, tx);
+            });
+            // Yanıtsız 9 (otomatik değeri yanlış 2, boş 7).
+            Times(2, tx => seed.Evaluated(tx, "awaiting", customer.Id, wouldAuto: false, orderSet: null));
+            Times(7, tx => seed.Evaluated(tx, "awaiting", customer.Id, wouldAuto: null, orderSet: false));
+            // Anahtarsız soru 7: kararlı 6 (uyum bilinmiyor), kararsız 1.
+            Times(6, tx =>
+            {
+                seed.Evaluated(tx, decision: null, customer.Id);
+                seed.Confirmed(tx, "proposal");
+            });
+            seed.Evaluated(Guid.NewGuid(), decision: null, customer.Id);
+            // Sorusuz kararlar: "Evet"in kolları, dekont kolları, "Hayır", "Müşteri ödemesi değil", geri al ve bağ kaldırma.
+            Times(15, tx => seed.Confirmed(tx, "proposal"));
+            Times(10, tx => seed.Confirmed(tx, "other-customer", confirmsProposal: false, orderSet: true));
+            Times(11, tx => seed.Confirmed(tx, "candidate", confirmsProposal: false, orderSet: false));
+            Times(12, tx => seed.Confirmed(tx, "manual", confirmsProposal: false));
+            Times(13, tx => seed.Confirmed(tx, "receipt-approve", confirmsProposal: false));
+            Times(14, tx => seed.Confirmed(tx, "receipt-link", confirmsProposal: false, orderSet: true));
+            Times(15, tx => seed.Simple(BankDecisionActions.ReceiptClosed, tx));
+            Times(21, tx => seed.Simple(BankDecisionActions.Declined, tx));
+            Times(16, tx => seed.Simple(BankDecisionActions.Dismissed, tx));
+            Times(17, tx => seed.Reverted(tx, "revert"));
+            Times(19, tx => seed.Reverted(tx, "unlink"));
+            // Reeval kovaları (yeniden sorulan 20 + 21 + 22 + 23 + 24).
+            foreach (var (n, after) in new (int, Action<Guid>)[]
+                     {
+                         (20, tx => seed.Confirmed(tx, "proposal")),
+                         (21, tx => seed.Confirmed(tx, "other-customer", confirmsProposal: false)),
+                         (22, tx => seed.Simple(BankDecisionActions.ReceiptClosed, tx)),
+                         (23, tx => seed.Simple(BankDecisionActions.Declined, tx)),
+                         (24, tx => seed.Simple(BankDecisionActions.Dismissed, tx)),
+                     })
+                Times(n, tx =>
+                {
+                    seed.Reevaluated(tx);
+                    after(tx);
+                });
             seed.Evaluated(Guid.NewGuid(), "awaiting", customer.Id, ruleVersion: 2);
             db.BankDecisionEvents.AddRange(seed.Events);
             await db.SaveChangesAsync();
@@ -1119,7 +1152,11 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
                 .ComputeAsync(lic, IndexModel.WindowDays, DateTimeOffset.UtcNow, CancellationToken.None);
         }
         var version1 = expected.Versions.Should().ContainSingle(v => v.RuleVersion == 1).Subject;
-        CountersOf(version1).Values.Should().OnlyContain(n => n > 0, "tohum her kovadan olay içerir");
+        CountersOf(version1).Values.Should().OnlyContain(n => n > 0, "tohum her kovadan olay içerir")
+            .And.OnlyHaveUniqueItems("iki sayacın görünümde yer değiştirmesi ancak değerleri farklıysa yakalanır");
+        foreach (var tri in new[] { version1.EvaluatedOrderSet, version1.ConfirmedOrderSet })
+            new[] { tri.True, tri.False, tri.Empty }.Should().OnlyHaveUniqueItems("üçlünün değerleri de birbirinden farklı");
+        version1.EvaluatedOrderSet.Should().NotBe(version1.ConfirmedOrderSet, "iki üçlünün yeri değişse de yakalanır");
         expected.DecisionLayer.Should().Equal(new BankDecisionLayerCount[]
         {
             new(PaymentMatchDecision.Awaiting, 2), new(PaymentMatchDecision.Approved, 1), new(PaymentMatchDecision.Dismissed, 1),
