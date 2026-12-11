@@ -194,7 +194,7 @@ public sealed class BankFeedWatchdogJobTests
     }
 
     [Fact]
-    public async Task Ayni_lisans_ve_neden_24_saat_icinde_ikinci_kez_gitmez_suresi_gecince_gider_yeni_neden_hemen_gider()
+    public async Task Ayni_lisans_ve_neden_23_5_saat_icinde_ikinci_kez_gitmez_suresi_gecince_gider_yeni_neden_hemen_gider()
     {
         // Her adım yeni bağlam ve yeni iş örneği: yeniden başlatma ve deploy tekilleştirmeyi sıfırlamaz, durum yalnız tabloda.
         var root = new InMemoryDatabaseRoot();
@@ -291,6 +291,27 @@ public sealed class BankFeedWatchdogJobTests
         // Saat kaymaz: bir sonraki günün yine birkaç saniye erken başlayan koşusu da gider.
         (await RunAtAsync(nextDay.AddHours(24).AddSeconds(-3))).Should().Be(1);
         email.Sent.Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task Tekrar_esigi_sinir_dahil_tam_23_5_saatte_gider()
+    {
+        // Eşik LastSentAt <= now − RepeatAfter + RepeatSlack: tam 23,5 saatte gider (sınır dahil), bir saniye öncesinde gitmez.
+        var root = new InMemoryDatabaseRoot();
+        await using (var seed = NewDb(root))
+            await AddLicenseAsync(seed, lastPolled: null);
+        var email = new TestEmailSender();
+
+        async Task<int> RunAtAsync(DateTimeOffset at)
+        {
+            await using var db = NewDb(root);
+            return await Job(db, email, new FixedClock(at)).RunAsync();
+        }
+
+        (await RunAtAsync(T0)).Should().Be(1);
+        (await RunAtAsync(T0.AddHours(23.5).AddSeconds(-1))).Should().Be(0, "sınırın bir saniye öncesi");
+        (await RunAtAsync(T0.AddHours(23.5))).Should().Be(1, "tam 23,5 saat: sınır dahil");
+        email.Sent.Should().HaveCount(2);
     }
 
     [Fact]
