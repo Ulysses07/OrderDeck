@@ -871,6 +871,8 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         var shopperPayment = (await BankPaymentsAsync(viaShopper.Id)).Single();
         var customerPayment = (await BankPaymentsAsync(viaCustomer.Id)).Single();
         (shopperPayment.ShopperId, customerPayment.ShopperId).Should().Be(((Guid?)shopper, (Guid?)null), "ön koşul");
+        var bankPushes = PushesFor(shopperPayment.Id).Count;
+        bankPushes.Should().Be(1, "ön koşul: Evet'in push'u");
         var receiptPushes = PushesFor(receipt.Id).Count;
 
         await RevertOkAsync(tenant.Client, viaShopper.Id, RevertBody("wrong-customer", 2));
@@ -881,7 +883,7 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         (await LabelsAsync(shopperConversation)).Should().Equal(new[] { label }, "boşaltılmadan önceki shopper telefonuyla");
         (await LabelsAsync(customerConversation)).Should().Equal(new[] { label }, "shopper'sız: asıl kaydın telefonuyla");
         (await LabelsAsync(receiptConversation)).Should().BeEmpty("Evet dekontu reddedilmez: etiket yok");
-        PushesFor(shopperPayment.Id).Should().BeEmpty("banka satırının geri almasında push yok");
+        PushesFor(shopperPayment.Id).Should().HaveCount(bankPushes, "banka satırının geri almasında push yok");
         PushesFor(customerPayment.Id).Should().BeEmpty();
         PushesFor(receipt.Id).Should().HaveCount(receiptPushes, "Evet dekontunun geri almasında push yok");
         _factory.Push.SentToShoppers

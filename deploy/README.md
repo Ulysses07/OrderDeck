@@ -799,6 +799,35 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > Pilottan sonra S3d öncesine dönülmez: geri alınmış ödemenin siparişi
 > kargoda kalırdı.
 
+> **UYARI — Banka Faz 2 S3c tabanı (bildirimler, bekçi ve ölçüm, spec
+> 2026-10-10 §6, §10, §11.4, §14).** S3c göçü (`BankFeedAlertsS3c`) yalnız
+> `BankFeedAlerts` tablosunu ekler. Otomatik geri alma (yukarıdaki workflow)
+> önceki imajı çalıştırır, göç kalır; göçün `Down`'u kullanılmaz.
+>
+> Pencerede önceki imaj:
+> - `BankFeedAlerts`'ı bilmez (okumaz, yazmaz).
+> - Hangfire `bank-feed-watchdog` işinin tipini yükleyemez, "can't be
+>   scheduled" logu yazar (ölümcül değil). Uzun pencerede Hangfire yinelenen
+>   işi denemelerden sonra devre dışı bırakabilir ve kuyrukta kalmış tek bir
+>   örnek Failed olur. S3c yeniden yayınlanınca açılıştaki `AddOrUpdate` işi
+>   yeniden kaydeder; PR gövdesinin D2 ve D4b'si yeniden koşulur. S3c kalıcı
+>   geri çekilirse iş panodan ya da `RemoveIfExists` ile silinir.
+> - "Yeni dekont" bildirimleri yeniden ad, tutar ve uyarı kodu taşır (KVKK
+>   karar 9 pencerede geri döner).
+> - Havale bildirimleri ve banka onayının shopper push'u durur; shopper
+>   listesi banka satırının referansını yeniden döndürür (prod'da sorular
+>   açık lisans ve banka satırı yok).
+> - Pencerede yazılan `Evaluated`/`Reevaluated` ve `Confirmed` olayları yeni
+>   anahtarları (`decision`, `confirmsProposal`) taşımaz. Ölçüm kutusunda:
+>   anahtarsız `Evaluated` sorulan yerine "bilinmiyor"da (`AskedUnknown`) görünür,
+>   önerili hareketin kararları uyum ya da çelişkide değil `AgreementUnknown`'dadır;
+>   anahtarsız `Confirmed` türüne göre (Evet, Başka müşteri, dekont) olağan
+>   sayılır, yalnız uyum hükmü `AgreementUnknown`'a düşer; `Reevaluated`
+>   anahtara bakılmadan "yeniden sorulan"da olağan sayılır.
+>
+> Pencere sayımı (salt okunur, S3c yeniden yayınlanmadan önce koşulur):
+> `SELECT Action, COUNT(*) FROM BankDecisionEvents WHERE CreatedAt >= '<geri alma anı>' AND Action IN ('Evaluated', 'Reevaluated', 'Confirmed') GROUP BY Action`
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık
@@ -838,7 +867,10 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > - yönetici 2FA'sı: pilotu mu yalnız otomatik onayı mı bekleteceği sahip
 >   kararı;
 > - pilot yayıncının veri sorumlusu profili dolu (banka modülü profilsiz
->   açılmaz).
+>   açılmaz);
+> - `Admin__AlertEmail` dolu (bekçinin pilot kapısı: `bank-feed-watchdog`
+>   uyarıyı teslimi şart yolda gönderir; boşken uyarı olursa iş Failed,
+>   e-posta gitmez).
 >
 > Pilottan önce bilgi ölçümü (kapı değil, pilotu bekletmez; spec §14): kargo
 > kümesi ölçümü, istek anı son 30 güne ve mod On'dan sonraya düşen isteklerin
@@ -1150,8 +1182,8 @@ veritabanıyla açtıktan sonra, kullanıcılara açmadan önce:
    ~03:00 UTC'si; gün içinde elle alınıp aynı adı ezen kopyada R2 nesnesinin zamanı,
    `aws s3 ls`).
 2. **Banka çekimi açılmadan önce.** İlk açılış `.env`'de `OrderDeck__Bank__HashKey` satırı
-   OLMADAN yapılır: banka modülü kapalı açılır, `obifin-poll`, `obifin-accounts` ve
-   `bank-match-sweep` zamanlanmaz (kayıtlıysa kaldırılır). Aşağıdaki admin/obifin eylemleri
+   OLMADAN yapılır: banka modülü kapalı açılır, `obifin-poll`, `obifin-accounts`,
+   `bank-match-sweep` ve `bank-feed-watchdog` zamanlanmaz (kayıtlıysa kaldırılır). Aşağıdaki admin/obifin eylemleri
    modül kapalıyken de çalışır.
    - **Yöneticinin durdurduğu bağlantıları yeniden durdurun.** "Durdur"un veritabanı
      dışında izi yoktur: imha kaydına girmez, e-posta gitmez, yalnız aynı veritabanındaki

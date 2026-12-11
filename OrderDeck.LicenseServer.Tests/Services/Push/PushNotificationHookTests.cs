@@ -55,6 +55,7 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
     {
         var (client, customerId, licenseId) = await SetupAsync();
         _factory.Push.Clear();
+        var payer = $"payer-{Guid.NewGuid():N}";
 
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/payments/sync",
@@ -62,7 +63,7 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
             {
                 payments = new[]
                 {
-                    new { id = Guid.NewGuid(), payerName = "Ali Veli", amount = 250m,
+                    new { id = Guid.NewGuid(), payerName = payer, amount = 250m,
                           paidAt = DateTimeOffset.UtcNow, referansNo = "REF-PUSH-1",
                           pdfHash = (string?)null }
                 }
@@ -73,8 +74,12 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
         var n = _factory.Push.Sent[0];
         n.CustomerId.Should().Be(customerId);
         n.Title.Should().Be("Yeni dekont");
-        n.Body.Should().Contain("Ali Veli").And.Contain("250");
-        n.Data!["type"].Should().Be("payment");
+        // KVKK karar 9: gövde yalnız sayı; ödeyen adı ve tutar kilit ekranına ve FCM'ye gitmez.
+        n.Body.Should().Be("1 yeni dekont");
+        n.Body.Should().NotContain(payer).And.NotContain("250");
+        n.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "licenseId", "count" });
+        n.Data["type"].Should().Be("payment");
+        n.Data["licenseId"].Should().Be(licenseId.ToString());
         n.Data["count"].Should().Be("1");
     }
 
@@ -83,6 +88,7 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
     {
         var (client, _, licenseId) = await SetupAsync();
         _factory.Push.Clear();
+        var payers = Enumerable.Range(0, 3).Select(_ => $"payer-{Guid.NewGuid():N}").ToArray();
 
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/payments/sync",
@@ -90,19 +96,27 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
             {
                 payments = new[]
                 {
-                    new { id = Guid.NewGuid(), payerName = "A", amount = 100m,
+                    new { id = Guid.NewGuid(), payerName = payers[0], amount = 100m,
                           paidAt = DateTimeOffset.UtcNow, referansNo = "REF-AGG-1", pdfHash = (string?)null },
-                    new { id = Guid.NewGuid(), payerName = "B", amount = 200m,
+                    new { id = Guid.NewGuid(), payerName = payers[1], amount = 200m,
                           paidAt = DateTimeOffset.UtcNow, referansNo = "REF-AGG-2", pdfHash = (string?)null },
-                    new { id = Guid.NewGuid(), payerName = "C", amount = 300m,
+                    new { id = Guid.NewGuid(), payerName = payers[2], amount = 300m,
                           paidAt = DateTimeOffset.UtcNow, referansNo = "REF-AGG-3", pdfHash = (string?)null }
                 }
             });
         resp.EnsureSuccessStatusCode();
 
         _factory.Push.Sent.Should().HaveCount(1, "batch is aggregated to a single push");
-        _factory.Push.Sent[0].Body.Should().Contain("3").And.Contain("600");
-        _factory.Push.Sent[0].Data!["count"].Should().Be("3");
+        var n = _factory.Push.Sent[0];
+        n.Title.Should().Be("Yeni dekont");
+        // KVKK karar 9: gövde yalnız sayı; ödeyen adları, tutarlar ve toplam yok.
+        n.Body.Should().Be("3 yeni dekont");
+        foreach (var payer in payers) n.Body.Should().NotContain(payer);
+        n.Body.Should().NotContain("100").And.NotContain("200").And.NotContain("300").And.NotContain("600");
+        n.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "licenseId", "count" });
+        n.Data["type"].Should().Be("payment");
+        n.Data["licenseId"].Should().Be(licenseId.ToString());
+        n.Data["count"].Should().Be("3");
     }
 
     [Fact]

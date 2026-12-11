@@ -90,6 +90,72 @@
     </div></div>
 }
 
+@if (Model.Decisions is { } decisions)
+{
+    @* Karar katmanı (S3c; tasarım §4.5, §11.4): satır sayısı sürümsüz ve hareketin anına göre; sayaçlar karar olaylarından,
+       olayın RuleVersion'ına göre. Yalnız sayı: ad, açıklama, IBAN yok. Eşik, "pencere başladı" ya da yeşil işaret yok; tek not
+       BankDecisionMetrics.WindowNote (Karar 9 f). *@
+    <div class="card mb-3" data-box="decisions"><div class="card-body">
+        <h2 class="h6 card-title">Karar katmanı ve onay sayaçları (son @IndexModel.WindowDays gün)</h2>
+        <div class="small mb-2">Karar katmanındaki satırlar <span class="text-muted">(hareketin anına göre, sürümsüz)</span>:
+            @if (decisions.DecisionLayer.Count == 0)
+            {
+                <span class="text-muted">satır yok</span>
+            }
+            @foreach (var d in decisions.DecisionLayer)
+            {
+                <span class="badge bg-light text-dark border me-1">@d.Decision <span data-decision="@d.Decision.ToString().ToLowerInvariant()">@d.Count</span></span>
+            }
+        </div>
+        @if (decisions.Versions.Count == 0)
+        {
+            <div class="small text-muted" data-empty="decisions">Bu lisansta son @IndexModel.WindowDays günde karar olayı yok.</div>
+        }
+        @foreach (var v in decisions.Versions)
+        {
+            <div class="border-top pt-2 mt-2" data-rule-version="@v.RuleVersion">
+                <h3 class="h6">RuleVersion @v.RuleVersion <small class="text-muted">olayın anına göre</small></h3>
+                <div class="row small">
+                    <div class="col-md-3">
+                        Sorulan: <b data-counter="asked">@v.Asked</b><br />
+                        Sorulan mı bilinmiyor (anahtarsız): <span data-counter="asked-unknown">@v.AskedUnknown</span><br />
+                        Yeniden sorulan: <span data-counter="reasked">@v.Reasked</span><br />
+                        Otomatik olurdu / olmazdı (sorulanda): <span data-counter="would-auto">@v.WouldAuto</span> / <span data-counter="would-not-auto">@v.WouldNotAuto</span>
+                    </div>
+                    <div class="col-md-3">
+                        Evet: <b data-counter="yes">@v.Yes</b><br />
+                        Başka müşteri: <b data-counter="other">@v.OtherCustomer</b>
+                        <span class="text-muted">(öneri varken <span data-counter="other-with-proposal">@v.OtherWithProposal</span>, aday <span data-counter="other-candidate">@v.OtherCandidate</span>, elle <span data-counter="other-manual">@v.OtherManual</span>)</span><br />
+                        Dekontu onayla: <span data-counter="receipt-approve">@v.ReceiptApprove</span> · dekonta bağla: <span data-counter="receipt-link">@v.ReceiptLink</span> · dekontla kapandı: <span data-counter="receipt-closed">@v.ReceiptClosed</span>
+                    </div>
+                    <div class="col-md-3">
+                        Hayır: <b data-counter="declined">@v.Declined</b><br />
+                        Müşteri ödemesi değil: <b data-counter="dismissed">@v.Dismissed</b><br />
+                        Geri al: <span data-counter="reverted">@v.Reverted</span> · bağ kaldırma: <span data-counter="unlinked">@v.Unlinked</span>
+                    </div>
+                    <div class="col-md-3">
+                        İlk soru — uyum: <b data-counter="agreement">@v.Agreement</b> · çelişki: <b data-counter="contradiction">@v.Contradiction</b><br />
+                        Uyum bilinmiyor: <span data-counter="agreement-unknown">@v.AgreementUnknown</span> · yanıtsız: <span data-counter="unanswered">@v.Unanswered</span><br />
+                        "Otomatik olurdu" alt kümesi — uyum: <span data-counter="auto-agreement">@v.AutoAgreement</span> · çelişki: <span data-counter="auto-contradiction">@v.AutoContradiction</span>
+                    </div>
+                </div>
+                <div class="small mt-1">Yeniden sorulduktan sonra
+                    <span class="text-muted">(ana sayaçlara girmez)</span>: Evet <span data-counter="reeval-yes">@v.ReevalYes</span>
+                    · başka müşteri <span data-counter="reeval-other">@v.ReevalOther</span>
+                    · dekont <span data-counter="reeval-receipt">@v.ReevalReceipt</span>
+                    · Hayır <span data-counter="reeval-declined">@v.ReevalDeclined</span>
+                    · müşteri ödemesi değil <span data-counter="reeval-dismissed">@v.ReevalDismissed</span>
+                </div>
+                <div class="small mt-1">Sipariş kümesi kargoya bağlanabilir mi — ilk değerlendirmede (sorulan):
+                    <span data-order-set="evaluated">doğru @v.EvaluatedOrderSet.True · yanlış @v.EvaluatedOrderSet.False · boş @v.EvaluatedOrderSet.Empty</span>;
+                    "Evet"te insanın seçtiği küme: <span data-order-set="confirmed">doğru @v.ConfirmedOrderSet.True · yanlış @v.ConfirmedOrderSet.False · boş @v.ConfirmedOrderSet.Empty</span>
+                </div>
+            </div>
+        }
+        <div class="small text-muted mt-2" data-note="window">@BankDecisionMetrics.WindowNote</div>
+    </div></div>
+}
+
 @if (Model.LicenseId != Guid.Empty)
 {
     @* Elle eşle kutusu müşteri aramasıdır (wwwroot/js/banka-eslestirme.js; CSP script-src 'self', satır içi script yok).

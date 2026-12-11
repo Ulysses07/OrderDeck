@@ -140,8 +140,9 @@ public enum BankEvaluationOutcome
 /// kümesi, Karar 9; öneri yoksa boş), öbürlerinde bunlar boş, satırın önerisi dolu olsa da: Karar 9'un "öneri varken dolu" kuralı
 /// yalnız kuralı hesaplayan dallarda geçerlidir (<c>ClosedByReceipt</c>, (5)'in <c>Unmatched</c>'i ve <c>Excluded</c> soru değildir,
 /// "Evet" ve kart yoktur). Olayı okuyan ölçüm <c>WpfCustomerId</c> doluysa <c>OrderSetReliable</c>'ın da dolu olduğunu varsaymaz.
-/// <c>DetailsJson</c> <c>{expectations:[{id, version, remaining}],
-/// requested, receiptPaymentId, gapId}</c>: <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
+/// <c>DetailsJson</c> <c>{decision, expectations:[{id, version, remaining}],
+/// requested, receiptPaymentId, gapId}</c>: <c>decision</c> satırın vardığı karar, küçük harf (S3c planı Karar 9 c; ölçümün soru
+/// nüfusu; <c>Reevaluated</c>'da hep <c>awaiting</c>); <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
 /// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
 /// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c> yeniden
 /// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz; o yolda plan
@@ -231,18 +232,21 @@ public enum BankEvaluationOutcome
 /// ayarıyla), adımlar <see cref="PaymentShipmentSteps.AddAsync"/> ile (Karar 25): ödeme × müşteri satırı başına, hepsi aynı nedenle;
 /// neden yoksa <c>Waiting</c> (koşucu kendiliğinden bağlar), varsa <c>NeedsDecision</c>; donmuş küme seçilen kira kayıtlarından;
 /// kümesiz onayda siparişsiz adım; (7) <c>Confirmed</c> olayı (aktör, personel, yüzey, hareket, ödeme, tek seçimde beklenti, müşteri,
-/// istek kimliği; <c>OrderSetReliable</c> insanın seçtiği kümenin değeri, S3d Karar 5; <c>DetailsJson</c> Karar 26 ve S3d Karar 27:
-/// <c>{decision, decisionRevision, kind, reeval, memoryId, learnedFrom, expectations[{id, version, amount}], amount, shippingReason,
-/// shrunk[{id, amount, dropped}], difference}</c>: doğum nedeni küçük harf, kendiliğinden bağlanan küçülmüş kayıtlar, fazla ödemeli
+/// istek kimliği; <c>OrderSetReliable</c> insanın seçtiği kümenin değeri, S3d Karar 5; <c>DetailsJson</c> Karar 26, S3d Karar 27 ve
+/// S3c Karar 9 c: <c>{decision, decisionRevision, kind, reeval, confirmsProposal, memoryId, learnedFrom, expectations[{id, version,
+/// amount}], amount, shippingReason, shrunk[{id, amount, dropped}], difference}</c>: <c>confirmsProposal</c> seçilen kişi kişi
+/// düzeyinde önerinin kişisi mi (önerisiz satırda yanlış), doğum nedeni küçük harf, kendiliğinden bağlanan küçülmüş kayıtlar, fazla ödemeli
 /// <c>OrdersChanged</c>'ın farkı, boşlar da yazılır; tür öneri onayı <c>proposal</c>, öneri varken başka müşteri
 /// <c>other-customer</c>, önerisiz soruda adaylardan <c>candidate</c>, öbürü <c>manual</c>). Jeton çakışmasında iskelet izleyiciyi
 /// boşaltıp baştan kurar (§4.1: "yeniden yükle, deltayı ekle" yok). Commit'ten
 /// sonra, yalnız yeni yazımda (<see cref="BankDecisionReply.Replayed"/> yanlış): <c>PaymentApproved</c> etiketi (shopper'ın telefonu,
-/// shopper'sız satırda asıl kaydın; <see cref="PaymentDecisionEffects.LabelAsync"/>), "Evet" çift öğrettiyse ya da tazelediyse aynı
-/// özetin eşleşmeyen satırlarının yeniden değerlendirmesi (Karar 24) ve nedensiz (<c>Waiting</c>) kargo adımlarının (tahsisin
+/// shopper'sız satırda asıl kaydın; <see cref="PaymentDecisionEffects.LabelAsync"/>), banka satırının shopper'ına onay push'u
+/// ("Ödemen alındı.", data <c>{type=payment-approved, source=bank, paymentId, licenseId}</c>; tasarım §10, S3c planı Karar 3:
+/// <see cref="PaymentDecisionEffects.NotifyShopperAsync"/>, metin ödemenin kaynağından), "Evet" çift öğrettiyse ya da tazelediyse
+/// aynı özetin eşleşmeyen satırlarının yeniden değerlendirmesi (Karar 24) ve nedensiz (<c>Waiting</c>) kargo adımlarının (tahsisin
 /// kaldırdığı <c>Shortage</c> sorusundan <c>Waiting</c>'e dönenler dahil) koşucuya kuyruklanması (<see cref="ShippingStepTrigger"/>;
-/// S3d planı Görev 7, Karar 7: kuyruğa alınamazsa log, karar kalır, 5 dakikalık iş telafi eder); push (S3c) ve
-/// <c>PaymentMatchReconcileJob</c> yok.
+/// S3d planı Görev 7, Karar 7: kuyruğa alınamazsa log, karar kalır, 5 dakikalık iş telafi eder); <c>PaymentMatchReconcileJob</c>
+/// yok.
 /// <c>payments/since</c> banka satırını süzmez (§8).</para>
 /// <para><b>"Evet"in dekont kolları (tasarım §4.4 "Evet" sayfası; S3b planı Görev 9, Karar 10 ve Görev 9 eki K-9a).</b> İstek dekont
 /// taşıyorsa (<c>receiptPaymentId</c>) dekontun ekranda görülen hâlini de taşır (<c>receiptStatus</c>: <c>requests</c>'in gösterdiği
@@ -623,8 +627,9 @@ public sealed class BankPaymentDecisionService(
     /// (<c>Approved</c>), IBAN çifti ve IBAN durumu, tahsis ve kayıt jetonları, kargo adımları ve <c>Confirmed</c> olayı tek
     /// SaveChanges'te; "Bu dekontun havalesi"nde <c>ClosedByReceipt</c>, gap kapanışı, gölge IBAN ve olay. Yalnız <c>Awaiting</c> ya da
     /// <c>Unmatched</c>'ten, dekontsuz satırda. Commit'ten sonra (yalnız yeni yazımda, <see cref="BankDecisionReply.Replayed"/>
-    /// yanlışken) etiket, dekont onayında push, aynı özetin eşleşmeyen satırlarının yeniden değerlendirmesi ve nedensiz kargo
-    /// adımlarının koşucu tetiği (S3d Karar 7); banka satırına push ve gölge bağdaştırma işi yok.</summary>
+    /// yanlışken) etiket, onaylanan ödemenin shopper push'u (metin kaynağından: banka satırında "Ödemen alındı.", dekont onayında
+    /// dekontunki; S3c Karar 3), aynı özetin eşleşmeyen satırlarının yeniden değerlendirmesi ve nedensiz kargo adımlarının koşucu
+    /// tetiği (S3d Karar 7); gölge bağdaştırma işi yok.</summary>
     /// <param name="licenseId">Banka lisansı; hareket onda olmalı.</param>
     /// <param name="txId">Banka hareketi.</param>
     /// <param name="input">Seçilen müşteri, karar jetonu, istek kimliği, dekont kolu ve jetonu (dekontun ekranda görülen hâli),
@@ -1241,23 +1246,25 @@ public sealed class BankPaymentDecisionService(
     /// <summary>Yalnız türüyle dekont onayı sonucu (aday listesi boş).</summary>
     private static ReceiptApprovalResult ReceiptReply(PaymentDecisionOutcome outcome) => new(outcome, []);
 
-    /// <summary>"Evet"in commit sonrası etkileri (tasarım §4.1; S3b planı Görev 8-9, Karar 10, 24), sırasıyla: onaylanan ödemenin
-    /// <c>PaymentApproved</c> etiketi (banka satırında da "Bu dekontu onayla"nın dekontunda da shopper'ın telefonu, shopper'sız ödemede
-    /// onaylanan asıl kaydın telefonu; <see cref="PaymentDecisionEffects.LabelAsync"/>), "Bu dekontu onayla"da dekont onayının bugünkü
-    /// push'u ("Dekontun onaylandı.", <see cref="PaymentDecisionEffects.NotifyShopperAsync"/>), ardından "Evet" çift öğrettiyse ya da
+    /// <summary>"Evet"in commit sonrası etkileri (tasarım §4.1, §10; S3b planı Görev 8-9, Karar 10, 24; S3c planı Karar 3), sırasıyla:
+    /// onaylanan ödemenin <c>PaymentApproved</c> etiketi (banka satırında da "Bu dekontu onayla"nın dekontunda da shopper'ın telefonu,
+    /// shopper'sız ödemede onaylanan asıl kaydın telefonu; <see cref="PaymentDecisionEffects.LabelAsync"/>), onaylanan ödemenin shopper
+    /// push'u (<see cref="PaymentDecisionEffects.NotifyShopperAsync"/>; metin ödemenin kaynağından: banka satırında "Ödemen alındı.",
+    /// "Bu dekontu onayla"nın dekontunda dekont onayının bugünkü "Dekontun onaylandı."'sı), ardından "Evet" çift öğrettiyse ya da
     /// tazelediyse aynı özetin eşleşmeyen satırlarının yeniden değerlendirmesi (<see cref="ReevaluateSameIbanUnmatchedAsync"/>; önce
     /// izleyici boşaltılır, etiketin düşen kaydı onun işlemine taşınmaz), en sonda nedensiz (<c>Waiting</c>) kargo adımlarının
     /// koşucuya kuyruklanması (<see cref="ShippingStepTrigger.Enqueue"/>; tasarım §4.6.1-4, S3d planı Görev 7, Karar 7: koşucu istek
-    /// içinde koşmaz, kuyruğa alınamazsa log ve 5 dakikalık iş telafi eder). Banka satırının shopper push'u (S3c) ve gölge bağdaştırma
-    /// işi yok (§4.1: <c>PaymentMatchReconcileJob</c> zamanlanmaz). Karar commit edilmiştir; bunlar onu geri almaz.</summary>
+    /// içinde koşmaz, kuyruğa alınamazsa log ve 5 dakikalık iş telafi eder). Gölge bağdaştırma işi yok (§4.1:
+    /// <c>PaymentMatchReconcileJob</c> zamanlanmaz). Karar commit edilmiştir; bunlar onu geri almaz (push'un arızası uyarıdır).</summary>
     private async Task AfterConfirmAsync(ConfirmFollowUp followUp, BankDecisionSurface surface, CancellationToken ct)
     {
         // Etiket §4.1'in "Evet" kuralıyla, "Bu dekontu onayla"da da ("Evet" bekleyen dekontu onaylar): shopper'sız ödemede onaylanan
         // asıl kayıt. Yedeksiz etiket panelden dekont onayının (PaymentApprovalService) bugünkü davranışıdır, bu kolun değil.
         await effects.LabelAsync(followUp.Payment, followUp.Customer, WaLabelEvent.PaymentApproved, ct);
-        // "Bu dekontu onayla" bir dekont onayıdır (Karar 10): push'u bugünkü dekont push'u, dekont onayındaki gibi etiketten sonra.
-        if (followUp.ApprovedReceipt)
-            await effects.NotifyShopperAsync(followUp.Payment, approved: true, ct);
+        // Her yeni "Evet"in ödemesine push, dekont onayındaki gibi etiketten sonra (S3c Karar 3): metin ödemenin kaynağından (banka
+        // satırı "Ödemen alındı.", "Bu dekontu onayla"nın dekontu dekont onayının bugünkü push'u, Karar 10). Yalnız commit'ten sonra,
+        // karar işleminin dışında; hata yalıtımı effects'tedir.
+        await effects.NotifyShopperAsync(followUp.Payment, approved: true, ct);
         if (followUp.ReevaluateHash is { } hash)
         {
             // Etiket kaydı düşerse uygulayıcı hatayı yutar ama eklediği satırı izleyicide bırakır; ReevaluateUnmatchedAsync
@@ -1350,7 +1357,8 @@ public sealed class BankPaymentDecisionService(
             receipt = candidate.Receipt;
         }
 
-        // Olayın türü ve reeval'ı (Karar 26) insanın gördüğü öneriden ve kanıttan: yazımdan önce okunur.
+        // Olayın türü, reeval'ı (Karar 26) ve confirmsProposal'ı (S3c planı Karar 9 c) insanın gördüğü öneriden ve kanıttan:
+        // yazımdan önce okunur.
         var (status, confirmsProposal) = await reconciler.HumanStatusAsync(row, customer, ct);
         var kind = receipt is not null ? ConfirmKinds.ReceiptApprove
             : row.ProposedWpfCustomerId is not null
@@ -1418,7 +1426,7 @@ public sealed class BankPaymentDecisionService(
 
         var allocated = lines.ToDictionary(l => l.RecordId, l => l.Amount);
         var details = new ConfirmDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision, kind, reeval,
-            iban.MemoryId, iban.PriorSource?.ToString(),
+            confirmsProposal, iban.MemoryId, iban.PriorSource?.ToString(),
             input.Requests.Select(r => new ConfirmDetails.Pick(r.Id, r.Version, allocated.GetValueOrDefault(r.Id))).ToList(),
             tx.Amount, birth.Reason?.ToString().ToLowerInvariant(), birth.Shrunk, birth.Difference);
         db.BankDecisionEvents.Add(HumanEvent(BankDecisionActions.Confirmed, tx, actor, input.RequestId, now, row,
@@ -1426,7 +1434,6 @@ public sealed class BankPaymentDecisionService(
                 ExpectationId: input.Requests.Count == 1 ? input.Requests[0].Id : null, Details: details,
                 OrderSetReliable: birth.OrderSetReliable)));
         attempt.FollowUp = new ConfirmFollowUp(tx.Id, payment, customer, iban.Taught ? tx.CounterpartyIbanHash : null,
-            ApprovedReceipt: receipt is not null,
             WaitingSteps: steps.Where(s => s.State == PaymentShipmentStepState.Waiting).Select(s => s.Id).Concat(lifted).ToList());
         return new BankDecisionReply(BankDecisionReplyKind.Ok, row.Decision, row.DecisionRevision, row.DecidedVia, now);
     }
@@ -1496,7 +1503,8 @@ public sealed class BankPaymentDecisionService(
         if (row.DecidedAt is not null && row.ActualWpfCustomerId != customer)
             await RewindDecisionIbanAsync(tx, row, ManualDecisionOverriddenReason, destructionActor, now, ct);
 
-        (row.Status, _) = await reconciler.HumanStatusAsync(row, customer, ct);
+        // Kişi düzeyinde önerinin kişisi mi (olayın confirmsProposal'ı, S3c planı Karar 9 c): uyum dekontla kapanan kişiyle ölçülür.
+        (row.Status, var confirmsProposal) = await reconciler.HumanStatusAsync(row, customer, ct);
         row.Decision = PaymentMatchDecision.ClosedByReceipt;
         row.PaymentId = link.Receipt.Id;
         row.ActualWpfCustomerId = customer;
@@ -1516,7 +1524,7 @@ public sealed class BankPaymentDecisionService(
 
         // Adım doğmaz: kargo alanları boş yazılır (S3d Karar 27), olayın OrderSetReliable'ı boş kalır.
         var details = new ConfirmDetails(row.Decision.ToString().ToLowerInvariant(), row.DecisionRevision, ConfirmKinds.ReceiptLink,
-            reeval, memoryId, priorSource, [], tx.Amount, ShippingReason: null, Shrunk: null, Difference: null);
+            reeval, confirmsProposal, memoryId, priorSource, [], tx.Amount, ShippingReason: null, Shrunk: null, Difference: null);
         db.BankDecisionEvents.Add(HumanEvent(BankDecisionActions.Confirmed, tx, actor, input.RequestId, now, row,
             new HumanChange(customer, ReasonCode: null, PaymentId: link.Receipt.Id, Details: details)));
         return new BankDecisionReply(BankDecisionReplyKind.Ok, row.Decision, row.DecisionRevision, row.DecidedVia, now);
@@ -2765,6 +2773,7 @@ public sealed class BankPaymentDecisionService(
         var person = verdict.Person;
         IReadOnlyList<PickedExpectation> picked = person is null ? [] : person.RulePick;
         var details = new EvaluationDetails(
+            verdict.Decision.ToString().ToLowerInvariant(),
             picked.Select(p => new EvaluationDetails.Pick(p.RecordId, p.Version, p.Remaining)).ToList(),
             person?.SingleRemaining, verdict.ReceiptPaymentId, verdict.GapId);
         return new BankDecisionEvent
@@ -2876,7 +2885,10 @@ public sealed class BankPaymentDecisionService(
     /// <summary>"Evet"in <c>Confirmed</c> olayının <c>DetailsJson</c>'ı (tasarım §2.6, §11.4; S3b planı Karar 26): yeni karar (küçük
     /// harf) ve revizyon (aynı isteğin yanıtı, <see cref="HumanDecisionDetails"/> bunları okur), tür (<see cref="ConfirmKinds"/>),
     /// <c>reeval</c> (öneri var ve kanıtı <see cref="PaymentMatcher.ReevaluationEvidenceSuffix"/> ekli: IBAN hafızası değişince
-    /// üretilmiş, §11.4 ayrı sayar; önerisiz satırda kanıt ekli olsa da yanlış), IBAN çifti (<c>memoryId</c>; öğretilmediyse boş,
+    /// üretilmiş, §11.4 ayrı sayar; önerisiz satırda kanıt ekli olsa da yanlış), <c>confirmsProposal</c> (karar anında kişi düzeyinde
+    /// seçilen kişi önerinin kişisi mi, <see cref="PaymentMatchReconciler.HumanStatusAsync"/>'in ikinci değeri, yazımdan önce okunur;
+    /// bütün türlerde, "Bu dekontun havalesi"nde dekontun kişisiyle; önerisiz satırda yanlış; ölçümün uyumu, S3c planı Karar 9 c, e;
+    /// S3c'den önceki olayda yok, okumada "bilinmiyor"), IBAN çifti (<c>memoryId</c>; öğretilmediyse boş,
     /// kalıcı işaretçi değildir, §11.2) ve önceki kaynağı (<c>learnedFrom</c>, yalnız denetim izi; yeni çiftte boş), seçilen kayıtlar (Id, okunan sürüm, bu ödemeden tahsis edilen tutar;
     /// tahsis almayan seçim 0; kargo adımının seçimi buradan okunur, <see cref="PaymentShipmentSteps.SelectionOfAsync"/>), havalenin
     /// tutarı ve kargo alanları (S3d planı Görev 5, Karar 27; <see cref="ShippingBirth"/>): adımların doğum nedeni (<c>shippingReason</c>,
@@ -2888,6 +2900,7 @@ public sealed class BankPaymentDecisionService(
         int DecisionRevision,
         string Kind,
         bool Reeval,
+        bool ConfirmsProposal,
         Guid? MemoryId,
         string? LearnedFrom,
         IReadOnlyList<ConfirmDetails.Pick> Expectations,
@@ -2979,12 +2992,12 @@ public sealed class BankPaymentDecisionService(
     private sealed record ConfirmReceipt(Payment Receipt, Guid? Customer);
 
     /// <summary>"Evet"in commit sonrası etkilerinin girdisi (<see cref="AfterConfirmAsync"/>): hareket, onaylanan ödeme (banka satırı ya
-    /// da "Bu dekontu onayla"nın dekontu; etiketin telefonu ve push'un ödemesi), onaylanan asıl kayıt (shopper'sız ödemede etiketin
-    /// müşterisi), "Evet" çift öğrettiyse ya da tazelediyse özet (yeniden değerlendirmenin tetiği; değilse boş), ödemenin "Bu dekontu
-    /// onayla"yla onaylanan dekont olup olmadığı (dekont onayının push'u) ve nedensiz (<c>Waiting</c>) doğan kargo adımları (koşucunun
-    /// tetiği, S3d Karar 7; karar bekleyen adım koşucuya gitmez, liste boş olabilir).</summary>
+    /// da "Bu dekontu onayla"nın dekontu; etiketin telefonu, push'un ödemesi ve kaynağıyla metni, S3c Karar 3), onaylanan asıl kayıt
+    /// (shopper'sız ödemede etiketin müşterisi), "Evet" çift öğrettiyse ya da tazelediyse özet (yeniden değerlendirmenin tetiği; değilse
+    /// boş) ve nedensiz (<c>Waiting</c>) doğan kargo adımları (koşucunun tetiği, S3d Karar 7; karar bekleyen adım koşucuya gitmez,
+    /// liste boş olabilir).</summary>
     private sealed record ConfirmFollowUp(Guid TransactionId, Payment Payment, Guid Customer, string? ReevaluateHash,
-        bool ApprovedReceipt, IReadOnlyList<Guid> WaitingSteps);
+        IReadOnlyList<Guid> WaitingSteps);
 
     /// <summary>Bir dalın sonucu (sınıf özeti, "Dallar"; <c>Unmatched → Awaiting</c>'de yeniden değerlendirmenin): karar, sorma
     /// nedenleri, ölçüm değeri (Karar 19; yeniden değerlendirmede açıkça yanlış), kuralın okuduğu kişinin beklentileri (yalnız kuralı
@@ -3003,9 +3016,12 @@ public sealed class BankPaymentDecisionService(
         public static readonly Verdict Unmatched = new(PaymentMatchDecision.Unmatched, [], WouldAutoApprove: false);
     }
 
-    /// <summary><c>Evaluated</c> ve <c>Reevaluated</c> olaylarının <c>DetailsJson</c>'ı: yalnız Id, sürüm ve tutar (§2.6). Adlar küçük
-    /// harfle başlar.</summary>
+    /// <summary><c>Evaluated</c> ve <c>Reevaluated</c> olaylarının <c>DetailsJson</c>'ı: satırın vardığı karar (<c>decision</c>, küçük
+    /// harf: <c>awaiting</c>, <c>unmatched</c>, <c>closedbyreceipt</c>, <c>excluded</c>; <c>Reevaluated</c>'da hep <c>awaiting</c>; ilk
+    /// anahtar; ölçümün soru nüfusu, S3c planı Karar 9 c; S3c'den önceki olayda yok, okumada "bilinmiyor"), sonra yalnız Id, sürüm ve
+    /// tutar (§2.6). Adlar küçük harfle başlar.</summary>
     private sealed record EvaluationDetails(
+        string Decision,
         IReadOnlyList<EvaluationDetails.Pick> Expectations,
         decimal? Requested,
         Guid? ReceiptPaymentId,

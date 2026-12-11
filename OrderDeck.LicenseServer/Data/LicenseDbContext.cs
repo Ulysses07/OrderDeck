@@ -129,6 +129,7 @@ public class LicenseDbContext : DbContext
     public DbSet<DataDestructionRecord> DataDestructionRecords => Set<DataDestructionRecord>();
     public DbSet<BankSubjectRequest> BankSubjectRequests => Set<BankSubjectRequest>();
     public DbSet<ObifinCopyDeletion> ObifinCopyDeletions => Set<ObifinCopyDeletion>();
+    public DbSet<BankFeedAlert> BankFeedAlerts => Set<BankFeedAlert>();
 
     /// <summary>
     /// Türetilmiş kolonların tazelendiği <b>tek</b> nokta.
@@ -1268,7 +1269,7 @@ public class LicenseDbContext : DbContext
         });
 
         // Banka (Obifin) tabloları. Lisansa DOĞRUDAN bağlı olanlar (ObifinConnections, BankAccounts,
-        // BankTransactions, CustomerIbanMemories, PaymentMatchGaps, BankDecisionEvents, BankIbanStates) Licenses'a
+        // BankTransactions, CustomerIbanMemories, PaymentMatchGaps, BankDecisionEvents, BankIbanStates, BankFeedAlerts) Licenses'a
         // Cascade FK taşır: KVKK purge (AdminCustomersController.Purge) lisansı siler ve gerisini
         // DB kaskadına bırakır — FK'sız bir tablo müşteri silindikten sonra IBAN hash'ini ve karşı
         // taraf adını yetim tutardı. BankConnections ve PaymentMatches lisansa ebeveynleri
@@ -1438,6 +1439,16 @@ public class LicenseDbContext : DbContext
             // BankTransaction'daki hash kısıtının aynısı.
             b.ToTable(tb => tb.HasCheckConstraint("CK_BankIbanStates_IbanHash_Hex64",
                 "LEN([IbanHash]) = 64 AND [IbanHash] NOT LIKE '%[^0-9a-f]%'"));
+        });
+
+        // Besleme bekçisinin kalıcı tekilleştirmesi (spec 2026-10-10 §14 "Gözlem", S3c): lisans × neden başına son gönderim.
+        // FK'nın indeksi birincil anahtarın önüdür (LicenseId), ayrı indeks yok.
+        mb.Entity<BankFeedAlert>(b =>
+        {
+            b.ToTable("BankFeedAlerts");
+            b.HasKey(a => new { a.LicenseId, a.Reason });
+            b.HasOne(a => a.License).WithMany().HasForeignKey(a => a.LicenseId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(a => a.Reason).HasConversion<string>().HasMaxLength(16);
         });
 
         // Ödeme tahsisi (spec 2026-10-10 §2.2) ve kargo adımı (§4.6.3). Lisansa Payments üzerinden kaskadlanırlar (ödemesiz tahsis

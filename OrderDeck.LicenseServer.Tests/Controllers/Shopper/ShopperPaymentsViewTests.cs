@@ -2,9 +2,13 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Shopper;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -46,7 +50,8 @@ public class ShopperPaymentsViewTests : IClassFixture<ApiFactory>
         string? RejectReason,
         DateTimeOffset CreatedAt,
         DateTimeOffset? ApprovedAt,
-        DateTimeOffset? RejectedAt);
+        DateTimeOffset? RejectedAt,
+        string Source);
 
     private sealed record PaymentsResponse(PaymentItem[] Items, string? NextCursor);
 
@@ -102,7 +107,11 @@ public class ShopperPaymentsViewTests : IClassFixture<ApiFactory>
         Guid? shopperId,
         PaymentStatus status = PaymentStatus.Pending,
         DateTimeOffset? createdAt = null,
-        string payerName = "Ali Veli")
+        string payerName = "Ali Veli",
+        PaymentSource source = PaymentSource.Receipt,
+        PaymentApprovalSource? approvalSource = null,
+        string? referansNo = null,
+        string? rejectReason = null)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -116,15 +125,64 @@ public class ShopperPaymentsViewTests : IClassFixture<ApiFactory>
             PayerName = payerName,
             Amount = 500m,
             PaidAt = now.AddMinutes(-10),
-            ReferansNo = Guid.NewGuid().ToString("N")[..12],
+            ReferansNo = referansNo ?? Guid.NewGuid().ToString("N")[..12],
             Status = status,
             CreatedAt = now,
             UpdatedAt = now,
             ApprovedAt = status == PaymentStatus.Approved ? now : null,
             RejectedAt = status == PaymentStatus.Rejected ? now : null,
+            RejectReason = rejectReason,
+            Source = source,
+            ApprovalSource = approvalSource,
         });
         await db.SaveChangesAsync();
         return paymentId;
+    }
+
+    /// <summary>Parolasız shopper girişi (<c>TcknAtRestTests</c> deseni): lisansa etkin bağlantılı shopper satırı ve
+    /// doğrudan imzalanmış erişim jetonu. Ad, kullanıcı adı ve parola özeti üretilir.</summary>
+    private async Task<(string AccessToken, Guid ShopperId)> LinkedShopperTokenAsync(Guid licenseId)
+    {
+        var shopperId = Guid.NewGuid();
+        var phone = TestPhone.NewE164();
+        var now = DateTimeOffset.UtcNow;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Shoppers.Add(new OrderDeck.LicenseServer.Domain.Shopper
+        {
+            Id = shopperId,
+            FullName = $"shopper-{Guid.NewGuid():N}",
+            Phone = phone,
+            PasswordHash = $"h-{Guid.NewGuid():N}",
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(),
+            ShopperId = shopperId,
+            LicenseId = licenseId,
+            Platform = "youtube",
+            Username = $"user-{Guid.NewGuid():N}",
+            JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        var (accessToken, _) = scope.ServiceProvider.GetRequiredService<JwtTokenService>()
+            .IssueShopperToken(shopperId, phone, 0);
+        return (accessToken, shopperId);
+    }
+
+    private static string NewPayerName() => $"payer-{Guid.NewGuid():N}";
+
+    private static string NewReceiptReferansNo() => Guid.NewGuid().ToString("N")[..12];
+
+    private static string NewBankReferansNo() => $"bank:{Guid.NewGuid():N}:1";
+
+    private HttpClient ClientFor(string accessToken)
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        return client;
     }
 
     // ── T1: Happy path → 200 with own payments only ────────────────────────
@@ -291,5 +349,121 @@ public class ShopperPaymentsViewTests : IClassFixture<ApiFactory>
         var (licenseId, _) = await SeedLicenseAsync();
         var resp = await client.GetAsync($"/api/v1/shopper/broadcasters/{licenseId}/payments");
         resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    // ── Banka satırı: ad ve referans yok, kaynağıyla (spec §10; S3c planı Karar 2) ──
+
+    [Fact]
+    public async Task Banka_satirinda_ad_ve_referans_donmez_source_bank_DB_degismez()
+    {
+        var (licenseId, _) = await SeedLicenseAsync();
+        var (accessToken, shopperId) = await LinkedShopperTokenAsync(licenseId);
+        var client = ClientFor(accessToken);
+
+        var receiptName = NewPayerName();
+        var receiptRef = NewReceiptReferansNo();
+        var receiptId = await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Pending, payerName: receiptName, referansNo: receiptRef);
+
+        // Kural DB değerine değil Source'a bakar: banka satırına ad ve iç referans bilerek yazılır.
+        var bankName = NewPayerName();
+        var bankRef = NewBankReferansNo();
+        var bankId = await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Approved, payerName: bankName,
+            source: PaymentSource.Bank, approvalSource: PaymentApprovalSource.BankHuman, referansNo: bankRef);
+
+        var revertedName = NewPayerName();
+        var revertedRef = NewBankReferansNo();
+        var revertedId = await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Rejected, payerName: revertedName,
+            source: PaymentSource.Bank, referansNo: revertedRef, rejectReason: BankPaymentTexts.RevertRejectReason);
+
+        var confirmedName = NewPayerName();
+        var confirmedRef = NewReceiptReferansNo();
+        var confirmedId = await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Approved, payerName: confirmedName,
+            approvalSource: PaymentApprovalSource.BankHuman, referansNo: confirmedRef);
+
+        var resp = await client.GetAsync($"/api/v1/shopper/broadcasters/{licenseId}/payments");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var raw = await resp.Content.ReadAsStringAsync();
+        var body = await resp.Content.ReadFromJsonAsync<PaymentsResponse>();
+        var items = body!.Items.ToDictionary(i => i.Id);
+        items.Keys.Should().BeEquivalentTo(new[] { receiptId, bankId, revertedId, confirmedId });
+
+        foreach (var id in new[] { bankId, revertedId })
+        {
+            items[id].PayerName.Should().Be("");
+            items[id].ReferansNo.Should().BeNull();
+            items[id].Source.Should().Be("bank");
+        }
+        items[bankId].Status.Should().Be("approved");
+        items[revertedId].Status.Should().Be("rejected");
+        items[revertedId].RejectReason.Should().Be(BankPaymentTexts.RevertRejectReason);
+
+        items[receiptId].PayerName.Should().Be(receiptName);
+        items[receiptId].ReferansNo.Should().Be(receiptRef);
+        items[receiptId].Source.Should().Be("receipt");
+
+        // "Evet"le onaylanan dekont dekonttur: PDF'teki adı ve referansıyla döner.
+        items[confirmedId].PayerName.Should().Be(confirmedName);
+        items[confirmedId].ReferansNo.Should().Be(confirmedRef);
+        items[confirmedId].Source.Should().Be("receipt");
+        items[confirmedId].Status.Should().Be("approved");
+
+        // Yanıtın hiçbir yerinde banka satırlarının adı ya da iç referansı yok; alanın JSON adı `source`.
+        raw.Should().NotContain(bankName).And.NotContain(bankRef)
+            .And.NotContain(revertedName).And.NotContain(revertedRef);
+        raw.Should().Contain("\"source\":\"bank\"").And.Contain("\"source\":\"receipt\"");
+
+        // DB değişmez: tekil (LicenseId, ReferansNo) ve geri alma iç referansa dayanır.
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var stored = await db.Payments.AsNoTracking()
+            .Where(p => p.Id == bankId || p.Id == revertedId)
+            .ToDictionaryAsync(p => p.Id);
+        stored[bankId].PayerName.Should().Be(bankName);
+        stored[bankId].ReferansNo.Should().Be(bankRef);
+        stored[revertedId].PayerName.Should().Be(revertedName);
+        stored[revertedId].ReferansNo.Should().Be(revertedRef);
+    }
+
+    [Fact]
+    public void Kaynak_eslemesi_her_PaymentSource_degerini_kapsar()
+    {
+        var map = Enum.GetValues<PaymentSource>()
+            .ToDictionary(v => v, ShopperBroadcastersController.PaymentSourceView);
+
+        map.Should().Equal(new Dictionary<PaymentSource, (string Code, bool ShowsPayerFields)>
+        {
+            [PaymentSource.Receipt] = ("receipt", true),
+            [PaymentSource.Bank] = ("bank", false),
+        });
+    }
+
+    [Fact]
+    public async Task Durum_suzgeci_banka_satirini_kaynagiyla_dondurur()
+    {
+        var (licenseId, _) = await SeedLicenseAsync();
+        var (accessToken, shopperId) = await LinkedShopperTokenAsync(licenseId);
+        var client = ClientFor(accessToken);
+
+        var bankId = await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Approved, payerName: NewPayerName(),
+            source: PaymentSource.Bank, approvalSource: PaymentApprovalSource.BankHuman, referansNo: NewBankReferansNo());
+        await SeedPaymentAsync(
+            licenseId, shopperId, PaymentStatus.Pending, payerName: NewPayerName(), referansNo: NewReceiptReferansNo());
+
+        var resp = await client.GetAsync($"/api/v1/shopper/broadcasters/{licenseId}/payments?status=approved");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await resp.Content.ReadFromJsonAsync<PaymentsResponse>();
+
+        body!.Items.Should().ContainSingle();
+        var item = body.Items[0];
+        item.Id.Should().Be(bankId);
+        item.Status.Should().Be("approved");
+        item.Source.Should().Be("bank");
+        item.PayerName.Should().Be("");
+        item.ReferansNo.Should().BeNull();
     }
 }

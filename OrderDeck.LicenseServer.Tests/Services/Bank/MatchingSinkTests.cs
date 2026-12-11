@@ -2,11 +2,13 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -67,8 +69,11 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>Üretimin değerlendirme kayıtları (<see cref="BankServiceGraph.AddTo"/>); her çağrı kendi InMemory veritabanı. Lisans
-    /// tohumlanmaz: değerlendirme gölge yoldadır, bugünkü davranış birebir (koruma).</summary>
-    private static ServiceProvider Provider(IInterceptor? interceptor = null)
+    /// tohumlanmaz: değerlendirme gölge yoldadır, bugünkü davranış birebir (koruma). <paramref name="keyed"/>: üretilmiş geçerli
+    /// banka anahtarı (<see cref="EnabledLicenseAsync"/> lisansı karar yolundan değerlendirilir); anahtarsızda hiçbir lisans
+    /// <c>enabled</c> olmaz. <paramref name="withNotifier"/> yanlışsa <see cref="BankTransferNotifier"/> kaydı çıkarılır (çözüm
+    /// hatası). Push kaydedicisi <see cref="Push"/> ile alınır.</summary>
+    private static ServiceProvider Provider(IInterceptor? interceptor = null, bool keyed = false, bool withNotifier = true)
     {
         var name = $"sink-{Guid.NewGuid():N}";
         var services = new ServiceCollection();
@@ -79,7 +84,59 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
             if (interceptor is not null) o.AddInterceptors(interceptor);
         });
         BankServiceGraph.AddTo(services);
+        if (keyed)
+        {
+            var key = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+            services.Configure<BankOptions>(o => o.HashKey = key);
+        }
+        if (!withNotifier) services.RemoveAll<BankTransferNotifier>();
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+    }
+
+    /// <summary>Sağlayıcının push kaydedicisi (<see cref="BankServiceGraph.AddTo"/> ekler).</summary>
+    private static RecordingNotificationSender Push(IServiceProvider sp)
+        => (RecordingNotificationSender)sp.GetRequiredService<INotificationSender>();
+
+    /// <summary>Karar katmanı açık lisans: bayrak, dünkü <c>Since</c>, Verified bağlantı ve açıklamada adı geçecek müşteri. Kimlik
+    /// alanları üretilir. Anahtarlı sağlayıcıda <c>enabled</c>.</summary>
+    private static async Task<(Guid LicenseId, Guid TenantId)> EnabledLicenseAsync(IServiceProvider sp)
+    {
+        await using var scope = sp.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var lic = Guid.NewGuid();
+        var tenant = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        db.Licenses.Add(new License
+        {
+            Id = lic, CustomerId = tenant, LicenseKey = $"snk-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+            IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = true, BankQuestionsSince = now.AddDays(-1),
+        });
+        db.ObifinConnections.Add(new ObifinConnection
+        {
+            Id = Guid.NewGuid(), LicenseId = lic, BaseUrl = "https://obifin.invalid", UserCode = $"u-{Guid.NewGuid():N}",
+            Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+        });
+        db.WpfCustomerProjections.Add(Customer(lic, "ornek_musteri34"));
+        await db.SaveChangesAsync();
+        return (lic, tenant);
+    }
+
+    /// <summary>Lisansa gelen hareketleri yazar (açıklamalar sırayla).</summary>
+    private static async Task<List<BankTransaction>> AddIncomingAsync(IServiceProvider sp, Guid lic, params string[] descriptions)
+    {
+        await using var scope = sp.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var txs = descriptions.Select(d => Incoming(lic, d)).ToList();
+        db.BankTransactions.AddRange(txs);
+        await db.SaveChangesAsync();
+        return txs;
+    }
+
+    private static async Task<List<PaymentMatchDecision>> DecisionsAsync(IServiceProvider sp, Guid lic)
+    {
+        await using var scope = sp.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().PaymentMatches.AsNoTracking()
+            .Where(m => m.LicenseId == lic).Select(m => m.Decision).ToListAsync();
     }
 
     private static BankTransaction Incoming(Guid lic, string description) => new()
@@ -283,5 +340,109 @@ public sealed class MatchingSinkTests : IClassFixture<ApiFactory>
         if (async) { await sink.DisposeAsync(); await sink.DisposeAsync(); }
         else { sink.Dispose(); sink.Dispose(); }
         scopes.Disposed.Should().Be(1, "alt kapsam sink ile birlikte bir kez kapanır");
+    }
+
+    /// <summary>S3c planı Karar 4: sink yeni <c>Awaiting</c>'leri bağlantı boyunca biriktirir, bildirimi yalnız
+    /// <see cref="IBankTransactionSink.FlushAsync"/> gönderir (lisans başına tek, yalnız sayı); <c>Unmatched</c> sayılmaz, ikinci
+    /// flush aynı soruları yeniden bildirmez.</summary>
+    [Fact]
+    public async Task Sink_yeni_Awaitingleri_biriktirir_FlushAsync_tek_bildirim_gonderir_ikinci_flush_bos()
+    {
+        await using var sp = Provider(keyed: true);
+        var (lic, tenant) = await EnabledLicenseAsync(sp);
+        var txs = await AddIncomingAsync(sp, lic, "HAVALE ornek_musteri34", "HAVALE ornek_musteri34", "HAVALE siparis");
+        var push = Push(sp);
+        using var sink = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), new ErrorRecorder());
+
+        foreach (var tx in txs) await sink.OnNewIncomingAsync(tx, CancellationToken.None);
+
+        (await DecisionsAsync(sp, lic)).Should().BeEquivalentTo(new[]
+        {
+            PaymentMatchDecision.Awaiting, PaymentMatchDecision.Awaiting, PaymentMatchDecision.Unmatched,
+        }, "ön koşul: iki soru, bir eşleşmeyen");
+        push.Sent.Should().BeEmpty("değerlendirme bildirim göndermez, sink biriktirir");
+
+        await sink.FlushAsync(CancellationToken.None);
+
+        var sent = push.Sent.Should().ContainSingle().Subject;
+        sent.CustomerId.Should().Be(tenant);
+        sent.Title.Should().Be("Banka havalesi");
+        sent.Body.Should().Be("2 havale onay bekliyor");
+        sent.Data!["type"].Should().Be("bank-transfer");
+
+        await sink.FlushAsync(CancellationToken.None);
+
+        push.Sent.Should().ContainSingle("ikinci flush'ın sayımı boş");
+    }
+
+    /// <summary>Gölge yolda (anahtarsız) soru doğmaz, flush bildirim üretmez; hiç değerlendirme yoksa da (boş sayım) yok.</summary>
+    [Fact]
+    public async Task Sink_golge_yolda_ve_bos_sayimda_bildirim_yok()
+    {
+        await using var sp = Provider();
+        var (lic, _) = await EnabledLicenseAsync(sp);
+        var txs = await AddIncomingAsync(sp, lic, "HAVALE ornek_musteri34");
+        var push = Push(sp);
+        using (var empty = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), new ErrorRecorder()))
+            await empty.FlushAsync(CancellationToken.None);
+        using var sink = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), new ErrorRecorder());
+
+        await sink.OnNewIncomingAsync(txs[0], CancellationToken.None);
+        await sink.FlushAsync(CancellationToken.None);
+
+        (await DecisionsAsync(sp, lic)).Should().ContainSingle().Which.Should().Be(PaymentMatchDecision.None, "gölge yol: soru yok");
+        push.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>Review Focus 4: bildirici gönderimden hemen önce hâli yeniden okur; soru doğduktan sonra lisans kapatıldıysa
+    /// flush göndermez.</summary>
+    [Fact]
+    public async Task Sink_flush_aninda_lisans_kapatildiysa_gondermez()
+    {
+        await using var sp = Provider(keyed: true);
+        var (lic, _) = await EnabledLicenseAsync(sp);
+        var txs = await AddIncomingAsync(sp, lic, "HAVALE ornek_musteri34");
+        var push = Push(sp);
+        using var sink = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), new ErrorRecorder());
+        await sink.OnNewIncomingAsync(txs[0], CancellationToken.None);
+        (await DecisionsAsync(sp, lic)).Should().Equal(PaymentMatchDecision.Awaiting);
+        await using (var scope = sp.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.Licenses.SingleAsync(l => l.Id == lic)).BankQuestionsEnabled = false;
+            await db.SaveChangesAsync();
+        }
+
+        await sink.FlushAsync(CancellationToken.None);
+
+        push.Sent.Should().BeEmpty();
+    }
+
+    /// <summary>Review Focus 1: flush çekim işinin <c>finally</c>'sinden çağrılır, fırlatsaydı asıl istisnanın yerine geçerdi.
+    /// Bildirici çözülemezse yöntem tamamlanır, tek Error lisansı ve sayıyı taşır (istisna nesnesi geçirilmez), sayım düşer.</summary>
+    [Fact]
+    public async Task FlushAsync_bildirici_cozulemezse_firlatmaz_Error_lisans_ve_sayi()
+    {
+        await using var sp = Provider(keyed: true, withNotifier: false);
+        var (lic, _) = await EnabledLicenseAsync(sp);
+        var txs = await AddIncomingAsync(sp, lic, "HAVALE ornek_musteri34", "HAVALE ornek_musteri34");
+        var push = Push(sp);
+        // ErrorRecorder: TestHelpers.LogRecorder istisnayı saklamaz, "istisna nesnesi geçirilmez" iddiası onunla kırmızı veremez.
+        var log = new ErrorRecorder();
+        using var sink = new MatchingBankTransactionSink(sp.GetRequiredService<IServiceScopeFactory>(), log);
+        foreach (var tx in txs) await sink.OnNewIncomingAsync(tx, CancellationToken.None);
+        (await DecisionsAsync(sp, lic)).Should().Equal(PaymentMatchDecision.Awaiting, PaymentMatchDecision.Awaiting);
+
+        var act = () => sink.FlushAsync(CancellationToken.None);
+
+        await act.Should().NotThrowAsync();
+        var error = log.Errors.Should().ContainSingle().Subject;
+        error.Message.Should().Contain("Bank transfer push failed: notifier not resolved").And.Contain($"{lic}:2");
+        error.Exception.Should().BeNull("yalnız tür adı yazılır, istisna nesnesi geçirilmez");
+        push.Sent.Should().BeEmpty();
+
+        await sink.FlushAsync(CancellationToken.None);
+
+        log.Errors.Should().ContainSingle("sayım düştü, ikinci flush sessiz");
     }
 }

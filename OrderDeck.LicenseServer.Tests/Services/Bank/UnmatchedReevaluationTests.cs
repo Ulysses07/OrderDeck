@@ -38,7 +38,8 @@ public sealed class UnmatchedReevaluationTests
     /// <c>Awaiting</c>, revizyon 1→2, öneri IBAN'dan, kanıt <c>;reeval</c>, nedenler kuraldan (tuttuğu için yok), <c>DecidedVia</c>
     /// yüzey, karar anı boş. Olay <c>Reevaluated</c>, sistem, yüzey; <c>WouldAutoApprove</c> yanlış (açık değer: kural tutsa da),
     /// <c>OrderSetReliable</c> ve beklenti kuralın kişisinden, <c>DetailsJson</c> <c>Evaluated</c>'ınkiyle aynı biçim. Ödeme yazılmaz.
-    /// İkinci çağrı ve ikinci tarama dokunmaz.</summary>
+    /// Taramanın sorduğu satır yayıncıya tek bildirimle gider ("1 havale onay bekliyor"; S3c planı Karar 4); API'den sorulan satır
+    /// sayılmaz (bildirimin kaynağı yalnız sink ve taramadır). İkinci çağrı ve ikinci tarama dokunmaz, bildirim de üretmez.</summary>
     [Fact]
     public async Task Unmatched_satir_bag_gelince_Awaiting_revizyon_artar_reeval_olay_otomatik_olmaz()
     {
@@ -98,11 +99,16 @@ public sealed class UnmatchedReevaluationTests
                 ReasonCode = (string?)null,
             }, surface.ToString());
             var details = ReadDetails(reevaluated);
-            details.Names.Should().Equal("expectations", "requested", "receiptPaymentId", "gapId");
+            details.Names.Should().Equal("decision", "expectations", "requested", "receiptPaymentId", "gapId");
+            details.Decision.Should().Be("awaiting", "yeniden değerlendirme hep soruya döner (S3c planı Karar 9 c)");
             details.Expectations.Should().Equal((record, 1, 300m));
             (details.Requested, details.ReceiptPaymentId, details.GapId).Should().Be(((decimal?)null, (Guid?)null, (Guid?)null));
         }
         (await kit.Db.Payments.AsNoTracking().CountAsync()).Should().Be(0, "yeniden değerlendirme otomatik onay üretmez");
+        var transferPush = kit.Push.Sent.Should().ContainSingle("taramanın 3. aşaması swept'i sordu; API'den sorulan direct sayılmaz")
+            .Subject;
+        (transferPush.CustomerId, transferPush.Title, transferPush.Body, transferPush.Data!["type"]).Should().Be(
+            (await kit.TenantAsync(), "Banka havalesi", "1 havale onay bekliyor", "bank-transfer"));
 
         var rows = await kit.RowsAsync();
         (await kit.ReevaluateUnmatchedAsync(direct.Id, BankDecisionSurface.Panel)).Should().BeFalse("satır artık Unmatched değil");
@@ -111,6 +117,7 @@ public sealed class UnmatchedReevaluationTests
         (await kit.RowsAsync()).Should().BeEquivalentTo(rows, o => o.Excluding(m => m.BankTransaction),
             "ikinci çağrı ve ikinci tarama dokunmaz");
         (await kit.EventsAsync()).Should().HaveCount(4, "iki Evaluated, iki Reevaluated");
+        kit.Push.Sent.Should().ContainSingle("ikinci tarama yeni soru doğurmaz, bildirim üretmez");
     }
 
     /// <summary>"Hayır" denmiş (Görev 17'nin decline'ı: öneri boşalmış, olay <c>Declined</c>) ve onayı gerçekten geri alınmış (S3b Görev
@@ -215,7 +222,8 @@ public sealed class UnmatchedReevaluationTests
     /// <summary>"Evet"in yeniden değerlendirme tetiği (S3b planı Karar 24; S3a Karar 15): "Evet" çift öğretince, commit'ten sonra aynı
     /// özetin eşleşmeyen satırı (Karar 15'in seçimi) soruya döner: <c>Awaiting</c>, revizyon +1, öneri yeni bağdan, kanıt
     /// <c>;reeval</c>, yüzey "Evet"inki, olay <c>Reevaluated</c>. "Hayır" denmiş satır, gölgedeki <c>None</c> satır (taramanın 2.
-    /// aşamasının işi) ve başka özetin satırı dokunulmadan kalır.</summary>
+    /// aşamasının işi) ve başka özetin satırı dokunulmadan kalır. Tetiğin yeniden sorduğu satır yayıncıya bildirim üretmez (S3c planı
+    /// Karar 4: operatör listede).</summary>
     [Fact]
     public async Task Evet_cift_ogretince_ayni_ozetin_Unmatched_satiri_soruya_doner_Hayir_denmis_donmez()
     {
@@ -266,6 +274,31 @@ public sealed class UnmatchedReevaluationTests
             (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(before[tx.Id], o => o.Excluding(m => m.BankTransaction), because);
         (await kit.EventsAsync()).Where(e => e.TxId == declined.Id || e.TxId == shadow.Id || e.TxId == otherHash.Id)
             .Select(e => e.Action).Should().Equal(new[] { BankDecisionActions.Declined }, "yalnız tohumlanan olay");
+        kit.Push.Sent.Should().NotContain(n => n.Data != null && n.Data.ContainsKey("type") && n.Data["type"] == "bank-transfer",
+            "\"Evet\" tetiğinin yeniden değerlendirmesi havale bildirimi üretmez");
+    }
+
+    /// <summary>Geri açılan satır (S3c planı Karar 4): "Müşteri ödemesi değil" ile kapatılıp geri açılmış (olaylar <c>Dismissed</c> ve
+    /// <c>Restored</c>; ret olayı yazılmaz) eşleşmeyen satır, satırdan yeni bağla taramanın 3. aşamasında yeniden sorulur ve yeni
+    /// <c>Awaiting</c> sayılır: yayıncıya yeni bildirim gider (ikinci bildirim kabul).</summary>
+    [Fact]
+    public async Task Geri_acilan_satir_taramada_yeniden_sorulunca_yeni_bildirim()
+    {
+        using var kit = new Kit();
+        var customer = kit.AddCustomer("ornek_musteri34");
+        var hash = NewHash();
+        var tx = kit.AddTx("EFT GELEN", hash: hash);
+        kit.AddUnmatchedRow(tx, revision: 3);
+        kit.AddEvent(tx, BankDecisionActions.Dismissed);
+        kit.AddEvent(tx, BankDecisionActions.Restored);
+        kit.AddBond(customer, hash, IbanMemorySource.BankConfirm, After((await kit.RowsAsync()).Max(m => m.UpdatedAt)));
+
+        await kit.SweepAsync();
+
+        (await kit.RowAsync(tx.Id)).Decision.Should().Be(PaymentMatchDecision.Awaiting, "ön koşul: geri açılan satır yeniden soruldu");
+        var sent = kit.Push.Sent.Should().ContainSingle().Subject;
+        (sent.CustomerId, sent.Title, sent.Body, sent.Data!["type"]).Should().Be(
+            (await kit.TenantAsync(), "Banka havalesi", "1 havale onay bekliyor", "bank-transfer"));
     }
 
     /// <summary>"Evet" tetiğinin seçimi Karar 15'inkidir, "dışlanmamış" dahil (S3b planı Karar 24; taramanın 3. aşamasıyla aynı
@@ -364,6 +397,7 @@ public sealed class UnmatchedReevaluationTests
         static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
         return new Details(
             root.EnumerateObject().Select(p => p.Name).ToList(),
+            root.TryGetProperty("decision", out var decision) ? decision.GetString() : null,
             root.GetProperty("expectations").EnumerateArray()
                 .Select(x => (x.GetProperty("id").GetGuid(), x.GetProperty("version").GetInt32(), x.GetProperty("remaining").GetDecimal()))
                 .ToList(),
@@ -374,6 +408,7 @@ public sealed class UnmatchedReevaluationTests
 
     private sealed record Details(
         IReadOnlyList<string> Names,
+        string? Decision,
         IReadOnlyList<(Guid Id, int Version, decimal Remaining)> Expectations,
         decimal? Requested,
         Guid? ReceiptPaymentId,
@@ -418,8 +453,9 @@ public sealed class UnmatchedReevaluationTests
     /// <summary>
     /// Lisans (bayrak, <c>Since</c> 60 gün önce, satış senkronu kipi, otomatik onay bayrağı), Obifin bağlantısı ve geçerli banka
     /// anahtarı; tek InMemory deposu. <see cref="Db"/> tohum ve doğrulama içindir (doğrulama izlemesiz okur); her değerlendirme,
-    /// yeniden değerlendirme ve tarama kendi bağlamında, üretimdeki grafikle koşar (<see cref="BankServiceGraph"/>). Kimlikler,
-    /// özetler ve anahtar üretilir.
+    /// yeniden değerlendirme ve tarama kendi bağlamında, üretimdeki grafikle koşar (<see cref="BankServiceGraph"/>); her grafiğin
+    /// bildirimleri (shopper push'u, yayıncıya havale bildirimi) tek kaydediciye (<see cref="Push"/>) gider. Kimlikler, özetler ve
+    /// anahtar üretilir.
     /// </summary>
     private sealed class Kit : IDisposable
     {
@@ -442,7 +478,14 @@ public sealed class UnmatchedReevaluationTests
 
         public LicenseDbContext Db { get; }
 
+        /// <summary>Kitin bütün grafiklerinin bildirim kaydedicisi.</summary>
+        public RecordingNotificationSender Push { get; } = new();
+
         public void Dispose() => Db.Dispose();
+
+        /// <summary>Ana lisansın kiracısı (yayıncıya giden bildirimin alıcısı).</summary>
+        public Task<Guid> TenantAsync() =>
+            Db.Licenses.AsNoTracking().Where(l => l.Id == LicenseId).Select(l => l.CustomerId).SingleAsync();
 
         /// <summary>Aynı depoya yeni bağlam; <paramref name="interceptor"/> verilirse kayıtlarına takılır.</summary>
         public LicenseDbContext NewDb(IInterceptor? interceptor = null)
@@ -455,7 +498,7 @@ public sealed class UnmatchedReevaluationTests
         public async Task<BankEvaluationOutcome> EvaluateAsync(BankTransaction tx)
         {
             await using var db = NewDb();
-            return await BankServiceGraph.Build(db, Bank, Sales).Decisions
+            return await BankServiceGraph.Build(db, Bank, Sales, Push).Decisions
                 .EvaluateAsync(tx, BankDecisionSurface.Sink, CancellationToken.None);
         }
 
@@ -463,7 +506,7 @@ public sealed class UnmatchedReevaluationTests
             BankDecisionSurface surface = BankDecisionSurface.Sweep)
         {
             await using var db = NewDb();
-            return await BankServiceGraph.Build(db, Bank, Sales).Decisions
+            return await BankServiceGraph.Build(db, Bank, Sales, Push).Decisions
                 .ReevaluateUnmatchedAsync(transactionId, surface, CancellationToken.None);
         }
 
@@ -473,7 +516,7 @@ public sealed class UnmatchedReevaluationTests
             IInterceptor? interceptor = null)
         {
             await using var db = NewDb(interceptor);
-            return await BankServiceGraph.Build(db, Bank, Sales).Decisions.ConfirmAsync(LicenseId, transactionId,
+            return await BankServiceGraph.Build(db, Bank, Sales, Push).Decisions.ConfirmAsync(LicenseId, transactionId,
                 new BankConfirmInput(customer, revision, Guid.NewGuid(), null, null, []),
                 new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), Guid.NewGuid(),
                 DataDestruction.AdminActor, CancellationToken.None);
@@ -484,7 +527,7 @@ public sealed class UnmatchedReevaluationTests
         public async Task<BankRevertReply> RevertAsync(Guid transactionId, int revision)
         {
             await using var db = NewDb();
-            return await BankServiceGraph.Build(db, Bank, Sales).Decisions.RevertAsync(LicenseId, transactionId,
+            return await BankServiceGraph.Build(db, Bank, Sales, Push).Decisions.RevertAsync(LicenseId, transactionId,
                 BankRevertReason.WrongCustomer, revision, Guid.NewGuid(),
                 new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), DataDestruction.AdminActor,
                 CancellationToken.None);
@@ -494,14 +537,14 @@ public sealed class UnmatchedReevaluationTests
         public async Task SweepAsync()
         {
             await using var db = NewDb();
-            await BankServiceGraph.Build(db, Bank, Sales).Sweep.RunAsync(CancellationToken.None);
+            await BankServiceGraph.Build(db, Bank, Sales, Push).Sweep.RunAsync(CancellationToken.None);
         }
 
         /// <summary>Bağdaştırıcının yeniden değerlendirme penceresinin başı (<see cref="PaymentMatchReconciler.ReevaluationSince"/>).</summary>
         public DateTimeOffset ReevaluationSince(DateTimeOffset now)
         {
             using var db = NewDb();
-            return BankServiceGraph.Build(db, Bank, Sales).Reconciler.ReevaluationSince(now);
+            return BankServiceGraph.Build(db, Bank, Sales, Push).Reconciler.ReevaluationSince(now);
         }
 
         public Task<List<PaymentMatch>> RowsAsync() => Db.PaymentMatches.AsNoTracking().ToListAsync();

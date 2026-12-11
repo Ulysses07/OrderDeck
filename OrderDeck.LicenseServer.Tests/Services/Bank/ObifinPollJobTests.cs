@@ -93,11 +93,21 @@ public sealed class ObifinPollJobTests
         public LicenseDbContext? Db { get; set; }
         /// <summary>Kayıttan sonra çağrılır: test araya girebilir ya da eşleştirici hatası taklit edebilir.</summary>
         public Func<BankTransaction, Task>? OnReceive { get; set; }
+        /// <summary><see cref="IBankTransactionSink.FlushAsync"/> çağrı sayısı.</summary>
+        public int Flushes { get; private set; }
+        /// <summary>Her flush'ın aldığı jeton (S3c planı Karar 4: iptal edilemez olmalı).</summary>
+        public List<CancellationToken> FlushTokens { get; } = new();
         public Task OnNewIncomingAsync(BankTransaction tx, CancellationToken ct)
         {
             Received.Add(tx);
             if (Db is not null) StatesAtCall.Add(Db.Entry(tx).State);
             return OnReceive?.Invoke(tx) ?? Task.CompletedTask;
+        }
+        public Task FlushAsync(CancellationToken ct)
+        {
+            Flushes++;
+            FlushTokens.Add(ct);
+            return Task.CompletedTask;
         }
     }
 
@@ -1496,5 +1506,100 @@ public sealed class ObifinPollJobTests
         tx.CounterpartyIbanMasked.Should().Be(BankHasher.ShortValueMask);
         var account = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.ObifinAccountId == 6);
         (account.IbanFullCount, account.IbanMaskedCount, account.IbanEmptyCount).Should().Be((0, 1, 0));
+    }
+
+    // S3c planı Görev 5 (Karar 4, Review Focus 1): sink'in biriktirdiği soruların bildirimi bağlantının çekimi nasıl biterse bitsin
+    // bir kez gider. Sayfalar ayrı commit edilir: sonraki sayfanın hatası, kimlik değişimi, Obifin reddi ya da iptal commit'li
+    // soruların bildirimini düşürmemeli (tarama onları bir daha değerlendirmez).
+
+    [Fact]
+    public async Task Cekim_basariyla_bitince_FlushAsync_bir_kez()
+    {
+        using var db = NewDb(); var client = new ScriptedObifin(); var today = new DateOnly(2026, 9, 25);
+        var (job, svc, sink) = Build(db, client, today);
+        await SeedVerifiedAsync(db, svc, cursor: 0, backfilled: true);
+        client.Transactions.Add(Tx(1, new DateTime(2026, 9, 25, 9, 0, 0), 100m));
+        client.Transactions.Add(Tx(2, new DateTime(2026, 9, 25, 9, 1, 0), 110m));
+
+        await job.RunAsync(CancellationToken.None);
+
+        sink.Received.Should().HaveCount(2);
+        sink.Flushes.Should().Be(1, "bağlantı başına tek flush, hareket başına değil");
+    }
+
+    [Fact]
+    public async Task Sonraki_sayfa_gecici_hatayla_duserse_de_FlushAsync_kosar()
+    {
+        using var db = NewDb(); var today = new DateOnly(2026, 9, 25);
+        var client = new ScriptedObifin { PageCap = 1, FailOnCall = 2, FailWith = () => new HttpRequestException("Name or service not known") };
+        var (job, svc, sink) = Build(db, client, today);
+        await SeedVerifiedAsync(db, svc, cursor: 0, backfilled: true);
+        client.Transactions.Add(Tx(1, new DateTime(2026, 9, 25, 9, 0, 0), 100m));
+        client.Transactions.Add(Tx(2, new DateTime(2026, 9, 25, 9, 1, 0), 110m));
+
+        var act = () => job.RunAsync(CancellationToken.None);
+
+        await act.Should().ThrowAsync<AggregateException>();
+        sink.Received.Should().ContainSingle("ilk sayfa hatadan önce yazıldı").Which.ObifinId.Should().Be(1);
+        sink.Flushes.Should().Be(1, "ilk sayfanın commit'li sorusu bildirilmeli");
+    }
+
+    [Fact]
+    public async Task Kimlik_degisince_ve_Obifin_reddinde_FlushAsync_kosar()
+    {
+        // Kimlik değişimi: ikinci sayfanın kaydından önce admin kimliği değiştirir (IdentityChangedException, iş normal döner).
+        var dbName = $"obifin-poll-{Guid.NewGuid():N}";
+        using (var db = NewDb(dbName))
+        {
+            var client = new ScriptedObifin { PageCap = 2 }; var today = new DateOnly(2026, 9, 25);
+            var (job, svc, sink) = Build(db, client, today);
+            var lic = await SeedVerifiedAsync(db, svc, cursor: 0, backfilled: true);
+            for (var i = 1; i <= 4; i++) client.Transactions.Add(Tx(i, new DateTime(2026, 9, 25, 8, i, 0), 10m));
+            client.BeforeCall = async call =>
+            {
+                if (call != 2) return;
+                using var admin = NewDb(dbName);
+                var c = await admin.ObifinConnections.SingleAsync(x => x.LicenseId == lic);
+                c.UserCode = $"api-{Guid.NewGuid():N}@x"; c.UpdatedAt = DateTimeOffset.UtcNow;
+                c.Status = ObifinConnectionStatus.Unverified;
+                await admin.SaveChangesAsync();
+            };
+
+            await job.RunAsync(CancellationToken.None);
+
+            sink.Received.Should().HaveCount(2, "ön koşul: ilk sayfa değişimden önce yazıldı");
+            sink.Flushes.Should().Be(1, "kimlik değişimi ilk sayfanın bildirimini düşürmez");
+        }
+
+        // Obifin reddi: Failed + LastError, iş normal döner.
+        using (var db = NewDb())
+        {
+            var client = new ScriptedObifin { FailOnCall = 1 }; var today = new DateOnly(2026, 9, 25);
+            var (job, svc, sink) = Build(db, client, today);
+            var lic = await SeedVerifiedAsync(db, svc, cursor: 0, backfilled: true);
+            client.Transactions.Add(Tx(1, new DateTime(2026, 9, 25, 9, 0, 0), 100m));
+
+            await job.RunAsync(CancellationToken.None);
+
+            (await db.ObifinConnections.AsNoTracking().SingleAsync(c => c.LicenseId == lic)).Status
+                .Should().Be(ObifinConnectionStatus.Failed, "ön koşul: Obifin reddi");
+            sink.Flushes.Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public async Task Is_iptalinde_FlushAsync_iptal_edilemez_jetonla_kosar()
+    {
+        using var db = NewDb(); using var cts = new CancellationTokenSource(); var today = new DateOnly(2026, 9, 25);
+        var client = new ScriptedObifin { CancelCallerOnCall = cts };
+        var (job, svc, sink) = Build(db, client, today);
+        await SeedVerifiedAsync(db, svc, cursor: 0, backfilled: true);
+
+        var act = () => job.RunAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        sink.Flushes.Should().Be(1);
+        // finally işin jetonunu geçirseydi bildirici kapı okumasında OCE alır, commit'li sorunun bildirimi kalıcı kaybolurdu.
+        sink.FlushTokens[0].CanBeCanceled.Should().BeFalse();
     }
 }

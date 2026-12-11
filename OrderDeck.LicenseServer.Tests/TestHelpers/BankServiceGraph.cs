@@ -20,8 +20,8 @@ namespace OrderDeck.LicenseServer.Tests.TestHelpers;
 /// <summary>
 /// Havale değerlendirmesinin servis grafiği, testler için tek yerde (S3a planı Görev 10): eşleştirici, bağdaştırıcı, beklenti
 /// okuyucusu, izler, tahsis yazıcısı, ödeme kararı etkileri (S3b), havale okuyucusu ("Evet"in dekont adayları, S3b), kargo
-/// koşucusunun commit sonrası tetiği (S3d planı Görev 7), <c>Shortage</c> izleyicisi (S3d planı Görev 9), karar servisi, tarama ve
-/// dekont onayının bağdaştırma işi (S3b planı Görev 11:
+/// koşucusunun commit sonrası tetiği (S3d planı Görev 7), <c>Shortage</c> izleyicisi (S3d planı Görev 9), karar servisi, yayıncıya
+/// havale bildiricisi (S3c planı Görev 4), tarama ve dekont onayının bağdaştırma işi (S3b planı Görev 11:
 /// iş karar servisine sorar). <see cref="Build"/> grafiği verilen bağlamla doğrudan kurar (üretimdeki gibi hepsi aynı kapsamlı bağlamı
 /// paylaşır; günlükler boş); <see cref="AddTo"/> üretimin banka kayıtlarının değerlendirme için gereken kısmını DI'a ekler
 /// (<c>Program.cs</c>'teki kayıtların aynısı). Kurucular değişince yalnız burası değişir.
@@ -30,18 +30,21 @@ internal static class BankServiceGraph
 {
     /// <summary>Grafiği <paramref name="db"/> ile kurar. Ayarlar verilmezse varsayılanlar: anahtarsız banka ayarı (hiçbir lisans
     /// <c>enabled</c> olmaz, gölge yol) ve alt sınırsız satış senkronu; push verilmezse kaydedici (gönderilen bildirim yalnız
-    /// belleğe); Hangfire istemcisi verilmezse kendi bellek deposuna yazan istemci (tetiğin kuyrukladığı iş koşmaz, sunucu yok).</summary>
+    /// belleğe); tek push örneği hem ödeme kararı etkilerine hem bildiriciye gider. Hangfire istemcisi verilmezse kendi bellek
+    /// deposuna yazan istemci (tetiğin kuyrukladığı iş koşmaz, sunucu yok).</summary>
     public static (PaymentMatcher Matcher, PaymentMatchReconciler Reconciler, BankPaymentDecisionService Decisions,
-        BankMatchSweepJob Sweep, PaymentMatchReconcileJob Job) Build(LicenseDbContext db, BankOptions? bank = null,
-        SalesSyncOptions? sales = null, INotificationSender? push = null, IBackgroundJobClient? jobs = null)
+        BankMatchSweepJob Sweep, PaymentMatchReconcileJob Job, BankTransferReader Reader, BankTransferNotifier Notifier) Build(
+        LicenseDbContext db, BankOptions? bank = null, SalesSyncOptions? sales = null, INotificationSender? push = null,
+        IBackgroundJobClient? jobs = null)
     {
         var bankOptions = Options.Create(bank ?? new BankOptions());
+        var sender = push ?? new RecordingNotificationSender();
         var matcher = new PaymentMatcher(db, bankOptions, NullLogger<PaymentMatcher>.Instance);
         var reconciler = new PaymentMatchReconciler(db, matcher, bankOptions, NullLogger<PaymentMatchReconciler>.Instance);
         var ids = new CustomerIdResolver(db);
         var traces = new BankPaymentTraces(db);
         var expectations = new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bankOptions);
-        var effects = new PaymentDecisionEffects(db, push ?? new RecordingNotificationSender(),
+        var effects = new PaymentDecisionEffects(db, sender,
             new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance), NullLogger<PaymentDecisionEffects>.Instance);
         var reader = new BankTransferReader(db, matcher, traces, expectations, bankOptions, NullLogger<BankTransferReader>.Instance);
         var trigger = new ShippingStepTrigger(jobs ?? new BackgroundJobClient(new MemoryStorage()),
@@ -49,15 +52,16 @@ internal static class BankServiceGraph
         var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,
             reader, trigger, new ShortageTracker(db, expectations, ids), bankOptions, Options.Create(sales ?? new SalesSyncOptions()),
             NullLogger<BankPaymentDecisionService>.Instance);
-        var sweep = new BankMatchSweepJob(db, reconciler, decisions, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
+        var notifier = new BankTransferNotifier(db, sender, bankOptions, NullLogger<BankTransferNotifier>.Instance);
+        var sweep = new BankMatchSweepJob(db, reconciler, decisions, notifier, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
         var job = new PaymentMatchReconcileJob(db, reconciler, decisions, NullLogger<PaymentMatchReconcileJob>.Instance);
-        return (matcher, reconciler, decisions, sweep, job);
+        return (matcher, reconciler, decisions, sweep, job, reader, notifier);
     }
 
     /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı, ödeme
-    /// kararı etkileri ve havale okuyucusu dahil (S3b), kargo koşucusunun tetiği ve <c>Shortage</c> izleyicisi (S3d). Bağlam ve günlük
-    /// çağıranındır; etiket uygulayıcısı, push ve Hangfire istemcisi çağıran kaydetmediyse eklenir (push kaydedici, istemci kendi bellek
-    /// deposuna yazar).</summary>
+    /// kararı etkileri ve havale okuyucusu dahil (S3b), kargo koşucusunun tetiği ve <c>Shortage</c> izleyicisi (S3d), yayıncıya havale
+    /// bildiricisi (S3c). Bağlam ve günlük çağıranındır; etiket uygulayıcısı, push ve Hangfire istemcisi çağıran kaydetmediyse eklenir
+    /// (push kaydedici, istemci kendi bellek deposuna yazar).</summary>
     public static IServiceCollection AddTo(IServiceCollection services)
     {
         services.AddOptions<BankOptions>();
@@ -77,6 +81,7 @@ internal static class BankServiceGraph
         services.AddScoped<ShippingStepTrigger>();
         services.AddScoped<ShortageTracker>();
         services.AddScoped<BankPaymentDecisionService>();
+        services.AddScoped<BankTransferNotifier>();
         services.AddScoped<BankMatchSweepJob>();
         return services;
     }

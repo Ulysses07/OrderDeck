@@ -958,9 +958,15 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     /// <c>manual</c>; kanıtı <c>;reeval</c> ekli (IBAN hafızası değişince üretilmiş) öneride <c>reeval</c> doğru. Önerisiz satırda kanıt
     /// ekli olsa da (sonuçsuz ya da yalnız aday üreten yeniden değerlendirme) yanlış: §11.4 yalnız sonradan üretilmiş öneriye verilen
     /// kararları ayrı sayar. <c>DetailsJson</c> Karar 26'nın anahtarlarını taşır; ham açıklama, kullanıcı adı, IBAN özeti ve maskeli
-    /// IBAN yazılmaz.</summary>
+    /// IBAN yazılmaz. <c>confirmsProposal</c> (S3c planı Karar 9 c): seçilen kişi önerinin kişisi mi, kişi düzeyinde
+    /// (<see cref="PaymentMatchReconciler.HumanStatusAsync"/>'in ikinci değeri): öneri ve önerinin kişisinin öbür satırı
+    /// (<c>same-person</c>: aynı <c>GroupId</c>'li TT satırı, kişi düzeyi karşılaştırma) doğru, başka müşteri ve önerisiz satır yanlış;
+    /// reeval kollarında da aynı kural. Önerinin kopya satırı (<c>merged-copy</c>, <c>MergedIntoId</c>) asıl kayda çözülür, Id eşitliğiyle
+    /// doğru.</summary>
     [Theory]
     [InlineData("proposal")]
+    [InlineData("same-person")]
+    [InlineData("merged-copy")]
     [InlineData("other-customer")]
     [InlineData("candidate")]
     [InlineData("manual")]
@@ -973,7 +979,11 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         var license = await AddLicenseAsync(tenant.CustomerId);
         (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
         var now = DateTimeOffset.UtcNow;
-        var proposed = await AddCustomerAsync(license);
+        var group = $"G-{Guid.NewGuid():N}";
+        var proposed = await AddCustomerAsync(license, "instagram", c =>
+        {
+            if (kind == "same-person") c.GroupId = group;
+        });
         var other = await AddCustomerAsync(license);
         var hash = NewHash();
         if (kind is "candidate" or "candidate-reeval")
@@ -981,25 +991,40 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             await AddBondAsync(license, proposed, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-4), now.AddDays(-4));
             await AddBondAsync(license, other, hash, IbanMemorySource.ManualMatch, null, now.AddDays(-3), now.AddDays(-3));
         }
+        // Önerinin kişisinin öbür satırı (aynı GroupId, kişi düzeyi): yalnız same-person kolunda seçilir. Asıl kayda çözülmez,
+        // karşılaştırma Id eşitliğinden geçmez, kişi düzeyi sürümün SamePersonAsync'ine düşer.
+        var samePerson = kind == "same-person"
+            ? await AddCustomerAsync(license, "tiktok", c => c.GroupId = group)
+            : Guid.Empty;
+        // Önerinin kopya satırı: yalnız merged-copy kolunda seçilir; onay asıl kayda (öneriye) çözer.
+        var mergedCopy = kind == "merged-copy"
+            ? await AddCustomerAsync(license, "instagram", c => c.MergedIntoId = proposed)
+            : Guid.Empty;
         const string reeval = PaymentMatcher.ReevaluationEvidenceSuffix;
-        (PaymentMatchDecision Decision, Action<PaymentMatch> Row, Guid Chosen, string Kind, bool Reeval) setup = kind switch
-        {
-            "proposal" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), proposed, "proposal", false),
-            "reeval" => (PaymentMatchDecision.Awaiting, m =>
+        (PaymentMatchDecision Decision, Action<PaymentMatch> Row, Guid Chosen, string Kind, bool Reeval, bool ConfirmsProposal) setup =
+            kind switch
             {
-                Propose(m, proposed);
-                m.Evidence += reeval;
-            }, proposed, "proposal", true),
-            "other-customer" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), other, "other-customer", false),
-            "candidate" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2", other, "candidate", false),
-            // Yalnız aday üreten yeniden değerlendirmenin sorusu: öneri yok, kanıt ekli.
-            "candidate-reeval" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2" + reeval, other,
-                "candidate", false),
-            // Sonuçsuz yeniden değerlendirmenin eşleşmeyen satırı (yalnız kanıt yazılır): öneri yok, kanıt ekli.
-            "manual-reeval" => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal" + reeval, other, "manual", false),
-            _ => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal", other, "manual", false),
-        };
-        var (decision, shapeRow, chosen, expectedKind, expectedReeval) = setup;
+                "proposal" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), proposed, "proposal", false, true),
+                "same-person" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), samePerson, "proposal", false, true),
+                "merged-copy" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), mergedCopy, "proposal", false, true),
+                "reeval" => (PaymentMatchDecision.Awaiting, m =>
+                {
+                    Propose(m, proposed);
+                    m.Evidence += reeval;
+                }, proposed, "proposal", true, true),
+                "other-customer" => (PaymentMatchDecision.Awaiting, m => Propose(m, proposed), other, "other-customer", false,
+                    false),
+                "candidate" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2", other, "candidate", false,
+                    false),
+                // Yalnız aday üreten yeniden değerlendirmenin sorusu: öneri yok, kanıt ekli.
+                "candidate-reeval" => (PaymentMatchDecision.Awaiting, m => m.Evidence = "iban-memory-shared:2" + reeval, other,
+                    "candidate", false, false),
+                // Sonuçsuz yeniden değerlendirmenin eşleşmeyen satırı (yalnız kanıt yazılır): öneri yok, kanıt ekli.
+                "manual-reeval" => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal" + reeval, other, "manual", false,
+                    false),
+                _ => (PaymentMatchDecision.Unmatched, m => m.Evidence = "no-signal", other, "manual", false, false),
+            };
+        var (decision, shapeRow, chosen, expectedKind, expectedReeval, expectedConfirmsProposal) = setup;
         var tx = await AddTransferAsync(license, decision, now.AddHours(-1), shape: Iban(hash), row: shapeRow);
 
         (await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(chosen, 1)))
@@ -1007,19 +1032,23 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
 
         var confirmed = (await EventsAsync(tx.Id)).Should().ContainSingle(kind).Subject;
         var details = ConfirmDetailsOf(confirmed);
-        (details.Kind, details.Reeval).Should().Be((expectedKind, expectedReeval), kind);
-        var username = await WithDbAsync(db => db.WpfCustomerProjections.AsNoTracking()
+        (details.Kind, details.Reeval, details.ConfirmsProposal)
+            .Should().Be((expectedKind, expectedReeval, expectedConfirmsProposal), kind);
+        // Kopya satır (merged-copy) birleştirme süzgecinin dışında: süzgeçsiz okunur.
+        var username = await WithDbAsync(db => db.WpfCustomerProjections.AsNoTracking().IgnoreQueryFilters()
             .Where(c => c.Id == chosen).Select(c => c.Username).SingleAsync());
         foreach (var leaked in new[] { tx.Description!, username, hash, tx.CounterpartyIbanMasked! })
             confirmed.DetailsJson.Should().NotContain(leaked, kind);
     }
 
-    /// <summary>Commit sonrası (tasarım §4.1; S3b planı Görev 8, Karar 5): banka satırının <c>PaymentApproved</c> etiketi shopper'ın
-    /// telefonuyla, shopper'sız satırda onaylanan asıl kaydın telefonuyla (<c>TryApplyAndSaveByWpfCustomersAsync</c>, hex). Shopper
-    /// push'u (S3c) ve gölge bağdaştırma işi yok. Aynı <c>requestId</c>'nin tekrarı (200, ilk yanıt) commit sonrası etkileri koşmaz:
-    /// silinen etiket geri gelmez, aynı özetin sonradan doğan eşleşmeyen satırı soruya dönmez.</summary>
+    /// <summary>Commit sonrası (tasarım §4.1, §10; S3b planı Görev 8, Karar 5; S3c planı Karar 3): banka satırının
+    /// <c>PaymentApproved</c> etiketi shopper'ın telefonuyla, shopper'sız satırda onaylanan asıl kaydın telefonuyla
+    /// (<c>TryApplyAndSaveByWpfCustomersAsync</c>, hex). Shopper'lı banka satırına banka onayının tek push'u
+    /// (<see cref="PaymentPushTexts.BankPaymentApprovedPushBody"/>; ayrıntısı <see cref="BankShopperPushTests"/>'te), shopper'sıza
+    /// yok; gölge bağdaştırma işi yok. Aynı <c>requestId</c>'nin tekrarı (200, ilk yanıt) commit sonrası etkileri koşmaz: silinen
+    /// etiket geri gelmez, push yinelenmez, aynı özetin sonradan doğan eşleşmeyen satırı soruya dönmez.</summary>
     [Fact]
-    public async Task Commit_sonrasi_etiket_telefonla_ya_da_musteri_hexiyle_push_ve_is_yok()
+    public async Task Commit_sonrasi_etiket_ve_banka_satirinin_push_u_gider_is_yok()
     {
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
@@ -1048,9 +1077,13 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (shopperPayment.ShopperId, customerPayment.ShopperId).Should().Be(((Guid?)shopper, (Guid?)null), "ön koşul");
         (await LabelsAsync(shopperConversation)).Should().Equal(new[] { label }, "shopper'ın telefonuyla");
         (await LabelsAsync(customerConversation)).Should().Equal(new[] { label }, "shopper'sız: asıl kaydın telefonuyla");
-        _factory.Push.SentToShoppers.Should().NotContain(n => n.ShopperIds.Contains(shopper)
-            || (n.Data != null && n.Data.Values.Contains(shopperPayment.Id.ToString()))
-            || (n.Data != null && n.Data.Values.Contains(customerPayment.Id.ToString())), "banka satırının push'u S3c'de");
+        PushesFor(shopperPayment.Id).Should().ContainSingle("shopper'lı banka satırının onay push'u").Which
+            .Should().BeEquivalentTo(new
+            {
+                ShopperIds = new[] { shopper },
+                Body = PaymentPushTexts.BankPaymentApprovedPushBody,
+            });
+        PushesFor(customerPayment.Id).Should().BeEmpty("shopper'sız banka satırına push yok");
         foreach (var payment in new[] { shopperPayment, customerPayment })
             ReconcileJobs(payment.Id).Should().Be(0, "gölge bağdaştırma işi zamanlanmaz (§4.1)");
 
@@ -1065,6 +1098,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
 
         (await LabelsAsync(shopperConversation)).Should().BeEmpty("tekrar etiket koşmaz");
         (await LabelsAsync(customerConversation)).Should().BeEmpty("tekrar etiket koşmaz");
+        PushesFor(shopperPayment.Id).Should().ContainSingle("tekrar push göndermez");
+        PushesFor(customerPayment.Id).Should().BeEmpty();
         (await RowAsync(late.Id)).Should().BeEquivalentTo(lateBefore, o => o.Excluding(m => m.BankTransaction),
             "tekrar yeniden değerlendirme koşmaz");
         (await EventsAsync(late.Id)).Should().BeEmpty();
@@ -1197,6 +1232,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         });
         var details = ConfirmDetailsOf(confirmed);
         (details.Decision, details.Revision, details.Kind).Should().Be(("approved", 2, "receipt-approve"));
+        details.ConfirmsProposal.Should().BeTrue("seçilen kişi önerinin kişisi (öneri IG, dekont aynı kişinin TT satırında; S3c "
+            + "planı Karar 9 c)");
         details.Expectations.Should().Equal(new[] { (record, 1, 250m) });
         var bond = (await BondsAsync(license, hash)).Should().ContainSingle("IBAN Karar 2 ile").Subject;
         (bond.Id, bond.WpfCustomerId, bond.LearnedFrom).Should().Be((details.MemoryId!.Value, ig, IbanMemorySource.BankConfirm));
@@ -1372,6 +1409,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         }, "seçim ve kargo adımı yok: OrderSetReliable boş (S3d Karar 5'in değeri yalnız adım doğuran Evet'te)");
         var details = ConfirmDetailsOf(confirmed);
         (details.Decision, details.Revision, details.Kind).Should().Be(("closedbyreceipt", 2, "receipt-link"));
+        details.ConfirmsProposal.Should().BeTrue("dekontun kişisi önerinin kişisi (S3c planı Karar 9 c)");
         details.Expectations.Should().BeEmpty();
         (details.MemoryId, details.LearnedFrom).Should().Be(((Guid?)bond.Id, (string?)null));
         (details.ShippingReason, details.Shrunk, details.Difference).Should().Be(
@@ -1398,6 +1436,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (revertedRow.Decision, revertedRow.PaymentId, revertedRow.ActualWpfCustomerId, revertedRow.Status)
             .Should().Be((PaymentMatchDecision.ClosedByReceipt, (Guid?)revertedReceipt.Id, (Guid?)customer,
                 PaymentMatchStatus.ManualOnly), "müşterisi bilinmeyen dekontta kararın müşterisi isteğinki");
+        ConfirmDetailsOf((await EventsAsync(reverted.Id)).Single(e => e.Action == BankDecisionActions.Confirmed))
+            .ConfirmsProposal.Should().BeFalse("önerisiz satır: dekontun kişisi öneri değil (S3c planı Karar 9 c)");
 
         (await ConfirmOkAsync(tenant.Client, manualTx.Id,
                 ConfirmBody(receiptOwner, 1, receipt: manualReceipt.Id, receiptStatus: "approved")))
@@ -1405,6 +1445,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         var manualRow = await RowAsync(manualTx.Id);
         (manualRow.Decision, manualRow.PaymentId, manualRow.ActualWpfCustomerId)
             .Should().Be((PaymentMatchDecision.ClosedByReceipt, (Guid?)manualReceipt.Id, (Guid?)receiptOwner));
+        ConfirmDetailsOf((await EventsAsync(manualTx.Id)).Single(e => e.Action == BankDecisionActions.Confirmed))
+            .ConfirmsProposal.Should().BeFalse("önerisiz satır: dekontun kişisi öneri değil (S3c planı Karar 9 c)");
         (await BondsAsync(license, manualHash)).Select(m => (m.WpfCustomerId, m.LearnedFrom, m.SourceBankTransactionId))
             .Should().Equal(new[] { (receiptOwner, IbanMemorySource.HumanApproval, (Guid?)manualTx.Id) },
                 "elle kararın öğrettiği çift önce silinir ve sayılmaz: dekontun müşterisine çelişkisiz HumanApproval çifti");
@@ -1504,8 +1546,11 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             (Guid?)receipt.Id, (Guid?)b, PaymentMatchStatus.Contradicted), "karar dekontun kişisine, durum B'ye göre");
         (await BondsAsync(license, hash)).Select(m => (m.WpfCustomerId, m.LearnedFrom))
             .Should().Equal(new[] { (b, IbanMemorySource.HumanApproval) }, "çift B'ye, A'ya yok");
-        (await EventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Confirmed).Should().ContainSingle()
-            .Which.WpfCustomerId.Should().Be(b, "olayın müşterisi B");
+        var confirmed = (await EventsAsync(tx.Id)).Where(e => e.Action == BankDecisionActions.Confirmed).Should().ContainSingle()
+            .Subject;
+        confirmed.WpfCustomerId.Should().Be(b, "olayın müşterisi B");
+        ConfirmDetailsOf(confirmed).ConfirmsProposal.Should().BeFalse(
+            "dekontun kişisi (B) önerinin kişisi (A) değil: uyum dekontla kapanan kişiyle ölçülür (S3c planı Karar 9 c)");
         (await GapAsync(gap)).ResolvedBankTransactionId.Should().Be(tx.Id, "dekontun gap'i çözülür");
 
         // A canlı, dekontun müşterisi silinmiş: hiçbir şey yazılmaz.
@@ -2324,7 +2369,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     }
 
     /// <summary><c>Confirmed</c> olayının <c>DetailsJson</c>'ı (S3b planı Karar 26; S3d planı Karar 27): anahtarlar telin sırasıyla
-    /// sabit; karar, revizyon, tür, <c>reeval</c>, çift ve önceki kaynağı, seçilen kayıtlar (Id, okunan sürüm, tahsis edilen tutar),
+    /// sabit; karar, revizyon, tür, <c>reeval</c>, <c>confirmsProposal</c> (S3c planı Karar 9 c), çift ve önceki kaynağı, seçilen kayıtlar (Id, okunan sürüm, tahsis edilen tutar),
     /// havalenin tutarı ve kargo alanları (doğum nedeni küçük harf, kendiliğinden bağlanan küçülmüş kayıtlar, fazla ödemeli
     /// <c>OrdersChanged</c>'ın farkı; boşlar da yazılır). Kargo alanlarının kuralı <see cref="Shipping.ShippingStepBirthTests"/>'te.</summary>
     private static ConfirmEventDetails ConfirmDetailsOf(BankDecisionEvent e)
@@ -2332,8 +2377,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         using var document = JsonDocument.Parse(e.DetailsJson!);
         var root = document.RootElement;
         root.EnumerateObject().Select(p => p.Name).Should().Equal(
-            "decision", "decisionRevision", "kind", "reeval", "memoryId", "learnedFrom", "expectations", "amount",
-            "shippingReason", "shrunk", "difference");
+            "decision", "decisionRevision", "kind", "reeval", "confirmsProposal", "memoryId", "learnedFrom", "expectations",
+            "amount", "shippingReason", "shrunk", "difference");
         static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
         var shrunk = root.GetProperty("shrunk");
         var difference = root.GetProperty("difference");
@@ -2342,6 +2387,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             root.GetProperty("decisionRevision").GetInt32(),
             root.GetProperty("kind").GetString(),
             root.GetProperty("reeval").GetBoolean(),
+            root.GetProperty("confirmsProposal").GetBoolean(),
             GuidOrNull(root.GetProperty("memoryId")),
             root.GetProperty("learnedFrom").GetString(),
             root.GetProperty("expectations").EnumerateArray()
@@ -2363,6 +2409,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         int Revision,
         string? Kind,
         bool Reeval,
+        bool ConfirmsProposal,
         Guid? MemoryId,
         string? LearnedFrom,
         IReadOnlyList<(Guid Id, int Version, decimal Amount)> Expectations,

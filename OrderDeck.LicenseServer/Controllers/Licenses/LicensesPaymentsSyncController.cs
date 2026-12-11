@@ -89,7 +89,8 @@ public sealed class LicensesPaymentsSyncController : ControllerBase
             .Where(p => p.LicenseId == licenseId && ids.Contains(p.Id))
             .ToDictionaryAsync(p => p.Id, ct);
 
-        var newPendingPayments = new List<(string PayerName, decimal Amount)>();
+        // Yalnız sayı: bildirim gövdesi ad ve tutar taşımaz (KVKK karar 9; BuildPaymentNotification).
+        var newPendingCount = 0;
 
         foreach (var item in req.Payments)
         {
@@ -131,7 +132,7 @@ public sealed class LicensesPaymentsSyncController : ControllerBase
                     CreatedAt = now,
                     UpdatedAt = now
                 });
-                newPendingPayments.Add((item.PayerName, item.Amount));
+                newPendingCount++;
             }
         }
 
@@ -155,25 +156,25 @@ public sealed class LicensesPaymentsSyncController : ControllerBase
         }
 
         // Yeni gelen pending dekontlar için fan-out. Push hatası sync'i bozmaz.
-        if (newPendingPayments.Count > 0)
+        if (newPendingCount > 0)
         {
             try
             {
-                var (title, body) = BuildPaymentNotification(newPendingPayments);
+                var (title, body) = BuildPaymentNotification(newPendingCount);
                 await _push.SendToCustomerAsync(
                     customerId, title, body,
                     new Dictionary<string, string>
                     {
                         ["type"] = "payment",
                         ["licenseId"] = licenseId.ToString(),
-                        ["count"] = newPendingPayments.Count.ToString()
+                        ["count"] = newPendingCount.ToString()
                     }, ct);
             }
             catch (Exception ex)
             {
                 _log.LogWarning(ex,
                     "Push send failed for new payments (license={LicenseId}, count={Count})",
-                    licenseId, newPendingPayments.Count);
+                    licenseId, newPendingCount);
             }
         }
 
@@ -237,21 +238,13 @@ public sealed class LicensesPaymentsSyncController : ControllerBase
     }
 
     /// <summary>
-    /// Push notification metni. Tek dekont → "Ali Veli, 250,00 ₺", çoklu →
-    /// "3 yeni dekont, toplam 750,00 ₺". TR currency formatlı.
+    /// Yeni bekleyen dekontların push metni: yalnız sayı. Başlık "Yeni dekont", gövde "{N} yeni dekont" (tek dekontta da:
+    /// "1 yeni dekont"). Ödeyen adı ve tutar YAZILMAZ: gövde Google FCM'ye ve tenant'ın bütün cihazlarının kilit ekranına
+    /// gider (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6). Metin uygulamadan yüklemeyle ortak
+    /// (<see cref="BroadcasterPushTexts"/>).
     /// </summary>
-    public static (string Title, string Body) BuildPaymentNotification(
-        IReadOnlyList<(string PayerName, decimal Amount)> items)
-    {
-        var tr = System.Globalization.CultureInfo.GetCultureInfo("tr-TR");
-        if (items.Count == 1)
-        {
-            var p = items[0];
-            return ("Yeni dekont", $"{p.PayerName} — {p.Amount.ToString("N2", tr)} ₺");
-        }
-        var total = items.Sum(p => p.Amount);
-        return ("Yeni dekont", $"{items.Count} yeni dekont, toplam {total.ToString("N2", tr)} ₺");
-    }
+    public static (string Title, string Body) BuildPaymentNotification(int count)
+        => (BroadcasterPushTexts.NewReceiptTitle, BroadcasterPushTexts.NewReceiptBody(count));
 
     /// <summary>Kargo PR E: client'tan gelen directive string'i enum'a parse eder.
     /// null/empty/invalid → Normal (default). Bilinçli: eski WPF client'ları

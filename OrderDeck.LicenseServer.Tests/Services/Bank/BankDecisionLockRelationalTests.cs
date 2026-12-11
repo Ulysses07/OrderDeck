@@ -238,6 +238,96 @@ public sealed class BankDecisionLockRelationalTests : IAsyncLifetime
         (personLevel.Incoming, rowLevel.Incoming).Should().Be((5, 5));
     }
 
+    [Fact]
+    public async Task Karar_olcumu_SQLe_cevrilir()
+    {
+        // Karar ölçümünün iki sorgusu (S3c planı Görev 9, Karar 9 g): karar katmanı sayımı (dize saklanan karar sütununda GROUP BY,
+        // gelen hareketin anı) ve olay sorgusu (eylem kümesi parametre olarak, TxId dolu, olayın anı). Her eylemden ve her karardan birer
+        // satır; aynı tohum hem gerçek SQL Server'a hem taze InMemory'ye yazılır, iki sonuç birebir aynı olmalı (beklenen sayılar elle
+        // yazılmaz: sorgu çevirisi sınanır, sayaç tanımları BankDecisionMetricsTests'te). JSON bellekte çözülür.
+        Seeded s;
+        await using (var seed = NewDb(interceptor: null)) s = await SeedAsync(seed, connected: false);
+        var now = DateTimeOffset.UtcNow;
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var rows = new List<object>();
+        foreach (var decision in Enum.GetValues<PaymentMatchDecision>())
+        {
+            var t = Incoming(s.LicenseId, 100m + (int)decision, now.AddDays(-2), "EFT GELEN", hash: null);
+            rows.Add(t);
+            rows.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = t.Id, Status = PaymentMatchStatus.NoProposal,
+                Decision = decision, MatcherVersion = decision == PaymentMatchDecision.Awaiting ? null : PaymentMatcher.PersonLevelVersion,
+                CreatedAt = t.OccurredAt, UpdatedAt = t.OccurredAt,
+            });
+        }
+        var outgoing = Incoming(s.LicenseId, 90m, now.AddDays(-2), "EFT GIDEN", hash: null);
+        outgoing.Direction = BankTransactionDirection.Outgoing;
+        var old = Incoming(s.LicenseId, 80m, now.AddDays(-31), "EFT GELEN", hash: null);
+        rows.Add(outgoing);
+        rows.Add(old);
+        foreach (var t in new[] { outgoing, old })
+            rows.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, BankTransactionId = t.Id, Status = PaymentMatchStatus.NoProposal,
+                Decision = PaymentMatchDecision.Awaiting, CreatedAt = t.OccurredAt, UpdatedAt = t.OccurredAt,
+            });
+        var tick = 0;
+        BankDecisionEvent Event(string action, Guid? tx, object details, Guid? customer = null, bool? wouldAuto = null,
+            bool? orderSet = null, DateTimeOffset? at = null) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, CreatedAt = at ?? now.AddDays(-5).AddMinutes(++tick), TxId = tx,
+            ActorKind = BankDecisionActorKind.System, Surface = BankDecisionSurface.Sink, Action = action,
+            RuleVersion = BankAutoApproveRule.Version, WouldAutoApprove = wouldAuto, OrderSetReliable = orderSet,
+            WpfCustomerId = customer, DetailsJson = System.Text.Json.JsonSerializer.Serialize(details, web),
+        };
+        var expectation = Guid.NewGuid();
+        var evaluation = new { decision = "awaiting", expectations = new[] { new { id = expectation, version = 1, remaining = 100m } } };
+        var human = new { decision = "unmatched", decisionRevision = 2 };
+        var (asked, reasked, closed) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        rows.AddRange(new object[]
+        {
+            Event(BankDecisionActions.Evaluated, asked, evaluation, s.CustomerId, wouldAuto: true, orderSet: true),
+            Event(BankDecisionActions.Confirmed, asked, new
+            {
+                decision = "approved", decisionRevision = 2, kind = "proposal", reeval = false, confirmsProposal = true,
+                expectations = new[] { new { id = expectation, version = 1, amount = 100m } },
+            }, s.CustomerId, orderSet: false),
+            Event(BankDecisionActions.Reverted, asked, new { decision = "unmatched", decisionRevision = 3, kind = "revert" }),
+            Event(BankDecisionActions.Evaluated, reasked, new { decision = "unmatched" }, wouldAuto: false),
+            Event(BankDecisionActions.Dismissed, reasked, human),
+            Event(BankDecisionActions.Restored, reasked, human),
+            Event(BankDecisionActions.Reevaluated, reasked, new { decision = "awaiting" }, s.OtherCustomerId, wouldAuto: false),
+            Event(BankDecisionActions.Declined, reasked, human, s.OtherCustomerId),
+            Event(BankDecisionActions.ReceiptClosed, closed, new { decision = "closedbyreceipt", decisionRevision = 2 }, s.CustomerId),
+            Event(BankDecisionActions.ListViewed, closed, new { txIds = new[] { closed } }),
+            Event(BankDecisionActions.ShipmentBound, tx: null, new { bound = 1 }),
+            Event(BankDecisionActions.Declined, Guid.NewGuid(), human, at: now.AddDays(-31)),
+        });
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.AddRange(rows);
+            await db.SaveChangesAsync();
+        }
+        var memoryOptions = new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseInMemoryDatabase($"bank-decision-metrics-sql-{Guid.NewGuid():N}").Options;
+        await using (var memory = new LicenseDbContext(memoryOptions))
+        {
+            memory.AddRange(rows);
+            await memory.SaveChangesAsync();
+        }
+
+        BankDecisionSummary fromSql, fromMemory;
+        await using (var verify = NewDb(interceptor: null))
+            fromSql = await new BankDecisionMetrics(verify).ComputeAsync(s.LicenseId, 30, now, CancellationToken.None);
+        await using (var memory = new LicenseDbContext(memoryOptions))
+            fromMemory = await new BankDecisionMetrics(memory).ComputeAsync(s.LicenseId, 30, now, CancellationToken.None);
+
+        fromMemory.DecisionLayer.Should().NotBeEmpty("ön koşul: tohum karar katmanı satırı taşır");
+        fromMemory.Versions.Should().NotBeEmpty("ön koşul: tohum karar olayı taşır");
+        fromSql.Should().BeEquivalentTo(fromMemory, o => o.WithStrictOrdering(), "SQL Server sorguyu InMemory ile aynı okur");
+    }
+
     private sealed record Seeded(Guid LicenseId, Guid ShopperId, Guid CustomerId, Guid OtherCustomerId, string Hash);
 
     private LicenseDbContext NewDb(IInterceptor? interceptor)

@@ -66,8 +66,8 @@ public sealed record ReceiptApprovalResult(PaymentDecisionOutcome Outcome, IRead
 /// </list>
 /// 2-4 yalnız kazanan karardan sonra çalışır ve onu geri almaz; "Aynı ödeme"de (<see cref="PaymentDecisionOutcome.SameAsBank"/>) ve
 /// seçim istenen ya da bayat istekte hiçbiri koşmaz. Etiket ve bildirim ödeme kararının ortak etkileridir
-/// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") etiketi kullanır, banka satırının push'u
-/// S3c'de (tasarım §15); adımlar ve sıraları burada aynıdır.
+/// (<see cref="PaymentDecisionEffects"/>, S3b planı Görev 8): havale onayı ("Evet") ikisini de kullanır, push'un metni ödemenin
+/// kaynağından (banka satırında "Ödemen alındı.", tasarım §10, S3c planı Karar 3); adımlar ve sıraları burada aynıdır.
 /// </summary>
 public sealed class PaymentApprovalService
 {

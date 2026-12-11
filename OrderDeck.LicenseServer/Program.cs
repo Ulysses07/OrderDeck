@@ -405,6 +405,8 @@ public class Program
         // talepler kapatılıp silinebilir.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankSubjectRequestService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatchMetrics>();
+        // Karar katmanının ölçümü (spec 2026-10-10 §4.5, §11.4; S3c): salt okur, yalnız bağlam. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankDecisionMetrics>();
         // Dekont onayı bu işi ApprovalDelay sonrasına zamanlar (PaymentApprovalService.ApproveAsync); tekrarlayan iş değil.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatchReconcileJob>();
         // İstisna: sink çekim işinin bağlamını PAYLAŞMAZ — koşu başına kendi alt kapsamını açar (bkz. sınıf özeti).
@@ -415,7 +417,13 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Observability.AdminJobAlerts>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Privacy.DataDestructionDigestJob>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankDataRetentionJob>();
+        // Yayıncıya havale bildirimi (spec 2026-10-10 §6 "Yayıncıya push"; S3c planı Karar 4): taramanın koşuda yeni doğan
+        // sorularını lisans başına tek bildirimle gönderir; gönderim anında hâli yeniden okur, hiç fırlatmaz. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankTransferNotifier>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankMatchSweepJob>();
+        // Besleme bekçisi (spec 2026-10-10 §14 "Gözlem"; S3c planı Karar 7-8): sorular açık lisansın bayat beslemesini, takılı
+        // hareketini ve kalıcı bağlantı hatasını lisans × neden başına günde bir yöneticiye yazar; takvim ScheduleBankJobs'ta.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob>();
         // Hizmet sonu + 30 gün yerel silme ve Obifin tarafının hatırlatması (KVKK K-6, Ö-9). BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankServiceEndPurgeJob>();
         builder.Services.AddScoped<PasswordResetCodeService>();
@@ -1038,13 +1046,13 @@ public class Program
 
         // Banka modülü anahtarsız KAPALI açılır: master merge = otomatik prod deploy, .env'de eksik bir
         // OrderDeck__Bank__HashKey lisans sunucusunu düşürmemeli. Karar tüm yapılandırma kaynakları yüklendikten sonra
-        // (IOptions) verilir; uyarı açılışta tek sefer. Obifin çekimi, hesap yenileme ve eşleştirme taraması zamanlanmaz;
-        // saklama ve hizmet sonu işleri BankHasher istemez, zaten saklanmış satırlar için yine koşar (ScheduleBankJobs).
+        // (IOptions) verilir; uyarı açılışta tek sefer. Obifin çekimi, hesap yenileme, eşleştirme taraması ve besleme bekçisi
+        // zamanlanmaz; saklama ve hizmet sonu işleri BankHasher istemez, zaten saklanmış satırlar için yine koşar (ScheduleBankJobs).
         var bankEnabled = OrderDeck.LicenseServer.Services.Bank.BankHasher.IsValidKey(
             app.Services.GetRequiredService<IOptions<OrderDeck.LicenseServer.Services.Bank.BankOptions>>().Value.HashKey);
         if (!bankEnabled)
             app.Logger.LogWarning(
-                "{Reason} — obifin-poll, obifin-accounts ve bank-match-sweep zamanlanmadı; saklama işleri (bank-data-retention, bank-service-end-purge) yine koşar",
+                "{Reason} — obifin-poll, obifin-accounts, bank-match-sweep ve bank-feed-watchdog zamanlanmadı; saklama işleri (bank-data-retention, bank-service-end-purge) yine koşar",
                 OrderDeck.LicenseServer.Services.Bank.BankHasher.DisabledMessage);
 
         // KVKK karar 8 (2026-10-23): silinen müşterinin sipariş metni boşaltması varsayılan açık. .env'de eski örnekten kalmış
@@ -1277,9 +1285,9 @@ public class Program
                 j => j.RunAsync(CancellationToken.None),
                 "52 4 * * *");  // 04:52 UTC daily
 
-            // Banka (Obifin): obifin-poll */5, obifin-accounts :02 saatlik, bank-match-sweep :07 saatlik,
-            // bank-data-retention 04:57 UTC, bank-service-end-purge 05:17 UTC. Anahtar yoksa Obifin işleri ve tarama
-            // kayıtlanmaz, eskileri silinir; saklama ve hizmet sonu işleri yine kaydolur — takvim ve gerekçeler ScheduleBankJobs'ta.
+            // Banka (Obifin): obifin-poll */5, obifin-accounts :02 saatlik, bank-match-sweep :07 saatlik, bank-feed-watchdog
+            // :12 saatlik, bank-data-retention 04:57 UTC, bank-service-end-purge 05:17 UTC. Anahtar yoksa Obifin işleri, tarama ve
+            // bekçi kayıtlanmaz, eskileri silinir; saklama ve hizmet sonu işleri yine kaydolur — takvim ve gerekçeler ScheduleBankJobs'ta.
             ScheduleBankJobs(manager, bankEnabled);
         }
 
@@ -1497,9 +1505,10 @@ public class Program
     /// Banka işlerinin Hangfire takvimi (saatler UTC — Hangfire varsayılanı, bu repo saat dilimi vermiyor).
     ///
     /// <para><paramref name="enabled"/> = <see cref="OrderDeck.LicenseServer.Services.Bank.BankHasher.IsValidKey"/>
-    /// (<c>OrderDeck:Bank:HashKey</c>). Anahtar yoksa <c>obifin-poll</c>, <c>obifin-accounts</c> ve <c>bank-match-sweep</c>
-    /// KAYDOLMAZ, önceki bir açılıştan kalan kayıtları silinir: Hangfire kaydı depoda kalıcıdır, anahtar kalkınca bile Obifin
-    /// işleri her 5 dakikada bir BankHasher hatasıyla düşerlerdi; çekim yokken taranacak yeni hareket de gelmez.
+    /// (<c>OrderDeck:Bank:HashKey</c>). Anahtar yoksa <c>obifin-poll</c>, <c>obifin-accounts</c>, <c>bank-match-sweep</c> ve
+    /// <c>bank-feed-watchdog</c> KAYDOLMAZ, önceki bir açılıştan kalan kayıtları silinir: Hangfire kaydı depoda kalıcıdır, anahtar
+    /// kalkınca bile Obifin işleri her 5 dakikada bir BankHasher hatasıyla düşerlerdi; çekim yokken taranacak yeni hareket de
+    /// gelmez, anahtarsız hiçbir lisansta sorular açık olmadığı için bekçinin bakacağı lisans da yoktur.
     /// <c>bank-data-retention</c> ve <c>bank-service-end-purge</c> ise anahtardan bağımsız HEP kaydolur: BankHasher istemezler ve
     /// saklama tablosundaki ve hizmet sonundaki silme KVKK yükümlülüğüdür — anahtar kalksa da zaten saklanmış satırlar için
     /// koşmalı.</para>
@@ -1511,6 +1520,11 @@ public class Program
     /// <para><c>bank-match-sweep</c> dakika 7'de, saatlik: 5 dakikalık ızgara (çekim, SMS/İYS işleri) ve :02 dışında; günlük
     /// işlerin hiçbiri de :07'de koşmaz. Kendi kilidi var (<see cref="OrderDeck.LicenseServer.Services.Bank.BankMatchSweepJob.LockResource"/>);
     /// çekimle eşzamanlılığı eşleştiricinin tek öneri indeksi çözer.</para>
+    ///
+    /// <para><c>bank-feed-watchdog</c> dakika 12'de, saatlik (S3c planı Karar 7): :07 taramasından sonra, taramanın boşalttığı takılı
+    /// hareketi uyarmasın; 5 dakikalık ızgara, :02-:05, :13 (imha özeti) ve S3d kargo tıklarının <c>1-59/5</c>'i dışında, hiçbir
+    /// günlük iş de :12'de koşmaz. Kendi kilidi var
+    /// (<see cref="OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob.LockResource"/>); yalnız sorular açık lisanslara bakar.</para>
     ///
     /// <para><c>bank-data-retention</c> 04:57'de: 04:52 İYS eşitlemesinden sonra ve yine ızgara DIŞINDA. 04:55'te
     /// obifin-poll aynı BankTransactions tablosuna yazar, sms-campaign-recovery / iys-consent-push / iys-consent-verify
@@ -1539,6 +1553,7 @@ public class Program
             manager.RemoveIfExists("obifin-poll");
             manager.RemoveIfExists("obifin-accounts");
             manager.RemoveIfExists("bank-match-sweep");
+            manager.RemoveIfExists(OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob.JobId);
             return;
         }
 
@@ -1559,6 +1574,11 @@ public class Program
             "bank-match-sweep",
             j => j.RunAsync(CancellationToken.None),
             "7 * * * *");
+        // Besleme bekçisi: saatte bir, :12 — taramadan sonra, ızgara dışı (bkz. özet).
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob>(
+            OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob.JobId,
+            j => j.RunAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Bank.BankFeedWatchdogJob.Cron);
     }
 
     /// <summary>
