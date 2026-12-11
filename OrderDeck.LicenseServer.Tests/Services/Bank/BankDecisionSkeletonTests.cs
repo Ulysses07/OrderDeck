@@ -15,9 +15,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// Karar iskeletinin kilit altı kapısı, InMemory (S4 planı Görev 1, Karar 3): kilitten sonra hareket yeniden okunur ve kapı
 /// yeniden koşar. Kapı lisansın hâline "açıkça onayı kaldırılmış hesap"ı ekler (K-6): hareketin lisansında ve
 /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı var ve <c>ApprovedAt</c> boşsa insan kararı 409
-/// <c>matching-stopped</c>, değerlendirme <see cref="BankEvaluationOutcome.GaveUp"/>, gecikmeli bağdaştırma yazmaz. Yüklem lisansla
-/// süzülür: aynı Obifin hesabı başka lisansta onaysız olsa da bu lisansın kararı durmaz. Hesap satırı yoksa bugünkü gibi karar
-/// verilir. Geri alma ve bağ kaldırma üç hâlde açıktır, kilit altı kapı almaz. InMemory'de işlem ve kilit yoktur; kapı ve yeniden
+/// <c>matching-stopped</c>, değerlendirme <see cref="BankEvaluationOutcome.GaveUp"/>, eşleşmeyenin yeniden sorulması yanlış,
+/// gecikmeli bağdaştırma yazmaz. Yüklem lisansla süzülür: aynı Obifin hesabı başka lisansta onaysız olsa da bu lisansın kararı
+/// durmaz. Hesap satırı yoksa bugünkü gibi karar verilir. Geri alma ve bağ kaldırma üç hâlde açıktır, kilit altı kapı almaz. InMemory'de işlem ve kilit yoktur; kapı ve yeniden
 /// okuma yine koşar. Kilitte bekleyen yarışlar <see cref="BankDecisionSkeletonRelationalTests"/>'te (SQL Server).
 /// </summary>
 public sealed class BankDecisionSkeletonTests
@@ -29,20 +29,28 @@ public sealed class BankDecisionSkeletonTests
         var customer = kit.AddCustomer("ornek_musteri34");
         var tx = kit.AddTx("HAVALE ornek_musteri34", hash: NewHash());
         kit.AddAwaiting(tx, customer);
+        // "Geri aç"ın satırı: aynı hesabın gözardı edilmiş hareketi.
+        var dismissed = kit.AddTx("EFT GELEN", amount: 120m);
+        kit.AddDismissed(dismissed, revision: 2);
         kit.AddAccount(kit.LicenseId, tx.ObifinAccountId, approved: false);
         (await kit.GateAsync()).Should().Be(BankQuestionState.Enabled, "ön koşul: hâl açık, yalnız hesabın onayı kaldırılmış");
         var before = await kit.RowAsync(tx.Id);
+        var dismissedBefore = await kit.RowAsync(dismissed.Id);
 
         var confirm = await kit.ConfirmAsync(tx.Id, customer, revision: 1);
         var decline = await kit.DecideAsync(d => d.DeclineAsync(kit.LicenseId, tx.Id, 1, Guid.NewGuid(), Owner,
             CancellationToken.None));
         var dismiss = await kit.DecideAsync(d => d.DismissAsync(kit.LicenseId, tx.Id, 1, Guid.NewGuid(),
             BankDismissReason.OwnTransfer, note: null, Owner, CancellationToken.None));
+        var restore = await kit.DecideAsync(d => d.RestoreAsync(kit.LicenseId, dismissed.Id, 2, Guid.NewGuid(), Owner,
+            CancellationToken.None));
 
-        new[] { confirm.Kind, decline.Kind, dismiss.Kind }.Should().AllBeEquivalentTo(BankDecisionReplyKind.MatchingStopped,
-            "onayı kaldırılmış hesabın verisi işlenmez (K-6)");
+        new[] { confirm.Kind, decline.Kind, dismiss.Kind, restore.Kind }.Should().AllBeEquivalentTo(
+            BankDecisionReplyKind.MatchingStopped, "onayı kaldırılmış hesabın verisi işlenmez (K-6)");
         (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction),
             "satır ve revizyon değişmez");
+        (await kit.RowAsync(dismissed.Id)).Should().BeEquivalentTo(dismissedBefore, o => o.Excluding(m => m.BankTransaction),
+            "gözardı edilmiş satır geri açılmaz");
         (await kit.EventsAsync()).Should().BeEmpty("olay yazılmaz");
         (await kit.Db.Payments.AsNoTracking().CountAsync(p => p.LicenseId == kit.LicenseId)).Should().Be(0, "ödeme yazılmaz");
         (await kit.Db.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == kit.LicenseId)).Should().Be(0);
@@ -62,6 +70,25 @@ public sealed class BankDecisionSkeletonTests
         (await kit.EventsAsync()).Should().BeEmpty("Evaluated yazılmaz");
     }
 
+    /// <summary><c>Unmatched → Awaiting</c>'in kilit altı kapısı (Karar 3): açıklamadaki kullanıcı adı öneri üretse de onayı
+    /// kaldırılmış hesabın eşleşmeyen satırı soruya dönmez. Sonuç yanlış, satır ve revizyon değişmez, <c>Reevaluated</c> yok.</summary>
+    [Fact]
+    public async Task Onayi_kaldirilmis_hesabin_eslesmeyen_satiri_yeniden_sorulmaz()
+    {
+        using var kit = new Kit();
+        kit.AddCustomer("ornek_musteri34");
+        var tx = kit.AddTx("HAVALE ornek_musteri34", hash: NewHash());
+        kit.AddUnmatched(tx, revision: 1);
+        kit.AddAccount(kit.LicenseId, tx.ObifinAccountId, approved: false);
+        var before = await kit.RowAsync(tx.Id);
+
+        (await kit.ReevaluateAsync(tx.Id)).Should().BeFalse("kilit altı kapı onayı kaldırılmış hesabı görür");
+
+        (await kit.RowAsync(tx.Id)).Should().BeEquivalentTo(before, o => o.Excluding(m => m.BankTransaction),
+            "satır ve revizyon değişmez");
+        (await kit.EventsAsync()).Should().BeEmpty("Reevaluated yazılmaz");
+    }
+
     [Fact]
     public async Task Onayi_kaldirilmis_hesabin_hareketine_bagdastirma_yazmaz()
     {
@@ -77,7 +104,8 @@ public sealed class BankDecisionSkeletonTests
         await using (var db = kit.NewDb())
             written = await BankServiceGraph.Build(db, kit.Bank).Decisions.ReconcileReceiptAsync(receipt.Id, CancellationToken.None);
 
-        written.Should().BeFalse("kilit altı kapı onayı kaldırılmış hesabı görür: dal yazmaz, iş gölge yolunu koşar");
+        written.Should().BeFalse("onayı kaldırılmış hesabın hareketi aday değil (S4 kontrolcü kararı 24; kilit altı kapı da görür): "
+            + "dal yazmaz, iş gölge yolunu koşar");
         (await kit.Db.PaymentMatches.AsNoTracking().CountAsync(m => m.BankTransactionId == tx.Id)).Should().Be(0, "satır yazılmaz");
         (await kit.Db.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == kit.LicenseId)).Should().Be(0,
             "bağ öğretilmez");
@@ -253,6 +281,32 @@ public sealed class BankDecisionSkeletonTests
             Db.SaveChanges();
         }
 
+        /// <summary>Karar katmanındaki eşleşmeyen satır: öneri yok, kişi düzeyi sürüm, verilen revizyon, jeton çekim anı.</summary>
+        public void AddUnmatched(BankTransaction tx, int revision)
+        {
+            Db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+                Layer = PaymentMatchLayer.None, Evidence = "no-signal", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                Decision = PaymentMatchDecision.Unmatched, DecisionRevision = revision, DecidedVia = BankDecisionSurface.Panel,
+                CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+            });
+            Db.SaveChanges();
+        }
+
+        /// <summary>Gözardı edilmiş satır (kendi havalesi): öneri yok, verilen revizyon.</summary>
+        public void AddDismissed(BankTransaction tx, int revision)
+        {
+            Db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+                Layer = PaymentMatchLayer.None, Evidence = "no-signal", MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                Decision = PaymentMatchDecision.Dismissed, DismissReason = BankDismissReason.OwnTransfer, DecisionRevision = revision,
+                DecidedVia = BankDecisionSurface.Panel, CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+            });
+            Db.SaveChanges();
+        }
+
         /// <summary>Lisansın Obifin hesabı; <paramref name="approved"/> yanlışsa onayı kaldırılmış (yönetici reddi, KVKK Ö-10).</summary>
         public void AddAccount(Guid licenseId, long obifinAccountId, bool approved)
         {
@@ -307,6 +361,13 @@ public sealed class BankDecisionSkeletonTests
         {
             await using var db = NewDb();
             return await BankServiceGraph.Build(db, Bank).Decisions.EvaluateAsync(tx, BankDecisionSurface.Sink,
+                CancellationToken.None);
+        }
+
+        public async Task<bool> ReevaluateAsync(Guid txId)
+        {
+            await using var db = NewDb();
+            return await BankServiceGraph.Build(db, Bank).Decisions.ReevaluateUnmatchedAsync(txId, BankDecisionSurface.Sweep,
                 CancellationToken.None);
         }
 

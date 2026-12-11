@@ -884,7 +884,9 @@ public sealed class BankPaymentDecisionService(
                 },
                 ct,
                 // Kilit altı kapı (S4 planı Karar 3): kapının Since sınaması da kilit altında; durdurma ya da hesap reddi commit
-                // ettikten sonra bekleyen bağdaştırma ClosedByReceipt, bağ, IBAN durumu ve olay yazmaz (K-6).
+                // ettikten sonra bekleyen bağdaştırma ClosedByReceipt, bağ, IBAN durumu ve olay yazmaz, Shadow döner (K-6). Ardından
+                // işin koştuğu gölge yolu da bağ ve IBAN yazmaz: hesap reddinde aday seçimi onayı kaldırılmış hesabın hareketini eler
+                // (BankAccountApproval; S4 kontrolcü kararı 24), durdurmada plan hiç kurulmaz (MatchingStateAsync).
                 lockedGate: async fresh => await LockedEvaluationGateAsync(fresh, sinceBound: true, ct) is { } reason
                     ? new Bypass<ReceiptReconcileStep>(ReceiptReconcileStep.Shadow, reason)
                     : null);
@@ -2296,13 +2298,12 @@ public sealed class BankPaymentDecisionService(
     }
 
     /// <summary>Hareketin hesabının onayı açıkça kaldırılmış mı (S4 planı Karar 3, K-6): hareketin lisansında ve
-    /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı var ve <c>ApprovedAt</c> boş. Satır (<c>LicenseId</c>,
-    /// <c>ObifinAccountId</c>) tekildir ve aynı Obifin kullanıcısı başka lisansta da kayıtlı olabilir: lisans süzgeçsiz yüklem başka
-    /// lisanstaki reddin satırıyla bu lisansın kararlarını durdururdu. Satır yoksa görüş yok (çekim yalnız onaylı hesabın hareketini
-    /// yazar; reddedilen hesabın satırı maske için kalır). Okur, yazmaz.</summary>
+    /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı var ve <c>ApprovedAt</c> boş. Kural tek yerde
+    /// (<see cref="BankAccountApproval.RevokedAccountIds"/>, lisans süzgeçli; satır yoksa görüş yok): onay bağdaştırmasının aday seçimi
+    /// aynı hareketi eler (S4 kontrolcü kararı 24). Değerler okunan hareketten: hareket satırı arada silinse de (hesap reddinin
+    /// kilitsiz silme partisi) kural hesaptan okunur. Okur, yazmaz.</summary>
     private Task<bool> RevokedAccountAsync(BankTransaction tx, CancellationToken ct) =>
-        db.BankAccounts.AsNoTracking().AnyAsync(a => a.LicenseId == tx.LicenseId && a.ObifinAccountId == tx.ObifinAccountId
-            && a.ApprovedAt == null, ct);
+        db.BankAccounts.AsNoTracking().RevokedAccountIds(tx.LicenseId).ContainsAsync(tx.ObifinAccountId, ct);
 
     /// <summary>İnsan kararlarının ortak sırası (sınıf özeti, "İnsan kararları"; Karar 6; "Evet" de, S3b planı Karar 4): satır
     /// (izlenen), bu isteğin ilk yanıtı, satırsız ya da <c>None</c> satırda <c>stale</c>, revizyon (<c>Awaiting</c>'de <c>stale</c>,

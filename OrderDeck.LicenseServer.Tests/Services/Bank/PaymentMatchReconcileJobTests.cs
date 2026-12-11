@@ -385,7 +385,92 @@ public sealed class PaymentMatchReconcileJobTests : IClassFixture<ApiFactory>
         (await GapsAsync(s.PaymentId)).Should().BeEmpty("bağlı dekont gap'e düşmez");
     }
 
+    /// <summary>KVKK K-6 (S4 kontrolcü kararı 24): onayı açıkça kaldırılmış hesabın (hareketin lisansında ve
+    /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı, <c>ApprovedAt</c> boş) hareketi onay bağdaştırmasının adayı
+    /// değildir. <c>enabled</c> lisansta dal yazmaz ve iş gölge yolunu koşar; gölge yolu da (<c>enabled</c> olmayan lisansta doğrudan)
+    /// adayı eler: bağ, karar, IBAN bağı ve olay yok. Tek adayı elenen dekont <c>NoCandidate</c> gap'ine düşer. Seçim adayı elemeseydi
+    /// gölge yolu onayı kaldırılmış hesabın hareketine bağ ve <c>HumanApproval</c> IBAN bağı yazardı (hesap reddinin silme partileriyle
+    /// yarışta).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Onayi_kaldirilmis_hesabin_hareketi_onay_bagdastirmasinda_baglanmaz(bool enabled)
+    {
+        var s = await SeedAsync(PaymentStatus.Approved, questions: (enabled, DateTimeOffset.UtcNow.AddDays(-3)), shadowRow: !enabled);
+        await AddAccountAsync(s.LicenseId, s.Tx.ObifinAccountId, approved: false);
+        (await GateAsync(s.LicenseId)).Should().Be(enabled ? BankQuestionState.Enabled : BankQuestionState.Off,
+            "ön koşul: hâl lisansın bayrağından, hesabın onayı kaldırılmış");
+
+        await RunAsync(s.PaymentId);
+
+        var rows = await RowsAsync(s.Tx.Id);
+        rows.Should().NotContain(m => m.PaymentId != null || m.ActualWpfCustomerId != null || m.DecidedAt != null
+            || m.Decision != PaymentMatchDecision.None, "bağ ve karar yazılmaz");
+        if (enabled) rows.Should().BeEmpty("karar satırı yazılmaz");
+        else rows.Should().ContainSingle("gölge satırı yerinde kalır");
+        (await WithDbAsync(db => db.PaymentMatches.AnyAsync(m => m.PaymentId == s.PaymentId))).Should().BeFalse("dekont bağlanmaz");
+        (await BondsAsync(s.LicenseId)).Should().BeEmpty("IBAN bağı öğretilmez");
+        (await EventsAsync(s.LicenseId)).Should().BeEmpty("olay yazılmaz");
+        (await GapsAsync(s.PaymentId)).Select(g => g.Reason).Should().Equal(new[] { PaymentMatchGapReason.NoCandidate },
+            "tek aday elendi");
+    }
+
+    /// <summary>(koruma, S4 kontrolcü kararı 24) Eleme yalnız bu lisansta onayı açıkça kaldırılmış hesabındır: hesap satırı yoksa
+    /// (görüş yok), hesap onaylıysa ya da aynı <c>ObifinAccountId</c>'li onaysız satır başka lisanstaysa hareket bugünkü gibi bağlanır;
+    /// <c>enabled</c>'da kararla aynı kayıtta (<c>ClosedByReceipt</c>), değilse gölge bağla.</summary>
+    [Theory]
+    [InlineData(true, "yok")]
+    [InlineData(false, "yok")]
+    [InlineData(true, "onayli")]
+    [InlineData(false, "onayli")]
+    [InlineData(true, "baska-lisansta-onaysiz")]
+    [InlineData(false, "baska-lisansta-onaysiz")]
+    public async Task Hesap_satiri_yok_onayli_ya_da_baska_lisansta_onaysiz_hareket_bugunku_gibi_baglanir(bool enabled, string account)
+    {
+        var s = await SeedAsync(PaymentStatus.Approved, questions: (enabled, DateTimeOffset.UtcNow.AddDays(-3)), shadowRow: !enabled);
+        if (account == "onayli") await AddAccountAsync(s.LicenseId, s.Tx.ObifinAccountId, approved: true);
+        if (account == "baska-lisansta-onaysiz")
+            await AddAccountAsync(await AddLicenseAsync(), s.Tx.ObifinAccountId, approved: false);
+
+        await RunAsync(s.PaymentId);
+
+        var row = await RowAsync(s.Tx.Id);
+        (row.PaymentId, row.ActualWpfCustomerId, row.Decision).Should().Be(((Guid?)s.PaymentId, (Guid?)s.WpfCustomerId,
+            enabled ? PaymentMatchDecision.ClosedByReceipt : PaymentMatchDecision.None), $"{account}: bugünkü gibi bağlanır");
+        (await BondsAsync(s.LicenseId)).Should().ContainSingle(account).Which.LearnedFrom.Should().Be(IbanMemorySource.HumanApproval);
+        (await GapsAsync(s.PaymentId)).Should().BeEmpty(account);
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>Lisansın Obifin hesabı (kaydeder); <paramref name="approved"/> yanlışsa onayı kaldırılmış (yönetici reddi).</summary>
+    private Task AddAccountAsync(Guid license, long obifinAccountId, bool approved) =>
+        WithDbAsync(async db =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            db.BankAccounts.Add(new BankAccount
+            {
+                Id = Guid.NewGuid(), LicenseId = license, ObifinAccountId = obifinAccountId, BankaKodu = "qnb", IbanMasked = "TR..",
+                Active = true, RefreshedAt = now, ApprovedAt = approved ? now.AddDays(-10) : null,
+            });
+            return await db.SaveChangesAsync();
+        });
+
+    /// <summary>Başka bir lisans (kaydeder): bayrak kapalı, kimlik alanları üretilir.</summary>
+    private async Task<Guid> AddLicenseAsync()
+    {
+        var id = Guid.NewGuid();
+        await WithDbAsync(async db =>
+        {
+            db.Licenses.Add(new License
+            {
+                Id = id, CustomerId = Guid.NewGuid(), LicenseKey = $"rj-{Guid.NewGuid():N}", SkuCode = "STD", ActivationSlots = 1,
+                IssuedAt = DateTimeOffset.UtcNow, ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+            });
+            return await db.SaveChangesAsync();
+        });
+        return id;
+    }
 
     private static string Letters(int length) =>
         new(Enumerable.Range(0, length).Select(_ => (char)('a' + Random.Shared.Next(26))).ToArray());

@@ -19,7 +19,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// bağlantıda "Evet" kilit altı kapıda 409 <c>matching-stopped</c> alır, ödeme, bağ, IBAN durumu ve olay yok. (3) Bayrağı kapanan
 /// lisansta değerlendirme satır yazmaz (<see cref="BankEvaluationOutcome.GaveUp"/>). (4) Dekont onayı kilitte beklerken dekont
 /// kilitsiz yoldan reddedilir: kilitten sonraki ayrı (izlemesiz) okuma reddi görür, onay hiçbir şey yazmaz. Önce sonuç, en sonda
-/// bekleme iddia edilir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// bekleme iddia edilir. (5) Kilitsiz: onay bağdaştırmasının aday seçimi onayı kaldırılmış hesabın hareketini eler (yüklemin SQL
+/// çevirisi; S4 kontrolcü kararı 24). Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -219,6 +220,56 @@ public sealed class BankDecisionSkeletonRelationalTests : IAsyncLifetime
             "soru kapanmaz");
         (await EventsAsync(s.LicenseId)).Should().NotContain(e => e.Action == BankDecisionActions.ReceiptClosed);
         waited.Should().BeTrue("dekont onayı tutanın özel kilidinde bekledi");
+    }
+
+    /// <summary>(5) Onay bağdaştırmasının aday seçimi onayı kaldırılmış hesabın hareketini SQL'de eler (S4 kontrolcü kararı 24, K-6):
+    /// dekontla aynı tutar ve pencerede iki hareket, biri onayı kaldırılmış hesabın (lisansın <see cref="BankAccount"/> satırı,
+    /// <c>ApprovedAt</c> boş), öbürü onaylı hesabın. Başka lisansta onaylı hesapla aynı <c>ObifinAccountId</c>'li onaysız satır var.
+    /// Gölge yolu tek adayı, onaylı hesabın hareketini bağlar; onayı kaldırılmış hesabın hareketine bağ yok, gap yok. Eleme olmasa iki
+    /// aday belirsizlik gap'i yazardı; yüklem lisanssız olsa onaylı hesap da elenir, gap yazılırdı.</summary>
+    [Fact]
+    public async Task Onay_bagdastirmasi_onayi_kaldirilmis_hesabin_hareketini_aday_saymaz()
+    {
+        var s = await SeedAsync();
+        var other = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var revoked = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash: null);
+        var approved = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash: null);
+        approved.ObifinAccountId = revoked.ObifinAccountId + 1;
+        var receipt = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ShopperId = s.ShopperId, WpfCustomerId = s.CustomerId,
+            PayerName = "DEKONT GONDEREN", Amount = 450m, PaidAt = now.AddHours(-1), ReferansNo = $"r-{Guid.NewGuid():N}",
+            Status = PaymentStatus.Approved, ApprovedAt = now, CreatedAt = now, UpdatedAt = now,
+        };
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.AddRange(revoked, approved);
+            db.Payments.Add(receipt);
+            db.BankAccounts.AddRange(Account(s.LicenseId, revoked.ObifinAccountId, isApproved: false),
+                Account(s.LicenseId, approved.ObifinAccountId, isApproved: true),
+                Account(other.LicenseId, approved.ObifinAccountId, isApproved: false));
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = NewDb())
+            await BankServiceGraph.Build(db, _bank).Reconciler.ReconcileApprovalAsync(
+                await db.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id), CancellationToken.None);
+
+        await using var verify = NewDb();
+        (await verify.PaymentMatches.AsNoTracking().Where(m => m.PaymentId == receipt.Id).Select(m => m.BankTransactionId)
+            .ToListAsync()).Should().Equal(new[] { approved.Id }, "tek aday onaylı hesabın hareketi");
+        (await verify.PaymentMatchGaps.AsNoTracking().CountAsync(g => g.PaymentId == receipt.Id)).Should().Be(0, "gap yok");
+    }
+
+    private static BankAccount Account(Guid licenseId, long obifinAccountId, bool isApproved)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return new BankAccount
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ObifinAccountId = obifinAccountId, BankaKodu = "qnb", IbanMasked = "TR..",
+            Active = true, RefreshedAt = now, ApprovedAt = isApproved ? now.AddDays(-10) : null,
+        };
     }
 
     private sealed record Seeded(Guid LicenseId, Guid OwnerId, Guid CustomerId, Guid ShopperId);
