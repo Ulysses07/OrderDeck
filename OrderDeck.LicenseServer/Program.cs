@@ -405,6 +405,8 @@ public class Program
         // talepler kapatılıp silinebilir.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankSubjectRequestService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatchMetrics>();
+        // Karar katmanının ölçümü (spec 2026-10-10 §4.5, §11.4; S3c): salt okur, yalnız bağlam. BankHasher İSTEMEZ.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankDecisionMetrics>();
         // Dekont onayı bu işi ApprovalDelay sonrasına zamanlar (PaymentApprovalService.ApproveAsync); tekrarlayan iş değil.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.PaymentMatchReconcileJob>();
         // İstisna: sink çekim işinin bağlamını PAYLAŞMAZ — koşu başına kendi alt kapsamını açar (bkz. sınıf özeti).
