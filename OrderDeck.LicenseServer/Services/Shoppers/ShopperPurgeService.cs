@@ -332,12 +332,11 @@ public sealed class ShopperPurgeService
         //       IbanBondPersons'ın sayım kuralıyla): kararsız satırda öneri,
         //       kararlı satırda (kişinin dekontu havaleyi TT'ye ya da IG'ye bağlamış; başka bir kişiye karar da) yalnız öneri
         //       alanları boşalır, karar ve ölçüm kalır. Açıklama silindiği için yeniden hesap yok. Karar katmanındaki satırda da
-        //       (madde 11, S3a): soru kalır, önerisiz sorulur; kural soruya yazınca nedenler önerisiz alt kümeye iner, revizyon
-        //       bir artar (önerisini boşalttığı satırda yeniden denemede de tazelenen satıra bir kez). Önerisiz sorunun izi yalnız
-        //       kanıttadır: kanıtı kimlik kuralı (ScrubMatch) kuraldan önce boşaltırsa kural yazmaz, nedenler ve revizyon kalır
-        //       (S3a planı Karar 11: yalnız kural yazınca). Bu, silinen kişinin kullanıcı adı anahtarı kanıtta geçen satırda ve
-        //       yeniden denemede tazelenen her satırda olur: anahtarı kanıtta geçmeyen önerisiz soruda nedenler ve revizyon
-        //       çakışmasız koşuda değişir, yeniden denenen koşuda kalır. Kimlik kuralının karar satırı S4'te.
+        //       (madde 11, S3a): soru kalır, önerisiz sorulur; nedenler önerisiz alt kümeye iner, revizyon bir artar. Kuralın
+        //       tetiği satırın okunduğu hâlidir (S4 planı Karar 6, madde 11'in istisnası): önerisiz sorunun izi yalnız kanıttadır
+        //       ve kanıtı kimlik kuralı (ScrubMatch) kuraldan önce boşaltmış olabilir (silinen kişinin kullanıcı adı anahtarı
+        //       kanıtta geçen satır), kural yine uygular. Kimlik kuralı da önerisi silinen kişi olan soruyu aynı kuralla önerisiz
+        //       bırakır; iki kural aynı satıra dokunsa da revizyon kayıtta bir kez artar, yeniden denemede tazelenen satıra da.
         //     - Dışlanan hareket (kod ya da TL/TRY dışı para birimi, PaymentMatcher.IsExcluded) kullanıcı adı aramasına girmez:
         //       eşleştirici ona öneri ve kullanıcı adı kanıtı yazmaz ("excluded:{neden}"). Açıklaması yalnız silinen bir bağın
         //       özetinden geliyorsa burada gider, yoksa eşleşmeyen açıklamanın saklamasıyla (BankDataRetentionJob 3. adım,
@@ -402,7 +401,7 @@ public sealed class ShopperPurgeService
         // Sayım kuraldan ÖNCE: kural kimlikleri boşaltır, satırın kişiye bağlı olduğu ondan sonra görünmez.
         var linkedMatches = scrubbedMatches.Where(m => IsLinked(m, purgedCustomers)).ToHashSet();
         _db.CustomerIbanMemories.RemoveRange(ibanMemories);
-        foreach (var m in scrubbedMatches) ScrubMatch(m, purgedCustomers, now);
+        foreach (var m in scrubbedMatches) ScrubMatch(_db, m, purgedCustomers, now);
         foreach (var t in scrubbedTransactions) BankSubjectScrub.Transaction(t, now);
         // IBAN'dan türeyen öneri (yukarıdaki madde) kimlik kuralından SONRA. Önerisi boşalan satır kimlik ve kanıt kaydına geçer,
         // yalnız kanıtı boşalan kanıt kaydındadır; satır bir kez sayılır.
@@ -553,8 +552,9 @@ public sealed class ShopperPurgeService
 
     /// <summary>Eşleşme satırına 3b kuralını uygular: satırın lisansındaki silinen her kimlik için
     /// <see cref="BankSubjectScrub.MatchForCustomer"/>. Kişiye bağlı satırda kimlik ve kanıt, bağlı olmayan (named) satırda
-    /// yalnız kanıt boşalır. Yeniden uygulanabilir: yeniden denemede tazelenen satıra da aynısı.</summary>
-    private static void ScrubMatch(PaymentMatch match, ILookup<Guid, Guid> purgedCustomers, DateTimeOffset now)
+    /// yalnız kanıt boşalır; önerisi silinen kişi olan soru önerisiz kalır (S4 planı Karar 6). Yeniden uygulanabilir: yeniden
+    /// denemede tazelenen satıra da aynısı (tazeleme revizyonun özgün değerini de tazeler).</summary>
+    private static void ScrubMatch(LicenseDbContext db, PaymentMatch match, ILookup<Guid, Guid> purgedCustomers, DateTimeOffset now)
     {
         var ids = purgedCustomers[match.LicenseId];
         if (!ids.Any())
@@ -562,7 +562,7 @@ public sealed class ShopperPurgeService
             BankSubjectScrub.MatchEvidence(match, now);
             return;
         }
-        foreach (var id in ids) BankSubjectScrub.MatchForCustomer(match, id, now);
+        foreach (var id in ids) BankSubjectScrub.MatchForCustomer(db, match, id, now);
     }
 
     /// <summary>
@@ -650,7 +650,7 @@ public sealed class ShopperPurgeService
                 // Arada silinmiş (ayrıldı). Tazelenen satıra kural yeniden uygulanır (idempotent).
                 if (entry.State == EntityState.Detached)
                     continue;
-                ScrubMatch(m, bank.PurgedCustomers, now);
+                ScrubMatch(_db, m, bank.PurgedCustomers, now);
             }
             // IBAN'dan türeyen öneri kuralının satırları da tazelenir ve 3b kuralı onlara da uygulanır: eşzamanlı yazan (dekont
             // bağdaştırması, elle eşleme) satırı silinen kişiye bağlamış olabilir ("Ters yön"); kural yeniden uygulanabilir, bu
@@ -661,7 +661,7 @@ public sealed class ShopperPurgeService
                 var entry = _db.Entry(m);
                 await entry.ReloadAsync(ct);
                 if (entry.State == EntityState.Detached) continue;
-                ScrubMatch(m, bank.PurgedCustomers, now);
+                ScrubMatch(_db, m, bank.PurgedCustomers, now);
             }
             foreach (var t in bank.Transactions)
             {

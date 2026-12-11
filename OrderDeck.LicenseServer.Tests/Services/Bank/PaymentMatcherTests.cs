@@ -704,7 +704,7 @@ public sealed class PaymentMatcherTests
         var m = await Matcher(db).MatchAsync(Incoming(db, lic, "HAVALE ornek_musteri34", hash), CancellationToken.None);
         (m.Status, m.SupportedByIbanMemory).Should().Be((PaymentMatchStatus.Proposed, true), "ön koşul");
 
-        BankSubjectScrub.MatchForCustomer(m, c.Id, DateTimeOffset.UtcNow);
+        BankSubjectScrub.MatchForCustomer(db, m, c.Id, DateTimeOffset.UtcNow);
 
         (m.Status, m.ProposedWpfCustomerId, m.Layer, m.Confidence, m.Evidence, m.SupportedByIbanMemory).Should().Be(
             (PaymentMatchStatus.NoProposal, (Guid?)null, PaymentMatchLayer.None, 0m, (string?)null, false));

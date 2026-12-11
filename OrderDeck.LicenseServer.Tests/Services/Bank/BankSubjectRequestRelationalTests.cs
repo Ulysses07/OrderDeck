@@ -28,11 +28,13 @@ public sealed class BankSubjectRequestRelationalTests : IAsyncLifetime
 
     private readonly SqlServerContainerFixture _sql;
     private HookedFactory _factory = null!;
+    private string _connStr = null!;
     public BankSubjectRequestRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
 
     public async Task InitializeAsync()
     {
-        _factory = new HookedFactory(await _sql.CreateDatabaseAsync());
+        _connStr = await _sql.CreateDatabaseAsync();
+        _factory = new HookedFactory(_connStr);
         _ = _factory.Services; // göçleri şimdi kur
     }
 
@@ -243,5 +245,122 @@ public sealed class BankSubjectRequestRelationalTests : IAsyncLifetime
                 [BankSubjectScrub.IbanMemoryTarget] = 1, [BankSubjectScrub.TransactionTextTarget] = 1,
                 [BankSubjectScrub.LinkedMatchTarget] = 1, [BankSubjectRequestService.IbanHashTarget] = 1,
             }, "önerisi boşalan satır kimlik ve kanıt kaydında, bir kez sayılır");
+    }
+
+    [Fact]
+    public async Task Onerisiz_soru_kurali_SQL_Serverda_ve_yeniden_denemede_ayni()
+    {
+        // S4 planı Karar 6, gerçek SQL Server'da (RCSI açık), iki kol. (a) Önerisiz soru (PR #577 "Devredilenler"): izi yalnız
+        // kanıtta ("iban-memory-shared:2" → IbanShared); kanıt kuralı kanıtı önce boşaltır, öneri kuralının tetiği okunan izdir.
+        // (b) Önerisi bağın müşterisi olan soru: kimlik kuralı ve öneri kuralı aynı satıra dokunur. İlk kayıt eşzamanlı bir yazıyla
+        // (eşleşme jetonu) düşer, talep bir kez baştan yeniden denenir: satırlar taze okunur, revizyonun özgün değeri tazelenir. Sonuç
+        // ilk koşununkiyle aynıdır: nedenler bir kez iner (kanıttan ve öneriden doğan gider, yaş kalır), revizyon bir kez +1, öneri ve
+        // kanıt boş; imha kayıtları bir küme.
+        (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("önkoşul: veritabanında RCSI açık");
+        var iban = BankHasherTests.TestIban();
+        Guid lic, sharedId, proposedId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var hasher = scope.ServiceProvider.GetRequiredService<BankHasher>();
+            var now = DateTimeOffset.UtcNow;
+            var customer = new Customer { Id = Guid.NewGuid(), Email = $"bs-{Guid.NewGuid():N}@example.test", Name = "Bs",
+                PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now };
+            lic = Guid.NewGuid();
+            db.Customers.Add(customer);
+            db.Licenses.Add(new License { Id = lic, CustomerId = customer.Id, LicenseKey = "bs-" + Guid.NewGuid().ToString("N")[..12],
+                SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1) });
+            var bonded = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = lic, Platform = "tiktok",
+                Username = $"u_{Guid.NewGuid():N}", UpdatedAt = now.AddDays(-5) };
+            db.WpfCustomerProjections.Add(bonded);
+            BankTransaction Tx(int obifinId) => new()
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, ObifinId = obifinId, ObifinAccountId = 6, BankaKodu = "qnb",
+                Direction = BankTransactionDirection.Incoming, Amount = 125.5m, Currency = "TL", OccurredAt = now.AddDays(-4),
+                FetchedAt = now.AddDays(-4), Description = "EFT GELEN", CounterpartyName = "Ad Soyad", RawJson = "{}",
+                CounterpartyIbanHash = hasher.HashIban(iban), CounterpartyIbanMasked = BankHasher.MaskIban(iban),
+                CounterpartyIbanHashValid = true,
+            };
+            var sharedTx = Tx(1); var proposedTx = Tx(2);
+            db.BankTransactions.AddRange(sharedTx, proposedTx);
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = bonded.Id,
+                IbanHash = hasher.HashIban(iban)!, IbanMasked = BankHasher.MaskIban(iban), LearnedFrom = IbanMemorySource.HumanApproval,
+                CreatedAt = now.AddDays(-10) });
+            var shared = new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = sharedTx.Id, Layer = PaymentMatchLayer.None, Confidence = 0m,
+                Evidence = "iban-memory-shared:2", Status = PaymentMatchStatus.NoProposal, MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1,
+                AskReasons = BankAskReasons.Format([BankAskReason.IbanShared, BankAskReason.TooOld]),
+                DecidedVia = BankDecisionSurface.Sink, CreatedAt = now.AddDays(-4), UpdatedAt = now.AddDays(-4),
+            };
+            var proposed = new PaymentMatch
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = proposedTx.Id, ProposedWpfCustomerId = bonded.Id,
+                Layer = PaymentMatchLayer.IbanMemory, Confidence = PaymentMatcher.IbanConfidence, SupportedByIbanMemory = true,
+                Evidence = "iban-memory", Status = PaymentMatchStatus.Proposed, MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1,
+                AskReasons = BankAskReasons.Format([BankAskReason.IbanNotConfirmed, BankAskReason.TooOld]),
+                DecidedVia = BankDecisionSurface.Sink, CreatedAt = now.AddDays(-4), UpdatedAt = now.AddDays(-4),
+            };
+            (sharedId, proposedId) = (shared.Id, proposed.Id);
+            db.PaymentMatches.AddRange(shared, proposed);
+            await db.SaveChangesAsync();
+        }
+        Guid requestId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<BankSubjectRequestService>();
+            var request = await service.CreateAsync(scope.ServiceProvider.GetRequiredService<BankHasher>(), lic, iban,
+                BankSubjectRequestKind.Erasure, new DateOnly(2026, 10, 19), "yonetici-1", CancellationToken.None);
+            await service.VerifyAsync(request.Id, BankSubjectVerification.RegisteredContactAndBankDocument, "yonetici-1",
+                CancellationToken.None);
+            requestId = request.Id;
+        }
+        // Talebin her kaydından önce: ilkinde eşzamanlı bir yazı (eşleşmenin jetonunu ilerletir), kayıt düşer; ikincisi yeniden
+        // denemenin kaydıdır. Kancanın kendi kaydı sayılmaz (iç içe koşmaz).
+        var saves = 0;
+        _factory.Hook.BeforeSave = async () =>
+        {
+            if (++saves > 1) return;
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var row = await db.PaymentMatches.SingleAsync(x => x.Id == sharedId);
+            row.UpdatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        };
+
+        try
+        {
+            using var scope = _factory.Services.CreateScope();
+            var result = await scope.ServiceProvider.GetRequiredService<BankSubjectRequestService>()
+                .EraseAsync(requestId, "yonetici-1", CancellationToken.None);
+            result.Matches.Should().Be(2);
+        }
+        finally
+        {
+            _factory.Hook.Reset();
+        }
+
+        saves.Should().Be(2, "ön koşul: ilk kayıt jeton çakışmasıyla düştü, talep bir kez yeniden denendi");
+        using var verify = _factory.Services.CreateScope();
+        var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var rows = await vdb.PaymentMatches.AsNoTracking().Where(x => x.LicenseId == lic).ToDictionaryAsync(x => x.Id);
+        foreach (var id in new[] { sharedId, proposedId })
+        {
+            (rows[id].Decision, rows[id].ProposedWpfCustomerId, rows[id].SupportedByIbanMemory, rows[id].Evidence).Should().Be(
+                (PaymentMatchDecision.Awaiting, (Guid?)null, false, (string?)null), "soru kalır, öneri ve kanıt gider");
+            (rows[id].AskReasons, rows[id].DecisionRevision).Should().Be((BankAskReasons.Format([BankAskReason.TooOld]), 2),
+                "nedenler bir kez iner (yaş kalır), revizyon bir kez artar: yeniden deneme ilk koşuyla aynı");
+        }
+        (await vdb.BankDecisionEvents.AsNoTracking().AnyAsync(e => e.LicenseId == lic)).Should().BeFalse("olay yazılmaz");
+        (await vdb.DataDestructionRecords.AsNoTracking().Where(x => x.RequestId == requestId)
+                .ToDictionaryAsync(x => x.Target, x => x.RowCount))
+            .Should().BeEquivalentTo(new Dictionary<string, int>
+            {
+                [BankSubjectScrub.IbanMemoryTarget] = 1, [BankSubjectScrub.TransactionTextTarget] = 2,
+                [BankSubjectScrub.LinkedMatchTarget] = 1, [BankSubjectScrub.MatchEvidenceTarget] = 1,
+                [BankSubjectRequestService.IbanHashTarget] = 1,
+            }, "tek kayıt kümesi; her satır bir kez sayılır");
     }
 }

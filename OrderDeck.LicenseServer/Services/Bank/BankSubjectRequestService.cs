@@ -220,19 +220,19 @@ public sealed class BankSubjectRequestService
     /// <item>Aynı özetli hareketlerin açıklaması, adı ve ham kaydı silinir; tutar, tarih, kısaltılmış IBAN ve özet kalır (karar 6).</item>
     /// <item>Eşleşme satırında bu IBAN'ın bağlı olduğu her müşterinin kimliği ve kanıt silinir
     /// (<see cref="BankSubjectScrub.MatchForCustomer"/>); bağ yoksa yalnız kanıt — gönderen ile ödemesi sayılan müşteri farklı kişi
-    /// olabilir (karar 7).</item>
+    /// olabilir (karar 7). Önerisi bağın müşterisi olan soru kalır, önerisiz sorulur: nedenler önerisiz alt kümeye iner, revizyon bir
+    /// artar (kimlik kuralının karar satırı, S4 planı Karar 6). Talep müşteriyi silmez: bayat ekranın "Evet"ini revizyon durdurur.</item>
     /// <item>Ardından aynı hareketlerin satırlarında IBAN'dan türeyen öneri de silinir
     /// (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; S2b planı Karar 7, sahip kararı 27.11.2026): kişi düzeyi eşleştirici
     /// bağı kişinin öbür satırına ve kopyadaki bağı asıl kayda sayar, öneri bağın müşterisini göstermediği için bir üstteki kurala
     /// takılmazdı. Kararsız satırda öneri boşalır; kararlı satırda (kararın müşterisi bir üstteki kuralla ya da önceki bir silmeyle
-    /// boşalmış olsa da, silinmeyen bir müşteri olsa da) yalnız öneri, IBAN desteği ve kanıt (karar ve ölçüm kalır). IBAN izi
-    /// kanıtın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır yeniden hesaplanmaz, öneri yok
-    /// kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
+    /// boşalmış olsa da, silinmeyen bir müşteri olsa da) yalnız öneri, IBAN desteği ve kanıt (karar ve ölçüm kalır). Kuralın tetiği
+    /// (IBAN izi, öneri ya da kanıt) satırın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır
+    /// yeniden hesaplanmaz, öneri yok kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
     /// (<see cref="PaymentMatchReconciler.ReevaluateUndecidedAsync"/>) açıklaması silinmiş harekete dokunmaz. Karar katmanındaki
-    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur; bu kural sorunun önerisini boşaltınca nedenler önerisiz alt kümeye
-    /// iner, revizyon bir artar. Önerisiz sorunun izi yalnız kanıttadır ve kanıtı bir üstteki kural boşaltır: bu kural ona yazmaz,
-    /// nedenler (kanıttan doğanlar dahil) ve revizyon kalır (S3a planı Karar 11: yalnız kural yazınca). Kimlik kuralının karar
-    /// satırı S4'te.</item>
+    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur; nedenler önerisiz alt kümeye iner, revizyon bir artar. Önerisiz
+    /// sorunun izi yalnız kanıttadır ve kanıtı bir üstteki kural boşaltır: kural izi okunan hâlden görür, kanıttan doğan neden de
+    /// gider (madde 11'in istisnası, S4 planı Karar 6). İki kural aynı satıra dokunsa da revizyon kayıtta bir kez artar.</item>
     /// <item>Kararın müşterisi boşalan havalenin elle eşleme denetim satırında o müşterinin (ve ona birleştirilmiş kopyaların)
     /// kimliği silinir (<see cref="BankSubjectScrub.ManualMatchAudit"/>); kişinin başka havalelerinin satırı kalır (talep bu IBAN'ın
     /// verisidir).</item>
@@ -313,17 +313,19 @@ public sealed class BankSubjectRequestService
         _db.CustomerIbanMemories.RemoveRange(memories);
         foreach (var t in scrubbedTxs) BankSubjectScrub.Transaction(t, now);
         foreach (var m in linked)
-            foreach (var c in customers) BankSubjectScrub.MatchForCustomer(m, c, now);
+            foreach (var c in customers) BankSubjectScrub.MatchForCustomer(_db, m, c, now);
         foreach (var m in evidenceOnly) BankSubjectScrub.MatchEvidence(m, now);
         // S2b planı Karar 7: kimlik kuralından SONRA aynı hareketlerin bütün satırlarında IBAN'dan türeyen öneri de gider
         // (kişinin öbür satırına ya da kopyadaki bağın asıl kaydına giden öneri kimlik kuralına takılmaz): kararsız ve kararlı
-        // satırda, karar katmanındaki satırda da (madde 11). İz kanıtın okunduğu hâlinden: kimlik kuralı kanıtı az önce boşalttı.
+        // satırda, karar katmanındaki satırda da (madde 11). Tetik satırın okunduğu hâlinden: kimlik ve kanıt kuralı alanları az
+        // önce boşalttı (önerisiz soru da kurala girer, S4 planı Karar 6; soru kayıtta bir kez önerisiz alt kümeye iner).
         // Talep özetin bütün bağlarını siler: kalan bağ yok. Açıklama da silindiği için satır yeniden hesaplanmaz, öneri yok kalır.
         var ibanDerived = matches.Select(m => (Match: m, Target: BankSubjectScrub.IbanDerivedProposal(_db, m, [], now)))
             .Where(x => x.Target is not null).ToList();
         foreach (var a in audits) BankSubjectScrub.ManualMatchAudit(a);
 
-        // Önerisi boşalan satır kimlik ve kanıt kaydına geçer, yalnız kanıtı boşalan kanıt kaydındadır; satır bir kez sayılır.
+        // Önerisi boşalan satır kimlik ve kanıt kaydına geçer, yalnız kanıtı boşalan kanıt kaydındadır; satır bir kez sayılır. Öneri
+        // kuralının hedefi okunan hâlden: kimlik kuralının da yazdığı satır iki kümede görünebilir, kimlik kaydı önce gelir.
         var linkedRows = linked
             .Concat(ibanDerived.Where(x => x.Target == BankSubjectScrub.LinkedMatchTarget).Select(x => x.Match)).ToHashSet();
         var evidenceRows = evidenceOnly.Concat(ibanDerived.Select(x => x.Match)).Where(m => !linkedRows.Contains(m)).ToHashSet();

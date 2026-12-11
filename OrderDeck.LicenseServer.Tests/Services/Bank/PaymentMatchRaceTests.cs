@@ -309,7 +309,7 @@ public sealed class PaymentMatchRaceTests
             var m = admin.PaymentMatches.Single(x => x.BankTransactionId == s.Tx.Id);
             var now = DateTimeOffset.UtcNow;
             m.ActualWpfCustomerId = other; m.DecidedAt = now; m.UpdatedAt = now; m.Status = PaymentMatchStatus.ManualOnly;
-            BankSubjectScrub.MatchForCustomer(m, other, now);
+            BankSubjectScrub.MatchForCustomer(admin, m, other, now);
             admin.SaveChanges();
         });
         await using var job = Ctx(race);
@@ -567,7 +567,7 @@ public sealed class PaymentMatchRaceTests
         {
             var now = DateTimeOffset.UtcNow;
             BankSubjectScrub.Transaction(await purge.BankTransactions.SingleAsync(t => t.Id == s.Tx.Id), now);
-            BankSubjectScrub.MatchForCustomer(await purge.PaymentMatches.SingleAsync(m => m.BankTransactionId == s.Tx.Id), s.WpfCustomerId, now);
+            BankSubjectScrub.MatchForCustomer(purge, await purge.PaymentMatches.SingleAsync(m => m.BankTransactionId == s.Tx.Id), s.WpfCustomerId, now);
             (await purge.WpfCustomerProjections.SingleAsync(c => c.Id == s.WpfCustomerId)).PurgedAt = now;
             await purge.SaveChangesAsync();
         }

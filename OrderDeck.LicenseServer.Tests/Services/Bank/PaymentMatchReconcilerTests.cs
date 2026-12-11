@@ -2000,7 +2000,7 @@ public sealed class PaymentMatchReconcilerTests
         var recon = Recon(db);
         await recon.Matcher.MatchAsync(tx, CancellationToken.None);
         await recon.ManualMatchAsync(lic, tx.Id, a.IgId, CancellationToken.None);
-        BankSubjectScrub.MatchForCustomer(db.PaymentMatches.Single(x => x.BankTransactionId == tx.Id), a.IgId, DateTimeOffset.UtcNow);
+        BankSubjectScrub.MatchForCustomer(db, db.PaymentMatches.Single(x => x.BankTransactionId == tx.Id), a.IgId, DateTimeOffset.UtcNow);
         db.SaveChanges();
         var scrubbed = await RowAsync(db, tx);
         (scrubbed.ActualWpfCustomerId, scrubbed.PaymentId).Should().Be(((Guid?)null, (Guid?)null), "ön koşul: silme müşteriyi boşalttı");
