@@ -84,19 +84,20 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
     [Fact]
     public async Task Banka_onay_satirlari_lisansla_gider()
     {
-        // Banka havalesi onayı (spec 2026-10-10 §2, S2a): karar olayı ve IBAN durumu doğrudan lisanstan, tahsis ve kargo adımı
+        // Banka havalesi onayı (spec 2026-10-10 §2, S2a): karar olayı, IBAN durumu ve besleme bekçisinin tekilleştirme satırı
+        // (S3c) doğrudan lisanstan, tahsis ve kargo adımı
         // Payments üzerinden, adımın siparişleri adım üzerinden kaskadlanır. Tahsisin FK'sı isteğe bağlı: kaskadı yazılmasaydı
         // silme 547 ile düşerdi. Ödemesiz tahsis tohumlanmaz: kaskadla gitmez, onu yayıncı silmesi açıkça siler (S4). Lisansta
         // ObifinConnection yok (olsaydı silme 409 dönerdi).
         var (client, customerId, email) = await SeedCustomerAsync();
         var licenseId = await SeedBankDecisionRowsAsync(customerId);
-        (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(5).And.OnlyContain(t => t.Value == 1);
+        (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(6).And.OnlyContain(t => t.Value == 1);
 
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/admin/customers/{customerId}/purge", new { confirmEmail = email });
 
         resp.StatusCode.Should().Be(HttpStatusCode.NoContent);
-        (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(5).And.OnlyContain(t => t.Value == 0);
+        (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(6).And.OnlyContain(t => t.Value == 0);
     }
 
     [Fact]
@@ -426,7 +427,7 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
         await db.SaveChangesAsync();
     }
 
-    /// <summary>Lisans, ödeme ve banka onayının beş tablosuna birer satır.</summary>
+    /// <summary>Lisans, ödeme ve banka onayının altı tablosuna birer satır.</summary>
     private async Task<Guid> SeedBankDecisionRowsAsync(Guid customerId)
     {
         using var scope = _factory.Services.CreateScope();
@@ -472,6 +473,10 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
             Id = Guid.NewGuid(), LicenseId = licenseId, IbanHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}",
             LastTransferAt = now, UpdatedAt = now,
         });
+        db.BankFeedAlerts.Add(new BankFeedAlert
+        {
+            LicenseId = licenseId, Reason = BankFeedAlertReason.Stale, LastSentAt = now,
+        });
         await db.SaveChangesAsync();
         return licenseId;
     }
@@ -488,6 +493,7 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
             ["PaymentShipmentStepOrders"] = await db.PaymentShipmentStepOrders.CountAsync(o => o.LicenseId == licenseId),
             ["BankDecisionEvents"] = await db.BankDecisionEvents.CountAsync(e => e.LicenseId == licenseId),
             ["BankIbanStates"] = await db.BankIbanStates.CountAsync(s => s.LicenseId == licenseId),
+            ["BankFeedAlerts"] = await db.BankFeedAlerts.CountAsync(a => a.LicenseId == licenseId),
         };
     }
 

@@ -384,6 +384,23 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.ToTable("BankDecisionEvents");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Bank.BankFeedAlert", b =>
+                {
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<DateTimeOffset>("LastSentAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.HasKey("LicenseId", "Reason");
+
+                    b.ToTable("BankFeedAlerts", (string)null);
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Bank.BankIbanState", b =>
                 {
                     b.Property<Guid>("Id")
@@ -4604,6 +4621,17 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Bank.BankDecisionEvent", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.License", "License")
+                        .WithMany()
+                        .HasForeignKey("LicenseId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("License");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Bank.BankFeedAlert", b =>
                 {
                     b.HasOne("OrderDeck.LicenseServer.Domain.License", "License")
                         .WithMany()

@@ -478,4 +478,23 @@ public sealed class BankModelTests
         p.TryGetDefaultValue(out _).Should().BeFalse("düz bool: DB varsayılanını model değil göç verir");
         new PaymentShipmentStepOrder().Excluded.Should().BeFalse();
     }
+
+    /// <summary>Besleme bekçisinin kalıcı tekilleştirmesi (S3c; spec §14 "Gözlem"): lisans × neden başına tek satır, nedeni admin
+    /// SQL'inde okunur dize; lisansa doğrudan bağlı, KVKK silmesi lisansı silince DB kaskadıyla gider.</summary>
+    [Fact]
+    public void Bekci_satirinin_anahtari_lisans_ve_neden_lisansa_kaskad()
+    {
+        var et = SqlServerDesignModel().FindEntityType(typeof(BankFeedAlert))!;
+        et.GetTableName().Should().Be("BankFeedAlerts");
+        et.FindPrimaryKey()!.Properties.Select(p => p.Name).Should().Equal("LicenseId", "Reason");
+
+        var fk = et.GetForeignKeys().Should().ContainSingle().Subject;
+        (fk.PrincipalEntityType.ClrType, fk.DeleteBehavior).Should().Be((typeof(License), DeleteBehavior.Cascade));
+        fk.Properties.Select(p => p.Name).Should().Equal("LicenseId");
+
+        var reason = et.FindProperty(nameof(BankFeedAlert.Reason))!;
+        (reason.GetProviderClrType(), reason.GetMaxLength()).Should().Be((typeof(string), (int?)16));
+        Enum.GetNames<BankFeedAlertReason>().Should().Equal("Stale", "Stuck", "Connection");
+        Enum.GetNames<BankFeedAlertReason>().Should().OnlyContain(n => n.Length <= 16, "sığmayan ad yazımda 2628 ile düşerdi");
+    }
 }
