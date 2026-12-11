@@ -15,8 +15,8 @@ public enum BankFeedAlertReason
 
 /// <summary>
 /// Bekçinin kalıcı tekilleştirmesi (banka havalesi spec'i 2026-10-10 §14 "Gözlem"; S3c planı Karar 8): lisans × neden başına
-/// son gönderim anı. Aynı lisans ve neden için son gönderimden 24 saat geçmeden yeniden yazılmaz; deploy ve yeniden başlatma
-/// sıfırlamaz. Durum düzelince satır kalır. Kişisel veri yok (yalnız lisans Id'si, neden kodu ve an); lisansa kaskadla bağlı,
+/// son gönderim anı. Aynı lisans ve neden için son gönderimden <c>RepeatAfter − RepeatSlack</c> (23,5 saat; kural ve payın
+/// gerekçesi <c>BankFeedWatchdogJob</c> özetinde) geçmeden yeniden yazılmaz; deploy ve yeniden başlatma sıfırlamaz. Durum düzelince satır kalır. Kişisel veri yok (yalnız lisans Id'si, neden kodu ve an); lisansa kaskadla bağlı,
 /// lisansla gider.
 /// </summary>
 public sealed class BankFeedAlert
