@@ -313,7 +313,9 @@ public static class BankSubjectScrub
     /// "IBAN hafızası" ile önerir. Bu satırda bayat ekran güvencesi (409 <c>stale</c>) işlemez, ekran taze ama öneri bayattır; IBAN
     /// durumunu da geri almanın commit'inden önce okuduysa <c>Disputed</c> nedeni çıkmaz (bağ kaldırma durumu hiç yazmaz). Ezme
     /// kollarında da aynı pencere var (onlar da yalnız paylaşımlı karar kilidini alır). Yönetici kaldırmasında da (karar kilidini hiç
-    /// almaz) ve KVKK silmesinin kuralında da (silme karar kilidini almaz) aynı pencere var. Pencere dar. Kapatmak özet başına sıralama
+    /// almaz) aynı pencere var; yönetici elle eşlemesi ve gölge yolu da kilitsizdir. Shopper silmesinde (KVKK) kapalıdır: silme
+    /// lisansların karar kilidini özel alır ve satırları kilitten sonra okur (S4 planı Karar 2), paylaşımlı kilitle yazan değerlendirme
+    /// ya önce commit eder ve silme satırını görür, ya silmenin commit'inden sonra okur. Pencere dar. Kapatmak özet başına sıralama
     /// ister (ör. geri alma ve bağ kaldırma özetin IBAN durumu satırını her zaman değişmiş işaretler, <c>ConfirmIbanState</c>'in deseni;
     /// IBAN hafızasından öneri yazan değerlendirme aynı satırı izleyip işaretler).</para>
     /// </summary>

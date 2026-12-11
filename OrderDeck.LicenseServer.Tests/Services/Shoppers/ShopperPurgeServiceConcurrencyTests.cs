@@ -1,4 +1,8 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Security.Cryptography;
 using FluentAssertions;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -8,9 +12,13 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.BroadcastPosts;
+using OrderDeck.LicenseServer.Services.Payments;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperPayments;
 using OrderDeck.LicenseServer.Services.Shoppers;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -24,6 +32,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.Shoppers;
 /// değildir (çakışmadan önceki yazılar kalır, yeniden deneme onlara takılır); geri almanın kendisi burada gerçek.
 /// Aynısı, <c>SalesSync:ScrubOrderTextOnPurge</c> açıkken sipariş metninin boşaltması için: <see cref="Order.SyncVersion"/>
 /// jetonu eşzamanlı bir <c>orders/sync</c> güncellemesiyle çakışır (spec 2026-10-13 §9).
+/// <para>Karar kilidi (S4 planı Görev 7, Karar 2): silme DB evresini açık işlemde, lisansların karar kilidini Id sırasıyla özel alarak
+/// koşar. Uçuştaki karar yazımı (değerlendirme, "Evet", dekont onayı) biter ve silme onun satırını görür; silme tutarken başlayan
+/// yazım silmenin commit'ini görür. Kilit beklenirken doğan dekontun dosyası kuyruğa girer (anahtar başına tek satır); ödeme ve olay
+/// çakışması sınıfına göre bir kez yeniden denenir; kilitlenme kurbanı bir kez baştan denenir, ikincide ve kilit alınamazsa meşgul
+/// iletisi. RCSI açık (prod gibi): önce sonuç, en sonda bekleme iddia edilir.</para>
 /// Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
@@ -746,8 +759,1044 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         return new Seeded(shopper.Id, license.Id, wpf.Id, match.Id, marker);
     }
 
-    private static ShopperPurgeService Service(LicenseDbContext db, bool scrubOrderText = false)
-        => new(db, new StubShopperPaymentStorage(),
+    // ---- Karar kilidi (S4 planı Görev 7, Karar 2): DB evresi açık işlemde, lisansların karar kilidi sırayla özel ----
+
+    [Fact]
+    public async Task Ucustaki_degerlendirme_bitmeden_silme_baslamaz_soru_onerisiz_revizyon_artar()
+    {
+        // Değerlendirme havaleyi silinecek müşteriye (C) IBAN hafızasıyla önerdi, satırı ve olayı kaydetti; commit'ten önce
+        // bekletiliyor (paylaşımlı karar kilidi tutuluyor). Silme özel kilitte bekler; değerlendirme commit edince silme satırı görür:
+        // soru kalır, önerisiz sorulur, revizyon bir artar (madde 11), bağ silinir, olayın kişi alanı boşalır. Kilitsiz silme RCSI'da
+        // uçuştaki satırı görmeden biterdi: satır C'yi önerir kalırdı.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedDecisionAsync();
+        var hash = NewIbanHash();
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), "HAVALE", hash);
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankTransactions.Add(tx);
+            db.CustomerIbanMemories.Add(Bond(s.LicenseId, s.CustomerId, hash));
+            await db.SaveChangesAsync();
+        }
+        var hold = new HoldBeforeCommit();
+        var evaluation = Task.Run(async () =>
+        {
+            await using var evaluator = NewDb(hold);
+            return await BankServiceGraph.Build(evaluator, _bank).Decisions.EvaluateAsync(tx, BankDecisionSurface.Sink,
+                CancellationToken.None);
+        });
+        await using var purgeDb = NewDb(interceptor: null);
+        Task<ShopperPurgeResult?>? purge = null;
+        bool waited;
+        try
+        {
+            if (await Task.WhenAny(hold.Held, evaluation).WaitAsync(WaitLimit) == evaluation) await evaluation;
+            await hold.Held.WaitAsync(WaitLimit);
+            purge = Task.Run(() => Service(purgeDb).PurgeAsync(s.ShopperId, CancellationToken.None));
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        var outcome = await evaluation.WaitAsync(WaitLimit);
+        (await purge!.WaitAsync(WaitLimit)).Should().NotBeNull();
+
+        outcome.Should().Be(BankEvaluationOutcome.Awaiting, "değerlendirme soruyu C'ye önerili yazdı ve commit etti");
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.ProposedWpfCustomerId, row.SupportedByIbanMemory, row.DecisionRevision).Should().Be(
+            (PaymentMatchDecision.Awaiting, (Guid?)null, false, 2), "silme uçuştaki satırı gördü: soru önerisiz kalır, revizyon bir artar");
+        await using (var verify = NewDb(interceptor: null))
+            (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.WpfCustomerId == s.CustomerId)).Should().Be(0);
+        (await EventsAsync(s.LicenseId)).Should().ContainSingle(e => e.Action == BankDecisionActions.Evaluated)
+            .Which.WpfCustomerId.Should().BeNull("olayın kişi alanı boşalır");
+        waited.Should().BeTrue("silme uçuştaki değerlendirmenin paylaşımlı kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Silme_kilidi_tutarken_baslayan_degerlendirme_silinmis_aciklamayi_gorur()
+    {
+        // Silme özel kilidi tutuyor, DB evresini kaydetti ve commit'ten önce bekletiliyor: bağın özetinden gelen havalenin açıklaması
+        // silindi. Değerlendirme o sırada başlar (RCSI'da açıklamayı eski hâliyle okur) ve paylaşımlı kilitte bekler; silme commit
+        // edince hareketi kilitten sonra yeniden okur (Görev 1) ve silinmiş görür: kanıt ve öneri yazılmaz (Karar 4(3)).
+        await RcsiShouldBeOnAsync();
+        var s = await SeedDecisionAsync();
+        var hash = NewIbanHash();
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), $"HAVALE {DecisionUsername}", hash);
+        tx.CounterpartyName = "ORNEK MUSTERI";
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankTransactions.Add(tx);
+            db.CustomerIbanMemories.Add(Bond(s.LicenseId, s.CustomerId, hash));
+            await db.SaveChangesAsync();
+        }
+        var hold = new HoldBeforeCommit();
+        await using var purgeDb = NewDb(hold);
+        var purge = Task.Run(() => Service(purgeDb).PurgeAsync(s.ShopperId, CancellationToken.None));
+        Task<BankEvaluationOutcome>? evaluation = null;
+        bool waited;
+        try
+        {
+            if (await Task.WhenAny(hold.Held, purge).WaitAsync(WaitLimit) == purge) await purge;
+            await hold.Held.WaitAsync(WaitLimit);
+            evaluation = Task.Run(async () =>
+            {
+                await using var evaluator = NewDb(interceptor: null);
+                return await BankServiceGraph.Build(evaluator, _bank).Decisions.EvaluateAsync(tx, BankDecisionSurface.Sink,
+                    CancellationToken.None);
+            });
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        (await purge.WaitAsync(WaitLimit)).Should().NotBeNull();
+        var outcome = await evaluation!.WaitAsync(WaitLimit);
+
+        outcome.Should().Be(BankEvaluationOutcome.Unmatched, "kilitten sonra okunan hareketin açıklaması silinmiş: Karar 4(3)");
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.Evidence, row.ProposedWpfCustomerId).Should().Be((PaymentMatchDecision.Unmatched, (string?)null,
+            (Guid?)null), "silinmiş açıklamanın metninden kanıt ve öneri yazılmaz");
+        waited.Should().BeTrue("değerlendirme silmenin özel kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Evet_once_commit_ederse_silme_banka_odemesini_bagi_ve_olayi_bosaltir()
+    {
+        // Yayıncı soruya "Evet" dedi ve silinecek müşteriyi (C) seçti (öneri başka bir kişide). "Evet" banka satırını, BankConfirm
+        // bağını ve Confirmed olayını kaydetti, commit'ten önce bekletiliyor. Silme özel kilitte bekler, "Evet" commit edince onları
+        // görür: shopper'sız banka satırının müşteri bağı boşalır (Karar 8 (i)), bağ silinir, olayın kişi alanı boşalır. Kilitsiz silme
+        // uçuştaki yazımı görmeden biterdi.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedDecisionAsync();
+        var otherId = await SeedOtherCustomerAsync(s.LicenseId);
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), $"HAVALE {OtherUsername}", NewIbanHash());
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(Awaiting(s.LicenseId, tx, otherId, OtherUsername));
+            await db.SaveChangesAsync();
+        }
+        var hold = new HoldBeforeCommit();
+        var confirm = Task.Run(async () =>
+        {
+            await using var confirming = NewDb(hold);
+            return await ConfirmAsync(confirming, s, tx.Id);
+        });
+        await using var purgeDb = NewDb(interceptor: null);
+        Task<ShopperPurgeResult?>? purge = null;
+        bool waited;
+        try
+        {
+            if (await Task.WhenAny(hold.Held, confirm).WaitAsync(WaitLimit) == confirm) await confirm;
+            await hold.Held.WaitAsync(WaitLimit);
+            purge = Task.Run(() => Service(purgeDb).PurgeAsync(s.ShopperId, CancellationToken.None));
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        var reply = await confirm.WaitAsync(WaitLimit);
+        (await purge!.WaitAsync(WaitLimit)).Should().NotBeNull();
+
+        reply.Kind.Should().Be(BankDecisionReplyKind.Ok, "uçuştaki Evet kararını commit etti");
+        await using (var verify = NewDb(interceptor: null))
+        {
+            var bankPayment = await verify.Payments.AsNoTracking()
+                .SingleAsync(p => p.BankTransactionId == tx.Id && p.Source == PaymentSource.Bank);
+            bankPayment.WpfCustomerId.Should().BeNull("silme banka satırını gördü: müşteri bağı boşalır");
+            (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.WpfCustomerId == s.CustomerId)).Should().Be(0,
+                "Evet'in öğrettiği bağ silinir");
+        }
+        (await EventsAsync(s.LicenseId)).Should().ContainSingle(e => e.Action == BankDecisionActions.Confirmed)
+            .Which.WpfCustomerId.Should().BeNull("olayın kişi alanı boşalır");
+        waited.Should().BeTrue("silme uçuştaki Evet'in paylaşımlı kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Silme_once_commit_ederse_Evet_CustomerPurged_odeme_ve_bag_yok()
+    {
+        // Silme DB evresini kaydetti, commit'ten önce bekletiliyor. "Evet" (silinen müşteriyi seçer, öneri başka kişide) o sırada
+        // başlar ve silmenin işleminde bekler; silme commit edince "Evet" silinmiş müşteriyi görür (LiveCanonicalAsync): 409
+        // customer-purged, banka satırı ve bağ yok.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedDecisionAsync();
+        var otherId = await SeedOtherCustomerAsync(s.LicenseId);
+        var tx = Incoming(s.LicenseId, 450m, DateTimeOffset.UtcNow.AddHours(-1), $"HAVALE {OtherUsername}", NewIbanHash());
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(Awaiting(s.LicenseId, tx, otherId, OtherUsername));
+            await db.SaveChangesAsync();
+        }
+        var hold = new HoldBeforeCommit();
+        await using var purgeDb = NewDb(hold);
+        var purge = Task.Run(() => Service(purgeDb).PurgeAsync(s.ShopperId, CancellationToken.None));
+        Task<BankDecisionReply>? confirm = null;
+        bool waited;
+        try
+        {
+            if (await Task.WhenAny(hold.Held, purge).WaitAsync(WaitLimit) == purge) await purge;
+            var holder = await hold.Held.WaitAsync(WaitLimit);
+            confirm = Task.Run(async () =>
+            {
+                await using var confirming = NewDb(interceptor: null);
+                return await ConfirmAsync(confirming, s, tx.Id);
+            });
+            waited = await BlockedRequestProbe.WaitsOnAsync(_connStr, holder, confirm, WaitLimit);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        (await purge.WaitAsync(WaitLimit)).Should().NotBeNull();
+        var reply = await confirm!.WaitAsync(WaitLimit);
+
+        reply.Kind.Should().Be(BankDecisionReplyKind.CustomerPurged, "Evet silmenin commit'inden sonra silinmiş müşteriyi görür");
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.Payments.AsNoTracking().CountAsync(p => p.BankTransactionId == tx.Id)).Should().Be(0, "banka satırı yok");
+            (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == s.LicenseId)).Should().Be(0, "bağ yok");
+        }
+        waited.Should().BeTrue("Evet silmenin işleminde bekledi");
+    }
+
+    [Fact]
+    public async Task Olay_okunduktan_sonra_saklama_silerse_silme_yeniden_dener_biter()
+    {
+        // Silme olayları okudu; kaydından hemen önce saklama işi (izlenen silme, Karar 5: kilitsiz) olaylardan birini siler. Olayın
+        // UPDATE'i 0 satır etkiler. Silme bir kez yeniden dener: arada silinen olay ayrılır, kalanın kişi alanı boşalır. İmha kaydının
+        // sayısı ilk okumadandır (SaveAsync sözleşmesi): silinen olay dahil, tek satır.
+        var s = await SeedAsync();
+        var gone = EventOf(s.LicenseId, BankDecisionActions.Evaluated, s.WpfCustomerId);
+        var kept = EventOf(s.LicenseId, BankDecisionActions.Confirmed, s.WpfCustomerId);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.BankDecisionEvents.AddRange(gone, kept);
+            await seed.SaveChangesAsync();
+        }
+        var retention = new BeforeEntityUpdate<BankDecisionEvent>(async () =>
+        {
+            await using var other = NewDb(interceptor: null);
+            (await other.BankDecisionEvents.Where(e => e.Id == gone.Id).ExecuteDeleteAsync()).Should().Be(1);
+        });
+        await using var db = NewDb(retention);
+
+        var result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        retention.Fired.Should().Be(1, "yeniden deneme eşzamanlı silmeyle bir kez daha karşılaşmadı");
+        result!.DecisionEventsCleared.Should().Be(2, "sayım ilk okumadandır");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.BankDecisionEvents.AsNoTracking().AnyAsync(e => e.Id == gone.Id)).Should().BeFalse();
+        (await verify.BankDecisionEvents.AsNoTracking().SingleAsync(e => e.Id == kept.Id)).WpfCustomerId.Should().BeNull();
+        (await verify.DataDestructionRecords.AsNoTracking()
+                .Where(r => r.SubjectId == s.ShopperId && r.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                .Select(r => r.RowCount).ToListAsync())
+            .Should().Equal([2], "tek kayıt, ilk okumanın sayısı");
+    }
+
+    [Fact]
+    public async Task Iki_lisansli_iki_silme_kilitlenmeden_biter()
+    {
+        // İki shopper iki lisansta da bağlı; bağlantılarının sırası terstir. Silmeler eşzamanlı. Her silme ilk lisans kilidini aldıktan
+        // sonra (AfterFirstLockForTest) ötekinin de ilk kilidini almasını ya da kendi tuttuğu kilitte beklemesini bekler (en çok 10 sn),
+        // sonra devam eder. Kilitler lisans Id sırasıyla alındığı için ikinci silme ilk kilitte bekler, buluşma bekleyenin görülmesiyle
+        // çözülür; ikisi de biter, meşgul iletisi ve kilitlenme kurbanı (sp_getapplock -3) yok. Sırasız alımda iki silme iki lisansı
+        // çapraz tutar: biri kilitlenme kurbanı olur.
+        var s = await SeedTwoLicensesAsync();
+        var firstLocks = 0;
+        var bothHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task Rendezvous(Guid licenseId, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref firstLocks) >= 2) bothHold.TrySetResult();
+            await Task.WhenAny(bothHold.Task, AppLockWaiterProbe.WaitForWaiterAsync(_connStr, TimeSpan.FromSeconds(10), ct));
+        }
+        await using var dbA = NewDb(interceptor: null);
+        await using var dbB = NewDb(interceptor: null);
+        var serviceA = Service(dbA);
+        serviceA.AfterFirstLockForTest = Rendezvous;
+        var serviceB = Service(dbB);
+        serviceB.AfterFirstLockForTest = Rendezvous;
+
+        var purgeA = Task.Run(() => serviceA.PurgeAsync(s.ShopperA, CancellationToken.None));
+        var purgeB = Task.Run(() => serviceB.PurgeAsync(s.ShopperB, CancellationToken.None));
+        var both = async () => await Task.WhenAll(purgeA, purgeB).WaitAsync(TimeSpan.FromSeconds(90));
+
+        await both.Should().NotThrowAsync("ne meşgul iletisi ne kilitlenme kurbanı");
+        (await purgeA).Should().NotBeNull();
+        (await purgeB).Should().NotBeNull();
+        await using var verify = NewDb(interceptor: null);
+        (await verify.Shoppers.AsNoTracking().Where(x => x.Id == s.ShopperA || x.Id == s.ShopperB).Select(x => x.FullName)
+            .ToListAsync()).Should().Equal("[Silindi]", "[Silindi]");
+        (await verify.ShopperBroadcasterLinks.AsNoTracking()
+            .CountAsync(l => l.ShopperId == s.ShopperA || l.ShopperId == s.ShopperB)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Kilit_beklerken_dogan_dekontun_dosyasi_kuyruga_girer_PdfPurgedAt_bos()
+    {
+        // Silme depodaki dekontları sildi (R2 adımı) ve ilk kilitte bekliyor (başka bir bağlam paylaşımlı kilidi tutuyor). Bu arada
+        // shopper'a dosyalı yeni bir dekont commit edilir. Kilitten sonraki okuma onu bulur; dosyası bu koşunun R2 hedeflerinde değil:
+        // anahtar temizlik kuyruğuna girer (yeni anahtar kuralı), ödemede boşalır, PdfPurgedAt basılmaz (dosya henüz kovada).
+        var s = await SeedAsync();
+        var firstKey = NewMediaKey(s.LicenseId);
+        var lateKey = NewMediaKey(s.LicenseId);
+        var first = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, firstKey);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(first);
+            await seed.SaveChangesAsync();
+        }
+        var late = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, lateKey, paidAt: DateTimeOffset.UtcNow);
+        var storage = new RecordingStorage();
+        await using var holder = NewDb(interceptor: null);
+        await using var held = await holder.Database.BeginTransactionAsync();
+        await BankDecisionAppLock.AcquireSharedAsync(holder, s.LicenseId, CancellationToken.None);
+        await using var purgeDb = NewDb(interceptor: null);
+        var purge = Task.Run(() => Service(purgeDb, storage: storage).PurgeAsync(s.ShopperId, CancellationToken.None));
+        bool waited;
+        try
+        {
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+            await using var writer = NewDb(interceptor: null);
+            writer.Payments.Add(late);
+            await writer.SaveChangesAsync();
+        }
+        finally
+        {
+            await held.RollbackAsync();
+        }
+        var result = await purge.WaitAsync(WaitLimit);
+
+        result.Should().NotBeNull();
+        result!.PdfsPending.Should().Be(1, "yeni dekontun dosyası kuyrukta");
+        await using var verify = NewDb(interceptor: null);
+        var lateRow = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == late.Id);
+        (lateRow.MediaObjectKey, lateRow.PdfPurgedAt, lateRow.PayerName).Should().Be(((string?)null, (DateTimeOffset?)null, ""),
+            "kilitten sonra bulunan dekont silinir; dosyası kovada, damga basılmaz");
+        var queued = await verify.OrphanedMediaObjects.AsNoTracking().SingleAsync(o => o.ObjectKey == lateKey);
+        (queued.DeletedAt, queued.PaymentId, queued.ShopperId).Should().Be(((DateTimeOffset?)null, (Guid?)late.Id, (Guid?)s.ShopperId));
+        storage.Deleted.Should().Contain(firstKey).And.NotContain(lateKey);
+        (await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == first.Id)).PdfPurgedAt.Should().NotBeNull(
+            "ilk okumanın dosyası R2'de silindi");
+        waited.Should().BeTrue("silme ilk kilitte bekledi");
+    }
+
+    [Fact]
+    public async Task Baska_shopperin_dekontu_eszamanli_guncellenince_yeniden_deneme_yalniz_musteri_bagini_bosaltir()
+    {
+        // Başka bir shopper'ın dekontu silinen müşteriyi (C) gösteriyor (Karar 8 (ii)). Silme okuduktan sonra kaydından hemen önce o
+        // dekont kilitsiz yoldan reddedilir (Status jetonu ilerler). Silme bir kez yeniden dener: tazelenen satıra YALNIZ müşteri bağının
+        // boşaltması uygulanır; ad, dosya, shopper bağı ve PdfPurgedAt dokunulmaz, R2 nesneyi görmez.
+        var s = await SeedAsync();
+        var otherShopper = await SeedShopperAsync();
+        var key = NewMediaKey(s.LicenseId);
+        var receipt = Receipt(s.LicenseId, otherShopper, s.WpfCustomerId, key);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(receipt);
+            await seed.SaveChangesAsync();
+        }
+        var storage = new RecordingStorage();
+        var reject = new BeforeEntityUpdate<Payment>(async () => await RejectAsync(receipt.Id));
+        await using var db = NewDb(reject);
+
+        var result = await Service(db, storage: storage).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        reject.Fired.Should().Be(1, "yeniden deneme eşzamanlı yazıyla bir kez daha karşılaşmadı");
+        result!.PaymentCustomersCleared.Should().Be(1);
+        await using var verify = NewDb(interceptor: null);
+        var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+        (stored.PayerName, stored.MediaObjectKey, stored.ShopperId, stored.PdfPurgedAt, stored.Status, stored.WpfCustomerId)
+            .Should().Be((receipt.PayerName, (string?)key, (Guid?)otherShopper, (DateTimeOffset?)null, PaymentStatus.Rejected,
+                (Guid?)null), "başka shopper'ın dekontunda yalnız müşteri bağı boşalır; eşzamanlı ret kalır");
+        storage.Deleted.Should().NotContain(key, "başka shopper'ın dosyası silinmez");
+    }
+
+    [Fact]
+    public async Task Kilit_alinamazsa_silme_hicbir_satir_yazmaz_ileti_BusyMessage()
+    {
+        // Başka bir bağlam lisansın karar kilidini paylaşımlı tutuyor; silmenin kilit sınırı 1 sn. Silme meşgul iletisiyle düşer,
+        // hiçbir satır yazılmaz (R2 silmesi kilitten önce yapılmıştır). Kilit bırakılınca yeniden silme tamamlar.
+        var s = await SeedAsync();
+        var key = NewMediaKey(s.LicenseId);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, key);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(receipt);
+            await seed.SaveChangesAsync();
+        }
+        var storage = new RecordingStorage();
+        await using (var holder = NewDb(interceptor: null))
+        {
+            await using var held = await holder.Database.BeginTransactionAsync();
+            await BankDecisionAppLock.AcquireSharedAsync(holder, s.LicenseId, CancellationToken.None);
+            await using (var db = NewDb(interceptor: null))
+            {
+                var service = Service(db, storage: storage);
+                service.DecisionLockTimeout = TimeSpan.FromSeconds(1);
+                var act = () => service.PurgeAsync(s.ShopperId, CancellationToken.None);
+                await act.Should().ThrowAsync<BankDecisionExclusiveBusyException>().WithMessage(BankDecisionExclusiveLock.BusyMessage);
+                db.ChangeTracker.HasChanges().Should().BeFalse("düşen silme kapsamın sonraki bir kaydında tamamlanmaz");
+            }
+            await held.RollbackAsync();
+        }
+
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("Ornek Musteri");
+            var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+            (stored.PayerName, stored.MediaObjectKey, stored.WpfCustomerId).Should().Be((receipt.PayerName, (string?)key,
+                (Guid?)s.WpfCustomerId), "hiçbir satır yazılmadı");
+            (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence.Should().Be(s.Marker);
+            (await verify.ShopperBroadcasterLinks.AsNoTracking().CountAsync(l => l.ShopperId == s.ShopperId)).Should().Be(1);
+            (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == s.ShopperId)).Should().Be(0);
+        }
+        storage.Deleted.Should().Contain(key, "R2 silmesi kilitten önce yapıldı");
+
+        await using (var again = NewDb(interceptor: null))
+            (await Service(again, storage: storage).PurgeAsync(s.ShopperId, CancellationToken.None)).Should().NotBeNull();
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("[Silindi]");
+            var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+            (stored.MediaObjectKey, stored.PdfPurgedAt.HasValue).Should().Be(((string?)null, true), "yeniden silme tamamlar");
+        }
+    }
+
+    [Fact]
+    public async Task Silme_ile_dekont_karari_ayni_odemede_yeniden_dener_500_yok()
+    {
+        // Silme shopper'ın dekontunu okuduktan sonra kaydından hemen önce dekont kilitsiz yoldan reddedilir (Status jetonu ilerler,
+        // UpdatedAt kararın damgası). Silme bir kez yeniden dener ve biter. Ödemenin UpdatedAt'i kararın damgasından geri gitmez:
+        // payments/since imleci (ReverseSyncCursor) değişikliği kaçırmasın.
+        var s = await SeedAsync();
+        var receipt = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, key: null);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(receipt);
+            await seed.SaveChangesAsync();
+        }
+        var decidedAt = DateTimeOffset.MinValue;
+        var reject = new BeforeEntityUpdate<Payment>(async () => decidedAt = await RejectAsync(receipt.Id));
+        await using var db = NewDb(reject);
+
+        var result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull("jeton çakışması yeniden denenir, 500 yok");
+        reject.Fired.Should().Be(1);
+        await using var verify = NewDb(interceptor: null);
+        var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+        (stored.Status, stored.PayerName, stored.WpfCustomerId).Should().Be((PaymentStatus.Rejected, "", (Guid?)null));
+        stored.UpdatedAt.Should().BeOnOrAfter(decidedAt, "silmenin damgası dekont kararınınkinden geri gitmez");
+    }
+
+    [Fact]
+    public async Task Dekont_onayi_kilit_beklerken_silme_commit_ederse_silinen_musteriye_bag_ve_karar_yazmaz()
+    {
+        // Banka lisansında (bayrak açık) dekont onayı kilitten önceki okumaları yapar (RCSI'da dekontun müşterisi C), paylaşımlı kilitte
+        // bekler; silme özel kilidi tutup commit eder. Onay kilitten sonra dekontu izlemesiz yeniden okur (Görev 1 Step 0): müşteri
+        // boşalmış. Açık soru kişinin öbür satırına (C2, aynı grup; silme ona dokunmaz) önerili, C'nin teslim edilmiş kirası
+        // dekontun tutarında (silme onlara dokunmaz). Bayat müşteriyle (C) onay kiraya tahsis yazar, soruyu kapatabilir, C'yi gerçek
+        // müşteri, IBAN bağı ve ReceiptClosed olayının müşterisi diye yazardı. Silinen müşteriye bağ, karar satırının gerçek müşterisi,
+        // ReceiptClosed olayı ve tahsis yazılmaz.
+        await RcsiShouldBeOnAsync();
+        var s = await SeedDecisionAsync();
+        var (sibling, group) = await SeedSiblingAsync(s);
+        var now = DateTimeOffset.UtcNow;
+        var stream = await AddStreamAsync(s.LicenseId, now.AddHours(-8));
+        await AddLeaseAsync(s.LicenseId, s.CustomerId, group, stream,
+            [await AddOrderAsync(s.LicenseId, s.CustomerId, stream, 450m)], now.AddHours(-7));
+        var hash = NewIbanHash();
+        var question = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, s.CustomerId, key: null, amount: 450m, paidAt: now.AddHours(-1));
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankTransactions.Add(question);
+            db.PaymentMatches.Add(Awaiting(s.LicenseId, question, sibling, SiblingOfDecisionUsername));
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        var hold = new HoldBeforeCommit();
+        await using var purgeDb = NewDb(hold);
+        var purge = Task.Run(() => Service(purgeDb).PurgeAsync(s.ShopperId, CancellationToken.None));
+        Task<ReceiptApprovalResult>? approval = null;
+        bool waited;
+        try
+        {
+            if (await Task.WhenAny(hold.Held, purge).WaitAsync(WaitLimit) == purge) await purge;
+            await hold.Held.WaitAsync(WaitLimit);
+            approval = Task.Run(async () =>
+            {
+                await using var approver = NewDb(interceptor: null);
+                return await BankServiceGraph.Build(approver, _bank).Decisions.ApproveReceiptAsync(receipt.Id, s.OwnerId,
+                    choice: null, new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.ReceiptApproval),
+                    CancellationToken.None);
+            });
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        (await purge.WaitAsync(WaitLimit)).Should().NotBeNull();
+        await approval!.WaitAsync(WaitLimit);
+
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.WpfCustomerId == s.CustomerId)).Should().Be(0,
+                "silinen müşteriye bağ öğretilmez");
+            (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == question.Id)).ActualWpfCustomerId
+                .Should().NotBe(s.CustomerId, "kararın gerçek müşterisi silinen müşteri değil");
+            (await verify.PaymentExpectationAllocations.AsNoTracking().CountAsync(a => a.PaymentId == receipt.Id)).Should().Be(0,
+                "tahsis yok");
+        }
+        (await EventsAsync(s.LicenseId)).Where(e => e.Action == BankDecisionActions.ReceiptClosed)
+            .Should().NotContain(e => e.WpfCustomerId == s.CustomerId, "ReceiptClosed olayı silinen müşteriyi taşımaz");
+        waited.Should().BeTrue("dekont onayı silmenin özel kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task R2_hatasi_ve_kilit_beklerken_dogan_dekontta_anahtar_basina_tek_kuyruk_satiri()
+    {
+        // Depo ilk okumanın bir dekontunu silemez (kuyruğa girer); kilit beklenirken shopper'a dosyalı yeni dekont commit edilir.
+        // Silme tamamlanır (500 yok, tekil anahtar ihlali 2601 yok): her anahtar için tek kuyruk satırı, iki ödemede de anahtar boş,
+        // PdfPurgedAt boş. İkinci kol: aynı kurulum + başka shopper'ın dekontuna eşzamanlı ret (jeton çakışması) → ödemelerin yeniden
+        // denemesi; yine anahtar başına tek satır.
+        await LateReceiptWithFailedR2Async(concurrentReject: false);
+        await LateReceiptWithFailedR2Async(concurrentReject: true);
+    }
+
+    private async Task LateReceiptWithFailedR2Async(bool concurrentReject)
+    {
+        var s = await SeedAsync();
+        var failedKey = NewMediaKey(s.LicenseId);
+        var lateKey = NewMediaKey(s.LicenseId);
+        var failed = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, failedKey);
+        var others = concurrentReject
+            ? Receipt(s.LicenseId, await SeedShopperAsync(), s.WpfCustomerId, NewMediaKey(s.LicenseId))
+            : null;
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(failed);
+            if (others is not null) seed.Payments.Add(others);
+            await seed.SaveChangesAsync();
+        }
+        var late = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, lateKey, paidAt: DateTimeOffset.UtcNow);
+        var storage = new RecordingStorage(failedKey);
+        var reject = new BeforeEntityUpdate<Payment>(() => others is null ? Task.CompletedTask : RejectAsync(others.Id),
+            times: concurrentReject ? 1 : 0);
+        await using var holder = NewDb(interceptor: null);
+        await using var held = await holder.Database.BeginTransactionAsync();
+        await BankDecisionAppLock.AcquireSharedAsync(holder, s.LicenseId, CancellationToken.None);
+        await using var purgeDb = NewDb(reject);
+        var purge = Task.Run(() => Service(purgeDb, storage: storage).PurgeAsync(s.ShopperId, CancellationToken.None));
+        bool waited;
+        try
+        {
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None);
+            await using var writer = NewDb(interceptor: null);
+            writer.Payments.Add(late);
+            await writer.SaveChangesAsync();
+        }
+        finally
+        {
+            await held.RollbackAsync();
+        }
+        var result = await purge.WaitAsync(WaitLimit);
+
+        result.Should().NotBeNull("silme tamamlanır: 500 yok, 2601 yok (kol: eşzamanlı ret {0})", concurrentReject);
+        reject.Fired.Should().Be(concurrentReject ? 1 : 0);
+        await using var verify = NewDb(interceptor: null);
+        (await verify.OrphanedMediaObjects.AsNoTracking().Where(o => o.ShopperId == s.ShopperId).Select(o => o.ObjectKey)
+            .ToListAsync()).Should().BeEquivalentTo(new[] { failedKey, lateKey }, "anahtar başına tek kuyruk satırı");
+        (await verify.Payments.AsNoTracking().Where(p => p.Id == failed.Id || p.Id == late.Id)
+                .Select(p => new { p.MediaObjectKey, p.PdfPurgedAt }).ToListAsync())
+            .Should().HaveCount(2).And.OnlyContain(p => p.MediaObjectKey == null && p.PdfPurgedAt == null,
+                "dosyalar kovada: anahtar boşalır, damga basılmaz");
+        if (others is not null)
+            (await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == others.Id)).Status.Should().Be(PaymentStatus.Rejected);
+        waited.Should().BeTrue("silme ilk kilitte bekledi");
+    }
+
+    [Fact]
+    public async Task Kilitlenme_kurbani_silme_bir_kez_bastan_dener_ikincide_BusyMessage()
+    {
+        // Silmenin kaydı kilitlenme kurbanı olur (1205, varsayılan yürütme stratejisinin sardığı biçimde; komut kancası UPDATE
+        // [Shoppers]'ta fırlatır). Bir kez: işlem geri alınır, izleyici R2 adımının girdileri dışında ayrılır, kilit ve okumalar
+        // yeniden yapılır; silme biter. İmha kayıtları tek denemeli aynı tohumun koşusununkiyle aynıdır (ikilenmez, yanlış hedefe
+        // düşmez), R2'si düşen anahtarın kuyruk satırı tek. İki kez: meşgul iletisi, satırlar aynen.
+        var control = await SeedVictimAsync();
+        await using (var db = NewDb(interceptor: null))
+            (await Service(db, storage: new RecordingStorage(control.FailedKey)).PurgeAsync(control.Seed.ShopperId,
+                CancellationToken.None)).Should().NotBeNull();
+        var expected = await RecordShapesAsync(control.Seed);
+        expected.Should().NotBeEmpty();
+
+        var once = await SeedVictimAsync();
+        var deadlockOnce = new ShopperUpdateDeadlock(times: 1);
+        ShopperPurgeResult? result;
+        await using (var db = NewDb(deadlockOnce))
+            result = await Service(db, storage: new RecordingStorage(once.FailedKey)).PurgeAsync(once.Seed.ShopperId,
+                CancellationToken.None);
+
+        result.Should().NotBeNull("kurban olan silme bir kez baştan denenir");
+        deadlockOnce.Injected.Should().Be(1);
+        (await RecordShapesAsync(once.Seed)).Should().BeEquivalentTo(expected, "imha kayıtları ikilenmez, yanlış hedefe düşmez");
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.OrphanedMediaObjects.AsNoTracking().CountAsync(o => o.ObjectKey == once.FailedKey)).Should().Be(1,
+                "R2'si düşen anahtarın kuyruk satırı tek");
+            (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == once.Seed.ShopperId)).FullName.Should().Be("[Silindi]");
+        }
+
+        var twice = await SeedVictimAsync();
+        var deadlockTwice = new ShopperUpdateDeadlock(times: 2);
+        await using (var db = NewDb(deadlockTwice))
+        {
+            var act = () => Service(db, storage: new RecordingStorage(twice.FailedKey)).PurgeAsync(twice.Seed.ShopperId,
+                CancellationToken.None);
+            await act.Should().ThrowAsync<BankDecisionExclusiveBusyException>().WithMessage(BankDecisionExclusiveLock.BusyMessage);
+        }
+        deadlockTwice.Injected.Should().Be(2, "iki deneme de kurban oldu");
+        await using (var verify = NewDb(interceptor: null))
+        {
+            (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == twice.Seed.ShopperId)).FullName.Should().Be("Ornek Musteri");
+            (await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == twice.ReceiptId)).MediaObjectKey.Should().Be(
+                twice.FailedKey, "satırlar aynen");
+            (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == twice.Seed.MatchId)).Evidence
+                .Should().Be(twice.Seed.Marker);
+            (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == twice.Seed.ShopperId)).Should().Be(0);
+            (await verify.OrphanedMediaObjects.AsNoTracking().CountAsync(o => o.ObjectKey == twice.FailedKey)).Should().Be(0);
+        }
+    }
+
+    /// <summary>Kurban testinin tohumu: <see cref="SeedAsync"/> + shopper'ın dosyası depoda silinemeyen dekontu ve kişinin IBAN bağı
+    /// (imha kaydı birden çok hedefe yazılsın).</summary>
+    private sealed record VictimSeed(Seeded Seed, Guid ReceiptId, string FailedKey);
+
+    private async Task<VictimSeed> SeedVictimAsync()
+    {
+        var s = await SeedAsync();
+        var key = NewMediaKey(s.LicenseId);
+        var receipt = Receipt(s.LicenseId, s.ShopperId, s.WpfCustomerId, key);
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        await SeedIbanMemoryAsync(s, NewIbanHash());
+        return new VictimSeed(s, receipt.Id, key);
+    }
+
+    /// <summary>İmha kaydının biçimi (hedef, eylem, lisans, sayı); lisans tohumun lisansıysa sabit adla (iki tohum karşılaştırılır).</summary>
+    private sealed record RecordShape(string Target, string Action, string? License, int RowCount);
+
+    private async Task<List<RecordShape>> RecordShapesAsync(Seeded s)
+    {
+        await using var db = NewDb(interceptor: null);
+        return (await db.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == s.ShopperId).ToListAsync())
+            .Select(r => new RecordShape(r.Target, r.Action, r.LicenseId is null ? null : r.LicenseId == s.LicenseId ? "lisans" : "başka",
+                r.RowCount))
+            .ToList();
+    }
+
+    private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>Geçerli banka anahtarı: 32 bayttan uzun, üretilir.</summary>
+    private readonly BankOptions _bank = new() { HashKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}" };
+
+    private const string DecisionUsername = "ornek_musteri34";
+    private const string OtherUsername = "baska_musteri56";
+
+    private sealed record DecisionSeed(Guid LicenseId, Guid OwnerId, Guid CustomerId, Guid ShopperId);
+
+    /// <summary>Önkoşul: kilit testleri satır sürümlü okumaya dayanır (prod'da RCSI açık).</summary>
+    private async Task RcsiShouldBeOnAsync()
+        => (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("önkoşul: veritabanında RCSI açık");
+
+    /// <summary>Lisans (bayrak açık, <c>Since</c> hareketlerden önce), eşleştirmeye açık Obifin bağlantısı, müşteri ve onun shopper
+    /// bağı (<c>BankConnectionTerminatorRelationalTests</c>'in tohumundan). Kimlik alanları ve telefon üretilir.</summary>
+    private async Task<DecisionSeed> SeedDecisionAsync()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var owner = new Customer
+        {
+            Id = Guid.NewGuid(), Email = $"pk-{Guid.NewGuid():N}@example.test", Name = "Yayinci",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now,
+        };
+        var license = new License
+        {
+            Id = Guid.NewGuid(), CustomerId = owner.Id, LicenseKey = $"pk-{Guid.NewGuid():N}", SkuCode = "STD",
+            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = true,
+            BankQuestionsSince = now.AddDays(-3),
+        };
+        var customer = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "youtube", Username = DecisionUsername,
+            FullName = "Ornek Musteri", UpdatedAt = now,
+        };
+        var shopper = new Shopper
+        {
+            Id = Guid.NewGuid(), FullName = "Ornek Musteri", Phone = TestPhone.NewE164(), PasswordHash = $"h-{Guid.NewGuid():N}",
+            Address = "-", CreatedAt = now, UpdatedAt = now,
+        };
+        await using var db = NewDb(interceptor: null);
+        db.Customers.Add(owner);
+        db.Licenses.Add(license);
+        db.ObifinConnections.Add(new ObifinConnection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, BaseUrl = "https://example.invalid", UserCode = $"u-{Guid.NewGuid():N}@x",
+            Status = ObifinConnectionStatus.Verified, CreatedAt = now, UpdatedAt = now,
+        });
+        db.WpfCustomerProjections.Add(customer);
+        db.Shoppers.Add(shopper);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = "youtube",
+            Username = DecisionUsername, WpfCustomerId = customer.Id, JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return new DecisionSeed(license.Id, owner.Id, customer.Id, shopper.Id);
+    }
+
+    /// <summary>Lisansta silinen shopper'a bağlı olmayan başka bir müşteri (önerinin kişisi).</summary>
+    private async Task<Guid> SeedOtherCustomerAsync(Guid licenseId)
+    {
+        await using var db = NewDb(interceptor: null);
+        var other = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "youtube", Username = OtherUsername, FullName = "Baska Musteri",
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        db.WpfCustomerProjections.Add(other);
+        await db.SaveChangesAsync();
+        return other.Id;
+    }
+
+    private const string SiblingOfDecisionUsername = "ornek_ikinci78";
+
+    /// <summary>Kişinin öbür satırı: silinecek müşteriyle (C) aynı grupta, shopper bağlantısı yok (silme ona dokunmaz).</summary>
+    private async Task<(Guid Sibling, string Group)> SeedSiblingAsync(DecisionSeed s)
+    {
+        var group = $"G-{Guid.NewGuid():N}";
+        await using var db = NewDb(interceptor: null);
+        await db.WpfCustomerProjections.Where(p => p.Id == s.CustomerId)
+            .ExecuteUpdateAsync(u => u.SetProperty(p => p.GroupId, group));
+        var sibling = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, Platform = "instagram", Username = SiblingOfDecisionUsername,
+            GroupId = group, UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        db.WpfCustomerProjections.Add(sibling);
+        await db.SaveChangesAsync();
+        return (sibling.Id, group);
+    }
+
+    private async Task<Guid> AddStreamAsync(Guid licenseId, DateTimeOffset startedAt)
+    {
+        var id = Guid.NewGuid();
+        await using var db = NewDb(interceptor: null);
+        db.StreamSessions.Add(new StreamSession { Id = id, LicenseId = licenseId, StartedAt = startedAt, UpdatedAt = startedAt });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    /// <summary>Müşterinin yayındaki basılmış, iptal edilmemiş siparişi (<c>ReceiptBankInteractionRelationalTests</c>'ten).</summary>
+    private async Task<Guid> AddOrderAsync(Guid licenseId, Guid customer, Guid stream, decimal price)
+    {
+        var id = Guid.NewGuid();
+        var at = DateTimeOffset.UtcNow.AddHours(-9);
+        await using var db = NewDb(interceptor: null);
+        db.Orders.Add(new Order
+        {
+            Id = id, LicenseId = licenseId, SessionId = stream, CustomerId = customer.ToString("N"), Platform = "youtube",
+            Username = $"u_{id:N}", Price = price, AddedAt = at, PrintedAt = at, UpdatedAt = at,
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    /// <summary>Teslim edilmiş kira (<c>ReceiptBankInteractionRelationalTests</c>'ten): kişi grubun anahtarıyla, istenen Σ fiyat;
+    /// sürüm 1.</summary>
+    private async Task<Guid> AddLeaseAsync(Guid licenseId, Guid customer, string group, Guid stream, IReadOnlyList<Guid> orders,
+        DateTimeOffset at)
+    {
+        var id = Guid.NewGuid();
+        var hex = customer.ToString("N");
+        var scope = $"{PaymentRequestRules.SessionScopePrefix}{stream:N}";
+        var personKey = PaymentPersonKey.ForCanonical(customer, group);
+        await using var db = NewDb(interceptor: null);
+        var prices = await db.Orders.Where(o => orders.Contains(o.Id)).ToDictionaryAsync(o => o.Id, o => o.Price);
+        var total = prices.Values.Sum();
+        db.PaymentRequestRecords.Add(new PaymentRequestRecord
+        {
+            Id = id, LicenseId = licenseId, PersonKey = personKey, PersonKeyHash = PaymentPersonKey.Hash(personKey),
+            ScopeKey = scope, OwnerWpfCustomerId = hex, ReplicaId = Guid.NewGuid(), Kind = PaymentRequestKind.Lease,
+            State = PaymentRequestState.Delivered, RequestHash = SHA256.HashData(id.ToByteArray()), StartedAt = at, Version = 1,
+            ProductTotal = total, TotalBeforeBalance = total, NetAmount = total, AppliedAmount = 0m, FullyFromBalance = false,
+            RecipientPaysAtRequest = false, LeaseUntil = at + PaymentRequestLeaseService.LeaseDuration,
+            FinishedAt = at.AddMinutes(1),
+            Members = [new PaymentRequestMember { LicenseId = licenseId, WpfCustomerId = hex, ScopeKey = scope }],
+            RecordOrders = orders
+                .Select(o => new PaymentRequestRecordOrder { LicenseId = licenseId, OrderId = o, PriceAtRequest = prices[o] })
+                .ToList(),
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    /// <summary>Bağlantısı olmayan başka bir shopper.</summary>
+    private async Task<Guid> SeedShopperAsync()
+    {
+        await using var db = NewDb(interceptor: null);
+        var now = DateTimeOffset.UtcNow;
+        var shopper = new Shopper
+        {
+            Id = Guid.NewGuid(), FullName = "Baska Shopper", Phone = TestPhone.NewE164(), PasswordHash = $"h-{Guid.NewGuid():N}",
+            Address = "-", CreatedAt = now, UpdatedAt = now,
+        };
+        db.Shoppers.Add(shopper);
+        await db.SaveChangesAsync();
+        return shopper.Id;
+    }
+
+    private sealed record TwoLicenses(Guid ShopperA, Guid ShopperB);
+
+    /// <summary>İki lisans, iki shopper; ikisi de iki lisansta müşterili bağlantılı. A'nın bağlantı sırası L1, L2; B'ninki L2, L1.</summary>
+    private async Task<TwoLicenses> SeedTwoLicensesAsync()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var owner = new Customer
+        {
+            Id = Guid.NewGuid(), Email = $"pk-{Guid.NewGuid():N}@example.test", Name = "Yayinci",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now,
+        };
+        License NewLicense() => new()
+        {
+            Id = Guid.NewGuid(), CustomerId = owner.Id, LicenseKey = $"pk-{Guid.NewGuid():N}", SkuCode = "STD",
+            ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30),
+        };
+        Shopper NewShopper() => new()
+        {
+            Id = Guid.NewGuid(), FullName = "Ornek Musteri", Phone = TestPhone.NewE164(), PasswordHash = $"h-{Guid.NewGuid():N}",
+            Address = "-", CreatedAt = now, UpdatedAt = now,
+        };
+        var (l1, l2) = (NewLicense(), NewLicense());
+        var (a, b) = (NewShopper(), NewShopper());
+        await using var db = NewDb(interceptor: null);
+        db.Customers.Add(owner);
+        db.Licenses.AddRange(l1, l2);
+        db.Shoppers.AddRange(a, b);
+        void Link(Shopper shopper, License license, DateTimeOffset joinedAt)
+        {
+            var username = $"m{Guid.NewGuid():N}"[..12];
+            var projection = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "instagram", Username = username, UpdatedAt = now,
+            };
+            db.WpfCustomerProjections.Add(projection);
+            db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+            {
+                Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = "instagram", Username = username,
+                WpfCustomerId = projection.Id, JoinedAt = joinedAt,
+            });
+        }
+        Link(a, l1, now.AddDays(-2));
+        Link(a, l2, now.AddDays(-1));
+        Link(b, l2, now.AddDays(-2));
+        Link(b, l1, now.AddDays(-1));
+        await db.SaveChangesAsync();
+        return new TwoLicenses(a.Id, b.Id);
+    }
+
+    private static BankTransaction Incoming(Guid licenseId, decimal amount, DateTimeOffset at, string description, string? hash) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+        BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = amount, Currency = "TL", OccurredAt = at,
+        Description = description, TransactionCode = "FT", FetchedAt = at,
+        // KVKK Ö-7 kesmesinden sonraki çekim: özet geçerli IBAN'dan.
+        CounterpartyIbanHash = hash, CounterpartyIbanHashValid = hash is not null,
+    };
+
+    /// <summary>Hareketin bekleyen sorusu: <paramref name="customer"/>'a kullanıcı adı katmanıyla öneri, revizyon 1.</summary>
+    private static PaymentMatch Awaiting(Guid licenseId, BankTransaction tx, Guid customer, string username) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.Proposed,
+        ProposedWpfCustomerId = customer, Layer = PaymentMatchLayer.UsernameInDescription,
+        Confidence = PaymentMatcher.UsernameConfidence, Evidence = "username=" + BankTextNormalizer.UsernameKey(username),
+        MatcherVersion = PaymentMatcher.PersonLevelVersion, Decision = PaymentMatchDecision.Awaiting, DecisionRevision = 1,
+        AskReasons = "UsernameOnly", DecidedVia = BankDecisionSurface.Sink, CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+    };
+
+    /// <summary>Müşterinin IBAN bağı (insan onayından öğrenilmiş, doğrulanmış).</summary>
+    private static CustomerIbanMemory Bond(Guid licenseId, Guid customer, string hash) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, WpfCustomerId = customer, IbanHash = hash, IbanMasked = "TR12…345",
+        LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = DateTimeOffset.UtcNow.AddDays(-10),
+        LastConfirmedAt = DateTimeOffset.UtcNow.AddDays(-5),
+    };
+
+    /// <summary>"Evet": silinecek müşteri (C) seçilir, revizyon 1.</summary>
+    private Task<BankDecisionReply> ConfirmAsync(LicenseDbContext db, DecisionSeed s, Guid transactionId)
+        => BankServiceGraph.Build(db, _bank).Decisions.ConfirmAsync(s.LicenseId, transactionId,
+            new BankConfirmInput(s.CustomerId, Revision: 1, RequestId: Guid.NewGuid(), ReceiptPaymentId: null, ReceiptStatus: null,
+                Requests: []),
+            new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.Panel), s.OwnerId, DataDestruction.AdminActor,
+            CancellationToken.None);
+
+    private static BankDecisionEvent EventOf(Guid licenseId, string action, Guid? wpfCustomerId) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, CreatedAt = DateTimeOffset.UtcNow.AddDays(-1), TxId = Guid.NewGuid(),
+        PaymentId = Guid.NewGuid(), ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
+        Action = action, RuleVersion = 1, WpfCustomerId = wpfCustomerId,
+    };
+
+    /// <summary>Dekont (bekliyor). Kimlik alanları üretilir.</summary>
+    private static Payment Receipt(Guid licenseId, Guid? shopperId, Guid? customer, string? key, decimal amount = 300m,
+        DateTimeOffset? paidAt = null)
+    {
+        var at = paidAt ?? DateTimeOffset.UtcNow.AddDays(-1);
+        return new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ShopperId = shopperId, WpfCustomerId = customer, PayerName = "Dekont Gonderen",
+            ReferansNo = $"r-{Guid.NewGuid():N}", Amount = amount, PaidAt = at, MediaObjectKey = key,
+            MediaContentType = key is null ? null : "application/pdf", Status = PaymentStatus.Pending, CreatedAt = at,
+            UpdatedAt = at,
+        };
+    }
+
+    private static string NewMediaKey(Guid licenseId) => $"{ShopperPaymentKeys.LicensePrefix(licenseId)}{Guid.NewGuid():N}.pdf";
+
+    /// <summary>Kilitsiz dekont reddi gibi: ayrı bağlamda <c>Status</c> jetonunu ilerletir; kararın damgasını döner.</summary>
+    private async Task<DateTimeOffset> RejectAsync(Guid paymentId)
+    {
+        await using var other = NewDb(interceptor: null);
+        var p = await other.Payments.SingleAsync(x => x.Id == paymentId);
+        var at = DateTimeOffset.UtcNow;
+        (p.Status, p.RejectedAt, p.RejectReason, p.UpdatedAt) = (PaymentStatus.Rejected, at, "Dekont okunamadi", at);
+        await other.SaveChangesAsync();
+        return at;
+    }
+
+    private async Task<PaymentMatch> RowAsync(Guid transactionId)
+    {
+        await using var db = NewDb(interceptor: null);
+        return await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == transactionId);
+    }
+
+    private async Task<List<BankDecisionEvent>> EventsAsync(Guid licenseId)
+    {
+        await using var db = NewDb(interceptor: null);
+        return await db.BankDecisionEvents.AsNoTracking().Where(e => e.LicenseId == licenseId).ToListAsync();
+    }
+
+    /// <summary>Verilen türün değişmiş bir girdisini taşıyan ilk <paramref name="times"/> SaveChanges'ten hemen önce öteki bağlamın
+    /// yazısını koşturur.</summary>
+    private sealed class BeforeEntityUpdate<T>(Func<Task> interleave, int times = 1) : SaveChangesInterceptor where T : class
+    {
+        public int Fired { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Fired < times && eventData.Context!.ChangeTracker.Entries<T>().Any(e => e.State == EntityState.Modified))
+            {
+                Fired++;
+                await interleave();
+            }
+            return result;
+        }
+    }
+
+    /// <summary>İşlemi commit'ten hemen önce bir kez bekletir (<c>BankConnectionTerminatorRelationalTests</c>'ten): kayıt yapılmış,
+    /// işlem (karar kilidi ve satır kilitleri) açık. Bekletilen işlemin oturumu <see cref="Held"/>'dadır; test <see cref="Release"/>
+    /// diyene dek commit edilmez.</summary>
+    private sealed class HoldBeforeCommit : DbTransactionInterceptor
+    {
+        private readonly TaskCompletionSource<int> _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Commit'i bekletilen işlemin oturumu (SPID).</summary>
+        public Task<int> Held => _held.Task;
+
+        public void Release() => _released.TrySetResult();
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (_held.TrySetResult(((SqlConnection)transaction.Connection!).ServerProcessId)) await _released.Task;
+            return result;
+        }
+    }
+
+    /// <summary>Depo sahtesi: silinen anahtarları kaydeder, verilen anahtarlarda hata verir.</summary>
+    private sealed class RecordingStorage(params string[] failing) : IShopperPaymentStorage
+    {
+        private readonly HashSet<string> _failing = new(failing, StringComparer.Ordinal);
+        private readonly ConcurrentQueue<string> _deleted = new();
+
+        public IReadOnlyCollection<string> Deleted => _deleted.ToArray();
+
+        public Task<string> UploadAsync(string objectKey, byte[] bytes, string contentType, CancellationToken ct = default)
+            => Task.FromResult(objectKey);
+
+        public Task<string> CreateDownloadUrlAsync(string objectKey, TimeSpan? expiry = null, CancellationToken ct = default)
+            => Task.FromResult($"stub://payments/{objectKey}");
+
+        public Task DeleteAsync(string objectKey, CancellationToken ct = default)
+        {
+            if (_failing.Contains(objectKey)) throw new IOException("depo erişilemedi");
+            _deleted.Enqueue(objectKey);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<string>> ListLicenseObjectsAsync(Guid licenseId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<string>>([]);
+
+        public Task<IReadOnlyList<MediaDeleteFailure>> DeleteObjectsAsync(IReadOnlyList<string> keys, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<MediaDeleteFailure>>([]);
+    }
+
+    /// <summary>Komut kancası: <c>UPDATE [Shoppers]</c> taşıyan komutta ilk <paramref name="times"/> kez <c>SqlException(1205)</c>
+    /// fırlatır, komut sunucuya gitmez; EF onu gerçeğiyle aynı biçimde sarar (<c>BankDecisionDeadlockRelationalTests</c>'in kalıbı).</summary>
+    private sealed class ShopperUpdateDeadlock(int times) : DbCommandInterceptor
+    {
+        private int _left = times;
+        private int _injected;
+
+        public int Injected => Volatile.Read(ref _injected);
+
+        private void ThrowIfDue(DbCommand command)
+        {
+            if (!command.CommandText.Contains("UPDATE [Shoppers]", StringComparison.Ordinal)) return;
+            if (Interlocked.Decrement(ref _left) < 0) return;
+            Interlocked.Increment(ref _injected);
+            throw SqlExceptionFactory.Create(1205, "Transaction was deadlocked and has been chosen as the deadlock victim.");
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDue(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDue(command);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private static ShopperPurgeService Service(LicenseDbContext db, bool scrubOrderText = false,
+        IShopperPaymentStorage? storage = null)
+        => new(db, storage ?? new StubShopperPaymentStorage(),
             Options.Create(new SalesSyncOptions { ScrubOrderTextOnPurge = scrubOrderText }),
             NullLogger<ShopperPurgeService>.Instance);
 

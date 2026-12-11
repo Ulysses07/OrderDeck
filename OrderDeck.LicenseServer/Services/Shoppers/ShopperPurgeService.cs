@@ -4,6 +4,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.ShopperPayments;
@@ -64,6 +65,11 @@ public sealed record ShopperPurgeResult(
 /// dekont yeniden yüklenip kabul edilebilir hale gelir — üstelik başka bir
 /// yayıncıya karşı da. Tek yönlü özet oldukları için kimliğe geri
 /// döndürülemezler; tutmanın meşru menfaati sahtekârlık önleme.
+///
+/// <para>Depodaki dosyalar silindikten sonra DB evresi ilişkisel sağlayıcıda açık işlemde, dokunduğu lisansların banka karar
+/// kilidi sırayla ÖZEL alınarak koşar (S4 planı Karar 2; ayrıntı <see cref="PurgeAsync(Guid, string, Guid?, CancellationToken)"/>
+/// içinde): silme ile karar yazımı sıraya girer. Kilit alınamazsa <see cref="BankDecisionExclusiveBusyException"/>, hiçbir satır
+/// yazılmaz. InMemory'de işlem ve kilit yoktur.</para>
 /// </summary>
 public sealed class ShopperPurgeService
 {
@@ -83,6 +89,17 @@ public sealed class ShopperPurgeService
         _salesSync = salesSync.Value;
         _log = log;
     }
+
+    /// <summary>Lisansların karar kilidini özel alma sınırı (S4 planı Karar 2); aşılırsa
+    /// <see cref="BankDecisionExclusiveBusyException"/>, hiçbir satır yazılmaz.</summary>
+    public TimeSpan DecisionLockTimeout { get; set; } = BankDecisionExclusiveLock.DefaultTimeout;
+
+    /// <summary>Test kancası: ilk lisans kilidi alındıktan hemen sonra o lisansın Id'siyle çağrılır. Üretimde null.</summary>
+    public Func<Guid, CancellationToken, Task>? AfterFirstLockForTest { get; set; }
+
+    /// <summary>Kilitten sonra ilk kez görülen dekont dosyasının temizlik kuyruğu satırındaki hata metni (yeni anahtar kuralı: dosya
+    /// bu koşunun depo adımında yoktu, <see cref="OrphanedMediaCleanupJob"/> siler).</summary>
+    public const string FoundAfterLockError = "kilitten sonra bulundu";
 
     /// <summary>İmha kaydının ölçütü (<see cref="DataDestructionRecord.Criterion"/>).</summary>
     public const string PurgeCriterion = "silme talebi";
@@ -126,48 +143,29 @@ public sealed class ShopperPurgeService
 
         var now = DateTimeOffset.UtcNow;
 
-        // 0. Kişinin müşteri kayıtları: adım 3'ün projeksiyon anahtarları ve 3b'nin arama kümesi (kurallar adım 3'te ve 3b'de).
-        //    Depodan silmeden ÖNCE okunur: shopper'sız dekont (Karar 8 (iii)) müşteri kaydıyla bulunur ve dosyası 1. adımda silinir.
-        //    Yalnız sahipliği daha önce kanıtlanmış WPF kimliği purge kapsamıdır.
-        //    Pending linkin platform+kullanıcı adı herkese açık olabilir; onu
-        //    fallback kimlik saymak başka bir kişinin projeksiyonunu sildirebilir.
-        //    Telefon da purge tarafından boşaltıldığı için retry anahtarı olamaz.
-        //    Anahtarlar bağlantının Id'si ve kanıt kuralıyla çözülen asıl kaydıdır (kural ve dayanağı 3b'de); shopper'ın
-        //    telefonu adım 6 boşaltmadan önce okunur.
-        var links = await _db.ShopperBroadcasterLinks
-            .Where(l => l.ShopperId == shopperId)
-            .Select(l => new ShopperLinkKey(l.LicenseId, l.WpfCustomerId, l.Platform, l.Username))
-            .ToListAsync(ct);
-        var projectionKeys = new HashSet<(Guid LicenseId, Guid WpfCustomerId)>();
-        foreach (var l in links.Where(l => l.WpfCustomerId is not null))
-        {
-            var linkCustomer = l.WpfCustomerId!.Value;
-            projectionKeys.Add((l.LicenseId, linkCustomer));
-            if (await ShopperCustomerResolver.ResolveLinkAsync(_db, l.LicenseId, linkCustomer, shopper.Phone,
-                    shopper.PhoneVerifiedAt, ct) is { } canonical)
-                projectionKeys.Add((l.LicenseId, canonical));
-        }
-        var licenseIds = projectionKeys
-            .Select(k => k.LicenseId)
-            .Distinct()
-            .ToList();
-        // 3b'nin, 3d'nin ve ödeme aramasının kümesi: projeksiyon anahtarları ve onlara birleştirilmiş kopyalar, geçici kopya
-        // sınırıyla (3b, S4 planı Karar 8).
-        var purgedCustomers = await SearchCustomersAsync(shopperId, projectionKeys, links, ct);
+        // 0. Kişinin müşteri kayıtları: adım 3'ün projeksiyon anahtarları ve 3b'nin arama kümesi (kurallar ReadScopeAsync'te, adım
+        //    3'te ve 3b'de). Depodan silmeden ÖNCE okunur: shopper'sız dekont (Karar 8 (iii)) müşteri kaydıyla bulunur ve dosyası 1.
+        //    adımda silinir. Kilitten önceki okumalar (S4 planı Görev 7) izlemesizdir ve yalnız Id, lisans ve anahtar alır: kilit
+        //    kümesini ve R2 hedeflerini verir. Kilitten SONRA hepsi yeniden okunur; kilitten önce izlenen satır kilitten sonraki izleyen
+        //    sorguda kimlik çözümlemesiyle bayat örnek olarak dönerdi. İzlenenler yalnız shopper, kendi ödemeleri (kilitten sonra
+        //    tazelenir) ve R2 adımının yazdığı kuyruk satırları.
+        var scope = await ReadScopeAsync(shopper, ct);
 
         // 1. R2'deki dekont PDF'leri. Satırdaki anahtarı boşaltmadan ÖNCE
         //    silinmeli; sıra ters olsaydı nesneye giden tek referansı
-        //    kaybeder, kovada yetim bırakırdık.
+        //    kaybeder, kovada yetim bırakırdık. Karar kilidinden ve işlemden ÖNCE (S4 planı Karar 2): HTTP sırasında işlem ve kilit
+        //    tutulmaz. Kilit beklenirken doğan dekont ve kilitten sonra ilk kez görülen dosya yeni anahtar kuralıyla kuyruğa girer
+        //    (ScrubPaymentAsync).
         var payments = await _db.Payments
             .Where(p => p.ShopperId == shopperId)
             .ToListAsync(ct);
         // Yalnız müşteri kaydıyla bulunanlar (S4 planı Karar 8; tasarım §12, §2 madde 3): shopper'sız dekont (iii) silinen kişinin
         // kendi dekontudur, 2. adımın bütün kuralını (dosyası dahil) alır; shopper'sız banka satırı (i) ve başka shopper'ın
-        // ödemesi (ii) yalnız müşteri bağını kaybeder (adım 2).
-        var customerPayments = await PaymentsOfCustomersAsync(shopperId, purgedCustomers, ct);
-        payments.AddRange(customerPayments.Where(IsLegacyReceipt));
-        var customerOnlyPayments = customerPayments.Where(p => !IsLegacyReceipt(p)).ToList();
-        var paymentLicenses = payments.ToDictionary(p => p.Id, p => p.LicenseId);
+        // ödemesi (ii) yalnız müşteri bağını kaybeder (adım 2b). Burada izlemesiz, yalnız anahtar ve lisans.
+        var customerPayments = await CustomerPaymentKeysAsync(shopperId, scope.PurgedCustomers, ct);
+        var paymentKeys = payments.Select(p => (p.Id, p.LicenseId, p.MediaObjectKey))
+            .Concat(customerPayments.Where(p => p.LegacyReceipt).Select(p => (p.Id, p.LicenseId, p.MediaObjectKey)))
+            .ToList();
 
         // R4-05: önceki purge'de silinemeyip kuyruğa alınmış anahtarlar da bu
         // tura dahil. Eskiden niyet yalnız log'a yazılıyordu; ödemedeki anahtar
@@ -179,26 +177,25 @@ public sealed class ShopperPurgeService
 
         var targets = new Dictionary<string, (Guid? PaymentId, OrphanedMediaObject? Row)>(
             StringComparer.Ordinal);
-        foreach (var p in payments.Where(p => p.MediaObjectKey is not null))
-            targets[p.MediaObjectKey!] = (p.Id, null);
+        foreach (var (id, _, key) in paymentKeys.Where(p => p.MediaObjectKey is not null))
+            targets[key!] = (id, null);
         foreach (var o in queued)
             targets[o.ObjectKey] = (
                 targets.TryGetValue(o.ObjectKey, out var t) ? t.PaymentId ?? o.PaymentId : o.PaymentId,
                 o);
+        var licenseOfPayment = paymentKeys.ToDictionary(p => p.Id, p => p.LicenseId);
 
-        var pdfsDeleted = 0;
-        // Silinen her nesnenin lisansı (ödemesinden; ödemesi bilinmeyen kuyruk satırında null): imha kaydı lisans başına.
-        var deletedMediaLicenses = new List<Guid?>();
-        var pendingRows = new List<OrphanedMediaObject>();
+        var r2 = new R2Outcome();
         foreach (var (key, target) in targets)
         {
             var row = target.Row;
             try
             {
                 await _storage.DeleteAsync(key, ct);
-                pdfsDeleted++;
-                deletedMediaLicenses.Add(target.PaymentId is { } paymentId
-                    && paymentLicenses.TryGetValue(paymentId, out var paymentLicense) ? paymentLicense : null);
+                r2.Deleted.Add(key);
+                // Silinen her nesnenin lisansı (ödemesinden; ödemesi bilinmeyen kuyruk satırında null): imha kaydı lisans başına.
+                r2.DeletedLicenses.Add(target.PaymentId is { } paymentId
+                    && licenseOfPayment.TryGetValue(paymentId, out var paymentLicense) ? paymentLicense : null);
                 if (row is not null)
                 {
                     row.AttemptCount++;
@@ -233,14 +230,114 @@ public sealed class ShopperPurgeService
                 row.AttemptCount++;
                 row.LastAttemptAt = now;
                 row.LastError = OrphanedMedia.TruncateError(ex.Message);
-                pendingRows.Add(row);
+                r2.Failed.Add(key);
+                if (row.PaymentId is { } pendingPayment) r2.PendingPaymentIds.Add(pendingPayment);
             }
         }
-
-        var pendingPaymentIds = pendingRows
-            .Where(r => r.PaymentId is not null)
-            .Select(r => r.PaymentId!.Value)
+        // R2 adımının izleyicideki girdileri (yeni kuyruk satırları, DeletedAt'i ya da hatası yazılmış kuyruk satırları): baştan
+        // denemede izleyicide kalan tek girdiler bunlardır (DetachAllExcept), R2 adımı tekrarlanmaz.
+        var r2Entries = _db.ChangeTracker.Entries<OrphanedMediaObject>()
+            .Where(e => e.State is EntityState.Added or EntityState.Modified)
+            .Select(e => e.Entity)
             .ToHashSet();
+
+        // Karar kilidi (S4 planı Karar 2; tasarım §15 S4 satırı, S3a planı Karar 20): DB evresi ilişkisel sağlayıcıda açık işlemde
+        // koşar ve dokunduğu lisansların karar kilidini (BankDecisionAppLock) lisans Id sırasıyla, tek tek ÖZEL alır. Karar yazarları
+        // aynı kaynağı paylaşımlı alır: uçuştaki yazım biter ve silme onun satırını, bağını, ödemesini ve olayını görür; sonraki yazar
+        // kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (PurgedAt, silinmiş bağ, boş açıklama). Sıralı
+        // alım iki silmeyi birbirine kilitlemez. Kilit R2'den sonra, satır okumalarından önce: kilit beklenirken satır kilidi
+        // tutulmaz. Lisans kümesi = bağlantıların lisansları ∪ ödemelerin lisansları; kilitten sonra yeniden hesaplanır.
+        // Kilitlenmemiş bir lisans çıkarsa ya da işlem kilitlenme kurbanı olursa (1205; S3b "Bilinen kalıntılar": aynı shopper'ın
+        // kesmesiyle döngü) işlem geri alınır, izleyici R2 adımının girdileri dışında ayrılır ve bir kez baştan denenir (R2 adımı
+        // tekrarlanmaz); ikincide meşgul iletisi (BankDecisionExclusiveBusyException). Kilit süresinde alınamazsa da aynı ileti,
+        // hiçbir satır yazılmaz; silme yeniden uygulanabilir (R2'de silinmiş nesne çakışma düşüşüyle aynı durumdur).
+        var lockSet = scope.Links.Select(l => l.LicenseId)
+            .Concat(payments.Select(p => p.LicenseId))
+            .Concat(customerPayments.Select(p => p.LicenseId))
+            .ToHashSet();
+        var relational = _db.Database.IsRelational();
+        for (var attempt = 1; ; attempt++)
+        {
+            await using var transaction = relational ? await _db.Database.BeginTransactionAsync(ct) : null;
+            try
+            {
+                if (transaction is not null) await AcquireLocksAsync(lockSet, ct);
+                // Kilitten sonra yeniden: ilk okumanın izlediği shopper ve ödemeler tazelenir (arada silinen ayrılır); izleyerek
+                // yeniden sorgu onları tazelemezdi (kimlik çözümlemesi). Baştan denemede izleyici ayrıldı, taze okunur.
+                Shopper? current = shopper;
+                if (attempt == 1)
+                {
+                    await _db.Entry(shopper).ReloadAsync(ct);
+                    if (_db.Entry(shopper).State == EntityState.Detached) current = null;
+                    foreach (var p in payments) await _db.Entry(p).ReloadAsync(ct);
+                }
+                else
+                {
+                    current = await _db.Shoppers.FirstOrDefaultAsync(s => s.Id == shopperId, ct);
+                }
+                if (current is null) return null;
+                var result = await PurgeLockedAsync(current, transaction is null ? null : lockSet, r2.ForAttempt(shopperId, now),
+                    actor, requestId, now, ct);
+                if (transaction is not null) await transaction.CommitAsync(ct);
+                return result;
+            }
+            catch (BankDecisionExclusiveBusyException)
+            {
+                // Düşen silme izleyicide iz bırakmaz: kapsamın sonraki bir kaydı (sayfanın talep satırı) onu yazmasın.
+                _db.ChangeTracker.Clear();
+                throw;
+            }
+            catch (Exception ex) when (transaction is not null && !ct.IsCancellationRequested
+                && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex)))
+            {
+                if (ex is UnlockedLicensesException unlocked) lockSet.UnionWith(unlocked.Licenses);
+                if (attempt == 2)
+                {
+                    _db.ChangeTracker.Clear();
+                    _log.LogWarning(
+                        "[ShopperPurge] Silme ikinci denemede de tamamlanamadı ({ErrorType}); işlem yapılmadı (shopper {ShopperId})",
+                        ex.GetType().Name, shopperId);
+                    throw new BankDecisionExclusiveBusyException(BankDecisionExclusiveLock.BusyMessage);
+                }
+                _log.LogInformation("[ShopperPurge] Silme geri alındı ({ErrorType}); bir kez baştan deneniyor (shopper {ShopperId})",
+                    ex.GetType().Name, shopperId);
+                // İlk denemenin girdileri (imha kayıtları, boşaltılmış ve silinmek üzere işaretlenmiş satırlar, "kilitten sonra
+                // bulundu" kuyruk satırları, shopper ve ödemeler) ayrılır: izleyerek yeniden sorgu boşaltılmış örnekleri döndürür,
+                // sayımlar yanlış hedefe düşer, imha kayıtları ikilenirdi. R2 adımının girdileri kalır.
+                DetachAllExcept(r2Entries);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Kilitten sonraki evre: kapsam, ödemeler ve bütün satırlar kilitten sonra okunur, silme uygulanır ve kaydedilir.
+    /// <paramref name="locked"/>: alınmış kilitlerin lisansları (ilişkisel sağlayıcıda); kilitten sonra hesaplanan küme onun dışına
+    /// çıkarsa <see cref="UnlockedLicensesException"/> (hiçbir şey yazılmadan).
+    /// </summary>
+    private async Task<ShopperPurgeResult> PurgeLockedAsync(Shopper shopper, IReadOnlySet<Guid>? locked, MediaScrub media,
+        string actor, Guid? requestId, DateTimeOffset now, CancellationToken ct)
+    {
+        var shopperId = shopper.Id;
+        var scope = await ReadScopeAsync(shopper, ct);
+        var projectionKeys = scope.ProjectionKeys;
+        var licenseIds = scope.LicenseIds;
+        var purgedCustomers = scope.PurgedCustomers;
+        // Ödeme sorgusu (ShopperId ∪ Karar 8'in WpfCustomerId kümesi) izleyerek: tazelenmiş girdiler aynı örnekle, kilit beklenirken
+        // doğan satırlar yeni örnekle gelir.
+        var payments = await _db.Payments
+            .Where(p => p.ShopperId == shopperId)
+            .ToListAsync(ct);
+        var customerPayments = await PaymentsOfCustomersAsync(shopperId, purgedCustomers, ct);
+        payments.AddRange(customerPayments.Where(IsLegacyReceipt));
+        var customerOnlyPayments = customerPayments.Where(p => !IsLegacyReceipt(p)).ToList();
+        if (locked is not null)
+        {
+            var needed = scope.Links.Select(l => l.LicenseId)
+                .Concat(payments.Select(p => p.LicenseId))
+                .Concat(customerOnlyPayments.Select(p => p.LicenseId))
+                .ToHashSet();
+            if (!needed.IsSubsetOf(locked)) throw new UnlockedLicensesException(needed);
+        }
 
         // 2. Ödeme satırlarındaki kişisel alanlar. Tutar, tarih, referans no
         //    ve hash'ler kalıyor (sınıf özetindeki gerekçe). İmha kaydı yapılmamış
@@ -257,35 +354,16 @@ public sealed class ShopperPurgeService
         //    Okunan değer boş olsa da yazılır (IsModified): EF değişmeyen boş değeri UPDATE'e koymaz, oysa bu okumadan sonra
         //    commit olan bir yeniden yazım (geriye dönük eşleştirme, telefon doğrulaması:
         //    ShopperCustomerResolver.RederivePaymentsAsync) müşteriyi dekonta geri yazmış olabilir; zorunlu yazım onu da
-        //    boşaltır (S2b planı Karar 11). İmha kaydının sayımı yine okunan değerdendir.
+        //    boşaltır (S2b planı Karar 11). İmha kaydının sayımı yine okunan değerdendir. Ödemelerin UpdatedAt'i kayıt anında
+        //    basılır (StampPaymentsAtSave).
         var paymentsWithPersonal = payments.Where(HasPersonalFields).ToList();
-        foreach (var p in payments)
-        {
-            p.PayerName = "";
-            p.RecipientIban = null;
-            p.RecipientName = null;
-            p.MediaObjectKey = null;
-            p.MediaContentType = null;
-            p.WpfCustomerId = null;
-            _db.Entry(p).Property(x => x.WpfCustomerId).IsModified = true;
-            p.UpdatedAt = now;
-
-            // Damga YALNIZCA silinecek bir şey kalmadığında. Dosya hâlâ
-            // kovadayken "dekont silindi" demek, kimsenin bir daha
-            // sorgulamayacağı kalıcı bir yalan üretiyordu.
-            if (!pendingPaymentIds.Contains(p.Id))
-                p.PdfPurgedAt = now;
-        }
+        foreach (var p in payments) await ScrubPaymentAsync(p, media, ct);
         // 2b. Yalnız müşteri kaydıyla bulunan shopper'sız banka satırı (i) ve başka shopper'ın ödemesi (ii) (S4 planı Karar 8):
         //     yalnız müşteri bağı boşalır. Bağlantı tablosunda (LicenseId, WpfCustomerId) tekili yok; başka shopper'ın dekontu
         //     silinen müşteriyi gösterebilir, adı, alıcı alanları, dosyası, PdfPurgedAt'i ve shopper bağı onun verisidir, dokunulmaz.
         //     Silinmiş müşteri kaydını gösteren bağ anlamsızdır (S3b planı Karar 22). Banka satırında zaten ad yok (tasarım §12).
         //     Arama dolu bağı bulur: tekrarlanan silme boşalmış bağı saymaz. Sayım boşaltmadan önce (hepsi dolu).
-        foreach (var p in customerOnlyPayments)
-        {
-            p.WpfCustomerId = null;
-            p.UpdatedAt = now;
-        }
+        foreach (var p in customerOnlyPayments) ClearPaymentCustomer(p);
 
         // 3. Yayıncıya açık olan sunucu kopyası. PurgedAt damgası şart:
         //    yayıncının KENDİ bilgisayarındaki SQLite satırı bu işlemle
@@ -298,7 +376,7 @@ public sealed class ShopperPurgeService
         //    Yayıncının diskindeki kopya bu PR'ın kapsamı dışında; WPF
         //    tarafında ayrı bir temizleme dalı gerekiyor ve o ancak yeni
         //    sürüm yayınıyla sahaya iner.
-        //    Projeksiyon anahtarları adım 0'da okundu.
+        //    Projeksiyon anahtarları kilitten sonra okundu (ReadScopeAsync).
         var projections = licenseIds.Count == 0
             ? new List<WpfCustomerProjection>()
             : (await _db.WpfCustomerProjections
@@ -549,7 +627,7 @@ public sealed class ShopperPurgeService
         Record(null, "Shoppers.FullName+Phone+Address+Email+TcProtected", nulled, shopperHadPersonal ? 1 : 0);
         RecordPerLicense(paymentsWithPersonal, p => p.LicenseId, "Payments.PersonalFields", nulled);
         RecordPerLicense(customerOnlyPayments, p => p.LicenseId, PaymentCustomerTarget, nulled);
-        RecordPerLicense(deletedMediaLicenses, l => l, MediaTarget, deleted);
+        RecordPerLicense(media.R2.DeletedLicenses, l => l, MediaTarget, deleted);
         RecordPerLicense(fingerprintedAudits, a => a.LicenseId, SubmissionAuditFingerprintTarget, nulled);
         RecordPerLicense(rawTextAudits, a => a.LicenseId, SubmissionAuditRawTextTarget, nulled);
         RecordPerLicense(projections, c => c.LicenseId, "WpfCustomerProjections.PersonalFields", nulled);
@@ -567,15 +645,16 @@ public sealed class ShopperPurgeService
         RecordPerLicense(decisionEvents, e => e.LicenseId, BankSubjectScrub.DecisionEventCustomerTarget, nulled);
 
         var late = await SaveAsync(new PendingBankScrub(scrubbedMatches, scrubbedTransactions, ibanMemories, purgedCustomers,
-                manualMatchAudits, auditCustomers, [.. ibanDerived.Select(x => x.Match)]),
-            scrubbedOrders, Record, now, ct);
+                manualMatchAudits, auditCustomers, [.. ibanDerived.Select(x => x.Match)], payments, customerOnlyPayments,
+                decisionEvents),
+            scrubbedOrders, media, Record, now, ct);
 
         return new ShopperPurgeResult(
             PaymentsScrubbed: payments.Count,
-            PdfsDeleted: pdfsDeleted,
+            PdfsDeleted: media.R2.Deleted.Count,
             ProjectionsScrubbed: projections.Count,
             DependentRowsDeleted: dependents + late.Memories,
-            PdfsPending: pendingRows.Count,
+            PdfsPending: media.PendingKeys.Count,
             BankTransactionsScrubbed: scrubbedTransactions.Count + late.Transactions,
             PaymentCustomersCleared: customerOnlyPayments.Count,
             DecisionEventsCleared: decisionEvents.Count);
@@ -584,6 +663,177 @@ public sealed class ShopperPurgeService
     /// <summary>Shopper bağlantısının adım 0'da okunan alanları: lisans, müşteri (kanıtlı bağlantıda dolu), platform ve kullanıcı
     /// adı (geçici kopya sınırının anahtarı).</summary>
     private sealed record ShopperLinkKey(Guid LicenseId, Guid? WpfCustomerId, string Platform, string Username);
+
+    /// <summary>Silmenin kapsamı: bağlantılar, projeksiyon anahtarları, onların lisansları ve 3b'nin arama kümesi.</summary>
+    private sealed record PurgeScope(
+        List<ShopperLinkKey> Links,
+        HashSet<(Guid LicenseId, Guid WpfCustomerId)> ProjectionKeys,
+        List<Guid> LicenseIds,
+        ILookup<Guid, Guid> PurgedCustomers);
+
+    /// <summary>
+    /// Kişinin müşteri kayıtları (adım 0): adım 3'ün projeksiyon anahtarları ve 3b'nin arama kümesi (kurallar adım 3'te ve 3b'de).
+    /// Kilitten önce (kilit kümesi, R2 hedefleri) ve kilitten sonra (silmenin kendisi) okunur; okumalar izlemesizdir (Select).
+    /// Yalnız sahipliği daha önce kanıtlanmış WPF kimliği purge kapsamıdır. Pending linkin platform+kullanıcı adı herkese açık
+    /// olabilir; onu fallback kimlik saymak başka bir kişinin projeksiyonunu sildirebilir. Telefon da purge tarafından boşaltıldığı
+    /// için retry anahtarı olamaz. Anahtarlar bağlantının Id'si ve kanıt kuralıyla çözülen asıl kaydıdır (kural ve dayanağı 3b'de);
+    /// shopper'ın telefonu adım 6 boşaltmadan önce okunur.
+    /// </summary>
+    private async Task<PurgeScope> ReadScopeAsync(Shopper shopper, CancellationToken ct)
+    {
+        var links = await _db.ShopperBroadcasterLinks
+            .Where(l => l.ShopperId == shopper.Id)
+            .Select(l => new ShopperLinkKey(l.LicenseId, l.WpfCustomerId, l.Platform, l.Username))
+            .ToListAsync(ct);
+        var projectionKeys = new HashSet<(Guid LicenseId, Guid WpfCustomerId)>();
+        foreach (var l in links.Where(l => l.WpfCustomerId is not null))
+        {
+            var linkCustomer = l.WpfCustomerId!.Value;
+            projectionKeys.Add((l.LicenseId, linkCustomer));
+            if (await ShopperCustomerResolver.ResolveLinkAsync(_db, l.LicenseId, linkCustomer, shopper.Phone,
+                    shopper.PhoneVerifiedAt, ct) is { } canonical)
+                projectionKeys.Add((l.LicenseId, canonical));
+        }
+        var licenseIds = projectionKeys
+            .Select(k => k.LicenseId)
+            .Distinct()
+            .ToList();
+        // 3b'nin, 3d'nin ve ödeme aramasının kümesi: projeksiyon anahtarları ve onlara birleştirilmiş kopyalar, geçici kopya
+        // sınırıyla (3b, S4 planı Karar 8).
+        var purgedCustomers = await SearchCustomersAsync(shopper.Id, projectionKeys, links, ct);
+        return new PurgeScope(links, projectionKeys, licenseIds, purgedCustomers);
+    }
+
+    /// <summary>Lisansların karar kilidini Id sırasıyla özel alır (<see cref="BankDecisionExclusiveLock"/>); ilk kilitten sonra test
+    /// kancası (<see cref="AfterFirstLockForTest"/>).</summary>
+    private async Task AcquireLocksAsync(IEnumerable<Guid> licenses, CancellationToken ct)
+    {
+        var ordered = licenses.Distinct().OrderBy(id => id).ToList();
+        if (ordered.Count == 0) return;
+        await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, [ordered[0]], DecisionLockTimeout, ct);
+        if (AfterFirstLockForTest is { } hook) await hook(ordered[0], ct);
+        await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, ordered.Skip(1), DecisionLockTimeout, ct);
+    }
+
+    /// <summary>Baştan denemeden önce izleyicideki her girdiyi ayırır, R2 adımının kuyruk satırları (<paramref name="keep"/>) hariç.</summary>
+    private void DetachAllExcept(IReadOnlySet<OrphanedMediaObject> keep)
+    {
+        foreach (var entry in _db.ChangeTracker.Entries().ToList())
+            if (entry.Entity is not OrphanedMediaObject row || !keep.Contains(row))
+                entry.State = EntityState.Detached;
+    }
+
+    /// <summary>Kilitten sonra hesaplanan lisans kümesi alınmış kilitlerin dışına çıktı: işlem geri alınır, bir kez baştan.</summary>
+    private sealed class UnlockedLicensesException(IReadOnlySet<Guid> licenses)
+        : Exception("Silmenin lisans kümesi kilitten sonra genişledi.")
+    {
+        public IReadOnlySet<Guid> Licenses { get; } = licenses;
+    }
+
+    /// <summary>Müşteri kaydıyla bulunan ödemenin kilitten önce okunan değerleri (kilit kümesi, R2 hedefi).</summary>
+    private sealed record CustomerPaymentKey(Guid Id, Guid LicenseId, bool LegacyReceipt, string? MediaObjectKey);
+
+    /// <summary>R2 adımının sonucu; denemeler boyunca değişmez.</summary>
+    private sealed class R2Outcome
+    {
+        /// <summary>Bu koşuda depodan silinen anahtarlar.</summary>
+        public HashSet<string> Deleted { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Silinen her nesnenin lisansı (imha kaydı lisans başına).</summary>
+        public List<Guid?> DeletedLicenses { get; } = [];
+
+        /// <summary>Silinemeyen anahtarlar: kuyruk satırları R2 adımının girdilerinde.</summary>
+        public HashSet<string> Failed { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Silinemeyen nesnelerin ödemeleri: PdfPurgedAt basılmaz.</summary>
+        public HashSet<Guid> PendingPaymentIds { get; } = [];
+
+        public MediaScrub ForAttempt(Guid shopperId, DateTimeOffset now) => new(this, shopperId, now);
+    }
+
+    /// <summary>Bir denemenin dosya durumu: R2 adımının sonucu ve kilitten sonra kuyruğa alınanlar (yeni anahtar kuralı).</summary>
+    private sealed class MediaScrub(R2Outcome r2, Guid shopperId, DateTimeOffset now)
+    {
+        public R2Outcome R2 { get; } = r2;
+        public Guid ShopperId { get; } = shopperId;
+        public DateTimeOffset Now { get; } = now;
+
+        /// <summary>Dosyası kovada kalan ödemeler (R2'si düşen ve kilitten sonra kuyruğa alınan): PdfPurgedAt basılmaz.</summary>
+        public HashSet<Guid> PendingPaymentIds { get; } = [.. r2.PendingPaymentIds];
+
+        /// <summary>Kuyrukta bekleyen anahtarlar (sonucun <see cref="ShopperPurgeResult.PdfsPending"/>'i).</summary>
+        public HashSet<string> PendingKeys { get; } = new(r2.Failed, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Adım 2'nin bütün kuralı (<c>ShopperId</c>'li ödeme ve shopper'sız dekont, Karar 8 (iii)). Yeniden denemede tazelenen satıra da
+    /// uygulanır. <b>Yeni anahtar kuralı</b> (S4 planı Görev 7): dosyası bu koşunun R2 adımında silindiyse bugünkü kural (anahtar
+    /// boşalır, PdfPurgedAt basılır). Silinmediyse (R2'si düştü, ya da kilit beklenirken doğan dekont ve sonradan birleşmiş kopyanın
+    /// dekontu: kilitten sonra ilk kez görülen anahtar) anahtar yine boşalır, PdfPurgedAt basılmaz, ödeme bekleyenlere girer; anahtar
+    /// R2 adımının kuyruğunda, izleyicide eklenmiş ya da değişmiş bir kuyruk satırında ya da veritabanında bir kuyruk satırında
+    /// değilse yeni bekleyen satır açılır (<see cref="OrphanedMediaCleanupJob"/> nesneyi siler ve damgayı basar). Neden:
+    /// <c>ObjectKey</c> tekildir; R2'si düşen anahtara ikinci satır SQL Server'da 2601 ile düşer ve jeton çakışması olmadığı için
+    /// yeniden denenmez.
+    /// </summary>
+    private async Task ScrubPaymentAsync(Payment p, MediaScrub media, CancellationToken ct)
+    {
+        if (p.MediaObjectKey is { } key && !media.R2.Deleted.Contains(key))
+        {
+            media.PendingPaymentIds.Add(p.Id);
+            media.PendingKeys.Add(key);
+            var queued = media.R2.Failed.Contains(key)
+                || _db.ChangeTracker.Entries<OrphanedMediaObject>().Any(e =>
+                    e.State is EntityState.Added or EntityState.Modified && e.Entity.ObjectKey == key)
+                || await _db.OrphanedMediaObjects.AnyAsync(o => o.ObjectKey == key, ct);
+            if (!queued)
+                _db.OrphanedMediaObjects.Add(new OrphanedMediaObject
+                {
+                    Id = Guid.NewGuid(),
+                    ObjectKey = key,
+                    ShopperId = media.ShopperId,
+                    PaymentId = p.Id,
+                    CreatedAt = media.Now,
+                    LastAttemptAt = media.Now,
+                    LastError = FoundAfterLockError,
+                });
+        }
+        p.PayerName = "";
+        p.RecipientIban = null;
+        p.RecipientName = null;
+        p.MediaObjectKey = null;
+        p.MediaContentType = null;
+        p.WpfCustomerId = null;
+        _db.Entry(p).Property(x => x.WpfCustomerId).IsModified = true;
+
+        // Damga YALNIZCA silinecek bir şey kalmadığında. Dosya hâlâ
+        // kovadayken "dekont silindi" demek, kimsenin bir daha
+        // sorgulamayacağı kalıcı bir yalan üretiyordu.
+        if (!media.PendingPaymentIds.Contains(p.Id))
+            p.PdfPurgedAt = media.Now;
+    }
+
+    /// <summary>Adım 2b: yalnız müşteri bağı (Karar 8 (i), (ii)); ad, alıcı ve medya alanları, PdfPurgedAt ve shopper bağı asla
+    /// yazılmaz. Okunan değer boş olsa da yazılır (yeniden denemede tazelenen satır).</summary>
+    private void ClearPaymentCustomer(Payment p)
+    {
+        p.WpfCustomerId = null;
+        _db.Entry(p).Property(x => x.WpfCustomerId).IsModified = true;
+    }
+
+    /// <summary>Ödemelerin güncelleme anı kayıt anında: <c>max(tazelenen değer, kayıt anı)</c>. İşin başındaki an kilit beklemesi
+    /// (lisans başına en çok 30 sn) ve yeniden deneme kadar geride kalır; uçuştaki dekont kararı ödemeyi kayıt anı damgasıyla yazmışsa
+    /// geri çekilen damga WPF'in <c>payments/since</c> imlecinin gerisine düşer, değişiklik masaüstüne inmezdi
+    /// (<see cref="ReverseSyncCursor"/>).</summary>
+    private void StampPaymentsAtSave()
+    {
+        var at = DateTimeOffset.UtcNow;
+        foreach (var entry in _db.ChangeTracker.Entries<Payment>())
+            if (entry.State == EntityState.Modified)
+            {
+                var read = entry.Property(x => x.UpdatedAt).OriginalValue;
+                entry.Entity.UpdatedAt = read > at ? read : at;
+            }
+    }
 
     /// <summary>
     /// 3b'nin arama kümesi (S4 planı Karar 8): lisans başına projeksiyon anahtarları ve onlara birleştirilmiş kopyalar
@@ -641,22 +891,33 @@ public sealed class ShopperPurgeService
 
     /// <summary>Arama kümesindeki müşterilerden birini gösteren ve silinen shopper'ın olmayan ödemeler (Karar 8): shopper'sız
     /// satırlar ve başka shopper'ların satırları. Shopper'ın kendi satırları <c>ShopperId</c> ile ayrıca okunur. Boş müşteri
-    /// bağı aranmaz.</summary>
+    /// bağı aranmaz. Kilitten sonra, izleyerek.</summary>
     private async Task<List<Payment>> PaymentsOfCustomersAsync(Guid shopperId, ILookup<Guid, Guid> customers,
         CancellationToken ct)
     {
         var payments = new List<Payment>();
         foreach (var group in customers)
-        {
-            var licenseId = group.Key;
-            var ids = group.ToList();
-            payments.AddRange(await _db.Payments
-                .Where(p => p.LicenseId == licenseId && p.WpfCustomerId != null && ids.Contains(p.WpfCustomerId.Value)
-                    && (p.ShopperId == null || p.ShopperId != shopperId))
-                .ToListAsync(ct));
-        }
+            payments.AddRange(await PaymentsOfCustomers(shopperId, group.Key, group.ToList()).ToListAsync(ct));
         return payments;
     }
+
+    /// <summary><see cref="PaymentsOfCustomersAsync"/>'in kilitten önceki eşi: izlemesiz, yalnız Id, lisans, sınıf ve dosya anahtarı
+    /// (kilit kümesi ve shopper'sız dekontun R2 hedefi).</summary>
+    private async Task<List<CustomerPaymentKey>> CustomerPaymentKeysAsync(Guid shopperId, ILookup<Guid, Guid> customers,
+        CancellationToken ct)
+    {
+        var keys = new List<CustomerPaymentKey>();
+        foreach (var group in customers)
+            keys.AddRange(await PaymentsOfCustomers(shopperId, group.Key, group.ToList())
+                .Select(p => new CustomerPaymentKey(p.Id, p.LicenseId, p.ShopperId == null && p.Source == PaymentSource.Receipt,
+                    p.MediaObjectKey))
+                .ToListAsync(ct));
+        return keys;
+    }
+
+    private IQueryable<Payment> PaymentsOfCustomers(Guid shopperId, Guid licenseId, List<Guid> ids) =>
+        _db.Payments.Where(p => p.LicenseId == licenseId && p.WpfCustomerId != null && ids.Contains(p.WpfCustomerId.Value)
+            && (p.ShopperId == null || p.ShopperId != shopperId));
 
     /// <summary>Karar 8 (iii): shopper'sız dekont (eski WhatsApp akışı). Tek kişisi silinen müşteridir: 2. adımın bütün kuralı.
     /// Shopper'sız banka satırı (i) ve başka shopper'ın ödemesi (ii) değildir.</summary>
@@ -751,17 +1012,30 @@ public sealed class ShopperPurgeService
     /// boşaltılır. Bu silmenin kaydından SONRA yazılan satırı yakalamaz: elle eşleme
     /// silinmiş müşteriyi reddeder (<c>PurgedAt</c>); kalan pencere, eşlemenin müşteri
     /// denetimiyle sayfanın denetim satırını yazması arasıdır.</para>
+    ///
+    /// <para>Ödemeler (S4 planı Karar 2 "Kilitsiz kalanlar", Karar 8): kilitsiz bir dekont kararı (ret, düz onay) ya da gölge yolu
+    /// ödemeyi okunduktan sonra yazabilir (<see cref="Payment.Status"/> jetonu). Ödemeler sınıfına göre tazelenir: 2. adımın bütün
+    /// kuralını alanlara (<c>ShopperId</c>'li ve shopper'sız dekont) kural ve yeni anahtar kuralı yeniden uygulanır; yalnız müşteri
+    /// kaydıyla bulunan shopper'sız banka satırına ve başka shopper'ın ödemesine YALNIZ müşteri bağının boşaltması: onların adı, alıcı
+    /// ve medya alanları ve PdfPurgedAt'i asla yazılmaz. Karar olayları (adım 3d) da: saklama işi (kilitsiz) olayı arada silebilir,
+    /// UPDATE 0 satır etkiler; tazelenir, silinmiş olan ayrılır, kalanın kişi alanı yeniden boşalır (sayım ilk okumadandır).
+    /// Ödemelerin güncelleme anı her kayıttan hemen önce basılır (<see cref="StampPaymentsAtSave"/>).</para>
+    ///
+    /// <para>Açık işlemde (ilişkisel sağlayıcı) düşen kayıt EF'in kayıt noktasına geri sarılır; yeniden deneme aynı işlemde ve
+    /// kilitler tutulurken koşar.</para>
     /// </summary>
     /// <returns>Yalnız yeniden denemenin bulduğu, eşzamanlı öğrenilmiş hafızalar ve onların hareketleri (sonuca eklenir).</returns>
     private async Task<(int Memories, int Transactions)> SaveAsync(
         PendingBankScrub bank,
         IReadOnlyCollection<Order> scrubbedOrders,
+        MediaScrub media,
         Action<Guid?, string, string, int> record,
         DateTimeOffset now,
         CancellationToken ct)
     {
         try
         {
+            StampPaymentsAtSave();
             await _db.SaveChangesAsync(ct);
             return (0, 0);
         }
@@ -770,11 +1044,35 @@ public sealed class ShopperPurgeService
                 || (e.Entity is BankTransaction && bank.Transactions.Count > 0)
                 || (e.Entity is CustomerIbanMemory && bank.IbanMemories.Count > 0)
                 || (e.Entity is AuditLogEntry && bank.ManualMatchAudits.Count > 0)
-                || (e.Entity is Order && scrubbedOrders.Count > 0)))
+                || (e.Entity is Order && scrubbedOrders.Count > 0)
+                || (e.Entity is Payment p && (bank.FullScrubPayments.Contains(p) || bank.CustomerOnlyPayments.Contains(p)))
+                || (e.Entity is BankDecisionEvent && bank.DecisionEvents.Count > 0)))
         {
             _log.LogInformation(
-                "[ShopperPurge] Banka eşleşmesi, hareket metni, IBAN hafızası, elle eşleme denetimi ya da sipariş metni "
-                + "boşaltılırken eşzamanlı bir yazıyla çakıştı; satırlar tazelenip bir kez yeniden deneniyor");
+                "[ShopperPurge] Banka eşleşmesi, hareket metni, IBAN hafızası, elle eşleme denetimi, sipariş metni, ödeme ya da karar "
+                + "olayı boşaltılırken eşzamanlı bir yazıyla çakıştı; satırlar tazelenip bir kez yeniden deneniyor");
+            foreach (var p in bank.FullScrubPayments)
+            {
+                var entry = _db.Entry(p);
+                await entry.ReloadAsync(ct);
+                if (entry.State == EntityState.Detached) continue;
+                await ScrubPaymentAsync(p, media, ct);
+            }
+            foreach (var p in bank.CustomerOnlyPayments)
+            {
+                var entry = _db.Entry(p);
+                await entry.ReloadAsync(ct);
+                if (entry.State == EntityState.Detached) continue;
+                ClearPaymentCustomer(p);
+            }
+            foreach (var e in bank.DecisionEvents)
+            {
+                var entry = _db.Entry(e);
+                await entry.ReloadAsync(ct);
+                // Saklama işi arada sildi (ayrıldı); kalanın kişi alanı yeniden boşalır.
+                if (entry.State == EntityState.Detached) continue;
+                BankSubjectScrub.DecisionEvent(e);
+            }
             // Yalnız bildirilen girdi değil, boşaltılan her satır tazelenir:
             // SQL Server'da EF ilk çakışan komutta durur, sonraki çakışan satırı
             // bildirmez. Küme tek kişinin satırları, küçük.
@@ -839,14 +1137,18 @@ public sealed class ShopperPurgeService
             var late = await ScrubLateIbanMemoriesAsync(bank, record, now, ct);
             await ScrubIbanDerivedProposalsAsync(bank, late.Bonds, record, now, ct);
             await ScrubLateManualMatchAuditsAsync(bank, record, ct);
+            StampPaymentsAtSave();
             await _db.SaveChangesAsync(ct);
             return (late.Bonds.Count, late.Transactions);
         }
     }
 
-    /// <summary>3b ve 3c'nin kaydedilmeyi bekleyen işi; yeniden deneme bunları tazeler. <paramref name="AuditCustomers"/>:
+    /// <summary>2.-3d. adımların kaydedilmeyi bekleyen işi; yeniden deneme bunları tazeler. <paramref name="AuditCustomers"/>:
     /// 3c'nin aradığı kimlikler (3b'nin arama kümesi, <c>PurgedCustomers</c>) → lisans. <paramref name="IbanDerived"/>: 3b'nin
-    /// IBAN'dan türeyen öneri kuralının yazdığı satırlar (<see cref="BankSubjectScrub.IbanDerivedProposal"/>).</summary>
+    /// IBAN'dan türeyen öneri kuralının yazdığı satırlar (<see cref="BankSubjectScrub.IbanDerivedProposal"/>).
+    /// <paramref name="FullScrubPayments"/>: 2. adımın bütün kuralını alan ödemeler (<c>ShopperId</c>'li ve shopper'sız dekont,
+    /// Karar 8 (iii)); <paramref name="CustomerOnlyPayments"/>: yalnız müşteri bağı boşalan ödemeler (Karar 8 (i), (ii));
+    /// <paramref name="DecisionEvents"/>: kişi alanı boşalan karar olayları (adım 3d).</summary>
     private sealed record PendingBankScrub(
         IReadOnlyCollection<PaymentMatch> Matches,
         IReadOnlyCollection<BankTransaction> Transactions,
@@ -854,7 +1156,10 @@ public sealed class ShopperPurgeService
         ILookup<Guid, Guid> PurgedCustomers,
         IReadOnlyCollection<AuditLogEntry> ManualMatchAudits,
         IReadOnlyDictionary<Guid, Guid> AuditCustomers,
-        IReadOnlyCollection<PaymentMatch> IbanDerived);
+        IReadOnlyCollection<PaymentMatch> IbanDerived,
+        IReadOnlyCollection<Payment> FullScrubPayments,
+        IReadOnlyCollection<Payment> CustomerOnlyPayments,
+        IReadOnlyCollection<BankDecisionEvent> DecisionEvents);
 
     /// <summary>
     /// Yeniden denemede, ilk okumadan sonra yazılmış elle eşleme denetim satırı: eşzamanlı bir elle eşleme tazelenen eşleşmeyi

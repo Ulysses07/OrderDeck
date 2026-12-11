@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Shoppers;
 
@@ -75,7 +76,17 @@ public class DeletionRequestsModel : PageModel
 
         // İmha kaydının yapanı yöneticinin takma kimliği, kullanıcı adı değil (KVKK Ö-14; adı HandledBy'da ve denetim satırında);
         // kayıt talebin kimliğini de taşır (Ö-13).
-        var result = await _purge.PurgeAsync(request.ShopperId, DataDestruction.ActorOf(User), request.Id, ct);
+        ShopperPurgeResult? result;
+        try
+        {
+            result = await _purge.PurgeAsync(request.ShopperId, DataDestruction.ActorOf(User), request.Id, ct);
+        }
+        catch (BankDecisionExclusiveBusyException busy)
+        {
+            // Lisansın karar kilidi alınamadı (S4 planı Karar 2): hiçbir satır yazılmadı, talep işlenmemiş kalır, yeniden basılabilir.
+            TempData["Error"] = busy.Message;
+            return RedirectToPage(new { handled, pageNumber });
+        }
         if (result is null)
         {
             TempData["Success"] = "Shopper kaydı bulunamadı; talep kapatıldı.";
