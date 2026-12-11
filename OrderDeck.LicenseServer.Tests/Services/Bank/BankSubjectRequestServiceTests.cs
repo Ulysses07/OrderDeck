@@ -10,6 +10,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -1381,6 +1382,38 @@ public sealed class BankSubjectRequestServiceTests
                 RowCount = 1, Trigger = DataDestruction.Triggers.SubjectRequest,
                 Criterion = BankSubjectRequestService.ClosedCriterion(e.Item2), Actor = "admin", LicenseId = (Guid?)lic,
             }));
+    }
+
+    /// <summary>Kontrolcü kararı 26 (S4 planı Karar 9'un KVKK eşi), uçtan uca: geçici kopya (K) asıl kayda (W) birleşince bağ ve
+    /// onu doğrulayan kararsız satır K'da kalır; talep satırları bağın ham kişisiyle (K) arar ve ikisini de boşaltır. Satır W'ye
+    /// taşınsaydı talep onu bulmaz, W'yi gösteren kimlik ve doğrulama işareti kalırdı.</summary>
+    [Fact]
+    public async Task Gecici_kopya_birlesince_talep_kopyada_kalan_bagi_ve_dogrulama_satirini_bosaltir()
+    {
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var w = Projection(db, lic, "tiktok", $"u-{Guid.NewGuid():N}");
+        var k = Projection(db, lic, "tiktok", w.Username.ToUpperInvariant(), mergedInto: w.Id);
+        k.CreatedByShopper = true;
+        var tx = Tx(lic, iban);
+        var row = Match(tx, actual: k.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        row.IbanConfirmedAt = DateTimeOffset.UtcNow.AddDays(-2);
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(row);
+        db.CustomerIbanMemories.Add(Memory(lic, k.Id, iban));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await new CustomerIdentityMerger(db).RepointReferencesAsync(lic, k.Id, w.Id, CancellationToken.None);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        (await db.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.LicenseId == lic)).Should().BeFalse("bağ silindi");
+        var after = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
+        (after.ActualWpfCustomerId, after.IbanConfirmedAt).Should().Be(((Guid?)null, (DateTimeOffset?)null),
+            "bağı doğrulayan satır bağla birlikte kopyada kaldı: talep onu bağın kişisiyle bulur");
     }
 
     [Fact]

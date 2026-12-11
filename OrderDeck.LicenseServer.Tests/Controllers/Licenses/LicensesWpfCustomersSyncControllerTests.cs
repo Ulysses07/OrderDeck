@@ -2349,10 +2349,10 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
     /// <summary>Kayıt IBAN tekiline (<see cref="CustomerIbanIndex"/>) çarparsa parti kimlik indeksindeki gibi taze okumayla
     /// BİR kez yeniden uygulanır (Karar 21): ilk kayıt çarpınca 200; yeniden deneme de çarpınca 409 sync-conflict ve izleyici
     /// boş (yarım uygulanmış parti bu istekteki sonraki bir kayıtla diske inmesin). Bugünkü akışlarda bu hataya yalnız
-    /// birleştirme işi çarpar; senkron için savunmadır, çarpma yapay (InMemory tekil indeksi uygulamaz; S4 planı Karar 9'dan
-    /// beri devralma geçici satırın bağını taşımadığı için gerçek indeksle çarpan senkron yolu yok,
-    /// <see cref="WpfCustomerSyncRetryTests"/> çarpmadığını sınar). Yakalanmasa 500 dönerdi, istemci aynı partiyi sonsuza dek
-    /// yeniden gönderirdi.</summary>
+    /// birleştirme işi çarpar; senkron için savunmadır, çarpma yapay (InMemory tekil indeksi uygulamaz). S4 planı Karar 9'dan
+    /// beri devralma yolu yok (geçici satırın bağı taşınmaz); yeni kopya yolu gerçek indeksle (yapay yetim bağla)
+    /// <see cref="WpfCustomerSyncRetryTests"/>'te. Yakalanmasa 500 dönerdi, istemci aynı partiyi sonsuza dek yeniden
+    /// gönderirdi.</summary>
     [Fact]
     public async Task Iban_tekiline_carpan_parti_bir_kez_yeniden_uygulanir_ikincide_409()
     {

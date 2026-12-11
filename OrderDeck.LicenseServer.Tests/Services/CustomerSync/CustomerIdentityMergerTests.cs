@@ -722,7 +722,8 @@ public sealed class CustomerIdentityMergerTests : IClassFixture<ApiFactory>
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var (license, canonical, copy) = await SeedMergedCopyAsync(db, provisional: true);
         var tx = BankTx(license.Id);
-        // Gölge bağdaştırmanın yazdığı satır: Actual geçici kopya (PaymentMatchReconciler), karar katmanına girmemiş.
+        // Gölge bağdaştırmanın yazdığı satır: Actual geçici kopya (PaymentMatchReconciler), karar katmanına girmemiş. Tohum IBAN
+        // bağsız (kopyada bağ yok, hareketin IBAN özeti boş): bağlı özetin satırı kopyada kalır (kontrolcü kararı 26, aşağıda).
         var shadow = DecisionRow(tx, PaymentMatchDecision.None, null, copy.Id);
         db.BankTransactions.Add(tx);
         db.PaymentMatches.Add(shadow);
@@ -736,6 +737,36 @@ public sealed class CustomerIdentityMergerTests : IClassFixture<ApiFactory>
                 .Where(c => c.LicenseId == license.Id && c.Id == row.ActualWpfCustomerId)
                 .Select(c => c.Username).SingleOrDefaultAsync())
             .Should().Be(canonical.Username, "taşınmasaydı süzgeç kopyayı gizler, ad boş görünürdü");
+    }
+
+    /// <summary>Kontrolcü kararı 26 (KVKK): geçici kopyada kalan bağın özetli hareketinin kararsız satırı bağla birlikte kopyada
+    /// kalır. Taşınsaydı IBAN talebi (satırları bağın ham kişisiyle arar) ve K-6 geri sarması (bağı satırın Actual'ıyla arar)
+    /// satırla bağı birbirine bağlayamazdı. Bağsız özetin kararsız satırı bugünkü gibi taşınır.</summary>
+    [Fact]
+    public async Task Gecici_kopyada_kalan_bagin_ozetli_kararsiz_satiri_kopyada_kalir_bagsiz_ozetli_tasinir()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var (license, canonical, copy) = await SeedMergedCopyAsync(db, provisional: true);
+        var (bondHash, otherHash) = (NewIbanHash(), NewIbanHash());
+        var bond = Bond(license.Id, copy.Id, bondHash, DateTimeOffset.UtcNow.AddDays(-10),
+            lastConfirmedAt: DateTimeOffset.UtcNow.AddDays(-2));
+        var (bondTx, otherTx) = (BankTx(license.Id), BankTx(license.Id));
+        (bondTx.CounterpartyIbanHash, otherTx.CounterpartyIbanHash) = (bondHash, otherHash);
+        var confirming = DecisionRow(bondTx, PaymentMatchDecision.None, null, copy.Id);
+        confirming.IbanConfirmedAt = DateTimeOffset.UtcNow.AddDays(-2);
+        var unbonded = DecisionRow(otherTx, PaymentMatchDecision.None, null, copy.Id);
+        db.BankTransactions.AddRange(bondTx, otherTx);
+        db.CustomerIbanMemories.Add(bond);
+        db.PaymentMatches.AddRange(confirming, unbonded);
+
+        var counts = await SaveAndMergeAsync(db, license.Id, copy.Id, canonical.Id);
+
+        (await db.CustomerIbanMemories.SingleAsync(m => m.Id == bond.Id)).WpfCustomerId.Should().Be(copy.Id);
+        var rows = await db.PaymentMatches.Where(m => m.LicenseId == license.Id).ToDictionaryAsync(m => m.Id);
+        rows[confirming.Id].ActualWpfCustomerId.Should().Be(copy.Id, "bağı doğrulayan satır bağla birlikte kopyada kalır");
+        rows[unbonded.Id].ActualWpfCustomerId.Should().Be(canonical.Id, "kopyada bağı olmayan özetin kararsız satırı taşınır");
+        counts.PaymentMatches.Should().Be(1);
     }
 
     [Fact]

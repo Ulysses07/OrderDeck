@@ -231,7 +231,10 @@ public sealed class CustomerIdentityMergeJob
         public int AtSpelledCanonicals { get; init; }
 
         // Kopyalardan asıl kayda taşınacak öteki kayıtlar (CustomerIdentityMerger'in
-        // taşıdıklarıyla aynı yüklemler).
+        // taşıdıklarıyla aynı yüklemler). IBAN bağı ve eşleşme birleştiricinin
+        // ortak yüklemiyle (BondsToMove, MatchesToMove; S4 planı Karar 9): geçici
+        // kopyanın bağı sayılmaz, eşleşmelerinden yalnız kararsız olanlar, kopyada
+        // kalan bağın özetli hareketininki hariç.
         public int BalanceTransactionsToMove { get; init; }
         public int IbanMemoriesToMove { get; init; }
         public int PaymentMatchesToMove { get; init; }
@@ -425,12 +428,17 @@ public sealed class CustomerIdentityMergeJob
             .CountAsync(b => b.LicenseId == licenseId && otherIds.Contains(b.WpfCustomerId) && b.Balance != 0m, ct);
         var balanceTransactions = await _db.CustomerBalanceTransactions
             .CountAsync(t => t.LicenseId == licenseId && otherIds.Contains(t.WpfCustomerId), ct);
-        var ibanMemories = await _db.CustomerIbanMemories
-            .CountAsync(m => m.LicenseId == licenseId && otherIds.Contains(m.WpfCustomerId), ct);
-        var paymentMatches = await _db.PaymentMatches
-            .CountAsync(m => m.LicenseId == licenseId
-                && ((m.ProposedWpfCustomerId != null && otherIds.Contains(m.ProposedWpfCustomerId.Value))
-                    || (m.ActualWpfCustomerId != null && otherIds.Contains(m.ActualWpfCustomerId.Value))), ct);
+        // Bağ ve eşleşme birleştiricinin yüklemiyle, kopya başına (geçici kopya kuralı kopyanın bayrağına bağlı; S4 planı
+        // Karar 9, kontrolcü kararı 25). İki kopyayı birden gösteren satır bir kez sayılır.
+        var ibanMemories = 0;
+        var paymentMatchIds = new HashSet<Guid>();
+        foreach (var o in others)
+        {
+            ibanMemories += await CustomerIdentityMerger.BondsToMove(_db, licenseId, o.Id, o.CreatedByShopper).CountAsync(ct);
+            paymentMatchIds.UnionWith(await CustomerIdentityMerger.MatchesToMove(_db, licenseId, o.Id, o.CreatedByShopper)
+                .Select(m => m.Id).ToListAsync(ct));
+        }
+        var paymentMatches = paymentMatchIds.Count;
         var waConversations = await _db.WaConversations
             .CountAsync(c => c.LicenseId == licenseId && c.WpfCustomerId != null && otherIds.Contains(c.WpfCustomerId.Value), ct);
         var payments = await _db.Payments

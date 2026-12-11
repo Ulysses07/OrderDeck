@@ -1213,6 +1213,59 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         (await db.Payments.CountAsync(p => p.WpfCustomerId == canonical.Id)).Should().Be(2);
     }
 
+    /// <summary>Kontrolcü kararı 25: kuru koşu birleştiricinin kuralıyla sayar (ortak yüklem,
+    /// <c>CustomerIdentityMerger.BondsToMove</c> ve <c>MatchesToMove</c>). Geçici kopyanın bağı
+    /// sayılmaz; eşleşmelerinden yalnız kararsız olanlar ve onlardan da kopyada kalan bağın özetli hareketininki hariç. Uygulama
+    /// sayılanı taşır.</summary>
+    [Fact]
+    public async Task Kuru_calistirma_gecici_kopyanin_birlestiricinin_tasimadigi_bag_ve_satirlarini_saymaz()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var lic = await NewLicenseAsync(db);
+        var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        var canonical = Row(lic, "zeynep", t0.AddDays(1));
+        var provisional = ProvisionalRow(lic, "Zeynep", t0, NewPhone());
+        db.WpfCustomerProjections.AddRange(canonical, provisional);
+        db.Orders.Add(OrderFor(lic, canonical, t0));
+        var bondHash = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        BankTransaction BankTx(string? hash) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = lic, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL",
+            OccurredAt = t0, FetchedAt = t0, CounterpartyIbanHash = hash,
+        };
+        PaymentMatch Match(BankTransaction tx, PaymentMatchDecision decision, Guid? proposed, Guid? actual) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, ProposedWpfCustomerId = proposed,
+            ActualWpfCustomerId = actual, Layer = PaymentMatchLayer.UsernameInDescription, Confidence = 0.9m,
+            Status = PaymentMatchStatus.Proposed, Decision = decision, CreatedAt = t0, UpdatedAt = t0,
+        };
+        var (bondTx, plainTx, askedTx) = (BankTx(bondHash), BankTx(null), BankTx(null));
+        db.BankTransactions.AddRange(bondTx, plainTx, askedTx);
+        var confirming = Match(bondTx, PaymentMatchDecision.None, null, provisional.Id);
+        confirming.IbanConfirmedAt = t0;
+        var moving = Match(plainTx, PaymentMatchDecision.None, null, provisional.Id);
+        db.PaymentMatches.AddRange(confirming, moving, Match(askedTx, PaymentMatchDecision.Awaiting, provisional.Id, null));
+        db.CustomerIbanMemories.Add(new CustomerIbanMemory
+        {
+            Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = provisional.Id, IbanHash = bondHash,
+            IbanMasked = "TR** **** **** 0001", LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = t0, LastConfirmedAt = t0,
+        });
+        await db.SaveChangesAsync();
+
+        var dryRun = await Job(db).RunAsync(lic, apply: false, default);
+
+        (dryRun.IbanMemoriesToMove, dryRun.PaymentMatchesToMove).Should().Be((0, 1),
+            "geçici kopyanın bağı, karar satırı ve bağın doğrulama satırı kopyada kalır");
+
+        (await Job(db).RunAsync(lic, apply: true, default)).FailedGroups.Should().Be(0);
+        db.ChangeTracker.Clear();
+        (await db.PaymentMatches.Where(m => m.LicenseId == lic && m.ActualWpfCustomerId == canonical.Id)
+            .Select(m => m.Id).ToListAsync()).Should().Equal(moving.Id);
+        (await db.CustomerIbanMemories.CountAsync(m => m.WpfCustomerId == provisional.Id)).Should().Be(1);
+    }
+
     [Fact]
     public async Task B1_kapisi_SQL_kurallariyla_sayar_bos_anahtarli_ikizleri_saymaz()
     {
