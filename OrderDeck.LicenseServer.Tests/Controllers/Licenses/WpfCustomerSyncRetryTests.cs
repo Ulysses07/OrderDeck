@@ -19,7 +19,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// Sync ucu eşzamanlılık çakışmasında partiyi 409'la reddetmez, BİR KEZ taze
 /// okumayla baştan uygular (A5 — A4 kalite incelemesi: çakışmanın tipik
 /// kaynağı birleştiricinin dokunduğu bir sipariş satırı). IBAN tekiline
-/// çarpan kayıt da öyle (banka havalesi S3b planı Karar 21, tasarım §9).
+/// çarpan kayıt da öyle (banka havalesi S3b planı Karar 21, tasarım §9);
+/// S4 planı Karar 9'dan beri devralma bağ taşımaz, burada çarpmadığı sınanır.
 /// Kanıt kaybı olan partinin işlemi ve kayıttan sonraki küme UPDATE'i
 /// (S3b planı Karar 22) ve kesme olmayan partinin bugünkü yolu da burada.
 ///
@@ -119,15 +120,13 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Karar 21 (tasarım §9): devralmada geçici satırın (S) IBAN bağı yayıncının yeni satırına (W) taşınır. Senkron okuduktan
-    /// SONRA, kaydetmeden ÖNCE başka bir yazım W'ye aynı özetli bağ öğretir: ilk kayıt geniş IBAN tekiline
-    /// (<see cref="CustomerIbanIndex"/>) 2601'le çarpar, işlem geri alınır. Parti taze okumayla bir kez daha uygulanır;
-    /// birleştirici bu kez ikizi görür ve tek bağa indirir (eski bağ kalır, CustomerIdentityMerger.PreferBond). Yakalanmasa
-    /// 500 dönerdi, istemci aynı partiyi sonsuza dek yeniden gönderirdi. Yapay: bugünkü akışlarda bu hataya yalnız birleştirme
-    /// işi çarpar, senkron için savunmadır.
+    /// Banka havalesi S4 planı Karar 9 (S3b Karar 21'in devralma kolunu kapatır): devralmada geçici satırın (S) IBAN bağı
+    /// yayıncının yeni satırına (W) artık taşınmaz, S'de kalır. Kesmeci W'ye bağ taşıyan bir kayıtta W'ye aynı özetli bağ
+    /// yazardı (S3b'nin 2601 senaryosu): hiç tetiklenmez, kayıt IBAN tekiline çarpmaz. Senkronun IBAN tekili yeniden denemesi
+    /// savunma olarak kalır (InMemory'de yapay çarpmayla: LicensesWpfCustomersSyncControllerTests).
     /// </summary>
     [Fact]
-    public async Task Iban_tekiline_eszamanli_ogretilen_cift_yeniden_denemede_tekillesir_200()
+    public async Task Devralmada_gecici_satirin_bagi_tasinmaz_IBAN_tekiline_carpmaz_200()
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         var licenseId = await SeedLicenseAsync(customerId);
@@ -160,17 +159,17 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
             new { customers = new[] { Item(w, username.ToUpperInvariant()) } });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
-        _ibanRival.Fired.Should().BeTrue("rakip yazım gerçekten araya girdi");
-        _ibanRival.Violations.Should().Be(1, "ilk kayıt IBAN tekiline çarptı, yeniden deneme indi");
+        _ibanRival.Fired.Should().BeFalse("hiçbir kayıt W'ye bağ taşımadı");
+        _ibanRival.Violations.Should().Be(0);
         (await resp.Content.ReadFromJsonAsync<SyncBody>())!.Redirects.Should().BeEmpty("devralmada W asıl kayıt");
 
         using var verify = _factory.Services.CreateScope();
         var vdb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var bond = (await vdb.CustomerIbanMemories.AsNoTracking()
                 .Where(m => m.LicenseId == licenseId && m.IbanHash == hash).ToListAsync())
-            .Should().ContainSingle("yeniden deneme ikizi tekilleştirdi").Subject;
-        bond.WpfCustomerId.Should().Be(w);
-        bond.Id.Should().Be(bondId, "eski bağ kalır: Id'si ve öğreten havalesi değişmez");
+            .Should().ContainSingle().Subject;
+        bond.WpfCustomerId.Should().Be(provisionalId, "kanıtsız kişinin havalesinden öğrenilmiş bağ geçici satırda kalır");
+        bond.Id.Should().Be(bondId);
         (await vdb.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == provisionalId))
             .MergedIntoId.Should().Be(w, "geçici satır yayıncının satırına devredildi");
     }

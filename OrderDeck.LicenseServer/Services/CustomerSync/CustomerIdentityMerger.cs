@@ -28,6 +28,13 @@ public sealed record UnboundLink(Guid LicenseId, Guid ShopperId, Guid BoundTo);
 /// Bilerek taşınmayan: SmsCampaignRecipient.WpfCustomerId — gönderim anının
 /// denetim kaydı; o an hangi kayda gidildiyse o kalır.
 ///
+/// Geçici kopyanın banka izi de taşınmaz (banka havalesi S4 planı Karar 9; S3b Karar 27, S3a Karar 14): kopya shopper'ın
+/// açtığı geçici kayıtsa (CreatedByShopper) IBAN bağları ve karar satırlarının (Decision ≠ None) Proposed/Actual'ı kopyada
+/// kalır. Kanıtsız kişinin havalesinden öğrenilmiş bağ asıl kayda geçmez; geçici kopyada kaldıkça IbanBondPersons onu
+/// saymaz (ViaProvisionalCopy). Kararsız (gölge) satır ve ödemeler bugünkü gibi taşınır. Kural yalnız burada: devralma
+/// (LicensesWpfCustomersSyncController) aynı birleştiriciyi çağırır. Kopyada kalan bağı ve kararı shopper silmesi kopya
+/// aramasıyla bulur.
+///
 /// CustomerBalance de bilerek taşınmaz/silinmez (A4 kalite incelemesi,
 /// 2026-10-06): tutar asıl kaydın satırına eklenir (yoksa açılır), kopyanınki
 /// 0'lanır ama satır kalır. Sıfır bakiyeli kopya satırı da damgalanır (ortak bakiye M12).
@@ -61,7 +68,9 @@ public sealed class CustomerIdentityMerger
     public CustomerIdentityMerger(LicenseDbContext db) => _db = db;
 
     /// <summary>Taşınan/birleştirilen satır sayıları.</summary>
-    /// <param name="IbanMemories">Kopyanın bütün bağları: taşınan da, tekilleşen (kendisi ya da asıl kayıttaki ikizi silinen) de.</param>
+    /// <param name="IbanMemories">Kopyanın bütün bağları: taşınan da, tekilleşen (kendisi ya da asıl kayıttaki ikizi silinen) de.
+    /// Geçici kopyada 0: bağları taşınmaz (S4 planı Karar 9).</param>
+    /// <param name="PaymentMatches">Taşınan eşleşme satırları; geçici kopyada yalnız kararsız olanlar.</param>
     /// <param name="Balances">
     /// 1 yalnız kopyanın SIFIR OLMAYAN bir bakiyesi asıl kayda eklendiğinde; kopyanın bakiye satırı zaten 0'sa
     /// sayılmaz — satır yalnız damgalanır (ortak bakiye M12: jetonu ilerler, tutarı değişmez). A7'nin günlüklediği
@@ -160,8 +169,18 @@ public sealed class CustomerIdentityMerger
             _db.Entry(fromBal).Property(b => b.UpdatedAt).IsModified = true;
         }
 
-        var moving = await _db.CustomerIbanMemories
-            .Where(m => m.LicenseId == licenseId && m.WpfCustomerId == fromId).ToListAsync(ct);
+        // Geçici kopyanın banka izi (banka havalesi S4 planı Karar 9): kopya shopper'ın açtığı geçici kayıtsa IBAN bağı ve karar
+        // satırı taşınmaz. Okuma kopya süzgecini aşar: kopya veritabanında asıl kayda yönlü olabilir (HasQueryFilter onu
+        // gizlerdi). Skaler okuma veritabanındaki bayrağı verir; birleştirme işi ve devralma bayrağa dokunmaz (köken).
+        var provisional = await _db.WpfCustomerProjections.IgnoreQueryFilters()
+            .Where(p => p.LicenseId == licenseId && p.Id == fromId)
+            .Select(p => p.CreatedByShopper)
+            .FirstOrDefaultAsync(ct);
+
+        var moving = provisional
+            ? []
+            : await _db.CustomerIbanMemories
+                .Where(m => m.LicenseId == licenseId && m.WpfCustomerId == fromId).ToListAsync(ct);
         if (moving.Count > 0)
         {
             var hashes = moving.Select(m => m.IbanHash).Distinct().ToList();
@@ -190,9 +209,12 @@ public sealed class CustomerIdentityMerger
             }
         }
 
+        // Geçici kopyadan yalnız kararsız (gölge) satır taşınır: gölge bağdaştırma Actual'ı geçici kopyaya yazar, taşınmasa
+        // yönetici sayfası ve ölçüm süzgeçle gizlenen kopyayı okuyamazdı.
         var matches = await _db.PaymentMatches
             .Where(m => m.LicenseId == licenseId
-                && (m.ProposedWpfCustomerId == fromId || m.ActualWpfCustomerId == fromId))
+                && (m.ProposedWpfCustomerId == fromId || m.ActualWpfCustomerId == fromId)
+                && (!provisional || m.Decision == PaymentMatchDecision.None))
             .ToListAsync(ct);
         foreach (var m in matches)
         {
