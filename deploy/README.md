@@ -1150,8 +1150,8 @@ veritabanıyla açtıktan sonra, kullanıcılara açmadan önce:
    ~03:00 UTC'si; gün içinde elle alınıp aynı adı ezen kopyada R2 nesnesinin zamanı,
    `aws s3 ls`).
 2. **Banka çekimi açılmadan önce.** İlk açılış `.env`'de `OrderDeck__Bank__HashKey` satırı
-   OLMADAN yapılır: banka modülü kapalı açılır, `obifin-poll`, `obifin-accounts` ve
-   `bank-match-sweep` zamanlanmaz (kayıtlıysa kaldırılır). Aşağıdaki admin/obifin eylemleri
+   OLMADAN yapılır: banka modülü kapalı açılır, `obifin-poll`, `obifin-accounts`,
+   `bank-match-sweep` ve `bank-feed-watchdog` zamanlanmaz (kayıtlıysa kaldırılır). Aşağıdaki admin/obifin eylemleri
    modül kapalıyken de çalışır.
    - **Yöneticinin durdurduğu bağlantıları yeniden durdurun.** "Durdur"un veritabanı
      dışında izi yoktur: imha kaydına girmez, e-posta gitmez, yalnız aynı veritabanındaki

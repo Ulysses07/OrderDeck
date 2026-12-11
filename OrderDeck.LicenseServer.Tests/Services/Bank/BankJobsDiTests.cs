@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using FluentAssertions;
 using Hangfire;
 using Hangfire.MemoryStorage;
@@ -63,6 +64,8 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
         sp.GetRequiredService<BankDataRetentionJob>().Should().NotBeNull();
         sp.GetRequiredService<BankMatchSweepJob>().Should().NotBeNull();
         sp.GetRequiredService<BankTransferNotifier>().Should().NotBeNull("tarama yeni havale sorularını yayıncıya bildirir");
+        sp.GetRequiredService<BankFeedWatchdogJob>().Should().NotBeNull(
+            "besleme bekçisi Hangfire kurucusunu (havale okuyucusu ve yönetici uyarısı dahil) DI'dan çözer");
         sp.GetRequiredService<BankPaymentDecisionService>().Should().NotBeNull("sink ve tarama değerlendirmeyi çağırır");
         sp.GetRequiredService<PaymentMatchReconcileJob>().Should().NotBeNull(
             "dekont onayı işi zamanlar; Hangfire kurucusunu (karar servisi dahil, S3b planı Görev 11) DI'dan çözer");
@@ -96,7 +99,8 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
             .NotBeNull("banka veri talebi anahtarsız da kapatılıp silinir (KVKK yükümlülüğü)");
         BankHasher.DisabledMessage.Should().Be("Banka modülü kapalı: OrderDeck:Bank:HashKey yok ya da 32 bayttan kısa");
         factory.Log.Warnings.Where(w => w.StartsWith(BankHasher.DisabledMessage)).Should().ContainSingle("açılışta tek uyarı")
-            .Which.Should().Contain("bank-data-retention", "operatör saklama işinin anahtarsız da koştuğunu görmeli");
+            .Which.Should().Contain("bank-data-retention", "operatör saklama işinin anahtarsız da koştuğunu görmeli")
+            .And.Contain("bank-feed-watchdog", "operatör besleme bekçisinin de zamanlanmadığını görmeli");
     }
 
     [Fact]
@@ -111,7 +115,7 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public void Anahtar_gecerliyse_bes_banka_isi_UTC_takvimiyle_kaydolur()
+    public void Anahtar_gecerliyse_alti_banka_isi_UTC_takvimiyle_kaydolur()
     {
         var storage = new MemoryStorage();
 
@@ -125,6 +129,8 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
             ("obifin-accounts", "2 * * * *"),
             // Sink'in kaçırdığı gelen hareketler: saatlik, ızgara ve :02 dışında (hiçbir günlük iş de :07'de koşmaz).
             ("bank-match-sweep", "7 * * * *"),
+            // Besleme bekçisi (S3c Karar 7): :07 taramasından sonra; 5 dakikalık ızgara, :02-:05, :13 ve S3d'nin 1-59/5'i dışında.
+            ("bank-feed-watchdog", "12 * * * *"),
             // 04:52 eşitlemeden sonra ve 5 dakikalık ızgaranın DIŞINDA: 04:55'te obifin-poll (aynı BankTransactions
             // tablosuna yazar) ve üç */5 iş daha koşar; */15 ise 04:45 ve 05:00'te.
             ("bank-data-retention", "57 4 * * *"),
@@ -143,7 +149,7 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
         // Önceki açılışta (anahtar varken) kaydolmuş Obifin işleri anahtar kalkınca Hangfire'da kalıp her 5 dakikada bir
         // BankHasher hatasıyla düşmesin; çekim yokken eşleştirme taraması (bank-match-sweep) da kalkar. Saklama işi ise
         // BankHasher istemez ve 30/180 günlük silme KVKK yükümlülüğüdür: anahtar kalksa da zaten saklanmış satırlar için
-        // koşmaya devam eder.
+        // koşmaya devam eder. Besleme bekçisi (bank-feed-watchdog) de anahtarlı daldadır: önceki açılıştan kalan kaydı silinir.
         var storage = new MemoryStorage();
         var manager = new RecurringJobManager(storage);
         if (previouslyEnabled) Program.ScheduleBankJobs(manager, enabled: true);
@@ -157,6 +163,16 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
             // Hizmet sonu silmesi de KVKK yükümlülüğü; BankHasher istemez.
             ("bank-service-end-purge", "17 5 * * *", "UTC"),
         });
+    }
+
+    [Fact]
+    public void Bekci_yeniden_denemez_ve_kendi_kilidini_tutar()
+    {
+        // Kaçırılan koşu bir saat sonra zaten yeniden koşar; yeniden deneme aynı e-postayı tekrar gönderebilirdi. Kendi kilidi
+        // var: iki koşu aynı lisans × nedeni aynı anda gönderip işaretlemesin.
+        typeof(BankFeedWatchdogJob).GetCustomAttribute<AutomaticRetryAttribute>()!.Attempts.Should().Be(0);
+        typeof(BankFeedWatchdogJob).GetCustomAttribute<DisableConcurrentExecutionAttribute>()!.Resource
+            .Should().Be(BankFeedWatchdogJob.LockResource).And.Be("bank-feed-watchdog");
     }
 
     [Fact]
