@@ -38,7 +38,7 @@ public sealed record ShopperPurgeResult(
         if (BankTransactionsScrubbed > 0)
             note += $" {BankTransactionsScrubbed} banka hareketinin açıklaması, gönderen adı ve ham kaydı silindi.";
         if (PaymentCustomersCleared > 0)
-            note += $" {PaymentCustomersCleared} başka ödemenin müşteri bağı boşaltıldı.";
+            note += $" Shopper'sız ya da başka shopper'a ait {PaymentCustomersCleared} ödemenin müşteri bağı boşaltıldı.";
         if (DecisionEventsCleared > 0)
             note += $" {DecisionEventsCleared} banka karar olayının müşteri alanı boşaltıldı.";
         if (PdfsPending > 0)
@@ -251,8 +251,9 @@ public sealed class ShopperPurgeService
         //    2026-10-10 §12) ve projeksiyon kullanıcı adını koruduğu için kişiye çözülürdü. Banka satırında da (Source = Bank,
         //    "Evet"in yazdığı ödeme) aynı kural, Source süzülmez (S3b planı Karar 22): silinen müşterinin ödemesi müşteri kaydına
         //    bağlı kalmaz, ShopperId kalır; satır Onaylananlar'da müşterisiz görünür ve geri alınabilir. Bayraktan önce prod'da
-        //    banka satırı yok; sahip S4'ten önce bu kuralı değiştirebilir. Kural ShopperId'si boş dekonta da (Karar 8 (iii),
-        //    müşteri kaydıyla bulunur): eski akışın dekontu, tek kişisi silinen müşteridir.
+        //    banka satırı yok. Kural ShopperId'si boş dekonta da (S4 planı Karar 8 (iii), müşteri kaydıyla bulunur): eski
+        //    akışın dekontu, tek kişisi silinen müşteridir. ShopperId'si boş banka satırı ve başka shopper'ın ödemesi bu kuralı
+        //    almaz, yalnız müşteri bağını kaybeder (adım 2b).
         //    Okunan değer boş olsa da yazılır (IsModified): EF değişmeyen boş değeri UPDATE'e koymaz, oysa bu okumadan sonra
         //    commit olan bir yeniden yazım (geriye dönük eşleştirme, telefon doğrulaması:
         //    ShopperCustomerResolver.RederivePaymentsAsync) müşteriyi dekonta geri yazmış olabilir; zorunlu yazım onu da
@@ -377,7 +378,8 @@ public sealed class ShopperPurgeService
         //     ShopperCustomerResolver.ResolveLinkAsync'in kanıt kuralıyla çözülür. K her zaman kalır (taşınmamış bağ ve karar,
         //     geçici kopyanın satırları). Kanıtsız geçici (CreatedByShopper) kopyada C eklenmez: bağlantı sahte bir hesabın
         //     olabilir, silmesi gerçek müşterinin bağını ve kararını silerdi. MarkPurged varsayılan süzgeçli projeksiyonlara
-        //     uygulanır (C dahil, kopya K hariç). 3a ve 3c bu anahtarlarla (ve kendi kopya aramalarıyla).
+        //     uygulanır (C dahil, kopya K hariç). 3a bu anahtarlarla (ve kendi, sınırsız kopya aramasıyla); 3c aşağıdaki arama
+        //     kümesiyle.
         //     Arama kümesi (SearchCustomersAsync; S4 planı Karar 8): anahtarlar ve onlara birleştirilmiş kopyalar. Birleştirme
         //     taşımadan önce yazılmış satırı, geçici kopyanın bağını ve kararını (Karar 9) eski Id'de bırakır. Geçici kopya
         //     sınırı: CreatedByShopper kopya yalnız silinen shopper'ın açtığı kopyaysa girer, yani (Platform, IdentityKey)'i
@@ -385,8 +387,8 @@ public sealed class ShopperPurgeService
         //     (durumu ne olursa olsun) yok. Kanıtsız devralmadan sonra başka shopper'ın geçici kopyası asıl kayda birleşmiş kalır;
         //     bağı, kararı ve dekont bağı onundur. Beklemedeki bağlantı ölçüte girmez (sahte hesap başkasının adını beyan edebilir).
         //     Bedel: anahtarı başka bir shopper da beyan ettiyse silinen shopper'ın kendi geçici kopyası da girmez (güvenli yön;
-        //     bağ saklamayla gider). IBAN ve eşleşme aramaları, geç bağ taraması, ödeme aramasının müşteri kolu ve olaylar (3d)
-        //     bu kümeyle.
+        //     bağ saklamayla gider). IBAN ve eşleşme aramaları, geç bağ taraması, ödeme aramasının müşteri kolu, elle eşleme
+        //     denetimi (3c, geç denetim dahil) ve olaylar (3d) bu kümeyle.
         //     Kişinin aynı lisansta birden çok bağı olabilir (Instagram + TikTok) ve bir satır ikisini birden taşıyabilir:
         //     kural satırın lisansındaki her kimliğe uygulanır (ScrubMatch). UpdatedAt eşleşmenin eşzamanlılık jetonudur;
         //     çakışma (arada silinen hareket ya da hafıza dahil) SaveAsync'te bir kez yeniden denenir. Kullanıcı adı
@@ -450,13 +452,15 @@ public sealed class ShopperPurgeService
         //     ({"wpfCustomerId":…}, Görev 16) ve 24 ay durur. 3b eşleşme satırında kimliği boşaltarak "bu kişi bu havaleyi
         //     ödedi" bağını koparır; denetim satırı onu taşımaya devam etmesin: hareketin tutarı, tarihi ve maskeli IBAN'ı
         //     kalır, projeksiyon kullanıcı adını korur (avukat kararı), kimlik kişiye çözülürdü. Ayrıntı boşalır; satır (hangi
-        //     yöneticinin hangi havaleyi elle eşlediği) kalır. Aranan kimlikler kişinin bu lisanstaki kayıtları VE onlara
-        //     birleştirilmiş kopyalar: elle eşleme o günkü asıl kaydı yazar, birleştirme eşleşmeyi taşır, denetim satırını
-        //     taşımaz. Görev 16'dan önceki {"username":…} satırlarını bank-data-cleanup çevirir (silinmiş müşteriye çevirmez,
-        //     boşaltır). Satır yeniden denemede tazelenir (SaveAsync); sayım boşaltmadan ÖNCE, lisans ayrıntıdan.
+        //     yöneticinin hangi havaleyi elle eşlediği) kalır. Aranan kimlikler 3b'nin arama kümesi (purgedCustomers): kişinin
+        //     bu lisanstaki kayıtları VE onlara birleştirilmiş kopyalar, geçici kopya sınırıyla (S4 planı Karar 8, kontrolcü
+        //     kararı 27). Elle eşleme o günkü asıl kaydı yazar, birleştirme eşleşmeyi taşır, denetim satırını taşımaz. Başka
+        //     shopper'ın asıl kayda birleşmiş geçici kopyasını gösteren denetim satırı onun verisidir, kalır. Görev 16'dan önceki
+        //     {"username":…} satırlarını bank-data-cleanup çevirir (silinmiş müşteriye çevirmez, boşaltır). Satır yeniden
+        //     denemede tazelenir (SaveAsync); sayım boşaltmadan ÖNCE, lisans ayrıntıdan.
         var auditCustomers = new Dictionary<Guid, Guid>();   // kimlik → lisans
-        foreach (var group in projectionKeys.GroupBy(k => k.LicenseId))
-            foreach (var id in await WithMergedCopiesAsync(group.Key, group.Select(k => k.WpfCustomerId), ct))
+        foreach (var group in purgedCustomers)
+            foreach (var id in group)
                 auditCustomers[id] = group.Key;
         var manualMatchAudits = auditCustomers.Count == 0
             ? new List<AuditLogEntry>()
@@ -583,12 +587,17 @@ public sealed class ShopperPurgeService
 
     /// <summary>
     /// 3b'nin arama kümesi (S4 planı Karar 8): lisans başına projeksiyon anahtarları ve onlara birleştirilmiş kopyalar
-    /// (<c>BankSubjectScrub.WithMergedCopiesAsync</c>'in izinli anahtar kümeli eşi), geçici kopya sınırıyla. İzinli anahtarlar: silinen shopper'ın o lisanstaki müşterili (<c>WpfCustomerId</c> dolu, yani
-    /// projeksiyon anahtarı veren) bağlantılarının (<c>Platform</c>, <see cref="WpfCustomerProjection.IdentityKeyOf"/>(kullanıcı
-    /// adı)) çiftleri, eksi lisansta başka bir shopper'ın aynı çiftli bağlantıları (durumu ne olursa olsun: müşterili, beklemede,
-    /// kanıt kaybıyla boşalmış, ayrılmış). Geçici kayıt bağlantının normalleştirilmiş platformu ve kullanıcı adıyla açılır;
-    /// devralma ve birleştirme ikisini de değiştirmez. Anahtar bellekte hesaplanır (C# işlevi, SQL'e çevrilmez); öbür
-    /// bağlantılar izlemesiz okunur.
+    /// (<c>BankSubjectScrub.WithMergedCopiesAsync</c>'in geçici kopya süzgeçli eşi), geçici kopya sınırıyla. İzinli
+    /// anahtarlar: silinen shopper'ın o lisanstaki müşterili (<c>WpfCustomerId</c> dolu, yani projeksiyon anahtarı veren)
+    /// bağlantılarının (<c>Platform</c>, <see cref="WpfCustomerProjection.IdentityKeyOf"/>(kullanıcı adı)) çiftleri, eksi
+    /// lisansta başka bir shopper'ın aynı çiftli bağlantıları (durumu ne olursa olsun: müşterili, beklemede, kanıt kaybıyla
+    /// boşalmış, ayrılmış). Geçici kayıt bağlantının normalleştirilmiş platformu ve kullanıcı adıyla açılır; devralma ve
+    /// birleştirme ikisini de değiştirmez.
+    /// <para>Öbür bağlantılar tembel okunur: yalnız aramanın sınırına anahtarı izinli adaylardan olan bir geçici kopya
+    /// geldiğinde ve yalnız o kopyaların henüz okunmamış platformları için, izlemesiz; lisans başına önbelleklenir. Çoğu
+    /// silmede (geçici kopya yok) hiç okunmaz. Kullanıcı adıyla SQL'de ön süzme yapılmaz: anahtar bellekte
+    /// <see cref="WpfCustomerProjection.IdentityKeyOf"/> ile hesaplanır (C# işlevi; SQL karşılaştırması collation'a bağlı,
+    /// anahtarla birebir tutmaz).</para>
     /// </summary>
     private async Task<ILookup<Guid, Guid>> SearchCustomersAsync(Guid shopperId,
         IReadOnlyCollection<(Guid LicenseId, Guid WpfCustomerId)> projectionKeys, IReadOnlyCollection<ShopperLinkKey> links,
@@ -598,18 +607,33 @@ public sealed class ShopperPurgeService
         foreach (var group in projectionKeys.GroupBy(k => k.LicenseId))
         {
             var licenseId = group.Key;
-            var allowed = links
+            var own = links
                 .Where(l => l.LicenseId == licenseId && l.WpfCustomerId is not null)
                 .Select(l => (l.Platform, WpfCustomerProjection.IdentityKeyOf(l.Username)))
                 .ToHashSet();
-            var platforms = allowed.Select(k => k.Platform).Distinct().ToList();
-            var others = await _db.ShopperBroadcasterLinks.AsNoTracking()
-                .Where(l => l.LicenseId == licenseId && l.ShopperId != shopperId && platforms.Contains(l.Platform))
-                .Select(l => new { l.Platform, l.Username })
-                .ToListAsync(ct);
-            allowed.ExceptWith(others.Select(o => (o.Platform, WpfCustomerProjection.IdentityKeyOf(o.Username))));
+            // Lisansın önbelleği: okunmuş platformlar ve onlarda başka shopper'ların bağlantı anahtarları.
+            var readPlatforms = new HashSet<string>(StringComparer.Ordinal);
+            var others = new HashSet<(string Platform, string IdentityKey)>();
+
+            async Task<IReadOnlySet<(string Platform, string IdentityKey)>> AllowedAsync(
+                IReadOnlyCollection<(string Platform, string IdentityKey)> reached, CancellationToken token)
+            {
+                var candidates = reached.Where(own.Contains).ToList();
+                var unread = candidates.Select(k => k.Platform).Where(p => !readPlatforms.Contains(p)).Distinct().ToList();
+                if (unread.Count > 0)
+                {
+                    var rows = await _db.ShopperBroadcasterLinks.AsNoTracking()
+                        .Where(l => l.LicenseId == licenseId && l.ShopperId != shopperId && unread.Contains(l.Platform))
+                        .Select(l => new { l.Platform, l.Username })
+                        .ToListAsync(token);
+                    others.UnionWith(rows.Select(o => (o.Platform, WpfCustomerProjection.IdentityKeyOf(o.Username))));
+                    readPlatforms.UnionWith(unread);
+                }
+                return candidates.Where(k => !others.Contains(k)).ToHashSet();
+            }
+
             foreach (var id in await BankSubjectScrub.WithMergedCopiesAsync(_db, licenseId, group.Select(k => k.WpfCustomerId),
-                         allowed, ct))
+                         AllowedAsync, ct))
                 customers.Add((licenseId, id));
         }
         return customers.ToLookup(k => k.LicenseId, k => k.WpfCustomerId);
@@ -821,8 +845,8 @@ public sealed class ShopperPurgeService
     }
 
     /// <summary>3b ve 3c'nin kaydedilmeyi bekleyen işi; yeniden deneme bunları tazeler. <paramref name="AuditCustomers"/>:
-    /// 3c'nin aradığı kimlikler (birleştirilmiş kopyalar dahil) → lisans. <paramref name="IbanDerived"/>: 3b'nin IBAN'dan türeyen
-    /// öneri kuralının yazdığı satırlar (<see cref="BankSubjectScrub.IbanDerivedProposal"/>).</summary>
+    /// 3c'nin aradığı kimlikler (3b'nin arama kümesi, <c>PurgedCustomers</c>) → lisans. <paramref name="IbanDerived"/>: 3b'nin
+    /// IBAN'dan türeyen öneri kuralının yazdığı satırlar (<see cref="BankSubjectScrub.IbanDerivedProposal"/>).</summary>
     private sealed record PendingBankScrub(
         IReadOnlyCollection<PaymentMatch> Matches,
         IReadOnlyCollection<BankTransaction> Transactions,
@@ -943,7 +967,7 @@ public sealed class ShopperPurgeService
     /// kayıtlar dahil). Kopyalar varsayılan sorgulardan gizli; burada açıkça istenir
     /// ve zincir <see cref="SalesCustomerDirectory.MaxHops"/> adım geriye izlenir
     /// (CustomerIdResolver'ın ileri yönde izlediği kadar). Eski Id'yle kalmış geç
-    /// sipariş (3a) ve birleştirmeden önce yazılmış elle eşleme denetimi (3c) için.
+    /// sipariş (3a) için; geçici kopya sınırı yok. 3c 3b'nin arama kümesini kullanır.
     /// Kural banka veri talebinin silmesiyle ortak (<see cref="BankSubjectScrub.WithMergedCopiesAsync"/>).
     /// </summary>
     private Task<HashSet<Guid>> WithMergedCopiesAsync(

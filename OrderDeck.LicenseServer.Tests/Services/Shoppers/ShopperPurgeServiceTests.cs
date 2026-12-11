@@ -1414,7 +1414,7 @@ public sealed class ShopperPurgeServiceTests
         db.Payments.Add(bank);
         await db.SaveChangesAsync();
 
-        await Build(db).Service.PurgeAsync(shopper.Id, default);
+        var result = await Build(db).Service.PurgeAsync(shopper.Id, default);
 
         var rows = await db.Payments.AsNoTracking().Where(p => p.ShopperId == shopper.Id).ToDictionaryAsync(p => p.Id);
         rows.Should().HaveCount(2, "ShopperId bağı kalır: ödemeler shopper'la bulunur");
@@ -1424,6 +1424,11 @@ public sealed class ShopperPurgeServiceTests
             .Should().Be((PaymentStatus.Approved, PaymentSource.Bank, (PaymentApprovalSource?)PaymentApprovalSource.BankHuman,
                 bank.BankTransactionId, 250m), "onay, tutar ve hareket bağı mali kayıt olarak kalır");
         rows[receipt.Id].WpfCustomerId.Should().BeNull("dekontla aynı kural");
+        // Shopper'ın kendi müşterili ödemeleri 2. adımın kuralıyla sayılır; yalnız müşteri bağı boşaltılan sınıflara ((i), (ii);
+        // S4 planı Karar 8) ikinci kez girmez.
+        result!.PaymentCustomersCleared.Should().Be(0, "kendi ödemeleri yalnız müşteri kaydıyla bulunanlardan değil");
+        (await db.DataDestructionRecords.AsNoTracking().AnyAsync(r => r.Target == ShopperPurgeService.PaymentCustomerTarget))
+            .Should().BeFalse();
     }
 
     /// <summary>Görev 16'dan sonraki elle eşleme denetim satırı; ayrıntı sayfanın AuditService'le yazdığı metin
@@ -1472,6 +1477,44 @@ public sealed class ShopperPurgeServiceTests
                 Trigger = DataDestruction.Triggers.ShopperPurge, Criterion = ShopperPurgeService.PurgeCriterion,
                 SubjectId = (Guid?)shopper.Id, RequestId = (Guid?)requestId, Actor = actor,
             });
+    }
+
+    [Fact]
+    public async Task Baska_shopperin_gecici_kopyasinin_elle_esleme_denetimi_silmede_kalir()
+    {
+        // Kontrolcü kararı 27 (S4 planı Karar 8'in geçici kopya sınırı 3c'de de): elle eşleme denetimi 3b ve 3d ile aynı arama
+        // kümesiyle aranır. Kanıtsız devralmanın sonucu (Karar 8 Kol 1): S2 (TT, x) ile kaydolup K2'yi açtı, yayıncının W (TT, x)
+        // yazımı K2'yi devraldı, kanıt tutmadı, S2'nin bağlantısı boşaldı; S1 sonra (TT, x) ile W'ye kanıtlandı. K2'yi gösteren
+        // elle eşleme denetimi S2'nin verisidir: S1 silinince ayrıntısı kalır. S1'in asıl kaydının (W) denetimi boşalır.
+        using var db = NewDb();
+        var stale = DateTimeOffset.UtcNow.AddDays(-5);
+        var license = SeedLicense(db);
+        var (s1, s2) = (SeedShopper(db), SeedShopper(db));
+        var x = $"u_{Guid.NewGuid():N}";
+        var w = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok", Username = x,
+            UpdatedAt = stale };
+        var k2 = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "tiktok", Username = x,
+            MergedIntoId = w.Id, CreatedByShopper = true, UpdatedAt = stale };
+        db.WpfCustomerProjections.AddRange(w, k2);
+        db.ShopperBroadcasterLinks.AddRange(
+            new ShopperBroadcasterLink { Id = Guid.NewGuid(), ShopperId = s2.Id, LicenseId = license.Id, Platform = "tiktok",
+                Username = x, WpfCustomerId = null, JoinedAt = stale },
+            new ShopperBroadcasterLink { Id = Guid.NewGuid(), ShopperId = s1.Id, LicenseId = license.Id, Platform = "tiktok",
+                Username = x, WpfCustomerId = w.Id, JoinedAt = stale });
+        var ofK2 = ManualMatchAudit(Guid.NewGuid(), k2.Id);
+        var ofW = ManualMatchAudit(Guid.NewGuid(), w.Id);
+        db.AuditLogs.AddRange(ofK2, ofW);
+        await db.SaveChangesAsync();
+        var k2Details = ofK2.Details;   // izlenen örnek silmede değişir: beklenen değer önceden alınır
+
+        await Build(db).Service.PurgeAsync(s1.Id, default);
+
+        var audits = await db.AuditLogs.AsNoTracking().ToDictionaryAsync(a => a.Id);
+        audits[ofK2.Id].Details.Should().NotBeNull().And.Be(k2Details, "başka shopper'ın geçici kopyasının elle eşleme denetimi");
+        audits[ofW.Id].Details.Should().BeNull("silinen shopper'ın asıl kaydının denetimi");
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.ManualMatchAuditTarget)
+                .ToListAsync())
+            .Should().ContainSingle().Which.RowCount.Should().Be(1);
     }
 
     /// <summary>Bağlantısı birleştirilmiş kopyada kalmış kişi (tasarım §2.5): C asıl kayıt, K ona birleştirilmiş kopya,
@@ -2616,12 +2659,33 @@ public sealed class ShopperPurgeServiceTests
         var bondK5 = Bond(l3, Projection(l3, "tiktok", ad5, c2.Id).Id);
         Link(s4, l3, "tiktok", ad5, null);
         Link(s4, l3, "tiktok", ad4, c2.Id, left: true);
+
+        // Kol 4 ve 5 (Kol 1'in düzeni, öbür shopper'ın bağlantısının iki biçimi): başka shopper'ın aynı anahtarlı bağlantısı
+        // durumu ne olursa olsun sayılır. Kol 4: S6'nın (TT, y) bağlantısı ayrılmış (LeftAt dolu). Kol 5: S8'in bağlantısı harf
+        // farklı (büyük İ; A5c öncesi "İrem"/"irem" kalıbı), anahtarı IdentityKeyOf ile aynı. İkisinde de K'nin bağı kalır.
+        // Ayrılmış bağlantıyı süzen uygulamada Kol 4, ham kullanıcı adını karşılaştıranda Kol 5 kırmızı.
+        var l4 = SeedLicense(db);
+        var (s5, s6) = (SeedShopper(db), SeedShopper(db));
+        var y = $"v_{Guid.NewGuid():N}";
+        var w4 = Projection(l4, "tiktok", y);
+        var bondLeft = Bond(l4, Projection(l4, "tiktok", y, w4.Id).Id);
+        Link(s6, l4, "tiktok", y, null, left: true);
+        Link(s5, l4, "tiktok", y, w4.Id);
+        var l5 = SeedLicense(db);
+        var (s7, s8) = (SeedShopper(db), SeedShopper(db));
+        var rest = $"{Guid.NewGuid():N}";
+        var w5 = Projection(l5, "tiktok", "i" + rest);
+        var bondCase = Bond(l5, Projection(l5, "tiktok", "i" + rest, w5.Id).Id);
+        Link(s8, l5, "tiktok", "İ" + rest, null);
+        Link(s7, l5, "tiktok", "i" + rest, w5.Id);
         await db.SaveChangesAsync();
         var receiptBefore = await db.Payments.AsNoTracking().SingleAsync(p => p.Id == s2Receipt.Id);
 
         await service.PurgeAsync(s1.Id, default);
         await service.PurgeAsync(s3.Id, default);
         await service.PurgeAsync(s4.Id, default);
+        await service.PurgeAsync(s5.Id, default);
+        await service.PurgeAsync(s7.Id, default);
 
         var bonds = await db.CustomerIbanMemories.AsNoTracking().Select(b => b.Id).ToListAsync();
         bonds.Should().Contain(bondK2, "kol 1: başka shopper'ın geçici kopyasının bağı");
@@ -2637,5 +2701,7 @@ public sealed class ShopperPurgeServiceTests
         bonds.Should().Contain(bondK3, "kol 2: anahtarı farklı (kullanıcı adı)");
         bonds.Should().Contain(bondK4, "kol 2: anahtarı farklı (platform)");
         bonds.Should().Contain(bondK5, "kol 3: beklemedeki bağlantının anahtarı ölçüte girmez");
+        bonds.Should().Contain(bondLeft, "kol 4: başka shopper'ın ayrılmış bağlantısı da aynı anahtarı taşır");
+        bonds.Should().Contain(bondCase, "kol 5: başka shopper'ın harf farklı bağlantısı da aynı anahtarı taşır");
     }
 }

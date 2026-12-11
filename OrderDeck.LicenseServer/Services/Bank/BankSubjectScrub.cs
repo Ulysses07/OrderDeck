@@ -409,23 +409,30 @@ public static class BankSubjectScrub
     /// yazılmış satırları taşımaz: geç sipariş ve birleştirmeden önce yazılmış elle eşleme denetimi (<see cref="ManualMatchAudits"/>;
     /// elle eşleme o günkü asıl kaydı yazar). Geçici (<c>CreatedByShopper</c>) kopyanın IBAN bağını ve karar satırını da taşımaz
     /// (S4 planı Karar 9). KVKK silmesi ve banka veri talebinin silmesi kullanır. Kopyaları süzmez: KVKK silmesinin bağ, eşleşme,
-    /// olay ve ödeme araması geçici kopya sınırlı eşini kullanır.
+    /// elle eşleme denetimi, olay ve ödeme araması geçici kopya sınırlı eşini kullanır.
     /// </summary>
     public static Task<HashSet<Guid>> WithMergedCopiesAsync(LicenseDbContext db, Guid licenseId, IEnumerable<Guid> canonical,
         CancellationToken ct)
         => WithMergedCopiesAsync(db, licenseId, canonical, allowedProvisional: null, ct);
 
+    /// <summary>Geçici kopya süzgeci: aramanın sınırına gelen geçici kopyaların (<c>Platform</c>, <c>IdentityKey</c>)'lerinden
+    /// kümeye girebilenleri döndürür. Yalnız sınıra yeni bir geçici kopya geldiğinde çağrılır; çağıran okumasını tembel yapabilir.
+    /// </summary>
+    public delegate Task<IReadOnlySet<(string Platform, string IdentityKey)>> ProvisionalCopyFilter(
+        IReadOnlyCollection<(string Platform, string IdentityKey)> reached, CancellationToken ct);
+
     /// <summary>
     /// <see cref="WithMergedCopiesAsync(LicenseDbContext, Guid, IEnumerable{Guid}, CancellationToken)"/>, geçici kopya sınırıyla
     /// (S4 planı Karar 8): geçici (<c>CreatedByShopper</c>) kopya kümeye yalnız (<c>Platform</c>, <c>IdentityKey</c>)'i
-    /// <paramref name="allowedProvisional"/>'dadır; girmeyen kopyanın ötesine atlanmaz (ona birleştirilmiş kopyalar da girmez).
-    /// Olağan kopya bugünkü gibi girer. Neden: birleştirme kopyayı açanı tutmaz (projeksiyonda yalnız bool var) ve başka bir
-    /// shopper'ın kanıtsız devralmayla asıl kayda birleşmiş geçici kopyası onun bağını, kararını ve dekont bağını taşır; izinli
-    /// kümeyi çağıran kurar (silinen shopper'ın müşterili bağlantılarının anahtarları, lisansta başka shopper'ın aynı anahtarlı
-    /// bağlantısı olanlar hariç). <paramref name="allowedProvisional"/> null: süzgeç yok (bugünkü kural).
+    /// <paramref name="allowedProvisional"/>'ın döndürdüğü kümedeyse girer; girmeyen kopyanın ötesine atlanmaz (ona
+    /// birleştirilmiş kopyalar da girmez). Olağan kopya bugünkü gibi girer. Neden: birleştirme kopyayı açanı tutmaz (projeksiyonda
+    /// yalnız bool var) ve başka bir shopper'ın kanıtsız devralmayla asıl kayda birleşmiş geçici kopyası onun bağını, kararını ve
+    /// dekont bağını taşır; izinli anahtarları çağıran verir (silinen shopper'ın müşterili bağlantılarının anahtarları, lisansta
+    /// başka shopper'ın aynı anahtarlı bağlantısı olanlar hariç). Süzgeç yalnız sınıra kümede olmayan bir geçici kopya geldiğinde
+    /// çağrılır. <paramref name="allowedProvisional"/> null: süzgeç yok (bugünkü kural).
     /// </summary>
     public static async Task<HashSet<Guid>> WithMergedCopiesAsync(LicenseDbContext db, Guid licenseId, IEnumerable<Guid> canonical,
-        IReadOnlySet<(string Platform, string IdentityKey)>? allowedProvisional, CancellationToken ct)
+        ProvisionalCopyFilter? allowedProvisional, CancellationToken ct)
     {
         var ids = canonical.ToHashSet();
         var frontier = ids.ToList();
@@ -439,9 +446,17 @@ public static class BankSubjectScrub
                     && targets.Contains(p.MergedIntoId.Value))
                 .Select(p => new { p.Id, p.CreatedByShopper, p.Platform, p.IdentityKey })
                 .ToListAsync(ct);
+            var reached = copies
+                .Where(c => c.CreatedByShopper && !ids.Contains(c.Id))
+                .Select(c => (c.Platform, c.IdentityKey))
+                .Distinct()
+                .ToList();
+            var allowed = allowedProvisional is null || reached.Count == 0
+                ? null
+                : await allowedProvisional(reached, ct);
             frontier = copies
                 .Where(c => allowedProvisional is null || !c.CreatedByShopper
-                    || allowedProvisional.Contains((c.Platform, c.IdentityKey)))
+                    || (allowed is not null && allowed.Contains((c.Platform, c.IdentityKey))))
                 .Select(c => c.Id)
                 .Where(ids.Add)
                 .ToList();
