@@ -994,6 +994,196 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
         gate.ClassList.Should().NotContain("text-success");
     }
 
+    /// <summary>Karar kutusunun sayaç adları (S3c planı Görev 10 görünüm sözleşmesi) ve <see cref="BankRuleVersionCounters"/>'ın
+    /// aynı adlı alanı (<c>other</c> = <see cref="BankRuleVersionCounters.OtherCustomer"/>).</summary>
+    private static Dictionary<string, int> CountersOf(BankRuleVersionCounters v) => new()
+    {
+        ["asked"] = v.Asked, ["asked-unknown"] = v.AskedUnknown, ["reasked"] = v.Reasked, ["yes"] = v.Yes,
+        ["other"] = v.OtherCustomer, ["other-with-proposal"] = v.OtherWithProposal, ["other-candidate"] = v.OtherCandidate,
+        ["other-manual"] = v.OtherManual, ["receipt-approve"] = v.ReceiptApprove, ["receipt-link"] = v.ReceiptLink,
+        ["receipt-closed"] = v.ReceiptClosed, ["declined"] = v.Declined, ["dismissed"] = v.Dismissed, ["reverted"] = v.Reverted,
+        ["unlinked"] = v.Unlinked, ["would-auto"] = v.WouldAuto, ["would-not-auto"] = v.WouldNotAuto, ["agreement"] = v.Agreement,
+        ["contradiction"] = v.Contradiction, ["agreement-unknown"] = v.AgreementUnknown, ["auto-agreement"] = v.AutoAgreement,
+        ["auto-contradiction"] = v.AutoContradiction, ["unanswered"] = v.Unanswered, ["reeval-yes"] = v.ReevalYes,
+        ["reeval-other"] = v.ReevalOther, ["reeval-receipt"] = v.ReevalReceipt, ["reeval-declined"] = v.ReevalDeclined,
+        ["reeval-dismissed"] = v.ReevalDismissed,
+    };
+
+    private static string TriText(BankTriCount c) => $"doğru {c.True} · yanlış {c.False} · boş {c.Empty}";
+
+    /// <summary>Karar olayı tohumu (<c>BankDecisionMetricsTests.Store</c>'un deseni, sınıf başına kopya): <c>DetailsJson</c> üretimin
+    /// biçiminde (camelCase); olaylar eklendikleri sırayla birer dakika arayla, beş gün önceden.</summary>
+    private sealed class DecisionSeed(Guid licenseId)
+    {
+        private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow.AddDays(-5);
+        private int _tick;
+
+        public List<BankDecisionEvent> Events { get; } = new();
+
+        public void Add(string action, Guid tx, object? details, int ruleVersion = 1, bool? wouldAuto = null, bool? orderSet = null,
+            Guid? customer = null) => Events.Add(new BankDecisionEvent
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, CreatedAt = _start.AddMinutes(++_tick), TxId = tx,
+            ActorKind = BankDecisionActorKind.System, Surface = BankDecisionSurface.Sink, Action = action, RuleVersion = ruleVersion,
+            WouldAutoApprove = wouldAuto, OrderSetReliable = orderSet, WpfCustomerId = customer,
+            DetailsJson = details is null ? null : JsonSerializer.Serialize(details, Web),
+        });
+
+        /// <summary>İlk değerlendirme; <paramref name="decision"/> boşsa anahtar yazılmaz (S3c'den önceki imaj).</summary>
+        public void Evaluated(Guid tx, string? decision, Guid customer, bool? wouldAuto = false, bool? orderSet = null,
+            int ruleVersion = 1) => Add(BankDecisionActions.Evaluated, tx, decision is null
+                ? new { expectations = Array.Empty<object>() }
+                : new { decision, expectations = Array.Empty<object>() }, ruleVersion, wouldAuto, orderSet, customer);
+
+        public void Reevaluated(Guid tx) => Add(BankDecisionActions.Reevaluated, tx,
+            new { decision = "awaiting", expectations = Array.Empty<object>() }, wouldAuto: false, customer: Guid.NewGuid());
+
+        public void Confirmed(Guid tx, string kind, bool confirmsProposal = true, bool? orderSet = null) =>
+            Add(BankDecisionActions.Confirmed, tx, new { decision = "approved", kind, reeval = false, confirmsProposal,
+                expectations = Array.Empty<object>() }, orderSet: orderSet, customer: Guid.NewGuid());
+
+        public void Simple(string action, Guid tx) => Add(action, tx, new { decision = "unmatched", decisionRevision = 2 });
+
+        public void Reverted(Guid tx, string kind) => Add(BankDecisionActions.Reverted, tx, new { decision = "unmatched", kind });
+    }
+
+    [Fact]
+    public async Task Karar_kutusu_karar_katmani_satirlarini_ve_surum_sayaclarini_gosterir_kisisel_veri_yok()
+    {
+        // S3c planı Karar 9 (giriş), Görev 10: kutu karar katmanı satır sayısını (sürümsüz) ve RuleVersion'a göre §11.4
+        // sayaçlarını yalnız sayıyla gösterir; değerler BankDecisionMetrics'inkiyle aynı. Kullanıcı adı, açıklama ve maskeli IBAN
+        // sayfanın tablosunda görünür, kutuda görünmez (kişisel veri yok).
+        var (lic, _, _) = await SeedAsync();
+        var username = $"kul-{Guid.NewGuid():N}";
+        var description = $"EFT GELEN aciklama-{Guid.NewGuid():N}";
+        var iban = $"TR**{Guid.NewGuid():N}"[..20];
+        BankDecisionSummary expected;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var customer = new WpfCustomerProjection { Id = Guid.NewGuid(), LicenseId = lic, Platform = "youtube", Username = username,
+                UpdatedAt = DateTimeOffset.UtcNow };
+            db.WpfCustomerProjections.Add(customer);
+            var marked = Tx(lic, 75m, description);
+            marked.CounterpartyIbanMasked = iban;
+            db.BankTransactions.Add(marked);
+            var layer = new List<(BankTransaction Tx, PaymentMatchDecision Decision)> { (marked, PaymentMatchDecision.Awaiting) };
+            layer.Add((Tx(lic, 50m, "EFT GELEN"), PaymentMatchDecision.Awaiting));
+            layer.Add((Tx(lic, 50m, "EFT GELEN"), PaymentMatchDecision.Approved));
+            layer.Add((Tx(lic, 50m, "EFT GELEN"), PaymentMatchDecision.Dismissed));
+            foreach (var (t, decision) in layer)
+            {
+                if (t != marked) db.BankTransactions.Add(t);
+                db.PaymentMatches.Add(new PaymentMatch { Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = t.Id,
+                    Status = PaymentMatchStatus.Proposed, Layer = PaymentMatchLayer.UsernameInDescription,
+                    ProposedWpfCustomerId = customer.Id, Decision = decision, MatcherVersion = PaymentMatcher.PersonLevelVersion,
+                    CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+            }
+
+            // Her kovadan olay: ilk sorunun uyumu, çelişkisi, yanıtsızı ve anahtarsız sorusu; "Evet"in kolları; reeval kovaları.
+            var seed = new DecisionSeed(lic);
+            seed.Evaluated(marked.Id, "awaiting", customer.Id, wouldAuto: true, orderSet: true);
+            seed.Confirmed(marked.Id, "proposal", orderSet: true);
+            var declined = Guid.NewGuid();
+            seed.Evaluated(declined, "awaiting", customer.Id, wouldAuto: true, orderSet: false);
+            seed.Simple(BankDecisionActions.Declined, declined);
+            seed.Evaluated(Guid.NewGuid(), "awaiting", customer.Id, wouldAuto: false);
+            var unknown = Guid.NewGuid();
+            seed.Evaluated(unknown, decision: null, customer.Id);
+            seed.Confirmed(unknown, "proposal");
+            foreach (var kind in new[] { "other-customer", "candidate", "manual", "receipt-approve", "receipt-link" })
+                seed.Confirmed(Guid.NewGuid(), kind, confirmsProposal: false, orderSet: false);
+            seed.Simple(BankDecisionActions.ReceiptClosed, Guid.NewGuid());
+            seed.Simple(BankDecisionActions.Dismissed, Guid.NewGuid());
+            seed.Reverted(Guid.NewGuid(), "revert");
+            seed.Reverted(Guid.NewGuid(), "unlink");
+            foreach (var after in new Action<Guid>[]
+                     {
+                         tx => seed.Confirmed(tx, "proposal"),
+                         tx => seed.Confirmed(tx, "other-customer", confirmsProposal: false),
+                         tx => seed.Simple(BankDecisionActions.ReceiptClosed, tx),
+                         tx => seed.Simple(BankDecisionActions.Declined, tx),
+                         tx => seed.Simple(BankDecisionActions.Dismissed, tx),
+                     })
+            {
+                var tx = Guid.NewGuid();
+                seed.Reevaluated(tx);
+                after(tx);
+            }
+            seed.Evaluated(Guid.NewGuid(), "awaiting", customer.Id, ruleVersion: 2);
+            db.BankDecisionEvents.AddRange(seed.Events);
+            await db.SaveChangesAsync();
+
+            expected = await scope.ServiceProvider.GetRequiredService<BankDecisionMetrics>()
+                .ComputeAsync(lic, IndexModel.WindowDays, DateTimeOffset.UtcNow, CancellationToken.None);
+        }
+        var version1 = expected.Versions.Should().ContainSingle(v => v.RuleVersion == 1).Subject;
+        CountersOf(version1).Values.Should().OnlyContain(n => n > 0, "tohum her kovadan olay içerir");
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+
+        var doc = await PageAsync(client, PathFor(lic));
+
+        var box = doc.QuerySelector("[data-box='decisions']")!;
+        box.QuerySelector("h2")!.TextContent.Should().Contain("Karar katmanı ve onay sayaçları (son 30 gün)");
+        var decisions = box.QuerySelectorAll("[data-decision]");
+        decisions.Select(d => (d.GetAttribute("data-decision"), d.TextContent.Trim())).Should().Equal(
+            expected.DecisionLayer.Select(d => ((string?)d.Decision.ToString().ToLowerInvariant(), d.Count.ToString(CultureInfo.InvariantCulture))));
+        box.QuerySelectorAll("[data-rule-version]").Select(s => s.GetAttribute("data-rule-version")).Should().Equal("2", "1");
+        var section = box.QuerySelector("[data-rule-version='1']")!;
+        var shown = section.QuerySelectorAll("[data-counter]").ToList();
+        shown.Select(c => c.GetAttribute("data-counter")!).Should().BeEquivalentTo(CountersOf(version1).Keys,
+            "her sayaç adı tam bir kez");
+        foreach (var (name, value) in CountersOf(version1))
+            shown.Single(c => c.GetAttribute("data-counter") == name).TextContent.Trim()
+                .Should().Be(value.ToString(CultureInfo.InvariantCulture), name);
+        section.QuerySelector("[data-order-set='evaluated']")!.TextContent.Trim().Should().Be(TriText(version1.EvaluatedOrderSet));
+        section.QuerySelector("[data-order-set='confirmed']")!.TextContent.Trim().Should().Be(TriText(version1.ConfirmedOrderSet));
+        box.QuerySelector("[data-empty='decisions']").Should().BeNull();
+
+        doc.Body!.TextContent.Should().Contain(username).And.Contain(description).And.Contain(iban, "tablo gösterir");
+        box.TextContent.Should().NotContain(username).And.NotContain(description).And.NotContain(iban);
+    }
+
+    [Fact]
+    public async Task Karar_kutusu_esik_ya_da_pencere_hukmu_gostermez_tek_not()
+    {
+        // S3c planı Karar 9 (f): eşik, "pencere başladı" ya da yeşil işaret yok; kutuda tek not (WindowNote).
+        var (lic, txId, wpfId) = await SeedAsync();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var seed = new DecisionSeed(lic);
+            seed.Evaluated(txId, "awaiting", wpfId, wouldAuto: true);
+            seed.Confirmed(txId, "proposal");
+            db.BankDecisionEvents.AddRange(seed.Events);
+            await db.SaveChangesAsync();
+        }
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+
+        var box = (await PageAsync(client, PathFor(lic))).QuerySelector("[data-box='decisions']")!;
+
+        box.QuerySelectorAll("[data-note]").Should().ContainSingle()
+            .Which.GetAttribute("data-note").Should().Be("window");
+        box.QuerySelector("[data-note='window']")!.TextContent.Trim().Should().Be(BankDecisionMetrics.WindowNote);
+        box.TextContent.ToLower(Tr).Should().NotContain("eşik").And.NotContain("pencere başladı");
+        box.QuerySelectorAll(".text-success").Should().BeEmpty();
+        box.OuterHtml.Should().NotContain("text-success");
+    }
+
+    [Fact]
+    public async Task Lisans_secilmeden_karar_kutusu_yok_olaysiz_lisansta_bos_notu()
+    {
+        var (lic, _, _) = await SeedAsync();
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+
+        (await PageAsync(client, PagePath)).QuerySelector("[data-box='decisions']").Should().BeNull("lisans seçili değil");
+
+        var box = (await PageAsync(client, PathFor(lic))).QuerySelector("[data-box='decisions']")!;
+        box.QuerySelector("[data-empty='decisions']").Should().NotBeNull("olaysız lisans");
+        box.QuerySelectorAll("[data-rule-version]").Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Lisans_secili_sayfa_goruntulemesi_denetime_yazilir_secimsiz_sayfa_yazmaz()
     {

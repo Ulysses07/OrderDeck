@@ -12,8 +12,9 @@ using OrderDeck.LicenseServer.Services.Privacy;
 namespace OrderDeck.LicenseServer.Pages.Admin.BankaEslestirme;
 
 /// <summary>Gölge mod görünürlüğü (spec §8/§9): son 30 gün gelen hareketler, öneri, insan kararı, elle eşle / kaldır, ölçüm
-/// kutusu (güncel eşleştirici; satır düzeyi eski satırların kararları ayrı kutuda, <see cref="LegacySummary"/>). Otomatik onay
-/// yok; bu sayfa Payment'a dokunmaz. [Authorize] yok — Program.cs `AuthorizeFolder("/Admin")`.
+/// kutusu (güncel eşleştirici; satır düzeyi eski satırların kararları ayrı kutuda, <see cref="LegacySummary"/>) ve karar katmanı
+/// kutusu (<see cref="Decisions"/>: karar katmanı satır sayısı ve §11.4 sayaçları <c>RuleVersion</c>'a göre, yalnız sayı; eşik ya da
+/// pencere hükmü yok, S3c). Otomatik onay yok; bu sayfa Payment'a dokunmaz. [Authorize] yok — Program.cs `AuthorizeFolder("/Admin")`.
 /// <para>Karar yalnız <see cref="PaymentMatchReconciler"/>'dan yazılır: hareketin formdaki lisansa ait olduğunu, verilmiş bir
 /// kararın ezilmediğini ve eşzamanlılığı o denetler. Admin'e yalnız onun doğrulama mesajları
 /// (<see cref="ObifinValidationException"/>: hareket/müşteri yok, zaten karara bağlı, karar katmanında, çakışma) gösterilir;
@@ -119,13 +120,17 @@ public class IndexModel : PageModel
     private readonly LicenseDbContext _db;
     private readonly PaymentMatchReconciler _reconciler;
     private readonly PaymentMatchMetrics _metrics;
+    private readonly BankDecisionMetrics _decisionMetrics;
     private readonly IAuditService _audit;
     private readonly BankOptions _bank;
     private readonly ILogger<IndexModel> _log;
 
-    public IndexModel(LicenseDbContext db, PaymentMatchReconciler reconciler, PaymentMatchMetrics metrics, IAuditService audit,
-        IOptions<BankOptions> bank, ILogger<IndexModel> log)
-    { _db = db; _reconciler = reconciler; _metrics = metrics; _audit = audit; _bank = bank.Value; _log = log; }
+    public IndexModel(LicenseDbContext db, PaymentMatchReconciler reconciler, PaymentMatchMetrics metrics,
+        BankDecisionMetrics decisionMetrics, IAuditService audit, IOptions<BankOptions> bank, ILogger<IndexModel> log)
+    {
+        _db = db; _reconciler = reconciler; _metrics = metrics; _decisionMetrics = decisionMetrics; _audit = audit;
+        _bank = bank.Value; _log = log;
+    }
 
     public sealed record LicenseOption(Guid Id, string Label);
     public sealed record Row(Guid TransactionId, DateTimeOffset OccurredAt, decimal Amount, string Currency, string BankaKodu,
@@ -152,6 +157,11 @@ public class IndexModel : PageModel
     /// <summary>Satır düzeyi (eski, sürümü boş) eşleştiricinin satırları: kararları ayrı kutuda (tasarım §4.5; Faz 2 satırı
     /// yok).</summary>
     public PaymentMatchSummary? LegacySummary { get; private set; }
+
+    /// <summary>Karar katmanının ölçümü (<see cref="BankDecisionMetrics"/>; spec §4.5, §11.4): karar katmanı satır sayısı ve
+    /// <c>RuleVersion</c>'a göre olay sayaçları. Yalnız sayı; eşik ya da pencere hükmü verilmez, tek not
+    /// <see cref="BankDecisionMetrics.WindowNote"/>. Lisans seçili değilse boş.</summary>
+    public BankDecisionSummary? Decisions { get; private set; }
     public List<Row> Rows { get; private set; } = new();
     public bool HasNext { get; private set; }
 
@@ -175,6 +185,7 @@ public class IndexModel : PageModel
 
         Summary = await _metrics.ComputeAsync(LicenseId, WindowDays, PaymentMatcher.PersonLevelVersion, ct);
         LegacySummary = await _metrics.ComputeAsync(LicenseId, WindowDays, null, ct);
+        Decisions = await _decisionMetrics.ComputeAsync(LicenseId, WindowDays, DateTimeOffset.UtcNow, ct);
         var since = DateTimeOffset.UtcNow.AddDays(-WindowDays);
         // Ham JSON ve hash'ler okunmaz. Aynı anlı hareketler sayfalar arasında kaymasın: ikinci sıra Obifin kimliği (lisansta tekil).
         var txs = await _db.BankTransactions.AsNoTracking()
