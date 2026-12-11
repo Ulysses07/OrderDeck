@@ -2715,6 +2715,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<Guid?>("BoundShipmentId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<bool>("Excluded")
+                        .HasColumnType("bit");
+
                     b.Property<Guid>("LicenseId")
                         .HasColumnType("uniqueidentifier");
 

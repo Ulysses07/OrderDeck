@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 
@@ -28,11 +29,18 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   kayıttan değil, komut yazmadan yeniden çalıştırılarak güncel satırlardan kurulur
 ///   (<see cref="ISalesCommand.RecomputesOnReplay"/>). Özet farklıysa ya da Id başka lisansın günlüğündeyse 409
 ///   <c>content-conflict</c>.</item>
+///   <item><b>Banka kapısı</b> (yalnız <c>attach-shipment</c>; spec 2026-10-10 §4.6.7, S3d planı Karar 3): havale
+///   soruları bir kez açılmış lisansta (<c>BankQuestionsSince</c> dolu) istemcinin sürümü
+///   <c>OrderDeck:Bank:MinClientVersion</c>'dan eskiyse ya da okunamıyorsa, ya da alt sınır tanımsız veya
+///   ayrıştırılamıyorsa 409 <c>client-update-required</c> (metin satış kapısınınki). Yeniden oynatmadan SONRA gelir:
+///   uygulanmış komutun yinelenmesi kapıya takılmaz, ilk yanıtını alır. Mod Off'ta WPF sunucuya gitmez, kapı onu
+///   etkilemez.</item>
 ///   <item><b>Uygulama</b>, tek işlemde ve tek SaveChanges'te: işleyici görünürlüğü (409 <c>session-live</c>) ve
 ///   beklenen sürümü (409 <c>stale</c>) denetler, alanları ve birim damgalarını sunucu saatiyle yazar; hat değişen
-///   siparişlerin bağlı türetilmiş dosyalarını yeniden türetir (K7; dosyalar bağlı siparişlerden önce yüklenir), stok
-///   defterini birleşik durumdan yazar (yalnız ürünü bilinen siparişte) ve günlük satırını ekler. İşleyici işlem kapsamlı
-///   uygulama kilidi alabilir (<see cref="SalesCommandScope.AcquireLockAsync"/>).</item>
+///   siparişlerin bağlı türetilmiş dosyalarını yeniden türetir (K7, <see cref="SalesCommandScope.RederiveAffectedAsync"/>;
+///   dosyalar bağlı siparişlerden önce yüklenir), stok defterini birleşik durumdan yazar (yalnız ürünü bilinen siparişte)
+///   ve günlük satırını ekler. İşleyici işlem kapsamlı uygulama kilidi alabilir
+///   (<see cref="SalesCommandScope.AcquireLockAsync"/>).</item>
 ///   <item><b>Yarış.</b> Jeton çakışması (<see cref="DbUpdateConcurrencyException"/>) işlemi tümüyle geri alır, 409
 ///   <c>stale</c> ve taze satırlar döner. Aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası (jeton ya da günlüğün
 ///   birincil anahtarı) günlük yeniden okunarak oynatılır: komut bir kez uygulanır, iki istek de aynı sonucu alır.
@@ -64,6 +72,9 @@ public sealed class SalesCommandService
     public const string CodeClientUpdateRequired = "client-update-required";
     public const string CodeContentConflict = "content-conflict";
 
+    /// <summary>İki sürüm kapısının (satış senkronu ve banka) ortak metni: bugünkü WPF ikisini aynı tanır.</summary>
+    private const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
+
     private static readonly JsonSerializerOptions ResultJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly LicenseDbContext _db;
@@ -74,6 +85,7 @@ public sealed class SalesCommandService
     private readonly IReadOnlyDictionary<string, ISalesCommandHandler> _handlers;
     private readonly LabelRuleApplier _labels;
     private readonly SalesSyncOptions _options;
+    private readonly BankOptions _bank;
     private readonly ILogger<SalesCommandService> _log;
 
     public SalesCommandService(
@@ -85,6 +97,7 @@ public sealed class SalesCommandService
         IEnumerable<ISalesCommandHandler> handlers,
         LabelRuleApplier labels,
         IOptions<SalesSyncOptions> options,
+        IOptions<BankOptions> bankOptions,
         ILogger<SalesCommandService> log)
     {
         _db = db;
@@ -95,6 +108,7 @@ public sealed class SalesCommandService
         _handlers = handlers.ToDictionary(h => h.Kind, StringComparer.Ordinal);
         _labels = labels;
         _options = options.Value;
+        _bank = bankOptions.Value;
         _log = log;
     }
 
@@ -120,14 +134,54 @@ public sealed class SalesCommandService
             return Fail(StatusCodes.Status409Conflict, CodeModeOff,
                 "Satış senkronu bu lisansta kapalı; değişiklik yerel yoldan yapılır.");
         if (!ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _options.ParseMinClientVersion()))
-            return Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired,
-                "Bu işlem için uygulamanın güncel sürümü gerekiyor.");
+            return Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
 
         var hash = SalesCommandHash.Compute(handler.Kind, envelope.ReplicaId, command.CanonicalPayload, expected);
         if (await FindLogAsync(commandId, ct) is { } logged)
             return await ReplayAsync(licenseId, commandId, logged, hash, expected, command, ct);
 
+        // Banka kapısı yeniden oynatmadan SONRA: uygulanmış komutun yinelenmesi yazmaz, ilk yanıtını alır.
+        if (handler.Kind == AttachShipmentCommandHandler.KindName
+            && !await BankClientAllowedAsync(licenseId, envelope.ReplicaId, commandId, userAgent, ct))
+            return Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
+
         return await ApplyAsync(licenseId, commandId, envelope.ReplicaId, handler.Kind, hash, expected, command, ct);
+    }
+
+    /// <summary>
+    /// Banka kapısı (spec 2026-10-10 §4.6.7, §2.7; S3d planı Karar 3), yalnız <c>attach-shipment</c>: havale soruları bir
+    /// kez açılmış lisansta (<c>BankQuestionsSince</c> dolu) istemci <c>OrderDeck:Bank:MinClientVersion</c>'ı
+    /// karşılamalı. Eski WPF mod On'da "Elle gir"de bütün bağsızları gönderir; sorular açılmışken hepsini bağlamasın.
+    /// Kapalı-hata (<see cref="ClientVersion.IsAtLeast"/>): sürüm yok, okunamıyor ya da eski, ya da alt sınır tanımsız
+    /// veya ayrıştırılamıyorsa false. Lisans düz okunur: <c>BankQuestionsSince</c> bir kez yazılır, silinmez (kapatmak
+    /// sıfırlamaz). Günlük havuz kapısı gibi ayırır (<c>LicensesCustomerBalanceApplyController</c>): tanımsız alt sınır
+    /// yapılandırma hatasıdır (Error), eski ya da sürümsüz istemci Information.
+    /// </summary>
+    private async Task<bool> BankClientAllowedAsync(
+        Guid licenseId, Guid replicaId, Guid commandId, string? userAgent, CancellationToken ct)
+    {
+        var since = await _db.Licenses.AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => l.BankQuestionsSince)
+            .SingleOrDefaultAsync(ct);
+        if (since is null) return true;
+
+        var min = _bank.ParseMinClientVersion();
+        if (ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), min)) return true;
+
+        if (min is null)
+            _log.LogError(
+                "sales/commands: attach-shipment havale soruları açılmış lisansta Bank:MinClientVersion tanımsız ya da "
+                + "ayrıştırılamıyor, 409 client-update-required (license={LicenseId}, replica={ReplicaId}, "
+                + "command={CommandId})",
+                licenseId, replicaId, commandId);
+        else
+            _log.LogInformation(
+                "sales/commands: attach-shipment havale soruları açılmış lisansta istemci sürümü {Version} "
+                + "Bank:MinClientVersion alt sınırının altında ya da bilinmiyor, 409 client-update-required "
+                + "(license={LicenseId}, replica={ReplicaId}, command={CommandId})",
+                ClientVersion.RawFromUserAgent(userAgent) ?? "yok", licenseId, replicaId, commandId);
+        return false;
     }
 
     private async Task<SalesCommandReply> ApplyAsync(
@@ -154,20 +208,10 @@ public sealed class SalesCommandService
             var outcome = await command.ExecuteAsync(scope, ct);
             var changes = scope.Changes;
 
-            // K7: değişen birimin bağlı türetilmiş dosyaları aynı yazımda. Dosyalar türetmenin okuduğu bağlı
-            // siparişlerden ÖNCE yüklenir (sıra ve jeton gerekçesi ShipmentAmountDeriver'da); hedef siparişler zaten
-            // kendi jetonları altında. İşleyicinin bu komutta kendisi türettiği dosya (kargo komutları) yeniden
-            // türetilmez: son bağ değişikliğinden sonra türetildi, sürümü komut başına bir kez ilerler.
-            var affected = changes
-                .SelectMany(c => ShipmentAmountDeriver.AffectedBy(c.ShipmentBefore, c.Order.ShipmentId, c.Units))
-                .Except(scope.DerivedShipmentIds)
-                .Distinct()
-                .ToList();
-            var shipments = await _shipmentAmounts.LoadAsync(licenseId, affected, ct);
-            foreach (var (id, tracked) in scope.TrackedShipments) shipments.TryAdd(id, tracked);
-            var derivedHere = await _shipmentAmounts.DeriveAsync(
-                licenseId, shipments, affected, scope.TrackedOrders, now, ct);
-            var derived = scope.DerivedShipmentIds.Concat(derivedHere).Distinct().ToList();
+            // K7: değişen birimin bağlı türetilmiş dosyaları aynı yazımda; dosyalar türetmenin okuduğu bağlı
+            // siparişlerden ÖNCE yüklenir, işleyicinin bu komutta kendisi türettiği dosya yeniden türetilmez. Kural
+            // kapsamdadır (RederiveAffectedAsync): banka havalesinin kargo adımı (koşucu, decide) aynısını çağırır.
+            var (shipments, derived) = await scope.RederiveAffectedAsync(ct);
 
             // Defter birleşik durumdan ve siparişlerle aynı SaveChanges'te (orders/sync'in gerekçesi): ürünü bilinmeyen
             // siparişin defterde satırı yoktur.

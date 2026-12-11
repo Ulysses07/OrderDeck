@@ -126,6 +126,45 @@ public sealed record AllocationRow(
 public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount);
 
 /// <summary>
+/// Okunan bir kaydın olgusu (<see cref="PersonExpectations.Facts"/>; S3d planı Görev 2, Karar 5-6): kargo adımının doğum nedeni
+/// (<c>PaymentShipmentStepRules.BirthReason</c>, alıcı-öder sorusu) ve "Evet"in küçülme izi bundan kurulur. Tutarlar okuyucunundur,
+/// çekirdek doğrudan çağrılmaz: "bütün siparişi iptal edilen kayıt kapanır" kuralı okuyucunun tutar hesabındadır (sınıf özeti,
+/// "Liste").
+/// </summary>
+/// <param name="Record">Kaydın değerlendirmedeki anlık görüntüsü, etkin hâliyle.</param>
+/// <param name="Amounts">Kaydın tutarları: etkin tutar, ücret, H1/H2 ve güncel net (satırın <see cref="ExpectationRow.Effective"/>'i
+/// buradandır).</param>
+/// <param name="DroppedOrders">İstekteki siparişlerden (<c>RecordOrders</c>) iptal edilmiş ya da kişiden çıkmış olanların sayısı;
+/// sunucuda bulunmayan sipariş sayılmaz.</param>
+public sealed record RecordFacts(ExpectationRecord Record, RecordAmounts Amounts, int DroppedOrders);
+
+/// <summary>
+/// Okumanın bindirmesi (<see cref="PaymentExpectationReader.ReadAsync"/>; S3d kontrolcü kararı 4 ve 6, Karar 19'a ek): bir ya da
+/// birkaç adımın satırları. Okuma bu adımların veritabanındaki satırları yerine bunları kullanır, aynı süzgeçle (okunan siparişler);
+/// öbür adımların satırları veritabanındandır. Kaydedilmemiş değişiklik yoksa tek adımlı bindirmenin sonucu bindirmesiz okumayla
+/// aynıdır. Koşucunun saklı karar uygulaması kalanı denemenin ilk kaydından önce okutur (Karar 17 a); bindirmesiz okuma o denemenin
+/// bellekte kurduğu bağları ve onay fiyatlarını görmez, etkin tutarı kaydın yazacağından farklı (çoğunlukla yüksek) okurdu (Karar 8e).
+/// Öngörülü okuma (kontrolcü kararı 6; <c>ShortageTracker</c>, "Kardeş adımlar") aynı ödemenin bekleyen bağı olan kardeş adımlarını
+/// da bindirir: bekleyen satır yer tutucu bağla bağlı ve canlı verilir, onay fiyatı etkin tutara girer. Yeniden sormanın B okuması
+/// (kontrolcü kararı 11; <c>ShortageTracker</c>, "Yeniden sorma") başka bir ödemenin, bu kayıtta geri alınacak adımlarını bindirir:
+/// satırları bugünkü değerleriyle, canlı değil (<see cref="ExpectationStepOrder.StepLive"/> yanlış); ücret tavanının sayılan_min okuması
+/// devir bekleyen siparişe adımsız, yer tutucu bağlı ve canlı bir satır ekler (Karar 14 adayının en küçük onay fiyatıyla).
+/// </summary>
+/// <param name="StepIds">Bindirilen adımlar: veritabanındaki satırları okumaya girmez (tek <c>Contains</c> süzgeci, SQL'de).</param>
+/// <param name="Rows">Bu adımların bütün satırları (ve varsa ücret tavanının adımsız yer tutucu satırları);
+/// <see cref="ExpectationStepOrder.StepLive"/> adımın bugünkü hâlinden, B okumasında geri alınacak adımda yanlış. Adımlar okunan lisansın
+/// olmalı (çağıran sağlar).</param>
+public sealed record ExpectationStepOverlay(IReadOnlyCollection<Guid> StepIds, IReadOnlyList<ExpectationStepOrder> Rows)
+{
+    /// <summary>Tek adımın bindirmesi (kontrolcü kararı 4): adımın bellekteki bütün satırları, bugünkü hâlleriyle.</summary>
+    /// <param name="stepId">Adım.</param>
+    /// <param name="rows">Adımın bütün satırları.</param>
+    public ExpectationStepOverlay(Guid stepId, IReadOnlyList<ExpectationStepOrder> rows) : this([stepId], rows)
+    {
+    }
+}
+
+/// <summary>
 /// Bir kişinin beklentileri (<see cref="PaymentExpectationReader.ReadAsync"/>).
 /// </summary>
 /// <param name="Person">Kişi: kişi anahtarı ve asıl kayıtları.</param>
@@ -160,6 +199,9 @@ public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, Paym
 /// istek anı sırasıyla: yazıcının kayıt jetonu (<see cref="PaymentAllocationWriter.WriteAsync"/>; §5.3).</param>
 /// <param name="Closed">Kapanmış isteklerin geri alınabilir tahsisleri (§6 <c>requests</c>'in salt okunur satırı), yazılış anı
 /// (eşitlikte tahsis Id'si) sırasıyla.</param>
+/// <param name="Facts">Kayıt → olgusu (<see cref="RecordFacts"/>): okunan her kayıt, listede olmayanlar dahil
+/// (<see cref="Allocation"/>'ın kayıtları), okuyucunun tutarları ve istekten düşen sipariş sayısıyla. Kargo adımının doğum
+/// nedeninin girdisidir (S3d planı Karar 5-6).</param>
 public sealed record PersonExpectations(
     PersonRef Person,
     IReadOnlyList<ExpectationRow> Rows,
@@ -175,16 +217,19 @@ public sealed record PersonExpectations(
     IReadOnlyList<PickedExpectation> RulePick,
     IReadOnlyList<AllocationRow> Allocation,
     IReadOnlyDictionary<string, IReadOnlyList<RecordToken>> Tokens,
-    IReadOnlyList<ReversibleAllocation> Closed);
+    IReadOnlyList<ReversibleAllocation> Closed,
+    IReadOnlyDictionary<Guid, RecordFacts> Facts);
 
 /// <summary>
 /// Kişinin istek kayıtlarından beklentiler, kalanlar, "Evet" listesi ve havaleye göre varsayılan seçim (banka havalesi spec'i
 /// 2026-10-10 §2.1, §4.2, §5-5; S3a planı Görev 6-7, Karar 7-9). Beklenti ödeme isteği kaydından türetilir, ayrı tablo yoktur;
 /// tutarları saf çekirdek hesaplar (<see cref="PaymentExpectationMath"/>), bu sınıf veritabanını okuyup anlık görüntüyü kurar.
 /// Salt okunur: izlemesiz okur, yazmaz, kilit almaz; çağıranın bağlamına izlenen satır bırakmaz.
-/// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/>, kargo adımını <c>PaymentShipmentSteps</c> yazar (adımın nedeni ve kararı
-/// S3d).</b> Tahsis yazan yollar karar katmanı açılana dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve kargo
-/// adımı yoktur, kalan etkin tutardır, bağlar "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
+/// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/>, kargo adımını <c>PaymentShipmentSteps</c> yazar; adımın doğum nedeninin
+/// girdisi bu okumanın kayıt olgularıdır (<see cref="PersonExpectations.Facts"/>, S3d planı Karar 5).</b> Olgu satırla aynı
+/// değerlendirmedendir: tutarlar bu sınıfın tutar hesabından (çekirdek ve "bütün siparişi iptal edilen kayıt kapanır" kuralı), ayrı
+/// hesap kurulmaz. Tahsis yazan yollar karar katmanı açılana dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve
+/// kargo adımı yoktur, kalan etkin tutardır, bağlar "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
 ///
 /// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).
 /// Kayıtlar <c>PersonKey</c> ile değil üye kesişimiyle bulunur: üyelerin "N" hex'i kopyalarıyla
@@ -270,6 +315,17 @@ public sealed record PersonExpectations(
 /// kalır, tahsisi yine döner; hatırlatmadan sonra tahsis kapsamın eski kaydında olabilir, birimin tahsisi olarak döner. Banka
 /// kaynaklı ödemenin (onaylı, <c>BankHuman</c> ya da <c>BankAuto</c>; S3b planı Karar 11 a) tahsisi yalnız havalenin geri
 /// alınmasıyla geri alınır (§2.2).</para>
+///
+/// <para><b>Bindirme (S3d kontrolcü kararı 4 ve 6).</b> Çağıran bir ya da birkaç adımın satırlarını verebilir
+/// (<see cref="ExpectationStepOverlay"/>): okuma bu adımların veritabanındaki satırlarını okumaz (tek <c>Contains</c> süzgeciyle,
+/// SQL'de), yerine bunları aynı süzgeçle (okunan siparişler) kullanır; öbür adımlar, siparişler ve tahsisler veritabanındandır.
+/// Koşucunun saklı karar uygulaması kalanı denemenin ilk kaydından önce okutur; adımın satırlarını o deneme bellekte bağlamıştır, etkin
+/// tutarın onay fiyatı kuralı (Karar 8e) onları ancak böyle görür. <c>Shortage</c> izleyicisinin öngörülü okuması (kontrolcü kararı 6)
+/// aynı ödemenin kardeş adımlarını da bindirir: bekleyen satırı yer tutucu bağla bağlı verir, onay fiyatı etkin tutara girer; yer
+/// tutucu yalnız "bağlı" sınamasını geçer, <c>SetBy</c> eşitliği siparişin veritabanındaki bağına baktığı için bayrakları değiştirmez.
+/// Başka bir ödemenin adımları da bindirilebilir: yeniden sormanın B okuması (kontrolcü kararı 11) bu kayıtta geri alınacak adımların
+/// satırlarını canlı değil (<c>StepLive</c> yanlış) verir, ücret tavanının sayılan_min okuması devir bekleyen siparişe adımsız, yer tutucu
+/// bağlı bir satır ekler. Bindirme yoksa süzgeç eklenmez. Okuma yine izlemesizdir, bindirme yalnız değerdir.</para>
 /// </summary>
 public sealed class PaymentExpectationReader(
     LicenseDbContext db,
@@ -288,21 +344,27 @@ public sealed class PaymentExpectationReader(
     private static readonly IReadOnlyDictionary<string, IReadOnlyList<RecordToken>> NoTokens =
         new Dictionary<string, IReadOnlyList<RecordToken>>(StringComparer.Ordinal);
 
+    /// <summary>Okunacak kapsamı olmayan kişinin kayıt olguları (salt okunur, paylaşılır).</summary>
+    private static readonly IReadOnlyDictionary<Guid, RecordFacts> NoFacts = new Dictionary<Guid, RecordFacts>();
+
     /// <summary>Birleştir/Ayır kapsamında kayıt biriminin anahtarının öneki: geçerli bir kapsam anahtarı (<c>session:</c>,
     /// <c>cumulative</c>, <c>legacy</c>, <c>legacy:</c>) bununla başlamaz, kapsam birimiyle çakışmaz.</summary>
     private const string RecordUnitPrefix = "record:";
 
     /// <summary>
-    /// Kişinin beklentileri, havaleye göre tutar kuralı, varsayılan seçim, güncel borç ve <c>OrderSetReliable</c> (sınıf
-    /// özeti).
+    /// Kişinin beklentileri, havaleye göre tutar kuralı, varsayılan seçim, güncel borç, <c>OrderSetReliable</c> ve kayıt olguları
+    /// (sınıf özeti).
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="canonicalCustomerId">Kişinin bir asıl kaydı (çağıran çözer; kopya değil).</param>
     /// <param name="payment">Havalenin tutarı: tutar kuralı, varsayılan seçim ve <c>OrderSetReliable</c> buna göre.</param>
     /// <param name="now">Okuma anı: etkin hâl, süre ve canlı kira buna göre.</param>
     /// <param name="ct">İptal.</param>
+    /// <param name="overlay">Bir ya da birkaç adımın satırları (sınıf özeti, "Bindirme"); boşsa adım satırlarının hepsi
+    /// veritabanından.</param>
     public async Task<PersonExpectations> ReadAsync(
-        Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct)
+        Guid licenseId, Guid canonicalCustomerId, decimal payment, DateTimeOffset now, CancellationToken ct,
+        ExpectationStepOverlay? overlay = null)
     {
         var person = await PersonOfAsync(licenseId, canonicalCustomerId, ct);
         var records = await RecordsOfAsync(licenseId, person, ct);
@@ -339,7 +401,7 @@ public sealed class PaymentExpectationReader(
         // kapsamlardan, satırlar yalnız listedeki kapsamlardan.
         var read = await ReadDetailsAsync(
             licenseId, person,
-            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), ct);
+            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), overlay, ct);
         var evaluations = scopes
             .SelectMany(scope => EvaluateScope(
                 scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
@@ -388,6 +450,11 @@ public sealed class PaymentExpectationReader(
             .ToList();
         var open = listable.Where(e => e.Open && !e.Expired).ToList();
         var (allocation, tokens, closed) = AllocationView(evaluations, records, inList, read);
+
+        // Kayıt olguları (S3d planı Karar 5): okunan her değerlendirme, satırla aynı tutarlarla; her kayıt tek kapsamda ve tek kez
+        // değerlendirilir.
+        var facts = evaluations.ToDictionary(
+            e => e.Record.Id, e => new RecordFacts(e.Record, e.Amounts, DroppedOrders(e.Record, read)));
         return new PersonExpectations(
             person, rows, liveLease,
             AnyOpenUnreliable: open.Any(e => e.Unreliable),
@@ -402,15 +469,17 @@ public sealed class PaymentExpectationReader(
             rulePick,
             allocation,
             tokens,
-            closed);
+            closed,
+            facts);
     }
 
     /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
-    /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>; tahsis görüntüsü boş.</summary>
+    /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>; tahsis görüntüsü ve kayıt olguları
+    /// boş.</summary>
     private static PersonExpectations NoRequests(PersonRef person, bool liveLease) =>
         new(person, [], liveLease, AnyOpenUnreliable: false, RequestedAgainAfterPayment: false, UnallocatedSinceStream: false,
             AmountRuleOutcome.NoExpectation, SingleRemaining: null, Chosen: [], CurrentDebt: 0m, OrderSetReliable: false,
-            RulePick: [], Allocation: [], Tokens: NoTokens, Closed: []);
+            RulePick: [], Allocation: [], Tokens: NoTokens, Closed: [], Facts: NoFacts);
 
     /// <summary>
     /// Tahsis görüntüsü (sınıf özeti, "Tahsis görüntüsü"): okunan her kaydın satırı; birim başına kapsamın vazgeçilmemiş bütün
@@ -580,10 +649,11 @@ public sealed class PaymentExpectationReader(
             .ToList();
     }
 
-    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri,
-    /// tahsisleri ve yayınları.</summary>
+    /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri (bindirilen
+    /// adımlarınkiler bindirmeden; sınıf özeti, "Bindirme"), tahsisleri ve yayınları.</summary>
     private async Task<Details> ReadDetailsAsync(
-        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, CancellationToken ct)
+        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, ExpectationStepOverlay? overlay,
+        CancellationToken ct)
     {
         var recordIds = records.Select(r => r.Id).ToList();
         var lines = await db.PaymentRequestRecordOrders.AsNoTracking()
@@ -598,10 +668,24 @@ public sealed class PaymentExpectationReader(
         var orders = await db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
             .ToListAsync(ct);
-        var steps = await db.PaymentShipmentStepOrders.AsNoTracking()
-            .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId))
-            .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
-            .ToListAsync(ct);
+        // Adım siparişleri; bindirilen adımlarınkiler veritabanından değil bindirmeden, aynı süzgeçle (okunan siparişler). Bindirilen
+        // adımların veritabanındaki satırları tek Contains süzgeciyle SQL'de dışarıda kalır; bindirme yoksa süzgeç eklenmez.
+        var stepRows = db.PaymentShipmentStepOrders.AsNoTracking()
+            .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId));
+        if (overlay is not null)
+        {
+            var overlaid = overlay.StepIds.Distinct().ToList();
+            stepRows = stepRows.Where(s => !overlaid.Contains(s.StepId));
+        }
+
+        var steps = (await stepRows
+                .Select(s => new { s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt, s.Step.State })
+                .ToListAsync(ct))
+            .Select(s => new ExpectationStepOrder(
+                s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
+                StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
+            .Concat(overlay?.Rows.Where(r => orderIds.Contains(r.OrderId)) ?? [])
+            .ToList();
         // Tahsisin ödemesi banka kaynaklı mı (onaylı ve BankHuman ya da BankAuto; S3b planı Karar 11 a): salt okunur tahsis
         // satırı onu saymaz (Karar 17). Ödemesiz tahsis (S5 türleri) banka kaynaklı değildir.
         var allocations = (await db.PaymentExpectationAllocations.AsNoTracking()
@@ -647,11 +731,7 @@ public sealed class PaymentExpectationReader(
                 o.CancelSetAt,
                 o.ShipmentId,
                 o.ShipmentSetAt)),
-            steps
-                .Select(s => new ExpectationStepOrder(
-                    s.OrderId, s.RecordId, s.PriceAtApproval, s.BoundShipmentId, s.BoundSetAt,
-                    StepLive: s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
-                .ToList(),
+            steps,
             allocations,
             streams);
     }
@@ -758,6 +838,13 @@ public sealed class PaymentExpectationReader(
                                                      && order.CancelledAt is not null);
         return amounts.CurrentNet is null && allCancelled ? amounts with { Effective = 0m, Fee = 0m } : amounts;
     }
+
+    /// <summary>İstekten düşen sipariş sayısı (<see cref="RecordFacts.DroppedOrders"/>): kaydın siparişlerinden iptal edilmiş ya da
+    /// müşterisi bugün kişinin dışında olanlar. Sunucuda bulunmayan sipariş sayılmaz: iptal edildiği ya da kişiden çıktığı
+    /// bilinmez.</summary>
+    private static int DroppedOrders(ExpectationRecord record, Details read) =>
+        record.Orders.Count(l => read.Orders.TryGetValue(l.OrderId, out var order)
+                                 && (order.CancelledAt is not null || !order.InPerson));
 
     /// <summary>Süresi geçti (Karar 8a): şimdi ≥ istek anı + <paramref name="ttlDays"/> gün; sınır dahil, 0 ya da eksi TTL'de
     /// hepsi geçmiştir.</summary>

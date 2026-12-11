@@ -38,9 +38,10 @@ public sealed record AllocationLine(Guid RecordId, decimal Amount);
 /// <see cref="AllocateConfirm"/> ("Evet") ve <see cref="AllocateReceipt"/> (dekont onayı) söyler. Yazıcı birimleri okuyucunun
 /// görüntüsünden kurar ve satırları yazar, tutarı kendisi hesaplamaz: iki hesap ayrışsaydı liste ile tahsis farklı kalan
 /// görürdü.</para>
-/// <para>S3d H1/H2, <see cref="CurrentDebt"/> ve <see cref="OrderSetReliable"/>'ı buradan çağırır (S3a planı Karar 9): adımın
-/// nedenini (§4.6.1-3) aynı çekirdeğin H1/H2'si ve güncel borcuyla kurar, <see cref="OrderSetReliable"/>'ı olay değeri için
-/// kullanır; cevap 2 olduğu için S3d onu küme-bilinir sınaması olarak da kullanabilir.</para>
+/// <para>Kargo adımının doğum nedeni (§4.6.1-3) S3d'de bu çekirdekten kuruldu (S3a planı Karar 9, S3d planı Karar 5;
+/// <c>PaymentShipmentSteps.BirthAsync</c>): H1/H2 okuyucunun kayıt tutarlarından (<see cref="RecordAmounts"/>), güncel borç
+/// <see cref="CurrentDebt"/>'ten; <see cref="OrderSetReliable"/> yalnız <c>Confirmed</c> olayının değeri için çağrılır, neden
+/// onun son satırına bağlanmadı (<c>PaymentShipmentStepRules.BirthReason</c>).</para>
 /// </summary>
 public static class PaymentExpectationMath
 {
@@ -179,7 +180,8 @@ public static class PaymentExpectationMath
     /// borcundan büyük değil (Karar 9, cevap 2; §2.6'nın "eşit" lafzından ayrılır, metni docs işinde). Eksik ödemede küme
     /// istekten bilinir: adım <c>Shortage</c>'la sorulur, sipariş seçme kartı açılmaz (§4.6.1-2/3); değişmemiş kümede (H1) de
     /// küçülmüşte de <c>true</c>'dur. Küçülmüş kümede fazla ödemede neden <c>OrdersChanged</c>'dır, kart açılır (§4.6.1-2):
-    /// <c>false</c>. Tek tanım burasıdır; değerlendirme olayı ve S3d buradan çağırır.
+    /// <c>false</c>. Tek tanım burasıdır; değerlendirme olayı buradan çağırır, kargo adımının doğumu da (<c>Confirmed</c>
+    /// olayının değeri) S3d'de buraya bağlandı.
     /// </summary>
     /// <param name="selection">Varsayılan seçimin kayıtları ve tutarları.</param>
     /// <param name="payment">Havalenin tutarı.</param>
@@ -296,8 +298,9 @@ public static class PaymentExpectationMath
         return null;
     }
 
-    /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0.</summary>
-    private static decimal RequestedFee(ExpectationRecord r) =>
+    /// <summary>İstekte istenen ücret: <c>TBB − PT</c>, ikisi de dolu ve TBB büyükse; yoksa 0. Kargo izleyicisinin ücret tavanı da bunu
+    /// okur (istekte ücret istenmişse ücret sayılandan doğmaz).</summary>
+    internal static decimal RequestedFee(ExpectationRecord r) =>
         r is { ProductTotal: { } productTotal, TotalBeforeBalance: { } beforeBalance } && beforeBalance > productTotal
             ? beforeBalance - productTotal
             : 0m;

@@ -1487,6 +1487,10 @@ public class LicenseDbContext : DbContext
             b.HasOne(o => o.Step).WithMany(s => s.Orders).HasForeignKey(o => o.StepId).OnDelete(DeleteBehavior.Cascade);
             b.Property(o => o.PriceAtApproval).HasPrecision(18, 2);
             b.HasIndex(o => new { o.LicenseId, o.OrderId });
+            // Düz bool, HasDefaultValue YOK (S2a'nın PaymentMatch.SupportedByIbanMemory'si gibi): NOT NULL DEFAULT 0'ı
+            // BankShippingStepsS3d göçünün AddColumn'u verir, yalnız sütunu bilmeyen (geri alınan) imajın INSERT'i için; yeni
+            // kod değeri her INSERT'te yazar. EnsureCreated'ın kurduğu şemada DEFAULT yoktur: ham SQL sütunu vermeli.
+            b.Property(o => o.Excluded);
         });
 
         // Kalıcı imha kaydı (Silme Yönetmeliği md. 7/3). Lisansa FK BİLEREK yok: lisans silinse de kayıt yaşar.

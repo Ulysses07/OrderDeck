@@ -76,8 +76,10 @@ public enum PaymentShipmentStepDecision
 /// spec'i 2026-10-10 §4.6). Onayla aynı SaveChanges'te yazılır, bağı commit'ten sonra koşucu kurar. Geri alınan dekont aynı
 /// ödemeyle yeniden onaylanabilir; tekillik bu yüzden yalnız kapanmamış ve çözülmeyen adımdadır.
 ///
-/// <para>Tek FK ödemeyedir (kaskad); Licenses'a FK yoktur (ikinci kaskad yolunu SQL Server reddeder). S2a'da hiçbir kod
-/// okumaz ve yazmaz.</para>
+/// <para>Tek FK ödemeyedir (kaskad); Licenses'a FK yoktur (ikinci kaskad yolunu SQL Server reddeder). S2a'da şemaydı, okuyan
+/// ve yazan yoktu; S3b "Evet"te doğurdu ve geri almada <c>Reverting</c> yaptı, S3d nedeni, koşucuyu, <c>decide</c>'ı,
+/// <c>Shortage</c> izlemesini ve listeyi ekledi. Karar katmanı kapalıyken (<c>DecisionLayerReady</c>) prod'da adım
+/// doğmaz.</para>
 /// </summary>
 public sealed class PaymentShipmentStep
 {
@@ -97,7 +99,12 @@ public sealed class PaymentShipmentStep
     /// <summary>Açılacak dosya için önerilen Id (<c>attach-shipment</c> komutundaki gibi), FK'sız.</summary>
     public Guid? ProposedShipmentId { get; set; }
 
-    /// <summary>Yayın devredilmeden verilmiş karar: koşucu devirde uygular, yeniden sormaz.</summary>
+    /// <summary>Son kart kararı (<c>decide</c>; S3d planı Karar 13): <c>Waiting</c> adımda saklı karardır (yayın
+    /// devredilmeden verilmiş; koşucu devirde bir kez uygular, yeniden sormaz; <c>Shortage</c> kalkınca ya da yeniden
+    /// sorulunca düşer, Karar 19), <c>Bound</c>/<c>BoundNeedsDecision</c>'da uygulanmış karardır. İstisna kalansız kargolanmış
+    /// dosyadır: <c>decide</c> adımı <c>Bound</c> yapar (200 <c>shipped</c>) ama kararı bu alana yazmaz (kontrolcü notu v;
+    /// <c>ShippingStepDecisionService</c> özeti), alan önceki değerini (uygulanmış karar ya da boş) korur: uygulanmamış karar
+    /// uygulanmış okunmaz.</summary>
     public PaymentShipmentStepDecision? Decision { get; set; }
 
     /// <summary>Son karar isteğinin kimliği: yinelenen istek aynı sonucu alır.</summary>
@@ -132,9 +139,10 @@ public sealed class PaymentShipmentStepOrder
 
     public Guid LicenseId { get; set; }
 
-    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız. Boş hâlini S3d yazar; boş
-    /// bırakılabilmesi önce gelir (S3a), yoksa S3d geri alınınca önceki imaj o satırda düşerdi (spec §14). İlk okuyanı
-    /// güvenilmezlik kuralıdır (§2.1).</summary>
+    /// <summary>Siparişi kümeye getiren istek kaydı (<see cref="PaymentRequestRecord"/>), FK'sız. Boş hâlini kart seçimi
+    /// (<c>decide</c>, spec §4.6.2) yazar: seçimdeki kayıtların hiçbiri siparişi içermiyorsa. Boş bırakılabilmesi önce geldi
+    /// (S3a), yoksa S3d geri alınınca önceki imaj o satırda düşerdi (spec §14). İlk okuyanı güvenilmezlik kuralıdır
+    /// (§2.1).</summary>
     public Guid? RecordId { get; set; }
 
     /// <summary>Onay anındaki fiyat: sonradan düzeltilen siparişin ödendiği fiyat budur.</summary>
@@ -145,4 +153,9 @@ public sealed class PaymentShipmentStepOrder
     public Guid? BoundShipmentId { get; set; }
 
     public DateTimeOffset? BoundSetAt { get; set; }
+
+    /// <summary>Kartta aday olup seçilmeyen donmuş satır (spec §4.6.2): koşucu ve bağ devri bağlamaz; bağlanmadığı için etkin
+    /// tutarın <see cref="PriceAtApproval"/> kuralına girmez (S3a Karar 8e). Sütun NOT NULL DEFAULT 0 (göç
+    /// <c>BankShippingStepsS3d</c>): önceki imaj sütunu okumaz, INSERT'ini DEFAULT karşılar (§14).</summary>
+    public bool Excluded { get; set; }
 }

@@ -16,6 +16,7 @@ using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
@@ -37,6 +38,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// aday dekont varken düz "Evet", dekontun jetonu (ekranda görülen hâli, Görev 9 eki K-9a: gövdede, her sırada). Hâl ve kiracı
 /// yalıtımı, stok personeli ve olayın aktörü öbür karar uçlarıyla birlikte
 /// <see cref="PanelBankTransfersControllerTests"/>'te; yeniden değerlendirme tetiği (Karar 24) <see cref="UnmatchedReevaluationTests"/>'te.
+/// Kargo adımının doğum nedeni, olayın kargo alanları ve seçimin olaydan okunması (S3d planı Görev 5, Karar 1, 5, 6, 27)
+/// <see cref="Shipping.ShippingStepBirthTests"/>'te; buradaki iki adım testi yeni doğum kuralıyla.
 /// Tohumlar üretilir (kimlik, kullanıcı adı, telefon, özet); "enabled" hâlini sınayan her test önce kapının gerçek hâlini iddia eder.
 /// </summary>
 public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
@@ -167,7 +170,8 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     /// satırı, geri alınmış <c>Rejected</c> dahil), onaylayan kiracı ve personelde personel Id'si, müşteri asıl kayıt, hareket
     /// bağı; kargo yönergesi yazılmaz (varsayılan). Karar satırı <c>Approved</c>, ödeme, gerçek müşteri, karar anı (onayın anı),
     /// yüzey ve revizyon +1; <c>Confirmed</c> olayı aktör, personel Id'si, yüzey, hareket, ödeme, müşteri ve istek kimliğini taşır,
-    /// <c>DetailsJson</c>'ın karar ve revizyonu yeni kararınkidir (öbür anahtarları Görev 8'in testlerinde, Karar 26).</summary>
+    /// <c>DetailsJson</c>'ın karar ve revizyonu yeni kararınkidir (öbür anahtarları Görev 8'in testlerinde, Karar 26).
+    /// <c>OrderSetReliable</c> insanın seçtiği kümenin değeridir (S3d planı Karar 5; S3b'de boştu): istek seçilmedi ⇒ false.</summary>
     [Fact]
     public async Task Evet_banka_satirini_tasarimin_alanlariyla_yazar()
     {
@@ -235,7 +239,7 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             RequestId = (Guid?)requestId,
             ReasonCode = (string?)null,
             WouldAutoApprove = (bool?)null,
-            OrderSetReliable = (bool?)null,
+            OrderSetReliable = (bool?)false,
         });
         DecisionDetails(confirmed).Should().Be(("approved", 2));
 
@@ -590,9 +594,11 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (await VersionsAsync(untouched)).Should().Equal(new[] { 2 });
     }
 
-    /// <summary>Kümesiz onay (tasarım §4.2, §4.6.1-2/3; S3b planı Karar 8, 25): istek seçilmeden ya da yalnız <c>cumulative</c> kayıt
-    /// seçilerek verilen "Evet" tahsis yazmaz ve jeton artırmaz (birim yalnız <c>session:</c>); onaylanan müşteriye tek, siparişsiz
-    /// <c>Waiting</c> adım yazılır: nedeni ve kararı boş, deneme sayısı 0, sıradaki deneme, doğuş ve hâl anı onayın anı.</summary>
+    /// <summary>Kümesiz onay (tasarım §4.2, §4.6.1-2/3; S3b planı Karar 8, 25; S3d planı Görev 5, Karar 5): istek seçilmeden ya da
+    /// yalnız <c>cumulative</c> kayıt seçilerek verilen "Evet" tahsis yazmaz ve jeton artırmaz (birim yalnız <c>session:</c>);
+    /// onaylanan müşteriye tek, siparişsiz adım yazılır. Sunucu hangi siparişin ödendiğini bilemez: adım
+    /// <c>NeedsDecision(OrderSetUnknown)</c> doğar (S3d'de değişen: S3b'de nedensiz <c>Waiting</c>), kararı boş, deneme sayısı 0,
+    /// sıradaki deneme boş (koşucu karar bekleyen adımı almaz), doğuş ve hâl anı onayın anı.</summary>
     [Fact]
     public async Task Istek_secilmeden_ve_cumulative_secimde_tahsis_yok_siparissiz_adim()
     {
@@ -629,27 +635,33 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             {
                 LicenseId = license,
                 CustomerKey = customer.ToString("N"),
-                State = PaymentShipmentStepState.Waiting,
-                Reason = (PaymentShipmentStepReason?)null,
+                State = PaymentShipmentStepState.NeedsDecision,
+                Reason = (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown,
                 Decision = (PaymentShipmentStepDecision?)null,
                 ProposedShipmentId = (Guid?)null,
                 LastRequestId = (Guid?)null,
                 Attempts = 0,
-                NextAttemptAt = (DateTimeOffset?)confirmed.CreatedAt,
+                NextAttemptAt = (DateTimeOffset?)null,
                 CreatedAt = confirmed.CreatedAt,
                 StateChangedAt = confirmed.CreatedAt,
             }, why);
             step.Orders.Should().BeEmpty(why);
-            ConfirmDetailsOf(confirmed).Expectations.Should().Equal(expectations, why);
+            var details = ConfirmDetailsOf(confirmed);
+            details.Expectations.Should().Equal(expectations, why);
+            (details.ShippingReason, details.Difference, confirmed.OrderSetReliable)
+                .Should().Be(("ordersetunknown", (decimal?)null, (bool?)false), why);
+            details.Shrunk.Should().BeEmpty(why);
         }
         (await VersionsAsync(lease, cumulative)).Should().Equal(new[] { 1, 1 }, "birim yok, jeton artmaz");
     }
 
-    /// <summary>Kargo adımı (tasarım §4.6.1-1/2, §4.6.3; S3b planı Karar 25): ödeme × müşteri satırı başına bir <c>Waiting</c> adım;
-    /// aynı kişinin IG ve TT satırının siparişleri iki adım. Donmuş küme seçilen kira kayıtlarının güncel kümesi: kişide kalan, toplama
-    /// giren sipariş; iptal edilen ve kişiden çıkan (başka kişinin) sipariş yok. Kopyanın Id'siyle saklanmış sipariş asıl kaydın adımına
-    /// girer (ikinci adım doğmaz). Satırın <c>RecordId</c>'si siparişi içeren seçilenlerin en yenisi, <c>PriceAtApproval</c> onay
-    /// anındaki (istekten sonra düzeltilmiş) fiyat.</summary>
+    /// <summary>Kargo adımı (tasarım §4.6.1-1/2, §4.6.3; S3b planı Karar 25; S3d planı Görev 5, Karar 5): ödeme × müşteri satırı
+    /// başına bir adım; aynı kişinin IG ve TT satırının siparişleri iki adım. Donmuş küme seçilen kira kayıtlarının güncel kümesi: kişide
+    /// kalan, toplama giren sipariş; iptal edilen ve kişiden çıkan (başka kişinin) sipariş yok. Kopyanın Id'siyle saklanmış sipariş asıl
+    /// kaydın adımına girer (ikinci adım doğmaz). Satırın <c>RecordId</c>'si siparişi içeren seçilenlerin en yenisi,
+    /// <c>PriceAtApproval</c> onay anındaki (istekten sonra düzeltilmiş) fiyat. Küme iptalden başka yolla da değişti (kişiden iptalsiz
+    /// çıkan sipariş, 100→95 fiyat düzeltmesi): kayıt H1 de H2 de değil, iki adım da aynı nedenle <c>NeedsDecision(OrdersChanged)</c>
+    /// doğar, sıradaki deneme boş (S3d'de değişen: S3b'de nedensiz <c>Waiting</c>); donmuş satırlar aynı.</summary>
     [Fact]
     public async Task Kargo_adimi_musteri_satiri_basina_donmus_kume()
     {
@@ -689,8 +701,11 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         steps.Select(s => s.CustomerKey).Should().BeEquivalentTo(new[] { ig.ToString("N"), tt.ToString("N") },
             "IG ve TT satırı iki adım; kopyanın siparişi ikinci adım doğurmaz");
         foreach (var step in steps)
-            (step.State, step.Reason, step.NextAttemptAt, step.LicenseId).Should().Be((PaymentShipmentStepState.Waiting,
-                (PaymentShipmentStepReason?)null, (DateTimeOffset?)confirmed.CreatedAt, license), step.CustomerKey);
+            (step.State, step.Reason, step.NextAttemptAt, step.LicenseId, step.CreatedAt).Should().Be((
+                PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrdersChanged,
+                (DateTimeOffset?)null, license, confirmed.CreatedAt), step.CustomerKey);
+        (ConfirmDetailsOf(confirmed).ShippingReason, confirmed.OrderSetReliable)
+            .Should().Be(("orderschanged", (bool?)false), "olay adımların nedenini ve seçilen kümenin değerini taşır");
         steps.Single(s => s.CustomerKey == ig.ToString("N")).Orders
             .Select(o => (o.OrderId, o.RecordId, o.PriceAtApproval, o.LicenseId, o.BoundShipmentId, o.BoundSetAt))
             .Should().BeEquivalentTo(new[]
@@ -1055,6 +1070,50 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         (await EventsAsync(late.Id)).Should().BeEmpty();
     }
 
+    /// <summary>Kargo koşucusunun commit sonrası tetiği (tasarım §4.6.1-4; S3d planı Görev 7, Karar 7): "Evet"in nedensiz
+    /// (<c>Waiting</c>) adımları commit'ten sonra tek Hangfire işine (<c>PaymentShipmentStepJob.RunStepsAsync</c>, adım Id'leriyle)
+    /// kuyruklanır: kişinin IG ve TT satırının iki adımı tek işte. Yinelenen istek (aynı <c>requestId</c>, ilk yanıt) yeniden kuyruğa
+    /// almaz; karar bekleyen adım (<c>NeedsDecision</c>: istek seçilmedi, <c>OrderSetUnknown</c>) koşucuya gitmez.</summary>
+    [Fact]
+    public async Task Evet_commit_sonrasi_nedensiz_adimlari_kuyruga_alir_yinelenen_istekte_ve_NeedsDecisionda_almaz()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var now = DateTimeOffset.UtcNow;
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = await AddCustomerAsync(license, "instagram", c => c.GroupId = group);
+        var tt = await AddCustomerAsync(license, "tiktok", c => c.GroupId = group);
+        var stream = await AddStreamAsync(license, now.AddHours(-6));
+        var igOrder = await AddOrderAsync(license, ig, stream, 100m);
+        var ttOrder = await AddOrderAsync(license, tt, stream, 150m);
+        var lease = await AddRecordAsync(license, ig, SessionScope(stream), [igOrder, ttOrder], now.AddHours(-5), members: [ig, tt]);
+        var tx = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2), 250m);
+        var requestId = Guid.NewGuid();
+        var body = ConfirmBody(ig, 1, requestId, requests: [new RecordToken(lease, 1)]);
+
+        var first = await ConfirmOkAsync(tenant.Client, tx.Id, body);
+
+        var payment = (await BankPaymentsAsync(tx.Id)).Should().ContainSingle().Subject;
+        var steps = await StepsAsync(payment.Id);
+        steps.Select(s => (s.State, s.Reason)).Should().Equal(
+            new[] { (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null),
+                (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null) },
+            "ön koşul: IG ve TT satırının iki nedensiz adımı");
+        var ids = steps.Select(s => s.Id).ToList();
+        StepRuns(ids).Should().ContainSingle("commit'ten sonra tek iş").Which.Should().BeEquivalentTo(ids, "adımların ikisi de işte");
+
+        (await ConfirmOkAsync(tenant.Client, tx.Id, body)).Should().Be(first, "yinelenen istek ilk yanıtı alır");
+        StepRuns(ids).Should().ContainSingle("yinelenen istek yeniden kuyruğa almaz");
+
+        var unselected = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
+        await ConfirmOkAsync(tenant.Client, unselected.Id, ConfirmBody(ig, 1));
+        var asking = (await StepsAsync((await BankPaymentsAsync(unselected.Id)).Single().Id)).Should().ContainSingle().Subject;
+        (asking.State, asking.Reason).Should().Be(
+            (PaymentShipmentStepState.NeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.OrderSetUnknown), "ön koşul");
+        StepRuns([asking.Id]).Should().BeEmpty("karar bekleyen adım koşucuya gitmez");
+    }
+
     /// <summary>"Bu dekontu onayla" (tasarım §4.4 "Evet" sayfası; S3b planı Görev 9, Karar 10, 2, 26): bekleyen aday dekont için yeni
     /// satır yazılmaz. Dekont onaylanır (<c>BankHuman</c>, onayın anı, onaylayan kiracı; personelde personel) ve harekete bağlanır;
     /// müşterisine (türetme kuralının alanı; burada kişinin TT satırı) dokunulmaz. Karar satırı <c>Approved</c>, ödemesi dekont,
@@ -1309,11 +1368,15 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             PaymentId = (Guid?)receipt.Id,
             WpfCustomerId = (Guid?)customer,
             ExpectationId = (Guid?)null,
-        });
+            OrderSetReliable = (bool?)null,
+        }, "seçim ve kargo adımı yok: OrderSetReliable boş (S3d Karar 5'in değeri yalnız adım doğuran Evet'te)");
         var details = ConfirmDetailsOf(confirmed);
         (details.Decision, details.Revision, details.Kind).Should().Be(("closedbyreceipt", 2, "receipt-link"));
         details.Expectations.Should().BeEmpty();
         (details.MemoryId, details.LearnedFrom).Should().Be(((Guid?)bond.Id, (string?)null));
+        (details.ShippingReason, details.Shrunk, details.Difference).Should().Be(
+            ((string?)null, (IReadOnlyList<(Guid Id, decimal Amount, int Dropped)>?)null, (decimal?)null),
+            "kargo adımı yok: kargo alanları boş yazılır (S3d Karar 27)");
 
         // Aynı requestId'nin tekrarı (WPF'in dayanıklılık katmanı; Karar 5): ilk yanıt olayın "closedbyreceipt"inden, hiçbir şey
         // yazılmaz. Olaydan okunamasaydı satırın revizyonu (2) istekte (1) tutmaz, satır Awaiting değil: 409 already-decided.
@@ -1953,6 +2016,20 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
                + monitoring.EnqueuedJobs("default", 0, 1000).Count(j => ForPayment(j.Value.Job));
     }
 
+    /// <summary>Kuyruktaki kargo koşucusu işlerinin (<c>PaymentShipmentStepJob.RunStepsAsync</c>) adım Id'leri: verilen adımlardan
+    /// birini taşıyanlar, iş başına bir dizi.</summary>
+    private List<Guid[]> StepRuns(IReadOnlyCollection<Guid> stepIds)
+    {
+        var monitoring = _factory.Services.GetRequiredService<JobStorage>().GetMonitoringApi();
+        return monitoring.EnqueuedJobs("default", 0, 1000)
+            .Select(j => j.Value.Job)
+            .Where(job => job is not null && job.Type == typeof(PaymentShipmentStepJob)
+                          && job.Method.Name == nameof(PaymentShipmentStepJob.RunStepsAsync))
+            .Select(job => (Guid[])job.Args[0])
+            .Where(ids => ids.Any(stepIds.Contains))
+            .ToList();
+    }
+
     private async Task<Guid> AddStreamAsync(Guid license, DateTimeOffset startedAt)
     {
         var id = Guid.NewGuid();
@@ -2246,15 +2323,20 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         return (details.Decision, details.Revision);
     }
 
-    /// <summary><c>Confirmed</c> olayının <c>DetailsJson</c>'ı (S3b planı Karar 26): anahtarlar telin sırasıyla sabit; karar, revizyon,
-    /// tür, <c>reeval</c>, çift ve önceki kaynağı, seçilen kayıtlar (Id, okunan sürüm, tahsis edilen tutar) ve havalenin tutarı.</summary>
+    /// <summary><c>Confirmed</c> olayının <c>DetailsJson</c>'ı (S3b planı Karar 26; S3d planı Karar 27): anahtarlar telin sırasıyla
+    /// sabit; karar, revizyon, tür, <c>reeval</c>, çift ve önceki kaynağı, seçilen kayıtlar (Id, okunan sürüm, tahsis edilen tutar),
+    /// havalenin tutarı ve kargo alanları (doğum nedeni küçük harf, kendiliğinden bağlanan küçülmüş kayıtlar, fazla ödemeli
+    /// <c>OrdersChanged</c>'ın farkı; boşlar da yazılır). Kargo alanlarının kuralı <see cref="Shipping.ShippingStepBirthTests"/>'te.</summary>
     private static ConfirmEventDetails ConfirmDetailsOf(BankDecisionEvent e)
     {
         using var document = JsonDocument.Parse(e.DetailsJson!);
         var root = document.RootElement;
         root.EnumerateObject().Select(p => p.Name).Should().Equal(
-            "decision", "decisionRevision", "kind", "reeval", "memoryId", "learnedFrom", "expectations", "amount");
+            "decision", "decisionRevision", "kind", "reeval", "memoryId", "learnedFrom", "expectations", "amount",
+            "shippingReason", "shrunk", "difference");
         static Guid? GuidOrNull(JsonElement x) => x.ValueKind == JsonValueKind.Null ? null : x.GetGuid();
+        var shrunk = root.GetProperty("shrunk");
+        var difference = root.GetProperty("difference");
         return new ConfirmEventDetails(
             root.GetProperty("decision").GetString(),
             root.GetProperty("decisionRevision").GetInt32(),
@@ -2265,7 +2347,15 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
             root.GetProperty("expectations").EnumerateArray()
                 .Select(x => (x.GetProperty("id").GetGuid(), x.GetProperty("version").GetInt32(), x.GetProperty("amount").GetDecimal()))
                 .ToList(),
-            root.GetProperty("amount").GetDecimal());
+            root.GetProperty("amount").GetDecimal(),
+            root.GetProperty("shippingReason").GetString(),
+            shrunk.ValueKind == JsonValueKind.Null
+                ? null
+                : shrunk.EnumerateArray()
+                    .Select(x => (x.GetProperty("id").GetGuid(), x.GetProperty("amount").GetDecimal(),
+                        x.GetProperty("dropped").GetInt32()))
+                    .ToList(),
+            difference.ValueKind == JsonValueKind.Null ? null : difference.GetDecimal());
     }
 
     private sealed record ConfirmEventDetails(
@@ -2276,7 +2366,10 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
         Guid? MemoryId,
         string? LearnedFrom,
         IReadOnlyList<(Guid Id, int Version, decimal Amount)> Expectations,
-        decimal Amount);
+        decimal Amount,
+        string? ShippingReason,
+        IReadOnlyList<(Guid Id, decimal Amount, int Dropped)>? Shrunk,
+        decimal? Difference);
 
     private static async Task<string?> TitleAsync(HttpResponseMessage resp)
     {

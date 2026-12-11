@@ -51,7 +51,8 @@ public sealed class BankDecisionEvent
     public bool? WouldAutoApprove { get; set; }
 
     /// <summary>İlk değerlendirmede: varsayılan seçimin sipariş kümesi kargoya sunucuda bağlanabilir mi (ölçüm, spec
-    /// §11.4).</summary>
+    /// §11.4). Adım doğuran "Evet"te (<c>Confirmed</c>): insanın seçtiği kümenin değeri (S3d planı Karar 5; S3c'nin ölçümü
+    /// ikisini ayrı sayar); öbür insan kararlarında boş.</summary>
     public bool? OrderSetReliable { get; set; }
 
     /// <summary>Müşteri (<see cref="WpfCustomerProjection"/>); ilk değerlendirmede kuralın seçeceği.</summary>

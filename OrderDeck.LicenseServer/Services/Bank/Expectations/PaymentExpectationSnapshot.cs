@@ -3,8 +3,11 @@ using OrderDeck.LicenseServer.Domain;
 namespace OrderDeck.LicenseServer.Services.Bank.Expectations;
 
 // Beklenti çekirdeğinin (PaymentExpectationMath) girdisi: okuyucunun veritabanından okuyup doldurduğu, veritabanından bağımsız
-// anlık görüntü (banka havalesi spec'i 2026-10-10 §2.1, §4.6.1-2). Çekirdek saf kalır; okuyucu (S3a planı Görev 6) ve S3d
-// aynı görüntüyü kurar. Tahsis kuralının birimi (AllocationUnit, §4.2) bu görüntüden kurulur (S3b planı Görev 6).
+// anlık görüntü (banka havalesi spec'i 2026-10-10 §2.1, §4.6.1-2). Çekirdek saf kalır; görüntüyü okuyucu kurar (S3a planı
+// Görev 6). S3d ayrı görüntü kurmadı: kargo adımı okuyucudan okur, adım satırlarını bindirmeyle (ExpectationStepOverlay) verir;
+// ShortageTracker yazımın tahsis farkını çekirdeğin Remaining'ine ekler; devirde yeniden sormanın ücret tavanı (CeilingsAsync)
+// etkin tutarın üst sınırını kendisi kurar ve Remaining'e etkin tutar yerine onu verir. Tahsis kuralının birimi (AllocationUnit,
+// §4.2) bu görüntüden kurulur (S3b planı Görev 6).
 
 /// <summary>
 /// Bir ödeme isteği kaydı (<see cref="PaymentRequestRecord"/>), yani beklenti (spec §2.1).
@@ -88,7 +91,8 @@ public sealed record ExpectationAllocation(
 /// <summary>Kargo adımının donmuş ya da kart seçimiyle yazılmış siparişi (<see cref="PaymentShipmentStepOrder"/>,
 /// §4.6.3).</summary>
 /// <param name="OrderId">Sipariş.</param>
-/// <param name="RecordId">Adımın seçtiği kayıt; boş: kart seçimi (S3d).</param>
+/// <param name="RecordId">Adımın seçtiği kayıt; boş: kart seçimi (S3d'nin <c>decide</c>'ı, seçimdeki kayıtların hiçbiri
+/// siparişi içermiyorsa boş yazar).</param>
 /// <param name="PriceAtApproval">Onay (ya da kartta karar) anındaki fiyat.</param>
 /// <param name="BoundShipmentId">Adımın kurduğu kargo bağı.</param>
 /// <param name="BoundSetAt">Adımın kurduğu bağın damgası.</param>

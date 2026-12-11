@@ -75,7 +75,8 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
 
     private static ToggleArgs Disable(SalesCommandTestKit kit) => new(Enable: false, kit.LicenseId, Apply: true);
 
-    /// <summary>CLI'ın kendi bağlamı (<c>RunAsync(string[])</c> gibi doğrudan <c>UseSqlServer</c>), isteğe bağlı kancayla.</summary>
+    /// <summary>CLI'ın kendi bağlamı (<c>RunAsync(string[])</c> gibi doğrudan <c>UseSqlServer</c>), isteğe bağlı kancayla.
+    /// <c>OrderDeck:Bank:MinClientVersion</c> geçerli bir sürüm (B-W1'in yerine; S3d'nin üçüncü koşulu tutar).</summary>
     private async Task<(int Exit, string Output, string Error)> RunAsync(ToggleArgs args, IInterceptor? hook = null)
     {
         var builder = new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs);
@@ -84,7 +85,8 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
         var output = new StringWriter();
         var error = new StringWriter();
         var exit = args.Enable
-            ? await BankQuestionsCommand.RunEnableAsync(db, args, decisionLayerReady: true, output, error, default)
+            ? await BankQuestionsCommand.RunEnableAsync(
+                db, args, decisionLayerReady: true, bankMinClientVersion: "0.9.20", output, error, default)
             : await BankQuestionsCommand.RunDisableAsync(db, args, output, error, default);
         return (exit, output.ToString(), error.ToString());
     }
@@ -127,6 +129,7 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
             "Koşul 2 — karar katmanı bu sürümde: TUTUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             "Sonuç: bütün koşullar tutuyor",
             $"UYGULANDI: havale soruları açık, BankQuestionsSince={U(since.Value)}");
@@ -171,6 +174,7 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
             "Koşul 2 — karar katmanı bu sürümde: TUTUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             $"BankQuestionsSince: {U(first)}, korunur; otomatik onay bayrağı: kapalı",
             "Sonuç: bütün koşullar tutuyor",
             $"UYGULANDI: havale soruları açık, BankQuestionsSince={U(first)}");
@@ -197,6 +201,7 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
             "Koşul 2 — karar katmanı bu sürümde: TUTUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             "Sonuç: bütün koşullar tutuyor");
         (await FlagsAsync(kit)).Should().Be((true, (DateTimeOffset?)rival, false), "rakibin yazdığı değer korunur");
@@ -219,6 +224,7 @@ public sealed class BankQuestionsCommandRelationalTests : IAsyncLifetime
             $"Lisans: {kit.LicenseId}",
             "Koşul 1 — satış senkronu modu On: TUTUYOR (On)",
             "Koşul 2 — karar katmanı bu sürümde: TUTUYOR",
+            "Koşul 3 — Bank:MinClientVersion tanımlı: TUTUYOR (0.9.20)",
             "BankQuestionsSince: boş, açılışta yazılacak; otomatik onay bayrağı: kapalı",
             "Sonuç: bütün koşullar tutuyor");
         (await FlagsAsync(kit)).Should().Be((false, (DateTimeOffset?)null, false));

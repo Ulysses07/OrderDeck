@@ -171,7 +171,9 @@ internal static class BankExpectationsS3aMigrationScenario
                     (after.OrderA, (decimal?)null), (after.OrderB, (decimal?)null),
                 ]);
 
-            (await read.PaymentShipmentStepOrders.AsNoTracking().Where(o => o.LicenseId == license).ToListAsync())
+            // Yalnız gereken sütunlar: veritabanı S3a'da durur, tam varlık sonraki göçün (S3d) Excluded'ını seçip düşerdi.
+            (await read.PaymentShipmentStepOrders.AsNoTracking().Where(o => o.LicenseId == license)
+                    .Select(o => new { o.OrderId, o.RecordId }).ToListAsync())
                 .Select(o => (o.OrderId, o.RecordId)).Should().BeEquivalentTo(
                 [
                     (before.StepOrder, (Guid?)before.Record), (after.StepOrder, (Guid?)after.Record), (unbound, (Guid?)null),

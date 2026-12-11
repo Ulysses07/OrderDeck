@@ -51,6 +51,7 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
         _factory.Barrier.Disarm();
         _factory.Queries.Disarm();
         _factory.NonQueries.Disarm();
+        _factory.Release.Disarm();
         _kit.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
@@ -516,6 +517,10 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
 
         public Func<Task>? Before { get; set; }
 
+        /// <summary>Kancayı son tetikleyen kaydın bağlamı (gövdeden önce yazılır): kilit yarışında kilidi tutan işlemin bağlamıdır,
+        /// gövde onun commit'ine bırakma yoklaması kurar (<see cref="LockReleaseProbe"/>).</summary>
+        public DbContext? Saving { get; private set; }
+
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
@@ -523,6 +528,7 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
             {
                 Before = null;
                 _running = true;
+                Saving = eventData.Context;
                 try { await hook(); }
                 finally { _running = false; }
             }
@@ -621,12 +627,14 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
 
         public NonQueryHook NonQueries { get; } = new();
 
+        public LockReleaseProbe Release { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
-            opt.AddInterceptors(Hook, Barrier, Queries, NonQueries);
+            opt.AddInterceptors(Hook, Barrier, Queries, NonQueries, Release);
     }
 }

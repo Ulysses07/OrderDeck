@@ -10,6 +10,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Payments;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
@@ -29,7 +30,8 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// kilidinde bekler, "Aynı ödeme" olaylarını commit'ten sonra okur ve dekontu açar (geri almanın <c>UPDLOCK</c>'unu bu sıra
 /// kanıtlar); geri alma önce ⇒ "Aynı" 409 <c>stale</c>.
 /// (4) Geri alınan "Evet" dekontunun adımı <c>Reverting</c>'te beklerken aynı dekonta yeniden "Evet" yeni adım yazar (filtreli tekil
-/// <c>UX_PaymentShipmentSteps_Open</c>). (5) Geri almadan sonra başka müşteriye onayın banka satırı <c>bank:{tx:N}:2</c> gerçek tekil
+/// <c>UX_PaymentShipmentSteps_Open</c>); tetiğin işi yalnız yeni adımla koşsa da koşucu önce eski adımı işler, bağ yeni adıma geçer
+/// (S3d planı Görev 8). (5) Geri almadan sonra başka müşteriye onayın banka satırı <c>bank:{tx:N}:2</c> gerçek tekil
 /// indeksten geçer. (6) Geri alınmış havale dekont onayıyla kapanmaz (bağdaştırıcı karar katmanındaki hareketi aday saymaz;
 /// <see cref="PanelBankTransferDecisionConcurrencyTests"/>'in "Hayır" ikizi). (7) Geri alma ile saklama işinin 180. gün silmesi
 /// (S3b planı Görev 13, Karar 15), iki sırada: silme önce ⇒ ilk deneme jetonda düşer, ikinci deneme hareketsiz ödeme yolunda; geri
@@ -259,39 +261,94 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
         }
     }
 
-    /// <summary>(4) Geri alınan "Evet" dekontunun adımı <c>Reverting</c>'te beklerken (koşucu bağı henüz çözmedi, S3d) aynı dekonta yeniden
-    /// "Bu dekontu onayla": aynı ödeme ve müşteri satırına yeni <c>Waiting</c> adım yazılır. Tekil adım indeksi
-    /// (<c>UX_PaymentShipmentSteps_Open</c>) <c>Reverting</c>'i süzer: geri alma adımı gerçekten <c>Reverting</c> yazmasaydı yeni adım
-    /// 2601 ile düşer, "Evet" 409 <c>stale</c> alırdı.</summary>
+    /// <summary>(4) Geri alınan "Evet" dekontunun adımı <c>Reverting</c>'te beklerken aynı dekonta yeniden "Bu dekontu onayla": aynı ödeme
+    /// ve müşteri satırına yeni açık adım yazılır. Tekil adım indeksi (<c>UX_PaymentShipmentSteps_Open</c>) <c>Reverting</c>'i süzer, açık
+    /// adımı süzmez: geri alma adımı gerçekten <c>Reverting</c> yazmasaydı yeni adım 2601 ile düşer, "Evet" 409 <c>stale</c> alırdı.
+    /// S3d planı Görev 8 genişletir (tasarım §4.6.1-4 "aynı müşteride önce <c>Reverting</c>"): istek seçilmiş onay nedensiz doğar, koşucu
+    /// bağlar; geri almadan sonra eski adımın koşusu kilit zaman aşımıyla ertelenmiştir (düşen koşunun izi tohumlanır: deneme 1, sıradaki
+    /// deneme 4 dk sonra, vadesi gelmemiş) ve dekont yeniden onaylanır. Commit sonrası tetiğin işi yalnız yeni adımın Id'siyle koşar
+    /// (<see cref="PaymentShipmentStepJob.RunStepsAsync"/>, DI kapsamından): koşucu önce aynı asıl müşterinin eski adımını ayrı işlemde
+    /// işler, bağ yeni adıma geçer (sipariş aynı dosyada, damgası aynı); yeni adım <c>NothingToBind</c>'e düşmeden kendi bağıyla
+    /// <c>Bound</c>.</summary>
     [Fact]
     public async Task Reverting_surerken_ayni_dekonta_Evet_yeni_adim()
     {
         await RcsiShouldBeOnAsync();
         var s = await SeedAsync();
         var now = DateTimeOffset.UtcNow;
+        var stream = await AddStreamAsync(s.LicenseId, now.AddHours(-8));
+        var order = await AddOrderAsync(s.LicenseId, s.Customer, stream, 450m);
+        var record = await AddLeaseAsync(s.LicenseId, s.Customer, stream, [order], now.AddHours(-7));
+        await using (var db = NewDb())
+        {
+            // Koşucunun bağlayabileceği küme: mod On, yayın devredilmiş, siparişin kaynağı bilinen.
+            var license = await db.Licenses.SingleAsync(l => l.Id == s.LicenseId);
+            license.SalesSyncMode = SalesSyncMode.On;
+            license.SalesSyncModeChangedAt = now.AddDays(-1);
+            var session = await db.StreamSessions.SingleAsync(x => x.Id == stream);
+            session.EndedAt = session.ReleasedAt = now.AddHours(-6);
+            session.OwnerReplicaId = Guid.NewGuid();
+            (await db.Orders.SingleAsync(o => o.Id == order)).OriginReplicaId = session.OwnerReplicaId;
+            await db.SaveChangesAsync();
+        }
         var tx = await AddAwaitingAsync(s.LicenseId, now.AddHours(-2), 450m, s.Customer);
         var receipt = await AddReceiptAsync(s.LicenseId, s.Customer, PaymentStatus.Pending, 450m, now.AddHours(-3));
         await using (var db = NewDb())
-            (await ConfirmAsync(db, s, tx, s.Customer, receipt: receipt.Id, receiptStatus: PaymentStatus.Pending)).Kind
-                .Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Bu dekontu onayla");
+            (await ConfirmAsync(db, s, tx, s.Customer, requests: [new RecordToken(record, 1)], receipt: receipt.Id,
+                receiptStatus: PaymentStatus.Pending)).Kind.Should().Be(BankDecisionReplyKind.Ok, "ön koşul: Bu dekontu onayla");
         var firstStep = (await StepsAsync(receipt.Id)).Single();
+        (firstStep.State, firstStep.Reason).Should().Be((PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null),
+            "ön koşul: istek seçildi, nedensiz");
+        using (var scope = _factory.Services.CreateScope())
+            (await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(firstStep.Id, CancellationToken.None))
+                .Should().Be(StepRunOutcome.Bound, "ön koşul: koşucu bağladı");
+        var bound = await OrderAsync(order);
+        bound.ShipmentId.Should().NotBeNull("ön koşul");
         await using (var db = NewDb())
             (await RevertAsync(db, s, tx, revision: 2)).Kind.Should().Be(BankDecisionReplyKind.Ok);
         (await StepsAsync(receipt.Id)).Single().State.Should().Be(PaymentShipmentStepState.Reverting, "ön koşul");
         (await PaymentAsync(receipt.Id)).Status.Should().Be(PaymentStatus.Pending, "ön koşul: dekont incelemeye döndü");
+        await using (var db = NewDb())
+        {
+            // Eski adımın koşusu kilit zaman aşımıyla düştü: deneme sayısı yazıldı, sıradaki deneme 4 dk sonra (vadesi gelmedi).
+            var deferred = await db.PaymentShipmentSteps.SingleAsync(x => x.Id == firstStep.Id);
+            deferred.Attempts = 1;
+            deferred.NextAttemptAt = DateTimeOffset.UtcNow + PaymentShipmentStepRunner.RetryDelay;
+            deferred.Version++;
+            await db.SaveChangesAsync();
+        }
 
         BankDecisionReply again;
         await using (var db = NewDb())
-            again = await ConfirmAsync(db, s, tx, s.Customer, revision: 3, receipt: receipt.Id, receiptStatus: PaymentStatus.Pending);
+            again = await ConfirmAsync(db, s, tx, s.Customer, revision: 3, requests: [new RecordToken(record, await VersionAsync(record))],
+                receipt: receipt.Id, receiptStatus: PaymentStatus.Pending);
 
         again.Kind.Should().Be(BankDecisionReplyKind.Ok, "Reverting adım tekil indekse takılmaz");
         var steps = await StepsAsync(receipt.Id);
         steps.Should().HaveCount(2);
         steps.Single(x => x.Id == firstStep.Id).State.Should().Be(PaymentShipmentStepState.Reverting, "eski adım bekler");
         var fresh = steps.Single(x => x.Id != firstStep.Id);
-        (fresh.State, fresh.PaymentId, fresh.CustomerKey).Should().Be(
-            (PaymentShipmentStepState.Waiting, receipt.Id, firstStep.CustomerKey), "aynı ödeme ve müşteri satırına yeni adım");
+        (fresh.State, fresh.Reason, fresh.PaymentId, fresh.CustomerKey).Should().Be(
+            (PaymentShipmentStepState.Waiting, (PaymentShipmentStepReason?)null, receipt.Id, firstStep.CustomerKey),
+            "aynı ödeme ve müşteri satırına yeni açık adım (eski adımın bağı sayılmaz, küme değişmemiş)");
         (await PaymentAsync(receipt.Id)).Status.Should().Be(PaymentStatus.Approved);
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepJob>().RunStepsAsync([fresh.Id], CancellationToken.None);
+
+        var after = await StepsAsync(receipt.Id);
+        after.Single(x => x.Id == firstStep.Id).State.Should().Be(PaymentShipmentStepState.Closed,
+            "koşucu önce aynı müşterinin Reverting adımını işledi");
+        var freshAfter = after.Single(x => x.Id == fresh.Id);
+        (freshAfter.State, freshAfter.Reason).Should().Be((PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null),
+            "yeni adım NothingToBind'e düşmedi");
+        (await OrderAsync(order)).Should().BeEquivalentTo(new { bound.ShipmentId, bound.ShipmentSetAt },
+            "bağ çözülmedi, yeni adıma geçti");
+        await using (var db = NewDb())
+            (await db.PaymentShipmentStepOrders.AsNoTracking().SingleAsync(o => o.StepId == fresh.Id)).Should().BeEquivalentTo(new
+            {
+                BoundShipmentId = bound.ShipmentId, BoundSetAt = bound.ShipmentSetAt,
+            }, "yeni adımın satırı devredilen bağı taşır");
     }
 
     /// <summary>(5) Geri almadan sonra başka müşteriye onay (tasarım §2.3, §11.2): geri alınmış banka satırı <c>Rejected</c> kalır ve
@@ -778,6 +835,12 @@ public sealed class PanelBankTransferRevertConcurrencyTests : IAsyncLifetime
     {
         await using var db = NewDb();
         return await db.Payments.AsNoTracking().SingleAsync(p => p.Id == paymentId);
+    }
+
+    private async Task<Order> OrderAsync(Guid orderId)
+    {
+        await using var db = NewDb();
+        return await db.Orders.AsNoTracking().SingleAsync(o => o.Id == orderId);
     }
 
     private async Task<PaymentMatch> RowAsync(Guid txId)

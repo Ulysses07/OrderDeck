@@ -153,6 +153,13 @@ OrderDeck__Bank__HashKey=
 # Havale onayı: ödeme isteğinin ömrü (gün) ve banka verisinin bayatlık eşiği (dakika).
 # OrderDeck__Bank__ExpectationTtlDays=14
 # OrderDeck__Bank__StaleFeedAfterMinutes=120
+# Havale soruları: B-W1'in (kargo kararı kartını ve "Elle gir" seçim listesini
+# taşıyan ilk Velopack sürümü) numarası. Boşken `bank-questions enable --apply`
+# reddeder (koşul 3). Havale soruları bir kez açılmış lisansta bundan eski WPF'in
+# "Elle gir"i (attach-shipment) 409 client-update-required alır; satır sonradan
+# boşaltılırsa o lisansta bütün "Elle gir"ler 409 döner (kapalı-hata, Error logu).
+# B-W1 yayımlanıp üç PC güncellenince sürümü yaz ve `docker compose up -d license-server`.
+# OrderDeck__Bank__MinClientVersion=
 # Veri sorumlusu kapısı (KVKK K-3): yazılmazsa "true" (fail-closed). Yalnız pilot
 # geçişinde, geçici olarak; aşağıda "Veri sorumlusu kapısı".
 # Obifin__RequireDataControllerProfile=false
@@ -760,6 +767,38 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > o imajın eşleştiricisi özetin tek bağını okur (`FirstOrDefault`), çok bağlı
 > özette rastgele bir müşteriye IBAN önerisi yapar.
 
+> **UYARI — Banka Faz 2 S3d tabanı (kargo adımı, koşucu, karar ve sipariş
+> seçimi, spec 2026-10-10 §4.6, §14, §15).** S3d göçü
+> (`BankShippingStepsS3d`) yalnız `PaymentShipmentStepOrders.Excluded`'ı
+> (NOT NULL DEFAULT 0) ekler. Otomatik geri alma (yukarıdaki workflow) önceki
+> imajı çalıştırır, göç kalır; göçün `Down`'u kullanılmaz.
+>
+> Pencerede önceki imaj:
+> - `Excluded`'ı bilmez (INSERT'ini DEFAULT karşılar), boş `RecordId`'li
+>   satırı okur.
+> - Koşucusu yoktur: adımlar bekler, bağ ve çözme durur.
+> - Kargo kararının geri çevrilmesi de durur (soru 8 = 2): `Reverting` adım
+>   bekler, dosya kararın hâlinde kalır, geri alma yanıtı kargo alanlarını
+>   S3b'nin yer tutucusuyla döner. S3d dönünce koşucu olaydaki kayıtlarla (göç
+>   yok) dokunulmamış dosyanın kararını yine geri çevirir; pencerede verilen
+>   insan kararı `CommandedAt` ile korunur, son söz
+>   `ShipmentDecisionReverted`'ındır.
+> - Doğum kuralı yoktur: yeni adım nedensiz `Waiting` doğar, S3d geri gelince
+>   koşucu onu sorusuz bağlar.
+> - `attach-shipment` işareti tanımaz: işaretli istek eşitlikle düşer (işareti
+>   yalnız B-W1 gönderir).
+> - `bank-questions enable` iki koşula döner.
+> - `shipping-steps` uçları 404.
+> - Hangfire `shipping-steps` ve `shipping-steps-alert` işlerinin tipini
+>   yükleyemez, "can't be scheduled" logu yazar (ölümcül değil). S3d kalıcı
+>   geri çekilirse ikisi panodan ya da `RemoveIfExists` ile silinir.
+>
+> Pencere sayımı (salt okunur, S3d yeniden yayınlanmadan önce koşulur):
+> `SELECT State, Reason, COUNT(*) FROM PaymentShipmentSteps WHERE CreatedAt >= '<geri alma anı>' GROUP BY State, Reason`
+>
+> Pilottan sonra S3d öncesine dönülmez: geri alınmış ödemenin siparişi
+> kargoda kalırdı.
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık
@@ -772,11 +811,18 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >
 > Açılış, önce kuru:
 > `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions enable --license <id>`
-> İki koşul da tutuyorsa:
+> Üç koşul da tutuyorsa:
 > `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions enable --license <id> --apply`
 > Koşullar: (1) lisansın satış senkronu kipi On; (2) karar katmanı bu sürümde
 > (kod sabiti `DecisionLayerReady`). S2a'da `enable --apply` hep reddeder:
 > kuru koşu "Koşul 2 — karar katmanı bu sürümde: TUTMUYOR" basar.
+> (3) `Bank:MinClientVersion` tanımlı (S3d): kuru koşu "Koşul 3 —
+> Bank:MinClientVersion tanımlı" satırını değeriyle basar; boşsa ya da
+> ayrıştırılamıyorsa `--apply` reddeder. Değer B-W1'in sürümüdür; CLI onu
+> B-W1 ile karşılaştırmaz, doğru sürümü yazmak işletim adımıdır: `.env`'e
+> `OrderDeck__Bank__MinClientVersion=<B-W1 sürümü>`, ardından
+> `docker compose up -d license-server` (`docker exec` konteynerin ortamını
+> okur).
 > `BankQuestionsSince` ilk açılışta yazılır ve kapatıp açmakla sıfırlanmaz;
 > ondan eski hareketler gölgede kalır.
 >
@@ -785,10 +831,7 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > - karar katmanı bu sürümde (koşul 2; S4 açar, S3c ya da S3d daha geç
 >   birleşirse son birleşen);
 > - kargo hattı canlı: S3d sunucuda, B-W1'in "Kargo kararı bekleyenler" kartı
->   WPF'te;
-> - kargo kümesi ölçümü: istek anı son 30 güne ve mod On'dan sonraya düşen
->   isteklerin kiralı ve `session:` kapsamlı payı (salt okunur sorgu); %80'in
->   altındaysa pilot açılmadan rakam sahibe;
+>   WPF'te, `Bank:MinClientVersion` B-W1 sürümüne ayarlı (koşul 3);
 > - saklama ve silme (S4) bayraktan önce prod'da;
 > - Faz 2 metni yayında (T1; avukat ve sahip onayı);
 > - `bank-data-cleanup --reset-iban-memory` kuru, sonra `--apply` (gündüz);
@@ -796,6 +839,11 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >   kararı;
 > - pilot yayıncının veri sorumlusu profili dolu (banka modülü profilsiz
 >   açılmaz).
+>
+> Pilottan önce bilgi ölçümü (kapı değil, pilotu bekletmez; spec §14): kargo
+> kümesi ölçümü, istek anı son 30 güne ve mod On'dan sonraya düşen isteklerin
+> kiralı ve `session:` kapsamlı payı (salt okunur sorgu). Soru 6 cevaplandığı
+> için sonuç kartın ne sıklıkla açılacağını gösterir.
 >
 > **Havale sorularında sorun — kill switch.** Önce kuru, sonra yazar:
 > `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions disable --license <id>`

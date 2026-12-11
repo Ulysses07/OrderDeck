@@ -149,7 +149,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         approved.Should().BeEquivalentTo(new BankTransferItem(closed.Id, 1, "closedbyreceipt", closed.Amount, closed.OccurredAt,
             IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null,
             Candidates: [], AskReasons: [], Requests: null, DismissReason: null, DecidedAt: decidedAt, ApprovalSource: null,
-            ApprovedBy: null, PaymentId: null, Customer: null, TransactionDeleted: false, ShipmentState: null));
+            ApprovedBy: null, PaymentId: null, Customer: null, TransactionDeleted: false, ShipmentState: null, ShipmentReason: null,
+            ShipmentDifference: null));
         var viewed = (await ListViewedAsync(license))
             .Should().ContainSingle("enabled değilken de satır dönen Onaylananlar okuma denetimi yazar (Karar 18)").Subject;
         viewed.Should().BeEquivalentTo(new
@@ -248,7 +249,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             doc.RootElement.GetProperty("items")[0].EnumerateObject().Select(p => p.Name).Should().Equal(
                 "id", "decisionRevision", "decision", "amount", "occurredAt", "ibanMasked", "description", "descriptionPurged",
                 "proposal", "manualCustomer", "layer", "candidates", "askReasons", "requests", "dismissReason", "decidedAt",
-                "approvalSource", "approvedBy", "paymentId", "customer", "transactionDeleted", "shipmentState");
+                "approvalSource", "approvedBy", "paymentId", "customer", "transactionDeleted", "shipmentState", "shipmentReason",
+                "shipmentDifference");
 
         foreach (var url in new[] { Route, $"{Route}?state=", $"{Route}?state=bogus" })
         {

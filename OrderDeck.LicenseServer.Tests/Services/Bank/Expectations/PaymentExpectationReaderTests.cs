@@ -19,7 +19,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank.Expectations;
 /// Beklenti okuyucusu (<see cref="PaymentExpectationReader"/>; banka havalesi spec'i 2026-10-10 §2.1, §4.2, §5-5, §5-6(c),
 /// §15 "Beklentide ayrıca" ve "Küçülen küme"; S3a planı Görev 6-7, Karar 7-9): kişinin istek kayıtlarından kapsam başına
 /// beklenti, kalan, güvenilmezlik kolları, liste kuralı ve işaretler; havaleye göre tutar kuralı, varsayılan seçim, güncel
-/// borç ve <c>OrderSetReliable</c> (Görev 7); tutar kuralının ölçüm için ayrıca verilen kendi seçimi (§2.6, §11.4). Kayıt
+/// borç ve <c>OrderSetReliable</c> (Görev 7); tutar kuralının ölçüm için ayrıca verilen kendi seçimi (§2.6, §11.4); kargo adımının
+/// doğum girdisi olan kayıt olguları (<see cref="PersonExpectations.Facts"/>, S3d planı Görev 2). Kayıt
 /// varsayılanı Görev 4'ünki: üç sipariş 100'den ve ücret 80
 /// (PT 300, TBB 380, Net 380; istekte eşik 500, ücret 80, alıcı-öder false); yayın s0'da başlar, ilk istek t1 = s0 + 1 sa.
 /// Kişi aynı üretilmiş <c>GroupId</c>'deki IG ve TT satırıdır, okuma IG'den yapılır. Tahsisi yazıcı
@@ -466,6 +467,66 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Kartta aday olup seçilmeyen donmuş satır (<c>Excluded</c>, §4.6.2; S3d) etkin tutarın <c>PriceAtApproval</c> kuralına
+    /// girmez (Karar 8e): koşucu ve bağ devri onu bağlamaz, okuyucu yalnız bağlı ve canlı adımın satırını sayar. 3×100 + 80'lik
+    /// istekte o1'in <c>Excluded</c> ve bağsız satırının <c>PriceAtApproval</c>'ı 50 ⇒ etkin 380. Koruma kolu: aynı satır bağlı
+    /// olsaydı 50 sayılırdı (330). Satırı ayıran bağdır, okuyucu <c>Excluded</c>'a bakmaz: S3d geri alınınca sütunu bilmeyen
+    /// önceki imaj da aynı tutarı bulur.
+    /// </summary>
+    [Fact]
+    public async Task Excluded_satir_PriceAtApprovala_girmez()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        var step = k.AddStep([orders[0]], a, T(3), excluded: true, priceAtApproval: 50m);
+
+        Row(await k.ReadAsync(Now), a).Effective.Should().Be(380m, "Excluded satır bağsızdır, onay fiyatı borca girmez");
+
+        k.BindStep(step, T(4));
+
+        Row(await k.ReadAsync(Now), a).Effective.Should().Be(330m, "aynı satır bağlı olsaydı onay fiyatı sayılırdı");
+    }
+
+    /// <summary>
+    /// Bindirme (<see cref="ExpectationStepOverlay"/>; S3d kontrolcü kararı 4): okuma bir adımın veritabanındaki satırları yerine
+    /// çağıranın bellekteki satırlarını kullanır (koşucunun denemesinin kaydedilmemiş bağı). 3×100 + 80'lik istekte 300 ödendi; o1
+    /// koşucunun henüz bağlamadığı bir adımın satırında (onay fiyatı 60), o2'yi başka bir canlı adım 70'le bağladı: etkin 350, kalan
+    /// 50. Bindirme boşsa ya da adımın satırlarını veritabanındaki gibi taşıyorsa sonuç aynı. Bindirme o1'in satırını bağlı verince
+    /// (onay fiyatı güncel fiyattan ve istekteki fiyattan düşük) onay fiyatı sayılır (Karar 8e): etkin 310, kaydın ve birimin kalanı 10;
+    /// öbür adımın satırı veritabanından kalır. Bindirme adımın satırlarının yerine geçer: o2'nin adımı için satırı bağsız veren
+    /// bindirmede onay fiyatı sayılmaz (380, kalan 80).
+    /// </summary>
+    [Fact]
+    public async Task Bindirme_adimin_veritabani_satirlari_yerine_bellektekileri_okutur()
+    {
+        using var k = new Kit();
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        k.Allocate(a, 300m, T(2));
+        var waiting = k.AddStep([orders[0]], a, T(3), priceAtApproval: 60m, bound: false);
+        var other = k.AddStep([orders[1]], a, T(3), priceAtApproval: 70m);
+        var stored = new { Effective = 350m, Remaining = 50m };
+
+        Row(await k.ReadAsync(Now), a).Should().BeEquivalentTo(stored, "o1'in satırı bağsız: onay fiyatı sayılmaz; o2'ninki sayılır");
+        Row(await k.ReadAsync(Now, overlay: Kit.OverlayOf(waiting)), a).Should().BeEquivalentTo(stored,
+            "kaydedilmemiş değişiklik yoksa bindirmeli okuma veritabanınınkiyle aynı");
+
+        var bound = await k.ReadAsync(Now, overlay: new ExpectationStepOverlay(waiting.Id,
+            [new ExpectationStepOrder(orders[0], a, 60m, Guid.NewGuid(), T(4), StepLive: true)]));
+
+        Row(bound, a).Should().BeEquivalentTo(new { Effective = 310m, Remaining = 10m },
+            "bellekte bağlanan satırın onay fiyatı sayılır: 60 + 70 + 100 + 80");
+        Allocation(bound, a).Remaining.Should().Be(10m, "birimin kalanı da");
+        bound.Facts[a].Amounts.Effective.Should().Be(310m, "kayıt olgusu da aynı değerlendirmeden");
+
+        Row(await k.ReadAsync(Now, overlay: new ExpectationStepOverlay(other.Id,
+                [new ExpectationStepOrder(orders[1], a, 70m, BoundShipmentId: null, BoundSetAt: null, StepLive: true)])), a)
+            .Should().BeEquivalentTo(new { Effective = 380m, Remaining = 80m },
+                "bindirme adımın veritabanındaki satırlarının yerine geçer: o2'nin bağlı satırı okunmaz");
+    }
+
+    /// <summary>
     /// Liste kuralı (§4.2): 380 ödenmiş ve üç siparişi bağlı istek kapanmıştır, listelenmez. Bir siparişi bağsızsa kalan 0 ile
     /// "ödenmiş görünüyor" işaretli listelenir; ödemeden sonra o sipariş iptal edilince kalan −100 ile "fazla ödenmiş
     /// görünüyor" işaretli. Süresi geçmiş kapanmış istek listelenmez.
@@ -891,6 +952,49 @@ public sealed class PaymentExpectationReaderTests
     }
 
     /// <summary>
+    /// Kayıt olguları (<see cref="PersonExpectations.Facts"/>; S3d planı Görev 2, Karar 5): kargo adımının doğum nedeninin girdisi,
+    /// okunan her kayıt için (listede olmayan dahil) okuyucunun tutarları ve istekten düşen sipariş sayısı; istek yokken boş. A (t1,
+    /// {o1, o2, o3}): o1 iptal edildi, o2'nin müşterisi kişinin dışına çıktı (iptalsiz) ⇒ etkin 280 (kişiden çıkan sayılır), ücret
+    /// 80, güncel net 180, H1 ve H2 yok, düşen 2. Kirasız K (yeni yayında {o4, o5}, Net 200) bütün siparişleri iptal edilince
+    /// kapanır: listelenmez ama olgusu vardır; tutarı okuyucunun kuralıyla etkin 0 ve ücretsizdir (çekirdek tek başına istenen
+    /// 200'ü verirdi), düşen 2. Olgunun kaydı değerlendirmenin anlık görüntüsüdür; tutarı satırınkiyle aynıdır.
+    /// </summary>
+    [Fact]
+    public async Task Okuyucu_kayit_tutarlarini_ve_dusen_siparis_sayisini_verir()
+    {
+        using var k = new Kit();
+
+        (await k.ReadAsync(Now)).Facts.Should().BeEmpty("okunacak kapsam yok");
+
+        var orders = k.AddOrders();
+        var a = k.AddLease(orders, T(1));
+        k.Cancel(orders[0], T(2));
+        k.SetCustomer(orders[1], k.Other);
+        var stream = k.AddStream(T(3));
+        var cancelled = new[] { k.AddOrder(stream: stream), k.AddOrder(stream: stream) };
+        var r = k.AddBackfill(cancelled, T(4), net: 200m, scope: Kit.SessionScope(stream));
+        foreach (var order in cancelled) k.Cancel(order, T(5));
+
+        var x = await k.ReadAsync(Now);
+
+        x.Rows.Should().ContainSingle().Which.RecordId.Should().Be(a, "bütün siparişi iptal edilen kayıt kapanır, listelenmez");
+        x.Facts.Keys.Should().BeEquivalentTo(new[] { a, r }, "okunan her kayıt, listede olmayan dahil");
+        x.Facts[a].Should().BeEquivalentTo(new
+        {
+            Record = new { Id = a, Kind = PaymentRequestKind.Lease, State = PaymentRequestState.Delivered },
+            Amounts = new RecordAmounts(Effective: 280m, Fee: 80m, H1: false, H2: false, CurrentNet: 180m),
+            DroppedOrders = 2,
+        });
+        x.Facts[a].Amounts.Effective.Should().Be(Row(x, a).Effective, "olgu satırla aynı değerlendirmeden");
+        x.Facts[r].Should().BeEquivalentTo(new
+        {
+            Record = new { Id = r, Kind = PaymentRequestKind.Record, State = PaymentRequestState.Delivered },
+            Amounts = new RecordAmounts(Effective: 0m, Fee: 0m, H1: false, H2: false, CurrentNet: null),
+            DroppedOrders = 2,
+        }, "bütün siparişi iptal edilen kayıt okuyucunun kuralıyla etkin 0 ve ücretsiz");
+    }
+
+    /// <summary>
     /// Tutar kuralının kendi seçimi (<see cref="PersonExpectations.RulePick"/>) ölçüm içindir, varsayılan seçimden ayrıdır
     /// (§2.6, §11.4: ilk değerlendirme olayı kuralın seçeceği beklentileri kaydeder; varsayılan seçim ekranındır, §4.2). Kural
     /// seçtiğinde ikisi aynıdır: uygun A (t1, 200) ve B (t2, 300) ile 300 ⇒ B, 500 ⇒ A ve B (istek anı sırasıyla). Üç durumda
@@ -1209,14 +1313,15 @@ public sealed class PaymentExpectationReaderTests
 
         public void Dispose() => _db.Dispose();
 
-        public Task<PersonExpectations> ReadAsync(DateTimeOffset now, int ttlDays = 14, decimal payment = Payment) =>
+        public Task<PersonExpectations> ReadAsync(
+            DateTimeOffset now, int ttlDays = 14, decimal payment = Payment, ExpectationStepOverlay? overlay = null) =>
             new PaymentExpectationReader(
                     _db,
                     new PaymentPersonResolver(_db, new CustomerIdResolver(_db)),
                     new CustomerIdResolver(_db),
                     new BankPaymentTraces(_db),
                     Options.Create(new BankOptions { ExpectationTtlDays = ttlDays }))
-                .ReadAsync(LicenseId, Ig, payment, now, CancellationToken.None);
+                .ReadAsync(LicenseId, Ig, payment, now, CancellationToken.None, overlay);
 
         public Guid AddStream(DateTimeOffset startedAt)
         {
@@ -1370,6 +1475,10 @@ public sealed class PaymentExpectationReaderTests
 
         public void SetPrice(Guid order, decimal price) => UpdateOrder(order, o => o.Price = price);
 
+        /// <summary>Siparişin müşterisi değişir (birleştirme, Ayır): başka kişiye geçen sipariş iptal edilmeden kişiden
+        /// çıkar.</summary>
+        public void SetCustomer(Guid order, Guid customer) => UpdateOrder(order, o => o.CustomerId = customer.ToString("N"));
+
         /// <summary>Adımsız kargo bağı ("Elle gir" ya da başka bilgisayar); damga verilmezse damgasız (mod Off).</summary>
         public void Bind(Guid order, DateTimeOffset? setAt) => UpdateOrder(order, o =>
         {
@@ -1408,29 +1517,54 @@ public sealed class PaymentExpectationReaderTests
         }
 
         /// <summary>Siparişleri bağlamış canlı kargo adımı (kaydeder): adım satırları siparişin bağıyla aynı dosya ve damgayı
-        /// taşır, <c>PriceAtApproval</c> siparişin bugünkü fiyatıdır.</summary>
-        public PaymentShipmentStep AddStep(IReadOnlyList<Guid> orders, Guid? record, DateTimeOffset boundAt)
+        /// taşır, <c>PriceAtApproval</c> verilmezse siparişin bugünkü fiyatıdır. <paramref name="excluded"/> satırlar kartta aday
+        /// olup seçilmeyen donmuş satırdır (§4.6.2): koşucu ve devir onları bağlamaz, satır da sipariş de bağsız kalır.
+        /// <paramref name="bound"/> false ise adım koşucunun henüz bağlamadığı <c>Waiting</c> adımdır: satırlar ve siparişler
+        /// bağsız kalır.</summary>
+        public PaymentShipmentStep AddStep(
+            IReadOnlyList<Guid> orders, Guid? record, DateTimeOffset boundAt, bool excluded = false,
+            decimal? priceAtApproval = null, bool bound = true)
         {
-            var shipment = Guid.NewGuid();
             var step = new PaymentShipmentStep
             {
                 Id = Guid.NewGuid(), PaymentId = Guid.NewGuid(), LicenseId = LicenseId, CustomerKey = Ig.ToString("N"),
-                State = PaymentShipmentStepState.Bound, CreatedAt = boundAt, StateChangedAt = boundAt,
+                State = bound ? PaymentShipmentStepState.Bound : PaymentShipmentStepState.Waiting, CreatedAt = boundAt,
+                StateChangedAt = boundAt,
             };
             foreach (var id in orders)
-            {
-                var order = _db.Orders.Single(o => o.Id == id);
-                order.ShipmentId = shipment;
-                order.ShipmentSetAt = boundAt;
                 step.Orders.Add(new PaymentShipmentStepOrder
                 {
-                    OrderId = id, LicenseId = LicenseId, RecordId = record, PriceAtApproval = order.Price,
-                    BoundShipmentId = shipment, BoundSetAt = boundAt,
+                    OrderId = id, LicenseId = LicenseId, RecordId = record,
+                    PriceAtApproval = priceAtApproval ?? _db.Orders.Single(o => o.Id == id).Price, Excluded = excluded,
                 });
-            }
             _db.PaymentShipmentSteps.Add(step);
-            _db.SaveChanges();
+            if (excluded || !bound) _db.SaveChanges();
+            else BindStep(step, boundAt);
             return step;
+        }
+
+        /// <summary>Adımın bindirmesi, satırların ve adımın bugünkü hâliyle (izlenen varlık; kaydedilmemiş değişiklik yoksa
+        /// veritabanıyla aynı).</summary>
+        public static ExpectationStepOverlay OverlayOf(PaymentShipmentStep step) =>
+            new(step.Id, step.Orders
+                .Select(o => new ExpectationStepOrder(o.OrderId, o.RecordId, o.PriceAtApproval, o.BoundShipmentId, o.BoundSetAt,
+                    StepLive: step.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)))
+                .ToList());
+
+        /// <summary>Adımın bütün satırlarını ve siparişlerini yeni bir dosyaya bağlar (kaydeder): satır siparişin bağıyla aynı
+        /// dosya ve damgayı taşır. <c>Excluded</c> işaretine dokunmaz.</summary>
+        public void BindStep(PaymentShipmentStep step, DateTimeOffset boundAt)
+        {
+            var shipment = Guid.NewGuid();
+            foreach (var row in step.Orders)
+            {
+                var order = _db.Orders.Single(o => o.Id == row.OrderId);
+                order.ShipmentId = shipment;
+                order.ShipmentSetAt = boundAt;
+                row.BoundShipmentId = shipment;
+                row.BoundSetAt = boundAt;
+            }
+            _db.SaveChanges();
         }
 
         public void SetStepRecord(PaymentShipmentStep step, Guid? record)

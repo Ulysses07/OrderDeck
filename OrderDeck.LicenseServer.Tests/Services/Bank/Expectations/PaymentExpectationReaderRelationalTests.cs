@@ -47,7 +47,9 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
     /// okur: satır ham SQL'le yazılır. 200 ödenmiş istekte o1'i ödemenin adımı kart seçimiyle bağladı (decide fiyatı 50).
     /// Okuyucu bağı tahsissiz sayar (§2.1: kart seçiminin bağı tahsisten sonra kurulsa da) ve kalanı aynı etkin tutardan bulur:
     /// <c>PriceAtApproval</c> adım siparişine <c>OrderId</c> ile eşlenir, <c>RecordId</c>'den bağımsız (Karar 8e): 50 + 100 +
-    /// 100 + 80 = 330, kalan 130. Aynı satır isteği seçmiş adımınki olunca kayıt güvenilir, kalan aynı.
+    /// 100 + 80 = 330, kalan 130. Aynı adımın kartta aday olup seçilmeyen o2 satırı (<c>Excluded</c> = 1, bağsız, fiyatı 50) da
+    /// ham SQL'le yazılır: bağsız satır borca girmez, kalan aynı (S3d geri alınınca sütunu bilmeyen önceki imaj da onu okur).
+    /// Aynı satır isteği seçmiş adımınki olunca kayıt güvenilir, kalan aynı.
     /// </summary>
     [Fact]
     public async Task Bos_RecordIdli_adim_siparisi_ham_SQLle_yazilir_okuyucu_tahsissiz_bagli_sayar_kalan_ayni()
@@ -77,11 +79,14 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
                 State = PaymentShipmentStepState.Bound, CreatedAt = boundAt, StateChangedAt = boundAt,
             });
             await db.SaveChangesAsync();
+            // Şemayı EnsureCreated kurdu: Excluded'ın DEFAULT'u yalnız göçte var, ham SQL sütunu verir.
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"""
                 INSERT INTO [PaymentShipmentStepOrders]
-                    ([StepId], [OrderId], [LicenseId], [RecordId], [PriceAtApproval], [BoundShipmentId], [BoundSetAt])
-                VALUES ({step}, {orders[0]}, {license}, NULL, {50m}, {shipment}, {boundAt})
+                    ([StepId], [OrderId], [LicenseId], [RecordId], [PriceAtApproval], [BoundShipmentId], [BoundSetAt],
+                     [Excluded])
+                VALUES ({step}, {orders[0]}, {license}, NULL, {50m}, {shipment}, {boundAt}, 0),
+                       ({step}, {orders[1]}, {license}, NULL, {50m}, NULL, NULL, 1)
                 """);
         }
 
@@ -93,7 +98,10 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
 
         await using (var db = NewSqlDb())
             await db.Database.ExecuteSqlInterpolatedAsync(
-                $"UPDATE [PaymentShipmentStepOrders] SET [RecordId] = {request} WHERE [StepId] = {step}");
+                $"""
+                UPDATE [PaymentShipmentStepOrders] SET [RecordId] = {request}
+                WHERE [StepId] = {step} AND [OrderId] = {orders[0]}
+                """);
 
         await using (var db = NewSqlDb())
             (await Reader(db).ReadAsync(license, ig, 380m, Now, CancellationToken.None)).Rows

@@ -6,6 +6,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Controllers.Panel;
@@ -32,7 +33,10 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <c>ClosedByReceipt</c>) bellekteki birleşimi sağlayıcının Guid sırasıyladır (Karar 18): eşit anlı banka ödemesi ve kapanışın Id'leri
 /// bilerek iki sağlayıcıda ters sıralanır, her sağlayıcının sayfaları kendi sırasıyla beklenir (birleşim <c>Guid.CompareTo</c> ile
 /// yapılsaydı SQL'de sayfa sınırında öğe kaybolurdu). Panel lisansının banka ödemesi kolu bir EXISTS'tir: komut metni ve iki banka
-/// ödemeli lisansın tek dönmesi bunu gösterir. Testcontainers kullanır; CI ubuntu işinde koşar.
+/// ödemeli lisansın tek dönmesi bunu gösterir. S3d (planı Görev 12): Onaylananlar'ın kargo nedeni ve kart kararının farkı sayfa başına
+/// toplu okumalarla (adımlar; ödemelerin <c>shownDifference</c> taşıyan <c>ShipmentDecided</c> olayları: <c>PaymentId</c> listesi ve
+/// <c>DetailsJson</c> üzerinde <c>LIKE</c>), JSON bellekte ayrıştırılır; ayrıntısı bozuk olay iki sağlayıcıda da tek <c>Error</c>
+/// günlüğüyle (yalnız ödeme ve olay Id'si) yok sayılır. Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -62,13 +66,17 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         await s.SeedAsync(memory);
 
         await using var sql = NewSqlDb();
-        var fromSql = await s.RunAsync(sql);
-        var fromMemory = await s.RunAsync(memory);
+        var sqlLog = new LogRecorder<BankTransferReader>();
+        var memoryLog = new LogRecorder<BankTransferReader>();
+        var fromSql = await s.RunAsync(sql, sqlLog);
+        var fromMemory = await s.RunAsync(memory, memoryLog);
 
         s.AssertExpected(fromSql);
         fromMemory.Should().BeEquivalentTo(fromSql, o => o.WithStrictOrdering().Excluding(r => r.MergeApproved));
         s.AssertMerged(fromSql.MergeApproved, relational: true);
         s.AssertMerged(fromMemory.MergeApproved, relational: false);
+        s.AssertBrokenDetailsLogged(sqlLog.Entries, "SQL Server");
+        s.AssertBrokenDetailsLogged(memoryLog.Entries, "InMemory");
 
         // Panel lisansının banka ödemesi kolu (S3b Karar 18; kontrolcü notu c): satır çoğaltan birleşim değil EXISTS, yüklemi filtreli
         // indeksinkini (LicenseId, BankTransactionId) WHERE BankTransactionId IS NOT NULL içerir.
@@ -190,6 +198,7 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         private readonly Guid _mergeRejectedPayment = Guid.NewGuid();
         private readonly Guid _mergeReceipt = Guid.NewGuid();
         private readonly Guid _mergeDeletedPayment = Guid.NewGuid();
+        private readonly Guid _mergeBrokenDecided = Guid.NewGuid();
         private readonly Guid _tenant3 = Guid.NewGuid();
         private readonly Guid _paymentOnly = Guid.NewGuid();
 
@@ -364,8 +373,14 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             AddBankPayment(db, _mergeBankPayment, _mergeBank, 210m, MergeAt.AddMinutes(-30), _mergeCustomer,
                 PaymentApprovalSource.BankHuman, PaymentStatus.Approved, MergeAt, 2);
             AddMergeEvent(db, _mergeBank, BankDecisionActions.Confirmed, BankDecisionActorKind.Owner, MergeAt);
-            AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Reverting);
-            AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Waiting);
+            // S3d (Görev 12): en acil adım canlı yayının devrini bekliyor (waiting/sessionlive); onun saklanmış kart kararının farkı
+            // (−40) görünür, geri alınan adımın daha yeni kart kararı sayılmaz.
+            var reverting = AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Reverting);
+            var live = AddMergeStep(db, _mergeBankPayment, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.SessionLive);
+            AddMergeDecided(db, _mergeBankPayment, live, MergeAt.AddMinutes(10),
+                Json(new { decision = "hold", difference = -40m, shownDifference = -40m, stored = true }));
+            AddMergeDecided(db, _mergeBankPayment, reverting, MergeAt.AddMinutes(20),
+                Json(new { decision = "normal", difference = 99m, shownDifference = 99m }));
 
             // T'de dekonta bağlı kapanış (değerlendirme kapattı: onaylayan sistem), dekontu düz onaylı.
             AddMergeTransfer(db, _mergeClosed, MergeAt.AddMinutes(-40), 220m, PaymentMatchDecision.ClosedByReceipt, MergeAt,
@@ -383,11 +398,24 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
             });
             AddMergeEvent(db, _mergeClosed, BankDecisionActions.Evaluated, BankDecisionActorKind.System, MergeAt);
 
-            // T+1 sa otomatik onay, hareketi silinmiş (hareket ve karar satırı yok, olay yok), müşteri bağı boş; adımların en acili Bound.
+            // T+1 sa otomatik onay, hareketi silinmiş (hareket, karar satırı ve hareketin olayı yok), müşteri bağı boş; adımların en
+            // acili Bound.
             AddBankPayment(db, _mergeDeletedPayment, _mergeDeleted, 230m, MergeAt.AddMinutes(30), null, PaymentApprovalSource.BankAuto,
                 PaymentStatus.Approved, MergeAt.AddHours(1), 1);
-            AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Closed);
-            AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Bound);
+            // S3d (Görev 12): bağlı adımın kart kararı farkı 25 (ham fark 10 okunmaz); sonraki eşik kararı (shownDifference yok) ve bozuk
+            // ayrıntılı olay farkı değiştirmez, kapanmış adımın kararı sayılmaz. Bağlı adımın müşteri anahtarı kiracının
+            // müşterisininki: bozuk olayın Error günlüğü ne onu ne kullanıcı adını taşır (yalnız ödeme ve olay Id'si).
+            var closed = AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Closed);
+            var bound = AddMergeStep(db, _mergeDeletedPayment, PaymentShipmentStepState.Bound,
+                customerKey: _mergeCustomer.ToString("N"));
+            AddMergeDecided(db, _mergeDeletedPayment, bound, MergeAt.AddMinutes(40),
+                Json(new { decision = "normal", difference = 10m, shownDifference = 25m }));
+            AddMergeDecided(db, _mergeDeletedPayment, bound, MergeAt.AddMinutes(50),
+                Json(new { decision = "hold", reason = "threshold", difference = (decimal?)null }));
+            AddMergeDecided(db, _mergeDeletedPayment, bound, MergeAt.AddMinutes(60), "{\"decision\":\"normal\",\"shownDifference\":",
+                _mergeBrokenDecided);
+            AddMergeDecided(db, _mergeDeletedPayment, closed, MergeAt.AddMinutes(70),
+                Json(new { decision = "hold", shownDifference = 77m }));
 
             // T−1 sa ödemesiz kapanış; pencere dışında (−31 gün) onaylı banka satırı.
             AddMergeTransfer(db, _mergeOlder, MergeAt.AddHours(-1.5), 240m, PaymentMatchDecision.ClosedByReceipt, MergeAt.AddHours(-1),
@@ -456,27 +484,51 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 RuleVersion = BankAutoApproveRule.Version,
             });
 
-        private void AddMergeStep(LicenseDbContext db, Guid paymentId, PaymentShipmentStepState state) =>
+        /// <summary>Ödemenin kargo adımı; müşteri anahtarı verilmezse üretilir.</summary>
+        private Guid AddMergeStep(LicenseDbContext db, Guid paymentId, PaymentShipmentStepState state,
+            PaymentShipmentStepReason? reason = null, string? customerKey = null)
+        {
+            var id = Guid.NewGuid();
             db.PaymentShipmentSteps.Add(new PaymentShipmentStep
             {
-                Id = Guid.NewGuid(), PaymentId = paymentId, LicenseId = _merge, CustomerKey = Guid.NewGuid().ToString("N"),
-                State = state, CreatedAt = _now, StateChangedAt = _now,
+                Id = id, PaymentId = paymentId, LicenseId = _merge, CustomerKey = customerKey ?? Guid.NewGuid().ToString("N"),
+                State = state, Reason = reason, CreatedAt = _now, StateChangedAt = _now,
+            });
+            return id;
+        }
+
+        /// <summary>Adımın kargo kararı olayı (<c>ShipmentDecided</c>; S3d Görev 11'in biçimi: ödeme ve adım dolu, hareket boş), verilen
+        /// ayrıntıyla; Id verilmezse üretilir.</summary>
+        private void AddMergeDecided(LicenseDbContext db, Guid paymentId, Guid stepId, DateTimeOffset at, string detailsJson,
+            Guid? id = null) =>
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = id ?? Guid.NewGuid(), LicenseId = _merge, CreatedAt = at, PaymentId = paymentId, StepId = stepId,
+                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Wpf, Action = BankDecisionActions.ShipmentDecided,
+                RequestId = Guid.NewGuid(), RuleVersion = BankAutoApproveRule.Version, DetailsJson = detailsJson,
             });
 
-        /// <summary>Sağlayıcının ürettiği okuyucu (üretimin bileşenleriyle; banka anahtarı üretilir).</summary>
-        public static BankTransferReader NewReader(LicenseDbContext db)
+        /// <summary>Olay ayrıntısı, servislerin biçimiyle (Web, camelCase).</summary>
+        private static string Json(object details) =>
+            JsonSerializer.Serialize(details, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        /// <summary>Sağlayıcının ürettiği okuyucu (üretimin bileşenleriyle; banka anahtarı üretilir); günlüğü verilmezse
+        /// yazılmaz.</summary>
+        public static BankTransferReader NewReader(LicenseDbContext db, ILogger<BankTransferReader>? log = null)
         {
             var bank = Options.Create(new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" });
             var ids = new CustomerIdResolver(db);
             var traces = new BankPaymentTraces(db);
             return new BankTransferReader(db, new PaymentMatcher(db, bank, NullLogger<PaymentMatcher>.Instance), traces,
-                new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bank), bank);
+                new PaymentExpectationReader(db, new PaymentPersonResolver(db, ids), ids, traces, bank), bank,
+                log ?? NullLogger<BankTransferReader>.Instance);
         }
 
-        public async Task<Results> RunAsync(LicenseDbContext db)
+        /// <summary>Senaryonun okumaları, okuyucunun günlüğü <paramref name="log"/>'a.</summary>
+        public async Task<Results> RunAsync(LicenseDbContext db, ILogger<BankTransferReader> log)
         {
             var bank = Options.Create(new BankOptions { HashKey = $"k-{Guid.NewGuid():N}{Guid.NewGuid():N}" });
-            var reader = NewReader(db);
+            var reader = NewReader(db, log);
             var ct = CancellationToken.None;
             (await BankQuestionGate.ReadAsync(db, _license, bank.Value, ct)).State
                 .Should().Be(BankQuestionState.Enabled, "ön koşul");
@@ -596,7 +648,9 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
         /// <summary>Onaylananlar'ın iki kaynağının birleşimi (S3b Karar 18), bir sağlayıcının sonucu: T+1 sa hareketi silinmiş otomatik
         /// onay, T'de eşit anlı banka satırı ve kapanış SAĞLAYICININ Guid sırasıyla (SQL Server'da banka satırı önce, .NET'te kapanış),
         /// T−1 sa ödemesiz kapanış; 1'lik sayfalarda kayıp ve tekrar yok, imleç (onay anı, hareket Id'si). Pencere dışı ve geri alınmış
-        /// banka satırı yok; aynı hareketin eski satırı öğeyi çoğaltmaz (sol birleşimler hareket ve karar satırı başına tek).</summary>
+        /// banka satırı yok; aynı hareketin eski satırı öğeyi çoğaltmaz (sol birleşimler hareket ve karar satırı başına tek). S3d
+        /// (Görev 12): kargo hâli ve nedeni en acil adımdan, fark canlı adımların en yeni kart kararından (seçimsiz karar, bozuk ayrıntı ve
+        /// geri alınmış ya da kapanmış adımın kararı sayılmaz).</summary>
         public void AssertMerged(IReadOnlyList<BankTransferPage> pages, bool relational)
         {
             var tied = relational ? new[] { _mergeBank, _mergeClosed } : new[] { _mergeClosed, _mergeBank };
@@ -616,23 +670,39 @@ public sealed class PanelBankTransfersRelationalTests : IAsyncLifetime
                 MergeAt.AddMinutes(30), IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: null,
                 ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
                 DecidedAt: MergeAt.AddHours(1), ApprovalSource: "bankauto", ApprovedBy: null, PaymentId: _mergeDeletedPayment,
-                Customer: null, TransactionDeleted: true, ShipmentState: "bound"), "hareketi silinmiş: yalnız ödeme alanları");
+                Customer: null, TransactionDeleted: true, ShipmentState: "bound", ShipmentReason: null, ShipmentDifference: 25m),
+                "hareketi silinmiş: yalnız ödeme alanları");
             items[_mergeBank].Should().BeEquivalentTo(new BankTransferItem(_mergeBank, 4, "approved", 210m,
                 MergeAt.AddMinutes(-30), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: customer,
                 ManualCustomer: null, Layer: "usernameindescription", Candidates: [], AskReasons: [], Requests: null,
                 DismissReason: null, DecidedAt: MergeAt, ApprovalSource: "bankhuman", ApprovedBy: "owner",
-                PaymentId: _mergeBankPayment, Customer: customer, TransactionDeleted: false, ShipmentState: "waiting"));
+                PaymentId: _mergeBankPayment, Customer: customer, TransactionDeleted: false, ShipmentState: "waiting",
+                ShipmentReason: "sessionlive", ShipmentDifference: -40m));
             items[_mergeClosed].Should().BeEquivalentTo(new BankTransferItem(_mergeClosed, 1, "closedbyreceipt", 220m,
                 MergeAt.AddMinutes(-40), IbanMasked: null, Description: description, DescriptionPurged: false, Proposal: null,
                 ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
                 DecidedAt: MergeAt, ApprovalSource: "receipthuman", ApprovedBy: "system", PaymentId: _mergeReceipt,
-                Customer: customer, TransactionDeleted: false, ShipmentState: null));
+                Customer: customer, TransactionDeleted: false, ShipmentState: null, ShipmentReason: null, ShipmentDifference: null));
             items[_mergeOlder].Should().BeEquivalentTo(new
             {
                 DecisionRevision = (int?)1, Decision = "closedbyreceipt", Amount = 240m, DecidedAt = (DateTimeOffset?)MergeAt.AddHours(-1),
                 ApprovalSource = (string?)null, ApprovedBy = (string?)null, PaymentId = (Guid?)null, Customer = (BankCustomerRef?)null,
-                TransactionDeleted = false, ShipmentState = (string?)null,
+                TransactionDeleted = false, ShipmentState = (string?)null, ShipmentReason = (string?)null,
+                ShipmentDifference = (decimal?)null,
             });
+        }
+
+        /// <summary>Okuyucunun günlüğü, bir sağlayıcının koşusu (S3d Görev 12;
+        /// <see cref="PaymentShipmentSteps.ShippingRecordsAsync"/>'in kuralı): ayrıntısı bozuk kart kararı olayı yok sayılır, sayfa
+        /// düşmez, tek <c>Error</c> yazılır: olayın ve ödemenin Id'si; adımın müşteri anahtarı ve kullanıcı adı yok.</summary>
+        public void AssertBrokenDetailsLogged(IReadOnlyList<(LogLevel Level, string Message)> log, string provider)
+        {
+            var error = log.Should().ContainSingle(e => e.Level == LogLevel.Error, "{0}: tek bozuk ayrıntı", provider).Subject;
+            error.Message.Should()
+                .Contain(_mergeBrokenDecided.ToString(), "{0}: bozuk olayın Id'si", provider)
+                .And.Contain(_mergeDeletedPayment.ToString(), "{0}: ödemenin Id'si", provider)
+                .And.NotContain(_mergeCustomer.ToString("N"), "{0}: yalnız olay ve ödeme Id'si", provider)
+                .And.NotContain(_mergeUsername, "{0}: yalnız olay ve ödeme Id'si", provider);
         }
 
         private void AddLicense(LicenseDbContext db, Guid id, DateTimeOffset issuedAt, bool flag, DateTimeOffset? since) =>

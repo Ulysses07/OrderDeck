@@ -7,15 +7,16 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Pagination;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>
 /// Havale listesi ve sayacı (banka havalesi spec'i 2026-10-10 §6, §2.7, §4.4, §5.2, §12; S3a planı Görev 15, Karar 16-19; S3b planı
-/// Görev 15, Karar 2, 18, 19): panel ucu (<c>PanelBankTransfersController</c>) ve <c>sales/state</c>'in <c>bank</c> alanı okur. Tek
-/// yazımı okuma denetimidir (<see cref="BankDecisionActions.ListViewed"/>); öbür okumalar izlemesizdir, çağıranın bağlamına izlenen
-/// satır bırakmaz. <see cref="BankHasher"/> istemez: anahtarsız modülde kapı lisansı <c>stopped</c> sayar
+/// Görev 15, Karar 2, 18, 19; S3d planı Görev 10, 12): panel ucu (<c>PanelBankTransfersController</c>) ve <c>sales/state</c>'in
+/// <c>bank</c> alanı okur. Tek yazımı okuma denetimidir (<see cref="BankDecisionActions.ListViewed"/>); öbür okumalar izlemesizdir,
+/// çağıranın bağlamına izlenen satır bırakmaz. <see cref="BankHasher"/> istemez: anahtarsız modülde kapı lisansı <c>stopped</c> sayar
 /// (<see cref="BankQuestionGate"/>), sayaç ve Onaylananlar yine döner.
 ///
 /// <para><b>Panel lisansı (S3a Karar 16; S3b Karar 18).</b> Kiracının bağlantılı (<c>ObifinConnection</c>), <c>BankQuestionsSince</c>'i
@@ -34,8 +35,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// eski). <c>lastBankDataAt</c> bağlantının son çekimi ile etkin hesapların banka senkronunun en eskisi; girdilerden biri boşsa
 /// boş (veri yok = bayat). <c>feedStale</c> = <c>enabled</c> ∧ (boş ∨ <see cref="BankOptions.StaleFeedAfter"/>'dan eski ∨
 /// takılı hareket var): eşik sunucu ayarıdır, istemci sabit yazmaz. <c>revertable</c> Onaylananlar'ın iki kaynağının aynı
-/// sorgularıdır (EXISTS), rol penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, üç hâlde de
-/// sayılır (kart kill switch'te de görünür).</para>
+/// sorgularıdır (EXISTS), rol penceresiyle, hâlden bağımsız. <c>shippingPending</c> §4.6.3'ün bekleyen adımlarıdır, kargo adımı
+/// listesiyle ve kartla tek ifade (<see cref="PaymentShipmentStepRules.Pending"/>; S3d planı Görev 10), üç hâlde de sayılır (kart kill
+/// switch'te de görünür).</para>
 ///
 /// <para><b>Liste (§6, Karar 18-19).</b> Soru listeleri (<c>awaiting</c>, <c>unmatched</c>, <c>dismissed</c>) yalnız
 /// <c>enabled</c>'da dolar; öbür hâllerde boş sayfa. Onaylananlar (<c>approved</c>) iki kaynaklı, tek imleçlidir (S3b Karar 18):
@@ -61,8 +63,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (S3b Karar 18; <c>enabled</c> değilken de): ödemenin onay kaynağı (<c>ClosedByReceipt</c>'te dekontunki), onaylayan (hareketin son
 /// karar olayının aktörü, <see cref="BankDecisionActions.DecisionActions"/>: karar dışı olay sayılmaz; Karar 19), ödeme, ödemenin
 /// müşterisi (<c>Payment.WpfCustomerId</c>; karar satırının <c>ActualWpfCustomerId</c>'si değil: ondan okumak KVKK'nın boşalttığı bağı
-/// geri getirebilirdi), hareketin silindiği ve ödemenin en acil kargo adımının hâli (<see cref="MostUrgentState"/>); onaylayan ve kargo
-/// sayfa başına iki toplu okumadan (<see cref="ApprovalsAsync"/>). Revizyon yalnız hareketi silinmiş banka ödemesinde boştur.</para>
+/// geri getirebilirdi), hareketin silindiği, ödemenin en acil kargo adımının hâli ve nedeni
+/// (<see cref="PaymentShipmentStepRules.MostUrgent"/>; S3d planı Karar 28: canlı yayının devrini bekleyen adım
+/// <c>waiting</c>/<c>sessionlive</c>) ve kart kararının farkı (Karar 21 a: ödeme düzeyinde, yalnız kart kararından, tahsisin emdiği
+/// parayı göstermez; <see cref="ShownDifferencesAsync"/>); onaylayan, kargo ve fark sayfa başına üç toplu okumadan
+/// (<see cref="ApprovalsAsync"/>). Revizyon yalnız hareketi silinmiş banka ödemesinde boştur.</para>
 ///
 /// <para><b>Nedenler ve dekont (Karar 19, §4.4).</b> Kodlar satırın <c>AskReasons</c>'ından (madde 11 ve "Hayır" onu değiştirir),
 /// metin değişkenleri (<c>requested</c>, dekontun müşterisinin kullanıcı adı) ve dekont adayı hareketin son
@@ -95,7 +100,8 @@ public sealed class BankTransferReader(
     PaymentMatcher matcher,
     BankPaymentTraces traces,
     PaymentExpectationReader expectations,
-    IOptions<BankOptions> bank)
+    IOptions<BankOptions> bank,
+    ILogger<BankTransferReader> log)
 {
     public const string AwaitingState = "awaiting";
     public const string UnmatchedState = "unmatched";
@@ -116,6 +122,11 @@ public sealed class BankTransferReader(
         Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false);
 
     private static readonly JsonSerializerOptions DetailsJsonOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Kart kararının olayındaki gösterilen farkın anahtarı, tırnaklarıyla (<c>ShipmentDecided</c>'ın Web biçimi): yalnız kart
+    /// kararı yazar (seçimsiz kararda anahtar hiç yok), sorgu olayları SQL'de bununla daraltır (<c>LIKE</c>; InMemory'de de çalışır),
+    /// değer bellekte ayrıştırılır (<see cref="ShownDifferencesAsync"/>).</summary>
+    private const string ShownDifferenceKey = "\"shownDifference\"";
 
     /// <summary>SQL Server'ın <c>uniqueidentifier</c> sırası (<see cref="SqlGuid"/>; .NET'in <see cref="Guid.CompareTo(Guid)"/>'sundan
     /// farklı: önce son altı bayt).</summary>
@@ -168,13 +179,10 @@ public sealed class BankTransferReader(
         var since = ApprovedWindowStart(staff, now);
         var revertable = await ApprovedClosures(license, since).AnyAsync(ct) || await ApprovedPayments(license, since).AnyAsync(ct);
         var lastBankDataAt = await LastBankDataAtAsync(license, ct);
+        // Bekleyen adım listeyle ve kartla tek ifadedir (S3d planı Görev 10, Karar 22).
         var shippingPending = await db.PaymentShipmentSteps.AsNoTracking()
-            .CountAsync(s => s.LicenseId == license
-                             && (s.State == PaymentShipmentStepState.NeedsDecision
-                                 || s.State == PaymentShipmentStepState.BoundNeedsDecision
-                                 || ((s.State == PaymentShipmentStepState.Waiting || s.State == PaymentShipmentStepState.Reverting)
-                                     && (s.Reason == PaymentShipmentStepReason.ModeOff
-                                         || s.Reason == PaymentShipmentStepReason.RetryExhausted))), ct);
+            .Where(s => s.LicenseId == license)
+            .CountAsync(PaymentShipmentStepRules.Pending, ct);
         var feedStale = enabled
                         && (lastBankDataAt is not { } last || last < now - options.StaleFeedAfter || stuck > 0);
         return new BankCountDto(enabled, state == BankQuestionState.Stopped, revertable, awaiting, unmatched, lastBankDataAt, stuck,
@@ -430,10 +438,14 @@ public sealed class BankTransferReader(
     }
 
     /// <summary>
-    /// Onaylananlar'ın sayfa başına okunan ekleri (sınıf özeti, "Alanlar"; S3b Karar 18, 19), iki toplu okumayla (satır başına sorgu
-    /// yok): onaylayan = hareketin son karar olayının (<see cref="BankDecisionActions.DecisionActions"/>; an, eşitlikte Id) aktörü,
-    /// <c>TxId</c>'li karar dışı olay sayılmaz (hareket silinse de olaylar kalır: FK yok); kargo = ödemenin adımlarının en acilinin hâli
-    /// (<see cref="MostUrgentState"/>). İzlemez.
+    /// Onaylananlar'ın sayfa başına okunan ekleri (sınıf özeti, "Alanlar"; S3b Karar 18, 19; S3d planı Görev 12, Karar 21 a, 28), üç
+    /// toplu okumayla (satır başına sorgu yok): onaylayan = hareketin son karar olayının
+    /// (<see cref="BankDecisionActions.DecisionActions"/>; an, eşitlikte Id) aktörü, <c>TxId</c>'li karar dışı olay sayılmaz (hareket
+    /// silinse de olaylar kalır: FK yok); kargo = ödemenin
+    /// adımlarının en acili (<see cref="PaymentShipmentStepRules.MostUrgent"/>: karar bekleyen &gt; <c>ModeOff</c>/<c>RetryExhausted</c>
+    /// &gt; <c>SessionLive</c> &gt; <c>Waiting</c> &gt; <c>Reverting</c> &gt; <c>Bound</c> &gt; <c>Closed</c>), hâli ve nedeni aynı
+    /// adımdan; fark = kart kararının farkı (<see cref="ShownDifferencesAsync"/>), ödemenin seçimli nedenle karar bekleyen adımı
+    /// (<see cref="PaymentShipmentStepRules.IsSelective"/>) varken boş. İzlemez.
     /// </summary>
     private async Task<Approvals> ApprovalsAsync(Guid license, IReadOnlyList<PageRow> rows, CancellationToken ct)
     {
@@ -448,40 +460,88 @@ public sealed class BankTransferReader(
             .GroupBy(e => e.TxId)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id).First().ActorKind);
 
-        var shipment = new Dictionary<Guid, PaymentShipmentStepState>();
+        var shipment = new Dictionary<Guid, ShipmentSummary>();
         var paymentIds = rows.Select(r => r.PaymentId).OfType<Guid>().Distinct().ToList();
         if (paymentIds.Count > 0)
         {
-            var steps = await db.PaymentShipmentSteps.AsNoTracking()
-                .Where(s => s.LicenseId == license && paymentIds.Contains(s.PaymentId))
-                .Select(s => new { s.PaymentId, s.State })
-                .ToListAsync(ct);
+            var steps = (await db.PaymentShipmentSteps.AsNoTracking()
+                    .Where(s => s.LicenseId == license && paymentIds.Contains(s.PaymentId))
+                    .Select(s => new { s.Id, s.PaymentId, s.State, s.Reason, s.CreatedAt })
+                    .ToListAsync(ct))
+                .Select(s => new PaymentShipmentStep
+                {
+                    Id = s.Id, PaymentId = s.PaymentId, LicenseId = license, State = s.State, Reason = s.Reason, CreatedAt = s.CreatedAt,
+                })
+                .ToList();
+            var differences = await ShownDifferencesAsync(license, steps, ct);
             foreach (var payment in steps.GroupBy(s => s.PaymentId))
-                shipment[payment.Key] = MostUrgentState(payment.Select(s => s.State));
+            {
+                var urgent = PaymentShipmentStepRules.MostUrgent(payment)!;
+                // Seçimli nedenle karar bekleyen kart (IG ve TT kartı ayrı kararlanır) varken fark gösterilmez (Karar 21 a).
+                var asking = payment.Any(s => PaymentShipmentStepRules.IsSelective(s.State, s.Reason));
+                shipment[payment.Key] = new ShipmentSummary(urgent.State, urgent.Reason,
+                    !asking && differences.TryGetValue(payment.Key, out var shown) ? shown : null);
+            }
         }
         return new Approvals(approvedBy, shipment);
     }
 
     /// <summary>
-    /// Ödemenin kargo adımlarının en acilinin hâli (S3b planı Karar 18; S3d sözleşmesi, S3d planı Karar 28'in sırasıyla tutarlı):
-    /// karar bekleyen (<c>NeedsDecision</c>, <c>BoundNeedsDecision</c>; ikisi birlikteyse <c>NeedsDecision</c>) &gt; <c>Waiting</c> &gt;
-    /// <c>Reverting</c> &gt; <c>Bound</c> &gt; <c>Closed</c>; bilinmeyen değer en sonda. S3d bunu
-    /// <c>PaymentShipmentStepRules.MostUrgent</c> ile değiştirir (bekleyenleri nedene göre de sıralar); S3b'de adımlar pratikte
-    /// <c>Waiting</c> ya da <c>Reverting</c>'dir. En az bir hâl verilir.
+    /// Ödemelerin kart kararı farkı (tasarım §6 "kart kararının farkı", §18.10; S3d planı Görev 12, Karar 21 a), tek toplu okumayla:
+    /// ödemenin canlı (<c>Reverting</c>/<c>Closed</c> olmayan) adımlarının <c>shownDifference</c> taşıyan (kart kararı) en yeni (an,
+    /// eşitlikte Id) <c>ShipmentDecided</c> olayının <c>shownDifference</c>'ı. Değer <c>decide</c>'ın kararın anında yazdığı ödeme
+    /// düzeyindeki farktır (ödeme − bu ödemenin geri alınmamış tahsisleri − canlı adımların kart seçimlerinin tahsis kayıtlarında olmayan
+    /// borcu; <c>ShippingStepDecisionService</c>): burada yeniden hesaplanmaz. Seçimsiz kararın (eşik, <c>Shortage</c>, alıcı öder) olayı
+    /// <c>shownDifference</c> yazmaz, sorguya girmez (<c>DetailsJson</c> üzerinde <c>LIKE</c>; JSON bellekte ayrıştırılır, SQL'de
+    /// <c>JSON_VALUE</c> yok): kart kararından sonraki seçimsiz karar farkı değiştirmez. Ham fark (<c>difference</c>; <c>Confirmed</c>
+    /// olayınınki de) okunmaz: tahsisin emdiği parayı istek satırının eksi kalanından sonra ikinci kez gösterirdi (tek sinyal). Geri alınıp
+    /// yeniden onaylanan dekontun eski (geri alınmış ya da kapanmış) adımlarının kararı sayılmaz: farkı geri alınmış tahsislere göredir.
+    /// 0 olan fark sözlüğe girmez (gösterilmez). Ayrıntısı okunamayan olay yok sayılır, <c>Error</c> günlüğüne yalnız ödeme ve olay Id'si
+    /// yazılır, sayfa düşmez (<see cref="PaymentShipmentSteps.ShippingRecordsAsync"/>'in kuralı). İzlemez.
     /// </summary>
-    private static PaymentShipmentStepState MostUrgentState(IEnumerable<PaymentShipmentStepState> states) =>
-        states.OrderBy(UrgencyRank).ThenBy(s => s).First();
-
-    /// <summary><see cref="MostUrgentState"/>'in sırası: küçük değer daha acil.</summary>
-    private static int UrgencyRank(PaymentShipmentStepState state) => state switch
+    /// <param name="license">Banka lisansı.</param>
+    /// <param name="steps">Sayfanın ödemelerinin bütün adımları (Id, ödeme ve hâl).</param>
+    /// <param name="ct">İptal.</param>
+    /// <returns>Ödeme → gösterilecek fark (0 değil); kart kararı olmayan ödeme sözlükte yok.</returns>
+    private async Task<IReadOnlyDictionary<Guid, decimal>> ShownDifferencesAsync(Guid license,
+        IReadOnlyList<PaymentShipmentStep> steps, CancellationToken ct)
     {
-        PaymentShipmentStepState.NeedsDecision or PaymentShipmentStepState.BoundNeedsDecision => 0,
-        PaymentShipmentStepState.Waiting => 1,
-        PaymentShipmentStepState.Reverting => 2,
-        PaymentShipmentStepState.Bound => 3,
-        PaymentShipmentStepState.Closed => 4,
-        _ => int.MaxValue,
-    };
+        var shown = new Dictionary<Guid, decimal>();
+        var live = steps
+            .Where(s => s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed))
+            .Select(s => s.Id)
+            .ToHashSet();
+        if (live.Count == 0) return shown;
+        var paymentIds = steps.Select(s => s.PaymentId).Distinct().ToList();
+        var decided = await db.BankDecisionEvents.AsNoTracking()
+            .Where(e => e.LicenseId == license && e.PaymentId != null && paymentIds.Contains(e.PaymentId.Value)
+                        && e.Action == BankDecisionActions.ShipmentDecided
+                        && e.DetailsJson != null && e.DetailsJson.Contains(ShownDifferenceKey))
+            .Select(e => new { e.Id, PaymentId = e.PaymentId!.Value, e.StepId, e.CreatedAt, e.DetailsJson })
+            .ToListAsync(ct);
+        foreach (var payment in decided.Where(e => e.StepId is { } step && live.Contains(step)).GroupBy(e => e.PaymentId))
+            foreach (var card in payment.OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id))
+            {
+                decimal? value;
+                try
+                {
+                    value = JsonSerializer.Deserialize<CardDifference>(card.DetailsJson!, DetailsJsonOptions)?.ShownDifference;
+                }
+                catch (JsonException)
+                {
+                    log.LogError(
+                        "Onaylananlar: ödeme {PaymentId} olay {EventId} kart kararının farkı okunamadı (bozuk ayrıntı); yok sayıldı",
+                        payment.Key, card.Id);
+                    continue;
+                }
+
+                if (value is not { } difference) continue;
+                if (difference != 0m) shown[payment.Key] = difference;
+                break;
+            }
+
+        return shown;
+    }
 
     /// <summary><c>enabled</c> değilken Onaylananlar'ın öğeleri (§2.7; S3b Karar 18): yalnız ödeme alanları ve Onaylananlar'ın ödeme
     /// alanları (<see cref="WithApproval"/>; müşteri ödemenin müşterisi).</summary>
@@ -498,23 +558,27 @@ public sealed class BankTransferReader(
         new(row.TxId, row.DecisionRevision, WireDecision(row), row.Amount, row.OccurredAt, IbanMasked: null, Description: null,
             DescriptionPurged: false, Proposal: null, ManualCustomer: null, Layer: null, Candidates: [], AskReasons: [], Requests: null,
             DismissReason: null, DecidedAt: row.DecidedAt, ApprovalSource: null, ApprovedBy: null, PaymentId: null, Customer: null,
-            TransactionDeleted: false, ShipmentState: null);
+            TransactionDeleted: false, ShipmentState: null, ShipmentReason: null, ShipmentDifference: null);
 
-    /// <summary>Onaylananlar öğesinin ödeme alanları (sınıf özeti, "Alanlar"; S3b Karar 18), iki hâlde de: ödemenin onay kaynağı,
-    /// onaylayan, ödeme, ödemenin müşterisi (<paramref name="refOf"/>'tan), hareketin silindiği ve en acil kargo adımının hâli.</summary>
+    /// <summary>Onaylananlar öğesinin ödeme alanları (sınıf özeti, "Alanlar"; S3b Karar 18; S3d planı Görev 12), iki hâlde de: ödemenin
+    /// onay kaynağı, onaylayan, ödeme, ödemenin müşterisi (<paramref name="refOf"/>'tan), hareketin silindiği, en acil kargo adımının
+    /// hâli ve nedeni (küçük harf) ve kart kararının farkı.</summary>
     private static BankTransferItem WithApproval(BankTransferItem item, PageRow row, Approvals approvals,
-        Func<Guid?, BankCustomerRef?> refOf) =>
-        item with
+        Func<Guid?, BankCustomerRef?> refOf)
+    {
+        var shipment = row.PaymentId is { } paymentId ? approvals.Shipment.GetValueOrDefault(paymentId) : null;
+        return item with
         {
             ApprovalSource = row.ApprovalSource is { } source ? Lower(source) : null,
             ApprovedBy = approvals.ApprovedBy.TryGetValue(row.TxId, out var actor) ? Lower(actor) : null,
             PaymentId = row.PaymentId,
             Customer = refOf(row.CustomerId),
             TransactionDeleted = row.TransactionDeleted,
-            ShipmentState = row.PaymentId is { } paymentId && approvals.Shipment.TryGetValue(paymentId, out var step)
-                ? Lower(step)
-                : null,
+            ShipmentState = shipment is null ? null : Lower(shipment.State),
+            ShipmentReason = shipment?.Reason is { } reason ? Lower(reason) : null,
+            ShipmentDifference = shipment?.Difference,
         };
+    }
 
     /// <summary>Öğenin kararı, küçük harf: satırınki; hareketi silinmiş banka ödemesinde (karar satırı yok) ödemenin kaynağından
     /// (<c>BankAuto</c> ⇒ <c>autoapproved</c>, değilse <c>approved</c>).</summary>
@@ -603,7 +667,9 @@ public sealed class BankTransferReader(
                 PaymentId: null,
                 Customer: null,
                 TransactionDeleted: false,
-                ShipmentState: null);
+                ShipmentState: null,
+                ShipmentReason: null,
+                ShipmentDifference: null);
             return approvals is null ? item : WithApproval(item, p.Row, approvals, RefOf);
         }).ToList();
     }
@@ -692,8 +758,14 @@ public sealed class BankTransferReader(
 
     /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
     /// platform boş, silinmişse kullanıcı adı boş.</summary>
-    private async Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(Guid license, IEnumerable<Guid> ids,
-        CancellationToken ct)
+    private Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(Guid license, IEnumerable<Guid> ids, CancellationToken ct) =>
+        CustomerRefsAsync(db, license, ids, ct);
+
+    /// <summary>Müşteri başvurularının tek kuralı (sınıf özeti, "Alanlar"; kargo adımı listesinin müşterisi de bunu okur, S3d planı
+    /// Görev 10): Id projeksiyon Id'sinin hex'i ("N"); asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
+    /// platform boş, silinmişse kullanıcı adı boş. İzlemesiz okur.</summary>
+    internal static async Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(LicenseDbContext db, Guid license,
+        IEnumerable<Guid> ids, CancellationToken ct)
     {
         var wanted = ids.Distinct().ToList();
         if (wanted.Count == 0) return new Dictionary<Guid, BankCustomerRef>();
@@ -757,14 +829,22 @@ public sealed class BankTransferReader(
         bool TransactionDeleted);
 
     /// <summary>Onaylananlar'ın sayfa başına okunan ekleri (<see cref="ApprovalsAsync"/>): onaylayan (hareket → son karar olayının
-    /// aktörü) ve kargo (ödeme → en acil adımın hâli).</summary>
+    /// aktörü) ve kargo (ödeme → en acil adımın hâli ve nedeni, kart kararının farkı).</summary>
     private sealed record Approvals(IReadOnlyDictionary<Guid, BankDecisionActorKind> ApprovedBy,
-        IReadOnlyDictionary<Guid, PaymentShipmentStepState> Shipment)
+        IReadOnlyDictionary<Guid, ShipmentSummary> Shipment)
     {
         /// <summary>Boş ekler: satırsız sayfa.</summary>
         public static readonly Approvals None = new(new Dictionary<Guid, BankDecisionActorKind>(),
-            new Dictionary<Guid, PaymentShipmentStepState>());
+            new Dictionary<Guid, ShipmentSummary>());
     }
+
+    /// <summary>Ödemenin kargo özeti (<see cref="ApprovalsAsync"/>): en acil adımın hâli ve nedeni (aynı adımdan) ve gösterilecek fark
+    /// (boş: kart kararı yok, fark 0 ya da seçimli nedenle karar bekleyen adım var).</summary>
+    private sealed record ShipmentSummary(PaymentShipmentStepState State, PaymentShipmentStepReason? Reason, decimal? Difference);
+
+    /// <summary>Kart kararı olayının (<c>ShipmentDecided</c>) <c>DetailsJson</c>'ından yalnız gösterilen fark (<c>shownDifference</c>);
+    /// ham fark (<c>difference</c>) ve öbür anahtarlar okunmaz.</summary>
+    private sealed record CardDifference(decimal? ShownDifference);
 
     /// <summary>Havalenin istekleri, aday dekontları ve kapanmış isteklerin geri alınabilir tahsisleri (henüz telde değil;
     /// <see cref="RequestsPartAsync"/>).</summary>
