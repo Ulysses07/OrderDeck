@@ -341,7 +341,7 @@ public sealed class ShopperPaymentSubmissionService
         }
 
         // 13. Push notification to broadcaster (best-effort, don't throw)
-        //     Başlık ve gövde yalnız "Yeni dekont": ödeyen adı, tutar ve uyarı kodları FCM'ye ve kilit ekranına gitmez
+        //     Başlık "Yeni dekont", gövde "1 yeni dekont": ödeyen adı, tutar ve uyarı kodları FCM'ye ve kilit ekranına gitmez
         //     (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6). Uyarının varlığı data'da (hasFraudFlags), kodları
         //     uygulamada. Metin WPF senkronunun bildirimiyle ortak (BroadcasterPushTexts).
         try

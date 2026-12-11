@@ -75,7 +75,7 @@ public class PushNotificationHookTests : IClassFixture<ApiFactory>
         n.CustomerId.Should().Be(customerId);
         n.Title.Should().Be("Yeni dekont");
         // KVKK karar 9: gövde yalnız sayı; ödeyen adı ve tutar kilit ekranına ve FCM'ye gitmez.
-        n.Body.Should().Be("Yeni dekont");
+        n.Body.Should().Be("1 yeni dekont");
         n.Body.Should().NotContain(payer).And.NotContain("250");
         n.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "licenseId", "count" });
         n.Data["type"].Should().Be("payment");

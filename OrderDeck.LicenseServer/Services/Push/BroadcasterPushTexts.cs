@@ -14,13 +14,14 @@ public static class BroadcasterPushTexts
     /// yükleme (<c>ShopperPaymentSubmissionService</c>) aynı metni kullanır.</summary>
     public const string NewReceiptTitle = "Yeni dekont";
 
-    /// <summary>"Yeni dekont" bildiriminin gövdesi: tek dekontta "Yeni dekont", çokta "{n} yeni dekont". İki dekont yolu bu
+    /// <summary>"Yeni dekont" bildiriminin gövdesi: "{n} yeni dekont", tek dekontta da ("1 yeni dekont"; başlığı tekrarlamasın,
+    /// sahip kararı, S3c PR'ı soru 1). İki dekont yolu bu
     /// fonksiyonu çağırır (biri değişip öbürü unutulmasın).</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> 1'den küçükse (bildirilecek dekont yok).</exception>
     public static string NewReceiptBody(int count)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
-        return count == 1 ? "Yeni dekont" : $"{count} yeni dekont";
+        return $"{count} yeni dekont";
     }
 
     /// <summary>Banka havalesi bildiriminin başlığı (spec §6 "Yayıncıya push"; S3c planı Karar 4-5).</summary>

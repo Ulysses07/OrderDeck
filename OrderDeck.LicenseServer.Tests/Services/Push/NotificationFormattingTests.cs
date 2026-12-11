@@ -14,12 +14,13 @@ public class NotificationFormattingTests
     // KVKK karar 9 (banka havalesi spec'i 2026-10-10 §6): yayıncının "Yeni dekont" bildirimi kilit ekranına ve FCM'ye
     // ödeyen adı ve tutar taşımaz; gövde yalnız sayıdır, ayrıntı uygulamada.
     [Fact]
-    public void Tek_dekont_yalniz_Yeni_dekont()
+    public void Tek_dekont_govdesi_1_yeni_dekont()
     {
         var (title, body) = LicensesPaymentsSyncController.BuildPaymentNotification(1);
 
         title.Should().Be("Yeni dekont");
-        body.Should().Be("Yeni dekont");
+        // Sahip kararı (S3c PR'ı, soru 1 = 2): tek dekontta gövde başlığı tekrarlamaz, çoklu biçimle aynı.
+        body.Should().Be("1 yeni dekont");
     }
 
     [Fact]

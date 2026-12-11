@@ -804,7 +804,7 @@ public sealed class ShopperPaymentSubmissionServiceTests
         var notif = notifSender.Sent.Should().ContainSingle().Subject;
         notif.CustomerId.Should().Be(customer.Id);
         notif.Title.Should().Be("Yeni dekont");
-        notif.Body.Should().Be("Yeni dekont");
+        notif.Body.Should().Be("1 yeni dekont");
         notif.Body.Should().NotContain(payer).And.NotContain("1234").And.NotContain("iban-mismatch");
         notif.Data!.Keys.Should().BeEquivalentTo(new[] { "type", "paymentId", "licenseId", "hasFraudFlags" });
         notif.Data["type"].Should().Be("payment");

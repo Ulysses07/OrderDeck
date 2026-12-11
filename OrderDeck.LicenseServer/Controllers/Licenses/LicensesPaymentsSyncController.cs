@@ -238,8 +238,8 @@ public sealed class LicensesPaymentsSyncController : ControllerBase
     }
 
     /// <summary>
-    /// Yeni bekleyen dekontların push metni: yalnız sayı. Tek dekont → başlık ve gövde "Yeni dekont", çoklu → gövde
-    /// "{N} yeni dekont". Ödeyen adı ve tutar YAZILMAZ: gövde Google FCM'ye ve tenant'ın bütün cihazlarının kilit ekranına
+    /// Yeni bekleyen dekontların push metni: yalnız sayı. Başlık "Yeni dekont", gövde "{N} yeni dekont" (tek dekontta da:
+    /// "1 yeni dekont"). Ödeyen adı ve tutar YAZILMAZ: gövde Google FCM'ye ve tenant'ın bütün cihazlarının kilit ekranına
     /// gider (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6). Metin uygulamadan yüklemeyle ortak
     /// (<see cref="BroadcasterPushTexts"/>).
     /// </summary>
