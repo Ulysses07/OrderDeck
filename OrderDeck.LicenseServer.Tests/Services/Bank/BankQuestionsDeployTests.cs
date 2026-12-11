@@ -62,7 +62,9 @@ public sealed class BankQuestionsDeployTests
     /// e-postaları yedekten dönüşün dayanağıdır, satır atlamaya açık). S2b, S3a, S3b ve S3d'nin geri alma blokları da
     /// bulunmalı (S3a: pencerede açılan kiranın istekteki değerleri boş kalır; S3b: göç dar IBAN tekilini düşürür, geri dönülen
     /// S3a imajı çok bağa hazırdır; S3d: önceki imajın koşucusu yok, adımlar ve kargo kararının geri çevrilmesi bekler) ve
-    /// <c>enable</c>'ın üçüncü koşulu (<c>Bank:MinClientVersion</c>; kuru koşunun "Koşul 3" satırı).</summary>
+    /// <c>enable</c>'ın üçüncü koşulu (<c>Bank:MinClientVersion</c>; kuru koşunun "Koşul 3" satırı). S3c'nin bloğu (göç yalnız
+    /// <c>BankFeedAlerts</c>'ı ekler; pencerede "Yeni dekont" yeniden ad ve tutar taşır) ve pilot kapılarında bekçinin
+    /// <c>Admin__AlertEmail</c> satırı da bulunmalı.</summary>
     [Fact]
     public void README_komutlari_ve_geri_alma_uyarisi_var()
     {
@@ -78,7 +80,9 @@ public sealed class BankQuestionsDeployTests
             .And.Contain("Koşul 3", "enable'ın üçüncü koşulu (Bank:MinClientVersion) ve kuru koşunun satırı yazılı olmalı")
             .And.Contain(
                 "`SELECT DISTINCT SubjectId FROM DataDestructionRecords WHERE [Trigger] = 'shopper-purge' AND OccurredAt >= '<geri alma anı>'`",
-                "pencerede silinenler imha kaydından listelenmeli");
+                "pencerede silinenler imha kaydından listelenmeli")
+            .And.Contain("Banka Faz 2 S3c tabanı", "geri alma bölümünde S3c bloğu olmalı")
+            .And.Contain("bekçinin pilot kapısı", "pilot kapılarında Admin__AlertEmail satırı olmalı");
     }
 
     private static string ReadRepoFile(string relativePath) => File.ReadAllText(FindRepoFile(relativePath));
