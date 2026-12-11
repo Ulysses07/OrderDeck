@@ -50,7 +50,9 @@ public sealed record BankRuleVersionCounters(int RuleVersion, int Asked, int Ask
 /// <c>Reverted ∧ revert</c>, bağ kaldırma = <c>Reverted ∧ unlink</c>. Otomatik tutar / tutmaz = sorulan ∧ <c>WouldAutoApprove</c> doğru /
 /// yanlış (<c>Unmatched</c> ve <c>ClosedByReceipt</c>'in yanlışı nöbetçi değerdir, <c>Excluded</c>'da boş, <c>Reevaluated</c>'ınki açık
 /// yanlış: girmez). <c>EvaluatedOrderSet</c> yalnız sorulan nüfusta; <c>ConfirmedOrderSet</c> insanın seçtiği küme (<c>receipt-link</c>
-/// ve reeval-sonrası paydada değil); ikisinde doğru / yanlış / boş ayrı.</para>
+/// ve reeval-sonrası paydada değil); ikisinde doğru / yanlış / boş ayrı. Türü okunamayan <c>Confirmed</c> (bozuk JSON, tanınmayan
+/// <c>kind</c>) hiçbir karar sayacına ve <c>ConfirmedOrderSet</c> paydasına girmez (<c>receipt-link</c> olup olmadığı bilinmez; payda
+/// karar sayaçlarıyla aynı nüfus; S3b'den beri <c>kind</c> hep yazılır, belgeli sınır).</para>
 /// <para><b>Uyum / çelişki ve yanıtsız</b> (e), hareket başına, grup ilk <c>Evaluated</c>'ın <c>RuleVersion</c>'ı. Pencere içi
 /// <c>Evaluated</c> <c>decision = awaiting</c> ise ilk sorudur; kesimi o olaydan hareketin ilk <c>Reevaluated</c>'ına (yoksa sona)
 /// kadardır. Kesim sırayla katlanır: <c>Confirmed</c>, <c>ReceiptClosed</c>, <c>Declined</c>, <c>Dismissed</c> son kararı yazar;
@@ -168,7 +170,7 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
                         case ReceiptApprove: if (post) t.ReevalReceipt++; else t.ReceiptApprove++; break;
                         case ReceiptLink: if (post) t.ReevalReceipt++; else t.ReceiptLink++; break;
                     }
-                    if (!post && e.Kind != ReceiptLink) t.ConfirmedOrderSet.Add(e.OrderSetReliable);
+                    if (!post && e.Kind is not null && e.Kind != ReceiptLink) t.ConfirmedOrderSet.Add(e.OrderSetReliable);
                     break;
                 }
                 case BankDecisionActions.ReceiptClosed:

@@ -392,6 +392,25 @@ public sealed class BankDecisionMetricsTests
         v.ConfirmedOrderSet.Should().Be(new BankTriCount(1, 1, 1));
     }
 
+    /// <summary>Karar 9 (d) ve Review Focus 5: türü okunamayan <c>Confirmed</c> (bozuk ya da boş <c>DetailsJson</c>, tanınmayan
+    /// <c>kind</c>) hiçbir karar sayacına girmez ve <c>ConfirmedOrderSet</c> paydasına da girmez: <c>receipt-link</c> olup olmadığı
+    /// bilinmez, payda karar sayaçlarıyla aynı nüfusa bakar (sessizce bir kovaya düşmez).</summary>
+    [Fact]
+    public async Task Turu_okunamayan_Confirmed_karar_sayaclarina_ve_ConfirmedOrderSet_paydasina_girmez()
+    {
+        using var store = new Store();
+        store.Add(
+            store.Raw(BankDecisionActions.Confirmed, Guid.NewGuid(), "{\"kind\":", orderSet: true, customer: Guid.NewGuid()),
+            store.Raw(BankDecisionActions.Confirmed, Guid.NewGuid(), json: null, orderSet: false, customer: Guid.NewGuid()),
+            store.Confirmed(Guid.NewGuid(), $"kind-{Guid.NewGuid():N}", orderSet: null));
+
+        var v = await store.VersionAsync();
+
+        (v.Yes, v.OtherCustomer, v.ReceiptApprove, v.ReceiptLink, v.ReevalYes, v.ReevalOther, v.ReevalReceipt)
+            .Should().Be((0, 0, 0, 0, 0, 0, 0));
+        v.ConfirmedOrderSet.Should().Be(new BankTriCount(0, 0, 0));
+    }
+
     /// <summary>Uçtan uca (Review Focus 5 son madde): üretimin yazdığı olaylar (S3c Görev 6'nın iki anahtarı) ölçümün okuduğu
     /// biçimdedir. tx1 kullanıcı adlı → <c>EvaluateAsync</c> <c>Awaiting</c> → aynı kişiye <c>ConfirmAsync</c> (<c>proposal</c>; istek
     /// yok, iki küme boş): sorulan, "Evet" ve uyum. tx2 sinyalsiz → <c>Unmatched</c> → "Müşteri ödemesi değil" → geri aç: soru değil,
