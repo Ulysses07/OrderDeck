@@ -2017,6 +2017,44 @@ public sealed class ShopperPurgeServiceTests
     }
 
     [Fact]
+    public async Task Shopper_silmesinde_IBAN_izsiz_kullanici_adi_sorusu_kimlik_kuraliyla_onerisiz_kalir_revizyon_bir_kez_artar()
+    {
+        // KVKK silmesinin asıl hâli: soru silinen kişiyi yalnız açıklamadaki kullanıcı adıyla öneriyor; satırın IBAN izi yok
+        // (kullanıcı adı katmanı, IBAN desteği yok, kanıtta "iban-memory" yok) ve kişinin aynı özette bağı yok: öneri kuralı satıra
+        // girmez, soruyu yalnız kimlik kuralının kolu (S4 planı Karar 6) önerisiz bırakır. Öneriden doğan neden gider, dekont ve yaş
+        // kalır, revizyon bir artar. Karar kalır, olay yazılmaz; satır kimlik kaydında bir kez.
+        using var db = NewDb();
+        var username = $"m{Guid.NewGuid():N}";
+        var (shopper, license, purgedId) = SeedLinkedShopper(db, username);
+        var tx = BankTx(license);
+        var row = BankMatch(tx, PaymentMatchStatus.Proposed, purgedId, null);
+        (row.Layer, row.Confidence, row.Evidence, row.SupportedByIbanMemory, row.MatcherVersion) =
+            (PaymentMatchLayer.UsernameInDescription, PaymentMatcher.UsernameConfidence,
+                $"username={BankTextNormalizer.UsernameKey(username)}", false, PaymentMatcher.PersonLevelVersion);
+        Decide(row, PaymentMatchDecision.Awaiting,
+            BankAskReason.UsernameOnly, BankAskReason.ReceiptOtherCustomer, BankAskReason.TooOld);
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(row);
+        await db.SaveChangesAsync();
+
+        await Build(db).Service.PurgeAsync(shopper.Id, default);
+
+        var m = await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+        (m.Decision, m.Status, m.ProposedWpfCustomerId, m.Evidence).Should().Be(
+            (PaymentMatchDecision.Awaiting, PaymentMatchStatus.NoProposal, (Guid?)null, (string?)null),
+            "soru kalır, önerisiz sorulur");
+        (m.AskReasons, m.DecisionRevision).Should().Be(
+            (BankAskReasons.Format([BankAskReason.ReceiptOtherCustomer, BankAskReason.TooOld]), 2),
+            "öneriden doğan neden gider, dekont ve yaş kalır; revizyon bir kez artar");
+        (await db.BankDecisionEvents.AsNoTracking().AnyAsync()).Should().BeFalse("karar değişmedi: olay yazılmaz");
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.LinkedMatchTarget)
+                .Select(r => r.RowCount).ToListAsync())
+            .Should().Equal([1], "satır kimlik ve kanıt kaydında, bir kez");
+        (await db.DataDestructionRecords.AsNoTracking().AnyAsync(r => r.Target == BankSubjectScrub.MatchEvidenceTarget))
+            .Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Shopper_silmesinde_kullanici_adi_anahtari_kanitta_gecen_onerisiz_soruda_ayni_kural()
     {
         // Madde 11'in istisnası (PR #577 "Devredilenler"): önerisiz sorunun IBAN izi yalnız kanıttadır ve kanıt silinen kişinin

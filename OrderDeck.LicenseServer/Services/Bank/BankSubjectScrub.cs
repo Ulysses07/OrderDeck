@@ -144,7 +144,7 @@ public static class BankSubjectScrub
     /// <para>Karar katmanındaki satırda da (madde 11, S3a; sahip kararı 30.11.2026, tasarım §16-11; S3a planı Karar 11): soru kalır,
     /// önerisiz sorulur, yayıncı müşteriyi kendisi seçer (kimlik kuralının karar satırı da, <see cref="MatchForCustomer"/>; S4 planı
     /// Karar 6). Kol yine karar anından seçilir, karar katmanı onu yazmaz (S3a planı Karar 5): S3a'nın sorusunda boştur (kararsız
-    /// kol), dekontla kapanan satırda doludur (kararlı kol).
+    /// kol), dekontla kapanan satırda doludur (kararlı kol).</para>
     /// <para><b>Tetik okunan hâldir</b> (S4 planı Karar 6, madde 11'in istisnası; PR #577 "Devredilenler"): satırın okunduğu hâlinde
     /// (izlenen satırın özgün değerleri) IBAN'dan türeyen iz (katman IBAN hafızası, IBAN desteği ya da kanıtta <c>iban-memory</c>)
     /// VE öneri ya da kanıt var. Kimlik kuralı (<see cref="MatchForCustomer"/>) ya da kanıt kuralı (<see cref="MatchEvidence"/>)
