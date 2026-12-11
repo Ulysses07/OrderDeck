@@ -818,9 +818,12 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >   listesi banka satırının referansını yeniden döndürür (prod'da sorular
 >   açık lisans ve banka satırı yok).
 > - Pencerede yazılan `Evaluated`/`Reevaluated` ve `Confirmed` olayları yeni
->   anahtarları (`decision`, `confirmsProposal`) taşımaz: ölçüm kutusu onları
->   "bilinmiyor" satırlarında gösterir (sorulan: `AskedUnknown`; o
->   hareketlerin kararları uyum ya da çelişkide değil, `AgreementUnknown`'da).
+>   anahtarları (`decision`, `confirmsProposal`) taşımaz. Ölçüm kutusunda:
+>   anahtarsız `Evaluated` sorulan yerine "bilinmiyor"da (`AskedUnknown`) görünür,
+>   önerili hareketin kararları uyum ya da çelişkide değil `AgreementUnknown`'dadır;
+>   anahtarsız `Confirmed` türüne göre (Evet, Başka müşteri, dekont) olağan
+>   sayılır, yalnız uyum hükmü `AgreementUnknown`'a düşer; `Reevaluated`
+>   anahtara bakılmadan "yeniden sorulan"da olağan sayılır.
 >
 > Pencere sayımı (salt okunur, S3c yeniden yayınlanmadan önce koşulur):
 > `SELECT Action, COUNT(*) FROM BankDecisionEvents WHERE CreatedAt >= '<geri alma anı>' AND Action IN ('Evaluated', 'Reevaluated', 'Confirmed') GROUP BY Action`
