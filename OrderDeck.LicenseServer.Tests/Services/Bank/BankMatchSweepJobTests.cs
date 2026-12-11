@@ -9,6 +9,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -963,6 +964,41 @@ public sealed class BankMatchSweepJobTests
         await DecisionJob(db, new LogRecorder(), push).RunAsync(CancellationToken.None);
 
         push.Sent.Should().HaveCount(2, "ikinci koşu yeni soru doğurmaz, bildirim üretmez");
+    }
+
+    /// <summary>Karar 4 (ii): 1. aşama, 1b ve 3. aşamanın yeni soruları aynı sayaca girer, lisans başına TEK bildirimde toplanır.
+    /// Aynı lisansta satırsız hareket (1. aşama), gölgede yazılmış <see cref="PaymentMatchDecision.None"/> satırlı hareket (yalnız
+    /// 1b seçer: satırı olduğu için 1. aşama almaz) ve bağdan eski eşleşmeyen havale (3. aşama); üçü de soruya döner, bildirim bir
+    /// tane, sayı üç.</summary>
+    [Fact]
+    public async Task Birinci_asama_1b_ve_ucuncu_asamanin_sorulari_lisans_basina_tek_bildirimde_toplanir()
+    {
+        using var db = NewDb(); var lic = EnabledLicense(db);
+        var customer = AddCustomer(db, lic, "ornek_musteri34");
+        var now = DateTimeOffset.UtcNow;
+        var firstStage = Tx(lic, "HAVALE ornek_musteri34", TimeSpan.FromDays(3));
+        db.BankTransactions.Add(firstStage);
+        var queued = HashedTx(db, lic, NewHash(), TimeSpan.FromDays(2), Undecided(now.AddDays(-2)),
+            description: "HAVALE ornek_musteri34");
+        var hash = NewHash();
+        var unmatched = HashedTx(db, lic, hash, TimeSpan.FromDays(4), UnmatchedRow(now.AddDays(-4)));
+        Bond(db, lic, customer.Id, hash, now.AddHours(-1), source: null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == queued.Id)).Decision
+            .Should().Be(PaymentMatchDecision.None, "ön koşul: 1b'nin hareketi karar katmanına girmemiş satırlı");
+        var push = new RecordingNotificationSender();
+
+        await DecisionJob(db, new LogRecorder(), push).RunAsync(CancellationToken.None);
+
+        (await db.PaymentMatches.AsNoTracking()
+                .Where(m => m.BankTransactionId == firstStage.Id || m.BankTransactionId == queued.Id
+                    || m.BankTransactionId == unmatched.Id)
+                .Select(m => m.Decision).ToListAsync())
+            .Should().Equal(Enumerable.Repeat(PaymentMatchDecision.Awaiting, 3), "ön koşul: üç aşamanın her biri bir soru doğurdu");
+        var sent = push.Sent.Should().ContainSingle("lisans başına tek bildirim").Subject;
+        sent.CustomerId.Should().Be(await TenantOf(db, lic));
+        sent.Body.Should().Be(BroadcasterPushTexts.BankTransferBody(3), "1. aşama + 1b + 3. aşama");
     }
 
     /// <summary>Review Focus 1: koşu bir hareketin hatasıyla düşse de (sonda <see cref="AggregateException"/>) commit edilmiş
