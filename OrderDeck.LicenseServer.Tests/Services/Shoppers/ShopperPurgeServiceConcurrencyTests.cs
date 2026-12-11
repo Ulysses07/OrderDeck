@@ -1,7 +1,12 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
+using System.Security.Claims;
 using System.Security.Cryptography;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.RazorPages;
+using Microsoft.AspNetCore.Mvc.ViewFeatures;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -10,6 +15,7 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Pages.Admin.Shoppers;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
@@ -1118,6 +1124,39 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Baska_shopperin_dekontunu_eszamanli_yazar_baska_musteriye_baglarsa_yeniden_deneme_bagi_koparmaz()
+    {
+        // Kontrolcü kararı 29: başka bir shopper'ın dekontu silinen müşteriyi (C) gösteriyor (Karar 8 (ii)). Silme okuduktan sonra
+        // kaydından hemen önce eşzamanlı yazar o dekontu reddeder VE müşterisini başka bir müşteriye (C2) çevirir. Yeniden deneme
+        // tazelenen satırda C2'yi görür: C2 silinen küme dışında, bağ başka kişinin geçerli bağıdır, koparılmaz. Eski kodda yeniden
+        // deneme müşteri bağını koşulsuz boşaltıyordu (kırmızı).
+        var s = await SeedAsync();
+        var otherShopper = await SeedShopperAsync();
+        var c2 = await SeedOtherCustomerAsync(s.LicenseId);
+        var key = NewMediaKey(s.LicenseId);
+        var receipt = Receipt(s.LicenseId, otherShopper, s.WpfCustomerId, key);
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.Payments.Add(receipt);
+            await seed.SaveChangesAsync();
+        }
+        var storage = new RecordingStorage();
+        var rebind = new BeforeEntityUpdate<Payment>(async () => await RejectAsync(receipt.Id, rebindTo: c2));
+        await using var db = NewDb(rebind);
+
+        var result = await Service(db, storage: storage).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        rebind.Fired.Should().Be(1, "yeniden deneme eşzamanlı yazıyla bir kez daha karşılaşmadı");
+        await using var verify = NewDb(interceptor: null);
+        var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
+        (stored.WpfCustomerId, stored.Status, stored.PayerName, stored.MediaObjectKey, stored.ShopperId, stored.PdfPurgedAt)
+            .Should().Be(((Guid?)c2, PaymentStatus.Rejected, receipt.PayerName, (string?)key, (Guid?)otherShopper,
+                (DateTimeOffset?)null), "başka kişinin geçerli bağı kalır; eşzamanlı yazı kalır");
+        storage.Deleted.Should().NotContain(key, "başka shopper'ın dosyası silinmez");
+    }
+
+    [Fact]
     public async Task Kilit_alinamazsa_silme_hicbir_satir_yazmaz_ileti_BusyMessage()
     {
         // Başka bir bağlam lisansın karar kilidini paylaşımlı tutuyor; silmenin kilit sınırı 1 sn. Silme meşgul iletisiyle düşer,
@@ -1373,6 +1412,119 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
             (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == twice.Seed.ShopperId)).Should().Be(0);
             (await verify.OrphanedMediaObjects.AsNoTracking().CountAsync(o => o.ObjectKey == twice.FailedKey)).Should().Be(0);
         }
+    }
+
+    [Fact]
+    public async Task Kurban_silmenin_bastan_denemesinden_sonra_sayfa_talebi_isler_notu_yazar()
+    {
+        // Kontrolcü kararı 28: silme talepleri sayfası talebi silmeyle aynı bağlamda izleyerek okur, sonra silmeyi çağırır ve
+        // ardından talebe HandledAt, HandledBy ve Notes yazıp kaydeder. Silmenin kaydı bir kez kilitlenme kurbanı olur (1205) ve
+        // silme baştan dener: çağıranın girdisi (silmenin dokunmadığı türde) korunur, sayfanın yazımı kaydedilir. Eski kodda
+        // baştan deneme talebin girdisini de ayırıyordu: sayfanın kaydı hiçbir şey yazmaz, talep bekleyende kalır, KVKK kanıtı
+        // olan not kaybolurdu (kırmızı).
+        var v = await SeedVictimAsync();
+        var request = new ShopperDeletionRequest
+        {
+            Id = Guid.NewGuid(), ShopperId = v.Seed.ShopperId, PhoneAtRequest = TestPhone.NewE164(),
+            RequestedAt = DateTimeOffset.UtcNow.AddDays(-1),
+        };
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.ShopperDeletionRequests.Add(request);
+            await seed.SaveChangesAsync();
+        }
+        var adminName = $"admin-{Guid.NewGuid():N}";
+        var deadlock = new ShopperUpdateDeadlock(times: 1);
+        var audit = new RecordingAudit();
+        IActionResult page;
+        await using (var db = NewDb(deadlock))
+        {
+            var model = PageOf(db, Service(db, storage: new RecordingStorage(v.FailedKey)), audit, adminName);
+            page = await model.OnPostPurgeAsync(request.Id, handled: false, pageNumber: 1, CancellationToken.None);
+        }
+
+        page.Should().BeOfType<RedirectToPageResult>();
+        deadlock.Injected.Should().Be(1, "silmenin kaydı bir kez kurban oldu, baştan denendi");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == v.Seed.ShopperId)).FullName.Should().Be("[Silindi]");
+        var stored = await verify.ShopperDeletionRequests.AsNoTracking().SingleAsync(r => r.Id == request.Id);
+        stored.HandledAt.Should().NotBeNull("talep işlenmiş olarak kaydedilir");
+        stored.HandledBy.Should().Be(adminName);
+        stored.Notes.Should().StartWith("1 ödeme temizlendi").And.Contain("1 dekont depodan silinemedi",
+            "not silmenin sayılarını taşır");
+        audit.Events.Should().Equal(AuditEvents.ShopperPurged);
+    }
+
+    [Fact]
+    public async Task Cagiranin_izledigi_shopper_bastan_denemede_korunmaz_imha_kayitlari_tek_denemeninki()
+    {
+        // Kontrolcü kararı 28'in sınırı: çağıranın girdisi yalnız silmenin dokunmadığı türdeyse korunur. Çağıran shopper'ı aynı
+        // bağlamda izlemişse ilk deneme o örneği boşaltır; baştan denemede korunsaydı taze okuma kimlik çözümlemesiyle boşaltılmış
+        // örneği döndürür, shopper'ın imha kaydı "kişisel alan kalmadı" diye yazılmazdı. Shopper silmenin türüdür, ayrılır: imha
+        // kayıtları tek denemeli koşununkiyle aynı (kural koruması).
+        var control = await SeedVictimAsync();
+        await using (var db = NewDb(interceptor: null))
+            (await Service(db, storage: new RecordingStorage(control.FailedKey)).PurgeAsync(control.Seed.ShopperId,
+                CancellationToken.None)).Should().NotBeNull();
+        var expected = await RecordShapesAsync(control.Seed);
+
+        var v = await SeedVictimAsync();
+        var deadlock = new ShopperUpdateDeadlock(times: 1);
+        await using (var db = NewDb(deadlock))
+        {
+            (await db.Shoppers.SingleAsync(x => x.Id == v.Seed.ShopperId)).FullName.Should().Be("Ornek Musteri", "çağıran izler");
+            (await Service(db, storage: new RecordingStorage(v.FailedKey)).PurgeAsync(v.Seed.ShopperId, CancellationToken.None))
+                .Should().NotBeNull();
+        }
+
+        deadlock.Injected.Should().Be(1);
+        (await RecordShapesAsync(v.Seed)).Should().BeEquivalentTo(expected, "çağıranın bayat shopper örneği baştan denemeye girmez");
+    }
+
+    /// <summary>Silme talepleri sayfasının modeli, silmeyle aynı bağlamda (sayfanın gerçek kapsamı gibi); yönetici kimliği üretilir.</summary>
+    private static DeletionRequestsModel PageOf(LicenseDbContext db, ShopperPurgeService purge, IAuditService audit, string adminName)
+    {
+        var http = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                [new Claim("username", adminName), new Claim("sub", Guid.NewGuid().ToString())], "test")),
+        };
+        return new DeletionRequestsModel(db, purge, audit)
+        {
+            PageContext = new PageContext { HttpContext = http },
+            TempData = new TempDataDictionary(http, new NoTempDataProvider()),
+        };
+    }
+
+    private sealed class NoTempDataProvider : ITempDataProvider
+    {
+        public IDictionary<string, object> LoadTempData(HttpContext context) => new Dictionary<string, object>();
+
+        public void SaveTempData(HttpContext context, IDictionary<string, object> values)
+        {
+        }
+    }
+
+    /// <summary>Denetim sahtesi: yalnız olay türlerini kaydeder (sayfanın denetim satırı silmenin kaydından sonra).</summary>
+    private sealed class RecordingAudit : IAuditService
+    {
+        public List<string> Events { get; } = [];
+
+        public Task LogAsync(string eventType, string targetType, string? targetId, object? details = null,
+            CancellationToken ct = default)
+        {
+            Events.Add(eventType);
+            return Task.CompletedTask;
+        }
+
+        public Task LogLoginAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task LogLogoutAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task LogCustomerEventAsync(Guid customerId, string customerEmail, string eventType, string targetType,
+            string? targetId, object? details, string? ipAddress, CancellationToken ct = default) => Task.CompletedTask;
     }
 
     /// <summary>Kurban testinin tohumu: <see cref="SeedAsync"/> + shopper'ın dosyası depoda silinemeyen dekontu ve kişinin IBAN bağı
@@ -1672,13 +1824,15 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
 
     private static string NewMediaKey(Guid licenseId) => $"{ShopperPaymentKeys.LicensePrefix(licenseId)}{Guid.NewGuid():N}.pdf";
 
-    /// <summary>Kilitsiz dekont reddi gibi: ayrı bağlamda <c>Status</c> jetonunu ilerletir; kararın damgasını döner.</summary>
-    private async Task<DateTimeOffset> RejectAsync(Guid paymentId)
+    /// <summary>Kilitsiz dekont reddi gibi: ayrı bağlamda <c>Status</c> jetonunu ilerletir; kararın damgasını döner.
+    /// <paramref name="rebindTo"/> verilirse aynı yazı dekontun müşterisini de ona çevirir.</summary>
+    private async Task<DateTimeOffset> RejectAsync(Guid paymentId, Guid? rebindTo = null)
     {
         await using var other = NewDb(interceptor: null);
         var p = await other.Payments.SingleAsync(x => x.Id == paymentId);
         var at = DateTimeOffset.UtcNow;
         (p.Status, p.RejectedAt, p.RejectReason, p.UpdatedAt) = (PaymentStatus.Rejected, at, "Dekont okunamadi", at);
+        if (rebindTo is { } customer) p.WpfCustomerId = customer;
         await other.SaveChangesAsync();
         return at;
     }

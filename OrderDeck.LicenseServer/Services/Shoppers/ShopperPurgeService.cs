@@ -70,6 +70,10 @@ public sealed record ShopperPurgeResult(
 /// kilidi sırayla ÖZEL alınarak koşar (S4 planı Karar 2; ayrıntı <see cref="PurgeAsync(Guid, string, Guid?, CancellationToken)"/>
 /// içinde): silme ile karar yazımı sıraya girer. Kilit alınamazsa <see cref="BankDecisionExclusiveBusyException"/>, hiçbir satır
 /// yazılmaz. InMemory'de işlem ve kilit yoktur.</para>
+///
+/// <para>Sözleşme (çağıran): silme çağıranın bağlamını paylaşır. Baştan denemede ve düşüşte silmenin izleyicide bıraktığı girdiler
+/// ayrılır; çağrıdan önce izlenen girdiler silmenin dokunmadığı türdeyse korunur (silme talepleri sayfasının talep satırı: işlendi
+/// yazımı silmeden sonra kaydedilir), silmenin türündeyse korunmaz (bayat örnek). Ayrıntı <c>PurgeAsync</c>'in açıklamasında.</para>
 /// </summary>
 public sealed class ShopperPurgeService
 {
@@ -136,8 +140,20 @@ public sealed class ShopperPurgeService
     /// (<see cref="DataDestruction.ActorOf"/>), kullanıcı adı değil (KVKK Ö-14).</param>
     /// <param name="requestId">Silmeyi doğuran <see cref="ShopperDeletionRequest"/>'in kimliği; imha kaydına yazılır (KVKK Ö-13:
     /// süresiz kayıt başvuruya birleştirme olmadan bağlanır).</param>
+    /// <remarks>
+    /// <b>Çağıranın izleyicisi</b> (kontrolcü kararı 28): silme çağıranın bağlamını kullanır ve başarıda çağıranın bekleyen
+    /// yazımlarını da kendi kaydıyla yazar. Baştan denemede ve düşüşte (<see cref="BankDecisionExclusiveBusyException"/>) silmenin
+    /// izleyicide bıraktığı her girdi ayrılır; çağrıdan ÖNCE izlenen girdiler yalnız silmenin dokunmadığı türdeyse
+    /// (<see cref="PurgeEntityTypes"/> dışında ve bu denemede silmenin izlemediği türde) olduğu hâliyle korunur. Silme talepleri
+    /// sayfası talebi aynı bağlamda izleyerek okur, silmeden sonra işlenmiş yazar ve kaydeder; baştan deneme onu ayırsaydı yazım
+    /// kaydedilmez, talep bekleyende kalır, KVKK kanıtı olan not kaybolurdu. Silmenin türündeki önceden izlenen girdi (ör. çağıranın
+    /// okuduğu shopper) korunmaz: ilk deneme onu boşaltmış olabilir, taze okuma kimlik çözümlemesiyle o bayat örneği döndürürdü.
+    /// Korunan girdi silmenin türlerine gezinti taşımamalı (ayrılan örneği EF yeniden ekler).
+    /// </remarks>
     public async Task<ShopperPurgeResult?> PurgeAsync(Guid shopperId, string actor, Guid? requestId, CancellationToken ct)
     {
+        // Çağıranın girdileri, silme hiçbir şey okumadan önce (kontrolcü kararı 28; özetin "Çağıranın izleyicisi").
+        var callerEntries = _db.ChangeTracker.Entries().Select(e => e.Entity).ToHashSet(ReferenceEqualityComparer.Instance);
         var shopper = await _db.Shoppers.FirstOrDefaultAsync(s => s.Id == shopperId, ct);
         if (shopper is null) return null;
 
@@ -283,8 +299,12 @@ public sealed class ShopperPurgeService
             }
             catch (BankDecisionExclusiveBusyException)
             {
-                // Düşen silme izleyicide iz bırakmaz: kapsamın sonraki bir kaydı (sayfanın talep satırı) onu yazmasın.
-                _db.ChangeTracker.Clear();
+                _log.LogWarning(
+                    "[ShopperPurge] Lisansların karar kilidi {Timeout} içinde alınamadı; işlem yapılmadı (lisanslar {LicenseIds})",
+                    DecisionLockTimeout, string.Join(",", lockSet.OrderBy(id => id)));
+                // Düşen silme izleyicide iz bırakmaz (R2 adımının girdileri dahil): kapsamın sonraki bir kaydı onu yazmasın. Çağıranın
+                // silmenin dokunmadığı türdeki girdileri kalır (özetin "Çağıranın izleyicisi"); sayfa iletiyi gösterip döner.
+                DetachExcept(NoR2Entries, callerEntries);
                 throw;
             }
             catch (Exception ex) when (transaction is not null && !ct.IsCancellationRequested
@@ -293,7 +313,7 @@ public sealed class ShopperPurgeService
                 if (ex is UnlockedLicensesException unlocked) lockSet.UnionWith(unlocked.Licenses);
                 if (attempt == 2)
                 {
-                    _db.ChangeTracker.Clear();
+                    DetachExcept(NoR2Entries, callerEntries);
                     _log.LogWarning(
                         "[ShopperPurge] Silme ikinci denemede de tamamlanamadı ({ErrorType}); işlem yapılmadı (shopper {ShopperId})",
                         ex.GetType().Name, shopperId);
@@ -303,8 +323,9 @@ public sealed class ShopperPurgeService
                     ex.GetType().Name, shopperId);
                 // İlk denemenin girdileri (imha kayıtları, boşaltılmış ve silinmek üzere işaretlenmiş satırlar, "kilitten sonra
                 // bulundu" kuyruk satırları, shopper ve ödemeler) ayrılır: izleyerek yeniden sorgu boşaltılmış örnekleri döndürür,
-                // sayımlar yanlış hedefe düşer, imha kayıtları ikilenirdi. R2 adımının girdileri kalır.
-                DetachAllExcept(r2Entries);
+                // sayımlar yanlış hedefe düşer, imha kayıtları ikilenirdi. R2 adımının girdileri ve çağıranın silmenin dokunmadığı
+                // türdeki girdileri (sayfanın talep satırı; özetin "Çağıranın izleyicisi") kalır.
+                DetachExcept(r2Entries, callerEntries);
             }
         }
     }
@@ -715,12 +736,41 @@ public sealed class ShopperPurgeService
         await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, ordered.Skip(1), DecisionLockTimeout, ct);
     }
 
-    /// <summary>Baştan denemeden önce izleyicideki her girdiyi ayırır, R2 adımının kuyruk satırları (<paramref name="keep"/>) hariç.</summary>
-    private void DetachAllExcept(IReadOnlySet<OrphanedMediaObject> keep)
+    /// <summary>
+    /// Silmenin okuyup yazdığı varlık türleri (adım 0-7, <see cref="SaveAsync"/> ve <see cref="BankSubjectScrub"/>'ın yardımcıları;
+    /// kilit kümesi okumaları izlemesiz olsa da türü burada). Çağıranın bu türlerdeki önceden izlenen girdisi baştan denemede
+    /// korunmaz (<see cref="DetachExcept"/>): silme aynı satırı okuyabilir, kimlik çözümlemesi bayat örneği döndürürdü. Silmeye yeni
+    /// bir tür eklenirse buraya da; unutulursa <see cref="DetachExcept"/> o türü denemede izlendiyse yine korumaz.
+    /// </summary>
+    private static readonly IReadOnlySet<Type> PurgeEntityTypes = new HashSet<Type>
     {
-        foreach (var entry in _db.ChangeTracker.Entries().ToList())
-            if (entry.Entity is not OrphanedMediaObject row || !keep.Contains(row))
-                entry.State = EntityState.Detached;
+        typeof(Shopper), typeof(Payment), typeof(OrphanedMediaObject), typeof(ShopperBroadcasterLink), typeof(WpfCustomerProjection),
+        typeof(Order), typeof(CustomerIbanMemory), typeof(PaymentMatch), typeof(BankTransaction), typeof(AuditLogEntry),
+        typeof(BankDecisionEvent), typeof(ShopperPushDevice), typeof(ShopperRefreshToken), typeof(ShopperPasswordResetCode),
+        typeof(ShopperSupportRequest), typeof(PaymentSubmissionAudit), typeof(DataDestructionRecord),
+    };
+
+    /// <summary>Düşüşte R2 adımının girdileri de ayrılır (bugünkü kural: düşen silme hiçbir satır yazmaz).</summary>
+    private static readonly IReadOnlySet<OrphanedMediaObject> NoR2Entries = new HashSet<OrphanedMediaObject>();
+
+    /// <summary>
+    /// Baştan denemeden ya da düşüşten önce izleyicideki her girdiyi ayırır; kalanlar: R2 adımının kuyruk satırları
+    /// (<paramref name="r2Entries"/>) ve çağıranın silmeden önce izlediği, silmenin dokunmadığı türdeki girdiler
+    /// (<paramref name="callerEntries"/>; tür <see cref="PurgeEntityTypes"/> dışında ve bu denemede silmenin izlediği bir girdinin
+    /// türü değil). Korunan girdi olduğu hâliyle (durumu ve bekleyen yazımı) kalır.
+    /// </summary>
+    private void DetachExcept(IReadOnlySet<OrphanedMediaObject> r2Entries, IReadOnlySet<object> callerEntries)
+    {
+        var entries = _db.ChangeTracker.Entries().ToList();
+        var purgeTracked = entries.Where(e => !callerEntries.Contains(e.Entity)).Select(e => e.Metadata.ClrType).ToHashSet();
+        foreach (var entry in entries)
+        {
+            var keep = entry.Entity is OrphanedMediaObject row && r2Entries.Contains(row)
+                || (callerEntries.Contains(entry.Entity)
+                    && !PurgeEntityTypes.Contains(entry.Metadata.ClrType)
+                    && !purgeTracked.Contains(entry.Metadata.ClrType));
+            if (!keep) entry.State = EntityState.Detached;
+        }
     }
 
     /// <summary>Kilitten sonra hesaplanan lisans kümesi alınmış kilitlerin dışına çıktı: işlem geri alınır, bir kez baştan.</summary>
@@ -1063,6 +1113,12 @@ public sealed class ShopperPurgeService
                 var entry = _db.Entry(p);
                 await entry.ReloadAsync(ct);
                 if (entry.State == EntityState.Detached) continue;
+                // Kontrolcü kararı 29: eşzamanlı yazar satırı silinen küme dışındaki bir müşteriye bağladıysa o, başka kişinin geçerli
+                // bağıdır; koparılmaz. Boş ya da silinen kümeyi gösteren bağ yine boşalır (boşken de: IsModified, yukarıdaki kural).
+                // Sayım ilk okumadandır (bu yöntemin sözleşmesi; kayıt SaveAsync'ten önce eklendi, azaltılmaz): atlanan satır imha
+                // kaydında ve sonucun PaymentCustomersCleared'inde sayılı kalır. Kayıt yine doğrudur: o satırda silinen kişiye giden
+                // bağ kalmadı; yalnız onu boşaltan bu silme değil, eşzamanlı yazardır.
+                if (p.WpfCustomerId is { } current && !bank.PurgedCustomers[p.LicenseId].Contains(current)) continue;
                 ClearPaymentCustomer(p);
             }
             foreach (var e in bank.DecisionEvents)
