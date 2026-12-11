@@ -44,6 +44,8 @@ public static class BankSubjectScrub
     public const string MatchEvidenceTarget = "PaymentMatches.Evidence";
     /// <summary>Karar olayının kişi alanı (<see cref="DecisionEvent"/>; eylem <c>Nulled</c>, olay kalır; S4 planı Karar 7).</summary>
     public const string DecisionEventCustomerTarget = "BankDecisionEvents.WpfCustomerId";
+    /// <summary>Silinen IBAN durumu satırı (<see cref="BankIbanState"/>; eylem <c>Deleted</c>; S4 planı Karar 1 b).</summary>
+    public const string IbanStateTarget = "BankIbanStates";
 
     /// <summary>Eşleştiricinin IBAN hafızasından gelen kanıt biçimlerinin ortak alt dizesi (<c>iban-memory</c>,
     /// <c>username={anahtar};iban-memory</c>, <c>conflict:username={anahtar},iban-memory</c>, <c>iban-memory-shared:{n}</c>):
@@ -403,6 +405,48 @@ public static class BankSubjectScrub
     /// <summary>Olayın kişi alanı gider (<see cref="DecisionEventCustomerTarget"/>); eylem, an, hareket, ödeme ve ölçüm alanları
     /// kalır.</summary>
     public static void DecisionEvent(BankDecisionEvent e) => e.WpfCustomerId = null;
+
+    /// <summary>
+    /// IBAN talebinin kişi kümesi (S4 planı Karar 10; tasarım §12 503, S2b planı satır 71): silinen bağların kişileri, kararları
+    /// bağın kişisiyle aramak için. Satırlar yine talebin özetinin hareketleriyle sınırlıdır (çağıranın işi).
+    /// <list type="bullet">
+    /// <item><c>Matches</c> (eşleşme satırlarının kimlik kuralı): bağın ham Id'si ∪ zincirin vardığı asıl kayıt ∪ asıl kaydın
+    /// grubunun silinmemiş asıl kayıtları (<see cref="PersonMembership.GroupMembersAsync"/>). Zincir eşleştiricinin sayım kuralıyla
+    /// kurulur (<see cref="IbanBondPersons"/>, <see cref="CustomerIdResolver.ChainOfAsync"/>): zinciri geçici ya da silinmiş kopyadan
+    /// geçen ya da lisansın silinmemiş asıl kaydına varmayan bağın asıl kaydı ve grubu kümeye girmez, yalnız ham Id'si girer. Geniş
+    /// silme yanlış kurulmuş bir zincirle başka bir insanın kararını boşaltırdı; geçici kopyada kalan bağın satırları kopyada
+    /// kalır (S4 planı Karar 9), ham Id onları bulur.</item>
+    /// <item><c>EventsAndAudits</c> (karar olayları ve elle eşleme denetimi): <c>Matches</c> ∪ ona birleştirilmiş kopyalar
+    /// (<see cref="WithMergedCopiesAsync(LicenseDbContext, Guid, IEnumerable{Guid}, CancellationToken)"/>): birleştirici olayları ve
+    /// denetim satırlarını taşımaz, birleşmeden önce yazılmış olan kopyanın kimliğini taşır.</item>
+    /// </list>
+    /// İzlemez, kaydetmez. Bağlar izleyicide silinmek üzere işaretli olabilir: bağ satırı okunmaz, yalnız verilen kimlikler.
+    /// </summary>
+    /// <param name="bondCustomers">Silinen bağların kayıtlı olduğu kayıtlar (<see cref="CustomerIbanMemory.WpfCustomerId"/>;
+    /// birleştirilmiş kopya olabilir).</param>
+    public static async Task<(IReadOnlySet<Guid> Matches, IReadOnlySet<Guid> EventsAndAudits)> BondPersonsAsync(LicenseDbContext db,
+        Guid licenseId, IReadOnlyCollection<Guid> bondCustomers, CancellationToken ct)
+    {
+        var matches = bondCustomers.ToHashSet();
+        if (matches.Count > 0)
+        {
+            // Zincir kuralı tek yerde (CustomerIdResolver), sayım kuralı IbanBondPersons'unki: geçici ya da silinmiş kopyadan geçen
+            // zincirin asıl kaydı sayılmaz; varış lisansın silinmemiş asıl kaydı olmalı (varsayılan süzgeç kopyayı dışlar).
+            var chains = await new CustomerIdResolver(db).ChainOfAsync(licenseId, matches, ct);
+            var canonicals = chains.Values.Where(c => c is { ViaProvisionalCopy: false, ViaPurgedCopy: false })
+                .Select(c => c.Canonical).Distinct().ToList();
+            var live = await db.WpfCustomerProjections.AsNoTracking()
+                .Where(c => c.LicenseId == licenseId && c.PurgedAt == null && canonicals.Contains(c.Id))
+                .Select(c => new { c.Id, c.GroupId })
+                .ToListAsync(ct);
+            foreach (var canonical in live) matches.Add(canonical.Id);
+            foreach (var group in live.Select(c => c.GroupId).Where(PersonMembership.IsGrouped).Distinct(StringComparer.Ordinal))
+                foreach (var member in await PersonMembership.GroupMembersAsync(db, licenseId, group!, ct))
+                    if (!member.Purged) matches.Add(member.Id);
+        }
+        var eventsAndAudits = await WithMergedCopiesAsync(db, licenseId, matches, ct);
+        return (matches, eventsAndAudits);
+    }
 
     /// <summary>
     /// Verilen asıl kayıtlar ve onlara birleştirilmiş kopyaları (eski Id'ler; asıl kayıtlar dahil). Kopyalar varsayılan

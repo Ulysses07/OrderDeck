@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
@@ -117,6 +118,25 @@ public sealed class BankSubjectRequestServiceTests
         Id = Guid.NewGuid(), EventType = AuditEvents.BankMatchManual, TargetType = AuditTargets.BankTransaction,
         TargetId = txId.ToString(), Details = $"{{\"wpfCustomerId\":\"{wpfCustomerId}\"}}", OccurredAt = DateTimeOffset.UtcNow,
         AdminId = Guid.NewGuid(), AdminUsername = "admin",
+    };
+
+    /// <summary>Onaylı ödeme: dekont (<see cref="PaymentSource.Receipt"/>) ya da havale onayının banka satırı
+    /// (<see cref="PaymentSource.Bank"/>; adı yok).</summary>
+    private static Payment PaymentOf(Guid lic, PaymentSource source, Guid? customer = null) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = lic, Source = source, Status = PaymentStatus.Approved, Amount = 125.5m,
+        PaidAt = DateTimeOffset.UtcNow.AddDays(-3), PayerName = "", ReferansNo = $"r-{Guid.NewGuid():N}", WpfCustomerId = customer,
+        ApprovalSource = source == PaymentSource.Bank ? PaymentApprovalSource.BankHuman : PaymentApprovalSource.ReceiptHuman,
+        ApprovedAt = DateTimeOffset.UtcNow.AddDays(-2), CreatedAt = DateTimeOffset.UtcNow.AddDays(-3),
+        UpdatedAt = DateTimeOffset.UtcNow.AddDays(-2),
+    };
+
+    /// <summary>Karar olayı (kimlik dışı alanlar sabit).</summary>
+    private static BankDecisionEvent Event(Guid lic, Guid? txId, string action, Guid? customer, string? details = null) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = lic, CreatedAt = DateTimeOffset.UtcNow.AddDays(-2), TxId = txId, Action = action,
+        WpfCustomerId = customer, DetailsJson = details, ActorKind = BankDecisionActorKind.Owner,
+        Surface = BankDecisionSurface.Panel,
     };
 
     private static BankSubjectRequestService Service(LicenseDbContext db) => new(db);
@@ -300,7 +320,10 @@ public sealed class BankSubjectRequestServiceTests
         var paid = Tx(lic, iban); var unpaid = Tx(lic, iban);
         db.BankTransactions.AddRange(paid, unpaid);
         var receipt = Match(paid, actual: Guid.NewGuid());
-        receipt.PaymentId = Guid.NewGuid();
+        // Bağlı ödeme dekonttur (Source = Receipt): silme sonucu yalnız dekontu "bağlı dekont" sayar (S4 planı Karar 12).
+        var receiptPayment = PaymentOf(lic, PaymentSource.Receipt);
+        db.Payments.Add(receiptPayment);
+        receipt.PaymentId = receiptPayment.Id;
         db.PaymentMatches.AddRange(receipt, Match(unpaid));
         await db.SaveChangesAsync();
         var access = await Service(db).CreateAsync(Hasher, lic, iban, BankSubjectRequestKind.Access, new DateOnly(2026, 10, 19),
@@ -711,13 +734,14 @@ public sealed class BankSubjectRequestServiceTests
     }
 
     [Fact]
-    public async Task Silme_kisinin_obur_satirina_kararli_satirin_IBAN_destekli_onerisini_de_bosaltir_karar_ve_olcum_kalir()
+    public async Task Silme_kisinin_obur_satirindaki_kararli_satirin_kararini_ve_IBAN_destekli_onerisini_bosaltir_durum_ve_olcum_kalir()
     {
-        // (i) durumunda kişinin dekontu havaleyi IG satırına bağlamış (öneriyi doğrulayan karar). Bağ TT'de: kararın müşterisi
-        // silinmez, kimlik kuralı satırın yalnız kanıtını boşaltır, IG'ye giden IBAN destekli öneri silinen bağın izi olarak
-        // kalırdı. Sahip kararı (27.11.2026) bunu da kapsar: öneri ve IBAN desteği de gider; gerçek müşteri, durum, katman, güven,
-        // karar anı, dekont bağı ve IBAN doğrulama işareti kalır, ölçümün iki kutusu silmeden önceki gibidir. İşaret dolu
-        // tohumlanır: boş olsaydı onu boşaltan bir kural da aynı satırı bırakırdı.
+        // (i) durumunda kişinin dekontu havaleyi IG satırına bağlamış (öneriyi doğrulayan karar). Bağ TT'de. S4 planı Karar 10'dan
+        // önce kararın müşterisi silinmezdi (talep yalnız bağın ham kaydını arıyordu), yalnız öneri, IBAN desteği ve kanıt giderdi.
+        // Artık kararlar bağın kişisiyle aranır (kişinin öbür satırı, aynı GroupId): kimlik kuralı kararın müşterisini ve doğruladığı
+        // bağın IBAN işaretini de boşaltır, öneri, IBAN desteği ve kanıt gider; durum, katman, güven, karar anı ve dekont bağı kalır,
+        // ölçümün iki kutusu silmeden önceki gibidir. İşaret dolu tohumlanır: boş olsaydı onu boşaltmayan bir kural da aynı satırı
+        // bırakırdı.
         using var db = NewDb(); var lic = SeedLicense(db);
         var iban = BankHasherTests.TestIban();
         var group = $"G-{Guid.NewGuid():N}";
@@ -742,22 +766,26 @@ public sealed class BankSubjectRequestServiceTests
 
         var m = await db.PaymentMatches.AsNoTracking().SingleAsync();
         (m.ProposedWpfCustomerId, m.SupportedByIbanMemory, m.Evidence).Should().Be(((Guid?)null, false, (string?)null),
-            "silinen bağdan türeyen öneri yaşayan kararda da gider");
-        (m.ActualWpfCustomerId, m.IbanConfirmedAt).Should().Be(((Guid?)ig.Id, (DateTimeOffset?)tx.OccurredAt),
-            "kararı boşaltmayan yol IBAN doğrulama işaretini de bırakır");
+            "silinen bağdan türeyen öneri gider");
+        (m.ActualWpfCustomerId, m.IbanConfirmedAt).Should().Be(((Guid?)null, (DateTimeOffset?)null),
+            "karar bağın kişisinin öbür satırında: kimlik kuralı kararın müşterisini ve IBAN doğrulama işaretini boşaltır");
         m.Should().BeEquivalentTo(before, o => o.Excluding(x => x.ProposedWpfCustomerId).Excluding(x => x.SupportedByIbanMemory)
-            .Excluding(x => x.Evidence).Excluding(x => x.UpdatedAt),
-            "gerçek müşteri, durum, karar anı, dekont bağı ve IBAN doğrulama işareti kalır");
+            .Excluding(x => x.Evidence).Excluding(x => x.ActualWpfCustomerId).Excluding(x => x.IbanConfirmedAt)
+            .Excluding(x => x.UpdatedAt),
+            "durum, katman, güven, karar anı ve dekont bağı kalır");
         var metricsAfter = await MetricsAsync(db, lic);
-        metricsAfter.Current.Should().BeEquivalentTo(metricsBefore.Current, "ölçüm durumdan, katmandan ve gerçek müşteriden okunur");
-        metricsAfter.Legacy.Should().BeEquivalentTo(metricsBefore.Legacy);
+        // Ölçüm durumdan ve katmandan okunur; platform kırılımı gerçek müşteriden okunduğu için kararın müşterisiyle gider (kimlik
+        // kuralının kararlı kolu, bağın ham kaydındaki kararda da böyle).
+        metricsAfter.Current.Should().BeEquivalentTo(metricsBefore.Current, o => o.Excluding(s => s.Platforms),
+            "ölçüm durumdan ve katmandan okunur");
+        metricsAfter.Legacy.Should().BeEquivalentTo(metricsBefore.Legacy, o => o.Excluding(s => s.Platforms));
         result.Matches.Should().Be(1);
         (await db.DataDestructionRecords.AsNoTracking().Where(x => x.RequestId == r.Id).ToDictionaryAsync(x => x.Target, x => x.RowCount))
             .Should().BeEquivalentTo(new Dictionary<string, int>
             {
                 [BankSubjectScrub.IbanMemoryTarget] = 1, [BankSubjectScrub.TransactionTextTarget] = 1,
                 [BankSubjectScrub.LinkedMatchTarget] = 1, [BankSubjectRequestService.IbanHashTarget] = 1,
-            }, "önerisi boşalan satır kimlik ve kanıt kaydında, bir kez sayılır");
+            }, "satır kimlik ve kanıt kaydında, bir kez sayılır");
     }
 
     [Fact]
@@ -1149,6 +1177,21 @@ public sealed class BankSubjectRequestServiceTests
                 DataDestruction.AdminActor, CancellationToken.None);
         }
 
+        public async Task<BankRevertReply> RevertAsync(Guid txId, int revision)
+        {
+            await using var db = NewDb();
+            return await BankServiceGraph.Build(db, Bank).Decisions.RevertAsync(LicenseId, txId, BankRevertReason.NotCustomerPayment,
+                revision, Guid.NewGuid(), OwnerAtPanel, DataDestruction.AdminActor, CancellationToken.None);
+        }
+
+        /// <summary>Onaylananlar listesi (sahip, panel).</summary>
+        public async Task<IReadOnlyList<BankTransferItem>> ApprovedAsync()
+        {
+            await using var db = NewDb();
+            return (await BankServiceGraph.Build(db, Bank).Reader.ListAsync(LicenseId, BankTransferReader.ApprovedState, null, 50,
+                OwnerAtPanel, CancellationToken.None)).Items;
+        }
+
         public Task<PaymentMatch> RowAsync(Guid txId) =>
             Db.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == txId);
 
@@ -1414,6 +1457,291 @@ public sealed class BankSubjectRequestServiceTests
         var after = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == row.Id);
         (after.ActualWpfCustomerId, after.IbanConfirmedAt).Should().Be(((Guid?)null, (DateTimeOffset?)null),
             "bağı doğrulayan satır bağla birlikte kopyada kaldı: talep onu bağın kişisiyle bulur");
+    }
+
+    // ── S4 planı Görev 8: IBAN talebi IBAN durumunu siler (Karar 1 b), kararları bağın kişisiyle arar (Karar 10: kişinin öbür satırı,
+    //    kopyanın asıl kaydı; geçici kopyadan geçen zincir sayılmaz), olayların kişi alanını boşaltır (Karar 7), banka satırının
+    //    müşterisine dokunmaz ve sonuç metninde dekontu ve havale onayını ayrı sayar (Karar 12). Öğretmez işareti yok (Karar 11,
+    //    sahip sorusu 8 = 1).
+
+    [Fact]
+    public async Task Silme_IBAN_durumu_satirini_siler_imha_kaydi_BankIbanStates()
+    {
+        using var db = NewDb(); var lic = SeedLicense(db); var otherLic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var hash = Hasher.HashIban(iban)!;
+        db.BankTransactions.Add(Tx(lic, iban));
+        BankIbanState State(Guid license, string ibanHash) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = license, IbanHash = ibanHash, Shared = true, Disputed = true,
+            LastTransferAt = DateTimeOffset.UtcNow.AddDays(-3), UpdatedAt = DateTimeOffset.UtcNow.AddDays(-3),
+        };
+        var state = State(lic, hash);
+        var otherIban = State(lic, Hasher.HashIban(BankHasherTests.TestIban())!);
+        var otherLicense = State(otherLic, hash);
+        db.BankIbanStates.AddRange(state, otherIban, otherLicense);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        result.IbanStates.Should().Be(1);
+        (await db.BankIbanStates.AsNoTracking().Select(s => s.Id).ToListAsync()).Should().BeEquivalentTo(
+            [otherIban.Id, otherLicense.Id], "yalnız bu lisansta bu özetin durum satırı silinir (Shared ve Disputed da gider)");
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == BankSubjectScrub.IbanStateTarget).ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(new
+            {
+                LicenseId = (Guid?)lic, Action = DataDestruction.Actions.Deleted, RowCount = 1,
+                Trigger = DataDestruction.Triggers.SubjectRequest, Criterion = BankSubjectRequestService.EraseCriterion,
+                RequestId = (Guid?)r.Id, Actor = "admin",
+            });
+        BankSubjectScrub.IbanStateTarget.Should().Be("BankIbanStates");
+        (await db.BankSubjectRequests.AsNoTracking().SingleAsync(x => x.Id == r.Id)).Outcome.Should().Contain("1 IBAN durumu");
+    }
+
+    [Fact]
+    public async Task Karar_kisinin_obur_satirinda_ve_kopyanin_asil_kaydinda_bulunur()
+    {
+        // Karar 10: kişi kümesi = bağın ham Id'si ∪ zincirin asıl kaydı ∪ asıl kaydın grubunun silinmemiş üyeleri. Bağ TT satırında,
+        // karar aynı GroupId'li IG satırında; bağ olağan kopya K'de, karar asıl kayıt C'de: ikisinde de kararın müşterisi ve IBAN
+        // doğrulama işareti gider. Satırlar yalnız bu özetin hareketlerinde: IG'nin başka IBAN'dan kararı kalır.
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var group = $"G-{Guid.NewGuid():N}";
+        var ig = Projection(db, lic, "instagram", $"u_{Guid.NewGuid():N}", group);
+        var tt = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}", group);
+        var c = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}");
+        var k = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}", mergedInto: c.Id);
+        db.CustomerIbanMemories.AddRange(Memory(lic, tt.Id, iban), Memory(lic, k.Id, iban));
+        var igTx = Tx(lic, iban); var cTx = Tx(lic, iban); var elsewhere = Tx(lic, BankHasherTests.TestIban());
+        db.BankTransactions.AddRange(igTx, cTx, elsewhere);
+        var igRow = Match(igTx, actual: ig.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        var cRow = Match(cTx, actual: c.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        var elsewhereRow = Match(elsewhere, actual: ig.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        foreach (var row in new[] { igRow, cRow, elsewhereRow }) row.IbanConfirmedAt = DateTimeOffset.UtcNow.AddDays(-2);
+        db.PaymentMatches.AddRange(igRow, cRow, elsewhereRow);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        var after = await db.PaymentMatches.AsNoTracking().ToDictionaryAsync(m => m.Id);
+        (after[igRow.Id].ActualWpfCustomerId, after[igRow.Id].IbanConfirmedAt).Should().Be(((Guid?)null, (DateTimeOffset?)null),
+            "karar kişinin öbür satırında: bağın kişisiyle bulunur");
+        (after[cRow.Id].ActualWpfCustomerId, after[cRow.Id].IbanConfirmedAt).Should().Be(((Guid?)null, (DateTimeOffset?)null),
+            "karar olağan kopyanın asıl kaydında: bağın kişisiyle bulunur");
+        after[elsewhereRow.Id].ActualWpfCustomerId.Should().Be(ig.Id, "talep yalnız bu özetin hareketlerini kapsar");
+        result.Matches.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Kisi_kumesi_gecici_kopyadan_gecen_zinciri_saymaz()
+    {
+        // (koruma) Karar 10'un sınırı (IbanBondPersons kuralı): bağ shopper'ın açtığı geçici kopyada (K → C). Zincir geçici kopyadan
+        // geçer, asıl kayıt C ve grubu kümeye girmez: kanıtsız kişinin bağı C'nin kararını boşaltmaz. Bağ ve K'yi gösteren satır
+        // yine silinir (ham Id).
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var group = $"G-{Guid.NewGuid():N}";
+        var c = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}", group);
+        var sibling = Projection(db, lic, "instagram", $"u_{Guid.NewGuid():N}", group);
+        var k = Projection(db, lic, "tiktok", c.Username.ToUpperInvariant(), mergedInto: c.Id);
+        k.CreatedByShopper = true;
+        db.CustomerIbanMemories.Add(Memory(lic, k.Id, iban));
+        var kTx = Tx(lic, iban); var cTx = Tx(lic, iban); var siblingTx = Tx(lic, iban);
+        db.BankTransactions.AddRange(kTx, cTx, siblingTx);
+        var kRow = Match(kTx, actual: k.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        var cRow = Match(cTx, actual: c.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        var siblingRow = Match(siblingTx, actual: sibling.Id, status: PaymentMatchStatus.ConfirmedByHuman);
+        foreach (var row in new[] { kRow, cRow, siblingRow }) row.IbanConfirmedAt = DateTimeOffset.UtcNow.AddDays(-2);
+        db.PaymentMatches.AddRange(kRow, cRow, siblingRow);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        var after = await db.PaymentMatches.AsNoTracking().ToDictionaryAsync(m => m.Id);
+        after[kRow.Id].ActualWpfCustomerId.Should().BeNull("bağın ham kişisinin kararı gider");
+        (after[cRow.Id].ActualWpfCustomerId, after[cRow.Id].IbanConfirmedAt).Should().Be(((Guid?)c.Id, cRow.IbanConfirmedAt),
+            "zincir geçici kopyadan geçer: asıl kaydın kararı kalır");
+        after[siblingRow.Id].ActualWpfCustomerId.Should().Be(sibling.Id, "asıl kaydın grubu da kümeye girmez");
+        (await db.CustomerIbanMemories.AsNoTracking().AnyAsync(m => m.LicenseId == lic)).Should().BeFalse("bağ silindi");
+    }
+
+    [Fact]
+    public async Task Olaylarin_musterisi_ozetin_hareketlerinde_bosalir_baska_hareketin_olayi_kalir()
+    {
+        // Karar 7: olay silinmez, kişi alanı boşalır. Küme kopyalarla (birleştirici olayları taşımaz: birleşmeden önce yazılmış olay
+        // kopyanın kimliğini taşır). Altı karar olayı türünde de. Kişinin başka IBAN'dan hareketinin olayı kalır. Bağ kaldırma olayı
+        // (Reverted, kind=unlink) dekontun saklı müşterisini taşır, bağın kişisini değil: kalır (PR #580 kalıntısı).
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var c = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}");
+        var copy = Projection(db, lic, "tiktok", $"u_{Guid.NewGuid():N}", mergedInto: c.Id);
+        db.CustomerIbanMemories.Add(Memory(lic, c.Id, iban));
+        var tx1 = Tx(lic, iban); var tx2 = Tx(lic, iban); var elsewhere = Tx(lic, BankHasherTests.TestIban());
+        db.BankTransactions.AddRange(tx1, tx2, elsewhere);
+        var receiptCustomer = Guid.NewGuid();
+        var nulled = new[]
+        {
+            Event(lic, tx1.Id, BankDecisionActions.Evaluated, c.Id),
+            Event(lic, tx1.Id, BankDecisionActions.Reevaluated, c.Id),
+            Event(lic, tx1.Id, BankDecisionActions.Confirmed, copy.Id),
+            Event(lic, tx2.Id, BankDecisionActions.Declined, c.Id),
+            Event(lic, tx2.Id, BankDecisionActions.Reverted, copy.Id, """{"kind":"revert"}"""),
+            Event(lic, tx2.Id, BankDecisionActions.ReceiptClosed, c.Id),
+        };
+        var otherTxEvent = Event(lic, elsewhere.Id, BankDecisionActions.Evaluated, c.Id);
+        var unlink = Event(lic, tx2.Id, BankDecisionActions.Reverted, receiptCustomer, """{"kind":"unlink"}""");
+        db.BankDecisionEvents.AddRange(nulled);
+        db.BankDecisionEvents.AddRange(otherTxEvent, unlink);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        var after = await db.BankDecisionEvents.AsNoTracking().ToDictionaryAsync(e => e.Id);
+        after.Should().HaveCount(8, "olay silinmez");
+        foreach (var e in nulled)
+        {
+            after[e.Id].WpfCustomerId.Should().BeNull($"{e.Action} olayının kişi alanı boşalır");
+            after[e.Id].Should().BeEquivalentTo(e, o => o.Excluding(x => x.WpfCustomerId).Excluding(x => x.License),
+                "eylem, an, hareket ve ölçüm alanları kalır");
+        }
+        after[otherTxEvent.Id].WpfCustomerId.Should().Be(c.Id, "kişinin başka IBAN'dan hareketinin olayı kalır");
+        after[unlink.Id].WpfCustomerId.Should().Be(receiptCustomer, "bağ kaldırma olayı dekontun müşterisini taşır, bağın kişisini değil");
+        result.DecisionEvents.Should().Be(6);
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                .ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(new
+            {
+                LicenseId = (Guid?)lic, Action = DataDestruction.Actions.Nulled, RowCount = 6,
+                Trigger = DataDestruction.Triggers.SubjectRequest, Criterion = BankSubjectRequestService.EraseCriterion,
+                RequestId = (Guid?)r.Id, Actor = "admin",
+            });
+    }
+
+    [Fact]
+    public async Task IBAN_talebi_hareketlerin_IBAN_ozeti_bayragina_dokunmaz()
+    {
+        // (koruma) Görev 8b uygulanmadı (sahip sorusu 8 = 1, Karar 11): talep hareketin özetini ve geçerlilik bayrağını değiştirmez.
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var customer = Guid.NewGuid();
+        var tx = Tx(lic, iban);
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(Match(tx, actual: customer, status: PaymentMatchStatus.ConfirmedByHuman));
+        db.CustomerIbanMemories.Add(Memory(lic, customer, iban));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        var after = await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id);
+        (after.CounterpartyIbanHash, after.CounterpartyIbanHashValid).Should().Be((tx.CounterpartyIbanHash, true));
+    }
+
+    [Fact]
+    public async Task Sonuc_metni_dekont_ve_havale_onayini_ayri_sayar_banka_odemesinin_musterisi_kalir()
+    {
+        // Karar 12: banka satırında ad ve dosya yok, "bağlı dekont kaydı" sayılmaz; havale onayı ayrı sayılır ve müşterisi kalır
+        // (dekont kuralının eşi; sahip/avukat sorusu 5). Satırların kararının müşterisi kimlik kuralıyla gider.
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var customer = Guid.NewGuid();
+        db.CustomerIbanMemories.Add(Memory(lic, customer, iban));
+        var receiptTx = Tx(lic, iban); var bankTx = Tx(lic, iban);
+        db.BankTransactions.AddRange(receiptTx, bankTx);
+        var receipt = PaymentOf(lic, PaymentSource.Receipt, customer);
+        var bank = PaymentOf(lic, PaymentSource.Bank, customer);
+        bank.BankTransactionId = bankTx.Id;
+        db.Payments.AddRange(receipt, bank);
+        var receiptRow = Match(receiptTx, actual: customer, status: PaymentMatchStatus.ConfirmedByHuman);
+        receiptRow.PaymentId = receipt.Id;
+        var bankRow = Match(bankTx, actual: customer, status: PaymentMatchStatus.ConfirmedByHuman);
+        (bankRow.PaymentId, bankRow.Decision) = (bank.Id, PaymentMatchDecision.Approved);
+        db.PaymentMatches.AddRange(receiptRow, bankRow);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        (result.LinkedReceipts, result.BankApprovals).Should().Be((1, 1));
+        var outcome = (await db.BankSubjectRequests.AsNoTracking().SingleAsync(x => x.Id == r.Id)).Outcome;
+        outcome.Should().Contain("1 bağlı dekont kaydı").And.Contain("1 havale onayı");
+        var payments = await db.Payments.AsNoTracking().ToDictionaryAsync(p => p.Id);
+        payments[bank.Id].WpfCustomerId.Should().Be(customer, "havale onayının müşterisi kalır");
+        payments[receipt.Id].WpfCustomerId.Should().Be(customer, "dekont bu araçla silinmez");
+        (await db.PaymentMatches.AsNoTracking().Where(m => m.LicenseId == lic).Select(m => m.ActualWpfCustomerId).ToListAsync())
+            .Should().OnlyContain(a => a == null, "kararların müşterisi kimlik kuralıyla gider");
+        BankSubjectRequestService.OtherCopiesNotice.Should().Contain("havale onayı");
+    }
+
+    [Fact]
+    public async Task Onayli_satirin_musterisi_bosalinca_geri_alma_ve_Onaylananlar_calisir()
+    {
+        // (koruma, Karar 12) Uçtan uca: "Evet" banka ödemesi yazar; IBAN talebi onaylı satırın kararının müşterisini boşaltır, banka
+        // ödemesinin müşterisi kalır. Onaylananlar havaleyi ödemesiyle listeler, geri alma çalışır.
+        using var kit = new DecisionKit();
+        var now = DateTimeOffset.UtcNow;
+        var iban = BankHasherTests.TestIban();
+        var hash = kit.Hasher.HashIban(iban)!;
+        var customer = kit.AddCustomer();
+        kit.AddBond(customer, hash, now.AddDays(-10));
+        var tx = kit.AddTx(now.AddMinutes(-30), hash);
+        (await kit.EvaluateAsync(tx)).Should().Be(BankEvaluationOutcome.Awaiting, "ön koşul: soru");
+        var asked = await kit.RowAsync(tx.Id);
+        (await kit.ConfirmAsync(tx.Id, customer, asked.DecisionRevision)).Kind.Should().Be(BankDecisionReplyKind.Ok);
+        var payment = await kit.Db.Payments.AsNoTracking().SingleAsync(p => p.LicenseId == kit.LicenseId);
+        (payment.Source, payment.WpfCustomerId).Should().Be((PaymentSource.Bank, (Guid?)customer), "ön koşul: banka ödemesi");
+        var r = await Service(kit.Db).CreateAsync(kit.Hasher, kit.LicenseId, iban, BankSubjectRequestKind.Erasure,
+            new DateOnly(2026, 10, 19), "admin", CancellationToken.None);
+        await Service(kit.Db).VerifyAsync(r.Id, BankSubjectVerification.WetSignatureAndBankDocument, "admin", CancellationToken.None);
+        await Service(kit.Db).EraseAsync(r.Id, "admin", CancellationToken.None);
+        var row = await kit.RowAsync(tx.Id);
+        (row.ActualWpfCustomerId, row.PaymentId).Should().Be(((Guid?)null, (Guid?)payment.Id),
+            "ön koşul: kararın müşterisi boşaldı, ödeme bağı kaldı");
+        (await kit.Db.Payments.AsNoTracking().SingleAsync(p => p.Id == payment.Id)).WpfCustomerId.Should().Be(customer,
+            "banka ödemesinin müşterisi kalır");
+
+        var approved = await kit.ApprovedAsync();
+        var revert = await kit.RevertAsync(tx.Id, row.DecisionRevision);
+
+        approved.Should().ContainSingle(i => i.Id == tx.Id).Which.PaymentId.Should().Be(payment.Id, "Onaylananlar havaleyi listeler");
+        revert.Kind.Should().Be(BankDecisionReplyKind.Ok, "geri alma çalışır");
+        (await kit.Db.Payments.AsNoTracking().SingleAsync(p => p.Id == payment.Id)).Status.Should().NotBe(PaymentStatus.Approved,
+            "banka ödemesi geri alındı");
+    }
+
+    [Fact]
+    public async Task TL_disi_havale_IBAN_talebine_girer()
+    {
+        // (koruma) IBAN talebinde para birimi süzgeci yok (Karar 8, sorgu 5): TL dışı havalenin metni, kararının müşterisi ve bağı da
+        // silinir.
+        using var db = NewDb(); var lic = SeedLicense(db);
+        var iban = BankHasherTests.TestIban();
+        var customer = Guid.NewGuid();
+        var usd = Tx(lic, iban);
+        usd.Currency = "USD";
+        db.BankTransactions.Add(usd);
+        var row = Match(usd, actual: customer, status: PaymentMatchStatus.ConfirmedByHuman);
+        db.PaymentMatches.Add(row);
+        db.CustomerIbanMemories.Add(Memory(lic, customer, iban));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var r = await VerifiedErasureAsync(db, lic, iban);
+
+        var result = await Service(db).EraseAsync(r.Id, "admin", CancellationToken.None);
+
+        (result.Transactions, result.IbanMemories, result.Matches).Should().Be((1, 1, 1));
+        (await db.BankTransactions.AsNoTracking().SingleAsync()).Description.Should().BeNull();
+        (await db.PaymentMatches.AsNoTracking().SingleAsync()).ActualWpfCustomerId.Should().BeNull();
     }
 
     [Fact]
