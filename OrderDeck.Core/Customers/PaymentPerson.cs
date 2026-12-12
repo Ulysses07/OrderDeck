@@ -57,11 +57,11 @@ public sealed class PaymentPerson
     /// satır sunucuya hiç ulaşmaz).</summary>
     public string? OwnerId { get; }
 
-    /// <summary>Kargo kararı kişi düzeyinde: üyelerden HERHANGİ birinde "alıcı ödemeli" açıksa kişi
+    /// <summary>Kargo kararı kişi düzeyinde: silinmemiş üyelerden birinde "alıcı ödemeli" açıksa kişi
     /// alıcı ödemelidir (sahip kararı, 2026-10-10). Kiralanan satırdan okunsaydı kart ile rapor farklı
     /// satırları kiraladığında toplam iki giriş arasında gidip gelir, aynı iş her tıklamada revize
     /// edilirdi.</summary>
-    public bool RecipientPaysActive => Members.Any(m => m.RecipientPaysActive);
+    public bool RecipientPaysActive => Members.Any(m => !m.Purged && m.RecipientPaysActive);
 
     /// <summary>Mesajın gideceği numara: tıklanan satırın geçerli telefonu; yoksa sahip kuralı
     /// sırasındaki ilk silinmemiş üyenin geçerli telefonu. Tıklanan satır KVKK ile silinmişse

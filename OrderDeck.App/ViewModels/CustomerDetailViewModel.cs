@@ -15,6 +15,7 @@ using OrderDeck.App.Services.Sales;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api;
 
@@ -22,6 +23,8 @@ namespace OrderDeck.App.ViewModels;
 
 public sealed partial class CustomerDetailViewModel : ViewModelBase
 {
+    private const string BankScopeChangedMessage = "Banka kapsamı değişti. Müşteri kartını yeniden açın.";
+
     private readonly CustomerRepository _customers;
     private readonly LabelRepository _labels;
     private readonly LabelService _labelService;
@@ -49,6 +52,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     private string? _customerId;
     private PaymentPerson? _paymentPerson;
+    private Func<bool>? _isBankScopeCurrent;
+    private Func<DbWrite, bool>? _isBankScopeCurrentOnWrite;
+    private bool _bankScopeChanged;
 
     [ObservableProperty][NotifyPropertyChangedFor(nameof(Display))][NotifyPropertyChangedFor(nameof(HeaderName))] private string _username = "";
     [ObservableProperty] private string _platform = "";
@@ -175,11 +181,17 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         UncancelBlockedReason = toUncancel.Count == 0 ? null : _editor.EditBlockedReason(toUncancel);
     }
 
-    /// <summary>Loads customer summary + label/giveaway history. Returns false if customer not found.</summary>
-    public bool Load(string customerId)
+    /// <summary>Müşteri ve geçmişi yükler. Müşteri bulunamazsa veya banka kapsamı geçersizse false döner.</summary>
+    public bool Load(string customerId, Func<bool>? isBankScopeCurrent = null,
+        Func<DbWrite, bool>? isBankScopeCurrentOnWrite = null)
     {
+        _isBankScopeCurrent = isBankScopeCurrent;
+        _isBankScopeCurrentOnWrite = isBankScopeCurrentOnWrite;
+        _bankScopeChanged = false;
+        if (!CheckBankScope()) return false;
+
         var c = _customers.GetById(customerId);
-        if (c is null) return false;
+        if (!CheckBankScope() || c is null) return false;
 
         // U12: GetById taşınmış Id'yi asıl kayda çözer. Pencere GÜNCEL Id'yi saklar; metodun
         // geri kalanı (etiket, çekiliş, grup, bakiye okumaları) da onu kullanır. Kayıt yolları
@@ -209,7 +221,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         RecipientPaysMessage = null;
         ReloadPerson(c);
 
+        if (!CheckBankScope()) return false;
         ReloadLabels();
+        if (!CheckBankScope()) return false;
 
         Giveaways.Clear();
         foreach (var g in _giveaways.GetParticipationsByCustomer(customerId)) Giveaways.Add(g);
@@ -223,8 +237,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
               + $"Bir sonraki kargo kararı {(open == 2 ? "ikisine" : "hepsine")} birden uygulanır."
             : null;
 
-        // Bakiye fire-and-forget — UI hemen açılır, balance gelince güncellenir.
-        _ = ReloadBalanceAsync();
+        if (!CheckBankScope()) return false;
+
+        // Bankadan açılan kartın bakiye isteğini, çekmece açılışı yeniden doğrulandıktan sonra kabuk başlatır.
+        if (isBankScopeCurrent is null) _ = ReloadBalanceAsync();
 
         return true;
     }
@@ -234,13 +250,44 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _paymentPerson = customer is null ? null : _customers.GetPaymentPerson(customer.Id);
         RecipientPaysActive = _paymentPerson?.RecipientPaysActive == true;
 
-        Identities.Clear();
-        if (customer is null) return;
-        var members = !string.IsNullOrWhiteSpace(customer.GroupId)
-            ? _customers.GetGroupMembers(customer.GroupId)
+        var members = customer is null ? Array.Empty<Customer>()
+            : !string.IsNullOrWhiteSpace(customer.GroupId) ? _customers.GetGroupMembers(customer.GroupId)
             : new[] { customer };
-        foreach (var member in members)
-            Identities.Add($"{CustomerIdentityText.PlatformLabel(member.Platform)}: {CustomerIdentityText.Handle(member)}");
+        var identities = members.Select(member =>
+            $"{CustomerIdentityText.PlatformLabel(member.Platform)}: {CustomerIdentityText.Handle(member)}").ToList();
+        if (Identities.SequenceEqual(identities)) return;
+
+        Identities.Clear();
+        foreach (var identity in identities) Identities.Add(identity);
+    }
+
+    internal void RefreshRecipientPays()
+    {
+        if (_customerId is null || ClearRecipientPaysCommand.IsRunning) return;
+        try
+        {
+            if (!CheckBankScope()) return;
+            ReloadPerson(_customers.GetById(_customerId));
+            if (!RecipientPaysActive) RecipientPaysMessage = null;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogDebug(ex, "Could not refresh recipient-pays status for customer {CustomerId}", _customerId);
+        }
+    }
+
+    internal bool CheckBankScope()
+    {
+        if (!_bankScopeChanged && _isBankScopeCurrent?.Invoke() != false) return true;
+
+        MarkBankScopeChanged();
+        return false;
+    }
+
+    private void MarkBankScopeChanged()
+    {
+        _bankScopeChanged = true;
+        RecipientPaysMessage = BankScopeChangedMessage;
     }
 
     private bool CanClearRecipientPays() => _drawers is not null && RecipientPaysActive;
@@ -253,12 +300,22 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         try
         {
+            if (!CheckBankScope()) return;
             var confirmed = await _drawers.ShowAsync("Alıcı ödemeli işaretini kaldır",
                 drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
                     "Bu kişinin bağlı hesaplarındaki alıcı ödemeli işareti kaldırılsın mı?", "Kaldır"));
-            if (!confirmed || !ReferenceEquals(_paymentPerson, person)) return;
+            if (!confirmed || !ReferenceEquals(_paymentPerson, person) || !CheckBankScope()) return;
 
-            var cleared = _customers.TryClearRecipientPaysForPerson(person.LeasedId, person.MemberIds);
+            var scopeCurrent = true;
+            var writeGuard = _isBankScopeCurrentOnWrite;
+            var cleared = _customers.TryClearRecipientPaysForPerson(person.LeasedId, person.MemberIds,
+                writeGuard is null ? null : write => scopeCurrent = writeGuard(write));
+            if (!scopeCurrent)
+            {
+                MarkBankScopeChanged();
+                return;
+            }
+
             if (cleared)
                 _log?.LogInformation("Recipient-pays flag removal confirmed for customer {CustomerId}", person.LeasedId);
 
@@ -291,6 +348,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     public async Task ReloadBalanceAsync()
     {
+        if (!CheckBankScope()) return;
+
         // Sahip yedeği yerel DB okur (GetPaymentPerson). Load bunu ateşle-unut çağırır: istisna Task'ta yutulur,
         // kart "0,00 TL"de hatasız kalırdı — bugünkü hata metniyle gösterilir.
         bool mapped;
@@ -303,6 +362,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             BalanceTransactions.Clear();
             return;
         }
+        if (!CheckBankScope()) return;
         if (!mapped)
         {
             BalanceLoaded = false;
@@ -314,6 +374,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         {
             BalanceError = null;
             var resp = await _api.GetCustomerBalanceAsync(projectionId, take: 50, CancellationToken.None);
+            if (!CheckBankScope()) return;
             BalanceAmount = resp.Balance.Balance;
             var tr = CultureInfo.GetCultureInfo("tr-TR");
             BalanceLabel = $"{resp.Balance.Balance.ToString("N2", tr)} TL";

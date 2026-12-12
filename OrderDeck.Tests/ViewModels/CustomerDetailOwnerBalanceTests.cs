@@ -3,6 +3,7 @@ using System.Data;
 using System.Linq;
 using System.Threading.Tasks;
 using FluentAssertions;
+using FluentAssertions.Execution;
 using Microsoft.Data.Sqlite;
 using Moq;
 using OrderDeck.App.ViewModels;
@@ -36,7 +37,17 @@ public sealed class CustomerDetailOwnerBalanceTests
     private sealed class BozukFabrika(IDbConnectionFactory inner) : IDbConnectionFactory
     {
         public bool Bozuk { get; set; }
-        public IDbConnection Open() => Bozuk ? throw new SqliteException("database is locked", 5) : inner.Open();
+        public Action? AfterNextOpen { get; set; }
+
+        public IDbConnection Open()
+        {
+            if (Bozuk) throw new SqliteException("database is locked", 5);
+            var connection = inner.Open();
+            var afterOpen = AfterNextOpen;
+            AfterNextOpen = null;
+            afterOpen?.Invoke();
+            return connection;
+        }
     }
 
     /// <summary><see cref="CustomerDetailViewModelTests"/>'in <c>Build</c> emsali; istemci <see cref="BalanceApiStub"/>
@@ -75,6 +86,51 @@ public sealed class CustomerDetailOwnerBalanceTests
     private static string GuidliId() => Guid.NewGuid().ToString("N");
     private static string YerelId() => $"yerel-{Guid.NewGuid():N}";
     private static string KullaniciAdi() => $"u{Guid.NewGuid():N}"[..12];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Banka_kapsami_yuklemede_kaybolursa_kart_acilmaz_ve_bakiye_istenmez(bool duringLabels)
+    {
+        var k = Kur(out var factory);
+        using var db = k.Db;
+        var customer = Satir(k, GuidliId(), "instagram", KullaniciAdi());
+        var scopeCurrent = true;
+        var labelsReloaded = false;
+        k.Vm.Labels.CollectionChanged += (_, _) =>
+        {
+            labelsReloaded = true;
+            if (duringLabels) scopeCurrent = false;
+        };
+        if (!duringLabels) factory.AfterNextOpen = () => scopeCurrent = false;
+
+        var loaded = k.Vm.Load(customer.Id, isBankScopeCurrent: () => scopeCurrent);
+
+        using var assertions = new AssertionScope();
+        scopeCurrent.Should().BeFalse();
+        loaded.Should().BeFalse();
+        labelsReloaded.Should().Be(duringLabels);
+        k.Stub.PanelBalanceRequests.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Banka_karti_bakiye_istegini_acilis_sonundaki_kapsama_gore_baslatir(bool scopeStaysCurrent)
+    {
+        var k = Kur();
+        using var db = k.Db;
+        var customer = Satir(k, GuidliId(), "instagram", KullaniciAdi());
+        var scopeCurrent = true;
+        k.Vm.Load(customer.Id, isBankScopeCurrent: () => scopeCurrent).Should().BeTrue();
+        k.Stub.PanelBalanceRequests.Should().BeEmpty();
+
+        scopeCurrent = scopeStaysCurrent;
+        await k.Vm.ReloadBalanceAsync();
+
+        k.Stub.PanelBalanceRequests.Should().HaveCount(scopeStaysCurrent ? 1 : 0);
+        k.Vm.BalanceLoaded.Should().Be(scopeStaysCurrent);
+    }
 
     [Fact] // §6.1-f, §8.4-6: GUID'siz satırdan açılan kart kişinin sahip satırını okur; Bakiye Ekle aynı Id
     public async Task Guidsiz_satirdan_acilan_kart_kisinin_sahip_satirinin_bakiyesini_okur()

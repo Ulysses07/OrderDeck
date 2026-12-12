@@ -31,7 +31,7 @@ public sealed partial class MainShellViewModel
             var flow = new BankShippingDecisionFlow(
                 isPromptCurrent: () => OwnsUi() && isPromptCurrent(),
                 isScopeCurrent: () => !_disposed
-                    && BankShippingStepsViewModel.IsScopeCurrent(scope, _bankStateSource?.CurrentBankState),
+                    && _bankStateSource?.IsBankPostIdentityCurrent(scope) == true,
                 isUiCurrent: () => OwnsUi() && shipping.IsUiCurrent(scope),
                 isSalesOn: () => owner.ShippingSettings?.Current().LicenseWide == true,
                 (id, ct) => api.GetBankShippingCandidatesAsync(scope.LicenseId, id, ct, scope.AuthGeneration),

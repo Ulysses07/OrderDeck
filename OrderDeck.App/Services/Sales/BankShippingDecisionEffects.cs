@@ -11,7 +11,7 @@ public sealed class BankShippingDecisionEffects
 {
     private readonly IBankStateSource _bankState;
     private readonly CustomerRepository _customers;
-    private readonly Func<Customer, decimal, PaymentRequestResult> _openShippingWon;
+    private readonly Func<Customer, decimal, Func<bool>, PaymentRequestResult> _openShippingWon;
     private readonly ConcurrentDictionary<(Scope Scope, Guid RequestId), byte> _handled = new();
 
     public BankShippingDecisionEffects(
@@ -20,7 +20,7 @@ public sealed class BankShippingDecisionEffects
 
     internal BankShippingDecisionEffects(
         IBankStateSource bankState, CustomerRepository customers,
-        Func<Customer, decimal, PaymentRequestResult> openShippingWon)
+        Func<Customer, decimal, Func<bool>, PaymentRequestResult> openShippingWon)
     {
         _bankState = bankState;
         _customers = customers;
@@ -33,20 +33,23 @@ public sealed class BankShippingDecisionEffects
     /// </summary>
     public string? Apply(BankStateObservation scope, Guid requestId, ShippingDecideResultDto result)
     {
+        bool IsCurrent() => _bankState.IsBankPostIdentityCurrent(scope);
+
         var expected = new Scope(scope);
         if (requestId == Guid.Empty || scope.Bank is not { WpfScopeVerified: true }
             || expected.LicenseId == Guid.Empty || expected.AccountId == Guid.Empty || expected.ReplicaId == Guid.Empty
-            || !IsCurrent(expected) || !_handled.TryAdd((expected, requestId), 0))
+            || !IsCurrent() || !_handled.TryAdd((expected, requestId), 0))
             return null;
 
         if (result.Shipped || string.IsNullOrWhiteSpace(result.CustomerKey))
             return null;
 
         var recipientPays = result.Decision == "recipient-pays";
-        var pool = result.Pool;
         if (!recipientPays && (result.Decision != "ship-now" || result.Stored
-            || result.ShipmentId is not { } shipmentId || shipmentId == Guid.Empty || pool is null || pool < 0m))
+            || result.ShipmentId is not { } shipmentId || shipmentId == Guid.Empty))
             return null;
+        if (!recipientPays && (result.ShippedPool is null or < 0m))
+            return "Kargolanan tutar doğrulanamadığı için WhatsApp açılamadı.";
 
         var missingCustomer = recipientPays
             ? "Müşteri bu bilgisayarda bulunamadığı için alıcı ödemeli işareti kurulamadı."
@@ -56,26 +59,30 @@ public sealed class BankShippingDecisionEffects
         {
             var person = _customers.GetPaymentPerson(result.CustomerKey);
             var customerId = person.LeasedId;
-            if (!IsCurrent(expected))
+            if (!IsCurrent())
                 return null;
             if (!person.Members.Any(member => member.Id == customerId && !member.Purged))
                 return missingCustomer;
 
             if (recipientPays)
             {
-                _customers.SetRecipientPaysActive(customerId, true);
-                return null;
+                if (_customers.TrySetRecipientPaysActiveIfPresent(result.CustomerKey, customerId, true,
+                        write => _bankState.IsBankPostIdentityCurrent(scope, write)))
+                    return null;
+                return IsCurrent() ? missingCustomer : null;
             }
 
             var customer = _customers.GetById(customerId);
-            if (!IsCurrent(expected))
+            var currentPerson = _customers.GetPaymentPerson(result.CustomerKey);
+            if (!IsCurrent())
                 return null;
-            if (customer is null)
+            if (customer is null || currentPerson.LeasedId != customerId
+                || !currentPerson.Members.Any(member => member.Id == customerId && !member.Purged))
                 return missingCustomer;
 
-            return _openShippingWon(customer, pool!.Value) switch
+            return _openShippingWon(customer, result.ShippedPool!.Value, IsCurrent) switch
             {
-                PaymentRequestResult.Opened => null,
+                PaymentRequestResult.Opened or PaymentRequestResult.Blocked => null,
                 PaymentRequestResult.PhoneRequired => "Müşterinin geçerli telefon numarası olmadığı için WhatsApp açılamadı.",
                 _ => "WhatsApp açılamadı.",
             };
@@ -83,14 +90,11 @@ public sealed class BankShippingDecisionEffects
         catch (Exception)
         {
             // Sunucu kararı kaydedildi. Yerel hata, aynı isteğin tekrar açılmasına yol açmaz.
-            if (!IsCurrent(expected))
+            if (!IsCurrent())
                 return null;
             return recipientPays ? "Alıcı ödemeli işareti kurulamadı." : "WhatsApp açılamadı.";
         }
     }
-
-    private bool IsCurrent(Scope expected) =>
-        _bankState.CurrentBankState is { Bank.WpfScopeVerified: true } current && new Scope(current) == expected;
 
     private readonly record struct Scope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
         Guid ReplicaId)

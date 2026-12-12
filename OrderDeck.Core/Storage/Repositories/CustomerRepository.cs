@@ -174,21 +174,40 @@ public sealed class CustomerRepository
             new { customerId, active = active ? 1 : 0 });
     }
 
-    /// <summary>Onaylanan üye kümesi hâlâ geçerliyse kişinin açık alıcı ödemeli işaretlerini temizler.
-    /// Üyelik değiştiyse veya müşteri artık yoksa hiçbir satır yazılmaz.</summary>
-    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<string> expectedMemberIds)
+    /// <summary>Yazma kilidi altında kapsamı denetler. Kapsamın yerel okumaları verilen işlemle yapılır.
+    /// Beklenen asıl kayıt ve silinmemişlik aynı UPDATE içinde sınanır.</summary>
+    public bool TrySetRecipientPaysActiveIfPresent(string customerId, string expectedResolvedId, bool active,
+        Func<DbWrite, bool> isScopeCurrent)
+    {
+        using var write = DbWrite.Begin(_factory);
+        if (!isScopeCurrent(write)) return false;
+
+        var updated = write.Connection.Execute(
+            "UPDATE Customer SET RecipientPaysActive = @active WHERE PurgedAt IS NULL AND Id = @expectedResolvedId AND Id = "
+            + CustomerIdSql.Resolve("@customerId"),
+            new { customerId, expectedResolvedId, active = active ? 1 : 0 }, write.Transaction);
+        if (updated == 0) return false;
+
+        write.Commit();
+        return true;
+    }
+
+    /// <summary>Onaylanan üye kümesi ve varsa banka kapsamı yazma kilidi altında hâlâ geçerliyse
+    /// kişinin silinmemiş üyelerindeki açık alıcı ödemeli işaretlerini temizler.</summary>
+    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<string> expectedMemberIds,
+        Func<DbWrite, bool>? isScopeCurrent = null)
     {
         using var write = DbWrite.Begin(_factory);
         var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
-        if (person.MemberIds.Count == 0 ||
+        if (isScopeCurrent?.Invoke(write) == false || person.MemberIds.Count == 0 ||
             !new HashSet<string>(person.MemberIds, StringComparer.Ordinal).SetEquals(expectedMemberIds))
             return false;
 
         // Tekil yazım gibi yalnız bayrak kolonunu değiştirir. 045'in tetikleyicileri
         // değişen üyeye damga ve yeni SyncSeq verir.
         write.Connection.Execute(
-            "UPDATE Customer SET RecipientPaysActive = 0 WHERE Id = @Id AND RecipientPaysActive <> 0",
-            person.Members.Where(m => m.RecipientPaysActive).Select(m => new { m.Id }),
+            "UPDATE Customer SET RecipientPaysActive = 0 WHERE Id = @Id AND PurgedAt IS NULL AND RecipientPaysActive <> 0",
+            person.Members.Where(m => !m.Purged && m.RecipientPaysActive).Select(m => new { m.Id }),
             write.Transaction);
         write.Commit();
         return true;
@@ -319,8 +338,10 @@ public sealed class CustomerRepository
     /// <summary>U12: taşınmış (yerel yeniden anahtarlamayla silinmiş) Id'nin güncel karşılığı;
     /// taşınmamışsa — ya da hiç yoksa — kendisi. Önbellekte Id tutanlar (çekiliş önceki
     /// kazananları) ve ödeme akışının girişi (C9) kullanır.</summary>
-    public string ResolveId(string customerId)
-        => _factory.ExecuteScalar<string>(null, "SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
+    public string ResolveId(string customerId) => ResolveId(customerId, null);
+
+    public string ResolveId(string customerId, DbWrite? write)
+        => _factory.ExecuteScalar<string>(write, "SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
 
     /// <summary><see cref="ResolveIds"/>'in tek sorgudaki Id sayısı: SQLite'ın parametre sınırının
     /// (eski derlemelerde 999) altında.</summary>
@@ -653,8 +674,12 @@ public sealed class CustomerRepository
     /// kuralı sırasıyla — tek okuma (<see cref="PaymentPersonSql"/>; işlem içi doğrulamayla aynı tanım).
     /// Satır yoksa üyesiz kişi döner; çağıran (ödeme akışı) bunu bilinen satıra düşürür.
     /// </summary>
-    public PaymentPerson GetPaymentPerson(string customerId)
+    public PaymentPerson GetPaymentPerson(string customerId) => GetPaymentPerson(customerId, null);
+
+    public PaymentPerson GetPaymentPerson(string customerId, DbWrite? write)
     {
+        if (write is not null) return ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+
         using var conn = _factory.Open();
         return ReadPaymentPerson(conn, null, customerId);
     }

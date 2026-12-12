@@ -58,6 +58,7 @@ internal sealed class BankShippingDecisionFlow(
         if (step.Selectable && (request.OrderIds is null || (request.OrderIds.Count == 0 && choice.Decision != "normal")))
             return;
 
+        if (!CanPrompt()) return;
         // Onaylanan POST, çekmece kapansa da sunucuda işlenmiş olabilir.
         var result = await decide(step.Id, request, CancellationToken.None);
         if (!isScopeCurrent()) return;

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using OrderDeck.Core.Settings;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
@@ -37,7 +38,8 @@ public sealed record SalesStateSnapshot(
     DateTimeOffset ReceivedAt,
     Guid LicenseId = default,
     BankCountDto? Bank = null,
-    bool SupportsShipmentSubset = false);
+    bool SupportsShipmentSubset = false,
+    bool SupportsManualShipmentCandidateProof = false);
 
 /// <summary>Banka görünümü ve seçimli kargo için doğrulanan tek satış durumu gözlemi.</summary>
 public sealed record BankStateObservation(
@@ -48,7 +50,8 @@ public sealed record BankStateObservation(
     BankCountDto? Bank,
     bool SupportsShipmentSubset,
     DateTimeOffset ObservedAt,
-    long LicenseGeneration = 0);
+    long LicenseGeneration = 0,
+    bool SupportsManualShipmentCandidateProof = false);
 
 /// <summary>Olayın çıktığı tur geçerli bir banka kapsamı yayımladı mı.</summary>
 public sealed class BankStateChangedEventArgs(bool hasObservation) : EventArgs
@@ -138,20 +141,33 @@ public sealed class SalesSyncStateService
     public SalesStateSnapshot? LastState => _last;
 
     /// <summary>Son başarılı turun güncel hesap, lisans ve yerel kopyaya ait banka gözlemi.</summary>
-    public BankStateObservation? CurrentBankState
+    public BankStateObservation? CurrentBankState => GetCurrentBankState(null);
+
+    internal BankStateObservation? GetCurrentBankState(DbWrite? write)
     {
-        get
+        // Kopya sorgusu sırasında daha yeni bir tur bitmişse yeni gözlemi doğrula.
+        while (_bankState is { } state)
         {
-            // Kopya sorgusu sırasında daha yeni bir tur bitmişse yeni gözlemi doğrula.
-            while (_bankState is { } state)
-            {
-                var observation = state.Observation;
-                var matches = BankReplicaMatches(observation.ReplicaId)
-                    && BankScopeMatches(state.License, observation.AccountId, observation.AuthGeneration);
-                if (ReferenceEquals(state, _bankState)) return matches ? observation : null;
-            }
-            return null;
+            var observation = state.Observation;
+            var matches = BankReplicaMatches(observation.ReplicaId, write)
+                && BankScopeMatches(state.License, observation.AccountId, observation.AuthGeneration);
+            if (ReferenceEquals(state, _bankState)) return matches ? observation : null;
         }
+        return null;
+    }
+
+    internal bool IsBankPostIdentityCurrent(BankStateObservation scope, DbWrite? write)
+    {
+        // Bir tur düşse de satış cevabının lisans anahtarı kalır. Seçim nesli,
+        // anahtar değişip geri dönüldüğünde eski kararın yeniden geçerli olmasını önler.
+        if (scope.Bank is not { WpfScopeVerified: true } || scope.AccountId == Guid.Empty
+            || scope.LicenseId == Guid.Empty || scope.ReplicaId == Guid.Empty
+            || _last is not { } state || state.LicenseId != scope.LicenseId
+            || state.Bank is { WpfScopeVerified: false })
+            return false;
+
+        return BankReplicaMatches(scope.ReplicaId, write)
+            && BankScopeMatches((state.LicenseKey, scope.LicenseGeneration), scope.AccountId, scope.AuthGeneration);
     }
 
     /// <summary>Her başarılı gözlemde ve mevcut gözlem geçersiz kaldığında bildirilir.</summary>
@@ -229,12 +245,13 @@ public sealed class SalesSyncStateService
 
         PublishBankState(new ObservedBankState(license, new BankStateObservation(
             state.LicenseId, accountId, bankAuth.Generation, replicaId,
-            state.Bank, state.SupportsShipmentSubset, state.ReceivedAt, license.Generation)));
+            state.Bank, state.SupportsShipmentSubset, state.ReceivedAt, license.Generation,
+            state.SupportsManualShipmentCandidateProof)));
     }
 
-    private bool BankReplicaMatches(Guid replicaId)
+    private bool BankReplicaMatches(Guid replicaId, DbWrite? write = null)
     {
-        try { return !_envelope.IsHeldUntilRestart && _envelope.ReplicaId == replicaId; }
+        try { return !_envelope.IsHeldUntilRestart && _envelope.GetReplicaId(write) == replicaId; }
         catch (Exception ex)
         {
             _log.LogDebug("Banka gözlemi için kopya doğrulanamadı ({ErrorType})", ex.GetType().Name);
@@ -444,7 +461,8 @@ public sealed class SalesSyncStateService
             DateTimeOffset.UtcNow,
             licenseId,
             state.Bank,
-            state.SupportsShipmentSubset);
+            state.SupportsShipmentSubset,
+            state.SupportsManualShipmentCandidateProof);
 
         try
         {

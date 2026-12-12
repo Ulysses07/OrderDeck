@@ -1,10 +1,13 @@
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
 using Dapper;
 using FluentAssertions;
+using FluentAssertions.Execution;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
@@ -57,6 +60,17 @@ public sealed class SalesSyncStateServiceTests : IDisposable
     private sealed class Clock : IClock
     {
         public long UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    }
+
+    private sealed class WriteScopeTrackingDb(IDbConnectionFactory db) : IDbConnectionFactory
+    {
+        public int OpensDuringWrite { get; private set; }
+
+        public IDbConnection Open()
+        {
+            if (WriteScopeGuard.ActiveScope is not null) OpensDuringWrite++;
+            return db.Open();
+        }
     }
 
     /// <summary>Bir bilgisayarın kopya yığını: yerel veritabanı, zarf ve tur servisi.</summary>
@@ -134,6 +148,70 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.LicenseId);
         pc.Service.CurrentBankState.ReplicaId.Should().Be(pc.ReplicaId);
         _server.States.Should().HaveCount(2, "banka için ayrı bir istek açılmaz");
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, "account")]
+    [InlineData(true, "auth-generation")]
+    [InlineData(true, "license")]
+    [InlineData(true, "license-generation")]
+    [InlineData(true, "replica")]
+    public async Task Banka_alici_odemeli_cevabi_ayni_kapsamda_yazma_isleminin_baglantisini_kullanir(
+        bool heartbeatGap, string? scopeChange)
+    {
+        var db = new WriteScopeTrackingDb(_memory);
+        var pc = new Pc(_server, db);
+        _server.Bank = new BankCountDto(true, false, true, 0, 0, null, 0, 1, false, WpfScopeVerified: true);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        var bank = new SalesSyncBankStateSource(pc.Service);
+        var scope = bank.CurrentBankState;
+        scope.Should().Match<BankStateObservation>(value => value.Bank!.WpfScopeVerified);
+        var customers = new CustomerRepository(db);
+        var customer = new Customer(Guid.NewGuid().ToString("N"), "instagram", $"test_{Guid.NewGuid():N}",
+            DisplayName: null, AvatarUrl: null, FirstSeenAt: 1, LastSeenAt: 1, IsBlacklisted: false,
+            BlacklistReason: null, Notes: null, TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null,
+            Address: null, Phone: null);
+        customers.Insert(customer);
+        var effects = new BankShippingDecisionEffects(bank, customers,
+            (_, _, _) => throw new InvalidOperationException("Alıcı ödemeli karar WhatsApp açmaz."));
+        var result = new ShippingDecideResultDto("bound", null, 2, Stored: false, Shipped: false,
+            ShipmentId: null, ShipmentVersion: null, Pool: null, CustomerKey: customer.Id,
+            Decision: "recipient-pays", Difference: null);
+
+        if (heartbeatGap)
+        {
+            _server.EnqueueStatus(FakeSalesServer.State, 503);
+            (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Failed);
+            bank.CurrentBankState.Should().BeNull();
+        }
+        switch (scopeChange)
+        {
+            case "account":
+                pc.AccountId = Guid.NewGuid();
+                break;
+            case "auth-generation":
+                pc.AuthGeneration++;
+                break;
+            case "license":
+                pc.License.CurrentLicenseKey = _server.SecondLisans;
+                break;
+            case "license-generation":
+                pc.License.CurrentLicenseKey = _server.SecondLisans;
+                pc.License.CurrentLicenseKey = _server.Lisans;
+                break;
+            case "replica":
+                pc.Identity.Rotate();
+                break;
+        }
+
+        var notice = effects.Apply(scope!, Guid.NewGuid(), result);
+
+        using var assertions = new AssertionScope();
+        db.OpensDuringWrite.Should().Be(0);
+        customers.GetById(customer.Id)!.RecipientPaysActive.Should().Be(scopeChange is null);
+        notice.Should().BeNull();
     }
 
     [Fact]

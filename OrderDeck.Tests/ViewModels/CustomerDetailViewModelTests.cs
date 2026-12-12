@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
+using Dapper;
 using FluentAssertions;
 using Moq;
 using OrderDeck.App.Services.Drawers;
@@ -48,7 +50,32 @@ public class CustomerDetailViewModelTests
         Mock<IClock> Clock,
         CustomerDetailViewModel Vm);
 
-    private static Harness Build(bool withShipments = false, IDrawerService? drawers = null)
+    private sealed class WriteLockHookDb(InMemorySqlite db) : IDbConnectionFactory
+    {
+        public Action? AfterNextBegin { get; set; }
+
+        public IDbConnection Open()
+        {
+            var inner = db.Open();
+            if (AfterNextBegin is not { } afterBegin) return inner;
+            AfterNextBegin = null;
+
+            var connection = new Mock<IDbConnection>();
+            connection.SetupGet(c => c.State).Returns(() => inner.State);
+            connection.Setup(c => c.CreateCommand()).Returns(inner.CreateCommand);
+            connection.Setup(c => c.Dispose()).Callback(inner.Dispose);
+            connection.Setup(c => c.BeginTransaction()).Returns(() =>
+            {
+                var transaction = inner.BeginTransaction();
+                afterBegin();
+                return transaction;
+            });
+            return connection.Object;
+        }
+    }
+
+    private static Harness Build(bool withShipments = false, IDrawerService? drawers = null,
+        Func<InMemorySqlite, IDbConnectionFactory>? wrapCustomerDb = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -57,7 +84,7 @@ public class CustomerDetailViewModelTests
         clock.Setup(c => c.UnixNow()).Returns(2_000L);
 
         var sessionRepo  = new SessionRepository(db);
-        var customerRepo = new CustomerRepository(db);
+        var customerRepo = new CustomerRepository(wrapCustomerDb?.Invoke(db) ?? db);
         var labelRepo    = new LabelRepository(db);
         var giveawayRepo = new GiveawayRepository(db);
 
@@ -198,6 +225,128 @@ public class CustomerDetailViewModelTests
         h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeTrue();
         h.Vm.RecipientPaysActive.Should().BeTrue();
         h.Vm.RecipientPaysMessage.Should().BeNull();
+    }
+
+    [Fact]
+    public void Alici_odemeli_yalniz_silinmis_uyede_aciksa_kartta_gorunmez()
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var live = SeedCustomer(h);
+        var purged = SeedCustomer(h, id: "c2", platform: "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        h.Customers.SetGroupId(live.Id, group);
+        h.Customers.SetGroupId(purged.Id, group);
+        h.Customers.SetRecipientPaysActive(purged.Id, true);
+        using (var c = db.Open())
+            c.Execute("UPDATE Customer SET PurgedAt = 1 WHERE Id = @Id", new { purged.Id });
+
+        h.Vm.Load(live.Id).Should().BeTrue();
+
+        h.Vm.RecipientPaysActive.Should().BeFalse();
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Bankadan_acilan_kart_onay_beklerken_kapsam_degistiyse_isareti_kaldirmaz()
+    {
+        var confirmation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .Returns(confirmation.Task).Verifiable();
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var customer = SeedCustomer(h);
+        h.Customers.SetRecipientPaysActive(customer.Id, true);
+        var before = h.Customers.GetById(customer.Id)!.SyncSeq;
+        var scopeCurrent = true;
+        h.Vm.Load(customer.Id, isBankScopeCurrent: () => scopeCurrent).Should().BeTrue();
+
+        var pending = h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+        drawers.Verify();
+        scopeCurrent = false;
+        confirmation.SetResult(true);
+        await pending;
+
+        var stored = h.Customers.GetById(customer.Id)!;
+        stored.RecipientPaysActive.Should().BeTrue();
+        stored.SyncSeq.Should().Be(before);
+        h.Vm.RecipientPaysMessage.Should().Contain("Banka");
+    }
+
+    [Fact]
+    public async Task Bankadan_acilan_kart_yazma_kilidi_alinirken_kapsam_degistiyse_isareti_kaldirmaz()
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .ReturnsAsync(true).Verifiable();
+        WriteLockHookDb? hook = null;
+        var h = Build(drawers: drawers.Object, wrapCustomerDb: db => hook = new WriteLockHookDb(db));
+        using var db = h.Db;
+        var customer = SeedCustomer(h);
+        h.Customers.SetRecipientPaysActive(customer.Id, true);
+        var before = h.Customers.GetById(customer.Id)!.SyncSeq;
+        var scopeCurrent = true;
+        var checkedInsideWrite = false;
+        h.Vm.Load(customer.Id, isBankScopeCurrent: () => scopeCurrent, isBankScopeCurrentOnWrite: _ =>
+        {
+            checkedInsideWrite = WriteScopeGuard.ActiveScope == nameof(DbWrite);
+            return scopeCurrent;
+        }).Should().BeTrue();
+        hook!.AfterNextBegin = () => scopeCurrent = false;
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        drawers.Verify();
+        scopeCurrent.Should().BeFalse();
+        checkedInsideWrite.Should().BeTrue();
+        var stored = h.Customers.GetById(customer.Id)!;
+        stored.RecipientPaysActive.Should().BeTrue();
+        stored.SyncSeq.Should().Be(before);
+        h.Vm.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysMessage.Should().Be("Banka kapsamı değişti. Müşteri kartını yeniden açın.");
+    }
+
+    [Fact]
+    public void Acik_kart_senkronla_gelen_temizligi_ve_birlesmeyi_duzenlemeleri_korumali_gosterir()
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var live = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), notes: "ilk not");
+        var joined = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), platform: "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        h.Customers.SetGroupId(live.Id, group);
+        h.Customers.SetRecipientPaysActive(live.Id, true);
+        var session = SeedActiveSession(h);
+        SeedLabel(h, "l1", live.Id, session.Id);
+
+        h.Vm.Load(live.Id).Should().BeTrue();
+        h.Vm.RecipientPaysActive.Should().BeTrue();
+        h.Vm.Identities.Should().ContainSingle();
+        h.Vm.NotesEdit = "kaydedilmemiş not";
+        var selected = h.Vm.Labels.Single();
+        h.Vm.SelectedLabels.Add(selected);
+
+        var sync = new CustomerSyncRepository(db);
+        var local = sync.GetForPush(0, 10).Single(row => row.Id == live.Id);
+        var changed = local.Fields.RecipientPaysChangedAt!.Value + 1;
+        sync.ApplyServerCustomer(new(live.Id, live.Platform, live.Username, false,
+            new CustomerSyncState { RecipientPaysActive = false, RecipientPaysChangedAt = changed }), 0, 100)
+            .Should().Be(FeedApplyResult.Updated);
+        sync.ApplyServerCustomer(new(joined.Id, joined.Platform, joined.Username, false,
+            new CustomerSyncState { GroupId = group, GroupIdChangedAt = changed }), 0, 100)
+            .Should().Be(FeedApplyResult.Updated);
+
+        h.Vm.RefreshRecipientPays();
+
+        h.Vm.RecipientPaysActive.Should().BeFalse();
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeFalse();
+        h.Vm.Identities.Should().BeEquivalentTo(new[] { $"Instagram: {live.Username}", $"TikTok: {joined.Username}" });
+        h.Vm.NotesEdit.Should().Be("kaydedilmemiş not");
+        h.Vm.SelectedLabels.Should().ContainSingle().Which.Should().BeSameAs(selected);
+        h.Customers.GetById(live.Id)!.Notes.Should().Be("ilk not");
     }
 
     [Fact]

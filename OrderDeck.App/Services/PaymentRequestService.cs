@@ -2177,7 +2177,10 @@ public sealed class PaymentRequestService
     /// linki açar; phone yoksa PhoneRequired döner. Template'i AppSettings'ten
     /// okur; boşsa Opened ile fail-silent çıkar (mesaj atılmaz).
     /// </summary>
-    public PaymentRequestResult OpenShippingWonWhatsApp(Customer customer, decimal cumulativeAmount)
+    public PaymentRequestResult OpenShippingWonWhatsApp(Customer customer, decimal cumulativeAmount) =>
+        OpenShippingWonWhatsApp(customer, cumulativeAmount, canLaunch: null);
+
+    internal PaymentRequestResult OpenShippingWonWhatsApp(Customer customer, decimal cumulativeAmount, Func<bool>? canLaunch)
     {
         if (!PhoneNormalizer.IsValidTr(customer.Phone))
             return PaymentRequestResult.PhoneRequired;
@@ -2192,6 +2195,9 @@ public sealed class PaymentRequestService
             customer.DisplayName ?? customer.Username,
             cumulativeAmount);
         var link = _messageBuilder.BuildWaMeLink(customer.Phone!, message);
+
+        if (canLaunch?.Invoke() == false)
+            return PaymentRequestResult.Blocked;
 
         try
         {

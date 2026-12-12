@@ -1,4 +1,5 @@
 using System.Windows.Controls;
+using System.Windows.Threading;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Storage.Repositories;
 
@@ -18,6 +19,18 @@ public partial class CustomerDetailDrawer : UserControl
     {
         InitializeComponent();
         DataContext = vm;
+
+        var refresh = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(2),
+        };
+        refresh.Tick += (_, _) => vm.RefreshRecipientPays();
+        Loaded += (_, _) =>
+        {
+            vm.RefreshRecipientPays();
+            refresh.Start();
+        };
+        Unloaded += (_, _) => refresh.Stop();
     }
 
     /// <summary>Çekmece fabrikası. <see cref="Services.Drawers.Drawer"/>

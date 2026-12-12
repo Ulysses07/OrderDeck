@@ -21,6 +21,7 @@ using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using OrderDeck.Labeling;
@@ -2932,13 +2933,14 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// "Basılanlar" (liste, rozetler, sekme sayısı) HER yoldan tazelenir: detayda iptal/geri alma, dekont,
     /// kargoya verme yapılmış olabilir; yalnız Basılanlar'dan açılan yolda tazelenirken öbür yollarda
     /// liste bayat kalıyor, iptal edilmiş satır yeniden basılmak üzere seçilebiliyordu.</summary>
-    private async Task ShowCustomerDetailAsync(string customerId)
+    private async Task ShowCustomerDetailAsync(string customerId, Func<bool>? isBankScopeCurrent = null,
+        Func<DbWrite, bool>? isBankScopeCurrentOnWrite = null)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
         try
         {
             if (CustomerDetailSeam is not null) await CustomerDetailSeam(customerId);
-            else await OpenCustomerDetailDrawerAsync(customerId);
+            else await OpenCustomerDetailDrawerAsync(customerId, isBankScopeCurrent, isBankScopeCurrentOnWrite);
         }
         finally
         {
@@ -2952,18 +2954,31 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     internal Func<string, Task>? CustomerDetailSeam { get; set; }
 
     /// <summary>Yükleme BURADA, view'da değil (Faz 3 kuralı); müşteri bulunamazsa çekmece hiç açılmıyor.</summary>
-    private async Task OpenCustomerDetailDrawerAsync(string customerId)
+    private async Task OpenCustomerDetailDrawerAsync(string customerId, Func<bool>? isBankScopeCurrent,
+        Func<DbWrite, bool>? isBankScopeCurrentOnWrite)
     {
         var vm = App.Host.Services.GetRequiredService<CustomerDetailViewModel>();
-        if (!vm.Load(customerId))
+        var loaded = vm.Load(customerId, isBankScopeCurrent, isBankScopeCurrentOnWrite);
+        if (!vm.CheckBankScope()) return;
+        if (!loaded)
         {
             _dialogs.Show("Müşteri kaydı bulunamadı.", "Müşteri Detayı");
             return;
         }
         // Detaydaki yedek çekmecesinde onaylanan yedek kuyruktaysa ekrandaki kopyası HEMEN güncellenir.
         vm.BackupConfirmed = OnBackupConfirmed;
-        await _drawers!.ShowAsync("Müşteri Detayı",
-            _ => Views.Drawers.CustomerDetailDrawer.Create(vm));
+        Services.Drawers.Drawer? openedDrawer = null;
+        var completion = _drawers!.ShowAsync("Müşteri Detayı", drawer =>
+        {
+            openedDrawer = drawer;
+            return Views.Drawers.CustomerDetailDrawer.Create(vm);
+        });
+        if (isBankScopeCurrent is not null && !completion.IsCompleted)
+        {
+            _ = vm.ReloadBalanceAsync();
+            if (!vm.CheckBankScope()) openedDrawer?.Close(false);
+        }
+        await completion;
     }
 
     private void RefreshHighlights()

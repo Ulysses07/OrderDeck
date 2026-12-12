@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.Core.Storage;
 using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
@@ -103,7 +104,7 @@ public sealed partial class MainShellViewModel
         if (_drawers is null || _openBankDecision is not null || _openGelenOdemeler != owner || !isSelected())
             return;
 
-        using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id));
+        using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id, scope, isSelected));
         if (vm is null || !vm.IsCurrent) return;
 
         Task CompleteAsync(Guid? removedId, string message)
@@ -155,11 +156,22 @@ public sealed partial class MainShellViewModel
         }
     }
 
-    private Task OpenBankCustomerAsync(Guid id)
+    private Task OpenBankCustomerAsync(Guid id, BankStateObservation scope, Func<bool> isSelected)
     {
-        var localId = _customerRepo.ResolveId(id.ToString("N"));
-        if (_customerRepo.GetById(localId) is not null)
-            return ShowCustomerDetailAsync(localId);
+        if (_openBankDecision is not { } decision || _bankDecisionDrawer is not { } drawer)
+            return Task.CompletedTask;
+
+        bool IsDrawerCurrent() => !_disposed && _openBankDecision == decision
+            && _bankDecisionDrawer == drawer && !drawer.Completion.IsCompleted;
+        bool IsCurrent() => IsDrawerCurrent() && decision.IsCurrent;
+        bool IsCurrentOnWrite(DbWrite write) => IsDrawerCurrent() && isSelected()
+            && BankShippingStepsViewModel.IsScopeCurrent(scope, _bankStateSource?.GetCurrentBankState(write));
+        if (!IsCurrent()) return Task.CompletedTask;
+
+        var customer = _customerRepo.GetById(id.ToString("N"));
+        if (!IsCurrent()) return Task.CompletedTask;
+        if (customer is not null)
+            return ShowCustomerDetailAsync(customer.Id, IsCurrent, IsCurrentOnWrite);
 
         _dialogs.Show("Bu müşterinin yerel kaydı bulunamadı.", "Müşteri Detayı");
         return Task.CompletedTask;

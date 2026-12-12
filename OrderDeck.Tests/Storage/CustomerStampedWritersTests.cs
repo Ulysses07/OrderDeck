@@ -133,6 +133,65 @@ public sealed class CustomerStampedWritersTests : IDisposable
     }
 
     [Fact]
+    public void Alici_odemeli_temizligi_silinmis_uyeye_dokunmaz()
+    {
+        var live = Chat(Guid.NewGuid().ToString("N"));
+        var purged = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { live, purged })
+        {
+            _repo.SetGroupId(id, group);
+            _repo.SetRecipientPaysActive(id, true);
+            SetStamp(id, "RecipientPaysChangedAt", T2);
+        }
+        using (var c = _db.Open())
+            c.Execute("UPDATE Customer SET PurgedAt = @T2 WHERE Id = @purged", new { T2, purged });
+        var person = _repo.GetPaymentPerson(live);
+        var purgedSeq = Seq(purged);
+
+        _repo.TryClearRecipientPaysForPerson(live, person.MemberIds).Should().BeTrue();
+
+        _repo.GetById(live)!.RecipientPaysActive.Should().BeFalse();
+        _repo.GetById(purged)!.RecipientPaysActive.Should().BeTrue();
+        Stamp(purged, "RecipientPaysChangedAt").Should().Be(T2);
+        Seq(purged).Should().Be(purgedSeq);
+        _repo.GetPaymentPerson(live).RecipientPaysActive.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Alici_odemeli_kurma_kapsam_ve_asli_dogrular_silinmis_kaydi_atlar()
+    {
+        var canonical = Chat(Guid.NewGuid().ToString("N"));
+        var purged = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var alias = Guid.NewGuid().ToString("N");
+        using (var c = _db.Open())
+        {
+            c.Execute("INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@alias, @canonical, 1)",
+                new { alias, canonical });
+            c.Execute("UPDATE Customer SET PurgedAt = @T2 WHERE Id = @purged", new { T2, purged });
+        }
+        var canonicalSeq = Seq(canonical);
+        var purgedSeq = Seq(purged);
+
+        _repo.TrySetRecipientPaysActiveIfPresent(alias, canonical, true, _ => false).Should().BeFalse();
+        _repo.TrySetRecipientPaysActiveIfPresent(alias, alias, true, _ => true).Should().BeFalse();
+        _repo.TrySetRecipientPaysActiveIfPresent(purged, purged, true, _ => true).Should().BeFalse();
+        var missing = Guid.NewGuid().ToString("N");
+        _repo.TrySetRecipientPaysActiveIfPresent(missing, missing, true, _ => true).Should().BeFalse();
+
+        Seq(canonical).Should().Be(canonicalSeq);
+        Seq(purged).Should().Be(purgedSeq);
+        Stamp(purged, "RecipientPaysChangedAt").Should().BeNull();
+
+        var resolved = _repo.ResolveId(alias);
+        resolved.Should().Be(canonical);
+        _repo.TrySetRecipientPaysActiveIfPresent(alias, resolved, true, _ => true).Should().BeTrue();
+        _repo.GetById(canonical)!.RecipientPaysActive.Should().BeTrue();
+        Seq(canonical).Should().BeGreaterThan(canonicalSeq);
+        Stamp(canonical, "RecipientPaysChangedAt").Should().NotBeNull();
+    }
+
+    [Fact]
     public void Alici_odemeli_temizligi_ayni_sayida_farkli_uyeyi_reddeder()
     {
         var instagram = Chat(Guid.NewGuid().ToString("N"));
