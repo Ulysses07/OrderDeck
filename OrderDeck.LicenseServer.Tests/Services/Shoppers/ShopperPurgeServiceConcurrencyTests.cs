@@ -108,20 +108,60 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Yeniden_denemede_ikinci_kez_carpisirsa_istisna_yukari_gider_hicbir_sey_yazilmaz()
+    public async Task Yeniden_denemede_ikinci_kez_carpisirsa_BusyMessage_hicbir_sey_yazilmaz()
     {
+        // Kontrolcü kararı 33: yeniden denenen kaydın ikinci jeton çakışması ham DbUpdateConcurrencyException olarak çıkıyordu
+        // (silme talepleri sayfası yalnız meşgul iletisini yakalar: 500). Artık meşgul iletisi; izleyici boş, hiçbir şey yazılmadı.
         var s = await SeedAsync();
         var link = new BeforeMatchUpdate(() => LinkConcurrentlyAsync(s, Guid.NewGuid()), times: 2);
         await using var db = NewDb(link);
 
         var act = () => Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
 
-        await act.Should().ThrowAsync<DbUpdateConcurrencyException>();
+        await act.Should().ThrowAsync<BankDecisionExclusiveBusyException>().WithMessage(BankDecisionExclusiveLock.BusyMessage);
         link.Fired.Should().Be(2, "yalnız bir kez yeniden denenir");
+        db.ChangeTracker.Entries().Should().BeEmpty("düşen silme izleyicide iz bırakmaz");
         await using var verify = NewDb(interceptor: null);
         (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().NotBe("[Silindi]",
             "silme tek işlemdir, geri alındı");
         (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence.Should().Be(s.Marker);
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == s.ShopperId)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Ikinci_jeton_cakismasinda_sayfa_BusyMessage_gosterir_talep_acik_kalir()
+    {
+        // Kontrolcü kararı 33, sayfa düzeyinde: silme talepleri sayfası talebi silmeyle aynı bağlamda izler, silme iki kez jetonda
+        // düşer. Sayfa 500 vermez: meşgul iletisini bildirir, talep işlenmemiş kalır, denetim satırı yazılmaz, shopper silinmez.
+        var s = await SeedAsync();
+        var request = new ShopperDeletionRequest
+        {
+            Id = Guid.NewGuid(), ShopperId = s.ShopperId, PhoneAtRequest = TestPhone.NewE164(),
+            RequestedAt = DateTimeOffset.UtcNow.AddDays(-1),
+        };
+        await using (var seed = NewDb(interceptor: null))
+        {
+            seed.ShopperDeletionRequests.Add(request);
+            await seed.SaveChangesAsync();
+        }
+        var link = new BeforeMatchUpdate(() => LinkConcurrentlyAsync(s, Guid.NewGuid()), times: 2);
+        var audit = new RecordingAudit();
+        DeletionRequestsModel model;
+        IActionResult page;
+        await using (var db = NewDb(link))
+        {
+            model = PageOf(db, Service(db), audit, $"admin-{Guid.NewGuid():N}");
+            page = await model.OnPostPurgeAsync(request.Id, handled: false, pageNumber: 1, CancellationToken.None);
+        }
+
+        page.Should().BeOfType<RedirectToPageResult>();
+        link.Fired.Should().Be(2);
+        model.TempData["Error"].Should().Be(BankDecisionExclusiveLock.BusyMessage);
+        audit.Events.Should().BeEmpty("silme olmadı");
+        await using var verify = NewDb(interceptor: null);
+        var stored = await verify.ShopperDeletionRequests.AsNoTracking().SingleAsync(r => r.Id == request.Id);
+        (stored.HandledAt, stored.HandledBy).Should().Be(((DateTimeOffset?)null, (string?)null), "talep açık kalır");
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("Ornek Musteri");
     }
 
     [Fact]

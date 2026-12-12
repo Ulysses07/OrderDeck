@@ -83,7 +83,8 @@ public class DeletionRequestsModel : PageModel
         }
         catch (BankDecisionExclusiveBusyException busy)
         {
-            // Lisansın karar kilidi alınamadı (S4 planı Karar 2): hiçbir satır yazılmadı, talep işlenmemiş kalır, yeniden basılabilir.
+            // Lisansın karar kilidi alınamadı (S4 planı Karar 2), silme iki denemede de kilitlenme kurbanı oldu ya da kaydı yeniden
+            // denemede de jetonda düştü (kontrolcü kararı 33): hiçbir satır yazılmadı, talep işlenmemiş kalır, yeniden basılabilir.
             TempData["Error"] = busy.Message;
             return RedirectToPage(new { handled, pageNumber });
         }

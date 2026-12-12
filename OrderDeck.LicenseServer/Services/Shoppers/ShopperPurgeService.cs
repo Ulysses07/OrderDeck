@@ -307,6 +307,17 @@ public sealed class ShopperPurgeService
                 DetachExcept(NoR2Entries, callerEntries);
                 throw;
             }
+            catch (RetriedSaveConflictException conflict)
+            {
+                // Kontrolcü kararı 33: kaydın yeniden denemesi de jetonda düştü (SaveAsync). İşlem geri alınır (using); düşen silme
+                // izleyicide iz bırakmaz, çağıranın silmenin dokunmadığı türdeki girdileri kalır (kontrolcü kararı 28). Sayfa meşgul
+                // iletisini gösterir, talep açık kalır (ham istisna 500 olurdu).
+                DetachExcept(NoR2Entries, callerEntries);
+                _log.LogWarning(
+                    "[ShopperPurge] Silmenin kaydı yeniden denemede de eşzamanlı bir yazıyla çakıştı ({ErrorType}); işlem yapılmadı "
+                    + "(shopper {ShopperId})", conflict.InnerException?.GetType().Name, shopperId);
+                throw new BankDecisionExclusiveBusyException(BankDecisionExclusiveLock.BusyMessage);
+            }
             catch (Exception ex) when (transaction is not null && !ct.IsCancellationRequested
                 && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex)))
             {
@@ -1065,7 +1076,8 @@ public sealed class ShopperPurgeService
     /// Çakışan girdilerin HEPSİ boşaltılan eşleşme, hareket ya da sipariş ise
     /// boşaltılan eşleşmeler DB'den tazelenir (eşzamanlı yazanın değerleri kalır),
     /// 3b kuralı yeniden uygulanır (kişinin kimliği ve kanıt) ve BİR kez daha
-    /// kaydedilir; ikinci çakışma yukarı gider. Başka bir varlığın çakışması
+    /// kaydedilir; ikinci çakışma <see cref="RetriedSaveConflictException"/> olur, <see cref="PurgeAsync"/> izleyiciyi ayırıp
+    /// meşgul iletisine çevirir (kontrolcü kararı 33). Başka bir varlığın çakışması
     /// eskisi gibi doğrudan yukarı gider.
     ///
     /// <para>Hareketin jetonu yoktur, ama metni boşaltılan hareket okunduktan sonra
@@ -1238,10 +1250,24 @@ public sealed class ShopperPurgeService
             await ScrubIbanDerivedProposalsAsync(bank, late.Bonds, record, now, ct);
             await ScrubLateManualMatchAuditsAsync(bank, record, ct);
             StampPaymentsAtSave();
-            await _db.SaveChangesAsync(ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException second)
+            {
+                // Kontrolcü kararı 33: ikinci çakışma ham istisna olarak sayfaya çıkmaz (500); çağıran izleyiciyi ayırıp meşgul
+                // iletisine çevirir (PurgeAsync).
+                throw new RetriedSaveConflictException(second);
+            }
             return (late.Bonds.Count, late.Transactions);
         }
     }
+
+    /// <summary>Yeniden denenen kaydın ikinci jeton çakışması (<see cref="SaveAsync"/>; kontrolcü kararı 33): <see cref="PurgeAsync"/>
+    /// izleyiciyi ayırır ve <see cref="BankDecisionExclusiveBusyException"/> fırlatır. İç istisna çakışmanın kendisidir.</summary>
+    private sealed class RetriedSaveConflictException(DbUpdateConcurrencyException inner)
+        : Exception("Silmenin kaydı yeniden denemede de eşzamanlı bir yazıyla çakıştı.", inner);
 
     /// <summary>2.-3d. adımların kaydedilmeyi bekleyen işi; yeniden deneme bunları tazeler. <paramref name="AuditCustomers"/>:
     /// 3c'nin aradığı kimlikler (3b'nin arama kümesi, <c>PurgedCustomers</c>) → lisans. <paramref name="IbanDerived"/>: 3b'nin
