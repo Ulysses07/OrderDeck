@@ -132,4 +132,131 @@ public sealed class BankDataRetentionRelationalTests : IAsyncLifetime
             records.Should().ContainSingle(x => x.Action == DataDestruction.Actions.RunCompleted && x.Target == BankDataRetentionJob.JobId);
         }
     }
+
+    /// <summary>Lisans ve sahibi (lisans FK'lı tablolar için).</summary>
+    private static Guid SeedLicense(LicenseDbContext db, DateTimeOffset now)
+    {
+        var customer = new Customer { Id = Guid.NewGuid(), Email = $"br-{Guid.NewGuid():N}@example.test", Name = "Saklama",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now };
+        var licenseId = Guid.NewGuid();
+        db.Customers.Add(customer);
+        db.Licenses.Add(new License { Id = licenseId, CustomerId = customer.Id, LicenseKey = "br-" + Guid.NewGuid().ToString("N")[..12],
+            SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1) });
+        return licenseId;
+    }
+
+    [Fact]
+    public async Task Hareket_180_gunde_silinince_banka_odemesi_tahsis_bakiye_olay_ve_kargo_adimi_kalir_soru_duser()
+    {
+        // (koruma; spec §12 "180. gün ... silmeleri reddedilmez", §15 S4 test listesi) gerçek FK'larla: hareket ve bekleyen soru
+        // gider; banka ödemesi, tahsisi (Payment'a kaskad), bakiye satırı (projeksiyona FK), olay ve kargo adımı (Payment'a
+        // kaskad) aynen kalır. Kaskad ya da FK düşüşü burada kırmızı olurdu.
+        var now = DateTimeOffset.UtcNow;
+        var txId = Guid.NewGuid(); var paymentId = Guid.NewGuid(); var questionId = Guid.NewGuid();
+        var allocationId = Guid.NewGuid(); var balanceId = Guid.NewGuid(); var eventId = Guid.NewGuid(); var stepId = Guid.NewGuid();
+        var occurred = now.AddDays(-181);
+        Guid lic, customerId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            lic = SeedLicense(db, now);
+            var customer = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, Platform = "youtube", Username = $"m-{Guid.NewGuid():N}",
+                FullName = "Saklama Musteri", UpdatedAt = now,
+            };
+            customerId = customer.Id;
+            db.WpfCustomerProjections.Add(customer);
+            db.BankTransactions.Add(new BankTransaction
+            {
+                Id = txId, LicenseId = lic, ObifinId = 1, ObifinAccountId = 6, BankaKodu = "qnb",
+                Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL", OccurredAt = occurred,
+                FetchedAt = occurred, Description = "aciklama", CounterpartyName = "ad", RawJson = "{}",
+            });
+            db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = questionId, LicenseId = lic, BankTransactionId = txId, Evidence = "kanıt", Layer = PaymentMatchLayer.NameAmount,
+                Status = PaymentMatchStatus.Proposed, Decision = PaymentMatchDecision.Awaiting, CreatedAt = occurred,
+                UpdatedAt = occurred,
+            });
+            db.Payments.Add(new Payment
+            {
+                Id = paymentId, LicenseId = lic, Source = PaymentSource.Bank, Status = PaymentStatus.Approved,
+                ApprovalSource = PaymentApprovalSource.BankHuman, Amount = 10m, PaidAt = occurred, PayerName = "",
+                ReferansNo = $"bank:{txId:N}:1", ApprovedAt = occurred, BankTransactionId = txId, WpfCustomerId = customerId,
+                CreatedAt = occurred, UpdatedAt = occurred,
+            });
+            db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation
+            {
+                Id = allocationId, LicenseId = lic, PaymentId = paymentId, ExpectationId = Guid.NewGuid(),
+                Kind = PaymentAllocationKind.Payment, Amount = 10m, CreatedAt = occurred,
+            });
+            db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
+            {
+                Id = balanceId, LicenseId = lic, WpfCustomerId = customerId, Amount = 5m, Kind = "manual-adjustment",
+                CreatedByCustomerId = Guid.NewGuid(), CreatedAt = occurred,
+            });
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = eventId, LicenseId = lic, CreatedAt = occurred, TxId = txId, PaymentId = paymentId,
+                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
+                Action = BankDecisionActions.Confirmed, RuleVersion = 1, WpfCustomerId = customerId,
+            });
+            db.PaymentShipmentSteps.Add(new PaymentShipmentStep
+            {
+                Id = stepId, PaymentId = paymentId, LicenseId = lic, CustomerKey = $"{Guid.NewGuid():N}",
+                State = PaymentShipmentStepState.Waiting, CreatedAt = occurred, StateChangedAt = occurred,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        BankRetentionResult r;
+        using (var scope = _factory.Services.CreateScope())
+            r = await scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>().RunAsync(CancellationToken.None);
+
+        (r.TransactionsDeleted, r.MatchesDeleted).Should().Be((1, 1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.BankTransactions.AnyAsync(t => t.Id == txId)).Should().BeFalse();
+            (await db.PaymentMatches.AnyAsync(m => m.Id == questionId)).Should().BeFalse("bekleyen soru hareketle düşer");
+            var p = await db.Payments.AsNoTracking().SingleAsync(x => x.Id == paymentId);
+            (p.Status, p.BankTransactionId, p.WpfCustomerId, p.Amount).Should().Be((PaymentStatus.Approved, (Guid?)txId,
+                (Guid?)customerId, 10m));
+            (await db.PaymentExpectationAllocations.AsNoTracking().SingleAsync(x => x.Id == allocationId)).PaymentId
+                .Should().Be(paymentId);
+            (await db.CustomerBalanceTransactions.AsNoTracking().SingleAsync(x => x.Id == balanceId)).Amount.Should().Be(5m);
+            var e = await db.BankDecisionEvents.AsNoTracking().SingleAsync(x => x.Id == eventId);
+            (e.TxId, e.PaymentId, e.WpfCustomerId).Should().Be(((Guid?)txId, (Guid?)paymentId, (Guid?)customerId));
+            (await db.PaymentShipmentSteps.AsNoTracking().SingleAsync(x => x.Id == stepId)).State
+                .Should().Be(PaymentShipmentStepState.Waiting);
+        }
+    }
+
+    [Fact]
+    public async Task Kosu_kaydi_SQL_Serverda_yazilir_uzunluk_tasmaz()
+    {
+        // (koruma) Karar 13: ölçüt nvarchar(100) sütuna girer. Eski biçim iki yeni süreyle ≈ 112 karakter olurdu: SQL Server
+        // yazımı reddeder (InMemory uzunluğu sınamaz) ve iş her gün düşerdi.
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            SeedLicense(db, now);
+            await db.SaveChangesAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>().RunAsync(CancellationToken.None);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var run = await db.DataDestructionRecords.AsNoTracking()
+                .SingleAsync(x => x.Action == DataDestruction.Actions.RunCompleted && x.Target == BankDataRetentionJob.JobId);
+            run.Criterion.Should().NotBeEmpty();
+            run.Criterion.Length.Should().BeLessThanOrEqualTo(100);
+            char.IsLetter(run.Criterion[0]).Should().BeTrue("CSV formül kuralı");
+        }
+    }
 }

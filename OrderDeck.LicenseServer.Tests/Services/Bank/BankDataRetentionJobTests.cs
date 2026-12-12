@@ -5,6 +5,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Observability;
@@ -83,6 +84,15 @@ public sealed class BankDataRetentionJobTests
     {
         Id = Guid.NewGuid(), LicenseId = Guid.NewGuid(), WpfCustomerId = Guid.NewGuid(), IbanHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}",
         IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = createdAt, LastConfirmedAt = lastConfirmedAt,
+    };
+
+    private static string NewHash() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+
+    /// <summary>Lisans × özet başına IBAN durumu; son havale <paramref name="lastTransferAt"/>.</summary>
+    private static BankIbanState IbanState(Guid licenseId, DateTimeOffset lastTransferAt, string? hash = null) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, IbanHash = hash ?? NewHash(), LastTransferAt = lastTransferAt,
+        UpdatedAt = lastTransferAt,
     };
 
     [Fact]
@@ -259,6 +269,226 @@ public sealed class BankDataRetentionJobTests
         r.IbanMemoriesDeleted.Should().Be(2);
         (await db.CustomerIbanMemories.Select(m => m.Id).ToListAsync())
             .Should().BeEquivalentTo(new[] { recentlyConfirmed.Id, youngNeverConfirmed.Id });
+    }
+
+    [Fact]
+    public async Task IBAN_durumu_son_havaleden_12_ay_sonra_silinir_siniri_kalir()
+    {
+        // Spec §2.5: IBAN özeti kişisel veri sayılır; durum satırı son havaleden (LastTransferAt) 12 ay sonra silinir. Bu
+        // özetlerin bağı yok (Karar 13'ün bağ koşulu ayrı testte). İmha kaydı satırın lisansı başına.
+        using var db = NewDb();
+        var now = DateTimeOffset.UtcNow;
+        var a = Guid.NewGuid(); var b = Guid.NewGuid();
+        var expiredA = IbanState(a, now.AddMonths(-12).AddDays(-1));
+        var olderA = IbanState(a, now.AddMonths(-30));
+        var expiredB = IbanState(b, now.AddMonths(-12).AddDays(-1));
+        var inside = IbanState(a, now.AddMonths(-12).AddDays(1));
+        db.BankIbanStates.AddRange(expiredA, olderA, expiredB, inside);
+        await db.SaveChangesAsync();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        r.IbanStates.Should().Be(3);
+        (await db.BankIbanStates.Select(s => s.Id).ToListAsync()).Should().BeEquivalentTo(new[] { inside.Id },
+            "12 ayın bir gün içindeki satır kalır");
+        var records = await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == "BankIbanStates").ToListAsync();
+        records.Select(x => (x.LicenseId, x.RowCount)).Should().BeEquivalentTo(new[] { ((Guid?)a, 2), ((Guid?)b, 1) });
+        records.Should().OnlyContain(x => x.Action == DataDestruction.Actions.Deleted
+            && x.Criterion == "LastTransferAt+12ay, bağ yok" && x.Trigger == DataDestruction.Triggers.Retention
+            && x.Actor == DataDestruction.SystemActor);
+    }
+
+    [Fact]
+    public async Task IBAN_durumu_silmesi_cekim_tabanina_bakmaz()
+    {
+        // Durum satırı harekete bağlı değil (Karar 13): çekim tabanı (FetchedAt+7g) uygulanmaz. Aynı özetin geç çekilmiş eski
+        // hareketi (işlem 400 gün önce, çekim dün) hareketin kendisini tutar, durum satırını tutmaz.
+        using var db = NewDb();
+        var now = DateTimeOffset.UtcNow;
+        var lic = Guid.NewGuid(); var hash = NewHash();
+        var late = Row(TimeSpan.FromDays(400), fetchedAge: TimeSpan.FromDays(1));
+        late.LicenseId = lic; late.CounterpartyIbanHash = hash;
+        var state = IbanState(lic, late.OccurredAt, hash);
+        db.BankTransactions.Add(late);
+        db.BankIbanStates.Add(state);
+        await db.SaveChangesAsync();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        r.IbanStates.Should().Be(1);
+        (await db.BankIbanStates.AnyAsync(s => s.Id == state.Id)).Should().BeFalse();
+        (await db.BankTransactions.AnyAsync(t => t.Id == late.Id)).Should().BeTrue("hareket çekimden 7 gün geçmeden dokunulmaz");
+        (await db.DataDestructionRecords.AsNoTracking().SingleAsync(x => x.Target == "BankIbanStates")).Criterion
+            .Should().NotContain("FetchedAt");
+    }
+
+    [Fact]
+    public async Task Bagi_yasayan_ozetin_IBAN_durumu_LastTransferAt_eski_olsa_da_kalir()
+    {
+        // Karar 13'ün bağ koşulu: LastTransferAt'i yalnız karar katmanı ilerletir, bağın LastConfirmedAt'ini gölge öğrenme ve
+        // elle eşleme bayrak kapalıyken de tazeler. Bağ yaşarken durum düşseydi Disputed ve Shared (otomatik onayın freni)
+        // kaybolurdu. Bağın süresi dolarsa aynı koşuda önce bağ (5. adım), sonra durum (6. adım) gider. Lisans × özet: başka
+        // lisanstaki aynı özetin bağı durumu tutmaz.
+        using var db = NewDb();
+        var now = DateTimeOffset.UtcNow;
+        var lic = Guid.NewGuid(); var other = Guid.NewGuid();
+        var heldHash = NewHash(); var staleBondHash = NewHash(); var otherLicenseHash = NewHash();
+        var held = IbanState(lic, now.AddMonths(-13), heldHash);
+        held.Disputed = true; held.Shared = true;
+        var heldMemory = Memory(now.AddMonths(-20), now.AddMonths(-2));
+        heldMemory.LicenseId = lic; heldMemory.IbanHash = heldHash;
+        var staleBond = IbanState(lic, now.AddMonths(-13), staleBondHash);
+        var staleMemory = Memory(now.AddMonths(-20), now.AddMonths(-12).AddDays(-1));
+        staleMemory.LicenseId = lic; staleMemory.IbanHash = staleBondHash;
+        var otherLicenseBond = IbanState(lic, now.AddMonths(-13), otherLicenseHash);
+        var otherMemory = Memory(now.AddMonths(-20), now.AddMonths(-1));
+        otherMemory.LicenseId = other; otherMemory.IbanHash = otherLicenseHash;
+        db.BankIbanStates.AddRange(held, staleBond, otherLicenseBond);
+        db.CustomerIbanMemories.AddRange(heldMemory, staleMemory, otherMemory);
+        await db.SaveChangesAsync();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.IbanMemoriesDeleted, r.IbanStates).Should().Be((1, 2));
+        var kept = await db.BankIbanStates.AsNoTracking().SingleAsync();
+        kept.Id.Should().Be(held.Id, "bağı yaşayan özetin durumu kalır");
+        (kept.Disputed, kept.Shared).Should().Be((true, true));
+        kept.LastTransferAt.Should().Be(held.LastTransferAt);
+        (await db.CustomerIbanMemories.Select(m => m.Id).ToListAsync())
+            .Should().BeEquivalentTo(new[] { heldMemory.Id, otherMemory.Id });
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == "BankIbanStates")
+                .Select(x => new { x.LicenseId, x.RowCount }).ToListAsync())
+            .Should().BeEquivalentTo(new[] { new { LicenseId = (Guid?)lic, RowCount = 2 } },
+                "yalnız silinen iki satır sayılır; bağı yaşayanın imha kaydı yok");
+    }
+
+    [Fact]
+    public async Task Hareket_180_gunde_silinince_banka_odemesi_tahsis_bakiye_olay_ve_kargo_adimi_kalir_soru_duser()
+    {
+        // (koruma; spec §12 "180. gün ... silmeleri reddedilmez", §15 S4 test listesi) Payment, tahsis, bakiye satırı, olay ve
+        // kargo adımı hareketsiz yaşar; bekleyen soru (eşleşme satırı) hareketle gider. Gerçek FK'larla eşi
+        // BankDataRetentionRelationalTests'te.
+        using var db = NewDb();
+        var tx = Row(181);
+        var customer = Guid.NewGuid();
+        var payment = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, Source = PaymentSource.Bank, Status = PaymentStatus.Approved,
+            ApprovalSource = PaymentApprovalSource.BankHuman, Amount = tx.Amount, PaidAt = tx.OccurredAt, PayerName = "",
+            ReferansNo = $"bank:{tx.Id:N}:1", ApprovedAt = tx.FetchedAt, BankTransactionId = tx.Id, WpfCustomerId = customer,
+            CreatedAt = tx.FetchedAt, UpdatedAt = tx.FetchedAt,
+        };
+        var allocation = new PaymentExpectationAllocation
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, PaymentId = payment.Id, ExpectationId = Guid.NewGuid(),
+            Kind = PaymentAllocationKind.Payment, Amount = tx.Amount, CreatedAt = tx.FetchedAt,
+        };
+        var balance = new CustomerBalanceTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, WpfCustomerId = customer, Amount = 5m, Kind = "manual-adjustment",
+            CreatedByCustomerId = Guid.NewGuid(), CreatedAt = tx.FetchedAt,
+        };
+        var evt = new BankDecisionEvent
+        {
+            Id = Guid.NewGuid(), LicenseId = tx.LicenseId, CreatedAt = tx.FetchedAt, TxId = tx.Id, PaymentId = payment.Id,
+            ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Confirmed,
+            RuleVersion = 1, WpfCustomerId = customer,
+        };
+        var step = new PaymentShipmentStep
+        {
+            Id = Guid.NewGuid(), PaymentId = payment.Id, LicenseId = tx.LicenseId, CustomerKey = $"{Guid.NewGuid():N}",
+            State = PaymentShipmentStepState.Waiting, CreatedAt = tx.FetchedAt, StateChangedAt = tx.FetchedAt,
+        };
+        var question = MatchFor(tx, linked: false);
+        question.Decision = PaymentMatchDecision.Awaiting;
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(question);
+        db.Payments.Add(payment);
+        db.PaymentExpectationAllocations.Add(allocation);
+        db.CustomerBalanceTransactions.Add(balance);
+        db.BankDecisionEvents.Add(evt);
+        db.PaymentShipmentSteps.Add(step);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.TransactionsDeleted, r.MatchesDeleted).Should().Be((1, 1));
+        (await db.BankTransactions.AnyAsync(t => t.Id == tx.Id)).Should().BeFalse();
+        (await db.PaymentMatches.AnyAsync(m => m.Id == question.Id)).Should().BeFalse("bekleyen soru hareketle düşer");
+        var p = await db.Payments.AsNoTracking().SingleAsync(x => x.Id == payment.Id);
+        (p.Status, p.BankTransactionId, p.WpfCustomerId, p.Amount).Should().Be((PaymentStatus.Approved, (Guid?)tx.Id,
+            (Guid?)customer, tx.Amount));
+        (await db.PaymentExpectationAllocations.AsNoTracking().SingleAsync(x => x.Id == allocation.Id)).PaymentId
+            .Should().Be(payment.Id);
+        (await db.CustomerBalanceTransactions.AsNoTracking().SingleAsync(x => x.Id == balance.Id)).Amount.Should().Be(5m);
+        var e = await db.BankDecisionEvents.AsNoTracking().SingleAsync(x => x.Id == evt.Id);
+        (e.TxId, e.PaymentId, e.WpfCustomerId).Should().Be(((Guid?)tx.Id, (Guid?)payment.Id, (Guid?)customer));
+        (await db.PaymentShipmentSteps.AsNoTracking().SingleAsync(x => x.Id == step.Id)).State
+            .Should().Be(PaymentShipmentStepState.Waiting);
+    }
+
+    [Fact]
+    public async Task Karari_onayli_satirin_aciklamasi_PaymentId_bos_olsa_da_kalir()
+    {
+        // Spec §12 493 (Karar 15): Approved, AutoApproved ve ClosedByReceipt "eşleşen" sayılır. Bugün onaylı her satırda
+        // PaymentId dolu; ileride ödeme bağını boşaltıp kararı tutan bir yol (KVKK) açıklamayı 30. günde düşürmesin.
+        // Öbür kararların (soru, kapatılmış, eşleşmemiş, dışlanmış) açıklaması eşleşmeyen saklamasıyla gider.
+        using var db = NewDb();
+        var kept = new[] { PaymentMatchDecision.Approved, PaymentMatchDecision.AutoApproved, PaymentMatchDecision.ClosedByReceipt };
+        var purged = new[]
+        {
+            PaymentMatchDecision.Awaiting, PaymentMatchDecision.Dismissed, PaymentMatchDecision.Unmatched,
+            PaymentMatchDecision.Excluded,
+        };
+        var rows = kept.Concat(purged).Select(d =>
+        {
+            var tx = Row(TimeSpan.FromDays(30) + Minute);
+            var m = MatchFor(tx, linked: false);
+            m.Decision = d;
+            return (Decision: d, Tx: tx, Match: m);
+        }).ToList();
+        db.BankTransactions.AddRange(rows.Select(x => x.Tx));
+        db.PaymentMatches.AddRange(rows.Select(x => x.Match));
+        await db.SaveChangesAsync();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        r.UnmatchedDescriptionsPurged.Should().Be(purged.Length);
+        foreach (var (decision, tx, match) in rows)
+        {
+            var t = await db.BankTransactions.AsNoTracking().SingleAsync(x => x.Id == tx.Id);
+            if (kept.Contains(decision))
+            {
+                (t.Description, t.CounterpartyName, t.DescriptionPurgedAt).Should().Be(("aciklama", "ad", (DateTimeOffset?)null),
+                    $"{decision} eşleşen sayılır");
+                (await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == match.Id)).Evidence.Should().Be("kanıt metni");
+            }
+            else
+            {
+                (t.Description, t.CounterpartyName).Should().Be(((string?)null, (string?)null), $"{decision} eşleşen değildir");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Kosu_kaydi_olcutu_sutun_sinirina_sigar()
+    {
+        // Karar 13: eski biçim iki yeni süreyle ≈ 112 karakter olurdu, sütun 100 (SQL Server her gün düşerdi, InMemory
+        // yakalamaz). Ölçüt imha özetinin CSV'sine olduğu gibi girer: + ile başlayan hücreyi tablolama programı formül sayar.
+        using var db = NewDb();
+
+        await Job(db).RunAsync(CancellationToken.None);
+
+        var criterion = (await db.DataDestructionRecords.AsNoTracking()
+            .SingleAsync(x => x.Action == DataDestruction.Actions.RunCompleted)).Criterion;
+        var max = db.Model.FindEntityType(typeof(OrderDeck.LicenseServer.Domain.DataDestructionRecord))!
+            .FindProperty("Criterion")!.GetMaxLength();
+        max.Should().NotBeNull();
+        criterion.Length.Should().BeLessThanOrEqualTo(max!.Value);
+        criterion.Should().Be("işl.+180g / ham 30g / eşl.dışı 30g / bağ 12ay / IBAN durumu 12ay / olay 24ay / çekim+7g");
+        "=+-@".Should().NotContain(criterion[..1], "CSV formül kuralı: ölçüt harfle başlar");
+        char.IsLetter(criterion[0]).Should().BeTrue();
     }
 
     [Fact]
