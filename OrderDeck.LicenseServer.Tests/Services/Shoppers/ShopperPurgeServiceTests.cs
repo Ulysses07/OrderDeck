@@ -1917,6 +1917,59 @@ public sealed class ShopperPurgeServiceTests
     }
 
     [Fact]
+    public async Task Silinen_bagin_ozetinden_dogan_IBAN_onerisini_tasiyan_karar_olaylarinin_kisi_alani_da_bosalir()
+    {
+        // Kontrolcü kararı 31: kişinin IG kaydı silinen shopper'a bağlı değil (bağlantı TT'de), IBAN bağı TT'de. Bağın özetinden gelen
+        // havalenin sorusu IG'yi önerir; öneri kuralı onu satırda boşaltır. Soruyu doğuran Evaluated ve öneriyi reddeden Declined
+        // olayı o anki öneriyi (IG) kişi alanında taşır: IG silinen kayıtlardan biri olmadığı için kimlik kuralı (adım 3d) onları
+        // bulmazdı, silinen bağın izi olayda kalırdı. Okunan öneriye eşit kişi alanı boşalır. Confirmed (kararın müşterisi), başka
+        // kişiyi taşıyan olay ve başka bir hareketin IG'li olayı kalır.
+        using var db = NewDb();
+        var s = SeedSiblingBond(db);
+        var row = SeedIbanSupportedRowFromHash(db, s);
+        Decide(row, PaymentMatchDecision.Awaiting, BankAskReason.IbanNotConfirmed);
+        BankDecisionEvent On(Guid? txId, string action, Guid customer)
+        {
+            var e = EventOf(s.License.Id, action, customer);
+            e.TxId = txId;
+            db.BankDecisionEvents.Add(e);
+            return e;
+        }
+        var cleared = new[]
+        {
+            On(row.BankTransactionId, BankDecisionActions.Evaluated, s.Ig),
+            On(row.BankTransactionId, BankDecisionActions.Declined, s.Ig),
+        };
+        var kept = new[]
+        {
+            On(row.BankTransactionId, BankDecisionActions.Confirmed, s.Ig),
+            On(row.BankTransactionId, BankDecisionActions.Reevaluated, Guid.NewGuid()),
+            On(Guid.NewGuid(), BankDecisionActions.Evaluated, s.Ig),
+        };
+        await db.SaveChangesAsync();
+        var keptBefore = kept.ToDictionary(e => e.Id, e => e.WpfCustomerId);
+
+        var result = await Build(db).Service.PurgeAsync(s.Shopper.Id, default);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(x => x.Id == row.Id)).ProposedWpfCustomerId.Should().BeNull(
+            "ön koşul: öneri kuralı satırın önerisini boşalttı");
+        var stored = await db.BankDecisionEvents.AsNoTracking().ToDictionaryAsync(e => e.Id);
+        foreach (var e in cleared)
+            stored[e.Id].WpfCustomerId.Should().BeNull("silinen bağdan türeyen öneriyi taşıyan olay ({0})", e.Action);
+        foreach (var e in kept)
+            stored[e.Id].WpfCustomerId.Should().Be(keptBefore[e.Id], "kararın müşterisi, başka kişi ya da başka hareket ({0})",
+                e.Action);
+        result!.DecisionEventsCleared.Should().Be(2);
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                .ToListAsync())
+            .Should().ContainSingle().Which.Should().BeEquivalentTo(new
+            {
+                LicenseId = (Guid?)s.License.Id, Action = DataDestruction.Actions.Nulled, RowCount = 2,
+                Trigger = DataDestruction.Triggers.ShopperPurge, SubjectId = (Guid?)s.Shopper.Id,
+            });
+    }
+
+    [Fact]
     public async Task Yalniz_adayli_soruda_kanit_bosalir_revizyon_artar()
     {
         // Ortak IBAN'da eşleştirici öneri yerine aday üretir (kanıt "iban-memory-shared:{n}", kişi sayısı); öneri yokken neden

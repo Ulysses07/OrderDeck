@@ -571,10 +571,19 @@ public sealed class ShopperPurgeService
         //     ölçümü ve geri almanın kaybeden ayrımını bozar; ölçüm önerili soruyu olayın "proposed" anahtarından okur. Müşteri
         //     (BankDecisionEvent.WpfCustomerId) arama kümesinde olan olayın kişi alanı boşalır; eylem, an, hareket, ödeme ve
         //     ayrıntı kalır. Kargo olayları müşteri taşımaz. Arama dolu alanı bulur: tekrarlanan silme boşalmış olayı saymaz.
+        //     Kontrolcü kararı 31: 3b'nin öneri kuralının önerisini boşalttığı satırın (silinen bağın özetinden gelen havale; öneri
+        //     kişinin öbür kaydını, silinen shopper'a bağlı olmayan bir satırı gösterebilir) Evaluated, Reevaluated ve Declined
+        //     olayları o anki öneriyi kişi alanında taşır; arama kümesi onu bulmaz. Kişi alanı satırın okunan (boşaltmadan önceki)
+        //     önerisine eşit olan bu olayların kişi alanı da boşalır (IbanDerivedProposalEventsAsync). Confirmed (kararın müşterisi,
+        //     kural satırda kararı bırakır), SameAsBankPayment ve kargo olayları bu kurala girmez. Sayım tek: iki kuralın bulduğu olay
+        //     bir kez.
         var decisionEvents = new List<BankDecisionEvent>();
         foreach (var group in purgedCustomers)
             decisionEvents.AddRange(await BankSubjectScrub.DecisionEventsOf(_db.BankDecisionEvents, group.Key, group.ToList())
                 .ToListAsync(ct));
+        foreach (var e in await IbanDerivedProposalEventsAsync(
+                     ibanDerived.Where(x => x.Target == BankSubjectScrub.LinkedMatchTarget).Select(x => x.Match), ct))
+            if (!decisionEvents.Contains(e)) decisionEvents.Add(e);
         foreach (var e in decisionEvents) BankSubjectScrub.DecisionEvent(e);
 
         // 4. Bağlı satırlar. Hepsi ya doğrudan kişisel veri taşıyor
@@ -1011,6 +1020,41 @@ public sealed class ShopperPurgeService
         foreach (var id in ids) BankSubjectScrub.MatchForCustomer(db, match, id, now);
     }
 
+    /// <summary>Öneriyi kişi alanında taşıyan karar olayları (kontrolcü kararı 31): ilk değerlendirme, yeniden değerlendirme ve
+    /// "Hayır". <see cref="BankDecisionActions.Confirmed"/> kararın müşterisini taşır, bu kurala girmez.</summary>
+    private static readonly string[] ProposalEventActions =
+        [BankDecisionActions.Evaluated, BankDecisionActions.Reevaluated, BankDecisionActions.Declined];
+
+    /// <summary>
+    /// Adım 3d'nin ek kuralı (kontrolcü kararı 31): 3b'nin öneri kuralının önerisini boşalttığı satırların
+    /// (<see cref="BankSubjectScrub.IbanDerivedProposal"/>'ın <see cref="BankSubjectScrub.LinkedMatchTarget"/> döndürdükleri)
+    /// hareketlerinde, kişi alanı satırın okunan önerisine (izlenen satırın özgün değeri: kural alanı az önce boşalttı) eşit olan
+    /// <see cref="ProposalEventActions"/> olayları. Satırın lisansıyla süzülür. Kişi alanı DOLU olanları döner: bu silmenin henüz
+    /// boşaltmadığı olaylar (çağıran boşaltmadan ÖNCE çağırır). İzlenerek okur, yazmaz.
+    /// </summary>
+    private async Task<List<BankDecisionEvent>> IbanDerivedProposalEventsAsync(IEnumerable<PaymentMatch> rows,
+        CancellationToken ct)
+    {
+        var events = new List<BankDecisionEvent>();
+        foreach (var license in rows.GroupBy(m => m.LicenseId))
+        {
+            var licenseId = license.Key;
+            var proposals = new HashSet<(Guid TxId, Guid Customer)>();
+            foreach (var m in license)
+                if (_db.Entry(m).Property(x => x.ProposedWpfCustomerId).OriginalValue is { } proposed)
+                    proposals.Add((m.BankTransactionId, proposed));
+            if (proposals.Count == 0) continue;
+            var txIds = proposals.Select(p => p.TxId).Distinct().ToList();
+            var candidates = await _db.BankDecisionEvents
+                .Where(e => e.LicenseId == licenseId && e.TxId != null && txIds.Contains(e.TxId.Value) && e.WpfCustomerId != null
+                    && ProposalEventActions.Contains(e.Action))
+                .ToListAsync(ct);
+            events.AddRange(candidates.Where(e => e is { TxId: { } tx, WpfCustomerId: { } customer }
+                && proposals.Contains((tx, customer))));
+        }
+        return events;
+    }
+
     /// <summary>
     /// Silmeyi tek SaveChanges'te kaydeder. <see cref="PaymentMatch.UpdatedAt"/>
     /// eşzamanlılık jetonudur: kanıt boşaltmasının UPDATE'i
@@ -1204,7 +1248,8 @@ public sealed class ShopperPurgeService
     /// IBAN'dan türeyen öneri kuralının yazdığı satırlar (<see cref="BankSubjectScrub.IbanDerivedProposal"/>).
     /// <paramref name="FullScrubPayments"/>: 2. adımın bütün kuralını alan ödemeler (<c>ShopperId</c>'li ve shopper'sız dekont,
     /// Karar 8 (iii)); <paramref name="CustomerOnlyPayments"/>: yalnız müşteri bağı boşalan ödemeler (Karar 8 (i), (ii));
-    /// <paramref name="DecisionEvents"/>: kişi alanı boşalan karar olayları (adım 3d).</summary>
+    /// <paramref name="DecisionEvents"/>: kişi alanı boşalan karar olayları (adım 3d; öneri kuralının satırlarının olayları da,
+    /// kontrolcü kararı 31: yeniden deneme onları da tazeler, süzgeç onların çakışmasını da kabul eder).</summary>
     private sealed record PendingBankScrub(
         IReadOnlyCollection<PaymentMatch> Matches,
         IReadOnlyCollection<BankTransaction> Transactions,
