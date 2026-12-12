@@ -1,6 +1,7 @@
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage;
 using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.Services.Sales;
@@ -227,7 +228,9 @@ public sealed record SalesShipmentStepResult(
 }
 
 /// <summary>Seçicide görülen sipariş ve sunucu sürümü. Sürümsüz satır onaylanamaz.</summary>
-public sealed record ManualShipmentCandidate(Label Label, SalesCommandExpected? Expected, string? IneligibleReason);
+public sealed record ManualShipmentCandidate(
+    Label Label, SalesCommandExpected? Expected, string? IneligibleReason,
+    int? MirroredVersion = null, bool? PaidRequest = null);
 
 /// <summary>Seçici açıldığında okunan müşteri, kapsam ve adaylar.</summary>
 public sealed class ManualShipmentSelection(
@@ -245,6 +248,7 @@ public sealed class ManualShipmentSelection(
 
     internal BankStateObservation? Scope { get; init; }
     internal long? ModeSeenAt { get; init; }
+    internal bool CanSuggestSelection { get; init; }
 
     internal bool TrySubmit() => Interlocked.Exchange(ref _submitted, 1) == 0;
 }
@@ -273,21 +277,30 @@ public interface IShipmentEditor
 {
     ManualShipmentSelection GetManualShipmentCandidates(string customerId) => new(false, null, []);
 
+    Task<ManualShipmentSelection> VerifyManualShipmentCandidatesAsync(ManualShipmentSelection selection,
+        CancellationToken ct = default) => Task.FromResult(selection);
+
     Task<SalesShipmentStepResult> RunSelectedManualShipmentAsync(
         string customerId, ShipmentDirective directive, ManualShipmentSelection selection,
-        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default) =>
+        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null) =>
         Task.FromResult(SalesShipmentStepResult.Skipped(SalesCommandMessages.NotReady));
 
     bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection) => false;
 
+    bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection, DbWrite write) => false;
+
     Task<SalesShipmentDecisionResult> DecideSelectedManualShipmentAsync(
-        string customerId, ManualShipmentSelection selection, string shipmentId,
-        ShipmentDecision decision, CancellationToken ct = default) =>
+        string customerId, ManualShipmentSelection selection, Shipment shownShipment,
+        ShipmentDecision decision, CancellationToken ct = default, Func<bool>? intentIsCurrent = null) =>
         Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.NotReady, []));
 
     Task<SalesShipmentStepResult> RunLocalManualShipmentAsync(
         string customerId, ShipmentDirective directive, CancellationToken ct = default) =>
         RunDekontShipmentStepAsync(customerId, directive, ct);
+
+    Task<SalesShipmentDecisionResult> DecideLocalManualShipmentAsync(
+        string shipmentId, ShipmentDecision decision, CancellationToken ct = default) =>
+        DecideShipmentAsync(shipmentId, decision, ct);
 
     /// <summary>
     /// Gelen Ödemeler kaydında (2026-10-19'a kadar dekont kaydı; artık Payment yazılmaz) müşterinin bağlanmamış

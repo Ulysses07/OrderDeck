@@ -71,14 +71,15 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
     private readonly SalesEditTestBed _bed = new();
     private readonly SalesEditRouter _router;
+    private readonly SelectedManualShipmentTests.BankState _bankState;
 
     public DekontShipmentCommandTests()
     {
-        var state = new SelectedManualShipmentTests.BankState
+        _bankState = new SelectedManualShipmentTests.BankState
         {
             CurrentBankState = SelectedManualShipmentTests.Observe(_bed),
         };
-        _router = SelectedManualShipmentTests.CreateRouter(_bed, state);
+        _router = SelectedManualShipmentTests.CreateRouter(_bed, _bankState);
     }
 
     public void Dispose() => _bed.Dispose();
@@ -183,6 +184,244 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Server.CommandCalls.Should().BeEmpty();
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
         ShipmentRows().Should().Be(0);
+        PaymentRows().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Bayat_secimden_sonraki_komut_ucu_hatasi_kendi_uyarisini_gosterir()
+    {
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers();
+        drawers.SelectOrders = selection =>
+        {
+            if (drawers.Selections.Count == 1)
+                Server.MutateOrder(order, row => row with { Price = 145m });
+            selection.Groups.SelectMany(group => group.Products).Single().IsSelected = true;
+            return selection.TrySubmit(selection.AllowedDecisions.Single());
+        };
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeFalse();
+        vm.ErrorMessage.Should().Contain("Siparişler değişti");
+
+        Server.EnqueueStatus(FakeSalesServer.Commands, 404);
+        (await vm.SaveAsync()).Should().BeFalse();
+
+        drawers.Selections[1].IsStale.Should().BeTrue("önceki seçimin ön işareti yeniden uygulanmamalı");
+        vm.ErrorMessage.Should().Contain(SalesCommandMessages.EndpointMissing);
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+        ShipmentRows().Should().Be(0);
+        PaymentRows().Should().Be(0);
+    }
+
+    private void AdvertiseCandidateProof() =>
+        _bankState.CurrentBankState = _bankState.CurrentBankState! with { SupportsManualShipmentCandidateProof = true };
+
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public async Task Elle_gir_sunucu_kaniti_ile_odenmisi_ayirir_ve_yalniz_dogrulanani_secer(
+        bool omitThird, bool canSuggestSelection, bool expectedMark)
+    {
+        Threshold(1000m, 0m);
+        var (session, customer, unpaid) = await _bed.RemoteLabelAsync(150m);
+        var paid = _bed.RemoteOrder(session, customer, 30m);
+        var third = _bed.RemoteOrder(session, customer, 20m);
+        await _bed.PullAsync();
+        _bed.ModeOn();
+        AdvertiseCandidateProof();
+
+        var rows = new[] { (Id: unpaid, Paid: false), (Id: paid, Paid: true), (Id: third, Paid: false) }
+            .Where(row => !omitThird || row.Id != third)
+            .Select(row => new { orderId = row.Id, version = Server.Order(row.Id)!.Version, sessionId = session,
+                paidRequest = row.Paid });
+        Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200,
+            JsonSerializer.Serialize(new { orders = rows, canSuggestSelection }));
+        var drawers = new Drawers { SelectOrders = _ => false };
+
+        (await Vm("170", drawers).SaveAsync()).Should().BeFalse();
+
+        var group = drawers.Selections.Should().ContainSingle().Subject.Groups.Should().ContainSingle().Subject;
+        group.PaidRequests.Should().ContainSingle().Which.Order.Id.Should().Be(paid);
+        group.PaidRequests.Should().OnlyContain(row => !row.IsSelected);
+        group.Products.Should().Contain(row => row.Order.Id == unpaid && row.IsSelected == expectedMark);
+        if (omitThird)
+            group.BlockedOrders.Should().Contain(row => row.Order.Id == third && !row.CanSelect);
+        Server.CommandCalls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Aday_kaniti_sunucudan_okunamazsa_form_acik_ve_yazimsiz_kalir()
+    {
+        await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        AdvertiseCandidateProof();
+        Server.EnqueueStatus(FakeSalesServer.ManualShipmentCandidates, 503);
+        var drawers = new Drawers { SelectOrders = _ => false };
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeFalse();
+
+        drawers.Selections.Should().BeEmpty();
+        vm.ErrorMessage.Should().Contain("doğrulanamadı");
+        Server.CommandCalls.Should().BeEmpty();
+        ShipmentRows().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Kuyrukta_bekleyen_odenmis_siparis_secilemez_ama_odenmis_bilgisi_kalir()
+    {
+        var (session, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        AdvertiseCandidateProof();
+        var id = N(order);
+        _bed.Sender.Enqueue(_bed.Commands.Cancel([id], Guid.NewGuid().ToString("N")), [id]);
+        Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
+        {
+            canSuggestSelection = true,
+            orders = new[] { new { orderId = order, version = Server.Order(order)!.Version, sessionId = session,
+                paidRequest = true } },
+        }));
+        var drawers = new Drawers { SelectOrders = _ => false };
+
+        Assert.False(await Vm("150", drawers).SaveAsync());
+
+        var selection = Assert.Single(drawers.Selections);
+        var blocked = Assert.Single(Assert.Single(selection.Groups).BlockedOrders);
+        Assert.True(blocked.Order.PaidRequest);
+        Assert.False(blocked.CanSelect);
+        Assert.Equal(0m, selection.ProductTotal);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Fact]
+    public async Task Eski_alt_kume_desteginde_operator_secer_ve_otomatik_on_isaret_konmaz()
+    {
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers
+        {
+            SelectOrders = selection =>
+            {
+                selection.CanSubmit.Should().BeFalse();
+                var row = selection.Groups.Single().Products.Single();
+                row.CanSelect.Should().BeTrue();
+                row.IsSelected = true;
+                return selection.TrySubmit(selection.AllowedDecisions.Single());
+            },
+        };
+
+        (await Vm("150", drawers).SaveAsync()).Should().BeTrue();
+
+        var write = Server.CommandCalls.Should().ContainSingle().Subject;
+        write.Command.Expected!.Should().ContainSingle().Which!.OrderId.Should().Be(order);
+        Server.Faults.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Ayri_yayindaki_ucret_satiri_tek_yayin_on_isaretini_engeller()
+    {
+        var (firstStream, customer, order) = await _bed.RemoteLabelAsync(150m);
+        var secondStream = _bed.RemoteSession();
+        var fee = _bed.RemoteOrder(secondStream, customer, 50m);
+        Server.MutateOrder(fee, row => row with { IsShippingFee = true });
+        await _bed.PullAsync();
+        _bed.ModeOn();
+        AdvertiseCandidateProof();
+        Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
+        {
+            canSuggestSelection = true,
+            orders = new[]
+            {
+                new { orderId = order, version = Server.Order(order)!.Version, sessionId = firstStream, paidRequest = false },
+                new { orderId = fee, version = Server.Order(fee)!.Version, sessionId = secondStream, paidRequest = false },
+            },
+        }));
+        var drawers = new Drawers { SelectOrders = _ => false };
+        var vm = Vm("200", drawers);
+
+        (await vm.SaveAsync()).Should().BeFalse();
+
+        var selection = drawers.Selections.Should().ContainSingle().Subject;
+        selection.Groups.SelectMany(group => group.Products).Should().ContainSingle()
+            .Which.Order.Id.Should().Be(order);
+        selection.Groups.SelectMany(group => group.ShippingFees).Should().ContainSingle()
+            .Which.Order.Id.Should().Be(fee);
+        selection.CanSubmit.Should().BeFalse();
+        Server.CommandCalls.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Yonerge_sonrasi_alici_odemeli_isareti_yalniz_gecerli_musteriye_yazilir(bool scrubbed)
+    {
+        Threshold(500m, 50m);
+        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var vm = Vm("150", new Drawers { Directive = ShipmentDirective.RecipientPays });
+        var count = 0;
+        Server.DuringPush = endpoint =>
+        {
+            if (scrubbed && endpoint == FakeSalesServer.SalesCommands && Interlocked.Increment(ref count) == 2)
+                _bed.Customers.ScrubPersonalData(N(customer));
+        };
+
+        (await vm.SaveAsync()).Should().BeTrue("kargo bağı ve yönerge sunucuda kaydedildi");
+
+        Server.CommandCalls.Select(call => call.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
+        Assert.Equal(!scrubbed, _bed.Customers.GetById(N(customer))!.RecipientPaysActive);
+        if (scrubbed) Assert.Contains("işareti", vm.ShipmentWarning);
+        else Assert.Null(vm.ShipmentWarning);
+    }
+
+    [Fact]
+    public async Task Baglama_yaniti_beklerken_form_degismisse_onceki_yonerge_gonderilmez()
+    {
+        Threshold(500m, 50m);
+        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers { Directive = ShipmentDirective.RecipientPays };
+        var vm = Vm("150", drawers);
+        var posted = 0;
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands && Interlocked.Increment(ref posted) == 1)
+                vm.AmountText = "151";
+        };
+
+        (await vm.SaveAsync()).Should().BeTrue("onaylanmış bağın sonucu korunur");
+
+        Server.CommandCalls.Select(call => call.Command.Kind).Should().Equal("attach-shipment");
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
+        _bed.Customers.GetById(N(customer))!.RecipientPaysActive.Should().BeFalse();
+        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı");
+        PaymentRows().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Off_esigi_acikken_mod_On_olursa_yeni_kipte_karar_gonderilmez()
+    {
+        Threshold(100m, 50m);
+        _bed.ModeOff();
+        var session = _bed.LocalSession(ended: false);
+        var customer = Guid.NewGuid().ToString("N");
+        var label = _bed.LocalLabel(session, customer, 150m);
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow, BeforeDecision = () => _bed.ModeOn() };
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+
+        (await vm.SaveAsync()).Should().BeTrue();
+
+        drawers.Thresholds.Should().ContainSingle();
+        Server.CommandCalls.Should().BeEmpty();
+        var shipmentId = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        shipmentId.Should().NotBeNull();
+        _bed.ShipmentRepo.GetById(shipmentId!)!.Status.Should().Be(ShipmentStatus.Pending);
+        vm.ShipmentWarning.Should().Contain("Satış senkronu");
         PaymentRows().Should().Be(0);
     }
 
@@ -396,6 +635,33 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var mirror = _bed.ShipmentRepo.GetById(shipmentId)!;
         mirror.Status.Should().Be(ShipmentStatus.Held);
         mirror.ServerVersion.Should().Be(Server.Shipment(Guid.Parse(shipmentId))!.Version);
+    }
+
+    [Fact]
+    public async Task Acik_esik_karari_aynaya_inen_yeni_dosya_surumunu_kendiliginden_kullanmaz()
+    {
+        Threshold(100m, 50m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        drawers.BeforeDecision = () =>
+        {
+            var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+            var shownVersion = _bed.ShipmentRepo.GetById(shipmentId)!.ServerVersion;
+            Server.MutateShipment(Guid.Parse(shipmentId), shipment =>
+                shipment with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
+            _bed.PullAsync().GetAwaiter().GetResult();
+            _bed.ShipmentRepo.GetById(shipmentId)!.ServerVersion.Should().Be(shownVersion + 1);
+        };
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeTrue("bağlama zaten sunucuda tamamlandı");
+
+        var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+        Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("held");
+        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı")
+            .And.Contain(SalesCommandMessages.Stale);
+        Server.CommandCalls.Select(call => call.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
     }
 
     [Fact]

@@ -108,7 +108,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
     private void RefreshCanSave()
     {
-        _formRevision++;
+        Interlocked.Increment(ref _formRevision);
         _selectionWasStale = false;
         OnPropertyChanged(nameof(CanSave));
         ErrorMessage = null;
@@ -185,7 +185,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
             if (result.PendingShipmentStep is { } pending)
                 result = result with { ThresholdContext = await pending, PendingShipmentStep = null };
 
-            await MaybePromptThresholdAsync(result);
+            await MaybePromptThresholdAsync(result, revision);
             return true;
         }
         catch (Exception ex)
@@ -215,7 +215,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     /// yeniden deneme yok: plan güncel havuzla, sebebi başında yazarak BİR KEZ yeniden gösterilir (spec 2026-10-13
     /// §5.3); havuz eşiğin altına indiyse ya da dosya kargolandıysa sorulacak karar yoktur, sebep şeritte kalır.
     /// </summary>
-    private async Task MaybePromptThresholdAsync(SaveResult result)
+    private async Task MaybePromptThresholdAsync(SaveResult result, int formRevision)
     {
         if (result.ThresholdContext is not { Shipment: not null } ctx) return;
         if (_drawers is null) return;
@@ -232,7 +232,12 @@ public sealed partial class DekontEkleViewModel : ObservableObject
                 d => new Views.Drawers.ShipmentThresholdDrawer(d, vm));
 
             if (vm.ChosenDecision is not { } decision) return;
-            var decided = await ApplyShipmentDecisionCoreAsync(ctx.Shipment!.Id, decision);
+            if (formRevision != _formRevision)
+            {
+                ShipmentWarning = "Siparişler bağlandı. Form değiştiği için eşik kararı durdu.";
+                return;
+            }
+            var decided = await ApplyShipmentDecisionCoreAsync(ctx.Shipment!.Id, decision, localOnly: true);
             if (decided is null) return;
             if (decided.Problem is null)
             {
@@ -422,12 +427,14 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
     /// <returns>Kararın sonucu; karar hata verdiyse (günlüğe yazıldı) null.</returns>
     private async Task<Services.Sales.SalesShipmentDecisionResult?> ApplyShipmentDecisionCoreAsync(
-        string shipmentId, ShipmentDecision decision)
+        string shipmentId, ShipmentDecision decision, bool localOnly = false)
     {
         Services.Sales.SalesShipmentDecisionResult result;
         try
         {
-            result = await _shipmentEditor.DecideShipmentAsync(shipmentId, decision);
+            result = localOnly
+                ? await _shipmentEditor.DecideLocalManualShipmentAsync(shipmentId, decision)
+                : await _shipmentEditor.DecideShipmentAsync(shipmentId, decision);
         }
         catch (Exception ex)
         {

@@ -209,9 +209,9 @@ public sealed class SalesCommandClient
 
     /// <summary><c>shipment-decision</c>: dosyanın sürümü yükte, yerel aynanın <see cref="Shipment.ServerVersion"/>'ından
     /// (bilinmiyorsa 0: sunucu <c>stale</c> ve güncel dosyayı döner).</summary>
-    public SalesCommandIntent ShipmentDecision(string shipmentId, string decision)
+    public SalesCommandIntent ShipmentDecision(string shipmentId, string decision, long? expectedVersion = null)
     {
-        var version = _shipments.GetById(shipmentId)?.ServerVersion ?? 0;
+        var version = expectedVersion ?? _shipments.GetById(shipmentId)?.ServerVersion ?? 0;
         return Prepare(new SalesShipmentDecisionPayload(ToGuid(shipmentId), decision, checked((int)version)));
     }
 
@@ -277,13 +277,18 @@ public sealed class SalesCommandClient
 
     internal Task<SalesCommandOutcome> SendGuardedAsync(
         SalesCommandIntent intent, Func<Guid, Guid, string?> scopeProblem, long authGeneration, CancellationToken ct,
-        Func<bool>? selectionIsCurrent = null) =>
-        Task.Run(() => SendCoreAsync(intent, interactive: true, ct, scopeProblem, selectionIsCurrent, authGeneration), ct);
+        Func<bool>? selectionIsCurrent = null, Func<bool>? intentIsCurrent = null) =>
+        Task.Run(() => SendCoreAsync(intent, interactive: true, ct, scopeProblem, selectionIsCurrent,
+            authGeneration, intentIsCurrent), ct);
+
+    internal Task<BankApiResult<ManualShipmentCandidatesDto>> GetManualShipmentCandidateProofAsync(
+        BankStateObservation scope, string customerId, CancellationToken ct) =>
+        _api.GetManualShipmentCandidateProofAsync(scope.LicenseId, scope.ReplicaId, scope.AuthGeneration, customerId, ct);
 
     private async Task<SalesCommandOutcome> SendCoreAsync(
         SalesCommandIntent intent, bool interactive, CancellationToken ct,
         Func<Guid, Guid, string?>? scopeProblem = null, Func<bool>? selectionIsCurrent = null,
-        long? expectedAuthGeneration = null)
+        long? expectedAuthGeneration = null, Func<bool>? intentIsCurrent = null)
     {
         var rows = new AppliedRows();
 
@@ -324,6 +329,8 @@ public sealed class SalesCommandClient
                     "Seçilen siparişler değişti. Listeyi yenileyip tekrar seçin.", rows);
             if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } blocked)
                 return Outcome(SalesCommandStatus.NotReady, current, blocked, rows);
+            if (intentIsCurrent?.Invoke() == false)
+                return Outcome(SalesCommandStatus.NotReady, current, SalesCommandMessages.ManualShipmentIntentChanged, rows);
 
             var request = new SalesCommandRequest(current.CommandId, replicaId, SalesSyncEnvelope.Protocol,
                 envelope.SeenMode, current.Kind, ParsePayload(current.PayloadJson), current.Expected);

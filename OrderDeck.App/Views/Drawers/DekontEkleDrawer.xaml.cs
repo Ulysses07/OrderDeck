@@ -1,5 +1,7 @@
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
 
@@ -44,6 +46,19 @@ public partial class DekontEkleDrawer : UserControl
         // yönergesinden vazgeçti — çekmece açık kalsın, form düzeltilebilsin.
         // Zincir zaten sürüyorsa (çift tıklama) da false: kapatmayı ilk
         // tıklamanın zinciri yapar.
-        if (await _vm.SaveAsync()) _drawer.Close(true);
+        if (await _vm.SaveAsync())
+        {
+            _drawer.Close(true);
+            return;
+        }
+
+        if (_vm.ErrorMessage is null) return;
+
+        // Bildirimden önce hata metninin ve görünürlüğünün bağlardan güncellenmesini bekle.
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (_drawer.IsTop && !_drawer.Completion.IsCompleted && SaveError.IsVisible)
+                UIElementAutomationPeer.CreatePeerForElement(SaveError)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }, DispatcherPriority.Loaded);
     }
 }

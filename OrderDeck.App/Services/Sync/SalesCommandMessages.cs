@@ -16,6 +16,8 @@ public static class SalesCommandMessages
 {
     /// <summary><c>stale</c> ve <c>plan-stale</c> (§5.3, §5.7).</summary>
     public const string Stale = "Bu arada başka bir bilgisayarda değişti; plan yenilendi.";
+    public const string ManualShipmentIntentChanged =
+        "Ödeme formu veya müşteri bilgisi değişti. Siparişleri yeniden seçin.";
 
     /// <summary><c>client-update-required</c> (§5.3); güncelleme sorusu ayrıca açılır.</summary>
     public const string ClientUpdateRequired = "Bu işlem için uygulamayı güncelle.";

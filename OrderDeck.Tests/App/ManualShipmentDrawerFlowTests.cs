@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -151,9 +152,16 @@ public sealed class ManualShipmentDrawerFlowTests
             Assert.Equal("instagram", Assert.Single(bed.LabelRepo.GetUnattachedByCustomer(linkedId)).Platform);
             Assert.Contains(linkedId, bed.Customers.GetPaymentPerson(SalesEditTestBed.N(customer)).MemberIds);
         }
+        bed.Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
+        {
+            canSuggestSelection = true,
+            orders = new[] { new { orderId = order, version = bed.Server.Order(order)!.Version,
+                sessionId = session, paidRequest = false } },
+        }));
         var state = new SelectedManualShipmentTests.BankState
         {
-            CurrentBankState = SelectedManualShipmentTests.Observe(bed),
+            CurrentBankState = SelectedManualShipmentTests.Observe(bed) with
+                { SupportsManualShipmentCandidateProof = true },
         };
         var router = SelectedManualShipmentTests.CreateRouter(bed, state);
         var before = bed.Snapshot();

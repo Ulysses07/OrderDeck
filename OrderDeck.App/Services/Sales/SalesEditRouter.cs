@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Sessions;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api.Models;
@@ -1143,6 +1144,9 @@ public sealed class SalesEditRouter : ILabelEditor
     private const string ManualShipmentScopeChanged =
         "Satış senkronu, oturum veya müşteri değişti. Siparişleri yeniden seçin.";
 
+    private const string ManualShipmentProofUnavailable =
+        "Sipariş adayları sunucudan doğrulanamadı. Bağlantıyı kontrol edip yeniden kaydedin.";
+
     public ManualShipmentSelection GetManualShipmentCandidates(string customerId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
@@ -1181,9 +1185,58 @@ public sealed class SalesEditRouter : ILabelEditor
             : Task.FromResult(SalesShipmentStepResult.Skipped(ManualShipmentScopeChanged));
     }
 
+    public async Task<ManualShipmentSelection> VerifyManualShipmentCandidatesAsync(
+        ManualShipmentSelection selection, CancellationToken ct = default)
+    {
+        if (selection is not { Scope: { SupportsManualShipmentCandidateProof: true } scope,
+                ResolvedCustomerId: { } customer })
+            return selection;
+        if (!IsManualShipmentSelectionCurrent(customer, selection))
+            return new(true, ManualShipmentScopeChanged, []);
+
+        var result = await _commands.GetManualShipmentCandidateProofAsync(scope, customer, ct).ConfigureAwait(false);
+        if (!IsManualShipmentSelectionCurrent(customer, selection))
+            return new(true, ManualShipmentScopeChanged, []);
+        if (result is not { Status: 200, Value: { } proof })
+        {
+            var warning = result.Code switch
+            {
+                "mode-off" => "Satış senkronu kapandı. Güncel durumu bekleyip yeniden kaydedin.",
+                "too-many-candidates" => "Bu müşterinin bağsız sipariş sayısı seçicinin sınırını aşıyor.",
+                _ => ManualShipmentProofUnavailable,
+            };
+            return new(true, warning, []);
+        }
+
+        var byId = proof.Orders.ToDictionary(row => row.OrderId);
+        var candidates = selection.Candidates.Select(candidate =>
+        {
+            if (!Guid.TryParse(candidate.Label.Id, out var orderId) || !byId.TryGetValue(orderId, out var current)
+                || !Guid.TryParse(candidate.Label.SessionId, out var sessionId) || current.SessionId != sessionId)
+                return candidate.Expected is null ? candidate : candidate with
+                {
+                    Expected = null, IneligibleReason = "Siparişin kargoya bağlanabilirliği doğrulanamadı.",
+                };
+            if (current.Version != candidate.MirroredVersion)
+                return candidate.Expected is null ? candidate : candidate with
+                {
+                    Expected = null, IneligibleReason = "Siparişin yeni sürümünün eşitlenmesi bekleniyor.",
+                };
+            return candidate with { PaidRequest = current.PaidRequest };
+        }).ToArray();
+
+        return new(true, null, candidates, customer)
+        {
+            Scope = scope,
+            ModeSeenAt = selection.ModeSeenAt,
+            CanSuggestSelection = proof.CanSuggestSelection && candidates.Length == proof.Orders.Count
+                && candidates.All(row => row.Expected is not null && row.PaidRequest is not null),
+        };
+    }
+
     public async Task<SalesShipmentStepResult> RunSelectedManualShipmentAsync(
         string customerId, ShipmentDirective directive, ManualShipmentSelection selection,
-        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default)
+        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
         ArgumentNullException.ThrowIfNull(selection);
@@ -1211,7 +1264,7 @@ public sealed class SalesEditRouter : ILabelEditor
 
         var intent = _commands.PrepareSelectedShipment(customer, selected);
         var outcome = await _commands.SendGuardedAsync(intent, ScopeProblem, scope.AuthGeneration, ct,
-            () => SelectedShipmentRowsAreCurrent(selected, frozen)).ConfigureAwait(false);
+            () => SelectedShipmentRowsAreCurrent(selected, frozen), intentIsCurrent).ConfigureAwait(false);
         if (outcome.Status != SalesCommandStatus.Stale || outcome.Problem is not null)
             _connectivity.Report(outcome.Status);
 
@@ -1227,7 +1280,7 @@ public sealed class SalesEditRouter : ILabelEditor
         try
         {
             return await CompleteShipmentStepAsync(outcome, directive, new HashSet<string>(outcome.LabelIds), ct,
-                new SelectedShipmentGuard(ScopeProblem, scope.AuthGeneration)).ConfigureAwait(false);
+                new SelectedShipmentGuard(ScopeProblem, scope.AuthGeneration, intentIsCurrent)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && outcome.Result is { ShipmentId: not null, Changed.Count: > 0 })
         {
@@ -1242,11 +1295,15 @@ public sealed class SalesEditRouter : ILabelEditor
         selection.Scope is { } scope
         && SelectedShipmentScopeProblem(selection, customerId, scope.LicenseId, scope.ReplicaId) is null;
 
+    public bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection, DbWrite write) =>
+        selection.Scope is { } scope
+        && SelectedShipmentScopeProblem(selection, customerId, scope.LicenseId, scope.ReplicaId, write) is null;
+
     public Task<SalesShipmentDecisionResult> DecideSelectedManualShipmentAsync(
-        string customerId, ManualShipmentSelection selection, string shipmentId,
-        ShipmentDecision decision, CancellationToken ct = default)
+        string customerId, ManualShipmentSelection selection, Shipment shownShipment,
+        ShipmentDecision decision, CancellationToken ct = default, Func<bool>? intentIsCurrent = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(shipmentId);
+        ArgumentNullException.ThrowIfNull(shownShipment);
         ct.ThrowIfCancellationRequested();
         if (selection.Scope is not { } scope)
             return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, ManualShipmentScopeChanged, []));
@@ -1257,13 +1314,22 @@ public sealed class SalesEditRouter : ILabelEditor
         if (ScopeProblem(scope.LicenseId, scope.ReplicaId) is { } blocked)
             return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, blocked, []));
 
-        return DecideModeOnAsync(shipmentId, decision, ct, new SelectedShipmentGuard(ScopeProblem, scope.AuthGeneration));
+        return DecideModeOnAsync(shownShipment.Id, decision, ct,
+            new SelectedShipmentGuard(ScopeProblem, scope.AuthGeneration, intentIsCurrent), shownShipment.ServerVersion ?? 0);
     }
 
-    private BankStateObservation? CurrentShipmentSubsetScope() =>
-        _bankState?.CurrentBankState is
-            { SupportsShipmentSubset: true } scope && scope.LicenseId != Guid.Empty
+    public Task<SalesShipmentDecisionResult> DecideLocalManualShipmentAsync(
+        string shipmentId, ShipmentDecision decision, CancellationToken ct = default) =>
+        ReadManualShipmentMode() == 0
+            ? _localShipments.DecideShipmentAsync(shipmentId, decision, ct)
+            : Task.FromResult(new SalesShipmentDecisionResult(null, 0m, ManualShipmentScopeChanged, []));
+
+    private BankStateObservation? CurrentShipmentSubsetScope(DbWrite? write = null)
+    {
+        var observed = write is null ? _bankState?.CurrentBankState : _bankState?.GetCurrentBankState(write);
+        return observed is { SupportsShipmentSubset: true } scope && scope.LicenseId != Guid.Empty
             && scope.AccountId != Guid.Empty && scope.ReplicaId != Guid.Empty ? scope : null;
+    }
 
     private int? ReadManualShipmentMode()
     {
@@ -1276,18 +1342,19 @@ public sealed class SalesEditRouter : ILabelEditor
     }
 
     private string? SelectedShipmentScopeProblem(
-        ManualShipmentSelection selection, string customerId, Guid licenseId, Guid replicaId)
+        ManualShipmentSelection selection, string customerId, Guid licenseId, Guid replicaId, DbWrite? write = null)
     {
         try
         {
-            var mode = _state.Get();
+            var mode = _state.Get(write);
             if (mode.Mode != 1 || mode.ModeSeenAt != selection.ModeSeenAt
-                || selection.Scope is not { } frozen || CurrentShipmentSubsetScope() is not { } current
+                || selection.Scope is not { } frozen || CurrentShipmentSubsetScope(write) is not { } current
                 || current.LicenseId != licenseId || current.ReplicaId != replicaId
                 || frozen.LicenseId != licenseId || frozen.ReplicaId != replicaId
                 || current.LicenseGeneration != frozen.LicenseGeneration
                 || current.AccountId != frozen.AccountId || current.AuthGeneration != frozen.AuthGeneration
-                || _customers.ResolveId(customerId) != selection.ResolvedCustomerId)
+                || current.SupportsManualShipmentCandidateProof != frozen.SupportsManualShipmentCandidateProof
+                || _customers.ResolveId(customerId, write) != selection.ResolvedCustomerId)
                 return ManualShipmentScopeChanged;
             return _connectivity.UnavailableReason;
         }
@@ -1309,10 +1376,10 @@ public sealed class SalesEditRouter : ILabelEditor
                 || (session.ReleasedAt is null && session.Authority != StreamSessionAuthority.Local)
                 ? "Yayın sahipliği doğrulanamadı."
             : null;
-        if (reason is not null) return new(label, null, reason);
+        if (reason is not null) return new(label, null, reason, MirroredVersion: version);
         if (version is not >= 0 || !Guid.TryParse(label.Id, out var orderId) || orderId == Guid.Empty)
             return new(label, null, "Siparişin sunucu sürümü henüz bilinmiyor.");
-        return new(label, new SalesCommandExpected(orderId, version.Value), null);
+        return new(label, new SalesCommandExpected(orderId, version.Value), null, MirroredVersion: version);
     }
 
     private bool SelectedShipmentRowsAreCurrent(
@@ -1403,7 +1470,8 @@ public sealed class SalesEditRouter : ILabelEditor
         return await CompleteShipmentStepAsync(outcome, directive, changed, ct).ConfigureAwait(false);
     }
 
-    private sealed record SelectedShipmentGuard(Func<Guid, Guid, string?> ScopeProblem, long AuthGeneration);
+    private sealed record SelectedShipmentGuard(Func<Guid, Guid, string?> ScopeProblem, long AuthGeneration,
+        Func<bool>? IntentIsCurrent);
 
     private async Task<SalesShipmentStepResult> CompleteShipmentStepAsync(
         SalesCommandOutcome outcome, ShipmentDirective directive, HashSet<string> changed, CancellationToken ct,
@@ -1424,6 +1492,8 @@ public sealed class SalesEditRouter : ILabelEditor
             };
 
         if (outcome.Message is { } scopeChanged) return Step(null, scopeChanged);
+        if (guard?.IntentIsCurrent?.Invoke() == false)
+            return Step(null, SalesCommandMessages.ManualShipmentIntentChanged);
         if (target is not { } targetId) return Step(null, null);
 
         var shipmentId = targetId.ToString("N");
@@ -1462,7 +1532,7 @@ public sealed class SalesEditRouter : ILabelEditor
     /// </summary>
     private async Task<SalesShipmentDecisionResult> DecideModeOnAsync(
         string shipmentId, ShipmentDecision decision, CancellationToken ct,
-        SelectedShipmentGuard? guard = null)
+        SelectedShipmentGuard? guard = null, long? expectedVersion = null)
     {
         if (_connectivity.UnavailableReason is { } unavailable)
         {
@@ -1470,10 +1540,11 @@ public sealed class SalesEditRouter : ILabelEditor
             return new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.ShipmentDecisionFailed(unavailable), []);
         }
 
-        var intent = _commands.ShipmentDecision(shipmentId, WireDecision(decision));
+        var intent = _commands.ShipmentDecision(shipmentId, WireDecision(decision), expectedVersion);
         var outcome = await (guard is null
             ? _commands.SendAsync(intent, ct)
-            : _commands.SendGuardedAsync(intent, guard.ScopeProblem, guard.AuthGeneration, ct)).ConfigureAwait(false);
+            : _commands.SendGuardedAsync(intent, guard.ScopeProblem, guard.AuthGeneration, ct,
+                intentIsCurrent: guard.IntentIsCurrent)).ConfigureAwait(false);
         _connectivity.Report(outcome.Status);
         if (outcome.IsApplied && outcome.Message is { } scopeChanged)
             return new SalesShipmentDecisionResult(null, 0m, scopeChanged, outcome.LabelIds);

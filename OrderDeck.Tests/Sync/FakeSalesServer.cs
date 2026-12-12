@@ -104,6 +104,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
 {
     public const string Hello = "hello";
     public const string State = "state";
+    public const string ManualShipmentCandidates = "manual-shipment-candidates";
 
     /// <summary><c>GET sales/changes</c>'in uç adı (<see cref="EnqueueStatus"/>, <see cref="HangEndpoint"/>).</summary>
     public const string Changes = "changes";
@@ -497,6 +498,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     if (scripted is not null) return scripted();
                     return HandleState(licenseId, query);
                 }
+                case ManualShipmentCandidates when req.Method == HttpMethod.Get && scripted is not null:
+                    return scripted();
                 case Changes when req.Method == HttpMethod.Get:
                 {
                     var query = req.RequestUri.Query;

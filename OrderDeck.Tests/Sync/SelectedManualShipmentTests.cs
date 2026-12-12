@@ -4,6 +4,7 @@ using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Licensing.Storage;
@@ -16,6 +17,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
     internal sealed class BankState : IBankStateSource
     {
         public BankStateObservation? CurrentBankState { get; set; }
+        public BankStateObservation? GetCurrentBankState(DbWrite write) => CurrentBankState;
         public event EventHandler? BankStateChanged { add { } remove { } }
     }
 
@@ -232,6 +234,23 @@ public sealed class SelectedManualShipmentTests : IDisposable
     }
 
     [Fact]
+    public async Task Form_niyeti_onaydan_sonra_gecersizse_Post_gitmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.RecipientPays, selection, [Pick(selection, order)],
+            intentIsCurrent: () => false);
+
+        result.CommandStatus.Should().Be(SalesCommandStatus.NotReady);
+        result.Warning.Should().Contain(SalesCommandMessages.ManualShipmentIntentChanged);
+        result.AttachApplied.Should().BeFalse();
+        Server.CommandCalls.Should().BeEmpty();
+        _bed.Pending.List().Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task Bekleyen_kuyruk_iptali_siparisi_secime_kapatir()
     {
         var (_, customer, order) = await _bed.RemoteLabelAsync();
@@ -263,7 +282,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
 
         _router.IsManualShipmentSelectionCurrent(N(customer), selection).Should().BeFalse();
         var decision = await _router.DecideSelectedManualShipmentAsync(
-            N(customer), selection, shipment, ShipmentDecision.ShipNow);
+            N(customer), selection, _bed.ShipmentRepo.GetById(shipment)!, ShipmentDecision.ShipNow);
 
         decision.Problem.Should().NotBeNullOrWhiteSpace();
         Server.CommandCalls.Should().ContainSingle();

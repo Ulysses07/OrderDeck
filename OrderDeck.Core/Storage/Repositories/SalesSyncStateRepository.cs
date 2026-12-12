@@ -139,10 +139,11 @@ public sealed class SalesSyncStateRepository
             """);
     }
 
-    public SalesSyncStateRow Get()
+    public SalesSyncStateRow Get() => Get(null);
+
+    public SalesSyncStateRow Get(DbWrite? write)
     {
-        using var conn = _factory.Open();
-        var row = conn.QuerySingleOrDefault<Row>(
+        var row = _factory.QueryFirstOrDefault<Row>(write,
             """
             SELECT Mode, ModeSeenAt, ShippingVersion, FreeShippingThreshold, ShippingFee, ScrubOrderText,
                    FirstCatchUpAt, AggregatesDerivedAt, ShipmentsDerivedAt, PaymentHistorySentAt
