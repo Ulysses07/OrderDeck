@@ -743,15 +743,18 @@ public sealed class BankPaymentDecisionService(
     /// olayından), hiçbir şey yazmaz.</param>
     /// <param name="actor">Çağıran: olayın aktörü, personel Id'si ve yüzeyi.</param>
     /// <param name="ct">İptal; iptal yeniden denenmez.</param>
+    /// <param name="expectedLicenseId">WPF isteği için sunucunun doğruladığı panel lisansı.</param>
     public async Task<AllocationReverseReply> ReverseAllocationAsync(Guid tenant, Guid allocationId, Guid requestId, BankActor actor,
-        CancellationToken ct)
+        CancellationToken ct, Guid? expectedLicenseId = null)
     {
         for (var attempt = 1; ; attempt++)
         {
             // Tahsisin lisansı, kiracının lisanslarında, izlemesiz ve işlemden önce (iskeletin taze hareket okuması gibi): karar kilidi
-            // onun lisansınındır. Yoksa (bilinmeyen tahsis ya da başka kiracınınki) işlem, kilit ve yazım yok.
+            // onun lisansınındır. WPF kapsamı verilmişse tahsis aynı zamanda doğrulanmış panel lisansında olmalı.
             var located = await db.PaymentExpectationAllocations.AsNoTracking()
-                .Where(a => a.Id == allocationId && db.Licenses.Any(l => l.Id == a.LicenseId && l.CustomerId == tenant))
+                .Where(a => a.Id == allocationId
+                    && (expectedLicenseId == null || a.LicenseId == expectedLicenseId)
+                    && db.Licenses.Any(l => l.Id == a.LicenseId && l.CustomerId == tenant))
                 .Select(a => (Guid?)a.LicenseId)
                 .FirstOrDefaultAsync(ct);
             if (located is not { } licenseId) return AllocationReverseBare(AllocationReverseKind.NotFound);

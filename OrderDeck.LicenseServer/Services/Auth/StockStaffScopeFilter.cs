@@ -13,13 +13,7 @@ public sealed class StockStaffScopeFilter : IAsyncActionFilter
 {
     public Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
-        if (context.HttpContext.User.GetOperatorRole() != OperatorRoles.Stock)
-            return next();
-
-        var allowed = context.ActionDescriptor.EndpointMetadata
-            .Any(m => m is AllowStockStaffAttribute);
-
-        if (allowed) return next();
+        if (IsAllowed(context)) return next();
 
         context.Result = new ObjectResult(new ProblemDetails
         {
@@ -32,4 +26,8 @@ public sealed class StockStaffScopeFilter : IAsyncActionFilter
         };
         return Task.CompletedTask;
     }
+
+    internal static bool IsAllowed(FilterContext context) =>
+        context.HttpContext.User.GetOperatorRole() != OperatorRoles.Stock
+        || context.ActionDescriptor.EndpointMetadata.Any(m => m is AllowStockStaffAttribute);
 }

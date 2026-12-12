@@ -3,11 +3,14 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -53,6 +56,7 @@ public sealed class BankTransfersApiFactory : ApiFactory
 public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransfersApiFactory>
 {
     private const string Route = "/api/panel/bank-transfers";
+    private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
     private const string WpfUserAgent = "OrderDeck-WPF/0.9.14";
     private const string Platform = "instagram";
 
@@ -74,6 +78,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var tx = await AddTxAsync(license, DateTimeOffset.UtcNow.AddHours(-1));
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
         var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
+        stock.Client.DefaultRequestHeaders.Add(BankLicenseHeader, Guid.NewGuid().ToString());
+        staff.Client.DefaultRequestHeaders.Add(BankLicenseHeader, license.ToString());
 
         var calls = new (string Name, Func<HttpClient, Task<HttpResponseMessage>> Send)[]
         {
@@ -94,6 +100,100 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             (await send(staff.Client)).StatusCode.Should().Be(HttpStatusCode.OK, name);
             (await send(tenant.Client)).StatusCode.Should().Be(HttpStatusCode.OK, name);
         }
+
+        using var invalid = await stock.Client.PostAsync($"{Route}/{tx.Id}/confirm",
+            new StringContent("{", Encoding.UTF8, "application/json"));
+        invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Theory]
+    [InlineData(null, HttpStatusCode.BadRequest)]
+    [InlineData("application/json", HttpStatusCode.BadRequest)]
+    [InlineData("text/plain", HttpStatusCode.UnsupportedMediaType)]
+    public async Task Havale_Wpf_kapsami_model_baglamasindan_once(string? contentType, HttpStatusCode bindingStatus)
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        foreach (var (header, expected) in new (Guid?, HttpStatusCode)[]
+                 { (null, bindingStatus), (license, bindingStatus), (Guid.NewGuid(), HttpStatusCode.NotFound) })
+        {
+            using var request = contentType is null
+                ? new HttpRequestMessage(HttpMethod.Get, $"{Route}?state=awaiting&take=gecersiz")
+                : new HttpRequestMessage(HttpMethod.Post, $"{Route}/{Guid.NewGuid()}/confirm")
+                {
+                    Content = new StringContent("{", Encoding.UTF8, contentType),
+                };
+            if (header is { } id) request.Headers.Add(BankLicenseHeader, id.ToString());
+
+            using var response = await tenant.Client.SendAsync(request);
+            response.StatusCode.Should().Be(expected);
+        }
+    }
+
+    [Theory]
+    [InlineData("ayni-kiraci")]
+    [InlineData("baska-kiraci")]
+    [InlineData("bankasiz")]
+    [InlineData("bozuk")]
+    [InlineData("bos-guid")]
+    [InlineData("coklu")]
+    public async Task Wpf_basligi_uyusmazsa_liste_ve_mutasyon_404(string header)
+    {
+        var tenant = await TenantAsync();
+        var stranger = await TenantAsync();
+        var now = DateTimeOffset.UtcNow;
+        var panel = await AddLicenseAsync(tenant.CustomerId, issuedAt: now.AddDays(-2));
+        var other = await AddLicenseAsync(tenant.CustomerId, issuedAt: now.AddDays(-1));
+        var foreign = await AddLicenseAsync(stranger.CustomerId);
+        var bankless = await AddLicenseAsync(tenant.CustomerId, flag: false, withSince: false, connection: null);
+        var tx = await AddTransferAsync(panel, PaymentMatchDecision.Awaiting, now.AddHours(-1));
+        var username = NewUsername();
+        var customer = await AddCustomerAsync(panel, username);
+        var headers = header switch
+        {
+            "ayni-kiraci" => new[] { other.ToString() },
+            "baska-kiraci" => [foreign.ToString()],
+            "bankasiz" => [bankless.ToString()],
+            "bozuk" => ["gecersiz"],
+            "bos-guid" => [Guid.Empty.ToString()],
+            _ => [panel.ToString(), panel.ToString()],
+        };
+        tenant.Client.DefaultRequestHeaders.TryAddWithoutValidation(BankLicenseHeader, headers).Should().BeTrue();
+
+        (await tenant.Client.GetAsync($"{Route}?state=awaiting")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await tenant.Client.GetAsync($"{Route}/count")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await CustomersRawAsync(tenant.Client, username)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await RequestsRawAsync(tenant.Client, tx.Id, customer)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await DecisionRawAsync(tenant.Client, tx.Id, "confirm", revision: 1, customer: customer, userAgent: WpfUserAgent))
+            .StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        var row = await RowAsync(tx.Id);
+        (row.Decision, row.DecisionRevision).Should().Be((PaymentMatchDecision.Awaiting, 1));
+        (await BankPaymentsAsync(tx.Id)).Should().BeEmpty();
+        (await WithDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.LicenseId == panel))).Should().BeFalse();
+        (await WithDbAsync(db => db.PaymentExpectationAllocations.AnyAsync(a => a.LicenseId == panel))).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Bos_Wpf_basligi_listeyi_kapatir()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        await AddTransferAsync(license, PaymentMatchDecision.Awaiting, DateTimeOffset.UtcNow.AddHours(-1));
+
+        // İstemci taşıyıcısı boş başlığı düşürür. Başlığı sunucunun istek bağlamına doğrudan yerleştir.
+        var result = await _factory.Server.SendAsync(context =>
+        {
+            context.Request.Scheme = "https";
+            context.Request.Method = HttpMethods.Get;
+            context.Request.Path = Route;
+            context.Request.QueryString = new QueryString("?state=awaiting");
+            context.Request.Headers.Authorization = tenant.Client.DefaultRequestHeaders.Authorization!.ToString();
+            context.Request.Headers[BankLicenseHeader] = new StringValues(new[] { string.Empty });
+        });
+
+        result.Response.StatusCode.Should().Be(StatusCodes.Status404NotFound);
+        (await WithDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.LicenseId == license))).Should().BeFalse();
     }
 
     /// <summary><c>enabled</c> değilken (§2.7): soru listeleri boş sayfa döner (409 yalnız karar uçlarında), Onaylananlar açık ama
@@ -631,6 +731,14 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         (await ListAsync(tenant.Client, "awaiting")).Items.Select(i => i.Id).Should().Equal(chosen.Id);
         var count = await CountAsync(tenant.Client);
         (count.Enabled, count.Stopped, count.Awaiting).Should().Be((true, false, 1));
+        count.WpfScopeVerified.Should().BeFalse();
+        tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, expired.ToString("N"));
+        (await ListAsync(tenant.Client, "awaiting", userAgent: WpfUserAgent)).Items.Select(i => i.Id).Should().Equal(chosen.Id);
+        using (var response = await tenant.Client.GetAsync($"{Route}/count"))
+        {
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            body.GetProperty("wpfScopeVerified").GetBoolean().Should().BeFalse();
+        }
 
         var orphaned = await TenantAsync();
         var disconnected = await AddLicenseAsync(orphaned.CustomerId, connection: null);
@@ -663,6 +771,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false));
         foreach (var state in new[] { "awaiting", "unmatched", "approved", "dismissed" })
             (await ListAsync(plain.Client, state)).Items.Should().BeEmpty(state);
+        plain.Client.DefaultRequestHeaders.Add(BankLicenseHeader, plainLicense.ToString());
+        (await plain.Client.GetAsync($"{Route}?state=awaiting")).StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     /// <summary>"Başka müşteri" seçicisi (§6 <c>POST customers {q}</c>; S3a planı Görev 16): yöneticinin aramasıyla aynı gövde
@@ -1431,6 +1541,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             "sahip" => (tenant.Client, BankDecisionActorKind.Owner, (Guid?)null, BankDecisionSurface.Panel, (string?)null),
             _ => (tenant.Client, BankDecisionActorKind.Owner, (Guid?)null, BankDecisionSurface.Wpf, WpfUserAgent),
         };
+        if (cagiran == "wpf") client.DefaultRequestHeaders.Add(BankLicenseHeader, license.ToString());
         var customer = await AddCustomerAsync(license, NewUsername());
         var declined = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-2));
         var dismissed = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, now.AddHours(-1));
