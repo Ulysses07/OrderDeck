@@ -147,15 +147,6 @@
                                 Style="{StaticResource OD.Button.Ghost}"/>
                     </StackPanel>
 
-                    <ItemsControl ItemsSource="{Binding Allocations}" Margin="{StaticResource OD.Pad.Top3}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <TextBlock Text="{Binding Amount, StringFormat='Ödeme tahsisi · {0:N2} ₺'}"
-                                           Style="{StaticResource OD.Text.Hint}"/>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-
                     <Button x:Name="ConfirmButton" Content="{Binding ConfirmLabel}" IsEnabled="{Binding CanConfirm}"
                             Click="Confirm_OnClick" Margin="{StaticResource OD.Pad.Top5}"
                             Style="{StaticResource OD.Button.Primary}"/>
@@ -194,6 +185,43 @@
                 <Button Content="Geri aç" Style="{StaticResource OD.Button.Secondary}"
                         IsEnabled="{Binding CanInteract}" Click="Restore_OnClick"
                         Visibility="{Binding CanRestore, Converter={StaticResource BoolToVisibleConverter}}"/>
+            </StackPanel>
+            <StackPanel x:Name="RevertPanels" Margin="{StaticResource OD.Pad.Top3}">
+                <StackPanel Visibility="{Binding IsApproved, Converter={StaticResource BoolToVisibleConverter}}">
+                    <TextBlock Text="{Binding ApprovalStatus}" Style="{StaticResource OD.Text.Section}"/>
+                    <TextBlock Text="{Binding ApprovalSourceLabel}" Style="{StaticResource OptionalHint}"/>
+                    <TextBlock Text="{Binding ApprovedByLabel}" Style="{StaticResource OptionalHint}"/>
+                    <TextBlock Text="{Binding ApprovedAtLocal, StringFormat='Onay zamanı · {0:g}', TargetNullValue={x:Null}}"
+                               Style="{StaticResource OptionalHint}"/>
+                    <TextBlock Text="{Binding ShipmentStatus}" Style="{StaticResource OptionalHint}"/>
+                    <TextBlock Text="{Binding ShipmentDifferenceText}" Style="{StaticResource OptionalHint}"/>
+                    <StackPanel IsEnabled="{Binding CanInteract}" Margin="{StaticResource OD.Pad.Top3}">
+                        <ComboBox ItemsSource="{Binding Reasons}" SelectedValuePath="Code" DisplayMemberPath="Label"
+                                  SelectedValue="{Binding SelectedReasonCode, Mode=TwoWay}"
+                                  Style="{StaticResource OD.ComboBox}" AutomationProperties.Name="Geri alma gerekçesi"/>
+                        <Button Content="{Binding RevertLabel}" IsEnabled="{Binding CanRevert}" Click="Revert_OnClick"
+                                Margin="{StaticResource OD.Pad.Top3}" Style="{StaticResource OD.Button.Secondary}"/>
+                    </StackPanel>
+                </StackPanel>
+                <StackPanel Visibility="{Binding HasAllocations, Converter={StaticResource BoolToVisibleConverter}}">
+                    <TextBlock Text="Ödeme tahsisleri" Style="{StaticResource OD.Text.Section}"/>
+                    <ItemsControl ItemsSource="{Binding Allocations}" IsEnabled="{Binding CanInteract}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Margin="{StaticResource OD.Pad.Bottom3}">
+                                    <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
+                                               Style="{StaticResource OD.Text.Hint}"/>
+                                    <Button Content="Tahsisi geri al" Click="ReverseAllocation_OnClick"
+                                            Style="{StaticResource OD.Button.Secondary}"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+                <TextBlock Text="Geri alma gönderiliyor…" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Text="{Binding ResultMessage}" Style="{StaticResource OptionalHint}"
+                           AutomationProperties.LiveSetting="Polite"/>
             </StackPanel>
             <Button Content="Kapat" Click="Close_OnClick" Margin="{StaticResource OD.Pad.Top3}"
                     Style="{StaticResource OD.Button.Ghost}"/>

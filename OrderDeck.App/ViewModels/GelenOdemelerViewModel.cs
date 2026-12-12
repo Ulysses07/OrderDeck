@@ -63,6 +63,10 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
             () => getCurrent()?.Bank is { WpfScopeVerified: true, Enabled: true, Stopped: false }, complete);
     }
 
+    internal BankTransferRevertViewModel? CreateRevertActions(BankTransferDecisionViewModel detail,
+        BankStateObservation scope, Func<Guid?, string, Task> complete) =>
+        _bankApi is { } api ? new BankTransferRevertViewModel(api, scope, detail, complete) : null;
+
     public BankStateObservation? BankState { get; private set; }
 
     public bool HasBankTransfers => BankState?.Bank is { } bank

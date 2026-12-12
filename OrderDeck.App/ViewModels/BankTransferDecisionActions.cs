@@ -108,6 +108,12 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         else NotifyAvailability();
     }
 
+    internal void RequireNewSelection()
+    {
+        _accepted = true;
+        NotifyAvailability();
+    }
+
     public void Dispose()
     {
         if (_disposed) return;

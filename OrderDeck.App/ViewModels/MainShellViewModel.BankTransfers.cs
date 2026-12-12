@@ -13,6 +13,7 @@ public sealed partial class MainShellViewModel
     private Drawer? _gelenOdemelerDrawer;
     private BankTransferDecisionViewModel? _openBankDecision;
     private BankTransferDecisionActions? _bankDecisionActions;
+    private BankTransferRevertViewModel? _bankRevertActions;
     private Drawer? _bankDecisionDrawer;
 
     [ObservableProperty]
@@ -50,6 +51,7 @@ public sealed partial class MainShellViewModel
         {
             decision.RefreshContext();
             _bankDecisionActions?.RefreshContext();
+            _bankRevertActions?.RefreshContext();
             if (!decision.IsCurrent) _bankDecisionDrawer?.Close(false);
         }
     }
@@ -97,17 +99,22 @@ public sealed partial class MainShellViewModel
         using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id));
         if (vm is null || !vm.IsCurrent) return;
 
-        using var actions = owner.CreateDecisionActions(vm, scope, (removedId, message) =>
+        Task CompleteAsync(Guid? removedId, string message) =>
             isSelected() && owner.BankTransfers is { } transfers
-                ? transfers.CompleteDecisionAsync(removedId, message) : Task.CompletedTask);
+                ? transfers.CompleteDecisionAsync(removedId, message) : Task.CompletedTask;
+
+        using var actions = owner.CreateDecisionActions(vm, scope, CompleteAsync);
+        using var revert = owner.CreateRevertActions(vm, scope, CompleteAsync);
         _openBankDecision = vm;
         _bankDecisionActions = actions;
+        _bankRevertActions = revert;
         try
         {
-            await _drawers.ShowAsync("Havale ayrıntısı", drawer =>
+            await _drawers.ShowAsync(revert?.Header ?? "Havale ayrıntısı", drawer =>
             {
                 _bankDecisionDrawer = drawer;
-                return BankTransferDecisionDrawer.Create(drawer, vm, actions);
+                return BankTransferDecisionDrawer.Create(drawer, vm, actions, revert,
+                    () => _dialogs.Confirm("Seçilen ödeme tahsisi geri alınsın mı?", "Tahsisi geri al"));
             });
         }
         finally
@@ -115,6 +122,7 @@ public sealed partial class MainShellViewModel
             _bankDecisionDrawer = null;
             _openBankDecision = null;
             _bankDecisionActions = null;
+            _bankRevertActions = null;
         }
     }
 
