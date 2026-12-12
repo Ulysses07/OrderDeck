@@ -1,8 +1,10 @@
+using System.Linq.Expressions;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Observability;
 using OrderDeck.LicenseServer.Services.Privacy;
@@ -11,10 +13,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 
 /// <summary>Bir saklama koşusunun sayıları.</summary>
 public sealed record BankRetentionResult(int RawPurged, int UnmatchedDescriptionsPurged, int EvidencePurged,
-    int TransactionsDeleted, int MatchesDeleted, int GapsDeleted, int IbanMemoriesDeleted, int IbanStates)
+    int TransactionsDeleted, int MatchesDeleted, int GapsDeleted, int IbanMemoriesDeleted, int IbanStates, int DecisionEvents,
+    int DecisionEventCustomers)
 {
     public int Total => RawPurged + UnmatchedDescriptionsPurged + EvidencePurged + TransactionsDeleted + MatchesDeleted
-        + GapsDeleted + IbanMemoriesDeleted + IbanStates;
+        + GapsDeleted + IbanMemoriesDeleted + IbanStates + DecisionEvents + DecisionEventCustomers;
 }
 
 /// <summary>
@@ -37,6 +40,13 @@ public sealed record BankRetentionResult(int RawPurged, int UnmatchedDescription
 /// <item>IBAN durumu (<see cref="BankIbanState"/>): son havaleden (<see cref="BankIbanState.LastTransferAt"/>)
 /// <see cref="BankOptions.IbanStateRetentionMonths"/> ay; harekete bağlı değil, çekim alt sınırı yok. Lisansta o özetin bağı
 /// yaşıyorsa kalır, bağla birlikte gider (S4 planı Karar 13); bu yüzden bağdan sonra koşar.</item>
+/// <item>Karar olayı (<see cref="BankDecisionEvent"/>): yazılışından (<c>CreatedAt</c>)
+/// <see cref="BankOptions.DecisionEventRetentionMonths"/> ay, kargo olayları dahil. İstisna (S4 planı Karar 14; tasarım §11.2):
+/// bankadan onaylanmış ödemenin durumunu taşıyan iki tür (<see cref="HoldsLiveBankPayment"/>) ödeme onaylı kaldıkça kalır, kişi
+/// alanı (<c>WpfCustomerId</c>) boşaltılarak: geri alma "Aynı ödeme" dekontlarını <c>SameAsBankPayment</c> olayından açar, hareketi
+/// silinmiş onayın IBAN özetini <c>Confirmed</c> olayının <c>memoryId</c>'sinden bulur; sahibin geri almasında süre sınırı yok. Ödeme
+/// geri alınınca sonraki koşu onları da siler. İstisna sahip sorusu 4 cevapsızken güvenli yön olarak uygulandı ve tek yüklemdedir:
+/// sahip "düz 24 ay" derse yalnız <see cref="HoldsLiveBankPayment"/> ve kişi alanı partisi kalkar.</item>
 /// </list>
 /// Hareketin silinmesi ödemeyi, tahsisi, bakiye satırını, karar olayını ve kargo adımını silmez (spec §12: hareketsiz yaşarlar);
 /// bekleyen soru (eşleştirme satırı) hareketle gider.
@@ -47,8 +57,10 @@ public sealed record BankRetentionResult(int RawPurged, int UnmatchedDescription
 /// InMemory ExecuteUpdate/Delete desteklemediği için izlenen parti kalıbı (iki sağlayıcıda da aynı çalışır; gerçek SQL Server
 /// çevirisi <c>BankDataRetentionRelationalTests</c>'te). <c>PaymentMatch.UpdatedAt</c> ve <c>BankIbanState.UpdatedAt</c>
 /// eşzamanlılık jetonudur: okunduktan sonra yazılmış eşleşmenin ya da IBAN durumunun silinmesi ya da boşaltılması düşer, iş
-/// uyarır ve ertesi gün yeniden dener. İş banka karar kilidini almaz (S4 planı Karar 5): açıklama boşaltmasıyla yarışan
-/// değerlendirme "önce değerlendirme, sonra iş" sırasına denk düşer, kanıtı ertesi koşu siler.
+/// uyarır ve ertesi gün yeniden dener. Karar olayının jetonu yok: shopper silmesi aynı olayın kişi alanını boşaltırken iş onu
+/// silerse silmenin güncellemesi 0 satır etkiler ve silme yeniden denemesinde onu ayırır (S4 planı Görev 7); iki boşaltma aynı
+/// sonucu yazar. İş banka karar kilidini almaz (S4 planı Karar 5): açıklama boşaltmasıyla yarışan değerlendirme "önce
+/// değerlendirme, sonra iş" sırasına denk düşer, kanıtı ertesi koşu siler.
 /// </summary>
 [DisableConcurrentExecution(timeoutInSeconds: 600)]
 [AutomaticRetry(Attempts = 0, OnAttemptsExceeded = AttemptsExceededAction.Fail)]
@@ -147,7 +159,21 @@ public sealed class BankDataRetentionJob
                 .OrderBy(s => s.Id),
             s => s.LicenseId, BankSubjectScrub.IbanStateTarget, $"LastTransferAt+{_opt.IbanStateRetentionMonths}ay, bağ yok", ct);
 
-        var result = new BankRetentionResult(raw, unmatched, evidence, transactions, matches, gaps, memories, states);
+        // 7. Karar olayı: yazılışından (kargo olayları dahil). İstisna (Karar 14): bankadan onaylanmış ödemenin iki durum olayı
+        //    kalır, kişi alanı boşalır (boşaltılan alan süzgeçte: ikinci koşu aynı olayları seçmez, sahte imha kaydı yazılmaz).
+        var eventCutoff = now.AddMonths(-_opt.DecisionEventRetentionMonths);
+        var holdsLive = HoldsLiveBankPayment(_db);
+        var decisionEvents = await DeleteInBatchesAsync(
+            _db.BankDecisionEvents.Where(e => e.CreatedAt < eventCutoff).Where(Not(holdsLive)).OrderBy(e => e.Id),
+            e => e.LicenseId, "BankDecisionEvents", $"CreatedAt+{_opt.DecisionEventRetentionMonths}ay", ct);
+        var decisionEventCustomers = await PurgeInBatchesAsync(
+            _db.BankDecisionEvents.Where(e => e.CreatedAt < eventCutoff && e.WpfCustomerId != null).Where(holdsLive)
+                .OrderBy(e => e.Id),
+            e => e.LicenseId, BankSubjectScrub.DecisionEvent, BankSubjectScrub.DecisionEventCustomerTarget,
+            $"olay +{_opt.DecisionEventRetentionMonths}ay, canlı banka ödemesi", ct);
+
+        var result = new BankRetentionResult(raw, unmatched, evidence, transactions, matches, gaps, memories, states, decisionEvents,
+            decisionEventCustomers);
         if (result.Total > 0) _log.LogInformation("Banka veri saklama: {Result}", result);
         // Başarılı koşunun kaydı, silecek satır olmasa da (iç imha prosedürü §4.2-3: son başarılı çalışma buradan okunur).
         // Ölçüt Criterion sütununa (100) sığmalı ve harfle başlamalı: imha özetinin CSV'sine olduğu gibi girer, + ile başlayan
@@ -160,6 +186,23 @@ public sealed class BankDataRetentionJob
         _db.ChangeTracker.Clear();
         return result;
     }
+
+    /// <summary>
+    /// Olay saklamasının istisna yüklemi (S4 planı Karar 14; tasarım §11.2), tek yerde: olay bankadan onaylanmış bir ödemenin
+    /// durumunu taşıyor. Ödeme lisansta <c>Status = Approved</c> ve <c>ApprovalSource</c> <c>BankHuman</c> ya da <c>BankAuto</c>;
+    /// <c>Source</c> süzülmez ("Bu dekontu onayla" kolu <c>Source = Receipt</c> kalan dekontu <c>BankHuman</c> ile onaylar), ölçüt
+    /// hareketi silinmiş onayın geri almasınınkiyle aynıdır. İki tür: <see cref="BankDecisionActions.SameAsBankPayment"/>
+    /// (<c>RelatedPaymentId</c> o ödeme) ve <see cref="BankDecisionActions.Confirmed"/> (<c>PaymentId</c> o ödeme). Kargo olayları
+    /// girmez. SQL'e çevrilir (ödemede EXISTS).
+    /// </summary>
+    public static Expression<Func<BankDecisionEvent, bool>> HoldsLiveBankPayment(LicenseDbContext db) =>
+        e => db.Payments.Any(p => p.LicenseId == e.LicenseId && p.Status == PaymentStatus.Approved
+            && (p.ApprovalSource == PaymentApprovalSource.BankHuman || p.ApprovalSource == PaymentApprovalSource.BankAuto)
+            && ((e.Action == BankDecisionActions.SameAsBankPayment && p.Id == e.RelatedPaymentId)
+                || (e.Action == BankDecisionActions.Confirmed && p.Id == e.PaymentId)));
+
+    private static Expression<Func<T, bool>> Not<T>(Expression<Func<T, bool>> predicate) =>
+        Expression.Lambda<Func<T, bool>>(Expression.Not(predicate.Body), predicate.Parameters);
 
     /// <summary>Süresi dolan hareketleri eşleştirme satırlarıyla birlikte siler (eşleşme FK kaskadına bırakılmaz: jetonu
     /// sınansın, sayısı kayda geçsin); her parti imha kaydını satırın lisansı başına yazar.</summary>

@@ -574,6 +574,218 @@ public sealed class BankDataRetentionJobTests
             .Should().Be(0);
     }
 
+    /// <summary>Karar olayı (kaydedilmez); an <paramref name="createdAt"/>, müşteri üretilir.</summary>
+    private static BankDecisionEvent DecisionEvent(Guid licenseId, string action, DateTimeOffset createdAt, Guid? paymentId = null,
+        Guid? relatedPaymentId = null, Guid? txId = null, Guid? stepId = null, bool customer = true) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, CreatedAt = createdAt, TxId = txId, PaymentId = paymentId,
+        RelatedPaymentId = relatedPaymentId, StepId = stepId, ActorKind = BankDecisionActorKind.Owner,
+        Surface = BankDecisionSurface.Panel, Action = action, RuleVersion = 1, WpfCustomerId = customer ? Guid.NewGuid() : null,
+    };
+
+    /// <summary>Ödeme (kaydedilmez): kaynak, hâl ve onay kaynağı verilen.</summary>
+    private static Payment PaymentOf(Guid licenseId, PaymentSource source, PaymentStatus status,
+        PaymentApprovalSource? approvalSource)
+    {
+        var at = DateTimeOffset.UtcNow.AddMonths(-26);
+        return new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Source = source, Status = status, ApprovalSource = approvalSource,
+            Amount = 10m, PaidAt = at, PayerName = "", ReferansNo = $"r-{Guid.NewGuid():N}",
+            ApprovedAt = status == PaymentStatus.Approved ? at : null, CreatedAt = at, UpdatedAt = at,
+        };
+    }
+
+    [Fact]
+    public async Task Olay_24_aydan_sonra_silinir_siniri_kalir_imha_kaydi()
+    {
+        // Spec §2.6, §12 494 (Karar 14): karar olayı yazılışından 24 ay sonra silinir; imha kaydı lisans başına.
+        using var db = NewDb();
+        var now = DateTimeOffset.UtcNow;
+        var a = Guid.NewGuid(); var b = Guid.NewGuid();
+        var expiredA = DecisionEvent(a, BankDecisionActions.Evaluated, now.AddMonths(-24).AddDays(-1), txId: Guid.NewGuid());
+        var expiredA2 = DecisionEvent(a, BankDecisionActions.Declined, now.AddMonths(-24).AddDays(-1), txId: Guid.NewGuid());
+        var expiredB = DecisionEvent(b, BankDecisionActions.ListViewed, now.AddMonths(-24).AddDays(-1), customer: false);
+        var inside = DecisionEvent(a, BankDecisionActions.Evaluated, now.AddMonths(-24).AddDays(1), txId: Guid.NewGuid());
+        db.BankDecisionEvents.AddRange(expiredA, expiredA2, expiredB, inside);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.DecisionEvents, r.DecisionEventCustomers).Should().Be((3, 0));
+        (await db.BankDecisionEvents.AsNoTracking().Select(e => e.Id).ToListAsync())
+            .Should().BeEquivalentTo(new[] { inside.Id }, "24 ayın bir gün içindeki olay kalır");
+        (await db.BankDecisionEvents.AsNoTracking().SingleAsync()).WpfCustomerId.Should().Be(inside.WpfCustomerId);
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == "BankDecisionEvents")
+                .Select(x => new { x.LicenseId, x.RowCount, x.Action, x.Criterion, x.Trigger, x.Actor }).ToListAsync())
+            .Should().BeEquivalentTo(new[]
+            {
+                new
+                {
+                    LicenseId = (Guid?)a, RowCount = 2, Action = DataDestruction.Actions.Deleted, Criterion = "CreatedAt+24ay",
+                    Trigger = DataDestruction.Triggers.Retention, Actor = DataDestruction.SystemActor,
+                },
+                new
+                {
+                    LicenseId = (Guid?)b, RowCount = 1, Action = DataDestruction.Actions.Deleted, Criterion = "CreatedAt+24ay",
+                    Trigger = DataDestruction.Triggers.Retention, Actor = DataDestruction.SystemActor,
+                },
+            });
+    }
+
+    [Fact]
+    public async Task Canli_banka_odemesinin_SameAsBankPayment_ve_Confirmed_olaylari_kalir_musterisi_bosalir()
+    {
+        // Karar 14: bankadan onaylanmış ödemenin (Status Approved ∧ ApprovalSource BankHuman/BankAuto, Source süzülmez: "Evet"
+        // dekontu da) durumunu taşıyan iki tür kalır, kişi alanı boşalır: SameAsBankPayment (RelatedPaymentId o ödeme) ve Confirmed
+        // (PaymentId o ödeme). Öbürleri 24 ayda gider: başka tür, başka lisansın ödemesi, dekont onayıyla onaylı, reddedilmiş.
+        using var db = NewDb();
+        var now = DateTimeOffset.UtcNow;
+        var old = now.AddMonths(-25);
+        var lic = Guid.NewGuid(); var other = Guid.NewGuid();
+        var bank = PaymentOf(lic, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+        var auto = PaymentOf(lic, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankAuto);
+        var yes = PaymentOf(lic, PaymentSource.Receipt, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+        var plain = PaymentOf(lic, PaymentSource.Receipt, PaymentStatus.Approved, PaymentApprovalSource.ReceiptHuman);
+        var rejected = PaymentOf(lic, PaymentSource.Bank, PaymentStatus.Rejected, PaymentApprovalSource.BankHuman);
+        db.Payments.AddRange(bank, auto, yes, plain, rejected);
+        var held = new[]
+        {
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: yes.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: auto.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.SameAsBankPayment, old, paymentId: Guid.NewGuid(), relatedPaymentId: bank.Id),
+            DecisionEvent(lic, BankDecisionActions.SameAsBankPayment, old, paymentId: Guid.NewGuid(), relatedPaymentId: yes.Id),
+        };
+        // Dekont onayının yazdığı biçim: SameAsBankPayment'ın müşterisi zaten boş; kalır, sayılmaz.
+        var heldEmpty = DecisionEvent(lic, BankDecisionActions.SameAsBankPayment, old, paymentId: Guid.NewGuid(),
+            relatedPaymentId: auto.Id, customer: false);
+        var gone = new[]
+        {
+            DecisionEvent(lic, BankDecisionActions.Evaluated, old, paymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.ReceiptClosed, old, paymentId: yes.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.Reverted, old, paymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: plain.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: rejected.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.SameAsBankPayment, old, paymentId: bank.Id, relatedPaymentId: plain.Id),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, relatedPaymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(other, BankDecisionActions.Confirmed, old, paymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(other, BankDecisionActions.SameAsBankPayment, old, paymentId: Guid.NewGuid(), relatedPaymentId: bank.Id),
+        };
+        var young = DecisionEvent(lic, BankDecisionActions.Confirmed, now.AddMonths(-23), paymentId: bank.Id, txId: Guid.NewGuid());
+        db.BankDecisionEvents.AddRange(held.Append(heldEmpty).Concat(gone).Append(young));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.DecisionEvents, r.DecisionEventCustomers).Should().Be((gone.Length, held.Length));
+        var left = await db.BankDecisionEvents.AsNoTracking().ToListAsync();
+        left.Select(e => e.Id).Should().BeEquivalentTo(held.Append(heldEmpty).Append(young).Select(e => e.Id));
+        left.Where(e => e.Id != young.Id).Should().OnlyContain(e => e.WpfCustomerId == null, "istisnadaki olay kimlik taşımaz");
+        left.Single(e => e.Id == young.Id).WpfCustomerId.Should().Be(young.WpfCustomerId, "24 aydan genç olaya dokunulmaz");
+        foreach (var e in held)
+        {
+            var kept = left.Single(x => x.Id == e.Id);
+            (kept.Action, kept.PaymentId, kept.RelatedPaymentId, kept.TxId, kept.CreatedAt)
+                .Should().Be((e.Action, e.PaymentId, e.RelatedPaymentId, e.TxId, e.CreatedAt), "yalnız kişi alanı boşalır");
+        }
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                .Select(x => new { x.LicenseId, x.RowCount, x.Action, x.Criterion, x.Trigger }).ToListAsync())
+            .Should().BeEquivalentTo(new[]
+            {
+                new
+                {
+                    LicenseId = (Guid?)lic, RowCount = held.Length, Action = DataDestruction.Actions.Nulled,
+                    Criterion = "olay +24ay, canlı banka ödemesi", Trigger = DataDestruction.Triggers.Retention,
+                },
+            });
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == "BankDecisionEvents")
+                .Select(x => new { x.LicenseId, x.RowCount }).ToListAsync())
+            .Should().BeEquivalentTo(new[]
+            {
+                new { LicenseId = (Guid?)lic, RowCount = gone.Length - 2 }, new { LicenseId = (Guid?)other, RowCount = 2 },
+            });
+
+        // İkinci koşu: boşaltılan olaylar seçilmez (alan süzgeçte), o hedef için imha kaydı yazılmaz.
+        var second = await Job(db).RunAsync(CancellationToken.None);
+
+        (second.DecisionEvents, second.DecisionEventCustomers).Should().Be((0, 0));
+        (await db.DataDestructionRecords.AsNoTracking().CountAsync(x => x.Target == BankSubjectScrub.DecisionEventCustomerTarget))
+            .Should().Be(1);
+        (await db.BankDecisionEvents.AsNoTracking().CountAsync()).Should().Be(held.Length + 2);
+    }
+
+    [Fact]
+    public async Task Geri_alinan_banka_odemesinin_eski_olaylari_sonraki_kosuda_gider()
+    {
+        // Karar 14: istisna ödeme onaylı kaldıkça sürer. Geri alınan banka satırı Rejected, "Evet" dekontu Pending olur; sonraki koşu
+        // onların eski olaylarını siler.
+        using var db = NewDb();
+        var old = DateTimeOffset.UtcNow.AddMonths(-25);
+        var lic = Guid.NewGuid();
+        var bank = PaymentOf(lic, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+        var yes = PaymentOf(lic, PaymentSource.Receipt, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+        db.Payments.AddRange(bank, yes);
+        var events = new[]
+        {
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: bank.Id, txId: Guid.NewGuid()),
+            DecisionEvent(lic, BankDecisionActions.SameAsBankPayment, old, paymentId: Guid.NewGuid(), relatedPaymentId: bank.Id),
+            DecisionEvent(lic, BankDecisionActions.Confirmed, old, paymentId: yes.Id, txId: Guid.NewGuid()),
+        };
+        db.BankDecisionEvents.AddRange(events);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var first = await Job(db).RunAsync(CancellationToken.None);
+        (first.DecisionEvents, first.DecisionEventCustomers).Should().Be((0, 3), "ön koşul: ödemeler onaylı, olaylar kalır");
+
+        var b = await db.Payments.SingleAsync(p => p.Id == bank.Id);
+        b.Status = PaymentStatus.Rejected;
+        var y = await db.Payments.SingleAsync(p => p.Id == yes.Id);
+        (y.Status, y.ApprovalSource, y.ApprovedAt) = (PaymentStatus.Pending, null, null);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.DecisionEvents, r.DecisionEventCustomers).Should().Be((3, 0));
+        (await db.BankDecisionEvents.AsNoTracking().AnyAsync()).Should().BeFalse("ödeme geri alındı: istisna kalktı");
+        (await db.DataDestructionRecords.AsNoTracking().Where(x => x.Target == "BankDecisionEvents")
+                .Select(x => new { x.LicenseId, x.RowCount, x.Criterion }).ToListAsync())
+            .Should().BeEquivalentTo(new[] { new { LicenseId = (Guid?)lic, RowCount = 3, Criterion = "CreatedAt+24ay" } });
+    }
+
+    [Fact]
+    public async Task Kargo_olaylari_24_ayda_gider_istisnaya_girmez()
+    {
+        // Karar 14, S3d satır 651: kargo adımının olayları (TxId ve WpfCustomerId boş, StepId ve PaymentId dolu) canlı banka
+        // ödemesinin olsa da 24 ayda gider.
+        using var db = NewDb();
+        var old = DateTimeOffset.UtcNow.AddMonths(-25);
+        var lic = Guid.NewGuid();
+        var bank = PaymentOf(lic, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+        db.Payments.Add(bank);
+        var shipping = new[]
+            {
+                BankDecisionActions.ShipmentBound, BankDecisionActions.ShipmentUnbound, BankDecisionActions.ShipmentBondMoved,
+                BankDecisionActions.ShipmentKeptShipped, BankDecisionActions.ShipmentDecided,
+                BankDecisionActions.ShipmentStepChanged, BankDecisionActions.ShipmentDecisionApplied,
+                BankDecisionActions.ShipmentDecisionReverted,
+            }
+            .Select(a => DecisionEvent(lic, a, old, paymentId: bank.Id, relatedPaymentId: bank.Id, stepId: Guid.NewGuid(),
+                customer: false))
+            .ToList();
+        db.BankDecisionEvents.AddRange(shipping);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var r = await Job(db).RunAsync(CancellationToken.None);
+
+        (r.DecisionEvents, r.DecisionEventCustomers).Should().Be((shipping.Count, 0));
+        (await db.BankDecisionEvents.AsNoTracking().AnyAsync()).Should().BeFalse("kargo olayları istisnaya girmez");
+    }
+
     [Fact]
     public async Task Is_duserse_yoneticiye_e_posta_gider_ve_hata_yukari_cikar()
     {
