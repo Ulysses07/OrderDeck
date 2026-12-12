@@ -844,18 +844,41 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > - Saklama IBAN durumu ve olay silmez; S4 yeniden yayınlanınca ilk koşu
 >   yakalar.
 > - "Kaldır ve sil", hizmet sonu ve hesap reddi IBAN durumunu silmez.
-> - Shopper silmesi ve IBAN talebi eski dar aramayla koşar; olayların kişi
->   alanını boşaltmaz.
-> - Birleştirici geçici kopyanın bağını yeniden taşır.
+> - Silme kilidi yok: shopper silmesi ve IBAN talebi kilitsiz koşar;
+>   durdurma, "Kaldır ve sil" ve hesap reddinin ilk adımı da özel kilidi
+>   almaz. Onayı kaldırılmış hesabın hareketi onay bağdaştırmasında (gölge
+>   yolu, gap çözümü) yeniden aday olur (S4 kontrolcü kararı 24 yok); dekont
+>   onayı onayı kaldırılmış hesabın sorusunu yeniden kapatabilir (karar 32
+>   yok).
+> - Shopper silmesi ve IBAN talebi eski dar aramayla koşar (kopyalar, kişinin
+>   öbür satırı ve yalnız müşteri kaydıyla bulunan ödeme aranmaz); olayların
+>   kişi alanını boşaltmaz, IBAN türevli önerinin olaylarına da dokunmaz
+>   (karar 31 yok). Tek istisna elle eşleme denetimi (3c): S3c imajında
+>   araması DAHA GENİŞTİR (sınırsız kopya araması; S4'te karar 27 sınırlar),
+>   başka hesabın asıl kayda birleşmiş geçici kopyasının denetim ayrıntısı da
+>   boşalır.
+> - IBAN silme talebi pencerede kapatılmaz ("Sil ve kapat" yapılmaz): S3c
+>   imajının talebi IBAN durumunu silmez ve olayların kişi alanını boşaltmaz,
+>   kapanışta talebin özeti boşalır ve silme sonradan yeniden uygulanamaz.
+>   Talep açık bekler; S4 yeniden yayınlanınca işlenir.
+> - Pencerede yapılan shopper silmeleri S4 dönünce `SubjectId` ile yeniden
+>   uygulanır (sayım aşağıda): S3c'nin dar araması S4 birleştiricisinin
+>   geçici kopyada bıraktığı bağı ve satırları bulamaz.
+> - Birleştirici geçici kopyanın bağını ve karar satırını yeniden asıl kayda
+>   taşır. Pencerede taşınan bağ ve karar satırı S4 dönünce de asıl kayıtta
+>   kalır (kalıcı; S4 yalnız sonraki birleşmelerde kopyada bırakır).
 > - Yayıncı silmesi ödemesiz tahsisi silmez ve imha kaydına yazmaz;
 >   `Licenses`'a FK yok, lisans silinince satır yetim kalır (bugün satır yok,
 >   ilk yazan S5).
 > - Olayların `proposed` anahtarını S3c imajının ölçümü okumaz; boşaltılmış
->   olayı önerisiz sayar.
+>   olayı önerisiz sayar. Pencerede yazılan `Evaluated` ve `Reevaluated`
+>   olayları anahtarsızdır; S4 ölçümü onları eski kuralla (müşteri alanı)
+>   okur.
 >
 > Pencere sayımı (salt okunur, S4 yeniden yayınlanmadan önce koşulur):
-> - pencerede eski dar aramayla koşan silmeler:
->   `SELECT COUNT(*) FROM DataDestructionRecords WHERE OccurredAt >= '<geri alma anı>' AND [Trigger] IN ('shopper-purge','customer-purge','subject-request','admin-remove','service-end','account-rejected')`
+> - pencerede eski dar aramayla koşan silmelerin konuları (S4 dönünce bu
+>   konular için silme yeniden uygulanır):
+>   `SELECT DISTINCT [Trigger], SubjectId, RequestId FROM DataDestructionRecords WHERE OccurredAt >= '<geri alma anı>' AND [Trigger] IN ('shopper-purge','customer-purge','subject-request','admin-remove','service-end','account-rejected')`
 > - yetim ödemesiz tahsis:
 >   `SELECT COUNT(*) FROM PaymentExpectationAllocations a WHERE a.PaymentId IS NULL AND NOT EXISTS (SELECT 1 FROM Licenses l WHERE l.Id = a.LicenseId)`
 > - süresi dolmuş, bağı kalmamış IBAN durumu (S4'ün ilk saklama koşusu
