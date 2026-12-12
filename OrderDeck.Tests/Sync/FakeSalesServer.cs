@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Tests.TestHelpers;
 
 namespace OrderDeck.Tests.Sync;
@@ -199,6 +200,9 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public string? MinClientVersion { get; set; }
     public bool ScrubOrderTextOnPurge { get; set; }
     public int ForceEndSilenceMinutes { get; set; } = 15;
+    public BankCountDto? Bank { get; set; }
+    public bool SupportsShipmentSubset { get; set; }
+    public Action? StateReplyReady { get; set; }
     public ShippingBody? Shipping { get; set; }
     public List<LiveSessionBody> LiveSessions { get; } = new();
     public List<LegacyMachineBody> LegacyMachines { get; } = new();
@@ -613,9 +617,11 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                             : null,
                         s.EndedAt is null ? "live" : "handing-over", s.UnsentLabelCount)));
             state = new StateBody(Mode, ModeChangedAt, MinClientVersion, live, Shipping,
-                ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList());
+                ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList(), Bank, SupportsShipmentSubset);
         }
-        return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(state, Web));
+        var response = FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(state, Web));
+        StateReplyReady?.Invoke();
+        return response;
     }
 
     // ── gönderim uçları (W1-06) ────────────────────────────────────────────
@@ -3549,7 +3555,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     internal sealed record StateBody(
         int Mode, DateTimeOffset? ModeChangedAt, string? MinClientVersion, IReadOnlyList<LiveSessionBody> LiveSessions,
         ShippingBody? Shipping, bool ScrubOrderTextOnPurge, int ForceEndSilenceMinutes,
-        IReadOnlyList<LegacyMachineBody> LegacyMachines);
+        IReadOnlyList<LegacyMachineBody> LegacyMachines, BankCountDto? Bank, bool SupportsShipmentSubset);
 
     internal sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,

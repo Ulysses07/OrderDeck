@@ -34,7 +34,20 @@ public sealed record SalesStateSnapshot(
     IReadOnlyList<LiveSessionDto> LiveSessions,
     int ForceEndSilenceMinutes,
     IReadOnlyList<LegacyMachineDto> LegacyMachines,
-    DateTimeOffset ReceivedAt);
+    DateTimeOffset ReceivedAt,
+    Guid LicenseId = default,
+    BankCountDto? Bank = null,
+    bool SupportsShipmentSubset = false);
+
+/// <summary>Banka görünümü ve seçimli kargo için doğrulanan tek satış durumu gözlemi.</summary>
+public sealed record BankStateObservation(
+    Guid LicenseId,
+    Guid AccountId,
+    long AuthGeneration,
+    Guid ReplicaId,
+    BankCountDto? Bank,
+    bool SupportsShipmentSubset,
+    DateTimeOffset ObservedAt);
 
 /// <summary>
 /// Satış senkronunun kopya turu (spec 2026-10-13 §4.5, §8.2-1, §8.7): <c>sales/hello</c> ve her turda
@@ -75,6 +88,7 @@ public sealed class SalesSyncStateService
     private readonly ICurrentLicenseProvider _licenseProvider;
     private readonly Func<AppSettings> _settings;
     private readonly ILogger<SalesSyncStateService> _log;
+    private readonly Func<(Guid? AccountId, long Generation)>? _bankAuthScope;
 
     /// <summary>Tur tekdir: zamanlayıcı ile ileride elle tetiklenen tur (W2) üst üste binmez.</summary>
     private readonly SemaphoreSlim _tourGate = new(1, 1);
@@ -88,6 +102,9 @@ public sealed class SalesSyncStateService
     /// <summary>Son başarılı hello'nun bildirdiği yerel kargo ayarı (<see cref="HelloIsCurrent"/>).</summary>
     private ReportedShippingDto? _helloShipping;
     private volatile SalesStateSnapshot? _last;
+    private volatile ObservedBankState? _bankState;
+
+    private sealed record ObservedBankState(string LicenseKey, BankStateObservation Observation);
 
     public SalesSyncStateService(
         LicenseApiClient api,
@@ -96,7 +113,8 @@ public sealed class SalesSyncStateService
         SalesSyncStateRepository state,
         ICurrentLicenseProvider licenseProvider,
         Func<AppSettings> settings,
-        ILogger<SalesSyncStateService> log)
+        ILogger<SalesSyncStateService> log,
+        Func<(Guid? AccountId, long Generation)>? bankAuthScope = null)
     {
         _api = api;
         _envelope = envelope;
@@ -105,16 +123,44 @@ public sealed class SalesSyncStateService
         _licenseProvider = licenseProvider;
         _settings = settings;
         _log = log;
+        _bankAuthScope = bankAuthScope;
     }
 
     /// <summary>Son başarılı <c>sales/state</c> yanıtı; henüz yoksa <c>null</c>. Lisans değişse de önceki lisansın
     /// kopyası kalabilir — <see cref="SalesStateSnapshot.LicenseKey"/>'e bakılmalı.</summary>
     public SalesStateSnapshot? LastState => _last;
 
+    /// <summary>Son başarılı turun güncel hesap ve lisansa ait banka gözlemi. Disk veya ağ okumaz.</summary>
+    public BankStateObservation? CurrentBankState
+    {
+        get
+        {
+            var state = _bankState;
+            if (state is null || !BankScopeMatches(state.LicenseKey, state.Observation.AccountId,
+                    state.Observation.AuthGeneration))
+                return null;
+            return state.Observation;
+        }
+    }
+
+    /// <summary>Her başarılı gözlemde ve mevcut gözlem geçersiz kaldığında bildirilir.</summary>
+    public event EventHandler? BankStateChanged;
+
     public async Task<SalesStateTourOutcome> TourOnceAsync(CancellationToken ct)
     {
         await _tourGate.WaitAsync(ct).ConfigureAwait(false);
-        try { return await TourCoreAsync(ct).ConfigureAwait(false); }
+        try
+        {
+            var result = await TourCoreAsync(ct).ConfigureAwait(false);
+            if (result != SalesStateTourOutcome.Ok)
+                PublishBankState(null);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            PublishBankState(null);
+            throw;
+        }
         finally { _tourGate.Release(); }
     }
 
@@ -122,6 +168,7 @@ public sealed class SalesSyncStateService
     {
         var licenseKey = _licenseProvider.CurrentLicenseKey;
         if (string.IsNullOrWhiteSpace(licenseKey)) return SalesStateTourOutcome.NoLicense;
+        var bankAuth = _bankAuthScope?.Invoke() ?? default;
         // Geri yüklenmiş kopya önceki kimliği olmadan konuşmaz: sunucu onu özgün sanardı (§8.7, M20).
         if (_envelope.IsHeldUntilRestart) return SalesStateTourOutcome.RestoreUnresolved;
 
@@ -144,7 +191,63 @@ public sealed class SalesSyncStateService
         var helloOk = HelloIsCurrent(licenseKey, replicaId)
             || await HelloAsync(licenseKey, licenseId.Value, replicaId, ct).ConfigureAwait(false);
         var stateOk = await StateAsync(licenseKey, licenseId.Value, replicaId, ct).ConfigureAwait(false);
-        return helloOk && stateOk ? SalesStateTourOutcome.Ok : SalesStateTourOutcome.Failed;
+        if (!helloOk || !stateOk)
+            return SalesStateTourOutcome.Failed;
+
+        PublishBankObservation(licenseKey, replicaId, bankAuth);
+        return SalesStateTourOutcome.Ok;
+    }
+
+    private bool BankScopeMatches(string licenseKey, Guid accountId, long generation)
+    {
+        var auth = _bankAuthScope?.Invoke();
+        return auth?.AccountId == accountId && auth?.Generation == generation
+            && string.Equals(licenseKey, _licenseProvider.CurrentLicenseKey, StringComparison.Ordinal);
+    }
+
+    private void PublishBankObservation(string licenseKey, Guid replicaId, (Guid? AccountId, long Generation) bankAuth)
+    {
+        if (bankAuth.AccountId is not { } accountId || accountId == Guid.Empty
+            || !BankScopeMatches(licenseKey, accountId, bankAuth.Generation) || _last is not { } state)
+        {
+            PublishBankState(null);
+            return;
+        }
+
+        try
+        {
+            if (_envelope.IsHeldUntilRestart || _envelope.ReplicaId != replicaId)
+            {
+                PublishBankState(null);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogDebug("Banka gözlemi için kopya doğrulanamadı ({ErrorType})", ex.GetType().Name);
+            PublishBankState(null);
+            return;
+        }
+
+        PublishBankState(new ObservedBankState(licenseKey, new BankStateObservation(
+            state.LicenseId, accountId, bankAuth.Generation, replicaId,
+            state.Bank, state.SupportsShipmentSubset, state.ReceivedAt)));
+    }
+
+    private void PublishBankState(ObservedBankState? next)
+    {
+        if (_bankState is null && next is null) return;
+        _bankState = next;
+        if (BankStateChanged is not { } handlers) return;
+
+        foreach (EventHandler handler in handlers.GetInvocationList())
+        {
+            try { handler(this, EventArgs.Empty); }
+            catch (Exception ex)
+            {
+                _log.LogDebug("Banka gözlemi abonesi güncellenemedi ({ErrorType})", ex.GetType().Name);
+            }
+        }
     }
 
     /// <summary>
@@ -326,7 +429,10 @@ public sealed class SalesSyncStateService
             state.LiveSessions ?? Array.Empty<LiveSessionDto>(),
             state.ForceEndSilenceMinutes,
             state.LegacyMachines ?? Array.Empty<LegacyMachineDto>(),
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            licenseId,
+            state.Bank,
+            state.SupportsShipmentSubset);
 
         try
         {

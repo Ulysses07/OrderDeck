@@ -587,7 +587,12 @@ public sealed class AppHost : IDisposable
                 sp.GetRequiredService<SalesSyncStateRepository>(),
                 sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>(),
                 () => sp.GetRequiredService<AppSettings>(),
-                sp.GetRequiredService<ILogger<Services.Sync.SalesSyncStateService>>()));
+                sp.GetRequiredService<ILogger<Services.Sync.SalesSyncStateService>>(),
+                () =>
+                {
+                    var (auth, generation) = sp.GetRequiredService<LicenseService>().GetAuthSnapshot();
+                    return (auth?.CustomerId, generation);
+                }));
 
         // W1-09 (§8.2): Ws'nin ilk açılışındaki geri doldurma ve birim ayrışması onarımı. Zarf, devir kapısı,
         // gönderim ve hello AYNI örnekler: boşaltma gönderim kapısından geçer, Release kararı kapanış gönderimiyle

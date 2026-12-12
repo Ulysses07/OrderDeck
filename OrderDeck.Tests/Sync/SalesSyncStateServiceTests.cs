@@ -15,6 +15,7 @@ using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using OrderDeck.Licensing;
 using OrderDeck.Licensing.Api;
+using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Tests.TestHelpers;
 
 namespace OrderDeck.Tests.Sync;
@@ -49,6 +50,8 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         public IDbConnectionFactory Db { get; }
         public License License { get; }
         public AppSettings Settings { get; } = new();
+        public Guid? AccountId { get; set; } = Guid.NewGuid();
+        public long AuthGeneration { get; set; } = 1;
         public string Fingerprint { get; }
         public ReplicaIdentityRepository Identity { get; }
         public SalesSyncStateRepository State { get; }
@@ -69,7 +72,8 @@ public sealed class SalesSyncStateServiceTests : IDisposable
             var api = new LicenseApiClient(
                 new HttpClient(server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") },
                 new LicenseTokenStore());
-            Service = new SalesSyncStateService(api, Envelope, Identity, State, License, () => Settings, Log);
+            Service = new SalesSyncStateService(api, Envelope, Identity, State, License, () => Settings, Log,
+                () => (AccountId, AuthGeneration));
         }
 
         public Guid ReplicaId => Identity.GetReplicaId()!.Value;
@@ -95,6 +99,85 @@ public sealed class SalesSyncStateServiceTests : IDisposable
     }
 
     private Pc NewPc(string? fingerprint = null) => new(_server, _memory, fingerprint);
+
+    [Fact]
+    public async Task Bank_gozlemi_ayni_sayacla_da_sonraki_turda_yayinlanir()
+    {
+        var pc = NewPc();
+        _server.Bank = new BankCountDto(true, false, true, 2, 9, null, 0, 1, false, true);
+        _server.SupportsShipmentSubset = true;
+        var updates = new List<BankStateObservation?>();
+        pc.Service.BankStateChanged += (_, _) => throw new InvalidOperationException();
+        pc.Service.BankStateChanged += (_, _) => updates.Add(pc.Service.CurrentBankState);
+
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+
+        updates.Should().HaveCount(2);
+        updates.Should().OnlyContain(observation => observation != null
+            && observation.Bank!.Awaiting == 2 && observation.SupportsShipmentSubset);
+        pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.LicenseId);
+        pc.Service.CurrentBankState.ReplicaId.Should().Be(pc.ReplicaId);
+        _server.States.Should().HaveCount(2, "banka için ayrı bir istek açılmaz");
+    }
+
+    [Fact]
+    public async Task Hesap_degisiminden_sonra_eski_tur_banka_gozlemini_yayinlamaz()
+    {
+        var pc = NewPc();
+        _server.Bank = new BankCountDto(true, false, false, 2, 0, null, 0, 0, false, true);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        pc.Service.CurrentBankState.Should().NotBeNull();
+        var updates = new List<BankStateObservation?>();
+        pc.Service.BankStateChanged += (_, _) => updates.Add(pc.Service.CurrentBankState);
+
+        _server.StateReplyReady = () =>
+        {
+            pc.AuthGeneration++;
+            pc.Service.CurrentBankState.Should().BeNull("aynı hesaba yeniden giriş bile eski nesli geçersiz kılar");
+        };
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok, "satış yolu aynı davranır");
+
+        updates.Should().ContainSingle().Which.Should().BeNull();
+        pc.Service.CurrentBankState.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Lisans_degisiminde_yeni_tur_beklenmeden_onceki_banka_gozlemi_gecersizdir()
+    {
+        var pc = NewPc();
+        _server.Bank = new BankCountDto(true, false, false, 2, 0, null, 0, 0, false, true);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.LicenseId);
+        var oldSales = pc.Service.LastState;
+
+        pc.License.CurrentLicenseKey = _server.SecondLisans;
+        pc.Service.CurrentBankState.Should().BeNull();
+        pc.Service.LastState.Should().BeSameAs(oldSales);
+
+        _server.Bank = new BankCountDto(true, false, false, 5, 0, null, 0, 0, false, true);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.SecondLicenseId);
+        pc.Service.CurrentBankState.Bank!.Awaiting.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task Ag_hatasi_banka_yetenegini_kapatir_satis_aynasini_silmez()
+    {
+        var pc = NewPc();
+        _server.Bank = null;
+        _server.SupportsShipmentSubset = true;
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        pc.Service.CurrentBankState!.SupportsShipmentSubset.Should().BeTrue();
+        pc.Service.CurrentBankState.Bank.Should().BeNull("banka hesabı seçme yeteneğinden bağımsız");
+        var oldSales = pc.Service.LastState;
+
+        _server.EnqueueStatus(FakeSalesServer.State, 503);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Failed);
+
+        pc.Service.CurrentBankState.Should().BeNull();
+        pc.Service.LastState.Should().BeSameAs(oldSales);
+    }
 
     // ── hello ─────────────────────────────────────────────────────────────
 
