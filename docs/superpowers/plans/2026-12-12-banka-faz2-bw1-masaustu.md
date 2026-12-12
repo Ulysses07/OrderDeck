@@ -123,8 +123,10 @@ Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı g
 
 ### A6 — İlk PR kabulü
 
-- [ ] `dotnet build OrderDeck.App/OrderDeck.App.csproj -c Release`, `dotnet test OrderDeck.Tests/OrderDeck.Tests.csproj`; sunucu için A1 filtreleri ve `BankConfirmTests|BankRevertTests|PanelBankTransfersApprovedTests` (SQL Server gerekiyorsa Docker açık). `git diff --check`. Başarısız veya atlanan testin gerekçesini PR'da yaz.
+- [x] `dotnet build OrderDeck.App/OrderDeck.App.csproj -c Release`, `dotnet test OrderDeck.Tests/OrderDeck.Tests.csproj`; sunucu için A1 filtreleri ve `BankConfirmTests|BankRevertTests|PanelBankTransfersApprovedTests` (SQL Server gerekiyorsa Docker açık). `git diff --check`. Başarısız veya atlanan testin gerekçesini PR'da yaz.
 - [ ] Yerel/test tenantında Off, Stopped, Enabled, onaylanmış satır var/yok ve iki lisans senaryosunu dene. 1366×768 ve 960 px'de klavye, Esc, dar rozet, ekran kaydırma, maskeleme ve “Elle gir”in eski kargo yolu. Eski sunucu `bank` alanı vermediğinde form açılır. Pilot bayrağına dokunulmaz, A için sürüm kapısı tanımlanmaz.
+
+Otomatik kabul `a6ed7f7a` üzerinde doğrulandı. Release derlemesi 0 hata ve 0 uyarı verdi. Tam masaüstü paketinde 4.908 test geçti. Gerçek yedek dosyası gerektiren iki prova atlandı. 192 hedefli sunucu ve 131 lisans testi geçti. 960 ve 1366 DIP senaryoları WPF testlerinde yapay verilerle çalıştırıldı. Ayrı test kiracısında manuel kabul açık.
 
 ## PR B — Kargo ve seçimli Elle gir
 
