@@ -434,6 +434,13 @@ public sealed class BankSubjectRequestRelationalTests : IAsyncLifetime
         var row = await RowAsync(tx.Id);
         (row.Decision, row.ProposedWpfCustomerId, row.SupportedByIbanMemory, row.DecisionRevision).Should().Be(
             (PaymentMatchDecision.Awaiting, (Guid?)null, false, 2), "talep uçuştaki satırı gördü: soru önerisiz kalır, revizyon bir artar");
+        var reasons = BankAskReasons.Parse(row.AskReasons);
+        reasons.Should().NotContain(new[]
+        {
+            BankAskReason.IbanNotConfirmed, BankAskReason.IbanShared, BankAskReason.IbanOtherCustomer, BankAskReason.IbanDisputed,
+        }, "IBAN kaynaklı neden kalmaz");
+        reasons.Should().BeSubsetOf(new[] { BankAskReason.ReceiptOtherCustomer, BankAskReason.TooOld },
+            "nedenler önerisiz alt kümeye iner (Karar 6)");
         result.Matches.Should().Be(1);
         await using (var verify = NewDb(interceptor: null))
             (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == s.LicenseId)).Should().Be(0);

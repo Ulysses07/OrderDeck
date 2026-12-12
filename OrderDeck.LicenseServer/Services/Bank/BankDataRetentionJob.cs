@@ -45,8 +45,8 @@ public sealed record BankRetentionResult(int RawPurged, int UnmatchedDescription
 /// bankadan onaylanmış ödemenin durumunu taşıyan iki tür (<see cref="HoldsLiveBankPayment"/>) ödeme onaylı kaldıkça kalır, kişi
 /// alanı (<c>WpfCustomerId</c>) boşaltılarak: geri alma "Aynı ödeme" dekontlarını <c>SameAsBankPayment</c> olayından açar, hareketi
 /// silinmiş onayın IBAN özetini <c>Confirmed</c> olayının <c>memoryId</c>'sinden bulur; sahibin geri almasında süre sınırı yok. Ödeme
-/// geri alınınca sonraki koşu onları da siler. İstisna sahip sorusu 4 cevapsızken güvenli yön olarak uygulandı ve tek yüklemdedir:
-/// sahip "düz 24 ay" derse yalnız <see cref="HoldsLiveBankPayment"/> ve kişi alanı partisi kalkar.</item>
+/// geri alınınca sonraki koşu onları da siler. İstisna tek yüklemdedir: sahip "düz 24 ay" derse yalnız
+/// <see cref="HoldsLiveBankPayment"/> ve kişi alanı partisi kalkar.</item>
 /// </list>
 /// Hareketin silinmesi ödemeyi, tahsisi, bakiye satırını, karar olayını ve kargo adımını silmez (spec §12: hareketsiz yaşarlar);
 /// bekleyen soru (eşleştirme satırı) hareketle gider.

@@ -59,15 +59,16 @@ public sealed record BankRuleVersionCounters(int RuleVersion, int Asked, int Ask
 /// <c>Restored</c> ve <c>Reverted(unlink)</c> siler; <c>Reverted(revert)</c> (tanınmayan türlü <c>Reverted</c> da, temkinli) kesimi
 /// "geri alındı" diye işaretler ve siler. Son karar ve geri alma yoksa yanıtsız. Önerisi boş soru uyum/çelişki dışıdır. Önerinin
 /// varlığı <c>Evaluated</c>'ın <c>proposed</c> anahtarından okunur (S4 planı Karar 7: KVKK silmesi olayın <c>WpfCustomerId</c>'sini
-/// boşaltır, olay kalır); anahtarsız olayda (S4'ten önceki imaj) <c>Evaluated.WpfCustomerId</c> doluysa önerilidir. Önerili soruda: geri alındıysa çelişki (yeniden onaylansa da); <c>Declined</c>, <c>Dismissed</c> çelişki;
-/// <c>Confirmed</c> (<c>receipt-link</c> dışı) uyum ⇔ <c>confirmsProposal</c> ∧ seçilen beklenti Id kümesi kuralınkine eşit (ham
-/// <c>WpfCustomerId</c> eşitliği kullanılmaz: biri öneri satırı, öbürü asıl kayıt; önerisi soru sırasında boşalan sorunun seçimi
-/// <c>confirmsProposal</c> yanlış yazar, çelişki); <c>receipt-link</c> uyum ⇔ <c>confirmsProposal</c> (dekontun kişisiyle ölçülür,
-/// beklentiye bakılmaz); <c>ReceiptClosed</c> uyum. <c>confirmsProposal</c>, tür ya da beklenti kümesi okunamazsa
-/// <c>AgreementUnknown</c>. <c>decision</c>'sız önerili <c>Evaluated</c>'ın kesimi de katlanır: kararı ya da geri alması varsa
-/// <c>AgreementUnknown</c>, kararsızsa hiçbir kovada değil (<c>AskedUnknown</c>'da görünür). "Otomatik olurdu" alt kümesi
-/// (<c>WouldAutoApprove</c> doğru) <c>AutoAgreement</c> / <c>AutoContradiction</c>'da ayrıca. Pencereden önce değerlendirilmiş hareketin
-/// pencere içi kararı olay sayaçlarına girer, uyum/çelişkiye girmez (belgeli).</para>
+/// boşaltır, olay kalır); anahtarsız olayda (S4'ten önceki imaj) <c>Evaluated.WpfCustomerId</c> doluysa önerilidir. Önerili soruda:
+/// geri alındıysa çelişki (yeniden onaylansa da); <c>Declined</c>, <c>Dismissed</c> çelişki; <c>Confirmed</c> (<c>receipt-link</c>
+/// dışı) uyum ⇔ <c>confirmsProposal</c> ∧ seçilen beklenti Id kümesi kuralınkine eşit (ham <c>WpfCustomerId</c> eşitliği
+/// kullanılmaz: biri öneri satırı, öbürü asıl kayıt; önerisi soru sırasında boşalan sorunun seçimi <c>confirmsProposal</c> yanlış
+/// yazar, çelişki); <c>receipt-link</c> uyum ⇔ <c>confirmsProposal</c> (dekontun kişisiyle ölçülür, beklentiye bakılmaz);
+/// <c>ReceiptClosed</c> uyum. <c>confirmsProposal</c>, tür ya da beklenti kümesi okunamazsa <c>AgreementUnknown</c>.
+/// <c>decision</c>'sız önerili <c>Evaluated</c>'ın kesimi de katlanır: kararı ya da geri alması varsa <c>AgreementUnknown</c>,
+/// kararsızsa hiçbir kovada değil (<c>AskedUnknown</c>'da görünür). "Otomatik olurdu" alt kümesi (<c>WouldAutoApprove</c> doğru)
+/// <c>AutoAgreement</c> / <c>AutoContradiction</c>'da ayrıca. Pencereden önce değerlendirilmiş hareketin pencere içi kararı olay
+/// sayaçlarına girer, uyum/çelişkiye girmez (belgeli).</para>
 /// <para><b>Hüküm yok</b> (f): eşik, "pencere başladı" ya da yeşil işaret yok; tek not <see cref="WindowNote"/>.</para></summary>
 public sealed class BankDecisionMetrics(LicenseDbContext db)
 {

@@ -150,14 +150,14 @@ public enum BankEvaluationOutcome
 /// kümesi, Karar 9; öneri yoksa boş), öbürlerinde bunlar boş, satırın önerisi dolu olsa da: Karar 9'un "öneri varken dolu" kuralı
 /// yalnız kuralı hesaplayan dallarda geçerlidir (<c>ClosedByReceipt</c>, (5)'in <c>Unmatched</c>'i ve <c>Excluded</c> soru değildir,
 /// "Evet" ve kart yoktur). Olayı okuyan ölçüm <c>WpfCustomerId</c> doluysa <c>OrderSetReliable</c>'ın da dolu olduğunu varsaymaz.
-/// <c>DetailsJson</c> <c>{decision, proposed, expectations:[{id, version, remaining}],
-/// requested, receiptPaymentId, gapId}</c>: <c>decision</c> satırın vardığı karar, küçük harf (S3c planı Karar 9 c; ölçümün soru
-/// nüfusu; <c>Reevaluated</c>'da hep <c>awaiting</c>); <c>proposed</c> satırın önerisi yazıldı mı (olayın <c>WpfCustomerId</c>'siyle
-/// aynı kaynak; KVKK silmesi o alanı boşaltır, ölçüm önerili soruyu buradan okur, S4 planı Karar 7); <c>requested</c> tek uygun beklentinin havaleye eşit olmayan kalanı
-/// (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te çözülen dekont,
-/// (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c> yeniden
-/// değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz; o yolda plan
-/// bugün hep boştur, aşağıda), öbür dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
+/// <c>DetailsJson</c> <c>{decision, proposed, expectations:[{id, version, remaining}], requested, receiptPaymentId, gapId}</c>:
+/// <c>decision</c> satırın vardığı karar, küçük harf (S3c planı Karar 9 c; ölçümün soru nüfusu; <c>Reevaluated</c>'da hep
+/// <c>awaiting</c>); <c>proposed</c> satırın önerisi yazıldı mı (olayın <c>WpfCustomerId</c>'siyle aynı kaynak; KVKK silmesi o alanı
+/// boşaltır, ölçüm önerili soruyu buradan okur, S4 planı Karar 7); <c>requested</c> tek uygun beklentinin havaleye eşit olmayan
+/// kalanı (<c>AmountMismatch</c> metninin X'i); <c>receiptPaymentId</c> ve <c>gapId</c> dekont adayı ve onu tutan gap ((4)'te
+/// çözülen dekont, (6)'da bağlanmayan planın dekontu: doğrulanmamış ya da yöneticinin bağ kaldırdığı harekette; <c>Unmatched</c>
+/// yeniden değerlendirmesinde gap planının dekontu, doğrulanmasına bakılmadan: plan yalnız koşul 8'in girdisidir, bağ kurulmaz; o
+/// yolda plan bugün hep boştur, aşağıda), öbür dallarda boş. Olay ve satır ham açıklama, ad ve IBAN taşımaz (§2.6, §12).</para>
 /// <para><b><c>Unmatched → Awaiting</c> ayrı yoldan, kilit gevşemez (tasarım §3 "Geçişler"; Karar 15).</b> Karar katmanı kilidi
 /// <c>Unmatched</c>'ı da kapsar: eşleştirici, bağdaştırıcı ve taramanın 2. aşaması ona dokunmaz, <c>Decision ≠ None</c> denetimi
 /// "None ya da Unmatched" diye gevşetilmez. IBAN hafızası değişince eşleşmeyen havaleyi <see cref="ReevaluateUnmatchedAsync"/>
@@ -217,8 +217,9 @@ public enum BankEvaluationOutcome
 /// <c>stale</c>, değilse <c>already-decided</c>), geçiş yalnız <c>Awaiting</c> ya da <c>Unmatched</c>'ten. Dekonta bağlı satır
 /// (<c>PaymentId</c> dolu) revizyon tutsa da <c>stale</c>: "Evet" ikinci bir ödeme yazıp bağı ezerdi. Müşteri deneme içinde asıl
 /// kayda çözülür (birleştirme yarışı); asıl kayıt silinmişse (<c>PurgedAt</c>) <see cref="BankDecisionReplyKind.CustomerPurged"/>,
-/// hiçbir şey yazılmaz (Karar 6; IBAN talebi müşteriyi silmez, onun bayat "Evet"i S4'te). Kişinin beklentileri havalenin tutarıyla
-/// okunur (<see cref="PaymentExpectationReader.ReadAsync"/>): kişide canlı kira varsa ya da seçilen bir kayıt listede değilse veya
+/// hiçbir şey yazılmaz (Karar 6; IBAN talebi müşteriyi silmez ama kararın müşterisini boşaltır, onun bayat "Evet"ini revizyon
+/// durdurur: S4 planı Görev 3, 8). Kişinin beklentileri havalenin tutarıyla okunur
+/// (<see cref="PaymentExpectationReader.ReadAsync"/>): kişide canlı kira varsa ya da seçilen bir kayıt listede değilse veya
 /// sürümü değiştiyse <c>stale</c> (Karar 5). Bütün sınamalar yazımdan öncedir; yazım tek SaveChanges'tedir (§4.1'in sırası, S3b
 /// planı Görev 8): (1) elle eşlenmiş <c>Unmatched</c> satırda (karar anı dolu, dekontsuz) önceki karar başka müşteri satırındaysa izi
 /// kaldırma kuralıyla sarılır (Karar 2; satır düzeyi, aynı kişinin öbür satırı da; öğretilen çift imhasız silinir, tazelenen geri
@@ -887,7 +888,7 @@ public sealed class BankPaymentDecisionService(
                 // Kilit altı kapı (S4 planı Karar 3): kapının Since sınaması da kilit altında; durdurma ya da hesap reddi commit
                 // ettikten sonra bekleyen bağdaştırma ClosedByReceipt, bağ, IBAN durumu ve olay yazmaz, Shadow döner (K-6). Ardından
                 // işin koştuğu gölge yolu da bağ ve IBAN yazmaz: hesap reddinde aday seçimi onayı kaldırılmış hesabın hareketini eler
-                // (BankAccountApproval; S4 kontrolcü kararı 24), durdurmada plan hiç kurulmaz (MatchingStateAsync).
+                // (BankAccountApproval; S4 kontrolcü kararı 24), bağlantı durdurulduysa plan hiç kurulmaz.
                 lockedGate: async fresh => await LockedEvaluationGateAsync(fresh, sinceBound: true, ct) is { } reason
                     ? new Bypass<ReceiptReconcileStep>(ReceiptReconcileStep.Shadow, reason)
                     : null);

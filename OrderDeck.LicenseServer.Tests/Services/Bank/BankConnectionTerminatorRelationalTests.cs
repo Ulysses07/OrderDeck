@@ -154,7 +154,7 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         (await db.ObifinConnections.CountAsync(c => c.LicenseId == other)).Should().Be(1);
         (await db.BankIbanStates.CountAsync(s => s.LicenseId == lic)).Should().Be(0);
         (await db.BankIbanStates.CountAsync(s => s.LicenseId == other)).Should().Be(1, "aynı özetli başka lisansın satırı");
-        var copy =await db.ObifinCopyDeletions.AsNoTracking().SingleAsync(d => d.LicenseId == lic);
+        var copy = await db.ObifinCopyDeletions.AsNoTracking().SingleAsync(d => d.LicenseId == lic);
         (copy.Id, copy.RequestedBy, copy.ConfirmedAt).Should().Be((r.ObifinCopyDeletionId!.Value, "yonetici-1", (DateTimeOffset?)null));
         var records = await db.DataDestructionRecords.AsNoTracking().Where(x => x.LicenseId == lic).ToListAsync();
         var txRecords = records.Where(x => x.Target == "BankTransactions").ToList();
@@ -366,8 +366,8 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
     public async Task Durdurma_ucustaki_Evet_bitmeden_commit_etmez_sonraki_Evet_reddedilir()
     {
         // "Evet" (açık işlem, paylaşımlı karar kilidi) banka satırını kaydetti, commit'ten önce bekletiliyor. Durdurmanın özel kilit
-        // isteği uygulama kilidinde bekler; "Evet" commit eder, sonra durdurma (seri sıra: önce "Evet"). Sonraki "Evet" kilit altı
-        // kapıda durdurmayı görür. Kilitsiz durdurma beklemeden commit ederdi (son iddia).
+        // isteği uygulama kilidinde bekler; "Evet" commit eder, sonra durdurma (seri sıra: önce "Evet"). Sonraki "Evet"i kilitten
+        // önceki HumanGateAsync durdurulmuş bağlantıda reddeder. Kilitsiz durdurma beklemeden commit ederdi (son iddia).
         await RcsiShouldBeOnAsync();
         var s = await SeedDecisionAsync();
         var now = DateTimeOffset.UtcNow;
@@ -562,8 +562,9 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
     public async Task Durdurma_kilit_bekleyen_bagdastirmayi_yazdirmaz()
     {
         // Durdurma özel kilidi tutar ve commit'ten önce bekletilir. Onaylı dekontun gecikmeli bağdaştırması kilitten önceki kapıyı
-        // (RCSI'da bağlantı henüz açık) geçer, paylaşımlı kilitte bekler; durdurma commit edince kilit altı kapı durdurmayı görür ve
-        // hiçbir şey yazılmaz (Görev 1 kapısı). Kilitsiz durdurma işlem açmaz, bekletilecek commit'i olmaz.
+        // (RCSI'da bağlantı henüz açık) geçer, paylaşımlı kilitte bekler; durdurma commit edince özel kilit + kilitten sonraki okuma
+        // (PlanApprovalAsync'in MatchingStateAsync'i) durdurmayı görür ve hiçbir şey yazılmaz. Kilitsiz durdurma işlem açmaz,
+        // bekletilecek commit'i olmaz.
         await RcsiShouldBeOnAsync();
         var s = await SeedDecisionAsync();
         var now = DateTimeOffset.UtcNow;
@@ -610,7 +611,8 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         await stop.WaitAsync(WaitLimit);
         var written = await reconcile!.WaitAsync(WaitLimit);
 
-        written.Should().BeFalse("kilit altı kapı durdurmayı görür: dal yazmaz");
+        written.Should().BeFalse(
+            "özel kilit + kilitten sonraki okuma (PlanApprovalAsync'in MatchingStateAsync'i) durdurmayı görür: dal yazmaz");
         await using var verify = NewDb(interceptor: null);
         (await verify.PaymentMatches.AsNoTracking().CountAsync(m => m.BankTransactionId == tx.Id)).Should().Be(0,
             "ClosedByReceipt satırı yok");

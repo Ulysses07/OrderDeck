@@ -50,6 +50,19 @@ public sealed class BankEventRetentionRevertTests : IClassFixture<BankTransfersA
         var same = await AddReceiptAsync(license, PaymentStatus.Pending, now.AddHours(-4), 450m, customer, shopper);
         (await ApproveReceiptRawAsync(tenant.Client, same.Id, "same", bank.Id)).StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await PaymentAsync(same.Id)).Status.Should().Be(PaymentStatus.Rejected, "ön koşul: Aynı ödeme ile kapandı");
+        // Satır doğrudan tohumlandığı için uçlar değerlendirme olayı yazmadı: istisna dışı bir olay tohumlanır, yoksa "öbürleri 24
+        // ayda gider" iddiası boş kalırdı.
+        await WithDbAsync(async db =>
+        {
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = license, CreatedAt = now.AddHours(-6), TxId = tx.Id,
+                ActorKind = BankDecisionActorKind.System, Surface = BankDecisionSurface.Sink, Action = BankDecisionActions.Evaluated,
+                RuleVersion = BankAutoApproveRule.Version, WpfCustomerId = customer,
+            });
+            await db.SaveChangesAsync();
+        });
+        (await LicenseEventsAsync(license)).Select(e => e.Action).Should().Contain(BankDecisionActions.Evaluated, "ön koşul");
 
         await AgeEventsAndRunRetentionAsync(license, same.Id);
 

@@ -190,9 +190,11 @@ public sealed class BankJobsDiTests : IClassFixture<ApiFactory>
     {
         // Aynı gerekçe (yukarıdaki test): prod'daki süreler sınıf varsayılanından değil appsettings.json'dan gelir; oradaki
         // değer politikadan saparsa saklama testleri yeşil kalır, prod başka süreyle siler (KVKK K-6, Ö-14, karar 1 ve 5).
+        // IBAN durumu (12 ay) ve karar olayı (24 ay) spes/plan süresidir (S4 planı Karar 13): politikada henüz yok (T1).
         var o = _factory.Services.GetRequiredService<IOptions<BankOptions>>().Value;
-        (o.UnmatchedDescriptionRetentionDays, o.TransactionRetentionDays, o.IbanMemoryRetentionMonths, o.MinDaysAfterFetch)
-            .Should().Be((30, 180, 12, 7));
+        (o.UnmatchedDescriptionRetentionDays, o.TransactionRetentionDays, o.IbanMemoryRetentionMonths, o.MinDaysAfterFetch,
+                o.IbanStateRetentionMonths, o.DecisionEventRetentionMonths)
+            .Should().Be((30, 180, 12, 7, 12, 24));
     }
 
     [Fact]
