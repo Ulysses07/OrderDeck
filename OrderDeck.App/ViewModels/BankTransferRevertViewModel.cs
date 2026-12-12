@@ -99,7 +99,9 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         _ => null
     };
     public DateTime? ApprovedAtLocal => Row.DecidedAt?.LocalDateTime;
-    public string? ShipmentStatus => (Row.ShipmentState, Row.ShipmentReason) switch
+    public string? ShipmentStatus => FormatShipmentStatus(Row);
+
+    internal static string? FormatShipmentStatus(BankTransferItem row) => (row.ShipmentState, row.ShipmentReason) switch
     {
         ("waiting", "sessionlive") => "Yayın devredilince bağlanacak",
         ("waiting", "modeoff") => "Satış senkronu kapalı",

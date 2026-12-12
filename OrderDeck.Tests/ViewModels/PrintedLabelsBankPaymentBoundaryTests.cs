@@ -64,6 +64,7 @@ public sealed class PrintedLabelsBankPaymentBoundaryTests : IDisposable
 
         var aLive = FollowFeed(a, liveSession);
         var bLive = FollowFeed(b, liveSession);
+        var liveViews = new[] { (a, aLive), (b, bLive) };
         var otherViews = pcs.Select(pc => FollowFeed(pc, otherSession)).ToArray();
         await PullAsync(pcs);
         foreach (var pc in pcs)
@@ -82,17 +83,30 @@ public sealed class PrintedLabelsBankPaymentBoundaryTests : IDisposable
         foreach (var view in otherViews)
             AssertStatus(view, unrelated.Id, PrintedLabelStatus.None, "");
 
-        // Publish the feed rows a bank runner would write on handover.
+        // Handover releases the order to PC-B before the bank runner publishes an order-to-shipment link.
         a.EndStream(liveSession);
         await a.BackgroundRoundAsync();
         await a.BackgroundRoundAsync();
-        _server.Order(selectedId)!.SessionReleasedAt.Should().NotBeNull();
+        var released = _server.Order(selectedId)!;
+        released.SessionReleasedAt.Should().NotBeNull();
+        released.Row.ShipmentId.Should().BeNull();
+        await PullAsync(pcs);
+        foreach (var (pc, view) in liveViews)
+        {
+            var mirroredLabels = pc.LabelRepo.GetByIds([selected.Id]);
+            mirroredLabels.Should().ContainSingle().Which.ShipmentId.Should().BeNull(pc.Name);
+            await pc.PaymentFollowUp.PrefetchAsync(liveSession, mirroredLabels);
+            view.Refresh();
+            AssertStatus(view, selected.Id, PrintedLabelStatus.PaymentRequested, "ödeme istendi");
+        }
+
+        // Model the bank runner's output in FakeSalesServer so both SQLite mirrors consume the actual sales feed.
         var shipmentId = Guid.NewGuid();
         _server.SeedShipment(new FakeSalesServer.ShipmentBody(shipmentId, selected.CustomerId, "pending",
             selected.Price, DateTimeOffset.UtcNow, HeldAt: null, ShippedAt: null), derived: true);
         _server.MutateOrder(selectedId, order => order with { ShipmentId = shipmentId });
         await PullAsync(pcs);
-        foreach (var view in new[] { aLive, bLive })
+        foreach (var (_, view) in liveViews)
         {
             AssertStatus(view, selected.Id, PrintedLabelStatus.Paid, "ödendi");
             view.Rows.Single().Label.ShipmentId.Should().Be(shipmentId.ToString("N"));
@@ -104,7 +118,7 @@ public sealed class PrintedLabelsBankPaymentBoundaryTests : IDisposable
         _server.MutateOrder(selectedId, order => order with { ShipmentId = null });
         _server.MutateOrder(Guid.Parse(unrelated.Id), order => order with { CancelledAt = DateTimeOffset.UtcNow });
         await PullAsync(pcs);
-        foreach (var (pc, view) in new[] { (a, aLive), (b, bLive) })
+        foreach (var (pc, view) in liveViews)
         {
             var row = view.Rows.Should().ContainSingle().Subject;
             row.Id.Should().Be(selected.Id);

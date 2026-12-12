@@ -1,12 +1,19 @@
+using System.Net.Http;
+using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
+using OrderDeck.Licensing.Storage;
+using OrderDeck.Tests.TestHelpers;
 using static OrderDeck.App.ViewModels.BankTransferDecisionActions;
 
 namespace OrderDeck.Tests.App;
@@ -15,6 +22,178 @@ public sealed class BankTransfersDrawerTests
 {
     private const int Revision = 17;
     private static readonly DateTimeOffset At = new(2026, 6, 1, 10, 15, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(BankTransferLane.Approved, "approved", "Yayın devredilince bağlanacak")]
+    [InlineData(BankTransferLane.Awaiting, "awaiting", null)]
+    [InlineData(BankTransferLane.Unmatched, "unmatched", null)]
+    [InlineData(BankTransferLane.Dismissed, "dismissed", null)]
+    public void Devir_durumu_yalniz_onaylanan_havale_satirinda_gorunur(
+        BankTransferLane lane, string state, string? expectedStatus)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var observed = TestBankStateSource.Observation();
+            var approved = lane == BankTransferLane.Approved;
+            var item = new BankTransferItem(Guid.NewGuid(), Revision, state, 60m, At,
+                IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: null, ManualCustomer: null,
+                Layer: null, Candidates: [], AskReasons: [], Requests: null, DismissReason: null,
+                DecidedAt: approved ? At : null, ApprovalSource: approved ? "bankhuman" : null,
+                ApprovedBy: approved ? "owner" : null, PaymentId: approved ? Guid.NewGuid() : null,
+                Customer: null, TransactionDeleted: false, ShipmentState: approved ? "waiting" : null,
+                ShipmentReason: approved ? "sessionlive" : null, ShipmentDifference: null);
+            var viewModel = new BankTransfersViewModel(() => observed, (_, requestedState, _, _) =>
+                Task.FromResult(new BankApiResult<BankTransferPage>(
+                    new BankTransferPage(requestedState == state ? [item] : [], null), 200, null)));
+            var view = new BankTransfersView { DataContext = viewModel };
+            viewModel.ActivateAsync().GetAwaiter().GetResult();
+            viewModel.SelectLaneAsync(lane).GetAwaiter().GetResult();
+
+            var window = WpfWait.OffScreenWindow(view, width: 560, height: 700);
+            try
+            {
+                ThemeTestHost.Pump();
+                var row = Assert.Single(VisualDescendants<Button>(view),
+                    button => AutomationProperties.GetName(button) == "Havale ayrıntısını aç");
+                var visibleTexts = VisualDescendants<TextBlock>(row)
+                    .Where(text => text.IsVisible && !string.IsNullOrWhiteSpace(text.Text))
+                    .Select(text => text.Text)
+                    .ToArray();
+                if (expectedStatus is null)
+                    Assert.Equal(2, visibleTexts.Length); // Tutar ve tarih.
+                else
+                    Assert.Contains(expectedStatus, visibleTexts);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData(1, false, "Havale onaylandı.")]
+    [InlineData(1, true, "Başka yerde yanıtlandı")]
+    [InlineData(0, false, "Havale onaylandı.")]
+    public void Havale_karari_pozitif_kargo_kartini_kalp_atisi_beklemeden_yeniler(
+        int pendingCount, bool alreadyDecided, string expectedNotice)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var initial = TestBankStateSource.Observation();
+            var observed = initial with { Bank = initial.Bank! with { ShippingPending = pendingCount } };
+            var source = new TestBankStateSource { CurrentBankState = observed };
+            var customer = new BankCustomerRef(Guid.NewGuid().ToString("N"), null, null);
+            var transfer = new BankTransferItem(Guid.NewGuid(), Revision, "awaiting", 60m, At,
+                IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: customer, ManualCustomer: null,
+                Layer: null, Candidates: [], AskReasons: [], Requests: new BankRequestsDto(false, [], [], []),
+                DismissReason: null, DecidedAt: null, ApprovalSource: null, ApprovedBy: null, PaymentId: null,
+                Customer: null, TransactionDeleted: false, ShipmentState: null, ShipmentReason: null,
+                ShipmentDifference: null);
+            var existingStep = new ShippingStepItemDto(Guid.NewGuid(), 1, "needsdecision", "shortage", null,
+                Guid.NewGuid(), 30m, customer, null, 1, false, true, ["normal"], null, null, At);
+            var addedStep = existingStep with { Id = Guid.NewGuid(), PaymentId = Guid.NewGuid(), Amount = transfer.Amount };
+            const string bankPath = "/api/panel/bank-transfers";
+            var confirmPath = $"{bankPath}/{transfer.Id:D}/confirm";
+            var decisionSubmitted = false;
+            var shippingReads = 0;
+            var transferReads = 0;
+            var handler = new FakeHttpMessageHandler(request =>
+            {
+                var path = request.RequestUri!.PathAndQuery;
+                if (request.Method == HttpMethod.Post && path == confirmPath)
+                {
+                    decisionSubmitted = true;
+                    return alreadyDecided
+                        ? FakeHttpMessageHandler.Problem(409, "already-decided")
+                        : FakeHttpMessageHandler.Json(200,
+                            JsonSerializer.Serialize(new BankDecisionResultDto("approved", Revision + 1)));
+                }
+                if (request.Method == HttpMethod.Get && path == bankPath + "/shipping-steps?state=pending")
+                {
+                    shippingReads++;
+                    var page = new ShippingStepListDto(decisionSubmitted ? [existingStep, addedStep] : [existingStep]);
+                    return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
+                }
+                if (request.Method == HttpMethod.Get && path == bankPath + "?state=awaiting&take=50")
+                {
+                    transferReads++;
+                    var page = new BankTransferPage(decisionSubmitted ? [] : [transfer], null);
+                    return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
+                }
+                throw new InvalidOperationException($"Unexpected bank request: {request.Method} {path}");
+            });
+            using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
+            var auth = new AuthRecord(observed.AccountId, "", "", $"fixture-{Guid.NewGuid():N}",
+                observed.ObservedAt.AddHours(1));
+            var api = new LicenseApiClient(http, new LicenseTokenStore(), http)
+            {
+                GetBankAuthSnapshot = () => (auth, observed.AuthGeneration),
+                StartBankRetry = (generation, send) => generation == observed.AuthGeneration ? send(auth) : null,
+            };
+            var stack = new DrawerStack();
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source,
+                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState, api));
+            var openPayments = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var paymentsDrawer = Assert.Single(stack.Items);
+            try
+            {
+                var view = Assert.IsType<GelenOdemelerDrawer>(paymentsDrawer.Content);
+                var payments = Assert.IsType<GelenOdemelerViewModel>(view.DataContext);
+                var transfers = Assert.IsType<BankTransfersViewModel>(payments.BankTransfers);
+                var shipping = Assert.IsType<BankShippingStepsViewModel>(transfers.ShippingSteps);
+                Assert.True(WpfWait.Until(() => !transfers.IsLoading && !shipping.IsLoading));
+                var listedTransfer = Assert.Single(transfers.Rows);
+                Assert.Equal(pendingCount, shipping.PendingCount);
+                Assert.Equal(pendingCount > 0, shipping.HasCard);
+                Assert.Equal(pendingCount > 0 ? 1 : 0, shippingReads);
+                Guid[] initialSteps = pendingCount > 0 ? [existingStep.Id] : [];
+                Assert.Equal(initialSteps, shipping.Rows.Select(row => row.Step.Id));
+
+                _ = transfers.OpenDetailsCommand.ExecuteAsync(listedTransfer);
+                var detail = Assert.IsType<BankTransferDecisionDrawer>(stack.Top!.Content);
+                var detailVm = Assert.IsType<BankTransferDecisionViewModel>(detail.DataContext);
+                detailVm.InitializeAsync().GetAwaiter().GetResult();
+                var actionPanel = Assert.IsType<StackPanel>(detail.FindName("ActionPanel"));
+                var actions = Assert.IsType<BankTransferDecisionActions>(actionPanel.DataContext);
+                Assert.True(actions.CanConfirm);
+                var completion = actions.ConfirmAsync();
+                Assert.True(WpfWait.Until(() => completion.IsCompleted));
+                completion.GetAwaiter().GetResult();
+
+                Assert.Equal(expectedNotice, transfers.DecisionNotice);
+                Assert.Equal(2, transferReads);
+                Assert.Empty(transfers.Rows);
+                Assert.Equal(pendingCount > 0 ? 2 : 0, shippingReads);
+                Assert.Equal(pendingCount, shipping.PendingCount);
+                Assert.Equal(pendingCount > 0, shipping.HasCard);
+                Guid[] expectedSteps = pendingCount > 0 ? [existingStep.Id, addedStep.Id] : [];
+                Assert.Equal(expectedSteps, shipping.Rows.Select(row => row.Step.Id));
+            }
+            finally
+            {
+                paymentsDrawer.Close(false);
+                Assert.True(WpfWait.Until(() => openPayments.IsCompletedSuccessfully));
+            }
+        });
+
+        Assert.Null(error);
+    }
+
+    private static IEnumerable<T> VisualDescendants<T>(DependencyObject root) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match)
+                yield return match;
+            foreach (var descendant in VisualDescendants<T>(child))
+                yield return descendant;
+        }
+    }
 
     [Fact]
     public void Havale_ayrinti_cekmecesinde_bekleyen_onay_dugmeyi_kilitler()

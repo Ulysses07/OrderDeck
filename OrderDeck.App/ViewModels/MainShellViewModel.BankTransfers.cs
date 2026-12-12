@@ -105,9 +105,13 @@ public sealed partial class MainShellViewModel
         using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id));
         if (vm is null || !vm.IsCurrent) return;
 
-        Task CompleteAsync(Guid? removedId, string message) =>
-            isSelected() && owner.BankTransfers is { } transfers
-                ? transfers.CompleteDecisionAsync(removedId, message) : Task.CompletedTask;
+        Task CompleteAsync(Guid? removedId, string message)
+        {
+            if (!isSelected() || owner.BankTransfers is not { } transfers) return Task.CompletedTask;
+
+            return Task.WhenAll(transfers.CompleteDecisionAsync(removedId, message),
+                transfers.ShippingSteps is { HasCard: true } shipping ? shipping.RefreshAsync() : Task.CompletedTask);
+        }
 
         using var actions = owner.CreateDecisionActions(vm, scope, CompleteAsync);
         using var revert = owner.CreateRevertActions(vm, scope, CompleteAsync);
