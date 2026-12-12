@@ -20,7 +20,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// lisansta değerlendirme satır yazmaz (<see cref="BankEvaluationOutcome.GaveUp"/>). (4) Dekont onayı kilitte beklerken dekont
 /// kilitsiz yoldan reddedilir: kilitten sonraki ayrı (izlemesiz) okuma reddi görür, onay hiçbir şey yazmaz. Önce sonuç, en sonda
 /// bekleme iddia edilir. (5) Kilitsiz: onay bağdaştırmasının aday seçimi onayı kaldırılmış hesabın hareketini eler (yüklemin SQL
-/// çevirisi; S4 kontrolcü kararı 24). Testcontainers kullanır; CI ubuntu işinde koşar.
+/// çevirisi; S4 kontrolcü kararı 24). (6) Bayrağı kilit beklenirken kapanan lisansta gecikmeli bağdaştırma yazmaz (kilit altı
+/// kapının questions-off kolu). Testcontainers kullanır; CI ubuntu işinde koşar.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -205,8 +206,8 @@ public sealed class BankDecisionSkeletonRelationalTests : IAsyncLifetime
 
         var result = await approval;
 
-        result.Outcome.Should().BeOneOf(new[] { PaymentDecisionOutcome.NotPending, PaymentDecisionOutcome.Conflict },
-            "kilitten sonra dekont beklemede değil");
+        // Kilitten sonraki ayrı (izlemesiz) okuma reddi görür ve hiçbir şey yazmadan döner: yeniden denenecek bir çakışma doğmaz.
+        result.Outcome.Should().Be(PaymentDecisionOutcome.NotPending, "kilitten sonra dekont beklemede değil");
         await using (var verify = NewDb())
         {
             var stored = await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id);
@@ -220,6 +221,55 @@ public sealed class BankDecisionSkeletonRelationalTests : IAsyncLifetime
             "soru kapanmaz");
         (await EventsAsync(s.LicenseId)).Should().NotContain(e => e.Action == BankDecisionActions.ReceiptClosed);
         waited.Should().BeTrue("dekont onayı tutanın özel kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Kilit_beklerken_bayrak_kapanan_lisansta_onay_bagdastirmasi_yazmaz()
+    {
+        // Gecikmeli bağdaştırmanın kilit altı kapısının questions-off kolu (S4 planı Karar 3): onaylı dekontun tek adayı var, kilitten
+        // önceki kapı enabled görür ve bağdaştırma paylaşımlı kilitte bekler; kilidi tutan kill switch commit eder. Kilit altı kapı
+        // bayrağın kapandığını görür: dal yazmaz (false), ClosedByReceipt satırı, HumanApproval bağı ve olay yok. Kapı olmasa plan
+        // bayrağa bakmaz, dal yazardı.
+        (await ReadCommittedSnapshot.IsOnAsync(_connStr)).Should().BeTrue("önkoşul: RCSI açık (prod gibi)");
+        var s = await SeedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var tx = Incoming(s.LicenseId, 450m, now.AddHours(-2), "HAVALE ornek_musteri34", $"{Guid.NewGuid():N}{Guid.NewGuid():N}");
+        var receipt = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ShopperId = s.ShopperId, WpfCustomerId = s.CustomerId,
+            PayerName = "DEKONT GONDEREN", Amount = 450m, PaidAt = tx.OccurredAt.AddMinutes(10), ReferansNo = $"r-{Guid.NewGuid():N}",
+            Status = PaymentStatus.Approved, ApprovedAt = now, CreatedAt = now, UpdatedAt = now,
+        };
+        await using (var db = NewDb())
+        {
+            db.BankTransactions.Add(tx);
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+
+        await using var holder = NewDb();
+        await using var held = await holder.Database.BeginTransactionAsync();
+        await BankDecisionAppLock.AcquireExclusiveAsync(holder, s.LicenseId, WaiterWait, CancellationToken.None);
+        await holder.Licenses.Where(l => l.Id == s.LicenseId)
+            .ExecuteUpdateAsync(u => u.SetProperty(l => l.BankQuestionsEnabled, false));
+        await using var reconciling = NewDb();
+        var reconcile = BankServiceGraph.Build(reconciling, _bank).Decisions
+            .ReconcileReceiptAsync(receipt.Id, CancellationToken.None);
+        var waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaiterWait, CancellationToken.None);
+        await held.CommitAsync();
+
+        var written = await reconcile;
+
+        written.Should().BeFalse("kilit altı kapı bayrağın kapandığını görür (questions-off): dal yazmaz");
+        await using (var verify = NewDb())
+        {
+            (await verify.PaymentMatches.AsNoTracking().CountAsync(m => m.BankTransactionId == tx.Id)).Should().Be(0,
+                "ClosedByReceipt satırı yok");
+            (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == s.LicenseId)).Should().Be(0,
+                "HumanApproval bağı yok");
+        }
+        (await EventsAsync(s.LicenseId)).Should().BeEmpty("olay yok");
+        waited.Should().BeTrue("bağdaştırma kill switch'in özel kilidinde bekledi");
     }
 
     /// <summary>(5) Onay bağdaştırmasının aday seçimi onayı kaldırılmış hesabın hareketini SQL'de eler (S4 kontrolcü kararı 24, K-6):
@@ -284,7 +334,7 @@ public sealed class BankDecisionSkeletonRelationalTests : IAsyncLifetime
         var now = DateTimeOffset.UtcNow;
         var owner = new Customer
         {
-            Id = Guid.NewGuid(), Email = $"bs-{Guid.NewGuid():N}@example.com", Name = "Yayinci",
+            Id = Guid.NewGuid(), Email = $"bs-{Guid.NewGuid():N}@example.test", Name = "Yayinci",
             PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now,
         };
         var license = new License

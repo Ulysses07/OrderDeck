@@ -1058,7 +1058,10 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         async Task Rendezvous(Guid licenseId, CancellationToken ct)
         {
             if (Interlocked.Increment(ref firstLocks) >= 2) bothHold.TrySetResult();
-            await Task.WhenAny(bothHold.Task, AppLockWaiterProbe.WaitForWaiterAsync(_connStr, TimeSpan.FromSeconds(10), ct));
+            // Kaybeden prob iptal edilir: silme sürerken arka planda bağlantı tutup sorgu atmaya devam etmesin.
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            await Task.WhenAny(bothHold.Task, AppLockWaiterProbe.WaitForWaiterAsync(_connStr, TimeSpan.FromSeconds(10), probe.Token));
+            await probe.CancelAsync();
         }
         await using var dbA = NewDb(interceptor: null);
         await using var dbB = NewDb(interceptor: null);

@@ -542,8 +542,11 @@ public sealed class BankSubjectRequestRelationalTests : IAsyncLifetime
             if (await Task.WhenAny(hold.Held, first).WaitAsync(WaitLimit) == first) await first;
             await hold.Held.WaitAsync(WaitLimit);
             second = Task.Run(() => new BankSubjectRequestService(db2).EraseAsync(request2, "yonetici-2", CancellationToken.None));
-            await Task.WhenAny(second, AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, CancellationToken.None))
+            // Kaybeden prob iptal edilir: test sürerken arka planda bağlantı tutup sorgu atmaya devam etmesin.
+            using var probe = new CancellationTokenSource();
+            await Task.WhenAny(second, AppLockWaiterProbe.WaitForWaiterAsync(_connStr, WaitLimit, probe.Token))
                 .WaitAsync(WaitLimit);
+            await probe.CancelAsync();
         }
         finally
         {

@@ -17,8 +17,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// <c>ObifinAccountId</c>'sinde <see cref="BankAccount"/> satırı var ve <c>ApprovedAt</c> boşsa insan kararı 409
 /// <c>matching-stopped</c>, değerlendirme <see cref="BankEvaluationOutcome.GaveUp"/>, eşleşmeyenin yeniden sorulması yanlış,
 /// gecikmeli bağdaştırma yazmaz. Yüklem lisansla süzülür: aynı Obifin hesabı başka lisansta onaysız olsa da bu lisansın kararı
-/// durmaz. Hesap satırı yoksa bugünkü gibi karar verilir. Geri alma ve bağ kaldırma üç hâlde açıktır, kilit altı kapı almaz. InMemory'de işlem ve kilit yoktur; kapı ve yeniden
-/// okuma yine koşar. Kilitte bekleyen yarışlar <see cref="BankDecisionSkeletonRelationalTests"/>'te (SQL Server).
+/// durmaz. Hesap satırı yoksa bugünkü gibi karar verilir. Geri alma ve bağ kaldırma üç hâlde açıktır, kilit altı kapı almaz.
+/// InMemory'de işlem ve kilit yoktur; kapı ve yeniden okuma yine koşar. Kilitte bekleyen yarışlar
+/// <see cref="BankDecisionSkeletonRelationalTests"/>'te (SQL Server).
 /// </summary>
 public sealed class BankDecisionSkeletonTests
 {

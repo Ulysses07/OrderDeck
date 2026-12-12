@@ -23,7 +23,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Bank;
 /// "Aynı ödeme" dekontlarını yine açar (<c>ReopenSameAsBankReceiptsAsync</c> olaydan okur) ve hareketi silinmiş onayda IBAN özetini
 /// <c>Confirmed</c> olayının <c>memoryId</c>'sinden <c>Disputed</c> yapar. Onaylar gerçek uçlardan ("Evet", dekont onayı) kurulur;
 /// olayların anı (ve "Aynı ödeme" kapanışının ret anı, olayın anıyla eşit kalsın diye) 25 ay geriye çekilir, saklama işi üretimin
-/// DI'ından koşar (bütün lisanslarda; bu sınıfın öbür verisi genç). <see cref="BankRevertTests"/>'in yardımcıları kopyalanmıştır.
+/// DI'ından koşar (bütün lisanslarda: sınıfın paylaşılan veritabanında öbür testin eskitilmiş verisine de dokunabilir; iddialar
+/// lisansla süzülür). <see cref="BankRevertTests"/>'in yardımcıları kopyalanmıştır.
 /// Tohumlar üretilir (kimlik, kullanıcı adı, telefon, özet).
 /// </summary>
 public sealed class BankEventRetentionRevertTests : IClassFixture<BankTransfersApiFactory>
