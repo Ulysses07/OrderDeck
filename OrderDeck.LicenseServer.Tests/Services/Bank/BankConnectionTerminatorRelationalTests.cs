@@ -122,6 +122,18 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         var total = BankConnectionTerminator.BatchSize + 1;
         var (lic, _) = await SeedAsync(total);
         var (other, _) = await SeedAsync(1);
+        // S4 planı Görev 12 (Karar 17): lisansın IBAN durumu satırları da gider (CHECK'li özet, lisans FK'sı); başka lisansınki kalır.
+        var sharedHash = NewHash();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var seedDb = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            seedDb.BankIbanStates.AddRange(
+                new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic, IbanHash = sharedHash, Disputed = true, Shared = true,
+                    LastTransferAt = now, UpdatedAt = now },
+                new BankIbanState { Id = Guid.NewGuid(), LicenseId = other, IbanHash = sharedHash, LastTransferAt = now, UpdatedAt = now });
+            await seedDb.SaveChangesAsync();
+        }
 
         BankRemovalResult r;
         using (var scope = _factory.Services.CreateScope())
@@ -130,6 +142,7 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
 
         r.ObifinUnreachable.Should().BeTrue("korunan alanlar sahte: Obifin'e gidilmedi");
         (r.Transactions, r.Matches, r.Memories, r.Gaps, r.Accounts, r.BankConnections).Should().Be((total, total, 1, 1, 2, 1));
+        r.IbanStates.Should().Be(1);
         using var verify = _factory.Services.CreateScope();
         var db = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
         (await db.BankTransactions.CountAsync(t => t.LicenseId == lic)).Should().Be(0);
@@ -139,7 +152,9 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         (await db.ObifinConnections.CountAsync(c => c.LicenseId == lic)).Should().Be(0);
         (await db.BankTransactions.CountAsync(t => t.LicenseId == other)).Should().Be(1, "başka lisansa dokunulmaz");
         (await db.ObifinConnections.CountAsync(c => c.LicenseId == other)).Should().Be(1);
-        var copy = await db.ObifinCopyDeletions.AsNoTracking().SingleAsync(d => d.LicenseId == lic);
+        (await db.BankIbanStates.CountAsync(s => s.LicenseId == lic)).Should().Be(0);
+        (await db.BankIbanStates.CountAsync(s => s.LicenseId == other)).Should().Be(1, "aynı özetli başka lisansın satırı");
+        var copy =await db.ObifinCopyDeletions.AsNoTracking().SingleAsync(d => d.LicenseId == lic);
         (copy.Id, copy.RequestedBy, copy.ConfirmedAt).Should().Be((r.ObifinCopyDeletionId!.Value, "yonetici-1", (DateTimeOffset?)null));
         var records = await db.DataDestructionRecords.AsNoTracking().Where(x => x.LicenseId == lic).ToListAsync();
         var txRecords = records.Where(x => x.Target == "BankTransactions").ToList();
@@ -147,6 +162,7 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         txRecords.Sum(x => x.RowCount).Should().Be(total);
         records.Where(x => x.Target == "PaymentMatches").Sum(x => x.RowCount).Should().Be(total);
         records.Should().Contain(x => x.Target == "ObifinConnections" && x.RowCount == 1);
+        records.Should().ContainSingle(x => x.Target == BankSubjectScrub.IbanStateTarget).Which.RowCount.Should().Be(1);
         records.Should().OnlyContain(x => x.Trigger == DataDestruction.Triggers.AdminRemove && x.Actor == "yonetici-1");
     }
 
@@ -300,6 +316,15 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
                 new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = customer, IbanHash = taughtHash,
                     IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval, SourceBankTransactionId = taught.Id,
                     CreatedAt = now.AddDays(-4), LastConfirmedAt = now.AddDays(-4) });
+            // S4 planı Görev 12 (Karar 16) sorgu çevirisi: hareketi ve bağı kalmayan iki özetin durumu silinir; refreshedHash'in
+            // hesap 6'da hareketi (ve bağı) kalır, son havalesi oraya geri çekilir, bayrakları kalır.
+            db.BankIbanStates.AddRange(
+                new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic, IbanHash = refreshedHash, Disputed = true, Shared = true,
+                    LastTransferAt = now.AddDays(-5), UpdatedAt = now },
+                new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic, IbanHash = orphanHash, LastTransferAt = now.AddDays(-3),
+                    UpdatedAt = now },
+                new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic, IbanHash = taughtHash, Disputed = true,
+                    LastTransferAt = now.AddDays(-4), UpdatedAt = now });
             await db.SaveChangesAsync();
         }
 
@@ -327,6 +352,12 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         records.Where(x => x.Target == "BankTransactions").Sum(x => x.RowCount).Should().Be(total);
         records.Should().ContainSingle(x => x.Target == "CustomerIbanMemories" && x.Criterion.Contains("kalan doğrulama yok"));
         (await vdb.BankAccounts.AsNoTracking().SingleAsync(a => a.Id == account9)).ApprovedAt.Should().BeNull();
+        r.IbanStates.Should().Be(2);
+        var state = await vdb.BankIbanStates.AsNoTracking().SingleAsync(s => s.LicenseId == lic);
+        (state.IbanHash, state.Disputed, state.Shared).Should().Be((refreshedHash, true, true));
+        state.LastTransferAt.Should().BeCloseTo(now.AddDays(-20), TimeSpan.FromMilliseconds(1),
+            "son havale kalan hareketin (hesap 6'nın öğreten havalesi) tarihine geri çekilir");
+        records.Where(x => x.Target == BankSubjectScrub.IbanStateTarget).Sum(x => x.RowCount).Should().Be(2);
     }
 
     // ---- Karar kilidi (S4 planı Görev 2, Karar 4): durdurma, "Kaldır ve sil" ve hesap reddinin ilk adımı özel kilitle ----

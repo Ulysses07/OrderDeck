@@ -1238,4 +1238,171 @@ public sealed class BankConnectionTerminatorTests
                 Criterion = BankSubjectRequestService.ClosedCriterion(BankSubjectResolution.DataDeleted),
             });
     }
+
+    // ---- S4 planı Görev 12 (Karar 16, 17): yaşam döngüsünde IBAN durumu ----
+
+    /// <summary>IBAN durumu satırı (lisans × özet). Kaydetmez.</summary>
+    private static BankIbanState IbanState(LicenseDbContext db, Guid lic, string ibanHash, DateTimeOffset lastTransferAt,
+        bool disputed = false, bool shared = false)
+    {
+        var state = new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic, IbanHash = ibanHash, Disputed = disputed,
+            Shared = shared, LastTransferAt = lastTransferAt, UpdatedAt = lastTransferAt };
+        db.BankIbanStates.Add(state);
+        return state;
+    }
+
+    /// <summary>Eşleşme satırı olmayan IBAN'lı havale (karar yok, bağ öğretmemiş). Kaydetmez.</summary>
+    private static BankTransaction IbanTx(LicenseDbContext db, Guid lic, long obifinAccountId, string ibanHash,
+        DateTimeOffset occurredAt)
+    {
+        var tx = new BankTransaction { Id = Guid.NewGuid(), LicenseId = lic, ObifinId = Random.Shared.NextInt64(1_000, 1_000_000_000),
+            ObifinAccountId = obifinAccountId, BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 25m,
+            Currency = "TL", OccurredAt = occurredAt, FetchedAt = occurredAt, Description = "havale",
+            CounterpartyIbanHash = ibanHash, CounterpartyIbanHashValid = true };
+        db.BankTransactions.Add(tx);
+        return tx;
+    }
+
+    [Fact]
+    public async Task Kaldir_ve_sil_lisansin_IBAN_durumlarini_siler_sayar_imha_kaydi()
+    {
+        // Karar 17 (§2.5, §12 494): "Kaldır ve sil" lisansın bütün IBAN durumu satırlarını (Disputed ve Shared dahil) partiyle
+        // siler; sayı sonuçta, imha kaydı tetikleyici admin-remove. Satır lisans × özet: başka lisansın aynı özetli satırı kalır.
+        using var db = NewDb(); var client = new TerminatorObifin();
+        var lic = await SeedAsync(db, client);
+        var other = await SeedAsync(db, client);
+        var now = DateTimeOffset.UtcNow;
+        var hash = NewHash();
+        IbanState(db, lic, hash, now.AddDays(-3), disputed: true, shared: true);
+        IbanState(db, lic, NewHash(), now.AddMonths(-11));
+        var kept = IbanState(db, other, hash, now.AddDays(-3), disputed: true);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+
+        var r = await Terminator(db, client).RemoveAndDeleteAsync(lic, DataDestruction.Triggers.AdminRemove, "yonetici-1",
+            CancellationToken.None);
+
+        r.IbanStates.Should().Be(2);
+        (await db.BankIbanStates.AnyAsync(s => s.LicenseId == lic)).Should().BeFalse();
+        (await db.BankIbanStates.AsNoTracking().SingleAsync(s => s.LicenseId == other)).Id
+            .Should().Be(kept.Id, "başka lisansın aynı özetli satırına dokunulmaz");
+        var record = (await db.DataDestructionRecords.AsNoTracking()
+            .Where(x => x.LicenseId == lic && x.Target == BankSubjectScrub.IbanStateTarget).ToListAsync()).Should().ContainSingle().Subject;
+        (record.Action, record.RowCount, record.Trigger, record.Actor, record.Criterion).Should().Be((DataDestruction.Actions.Deleted,
+            2, DataDestruction.Triggers.AdminRemove, "yonetici-1", "bağlantı kaldırıldı"));
+    }
+
+    [Fact]
+    public async Task Hesap_reddi_yalniz_o_hesaptan_gelen_ozetin_IBAN_durumunu_siler()
+    {
+        // Karar 16: reddedilen hesabın silinen havalesinin özetinin lisansın başka hesabında hareketi ve bağı kalmadıysa durum
+        // satırı silinir (imha kaydı, tetikleyici account-rejected, ölçüt hesabın numarası). Özetin bağı yalnız reddedilen hesabın
+        // havalesinden öğrenilmişti, ret onu da siler. Reddedilen hesapta havalesi olmayan özetin satırı ve başka lisansın aynı
+        // özetli satırı kalır.
+        using var db = NewDb(); var client = new TerminatorObifin();
+        var lic = await SeedAsync(db, client);   // hesap 9 onaysız
+        var other = await SeedAsync(db, client);
+        var now = DateTimeOffset.UtcNow;
+        var customer = Guid.NewGuid();
+        var hash = NewHash();
+        var untouchedHash = NewHash();
+        var teacher = DecidedTx(db, lic, 9, hash, customer, now.AddDays(-4), now.AddDays(-4));
+        db.CustomerIbanMemories.Add(new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = customer,
+            IbanHash = hash, IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.HumanApproval, SourceBankTransactionId = teacher.Id,
+            CreatedAt = now.AddDays(-4), LastConfirmedAt = now.AddDays(-4) });
+        var deleted = IbanState(db, lic, hash, now.AddDays(-4), disputed: true, shared: true);
+        IbanTx(db, lic, 6, untouchedHash, now.AddDays(-1));
+        var untouched = IbanState(db, lic, untouchedHash, now.AddDays(-1));
+        var otherLicense = IbanState(db, other, hash, now.AddDays(-4));
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var account9 = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == lic && a.ObifinAccountId == 9);
+
+        var r = await Terminator(db, client).RejectAccountAsync(account9.Id, "yonetici-1", CancellationToken.None);
+
+        r.IbanStates.Should().Be(1);
+        r.Memories.Should().Be(1, "özetin tek bağı reddedilen hesabın havalesinden öğrenilmişti");
+        (await db.BankIbanStates.AnyAsync(s => s.Id == deleted.Id)).Should().BeFalse();
+        (await db.BankIbanStates.AsNoTracking().SingleAsync(s => s.Id == untouched.Id)).LastTransferAt
+            .Should().Be(now.AddDays(-1), "reddedilen hesapta havalesi olmayan özet");
+        (await db.BankIbanStates.AnyAsync(s => s.Id == otherLicense.Id)).Should().BeTrue("başka lisansın satırı");
+        var record = (await db.DataDestructionRecords.AsNoTracking()
+            .Where(x => x.LicenseId == lic && x.Target == BankSubjectScrub.IbanStateTarget).ToListAsync()).Should().ContainSingle().Subject;
+        (record.Action, record.RowCount, record.Trigger, record.Actor, record.Criterion).Should().Be((DataDestruction.Actions.Deleted,
+            1, DataDestruction.Triggers.AccountRejected, "yonetici-1", "reddedilen hesap #9 (Ö-10)"));
+    }
+
+    [Fact]
+    public async Task Hesap_reddi_baska_hesabin_bagi_kalan_ozetin_Disputed_satirini_silmez()
+    {
+        // (koruma: bugün ret IBAN durumuna dokunmaz) Karar 16'nın bağ koşulu: özetin kalan hareketi yalnız reddedilen hesapta
+        // (başka hesabın havalesi 180. günde silinmiş), bağı o başka hesabın havalesinden öğrenilmiş ve kalıyor. Durum silinseydi
+        // Disputed ve Shared, yani otomatik onayın freni, bağ yaşarken düşerdi. Satır bayraklarıyla kalır, son havalesi değişmez
+        // (geri çekilecek kalan hareket yok), imha kaydı yok; bağla birlikte saklamanın 12 ayında gider.
+        using var db = NewDb(); var client = new TerminatorObifin();
+        var lic = await SeedAsync(db, client);
+        var now = DateTimeOffset.UtcNow;
+        var hash = NewHash();
+        IbanTx(db, lic, 9, hash, now.AddDays(-2));
+        var memory = new CustomerIbanMemory { Id = Guid.NewGuid(), LicenseId = lic, WpfCustomerId = Guid.NewGuid(), IbanHash = hash,
+            IbanMasked = "TR12…345", LearnedFrom = IbanMemorySource.ManualMatch, SourceBankTransactionId = Guid.NewGuid(),
+            CreatedAt = now.AddDays(-200), LastConfirmedAt = now.AddDays(-200) };
+        db.CustomerIbanMemories.Add(memory);
+        var state = IbanState(db, lic, hash, now.AddDays(-2), disputed: true, shared: true);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var account9 = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == lic && a.ObifinAccountId == 9);
+
+        var r = await Terminator(db, client).RejectAccountAsync(account9.Id, "yonetici-1", CancellationToken.None);
+
+        (r.Transactions, r.Memories, r.IbanStates).Should().Be((1, 0, 0));
+        (await db.CustomerIbanMemories.AnyAsync(m => m.Id == memory.Id)).Should().BeTrue("bağ başka hesabın havalesinden");
+        var kept = await db.BankIbanStates.AsNoTracking().SingleAsync(s => s.Id == state.Id);
+        (kept.Disputed, kept.Shared, kept.LastTransferAt).Should().Be((true, true, now.AddDays(-2)));
+        (await db.DataDestructionRecords.AnyAsync(x => x.LicenseId == lic && x.Target == BankSubjectScrub.IbanStateTarget))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Hesap_reddi_baska_hesapta_hareketi_kalan_ozetin_son_havalesini_geri_ceker_bayraklar_kalir()
+    {
+        // Karar 16: başka hesaptan gelen havalenin durumu reddedilen hesabın verisi değil; satır kalır, son havalesi kalan
+        // hareketlerin en yenisine geri çekilir (gizlilik yönünde güvenli), Disputed ve Shared kalır. Silme değil: imha kaydı yok.
+        using var db = NewDb(); var client = new TerminatorObifin();
+        var lic = await SeedAsync(db, client);
+        var now = DateTimeOffset.UtcNow;
+        var hash = NewHash();
+        IbanTx(db, lic, 6, hash, now.AddDays(-20));
+        IbanTx(db, lic, 6, hash, now.AddDays(-10));
+        IbanTx(db, lic, 9, hash, now.AddDays(-2));
+        var state = IbanState(db, lic, hash, now.AddDays(-2), disputed: true, shared: true);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var account9 = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == lic && a.ObifinAccountId == 9);
+
+        var r = await Terminator(db, client).RejectAccountAsync(account9.Id, "yonetici-1", CancellationToken.None);
+
+        r.IbanStates.Should().Be(0);
+        var kept = await db.BankIbanStates.AsNoTracking().SingleAsync(s => s.Id == state.Id);
+        (kept.Disputed, kept.Shared, kept.LastTransferAt).Should().Be((true, true, now.AddDays(-10)));
+        (await db.DataDestructionRecords.AnyAsync(x => x.LicenseId == lic && x.Target == BankSubjectScrub.IbanStateTarget))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Hesap_reddi_LastTransferAti_ileri_almaz()
+    {
+        // (koruma: bugün ret IBAN durumuna dokunmaz) Karar 16 "yalnız geri": kalan hareketlerin en yenisi satırın son
+        // havalesinden yeniyse (henüz değerlendirilmemiş havale) değer değişmez; son havaleyi yalnız karar katmanı ilerletir.
+        using var db = NewDb(); var client = new TerminatorObifin();
+        var lic = await SeedAsync(db, client);
+        var now = DateTimeOffset.UtcNow;
+        var hash = NewHash();
+        IbanTx(db, lic, 6, hash, now.AddDays(-1));
+        IbanTx(db, lic, 9, hash, now.AddDays(-5));
+        var state = IbanState(db, lic, hash, now.AddDays(-3), disputed: true);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var account9 = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == lic && a.ObifinAccountId == 9);
+
+        await Terminator(db, client).RejectAccountAsync(account9.Id, "yonetici-1", CancellationToken.None);
+
+        var kept = await db.BankIbanStates.AsNoTracking().SingleAsync(s => s.Id == state.Id);
+        (kept.Disputed, kept.LastTransferAt).Should().Be((true, now.AddDays(-3)));
+    }
 }

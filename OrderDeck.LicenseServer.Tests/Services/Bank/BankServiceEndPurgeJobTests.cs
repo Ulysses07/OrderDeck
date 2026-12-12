@@ -514,4 +514,125 @@ public sealed class BankServiceEndPurgeJobTests
         mail.Subject.Should().Be(BankServiceEndPurgeJob.FailedSubject);
         mail.PlainBody.Should().Contain(BankServiceEndPurgeJob.JobId).And.Contain(nameof(InvalidOperationException));
     }
+
+    // ---- S4 planı Görev 12 (Karar 17): hizmet sonunda IBAN durumu ----
+
+    /// <summary>Lisansın <paramref name="count"/> IBAN durumu satırı (Disputed ve Shared dolu). Kaydeder.</summary>
+    private static async Task AddIbanStatesAsync(LicenseDbContext db, Guid lic, int count)
+    {
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < count; i++)
+            db.BankIbanStates.Add(new BankIbanState { Id = Guid.NewGuid(), LicenseId = lic,
+                IbanHash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}", Disputed = true, Shared = true, LastTransferAt = now.AddDays(-i),
+                UpdatedAt = now });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+    }
+
+    [Fact]
+    public async Task Hizmet_sonu_IBAN_durumlarini_siler_olay_ve_BankFeedAlerts_kalir()
+    {
+        // Karar 17 (§12 494): hizmet sonu yerel silmesi lisansın bütün IBAN durumu satırlarını siler (imha kaydı, tetikleyici
+        // service-end). Karar olayı yaşar (spes varsayılanı, sahip sorusu 1), bekçinin bildirim satırı (BankFeedAlerts) kalır
+        // (S3c Karar 8; sahip sorusu 1). Koruma kolu (§12 494 "hareketsiz yaşar"): banka ödemesi, tahsis, bakiye satırı ve kargo
+        // adımı aynen. Henüz süresi dolmamış lisansın satırı kalır.
+        using var db = NewDb(); var email = new TestEmailSender();
+        var due = await SeedAsync(db, ObifinConnectionStatus.Disabled, DateTimeOffset.UtcNow.AddDays(-31), Ended);
+        var waiting = await SeedAsync(db, ObifinConnectionStatus.Disabled, DateTimeOffset.UtcNow.AddDays(-29), Ended);
+        await AddIbanStatesAsync(db, due, 2);
+        await AddIbanStatesAsync(db, waiting, 1);
+        var now = DateTimeOffset.UtcNow;
+        var txId = await db.BankTransactions.AsNoTracking().Where(t => t.LicenseId == due).Select(t => t.Id).SingleAsync();
+        var customer = Guid.NewGuid();
+        var payment = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = due, Source = PaymentSource.Bank, Status = PaymentStatus.Approved,
+            ApprovalSource = PaymentApprovalSource.BankHuman, Amount = 10m, PaidAt = now, PayerName = "",
+            ReferansNo = $"bank:{txId:N}:1", ApprovedAt = now, BankTransactionId = txId, WpfCustomerId = customer,
+            CreatedAt = now, UpdatedAt = now,
+        };
+        var allocation = new PaymentExpectationAllocation
+        {
+            Id = Guid.NewGuid(), LicenseId = due, PaymentId = payment.Id, ExpectationId = Guid.NewGuid(),
+            Kind = PaymentAllocationKind.Payment, Amount = 10m, CreatedAt = now,
+        };
+        var balance = new CustomerBalanceTransaction
+        {
+            Id = Guid.NewGuid(), LicenseId = due, WpfCustomerId = customer, Amount = 5m, Kind = "manual-adjustment",
+            CreatedByCustomerId = Guid.NewGuid(), CreatedAt = now,
+        };
+        var evt = new BankDecisionEvent
+        {
+            Id = Guid.NewGuid(), LicenseId = due, CreatedAt = now, TxId = txId, PaymentId = payment.Id,
+            ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = BankDecisionActions.Confirmed,
+            RuleVersion = 1, WpfCustomerId = customer,
+        };
+        var step = new PaymentShipmentStep
+        {
+            Id = Guid.NewGuid(), PaymentId = payment.Id, LicenseId = due, CustomerKey = $"{Guid.NewGuid():N}",
+            State = PaymentShipmentStepState.Waiting, CreatedAt = now, StateChangedAt = now,
+        };
+        db.Payments.Add(payment);
+        db.PaymentExpectationAllocations.Add(allocation);
+        db.CustomerBalanceTransactions.Add(balance);
+        db.BankDecisionEvents.Add(evt);
+        db.PaymentShipmentSteps.Add(step);
+        db.BankFeedAlerts.Add(new BankFeedAlert { LicenseId = due, Reason = BankFeedAlertReason.Stale, LastSentAt = now });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+
+        var deleted = await Job(db, email).RunAsync(CancellationToken.None);
+
+        deleted.Should().Be(1);
+        (await db.BankIbanStates.AnyAsync(s => s.LicenseId == due)).Should().BeFalse();
+        (await db.BankIbanStates.CountAsync(s => s.LicenseId == waiting)).Should().Be(1, "30 gün dolmadı");
+        var record = (await db.DataDestructionRecords.AsNoTracking()
+            .Where(x => x.LicenseId == due && x.Target == BankSubjectScrub.IbanStateTarget).ToListAsync()).Should().ContainSingle().Subject;
+        (record.Action, record.RowCount, record.Trigger, record.Actor).Should().Be((DataDestruction.Actions.Deleted, 2,
+            DataDestruction.Triggers.ServiceEnd, DataDestruction.SystemActor));
+        var e = await db.BankDecisionEvents.AsNoTracking().SingleAsync(x => x.Id == evt.Id);
+        (e.TxId, e.PaymentId, e.WpfCustomerId).Should().Be(((Guid?)txId, (Guid?)payment.Id, (Guid?)customer), "olay yaşar");
+        (await db.BankFeedAlerts.AsNoTracking().SingleAsync(a => a.LicenseId == due)).Reason.Should().Be(BankFeedAlertReason.Stale);
+        var p = await db.Payments.AsNoTracking().SingleAsync(x => x.Id == payment.Id);
+        (p.Status, p.WpfCustomerId, p.Amount).Should().Be((PaymentStatus.Approved, (Guid?)customer, 10m));
+        (await db.PaymentExpectationAllocations.AsNoTracking().SingleAsync(x => x.Id == allocation.Id)).PaymentId
+            .Should().Be(payment.Id);
+        (await db.CustomerBalanceTransactions.AsNoTracking().SingleAsync(x => x.Id == balance.Id)).Amount.Should().Be(5m);
+        (await db.PaymentShipmentSteps.AsNoTracking().SingleAsync(x => x.Id == step.Id)).State
+            .Should().Be(PaymentShipmentStepState.Waiting);
+    }
+
+    [Fact]
+    public async Task Yonetici_bildirimi_ve_hizmet_sonu_epostasi_IBAN_durumu_sayisini_tasir()
+    {
+        // Karar 17: silinen IBAN durumu sayısı hizmet sonu e-postasının lisans satırında ve yönetici sayfasının "Kaldır ve sil"
+        // ve hesap reddi bildirimlerinde görünür (sayı; kişisel veri yok).
+        using var db = NewDb(); var email = new TestEmailSender();
+        var due = await SeedAsync(db, ObifinConnectionStatus.Disabled, DateTimeOffset.UtcNow.AddDays(-31), Ended);
+        await AddIbanStatesAsync(db, due, 2);
+
+        await Job(db, email).RunAsync(CancellationToken.None);
+
+        email.Sent.Should().ContainSingle().Subject.PlainBody.Split('\n').Single(l => l.Contains(due.ToString()))
+            .Should().Contain("2 IBAN durumu");
+
+        var removed = await SeedAsync(db, ObifinConnectionStatus.Verified, disabledAt: null, Active);
+        await AddIbanStatesAsync(db, removed, 3);
+        var terminator = BankConnectionTerminatorTests.Terminator(db, new NoCallObifin());
+        var r = await terminator.RemoveAndDeleteAsync(removed, DataDestruction.Triggers.AdminRemove, "yonetici-1",
+            CancellationToken.None);
+        OrderDeck.LicenseServer.Pages.Admin.Obifin.IndexModel.RemovalSummary(r).Should().Contain("3 IBAN durumu");
+
+        var rejected = await SeedAsync(db, ObifinConnectionStatus.Verified, disabledAt: null, Active);
+        var hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        db.BankTransactions.Add(new BankTransaction { Id = Guid.NewGuid(), LicenseId = rejected, ObifinId = 2, ObifinAccountId = 9,
+            BankaKodu = "garanti", Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL", OccurredAt = now,
+            FetchedAt = now, CounterpartyIbanHash = hash, CounterpartyIbanHashValid = true });
+        db.BankIbanStates.Add(new BankIbanState { Id = Guid.NewGuid(), LicenseId = rejected, IbanHash = hash, LastTransferAt = now,
+            UpdatedAt = now });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var account9 = await db.BankAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == rejected && a.ObifinAccountId == 9);
+        var rr = await terminator.RejectAccountAsync(account9.Id, "yonetici-1", CancellationToken.None);
+        OrderDeck.LicenseServer.Pages.Admin.Obifin.IndexModel.RejectionSummary(rr).Should().Contain("1 IBAN durumu");
+    }
 }
