@@ -23,6 +23,39 @@ namespace OrderDeck.Tests.App;
 /// </summary>
 public class GelenOdemelerDrawerTests
 {
+    [Fact]
+    public void Uzun_havale_listesinde_kaydirip_sonraki_sayfaya_ulasilir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var observed = TestBankStateSource.Observation();
+            var rows = Enumerable.Range(1, 50).Select(number => new BankTransferItem(
+                Guid.NewGuid(), 1, "awaiting", number, DateTimeOffset.UnixEpoch,
+                null, null, false, null, null, null, [], [], null, null, null, null, null, null, null,
+                false, null, null, null)).ToArray();
+            var viewModel = new BankTransfersViewModel(() => observed, (_, _, _, _) =>
+                Task.FromResult(new BankApiResult<BankTransferPage>(new BankTransferPage(rows, Guid.NewGuid().ToString("N")), 200, null)));
+            viewModel.ActivateAsync().GetAwaiter().GetResult();
+            var view = new BankTransfersView { DataContext = viewModel };
+            view.Measure(new Size(400, 500));
+            view.Arrange(new Rect(0, 0, 400, 500));
+            view.UpdateLayout();
+            ThemeTestHost.Pump();
+
+            var scroll = Assert.Single(Descendants(view).OfType<ScrollViewer>());
+            var more = Descendants(view).OfType<Button>().Single(b => Equals(b.Content, "Daha fazla"));
+            Assert.True(scroll.ScrollableHeight > 0);
+            Assert.True(more.TranslatePoint(new Point(), scroll).Y >= scroll.ViewportHeight);
+            scroll.ScrollToEnd();
+            ThemeTestHost.Pump();
+            view.UpdateLayout();
+            Assert.True(scroll.VerticalOffset > 0);
+            var visibleY = more.TranslatePoint(new Point(), scroll).Y;
+            Assert.True(visibleY >= 0 && visibleY + more.ActualHeight <= scroll.ViewportHeight);
+        });
+        Assert.Null(error);
+    }
+
     [Theory]
     [InlineData(1366, true, false, false, true, "awaiting")]
     [InlineData(960, true, false, false, true, "awaiting")]

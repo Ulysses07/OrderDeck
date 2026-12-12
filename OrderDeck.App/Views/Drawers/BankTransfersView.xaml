@@ -14,60 +14,62 @@
             </Style.Triggers>
         </Style>
     </UserControl.Resources>
-    <StackPanel Margin="{StaticResource OD.Pad.5}">
-        <TextBlock Text="{Binding Status, TargetNullValue=''}" Style="{StaticResource BankStatus}"/>
-        <TextBlock Text="{Binding Error, TargetNullValue=''}" Style="{StaticResource BankStatus}"
-                   AutomationProperties.LiveSetting="Polite"/>
-        <TextBlock Text="{Binding DecisionNotice, TargetNullValue=''}" Style="{StaticResource BankStatus}"
-                   AutomationProperties.LiveSetting="Polite"/>
-        <TextBlock Text="{Binding ShippingPending, StringFormat='Kargo bekleyen: {0} · otomatik güncellenir'}"
-                   Style="{StaticResource BankStatus}"
-                   Visibility="{Binding HasShippingPending, Converter={StaticResource BoolToVisibleConverter}}"/>
-        <WrapPanel Margin="{StaticResource OD.Pad.Bottom3}">
-            <WrapPanel Visibility="{Binding Enabled, Converter={StaticResource BoolToVisibleConverter}}">
-                <Button Content="Onay bekleyen" Style="{StaticResource OD.Button.Ghost}"
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="{StaticResource OD.Pad.5}">
+            <TextBlock Text="{Binding Status, TargetNullValue=''}" Style="{StaticResource BankStatus}"/>
+            <TextBlock Text="{Binding Error, TargetNullValue=''}" Style="{StaticResource BankStatus}"
+                       AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock Text="{Binding DecisionNotice, TargetNullValue=''}" Style="{StaticResource BankStatus}"
+                       AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock Text="{Binding ShippingPending, StringFormat='Kargo bekleyen: {0} · otomatik güncellenir'}"
+                       Style="{StaticResource BankStatus}"
+                       Visibility="{Binding HasShippingPending, Converter={StaticResource BoolToVisibleConverter}}"/>
+            <WrapPanel Margin="{StaticResource OD.Pad.Bottom3}">
+                <WrapPanel Visibility="{Binding Enabled, Converter={StaticResource BoolToVisibleConverter}}">
+                    <Button Content="Onay bekleyen" Style="{StaticResource OD.Button.Ghost}"
+                            Command="{Binding SelectLaneCommand}"
+                            CommandParameter="{x:Static vm:BankTransferLane.Awaiting}"/>
+                    <Button Content="Eşleşmeyen" Style="{StaticResource OD.Button.Ghost}"
+                            Command="{Binding SelectLaneCommand}"
+                            CommandParameter="{x:Static vm:BankTransferLane.Unmatched}"/>
+                </WrapPanel>
+                <Button Content="Onaylananlar" Style="{StaticResource OD.Button.Ghost}"
                         Command="{Binding SelectLaneCommand}"
-                        CommandParameter="{x:Static vm:BankTransferLane.Awaiting}"/>
-                <Button Content="Eşleşmeyen" Style="{StaticResource OD.Button.Ghost}"
-                        Command="{Binding SelectLaneCommand}"
-                        CommandParameter="{x:Static vm:BankTransferLane.Unmatched}"/>
+                        CommandParameter="{x:Static vm:BankTransferLane.Approved}"/>
             </WrapPanel>
-            <Button Content="Onaylananlar" Style="{StaticResource OD.Button.Ghost}"
+            <Button Content="Kapatılanlar" Style="{StaticResource OD.Button.Ghost}" HorizontalAlignment="Left"
+                    Visibility="{Binding ShowsUnmatchedLanes, Converter={StaticResource BoolToVisibleConverter}}"
                     Command="{Binding SelectLaneCommand}"
-                    CommandParameter="{x:Static vm:BankTransferLane.Approved}"/>
-        </WrapPanel>
-        <Button Content="Kapatılanlar" Style="{StaticResource OD.Button.Ghost}" HorizontalAlignment="Left"
-                Visibility="{Binding ShowsUnmatchedLanes, Converter={StaticResource BoolToVisibleConverter}}"
-                Command="{Binding SelectLaneCommand}"
-                CommandParameter="{x:Static vm:BankTransferLane.Dismissed}"/>
-        <TextBlock Text="{Binding LaneTitle}" Style="{StaticResource OD.Text.Section}"/>
-        <TextBlock Text="Havaleler okunuyor…" Style="{StaticResource BankStatus}"
-                   Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibleConverter}}"/>
-        <TextBlock Text="Bu listede havale yok." Style="{StaticResource BankStatus}"
-                   Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibleConverter}}"/>
-        <ItemsControl ItemsSource="{Binding Rows}">
-            <ItemsControl.ItemTemplate>
-                <DataTemplate>
-                    <Button Style="{StaticResource OD.Button.Secondary}" HorizontalContentAlignment="Left"
-                            Margin="{StaticResource OD.Pad.Bottom3}" AutomationProperties.Name="Havale ayrıntısını aç"
-                            Command="{Binding DataContext.OpenDetailsCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                            CommandParameter="{Binding}">
-                        <StackPanel>
-                            <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
-                                       Style="{StaticResource OD.Text.Label}"/>
-                            <TextBlock Text="{Binding OccurredAt.LocalDateTime, StringFormat='{}{0:g}'}"
-                                       Style="{StaticResource OD.Text.Hint}"/>
-                        </StackPanel>
-                    </Button>
-                </DataTemplate>
-            </ItemsControl.ItemTemplate>
-        </ItemsControl>
-        <WrapPanel>
-            <Button Content="Daha fazla" Style="{StaticResource OD.Button.Secondary}"
-                    Visibility="{Binding CanLoadNextPage, Converter={StaticResource BoolToVisibleConverter}}"
-                    Command="{Binding LoadNextPageCommand}"/>
-            <Button Content="Yenile" Style="{StaticResource OD.Button.Ghost}"
-                    Command="{Binding RefreshCommand}"/>
-        </WrapPanel>
-    </StackPanel>
+                    CommandParameter="{x:Static vm:BankTransferLane.Dismissed}"/>
+            <TextBlock Text="{Binding LaneTitle}" Style="{StaticResource OD.Text.Section}"/>
+            <TextBlock Text="Havaleler okunuyor…" Style="{StaticResource BankStatus}"
+                       Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibleConverter}}"/>
+            <TextBlock Text="Bu listede havale yok." Style="{StaticResource BankStatus}"
+                       Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibleConverter}}"/>
+            <ItemsControl ItemsSource="{Binding Rows}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Button Style="{StaticResource OD.Button.Secondary}" HorizontalContentAlignment="Left"
+                                Margin="{StaticResource OD.Pad.Bottom3}" AutomationProperties.Name="Havale ayrıntısını aç"
+                                Command="{Binding DataContext.OpenDetailsCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                CommandParameter="{Binding}">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
+                                           Style="{StaticResource OD.Text.Label}"/>
+                                <TextBlock Text="{Binding OccurredAt.LocalDateTime, StringFormat='{}{0:g}'}"
+                                           Style="{StaticResource OD.Text.Hint}"/>
+                            </StackPanel>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <WrapPanel>
+                <Button Content="Daha fazla" Style="{StaticResource OD.Button.Secondary}"
+                        Visibility="{Binding CanLoadNextPage, Converter={StaticResource BoolToVisibleConverter}}"
+                        Command="{Binding LoadNextPageCommand}"/>
+                <Button Content="Yenile" Style="{StaticResource OD.Button.Ghost}"
+                        Command="{Binding RefreshCommand}"/>
+            </WrapPanel>
+        </StackPanel>
+    </ScrollViewer>
 </UserControl>

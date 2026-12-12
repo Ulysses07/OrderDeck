@@ -124,9 +124,11 @@ Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı g
 ### A6 — İlk PR kabulü
 
 - [x] `dotnet build OrderDeck.App/OrderDeck.App.csproj -c Release`, `dotnet test OrderDeck.Tests/OrderDeck.Tests.csproj`; sunucu için A1 filtreleri ve `BankConfirmTests|BankRevertTests|PanelBankTransfersApprovedTests` (SQL Server gerekiyorsa Docker açık). `git diff --check`. Başarısız veya atlanan testin gerekçesini PR'da yaz.
-- [ ] Yerel/test tenantında Off, Stopped, Enabled, onaylanmış satır var/yok ve iki lisans senaryosunu dene. 1366×768 ve 960 px'de klavye, Esc, dar rozet, ekran kaydırma, maskeleme ve “Elle gir”in eski kargo yolu. Eski sunucu `bank` alanı vermediğinde form açılır. Pilot bayrağına dokunulmaz, A için sürüm kapısı tanımlanmaz.
+- [x] Yerel/test tenantında Off, Stopped, Enabled, onaylanmış satır var/yok ve iki lisans senaryosunu dene. 1366×768 ve 960 px'de klavye, Esc, dar rozet, ekran kaydırma, maskeleme ve “Elle gir”in eski kargo yolu. Eski sunucu `bank` alanı vermediğinde form açılır. Pilot bayrağına dokunulmaz, A için sürüm kapısı tanımlanmaz.
 
-Otomatik kabul `a6ed7f7a` üzerinde doğrulandı. Release derlemesi 0 hata ve 0 uyarı verdi. Tam masaüstü paketinde 4.908 test geçti. Gerçek yedek dosyası gerektiren iki prova atlandı. 192 hedefli sunucu ve 131 lisans testi geçti. 960 ve 1366 DIP senaryoları WPF testlerinde yapay verilerle çalıştırıldı. Ayrı test kiracısında manuel kabul açık.
+İlk otomatik kabul `a6ed7f7a` üzerinde doğrulandı. Tam masaüstü paketinde 4.908 test, 192 hedefli sunucu ve 131 lisans testi geçti. Gerçek yedek dosyası gerektiren iki prova atlandı.
+
+Son kabul, yapay verili yalıtılmış ASP.NET test kiracısını kullanan gerçek WPF kabuğunda 1366×768 ve 960×768 DIP genişliklerinde tamamlandı. Off, Stopped ve Enabled kipleri, onay ve geri alma, onaylanan listenin boşalması, ikinci lisansa geçiş ve eski sunucu yanıtıyla Elle gir kargo bağlantısı doğrulandı. Klavye odağı, Escape sırası, dar rozet ve maskeli ayrıntı kontrol edildi. 55 satırlık listede kaydırma ve 50+5 sayfalama, pencere üzerinden de doğrulandı. Kaydırma alanı ve koyu temadaki iki eylem başlığı için düzeltme yapıldı. Son Release derlemesi 0 hata ve 0 uyarı verdi, 270 hedefli test geçti.
 
 ## PR B — Kargo ve seçimli Elle gir
 

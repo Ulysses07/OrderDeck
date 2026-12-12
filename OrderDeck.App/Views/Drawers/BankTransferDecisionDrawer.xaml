@@ -15,6 +15,15 @@
             <Setter Property="Visibility" Value="{Binding Text, RelativeSource={RelativeSource Self},
                 Converter={StaticResource NullToCollapsedConverter}}"/>
         </Style>
+        <Style x:Key="BankActionExpander" TargetType="Expander">
+            <Setter Property="HeaderTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" Style="{StaticResource OD.Text.Label}"/>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -61,7 +70,8 @@
                     </StackPanel>
                     <ItemsControl ItemsSource="{Binding Candidates}" ItemTemplate="{StaticResource CustomerChoice}"/>
 
-                    <Expander Header="Başka müşteri" Margin="{StaticResource OD.Pad.Top3}">
+                    <Expander Header="Başka müşteri" Style="{StaticResource BankActionExpander}"
+                              Margin="{StaticResource OD.Pad.Top3}">
                         <StackPanel Margin="{StaticResource OD.Pad.Top3}">
                             <TextBlock Text="Kullanıcı adı veya ad soyad" Style="{StaticResource OD.Text.Hint}"/>
                             <DockPanel Margin="{StaticResource OD.Pad.Bottom3}">
@@ -163,7 +173,7 @@
                 <Button Content="Hayır" Style="{StaticResource OD.Button.Secondary}"
                         Visibility="{Binding CanDecline, Converter={StaticResource BoolToVisibleConverter}}"
                         Click="Decline_OnClick"/>
-                <Expander Header="Müşteri ödemesi değil" IsEnabled="{Binding CanInteract}"
+                <Expander Header="Müşteri ödemesi değil" Style="{StaticResource BankActionExpander}" IsEnabled="{Binding CanInteract}"
                           Visibility="{Binding CanReview, Converter={StaticResource BoolToVisibleConverter}}"
                           Margin="{StaticResource OD.Pad.Top3}">
                     <StackPanel Margin="{StaticResource OD.Pad.Top3}">
