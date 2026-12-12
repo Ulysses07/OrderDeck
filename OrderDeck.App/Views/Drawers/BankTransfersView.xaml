@@ -46,16 +46,17 @@
         <ItemsControl ItemsSource="{Binding Rows}">
             <ItemsControl.ItemTemplate>
                 <DataTemplate>
-                    <Border Padding="{StaticResource OD.Pad.3}" Margin="{StaticResource OD.Pad.Bottom3}"
-                            Background="{StaticResource OD.Brush.Surface2}"
-                            CornerRadius="{StaticResource OD.Radius.Md}">
+                    <Button Style="{StaticResource OD.Button.Secondary}" HorizontalContentAlignment="Left"
+                            Margin="{StaticResource OD.Pad.Bottom3}" AutomationProperties.Name="Havale ayrıntısını aç"
+                            Command="{Binding DataContext.OpenDetailsCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                            CommandParameter="{Binding}">
                         <StackPanel>
                             <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
                                        Style="{StaticResource OD.Text.Label}"/>
                             <TextBlock Text="{Binding OccurredAt.LocalDateTime, StringFormat='{}{0:g}'}"
                                        Style="{StaticResource OD.Text.Hint}"/>
                         </StackPanel>
-                    </Border>
+                    </Button>
                 </DataTemplate>
             </ItemsControl.ItemTemplate>
         </ItemsControl>

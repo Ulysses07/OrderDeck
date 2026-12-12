@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
 
@@ -10,6 +11,8 @@ public sealed partial class MainShellViewModel
     private readonly IBankStateSource? _bankStateSource;
     private GelenOdemelerViewModel? _openGelenOdemeler;
     private Drawer? _gelenOdemelerDrawer;
+    private BankTransferDecisionViewModel? _openBankDecision;
+    private Drawer? _bankDecisionDrawer;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPendingBankPayments), nameof(GelenOdemelerTooltip))]
@@ -37,6 +40,11 @@ public sealed partial class MainShellViewModel
             ? (long)bank.Awaiting + bank.ShippingPending
             : 0;
         _openGelenOdemeler?.UpdateBankState(state);
+        if (_openBankDecision is { } decision)
+        {
+            decision.RefreshContext();
+            if (!decision.IsCurrent) _bankDecisionDrawer?.Close(false);
+        }
     }
 
     private async Task OpenDekontEkleAsync()
@@ -44,6 +52,8 @@ public sealed partial class MainShellViewModel
         if (_drawers is null || _gelenOdemelerFactory is null || _disposed) return;
 
         var vm = _gelenOdemelerFactory();
+        if (vm.BankTransfers is { } transfers)
+            transfers.ShowDetailsAsync = (row, scope, isSelected) => ShowBankTransferDetailsAsync(vm, row, scope, isSelected);
         vm.Open(_bankStateSource?.CurrentBankState);
         _openGelenOdemeler = vm;
         try
@@ -68,6 +78,41 @@ public sealed partial class MainShellViewModel
 
     private void OnGelenOdemelerClosed(Drawer drawer) => EndGelenOdemeler();
 
+    private async Task ShowBankTransferDetailsAsync(GelenOdemelerViewModel owner, BankTransferItem row,
+        BankStateObservation scope, Func<bool> isSelected)
+    {
+        if (_drawers is null || _openBankDecision is not null || _openGelenOdemeler != owner || !isSelected())
+            return;
+
+        using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id));
+        if (vm is null || !vm.IsCurrent) return;
+
+        _openBankDecision = vm;
+        try
+        {
+            await _drawers.ShowAsync("Havale ayrıntısı", drawer =>
+            {
+                _bankDecisionDrawer = drawer;
+                return BankTransferDecisionDrawer.Create(drawer, vm);
+            });
+        }
+        finally
+        {
+            _bankDecisionDrawer = null;
+            _openBankDecision = null;
+        }
+    }
+
+    private Task OpenBankCustomerAsync(Guid id)
+    {
+        var localId = _customerRepo.ResolveId(id.ToString("N"));
+        if (_customerRepo.GetById(localId) is not null)
+            return ShowCustomerDetailAsync(localId);
+
+        _dialogs.Show("Bu müşterinin yerel kaydı bulunamadı.", "Müşteri Detayı");
+        return Task.CompletedTask;
+    }
+
     private void EndGelenOdemeler()
     {
         if (_gelenOdemelerDrawer is { } drawer) drawer.Closed -= OnGelenOdemelerClosed;
@@ -75,6 +120,7 @@ public sealed partial class MainShellViewModel
 
         var vm = _openGelenOdemeler;
         _openGelenOdemeler = null;
+        if (vm?.BankTransfers is { } transfers) transfers.ShowDetailsAsync = null;
         vm?.Close();
     }
 }

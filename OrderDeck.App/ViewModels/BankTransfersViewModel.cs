@@ -28,6 +28,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
 
     private bool _active;
     private Scope? _scope;
+    private long _selectionGeneration;
     private CancellationTokenSource? _read;
     private long? _lastStarted;
     private string? _nextCursor;
@@ -43,6 +44,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     }
 
     public ReadOnlyObservableCollection<BankTransferItem> Rows { get; }
+    internal Func<BankTransferItem, BankStateObservation, Func<bool>, Task>? ShowDetailsAsync { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(LaneTitle), nameof(ShowsUnmatchedLanes))]
@@ -128,6 +130,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             || (!bank.Enabled && lane != BankTransferLane.Approved))
             return Task.CompletedTask;
 
+        _selectionGeneration++;
         Lane = lane;
         ClearRows();
         return ReadAsync(observation, append: false, ct);
@@ -147,6 +150,20 @@ public sealed partial class BankTransfersViewModel : ObservableObject
         _active && CanLoadNextPage && GetCurrentLaneObservation() is { } observation
             ? ReadAsync(observation, append: true, ct)
             : Task.CompletedTask;
+
+    [RelayCommand]
+    private Task OpenDetailsAsync(BankTransferItem? row)
+    {
+        if (!_active || row is null || !_rows.Contains(row) || ShowDetailsAsync is not { } show
+            || GetCurrentLaneObservation() is not { } observation)
+            return Task.CompletedTask;
+
+        var lane = Lane;
+        var scope = new Scope(observation);
+        var generation = _selectionGeneration;
+        return show(row, observation, () => _active && Lane == lane && _scope == scope
+            && _selectionGeneration == generation);
+    }
 
     private BankStateObservation? GetVerifiedObservation() =>
         _getObservation() is { Bank: { WpfScopeVerified: true } } observation ? observation : null;
@@ -207,6 +224,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     private void ResetScope()
     {
         CancelRead();
+        _selectionGeneration++;
         _scope = null;
         _lastStarted = null;
         IsLoading = false;

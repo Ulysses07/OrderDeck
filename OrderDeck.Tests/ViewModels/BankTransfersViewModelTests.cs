@@ -100,6 +100,37 @@ public sealed class BankTransfersViewModelTests
     }
 
     [Fact]
+    public async Task Acik_ayrintinin_satiri_liste_yenilemesinde_degismez_yeni_sekme_oturumuna_tasinmaz()
+    {
+        var fixture = new Fixture();
+        var row = Item();
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        BankTransferItem? opened = null;
+        Func<bool>? isCurrent = null;
+        fixture.ViewModel.ShowDetailsAsync = (selected, _, check) =>
+        {
+            opened = selected;
+            isCurrent = check;
+            return Task.CompletedTask;
+        };
+
+        await fixture.ViewModel.ActivateAsync();
+        await fixture.ViewModel.OpenDetailsCommand.ExecuteAsync(row);
+        opened.Should().BeSameAs(row);
+        isCurrent.Should().NotBeNull();
+        isCurrent!().Should().BeTrue();
+
+        fixture.Reply = _ => Task.FromResult(Page(null, row with { DecisionRevision = row.DecisionRevision + 1 }));
+        await fixture.ViewModel.RefreshAsync();
+        isCurrent().Should().BeTrue();
+        opened!.DecisionRevision.Should().Be(1);
+
+        fixture.ViewModel.Deactivate();
+        await fixture.ViewModel.ActivateAsync();
+        isCurrent().Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Basarisiz_okuma_bos_liste_gostermez()
     {
         var fixture = new Fixture();

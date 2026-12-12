@@ -820,9 +820,7 @@ public sealed class AppHost : IDisposable
             var bankState = sp.GetRequiredService<Services.Sync.IBankStateSource>();
             var licenseApi = sp.GetRequiredService<LicenseApiClient>();
             return new ViewModels.GelenOdemelerViewModel(sp.GetRequiredService<ViewModels.DekontEkleViewModel>(),
-                () => bankState.CurrentBankState,
-                (scope, state, cursor, ct) => licenseApi.GetBankTransfersAsync(
-                    scope.LicenseId, state, cursor, ct, scope.AuthGeneration));
+                () => bankState.CurrentBankState, licenseApi);
         });
         services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>
             () => sp.GetRequiredService<ViewModels.GelenOdemelerViewModel>());

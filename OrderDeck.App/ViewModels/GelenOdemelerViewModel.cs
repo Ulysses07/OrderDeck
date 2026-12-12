@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
@@ -12,6 +13,8 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     private BankScope? _scope;
     private bool _scopeChanged;
     private bool _drawerShown;
+    private readonly LicenseApiClient? _bankApi;
+    private readonly Func<BankStateObservation?>? _getCurrentObservation;
     private int _selectedTabIndex = ElleGirTab;
 
     private sealed record BankScope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
@@ -24,12 +27,32 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         Func<BankStateObservation, string, string?, CancellationToken, Task<BankApiResult<BankTransferPage>>> getPage)
         : this(manualEntry)
     {
+        _getCurrentObservation = getCurrentObservation;
         BankTransfers = new BankTransfersViewModel(() =>
         {
             var current = getCurrentObservation();
             return BankState is not null && current is not null && !_scopeChanged
                 && _scope == ScopeOf(current) ? current : null;
         }, getPage);
+    }
+
+    internal GelenOdemelerViewModel(DekontEkleViewModel manualEntry, Func<BankStateObservation?> getCurrentObservation,
+        LicenseApiClient bankApi)
+        : this(manualEntry, getCurrentObservation, (scope, state, cursor, ct) =>
+            bankApi.GetBankTransfersAsync(scope.LicenseId, state, cursor, ct, scope.AuthGeneration))
+    {
+        _bankApi = bankApi;
+    }
+
+    internal BankTransferDecisionViewModel? CreateDecision(BankTransferItem row, BankStateObservation scope,
+        Func<bool> isSelectionCurrent, Action<Guid> openCustomer)
+    {
+        if (_bankApi is not { } api || _getCurrentObservation is not { } getCurrent) return null;
+        return new BankTransferDecisionViewModel(row, scope, getCurrent, isSelectionCurrent,
+            (current, id, customer, ct) => api.GetBankRequestsAsync(
+                current.LicenseId, id, customer, ct, current.AuthGeneration),
+            (current, query, ct) => api.SearchBankCustomersAsync(current.LicenseId, query, ct, current.AuthGeneration),
+            openCustomer);
     }
 
     public BankStateObservation? BankState { get; private set; }
