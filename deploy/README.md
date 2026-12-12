@@ -828,6 +828,44 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > Pencere sayımı (salt okunur, S3c yeniden yayınlanmadan önce koşulur):
 > `SELECT Action, COUNT(*) FROM BankDecisionEvents WHERE CreatedAt >= '<geri alma anı>' AND Action IN ('Evaluated', 'Reevaluated', 'Confirmed') GROUP BY Action`
 
+> **UYARI — Banka Faz 2 S4 tabanı (saklama, silme ve karar kilidi, spec
+> 2026-10-10 §2.5, §12, §15).** Göç yok. Otomatik geri alma (yukarıdaki
+> workflow) S3c imajını çalıştırır.
+>
+> **Geri almadan önce:** bir lisansta sorular açıksa
+> (`SELECT Id FROM Licenses WHERE BankQuestionsEnabled = 1`) önce her biri
+> için:
+> `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions disable --license <id> --apply`
+> S3c imajında silme kilidi ve kilit altı kapı yok; açık lisansta silme ile
+> karar yazımı yeniden yarışır.
+>
+> Pencerede S3c imajı:
+> - `DecisionLayerReady` false: yeni `enable --apply` reddedilir.
+> - Saklama IBAN durumu ve olay silmez; S4 yeniden yayınlanınca ilk koşu
+>   yakalar.
+> - "Kaldır ve sil", hizmet sonu ve hesap reddi IBAN durumunu silmez.
+> - Shopper silmesi ve IBAN talebi eski dar aramayla koşar; olayların kişi
+>   alanını boşaltmaz.
+> - Birleştirici geçici kopyanın bağını yeniden taşır.
+> - Yayıncı silmesi ödemesiz tahsisi silmez ve imha kaydına yazmaz;
+>   `Licenses`'a FK yok, lisans silinince satır yetim kalır (bugün satır yok,
+>   ilk yazan S5).
+> - Olayların `proposed` anahtarını S3c imajının ölçümü okumaz; boşaltılmış
+>   olayı önerisiz sayar.
+>
+> Pencere sayımı (salt okunur, S4 yeniden yayınlanmadan önce koşulur):
+> - pencerede eski dar aramayla koşan silmeler:
+>   `SELECT COUNT(*) FROM DataDestructionRecords WHERE OccurredAt >= '<geri alma anı>' AND [Trigger] IN ('shopper-purge','customer-purge','subject-request','admin-remove','service-end','account-rejected')`
+> - yetim ödemesiz tahsis:
+>   `SELECT COUNT(*) FROM PaymentExpectationAllocations a WHERE a.PaymentId IS NULL AND NOT EXISTS (SELECT 1 FROM Licenses l WHERE l.Id = a.LicenseId)`
+> - süresi dolmuş, bağı kalmamış IBAN durumu (S4'ün ilk saklama koşusu
+>   siler; bağı yaşayan özetin satırını S4 de silmez):
+>   `SELECT COUNT(*) FROM BankIbanStates s WHERE s.LastTransferAt < DATEADD(month, -12, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM CustomerIbanMemories m WHERE m.LicenseId = s.LicenseId AND m.IbanHash = s.IbanHash)`
+>
+> S3a ve S3b bloklarındaki "karar katmanı bu sürümde kapalı" cümleleri yalnız
+> o imajlar için geçerlidir; S4'ten o imajlara dönülürse açılmış lisans açık
+> kalır.
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık

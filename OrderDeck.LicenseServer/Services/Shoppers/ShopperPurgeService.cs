@@ -470,7 +470,7 @@ public sealed class ShopperPurgeService
         //       eşleştirici ona öneri ve kullanıcı adı kanıtı yazmaz ("excluded:{neden}"). Açıklaması yalnız silinen bir bağın
         //       özetinden geliyorsa burada gider, yoksa eşleşmeyen açıklamanın saklamasıyla (BankDataRetentionJob 3. adım,
         //       30. gün). S2b'den önce TL dışı havale kullanıcı adı önerisi alır ve burada bulunurdu; K-7'nin anlıklığını oraya
-        //       genişletmek sahip kararıdır (S2b planı, PR gövdesi). S4'te de kalır (S4 planı Karar 8: prod'da yalnız TL var).
+        //       genişletmek sahip kararıdır (S2b planı, PR gövdesi). S4'ten sonra da böyledir (S4 planı Karar 8: prod'da yalnız TL var).
         //     Projeksiyon anahtarları (adım 0; tasarım §2.5, §12): bağlantının Id'si (K) birleştirmeden sonra kopyada
         //     kalmış olabilir ve S2b göçü kopyadaki bağı onu gösteren kararla birlikte asıl kayda (C) taşır. Yalnız K ile
         //     aransaydı kişinin asıl kaydı silinmez, taşınan bağ ve karar bulunmazdı. Her bağlantı için {K} ∪ {C}; C,

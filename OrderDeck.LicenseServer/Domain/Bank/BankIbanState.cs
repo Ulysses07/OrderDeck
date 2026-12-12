@@ -2,8 +2,9 @@ namespace OrderDeck.LicenseServer.Domain.Bank;
 
 /// <summary>
 /// Bir IBAN'ın karar durumu (banka havalesi spec'i 2026-10-10 §2.5): lisans ve özet başına tek satır. Kişiye bağ taşımaz,
-/// ama özet kişisel veri sayılır: o IBAN'dan son havaleden (<see cref="LastTransferAt"/>) 12 ay sonra silinir (S4).
-/// S2a'da hiçbir kod okumaz ve yazmaz.
+/// ama özet kişisel veri sayılır: saklama işi o IBAN'dan son havaleden (<see cref="LastTransferAt"/>) 12 ay sonra siler
+/// (lisansta o özetin bağı yaşıyorsa bağla birlikte gider; S4 planı Karar 13). IBAN talebi, "Kaldır ve sil", hizmet sonu ve
+/// hesap reddi de siler; her silme imha kaydı yazar (S4). Yalnız karar katmanı yazar.
 /// </summary>
 public sealed class BankIbanState
 {
