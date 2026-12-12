@@ -174,11 +174,21 @@ public static class PaymentShipmentSteps
     public static async Task<bool> RecipientPaysQuestionAsync(LicenseDbContext db, Guid licenseId, PersonExpectations person,
         IReadOnlyList<AllocationUnit> units, LicenseShippingSettingsStore.Snapshot settings, CancellationToken ct)
     {
-        var members = person.Person.Members.ToList();
-        var personRecipientPays = await db.WpfCustomerProjections.AsNoTracking()
-            .AnyAsync(p => p.LicenseId == licenseId && members.Contains(p.Id) && p.RecipientPaysActive, ct);
+        var personRecipientPays = await HasActiveRecipientPaysAsync(db, licenseId, person.Person.Members, ct);
         return PaymentShipmentStepRules.RecipientPaysQuestion(personRecipientPays,
             settings.FreeShippingThreshold, settings.Fee, units.Select(u => person.Facts[u.Representative]).ToList());
+    }
+
+    /// <summary>Alıcı ödemeli bayrağı açık, silinmemiş bir asıl üye var mı?</summary>
+    internal static Task<bool> HasActiveRecipientPaysAsync(LicenseDbContext db, Guid licenseId,
+        IReadOnlyCollection<Guid> members, CancellationToken ct)
+    {
+        if (members.Count == 0) return Task.FromResult(false);
+
+        var ids = members.ToList();
+        return db.WpfCustomerProjections.AsNoTracking()
+            .AnyAsync(p => p.LicenseId == licenseId && ids.Contains(p.Id)
+                && p.PurgedAt == null && p.RecipientPaysActive, ct);
     }
 
     /// <summary>

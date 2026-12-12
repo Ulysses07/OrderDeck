@@ -64,7 +64,15 @@ public sealed record SalesStateDto(
     int ForceEndSilenceMinutes,
     IReadOnlyList<LegacyMachineDto>? LegacyMachines,
     [property: JsonConverter(typeof(SalesStateBankCountConverter))] BankCountDto? Bank = null,
-    bool SupportsShipmentSubset = false);
+    bool SupportsShipmentSubset = false,
+    bool SupportsManualShipmentCandidateProof = false);
+
+/// <summary>Elle gir seçicisindeki yerel siparişleri doğrulayan salt okunur sunucu görüntüsü.</summary>
+public sealed record ManualShipmentCandidatesDto(
+    IReadOnlyList<ManualShipmentCandidateDto> Orders, bool CanSuggestSelection = false);
+
+/// <param name="PaidRequest">İsteğin kapanışı sipariş düzeyinde doğrulandıysa true. Kanıt eksikse null.</param>
+public sealed record ManualShipmentCandidateDto(Guid OrderId, int Version, Guid SessionId, bool? PaidRequest);
 
 // Sayaç bağımsız bir gözlemdir. Şeması bozulursa satış durumu yine geçerlidir.
 internal sealed class SalesStateBankCountConverter : JsonConverter<BankCountDto>

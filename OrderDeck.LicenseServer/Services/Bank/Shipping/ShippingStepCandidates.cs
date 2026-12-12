@@ -157,9 +157,7 @@ public sealed class ShippingStepCandidates(
     internal async Task<ShippingRulesDto> ShippingOfAsync(Guid licenseId, IReadOnlyCollection<Guid> members, CancellationToken ct)
     {
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, licenseId, ct);
-        var ids = members.ToList();
-        var recipientPays = ids.Count > 0 && await db.WpfCustomerProjections.AsNoTracking()
-            .AnyAsync(p => p.LicenseId == licenseId && ids.Contains(p.Id) && p.RecipientPaysActive, ct);
+        var recipientPays = await PaymentShipmentSteps.HasActiveRecipientPaysAsync(db, licenseId, members, ct);
         return new ShippingRulesDto(settings.FreeShippingThreshold, settings.Fee, recipientPays);
     }
 
@@ -280,12 +278,7 @@ public sealed class ShippingStepCandidates(
         CancellationToken ct)
     {
         var read = await expectations.ReadAsync(licenseId, canonical, 0m, now, ct);
-        var rowOf = read.Allocation.ToDictionary(r => r.RecordId);
-        var newest = new Dictionary<Guid, AllocationRow>();
-        foreach (var facts in read.Facts.Values.OrderBy(f => f.Record.StartedAt).ThenBy(f => f.Record.Id))
-            if (rowOf.TryGetValue(facts.Record.Id, out var row))
-                foreach (var line in facts.Record.Orders)
-                    newest[line.OrderId] = row;
+        var (rowOf, newest) = RequestRows(read);
 
         var allocated = await db.PaymentExpectationAllocations.AsNoTracking()
             .Where(a => a.LicenseId == licenseId && a.PaymentId == paymentId && a.ReversedAt == null)
@@ -304,6 +297,22 @@ public sealed class ShippingStepCandidates(
             .ToHashSet(StringComparer.Ordinal);
         return new RecordMarks(newest, units);
     }
+
+    /// <summary>Kargo seçicilerinde ortak kanıt: kayıt ve siparişi kapsayan en yeni değerlendirilen kaydın tahsis satırı.</summary>
+    internal static (IReadOnlyDictionary<Guid, AllocationRow> ByRecord, IReadOnlyDictionary<Guid, AllocationRow> ByOrder)
+        RequestRows(PersonExpectations read)
+    {
+        var byRecord = read.Allocation.ToDictionary(r => r.RecordId);
+        var byOrder = new Dictionary<Guid, AllocationRow>();
+        foreach (var facts in read.Facts.Values.OrderBy(f => f.Record.StartedAt).ThenBy(f => f.Record.Id))
+            if (byRecord.TryGetValue(facts.Record.Id, out var row))
+                foreach (var line in facts.Record.Orders)
+                    byOrder[line.OrderId] = row;
+        return (byRecord, byOrder);
+    }
+
+    internal static bool? IsPaidRequest(AllocationRow? row) =>
+        row?.Remaining is { } remaining ? remaining <= 0m : null;
 
     /// <summary>Tel (sınıf özeti, "Tel"): adaylar, yayınlar, ön işaret ve işaretsiz bilgi.</summary>
     private static ShippingCandidatesDto Wire(PaymentShipmentStep step, Loaded loaded, decimal payment, ShippingRulesDto shipping)
@@ -364,7 +373,7 @@ public sealed class ShippingStepCandidates(
         /// <summary>Siparişin <c>paidRequest</c>'i ve <c>unallocatedRequest</c>'i (sınıf özeti, "İşaretler").</summary>
         public (bool Paid, bool Unallocated) Of(Guid orderId, bool inRequest) =>
             Newest.TryGetValue(orderId, out var row)
-                ? (!inRequest && row.Remaining <= 0m, row.Remaining is not <= 0m && !AllocatedUnits.Contains(row.UnitKey))
+                ? (!inRequest && IsPaidRequest(row) == true, row.Remaining is not <= 0m && !AllocatedUnits.Contains(row.UnitKey))
                 : (false, false);
     }
 }

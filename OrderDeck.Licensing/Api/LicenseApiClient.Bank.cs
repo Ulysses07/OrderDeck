@@ -72,6 +72,19 @@ public sealed partial class LicenseApiClient
     private static bool HasNoNulls<T>(IReadOnlyList<T> items) where T : class =>
         items.All(item => item is not null);
 
+    public Task<BankApiResult<ManualShipmentCandidatesDto>> GetManualShipmentCandidateProofAsync(
+        Guid licenseId, Guid replicaId, long authGeneration, string customerId, CancellationToken ct)
+    {
+        var path = $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates"
+            + $"?customerId={Uri.EscapeDataString(customerId)}&replicaId={replicaId:D}";
+        return SendBankAsync<ManualShipmentCandidatesDto>(licenseId, HttpMethod.Get, path, ct,
+            isValid: value => value.Orders is { } orders
+                && orders.All(row => row is not null && row.OrderId != Guid.Empty
+                    && row.SessionId != Guid.Empty && row.Version >= 0)
+                && orders.Select(row => row.OrderId).Distinct().Count() == orders.Count,
+            expectedAuthGeneration: authGeneration);
+    }
+
     // Bir 401 sonrasında aynı gövde baytları (gelecekteki requestId dahil) ve lisans tekrar kullanılır.
     private async Task<BankApiResult<T>> SendBankAsync<T>(
         Guid licenseId, HttpMethod method, string path, CancellationToken ct,

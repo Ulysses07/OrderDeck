@@ -274,6 +274,32 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
         }
     }
 
+    [Fact]
+    public async Task RecipientPays_yalniz_silinmis_uyede_aciksa_soru_dogmaz()
+    {
+        var (tenant, license) = await EnabledLicenseAsync();
+        var now = DateTimeOffset.UtcNow;
+        await SetShippingAsync(license, 500m, 80m);
+        var (live, purged) = await GroupedPersonAsync(license);
+        await SetRecipientPaysAsync(purged);
+        await WithDbAsync(async db =>
+        {
+            var projection = await db.WpfCustomerProjections.SingleAsync(p => p.Id == purged);
+            projection.MarkPurged(now);
+            await db.SaveChangesAsync();
+        });
+        var stream = await AddStreamAsync(license, now.AddHours(-6));
+        var order = await AddOrderAsync(license, live, stream, 100m);
+        var record = await AddRequestAsync(license, live, SessionScope(stream), [order], now.AddHours(-5),
+            fee: 0m, members: [live, purged]);
+        var tx = await AddTransferAsync(license, now.AddHours(-1), 100m);
+
+        await ConfirmOkAsync(tenant.Client, tx.Id, ConfirmBody(live, 1, [new RecordToken(record, 1)]));
+
+        var step = (await StepsAsync((await PaymentOfAsync(tx.Id)).Id)).Should().ContainSingle().Subject;
+        (step.State, step.Reason).Should().Be((PaymentShipmentStepState.Waiting, null));
+    }
+
     /// <summary>
     /// "Bu dekontu onayla" düz "Evet"in doğum kuralıyla, dekontun Id'siyle (§4.4, Karar 5): 3×100 + 80'lik istekte bir iptal (etkin
     /// 280); bekleyen aday dekont 280 ⇒ dekontun nedensiz <c>Waiting</c> adımı, olay küçülmeyi yazar; 200 ⇒ dekontun

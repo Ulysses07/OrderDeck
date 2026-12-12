@@ -1,0 +1,268 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
+using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+
+namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
+
+public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task Aday_ucu_yalniz_kendi_canli_ve_devredilmis_siparisleri_surumleriyle_okur()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var seenAt = DateTimeOffset.UtcNow.AddHours(-1);
+        await kit.SeedReplicaAsync(kit.ReplicaId, seenAt);
+        var customerId = Guid.NewGuid();
+        var customer = customerId.ToString("N");
+        var own = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
+        var other = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live);
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var live = await RunnerSeed.OrderAsync(kit, own, customer, 100m, o => o.SyncVersion = 7);
+        var handedOver = await RunnerSeed.OrderAsync(kit, released, customer, 200m, o => o.IsShippingFee = true);
+        await RunnerSeed.OrderAsync(kit, other, customer, 300m);
+        await RunnerSeed.OrderAsync(kit, released, customer, 400m, o => o.OriginReplicaId = null);
+        await RunnerSeed.OrderAsync(kit, null, customer, 500m);
+        await RunnerSeed.OrderAsync(kit, own, customer, 600m, o => o.CancelledAt = seenAt);
+        await RunnerSeed.OrderAsync(kit, own, customer, 700m, o => o.IsTentativeBackup = true);
+        await RunnerSeed.OrderAsync(kit, own, customer, 800m, o => o.ShipmentId = Guid.NewGuid());
+        await RunnerSeed.OrderAsync(kit, own, RunnerSeed.NewCustomer(), 900m);
+
+        using var response = await kit.Client.GetAsync(Url(kit.LicenseId, customerId, kit.ReplicaId));
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+        json.EnumerateObject().Select(p => p.Name).Should().Equal("orders", "canSuggestSelection");
+        var orders = json.GetProperty("orders").EnumerateArray().ToDictionary(o => o.GetProperty("orderId").GetGuid());
+        orders.Keys.Should().BeEquivalentTo([live.Id, handedOver.Id]);
+        orders[live.Id].GetProperty("version").GetInt32().Should().Be(7);
+        orders[live.Id].GetProperty("sessionId").GetGuid().Should().Be(own);
+        orders[handedOver.Id].GetProperty("sessionId").GetGuid().Should().Be(released);
+        orders[live.Id].EnumerateObject().Select(p => p.Name)
+            .Should().BeEquivalentTo(["orderId", "version", "sessionId", "paidRequest"]);
+        orders.Values.Should().OnlyContain(o => o.GetProperty("paidRequest").ValueKind == JsonValueKind.False,
+            "bu müşterinin ilk isteğinden önceki siparişler ön işarete uygun");
+        (await kit.ReadDbAsync(db => db.WpfReplicas.Where(r => r.LicenseId == kit.LicenseId).Select(r => r.LastSeenAt)
+            .SingleAsync())).Should().Be(seenAt);
+        (await kit.ReadDbAsync(db => db.SalesCommandLogs.CountAsync(r => r.LicenseId == kit.LicenseId))).Should().Be(0);
+        (await kit.OrderAsync(live.Id)).ShipmentId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Eski_ham_musteri_anahtari_baglanabilir_adaylari_odeme_kaniti_olmadan_dondurur()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var customer = $"Yerel/Alıcı+{Guid.NewGuid():N}";
+        var session = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
+        var eligible = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        await RunnerSeed.OrderAsync(kit, session, customer, 200m, o => o.OriginReplicaId = null);
+
+        var json = await kit.Client.GetFromJsonAsync<JsonElement>(Url(kit.LicenseId, customer, kit.ReplicaId));
+        var orders = json.GetProperty("orders").EnumerateArray();
+        var row = orders.Should().ContainSingle().Subject;
+        row.GetProperty("orderId").GetGuid().Should().Be(eligible.Id);
+        row.GetProperty("version").GetInt32().Should().Be(eligible.SyncVersion);
+        row.GetProperty("sessionId").GetGuid().Should().Be(session);
+        row.GetProperty("paidRequest").ValueKind.Should().Be(JsonValueKind.Null);
+        json.GetProperty("canSuggestSelection").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Oneri_icin_kisinin_asillari_ve_kopyalarindaki_butun_bagsizlar_aday_olmali()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var canonical = Guid.NewGuid();
+        var member = Guid.NewGuid();
+        var alias = Guid.NewGuid();
+        await kit.SeedProjectionAsync(canonical);
+        await kit.SeedProjectionAsync(member);
+        await kit.SeedProjectionAsync(alias, mergedInto: member);
+        await kit.WithDbAsync(async db =>
+        {
+            var group = Guid.NewGuid().ToString("N");
+            var primary = await db.WpfCustomerProjections.SingleAsync(p => p.Id == canonical);
+            var linked = await db.WpfCustomerProjections.SingleAsync(p => p.Id == member);
+            primary.GroupId = linked.GroupId = group;
+            linked.Platform = "tiktok";
+        });
+        var customer = canonical.ToString("N");
+        var live = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
+        await RunnerSeed.OrderAsync(kit, live, customer, 100m);
+        var url = Url(kit.LicenseId, canonical, kit.ReplicaId);
+        await SuggestionAsync(true, "kişinin bütün bağsızları aday");
+
+        var legacy = await RunnerSeed.OrderAsync(kit, live, customer, 100m, o => o.OriginReplicaId = null);
+        await SuggestionAsync(false, "aynı satırda kaynağı bilinmeyen bağsız sipariş var");
+        await CancelAsync(legacy.Id);
+
+        var handingOver = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.HandingOver);
+        await RunnerSeed.OrderAsync(kit, handingOver, customer, 100m);
+        await SuggestionAsync(false, "başka kopyanın yayını henüz devredilmedi");
+        await kit.WithDbAsync(async db => (await db.StreamSessions.SingleAsync(s => s.Id == handingOver)).ReleasedAt = now);
+        await SuggestionAsync(true, "devirden sonra ikinci sipariş de aday");
+
+        var otherPlatform = await RunnerSeed.OrderAsync(kit, live, member.ToString("N"), 100m, o => o.Platform = "tiktok");
+        await SuggestionAsync(false, "öbür platformun asıl müşteri satırında bağsız sipariş var");
+        await CancelAsync(otherPlatform.Id);
+
+        var aliasOrder = await RunnerSeed.OrderAsync(kit, live, alias.ToString("N"), 100m);
+        await SuggestionAsync(false, "öbür asıl kaydın kopyasındaki bağsız sipariş de kapsama girer");
+        await CancelAsync(aliasOrder.Id);
+        await SuggestionAsync(true, "iptal edilen siparişler öneriyi engellemez");
+
+        async Task SuggestionAsync(bool expected, string because)
+        {
+            var json = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+            json.GetProperty("canSuggestSelection").GetBoolean().Should().Be(expected, because);
+        }
+
+        Task CancelAsync(Guid id) => kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == id)).CancelledAt = now);
+    }
+
+    [Fact]
+    public async Task Tahsis_ve_tam_bakiye_kapanisi_siparise_islenir_geri_alma_kalani_acar()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var canonical = Guid.NewGuid();
+        var copy = Guid.NewGuid();
+        await kit.SeedProjectionAsync(canonical);
+        await kit.SeedProjectionAsync(copy, mergedInto: canonical);
+        var customer = canonical.ToString("N");
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var balanceSession = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var allocated = await RunnerSeed.OrderAsync(kit, released, customer, 100m);
+        var balancePaid = await RunnerSeed.OrderAsync(kit, balanceSession, customer, 100m);
+        var neverRequested = await RunnerSeed.OrderAsync(kit, balanceSession, customer, 200m);
+        var allocationRecord = await RunnerSeed.RequestAsync(kit, customer, released, [allocated], 0m, now.AddHours(-5));
+        var balanceRecord = await RunnerSeed.RequestAsync(kit, customer, balanceSession, [balancePaid], 0m, now.AddHours(-5));
+        await kit.WithDbAsync(async db =>
+        {
+            var record = await db.PaymentRequestRecords.SingleAsync(r => r.Id == balanceRecord);
+            (record.AppliedAmount, record.NetAmount, record.FullyFromBalance) = (100m, 0m, true);
+        });
+        var payment = await RunnerSeed.PaymentAsync(kit, 100m);
+        await RunnerSeed.AllocateAsync(kit, payment, allocationRecord, 100m, now.AddHours(-3));
+        var url = Url(kit.LicenseId, copy, kit.ReplicaId);
+
+        var first = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        Mark(first, allocated.Id).GetBoolean().Should().BeTrue();
+        Mark(first, balancePaid.Id).GetBoolean().Should().BeTrue();
+        Mark(first, neverRequested.Id).GetBoolean().Should().BeFalse();
+
+        await kit.WithDbAsync(async db =>
+            (await db.PaymentExpectationAllocations.SingleAsync(a => a.ExpectationId == allocationRecord)).ReversedAt = now);
+
+        var second = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        Mark(second, allocated.Id).GetBoolean().Should().BeFalse();
+        Mark(second, balancePaid.Id).GetBoolean().Should().BeTrue();
+        (await kit.OrderAsync(allocated.Id)).SyncVersion.Should().Be(allocated.SyncVersion);
+    }
+
+    [Fact]
+    public async Task Okuma_tavani_disindaki_gecmis_istek_bos_kanit_yeni_siparis_false_doner()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var customerId = Guid.NewGuid();
+        var customer = customerId.ToString("N");
+        var session = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var old = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var neverRequested = await RunnerSeed.OrderAsync(kit, session, customer, 200m);
+        await RunnerSeed.RequestAsync(kit, customer, session, [old], 0m, now.AddYears(-1));
+        var payment = await RunnerSeed.PaymentAsync(kit, 200m);
+        await RunnerSeed.StepAsync(kit, payment, customer, [new RunnerSeed.Row(neverRequested.Id, 200m)]);
+        var url = Url(kit.LicenseId, customerId, kit.ReplicaId);
+
+        var first = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        Mark(first, old.Id).GetBoolean().Should().BeFalse("eski kayıt okuma kapsamındayken kalan biliniyor");
+
+        for (var i = 0; i < PaymentExpectationReader.MaxScopes; i++)
+        {
+            var newerSession = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+            await RunnerSeed.RequestAsync(kit, customer, newerSession, [], 0m, now.AddMinutes(-60 - i));
+        }
+
+        var capped = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        Mark(capped, old.Id).ValueKind.Should().Be(JsonValueKind.Null, "kayıt var fakat süresi dolmuş kapsam okuma tavanının dışında");
+        Mark(capped, neverRequested.Id).GetBoolean().Should().BeFalse("bekleyen kargo adımı bir ödeme isteği kaydı değildir");
+    }
+
+    [Fact]
+    public async Task Lisans_ve_kopya_yalitimi_bos_yanit_ve_state_yetenegi()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var other = await SalesCommandTestKit.CreateAsync(factory);
+        var off = await kit.SecondLicenseAsync(SalesSyncMode.Off);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        await other.SeedReplicaAsync(other.ReplicaId, now);
+        await off.SeedReplicaAsync(off.ReplicaId, now);
+        var customer = Guid.NewGuid();
+        var otherSession = await other.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        await RunnerSeed.OrderAsync(other, otherSession, customer.ToString("N"), 100m);
+
+        var empty = await kit.Client.GetFromJsonAsync<JsonElement>(Url(kit.LicenseId, customer, kit.ReplicaId));
+        empty.GetProperty("orders").GetArrayLength().Should().Be(0);
+        await RejectAsync(Url(other.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
+        await RejectAsync(Url(kit.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
+        await RejectAsync(Url(kit.LicenseId, customer, Guid.NewGuid()), HttpStatusCode.NotFound);
+        await RejectAsync(Url(kit.LicenseId, " ", kit.ReplicaId), HttpStatusCode.BadRequest, "invalid-request");
+        await RejectAsync(Url(kit.LicenseId, new string('x', AttachShipmentCommandHandler.MaxCustomerIdLength + 1), kit.ReplicaId),
+            HttpStatusCode.BadRequest, "invalid-request");
+        await RejectAsync(Url(kit.LicenseId, customer, Guid.Empty), HttpStatusCode.BadRequest, "invalid-request");
+        await RejectAsync(Url(off.LicenseId, customer, off.ReplicaId), HttpStatusCode.Conflict, "mode-off");
+
+        var state = await kit.Client.GetFromJsonAsync<JsonElement>($"/api/v1/licenses/{kit.LicenseId:D}/sales/state");
+        state.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
+        state.GetProperty("supportsManualShipmentCandidateProof").GetBoolean().Should().BeTrue();
+        await RejectAsync($"/api/v1/licenses/{other.LicenseId:D}/sales/state", HttpStatusCode.NotFound);
+        (await kit.ReadDbAsync(db => db.WpfReplicas.CountAsync(r => r.LicenseId == kit.LicenseId))).Should().Be(1);
+
+        async Task RejectAsync(string url, HttpStatusCode status, string? title = null)
+        {
+            using var response = await kit.Client.GetAsync(url);
+            response.StatusCode.Should().Be(status);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+            json.TryGetProperty("orders", out _).Should().BeFalse();
+            json.TryGetProperty("supportsManualShipmentCandidateProof", out _).Should().BeFalse();
+            if (title is not null) json.GetProperty("title").GetString().Should().Be(title);
+        }
+    }
+
+    [Fact]
+    public async Task Tavan_asildiginda_kismi_aday_listesi_donmez()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        await kit.SeedReplicaAsync(kit.ReplicaId, DateTimeOffset.UtcNow);
+        var customer = Guid.NewGuid();
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        await kit.SeedOrdersAsync(released, SalesCommandService.MaxSetOrders + 1, o => o.CustomerId = customer.ToString("N"));
+
+        using var response = await kit.Client.GetAsync(Url(kit.LicenseId, customer, kit.ReplicaId));
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+        json.GetProperty("title").GetString().Should().Be("too-many-candidates");
+        json.TryGetProperty("orders", out _).Should().BeFalse();
+    }
+
+    private static JsonElement Mark(JsonElement response, Guid orderId) => response.GetProperty("orders").EnumerateArray()
+        .Single(o => o.GetProperty("orderId").GetGuid() == orderId).GetProperty("paidRequest");
+
+    private static string Url(Guid licenseId, Guid customerId, Guid replicaId) =>
+        Url(licenseId, customerId.ToString("N"), replicaId);
+
+    private static string Url(Guid licenseId, string customerId, Guid replicaId) =>
+        $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates?customerId={Uri.EscapeDataString(customerId)}&replicaId={replicaId:D}";
+}
