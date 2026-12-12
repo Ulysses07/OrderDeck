@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -17,6 +19,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <para>Talep bir kez kapanır: <see cref="BankSubjectRequest.ClosedAt"/> eşzamanlılık jetonudur. Aynı anda iki silme ya da
 /// kapatma (çift tık, iki yönetici) olursa ikincisi <see cref="ClosedMessage"/> alır; sonucu ve imha kayıtlarını ikinci kez
 /// yazmaz.</para>
+/// <para>Silme (<see cref="EraseAsync"/>) ilişkisel sağlayıcıda açık işlemde ve lisansın banka karar kilidini özel alarak koşar
+/// (S4 planı Görev 9, Karar 2): silme ile karar yazımı sıraya girer. Kilit alınamazsa
+/// <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey silinmez.</para>
 /// </summary>
 public sealed class BankSubjectRequestService
 {
@@ -72,8 +77,18 @@ public sealed class BankSubjectRequestService
         int BankApprovals, int IbanStates, int DecisionEvents);
 
     private readonly LicenseDbContext _db;
+    private readonly ILogger<BankSubjectRequestService> _log;
 
-    public BankSubjectRequestService(LicenseDbContext db) => _db = db;
+    public BankSubjectRequestService(LicenseDbContext db, ILogger<BankSubjectRequestService>? log = null)
+    {
+        _db = db;
+        _log = log ?? NullLogger<BankSubjectRequestService>.Instance;
+    }
+
+    /// <summary>Silmenin lisans karar kilidini özel alırken bekleme sınırı (S4 planı Görev 9, Karar 2;
+    /// <see cref="BankDecisionExclusiveLock"/>); aşılırsa <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey silinmez.
+    /// Testler kısaltır.</summary>
+    public TimeSpan DecisionLockTimeout { get; set; } = BankDecisionExclusiveLock.DefaultTimeout;
 
     /// <summary>Talebi açar. IBAN yalnız geçerliyse özetlenir (<see cref="BankHasher.HashIban"/>; maskeli ya da kısaltılmış değer
     /// reddedilir), düz saklanmaz. <paramref name="receivedOnTr"/>: talebin OrderDeck'e ulaştığı TR günü (son tarih ondan 30 gün);
@@ -269,7 +284,22 @@ public sealed class BankSubjectRequestService
     /// (eşleşme ya da IBAN durumu jetonu, arada silinen hareket, hafıza, IBAN durumu, olay ya da budanan denetim satırı, talebi
     /// kapatan başka bir istek) çakışırsa bir kez
     /// baştan yeniden denenir; ikinci çakışmada izleyici boşalır, <see cref="EraseConflictMessage"/> fırlar (tek kayıt: hiçbir şey
-    /// silinmedi).</summary>
+    /// silinmedi).
+    /// <para><b>Karar kilidi</b> (S4 planı Görev 9, Karar 2; tasarım §15 S4 satırı, S3a planı Karar 20): talebin okunması ve
+    /// denetimlerinden sonra DB evresi ilişkisel sağlayıcıda açık işlemde koşar ve lisansın karar kilidini
+    /// (<see cref="BankDecisionAppLock"/>) ÖZEL alır (<see cref="BankDecisionExclusiveLock"/>, en çok
+    /// <see cref="DecisionLockTimeout"/>); bütün satır okumaları kilitten SONRA. Karar yazarları aynı kaynağı paylaşımlı alır:
+    /// uçuştaki değerlendirme ya da "Evet" biter ve silme onun satırını, bağını, IBAN durumunu ve olayını görür; sonraki yazar
+    /// kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (silinmiş bağ, boş açıklama, artmış revizyon).
+    /// Talep kilitten önce izlenerek okunur: arada başka bir silme talebi kapattıysa kayıt <c>ClosedAt</c> jetonunda düşer, baştan
+    /// deneme <see cref="ClosedMessage"/> verir. Her deneme kendi işlemidir (geri alma kilidi bırakır). Kilit süresinde alınamazsa
+    /// <see cref="BankDecisionExclusiveLock.BusyMessage"/> (<see cref="ObifinValidationException"/>, sayfa bildirime çevirir; 500
+    /// yok), hiçbir şey silinmez, talep açık kalır. Kayıt kilitlenme kurbanı olursa (1205, <see cref="PersonBalance.IsDeadlock"/>)
+    /// aynı tek baştan deneme uygulanır (toplamda bir), ikincide meşgul iletisi. InMemory'de işlem ve kilit yok.</para>
+    /// <para><b>Çağıranın izleyicisi</b> (kontrolcü kararı 28'in denetimi): baştan denemede ve düşüşte izleyici bütünüyle boşalır.
+    /// Çağıran silmeden önce izlediği bir girdinin silmeyle ya da sonra kaydedilmesine dayanmamalı. Yönetici sayfası
+    /// (<c>BankaVeriTalepleri</c>) çağrıdan önce hiçbir satır izlemez; talebin kapanışını silme kendi kaydında yazar, sayfanın denetim
+    /// satırı silmeden sonra yazılır.</para></summary>
     public async Task<EraseResult> EraseAsync(Guid requestId, string actor, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
@@ -278,16 +308,34 @@ public sealed class BankSubjectRequestService
             {
                 return await EraseOnceAsync(requestId, actor, ct);
             }
-            catch (DbUpdateConcurrencyException) when (attempt == 1)
+            catch (BankDecisionExclusiveBusyException ex)
             {
-                // Kayıt düştü (ilişkisel veritabanında bütünüyle geri alındı): baştan taze okunur. Talep arada kapandıysa yeniden
-                // deneme ClosedMessage verir.
+                // İşlem geri alındı (kilit bırakıldı); düşen silme izleyicide iz bırakmaz.
+                _db.ChangeTracker.Clear();
+                _log.LogWarning("IBAN talebi silmesi: lisansın karar kilidi {Seconds} sn içinde alınamadı (uçuştaki karar yazımı) — " +
+                    "talep={RequestId}; hiçbir şey silinmedi", DecisionLockTimeout.TotalSeconds, requestId);
+                throw new ObifinValidationException(ex.Message);
+            }
+            catch (Exception ex) when (attempt == 1 && (ex is DbUpdateConcurrencyException || PersonBalance.IsDeadlock(ex)))
+            {
+                // Kayıt düştü (ilişkisel veritabanında işlemle bütünüyle geri alındı, kilit bırakıldı): baştan taze okunur. Talep
+                // arada kapandıysa yeniden deneme ClosedMessage verir.
+                if (ex is not DbUpdateConcurrencyException)
+                    _log.LogInformation("IBAN talebi silmesi kilitlenme kurbanı oldu; bir kez baştan deneniyor (talep={RequestId})",
+                        requestId);
                 _db.ChangeTracker.Clear();
             }
             catch (DbUpdateConcurrencyException)
             {
                 _db.ChangeTracker.Clear();
                 throw new ObifinValidationException(EraseConflictMessage);
+            }
+            catch (Exception ex) when (PersonBalance.IsDeadlock(ex))
+            {
+                _db.ChangeTracker.Clear();
+                _log.LogWarning("IBAN talebi silmesi ikinci denemede de kilitlenme kurbanı oldu; hiçbir şey silinmedi (talep={RequestId})",
+                    requestId);
+                throw new ObifinValidationException(BankDecisionExclusiveLock.BusyMessage);
             }
         }
     }
@@ -301,9 +349,16 @@ public sealed class BankSubjectRequestService
         if (request.Kind != BankSubjectRequestKind.Erasure) throw new ObifinValidationException(WrongKindMessage);
         // KVKK Ö-11: yanlış kişinin talebiyle silinmesin — doğrulama yöntemi kayıtlı olmalı.
         if (request.Verification == BankSubjectVerification.None) throw new ObifinValidationException(NotVerifiedMessage);
-        var now = DateTimeOffset.UtcNow;
         var licenseId = request.LicenseId;
         var hash = request.IbanHash;
+
+        // Karar kilidi (S4 planı Görev 9, Karar 2; yöntem özeti "Karar kilidi"): bu denemenin işlemi, satır okumalarından ÖNCE lisansın
+        // kilidi özel. Kilit beklenirken satır kilidi tutulmaz; geri alma (istisna, using) kilidi bırakır.
+        await using var transaction = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        if (transaction is not null)
+            await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, [licenseId], DecisionLockTimeout, ct);
+        // Damga kilitten sonra: kilit beklemesi yazılan zamanı geri çekmesin.
+        var now = DateTimeOffset.UtcNow;
 
         // Dar tekil (LicenseId, IbanHash) S3b'nin göçüyle düştü: özetin birden çok müşteride bağı olabilir (tekil olan
         // (LicenseId, IbanHash, WpfCustomerId)). Kural her biri için uygulanır; talep özetin bütün bağlarını siler.
@@ -396,6 +451,7 @@ public sealed class BankSubjectRequestService
         Record(BankSubjectScrub.ManualMatchAuditTarget, DataDestruction.Actions.Nulled, audits.Count);
         Record(BankSubjectScrub.DecisionEventCustomerTarget, DataDestruction.Actions.Nulled, events.Count);
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return new EraseResult(scrubbedTxs.Count, memories.Count, matchCount, audits.Count, receipts, bankApprovals, states.Count,
             events.Count);
     }
