@@ -359,7 +359,15 @@ public sealed class ShippingStepDecisionService(
         }
 
         await scope.RederiveAffectedAsync(ct);
-        var effects = ShipmentDecisionEffects.ToDetails(ShipmentDecisionEffects.Collect(db, scope.TrackedShipments.Values));
+        var effects = ShipmentDecisionEffects.Collect(db, scope.TrackedShipments.Values);
+        decimal? shippedPool = null;
+        if (input.Decision == PaymentShipmentStepDecision.ShipNow)
+        {
+            // Kargoya geçişte tutar donar. Yalnız bu yazımda kargoya geçen dosyalar toplanır.
+            foreach (var effect in effects.Where(e => e.ChangesStatus && e.After.Status == ShipmentStatus.Shipped))
+                shippedPool = (shippedPool ?? 0m) + scope.TrackedShipments[effect.ShipmentId].CumulativeAmount;
+        }
+
         var payment = await db.Payments.AsNoTracking().Where(p => p.Id == step.PaymentId).Select(p => p.Amount).SingleAsync(ct);
         var amounts = write.Card
             ? await CardAmountsAsync(step, payment, write.Orders, shipping, ct)
@@ -377,13 +385,13 @@ public sealed class ShippingStepDecisionService(
         var wire = PaymentShipmentStepRules.Wire(input.Decision);
         var response = new DecidedResponse(Lower(step.State), step.Reason is { } reason ? Lower(reason) : null, step.Version,
             write.Stored, write.Shipped, write.File?.Id, write.File?.Version, PoolOf(write.Open, write.File),
-            write.Shipped ? null : wire, amounts.Difference);
+            write.Shipped ? null : wire, amounts.Difference, shippedPool);
         var flagBefore = input.Decision == PaymentShipmentStepDecision.RecipientPays && !write.Shipped
             ? shipping.RecipientPays
             : (bool?)null;
         db.BankDecisionEvents.Add(DecidedEvent(step, actor, answered, input.RequestId, now, new DecidedDetails(wire,
             answered is { } code ? Lower(code) : null, payment, amounts.Debt, amounts.Fee, amounts.ShortBy, amounts.Difference,
-            amounts.Shown, write.Orders, write.Stored, write.Shipped, effects, flagBefore, response)));
+            amounts.Shown, write.Orders, write.Stored, write.Shipped, ShipmentDecisionEffects.ToDetails(effects), flagBefore, response)));
         await db.SaveChangesAsync(ct);
 
         if (await CanonicalAsync(licenseId, step.CustomerKey, ct) != customer) return null;
@@ -981,10 +989,11 @@ public sealed class ShippingStepDecisionService(
 
     /// <summary>Müşteri anahtarsız yanıt (olayın <c>response</c>'u): aynı <c>requestId</c>'nin ilk yanıtı buradan kurulur.</summary>
     private sealed record DecidedResponse(string State, string? Reason, int StepVersion, bool Stored, bool Shipped, Guid? ShipmentId,
-        int? ShipmentVersion, decimal? Pool, string? Decision, decimal? Difference)
+        int? ShipmentVersion, decimal? Pool, string? Decision, decimal? Difference,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? ShippedPool = null)
     {
         public ShippingDecideResultDto ToDto(string customerKey) =>
-            new(State, Reason, StepVersion, Stored, Shipped, ShipmentId, ShipmentVersion, Pool, customerKey, Decision, Difference);
+            new(State, Reason, StepVersion, Stored, Shipped, ShipmentId, ShipmentVersion, Pool, customerKey, Decision, Difference, ShippedPool);
     }
 
     /// <summary>Kart kararı olayından yalnız gösterilen fark ve seçim; öbür anahtarlar okunmaz.</summary>

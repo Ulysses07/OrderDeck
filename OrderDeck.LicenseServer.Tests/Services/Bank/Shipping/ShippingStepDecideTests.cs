@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
@@ -383,21 +384,24 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
     /// uygulanmamış karar uygulanmış okunmasın), <c>LastRequestId</c> ve jeton yazılır. Olay <c>shipped</c>, <c>effects</c> boş,
     /// <c>recipientPaysFlagBefore</c> yok (masaüstü bayrağı kurmaz).
     /// </summary>
-    [Fact]
-    public async Task Kargolanmis_dosyada_karar_yazmaz_Bound_200_shipped()
+    [Theory]
+    [InlineData(PaymentShipmentStepReason.OrdersChanged, "recipient-pays")]
+    [InlineData(PaymentShipmentStepReason.Threshold, "ship-now")]
+    public async Task Kargolanmis_dosyada_karar_yazmaz_Bound_200_shipped(PaymentShipmentStepReason reason, string decision)
     {
         var kit = await BankKitAsync();
         var customer = await CustomerAsync(kit);
-        var (stepId, file, _) = await BoundAskingAsync(kit, customer, PaymentShipmentStepReason.OrdersChanged, ShipmentStatus.Shipped);
+        var (stepId, file, _) = await BoundAskingAsync(kit, customer, reason, ShipmentStatus.Shipped);
         var step = await RunnerSeed.LoadStepAsync(kit, stepId);
         var shipped = await kit.ShipmentAsync(file);
         var requestId = Guid.NewGuid();
 
         var result = await OkAsync(await DecideAsync(kit, stepId,
-            Body("recipient-pays", step.Version, requestId, shipmentVersion: shipped.Version)));
+            Body(decision, step.Version, requestId, shipmentVersion: shipped.Version)));
 
         (result.State, result.Stored, result.Shipped, result.ShipmentId, result.ShipmentVersion, result.Decision).Should().Be(
             ("bound", false, true, (Guid?)file, (int?)shipped.Version, (string?)null));
+        result.ShippedPool.Should().BeNull("bu istek dosyayı kargoya vermedi");
         var after = await RunnerSeed.LoadStepAsync(kit, stepId);
         (after.State, after.Reason, after.Decision, after.LastRequestId, after.Version).Should().Be((PaymentShipmentStepState.Bound,
             (PaymentShipmentStepReason?)null, (PaymentShipmentStepDecision?)null, (Guid?)requestId, step.Version + 1));
@@ -1040,6 +1044,54 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
         JsonSerializer.Deserialize<ShippingDecideResultDto>(firstBody, Web)!.CustomerKey.Should().Be(customer);
         var details = (await DecidedAsync(kit, stepId)).Single().DetailsJson!;
         details.Should().NotContain(customer).And.NotContain(Guid.ParseExact(customer, "N").ToString("D"));
+    }
+
+    [Fact]
+    public async Task Ship_now_yaniti_U12_ile_kargolanan_iki_dosyanin_toplamini_dondurur()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit);
+        var (stepId, file, _) = await BoundAskingAsync(kit, customer, PaymentShipmentStepReason.Threshold, price: 600m);
+        var other = await kit.SeedShipmentAsync(customer, ShipmentStatus.Held, 500m, derived: false);
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        var body = Body("ship-now", step.Version, shipmentVersion: (await kit.ShipmentAsync(file)).Version);
+
+        using var response = await DecideAsync(kit, stepId, body);
+        var first = await response.Content.ReadAsStringAsync();
+        response.StatusCode.Should().Be(HttpStatusCode.OK, first);
+        var target = await kit.ShipmentAsync(file);
+        var sibling = await kit.ShipmentAsync(other.Id);
+        (target.Status, target.CumulativeAmount).Should().Be((ShipmentStatus.Shipped, 600m));
+        (sibling.Status, sibling.CumulativeAmount).Should().Be((ShipmentStatus.Shipped, 500m));
+
+        using var json = JsonDocument.Parse(first);
+        var result = json.RootElement;
+        result.GetProperty("decision").GetString().Should().Be("ship-now");
+        result.GetProperty("shipped").GetBoolean().Should().BeFalse("dosya bu istekten önce kargolanmamıştı");
+        result.GetProperty("pool").GetDecimal().Should().Be(0m, "açık dosya kalmadı");
+        Number(result, "shippedPool").Should().Be(1100m, "bu karar iki dosyayı kargoya verdi");
+
+        var decided = (await DecidedAsync(kit, stepId)).Should().ContainSingle().Subject;
+        Number(DetailsOf(decided).GetProperty("response"), "shippedPool").Should().Be(1100m);
+        var newOpen = await kit.SeedShipmentAsync(customer, ShipmentStatus.Pending, 200m, derived: false);
+        using var replay = await DecideAsync(kit, stepId, body);
+        replay.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await replay.Content.ReadAsStringAsync()).Should().Be(first, "yeni açık dosya kayıtlı yanıtı değiştirmez");
+
+        await kit.WithDbAsync(async db =>
+        {
+            var recorded = await db.BankDecisionEvents.SingleAsync(e => e.Id == decided.Id);
+            var details = JsonNode.Parse(recorded.DetailsJson!)!;
+            details["response"]!.AsObject().Remove("shippedPool").Should().BeTrue();
+            recorded.DetailsJson = details.ToJsonString();
+        });
+
+        using var legacyReplay = await DecideAsync(kit, stepId, body);
+        var legacy = await OkAsync(legacyReplay);
+        (legacy.Decision, legacy.Pool, legacy.ShippedPool).Should().Be(("ship-now", (decimal?)0m, (decimal?)null),
+            "eski kaydın HTTP 200 yanıtında tutar kanıtı yoktur");
+        (await kit.ShipmentAsync(newOpen.Id)).Status.Should().Be(ShipmentStatus.Pending);
+        (await DecidedAsync(kit, stepId)).Should().ContainSingle("oynatma ikinci karar yazmaz");
     }
 
     /// <summary>Durum değişince (§4.6.2) commit'ten sonra <c>ShipmentStatusChanged</c> etiket kuralı uygulanır (komut hattıyla eşlik);

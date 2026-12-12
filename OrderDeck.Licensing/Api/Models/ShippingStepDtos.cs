@@ -83,4 +83,5 @@ public sealed record ShippingDecideResultDto(
     decimal? Pool,
     string CustomerKey,
     string? Decision,
-    decimal? Difference);
+    decimal? Difference,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? ShippedPool = null);
