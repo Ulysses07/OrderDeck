@@ -272,7 +272,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         if (!CanReadDetails || ct.IsCancellationRequested) return;
         if (embedded is not null)
         {
-            ApplyDetails(embedded, fromDetailRead: false);
+            ApplyDetails(embedded);
             return;
         }
 
@@ -283,7 +283,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
             var result = await _getRequests(_scope, OpenedItem.Id, customer.Id, read.Token);
             if (!IsCurrentRead()) return;
             if (result is { Status: >= 200 and < 300, Value: { } details } && ValidDetails(details))
-                ApplyDetails(details, fromDetailRead: true);
+                ApplyDetails(details);
             else ClearDetails("Ödeme istekleri okunamadı.");
         }
         catch (OperationCanceledException) when (read.IsCancellationRequested) { }
@@ -316,11 +316,11 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         && receipt.PaidAt != default)
         && receipts.DistinctBy(receipt => receipt.PaymentId).Count() == receipts.Count;
 
-    private void ApplyDetails(BankRequestsDto details, bool fromDetailRead)
+    private void ApplyDetails(BankRequestsDto details)
     {
         Requests = Freeze(details.Rows.Select(row => new RequestChoice(row)));
         Receipts = Freeze(details.Receipts);
-        Allocations = fromDetailRead ? Freeze(details.Allocations.Where(allocation => allocation is not null)) : [];
+        Allocations = Freeze(details.Allocations.Where(allocation => allocation is not null));
         RequestInProgress = details.RequestInProgress;
         RequestNotice = details.RequestInProgress ? "Bu müşteriye ödeme isteği gönderiliyor."
             : Requests.Count == 0 ? "Bu müşterinin ödeme isteği bulunamadı." : null;

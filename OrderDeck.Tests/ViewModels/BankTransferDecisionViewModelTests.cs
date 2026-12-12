@@ -143,7 +143,7 @@ public sealed class BankTransferDecisionViewModelTests
     }
 
     [Fact]
-    public async Task Varsayilan_secim_ve_surumu_dondurulur_tahsis_yalniz_ayrinti_getinden_gelir()
+    public async Task Varsayilan_secim_ve_surumu_dondurulur_listede_verilen_tahsis_korunur()
     {
         var first = Request(version: 0) with { State = "unconfirmed", Unreliable = true, Expired = true };
         var second = Request(version: 12) with { Selected = false, PaidLooking = true, OverpaidLooking = true };
@@ -160,7 +160,7 @@ public sealed class BankTransferDecisionViewModelTests
         await vm.InitializeAsync();
 
         fixture.Reads.Should().BeEmpty();
-        vm.Allocations.Should().BeEmpty();
+        vm.Allocations.Should().Equal(allocation);
         vm.Requests.Select(choice => choice.Row).Should().Equal(first, second);
         vm.Requests.Select(choice => choice.IsSelected).Should().Equal(true, false);
         vm.Requests[0].Warnings.Should().Be("Güvenilmez · Süresi geçmiş");

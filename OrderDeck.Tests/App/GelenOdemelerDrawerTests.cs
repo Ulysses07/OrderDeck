@@ -23,6 +23,96 @@ namespace OrderDeck.Tests.App;
 /// </summary>
 public class GelenOdemelerDrawerTests
 {
+    [Theory]
+    [InlineData(1366, true, false, false, true, "awaiting")]
+    [InlineData(960, true, false, false, true, "awaiting")]
+    [InlineData(960, false, true, false, true, "approved")]
+    [InlineData(1366, false, false, true, true, "approved")]
+    [InlineData(960, false, false, false, true, null)]
+    [InlineData(1366, true, false, false, false, null)]
+    public void Banka_durumu_gorunumu_ve_ilk_okumayi_belirler(int width, bool enabled,
+        bool stopped, bool revertable, bool verified, string? expectedState)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            var previous = TestBankStateSource.Observation();
+            var observed = previous with
+            {
+                Bank = previous.Bank! with
+                {
+                    Enabled = enabled, Stopped = stopped, Revertable = revertable,
+                    ShippingPending = 0, WpfScopeVerified = verified,
+                },
+            };
+            var source = new TestBankStateSource { CurrentBankState = observed };
+            var reads = new List<string>();
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source,
+                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState,
+                    (_, state, _, _) =>
+                    {
+                        reads.Add(state);
+                        return Task.FromResult(new BankApiResult<BankTransferPage>(new BankTransferPage([], null), 200, null));
+                    }));
+
+            var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var content = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            content.Measure(new Size(width, 768));
+            content.Arrange(new Rect(0, 0, width, 768));
+            content.UpdateLayout();
+            ThemeTestHost.Pump();
+            var manualTab = Assert.IsType<TabItem>(content.FindName("ManualEntryTab"));
+            var transfersTab = Assert.IsType<TabItem>(content.FindName("TransfersTab"));
+            if (expectedState is null)
+            {
+                Assert.True(manualTab.IsSelected);
+                Assert.Equal(Visibility.Collapsed, transfersTab.Visibility);
+                Assert.Empty(reads);
+            }
+            else
+            {
+                Assert.True(transfersTab.IsSelected);
+                Assert.Equal(expectedState, Assert.Single(reads));
+            }
+
+            Assert.True(stack.CloseTop());
+            Assert.True(WpfWait.Until(() => opening.IsCompletedSuccessfully));
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void Son_onayin_sayaci_erken_dusebilir_geri_alma_sonucu_ayni_kapsamda_kalir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var initial = TestBankStateSource.Observation();
+            initial = initial with
+            {
+                Bank = initial.Bank! with { Enabled = false, Stopped = false, Revertable = true, ShippingPending = 0 },
+            };
+            var afterRevert = initial with { Bank = initial.Bank! with { Revertable = false } };
+            var payments = new GelenOdemelerViewModel(BuildViewModel());
+            payments.Open(initial);
+            Assert.True(payments.IsHavalelerActive);
+
+            payments.UpdateBankState(afterRevert, finishingBankRevert: true);
+            Assert.True(payments.HasBankTransfers);
+            Assert.True(payments.IsHavalelerActive);
+
+            payments.UpdateBankState(afterRevert);
+            Assert.False(payments.HasBankTransfers);
+            Assert.False(payments.IsHavalelerActive);
+
+            payments.Open(initial);
+            payments.UpdateBankState(afterRevert with { AccountId = Guid.NewGuid() }, finishingBankRevert: true);
+            Assert.Null(payments.BankState);
+            Assert.False(payments.HasBankTransfers);
+        });
+        Assert.True(error is null, error);
+    }
+
     [Fact]
     public void Havaleler_yalniz_acik_ve_etkin_cekmecede_istek_acar()
     {

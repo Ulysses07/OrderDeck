@@ -13,6 +13,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     private BankScope? _scope;
     private bool _scopeChanged;
     private bool _drawerShown;
+    private bool _finishingBankRevert;
     private readonly LicenseApiClient? _bankApi;
     private readonly Func<BankStateObservation?>? _getCurrentObservation;
     private int _selectedTabIndex = ElleGirTab;
@@ -70,7 +71,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     public BankStateObservation? BankState { get; private set; }
 
     public bool HasBankTransfers => BankState?.Bank is { } bank
-        && (bank.Enabled || bank.Stopped || bank.Revertable || bank.ShippingPending > 0);
+        && (bank.Enabled || bank.Stopped || bank.Revertable || bank.ShippingPending > 0 || _finishingBankRevert);
 
     public bool IsHavalelerActive => HasBankTransfers && SelectedTabIndex == HavalelerTab;
 
@@ -88,7 +89,8 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
 
     internal void Open(BankStateObservation? observation) => UpdateBankState(observation, opening: true);
 
-    internal void UpdateBankState(BankStateObservation? observation) => UpdateBankState(observation, opening: false);
+    internal void UpdateBankState(BankStateObservation? observation, bool finishingBankRevert = false) =>
+        UpdateBankState(observation, opening: false, finishingBankRevert: finishingBankRevert);
 
     internal void MarkShown()
     {
@@ -102,7 +104,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         PublishBankState(null, opening: false);
     }
 
-    private void UpdateBankState(BankStateObservation? observation, bool opening)
+    private void UpdateBankState(BankStateObservation? observation, bool opening, bool finishingBankRevert = false)
     {
         // Açılış boyunca tek kapsam: geçici bağlantı kaybı bu kapsamı sıfırlamaz.
         if (observation is not null)
@@ -113,16 +115,17 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         }
 
         var verified = !_scopeChanged && observation?.Bank is { WpfScopeVerified: true };
-        PublishBankState(verified ? observation : null, opening);
+        PublishBankState(verified ? observation : null, opening, finishingBankRevert);
     }
 
-    private void PublishBankState(BankStateObservation? observation, bool opening)
+    private void PublishBankState(BankStateObservation? observation, bool opening, bool finishingBankRevert = false)
     {
         var previousAvailability = HasBankTransfers;
         var previousActivity = IsHavalelerActive;
         var previousSelection = _selectedTabIndex;
         var previousBankState = BankState;
         BankState = observation;
+        _finishingBankRevert = finishingBankRevert;
 
         if (opening && HasBankTransfers)
             _selectedTabIndex = HavalelerTab;

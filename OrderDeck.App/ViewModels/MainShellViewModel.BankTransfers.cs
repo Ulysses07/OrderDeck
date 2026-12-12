@@ -41,7 +41,10 @@ public sealed partial class MainShellViewModel
         PendingBankPaymentCount = state?.Bank is { WpfScopeVerified: true } bank
             ? (long)bank.Awaiting + bank.ShippingPending
             : 0;
-        _openGelenOdemeler?.UpdateBankState(state);
+        // Son onay geri alındığında sayaç POST yanıtından önce düşebilir. Çekmece aynı kapsamda sonucu teslim eder.
+        var finishingRevert = _bankRevertActions is { IsApproved: true } revert
+            && (revert.IsBusy || revert.ResultMessage is not null);
+        _openGelenOdemeler?.UpdateBankState(state, finishingBankRevert: finishingRevert);
         RefreshBankDecisionContext();
     }
 
@@ -123,6 +126,7 @@ public sealed partial class MainShellViewModel
             _openBankDecision = null;
             _bankDecisionActions = null;
             _bankRevertActions = null;
+            if (_openGelenOdemeler == owner) RefreshBankUi();
         }
     }
 

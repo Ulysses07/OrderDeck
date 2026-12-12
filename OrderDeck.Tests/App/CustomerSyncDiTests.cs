@@ -543,10 +543,12 @@ public sealed class CustomerSyncDiTests
             new[]
             {
                 typeof(SyncStatusTracker), typeof(SyncPendingCounter), typeof(CustomerChangesPullService),
-                typeof(SessionOrderSyncService), typeof(SalesChangesPullService),
+                typeof(SessionOrderSyncService), typeof(SalesChangesPullService), typeof(IBankStateSource),
             });
         foreach (var p in syncParameters)
             host.Services.GetService(p.ParameterType).Should().NotBeNull(p.Name);
+        host.Services.GetService<Func<global::OrderDeck.App.ViewModels.GelenOdemelerViewModel>>()
+            .Should().NotBeNull("Gelen Ödemeler komutu yeni çekmeceyi bu fabrikadan açar");
     }
 
     [Fact]
