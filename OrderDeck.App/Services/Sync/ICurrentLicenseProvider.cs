@@ -9,4 +9,6 @@ namespace OrderDeck.App.Services.Sync;
 public interface ICurrentLicenseProvider
 {
     string? CurrentLicenseKey { get; }
+
+    (string? Key, long Generation) GetLicenseSelection() => (CurrentLicenseKey, 0);
 }

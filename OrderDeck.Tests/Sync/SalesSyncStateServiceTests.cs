@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Threading.Channels;
 using Dapper;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
@@ -30,7 +31,21 @@ public sealed class SalesSyncStateServiceTests : IDisposable
 {
     private sealed class License(string key) : ICurrentLicenseProvider
     {
-        public string? CurrentLicenseKey { get; set; } = key;
+        private string? _key = key;
+        private long _generation;
+
+        public string? CurrentLicenseKey
+        {
+            get => _key;
+            set
+            {
+                if (_key == value) return;
+                _key = value;
+                _generation++;
+            }
+        }
+
+        public (string? Key, long Generation) GetLicenseSelection() => (_key, _generation);
     }
 
     private sealed class Hardware(string id) : IHardwareIdProvider
@@ -106,15 +121,15 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         var pc = NewPc();
         _server.Bank = new BankCountDto(true, false, true, 2, 9, null, 0, 1, false, true);
         _server.SupportsShipmentSubset = true;
-        var updates = new List<BankStateObservation?>();
+        var updates = ObserveBankState(pc);
         pc.Service.BankStateChanged += (_, _) => throw new InvalidOperationException();
-        pc.Service.BankStateChanged += (_, _) => updates.Add(pc.Service.CurrentBankState);
 
         (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        var first = await NextObservation(updates);
         (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        var second = await NextObservation(updates);
 
-        updates.Should().HaveCount(2);
-        updates.Should().OnlyContain(observation => observation != null
+        new[] { first, second }.Should().OnlyContain(observation => observation != null
             && observation.Bank!.Awaiting == 2 && observation.SupportsShipmentSubset);
         pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.LicenseId);
         pc.Service.CurrentBankState.ReplicaId.Should().Be(pc.ReplicaId);
@@ -128,8 +143,7 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         _server.Bank = new BankCountDto(true, false, false, 2, 0, null, 0, 0, false, true);
         (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
         pc.Service.CurrentBankState.Should().NotBeNull();
-        var updates = new List<BankStateObservation?>();
-        pc.Service.BankStateChanged += (_, _) => updates.Add(pc.Service.CurrentBankState);
+        var updates = ObserveBankState(pc);
 
         _server.StateReplyReady = () =>
         {
@@ -138,7 +152,7 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         };
         (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok, "satış yolu aynı davranır");
 
-        updates.Should().ContainSingle().Which.Should().BeNull();
+        (await NextObservation(updates)).Should().BeNull();
         pc.Service.CurrentBankState.Should().BeNull();
     }
 
@@ -154,12 +168,78 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         pc.License.CurrentLicenseKey = _server.SecondLisans;
         pc.Service.CurrentBankState.Should().BeNull();
         pc.Service.LastState.Should().BeSameAs(oldSales);
+        pc.License.CurrentLicenseKey = _server.Lisans;
+        pc.Service.CurrentBankState.Should().BeNull("aynı lisansa geri dönmek önceki gözlemi diriltmez");
+        pc.License.CurrentLicenseKey = _server.SecondLisans;
 
         _server.Bank = new BankCountDto(true, false, false, 5, 0, null, 0, 0, false, true);
         (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
         pc.Service.CurrentBankState!.LicenseId.Should().Be(_server.SecondLicenseId);
         pc.Service.CurrentBankState.Bank!.Awaiting.Should().Be(5);
     }
+
+    [Fact]
+    public async Task Kopya_dondugunde_yeni_tur_beklemeden_banka_gozlemi_gecersizdir()
+    {
+        var pc = NewPc();
+        _server.SupportsShipmentSubset = true;
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+        var oldReplica = pc.Service.CurrentBankState!.ReplicaId;
+
+        pc.Identity.Rotate().Should().NotBe(oldReplica);
+        pc.Service.CurrentBankState.Should().BeNull();
+        pc.Service.LastState!.SupportsShipmentSubset.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Ilk_banka_turu_basarisizsa_abone_bos_gozlem_alir()
+    {
+        var pc = NewPc();
+        var updates = ObserveBankState(pc);
+        _server.EnqueueStatus(FakeSalesServer.State, 503);
+
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Failed);
+        (await NextObservation(updates)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Yavas_abone_satis_turunu_ve_diger_aboneyi_bekletmez()
+    {
+        var pc = NewPc();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var finished = new ManualResetEventSlim();
+        pc.Service.BankStateChanged += (_, _) =>
+        {
+            entered.TrySetResult();
+            try { release.Wait(TimeSpan.FromSeconds(10)); }
+            finally { finished.Set(); }
+        };
+        var updates = ObserveBankState(pc);
+
+        try
+        {
+            var tour = Task.Run(pc.TourAsync);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            (await tour.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(SalesStateTourOutcome.Ok);
+            (await NextObservation(updates)).Should().NotBeNull();
+        }
+        finally
+        {
+            release.Set();
+            finished.Wait(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private static ChannelReader<BankStateObservation?> ObserveBankState(Pc pc)
+    {
+        var updates = Channel.CreateUnbounded<BankStateObservation?>();
+        pc.Service.BankStateChanged += (_, _) => updates.Writer.TryWrite(pc.Service.CurrentBankState);
+        return updates.Reader;
+    }
+
+    private static Task<BankStateObservation?> NextObservation(ChannelReader<BankStateObservation?> updates) =>
+        updates.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
     [Fact]
     public async Task Ag_hatasi_banka_yetenegini_kapatir_satis_aynasini_silmez()

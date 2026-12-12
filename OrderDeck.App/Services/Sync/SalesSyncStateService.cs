@@ -47,7 +47,8 @@ public sealed record BankStateObservation(
     Guid ReplicaId,
     BankCountDto? Bank,
     bool SupportsShipmentSubset,
-    DateTimeOffset ObservedAt);
+    DateTimeOffset ObservedAt,
+    long LicenseGeneration = 0);
 
 /// <summary>
 /// Satış senkronunun kopya turu (spec 2026-10-13 §4.5, §8.2-1, §8.7): <c>sales/hello</c> ve her turda
@@ -104,7 +105,7 @@ public sealed class SalesSyncStateService
     private volatile SalesStateSnapshot? _last;
     private volatile ObservedBankState? _bankState;
 
-    private sealed record ObservedBankState(string LicenseKey, BankStateObservation Observation);
+    private sealed record ObservedBankState((string Key, long Generation) License, BankStateObservation Observation);
 
     public SalesSyncStateService(
         LicenseApiClient api,
@@ -130,14 +131,15 @@ public sealed class SalesSyncStateService
     /// kopyası kalabilir — <see cref="SalesStateSnapshot.LicenseKey"/>'e bakılmalı.</summary>
     public SalesStateSnapshot? LastState => _last;
 
-    /// <summary>Son başarılı turun güncel hesap ve lisansa ait banka gözlemi. Disk veya ağ okumaz.</summary>
+    /// <summary>Son başarılı turun güncel hesap, lisans ve yerel kopyaya ait banka gözlemi.</summary>
     public BankStateObservation? CurrentBankState
     {
         get
         {
             var state = _bankState;
-            if (state is null || !BankScopeMatches(state.LicenseKey, state.Observation.AccountId,
-                    state.Observation.AuthGeneration))
+            if (state is null || !BankReplicaMatches(state.Observation.ReplicaId)
+                || !BankScopeMatches(state.License, state.Observation.AccountId, state.Observation.AuthGeneration)
+                || !ReferenceEquals(state, _bankState))
                 return null;
             return state.Observation;
         }
@@ -166,7 +168,7 @@ public sealed class SalesSyncStateService
 
     private async Task<SalesStateTourOutcome> TourCoreAsync(CancellationToken ct)
     {
-        var licenseKey = _licenseProvider.CurrentLicenseKey;
+        var (licenseKey, licenseGeneration) = _licenseProvider.GetLicenseSelection();
         if (string.IsNullOrWhiteSpace(licenseKey)) return SalesStateTourOutcome.NoLicense;
         var bankAuth = _bankAuthScope?.Invoke() ?? default;
         // Geri yüklenmiş kopya önceki kimliği olmadan konuşmaz: sunucu onu özgün sanardı (§8.7, M20).
@@ -194,59 +196,59 @@ public sealed class SalesSyncStateService
         if (!helloOk || !stateOk)
             return SalesStateTourOutcome.Failed;
 
-        PublishBankObservation(licenseKey, replicaId, bankAuth);
+        PublishBankObservation((licenseKey, licenseGeneration), replicaId, bankAuth);
         return SalesStateTourOutcome.Ok;
     }
 
-    private bool BankScopeMatches(string licenseKey, Guid accountId, long generation)
+    private bool BankScopeMatches((string Key, long Generation) license, Guid accountId, long generation)
     {
         var auth = _bankAuthScope?.Invoke();
         return auth?.AccountId == accountId && auth?.Generation == generation
-            && string.Equals(licenseKey, _licenseProvider.CurrentLicenseKey, StringComparison.Ordinal);
+            && _licenseProvider.GetLicenseSelection() == license;
     }
 
-    private void PublishBankObservation(string licenseKey, Guid replicaId, (Guid? AccountId, long Generation) bankAuth)
+    private void PublishBankObservation((string Key, long Generation) license, Guid replicaId,
+        (Guid? AccountId, long Generation) bankAuth)
     {
         if (bankAuth.AccountId is not { } accountId || accountId == Guid.Empty
-            || !BankScopeMatches(licenseKey, accountId, bankAuth.Generation) || _last is not { } state)
+            || !BankReplicaMatches(replicaId) || !BankScopeMatches(license, accountId, bankAuth.Generation)
+            || _last is not { } state)
         {
             PublishBankState(null);
             return;
         }
 
-        try
-        {
-            if (_envelope.IsHeldUntilRestart || _envelope.ReplicaId != replicaId)
-            {
-                PublishBankState(null);
-                return;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        PublishBankState(new ObservedBankState(license, new BankStateObservation(
+            state.LicenseId, accountId, bankAuth.Generation, replicaId,
+            state.Bank, state.SupportsShipmentSubset, state.ReceivedAt, license.Generation)));
+    }
+
+    private bool BankReplicaMatches(Guid replicaId)
+    {
+        try { return !_envelope.IsHeldUntilRestart && _envelope.ReplicaId == replicaId; }
+        catch (Exception ex)
         {
             _log.LogDebug("Banka gözlemi için kopya doğrulanamadı ({ErrorType})", ex.GetType().Name);
-            PublishBankState(null);
-            return;
+            return false;
         }
-
-        PublishBankState(new ObservedBankState(licenseKey, new BankStateObservation(
-            state.LicenseId, accountId, bankAuth.Generation, replicaId,
-            state.Bank, state.SupportsShipmentSubset, state.ReceivedAt)));
     }
 
     private void PublishBankState(ObservedBankState? next)
     {
-        if (_bankState is null && next is null) return;
         _bankState = next;
         if (BankStateChanged is not { } handlers) return;
 
+        // Aboneler teslim sırasında güncel gözlemi okur. Bir abone satış turunu veya diğer aboneleri bekletemez.
         foreach (EventHandler handler in handlers.GetInvocationList())
+            ThreadPool.QueueUserWorkItem(NotifyBankStateChanged, handler, preferLocal: false);
+    }
+
+    private void NotifyBankStateChanged(EventHandler handler)
+    {
+        try { handler(this, EventArgs.Empty); }
+        catch (Exception ex)
         {
-            try { handler(this, EventArgs.Empty); }
-            catch (Exception ex)
-            {
-                _log.LogDebug("Banka gözlemi abonesi güncellenemedi ({ErrorType})", ex.GetType().Name);
-            }
+            _log.LogDebug("Banka gözlemi abonesi güncellenemedi ({ErrorType})", ex.GetType().Name);
         }
     }
 

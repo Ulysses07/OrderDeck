@@ -207,7 +207,30 @@ public sealed class LicenseService : ITrialModeProbe
         }
     }
 
-    public LicenseRecord? CurrentLicense { get; private set; }
+    private sealed record LicenseSelection(LicenseRecord? Record, long Generation);
+    private volatile LicenseSelection _licenseSelection = new(null, 0);
+
+    public LicenseRecord? CurrentLicense
+    {
+        get => _licenseSelection.Record;
+        private set
+        {
+            lock (_authLock)
+            {
+                var previous = _licenseSelection;
+                var generation = string.Equals(previous.Record?.LicenseKey, value?.LicenseKey, StringComparison.Ordinal)
+                    ? previous.Generation : previous.Generation + 1;
+                _licenseSelection = new LicenseSelection(value, generation);
+            }
+        }
+    }
+
+    /// <summary>Lisans kimliği her değiştiğinde nesil ilerler. Aynı lisansın doğrulanması nesli korur.</summary>
+    public (string? Key, long Generation) GetLicenseSelection()
+    {
+        var selection = _licenseSelection;
+        return (selection.Record?.LicenseKey, selection.Generation);
+    }
 
     public event EventHandler<LicenseStatus>? StatusChanged;
 
