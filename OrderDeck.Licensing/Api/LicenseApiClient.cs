@@ -3,15 +3,22 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using OrderDeck.Licensing.Api.Models;
+using OrderDeck.Licensing.Storage;
 
 namespace OrderDeck.Licensing.Api;
 
-public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
+public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private static readonly JsonSerializerOptions BankResponseOptions = new(JsonOpts)
+    {
+        RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true
     };
 
     private readonly HttpClient _http;
@@ -24,10 +31,17 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
     /// propagates to the caller as InvalidCredentialsException.</summary>
     public Func<CancellationToken, Task<string?>>? OnUnauthorized { get; set; }
 
+    /// <summary>İlk isteğin oturumunu korur. Banka ayrıca reddedilen belirteci verir.</summary>
+    public Func<long, string?, CancellationToken, Task<string?>>? OnSessionUnauthorized { private get; set; }
+
     public LicenseApiClient(HttpClient http, LicenseTokenStore tokenStore)
+        : this(http, tokenStore, bankHttp: null) { }
+
+    public LicenseApiClient(HttpClient http, LicenseTokenStore tokenStore, HttpClient? bankHttp)
     {
         _http = http;
         _tokenStore = tokenStore;
+        _bankHttp = bankHttp;
     }
 
     /// <summary>Updates the bearer token used for all subsequent requests.
@@ -62,9 +76,12 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
 
     /// <summary>Authenticated — revokes the supplied refresh token. Idempotent;
     /// safe to call from a background "best-effort" path on logout.</summary>
-    public async Task LogoutAsync(LogoutRequest req, CancellationToken ct = default)
+    public Task LogoutAsync(LogoutRequest req, CancellationToken ct = default) =>
+        LogoutAsync(req, bearerToken: null, ct);
+
+    internal async Task LogoutAsync(LogoutRequest req, string? bearerToken, CancellationToken ct)
     {
-        using var resp = await SendJsonAsync(HttpMethod.Post, "/api/v1/auth/logout", req, ct);
+        using var resp = await SendJsonAsync(HttpMethod.Post, "/api/v1/auth/logout", req, ct, bearerToken);
         if ((int)resp.StatusCode is 204 or 200) return;
         await ThrowMappedAsync(resp);
     }
@@ -73,6 +90,9 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
 
     public Task<MeResponse> GetMeAsync(CancellationToken ct = default)
         => GetExpectingJsonAsync<MeResponse>("/api/v1/me", ct);
+
+    internal Task<MeResponse> GetMeAsync(string bearerToken, CancellationToken ct)
+        => GetExpectingJsonAsync<MeResponse>("/api/v1/me", ct, bearerToken);
 
     public async Task ChangePasswordAsync(ChangePasswordRequest req, CancellationToken ct = default)
     {
@@ -90,6 +110,39 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
     public async Task<ValidateResponse?> ValidateAsync(ValidateRequest req, CancellationToken ct = default)
     {
         using var resp = await SendJsonAsync(HttpMethod.Post, "/api/v1/licenses/validate", req, ct);
+        return await ReadValidationAsync(resp, ct);
+    }
+
+    internal async Task<(ValidateResponse? Response, string? RejectedToken)> ValidateSessionAsync(
+        ValidateRequest req, AuthRecord initial, long generation, Func<(AuthRecord? Auth, long Generation)> getAuth,
+        CancellationToken ct)
+    {
+        const string path = "/api/v1/licenses/validate";
+        using var first = await SendJsonAsync(HttpMethod.Post, path, req, ct, initial.Token);
+        if (first.StatusCode != HttpStatusCode.Unauthorized)
+            return (await ReadValidationAsync(first, ct), null);
+
+        if (getAuth().Generation != generation)
+            return (null, initial.Token);
+        if (OnSessionUnauthorized is { } refresh)
+            await refresh(generation, null, ct);
+        else if (OnUnauthorized is { } legacyRefresh)
+            await legacyRefresh(ct);
+        else
+            return (null, initial.Token);
+
+        var current = getAuth();
+        if (current.Generation != generation || current.Auth is not { } auth)
+            return (null, initial.Token);
+
+        using var second = await SendJsonAsync(HttpMethod.Post, path, req, ct, auth.Token);
+        return second.StatusCode == HttpStatusCode.Unauthorized
+            ? (null, auth.Token)
+            : (await ReadValidationAsync(second, ct), null);
+    }
+
+    private static async Task<ValidateResponse?> ReadValidationAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
         if (resp.StatusCode == HttpStatusCode.NotFound) return null;
         if (resp.IsSuccessStatusCode)
             return await DeserializeAsync<ValidateResponse>(resp, ct);
@@ -1043,13 +1096,25 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
         }
     }
 
-    private async Task<TResp> GetExpectingJsonAsync<TResp>(string path, CancellationToken ct)
+    private async Task<TResp> GetExpectingJsonAsync<TResp>(string path, CancellationToken ct, string? bearerToken = null)
     {
-        var canRefresh = OnUnauthorized is not null && !path.StartsWith("/api/v1/auth/");
+        var canRefresh = bearerToken is null && OnUnauthorized is not null && !path.StartsWith("/api/v1/auth/");
         for (var attempt = 0; ; attempt++)
         {
             HttpResponseMessage resp;
-            try { resp = await _http.GetAsync(path, ct); }
+            try
+            {
+                if (bearerToken is null)
+                {
+                    resp = await _http.GetAsync(path, ct);
+                }
+                else
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, path);
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                    resp = await _http.SendAsync(request, ct);
+                }
+            }
             catch (HttpRequestException ex) { throw new LicenseApiNetworkException(ex.Message, ex); }
             catch (TaskCanceledException ex) when (!ct.IsCancellationRequested) { throw new LicenseApiNetworkException("timeout", ex); }
 
@@ -1138,19 +1203,21 @@ public sealed class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAuthBroker
     }
 
     private async Task<HttpResponseMessage> SendJsonAsync<TReq>(
-        HttpMethod method, string path, TReq body, CancellationToken ct)
+        HttpMethod method, string path, TReq body, CancellationToken ct, string? bearerToken = null)
     {
         // Two attempts max: original send → on 401, ask the refresh callback for
         // a fresh token, rebuild the request (HttpRequestMessage is single-use)
         // and try once more. Skip the retry path for the auth endpoints
         // themselves — they SHOULD legitimately return 401 to the caller.
-        var canRefresh = OnUnauthorized is not null && !path.StartsWith("/api/v1/auth/");
+        var canRefresh = bearerToken is null && OnUnauthorized is not null && !path.StartsWith("/api/v1/auth/");
         for (var attempt = 0; ; attempt++)
         {
             var req = new HttpRequestMessage(method, path)
             {
                 Content = JsonContent.Create(body, options: JsonOpts)
             };
+            if (bearerToken is not null)
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             HttpResponseMessage resp;
             try { resp = await _http.SendAsync(req, ct); }
             catch (HttpRequestException ex) { throw new LicenseApiNetworkException(ex.Message, ex); }
