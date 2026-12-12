@@ -59,7 +59,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// Onaylananlar'ın ödeme alanları (müşteri, kaynak, onaylayan, ödeme, "banka hareketi silindi", kargo adımı) döner (S3b Karar 18).
 /// Seçici, <c>requests</c>, decline, dismiss, restore ve confirm karar ucudur (<see cref="BankQuestionGate.ReadAsync"/>):
 /// <c>stopped</c>'ta 409 <c>matching-stopped</c> (KVKK K-6: durdurulan bağlantının verisi işlenmez), <c>off</c>'ta 409
-/// <c>questions-off</c>. <c>DecisionLayerReady</c> false kaldıkça hiçbir lisans <c>enabled</c> olmaz: prod'da "Evet" 409
+/// <c>questions-off</c>. Lisansın bayrağını yalnız CLI açar; hiçbir lisansta sorular açık değil: prod'da "Evet" 409
 /// <c>questions-off</c>'tur.</para>
 /// <para><b>Karar uçları (§3 "Jeton, requestId ve 409", Karar 6, 16, 19).</b> <c>{id}</c> = <c>BankTransactionId</c>. Sıra: gövde
 /// (400), banka lisansı (yoksa 404, Karar 16), hâl (409), servis (hareket banka lisansında değilse 404; servis hâli kendi

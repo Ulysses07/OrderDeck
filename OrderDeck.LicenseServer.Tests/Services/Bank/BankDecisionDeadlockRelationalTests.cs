@@ -126,7 +126,7 @@ public sealed class BankDecisionDeadlockRelationalTests : IAsyncLifetime
     }
 
     /// <summary>(2) İskelet (<c>InDecisionTransactionAsync</c>), uyuyan "Evet" (<c>enabled</c> tohumlanır; prod'da
-    /// <c>DecisionLayerReady</c> false): ilk kaydın banka satırı komutu kilitlenme kurbanı olur. İzleyici boşaltılır, işlem atılır,
+    /// hiçbir lisansta sorular açık değil): ilk kaydın banka satırı komutu kilitlenme kurbanı olur. İzleyici boşaltılır, işlem atılır,
     /// deneme yeni işlemde baştan kurulur: tek banka satırı (<c>bank:{hareket}:1</c>: ilk denemenin satırı yazılmadı), tek
     /// <c>Confirmed</c> olayı, satır <c>Approved</c> ve revizyon 2. Süzgeç sarılı biçimi tanımayınca "Evet" 500 alıyordu.</summary>
     [Fact]

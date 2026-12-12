@@ -397,8 +397,8 @@ public enum BankEvaluationOutcome
 /// <para><b>Tek tahsisin geri alınması (tasarım §6 <c>allocations/{id}/reverse</c>, §5.3, §4.2, §2.7; S3b planı Görev 14, Karar 17,
 /// 20).</b> <see cref="ReverseAllocationAsync"/> yanlış onaylanan dekontun tahsisini tek başına geri alır: ödeme onaylı kalır, istek
 /// yeniden açılır (tahsissiz ödeme yüzünden işaretli ve seçilmemiş gelir, §4.2). Yalnız sahip (uç sınar); üç hâlde açık (hâl okunmaz;
-/// prod'da tahsis yoktur: dekont tahsisi bayrak açıkken, "Evet" yalnız <c>enabled</c>'da yazar, <c>DecisionLayerReady</c> false; her
-/// çağrı yazımsız bulunamadı döner). Hareket yoktur; iskeletin kuralları tahsis üzerinden kurulur: tahsisin lisansı kiracının
+/// prod'da tahsis yoktur: dekont tahsisi bayrak açıkken, "Evet" yalnız <c>enabled</c>'da yazar, hiçbir lisansta sorular açık
+/// değil; her çağrı yazımsız bulunamadı döner). Hareket yoktur; iskeletin kuralları tahsis üzerinden kurulur: tahsisin lisansı kiracının
 /// lisanslarında izlemesiz bulunur (yoksa bulunamadı, işlem ve kilit yok), işlem ve o lisansın paylaşımlı karar kilidi, tek
 /// SaveChanges, <see cref="IsRetryable"/>'da temiz izleyiciyle bir kez yeniden deneme, ikinci düşüşte <c>stale</c> (iptal yeniden
 /// denenmez). Sıra (Karar 17; S3a Karar 6), ilk denemede de yeniden denemede de: tahsis satırı (izlenen; <c>ReversedAt</c> jetonu),
@@ -1684,7 +1684,8 @@ public sealed class BankPaymentDecisionService(
         if (row is null && !await db.BankTransactions.AnyAsync(t => t.Id == tx.Id, ct))
             throw new DbUpdateConcurrencyException(
                 "Hareket iskeletin okumasından sonra silindi; geri alma hareketsiz yolda yeniden kurulur.");
-        // Karar katmanına girmemiş satır (prod'daki bütün satırlar, DecisionLayerReady false): kimse onaylamadı, geri alınacak yok.
+        // Karar katmanına girmemiş satır (hiçbir lisansta sorular açık değil: prod'daki bütün satırlar): kimse onaylamadı, geri
+        // alınacak yok.
         if (row is null || row.Decision == PaymentMatchDecision.None) return RevertBare(BankDecisionReplyKind.Stale);
         if (row.DecisionRevision != revision)
             return row.Decision == PaymentMatchDecision.Awaiting

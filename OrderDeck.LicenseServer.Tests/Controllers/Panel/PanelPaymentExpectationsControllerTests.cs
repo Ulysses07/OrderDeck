@@ -256,7 +256,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
     /// sonra lisans <c>stopped</c> (bağlantı durdurulmuş) ya da <c>off</c> (bayrak kapalı) olur; geri alma yine 200. Kiracının lisansı
     /// değilse (başka kiracının tahsisi) ve bilinmeyen tahsiste 404; türü <c>Payment</c> olmayan tahsis (S5'e dek yazılmaz; tohum) 404.
     /// 404 hiçbir şey yazmaz. Prod yolu (<c>off</c>'ta): bayrağı hiç açılmamış banka lisansında (bağlantılı, <c>Since</c>'siz;
-    /// <c>DecisionLayerReady</c> false) dekont onayı tahsis yazmaz, uç verisizdir: her çağrı yazımsız 404.</summary>
+    /// hiçbir lisansta sorular açık değil) dekont onayı tahsis yazmaz, uç verisizdir: her çağrı yazımsız 404.</summary>
     [Theory]
     [InlineData("enabled")]
     [InlineData("stopped")]

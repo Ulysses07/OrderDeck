@@ -611,7 +611,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary>Panel lisansı (Karar 16): kiracının bağlantılı ya da <c>Since</c>'li lisanslarından <c>IssuedAt</c> en eskisi; süresi
     /// dolmuş olsa da (Onaylananlar her hâlde açık). Bağlantısı silinmiş, bayrağı açık lisans <c>stopped</c>'tır, Onaylananlar
-    /// açıktır. Bağlantılı ama <c>Since</c>'siz lisans (bayrak hiç açılmamış: <c>DecisionLayerReady</c> false iken prod'daki tek
+    /// açıktır. Bağlantılı ama <c>Since</c>'siz lisans (bayrak hiç açılmamış: hiçbir lisansta sorular açık değil, prod'daki tek
     /// hâl) seçime yalnız bağlantı kolundan girer, <c>Since</c>'li daha yeni lisansın önünde: sayaç <c>off</c>, <c>lastBankDataAt</c>
     /// son çekimden, Onaylananlar açık. Böyle lisansı olmayan kiracıda sayaç boş (false, 0, null), listeler boş.</summary>
     [Fact]
@@ -895,7 +895,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary>Seçici ve <c>requests</c> karar ucudur (§2.7, Karar 1, 16): <c>stopped</c>'ta (bayrak açık, bağlantı durdurulmuş ya
     /// da silinmiş) 409 <c>matching-stopped</c>, <c>off</c>'ta (bayrak kapalı; bağlantılı ama bayrağı hiç açılmamış lisans da:
-    /// <c>DecisionLayerReady</c> false iken prod'daki tek hâl) 409 <c>questions-off</c>, ayrıntı Türkçe. Aynı kurulum
+    /// hiçbir lisansta sorular açık değil, prod'daki tek hâl) 409 <c>questions-off</c>, ayrıntı Türkçe. Aynı kurulum
     /// <c>enabled</c>'da 200.</summary>
     [Theory]
     [InlineData("customers")]
@@ -945,7 +945,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary>Karar uçları (decline, dismiss, restore ve "Evet", <c>confirm</c>: S3b Görev 7; §2.7, §6, Karar 16): <c>stopped</c>'ta
     /// (bayrak açık, bağlantı durdurulmuş ya da silinmiş) 409 <c>matching-stopped</c>, <c>off</c>'ta (bayrak kapalı; bağlantılı ama
-    /// bayrağı hiç açılmamış lisans da: <c>DecisionLayerReady</c> false iken prod'da "Evet"in tek hâli) 409 <c>questions-off</c>,
+    /// bayrağı hiç açılmamış lisans da: hiçbir lisansta sorular açık değil, prod'da "Evet"in tek hâli) 409 <c>questions-off</c>,
     /// ayrıntı Türkçe; aynı kurulum <c>enabled</c>'da 200. Banka lisansı olmayan kiracıda, başka kiracının ya da kiracının banka
     /// lisansı olmayan lisansının hareketinde ve bilinmeyen harekette 404 ("Evet"te müşteri kiracının banka lisansında). Reddedilen
     /// istek hiçbir şey yazmaz: satır, olay ve ödeme.</summary>

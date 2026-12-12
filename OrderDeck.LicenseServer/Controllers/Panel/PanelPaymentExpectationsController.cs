@@ -30,7 +30,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// yazılmaz.</para>
 /// <para><b>Üç hâlde açık (§2.7).</b> Hâl kapısı yok: beklenti uçları banka hareketine dokunmaz, sorular kapalıyken ya da bağlantı
 /// durdurulmuşken de yanlış tahsis geri alınabilir. Prod'da tahsis yoktur (dekont tahsisi bayrak açıkken, "Evet" yalnız
-/// <c>enabled</c>'da yazar; <c>DecisionLayerReady</c> false): uç verisizdir, her çağrı yazımsız 404.</para>
+/// <c>enabled</c>'da yazar; hiçbir lisansta sorular açık değil): uç verisizdir, her çağrı yazımsız 404.</para>
 /// <para>Hata detayları Türkçe, kişisel veri yok (tahsis Id'si de detaya yazılmaz).</para>
 /// </summary>
 [ApiController]

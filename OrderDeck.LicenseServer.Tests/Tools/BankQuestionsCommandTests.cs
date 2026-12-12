@@ -236,7 +236,8 @@ public sealed class BankQuestionsCommandTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public void S2a_surumunde_karar_katmani_kapali() => BankQuestionsCommand.DecisionLayerReady.Should().BeFalse("S4 açar");
+    public void S4_ile_karar_katmani_hazir() =>
+        BankQuestionsCommand.DecisionLayerReady.Should().BeTrue("S4 son birleşen sunucu PR'ıdır; lisansı yine yalnız enable --apply açar");
 
     /// <summary>Zaten açıkken enable (<c>--apply</c> dahil) koşulları değerlendirmez ve basmaz, yazmaz, 0: kip Off ve
     /// karar katmanı yokken de. Since korunur.</summary>

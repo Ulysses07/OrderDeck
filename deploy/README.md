@@ -904,8 +904,8 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > Üç koşul da tutuyorsa:
 > `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions enable --license <id> --apply`
 > Koşullar: (1) lisansın satış senkronu kipi On; (2) karar katmanı bu sürümde
-> (kod sabiti `DecisionLayerReady`). S2a'da `enable --apply` hep reddeder:
-> kuru koşu "Koşul 2 — karar katmanı bu sürümde: TUTMUYOR" basar.
+> (kod sabiti `DecisionLayerReady`). Koşul 2 kod sabitidir, S4'ten beri
+> tutar; `--apply`'ı koşul 1 ve koşul 3 belirler.
 > (3) `Bank:MinClientVersion` tanımlı (S3d): kuru koşu "Koşul 3 —
 > Bank:MinClientVersion tanımlı" satırını değeriyle basar; boşsa ya da
 > ayrıştırılamıyorsa `--apply` reddeder. Değer B-W1'in sürümüdür; CLI onu
@@ -918,8 +918,7 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >
 > Pilottan önce kapılar (spec §14):
 > - satış senkronu On (koşul 1);
-> - karar katmanı bu sürümde (koşul 2; S4 açar, S3c ya da S3d daha geç
->   birleşirse son birleşen);
+> - karar katmanı bu sürümde (koşul 2; S4'ten beri tutar);
 > - kargo hattı canlı: S3d sunucuda, B-W1'in "Kargo kararı bekleyenler" kartı
 >   WPF'te, `Bank:MinClientVersion` B-W1 sürümüne ayarlı (koşul 3);
 > - saklama ve silme (S4) bayraktan önce prod'da;
