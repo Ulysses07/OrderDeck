@@ -203,6 +203,24 @@ public sealed class SalesSyncStateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Olay_turun_sonucunu_tasir_ve_basarili_sonraki_tur_hatayi_ezmez()
+    {
+        var pc = NewPc();
+        var outcomes = Channel.CreateUnbounded<bool>();
+        pc.Service.BankStateChanged += (_, args) =>
+            outcomes.Writer.TryWrite(((BankStateChangedEventArgs)args).HasObservation);
+        _server.EnqueueStatus(FakeSalesServer.State, 503);
+
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Failed);
+        (await pc.TourAsync()).Should().Be(SalesStateTourOutcome.Ok);
+
+        var first = await outcomes.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var second = await outcomes.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        first.Should().NotBe(second);
+        pc.Service.CurrentBankState.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task Yavas_abone_satis_turunu_ve_diger_aboneyi_bekletmez()
     {
         var pc = NewPc();

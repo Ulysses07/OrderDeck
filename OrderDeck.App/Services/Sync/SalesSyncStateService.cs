@@ -50,6 +50,12 @@ public sealed record BankStateObservation(
     DateTimeOffset ObservedAt,
     long LicenseGeneration = 0);
 
+/// <summary>Olayın çıktığı tur geçerli bir banka kapsamı yayımladı mı.</summary>
+public sealed class BankStateChangedEventArgs(bool hasObservation) : EventArgs
+{
+    public bool HasObservation { get; } = hasObservation;
+}
+
 /// <summary>
 /// Satış senkronunun kopya turu (spec 2026-10-13 §4.5, §8.2-1, §8.7): <c>sales/hello</c> ve her turda
 /// <c>sales/state</c> (kalp atışı). Tur 30 sn'de bir ve açılışta hemen; sürücüsü satış akışı turudur, onun ilk adımı
@@ -136,12 +142,15 @@ public sealed class SalesSyncStateService
     {
         get
         {
-            var state = _bankState;
-            if (state is null || !BankReplicaMatches(state.Observation.ReplicaId)
-                || !BankScopeMatches(state.License, state.Observation.AccountId, state.Observation.AuthGeneration)
-                || !ReferenceEquals(state, _bankState))
-                return null;
-            return state.Observation;
+            // Kopya sorgusu sırasında daha yeni bir tur bitmişse yeni gözlemi doğrula.
+            while (_bankState is { } state)
+            {
+                var observation = state.Observation;
+                var matches = BankReplicaMatches(observation.ReplicaId)
+                    && BankScopeMatches(state.License, observation.AccountId, observation.AuthGeneration);
+                if (ReferenceEquals(state, _bankState)) return matches ? observation : null;
+            }
+            return null;
         }
     }
 
@@ -238,14 +247,15 @@ public sealed class SalesSyncStateService
         _bankState = next;
         if (BankStateChanged is not { } handlers) return;
 
-        // Aboneler teslim sırasında güncel gözlemi okur. Bir abone satış turunu veya diğer aboneleri bekletemez.
+        // Olay turun sonucunu taşır, çizim gerekiyorsa abone teslimde güncel kapsamı okur.
+        var args = new BankStateChangedEventArgs(next is not null);
         foreach (EventHandler handler in handlers.GetInvocationList())
-            ThreadPool.QueueUserWorkItem(NotifyBankStateChanged, handler, preferLocal: false);
+            ThreadPool.QueueUserWorkItem(NotifyBankStateChanged, (handler, args), preferLocal: false);
     }
 
-    private void NotifyBankStateChanged(EventHandler handler)
+    private void NotifyBankStateChanged((EventHandler Handler, BankStateChangedEventArgs Args) notification)
     {
-        try { handler(this, EventArgs.Empty); }
+        try { notification.Handler(this, notification.Args); }
         catch (Exception ex)
         {
             _log.LogDebug("Banka gözlemi abonesi güncellenemedi ({ErrorType})", ex.GetType().Name);
