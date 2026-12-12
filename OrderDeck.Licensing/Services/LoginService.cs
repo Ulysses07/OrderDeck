@@ -12,21 +12,25 @@ public sealed class LoginService
 {
     private readonly LicenseApiClient _api;
     private readonly AuthStore _authStore;
+    private readonly LicenseService? _license;
 
     public LoginService(LicenseApiClient api, AuthStore authStore)
+        : this(api, authStore, license: null) { }
+
+    public LoginService(LicenseApiClient api, AuthStore authStore, LicenseService? license)
     {
         _api = api;
         _authStore = authStore;
+        _license = license;
     }
 
     public async Task LoginAsync(string email, string password, CancellationToken ct = default)
     {
+        var generation = _license?.GetAuthSnapshot().Generation ?? 0;
         var loginResp = await _api.LoginAsync(new LoginRequest(email, password), ct);
-        _api.SetAuthToken(loginResp.Token);
-
-        var me = await _api.GetMeAsync(ct);
-
-        _authStore.Save(new AuthRecord(
+        var me = await _api.GetMeAsync(loginResp.Token, ct);
+        ct.ThrowIfCancellationRequested();
+        var auth = new AuthRecord(
             CustomerId: me.Id,
             Email: me.Email,
             Name: me.Name,
@@ -34,7 +38,17 @@ public sealed class LoginService
             TokenExpiresAt: loginResp.ExpiresAt,
             // Phase 5b — server now returns refresh tokens; old servers leave nulls.
             RefreshToken: loginResp.RefreshToken,
-            RefreshExpiresAt: loginResp.RefreshExpiresAt));
+            RefreshExpiresAt: loginResp.RefreshExpiresAt);
+
+        if (_license is null)
+        {
+            _authStore.Save(auth);
+            _api.SetAuthToken(auth.Token);
+        }
+        else if (!_license.TryCompleteLogin(generation, auth))
+        {
+            throw new InvalidCredentialsException("Oturum değişti. Yeniden giriş yapın.");
+        }
     }
 
     public Task RegisterAsync(string email, string name, string password, CancellationToken ct = default)
@@ -49,18 +63,26 @@ public sealed class LoginService
 
     public void Logout()
     {
-        // Best-effort revoke server-side. Don't block local clear on network —
-        // user pressed Logout, that must succeed locally even if offline.
-        var auth = _authStore.Load();
-        if (!string.IsNullOrEmpty(auth?.RefreshToken))
+        AuthRecord? auth;
+        if (_license is null)
         {
-            _ = Task.Run(async () =>
-            {
-                try { await _api.LogoutAsync(new LogoutRequest(auth.RefreshToken), CancellationToken.None); }
-                catch { /* offline / server down — refresh will expire on its own */ }
-            });
+            auth = _authStore.Load();
+            _authStore.Clear();
+            _api.SetAuthToken(null);
         }
-        _authStore.Clear();
-        _api.SetAuthToken(null);
+        else
+        {
+            auth = _license.ClearAuth();
+        }
+
+        if (auth is not { RefreshToken.Length: > 0 })
+            return;
+
+        // Sunucudaki iptal, kapanan oturumun belirtecini kullanır ve yerel çıkışı bekletmez.
+        _ = Task.Run(async () =>
+        {
+            try { await _api.LogoutAsync(new LogoutRequest(auth.RefreshToken), auth.Token, CancellationToken.None); }
+            catch { /* offline / server down — refresh will expire on its own */ }
+        });
     }
 }

@@ -20,6 +20,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <param name="ShippingPending">Bekleyen kargo adımları (§4.6.3).</param>
 /// <param name="FeedStale">"Banka verisi gelmiyor" şeridi: <c>enabled</c> ∧ (<paramref name="LastBankDataAt"/> boş ya da
 /// <c>Bank:StaleFeedAfterMinutes</c>'ten eski ∨ <paramref name="StuckCount"/> &gt; 0) (Karar 17).</param>
+/// <param name="WpfScopeVerified"><c>sales/state</c> sayacının lisansı, kiracının panel için seçilen banka lisansıyla aynı.</param>
 public sealed record BankCountDto(
     bool Enabled,
     bool Stopped,
@@ -29,7 +30,8 @@ public sealed record BankCountDto(
     DateTimeOffset? LastBankDataAt,
     int StuckCount,
     int ShippingPending,
-    bool FeedStale);
+    bool FeedStale,
+    bool WpfScopeVerified = false);
 
 /// <summary>Havale listesinin bir sayfası; <paramref name="NextCursor"/> boşsa son sayfa.</summary>
 public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, string? NextCursor);

@@ -166,6 +166,7 @@ public sealed class LicensesSalesController : ControllerBase
     /// <param name="ForceEndSilenceMinutes">Sunucunun <c>force-end</c> ve Y8 devralma kararında kullandığı sahip
     /// sessizliği eşiği (<c>SalesSync:ForceEndSilenceMinutes</c>). İstemci "Yayını bitir…" eylemini bu değere göre
     /// açar (§5.7); sabit 15 yazılırsa ayar değiştiğinde çip ile sunucu ayrışır.</param>
+    /// <param name="SupportsShipmentSubset">Sunucu seçili siparişlerle kargo işlemine izin veren sözleşmeyi destekler.</param>
     /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16, S3b planı Karar 18): bu
     /// lisansın kendi sayacı, sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF
     /// bilinmeyen alanı yok sayar. Bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta ya da sayaç düşerse null.</param>
@@ -178,6 +179,7 @@ public sealed class LicensesSalesController : ControllerBase
         bool ScrubOrderTextOnPurge,
         int ForceEndSilenceMinutes,
         IReadOnlyList<LegacyMachineDto> LegacyMachines,
+        bool SupportsShipmentSubset,
         BankCountDto? Bank);
 
     /// <summary>
@@ -231,20 +233,26 @@ public sealed class LicensesSalesController : ControllerBase
             _options.ScrubOrderTextOnPurge,
             _options.ForceEndSilenceMinutes,
             legacyMachines,
-            await BankCountAsync(licenseId, ct)));
+            SupportsShipmentSubset: true,
+            Bank: await BankCountAsync(licenseId, ct)));
     }
 
     /// <summary>
     /// <c>sales/state</c>'in <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §8; S3a planı Karar 16): WPF sayacı ayrı yoklamasız
     /// bu 30 saniyelik kalp atışından okur. İsteğin kendi lisansının sayacıdır (panelin kiracı kuralı değil), sahip penceresiyle;
-    /// okuma denetimi yazmaz (Karar 18). Sayaç düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
+    /// okuma denetimi yazmaz (Karar 18). WPF kapsamı, sayaç lisansı panel lisansıyla eşleşince doğrulanır.
+    /// Banka okuması düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
     /// (§12: istisna metni veri taşıyabilir): kalp atışı ve eski alanlar banka yüzünden düşmez. İptal yutulmaz.
     /// </summary>
     private async Task<BankCountDto?> BankCountAsync(Guid licenseId, CancellationToken ct)
     {
         try
         {
-            return await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
+            var count = await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
+            if (count is null) return null;
+
+            var panelLicense = await _bank.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+            return count with { WpfScopeVerified = panelLicense == licenseId };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

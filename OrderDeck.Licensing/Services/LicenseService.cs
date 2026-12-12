@@ -23,6 +23,8 @@ public sealed class LicenseService : ITrialModeProbe
     private readonly LicensingOptions _opt;
     private readonly TrialService _trial;
     private readonly ILogger<LicenseService> _log;
+    private readonly object _authLock = new();
+    private volatile AuthSnapshot _auth = new(null, 0);
 
     public LicenseService(
         LicenseApiClient api,
@@ -81,16 +83,87 @@ public sealed class LicenseService : ITrialModeProbe
     /// <inheritdoc cref="ITrialModeProbe.IsTrialMode"/>
     public bool IsTrialMode => CurrentStatus.IsTrialMode();
 
-    public AuthRecord? CurrentAuth { get; private set; }
+    public AuthRecord? CurrentAuth => _auth.Auth;
 
-    /// <summary>Re-reads the auth record from disk and pushes the access token onto
-    /// LicenseApiClient. Called by TokenRefresher after rotating the JWT pair so
-    /// any caller of <see cref="CurrentAuth"/> sees the fresh token immediately.</summary>
+    /// <summary>Hesabı ve belirtecini birlikte okur. Oturum nesli girişte ve çıkışta ilerler.</summary>
+    public (AuthRecord? Auth, long Generation) GetAuthSnapshot()
+    {
+        var snapshot = _auth;
+        return (snapshot.Auth, snapshot.Generation);
+    }
+
+    public Task<HttpResponseMessage>? TryStartBankRetry(long generation, Func<AuthRecord, Task<HttpResponseMessage>?> send)
+    {
+        lock (_authLock)
+        {
+            // SendAsync hattı burada başlar. Ağ yanıtını beklemek çağıranın işi.
+            return _auth.Generation == generation && _auth.Auth is { } auth ? send(auth) : null;
+        }
+    }
+
+    // Çağıran _authLock'u tutar. Kalıcı kayıt ve oturum yayını aynı sırada değişir.
+    private void PublishAuth(AuthRecord? auth, bool newSession = false)
+    {
+        var previous = _auth;
+        var generation = newSession || previous.Auth?.CustomerId != auth?.CustomerId
+            ? previous.Generation + 1 : previous.Generation;
+        _api.SetAuthToken(auth?.Token);
+        _auth = new AuthSnapshot(auth, generation);
+    }
+
+    internal bool TryCompleteLogin(long generation, AuthRecord auth)
+    {
+        lock (_authLock)
+        {
+            if (_auth.Generation != generation)
+                return false;
+
+            _authStore.Save(auth);
+            PublishAuth(auth, newSession: true);
+            return true;
+        }
+    }
+
+    internal AuthRecord? ClearAuth()
+    {
+        lock (_authLock)
+        {
+            var previous = _auth.Auth;
+            _authStore.Clear();
+            PublishAuth(null, newSession: true);
+            return previous;
+        }
+    }
+
+    internal AuthRecord? ReadAuthForSession(long generation)
+    {
+        lock (_authLock)
+            return _auth.Generation == generation ? _authStore.Load() : null;
+    }
+
+    internal bool TryPublishRefresh(long generation, AuthRecord expected, AuthRecord? updated, bool persist = true)
+    {
+        lock (_authLock)
+        {
+            if (_auth.Generation != generation || _authStore.Load() != expected)
+                return false;
+
+            if (updated is null)
+                _authStore.Clear();
+            else if (persist)
+                _authStore.Save(updated);
+            PublishAuth(updated);
+            return true;
+        }
+    }
+
+    private sealed record AuthSnapshot(AuthRecord? Auth, long Generation);
+
+    /// <summary>Re-reads the persisted auth and updates the active access token.</summary>
     public void ReloadAuthFromStore()
     {
-        var fresh = _authStore.Load();
-        CurrentAuth = fresh;
-        _api.SetAuthToken(fresh?.Token);
+        lock (_authLock)
+            PublishAuth(_authStore.Load());
     }
 
     /// <summary>
@@ -118,14 +191,12 @@ public sealed class LicenseService : ITrialModeProbe
                 RefreshToken = fresh.RefreshToken ?? auth.RefreshToken,
                 RefreshExpiresAt = fresh.RefreshExpiresAt ?? auth.RefreshExpiresAt
             };
-            _authStore.Save(updated);
-            _log.LogInformation("Cold-start refresh succeeded; session restored without re-login.");
             return (updated, false);
         }
         catch (InvalidCredentialsException)
         {
             // Refresh token revoked/expired server-side → clear + relogin.
-            _log.LogInformation("Refresh token rejected at startup; clearing local auth.");
+            _log.LogInformation("Refresh token rejected at startup.");
             return (null, false);
         }
         catch (LicenseApiNetworkException ex)
@@ -149,13 +220,16 @@ public sealed class LicenseService : ITrialModeProbe
     /// </summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        var auth = _authStore.Load();
-        if (auth is null)
+        var generation = _auth.Generation;
+        var stored = ReadAuthForSession(generation);
+        if (stored is null)
         {
-            await InitializeTrialPathAsync();
+            if (_auth.Generation == generation)
+                await InitializeTrialPathAsync();
             return;
         }
 
+        var auth = stored;
         if (auth.TokenExpiresAt <= DateTimeOffset.UtcNow)
         {
             // Access token expired while the app was closed. Before forcing a
@@ -168,14 +242,17 @@ public sealed class LicenseService : ITrialModeProbe
             {
                 if (keepAuth)
                 {
+                    if (_auth.Generation != generation)
+                        return;
                     // Transient (offline) — keep auth on disk so the next launch
                     // can retry; just fall through to trial/offline this session.
                     _log.LogWarning("Cold-start token refresh unavailable (offline); keeping auth for retry.");
                 }
                 else
                 {
+                    if (!TryPublishRefresh(generation, stored, null))
+                        return;
                     _log.LogInformation("Saved auth token expired and not refreshable; clearing.");
-                    _authStore.Clear();
                 }
                 await InitializeTrialPathAsync();
                 return;
@@ -183,8 +260,10 @@ public sealed class LicenseService : ITrialModeProbe
             auth = refreshed;
         }
 
-        CurrentAuth = auth;
-        _api.SetAuthToken(auth.Token);
+        if (!TryPublishRefresh(generation, stored, auth, persist: auth != stored))
+            return;
+        if (auth != stored)
+            _log.LogInformation("Cold-start refresh succeeded; session restored without re-login.");
 
         var license = _licenseStore.Load();
         CurrentLicense = license;
@@ -291,8 +370,9 @@ public sealed class LicenseService : ITrialModeProbe
     /// </summary>
     public async Task RefreshAsync(CancellationToken ct = default)
     {
+        var (auth, generation) = GetAuthSnapshot();
         var license = CurrentLicense ?? _licenseStore.Load();
-        if (license is null || CurrentAuth is null)
+        if (license is null || auth is null)
         {
             SetStatus(LicenseStatus.NoLicense);
             return;
@@ -300,8 +380,17 @@ public sealed class LicenseService : ITrialModeProbe
 
         try
         {
-            var response = await _api.ValidateAsync(
-                new ValidateRequest(license.LicenseKey, _hwId.GetHardwareId(), _hwId.GetLegacyHardwareId()), ct);
+            var (response, rejectedToken) = await _api.ValidateSessionAsync(
+                new ValidateRequest(license.LicenseKey, _hwId.GetHardwareId(), _hwId.GetLegacyHardwareId()),
+                auth, generation, GetAuthSnapshot, ct);
+
+            if (rejectedToken is not null)
+            {
+                ClearRejectedValidation(generation, rejectedToken);
+                return;
+            }
+            if (_auth.Generation != generation)
+                return;
 
             if (response is null)
             {
@@ -314,21 +403,43 @@ public sealed class LicenseService : ITrialModeProbe
 
             HandleValidateResponse(license, response);
         }
-        catch (InvalidCredentialsException)
-        {
-            // Token rejected by server — clear and force re-login
-            _authStore.Clear();
-            CurrentAuth = null;
-            _api.SetAuthToken(null);
-            SetStatus(LicenseStatus.NoLicense);
-        }
         catch (LicenseApiNetworkException)
         {
+            if (_auth.Generation != generation)
+                return;
             // Offline — grace decision
             var elapsed = DateTimeOffset.UtcNow - license.LastSuccessfulOnlineAt;
             var graceWindow = TimeSpan.FromDays(_opt.OfflineGraceDays);
             SetStatus(elapsed <= graceWindow ? LicenseStatus.OfflineGrace : LicenseStatus.OfflineExpired);
         }
+    }
+
+    private void ClearRejectedValidation(long generation, string rejectedToken)
+    {
+        bool statusChanged;
+        lock (_authLock)
+        {
+            if (_auth.Auth is not null && !TryClearRejectedAuth(generation, rejectedToken))
+                return;
+
+            statusChanged = CurrentStatus != LicenseStatus.NoLicense;
+            CurrentStatus = LicenseStatus.NoLicense;
+        }
+        if (statusChanged)
+            StatusChanged?.Invoke(this, LicenseStatus.NoLicense);
+    }
+
+    // Çağıran _authLock'u tutar. Terminal 401 refresh kaydını değil, gönderilen erişim belirtecini reddeder.
+    private bool TryClearRejectedAuth(long generation, string rejectedToken)
+    {
+        if (_auth.Generation != generation || _auth.Auth is not { } current || current.Token != rejectedToken)
+            return false;
+        if (_authStore.Load() is not { } stored || stored.CustomerId != current.CustomerId || stored.Token != rejectedToken)
+            return false;
+
+        _authStore.Clear();
+        PublishAuth(null);
+        return true;
     }
 
     /// <summary>
@@ -338,13 +449,15 @@ public sealed class LicenseService : ITrialModeProbe
     public async Task ActivateAsync(string licenseKey, string? machineName, CancellationToken ct = default)
     {
         // If not yet initialized, try to load auth from store (e.g. called directly in tests or after DI resolution).
-        if (CurrentAuth is null)
+        lock (_authLock)
         {
-            var stored = _authStore.Load();
-            if (stored is null || stored.TokenExpiresAt <= DateTimeOffset.UtcNow)
-                throw new InvalidOperationException("ActivateAsync requires a logged-in customer.");
-            CurrentAuth = stored;
-            _api.SetAuthToken(stored.Token);
+            if (CurrentAuth is null)
+            {
+                var stored = _authStore.Load();
+                if (stored is null || stored.TokenExpiresAt <= DateTimeOffset.UtcNow)
+                    throw new InvalidOperationException("ActivateAsync requires a logged-in customer.");
+                PublishAuth(stored);
+            }
         }
 
         var hwId = _hwId.GetHardwareId();
@@ -378,10 +491,8 @@ public sealed class LicenseService : ITrialModeProbe
     /// <summary>Logout: clear caches and force NoLicense state. Trial storage is NOT cleared.</summary>
     public void Logout()
     {
-        _authStore.Clear();
+        ClearAuth();
         _licenseStore.Clear();
-        _api.SetAuthToken(null);
-        CurrentAuth = null;
         CurrentLicense = null;
         CurrentTrial = null;
         JustStartedTrial = false;

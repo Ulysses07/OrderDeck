@@ -27,12 +27,8 @@ public sealed class LicenseAuthHandler : DelegatingHandler
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        // Snapshot — if the caller rotates the token mid-flight, the
-        // request already in transit keeps its original credential. The
-        // next request picks up the new value.
-        var header = _tokenStore.CurrentHeader;
-        if (header is not null)
-            request.Headers.Authorization = header;
+        // Banka isteklerinin belirteci, doğrulanan hesapla birlikte alınmıştır.
+        request.Headers.Authorization ??= _tokenStore.CurrentHeader;
         return base.SendAsync(request, cancellationToken);
     }
 }
