@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
@@ -10,24 +11,32 @@ public partial class BankTransferDecisionDrawer : UserControl
 {
     private readonly Drawer _drawer;
     private readonly BankTransferDecisionViewModel _viewModel;
-    private readonly Action<BankTransferDecisionViewModel.ConfirmIntent>? _onConfirm;
+    private readonly BankTransferDecisionActions? _actions;
 
     private BankTransferDecisionDrawer(Drawer drawer, BankTransferDecisionViewModel viewModel,
-        Action<BankTransferDecisionViewModel.ConfirmIntent>? onConfirm)
+        BankTransferDecisionActions? actions)
     {
         InitializeComponent();
         _drawer = drawer;
         _viewModel = viewModel;
-        _onConfirm = onConfirm;
+        _actions = actions;
         DataContext = viewModel;
-        ConfirmButton.Visibility = onConfirm is null ? Visibility.Collapsed : Visibility.Visible;
+        ConfirmButton.Visibility = ActionPanel.Visibility = actions is null ? Visibility.Collapsed : Visibility.Visible;
+        ActionPanel.DataContext = actions;
+        if (actions is not null)
+        {
+            ConfirmButton.SetBinding(IsEnabledProperty, new Binding(nameof(BankTransferDecisionActions.CanConfirm))
+                { Source = actions });
+            if (actions.CanReview)
+                DecisionInputs.SetBinding(IsEnabledProperty, new Binding(nameof(BankTransferDecisionActions.CanInteract))
+                    { Source = actions });
+        }
         Loaded += OnLoaded;
         drawer.Closed += OnClosed;
     }
 
     public static BankTransferDecisionDrawer Create(Drawer drawer, BankTransferDecisionViewModel viewModel,
-        Action<BankTransferDecisionViewModel.ConfirmIntent>? onConfirm = null)
-        => new(drawer, viewModel, onConfirm);
+        BankTransferDecisionActions? actions = null) => new(drawer, viewModel, actions);
 
     private async void OnLoaded(object sender, RoutedEventArgs e) => await _viewModel.InitializeAsync();
 
@@ -35,6 +44,7 @@ public partial class BankTransferDecisionDrawer : UserControl
     {
         drawer.Closed -= OnClosed;
         Loaded -= OnLoaded;
+        _actions?.Dispose();
         _viewModel.Dispose();
     }
 
@@ -57,10 +67,24 @@ public partial class BankTransferDecisionDrawer : UserControl
 
     private void OpenCustomer_OnClick(object sender, RoutedEventArgs e) => _viewModel.OpenLocalCustomer();
 
-    private void Confirm_OnClick(object sender, RoutedEventArgs e)
+    private async void Confirm_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_onConfirm is { } confirm && _viewModel.TryBuildConfirm(Guid.NewGuid(), out var intent) && intent is not null)
-            confirm(intent);
+        if (_actions is not null) await _actions.ConfirmAsync();
+    }
+
+    private async void Decline_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (_actions is not null) await _actions.DeclineAsync();
+    }
+
+    private async void Dismiss_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (_actions is not null) await _actions.DismissAsync();
+    }
+
+    private async void Restore_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (_actions is not null) await _actions.RestoreAsync();
     }
 
     private void Close_OnClick(object sender, RoutedEventArgs e) => _drawer.Close(false);

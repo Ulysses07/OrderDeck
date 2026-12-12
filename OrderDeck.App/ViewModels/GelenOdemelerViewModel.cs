@@ -55,6 +55,14 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
             openCustomer);
     }
 
+    internal BankTransferDecisionActions? CreateDecisionActions(BankTransferDecisionViewModel detail,
+        BankStateObservation scope, Func<Guid?, string, Task> complete)
+    {
+        if (_bankApi is not { } api || _getCurrentObservation is not { } getCurrent) return null;
+        return new BankTransferDecisionActions(api, scope, detail,
+            () => getCurrent()?.Bank is { WpfScopeVerified: true, Enabled: true, Stopped: false }, complete);
+    }
+
     public BankStateObservation? BankState { get; private set; }
 
     public bool HasBankTransfers => BankState?.Bank is { } bank

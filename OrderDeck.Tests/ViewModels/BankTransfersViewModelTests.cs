@@ -107,6 +107,7 @@ public sealed class BankTransfersViewModelTests
         fixture.Reply = _ => Task.FromResult(Page(null, row));
         BankTransferItem? opened = null;
         Func<bool>? isCurrent = null;
+        var invalidated = false;
         fixture.ViewModel.ShowDetailsAsync = (selected, _, check) =>
         {
             opened = selected;
@@ -119,13 +120,16 @@ public sealed class BankTransfersViewModelTests
         opened.Should().BeSameAs(row);
         isCurrent.Should().NotBeNull();
         isCurrent!().Should().BeTrue();
+        fixture.ViewModel.SelectionContextChanged += () => invalidated |= !isCurrent();
 
         fixture.Reply = _ => Task.FromResult(Page(null, row with { DecisionRevision = row.DecisionRevision + 1 }));
         await fixture.ViewModel.RefreshAsync();
         isCurrent().Should().BeTrue();
+        invalidated.Should().BeFalse();
         opened!.DecisionRevision.Should().Be(1);
 
         fixture.ViewModel.Deactivate();
+        invalidated.Should().BeTrue();
         await fixture.ViewModel.ActivateAsync();
         isCurrent().Should().BeFalse();
     }

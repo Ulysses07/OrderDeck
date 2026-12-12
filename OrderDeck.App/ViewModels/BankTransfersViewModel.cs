@@ -45,6 +45,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
 
     public ReadOnlyObservableCollection<BankTransferItem> Rows { get; }
     internal Func<BankTransferItem, BankStateObservation, Func<bool>, Task>? ShowDetailsAsync { get; set; }
+    internal event Action? SelectionContextChanged;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(LaneTitle), nameof(ShowsUnmatchedLanes))]
@@ -65,6 +66,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
 
     [ObservableProperty] private string? _status;
     [ObservableProperty] private string? _error;
+    [ObservableProperty] private string? _decisionNotice;
 
     public bool HasShippingPending => ShippingPending > 0;
     public bool ShowsUnmatchedLanes => Lane is BankTransferLane.Unmatched or BankTransferLane.Dismissed;
@@ -130,9 +132,9 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             || (!bank.Enabled && lane != BankTransferLane.Approved))
             return Task.CompletedTask;
 
-        _selectionGeneration++;
         Lane = lane;
         ClearRows();
+        InvalidateSelection();
         return ReadAsync(observation, append: false, ct);
     }
 
@@ -163,6 +165,18 @@ public sealed partial class BankTransfersViewModel : ObservableObject
         var generation = _selectionGeneration;
         return show(row, observation, () => _active && Lane == lane && _scope == scope
             && _selectionGeneration == generation);
+    }
+
+    internal Task CompleteDecisionAsync(Guid? removedId, string message)
+    {
+        if (!_active || GetCurrentObservation() is null) return Task.CompletedTask;
+        if (removedId is { } id && _rows.FirstOrDefault(row => row.Id == id) is { } removed)
+        {
+            _rows.Remove(removed);
+            OnPropertyChanged(nameof(IsEmpty));
+        }
+        DecisionNotice = message;
+        return RefreshAsync();
     }
 
     private BankStateObservation? GetVerifiedObservation() =>
@@ -224,14 +238,21 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     private void ResetScope()
     {
         CancelRead();
-        _selectionGeneration++;
         _scope = null;
         _lastStarted = null;
         IsLoading = false;
         Enabled = false;
         ShippingPending = 0;
         Status = null;
+        DecisionNotice = null;
         ClearRows();
+        InvalidateSelection();
+    }
+
+    private void InvalidateSelection()
+    {
+        _selectionGeneration++;
+        SelectionContextChanged?.Invoke();
     }
 
     private void CancelRead()

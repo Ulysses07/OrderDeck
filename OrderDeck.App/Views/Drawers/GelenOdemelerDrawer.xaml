@@ -1,7 +1,7 @@
 <UserControl x:Class="OrderDeck.App.Views.Drawers.GelenOdemelerDrawer"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <TabControl SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+    <TabControl Style="{StaticResource OD.Nav.Tabs}" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
         <TabControl.Template>
             <ControlTemplate TargetType="TabControl">
                 <Grid>

@@ -49,7 +49,7 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
-                <StackPanel Margin="{StaticResource OD.Pad.Top5}"
+                <StackPanel x:Name="DecisionInputs" Margin="{StaticResource OD.Pad.Top5}"
                             Visibility="{Binding CanReadDetails, Converter={StaticResource BoolToVisibleConverter}}">
                     <StackPanel Visibility="{Binding Proposal, Converter={StaticResource NullToCollapsedConverter}}">
                         <TextBlock Text="Önerilen müşteri" Style="{StaticResource OD.Text.Section}"/>
@@ -163,6 +163,37 @@
                 <Button Content="Müşteri kartını aç" Click="OpenCustomer_OnClick"
                         Visibility="{Binding CanOpenLocalCustomer, Converter={StaticResource BoolToVisibleConverter}}"
                         Margin="{StaticResource OD.Pad.Top3}" Style="{StaticResource OD.Button.Secondary}"/>
+            </StackPanel>
+            <StackPanel x:Name="ActionPanel" Margin="{StaticResource OD.Pad.Top3}">
+                <TextBlock Text="{Binding ResultMessage}" Style="{StaticResource OptionalHint}"
+                           AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock Text="Karar gönderiliyor…" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <Button Content="Hayır" Style="{StaticResource OD.Button.Secondary}"
+                        Visibility="{Binding CanDecline, Converter={StaticResource BoolToVisibleConverter}}"
+                        Click="Decline_OnClick"/>
+                <Expander Header="Müşteri ödemesi değil" IsEnabled="{Binding CanInteract}"
+                          Visibility="{Binding CanReview, Converter={StaticResource BoolToVisibleConverter}}"
+                          Margin="{StaticResource OD.Pad.Top3}">
+                    <StackPanel Margin="{StaticResource OD.Pad.Top3}">
+                        <ComboBox SelectedValue="{Binding DismissReason, Mode=TwoWay}" SelectedValuePath="Tag"
+                                  Style="{StaticResource OD.ComboBox}" AutomationProperties.Name="Kapatma gerekçesi">
+                            <ComboBoxItem Content="Kendi hesaplarım arası transfer" Tag="own-transfer"/>
+                            <ComboBoxItem Content="Pazaryeri ödemesi" Tag="marketplace-payout"/>
+                            <ComboBoxItem Content="İade" Tag="refund"/>
+                            <ComboBoxItem Content="Diğer" Tag="other"/>
+                        </ComboBox>
+                        <TextBox Text="{Binding DismissNote, UpdateSourceTrigger=PropertyChanged}"
+                                 MaxLength="300" AutomationProperties.Name="Kapatma notu"
+                                 Margin="{StaticResource OD.Pad.Top3}" Style="{StaticResource OD.TextBox}"
+                                 Visibility="{Binding CanEnterDismissNote, Converter={StaticResource BoolToVisibleConverter}}"/>
+                        <Button Content="Havaleyi kapat" IsEnabled="{Binding CanDismiss}" Click="Dismiss_OnClick"
+                                Margin="{StaticResource OD.Pad.Top3}" Style="{StaticResource OD.Button.Secondary}"/>
+                    </StackPanel>
+                </Expander>
+                <Button Content="Geri aç" Style="{StaticResource OD.Button.Secondary}"
+                        IsEnabled="{Binding CanInteract}" Click="Restore_OnClick"
+                        Visibility="{Binding CanRestore, Converter={StaticResource BoolToVisibleConverter}}"/>
             </StackPanel>
             <Button Content="Kapat" Click="Close_OnClick" Margin="{StaticResource OD.Pad.Top3}"
                     Style="{StaticResource OD.Button.Ghost}"/>

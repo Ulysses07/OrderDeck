@@ -18,6 +18,8 @@
         <TextBlock Text="{Binding Status, TargetNullValue=''}" Style="{StaticResource BankStatus}"/>
         <TextBlock Text="{Binding Error, TargetNullValue=''}" Style="{StaticResource BankStatus}"
                    AutomationProperties.LiveSetting="Polite"/>
+        <TextBlock Text="{Binding DecisionNotice, TargetNullValue=''}" Style="{StaticResource BankStatus}"
+                   AutomationProperties.LiveSetting="Polite"/>
         <TextBlock Text="{Binding ShippingPending, StringFormat='Kargo bekleyen: {0} · otomatik güncellenir'}"
                    Style="{StaticResource BankStatus}"
                    Visibility="{Binding HasShippingPending, Converter={StaticResource BoolToVisibleConverter}}"/>

@@ -12,6 +12,7 @@ public sealed partial class MainShellViewModel
     private GelenOdemelerViewModel? _openGelenOdemeler;
     private Drawer? _gelenOdemelerDrawer;
     private BankTransferDecisionViewModel? _openBankDecision;
+    private BankTransferDecisionActions? _bankDecisionActions;
     private Drawer? _bankDecisionDrawer;
 
     [ObservableProperty]
@@ -40,9 +41,15 @@ public sealed partial class MainShellViewModel
             ? (long)bank.Awaiting + bank.ShippingPending
             : 0;
         _openGelenOdemeler?.UpdateBankState(state);
+        RefreshBankDecisionContext();
+    }
+
+    private void RefreshBankDecisionContext()
+    {
         if (_openBankDecision is { } decision)
         {
             decision.RefreshContext();
+            _bankDecisionActions?.RefreshContext();
             if (!decision.IsCurrent) _bankDecisionDrawer?.Close(false);
         }
     }
@@ -53,7 +60,10 @@ public sealed partial class MainShellViewModel
 
         var vm = _gelenOdemelerFactory();
         if (vm.BankTransfers is { } transfers)
+        {
             transfers.ShowDetailsAsync = (row, scope, isSelected) => ShowBankTransferDetailsAsync(vm, row, scope, isSelected);
+            transfers.SelectionContextChanged += RefreshBankDecisionContext;
+        }
         vm.Open(_bankStateSource?.CurrentBankState);
         _openGelenOdemeler = vm;
         try
@@ -87,19 +97,24 @@ public sealed partial class MainShellViewModel
         using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id));
         if (vm is null || !vm.IsCurrent) return;
 
+        using var actions = owner.CreateDecisionActions(vm, scope, (removedId, message) =>
+            isSelected() && owner.BankTransfers is { } transfers
+                ? transfers.CompleteDecisionAsync(removedId, message) : Task.CompletedTask);
         _openBankDecision = vm;
+        _bankDecisionActions = actions;
         try
         {
             await _drawers.ShowAsync("Havale ayrıntısı", drawer =>
             {
                 _bankDecisionDrawer = drawer;
-                return BankTransferDecisionDrawer.Create(drawer, vm);
+                return BankTransferDecisionDrawer.Create(drawer, vm, actions);
             });
         }
         finally
         {
             _bankDecisionDrawer = null;
             _openBankDecision = null;
+            _bankDecisionActions = null;
         }
     }
 
@@ -120,7 +135,12 @@ public sealed partial class MainShellViewModel
 
         var vm = _openGelenOdemeler;
         _openGelenOdemeler = null;
-        if (vm?.BankTransfers is { } transfers) transfers.ShowDetailsAsync = null;
+        if (vm?.BankTransfers is { } transfers)
+        {
+            transfers.ShowDetailsAsync = null;
+            transfers.SelectionContextChanged -= RefreshBankDecisionContext;
+        }
         vm?.Close();
+        RefreshBankDecisionContext();
     }
 }
