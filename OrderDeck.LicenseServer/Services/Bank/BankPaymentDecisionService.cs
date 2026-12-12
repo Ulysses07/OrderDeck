@@ -1223,7 +1223,8 @@ public sealed class BankPaymentDecisionService(
     /// çağrılır): aynı tutar ve ±2 gün içindeki açık sorulardan (<c>Awaiting</c>, dekontsuz, karar anı boş) önerisinin kişisi dekontun
     /// kişisi olanlar (<see cref="PaymentMatchReconciler.HumanStatusAsync"/>'in kuralı: aynı Id ya da kişi düzeyi satırda aynı kişi)
     /// TEK ise ve yönetici o hareketin bağını kaldırmamışsa (<see cref="PaymentMatchReconciler.AdminUnlinkedAsync"/>) kapanır.
-    /// Başka kişiye önerili ve önerisiz soru sayılmaz, değişmez. Yazım "Bu dekontun havalesi"ninkidir: <c>ClosedByReceipt</c>,
+    /// Başka kişiye önerili ve önerisiz soru sayılmaz, değişmez; onayı açıkça kaldırılmış hesabın hareketinin sorusu da
+    /// (<see cref="BankAccountApproval.RevokedAccountIds"/>, K-6; kontrolcü kararı 32). Yazım "Bu dekontun havalesi"ninkidir: <c>ClosedByReceipt</c>,
     /// ödeme dekont, gerçek müşteri dekontun kişisinin asıl kaydı, karar anı, durum, revizyon +1, yüzey; IBAN gölge öğrenmeyle
     /// (<see cref="LearnReceiptIbanAsync"/>: <c>HumanApproval</c>, dışlanan harekette yok; IBAN durumuna dokunulmaz); olay
     /// <see cref="BankDecisionActions.ReceiptClosed"/>. Satır izlenerek yazılır (jeton): uçuştaki "Evet" ya da başka dekont kaydı
@@ -1235,9 +1236,13 @@ public sealed class BankPaymentDecisionService(
     private async Task CloseQuestionAsync(Payment receipt, Guid customer, BankActor actor, DateTimeOffset now, CancellationToken ct)
     {
         var (windowStart, windowEnd) = PaymentMatchReconciler.CandidateWindowBounds(receipt.PaidAt);
+        // Onayı açıkça kaldırılmış hesabın hareketinin sorusu dekontla kapanmaz (K-6; kontrolcü kararı 32): ClosedByReceipt,
+        // HumanApproval IBAN bağı ve olay yazılmaz. Kural tek yerde (BankAccountApproval; kilit altı kapı ve onay bağdaştırmasının aday
+        // seçimiyle aynı, S4 kontrolcü kararı 24). Hesap reddinin silme partileri kilitsizdir: soru onay kaldırıldıktan sonra da durur.
+        var revoked = db.BankAccounts.RevokedAccountIds(receipt.LicenseId);
         var transfers = db.BankTransactions
             .Where(t => t.LicenseId == receipt.LicenseId && t.Amount == receipt.Amount && t.OccurredAt >= windowStart
-                        && t.OccurredAt <= windowEnd)
+                        && t.OccurredAt <= windowEnd && !revoked.Contains(t.ObifinAccountId))
             .Select(t => t.Id);
         var open = await db.PaymentMatches
             .Where(m => m.LicenseId == receipt.LicenseId && m.Decision == PaymentMatchDecision.Awaiting && m.PaymentId == null

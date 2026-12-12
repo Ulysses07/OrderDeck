@@ -10,6 +10,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Payments;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -532,6 +533,68 @@ public sealed class BankConnectionTerminatorRelationalTests : IAsyncLifetime
         (await verify.Payments.AsNoTracking().CountAsync(p => p.BankTransactionId == second.Id)).Should().Be(0,
             "ikinci harekete banka satırı yazılmadı");
         waited.Should().BeTrue("hesap reddinin özel kilit isteği uçuştaki Evet'in paylaşımlı kilidinde bekledi");
+    }
+
+    [Fact]
+    public async Task Hesap_reddinden_sonra_dekont_onayi_reddedilen_hesabin_sorusunu_kapatmaz()
+    {
+        // Kontrolcü kararı 32: reddedilen hesabın hareketinde müşteriye önerili açık soru ve aynı tutarda, pencere içinde, o müşterinin
+        // bekleyen dekontu. Dekont, onay kaldırma commit edildikten sonra, ilk silme partisinden önce (AfterApprovalRevokedForTest)
+        // onaylanır. Dekont onaylanır ama soru kapanmaz: onayı kaldırılmış hesabın hareketine ClosedByReceipt, HumanApproval IBAN bağı
+        // ve ReceiptClosed olayı yazılmaz (K-6; onay bağdaştırmasının aday seçimi ve kilit altı kapıyla aynı kural, kontrolcü kararı
+        // 24). Eski kodda soru dekontla kapanıyordu.
+        var s = await SeedDecisionAsync();
+        var now = DateTimeOffset.UtcNow;
+        var hash = NewHash();
+        var tx = Incoming(s.LicenseId, 450m, now.AddHours(-2), "EFT GELEN", hash);
+        var accountId = Guid.NewGuid();
+        var receipt = new Payment
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ShopperId = s.ShopperId, WpfCustomerId = s.CustomerId,
+            PayerName = "DEKONT GONDEREN", Amount = 450m, PaidAt = now.AddHours(-1), ReferansNo = $"r-{Guid.NewGuid():N}",
+            Status = PaymentStatus.Pending, CreatedAt = now, UpdatedAt = now,
+        };
+        await using (var db = NewDb(interceptor: null))
+        {
+            db.BankAccounts.Add(new BankAccount
+            {
+                Id = accountId, LicenseId = s.LicenseId, ObifinAccountId = tx.ObifinAccountId, BankaKodu = "qnb",
+                IbanMasked = "TR..", Currency = "TL", Active = true, RefreshedAt = now, ApprovedAt = now.AddDays(-10),
+                ApprovedBy = "test",
+            });
+            db.BankTransactions.Add(tx);
+            db.PaymentMatches.Add(Awaiting(s.LicenseId, tx, s.CustomerId));
+            db.Payments.Add(receipt);
+            await db.SaveChangesAsync();
+        }
+        await using var rejectDb = NewDb(interceptor: null);
+        var terminator = Terminator(rejectDb);
+        ReceiptApprovalResult? approval = null;
+        PaymentMatch? questionAfterApproval = null;
+        terminator.AfterApprovalRevokedForTest = async _ =>
+        {
+            await using (var approving = NewDb(interceptor: null))
+                approval = await BankServiceGraph.Build(approving, _bank).Decisions.ApproveReceiptAsync(receipt.Id, s.OwnerId,
+                    choice: null, new BankActor(BankDecisionActorKind.Owner, null, BankDecisionSurface.ReceiptApproval),
+                    CancellationToken.None);
+            // Silme partileri satırı birazdan siler: sorunun hâli onaydan hemen sonra okunur.
+            await using var read = NewDb(interceptor: null);
+            questionAfterApproval = await read.PaymentMatches.AsNoTracking().SingleAsync(m => m.BankTransactionId == tx.Id);
+        };
+
+        await terminator.RejectAccountAsync(accountId, "yonetici-1", CancellationToken.None);
+
+        approval.Should().NotBeNull("kanca onay kaldırıldıktan sonra çağrıldı");
+        approval!.Outcome.Should().Be(PaymentDecisionOutcome.Decided, "dekont onaylanır");
+        (questionAfterApproval!.Decision, questionAfterApproval.PaymentId, questionAfterApproval.ActualWpfCustomerId)
+            .Should().Be((PaymentMatchDecision.Awaiting, (Guid?)null, (Guid?)null),
+                "onayı kaldırılmış hesabın sorusu dekontla kapanmaz");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.Payments.AsNoTracking().SingleAsync(p => p.Id == receipt.Id)).Status.Should().Be(PaymentStatus.Approved);
+        (await verify.CustomerIbanMemories.AsNoTracking().CountAsync(m => m.LicenseId == s.LicenseId)).Should().Be(0,
+            "HumanApproval IBAN bağı yok");
+        (await verify.BankDecisionEvents.AsNoTracking().CountAsync(e => e.LicenseId == s.LicenseId
+            && e.Action == BankDecisionActions.ReceiptClosed)).Should().Be(0, "ReceiptClosed olayı yok");
     }
 
     [Fact]
