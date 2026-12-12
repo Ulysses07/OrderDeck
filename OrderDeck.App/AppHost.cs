@@ -747,7 +747,9 @@ public sealed class AppHost : IDisposable
             sp.GetRequiredService<OrderDeck.Core.Storage.Repositories.ShipmentRepository>(),
             sp.GetRequiredService<CustomerRepository>(),
             () => sp.GetRequiredService<Services.Sync.SalesChangesPullService>().Status.LastCaughtUpAt,
-            sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>()));
+            sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>(),
+            sp.GetRequiredService<Services.Sync.IBankStateSource>(),
+            sp.GetRequiredService<PendingSalesCommandRepository>()));
 
         // W2-09 (spec 2026-10-13 §5.7, §4.6 force-end): uzak yayın çipleri, "Yayını bitir…" ve kendi yayınının bandı.
         // Ayna, komut istemcisi ve bağlantı ölçüsü tekil örnekler; sessizlik eşiği bu lisansın son sales/state'inden (15
@@ -820,11 +822,13 @@ public sealed class AppHost : IDisposable
             var bankState = sp.GetRequiredService<Services.Sync.IBankStateSource>();
             var licenseApi = sp.GetRequiredService<LicenseApiClient>();
             return new ViewModels.GelenOdemelerViewModel(sp.GetRequiredService<ViewModels.DekontEkleViewModel>(),
-                () => bankState.CurrentBankState, licenseApi);
+                () => bankState.CurrentBankState, licenseApi, sp.GetRequiredService<IShippingSettingsProvider>(),
+                sp.GetRequiredService<Services.Sales.BankShippingDecisionEffects>());
         });
         services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>
             () => sp.GetRequiredService<ViewModels.GelenOdemelerViewModel>());
         services.AddSingleton<Services.Sync.IBankStateSource, Services.Sync.SalesSyncBankStateSource>();
+        services.AddSingleton<Services.Sales.BankShippingDecisionEffects>();
 
         // Intake form settings (Phase 4f Task 10)
         services.AddTransient<ViewModels.IntakeFormSettingsViewModel>();

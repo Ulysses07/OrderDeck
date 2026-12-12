@@ -83,6 +83,127 @@ public sealed class CustomerStampedWritersTests : IDisposable
             nowUnix: 1000, formId: formId ?? Guid.NewGuid(), submittedAtMs: at, city: city);
 
     [Fact]
+    public void Alici_odemeli_temizligi_yalniz_acik_uyeleri_damgalar_ikinci_bilgisayara_iner()
+    {
+        var instagram = Chat(Guid.NewGuid().ToString("N"));
+        var tiktok = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var alreadyClear = Chat(Guid.NewGuid().ToString("N"));
+        var unrelated = Chat(Guid.NewGuid().ToString("N"));
+        var group = Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { instagram, tiktok, alreadyClear })
+            _repo.SetGroupId(id, group);
+        foreach (var id in new[] { instagram, tiktok, unrelated })
+        {
+            _repo.SetRecipientPaysActive(id, true);
+            SetStamp(id, "RecipientPaysChangedAt", T2);
+        }
+
+        using var secondPc = new InMemorySqlite();
+        new MigrationRunner(secondPc).Run();
+        var secondRepo = new CustomerRepository(secondPc);
+        var sender = new CustomerSyncRepository(_db);
+        var receiver = new CustomerSyncRepository(secondPc);
+        var initial = sender.GetForPush(0, 10);
+        foreach (var row in initial)
+            receiver.ApplyServerCustomer(new(row.Id, row.Platform, row.Username, false, row.Fields), 0, 100)
+                .Should().Be(FeedApplyResult.Inserted);
+        secondRepo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeTrue();
+        var watermark = initial.Max(row => row.SyncSeq);
+
+        var expected = _repo.GetPaymentPerson(instagram).MemberIds.Reverse().ToArray();
+        _repo.TryClearRecipientPaysForPerson(instagram, expected).Should().BeTrue();
+        _repo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeFalse();
+
+        var updates = sender.GetForPush(watermark, 10);
+        updates.Select(row => row.Id).Should().BeEquivalentTo(new[] { instagram, tiktok });
+        foreach (var row in updates)
+        {
+            row.Fields.RecipientPaysActive.Should().BeFalse();
+            row.Fields.RecipientPaysChangedAt.Should().BeGreaterThan(T2);
+            receiver.ApplyServerCustomer(new(row.Id, row.Platform, row.Username, false, row.Fields), 0, 100)
+                .Should().Be(FeedApplyResult.Updated);
+        }
+        Stamp(alreadyClear, "RecipientPaysChangedAt").Should().BeNull();
+        Stamp(unrelated, "RecipientPaysChangedAt").Should().Be(T2);
+        secondRepo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeFalse();
+        secondRepo.GetById(unrelated)!.RecipientPaysActive.Should().BeTrue();
+
+        _repo.TryClearRecipientPaysForPerson(tiktok, expected).Should().BeTrue();
+        sender.GetForPush(updates.Max(row => row.SyncSeq), 10).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Alici_odemeli_temizligi_ayni_sayida_farkli_uyeyi_reddeder()
+    {
+        var instagram = Chat(Guid.NewGuid().ToString("N"));
+        var tiktok = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var replacement = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        _repo.SetGroupId(instagram, group);
+        _repo.SetGroupId(tiktok, group);
+        foreach (var id in new[] { instagram, tiktok, replacement })
+            _repo.SetRecipientPaysActive(id, true);
+
+        var expected = _repo.GetPaymentPerson(instagram).MemberIds;
+        _repo.UnmergeGroup(group);
+        _repo.SetGroupId(instagram, group);
+        _repo.SetGroupId(replacement, group);
+        var ids = new[] { instagram, tiktok, replacement };
+        var before = ids.Select(Seq).ToArray();
+
+        _repo.TryClearRecipientPaysForPerson(instagram, expected).Should().BeFalse();
+
+        ids.Select(Seq).Should().Equal(before);
+        foreach (var id in ids)
+            _repo.GetById(id)!.RecipientPaysActive.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Alici_odemeli_temizligi_eski_Idyi_cozer_gecersiz_ve_bayat_uyeligi_reddeder()
+    {
+        var canonical = Chat(Guid.NewGuid().ToString("N"));
+        var alias = Guid.NewGuid().ToString("N");
+        _repo.SetRecipientPaysActive(canonical, true);
+        using (var c = _db.Open())
+            c.Execute("INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@alias, @canonical, 1)",
+                new { alias, canonical });
+
+        _repo.TryClearRecipientPaysForPerson(Guid.NewGuid().ToString("N"), Array.Empty<string>()).Should().BeFalse();
+        _repo.TryClearRecipientPaysForPerson(alias, new[] { alias }).Should().BeFalse();
+        _repo.GetById(canonical)!.RecipientPaysActive.Should().BeTrue();
+
+        _repo.TryClearRecipientPaysForPerson(alias, new[] { canonical }).Should().BeTrue();
+        _repo.GetById(canonical)!.RecipientPaysActive.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Alici_odemeli_temizligi_sonraki_uye_yazimi_hata_verirse_tamamini_geri_alir()
+    {
+        var instagram = Chat(Guid.NewGuid().ToString("N"));
+        var tiktok = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { instagram, tiktok })
+        {
+            _repo.SetGroupId(id, group);
+            _repo.SetRecipientPaysActive(id, true);
+            SetStamp(id, "RecipientPaysChangedAt", T2);
+        }
+        var expected = _repo.GetPaymentPerson(instagram).MemberIds;
+        var before = expected.Select(Seq).ToArray();
+        FailWhenUpdated(expected[1], "RecipientPaysActive");
+
+        Action clear = () => _repo.TryClearRecipientPaysForPerson(instagram, expected);
+        clear.Should().Throw<SqliteException>();
+
+        expected.Select(Seq).Should().Equal(before);
+        foreach (var id in expected)
+        {
+            _repo.GetById(id)!.RecipientPaysActive.Should().BeTrue();
+            Stamp(id, "RecipientPaysChangedAt").Should().Be(T2);
+        }
+    }
+
+    [Fact]
     public void Form_birimleri_SubmittedAt_damgasiyla_yazilir_dolu_takma_ada_dokunulmaz()
     {
         var id = Chat("ayse_y");

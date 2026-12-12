@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Text;
 using Dapper;
@@ -171,6 +172,26 @@ public sealed class CustomerRepository
         conn.Execute(
             "UPDATE Customer SET RecipientPaysActive=@active WHERE Id = " + CustomerIdSql.Resolve("@customerId"),
             new { customerId, active = active ? 1 : 0 });
+    }
+
+    /// <summary>Onaylanan üye kümesi hâlâ geçerliyse kişinin açık alıcı ödemeli işaretlerini temizler.
+    /// Üyelik değiştiyse veya müşteri artık yoksa hiçbir satır yazılmaz.</summary>
+    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<string> expectedMemberIds)
+    {
+        using var write = DbWrite.Begin(_factory);
+        var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+        if (person.MemberIds.Count == 0 ||
+            !new HashSet<string>(person.MemberIds, StringComparer.Ordinal).SetEquals(expectedMemberIds))
+            return false;
+
+        // Tekil yazım gibi yalnız bayrak kolonunu değiştirir. 045'in tetikleyicileri
+        // değişen üyeye damga ve yeni SyncSeq verir.
+        write.Connection.Execute(
+            "UPDATE Customer SET RecipientPaysActive = 0 WHERE Id = @Id AND RecipientPaysActive <> 0",
+            person.Members.Where(m => m.RecipientPaysActive).Select(m => new { m.Id }),
+            write.Transaction);
+        write.Commit();
+        return true;
     }
 
     /// <summary>
@@ -635,8 +656,13 @@ public sealed class CustomerRepository
     public PaymentPerson GetPaymentPerson(string customerId)
     {
         using var conn = _factory.Open();
-        var id = conn.ExecuteScalar<string>("SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
-        return new PaymentPerson(id, PaymentPersonSql.ReadMembers(conn, null, id));
+        return ReadPaymentPerson(conn, null, customerId);
+    }
+
+    private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)
+    {
+        var id = conn.ExecuteScalar<string>("SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId }, tx)!;
+        return new PaymentPerson(id, PaymentPersonSql.ReadMembers(conn, tx, id));
     }
 
     /// <summary>Bir grubun tüm üyelerini gruptan ayırır (GroupId = NULL). Yanlış

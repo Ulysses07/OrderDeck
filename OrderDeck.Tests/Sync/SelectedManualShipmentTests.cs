@@ -1,0 +1,319 @@
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using OrderDeck.App.Services.Sales;
+using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Payments;
+using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Licensing.Api.Models;
+using OrderDeck.Licensing.Storage;
+using Xunit;
+
+namespace OrderDeck.Tests.Sync;
+
+public sealed class SelectedManualShipmentTests : IDisposable
+{
+    internal sealed class BankState : IBankStateSource
+    {
+        public BankStateObservation? CurrentBankState { get; set; }
+        public event EventHandler? BankStateChanged { add { } remove { } }
+    }
+
+    private readonly SalesEditTestBed _bed = new();
+    private readonly BankState _bankState = new();
+    private readonly SalesEditRouter _router;
+    private FakeSalesServer Server => _bed.Server;
+
+    public SelectedManualShipmentTests()
+    {
+        _router = CreateRouter(_bed, _bankState);
+        _bed.ModeOn();
+        _bankState.CurrentBankState = Observe(_bed);
+    }
+
+    public void Dispose() => _bed.Dispose();
+
+    internal static SalesEditRouter CreateRouter(SalesEditTestBed bed, IBankStateSource bankState) =>
+        new(bed.Labels, bed.LabelRepo, bed.Sessions, new SalesSyncStateRepository(bed.Db), bed.Gate, bed.Commands,
+            bed.Sender, bed.Connectivity, bed.Shipments, bed.ShipmentRepo, bed.Customers, () => bed.LastFeedSyncAt,
+            NullLogger<SalesEditRouter>.Instance, bankState, bed.Pending);
+
+    internal static BankStateObservation Observe(SalesEditTestBed bed)
+    {
+        const long generation = 1;
+        var auth = new AuthRecord(Guid.NewGuid(), "", "", Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow.AddHours(1));
+        bed.Api.GetBankAuthSnapshot = () => (auth, generation);
+        bed.Api.StartBankRetry = (expected, send) => expected == generation ? send(auth) : null;
+        return new BankStateObservation(bed.Server.LicenseId, auth.CustomerId, generation,
+            bed.Envelope.ReplicaId!.Value, Bank: null, SupportsShipmentSubset: true, ObservedAt: DateTimeOffset.UtcNow,
+            LicenseGeneration: 1);
+    }
+
+    private static string N(Guid id) => id.ToString("N");
+
+    private static SalesCommandExpected Pick(ManualShipmentSelection selection, Guid order) =>
+        selection.Candidates.Should().ContainSingle(c => c.Label.Id == N(order)).Subject.Expected!;
+
+    [Fact]
+    public async Task Sadece_secilen_Id_ve_ekranda_gorulen_surum_gider()
+    {
+        var (session, customer, order) = await _bed.RemoteLabelAsync(110m);
+        var other = _bed.RemoteOrder(session, customer, 40m);
+        await _bed.PullAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var selected = Pick(selection, order);
+        selected.Version.Should().Be(1);
+        Server.MutateOrder(other, r => r with { Price = 45m });
+        var later = _bed.RemoteOrder(session, customer, 65m);
+        _bankState.CurrentBankState = _bankState.CurrentBankState! with { ObservedAt = DateTimeOffset.UtcNow };
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [selected]);
+
+        result.AttachApplied.Should().BeTrue();
+        result.Warning.Should().BeNull();
+        result.ChangedLabelIds.Should().Equal(N(order));
+        var call = Server.CommandCalls.Should().ContainSingle().Subject.Command;
+        call.Payload!.Value.GetProperty("subset").GetBoolean().Should().BeTrue();
+        call.Expected!.Select(e => (e!.OrderId, e.Version)).Should().Equal([(order, selected.Version)]);
+        var shipment = _bed.LabelRepo.GetById(N(order))!.ShipmentId;
+        shipment.Should().NotBeNull();
+        _bed.ShipmentRepo.GetById(shipment!)!.CumulativeAmount.Should().Be(110m);
+        _bed.LabelRepo.GetById(N(other))!.ShipmentId.Should().BeNull();
+        Server.Order(other)!.Row.ShipmentId.Should().BeNull();
+        Server.Order(later)!.Row.ShipmentId.Should().BeNull();
+        _bed.Pending.List().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Bayat_alt_kume_yalniz_bir_Post_yapar()
+    {
+        var (session, customer, order) = await _bed.RemoteLabelAsync();
+        var other = _bed.RemoteOrder(session, customer);
+        await _bed.PullAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var selected = Pick(selection, order);
+        Server.MutateOrder(order, r => r with { Price = 123m });
+
+        var stale = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [selected]);
+
+        stale.CommandStatus.Should().Be(SalesCommandStatus.Stale);
+        stale.AttachApplied.Should().BeFalse();
+        Server.CommandCalls.Should().ContainSingle().Which.Command.Expected!.Single()!.Version.Should().Be(selected.Version);
+        _bed.LabelRepo.GetById(N(order))!.Price.Should().Be(123m);
+        _bed.Pending.List().Should().BeEmpty();
+
+        var fresh = _router.GetManualShipmentCandidates(N(customer));
+        var applied = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, fresh, [Pick(fresh, other)]);
+
+        applied.AttachApplied.Should().BeTrue();
+        Server.CommandCalls.Should().HaveCount(2);
+        var commandIds = Server.CommandCalls.Select(call => call.Command.CommandId).ToArray();
+        commandIds.Should().OnlyContain(id => id.HasValue);
+        commandIds.Should().OnlyHaveUniqueItems();
+        Server.CommandCalls[1].Command.Expected!.Single()!.OrderId.Should().Be(other);
+        Server.Order(order)!.Row.ShipmentId.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Bos_secim_komut_yazmaz(bool hasCandidates)
+    {
+        var customer = hasCandidates ? (await _bed.RemoteLabelAsync()).Customer : Guid.NewGuid();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var before = _bed.HttpCount;
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, []);
+
+        result.AttachApplied.Should().BeFalse();
+        _bed.HttpCount.Should().Be(before);
+        _bed.Pending.List().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Destek_dogrulanmadan_aday_secimi_acilmaz()
+    {
+        var (_, customer, _) = await _bed.RemoteLabelAsync();
+        _bankState.CurrentBankState = _bankState.CurrentBankState! with { SupportsShipmentSubset = false };
+
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+
+        selection.IsModeOn.Should().BeTrue();
+        selection.Warning.Should().NotBeNullOrWhiteSpace();
+        selection.Candidates.Should().BeEmpty();
+        Server.CommandCalls.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("heartbeat")]
+    [InlineData("account")]
+    [InlineData("authentication")]
+    [InlineData("license")]
+    [InlineData("license-selection")]
+    [InlineData("replica")]
+    [InlineData("mode")]
+    [InlineData("mode-generation")]
+    [InlineData("customer")]
+    [InlineData("connectivity")]
+    public async Task Secimden_sonra_kapsam_degismesi_yazimi_durdurur(string change)
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var scope = _bankState.CurrentBankState!;
+        _bankState.CurrentBankState = change switch
+        {
+            "heartbeat" => null,
+            "account" => scope with { AccountId = Guid.NewGuid() },
+            "authentication" => scope with { AuthGeneration = scope.AuthGeneration + 1 },
+            "license" => scope with { LicenseId = Guid.NewGuid() },
+            "license-selection" => scope with { LicenseGeneration = scope.LicenseGeneration + 1 },
+            "replica" => scope with { ReplicaId = Guid.NewGuid() },
+            _ => scope,
+        };
+        if (change == "mode") _bed.ModeOff();
+        if (change == "mode-generation") _bed.Exec("UPDATE SalesSyncState SET ModeSeenAt = 174 WHERE Id = 1");
+        if (change == "connectivity") _bed.Online = false;
+        if (change == "customer")
+            _bed.Exec("INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@from, @to, 1)",
+                new { from = N(customer), to = N(Guid.NewGuid()) });
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.RecipientPays, selection, [Pick(selection, order)]);
+
+        result.AttachApplied.Should().BeFalse();
+        result.Warning.Should().NotBeNullOrWhiteSpace();
+        Server.CommandCalls.Should().BeEmpty();
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+        _bed.Pending.List().Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Yerel_fiyat_veya_iptal_degistiğinde_Post_gitmez(bool cancelled)
+    {
+        var session = _bed.LocalSession(ended: false);
+        var customer = N(Guid.NewGuid());
+        var id = _bed.LocalLabel(session, customer);
+        _bed.Exec("UPDATE Label SET ServerVersion = 1 WHERE Id = @id", new { id });
+        var selection = _router.GetManualShipmentCandidates(customer);
+        var selected = Pick(selection, Guid.Parse(id));
+        if (cancelled)
+            _bed.Exec("UPDATE Label SET CancelledAt = 800 WHERE Id = @id", new { id });
+        else
+            _bed.LabelRepo.UpdatePrice(id, 215m);
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            customer, ShipmentDirective.Normal, selection, [selected]);
+
+        result.CommandStatus.Should().Be(SalesCommandStatus.Stale);
+        Server.CommandCalls.Should().BeEmpty();
+        result.AttachApplied.Should().BeFalse();
+        _bed.Pending.List().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Ayni_secim_ikinci_kez_gonderilmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var expected = new[] { Pick(selection, order) };
+
+        var first = _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.Normal, selection, expected);
+        var second = _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.Normal, selection, expected);
+        var results = await Task.WhenAll(first, second);
+
+        results.Count(r => r.AttachApplied).Should().Be(1);
+        Server.CommandCalls.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Bekleyen_kuyruk_iptali_siparisi_secime_kapatir()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var id = N(order);
+        _bed.Sender.Enqueue(_bed.Commands.Cancel([id], Guid.NewGuid().ToString("N")), [id]);
+
+        var result = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
+
+        result.CommandStatus.Should().Be(SalesCommandStatus.Stale);
+        Server.CommandCalls.Should().BeEmpty();
+        _router.GetManualShipmentCandidates(N(customer)).Candidates.Should().ContainSingle()
+            .Which.Expected.Should().BeNull();
+        _bed.Pending.List().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Baglama_sonrasi_mod_degismisse_esik_karari_yerel_yola_dusmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var attached = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
+        attached.AttachApplied.Should().BeTrue();
+        _router.IsManualShipmentSelectionCurrent(N(customer), selection).Should().BeTrue();
+        var shipment = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+        _bed.ModeOff();
+
+        _router.IsManualShipmentSelectionCurrent(N(customer), selection).Should().BeFalse();
+        var decision = await _router.DecideSelectedManualShipmentAsync(
+            N(customer), selection, shipment, ShipmentDecision.ShipNow);
+
+        decision.Problem.Should().NotBeNullOrWhiteSpace();
+        Server.CommandCalls.Should().ContainSingle();
+        _bed.ShipmentRepo.GetById(shipment)!.Status.Should().Be(ShipmentStatus.Pending);
+    }
+
+    [Fact]
+    public async Task Baglama_yaniti_baska_hesaba_uygulanmaz_ve_yonerge_gonderilmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands)
+                _bankState.CurrentBankState = _bankState.CurrentBankState! with { AccountId = Guid.NewGuid() };
+        };
+
+        var attached = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.RecipientPays, selection, [Pick(selection, order)]);
+
+        attached.AttachApplied.Should().BeTrue("sunucu eski kapsamın komutunu uyguladı");
+        attached.DirectiveApplied.Should().BeFalse();
+        attached.Warning.Should().NotBeNullOrWhiteSpace();
+        Server.CommandCalls.Should().ContainSingle();
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Cevrimdisi_veya_guncelleme_reddi_yerel_kargo_yazmaz_ve_kuyruga_girmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        Server.MinClientVersion = "99.0.0";
+        var update = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
+
+        update.CommandStatus.Should().Be(SalesCommandStatus.ClientUpdateRequired);
+        _bed.UpdatePrompts.Should().Be(1);
+        Server.CommandCalls.Should().ContainSingle();
+
+        var fresh = _router.GetManualShipmentCandidates(N(customer));
+        Server.Offline = true;
+        var offline = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.RecipientPays, fresh, [Pick(fresh, order)]);
+
+        offline.CommandStatus.Should().Be(SalesCommandStatus.Offline);
+        offline.Warning.Should().Contain("doğrulanamadı");
+        Server.CommandCalls.Should().ContainSingle();
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+        _bed.Scalar<int>("SELECT COUNT(*) FROM Shipment").Should().Be(0);
+        _bed.Pending.List().Should().BeEmpty();
+    }
+}

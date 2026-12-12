@@ -1,5 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.App.Services.Sales;
+using OrderDeck.Core.Settings;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
 
@@ -29,21 +31,24 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         : this(manualEntry)
     {
         _getCurrentObservation = getCurrentObservation;
-        BankTransfers = new BankTransfersViewModel(() =>
-        {
-            var current = getCurrentObservation();
-            return BankState is not null && current is not null && !_scopeChanged
-                && _scope == ScopeOf(current) ? current : null;
-        }, getPage);
+        BankTransfers = new BankTransfersViewModel(GetScopedObservation, getPage);
     }
 
     internal GelenOdemelerViewModel(DekontEkleViewModel manualEntry, Func<BankStateObservation?> getCurrentObservation,
-        LicenseApiClient bankApi)
+        LicenseApiClient bankApi, IShippingSettingsProvider? shipping = null, BankShippingDecisionEffects? effects = null)
         : this(manualEntry, getCurrentObservation, (scope, state, cursor, ct) =>
             bankApi.GetBankTransfersAsync(scope.LicenseId, state, cursor, ct, scope.AuthGeneration))
     {
         _bankApi = bankApi;
+        ShippingSettings = shipping;
+        ShippingEffects = effects;
+        BankTransfers!.ShippingSteps = new BankShippingStepsViewModel(GetScopedObservation, (scope, ct) =>
+            bankApi.GetBankShippingStepsAsync(scope.LicenseId, ct, scope.AuthGeneration));
     }
+
+    internal LicenseApiClient? BankApi => _bankApi;
+    internal IShippingSettingsProvider? ShippingSettings { get; }
+    internal BankShippingDecisionEffects? ShippingEffects { get; }
 
     internal BankTransferDecisionViewModel? CreateDecision(BankTransferItem row, BankStateObservation scope,
         Func<bool> isSelectionCurrent, Action<Guid> openCustomer)
@@ -71,7 +76,9 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     public BankStateObservation? BankState { get; private set; }
 
     public bool HasBankTransfers => BankState?.Bank is { } bank
-        && (bank.Enabled || bank.Stopped || bank.Revertable || bank.ShippingPending > 0 || _finishingBankRevert);
+        && (bank.Enabled || bank.Stopped || bank.Revertable || bank.ShippingPending > 0 || _finishingBankRevert
+            || BankTransfers?.ShippingSteps is { IsDecisionActive: true }
+            || BankTransfers?.ShippingSteps?.Notice is not null);
 
     public bool IsHavalelerActive => HasBankTransfers && SelectedTabIndex == HavalelerTab;
 
@@ -82,6 +89,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         {
             if (value is not (HavalelerTab or ElleGirTab) || (value == HavalelerTab && !HasBankTransfers)) return;
             if (!SetProperty(ref _selectedTabIndex, value)) return;
+            if (value == HavalelerTab) ManualEntry.InvalidateManualShipment();
             OnPropertyChanged(nameof(IsHavalelerActive));
             UpdateBankTransfersActivity();
         }
@@ -89,8 +97,11 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
 
     internal void Open(BankStateObservation? observation) => UpdateBankState(observation, opening: true);
 
-    internal void UpdateBankState(BankStateObservation? observation, bool finishingBankRevert = false) =>
+    internal void UpdateBankState(BankStateObservation? observation, bool finishingBankRevert = false)
+    {
         UpdateBankState(observation, opening: false, finishingBankRevert: finishingBankRevert);
+        ManualEntry.RefreshManualShipmentContext();
+    }
 
     internal void MarkShown()
     {
@@ -142,8 +153,23 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     private void UpdateBankTransfersActivity()
     {
         if (BankTransfers is not { } transfers) return;
-        if (_drawerShown && IsHavalelerActive) _ = transfers.ActivateAsync();
-        else transfers.Deactivate();
+        if (_drawerShown && IsHavalelerActive)
+        {
+            _ = transfers.ActivateAsync();
+            if (transfers.ShippingSteps is { } shipping) _ = shipping.ActivateAsync();
+        }
+        else
+        {
+            transfers.Deactivate();
+            transfers.ShippingSteps?.Deactivate();
+        }
+    }
+
+    private BankStateObservation? GetScopedObservation()
+    {
+        var current = _getCurrentObservation?.Invoke();
+        return BankState is not null && current is not null && !_scopeChanged && _scope == ScopeOf(current)
+            ? current : null;
     }
 
     private static BankScope ScopeOf(BankStateObservation observation) =>

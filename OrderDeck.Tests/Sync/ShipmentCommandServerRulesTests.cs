@@ -148,6 +148,52 @@ public sealed class ShipmentCommandServerRulesTests : IDisposable
     }
 
     [Fact]
+    public async Task Isaretli_alt_kume_yalniz_secili_siparisi_baglar_isaretsiz_yuk_tam_kume_ister()
+    {
+        var customer = Guid.NewGuid().ToString("N");
+        var session = Session(released: true);
+        var selected = Order(session, customer, 10m, origin: _otherPc);
+        var other = Order(session, customer, 20m, origin: _otherPc);
+        var proposed = Guid.NewGuid();
+        var payload = new SalesAttachShipmentPayload(customer, proposed);
+
+        using var legacyWire = JsonDocument.Parse(payload.ToWireJson());
+        legacyWire.RootElement.TryGetProperty("subset", out _).Should().BeFalse();
+        var fullSet = await SendAsync(payload, [V(selected)]);
+        fullSet.Problem!.Code.Should().Be(SalesCommandProblemCodes.Stale);
+
+        Server.MutateOrder(other, o => o with { Price = 30m });
+        var later = Order(session, customer, 40m, origin: _otherPc);
+        var subset = await SendAsync(payload with { Subset = true }, [V(selected)]);
+
+        subset.Response!.Result.ShipmentId.Should().Be(proposed);
+        subset.Response.Result.Changed.Should().Equal(selected);
+        subset.Response.Result.Pool.Should().Be(10m);
+        Server.Order(other)!.Row.ShipmentId.Should().BeNull();
+        Server.Order(later)!.Row.ShipmentId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Isaretli_bos_expected_aday_varken_stale_aday_yokken_unchanged()
+    {
+        var customer = Guid.NewGuid().ToString("N");
+        var proposed = Guid.NewGuid();
+        var payload = new SalesAttachShipmentPayload(customer, proposed, Subset: true);
+
+        var unchanged = await SendAsync(payload, []);
+        unchanged.Response!.Status.Should().Be(SalesCommandResponse.StatusUnchanged);
+        unchanged.Response.Result.ShipmentId.Should().BeNull();
+
+        var candidate = Order(Session(released: true), customer, 10m, origin: _otherPc);
+        var stale = await SendAsync(payload, []);
+
+        stale.Problem!.Code.Should().Be(SalesCommandProblemCodes.Stale);
+        stale.Problem.Candidates.Should().Equal(V(candidate));
+        Server.Order(candidate)!.Row.ShipmentId.Should().BeNull();
+        Server.Shipment(proposed).Should().BeNull();
+    }
+
+    [Fact]
     public async Task Kargoya_verme_U12_ile_acik_dosyalari_kapatir_turetilmis_dosyada_iptalli_bagi_cozer()
     {
         var customer = Guid.NewGuid().ToString("N");

@@ -232,6 +232,9 @@
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibleConverter}}"/>
                 <TextBlock Text="{Binding ResultMessage}" Style="{StaticResource OptionalHint}"
                            AutomationProperties.LiveSetting="Polite"/>
+                <Button Content="Alıcı ödemeli işareti için müşteri kartını aç" Click="OpenRecipientPaysCustomer_OnClick"
+                        Visibility="{Binding RecipientPaysCustomerId, Converter={StaticResource NullToCollapsedConverter}}"
+                        Margin="{StaticResource OD.Pad.Top3}" Style="{StaticResource OD.Button.Secondary}"/>
             </StackPanel>
             <Button Content="Kapat" Click="Close_OnClick" Margin="{StaticResource OD.Pad.Top3}"
                     Style="{StaticResource OD.Button.Ghost}"/>

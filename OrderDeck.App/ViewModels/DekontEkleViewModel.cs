@@ -68,6 +68,8 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
     private readonly IShippingSettingsProvider _shipping;
     private readonly Services.Drawers.IDrawerService? _drawers;
+    private readonly LabelRepository? _labelRepository;
+    private readonly Services.PriceCorrection.CorrectedPaymentRequests? _paymentBadges;
 
     /// <param name="shipping">Eşik çekmecesinin eşik metni (spec 2026-10-13 §6.2): değerlendirmeyle aynı kaynak — mod
     /// Off'ta yerel ayar, mod On'da lisans geneli ayar.</param>
@@ -80,7 +82,9 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         ILogger<DekontEkleViewModel> log,
         OrderDeck.App.Services.PaymentRequestService? paymentRequest = null,
         Services.Drawers.IDrawerService? drawers = null,
-        Services.Sales.ILabelEditor? editor = null)
+        Services.Sales.ILabelEditor? editor = null,
+        LabelRepository? labelRepository = null,
+        Services.PriceCorrection.CorrectedPaymentRequests? paymentBadges = null)
     {
         _customers = customers;
         _sessions = sessions;
@@ -92,6 +96,8 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         _log = log;
         _paymentRequest = paymentRequest;
         _drawers = drawers;
+        _labelRepository = labelRepository;
+        _paymentBadges = paymentBadges;
     }
 
     public bool CanSave => !IsSaving && Validate() is null;
@@ -102,6 +108,8 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
     private void RefreshCanSave()
     {
+        _formRevision++;
+        _selectionWasStale = false;
         OnPropertyChanged(nameof(CanSave));
         ErrorMessage = null;
     }
@@ -149,15 +157,28 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         try
         {
             ShipmentWarning = null;
-            var result = TrySave();
+            ErrorMessage = null;
+            var revision = _formRevision;
+            var result = InspectPayment(out var customer);
+            if (customer is null || result.Kind == SaveResultKind.Error) return false;
+            var selection = _shipmentEditor.GetManualShipmentCandidates(customer.Id);
+            if (selection.IsModeOn)
+                return await SaveSelectedShipmentAsync(customer, result.Shortage, revision, selection);
 
-            if (result.Kind == SaveResultKind.NeedsShipmentDecision)
+            var directive = ShipmentDirective.Normal;
+            if (result.Shortage is { } match)
             {
-                var directive = await AskShipmentDirectiveAsync(result.Shortage!);
-                if (directive is null) return false;
-                result = CommitWithDirective(directive.Value);
+                var chosen = await AskShipmentDirectiveAsync(match);
+                if (chosen is null) return false;
+                if (revision != _formRevision || _shipmentEditor.GetManualShipmentCandidates(customer.Id).IsModeOn)
+                {
+                    ErrorMessage = ManualScopeChanged;
+                    return false;
+                }
+                directive = chosen.Value;
             }
 
+            result = CommitInternal(directive, localOnly: true);
             if (result.Kind != SaveResultKind.Saved) return false;
 
             // W2-08: mod On'da kargo adımı (attach-shipment) arka planda sürüyor; eşik sorusu adımın sonucuyla.
@@ -166,6 +187,12 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
             await MaybePromptThresholdAsync(result);
             return true;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("Gelen ödeme işlemi doğrulanamadı: {ErrorType}", ex.GetType().Name);
+            ErrorMessage = "Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.";
+            return false;
         }
         finally
         {
@@ -223,6 +250,13 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     /// ya da bulunamazsa satır içi hata döner, hiçbir şey yazılmaz.</summary>
     public SaveResult TrySave()
     {
+        var result = InspectPayment(out _);
+        return result.Kind == SaveResultKind.Saved ? CommitInternal(ShipmentDirective.Normal) : result;
+    }
+
+    private SaveResult InspectPayment(out Customer? customer)
+    {
+        customer = null;
         var validationError = Validate();
         if (validationError is not null)
         {
@@ -232,7 +266,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
         // Kargo zinciri müşterisiz çalışmaz: eskiden bulunamayan müşteride yalnız dekont yazılıyordu, artık
         // yazılacak bir şey kalmadı — sessizce kapanmak "oldu" sanılırdı.
-        var customer = ResolveCustomer();
+        customer = ResolveCustomer();
         if (customer is null)
         {
             _log.LogInformation(
@@ -258,7 +292,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
             }
         }
 
-        return CommitInternal(ShipmentDirective.Normal);
+        return new SaveResult(SaveResultKind.Saved);
     }
 
     /// <summary>Operatör kargo yönergesi çekmecesinde seçim yaptıktan sonra
@@ -268,7 +302,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         return CommitInternal(directive);
     }
 
-    private SaveResult CommitInternal(ShipmentDirective directive)
+    private SaveResult CommitInternal(ShipmentDirective directive, bool localOnly = false)
     {
         try
         {
@@ -294,7 +328,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
             // bağlanır — sonraki yayında eşik doğru hesaplansın.
             // W2-08: adım düzenleyiciden geçer. Mod Off'ta yerel sıra burada, eşzamanlı biter (görev tamamlanmış
             // döner); mod On'da komut arka planda sürer, SaveAsync bekler.
-            var step = TryEvaluateShipmentAsync(directive);
+            var step = TryEvaluateShipmentAsync(directive, localOnly);
             return step.IsCompletedSuccessfully
                 ? new SaveResult(SaveResultKind.Saved, ThresholdContext: step.Result)
                 : new SaveResult(SaveResultKind.Saved) { PendingShipmentStep = step };
@@ -322,7 +356,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     /// ucu yok, ret) ya da adım hata verirse (her iki mod) uyarı <see cref="ShipmentWarning"/>'e yazılır. Hiç
     /// fırlatmaz.
     /// </summary>
-    private async Task<ShipmentDecisionContext?> TryEvaluateShipmentAsync(ShipmentDirective directive)
+    private async Task<ShipmentDecisionContext?> TryEvaluateShipmentAsync(ShipmentDirective directive, bool localOnly)
     {
         try
         {
@@ -330,7 +364,9 @@ public sealed partial class DekontEkleViewModel : ObservableObject
             if (customer is null) return null;
 
             // Aç ya da bul → bağlanmamış etiketleri bağla → yönerge / eşik (mod Off: ShipmentService.AttachAfterPayment).
-            var step = await _shipmentEditor.RunDekontShipmentStepAsync(customer.Id, directive);
+            var step = localOnly
+                ? await _shipmentEditor.RunLocalManualShipmentAsync(customer.Id, directive)
+                : await _shipmentEditor.RunDekontShipmentStepAsync(customer.Id, directive);
             if (step.Warning is { } warning)
             {
                 ShipmentWarning = warning;

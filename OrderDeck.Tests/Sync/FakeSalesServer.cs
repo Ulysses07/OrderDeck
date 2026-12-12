@@ -2906,8 +2906,11 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             return false;
         }
         var expectedById = expected.ToDictionary(e => e.OrderId, e => e.Version);
-        if (candidates.Count != expected.Count
-            || candidates.Any(c => !expectedById.TryGetValue(c.Row.Id, out var v) || v != c.Version))
+        var bound = command.ShipmentSubset && expected.Count != 0
+            ? candidates.Where(c => expectedById.ContainsKey(c.Row.Id)).ToList()
+            : candidates;
+        if (bound.Count != expected.Count
+            || bound.Any(c => !expectedById.TryGetValue(c.Row.Id, out var v) || v != c.Version))
         {
             rejected = ProblemResponse(409, "stale",
                 "Müşterinin bağlanmamış etiketleri bu arada değişti; güncel kümeyle yeniden deneyin.",
@@ -2921,7 +2924,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         }
 
         ServerShipment? target = null;
-        if (candidates.Count > 0)
+        if (bound.Count > 0)
         {
             target = open.FirstOrDefault(s => s.AmountDerivedAt is not null);
             if (target is null)
@@ -2942,7 +2945,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             }
 
             var versions = new List<VersionBody>();
-            foreach (var c in candidates)
+            foreach (var c in bound)
             {
                 var linked = PutOrder(licenseId, c with
                 {
@@ -2953,7 +2956,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             }
             target = PutShipment(licenseId, Derive(_shipments[target.Row.Id], now) with { CommandedAt = now });
             var pool = open.Select(s => _shipments[s.Row.Id]).Where(IsOpen).ToList();
-            resultJson = JsonSerializer.Serialize(new CommandResultBody(candidates.Select(c => c.Row.Id).ToList(), [],
+            resultJson = JsonSerializer.Serialize(new CommandResultBody(bound.Select(c => c.Row.Id).ToList(), [],
                 versions, [new ShipmentAmountBody(target.Row.Id, target.Version, target.Row.CumulativeAmount)])
             {
                 ShipmentId = target.Row.Id,
@@ -3345,7 +3348,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                 }
                 case "attach-shipment":
                 {
-                    // AttachShipmentCommandHandler.TryParse; expected aday kümesinin tamamıdır (öğelerle eşleşmez).
+                    // AttachShipmentCommandHandler.TryParse; subset yoksa expected bütün adayları taşır.
                     var b = p.Deserialize<AttachShipmentBody>(Web);
                     if (string.IsNullOrWhiteSpace(b?.CustomerId) || b.CustomerId.Length > 64)
                     {
@@ -3357,10 +3360,11 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                         error = "proposedShipmentId boş olamaz.";
                         return false;
                     }
+                    var canonicalSubset = b.Subset == true ? ";subset=true" : "";
                     command = new ParsedCommand(kind, expected.Select(e => e.OrderId).Order().ToList(),
-                        $"customer={b.CustomerId};proposed={proposed:N}")
+                        $"customer={b.CustomerId};proposed={proposed:N}{canonicalSubset}")
                     {
-                        CustomerId = b.CustomerId, ProposedShipmentId = proposed,
+                        CustomerId = b.CustomerId, ProposedShipmentId = proposed, ShipmentSubset = b.Subset == true,
                     };
                     return true;
                 }
@@ -3908,7 +3912,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         string? Code);
 
     /// <summary><c>AttachShipmentCommandHandler.Body</c>.</summary>
-    private sealed record AttachShipmentBody(string? CustomerId, Guid? ProposedShipmentId);
+    private sealed record AttachShipmentBody(string? CustomerId, Guid? ProposedShipmentId, bool? Subset);
 
     /// <summary><c>ShipmentDecisionCommandHandler.Body</c>.</summary>
     private sealed record ShipmentDecisionBody(Guid? ShipmentId, string? Decision, int? ExpectedVersion);
@@ -3922,6 +3926,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         /// <summary><c>attach-shipment</c>: müşteri (verildiği gibi; asıl kayda uygulamada çözülür) ve önerilen dosya.</summary>
         public string? CustomerId { get; init; }
         public Guid? ProposedShipmentId { get; init; }
+        public bool ShipmentSubset { get; init; }
 
         /// <summary><c>shipment-decision</c>: dosya, karar ve dosyanın beklenen sürümü.</summary>
         public Guid? ShipmentId { get; init; }

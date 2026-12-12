@@ -27,6 +27,13 @@ public partial class DekontEkleDrawer : UserControl
         _drawer = drawer;
         _vm = vm;
         DataContext = vm;
+        _drawer.Closed += OnClosed;
+    }
+
+    private void OnClosed(Drawer drawer)
+    {
+        drawer.Closed -= OnClosed;
+        _vm.InvalidateManualShipment();
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => _drawer.Close(false);

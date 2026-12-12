@@ -104,7 +104,7 @@ internal sealed class SalesEditTestBed : IDisposable
         _license = new License(Server.Lisans);
         var http = new HttpClient(Server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.11");
-        Api = new LicenseApiClient(http, new LicenseTokenStore());
+        Api = new LicenseApiClient(http, new LicenseTokenStore(), bankHttp: http);
         Envelope = TestSalesEnvelope.For(Db, _license);
         var stateRepo = new SalesSyncStateRepository(Db);
         Commands = new SalesCommandClient(Api, Envelope, stateRepo, LabelRepo, new ShipmentRepository(Db),

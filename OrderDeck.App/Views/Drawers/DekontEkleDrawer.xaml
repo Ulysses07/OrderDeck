@@ -23,6 +23,10 @@
                 <TextBlock Text="Müşteriden ödeme geldiğinde kargo adımını buradan yürüt."
                            Style="{StaticResource OD.Text.Hint}"
                            Margin="0"/>
+                <TextBlock Text="Mod kapalı: müşterinin bütün ödenmemiş siparişleri bağlanır."
+                           Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap"
+                           Visibility="{Binding ShowLocalAttachWarning, Converter={StaticResource BoolToVisibleConverter}}"
+                           Margin="{StaticResource OD.Pad.Top3}"/>
 
                 <!-- Zorunluluğu form söyler: müşteri boşken Kaydet yalnız
                      pasifleşir, satır içi hata görünmez. Eski formdaki

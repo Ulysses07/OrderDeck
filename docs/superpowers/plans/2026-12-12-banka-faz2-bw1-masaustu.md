@@ -12,14 +12,14 @@
 
 **Kaynaklar:** [Banka Faz 2 tasarımı](../specs/2026-10-10-banka-havale-onay-design.md) §2.7, §4.4, §4.6.2–7, §6–9, §11.2, §14–16. Birleşen [S3b planı](2026-12-03-banka-faz2-s3b-onay-tahsis.md) Karar 4, 10, 14–18 ve [S3d planı](2026-12-05-banka-faz2-s3d-kargo.md) Karar 3, 10, 13, 17–19, 21–24, 28 ile B-W1 devir notları, eski tasarımdan ayrılan yerlerde esas. Tel sözleşmesini aşağıdaki dosyaların tabandaki kodu belirler.
 
-## İki PR ve sınırları
+## A ve B bölümleri
 
-| PR | Görevler | İncelenebilir çıktı |
+| Bölüm | Görevler | İncelenebilir çıktı |
 |---|---|---|
 | B-W1a | A1–A6 ve A2b/A3b/A5b | Havaleler sekmesi, lisans sayacı, aday/istek/dekont seçimi, havale kararları ve geri alma |
 | B-W1b | B1–B7 ve B3b/B5b | Kargo kartı ve kararı, ortak sipariş seçici, seçimli Elle gir, alıcı ödemeli işareti, sürüm ve saha kabulü |
 
-B dalı A'nın **birleşmiş** tabanından açılır. A'nın banka sekmesi kargo sayısını bildirebilir fakat kargo kararı için masaüstü güncellemesi gerektiğini gösterir. A tek başına pilot sürüm değildir. İki PR için de `feat(wpf): …`; commit biçimi ve trailer `CLAUDE.md`'de. Burak birleştirir. Master birleşmesi otomatik prod deploy olduğundan yayın penceresi dışında yapılır. Bu planı yazmak birleştirme, paket yayınlama, prod ayarı veya pilot onayı vermez.
+B, Burak'ın toplu birleştirme tercihiyle kabulü tamamlanan A'nın üstünde, aynı taslak #585'te uygulanır. A ve B'nin kabul ölçütleri kendi bölümlerinde izlenir. A tek başına pilot sürümü değildir. Commit biçimi ve trailer `CLAUDE.md`'de. Burak birleştirir. Master birleşmesi otomatik prod deploy olduğundan yayın penceresi dışında yapılır. Bu planı yazmak birleştirme, paket yayınlama, prod ayarı veya pilot onayı vermez.
 
 Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı gör, sonra dar değişiklikle yeşile getir. Görev sonundaki filtreye ek olarak dokunulan mevcut sözleşme testini çalıştır. Yeşil ve incelemeye hazır her görevi kendi commit'inde kaydet. B6 bir saha gözlemidir; yeni işaret üretmeden sonucu kaydet.
 
@@ -42,7 +42,7 @@ Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı g
 | Karar ve seçim | `VariantPickerDrawer` deseni, mevcut `ShipmentDirectiveDrawer`/`ShipmentThresholdDrawer`, `SalesEditRouter`, `IShipmentEditor`, `SalesCommandClient`, `LabelRepository` | `ViewModels/BankTransferDecisionViewModel.cs`, `Views/Drawers/BankTransferDecisionDrawer.xaml(.cs)`, `ViewModels/BankShippingStepsViewModel.cs`, `ViewModels/ShipmentOrderSelectionViewModel.cs`, `Views/Drawers/ShipmentOrderSelectionDrawer.xaml(.cs)` |
 | Yan etkiler ve test | `CustomerDetailViewModel`, `CustomerDetailDrawer`, `CustomerRepository`, `PaymentRequestService`; mevcut HTTP, WPF, çekmece ve iki PC fixture'ları | `Services/Sales/BankShippingDecisionEffects.cs` (WPF'e ait başarı yan etkileri), görevlerde sayılan testler |
 
-## PR A — Havaleler
+## A — Havaleler
 
 ### A1 — Sayacın lisansı ile banka uçlarının lisansını doğrula
 
@@ -130,7 +130,7 @@ Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı g
 
 Son kabul, yapay verili yalıtılmış ASP.NET test kiracısını kullanan gerçek WPF kabuğunda 1366×768 ve 960×768 DIP genişliklerinde tamamlandı. Off, Stopped ve Enabled kipleri, onay ve geri alma, onaylanan listenin boşalması, ikinci lisansa geçiş ve eski sunucu yanıtıyla Elle gir kargo bağlantısı doğrulandı. Klavye odağı, Escape sırası, dar rozet ve maskeli ayrıntı kontrol edildi. 55 satırlık listede kaydırma ve 50+5 sayfalama, pencere üzerinden de doğrulandı. Kaydırma alanı ve koyu temadaki iki eylem başlığı için düzeltme yapıldı. Son Release derlemesi 0 hata ve 0 uyarı verdi, 270 hedefli test geçti.
 
-## PR B — Kargo ve seçimli Elle gir
+## B — Kargo ve seçimli Elle gir
 
 ### B1 — Bekleyen kargo kartı
 
@@ -215,7 +215,7 @@ Son kabul, yapay verili yalıtılmış ASP.NET test kiracısını kullanan gerç
 - [ ] Release WPF derlemesi ve tüm WPF testi. A1 ile B1–B5 sunucu filtreleri, ayrıca `ShippingStepRaceTests|PanelShippingStepsRelationalTests|BankQuestionsCommandRelationalTests` Docker ile. Sözleşme farklılığı varsa önce testte gördüğün gerçek gövdeyi kaydet, planı ve DTO'yu birlikte düzelt. `git diff --check`.
 - [ ] Test ortamında iki PC + panel ile aşağıdaki matrisi doldur. 1366×768 ve 960 px'de fare, klavye, Esc, dar menü noktası, çekmecenin altındaki kuyruk/kod-fiyat ve sabit özet şeridini kontrol et. Ayrı test lisansı ve üretilmiş veriler kullan.
 - [ ] Eski istemci + yeni sunucu: banka soruları hiç açılmamış lisansta mevcut davranış, `BankQuestionsSince` dolu lisansta (sonradan Off olsa da) eski/okunamayan WPF User-Agent ile yalnız `attach-shipment` 409 `client-update-required`. Yeni istemci + eski sunucu: `WpfScopeVerified` yoksa banka uçlarına çağrı yok, `SupportsShipmentSubset` yoksa On'da bağlama yok. Eski imaja geri alma senaryosunda açık seçici ve yeni kalp atışıyla seçimin atıldığını test et; taze kalp atışından hemen önceki dar pencerede eski sunucunun eski tam küme eşitliği, gerçek alt kümeyi 409 ile reddeder ve hiçbir şey yazmaz. Mod Off eski yerel davranır.
-- [ ] Bu ikinci PR'dan üretilen gerçek Velopack sürümü bankanın tabanı. `.github/workflows/release.yml` ve `installer/build.ps1` sürümü pakete ve WPF User-Agent'ına taşır. Test paketinden gelen `OrderDeck-WPF/<sürüm>`'ü doğrula; henüz sürüm numarası ayırma veya tag atma. P1 ve T1 kendi işlerinde tamamlanır. Yönetici 2FA pilot ön koşulunun tamamlandığına dair kayıt, S4 prod doğrulaması ve §14'ün kalan kapıları pilot devrinde görülür.
+- [ ] A ve B'yi içeren gerçek Velopack sürümü bankanın tabanı. `.github/workflows/release.yml` ve `installer/build.ps1` sürümü pakete ve WPF User-Agent'ına taşır. Test paketinden gelen `OrderDeck-WPF/<sürüm>`'ü doğrula; henüz sürüm numarası ayırma veya tag atma. P1 ve T1 kendi işlerinde tamamlanır. Yönetici 2FA pilot ön koşulunun tamamlandığına dair kayıt, S4 prod doğrulaması ve §14'ün kalan kapıları pilot devrinde görülür.
 - [ ] Pilot devrinde Burak, üç PC'nin B-W1 sürümüne geçtiğini, lisansın satış senkronunun On olduğunu ve `DecisionLayerReady`'yi doğrular. `Bank:MinClientVersion` yalnız B-W1'in yayımlanan sürümüdür, `SalesSync:MinClientVersion` değişmez. IBAN hafızası ve havale sorularını açma ayrı pilot adımıdır; yalnız sorular, otomatik onay kapalı. §14'teki ölçümler bilgi için, kabul kapısı değil. Yayın penceresi Paz/Pzt/Çar/Per 20:00–01:00 (İstanbul); devre alma Burak'ın kararı.
 
 | Senaryo | Beklenen sonuç |
@@ -233,4 +233,4 @@ Son kabul, yapay verili yalıtılmış ASP.NET test kiracısını kullanan gerç
 
 - A1'deki beklenen lisans doğrulaması ve `supportsShipmentSubset` uygulama planının ek kararlarıdır. İkisi eklemeli tel alanlarıdır. B5 yeni istemcinin banka hesabı olmayan lisanslarda da sunucu desteğini doğrular.
 - Onay geri alma cümlelerinde eski ana tasarımın §4.6.7 ve soru 8 metni yerine birleşen S3d'nin Karar 13 ve 17'si geçerli. Soru 7'nin “Alıcı öder” ile kalan ücretin kapatılması S5'tedir. WPF bu aşamada kalan borcu silmez.
-- P1 web paneli, T1 gizlilik, 2FA, gerçek pilot açılışı, S5 fazla/eksik ödeme ve “Fazlayı iade ettim”, B-W2a/B-W2b, Elden/Papara ve otomatik onay bu iki PR'a girmez. A5, gelecekteki `client-update-required` mesajını şimdiden anlar.
+- P1 web paneli, T1 gizlilik, 2FA, gerçek pilot açılışı, S5 fazla/eksik ödeme ve “Fazlayı iade ettim”, B-W2a/B-W2b, Elden/Papara ve otomatik onay bu PR'a girmez. A5, gelecekteki `client-update-required` mesajını şimdiden anlar.

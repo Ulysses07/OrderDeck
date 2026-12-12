@@ -223,7 +223,12 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
 
     public void OpenLocalCustomer()
     {
-        if (IsCurrent && CardCustomer is { } customer) _openLocalCustomer?.Invoke(customer.Id);
+        if (CardCustomer is { } customer) OpenLocalCustomer(customer.Id);
+    }
+
+    internal void OpenLocalCustomer(Guid customerId)
+    {
+        if (IsCurrent) _openLocalCustomer?.Invoke(customerId);
     }
 
     /// <summary>Üst görünüm, seçim veya banka kapsamı değiştiğinde çağırır.</summary>

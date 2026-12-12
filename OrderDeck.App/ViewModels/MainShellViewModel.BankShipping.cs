@@ -1,0 +1,115 @@
+using System.Windows;
+using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Sync;
+using OrderDeck.App.Views.Drawers;
+using OrderDeck.Core.Payments;
+using OrderDeck.Core.Sales;
+using OrderDeck.Licensing.Api.Models;
+
+namespace OrderDeck.App.ViewModels;
+
+public sealed partial class MainShellViewModel
+{
+    private async Task ShowBankShippingDecisionAsync(GelenOdemelerViewModel owner, BankTransfersViewModel transfers,
+        BankShippingStepsViewModel shipping, ShippingStepItemDto step, BankStateObservation scope, Func<bool> isCurrent)
+    {
+        if (_drawers is not { } drawers || owner.BankApi is not { } api || _openGelenOdemeler != owner || !isCurrent())
+            return;
+
+        using var lifetime = new CancellationTokenSource();
+        Drawer? openDrawer = null;
+        void Invalidate()
+        {
+            lifetime.Cancel();
+            openDrawer?.Close(false);
+        }
+
+        shipping.ScopeInvalidated += Invalidate;
+        try
+        {
+            var flow = new BankShippingDecisionFlow(isCurrent, () => owner.ShippingSettings?.Current().LicenseWide == true,
+                (id, ct) => api.GetBankShippingCandidatesAsync(scope.LicenseId, id, ct, scope.AuthGeneration),
+                (id, request, ct) => api.DecideBankShippingStepAsync(
+                    scope.LicenseId, id, request, scope.AuthGeneration, ct),
+                PromptAsync, (requestId, result) => owner.ShippingEffects?.Apply(scope, requestId, result),
+                () => Task.WhenAll(shipping.RefreshAsync(),
+                    transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync(lifetime.Token) : Task.CompletedTask),
+                notice => shipping.Notice = notice, shipping.MarkSelectionStale, _log);
+            await flow.RunAsync(step, shipping.NeedsFreshSelection(step.Id), lifetime.Token);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        finally
+        {
+            shipping.ScopeInvalidated -= Invalidate;
+        }
+
+        async Task ShowAsync(string title, Func<Drawer, FrameworkElement> create)
+        {
+            try
+            {
+                await drawers.ShowAsync(title, drawer =>
+                {
+                    openDrawer = drawer;
+                    return create(drawer);
+                });
+            }
+            finally { openDrawer = null; }
+        }
+
+        async Task<BankShippingChoice?> PromptAsync(ShippingStepItemDto row, ShippingCandidatesDto? candidates)
+        {
+            if (candidates is not null)
+            {
+                var input = new ShipmentSelectionInput(candidates.StepVersion, candidates.Payment,
+                    new ShipmentSelectionShipping(candidates.Shipping.Threshold, candidates.Shipping.Fee,
+                        candidates.Shipping.RecipientPays),
+                    candidates.Streams.Select(s => new ShipmentSelectionStream(s.Id, s.StartedAt, s.Live)).ToArray(),
+                    candidates.Orders.Select(o => new ShipmentSelectionOrder(o.Id, o.Version, o.StreamId,
+                        o.Platform, o.Code, o.Price, o.IsShippingFee, o.InRequest, o.UnallocatedRequest,
+                        o.PaidRequest, o.Blocked, o.Live)).ToArray(),
+                    candidates.PreMarked is { } pre ? new ShipmentSelectionPreMark(pre.Kind, pre.OrderIds) : null,
+                    candidates.ShortBy,
+                    candidates.OldestPrefix is { } prefix
+                        ? new ShipmentSelectionPrefix(prefix.OrderCount, prefix.ProductTotal, prefix.Fee) : null,
+                    candidates.LastStream is { } last
+                        ? new ShipmentSelectionLastStream(last.StreamId, last.ProductTotal, last.Fee, last.Difference) : null);
+                var choices = new ShipmentSelectionDecision[]
+                {
+                    new("normal", "Normal"),
+                    new("hold", "Kargo beklesin"),
+                    new("recipient-pays", "Alıcı ödemeli")
+                }.Where(choice => row.AllowedDecisions.Contains(choice.Value)).ToArray();
+                var vm = new ShipmentOrderSelectionViewModel(input, choices,
+                    row.AllowedDecisions.Contains("normal") ? new("normal", "Normal (bağlamadan kapat)") : null,
+                    stale: shipping.NeedsFreshSelection(row.Id));
+                await ShowAsync("Ödenen siparişleri seç", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+                return vm.Result is { } choice
+                    ? new BankShippingChoice(choice.Decision,
+                        choice.Orders.Select(o => new ShippingOrderTokenDto(o.Id, o.Version)).ToArray()) : null;
+            }
+
+            if (row.Reason == "threshold")
+            {
+                var snapshot = owner.ShippingSettings?.Current().Settings;
+                var vm = new ShipmentThresholdDialogViewModel(row, snapshot?.FreeShippingThreshold, snapshot?.ShippingFee);
+                await ShowAsync("Ücretsiz Kargo Hakkı", drawer => new ShipmentThresholdDrawer(drawer, vm));
+                return vm.ChosenDecision switch
+                {
+                    ShipmentDecision.ShipNow => new("ship-now"),
+                    ShipmentDecision.Hold => new("hold"),
+                    _ => null
+                };
+            }
+
+            var directive = new ShipmentDirectiveDialogViewModel(row);
+            await ShowAsync("Kargo yönergesi", drawer => new ShipmentDirectiveDrawer(drawer, directive));
+            return directive.ChosenDirective switch
+            {
+                ShipmentDirective.Hold => new("hold"),
+                ShipmentDirective.RecipientPays => new("recipient-pays"),
+                ShipmentDirective.Normal => new("normal"),
+                _ => null
+            };
+        }
+    }
+}

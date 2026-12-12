@@ -232,6 +232,20 @@
                            TextWrapping="Wrap"
                            Margin="{StaticResource OD.Pad.Top3}"
                            Visibility="{Binding OpenShipmentWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
+
+                <Button Content="Alıcı ödemeli işaretini kaldır"
+                        Command="{Binding ClearRecipientPaysCommand}"
+                        Style="{StaticResource OD.Button.Secondary}"
+                        HorizontalAlignment="Left"
+                        Margin="{StaticResource OD.Pad.Top3}"
+                        Visibility="{Binding RecipientPaysActive, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Text="{Binding RecipientPaysMessage}"
+                           Style="{StaticResource OD.Text.Hint}"
+                           Foreground="{StaticResource OD.Brush.Amber}"
+                           TextWrapping="Wrap"
+                           Margin="{StaticResource OD.Pad.Top3}"
+                           AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding RecipientPaysMessage, Converter={StaticResource NullToCollapsedConverter}}"/>
             </StackPanel>
         </Border>
 

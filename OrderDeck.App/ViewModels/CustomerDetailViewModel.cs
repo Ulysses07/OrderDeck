@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Microsoft.Extensions.Logging;
 using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sales;
@@ -27,10 +28,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     private readonly GiveawayRepository _giveaways;
     private readonly StreamSessionService _sessions;
     private readonly LicenseApiClient _api;
+    private readonly ILogger<CustomerDetailViewModel>? _log;
 
-    /// <summary>Çekmece açmanın tek yolu (spec §6). Testte verilmiyor — oradaki
-    /// senaryolar hiçbir çekmece açan komutu tetiklemiyor, null kalması
-    /// komutları sessizce erken döndürüyor.</summary>
+    /// <summary>Çekmece açmanın tek yolu (spec §6). Çekmece gerektirmeyen testlerde null kalabilir.</summary>
     private readonly IDrawerService? _drawers;
 
     /// <summary>Açık kargo dosyası sayımı (iki açık kargo uyarısı). DI kayıtlı tekil örneği verir;
@@ -48,6 +48,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     public Action<string>? BackupConfirmed { get; set; }
 
     private string? _customerId;
+    private PaymentPerson? _paymentPerson;
 
     [ObservableProperty][NotifyPropertyChangedFor(nameof(Display))][NotifyPropertyChangedFor(nameof(HeaderName))] private string _username = "";
     [ObservableProperty] private string _platform = "";
@@ -76,6 +77,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     /// <summary>Kişinin birden fazla açık kargo dosyası varsa uyarı metni, yoksa null.</summary>
     [ObservableProperty] private string? _openShipmentWarning;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ClearRecipientPaysCommand))]
+    private bool _recipientPaysActive;
+
+    [ObservableProperty] private string? _recipientPaysMessage;
 
     /// <summary>Son iptal/geri alma işleminin satır içi sonucu (uygulanamayan etiketler ve sebebi; §5.3, §5.7);
     /// sorun yoksa null. Pop-up yok. Seçim değişince kalkar.</summary>
@@ -136,7 +143,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         LicenseApiClient api,
         IDrawerService? drawers = null,
         ShipmentRepository? shipments = null,
-        ILabelEditor? editor = null)
+        ILabelEditor? editor = null,
+        ILogger<CustomerDetailViewModel>? log = null)
     {
         _customers = customers;
         _labels = labels;
@@ -147,6 +155,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _drawers = drawers;
         _shipments = shipments;
         _editor = editor ?? new LocalLabelEditor(labelService);
+        _log = log;
 
         SelectedLabels.CollectionChanged += (_, _) =>
         {
@@ -197,14 +206,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         Address = c.Address;
         Tckn = c.Tckn;
 
-        // Bağlı tüm platform kimlikleri: birleşik müşteride grubun tüm satırları,
-        // tekilde sadece bu satır.
-        Identities.Clear();
-        var members = !string.IsNullOrWhiteSpace(c.GroupId)
-            ? _customers.GetGroupMembers(c.GroupId!)
-            : new[] { c };
-        foreach (var m in members)
-            Identities.Add($"{CustomerIdentityText.PlatformLabel(m.Platform)}: {CustomerIdentityText.Handle(m)}");
+        RecipientPaysMessage = null;
+        ReloadPerson(c);
 
         ReloadLabels();
 
@@ -224,6 +227,51 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _ = ReloadBalanceAsync();
 
         return true;
+    }
+
+    private void ReloadPerson(Customer? customer)
+    {
+        _paymentPerson = customer is null ? null : _customers.GetPaymentPerson(customer.Id);
+        RecipientPaysActive = _paymentPerson?.RecipientPaysActive == true;
+
+        Identities.Clear();
+        if (customer is null) return;
+        var members = !string.IsNullOrWhiteSpace(customer.GroupId)
+            ? _customers.GetGroupMembers(customer.GroupId)
+            : new[] { customer };
+        foreach (var member in members)
+            Identities.Add($"{CustomerIdentityText.PlatformLabel(member.Platform)}: {CustomerIdentityText.Handle(member)}");
+    }
+
+    private bool CanClearRecipientPays() => _drawers is not null && RecipientPaysActive;
+
+    [RelayCommand(CanExecute = nameof(CanClearRecipientPays))]
+    private async Task ClearRecipientPaysAsync()
+    {
+        var person = _paymentPerson;
+        if (_drawers is null || person?.RecipientPaysActive != true) return;
+
+        try
+        {
+            var confirmed = await _drawers.ShowAsync("Alıcı ödemeli işaretini kaldır",
+                drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
+                    "Bu kişinin bağlı hesaplarındaki alıcı ödemeli işareti kaldırılsın mı?", "Kaldır"));
+            if (!confirmed || !ReferenceEquals(_paymentPerson, person)) return;
+
+            var cleared = _customers.TryClearRecipientPaysForPerson(person.LeasedId, person.MemberIds);
+            if (cleared)
+                _log?.LogInformation("Recipient-pays flag removal confirmed for customer {CustomerId}", person.LeasedId);
+
+            ReloadPerson(_customers.GetById(person.LeasedId));
+            RecipientPaysMessage = cleared
+                ? null
+                : "Bağlı hesaplar değişti. İşaret görünüyorsa işlemi yeniden onaylayın.";
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning(ex, "Could not complete recipient-pays flag removal for customer {CustomerId}", person.LeasedId);
+            RecipientPaysMessage = "İşaretin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
+        }
     }
 
     /// <summary>Kartın bakiye kimliği (server WpfCustomerProjection.Id). Açılan satır GUID ("N") ise o satır — bugünkü gibi.

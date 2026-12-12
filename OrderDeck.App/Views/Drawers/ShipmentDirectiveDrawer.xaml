@@ -20,19 +20,22 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Text="Müşteri kargo ücretini iletmemiş"
+        <TextBlock Grid.Row="0" Text="{Binding Heading}"
                    TextWrapping="Wrap"
                    FontFamily="{StaticResource OD.Font.Sans}"
                    FontSize="{StaticResource OD.Font.F2}"
                    FontWeight="Bold"
                    Foreground="{StaticResource OD.Brush.Amber}"/>
 
-        <TextBlock Grid.Row="1" TextWrapping="Wrap"
-                   Margin="{StaticResource OD.Pad.Top5}"
-                   FontFamily="{StaticResource OD.Font.Sans}"
-                   FontSize="{StaticResource OD.Font.F1}"
-                   Foreground="{StaticResource OD.Brush.TextDim}"
-                   Text="Gelen tutar sadece ürün toplamı kadar; kargo ücreti dahil değil. Kargo nasıl yönlendirilsin?"/>
+        <StackPanel Grid.Row="1" Margin="{StaticResource OD.Pad.Top5}">
+            <TextBlock Text="{Binding PayerNamePlaceholder}" Style="{StaticResource OD.Text.Section}"
+                       Visibility="{Binding IsBankDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
+            <TextBlock TextWrapping="Wrap"
+                       FontFamily="{StaticResource OD.Font.Sans}"
+                       FontSize="{StaticResource OD.Font.F1}"
+                       Foreground="{StaticResource OD.Brush.TextDim}"
+                       Text="{Binding Description}"/>
+        </StackPanel>
 
         <!-- Tutar dökümü. İki sütun: etiket solda, rakam sağda ve mono —
              rakamlar alt alta hizalansın. -->
@@ -49,8 +52,8 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
-                    <RowDefinition/>
-                    <RowDefinition/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition/>
                     <RowDefinition/>
                 </Grid.RowDefinitions>
@@ -68,15 +71,19 @@
                     </Style>
                 </Grid.Resources>
 
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Ürün toplamı"/>
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Ürün toplamı"
+                           Visibility="{Binding IsManualDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
                 <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource Num}"
+                           Visibility="{Binding IsManualDecision, Converter={StaticResource BoolToVisibleConverter}}"
                            Text="{Binding ProductTotalText}"/>
 
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Kargo ücreti"/>
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Kargo ücreti"
+                           Visibility="{Binding IsManualDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
                 <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource Num}"
+                           Visibility="{Binding IsManualDecision, Converter={StaticResource BoolToVisibleConverter}}"
                            Text="{Binding ShippingFeeText}"/>
 
-                <TextBlock Grid.Row="2" Grid.Column="0" Text="Beklenen toplam"/>
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="{Binding ExpectedLabel}"/>
                 <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource Num}"
                            FontWeight="Bold" Text="{Binding ExpectedAmountText}"/>
 
@@ -89,13 +96,20 @@
         <StackPanel Grid.Row="3" Margin="{StaticResource OD.Pad.Top5}">
             <Button Content="Alıcı Ödemeli"
                     Style="{StaticResource OD.Button.Primary}"
+                    Visibility="{Binding CanRecipientPays, Converter={StaticResource BoolToVisibleConverter}}"
                     Click="OnRecipientPays"
                     ToolTip="Kargo şirketi alıcıdan tahsil edecek; etikette belirgin işaret olur."/>
             <Button Content="Kargo Beklesin"
                     Style="{StaticResource OD.Button.Secondary}"
+                    Visibility="{Binding CanHold, Converter={StaticResource BoolToVisibleConverter}}"
                     Margin="{StaticResource OD.Pad.Top5}"
                     Click="OnHold"
                     ToolTip="Kargosu depoda bekler; sonraki yayında toplam eşiği geçince kargolanır."/>
+            <Button Content="Normal"
+                    Style="{StaticResource OD.Button.Secondary}"
+                    Margin="{StaticResource OD.Pad.Top5}"
+                    Visibility="{Binding CanNormal, Converter={StaticResource BoolToVisibleConverter}}"
+                    Click="OnNormal"/>
             <!-- Vazgeç iki gerçek seçeneğin ağırlığını taşımamalı, o yüzden
                  Ghost kaldı; ama üstündeki ikisi ortalıyken sola yaslı durması
                  hizayı bozuyordu (Ghost'un kendi kalıbı nav öğesi). -->

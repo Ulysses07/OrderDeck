@@ -2,6 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="clr-namespace:OrderDeck.App.ViewModels"
+             xmlns:drawers="clr-namespace:OrderDeck.App.Views.Drawers"
              Language="tr-TR">
     <UserControl.Resources>
         <Style x:Key="BankStatus" TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
@@ -21,9 +22,13 @@
                        AutomationProperties.LiveSetting="Polite"/>
             <TextBlock Text="{Binding DecisionNotice, TargetNullValue=''}" Style="{StaticResource BankStatus}"
                        AutomationProperties.LiveSetting="Polite"/>
-            <TextBlock Text="{Binding ShippingPending, StringFormat='Kargo bekleyen: {0} · otomatik güncellenir'}"
-                       Style="{StaticResource BankStatus}"
-                       Visibility="{Binding HasShippingPending, Converter={StaticResource BoolToVisibleConverter}}"/>
+            <ContentControl Content="{Binding ShippingSteps}">
+                <ContentControl.ContentTemplate>
+                    <DataTemplate>
+                        <drawers:BankShippingStepsView DataContext="{Binding}"/>
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
             <WrapPanel Margin="{StaticResource OD.Pad.Bottom3}">
                 <WrapPanel Visibility="{Binding Enabled, Converter={StaticResource BoolToVisibleConverter}}">
                     <Button Content="Onay bekleyen" Style="{StaticResource OD.Button.Ghost}"

@@ -44,6 +44,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     }
 
     public ReadOnlyObservableCollection<BankTransferItem> Rows { get; }
+    public BankShippingStepsViewModel? ShippingSteps { get; internal set; }
     internal Func<BankTransferItem, BankStateObservation, Func<bool>, Task>? ShowDetailsAsync { get; set; }
     internal event Action? SelectionContextChanged;
 

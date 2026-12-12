@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Threading.Tasks;
 using FluentAssertions;
 using Moq;
+using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
@@ -46,7 +48,7 @@ public class CustomerDetailViewModelTests
         Mock<IClock> Clock,
         CustomerDetailViewModel Vm);
 
-    private static Harness Build(bool withShipments = false)
+    private static Harness Build(bool withShipments = false, IDrawerService? drawers = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -68,10 +70,8 @@ public class CustomerDetailViewModelTests
         // Network call yapmaz çünkü test'ler hiçbir noktada balance reload tetiklemiyor.
         var stubHttp = new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") };
         var api = new LicenseApiClient(stubHttp, new LicenseTokenStore());
-        var vm = withShipments
-            ? new CustomerDetailViewModel(customerRepo, labelRepo, labelSvc, giveawayRepo, sessionSvc, api,
-                shipments: new ShipmentRepository(db))
-            : new CustomerDetailViewModel(customerRepo, labelRepo, labelSvc, giveawayRepo, sessionSvc, api);
+        var vm = new CustomerDetailViewModel(customerRepo, labelRepo, labelSvc, giveawayRepo, sessionSvc, api,
+            drawers: drawers, shipments: withShipments ? new ShipmentRepository(db) : null);
         return new Harness(db, customerRepo, labelRepo, labelSvc, giveawayRepo,
                            sessionRepo, sessionSvc, clock, vm);
     }
@@ -169,6 +169,82 @@ public class CustomerDetailViewModelTests
 
         h.Vm.NotesEdit.Should().Be("",
             "the bound TextBox cannot show a null — VM normalizes to empty string");
+    }
+
+    [Fact]
+    public async Task Alici_odemeli_diger_uyede_aciksa_kartta_gorunur_iptal_yazmaz()
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .ReturnsAsync(false).Verifiable();
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var instagram = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), username: Guid.NewGuid().ToString("N"),
+            displayName: null);
+        var tiktok = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), username: Guid.NewGuid().ToString("N"),
+            platform: "tiktok", displayName: null);
+        var group = Guid.NewGuid().ToString("N");
+        h.Customers.SetGroupId(instagram.Id, group);
+        h.Customers.SetGroupId(tiktok.Id, group);
+        h.Customers.SetRecipientPaysActive(tiktok.Id, true);
+
+        h.Vm.Load(instagram.Id).Should().BeTrue();
+        h.Vm.RecipientPaysActive.Should().BeTrue();
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeTrue();
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        drawers.Verify();
+        h.Customers.GetById(instagram.Id)!.RecipientPaysActive.Should().BeFalse();
+        h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysMessage.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Alici_odemeli_onayi_acikken_uyeler_degistiyse_kart_tazelenir_yeniden_onay_ister()
+    {
+        var confirmation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.SetupSequence(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .Returns(confirmation.Task)
+            .ReturnsAsync(true);
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var instagram = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), username: Guid.NewGuid().ToString("N"),
+            displayName: null);
+        var tiktok = SeedCustomer(h, id: Guid.NewGuid().ToString("N"), username: Guid.NewGuid().ToString("N"),
+            platform: "tiktok", displayName: null);
+        var group = Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { instagram.Id, tiktok.Id })
+        {
+            h.Customers.SetGroupId(id, group);
+            h.Customers.SetRecipientPaysActive(id, true);
+        }
+
+        h.Vm.Load(instagram.Id).Should().BeTrue();
+        var unsavedNotes = Guid.NewGuid().ToString("N");
+        h.Vm.NotesEdit = unsavedNotes;
+        var pending = h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeFalse();
+        h.Customers.UnmergeGroup(group);
+        confirmation.SetResult(true);
+        await pending;
+
+        h.Customers.GetById(instagram.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysMessage.Should().Contain("yeniden onaylayın");
+        h.Vm.Identities.Should().Equal($"Instagram: {instagram.Username}");
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        drawers.Verify(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()), Times.Exactly(2));
+        h.Customers.GetById(instagram.Id)!.RecipientPaysActive.Should().BeFalse();
+        h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysActive.Should().BeFalse();
+        h.Vm.RecipientPaysMessage.Should().BeNull();
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeFalse();
+        h.Vm.NotesEdit.Should().Be(unsavedNotes);
+        h.Customers.GetById(instagram.Id)!.Notes.Should().BeNull();
     }
 
     // ─── Kimlik rozetleri ────────────────────────────────────────────────────

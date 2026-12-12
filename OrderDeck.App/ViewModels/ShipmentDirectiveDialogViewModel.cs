@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.Core.Payments;
+using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
 
@@ -25,12 +26,36 @@ public sealed partial class ShipmentDirectiveDialogViewModel : ObservableObject
         ShortfallText = $"{match.ExpectedAmount - match.DekontAmount:0.##} TL";
     }
 
+    internal ShipmentDirectiveDialogViewModel(ShippingStepItemDto step)
+    {
+        IsBankDecision = true;
+        var row = new BankShippingStepsViewModel.Row(step);
+        Heading = row.Reason;
+        Description = "Bu havalenin kargo yönergesini seçin.";
+        PayerNamePlaceholder = row.CustomerDisplay;
+        DekontAmountText = $"{step.Amount:N2} TL";
+        ExpectedAmountText = step.Debt is { } debt ? $"{debt:N2} TL" : "—";
+        CanHold = step.AllowedDecisions.Contains("hold");
+        CanRecipientPays = step.AllowedDecisions.Contains("recipient-pays");
+        CanNormal = step.AllowedDecisions.Contains("normal");
+    }
+
+    public bool IsBankDecision { get; }
+    public bool IsManualDecision => !IsBankDecision;
+    public bool CanHold { get; } = true;
+    public bool CanRecipientPays { get; } = true;
+    public bool CanNormal { get; }
+    public string Heading { get; } = "Müşteri kargo ücretini iletmemiş";
+    public string Description { get; } =
+        "Gelen tutar sadece ürün toplamı kadar; kargo ücreti dahil değil. Kargo nasıl yönlendirilsin?";
+    public string ExpectedLabel => IsBankDecision ? "Borç" : "Beklenen toplam";
+
     public string PayerNamePlaceholder { get; }
-    public string ProductTotalText { get; }
-    public string ShippingFeeText { get; }
+    public string ProductTotalText { get; } = "";
+    public string ShippingFeeText { get; } = "";
     public string ExpectedAmountText { get; }
     public string DekontAmountText { get; }
-    public string ShortfallText { get; }
+    public string ShortfallText { get; } = "";
 
     /// <summary>Vendor kararı — dialog code-behind tarafından set edilir.
     /// null kalırsa Vazgeç seçildi.</summary>

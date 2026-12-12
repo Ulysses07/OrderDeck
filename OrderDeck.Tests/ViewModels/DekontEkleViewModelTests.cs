@@ -243,7 +243,9 @@ public sealed class DekontEkleViewModelTests
         var fx = new Fixture();
         SeedCustomer(fx);
         var editor = new Mock<OrderDeck.App.Services.Sales.ILabelEditor>();
-        editor.Setup(e => e.RunDekontShipmentStepAsync(
+        editor.Setup(e => e.GetManualShipmentCandidates(It.IsAny<string>()))
+            .Returns(new OrderDeck.App.Services.Sales.ManualShipmentSelection(false, null, []));
+        editor.Setup(e => e.RunLocalManualShipmentAsync(
                 It.IsAny<string>(), It.IsAny<ShipmentDirective>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("yerel yazım hatası"));
         var vm = new DekontEkleViewModel(fx.Customers, fx.Sessions, new PaymentMatcherService(fx.Labels, fx.Shipping),

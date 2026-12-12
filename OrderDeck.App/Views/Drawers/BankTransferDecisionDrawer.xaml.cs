@@ -76,6 +76,11 @@ public partial class BankTransferDecisionDrawer : UserControl
 
     private void OpenCustomer_OnClick(object sender, RoutedEventArgs e) => _viewModel.OpenLocalCustomer();
 
+    private void OpenRecipientPaysCustomer_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (_revert?.RecipientPaysCustomerId is { } customerId) _viewModel.OpenLocalCustomer(customerId);
+    }
+
     private async void Confirm_OnClick(object sender, RoutedEventArgs e)
     {
         if (_actions is not null) await _actions.ConfirmAsync();

@@ -364,16 +364,24 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
     ///   <item>Ağ hatası ve zaman aşımı → <see cref="SalesCommandTransport.Offline"/>.</item>
     ///   <item>5xx ve öbür kodlar → <see cref="SalesCommandTransport.Failed"/>.</item>
     /// </list>
+    /// <paramref name="expectedAuthGeneration"/> verildiğinde istek o oturumda bir kez başlatılır.
     /// Yalnız <paramref name="ct"/> iptali fırlatır (<see cref="OperationCanceledException"/>).
     /// </summary>
     public async Task<SalesCommandHttpResult> PostSalesCommandAsync(
-        Guid licenseId, SalesCommandRequest req, CancellationToken ct = default)
+        Guid licenseId, SalesCommandRequest req, CancellationToken ct = default, long? expectedAuthGeneration = null)
     {
         HttpResponseMessage resp;
         try
         {
-            resp = await SendJsonAsync(HttpMethod.Post, $"/api/v1/licenses/{licenseId}/sales/commands", req, ct)
-                .ConfigureAwait(false);
+            var path = $"/api/v1/licenses/{licenseId}/sales/commands";
+            var pending = expectedAuthGeneration is { } generation
+                ? TrySendPinnedJsonAsync(HttpMethod.Post, path, req, ct, generation)
+                : SendJsonAsync(HttpMethod.Post, path, req, ct);
+            if (pending is null)
+                return new SalesCommandHttpResult(SalesCommandTransport.Failed, 0,
+                    Error: _bankHttp is null ? "bank-client-unavailable" : "account-changed");
+
+            resp = await pending.ConfigureAwait(false);
         }
         catch (LicenseApiNetworkException ex)
         {
@@ -1202,9 +1210,24 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         }
     }
 
-    private async Task<HttpResponseMessage> SendJsonAsync<TReq>(
-        HttpMethod method, string path, TReq body, CancellationToken ct, string? bearerToken = null)
+    private Task<HttpResponseMessage>? TrySendPinnedJsonAsync<TReq>(
+        HttpMethod method, string path, TReq body, CancellationToken ct, long expectedAuthGeneration)
     {
+        ct.ThrowIfCancellationRequested();
+        // Doğrulama ve gönderimin başlangıcı aynı oturum kilidinde. Banka hattında otomatik tekrar yoktur.
+        return _bankHttp is { } http
+            ? StartBankRetry?.Invoke(expectedAuthGeneration, auth =>
+                auth.CustomerId != Guid.Empty && TryGetBankAuthorization(auth, out _)
+                    ? SendJsonAsync(method, path, body, ct, auth.Token, http)
+                    : null)
+            : null;
+    }
+
+    private async Task<HttpResponseMessage> SendJsonAsync<TReq>(
+        HttpMethod method, string path, TReq body, CancellationToken ct, string? bearerToken = null,
+        HttpClient? client = null)
+    {
+        var http = client ?? _http;
         // Two attempts max: original send → on 401, ask the refresh callback for
         // a fresh token, rebuild the request (HttpRequestMessage is single-use)
         // and try once more. Skip the retry path for the auth endpoints
@@ -1219,7 +1242,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
             if (bearerToken is not null)
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             HttpResponseMessage resp;
-            try { resp = await _http.SendAsync(req, ct); }
+            try { resp = await http.SendAsync(req, ct); }
             catch (HttpRequestException ex) { throw new LicenseApiNetworkException(ex.Message, ex); }
             catch (TaskCanceledException ex) when (!ct.IsCancellationRequested) { throw new LicenseApiNetworkException("timeout", ex); }
 
@@ -1233,7 +1256,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
                 // Rotation gave up. Re-issue the request once unauthenticated so
                 // the caller observes a deterministic 401 (not a stale resp).
                 req = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body, options: JsonOpts) };
-                try { return await _http.SendAsync(req, ct); }
+                try { return await http.SendAsync(req, ct); }
                 catch (HttpRequestException ex) { throw new LicenseApiNetworkException(ex.Message, ex); }
                 catch (TaskCanceledException ex) when (!ct.IsCancellationRequested) { throw new LicenseApiNetworkException("timeout", ex); }
             }

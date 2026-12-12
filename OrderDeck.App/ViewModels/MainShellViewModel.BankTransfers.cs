@@ -68,6 +68,9 @@ public sealed partial class MainShellViewModel
         {
             transfers.ShowDetailsAsync = (row, scope, isSelected) => ShowBankTransferDetailsAsync(vm, row, scope, isSelected);
             transfers.SelectionContextChanged += RefreshBankDecisionContext;
+            if (transfers.ShippingSteps is { } shipping)
+                shipping.ShowStepAsync = (step, scope, isCurrent) =>
+                    ShowBankShippingDecisionAsync(vm, transfers, shipping, step, scope, isCurrent);
         }
         vm.Open(_bankStateSource?.CurrentBankState);
         _openGelenOdemeler = vm;
@@ -151,6 +154,7 @@ public sealed partial class MainShellViewModel
         {
             transfers.ShowDetailsAsync = null;
             transfers.SelectionContextChanged -= RefreshBankDecisionContext;
+            if (transfers.ShippingSteps is { } shipping) shipping.ShowStepAsync = null;
         }
         vm?.Close();
         RefreshBankDecisionContext();

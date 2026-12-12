@@ -1,0 +1,58 @@
+<UserControl x:Class="OrderDeck.App.Views.Drawers.BankShippingStepsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Language="tr-TR">
+    <UserControl.Resources>
+        <Style x:Key="ShippingHint" TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Visibility" Value="{Binding Text, RelativeSource={RelativeSource Self},
+                Converter={StaticResource NullToCollapsedConverter}}"/>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel>
+        <TextBlock Text="{Binding Notice}" Style="{StaticResource ShippingHint}" AutomationProperties.LiveSetting="Polite"/>
+        <Border Visibility="{Binding HasCard, Converter={StaticResource BoolToVisibleConverter}}"
+                CornerRadius="{StaticResource OD.Radius.Md}" Background="{StaticResource OD.Brush.Surface2}"
+                Padding="{StaticResource OD.Pad.3}" Margin="{StaticResource OD.Pad.Bottom3}">
+            <StackPanel>
+                <TextBlock Text="{Binding PendingCount, StringFormat='Kargo kararı bekleyenler ({0})'}"
+                           Style="{StaticResource OD.Text.Section}" TextWrapping="Wrap"/>
+                <TextBlock Text="İlk 200 adım" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsTruncated, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Text="Kargo adımları okunuyor…" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Text="{Binding Error}" Style="{StaticResource ShippingHint}" AutomationProperties.LiveSetting="Polite"/>
+                <ItemsControl ItemsSource="{Binding Rows}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border BorderThickness="0,0,0,1" BorderBrush="{StaticResource OD.Brush.Border}"
+                                    Padding="{StaticResource OD.Pad.3}">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding CustomerDisplay}" Style="{StaticResource OD.Text.Label}" TextWrapping="Wrap"/>
+                                    <WrapPanel>
+                                        <TextBlock Text="{Binding Step.Amount, StringFormat='{}{0:N2} ₺ · '}" Style="{StaticResource OD.Text.Hint}"/>
+                                        <TextBlock Text="{Binding Step.OrderCount, StringFormat='{}{0} sipariş'}" Style="{StaticResource OD.Text.Hint}"/>
+                                    </WrapPanel>
+                                    <TextBlock Text="{Binding Reason}" Style="{StaticResource ShippingHint}"/>
+                                    <TextBlock Text="Karar saklanır, yayın devredilince bağlanacak" Style="{StaticResource OD.Text.Hint}"
+                                               TextWrapping="Wrap"
+                                               Visibility="{Binding ShowLiveNotice, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                    <TextBlock Text="{Binding Step.Shipment.Amount, StringFormat='Dosya · {0:N2} ₺', TargetNullValue={x:Null}}"
+                                               Style="{StaticResource ShippingHint}"/>
+                                    <TextBlock Text="{Binding Step.Pool, StringFormat='Havuz · {0:N2} ₺', TargetNullValue={x:Null}}"
+                                               Style="{StaticResource ShippingHint}"/>
+                                    <Button Content="Karar ver" Style="{StaticResource OD.Button.Secondary}"
+                                            Visibility="{Binding CanDecide, Converter={StaticResource BoolToVisibleConverter}}"
+                                            Command="{Binding DataContext.OpenStepCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                            CommandParameter="{Binding}"/>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <Button Content="Kargo adımlarını yenile" Style="{StaticResource OD.Button.Ghost}"
+                        Command="{Binding RefreshCommand}"/>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

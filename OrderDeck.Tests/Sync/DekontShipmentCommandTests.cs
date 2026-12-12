@@ -3,6 +3,7 @@ using System.Windows;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Payments;
@@ -18,8 +19,8 @@ namespace OrderDeck.Tests.Sync;
 /// <summary>
 /// Dekontun kargo adımı ve eşik kararı yönlendiriciden (W2-08; spec 2026-10-13 §5.3 "Dekont kargo adımı" ve "Eşik
 /// çekmecesi kararı", §5.8 "Dekont kaydı", §7.1–§7.3). 2026-10-19'dan beri adım "Gelen Ödemeler" çekmecesinden yürür ve
-/// hiçbir <c>Payment</c> satırı yazılmaz. Mod On'da dosya sunucunun: <c>attach-shipment</c> (beklenen
-/// küme yerel bağlanmamış etiketler; <c>stale</c>'de sunucunun kümesiyle bir kez daha) ve <c>shipment-decision</c>
+/// hiçbir <c>Payment</c> satırı yazılmaz. Mod On'da <c>attach-shipment</c> seçilen siparişlerin donmuş sürümlerini,
+/// <c>shipment-decision</c> dosya kararını gönderir
 /// (beklenen sürüm aynanın <c>ServerVersion</c>'ı); yanıt kilit altında aynaya iner, yerel <c>Shipment</c>'a hiç
 /// yazılmaz. Mod Off'ta bugünkü yerel sıra, ağsız ve eşzamanlı. Sunucu <see cref="FakeSalesServer"/>, çekmeceler
 /// gerçek WPF içerikleriyle kurulur (STA) ve operatörün seçimi ViewModel'lerine yazılır.
@@ -33,10 +34,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         public ShipmentDirective? Directive { get; set; }
         public ShipmentDecision? Decision { get; set; }
 
-        /// <summary>Verilirse eşik çekmecesinin sırayla açılışlarının kararları (sonrası null); yoksa hep
-        /// <see cref="Decision"/>.</summary>
-        public Queue<ShipmentDecision?>? Decisions { get; set; }
         public Action? BeforeDecision { get; set; }
+        public Func<ShipmentOrderSelectionViewModel, bool>? SelectOrders { get; set; }
+        public List<ShipmentOrderSelectionViewModel> Selections { get; } = new();
         public ShipmentThresholdDialogViewModel? Threshold { get; private set; }
         public List<ShipmentThresholdDialogViewModel> Thresholds { get; } = new();
 
@@ -51,12 +51,16 @@ public sealed class DekontShipmentCommandTests : IDisposable
                 case ShipmentDirectiveDialogViewModel directive:
                     directive.ChosenDirective = Directive;
                     break;
+                case ShipmentOrderSelectionViewModel selection:
+                    Selections.Add(selection);
+                    if (SelectOrders is { } select) return Task.FromResult(select(selection));
+                    if (!selection.AreAllSelected) selection.ToggleAll();
+                    return Task.FromResult(selection.TrySubmit(selection.AllowedDecisions.Single()));
                 case ShipmentThresholdDialogViewModel threshold:
                     Threshold = threshold;
                     Thresholds.Add(threshold);
                     BeforeDecision?.Invoke();
-                    threshold.ChosenDecision = Decisions is null ? Decision
-                        : Decisions.Count > 0 ? Decisions.Dequeue() : null;
+                    threshold.ChosenDecision = Decision;
                     break;
             }
             return Task.FromResult(true);
@@ -66,6 +70,16 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     private readonly SalesEditTestBed _bed = new();
+    private readonly SalesEditRouter _router;
+
+    public DekontShipmentCommandTests()
+    {
+        var state = new SelectedManualShipmentTests.BankState
+        {
+            CurrentBankState = SelectedManualShipmentTests.Observe(_bed),
+        };
+        _router = SelectedManualShipmentTests.CreateRouter(_bed, state);
+    }
 
     public void Dispose() => _bed.Dispose();
 
@@ -78,7 +92,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         OrderDeck.App.Services.PaymentRequestService? paymentRequest = null, bool routed = true) =>
         new(_bed.Customers, _bed.Sessions,
             new PaymentMatcherService(_bed.LabelRepo, _bed.Shipping), _bed.Shipments, _bed.Shipping,
-            log ?? NullLogger<DekontEkleViewModel>.Instance, paymentRequest, drawers, routed ? _bed.Router : null)
+            log ?? NullLogger<DekontEkleViewModel>.Instance, paymentRequest, drawers ?? new Drawers(), routed ? _router : null)
         {
             AmountText = amount, CustomerPlatform = "tiktok", CustomerUsername = "alici_ornek",
         };
@@ -104,25 +118,38 @@ public sealed class DekontShipmentCommandTests : IDisposable
     // ── mod On: attach-shipment ────────────────────────────────────────────
 
     [Fact]
-    public async Task Mod_On_dekont_attach_shipment_gonderir_beklenen_kume_yerel_baglanmamis_etiketler_yanit_aynaya_iner_Odendi()
+    public async Task Mod_On_dekont_yalniz_secilen_siparisi_baglar_ve_Odendi_gosterir()
     {
         var (session, customer, order) = await _bed.RemoteLabelAsync(150m);
+        var other = _bed.RemoteOrder(session, customer, 80m);
+        await _bed.PullAsync();
         _bed.ModeOn();
         var before = _bed.Local(order);
-        var vm = Vm("150");
+        var drawers = new Drawers
+        {
+            SelectOrders = selection =>
+            {
+                foreach (var row in selection.Groups.SelectMany(g => g.Products))
+                    row.IsSelected = row.Order.Id == order;
+                return selection.TrySubmit(selection.AllowedDecisions.Single());
+            },
+        };
+        var vm = Vm("150", drawers);
 
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.Faults.Should().BeEmpty();
         var call = Server.CommandCalls.Should().ContainSingle().Subject;
         call.Command.Kind.Should().Be("attach-shipment");
+        call.Command.Payload!.Value.GetProperty("subset").GetBoolean().Should().BeTrue();
         PayloadString(call, "customerId").Should().Be(N(customer), "yerel asıl Id");
         call.Command.Expected!.Select(e => (e!.OrderId, e.Version)).Should().Equal([(order, 1)],
-            "beklenen küme: yerel bağlanmamış etiketler ve sunucu sürümleri");
+            "seçilmiş sipariş ve görülen sunucu sürümü");
         var proposed = Guid.Parse(PayloadString(call, "proposedShipmentId"));
 
         var label = _bed.LabelRepo.GetById(N(order))!;
         label.ShipmentId.Should().Be(N(proposed), "yanıtın satırı kilit altında yazıldı (ABORT yok)");
+        _bed.LabelRepo.GetById(N(other))!.ShipmentId.Should().BeNull();
         var after = _bed.Local(order);
         after.SyncedAt.Should().Be(before.SyncedAt, "akış öğesi gibi: gönderim kuyruğuna dokunulmaz (DM8)");
         after.Revision.Should().Be(before.Revision);
@@ -141,52 +168,19 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Bayat_aday_kumesinde_sunucunun_kumesiyle_tam_bir_kez_yeniden_denenir()
+    public async Task Aday_seciminden_vazgecmek_ve_baglamadan_kapatmak_ayri_sonuclardir()
     {
-        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
-        // Bu bilgisayarın canlı yayınında aynı kişinin henüz sunucuya gitmemiş etiketi: yerelde bağlanmamış,
-        // sunucunun aday kümesinde yok.
-        var live = _bed.LocalSession(ended: false);
-        var unsent = _bed.LocalLabel(live, N(customer), 90m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var vm = Vm("150");
+        var drawers = new Drawers { SelectOrders = _ => false };
+        var vm = Vm("150", drawers);
 
-        (await vm.SaveAsync()).Should().BeTrue();
+        (await vm.SaveAsync()).Should().BeFalse("vazgeçince form açık kalır");
+        drawers.SelectOrders = selection => selection.TryCloseWithoutAttach();
+        (await vm.SaveAsync()).Should().BeTrue("bağlamadan kapatma formu kapatır");
 
-        var calls = Server.CommandCalls;
-        calls.Should().HaveCount(2, "stale'den sonra tam bir kez");
-        calls[0].Command.Expected!.Select(e => e!.OrderId).Should().BeEquivalentTo([order, Guid.Parse(unsent)]);
-        calls[1].Command.Expected!.Select(e => (e!.OrderId, e.Version)).Should().Equal([(order, 1)],
-            "yeniden deneme sunucunun aday kümesiyle");
-        calls[1].Command.CommandId.Should().Be(calls[0].Command.CommandId, "aynı niyet");
-        PayloadString(calls[1], "proposedShipmentId").Should().Be(PayloadString(calls[0], "proposedShipmentId"),
-            "önerilen dosya Id'si yeniden denemede aynı");
-        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().Be(
-            Guid.Parse(PayloadString(calls[0], "proposedShipmentId")).ToString("N"));
-        _bed.LabelRepo.GetById(unsent)!.ShipmentId.Should().BeNull("bir sonraki dekont onu alır");
-        vm.ShipmentWarning.Should().BeNull();
-    }
-
-    [Fact]
-    public async Task Ikinci_stale_adimi_uyariyla_atlar_ucuncu_istek_yok()
-    {
-        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
-        var live = _bed.LocalSession(ended: false);
-        _bed.LocalLabel(live, N(customer), 90m);
-        _bed.ModeOn();
-        var commands = 0;
-        Server.DuringPush = endpoint =>
-        {
-            // Yeniden denemeden hemen önce başka bilgisayar aynı etiketi değiştirir: küme yine bayat.
-            if (endpoint == FakeSalesServer.SalesCommands && ++commands == 2)
-                Server.MutateOrder(order, o => o with { PrintBatchId = "b-baska" });
-        };
-        var vm = Vm("150");
-
-        (await vm.SaveAsync()).Should().BeTrue("uyarı şeritte, çekmece kapanır");
-
-        Server.CommandCalls.Should().HaveCount(2);
-        vm.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.Stale));
+        drawers.Selections.Should().HaveCount(2);
+        Server.CommandCalls.Should().BeEmpty();
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
         ShipmentRows().Should().Be(0);
         PaymentRows().Should().Be(0);
@@ -214,7 +208,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.Should().Equal("Ücretsiz Kargo Hakkı");
+        drawers.Titles.Last().Should().Be("Ücretsiz Kargo Hakkı");
+        drawers.Selections.Should().ContainSingle();
         drawers.Threshold!.CumulativeAmount.Should().Be(150m, "eşik attach-shipment yanıtının havuzuyla");
         var calls = Server.CommandCalls;
         calls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
@@ -244,7 +239,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.Should().Equal("Ücretsiz Kargo Hakkı");
+        drawers.Titles.Last().Should().Be("Ücretsiz Kargo Hakkı");
         drawers.Threshold!.FreeShippingThreshold.Should().Be(140m);
         drawers.Threshold.ThresholdText.Should().Be("140,00 TL");
         drawers.Threshold.CumulativeAmount.Should().Be(150m);
@@ -292,7 +287,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
         firstResult.Should().BeTrue();
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"],
             "zincir bir kez koştu");
-        drawers.Titles.Should().Equal(["Ücretsiz Kargo Hakkı"], "eşik çekmecesi bir kez açıldı");
+        drawers.Thresholds.Should().ContainSingle("eşik çekmecesi bir kez açıldı");
+        drawers.Selections.Should().ContainSingle();
         canSaveWhileSaving.Should().BeFalse("kaydetme sürerken Kaydet pasif");
         vm.CanSave.Should().BeTrue("zincir bitti: form yeniden kullanılabilir");
         vm.ShipmentWarning.Should().BeNull();
@@ -309,7 +305,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.Should().Equal(["Kargo Ücreti Eksik"], "Hold kararı eşik çekmecesi açmaz");
+        drawers.Titles.First().Should().Be("Kargo Ücreti Eksik");
+        drawers.Selections.Should().ContainSingle();
+        drawers.Thresholds.Should().BeEmpty("Hold kararı eşik çekmecesi açmaz");
         var calls = Server.CommandCalls;
         calls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
         PayloadString(calls[1], "decision").Should().Be("hold");
@@ -358,7 +356,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
-        vm.ShipmentWarning.Should().Be(
+        vm.ShipmentWarning.Should().Contain(
             SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.ShipmentShippedDecision));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped,
@@ -378,26 +376,22 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Bayat_dosya_surumunde_karar_sessizce_yeniden_denenmez_ayna_tazelenir_plan_yeniden_gosterilir()
+    public async Task Bayat_dosya_surumunde_baglama_korunur_karar_sessizce_yeniden_denenmez()
     {
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, null]) };
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
         drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order,
             s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
         var vm = Vm("150", drawers);
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"],
-            "kargoda sessiz yeniden deneme yok (§5.3); ikinci çekmecede operatör karar vermedi");
-        drawers.Thresholds.Should().HaveCount(2, "plan güncel havuzla bir kez yeniden gösterilir (§5.3)");
-        drawers.Thresholds[0].Notice.Should().BeNull();
-        drawers.Thresholds[1].Notice.Should().Be(SalesCommandMessages.Stale);
-        drawers.Thresholds[1].Context.Shipment!.Status.Should().Be(ShipmentStatus.Held, "aynanın güncel hâli");
-        vm.ShipmentWarning.Should().Be(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale),
-            "karar verilmedi: şerit sebebi söyler");
+        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
+        drawers.Thresholds.Should().ContainSingle();
+        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı")
+            .And.Contain(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         var mirror = _bed.ShipmentRepo.GetById(shipmentId)!;
         mirror.Status.Should().Be(ShipmentStatus.Held);
@@ -405,24 +399,25 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Bayat_karardan_sonra_yeniden_gosterilen_planda_verilen_karar_guncel_surumle_uygulanir()
+    public async Task Kargo_dosyasinda_sonradan_verilen_acik_karar_guncel_surumle_uygulanir()
     {
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, ShipmentDecision.ShipNow]) };
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
         drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order,
             s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
         var vm = Vm("150", drawers);
 
         (await vm.SaveAsync()).Should().BeTrue();
 
+        var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+        var settled = await _router.DecideShipmentAsync(shipmentId, ShipmentDecision.ShipNow);
+
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(
             ["attach-shipment", "shipment-decision", "shipment-decision"]);
-        var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
-        Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("shipped", "operatörün ikinci kararı uygulandı");
+        settled.Shipment!.Status.Should().Be(ShipmentStatus.Shipped);
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped);
-        vm.ShipmentWarning.Should().BeNull("karar uygulandı");
     }
 
     [Fact]
@@ -431,7 +426,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, ShipmentDecision.ShipNow]) };
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
         drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order, s => s with { CumulativeAmount = 60m });
         var vm = Vm("150", drawers);
 
@@ -439,7 +434,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         drawers.Thresholds.Should().ContainSingle("eşiğin altında karar sorulmaz (§7.2)");
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
-        vm.ShipmentWarning.Should().Be(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
+        vm.ShipmentWarning.Should().Contain(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
     }
 
     [Fact]
@@ -491,12 +486,10 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var log = new CapturingLogger<DekontEkleViewModel>();
         var vm = Vm("150", log: log);
 
-        (await vm.SaveAsync()).Should().BeTrue("çekmece kapanır, sebep şeritte");
+        (await vm.SaveAsync()).Should().BeFalse("form açık kalır");
 
         PaymentRows().Should().Be(0, "dekont kaydı kalktı: çevrimdışıyken de hiçbir şey yazılmaz");
-        vm.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentDeferred);
-        vm.ShipmentWarning.Should().Be(
-            "Kargo adımı yapılamadı: sunucuya ulaşılamadı. Bağlantı gelince Gelen Ödemeler'den yeniden kaydet.");
+        vm.ErrorMessage.Should().Contain(SalesCommandMessages.Offline);
         _bed.HttpCount.Should().Be(http, "çevrimdışıyken istek gitmez");
         ShipmentRows().Should().Be(0);
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
@@ -512,9 +505,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var log = new CapturingLogger<DekontEkleViewModel>();
         var vm = Vm("150", log: log);
 
-        (await vm.SaveAsync()).Should().BeTrue();
+        (await vm.SaveAsync()).Should().BeFalse();
 
-        vm.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentDeferred);
+        vm.ErrorMessage.Should().Contain("doğrulanamadı");
         PaymentRows().Should().Be(0);
         ShipmentRows().Should().Be(0);
         log.Warnings.Should().BeEmpty();
@@ -529,20 +522,20 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         Server.EnqueueStatus(FakeSalesServer.Commands, 404);
         var missing = Vm("150");
-        (await missing.SaveAsync()).Should().BeTrue();
-        missing.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentDeferred);
+        (await missing.SaveAsync()).Should().BeFalse();
+        missing.ErrorMessage.Should().Contain(SalesCommandMessages.EndpointMissing);
 
         _bed.Connectivity.Report(SalesCommandStatus.Applied);              // uç yeniden denenebilir
         Server.MinClientVersion = "99.0.0";
         var update = Vm("150");
-        (await update.SaveAsync()).Should().BeTrue();
-        update.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.ClientUpdateRequired));
+        (await update.SaveAsync()).Should().BeFalse();
+        update.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.ClientUpdateRequired));
 
         Server.MinClientVersion = "0.9.11";
         Server.MaxAttachCandidates = 0;
         var tooMany = Vm("150");
-        (await tooMany.SaveAsync()).Should().BeTrue();
-        tooMany.ShipmentWarning.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.TooManyCandidates(1)));
+        (await tooMany.SaveAsync()).Should().BeFalse();
+        tooMany.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.TooManyCandidates(1)));
         _bed.Scalar<int>("SELECT COUNT(*) FROM SalesConflictLog WHERE Kind = @kind",
             new { kind = SalesConflictLog.CommandTooManyCandidates }).Should().Be(1);
 

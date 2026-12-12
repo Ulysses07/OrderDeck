@@ -32,12 +32,14 @@ public partial class ShipmentThresholdDrawer : UserControl
 
     private void OnShipNow(object sender, RoutedEventArgs e)
     {
+        if (!_vm.CanShipNow) return;
         _vm.ChosenDecision = ShipmentDecision.ShipNow;
         _drawer.Close(true);
     }
 
     private void OnHold(object sender, RoutedEventArgs e)
     {
+        if (!_vm.CanHold) return;
         _vm.ChosenDecision = ShipmentDecision.Hold;
         _drawer.Close(true);
     }
