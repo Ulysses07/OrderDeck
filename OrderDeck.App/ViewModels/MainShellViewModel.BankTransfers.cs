@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
@@ -109,8 +110,25 @@ public sealed partial class MainShellViewModel
         {
             if (!isSelected() || owner.BankTransfers is not { } transfers) return Task.CompletedTask;
 
-            return Task.WhenAll(transfers.CompleteDecisionAsync(removedId, message),
-                transfers.ShippingSteps is { HasCard: true } shipping ? shipping.RefreshAsync() : Task.CompletedTask);
+            var transferRefresh = transfers.CompleteDecisionAsync(removedId, message);
+            var shippingRefresh = transfers.ShippingSteps switch
+            {
+                { HasCard: true } shipping => shipping.RefreshAsync(),
+                not null when _bankDecisionActions is { ApprovalApplied: true } && owner.IsHavalelerActive
+                    && _bankStateSource is { CurrentBankState: { Bank: { ShippingPending: 0 } } current } bankState
+                    && BankShippingStepsViewModel.IsScopeCurrent(scope, current) => RefreshBankStateAsync(bankState),
+                _ => Task.CompletedTask,
+            };
+            return Task.WhenAll(transferRefresh, shippingRefresh);
+        }
+
+        async Task RefreshBankStateAsync(IBankStateSource bankState)
+        {
+            try { await bankState.RefreshAsync(); }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Havale onayından sonra satış durumu yenilenemedi");
+            }
         }
 
         using var actions = owner.CreateDecisionActions(vm, scope, CompleteAsync);

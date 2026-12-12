@@ -6,13 +6,18 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.Core.Settings;
+using OrderDeck.Core.Storage;
+using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Licensing.Storage;
+using OrderDeck.Tests.Sync;
 using OrderDeck.Tests.TestHelpers;
 using static OrderDeck.App.ViewModels.BankTransferDecisionActions;
 
@@ -74,18 +79,44 @@ public sealed class BankTransfersDrawerTests
     }
 
     [Theory]
-    [InlineData(1, false, "Havale onaylandı.")]
-    [InlineData(1, true, "Başka yerde yanıtlandı")]
-    [InlineData(0, false, "Havale onaylandı.")]
-    public void Havale_karari_pozitif_kargo_kartini_kalp_atisi_beklemeden_yeniler(
-        int pendingCount, bool alreadyDecided, string expectedNotice)
+    [InlineData(1, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(0, true, false)]
+    [InlineData(0, false, false)]
+    [InlineData(0, false, true)]
+    public void Havale_karari_kargo_kartini_dogrulanmis_kalp_atisiyla_yeniler(
+        int pendingCount, bool alreadyDecided, bool closeTab)
     {
         var error = ThemeTestHost.RunOnSta(() =>
         {
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
             var initial = TestBankStateSource.Observation();
-            var observed = initial with { Bank = initial.Bank! with { ShippingPending = pendingCount } };
-            var source = new TestBankStateSource { CurrentBankState = observed };
+            using var db = new InMemorySqlite();
+            new MigrationRunner(db).Run();
+            using var sales = new FakeSalesServer { Bank = initial.Bank! with { ShippingPending = pendingCount } };
+            using var salesTransport = new HttpMessageInvoker(sales, disposeHandler: false);
+            var releaseHeartbeat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatReads = 0;
+            using var salesHttp = new HttpClient(new FakeHttpMessageHandler(async request =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/sales/state", StringComparison.Ordinal)
+                    && Interlocked.Increment(ref heartbeatReads) > 1)
+                {
+                    await releaseHeartbeat.Task.ConfigureAwait(false);
+                    sales.Bank = initial.Bank! with { Awaiting = 0, ShippingPending = 1 };
+                }
+                return await salesTransport.SendAsync(request, CancellationToken.None).ConfigureAwait(false);
+            })) { BaseAddress = new Uri("https://example.invalid") };
+            var license = new HeartbeatLicense(sales.Lisans);
+            var settings = new AppSettings();
+            var state = new SalesSyncStateService(new LicenseApiClient(salesHttp, new LicenseTokenStore()),
+                TestSalesEnvelope.For(db, license), new ReplicaIdentityRepository(db), new SalesSyncStateRepository(db),
+                license, () => settings, NullLogger<SalesSyncStateService>.Instance,
+                () => (initial.AccountId, initial.AuthGeneration));
+            Assert.Equal(SalesStateTourOutcome.Ok,
+                Task.Run(() => state.TourOnceAsync(CancellationToken.None)).GetAwaiter().GetResult());
+            var source = new SalesSyncBankStateSource(state);
+            var observed = Assert.IsType<BankStateObservation>(source.CurrentBankState);
             var customer = new BankCustomerRef(Guid.NewGuid().ToString("N"), null, null);
             var transfer = new BankTransferItem(Guid.NewGuid(), Revision, "awaiting", 60m, At,
                 IbanMasked: null, Description: null, DescriptionPurged: false, Proposal: customer, ManualCustomer: null,
@@ -115,7 +146,8 @@ public sealed class BankTransfersDrawerTests
                 if (request.Method == HttpMethod.Get && path == bankPath + "/shipping-steps?state=pending")
                 {
                     shippingReads++;
-                    var page = new ShippingStepListDto(decisionSubmitted ? [existingStep, addedStep] : [existingStep]);
+                    var page = new ShippingStepListDto(pendingCount == 0
+                        ? [addedStep] : decisionSubmitted ? [existingStep, addedStep] : [existingStep]);
                     return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
                 }
                 if (request.Method == HttpMethod.Get && path == bankPath + "?state=awaiting&take=50")
@@ -150,6 +182,7 @@ public sealed class BankTransfersDrawerTests
                 Assert.Equal(pendingCount, shipping.PendingCount);
                 Assert.Equal(pendingCount > 0, shipping.HasCard);
                 Assert.Equal(pendingCount > 0 ? 1 : 0, shippingReads);
+                Assert.Equal(1, Volatile.Read(ref heartbeatReads));
                 Guid[] initialSteps = pendingCount > 0 ? [existingStep.Id] : [];
                 Assert.Equal(initialSteps, shipping.Rows.Select(row => row.Step.Id));
 
@@ -161,20 +194,47 @@ public sealed class BankTransfersDrawerTests
                 var actions = Assert.IsType<BankTransferDecisionActions>(actionPanel.DataContext);
                 Assert.True(actions.CanConfirm);
                 var completion = actions.ConfirmAsync();
+                var needsHeartbeat = pendingCount == 0 && !alreadyDecided;
+                if (needsHeartbeat)
+                {
+                    Assert.True(WpfWait.Until(() => Volatile.Read(ref heartbeatReads) == 2 || completion.IsCompleted));
+                    Assert.Equal(2, Volatile.Read(ref heartbeatReads));
+                    Assert.False(shipping.HasCard);
+                    Assert.Empty(shipping.Rows);
+                    Assert.Equal(0, shippingReads);
+                    if (closeTab)
+                        payments.SelectedTabIndex = 1;
+                    releaseHeartbeat.SetResult();
+                }
                 Assert.True(WpfWait.Until(() => completion.IsCompleted));
                 completion.GetAwaiter().GetResult();
 
+                if (closeTab)
+                {
+                    Assert.True(WpfWait.Until(() => payments.BankState?.Bank?.ShippingPending == 1));
+                    Assert.False(shipping.HasCard);
+                    Assert.Empty(shipping.Rows);
+                    Assert.Equal(0, shippingReads);
+                    Assert.Equal(2, Volatile.Read(ref heartbeatReads));
+                    return;
+                }
+
+                var expectedNotice = alreadyDecided ? "Başka yerde yanıtlandı" : "Havale onaylandı.";
+                var expectedReads = needsHeartbeat ? 1 : pendingCount > 0 ? 2 : 0;
+                Assert.True(WpfWait.Until(() => shippingReads == expectedReads && !shipping.IsLoading));
                 Assert.Equal(expectedNotice, transfers.DecisionNotice);
                 Assert.Equal(2, transferReads);
                 Assert.Empty(transfers.Rows);
-                Assert.Equal(pendingCount > 0 ? 2 : 0, shippingReads);
-                Assert.Equal(pendingCount, shipping.PendingCount);
-                Assert.Equal(pendingCount > 0, shipping.HasCard);
-                Guid[] expectedSteps = pendingCount > 0 ? [existingStep.Id, addedStep.Id] : [];
+                Assert.Equal(needsHeartbeat ? 2 : 1, Volatile.Read(ref heartbeatReads));
+                Assert.Equal(needsHeartbeat ? 1 : pendingCount, shipping.PendingCount);
+                Assert.Equal(needsHeartbeat || pendingCount > 0, shipping.HasCard);
+                Guid[] expectedSteps = needsHeartbeat ? [addedStep.Id]
+                    : pendingCount > 0 ? [existingStep.Id, addedStep.Id] : [];
                 Assert.Equal(expectedSteps, shipping.Rows.Select(row => row.Step.Id));
             }
             finally
             {
+                releaseHeartbeat.TrySetResult();
                 paymentsDrawer.Close(false);
                 Assert.True(WpfWait.Until(() => openPayments.IsCompletedSuccessfully));
             }
@@ -182,6 +242,8 @@ public sealed class BankTransfersDrawerTests
 
         Assert.Null(error);
     }
+
+    private sealed record HeartbeatLicense(string CurrentLicenseKey) : ICurrentLicenseProvider;
 
     private static IEnumerable<T> VisualDescendants<T>(DependencyObject root) where T : DependencyObject
     {

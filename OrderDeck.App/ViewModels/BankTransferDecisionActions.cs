@@ -63,6 +63,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         && (DismissReason == "other" || string.IsNullOrWhiteSpace(DismissNote));
     public bool CanEnterDismissNote => CanInteract && CanReview && DismissReason == "other";
     public bool IsBusy => _flight is not null;
+    internal bool ApprovalApplied { get; private set; }
     public string? ResultMessage
     {
         get => _resultMessage;
@@ -153,6 +154,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
             if (!IsCurrent || result.Code == "account-changed") return;
             var success = result is { Status: 200, Value: { DecisionRevision: >= 0 } value }
                 && !string.IsNullOrWhiteSpace(value.Decision);
+            ApprovalApplied = success && operation == Operation.Confirm && result.Value!.Decision == "approved";
             var message = success ? SuccessMessage(operation, result.Value!) : FailureMessage(result);
             ResultMessage = message;
             if (IsCurrent) await _completionRefresh(success ? id : null, message);
