@@ -4,7 +4,9 @@ using OrderDeck.Licensing.Api.Models;
 namespace OrderDeck.App.ViewModels;
 
 internal sealed class BankShippingDecisionFlow(
-    Func<bool> isCurrent,
+    Func<bool> isPromptCurrent,
+    Func<bool> isScopeCurrent,
+    Func<bool> isUiCurrent,
     Func<bool> isSalesOn,
     Func<Guid, CancellationToken, Task<BankApiResult<ShippingCandidatesDto>>> getCandidates,
     Func<Guid, ShippingDecideRequest, CancellationToken, Task<BankApiResult<ShippingDecideResultDto>>> decide,
@@ -18,10 +20,10 @@ internal sealed class BankShippingDecisionFlow(
     internal const string Stale = "Bilgi değişti, yenilendi. Siparişleri yeniden seçin.";
     private const string ModeOff = "Mod kapalı. ‘Elle gir’ sekmesini kullanın.";
 
-    internal async Task RunAsync(ShippingStepItemDto step, bool clearPreMark, CancellationToken ct)
+    internal async Task RunAsync(ShippingStepItemDto step, bool clearPreMark, CancellationToken uiToken)
     {
-        bool Current() => !ct.IsCancellationRequested && isCurrent();
-        if (!Current()) return;
+        bool CanPrompt() => !uiToken.IsCancellationRequested && isPromptCurrent();
+        if (!CanPrompt()) return;
         if (!isSalesOn())
         {
             showNotice(ModeOff);
@@ -31,18 +33,18 @@ internal sealed class BankShippingDecisionFlow(
         ShippingCandidatesDto? candidates = null;
         if (step.Selectable)
         {
-            var response = await getCandidates(step.Id, ct);
-            if (!Current()) return;
+            var response = await getCandidates(step.Id, uiToken);
+            if (!CanPrompt()) return;
             if (response is not { Status: 200, Value: { } value })
             {
-                await HandleFailureAsync(step.Id, response.Status, response.Code);
+                await HandleFailureAsync(response.Status, response.Code, showInUi: true);
                 return;
             }
             candidates = clearPreMark ? value with { PreMarked = null } : value;
         }
 
         var choice = await prompt(step, candidates);
-        if (!Current() || choice is null) return;
+        if (!CanPrompt() || choice is null) return;
         if (!isSalesOn())
         {
             showNotice(ModeOff);
@@ -56,13 +58,17 @@ internal sealed class BankShippingDecisionFlow(
         if (step.Selectable && (request.OrderIds is null || (request.OrderIds.Count == 0 && choice.Decision != "normal")))
             return;
 
-        var result = await decide(step.Id, request, ct);
-        if (!Current()) return;
+        // Onaylanan POST, çekmece kapansa da sunucuda işlenmiş olabilir.
+        var result = await decide(step.Id, request, CancellationToken.None);
+        if (!isScopeCurrent()) return;
         if (result is not { Status: 200, Value: { } valueResult })
         {
-            await HandleFailureAsync(step.Id, result.Status, result.Code);
+            await HandleFailureAsync(result.Status, result.Code, showInUi: isUiCurrent());
             return;
         }
+
+        var secondary = applyEffects(requestId, valueResult);
+        if (!isUiCurrent()) return;
 
         var message = valueResult switch
         {
@@ -71,13 +77,13 @@ internal sealed class BankShippingDecisionFlow(
             { Stored: true } => "Karar kaydedildi, bağlama bekleniyor.",
             _ => "Kargo kararı uygulandı."
         };
-        var secondary = applyEffects(requestId, valueResult);
         showNotice(secondary is null ? message : $"{message} {secondary}");
         await refresh();
 
-        async Task HandleFailureAsync(Guid id, int status, string? code)
+        async Task HandleFailureAsync(int status, string? code, bool showInUi)
         {
-            if (!Current()) return;
+            if (code == "stale") selectionIsStale(step.Id);
+            if (!showInUi) return;
             var message = code switch
             {
                 "stale" => Stale,
@@ -90,8 +96,7 @@ internal sealed class BankShippingDecisionFlow(
                 _ => "Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin."
             };
             if (code is "orders-not-allowed" or "invalid-request" or "invalid-decision")
-                log.LogWarning("Banka kargo kararı reddedildi: {Code}, {StepId}", code, id);
-            if (code == "stale") selectionIsStale(id);
+                log.LogWarning("Banka kargo kararı reddedildi: {Code}, {StepId}", code, step.Id);
             showNotice(message);
             if (code is "stale" or "mode-off" or "sibling-pending" || status == 404) await refresh();
         }

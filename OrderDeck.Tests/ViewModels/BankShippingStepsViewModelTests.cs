@@ -155,6 +155,29 @@ public sealed class BankShippingStepsViewModelTests
         Assert.False(fixture.ViewModel.IsLoading);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Kapali_sekmede_kapsam_degisiminden_sonra_eski_bayat_secim_uygulanmaz(bool changeLicense)
+    {
+        var fixture = new Fixture(1);
+        var step = Step();
+        fixture.Load = _ => Task.FromResult(Page(step));
+        await fixture.ViewModel.ActivateAsync();
+        fixture.ViewModel.MarkSelectionStale(step.Id);
+        Assert.True(fixture.ViewModel.NeedsFreshSelection(step.Id));
+        fixture.ViewModel.Deactivate();
+
+        var oldScope = fixture.Observation;
+        fixture.Observation = changeLicense
+            ? oldScope with { LicenseId = Guid.NewGuid(), LicenseGeneration = oldScope.LicenseGeneration + 1 }
+            : oldScope with { AuthGeneration = oldScope.AuthGeneration + 1 };
+        await fixture.ViewModel.ActivateAsync();
+
+        Assert.Equal(step.Id, Assert.Single(fixture.ViewModel.Rows).Step.Id);
+        Assert.False(fixture.ViewModel.NeedsFreshSelection(step.Id));
+    }
+
     private static ShippingStepItemDto Step() => new(
         Id: Guid.NewGuid(), Version: 1, State: "needsdecision", Reason: "shortage", Decision: null,
         PaymentId: Guid.NewGuid(), Amount: 100m, Customer: new(Guid.NewGuid().ToString("N"), null, null),

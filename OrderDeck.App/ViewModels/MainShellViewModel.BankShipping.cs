@@ -11,36 +11,42 @@ namespace OrderDeck.App.ViewModels;
 public sealed partial class MainShellViewModel
 {
     private async Task ShowBankShippingDecisionAsync(GelenOdemelerViewModel owner, BankTransfersViewModel transfers,
-        BankShippingStepsViewModel shipping, ShippingStepItemDto step, BankStateObservation scope, Func<bool> isCurrent)
+        BankShippingStepsViewModel shipping, ShippingStepItemDto step, BankStateObservation scope, Func<bool> isPromptCurrent)
     {
-        if (_drawers is not { } drawers || owner.BankApi is not { } api || _openGelenOdemeler != owner || !isCurrent())
+        bool OwnsUi() => !_disposed && _openGelenOdemeler == owner;
+        if (_drawers is not { } drawers || owner.BankApi is not { } api || !OwnsUi() || !isPromptCurrent())
             return;
 
-        using var lifetime = new CancellationTokenSource();
+        using var uiLifetime = new CancellationTokenSource();
         Drawer? openDrawer = null;
         void Invalidate()
         {
-            lifetime.Cancel();
+            uiLifetime.Cancel();
             openDrawer?.Close(false);
         }
 
-        shipping.ScopeInvalidated += Invalidate;
+        shipping.DecisionUiInvalidated += Invalidate;
         try
         {
-            var flow = new BankShippingDecisionFlow(isCurrent, () => owner.ShippingSettings?.Current().LicenseWide == true,
+            var flow = new BankShippingDecisionFlow(
+                isPromptCurrent: () => OwnsUi() && isPromptCurrent(),
+                isScopeCurrent: () => !_disposed
+                    && BankShippingStepsViewModel.IsScopeCurrent(scope, _bankStateSource?.CurrentBankState),
+                isUiCurrent: () => OwnsUi() && shipping.IsUiCurrent(scope),
+                isSalesOn: () => owner.ShippingSettings?.Current().LicenseWide == true,
                 (id, ct) => api.GetBankShippingCandidatesAsync(scope.LicenseId, id, ct, scope.AuthGeneration),
                 (id, request, ct) => api.DecideBankShippingStepAsync(
                     scope.LicenseId, id, request, scope.AuthGeneration, ct),
                 PromptAsync, (requestId, result) => owner.ShippingEffects?.Apply(scope, requestId, result),
                 () => Task.WhenAll(shipping.RefreshAsync(),
-                    transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync(lifetime.Token) : Task.CompletedTask),
+                    transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync() : Task.CompletedTask),
                 notice => shipping.Notice = notice, shipping.MarkSelectionStale, _log);
-            await flow.RunAsync(step, shipping.NeedsFreshSelection(step.Id), lifetime.Token);
+            await flow.RunAsync(step, shipping.NeedsFreshSelection(step.Id), uiLifetime.Token);
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (uiLifetime.IsCancellationRequested) { }
         finally
         {
-            shipping.ScopeInvalidated -= Invalidate;
+            shipping.DecisionUiInvalidated -= Invalidate;
         }
 
         async Task ShowAsync(string title, Func<Drawer, FrameworkElement> create)

@@ -14,12 +14,12 @@ public sealed partial class BankShippingStepsViewModel(
     private BankStateObservation? _openedScope;
     private CancellationTokenSource? _read;
     private DateTimeOffset? _readAt;
-    private long _generation;
+    private long _uiGeneration;
     private bool _active;
     private readonly HashSet<Guid> _unmarkedSteps = [];
 
     internal Func<ShippingStepItemDto, BankStateObservation, Func<bool>, Task>? ShowStepAsync { get; set; }
-    internal event Action? ScopeInvalidated;
+    internal event Action? DecisionUiInvalidated;
     internal bool IsDecisionActive { get; private set; }
     internal bool NeedsFreshSelection(Guid stepId) => _unmarkedSteps.Contains(stepId);
     internal void MarkSelectionStale(Guid stepId) => _unmarkedSteps.Add(stepId);
@@ -46,7 +46,7 @@ public sealed partial class BankShippingStepsViewModel(
     {
         if (!_active) return;
         _active = false;
-        ResetScope(null);
+        ResetUi();
     }
 
     private Task ObserveAsync()
@@ -64,6 +64,7 @@ public sealed partial class BankShippingStepsViewModel(
         PendingCount = bank.ShippingPending;
         if (PendingCount <= 0)
         {
+            if (previousCount > 0) InvalidateDecisionUi();
             ClearRead();
             _readAt = null;
             return Task.CompletedTask;
@@ -87,21 +88,27 @@ public sealed partial class BankShippingStepsViewModel(
             || CurrentScope() is not { Bank: { ShippingPending: > 0 } } current)
             return;
 
-        var generation = _generation;
+        var generation = _uiGeneration;
         IsDecisionActive = true;
         try
         {
-            await open(row.Step, current, () => generation == _generation && CurrentScope() is not null);
+            await open(row.Step, current, () => generation == _uiGeneration
+                && CurrentScope() is { Bank: { ShippingPending: > 0 } });
         }
         finally { IsDecisionActive = false; }
     }
 
     private BankStateObservation? CurrentScope()
     {
-        if (!_active || getObservation() is not { Bank: { WpfScopeVerified: true } } now
-            || !IsSameScope(_openedScope, now)) return null;
-        return now;
+        if (!_active) return null;
+        var now = getObservation();
+        return IsScopeCurrent(_openedScope, now) ? now : null;
     }
+
+    internal bool IsUiCurrent(BankStateObservation scope) => IsSameScope(scope, CurrentScope());
+
+    internal static bool IsScopeCurrent(BankStateObservation? expected, BankStateObservation? current) =>
+        current?.Bank is { WpfScopeVerified: true } && IsSameScope(expected, current);
 
     internal static bool IsSameScope(BankStateObservation? expected, BankStateObservation? current) =>
         expected is not null && current is not null
@@ -142,14 +149,24 @@ public sealed partial class BankShippingStepsViewModel(
 
     private void ResetScope(BankStateObservation? observation)
     {
-        ClearRead();
         _openedScope = observation;
-        _readAt = null;
-        _generation++;
         _unmarkedSteps.Clear();
+        ResetUi();
+    }
+
+    private void ResetUi()
+    {
+        InvalidateDecisionUi();
+        ClearRead();
+        _readAt = null;
         PendingCount = 0;
         Notice = null;
-        ScopeInvalidated?.Invoke();
+    }
+
+    private void InvalidateDecisionUi()
+    {
+        _uiGeneration++;
+        DecisionUiInvalidated?.Invoke();
     }
 
     private void ClearRead()
