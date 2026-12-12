@@ -1,7 +1,9 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.Core.Payments;
@@ -9,6 +11,7 @@ using OrderDeck.Core.Sales;
 using OrderDeck.Core.Settings;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Tests.TestHelpers;
 
 namespace OrderDeck.Tests.App;
@@ -20,6 +23,114 @@ namespace OrderDeck.Tests.App;
 /// </summary>
 public class GelenOdemelerDrawerTests
 {
+    [Fact]
+    public void Acilista_havaleler_secilir_elle_gir_alanlari_sekme_degisiminde_kalir_yeni_acilista_bostur()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            var source = new TestBankStateSource { CurrentBankState = TestBankStateSource.Observation() };
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source);
+            var command = harness.Vm.OpenDekontEkleCommand;
+            var open = command.ExecuteAsync(null);
+            var top = stack.Top!;
+            Assert.Equal("Gelen Ödemeler", top.Title);
+            var content = Assert.IsAssignableFrom<FrameworkElement>(top.Content);
+            Arrange(content);
+            var transfers = Assert.IsType<TabItem>(content.FindName("TransfersTab"));
+            var manual = Assert.IsType<TabItem>(content.FindName("ManualEntryTab"));
+            Assert.True(transfers.IsSelected);
+            var bankContent = Assert.IsAssignableFrom<ContentControl>(content.FindName("BankTransfersContent"));
+            var payments = Assert.IsType<GelenOdemelerViewModel>(bankContent.DataContext);
+            Assert.Same(source.CurrentBankState, payments.BankState);
+            Assert.True(payments.IsHavalelerActive);
+
+            manual.IsSelected = true;
+            Assert.False(payments.IsHavalelerActive);
+            var form = Assert.IsType<DekontEkleDrawer>(manual.Content);
+            var username = FindTextBox(form, "CustomerUsername");
+            var amount = FindTextBox(form, "AmountText");
+            username.SetCurrentValue(TextBox.TextProperty, "kullanici");
+            amount.SetCurrentValue(TextBox.TextProperty, "250,50");
+            var vm = Assert.IsType<DekontEkleViewModel>(form.DataContext);
+            vm.CustomerPlatform = "instagram";
+            transfers.IsSelected = true;
+            manual.IsSelected = true;
+            Assert.Same(form, manual.Content);
+            Assert.Equal("kullanici", username.Text);
+            Assert.Equal("250,50", amount.Text);
+            Assert.Equal("kullanici", vm.CustomerUsername);
+            Assert.Equal("250,50", vm.AmountText);
+            Assert.Equal("instagram", vm.CustomerPlatform);
+
+            Assert.True(stack.CloseTop());
+            Assert.Null(payments.BankState);
+            Assert.False(payments.IsHavalelerActive);
+            Assert.True(WpfWait.Until(() => open.IsCompleted));
+            Assert.True(open.IsCompletedSuccessfully);
+            Assert.True(command.CanExecute(null));
+            var reopened = command.ExecuteAsync(null);
+            var second = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            var secondManual = Assert.IsType<TabItem>(second.FindName("ManualEntryTab"));
+            var secondForm = Assert.IsType<DekontEkleDrawer>(secondManual.Content);
+            Assert.NotSame(form, secondForm);
+            var secondVm = Assert.IsType<DekontEkleViewModel>(secondForm.DataContext);
+            Assert.Empty(secondVm.CustomerUsername);
+            Assert.Empty(secondVm.AmountText);
+            Assert.Empty(secondVm.CustomerPlatform);
+            stack.CloseTop();
+            Assert.True(WpfWait.Until(() => reopened.IsCompletedSuccessfully));
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void Sonradan_gelen_banka_elle_giri_degistirmez_ve_yeni_hesap_acik_cekmecede_banka_gostermez()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            var current = TestBankStateSource.Observation();
+            var source = new TestBankStateSource
+            {
+                CurrentBankState = current with { Bank = current.Bank! with { WpfScopeVerified = false } },
+            };
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source);
+            var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var content = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            Arrange(content);
+            var transfers = Assert.IsType<TabItem>(content.FindName("TransfersTab"));
+            var manual = Assert.IsType<TabItem>(content.FindName("ManualEntryTab"));
+            Assert.Equal(Visibility.Collapsed, transfers.Visibility);
+            Assert.True(manual.IsSelected);
+
+            var form = Assert.IsType<DekontEkleDrawer>(manual.Content);
+            FindTextBox(form, "AmountText").SetCurrentValue(TextBox.TextProperty, "100");
+            source.Publish(current);
+            ThemeTestHost.Pump();
+            Assert.Equal(Visibility.Visible, transfers.Visibility);
+            Assert.True(manual.IsSelected);
+            transfers.IsSelected = true;
+
+            source.Publish(current with { AccountId = Guid.NewGuid() });
+            ThemeTestHost.Pump();
+            Assert.Equal(Visibility.Collapsed, transfers.Visibility);
+            Assert.True(manual.IsSelected);
+            Assert.Equal("100", FindTextBox(form, "AmountText").Text);
+
+            source.Publish(current);
+            ThemeTestHost.Pump();
+            Assert.Equal(Visibility.Collapsed, transfers.Visibility);
+            stack.CloseTop();
+            Assert.True(WpfWait.Until(() => opening.IsCompletedSuccessfully));
+        });
+
+        Assert.True(error is null, error);
+    }
+
     [Fact]
     public void Form_musterinin_zorunlu_oldugunu_soyler_dekont_demez()
     {
@@ -35,6 +146,18 @@ public class GelenOdemelerDrawerTests
         Assert.Null(error);
         Assert.Contains("MÜŞTERİ (ZORUNLU)", texts);
         Assert.DoesNotContain(texts, t => t.Contains("dekont", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static TextBox FindTextBox(DekontEkleDrawer drawer, string path) =>
+        Descendants(drawer).OfType<TextBox>().Single(box => box.GetBindingExpression(TextBox.TextProperty)
+            ?.ParentBinding.Path.Path == path);
+
+    private static void Arrange(FrameworkElement content)
+    {
+        content.Measure(new Size(400, 700));
+        content.Arrange(new Rect(0, 0, 400, 700));
+        content.UpdateLayout();
+        ThemeTestHost.Pump();
     }
 
     /// <summary>Mantıksal ağaç: şablon uygulanmadan (yerleşim yok) içerik çocuklarını da verir.</summary>
@@ -62,4 +185,21 @@ public class GelenOdemelerDrawerTests
             shipping,
             NullLogger<DekontEkleViewModel>.Instance);
     }
+}
+
+internal sealed class TestBankStateSource : IBankStateSource
+{
+    public BankStateObservation? CurrentBankState { get; set; }
+    public event EventHandler? BankStateChanged;
+
+    public void Publish(BankStateObservation? observation)
+    {
+        CurrentBankState = observation;
+        BankStateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    public static BankStateObservation Observation() => new(
+        Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid(),
+        new BankCountDto(true, false, false, 2, 9, null, 0, 1, false, WpfScopeVerified: true),
+        false, DateTimeOffset.UtcNow);
 }

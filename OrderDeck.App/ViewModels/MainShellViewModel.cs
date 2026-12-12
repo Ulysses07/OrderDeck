@@ -63,6 +63,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// koşmuyor. Üretimde DI her zaman doldurur.
     /// </summary>
     private readonly Services.Drawers.IDrawerService? _drawers;
+    private readonly Func<GelenOdemelerViewModel>? _gelenOdemelerFactory;
 
     /// <summary>
     /// Sayfa yığını (spec §6.1). Çekmece gibi opsiyonel ve aynı gerekçeyle:
@@ -1154,7 +1155,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         RemoteSessionsViewModel? remoteSessions = null,
         OrderDeck.Chat.Ingestors.Instagram.InstagramHealthMonitor? instagramHealth = null,
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
-        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null)
+        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
+        Func<GelenOdemelerViewModel>? gelenOdemelerFactory = null,
+        Services.Sync.IBankStateSource? bankStateSource = null)
     {
         _paymentFollowUp = paymentFollowUp;
         _printedNavigator = printedNavigator;
@@ -1163,6 +1166,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         if (_printedNavigator is not null) _printedNavigator.Requested += OnPrintedLabelsRequested;
         _dialogs = dialogs;
         _drawers = drawers;
+        _gelenOdemelerFactory = gelenOdemelerFactory;
+        _bankStateSource = bankStateSource;
         _pages = pages;
         _customerPull = customerPull;
         // İlk RefreshHeroStats'tan (kurucunun sonu) önce: açılışta durum satırı hemen dolsun.
@@ -1260,6 +1265,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         PrintQueue.CollectionChanged += (_, _) => RefreshHeroStats();
         EnsureHeroTimer();
         RefreshHeroStats();
+
+        if (_bankStateSource is not null) _bankStateSource.BankStateChanged += OnBankStateChanged;
+        RefreshBankUi();
     }
 
     // Background queue of chat messages awaiting a UI flush. Bounded so a
@@ -1516,6 +1524,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             _                           => ("Başlatılıyor", Brushes.Gray)
         };
         UpdateLicenseExpiryBanner();
+        RefreshBankUi();
     }
 
     private void UpdateLicenseExpiryBanner()
@@ -1611,25 +1620,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         // (çıkış yap / giriş penceresi kapandı) sayfayı kendisi kapatabilsin.
         await _pages.ShowAsync("account", "Hesap",
             p => Views.Pages.AccountPage.Create(p, vm));
-    }
-
-    private async Task OpenDekontEkleAsync()
-    {
-        if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
-
-        // "Gelen Ödemeler" (2026-10-19'a kadar "Yeni Dekont"). Form ViewModel'i
-        // DI'dan geliyor; kaydetme zincirini kendisi yürütüyor, kabuğun sonucu
-        // okumasına gerek yok. Payment satırı yazmaz (bkz. DekontEkleViewModel).
-        var vm = global::OrderDeck.App.App.Host.Services
-            .GetRequiredService<DekontEkleViewModel>();
-
-        await _drawers.ShowAsync(DekontEkleViewModel.DrawerTitle,
-            d => new Views.Drawers.DekontEkleDrawer(d, vm));
-        // W2-08 (spec 2026-10-13 §5.8): kargo adımı ya da eşik kararı
-        // uygulanamadıysa (mod On: çevrimdışı, komut ucu yok, ret) sebebi
-        // satış şeridinde — açılır pencere yok, "Tamam" kapatır.
-        if (vm.ShipmentWarning is { } shipmentWarning)
-            ShowSalesNotice([], [shipmentWarning]);
+        RefreshBankUi();
     }
 
     private void UpdateStreamStatusLabel()
@@ -3023,6 +3014,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        if (_bankStateSource is not null) _bankStateSource.BankStateChanged -= OnBankStateChanged;
+        EndGelenOdemeler();
 
         _chatFlushTimer?.Stop();
         _chatFlushTimer = null;

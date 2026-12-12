@@ -1,0 +1,76 @@
+using CommunityToolkit.Mvvm.ComponentModel;
+using OrderDeck.App.Services.Sync;
+
+namespace OrderDeck.App.ViewModels;
+
+public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : ObservableObject
+{
+    private const int HavalelerTab = 0;
+    private const int ElleGirTab = 1;
+
+    private BankScope? _scope;
+    private bool _scopeChanged;
+    private int _selectedTabIndex = ElleGirTab;
+
+    private sealed record BankScope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
+        Guid ReplicaId);
+
+    public DekontEkleViewModel ManualEntry { get; } = manualEntry;
+
+    public BankStateObservation? BankState { get; private set; }
+
+    public bool HasBankTransfers => BankState?.Bank is { } bank
+        && (bank.Enabled || bank.Stopped || bank.Revertable || bank.ShippingPending > 0);
+
+    public bool IsHavalelerActive => HasBankTransfers && SelectedTabIndex == HavalelerTab;
+
+    public int SelectedTabIndex
+    {
+        get => _selectedTabIndex;
+        set
+        {
+            if (value is not (HavalelerTab or ElleGirTab) || (value == HavalelerTab && !HasBankTransfers)) return;
+            if (SetProperty(ref _selectedTabIndex, value)) OnPropertyChanged(nameof(IsHavalelerActive));
+        }
+    }
+
+    internal void Open(BankStateObservation? observation) => UpdateBankState(observation, opening: true);
+
+    internal void UpdateBankState(BankStateObservation? observation) => UpdateBankState(observation, opening: false);
+
+    internal void Close() => PublishBankState(null, opening: false);
+
+    private void UpdateBankState(BankStateObservation? observation, bool opening)
+    {
+        // Açılış boyunca tek kapsam: geçici bağlantı kaybı bu kapsamı sıfırlamaz.
+        if (observation is not null)
+        {
+            var scope = new BankScope(observation.LicenseId, observation.LicenseGeneration, observation.AccountId,
+                observation.AuthGeneration, observation.ReplicaId);
+            _scope ??= scope;
+            _scopeChanged |= _scope != scope;
+        }
+
+        var verified = !_scopeChanged && observation?.Bank is { WpfScopeVerified: true };
+        PublishBankState(verified ? observation : null, opening);
+    }
+
+    private void PublishBankState(BankStateObservation? observation, bool opening)
+    {
+        var previousAvailability = HasBankTransfers;
+        var previousActivity = IsHavalelerActive;
+        var previousSelection = _selectedTabIndex;
+        var previousBankState = BankState;
+        BankState = observation;
+
+        if (opening && HasBankTransfers)
+            _selectedTabIndex = HavalelerTab;
+        else if (!HasBankTransfers)
+            _selectedTabIndex = ElleGirTab;
+
+        if (previousSelection != _selectedTabIndex) OnPropertyChanged(nameof(SelectedTabIndex));
+        if (previousAvailability != HasBankTransfers) OnPropertyChanged(nameof(HasBankTransfers));
+        if (previousActivity != IsHavalelerActive) OnPropertyChanged(nameof(IsHavalelerActive));
+        if (previousBankState != BankState) OnPropertyChanged(nameof(BankState));
+    }
+}

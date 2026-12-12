@@ -813,10 +813,12 @@ public sealed class AppHost : IDisposable
         services.AddSingleton(System.Windows.Threading.Dispatcher.CurrentDispatcher);
         services.AddHostedService<Services.Diagnostics.UiHeartbeatHostedService>();
 
-        // "Gelen Ödemeler" çekmecesi (eski manuel dekont formu, Payment sync PR C;
-        // 2026-10-19'dan beri Payment yazmaz, yalnız kargo zincirini yürütür). Faz 2b'de
-        // çekmeceye döndü: view kaydı yok, kabuk çekmeceyi ViewModel'le kendi kuruyor.
+        // Her Gelen Ödemeler açılışı kendi Elle gir formunu ve banka görünümünü kurar.
         services.AddTransient<ViewModels.DekontEkleViewModel>();
+        services.AddTransient<ViewModels.GelenOdemelerViewModel>();
+        services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>
+            () => sp.GetRequiredService<ViewModels.GelenOdemelerViewModel>());
+        services.AddSingleton<Services.Sync.IBankStateSource, Services.Sync.SalesSyncBankStateSource>();
 
         // Intake form settings (Phase 4f Task 10)
         services.AddTransient<ViewModels.IntakeFormSettingsViewModel>();

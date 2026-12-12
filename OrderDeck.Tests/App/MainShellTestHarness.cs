@@ -7,10 +7,12 @@ using System.Net.Http;
 using System.Text;
 using OrderDeck.App.Services;
 using OrderDeck.App.Services.IntakeForm;
+using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
+using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
 using OrderDeck.Core.Settings;
@@ -131,7 +133,8 @@ internal static class MainShellTestHarness
         OrderDeck.Chat.Ingestors.Instagram.InstagramHealthMonitor? instagramHealth = null,
         OrderDeck.Core.Chat.ViewerCountTracker? viewers = null,
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
-        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null)
+        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
+        IBankStateSource? bankStateSource = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -188,6 +191,15 @@ internal static class MainShellTestHarness
         // Düzenleyici akış servisinden ÖNCE kurulur: W2-07 testleri ikisini aynı yatakla (aynı gönderici) kurar.
         var editor = labelEditor?.Invoke(db, labelSvc);
 
+        GelenOdemelerViewModel CreateGelenOdemeler()
+        {
+            var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(db), new AppSettings());
+            return new GelenOdemelerViewModel(new DekontEkleViewModel(
+                customerRepo, sessionRepo, new PaymentMatcherService(labelRepo, shipping),
+                new ShipmentService(new ShipmentRepository(db), labelRepo, shipping, clock.Object.UnixNow),
+                shipping, NullLogger<DekontEkleViewModel>.Instance, drawers: drawers));
+        }
+
         var vm = new MainShellViewModel(
             bus, labelSvc, sessionSvc, printerOverride ?? printer, customerSvc, customerRepo,
             labelRepo, clock.Object, productCard,
@@ -198,7 +210,9 @@ internal static class MainShellTestHarness
             orderSync: orderSync?.Invoke(db), salesPull: salesPull?.Invoke(db),
             labelEditor: editor, remoteSessions: remoteSessions?.Invoke(db),
             viewers: viewers, instagramHealth: instagramHealth,
-            chatSources: chatSources, chatReconnect: chatReconnect);
+            chatSources: chatSources, chatReconnect: chatReconnect,
+            gelenOdemelerFactory: drawers is null ? null : CreateGelenOdemeler,
+            bankStateSource: bankStateSource);
 
         return new Harness(vm, printer, db, labelSvc, customerRepo, sessionSvc, clock, dialogs, licenseKey) { Bus = bus };
     }

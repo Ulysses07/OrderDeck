@@ -84,9 +84,9 @@ Uygulamada her kod görevinin davranış testini önce yaz ve beklenen hatayı g
 
 **Sözleşme:** `GelenOdemelerViewModel` mevcut `DekontEkleViewModel` ile bir `BankTransfersViewModel` taşır. `BankTransfersViewModel` çekmece/sekme ömründe `ActivateAsync(CancellationToken)`, `Deactivate()`, `RefreshAsync(CancellationToken)`, `LoadNextPageAsync(CancellationToken)` ile çalışır. Liste, imleç ve durum yalnız o oturumun belleğinde.
 
-- [ ] Masaüstü satış durumunu UI dispatcher'a al. Doğrulanmış kapsamda menü sayısı `awaiting + shippingPending`; dar modda sayı yerine nokta, araç ipucunda sayı. `unmatched` toplamı artırmaz. Lisans değişiminde/eski yanıtta sayaç sıfırlanır. `Bank == null` ve doğrulanmamış eski sunucuda Elle gir açılabilir. Üst çubuk rozeti ve ikinci sayfa ekleme.
-- [ ] `enabled || stopped || revertable || shippingPending > 0` ise Havaleler sekmesi görünür. Açılışta görünürse Havaleler seçili; yoksa mevcut form tek görünüm. Form alanları sekme değişiminde korunur, kapatılınca temizlenir. `DekontEkleDrawer` form ve kaydetme davranışını taşımayı sürdürür, yeni üst çekmece tek başlıktır. `CloseTop` sırayla iç çekmeceyi, sonra üstü kapatır.
-- [ ] `dotnet test OrderDeck.Tests/OrderDeck.Tests.csproj --filter 'FullyQualifiedName~GelenOdemelerDrawerTests|FullyQualifiedName~DrawerHostLayoutTests'`. Geniş/dar rozet, Elle gir alanlarının korunması ve Escape sırası önce yeni testte başarısız, sonra yeşil.
+- [x] Masaüstü satış durumunu UI dispatcher'a al. Doğrulanmış kapsamda menü sayısı `awaiting + shippingPending`; dar modda sayı yerine nokta, araç ipucunda sayı. `unmatched` toplamı artırmaz. Lisans değişiminde/eski yanıtta sayaç sıfırlanır. `Bank == null` ve doğrulanmamış eski sunucuda Elle gir açılabilir. Üst çubuk rozeti ve ikinci sayfa ekleme.
+- [x] `enabled || stopped || revertable || shippingPending > 0` ise Havaleler sekmesi görünür. Açılışta görünürse Havaleler seçili; yoksa mevcut form tek görünüm. Form alanları sekme değişiminde korunur, kapatılınca temizlenir. `DekontEkleDrawer` form ve kaydetme davranışını taşımayı sürdürür, yeni üst çekmece tek başlıktır. `CloseTop` sırayla iç çekmeceyi, sonra üstü kapatır.
+- [x] `dotnet test OrderDeck.Tests/OrderDeck.Tests.csproj --filter 'FullyQualifiedName~GelenOdemelerDrawerTests|FullyQualifiedName~DrawerHostLayoutTests'`. Geniş/dar rozet, Elle gir alanlarının korunması ve Escape sırası önce yeni testte başarısız, sonra yeşil.
 
 ### A3b — Havaleler liste ömrü ve sayfalama
 

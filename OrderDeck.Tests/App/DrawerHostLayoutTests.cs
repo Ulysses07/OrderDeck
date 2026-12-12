@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.App.Views.Shell;
@@ -20,6 +21,44 @@ public class DrawerHostLayoutTests
 {
     private const double HostWidth = 400;
     private const double HostHeight = 700;
+
+    [Fact]
+    public void CloseTop_once_alt_cekmecenin_sonra_gelen_odemelerin_kapanmasini_saglar()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            using var harness = MainShellTestHarness.Build(drawers: stack);
+            var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            Arrange(stack);
+            ThemeTestHost.Pump();
+            var payments = stack.Top!;
+            var content = Assert.IsAssignableFrom<FrameworkElement>(payments.Content);
+            var manual = Assert.IsType<TabItem>(content.FindName("ManualEntryTab"));
+            Assert.True(manual.IsSelected);
+            var form = Assert.IsType<DekontEkleDrawer>(manual.Content);
+            var vm = Assert.IsType<OrderDeck.App.ViewModels.DekontEkleViewModel>(form.DataContext);
+            vm.ShipmentWarning = "Kargo adımı uygulanamadı.";
+
+            var child = stack.ShowAsync("Kargo", d => MessageDrawer.ForConfirm(d, "Emin misin?"));
+            Assert.True(stack.CloseTop());
+            Assert.True(child.IsCompletedSuccessfully);
+            Assert.False(child.Result);
+            Assert.Same(payments, stack.Top);
+            Assert.Same(content, stack.Top!.Content);
+            Assert.False(opening.IsCompleted);
+            Assert.Null(harness.Vm.SalesPushWarning);
+
+            Assert.True(stack.CloseTop());
+            Assert.False(stack.IsOpen);
+            Assert.True(WpfWait.Until(() => opening.IsCompleted));
+            Assert.True(opening.IsCompletedSuccessfully);
+            Assert.Equal(vm.ShipmentWarning, harness.Vm.SalesPushWarning);
+        });
+
+        Assert.True(error is null, error);
+    }
 
     /// <summary>Ölçüm + yerleşimi gerçekten çalıştırır; görsel ağaç ancak
     /// bundan sonra koordinat verir.</summary>
