@@ -41,6 +41,9 @@
                         <TextBlock Text="{Binding RequestLabel}" Style="{StaticResource OD.Text.Hint}"
                                    Margin="0,2,8,0"
                                    Visibility="{Binding RequestLabel, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding PaidLabel}" Style="{StaticResource OD.Text.Hint}"
+                                   Margin="0,2,8,0"
+                                   Visibility="{Binding PaidLabel, Converter={StaticResource NullToCollapsedConverter}}"/>
                         <TextBlock Text="Canlı" Style="{StaticResource OD.Text.Hint}" Margin="0,2,0,0"
                                    Visibility="{Binding IsLive, Converter={StaticResource BoolToVisibleConverter}}"/>
                     </StackPanel>

@@ -48,6 +48,7 @@ public sealed class ShipmentOrderSelectionRow : ObservableObject
     internal bool CountsAsProduct => !Order.IsShippingFee && !Order.PaidRequest;
     public string? BlockedNotice { get; }
     public string? RequestLabel => Order.InRequest ? "İstekte" : null;
+    public string? PaidLabel => !CanSelect && Order.PaidRequest ? "Ödenmiş" : null;
 
     public string OrderLabel
     {

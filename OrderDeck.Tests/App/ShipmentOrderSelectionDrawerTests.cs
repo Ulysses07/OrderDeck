@@ -1,11 +1,20 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.App;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Gates;
 using OrderDeck.App.ViewModels;
+using OrderDeck.App.Views;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.App.Views.Shell;
+using OrderDeck.Licensing.Services;
+using WpfApp = OrderDeck.App.App;
 
 namespace OrderDeck.Tests.App;
 
@@ -13,6 +22,149 @@ public class ShipmentOrderSelectionDrawerTests
 {
     private static readonly ShipmentSelectionDecision Attach = new("normal", "Seçilenleri bağla");
     private static readonly ShipmentSelectionDecision Close = new("normal", "Bağlamadan kapat");
+
+    [Fact]
+    public void Dar_kabukta_Tab_ve_Shift_Tab_alt_cekmecenin_uzerinden_atlar_Esc_yalniz_usttekini_kapatir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var shell = new MainShellView();
+            var stack = new DrawerStack();
+            var lowerInput = new TextBox();
+            var lowerResult = stack.ShowAsync("Elle gir", _ => lowerInput);
+            var lower = stack.Top!;
+
+            // Gerçek kabuğun Loaded ve Esc işleyicileri App.Host üzerinden çalışır.
+            // Uygulama açılışını ve lisans akışını başlatmadan bu iki yolu besle.
+            using var services = new ServiceCollection()
+                .AddSingleton(stack)
+                .AddSingleton<AppGateStack>()
+                .AddSingleton((LicenseService)RuntimeHelpers.GetUninitializedObject(typeof(LicenseService)))
+                .BuildServiceProvider();
+            var testHost = (AppHost)RuntimeHelpers.GetUninitializedObject(typeof(AppHost));
+            typeof(AppHost).GetField("<Services>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(testHost, services);
+            var hostProperty = typeof(WpfApp).GetProperty(nameof(WpfApp.Host))!;
+            var previousHost = WpfApp.Host;
+            Window? window = null;
+            try
+            {
+                hostProperty.SetValue(null, testHost);
+                window = new Window
+                {
+                    Content = shell, Width = 960, Height = 720, Left = -10000, Top = -10000,
+                    ShowInTaskbar = false, ShowActivated = false,
+                    WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                };
+                window.Show();
+                var host = Assert.Single(Descendants<DrawerHost>(shell));
+                host.DataContext = stack;
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                Assert.InRange(shell.ActualWidth, 959d, 961d);
+                Assert.Equal(400d, host.ActualWidth, 1);
+
+                var vm = CreateViewModel(orderCount: 1);
+                var upperResult = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+                var selector = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+
+                var drawers = Descendants<ItemsControl>(host).First();
+                var lowerContainer = Assert.IsAssignableFrom<Visual>(drawers.ItemContainerGenerator.ContainerFromItem(lower));
+                Assert.True(lowerContainer.IsAncestorOf(lowerInput));
+                var selectAll = Find<Button>(selector, "SelectAllButton");
+                var tabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Next);
+                var shiftTabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Previous);
+                var tabReachesLower = tabStops.Any(lowerContainer.IsAncestorOf);
+                var shiftTabReachesLower = shiftTabStops.Any(lowerContainer.IsAncestorOf);
+
+                selectAll.Focus();
+                Assert.Same(selectAll, FocusManager.GetFocusedElement(window));
+                var escape = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(selectAll)!, 0, Key.Escape)
+                {
+                    RoutedEvent = Keyboard.PreviewKeyDownEvent,
+                    Source = selectAll,
+                };
+                InputManager.Current.ProcessInput(escape);
+                Assert.True(escape.Handled);
+                Assert.True(upperResult.IsCompletedSuccessfully);
+                Assert.False(upperResult.Result);
+                Assert.Null(vm.Result);
+                Assert.False(lowerResult.IsCompleted);
+                Assert.Same(lower, Assert.Single(stack.Items));
+                ThemeTestHost.Pump();
+                lowerInput.Focus();
+                Assert.Same(lowerInput, FocusManager.GetFocusedElement(window));
+
+                Assert.NotEmpty(tabStops);
+                Assert.NotEmpty(shiftTabStops);
+                Assert.False(tabReachesLower || shiftTabReachesLower,
+                    $"Alt çekmece odak aldı (Tab: {tabReachesLower}, Shift+Tab: {shiftTabReachesLower}).");
+            }
+            finally
+            {
+                try { window?.Close(); }
+                finally { hostProperty.SetValue(null, previousHost); }
+            }
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void Odenmis_blokeli_siparis_tek_salt_okunur_satirda_iki_bilgiyi_gosterir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var product = new ShipmentSelectionOrder(Guid.NewGuid(), 1, stream.Id, "tiktok", "P1", 125m);
+            const string blockedReason = "Bu satırın kargo adımı ayrı";
+            var blocked = new ShipmentSelectionOrder(Guid.NewGuid(), 2, stream.Id, "tiktok", "P2", 200m,
+                PaidRequest: true, Blocked: true, BlockedReason: blockedReason);
+            var vm = new ShipmentOrderSelectionViewModel(
+                new(null, 500m, new(null, null, false), [stream], [product, blocked, blocked],
+                    new("request", [blocked.Id])), [Attach]);
+            var stack = new DrawerStack();
+            var done = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            var window = WpfWait.OffScreenWindow(view, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                var checkBox = Assert.Single(Descendants<CheckBox>(view), check => check.IsVisible &&
+                    check.DataContext is ShipmentOrderSelectionRow row && row.Order.Id == blocked.Id);
+                Assert.False(checkBox.IsEnabled);
+                Assert.False(checkBox.IsChecked == true);
+
+                var group = Assert.Single(vm.Groups);
+                Assert.Equal(1, group.ProductCount);
+                Assert.Equal(125m, group.ProductTotal);
+                Click(Find<Button>(view, "SelectAllButton"));
+                Assert.False(checkBox.IsChecked == true);
+                Assert.Equal(125m, vm.ProductTotal);
+
+                var rowLabels = Descendants<TextBlock>(view)
+                    .Where(label => label.IsVisible && ReferenceEquals(label.DataContext, checkBox.DataContext))
+                    .Select(label => label.Text)
+                    .ToArray();
+                Assert.Contains(rowLabels, label => label.Contains(blockedReason, StringComparison.Ordinal));
+
+                Click(Assert.Single(Descendants<Button>(view), button => Equals(button.DataContext, Attach)));
+                Assert.True(done.IsCompletedSuccessfully && done.Result);
+                Assert.Equal(new ShipmentSelectionOrderToken(product.Id, product.Version), Assert.Single(vm.Result!.Orders));
+                Assert.Contains(rowLabels, label => label.Contains("ödenmiş", StringComparison.OrdinalIgnoreCase) ||
+                    label.Contains("ödendi", StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+
+        Assert.True(error is null, error);
+    }
 
     [Fact]
     public void Dar_cekmece_kayarken_ozet_ve_tuslar_yerinde_kalir()
@@ -152,6 +304,25 @@ public class ShipmentOrderSelectionDrawerTests
     }
 
     private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, button));
+
+    private static HashSet<UIElement> TraverseTabStops(Window window, UIElement start, FocusNavigationDirection direction)
+    {
+        start.Focus();
+        Assert.Same(start, FocusManager.GetFocusedElement(window));
+
+        // Kabuğun sekme sırası değişebilir. WPF'in dolaşımı sona erdirmesini veya bir durağa dönmesini bekle.
+        var visited = new HashSet<UIElement> { start };
+        var current = start;
+        while (current.MoveFocus(new TraversalRequest(direction)))
+        {
+            var next = Assert.IsAssignableFrom<UIElement>(FocusManager.GetFocusedElement(window));
+            if (!visited.Add(next)) break;
+            current = next;
+        }
+
+        visited.Remove(start);
+        return visited;
+    }
 
     private static T Find<T>(DependencyObject root, string name) where T : FrameworkElement =>
         Assert.Single(Descendants<T>(root), element => element.Name == name);
