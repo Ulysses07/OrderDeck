@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
 
@@ -10,12 +11,26 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
 
     private BankScope? _scope;
     private bool _scopeChanged;
+    private bool _drawerShown;
     private int _selectedTabIndex = ElleGirTab;
 
     private sealed record BankScope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
         Guid ReplicaId);
 
     public DekontEkleViewModel ManualEntry { get; } = manualEntry;
+    public BankTransfersViewModel? BankTransfers { get; }
+
+    internal GelenOdemelerViewModel(DekontEkleViewModel manualEntry, Func<BankStateObservation?> getCurrentObservation,
+        Func<BankStateObservation, string, string?, CancellationToken, Task<BankApiResult<BankTransferPage>>> getPage)
+        : this(manualEntry)
+    {
+        BankTransfers = new BankTransfersViewModel(() =>
+        {
+            var current = getCurrentObservation();
+            return BankState is not null && current is not null && !_scopeChanged
+                && _scope == ScopeOf(current) ? current : null;
+        }, getPage);
+    }
 
     public BankStateObservation? BankState { get; private set; }
 
@@ -30,7 +45,9 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         set
         {
             if (value is not (HavalelerTab or ElleGirTab) || (value == HavalelerTab && !HasBankTransfers)) return;
-            if (SetProperty(ref _selectedTabIndex, value)) OnPropertyChanged(nameof(IsHavalelerActive));
+            if (!SetProperty(ref _selectedTabIndex, value)) return;
+            OnPropertyChanged(nameof(IsHavalelerActive));
+            UpdateBankTransfersActivity();
         }
     }
 
@@ -38,15 +55,24 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
 
     internal void UpdateBankState(BankStateObservation? observation) => UpdateBankState(observation, opening: false);
 
-    internal void Close() => PublishBankState(null, opening: false);
+    internal void MarkShown()
+    {
+        _drawerShown = true;
+        UpdateBankTransfersActivity();
+    }
+
+    internal void Close()
+    {
+        _drawerShown = false;
+        PublishBankState(null, opening: false);
+    }
 
     private void UpdateBankState(BankStateObservation? observation, bool opening)
     {
         // Açılış boyunca tek kapsam: geçici bağlantı kaybı bu kapsamı sıfırlamaz.
         if (observation is not null)
         {
-            var scope = new BankScope(observation.LicenseId, observation.LicenseGeneration, observation.AccountId,
-                observation.AuthGeneration, observation.ReplicaId);
+            var scope = ScopeOf(observation);
             _scope ??= scope;
             _scopeChanged |= _scope != scope;
         }
@@ -72,5 +98,17 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         if (previousAvailability != HasBankTransfers) OnPropertyChanged(nameof(HasBankTransfers));
         if (previousActivity != IsHavalelerActive) OnPropertyChanged(nameof(IsHavalelerActive));
         if (previousBankState != BankState) OnPropertyChanged(nameof(BankState));
+        UpdateBankTransfersActivity();
     }
+
+    private void UpdateBankTransfersActivity()
+    {
+        if (BankTransfers is not { } transfers) return;
+        if (_drawerShown && IsHavalelerActive) _ = transfers.ActivateAsync();
+        else transfers.Deactivate();
+    }
+
+    private static BankScope ScopeOf(BankStateObservation observation) =>
+        new(observation.LicenseId, observation.LicenseGeneration, observation.AccountId,
+            observation.AuthGeneration, observation.ReplicaId);
 }

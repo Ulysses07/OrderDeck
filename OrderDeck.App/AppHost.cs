@@ -815,7 +815,15 @@ public sealed class AppHost : IDisposable
 
         // Her Gelen Ödemeler açılışı kendi Elle gir formunu ve banka görünümünü kurar.
         services.AddTransient<ViewModels.DekontEkleViewModel>();
-        services.AddTransient<ViewModels.GelenOdemelerViewModel>();
+        services.AddTransient(sp =>
+        {
+            var bankState = sp.GetRequiredService<Services.Sync.IBankStateSource>();
+            var licenseApi = sp.GetRequiredService<LicenseApiClient>();
+            return new ViewModels.GelenOdemelerViewModel(sp.GetRequiredService<ViewModels.DekontEkleViewModel>(),
+                () => bankState.CurrentBankState,
+                (scope, state, cursor, ct) => licenseApi.GetBankTransfersAsync(
+                    scope.LicenseId, state, cursor, ct, scope.AuthGeneration));
+        });
         services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>
             () => sp.GetRequiredService<ViewModels.GelenOdemelerViewModel>());
         services.AddSingleton<Services.Sync.IBankStateSource, Services.Sync.SalesSyncBankStateSource>();

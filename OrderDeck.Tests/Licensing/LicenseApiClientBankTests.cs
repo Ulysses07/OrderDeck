@@ -81,6 +81,43 @@ public sealed class LicenseApiClientBankTests
         Assert.Empty(fixture.General.Requests);
     }
 
+    [Fact]
+    public async Task Onceki_oturuma_ait_banka_okumasi_yeni_hesaptan_istek_gondermez()
+    {
+        using var fixture = new Fixture(_ => FakeHttpMessageHandler.Json(200, EmptyPage));
+        var oldGeneration = fixture.Generation;
+        var license = Guid.NewGuid();
+        fixture.Generation++;
+
+        var rejected = await fixture.Client.GetBankTransfersAsync(license, "awaiting", null,
+            CancellationToken.None, oldGeneration);
+
+        Assert.Equal("account-changed", rejected.Code);
+        Assert.Empty(fixture.Bank.Requests);
+        Assert.NotNull((await fixture.Client.GetBankTransfersAsync(license, "awaiting", null,
+            CancellationToken.None, fixture.Generation)).Value);
+        Assert.Single(fixture.Bank.Requests);
+    }
+
+    [Fact]
+    public async Task Kapsamli_istegin_ilk_gonderimi_oturum_kapisindan_gecer()
+    {
+        using var fixture = new Fixture(_ => FakeHttpMessageHandler.Json(200, EmptyPage));
+        var generation = fixture.Generation;
+        fixture.Client.StartBankRetry = (expected, send) =>
+        {
+            Assert.Equal(generation, expected);
+            fixture.Generation++;
+            return null;
+        };
+
+        var result = await fixture.Client.GetBankTransfersAsync(Guid.NewGuid(), "approved", null,
+            CancellationToken.None, generation);
+
+        Assert.Equal("account-changed", result.Code);
+        Assert.Empty(fixture.Bank.Requests);
+    }
+
     [Theory]
     [InlineData(409, "stale")]
     [InlineData(403, "forbidden")]

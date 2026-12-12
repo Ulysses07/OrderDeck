@@ -24,6 +24,57 @@ namespace OrderDeck.Tests.App;
 public class GelenOdemelerDrawerTests
 {
     [Fact]
+    public void Havaleler_yalniz_acik_ve_etkin_cekmecede_istek_acar()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            var observed = TestBankStateSource.Observation();
+            var source = new TestBankStateSource { CurrentBankState = observed };
+            var pending = new TaskCompletionSource<BankApiResult<BankTransferPage>>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var reads = new List<CancellationToken>();
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source,
+                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState,
+                    (_, state, cursor, ct) =>
+                    {
+                        Assert.NotNull(stack.Top);
+                        Assert.Equal("awaiting", state);
+                        Assert.Null(cursor);
+                        reads.Add(ct);
+                        return pending.Task;
+                    }));
+
+            source.Publish(observed);
+            Assert.Empty(reads);
+            var open = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var content = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            Arrange(content);
+            var manual = Assert.IsType<TabItem>(content.FindName("ManualEntryTab"));
+            var bank = Assert.IsType<TabItem>(content.FindName("TransfersTab"));
+            var presenter = Assert.IsAssignableFrom<ContentControl>(content.FindName("BankTransfersContent"));
+            Assert.IsType<BankTransfersView>(presenter.Content);
+            Assert.Single(reads);
+
+            manual.IsSelected = true;
+            Assert.True(reads[0].IsCancellationRequested);
+            source.Publish(observed);
+            Assert.Single(reads);
+            bank.IsSelected = true;
+            Assert.Equal(2, reads.Count);
+
+            Assert.True(stack.CloseTop());
+            Assert.True(reads[1].IsCancellationRequested);
+            pending.SetResult(new BankApiResult<BankTransferPage>(new BankTransferPage([], null), 200, null));
+            Assert.True(WpfWait.Until(() => open.IsCompletedSuccessfully));
+            source.Publish(observed);
+            Assert.Equal(2, reads.Count);
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
     public void Acilista_havaleler_secilir_elle_gir_alanlari_sekme_degisiminde_kalir_yeni_acilista_bostur()
     {
         var error = ThemeTestHost.RunOnSta(() =>

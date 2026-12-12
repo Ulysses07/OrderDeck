@@ -48,12 +48,14 @@ public sealed partial class MainShellViewModel
         _openGelenOdemeler = vm;
         try
         {
-            await _drawers.ShowAsync(DekontEkleViewModel.DrawerTitle, drawer =>
+            var completion = _drawers.ShowAsync(DekontEkleViewModel.DrawerTitle, drawer =>
             {
                 _gelenOdemelerDrawer = drawer;
                 drawer.Closed += OnGelenOdemelerClosed;
                 return new GelenOdemelerDrawer(drawer, vm);
             });
+            if (!completion.IsCompleted) vm.MarkShown();
+            await completion;
         }
         finally
         {

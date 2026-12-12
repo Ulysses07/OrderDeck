@@ -10,6 +10,8 @@ public partial class GelenOdemelerDrawer : UserControl
     {
         InitializeComponent();
         ManualEntryTab.Content = new DekontEkleDrawer(drawer, vm.ManualEntry);
+        if (vm.BankTransfers is { } transfers)
+            BankTransfersContent.Content = new BankTransfersView { DataContext = transfers };
         DataContext = vm;
     }
 }

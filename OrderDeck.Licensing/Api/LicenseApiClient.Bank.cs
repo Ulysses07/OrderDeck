@@ -18,12 +18,16 @@ public sealed partial class LicenseApiClient
     /// <summary>AppHost, hesap ve belirteci tek oturum görüntüsü olarak sağlar.</summary>
     public Func<(AuthRecord? Auth, long Generation)>? GetBankAuthSnapshot { private get; set; }
 
-    /// <summary>İkinci isteğin kabulünü oturum değişimiyle sıralar. HTTP yanıtı çağıran tarafından beklenir.</summary>
+    /// <summary>Kapsama bağlı ilk istek ve 401 sonrası tekrar, oturum değişimiyle aynı kilitte başlatılır.</summary>
     public Func<long, Func<AuthRecord, Task<HttpResponseMessage>?>, Task<HttpResponseMessage>?>? StartBankRetry
     { private get; set; }
 
     public Task<BankApiResult<BankTransferPage>> GetBankTransfersAsync(
-        Guid licenseId, string state, string? cursor, CancellationToken ct = default)
+        Guid licenseId, string state, string? cursor, CancellationToken ct = default) =>
+        GetBankTransfersAsync(licenseId, state, cursor, ct, expectedAuthGeneration: null);
+
+    public Task<BankApiResult<BankTransferPage>> GetBankTransfersAsync(
+        Guid licenseId, string state, string? cursor, CancellationToken ct, long? expectedAuthGeneration)
     {
         var path = $"{BankTransfersPath}?state={Uri.EscapeDataString(state)}&take=50";
         if (!string.IsNullOrWhiteSpace(cursor))
@@ -32,11 +36,16 @@ public sealed partial class LicenseApiClient
         return SendBankAsync<BankTransferPage>(licenseId, HttpMethod.Get, path, ct,
             isValid: page => page.Items.All(item => item is not null && item.Id != Guid.Empty
                 && HasNoNulls(item.Candidates) && HasNoNulls(item.AskReasons)
-                && (item.Requests is null || IsValidBankRequests(item.Requests))));
+                && (item.Requests is null || IsValidBankRequests(item.Requests))),
+            expectedAuthGeneration: expectedAuthGeneration);
     }
 
     public Task<BankApiResult<BankRequestsDto>> GetBankRequestsAsync(
-        Guid licenseId, Guid id, Guid wpfCustomerId, CancellationToken ct = default)
+        Guid licenseId, Guid id, Guid wpfCustomerId, CancellationToken ct = default) =>
+        GetBankRequestsAsync(licenseId, id, wpfCustomerId, ct, expectedAuthGeneration: null);
+
+    public Task<BankApiResult<BankRequestsDto>> GetBankRequestsAsync(
+        Guid licenseId, Guid id, Guid wpfCustomerId, CancellationToken ct, long? expectedAuthGeneration)
     {
         ct.ThrowIfCancellationRequested();
         if (id == Guid.Empty || wpfCustomerId == Guid.Empty)
@@ -44,13 +53,18 @@ public sealed partial class LicenseApiClient
 
         return SendBankAsync<BankRequestsDto>(licenseId, HttpMethod.Get,
             $"{BankTransfersPath}/{id:D}/requests?wpfCustomerId={wpfCustomerId:D}", ct,
-            isValid: IsValidBankRequests);
+            isValid: IsValidBankRequests, expectedAuthGeneration: expectedAuthGeneration);
     }
 
     public Task<BankApiResult<IReadOnlyList<BankCustomerHitDto>>> SearchBankCustomersAsync(
         Guid licenseId, string q, CancellationToken ct = default) =>
+        SearchBankCustomersAsync(licenseId, q, ct, expectedAuthGeneration: null);
+
+    public Task<BankApiResult<IReadOnlyList<BankCustomerHitDto>>> SearchBankCustomersAsync(
+        Guid licenseId, string q, CancellationToken ct, long? expectedAuthGeneration) =>
         SendBankAsync<IReadOnlyList<BankCustomerHitDto>>(licenseId, HttpMethod.Post,
-            $"{BankTransfersPath}/customers", ct, new BankCustomerSearchRequest(q), HasNoNulls);
+            $"{BankTransfersPath}/customers", ct, new BankCustomerSearchRequest(q), HasNoNulls,
+            expectedAuthGeneration);
 
     private static bool IsValidBankRequests(BankRequestsDto requests) =>
         HasNoNulls(requests.Rows) && HasNoNulls(requests.Receipts) && HasNoNulls(requests.Allocations);
@@ -61,7 +75,7 @@ public sealed partial class LicenseApiClient
     // Bir 401 sonrasında aynı gövde baytları (gelecekteki requestId dahil) ve lisans tekrar kullanılır.
     private async Task<BankApiResult<T>> SendBankAsync<T>(
         Guid licenseId, HttpMethod method, string path, CancellationToken ct,
-        object? body = null, Predicate<T>? isValid = null) where T : class
+        object? body = null, Predicate<T>? isValid = null, long? expectedAuthGeneration = null) where T : class
     {
         ct.ThrowIfCancellationRequested();
         if (licenseId == Guid.Empty)
@@ -72,6 +86,8 @@ public sealed partial class LicenseApiClient
         if (GetBankAuthSnapshot is not { } getAuth)
             return new(null, 0, "account-unavailable");
         var initial = getAuth();
+        if (expectedAuthGeneration is { } expected && initial.Generation != expected)
+            return new(null, 0, "account-changed");
         if (initial.Auth is not { } auth || auth.CustomerId == Guid.Empty
             || !TryGetBankAuthorization(auth, out var authorization))
             return new(null, 0, "account-unavailable");
@@ -80,7 +96,26 @@ public sealed partial class LicenseApiClient
         var licenseHeader = licenseId.ToString("D");
         try
         {
-            using var first = await SendAsync(authorization).ConfigureAwait(false);
+            Task<HttpResponseMessage>? firstPending;
+            if (expectedAuthGeneration is { } pinnedGeneration)
+            {
+                firstPending = StartBankRetry?.Invoke(pinnedGeneration, currentAuth =>
+                {
+                    if (currentAuth.CustomerId != auth.CustomerId
+                        || !TryGetBankAuthorization(currentAuth, out var currentAuthorization))
+                        return null;
+
+                    auth = currentAuth;
+                    return SendAsync(currentAuthorization);
+                });
+            }
+            else
+            {
+                firstPending = SendAsync(authorization);
+            }
+            if (firstPending is null)
+                return new(null, 0, "account-changed");
+            using var first = await firstPending.ConfigureAwait(false);
             if (first.StatusCode == HttpStatusCode.Unauthorized
                 && OnSessionUnauthorized is { } refresh && StartBankRetry is { } startRetry && IsSameSession(getAuth())
                 && await TryRefreshBankAuthAsync(refresh, initial.Generation, auth.Token, ct).ConfigureAwait(false))
@@ -110,6 +145,7 @@ public sealed partial class LicenseApiClient
 
         async Task<HttpResponseMessage> SendAsync(AuthenticationHeaderValue? header)
         {
+            ct.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(method, path);
             request.Headers.Add(BankLicenseHeader, licenseHeader);
             request.Headers.Authorization = header;

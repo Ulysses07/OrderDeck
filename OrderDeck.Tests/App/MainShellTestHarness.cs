@@ -134,7 +134,8 @@ internal static class MainShellTestHarness
         OrderDeck.Core.Chat.ViewerCountTracker? viewers = null,
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
         OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
-        IBankStateSource? bankStateSource = null)
+        IBankStateSource? bankStateSource = null,
+        Func<DekontEkleViewModel, GelenOdemelerViewModel>? gelenOdemelerFactory = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -194,10 +195,11 @@ internal static class MainShellTestHarness
         GelenOdemelerViewModel CreateGelenOdemeler()
         {
             var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(db), new AppSettings());
-            return new GelenOdemelerViewModel(new DekontEkleViewModel(
+            var manual = new DekontEkleViewModel(
                 customerRepo, sessionRepo, new PaymentMatcherService(labelRepo, shipping),
                 new ShipmentService(new ShipmentRepository(db), labelRepo, shipping, clock.Object.UnixNow),
-                shipping, NullLogger<DekontEkleViewModel>.Instance, drawers: drawers));
+                shipping, NullLogger<DekontEkleViewModel>.Instance, drawers: drawers);
+            return gelenOdemelerFactory?.Invoke(manual) ?? new GelenOdemelerViewModel(manual);
         }
 
         var vm = new MainShellViewModel(
