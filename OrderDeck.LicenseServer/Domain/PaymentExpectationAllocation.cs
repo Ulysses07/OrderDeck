@@ -26,7 +26,8 @@ public enum PaymentAllocationKind
 /// başka alan jeton değildir.</para>
 ///
 /// <para>Tek FK ödemeyedir (kaskad). Licenses'a FK yoktur: ikinci kaskad yolunu SQL Server reddeder (1785). Ödemesiz satır
-/// bu yüzden lisans silmesinde kaskadla gitmez, onu yayıncı silmesi açıkça siler (S4).</para>
+/// bu yüzden lisans silmesinde kaskadla gitmez, onu yayıncı silmesi (<c>AdminCustomersController.Purge</c>) açıkça siler ve imha
+/// kaydına yazar.</para>
 /// </summary>
 public sealed class PaymentExpectationAllocation
 {

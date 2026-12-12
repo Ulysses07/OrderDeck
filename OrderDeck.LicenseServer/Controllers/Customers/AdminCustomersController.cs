@@ -139,6 +139,8 @@ public sealed class AdminCustomersController : ControllerBase
     /// DataDestructionRecords rows written in the same SaveChanges (KVKK Ö-13).
     /// Obifin banka bağlantısı olan lisans varken 409 bank-connection-active: önce admin/obifin → "Kaldır ve sil" (KVKK K-6, Ö-9).
     /// Lisanslardaki açık banka veri talepleri kapanır, satırları belge olarak kalır (KVKK K-7).
+    /// Lisansların ödemesiz tahsisleri (Licenses'a FK'sız, kaskadla gitmez) açıkça silinir, kayıttan sonra yeniden aranır
+    /// (banka havalesi spec'i 2026-10-10 §2.2).
     /// </summary>
     [HttpPost("{id:guid}/purge")]
     public async Task<IActionResult> Purge(Guid id, [FromBody] PurgeRequest req, CancellationToken ct)
@@ -187,6 +189,11 @@ public sealed class AdminCustomersController : ControllerBase
 
         if (licenseIds.Count > 0)
         {
+            // Banka havalesi spec'i 2026-10-10 §2.2: ödemesiz tahsisin (Waived, Cancelled, OffBank) tek FK'sı ödemeye, Licenses'a
+            // FK yok (ikinci kaskad yolu, 1785); lisansla kaskadla gitmez, burada açıkça silinir. Ödemeli tahsis ödemeyle
+            // kaskadla gider, izleyicide yoktur, kayıtta sayılmaz.
+            _db.PaymentExpectationAllocations.RemoveRange(await _db.PaymentExpectationAllocations
+                .Where(a => licenseIds.Contains(a.LicenseId) && a.PaymentId == null).ToListAsync(ct));
             _db.Activations.RemoveRange(_db.Activations.Where(a => licenseIds.Contains(a.LicenseId)));
             _db.Licenses.RemoveRange(_db.Licenses.Where(l => l.CustomerId == id));
         }
@@ -256,6 +263,7 @@ public sealed class AdminCustomersController : ControllerBase
         Record("Customers.Email+Name+PasswordHash+Notes", DataDestruction.Actions.Nulled, 1);
         Record("DataControllerProfiles", DataDestruction.Actions.Deleted, Deleted<DataControllerProfile>());
         Record("DataControllerProfileVersions", DataDestruction.Actions.Deleted, Deleted<DataControllerProfileVersion>());
+        Record("PaymentExpectationAllocations", DataDestruction.Actions.Deleted, Deleted<PaymentExpectationAllocation>());
         // KVKK K-7: yayıncının lisanslarındaki açık banka veri talepleri kapanır (lisansa FK yok: talep satırı belge olarak kalır,
         // IBAN özeti boşalır, imha kaydı talep başına bu tetikleyiciyle). Yönetici başvurana yine yanıt verir. Aynı kayıtta: talebi arada kapatan başka bir istek (ClosedAt
         // jetonu) bu kaydı düşürür, aşağıdaki 409 ile operatör yeniden çağırır.
@@ -287,13 +295,19 @@ public sealed class AdminCustomersController : ControllerBase
         // görür ya da kimlik nesli koşuluna takılır, yazmaz (DataControllerProfiles.UpsertAsync): bu arama hiçbirini kaçırmaz.
         var lateProfiles = await _db.DataControllerProfiles.Where(p => p.CustomerId == id).ToListAsync(after);
         var lateVersions = await _db.DataControllerProfileVersions.Where(v => v.CustomerId == id).ToListAsync(after);
-        if (lateProfiles.Count + lateVersions.Count > 0)
+        // Ödemesiz tahsis de: Licenses'a FK yok, lisans silindikten sonra yazılan satır da kalırdı. Bu arama silmenin okumasıyla
+        // kaydı arasındaki pencereyi kapatır; kayıttan sonraki yazımı yazıcı lisansın varlığını sınayarak kapatmalı (yazıcı S5'te).
+        List<PaymentExpectationAllocation> lateAllocations = licenseIds.Count == 0 ? [] : await _db.PaymentExpectationAllocations
+            .Where(a => licenseIds.Contains(a.LicenseId) && a.PaymentId == null).ToListAsync(after);
+        if (lateProfiles.Count + lateVersions.Count + lateAllocations.Count > 0)
         {
             _db.DataControllerProfiles.RemoveRange(lateProfiles);
             _db.DataControllerProfileVersions.RemoveRange(lateVersions);
+            _db.PaymentExpectationAllocations.RemoveRange(lateAllocations);
             const string late = criterion + ", silmeyle eşzamanlı yazılmış";
             Record("DataControllerProfiles", DataDestruction.Actions.Deleted, lateProfiles.Count, late);
             Record("DataControllerProfileVersions", DataDestruction.Actions.Deleted, lateVersions.Count, late);
+            Record("PaymentExpectationAllocations", DataDestruction.Actions.Deleted, lateAllocations.Count, late);
             await _db.SaveChangesAsync(after);
         }
 
