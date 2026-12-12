@@ -1,10 +1,14 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Observability;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -130,6 +134,251 @@ public sealed class BankDataRetentionRelationalTests : IAsyncLifetime
                     ("BankTransactions.Description+CounterpartyName", 2), ("PaymentMatches.Evidence", 2), ("CustomerIbanMemories", 2),
                 });
             records.Should().ContainSingle(x => x.Action == DataDestruction.Actions.RunCompleted && x.Target == BankDataRetentionJob.JobId);
+        }
+    }
+
+    /// <summary>Lisans ve sahibi (lisans FK'lı tablolar için).</summary>
+    private static Guid SeedLicense(LicenseDbContext db, DateTimeOffset now)
+    {
+        var customer = new Customer { Id = Guid.NewGuid(), Email = $"br-{Guid.NewGuid():N}@example.test", Name = "Saklama",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now };
+        var licenseId = Guid.NewGuid();
+        db.Customers.Add(customer);
+        db.Licenses.Add(new License { Id = licenseId, CustomerId = customer.Id, LicenseKey = "br-" + Guid.NewGuid().ToString("N")[..12],
+            SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1) });
+        return licenseId;
+    }
+
+    [Fact]
+    public async Task Hareket_180_gunde_silinince_banka_odemesi_tahsis_bakiye_olay_ve_kargo_adimi_kalir_soru_duser()
+    {
+        // (koruma; spec §12 "180. gün ... silmeleri reddedilmez", §15 S4 test listesi) gerçek FK'larla: hareket ve bekleyen soru
+        // gider; banka ödemesi, tahsisi (Payment'a kaskad), bakiye satırı (projeksiyona FK), olay ve kargo adımı (Payment'a
+        // kaskad) aynen kalır. Kaskad ya da FK düşüşü burada kırmızı olurdu.
+        var now = DateTimeOffset.UtcNow;
+        var txId = Guid.NewGuid(); var paymentId = Guid.NewGuid(); var questionId = Guid.NewGuid();
+        var allocationId = Guid.NewGuid(); var balanceId = Guid.NewGuid(); var eventId = Guid.NewGuid(); var stepId = Guid.NewGuid();
+        var occurred = now.AddDays(-181);
+        Guid lic, customerId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            lic = SeedLicense(db, now);
+            var customer = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(), LicenseId = lic, Platform = "youtube", Username = $"m-{Guid.NewGuid():N}",
+                FullName = "Saklama Musteri", UpdatedAt = now,
+            };
+            customerId = customer.Id;
+            db.WpfCustomerProjections.Add(customer);
+            db.BankTransactions.Add(new BankTransaction
+            {
+                Id = txId, LicenseId = lic, ObifinId = 1, ObifinAccountId = 6, BankaKodu = "qnb",
+                Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL", OccurredAt = occurred,
+                FetchedAt = occurred, Description = "aciklama", CounterpartyName = "ad", RawJson = "{}",
+            });
+            db.PaymentMatches.Add(new PaymentMatch
+            {
+                Id = questionId, LicenseId = lic, BankTransactionId = txId, Evidence = "kanıt", Layer = PaymentMatchLayer.NameAmount,
+                Status = PaymentMatchStatus.Proposed, Decision = PaymentMatchDecision.Awaiting, CreatedAt = occurred,
+                UpdatedAt = occurred,
+            });
+            db.Payments.Add(new Payment
+            {
+                Id = paymentId, LicenseId = lic, Source = PaymentSource.Bank, Status = PaymentStatus.Approved,
+                ApprovalSource = PaymentApprovalSource.BankHuman, Amount = 10m, PaidAt = occurred, PayerName = "",
+                ReferansNo = $"bank:{txId:N}:1", ApprovedAt = occurred, BankTransactionId = txId, WpfCustomerId = customerId,
+                CreatedAt = occurred, UpdatedAt = occurred,
+            });
+            db.PaymentExpectationAllocations.Add(new PaymentExpectationAllocation
+            {
+                Id = allocationId, LicenseId = lic, PaymentId = paymentId, ExpectationId = Guid.NewGuid(),
+                Kind = PaymentAllocationKind.Payment, Amount = 10m, CreatedAt = occurred,
+            });
+            db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
+            {
+                Id = balanceId, LicenseId = lic, WpfCustomerId = customerId, Amount = 5m, Kind = "manual-adjustment",
+                CreatedByCustomerId = Guid.NewGuid(), CreatedAt = occurred,
+            });
+            db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = eventId, LicenseId = lic, CreatedAt = occurred, TxId = txId, PaymentId = paymentId,
+                ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel,
+                Action = BankDecisionActions.Confirmed, RuleVersion = 1, WpfCustomerId = customerId,
+            });
+            db.PaymentShipmentSteps.Add(new PaymentShipmentStep
+            {
+                Id = stepId, PaymentId = paymentId, LicenseId = lic, CustomerKey = $"{Guid.NewGuid():N}",
+                State = PaymentShipmentStepState.Waiting, CreatedAt = occurred, StateChangedAt = occurred,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        BankRetentionResult r;
+        using (var scope = _factory.Services.CreateScope())
+            r = await scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>().RunAsync(CancellationToken.None);
+
+        (r.TransactionsDeleted, r.MatchesDeleted).Should().Be((1, 1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.BankTransactions.AnyAsync(t => t.Id == txId)).Should().BeFalse();
+            (await db.PaymentMatches.AnyAsync(m => m.Id == questionId)).Should().BeFalse("bekleyen soru hareketle düşer");
+            var p = await db.Payments.AsNoTracking().SingleAsync(x => x.Id == paymentId);
+            (p.Status, p.BankTransactionId, p.WpfCustomerId, p.Amount).Should().Be((PaymentStatus.Approved, (Guid?)txId,
+                (Guid?)customerId, 10m));
+            (await db.PaymentExpectationAllocations.AsNoTracking().SingleAsync(x => x.Id == allocationId)).PaymentId
+                .Should().Be(paymentId);
+            (await db.CustomerBalanceTransactions.AsNoTracking().SingleAsync(x => x.Id == balanceId)).Amount.Should().Be(5m);
+            var e = await db.BankDecisionEvents.AsNoTracking().SingleAsync(x => x.Id == eventId);
+            (e.TxId, e.PaymentId, e.WpfCustomerId).Should().Be(((Guid?)txId, (Guid?)paymentId, (Guid?)customerId));
+            (await db.PaymentShipmentSteps.AsNoTracking().SingleAsync(x => x.Id == stepId)).State
+                .Should().Be(PaymentShipmentStepState.Waiting);
+        }
+    }
+
+    [Fact]
+    public async Task Olay_saklama_sorgusu_SQLe_cevrilir()
+    {
+        // Karar 14: istisna yüklemi (Payments üzerinde EXISTS; tür, ilgili ödeme ve lisans eşitliği) ve iki parti (silme; istisnanın
+        // kişi alanı) gerçek SQL Server'da çevrilir ve taze InMemory'nin sonucunu verir.
+        var now = DateTimeOffset.UtcNow;
+        var old = now.AddMonths(-25);
+        var lic = Guid.NewGuid(); var other = Guid.NewGuid();
+        var ownerA = Guid.NewGuid(); var ownerB = Guid.NewGuid();
+        var bank = Guid.NewGuid(); var auto = Guid.NewGuid(); var yes = Guid.NewGuid(); var plain = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        var eventIds = Enumerable.Range(0, 13).Select(_ => Guid.NewGuid()).ToArray();
+        var customers = Enumerable.Range(0, 13).Select(_ => (Guid?)Guid.NewGuid()).ToArray();
+        customers[5] = null; // dekont onayının yazdığı SameAsBankPayment: müşterisi zaten boş
+        var stepId = Guid.NewGuid();
+
+        // Her çağrı yeni örnekler üretir (iki bağlam aynı satırları alır).
+        IEnumerable<object> Rows()
+        {
+            foreach (var (license, owner) in new[] { (lic, ownerA), (other, ownerB) })
+            {
+                yield return new Customer
+                {
+                    Id = owner, Email = $"br-{owner:N}@example.test", Name = "Saklama", PasswordHash = $"h-{owner:N}",
+                    CreatedAt = now,
+                };
+                yield return new License
+                {
+                    Id = license, CustomerId = owner, LicenseKey = $"br-{license:N}"[..15], SkuCode = "STD", ActivationSlots = 1,
+                    IssuedAt = now, ExpiresAt = now.AddYears(1),
+                };
+            }
+            Payment P(Guid id, PaymentSource source, PaymentStatus status, PaymentApprovalSource? approval) => new()
+            {
+                Id = id, LicenseId = lic, Source = source, Status = status, ApprovalSource = approval, Amount = 10m, PaidAt = old,
+                PayerName = "", ReferansNo = $"r-{id:N}", ApprovedAt = status == PaymentStatus.Approved ? old : null, CreatedAt = old,
+                UpdatedAt = old,
+            };
+            yield return P(bank, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+            yield return P(auto, PaymentSource.Bank, PaymentStatus.Approved, PaymentApprovalSource.BankAuto);
+            yield return P(yes, PaymentSource.Receipt, PaymentStatus.Approved, PaymentApprovalSource.BankHuman);
+            yield return P(plain, PaymentSource.Receipt, PaymentStatus.Approved, PaymentApprovalSource.ReceiptHuman);
+            yield return P(rejected, PaymentSource.Bank, PaymentStatus.Rejected, PaymentApprovalSource.BankHuman);
+            var i = 0;
+            BankDecisionEvent E(Guid license, string action, DateTimeOffset at, Guid? payment = null, Guid? related = null,
+                Guid? step = null)
+            {
+                var n = i++;
+                return new BankDecisionEvent
+                {
+                    Id = eventIds[n], LicenseId = license, CreatedAt = at, PaymentId = payment, RelatedPaymentId = related,
+                    StepId = step, ActorKind = BankDecisionActorKind.Owner, Surface = BankDecisionSurface.Panel, Action = action,
+                    RuleVersion = 1, WpfCustomerId = customers[n],
+                };
+            }
+            yield return E(lic, BankDecisionActions.Confirmed, old, payment: bank);                                   // 0 kalır
+            yield return E(lic, BankDecisionActions.Confirmed, old, payment: yes);                                    // 1 kalır
+            yield return E(lic, BankDecisionActions.Confirmed, old, payment: auto);                                   // 2 kalır
+            yield return E(lic, BankDecisionActions.SameAsBankPayment, old, payment: Guid.NewGuid(), related: bank);  // 3 kalır
+            yield return E(lic, BankDecisionActions.SameAsBankPayment, old, payment: Guid.NewGuid(), related: yes);   // 4 kalır
+            yield return E(lic, BankDecisionActions.SameAsBankPayment, old, payment: Guid.NewGuid(), related: auto);  // 5 kalır, boş
+            yield return E(lic, BankDecisionActions.Evaluated, old, payment: bank);                                   // 6 gider
+            yield return E(lic, BankDecisionActions.Confirmed, old, payment: plain);                                  // 7 gider
+            yield return E(lic, BankDecisionActions.Confirmed, old, payment: rejected);                               // 8 gider
+            yield return E(lic, BankDecisionActions.SameAsBankPayment, old, payment: bank, related: plain);           // 9 gider
+            yield return E(other, BankDecisionActions.Confirmed, old, payment: bank);                                 // 10 gider
+            yield return E(lic, BankDecisionActions.ShipmentBound, old, payment: bank, step: stepId);                 // 11 gider
+            yield return E(lic, BankDecisionActions.Confirmed, now.AddMonths(-23), payment: bank);                    // 12 genç
+        }
+
+        async Task<(BankRetentionResult Result, List<(Guid Id, Guid? Customer)> Left)> RunAsync(LicenseDbContext db,
+            BankDataRetentionJob job)
+        {
+            db.AddRange(Rows());
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+            var result = await job.RunAsync(CancellationToken.None);
+            var left = await db.BankDecisionEvents.AsNoTracking().Select(e => new { e.Id, e.WpfCustomerId }).ToListAsync();
+            return (result, left.Select(e => (e.Id, e.WpfCustomerId)).ToList());
+        }
+
+        (BankRetentionResult Result, List<(Guid Id, Guid? Customer)> Left) sql;
+        using (var scope = _factory.Services.CreateScope())
+            sql = await RunAsync(scope.ServiceProvider.GetRequiredService<LicenseDbContext>(),
+                scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>());
+        await using var memory = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseInMemoryDatabase($"bank-ret-sql-{Guid.NewGuid():N}").Options);
+        var inMemory = await RunAsync(memory, new BankDataRetentionJob(memory,
+            Options.Create(new BankOptions { HashKey = new string('k', 32) }),
+            new AdminJobAlerts(new TestEmailSender(), new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?> { [AdminJobAlerts.AlertEmailKey] = $"ops-{Guid.NewGuid():N}@example.test" })
+                .Build(), NullLogger<AdminJobAlerts>.Instance),
+            NullLogger<BankDataRetentionJob>.Instance));
+
+        (sql.Result.DecisionEvents, sql.Result.DecisionEventCustomers).Should().Be((6, 5));
+        sql.Left.Should().BeEquivalentTo(new[]
+        {
+            (eventIds[0], (Guid?)null), (eventIds[1], (Guid?)null), (eventIds[2], (Guid?)null), (eventIds[3], (Guid?)null),
+            (eventIds[4], (Guid?)null), (eventIds[5], (Guid?)null), (eventIds[12], customers[12]),
+        });
+        sql.Left.Should().BeEquivalentTo(inMemory.Left, "SQL Server ve InMemory aynı sonucu verir");
+        (sql.Result.DecisionEvents, sql.Result.DecisionEventCustomers)
+            .Should().Be((inMemory.Result.DecisionEvents, inMemory.Result.DecisionEventCustomers));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.DataDestructionRecords.AsNoTracking()
+                    .Where(x => x.Target == "BankDecisionEvents" || x.Target == BankSubjectScrub.DecisionEventCustomerTarget)
+                    .Select(x => new { x.Target, x.LicenseId, x.RowCount }).ToListAsync())
+                .Should().BeEquivalentTo(new[]
+                {
+                    new { Target = "BankDecisionEvents", LicenseId = (Guid?)lic, RowCount = 5 },
+                    new { Target = "BankDecisionEvents", LicenseId = (Guid?)other, RowCount = 1 },
+                    new { Target = BankSubjectScrub.DecisionEventCustomerTarget, LicenseId = (Guid?)lic, RowCount = 5 },
+                });
+        }
+    }
+
+    [Fact]
+    public async Task Kosu_kaydi_SQL_Serverda_yazilir_uzunluk_tasmaz()
+    {
+        // (koruma) Karar 13: ölçüt nvarchar(100) sütuna girer. Eski biçim iki yeni süreyle ≈ 112 karakter olurdu: SQL Server
+        // yazımı reddeder (InMemory uzunluğu sınamaz) ve iş her gün düşerdi.
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            SeedLicense(db, now);
+            await db.SaveChangesAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>().RunAsync(CancellationToken.None);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var run = await db.DataDestructionRecords.AsNoTracking()
+                .SingleAsync(x => x.Action == DataDestruction.Actions.RunCompleted && x.Target == BankDataRetentionJob.JobId);
+            run.Criterion.Should().NotBeEmpty();
+            run.Criterion.Length.Should().BeLessThanOrEqualTo(100);
+            char.IsLetter(run.Criterion[0]).Should().BeTrue("CSV formül kuralı");
         }
     }
 }

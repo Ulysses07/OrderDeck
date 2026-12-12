@@ -64,7 +64,8 @@ public sealed class BankQuestionsDeployTests
     /// S3a imajı çok bağa hazırdır; S3d: önceki imajın koşucusu yok, adımlar ve kargo kararının geri çevrilmesi bekler) ve
     /// <c>enable</c>'ın üçüncü koşulu (<c>Bank:MinClientVersion</c>; kuru koşunun "Koşul 3" satırı). S3c'nin bloğu (göç yalnız
     /// <c>BankFeedAlerts</c>'ı ekler; pencerede "Yeni dekont" yeniden ad ve tutar taşır) ve pilot kapılarında bekçinin
-    /// <c>Admin__AlertEmail</c> satırı da bulunmalı.</summary>
+    /// <c>Admin__AlertEmail</c> satırı da bulunmalı. S4'ün bloğu (göç yok; S3c imajında silme kilidi ve kilit altı kapı yok) açık
+    /// lisansı geri almadan önce <c>disable --apply</c> ile kapattırmalı.</summary>
     [Fact]
     public void README_komutlari_ve_geri_alma_uyarisi_var()
     {
@@ -82,7 +83,18 @@ public sealed class BankQuestionsDeployTests
                 "`SELECT DISTINCT SubjectId FROM DataDestructionRecords WHERE [Trigger] = 'shopper-purge' AND OccurredAt >= '<geri alma anı>'`",
                 "pencerede silinenler imha kaydından listelenmeli")
             .And.Contain("Banka Faz 2 S3c tabanı", "geri alma bölümünde S3c bloğu olmalı")
-            .And.Contain("bekçinin pilot kapısı", "pilot kapılarında Admin__AlertEmail satırı olmalı");
+            .And.Contain("bekçinin pilot kapısı", "pilot kapılarında Admin__AlertEmail satırı olmalı")
+            .And.Contain("Banka Faz 2 S4 tabanı", "geri alma bölümünde S4 bloğu olmalı");
+
+        // Yalnız S4 bloğunun metni sınanır (S4 planı Görev 14 Step 1): bloğun başından sonraki ilk "Havale soruları" başlığına
+        // dek; başlık yoksa düşer, dosya sonuna uzanılmaz. "bank-questions disable --license <id>" README'de zaten var (kill
+        // switch), bütün dosyada aranan iddia S4 bloğunun talimatını hiç sınamazdı.
+        var start = readme.IndexOf("Banka Faz 2 S4 tabanı", StringComparison.Ordinal);
+        var end = readme.IndexOf("> **Havale soruları", start, StringComparison.Ordinal);
+        end.Should().BePositive("S4 bloğu S3c bloğunun altında, 'Havale soruları' başlığının hemen önünde olmalı");
+        readme[start..end].Should().Contain("Geri almadan önce", "S4 bloğu geri almadan önceki adımı yazmalı")
+            .And.Contain("bank-questions disable --license <id> --apply",
+                "S4 bloğu açık lisansın geri almadan önce kapatılmasını söylemeli");
     }
 
     private static string ReadRepoFile(string relativePath) => File.ReadAllText(FindRepoFile(relativePath));

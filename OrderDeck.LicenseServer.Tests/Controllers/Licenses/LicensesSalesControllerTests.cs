@@ -480,7 +480,7 @@ public sealed class LicensesSalesControllerTests
     /// Eklemeli <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Görev 15, Karar 16): isteğin kendi lisansının
     /// sayacı (kiracının panel lisansı kuralı değil), sahip penceresiyle, okuma denetimi yazmadan; alan yanıtın sonundadır.
     /// Bağlantısız ve <c>Since</c>'siz lisansta null; bağlantılı ama <c>Since</c>'siz lisansta (bayrak hiç açılmamış:
-    /// <c>DecisionLayerReady</c> false iken prod'daki tek hâl) dolu ve <c>off</c>; bağlantısız ama <c>Since</c>'li, bayrağı açık
+    /// hiçbir lisansta sorular açık değil, prod'daki tek hâl) dolu ve <c>off</c>; bağlantısız ama <c>Since</c>'li, bayrağı açık
     /// lisansta <c>stopped</c>; <c>enabled</c> lisansta soru sayısı ve sahibin 30 günlük Onaylananlar'ı (<c>revertable</c>).
     /// Sayaç düşerse alan null, eski alanlar aynen döner (30 sn'lik kalp atışı banka yüzünden düşmez); uyarı logu yalnız lisans
     /// Id'sini ve istisna türünü taşır.

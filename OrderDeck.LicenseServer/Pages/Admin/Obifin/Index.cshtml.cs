@@ -454,15 +454,13 @@ public class IndexModel : PageModel
         await _audit.LogAsync(AuditEvents.ObifinConnectionRemove, AuditTargets.ObifinConnection, LicenseId.ToString(),
             new
             {
-                r.Transactions, r.Matches, r.Memories, r.Gaps, r.Accounts, r.BankConnections,
+                r.Transactions, r.Matches, r.Memories, r.IbanStates, r.Gaps, r.Accounts, r.BankConnections,
                 obifinRemoved = r.ObifinRemoved.Count, obifinFailed = r.ObifinFailed.Count, obifinUnowned = r.ObifinUnowned.Count,
                 r.ObifinUnreachable, r.SharedObifinUser, needsManualObifinAction = r.NeedsManualObifinAction,
                 obifinCopyDeletionId = r.ObifinCopyDeletionId, r.SubjectRequestsClosed,
             },
             CancellationToken.None);
-        // Kapanan banka veri talebi açık listeden düşer; yanıt yükümlülüğü sürer (m. 13/2): yönetici bunu bildirimden öğrenir.
-        var summary = $"Banka verisi silindi: {r.Transactions} hareket, {r.Matches} eşleşme, {r.Memories} IBAN bağı, {r.Accounts} hesap. "
-            + (r.SubjectRequestsClosed > 0 ? r.SubjectRequestsNotice() + " " : "");
+        var summary = RemovalSummary(r);
         if (r.NeedsManualObifinAction)
             TempData["Error"] = summary + r.ManualActionText() + " " + ObifinCopyWarning;
         else
@@ -521,11 +519,22 @@ public class IndexModel : PageModel
             return RedirectToPage();
         }
         await _audit.LogAsync(AuditEvents.ObifinAccountReject, AuditTargets.ObifinConnection, account.LicenseId.ToString(),
-            new { account.ObifinAccountId, r.Transactions, r.Matches, r.Memories, r.GapsReopened }, CancellationToken.None);
-        TempData["Success"] = $"Hesap reddedildi: {r.Transactions} hareket, {r.Matches} eşleşme, {r.Memories} IBAN bağı silindi; " +
-            "bundan sonraki hareketleri kaydedilmez.";
+            new { account.ObifinAccountId, r.Transactions, r.Matches, r.Memories, r.IbanStates, r.GapsReopened },
+            CancellationToken.None);
+        TempData["Success"] = RejectionSummary(r);
         return RedirectToPage();
     }
+
+    /// <summary>"Kaldır ve sil" bildiriminin sayı kısmı (kişisel veri yok). Kapanan banka veri talebi açık listeden düşer; yanıt
+    /// yükümlülüğü sürer (m. 13/2): yönetici bunu bildirimden öğrenir.</summary>
+    public static string RemovalSummary(BankRemovalResult r)
+        => $"Banka verisi silindi: {r.Transactions} hareket, {r.Matches} eşleşme, {r.Memories} IBAN bağı, {r.IbanStates} IBAN " +
+            $"durumu, {r.Accounts} hesap. " + (r.SubjectRequestsClosed > 0 ? r.SubjectRequestsNotice() + " " : "");
+
+    /// <summary>Hesap reddi bildirimi (sayılar; kişisel veri yok).</summary>
+    public static string RejectionSummary(BankAccountRejectionResult r)
+        => $"Hesap reddedildi: {r.Transactions} hareket, {r.Matches} eşleşme, {r.Memories} IBAN bağı, {r.IbanStates} IBAN durumu " +
+            "silindi; bundan sonraki hareketleri kaydedilmez.";
 
     public async Task<IActionResult> OnPostPollNowAsync(CancellationToken ct)
     {

@@ -1452,8 +1452,8 @@ public class LicenseDbContext : DbContext
         });
 
         // Ödeme tahsisi (spec 2026-10-10 §2.2) ve kargo adımı (§4.6.3). Lisansa Payments üzerinden kaskadlanırlar (ödemesiz tahsis
-        // hariç: onu yayıncı silmesi açıkça siler, S4); Licenses'a FK BİLEREK yok (ikinci kaskad yolu, 1785). İstek, sipariş ve
-        // dosya bağları da FK'SIZ.
+        // hariç: onu yayıncı silmesi, AdminCustomersController.Purge, açıkça siler); Licenses'a FK BİLEREK yok (ikinci kaskad
+        // yolu, 1785). İstek, sipariş ve dosya bağları da FK'SIZ.
         mb.Entity<PaymentExpectationAllocation>(b =>
         {
             b.HasKey(a => a.Id);

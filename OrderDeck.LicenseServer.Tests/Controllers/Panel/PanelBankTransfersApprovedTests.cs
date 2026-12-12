@@ -232,7 +232,7 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
         await WithDbAsync(async db =>
         {
             (await db.Payments.SingleAsync(p => p.Id == payment.Id)).WpfCustomerId = null;
-            BankSubjectScrub.MatchForCustomer(await db.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id), customer, now);
+            BankSubjectScrub.MatchForCustomer(db, await db.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id), customer, now);
             (await db.WpfCustomerProjections.SingleAsync(c => c.Id == customer)).MarkPurged(now);
             await db.SaveChangesAsync();
         });

@@ -57,16 +57,18 @@ public sealed record BankRuleVersionCounters(int RuleVersion, int Asked, int Ask
 /// <c>Evaluated</c> <c>decision = awaiting</c> ise ilk sorudur; kesimi o olaydan hareketin ilk <c>Reevaluated</c>'ına (yoksa sona)
 /// kadardır. Kesim sırayla katlanır: <c>Confirmed</c>, <c>ReceiptClosed</c>, <c>Declined</c>, <c>Dismissed</c> son kararı yazar;
 /// <c>Restored</c> ve <c>Reverted(unlink)</c> siler; <c>Reverted(revert)</c> (tanınmayan türlü <c>Reverted</c> da, temkinli) kesimi
-/// "geri alındı" diye işaretler ve siler. Son karar ve geri alma yoksa yanıtsız. Önerisi boş soru (<c>Evaluated.WpfCustomerId</c> boş)
-/// uyum/çelişki dışıdır. Önerili soruda: geri alındıysa çelişki (yeniden onaylansa da); <c>Declined</c>, <c>Dismissed</c> çelişki;
-/// <c>Confirmed</c> (<c>receipt-link</c> dışı) uyum ⇔ <c>confirmsProposal</c> ∧ seçilen beklenti Id kümesi kuralınkine eşit (ham
-/// <c>WpfCustomerId</c> eşitliği kullanılmaz: biri öneri satırı, öbürü asıl kayıt; önerisi soru sırasında boşalan sorunun seçimi
-/// <c>confirmsProposal</c> yanlış yazar, çelişki); <c>receipt-link</c> uyum ⇔ <c>confirmsProposal</c> (dekontun kişisiyle ölçülür,
-/// beklentiye bakılmaz); <c>ReceiptClosed</c> uyum. <c>confirmsProposal</c>, tür ya da beklenti kümesi okunamazsa
-/// <c>AgreementUnknown</c>. <c>decision</c>'sız önerili <c>Evaluated</c>'ın kesimi de katlanır: kararı ya da geri alması varsa
-/// <c>AgreementUnknown</c>, kararsızsa hiçbir kovada değil (<c>AskedUnknown</c>'da görünür). "Otomatik olurdu" alt kümesi
-/// (<c>WouldAutoApprove</c> doğru) <c>AutoAgreement</c> / <c>AutoContradiction</c>'da ayrıca. Pencereden önce değerlendirilmiş hareketin
-/// pencere içi kararı olay sayaçlarına girer, uyum/çelişkiye girmez (belgeli).</para>
+/// "geri alındı" diye işaretler ve siler. Son karar ve geri alma yoksa yanıtsız. Önerisi boş soru uyum/çelişki dışıdır. Önerinin
+/// varlığı <c>Evaluated</c>'ın <c>proposed</c> anahtarından okunur (S4 planı Karar 7: KVKK silmesi olayın <c>WpfCustomerId</c>'sini
+/// boşaltır, olay kalır); anahtarsız olayda (S4'ten önceki imaj) <c>Evaluated.WpfCustomerId</c> doluysa önerilidir. Önerili soruda:
+/// geri alındıysa çelişki (yeniden onaylansa da); <c>Declined</c>, <c>Dismissed</c> çelişki; <c>Confirmed</c> (<c>receipt-link</c>
+/// dışı) uyum ⇔ <c>confirmsProposal</c> ∧ seçilen beklenti Id kümesi kuralınkine eşit (ham <c>WpfCustomerId</c> eşitliği
+/// kullanılmaz: biri öneri satırı, öbürü asıl kayıt; önerisi soru sırasında boşalan sorunun seçimi <c>confirmsProposal</c> yanlış
+/// yazar, çelişki); <c>receipt-link</c> uyum ⇔ <c>confirmsProposal</c> (dekontun kişisiyle ölçülür, beklentiye bakılmaz);
+/// <c>ReceiptClosed</c> uyum. <c>confirmsProposal</c>, tür ya da beklenti kümesi okunamazsa <c>AgreementUnknown</c>.
+/// <c>decision</c>'sız önerili <c>Evaluated</c>'ın kesimi de katlanır: kararı ya da geri alması varsa <c>AgreementUnknown</c>,
+/// kararsızsa hiçbir kovada değil (<c>AskedUnknown</c>'da görünür). "Otomatik olurdu" alt kümesi (<c>WouldAutoApprove</c> doğru)
+/// <c>AutoAgreement</c> / <c>AutoContradiction</c>'da ayrıca. Pencereden önce değerlendirilmiş hareketin pencere içi kararı olay
+/// sayaçlarına girer, uyum/çelişkiye girmez (belgeli).</para>
 /// <para><b>Hüküm yok</b> (f): eşik, "pencere başladı" ya da yeşil işaret yok; tek not <see cref="WindowNote"/>.</para></summary>
 public sealed class BankDecisionMetrics(LicenseDbContext db)
 {
@@ -205,7 +207,7 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
         var first = chain[start];
         var unknown = first.Decision is null;
         if (!unknown && first.Decision != Awaiting) return;
-        var hasProposal = first.WpfCustomerId is not null;
+        var hasProposal = first.Proposed ?? first.WpfCustomerId is not null;
         if (unknown && !hasProposal) return;
 
         DecisionEvent? last = null;
@@ -291,7 +293,7 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
         bool? wouldAutoApprove, bool? orderSetReliable, Guid? wpfCustomerId, string? json)
     {
         string? decision = null, kind = null;
-        bool? reeval = null, confirmsProposal = null;
+        bool? proposed = null, reeval = null, confirmsProposal = null;
         IReadOnlySet<Guid>? expectations = null;
         switch (action)
         {
@@ -299,6 +301,7 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
             case BankDecisionActions.Reevaluated:
                 var evaluation = Read<EvaluationJson>(json);
                 decision = evaluation?.Decision is { } d && KnownDecisions.Contains(d) ? d : null;
+                proposed = evaluation?.Proposed;
                 expectations = IdSet(evaluation?.Expectations);
                 break;
             case BankDecisionActions.Confirmed:
@@ -313,7 +316,7 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
                 break;
         }
         return new DecisionEvent(id, txId, createdAt, action, ruleVersion, wouldAutoApprove, orderSetReliable, wpfCustomerId,
-            decision, kind, reeval, confirmsProposal, expectations);
+            decision, proposed, kind, reeval, confirmsProposal, expectations);
     }
 
     private static T? Read<T>(string? json) where T : class
@@ -345,11 +348,12 @@ public sealed class BankDecisionMetrics(LicenseDbContext db)
     private enum Verdict { Agreement, Contradiction, Unknown }
 
     private sealed record DecisionEvent(Guid Id, Guid TxId, DateTimeOffset CreatedAt, string Action, int RuleVersion,
-        bool? WouldAutoApprove, bool? OrderSetReliable, Guid? WpfCustomerId, string? Decision, string? Kind, bool? Reeval,
-        bool? ConfirmsProposal, IReadOnlySet<Guid>? Expectations);
+        bool? WouldAutoApprove, bool? OrderSetReliable, Guid? WpfCustomerId, string? Decision, bool? Proposed, string? Kind,
+        bool? Reeval, bool? ConfirmsProposal, IReadOnlySet<Guid>? Expectations);
 
-    /// <summary><c>Evaluated</c>/<c>Reevaluated</c>'ın okunan anahtarları (servisin biçimi, camelCase).</summary>
-    private sealed record EvaluationJson(string? Decision, IReadOnlyList<PickJson?>? Expectations);
+    /// <summary><c>Evaluated</c>/<c>Reevaluated</c>'ın okunan anahtarları (servisin biçimi, camelCase). <c>proposed</c> S4'ten önceki
+    /// olayda yoktur (boş).</summary>
+    private sealed record EvaluationJson(string? Decision, bool? Proposed, IReadOnlyList<PickJson?>? Expectations);
 
     /// <summary><c>Confirmed</c>'ın okunan anahtarları.</summary>
     private sealed record ConfirmJson(string? Kind, bool? Reeval, bool? ConfirmsProposal, IReadOnlyList<PickJson?>? Expectations);

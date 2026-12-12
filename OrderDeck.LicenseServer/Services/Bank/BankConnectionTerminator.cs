@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain.Bank;
@@ -16,11 +17,11 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <see cref="AccountsScrubbed"/> yalnız yerel silmede IBAN alanları boşaltılıp sahiplik kanıtı olarak bırakılan onaylı hesap.
 /// <see cref="SubjectRequestsClosed"/>: silmenin kapattığı açık banka veri talebi sayısı — talep açık listeden ve son tarih
 /// takibinden düşer ama başvurana yanıt yükümlülüğü sürer (KVKK m. 13/2); yönetici bildirimi ve hizmet sonu e-postası
-/// (<see cref="SubjectRequestsNotice"/>) onu söyler.</summary>
+/// (<see cref="SubjectRequestsNotice"/>) onu söyler. <see cref="IbanStates"/>: silinen IBAN durumu satırı (S4 planı Karar 17).</summary>
 public sealed record BankRemovalResult(IReadOnlyList<long> ObifinRemoved, IReadOnlyList<long> ObifinFailed,
     IReadOnlyList<long> ObifinUnowned, bool ObifinUnreachable, bool SharedObifinUser, bool ObifinNotAttempted,
     int Transactions, int Matches, int Memories, int Gaps, int Accounts, int AccountsScrubbed, int BankConnections,
-    Guid? ObifinCopyDeletionId, int SubjectRequestsClosed)
+    Guid? ObifinCopyDeletionId, int SubjectRequestsClosed, int IbanStates)
 {
     /// <summary>Kapanan talepler için yöneticiye not (sayı, kişisel veri yok); talep yoksa boş.</summary>
     public string SubjectRequestsNotice() => SubjectRequestsClosed == 0 ? ""
@@ -65,8 +66,8 @@ public sealed class BankDeletionIncompleteException : ObifinValidationException
 }
 
 /// <summary>Hesap reddinin sonucu (KVKK Ö-10): silinen hareket, eşleşme ve IBAN bağı (öğrettiği bağlar ve kalan doğrulaması
-/// kalmadığı için silinen bağlar); açılan dekont gap'i.</summary>
-public sealed record BankAccountRejectionResult(int Transactions, int Matches, int Memories, int GapsReopened);
+/// kalmadığı için silinen bağlar); açılan dekont gap'i; silinen IBAN durumu satırı (<see cref="IbanStates"/>; S4 planı Karar 16).</summary>
+public sealed record BankAccountRejectionResult(int Transactions, int Matches, int Memories, int GapsReopened, int IbanStates);
 
 /// <summary>
 /// Banka bağlantısının durdurulması, yeniden etkinleştirilmesi, kaldırılıp verisinin silinmesi ve hizmet sonunda yalnız yerel
@@ -91,6 +92,11 @@ public sealed record BankAccountRejectionResult(int Transactions, int Matches, i
 /// <para><b>Obifin teyidi</b> (<see cref="ConfirmObifinCopyDeletedAsync"/>): "Kaldır ve sil"in açtığı <c>ObifinCopyDeletions</c>
 /// kaydı yöneticinin "Teyit alındı"sıyla kapanır, imha kaydı yazılır. <b>Hesap reddi</b> (<see cref="RejectAccountAsync"/>):
 /// onay kaldırılır, hesabın verisi partilerle silinir.</para>
+/// <para><b>Karar kilidi</b> (S4 planı Karar 4): üç yönetici eyleminin ilk adımı — durdurma (<see cref="StopAsync"/>), "Kaldır ve
+/// sil"in durdurması ve hesap reddinin onay kaldırması — açık işlemde lisansın banka karar kilidini özel alır
+/// (<see cref="BankDecisionExclusiveLock"/>). Uçuştaki karar yazımı biter; sonrakiler kilit altı kapıda durdurmayı ya da reddi görür.
+/// Partiler kilitsiz kalır. Otomatik hizmet sonu durdurması (<see cref="ObifinConnectionService.DisableEndedLicensesAsync"/>) kilitsizdir:
+/// tam o anda uçuşta olan tek karar yazılabilir, sonrakileri kilit altı kapı durdurur (bilinen kalıntı).</para>
 /// </summary>
 public sealed class BankConnectionTerminator
 {
@@ -141,15 +147,60 @@ public sealed class BankConnectionTerminator
         PaymentMatchReconciler reconciler, ILogger<BankConnectionTerminator> log)
     { _db = db; _client = client; _protection = protection; _reconciler = reconciler; _log = log; }
 
+    /// <summary>İlk adımın lisans karar kilidini özel alırken bekleme sınırı (S4 planı Karar 4; <see cref="BankDecisionExclusiveLock"/>).
+    /// Testler kısaltır.</summary>
+    public TimeSpan DecisionLockTimeout { get; set; } = BankDecisionExclusiveLock.DefaultTimeout;
+
+    /// <summary>Test kancası (üretimde null): <see cref="RejectAccountAsync"/>'te onay kaldırma adımı commit edildikten sonra, ilk
+    /// silme partisinden önce çağrılır.</summary>
+    public Func<CancellationToken, Task>? AfterApprovalRevokedForTest { get; set; }
+
     /// <summary>Disabled + DisabledAt (hizmet sonu sayacı) + DisabledByAdmin. Lisans bitişiyle zaten Disabled ise yalnız
-    /// DisabledByAdmin yazılır (tarih değişmez): yenilenen lisans yöneticinin durdurduğu bağlantıyı açmasın.</summary>
+    /// DisabledByAdmin yazılır (tarih değişmez): yenilenen lisans yöneticinin durdurduğu bağlantıyı açmasın. Açık işlemde ve lisansın
+    /// karar kilidi özel alınarak (<see cref="BeginExclusiveStepAsync"/>; S4 planı Karar 4): uçuştaki karar yazımı biter, sonrakiler
+    /// kilit altı kapıda durdurmayı görür. Kilit alınamazsa <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey
+    /// yazılmaz.</summary>
     public async Task StopAsync(Guid licenseId, CancellationToken ct)
     {
+        await using var transaction = await BeginExclusiveStepAsync(licenseId, "durdurma", ct);
         var conn = await _db.ObifinConnections.FirstOrDefaultAsync(c => c.LicenseId == licenseId, ct)
             ?? throw new ObifinValidationException(NoConnectionMessage);
         if (conn.Status == ObifinConnectionStatus.Disabled && conn.DisabledByAdmin) return;
         MarkStopped(conn, DateTimeOffset.UtcNow);
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
+    }
+
+    /// <summary>Durdurmanın, "Kaldır ve sil"in durdurma adımının ve hesap reddinin onay kaldırma adımının işlemi (S4 planı Karar 4,
+    /// Karar 2'nin yardımcısı): ilişkisel sağlayıcıda işlem açılır ve lisansın karar kilidi, adımın satır okumalarından önce, özel
+    /// alınır (<see cref="BankDecisionExclusiveLock"/>, en çok <see cref="DecisionLockTimeout"/>). Karar yazarları aynı kaynağı
+    /// paylaşımlı alır: uçuştaki karar yazımının işlemi bitene dek beklenir, kilit tutulurken yeni karar yazılmaz; commit'ten sonra
+    /// kilidi alan karar, kilit altı kapıda (<c>BankPaymentDecisionService</c>, Karar 3) durdurmayı ya da reddi görür. Alınamazsa
+    /// (zaman aşımı, iptal ya da kilitlenme kurbanı) işlem geri alınır ve yönetici sayfasının gösterdiği
+    /// <see cref="ObifinValidationException"/> (<see cref="BankDecisionExclusiveLock.BusyMessage"/>) fırlar. Commit'i çağıran yapar;
+    /// InMemory'de işlem ve kilit yok (null). Silme partileri kilitsiz kalır: sonraki kararları kilit altı kapı durdurur.</summary>
+    private async Task<IDbContextTransaction?> BeginExclusiveStepAsync(Guid licenseId, string step, CancellationToken ct)
+    {
+        if (!_db.Database.IsRelational()) return null;
+        var transaction = await _db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, [licenseId], DecisionLockTimeout, ct);
+            return transaction;
+        }
+        catch (BankDecisionExclusiveBusyException ex)
+        {
+            await transaction.DisposeAsync();
+            _db.ChangeTracker.Clear();
+            _log.LogWarning("Banka bağlantısı ({Step}): lisansın karar kilidi {Seconds} sn içinde alınamadı (uçuştaki karar yazımı) — " +
+                "lisans={LicenseId}; hiçbir şey kaydedilmedi", step, DecisionLockTimeout.TotalSeconds, licenseId);
+            throw new ObifinValidationException(ex.Message);
+        }
+        catch
+        {
+            await transaction.DisposeAsync();
+            throw;
+        }
     }
 
     /// <summary>Yönetici durdurması, kaydetmez (<see cref="StopAsync"/>, <see cref="RemoveAndDeleteAsync"/>): Disabled + DisabledAt
@@ -192,15 +243,25 @@ public sealed class BankConnectionTerminator
     /// koşan çekim turunun kaydı kimlik korumasından geçer (UpdatedAt değişmemiş), sink ve telafi taraması (eşleştirme kapısı açık)
     /// yeni hareket ve eşleşme yazardı; döngüden sonra yazılan satır bağlantısız lisansta kalır, imha kaydına girmezdi. Durdurmayla
     /// yarıdaki turun kaydı düşer, sonraki turlar Disabled bağlantıyı atlar, <see cref="ObifinConnectionService.MatchingActive"/>
-    /// eşleştirmeyi kapatır. Silme yarıda düşerse bağlantı Disabled kalır (güvenli yön; hizmet sonu sayacı işler). Sonra Obifin'de
-    /// bu lisansa ait banka bağlantıları kaldırılır (lisansa özgü, <see cref="RemoveFromObifinAsync"/>) ve lisansın bütün banka
-    /// verisi ile Obifin kimliği silinir; Obifin kopyasının yazılı silme teyidi için <c>ObifinCopyDeletions</c> kaydı açılır.</summary>
+    /// eşleştirmeyi kapatır. Durdurma adımı açık işlemde ve lisansın karar kilidi özel alınarak koşar
+    /// (<see cref="BeginExclusiveStepAsync"/>; S4 planı Karar 4): uçuştaki karar yazımı commit eder ve partiler onun satırını görüp
+    /// imha kaydına sayar; sonraki karar kilit altı kapıda durdurmayı görür, yazmaz. Kilit alınamazsa
+    /// <see cref="BankDecisionExclusiveLock.BusyMessage"/>: hiçbir şey yazılmaz, Obifin'e gidilmez. İşlem Obifin çağrısından önce
+    /// kapanır (HTTP sırasında işlem ve kilit tutulmaz); partiler kilitsizdir. Silme yarıda düşerse bağlantı Disabled kalır (güvenli
+    /// yön; hizmet sonu sayacı işler). Sonra Obifin'de bu lisansa ait banka bağlantıları kaldırılır (lisansa özgü,
+    /// <see cref="RemoveFromObifinAsync"/>) ve lisansın bütün banka verisi ile Obifin kimliği silinir; Obifin kopyasının yazılı silme
+    /// teyidi için <c>ObifinCopyDeletions</c> kaydı açılır.</summary>
     public async Task<BankRemovalResult> RemoveAndDeleteAsync(Guid licenseId, string trigger, string actor, CancellationToken ct)
     {
-        var conn = await _db.ObifinConnections.FirstOrDefaultAsync(c => c.LicenseId == licenseId, ct)
-            ?? throw new ObifinValidationException(NoConnectionMessage);
-        MarkStopped(conn, DateTimeOffset.UtcNow);
-        await _db.SaveChangesAsync(ct);
+        ObifinConnection conn;
+        await using (var transaction = await BeginExclusiveStepAsync(licenseId, "Kaldır ve sil", ct))
+        {
+            conn = await _db.ObifinConnections.FirstOrDefaultAsync(c => c.LicenseId == licenseId, ct)
+                ?? throw new ObifinValidationException(NoConnectionMessage);
+            MarkStopped(conn, DateTimeOffset.UtcNow);
+            await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        }
         _db.ChangeTracker.Clear();   // conn bundan sonra yalnız okunur (kimlik, lisans)
         var obifin = await RemoveFromObifinAsync(conn, ct);
         return await DeleteLocalWithRetryAsync(licenseId, trigger, actor, keepConnection: false, obifin, ct);
@@ -322,7 +383,8 @@ public sealed class BankConnectionTerminator
     /// <summary>Silinen satır sayıları: partiler ayrı kaydedildiği için yeniden denemede birikir.</summary>
     private sealed class Tally
     {
-        public int Transactions, Matches, Memories, Gaps, Accounts, AccountsScrubbed, BankConnections, SubjectRequestsClosed;
+        public int Transactions, Matches, Memories, Gaps, Accounts, AccountsScrubbed, BankConnections, SubjectRequestsClosed,
+            IbanStates;
         public Guid? CopyDeletionId;
     }
 
@@ -358,15 +420,15 @@ public sealed class BankConnectionTerminator
             }
         }
         _log.LogWarning("Banka verisi silindi — lisans={LicenseId}, tetikleyici={Trigger}, yalnız yerel={Local}: hareket={Transactions}, " +
-            "eşleşme={Matches}, IBAN bağı={Memories}, gap={Gaps}, silinen hesap={Accounts}, boşaltılan onaylı hesap={Scrubbed}, " +
-            "banka bağlantısı={BankConnections}; Obifin'de kaldırılan={Removed}, kaldırılamayan={Failed}, sahibi " +
-            "doğrulanamayan={Unowned}, ulaşılamadı={Unreachable}, paylaşılan kullanıcı={Shared}",
-            licenseId, trigger, keepConnection, tally.Transactions, tally.Matches, tally.Memories, tally.Gaps, tally.Accounts,
-            tally.AccountsScrubbed, tally.BankConnections, obifin.Removed.Count, obifin.Failed.Count, obifin.Unowned.Count,
-            obifin.Unreachable, obifin.Shared);
+            "eşleşme={Matches}, IBAN bağı={Memories}, IBAN durumu={IbanStates}, gap={Gaps}, silinen hesap={Accounts}, boşaltılan " +
+            "onaylı hesap={Scrubbed}, banka bağlantısı={BankConnections}; Obifin'de kaldırılan={Removed}, kaldırılamayan={Failed}, " +
+            "sahibi doğrulanamayan={Unowned}, ulaşılamadı={Unreachable}, paylaşılan kullanıcı={Shared}",
+            licenseId, trigger, keepConnection, tally.Transactions, tally.Matches, tally.Memories, tally.IbanStates, tally.Gaps,
+            tally.Accounts, tally.AccountsScrubbed, tally.BankConnections, obifin.Removed.Count, obifin.Failed.Count,
+            obifin.Unowned.Count, obifin.Unreachable, obifin.Shared);
         return new BankRemovalResult(obifin.Removed, obifin.Failed, obifin.Unowned, obifin.Unreachable, obifin.Shared,
             obifin.NotAttempted, tally.Transactions, tally.Matches, tally.Memories, tally.Gaps, tally.Accounts,
-            tally.AccountsScrubbed, tally.BankConnections, tally.CopyDeletionId, tally.SubjectRequestsClosed);
+            tally.AccountsScrubbed, tally.BankConnections, tally.CopyDeletionId, tally.SubjectRequestsClosed, tally.IbanStates);
     }
 
     /// <summary>Lisansın banka verisini <see cref="BatchSize"/>'lık partilerle siler: her parti imha kaydını AYNI SaveChanges'te
@@ -405,6 +467,10 @@ public sealed class BankConnectionTerminator
         }
         tally.Memories += await DeleteBatchesAsync(
             _db.CustomerIbanMemories.Where(m => m.LicenseId == licenseId).OrderBy(m => m.Id), "CustomerIbanMemories", Record, ct);
+        // IBAN durumu (S4 planı Karar 17; §2.5, §12 494): lisansın bütün satırları, Disputed ve Shared dahil. Karar olayları ve
+        // bekçinin bildirim satırları (BankFeedAlerts) kalır (spes varsayılanı; sahip sorusu 1).
+        tally.IbanStates += await DeleteBatchesAsync(
+            _db.BankIbanStates.Where(s => s.LicenseId == licenseId).OrderBy(s => s.Id), BankSubjectScrub.IbanStateTarget, Record, ct);
         tally.Gaps += await DeleteBatchesAsync(
             _db.PaymentMatchGaps.Where(g => g.LicenseId == licenseId).OrderBy(g => g.Id), "PaymentMatchGaps", Record, ct);
         // Yerel silmede ONAYLI hesap satırı kalır (son adımda boşalır): "Kaldır ve sil" Obifin panelinden eklenmiş, yerelde
@@ -547,7 +613,10 @@ public sealed class BankConnectionTerminator
     /// KVKK Ö-10: hesabı reddeder ya da onayını geri alır ve o hesabın bu lisanstaki hareketlerini, eşleşmelerini ve bu
     /// hareketlerden öğrenilmiş IBAN bağlarını (<c>SourceBankTransactionId</c>) <see cref="BatchSize"/>'lık partilerle siler; imha
     /// kaydı tetikleyici <c>account-rejected</c>, yapan <paramref name="actor"/>. Onay EN ÖNCE kaldırılır: arada koşan çekim turu
-    /// o hesabın yeni hareketini yazmaz (çekim onayı sayfa başına taze okur; yazarsa yeniden basmak yeter, idempotent). Dekont
+    /// o hesabın yeni hareketini yazmaz (çekim onayı sayfa başına taze okur; yazarsa yeniden basmak yeter, idempotent). Onay kaldırma
+    /// adımı açık işlemde ve lisansın karar kilidi özel alınarak koşar (<see cref="BeginExclusiveStepAsync"/>; S4 planı Karar 4):
+    /// uçuştaki karar yazımı biter, sonraki karar kilit altı kapıda onayı kaldırılmış hesabı görür ve yazmaz; kilit alınamazsa
+    /// <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey yazılmaz. Silme partileri kilitsizdir. Dekont
     /// bağı silinen ödemenin gap'i açılır: bağdaştırıcının kaldırma kuralı, tek yerde
     /// (<see cref="PaymentMatchReconciler.ReturnPaymentsToGapsAsync"/>).
     /// <para>Başka hareketten gelen bağ kalır (Görev 10'un sonraki görev kuralı): reddedilen hesabın havalesi o bağı tazelemişse
@@ -564,32 +633,46 @@ public sealed class BankConnectionTerminator
     /// kararı için kalır (plan karar 32). Eşzamanlı eşleştirme yazısıyla çakışırsa bir
     /// kez yeniden denenir (düşen partinin izi ve imha kaydı atılır); ikinci çakışma <see cref="BankDeletionIncompleteException"/>
     /// (<see cref="RejectIncompleteMessage"/>). <see cref="BankHasher"/> istemez.</para>
+    /// <para>IBAN durumu (S4 planı Karar 16, <see cref="RejectIbanStatesAsync"/>): her partinin özetlerinde, hareketi ve bağı
+    /// kalmayan özetin satırı partiyle aynı SaveChanges'te imha kaydıyla silinir; kalanın son havalesi yalnız geri çekilir.</para>
     /// </summary>
     public async Task<BankAccountRejectionResult> RejectAccountAsync(Guid accountId, string actor, CancellationToken ct)
     {
-        var account = await _db.BankAccounts.FirstOrDefaultAsync(a => a.Id == accountId, ct)
+        // Lisans ve Obifin numarası kilitten önce (kilit lisans başınadır; ikisi de hesap satırında değişmez); onay kaldırma adımı
+        // satırı kilitten sonra taze okur.
+        var key = await _db.BankAccounts.AsNoTracking().Where(a => a.Id == accountId)
+                .Select(a => new { a.LicenseId, a.ObifinAccountId }).FirstOrDefaultAsync(ct)
             ?? throw new ObifinValidationException(AccountNotFoundMessage);
-        var (licenseId, obifinAccountId) = (account.LicenseId, account.ObifinAccountId);
+        var (licenseId, obifinAccountId) = (key.LicenseId, key.ObifinAccountId);
         var criterion = RejectionCriterion(obifinAccountId);
-        // Onayla birlikte hesabın IBAN özeti ve Obifin bildirim notu da gider (KVKK Ö-6, Ö-10): saatlik yenileme onaysız hesapta
-        // onları yazmaz (ObifinConnectionService.UpsertAccountsAsync), maske yer tutucu için kalır. Boşaltma kaydıyla aynı işlemde.
-        var hadDetails = account.IbanHash is not null || account.NotificationNote is not null;
-        if (account.ApprovedAt is not null || hadDetails)
+        // Onay kaldırma adımı açık işlemde ve lisansın karar kilidi özel alınarak (S4 planı Karar 4): uçuştaki karar yazımı biter,
+        // sonrakiler kilit altı kapıda onayı kaldırılmış hesabı görür (409 matching-stopped; değerlendirme yazmaz).
+        await using (var transaction = await BeginExclusiveStepAsync(licenseId, "hesap reddi", ct))
         {
-            account.ApprovedAt = null;
-            account.ApprovedBy = null;
-            account.IbanHash = null;
-            account.NotificationNote = null;
-            if (hadDetails)
-                DataDestruction.Record(_db, licenseId, RejectedAccountTarget, DataDestruction.Actions.Nulled, 1, criterion,
-                    DataDestruction.Triggers.AccountRejected, actor);
-            await _db.SaveChangesAsync(ct);
+            var account = await _db.BankAccounts.FirstOrDefaultAsync(a => a.Id == accountId, ct)
+                ?? throw new ObifinValidationException(AccountNotFoundMessage);
+            // Onayla birlikte hesabın IBAN özeti ve Obifin bildirim notu da gider (KVKK Ö-6, Ö-10): saatlik yenileme onaysız hesapta
+            // onları yazmaz (ObifinConnectionService.UpsertAccountsAsync), maske yer tutucu için kalır. Boşaltma kaydıyla aynı işlemde.
+            var hadDetails = account.IbanHash is not null || account.NotificationNote is not null;
+            if (account.ApprovedAt is not null || hadDetails)
+            {
+                account.ApprovedAt = null;
+                account.ApprovedBy = null;
+                account.IbanHash = null;
+                account.NotificationNote = null;
+                if (hadDetails)
+                    DataDestruction.Record(_db, licenseId, RejectedAccountTarget, DataDestruction.Actions.Nulled, 1, criterion,
+                        DataDestruction.Triggers.AccountRejected, actor);
+                await _db.SaveChangesAsync(ct);
+            }
+            if (transaction is not null) await transaction.CommitAsync(ct);
         }
         _db.ChangeTracker.Clear();
+        if (AfterApprovalRevokedForTest is { } afterRevoked) await afterRevoked(ct);
 
         void Record(string target, int count) => DataDestruction.Record(_db, licenseId, target, DataDestruction.Actions.Deleted,
             count, criterion, DataDestruction.Triggers.AccountRejected, actor);
-        int transactions = 0, matches = 0, memories = 0, gaps = 0;
+        int transactions = 0, matches = 0, memories = 0, gaps = 0, ibanStates = 0;
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -618,13 +701,16 @@ public sealed class BankConnectionTerminator
                     _db.PaymentMatches.RemoveRange(batchMatches);
                     _db.CustomerIbanMemories.RemoveRange(batchMemories);
                     _db.BankTransactions.RemoveRange(batch);
+                    // Bağ silmesinden SONRA, aynı izleyicide: silinmek üzere işaretlenmiş bağ kalan sayılmaz.
+                    var states = await RejectIbanStatesAsync(licenseId, obifinAccountId, batch, ct);
                     Record("PaymentMatches", batchMatches.Count);
                     Record("CustomerIbanMemories", batchMemories.Count);
                     Record("BankTransactions", batch.Count);
+                    Record(BankSubjectScrub.IbanStateTarget, states);
                     await _db.SaveChangesAsync(ct);
                     _db.ChangeTracker.Clear();
                     transactions += batch.Count; matches += batchMatches.Count;
-                    memories += batchMemories.Count + rewound; gaps += reopened;
+                    memories += batchMemories.Count + rewound; gaps += reopened; ibanStates += states;
                     if (batch.Count < BatchSize) break;
                 }
                 break;
@@ -645,8 +731,54 @@ public sealed class BankConnectionTerminator
             }
         }
         _log.LogWarning("Banka hesabı reddedildi, verisi silindi — lisans={LicenseId}, hesap={ObifinAccountId}: hareket={Transactions}, " +
-            "eşleşme={Matches}, IBAN bağı={Memories}, açılan gap={Gaps}", licenseId, obifinAccountId, transactions, matches, memories, gaps);
-        return new BankAccountRejectionResult(transactions, matches, memories, gaps);
+            "eşleşme={Matches}, IBAN bağı={Memories}, IBAN durumu={IbanStates}, açılan gap={Gaps}", licenseId, obifinAccountId,
+            transactions, matches, memories, ibanStates, gaps);
+        return new BankAccountRejectionResult(transactions, matches, memories, gaps, ibanStates);
+    }
+
+    /// <summary>Hesap reddinde partinin özetlerinin IBAN durumu (S4 planı Karar 16): satır lisans × özet başınadır, başka hesaptan
+    /// gelen havalenin durumu reddedilen hesabın verisi değildir. Lisansın başka hesabında o özetle hareketi kalmayan VE lisansta o
+    /// özetin bağı kalmayan satır silinir (sayısı döner; imha kaydını çağıran yazar). Kalan satırın <c>LastTransferAt</c>'i kalan
+    /// hareketlerin en yenisine çekilir, yalnız geri (son havaleyi yalnız karar katmanı ilerletir); <c>Disputed</c> ve
+    /// <c>Shared</c> kalır. Hareketi kalmayıp bağı kalan satır değişmez, bağla birlikte saklamanın 12 ayında gider: bağ yaşarken
+    /// iki bayrak (otomatik onayın freni) düşmesin. Kalan hareket reddedilen hesabın BÜTÜN hareketlerini dışlar (sonraki partide
+    /// silinecek havale kalan sayılmaz); kalan bağ bu partinin bağ silmesinden sonra, aynı izleyicide hesaplanır (silinmek üzere
+    /// işaretlenmiş bağ kalan sayılmaz). Kaydetmez.</summary>
+    private async Task<int> RejectIbanStatesAsync(Guid licenseId, long obifinAccountId, IReadOnlyList<BankTransaction> batch,
+        CancellationToken ct)
+    {
+        var hashes = batch.Select(t => t.CounterpartyIbanHash).OfType<string>().Distinct().ToList();
+        if (hashes.Count == 0) return 0;
+        var states = await _db.BankIbanStates.Where(s => s.LicenseId == licenseId && hashes.Contains(s.IbanHash)).ToListAsync(ct);
+        if (states.Count == 0) return 0;
+        var stateHashes = states.Select(s => s.IbanHash).ToList();
+        var lastRemaining = (await _db.BankTransactions.AsNoTracking()
+                .Where(t => t.LicenseId == licenseId && t.ObifinAccountId != obifinAccountId && t.CounterpartyIbanHash != null
+                    && stateHashes.Contains(t.CounterpartyIbanHash))
+                .GroupBy(t => t.CounterpartyIbanHash!)
+                .Select(g => new { Hash = g.Key, Last = g.Max(t => t.OccurredAt) })
+                .ToListAsync(ct))
+            .ToDictionary(x => x.Hash, x => x.Last);
+        var deletedMemories = _db.ChangeTracker.Entries<CustomerIbanMemory>().Where(e => e.State == EntityState.Deleted)
+            .Select(e => e.Entity.Id).ToHashSet();
+        var bonded = (await _db.CustomerIbanMemories.AsNoTracking()
+                .Where(m => m.LicenseId == licenseId && stateHashes.Contains(m.IbanHash))
+                .Select(m => new { m.Id, m.IbanHash }).ToListAsync(ct))
+            .Where(m => !deletedMemories.Contains(m.Id)).Select(m => m.IbanHash).ToHashSet();
+        var deleted = 0;
+        foreach (var state in states)
+        {
+            if (lastRemaining.TryGetValue(state.IbanHash, out var last))
+            {
+                if (last < state.LastTransferAt) state.LastTransferAt = last;
+            }
+            else if (!bonded.Contains(state.IbanHash))
+            {
+                _db.BankIbanStates.Remove(state);
+                deleted++;
+            }
+        }
+        return deleted;
     }
 
     /// <summary>Hesap reddinin imha kaydı ölçütü: reddedilen hesabın Obifin numarası (kişisel veri değil; 36 aylık denetim

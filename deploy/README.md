@@ -828,6 +828,67 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > Pencere sayımı (salt okunur, S3c yeniden yayınlanmadan önce koşulur):
 > `SELECT Action, COUNT(*) FROM BankDecisionEvents WHERE CreatedAt >= '<geri alma anı>' AND Action IN ('Evaluated', 'Reevaluated', 'Confirmed') GROUP BY Action`
 
+> **UYARI — Banka Faz 2 S4 tabanı (saklama, silme ve karar kilidi, spec
+> 2026-10-10 §2.5, §12, §15).** Göç yok. Otomatik geri alma (yukarıdaki
+> workflow) S3c imajını çalıştırır.
+>
+> **Geri almadan önce:** bir lisansta sorular açıksa
+> (`SELECT Id FROM Licenses WHERE BankQuestionsEnabled = 1`) önce her biri
+> için:
+> `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions disable --license <id> --apply`
+> S3c imajında silme kilidi ve kilit altı kapı yok; açık lisansta silme ile
+> karar yazımı yeniden yarışır.
+>
+> Pencerede S3c imajı:
+> - `DecisionLayerReady` false: yeni `enable --apply` reddedilir.
+> - Saklama IBAN durumu ve olay silmez; S4 yeniden yayınlanınca ilk koşu
+>   yakalar.
+> - "Kaldır ve sil", hizmet sonu ve hesap reddi IBAN durumunu silmez.
+> - Silme kilidi yok: shopper silmesi ve IBAN talebi kilitsiz koşar;
+>   durdurma, "Kaldır ve sil" ve hesap reddinin ilk adımı da özel kilidi
+>   almaz. Onayı kaldırılmış hesabın hareketi onay bağdaştırmasında (gölge
+>   yolu, gap çözümü) yeniden aday olur (S4 kontrolcü kararı 24 yok); dekont
+>   onayı onayı kaldırılmış hesabın sorusunu yeniden kapatabilir (karar 32
+>   yok).
+> - Shopper silmesi ve IBAN talebi eski dar aramayla koşar (kopyalar, kişinin
+>   öbür satırı ve yalnız müşteri kaydıyla bulunan ödeme aranmaz); olayların
+>   kişi alanını boşaltmaz, IBAN türevli önerinin olaylarına da dokunmaz
+>   (karar 31 yok). Tek istisna elle eşleme denetimi (3c): S3c imajında
+>   araması DAHA GENİŞTİR (sınırsız kopya araması; S4'te karar 27 sınırlar),
+>   başka hesabın asıl kayda birleşmiş geçici kopyasının denetim ayrıntısı da
+>   boşalır.
+> - IBAN silme talebi pencerede kapatılmaz ("Sil ve kapat" yapılmaz): S3c
+>   imajının talebi IBAN durumunu silmez ve olayların kişi alanını boşaltmaz,
+>   kapanışta talebin özeti boşalır ve silme sonradan yeniden uygulanamaz.
+>   Talep açık bekler; S4 yeniden yayınlanınca işlenir.
+> - Pencerede yapılan shopper silmeleri S4 dönünce `SubjectId` ile yeniden
+>   uygulanır (sayım aşağıda): S3c'nin dar araması S4 birleştiricisinin
+>   geçici kopyada bıraktığı bağı ve satırları bulamaz.
+> - Birleştirici geçici kopyanın bağını ve karar satırını yeniden asıl kayda
+>   taşır. Pencerede taşınan bağ ve karar satırı S4 dönünce de asıl kayıtta
+>   kalır (kalıcı; S4 yalnız sonraki birleşmelerde kopyada bırakır).
+> - Yayıncı silmesi ödemesiz tahsisi silmez ve imha kaydına yazmaz;
+>   `Licenses`'a FK yok, lisans silinince satır yetim kalır (bugün satır yok,
+>   ilk yazan S5).
+> - Olayların `proposed` anahtarını S3c imajının ölçümü okumaz; boşaltılmış
+>   olayı önerisiz sayar. Pencerede yazılan `Evaluated` ve `Reevaluated`
+>   olayları anahtarsızdır; S4 ölçümü onları eski kuralla (müşteri alanı)
+>   okur.
+>
+> Pencere sayımı (salt okunur, S4 yeniden yayınlanmadan önce koşulur):
+> - pencerede eski dar aramayla koşan silmelerin konuları (S4 dönünce bu
+>   konular için silme yeniden uygulanır):
+>   `SELECT DISTINCT [Trigger], SubjectId, RequestId FROM DataDestructionRecords WHERE OccurredAt >= '<geri alma anı>' AND [Trigger] IN ('shopper-purge','customer-purge','subject-request','admin-remove','service-end','account-rejected')`
+> - yetim ödemesiz tahsis:
+>   `SELECT COUNT(*) FROM PaymentExpectationAllocations a WHERE a.PaymentId IS NULL AND NOT EXISTS (SELECT 1 FROM Licenses l WHERE l.Id = a.LicenseId)`
+> - süresi dolmuş, bağı kalmamış IBAN durumu (S4'ün ilk saklama koşusu
+>   siler; bağı yaşayan özetin satırını S4 de silmez):
+>   `SELECT COUNT(*) FROM BankIbanStates s WHERE s.LastTransferAt < DATEADD(month, -12, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM CustomerIbanMemories m WHERE m.LicenseId = s.LicenseId AND m.IbanHash = s.IbanHash)`
+>
+> S3a ve S3b bloklarındaki "karar katmanı bu sürümde kapalı" cümleleri yalnız
+> o imajlar için geçerlidir; S4'ten o imajlara dönülürse açılmış lisans açık
+> kalır.
+
 > **Havale soruları (banka havalesi onayı, spec 2026-10-10 §2.7, §14).**
 > Lisansın havale sorularını YALNIZ CLI açar ve kapatır
 > (`Tools/BankQuestionsCommand.cs`); deploy anında hiçbir lisansta açık
@@ -843,8 +904,8 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 > Üç koşul da tutuyorsa:
 > `docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll bank-questions enable --license <id> --apply`
 > Koşullar: (1) lisansın satış senkronu kipi On; (2) karar katmanı bu sürümde
-> (kod sabiti `DecisionLayerReady`). S2a'da `enable --apply` hep reddeder:
-> kuru koşu "Koşul 2 — karar katmanı bu sürümde: TUTMUYOR" basar.
+> (kod sabiti `DecisionLayerReady`). Koşul 2 kod sabitidir, S4'ten beri
+> tutar; `--apply`'ı koşul 1 ve koşul 3 belirler.
 > (3) `Bank:MinClientVersion` tanımlı (S3d): kuru koşu "Koşul 3 —
 > Bank:MinClientVersion tanımlı" satırını değeriyle basar; boşsa ya da
 > ayrıştırılamıyorsa `--apply` reddeder. Değer B-W1'in sürümüdür; CLI onu
@@ -857,8 +918,7 @@ imaj geçmişi yalnız bir prune ayrıntısı, bir güvenlik SINIRI değil.
 >
 > Pilottan önce kapılar (spec §14):
 > - satış senkronu On (koşul 1);
-> - karar katmanı bu sürümde (koşul 2; S4 açar, S3c ya da S3d daha geç
->   birleşirse son birleşen);
+> - karar katmanı bu sürümde (koşul 2; S4'ten beri tutar);
 > - kargo hattı canlı: S3d sunucuda, B-W1'in "Kargo kararı bekleyenler" kartı
 >   WPF'te, `Bank:MinClientVersion` B-W1 sürümüne ayarlı (koşul 3);
 > - saklama ve silme (S4) bayraktan önce prod'da;

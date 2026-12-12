@@ -78,8 +78,8 @@ public enum PaymentShipmentStepDecision
 ///
 /// <para>Tek FK ödemeyedir (kaskad); Licenses'a FK yoktur (ikinci kaskad yolunu SQL Server reddeder). S2a'da şemaydı, okuyan
 /// ve yazan yoktu; S3b "Evet"te doğurdu ve geri almada <c>Reverting</c> yaptı, S3d nedeni, koşucuyu, <c>decide</c>'ı,
-/// <c>Shortage</c> izlemesini ve listeyi ekledi. Karar katmanı kapalıyken (<c>DecisionLayerReady</c>) prod'da adım
-/// doğmaz.</para>
+/// <c>Shortage</c> izlemesini ve listeyi ekledi. Adımı karar katmanı doğurur; hiçbir lisansta sorular açık değil, prod'da
+/// adım yok.</para>
 /// </summary>
 public sealed class PaymentShipmentStep
 {

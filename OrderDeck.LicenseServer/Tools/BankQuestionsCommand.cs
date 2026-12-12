@@ -34,10 +34,11 @@ namespace OrderDeck.LicenseServer.Tools;
 /// </summary>
 public static class BankQuestionsCommand
 {
-    /// <summary>Karar katmanı (soru listeleri, karar uçları, tarama) bu sürümde mi. S2a'da kapalı: şema var, okuyan yok.
-    /// Erken bir <c>enable --apply</c> kapatıp açmakla sıfırlanmayan <c>BankQuestionsSince</c>'i yazar, S3a çıkınca o
-    /// andan sonraki havaleler sorulurdu. Pilottan önceki son sunucu PR'ı (S4) açar.</summary>
-    public const bool DecisionLayerReady = false;
+    /// <summary>Karar katmanı (soru listeleri, karar uçları, tarama) bu sürümde mi. S4'ten beri tutar (pilottan önceki son
+    /// sunucu PR'ı); <c>enable --apply</c>'ı koşul 1 ve koşul 3 belirler, hiçbir lisans kendiliğinden açılmaz. S2a-S3d'de
+    /// kapalıydı: erken bir <c>enable --apply</c> kapatıp açmakla sıfırlanmayan <c>BankQuestionsSince</c>'i yazardı, karar
+    /// katmanı tamamlanmadan o andan sonraki havaleler sorulurdu.</summary>
+    public const bool DecisionLayerReady = true;
 
     private const string Usage =
         "Kullanım:\n"

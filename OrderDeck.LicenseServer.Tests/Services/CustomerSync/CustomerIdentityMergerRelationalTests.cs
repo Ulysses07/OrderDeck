@@ -223,4 +223,108 @@ public sealed class CustomerIdentityMergerRelationalTests : IAsyncLifetime
         payment.Status.Should().Be(PaymentStatus.Approved);
         payment.WpfCustomerId.Should().Be(canonical.Id);
     }
+
+    /// <summary>Banka havalesi S4 planı Karar 9, gerçek SQL Server'da: geçici kopya veritabanında asıl kayda yönlüyken
+    /// (MergedIntoId kayıtlı) birleştiricinin bayrak okuması kopya süzgecini (HasQueryFilter) aşar; bağ ve karar satırı kopyada
+    /// kalır, kararsız satır ve dekont asıl kayda taşınır.</summary>
+    [Fact]
+    public async Task Gecici_kopyanin_IBAN_bagi_ve_karar_satiri_tasinmaz_kopyada_kalir()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var licenseId = await SeedLicenseAsync(db);
+        var canonical = Person(licenseId, $"w-{Guid.NewGuid():N}");
+        var copy = Person(licenseId, canonical.Username.ToUpperInvariant());
+        (copy.CreatedByShopper, copy.MergedIntoId) = (true, canonical.Id);
+        db.WpfCustomerProjections.AddRange(canonical, copy);
+        var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        var bond = Bond(copy, $"{Guid.NewGuid():N}{Guid.NewGuid():N}", IbanMemorySource.HumanApproval, t0, t0);
+        BankTransaction Tx() => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL",
+            OccurredAt = t0, FetchedAt = t0,
+        };
+        PaymentMatch Row(BankTransaction tx, PaymentMatchDecision decision, Guid? proposed, Guid? actual) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, BankTransactionId = tx.Id, ProposedWpfCustomerId = proposed,
+            ActualWpfCustomerId = actual, Layer = PaymentMatchLayer.UsernameInDescription, Confidence = 0.9m,
+            Status = PaymentMatchStatus.Proposed, Decision = decision, CreatedAt = t0, UpdatedAt = t0,
+        };
+        var (awaitingTx, approvedTx, shadowTx) = (Tx(), Tx(), Tx());
+        var awaiting = Row(awaitingTx, PaymentMatchDecision.Awaiting, copy.Id, null);
+        var approved = Row(approvedTx, PaymentMatchDecision.Approved, copy.Id, copy.Id);
+        var shadow = Row(shadowTx, PaymentMatchDecision.None, null, copy.Id);
+        var receiptId = Guid.NewGuid();
+        db.BankTransactions.AddRange(awaitingTx, approvedTx, shadowTx);
+        db.CustomerIbanMemories.Add(bond);
+        db.PaymentMatches.AddRange(awaiting, approved, shadow);
+        db.Payments.Add(new Payment
+        {
+            Id = receiptId, LicenseId = licenseId, WpfCustomerId = copy.Id, ReferansNo = $"r-{Guid.NewGuid():N}", Amount = 10m,
+            PaidAt = t0, CreatedAt = t0, UpdatedAt = t0,
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        await scope.ServiceProvider.GetRequiredService<CustomerIdentityMerger>()
+            .RepointReferencesAsync(licenseId, copy.Id, canonical.Id, default);
+        await db.SaveChangesAsync();
+
+        db.ChangeTracker.Clear();
+        (await db.CustomerIbanMemories.SingleAsync(m => m.Id == bond.Id)).WpfCustomerId.Should().Be(copy.Id);
+        var rows = await db.PaymentMatches.Where(m => m.LicenseId == licenseId).ToDictionaryAsync(m => m.Id);
+        (rows[awaiting.Id].ProposedWpfCustomerId, rows[awaiting.Id].ActualWpfCustomerId).Should().Be((copy.Id, (Guid?)null));
+        (rows[approved.Id].ProposedWpfCustomerId, rows[approved.Id].ActualWpfCustomerId).Should().Be((copy.Id, copy.Id));
+        rows[shadow.Id].ActualWpfCustomerId.Should().Be(canonical.Id, "kararsız gölge satırı taşınır");
+        (await db.Payments.SingleAsync(p => p.Id == receiptId)).WpfCustomerId.Should().Be(canonical.Id);
+    }
+
+    /// <summary>Kontrolcü kararı 26, gerçek SQL Server'da (yüklem hareket ve bağ tablolarına alt sorguyla çevrilir): geçici
+    /// kopyada kalan bağın özetli hareketinin kararsız satırı kopyada kalır, bağsız özetin kararsız satırı taşınır.</summary>
+    [Fact]
+    public async Task Gecici_kopyada_kalan_bagin_ozetli_kararsiz_satiri_kopyada_kalir_bagsiz_ozetli_tasinir()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var licenseId = await SeedLicenseAsync(db);
+        var canonical = Person(licenseId, $"w-{Guid.NewGuid():N}");
+        var copy = Person(licenseId, canonical.Username.ToUpperInvariant());
+        (copy.CreatedByShopper, copy.MergedIntoId) = (true, canonical.Id);
+        db.WpfCustomerProjections.AddRange(canonical, copy);
+        var t0 = DateTimeOffset.UtcNow.AddDays(-10);
+        var (bondHash, otherHash) = ($"{Guid.NewGuid():N}{Guid.NewGuid():N}", $"{Guid.NewGuid():N}{Guid.NewGuid():N}");
+        var bond = Bond(copy, bondHash, IbanMemorySource.HumanApproval, t0, t0.AddDays(8));
+        BankTransaction Tx(string hash) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ObifinId = Random.Shared.NextInt64(1, 1_000_000_000), ObifinAccountId = 1,
+            BankaKodu = "qnb", Direction = BankTransactionDirection.Incoming, Amount = 10m, Currency = "TL",
+            OccurredAt = t0, FetchedAt = t0, CounterpartyIbanHash = hash,
+        };
+        PaymentMatch Shadow(BankTransaction tx) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, BankTransactionId = tx.Id, ActualWpfCustomerId = copy.Id,
+            Layer = PaymentMatchLayer.None, Status = PaymentMatchStatus.ConfirmedByHuman, CreatedAt = t0, UpdatedAt = t0,
+        };
+        var (bondTx, otherTx) = (Tx(bondHash), Tx(otherHash));
+        var confirming = Shadow(bondTx);
+        confirming.IbanConfirmedAt = t0.AddDays(8);
+        var unbonded = Shadow(otherTx);
+        db.BankTransactions.AddRange(bondTx, otherTx);
+        db.CustomerIbanMemories.Add(bond);
+        db.PaymentMatches.AddRange(confirming, unbonded);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var counts = await scope.ServiceProvider.GetRequiredService<CustomerIdentityMerger>()
+            .RepointReferencesAsync(licenseId, copy.Id, canonical.Id, default);
+        await db.SaveChangesAsync();
+
+        db.ChangeTracker.Clear();
+        (await db.CustomerIbanMemories.SingleAsync(m => m.Id == bond.Id)).WpfCustomerId.Should().Be(copy.Id);
+        var rows = await db.PaymentMatches.Where(m => m.LicenseId == licenseId).ToDictionaryAsync(m => m.Id);
+        rows[confirming.Id].ActualWpfCustomerId.Should().Be(copy.Id, "bağı doğrulayan satır bağla birlikte kopyada kalır");
+        rows[unbonded.Id].ActualWpfCustomerId.Should().Be(canonical.Id, "kopyada bağı olmayan özetin kararsız satırı taşınır");
+        counts.PaymentMatches.Should().Be(1);
+    }
 }

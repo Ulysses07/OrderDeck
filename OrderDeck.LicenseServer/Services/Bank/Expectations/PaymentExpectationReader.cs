@@ -228,7 +228,7 @@ public sealed record PersonExpectations(
 /// <para><b>Tahsisi <see cref="PaymentAllocationWriter"/>, kargo adımını <c>PaymentShipmentSteps</c> yazar; adımın doğum nedeninin
 /// girdisi bu okumanın kayıt olgularıdır (<see cref="PersonExpectations.Facts"/>, S3d planı Karar 5).</b> Olgu satırla aynı
 /// değerlendirmedendir: tutarlar bu sınıfın tutar hesabından (çekirdek ve "bütün siparişi iptal edilen kayıt kapanır" kuralı), ayrı
-/// hesap kurulmaz. Tahsis yazan yollar karar katmanı açılana dek (<c>DecisionLayerReady</c>, S4) prod'da uyur: prod'da tahsis ve
+/// hesap kurulmaz. Tahsis yazan yollar sorular açık lisansta yazar; hiçbir lisansta sorular açık değil, prod'da uyurlar: tahsis ve
 /// kargo adımı yoktur, kalan etkin tutardır, bağlar "Elle gir"indir; tahsisli ve adımlı kollar testlerde tohumlanır.</para>
 ///
 /// <para><b>Okuma (§2.1).</b> Kişi = asıl kaydın grubu (<see cref="PersonMembership.GroupMembersAsync"/>; grupsuzsa kayıt).

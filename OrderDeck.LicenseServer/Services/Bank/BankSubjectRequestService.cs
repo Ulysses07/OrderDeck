@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
@@ -17,6 +19,9 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <para>Talep bir kez kapanır: <see cref="BankSubjectRequest.ClosedAt"/> eşzamanlılık jetonudur. Aynı anda iki silme ya da
 /// kapatma (çift tık, iki yönetici) olursa ikincisi <see cref="ClosedMessage"/> alır; sonucu ve imha kayıtlarını ikinci kez
 /// yazmaz.</para>
+/// <para>Silme (<see cref="EraseAsync"/>) ilişkisel sağlayıcıda açık işlemde ve lisansın banka karar kilidini özel alarak koşar
+/// (S4 planı Görev 9, Karar 2): silme ile karar yazımı sıraya girer. Kilit alınamazsa
+/// <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey silinmez.</para>
 /// </summary>
 public sealed class BankSubjectRequestService
 {
@@ -38,10 +43,11 @@ public sealed class BankSubjectRequestService
         "talep açık. Yeniden deneyin.";
     /// <summary>Silmenin bildirimine eklenir: bu aracın silmediği kopyalar. Havaleye bağlı dekontta (müşteri adına ödeyen üçüncü
     /// kişi olabilir, Ö-3) ödeyenin adı, dekont dosyası ve okunan metni durur; araç onlara dokunmaz (ödeme kaydı; gerekçe avukat
-    /// kararı, plan karar 33). Yönetici bunu başvurana gerekçeli kısmi ret olarak yazar (Silme Yönetmeliği md. 12/1-c).</summary>
-    public const string OtherCopiesNotice = "Havaleye bağlı dekont kaydı (ödeyen adı, dekont dosyası ve okunan metni) bu araçla " +
-        "silinmez; bunu başvurana gerekçesiyle yazılı bildirin. Obifin'deki kopya için Obifin'e yazılı talep gönderin; bankanın " +
-        "kendi kayıtları bankanın sorumluluğundadır.";
+    /// kararı, plan karar 33). Havale onayıyla açılan ödeme kaydının (banka satırı: ad ve dosya yok) müşteri bağı da kalır (dekont
+    /// kuralının eşi; S4 planı Karar 12). Yönetici bunu başvurana gerekçeli kısmi ret olarak yazar (Silme Yönetmeliği md. 12/1-c).</summary>
+    public const string OtherCopiesNotice = "Havaleye bağlı dekont kaydı (ödeyen adı, dekont dosyası ve okunan metni) ve havale " +
+        "onayıyla açılan ödeme kaydının müşteri bağı bu araçla silinmez; bunu başvurana gerekçesiyle yazılı bildirin. Obifin'deki " +
+        "kopya için Obifin'e yazılı talep gönderin; bankanın kendi kayıtları bankanın sorumluluğundadır.";
     /// <summary>Silmenin imha kayıtlarının ölçütü (<see cref="DataDestructionRecord.Criterion"/>).</summary>
     public const string EraseCriterion = "ilgili kişi talebi";
     /// <summary>Kapanışta boşalan IBAN özetinin imha kaydı hedefi. Özet takma adlı kişisel veridir, talep kapanınca amacı biter
@@ -56,19 +62,33 @@ public sealed class BankSubjectRequestService
         string? IbanMasked, string? Description, string? CounterpartyName, string? TransactionCode, string? BankReference,
         PaymentMatchStatus? MatchStatus, bool LinkedToCustomer);
 
-    /// <param name="LinkedReceipts">Bu havalelere eşleşme satırıyla bağlı dekont (ödeme) sayısı: dekontta ödeyenin adı ve dosyası
+    /// <param name="LinkedReceipts">Bu havalelere eşleşme satırıyla bağlı dekont (<see cref="PaymentSource.Receipt"/>; havale onayının
+    /// banka satırı sayılmaz) sayısı: dekontta ödeyenin adı ve dosyası
     /// durur, araç onları dışa aktarmaz ve silmez (<see cref="OtherCopiesNotice"/>). Sayı kişisel veri değil.</param>
     public sealed record Lookup(BankSubjectRequest Request, IReadOnlyList<TransactionRow> Transactions, int IbanMemories,
         int LinkedReceipts = 0);
 
     /// <summary>Gerçekten silinenler: metni hâlâ dolu hareket, IBAN bağı, kimliği ya da kanıtı boşalan eşleşme satırı, müşteri
-    /// kimliği boşalan elle eşleme denetim satırı. <paramref name="LinkedReceipts"/>: silinMEYEN, havalelere bağlı dekont sayısı
-    /// (<see cref="Lookup.LinkedReceipts"/>).</summary>
-    public sealed record EraseResult(int Transactions, int IbanMemories, int Matches, int ManualMatchAudits, int LinkedReceipts = 0);
+    /// kimliği boşalan elle eşleme denetim satırı, IBAN durumu satırı (<paramref name="IbanStates"/>), müşteri kimliği boşalan karar
+    /// olayı (<paramref name="DecisionEvents"/>). Silinmeyenler (S4 planı Karar 12): <paramref name="LinkedReceipts"/> havalelere
+    /// bağlı dekont (<see cref="PaymentSource.Receipt"/>; ödeyen adı ve dosyası durur), <paramref name="BankApprovals"/> havale
+    /// onayının banka satırı (<see cref="PaymentSource.Bank"/>; adı ve dosyası yok, müşterisi kalır).</summary>
+    public sealed record EraseResult(int Transactions, int IbanMemories, int Matches, int ManualMatchAudits, int LinkedReceipts,
+        int BankApprovals, int IbanStates, int DecisionEvents);
 
     private readonly LicenseDbContext _db;
+    private readonly ILogger<BankSubjectRequestService> _log;
 
-    public BankSubjectRequestService(LicenseDbContext db) => _db = db;
+    public BankSubjectRequestService(LicenseDbContext db, ILogger<BankSubjectRequestService>? log = null)
+    {
+        _db = db;
+        _log = log ?? NullLogger<BankSubjectRequestService>.Instance;
+    }
+
+    /// <summary>Silmenin lisans karar kilidini özel alırken bekleme sınırı (S4 planı Görev 9, Karar 2;
+    /// <see cref="BankDecisionExclusiveLock"/>); aşılırsa <see cref="BankDecisionExclusiveLock.BusyMessage"/>, hiçbir şey silinmez.
+    /// Testler kısaltır.</summary>
+    public TimeSpan DecisionLockTimeout { get; set; } = BankDecisionExclusiveLock.DefaultTimeout;
 
     /// <summary>Talebi açar. IBAN yalnız geçerliyse özetlenir (<see cref="BankHasher.HashIban"/>; maskeli ya da kısaltılmış değer
     /// reddedilir), düz saklanmaz. <paramref name="receivedOnTr"/>: talebin OrderDeck'e ulaştığı TR günü (son tarih ondan 30 gün);
@@ -112,7 +132,9 @@ public sealed class BankSubjectRequestService
             .Select(m => new { m.BankTransactionId, m.Status, m.PaymentId,
                 Linked = m.ActualWpfCustomerId != null || m.PaymentId != null })
             .ToDictionaryAsync(m => m.BankTransactionId, ct);
-        var receipts = matches.Values.Where(m => m.PaymentId != null).Select(m => m.PaymentId).Distinct().Count();
+        // Yalnız dekont (Source = Receipt) sayılır: havale onayının banka satırında ödeyen adı ve dosyası yok (silmeyle aynı ayrım).
+        var receipts = (await LinkedPaymentSourcesAsync(matches.Values.Select(m => m.PaymentId), ct))
+            .Count(s => s == PaymentSource.Receipt);
         var memories = await _db.CustomerIbanMemories
             .CountAsync(m => m.LicenseId == request.LicenseId && m.IbanHash == request.IbanHash, ct);
         var rows = txs.Select(t =>
@@ -122,6 +144,17 @@ public sealed class BankSubjectRequestService
                 t.CounterpartyName, t.TransactionCode, t.BankReference, m?.Status, m?.Linked ?? false);
         }).ToList();
         return new Lookup(request, rows, memories, receipts);
+    }
+
+    /// <summary>Eşleşme satırlarının bağlı olduğu ödemelerin kaynağı (her ödeme bir kez). Erişim (<see cref="FindAsync"/>) ve silme
+    /// aynı ayrımı yapar: <see cref="PaymentSource.Receipt"/> dekonttur (ödeyen adı ve dosyası durur), <see cref="PaymentSource.Bank"/>
+    /// havale onayının banka satırıdır (adı ve dosyası yok).</summary>
+    private async Task<List<PaymentSource>> LinkedPaymentSourcesAsync(IEnumerable<Guid?> paymentIds, CancellationToken ct)
+    {
+        var ids = paymentIds.Where(id => id != null).Select(id => id!.Value).Distinct().ToList();
+        return ids.Count == 0
+            ? []
+            : await _db.Payments.AsNoTracking().Where(p => ids.Contains(p.Id)).Select(p => p.Source).ToListAsync(ct);
     }
 
     /// <summary>Kimlik ve IBAN sahipliğinin doğrulama YÖNTEMİNİ kaydeder (KVKK Ö-11). Açık talepte, dışa aktarma ve silmeden önce
@@ -216,33 +249,57 @@ public sealed class BankSubjectRequestService
     /// <summary>Silme talebi (KVKK m. 11/1-e), yalnız açık, doğrulaması kayıtlı SİLME talebinde. Kurallar KVKK silmesiyle ortak
     /// (<see cref="BankSubjectScrub"/>):
     /// <list type="bullet">
-    /// <item>Bu özetle kurulmuş IBAN bağları silinir.</item>
-    /// <item>Aynı özetli hareketlerin açıklaması, adı ve ham kaydı silinir; tutar, tarih, kısaltılmış IBAN ve özet kalır (karar 6).</item>
-    /// <item>Eşleşme satırında bu IBAN'ın bağlı olduğu her müşterinin kimliği ve kanıt silinir
+    /// <item>Bu özetle kurulmuş IBAN bağları ve özetin IBAN durumu satırı (<see cref="BankIbanState"/>: <c>Shared</c>,
+    /// <c>Disputed</c>, son havale; tasarım §2.5, S4 planı Karar 1 b) silinir.</item>
+    /// <item>Aynı özetli hareketlerin açıklaması, adı ve ham kaydı silinir; tutar, tarih, kısaltılmış IBAN, özet ve özetin geçerlilik
+    /// bayrağı kalır (karar 6; "IBAN öğretmez" işareti yok, S4 planı Karar 11, sahip sorusu 8 = 1).</item>
+    /// <item>Eşleşme satırında bu IBAN'ın bağlı olduğu kişinin kimliği ve kanıt silinir
     /// (<see cref="BankSubjectScrub.MatchForCustomer"/>); bağ yoksa yalnız kanıt — gönderen ile ödemesi sayılan müşteri farklı kişi
-    /// olabilir (karar 7).</item>
+    /// olabilir (karar 7). Kişi bağın kişisidir (<see cref="BankSubjectScrub.BondPersonsAsync"/>, S4 planı Karar 10): bağın ham
+    /// kaydı, zincirin asıl kaydı ve asıl kaydın grubu; zinciri geçici ya da silinmiş kopyadan geçen bağın asıl kaydı sayılmaz.
+    /// Önerisi bağın kişisi olan soru kalır, önerisiz sorulur: nedenler önerisiz alt kümeye iner, revizyon bir
+    /// artar (kimlik kuralının karar satırı, S4 planı Karar 6). Talep müşteriyi silmez: bayat ekranın "Evet"ini revizyon durdurur.</item>
+    /// <item>Bu hareketlerin karar olaylarında kişinin (ve ona birleştirilmiş kopyaların) kimliği boşalır, olay kalır (S4 planı
+    /// Karar 7).</item>
+    /// <item>Havalelere bağlı ödemeler kalır: dekont ve havale onayının banka satırı (müşterisi dahil; S4 planı Karar 12); sonuç
+    /// ikisini ayrı sayar.</item>
     /// <item>Ardından aynı hareketlerin satırlarında IBAN'dan türeyen öneri de silinir
     /// (<see cref="BankSubjectScrub.IbanDerivedProposal"/>; S2b planı Karar 7, sahip kararı 27.11.2026): kişi düzeyi eşleştirici
     /// bağı kişinin öbür satırına ve kopyadaki bağı asıl kayda sayar, öneri bağın müşterisini göstermediği için bir üstteki kurala
     /// takılmazdı. Kararsız satırda öneri boşalır; kararlı satırda (kararın müşterisi bir üstteki kuralla ya da önceki bir silmeyle
-    /// boşalmış olsa da, silinmeyen bir müşteri olsa da) yalnız öneri, IBAN desteği ve kanıt (karar ve ölçüm kalır). IBAN izi
-    /// kanıtın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır yeniden hesaplanmaz, öneri yok
-    /// kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
+    /// boşalmış olsa da, silinmeyen bir müşteri olsa da) yalnız öneri, IBAN desteği ve kanıt (karar ve ölçüm kalır). Kuralın tetiği
+    /// (IBAN izi, öneri ya da kanıt) satırın okunduğu hâlinden okunur. Talep özetin bütün bağlarını siler, kalan bağ yoktur. Satır
+    /// yeniden hesaplanmaz, öneri yok kalır: aynı silme hareketlerin açıklamasını da siler, yeniden değerlendirme
     /// (<see cref="PaymentMatchReconciler.ReevaluateUndecidedAsync"/>) açıklaması silinmiş harekete dokunmaz. Karar katmanındaki
-    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur; bu kural sorunun önerisini boşaltınca nedenler önerisiz alt kümeye
-    /// iner, revizyon bir artar. Önerisiz sorunun izi yalnız kanıttadır ve kanıtı bir üstteki kural boşaltır: bu kural ona yazmaz,
-    /// nedenler (kanıttan doğanlar dahil) ve revizyon kalır (S3a planı Karar 11: yalnız kural yazınca). Kimlik kuralının karar
-    /// satırı S4'te.</item>
-    /// <item>Kararın müşterisi boşalan havalenin elle eşleme denetim satırında o müşterinin (ve ona birleştirilmiş kopyaların)
+    /// satırda da (madde 11, S3a): soru kalır, önerisiz sorulur; nedenler önerisiz alt kümeye iner, revizyon bir artar. Önerisiz
+    /// sorunun izi yalnız kanıttadır ve kanıtı bir üstteki kural boşaltır: kural izi okunan hâlden görür, kanıttan doğan neden de
+    /// gider (madde 11'in istisnası, S4 planı Karar 6). İki kural aynı satıra dokunsa da revizyon kayıtta bir kez artar.</item>
+    /// <item>Kararın müşterisi boşalan havalenin elle eşleme denetim satırında kişinin (ve ona birleştirilmiş kopyaların)
     /// kimliği silinir (<see cref="BankSubjectScrub.ManualMatchAudit"/>); kişinin başka havalelerinin satırı kalır (talep bu IBAN'ın
     /// verisidir).</item>
     /// </list>
     /// Yalnız gerçekten silinen sayılır (saklama işinin boşalttığı metin, zaten boş kanıt sayılmaz, o satırlara yazılmaz); sayım
     /// kimlik kuralından ÖNCE, önerisi boşalan satır kimlik ve kanıt kaydına geçer (satır bir kez sayılır). Talep kapanır, özet
     /// boşalır, imha kayıtları (özetinki dahil) talep kimliğiyle aynı SaveChanges'te. Eşzamanlı bir yazıyla
-    /// (eşleşme jetonu, arada silinen hareket, hafıza ya da budanan denetim satırı, talebi kapatan başka bir istek) çakışırsa bir kez
+    /// (eşleşme ya da IBAN durumu jetonu, arada silinen hareket, hafıza, IBAN durumu, olay ya da budanan denetim satırı, talebi
+    /// kapatan başka bir istek) çakışırsa bir kez
     /// baştan yeniden denenir; ikinci çakışmada izleyici boşalır, <see cref="EraseConflictMessage"/> fırlar (tek kayıt: hiçbir şey
-    /// silinmedi).</summary>
+    /// silinmedi).
+    /// <para><b>Karar kilidi</b> (S4 planı Görev 9, Karar 2; tasarım §15 S4 satırı, S3a planı Karar 20): talebin okunması ve
+    /// denetimlerinden sonra DB evresi ilişkisel sağlayıcıda açık işlemde koşar ve lisansın karar kilidini
+    /// (<see cref="BankDecisionAppLock"/>) ÖZEL alır (<see cref="BankDecisionExclusiveLock"/>, en çok
+    /// <see cref="DecisionLockTimeout"/>); bütün satır okumaları kilitten SONRA. Karar yazarları aynı kaynağı paylaşımlı alır:
+    /// uçuştaki değerlendirme ya da "Evet" biter ve silme onun satırını, bağını, IBAN durumunu ve olayını görür; sonraki yazar
+    /// kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (silinmiş bağ, boş açıklama, artmış revizyon).
+    /// Talep kilitten önce izlenerek okunur: arada başka bir silme talebi kapattıysa kayıt <c>ClosedAt</c> jetonunda düşer, baştan
+    /// deneme <see cref="ClosedMessage"/> verir. Her deneme kendi işlemidir (geri alma kilidi bırakır). Kilit süresinde alınamazsa
+    /// <see cref="BankDecisionExclusiveLock.BusyMessage"/> (<see cref="ObifinValidationException"/>, sayfa bildirime çevirir; 500
+    /// yok), hiçbir şey silinmez, talep açık kalır. Kayıt kilitlenme kurbanı olursa (1205, <see cref="PersonBalance.IsDeadlock"/>)
+    /// aynı tek baştan deneme uygulanır (toplamda bir), ikincide meşgul iletisi. InMemory'de işlem ve kilit yok.</para>
+    /// <para><b>Çağıranın izleyicisi</b> (kontrolcü kararı 28'in denetimi): baştan denemede ve düşüşte izleyici bütünüyle boşalır.
+    /// Çağıran silmeden önce izlediği bir girdinin silmeyle ya da sonra kaydedilmesine dayanmamalı. Yönetici sayfası
+    /// (<c>BankaVeriTalepleri</c>) çağrıdan önce hiçbir satır izlemez; talebin kapanışını silme kendi kaydında yazar, sayfanın denetim
+    /// satırı silmeden sonra yazılır.</para></summary>
     public async Task<EraseResult> EraseAsync(Guid requestId, string actor, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
@@ -251,16 +308,34 @@ public sealed class BankSubjectRequestService
             {
                 return await EraseOnceAsync(requestId, actor, ct);
             }
-            catch (DbUpdateConcurrencyException) when (attempt == 1)
+            catch (BankDecisionExclusiveBusyException ex)
             {
-                // Kayıt düştü (ilişkisel veritabanında bütünüyle geri alındı): baştan taze okunur. Talep arada kapandıysa yeniden
-                // deneme ClosedMessage verir.
+                // İşlem geri alındı (kilit bırakıldı); düşen silme izleyicide iz bırakmaz.
+                _db.ChangeTracker.Clear();
+                _log.LogWarning("IBAN talebi silmesi: lisansın karar kilidi {Seconds} sn içinde alınamadı (uçuştaki karar yazımı) — " +
+                    "talep={RequestId}; hiçbir şey silinmedi", DecisionLockTimeout.TotalSeconds, requestId);
+                throw new ObifinValidationException(ex.Message);
+            }
+            catch (Exception ex) when (attempt == 1 && (ex is DbUpdateConcurrencyException || PersonBalance.IsDeadlock(ex)))
+            {
+                // Kayıt düştü (ilişkisel veritabanında işlemle bütünüyle geri alındı, kilit bırakıldı): baştan taze okunur. Talep
+                // arada kapandıysa yeniden deneme ClosedMessage verir.
+                if (ex is not DbUpdateConcurrencyException)
+                    _log.LogInformation("IBAN talebi silmesi kilitlenme kurbanı oldu; bir kez baştan deneniyor (talep={RequestId})",
+                        requestId);
                 _db.ChangeTracker.Clear();
             }
             catch (DbUpdateConcurrencyException)
             {
                 _db.ChangeTracker.Clear();
                 throw new ObifinValidationException(EraseConflictMessage);
+            }
+            catch (Exception ex) when (PersonBalance.IsDeadlock(ex))
+            {
+                _db.ChangeTracker.Clear();
+                _log.LogWarning("IBAN talebi silmesi ikinci denemede de kilitlenme kurbanı oldu; hiçbir şey silinmedi (talep={RequestId})",
+                    requestId);
+                throw new ObifinValidationException(BankDecisionExclusiveLock.BusyMessage);
             }
         }
     }
@@ -274,25 +349,44 @@ public sealed class BankSubjectRequestService
         if (request.Kind != BankSubjectRequestKind.Erasure) throw new ObifinValidationException(WrongKindMessage);
         // KVKK Ö-11: yanlış kişinin talebiyle silinmesin — doğrulama yöntemi kayıtlı olmalı.
         if (request.Verification == BankSubjectVerification.None) throw new ObifinValidationException(NotVerifiedMessage);
-        var now = DateTimeOffset.UtcNow;
         var licenseId = request.LicenseId;
         var hash = request.IbanHash;
+
+        // Karar kilidi (S4 planı Görev 9, Karar 2; yöntem özeti "Karar kilidi"): bu denemenin işlemi, satır okumalarından ÖNCE lisansın
+        // kilidi özel. Kilit beklenirken satır kilidi tutulmaz; geri alma (istisna, using) kilidi bırakır.
+        await using var transaction = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        if (transaction is not null)
+            await BankDecisionExclusiveLock.AcquireOrderedAsync(_db, [licenseId], DecisionLockTimeout, ct);
+        // Damga kilitten sonra: kilit beklemesi yazılan zamanı geri çekmesin.
+        var now = DateTimeOffset.UtcNow;
 
         // Dar tekil (LicenseId, IbanHash) S3b'nin göçüyle düştü: özetin birden çok müşteride bağı olabilir (tekil olan
         // (LicenseId, IbanHash, WpfCustomerId)). Kural her biri için uygulanır; talep özetin bütün bağlarını siler.
         var memories = await _db.CustomerIbanMemories
             .Where(m => m.LicenseId == licenseId && m.IbanHash == hash).ToListAsync(ct);
-        var customers = memories.Select(m => m.WpfCustomerId).ToHashSet();
+        // IBAN'ın karar durumu (lisans × özet başına tek satır; Shared, Disputed, son havale): kişiye bağ taşımaz ama özet kişisel
+        // veridir, talep onu da siler (tasarım §2.5; S4 planı Karar 1 b). Jetonu (UpdatedAt) eşzamanlı bir "Evet" ya da "Hayır"la
+        // çakışırsa kayıt düşer, bugünkü tek yeniden deneme baştan okur.
+        var states = await _db.BankIbanStates
+            .Where(s => s.LicenseId == licenseId && s.IbanHash == hash).ToListAsync(ct);
         var txs = await _db.BankTransactions
             .Where(t => t.LicenseId == licenseId && t.CounterpartyIbanHash == hash).ToListAsync(ct);
         var ids = txs.Select(t => t.Id).ToList();
         var matches = await _db.PaymentMatches.Where(m => ids.Contains(m.BankTransactionId)).ToListAsync(ct);
+        // Kişi kümesi kimlik kuralından ÖNCE (S4 planı Karar 10): kararlar bağın kişisiyle aranır (bağın ham kaydı, zincirin asıl
+        // kaydı, asıl kaydın grubu; geçici ya da silinmiş kopyadan geçen zincir sayılmaz). Olaylar ve denetim satırları ona
+        // birleştirilmiş kopyalarla da (birleştirici onları taşımaz).
+        var (customers, eventsAndAudits) = await BankSubjectScrub.BondPersonsAsync(_db, licenseId,
+            memories.Select(m => m.WpfCustomerId).ToHashSet(), ct);
 
         // Sayım kuraldan ÖNCE (kural kimlikleri ve kanıtı boşaltır). Saklama işinin çoktan boşalttığı hareket ve kanıtı zaten boş,
         // kişiye bağlı olmayan eşleşme silinmiş sayılmaz; onlara yazılmaz (eşleşme jetonu boşuna ilerlemez).
         var scrubbedTxs = txs.Where(BankSubjectScrub.HasText).ToList();
-        // Havalelere bağlı dekontlar silinmez (ödeme kaydı; plan karar 33): sonuç metni ve bildirim onları anar.
-        var receipts = matches.Where(m => m.PaymentId != null).Select(m => m.PaymentId).Distinct().Count();
+        // Havalelere bağlı ödemeler silinmez (ödeme kaydı; plan karar 33, S4 planı Karar 12): sonuç metni ve bildirim onları anar.
+        // Dekont (ödeyen adı ve dosyası durur) ve havale onayının banka satırı (adı ve dosyası yok; müşterisi kalır) ayrı sayılır.
+        var paymentSources = await LinkedPaymentSourcesAsync(matches.Select(m => m.PaymentId), ct);
+        var receipts = paymentSources.Count(s => s == PaymentSource.Receipt);
+        var bankApprovals = paymentSources.Count(s => s == PaymentSource.Bank);
         var linked = matches.Where(m => customers.Any(c => BankSubjectScrub.References(m, c))).ToList();
         var evidenceOnly = matches.Where(m => !linked.Contains(m) && m.Evidence is not null).ToList();
         // Görev 16 kuralı (KVKK Ö-14): kararın müşterisi boşalan havalenin elle eşleme denetim satırı da o müşteriyi göstermesin.
@@ -302,28 +396,36 @@ public sealed class BankSubjectRequestService
         var audits = new List<AuditLogEntry>();
         if (decided.Count > 0)
         {
-            var auditCustomers = await BankSubjectScrub.WithMergedCopiesAsync(_db, licenseId,
-                decided.Select(m => m.ActualWpfCustomerId!.Value), ct);
             var decidedTargets = decided.Select(m => m.BankTransactionId.ToString()).ToList();
-            audits = await BankSubjectScrub.ManualMatchAudits(_db.AuditLogs, auditCustomers)
+            audits = await BankSubjectScrub.ManualMatchAudits(_db.AuditLogs, eventsAndAudits)
                 .Where(a => a.TargetId != null && decidedTargets.Contains(a.TargetId))
                 .ToListAsync(ct);
         }
+        // Karar olaylarının kişi alanı (S4 planı Karar 7): yalnız bu özetin hareketlerinin olayları, kişi kümesi kopyalarla. Olay
+        // silinmez (ölçüm ve geri almanın kaybeden ayrımı). Bağ kaldırma olayı dekontun saklı müşterisini taşır: o kişi bağın kişisi
+        // değilse olay kalır (talep yalnız bağın kişisini siler).
+        var events = await BankSubjectScrub.DecisionEventsOf(_db.BankDecisionEvents, licenseId, eventsAndAudits.ToList())
+            .Where(e => e.TxId != null && ids.Contains(e.TxId.Value))
+            .ToListAsync(ct);
 
         _db.CustomerIbanMemories.RemoveRange(memories);
+        _db.BankIbanStates.RemoveRange(states);
+        foreach (var e in events) BankSubjectScrub.DecisionEvent(e);
         foreach (var t in scrubbedTxs) BankSubjectScrub.Transaction(t, now);
         foreach (var m in linked)
-            foreach (var c in customers) BankSubjectScrub.MatchForCustomer(m, c, now);
+            foreach (var c in customers) BankSubjectScrub.MatchForCustomer(_db, m, c, now);
         foreach (var m in evidenceOnly) BankSubjectScrub.MatchEvidence(m, now);
         // S2b planı Karar 7: kimlik kuralından SONRA aynı hareketlerin bütün satırlarında IBAN'dan türeyen öneri de gider
-        // (kişinin öbür satırına ya da kopyadaki bağın asıl kaydına giden öneri kimlik kuralına takılmaz): kararsız ve kararlı
-        // satırda, karar katmanındaki satırda da (madde 11). İz kanıtın okunduğu hâlinden: kimlik kuralı kanıtı az önce boşalttı.
+        // (kimlik kuralı bağın kişi kümesini arar; kümenin dışındaki kayda giden öneri ona takılmaz): kararsız ve kararlı
+        // satırda, karar katmanındaki satırda da (madde 11). Tetik satırın okunduğu hâlinden: kimlik ve kanıt kuralı alanları az
+        // önce boşalttı (önerisiz soru da kurala girer, S4 planı Karar 6; soru kayıtta bir kez önerisiz alt kümeye iner).
         // Talep özetin bütün bağlarını siler: kalan bağ yok. Açıklama da silindiği için satır yeniden hesaplanmaz, öneri yok kalır.
         var ibanDerived = matches.Select(m => (Match: m, Target: BankSubjectScrub.IbanDerivedProposal(_db, m, [], now)))
             .Where(x => x.Target is not null).ToList();
         foreach (var a in audits) BankSubjectScrub.ManualMatchAudit(a);
 
-        // Önerisi boşalan satır kimlik ve kanıt kaydına geçer, yalnız kanıtı boşalan kanıt kaydındadır; satır bir kez sayılır.
+        // Önerisi boşalan satır kimlik ve kanıt kaydına geçer, yalnız kanıtı boşalan kanıt kaydındadır; satır bir kez sayılır. Öneri
+        // kuralının hedefi okunan hâlden: kimlik kuralının da yazdığı satır iki kümede görünebilir, kimlik kaydı önce gelir.
         var linkedRows = linked
             .Concat(ibanDerived.Where(x => x.Target == BankSubjectScrub.LinkedMatchTarget).Select(x => x.Match)).ToHashSet();
         var evidenceRows = evidenceOnly.Concat(ibanDerived.Select(x => x.Match)).Where(m => !linkedRows.Contains(m)).ToHashSet();
@@ -333,19 +435,25 @@ public sealed class BankSubjectRequestService
         // yazılmaz.
         MarkClosed(_db, request, BankSubjectResolution.Erased,
             $"Silindi: {scrubbedTxs.Count} hareketin açıklaması/adı/ham kaydı, {memories.Count} IBAN bağı, " +
-            $"{matchCount} eşleşme satırının kimliği/kanıtı, {audits.Count} elle eşleme denetim satırının müşteri kimliği. " +
+            $"{states.Count} IBAN durumu satırı, {matchCount} eşleşme satırının kimliği/kanıtı, " +
+            $"{audits.Count} elle eşleme denetim satırının müşteri kimliği, {events.Count} karar olayının müşteri kimliği. " +
             "Tutar, tarih, kısaltılmış IBAN ve tanıma kodu kaldı." +
-            (receipts > 0 ? $" {receipts} bağlı dekont kaydı (ödeyen adı, dekont dosyası) bu araçla silinmedi." : ""),
+            (receipts > 0 ? $" {receipts} bağlı dekont kaydı (ödeyen adı, dekont dosyası) bu araçla silinmedi." : "") +
+            (bankApprovals > 0 ? $" {bankApprovals} havale onayının ödeme kaydı (müşteri bağı) bu araçla silinmedi." : ""),
             DataDestruction.Triggers.SubjectRequest, actor, now);
         void Record(string target, string action, int count) => DataDestruction.Record(_db, licenseId, target, action, count,
             EraseCriterion, DataDestruction.Triggers.SubjectRequest, actor, request.Id);
         Record(BankSubjectScrub.IbanMemoryTarget, DataDestruction.Actions.Deleted, memories.Count);
+        Record(BankSubjectScrub.IbanStateTarget, DataDestruction.Actions.Deleted, states.Count);
         Record(BankSubjectScrub.TransactionTextTarget, DataDestruction.Actions.Nulled, scrubbedTxs.Count);
         Record(BankSubjectScrub.LinkedMatchTarget, DataDestruction.Actions.Nulled, linkedRows.Count);
         Record(BankSubjectScrub.MatchEvidenceTarget, DataDestruction.Actions.Nulled, evidenceRows.Count);
         Record(BankSubjectScrub.ManualMatchAuditTarget, DataDestruction.Actions.Nulled, audits.Count);
+        Record(BankSubjectScrub.DecisionEventCustomerTarget, DataDestruction.Actions.Nulled, events.Count);
         await _db.SaveChangesAsync(ct);
-        return new EraseResult(scrubbedTxs.Count, memories.Count, matchCount, audits.Count, receipts);
+        if (transaction is not null) await transaction.CommitAsync(ct);
+        return new EraseResult(scrubbedTxs.Count, memories.Count, matchCount, audits.Count, receipts, bankApprovals, states.Count,
+            events.Count);
     }
 
     /// <summary>Talebi bir sonuç KATEGORİSİYLE kapatır (KVKK m. 13/3; Silme Yönetmeliği md. 12/1-c gerekçeli ret): sonuç metni

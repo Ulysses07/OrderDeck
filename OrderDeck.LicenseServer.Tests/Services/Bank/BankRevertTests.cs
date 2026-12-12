@@ -1056,7 +1056,7 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         {
             (await db.Payments.SingleAsync(p => p.Id == payment.Id)).WpfCustomerId = null;
             var row = await db.PaymentMatches.SingleAsync(m => m.BankTransactionId == tx.Id);
-            BankSubjectScrub.MatchForCustomer(row, customer, now);
+            BankSubjectScrub.MatchForCustomer(db, row, customer, now);
             db.CustomerIbanMemories.RemoveRange(await db.CustomerIbanMemories.Where(m => m.WpfCustomerId == customer).ToListAsync());
             (await db.WpfCustomerProjections.SingleAsync(c => c.Id == customer)).MarkPurged(now);
             await db.SaveChangesAsync();

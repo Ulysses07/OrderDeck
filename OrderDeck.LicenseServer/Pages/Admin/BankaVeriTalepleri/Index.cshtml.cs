@@ -201,10 +201,13 @@ public class IndexModel : PageModel
             return RedirectToPage(new { id });
         }
         await _audit.LogAsync(AuditEvents.BankSubjectErase, AuditTargets.BankSubjectRequest, id.ToString(),
-            new { r.Transactions, r.IbanMemories, r.Matches, r.ManualMatchAudits, r.LinkedReceipts }, CancellationToken.None);
+            new { r.Transactions, r.IbanMemories, r.IbanStates, r.Matches, r.ManualMatchAudits, r.DecisionEvents, r.LinkedReceipts,
+                r.BankApprovals }, CancellationToken.None);
         TempData["Success"] = $"Silindi: {r.Transactions} hareketin açıklaması/adı/ham kaydı, {r.IbanMemories} IBAN bağı, " +
-            $"{r.Matches} eşleşme satırı, {r.ManualMatchAudits} elle eşleme denetim satırı. Talep kapatıldı. " +
+            $"{r.IbanStates} IBAN durumu satırı, {r.Matches} eşleşme satırı, {r.ManualMatchAudits} elle eşleme denetim satırı, " +
+            $"{r.DecisionEvents} karar olayının müşteri kimliği. Talep kapatıldı. " +
             (r.LinkedReceipts > 0 ? $"Silinmeyen bağlı dekont kaydı: {r.LinkedReceipts}. " : "") +
+            (r.BankApprovals > 0 ? $"Silinmeyen havale onayı (ödeme kaydı): {r.BankApprovals}. " : "") +
             BankSubjectRequestService.OtherCopiesNotice;
         return RedirectToPage(new { id });
     }

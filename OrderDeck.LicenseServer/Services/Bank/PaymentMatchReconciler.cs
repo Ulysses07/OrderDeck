@@ -704,7 +704,9 @@ public sealed class PaymentMatchReconciler
     /// <summary>Dekontun aday hareketleri (sınıf özeti): aynı lisans, gelen, tutar eşit, ödeme anının ±2 günü; bir dekonta
     /// bağlanmış, karar katmanındaki (sınıf özeti, "Karar katmanı kilidi"), başka kişiye karar verilmiş (karar anı dolu, müşterisi
     /// dekontun kişisinin üyesi değil — KVKK silmesiyle boşalmış müşteri dahil; <see cref="DecidedForOtherPersonAsync"/>) ya da
-    /// eşleştiricinin dışladığı (<see cref="PaymentMatcher.IsExcluded"/>) hareket aday değildir. Aynı kişiye (dekontun satırı ya da
+    /// eşleştiricinin dışladığı (<see cref="PaymentMatcher.IsExcluded"/>) hareket aday değildir; onayı açıkça kaldırılmış hesabın
+    /// hareketi de (<see cref="BankAccountApproval.RevokedAccountIds"/>, KVKK K-6; S4 kontrolcü kararı 24: karar servisinin kilit altı
+    /// kapısıyla aynı kural, hesap satırı olmayan hareket adaydır). Aynı kişiye (dekontun satırı ya da
     /// kişinin öbür satırı) karar verilmiş hareket adaydır, bağ ona dekontu yalnız iliştirir (<see cref="LinkAsync"/>). Birden çok
     /// aday kalırsa gönderen adının tüm token'larını açıklamasında taşıyan TEK aday seçilir; seçilemezse liste olduğu gibi döner.
     /// Onay da gap çözümü de bunu kullanır: ikisi aynı kuralla karar verir.</summary>
@@ -718,13 +720,16 @@ public sealed class PaymentMatchReconciler
         var taken = _db.PaymentMatches
             .Where(m => m.LicenseId == licenseId && (m.PaymentId != null || m.Decision != PaymentMatchDecision.None))
             .Select(m => m.BankTransactionId);
+        // Onayı açıkça kaldırılmış hesabın hareketi işlenmez (K-6): bağ, karar ve HumanApproval IBAN bağı yazılmaz. Hesap reddinin
+        // silme partileri kilitsizdir; bağ partinin listesinde olmayabilirdi. Hareketler bu lisansın: kuralın lisans süzgeci tutar.
+        var revoked = _db.BankAccounts.RevokedAccountIds(licenseId);
         // Satırın insan kararı (karar anı, gerçek müşteri) aynı sorguda, satıra sol birleşimle (hareket başına tek satır:
         // BankTransactionId tekil); satırı olmayan harekette boş. İlişkili FirstOrDefault alt sorgusu SQL Server'da lisans süzgeçsiz
         // bütün PaymentMatches üzerinde ROW_NUMBER'lı türetilmiş tabloya çevrilirdi.
         var rows = await (from t in _db.BankTransactions.AsNoTracking()
                           where t.LicenseId == licenseId && t.Direction == BankTransactionDirection.Incoming
                                 && t.Amount == amount && t.OccurredAt >= windowStart && t.OccurredAt <= windowEnd
-                                && !taken.Contains(t.Id)
+                                && !taken.Contains(t.Id) && !revoked.Contains(t.ObifinAccountId)
                           join m in _db.PaymentMatches on t.Id equals m.BankTransactionId into matches
                           from m in matches.DefaultIfEmpty()
                           select new

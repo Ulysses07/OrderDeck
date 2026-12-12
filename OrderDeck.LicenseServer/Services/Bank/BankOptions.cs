@@ -15,8 +15,10 @@ public sealed class BankOptions
     /// → [CCP, POS] (prod'da docker-compose'un <c>environment</c> bölümüne de eklenmeli).</para></summary>
     public string[] ExcludedTransactionCodes { get; set; } = ["CCP"];
 
-    // Saklama tablosu (KVKK K-6, Ö-14, not karar 5; süreler öneri, avukat onaylamalı) — BankDataRetentionJob. Süreler
-    // hareketin İŞLEM tarihinden işler. Değiştirirsen gizlilik politikasının Bölüm 5'ini (iki kopya) de değiştir.
+    // Saklama tablosu (KVKK K-6, Ö-14, not karar 5; süreler öneri, avukat onaylamalı) — BankDataRetentionJob. Hareketin
+    // süreleri İŞLEM tarihinden işler; IBAN durumu (IbanStateRetentionMonths) son havaleden, karar olayı
+    // (DecisionEventRetentionMonths) yazılışından. Değiştirirsen ya da süre eklersen gizlilik politikasının Bölüm 5'ini (iki
+    // kopya) de değiştir: bu iki süre (S4) henüz metinde yok.
 
     /// <summary>Ham kayıt (beyaz listeli, <see cref="BankRawJsonRedactor"/>): 30 gün.</summary>
     public int RawJsonRetentionDays { get; set; } = 30;
@@ -29,6 +31,16 @@ public sealed class BankOptions
 
     /// <summary>IBAN–müşteri bağı, son doğrulanmış havaleden (<c>CustomerIbanMemory.LastConfirmedAt</c>): 12 ay.</summary>
     public int IbanMemoryRetentionMonths { get; set; } = 12;
+
+    /// <summary>IBAN durumu (<c>BankIbanState</c>), son havaleden (<c>LastTransferAt</c>): 12 ay (spec 2026-10-10 §2.5). Ölçüt
+    /// son <i>doğrulanmış</i> havale değil, son havale: <see cref="IbanMemoryRetentionMonths"/> kullanılmaz. Harekete bağlı
+    /// değil, çekim alt sınırı uygulanmaz. O IBAN'ın müşteri bağı (<c>CustomerIbanMemory</c>) lisansta yaşıyorsa satır kalır,
+    /// bağla birlikte gider (S4 planı Karar 13).</summary>
+    public int IbanStateRetentionMonths { get; set; } = 12;
+
+    /// <summary>Karar olayı (<c>BankDecisionEvent</c>), yazılışından (<c>CreatedAt</c>): 24 ay (spec §2.6, §12; öneri,
+    /// avukat).</summary>
+    public int DecisionEventRetentionMonths { get; set; } = 24;
 
     /// <summary>Geç muhasebeleşen hareket çekildikten en az bu kadar gün kalır (eşleştirme ve dekont bağdaştırması yetişsin):
     /// her süre fiilen <c>max(işlem tarihi + süre, çekim + bu)</c>.</summary>

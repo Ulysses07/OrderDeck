@@ -87,8 +87,8 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
         // Banka havalesi onayı (spec 2026-10-10 §2, S2a): karar olayı, IBAN durumu ve besleme bekçisinin tekilleştirme satırı
         // (S3c) doğrudan lisanstan, tahsis ve kargo adımı
         // Payments üzerinden, adımın siparişleri adım üzerinden kaskadlanır. Tahsisin FK'sı isteğe bağlı: kaskadı yazılmasaydı
-        // silme 547 ile düşerdi. Ödemesiz tahsis tohumlanmaz: kaskadla gitmez, onu yayıncı silmesi açıkça siler (S4). Lisansta
-        // ObifinConnection yok (olsaydı silme 409 dönerdi).
+        // silme 547 ile düşerdi. Ödemesiz tahsis tohumlanmaz: kaskadla gitmez, onu yayıncı silmesi açıkça siler
+        // (Odemesiz_tahsis_lisansla_acikca_silinir_imha_kaydi). Lisansta ObifinConnection yok (olsaydı silme 409 dönerdi).
         var (client, customerId, email) = await SeedCustomerAsync();
         var licenseId = await SeedBankDecisionRowsAsync(customerId);
         (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(6).And.OnlyContain(t => t.Value == 1);
@@ -98,6 +98,80 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
 
         resp.StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await BankDecisionRowsAsync(licenseId)).Should().HaveCount(6).And.OnlyContain(t => t.Value == 0);
+    }
+
+    [Fact]
+    public async Task Odemesiz_tahsis_lisansla_acikca_silinir_imha_kaydi()
+    {
+        // Banka havalesi spec'i 2026-10-10 §2.2: ödemesiz tahsisin (Waived, Cancelled, OffBank; PaymentId boş, CHECK) tek FK'sı
+        // ödemeye; Licenses'a FK yok, lisans silmesinde kaskadla gitmez. Yayıncı silmesi onu lisansla açıkça siler ve imha kaydı
+        // yazar (lisanssız: lisans satırı aynı kayıtta gidiyor). Ödemeli tahsis ödemeyle kaskadla gider, kayıtta sayılmaz.
+        // Başka yayıncının lisansındaki ödemesiz tahsise dokunulmaz.
+        var (client, customerId, email) = await SeedCustomerAsync();
+        var licenseId = await SeedBankDecisionRowsAsync(customerId);
+        var otherLicenseId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.PaymentExpectationAllocations.AddRange(
+                NewUnpaidAllocation(licenseId, PaymentAllocationKind.Waived),
+                NewUnpaidAllocation(licenseId, PaymentAllocationKind.OffBank),
+                NewUnpaidAllocation(otherLicenseId, PaymentAllocationKind.OffBank));
+            await db.SaveChangesAsync();
+        }
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/admin/customers/{customerId}/purge", new { confirmEmail = email });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        using var verify = _factory.Services.CreateScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await verifyDb.PaymentExpectationAllocations.CountAsync(a => a.LicenseId == licenseId)).Should().Be(0);
+        (await verifyDb.PaymentExpectationAllocations.CountAsync(a => a.LicenseId == otherLicenseId)).Should().Be(1);
+        (await verifyDb.DataDestructionRecords.AsNoTracking()
+                .SingleAsync(r => r.SubjectId == customerId && r.Target == "PaymentExpectationAllocations"))
+            .Should().BeEquivalentTo(new
+            {
+                LicenseId = (Guid?)null, RowCount = 2, Action = DataDestruction.Actions.Deleted,
+                Trigger = DataDestruction.Triggers.CustomerPurge,
+            });
+    }
+
+    [Fact]
+    public async Task Silme_kaydindan_sonra_yazilan_odemesiz_tahsis_yeniden_aranip_silinir()
+    {
+        // Ödemesiz tahsisin yazıcısı (S5) lisansın varlığını sınamadan yazarsa silmenin okumasıyla kaydı arasında yazılan satır
+        // yukarıdaki listede yoktu; Licenses'a FK olmadığı için satır kalırdı. Silme kayıttan sonra lisanslarda yeniden arar,
+        // siler ve imha kaydına yazar. Yarış sırayla kurulur: satır silmenin tahsis okumasının okuyucusu kapanırken eklenir.
+        var hook = new InsertUnpaidAllocationAfterRead(_cs);
+        using var factory = new HookedRelationalApiFactory(_cs, hook);
+        var (client, customerId, email) = await SeedCustomerAsync(factory);
+        var licenseId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Licenses.Add(new License
+            {
+                Id = licenseId, CustomerId = customerId, LicenseKey = "LDK-P-" + Guid.NewGuid().ToString("N")[..12],
+                SkuCode = "STD", ActivationSlots = 1, IssuedAt = DateTimeOffset.UtcNow, ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+            });
+            db.PaymentExpectationAllocations.Add(NewUnpaidAllocation(licenseId, PaymentAllocationKind.Waived));
+            await db.SaveChangesAsync();
+        }
+        hook.LicenseId = licenseId;
+
+        var resp = await client.PostAsJsonAsync(
+            $"/api/v1/admin/customers/{customerId}/purge", new { confirmEmail = email });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        using var verify = factory.Services.CreateScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await verifyDb.PaymentExpectationAllocations.CountAsync(a => a.LicenseId == licenseId))
+            .Should().Be(0, "okumadan sonra yazılan ödemesiz tahsis de kayıttan sonra yeniden aranıp silinir");
+        (await verifyDb.DataDestructionRecords.AsNoTracking()
+                .Where(r => r.SubjectId == customerId && r.Target == "PaymentExpectationAllocations").SumAsync(r => r.RowCount))
+            .Should().Be(2);
+        hook.Fired.Should().BeTrue("yarış kurulmalı: silmenin tahsis okumasından sonra bir satır eklendi");
     }
 
     [Fact]
@@ -286,6 +360,46 @@ public sealed class CustomerPurgeRelationalTests : IAsyncLifetime
                 CancellationToken.None).GetAwaiter().GetResult();
         }
     }
+
+    /// <summary>Silmenin ödemesiz tahsisi okuyan sorgusunun okuyucusu kapanırken AYRI bağlamda aynı lisansa bir ödemesiz tahsis
+    /// daha yazar — bir kez. Silme komutu (<c>DELETE … OUTPUT</c>) tetiklemez: metninde takma ad yok.</summary>
+    private sealed class InsertUnpaidAllocationAfterRead(string cs) : DbCommandInterceptor
+    {
+        private int _fired;
+        public Guid? LicenseId { get; set; }
+        public bool Fired => _fired == 1;
+
+        public override InterceptionResult DataReaderClosing(DbCommand command, DataReaderClosingEventData eventData,
+            InterceptionResult result)
+        {
+            InsertIfDue(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult> DataReaderClosingAsync(DbCommand command,
+            DataReaderClosingEventData eventData, InterceptionResult result)
+        {
+            InsertIfDue(command);
+            return ValueTask.FromResult(result);
+        }
+
+        private void InsertIfDue(DbCommand command)
+        {
+            if (LicenseId is not { } licenseId
+                || !command.CommandText.Contains("FROM [PaymentExpectationAllocations] AS", StringComparison.Ordinal)
+                || Interlocked.Exchange(ref _fired, 1) == 1) return;
+            using var other = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(cs).Options);
+            other.PaymentExpectationAllocations.Add(NewUnpaidAllocation(licenseId, PaymentAllocationKind.OffBank));
+            other.SaveChanges();
+        }
+    }
+
+    /// <summary>Ödemesiz tahsis (PaymentId boş; CHECK yalnız <c>Payment</c> türünde ödeme ister).</summary>
+    private static PaymentExpectationAllocation NewUnpaidAllocation(Guid licenseId, PaymentAllocationKind kind) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, PaymentId = null, ExpectationId = Guid.NewGuid(), Kind = kind,
+        Amount = 50m, CreatedAt = DateTimeOffset.UtcNow,
+    };
 
     private static RefreshToken NewRefreshToken(Guid customerId) => new()
     {

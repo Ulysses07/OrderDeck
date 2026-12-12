@@ -326,6 +326,45 @@ public class GdprFlowTests : IClassFixture<ApiFactory>
             });
     }
 
+    [Fact]
+    public async Task Purge_kaydi_odemesiz_tahsisi_sayar()
+    {
+        // Banka havalesi spec'i 2026-10-10 §2.2: ödemesiz tahsisin Licenses'a FK'sı yok, lisansla kaskadla gitmez. Yayıncı
+        // silmesi lisanslarındaki satırı açıkça siler; imha kaydı (Silme Yönetmeliği md. 7/1) sayıyı lisanssız yazar, çünkü
+        // lisans satırı aynı kayıtta gider.
+        var (_, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = Guid.NewGuid();
+        string email;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            email = (await db.Customers.AsNoTracking().FirstAsync(c => c.Id == customerId)).Email;
+            db.Licenses.Add(new OrderDeck.LicenseServer.Domain.License { Id = licenseId, LicenseKey = $"LDK-GD-{Guid.NewGuid():N}",
+                CustomerId = customerId, SkuCode = "STD", ActivationSlots = 1, IssuedAt = DateTimeOffset.UtcNow,
+                ExpiresAt = DateTimeOffset.UtcNow.AddDays(30) });
+            foreach (var kind in new[] { OrderDeck.LicenseServer.Domain.PaymentAllocationKind.Waived,
+                         OrderDeck.LicenseServer.Domain.PaymentAllocationKind.Cancelled })
+                db.PaymentExpectationAllocations.Add(new OrderDeck.LicenseServer.Domain.PaymentExpectationAllocation
+                {
+                    Id = Guid.NewGuid(), LicenseId = licenseId, PaymentId = null, ExpectationId = Guid.NewGuid(), Kind = kind,
+                    Amount = 25m, CreatedAt = DateTimeOffset.UtcNow,
+                });
+            await db.SaveChangesAsync();
+        }
+        using var admin = await AdminApiClientAsync();
+
+        (await admin.PostAsJsonAsync($"/api/v1/admin/customers/{customerId}/purge", new { confirmEmail = email }))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        using var verify = _factory.Services.CreateScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await verifyDb.PaymentExpectationAllocations.CountAsync(a => a.LicenseId == licenseId)).Should().Be(0);
+        (await verifyDb.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == customerId).ToListAsync())
+            .Should().Contain(r => r.Target == "PaymentExpectationAllocations" && r.RowCount == 2 && r.LicenseId == null
+                && r.Action == OrderDeck.LicenseServer.Services.Privacy.DataDestruction.Actions.Deleted
+                && r.Trigger == OrderDeck.LicenseServer.Services.Privacy.DataDestruction.Triggers.CustomerPurge);
+    }
+
     private static async Task<string> ReadEntryAsync(ZipArchive zip, string name)
     {
         var entry = zip.GetEntry(name) ?? throw new InvalidOperationException($"entry {name} missing");
