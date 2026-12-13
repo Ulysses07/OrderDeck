@@ -33,6 +33,7 @@ public sealed class DekontEkleDrawerAccessibilityTests
             var selection = new ManualShipmentSelection(true, null, []);
             var verification = new TaskCompletionSource<ManualShipmentSelection>(TaskCreationOptions.RunContinuationsAsynchronously);
             var editor = new Mock<ILabelEditor>(MockBehavior.Strict);
+            editor.Setup(e => e.GetManualShipmentMode()).Returns((true, (long?)null));
             editor.Setup(e => e.GetManualShipmentCandidates(customerId)).Returns(selection);
             editor.Setup(e => e.IsManualShipmentSelectionCurrent(customerId, selection)).Returns(true);
             editor.Setup(e => e.VerifyManualShipmentCandidatesAsync(selection, CancellationToken.None)).Returns(verification.Task);

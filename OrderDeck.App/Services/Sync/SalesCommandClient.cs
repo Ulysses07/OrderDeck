@@ -277,9 +277,9 @@ public sealed class SalesCommandClient
 
     internal Task<SalesCommandOutcome> SendGuardedAsync(
         SalesCommandIntent intent, Func<Guid, Guid, string?> scopeProblem, long authGeneration, CancellationToken ct,
-        Func<bool>? selectionIsCurrent = null, Func<bool>? intentIsCurrent = null) =>
+        Func<bool>? selectionIsCurrent = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null) =>
         Task.Run(() => SendCoreAsync(intent, interactive: true, ct, scopeProblem, selectionIsCurrent,
-            authGeneration, intentIsCurrent), ct);
+            authGeneration, intentIsCurrent, attachmentIsCurrent), ct);
 
     internal Task<BankApiResult<ManualShipmentCandidatesDto>> GetManualShipmentCandidateProofAsync(
         BankStateObservation scope, string customerId, CancellationToken ct) =>
@@ -288,7 +288,7 @@ public sealed class SalesCommandClient
     private async Task<SalesCommandOutcome> SendCoreAsync(
         SalesCommandIntent intent, bool interactive, CancellationToken ct,
         Func<Guid, Guid, string?>? scopeProblem = null, Func<bool>? selectionIsCurrent = null,
-        long? expectedAuthGeneration = null, Func<bool>? intentIsCurrent = null)
+        long? expectedAuthGeneration = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null)
     {
         var rows = new AppliedRows();
 
@@ -331,7 +331,12 @@ public sealed class SalesCommandClient
             if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } blocked)
                 return Outcome(SalesCommandStatus.NotReady, current, blocked, rows);
             if (intentIsCurrent?.Invoke() == false)
-                return Outcome(SalesCommandStatus.NotReady, current, SalesCommandMessages.ManualShipmentIntentChanged, rows);
+                return Outcome(SalesCommandStatus.NotReady, current, current.Kind == SalesCommandKinds.ShipmentDecision
+                    ? SalesCommandMessages.AttachedIntentChanged : SalesCommandMessages.ManualShipmentIntentChanged, rows);
+            // Kapsam okunurken de ücret değişebilir. Bağlamada kişi ve ücret birlikte en son sınanır.
+            if (attachmentIsCurrent?.Invoke() == false)
+                return Outcome(SalesCommandStatus.Stale, current,
+                    "Kargo bilgisi değişti. Siparişleri yeniden seçin.", rows);
             return null;
         }
 

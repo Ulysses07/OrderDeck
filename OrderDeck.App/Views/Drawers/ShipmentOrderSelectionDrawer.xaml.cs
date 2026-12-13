@@ -34,6 +34,16 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
         public bool IsClosed => _closed?.IsCompleted == true;
 
+        // Henüz onaylanmamış listeyi aynı çekmecede değiştir. Bekleyen onay yeni listeye aittir.
+        public bool Refresh(ShipmentOrderSelectionViewModel vm)
+        {
+            if (IsClosed || _view?._submitted is not { Task.IsCompleted: false }) return false;
+            _view._viewModel = vm;
+            _view.DataContext = vm;
+            _view.OrderScroll.ScrollToTop();
+            return true;
+        }
+
         public async Task<ShipmentSelectionResult?> ChooseAsync(ShipmentOrderSelectionViewModel vm)
         {
             var submitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -53,15 +63,13 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
             {
                 if (_closed.IsCompleted || _view is null) return null;
                 _view._submitted = submitted;
-                _view._viewModel = vm;
-                _view.DataContext = vm;
-                _view.OrderScroll.ScrollToTop();
+                Refresh(vm);
                 _view.SetSending(false);
             }
 
             await Task.WhenAny(_closed, submitted.Task);
             if (_closed.IsCompleted && !await _closed) return null;
-            return vm.Result;
+            return _view?._viewModel.Result;
         }
 
         public void Dispose()

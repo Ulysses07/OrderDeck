@@ -16,7 +16,17 @@ public sealed class SelectedManualShipmentTests : IDisposable
 {
     internal sealed class BankState : IBankStateSource
     {
-        public BankStateObservation? CurrentBankState { get; set; }
+        private BankStateObservation? _current;
+        public Action? BeforeRead { get; set; }
+        public BankStateObservation? CurrentBankState
+        {
+            get
+            {
+                BeforeRead?.Invoke();
+                return _current;
+            }
+            set => _current = value;
+        }
         public BankStateObservation? GetCurrentBankState(DbWrite write) => CurrentBankState;
         public event EventHandler? BankStateChanged;
 
@@ -41,9 +51,10 @@ public sealed class SelectedManualShipmentTests : IDisposable
 
     public void Dispose() => _bed.Dispose();
 
-    internal static SalesEditRouter CreateRouter(SalesEditTestBed bed, IBankStateSource bankState) =>
-        new(bed.Labels, bed.LabelRepo, bed.Sessions, new SalesSyncStateRepository(bed.Db), bed.Gate, bed.Commands,
-            bed.Sender, bed.Connectivity, bed.Shipments, bed.ShipmentRepo, bed.Customers, () => bed.LastFeedSyncAt,
+    internal static SalesEditRouter CreateRouter(SalesEditTestBed bed, IBankStateSource bankState,
+        IDbConnectionFactory? stateDb = null, ShipmentService? shipments = null) =>
+        new(bed.Labels, bed.LabelRepo, bed.Sessions, new SalesSyncStateRepository(stateDb ?? bed.Db), bed.Gate, bed.Commands,
+            bed.Sender, bed.Connectivity, shipments ?? bed.Shipments, bed.ShipmentRepo, bed.Customers, () => bed.LastFeedSyncAt,
             NullLogger<SalesEditRouter>.Instance, bankState, bed.Pending);
 
     internal static BankStateObservation Observe(SalesEditTestBed bed)
@@ -170,7 +181,8 @@ public sealed class SelectedManualShipmentTests : IDisposable
 
         Assert.True(step.AttachApplied);
         Assert.False(step.DirectiveApplied);
-        Assert.Contains(SalesCommandMessages.ManualShipmentIntentChanged, step.Warning);
+        Assert.Equal(SalesCommandMessages.ShipmentDecisionFailed(
+            "Ödeme formu veya müşteri bilgisi değişti. Kargo durumunu dosyadan kontrol edin."), step.Warning);
         Assert.Equal(new[] { SalesCommandKinds.AttachShipment, SalesCommandKinds.ShipmentDecision },
             Server.CommandCalls.Select(call => call.Command.Kind));
         Assert.NotNull(_bed.LabelRepo.GetById(N(order))!.ShipmentId);
@@ -423,7 +435,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
         var decision = await _router.DecideSelectedManualShipmentAsync(
             N(customer), selection, _bed.ShipmentRepo.GetById(shipment)!, ShipmentDecision.ShipNow);
 
-        decision.Problem.Should().NotBeNullOrWhiteSpace();
+        decision.Problem.Should().Be("Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.");
         Server.CommandCalls.Should().ContainSingle();
         _bed.ShipmentRepo.GetById(shipment)!.Status.Should().Be(ShipmentStatus.Pending);
     }
@@ -444,7 +456,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
 
         attached.AttachApplied.Should().BeTrue("sunucu eski kapsamın komutunu uyguladı");
         attached.DirectiveApplied.Should().BeFalse();
-        attached.Warning.Should().NotBeNullOrWhiteSpace();
+        attached.Warning.Should().Be("Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.");
         Server.CommandCalls.Should().ContainSingle();
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
     }

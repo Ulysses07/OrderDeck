@@ -1,7 +1,9 @@
+using System.Data;
 using System.Text.Json;
 using System.Windows;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
@@ -9,6 +11,7 @@ using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Settings;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Tests.App;
 using OrderDeck.Tests.TestHelpers;
@@ -36,6 +39,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         public Queue<ShipmentDecision?>? Decisions { get; set; }
 
         public Action? BeforeDecision { get; set; }
+        public Action? BeforeDirective { get; init; }
         public Func<ShipmentOrderSelectionViewModel, bool>? SelectOrders { get; set; }
         public List<ShipmentOrderSelectionViewModel> Selections { get; } = new();
         public ShipmentThresholdDialogViewModel? Threshold { get; private set; }
@@ -50,6 +54,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
             switch (context)
             {
                 case ShipmentDirectiveDialogViewModel directive:
+                    BeforeDirective?.Invoke();
                     directive.ChosenDirective = Directive;
                     break;
                 case ShipmentOrderSelectionViewModel selection:
@@ -71,7 +76,38 @@ public sealed class DekontShipmentCommandTests : IDisposable
         public bool CloseTop() => false;
     }
 
+    // Yalnız verildiği deponun kip okumasını keser. Diğer depolar gerçek bağlantılarını kullanır.
+    internal sealed class ModeReads(IDbConnectionFactory db) : IDbConnectionFactory
+    {
+        public bool FailNext { get; set; }
+        public bool Unavailable { get; set; }
+        public Action? AfterNextRead { get; set; }
+
+        public IDbConnection Open()
+        {
+            if (FailNext || Unavailable)
+            {
+                FailNext = false;
+                throw new InvalidOperationException("Kip okunamadı.");
+            }
+            var inner = db.Open();
+            if (AfterNextRead is not { } afterRead) return inner;
+            AfterNextRead = null;
+            var connection = new Mock<IDbConnection>();
+            connection.SetupGet(c => c.State).Returns(() => inner.State);
+            connection.SetupGet(c => c.ConnectionString).Returns(() => inner.ConnectionString);
+            connection.Setup(c => c.CreateCommand()).Returns(inner.CreateCommand);
+            connection.Setup(c => c.Dispose()).Callback(() =>
+            {
+                inner.Dispose();
+                afterRead();
+            });
+            return connection.Object;
+        }
+    }
+
     private readonly SalesEditTestBed _bed = new();
+    private readonly ModeReads _modeReads;
     private readonly SalesEditRouter _router;
     private readonly SelectedManualShipmentTests.BankState _bankState;
 
@@ -81,7 +117,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
         {
             CurrentBankState = SelectedManualShipmentTests.Observe(_bed),
         };
-        _router = SelectedManualShipmentTests.CreateRouter(_bed, _bankState);
+        _modeReads = new ModeReads(_bed.Db);
+        _router = SelectedManualShipmentTests.CreateRouter(_bed, _bankState, _modeReads);
     }
 
     public void Dispose() => _bed.Dispose();
@@ -191,6 +228,41 @@ public sealed class DekontShipmentCommandTests : IDisposable
         PaymentRows().Should().Be(0);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Gonderimden_once_vazgecince_sonraki_mod_okuma_hatasi_formda_gosterilir(bool on, bool shortage)
+    {
+        Threshold(shortage ? 1000m : 100m, 60m);
+        string customer;
+        if (on)
+        {
+            customer = N((await _bed.RemoteLabelAsync(150m)).Customer);
+            _bed.ModeOn();
+        }
+        else
+        {
+            customer = N(Guid.NewGuid());
+            _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        }
+        var drawers = new Drawers { Directive = null, SelectOrders = _ => false };
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+
+        Assert.False(await vm.SaveAsync());
+        Assert.Equal(shortage ? "Kargo Ücreti Eksik" : "Ödenen siparişleri seç", Assert.Single(drawers.Titles));
+        Assert.Null(vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Equal(0, ShipmentRows());
+
+        _modeReads.FailNext = true;
+        vm.RefreshManualShipmentContext();
+        Assert.False(_modeReads.FailNext);
+        Assert.Equal(SalesCommandMessages.ManualShipmentModeUnreadable, vm.ErrorMessage);
+    }
+
     private void AdvertiseCandidateProof() =>
         _bankState.CurrentBankState = _bankState.CurrentBankState! with { SupportsManualShipmentCandidateProof = true };
 
@@ -298,12 +370,17 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Server.Faults.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task Ayri_yayindaki_ucret_satiri_tek_yayin_on_isaretini_engeller()
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public async Task Tek_yayin_on_isareti_uygun_ucret_satirlarini_dogru_secer(
+        bool sameStream, bool paidRequest, bool expectFee)
     {
+        Threshold(1000m, 60m);
         var (firstStream, customer, order) = await _bed.RemoteLabelAsync(150m);
-        var secondStream = _bed.RemoteSession();
-        var fee = _bed.RemoteOrder(secondStream, customer, 50m);
+        var feeStream = sameStream ? firstStream : _bed.RemoteSession();
+        var fee = _bed.RemoteOrder(feeStream, customer, 60m);
         Server.MutateOrder(fee, row => row with { IsShippingFee = true });
         await _bed.PullAsync();
         _bed.ModeOn();
@@ -314,21 +391,74 @@ public sealed class DekontShipmentCommandTests : IDisposable
             orders = new[]
             {
                 new { orderId = order, version = Server.Order(order)!.Version, sessionId = firstStream, paidRequest = false },
-                new { orderId = fee, version = Server.Order(fee)!.Version, sessionId = secondStream, paidRequest = false },
+                new { orderId = fee, version = Server.Order(fee)!.Version, sessionId = feeStream, paidRequest },
             },
         }));
+        var drawers = new Drawers { SelectOrders = vm => vm.TrySubmit(vm.AllowedDecisions.Single()) };
+
+        Assert.True(await Vm("210", drawers).SaveAsync());
+
+        var selection = Assert.Single(drawers.Selections);
+        var product = Assert.Single(selection.Groups.SelectMany(group => group.Products));
+        var shipping = Assert.Single(selection.Groups.SelectMany(group => group.ShippingFees));
+        Assert.Equal(order, product.Order.Id);
+        Assert.True(product.IsSelected);
+        Assert.Equal(fee, shipping.Order.Id);
+        Assert.True(shipping.CanSelect);
+        Assert.Equal(expectFee, shipping.IsSelected);
+        Assert.Equal("Ödenmemişlerin hepsi bu yayında", selection.PreMarkNotice);
+        Assert.Equal(150m, selection.ProductTotal);
+        Assert.Equal(60m, selection.ShippingFee);
+        Assert.Equal(0m, selection.Difference);
+        var command = Assert.Single(Server.CommandCalls).Command;
+        Assert.Equal("attach-shipment", command.Kind);
+        Assert.True(command.Payload!.Value.GetProperty("subset").GetBoolean());
+        var expected = new List<FakeSalesServer.ExpectedBody> { new(order, product.Order.Version) };
+        if (expectFee) expected.Add(new(fee, shipping.Order.Version));
+        command.Expected.Should().BeEquivalentTo(expected);
+        Assert.NotNull(Server.Order(order)!.Row.ShipmentId);
+        Assert.Equal(expectFee ? Server.Order(order)!.Row.ShipmentId : null, Server.Order(fee)!.Row.ShipmentId);
+        Assert.Empty(Server.Faults);
+    }
+
+    [Theory]
+    [InlineData("170", 40)]
+    [InlineData("210", null)]
+    public async Task Dogrulama_sirasinda_alici_oder_kalkarsa_borc_yenilenir(string amount, int? shortBy)
+    {
+        Threshold(1000m, 60m);
+        var (session, customer, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        _bed.Customers.SetRecipientPaysActive(N(customer), true);
+        AdvertiseCandidateProof();
+        Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
+        {
+            canSuggestSelection = true,
+            orders = new[] { new { orderId = order, version = Server.Order(order)!.Version,
+                sessionId = session, paidRequest = false } },
+        }));
         var drawers = new Drawers { SelectOrders = _ => false };
-        var vm = Vm("200", drawers);
+        var proof = Server.Hold(FakeSalesServer.ManualShipmentCandidates);
+        var save = Vm(amount, drawers).SaveAsync();
+        try
+        {
+            await proof.Arrived.WaitAsync(TestPatience.Upper);
+            _bed.Customers.SetRecipientPaysActive(N(customer), false);
+        }
+        finally { proof.Release(); }
 
-        (await vm.SaveAsync()).Should().BeFalse();
-
-        var selection = drawers.Selections.Should().ContainSingle().Subject;
-        selection.Groups.SelectMany(group => group.Products).Should().ContainSingle()
-            .Which.Order.Id.Should().Be(order);
-        selection.Groups.SelectMany(group => group.ShippingFees).Should().ContainSingle()
-            .Which.Order.Id.Should().Be(fee);
-        selection.CanSubmit.Should().BeFalse();
-        Server.CommandCalls.Should().BeEmpty();
+        Assert.False(await save);
+        var selection = Assert.Single(drawers.Selections);
+        Assert.False(selection.CanSubmit);
+        Assert.Null(selection.PreMarkNotice);
+        Assert.Equal((decimal?)shortBy, selection.ShortBy);
+        var product = Assert.Single(Assert.Single(selection.Groups).Products);
+        Assert.False(product.IsSelected);
+        product.IsSelected = true;
+        Assert.Equal(60m, selection.ShippingFee);
+        Assert.Equal(-(decimal)(shortBy ?? 0), selection.Difference);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Empty(Server.Faults);
     }
 
     [Theory]
@@ -357,6 +487,55 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task Baglama_yola_ciktiktan_sonra_ucret_degisirse_onayli_yonerge_yine_gonderilir()
+    {
+        Threshold(1000m, 60m);
+        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands && Server.CommandCalls.Count == 1)
+                _bed.Customers.SetRecipientPaysActive(N(customer), true);
+        };
+
+        Assert.True(await Vm("150", new Drawers { Directive = ShipmentDirective.Hold }).SaveAsync());
+        Assert.Equal(new[] { "attach-shipment", "shipment-decision" }, Server.CommandCalls.Select(c => c.Command.Kind));
+        Assert.NotNull(Server.Order(order)!.Row.ShipmentId);
+        Assert.Empty(Server.Faults);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task On_baglama_sonrasi_kisi_okunamazsa_kayit_basarili_kalir(bool cancelled)
+    {
+        Threshold(1000m, 60m);
+        var (_, customer, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var db = new Mock<IDbConnectionFactory>();
+        db.Setup(d => d.Open()).Returns(() => _bed.Db.Open());
+        var vm = new DekontEkleViewModel(new CustomerRepository(db.Object), _bed.Sessions,
+            new PaymentMatcherService(_bed.LabelRepo, _bed.Shipping), _bed.Shipments, _bed.Shipping,
+            NullLogger<DekontEkleViewModel>.Instance, drawers: new Drawers(), editor: _router)
+        {
+            CustomerPlatform = "tiktok", CustomerUsername = _bed.Customers.GetById(N(customer))!.Username, AmountText = "210",
+        };
+        Exception failure = cancelled ? new OperationCanceledException() : new InvalidOperationException("Kişi okunamadı.");
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands)
+                db.Setup(d => d.Open()).Throws(failure);
+        };
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Siparişler bağlandı. Kargo durumunu dosyadan kontrol edin.", vm.ShipmentWarning);
+        Assert.Equal("attach-shipment", Assert.Single(Server.CommandCalls).Command.Kind);
+        Assert.NotNull(Server.Order(order)!.Row.ShipmentId);
+        Assert.NotNull(_bed.LabelRepo.GetById(N(order))!.ShipmentId);
+    }
+
+    [Fact]
     public async Task Baglama_yaniti_beklerken_form_degismisse_onceki_yonerge_gonderilmez()
     {
         Threshold(500m, 50m);
@@ -378,8 +557,451 @@ public sealed class DekontShipmentCommandTests : IDisposable
         _bed.Customers.GetById(N(customer))!.RecipientPaysActive.Should().BeFalse();
         drawers.Titles.Should().Equal("Kargo Ücreti Eksik", "Ödenen siparişleri seç");
         vm.ErrorMessage.Should().BeNull();
-        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " + SalesCommandMessages.ManualShipmentIntentChanged);
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. Ödeme formu veya müşteri bilgisi değişti. Kargo durumunu dosyadan kontrol edin.");
         PaymentRows().Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Off_son_okumadan_sonra_donem_degisirse_isaret_ve_bag_yazilmaz(bool enable)
+    {
+        Threshold(1000m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        _bed.Exec("UPDATE SalesSyncState SET ModeSeenAt = 100 WHERE Id = 1");
+        var drawers = new Drawers
+        {
+            Directive = ShipmentDirective.RecipientPays,
+            BeforeDirective = () => _modeReads.AfterNextRead = () =>
+                _bed.Exec("UPDATE SalesSyncState SET Mode = @mode, ModeSeenAt = 200 WHERE Id = 1",
+                    new { mode = enable ? 1 : 0 }),
+        };
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        var before = _bed.Snapshot();
+
+        Assert.False(await vm.SaveAsync());
+        Assert.Equal(200L, _bed.Scalar<long>("SELECT ModeSeenAt FROM SalesSyncState WHERE Id = 1"));
+        Assert.Equal(new[] { "Kargo Ücreti Eksik" }, drawers.Titles);
+        Assert.Equal(!enable, vm.ShowLocalAttachWarning);
+        Assert.Contains("yeniden", vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.Equal(before, _bed.Snapshot());
+        Assert.False(_bed.Customers.GetById(customer)!.RecipientPaysActive);
+        Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Equal(0, PaymentRows());
+    }
+
+    [Fact]
+    public async Task Off_yonerge_acikken_gecici_mod_okuma_hatasi_basarili_kaydi_degistirmez()
+    {
+        Threshold(1000m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        DekontEkleViewModel? vm = null;
+        var drawers = new Drawers
+        {
+            Directive = ShipmentDirective.RecipientPays,
+            BeforeDirective = () =>
+            {
+                _modeReads.FailNext = true;
+                vm!.RefreshManualShipmentContext();
+            },
+        };
+        vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Equal("Kargo Ücreti Eksik", Assert.Single(drawers.Titles));
+        Assert.False(_modeReads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.True(_bed.Customers.GetById(customer)!.RecipientPaysActive);
+        Assert.Equal(1, ShipmentRows());
+        var shipment = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        Assert.NotNull(shipment);
+        Assert.Equal(ShipmentStatus.RecipientPays, _bed.ShipmentRepo.GetById(shipment)!.Status);
+        _modeReads.FailNext = true;
+        vm.RefreshManualShipmentContext();
+        Assert.False(_modeReads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    private DekontEkleViewModel OffForm(string customer, ShipmentService shipments, Drawers drawers) =>
+        new(_bed.Customers, _bed.Sessions, new PaymentMatcherService(_bed.LabelRepo, _bed.Shipping),
+            shipments, _bed.Shipping, NullLogger<DekontEkleViewModel>.Instance, drawers: drawers,
+            editor: SelectedManualShipmentTests.CreateRouter(_bed, _bankState, shipments: shipments))
+        {
+            CustomerPlatform = "tiktok", CustomerUsername = _bed.Customers.GetById(customer)!.Username, AmountText = "150",
+        };
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Off_yazma_islemi_baslatilamazsa_form_ve_girdiler_korunur(bool recipientPays)
+    {
+        Threshold(recipientPays ? 1000m : 100m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        // Okumalar gerçek veritabanına gider. Yalnız kargo yazıcısı kilidi alamaz.
+        var connection = new Mock<IDbConnection>();
+        connection.Setup(c => c.BeginTransaction()).Throws(new Microsoft.Data.Sqlite.SqliteException("Yazma kilidi alınamadı.", 5));
+        var db = new Mock<IDbConnectionFactory>();
+        db.Setup(d => d.Open()).Returns(connection.Object);
+        var shipments = new ShipmentService(new ShipmentRepository(db.Object), _bed.LabelRepo, _bed.Shipping);
+        var drawers = new Drawers { Directive = ShipmentDirective.RecipientPays };
+        var vm = OffForm(customer, shipments, drawers);
+        var before = _bed.Snapshot();
+
+        Assert.False(await vm.SaveAsync());
+        connection.Verify(c => c.BeginTransaction(), Times.Once());
+        connection.Verify(c => c.Dispose(), Times.Once());
+        if (recipientPays) Assert.Equal("Kargo Ücreti Eksik", Assert.Single(drawers.Titles));
+        else Assert.Empty(drawers.Titles);
+        Assert.StartsWith("Kaydetme başarısız", vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.True(vm.CanSave);
+        Assert.Equal("150", vm.AmountText);
+        Assert.Equal(_bed.Customers.GetById(customer)!.Username, vm.CustomerUsername);
+        Assert.Equal(before, _bed.Snapshot());
+        Assert.False(_bed.Customers.GetById(customer)!.RecipientPaysActive);
+        Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
+        Assert.Equal(0, ShipmentRows());
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Off_musteri_isareti_yazilamazsa_form_girdileri_korunur(bool routed)
+    {
+        Threshold(1000m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var username = _bed.Customers.GetById(customer)!.Username;
+        var vm = Vm("150", new Drawers { Directive = ShipmentDirective.RecipientPays }, routed: routed);
+        vm.CustomerUsername = username;
+        _bed.Exec("""
+            CREATE TRIGGER IsaretHatasi BEFORE UPDATE OF RecipientPaysActive ON Customer
+            WHEN NEW.RecipientPaysActive = 1
+            BEGIN SELECT RAISE(ABORT, 'İşaret yazılamadı'); END;
+            """);
+        var before = _bed.Snapshot();
+
+        Assert.False(await vm.SaveAsync());
+        Assert.StartsWith("Kaydetme başarısız", vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.False(vm.IsSaving);
+        Assert.True(vm.CanSave);
+        Assert.Equal(username, vm.CustomerUsername);
+        Assert.Equal("150", vm.AmountText);
+        Assert.Equal(before, _bed.Snapshot());
+        Assert.False(_bed.Customers.GetById(customer)!.RecipientPaysActive);
+        Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
+        Assert.Equal(0, ShipmentRows());
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Off_alici_odemeli_isareti_ve_kargo_ayni_islemde_yazilir(bool failAttach)
+    {
+        Threshold(1000m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var vm = Vm("150", new Drawers { Directive = ShipmentDirective.RecipientPays });
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        var before = _bed.Snapshot();
+        if (failAttach)
+            _bed.Exec("""
+                CREATE TRIGGER BaglamaHatasi BEFORE UPDATE OF ShipmentId ON Label
+                WHEN NEW.ShipmentId IS NOT NULL
+                BEGIN SELECT RAISE(ABORT, 'Bağlama hatası'); END;
+                """);
+
+        Assert.True(await vm.SaveAsync());
+        if (failAttach)
+        {
+            Assert.NotNull(vm.ShipmentWarning);
+            Assert.Equal(before, _bed.Snapshot());
+        }
+        else
+        {
+            Assert.Null(vm.ShipmentWarning);
+            Assert.True(_bed.Customers.GetById(customer)!.RecipientPaysActive);
+            var id = _bed.LabelRepo.GetById(label)!.ShipmentId;
+            Assert.NotNull(id);
+            Assert.Equal(ShipmentStatus.RecipientPays, _bed.ShipmentRepo.GetById(id)!.Status);
+        }
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Theory]
+    [InlineData("aday")]
+    [InlineData("kip")]
+    [InlineData("bildirim")]
+    [InlineData("yönerge")]
+    public async Task Okuma_hatasi_gosterilen_Off_veya_On_donemini_degistirmez(string failure)
+    {
+        var on = failure is "aday" or "bildirim";
+        var drawers = new Drawers();
+        Guid order;
+        string customer;
+        if (on)
+        {
+            var remote = await _bed.RemoteLabelAsync(150m);
+            order = remote.Order;
+            customer = N(remote.Customer);
+            _bed.ModeOn();
+        }
+        else
+        {
+            customer = N(Guid.NewGuid());
+            order = Guid.Parse(_bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m));
+            if (failure == "yönerge")
+            {
+                Threshold(1000m, 60m);
+                var first = true;
+                drawers = new Drawers
+                {
+                    Directive = ShipmentDirective.RecipientPays,
+                    BeforeDirective = () =>
+                    {
+                        _modeReads.FailNext = first;
+                        first = false;
+                    },
+                };
+            }
+        }
+        _bed.Exec("UPDATE SalesSyncState SET ModeSeenAt = 100 WHERE Id = 1");
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        var before = _bed.Snapshot();
+        if (failure == "aday")
+        {
+            _bankState.BeforeRead = () =>
+            {
+                _bankState.BeforeRead = null;
+                throw new InvalidOperationException("Aday okunamadı.");
+            };
+        }
+        else if (failure != "yönerge") _modeReads.FailNext = true;
+
+        if (failure == "bildirim") vm.RefreshManualShipmentContext();
+        else Assert.False(await vm.SaveAsync());
+        Assert.Equal(!on, vm.ShowLocalAttachWarning);
+        Assert.Contains("okunamadı", vm.ErrorMessage);
+        Assert.DoesNotContain("senkronu değişti", vm.ErrorMessage);
+        if (failure == "yönerge") Assert.Equal("Kargo Ücreti Eksik", Assert.Single(drawers.Titles));
+        else Assert.Empty(drawers.Titles);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Equal(before, _bed.Snapshot());
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Null(vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        Assert.NotNull(_bed.LabelRepo.GetById(N(order))!.ShipmentId);
+        if (on)
+        {
+            Assert.Single(drawers.Selections);
+            Assert.Equal(order, Assert.Single(Assert.Single(Server.CommandCalls).Command.Expected!)!.OrderId);
+        }
+        else Assert.Empty(Server.CommandCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task On_moduna_gecis_veya_yeni_On_donemi_secimden_once_yeniden_kaydet_ister(bool openedOn)
+    {
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        if (openedOn) _bed.ModeOn();
+        var drawers = new Drawers();
+        var vm = Vm("150", drawers);
+        Assert.Equal(!openedOn, vm.ShowLocalAttachWarning);
+
+        _bed.ModeOn();
+        if (openedOn) _bed.Exec("UPDATE SalesSyncState SET ModeSeenAt = 200 WHERE Id = 1");
+        var before = _bed.Snapshot();
+        Assert.False(await vm.SaveAsync());
+        Assert.False(vm.ShowLocalAttachWarning);
+        Assert.Contains("yeniden", vm.ErrorMessage);
+        Assert.Empty(drawers.Titles);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Equal(before, _bed.Snapshot());
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Single(drawers.Selections);
+        Assert.Equal(order, Assert.Single(Assert.Single(Server.CommandCalls).Command.Expected!)!.OrderId);
+        Assert.NotNull(Server.Order(order)!.Row.ShipmentId);
+    }
+
+    [Fact]
+    public async Task Acilista_mod_okunamazsa_Off_uyarisi_gorulmeden_yerel_baglama_yapilmaz()
+    {
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        _modeReads.FailNext = true;
+        var vm = Vm("150");
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        Assert.False(vm.ShowLocalAttachWarning);
+        var before = _bed.Snapshot();
+
+        Assert.False(await vm.SaveAsync());
+        Assert.True(vm.ShowLocalAttachWarning);
+        Assert.Contains("yeniden", vm.ErrorMessage);
+        Assert.DoesNotContain("senkronu değişti", vm.ErrorMessage);
+        Assert.Equal(before, _bed.Snapshot());
+        Assert.True(await vm.SaveAsync());
+        Assert.NotNull(_bed.LabelRepo.GetById(label)!.ShipmentId);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Fact]
+    public async Task Off_baglama_sonrasi_ilk_esik_okumasi_hata_verirse_yeniden_kayit_istenmez()
+    {
+        Threshold(100m, 50m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        // Eşleştirme ve form sağlıklı. Bağlama kalıcı olduktan sonra havuzun eşik hesabı kesilir.
+        var reads = new ModeReads(_bed.Db) { FailNext = true };
+        var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(reads), _bed.Settings);
+        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, shipping);
+        var drawers = new Drawers();
+        var vm = OffForm(customer, shipments, drawers);
+
+        Assert.True(await vm.SaveAsync());
+        Assert.False(reads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Siparişler bağlandı. Ücretsiz kargo kararını kargo dosyasından verin.", vm.ShipmentWarning);
+        Assert.Empty(drawers.Titles);
+        Assert.Equal(1, ShipmentRows());
+        var id = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        Assert.NotNull(id);
+        var shipment = _bed.ShipmentRepo.GetById(id)!;
+        Assert.Equal(ShipmentStatus.Pending, shipment.Status);
+        Assert.Equal(150m, shipment.CumulativeAmount);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Fact]
+    public async Task Off_yalniz_iptal_edilmis_etikette_ilk_esik_hatasi_baglama_bildirmez()
+    {
+        Threshold(100m, 50m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        _bed.LabelRepo.MarkCancelled([label], 800, "İptal");
+        var reads = new ModeReads(_bed.Db) { FailNext = true };
+        var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(reads), _bed.Settings);
+        var shipments = new ShipmentService(_bed.ShipmentRepo, _bed.LabelRepo, shipping);
+        var drawers = new Drawers();
+        var vm = OffForm(customer, shipments, drawers);
+
+        Assert.True(await vm.SaveAsync());
+        Assert.False(reads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Kargo durumunu dosyadan kontrol edin.", vm.ShipmentWarning);
+        Assert.Empty(drawers.Titles);
+        Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
+        Assert.Equal(1, ShipmentRows());
+        var shipment = _bed.ShipmentRepo.GetOpenByCustomer(customer)!;
+        Assert.Equal(ShipmentStatus.Pending, shipment.Status);
+        Assert.Equal(0m, shipment.CumulativeAmount);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Theory]
+    [InlineData("çekmece")]
+    [InlineData("kip")]
+    [InlineData("form")]
+    public async Task Off_onceden_baglanmis_etikette_esik_sorunu_yeni_baglama_bildirmez(string failure)
+    {
+        Threshold(100m, 50m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var editor = new LocalShipmentEditor(_bed.Shipments, _bed.Customers);
+        var first = await editor.RunLocalManualShipmentAsync(customer, ShipmentDirective.Normal, null);
+        Assert.True(first.AttachApplied);
+        var id = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        Assert.NotNull(id);
+
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        drawers.BeforeDecision = () =>
+        {
+            if (failure == "çekmece") throw new InvalidOperationException("Eşik sorusu açılamadı.");
+            if (failure == "kip") _modeReads.FailNext = true;
+            if (failure == "form") vm.AmountText = "151";
+        };
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Single(drawers.Thresholds);
+        Assert.False(_modeReads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.DoesNotContain("Siparişler bağlandı", vm.ShipmentWarning);
+        Assert.Contains("dosyadan kontrol edin", vm.ShipmentWarning);
+        Assert.Equal(1, ShipmentRows());
+        Assert.Equal(id, _bed.LabelRepo.GetById(label)!.ShipmentId);
+        var shipment = _bed.ShipmentRepo.GetById(id)!;
+        Assert.Equal(ShipmentStatus.Pending, shipment.Status);
+        Assert.Equal(150m, shipment.CumulativeAmount);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Fact]
+    public async Task Off_baglama_sonrasi_esik_icin_mod_okunamazsa_kayit_basarili_kalir()
+    {
+        Threshold(100m, 50m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var drawers = new Drawers();
+        // Eşleştirme ve bağlama kendi ayarlarını okur. Yalnız sorunun eşik metni için okuma kesilir.
+        var reads = new ModeReads(_bed.Db) { FailNext = true };
+        var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(reads), _bed.Settings);
+        var vm = new DekontEkleViewModel(_bed.Customers, _bed.Sessions,
+            new PaymentMatcherService(_bed.LabelRepo, _bed.Shipping), _bed.Shipments, shipping,
+            NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: _router)
+        {
+            CustomerPlatform = "tiktok", CustomerUsername = _bed.Customers.GetById(customer)!.Username, AmountText = "150",
+        };
+
+        Assert.True(await vm.SaveAsync());
+        Assert.False(reads.FailNext);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Siparişler bağlandı. Ücretsiz kargo kararını kargo dosyasından verin.", vm.ShipmentWarning);
+        Assert.Empty(drawers.Titles);
+        Assert.Equal(1, ShipmentRows());
+        var shipment = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        Assert.NotNull(shipment);
+        Assert.Equal(ShipmentStatus.Pending, _bed.ShipmentRepo.GetById(shipment)!.Status);
+        Assert.Empty(Server.CommandCalls);
+    }
+
+    [Fact]
+    public async Task Off_esik_cekmece_hatasi_kalici_baglamayi_basarisiz_gostermez()
+    {
+        Threshold(100m, 50m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var drawers = new Drawers { BeforeDecision = () => throw new InvalidOperationException("Eşik sorusu açılamadı.") };
+        var vm = Vm("150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Single(drawers.Thresholds);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Siparişler bağlandı. Ücretsiz kargo kararını kargo dosyasından verin.", vm.ShipmentWarning);
+        Assert.Equal(1, ShipmentRows());
+        var id = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        Assert.NotNull(id);
+        Assert.Equal(ShipmentStatus.Pending, _bed.ShipmentRepo.GetById(id)!.Status);
+        Assert.Empty(Server.CommandCalls);
     }
 
     [Fact]
@@ -401,7 +1023,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var shipmentId = _bed.LabelRepo.GetById(label)!.ShipmentId;
         shipmentId.Should().NotBeNull();
         _bed.ShipmentRepo.GetById(shipmentId!)!.Status.Should().Be(ShipmentStatus.Pending);
-        vm.ShipmentWarning.Should().Contain("Satış senkronu");
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.");
         PaymentRows().Should().Be(0);
     }
 
@@ -562,6 +1184,32 @@ public sealed class DekontShipmentCommandTests : IDisposable
         _bed.Customers.GetById(N(customer))!.RecipientPaysActive.Should().BeFalse();
         vm.ShipmentWarning.Should().BeNull();
         vm.CanSave.Should().BeTrue("form yeniden kaydedilebilir");
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(404)]
+    [InlineData(500)]
+    public async Task On_baglama_sonrasi_esik_karari_hatasinda_yalniz_dosya_kontrolu_onerilir(int status)
+    {
+        Threshold(100m, 50m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers
+        {
+            Decision = ShipmentDecision.ShipNow,
+            BeforeDecision = () => Server.EnqueueStatus(FakeSalesServer.Commands, status),
+        };
+        var vm = Vm("150", drawers);
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("Siparişler bağlandı. Kargo kararının sonucunu kargo dosyasından kontrol edin.", vm.ShipmentWarning);
+        Assert.Single(drawers.Thresholds);
+        Assert.Equal(new[] { "attach-shipment", "shipment-decision" }, Server.CommandCalls.Select(c => c.Command.Kind));
+        var shipment = Assert.IsType<Guid>(Server.Order(order)!.Row.ShipmentId);
+        Assert.Equal("pending", Server.Shipment(shipment)!.Row.Status);
+        Assert.Equal(N(shipment), _bed.LabelRepo.GetById(N(order))!.ShipmentId);
     }
 
     [Fact]
@@ -891,6 +1539,37 @@ public sealed class DekontShipmentCommandTests : IDisposable
         ShipmentRows().Should().Be(0);
         log.Warnings.Should().BeEmpty();
         _bed.Connectivity.IsOnline.Should().BeFalse("komutun ağ hatası bağlantı ölçüsüne işlendi");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Kayip_yanit_uyarisi_girdi_degisene_veya_yeni_kayda_kadar_korunur(bool edit)
+    {
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var vm = Vm("150");
+        Server.LoseNextResponse(FakeSalesServer.Commands);
+
+        Assert.False(await vm.SaveAsync());
+        Assert.NotNull(Server.Order(order)!.Row.ShipmentId);
+        var warning = SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.ManualShipmentUnconfirmed);
+        Assert.Equal(warning, vm.ErrorMessage);
+        _modeReads.FailNext = true;
+        vm.RefreshManualShipmentContext();
+        Assert.False(_modeReads.FailNext);
+        Assert.Equal(warning, vm.ErrorMessage);
+
+        _modeReads.FailNext = true;
+        if (edit)
+        {
+            vm.AmountText = "151";
+            vm.RefreshManualShipmentContext();
+        }
+        else Assert.False(await vm.SaveAsync());
+        Assert.False(_modeReads.FailNext);
+        Assert.Equal(SalesCommandMessages.ManualShipmentModeUnreadable, vm.ErrorMessage);
+        Assert.Single(Server.CommandCalls);
     }
 
     [Fact]

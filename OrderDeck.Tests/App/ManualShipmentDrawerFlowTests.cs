@@ -12,7 +12,9 @@ using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.App.Views.Shell;
 using OrderDeck.Core.Payments;
+using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing.Api.Models;
+using OrderDeck.Licensing.Storage;
 using OrderDeck.Tests.Sync;
 
 namespace OrderDeck.Tests.App;
@@ -252,14 +254,15 @@ public sealed class ManualShipmentDrawerFlowTests
     }
 
     [Theory]
-    [InlineData(false, "sekme")]
-    [InlineData(true, "sekme")]
-    [InlineData(false, "düzenleme")]
-    [InlineData(true, "düzenleme")]
-    [InlineData(false, "kapanış")]
-    [InlineData(true, "kapanış")]
+    [InlineData(false, "sekme", false)]
+    [InlineData(true, "sekme", false)]
+    [InlineData(false, "düzenleme", false)]
+    [InlineData(true, "düzenleme", false)]
+    [InlineData(true, "düzenleme", true)]
+    [InlineData(false, "kapanış", false)]
+    [InlineData(true, "kapanış", false)]
     public Task Gec_gelen_normal_baglama_sonucu_geri_donulen_formu_kapatmaz_ve_satir_ici_hata_birakmaz(
-        bool loseReply, string action) =>
+        bool loseReply, string action, bool modeReadFails) =>
         WithSelection(flow =>
         {
             var vm = flow.Payments.ManualEntry;
@@ -289,16 +292,32 @@ public sealed class ManualShipmentDrawerFlowTests
                 }
                 Assert.Null(flow.Shell.SalesPushWarning);
                 if (loseReply) server.LoseNextResponse(FakeSalesServer.Commands);
+                if (modeReadFails)
+                {
+                    // Yanıtın kapsam denetiminden sonraki form yenilemesinde kip okunamasın.
+                    flow.State.BeforeRead = () =>
+                    {
+                        flow.State.BeforeRead = null;
+                        flow.ModeReads.FailNext = true;
+                    };
+                }
             }
             finally { reply.Release(); }
 
             Assert.True(WpfWait.Until(() => !vm.IsSaving));
             ThemeTestHost.Pump();
+            Assert.Null(flow.State.BeforeRead);
+            Assert.False(flow.ModeReads.FailNext);
             if (action != "kapanış")
             {
                 Assert.Same(flow.Owner, flow.Stack.Top);
                 Assert.False(flow.Opening.IsCompleted);
                 Assert.Equal(action == "düzenleme" ? "211" : "210", vm.AmountText);
+                // Sonuç şeride teslim edildikten sonraki satış turunda kip okunamıyor.
+                Assert.Null(vm.ErrorMessage);
+                flow.ModeReads.FailNext = true;
+                flow.State.Publish(flow.State.CurrentBankState);
+                Assert.False(flow.ModeReads.FailNext);
             }
             Assert.Null(vm.ErrorMessage);
             Assert.Equal(loseReply ? UnconfirmedWarning : "Siparişler bağlandı. Kargo durumunu dosyadan kontrol edin.",
@@ -779,11 +798,118 @@ public sealed class ManualShipmentDrawerFlowTests
         }, threshold: 100m);
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public Task Kapsam_kaybinda_acik_kargo_sorusu_iptal_edilir_gec_cevap_komut_gondermez(bool threshold, bool covered) =>
+    [InlineData("Kargo Beklesin")]
+    [InlineData("Alıcı Ödemeli")]
+    public Task On_yonerge_uygulandiktan_sonra_kapsam_kaybolursa_yeniden_kayit_onerilmez(string directive) =>
+        WithSelection(flow =>
+        {
+            var vm = flow.Payments.ManualEntry;
+            flow.Selector.Closed += _ => flow.State.Publish(null);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.True(flow.Owner.Completion.Result);
+            Assert.Null(vm.ErrorMessage);
+            Assert.Equal("Siparişler bağlandı. Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.",
+                flow.Shell.SalesPushWarning);
+            var server = flow.Bed.Server;
+            Assert.Equal(new[] { SalesCommandKinds.AttachShipment, SalesCommandKinds.ShipmentDecision },
+                server.CommandCalls.Select(call => call.Command.Kind));
+            var shipment = Assert.IsType<Guid>(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Equal(directive == "Alıcı Ödemeli" ? "recipientpays" : "held", server.Shipment(shipment)!.Row.Status);
+            Assert.Empty(flow.Stack.Items);
+        }, directive);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Alıcı Ödemeli")]
+    public Task Ortulu_baglamada_gecici_mod_okuma_hatasi_basariyi_kabuk_uyarisina_cevirmez(string? directive) =>
+        WithSelection(flow =>
+        {
+            var vm = flow.Payments.ManualEntry;
+            var server = flow.Bed.Server;
+            var reply = server.Hold(FakeSalesServer.SalesCommands);
+            Task<bool> cover;
+            try
+            {
+                Click(flow.Attach);
+                Assert.True(WpfWait.Until(() => reply.Arrived.IsCompleted));
+                cover = flow.Stack.ShowAsync("Müşteriler", _ => new Grid());
+                flow.ModeReads.FailNext = true;
+                flow.State.Publish(flow.State.CurrentBankState);
+                Assert.False(flow.ModeReads.FailNext);
+                Assert.False(flow.Selector.Completion.IsCompleted);
+                Assert.Equal(directive is null, flow.Selector.CanClose);
+            }
+            finally { reply.Release(); }
+
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.True(flow.Owner.Completion.Result);
+            Assert.False(cover.IsCompleted);
+            Assert.Null(vm.ErrorMessage);
+            Assert.Null(vm.ShipmentWarning);
+            Assert.Null(flow.Shell.SalesPushWarning);
+            Assert.NotNull(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Equal(directive is null ? 1 : 2, server.CommandCalls.Count);
+            Assert.True(flow.Stack.CloseTop());
+            Assert.Empty(flow.Stack.Items);
+            Assert.Null(flow.Shell.SalesPushWarning);
+        }, directive);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task Yonerge_sorusunda_suren_mod_okuma_hatasi_yalniz_bir_yerde_gosterilir(bool covered) =>
+        WithSelection(flow =>
+        {
+            var vm = flow.Payments.ManualEntry;
+            Assert.True(flow.Stack.CloseTop());
+            Assert.True(WpfWait.Until(() => !vm.IsSaving));
+            vm.AmountText = "150";
+            Click(FindButton(flow.Form, "Kaydet"));
+            var question = flow.Stack.Top!;
+            Assert.IsType<ShipmentDirectiveDrawer>(question.Content);
+            var cover = covered ? flow.Stack.ShowAsync("Müşteriler", _ => new Grid()) : null;
+
+            flow.ModeReads.Unavailable = true;
+            flow.State.Publish(flow.State.CurrentBankState);
+            Assert.True(question.Completion.IsCompletedSuccessfully);
+            Assert.False(question.Completion.Result);
+            Assert.True(WpfWait.Until(() => !vm.IsSaving));
+
+            const string reason = SalesCommandMessages.ManualShipmentModeUnreadable;
+            Assert.Equal(covered ? "Siparişler bağlanmadı. " + reason : null, flow.Shell.SalesPushWarning);
+            Assert.Equal(covered ? null : reason, vm.ErrorMessage);
+            // Aynı hata kayıt bittikten sonraki bildirimde de sürüyor.
+            flow.State.Publish(flow.State.CurrentBankState);
+            flow.ModeReads.Unavailable = false;
+            Assert.Equal(covered ? "Siparişler bağlanmadı. " + reason : null, flow.Shell.SalesPushWarning);
+            Assert.Equal(covered ? null : reason, vm.ErrorMessage);
+            if (covered)
+            {
+                Assert.False(cover!.IsCompleted);
+                flow.Shell.DismissSalesPushWarningCommand.Execute(null);
+                Assert.True(flow.Stack.CloseTop());
+                ThemeTestHost.Pump();
+                Assert.Null(vm.ErrorMessage);
+            }
+            Assert.Same(flow.Owner, Assert.Single(flow.Stack.Items));
+            Assert.Empty(flow.Bed.Server.CommandCalls);
+            Assert.True(flow.Stack.CloseTop());
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Null(flow.Shell.SalesPushWarning);
+        });
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public Task Kapsam_kaybinda_acik_kargo_sorusu_iptal_edilir_gec_cevap_komut_gondermez(
+        bool threshold, bool covered, bool modeReadFails) =>
         WithSelection(flow =>
         {
             var vm = flow.Payments.ManualEntry;
@@ -808,7 +934,18 @@ public sealed class ManualShipmentDrawerFlowTests
             var cover = covered ? flow.Stack.ShowAsync("Müşteriler", _ => new Grid()) : null;
             var top = flow.Stack.Top;
             var scope = flow.State.CurrentBankState;
+            if (modeReadFails)
+            {
+                // Kapsam ayrıca doğrulanabiliyorsa tek okumadaki hata soruyu iptal etmez.
+                flow.ModeReads.FailNext = true;
+                flow.State.Publish(scope);
+                Assert.False(flow.ModeReads.FailNext);
+                Assert.False(question.Completion.IsCompleted);
+                Assert.Null(vm.ErrorMessage);
+            }
+            flow.ModeReads.FailNext = modeReadFails;
             flow.State.Publish(null);
+            Assert.False(flow.ModeReads.FailNext);
             Assert.True(question.Completion.IsCompletedSuccessfully);
             Assert.False(question.Completion.Result);
             // Hesap geri gelse ve eski tıklama kuyruğa girmiş olsa bile cevap geçersizdir.
@@ -847,6 +984,242 @@ public sealed class ManualShipmentDrawerFlowTests
             Assert.Empty(flow.Stack.Items);
             Assert.Null(flow.Shell.SalesPushWarning);
         }, threshold: threshold ? 100m : 1000m);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void On_acilan_form_Off_gecisinde_ilk_kaydette_toplu_baglamaz(bool feedNotified)
+    {
+        using var bed = new SalesEditTestBed();
+        var customer = Guid.NewGuid().ToString("N");
+        var session = bed.LocalSession(ended: false);
+        var first = bed.LocalLabel(session, customer, 150m);
+        var second = bed.LocalLabel(session, customer, 100m);
+        bed.ModeOn();
+        var state = new SelectedManualShipmentTests.BankState
+        {
+            CurrentBankState = SelectedManualShipmentTests.Observe(bed),
+        };
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var stack = new DrawerStack();
+            var vm = new DekontEkleViewModel(bed.Customers, bed.Sessions,
+                new PaymentMatcherService(bed.LabelRepo, bed.Shipping), bed.Shipments, bed.Shipping,
+                NullLogger<DekontEkleViewModel>.Instance, drawers: stack,
+                editor: SelectedManualShipmentTests.CreateRouter(bed, state))
+            {
+                CustomerPlatform = "tiktok", CustomerUsername = bed.Customers.GetById(customer)!.Username,
+                AmountText = "150",
+            };
+            using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: state,
+                gelenOdemelerFactory: _ => new GelenOdemelerViewModel(vm));
+            var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var view = Assert.IsType<GelenOdemelerDrawer>(stack.Top!.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = stack }, 400, 740);
+            try
+            {
+                var manual = Assert.IsType<TabItem>(view.FindName("ManualEntryTab"));
+                manual.IsSelected = true;
+                var form = Assert.IsType<DekontEkleDrawer>(manual.Content);
+                ThemeTestHost.Pump();
+                var warning = Assert.Single(VisualChildren<TextBlock>(form),
+                    text => text.Text == "Mod kapalı: müşterinin bütün ödenmemiş siparişleri bağlanır.");
+                var save = FindButton(form, "Kaydet");
+                Assert.False(warning.IsVisible);
+                // Banka bildirimi, yerel kapatma turundan önce işlendi.
+                state.Publish(null);
+                ThemeTestHost.Pump();
+                Assert.False(warning.IsVisible);
+                Assert.False(new SalesFeedRepository(bed.Db).ApplyModeOff(200, bed.Envelope.ReplicaId!.Value).Busy);
+                if (feedNotified)
+                {
+                    harness.Vm.ApplySalesChanged(new SalesChangedEventArgs([], [], []));
+                    Assert.True(WpfWait.Until(() => warning.IsVisible));
+                }
+
+                var before = bed.Snapshot();
+                Click(save);
+                Assert.True(WpfWait.Until(() => !vm.IsSaving));
+                Assert.False(opening.IsCompleted);
+                Assert.Same(view, Assert.Single(stack.Items).Content);
+                Assert.True(WpfWait.Until(() => warning.IsVisible));
+                Assert.Contains("yeniden", vm.ErrorMessage);
+                Assert.Equal(before, bed.Snapshot());
+                Assert.Null(bed.LabelRepo.GetById(first)!.ShipmentId);
+                Assert.Null(bed.LabelRepo.GetById(second)!.ShipmentId);
+
+                Click(save);
+                Assert.True(WpfWait.Until(() => opening.IsCompletedSuccessfully));
+                var shipment = bed.LabelRepo.GetById(first)!.ShipmentId;
+                Assert.NotNull(shipment);
+                Assert.Equal(shipment, bed.LabelRepo.GetById(second)!.ShipmentId);
+                Assert.Equal(0, bed.Scalar<int>("SELECT COUNT(*) FROM Payment"));
+                Assert.Empty(bed.Server.CommandCalls);
+                Assert.Null(harness.Vm.SalesPushWarning);
+            }
+            finally { window.Close(); }
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Secici_acikken_mod_kapanirsa_secim_atilir_ve_form_yenilenir(bool feedNotified) =>
+        WithSelection(flow =>
+        {
+            var bed = flow.Bed;
+            var customer = SalesEditTestBed.N(flow.Customer);
+            var session = bed.LocalSession(ended: false);
+            var label = bed.LocalLabel(session, customer, 100m);
+            Assert.False(new SalesFeedRepository(bed.Db).ApplyModeOff(200, bed.Envelope.ReplicaId!.Value).Busy);
+            if (feedNotified) flow.Shell.ApplySalesChanged(new SalesChangedEventArgs([], [], []));
+            else Click(flow.Attach);
+
+            var vm = flow.Payments.ManualEntry;
+            Assert.True(WpfWait.Until(() => !vm.IsSaving));
+            Assert.Same(flow.Owner, Assert.Single(flow.Stack.Items));
+            Assert.True(vm.ShowLocalAttachWarning);
+            Assert.Contains("bütün ödenmemiş siparişlerini", vm.ErrorMessage);
+            Assert.Null(bed.LabelRepo.GetById(label)!.ShipmentId);
+            Assert.Empty(bed.Server.CommandCalls);
+
+            Click(FindButton(flow.Form, "Kaydet"));
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.NotNull(bed.LabelRepo.GetById(label)!.ShipmentId);
+            Assert.Empty(bed.Server.CommandCalls);
+            Assert.Null(flow.Shell.SalesPushWarning);
+        });
+
+    [Theory]
+    [InlineData("alıcı öder", 60, 40)]
+    [InlineData("bildirim", 60, 40)]
+    [InlineData("ücret", 100, 40)]
+    [InlineData("eşik", 60, 60)]
+    [InlineData("oturum yenileme", 60, 40)]
+    [InlineData("son kapsam okuması", 60, 40)]
+    public Task Ucret_hesabi_degisen_secim_yeniden_onaylanmadan_baglanmaz(
+        string change, int fee, int shortBy) =>
+        WithSelection(flow =>
+        {
+            var bed = flow.Bed;
+            var server = bed.Server;
+            var first = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.True(first.AreAllSelected);
+            Assert.True(first.Difference >= 0m);
+            void ClearFlag() => bed.Customers.SetRecipientPaysActive(SalesEditTestBed.N(flow.Customer), false);
+            var retry = change == "oturum yenileme";
+            var duringScope = change == "son kapsam okuması";
+            if (retry || duringScope)
+            {
+                server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
+                {
+                    canSuggestSelection = true,
+                    orders = new[] { new { orderId = flow.Order, version = server.Order(flow.Order)!.Version,
+                        sessionId = flow.Session, paidRequest = false } },
+                }));
+            }
+            if (duringScope)
+            {
+                // UI denetimleri bittikten sonra, gönderim iş parçacığındaki kapsam okumasının içinde değişsin.
+                var dispatcher = flow.Selection.Dispatcher;
+                flow.State.BeforeRead = () =>
+                {
+                    if (dispatcher.CheckAccess()) return;
+                    flow.State.BeforeRead = null;
+                    ClearFlag();
+                };
+            }
+            else if (retry)
+            {
+                server.EnqueueStatus(FakeSalesServer.Commands, 401);
+                var scope = flow.State.CurrentBankState!;
+                var auth = new AuthRecord(scope.AccountId, "", "", Guid.NewGuid().ToString("N"),
+                    DateTimeOffset.UtcNow.AddHours(1));
+                bed.Api.GetBankAuthSnapshot = () => (auth, scope.AuthGeneration);
+                bed.Api.StartBankRetry = (generation, send) => generation == scope.AuthGeneration ? send(auth) : null;
+                bed.Api.OnSessionUnauthorized = (_, _, _) =>
+                {
+                    ClearFlag();
+                    auth = auth with { Token = Guid.NewGuid().ToString("N") };
+                    return Task.FromResult<string?>(auth.Token);
+                };
+            }
+            else if (change is "alıcı öder" or "bildirim") ClearFlag();
+            else bed.LicenseShipping(1000m, fee, version: 2);
+
+            if (change == "bildirim") flow.State.Publish(flow.State.CurrentBankState);
+            else Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Selection.DataContext is ShipmentOrderSelectionViewModel { IsStale: true }
+                || !flow.Payments.ManualEntry.IsSaving));
+            Assert.Same(flow.Selector, flow.Stack.Top);
+            var refreshed = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.NotSame(first, refreshed);
+            if (duringScope) Assert.Null(flow.State.BeforeRead);
+            Assert.Null(refreshed.PreMarkNotice);
+            Assert.Equal((decimal)shortBy, refreshed.ShortBy);
+            Assert.False(refreshed.CanSubmit);
+            Assert.False(Assert.Single(Assert.Single(refreshed.Groups).Products).IsSelected);
+            Assert.Equal(retry ? 1 : 0, server.CommandCalls.Count);
+            Assert.Null(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Null(bed.LabelRepo.GetById(SalesEditTestBed.N(flow.Order))!.ShipmentId);
+            Assert.Empty(bed.Pending.List());
+
+            Click(Assert.IsType<Button>(flow.Selection.FindName("SelectAllButton")));
+            Assert.Equal((decimal)fee, refreshed.ShippingFee);
+            Assert.Equal(-(decimal)shortBy, refreshed.Difference);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Equal(retry ? 2 : 1, server.CommandCalls.Count);
+            Assert.Equal(flow.Order, Assert.Single(server.CommandCalls.Last().Command.Expected!)!.OrderId);
+            Assert.NotNull(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Empty(server.Faults);
+            Assert.Null(flow.Shell.SalesPushWarning);
+        }, proof: true, threshold: change == "eşik" ? 100m : 1000m,
+            recipientPays: change is "alıcı öder" or "bildirim" or "oturum yenileme" or "son kapsam okuması");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Ortulu_secicide_ucret_bildirimi_listeyi_hemen_yeniler(bool page) =>
+        WithSelection(flow =>
+        {
+            var first = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.True(first.AreAllSelected);
+            var reads = flow.Bed.Server.SalesRequestCount;
+            Task cover = page
+                ? flow.Shell.Pages!.ShowAsync("history", "Yayın Geçmişi", _ => new Grid())
+                : flow.Stack.ShowAsync("Müşteriler", _ => new Grid());
+            var top = flow.Stack.Top;
+            flow.Bed.Customers.SetRecipientPaysActive(SalesEditTestBed.N(flow.Customer), false);
+            flow.State.Publish(flow.State.CurrentBankState);
+
+            Assert.True(WpfWait.Until(() => flow.Selection.DataContext is ShipmentOrderSelectionViewModel { IsStale: true }));
+            var current = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.False(cover.IsCompleted);
+            Assert.Same(top, flow.Stack.Top);
+            Assert.False(flow.Selector.Completion.IsCompleted);
+            Assert.True(flow.Payments.ManualEntry.IsSaving);
+            Assert.Null(current.PreMarkNotice);
+            Assert.False(current.CanSubmit);
+            Assert.False(Assert.Single(Assert.Single(current.Groups).Products).IsSelected);
+            Assert.Equal(40m, current.ShortBy);
+            Assert.Equal(reads, flow.Bed.Server.SalesRequestCount);
+            Assert.Empty(flow.Bed.Server.CommandCalls);
+            Assert.Null(flow.Shell.SalesPushWarning);
+
+            Assert.True(page ? flow.Shell.Pages!.Back() : flow.Stack.CloseTop());
+            Assert.Same(flow.Selector, flow.Stack.Top);
+            Assert.Same(current, flow.Selection.DataContext);
+            Click(Assert.IsType<Button>(flow.Selection.FindName("SelectAllButton")));
+            Assert.Equal(60m, current.ShippingFee);
+            Assert.Equal(-40m, current.Difference);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Equal(flow.Order, Assert.Single(Assert.Single(flow.Bed.Server.CommandCalls).Command.Expected!)!.OrderId);
+            Assert.Null(flow.Shell.SalesPushWarning);
+        }, proof: true, recipientPays: true);
 
     [Fact]
     public Task Yenilenen_acik_seciciden_vazgecince_kabuk_uyarilmaz() =>
@@ -930,7 +1303,8 @@ public sealed class ManualShipmentDrawerFlowTests
 
     private sealed record SelectionFlow(SalesEditTestBed Bed, Guid Customer, Guid Order, DrawerStack Stack,
         DrawerHost Host, MainShellViewModel Shell, Task Opening, Drawer Owner, Drawer Selector, GelenOdemelerDrawer View,
-        DekontEkleDrawer Form, SelectedManualShipmentTests.BankState State, Guid Session)
+        DekontEkleDrawer Form, SelectedManualShipmentTests.BankState State, Guid Session,
+        DekontShipmentCommandTests.ModeReads ModeReads)
     {
         public GelenOdemelerViewModel Payments => (GelenOdemelerViewModel)View.DataContext;
         public ShipmentOrderSelectionDrawer Selection => Assert.IsType<ShipmentOrderSelectionDrawer>(Selector.Content);
@@ -939,7 +1313,7 @@ public sealed class ManualShipmentDrawerFlowTests
 
     private static async Task WithSelection(Action<SelectionFlow> check, string? directive = null,
         bool showTransfers = true, bool withParent = false, bool proof = false, decimal threshold = 1000m,
-        Action<SalesEditTestBed, Guid>? seed = null)
+        Action<SalesEditTestBed, Guid>? seed = null, bool recipientPays = false)
     {
         using var bed = new SalesEditTestBed();
         bed.LicenseShipping(threshold, fee: 60m);
@@ -950,6 +1324,7 @@ public sealed class ManualShipmentDrawerFlowTests
         seed?.Invoke(bed, session);
         await bed.PullAsync();
         bed.ModeOn();
+        if (recipientPays) bed.Customers.SetRecipientPaysActive(SalesEditTestBed.N(customer), true);
         var state = new SelectedManualShipmentTests.BankState
         {
             CurrentBankState = SelectedManualShipmentTests.Observe(bed) with
@@ -958,7 +1333,8 @@ public sealed class ManualShipmentDrawerFlowTests
                 SupportsManualShipmentCandidateProof = proof,
             },
         };
-        var router = SelectedManualShipmentTests.CreateRouter(bed, state);
+        var modeReads = new DekontShipmentCommandTests.ModeReads(bed.Db);
+        var router = SelectedManualShipmentTests.CreateRouter(bed, state, modeReads);
         if (proof)
             bed.Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
             {
@@ -976,7 +1352,7 @@ public sealed class ManualShipmentDrawerFlowTests
                 NullLogger<DekontEkleViewModel>.Instance, drawers: stack, editor: router)
             {
                 CustomerPlatform = "tiktok", CustomerUsername = username,
-                AmountText = directive is null && threshold > 150m ? "210" : "150",
+                AmountText = recipientPays ? "170" : directive is null && threshold > 150m ? "210" : "150",
             };
             using var harness = MainShellTestHarness.Build(drawers: stack, pages: new PageStack(), bankStateSource: state,
                 gelenOdemelerFactory: _ => new GelenOdemelerViewModel(vm));
@@ -1000,7 +1376,7 @@ public sealed class ManualShipmentDrawerFlowTests
                     Assert.True(Assert.IsType<ShipmentOrderSelectionViewModel>(selection.DataContext).AreAllSelected);
                 else Click(Assert.IsType<Button>(selection.FindName("SelectAllButton")));
                 check(new SelectionFlow(bed, customer, order, stack, host, harness.Vm, opening, owner, stack.Top!, view, form,
-                    state, session));
+                    state, session, modeReads));
             }
             finally { window.Close(); }
         });
@@ -1082,7 +1458,7 @@ public sealed class ManualShipmentDrawerFlowTests
                     Assert.Equal(failDecision ? "pending" : "recipientpays", bed.Server.Shipment(shipment)!.Row.Status);
                     Assert.Equal(!failDecision, bed.Customers.GetById(SalesEditTestBed.N(customer))!.RecipientPaysActive);
                     var expected = failDecision
-                        ? "Siparişler bağlandı. " + SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Failed)
+                        ? "Siparişler bağlandı. Kargo kararının sonucunu kargo dosyasından kontrol edin."
                         : null;
                     Assert.Equal(expected, flow.Shell.SalesPushWarning);
                 }
@@ -1365,7 +1741,12 @@ public sealed class ManualShipmentDrawerFlowTests
                     var initial = Assert.IsType<ShipmentOrderSelectionViewModel>(selector.DataContext);
                     Assert.Equal(60m, initial.ShippingFee);
                     Assert.Equal(0m, initial.Difference);
-                    bed.Customers.SetRecipientPaysActive(SalesEditTestBed.N(customer), true);
+                    // İlk komut yola çıktıktan sonra değişsin: sunucunun 409 yanıtıyla yenilenen listeyi sınıyoruz.
+                    bed.Server.DuringPush = endpoint =>
+                    {
+                        if (endpoint == FakeSalesServer.SalesCommands && bed.Server.CommandCalls.Count == 1)
+                            bed.Customers.SetRecipientPaysActive(SalesEditTestBed.N(customer), true);
+                    };
                 }
                 var reads = bed.Server.SalesRequestCount;
                 bed.Server.MutateOrder(order, previous => previous with { Price = 145m });

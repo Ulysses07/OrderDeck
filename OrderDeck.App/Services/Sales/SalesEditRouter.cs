@@ -108,7 +108,7 @@ public sealed class SalesEditRouter : ILabelEditor
         _customers = customers;
         _bankState = bankState;
         _pendingCommands = pendingCommands;
-        _localShipments = new LocalShipmentEditor(shipments);
+        _localShipments = new LocalShipmentEditor(shipments, customers);
         _lastFeedSyncAt = lastFeedSyncAt;
         _log = log;
     }
@@ -1147,15 +1147,30 @@ public sealed class SalesEditRouter : ILabelEditor
     private const string ManualShipmentProofUnavailable =
         "Sipariş adayları sunucudan doğrulanamadı. Bağlantıyı kontrol edip yeniden kaydedin.";
 
+    public (bool IsModeOn, long? ModeSeenAt) GetManualShipmentMode()
+    {
+        var state = _state.Get();
+        return (state.Mode != 0, state.ModeSeenAt);
+    }
+
     public ManualShipmentSelection GetManualShipmentCandidates(string customerId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
+        (bool IsModeOn, long? ModeSeenAt) mode;
+        try { mode = GetManualShipmentMode(); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Elle gir satış senkronu kipi okunamadı ({ErrorType})", ex.GetType().Name);
+            return new(true, SalesCommandMessages.ManualShipmentModeUnreadable, []) { ModeReadFailed = true };
+        }
+        if (!mode.IsModeOn) return new(false, null, []) { ModeSeenAt = mode.ModeSeenAt };
+
         try
         {
-            var mode = _state.Get();
-            if (mode.Mode == 0) return new(false, null, []);
-            if (_connectivity.UnavailableReason is { } unavailable) return new(true, unavailable, []);
-            if (CurrentShipmentSubsetScope() is not { } scope) return new(true, ShipmentSubsetUnavailable, []);
+            if (_connectivity.UnavailableReason is { } unavailable)
+                return new(true, unavailable, []) { ModeSeenAt = mode.ModeSeenAt };
+            if (CurrentShipmentSubsetScope() is not { } scope)
+                return new(true, ShipmentSubsetUnavailable, []) { ModeSeenAt = mode.ModeSeenAt };
 
             var customer = _customers.ResolveId(customerId);
             var labels = _labelRepo.GetUnattachedByCustomer(customer);
@@ -1171,18 +1186,30 @@ public sealed class SalesEditRouter : ILabelEditor
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Elle gir kargo adayları okunamadı ({ErrorType})", ex.GetType().Name);
-            return new(true, SalesCommandMessages.NotReady, []);
+            return new(true, "Sipariş adayları okunamadı. Yeniden Kaydet'e basın.", []) { ModeSeenAt = mode.ModeSeenAt };
         }
     }
 
     public Task<SalesShipmentStepResult> RunLocalManualShipmentAsync(
-        string customerId, ShipmentDirective directive, CancellationToken ct = default)
+        string customerId, ShipmentDirective directive, long? modeSeenAt, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
         ct.ThrowIfCancellationRequested();
-        return ReadManualShipmentMode() == 0
-            ? _localShipments.RunDekontShipmentStepAsync(customerId, directive, ct)
-            : Task.FromResult(SalesShipmentStepResult.Skipped(ManualShipmentScopeChanged));
+        LocalShipmentRejection? CheckMode(DbWrite write)
+        {
+            SalesSyncStateRow mode;
+            try { mode = _state.Get(write); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogWarning("Elle gir satış senkronu kipi okunamadı ({ErrorType})", ex.GetType().Name);
+                return new LocalShipmentRejection(SalesCommandMessages.ManualShipmentModeUnreadable);
+            }
+            if (mode.Mode != 0 || mode.ModeSeenAt != modeSeenAt)
+                return new LocalShipmentRejection(ManualShipmentScopeChanged, (mode.Mode != 0, mode.ModeSeenAt));
+            return null;
+        }
+
+        return Task.FromResult(_localShipments.AttachManualShipment(customerId, directive, CheckMode));
     }
 
     public async Task<ManualShipmentSelection> VerifyManualShipmentCandidatesAsync(
@@ -1236,7 +1263,8 @@ public sealed class SalesEditRouter : ILabelEditor
 
     public async Task<SalesShipmentStepResult> RunSelectedManualShipmentAsync(
         string customerId, ShipmentDirective directive, ManualShipmentSelection selection,
-        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null)
+        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null,
+        Func<bool>? attachmentIsCurrent = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(customerId);
         ArgumentNullException.ThrowIfNull(selection);
@@ -1263,8 +1291,12 @@ public sealed class SalesEditRouter : ILabelEditor
             return SalesShipmentStepResult.Skipped("Bu seçim zaten gönderildi. Siparişleri yeniden seçin.");
 
         var intent = _commands.PrepareSelectedShipment(customer, selected);
+        // Bağlamaya özgü denetim formu, kişiyi ve ücreti tek kişi okumasıyla sınar.
+        // Sonraki yönergede yalnız genel niyet denetimi geçerlidir.
         var outcome = await _commands.SendGuardedAsync(intent, ScopeProblem, scope.AuthGeneration, ct,
-            () => SelectedShipmentRowsAreCurrent(selected, frozen), intentIsCurrent).ConfigureAwait(false);
+            () => SelectedShipmentRowsAreCurrent(selected, frozen),
+            intentIsCurrent: attachmentIsCurrent is null ? intentIsCurrent : null,
+            attachmentIsCurrent: attachmentIsCurrent).ConfigureAwait(false);
         if (outcome.Status != SalesCommandStatus.Stale || outcome.Problem is not null)
             _connectivity.Report(outcome.Status);
 
@@ -1279,10 +1311,12 @@ public sealed class SalesEditRouter : ILabelEditor
 
         try
         {
+            string? DecisionScopeProblem(Guid licenseId, Guid replicaId) =>
+                SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId, afterAttachment: true);
             return await CompleteShipmentStepAsync(outcome, directive, new HashSet<string>(outcome.LabelIds), ct,
-                new SelectedShipmentGuard(ScopeProblem, scope.AuthGeneration, intentIsCurrent)).ConfigureAwait(false);
+                new SelectedShipmentGuard(DecisionScopeProblem, scope.AuthGeneration, intentIsCurrent)).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && outcome.Result is { ShipmentId: not null, Changed.Count: > 0 })
+        catch (Exception ex) when (outcome.Result is { ShipmentId: not null, Changed.Count: > 0 })
         {
             _log.LogWarning("Bağlama sonrası kargo adımı tamamlanamadı: {CommandId}, {ErrorType}",
                 intent.CommandId, ex.GetType().Name);
@@ -1306,10 +1340,10 @@ public sealed class SalesEditRouter : ILabelEditor
         ArgumentNullException.ThrowIfNull(shownShipment);
         ct.ThrowIfCancellationRequested();
         if (selection.Scope is not { } scope)
-            return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, ManualShipmentScopeChanged, []));
+            return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.AttachedScopeChanged, []));
 
         string? ScopeProblem(Guid licenseId, Guid replicaId) =>
-            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId);
+            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId, afterAttachment: true);
 
         if (ScopeProblem(scope.LicenseId, scope.ReplicaId) is { } blocked)
             return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, blocked, []));
@@ -1322,7 +1356,7 @@ public sealed class SalesEditRouter : ILabelEditor
         string shipmentId, ShipmentDecision decision, CancellationToken ct = default) =>
         ReadManualShipmentMode() == 0
             ? _localShipments.DecideShipmentAsync(shipmentId, decision, ct)
-            : Task.FromResult(new SalesShipmentDecisionResult(null, 0m, ManualShipmentScopeChanged, []));
+            : Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.AttachedScopeChanged, []));
 
     private BankStateObservation? CurrentShipmentSubsetScope(DbWrite? write = null)
     {
@@ -1342,7 +1376,8 @@ public sealed class SalesEditRouter : ILabelEditor
     }
 
     private string? SelectedShipmentScopeProblem(
-        ManualShipmentSelection selection, string customerId, Guid licenseId, Guid replicaId, DbWrite? write = null)
+        ManualShipmentSelection selection, string customerId, Guid licenseId, Guid replicaId, DbWrite? write = null,
+        bool afterAttachment = false)
     {
         try
         {
@@ -1355,13 +1390,14 @@ public sealed class SalesEditRouter : ILabelEditor
                 || current.AccountId != frozen.AccountId || current.AuthGeneration != frozen.AuthGeneration
                 || current.SupportsManualShipmentCandidateProof != frozen.SupportsManualShipmentCandidateProof
                 || _customers.ResolveId(customerId, write) != selection.ResolvedCustomerId)
-                return ManualShipmentScopeChanged;
-            return _connectivity.UnavailableReason;
+                return afterAttachment ? SalesCommandMessages.AttachedScopeChanged : ManualShipmentScopeChanged;
+            var unavailable = _connectivity.UnavailableReason;
+            return afterAttachment && unavailable is not null ? SalesCommandMessages.CheckShipmentDecision : unavailable;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Elle gir kargo kapsamı doğrulanamadı ({ErrorType})", ex.GetType().Name);
-            return SalesCommandMessages.NotReady;
+            return afterAttachment ? SalesCommandMessages.CheckShipmentDecision : SalesCommandMessages.NotReady;
         }
     }
 
@@ -1491,9 +1527,10 @@ public sealed class SalesEditRouter : ILabelEditor
                 CommandStatus = outcome.Status, AttachApplied = attachApplied, DirectiveApplied = directiveApplied,
             };
 
-        if (outcome.Message is { } scopeChanged) return Step(null, scopeChanged);
+        if (outcome.Message is { } scopeChanged)
+            return Step(null, guard is not null && attachApplied ? SalesCommandMessages.AttachedScopeChanged : scopeChanged);
         if (guard?.IntentIsCurrent?.Invoke() == false)
-            return Step(null, SalesCommandMessages.ManualShipmentIntentChanged);
+            return Step(null, attachApplied ? SalesCommandMessages.AttachedIntentChanged : SalesCommandMessages.ManualShipmentIntentChanged);
         if (target is not { } targetId) return Step(null, null);
 
         var shipmentId = targetId.ToString("N");
@@ -1537,7 +1574,8 @@ public sealed class SalesEditRouter : ILabelEditor
         if (_connectivity.UnavailableReason is { } unavailable)
         {
             _log.LogInformation("Kargo kararı {Decision}: dosya {ShipmentId} — sunucu kullanılamıyor", decision, shipmentId);
-            return new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.ShipmentDecisionFailed(unavailable), []);
+            return new SalesShipmentDecisionResult(null, 0m, guard is null
+                ? SalesCommandMessages.ShipmentDecisionFailed(unavailable) : SalesCommandMessages.CheckShipmentDecision, []);
         }
 
         var intent = _commands.ShipmentDecision(shipmentId, WireDecision(decision), expectedVersion);
@@ -1554,9 +1592,13 @@ public sealed class SalesEditRouter : ILabelEditor
             _log.LogInformation(
                 "Kargo kararı {Decision}: shipment-decision {CommandId} dosya {ShipmentId} uygulanmadı ({Status}); plan yeniden gösterilecek={Replan}",
                 decision, outcome.Intent.CommandId, shipmentId, outcome.Status, replan is not null);
-            return new SalesShipmentDecisionResult(null, 0m,
-                SalesCommandMessages.ShipmentDecisionFailed(outcome.Message ?? SalesCommandMessages.Failed), outcome.LabelIds,
-                replan);
+            // Elle gir'de bağlama kalıcıdır. Genel tekrar önerisi yeni bir kayda yol açabilir.
+            var problem = guard is not null && (outcome.Status is SalesCommandStatus.Failed or SalesCommandStatus.Invalid
+                or SalesCommandStatus.ContentConflict or SalesCommandStatus.EndpointMissing or SalesCommandStatus.Offline
+                || outcome.Message == SalesCommandMessages.NotReady)
+                ? SalesCommandMessages.CheckShipmentDecision
+                : SalesCommandMessages.ShipmentDecisionFailed(outcome.Message ?? SalesCommandMessages.Failed);
+            return new SalesShipmentDecisionResult(null, 0m, problem, outcome.LabelIds, replan);
         }
 
         var pooled = outcome.Result?.Decided?.Sum(d => d.Amount) ?? 0m;

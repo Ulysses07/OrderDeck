@@ -166,10 +166,9 @@ public sealed class CustomerRepository
 
     /// <summary>Kargo PR F: vendor "Alıcı Ödemeli" seçince true,
     /// sevkıyat tamamlanınca (gelecek future PR) false.</summary>
-    public void SetRecipientPaysActive(string customerId, bool active)
+    public void SetRecipientPaysActive(string customerId, bool active, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        conn.Execute(
+        _factory.Execute(write,
             "UPDATE Customer SET RecipientPaysActive=@active WHERE Id = " + CustomerIdSql.Resolve("@customerId"),
             new { customerId, active = active ? 1 : 0 });
     }

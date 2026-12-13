@@ -22,7 +22,7 @@ public sealed record PreMarkOrder(
     decimal Price,
     bool IsShippingFee,
     bool PaidRequest,
-    bool Blocked);
+    bool Blocked) : IShippingPreMarkOrder;
 
 /// <summary>Ön işaret ve işaretsiz bilgi (<see cref="ShippingPreMark.Compute"/>; tel <see cref="ShippingCandidatesDto"/>'nun aynı adlı
 /// alanları).</summary>
@@ -86,14 +86,14 @@ public static class ShippingPreMark
         var sorted = Sorted(orders);
         var counted = Counted(sorted).ToList();
 
-        var (preMarked, shortBy) = PreMark(sorted, counted, requestOrders, requestAllSession, payment, shipping);
+        var (preMarked, shortBy) = PreMark(sorted, requestOrders, requestAllSession, payment, shipping);
         return new PreMarkResult(preMarked, shortBy, OldestPrefix(counted, payment, shipping), LastStream(counted, payment, shipping));
     }
 
     /// <summary>Toplamlara, farka ve (b)'nin tek yayın hesabına giren adaylar (sınıf özeti, "Toplama girenler"): kargo ücreti satırı ve
     /// <c>paidRequest</c> hariç, verilen sırayla. Aday ucunun yayın toplamları da bunu okur.</summary>
     public static IEnumerable<PreMarkOrder> Counted(IEnumerable<PreMarkOrder> orders) =>
-        orders.Where(o => !o.IsShippingFee && !o.PaidRequest);
+        orders.Where(ShippingRules.CountsAsProduct);
 
     /// <summary>Önek sırası (sınıf özeti, "Sıra"): yayının başlangıcı, <c>AddedAt</c>, Id.</summary>
     internal static List<PreMarkOrder> Sorted(IEnumerable<PreMarkOrder> orders) =>
@@ -101,7 +101,7 @@ public static class ShippingPreMark
 
     /// <summary>(a), yoksa (b), yeterlilikle (sınıf özeti, "Ön işaret", "Yeterlilik").</summary>
     private static (ShippingPreMarkDto? PreMarked, decimal? ShortBy) PreMark(IReadOnlyList<PreMarkOrder> sorted,
-        IReadOnlyList<PreMarkOrder> counted, IReadOnlySet<Guid> requestOrders, bool requestAllSession, decimal payment,
+        IReadOnlySet<Guid> requestOrders, bool requestAllSession, decimal payment,
         ShippingRulesDto shipping)
     {
         var request = sorted.Where(o => requestOrders.Contains(o.Id) && !o.PaidRequest).ToList();
@@ -112,10 +112,9 @@ public static class ShippingPreMark
             return requestAllSession ? (Mark(RequestKind, marked), null) : Sufficient(RequestKind, marked, payment, shipping);
         }
 
-        var streams = counted.Select(o => o.StreamId).Distinct().ToList();
-        if (streams.Count != 1) return (null, null);
-        var single = sorted.Where(o => o.StreamId == streams[0] && !o.PaidRequest && !o.Blocked).ToList();
-        return single.Count == 0 ? (null, null) : Sufficient(SingleStreamKind, single, payment, shipping);
+        var (ids, shortBy) = ShippingRules.SingleStreamPreMark(sorted, payment,
+            shipping.Threshold, shipping.Fee, shipping.RecipientPays);
+        return (ids is null ? null : new ShippingPreMarkDto(SingleStreamKind, ids), shortBy);
     }
 
     /// <summary>Yeterlilik (sınıf özeti): ödeme işaretlenecek kümenin borcundan küçükse işaret yok, <c>shortBy</c> farktır.</summary>

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Settings;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Shared.Sales;
 
@@ -51,9 +52,9 @@ public sealed class ShipmentService
     /// hepsini tek havuz sayar (<see cref="EvaluateAfterPayment"/>,
     /// <see cref="ApplyDecision"/>).
     /// </summary>
-    public Shipment GetOrCreateOpenShipment(string customerId)
+    public Shipment GetOrCreateOpenShipment(string customerId, DbWrite? write = null)
     {
-        var existing = _shipments.GetOpenByCustomer(customerId);
+        var existing = _shipments.GetOpenByCustomer(customerId, write);
         if (existing is not null) return existing;
 
         var fresh = new Shipment(
@@ -64,7 +65,7 @@ public sealed class ShipmentService
             HeldAt: null,
             ShippedAt: null,
             CumulativeAmount: 0m);
-        _shipments.Insert(fresh);
+        _shipments.Insert(fresh, write);
         return fresh;
     }
 
@@ -74,10 +75,10 @@ public sealed class ShipmentService
     /// dahil — caller filtreleme sorumluluğundadır (kümülatif kapsam = açık
     /// Label'ların hepsi, ürün/kargo ayrımı yapılmaz; spec brainstorm kararı).
     /// </summary>
-    public Shipment AttachLabels(string shipmentId, IEnumerable<string> labelIds)
+    public Shipment AttachLabels(string shipmentId, IEnumerable<string> labelIds, DbWrite? write = null)
     {
         var ids = labelIds.ToList();
-        var shipment = _shipments.GetById(shipmentId)
+        var shipment = _shipments.GetById(shipmentId, write)
             ?? throw new InvalidOperationException($"Shipment {shipmentId} not found.");
 
         if (shipment.Status is ShipmentStatus.Shipped)
@@ -87,21 +88,21 @@ public sealed class ShipmentService
         decimal added = 0m;
         foreach (var labelId in ids)
         {
-            var label = _labels.GetById(labelId)
+            var label = _labels.GetById(labelId, write)
                 ?? throw new InvalidOperationException($"Label {labelId} not found.");
             if (label.ShipmentId == shipmentId) continue; // idempotent
             if (label.ShipmentId is not null)
                 throw new InvalidOperationException(
                     $"Label {labelId} already attached to Shipment {label.ShipmentId}.");
 
-            _shipments.AttachLabel(shipmentId, labelId);
+            _shipments.AttachLabel(shipmentId, labelId, write);
             added += label.Price;
         }
 
         if (added == 0m) return shipment;
 
         var updated = shipment with { CumulativeAmount = shipment.CumulativeAmount + added };
-        _shipments.Update(updated);
+        _shipments.Update(updated, write);
         return updated;
     }
 
@@ -115,32 +116,57 @@ public sealed class ShipmentService
     /// <returns>Normal yönergede eşik aşıldıysa eşik çekmecesinin bağlamı; yoksa null.</returns>
     public ShipmentDecisionContext? AttachAfterPayment(string customerId, ShipmentDirective directive)
     {
+        AttachAndDecide(customerId, directive, null);
+        return ThresholdAfterAttachment(customerId, directive);
+    }
+
+    /// <summary>Elle gir'de kip denetimi ve müşteri işareti, bağlama ve yönergeyle aynı yazma
+    /// kilidindedir. Hazırlık reddedilirse hiçbir değişiklik kalmaz. <paramref name="onCommitted"/>
+    /// işlem kalıcı olunca, ayrı bağlantıdaki eşik okumasından önce çağrılır. Parametresi
+    /// bu işlemde en az bir etiket bağlanıp bağlanmadığını gösterir.</summary>
+    public bool TryAttachAfterPayment(string customerId, ShipmentDirective directive,
+        Func<DbWrite, bool> prepare, out ShipmentDecisionContext? threshold, Action<bool>? onCommitted = null)
+    {
+        threshold = null;
+        using (var write = _shipments.BeginWrite())
+        {
+            if (!prepare(write)) return false;
+            var labelsAttached = AttachAndDecide(customerId, directive, write);
+            write.Commit();
+            onCommitted?.Invoke(labelsAttached);
+        }
+        // Eşik okuması kendi bağlantısını açar, bu yüzden işlem tamamlandıktan sonra yapılır.
+        threshold = ThresholdAfterAttachment(customerId, directive);
+        return true;
+    }
+
+    private bool AttachAndDecide(string customerId, ShipmentDirective directive, DbWrite? write)
+    {
         // 1) Açık (Pending/Held) Shipment bul veya oluştur
-        var shipment = GetOrCreateOpenShipment(customerId);
+        var shipment = GetOrCreateOpenShipment(customerId, write);
 
         // 2) Müşterinin henüz Shipment'a bağlanmamış aktif Label'larını attach et
-        var unattached = _labels.GetUnattachedByCustomer(customerId);
+        var unattached = _labels.GetUnattachedByCustomer(customerId, write);
         if (unattached.Count > 0)
         {
             var ids = new List<string>(unattached.Count);
             foreach (var l in unattached) ids.Add(l.Id);
-            shipment = AttachLabels(shipment.Id, ids);
+            shipment = AttachLabels(shipment.Id, ids, write);
         }
 
-        // 3) Directive'e göre Shipment state'i ilerlet (single-source-of-truth)
-        switch (directive)
+        // 3) Yönergeyi varsa bağlamanın kendi işleminde uygula.
+        if (directive is ShipmentDirective.Hold or ShipmentDirective.RecipientPays)
         {
-            case ShipmentDirective.Hold:
-                ApplyDecision(shipment.Id, ShipmentDecision.Hold);
-                return null; // vendor zaten beklet dedi; threshold dialog yok
-            case ShipmentDirective.RecipientPays:
-                ApplyDecision(shipment.Id, ShipmentDecision.RecipientPays);
-                return null; // sticky sticker akışı; threshold dialog yok
-            case ShipmentDirective.Normal:
-                break; // default — aşağıdaki threshold check'e düş
+            var decision = directive == ShipmentDirective.Hold ? ShipmentDecision.Hold : ShipmentDecision.RecipientPays;
+            if (write is null) ApplyDecision(shipment.Id, decision);
+            else ApplyDecision(shipment.Id, decision, write, out _);
         }
+        return unattached.Count > 0;
+    }
 
-        // 4) Threshold check (Normal directive için)
+    private ShipmentDecisionContext? ThresholdAfterAttachment(string customerId, ShipmentDirective directive)
+    {
+        if (directive != ShipmentDirective.Normal) return null;
         // PR-C/3+: allLabelsPaid hesabı buraya entegre edilecek. Şu an
         // her zaman true varsayılıyor — operatör onaylama akışında tipik
         // davranış (payment gerçekleşti, customer total covered demek).
@@ -234,6 +260,13 @@ public sealed class ShipmentService
     public Shipment ApplyDecision(string shipmentId, ShipmentDecision decision, out decimal pooledAmount)
     {
         using var write = _shipments.BeginWrite();
+        var stored = ApplyDecision(shipmentId, decision, write, out pooledAmount);
+        write.Commit();
+        return stored;
+    }
+
+    private Shipment ApplyDecision(string shipmentId, ShipmentDecision decision, DbWrite write, out decimal pooledAmount)
+    {
         var shipment = _shipments.GetById(shipmentId, write)
             ?? throw new InvalidOperationException($"Shipment {shipmentId} not found.");
 
@@ -258,9 +291,7 @@ public sealed class ShipmentService
         }
 
         // Satırın kendisi (Update Revision'ı artırır, SyncedAt'i düşürür) — bellekteki kopya değil.
-        var stored = _shipments.GetById(shipmentId, write)!;
-        write.Commit();
-        return stored;
+        return _shipments.GetById(shipmentId, write)!;
     }
 
     private static Shipment Decide(Shipment shipment, ShipmentDecision decision, long now)

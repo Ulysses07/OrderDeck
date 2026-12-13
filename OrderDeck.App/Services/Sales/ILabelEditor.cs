@@ -221,11 +221,19 @@ public sealed record SalesShipmentStepResult(
 
     public bool DirectiveApplied { get; init; }
 
+    /// <summary>Elle gir'de yerel işlem kalıcıdır. Yeni etiket bağlanmadıysa AttachApplied yine false olur.</summary>
+    internal bool LocalCommitted { get; init; }
+
+    internal LocalShipmentRejection? LocalRejection { get; init; }
+
     public static SalesShipmentStepResult Local(ShipmentDecisionContext? threshold) => new(threshold, null, []);
 
     public static SalesShipmentStepResult Skipped(string warning, IReadOnlyList<string>? changed = null) =>
         new(null, warning, changed ?? []);
 }
+
+/// <summary>Yerel hazırlık reddedildi. Hiçbir şey yazılmadı, form açık kalır.</summary>
+internal sealed record LocalShipmentRejection(string Message, (bool IsModeOn, long? ModeSeenAt)? ChangedMode = null);
 
 /// <summary>Seçicide görülen sipariş ve sunucu sürümü. Sürümsüz satır onaylanamaz.</summary>
 public sealed record ManualShipmentCandidate(
@@ -247,6 +255,7 @@ public sealed class ManualShipmentSelection(
     public string? ResolvedCustomerId { get; } = resolvedCustomerId;
 
     internal BankStateObservation? Scope { get; init; }
+    internal bool ModeReadFailed { get; init; }
     internal long? ModeSeenAt { get; init; }
     internal bool CanSuggestSelection { get; init; }
 
@@ -275,14 +284,20 @@ public sealed record SalesShipmentDecisionResult(
 /// </summary>
 public interface IShipmentEditor
 {
+    /// <summary>Formun gösterdiği yerel kip ve dönem. Yerel düzenleyici her zaman kapalı kiptedir.</summary>
+    (bool IsModeOn, long? ModeSeenAt) GetManualShipmentMode() => (false, null);
+
     ManualShipmentSelection GetManualShipmentCandidates(string customerId) => new(false, null, []);
 
     Task<ManualShipmentSelection> VerifyManualShipmentCandidatesAsync(ManualShipmentSelection selection,
         CancellationToken ct = default) => Task.FromResult(selection);
 
+    /// <summary>Bağlama için verilirse <paramref name="attachmentIsCurrent"/> form, kişi ve ücreti
+    /// birlikte doğrular. Aksi halde ve sonraki yönergede <paramref name="intentIsCurrent"/> kullanılır.</summary>
     Task<SalesShipmentStepResult> RunSelectedManualShipmentAsync(
         string customerId, ShipmentDirective directive, ManualShipmentSelection selection,
-        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null) =>
+        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null,
+        Func<bool>? attachmentIsCurrent = null) =>
         Task.FromResult(SalesShipmentStepResult.Skipped(SalesCommandMessages.NotReady));
 
     bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection) => false;
@@ -295,7 +310,7 @@ public interface IShipmentEditor
         Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.NotReady, []));
 
     Task<SalesShipmentStepResult> RunLocalManualShipmentAsync(
-        string customerId, ShipmentDirective directive, CancellationToken ct = default) =>
+        string customerId, ShipmentDirective directive, long? modeSeenAt, CancellationToken ct = default) =>
         RunDekontShipmentStepAsync(customerId, directive, ct);
 
     Task<SalesShipmentDecisionResult> DecideLocalManualShipmentAsync(

@@ -17,7 +17,7 @@ public sealed record ShipmentSelectionOrder(
     Guid Id, int Version, Guid StreamId, string Platform, string? Code, decimal Price,
     bool IsShippingFee = false, bool InRequest = false, bool UnallocatedRequest = false,
     bool PaidRequest = false, bool Blocked = false, bool Live = false,
-    bool? WaitsForRelease = null, string? BlockedReason = null);
+    bool? WaitsForRelease = null, string? BlockedReason = null) : IShippingPreMarkOrder;
 
 public sealed record ShipmentSelectionPreMark(string Kind, IReadOnlyList<Guid> OrderIds);
 public sealed record ShipmentSelectionPrefix(int OrderCount, decimal ProductTotal, decimal Fee);
@@ -45,7 +45,7 @@ public sealed class ShipmentOrderSelectionRow : ObservableObject
     public bool CanSelect { get; }
     public bool IsLive { get; }
     internal bool WaitsForRelease => Order.WaitsForRelease ?? IsLive;
-    internal bool CountsAsProduct => !Order.IsShippingFee && !Order.PaidRequest;
+    internal bool CountsAsProduct => ShippingRules.CountsAsProduct(Order);
     public string? BlockedNotice { get; }
     public string? RequestLabel => Order.InRequest ? "İstekte" : null;
     public string? PaidLabel => !CanSelect && Order.PaidRequest ? "Ödenmiş" : null;

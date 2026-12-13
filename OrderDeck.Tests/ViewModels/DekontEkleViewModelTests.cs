@@ -246,7 +246,7 @@ public sealed class DekontEkleViewModelTests
         editor.Setup(e => e.GetManualShipmentCandidates(It.IsAny<string>()))
             .Returns(new OrderDeck.App.Services.Sales.ManualShipmentSelection(false, null, []));
         editor.Setup(e => e.RunLocalManualShipmentAsync(
-                It.IsAny<string>(), It.IsAny<ShipmentDirective>(), It.IsAny<CancellationToken>()))
+                It.IsAny<string>(), It.IsAny<ShipmentDirective>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("yerel yazım hatası"));
         var vm = new DekontEkleViewModel(fx.Customers, fx.Sessions, new PaymentMatcherService(fx.Labels, fx.Shipping),
             fx.ShipmentSvc, fx.Shipping, NullLogger<DekontEkleViewModel>.Instance, editor: editor.Object);

@@ -58,10 +58,9 @@ public sealed class LabelRepository
     // push edilmiş satırın mezar taşını da yok eder — sunucu kopyası ömür
     // boyu aktif kalır. Kaldırma ihtiyacı MarkCancelled'dan geçmeli.
 
-    public Label? GetById(string id)
+    public Label? GetById(string id, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        var row = conn.QueryFirstOrDefault<Row>(
+        var row = _factory.QueryFirstOrDefault<Row>(write,
             @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                      Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
               FROM Label WHERE Id=@id",
@@ -883,11 +882,10 @@ public sealed class LabelRepository
     /// - IsTentativeBackup = 0 (onaylanmamış backup'lar dahil edilmesin)
     /// Cross-session: tüm yayınlardaki açık Label'lar.
     /// </summary>
-    public IReadOnlyList<Label> GetUnattachedByCustomer(string customerId)
+    public IReadOnlyList<Label> GetUnattachedByCustomer(string customerId, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
         // U12: ödeme onayı akışı müşteri Id'sini ekranda açık kalmış bir karttan alabilir.
-        var rows = conn.Query<Row>(
+        var rows = _factory.Query<Row>(write,
             @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                      Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
               FROM Label
@@ -896,7 +894,7 @@ public sealed class LabelRepository
                 AND CancelledAt IS NULL
                 AND IsTentativeBackup = 0
               ORDER BY AddedAt",
-            new { customerId }).ToList();
+            new { customerId });
         return rows.Select(Map).ToList();
     }
 
