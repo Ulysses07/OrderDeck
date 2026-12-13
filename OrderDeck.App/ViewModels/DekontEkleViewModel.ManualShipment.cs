@@ -20,6 +20,21 @@ public sealed partial class DekontEkleViewModel
     private bool _selectionWasStale;
     private Drawer? _manualShipmentDrawer;
     private Func<bool>? _selectionIsCurrent;
+    private ShipmentDirective? _submittedDirective;
+
+    // IsSaving seçiciden önce de açıktır. Beklet ve Alıcı öder için bağlama ile
+    // yönerge iki ayrı komuttur. İkinci komutun sonucu alınana kadar form değişemez.
+    public bool CanEdit => _submittedDirective is null or ShipmentDirective.Normal;
+    internal Action? ManualShipmentCompleted { get; set; }
+
+    partial void OnIsSavingChanged(bool value)
+    {
+        // SaveAsync hata metnini de belirledikten sonra kilidi kaldır ve sonucu kabuğa ver.
+        if (value || _submittedDirective is null) return;
+        _submittedDirective = null;
+        OnPropertyChanged(nameof(CanEdit));
+        ManualShipmentCompleted?.Invoke();
+    }
 
     public bool ShowLocalAttachWarning => !_shipping.Current().LicenseWide;
 
@@ -94,6 +109,8 @@ public sealed partial class DekontEkleViewModel
             }
 
             var expected = choice.Orders.Select(o => new SalesCommandExpected(o.Id, o.Version)).ToArray();
+            _submittedDirective = directive;
+            OnPropertyChanged(nameof(CanEdit));
             var result = await _shipmentEditor.RunSelectedManualShipmentAsync(customer.Id, directive, selection, expected,
                 intentIsCurrent: IsIntentCurrent);
             if (!result.AttachApplied)

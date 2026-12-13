@@ -66,6 +66,24 @@ public sealed partial class MainShellViewModel
         if (_drawers is null || _gelenOdemelerFactory is null || _disposed) return;
 
         var vm = _gelenOdemelerFactory();
+        // Kısmi sonucu formun kapanmasını beklemeden göster. Satır içi hata
+        // yalnız operatör o anda Elle gir formunu görebiliyorsa orada kalır.
+        string? reportedWarning = null;
+        vm.ManualEntry.ManualShipmentCompleted = () =>
+        {
+            if (_disposed) return;
+            reportedWarning = vm.ManualEntry.ShipmentWarning;
+            var formOpen = _openGelenOdemeler == vm;
+            var formVisible = formOpen && _gelenOdemelerDrawer is { IsTop: true }
+                && !vm.IsHavalelerActive && _pages?.CurrentKey is null;
+            if (!formVisible && reportedWarning is null && vm.ManualEntry.ErrorMessage is { } error)
+            {
+                reportedWarning = error;
+                // Form yeniden öne geldiğinde aynı uyarı ikinci kez görünmesin.
+                if (formOpen) vm.ManualEntry.ErrorMessage = null;
+            }
+            if (reportedWarning is not null) ShowSalesNotice([], [reportedWarning]);
+        };
         if (vm.BankTransfers is { } transfers)
         {
             transfers.ShowDetailsAsync = (row, scope, isSelected) => ShowBankTransferDetailsAsync(vm, row, scope, isSelected);
@@ -92,7 +110,7 @@ public sealed partial class MainShellViewModel
             EndGelenOdemeler();
         }
 
-        if (!_disposed && vm.ManualEntry.ShipmentWarning is { } shipmentWarning)
+        if (!_disposed && vm.ManualEntry.ShipmentWarning is { } shipmentWarning && shipmentWarning != reportedWarning)
             ShowSalesNotice([], [shipmentWarning]);
     }
 

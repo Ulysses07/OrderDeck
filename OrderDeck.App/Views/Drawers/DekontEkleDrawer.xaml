@@ -12,7 +12,7 @@
 
          Etiketler alanların ÜSTÜNDE (400px tek sütun); aynı kalıp
          GiveawayDrawer'da da var, iki çekmece tutarlı okunuyor. -->
-    <Grid Margin="{StaticResource OD.Pad.5}">
+    <Grid Margin="{StaticResource OD.Pad.5}" IsEnabled="{Binding CanEdit}">
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -66,6 +66,8 @@
         <!-- Hata ve eylemler kaydırma DIŞINDA: kaydetme hatası formun neresinde
              olursan ol görünmeli (GiveawayDrawer ile aynı kalıp). -->
         <StackPanel Grid.Row="1" Margin="{StaticResource OD.Pad.Top5}">
+            <TextBlock Text="Kaydediliyor…" Style="{StaticResource OD.Text.Hint}"
+                       Visibility="{Binding CanEdit, Converter={StaticResource BoolToCollapsedConverter}}"/>
             <TextBlock x:Name="SaveError" Text="{Binding ErrorMessage}" TextWrapping="Wrap"
                        AutomationProperties.LiveSetting="Polite"
                        FontFamily="{StaticResource OD.Font.Sans}"

@@ -17,6 +17,7 @@
             </ControlTemplate>
         </TabControl.Template>
         <TabItem x:Name="TransfersTab" Header="Havaleler" Style="{StaticResource OD.Nav.Tab}"
+                 IsEnabled="{Binding ManualEntry.CanEdit}"
                  Visibility="{Binding HasBankTransfers, Converter={StaticResource BoolToVisibleConverter}}">
             <ContentControl x:Name="BankTransfersContent"/>
         </TabItem>

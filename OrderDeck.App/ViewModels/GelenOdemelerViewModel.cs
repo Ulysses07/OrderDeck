@@ -88,6 +88,11 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         set
         {
             if (value is not (HavalelerTab or ElleGirTab) || (value == HavalelerTab && !HasBankTransfers)) return;
+            if (value == HavalelerTab && !ManualEntry.CanEdit)
+            {
+                OnPropertyChanged(nameof(SelectedTabIndex));
+                return;
+            }
             if (!SetProperty(ref _selectedTabIndex, value)) return;
             if (value == HavalelerTab) ManualEntry.InvalidateManualShipment();
             OnPropertyChanged(nameof(IsHavalelerActive));

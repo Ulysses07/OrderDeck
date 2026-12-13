@@ -45,6 +45,7 @@
                             <DockPanel>
                                 <Button DockPanel.Dock="Right"
                                         Style="{StaticResource OD.Button.Ghost}"
+                                        IsEnabled="{Binding CanClose}"
                                         Padding="{StaticResource OD.Pad.3}"
                                         Click="OnCloseClick"
                                         ToolTip="Kapat (ESC)">

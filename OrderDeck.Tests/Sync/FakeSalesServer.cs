@@ -530,6 +530,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     if (scripted is not null) return scripted();
                     DuringPush?.Invoke(SalesCommands);
                     var reply = HandleCommand(licenseId, raw, req.Headers.UserAgent.ToString());
+                    // Komut sunucuda işlendi, istemci henüz yanıtı almadı.
+                    await WaitHoldAsync(SalesCommands, ct);
                     bool lose;
                     lock (_gate) lose = _lostResponses.Remove(Commands);
                     if (lose) throw new TaskCanceledException("fake timeout after commit");

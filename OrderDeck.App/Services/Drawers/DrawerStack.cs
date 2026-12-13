@@ -43,6 +43,7 @@ public sealed class DrawerStack : IDrawerService, INotifyPropertyChanged
     {
         var top = Top;
         if (top is null) return false;
+        // Kapanış geçici olarak engellense de Esc alttaki sayfaya geçmesin.
         top.Close(false);
         return true;
     }
@@ -56,7 +57,7 @@ public sealed class DrawerStack : IDrawerService, INotifyPropertyChanged
         // iptal edilir. Her biri buraya yeniden girip kendini listeden
         // düşürdüğü için döngü bittiğinde index hâlâ geçerli.
         for (var i = _items.Count - 1; i > index; i--)
-            _items[i].Close(false);
+            _items[i].CloseWithParent();
 
         drawer.Closed -= OnDrawerClosed;
         _items.RemoveAt(index);

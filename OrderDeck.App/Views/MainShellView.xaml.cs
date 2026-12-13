@@ -61,22 +61,20 @@ public partial class MainShellView : UserControl
 
         if (e.Key != Key.Escape) return;
 
-        // ESC en üstteki KATMANI kapatır: çekmece → sayfa → yedek seçim modu.
-        // Operatörün ESC'ye bastığında kastettiği şey her zaman ekranın en
-        // üstündeki katmandır.
-        //
-        // Çekmece sayfadan ÖNCE deneniyor. Bugün sayfadan çekmece açan bir
-        // akış yok (Faz 3 planı yazılırken tarandı), yani sıra pratikte
-        // çakışmıyor; ileride eklenirse doğru davranış kendiliğinden gelsin.
+        // Normal sıra çekmece → sayfa → yedek seçim modu. Gönderim sırasında
+        // kilitli çekmecenin önünde sayfa varsa Esc sayfadan geri döner.
+        // Sayfa yoksa da kilitli çekmece Esc'i tüketir.
         if (App.Host is not null)
         {
-            if (App.Host.Services.GetRequiredService<Services.Drawers.DrawerStack>().CloseTop())
+            var drawers = App.Host.Services.GetRequiredService<Services.Drawers.DrawerStack>();
+            if (drawers.Top is { CanClose: false })
             {
+                App.Host.Services.GetRequiredService<Services.Pages.PageStack>().Back();
                 e.Handled = true;
                 return;
             }
 
-            if (App.Host.Services.GetRequiredService<Services.Pages.PageStack>().Back())
+            if (drawers.CloseTop() || App.Host.Services.GetRequiredService<Services.Pages.PageStack>().Back())
             {
                 e.Handled = true;
                 return;

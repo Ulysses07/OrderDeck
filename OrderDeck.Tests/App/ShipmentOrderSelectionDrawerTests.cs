@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.App;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Gates;
+using OrderDeck.App.Services.Pages;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views;
 using OrderDeck.App.Views.Drawers;
@@ -24,20 +25,113 @@ public class ShipmentOrderSelectionDrawerTests
     private static readonly ShipmentSelectionDecision Close = new("normal", "Bağlamadan kapat");
 
     [Fact]
-    public void Dar_kabukta_Tab_ve_Shift_Tab_alt_cekmecenin_uzerinden_atlar_Esc_yalniz_usttekini_kapatir()
+    public void Dar_kabukta_Tab_ve_Shift_Tab_alt_cekmecenin_uzerinden_atlar_Esc_yalniz_usttekini_kapatir() =>
+        WithShell((window, stack, _) =>
+        {
+            var shell = Assert.IsType<MainShellView>(window.Content);
+            var host = Assert.Single(Descendants<DrawerHost>(shell));
+            var lowerInput = new TextBox();
+            var lowerResult = stack.ShowAsync("Elle gir", _ => lowerInput);
+            var lower = stack.Top!;
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            Assert.InRange(shell.ActualWidth, 959d, 961d);
+            Assert.Equal(400d, host.ActualWidth, 1);
+
+            var vm = CreateViewModel(orderCount: 1);
+            var upperResult = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var selector = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+
+            var drawers = Descendants<ItemsControl>(host).First();
+            var lowerContainer = Assert.IsAssignableFrom<Visual>(drawers.ItemContainerGenerator.ContainerFromItem(lower));
+            Assert.True(lowerContainer.IsAncestorOf(lowerInput));
+            var selectAll = Find<Button>(selector, "SelectAllButton");
+            var tabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Next);
+            var shiftTabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Previous);
+            var tabReachesLower = tabStops.Any(lowerContainer.IsAncestorOf);
+            var shiftTabReachesLower = shiftTabStops.Any(lowerContainer.IsAncestorOf);
+
+            PressEscape(window, selectAll);
+            Assert.True(upperResult.IsCompletedSuccessfully);
+            Assert.False(upperResult.Result);
+            Assert.Null(vm.Result);
+            Assert.False(lowerResult.IsCompleted);
+            Assert.Same(lower, Assert.Single(stack.Items));
+            ThemeTestHost.Pump();
+            lowerInput.Focus();
+            Assert.Same(lowerInput, FocusManager.GetFocusedElement(window));
+
+            Assert.NotEmpty(tabStops);
+            Assert.NotEmpty(shiftTabStops);
+            Assert.False(tabReachesLower || shiftTabReachesLower,
+                $"Alt çekmece odak aldı (Tab: {tabReachesLower}, Shift+Tab: {shiftTabReachesLower}).");
+        });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Esc_yalniz_kilitli_cekmecenin_onundeki_sayfadan_geri_doner(bool locked) =>
+        WithShell((window, stack, pages) =>
+        {
+            var input = new TextBox();
+            var result = stack.ShowAsync("Elle gir", _ => input);
+            var drawer = stack.Top!;
+            drawer.CanClose = !locked;
+            var pageInput = new TextBox();
+            var page = pages.ShowAsync("history", "Yayın Geçmişi", _ => pageInput);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            Assert.True(pageInput.IsVisible);
+
+            PressEscape(window, pageInput);
+            if (!locked)
+            {
+                Assert.True(result.IsCompletedSuccessfully);
+                Assert.False(result.Result);
+                Assert.False(page.IsCompleted);
+                return;
+            }
+
+            Assert.True(page.IsCompletedSuccessfully);
+            Assert.False(pages.IsOpen);
+            Assert.Same(drawer, Assert.Single(stack.Items));
+            Assert.False(result.IsCompleted);
+
+            // Sayfa kalmadığında kilitli çekmece Esc'i tüketmeye devam eder.
+            ThemeTestHost.Pump();
+            PressEscape(window, input);
+            Assert.Same(drawer, Assert.Single(stack.Items));
+            Assert.False(result.IsCompleted);
+        });
+
+    private static void PressEscape(Window window, UIElement source)
+    {
+        source.Focus();
+        Assert.Same(source, FocusManager.GetFocusedElement(window));
+        var escape = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(source)!, 0, Key.Escape)
+        {
+            RoutedEvent = Keyboard.PreviewKeyDownEvent,
+            Source = source,
+        };
+        InputManager.Current.ProcessInput(escape);
+        Assert.True(escape.Handled);
+    }
+
+    private static void WithShell(Action<Window, DrawerStack, PageStack> check)
     {
         var error = ThemeTestHost.RunOnSta(() =>
         {
             var shell = new MainShellView();
             var stack = new DrawerStack();
-            var lowerInput = new TextBox();
-            var lowerResult = stack.ShowAsync("Elle gir", _ => lowerInput);
-            var lower = stack.Top!;
+            var pages = new PageStack();
 
             // Gerçek kabuğun Loaded ve Esc işleyicileri App.Host üzerinden çalışır.
             // Uygulama açılışını ve lisans akışını başlatmadan bu iki yolu besle.
             using var services = new ServiceCollection()
                 .AddSingleton(stack)
+                .AddSingleton(pages)
                 .AddSingleton<AppGateStack>()
                 .AddSingleton((LicenseService)RuntimeHelpers.GetUninitializedObject(typeof(LicenseService)))
                 .BuildServiceProvider();
@@ -59,48 +153,8 @@ public class ShipmentOrderSelectionDrawerTests
                 window.Show();
                 var host = Assert.Single(Descendants<DrawerHost>(shell));
                 host.DataContext = stack;
-                ThemeTestHost.Pump();
-                window.UpdateLayout();
-                Assert.InRange(shell.ActualWidth, 959d, 961d);
-                Assert.Equal(400d, host.ActualWidth, 1);
-
-                var vm = CreateViewModel(orderCount: 1);
-                var upperResult = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
-                var selector = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
-                ThemeTestHost.Pump();
-                window.UpdateLayout();
-
-                var drawers = Descendants<ItemsControl>(host).First();
-                var lowerContainer = Assert.IsAssignableFrom<Visual>(drawers.ItemContainerGenerator.ContainerFromItem(lower));
-                Assert.True(lowerContainer.IsAncestorOf(lowerInput));
-                var selectAll = Find<Button>(selector, "SelectAllButton");
-                var tabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Next);
-                var shiftTabStops = TraverseTabStops(window, selectAll, FocusNavigationDirection.Previous);
-                var tabReachesLower = tabStops.Any(lowerContainer.IsAncestorOf);
-                var shiftTabReachesLower = shiftTabStops.Any(lowerContainer.IsAncestorOf);
-
-                selectAll.Focus();
-                Assert.Same(selectAll, FocusManager.GetFocusedElement(window));
-                var escape = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(selectAll)!, 0, Key.Escape)
-                {
-                    RoutedEvent = Keyboard.PreviewKeyDownEvent,
-                    Source = selectAll,
-                };
-                InputManager.Current.ProcessInput(escape);
-                Assert.True(escape.Handled);
-                Assert.True(upperResult.IsCompletedSuccessfully);
-                Assert.False(upperResult.Result);
-                Assert.Null(vm.Result);
-                Assert.False(lowerResult.IsCompleted);
-                Assert.Same(lower, Assert.Single(stack.Items));
-                ThemeTestHost.Pump();
-                lowerInput.Focus();
-                Assert.Same(lowerInput, FocusManager.GetFocusedElement(window));
-
-                Assert.NotEmpty(tabStops);
-                Assert.NotEmpty(shiftTabStops);
-                Assert.False(tabReachesLower || shiftTabReachesLower,
-                    $"Alt çekmece odak aldı (Tab: {tabReachesLower}, Shift+Tab: {shiftTabReachesLower}).");
+                Assert.Single(Descendants<PageHost>(shell)).DataContext = pages;
+                check(window, stack, pages);
             }
             finally
             {

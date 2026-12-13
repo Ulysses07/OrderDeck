@@ -544,7 +544,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.First().Should().Be("Kargo Ücreti Eksik");
+        drawers.Titles.Should().Equal("Kargo Ücreti Eksik", "Ödenen siparişleri seç");
         drawers.Selections.Should().ContainSingle();
         drawers.Thresholds.Should().BeEmpty("Hold kararı eşik çekmecesi açmaz");
         var calls = Server.CommandCalls;
@@ -595,7 +595,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
-        vm.ShipmentWarning.Should().Contain(
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
             SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.ShipmentShippedDecision));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped,
@@ -629,8 +629,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
         drawers.Thresholds.Should().ContainSingle();
-        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı")
-            .And.Contain(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
+            SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         var mirror = _bed.ShipmentRepo.GetById(shipmentId)!;
         mirror.Status.Should().Be(ShipmentStatus.Held);
@@ -700,7 +700,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         drawers.Thresholds.Should().ContainSingle("eşiğin altında karar sorulmaz (§7.2)");
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
-        vm.ShipmentWarning.Should().Contain(SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
+            SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
     }
 
     [Fact]
