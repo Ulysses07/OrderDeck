@@ -35,8 +35,8 @@ public sealed partial class MainShellViewModel
     private readonly HashSet<string> _pendingDuplicate = new(System.StringComparer.Ordinal);
 
     /// <summary>Şerit kapatılana kadar biriken satış uyarıları (W2-07, §5.5): kuyruk iptalinin ya da kâğıdın sunucuya
-    /// işlenemeyen satırları, bekleyen komutun kalıcı reddi. Aynı metin bir kez.</summary>
-    private readonly List<string> _pendingNotes = new();
+    /// işlenemeyen satırları, bekleyen komutun kalıcı reddi. Yalnız banka kararlarında kapsam tutulur.</summary>
+    private readonly List<(string Text, BankStateObservation? BankScope)> _pendingNotes = new();
 
     /// <summary><see cref="_pendingNotes"/>'taki bekletilen satır notu (§5.8: baskının <c>PrintHeld</c>'i ya da "Yayını
     /// bitir"in <c>EndStreamHeld</c>'i); null = yok. En çok bir tane: yenisi sayısı ne olursa olsun eskisinin yerine
@@ -85,8 +85,22 @@ public sealed partial class MainShellViewModel
         foreach (var id in discardLabelIds) _pendingDiscard.Add(id);
         foreach (var id in alreadyPrintedLabelIds ?? []) _pendingDuplicate.Add(id);
         foreach (var note in notes)
-            if (!_pendingNotes.Contains(note)) _pendingNotes.Add(note);
+            if (!_pendingNotes.Contains((note, null))) _pendingNotes.Add((note, null));
         RenderSalesPushWarning();
+    }
+
+    private void ShowBankShippingNotice(BankStateObservation scope, string text)
+    {
+        if (!_pendingNotes.Any(note => note.Text == text && BankShippingStepsViewModel.IsSameScope(note.BankScope, scope)))
+            _pendingNotes.Add((text, scope));
+        RenderSalesPushWarning();
+    }
+
+    private void ClearStaleBankShippingNotices()
+    {
+        if (_pendingNotes.RemoveAll(note => note.BankScope is { } scope
+            && _bankStateSource?.IsBankPostIdentityCurrent(scope) != true) > 0)
+            RenderSalesPushWarning();
     }
 
     /// <summary>Bekletilen satırların notu (§5.8) şeride; şeritte önceki bekletme notu varsa (eski bir baskının farklı
@@ -95,7 +109,7 @@ public sealed partial class MainShellViewModel
     /// söyler.</param>
     private void ShowHeldNotice(string note, bool streamLeftOpen = false)
     {
-        if (_heldNote is { } previous) _pendingNotes.Remove(previous);
+        if (_heldNote is { } previous) _pendingNotes.Remove((previous, null));
         _heldNote = note;
         _heldNoteSaysStreamOpen = streamLeftOpen;
         ShowSalesNotice([], [note]);
@@ -118,7 +132,7 @@ public sealed partial class MainShellViewModel
         var held = _editor.PrintHeldRows(PrintQueue.Select(r => r.Id).ToList());
         if (held.Count == 0)
         {
-            _pendingNotes.Remove(note);
+            _pendingNotes.Remove((note, null));
             _heldNote = null;
             RenderSalesPushWarning();
             return;
@@ -158,7 +172,9 @@ public sealed partial class MainShellViewModel
             .ToDictionary(g => g.Key, g => g.Count(), System.StringComparer.Ordinal);
         // Bir kâğıt hem iptal hem "zaten basılmış" sayıldıysa (iki farklı sonuç) iptal sebebi kazanır.
         var duplicate = _pendingDuplicate.Count(_pendingDiscard.Contains);
-        SalesPushWarning = SalesPushWarningText(byReason, _pendingDiscard.Count - duplicate, _pendingNotes, duplicate);
+        // Aynı metni bir kez göster. Banka kapsamı değişince bağımsız satış notu kalır.
+        var notes = _pendingNotes.Select(note => note.Text).Distinct(System.StringComparer.Ordinal).ToArray();
+        SalesPushWarning = SalesPushWarningText(byReason, _pendingDiscard.Count - duplicate, notes, duplicate);
     }
 
     [RelayCommand]

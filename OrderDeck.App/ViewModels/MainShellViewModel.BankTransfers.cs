@@ -37,6 +37,7 @@ public sealed partial class MainShellViewModel
     private void RefreshBankUi()
     {
         if (_disposed || _bankStateSource is null) return;
+        ClearStaleBankShippingNotices();
 
         // Olay sıra beklerken hesap, lisans ya da kopya değişmiş olabilir.
         var state = _bankStateSource.CurrentBankState;

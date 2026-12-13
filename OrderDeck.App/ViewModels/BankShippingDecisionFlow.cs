@@ -5,6 +5,7 @@ namespace OrderDeck.App.ViewModels;
 
 internal sealed class BankShippingDecisionFlow(
     Func<bool> isPromptCurrent,
+    Func<bool> isInFront,
     Func<bool> isScopeCurrent,
     Func<bool> isUiCurrent,
     Func<bool> isSalesOn,
@@ -15,124 +16,157 @@ internal sealed class BankShippingDecisionFlow(
     Func<Task> refresh,
     Func<Guid, ShippingStepItemDto?> currentStep,
     Action<string> showNotice,
+    Action<string> showShellNotice,
     Action<Guid> selectionIsStale,
     ILogger log)
 {
     internal const string Stale = "Bilgi değişti, yenilendi";
     private const string ModeOff = "Mod kapalı. ‘Elle gir’ sekmesini kullanın.";
+    private const string NotSent = "Kargo kararı gönderilmedi. Havaleler'de güncel durumu kontrol edin.";
+    private const string Unconfirmed = "Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.";
 
     internal async Task RunAsync(ShippingStepItemDto step, bool clearPreMark, CancellationToken uiToken)
     {
-        bool CanPrompt() => !uiToken.IsCancellationRequested && isPromptCurrent();
+        bool IsCurrent() => !uiToken.IsCancellationRequested && isPromptCurrent();
+        bool CanPrompt() => IsCurrent() && isInFront();
 
         // Kart, aday yanıtını veya operatörü beklerken bir kez daha değişebilir.
-        ShippingStepItemDto? CurrentSelectionStep()
+        ShippingStepItemDto? CurrentStep()
         {
             var current = currentStep(step.Id);
-            return current is { Selectable: true } && current.Customer.Id == step.Customer.Id
-                && current.PaymentId == step.PaymentId ? current : null;
+            return current is not null && current.Selectable == step.Selectable
+                && current.Customer.Id == step.Customer.Id && current.PaymentId == step.PaymentId
+                && (step.Selectable || current.Shipment?.Id == step.Shipment?.Id) ? current : null;
         }
 
-        var reselecting = false;
-        while (CanPrompt())
+        // Yenilenmiş seçici gerçekten açılana kadar 409 da teslim bekleyen bir sonuçtur.
+        // Onay başına bir kez tüketilir. Yeni bir onay kendi sonucunu üretir.
+        string? pendingResult = null;
+        void DeliverResult(bool shellOnly = false)
         {
-            if (!isSalesOn())
-            {
-                showNotice(ModeOff);
-                return;
-            }
+            if (pendingResult is not { } message) return;
+            pendingResult = null;
+            if (!isScopeCurrent()) return;
+            if (!shellOnly && isUiCurrent() && isInFront()) showNotice(message);
+            else showShellNotice(message);
+        }
 
-            ShippingCandidatesDto? candidates = null;
-            if (step.Selectable)
+        bool CheckMode()
+        {
+            if (isSalesOn()) return true;
+            if (pendingResult is not null) pendingResult = $"Kargo kararı uygulanmadı. {ModeOff}";
+            else showNotice(ModeOff);
+            return false;
+        }
+
+        try
+        {
+            while (CanPrompt())
             {
-                BankApiResult<ShippingCandidatesDto>? response;
-                try { response = await getCandidates(step.Id, uiToken); }
-                catch (OperationCanceledException) when (uiToken.IsCancellationRequested) { response = null; }
-                if (response is null || !CanPrompt())
+                if (!CheckMode()) return;
+
+                ShippingCandidatesDto? candidates = null;
+                if (step.Selectable)
                 {
-                    if (reselecting && isUiCurrent()) showNotice(Stale);
-                    return;
+                    BankApiResult<ShippingCandidatesDto>? response;
+                    try { response = await getCandidates(step.Id, uiToken); }
+                    catch (OperationCanceledException) when (uiToken.IsCancellationRequested) { response = null; }
+                    if (pendingResult is not null && !isScopeCurrent()) return;
+                    if (response is null)
+                    {
+                        DeliverResult();
+                        return;
+                    }
+                    if (!CanPrompt()) return;
+                    if (response is not { Status: 200, Value: { } value })
+                    {
+                        await HandleFailureAsync(response.Status, response.Code, readingCandidates: true);
+                        return;
+                    }
+                    if (!CheckMode()) return;
+                    if (clearPreMark)
+                    {
+                        if (CurrentStep() is not { } fresh) return;
+                        step = fresh;
+                    }
+                    candidates = clearPreMark ? value with { PreMarked = null } : value;
+                    DeliverResult();
                 }
-                if (response is not { Status: 200, Value: { } value })
+
+                var choice = await prompt(step, candidates);
+                if (choice is null || !isScopeCurrent()) return;
+
+                // Üstte başka bir görünüm açılması alınmış onayı geçersiz kılmaz.
+                // Kararı yalnız onaylanan kart ve sipariş sürümleriyle gönder.
+                if (!IsCurrent() || CurrentStep() is not { } current
+                    || !step.AllowedDecisions.Contains(choice.Decision, StringComparer.Ordinal)
+                    || !current.AllowedDecisions.Contains(choice.Decision, StringComparer.Ordinal)
+                    || (step.Selectable && (choice.Orders is null || (choice.Orders.Count == 0 && choice.Decision != "normal"))))
                 {
-                    await HandleFailureAsync(response.Status, response.Code, showInUi: true);
+                    pendingResult = NotSent;
                     return;
                 }
                 if (!isSalesOn())
                 {
-                    showNotice(ModeOff);
+                    pendingResult = $"Kargo kararı gönderilmedi. {ModeOff}";
                     return;
                 }
-                if (reselecting) showNotice(Stale);
-                if (clearPreMark)
-                {
-                    if (CurrentSelectionStep() is not { } fresh) return;
-                    step = fresh;
-                }
-                candidates = clearPreMark ? value with { PreMarked = null } : value;
-            }
 
-            var choice = await prompt(step, candidates);
-            if (!CanPrompt() || choice is null) return;
-            if (!isSalesOn())
-            {
-                showNotice(ModeOff);
+                var requestId = Guid.NewGuid();
+                var request = new ShippingDecideRequest(choice.Decision, candidates?.StepVersion ?? step.Version,
+                    step.Selectable ? null : step.Shipment?.Version, requestId, step.Selectable ? choice.Orders : null);
+                // Onaylanan POST, çekmece kapansa da sunucuda işlenmiş olabilir.
+                pendingResult = Unconfirmed;
+                var result = await decide(step.Id, request, CancellationToken.None);
+                if (!isScopeCurrent()) return;
+                if (result is not { Status: 200, Value: { } valueResult })
+                {
+                    if (result is not { Status: 409, Code: "stale" } || !step.Selectable || !CanPrompt() || !isUiCurrent())
+                    {
+                        await HandleFailureAsync(result.Status, result.Code);
+                        return;
+                    }
+
+                    pendingResult = Stale;
+                    selectionIsStale(step.Id);
+                    await refresh();
+                    if (!isScopeCurrent() || !CanPrompt() || CurrentStep() is null) return;
+                    clearPreMark = true;
+                    continue;
+                }
+
+                pendingResult = valueResult switch
+                {
+                    { Shipped: true } => "Dosya zaten kargoya verilmiş.",
+                    { Stored: true, Reason: "sessionlive" } => "Karar kaydedildi, yayın devri bekleniyor.",
+                    { Stored: true } => "Karar kaydedildi, bağlama bekleniyor.",
+                    _ => "Kargo kararı uygulandı."
+                };
+                if (applyEffects(requestId, valueResult) is { } secondary) pendingResult += $" {secondary}";
+                await CompleteAsync(reload: true);
                 return;
             }
-
-            if (!step.AllowedDecisions.Contains(choice.Decision, StringComparer.Ordinal)) return;
-            var requestId = Guid.NewGuid();
-            var request = new ShippingDecideRequest(choice.Decision, candidates?.StepVersion ?? step.Version,
-                step.Selectable ? null : step.Shipment?.Version, requestId, step.Selectable ? choice.Orders : null);
-            if (step.Selectable && (request.OrderIds is null || (request.OrderIds.Count == 0 && choice.Decision != "normal")))
-                return;
-
-            if (!CanPrompt() || (clearPreMark && step.Selectable && CurrentSelectionStep() is null)) return;
-            // Onaylanan POST, çekmece kapansa da sunucuda işlenmiş olabilir.
-            var result = await decide(step.Id, request, CancellationToken.None);
-            if (!isScopeCurrent()) return;
-            if (result is not { Status: 200, Value: { } valueResult })
-            {
-                if (result is not { Status: 409, Code: "stale" } || !step.Selectable || !CanPrompt() || !isUiCurrent())
-                {
-                    await HandleFailureAsync(result.Status, result.Code, showInUi: isUiCurrent());
-                    return;
-                }
-
-                // Kart ve adaylar ayrı ayrı okunur. Sonucu, yeni seçimi gerçekten
-                // sunabildiğimiz yerde veya devam edemediğimiz anda bir kez bildir.
-                selectionIsStale(step.Id);
-                await refresh();
-                if (!isUiCurrent()) return;
-                if (!CanPrompt() || CurrentSelectionStep() is null)
-                {
-                    showNotice(Stale);
-                    return;
-                }
-                reselecting = true;
-                clearPreMark = true;
-                continue;
-            }
-
-            var secondary = applyEffects(requestId, valueResult);
-            if (!isUiCurrent()) return;
-
-            var message = valueResult switch
-            {
-                { Shipped: true } => "Dosya zaten kargoya verilmiş.",
-                { Stored: true, Reason: "sessionlive" } => "Karar kaydedildi, yayın devri bekleniyor.",
-                { Stored: true } => "Karar kaydedildi, bağlama bekleniyor.",
-                _ => "Kargo kararı uygulandı."
-            };
-            showNotice(secondary is null ? message : $"{message} {secondary}");
-            await refresh();
-            return;
+        }
+        finally
+        {
+            // Kart veya seçici artık açılamıyorsa sonucu aynı hesabın şeridine bırak.
+            DeliverResult(shellOnly: true);
         }
 
-        async Task HandleFailureAsync(int status, string? code, bool showInUi)
+        async Task CompleteAsync(bool reload)
         {
-            if (code == "stale") selectionIsStale(step.Id);
-            if (!showInUi) return;
+            if (reload && isScopeCurrent() && isUiCurrent())
+            {
+                if (!isInFront()) DeliverResult(shellOnly: true);
+                await refresh();
+            }
+            DeliverResult();
+        }
+
+        async Task HandleFailureAsync(int status, string? code, bool readingCandidates = false)
+        {
+            var afterStale = readingCandidates && pendingResult is not null;
+            if (code == "stale" && !afterStale) selectionIsStale(step.Id);
             var message = code switch
             {
                 "stale" => Stale,
@@ -142,12 +176,21 @@ internal sealed class BankShippingDecisionFlow(
                 "orders-not-allowed" or "invalid-request" or "invalid-decision" =>
                     "Kargo kararı kabul edilmedi. Güncel kartı açıp yeniden kontrol edin.",
                 _ when status == 404 => "Kargo adımı artık listede yok. Liste yenilendi.",
-                _ => "Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin."
+                _ when afterStale => "Siparişler okunamadı. Havaleler'de kargo kartını yeniden açın.",
+                _ => Unconfirmed
             };
             if (code is "orders-not-allowed" or "invalid-request" or "invalid-decision")
                 log.LogWarning("Banka kargo kararı reddedildi: {Code}, {StepId}", code, step.Id);
-            showNotice(message);
-            if (code is "stale" or "mode-off" or "sibling-pending" || status == 404) await refresh();
+            var reload = code is "stale" or "mode-off" or "sibling-pending" || status == 404;
+            if (readingCandidates)
+            {
+                if (afterStale) pendingResult = code == "stale" ? Stale : $"Kargo kararı uygulanmadı. {message}";
+                else showNotice(message);
+                if (reload && isUiCurrent()) await refresh();
+                return;
+            }
+            pendingResult = message;
+            await CompleteAsync(reload);
         }
     }
 }

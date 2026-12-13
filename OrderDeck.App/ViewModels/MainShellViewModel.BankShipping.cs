@@ -29,30 +29,26 @@ public sealed partial class MainShellViewModel
             openDrawer?.Finish(false);
         }
 
-        void ShowNotice(string notice)
+        void ShowShellNotice(string notice)
         {
-            if (IsInFront())
-            {
-                shipping.Notice = notice;
-                return;
-            }
-
-            shipping.Notice = null;
+            if (OwnsUi()) shipping.Notice = null;
             if (notice == BankShippingDecisionFlow.Stale)
             {
                 openDrawer?.Finish(false);
-                notice += shipping.HasCard
+                // Sayaç gözlemi çekmeceye yansımadan sıfırlanmış olabilir.
+                notice += shipping.HasCard && isPromptCurrent()
                     ? ". Kargo kararı uygulanmadı. Havaleler'de kargo kartını yeniden açın."
                     : ". Kargo kararı uygulanmadı. Havaleler'de güncel durumu kontrol edin.";
             }
-            ShowSalesNotice([], [notice]);
+            ShowBankShippingNotice(scope, notice);
         }
 
         shipping.DecisionUiInvalidated += Invalidate;
         try
         {
             var flow = new BankShippingDecisionFlow(
-                isPromptCurrent: () => OwnsUi() && isPromptCurrent() && IsInFront(),
+                isPromptCurrent: () => OwnsUi() && isPromptCurrent(),
+                isInFront: IsInFront,
                 isScopeCurrent: () => !_disposed
                     && _bankStateSource?.IsBankPostIdentityCurrent(scope) == true,
                 isUiCurrent: () => OwnsUi() && shipping.IsUiCurrent(scope),
@@ -64,7 +60,7 @@ public sealed partial class MainShellViewModel
                 () => Task.WhenAll(shipping.RefreshAsync(),
                     transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync() : Task.CompletedTask),
                 id => shipping.Rows.FirstOrDefault(row => row.Step.Id == id && row.CanDecide)?.Step,
-                ShowNotice, shipping.MarkSelectionStale, _log);
+                notice => shipping.Notice = notice, ShowShellNotice, shipping.MarkSelectionStale, _log);
             await flow.RunAsync(step, shipping.NeedsFreshSelection(step.Id), uiLifetime.Token);
         }
         catch (OperationCanceledException) when (uiLifetime.IsCancellationRequested) { }
@@ -112,9 +108,11 @@ public sealed partial class MainShellViewModel
                 var vm = new ShipmentOrderSelectionViewModel(input, choices,
                     row.AllowedDecisions.Contains("normal") ? new("normal", "Normal (bağlamadan kapat)") : null,
                     stale: shipping.NeedsFreshSelection(row.Id));
-                return await selector.ChooseAsync(vm) is { } choice
-                    ? new BankShippingChoice(choice.Decision,
-                        choice.Orders.Select(o => new ShippingOrderTokenDto(o.Id, o.Version)).ToArray()) : null;
+                // Zorunlu kapanış onaydan hemen sonra yetişirse alınmış cevabı
+                // akışa ilet. Geçersiz kartta gönderim yapılmadığını o bildirir.
+                var choice = await selector.ChooseAsync(vm) ?? vm.Result;
+                return choice is null ? null : new BankShippingChoice(choice.Decision,
+                    choice.Orders.Select(o => new ShippingOrderTokenDto(o.Id, o.Version)).ToArray());
             }
 
             if (row.Reason == "threshold")

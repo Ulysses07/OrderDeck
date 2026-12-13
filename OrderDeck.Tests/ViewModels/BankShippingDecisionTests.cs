@@ -181,6 +181,8 @@ public sealed class BankShippingDecisionTests
         Assert.Single(fixture.Posts);
         Assert.Empty(fixture.Effects);
         Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.Notices);
+        Assert.Equal("Bilgi değişti, yenilendi", Assert.Single(fixture.ShellNotices));
     }
 
     [Fact]
@@ -207,6 +209,68 @@ public sealed class BankShippingDecisionTests
         Assert.Single(fixture.Prompts);
         Assert.Single(fixture.Posts);
         Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Equal("Bilgi değişti, yenilendi", Assert.Single(fixture.ShellNotices));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bayat_karardan_sonra_dongu_girisinde_sayac_sifirlanirsa_sonuc_yalniz_ayni_kapsama_ulasir(
+        bool accountChanged)
+    {
+        var fixture = new Fixture
+        {
+            DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale")),
+        };
+        var checks = 0;
+        fixture.BeforePromptCheck = () =>
+        {
+            // Kalp atışı gözlemi değişti, sayaç olayı henüz UI kuyruğunda.
+            if (fixture.Refreshes != 1 || ++checks != 2) return;
+            var scope = fixture.Observation;
+            fixture.Observation = scope with
+            {
+                Bank = scope.Bank! with { ShippingPending = 0 },
+                AuthGeneration = accountChanged ? scope.AuthGeneration + 1 : scope.AuthGeneration,
+            };
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Equal(2, checks);
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Single(fixture.Posts);
+        Assert.Single(fixture.CandidateReads);
+        Assert.Single(fixture.Prompts);
+        Assert.Single(fixture.StaleSelections);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        if (accountChanged) Assert.Empty(fixture.ShellNotices);
+        else Assert.Equal("Bilgi değişti, yenilendi", Assert.Single(fixture.ShellNotices));
+        Assert.False(fixture.ViewModel.IsDecisionActive);
+    }
+
+    [Fact]
+    public async Task Ilk_secimden_once_sayac_sifirlanirsa_bildirim_uretilmez()
+    {
+        var fixture = new Fixture();
+        fixture.BeforePromptCheck = () => fixture.Observation = fixture.Observation with
+        {
+            Bank = fixture.Observation.Bank! with { ShippingPending = 0 },
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Empty(fixture.CandidateReads);
+        Assert.Empty(fixture.Prompts);
+        Assert.Empty(fixture.Posts);
+        Assert.Equal(0, fixture.Refreshes);
+        Assert.Empty(fixture.StaleSelections);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Empty(fixture.ShellNotices);
+        Assert.False(fixture.ViewModel.IsDecisionActive);
     }
 
     [Fact]
@@ -273,6 +337,7 @@ public sealed class BankShippingDecisionTests
         Assert.Empty(fixture.Posts);
         Assert.Empty(fixture.Effects);
         Assert.Empty(fixture.Notices);
+        Assert.Empty(fixture.ShellNotices);
         Assert.Equal(0, fixture.Refreshes);
     }
 
@@ -299,6 +364,7 @@ public sealed class BankShippingDecisionTests
         Assert.Single(fixture.Posts);
         Assert.Empty(fixture.Effects);
         Assert.Empty(fixture.Notices);
+        Assert.Empty(fixture.ShellNotices);
         Assert.Empty(fixture.StaleSelections);
         Assert.Equal(0, fixture.Refreshes);
     }
@@ -334,11 +400,13 @@ public sealed class BankShippingDecisionTests
         if (reopenTab)
         {
             Assert.Equal("Kargo kararı uygulandı.", Assert.Single(fixture.Notices));
+            Assert.Empty(fixture.ShellNotices);
             Assert.Equal(1, fixture.Refreshes);
         }
         else
         {
             Assert.Empty(fixture.Notices);
+            Assert.Equal("Kargo kararı uygulandı.", Assert.Single(fixture.ShellNotices));
             Assert.Equal(0, fixture.Refreshes);
         }
     }
@@ -401,6 +469,51 @@ public sealed class BankShippingDecisionTests
         Assert.Empty(fixture.Effects);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Onay_sirasinda_kartin_musterisi_degisirse_karar_gonderilmez_ve_kabuk_uyarilir(bool selectable)
+    {
+        var fixture = new Fixture(selectable);
+        fixture.Prompt = async _ =>
+        {
+            fixture.Step = fixture.Step with { Customer = new(Guid.NewGuid().ToString("N"), null, null) };
+            await fixture.ViewModel.RefreshAsync();
+            return new BankShippingChoice("normal", []);
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Single(fixture.Prompts);
+        Assert.Empty(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Equal("Kargo kararı gönderilmedi. Havaleler'de güncel durumu kontrol edin.",
+            Assert.Single(fixture.ShellNotices));
+    }
+
+    [Fact]
+    public async Task Bayat_karardan_sonraki_ag_hatasi_kararin_uygulanmadigini_gizlemez()
+    {
+        var fixture = new Fixture();
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
+        fixture.Prompt = _ =>
+        {
+            fixture.CandidateReply = Task.FromResult(new BankApiResult<ShippingCandidatesDto>(null, 0, "network"));
+            return Task.FromResult<BankShippingChoice?>(new("normal", []));
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Single(fixture.Posts);
+        Assert.Single(fixture.Prompts);
+        Assert.Equal(2, fixture.CandidateReads.Count);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Equal("Kargo kararı uygulanmadı. Siparişler okunamadı. Havaleler'de kargo kartını yeniden açın.",
+            Assert.Single(fixture.ShellNotices));
+    }
+
     private static ShippingDecideResultDto Result() => new(
         State: "bound", Reason: null, StepVersion: 10, Stored: false, Shipped: false,
         ShipmentId: null, ShipmentVersion: null, Pool: 0m, CustomerKey: Guid.NewGuid().ToString("N"),
@@ -439,7 +552,12 @@ public sealed class BankShippingDecisionTests
             using var uiLifetime = new CancellationTokenSource();
             ViewModel.DecisionUiInvalidated += uiLifetime.Cancel;
             var flow = new BankShippingDecisionFlow(
-                isPromptCurrent: isPromptCurrent,
+                isPromptCurrent: () =>
+                {
+                    BeforePromptCheck?.Invoke();
+                    return isPromptCurrent();
+                },
+                isInFront: () => true,
                 isScopeCurrent: () => BankShippingStepsViewModel.IsScopeCurrent(scope, Observation),
                 isUiCurrent: () => ViewModel.IsUiCurrent(scope),
                 isSalesOn: () => true,
@@ -471,6 +589,7 @@ public sealed class BankShippingDecisionTests
                 },
                 currentStep: id => ViewModel.Rows.FirstOrDefault(row => row.Step.Id == id && row.CanDecide)?.Step,
                 showNotice: Notices.Add,
+                showShellNotice: ShellNotices.Add,
                 selectionIsStale: id =>
                 {
                     StaleSelections.Add(id);
@@ -491,6 +610,7 @@ public sealed class BankShippingDecisionTests
         public ShippingCandidatesDto Candidates { get; set; }
         public BankStateObservation Observation { get; set; }
         public BankShippingStepsViewModel ViewModel { get; }
+        public Action? BeforePromptCheck { get; set; }
         public Func<ShippingCandidatesDto?, Task<BankShippingChoice?>> Prompt { get; set; } =
             _ => Task.FromResult<BankShippingChoice?>(new("normal", []));
         public Task<BankApiResult<ShippingCandidatesDto>>? CandidateReply { get; set; }
@@ -503,6 +623,7 @@ public sealed class BankShippingDecisionTests
         public List<(Guid RequestId, ShippingDecideResultDto Result)> Effects { get; } = [];
         public List<Guid> StaleSelections { get; } = [];
         public List<string> Notices { get; } = [];
+        public List<string> ShellNotices { get; } = [];
         public int Refreshes { get; private set; }
 
         public async Task RunAsync()
