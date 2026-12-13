@@ -431,6 +431,39 @@ public sealed class LicenseApiClientBankTests
         Assert.Equal(generation, auth.License.GetAuthSnapshot().Generation);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reddedilen_belirtec_farkli_yenilemenin_ardindan_yenilenir(bool firstRejectedOtherToken)
+    {
+        var original = RefreshableAuth() with { TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1) };
+        var fresh = original with { Token = NewToken(), RefreshToken = NewToken() };
+        using var auth = new AuthFixture(_ => Task.FromResult(AuthResponse(fresh)));
+        auth.Seed(original);
+        var generation = auth.License.GetAuthSnapshot().Generation;
+        var refresher = new TokenRefresher(auth.Client, auth.License, NullLogger<TokenRefresher>.Instance);
+
+        // Geçerli belirteci hemen döndürecek ilk çağrıyı, ikinci çağrı gelene kadar beklet.
+        var gate = Assert.IsType<SemaphoreSlim>(typeof(TokenRefresher)
+            .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(refresher));
+        Task<string?> first, second;
+        await gate.WaitAsync();
+        try
+        {
+            first = firstRejectedOtherToken
+                ? refresher.TryRefreshSessionAsync(generation, NewToken(), CancellationToken.None)
+                : refresher.TryRefreshAsync();
+            second = refresher.TryRefreshSessionAsync(generation, original.Token, CancellationToken.None);
+        }
+        finally { gate.Release(); }
+
+        Assert.Equal(original.Token, await first.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(fresh.Token, await second.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("/api/v1/auth/refresh", Assert.Single(auth.General.Requests).RequestUri!.AbsolutePath);
+        Assert.Equal(fresh, auth.Store.Load());
+        Assert.Equal(fresh, auth.License.CurrentAuth);
+    }
+
     [Fact]
     public async Task Paralel_yenilemenin_farkli_belirteci_tekrar_yenilenmez()
     {

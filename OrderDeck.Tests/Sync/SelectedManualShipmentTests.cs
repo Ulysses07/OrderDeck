@@ -183,7 +183,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
             N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
 
         Assert.Equal(SalesCommandStatus.Failed, step.CommandStatus);
-        Assert.Contains("Oturum doğrulanamadı. Yeniden giriş yapın.", step.Warning);
+        Assert.Contains("Oturum doğrulanamadı. Biraz sonra yeniden deneyin; sürerse yeniden giriş yapın.", step.Warning);
         Assert.Single(Server.CommandCalls);
         Assert.False(step.AttachApplied);
         Assert.Empty(_bed.Pending.List());

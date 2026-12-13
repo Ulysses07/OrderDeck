@@ -18,7 +18,8 @@ public static class SalesCommandMessages
     public const string Stale = "Bu arada başka bir bilgisayarda değişti; plan yenilendi.";
     public const string ManualShipmentIntentChanged =
         "Ödeme formu veya müşteri bilgisi değişti. Siparişleri yeniden seçin.";
-    public const string ManualShipmentUnauthorized = "Oturum doğrulanamadı. Yeniden giriş yapın.";
+    public const string ManualShipmentUnauthorized =
+        "Oturum doğrulanamadı. Biraz sonra yeniden deneyin; sürerse yeniden giriş yapın.";
     public const string ManualShipmentUnconfirmed =
         "Bağlama sonucu doğrulanamadı. Siparişlerin güncel durumunu kontrol edin.";
 

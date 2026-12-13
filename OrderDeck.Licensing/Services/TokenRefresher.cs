@@ -20,7 +20,7 @@ public sealed class TokenRefresher
     private readonly TimeSpan _timeout;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _flightLock = new();
-    private (long Generation, Lazy<Task<string?>> Work)? _flight;
+    private (long Generation, string? RejectedToken, Lazy<Task<string?>> Work)? _flight;
 
     public TokenRefresher(LicenseApiClient api, LicenseService license, ILogger<TokenRefresher> log,
         IOptions<LicensingOptions>? options = null)
@@ -38,21 +38,31 @@ public sealed class TokenRefresher
 
     public async Task<string?> TryRefreshSessionAsync(long generation, string? rejectedToken, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
         Lazy<Task<string?>> work;
-        lock (_flightLock)
+        while (true)
         {
-            if (_license.GetAuthSnapshot().Generation != generation)
-                return null;
-
-            // Aynı neslin çağrıları başarısız sonucu da paylaşır. Kilit altında ağ işine başlamayız.
-            if (_flight is { } flight && flight.Generation == generation)
-                work = flight.Work;
-            else
+            ct.ThrowIfCancellationRequested();
+            lock (_flightLock)
             {
-                work = new(() => RefreshSessionAsync(generation, rejectedToken));
-                _flight = (generation, work);
+                if (_license.GetAuthSnapshot().Generation != generation)
+                    return null;
+
+                if (_flight is not { } flight || flight.Generation != generation)
+                {
+                    work = new(() => RefreshSessionAsync(generation, rejectedToken));
+                    _flight = (generation, rejectedToken, work);
+                    break;
+                }
+
+                work = flight.Work;
+                if (rejectedToken is null || rejectedToken == flight.RejectedToken)
+                    break;
             }
+
+            // Bu iş reddettiğimiz belirteci geçerli sayabilir. Yalnız bitmesini bekle,
+            // ardından iptali ve oturumu yeniden denetleyip kendi reddimizle ilerle.
+            Task pending = work.Value;
+            await pending.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         // Ekran yalnız kendi bekleyişini bırakır. Sunucu eski çifti geçersiz kılmış olabilir.
