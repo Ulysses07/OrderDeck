@@ -8,7 +8,9 @@ namespace OrderDeck.App.Views.Drawers;
 public partial class ShipmentOrderSelectionDrawer : UserControl
 {
     private readonly Drawer _drawer;
-    private readonly ShipmentOrderSelectionViewModel _viewModel;
+    private ShipmentOrderSelectionViewModel _viewModel;
+    private TaskCompletionSource? _submitted;
+    private bool _lockWhileSending;
 
     private ShipmentOrderSelectionDrawer(Drawer drawer, ShipmentOrderSelectionViewModel viewModel)
     {
@@ -23,6 +25,74 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
     public static ShipmentOrderSelectionDrawer Create(Drawer drawer, ShipmentOrderSelectionViewModel vm) => new(drawer, vm);
 
+    // Aynı çekmece birden çok açık onay alabilir. Her onay yalnız o anda görünen
+    // listenin sonucunu verir. Bayat yanıtta eski sonuç ve işaretler taşınmaz.
+    internal sealed class Session(IDrawerService drawers, Action<Drawer?> setActive, bool lockWhileSending = true) : IDisposable
+    {
+        private ShipmentOrderSelectionDrawer? _view;
+        private Task<bool>? _closed;
+
+        public bool IsClosed => _closed?.IsCompleted == true;
+
+        public async Task<ShipmentSelectionResult?> ChooseAsync(ShipmentOrderSelectionViewModel vm)
+        {
+            var submitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_closed is null)
+            {
+                _closed = drawers.ShowAsync("Ödenen siparişleri seç", drawer =>
+                {
+                    setActive(drawer);
+                    return _view = new ShipmentOrderSelectionDrawer(drawer, vm)
+                    {
+                        _submitted = submitted,
+                        _lockWhileSending = lockWhileSending,
+                    };
+                });
+            }
+            else
+            {
+                if (_closed.IsCompleted || _view is null) return null;
+                _view._submitted = submitted;
+                _view._viewModel = vm;
+                _view.DataContext = vm;
+                _view.OrderScroll.ScrollToTop();
+                _view.SetSending(false);
+            }
+
+            await Task.WhenAny(_closed, submitted.Task);
+            if (_closed.IsCompleted && !await _closed) return null;
+            return vm.Result;
+        }
+
+        public void Dispose()
+        {
+            if (_view is null) return;
+            setActive(null);
+            if (_closed is { IsCompleted: false }) _view._drawer.Finish(_view._viewModel.Result is not null);
+        }
+    }
+
+    private void SetSending(bool sending)
+    {
+        _drawer.CanClose = !sending || !_lockWhileSending;
+        SelectionBody.IsEnabled = _drawer.CanClose;
+        OrderScroll.IsEnabled = !sending;
+        CloseWithoutAttachButton.IsEnabled = !sending;
+        SavingNotice.Visibility = sending ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void Confirm()
+    {
+        if (_submitted is null)
+        {
+            _drawer.Close(true);
+            return;
+        }
+
+        SetSending(true);
+        _submitted.TrySetResult();
+    }
+
     private void ToggleAll_OnClick(object sender, RoutedEventArgs e) => _viewModel.ToggleAll();
 
     private void ToggleGroup_OnClick(object sender, RoutedEventArgs e)
@@ -35,13 +105,13 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
     {
         if (_drawer.IsTop && !_drawer.Completion.IsCompleted &&
             sender is FrameworkElement { DataContext: ShipmentSelectionDecision decision } && _viewModel.TrySubmit(decision))
-            _drawer.Close(true);
+            Confirm();
     }
 
     private void CloseWithoutAttach_OnClick(object sender, RoutedEventArgs e)
     {
         if (_drawer.IsTop && !_drawer.Completion.IsCompleted && _viewModel.TryCloseWithoutAttach())
-            _drawer.Close(true);
+            Confirm();
     }
 
     private void Cancel_OnClick(object sender, RoutedEventArgs e) => _drawer.Close(false);

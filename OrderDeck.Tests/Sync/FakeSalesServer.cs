@@ -499,6 +499,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     return HandleState(licenseId, query);
                 }
                 case ManualShipmentCandidates when req.Method == HttpMethod.Get && scripted is not null:
+                    await WaitHoldAsync(ManualShipmentCandidates, ct);
                     return scripted();
                 case Changes when req.Method == HttpMethod.Get:
                 {

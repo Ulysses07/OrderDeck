@@ -70,24 +70,41 @@ public sealed class BankShippingDecisionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Bayat_karar_bir_kez_gonderilir_ve_yeniden_acilista_on_isaret_kaldirilir(bool closeTab)
+    public async Task Bayat_kararda_ayni_islemde_yeni_adaylar_isaretsiz_gosterilir(bool closeTab)
     {
         var fixture = new Fixture();
-        var originallyMarked = fixture.Candidates.Orders[0];
-        fixture.Prompt = _ => Task.FromResult<BankShippingChoice?>(
-            new("normal", [new(originallyMarked.Id, originallyMarked.Version)]));
+        var first = fixture.Candidates;
+        var originallyMarked = first.Orders[0];
+        fixture.Prompt = _ =>
+        {
+            if (fixture.Prompts.Count > 1) return Task.FromResult<BankShippingChoice?>(null);
+            fixture.Candidates = first with
+            {
+                StepVersion = first.StepVersion + 1,
+                Orders = [originallyMarked with { Price = 60m, Version = originallyMarked.Version + 1 }],
+            };
+            return Task.FromResult<BankShippingChoice?>(
+                new("normal", [new(originallyMarked.Id, originallyMarked.Version)]));
+        };
         fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
 
         await fixture.RunAsync();
 
         var firstPost = Assert.Single(fixture.Posts);
-        Assert.Equal(fixture.Candidates.StepVersion, firstPost.Request.StepVersion);
+        Assert.Equal(first.StepVersion, firstPost.Request.StepVersion);
         Assert.Equal(fixture.Step.Id, Assert.Single(fixture.StaleSelections));
-        Assert.Equal(BankShippingDecisionFlow.Stale, Assert.Single(fixture.Notices));
+        Assert.Equal("Bilgi değişti, yenilendi", Assert.Single(fixture.Notices));
         Assert.Equal(1, fixture.Refreshes);
         Assert.Empty(fixture.Effects);
-        var firstPrompt = Assert.IsType<ShippingCandidatesDto>(Assert.Single(fixture.Prompts));
+        Assert.Equal(new[] { fixture.Step.Id, fixture.Step.Id }, fixture.CandidateReads);
+        Assert.Equal(2, fixture.Prompts.Count);
+        var firstPrompt = Assert.IsType<ShippingCandidatesDto>(fixture.Prompts[0]);
         Assert.Equal(originallyMarked.Id, Assert.Single(firstPrompt.PreMarked!.OrderIds));
+        var refreshed = Assert.IsType<ShippingCandidatesDto>(fixture.Prompts[1]);
+        Assert.Equal(fixture.Candidates.StepVersion, refreshed.StepVersion);
+        Assert.Equal(fixture.Candidates.Orders, refreshed.Orders);
+        Assert.Null(refreshed.PreMarked);
+        Assert.NotNull(fixture.Candidates.PreMarked);
 
         if (closeTab)
             fixture.ViewModel.Deactivate();
@@ -95,15 +112,129 @@ public sealed class BankShippingDecisionTests
         fixture.Prompt = _ => Task.FromResult<BankShippingChoice?>(null);
         await fixture.RunAsync();
 
-        Assert.Equal(2, fixture.CandidateReads.Count);
-        Assert.Equal(2, fixture.Prompts.Count);
-        var reopened = Assert.IsType<ShippingCandidatesDto>(fixture.Prompts[1]);
+        Assert.Equal(3, fixture.CandidateReads.Count);
+        Assert.Equal(3, fixture.Prompts.Count);
+        var reopened = Assert.IsType<ShippingCandidatesDto>(fixture.Prompts[2]);
         Assert.Equal(fixture.Candidates.StepVersion, reopened.StepVersion);
         Assert.Equal(fixture.Candidates.Orders, reopened.Orders);
         Assert.Null(reopened.PreMarked);
         Assert.NotNull(fixture.Candidates.PreMarked);
         Assert.Single(fixture.Posts);
         Assert.Empty(fixture.Effects);
+    }
+
+    [Fact]
+    public async Task Bayat_banka_seciminden_sonra_yeni_onay_yeni_jetonlarla_gider()
+    {
+        var fixture = new Fixture();
+        var first = fixture.Candidates;
+        var updated = first.Orders[1] with { Version = 20, Price = 65m };
+        var accepted = fixture.DecisionReply;
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
+        fixture.Prompt = candidates =>
+        {
+            if (fixture.Prompts.Count == 1)
+            {
+                fixture.Candidates = first with { StepVersion = first.StepVersion + 1, Orders = [updated] };
+                return Task.FromResult<BankShippingChoice?>(new("normal", [new(first.Orders[0].Id, first.Orders[0].Version)]));
+            }
+
+            Assert.Single(fixture.Posts);
+            Assert.Empty(fixture.Effects);
+            Assert.Null(candidates!.PreMarked);
+            var selected = Assert.Single(candidates.Orders);
+            fixture.DecisionReply = accepted;
+            return Task.FromResult<BankShippingChoice?>(new("hold", [new(selected.Id, selected.Version)]));
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Equal(2, fixture.Posts.Count);
+        var second = fixture.Posts[1].Request;
+        Assert.NotEqual(fixture.Posts[0].Request.RequestId, second.RequestId);
+        Assert.Equal("hold", second.Decision);
+        Assert.Equal(fixture.Candidates.StepVersion, second.StepVersion);
+        Assert.Equal(new ShippingOrderTokenDto(updated.Id, updated.Version), Assert.Single(second.OrderIds!));
+        Assert.Equal(second.RequestId, Assert.Single(fixture.Effects).RequestId);
+        Assert.Equal(new[] { "Bilgi değişti, yenilendi", "Kargo kararı uygulandı." }, fixture.Notices);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bayat_kararda_musteri_veya_adim_degismisse_secici_yenilenmez(bool customerChanged)
+    {
+        var fixture = new Fixture();
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
+        fixture.Prompt = _ =>
+        {
+            Assert.Single(fixture.Prompts);
+            fixture.Step = customerChanged
+                ? fixture.Step with { Customer = new(Guid.NewGuid().ToString("N"), null, null) }
+                : fixture.Step with { Selectable = false, Reason = "threshold", State = "boundneedsdecision" };
+            return Task.FromResult<BankShippingChoice?>(new("normal", []));
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Single(fixture.CandidateReads);
+        Assert.Single(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal(1, fixture.Refreshes);
+    }
+
+    [Fact]
+    public async Task Bayat_secimin_adaylari_beklenirken_musteri_degisirse_eski_liste_gosterilmez()
+    {
+        var fixture = new Fixture();
+        var pending = new TaskCompletionSource<BankApiResult<ShippingCandidatesDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
+        fixture.Prompt = _ =>
+        {
+            Assert.Single(fixture.Prompts);
+            fixture.CandidateReply = pending.Task;
+            return Task.FromResult<BankShippingChoice?>(new("normal", []));
+        };
+
+        var run = fixture.RunAsync();
+        Assert.Equal(2, fixture.CandidateReads.Count);
+        fixture.Step = fixture.Step with { Customer = new(Guid.NewGuid().ToString("N"), null, null) };
+        await fixture.ViewModel.RefreshAsync();
+        pending.SetResult(new BankApiResult<ShippingCandidatesDto>(fixture.Candidates, 200, null));
+        await run;
+
+        Assert.Single(fixture.Prompts);
+        Assert.Single(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+    }
+
+    [Fact]
+    public async Task Bayat_kararin_aday_sorgusunu_sayac_iptal_ederse_sonuc_bir_kez_bildirilir()
+    {
+        var fixture = new Fixture();
+        var pending = new TaskCompletionSource<BankApiResult<ShippingCandidatesDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
+        fixture.Prompt = _ =>
+        {
+            fixture.CandidateReply = pending.Task;
+            return Task.FromResult<BankShippingChoice?>(new("normal", []));
+        };
+
+        var run = fixture.RunAsync();
+        Assert.Equal(2, fixture.CandidateReads.Count);
+        await fixture.ZeroPendingAsync();
+        Assert.True(fixture.CandidateToken.IsCancellationRequested);
+        pending.SetCanceled(fixture.CandidateToken);
+        await run;
+
+        Assert.Equal("Bilgi değişti, yenilendi", Assert.Single(fixture.Notices));
+        Assert.Single(fixture.Prompts);
+        Assert.Single(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.ViewModel.Rows);
+        Assert.False(fixture.ViewModel.IsDecisionActive);
     }
 
     [Theory]
@@ -336,8 +467,9 @@ public sealed class BankShippingDecisionTests
                 refresh: () =>
                 {
                     Refreshes++;
-                    return Task.CompletedTask;
+                    return ViewModel.RefreshAsync();
                 },
+                currentStep: id => ViewModel.Rows.FirstOrDefault(row => row.Step.Id == id && row.CanDecide)?.Step,
                 showNotice: Notices.Add,
                 selectionIsStale: id =>
                 {
@@ -355,7 +487,7 @@ public sealed class BankShippingDecisionTests
             }
         }
 
-        public ShippingStepItemDto Step { get; }
+        public ShippingStepItemDto Step { get; set; }
         public ShippingCandidatesDto Candidates { get; set; }
         public BankStateObservation Observation { get; set; }
         public BankShippingStepsViewModel ViewModel { get; }

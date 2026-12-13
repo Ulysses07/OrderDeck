@@ -69,6 +69,7 @@ public sealed partial class MainShellViewModel
         // Kısmi sonucu formun kapanmasını beklemeden göster. Satır içi hata
         // yalnız operatör o anda Elle gir formunu görebiliyorsa orada kalır.
         string? reportedWarning = null;
+        vm.ManualEntry.ManualShipmentPages = _pages;
         vm.ManualEntry.ManualShipmentCompleted = () =>
         {
             if (_disposed) return;
@@ -99,6 +100,7 @@ public sealed partial class MainShellViewModel
             var completion = _drawers.ShowAsync(DekontEkleViewModel.DrawerTitle, drawer =>
             {
                 _gelenOdemelerDrawer = drawer;
+                vm.ManualEntry.ManualShipmentOwner = drawer;
                 drawer.Closed += OnGelenOdemelerClosed;
                 return new GelenOdemelerDrawer(drawer, vm);
             });

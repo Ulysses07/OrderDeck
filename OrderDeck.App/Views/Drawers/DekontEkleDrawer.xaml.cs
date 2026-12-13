@@ -46,29 +46,12 @@ public partial class DekontEkleDrawer : UserControl
     private void OnClosed(Drawer drawer)
     {
         drawer.Closed -= OnClosed;
-        drawer.PropertyChanged -= OnTopChanged;
         _vm.PropertyChanged -= OnFormChanged;
         // Yığın zorunlu kapansa da gönderilmiş yönerge aynı hesap ve müşteri için tamamlansın.
         if (_vm.CanEdit) _vm.InvalidateManualShipment();
     }
 
     private bool IsCurrentForm => !_drawer.Completion.IsCompleted && _isTabSelected?.Invoke() != false;
-
-    private void CloseSavedForm()
-    {
-        if (!IsCurrentForm) return;
-        // Alt çekmeceyi kapatmak üstündeki yeni ayrıntıyı da iptal eder.
-        if (_drawer.IsTop) _drawer.Close(true);
-        else _drawer.PropertyChanged += OnTopChanged;
-    }
-
-    private void OnTopChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName != nameof(Drawer.IsTop) || !_drawer.IsTop) return;
-        _drawer.PropertyChanged -= OnTopChanged;
-        // Yığın üstteki çekmeceyi kaldırmayı bitirdikten sonra sahipliği yeniden denetle.
-        Dispatcher.InvokeAsync(CloseSavedForm);
-    }
 
     private void OnCancel(object sender, RoutedEventArgs e)
     {
@@ -82,9 +65,10 @@ public partial class DekontEkleDrawer : UserControl
         // yönergesinden vazgeçti — çekmece açık kalsın, form düzeltilebilsin.
         // Zincir zaten sürüyorsa (çift tıklama) da false: kapatmayı ilk
         // tıklamanın zinciri yapar.
+        var revision = _vm.FormRevision;
         if (await _vm.SaveAsync())
         {
-            CloseSavedForm();
+            if (IsCurrentForm && revision == _vm.FormRevision) _drawer.Finish(true);
             return;
         }
 

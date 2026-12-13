@@ -73,7 +73,16 @@ public sealed class Drawer : INotifyPropertyChanged
     /// </summary>
     public void Close(bool confirmed)
     {
-        if (CanClose) CloseCore(confirmed);
+        if (CanClose && !Completion.IsCompleted) CloseCore(confirmed);
+    }
+
+    // İşlem bittiğinde yalnız bu çekmecenin sonucunu teslim et. Üstte bağımsız
+    // bir çekmece varsa yığın, bitmiş olanı tekrar etkinleştirmeden çıkarır.
+    internal void Finish(bool confirmed)
+    {
+        if (_closed || Completion.IsCompleted) return;
+        if (IsTop) CloseCore(confirmed);
+        else _completion.TrySetResult(confirmed);
     }
 
     // Altındaki çekmece kaldırıldığında bu çekmece yığında tek başına kalamaz.

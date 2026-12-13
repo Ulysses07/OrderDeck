@@ -97,6 +97,44 @@ public class DrawerStackTests
         Assert.True(outerDrawer.IsTop);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ortulu_islemler_ustteki_bagimsiz_cekmeceyi_kapatmadan_tamamlanir(bool forceClose)
+    {
+        var stack = new DrawerStack();
+        var parent = stack.ShowAsync("Alt çekmece", Content);
+        var owner = stack.ShowAsync("Elle gir", Content);
+        var form = stack.Top!;
+        var question = stack.ShowAsync("Kargo", Content);
+        var prompt = stack.Top!;
+        var cover = stack.ShowAsync("Müşteriler", Content);
+        var top = stack.Top;
+
+        prompt.Finish(false);
+        form.Finish(true);
+        prompt.Close(true);
+        Assert.True(question.IsCompletedSuccessfully);
+        Assert.False(await question);
+        Assert.True(owner.IsCompletedSuccessfully);
+        Assert.True(await owner);
+        Assert.Same(top, stack.Top);
+        Assert.False(cover.IsCompleted);
+
+        if (forceClose) stack.Items[0].Close(false);
+        else
+        {
+            Assert.True(stack.CloseTop());
+            Assert.Same(stack.Items[0], stack.Top);
+            Assert.Single(stack.Items);
+            Assert.False(parent.IsCompleted);
+            Assert.True(stack.CloseTop());
+        }
+        Assert.Empty(stack.Items);
+        Assert.False(await cover);
+        Assert.False(await parent);
+    }
+
     [Fact]
     public async Task Closing_a_lower_drawer_cancels_the_ones_it_opened()
     {

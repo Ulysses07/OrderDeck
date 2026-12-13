@@ -33,6 +33,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         public List<string> Titles { get; } = new();
         public ShipmentDirective? Directive { get; set; }
         public ShipmentDecision? Decision { get; set; }
+        public Queue<ShipmentDecision?>? Decisions { get; set; }
 
         public Action? BeforeDecision { get; set; }
         public Func<ShipmentOrderSelectionViewModel, bool>? SelectOrders { get; set; }
@@ -60,7 +61,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
                     Threshold = threshold;
                     Thresholds.Add(threshold);
                     BeforeDecision?.Invoke();
-                    threshold.ChosenDecision = Decision;
+                    threshold.ChosenDecision = Decisions is null ? Decision
+                        : Decisions.Count > 0 ? Decisions.Dequeue() : null;
                     break;
             }
             return Task.FromResult(true);
@@ -140,6 +142,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.Faults.Should().BeEmpty();
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç");
+        vm.ErrorMessage.Should().BeNull();
         var call = Server.CommandCalls.Should().ContainSingle().Subject;
         call.Command.Kind.Should().Be("attach-shipment");
         call.Command.Payload!.Value.GetProperty("subset").GetBoolean().Should().BeTrue();
@@ -182,34 +186,6 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         drawers.Selections.Should().HaveCount(2);
         Server.CommandCalls.Should().BeEmpty();
-        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
-        ShipmentRows().Should().Be(0);
-        PaymentRows().Should().Be(0);
-    }
-
-    [Fact]
-    public async Task Bayat_secimden_sonraki_komut_ucu_hatasi_kendi_uyarisini_gosterir()
-    {
-        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
-        _bed.ModeOn();
-        var drawers = new Drawers();
-        drawers.SelectOrders = selection =>
-        {
-            if (drawers.Selections.Count == 1)
-                Server.MutateOrder(order, row => row with { Price = 145m });
-            selection.Groups.SelectMany(group => group.Products).Single().IsSelected = true;
-            return selection.TrySubmit(selection.AllowedDecisions.Single());
-        };
-        var vm = Vm("150", drawers);
-
-        (await vm.SaveAsync()).Should().BeFalse();
-        vm.ErrorMessage.Should().Contain("Siparişler değişti");
-
-        Server.EnqueueStatus(FakeSalesServer.Commands, 404);
-        (await vm.SaveAsync()).Should().BeFalse();
-
-        drawers.Selections[1].IsStale.Should().BeTrue("önceki seçimin ön işareti yeniden uygulanmamalı");
-        vm.ErrorMessage.Should().Contain(SalesCommandMessages.EndpointMissing);
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
         ShipmentRows().Should().Be(0);
         PaymentRows().Should().Be(0);
@@ -265,7 +241,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeFalse();
 
         drawers.Selections.Should().BeEmpty();
-        vm.ErrorMessage.Should().Contain("doğrulanamadı");
+        drawers.Titles.Should().BeEmpty();
+        vm.ErrorMessage.Should().Be("Sipariş adayları sunucudan doğrulanamadı. Bağlantıyı kontrol edip yeniden kaydedin.");
+        vm.ShipmentWarning.Should().BeNull();
         Server.CommandCalls.Should().BeEmpty();
         ShipmentRows().Should().Be(0);
     }
@@ -398,7 +376,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Server.CommandCalls.Select(call => call.Command.Kind).Should().Equal("attach-shipment");
         Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
         _bed.Customers.GetById(N(customer))!.RecipientPaysActive.Should().BeFalse();
-        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı");
+        drawers.Titles.Should().Equal("Kargo Ücreti Eksik", "Ödenen siparişleri seç");
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " + SalesCommandMessages.ManualShipmentIntentChanged);
         PaymentRows().Should().Be(0);
     }
 
@@ -447,7 +427,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.Last().Should().Be("Ücretsiz Kargo Hakkı");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı");
         drawers.Selections.Should().ContainSingle();
         drawers.Threshold!.CumulativeAmount.Should().Be(150m, "eşik attach-shipment yanıtının havuzuyla");
         var calls = Server.CommandCalls;
@@ -461,6 +441,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped);
         Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("shipped");
         vm.ShipmentWarning.Should().BeNull();
+        vm.ErrorMessage.Should().BeNull();
     }
 
     [Fact]
@@ -478,10 +459,12 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        drawers.Titles.Last().Should().Be("Ücretsiz Kargo Hakkı");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı");
         drawers.Threshold!.FreeShippingThreshold.Should().Be(140m);
         drawers.Threshold.ThresholdText.Should().Be("140,00 TL");
         drawers.Threshold.CumulativeAmount.Should().Be(150m);
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().BeNull();
     }
 
     [Fact]
@@ -526,11 +509,13 @@ public sealed class DekontShipmentCommandTests : IDisposable
         firstResult.Should().BeTrue();
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"],
             "zincir bir kez koştu");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı");
         drawers.Thresholds.Should().ContainSingle("eşik çekmecesi bir kez açıldı");
         drawers.Selections.Should().ContainSingle();
         canSaveWhileSaving.Should().BeFalse("kaydetme sürerken Kaydet pasif");
         vm.CanSave.Should().BeTrue("zincir bitti: form yeniden kullanılabilir");
         vm.ShipmentWarning.Should().BeNull();
+        vm.ErrorMessage.Should().BeNull();
     }
 
     [Fact]
@@ -553,6 +538,8 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Held);
         Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("held");
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().BeNull();
         PaymentRows().Should().Be(0, "yönerge yalnız dosyada; eskiden Payment satırına da yazılıyordu");
     }
 
@@ -595,6 +582,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı");
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
+        vm.ErrorMessage.Should().BeNull();
         vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
             SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.ShipmentShippedDecision));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
@@ -615,26 +605,39 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Bayat_dosya_surumunde_baglama_korunur_karar_sessizce_yeniden_denenmez()
+    public async Task Bayat_dosya_surumunde_karar_sessizce_yeniden_denenmez_ayna_tazelenir_plan_yeniden_gosterilir()
     {
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, null]) };
         drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order,
-            s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
+            s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2), CumulativeAmount = 180m });
         var vm = Vm("150", drawers);
 
         (await vm.SaveAsync()).Should().BeTrue();
 
-        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
-        drawers.Thresholds.Should().ContainSingle();
+        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"],
+            "ikinci çekmeceden vazgeçildiğinde yeniden karar gönderilmez");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı", "Ücretsiz Kargo Hakkı");
+        drawers.Thresholds.Should().HaveCount(2);
+        drawers.Thresholds[0].Notice.Should().BeNull();
+        drawers.Thresholds[0].CumulativeAmount.Should().Be(150m);
+        var renewed = drawers.Thresholds[1];
+        renewed.Notice.Should().Be(SalesCommandMessages.Stale);
+        renewed.CumulativeAmount.Should().Be(180m);
+        var updatedFile = renewed.Context!.Shipment!;
+        updatedFile.Status.Should().Be(ShipmentStatus.Held);
+        vm.ErrorMessage.Should().BeNull();
         vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
             SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         var mirror = _bed.ShipmentRepo.GetById(shipmentId)!;
         mirror.Status.Should().Be(ShipmentStatus.Held);
         mirror.ServerVersion.Should().Be(Server.Shipment(Guid.Parse(shipmentId))!.Version);
+        updatedFile.Id.Should().Be(shipmentId);
+        updatedFile.ServerVersion.Should().Be(mirror.ServerVersion);
+        Server.Order(order)!.Row.ShipmentId.Should().Be(Guid.Parse(shipmentId));
     }
 
     [Fact]
@@ -643,9 +646,10 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, null]) };
         drawers.BeforeDecision = () =>
         {
+            if (drawers.Thresholds.Count > 1) return;
             var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
             var shownVersion = _bed.ShipmentRepo.GetById(shipmentId)!.ServerVersion;
             Server.MutateShipment(Guid.Parse(shipmentId), shipment =>
@@ -659,9 +663,48 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
         Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("held");
-        vm.ShipmentWarning.Should().Contain("Siparişler bağlandı")
-            .And.Contain(SalesCommandMessages.Stale);
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı", "Ücretsiz Kargo Hakkı");
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
+            SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
+        var shown = drawers.Thresholds[0].Context!.Shipment!.ServerVersion;
+        Server.CommandCalls[1].Command.Payload!.Value.GetProperty("expectedVersion").GetInt64().Should().Be(shown!.Value);
+        drawers.Thresholds[1].Context!.Shipment!.ServerVersion.Should().Be(shown + 1);
         Server.CommandCalls.Select(call => call.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
+    }
+
+    [Fact]
+    public async Task Bayat_karardan_sonra_yeniden_gosterilen_planda_verilen_karar_guncel_surumle_uygulanir()
+    {
+        Threshold(100m, 50m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers { Decisions = new([ShipmentDecision.Hold, ShipmentDecision.ShipNow]) };
+        drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order,
+            s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeTrue();
+
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı", "Ücretsiz Kargo Hakkı");
+        drawers.Thresholds.Should().HaveCount(2);
+        var renewed = drawers.Thresholds[1];
+        renewed.Notice.Should().Be(SalesCommandMessages.Stale);
+        var updatedFile = renewed.Context!.Shipment!;
+        updatedFile.Status.Should().Be(ShipmentStatus.Held);
+        var calls = Server.CommandCalls;
+        calls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision", "shipment-decision");
+        PayloadString(calls[1], "decision").Should().Be("hold");
+        PayloadString(calls[2], "decision").Should().Be("ship-now");
+        var version = calls[1].Command.Payload!.Value.GetProperty("expectedVersion").GetInt64();
+        updatedFile.ServerVersion.Should().Be(version + 1);
+        calls[2].Command.Payload!.Value.GetProperty("expectedVersion").GetInt64().Should().Be(version + 1);
+        var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+        Server.Order(order)!.Row.ShipmentId.Should().Be(Guid.Parse(shipmentId));
+        Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("shipped");
+        _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped);
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().BeNull();
     }
 
     [Fact]
@@ -670,20 +713,78 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Threshold(100m, 50m);
         var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
-        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, null]) };
         drawers.BeforeDecision = ChangeOnceWhileDrawerOpen(order,
             s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
         var vm = Vm("150", drawers);
 
         (await vm.SaveAsync()).Should().BeTrue();
 
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı", "Ücretsiz Kargo Hakkı");
+        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision");
         var shipmentId = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+        var currentVersion = Server.Shipment(Guid.Parse(shipmentId))!.Version;
         var settled = await _router.DecideShipmentAsync(shipmentId, ShipmentDecision.ShipNow);
 
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(
             ["attach-shipment", "shipment-decision", "shipment-decision"]);
+        Server.CommandCalls[2].Command.Payload!.Value.GetProperty("expectedVersion").GetInt64().Should().Be(currentVersion);
+        Server.Shipment(Guid.Parse(shipmentId))!.Row.Status.Should().Be("shipped");
         settled.Shipment!.Status.Should().Be(ShipmentStatus.Shipped);
         _bed.ShipmentRepo.GetById(shipmentId)!.Status.Should().Be(ShipmentStatus.Shipped);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Esik_cekmece_hatasi_uygulanmis_baglamayi_basarisiz_gostermez(int failingDrawer)
+    {
+        Threshold(100m, 50m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers { Decision = ShipmentDecision.ShipNow };
+        drawers.BeforeDecision = () =>
+        {
+            if (drawers.Thresholds.Count == failingDrawer) throw new InvalidOperationException();
+            var id = Server.Order(order)!.Row.ShipmentId!.Value;
+            Server.MutateShipment(id, s => s with { Status = "held", HeldAt = SalesEditTestBed.T0.AddHours(2) });
+        };
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeTrue();
+
+        drawers.Thresholds.Should().HaveCount(failingDrawer);
+        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(failingDrawer == 1
+            ? new[] { "attach-shipment" }
+            : new[] { "attach-shipment", "shipment-decision" });
+        var shipment = Server.Order(order)!.Row.ShipmentId!.Value;
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().Be(N(shipment));
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. Eşik kararının sonucunu kargo dosyasından kontrol edin.");
+    }
+
+    [Fact]
+    public async Task Ikinci_esik_karari_da_bayatlarsa_ucuncu_cekmece_acilmaz()
+    {
+        Threshold(100m, 50m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        _bed.ModeOn();
+        var drawers = new Drawers { Decisions = new([ShipmentDecision.ShipNow, ShipmentDecision.ShipNow]) };
+        drawers.BeforeDecision = () =>
+        {
+            var shipmentId = Guid.Parse(_bed.LabelRepo.GetById(N(order))!.ShipmentId!);
+            Server.MutateShipment(shipmentId, s => s with { CumulativeAmount = s.CumulativeAmount + 10m });
+        };
+        var vm = Vm("150", drawers);
+
+        (await vm.SaveAsync()).Should().BeTrue();
+
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı", "Ücretsiz Kargo Hakkı");
+        Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("attach-shipment", "shipment-decision", "shipment-decision");
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
+            SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
     }
 
     [Fact]
@@ -699,6 +800,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         drawers.Thresholds.Should().ContainSingle("eşiğin altında karar sorulmaz (§7.2)");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ücretsiz Kargo Hakkı");
+        vm.ErrorMessage.Should().BeNull();
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
         Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal(["attach-shipment", "shipment-decision"]);
         vm.ShipmentWarning.Should().Be("Siparişler bağlandı. " +
             SalesCommandMessages.ShipmentDecisionFailed(SalesCommandMessages.Stale));
@@ -741,7 +845,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         }
     }
 
-    // ── mod On: adım atlanır, uyarı şeritte (§5.8) ─────────────────────────
+    // ── mod On: bağlama başarısızsa form açık, uyarı satır içinde ───────────
 
     [Fact]
     public async Task Cevrimdisi_kargo_adimi_atlanir_uyari_hicbir_sey_yazilmaz_yerel_kargo_yazimi_denenmez()
@@ -751,12 +855,15 @@ public sealed class DekontShipmentCommandTests : IDisposable
         _bed.Online = false;
         var http = _bed.HttpCount;
         var log = new CapturingLogger<DekontEkleViewModel>();
-        var vm = Vm("150", log: log);
+        var drawers = new Drawers();
+        var vm = Vm("150", drawers, log: log);
 
         (await vm.SaveAsync()).Should().BeFalse("form açık kalır");
 
         PaymentRows().Should().Be(0, "dekont kaydı kalktı: çevrimdışıyken de hiçbir şey yazılmaz");
-        vm.ErrorMessage.Should().Contain(SalesCommandMessages.Offline);
+        drawers.Titles.Should().BeEmpty();
+        vm.ErrorMessage.Should().Be(SalesCommandMessages.Offline);
+        vm.ShipmentWarning.Should().BeNull();
         _bed.HttpCount.Should().Be(http, "çevrimdışıyken istek gitmez");
         ShipmentRows().Should().Be(0);
         _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
@@ -766,15 +873,20 @@ public sealed class DekontShipmentCommandTests : IDisposable
     [Fact]
     public async Task Baglanti_istekte_kopunca_uyari_ve_kayit_yerel_kargo_yazimi_yok()
     {
-        await _bed.RemoteLabelAsync(150m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
         _bed.ModeOn();
         Server.Offline = true;
         var log = new CapturingLogger<DekontEkleViewModel>();
-        var vm = Vm("150", log: log);
+        var drawers = new Drawers();
+        var vm = Vm("150", drawers, log: log);
 
         (await vm.SaveAsync()).Should().BeFalse();
 
-        vm.ErrorMessage.Should().Contain("doğrulanamadı");
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç");
+        vm.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.ManualShipmentUnconfirmed));
+        vm.ShipmentWarning.Should().BeNull();
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+        Server.Order(order)!.Row.ShipmentId.Should().BeNull();
         PaymentRows().Should().Be(0);
         ShipmentRows().Should().Be(0);
         log.Warnings.Should().BeEmpty();
@@ -784,25 +896,34 @@ public sealed class DekontShipmentCommandTests : IDisposable
     [Fact]
     public async Task Komut_ucu_yoksa_guncelleme_gerekiyorsa_ya_da_kume_cok_buyukse_adim_atlanir_uyari_gosterilir()
     {
-        await _bed.RemoteLabelAsync(150m);
+        var (_, _, order) = await _bed.RemoteLabelAsync(150m);
+        var drawers = new Drawers();
         _bed.ModeOn();
 
         Server.EnqueueStatus(FakeSalesServer.Commands, 404);
-        var missing = Vm("150");
+        var missing = Vm("150", drawers);
         (await missing.SaveAsync()).Should().BeFalse();
-        missing.ErrorMessage.Should().Contain(SalesCommandMessages.EndpointMissing);
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç");
+        missing.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.EndpointMissing));
+        missing.ShipmentWarning.Should().BeNull();
 
         _bed.Connectivity.Report(SalesCommandStatus.Applied);              // uç yeniden denenebilir
         Server.MinClientVersion = "99.0.0";
-        var update = Vm("150");
+        var update = Vm("150", drawers);
         (await update.SaveAsync()).Should().BeFalse();
         update.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.ClientUpdateRequired));
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ödenen siparişleri seç");
+        update.ShipmentWarning.Should().BeNull();
 
         Server.MinClientVersion = "0.9.11";
         Server.MaxAttachCandidates = 0;
-        var tooMany = Vm("150");
+        var tooMany = Vm("150", drawers);
         (await tooMany.SaveAsync()).Should().BeFalse();
         tooMany.ErrorMessage.Should().Be(SalesCommandMessages.DekontShipmentFailed(SalesCommandMessages.TooManyCandidates(1)));
+        drawers.Titles.Should().Equal("Ödenen siparişleri seç", "Ödenen siparişleri seç", "Ödenen siparişleri seç");
+        tooMany.ShipmentWarning.Should().BeNull();
+        _bed.LabelRepo.GetById(N(order))!.ShipmentId.Should().BeNull();
+        Server.Order(order)!.Row.ShipmentId.Should().BeNull();
         _bed.Scalar<int>("SELECT COUNT(*) FROM SalesConflictLog WHERE Kind = @kind",
             new { kind = SalesConflictLog.CommandTooManyCandidates }).Should().Be(1);
 

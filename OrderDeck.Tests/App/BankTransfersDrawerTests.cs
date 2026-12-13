@@ -7,10 +7,13 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Pages;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
+using OrderDeck.App.Views.Shell;
 using OrderDeck.Core.Settings;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
@@ -240,6 +243,155 @@ public sealed class BankTransfersDrawerTests
             }
         });
 
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData("ilk adaylar", false)]
+    [InlineData("karar", false)]
+    [InlineData("karar", true)]
+    [InlineData("kart", false)]
+    [InlineData("yeni adaylar", false)]
+    [InlineData("yeni adaylar", true)]
+    [InlineData("yenilenen seçici", false)]
+    public void Banka_kargo_secimi_ortulunce_beklemez_ve_sayac_sifirlaninca_ust_gorunumu_kapatmaz(
+        string stage, bool page)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            var initial = TestBankStateSource.Observation();
+            var observed = initial with { Bank = initial.Bank! with { ShippingPending = 1 } };
+            var source = new Mock<IBankStateSource>();
+            source.SetupGet(s => s.CurrentBankState).Returns(() => observed);
+            source.Setup(s => s.IsBankPostIdentityCurrent(observed, null)).Returns(true);
+            var settings = new Mock<IShippingSettingsProvider>();
+            settings.Setup(s => s.Current()).Returns(new ShippingSnapshot(new ShippingSettings(), 1, true));
+
+            var customer = new BankCustomerRef(Guid.NewGuid().ToString("N"), null, null);
+            var step = new ShippingStepItemDto(Guid.NewGuid(), 1, "needsdecision", "orderschanged", null,
+                Guid.NewGuid(), 60m, customer, null, 1, false, true, ["normal"], null, null, At);
+            var stream = new ShippingStreamDto(Guid.NewGuid(), At, false, 1, 60m);
+            var order = new ShippingCandidateDto(Guid.NewGuid(), 1, customer.Id, "tiktok", null, 60m,
+                stream.Id, false, true, false, false, false, false);
+            var candidates = new ShippingCandidatesDto(1, "orderschanged", step.Amount, new(null, null, false),
+                [stream], [order], new("request", [order.Id]), null, null, null);
+            const string bankPath = "/api/panel/bank-transfers";
+            var stepPath = $"{bankPath}/shipping-steps/{step.Id:D}";
+            var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cards = 0;
+            var reads = 0;
+            var posts = 0;
+            async Task HoldAsync(string current)
+            {
+                if (current != stage) return;
+                arrived.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+            }
+            var handler = new FakeHttpMessageHandler(async request =>
+            {
+                var path = request.RequestUri!.PathAndQuery;
+                if (request.Method == HttpMethod.Get && path == bankPath + "?state=awaiting&take=50")
+                    return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankTransferPage([], null)));
+                if (request.Method == HttpMethod.Get && path == bankPath + "/shipping-steps?state=pending")
+                {
+                    if (Interlocked.Increment(ref cards) == 2) await HoldAsync("kart").ConfigureAwait(false);
+                    return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new ShippingStepListDto([step])));
+                }
+                if (request.Method == HttpMethod.Get && path == stepPath + "/candidates")
+                {
+                    var version = Interlocked.Increment(ref reads);
+                    await HoldAsync(version == 1 ? "ilk adaylar" : "yeni adaylar").ConfigureAwait(false);
+                    return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(candidates with { StepVersion = version }));
+                }
+                if (request.Method == HttpMethod.Post && path == stepPath + "/decide")
+                {
+                    Interlocked.Increment(ref posts);
+                    await HoldAsync("karar").ConfigureAwait(false);
+                    return FakeHttpMessageHandler.Problem(409, "stale");
+                }
+                throw new InvalidOperationException("Beklenmeyen banka isteği.");
+            });
+            using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
+            var auth = new AuthRecord(initial.AccountId, "", "", $"fixture-{Guid.NewGuid():N}", DateTimeOffset.UtcNow.AddHours(1));
+            var api = new LicenseApiClient(http, new LicenseTokenStore(), http)
+            {
+                GetBankAuthSnapshot = () => (auth, initial.AuthGeneration),
+                StartBankRetry = (generation, send) => generation == initial.AuthGeneration ? send(auth) : null,
+            };
+            var stack = new DrawerStack();
+            var pages = new PageStack();
+            using var harness = MainShellTestHarness.Build(drawers: stack, pages: pages, bankStateSource: source.Object,
+                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => observed, api, settings.Object));
+            var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var owner = Assert.Single(stack.Items);
+            var payments = Assert.IsType<GelenOdemelerViewModel>(Assert.IsType<GelenOdemelerDrawer>(owner.Content).DataContext);
+            var shipping = Assert.IsType<BankShippingStepsViewModel>(payments.BankTransfers!.ShippingSteps);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = stack }, 440, 740);
+            try
+            {
+                Assert.True(WpfWait.Until(() => !shipping.IsLoading));
+                var decision = shipping.OpenStepCommand.ExecuteAsync(Assert.Single(shipping.Rows));
+                var submitted = stage != "ilk adaylar";
+                var renewed = stage == "yenilenen seçici";
+                if (submitted)
+                {
+                    Assert.True(WpfWait.Until(() => stack.Top?.Content is ShipmentOrderSelectionDrawer));
+                    var selector = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+                    ThemeTestHost.Pump();
+                    window.UpdateLayout();
+                    var submit = Assert.Single(VisualDescendants<Button>(selector), b => Equals(b.Content, "Normal"));
+                    Assert.True(submit.IsEnabled);
+                    submit.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, submit));
+                    if (renewed)
+                    {
+                        Assert.True(WpfWait.Until(() => selector.DataContext is ShipmentOrderSelectionViewModel { IsStale: true }));
+                        Assert.False(Assert.IsType<ShipmentOrderSelectionViewModel>(selector.DataContext).CanSubmit);
+                    }
+                }
+                if (!renewed) Assert.True(WpfWait.Until(() => arrived.Task.IsCompleted));
+                var selection = submitted ? stack.Top!.Completion : null;
+                var cover = page
+                    ? pages.ShowAsync("history", "Yayın Geçmişi", _ => new Grid())
+                    : stack.ShowAsync("Müşteriler", _ => new Grid());
+                release.SetResult();
+                if (!renewed) Assert.True(WpfWait.Until(() => decision.IsCompletedSuccessfully));
+                Assert.False(cover.IsCompleted);
+                Assert.Equal(renewed ? "Bilgi değişti, yenilendi" : null, shipping.Notice);
+                Assert.Equal(submitted && !renewed
+                    ? "Bilgi değişti, yenilendi. Kargo kararı uygulanmadı. Havaleler'de kargo kartını yeniden açın."
+                    : null, harness.Vm.SalesPushWarning);
+                Assert.Equal(submitted, shipping.NeedsFreshSelection(step.Id));
+                harness.Vm.DismissSalesPushWarningCommand.Execute(null);
+
+                observed = observed with { Bank = observed.Bank! with { ShippingPending = 0 } };
+                source.Raise(s => s.BankStateChanged += null, EventArgs.Empty);
+                Assert.True(WpfWait.Until(() => decision.IsCompletedSuccessfully));
+                Assert.False(shipping.IsDecisionActive);
+                if (selection is not null)
+                {
+                    Assert.True(selection.IsCompletedSuccessfully);
+                    Assert.False(selection.GetAwaiter().GetResult());
+                }
+                Assert.Empty(shipping.Rows);
+                Assert.False(cover.IsCompleted);
+                Assert.Equal(page ? owner.Title : "Müşteriler", stack.Top!.Title);
+                Assert.True(page ? pages.Back() : stack.CloseTop());
+                Assert.Same(owner, Assert.Single(stack.Items));
+                Assert.True(stack.CloseTop());
+                Assert.True(WpfWait.Until(() => opening.IsCompletedSuccessfully));
+                Assert.Null(harness.Vm.SalesPushWarning);
+                Assert.Equal(submitted ? 1 : 0, posts);
+                Assert.Equal(submitted ? 2 : 1, cards);
+                Assert.Equal(stage is "yeni adaylar" or "yenilenen seçici" ? 2 : 1, reads);
+            }
+            finally
+            {
+                release.TrySetResult();
+                window.Close();
+            }
+        });
         Assert.Null(error);
     }
 

@@ -18,7 +18,13 @@ public sealed class SelectedManualShipmentTests : IDisposable
     {
         public BankStateObservation? CurrentBankState { get; set; }
         public BankStateObservation? GetCurrentBankState(DbWrite write) => CurrentBankState;
-        public event EventHandler? BankStateChanged { add { } remove { } }
+        public event EventHandler? BankStateChanged;
+
+        public void Publish(BankStateObservation? observation)
+        {
+            CurrentBankState = observation;
+            BankStateChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private readonly SalesEditTestBed _bed = new();

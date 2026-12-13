@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Drawers;
+using OrderDeck.App.Services.Pages;
 using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
@@ -16,21 +17,30 @@ namespace OrderDeck.App.ViewModels;
 public sealed partial class DekontEkleViewModel
 {
     private const string ManualScopeChanged = "Satış senkronu, oturum veya müşteri değişti. Yeniden kaydedip siparişleri seçin.";
+    private const string CheckAttachedShipment = "Siparişler bağlandı. Kargo durumunu dosyadan kontrol edin.";
+    private const string DecideFromShipment = "Siparişler bağlandı. Ücretsiz kargo kararını kargo dosyasından verin.";
     private int _formRevision;
-    private bool _selectionWasStale;
+    private int _inputRevision;
+    private (string CustomerId, int InputRevision)? _staleSelection;
     private Drawer? _manualShipmentDrawer;
     private Func<bool>? _selectionIsCurrent;
+    private bool _scopeLost;
     private ShipmentDirective? _submittedDirective;
+    private bool _manualShipmentResultPending;
 
     // IsSaving seçiciden önce de açıktır. Beklet ve Alıcı öder için bağlama ile
     // yönerge iki ayrı komuttur. İkinci komutun sonucu alınana kadar form değişemez.
     public bool CanEdit => _submittedDirective is null or ShipmentDirective.Normal;
+    internal int FormRevision => Volatile.Read(ref _formRevision);
+    internal IPageService? ManualShipmentPages { get; set; }
+    internal Drawer? ManualShipmentOwner { get; set; }
     internal Action? ManualShipmentCompleted { get; set; }
 
     partial void OnIsSavingChanged(bool value)
     {
-        // SaveAsync hata metnini de belirledikten sonra kilidi kaldır ve sonucu kabuğa ver.
-        if (value || _submittedDirective is null) return;
+        // Kaydetme sonucu kesinleştikten sonra kilidi kaldır ve bildirimi bir kez teslim et.
+        if (value || !_manualShipmentResultPending) return;
+        _manualShipmentResultPending = false;
         _submittedDirective = null;
         OnPropertyChanged(nameof(CanEdit));
         ManualShipmentCompleted?.Invoke();
@@ -41,17 +51,20 @@ public sealed partial class DekontEkleViewModel
     internal void RefreshManualShipmentContext()
     {
         OnPropertyChanged(nameof(ShowLocalAttachWarning));
-        if (_selectionIsCurrent?.Invoke() == false && _manualShipmentDrawer is { } drawer)
-        {
-            ErrorMessage = ManualScopeChanged;
-            drawer.Close(false);
-        }
+        // Gönderim sürerken kapsamı komut ve yanıt yolu denetler.
+        if (_manualShipmentDrawer is not { CanClose: true, Completion.IsCompleted: false } drawer
+            || (_submittedDirective is not null && drawer.Content is ShipmentOrderSelectionDrawer)) return;
+        if (_selectionIsCurrent?.Invoke() != false) return;
+
+        _scopeLost = true;
+        drawer.Finish(false);
     }
 
     internal void InvalidateManualShipment()
     {
         Interlocked.Increment(ref _formRevision);
-        _manualShipmentDrawer?.Close(false);
+        if (_manualShipmentDrawer is { CanClose: true, Completion.IsCompleted: false } drawer)
+            drawer.Finish(false);
     }
 
     private async Task<bool> SaveSelectedShipmentAsync(Customer customer, PaymentMatcherService.MatchResult? shortage,
@@ -65,67 +78,87 @@ public sealed partial class DekontEkleViewModel
         if (_drawers is not { } drawers) return false;
 
         var person = _customers.GetPaymentPerson(customer.Id);
+        var inputRevision = Volatile.Read(ref _inputRevision);
         var directive = ShipmentDirective.Normal;
         _selectionIsCurrent = IsCurrent;
         try
         {
             if (shortage is not null)
             {
+                if (!CanPrompt()) return SelectionClosed();
+                if (!IsCurrent()) return ChangedScope();
                 var shortageVm = new ShipmentDirectiveDialogViewModel(shortage);
                 await ShowAsync("Kargo Ücreti Eksik", drawer => new ShipmentDirectiveDrawer(drawer, shortageVm));
                 if (!IsCurrent()) return ChangedScope();
                 if (shortageVm.ChosenDirective is not { } chosen) return false;
                 directive = chosen;
-                // Yönerge açıkken gelen satış değişiklikleri seçicide güncel sürümüyle görünür.
-                var fresh = _shipmentEditor.GetManualShipmentCandidates(customer.Id);
-                if (!fresh.IsModeOn || (selection.Scope is { } before
-                    && !BankShippingStepsViewModel.IsSameScope(before, fresh.Scope))) return ChangedScope();
-                if (fresh.Warning is { } unavailable)
+            }
+
+            SalesShipmentStepResult result;
+            using (var selector = new ShipmentOrderSelectionDrawer.Session(drawers, drawer => _manualShipmentDrawer = drawer,
+                       lockWhileSending: directive != ShipmentDirective.Normal))
+            {
+                // Yönerge açıkken veya önceki seçim gönderilirken siparişler değişmiş olabilir.
+                var reload = shortage is not null;
+                while (true)
                 {
-                    ErrorMessage = unavailable;
-                    return false;
+                    if (selector.IsClosed || !CanPrompt()) return SelectionClosed();
+                    if (_manualShipmentResultPending && !IsCurrent()) return ChangedScope();
+                    var candidates = reload ? _shipmentEditor.GetManualShipmentCandidates(customer.Id) : selection;
+                    if (candidates.Warning is { } unavailable) return SelectionFailed(unavailable);
+                    if (!candidates.IsModeOn || candidates.ModeSeenAt != selection.ModeSeenAt
+                        || (selection.Scope is { } before && !BankShippingStepsViewModel.IsSameScope(before, candidates.Scope)))
+                        return ChangedScope();
+
+                    var verified = await _shipmentEditor.VerifyManualShipmentCandidatesAsync(candidates);
+                    if (selector.IsClosed) return SelectionClosed();
+                    if (CurrentSelectionPerson() is not { } currentPerson) return ChangedScope();
+                    if (verified.Warning is { } verificationWarning) return SelectionFailed(verificationWarning);
+                    if (!CanPrompt()) return SelectionClosed();
+                    selection = verified;
+
+                    var vm = CreateManualSelection(selection, currentPerson, _shipping.Current().Settings, ParseAmount(AmountText)!.Value);
+                    _manualShipmentResultPending = false;
+                    var choice = await selector.ChooseAsync(vm);
+                    if (!IsCurrent()) return ChangedScope();
+                    if (choice is null) return false;
+                    if (choice.CloseWithoutAttach)
+                    {
+                        _log.LogInformation("Gelen ödeme kargo formu bağlamadan kapatıldı.");
+                        return true;
+                    }
+
+                    var expected = choice.Orders.Select(o => new SalesCommandExpected(o.Id, o.Version)).ToArray();
+                    _manualShipmentResultPending = true;
+                    _submittedDirective = directive;
+                    OnPropertyChanged(nameof(CanEdit));
+                    result = await _shipmentEditor.RunSelectedManualShipmentAsync(customer.Id, directive, selection, expected,
+                        intentIsCurrent: IsIntentCurrent);
+                    if (result.AttachApplied) break;
+                    if (result.CommandStatus != SalesCommandStatus.Stale)
+                    {
+                        var failure = result.Warning ?? "Siparişler bağlanamadı. Güncel durumu kontrol edin.";
+                        if (revision == FormRevision) ErrorMessage = failure;
+                        else ShipmentWarning = failure;
+                        return false;
+                    }
+
+                    // Sekme geçişi işlemi geçersizleştirir, ödeme girdilerini değiştirmez.
+                    _staleSelection = (person.LeasedId, inputRevision);
+                    reload = true;
+                    _submittedDirective = null;
+                    OnPropertyChanged(nameof(CanEdit));
                 }
-                selection = fresh;
-            }
-
-            var verified = await _shipmentEditor.VerifyManualShipmentCandidatesAsync(selection);
-            if (!IsCurrent()) return ChangedScope();
-            if (verified.Warning is { } verificationWarning)
-            {
-                ErrorMessage = verificationWarning;
-                return false;
-            }
-            selection = verified;
-
-            var snapshot = _shipping.Current().Settings;
-            var vm = CreateManualSelection(selection, person, snapshot, ParseAmount(AmountText)!.Value);
-            await ShowAsync("Ödenen siparişleri seç", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
-            if (!IsCurrent()) return ChangedScope();
-            if (vm.Result is not { } choice) return false;
-            if (choice.CloseWithoutAttach)
-            {
-                _log.LogInformation("Gelen ödeme kargo formu bağlamadan kapatıldı: {CustomerId}", customer.Id);
-                return true;
-            }
-
-            var expected = choice.Orders.Select(o => new SalesCommandExpected(o.Id, o.Version)).ToArray();
-            _submittedDirective = directive;
-            OnPropertyChanged(nameof(CanEdit));
-            var result = await _shipmentEditor.RunSelectedManualShipmentAsync(customer.Id, directive, selection, expected,
-                intentIsCurrent: IsIntentCurrent);
-            if (!result.AttachApplied)
-            {
-                var isStale = result.CommandStatus == SalesCommandStatus.Stale;
-                _selectionWasStale |= isStale;
-                ErrorMessage = isStale
-                    ? "Siparişler değişti. Kaydet ile güncel listeyi açıp siparişleri yeniden seçin."
-                    : result.Warning ?? "Siparişler bağlanamadı. Güncel durumu kontrol edin.";
-                return false;
             }
 
             if (!IsCurrent())
             {
-                ShipmentWarning = $"Siparişler bağlandı. {result.Warning ?? ManualScopeChanged}";
+                ShipmentWarning = directive switch
+                {
+                    ShipmentDirective.Normal when revision != FormRevision => CheckAttachedShipment,
+                    ShipmentDirective.Normal => "Siparişler bağlandı. Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.",
+                    _ => $"Siparişler bağlandı. {result.Warning ?? ManualScopeChanged}",
+                };
                 return true;
             }
 
@@ -148,53 +181,106 @@ public sealed partial class DekontEkleViewModel
                 }
             }
             if (result.Warning is { } partial) ShipmentWarning = $"Siparişler bağlandı. {partial}";
-            if (result.Threshold is { Shipment: { } file } context)
+            if (result.Threshold is { Shipment: not null } context)
             {
-                var threshold = new ShipmentThresholdDialogViewModel(context,
-                    $"{CustomerPlatform}/{CustomerUsername}", snapshot.FreeShippingThreshold ?? 0m);
-                await ShowAsync("Ücretsiz Kargo Hakkı", drawer => new ShipmentThresholdDrawer(drawer, threshold));
-                if (!IsCurrent())
+                // Yalnız eşik kararı yenilenir. Bağlama tamamlandı, ikinci karar da açık onay ister.
+                string? decisionWarning = null;
+                for (var shown = 0; shown < 2; shown++)
                 {
-                    ShipmentWarning = "Siparişler bağlandı. Oturum değiştiği için eşik kararı gönderilemedi.";
-                    return true;
-                }
-                if (threshold.ChosenDecision is { } decision)
-                {
+                    var file = context.Shipment!;
                     try
                     {
+                        var shipping = _shipping.Current().Settings;
+                        if (!shipping.IsEnabled || shipping.FreeShippingThreshold is not { } limit
+                            || !ShippingRules.ReachesThreshold(context.PooledAmount, limit)) break;
+                        if (!CanPrompt() || !IsCurrent())
+                        {
+                            decisionWarning = DecideFromShipment;
+                            break;
+                        }
+                        var threshold = new ShipmentThresholdDialogViewModel(context,
+                            $"{CustomerPlatform}/{CustomerUsername}", limit)
+                        {
+                            Notice = shown == 0 ? null : SalesCommandMessages.Stale,
+                        };
+                        await ShowAsync("Ücretsiz Kargo Hakkı", drawer => new ShipmentThresholdDrawer(drawer, threshold));
+                        if (!IsCurrent())
+                        {
+                            decisionWarning = DecideFromShipment;
+                            break;
+                        }
+                        if (threshold.ChosenDecision is not { } decision) break;
+
                         var settled = await _shipmentEditor.DecideSelectedManualShipmentAsync(
                             customer.Id, selection, file, decision, intentIsCurrent: IsIntentCurrent);
-                        if (settled.Problem is { } problem) ShipmentWarning = $"Siparişler bağlandı. {problem}";
-                        else if (IsCurrent() && decision == ShipmentDecision.ShipNow && _paymentRequest is not null
-                            && settled.Shipment is { } shipment) TriggerShippingWonWhatsApp(shipment, settled.PooledAmount);
+                        // Yeni karar kesinleşmeden önceki reddi şeride taşıma.
+                        decisionWarning = settled.Problem is { } problem ? $"Siparişler bağlandı. {problem}" : null;
+                        if (decisionWarning is not null && shown == 0
+                            && settled.Replan is { Shipment: not null, ShouldPrompt: true, ThresholdReached: true } replan)
+                        {
+                            context = replan;
+                            continue;
+                        }
+                        if (decisionWarning is null && IsCurrent() && decision == ShipmentDecision.ShipNow
+                            && _paymentRequest is not null && settled.Shipment is { } shipment)
+                            TriggerShippingWonWhatsApp(shipment, settled.PooledAmount);
                     }
                     catch (Exception ex)
                     {
                         _log.LogWarning("Kargo eşiği kararı doğrulanamadı: {ShipmentId}, {ErrorType}", file.Id, ex.GetType().Name);
-                        ShipmentWarning = "Siparişler bağlandı. Eşik kararının sonucunu kargo dosyasından kontrol edin.";
+                        decisionWarning = "Siparişler bağlandı. Eşik kararının sonucunu kargo dosyasından kontrol edin.";
                     }
+                    break;
                 }
+                if (decisionWarning is not null) ShipmentWarning = decisionWarning;
             }
             return true;
         }
         finally
         {
             _selectionIsCurrent = null;
+            _scopeLost = false;
         }
 
-        bool IsCurrent() => IsIntentCurrent() && ResolveCustomer()?.Id == customer.Id
-            && _shipmentEditor.IsManualShipmentSelectionCurrent(customer.Id, selection);
+        bool CanPrompt() => ManualShipmentPages?.CurrentKey is null
+            && (_manualShipmentDrawer is { Completion.IsCompleted: false } active ? active : ManualShipmentOwner)
+                is null or { IsTop: true, Completion.IsCompleted: false };
+
+        bool IsCurrent() => CurrentSelectionPerson() is not null;
+
+        PaymentPerson? CurrentSelectionPerson() => !_scopeLost && IntentPersonIn(null) is { } currentPerson
+            && ResolveCustomer()?.Id == customer.Id
+            && _shipmentEditor.IsManualShipmentSelectionCurrent(customer.Id, selection) ? currentPerson : null;
 
         bool IsIntentCurrent() => IsIntentCurrentIn(null);
 
-        bool IsIntentCurrentIn(DbWrite? write) => revision == Volatile.Read(ref _formRevision)
+        bool IsIntentCurrentIn(DbWrite? write) => IntentPersonIn(write) is not null;
+
+        PaymentPerson? IntentPersonIn(DbWrite? write) => revision == Volatile.Read(ref _formRevision)
             && _customers.GetPaymentPerson(customer.Id, write) is { } currentPerson
             && currentPerson.LeasedId == person.LeasedId && currentPerson.MemberKey == person.MemberKey
-            && revision == Volatile.Read(ref _formRevision);
+            && revision == Volatile.Read(ref _formRevision) ? currentPerson : null;
 
-        bool ChangedScope()
+        bool ChangedScope() => SelectionFailed(ManualScopeChanged);
+
+        bool SelectionFailed(string reason)
         {
-            ErrorMessage = ManualScopeChanged;
+            if (_manualShipmentResultPending || !CanPrompt())
+                return NotifyUnattached($"Siparişler bağlanmadı. {reason}");
+            ErrorMessage = reason;
+            return false;
+        }
+
+        bool SelectionClosed() => NotifyUnattached(_manualShipmentResultPending
+            ? "Siparişler değiştiği için bağlanmadı. Güncel listeyi açıp yeniden seçin."
+            : "Siparişler bağlanmadı. Elle gir'de yeniden seçin.");
+
+        bool NotifyUnattached(string warning)
+        {
+            // Gönderilmeden iptal edilen formun geç yanıtı için sonuç bildirimi yoktur.
+            if (!_manualShipmentResultPending && ManualShipmentOwner?.Completion.IsCompleted == true) return false;
+            ShipmentWarning = warning;
+            _manualShipmentResultPending = true;
             return false;
         }
 
@@ -249,7 +335,9 @@ public sealed partial class DekontEkleViewModel
                 && streams.Any(stream => stream.Id == row.StreamId));
         var anotherMemberHasOrders = person.MemberIds.Where(id => id != person.LeasedId)
             .Any(id => _labelRepository?.GetUnattachedByCustomer(id).Count != 0);
-        var canPreMark = selection.CanSuggestSelection && !_selectionWasStale
+        var stale = _staleSelection is { } previous && previous.CustomerId == person.LeasedId
+            && previous.InputRevision == Volatile.Read(ref _inputRevision);
+        var canPreMark = selection.CanSuggestSelection && !stale
             && onlyOneStream && !anotherMemberHasOrders;
         var shortBy = canPreMark && payment < productTotal + fee ? productTotal + fee - payment : (decimal?)null;
         var mark = canPreMark && shortBy is null
@@ -258,6 +346,6 @@ public sealed partial class DekontEkleViewModel
                 new ShipmentSelectionShipping(shipping.FreeShippingThreshold, shipping.ShippingFee, person.RecipientPaysActive),
                 streams, orders, mark, shortBy),
             [new ShipmentSelectionDecision("attach", "Seçilenleri bağla")],
-            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: _selectionWasStale);
+            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: stale);
     }
 }

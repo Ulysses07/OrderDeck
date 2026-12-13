@@ -54,7 +54,7 @@
         </DataTemplate>
     </UserControl.Resources>
 
-    <Grid>
+    <Grid x:Name="SelectionBody">
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -64,7 +64,7 @@
                       Focusable="False" IsTabStop="False">
             <StackPanel Margin="{StaticResource OD.Pad.4}">
                 <TextBlock Text="Hangi siparişlerin ödendiğini seçin" Style="{StaticResource OD.Text.Section}"/>
-                <TextBlock Text="Bilgi değişti, yenilendi. Siparişleri yeniden seçin."
+                <TextBlock Text="Bilgi değişti, yenilendi" AutomationProperties.LiveSetting="Polite"
                            Style="{StaticResource SelectionWarning}"
                            Visibility="{Binding IsStale, Converter={StaticResource BoolToVisibleConverter}}"/>
                 <TextBlock Text="{Binding PreMarkNotice, StringFormat='Ön işaret · {0}'}" Style="{StaticResource OD.Text.Hint}"
@@ -177,6 +177,8 @@
                            Style="{StaticResource SelectionWarning}"
                            AutomationProperties.LiveSetting="Polite"
                            Visibility="{Binding HasUnallocatedRequest, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock x:Name="SavingNotice" Text="Kaydediliyor…" Visibility="Collapsed"
+                           Style="{StaticResource OD.Text.Hint}" AutomationProperties.LiveSetting="Polite"/>
 
                 <ItemsControl ItemsSource="{Binding AllowedDecisions}" IsEnabled="{Binding CanSubmit}">
                     <ItemsControl.ItemsPanel>

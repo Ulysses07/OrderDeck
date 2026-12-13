@@ -109,7 +109,7 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     private void RefreshCanSave()
     {
         Interlocked.Increment(ref _formRevision);
-        _selectionWasStale = false;
+        Interlocked.Increment(ref _inputRevision);
         OnPropertyChanged(nameof(CanSave));
         ErrorMessage = null;
     }
