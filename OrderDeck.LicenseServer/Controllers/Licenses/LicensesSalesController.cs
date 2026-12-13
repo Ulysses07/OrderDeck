@@ -270,16 +270,18 @@ public sealed class LicensesSalesController : ControllerBase
         }
     }
 
+    public sealed record ManualShipmentCandidatesRequest(string? CustomerId, string? ReplicaId);
+
     public sealed record ManualShipmentCandidatesDto(IReadOnlyList<ManualShipmentCandidateDto> Orders, bool CanSuggestSelection);
 
     /// <summary>Seçilebilir siparişin jetonu ve ödeme isteğinin kapanış kanıtı. İstek geçmişi yoksa false, geçmişin kalanı bilinmiyorsa boş.</summary>
     public sealed record ManualShipmentCandidateDto(Guid OrderId, int Version, Guid SessionId, bool? PaidRequest);
 
     /// <summary>Elle gir seçicisinin salt okunur aday kanıtı. Kalp atışı yazmaz; müşteri anahtarı bağlama komutuyla aynı kuralla çözülür.</summary>
-    [HttpGet("manual-shipment-candidates")]
+    [HttpPost("manual-shipment-candidates")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> ManualShipmentCandidates(
-        Guid licenseId, [FromQuery] string? customerId, [FromQuery] string? replicaId,
+        Guid licenseId, [FromBody] ManualShipmentCandidatesRequest req,
         [FromServices] PaymentExpectationReader expectations, [FromServices] PaymentPersonResolver people, CancellationToken ct)
     {
         var tenant = User.GetTenantCustomerId();
@@ -289,8 +291,9 @@ public sealed class LicensesSalesController : ControllerBase
             .SingleOrDefaultAsync(ct);
         if (mode is null) return NotFound();
 
+        var customerId = req.CustomerId;
         if (string.IsNullOrWhiteSpace(customerId) || customerId.Length > AttachShipmentCommandHandler.MaxCustomerIdLength
-            || !Guid.TryParse(replicaId, out var replica) || replica == Guid.Empty)
+            || !Guid.TryParse(req.ReplicaId, out var replica) || replica == Guid.Empty)
             return Problem(title: "invalid-request", detail: "Müşteri anahtarı veya kopya kimliği geçersiz.", statusCode: 400);
         if (!await _db.WpfReplicas.AsNoTracking().AnyAsync(r => r.LicenseId == licenseId && r.ReplicaId == replica, ct))
             return NotFound();

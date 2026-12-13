@@ -75,9 +75,10 @@ public sealed partial class LicenseApiClient
     public Task<BankApiResult<ManualShipmentCandidatesDto>> GetManualShipmentCandidateProofAsync(
         Guid licenseId, Guid replicaId, long authGeneration, string customerId, CancellationToken ct)
     {
-        var path = $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates"
-            + $"?customerId={Uri.EscapeDataString(customerId)}&replicaId={replicaId:D}";
-        return SendBankAsync<ManualShipmentCandidatesDto>(licenseId, HttpMethod.Get, path, ct,
+        // Eski müşteri anahtarları kişisel veri içerebilir. Erişim günlüğüne girmemesi için gövdede taşı.
+        var path = $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates";
+        return SendBankAsync<ManualShipmentCandidatesDto>(licenseId, HttpMethod.Post, path, ct,
+            new { customerId, replicaId },
             isValid: value => value.Orders is { } orders
                 && orders.All(row => row is not null && row.OrderId != Guid.Empty
                     && row.SessionId != Guid.Empty && row.Version >= 0)

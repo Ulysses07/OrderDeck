@@ -270,8 +270,7 @@ public sealed partial class DekontEkleViewModel
                 }
                 catch (Exception ex)
                 {
-                    _log.LogWarning("Alıcı ödemeli işareti yazılamadı: {CustomerId}, {ErrorType}",
-                        person.LeasedId, ex.GetType().Name);
+                    _log.LogWarning("Alıcı ödemeli işareti yazılamadı ({ErrorType})", ex.GetType().Name);
                     ShipmentWarning = flagWarning;
                 }
             }

@@ -67,6 +67,27 @@ public sealed class LicenseApiClientBankTests
     }
 
     [Fact]
+    public async Task Elle_gir_ham_musteri_anahtarini_ve_kopyayi_yalniz_Post_govdesinde_tasir()
+    {
+        using var fixture = new Fixture(_ => FakeHttpMessageHandler.Json(200,
+            """{"orders":[],"canSuggestSelection":false}"""));
+        var license = Guid.NewGuid();
+        var replica = Guid.NewGuid();
+        var customer = $"Yerel/Alıcı+{Guid.NewGuid():N}";
+
+        var result = await fixture.Client.GetManualShipmentCandidateProofAsync(
+            license, replica, fixture.Generation, customer, CancellationToken.None);
+
+        Assert.NotNull(result.Value);
+        AssertBankRequest(Assert.Single(fixture.Bank.Requests), license, HttpMethod.Post,
+            $"/api/v1/licenses/{license:D}/sales/manual-shipment-candidates");
+        using var body = JsonDocument.Parse(Assert.Single(fixture.BankBodies));
+        Assert.Equal(2, body.RootElement.EnumerateObject().Count());
+        Assert.Equal(customer, body.RootElement.GetProperty("customerId").GetString());
+        Assert.Equal(replica, body.RootElement.GetProperty("replicaId").GetGuid());
+    }
+
+    [Fact]
     public async Task Bos_lisans_veya_belirsiz_hesap_istek_gondermez()
     {
         using var fixture = new Fixture(_ => throw new InvalidOperationException());

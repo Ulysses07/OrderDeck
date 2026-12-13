@@ -24,6 +24,8 @@ namespace OrderDeck.App.ViewModels;
 public sealed partial class CustomerDetailViewModel : ViewModelBase
 {
     private const string BankScopeChangedMessage = "Banka kapsamı değişti. Müşteri kartını yeniden açın.";
+    private const string RecipientPaysChangedMessage =
+        "Bağlı hesaplar veya alıcı ödemeli işareti değişti. İşaret görünüyorsa işlemi yeniden onaylayın.";
 
     private readonly CustomerRepository _customers;
     private readonly LabelRepository _labels;
@@ -190,10 +192,11 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _bankScopeChanged = false;
         if (!CheckBankScope()) return false;
 
-        var c = _customers.GetById(customerId);
+        var card = _customers.GetPaymentPersonForCard(customerId);
+        var c = card.Members.FirstOrDefault(member => member.Id == card.Person.LeasedId);
         if (!CheckBankScope() || c is null) return false;
 
-        // U12: GetById taşınmış Id'yi asıl kayda çözer. Pencere GÜNCEL Id'yi saklar; metodun
+        // U12: Kart okuması taşınmış Id'yi asıl kayda çözer. Pencere GÜNCEL Id'yi saklar; metodun
         // geri kalanı (etiket, çekiliş, grup, bakiye okumaları) da onu kullanır. Kayıt yolları
         // (not, telefon) ayrıca kendileri çözer — pencere açıkken taşınma da olabilir.
         customerId = c.Id;
@@ -219,7 +222,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         Tckn = c.Tckn;
 
         RecipientPaysMessage = null;
-        ReloadPerson(c);
+        ShowPerson(card);
 
         if (!CheckBankScope()) return false;
         ReloadLabels();
@@ -245,15 +248,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         return true;
     }
 
-    private void ReloadPerson(Customer? customer)
+    private void ShowPerson((PaymentPerson Person, IReadOnlyList<Customer> Members) card)
     {
-        _paymentPerson = customer is null ? null : _customers.GetPaymentPerson(customer.Id);
-        RecipientPaysActive = _paymentPerson?.RecipientPaysActive == true;
+        _paymentPerson = card.Person;
+        RecipientPaysActive = card.Person.RecipientPaysActive;
 
-        var members = customer is null ? Array.Empty<Customer>()
-            : !string.IsNullOrWhiteSpace(customer.GroupId) ? _customers.GetGroupMembers(customer.GroupId)
-            : new[] { customer };
-        var identities = members.Select(member =>
+        var identities = card.Members.Select(member =>
             $"{CustomerIdentityText.PlatformLabel(member.Platform)}: {CustomerIdentityText.Handle(member)}").ToList();
         if (Identities.SequenceEqual(identities)) return;
 
@@ -267,12 +267,12 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         try
         {
             if (!CheckBankScope()) return;
-            ReloadPerson(_customers.GetById(_customerId));
+            ShowPerson(_customers.GetPaymentPersonForCard(_customerId));
             if (!RecipientPaysActive) RecipientPaysMessage = null;
         }
         catch (Exception ex)
         {
-            _log?.LogDebug(ex, "Could not refresh recipient-pays status for customer {CustomerId}", _customerId);
+            _log?.LogDebug("Alıcı ödemeli işareti yenilenemedi ({ErrorType})", ex.GetType().Name);
         }
     }
 
@@ -295,12 +295,29 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(CanClearRecipientPays))]
     private async Task ClearRecipientPaysAsync()
     {
-        var person = _paymentPerson;
-        if (_drawers is null || person?.RecipientPaysActive != true) return;
+        if (_drawers is null || _customerId is null || !RecipientPaysActive) return;
 
         try
         {
             if (!CheckBankScope()) return;
+            var displayed = _paymentPerson;
+            var card = _customers.GetPaymentPersonForCard(_customerId);
+            if (!CheckBankScope()) return;
+            ShowPerson(card);
+            var person = card.Person;
+            // Hesaplar değiştiyse operatör önce güncel kartı görsün, bu tıklamayla onay açılmasın.
+            if (displayed is null || !displayed.MemberIds.ToHashSet(StringComparer.Ordinal).SetEquals(person.MemberIds))
+            {
+                RecipientPaysMessage = RecipientPaysChangedMessage;
+                return;
+            }
+
+            if (!person.RecipientPaysActive)
+            {
+                RecipientPaysMessage = null;
+                return;
+            }
+
             var confirmed = await _drawers.ShowAsync("Alıcı ödemeli işaretini kaldır",
                 drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
                     "Bu kişinin bağlı hesaplarındaki alıcı ödemeli işareti kaldırılsın mı?", "Kaldır"));
@@ -308,7 +325,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
             var scopeCurrent = true;
             var writeGuard = _isBankScopeCurrentOnWrite;
-            var cleared = _customers.TryClearRecipientPaysForPerson(person.LeasedId, person.MemberIds,
+            var cleared = _customers.TryClearRecipientPaysForPerson(person.LeasedId, person.Members,
                 writeGuard is null ? null : write => scopeCurrent = writeGuard(write));
             if (!scopeCurrent)
             {
@@ -317,16 +334,14 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             }
 
             if (cleared)
-                _log?.LogInformation("Recipient-pays flag removal confirmed for customer {CustomerId}", person.LeasedId);
+                _log?.LogInformation("Alıcı ödemeli işareti kaldırıldı.");
 
-            ReloadPerson(_customers.GetById(person.LeasedId));
-            RecipientPaysMessage = cleared
-                ? null
-                : "Bağlı hesaplar değişti. İşaret görünüyorsa işlemi yeniden onaylayın.";
+            ShowPerson(_customers.GetPaymentPersonForCard(person.LeasedId));
+            RecipientPaysMessage = cleared ? null : RecipientPaysChangedMessage;
         }
         catch (Exception ex)
         {
-            _log?.LogWarning(ex, "Could not complete recipient-pays flag removal for customer {CustomerId}", person.LeasedId);
+            _log?.LogWarning("Alıcı ödemeli işareti kaldırılamadı ({ErrorType})", ex.GetType().Name);
             RecipientPaysMessage = "İşaretin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın.";
         }
     }

@@ -53,8 +53,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
     /// Guid. Bağlanamayan gövde (Guid olmayan <c>requestId</c>) eyleme ulaşmaz: personel de <c>owner-only</c> değil,
     /// <c>[ApiController]</c>'ın 400 <c>ValidationProblem</c>'ını alır (koruma). Reddedilen istek hiçbir şey yazmaz (tahsis, kayıt
     /// jetonu, olay); sahip 200 alır.</summary>
-    [Fact]
-    public async Task Tahsis_geri_almasi_yalniz_sahip_personel_403()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tahsis_geri_almasi_yalniz_sahip_personel_403(bool? matchingHeader)
     {
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
@@ -63,8 +66,13 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var (record, _, allocation) = await ReceiptAllocationAsync(tenant, license, customer, 300m, DateTimeOffset.UtcNow.AddHours(-1));
         var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
-        staff.DefaultRequestHeaders.Add(BankLicenseHeader, Guid.NewGuid().ToString());
-        stock.DefaultRequestHeaders.Add(BankLicenseHeader, Guid.NewGuid().ToString());
+        if (matchingHeader is bool matches)
+        {
+            var header = (matches ? license : Guid.NewGuid()).ToString();
+            staff.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+            stock.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+            tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+        }
 
         var denied = await ExpectProblemAsync(await ReverseRawAsync(staff, allocation.Id, ReverseBody()),
             HttpStatusCode.Forbidden, "owner-only", "personel");
@@ -79,6 +87,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
                 $"personel de owner-only değil, [ApiController]'ın ValidationProblem'ını alır: {unboundJson}");
         await ExpectProblemAsync(await ReverseRawAsync(stock, allocation.Id, ReverseBody()), HttpStatusCode.Forbidden,
             "stock-staff-forbidden", "stok personeli");
+        if (matchingHeader == false)
+        {
+            (await ReverseRawAsync(tenant.Client, allocation.Id, ReverseBody())).StatusCode.Should().Be(HttpStatusCode.NotFound);
+            tenant.Client.DefaultRequestHeaders.Remove(BankLicenseHeader);
+        }
         foreach (var (why, body) in new (string, object)[]
                  {
                      ("requestId yok", new { }),

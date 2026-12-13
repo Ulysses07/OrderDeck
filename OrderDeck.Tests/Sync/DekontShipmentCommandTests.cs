@@ -486,6 +486,52 @@ public sealed class DekontShipmentCommandTests : IDisposable
         else Assert.Null(vm.ShipmentWarning);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Elle_gir_kapatma_ve_isaret_yazma_hatasinda_ham_anahtari_gunluge_yazmaz(bool closeWithoutAttach)
+    {
+        Threshold(500m, 50m);
+        var customer = $"Yerel/Alıcı+{Guid.NewGuid():N}";
+        var session = _bed.LocalSession(ended: false);
+        var label = _bed.LocalLabel(session, customer, 150m);
+        _bed.Exec("UPDATE Label SET ServerVersion = 1 WHERE Id = @label", new { label });
+        var replica = _bed.Envelope.ReplicaId;
+        Server.SeedSession(Guid.Parse(session), SalesEditTestBed.T0, null, owner: replica);
+        var row = _bed.LabelRepo.GetById(label)!;
+        Server.SeedOrder(new FakeSalesServer.OrderBody(Guid.Parse(label), Guid.Parse(session), customer,
+            row.Platform, row.Username, row.DisplayName, row.MessageText, row.Code, row.Price,
+            DateTimeOffset.FromUnixTimeSeconds(row.AddedAt), DateTimeOffset.FromUnixTimeSeconds(row.PrintedAt!.Value),
+            null, null, false, false, false, null, null, null, null, null, null, null, null, null),
+            version: 1, origin: replica);
+        _bed.Exec("""
+            CREATE TRIGGER IsaretHatasi BEFORE UPDATE OF RecipientPaysActive ON Customer
+            WHEN NEW.RecipientPaysActive = 1
+            BEGIN SELECT RAISE(ABORT, 'İşaret yazılamadı'); END;
+            """);
+        _bed.ModeOn();
+        var log = new CapturingLogger<DekontEkleViewModel>();
+        var drawers = new Drawers { Directive = ShipmentDirective.RecipientPays };
+        if (closeWithoutAttach) drawers.SelectOrders = selection => selection.TryCloseWithoutAttach();
+        var vm = Vm("150", drawers, log: log);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+
+        Assert.True(await vm.SaveAsync());
+
+        if (closeWithoutAttach)
+        {
+            Assert.Empty(Server.CommandCalls);
+            Assert.Contains("bağlamadan kapatıldı", Assert.Single(log.Entries).Message);
+        }
+        else
+        {
+            Assert.Contains("işareti", vm.ShipmentWarning);
+            Assert.Contains("işareti yazılamadı", Assert.Single(log.Warnings).Message);
+        }
+        foreach (var entry in log.Entries)
+            Assert.DoesNotContain(customer, entry.Full);
+    }
+
     [Fact]
     public async Task Baglama_yola_ciktiktan_sonra_ucret_degisirse_onayli_yonerge_yine_gonderilir()
     {

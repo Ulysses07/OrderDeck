@@ -35,8 +35,9 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         await RunnerSeed.OrderAsync(kit, own, customer, 800m, o => o.ShipmentId = Guid.NewGuid());
         await RunnerSeed.OrderAsync(kit, own, RunnerSeed.NewCustomer(), 900m);
 
-        using var response = await kit.Client.GetAsync(Url(kit.LicenseId, customerId, kit.ReplicaId));
+        using var response = await PostAsync(kit.Client, kit.LicenseId, customer, kit.ReplicaId);
         response.StatusCode.Should().Be(HttpStatusCode.OK);
+        Assert.True(response.Headers.CacheControl?.NoStore);
         var json = await response.Content.ReadFromJsonAsync<JsonElement>();
         json.EnumerateObject().Select(p => p.Name).Should().Equal("orders", "canSuggestSelection");
         var orders = json.GetProperty("orders").EnumerateArray().ToDictionary(o => o.GetProperty("orderId").GetGuid());
@@ -64,7 +65,7 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         var eligible = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
         await RunnerSeed.OrderAsync(kit, session, customer, 200m, o => o.OriginReplicaId = null);
 
-        var json = await kit.Client.GetFromJsonAsync<JsonElement>(Url(kit.LicenseId, customer, kit.ReplicaId));
+        var json = await ReadAsync(kit, customer);
         var orders = json.GetProperty("orders").EnumerateArray();
         var row = orders.Should().ContainSingle().Subject;
         row.GetProperty("orderId").GetGuid().Should().Be(eligible.Id);
@@ -97,7 +98,6 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         var customer = canonical.ToString("N");
         var live = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
         await RunnerSeed.OrderAsync(kit, live, customer, 100m);
-        var url = Url(kit.LicenseId, canonical, kit.ReplicaId);
         await SuggestionAsync(true, "kişinin bütün bağsızları aday");
 
         var legacy = await RunnerSeed.OrderAsync(kit, live, customer, 100m, o => o.OriginReplicaId = null);
@@ -121,7 +121,7 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
 
         async Task SuggestionAsync(bool expected, string because)
         {
-            var json = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+            var json = await ReadAsync(kit, customer);
             json.GetProperty("canSuggestSelection").GetBoolean().Should().Be(expected, because);
         }
 
@@ -153,9 +153,8 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         });
         var payment = await RunnerSeed.PaymentAsync(kit, 100m);
         await RunnerSeed.AllocateAsync(kit, payment, allocationRecord, 100m, now.AddHours(-3));
-        var url = Url(kit.LicenseId, copy, kit.ReplicaId);
 
-        var first = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        var first = await ReadAsync(kit, copy.ToString("N"));
         Mark(first, allocated.Id).GetBoolean().Should().BeTrue();
         Mark(first, balancePaid.Id).GetBoolean().Should().BeTrue();
         Mark(first, neverRequested.Id).GetBoolean().Should().BeFalse();
@@ -163,7 +162,7 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         await kit.WithDbAsync(async db =>
             (await db.PaymentExpectationAllocations.SingleAsync(a => a.ExpectationId == allocationRecord)).ReversedAt = now);
 
-        var second = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        var second = await ReadAsync(kit, copy.ToString("N"));
         Mark(second, allocated.Id).GetBoolean().Should().BeFalse();
         Mark(second, balancePaid.Id).GetBoolean().Should().BeTrue();
         (await kit.OrderAsync(allocated.Id)).SyncVersion.Should().Be(allocated.SyncVersion);
@@ -183,9 +182,8 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         await RunnerSeed.RequestAsync(kit, customer, session, [old], 0m, now.AddYears(-1));
         var payment = await RunnerSeed.PaymentAsync(kit, 200m);
         await RunnerSeed.StepAsync(kit, payment, customer, [new RunnerSeed.Row(neverRequested.Id, 200m)]);
-        var url = Url(kit.LicenseId, customerId, kit.ReplicaId);
 
-        var first = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        var first = await ReadAsync(kit, customer);
         Mark(first, old.Id).GetBoolean().Should().BeFalse("eski kayıt okuma kapsamındayken kalan biliniyor");
 
         for (var i = 0; i < PaymentExpectationReader.MaxScopes; i++)
@@ -194,7 +192,7 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
             await RunnerSeed.RequestAsync(kit, customer, newerSession, [], 0m, now.AddMinutes(-60 - i));
         }
 
-        var capped = await kit.Client.GetFromJsonAsync<JsonElement>(url);
+        var capped = await ReadAsync(kit, customer);
         Mark(capped, old.Id).ValueKind.Should().Be(JsonValueKind.Null, "kayıt var fakat süresi dolmuş kapsam okuma tavanının dışında");
         Mark(capped, neverRequested.Id).GetBoolean().Should().BeFalse("bekleyen kargo adımı bir ödeme isteği kaydı değildir");
     }
@@ -209,30 +207,32 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         await kit.SeedReplicaAsync(kit.ReplicaId, now);
         await other.SeedReplicaAsync(other.ReplicaId, now);
         await off.SeedReplicaAsync(off.ReplicaId, now);
-        var customer = Guid.NewGuid();
+        var customer = Guid.NewGuid().ToString("N");
         var otherSession = await other.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
-        await RunnerSeed.OrderAsync(other, otherSession, customer.ToString("N"), 100m);
+        await RunnerSeed.OrderAsync(other, otherSession, customer, 100m);
 
-        var empty = await kit.Client.GetFromJsonAsync<JsonElement>(Url(kit.LicenseId, customer, kit.ReplicaId));
+        using var get = await kit.Client.GetAsync(Url(kit.LicenseId));
+        get.StatusCode.Should().Be(HttpStatusCode.MethodNotAllowed);
+        var empty = await ReadAsync(kit, customer);
         empty.GetProperty("orders").GetArrayLength().Should().Be(0);
-        await RejectAsync(Url(other.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
-        await RejectAsync(Url(kit.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
-        await RejectAsync(Url(kit.LicenseId, customer, Guid.NewGuid()), HttpStatusCode.NotFound);
-        await RejectAsync(Url(kit.LicenseId, " ", kit.ReplicaId), HttpStatusCode.BadRequest, "invalid-request");
-        await RejectAsync(Url(kit.LicenseId, new string('x', AttachShipmentCommandHandler.MaxCustomerIdLength + 1), kit.ReplicaId),
+        await RejectAsync(PostAsync(kit.Client, other.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
+        await RejectAsync(PostAsync(kit.Client, kit.LicenseId, customer, other.ReplicaId), HttpStatusCode.NotFound);
+        await RejectAsync(PostAsync(kit.Client, kit.LicenseId, customer, Guid.NewGuid()), HttpStatusCode.NotFound);
+        await RejectAsync(PostAsync(kit.Client, kit.LicenseId, " ", kit.ReplicaId), HttpStatusCode.BadRequest, "invalid-request");
+        await RejectAsync(PostAsync(kit.Client, kit.LicenseId, new string('x', AttachShipmentCommandHandler.MaxCustomerIdLength + 1), kit.ReplicaId),
             HttpStatusCode.BadRequest, "invalid-request");
-        await RejectAsync(Url(kit.LicenseId, customer, Guid.Empty), HttpStatusCode.BadRequest, "invalid-request");
-        await RejectAsync(Url(off.LicenseId, customer, off.ReplicaId), HttpStatusCode.Conflict, "mode-off");
+        await RejectAsync(PostAsync(kit.Client, kit.LicenseId, customer, Guid.Empty), HttpStatusCode.BadRequest, "invalid-request");
+        await RejectAsync(PostAsync(kit.Client, off.LicenseId, customer, off.ReplicaId), HttpStatusCode.Conflict, "mode-off");
 
         var state = await kit.Client.GetFromJsonAsync<JsonElement>($"/api/v1/licenses/{kit.LicenseId:D}/sales/state");
         state.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
         state.GetProperty("supportsManualShipmentCandidateProof").GetBoolean().Should().BeTrue();
-        await RejectAsync($"/api/v1/licenses/{other.LicenseId:D}/sales/state", HttpStatusCode.NotFound);
+        await RejectAsync(kit.Client.GetAsync($"/api/v1/licenses/{other.LicenseId:D}/sales/state"), HttpStatusCode.NotFound);
         (await kit.ReadDbAsync(db => db.WpfReplicas.CountAsync(r => r.LicenseId == kit.LicenseId))).Should().Be(1);
 
-        async Task RejectAsync(string url, HttpStatusCode status, string? title = null)
+        static async Task RejectAsync(Task<HttpResponseMessage> pending, HttpStatusCode status, string? title = null)
         {
-            using var response = await kit.Client.GetAsync(url);
+            using var response = await pending;
             response.StatusCode.Should().Be(status);
             var json = await response.Content.ReadFromJsonAsync<JsonElement>();
             json.TryGetProperty("orders", out _).Should().BeFalse();
@@ -250,7 +250,7 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
         await kit.SeedOrdersAsync(released, SalesCommandService.MaxSetOrders + 1, o => o.CustomerId = customer.ToString("N"));
 
-        using var response = await kit.Client.GetAsync(Url(kit.LicenseId, customer, kit.ReplicaId));
+        using var response = await PostAsync(kit.Client, kit.LicenseId, customer.ToString("N"), kit.ReplicaId);
         response.StatusCode.Should().Be(HttpStatusCode.Conflict);
         var json = await response.Content.ReadFromJsonAsync<JsonElement>();
         json.GetProperty("title").GetString().Should().Be("too-many-candidates");
@@ -260,9 +260,15 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
     private static JsonElement Mark(JsonElement response, Guid orderId) => response.GetProperty("orders").EnumerateArray()
         .Single(o => o.GetProperty("orderId").GetGuid() == orderId).GetProperty("paidRequest");
 
-    private static string Url(Guid licenseId, Guid customerId, Guid replicaId) =>
-        Url(licenseId, customerId.ToString("N"), replicaId);
+    private static string Url(Guid licenseId) => $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates";
 
-    private static string Url(Guid licenseId, string customerId, Guid replicaId) =>
-        $"/api/v1/licenses/{licenseId:D}/sales/manual-shipment-candidates?customerId={Uri.EscapeDataString(customerId)}&replicaId={replicaId:D}";
+    private static Task<HttpResponseMessage> PostAsync(HttpClient client, Guid licenseId, string customerId, Guid replicaId) =>
+        client.PostAsJsonAsync(Url(licenseId), new { customerId, replicaId });
+
+    private static async Task<JsonElement> ReadAsync(SalesCommandTestKit kit, string customerId)
+    {
+        using var response = await PostAsync(kit.Client, kit.LicenseId, customerId, kit.ReplicaId);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        return await response.Content.ReadFromJsonAsync<JsonElement>();
+    }
 }

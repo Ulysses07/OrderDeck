@@ -18,7 +18,8 @@ public sealed record PaymentPersonMember(
     bool RecipientPaysActive = false,
     decimal TotalAmount = 0m,
     string? Platform = null,
-    string? Username = null);
+    string? Username = null,
+    long? RecipientPaysChangedAt = null);
 
 /// <summary>
 /// "Ödeme iste"nin kişisi: tıklanan (kiralanan) satır + aynı kişinin bütün satırları

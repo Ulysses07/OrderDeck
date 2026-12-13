@@ -4,6 +4,7 @@ using System.Data;
 using System.Linq;
 using System.Text;
 using Dapper;
+using Microsoft.Data.Sqlite;
 using OrderDeck.Core.Customers;
 
 namespace OrderDeck.Core.Storage.Repositories;
@@ -191,15 +192,20 @@ public sealed class CustomerRepository
         return true;
     }
 
-    /// <summary>Onaylanan üye kümesi ve varsa banka kapsamı yazma kilidi altında hâlâ geçerliyse
-    /// kişinin silinmemiş üyelerindeki açık alıcı ödemeli işaretlerini temizler.</summary>
-    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<string> expectedMemberIds,
+    /// <summary>Onaylanan üyeler, alıcı ödemeli tercihleri ve varsa banka kapsamı yazma kilidi altında
+    /// hâlâ geçerliyse kişinin silinmemiş üyelerindeki açık işaretleri temizler.</summary>
+    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<PaymentPersonMember> expectedMembers,
         Func<DbWrite, bool>? isScopeCurrent = null)
     {
+        // Aynı işaret daha yeni bir karar olabilir. Telefon gibi ilgisiz alanlar ve üye sırası onayı bozmaz.
+        static (string Id, bool Purged, bool Active, long? ChangedAt) Snapshot(PaymentPersonMember member) =>
+            (member.Id, member.Purged, member.RecipientPaysActive, member.RecipientPaysChangedAt);
+
         using var write = DbWrite.Begin(_factory);
         var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
-        if (isScopeCurrent?.Invoke(write) == false || person.MemberIds.Count == 0 ||
-            !new HashSet<string>(person.MemberIds, StringComparer.Ordinal).SetEquals(expectedMemberIds))
+        if (isScopeCurrent?.Invoke(write) == false || person.Members.Count == 0 ||
+            person.Members.Count != expectedMembers.Count ||
+            !person.Members.Select(Snapshot).ToHashSet().SetEquals(expectedMembers.Select(Snapshot)))
             return false;
 
         // Tekil yazım gibi yalnız bayrak kolonunu değiştirir. 045'in tetikleyicileri
@@ -681,6 +687,20 @@ public sealed class CustomerRepository
 
         using var conn = _factory.Open();
         return ReadPaymentPerson(conn, null, customerId);
+    }
+
+    /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
+    /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
+    public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)
+    {
+        using var conn = _factory.Open();
+        // SQLite'ta salt okuma için yazma kilidi alma.
+        using var tx = conn is SqliteConnection sqlite ? sqlite.BeginTransaction(deferred: true) : conn.BeginTransaction();
+        var person = ReadPaymentPerson(conn, tx, customerId);
+        var members = conn.Query<Row>("SELECT * FROM Customer WHERE Id IN @ids ORDER BY Platform",
+            new { ids = person.MemberIds }, tx).Select(Map).ToList();
+        tx.Commit();
+        return (person, members);
     }
 
     private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)

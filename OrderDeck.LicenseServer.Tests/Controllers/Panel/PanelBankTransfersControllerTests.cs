@@ -66,9 +66,14 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     /// <summary>Uçlar <c>[AllowStockStaff]</c> taşımaz (§6): stok personeli listede, sayaçta, seçicide, <c>requests</c>'te ve
     /// "Evet"te (<c>confirm</c>) 403 <c>stock-staff-forbidden</c> alır; personel ve sahip 200 (seçici, <c>requests</c> ve
-    /// <c>confirm</c> karar ucudur: lisans <c>enabled</c>; <c>confirm</c> her çağrıda yeni bir soruya).</summary>
-    [Fact]
-    public async Task Stok_personeli_403_personel_ve_sahip_200()
+    /// <c>confirm</c> karar ucudur: lisans <c>enabled</c>; <c>confirm</c> her çağrıda yeni bir soruya).
+    /// Uyuşmayan başlık yalnız yetkili rollerin yanıtını 404 yapar.</summary>
+    [Theory]
+    [InlineData(null, HttpStatusCode.OK)]
+    [InlineData(true, HttpStatusCode.OK)]
+    [InlineData(false, HttpStatusCode.NotFound)]
+    public async Task Stok_personeli_403_personel_ve_sahip_200_veya_kapsam_disinda_404(
+        bool? matchingHeader, HttpStatusCode authorizedStatus)
     {
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
@@ -78,32 +83,48 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var tx = await AddTxAsync(license, DateTimeOffset.UtcNow.AddHours(-1));
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
         var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
-        stock.Client.DefaultRequestHeaders.Add(BankLicenseHeader, Guid.NewGuid().ToString());
-        staff.Client.DefaultRequestHeaders.Add(BankLicenseHeader, license.ToString());
 
-        var calls = new (string Name, Func<HttpClient, Task<HttpResponseMessage>> Send)[]
+        await CheckRoleAsync(stock.Client, HttpStatusCode.Forbidden);
+        await CheckRoleAsync(staff.Client, authorizedStatus);
+        await CheckRoleAsync(tenant.Client, authorizedStatus);
+
+        async Task CheckRoleAsync(HttpClient client, HttpStatusCode expected)
         {
-            ("count", c => c.GetAsync($"{Route}/count")),
-            ("awaiting", c => c.GetAsync($"{Route}?state=awaiting")),
-            ("approved", c => c.GetAsync($"{Route}?state=approved")),
-            ("customers", c => CustomersRawAsync(c, username)),
-            ("requests", c => RequestsRawAsync(c, tx.Id, customer)),
-            ("confirm", async c => await DecisionRawAsync(c,
-                (await AddTransferAsync(license, PaymentMatchDecision.Awaiting, DateTimeOffset.UtcNow.AddHours(-1))).Id, "confirm",
-                revision: 1, customer: customer)),
-        };
-        foreach (var (name, send) in calls)
-        {
-            var denied = await send(stock.Client);
-            denied.StatusCode.Should().Be(HttpStatusCode.Forbidden, name);
-            (await TitleAsync(denied)).Should().Be("stock-staff-forbidden", name);
-            (await send(staff.Client)).StatusCode.Should().Be(HttpStatusCode.OK, name);
-            (await send(tenant.Client)).StatusCode.Should().Be(HttpStatusCode.OK, name);
+            if (matchingHeader is bool matches)
+                client.DefaultRequestHeaders.Add(BankLicenseHeader, (matches ? license : Guid.NewGuid()).ToString());
+
+            var question = await AddTransferAsync(license, PaymentMatchDecision.Awaiting, DateTimeOffset.UtcNow.AddHours(-1));
+            var calls = new (string Name, Func<Task<HttpResponseMessage>> Send)[]
+            {
+                ("count", () => client.GetAsync($"{Route}/count")),
+                ("awaiting", () => client.GetAsync($"{Route}?state=awaiting")),
+                ("approved", () => client.GetAsync($"{Route}?state=approved")),
+                ("customers", () => CustomersRawAsync(client, username)),
+                ("requests", () => RequestsRawAsync(client, tx.Id, customer)),
+                ("confirm", () => DecisionRawAsync(client, question.Id, "confirm", revision: 1, customer: customer)),
+            };
+            foreach (var (name, send) in calls)
+            {
+                using var response = await send();
+                response.StatusCode.Should().Be(expected, name);
+                if (expected == HttpStatusCode.Forbidden)
+                    (await TitleAsync(response)).Should().Be("stock-staff-forbidden", name);
+            }
+
+            if (expected == HttpStatusCode.OK) return;
+            if (expected == HttpStatusCode.Forbidden)
+            {
+                using var invalid = await client.PostAsync($"{Route}/{tx.Id}/confirm",
+                    new StringContent("{", Encoding.UTF8, "application/json"));
+                invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            }
+
+            var row = await RowAsync(question.Id);
+            (row.Decision, row.DecisionRevision).Should().Be((PaymentMatchDecision.Awaiting, 1));
+            (await BankPaymentsAsync(question.Id)).Should().BeEmpty();
+            (await WithDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.LicenseId == license))).Should().BeFalse();
+            (await WithDbAsync(db => db.PaymentExpectationAllocations.AnyAsync(a => a.LicenseId == license))).Should().BeFalse();
         }
-
-        using var invalid = await stock.Client.PostAsync($"{Route}/{tx.Id}/confirm",
-            new StringContent("{", Encoding.UTF8, "application/json"));
-        invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
     }
 
     [Theory]

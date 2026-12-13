@@ -110,7 +110,7 @@ public sealed class CustomerStampedWritersTests : IDisposable
         secondRepo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeTrue();
         var watermark = initial.Max(row => row.SyncSeq);
 
-        var expected = _repo.GetPaymentPerson(instagram).MemberIds.Reverse().ToArray();
+        var expected = _repo.GetPaymentPerson(instagram).Members.Reverse().ToArray();
         _repo.TryClearRecipientPaysForPerson(instagram, expected).Should().BeTrue();
         _repo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeFalse();
 
@@ -128,7 +128,8 @@ public sealed class CustomerStampedWritersTests : IDisposable
         secondRepo.GetPaymentPerson(instagram).RecipientPaysActive.Should().BeFalse();
         secondRepo.GetById(unrelated)!.RecipientPaysActive.Should().BeTrue();
 
-        _repo.TryClearRecipientPaysForPerson(tiktok, expected).Should().BeTrue();
+        _repo.TryClearRecipientPaysForPerson(tiktok, expected).Should().BeFalse("önceki onayın damgaları değişti");
+        _repo.TryClearRecipientPaysForPerson(tiktok, _repo.GetPaymentPerson(tiktok).Members).Should().BeTrue();
         sender.GetForPush(updates.Max(row => row.SyncSeq), 10).Should().BeEmpty();
     }
 
@@ -149,7 +150,7 @@ public sealed class CustomerStampedWritersTests : IDisposable
         var person = _repo.GetPaymentPerson(live);
         var purgedSeq = Seq(purged);
 
-        _repo.TryClearRecipientPaysForPerson(live, person.MemberIds).Should().BeTrue();
+        _repo.TryClearRecipientPaysForPerson(live, person.Members).Should().BeTrue();
 
         _repo.GetById(live)!.RecipientPaysActive.Should().BeFalse();
         _repo.GetById(purged)!.RecipientPaysActive.Should().BeTrue();
@@ -191,6 +192,46 @@ public sealed class CustomerStampedWritersTests : IDisposable
         Stamp(canonical, "RecipientPaysChangedAt").Should().NotBeNull();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Alici_odemeli_temizligi_ayni_damgada_silinmislik_veya_isaret_degisimini_reddeder(bool purge)
+    {
+        var first = Chat(Guid.NewGuid().ToString("N"));
+        var second = Chat(Guid.NewGuid().ToString("N"), "tiktok");
+        var group = Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { first, second })
+        {
+            _repo.SetGroupId(id, group);
+            _repo.SetRecipientPaysActive(id, true);
+            SetStamp(id, "RecipientPaysChangedAt", T2);
+        }
+        var expected = _repo.GetPaymentPerson(first).Members;
+        if (purge)
+        {
+            using var c = _db.Open();
+            c.Execute("UPDATE Customer SET PurgedAt = @T2 WHERE Id = @second", new { T2, second });
+        }
+        else
+        {
+            // Aynı damgada değer farklıysa müşteri akışı sunucunun değerini alır.
+            var sync = new CustomerSyncRepository(_db);
+            var row = _repo.GetById(second)!;
+            sync.ApplyServerCustomer(new(second, row.Platform, row.Username, false,
+                new CustomerSyncState { RecipientPaysActive = false, RecipientPaysChangedAt = T2 }), 0, 100)
+                .Should().Be(FeedApplyResult.Updated);
+        }
+        var before = (Seq(first), Seq(second));
+
+        _repo.TryClearRecipientPaysForPerson(first, expected).Should().BeFalse();
+
+        (Seq(first), Seq(second)).Should().Be(before);
+        _repo.GetById(first)!.RecipientPaysActive.Should().BeTrue();
+        _repo.GetById(second)!.RecipientPaysActive.Should().Be(purge);
+        Stamp(first, "RecipientPaysChangedAt").Should().Be(T2);
+        Stamp(second, "RecipientPaysChangedAt").Should().Be(T2);
+    }
+
     [Fact]
     public void Alici_odemeli_temizligi_ayni_sayida_farkli_uyeyi_reddeder()
     {
@@ -203,7 +244,7 @@ public sealed class CustomerStampedWritersTests : IDisposable
         foreach (var id in new[] { instagram, tiktok, replacement })
             _repo.SetRecipientPaysActive(id, true);
 
-        var expected = _repo.GetPaymentPerson(instagram).MemberIds;
+        var expected = _repo.GetPaymentPerson(instagram).Members;
         _repo.UnmergeGroup(group);
         _repo.SetGroupId(instagram, group);
         _repo.SetGroupId(replacement, group);
@@ -227,11 +268,12 @@ public sealed class CustomerStampedWritersTests : IDisposable
             c.Execute("INSERT INTO CustomerRedirect (FromId, ToId, At) VALUES (@alias, @canonical, 1)",
                 new { alias, canonical });
 
-        _repo.TryClearRecipientPaysForPerson(Guid.NewGuid().ToString("N"), Array.Empty<string>()).Should().BeFalse();
-        _repo.TryClearRecipientPaysForPerson(alias, new[] { alias }).Should().BeFalse();
+        var member = _repo.GetPaymentPerson(canonical).Members.Single();
+        _repo.TryClearRecipientPaysForPerson(Guid.NewGuid().ToString("N"), []).Should().BeFalse();
+        _repo.TryClearRecipientPaysForPerson(alias, [member with { Id = alias }]).Should().BeFalse();
         _repo.GetById(canonical)!.RecipientPaysActive.Should().BeTrue();
 
-        _repo.TryClearRecipientPaysForPerson(alias, new[] { canonical }).Should().BeTrue();
+        _repo.TryClearRecipientPaysForPerson(alias, [member]).Should().BeTrue();
         _repo.GetById(canonical)!.RecipientPaysActive.Should().BeFalse();
     }
 
@@ -247,11 +289,12 @@ public sealed class CustomerStampedWritersTests : IDisposable
             _repo.SetRecipientPaysActive(id, true);
             SetStamp(id, "RecipientPaysChangedAt", T2);
         }
-        var expected = _repo.GetPaymentPerson(instagram).MemberIds;
+        var person = _repo.GetPaymentPerson(instagram);
+        var expected = person.MemberIds;
         var before = expected.Select(Seq).ToArray();
         FailWhenUpdated(expected[1], "RecipientPaysActive");
 
-        Action clear = () => _repo.TryClearRecipientPaysForPerson(instagram, expected);
+        Action clear = () => _repo.TryClearRecipientPaysForPerson(instagram, person.Members);
         clear.Should().Throw<SqliteException>();
 
         expected.Select(Seq).Should().Equal(before);

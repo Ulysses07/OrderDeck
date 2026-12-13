@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Threading.Tasks;
 using Dapper;
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Moq;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
@@ -53,12 +54,20 @@ public class CustomerDetailViewModelTests
     private sealed class WriteLockHookDb(InMemorySqlite db) : IDbConnectionFactory
     {
         public Action? AfterNextBegin { get; set; }
+        public Action? AfterNextClose { get; set; }
 
         public IDbConnection Open()
         {
             var inner = db.Open();
+            if (AfterNextClose is { } afterClose)
+            {
+                AfterNextClose = null;
+                ((System.Data.Common.DbConnection)inner).StateChange += (_, e) =>
+                {
+                    if (e.CurrentState == ConnectionState.Closed) afterClose();
+                };
+            }
             if (AfterNextBegin is not { } afterBegin) return inner;
-            AfterNextBegin = null;
 
             var connection = new Mock<IDbConnection>();
             connection.SetupGet(c => c.State).Returns(() => inner.State);
@@ -67,6 +76,7 @@ public class CustomerDetailViewModelTests
             connection.Setup(c => c.BeginTransaction()).Returns(() =>
             {
                 var transaction = inner.BeginTransaction();
+                AfterNextBegin = null;
                 afterBegin();
                 return transaction;
             });
@@ -75,7 +85,7 @@ public class CustomerDetailViewModelTests
     }
 
     private static Harness Build(bool withShipments = false, IDrawerService? drawers = null,
-        Func<InMemorySqlite, IDbConnectionFactory>? wrapCustomerDb = null)
+        Func<InMemorySqlite, IDbConnectionFactory>? wrapCustomerDb = null, ILogger<CustomerDetailViewModel>? log = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -98,7 +108,7 @@ public class CustomerDetailViewModelTests
         var stubHttp = new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") };
         var api = new LicenseApiClient(stubHttp, new LicenseTokenStore());
         var vm = new CustomerDetailViewModel(customerRepo, labelRepo, labelSvc, giveawayRepo, sessionSvc, api,
-            drawers: drawers, shipments: withShipments ? new ShipmentRepository(db) : null);
+            drawers: drawers, shipments: withShipments ? new ShipmentRepository(db) : null, log: log);
         return new Harness(db, customerRepo, labelRepo, labelSvc, giveawayRepo,
                            sessionRepo, sessionSvc, clock, vm);
     }
@@ -279,8 +289,6 @@ public class CustomerDetailViewModelTests
     public async Task Bankadan_acilan_kart_yazma_kilidi_alinirken_kapsam_degistiyse_isareti_kaldirmaz()
     {
         var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
-        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
-            .ReturnsAsync(true).Verifiable();
         WriteLockHookDb? hook = null;
         var h = Build(drawers: drawers.Object, wrapCustomerDb: db => hook = new WriteLockHookDb(db));
         using var db = h.Db;
@@ -294,7 +302,9 @@ public class CustomerDetailViewModelTests
             checkedInsideWrite = WriteScopeGuard.ActiveScope == nameof(DbWrite);
             return scopeCurrent;
         }).Should().BeTrue();
-        hook!.AfterNextBegin = () => scopeCurrent = false;
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .Callback(() => hook!.AfterNextBegin = () => scopeCurrent = false)
+            .ReturnsAsync(true).Verifiable();
 
         await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
 
@@ -347,6 +357,160 @@ public class CustomerDetailViewModelTests
         h.Vm.NotesEdit.Should().Be("kaydedilmemiş not");
         h.Vm.SelectedLabels.Should().ContainSingle().Which.Should().BeSameAs(selected);
         h.Customers.GetById(live.Id)!.Notes.Should().Be("ilk not");
+    }
+
+    [Fact]
+    public async Task Kaldirma_onayi_acilmadan_isaret_kalktiysa_kart_tazelenir()
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var customer = SeedCustomer(h, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), displayName: null);
+        h.Customers.SetRecipientPaysActive(customer.Id, true);
+        h.Vm.Load(customer.Id).Should().BeTrue();
+        h.Customers.SetRecipientPaysActive(customer.Id, false);
+        var before = h.Customers.GetById(customer.Id)!.SyncSeq;
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        drawers.VerifyNoOtherCalls();
+        h.Vm.RecipientPaysActive.Should().BeFalse();
+        h.Vm.RecipientPaysMessage.Should().BeNull();
+        h.Customers.GetById(customer.Id)!.SyncSeq.Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Kaldirma_oncesi_grup_degistiginde_gorunmeyen_uyenin_isareti_yeni_onaya_kadar_korunur(bool duringRefresh)
+    {
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        WriteLockHookDb? hook = null;
+        var h = Build(drawers: drawers.Object, wrapCustomerDb: db => hook = new WriteLockHookDb(db));
+        using var db = h.Db;
+        var instagram = SeedCustomer(h, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), displayName: null);
+        var tiktok = SeedCustomer(h, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), "tiktok", displayName: null);
+        var group = Guid.NewGuid().ToString("N");
+        h.Customers.SetGroupId(tiktok.Id, group);
+        h.Customers.SetRecipientPaysActive(instagram.Id, true);
+        h.Customers.SetRecipientPaysActive(tiktok.Id, true);
+        h.Vm.Load(instagram.Id, isBankScopeCurrent: () => true).Should().BeTrue();
+        var shown = new List<string[]>();
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .Callback(() => shown.Add(h.Vm.Identities.ToArray()))
+            .ReturnsAsync(true);
+
+        var sync = new CustomerSyncRepository(db);
+        var changed = sync.GetForPush(0, 10).Max(row => row.Fields.RecipientPaysChangedAt)!.Value + 1;
+        var before = Flags();
+        FeedApplyResult? applied = null;
+        // Eski akışta ilk bağlantı GetById'den sonra, GetPaymentPerson'dan önce kapanıyordu.
+        hook!.AfterNextClose = () => applied = sync.ApplyServerCustomer(
+            new(instagram.Id, instagram.Platform, instagram.Username, false,
+                new CustomerSyncState { GroupId = group, GroupIdChangedAt = changed }), 0, 100);
+        if (duringRefresh) h.Vm.RefreshRecipientPays();
+        h.Vm.Identities.Should().Equal($"Instagram: {instagram.Username}");
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        applied.Should().Be(FeedApplyResult.Updated);
+        Flags().Should().Equal(before);
+        if (duringRefresh) shown.Should().BeEmpty();
+        else shown.Should().ContainSingle().Which.Should().Equal($"Instagram: {instagram.Username}");
+        var current = new[] { $"Instagram: {instagram.Username}", $"TikTok: {tiktok.Username}" };
+        h.Vm.Identities.Should().Equal(current);
+        h.Vm.RecipientPaysMessage.Should().Contain("yeniden onaylayın");
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeTrue();
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        shown.Should().HaveCount(duringRefresh ? 1 : 2);
+        shown.Last().Should().Equal(current);
+        h.Customers.GetById(instagram.Id)!.RecipientPaysActive.Should().BeFalse();
+        h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeFalse();
+        h.Vm.RecipientPaysMessage.Should().BeNull();
+
+        (string, bool, long?, long)[] Flags() => sync.GetForPush(0, 10)
+            .Select(row => (row.Id, row.Fields.RecipientPaysActive, row.Fields.RecipientPaysChangedAt, row.SyncSeq))
+            .ToArray();
+    }
+
+    [Fact]
+    public async Task Alici_odemeli_kart_gunluklerine_ham_anahtar_ve_hata_metni_girmez()
+    {
+        var log = new CapturingLogger<CustomerDetailViewModel>();
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.Setup(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .ReturnsAsync(true);
+        var h = Build(drawers: drawers.Object, log: log);
+        using var db = h.Db;
+        var id = $"Yerel/Alıcı+{Guid.NewGuid():N}";
+        SeedCustomer(h, id, Guid.NewGuid().ToString("N"), displayName: null);
+        h.Customers.SetRecipientPaysActive(id, true);
+        var fail = false;
+        h.Vm.Load(id, isBankScopeCurrent: () => fail ? throw new InvalidOperationException(id) : true).Should().BeTrue();
+
+        fail = true;
+        h.Vm.RefreshRecipientPays();
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+        fail = false;
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+
+        h.Customers.GetById(id)!.RecipientPaysActive.Should().BeFalse();
+        log.Entries.Select(entry => entry.Level).Should().Equal(LogLevel.Debug, LogLevel.Warning, LogLevel.Information);
+        foreach (var entry in log.Entries)
+            entry.Full.Should().NotContain(id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Eski_kaldirma_onayi_yeni_uye_isaretini_silmez(bool alreadyActive)
+    {
+        var confirmation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        drawers.SetupSequence(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()))
+            .Returns(confirmation.Task)
+            .ReturnsAsync(true);
+        var h = Build(drawers: drawers.Object);
+        using var db = h.Db;
+        var instagram = SeedCustomer(h, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), displayName: null);
+        var tiktok = SeedCustomer(h, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), "tiktok", displayName: null);
+        var group = Guid.NewGuid().ToString("N");
+        h.Customers.SetGroupId(instagram.Id, group);
+        h.Customers.SetGroupId(tiktok.Id, group);
+        h.Customers.SetRecipientPaysActive(instagram.Id, true);
+        if (alreadyActive) h.Customers.SetRecipientPaysActive(tiktok.Id, true);
+        h.Vm.Load(instagram.Id).Should().BeTrue();
+
+        var pending = h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+        drawers.Verify(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()), Times.Once());
+
+        // İkinci PC'den aynı değerin daha yeni damgası da gelebilir.
+        var sync = new CustomerSyncRepository(db);
+        var changed = sync.GetForPush(0, 10).Max(row => row.Fields.RecipientPaysChangedAt)!.Value + 1;
+        sync.ApplyServerCustomer(new(tiktok.Id, tiktok.Platform, tiktok.Username, false,
+            new CustomerSyncState { RecipientPaysActive = true, RecipientPaysChangedAt = changed }), 0, 100)
+            .Should().Be(FeedApplyResult.Updated);
+        var before = Flags();
+        h.Vm.RefreshRecipientPays();
+        confirmation.SetResult(true);
+        await pending;
+
+        Flags().Should().Equal(before);
+        h.Customers.GetById(instagram.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Customers.GetById(tiktok.Id)!.RecipientPaysActive.Should().BeTrue();
+        h.Vm.RecipientPaysMessage.Should().Contain("yeniden onaylayın");
+        h.Vm.ClearRecipientPaysCommand.CanExecute(null).Should().BeTrue();
+
+        await h.Vm.ClearRecipientPaysCommand.ExecuteAsync(null);
+        drawers.Verify(d => d.ShowAsync("Alıcı ödemeli işaretini kaldır", It.IsAny<Func<Drawer, object>>()), Times.Exactly(2));
+        h.Customers.GetPaymentPerson(instagram.Id).RecipientPaysActive.Should().BeFalse();
+        h.Vm.RecipientPaysMessage.Should().BeNull();
+
+        (string, bool, long?, long)[] Flags() => sync.GetForPush(0, 10)
+            .Select(row => (row.Id, row.Fields.RecipientPaysActive, row.Fields.RecipientPaysChangedAt, row.SyncSeq))
+            .ToArray();
     }
 
     [Fact]
