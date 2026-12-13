@@ -364,24 +364,28 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
     ///   <item>Ağ hatası ve zaman aşımı → <see cref="SalesCommandTransport.Offline"/>.</item>
     ///   <item>5xx ve öbür kodlar → <see cref="SalesCommandTransport.Failed"/>.</item>
     /// </list>
-    /// <paramref name="expectedAuthGeneration"/> verildiğinde istek o oturumda bir kez başlatılır.
+    /// <paramref name="expectedAuthGeneration"/> verilirse yalnız ilk 401'de, aynı oturumda yeni belirteçle
+    /// ve <paramref name="canRetry"/> hâlâ izin veriyorsa aynı komut bir kez daha gönderilir.
     /// Yalnız <paramref name="ct"/> iptali fırlatır (<see cref="OperationCanceledException"/>).
     /// </summary>
     public async Task<SalesCommandHttpResult> PostSalesCommandAsync(
-        Guid licenseId, SalesCommandRequest req, CancellationToken ct = default, long? expectedAuthGeneration = null)
+        Guid licenseId, SalesCommandRequest req, CancellationToken ct = default, long? expectedAuthGeneration = null,
+        Func<bool>? canRetry = null)
     {
         HttpResponseMessage resp;
         try
         {
             var path = $"/api/v1/licenses/{licenseId}/sales/commands";
-            var pending = expectedAuthGeneration is { } generation
-                ? TrySendPinnedJsonAsync(HttpMethod.Post, path, req, ct, generation)
-                : SendJsonAsync(HttpMethod.Post, path, req, ct);
-            if (pending is null)
-                return new SalesCommandHttpResult(SalesCommandTransport.Failed, 0,
-                    Error: _bankHttp is null ? "bank-client-unavailable" : "account-changed");
-
-            resp = await pending.ConfigureAwait(false);
+            if (expectedAuthGeneration is { } generation)
+            {
+                var pinned = await TrySendPinnedCommandAsync(path, req, generation, canRetry, ct).ConfigureAwait(false);
+                if (pinned is null)
+                    return new SalesCommandHttpResult(SalesCommandTransport.Failed, 0,
+                        Error: _bankHttp is null ? "bank-client-unavailable" : "account-changed");
+                resp = pinned;
+            }
+            else
+                resp = await SendJsonAsync(HttpMethod.Post, path, req, ct).ConfigureAwait(false);
         }
         catch (LicenseApiNetworkException ex)
         {
@@ -1210,17 +1214,53 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         }
     }
 
-    private Task<HttpResponseMessage>? TrySendPinnedJsonAsync<TReq>(
-        HttpMethod method, string path, TReq body, CancellationToken ct, long expectedAuthGeneration)
+    private async Task<HttpResponseMessage?> TrySendPinnedCommandAsync(
+        string path, SalesCommandRequest command, long generation, Func<bool>? canRetry, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        // Doğrulama ve gönderimin başlangıcı aynı oturum kilidinde. Banka hattında otomatik tekrar yoktur.
-        return _bankHttp is { } http
-            ? StartBankRetry?.Invoke(expectedAuthGeneration, auth =>
-                auth.CustomerId != Guid.Empty && TryGetBankAuthorization(auth, out _)
-                    ? SendJsonAsync(method, path, body, ct, auth.Token, http)
-                    : null)
-            : null;
+        if (_bankHttp is not { } http || StartBankRetry is not { } start)
+            return null;
+
+        // İki gönderim de aynı zarfı kullanır. Reddedilen belirteç ilk gönderimin kilidinde alınır.
+        var body = command with { Payload = command.Payload.Clone(), Expected = command.Expected.ToArray() };
+        AuthRecord? initial = null;
+        if (start(generation, Send) is not { } pending)
+            return null;
+        var first = await pending.ConfigureAwait(false);
+        if (first.StatusCode != HttpStatusCode.Unauthorized || OnSessionUnauthorized is not { } refresh
+            || initial is not { } rejected)
+            return first;
+
+        Task<HttpResponseMessage>? retry;
+        try
+        {
+            if (GetBankAuthSnapshot?.Invoke() is { } current
+                && (current.Generation != generation || current.Auth?.CustomerId != rejected.CustomerId))
+                return first;
+            if (!await TryRefreshBankAuthAsync(refresh, generation, rejected.Token, ct).ConfigureAwait(false)
+                || canRetry?.Invoke() == false)
+                return first;
+
+            retry = start(generation, Send);
+        }
+        catch
+        {
+            first.Dispose();
+            throw;
+        }
+        if (retry is null) return first;
+        first.Dispose();
+        return await retry.ConfigureAwait(false);
+
+        Task<HttpResponseMessage>? Send(AuthRecord auth)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (auth.CustomerId == Guid.Empty || !TryGetBankAuthorization(auth, out _)
+                || initial is not null && (auth.CustomerId != initial.CustomerId || auth.Token == initial.Token))
+                return null;
+            initial ??= auth;
+            return SendJsonAsync(HttpMethod.Post, path, body, ct, auth.Token, http);
+        }
     }
 
     private async Task<HttpResponseMessage> SendJsonAsync<TReq>(

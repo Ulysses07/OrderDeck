@@ -322,7 +322,8 @@ public sealed class SalesCommandClient
         var current = intent;
         var retried = false;
         var replicaId = envelope.ReplicaId!.Value;
-        while (true)
+
+        SalesCommandOutcome? CheckSubmission()
         {
             if (selectionIsCurrent?.Invoke() == false)
                 return Outcome(SalesCommandStatus.Stale, current,
@@ -331,11 +332,28 @@ public sealed class SalesCommandClient
                 return Outcome(SalesCommandStatus.NotReady, current, blocked, rows);
             if (intentIsCurrent?.Invoke() == false)
                 return Outcome(SalesCommandStatus.NotReady, current, SalesCommandMessages.ManualShipmentIntentChanged, rows);
+            return null;
+        }
 
+        while (true)
+        {
+            if (CheckSubmission() is { } blocked) return blocked;
             var request = new SalesCommandRequest(current.CommandId, replicaId, SalesSyncEnvelope.Protocol,
                 envelope.SeenMode, current.Kind, ParsePayload(current.PayloadJson), current.Expected);
-            var http = await _api.PostSalesCommandAsync(licenseId.Value, request, ct, expectedAuthGeneration)
+            // Yenileme sırasında seçim veya form değişmişse ilgili uyarıyı 401 ile örtme.
+            SalesCommandOutcome? retryBlocked = null;
+            bool CanRetry()
+            {
+                retryBlocked = CheckSubmission();
+                return retryBlocked is null;
+            }
+
+            var http = await _api.PostSalesCommandAsync(licenseId.Value, request, ct, expectedAuthGeneration,
+                    canRetry: expectedAuthGeneration is null ? null : CanRetry)
                 .ConfigureAwait(false);
+            if (retryBlocked is not null) return retryBlocked;
+            if (expectedAuthGeneration is not null && http.StatusCode == 401)
+                return Outcome(SalesCommandStatus.Failed, current, SalesCommandMessages.ManualShipmentUnauthorized, rows);
             if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } scopeChanged)
             {
                 // Başarılı bir yazım gerçekleşmiş olabilir. Eski kapsamdaki satırları yeni kapsama uygulama.
@@ -364,7 +382,9 @@ public sealed class SalesCommandClient
                 case SalesCommandTransport.Failed:
                     _log.LogWarning("Satış komutu {Kind} {CommandId}: sunucu hatası (HTTP {Status}): {Error}",
                         current.Kind, current.CommandId, http.StatusCode, http.Error);
-                    return Outcome(SalesCommandStatus.Failed, current, SalesCommandMessages.Failed, rows);
+                    var message = expectedAuthGeneration is not null && current.Kind == SalesCommandKinds.AttachShipment
+                        ? SalesCommandMessages.ManualShipmentUnconfirmed : SalesCommandMessages.Failed;
+                    return Outcome(SalesCommandStatus.Failed, current, message, rows);
             }
 
             var problem = http.Problem!;

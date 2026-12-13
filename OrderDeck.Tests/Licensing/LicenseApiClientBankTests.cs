@@ -458,6 +458,74 @@ public sealed class LicenseApiClientBankTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Eszamanli_cagrilar_tek_yenilemenin_sonucunu_paylasir(bool cancelSecond)
+    {
+        using var ct = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var auth = new AuthFixture(async (_, httpCt) =>
+        {
+            started.TrySetResult();
+            await complete.Task.WaitAsync(httpCt);
+            return FakeHttpMessageHandler.Json(200, "{}");
+        }, _ => FakeHttpMessageHandler.Problem(401, "bank-unauthorized"));
+        var original = RefreshableAuth();
+        auth.Seed(original);
+
+        var first = auth.Client.SearchBankCustomersAsync(Guid.NewGuid(), "");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = auth.Client.OnUnauthorized!(ct.Token);
+        try
+        {
+            if (cancelSecond)
+            {
+                ct.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.False(first.IsCompleted);
+            }
+        }
+        finally { complete.SetResult(); }
+
+        Assert.Equal(401, (await first).Status);
+        if (!cancelSecond) Assert.Null(await second);
+        Assert.Single(auth.General.Requests);
+        Assert.Equal(original, auth.Store.Load());
+        Assert.Single(auth.Bank.Requests);
+    }
+
+    [Fact]
+    public async Task Yenileme_kendi_suresi_dolunca_kaydi_korur_ve_kilidi_birakir()
+    {
+        var original = RefreshableAuth();
+        var fresh = original with { Token = NewToken(), RefreshToken = NewToken(), TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1) };
+        var attempts = 0;
+        CancellationToken transport = default;
+        using var auth = new AuthFixture(async (_, httpCt) =>
+        {
+            if (++attempts == 1)
+            {
+                transport = httpCt;
+                await Task.Delay(Timeout.InfiniteTimeSpan, httpCt);
+            }
+            return AuthResponse(fresh);
+        });
+        auth.Seed(original);
+        // HTTP istemcisinin daha uzun süresini beklemeden yenilemenin kendi sınırı devreye girmeli.
+        var refresher = new TokenRefresher(auth.Client, auth.License, NullLogger<TokenRefresher>.Instance,
+            Options.Create(new LicensingOptions { RequestTimeoutSeconds = 1 }));
+
+        Assert.Null(await refresher.TryRefreshAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(transport.IsCancellationRequested);
+        Assert.Equal(original, auth.Store.Load());
+        Assert.Equal(original, auth.License.CurrentAuth);
+        Assert.Equal(fresh.Token, await refresher.TryRefreshAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(fresh, auth.Store.Load());
+        Assert.Equal(2, attempts);
+    }
+
+    [Theory]
     [InlineData("null")]
     [InlineData("{")]
     [InlineData("{}")]
@@ -586,7 +654,7 @@ public sealed class LicenseApiClientBankTests
         var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var complete = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         object? authLock = null;
-        using var auth = new AuthFixture(_ => Task.FromResult(AuthResponse(fresh)), bankAsync: request =>
+        using var auth = new AuthFixture(_ => Task.FromResult(AuthResponse(fresh)), bankAsync: (request, _) =>
         {
             if (request.Headers.Authorization?.Parameter == original.Token)
                 return Task.FromResult(FakeHttpMessageHandler.Problem(401, "bank-unauthorized"));
@@ -656,24 +724,86 @@ public sealed class LicenseApiClientBankTests
     }
 
     [Fact]
-    public async Task Yenileme_beklerken_cagiranin_iptali_tasar()
+    public async Task Banka_istegi_surerken_ekran_iptali_tasiyiciya_ulasir()
     {
         using var ct = new CancellationTokenSource();
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var auth = new AuthFixture(_ =>
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var fixture = new Fixture(_ => throw new InvalidOperationException(), bankAsync: async (_, httpCt) =>
         {
-            started.SetResult();
-            return response.Task.WaitAsync(ct.Token);
+            started.SetResult(httpCt);
+            await Task.Delay(Timeout.InfiniteTimeSpan, httpCt);
+            throw new InvalidOperationException();
         });
-        var original = RefreshableAuth();
-        auth.Seed(original);
-        var bank = auth.Client.SearchBankCustomersAsync(Guid.NewGuid(), "", ct.Token);
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var bank = fixture.Client.SearchBankCustomersAsync(Guid.NewGuid(), "", ct.Token);
+        var transport = await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         ct.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bank);
-        Assert.Equal(original, auth.Store.Load());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bank.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.True(transport.IsCancellationRequested);
+        Assert.Single(fixture.Bank.Requests);
+        Assert.Empty(fixture.General.Requests);
+    }
+
+    [Fact]
+    public async Task Banka_okumasi_iptal_edilince_tamamlanan_rotasyon_korunur()
+    {
+        using var ct = new CancellationTokenSource();
+        var original = RefreshableAuth();
+        var fresh = original with { Token = NewToken(), RefreshToken = NewToken(), TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1) };
+        var rotated = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var auth = new AuthFixture(async (request, httpCt) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/refresh")
+            {
+                // Sunucu çifti değiştirdi, yanıt henüz istemciye ulaşmadı.
+                rotated.SetResult(httpCt);
+                await release.Task.WaitAsync(httpCt);
+                return AuthResponse(fresh);
+            }
+            Assert.EndsWith("/sales/state", request.RequestUri.AbsolutePath);
+            return request.Headers.Authorization?.Parameter == fresh.Token
+                ? FakeHttpMessageHandler.Json(200, SalesState) : FakeHttpMessageHandler.Empty(401);
+        });
+        auth.Seed(original);
+        var generation = auth.License.GetAuthSnapshot().Generation;
+        var refresh = auth.Client.OnUnauthorized!;
+        auth.Client.OnUnauthorized = token =>
+        {
+            var pending = refresh(token);
+            waiting.SetResult();
+            return pending;
+        };
+
+        var license = Guid.NewGuid();
+        var bank = auth.Client.SearchBankCustomersAsync(license, "", ct.Token);
+        var transport = await rotated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Task<SalesStateDto> sales;
+        try
+        {
+            ct.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bank.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.True(transport.CanBeCanceled);
+            Assert.False(transport.IsCancellationRequested);
+            Assert.Equal(original, auth.Store.Load());
+
+            sales = auth.Client.GetSalesStateAsync(license, Guid.NewGuid(), 1);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(sales.IsCompleted);
+        }
+        finally { release.SetResult(); }
+
+        Assert.Equal(1, (await sales.WaitAsync(TimeSpan.FromSeconds(10))).Mode);
+        Assert.Equal(fresh, auth.Store.Load());
+        Assert.Equal(fresh, auth.License.CurrentAuth);
+        Assert.Equal(fresh.Token, auth.SharedToken);
+        Assert.Equal(generation, auth.License.GetAuthSnapshot().Generation);
+        Assert.Single(auth.General.Requests, req => req.RequestUri!.AbsolutePath == "/api/v1/auth/refresh");
+        Assert.Equal(new[] { original.Token, fresh.Token }, auth.General.Requests
+            .Where(req => req.RequestUri!.AbsolutePath.EndsWith("/sales/state"))
+            .Select(req => req.Headers.Authorization?.Parameter));
         Assert.Single(auth.Bank.Requests);
     }
 
@@ -773,7 +903,12 @@ public sealed class LicenseApiClientBankTests
 
         public AuthFixture(Func<HttpRequestMessage, Task<HttpResponseMessage>> general,
             Func<HttpRequestMessage, HttpResponseMessage>? bank = null,
-            Func<HttpRequestMessage, Task<HttpResponseMessage>>? bankAsync = null)
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? bankAsync = null)
+            : this((request, _) => general(request), bank, bankAsync) { }
+
+        public AuthFixture(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> general,
+            Func<HttpRequestMessage, HttpResponseMessage>? bank = null,
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? bankAsync = null)
         {
             var responseCount = 0;
             _http = new Fixture(bank ?? (_ => ++responseCount == 1
@@ -850,17 +985,17 @@ public sealed class LicenseApiClientBankTests
         public long Generation { get; set; } = 1;
 
         public Fixture(Func<HttpRequestMessage, HttpResponseMessage> respond, string salesState = SalesState,
-            Func<HttpRequestMessage, Task<HttpResponseMessage>>? general = null,
-            Func<HttpRequestMessage, Task<HttpResponseMessage>>? bankAsync = null,
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? general = null,
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? bankAsync = null,
             Action<IServiceCollection>? configure = null)
         {
-            Bank = new FakeHttpMessageHandler(async request =>
+            Bank = new FakeHttpMessageHandler(async (request, ct) =>
             {
                 if (request.Content is { } content)
-                    BankBodies.Add(await content.ReadAsStringAsync());
-                return bankAsync is null ? respond(request) : await bankAsync(request);
+                    BankBodies.Add(await content.ReadAsStringAsync(ct));
+                return bankAsync is null ? respond(request) : await bankAsync(request, ct);
             });
-            General = new FakeHttpMessageHandler(general ?? (_ => Task.FromResult(FakeHttpMessageHandler.Json(200, salesState))));
+            General = new FakeHttpMessageHandler(general ?? ((_, _) => Task.FromResult(FakeHttpMessageHandler.Json(200, salesState))));
             var services = new ServiceCollection();
             services.AddSingleton(Options.Create(new LicensingOptions { ServerBaseUrl = "https://example.invalid" }));
             OrderDeck.App.AppHost.AddLicensingHttpClients(services);

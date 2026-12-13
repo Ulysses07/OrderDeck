@@ -1270,8 +1270,8 @@ public sealed class SalesEditRouter : ILabelEditor
 
         if (!outcome.IsApplied)
         {
-            var message = outcome.Status is SalesCommandStatus.Offline or SalesCommandStatus.Failed
-                ? "Bağlama sonucu doğrulanamadı. Siparişlerin güncel durumunu kontrol edin."
+            var message = outcome.Status == SalesCommandStatus.Offline
+                ? SalesCommandMessages.ManualShipmentUnconfirmed
                 : outcome.Message ?? SalesCommandMessages.Failed;
             return SalesShipmentStepResult.Skipped(SalesCommandMessages.DekontShipmentFailed(message), outcome.LabelIds)
                 with { CommandStatus = outcome.Status };

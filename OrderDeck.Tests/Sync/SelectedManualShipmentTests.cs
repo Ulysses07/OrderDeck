@@ -56,6 +56,139 @@ public sealed class SelectedManualShipmentTests : IDisposable
     private static SalesCommandExpected Pick(ManualShipmentSelection selection, Guid order) =>
         selection.Candidates.Should().ContainSingle(c => c.Label.Id == N(order)).Subject.Expected!;
 
+    private void Yenilemede(Action action)
+    {
+        var scope = _bankState.CurrentBankState!;
+        var auth = new AuthRecord(scope.AccountId, "", "", N(Guid.NewGuid()), DateTimeOffset.UtcNow.AddHours(1));
+        _bed.Api.GetBankAuthSnapshot = () => (auth, scope.AuthGeneration);
+        _bed.Api.StartBankRetry = (generation, send) => generation == scope.AuthGeneration ? send(auth) : null;
+        _bed.Api.OnSessionUnauthorized = (generation, rejected, _) =>
+        {
+            Assert.Equal(scope.AuthGeneration, generation);
+            Assert.Equal(auth.Token, rejected);
+            auth = auth with { Token = N(Guid.NewGuid()) };
+            action();
+            return Task.FromResult<string?>(auth.Token);
+        };
+    }
+
+    [Theory]
+    [InlineData(ShipmentDirective.RecipientPays)]
+    [InlineData(ShipmentDirective.Normal)]
+    public async Task Elle_gir_ilk_401de_ayni_komutla_devam_eder(ShipmentDirective directive)
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var refreshes = 0;
+        Yenilemede(() => refreshes++);
+        Server.EnqueueStatus(FakeSalesServer.Commands, 401);
+        Server.DuringPush = endpoint =>
+        {
+            // İlk bağlama kabul edilirken sıradaki kargo kararının ilk denemesini reddet.
+            if (endpoint == FakeSalesServer.SalesCommands && Server.CommandCalls.Count == 2)
+                Server.EnqueueStatus(FakeSalesServer.Commands, 401);
+        };
+
+        var step = await _router.RunSelectedManualShipmentAsync(
+            N(customer), directive, selection, [Pick(selection, order)]);
+
+        Assert.True(step.AttachApplied);
+        Assert.Null(step.Warning);
+        if (directive == ShipmentDirective.Normal)
+        {
+            var id = _bed.LabelRepo.GetById(N(order))!.ShipmentId!;
+            var decision = await _router.DecideSelectedManualShipmentAsync(
+                N(customer), selection, _bed.ShipmentRepo.GetById(id)!, ShipmentDecision.ShipNow);
+            Assert.Null(decision.Problem);
+        }
+        else Assert.True(step.DirectiveApplied);
+
+        Assert.Equal(2, refreshes);
+        var calls = Server.CommandCalls;
+        Assert.Equal(4, calls.Count);
+        Assert.Equal(SalesCommandKinds.AttachShipment, calls[0].Command.Kind);
+        Assert.Equal(calls[0].RawJson, calls[1].RawJson);
+        Assert.Equal(SalesCommandKinds.ShipmentDecision, calls[2].Command.Kind);
+        Assert.Equal(calls[2].RawJson, calls[3].RawJson);
+        Assert.NotEqual(calls[0].Command.CommandId, calls[2].Command.CommandId);
+        Assert.Empty(_bed.Pending.List());
+    }
+
+    [Theory]
+    [InlineData("seçim", SalesCommandStatus.Stale)]
+    [InlineData("lisans", SalesCommandStatus.NotReady)]
+    [InlineData("kopya", SalesCommandStatus.NotReady)]
+    [InlineData("form", SalesCommandStatus.NotReady)]
+    public async Task Yenilemede_secim_kapsam_veya_niyet_degisirse_ikinci_Post_gitmez(
+        string degisen, SalesCommandStatus durum)
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var current = true;
+        Yenilemede(() =>
+        {
+            var scope = _bankState.CurrentBankState!;
+            if (degisen == "seçim")
+                _bed.Exec("UPDATE Label SET ServerVersion = ServerVersion + 1 WHERE Id = @id", new { id = N(order) });
+            if (degisen == "lisans") _bankState.CurrentBankState = scope with { LicenseGeneration = scope.LicenseGeneration + 1 };
+            if (degisen == "kopya") _bankState.CurrentBankState = scope with { ReplicaId = Guid.NewGuid() };
+            if (degisen == "form") current = false;
+        });
+        Server.EnqueueStatus(FakeSalesServer.Commands, 401);
+
+        var step = await _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.RecipientPays,
+            selection, [Pick(selection, order)], intentIsCurrent: () => current);
+
+        Assert.Equal(durum, step.CommandStatus);
+        Assert.Single(Server.CommandCalls);
+        Assert.False(step.AttachApplied);
+        Assert.Null(_bed.LabelRepo.GetById(N(order))!.ShipmentId);
+        Assert.Empty(_bed.Pending.List());
+    }
+
+    [Fact]
+    public async Task Yonerge_yenilenirken_form_degisirse_bag_korunur_karar_tekrarlanmaz()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var current = true;
+        Yenilemede(() => current = false);
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands)
+                Server.EnqueueStatus(FakeSalesServer.Commands, 401);
+        };
+
+        var step = await _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.RecipientPays,
+            selection, [Pick(selection, order)], intentIsCurrent: () => current);
+
+        Assert.True(step.AttachApplied);
+        Assert.False(step.DirectiveApplied);
+        Assert.Contains(SalesCommandMessages.ManualShipmentIntentChanged, step.Warning);
+        Assert.Equal(new[] { SalesCommandKinds.AttachShipment, SalesCommandKinds.ShipmentDecision },
+            Server.CommandCalls.Select(call => call.Command.Kind));
+        Assert.NotNull(_bed.LabelRepo.GetById(N(order))!.ShipmentId);
+        Assert.Empty(_bed.Pending.List());
+    }
+
+    [Fact]
+    public async Task Yenileme_basarisizsa_elle_gir_oturum_uyarisi_verir()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        Server.EnqueueStatus(FakeSalesServer.Commands, 401);
+        _bed.Api.OnSessionUnauthorized = (_, _, _) => Task.FromResult<string?>(null);
+
+        var step = await _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
+
+        Assert.Equal(SalesCommandStatus.Failed, step.CommandStatus);
+        Assert.Contains("Oturum doğrulanamadı. Yeniden giriş yapın.", step.Warning);
+        Assert.Single(Server.CommandCalls);
+        Assert.False(step.AttachApplied);
+        Assert.Empty(_bed.Pending.List());
+    }
+
     [Fact]
     public async Task Sadece_secilen_Id_ve_ekranda_gorulen_surum_gider()
     {

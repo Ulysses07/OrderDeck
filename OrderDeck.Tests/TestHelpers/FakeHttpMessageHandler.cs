@@ -6,13 +6,16 @@ namespace OrderDeck.Tests.TestHelpers;
 /// </summary>
 public sealed class FakeHttpMessageHandler : HttpMessageHandler
 {
-    private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _responder;
+    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responder;
     public List<HttpRequestMessage> Requests { get; } = new();
 
     public FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : this(req => Task.FromResult(responder(req))) { }
 
     public FakeHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder)
+        : this((req, _) => responder(req)) { }
+
+    public FakeHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
     {
         _responder = responder;
     }
@@ -21,7 +24,7 @@ public sealed class FakeHttpMessageHandler : HttpMessageHandler
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
         Requests.Add(request);
-        return await _responder(request);
+        return await _responder(request, cancellationToken);
     }
 
     public static HttpResponseMessage Json(int statusCode, string json) =>
