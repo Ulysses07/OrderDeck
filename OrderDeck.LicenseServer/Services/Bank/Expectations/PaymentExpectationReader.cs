@@ -123,7 +123,10 @@ public sealed record AllocationRow(
 /// listelenmeyen bir kaydı olabilir.</param>
 /// <param name="Kind">Tür: S3b'de <c>Payment</c>; ödemesiz türler S5'te.</param>
 /// <param name="Amount">Tutar.</param>
-public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount);
+/// <param name="ScopeKey">Tahsisin yazıldığı isteğin kendi kapsamı.</param>
+/// <param name="RequestedAt">Aynı isteğin başlangıç anı.</param>
+public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount,
+    string ScopeKey, DateTimeOffset RequestedAt);
 
 /// <summary>
 /// Okunan bir kaydın olgusu (<see cref="PersonExpectations.Facts"/>; S3d planı Görev 2, Karar 5-6): kargo adımının doğum nedeni
@@ -527,7 +530,9 @@ public sealed class PaymentExpectationReader(
             .Where(a => a.ReversedAt is null && a.Kind == PaymentAllocationKind.Payment && !a.BankSourced)
             .OrderBy(a => a.CreatedAt)
             .ThenBy(a => a.Id)
-            .Select(a => new ReversibleAllocation(a.Id, a.ExpectationId, a.Kind, a.Amount))
+            // Tahsis listelenmeyen, hatta aynı kapsamdaki vazgeçilmiş bir isteğe yazılmış olabilir.
+            .Join(records, a => a.ExpectationId, r => r.Id,
+                (a, r) => new ReversibleAllocation(a.Id, r.Id, a.Kind, a.Amount, r.ScopeKey, r.StartedAt))
             .ToList();
         return (allocation, tokens, closed);
     }

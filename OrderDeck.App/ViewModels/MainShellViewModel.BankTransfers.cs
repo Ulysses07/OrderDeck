@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.Extensions.Logging;
+using OrderDeck.App.Services;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.Views.Drawers;
@@ -85,6 +86,24 @@ public sealed partial class MainShellViewModel
         drawer.Closed -= UnregisterBankCustomerDrawer;
         _bankCustomerDrawers.Remove(drawer);
     }
+
+    private Task<bool> ShowBankChildAsync(string title, Func<Drawer, object> buildContent)
+    {
+        if (_disposed || _drawers is null || _pages?.CurrentKey is not null
+            || _bankDecisionDrawer is not { IsTop: true, Completion.IsCompleted: false }
+            || _openBankDecision is not { IsCurrent: true })
+            return Task.FromResult(false);
+
+        return _drawers.ShowAsync(title, child =>
+        {
+            var content = buildContent(child);
+            RegisterBankCustomerDrawer(child);
+            return content;
+        });
+    }
+
+    private Task ShowMissingBankCustomerAsync() => ShowBankChildAsync("Müşteri Detayı",
+        child => MessageDrawer.ForNotice(child, "Bu müşterinin yerel kaydı bulunamadı.", DialogSeverity.Info));
 
     private async Task OpenDekontEkleAsync()
     {
@@ -217,8 +236,7 @@ public sealed partial class MainShellViewModel
             await _drawers.ShowAsync(revert?.Header ?? "Havale ayrıntısı", drawer =>
             {
                 _bankDecisionDrawer = drawer;
-                return BankTransferDecisionDrawer.Create(drawer, vm, actions, revert,
-                    () => _dialogs.Confirm("Seçilen ödeme tahsisi geri alınsın mı?", "Tahsisi geri al"));
+                return BankTransferDecisionDrawer.Create(drawer, vm, actions, revert, ShowBankChildAsync);
             });
         }
         finally
@@ -243,7 +261,8 @@ public sealed partial class MainShellViewModel
 
     private Task OpenBankCustomerAsync(Guid id, BankStateObservation scope, Func<bool> isSelected)
     {
-        if (_openBankDecision is not { } decision || _bankDecisionDrawer is not { } drawer)
+        if (_openBankDecision is not { } decision || _bankDecisionDrawer is not { IsTop: true } drawer
+            || _pages?.CurrentKey is not null)
             return Task.CompletedTask;
 
         bool IsDrawerCurrent() => !_disposed && _openBankDecision == decision
@@ -258,8 +277,7 @@ public sealed partial class MainShellViewModel
         if (customer is not null)
             return ShowCustomerDetailAsync(customer.Id, IsCurrent, IsCurrentOnWrite);
 
-        _dialogs.Show("Bu müşterinin yerel kaydı bulunamadı.", "Müşteri Detayı");
-        return Task.CompletedTask;
+        return ShowMissingBankCustomerAsync();
     }
 
     private void EndGelenOdemeler()

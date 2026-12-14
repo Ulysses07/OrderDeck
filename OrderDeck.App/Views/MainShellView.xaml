@@ -53,6 +53,16 @@
                     </Grid.RowDefinitions>
 
                     <Grid Grid.Row="0">
+                        <Grid.Style>
+                            <Style TargetType="Grid">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding DataContext.IsOpen, ElementName=DrawerLayer}" Value="True">
+                                        <Setter Property="IsEnabled" Value="False"/>
+                                        <Setter Property="KeyboardNavigation.TabNavigation" Value="None"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Grid.Style>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>   <!-- kod + fiyat -->
                             <RowDefinition Height="Auto"/>   <!-- ürün kartı -->
@@ -87,7 +97,7 @@
                          basılabiliyor — spec §6.2'nin açık maddesi buydu.
                          Kardeşinden SONRA yazılı olması z-düzenini veriyor.
                          Sohbet (sütun 0) hiç etkilenmez. -->
-                    <shell:DrawerHost Grid.Row="0"/>
+                    <shell:DrawerHost Grid.Row="0" x:Name="DrawerLayer"/>
 
                     <shell:PrintSlot Grid.Row="1"
                                      Margin="{StaticResource OD.Pad.Top5}"/>

@@ -1,5 +1,8 @@
+using System.ComponentModel;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
 
@@ -8,15 +11,23 @@ namespace OrderDeck.App.Views.Drawers;
 public partial class ShipmentOrderSelectionDrawer : UserControl
 {
     private readonly Drawer _drawer;
+    private readonly Action<AutomationPeer, AutomationEvents> _raiseAutomationEvent;
+    private readonly HashSet<TextBlock> _pendingWarnings = [];
     private ShipmentOrderSelectionViewModel _viewModel;
     private TaskCompletionSource? _submitted;
     private bool _lockWhileSending;
 
-    private ShipmentOrderSelectionDrawer(Drawer drawer, ShipmentOrderSelectionViewModel viewModel)
+    internal ShipmentOrderSelectionDrawer(Drawer drawer, ShipmentOrderSelectionViewModel viewModel,
+        Action<AutomationPeer, AutomationEvents>? raiseAutomationEvent = null)
     {
         InitializeComponent();
         _drawer = drawer;
         _viewModel = viewModel;
+        _raiseAutomationEvent = raiseAutomationEvent ?? ((peer, kind) => peer.RaiseAutomationEvent(kind));
+        ReleaseWarning.IsVisibleChanged += OnWarningVisibilityChanged;
+        RequestWarning.IsVisibleChanged += OnWarningVisibilityChanged;
+        drawer.PropertyChanged += OnDrawerPropertyChanged;
+        drawer.Closed += OnClosed;
         DataContext = viewModel;
 
         // DrawerHost alttaki çekmecelerin fare girdisini keser. Klavye odağı da yalnız üsttekinde kalsın.
@@ -24,6 +35,45 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
     }
 
     public static ShipmentOrderSelectionDrawer Create(Drawer drawer, ShipmentOrderSelectionViewModel vm) => new(drawer, vm);
+
+    private void OnWarningVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is not TextBlock warning) return;
+        if (!warning.IsVisible)
+        {
+            _pendingWarnings.Remove(warning);
+            return;
+        }
+        if (_drawer.Completion.IsCompleted || !_pendingWarnings.Add(warning)) return;
+        if (_drawer.IsTop) QueueWarning(warning);
+    }
+
+    private void OnDrawerPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        // Seçici örtülünce Visibility değişmez. Dönüşte yalnız bekleyenleri duyur.
+        if (e.PropertyName != nameof(Drawer.IsTop) || !_drawer.IsTop || _drawer.Completion.IsCompleted) return;
+        foreach (var warning in _pendingWarnings) QueueWarning(warning);
+    }
+
+    private void QueueWarning(TextBlock warning)
+    {
+        // Aynı yerleşim turunda değişen bağlar tamamlanınca yalnız hâlâ görünen uyarıyı duyur.
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_drawer.IsTop && !_drawer.Completion.IsCompleted && warning.IsVisible
+                && UIElementAutomationPeer.CreatePeerForElement(warning) is { } peer && _pendingWarnings.Remove(warning))
+                _raiseAutomationEvent(peer, AutomationEvents.LiveRegionChanged);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnClosed(Drawer drawer)
+    {
+        drawer.Closed -= OnClosed;
+        drawer.PropertyChanged -= OnDrawerPropertyChanged;
+        ReleaseWarning.IsVisibleChanged -= OnWarningVisibilityChanged;
+        RequestWarning.IsVisibleChanged -= OnWarningVisibilityChanged;
+        _pendingWarnings.Clear();
+    }
 
     // Aynı çekmece birden çok açık onay alabilir. Her onay yalnız o anda görünen
     // listenin sonucunu verir. Bayat yanıtta eski sonuç ve işaretler taşınmaz.

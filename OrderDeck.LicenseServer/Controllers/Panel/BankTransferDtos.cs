@@ -142,7 +142,10 @@ public sealed record BankRequestsDto(
 /// olabilir).</param>
 /// <param name="Kind">Tür, küçük harf: S3b'de <c>payment</c> (ödemesiz türler S5'te).</param>
 /// <param name="Amount">Tutar.</param>
-public sealed record BankAllocationRowDto(Guid Id, Guid RecordId, string Kind, decimal Amount);
+/// <param name="ScopeKey">Tahsisin yazıldığı isteğin kapsamı.</param>
+/// <param name="RequestedAt">İstek anı.</param>
+public sealed record BankAllocationRowDto(Guid Id, Guid RecordId, string Kind, decimal Amount,
+    string ScopeKey, DateTimeOffset RequestedAt);
 
 /// <summary>Bir istek satırı: beklenti okuyucusunun satırı (<c>ExpectationRow</c>), hâli küçük harf.</summary>
 public sealed record BankRequestRowDto(

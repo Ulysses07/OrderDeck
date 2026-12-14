@@ -44,7 +44,14 @@
                                     <Button Content="Karar ver" Style="{StaticResource OD.Button.Secondary}"
                                             Visibility="{Binding CanDecide, Converter={StaticResource BoolToVisibleConverter}}"
                                             Command="{Binding DataContext.OpenStepCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                            CommandParameter="{Binding}"/>
+                                            CommandParameter="{Binding}">
+                                        <AutomationProperties.Name>
+                                            <MultiBinding StringFormat="Karar ver · {0} · {1:N2} ₺">
+                                                <Binding Path="CustomerDisplay"/>
+                                                <Binding Path="Step.Amount"/>
+                                            </MultiBinding>
+                                        </AutomationProperties.Name>
+                                    </Button>
                                 </StackPanel>
                             </Border>
                         </DataTemplate>

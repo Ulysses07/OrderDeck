@@ -52,9 +52,8 @@ public partial class MainShellView : UserControl
 
         // Ctrl+K → ürün kodu kutusuna odaklan. ESC kontrolünden ÖNCE olmalı:
         // aşağıdaki erken dönüş Escape dışındaki her tuşu eler.
-        if (e.Key == Key.K && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        if (HandleProductShortcut(e.Key, Keyboard.Modifiers))
         {
-            ProductBar.FocusCode();
             e.Handled = true;
             return;
         }
@@ -86,6 +85,15 @@ public partial class MainShellView : UserControl
 
         vm.CancelBackupSelectionCommand.Execute(null);
         e.Handled = true;
+    }
+
+    internal bool HandleProductShortcut(Key key, ModifierKeys modifiers)
+    {
+        if (key != Key.K || (modifiers & ModifierKeys.Control) == 0) return false;
+        // Çekmece açıkken kısayolu tüket, arkadaki kodu seçme.
+        if (DrawerLayer.DataContext is not Services.Drawers.DrawerStack { IsOpen: true })
+            ProductBar.FocusCode();
+        return true;
     }
 
     /// <summary>

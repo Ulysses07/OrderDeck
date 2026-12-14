@@ -24,11 +24,16 @@
                     </Style>
                 </Border.Style>
                 <StackPanel>
-                    <DockPanel>
-                        <TextBlock DockPanel.Dock="Right" Margin="8,0,0,0" Style="{StaticResource OD.Text.Mono}"
-                                   Text="{Binding Order.Price, StringFormat='{}{0:N2} ₺'}" VerticalAlignment="Center"/>
-                        <CheckBox Style="{StaticResource OD.CheckBox}" IsEnabled="{Binding CanSelect}"
-                                  IsChecked="{Binding IsSelected, Mode=TwoWay}" Content="{Binding OrderLabel}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <!-- OD.CheckBox simgesi ve içerik payı, alttaki etiketlerle aynı hizada. -->
+                            <ColumnDefinition Width="28"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <!-- Metinler kendi sütunlarında ölçülür. Tıklamayı satır boyunca tek kutu alır. -->
+                        <CheckBox x:Name="OrderCheck" Grid.ColumnSpan="3" Style="{StaticResource OD.CheckBox}"
+                                  IsEnabled="{Binding CanSelect}" IsChecked="{Binding IsSelected, Mode=TwoWay}">
                             <AutomationProperties.Name>
                                 <MultiBinding StringFormat="{}{0}, {1:N2} lira">
                                     <Binding Path="OrderLabel"/>
@@ -36,7 +41,14 @@
                                 </MultiBinding>
                             </AutomationProperties.Name>
                         </CheckBox>
-                    </DockPanel>
+                        <TextBlock Grid.Column="1" Text="{Binding OrderLabel}" TextWrapping="Wrap"
+                                   FontFamily="{StaticResource OD.Font.Sans}" FontSize="{StaticResource OD.Font.F2}"
+                                   Foreground="{StaticResource OD.Brush.Text}" VerticalAlignment="Center"
+                                   Opacity="{Binding Opacity, ElementName=OrderCheck}" IsHitTestVisible="False"/>
+                        <TextBlock Grid.Column="2" Margin="8,0,0,0" Style="{StaticResource OD.Text.Mono}"
+                                   Text="{Binding Order.Price, StringFormat='{}{0:N2} ₺'}" VerticalAlignment="Center"
+                                   IsHitTestVisible="False"/>
+                    </Grid>
                     <StackPanel Orientation="Horizontal" Margin="28,0,0,0">
                         <TextBlock Text="{Binding RequestLabel}" Style="{StaticResource OD.Text.Hint}"
                                    Margin="0,2,8,0"
@@ -174,11 +186,11 @@
                                Style="{StaticResource OD.Text.Label}" Foreground="{StaticResource OD.Brush.Text}"
                                FontWeight="SemiBold" Margin="0"/>
                 </UniformGrid>
-                <TextBlock Text="Canlı yayındaki seçili siparişler yayın devredilince kargoya bağlanacak."
+                <TextBlock x:Name="ReleaseWarning" Text="Canlı yayındaki seçili siparişler yayın devredilince kargoya bağlanacak."
                            Style="{StaticResource SelectionWarning}"
                            AutomationProperties.LiveSetting="Polite"
                            Visibility="{Binding HasReleasePending, Converter={StaticResource BoolToVisibleConverter}}"/>
-                <TextBlock Text="Bu siparişlerin ödeme isteği açık görünecek; müşteriye yeniden istek gidebilir."
+                <TextBlock x:Name="RequestWarning" Text="Bu siparişlerin ödeme isteği açık görünecek; müşteriye yeniden istek gidebilir."
                            Style="{StaticResource SelectionWarning}"
                            AutomationProperties.LiveSetting="Polite"
                            Visibility="{Binding HasUnallocatedRequest, Converter={StaticResource BoolToVisibleConverter}}"/>

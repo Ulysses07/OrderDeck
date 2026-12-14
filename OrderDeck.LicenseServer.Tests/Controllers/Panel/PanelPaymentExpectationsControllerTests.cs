@@ -234,7 +234,8 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var before = await RequestsAsync(tenant.Client, tx.Id, customer);
         before.Rows.Should().ContainSingle(r => r.RecordId == record).Which.Should().BeEquivalentTo(
             new { Remaining = 0m, PaidLooking = true, Selected = false }, "ön koşul: dekont kaydı kapattı");
-        before.Allocations.Should().Equal(new BankAllocationRowDto(allocation.Id, record, "payment", 300m));
+        before.Allocations.Should().Equal(new BankAllocationRowDto(allocation.Id, record, "payment", 300m,
+            before.Rows.Single(r => r.RecordId == record).ScopeKey, now.AddHours(-3)));
         var requestId = Guid.NewGuid();
 
         tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, license.ToString());
@@ -403,9 +404,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
         var requests = await RequestsAsync(tenant.Client, tx.Id, customer);
 
+        var scopes = await WithDbAsync(db => db.PaymentRequestRecords.AsNoTracking()
+            .Where(r => r.Id == bound || r.Id == listed).ToDictionaryAsync(r => r.Id, r => r.ScopeKey));
         requests.Allocations.Should().Equal(
-            new BankAllocationRowDto(boundAllocation.Id, bound, "payment", 300m),
-            new BankAllocationRowDto(listedAllocation.Id, listed, "payment", 200m));
+            new BankAllocationRowDto(boundAllocation.Id, bound, "payment", 300m, scopes[bound], now.AddHours(-5)),
+            new BankAllocationRowDto(listedAllocation.Id, listed, "payment", 200m, scopes[listed], now.AddHours(-4)));
         requests.Rows.Should().ContainSingle(r => r.RecordId == listed).Which.Should().BeEquivalentTo(
             new { Remaining = 0m, PaidLooking = true, Selected = false }, "bağsız siparişiyle listede kalır");
         requests.Rows.Should().NotContain(r => r.RecordId == bound, "siparişleri bağlı kapanmış istek listelenmez");
@@ -413,7 +416,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var raw = await tenant.Client.GetAsync($"{TransfersRoute}/{tx.Id}/requests?wpfCustomerId={customer:N}");
         using (var doc = JsonDocument.Parse(await raw.Content.ReadAsStringAsync()))
             doc.RootElement.GetProperty("allocations")[0].EnumerateObject().Select(p => p.Name)
-                .Should().Equal("id", "recordId", "kind", "amount");
+                .Should().Equal("id", "recordId", "kind", "amount", "scopeKey", "requestedAt");
 
         var list = await tenant.Client.GetFromJsonAsync<BankTransferPage>($"{TransfersRoute}?state=awaiting");
         list!.Items.Should().ContainSingle(i => i.Id == tx.Id).Which.Requests!.Allocations.Should().Equal(requests.Allocations,

@@ -87,12 +87,16 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     public bool IsCurrent => CurrentScope() is not null;
     public bool CanReadDetails => !_paymentFieldsOnly && HasDecisionDetails
         && CurrentScope()?.Bank is { Enabled: true, Stopped: false };
+    public bool CanSearchCustomers => CanReadDetails && DecisionBlockReason is null;
     public Customer? SelectedCustomer { get; private set; }
     public bool CanOpenLocalCustomer => _openLocalCustomer is not null && CardCustomer is not null && IsCurrent;
     public IReadOnlyList<Customer> SearchResults { get; private set; } = [];
     public IReadOnlyList<RequestChoice> Requests { get; private set; } = [];
     public IReadOnlyList<BankReceiptDto> Receipts { get; private set; } = [];
     public IReadOnlyList<BankAllocationRowDto> Allocations { get; private set; } = [];
+    internal IReadOnlyList<BankAllocationRowDto> VerifiedAllocations { get; private set; } = [];
+    internal bool IsReadingRequests => _requestRead is not null;
+    internal int RequestReadVersion { get; private set; }
     public bool RequestInProgress { get; private set; }
     public string? RequestNotice { get; private set; }
     public string? SearchNotice { get; private set; }
@@ -197,7 +201,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         _initialized = true;
         if (Proposal is not { } proposal || SelectedCustomer is not null) return Task.CompletedTask;
 
-        // Önerinin açılıştaki isteklerini ve tahsislerini koru. Dekont ve kira müşteriden okunur.
+        // İstek sürümleri ve ilk seçimler listeden gelir. Tahsisleri ayrıca müşteri yanıtıyla doğrula.
         var embedded = OpenedItem.Decision == "awaiting" && ValidDetails(OpenedItem.Requests)
             ? OpenedItem.Requests : null;
         return SelectCustomerCoreAsync(proposal, embedded, ct);
@@ -220,7 +224,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
 
     public async Task SearchCustomersAsync(CancellationToken ct = default)
     {
-        if (ct.IsCancellationRequested || !CanReadDetails || DecisionBlockReason is not null) return;
+        if (ct.IsCancellationRequested || !CanSearchCustomers) return;
         ClearSearch();
         var query = SearchText.Trim();
         if (query.Count(char.IsLetterOrDigit) < 2)
@@ -260,7 +264,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
             }
         }
 
-        bool IsCurrentRead() => _searchRead == read && !read.IsCancellationRequested && CanReadDetails;
+        bool IsCurrentRead() => _searchRead == read && !read.IsCancellationRequested && CanSearchCustomers;
     }
 
     public void OpenLocalCustomer()
@@ -297,6 +301,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         RefreshCustomerChoices();
         OnPropertyChanged(nameof(TransactionNotice));
         OnPropertyChanged(nameof(CanReadDetails));
+        OnPropertyChanged(nameof(CanSearchCustomers));
     }
 
     private void RefreshCustomerChoices()
@@ -329,15 +334,31 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
 
         // İlk sayfa yalnız değişiklik işaretidir. Açık havale sonraki sayfalarda da olabilir.
         var row = page.Items.FirstOrDefault(item => item.Id == OpenedItem.Id);
-        if (!countsChanged && row is { Decision: "awaiting", Requests: { Receipts: not null } listed }
-            && Customer.From(row.Proposal)?.Id == customer.Id && listed.RequestInProgress == RequestInProgress
-            && Receipts.SequenceEqual(listed.Receipts)) return;
+        if (row is { Decision: "awaiting", Requests: { Receipts: not null, Allocations: not null } listed }
+            && Customer.From(row.Proposal)?.Id == customer.Id)
+        {
+            RemoveStaleAllocations(listed);
+            if (!countsChanged && listed.RequestInProgress == RequestInProgress && Receipts.SequenceEqual(listed.Receipts))
+                return;
+        }
 
         _ = ReadRequestsAsync(customer, null, default, receiptsOnly: true);
     }
 
+    // Onay çekmecesi açıkken başka bir PC tahsisi geri alabilir. Açılıştaki
+    // istekleri ve seçimleri koru, yalnız artık doğrulanamayan tahsisleri düşür.
+    private void RemoveStaleAllocations(BankRequestsDto current)
+    {
+        if (Allocations.Count == 0) return;
+        var remaining = VerifiedAllocations.Intersect(current.Allocations).ToArray();
+        if (remaining.Length == Allocations.Count) return;
+        Allocations = VerifiedAllocations = Array.AsReadOnly(remaining);
+        OnPropertyChanged(nameof(Allocations));
+    }
+
     private void UpdateReceipts(BankRequestsDto details)
     {
+        RemoveStaleAllocations(details);
         var receipts = details.Receipts;
         var selected = SelectedReceipt;
         var confirmed = selected is null ? null : FindReceipt(receipts, selected);
@@ -374,6 +395,9 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     private void InvalidateDetails(string message)
     {
         _hasValidDetails = false;
+        // Bu seçim artık satış turunda doğrulanmayacak. Açık onay eski tahsisi kullanamasın.
+        Allocations = VerifiedAllocations = [];
+        OnPropertyChanged(nameof(Allocations));
         RequestNotice = message;
         OnPropertyChanged(nameof(RequestNotice));
         OnPropertyChanged(nameof(CanConfirm));
@@ -382,7 +406,9 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     private void BlockDecisions(string reason)
     {
         DecisionBlockReason = reason;
+        ClearSearch();
         OnPropertyChanged(nameof(DecisionBlockReason));
+        OnPropertyChanged(nameof(CanSearchCustomers));
         OnPropertyChanged(nameof(CanConfirm));
     }
 
@@ -394,13 +420,12 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         SelectedCustomer = null;
         CancelRequestRead();
         _previewReceipts = [];
-        ClearSearch();
-        _searchText = "";
-        OnPropertyChanged(nameof(SearchText));
+        EndCustomerSearch();
         ClearDetails(null);
         OnPropertyChanged(nameof(SelectedCustomer));
         OnPropertyChanged(nameof(IsCurrent));
         OnPropertyChanged(nameof(CanReadDetails));
+        OnPropertyChanged(nameof(CanSearchCustomers));
         OnPropertyChanged(nameof(CanOpenLocalCustomer));
     }
 
@@ -441,7 +466,9 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     private void CancelRequestRead()
     {
         _receiptRefreshPending = false;
+        if (_requestRead is null) return;
         CancelRead(ref _requestRead);
+        OnPropertyChanged(nameof(IsReadingRequests));
     }
 
     private async Task ReadRequestsAsync(Customer customer, BankReceiptDto? expectedReceipt, CancellationToken ct,
@@ -449,6 +476,8 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     {
         using var read = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime);
         _requestRead = read;
+        RequestReadVersion++;
+        OnPropertyChanged(nameof(IsReadingRequests));
         if (receiptsOnly) OnPropertyChanged(nameof(CanConfirm));
         try
         {
@@ -478,6 +507,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
                 if (read.IsCancellationRequested && CanReadDetails) ClearDetails(null);
                 else if (pending && _hasValidDetails && CanReadDetails && DecisionBlockReason is null)
                     _ = ReadRequestsAsync(customer, null, default, receiptsOnly: true);
+                OnPropertyChanged(nameof(IsReadingRequests));
                 OnPropertyChanged(nameof(CanConfirm));
             }
         }
@@ -568,6 +598,8 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         Requests = Freeze(opening.Rows.Select(row => new RequestChoice(row)));
         Receipts = Freeze(details.Receipts);
         Allocations = Freeze(opening.Allocations.Where(allocation => allocation is not null));
+        // Açılış listesini koru, ancak iki yanıtta da aynı kalan satır geri alınabilir.
+        VerifiedAllocations = embedded is null ? Allocations : Freeze(Allocations.Intersect(details.Allocations));
         RequestInProgress = details.RequestInProgress;
         UpdateRequestNotice();
         NotifyDetailsChanged();
@@ -581,7 +613,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         _hasValidDetails = false;
         Requests = [];
         Receipts = preview ?? [];
-        Allocations = [];
+        Allocations = VerifiedAllocations = [];
         SetReceipt(null);
         RequestInProgress = false;
         RequestNotice = notice;
@@ -597,6 +629,12 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(RequestInProgress));
         OnPropertyChanged(nameof(RequestNotice));
         OnPropertyChanged(nameof(CanConfirm));
+    }
+
+    internal void EndCustomerSearch()
+    {
+        ClearSearch();
+        SetProperty(ref _searchText, "", nameof(SearchText));
     }
 
     private void ClearSearch()

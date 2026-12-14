@@ -753,8 +753,8 @@ public sealed class BankTransferReader(
                 e.PaidLooking, e.OverpaidLooking, e.Selected)).ToList(),
             requests.Receipts.Select(c => new BankReceiptDto(c.PaymentId, Lower(c.Status), c.Amount, c.PaidAt,
                 refOf(c.CustomerId))).ToList(),
-            requests.Allocations.Select(a => new BankAllocationRowDto(a.AllocationId, a.RecordId, Lower(a.Kind), a.Amount))
-                .ToList());
+            requests.Allocations.Select(a => new BankAllocationRowDto(
+                a.AllocationId, a.RecordId, Lower(a.Kind), a.Amount, a.ScopeKey, a.RequestedAt)).ToList());
 
     /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
     /// platform boş, silinmişse kullanıcı adı boş.</summary>

@@ -51,7 +51,8 @@ public sealed record BankRequestsDto(
     IReadOnlyList<BankReceiptDto> Receipts,
     IReadOnlyList<BankAllocationRowDto> Allocations);
 
-public sealed record BankAllocationRowDto(Guid Id, Guid RecordId, string Kind, decimal Amount);
+public sealed record BankAllocationRowDto(Guid Id, Guid RecordId, string Kind, decimal Amount,
+    string? ScopeKey = null, DateTimeOffset? RequestedAt = null);
 
 public sealed record BankRequestRowDto(
     Guid RecordId,

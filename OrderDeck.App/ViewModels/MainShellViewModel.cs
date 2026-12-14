@@ -2960,6 +2960,11 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var vm = App.Host.Services.GetRequiredService<CustomerDetailViewModel>();
         var loaded = vm.Load(customerId, isBankScopeCurrent, isBankScopeCurrentOnWrite);
         if (!vm.CheckBankScope()) return;
+        if (!loaded && isBankScopeCurrent is not null)
+        {
+            await ShowMissingBankCustomerAsync();
+            return;
+        }
         if (!loaded)
         {
             _dialogs.Show("Müşteri kaydı bulunamadı.", "Müşteri Detayı");

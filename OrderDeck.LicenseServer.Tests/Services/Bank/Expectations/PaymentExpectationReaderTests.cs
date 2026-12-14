@@ -1219,10 +1219,11 @@ public sealed class PaymentExpectationReaderTests
 
         var p = await k.ReadAsync(Now);
 
+        var scopes = k.Db.PaymentRequestRecords.ToDictionary(r => r.Id, r => r.ScopeKey);
         p.Closed.Should().Equal(
-            new ReversibleAllocation(closedR1.Id, r1, PaymentAllocationKind.Payment, 300m),
-            new ReversibleAllocation(closedR2.Id, r2, PaymentAllocationKind.Payment, 380m),
-            new ReversibleAllocation(closedR3.Id, r3, PaymentAllocationKind.Payment, 300m));
+            new ReversibleAllocation(closedR1.Id, r1, PaymentAllocationKind.Payment, 300m, scopes[r1], T(1)),
+            new ReversibleAllocation(closedR2.Id, r2, PaymentAllocationKind.Payment, 380m, scopes[r2], T(2.5)),
+            new ReversibleAllocation(closedR3.Id, r3, PaymentAllocationKind.Payment, 300m, scopes[r3], T(3)));
         Row(p, r1).Should().BeEquivalentTo(new { Remaining = 0m, PaidLooking = true }, "kapattığı istek listede kalır");
         Row(p, r2).Should().BeEquivalentTo(new { Effective = 280m, Remaining = -100m, OverpaidLooking = true });
         p.Rows.Should().NotContain(r => r.RecordId == r3, "siparişleri bağlı kapanmış istek listelenmez");

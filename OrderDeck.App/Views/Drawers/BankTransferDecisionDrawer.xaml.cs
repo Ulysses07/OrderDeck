@@ -2,9 +2,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
-using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.Views.Drawers;
 
@@ -14,17 +14,19 @@ public partial class BankTransferDecisionDrawer : UserControl
     private readonly BankTransferDecisionViewModel _viewModel;
     private readonly BankTransferDecisionActions? _actions;
     private readonly BankTransferRevertViewModel? _revert;
-    private readonly Func<bool>? _confirmAllocation;
+    private readonly Func<string, Func<Drawer, object>, Task<bool>>? _showChildAsync;
+    private Drawer? _searchDrawer;
 
     private BankTransferDecisionDrawer(Drawer drawer, BankTransferDecisionViewModel viewModel,
-        BankTransferDecisionActions? actions, BankTransferRevertViewModel? revert, Func<bool>? confirmAllocation)
+        BankTransferDecisionActions? actions, BankTransferRevertViewModel? revert,
+        Func<string, Func<Drawer, object>, Task<bool>>? showChildAsync)
     {
         InitializeComponent();
         _drawer = drawer;
         _viewModel = viewModel;
         _actions = actions;
         _revert = revert;
-        _confirmAllocation = confirmAllocation;
+        _showChildAsync = showChildAsync;
         DataContext = viewModel;
         ConfirmButton.Visibility = ActionPanel.Visibility = actions is null ? Visibility.Collapsed : Visibility.Visible;
         ActionPanel.DataContext = actions;
@@ -44,7 +46,8 @@ public partial class BankTransferDecisionDrawer : UserControl
 
     public static BankTransferDecisionDrawer Create(Drawer drawer, BankTransferDecisionViewModel viewModel,
         BankTransferDecisionActions? actions = null, BankTransferRevertViewModel? revert = null,
-        Func<bool>? confirmAllocation = null) => new(drawer, viewModel, actions, revert, confirmAllocation);
+        Func<string, Func<Drawer, object>, Task<bool>>? showChildAsync = null) =>
+        new(drawer, viewModel, actions, revert, showChildAsync);
 
     private async void OnLoaded(object sender, RoutedEventArgs e) => await _viewModel.InitializeAsync();
 
@@ -59,8 +62,41 @@ public partial class BankTransferDecisionDrawer : UserControl
 
     private async void SelectCustomer_OnClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: BankTransferDecisionViewModel.Customer customer })
-            await _viewModel.SelectCustomerAsync(customer.Id);
+        if (sender is not FrameworkElement { DataContext: BankTransferDecisionViewModel.Customer customer }
+            || (_searchDrawer ?? _drawer) is not { IsTop: true, Completion.IsCompleted: false }
+            || _actions is { CanInteract: false } || !_viewModel.CanSearchCustomers)
+            return;
+
+        // Kapanış arama sonuçlarını temizlemeden önce seçilen müşteriyi ayrıntıya aktar.
+        var selection = _viewModel.SelectCustomerAsync(customer.Id);
+        _searchDrawer?.Close(true);
+        await selection;
+    }
+
+    private async void OpenSearch_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (_showChildAsync is null || _searchDrawer is not null || !_drawer.IsTop || _drawer.Completion.IsCompleted
+            || _actions is { CanInteract: false } || !_viewModel.CanSearchCustomers)
+            return;
+
+        await _showChildAsync("Başka müşteri", child =>
+        {
+            _searchDrawer = child;
+            child.Closed += OnSearchClosed;
+            return new ContentControl
+            {
+                Focusable = false,
+                Content = _viewModel,
+                ContentTemplate = (DataTemplate)Resources["CustomerSearch"]
+            };
+        });
+    }
+
+    private void OnSearchClosed(Drawer child)
+    {
+        child.Closed -= OnSearchClosed;
+        _searchDrawer = null;
+        _viewModel.EndCustomerSearch();
     }
 
     private async void Search_OnClick(object sender, RoutedEventArgs e) => await _viewModel.SearchCustomersAsync();
@@ -108,22 +144,42 @@ public partial class BankTransferDecisionDrawer : UserControl
 
     private async void ReverseAllocation_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_revert is not { } revert || sender is not FrameworkElement { DataContext: BankAllocationRowDto row }
-            || _actions is { CanReview: true, CanInteract: false })
+        if (_revert is not { } revert
+            || sender is not FrameworkElement { DataContext: BankTransferRevertViewModel.AllocationEntry entry }
+            || !CanInteract())
             return;
 
+        var row = entry.Row;
         if (revert.GetAllocationHint(row) is not null)
         {
             await revert.ReverseAllocationAsync(row);
             return;
         }
 
-        if (!revert.CanReverseAllocation(row) || _confirmAllocation?.Invoke() != true
-            || !revert.CanReverseAllocation(row) || _actions is { CanReview: true, CanInteract: false })
+        var customerId = _viewModel.SelectedCustomer?.Id;
+        var readVersion = _viewModel.RequestReadVersion;
+        if (_showChildAsync is null || !revert.CanReverseAllocation(row)
+            || !await _showChildAsync(revert.ReverseAllocationLabel, child =>
+                MessageDrawer.ForConfirm(child, $"{entry.Display}\n\nSeçilen ödeme tahsisi geri alınsın mı?"))
+            || !CanInteract() || !revert.IsCurrent || customerId != _viewModel.SelectedCustomer?.Id)
             return;
 
+        // Liste yenilemesi ek müşteri okuması olmadan da tahsisi kaldırabilir.
+        if (readVersion != _viewModel.RequestReadVersion || !revert.CanReverseAllocation(row))
+        {
+            revert.ReportAllocationRefresh();
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (_drawer.IsTop && !_drawer.Completion.IsCompleted && RevertResultMessage.IsVisible)
+                    RevertResultMessage.BringIntoView();
+            }, DispatcherPriority.Loaded);
+            return;
+        }
         _actions?.RequireNewSelection();
         await revert.ReverseAllocationAsync(row);
+
+        bool CanInteract() => _drawer.IsTop && !_drawer.Completion.IsCompleted
+            && _actions is not { CanReview: true, CanInteract: false };
     }
 
     private void Close_OnClick(object sender, RoutedEventArgs e) => _drawer.Close(false);

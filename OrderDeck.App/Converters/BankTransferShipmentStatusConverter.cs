@@ -10,6 +10,24 @@ public sealed class BankTransferShipmentStatusConverter : IMultiValueConverter
     public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
     {
         if (values is not [BankTransferItem row, BankTransferLane lane]) return string.Empty;
+        if (parameter is "Name")
+        {
+            var name = string.Format(culture, "Havale ayrıntısını aç · {0:N2} ₺ · {1:g}",
+                row.Amount, row.OccurredAt.LocalDateTime);
+            // Onaylı dekontun ödeme müşterisi bilinmiyorsa ilk öneri kararın hedefi sayılmaz.
+            var (customer, label) = lane switch
+            {
+                BankTransferLane.Approved => (row.Customer, "Ödeme müşterisi"),
+                BankTransferLane.Unmatched when row.ManualCustomer is not null => (row.ManualCustomer, "Elle eşlenen müşteri"),
+                _ => (row.Proposal, "Önerilen müşteri")
+            };
+            if (customer is null || (string.IsNullOrWhiteSpace(customer.Username) && string.IsNullOrWhiteSpace(customer.Platform)))
+                return name;
+            name += $" · {label}";
+            if (!string.IsNullOrWhiteSpace(customer.Username)) name += $" · {customer.Username}";
+            if (!string.IsNullOrWhiteSpace(customer.Platform)) name += $" · {customer.Platform}";
+            return name;
+        }
         if (parameter is "Times")
         {
             var occurred = row.OccurredAt.LocalDateTime.ToString("g", culture);

@@ -19,6 +19,8 @@ public partial class CustomerDetailDrawer : UserControl
     {
         InitializeComponent();
         DataContext = vm;
+        // Kısa özet kadar yer ayır, uzunsa sekmelere en az yarım çekmece bırak.
+        DetailBody.SizeChanged += (_, e) => SummaryScroll.MaxHeight = e.NewSize.Height / 2;
 
         var refresh = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
         {

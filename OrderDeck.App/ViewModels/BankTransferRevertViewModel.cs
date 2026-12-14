@@ -13,6 +13,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
 {
     private const string Uncertain = "İşlemin sonucu doğrulanamadı. Listeyi yenileyin.";
     private const string BankRevertHint = "Bu tahsisi geri almak için ilgili havalenin “Geri al” eylemini kullanın.";
+    private const string AllocationRefreshNotice =
+        "Tahsis bilgileri yenilenirken geri alma isteği gönderilmedi. Tahsis hâlâ listedeyse bilgileri kontrol edip yeniden onaylayın.";
     private static readonly CultureInfo Turkish = CultureInfo.GetCultureInfo("tr-TR");
     private static readonly IReadOnlyList<RevertReason> ReasonChoices = Array.AsReadOnly(new RevertReason[]
     {
@@ -71,7 +73,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     internal bool NeedsShippingRefresh { get; private set; }
     public bool CanInteract => IsCurrent && _detail.DecisionBlockReason is null
         && Row.Id != Guid.Empty && !IsBusy && !_needsNewSelection
-        && (IsApproved || _detail.CanReadDetails);
+        && (IsApproved || (_detail.CanReadDetails && !_detail.IsReadingRequests));
     public bool CanRevert => IsApproved && CanInteract && (Row.TransactionDeleted || Row.DecisionRevision is >= 0)
         && SelectedReasonCode is not null;
 
@@ -139,13 +141,33 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         get
         {
             if (!IsCurrent) return [];
-            var provided = IsApproved ? Row.Requests?.Allocations : _detail.CanReadDetails ? _detail.Allocations : null;
+            var provided = IsApproved ? Row.Requests?.Allocations : _detail.CanReadDetails ? _detail.VerifiedAllocations : null;
             return provided?.Where(row => row is { Kind: "payment" or "bank" } && row.Id != Guid.Empty)
                 .DistinctBy(row => row.Id).ToArray() ?? [];
         }
     }
     public bool HasAllocations => Allocations.Count > 0;
     public string ReverseAllocationLabel => "Tahsisi geri al";
+
+    public sealed record AllocationEntry(BankAllocationRowDto Row, string Display)
+    {
+        public string ActionName => $"Tahsisi geri al · {Display}";
+    }
+
+    public IEnumerable<AllocationEntry> AllocationEntries => Allocations.Select(row =>
+    {
+        // Eski sunucu kapsam ve tarihi yalnız listede kalan istek için verir.
+        var listed = row.RequestedAt is null || row.ScopeKey is null
+            ? _detail.Requests.FirstOrDefault(choice => choice.Row.RecordId == row.RecordId)?.Row : null;
+        var scope = row.ScopeKey ?? listed?.ScopeKey;
+        var requested = row.RequestedAt ?? listed?.RequestedAt;
+        var parts = new List<string> { $"{row.Amount.ToString("N2", Turkish)} ₺" };
+        if (scope is not null) parts.Add(scope);
+        if (requested is { } at) parts.Add(at.LocalDateTime.ToString("g", Turkish));
+        parts.Add($"İstek kodu · {row.RecordId:N}");
+        parts.Add($"Tahsis kodu · {row.Id:N}");
+        return new AllocationEntry(row, string.Join(" · ", parts));
+    });
 
     public BankRevertResultDto? RevertResult => _revertResult;
     public Guid? RecipientPaysCustomerId => IsCurrent && RevertResult is { RecipientPaysFlagSet: true }
@@ -158,6 +180,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
 
     public bool CanReverseAllocation(BankAllocationRowDto? row) => CanInteract
         && FindAllocation(row) is { Kind: "payment" } allocation && !RequiresBankRevert(allocation);
+
+    internal void ReportAllocationRefresh() => ResultMessage = AllocationRefreshNotice;
 
     public string? GetAllocationHint(BankAllocationRowDto? row) =>
         FindAllocation(row) is { } allocation && RequiresBankRevert(allocation) ? BankRevertHint : null;
@@ -183,6 +207,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
 
         var id = allocation.Id;
         var request = new AllocationReverseRequest(Guid.NewGuid());
+        if (ResultMessage == AllocationRefreshNotice) ResultMessage = null;
         return SendAsync(ct => _reverseAllocation(_scope, id, request, ct), result => CompleteAllocation(id, result), allocation);
     }
 
@@ -320,6 +345,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         if (args.PropertyName is nameof(BankTransferDecisionViewModel.IsCurrent)
             or nameof(BankTransferDecisionViewModel.DecisionBlockReason)
             or nameof(BankTransferDecisionViewModel.Allocations)) RefreshContext();
+        else if (args.PropertyName == nameof(BankTransferDecisionViewModel.IsReadingRequests))
+            OnPropertyChanged(nameof(CanInteract));
     }
 
     private void CancelUnavailableAllocation()
@@ -337,6 +364,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     private void NotifyAllocations()
     {
         OnPropertyChanged(nameof(Allocations));
+        OnPropertyChanged(nameof(AllocationEntries));
         OnPropertyChanged(nameof(HasAllocations));
     }
 

@@ -58,9 +58,16 @@
                     <DataTemplate>
                         <Button Style="{StaticResource OD.Button.Secondary}" HorizontalContentAlignment="Left"
                                 Height="Auto" MinHeight="{StaticResource OD.Layout.ButtonHeight}"
-                                Margin="{StaticResource OD.Pad.Bottom3}" AutomationProperties.Name="Havale ayrıntısını aç"
+                                Margin="{StaticResource OD.Pad.Bottom3}"
                                 Command="{Binding DataContext.OpenDetailsCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                 CommandParameter="{Binding}">
+                            <AutomationProperties.Name>
+                                <MultiBinding Converter="{StaticResource BankTransferShipmentStatusConverter}"
+                                              ConverterParameter="Name">
+                                    <Binding/>
+                                    <Binding Path="DataContext.Lane" RelativeSource="{RelativeSource AncestorType=ItemsControl}"/>
+                                </MultiBinding>
+                            </AutomationProperties.Name>
                             <StackPanel>
                                 <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
                                            Style="{StaticResource OD.Text.Label}"/>

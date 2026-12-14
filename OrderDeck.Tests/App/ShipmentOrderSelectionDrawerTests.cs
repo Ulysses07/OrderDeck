@@ -1,10 +1,13 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.App;
 using OrderDeck.App.Services.Drawers;
@@ -106,7 +109,7 @@ public class ShipmentOrderSelectionDrawerTests
             Assert.False(result.IsCompleted);
         });
 
-    private static void PressEscape(Window window, UIElement source)
+    internal static void PressEscape(Window window, UIElement source)
     {
         source.Focus();
         Assert.Same(source, FocusManager.GetFocusedElement(window));
@@ -124,6 +127,9 @@ public class ShipmentOrderSelectionDrawerTests
     {
         var error = ThemeTestHost.RunOnSta(() =>
         {
+            // STA tek başına WPF bağlamını kurmaz. Çekmece kapanınca AsyncRelayCommand
+            // CanExecuteChanged bildirimini düğmenin oluşturulduğu iş parçacığına göndermeli.
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
             var shell = new MainShellView();
             var stack = new DrawerStack();
             var pages = new PageStack();
@@ -442,6 +448,195 @@ public class ShipmentOrderSelectionDrawerTests
 
         Assert.True(error is null, error);
     }
+
+    [Theory]
+    [InlineData(960, false)]
+    [InlineData(960, true)]
+    [InlineData(1366, false)]
+    [InlineData(1366, true)]
+    public void ElleGirVeBankaSecicisi_UzunKodlarinSonunuGosterir(int width, bool bank) =>
+        WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var orders = new[] { "A", "B" }.Select(suffix => new ShipmentSelectionOrder(
+                Guid.NewGuid(), 1, stream.Id, "instagram", new string('M', 63) + suffix, 120m)).ToArray();
+            var vm = new ShipmentOrderSelectionViewModel(new(bank ? 1 : null, 240m, new(null, null, false),
+                [stream], orders), [Attach], bank ? null : Close);
+            _ = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var scroll = Find<ScrollViewer>(view, "OrderScroll");
+            Assert.Equal(0d, scroll.ScrollableWidth);
+            foreach (var order in orders)
+            {
+                var box = Assert.Single(Descendants<CheckBox>(view), b => b.DataContext is ShipmentOrderSelectionRow r && r.Order == order);
+                var row = Assert.IsType<ShipmentOrderSelectionRow>(box.DataContext);
+                Assert.Contains(order.Code!, AutomationProperties.GetName(box));
+                var labels = Descendants<TextBlock>(view).Where(t => t.IsVisible && ReferenceEquals(t.DataContext, row)).ToArray();
+                var code = Assert.Single(labels, t => t.Text == row.OrderLabel);
+                var price = Assert.Single(labels, t => t.Text == "120,00 ₺");
+                Assert.EndsWith(order.Code!, code.Text);
+                Assert.Equal(TextWrapping.Wrap, code.TextWrapping);
+                Assert.True(code.ActualHeight > code.FontSize * 2);
+                Assert.True(code.TranslatePoint(new Point(code.ActualWidth, 0), price).X <= 1);
+                Assert.True(price.TranslatePoint(new Point(price.ActualWidth, 0), scroll).X <= scroll.ViewportWidth + 1);
+                code.BringIntoView();
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                var point = code.TranslatePoint(new Point(5, code.ActualHeight - 5), view);
+                var hit = Assert.IsAssignableFrom<DependencyObject>(view.InputHitTest(point));
+                Assert.True(hit == box || box.IsAncestorOf(hit), "Kodun son satırı da kutuya tıklanabilen alandadır.");
+            }
+            Assert.True(stack.CloseTop());
+        });
+
+    [Fact]
+    public void SeciciUyarisi_IlkGorunuste_TekCanliBolgeOlayiGonderir() =>
+        WithShell((window, stack, pages) =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var live = new ShipmentSelectionOrder(Guid.NewGuid(), 1, stream.Id, "tiktok", "A", 10m, Live: true);
+            var unpaid = live with { Id = Guid.NewGuid(), Code = "B", Live = false, UnallocatedRequest = true };
+            var vm = new ShipmentOrderSelectionViewModel(new(1, 50m, new(null, null, false), [stream],
+                [live, unpaid, unpaid with { Id = Guid.NewGuid(), Code = "C" }]), [Attach]);
+            var events = new List<(AutomationPeer Peer, AutomationEvents Kind)>();
+            _ = stack.ShowAsync("Kargo", d => new ShipmentOrderSelectionDrawer(d, vm,
+                (peer, kind) => events.Add((peer, kind))));
+            ThemeTestHost.Pump();
+            var rows = Assert.Single(vm.Groups).Products;
+            Assert.Empty(events);
+            rows[0].IsSelected = true;
+            ThemeTestHost.Pump();
+            Assert.Single(events);
+            rows[1].IsSelected = true;
+            ThemeTestHost.Pump();
+            rows[2].IsSelected = true;
+            rows[1].IsSelected = false;
+            ThemeTestHost.Pump();
+            Assert.Equal(2, events.Count);
+            Assert.Contains("devredilince", events[0].Peer.GetName());
+            Assert.Contains("ödeme isteği açık", events[1].Peer.GetName());
+            Assert.All(events, entry =>
+            {
+                Assert.Equal(AutomationEvents.LiveRegionChanged, entry.Kind);
+                Assert.Equal(AutomationLiveSetting.Polite, entry.Peer.GetLiveSetting());
+            });
+
+            rows[0].IsSelected = false;
+            ThemeTestHost.Pump();
+            rows[0].IsSelected = true;
+            ThemeTestHost.Pump();
+            Assert.Equal(3, events.Count);
+            _ = stack.ShowAsync("Başka çekmece", _ => new Border());
+            rows[0].IsSelected = false;
+            ThemeTestHost.Pump();
+            rows[0].IsSelected = true;
+            ThemeTestHost.Pump();
+            Assert.True(stack.CloseTop());
+            Assert.True(stack.CloseTop());
+            rows[0].IsSelected = false;
+            rows[0].IsSelected = true;
+            ThemeTestHost.Pump();
+            Assert.Equal(3, events.Count);
+        });
+
+    [Fact]
+    public void SeciciUyarisi_UsteDonunce_YalnizBekleyenVeGorunenUyariyiBirKezDuyurur() =>
+        WithShell((window, stack, pages) =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var live = new ShipmentSelectionOrder(Guid.NewGuid(), 1, stream.Id, "tiktok", "A", 10m, Live: true);
+            var unpaid = live with { Id = Guid.NewGuid(), Code = "B", Live = false, UnallocatedRequest = true };
+            var vm = new ShipmentOrderSelectionViewModel(new(1, 50m, new(null, null, false), [stream], [live, unpaid]), [Attach]);
+            var events = new List<(AutomationPeer Peer, AutomationEvents Kind)>();
+            _ = stack.ShowAsync("Kargo", d => new ShipmentOrderSelectionDrawer(d, vm,
+                (peer, kind) => events.Add((peer, kind))));
+            var selector = stack.Top!;
+            ThemeTestHost.Pump();
+            var rows = Assert.Single(vm.Groups).Products;
+            rows[0].IsSelected = true;
+            rows[1].IsSelected = true;
+            // Loaded öncelikli bildirimlerden önce bağımsız çekmece öne geçer.
+            _ = stack.ShowAsync("Bağımsız", _ => new Border());
+            ThemeTestHost.Pump();
+            Assert.Empty(events);
+            rows[1].IsSelected = false;
+            ThemeTestHost.Pump();
+            Assert.True(stack.CloseTop());
+            Assert.Same(selector, stack.Top);
+            ThemeTestHost.Pump();
+            Assert.Contains("devredilince", Assert.Single(events).Peer.GetName());
+
+            _ = stack.ShowAsync("Bağımsız", _ => new Border());
+            rows[1].IsSelected = true;
+            ThemeTestHost.Pump();
+            Assert.Single(events);
+            Assert.True(stack.CloseTop());
+            ThemeTestHost.Pump();
+            Assert.Equal(2, events.Count);
+            Assert.Contains("ödeme isteği açık", events[1].Peer.GetName());
+            _ = stack.ShowAsync("Bağımsız", _ => new Border());
+            Assert.True(stack.CloseTop());
+            ThemeTestHost.Pump();
+            Assert.Equal(2, events.Count);
+            Assert.All(events, entry => Assert.Equal(AutomationEvents.LiveRegionChanged, entry.Kind));
+            Assert.True(stack.CloseTop());
+        });
+
+    [Fact]
+    public void AcikCekmece_CtrlK_ArkadakiUrunuDegistirmez() =>
+        WithShell((window, stack, pages) =>
+        {
+            var shell = Assert.IsType<MainShellView>(window.Content);
+            var vm = Assert.IsType<MainShellViewModel>(shell.DataContext);
+            var bar = Assert.Single(Descendants<ActiveProductBar>(shell));
+            var code = Find<TextBox>(bar, "CodeBox");
+            vm.ActiveCode = "P1";
+            ThemeTestHost.Pump();
+            var paymentsButton = Assert.Single(Descendants<Button>(shell),
+                button => ReferenceEquals(button.Command, vm.OpenDekontEkleCommand));
+            Assert.IsType<DispatcherSynchronizationContext>(SynchronizationContext.Current);
+            Assert.True(paymentsButton.IsEnabled);
+            var opening = vm.OpenDekontEkleCommand.ExecuteAsync(null);
+            var owner = Assert.IsType<GelenOdemelerDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            Assert.False(paymentsButton.IsEnabled);
+            var form = Assert.IsType<DekontEkleDrawer>(Assert.IsType<TabItem>(owner.FindName("ManualEntryTab")).Content);
+            CheckCovered(Descendants<TextBox>(form).First(t => t.IsVisible && t.IsEnabled));
+            _ = stack.ShowAsync("Kargo", d => ShipmentOrderSelectionDrawer.Create(d, CreateViewModel(1)));
+            ThemeTestHost.Pump();
+            CheckCovered(Find<Button>(shell, "SelectAllButton"));
+            Assert.True(stack.CloseTop());
+            Assert.True(stack.CloseTop());
+            // Komutun kapanış bildirimi de gerçek menü düğmesine ulaşmış olmalı.
+            Assert.True(WpfWait.Until(() => opening.IsCompleted && paymentsButton.IsEnabled));
+            Assert.True(opening.IsCompletedSuccessfully);
+            Assert.True(bar.IsEnabled);
+            Assert.True(shell.HandleProductShortcut(Key.K, ModifierKeys.Control));
+            Assert.Same(code, FocusManager.GetFocusedElement(window));
+            Assert.Equal("P1", code.SelectedText);
+
+            void CheckCovered(UIElement input)
+            {
+                input.Focus();
+                Assert.Same(input, FocusManager.GetFocusedElement(window));
+                code.Select(0, 0);
+                Assert.True(shell.HandleProductShortcut(Key.K, ModifierKeys.Control));
+                Assert.Same(input, FocusManager.GetFocusedElement(window));
+                Assert.Equal(0, code.SelectionLength);
+                Assert.False(bar.IsEnabled);
+                Assert.All(Descendants<TextBox>(bar), box => Assert.False(box.IsEnabled));
+                Assert.False(Assert.Single(Descendants<PrintQueuePanel>(shell)).IsEnabled);
+                Assert.True(Assert.Single(Descendants<PrintSlot>(shell)).IsEnabled);
+                Assert.True(Assert.Single(Descendants<ChatPanel>(shell)).IsEnabled);
+                Assert.False(code.Focus());
+                Assert.Equal("P1", vm.ActiveCode);
+                Assert.Equal("P1", code.Text);
+            }
+        }, (stack, pages) => MainShellTestHarness.Build(drawers: stack, pages: pages));
 
     private static ShipmentOrderSelectionViewModel CreateViewModel(int orderCount)
     {

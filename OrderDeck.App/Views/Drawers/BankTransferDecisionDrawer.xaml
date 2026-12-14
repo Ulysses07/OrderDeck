@@ -5,7 +5,9 @@
     <UserControl.Resources>
         <DataTemplate x:Key="CustomerChoice">
             <Button Style="{StaticResource OD.Button.Secondary}"
+                    Height="Auto" MinHeight="{StaticResource OD.Layout.ButtonHeight}"
                     Margin="{StaticResource OD.Pad.Bottom3}"
+                    AutomationProperties.Name="{Binding Display}"
                     Click="SelectCustomer_OnClick">
                 <TextBlock Text="{Binding Display}" TextWrapping="Wrap"/>
             </Button>
@@ -15,6 +17,25 @@
             <Setter Property="Visibility" Value="{Binding Text, RelativeSource={RelativeSource Self},
                 Converter={StaticResource NullToCollapsedConverter}}"/>
         </Style>
+        <DataTemplate x:Key="CustomerSearch">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="{StaticResource OD.Pad.5}">
+                    <TextBlock Text="{Binding DecisionBlockReason}" Style="{StaticResource OptionalHint}"
+                               AutomationProperties.LiveSetting="Polite"/>
+                    <TextBlock Text="Kullanıcı adı veya ad soyad" Style="{StaticResource OD.Text.Hint}"/>
+                    <DockPanel Margin="{StaticResource OD.Pad.Bottom3}" IsEnabled="{Binding CanSearchCustomers}">
+                        <Button DockPanel.Dock="Right" Content="Ara" Click="Search_OnClick"
+                                Margin="8,0,0,0" Style="{StaticResource OD.Button.Secondary}"/>
+                        <TextBox Style="{StaticResource OD.TextBox}" PreviewKeyDown="Search_OnPreviewKeyDown"
+                                 AutomationProperties.Name="Kullanıcı adı veya ad soyad"
+                                 Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"/>
+                    </DockPanel>
+                    <TextBlock Text="{Binding SearchNotice}" Style="{StaticResource OptionalHint}"/>
+                    <ItemsControl ItemsSource="{Binding SearchResults}" ItemTemplate="{StaticResource CustomerChoice}"
+                                  IsEnabled="{Binding CanSearchCustomers}"/>
+                </StackPanel>
+            </ScrollViewer>
+        </DataTemplate>
         <Style x:Key="BankActionExpander" TargetType="Expander">
             <Setter Property="HeaderTemplate">
                 <Setter.Value>
@@ -72,21 +93,8 @@
                     </StackPanel>
                     <ItemsControl ItemsSource="{Binding Candidates}" ItemTemplate="{StaticResource CustomerChoice}"/>
 
-                    <Expander Header="Başka müşteri" Style="{StaticResource BankActionExpander}"
-                              Margin="{StaticResource OD.Pad.Top3}">
-                        <StackPanel Margin="{StaticResource OD.Pad.Top3}">
-                            <TextBlock Text="Kullanıcı adı veya ad soyad" Style="{StaticResource OD.Text.Hint}"/>
-                            <DockPanel Margin="{StaticResource OD.Pad.Bottom3}">
-                                <Button DockPanel.Dock="Right" Content="Ara" Click="Search_OnClick"
-                                        Margin="8,0,0,0" Style="{StaticResource OD.Button.Secondary}"/>
-                                <TextBox Style="{StaticResource OD.TextBox}" PreviewKeyDown="Search_OnPreviewKeyDown"
-                                         AutomationProperties.Name="Kullanıcı adı veya ad soyad"
-                                         Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"/>
-                            </DockPanel>
-                            <TextBlock Text="{Binding SearchNotice}" Style="{StaticResource OptionalHint}"/>
-                            <ItemsControl ItemsSource="{Binding SearchResults}" ItemTemplate="{StaticResource CustomerChoice}"/>
-                        </StackPanel>
-                    </Expander>
+                    <Button Content="Başka müşteri" Style="{StaticResource OD.Button.Secondary}"
+                            Margin="{StaticResource OD.Pad.Top3}" Click="OpenSearch_OnClick"/>
 
                     <StackPanel>
                         <TextBlock Text="{Binding SelectedCustomer.Display, StringFormat='Seçilen müşteri · {0}'}"
@@ -99,8 +107,33 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel Margin="{StaticResource OD.Pad.Bottom3}">
-                                        <CheckBox Content="{Binding Row.ScopeKey}" IsChecked="{Binding IsSelected, Mode=TwoWay}"
-                                                  Style="{StaticResource OD.CheckBox}"/>
+                                        <Border BorderThickness="1" Padding="4" CornerRadius="4">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="BorderBrush" Value="Transparent"/>
+                                                    <Style.Triggers>
+                                                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                                            <Setter Property="BorderBrush" Value="{StaticResource OD.Brush.Accent}"/>
+                                                        </Trigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="28"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <CheckBox x:Name="RequestCheck" Grid.ColumnSpan="2" Style="{StaticResource OD.CheckBox}"
+                                                          AutomationProperties.Name="{Binding Row.ScopeKey}"
+                                                          IsChecked="{Binding IsSelected, Mode=TwoWay}"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding Row.ScopeKey}" TextWrapping="Wrap"
+                                                           FontFamily="{StaticResource OD.Font.Sans}" FontSize="{StaticResource OD.Font.F2}"
+                                                           Foreground="{StaticResource OD.Brush.Text}" VerticalAlignment="Center"
+                                                           Opacity="{Binding Opacity, ElementName=RequestCheck}" IsHitTestVisible="False"/>
+                                            </Grid>
+                                        </Border>
+                                        <TextBlock Text="{Binding Row.RecordId, StringFormat='İstek kodu · {0:N}'}"
+                                                   Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap"/>
                                         <TextBlock Text="{Binding RequestedAtLocal, StringFormat='İstek zamanı · {0:g}'}"
                                                    Style="{StaticResource OD.Text.Hint}"/>
                                         <TextBlock Text="{Binding FinishedAtLocal, StringFormat='Tamamlanma zamanı · {0:g}', TargetNullValue={x:Null}}"
@@ -222,13 +255,14 @@
                 </StackPanel>
                 <StackPanel Visibility="{Binding HasAllocations, Converter={StaticResource BoolToVisibleConverter}}">
                     <TextBlock Text="Ödeme tahsisleri" Style="{StaticResource OD.Text.Section}"/>
-                    <ItemsControl ItemsSource="{Binding Allocations}" IsEnabled="{Binding CanInteract}">
+                    <ItemsControl ItemsSource="{Binding AllocationEntries}" IsEnabled="{Binding CanInteract}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <StackPanel Margin="{StaticResource OD.Pad.Bottom3}">
-                                    <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
+                                    <TextBlock Text="{Binding Display}" TextWrapping="Wrap"
                                                Style="{StaticResource OD.Text.Hint}"/>
                                     <Button Content="Tahsisi geri al" Click="ReverseAllocation_OnClick"
+                                            AutomationProperties.Name="{Binding ActionName}"
                                             Style="{StaticResource OD.Button.Secondary}"/>
                                 </StackPanel>
                             </DataTemplate>
@@ -237,7 +271,7 @@
                 </StackPanel>
                 <TextBlock Text="Geri alma gönderiliyor…" Style="{StaticResource OD.Text.Hint}"
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibleConverter}}"/>
-                <TextBlock Text="{Binding ResultMessage}" Style="{StaticResource OptionalHint}"
+                <TextBlock x:Name="RevertResultMessage" Text="{Binding ResultMessage}" Style="{StaticResource OptionalHint}"
                            AutomationProperties.LiveSetting="Polite"/>
                 <Button Content="Alıcı ödemeli işareti için müşteri kartını aç" Click="OpenRecipientPaysCustomer_OnClick"
                         Visibility="{Binding RecipientPaysCustomerId, Converter={StaticResource NullToCollapsedConverter}}"

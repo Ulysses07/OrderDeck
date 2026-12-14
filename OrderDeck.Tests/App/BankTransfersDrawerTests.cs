@@ -20,6 +20,7 @@ using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.App.Views.Shell;
 using OrderDeck.Core.Customers;
+using OrderDeck.Core.Payments;
 using OrderDeck.Core.Settings;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
@@ -70,7 +71,7 @@ public sealed class BankTransfersDrawerTests
             {
                 ThemeTestHost.Pump();
                 var row = Assert.Single(VisualDescendants<Button>(view),
-                    button => AutomationProperties.GetName(button) == "Havale ayrıntısını aç");
+                    button => AutomationProperties.GetName(button) == TransferName(item));
                 var visibleTexts = VisualDescendants<TextBlock>(row)
                     .Where(text => text.IsVisible && !string.IsNullOrWhiteSpace(text.Text))
                     .Select(text => text.Text)
@@ -115,7 +116,7 @@ public sealed class BankTransfersDrawerTests
             {
                 ThemeTestHost.Pump();
                 var row = Assert.Single(VisualDescendants<Button>(view),
-                    button => AutomationProperties.GetName(button) == "Havale ayrıntısını aç");
+                    button => AutomationProperties.GetName(button) == TransferName(item));
                 var texts = VisualDescendants<TextBlock>(row).Where(t => t.IsVisible).Select(t => t.Text).ToArray();
                 var tr = CultureInfo.GetCultureInfo("tr-TR");
                 if (deleted)
@@ -1312,6 +1313,784 @@ public sealed class BankTransfersDrawerTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Tahsis_AcilisYanitiDogrulamazsa_GeriAlinmazVeIstekSurumuKorunur(bool changed)
+    {
+        using var fixture = new Fixture();
+        var request = fixture.Request;
+        var stale = new BankAllocationRowDto(Guid.NewGuid(), Guid.NewGuid(), "payment", 40m);
+        var kept = stale with { Id = Guid.NewGuid(), RecordId = Guid.NewGuid() };
+        var listed = new BankRequestsDto(false, [request], [], [stale, kept]);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem with { Requests = listed })
+        {
+            OpeningRequests = listed with
+            {
+                Rows = [request with { Version = request.Version + 1, Selected = false }],
+                Allocations = changed ? [stale with { RecordId = Guid.NewGuid() }, kept] : [kept]
+            }
+        };
+        var posts = 0;
+        screen.Respond = message =>
+        {
+            if (message.Method == HttpMethod.Post) posts++;
+            return FakeHttpMessageHandler.Problem(409, "stale");
+        };
+
+        screen.Run((_, _, vm) =>
+        {
+            var revert = screen.RevertActions();
+            WaitFor(revert.ReverseAllocationAsync(stale));
+            Assert.Equal(0, posts);
+            Assert.False(revert.CanReverseAllocation(stale));
+            Assert.Equal(kept, Assert.Single(revert.Allocations));
+            Assert.True(revert.CanReverseAllocation(kept));
+            Assert.True(vm.TryBuildConfirm(Guid.NewGuid(), out var intent));
+            Assert.Equal(new BankConfirmRequestRow(request.RecordId, request.Version),
+                Assert.Single(intent!.Request.PaymentRequests!));
+        });
+    }
+
+    [Fact]
+    public void Tahsis_SeciliDekontGecersizlesipSonrakiTurdaTahsisKalkinca_AcikOnayGonderilmez()
+    {
+        using var fixture = new Fixture();
+        var part = new BankAllocationRowDto(Guid.NewGuid(), Guid.NewGuid(), "payment", 40m);
+        var listed = new BankRequestsDto(false, [fixture.Request], [fixture.Receipt], [part]);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem with { Requests = listed });
+        var posts = 0;
+        screen.Respond = message =>
+        {
+            if (message.Method == HttpMethod.Post) posts++;
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(screen.Item.Requests));
+        };
+
+        screen.Run((_, payments, vm) =>
+        {
+            var revert = screen.RevertActions();
+            var view = Assert.IsType<BankTransferDecisionDrawer>(screen.Stack.Top!.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = screen.Stack }, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                var choice = Assert.Single(vm.Requests);
+                choice.IsSelected = false;
+                vm.SelectedReceipt = Assert.Single(vm.Receipts);
+                Click(Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Tahsisi geri al")));
+                var confirmation = screen.Stack.Top!;
+                Assert.IsType<MessageDrawer>(confirmation.Content);
+
+                screen.Item = screen.Item with { Requests = listed with { Receipts = [] } };
+                screen.PublishNext();
+                Assert.True(WpfWait.Until(() => !payments.BankTransfers!.IsLoading &&
+                    vm.RequestNotice?.Contains("Dekont bilgisi değişti", StringComparison.Ordinal) == true));
+                Assert.False(vm.CanConfirm);
+                Assert.False(revert.CanReverseAllocation(part));
+                screen.Item = screen.Item with { Requests = listed with { Receipts = [], Allocations = [] } };
+                screen.PublishNext();
+                Assert.True(WpfWait.Until(() => !payments.BankTransfers!.IsLoading));
+                Assert.Equal(3, screen.PageReads);
+                Assert.Same(confirmation, screen.Stack.Top);
+                confirmation.Close(true);
+                ThemeTestHost.Pump();
+                WaitFor(revert.ReverseAllocationAsync(part));
+                Assert.Equal(0, posts);
+                Assert.False(revert.CanReverseAllocation(part));
+                Assert.Same(choice, Assert.Single(vm.Requests));
+                Assert.False(choice.IsSelected);
+                Assert.Equal(fixture.Receipt, vm.SelectedReceipt);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void EsitTutarliTahsisler_FarkliIstegiGosterirVeSecileniGeriAlir()
+    {
+        using var fixture = new Fixture();
+        var first = new BankAllocationRowDto(Guid.NewGuid(), Guid.NewGuid(), "payment", 40m,
+            $"session:{Guid.NewGuid():N}", At.AddDays(-1));
+        var second = first with { Id = Guid.NewGuid(), RecordId = Guid.NewGuid(), ScopeKey = "cumulative", RequestedAt = At };
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem with { Requests = new(false, [], [], [first, second]) });
+        var posts = new List<string>();
+        screen.Respond = request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            posts.Add(request.RequestUri!.AbsolutePath);
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new AllocationReverseResultDto(second.Id, At)));
+        };
+
+        screen.Run((_, _, detail) =>
+        {
+            var revert = screen.RevertActions();
+            Assert.Empty(detail.Requests);
+            var view = Assert.IsType<BankTransferDecisionDrawer>(screen.Stack.Top!.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = screen.Stack }, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                var buttons = VisualDescendants<Button>(view).Where(b => Equals(b.Content, "Tahsisi geri al")).ToArray();
+                Assert.Equal(2, buttons.Length);
+                var tr = CultureInfo.GetCultureInfo("tr-TR");
+                foreach (var (button, row) in buttons.Zip(new[] { first, second }))
+                {
+                    var label = string.Join(" ", VisualDescendants<TextBlock>(VisualTreeHelper.GetParent(button))
+                        .Where(t => t.IsVisible).Select(t => t.Text));
+                    Assert.Contains("40,00", label);
+                    Assert.Contains(row.RecordId.ToString("N"), label);
+                    Assert.Contains(row.ScopeKey!, label);
+                    Assert.Contains(row.RequestedAt!.Value.LocalDateTime.ToString("g", tr), label);
+                    Assert.Contains(row.RecordId.ToString("N"), AutomationProperties.GetName(button));
+                }
+
+                Click(buttons[1]);
+                var confirm = Assert.IsType<MessageDrawer>(screen.Stack.Top!.Content);
+                var message = Assert.IsType<TextBlock>(confirm.FindName("MessageText")).Text;
+                Assert.Contains("40,00", message);
+                Assert.Contains(second.ScopeKey!, message);
+                Assert.Contains(At.LocalDateTime.ToString("g", tr), message);
+                Assert.Contains(second.RecordId.ToString("N"), message);
+                Assert.DoesNotContain(first.RecordId.ToString("N"), message);
+                Assert.Empty(posts);
+                Click(Assert.IsType<Button>(confirm.FindName("ConfirmButton")));
+                Assert.True(WpfWait.Until(() => revert.ResultMessage == "Tahsis geri alındı." && !revert.IsBusy));
+                Assert.Equal($"/api/panel/payment-expectations/allocations/{second.Id:D}/reverse", Assert.Single(posts));
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Theory]
+    [InlineData("tahsis")]
+    [InlineData("liste")]
+    [InlineData("yenileme")]
+    [InlineData("izin")]
+    [InlineData("kapsam")]
+    public void BankaIslemleri_ModalAcmaz_OnaySonrasiKapsamiDogrular(string change)
+    {
+        using var fixture = new Fixture();
+        var part = new BankAllocationRowDto(Guid.NewGuid(), fixture.Request.RecordId, "payment", 40m,
+            fixture.Request.ScopeKey, At);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem with { Requests = new(false, [], [], [part]) });
+        var posts = 0;
+        screen.Respond = request =>
+        {
+            if (request.Method == HttpMethod.Post) posts++;
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankRequestsDto(false, [], [], [])));
+        };
+
+        screen.Run((_, payments, vm) =>
+        {
+            var owner = screen.Stack.Top!;
+            var view = Assert.IsType<BankTransferDecisionDrawer>(owner.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = screen.Stack }, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                vm.OpenLocalCustomer();
+                var notice = Assert.IsType<MessageDrawer>(screen.Stack.Top!.Content);
+                Assert.Equal("Bu müşterinin yerel kaydı bulunamadı.", Assert.IsType<TextBlock>(notice.FindName("MessageText")).Text);
+                Assert.True(screen.Stack.CloseTop());
+                Assert.Same(owner, screen.Stack.Top);
+                ThemeTestHost.Pump();
+
+                Click(Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Tahsisi geri al")));
+                var confirmation = screen.Stack.Top!;
+                Assert.IsType<MessageDrawer>(confirmation.Content);
+                Assert.False(owner.IsTop);
+                if (change == "kapsam")
+                {
+                    var unrelated = screen.Stack.ShowAsync("Bağımsız", _ => new Border());
+                    screen.Publish(screen.CurrentBankState with { AuthGeneration = screen.CurrentBankState.AuthGeneration + 1 });
+                    WaitFor(screen.Opening!);
+                    Assert.True(confirmation.Completion.IsCompletedSuccessfully);
+                    Assert.False(confirmation.Completion.GetAwaiter().GetResult());
+                    Assert.False(unrelated.IsCompleted);
+                    Assert.True(screen.Stack.CloseTop());
+                    Assert.DoesNotContain(owner, screen.Stack.Items);
+                }
+                else
+                {
+                    var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (change == "tahsis")
+                    {
+                        WaitFor(vm.SelectCustomerAsync(fixture.CustomerId));
+                        Assert.Empty(vm.Allocations);
+                    }
+                    else if (change == "liste")
+                    {
+                        // Öbür PC'nin geri aldığı tahsis satış turunda listeden düşer. Dekontlar değişmez.
+                        var readVersion = vm.RequestReadVersion;
+                        screen.Item = screen.Item with { Requests = new(false, [], [], []) };
+                        screen.PublishNext();
+                        Assert.True(WpfWait.Until(() => !payments.BankTransfers!.IsLoading));
+                        Assert.Equal(readVersion, vm.RequestReadVersion);
+                        Assert.Empty(vm.Allocations);
+                    }
+                    else if (change == "yenileme")
+                    {
+                        // İlk sayfada bulunmayan havalenin müşteri okuması henüz dönmedi.
+                        screen.RespondAsync = request =>
+                        {
+                            if (request.Method == HttpMethod.Get) return pending.Task;
+                            posts++;
+                            return Task.FromResult(FakeHttpMessageHandler.Problem(409, "stale"));
+                        };
+                        vm.OnPageRead(new([], null), screen.CurrentBankState.Bank!);
+                        Assert.False(vm.CanConfirm);
+                    }
+                    else vm.OnListReadFailed();
+                    confirmation.Close(true);
+                    Assert.Same(owner, screen.Stack.Top);
+                    if (change == "yenileme")
+                    {
+                        ThemeTestHost.Pump();
+                        pending.SetResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankRequestsDto(false, [], [], []))));
+                        Assert.True(WpfWait.Until(() => vm.Allocations.Count == 0));
+                    }
+                }
+                ThemeTestHost.Pump();
+                if (change == "liste")
+                {
+                    var message = Assert.IsType<TextBlock>(view.FindName("RevertResultMessage"));
+                    Assert.True(WpfWait.Until(() =>
+                    {
+                        if (!message.IsVisible || message.ActualHeight <= 0) return false;
+                        var y = message.TranslatePoint(new Point(), view).Y;
+                        return y >= 0 && y + message.ActualHeight <= view.ActualHeight + 1;
+                    }));
+                    Assert.Contains("geri alma isteği gönderilmedi", message.Text);
+                }
+                Assert.Equal(0, posts);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TahsisOnayi_YenilemeBaslarsa_BildirirVeYalnizYeniOnayiGonderir(bool readCompleted)
+    {
+        using var fixture = new Fixture();
+        var part = new BankAllocationRowDto(Guid.NewGuid(), Guid.NewGuid(), "payment", 40m);
+        var details = new BankRequestsDto(false, [fixture.Request], [], [part]);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem with { Requests = details });
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        screen.RespondAsync = request =>
+        {
+            if (request.Method == HttpMethod.Get) return pending.Task;
+            Assert.Equal($"/api/panel/payment-expectations/allocations/{part.Id:D}/reverse", request.RequestUri!.AbsolutePath);
+            posts++;
+            return Task.FromResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new AllocationReverseResultDto(part.Id, At))));
+        };
+
+        screen.Run((_, _, vm) =>
+        {
+            var owner = screen.Stack.Top!;
+            var revert = screen.RevertActions();
+            var view = Assert.IsType<BankTransferDecisionDrawer>(owner.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = screen.Stack }, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                Button ReverseButton() => Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Tahsisi geri al"));
+                void CompleteRead()
+                {
+                    pending.SetResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(details)));
+                    Assert.True(WpfWait.Until(() => !vm.IsReadingRequests));
+                }
+
+                Click(ReverseButton());
+                var confirmation = screen.Stack.Top!;
+                Assert.IsType<MessageDrawer>(confirmation.Content);
+                vm.OnPageRead(new([], null), screen.CurrentBankState.Bank!);
+                Assert.True(vm.IsReadingRequests);
+                if (readCompleted) CompleteRead();
+                confirmation.Close(true);
+                const string notice = "Tahsis bilgileri yenilenirken geri alma isteği gönderilmedi. Tahsis hâlâ listedeyse bilgileri kontrol edip yeniden onaylayın.";
+                Assert.True(WpfWait.Until(() => revert.ResultMessage == notice));
+                Assert.Same(owner, screen.Stack.Top);
+                if (!readCompleted)
+                {
+                    ThemeTestHost.Pump();
+                    Assert.False(ReverseButton().IsEnabled);
+                    WaitFor(revert.ReverseAllocationAsync(part));
+                    Assert.Equal(0, posts);
+                    CompleteRead();
+                }
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                var message = Assert.Single(VisualDescendants<TextBlock>(view), t => t.IsVisible && t.Text == notice);
+                var origin = message.TranslatePoint(new Point(), view);
+                Assert.True(origin.Y >= 0 && origin.Y + message.ActualHeight <= view.ActualHeight + 1);
+                Assert.True(ReverseButton().IsEnabled);
+                Assert.Equal(0, posts);
+                Click(ReverseButton());
+                var retry = screen.Stack.Top!;
+                Assert.NotSame(confirmation, retry);
+                Assert.IsType<MessageDrawer>(retry.Content);
+                Assert.Equal(0, posts);
+                retry.Close(true);
+                Assert.True(WpfWait.Until(() => !revert.IsBusy && revert.ResultMessage == "Tahsis geri alındı."));
+                Assert.Equal(1, posts);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, button));
+
+    [Fact]
+    public void BaskaMusteri_ListeHatasinda_AramayiIptalEderVeBagimsizCekmeceyiKorur()
+    {
+        using var fixture = new Fixture();
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var searches = 0;
+        screen.RespondAsync = request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/api/panel/bank-transfers/customers", request.RequestUri!.AbsolutePath);
+            searches++;
+            return response.Task;
+        };
+
+        screen.Run((_, payments, vm) =>
+        {
+            var owner = screen.Stack.Top!;
+            var view = Assert.IsType<BankTransferDecisionDrawer>(owner.Content);
+            var window = WpfWait.OffScreenWindow(new DrawerHost { DataContext = screen.Stack }, 400, 600);
+            try
+            {
+                ThemeTestHost.Pump();
+                Click(Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Başka müşteri")));
+                ThemeTestHost.Pump();
+                var picker = screen.Stack.Top!;
+                Assert.NotSame(owner, picker);
+                var content = Assert.IsAssignableFrom<FrameworkElement>(picker.Content);
+                var input = Assert.Single(VisualDescendants<TextBox>(content));
+                var button = Assert.Single(VisualDescendants<Button>(content), b => Equals(b.Content, "Ara"));
+                Assert.True(button.IsEnabled);
+                input.SetCurrentValue(TextBox.TextProperty, "aday");
+                var search = vm.SearchCustomersAsync();
+                Assert.False(search.IsCompleted);
+                Assert.True(screen.SearchToken.CanBeCanceled);
+
+                var unrelated = screen.Stack.ShowAsync("Bağımsız", _ => new Border());
+                screen.FailPageRead = true;
+                screen.PublishNext();
+                const string reason = "Havale listesi okunamadı. Listeyi yenileyip havaleyi yeniden seçin.";
+                Assert.True(WpfWait.Until(() => !payments.BankTransfers!.IsLoading && vm.DecisionBlockReason == reason));
+                Assert.True(screen.SearchToken.IsCancellationRequested);
+                var late = new BankCustomerHitDto(Guid.NewGuid().ToString("N"), "aday", null, "tiktok");
+                response.SetResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new[] { late })));
+                WaitFor(search);
+                Assert.Empty(vm.SearchResults);
+                Assert.Null(vm.SearchNotice);
+                Assert.False(unrelated.IsCompleted);
+                Assert.True(screen.Stack.CloseTop());
+                ThemeTestHost.Pump();
+                Assert.Same(picker, screen.Stack.Top);
+                Assert.Contains(VisualDescendants<TextBlock>(content), t => t.IsVisible && t.Text == reason);
+                Assert.False(input.IsEnabled);
+                Assert.False(button.IsEnabled);
+                WaitFor(vm.SearchCustomersAsync());
+                Assert.Equal(1, searches);
+                Assert.True(screen.Stack.CloseTop());
+                Assert.Same(owner, screen.Stack.Top);
+                Assert.Equal(fixture.CustomerId, vm.SelectedCustomer!.Id);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void BaskaMusteri_Escape_YalnizAramayiKapatir() =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            using var fixture = new Fixture();
+            var item = fixture.Detail.OpenedItem;
+            var response = new TaskCompletionSource<BankApiResult<IReadOnlyList<BankCustomerHitDto>>>();
+            CancellationToken search = default;
+            using var detail = new BankTransferDecisionViewModel(item, fixture.OpenedScope, () => fixture.CurrentScope,
+                () => true, (_, _, _, _) => Task.FromResult(new BankApiResult<BankRequestsDto>(item.Requests, 200, null)),
+                (_, _, token) => { search = token; return response.Task; });
+            var done = stack.ShowAsync("Havale ayrıntısı", d =>
+                BankTransferDecisionDrawer.Create(d, detail, showChildAsync: stack.ShowAsync));
+            var owner = stack.Top!;
+            ThemeTestHost.Pump();
+            var request = Assert.Single(detail.Requests);
+            request.IsSelected = false;
+            detail.SelectedReceipt = Assert.Single(detail.Receipts);
+            var open = Assert.Single(VisualDescendants<Button>(window), b => Equals(b.Content, "Başka müşteri"));
+            Click(open);
+            ThemeTestHost.Pump();
+            Assert.Equal(2, stack.Items.Count);
+            var picker = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            var input = Assert.Single(VisualDescendants<TextBox>(picker));
+            input.SetCurrentValue(TextBox.TextProperty, "aday");
+            Click(Assert.Single(VisualDescendants<Button>(picker), b => Equals(b.Content, "Ara")));
+            Assert.True(search.CanBeCanceled);
+
+            ShipmentOrderSelectionDrawerTests.PressEscape(window, input);
+            Assert.True(search.IsCancellationRequested);
+            response.SetResult(new([new(Guid.NewGuid().ToString("N"), "aday", null, "tiktok")], 200, null));
+            ThemeTestHost.Pump();
+            Assert.Same(owner, Assert.Single(stack.Items));
+            Assert.False(done.IsCompleted);
+            Assert.Empty(detail.SearchResults);
+            Assert.Equal(fixture.CustomerId, detail.SelectedCustomer!.Id);
+            Assert.Same(request, Assert.Single(detail.Requests));
+            Assert.False(request.IsSelected);
+            Assert.Equal(fixture.Receipt, detail.SelectedReceipt);
+            ShipmentOrderSelectionDrawerTests.PressEscape(window, open);
+            Assert.True(done.IsCompletedSuccessfully);
+            Assert.False(done.Result);
+            Assert.Empty(stack.Items);
+        });
+
+    [Theory]
+    [InlineData(960)]
+    [InlineData(1366)]
+    public void MusteriSecimi_UzunAdVePlatform_TamGorunur(int width) =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            using var fixture = new Fixture();
+            var hit = new BankCustomerHitDto(Guid.NewGuid().ToString("N"), new string('u', 90), new string('M', 120), "tiktok");
+            var item = fixture.Detail.OpenedItem with { Proposal = new(fixture.CustomerId.ToString("N"), hit.Username, hit.Platform) };
+            using var detail = new BankTransferDecisionViewModel(item, fixture.OpenedScope, () => fixture.CurrentScope,
+                () => true, (_, _, _, _) => Task.FromResult(new BankApiResult<BankRequestsDto>(item.Requests, 200, null)),
+                (_, _, _) => Task.FromResult(new BankApiResult<IReadOnlyList<BankCustomerHitDto>>([hit], 200, null)));
+            _ = stack.ShowAsync("Havale ayrıntısı", d =>
+                BankTransferDecisionDrawer.Create(d, detail, showChildAsync: stack.ShowAsync));
+            ThemeTestHost.Pump();
+            var view = Assert.IsType<BankTransferDecisionDrawer>(stack.Top!.Content);
+            CheckChoice(view, detail.Proposal!);
+            Click(Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Başka müşteri")));
+            ThemeTestHost.Pump();
+            var picker = Assert.IsAssignableFrom<FrameworkElement>(stack.Top!.Content);
+            detail.SearchText = "aday";
+            Click(Assert.Single(VisualDescendants<Button>(picker), b => Equals(b.Content, "Ara")));
+            ThemeTestHost.Pump();
+            var customer = Assert.Single(detail.SearchResults);
+            var button = CheckChoice(picker, customer);
+            Click(button);
+            Assert.True(WpfWait.Until(() => detail.SelectedCustomer == customer));
+            Assert.Same(view, Assert.Single(stack.Items).Content);
+            Assert.True(stack.CloseTop());
+
+            static Button CheckChoice(FrameworkElement root, BankTransferDecisionViewModel.Customer customer)
+            {
+                var button = Assert.Single(VisualDescendants<Button>(root), b => ReferenceEquals(b.DataContext, customer));
+                var text = Assert.IsType<TextBlock>(button.Content);
+                Assert.Equal(customer.Display, text.Text);
+                Assert.EndsWith("tiktok", text.Text);
+                Assert.Equal(TextWrapping.Wrap, text.TextWrapping);
+                Assert.True(text.ActualHeight > text.FontSize * 2);
+                Assert.True(button.ActualHeight > (double)button.FindResource("OD.Layout.ButtonHeight"));
+                var origin = text.TranslatePoint(new Point(), button);
+                Assert.True(origin.Y >= 0 && origin.Y + text.ActualHeight <= button.ActualHeight + 1);
+                Assert.True(origin.X >= 0 && origin.X + text.ActualWidth <= button.ActualWidth + 1);
+                return button;
+            }
+        });
+
+    [Theory]
+    [InlineData(960)]
+    [InlineData(1366)]
+    public void OdemeIstegi_KaydirmaAcikken_UzunYayinVeMirasKapsamiKutununIcindeKalir(int width) =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            using var fixture = new Fixture();
+            // Geniş hex harfleriyle uzun bir yayın kapsamını her koşuda aynı şekilde zorla.
+            var sessionId = new string('D', 28) + Guid.NewGuid().ToString("N")[..4].ToUpperInvariant();
+            var session = fixture.Request with { ScopeKey = $"session:{sessionId}" };
+            var legacy = session with { RecordId = Guid.NewGuid(), ScopeKey = "legacy:" + new string('M', 120) + "X" };
+            var rows = new[] { session, legacy, fixture.Request with { RecordId = Guid.NewGuid() } };
+            var item = fixture.Detail.OpenedItem with { Requests = new(false, rows, [], []) };
+            using var detail = new BankTransferDecisionViewModel(item, fixture.OpenedScope, () => fixture.CurrentScope,
+                () => true, (_, _, _, _) => Task.FromResult(new BankApiResult<BankRequestsDto>(item.Requests, 200, null)),
+                (_, _, _) => throw new InvalidOperationException());
+            _ = stack.ShowAsync("Havale ayrıntısı", d => BankTransferDecisionDrawer.Create(d, detail));
+            var view = Assert.IsType<BankTransferDecisionDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var scroll = Assert.IsType<ScrollViewer>(view.Content);
+            Assert.True(scroll.ScrollableHeight > 0);
+            Assert.Equal(0d, scroll.ScrollableWidth);
+            foreach (var row in new[] { session, legacy })
+            {
+                var box = Assert.Single(VisualDescendants<CheckBox>(view),
+                    b => b.DataContext is BankTransferDecisionViewModel.RequestChoice choice && choice.Row == row);
+                Assert.Equal(row.ScopeKey, AutomationProperties.GetName(box));
+                var label = Assert.Single(VisualDescendants<TextBlock>(view), t => t.Text == row.ScopeKey);
+                Assert.Equal(TextWrapping.Wrap, label.TextWrapping);
+                Assert.Equal(TextTrimming.None, label.TextTrimming);
+                var end = label.ContentEnd.GetInsertionPosition(System.Windows.Documents.LogicalDirection.Backward);
+                label.BringIntoView();
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                var last = end.GetCharacterRect(System.Windows.Documents.LogicalDirection.Backward);
+                Assert.False(last.IsEmpty);
+                Assert.True(last.Right <= label.ActualWidth + 1 && last.Bottom <= label.ActualHeight + 1);
+                if (row == legacy) Assert.True(label.ActualHeight > label.FontSize * 2);
+                var origin = label.TranslatePoint(new Point(), box);
+                Assert.True(origin.X >= 0 && origin.X + label.ActualWidth <= box.ActualWidth + 1);
+                Assert.True(origin.Y >= 0 && origin.Y + label.ActualHeight <= box.ActualHeight + 1);
+                var corner = label.TranslatePoint(new Point(label.ActualWidth, label.ActualHeight), scroll);
+                Assert.True(corner.X <= scroll.ViewportWidth + 1 && corner.Y <= scroll.ViewportHeight + 1);
+                var point = label.TranslatePoint(new Point(3, label.ActualHeight - 4), view);
+                var hit = Assert.IsAssignableFrom<DependencyObject>(view.InputHitTest(point));
+                Assert.True(hit == box || box.IsAncestorOf(hit), "Kapsamın son satırı da kutuyu seçebilmeli.");
+            }
+            Assert.True(stack.CloseTop());
+        });
+
+    [Fact]
+    public void OdemeIstegi_TabIleGezince_OdakCercevesiTasinir() =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            using var fixture = new Fixture();
+            var first = fixture.Request with { Selected = false };
+            var second = first with { RecordId = Guid.NewGuid(), ScopeKey = "cumulative" };
+            var item = fixture.Detail.OpenedItem with { Requests = new(false, [first, second], [], []) };
+            using var detail = new BankTransferDecisionViewModel(item, fixture.OpenedScope, () => fixture.CurrentScope,
+                () => true, (_, _, _, _) => Task.FromResult(new BankApiResult<BankRequestsDto>(item.Requests, 200, null)),
+                (_, _, _) => throw new InvalidOperationException());
+            _ = stack.ShowAsync("Havale ayrıntısı", d => BankTransferDecisionDrawer.Create(d, detail));
+            var view = Assert.IsType<BankTransferDecisionDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            var boxes = VisualDescendants<CheckBox>(view).Where(b => b.IsVisible).ToArray();
+            Assert.Equal(2, boxes.Length);
+            var frames = boxes.Select(box => Assert.IsType<Border>(
+                VisualTreeHelper.GetParent(Assert.IsType<Grid>(VisualTreeHelper.GetParent(box))))).ToArray();
+            var accent = view.FindResource("OD.Brush.Accent");
+            boxes[0].Focus();
+            Assert.Same(boxes[0], FocusManager.GetFocusedElement(window));
+            Assert.Same(accent, frames[0].BorderBrush);
+            Assert.NotSame(accent, frames[1].BorderBrush);
+            Assert.True(boxes[0].MoveFocus(new TraversalRequest(FocusNavigationDirection.Next)));
+            Assert.Same(boxes[1], FocusManager.GetFocusedElement(window));
+            Assert.NotSame(accent, frames[0].BorderBrush);
+            Assert.Same(accent, frames[1].BorderBrush);
+
+            foreach (var routedEvent in new[] { Keyboard.KeyDownEvent, Keyboard.KeyUpEvent })
+                InputManager.Current.ProcessInput(new KeyEventArgs(Keyboard.PrimaryDevice,
+                    PresentationSource.FromVisual(boxes[1])!, 0, Key.Space) { RoutedEvent = routedEvent, Source = boxes[1] });
+            Assert.False(detail.Requests[0].IsSelected);
+            Assert.True(detail.Requests[1].IsSelected);
+            Assert.True(stack.CloseTop());
+        });
+
+    private static string TransferName(BankTransferItem item) =>
+        string.Format(CultureInfo.GetCultureInfo("tr-TR"), "Havale ayrıntısını aç · {0:N2} ₺ · {1:g}",
+            item.Amount, item.OccurredAt.LocalDateTime);
+
+    [Fact]
+    public void BankaSatirlari_OtomasyonAdlari_AyirtEdilebilir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var fixture = new Fixture();
+            var first = fixture.Detail.OpenedItem with
+            {
+                Proposal = new(Guid.NewGuid().ToString("N"), "aday_1", "instagram"),
+                Description = "gizli açıklama", IbanMasked = "maskeli alan"
+            };
+            var second = first with
+            {
+                Id = Guid.NewGuid(), Amount = 75m, OccurredAt = At.AddMinutes(1),
+                Proposal = new(Guid.NewGuid().ToString("N"), "aday_2", "tiktok")
+            };
+            var items = new[] { first, second };
+            var steps = items.Select(item => new ShippingStepItemDto(Guid.NewGuid(), 3, "needsdecision", "shortage",
+                null, Guid.NewGuid(), item.Amount, item.Proposal!, null, 1, false, false, ["normal"], 40m, null, At)).ToArray();
+            steps[1] = steps[1] with { Customer = steps[1].Customer with { Username = null } };
+            var state = fixture.OpenedScope with { Bank = fixture.OpenedScope.Bank! with { ShippingPending = 2 } };
+            var shipping = new BankShippingStepsViewModel(() => state, (_, _) =>
+                Task.FromResult(new BankApiResult<ShippingStepListDto>(new(steps), 200, null)));
+            var transfers = new BankTransfersViewModel(() => state, (_, _, _, _) =>
+                Task.FromResult(new BankApiResult<BankTransferPage>(new(items, null), 200, null))) { ShippingSteps = shipping };
+            WaitFor(transfers.ActivateAsync());
+            WaitFor(shipping.ActivateAsync());
+            var view = new BankTransfersView { DataContext = transfers };
+            var window = WpfWait.OffScreenWindow(view, 400, 650);
+            try
+            {
+                ThemeTestHost.Pump();
+                var buttons = VisualDescendants<Button>(view).Where(b => b.IsVisible).ToArray();
+                foreach (var (item, step) in items.Zip(steps))
+                {
+                    var customer = item.Proposal!;
+                    var transfer = Assert.Single(buttons, b => Equals(b.CommandParameter, item));
+                    var decide = Assert.Single(buttons, b => b.CommandParameter is BankShippingStepsViewModel.Row row
+                        && row.Step.Id == step.Id);
+                    Assert.Equal($"{TransferName(item)} · Önerilen müşteri · {customer.Username} · {customer.Platform}",
+                        AutomationProperties.GetName(transfer));
+                    var amount = step.Amount.ToString("N2", CultureInfo.GetCultureInfo("tr-TR"));
+                    var username = step.Customer.Username ?? "Müşteri adı yok";
+                    Assert.Equal($"Karar ver · {username} · {customer.Platform} · {amount} ₺", AutomationProperties.GetName(decide));
+                }
+            }
+            finally { window.Close(); }
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void HavaleSatiri_OdemeMusterisiBilinmeyenDekontta_EskiOneriyiOkumaz()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var fixture = new Fixture();
+            var proposal = new BankCustomerRef(Guid.NewGuid().ToString("N"), "aday_1", "instagram");
+            var chosen = new BankCustomerRef(Guid.NewGuid().ToString("N"), "aday_2", "tiktok");
+            // Müşterisi bilinmeyen dekontta kararın hedefi ödeme müşterisi olarak dönmez.
+            var unknown = fixture.Detail.OpenedItem with
+            {
+                Decision = "closedbyreceipt", PaymentId = Guid.NewGuid(), ApprovalSource = "receipthuman",
+                Customer = null, Proposal = proposal, Requests = null
+            };
+            var known = unknown with { Id = Guid.NewGuid(), PaymentId = Guid.NewGuid(), Customer = chosen };
+            var manual = fixture.Detail.OpenedItem with { Decision = "unmatched", Proposal = proposal, ManualCustomer = chosen };
+            var vm = new BankTransfersViewModel(() => fixture.CurrentScope, (_, lane, _, _) =>
+                Task.FromResult(new BankApiResult<BankTransferPage>(new(lane switch
+                {
+                    "approved" => [unknown, known],
+                    "unmatched" => [manual],
+                    _ => []
+                }, null), 200, null)));
+            WaitFor(vm.ActivateAsync());
+            WaitFor(vm.SelectLaneAsync(BankTransferLane.Approved));
+            var view = new BankTransfersView { DataContext = vm };
+            var window = WpfWait.OffScreenWindow(view, 400, 650);
+            try
+            {
+                string NameOf(BankTransferItem item) => AutomationProperties.GetName(Assert.Single(
+                    VisualDescendants<Button>(view), b => Equals(b.CommandParameter, item)));
+                ThemeTestHost.Pump();
+                Assert.Equal(TransferName(unknown), NameOf(unknown));
+                Assert.Equal($"{TransferName(known)} · Ödeme müşterisi · {chosen.Username} · {chosen.Platform}", NameOf(known));
+                WaitFor(vm.SelectLaneAsync(BankTransferLane.Unmatched));
+                ThemeTestHost.Pump();
+                Assert.Equal($"{TransferName(manual)} · Elle eşlenen müşteri · {chosen.Username} · {chosen.Platform}", NameOf(manual));
+            }
+            finally { window.Close(); }
+        });
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData(960)]
+    [InlineData(1366)]
+    public void BankaYonergesi_UzunMusteriBilgisi_Kesilmez(int width) =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            var customer = new BankCustomerRef(Guid.NewGuid().ToString("N"), new string('u', 250), "instagram");
+            var step = new ShippingStepItemDto(Guid.NewGuid(), 3, "needsdecision", "shortage", null, Guid.NewGuid(),
+                80m, customer, null, 1, false, false, ["normal", "hold", "recipient-pays"], 40m, null, At);
+            var vm = new ShipmentDirectiveDialogViewModel(step);
+            _ = stack.ShowAsync("Kargo", d => new ShipmentDirectiveDrawer(d, vm));
+            var view = Assert.IsType<ShipmentDirectiveDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var scroll = Assert.Single(VisualDescendants<ScrollViewer>(view));
+            var name = Assert.Single(VisualDescendants<TextBlock>(scroll), t => t.Text == vm.PayerNamePlaceholder);
+            Assert.Equal(TextWrapping.Wrap, name.TextWrapping);
+            Assert.EndsWith("instagram", name.Text);
+            Assert.True(name.ActualHeight > name.FontSize * 2);
+            Assert.Equal(0d, scroll.ScrollableWidth);
+            Assert.True(name.ActualWidth <= scroll.ViewportWidth + 1);
+            scroll.ScrollToEnd();
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var buttons = VisualDescendants<Button>(view).Where(b => b.IsVisible).ToArray();
+            Assert.Equal(4, buttons.Length);
+            Assert.All(buttons, b =>
+            {
+                var p = b.TranslatePoint(new Point(), view);
+                Assert.True(b.IsEnabled && p.Y >= 0 && p.Y + b.ActualHeight <= view.ActualHeight + 1);
+            });
+            Assert.True(stack.CloseTop());
+        });
+
+    [Theory]
+    [InlineData(960)]
+    [InlineData(1366)]
+    public void ElleGirYonergesi_KararSirasiVeTutarDokumuKorunur(int width) =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            var match = new PaymentMatcherService.MatchResult(PaymentMatcherService.MatchOutcome.ShippingShortage,
+                ProductTotal: 250m, ExpectedAmount: 280m, DekontAmount: 250m, ShippingFee: 30m);
+            var vm = new ShipmentDirectiveDialogViewModel(match);
+            var done = stack.ShowAsync("Kargo Ücreti Eksik", d => new ShipmentDirectiveDrawer(d, vm));
+            var view = Assert.IsType<ShipmentDirectiveDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var texts = VisualDescendants<TextBlock>(view).Where(t => t.IsVisible).Select(t => t.Text).ToArray();
+            Assert.Contains(vm.ProductTotalText, texts);
+            Assert.Contains(vm.ShippingFeeText, texts);
+            Assert.Contains(vm.ExpectedAmountText, texts);
+            Assert.DoesNotContain(vm.PayerNamePlaceholder, texts);
+            var buttons = VisualDescendants<Button>(view).Where(b => b.IsVisible).ToArray();
+            Assert.Equal(new[] { "Alıcı Ödemeli", "Kargo Beklesin", "Vazgeç" },
+                buttons.Select(b => Assert.IsType<string>(b.Content)));
+            Assert.True(view.MoveFocus(new TraversalRequest(FocusNavigationDirection.First)));
+            Assert.Same(buttons[0], FocusManager.GetFocusedElement(window));
+            Assert.True(buttons[0].MoveFocus(new TraversalRequest(FocusNavigationDirection.Next)));
+            Assert.Same(buttons[1], FocusManager.GetFocusedElement(window));
+            Click(buttons[1]);
+            Assert.True(done.IsCompletedSuccessfully && done.Result);
+            Assert.Equal(ShipmentDirective.Hold, vm.ChosenDirective);
+        });
+
+    [Theory]
+    [InlineData(960)]
+    [InlineData(1366)]
+    public void MusteriOzeti_UzunKaraListeNedeninde_KaldirmaErisilebilir(int width) =>
+        ShipmentOrderSelectionDrawerTests.WithShell((window, stack, pages) =>
+        {
+            window.Width = width;
+            window.Height = 768;
+            using var h = MainShellTestHarness.Build(drawers: stack);
+            var vm = new CustomerDetailViewModel(h.CustomerRepo, new LabelRepository(h.Db), h.Labels,
+                new GiveawayRepository(h.Db), h.Sessions, null!, stack)
+            {
+                IsBlacklisted = true, BlacklistReason = new string('A', 2500), RecipientPaysActive = true,
+                RecipientPaysMessage = "İşaretin güncel durumu doğrulanamadı. Müşteri kartını yeniden açın."
+            };
+            for (var i = 0; i < 8; i++) vm.Identities.Add($"aday_{i}");
+            _ = stack.ShowAsync("Müşteri Detayı", _ => CustomerDetailDrawer.Create(vm));
+            var view = Assert.IsType<CustomerDetailDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            var button = Assert.Single(VisualDescendants<Button>(view), b => Equals(b.Content, "Alıcı ödemeli işaretini kaldır"));
+            var scroll = Assert.Single(VisualDescendants<ScrollViewer>(view), s => s.IsAncestorOf(button));
+            Assert.True(scroll.ScrollableHeight > 0);
+            var message = Assert.Single(VisualDescendants<TextBlock>(scroll), t => t.Text == vm.RecipientPaysMessage);
+            scroll.ScrollToBottom();
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+            foreach (var element in new FrameworkElement[] { button, message })
+            {
+                var p = element.TranslatePoint(new Point(), scroll);
+                Assert.True(element.IsVisible && p.Y >= 0 && p.Y + element.ActualHeight <= scroll.ActualHeight + 1);
+            }
+            Assert.True(Assert.Single(VisualDescendants<TabControl>(view)).ActualHeight > 0);
+            Assert.True(stack.CloseTop());
+        });
+
     private static void WaitFor(Task task)
     {
         Assert.True(WpfWait.Until(() => task.IsCompleted));
@@ -1321,6 +2100,9 @@ public sealed class BankTransfersDrawerTests
     private sealed class DecisionScreen(BankTransferItem item) : IBankStateSource
     {
         public BankTransferItem Item { get; set; } = item;
+        public BankRequestsDto? OpeningRequests { get; init; }
+        public bool FailPageRead { get; set; }
+        public CancellationToken SearchToken { get; private set; }
         public BankStateObservation CurrentBankState { get; private set; } = TestBankStateSource.Observation() with
         {
             Bank = new BankCountDto(true, false, false, 1, 0, At, 0, 0, false, true)
@@ -1379,12 +2161,13 @@ public sealed class BankTransfersDrawerTests
             {
                 SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
                 var openingDetails = true;
-                var handler = new FakeHttpMessageHandler(async request =>
+                var handler = new FakeHttpMessageHandler(async (request, ct) =>
                 {
                     const string path = "/api/panel/bank-transfers?state=";
                     if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery == path + "awaiting&take=50")
                     {
                         PageReads++;
+                        if (FailPageRead) return FakeHttpMessageHandler.Empty(503);
                         return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankTransferPage([Item], null)));
                     }
                     if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery == path + "approved&take=50")
@@ -1399,8 +2182,10 @@ public sealed class BankTransfersDrawerTests
                             $"/api/panel/bank-transfers/{Item.Id:D}/requests?wpfCustomerId={Guid.Parse(proposal.Id):D}")
                     {
                         openingDetails = false;
-                        return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(Item.Requests));
+                        return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(OpeningRequests ?? Item.Requests));
                     }
+                    if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/api/panel/bank-transfers/customers")
+                        SearchToken = ct;
                     if (RespondAsync is { } respond) return await respond(request).ConfigureAwait(false);
                     return Respond?.Invoke(request) ?? throw new InvalidOperationException("Beklenmeyen banka isteği.");
                 });

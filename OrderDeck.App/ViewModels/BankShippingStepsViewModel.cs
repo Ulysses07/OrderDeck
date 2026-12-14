@@ -196,7 +196,7 @@ public sealed partial class BankShippingStepsViewModel(
             {
                 var username = Step.Customer.Username;
                 var platform = Step.Customer.Platform;
-                if (string.IsNullOrWhiteSpace(username)) return "Müşteri adı yok";
+                if (string.IsNullOrWhiteSpace(username)) username = "Müşteri adı yok";
                 return string.IsNullOrWhiteSpace(platform) ? username : $"{username} · {platform}";
             }
         }
