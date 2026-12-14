@@ -60,7 +60,8 @@ public sealed partial class MainShellViewModel
                 () => Task.WhenAll(shipping.RefreshAsync(),
                     transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync() : Task.CompletedTask),
                 id => shipping.Rows.FirstOrDefault(row => row.Step.Id == id && row.CanDecide)?.Step,
-                notice => shipping.Notice = notice, ShowShellNotice, shipping.MarkSelectionStale, _log);
+                notice => shipping.Notice = notice, ShowShellNotice, shipping.MarkSelectionStale,
+                shipping.InvalidateUnconfirmedStep, _log);
             await flow.RunAsync(step, shipping.NeedsFreshSelection(step.Id), uiLifetime.Token);
         }
         catch (OperationCanceledException) when (uiLifetime.IsCancellationRequested) { }

@@ -60,6 +60,28 @@ public sealed class BankTransferRevertViewModelTests
     }
 
     [Fact]
+    public async Task GeriAlmaBeklerken_Durdurma_HareketiTemizlerSonucuKorur()
+    {
+        using var fixture = new Fixture(Row("approved") with { Description = "Maskeli açıklama" });
+        var reply = Pending<BankApiResult<BankRevertResultDto>>();
+        fixture.RevertReply = _ => reply.Task;
+        fixture.ViewModel.SelectedReasonCode = "other";
+        var sending = fixture.ViewModel.RevertAsync();
+        fixture.CurrentScope = fixture.OpenedScope with
+        {
+            Bank = fixture.OpenedScope.Bank! with { Stopped = true, Enabled = false }
+        };
+        fixture.Detail.RefreshContext();
+        fixture.ViewModel.RefreshContext();
+        Assert.Null(fixture.Detail.OpenedItem.Description);
+        Assert.False(Assert.Single(fixture.Reverts).Token.IsCancellationRequested);
+        reply.SetResult(Ok(Reverted()));
+        await sending;
+
+        Assert.Equal("Havale onayı geri alındı.", Assert.Single(fixture.Refreshes).Message);
+    }
+
+    [Fact]
     public async Task Geri_alma_kargo_sonucu_false_iken_kesin_geri_dondu_demez()
     {
         using var fixture = new Fixture(Row("approved"));

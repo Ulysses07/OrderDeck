@@ -126,22 +126,19 @@ public sealed partial class MainShellViewModel
             return;
 
         using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id, scope, isSelected));
-        if (vm is null || !vm.IsCurrent) return;
+        if (vm is null || !vm.IsCurrent || owner.BankTransfers is not { } transfers) return;
 
         Task CompleteAsync(Guid? removedId, string message)
         {
-            if (!isSelected() || owner.BankTransfers is not { } transfers) return Task.CompletedTask;
-
-            var transferRefresh = transfers.CompleteDecisionAsync(removedId, message);
-            var shippingRefresh = transfers.ShippingSteps switch
-            {
-                { HasCard: true } shipping => shipping.RefreshAsync(),
-                not null when _bankDecisionActions is { ApprovalApplied: true } && owner.IsHavalelerActive
-                    && _bankStateSource is { CurrentBankState: { Bank: { ShippingPending: 0 } } current } bankState
-                    && BankShippingStepsViewModel.IsScopeCurrent(scope, current) => RefreshBankStateAsync(bankState),
-                _ => Task.CompletedTask,
-            };
-            return Task.WhenAll(transferRefresh, shippingRefresh);
+            if (!isSelected()) return Task.CompletedTask;
+            if (transfers.ShippingSteps is { HasCard: true } shipping)
+                return Task.WhenAll(transfers.CompleteDecisionAsync(removedId, message), shipping.RefreshAsync());
+            if (transfers.ShippingSteps is not null && _bankDecisionActions is { ApprovalApplied: true }
+                && owner.IsHavalelerActive
+                && _bankStateSource is { CurrentBankState: { Bank: { ShippingPending: 0 } } current } bankState
+                && BankShippingStepsViewModel.IsScopeCurrent(scope, current))
+                return transfers.CompleteDecisionAsync(removedId, message, () => RefreshBankStateAsync(bankState));
+            return transfers.CompleteDecisionAsync(removedId, message);
         }
 
         async Task RefreshBankStateAsync(IBankStateSource bankState)
@@ -149,15 +146,31 @@ public sealed partial class MainShellViewModel
             try { await bankState.RefreshAsync(); }
             catch (Exception ex)
             {
-                _log.LogWarning(ex, "Havale onayından sonra satış durumu yenilenemedi");
+                _log.LogWarning("Havale için satış durumu yenilenemedi ({ErrorType})", ex.GetType().Name);
             }
         }
 
+        string? readConflict = null;
+        if (_bankStateSource is { } source)
+            vm.RefreshBankStateAsync = () =>
+            {
+                readConflict = vm.DecisionBlockReason;
+                return RefreshBankStateAsync(source);
+            };
         using var actions = owner.CreateDecisionActions(vm, scope, CompleteAsync);
         using var revert = owner.CreateRevertActions(vm, scope, CompleteAsync);
+        void OnPageRead(BankTransferPage page, BankCountDto counts)
+        {
+            // Sonucu teslim edilen kararın listeden düşmesi yeni müşteri okuması gerektirmez.
+            if (actions?.CanInteract == true) vm.OnPageRead(page, counts);
+        }
+
         _openBankDecision = vm;
         _bankDecisionActions = actions;
         _bankRevertActions = revert;
+        transfers.ListReadFailed += vm.OnListReadFailed;
+        transfers.PageRead += OnPageRead;
+        vm.CustomerPurged += transfers.OnCustomerPurged;
         try
         {
             await _drawers.ShowAsync(revert?.Header ?? "Havale ayrıntısı", drawer =>
@@ -169,11 +182,21 @@ public sealed partial class MainShellViewModel
         }
         finally
         {
+            transfers.ListReadFailed -= vm.OnListReadFailed;
+            transfers.PageRead -= OnPageRead;
+            vm.CustomerPurged -= transfers.OnCustomerPurged;
             _bankDecisionDrawer = null;
             _openBankDecision = null;
             _bankDecisionActions = null;
             _bankRevertActions = null;
-            if (_openGelenOdemeler == owner) RefreshBankUi();
+            if (_openGelenOdemeler == owner)
+            {
+                RefreshBankUi();
+                // Sekme açık kaldıysa neden zaten listenin durum satırında görünür.
+                if (!_disposed && readConflict is not null && !owner.HasBankTransfers
+                    && _bankStateSource?.IsBankPostIdentityCurrent(scope) == true)
+                    ShowBankShippingNotice(scope, readConflict);
+            }
         }
     }
 

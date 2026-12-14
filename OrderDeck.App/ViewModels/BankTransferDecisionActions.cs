@@ -54,7 +54,8 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
 
     public bool CanReview => HasDecisionRow && _detail.OpenedItem.Decision is "awaiting" or "unmatched";
     public bool CanRestore => HasDecisionRow && _detail.OpenedItem.Decision == "dismissed";
-    public bool CanInteract => !_accepted && (CanReview || CanRestore) && IsCurrent && _canWriteCurrent();
+    public bool CanInteract => !_accepted && _detail.DecisionBlockReason is null
+        && (CanReview || CanRestore) && IsCurrent && _canWriteCurrent();
     public bool CanConfirm => CanInteract && CanReview && _detail.CanConfirm;
     public bool CanDecline => CanInteract && _detail.OpenedItem.Decision == "awaiting";
     public bool CanDismiss => CanInteract && CanReview
@@ -139,7 +140,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         {
             OnPropertyChanged(nameof(IsBusy));
             NotifyAvailability();
-            if (!IsCurrent || !_canWriteCurrent()) return;
+            if (!IsCurrent || _detail.DecisionBlockReason is not null || !_canWriteCurrent()) return;
 
             BankApiResult<BankDecisionResultDto> result;
             try
@@ -185,7 +186,8 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
 
     private void OnDetailChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName == nameof(BankTransferDecisionViewModel.IsCurrent)) RefreshContext();
+        if (args.PropertyName is nameof(BankTransferDecisionViewModel.IsCurrent)
+            or nameof(BankTransferDecisionViewModel.DecisionBlockReason)) RefreshContext();
         else if (args.PropertyName == nameof(BankTransferDecisionViewModel.CanConfirm)) OnPropertyChanged(nameof(CanConfirm));
     }
 
@@ -208,7 +210,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
 
-    private static string FailureMessage(BankApiResult<BankDecisionResultDto> result) => result.Code switch
+    internal static string? ConflictMessage(string? code) => code switch
     {
         "already-decided" => "Başka yerde yanıtlandı",
         "stale" => "Bilgi değişti, yenilendi",
@@ -217,17 +219,23 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         "wpf-customer-purged" => "Müşteri silinmiş; başka müşteri seçin",
         "client-update-required" => "Bu havale fazla ödeme içeriyor; uygulamayı güncelleyin ya da web panelinden onaylayın",
         "revert-window" => "Bu onayı hesap sahibi geri alabilir",
-        "account-unavailable" or "invalid-license" => "Banka bağlantısı doğrulanamadı.",
-        "bank-client-unavailable" => "Banka bağlantısı kullanılamıyor.",
-        _ => result.Status switch
-        {
-            0 or 408 or >= 500 or (>= 200 and < 300) => Uncertain,
-            400 => "Havale kararı geçersiz. Listeyi yenileyin.",
-            401 => "Oturum doğrulanamadı. Yeniden giriş yapın.",
-            403 => "Havale kararı için yetkiniz yok.",
-            404 => "Havale bulunamadı.",
-            409 => "Havale durumu değişti. Listeyi yenileyin.",
-            _ => "Havale kararı tamamlanamadı. Listeyi yenileyin."
-        }
+        _ => null
     };
+
+    private static string FailureMessage(BankApiResult<BankDecisionResultDto> result) =>
+        ConflictMessage(result.Code) ?? (result.Code switch
+        {
+            "account-unavailable" or "invalid-license" => "Banka bağlantısı doğrulanamadı.",
+            "bank-client-unavailable" => "Banka bağlantısı kullanılamıyor.",
+            _ => result.Status switch
+            {
+                0 or 408 or >= 500 or (>= 200 and < 300) => Uncertain,
+                400 => "Havale kararı geçersiz. Listeyi yenileyin.",
+                401 => "Oturum doğrulanamadı. Yeniden giriş yapın.",
+                403 => "Havale kararı için yetkiniz yok.",
+                404 => "Havale bulunamadı.",
+                409 => "Havale durumu değişti. Listeyi yenileyin.",
+                _ => "Havale kararı tamamlanamadı. Listeyi yenileyin."
+            }
+        });
 }

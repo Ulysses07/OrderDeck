@@ -68,7 +68,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     public bool IsCurrent => !_disposed && _detail.IsCurrent && _scope.LicenseId == _detail.LicenseId
         && _scope.Bank is { WpfScopeVerified: true };
     public bool IsBusy => _flight is not null;
-    public bool CanInteract => IsCurrent && Row.Id != Guid.Empty && !IsBusy && !_needsNewSelection
+    public bool CanInteract => IsCurrent && _detail.DecisionBlockReason is null
+        && Row.Id != Guid.Empty && !IsBusy && !_needsNewSelection
         && (IsApproved || _detail.CanReadDetails);
     public bool CanRevert => IsApproved && CanInteract && (Row.TransactionDeleted || Row.DecisionRevision is >= 0)
         && SelectedReasonCode is not null;
@@ -219,7 +220,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         try
         {
             NotifyAvailability();
-            if (!IsActionCurrent()) return;
+            if (_detail.DecisionBlockReason is not null || !IsActionCurrent()) return;
 
             BankApiResult<T> result;
             try
@@ -308,6 +309,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     private void OnDetailChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName is nameof(BankTransferDecisionViewModel.IsCurrent)
+            or nameof(BankTransferDecisionViewModel.DecisionBlockReason)
             or nameof(BankTransferDecisionViewModel.Allocations)) RefreshContext();
     }
 

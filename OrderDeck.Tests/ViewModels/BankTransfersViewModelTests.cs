@@ -17,6 +17,7 @@ public sealed class BankTransfersViewModelTests
         public BankStateObservation? Observation { get; set; } = Scope();
         public Func<Read, Task<BankApiResult<BankTransferPage>>> Reply { get; set; } =
             _ => Task.FromResult(Page(null));
+        public Func<Guid, Guid, CancellationToken, Task<BankApiResult<BankRequestsDto>>>? ReadDetails { get; set; }
         public BankTransfersViewModel ViewModel { get; }
 
         public Fixture()
@@ -26,7 +27,7 @@ public sealed class BankTransfersViewModelTests
                 var read = new Read(state, cursor, scope, token);
                 Reads.Add(read);
                 return Reply(read);
-            }, Time);
+            });
         }
     }
 
@@ -63,10 +64,334 @@ public sealed class BankTransfersViewModelTests
         await fixture.ViewModel.ObserveAsync();
         fixture.ViewModel.Rows.Should().Equal(oldRow);
         fixture.Time.Advance(TimeSpan.FromSeconds(1));
+        fixture.Observation = fixture.Observation! with { ObservedAt = fixture.Time.GetUtcNow() };
         await fixture.ViewModel.ObserveAsync();
 
         fixture.ViewModel.Rows.Should().Equal(newRow);
         fixture.Reads.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task IkiPc_AradaAcilanListe_IlkYeniKalpAtisindaYenilenir()
+    {
+        var fixture = new Fixture();
+        var first = fixture.Observation! with { ObservedAt = fixture.Time.GetUtcNow() };
+        fixture.Observation = first;
+        var row = Item();
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        fixture.Time.Advance(TimeSpan.FromSeconds(1));
+        await fixture.ViewModel.ActivateAsync();
+        fixture.ViewModel.Rows.Should().Equal(row);
+
+        // Diğer PC yanıtladı. Çekmece açıldıktan yalnız 29 saniye sonra yeni tur geldi.
+        fixture.Reply = _ => Task.FromResult(Page(null));
+        fixture.Time.Advance(TimeSpan.FromSeconds(29));
+        var second = first with { ObservedAt = fixture.Time.GetUtcNow(), Bank = first.Bank! with { Awaiting = 0 } };
+        fixture.Observation = second;
+        await fixture.ViewModel.ObserveAsync();
+        fixture.ViewModel.Rows.Should().BeEmpty();
+        fixture.Reads.Should().HaveCount(2);
+
+        fixture.Time.Advance(TimeSpan.FromSeconds(30));
+        await fixture.ViewModel.ObserveAsync();
+        fixture.Reads.Should().HaveCount(2);
+        fixture.Observation = second with { ObservedAt = fixture.Time.GetUtcNow() };
+        await fixture.ViewModel.ObserveAsync();
+        fixture.Reads.Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task OkumaSurerken_DegisenSayacAyniZamanDamgasiylaDaKaybolmaz()
+    {
+        var fixture = new Fixture();
+        var delayed = new TaskCompletionSource<BankApiResult<BankTransferPage>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Reply = _ => delayed.Task;
+        var opening = fixture.ViewModel.ActivateAsync();
+        var first = fixture.Observation!;
+        var current = Item();
+        fixture.Observation = first with { Bank = first.Bank! with { Awaiting = 2 } };
+        fixture.Reply = _ => Task.FromResult(Page(null, current));
+        var refresh = fixture.ViewModel.ObserveAsync();
+        var duplicate = fixture.ViewModel.ObserveAsync();
+        delayed.SetResult(Page(null, Item()));
+        await Task.WhenAll(opening, refresh, duplicate);
+
+        fixture.Reads.Should().HaveCount(2);
+        fixture.Reads[^1].Scope.Should().Be(fixture.Observation);
+        fixture.ViewModel.Rows.Should().Equal(current);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnayAyrintisi_DurdurmaVeKapatmada_HareketVerisiniTemizler(bool stopped)
+    {
+        var fixture = new Fixture();
+        var list = fixture.ViewModel;
+        var customer = new BankCustomerRef(Guid.NewGuid().ToString("N"), "sentetik", "TikTok");
+        var payment = Item() with { Decision = "approved", Customer = customer, PaymentId = Guid.NewGuid() };
+        var full = payment with
+        {
+            Description = "Maskeli açıklama", IbanMasked = "••••", AskReasons = [new("sample", "Örnek neden")],
+            Proposal = customer, Candidates = [customer], Layer = "sample", Requests = new(false, [], [], [])
+        };
+        await list.ActivateAsync();
+        fixture.Reply = _ => Task.FromResult(Page(null, full));
+        await list.SelectLaneAsync(BankTransferLane.Approved);
+        using var detail = await OpenDetailAsync(fixture);
+        Assert.NotNull(detail.OpenedItem.Description);
+        BankRevertRequest? sent = null;
+        using var revert = new BankTransferRevertViewModel(fixture.Observation!, detail, (_, _, request, _) =>
+        {
+            sent = request;
+            return Task.FromResult(new BankApiResult<BankRevertResultDto>(
+                new("unmatched", 2, "rejected", false, false, false), 200, null));
+        }, (_, _, _, _) => throw new InvalidOperationException(), (_, _) => Task.CompletedTask);
+        revert.SelectedReasonCode = "wrong-customer";
+
+        var delayed = new TaskCompletionSource<BankApiResult<BankTransferPage>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Reply = _ => delayed.Task;
+        var pending = list.RefreshAsync();
+        var previous = fixture.Reads[^1];
+        var scope = fixture.Observation!;
+        fixture.Observation = scope with { Bank = scope.Bank! with { Enabled = false, Stopped = stopped } };
+        var fresh = new TaskCompletionSource<BankApiResult<BankTransferPage>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Reply = _ => fresh.Task;
+        var reading = list.ObserveAsync();
+        Assert.True(previous.Token.IsCancellationRequested);
+        Assert.Empty(list.Rows);
+        Assert.Null(detail.OpenedItem.Description);
+        Assert.Null(detail.OpenedItem.IbanMasked);
+        Assert.Empty(detail.OpenedItem.AskReasons);
+        Assert.Null(detail.Proposal);
+        Assert.Empty(detail.Candidates);
+        Assert.Null(detail.OpenedItem.Requests);
+
+        fresh.SetResult(Page(null, payment));
+        await reading;
+        delayed.SetResult(Page(null, full));
+        await pending;
+        Assert.Equal("approved", fixture.Reads[^1].State);
+        Assert.Null(Assert.Single(list.Rows).Description);
+        Assert.Null(detail.OpenedItem.IbanMasked);
+        Assert.Equal(payment.Amount, detail.OpenedItem.Amount);
+        Assert.Equal(Guid.Parse(customer.Id), detail.PaymentCustomer!.Id);
+        Assert.True(revert.CanRevert);
+        await revert.RevertAsync();
+        Assert.Equal(payment.DecisionRevision, Assert.IsType<BankRevertRequest>(sent).DecisionRevision);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AcikKarar_ListeAgHatasinda_YenidenSecimeKadarYazamaz(bool started)
+    {
+        var fixture = new Fixture();
+        var scope = fixture.Observation!;
+        fixture.Observation = scope with { Bank = scope.Bank! with { FeedStale = true } };
+        var row = Item() with
+        {
+            Proposal = new(Guid.NewGuid().ToString("N"), null, null), Requests = new(false, [], [], [])
+        };
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        await fixture.ViewModel.ActivateAsync();
+        using var detail = await OpenDetailAsync(fixture);
+        var reply = new TaskCompletionSource<BankApiResult<BankDecisionResultDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = new List<CancellationToken>();
+        var results = new List<string>();
+        using var actions = new BankTransferDecisionActions(detail, () => true, (_, _, _, ct) =>
+        {
+            posts.Add(ct);
+            return reply.Task;
+        }, (_, message) => { results.Add(message); return Task.CompletedTask; });
+        Assert.True(actions.CanConfirm);
+        Assert.True(actions.CanDecline);
+        var sending = started ? actions.ConfirmAsync() : Task.CompletedTask;
+        fixture.Reply = _ => Task.FromResult(new BankApiResult<BankTransferPage>(null, 0, "network"));
+        await fixture.ViewModel.RefreshAsync();
+        Assert.False(actions.CanConfirm);
+        Assert.False(actions.CanDecline);
+        Assert.False(detail.TryBuildConfirm(Guid.NewGuid(), out _));
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        await fixture.ViewModel.RefreshAsync();
+        reply.SetResult(new(new("approved", 2), 200, null));
+        await sending;
+        await actions.ConfirmAsync();
+        await actions.DeclineAsync();
+        Assert.Equal(started ? 1 : 0, posts.Count);
+        if (started)
+        {
+            Assert.False(Assert.Single(posts).IsCancellationRequested);
+            Assert.Equal("Havale onaylandı.", Assert.Single(results));
+        }
+        using var fresh = await OpenDetailAsync(fixture);
+        Assert.True(fresh.CanConfirm);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IkinciSayfadakiHavale_IlkSayfaYenilenince_DekontuMusteridenDogrular(bool success)
+    {
+        var fixture = new Fixture();
+        var list = fixture.ViewModel;
+        var customer = Guid.NewGuid();
+        var request = new BankRequestRowDto(Guid.NewGuid(), 8, $"session:{Guid.NewGuid():N}",
+            "delivered", 100m, 100m, 100m, DateTimeOffset.UnixEpoch, null, false, false, false, false, false);
+        var row = Item() with
+        {
+            Proposal = new(customer.ToString("N"), null, null), Requests = new(false, [request], [], [])
+        };
+        var first = Enumerable.Range(0, 50).Select(_ => Item()).ToArray();
+        var cursor = Guid.NewGuid().ToString("N");
+        fixture.Reply = read => Task.FromResult(read.Cursor is null ? Page(cursor, first) : Page(null, row));
+        await list.ActivateAsync();
+        await list.LoadNextPageAsync();
+        Assert.Equal(51, list.Rows.Count);
+        using var detail = await OpenDetailAsync(fixture, list.Rows[50]);
+        var choice = Assert.Single(detail.Requests);
+        choice.IsSelected = true;
+        Assert.True(detail.CanConfirm);
+        Assert.Null(detail.ReceiptNotice);
+
+        var pending = new TaskCompletionSource<BankApiResult<BankRequestsDto>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = new List<(Guid Transfer, Guid Customer)>();
+        fixture.ReadDetails = (transferId, customerId, _) =>
+        {
+            reads.Add((transferId, customerId));
+            return pending.Task;
+        };
+        detail.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(detail.CanConfirm) && (detail.CanConfirm || detail.DecisionBlockReason is not null))
+                finished.TrySetResult();
+        };
+        var scope = fixture.Observation!;
+        fixture.Observation = scope with { ObservedAt = scope.ObservedAt.AddSeconds(30) };
+        await list.ObserveAsync();
+        Assert.Equal(50, list.Rows.Count);
+        Assert.Equal((row.Id, customer), Assert.Single(reads));
+        Assert.False(detail.TryBuildConfirm(Guid.NewGuid(), out _));
+
+        var approved = new BankReceiptDto(Guid.NewGuid(), "approved", row.Amount, row.OccurredAt, row.Proposal);
+        pending.SetResult(success
+            ? new(new(false, [request with { Version = request.Version + 1 }], [approved], []), 200, null)
+            : new(null, 0, "network"));
+        await finished.Task.WaitAsync(TestPatience.Upper);
+        if (!success)
+        {
+            Assert.Contains("yeniden seçin", detail.DecisionBlockReason);
+            await list.RefreshAsync();
+            Assert.Single(reads);
+            Assert.False(detail.TryBuildConfirm(Guid.NewGuid(), out _));
+            return;
+        }
+        Assert.Equal(approved, Assert.Single(detail.Receipts));
+        Assert.Contains("iki ayrı ödeme", detail.ReceiptNotice);
+        Assert.Same(choice, Assert.Single(detail.Requests));
+        Assert.True(detail.TryBuildConfirm(Guid.NewGuid(), out var intent));
+        Assert.Equal(row.DecisionRevision, intent!.Request.DecisionRevision);
+        Assert.Equal(new BankConfirmRequestRow(request.RecordId, request.Version), Assert.Single(intent.Request.PaymentRequests!));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task EskiListeYaniti_MusterininGuncelDekontunuVeKirasiniEzmez(bool listFirst, bool leased)
+    {
+        var fixture = new Fixture();
+        var customer = Guid.NewGuid();
+        var pending = new BankReceiptDto(Guid.NewGuid(), "pending", 100m, DateTimeOffset.UnixEpoch, null);
+        var row = Item() with
+        {
+            Proposal = new(customer.ToString("N"), null, null), Requests = new(false, [], [pending], [])
+        };
+        var approved = pending with { Status = "approved", Customer = row.Proposal };
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        await fixture.ViewModel.ActivateAsync();
+        using var detail = await OpenDetailAsync(fixture);
+
+        var page = new TaskCompletionSource<BankApiResult<BankTransferPage>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new TaskCompletionSource<BankApiResult<BankRequestsDto>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Reply = _ => page.Task;
+        var listRead = fixture.ViewModel.RefreshAsync();
+        var current = new BankApiResult<BankRequestsDto>(new(leased, [], [approved], []), 200, null);
+        var reads = 0;
+        fixture.ReadDetails = (_, _, _) => ++reads == 1 ? requests.Task : Task.FromResult(current);
+        var selecting = detail.SelectCustomerAsync(customer);
+        Assert.Equal(1, reads);
+        Assert.False(detail.CanConfirm);
+        if (listFirst)
+        {
+            page.SetResult(Page(null, row));
+            await listRead;
+            Assert.False(detail.CanConfirm);
+        }
+        requests.SetResult(current);
+        await selecting;
+        if (!listFirst)
+        {
+            Assert.Contains("iki ayrı ödeme", detail.ReceiptNotice);
+            page.SetResult(Page(null, row));
+            await listRead;
+        }
+        Assert.Equal(approved, Assert.Single(detail.Receipts));
+        Assert.Contains("iki ayrı ödeme", detail.ReceiptNotice);
+        Assert.Equal(leased, detail.RequestInProgress);
+        Assert.Equal(!leased, detail.CanConfirm);
+    }
+
+    [Fact]
+    public async Task SayacDegisirse_AyniListeSatirindaDa_DekontlarYenidenOkunur()
+    {
+        var fixture = new Fixture();
+        var row = Item() with
+        {
+            Proposal = new(Guid.NewGuid().ToString("N"), null, null), Requests = new(false, [], [], [])
+        };
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        await fixture.ViewModel.ActivateAsync();
+        using var detail = await OpenDetailAsync(fixture);
+        var approved = new BankReceiptDto(Guid.NewGuid(), "approved", row.Amount, row.OccurredAt, row.Proposal);
+        var reads = 0;
+        fixture.ReadDetails = (_, _, _) =>
+        {
+            reads++;
+            return Task.FromResult(new BankApiResult<BankRequestsDto>(new(false, [], [approved], []), 200, null));
+        };
+        await fixture.ViewModel.RefreshAsync();
+        Assert.Equal(0, reads);
+        var scope = fixture.Observation!;
+        fixture.Observation = scope with { Bank = scope.Bank! with { Awaiting = 2 } };
+        await fixture.ViewModel.ObserveAsync();
+        Assert.Equal(1, reads);
+        Assert.Contains("iki ayrı ödeme", detail.ReceiptNotice);
+    }
+
+    private static async Task<BankTransferDecisionViewModel> OpenDetailAsync(Fixture fixture, BankTransferItem? target = null)
+    {
+        var list = fixture.ViewModel;
+        BankTransferDecisionViewModel? opened = null;
+        list.ShowDetailsAsync = (row, scope, current) =>
+        {
+            opened = new BankTransferDecisionViewModel(row, scope, () => fixture.Observation, current,
+                (_, transferId, customerId, ct) => fixture.ReadDetails?.Invoke(transferId, customerId, ct)
+                    ?? Task.FromResult(new BankApiResult<BankRequestsDto>(row.Requests, 200, null)),
+                (_, _, _) => throw new InvalidOperationException());
+            list.SelectionContextChanged += opened.RefreshContext;
+            list.ListReadFailed += opened.OnListReadFailed;
+            list.PageRead += opened.OnPageRead;
+            return opened.InitializeAsync();
+        };
+        await list.OpenDetailsCommand.ExecuteAsync(target ?? Assert.Single(list.Rows));
+        return Assert.IsType<BankTransferDecisionViewModel>(opened);
     }
 
     [Fact]

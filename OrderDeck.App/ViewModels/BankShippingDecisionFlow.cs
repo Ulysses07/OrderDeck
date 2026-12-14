@@ -18,6 +18,7 @@ internal sealed class BankShippingDecisionFlow(
     Action<string> showNotice,
     Action<string> showShellNotice,
     Action<Guid> selectionIsStale,
+    Action<Guid> invalidateUnconfirmedStep,
     ILogger log)
 {
     internal const string Stale = "Bilgi değişti, yenilendi";
@@ -84,11 +85,8 @@ internal sealed class BankShippingDecisionFlow(
                         return;
                     }
                     if (!CheckMode()) return;
-                    if (clearPreMark)
-                    {
-                        if (CurrentStep() is not { } fresh) return;
-                        step = fresh;
-                    }
+                    if (CurrentStep() is not { } fresh || value.StepVersion < fresh.Version) return;
+                    step = fresh;
                     candidates = clearPreMark ? value with { PreMarked = null } : value;
                     DeliverResult();
                 }
@@ -119,8 +117,16 @@ internal sealed class BankShippingDecisionFlow(
                 pendingResult = Unconfirmed;
                 var result = await decide(step.Id, request, CancellationToken.None);
                 if (!isScopeCurrent()) return;
-                if (result is not { Status: 200, Value: { } valueResult })
+                if (result is not { Status: 200, Value: { } valueResult } || !MatchesRequest(request, valueResult))
                 {
+                    // POST işlenmiş olabilir. Tekrar göndermeden güncel kartı oku.
+                    if (result.Status is 408 or >= 500 or (>= 200 and < 300)
+                        || result is { Status: 0, Code: "network" or null })
+                    {
+                        if (isUiCurrent()) invalidateUnconfirmedStep(step.Id);
+                        await CompleteAsync(reload: true);
+                        return;
+                    }
                     if (result is not { Status: 409, Code: "stale" } || !step.Selectable || !CanPrompt() || !isUiCurrent())
                     {
                         await HandleFailureAsync(result.Status, result.Code);
@@ -142,7 +148,8 @@ internal sealed class BankShippingDecisionFlow(
                     { Stored: true } => "Karar kaydedildi, bağlama bekleniyor.",
                     _ => "Kargo kararı uygulandı."
                 };
-                if (applyEffects(requestId, valueResult) is { } secondary) pendingResult += $" {secondary}";
+                if (!valueResult.Shipped && applyEffects(requestId, valueResult) is { } secondary)
+                    pendingResult += $" {secondary}";
                 await CompleteAsync(reload: true);
                 return;
             }
@@ -192,6 +199,30 @@ internal sealed class BankShippingDecisionFlow(
             pendingResult = message;
             await CompleteAsync(reload);
         }
+    }
+
+    private static bool MatchesRequest(ShippingDecideRequest request, ShippingDecideResultDto result)
+    {
+        if (request.StepVersion is not { } version || result.StepVersion != (long)version + 1
+            || string.IsNullOrWhiteSpace(result.CustomerKey)) return false;
+
+        var hasFile = result.ShipmentId is { } id && id != Guid.Empty && result.ShipmentVersion is >= 0;
+        var noFile = result.ShipmentId is null && result.ShipmentVersion is null;
+        if (result.Shipped)
+            return request.OrderIds is null && hasFile
+                && request.ShipmentVersion is { } sentVersion && result.ShipmentVersion == sentVersion
+                && result is { State: "bound", Reason: null, Stored: false, Decision: null };
+        if (result.Decision != request.Decision) return false;
+
+        if (request.OrderIds is { Count: 0 })
+            return noFile && result is { State: "bound", Reason: null, Stored: false };
+        if (result.Stored)
+            return noFile && result is { State: "waiting", Reason: null or "sessionlive" };
+        if (result.State == "boundneedsdecision")
+            return hasFile && result is { Reason: "threshold", Decision: "normal" };
+
+        // Seçilenlerin tümü kardeş adımlara aitse bu adım dosyasız bağlanabilir.
+        return result is { State: "bound", Reason: null } && (hasFile || (request.OrderIds is not null && noFile));
     }
 }
 

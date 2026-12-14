@@ -7,6 +7,302 @@ namespace OrderDeck.Tests.ViewModels;
 
 public sealed class BankShippingDecisionTests
 {
+    [Fact]
+    public async Task GecikenKargoAdayi_BaskaHavaleAcilinca_Gosterilmez()
+    {
+        var reply = new TaskCompletionSource<BankApiResult<ShippingCandidatesDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var fixture = new Fixture { CandidateReply = reply.Task };
+        var decision = fixture.RunAsync();
+        Assert.Single(fixture.CandidateReads);
+
+        // Kapsam ve kart aynı, fakat ödeme çekmecesinin üstünde başka bir havale açıldı.
+        fixture.InFront = false;
+        reply.SetResult(new(fixture.Candidates, 200, null));
+        await decision;
+
+        Assert.Empty(fixture.Prompts);
+        Assert.Empty(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Empty(fixture.ShellNotices);
+        Assert.False(fixture.ViewModel.IsDecisionActive);
+    }
+
+    [Theory]
+    [InlineData("adım")]
+    [InlineData("müşteri")]
+    [InlineData("ödeme")]
+    [InlineData("sürüm")]
+    public async Task IlkKargoAdaylariBeklerken_KartDegisirse_SeciciAcilmaz(string change)
+    {
+        var pending = new TaskCompletionSource<BankApiResult<ShippingCandidatesDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var fixture = new Fixture { CandidateReply = pending.Task };
+        var run = fixture.RunAsync();
+        Assert.Single(fixture.CandidateReads);
+
+        fixture.Step = change switch
+        {
+            "adım" => fixture.Step with { Id = Guid.NewGuid() },
+            "müşteri" => fixture.Step with { Customer = new(Guid.NewGuid().ToString("N"), null, null) },
+            "sürüm" => fixture.Step with { Version = fixture.Candidates.StepVersion + 1, Reason = "nothingtobind" },
+            _ => fixture.Step with { PaymentId = Guid.NewGuid() }
+        };
+        fixture.Observation = fixture.Observation with { ObservedAt = fixture.Observation.ObservedAt.AddSeconds(30) };
+        await fixture.ViewModel.ActivateAsync();
+        Assert.True(fixture.ViewModel.HasCard);
+        Assert.Same(fixture.Step, Assert.Single(fixture.ViewModel.Rows).Step);
+        pending.SetResult(new(fixture.Candidates, 200, null));
+        await run;
+
+        Assert.Empty(fixture.Prompts);
+        Assert.Empty(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Empty(fixture.Notices);
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Theory]
+    [InlineData(0, "network")]
+    [InlineData(408, null)]
+    [InlineData(503, null)]
+    [InlineData(200, "invalid-response")]
+    public async Task KargoKarari_BelirsizSonucta_TekPostVeDogrulamaOkumasiYapar(int status, string? code)
+    {
+        var fixture = new Fixture
+        {
+            DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, status, code)),
+        };
+        await fixture.ViewModel.ActivateAsync();
+        var original = Assert.Single(fixture.ViewModel.Rows);
+        fixture.ListReply = new(null, 0, "network");
+
+        await fixture.ViewModel.OpenStepCommand.ExecuteAsync(original);
+
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.ViewModel.Rows);
+        Assert.NotNull(fixture.ViewModel.Error);
+        await fixture.ViewModel.OpenStepCommand.ExecuteAsync(original);
+        Assert.Single(fixture.Posts);
+        Assert.Single(fixture.Prompts);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BelirsizKargoKarari_DogrulamaIptalEdilince_EskiKartiAcmaz(bool success)
+    {
+        var fixture = new Fixture(selectable: false)
+        {
+            DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 0, "network"))
+        };
+        await fixture.ViewModel.ActivateAsync();
+        var original = Assert.Single(fixture.ViewModel.Rows);
+        var first = new TaskCompletionSource<BankApiResult<ShippingStepListDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var latest = new TaskCompletionSource<BankApiResult<ShippingStepListDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken firstToken = default;
+        fixture.ReadList = ct =>
+        {
+            firstToken = ct;
+            return first.Task;
+        };
+
+        var run = fixture.ViewModel.OpenStepCommand.ExecuteAsync(original);
+        Assert.Single(fixture.Posts);
+        Assert.Equal(1, fixture.Refreshes);
+        fixture.ReadList = _ => latest.Task;
+        fixture.Observation = fixture.Observation with { ObservedAt = fixture.Observation.ObservedAt.AddSeconds(30) };
+        var replacing = fixture.ViewModel.ActivateAsync();
+        Assert.True(firstToken.IsCancellationRequested);
+        first.SetCanceled(firstToken);
+        await run;
+
+        Assert.True(fixture.ViewModel.IsLoading);
+        fixture.Prompt = _ => Task.FromResult<BankShippingChoice?>(null);
+        await fixture.ViewModel.OpenStepCommand.ExecuteAsync(original);
+        Assert.Single(fixture.Prompts);
+        var updated = fixture.Step with { Version = fixture.Step.Version + 1 };
+        latest.SetResult(success ? new(new([updated]), 200, null) : new(null, 0, "network"));
+        await replacing;
+        await fixture.ViewModel.OpenStepCommand.ExecuteAsync(original);
+        Assert.Single(fixture.Prompts);
+        if (success)
+        {
+            await fixture.ViewModel.OpenStepCommand.ExecuteAsync(Assert.Single(fixture.ViewModel.Rows));
+            Assert.Equal(2, fixture.Prompts.Count);
+        }
+        else Assert.Empty(fixture.ViewModel.Rows);
+        Assert.Single(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Theory]
+    [InlineData("recipient-pays", 1, false, false, "bound")]
+    [InlineData(null, 1, false, false, "bound")]
+    [InlineData("hold", 0, false, false, "bound")]
+    [InlineData("hold", -1, false, false, "bound")]
+    [InlineData("hold", 2, false, false, "bound")]
+    [InlineData("hold", 1, true, false, "bound")]
+    [InlineData(null, 1, true, true, "bound")]
+    [InlineData(null, 1, true, false, "waiting")]
+    public async Task KargoKarari_CeliskiliBasarida_YanEtkiUygulamadanYenidenOkur(
+        string? decision, int versionChange, bool shipped, bool stored, string state)
+    {
+        var fixture = new Fixture(selectable: false) { Prompt = _ => Task.FromResult<BankShippingChoice?>(new("hold")) };
+        var result = Applied(fixture.Step, "hold") with
+        {
+            Decision = decision, StepVersion = fixture.Step.Version + versionChange,
+            Shipped = shipped, Stored = stored, State = state
+        };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
+
+        await fixture.RunAsync();
+
+        Assert.Equal("hold", Assert.Single(fixture.Posts).Request.Decision);
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Fact]
+    public async Task KargoKarari_GecerliEsikYaniti_DosyasiVeSurumuyleKabulEdilir()
+    {
+        var fixture = new Fixture(selectable: false);
+        var result = Applied(fixture.Step, "normal") with { State = "boundneedsdecision", Reason = "threshold" };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
+
+        await fixture.RunAsync();
+
+        Assert.Single(fixture.Posts);
+        Assert.Same(result, Assert.Single(fixture.Effects).Result);
+        Assert.Equal("Kargo kararı uygulandı.", Assert.Single(fixture.Notices));
+    }
+
+    [Theory]
+    [InlineData(false, "dosyasız")]
+    [InlineData(false, "kimlik yok")]
+    [InlineData(false, "kimlik boş")]
+    [InlineData(false, "sürüm yok")]
+    [InlineData(false, "sürüm negatif")]
+    [InlineData(true, "dosyasız")]
+    [InlineData(true, "kimlik yok")]
+    [InlineData(true, "kimlik boş")]
+    [InlineData(true, "sürüm yok")]
+    [InlineData(true, "sürüm negatif")]
+    [InlineData(false, "saklanmadan bekliyor")]
+    [InlineData(false, "bağlı ve saklı")]
+    [InlineData(false, "dosyalı ve saklı")]
+    [InlineData(false, "geçersiz durum")]
+    [InlineData(false, "müşteri anahtarı yok")]
+    public async Task SecimsizKargoKarari_TutarsizDosyaVeyaDurum_YanEtkiUretmez(bool shipped, string change)
+    {
+        var fixture = new Fixture(selectable: false)
+        {
+            Prompt = _ => Task.FromResult<BankShippingChoice?>(new("recipient-pays"))
+        };
+        var response = Applied(fixture.Step, "recipient-pays") with
+        {
+            Shipped = shipped, Decision = shipped ? null : "recipient-pays"
+        };
+        var invalid = change switch
+        {
+            "dosyasız" => response with { ShipmentId = null, ShipmentVersion = null },
+            "kimlik yok" => response with { ShipmentId = null },
+            "kimlik boş" => response with { ShipmentId = Guid.Empty },
+            "sürüm yok" => response with { ShipmentVersion = null },
+            "sürüm negatif" => response with { ShipmentVersion = -1 },
+            "saklanmadan bekliyor" => response with { State = "waiting" },
+            "bağlı ve saklı" => response with { Stored = true, ShipmentId = null, ShipmentVersion = null },
+            "dosyalı ve saklı" => response with { State = "waiting", Stored = true },
+            "geçersiz durum" => response with { State = "needsdecision" },
+            "müşteri anahtarı yok" => response with { CustomerKey = "" },
+            _ => throw new ArgumentOutOfRangeException(nameof(change))
+        };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(invalid, 200, null));
+
+        await fixture.RunAsync();
+
+        Assert.Equal("recipient-pays", Assert.Single(fixture.Posts).Request.Decision);
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Theory]
+    [InlineData(5, 4)]
+    [InlineData(5, 6)]
+    [InlineData(null, 5)]
+    public async Task KargolanmisDosya_IstekSurumuEksikVeyaFarkliysa_SonucBelirsizKalir(
+        int? requestVersion, int responseVersion)
+    {
+        var fixture = new Fixture(selectable: false) { Prompt = _ => Task.FromResult<BankShippingChoice?>(new("hold")) };
+        var shipment = fixture.Step.Shipment!;
+        var result = Applied(fixture.Step, "hold") with
+        {
+            Shipped = true, Decision = null, ShipmentVersion = responseVersion
+        };
+        fixture.Step = fixture.Step with
+        {
+            Shipment = requestVersion is { } version ? shipment with { Version = version } : null
+        };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
+
+        await fixture.RunAsync();
+
+        Assert.Equal(requestVersion, Assert.Single(fixture.Posts).Request.ShipmentVersion);
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
+    [Fact]
+    public async Task DosyayiDegistirenKarar_ArtanDosyaSurumuyleKabulEdilir()
+    {
+        var fixture = new Fixture(selectable: false)
+        {
+            Prompt = _ => Task.FromResult<BankShippingChoice?>(new("recipient-pays"))
+        };
+        var version = fixture.Step.Shipment!.Version;
+        var result = Applied(fixture.Step, "recipient-pays") with { ShipmentVersion = version + 1 };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
+
+        await fixture.RunAsync();
+
+        Assert.Equal(version, Assert.Single(fixture.Posts).Request.ShipmentVersion);
+        Assert.Same(result, Assert.Single(fixture.Effects).Result);
+        Assert.Equal("Kargo kararı uygulandı.", Assert.Single(fixture.Notices));
+    }
+
+    [Fact]
+    public async Task KargoKarari_ZatenKargolanmisDosyada_KararsizYanitiTanir()
+    {
+        var fixture = new Fixture(selectable: false) { Prompt = _ => Task.FromResult<BankShippingChoice?>(new("hold")) };
+        var result = Result() with
+        {
+            Decision = null, Shipped = true, StepVersion = fixture.Step.Version + 1,
+            ShipmentId = fixture.Step.Shipment!.Id, ShipmentVersion = fixture.Step.Shipment!.Version
+        };
+        fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
+        await fixture.RunAsync();
+
+        Assert.Single(fixture.Posts);
+        Assert.Equal(1, fixture.Refreshes);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal("Dosya zaten kargoya verilmiş.", Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -59,6 +355,8 @@ public sealed class BankShippingDecisionTests
             Assert.NotNull(post.Request.OrderIds);
             Assert.Empty(post.Request.OrderIds);
             Assert.Null(post.Request.ShipmentVersion);
+            Assert.Equal("Kargo kararı uygulandı.", Assert.Single(fixture.Notices));
+            Assert.Null(Assert.Single(fixture.Effects).Result.ShipmentId);
         }
         else
         {
@@ -129,7 +427,6 @@ public sealed class BankShippingDecisionTests
         var fixture = new Fixture();
         var first = fixture.Candidates;
         var updated = first.Orders[1] with { Version = 20, Price = 65m };
-        var accepted = fixture.DecisionReply;
         fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, 409, "stale"));
         fixture.Prompt = candidates =>
         {
@@ -143,7 +440,8 @@ public sealed class BankShippingDecisionTests
             Assert.Empty(fixture.Effects);
             Assert.Null(candidates!.PreMarked);
             var selected = Assert.Single(candidates.Orders);
-            fixture.DecisionReply = accepted;
+            var accepted = Result() with { Decision = "hold", StepVersion = candidates.StepVersion + 1 };
+            fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(accepted, 200, null));
             return Task.FromResult<BankShippingChoice?>(new("hold", [new(selected.Id, selected.Version)]));
         };
 
@@ -306,8 +604,14 @@ public sealed class BankShippingDecisionTests
     [InlineData(null, "Karar kaydedildi, bağlama bekleniyor.")]
     public async Task Saklanan_karar_baglama_tamamlandi_bildirimi_gostermez(string? reason, string notice)
     {
-        var fixture = new Fixture();
-        var stored = Result() with { State = "waiting", Reason = reason, Stored = true };
+        var fixture = new Fixture(selectable: reason is not null);
+        var order = fixture.Candidates.Orders[0];
+        fixture.Prompt = _ => Task.FromResult<BankShippingChoice?>(new("normal", [new(order.Id, order.Version)]));
+        var stored = Result() with
+        {
+            State = "waiting", Reason = reason, Stored = true,
+            StepVersion = (fixture.Step.Selectable ? fixture.Candidates.StepVersion : fixture.Step.Version) + 1
+        };
         fixture.DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(stored, 200, null));
 
         await fixture.RunAsync();
@@ -388,7 +692,7 @@ public sealed class BankShippingDecisionTests
         fixture.ViewModel.Deactivate();
         if (reopenTab)
             await fixture.ViewModel.ActivateAsync();
-        var result = Result() with { Decision = "recipient-pays" };
+        var result = Applied(fixture.Step, "recipient-pays");
         reply.SetResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
         await run;
 
@@ -425,7 +729,7 @@ public sealed class BankShippingDecisionTests
         var post = Assert.Single(fixture.Posts);
 
         await fixture.ZeroPendingAsync();
-        var result = Result() with { Decision = "recipient-pays" };
+        var result = Applied(fixture.Step, "recipient-pays");
         reply.SetResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
         await run;
 
@@ -519,6 +823,12 @@ public sealed class BankShippingDecisionTests
         ShipmentId: null, ShipmentVersion: null, Pool: 0m, CustomerKey: Guid.NewGuid().ToString("N"),
         Decision: "normal", Difference: 0m);
 
+    private static ShippingDecideResultDto Applied(ShippingStepItemDto step, string decision) => Result() with
+    {
+        StepVersion = step.Version + 1, Decision = decision, Difference = null,
+        ShipmentId = step.Shipment!.Id, ShipmentVersion = step.Shipment!.Version
+    };
+
     private sealed class Fixture
     {
         public Fixture(bool selectable = true)
@@ -538,12 +848,15 @@ public sealed class BankShippingDecisionTests
             var second = first with { Id = Guid.NewGuid(), Version = 14, InRequest = false };
             Candidates = new ShippingCandidatesDto(9, "orderschanged", 100m, new(null, null, false),
                 [stream], [first, second], new("request", [first.Id]), null, null, null);
+            var result = selectable ? Result() with { StepVersion = Candidates.StepVersion + 1 } : Applied(Step, "normal");
+            DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(result, 200, null));
 
             Observation = new BankStateObservation(Guid.NewGuid(), Guid.NewGuid(), 1, Guid.NewGuid(),
                 new BankCountDto(true, false, false, 0, 0, null, 0, 1, false, true),
                 SupportsShipmentSubset: true, ObservedAt: DateTimeOffset.UnixEpoch);
             ViewModel = new BankShippingStepsViewModel(() => Observation,
-                (_, _) => Task.FromResult(new BankApiResult<ShippingStepListDto>(new([Step]), 200, null)));
+                (_, ct) => ReadList?.Invoke(ct)
+                    ?? Task.FromResult(ListReply ?? new BankApiResult<ShippingStepListDto>(new([Step]), 200, null)));
             ViewModel.ShowStepAsync = RunDecisionAsync;
         }
 
@@ -557,7 +870,7 @@ public sealed class BankShippingDecisionTests
                     BeforePromptCheck?.Invoke();
                     return isPromptCurrent();
                 },
-                isInFront: () => true,
+                isInFront: () => InFront,
                 isScopeCurrent: () => BankShippingStepsViewModel.IsScopeCurrent(scope, Observation),
                 isUiCurrent: () => ViewModel.IsUiCurrent(scope),
                 isSalesOn: () => true,
@@ -595,6 +908,7 @@ public sealed class BankShippingDecisionTests
                     StaleSelections.Add(id);
                     ViewModel.MarkSelectionStale(id);
                 },
+                invalidateUnconfirmedStep: ViewModel.InvalidateUnconfirmedStep,
                 log: NullLogger.Instance);
             try
             {
@@ -610,12 +924,14 @@ public sealed class BankShippingDecisionTests
         public ShippingCandidatesDto Candidates { get; set; }
         public BankStateObservation Observation { get; set; }
         public BankShippingStepsViewModel ViewModel { get; }
+        public bool InFront { get; set; } = true;
+        public BankApiResult<ShippingStepListDto>? ListReply { get; set; }
+        public Func<CancellationToken, Task<BankApiResult<ShippingStepListDto>>>? ReadList { get; set; }
         public Action? BeforePromptCheck { get; set; }
         public Func<ShippingCandidatesDto?, Task<BankShippingChoice?>> Prompt { get; set; } =
             _ => Task.FromResult<BankShippingChoice?>(new("normal", []));
         public Task<BankApiResult<ShippingCandidatesDto>>? CandidateReply { get; set; }
-        public Task<BankApiResult<ShippingDecideResultDto>> DecisionReply { get; set; } =
-            Task.FromResult(new BankApiResult<ShippingDecideResultDto>(Result(), 200, null));
+        public Task<BankApiResult<ShippingDecideResultDto>> DecisionReply { get; set; }
         public List<Guid> CandidateReads { get; } = [];
         public CancellationToken CandidateToken { get; private set; }
         public List<ShippingCandidatesDto?> Prompts { get; } = [];

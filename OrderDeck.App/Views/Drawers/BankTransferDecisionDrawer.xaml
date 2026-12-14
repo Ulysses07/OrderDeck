@@ -35,6 +35,8 @@
                 </TextBlock.Visibility>
             </TextBlock>
             <StackPanel Visibility="{Binding IsCurrent, Converter={StaticResource BoolToVisibleConverter}}">
+                <TextBlock Text="{Binding DecisionBlockReason}" Style="{StaticResource OptionalHint}"
+                           AutomationProperties.LiveSetting="Polite"/>
                 <TextBlock Text="{Binding OpenedItem.Amount, StringFormat='{}{0:N2} ₺'}"
                            Style="{StaticResource OD.Text.Section}"/>
                 <TextBlock Text="{Binding OccurredAtLocal, StringFormat='{}{0:g}'}"
@@ -86,11 +88,13 @@
                         </StackPanel>
                     </Expander>
 
-                    <StackPanel Margin="{StaticResource OD.Pad.Top5}"
-                                Visibility="{Binding SelectedCustomer, Converter={StaticResource NullToCollapsedConverter}}">
+                    <StackPanel>
                         <TextBlock Text="{Binding SelectedCustomer.Display, StringFormat='Seçilen müşteri · {0}'}"
+                                   Visibility="{Binding SelectedCustomer, Converter={StaticResource NullToCollapsedConverter}}"
+                                   Margin="{StaticResource OD.Pad.Top5}"
                                    Style="{StaticResource OD.Text.Section}" TextWrapping="Wrap"/>
-                        <TextBlock Text="{Binding RequestNotice}" Style="{StaticResource OptionalHint}"/>
+                        <TextBlock Text="{Binding RequestNotice}" Style="{StaticResource OptionalHint}"
+                                   AutomationProperties.LiveSetting="Polite"/>
                         <ItemsControl ItemsSource="{Binding Requests}" IsEnabled="{Binding CanSelectRequests}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
@@ -136,6 +140,7 @@
                                         <TextBlock Text="{Binding PaidAt.LocalDateTime, StringFormat='{}{0:g}'}"
                                                    Style="{StaticResource OD.Text.Hint}"/>
                                         <TextBlock Text="{Binding Customer.Username}" Style="{StaticResource OptionalHint}"/>
+                                        <TextBlock Text="{Binding Customer.Platform}" Style="{StaticResource OptionalHint}"/>
                                         <TextBlock>
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
@@ -157,6 +162,8 @@
                                 Style="{StaticResource OD.Button.Ghost}"/>
                     </StackPanel>
 
+                    <TextBlock Text="{Binding ReceiptNotice}" Style="{StaticResource OptionalHint}"
+                               Margin="{StaticResource OD.Pad.Top3}" AutomationProperties.LiveSetting="Polite"/>
                     <Button x:Name="ConfirmButton" Content="{Binding ConfirmLabel}" IsEnabled="{Binding CanConfirm}"
                             Click="Confirm_OnClick" Margin="{StaticResource OD.Pad.Top5}"
                             Style="{StaticResource OD.Button.Primary}"/>

@@ -117,8 +117,10 @@ public sealed class BankTransferDecisionViewModelTests
             Requests = Details([Request()], [receipt])
         });
         using var vm = fixture.ViewModel;
+        fixture.ReadDetails = _ => Task.FromResult(Ok(vm.OpenedItem.Requests!));
         await vm.InitializeAsync();
         vm.SelectedReceipt = receipt;
+        Assert.Equal(receipt, vm.SelectedReceipt);
         var searchReply = Pending<IReadOnlyList<BankCustomerHitDto>>();
         var detailReply = Pending<BankRequestsDto>();
         fixture.ReadDetails = _ => detailReply.Task;
@@ -159,7 +161,7 @@ public sealed class BankTransferDecisionViewModelTests
         sourceRows.Clear();
         await vm.InitializeAsync();
 
-        fixture.Reads.Should().BeEmpty();
+        Assert.Equal(Guid.Parse(original.Proposal!.Id), Assert.Single(fixture.Reads).CustomerId);
         vm.Allocations.Should().Equal(allocation);
         vm.Requests.Select(choice => choice.Row).Should().Equal(first, second);
         vm.Requests.Select(choice => choice.IsSelected).Should().Equal(true, false);
@@ -183,6 +185,276 @@ public sealed class BankTransferDecisionViewModelTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnayliDekont_OnerisizVeFarkliMusteride_GercekHedefiKullanir(bool hasProposal)
+    {
+        var customer = Customer() with { Username = "sentetik-dekont", Platform = "Instagram" };
+        var receipt = Receipt("approved") with { Customer = customer };
+        var fixture = new Fixture(Item() with
+        {
+            Proposal = hasProposal ? Customer() : null,
+            Requests = Details([Request()], [receipt])
+        });
+        using var vm = fixture.ViewModel;
+        fixture.ReadDetails = _ => Task.FromResult(Ok(vm.OpenedItem.Requests!));
+        await vm.InitializeAsync();
+        Assert.Equal(hasProposal ? 1 : 0, fixture.Reads.Count);
+        var pending = Pending<BankRequestsDto>();
+        fixture.ReadDetails = _ => pending.Task;
+        var selecting = vm.SelectReceiptAsync(receipt);
+        Assert.Equal(hasProposal ? 2 : 1, fixture.Reads.Count);
+        Assert.Equal(Guid.Parse(customer.Id), fixture.Reads[^1].CustomerId);
+        Assert.False(vm.CanConfirm);
+        Assert.Empty(vm.Requests);
+        pending.SetResult(Ok(Details([Request()], [receipt])));
+        await selecting;
+
+        Assert.Equal("sentetik-dekont · Instagram", vm.SelectedCustomer!.Display);
+        vm.OpenLocalCustomer();
+        Assert.Equal(Guid.Parse(customer.Id), Assert.Single(fixture.OpenedCustomers));
+        Assert.Equal("Bu dekontun havalesi", vm.ConfirmLabel);
+        Assert.False(vm.CanSelectRequests);
+        BankConfirmRequest? sent = null;
+        using var actions = new BankTransferDecisionActions(vm, () => true, (_, _, body, _) =>
+        {
+            sent = Assert.IsType<BankConfirmRequest>(body);
+            return Task.FromResult(Ok(new BankDecisionResultDto("closedbyreceipt", 18)));
+        }, (_, _) => Task.CompletedTask);
+        await actions.ConfirmAsync();
+
+        var request = Assert.IsType<BankConfirmRequest>(sent);
+        Assert.Equal(customer.Id, request.WpfCustomerId);
+        Assert.Equal(receipt.PaymentId, request.ReceiptPaymentId);
+        Assert.Equal("approved", request.ReceiptStatus);
+        Assert.Empty(request.PaymentRequests!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DekontSecimiKalkinca_DuzEvet_DekontunMusterisineKaymaz(bool hasProposal)
+    {
+        var receipt = Receipt("approved") with { Customer = Customer() };
+        var proposal = hasProposal ? Customer() : null;
+        var details = Details(receipts: [receipt]);
+        var fixture = new Fixture(Item() with { Proposal = proposal, Requests = details });
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        using var vm = fixture.ViewModel;
+        await vm.InitializeAsync();
+        await vm.SelectReceiptAsync(receipt);
+        Assert.True(vm.CanConfirm);
+
+        await vm.SelectReceiptAsync(null);
+
+        Assert.Null(vm.SelectedReceipt);
+        Assert.Contains("iki ayrı ödeme", vm.ReceiptNotice);
+        if (proposal is null)
+        {
+            Assert.Null(vm.SelectedCustomer);
+            Assert.False(vm.CanConfirm);
+        }
+        else
+        {
+            Assert.Equal(proposal.Id, Build(vm).Request.WpfCustomerId);
+            Assert.Equal(Guid.Parse(proposal.Id), fixture.Reads[^1].CustomerId);
+        }
+    }
+
+    [Theory]
+    [InlineData("kayıp")]
+    [InlineData("durum")]
+    [InlineData("müşteri")]
+    public async Task OnerisizHavale_SecimKalkinca_GecersizDekontOnizlemeyeDonmez(string change)
+    {
+        var receipt = Receipt("approved") with { Customer = Customer() };
+        var other = Receipt("pending");
+        var details = Details(receipts: [receipt, other]);
+        var fixture = new Fixture(Item() with { Requests = details });
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        using var vm = fixture.ViewModel;
+        await vm.InitializeAsync();
+        await vm.SelectReceiptAsync(receipt);
+        Assert.Equal(receipt, vm.SelectedReceipt);
+        Assert.True(vm.CanConfirm);
+
+        details = change switch
+        {
+            "kayıp" => Details(receipts: [other]),
+            "durum" => Details(receipts: [receipt with { Status = "pending" }, other]),
+            "müşteri" => Details(receipts: [receipt with { Customer = Customer() }, other]),
+            _ => throw new ArgumentOutOfRangeException(nameof(change))
+        };
+        vm.OnPageRead(new([vm.OpenedItem], null), fixture.OpenedScope.Bank!);
+        Assert.Equal(2, fixture.Reads.Count);
+        Assert.Contains("Dekont bilgisi değişti", vm.RequestNotice);
+        Assert.False(vm.CanConfirm);
+
+        await vm.SelectReceiptAsync(null);
+
+        Assert.Null(vm.SelectedCustomer);
+        Assert.Null(vm.SelectedReceipt);
+        Assert.Equal(other, Assert.Single(vm.Receipts));
+        Assert.Null(vm.ReceiptNotice);
+        Assert.False(vm.CanConfirm);
+    }
+
+    [Theory]
+    [InlineData("approved", "yok")]
+    [InlineData("pending", "yok")]
+    [InlineData("approved", "öneri")]
+    [InlineData("pending", "öneri")]
+    [InlineData("approved", "seçim")]
+    [InlineData("pending", "seçim")]
+    public async Task DekontlarArasindaGecis_GeciciMusteriyiDuzEveteTasimaz(string status, string origin)
+    {
+        var known = Receipt("approved") with { Customer = Customer() };
+        var unknown = Receipt(status);
+        var proposal = origin == "yok" ? null : Customer();
+        var picked = Customer();
+        var details = Details(receipts: [known, unknown]);
+        var fixture = new Fixture(Item() with
+        {
+            Proposal = proposal, Candidates = [picked], Requests = Details(receipts: [known])
+        });
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        using var vm = fixture.ViewModel;
+        await vm.InitializeAsync();
+        if (origin == "seçim") await vm.SelectCustomerAsync(Guid.Parse(picked.Id));
+        await vm.SelectReceiptAsync(known);
+        Assert.Equal(known.Customer!.Id, Build(vm).Request.WpfCustomerId);
+
+        await vm.SelectReceiptAsync(unknown);
+        Assert.Equal(unknown, vm.SelectedReceipt);
+        var expected = origin == "seçim" ? picked : proposal;
+        Assert.Equal(expected?.Id, vm.SelectedCustomer?.Id.ToString("N"));
+        if (expected is null || status == "approved" && origin != "seçim")
+            Assert.False(vm.CanConfirm);
+        if (expected is not null)
+            Assert.Equal(Guid.Parse(expected.Id), fixture.Reads[^1].CustomerId);
+
+        await vm.SelectReceiptAsync(null);
+        Assert.Null(vm.SelectedReceipt);
+        if (expected is null)
+        {
+            Assert.Null(vm.SelectedCustomer);
+            Assert.False(vm.TryBuildConfirm(Guid.NewGuid(), out _));
+        }
+        else
+        {
+            var request = Build(vm).Request;
+            Assert.Equal(expected.Id, request.WpfCustomerId);
+            Assert.Null(request.ReceiptPaymentId);
+        }
+    }
+
+    [Theory]
+    [InlineData("kimlik")]
+    [InlineData("durum")]
+    [InlineData("müşteri")]
+    [InlineData("kira")]
+    public async Task OnayliDekont_GuncelAdayVeyaKiraUymuyorsa_KararGondermez(string change)
+    {
+        var receipt = Receipt("approved") with { Customer = Customer() };
+        var fixture = new Fixture(Item() with { Requests = Details(receipts: [receipt]) });
+        using var vm = fixture.ViewModel;
+        await vm.InitializeAsync();
+        var current = change switch
+        {
+            "kimlik" => receipt with { PaymentId = Guid.NewGuid() },
+            "durum" => receipt with { Status = "pending" },
+            "müşteri" => receipt with { Customer = Customer() },
+            _ => receipt
+        };
+        fixture.ReadDetails = _ => Task.FromResult(Ok(Details(receipts: [current]) with
+        {
+            RequestInProgress = change == "kira"
+        }));
+        await vm.SelectReceiptAsync(receipt);
+
+        Assert.Single(fixture.Reads);
+        Assert.False(vm.TryBuildConfirm(Guid.NewGuid(), out _));
+        Assert.NotNull(vm.RequestNotice);
+    }
+
+    [Fact]
+    public async Task OnayliDekont_MusteriBilinmiyorsa_SecicidenSonraAyniDekontuDogrular()
+    {
+        var receipt = Receipt("approved");
+        var customer = Customer();
+        var details = Details(receipts: [receipt]);
+        var fixture = new Fixture(Item() with { Candidates = [customer], Requests = details });
+        using var vm = fixture.ViewModel;
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        await vm.InitializeAsync();
+        vm.SelectedReceipt = receipt;
+        Assert.False(vm.CanConfirm);
+        Assert.Empty(fixture.Reads);
+
+        await vm.SelectCustomerAsync(Guid.Parse(customer.Id));
+        var request = Build(vm).Request;
+        Assert.Equal(customer.Id, request.WpfCustomerId);
+        Assert.Equal(receipt.PaymentId, request.ReceiptPaymentId);
+        Assert.Empty(request.PaymentRequests!);
+    }
+
+    [Fact]
+    public async Task OneriliHavale_AcilistaDekontuVeKirayi_YalnizMusteriAyrintisindanAlir()
+    {
+        var proposal = Customer();
+        var stale = Receipt("pending");
+        var approved = stale with { Status = "approved", Customer = proposal };
+        var fixture = new Fixture(Item() with { Proposal = proposal, Requests = Details(receipts: [stale]) });
+        using var vm = fixture.ViewModel;
+        var current = Pending<BankRequestsDto>();
+        fixture.ReadDetails = _ => current.Task;
+
+        var opening = vm.InitializeAsync();
+        Assert.Equal(Guid.Parse(proposal.Id), Assert.Single(fixture.Reads).CustomerId);
+        Assert.Empty(vm.Receipts);
+        Assert.False(vm.CanConfirm);
+        current.SetResult(Ok(Details(receipts: [approved]) with { RequestInProgress = true }));
+        await opening;
+
+        Assert.Equal(approved, Assert.Single(vm.Receipts));
+        Assert.Contains("iki ayrı ödeme", vm.ReceiptNotice);
+        Assert.True(vm.RequestInProgress);
+        Assert.False(vm.TryBuildConfirm(Guid.NewGuid(), out _));
+    }
+
+    [Fact]
+    public async Task OnayliDekontAdayi_DuzEvet_AyriOdemeUyarisiGosterir()
+    {
+        var proposal = Customer();
+        var receipt = Receipt("approved") with { Customer = proposal };
+        var other = Customer();
+        var fixture = new Fixture(Item() with
+        {
+            Proposal = proposal, Candidates = [other], Requests = Details(receipts: [Receipt("pending")])
+        });
+        using var vm = fixture.ViewModel;
+        fixture.ReadDetails = _ => Task.FromResult(Ok(vm.OpenedItem.Requests!));
+        await vm.InitializeAsync();
+        Assert.Equal("pending", Assert.Single(vm.Receipts).Status);
+        Assert.Null(vm.ReceiptNotice);
+        var details = Details(receipts: [receipt]);
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        await vm.SelectCustomerAsync(Guid.Parse(proposal.Id));
+        Assert.Contains("iki ayrı ödeme", vm.ReceiptNotice);
+        Assert.Contains("Bu dekontun havalesi", vm.ReceiptNotice);
+        Assert.Null(Build(vm).Request.ReceiptPaymentId);
+
+        await vm.SelectReceiptAsync(receipt);
+        Assert.Null(vm.ReceiptNotice);
+        vm.SelectedReceipt = null;
+        Assert.Contains("iki ayrı ödeme", vm.ReceiptNotice);
+        Assert.True(vm.CanConfirm);
+        fixture.ReadDetails = _ => Task.FromResult(Ok(Details()));
+        await vm.SelectCustomerAsync(Guid.Parse(other.Id));
+        Assert.Null(vm.ReceiptNotice);
+    }
+
+    [Theory]
     [InlineData(null, "Evet", true)]
     [InlineData("pending", "Bu dekontu onayla", true)]
     [InlineData("approved", "Bu dekontun havalesi", false)]
@@ -191,13 +463,19 @@ public sealed class BankTransferDecisionViewModelTests
     {
         var row = Request();
         var receipt = status is null ? null : Receipt(status);
-        using var vm = new Fixture(Item() with
-        {
-            Proposal = Customer(),
-            Requests = Details([row], receipt is null ? [] : [receipt])
-        }).ViewModel;
+        var proposal = Customer();
+        var details = Details([row], receipt is null ? [] : [receipt]);
+        var fixture = new Fixture(Item() with { Proposal = proposal, Requests = details });
+        fixture.ReadDetails = _ => Task.FromResult(Ok(details));
+        using var vm = fixture.ViewModel;
         await vm.InitializeAsync();
         vm.SelectedReceipt = receipt;
+        if (status == "approved")
+        {
+            // Müşterisi bilinmeyen dekontta otomatik öneri tek başına yeterli değil.
+            Assert.False(vm.CanConfirm);
+            await vm.SelectCustomerAsync(Guid.Parse(proposal.Id));
+        }
 
         vm.ConfirmLabel.Should().Be(label);
         vm.Requests.Should().ContainSingle().Which.IsSelected.Should().BeTrue();
@@ -408,6 +686,61 @@ public sealed class BankTransferDecisionViewModelTests
         await vm.SearchCustomersAsync();
         vm.SearchNotice.Should().Be("Müşteri araması tamamlanamadı.");
         vm.SearchResults.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, "wpf-customer-purged", "Müşteri silinmiş; başka müşteri seçin")]
+    [InlineData(false, "matching-stopped", "Banka bağlantısı durduruldu")]
+    [InlineData(true, "matching-stopped", "Banka bağlantısı durduruldu")]
+    [InlineData(false, "questions-off", "Havale soruları kapalı")]
+    [InlineData(true, "questions-off", "Havale soruları kapalı")]
+    public async Task MusteriOkumalari_409NedenleriniKorur(bool search, string code, string message)
+    {
+        var other = Customer();
+        var fixture = new Fixture(Item() with { Proposal = Customer(), Candidates = [other], Requests = Details() });
+        using var vm = fixture.ViewModel;
+        await vm.InitializeAsync();
+        var refreshes = 0;
+        vm.RefreshBankStateAsync = () => { refreshes++; return Task.CompletedTask; };
+        using var actions = new BankTransferDecisionActions(vm, () => true,
+            (_, _, _, _) => throw new InvalidOperationException(), (_, _) => Task.CompletedTask);
+        Assert.True(actions.CanConfirm);
+        if (search)
+        {
+            fixture.ReadSearch = _ => Task.FromResult(new BankApiResult<IReadOnlyList<BankCustomerHitDto>>(null, 409, code));
+            vm.SearchText = "aday";
+            await vm.SearchCustomersAsync();
+        }
+        else
+        {
+            fixture.ReadDetails = _ => Task.FromResult(new BankApiResult<BankRequestsDto>(null, 409, code));
+            await vm.SelectCustomerAsync(vm.Proposal!.Id);
+        }
+
+        Assert.False(actions.CanConfirm);
+        Assert.Null(vm.SelectedCustomer);
+        Assert.Empty(vm.Receipts);
+        if (code == "wpf-customer-purged")
+        {
+            Assert.Equal(message, vm.RequestNotice);
+            Assert.Null(vm.Proposal);
+            Assert.False(vm.CanOpenLocalCustomer);
+            Assert.Equal(0, refreshes);
+            fixture.ReadDetails = _ => Task.FromResult(Ok(Details()));
+            await vm.SelectCustomerAsync(Guid.Parse(other.Id));
+            Assert.True(actions.CanConfirm);
+        }
+        else
+        {
+            Assert.Equal(message, vm.DecisionBlockReason);
+            Assert.False(actions.CanInteract);
+            Assert.False(actions.CanDecline);
+            Assert.Null(vm.OpenedItem.Description);
+            await actions.DeclineAsync();
+            await vm.SelectCustomerAsync(Guid.Parse(other.Id));
+            Assert.Equal(search ? 1 : 2, fixture.Reads.Count);
+            Assert.Equal(1, refreshes);
+        }
     }
 
     private sealed record Read(BankStateObservation Scope, Guid TransactionId, Guid CustomerId, CancellationToken Token);

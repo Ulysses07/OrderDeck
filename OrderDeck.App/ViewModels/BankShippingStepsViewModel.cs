@@ -24,6 +24,10 @@ public sealed partial class BankShippingStepsViewModel(
     internal bool NeedsFreshSelection(Guid stepId) => _unmarkedSteps.Contains(stepId);
     internal void MarkSelectionStale(Guid stepId) => _unmarkedSteps.Add(stepId);
 
+    // Doğrulama okumasını bir satış turu iptal etse de kartı ancak yeni liste geri getirebilir.
+    internal void InvalidateUnconfirmedStep(Guid stepId) =>
+        Rows = Rows.Where(row => row.Step.Id != stepId).ToArray();
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasCard), nameof(IsTruncated))]
     private int _pendingCount;
