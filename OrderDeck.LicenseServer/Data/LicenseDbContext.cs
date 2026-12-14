@@ -811,6 +811,8 @@ public class LicenseDbContext : DbContext
         mb.Entity<PaymentRequestRecordOrder>(b =>
         {
             b.HasKey(o => new { o.RecordId, o.OrderId });
+            // Elle gir adaylarının ödeme isteği geçmişi siparişten kayda doğru aranır.
+            b.HasIndex(o => new { o.LicenseId, o.OrderId });
             b.Property(o => o.PriceAtRequest).HasPrecision(18, 2);
         });
 

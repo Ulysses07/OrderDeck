@@ -37,13 +37,22 @@ public partial class ShipmentDirectiveDrawer : UserControl
 
     private void OnHold(object sender, RoutedEventArgs e)
     {
+        if (!_vm.CanHold) return;
         _vm.ChosenDirective = ShipmentDirective.Hold;
         _drawer.Close(true);
     }
 
     private void OnRecipientPays(object sender, RoutedEventArgs e)
     {
+        if (!_vm.CanRecipientPays) return;
         _vm.ChosenDirective = ShipmentDirective.RecipientPays;
+        _drawer.Close(true);
+    }
+
+    private void OnNormal(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.CanNormal) return;
+        _vm.ChosenDirective = ShipmentDirective.Normal;
         _drawer.Close(true);
     }
 }

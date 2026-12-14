@@ -45,6 +45,7 @@
                             <DockPanel>
                                 <Button DockPanel.Dock="Right"
                                         Style="{StaticResource OD.Button.Ghost}"
+                                        IsEnabled="{Binding CanClose}"
                                         Padding="{StaticResource OD.Pad.3}"
                                         Click="OnCloseClick"
                                         ToolTip="Kapat (ESC)">
@@ -64,11 +65,13 @@
                 </Border>
 
                 <DataTemplate.Triggers>
-                    <!-- Alttaki çekmeceler: solar ve tıklama almaz. Üstteki
-                         kapanınca kendiliğinden geri döner. -->
+                    <!-- Alttaki çekmeceler solar, tıklama ve klavye odağı almaz.
+                         Üstteki kapanınca yeniden etkinleşir. -->
                     <DataTrigger Binding="{Binding IsTop}" Value="False">
                         <Setter TargetName="Panel" Property="Opacity" Value="0.35"/>
                         <Setter TargetName="Panel" Property="IsHitTestVisible" Value="False"/>
+                        <Setter TargetName="Panel" Property="IsEnabled" Value="False"/>
+                        <Setter TargetName="Panel" Property="KeyboardNavigation.TabNavigation" Value="None"/>
                     </DataTrigger>
                 </DataTemplate.Triggers>
             </DataTemplate>

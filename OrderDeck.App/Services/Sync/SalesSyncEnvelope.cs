@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Licensing;
 
@@ -92,21 +93,20 @@ public sealed class SalesSyncEnvelope
     /// Bu veritabanının kopya kimliği; eksik ya da bozuksa <c>null</c> (bir kez uyarı — değer düzelip yeniden
     /// bozulursa yeniden). Her okumada veritabanından: geri yükleme kimliği döndürünce bellekte eski kimlik kalmaz.
     /// </summary>
-    public Guid? ReplicaId
+    public Guid? ReplicaId => GetReplicaId(null);
+
+    internal Guid? GetReplicaId(DbWrite? write)
     {
-        get
+        var id = _identity.GetReplicaId(write);
+        if (id is null)
         {
-            var id = _identity.GetReplicaId();
-            if (id is null)
-            {
-                if (Interlocked.Exchange(ref _replicaProblemLogged, 1) == 0)
-                    _log.LogWarning(
-                        "Yerel kopya kimliği (_meta.ReplicaId) eksik ya da bozuk; satış senkronunun v2 istekleri gönderilmiyor");
-                return null;
-            }
-            Interlocked.Exchange(ref _replicaProblemLogged, 0);
-            return id;
+            if (Interlocked.Exchange(ref _replicaProblemLogged, 1) == 0)
+                _log.LogWarning(
+                    "Yerel kopya kimliği (_meta.ReplicaId) eksik ya da bozuk; satış senkronunun v2 istekleri gönderilmiyor");
+            return null;
         }
+        Interlocked.Exchange(ref _replicaProblemLogged, 0);
+        return id;
     }
 
     /// <summary>Görülen kip (§2): yerel <c>Mode = 0</c> ∧ bekleyen satış komutu yok ise 0, aksi hâlde 1.</summary>

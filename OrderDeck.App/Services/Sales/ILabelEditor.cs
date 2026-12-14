@@ -1,6 +1,8 @@
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage;
+using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.Services.Sales;
 
@@ -213,10 +215,51 @@ public sealed record SalesShipmentStepResult(
     string? Warning,
     IReadOnlyList<string> ChangedLabelIds)
 {
+    public SalesCommandStatus? CommandStatus { get; init; }
+
+    public bool AttachApplied { get; init; }
+
+    public bool DirectiveApplied { get; init; }
+
+    /// <summary>Elle gir'de yerel işlem kalıcıdır. Yeni etiket bağlanmadıysa AttachApplied yine false olur.</summary>
+    internal bool LocalCommitted { get; init; }
+
+    internal LocalShipmentRejection? LocalRejection { get; init; }
+
     public static SalesShipmentStepResult Local(ShipmentDecisionContext? threshold) => new(threshold, null, []);
 
     public static SalesShipmentStepResult Skipped(string warning, IReadOnlyList<string>? changed = null) =>
         new(null, warning, changed ?? []);
+}
+
+/// <summary>Yerel hazırlık reddedildi. Hiçbir şey yazılmadı, form açık kalır.</summary>
+internal sealed record LocalShipmentRejection(string Message, (bool IsModeOn, long? ModeSeenAt)? ChangedMode = null);
+
+/// <summary>Seçicide görülen sipariş ve sunucu sürümü. Sürümsüz satır onaylanamaz.</summary>
+public sealed record ManualShipmentCandidate(
+    Label Label, SalesCommandExpected? Expected, string? IneligibleReason,
+    int? MirroredVersion = null, bool? PaidRequest = null);
+
+/// <summary>Seçici açıldığında okunan müşteri, kapsam ve adaylar.</summary>
+public sealed class ManualShipmentSelection(
+    bool isModeOn,
+    string? warning,
+    IReadOnlyList<ManualShipmentCandidate> candidates,
+    string? resolvedCustomerId = null)
+{
+    private int _submitted;
+
+    public bool IsModeOn { get; } = isModeOn;
+    public string? Warning { get; } = warning;
+    public IReadOnlyList<ManualShipmentCandidate> Candidates { get; } = Array.AsReadOnly(candidates.ToArray());
+    public string? ResolvedCustomerId { get; } = resolvedCustomerId;
+
+    internal BankStateObservation? Scope { get; init; }
+    internal bool ModeReadFailed { get; init; }
+    internal long? ModeSeenAt { get; init; }
+    internal bool CanSuggestSelection { get; init; }
+
+    internal bool TrySubmit() => Interlocked.Exchange(ref _submitted, 1) == 0;
 }
 
 /// <summary>Kargo kararının sonucu (§5.3 "Eşik çekmecesi kararı").</summary>
@@ -241,6 +284,39 @@ public sealed record SalesShipmentDecisionResult(
 /// </summary>
 public interface IShipmentEditor
 {
+    /// <summary>Formun gösterdiği yerel kip ve dönem. Yerel düzenleyici her zaman kapalı kiptedir.</summary>
+    (bool IsModeOn, long? ModeSeenAt) GetManualShipmentMode() => (false, null);
+
+    ManualShipmentSelection GetManualShipmentCandidates(string customerId) => new(false, null, []);
+
+    Task<ManualShipmentSelection> VerifyManualShipmentCandidatesAsync(ManualShipmentSelection selection,
+        CancellationToken ct = default) => Task.FromResult(selection);
+
+    /// <summary>Bağlama için verilirse <paramref name="attachmentIsCurrent"/> form, kişi ve ücreti
+    /// birlikte doğrular. Aksi halde ve sonraki yönergede <paramref name="intentIsCurrent"/> kullanılır.</summary>
+    Task<SalesShipmentStepResult> RunSelectedManualShipmentAsync(
+        string customerId, ShipmentDirective directive, ManualShipmentSelection selection,
+        IReadOnlyList<SalesCommandExpected> expected, CancellationToken ct = default, Func<bool>? intentIsCurrent = null,
+        Func<bool>? attachmentIsCurrent = null) =>
+        Task.FromResult(SalesShipmentStepResult.Skipped(SalesCommandMessages.NotReady));
+
+    bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection) => false;
+
+    bool IsManualShipmentSelectionCurrent(string customerId, ManualShipmentSelection selection, DbWrite write) => false;
+
+    Task<SalesShipmentDecisionResult> DecideSelectedManualShipmentAsync(
+        string customerId, ManualShipmentSelection selection, Shipment shownShipment,
+        ShipmentDecision decision, CancellationToken ct = default, Func<bool>? intentIsCurrent = null) =>
+        Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.NotReady, []));
+
+    Task<SalesShipmentStepResult> RunLocalManualShipmentAsync(
+        string customerId, ShipmentDirective directive, long? modeSeenAt, CancellationToken ct = default) =>
+        RunDekontShipmentStepAsync(customerId, directive, ct);
+
+    Task<SalesShipmentDecisionResult> DecideLocalManualShipmentAsync(
+        string shipmentId, ShipmentDecision decision, CancellationToken ct = default) =>
+        DecideShipmentAsync(shipmentId, decision, ct);
+
     /// <summary>
     /// Gelen Ödemeler kaydında (2026-10-19'a kadar dekont kaydı; artık Payment yazılmaz) müşterinin bağlanmamış
     /// etiketlerini açık dosyasına bağlar ve yönergeyi uygular: Hold ve RecipientPays kararı çekmecesiz verilir,

@@ -33,11 +33,8 @@ public sealed class ReplicaIdentityRepository
     }
 
     /// <summary>Bu veritabanının kopya kimliği; eksik ya da bozuksa <c>null</c>.</summary>
-    public Guid? GetReplicaId()
-    {
-        using var conn = _factory.Open();
-        return Parse(conn.ExecuteScalar<string?>("SELECT ReplicaId FROM _meta WHERE Id = 1"));
-    }
+    public Guid? GetReplicaId(DbWrite? write = null) =>
+        Parse(_factory.ExecuteScalar<string?>(write, "SELECT ReplicaId FROM _meta WHERE Id = 1"));
 
     /// <summary>Sunucuya henüz bildirilmemiş önceki kimlik (§8.7); yoksa ya da bozuksa <c>null</c>.</summary>
     public Guid? GetPendingPreviousReplicaId()

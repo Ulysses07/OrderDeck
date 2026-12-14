@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Text;
 using Dapper;
+using Microsoft.Data.Sqlite;
 using OrderDeck.Core.Customers;
 
 namespace OrderDeck.Core.Storage.Repositories;
@@ -165,12 +167,55 @@ public sealed class CustomerRepository
 
     /// <summary>Kargo PR F: vendor "Alıcı Ödemeli" seçince true,
     /// sevkıyat tamamlanınca (gelecek future PR) false.</summary>
-    public void SetRecipientPaysActive(string customerId, bool active)
+    public void SetRecipientPaysActive(string customerId, bool active, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        conn.Execute(
+        _factory.Execute(write,
             "UPDATE Customer SET RecipientPaysActive=@active WHERE Id = " + CustomerIdSql.Resolve("@customerId"),
             new { customerId, active = active ? 1 : 0 });
+    }
+
+    /// <summary>Yazma kilidi altında kapsamı denetler. Kapsamın yerel okumaları verilen işlemle yapılır.
+    /// Beklenen asıl kayıt ve silinmemişlik aynı UPDATE içinde sınanır.</summary>
+    public bool TrySetRecipientPaysActiveIfPresent(string customerId, string expectedResolvedId, bool active,
+        Func<DbWrite, bool> isScopeCurrent)
+    {
+        using var write = DbWrite.Begin(_factory);
+        if (!isScopeCurrent(write)) return false;
+
+        var updated = write.Connection.Execute(
+            "UPDATE Customer SET RecipientPaysActive = @active WHERE PurgedAt IS NULL AND Id = @expectedResolvedId AND Id = "
+            + CustomerIdSql.Resolve("@customerId"),
+            new { customerId, expectedResolvedId, active = active ? 1 : 0 }, write.Transaction);
+        if (updated == 0) return false;
+
+        write.Commit();
+        return true;
+    }
+
+    /// <summary>Onaylanan üyeler, alıcı ödemeli tercihleri ve varsa banka kapsamı yazma kilidi altında
+    /// hâlâ geçerliyse kişinin silinmemiş üyelerindeki açık işaretleri temizler.</summary>
+    public bool TryClearRecipientPaysForPerson(string customerId, IReadOnlyCollection<PaymentPersonMember> expectedMembers,
+        Func<DbWrite, bool>? isScopeCurrent = null)
+    {
+        // Aynı işaret daha yeni bir karar olabilir. Telefon gibi ilgisiz alanlar ve üye sırası onayı bozmaz.
+        static (string Id, bool Purged, bool Active, long? ChangedAt) Snapshot(PaymentPersonMember member) =>
+            (member.Id, member.Purged, member.RecipientPaysActive, member.RecipientPaysChangedAt);
+
+        using var write = DbWrite.Begin(_factory);
+        var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+        if (isScopeCurrent?.Invoke(write) == false || person.Members.Count == 0 ||
+            person.Members.Count != expectedMembers.Count ||
+            !person.Members.Select(Snapshot).ToHashSet().SetEquals(expectedMembers.Select(Snapshot)))
+            return false;
+
+        // Tekil yazım gibi yalnız bayrak kolonunu değiştirir. 045'in tetikleyicileri
+        // değişen üyeye damga ve yeni SyncSeq verir.
+        write.Connection.Execute(
+            "UPDATE Customer SET RecipientPaysActive = 0 WHERE Id = @Id AND PurgedAt IS NULL AND RecipientPaysActive <> 0",
+            person.Members.Where(m => !m.Purged && m.RecipientPaysActive).Select(m => new { m.Id }),
+            write.Transaction);
+        write.Commit();
+        return true;
     }
 
     /// <summary>
@@ -298,8 +343,10 @@ public sealed class CustomerRepository
     /// <summary>U12: taşınmış (yerel yeniden anahtarlamayla silinmiş) Id'nin güncel karşılığı;
     /// taşınmamışsa — ya da hiç yoksa — kendisi. Önbellekte Id tutanlar (çekiliş önceki
     /// kazananları) ve ödeme akışının girişi (C9) kullanır.</summary>
-    public string ResolveId(string customerId)
-        => _factory.ExecuteScalar<string>(null, "SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
+    public string ResolveId(string customerId) => ResolveId(customerId, null);
+
+    public string ResolveId(string customerId, DbWrite? write)
+        => _factory.ExecuteScalar<string>(write, "SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
 
     /// <summary><see cref="ResolveIds"/>'in tek sorgudaki Id sayısı: SQLite'ın parametre sınırının
     /// (eski derlemelerde 999) altında.</summary>
@@ -632,11 +679,34 @@ public sealed class CustomerRepository
     /// kuralı sırasıyla — tek okuma (<see cref="PaymentPersonSql"/>; işlem içi doğrulamayla aynı tanım).
     /// Satır yoksa üyesiz kişi döner; çağıran (ödeme akışı) bunu bilinen satıra düşürür.
     /// </summary>
-    public PaymentPerson GetPaymentPerson(string customerId)
+    public PaymentPerson GetPaymentPerson(string customerId) => GetPaymentPerson(customerId, null);
+
+    public PaymentPerson GetPaymentPerson(string customerId, DbWrite? write)
+    {
+        if (write is not null) return ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+
+        using var conn = _factory.Open();
+        return ReadPaymentPerson(conn, null, customerId);
+    }
+
+    /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
+    /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
+    public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)
     {
         using var conn = _factory.Open();
-        var id = conn.ExecuteScalar<string>("SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId })!;
-        return new PaymentPerson(id, PaymentPersonSql.ReadMembers(conn, null, id));
+        // SQLite'ta salt okuma için yazma kilidi alma.
+        using var tx = conn is SqliteConnection sqlite ? sqlite.BeginTransaction(deferred: true) : conn.BeginTransaction();
+        var person = ReadPaymentPerson(conn, tx, customerId);
+        var members = conn.Query<Row>("SELECT * FROM Customer WHERE Id IN @ids ORDER BY Platform",
+            new { ids = person.MemberIds }, tx).Select(Map).ToList();
+        tx.Commit();
+        return (person, members);
+    }
+
+    private static PaymentPerson ReadPaymentPerson(IDbConnection conn, IDbTransaction? tx, string customerId)
+    {
+        var id = conn.ExecuteScalar<string>("SELECT " + CustomerIdSql.Resolve("@id"), new { id = customerId }, tx)!;
+        return new PaymentPerson(id, PaymentPersonSql.ReadMembers(conn, tx, id));
     }
 
     /// <summary>Bir grubun tüm üyelerini gruptan ayırır (GroupId = NULL). Yanlış

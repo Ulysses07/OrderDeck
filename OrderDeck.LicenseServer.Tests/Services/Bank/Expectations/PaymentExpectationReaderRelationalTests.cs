@@ -508,8 +508,9 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
             p.Tokens[c2.UnitKey].Should().Equal(p.Tokens[c1.UnitKey]);
 
             p.Closed.Should().Equal(
-                new ReversibleAllocation(_r1Allocation, _a, PaymentAllocationKind.Payment, 380m),
-                new ReversibleAllocation(_r2Allocation, _g, PaymentAllocationKind.Payment, 80m));
+                new ReversibleAllocation(_r1Allocation, _a, PaymentAllocationKind.Payment, 380m, s1, T(1)),
+                new ReversibleAllocation(_r2Allocation, _g, PaymentAllocationKind.Payment, 80m,
+                    $"{PaymentRequestRules.SessionScopePrefix}{_s2.ToString("N").ToUpperInvariant()}", T(2.5)));
 
             actual.ScopeOfA.Should().Equal(new RecordToken(_a, 2));
             actual.ScopeOfGAndC2.Should().Equal(new RecordToken(_b, 1), new RecordToken(_c1, 1), new RecordToken(_c2, 1));

@@ -2644,6 +2644,8 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.HasKey("RecordId", "OrderId");
 
+                    b.HasIndex("LicenseId", "OrderId");
+
                     b.ToTable("PaymentRequestRecordOrders");
                 });
 

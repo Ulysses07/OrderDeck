@@ -50,7 +50,7 @@
             <Run Text="Müşteri "/>
             <Run Text="{Binding CustomerDisplay, Mode=OneWay}" FontWeight="Bold"
                  Foreground="{StaticResource OD.Brush.Text}"/>
-            <Run Text=" toplam alımı ile ücretsiz kargo eşiğini aştı. Bekleyen tüm etiketleri tek koliyle kargolansın mı?"/>
+            <Run Text="{Binding Description, Mode=OneWay}"/>
         </TextBlock>
 
         <Border Grid.Row="2"
@@ -68,6 +68,8 @@
                 <Grid.RowDefinitions>
                     <RowDefinition/>
                     <RowDefinition/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
                 <Grid.Resources>
                     <Style TargetType="TextBlock">
@@ -91,16 +93,26 @@
                            FontFamily="{StaticResource OD.Font.Mono}"
                            Foreground="{StaticResource OD.Brush.Text}"
                            Text="{Binding ThresholdText}"/>
+                <TextBlock Grid.Row="2" Text="Dosya tutarı"
+                           Visibility="{Binding IsBankDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ShipmentText}" HorizontalAlignment="Right"
+                           Visibility="{Binding IsBankDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Grid.Row="3" Text="Lisans kargo ücreti"
+                           Visibility="{Binding IsBankDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding FeeText}" HorizontalAlignment="Right"
+                           Visibility="{Binding IsBankDecision, Converter={StaticResource BoolToVisibleConverter}}"/>
             </Grid>
         </Border>
 
         <StackPanel Grid.Row="3" Margin="{StaticResource OD.Pad.Top5}">
             <Button Content="Evet, Kargolansın"
                     Style="{StaticResource OD.Button.Primary}"
+                    Visibility="{Binding CanShipNow, Converter={StaticResource BoolToVisibleConverter}}"
                     Click="OnShipNow"
                     ToolTip="Bekleyen tüm etiketler tek kargoda çıksın; müşteriye 'kazandınız' bildirimi gönderilir."/>
             <Button Content="Beklemeye Devam"
                     Style="{StaticResource OD.Button.Secondary}"
+                    Visibility="{Binding CanHold, Converter={StaticResource BoolToVisibleConverter}}"
                     Margin="{StaticResource OD.Pad.Top5}"
                     Click="OnHold"
                     ToolTip="Kargo bekleyen siparişler arasında kalmaya devam etsin; sonraki gelen ödemede tekrar sorulur."/>

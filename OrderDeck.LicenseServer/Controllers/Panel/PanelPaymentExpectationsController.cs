@@ -36,6 +36,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/payment-expectations")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
+[TypeFilter(typeof(PanelBankLicenseScopeFilter), Arguments = new object[] { true })]
 public sealed class PanelPaymentExpectationsController(BankPaymentDecisionService decisions) : ControllerBase
 {
     /// <summary>Tek tahsisin geri alınması (sınıf özeti): gövde bağlaması (çerçeve), sahip, <c>requestId</c>, servis; hâl kapısı
@@ -53,7 +54,8 @@ public sealed class PanelPaymentExpectationsController(BankPaymentDecisionServic
             return Problem(title: "invalid-request", detail: "requestId gerekli.", statusCode: StatusCodes.Status400BadRequest);
 
         var reply = await decisions.ReverseAllocationAsync(User.GetTenantCustomerId(), id, key,
-            BankActor.From(User, Request.Headers.UserAgent.ToString()), ct);
+            BankActor.From(User, Request.Headers.UserAgent.ToString()), ct,
+            expectedLicenseId: PanelBankLicenseScopeFilter.VerifiedLicenseId(HttpContext));
         return reply.Kind switch
         {
             AllocationReverseKind.Ok => Ok(new AllocationReverseResultDto(reply.AllocationId!.Value, reply.ReversedAt!.Value)),

@@ -364,19 +364,20 @@ public sealed class SalesCommandScope
     /// </summary>
     public async Task<IReadOnlyList<Order>> LoadAttachCandidatesAsync(string customerId, CancellationToken ct)
     {
-        var licenseId = LicenseId;
-        var caller = ReplicaId;
-        var sessions = _db.StreamSessions;
-        var candidates = await _db.Orders
-            .Where(o => o.LicenseId == licenseId && o.CustomerId == customerId
-                        && o.ShipmentId == null && o.CancelledAt == null && !o.IsTentativeBackup
-                        && o.OriginReplicaId != null && o.SessionId != null
-                        && sessions.Any(s => s.LicenseId == licenseId && s.Id == o.SessionId
-                                             && (s.ReleasedAt != null || s.OwnerReplicaId == caller)))
-            .ToListAsync(ct);
+        var candidates = await AttachCandidates(_db, LicenseId, ReplicaId, customerId).ToListAsync(ct);
         foreach (var order in candidates) Track(order);
         return candidates.OrderBy(o => o.Id).ToList();
     }
+
+    /// <summary>Bağlama ve salt okunur Elle gir aday ucu için ortak süzgeç.</summary>
+    internal static IQueryable<Order> AttachCandidates(LicenseDbContext db, Guid licenseId, Guid replicaId, string customerId) =>
+        UnattachedOrders(db, licenseId).Where(o => o.CustomerId == customerId
+            && o.OriginReplicaId != null && o.SessionId != null
+            && db.StreamSessions.Any(s => s.LicenseId == licenseId && s.Id == o.SessionId
+                                          && (s.ReleasedAt != null || s.OwnerReplicaId == replicaId)));
+
+    internal static IQueryable<Order> UnattachedOrders(LicenseDbContext db, Guid licenseId) =>
+        db.Orders.Where(o => o.LicenseId == licenseId && o.ShipmentId == null && o.CancelledAt == null && !o.IsTentativeBackup);
 
     /// <summary>
     /// Verilen dosyalara bağlı siparişleri İZLEYEREK yükler (yayınından bağımsız: kargo bağı her oturum hâlinde

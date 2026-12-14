@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using OrderDeck.Licensing.Api.Models;
@@ -145,6 +147,137 @@ public sealed class ShipmentCommandServerRulesTests : IDisposable
         tooMany.Problem!.Code.Should().Be(SalesCommandProblemCodes.TooManyCandidates);
         tooMany.Problem.Count.Should().Be(2);
         tooMany.Problem.Max.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Isaretli_alt_kume_yalniz_secili_siparisi_baglar_isaretsiz_yuk_tam_kume_ister()
+    {
+        var customer = Guid.NewGuid().ToString("N");
+        var session = Session(released: true);
+        var selected = Order(session, customer, 10m, origin: _otherPc);
+        var other = Order(session, customer, 20m, origin: _otherPc);
+        var proposed = Guid.NewGuid();
+        var payload = new SalesAttachShipmentPayload(customer, proposed);
+
+        using var legacyWire = JsonDocument.Parse(payload.ToWireJson());
+        legacyWire.RootElement.TryGetProperty("subset", out _).Should().BeFalse();
+        var fullSet = await SendAsync(payload, [V(selected)]);
+        fullSet.Problem!.Code.Should().Be(SalesCommandProblemCodes.Stale);
+
+        Server.MutateOrder(other, o => o with { Price = 30m });
+        var later = Order(session, customer, 40m, origin: _otherPc);
+        var subset = await SendAsync(payload with { Subset = true }, [V(selected)]);
+
+        subset.Response!.Result.ShipmentId.Should().Be(proposed);
+        subset.Response.Result.Changed.Should().Equal(selected);
+        subset.Response.Result.Pool.Should().Be(10m);
+        Server.Order(other)!.Row.ShipmentId.Should().BeNull();
+        Server.Order(later)!.Row.ShipmentId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Ilan_edilmeyen_aday_ucunda_hazir_yanittan_sonraki_POST_beklenmeyen_istektir()
+    {
+        Server.SupportsShipmentSubset = true;
+        Server.SetReplicaLastSeen(Me, T0);
+        Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new { orders = Array.Empty<object>() }));
+        using var client = new HttpClient(Server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
+        var path = $"/api/v1/licenses/{Server.LicenseId:D}/sales/manual-shipment-candidates";
+        var body = new { replicaId = Me, customerId = Guid.NewGuid().ToString("N") };
+
+        using var scripted = await client.PostAsJsonAsync(path, body);
+        scripted.StatusCode.Should().Be(HttpStatusCode.OK);
+        Server.Faults.Should().BeEmpty();
+        var first = Server.ManualCandidateCalls.Should().ContainSingle().Which;
+        first.ReplicaId.Should().Be(Me);
+        first.CustomerId.Should().Be(body.customerId);
+
+        using var unexpected = await client.PostAsJsonAsync(path, body);
+        unexpected.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        Server.ManualCandidateCalls.Should().Equal(first, first);
+        Server.Faults.Should().ContainSingle().Which.Should().Contain("beklenmeyen istek");
+    }
+
+    [Fact]
+    public async Task Aday_kaniti_lisans_kopya_ve_musteri_ister_guncel_surumu_doner()
+    {
+        Server.SupportsManualShipmentCandidateProof = true;
+        Server.SetReplicaLastSeen(Me, T0);
+        var customer = Guid.NewGuid().ToString("N");
+        var session = Session(released: true);
+        var candidate = Order(session, customer, 100m, _otherPc);
+        Order(session, Guid.NewGuid().ToString("N"), 100m, _otherPc);
+        Order(Session(released: false), customer, 100m, _otherPc);
+        Server.MutateOrder(candidate, o => o with { Price = 110m });
+        using var client = new HttpClient(Server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
+        Task<HttpResponseMessage> ReadAsync(Guid license, object body) =>
+            client.PostAsJsonAsync($"/api/v1/licenses/{license:D}/sales/manual-shipment-candidates", body);
+
+        using var missing = await ReadAsync(Server.LicenseId, new { customerId = customer });
+        missing.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        using var empty = await ReadAsync(Server.LicenseId, new { replicaId = Me, customerId = " " });
+        empty.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        using var unknown = await ReadAsync(Server.LicenseId, new { replicaId = Guid.NewGuid(), customerId = customer });
+        unknown.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        var valid = new { replicaId = Me, customerId = customer };
+        using var other = await ReadAsync(Server.SecondLicenseId, valid);
+        other.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        using var response = await ReadAsync(Server.LicenseId, valid);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var proof = await response.Content.ReadFromJsonAsync<ManualShipmentCandidatesDto>();
+        proof!.Orders.Should().Equal(new ManualShipmentCandidateDto(candidate, Server.Order(candidate)!.Version, session, false));
+        Server.ManualCandidateCalls.Should().HaveCount(5);
+        Server.ReplicaRow(Server.LicenseId, Me)!.LastSeenAt.Should().Be(T0);
+        Server.CommandCalls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Attach_BirlestirilmisMusteri_GercekVeSahteAyniAdaylar()
+    {
+        var canonical = Guid.NewGuid();
+        var alias = Guid.NewGuid();
+        Server.SeedCustomer(canonical, "tiktok", $"asil_{Guid.NewGuid():N}", null);
+        Server.SeedCustomer(alias, "tiktok", $"kopya_{Guid.NewGuid():N}", null, mergedInto: canonical);
+        var customer = canonical.ToString("N");
+        var copy = alias.ToString("N");
+        var session = Session(released: true);
+        var order = Order(session, customer, 100m, _otherPc);
+        var leftover = Order(session, copy, 100m, _otherPc);
+        var oldFile = File(copy, "held", 100m, createdOffset: 10, derived: true);
+        Order(session, copy, 100m, _otherPc, shipment: oldFile);
+
+        var stale = await SendAsync(new SalesAttachShipmentPayload(customer, Guid.NewGuid(), Subset: true), [V(leftover)]);
+        stale.StatusCode.Should().Be(409);
+        stale.Problem!.Code.Should().Be(SalesCommandProblemCodes.Stale);
+        stale.Problem.Candidates.Should().Equal(V(order));
+
+        var proposed = Guid.NewGuid();
+        var applied = await SendAsync(new SalesAttachShipmentPayload(copy, proposed, Subset: true), [V(order)]);
+        applied.StatusCode.Should().Be(200);
+        applied.Response!.Result.ShipmentId.Should().Be(proposed);
+        applied.Response.Result.Pool.Should().Be(100m);
+        Server.Order(leftover)!.Row.ShipmentId.Should().BeNull();
+        Server.Order(order)!.Row.ShipmentId.Should().Be(proposed);
+    }
+
+    [Fact]
+    public async Task Isaretli_bos_expected_aday_varken_stale_aday_yokken_unchanged()
+    {
+        var customer = Guid.NewGuid().ToString("N");
+        var proposed = Guid.NewGuid();
+        var payload = new SalesAttachShipmentPayload(customer, proposed, Subset: true);
+
+        var unchanged = await SendAsync(payload, []);
+        unchanged.Response!.Status.Should().Be(SalesCommandResponse.StatusUnchanged);
+        unchanged.Response.Result.ShipmentId.Should().BeNull();
+
+        var candidate = Order(Session(released: true), customer, 10m, origin: _otherPc);
+        var stale = await SendAsync(payload, []);
+
+        stale.Problem!.Code.Should().Be(SalesCommandProblemCodes.Stale);
+        stale.Problem.Candidates.Should().Equal(V(candidate));
+        Server.Order(candidate)!.Row.ShipmentId.Should().BeNull();
+        Server.Shipment(proposed).Should().BeNull();
     }
 
     [Fact]

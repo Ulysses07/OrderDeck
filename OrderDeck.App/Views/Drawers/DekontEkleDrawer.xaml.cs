@@ -1,5 +1,8 @@
+using System.ComponentModel;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
 
@@ -20,23 +23,62 @@ public partial class DekontEkleDrawer : UserControl
 {
     private readonly Drawer _drawer;
     private readonly DekontEkleViewModel _vm;
+    private readonly Func<bool>? _isTabSelected;
 
-    public DekontEkleDrawer(Drawer drawer, DekontEkleViewModel vm)
+    public DekontEkleDrawer(Drawer drawer, DekontEkleViewModel vm, Func<bool>? isTabSelected = null)
     {
         InitializeComponent();
         _drawer = drawer;
         _vm = vm;
+        _isTabSelected = isTabSelected;
         DataContext = vm;
+        _drawer.CanClose = vm.CanEdit;
+        _vm.PropertyChanged += OnFormChanged;
+        _drawer.Closed += OnClosed;
     }
 
-    private void OnCancel(object sender, RoutedEventArgs e) => _drawer.Close(false);
+    private void OnFormChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(DekontEkleViewModel.CanEdit))
+            _drawer.CanClose = _vm.CanEdit;
+    }
+
+    private void OnClosed(Drawer drawer)
+    {
+        drawer.Closed -= OnClosed;
+        _vm.PropertyChanged -= OnFormChanged;
+        // Yığın zorunlu kapansa da gönderilmiş yönerge aynı hesap ve müşteri için tamamlansın.
+        if (_vm.CanEdit) _vm.InvalidateManualShipment();
+    }
+
+    private bool IsCurrentForm => !_drawer.Completion.IsCompleted && _isTabSelected?.Invoke() != false;
+
+    private void OnCancel(object sender, RoutedEventArgs e)
+    {
+        if (_drawer.IsTop && IsCurrentForm) _drawer.Close(false);
+    }
 
     private async void OnSave(object sender, RoutedEventArgs e)
     {
+        if (!_drawer.IsTop || !IsCurrentForm) return;
         // false: doğrulama hatası (ErrorMessage bağlı) ya da operatör kargo
         // yönergesinden vazgeçti — çekmece açık kalsın, form düzeltilebilsin.
         // Zincir zaten sürüyorsa (çift tıklama) da false: kapatmayı ilk
         // tıklamanın zinciri yapar.
-        if (await _vm.SaveAsync()) _drawer.Close(true);
+        var revision = _vm.FormRevision;
+        if (await _vm.SaveAsync())
+        {
+            if (IsCurrentForm && revision == _vm.FormRevision) _drawer.Finish(true);
+            return;
+        }
+
+        if (_vm.ErrorMessage is null) return;
+
+        // Bildirimden önce hata metninin ve görünürlüğünün bağlardan güncellenmesini bekle.
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (_drawer.IsTop && IsCurrentForm && SaveError.IsVisible)
+                UIElementAutomationPeer.CreatePeerForElement(SaveError)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }, DispatcherPriority.Loaded);
     }
 }

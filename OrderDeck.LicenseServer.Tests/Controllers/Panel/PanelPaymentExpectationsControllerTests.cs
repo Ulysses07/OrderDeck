@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -34,6 +35,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiFactory>
 {
     private const string Route = "/api/panel/payment-expectations";
+    private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
     private const string TransfersRoute = "/api/panel/bank-transfers";
     private const string WpfUserAgent = "OrderDeck-WPF/0.9.14";
     private const string Platform = "instagram";
@@ -51,8 +53,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
     /// Guid. Bağlanamayan gövde (Guid olmayan <c>requestId</c>) eyleme ulaşmaz: personel de <c>owner-only</c> değil,
     /// <c>[ApiController]</c>'ın 400 <c>ValidationProblem</c>'ını alır (koruma). Reddedilen istek hiçbir şey yazmaz (tahsis, kayıt
     /// jetonu, olay); sahip 200 alır.</summary>
-    [Fact]
-    public async Task Tahsis_geri_almasi_yalniz_sahip_personel_403()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tahsis_geri_almasi_yalniz_sahip_personel_403(bool? matchingHeader)
     {
         var tenant = await TenantAsync();
         var license = await AddLicenseAsync(tenant.CustomerId);
@@ -61,6 +66,13 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var (record, _, allocation) = await ReceiptAllocationAsync(tenant, license, customer, 300m, DateTimeOffset.UtcNow.AddHours(-1));
         var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
+        if (matchingHeader is bool matches)
+        {
+            var header = (matches ? license : Guid.NewGuid()).ToString();
+            staff.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+            stock.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+            tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, header);
+        }
 
         var denied = await ExpectProblemAsync(await ReverseRawAsync(staff, allocation.Id, ReverseBody()),
             HttpStatusCode.Forbidden, "owner-only", "personel");
@@ -75,6 +87,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
                 $"personel de owner-only değil, [ApiController]'ın ValidationProblem'ını alır: {unboundJson}");
         await ExpectProblemAsync(await ReverseRawAsync(stock, allocation.Id, ReverseBody()), HttpStatusCode.Forbidden,
             "stock-staff-forbidden", "stok personeli");
+        if (matchingHeader == false)
+        {
+            (await ReverseRawAsync(tenant.Client, allocation.Id, ReverseBody())).StatusCode.Should().Be(HttpStatusCode.NotFound);
+            tenant.Client.DefaultRequestHeaders.Remove(BankLicenseHeader);
+        }
         foreach (var (why, body) in new (string, object)[]
                  {
                      ("requestId yok", new { }),
@@ -90,6 +107,54 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
         reversed.AllocationId.Should().Be(allocation.Id);
         (await AllocationAsync(allocation.Id)).ReversedAt.Should().Be(reversed.ReversedAt, "sahip geri alır");
+    }
+
+    [Theory]
+    [InlineData("application/json", HttpStatusCode.BadRequest)]
+    [InlineData("text/plain", HttpStatusCode.UnsupportedMediaType)]
+    public async Task Tahsis_Wpf_kapsami_model_baglamasindan_once(string contentType, HttpStatusCode bindingStatus)
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        var url = $"{Route}/allocations/{Guid.NewGuid()}/reverse";
+        foreach (var (header, expected) in new (Guid?, HttpStatusCode)[]
+                 { (null, bindingStatus), (license, bindingStatus), (Guid.NewGuid(), HttpStatusCode.NotFound) })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent("{", Encoding.UTF8, contentType),
+            };
+            if (header is { } id) request.Headers.Add(BankLicenseHeader, id.ToString());
+
+            using var response = await tenant.Client.SendAsync(request);
+            response.StatusCode.Should().Be(expected);
+        }
+    }
+
+    [Fact]
+    public async Task Tahsisin_lisansi_baslikla_uyusmazsa_yazim_yok()
+    {
+        var tenant = await TenantAsync();
+        var now = DateTimeOffset.UtcNow;
+        var panel = await AddLicenseAsync(tenant.CustomerId, issuedAt: now.AddDays(-2));
+        var other = await AddLicenseAsync(tenant.CustomerId, issuedAt: now.AddDays(-1));
+        var customer = await AddCustomerAsync(other);
+        var record = await AddLeaseInNewStreamAsync(other, customer, 300m, now.AddHours(-4));
+        var payment = await AddApprovedPaymentAsync(other, customer, 300m, PaymentSource.Receipt, PaymentApprovalSource.ReceiptHuman);
+        var allocation = await SeedAllocationAsync(other, payment, record, 300m);
+        var version = await VersionAsync(record);
+        var request = ReverseBody();
+        tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, panel.ToString());
+
+        (await ReverseRawAsync(tenant.Client, allocation, request, WpfUserAgent)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        (await AllocationAsync(allocation)).ReversedAt.Should().BeNull();
+        (await VersionAsync(record)).Should().Be(version);
+        (await ReversalEventsAsync(other)).Should().BeEmpty();
+        (await ReversalEventsAsync(panel)).Should().BeEmpty();
+
+        tenant.Client.DefaultRequestHeaders.Remove(BankLicenseHeader);
+        (await ReverseOkAsync(tenant.Client, allocation, request)).AllocationId.Should().Be(allocation);
     }
 
     /// <summary>Bankadan onaylanmış ödemenin tahsisi 409 <c>use-bank-revert</c> (tasarım §6: "kargo adımı ve fazla ona bağlıdır",
@@ -169,9 +234,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var before = await RequestsAsync(tenant.Client, tx.Id, customer);
         before.Rows.Should().ContainSingle(r => r.RecordId == record).Which.Should().BeEquivalentTo(
             new { Remaining = 0m, PaidLooking = true, Selected = false }, "ön koşul: dekont kaydı kapattı");
-        before.Allocations.Should().Equal(new BankAllocationRowDto(allocation.Id, record, "payment", 300m));
+        before.Allocations.Should().Equal(new BankAllocationRowDto(allocation.Id, record, "payment", 300m,
+            before.Rows.Single(r => r.RecordId == record).ScopeKey, now.AddHours(-3)));
         var requestId = Guid.NewGuid();
 
+        tenant.Client.DefaultRequestHeaders.Add(BankLicenseHeader, license.ToString());
         var reversed = await ReverseOkAsync(tenant.Client, allocation.Id, ReverseBody(requestId), WpfUserAgent);
 
         reversed.AllocationId.Should().Be(allocation.Id);
@@ -337,9 +404,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
         var requests = await RequestsAsync(tenant.Client, tx.Id, customer);
 
+        var scopes = await WithDbAsync(db => db.PaymentRequestRecords.AsNoTracking()
+            .Where(r => r.Id == bound || r.Id == listed).ToDictionaryAsync(r => r.Id, r => r.ScopeKey));
         requests.Allocations.Should().Equal(
-            new BankAllocationRowDto(boundAllocation.Id, bound, "payment", 300m),
-            new BankAllocationRowDto(listedAllocation.Id, listed, "payment", 200m));
+            new BankAllocationRowDto(boundAllocation.Id, bound, "payment", 300m, scopes[bound], now.AddHours(-5)),
+            new BankAllocationRowDto(listedAllocation.Id, listed, "payment", 200m, scopes[listed], now.AddHours(-4)));
         requests.Rows.Should().ContainSingle(r => r.RecordId == listed).Which.Should().BeEquivalentTo(
             new { Remaining = 0m, PaidLooking = true, Selected = false }, "bağsız siparişiyle listede kalır");
         requests.Rows.Should().NotContain(r => r.RecordId == bound, "siparişleri bağlı kapanmış istek listelenmez");
@@ -347,7 +416,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         var raw = await tenant.Client.GetAsync($"{TransfersRoute}/{tx.Id}/requests?wpfCustomerId={customer:N}");
         using (var doc = JsonDocument.Parse(await raw.Content.ReadAsStringAsync()))
             doc.RootElement.GetProperty("allocations")[0].EnumerateObject().Select(p => p.Name)
-                .Should().Equal("id", "recordId", "kind", "amount");
+                .Should().Equal("id", "recordId", "kind", "amount", "scopeKey", "requestedAt");
 
         var list = await tenant.Client.GetFromJsonAsync<BankTransferPage>($"{TransfersRoute}?state=awaiting");
         list!.Items.Should().ContainSingle(i => i.Id == tx.Id).Which.Requests!.Allocations.Should().Equal(requests.Allocations,
@@ -404,7 +473,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
     /// <summary>Kiracının banka lisansı (kaydeder): eşleştirmeye açık bağlantı. Bayrak açıksa (varsayılan) <c>enabled</c>'dır (soru
     /// bayrağı, <c>Since</c> üç gün önce); <paramref name="flag"/> yanlışsa bayrağı hiç açılmamış prod lisansı (<c>Since</c>'siz,
     /// <c>off</c>).</summary>
-    private async Task<Guid> AddLicenseAsync(Guid customerId, bool flag = true)
+    private async Task<Guid> AddLicenseAsync(Guid customerId, bool flag = true, DateTimeOffset? issuedAt = null)
     {
         var now = DateTimeOffset.UtcNow;
         var id = Guid.NewGuid();
@@ -413,7 +482,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
             db.Licenses.Add(new License
             {
                 Id = id, CustomerId = customerId, LicenseKey = $"LDK-TAHSIS-{Guid.NewGuid():N}", SkuCode = "STD",
-                ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = flag,
+                ActivationSlots = 1, IssuedAt = issuedAt ?? now, ExpiresAt = now.AddDays(30), BankQuestionsEnabled = flag,
                 BankQuestionsSince = flag ? now.AddDays(-3) : null,
             });
             db.ObifinConnections.Add(new ObifinConnection

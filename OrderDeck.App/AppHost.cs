@@ -451,37 +451,7 @@ public sealed class AppHost : IDisposable
             sp.GetRequiredService<EncryptedStore>(), AppPaths.AuthFile));
         services.AddSingleton(sp => new LicenseStateStore(
             sp.GetRequiredService<EncryptedStore>(), AppPaths.LicenseFile));
-        // Token state lives on a singleton LicenseTokenStore so SetAuthToken
-        // on the LicenseApiClient points at the same volatile token field
-        // every transient handler observes. The handler itself is transient
-        // because HttpClientFactory's HttpMessageHandlerBuilder rejects
-        // re-used DelegatingHandler instances ("InnerHandler must be null")
-        // — re-opening the Settings dialog used to crash here.
-        services.AddSingleton<OrderDeck.Licensing.Api.LicenseTokenStore>();
-        services.AddTransient<OrderDeck.Licensing.Api.LicenseAuthHandler>();
-        // Named client + manual singleton wrap. AddHttpClient<T> would register
-        // LicenseApiClient as transient, which broke the OnUnauthorized hook —
-        // AppHost set it on one instance, but every other sp.GetRequiredService
-        // got a fresh instance with the hook null, so 401s on the validate /
-        // intake / payment-sync paths skipped refresh entirely and surfaced as
-        // InvalidCredentialsException → "lisans bitti" UX even with 350 days
-        // remaining. Singleton + named factory keeps the resilience pool intact
-        // while ensuring the hook is observed by every caller.
-        services.AddHttpClient(nameof(LicenseApiClient), (sp, http) =>
-        {
-            var opt = sp.GetRequiredService<IOptions<LicensingOptions>>().Value;
-            http.BaseAddress = new Uri(opt.ServerBaseUrl);
-            http.Timeout = TimeSpan.FromSeconds(opt.RequestTimeoutSeconds);
-            // Sunucu bu UA'dan Activations.AppVersion'ı dolduruyor (saha sürüm
-            // dağılımı, R8 §23-8). Deseni değiştirme: LicensesController
-            // "OrderDeck-WPF/<sürüm>" bekliyor.
-            http.DefaultRequestHeaders.UserAgent.ParseAdd($"OrderDeck-WPF/{ClientVersion()}");
-        })
-        .AddHttpMessageHandler<OrderDeck.Licensing.Api.LicenseAuthHandler>()
-        .AddStandardResilienceHandler();  // retry on 5xx/network with exp. backoff; no retry on 4xx
-        services.AddSingleton<LicenseApiClient>(sp => new LicenseApiClient(
-            sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(LicenseApiClient)),
-            sp.GetRequiredService<OrderDeck.Licensing.Api.LicenseTokenStore>()));
+        AddLicensingHttpClients(services);
         services.AddSingleton<LoginService>();
         services.AddSingleton<LicenseService>();
         // TokenRefresher must be a singleton so its single-flight gate is shared
@@ -617,7 +587,12 @@ public sealed class AppHost : IDisposable
                 sp.GetRequiredService<SalesSyncStateRepository>(),
                 sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>(),
                 () => sp.GetRequiredService<AppSettings>(),
-                sp.GetRequiredService<ILogger<Services.Sync.SalesSyncStateService>>()));
+                sp.GetRequiredService<ILogger<Services.Sync.SalesSyncStateService>>(),
+                () =>
+                {
+                    var (auth, generation) = sp.GetRequiredService<LicenseService>().GetAuthSnapshot();
+                    return (auth?.CustomerId, generation);
+                }));
 
         // W1-09 (§8.2): Ws'nin ilk açılışındaki geri doldurma ve birim ayrışması onarımı. Zarf, devir kapısı,
         // gönderim ve hello AYNI örnekler: boşaltma gönderim kapısından geçer, Release kararı kapanış gönderimiyle
@@ -772,7 +747,9 @@ public sealed class AppHost : IDisposable
             sp.GetRequiredService<OrderDeck.Core.Storage.Repositories.ShipmentRepository>(),
             sp.GetRequiredService<CustomerRepository>(),
             () => sp.GetRequiredService<Services.Sync.SalesChangesPullService>().Status.LastCaughtUpAt,
-            sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>()));
+            sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>(),
+            sp.GetRequiredService<Services.Sync.IBankStateSource>(),
+            sp.GetRequiredService<PendingSalesCommandRepository>()));
 
         // W2-09 (spec 2026-10-13 §5.7, §4.6 force-end): uzak yayın çipleri, "Yayını bitir…" ve kendi yayınının bandı.
         // Ayna, komut istemcisi ve bağlantı ölçüsü tekil örnekler; sessizlik eşiği bu lisansın son sales/state'inden (15
@@ -838,10 +815,20 @@ public sealed class AppHost : IDisposable
         services.AddSingleton(System.Windows.Threading.Dispatcher.CurrentDispatcher);
         services.AddHostedService<Services.Diagnostics.UiHeartbeatHostedService>();
 
-        // "Gelen Ödemeler" çekmecesi (eski manuel dekont formu, Payment sync PR C;
-        // 2026-10-19'dan beri Payment yazmaz, yalnız kargo zincirini yürütür). Faz 2b'de
-        // çekmeceye döndü: view kaydı yok, kabuk çekmeceyi ViewModel'le kendi kuruyor.
+        // Her Gelen Ödemeler açılışı kendi Elle gir formunu ve banka görünümünü kurar.
         services.AddTransient<ViewModels.DekontEkleViewModel>();
+        services.AddTransient(sp =>
+        {
+            var bankState = sp.GetRequiredService<Services.Sync.IBankStateSource>();
+            var licenseApi = sp.GetRequiredService<LicenseApiClient>();
+            return new ViewModels.GelenOdemelerViewModel(sp.GetRequiredService<ViewModels.DekontEkleViewModel>(),
+                () => bankState.CurrentBankState, licenseApi, sp.GetRequiredService<IShippingSettingsProvider>(),
+                sp.GetRequiredService<Services.Sales.BankShippingDecisionEffects>());
+        });
+        services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>
+            () => sp.GetRequiredService<ViewModels.GelenOdemelerViewModel>());
+        services.AddSingleton<Services.Sync.IBankStateSource, Services.Sync.SalesSyncBankStateSource>();
+        services.AddSingleton<Services.Sales.BankShippingDecisionEffects>();
 
         // Intake form settings (Phase 4f Task 10)
         services.AddTransient<ViewModels.IntakeFormSettingsViewModel>();
@@ -885,7 +872,11 @@ public sealed class AppHost : IDisposable
         // via LicenseService) that DI can't resolve directly.
         var licenseApi = Services.GetRequiredService<LicenseApiClient>();
         var refresher = Services.GetRequiredService<TokenRefresher>();
-        licenseApi.OnUnauthorized = ct => refresher.TryRefreshAsync(ct);
+        var licenseService = Services.GetRequiredService<LicenseService>();
+        licenseApi.OnUnauthorized = refresher.TryRefreshAsync;
+        licenseApi.OnSessionUnauthorized = refresher.TryRefreshSessionAsync;
+        licenseApi.GetBankAuthSnapshot = licenseService.GetAuthSnapshot;
+        licenseApi.StartBankRetry = licenseService.TryStartBankRetry;
 
         // Açılışta ölçülen bütünlük sonucu (bkz. BootDatabaseState). Logger
         // ancak burada var; ölçümün kendisi migration'dan önce yapıldı.
@@ -961,6 +952,34 @@ public sealed class AppHost : IDisposable
         if (orphans > 0)
             Services.GetRequiredService<ILogger<AppHost>>()
                 .LogWarning("Cancelled {Count} orphaned giveaway(s) from prior session", orphans);
+    }
+
+    internal static void AddLicensingHttpClients(IServiceCollection services)
+    {
+        // Handler örnekleri ayrı, erişim belirteci ve 401 kancası için istemci tekil.
+        services.AddSingleton<LicenseTokenStore>();
+        services.AddTransient<LicenseAuthHandler>();
+
+        AddClient(nameof(LicenseApiClient)).AddStandardResilienceHandler();
+        AddClient(LicenseApiClient.BankHttpClientName)
+            .UseSocketsHttpHandler((handler, _) => handler.AllowAutoRedirect = false)
+            .RemoveAllLoggers(); // URL müşteri kimliğini ve sayfalama imlecini taşıyabilir.
+
+        services.AddSingleton(sp =>
+        {
+            var factory = sp.GetRequiredService<IHttpClientFactory>();
+            return new LicenseApiClient(factory.CreateClient(nameof(LicenseApiClient)),
+                sp.GetRequiredService<LicenseTokenStore>(), factory.CreateClient(LicenseApiClient.BankHttpClientName));
+        });
+
+        IHttpClientBuilder AddClient(string name) => services.AddHttpClient(name, (sp, http) =>
+        {
+            var options = sp.GetRequiredService<IOptions<LicensingOptions>>().Value;
+            http.BaseAddress = new Uri(options.ServerBaseUrl);
+            http.Timeout = TimeSpan.FromSeconds(options.RequestTimeoutSeconds);
+            // Sunucu Activations.AppVersion'ı "OrderDeck-WPF/<sürüm>" deseninden doldurur.
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"OrderDeck-WPF/{ClientVersion()}");
+        }).AddHttpMessageHandler<LicenseAuthHandler>();
     }
 
     private static LicensingOptions BuildLicensingOptions()

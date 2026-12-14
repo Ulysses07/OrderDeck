@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace OrderDeck.Licensing.Api.Models;
@@ -61,7 +62,37 @@ public sealed record SalesStateDto(
     ShippingSettingsDto? Shipping,
     bool ScrubOrderTextOnPurge,
     int ForceEndSilenceMinutes,
-    IReadOnlyList<LegacyMachineDto>? LegacyMachines);
+    IReadOnlyList<LegacyMachineDto>? LegacyMachines,
+    [property: JsonConverter(typeof(SalesStateBankCountConverter))] BankCountDto? Bank = null,
+    bool SupportsShipmentSubset = false,
+    bool SupportsManualShipmentCandidateProof = false);
+
+/// <summary>Elle gir seçicisindeki yerel siparişleri doğrulayan salt okunur sunucu görüntüsü.</summary>
+public sealed record ManualShipmentCandidatesDto(
+    IReadOnlyList<ManualShipmentCandidateDto> Orders, bool CanSuggestSelection = false);
+
+/// <param name="PaidRequest">İsteğin kapanışı sipariş düzeyinde doğrulandıysa true. Kanıt eksikse null.</param>
+public sealed record ManualShipmentCandidateDto(Guid OrderId, int Version, Guid SessionId, bool? PaidRequest);
+
+// Sayaç bağımsız bir gözlemdir. Şeması bozulursa satış durumu yine geçerlidir.
+internal sealed class SalesStateBankCountConverter : JsonConverter<BankCountDto>
+{
+    private static readonly JsonSerializerOptions CountOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        RespectRequiredConstructorParameters = true
+    };
+
+    public override BankCountDto? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        using var bank = JsonDocument.ParseValue(ref reader);
+        try { return bank.RootElement.Deserialize<BankCountDto>(CountOptions); }
+        catch (JsonException) { return null; }
+    }
+
+    public override void Write(Utf8JsonWriter writer, BankCountDto value, JsonSerializerOptions options) =>
+        JsonSerializer.Serialize(writer, value, options);
+}
 
 // Akış öğesi biçimi (§4.4; sunucuda Services/Sync/SalesFeedItems.cs). Gönderim uçlarının v2 yanıtındaki `current`
 // (§4.2), kargo gönderiminin v2 yanıtı (§7.1) ve W2'nin akışı aynı biçimi taşır; alan adları ve tipleri sunucudaki

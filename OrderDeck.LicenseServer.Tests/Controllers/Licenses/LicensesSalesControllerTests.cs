@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -476,6 +477,42 @@ public sealed class LicensesSalesControllerTests
 
     // ── bank ─────────────────────────────────────────────────────────────────
 
+    [Fact]
+    public async Task Sales_state_WpfScopeVerified_yalniz_panel_lisansinda_true()
+    {
+        using var factory = new ApiFactory();
+        var (client, tenant, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var (_, otherTenant, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        var foreign = await AddLicenseAsync(factory, otherTenant, now.AddDays(-4));
+        var bankless = await AddLicenseAsync(factory, tenant, now.AddDays(-3));
+        var panel = await AddLicenseAsync(factory, tenant, now.AddDays(-2));
+        var other = await AddLicenseAsync(factory, tenant, now.AddDays(-1));
+        foreach (var license in new[] { foreign, panel, other })
+            await SeedBankAsync(factory, license, connected: true);
+        await SeedTransferAsync(factory, panel, PaymentMatchDecision.Awaiting, decidedAt: null);
+        await SeedTransferAsync(factory, other, PaymentMatchDecision.Unmatched, decidedAt: null);
+
+        foreach (var (license, verified, awaiting, unmatched) in new[] { (panel, true, 1, 0), (other, false, 0, 1) })
+        {
+            using var response = await SendAsync(client, HttpMethod.Get, $"/api/v1/licenses/{license}/sales/state");
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            var state = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var count = state.GetProperty("bank");
+            count.TryGetProperty("wpfScopeVerified", out var scopeVerified).Should().BeTrue();
+            scopeVerified.GetBoolean().Should().Be(verified);
+            (count.GetProperty("awaiting").GetInt32(), count.GetProperty("unmatched").GetInt32()).Should().Be((awaiting, unmatched));
+            state.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
+        }
+
+        using var banklessResponse = await SendAsync(client, HttpMethod.Get, $"/api/v1/licenses/{bankless}/sales/state");
+        banklessResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var banklessState = await banklessResponse.Content.ReadFromJsonAsync<JsonElement>();
+        banklessState.GetProperty("bank").ValueKind.Should().Be(JsonValueKind.Null);
+        banklessState.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
+        banklessState.Deserialize<StateBody>(JsonSerializerOptions.Web)!.Mode.Should().Be(0);
+    }
+
     /// <summary>
     /// Eklemeli <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Görev 15, Karar 16): isteğin kendi lisansının
     /// sayacı (kiracının panel lisansı kuralı değil), sahip penceresiyle, okuma denetimi yazmadan; alan yanıtın sonundadır.
@@ -502,13 +539,15 @@ public sealed class LicensesSalesControllerTests
         await SeedBankAsync(_defaults, connectedOnly, connected: true, questions: false);
         (await GateAsync(_defaults, connectedOnly)).Should().Be(BankQuestionState.Off, "ön koşul: bayrak hiç açılmamış");
         (await StateAsync(connectedClient, connectedOnly)).Bank.Should().Be(new BankCountDto(Enabled: false, Stopped: false,
-            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false,
+            WpfScopeVerified: true),
             "bağlantılı ama Since'siz lisans: alan dolu, off");
 
         var (stoppedClient, stopped) = await SetupAsync(_defaults);
         await SeedBankAsync(_defaults, stopped, connected: false);
         (await StateAsync(stoppedClient, stopped)).Bank.Should().Be(new BankCountDto(Enabled: false, Stopped: true,
-            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false),
+            Revertable: false, Awaiting: 0, Unmatched: 0, LastBankDataAt: null, StuckCount: 0, ShippingPending: 0, FeedStale: false,
+            WpfScopeVerified: true),
             "bağlantısız ama Since'li, bayrağı açık lisans");
 
         var (enabledClient, enabled) = await SetupAsync(_defaults);
@@ -528,9 +567,13 @@ public sealed class LicensesSalesControllerTests
         var (brokenClient, brokenLicense) = await SetupAsync(broken);
         await SeedBankAsync(broken, brokenLicense, connected: true);
 
-        var fallback = await StateAsync(brokenClient, brokenLicense);
+        using var fallbackRaw = await SendAsync(brokenClient, HttpMethod.Get, $"/api/v1/licenses/{brokenLicense}/sales/state");
+        fallbackRaw.StatusCode.Should().Be(HttpStatusCode.OK);
+        var fallbackWire = await fallbackRaw.Content.ReadFromJsonAsync<JsonElement>();
+        var fallback = fallbackWire.Deserialize<StateBody>(JsonSerializerOptions.Web)!;
 
         fallback.Bank.Should().BeNull("sayaç düştü");
+        fallbackWire.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
         (fallback.Mode, fallback.ForceEndSilenceMinutes, fallback.ScrubOrderTextOnPurge).Should().Be((0, 15, true),
             "eski alanlar aynen döner");
         fallback.LiveSessions.Should().BeEmpty();
@@ -738,6 +781,11 @@ public sealed class LicensesSalesControllerTests
     private static async Task<(HttpClient Client, Guid LicenseId)> SetupAsync(ApiFactory factory)
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        return (client, await AddLicenseAsync(factory, customerId, DateTimeOffset.UtcNow));
+    }
+
+    private static async Task<Guid> AddLicenseAsync(ApiFactory factory, Guid customerId, DateTimeOffset issuedAt)
+    {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var license = new License
@@ -747,12 +795,12 @@ public sealed class LicensesSalesControllerTests
             CustomerId = customerId,
             SkuCode = "STD",
             ActivationSlots = 5,
-            IssuedAt = DateTimeOffset.UtcNow,
+            IssuedAt = issuedAt,
             ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
         };
         db.Licenses.Add(license);
         await db.SaveChangesAsync();
-        return (client, license.Id);
+        return license.Id;
     }
 
     /// <summary>Testler bin klasöründen koşuyor; repo kökünü yukarı yürüyerek buluyoruz (ObifinDataControllerGateTests gibi).</summary>

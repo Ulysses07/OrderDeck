@@ -23,6 +23,7 @@ public sealed class Drawer : INotifyPropertyChanged
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private bool _isTop = true;
+    private bool _canClose = true;
     private bool _closed;
 
     internal Drawer(string title) => Title = title;
@@ -37,6 +38,18 @@ public sealed class Drawer : INotifyPropertyChanged
 
     /// <summary>Kapanınca tamamlanır. true = onay, false = iptal/ESC.</summary>
     public Task<bool> Completion => _completion.Task;
+
+    /// <summary>İçerik, sonuçlanması gereken bir işlem sırasında kendi kapanışını engelleyebilir.</summary>
+    public bool CanClose
+    {
+        get => _canClose;
+        internal set
+        {
+            if (_canClose == value) return;
+            _canClose = value;
+            OnPropertyChanged();
+        }
+    }
 
     /// <summary>Yığının en üstünde mi? Alttakiler soluklaşır ve tıklama almaz.
     /// (İç içe çekmece gerçek bir ihtiyaç: DekontEkle → KargoYönergesi →
@@ -59,6 +72,23 @@ public sealed class Drawer : INotifyPropertyChanged
     /// çekmece zaten kapanıyor olabilir.
     /// </summary>
     public void Close(bool confirmed)
+    {
+        if (CanClose && !Completion.IsCompleted) CloseCore(confirmed);
+    }
+
+    // İşlem bittiğinde yalnız bu çekmecenin sonucunu teslim et. Üstte bağımsız
+    // bir çekmece varsa yığın, bitmiş olanı tekrar etkinleştirmeden çıkarır.
+    internal void Finish(bool confirmed)
+    {
+        if (_closed || Completion.IsCompleted) return;
+        if (IsTop) CloseCore(confirmed);
+        else _completion.TrySetResult(confirmed);
+    }
+
+    // Altındaki çekmece kaldırıldığında bu çekmece yığında tek başına kalamaz.
+    internal void CloseWithParent() => CloseCore(false);
+
+    private void CloseCore(bool confirmed)
     {
         if (_closed) return;
         _closed = true;

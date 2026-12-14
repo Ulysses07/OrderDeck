@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 // Kargo adımı listesinin, sipariş seçme kartının aday ucunun ve kararın teli (banka havalesi spec'i 2026-10-10 §6, §4.6.2, §4.6.3; S3d
@@ -167,8 +169,8 @@ public sealed record ShippingDecideRequest(
 public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
 
 /// <summary>
-/// Kararın yanıtı (200; aynı <c>requestId</c>'de ilk yanıt): WPF'in yapışkan alıcı-öder bayrağı ve "kazandın" mesajı için havuz,
-/// müşteri satırı ve uygulanan karar (§4.6.2; Karar 22).
+/// Kararın yanıtı (200; aynı <c>requestId</c>'de ilk yanıt): WPF'in yapışkan alıcı-öder bayrağı ve "kazandın" mesajı için
+/// müşteri satırı, uygulanan karar ve kargoya verilen dosyaların toplamı (§4.6.2; Karar 22).
 /// </summary>
 /// <param name="State">Adımın yeni hâli, küçük harf (<c>bound</c>, <c>boundneedsdecision</c>, <c>waiting</c>).</param>
 /// <param name="Reason">Yeni neden, küçük harf (<c>threshold</c>, <c>sessionlive</c>); yoksa boş.</param>
@@ -184,6 +186,8 @@ public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
 /// <param name="Decision">Uygulanan (ya da saklanan) karar, kebab; dosya kargolanmışsa boş (masaüstü bayrağı kurmaz).</param>
 /// <param name="Difference">Kart kararının ham farkı (ödeme − seçilen kümenin borcu: ürün toplamı + istenecek ücret); seçimsiz
 /// kararda boş.</param>
+/// <param name="ShippedPool">Bu istekle <c>ship-now</c> kararında kargoya geçen dosyaların kesinleşen toplamı. Tutar doğrulanamadığında
+/// (eski olay yanıtı dahil) alan yoktur.</param>
 public sealed record ShippingDecideResultDto(
     string State,
     string? Reason,
@@ -195,4 +199,5 @@ public sealed record ShippingDecideResultDto(
     decimal? Pool,
     string CustomerKey,
     string? Decision,
-    decimal? Difference);
+    decimal? Difference,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? ShippedPool = null);

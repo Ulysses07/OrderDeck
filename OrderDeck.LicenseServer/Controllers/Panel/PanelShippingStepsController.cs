@@ -51,6 +51,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/bank-transfers/shipping-steps")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
+[TypeFilter(typeof(PanelBankLicenseScopeFilter))]
 public sealed class PanelShippingStepsController(
     BankTransferReader reader,
     ShippingStepReader steps,
@@ -67,7 +68,7 @@ public sealed class PanelShippingStepsController(
             return Problem(title: "invalid-state", detail: "Liste yalnız pending olabilir.",
                 statusCode: StatusCodes.Status400BadRequest);
 
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return Ok(new ShippingStepListDto([]));
         return Ok(await steps.ListAsync(licenseId, DateTimeOffset.UtcNow, ct));
     }
@@ -78,7 +79,7 @@ public sealed class PanelShippingStepsController(
     [HttpGet("{stepId:guid}/candidates")]
     public async Task<IActionResult> Candidates(Guid stepId, CancellationToken ct)
     {
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
 
         var result = await candidates.ReadAsync(licenseId, stepId, ct);
@@ -112,7 +113,7 @@ public sealed class PanelShippingStepsController(
         if (!PaymentShipmentStepRules.TryParseDecision(request.Decision, out var decision))
             return InvalidDecision();
 
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
 
         var input = new ShippingDecideInput(decision, stepVersion, request.ShipmentVersion, requestId,

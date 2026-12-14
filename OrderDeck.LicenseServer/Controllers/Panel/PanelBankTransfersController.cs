@@ -125,6 +125,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 [ApiController]
 [Route("api/panel/bank-transfers")]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
+[TypeFilter(typeof(PanelBankLicenseScopeFilter))]
 public sealed class PanelBankTransfersController(
     BankTransferReader reader,
     LicenseDbContext db,
@@ -178,7 +179,7 @@ public sealed class PanelBankTransfersController(
             return Problem(title: "invalid-state",
                 detail: "Liste awaiting, unmatched, approved ya da dismissed olmalı.", statusCode: StatusCodes.Status400BadRequest);
 
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return Ok(new BankTransferPage([], null));
         return Ok(await reader.ListAsync(licenseId, normalized, cursor, Math.Clamp(take, 1, MaxTake),
             BankActor.From(User, Request.Headers.UserAgent.ToString()), ct));
@@ -188,7 +189,7 @@ public sealed class PanelBankTransfersController(
     [HttpGet("count")]
     public async Task<IActionResult> Count(CancellationToken ct)
     {
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         return Ok(await reader.CountAsync(license, staff: User.IsOperator(), DateTimeOffset.UtcNow, ct));
     }
 
@@ -196,7 +197,7 @@ public sealed class PanelBankTransfersController(
     [HttpPost("customers")]
     public async Task<IActionResult> Customers([FromBody] BankCustomerSearchRequest request, CancellationToken ct)
     {
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return Ok(Array.Empty<BankCustomerHitDto>());
         if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
         var hits = await BankCustomerSearch.SearchAsync(db, licenseId, request.Q, CustomerSearchMaxResults, ct);
@@ -212,7 +213,7 @@ public sealed class PanelBankTransfersController(
     public async Task<IActionResult> Requests(Guid id, [FromQuery] Guid wpfCustomerId, CancellationToken ct)
     {
         var tenant = User.GetTenantCustomerId();
-        var license = await reader.BankLicenseAsync(tenant, ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
         if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
         if (await customerIds.LocateForTenantAsync(tenant, wpfCustomerId, ct) is not { } customer
@@ -283,7 +284,7 @@ public sealed class PanelBankTransfersController(
                     + "receiptPaymentId varsa receiptStatus pending ya da approved, yoksa receiptStatus gönderilmez.",
                 statusCode: StatusCodes.Status400BadRequest);
         var tenant = User.GetTenantCustomerId();
-        var license = await reader.BankLicenseAsync(tenant, ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
         if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
         if (await customerIds.LocateForTenantAsync(tenant, wpfCustomerId, ct) is not { } customer
@@ -311,7 +312,7 @@ public sealed class PanelBankTransfersController(
         if (request.RequestId is not { } key || key == Guid.Empty)
             return Problem(title: "invalid-request", detail: "requestId gerekli; hareket duruyorsa decisionRevision de.",
                 statusCode: StatusCodes.Status400BadRequest);
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
         return RevertReply(await decisions.RevertAsync(licenseId, id, reason, request.DecisionRevision, key,
             BankActor.From(User, Request.Headers.UserAgent.ToString()), DataDestruction.ActorOf(User), ct));
@@ -361,7 +362,7 @@ public sealed class PanelBankTransfersController(
         if (decisionRevision is not { } revision || requestId is not { } key || key == Guid.Empty)
             return Problem(title: "invalid-request", detail: "decisionRevision ve requestId gerekli.",
                 statusCode: StatusCodes.Status400BadRequest);
-        var license = await reader.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+        var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
         if (license is not { } licenseId) return NotFound();
         if (await ClosedAsync(licenseId, ct) is { } closed) return closed;
 

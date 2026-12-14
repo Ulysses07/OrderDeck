@@ -149,91 +149,108 @@
         </Style>
     </UserControl.Resources>
 
-    <Grid Margin="{StaticResource OD.Pad.5}">
+    <Grid x:Name="DetailBody" Margin="{StaticResource OD.Pad.5}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
         <!-- ═══ Özet kartı ═══ -->
-        <Border Grid.Row="0" Style="{StaticResource OD.Card}">
-            <StackPanel>
-                <TextBlock Text="{Binding HeaderName}"
-                           Style="{StaticResource OD.Text.Title}"
-                           TextWrapping="Wrap"/>
-
-                <!-- Bağlı tüm platform kimlikleri (birleşik müşteride birden çok) -->
-                <ItemsControl ItemsSource="{Binding Identities}"
-                              Margin="{StaticResource OD.Pad.Top3}">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal"/>
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Border Style="{StaticResource RowChip}"
-                                    Background="{StaticResource OD.Brush.Surface2}">
-                                <TextBlock Text="{Binding}" Style="{StaticResource OD.Text.Micro}"/>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-
-                <!-- Sayaçlar: emoji yerine etiket + mono rakam, iki sütun. -->
-                <Grid Margin="{StaticResource OD.Pad.Top4}">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0">
-                        <TextBlock Text="ETİKET" Style="{StaticResource OD.Text.Micro}"/>
-                        <TextBlock Text="{Binding TotalLabelsPrinted, Mode=OneWay}"
-                                   Style="{StaticResource OD.Text.Mono}"
-                                   HorizontalAlignment="Left"
-                                   FontWeight="Bold"/>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1">
-                        <TextBlock Text="CİRO" Style="{StaticResource OD.Text.Micro}"/>
-                        <TextBlock Text="{Binding TotalAmount, Mode=OneWay, StringFormat={}{0:N2} TL}"
-                                   Style="{StaticResource OD.Text.Mono}"
-                                   HorizontalAlignment="Left"
-                                   FontWeight="Bold"
-                                   Foreground="{StaticResource OD.Brush.Amber}"/>
-                    </StackPanel>
-                </Grid>
-
-                <TextBlock Style="{StaticResource OD.Text.Hint}"
-                           Margin="{StaticResource OD.Pad.Top3}">
-                    <Run Text="İlk görülme:"/>
-                    <Run Text="{Binding FirstSeenLabel, Mode=OneWay}"/>
-                </TextBlock>
-                <TextBlock Style="{StaticResource OD.Text.Hint}">
-                    <Run Text="Son görülme:"/>
-                    <Run Text="{Binding LastSeenLabel, Mode=OneWay}"/>
-                </TextBlock>
-
-                <StackPanel Margin="{StaticResource OD.Pad.Top4}"
-                            Visibility="{Binding IsBlacklisted, Converter={StaticResource BoolToVisibleConverter}}">
-                    <TextBlock Text="KARA LİSTEDE"
-                               Style="{StaticResource OD.Text.Micro}"
-                               Foreground="{StaticResource OD.Brush.Accent}"/>
-                    <TextBlock Text="{Binding BlacklistReason}"
-                               Style="{StaticResource OD.Text.Hint}"
+        <ScrollViewer x:Name="SummaryScroll" Grid.Row="0" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <Border Style="{StaticResource OD.Card}">
+                <StackPanel>
+                    <TextBlock Text="{Binding HeaderName}"
+                               Style="{StaticResource OD.Text.Title}"
                                TextWrapping="Wrap"/>
-                    <TextBlock Text="{Binding BlacklistedAtLabel}"
-                               Style="{StaticResource OD.Text.Hint}"/>
-                </StackPanel>
 
-                <!-- Yerel taşıma iki açık kargo dosyası bırakabilir (U12) -->
-                <TextBlock Text="{Binding OpenShipmentWarning}"
-                           Style="{StaticResource OD.Text.Hint}"
-                           Foreground="{StaticResource OD.Brush.Amber}"
-                           TextWrapping="Wrap"
-                           Margin="{StaticResource OD.Pad.Top3}"
-                           Visibility="{Binding OpenShipmentWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
-            </StackPanel>
-        </Border>
+                    <!-- Bağlı tüm platform kimlikleri (birleşik müşteride birden çok) -->
+                    <ItemsControl ItemsSource="{Binding Identities}"
+                                  Margin="{StaticResource OD.Pad.Top3}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel Orientation="Horizontal"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource RowChip}"
+                                        Background="{StaticResource OD.Brush.Surface2}">
+                                    <TextBlock Text="{Binding}" Style="{StaticResource OD.Text.Micro}" TextWrapping="Wrap"/>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- Sayaçlar: emoji yerine etiket + mono rakam, iki sütun. -->
+                    <Grid Margin="{StaticResource OD.Pad.Top4}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="ETİKET" Style="{StaticResource OD.Text.Micro}"/>
+                            <TextBlock Text="{Binding TotalLabelsPrinted, Mode=OneWay}"
+                                       Style="{StaticResource OD.Text.Mono}"
+                                       HorizontalAlignment="Left"
+                                       FontWeight="Bold"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="CİRO" Style="{StaticResource OD.Text.Micro}"/>
+                            <TextBlock Text="{Binding TotalAmount, Mode=OneWay, StringFormat={}{0:N2} TL}"
+                                       Style="{StaticResource OD.Text.Mono}"
+                                       HorizontalAlignment="Left"
+                                       FontWeight="Bold"
+                                       Foreground="{StaticResource OD.Brush.Amber}"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Style="{StaticResource OD.Text.Hint}"
+                               Margin="{StaticResource OD.Pad.Top3}">
+                        <Run Text="İlk görülme:"/>
+                        <Run Text="{Binding FirstSeenLabel, Mode=OneWay}"/>
+                    </TextBlock>
+                    <TextBlock Style="{StaticResource OD.Text.Hint}">
+                        <Run Text="Son görülme:"/>
+                        <Run Text="{Binding LastSeenLabel, Mode=OneWay}"/>
+                    </TextBlock>
+
+                    <StackPanel Margin="{StaticResource OD.Pad.Top4}"
+                                Visibility="{Binding IsBlacklisted, Converter={StaticResource BoolToVisibleConverter}}">
+                        <TextBlock Text="KARA LİSTEDE"
+                                   Style="{StaticResource OD.Text.Micro}"
+                                   Foreground="{StaticResource OD.Brush.Accent}"/>
+                        <TextBlock Text="{Binding BlacklistReason}"
+                                   Style="{StaticResource OD.Text.Hint}"
+                                   TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding BlacklistedAtLabel}"
+                                   Style="{StaticResource OD.Text.Hint}"/>
+                    </StackPanel>
+
+                    <!-- Yerel taşıma iki açık kargo dosyası bırakabilir (U12) -->
+                    <TextBlock Text="{Binding OpenShipmentWarning}"
+                               Style="{StaticResource OD.Text.Hint}"
+                               Foreground="{StaticResource OD.Brush.Amber}"
+                               TextWrapping="Wrap"
+                               Margin="{StaticResource OD.Pad.Top3}"
+                               Visibility="{Binding OpenShipmentWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
+
+                    <Button Content="Alıcı ödemeli işaretini kaldır"
+                            Command="{Binding ClearRecipientPaysCommand}"
+                            Style="{StaticResource OD.Button.Secondary}"
+                            HorizontalAlignment="Left"
+                            Margin="{StaticResource OD.Pad.Top3}"
+                            Visibility="{Binding RecipientPaysActive, Converter={StaticResource BoolToVisibleConverter}}"/>
+                    <TextBlock Text="{Binding RecipientPaysMessage}"
+                               Style="{StaticResource OD.Text.Hint}"
+                               Foreground="{StaticResource OD.Brush.Amber}"
+                               TextWrapping="Wrap"
+                               Margin="{StaticResource OD.Pad.Top3}"
+                               AutomationProperties.LiveSetting="Polite"
+                               Visibility="{Binding RecipientPaysMessage, Converter={StaticResource NullToCollapsedConverter}}"/>
+                </StackPanel>
+            </Border>
+        </ScrollViewer>
 
         <!-- ═══ Bölümler ═══ -->
         <TabControl Grid.Row="1" Style="{StaticResource NarrowTabs}"

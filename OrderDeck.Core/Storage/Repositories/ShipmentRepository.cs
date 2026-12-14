@@ -24,10 +24,9 @@ public sealed class ShipmentRepository
     /// <para>Göç 049 (spec 2026-10-13 §3.2, §7.4): <c>OriginReplicaId</c> bu veritabanının kopya kimliğidir
     /// (<c>_meta.ReplicaId</c>, aynı ifadede okunur) — yerelde açılan dosyanın mod Off'taki tek yazıcısı bu
     /// kopyadır.</para></summary>
-    public void Insert(Shipment s)
+    public void Insert(Shipment s, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        conn.Execute(
+        _factory.Execute(write,
             @"INSERT INTO Shipment
               (Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, OriginReplicaId)
               VALUES
@@ -72,10 +71,9 @@ public sealed class ShipmentRepository
     /// <c>ShipmentService</c>); fazla dosya bir sonraki kararda kapanır. Müşteri penceresi
     /// bunu <see cref="CountOpenByCustomer"/> ile bildirir.</para>
     /// </summary>
-    public Shipment? GetOpenByCustomer(string customerId)
+    public Shipment? GetOpenByCustomer(string customerId, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        var row = conn.QueryFirstOrDefault<Row>(
+        var row = _factory.QueryFirstOrDefault<Row>(write,
             @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
               FROM Shipment
               WHERE CustomerId = " + CustomerIdSql.Resolve("@customerId") + @" AND Status IN ('Pending', 'Held')
@@ -250,10 +248,9 @@ public sealed class ShipmentRepository
     /// kullanır; CumulativeAmount güncellemesi caller sorumluluğunda
     /// (genelde aynı transaction içinde Update çağrılır).
     /// </summary>
-    public void AttachLabel(string shipmentId, string labelId)
+    public void AttachLabel(string shipmentId, string labelId, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        conn.Execute(
+        _factory.Execute(write,
             "UPDATE Label SET ShipmentId=@shipmentId WHERE Id=@labelId",
             new { shipmentId, labelId });
     }

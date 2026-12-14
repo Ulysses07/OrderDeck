@@ -7,10 +7,13 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
+using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.Shared.Sales;
 using SyncOrderItem = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncOrderItem;
 using SyncSessionItem = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncSessionItem;
@@ -166,6 +169,8 @@ public sealed class LicensesSalesController : ControllerBase
     /// <param name="ForceEndSilenceMinutes">Sunucunun <c>force-end</c> ve Y8 devralma kararında kullandığı sahip
     /// sessizliği eşiği (<c>SalesSync:ForceEndSilenceMinutes</c>). İstemci "Yayını bitir…" eylemini bu değere göre
     /// açar (§5.7); sabit 15 yazılırsa ayar değiştiğinde çip ile sunucu ayrışır.</param>
+    /// <param name="SupportsShipmentSubset">Sunucu seçili siparişlerle kargo işlemine izin veren sözleşmeyi destekler.</param>
+    /// <param name="SupportsManualShipmentCandidateProof">Sunucu Elle gir seçicisinin salt okunur aday ucunu destekler.</param>
     /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16, S3b planı Karar 18): bu
     /// lisansın kendi sayacı, sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF
     /// bilinmeyen alanı yok sayar. Bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta ya da sayaç düşerse null.</param>
@@ -178,6 +183,8 @@ public sealed class LicensesSalesController : ControllerBase
         bool ScrubOrderTextOnPurge,
         int ForceEndSilenceMinutes,
         IReadOnlyList<LegacyMachineDto> LegacyMachines,
+        bool SupportsShipmentSubset,
+        bool SupportsManualShipmentCandidateProof,
         BankCountDto? Bank);
 
     /// <summary>
@@ -231,20 +238,27 @@ public sealed class LicensesSalesController : ControllerBase
             _options.ScrubOrderTextOnPurge,
             _options.ForceEndSilenceMinutes,
             legacyMachines,
-            await BankCountAsync(licenseId, ct)));
+            SupportsShipmentSubset: true,
+            SupportsManualShipmentCandidateProof: true,
+            Bank: await BankCountAsync(licenseId, ct)));
     }
 
     /// <summary>
     /// <c>sales/state</c>'in <c>bank</c> alanı (banka havalesi spec'i 2026-10-10 §8; S3a planı Karar 16): WPF sayacı ayrı yoklamasız
     /// bu 30 saniyelik kalp atışından okur. İsteğin kendi lisansının sayacıdır (panelin kiracı kuralı değil), sahip penceresiyle;
-    /// okuma denetimi yazmaz (Karar 18). Sayaç düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
+    /// okuma denetimi yazmaz (Karar 18). WPF kapsamı, sayaç lisansı panel lisansıyla eşleşince doğrulanır.
+    /// Banka okuması düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
     /// (§12: istisna metni veri taşıyabilir): kalp atışı ve eski alanlar banka yüzünden düşmez. İptal yutulmaz.
     /// </summary>
     private async Task<BankCountDto?> BankCountAsync(Guid licenseId, CancellationToken ct)
     {
         try
         {
-            return await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
+            var count = await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
+            if (count is null) return null;
+
+            var panelLicense = await _bank.BankLicenseAsync(User.GetTenantCustomerId(), ct);
+            return count with { WpfScopeVerified = panelLicense == licenseId };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -253,6 +267,82 @@ public sealed class LicensesSalesController : ControllerBase
                 licenseId, ex.GetType().Name);
             return null;
         }
+    }
+
+    public sealed record ManualShipmentCandidatesRequest(string? CustomerId, string? ReplicaId);
+
+    public sealed record ManualShipmentCandidatesDto(IReadOnlyList<ManualShipmentCandidateDto> Orders, bool CanSuggestSelection);
+
+    /// <summary>Seçilebilir siparişin jetonu ve ödeme isteğinin kapanış kanıtı. İstek geçmişi yoksa false, geçmişin kalanı bilinmiyorsa boş.</summary>
+    public sealed record ManualShipmentCandidateDto(Guid OrderId, int Version, Guid SessionId, bool? PaidRequest);
+
+    /// <summary>Elle gir seçicisinin salt okunur aday kanıtı. Kalp atışı yazmaz; müşteri anahtarı bağlama komutuyla aynı kuralla çözülür.</summary>
+    [HttpPost("manual-shipment-candidates")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> ManualShipmentCandidates(
+        Guid licenseId, [FromBody] ManualShipmentCandidatesRequest req,
+        [FromServices] PaymentExpectationReader expectations, [FromServices] PaymentPersonResolver people, CancellationToken ct)
+    {
+        var tenant = User.GetTenantCustomerId();
+        var mode = await _db.Licenses.AsNoTracking()
+            .Where(l => l.Id == licenseId && l.CustomerId == tenant)
+            .Select(l => (SalesSyncMode?)l.SalesSyncMode)
+            .SingleOrDefaultAsync(ct);
+        if (mode is null) return NotFound();
+
+        var customerId = req.CustomerId;
+        if (string.IsNullOrWhiteSpace(customerId) || customerId.Length > AttachShipmentCommandHandler.MaxCustomerIdLength
+            || !Guid.TryParse(req.ReplicaId, out var replica) || replica == Guid.Empty)
+            return Problem(title: "invalid-request", detail: "Müşteri anahtarı veya kopya kimliği geçersiz.", statusCode: 400);
+        if (!await _db.WpfReplicas.AsNoTracking().AnyAsync(r => r.LicenseId == licenseId && r.ReplicaId == replica, ct))
+            return NotFound();
+        if (mode != SalesSyncMode.On)
+            return Problem(title: "mode-off", detail: "Satış senkronu bu lisansta kapalı.", statusCode: 409);
+
+        var canonical = (await _customerIds.CanonicalHexOfAsync(licenseId, [customerId], ct))[customerId];
+        var canReadPayment = Guid.TryParseExact(canonical, "N", out var customer) && customer != Guid.Empty;
+        // Ham anahtarın eşitliği ve tavanın uygulandığı küme bağlama komutuyla aynı kalmalı.
+        var orders = await SalesCommandScope.AttachCandidates(_db, licenseId, replica, canonical)
+            .AsNoTracking()
+            .OrderBy(o => o.Id)
+            .Select(o => new ManualShipmentCandidateDto(o.Id, o.SyncVersion, o.SessionId!.Value,
+                canReadPayment && !_db.PaymentRequestRecordOrders.Any(r => r.LicenseId == licenseId && r.OrderId == o.Id)
+                    ? false : null))
+            .Take(SalesCommandService.MaxSetOrders + 1)
+            .ToListAsync(ct);
+        if (orders.Count > SalesCommandService.MaxSetOrders)
+            return Problem(title: "too-many-candidates", detail: "Aday sayısı tek komutun sınırını aşıyor.", statusCode: 409);
+        if (!canReadPayment) return Ok(new ManualShipmentCandidatesDto(orders, false));
+
+        var hasCustomer = await _db.WpfCustomerProjections.AsNoTracking()
+            .AnyAsync(p => p.LicenseId == licenseId && p.Id == customer && p.PurgedAt == null, ct);
+        var requested = orders.Where(o => o.PaidRequest is null).Select(o => o.OrderId).ToHashSet();
+        if (!hasCustomer && requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, false));
+
+        var person = await expectations.PersonOfAsync(licenseId, customer, ct);
+        var lookup = await people.WithCopiesAsync(licenseId, person.Members.Select(m => m.ToString("N")).ToList(), ct);
+        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, lookup, orders, ct);
+        if (requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, canSuggest));
+
+        var paid = await expectations.ReadOrderProofAsync(licenseId, lookup, requested, DateTimeOffset.UtcNow, ct);
+        return Ok(new ManualShipmentCandidatesDto(orders.Select(o => o with
+        {
+            PaidRequest = paid.GetValueOrDefault(o.OrderId, o.PaidRequest),
+        }).ToList(), canSuggest));
+    }
+
+    private async Task<bool> CanSuggestManualShipmentAsync(Guid licenseId, IReadOnlyList<string> lookup,
+        IReadOnlyList<ManualShipmentCandidateDto> orders, CancellationToken ct)
+    {
+        var candidates = orders.Select(o => o.OrderId).ToHashSet();
+        // Aday sayısından bir fazla sipariş bile kümenin sığmadığını gösterir. Karşılaştırma bu yanıtın jetonlarıyladır.
+        var unattached = await SalesCommandScope.UnattachedOrders(_db, licenseId).AsNoTracking()
+            .Where(o => lookup.Contains(o.CustomerId))
+            .OrderBy(o => o.Id)
+            .Select(o => o.Id)
+            .Take(candidates.Count + 1)
+            .ToListAsync(ct);
+        return unattached.All(candidates.Contains);
     }
 
     // ─── changes ──────────────────────────────────────────────────────────

@@ -1,5 +1,6 @@
 using System.Globalization;
 using OrderDeck.Core.Sales;
+using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
 
@@ -19,11 +20,34 @@ public sealed class ShipmentThresholdDialogViewModel
         Context = context;
         CustomerDisplay = customerDisplay;
         FreeShippingThreshold = freeShippingThreshold;
+        CumulativeAmountText = FormatAmount(context.PooledAmount);
+        ThresholdText = FormatAmount(freeShippingThreshold);
     }
 
-    public ShipmentDecisionContext Context { get; }
+    internal ShipmentThresholdDialogViewModel(ShippingStepItemDto step, decimal? threshold, decimal? fee)
+    {
+        IsBankDecision = true;
+        CustomerDisplay = new BankShippingStepsViewModel.Row(step).CustomerDisplay;
+        CumulativeAmountText = FormatAmount(step.Pool);
+        ThresholdText = FormatAmount(threshold);
+        FeeText = FormatAmount(fee);
+        ShipmentText = step.Shipment is { } shipment
+            ? FormatAmount(shipment.Amount) : "—";
+        CanShipNow = step.AllowedDecisions.Contains("ship-now");
+        CanHold = step.AllowedDecisions.Contains("hold");
+    }
+
+    public ShipmentDecisionContext? Context { get; }
     public string CustomerDisplay { get; }
     public decimal FreeShippingThreshold { get; }
+    public bool IsBankDecision { get; }
+    public bool CanShipNow { get; } = true;
+    public bool CanHold { get; } = true;
+    public string FeeText { get; } = "";
+    public string ShipmentText { get; } = "";
+    public string Description => IsBankDecision
+        ? " için bekleyen kargo dosyasının kararını seçin."
+        : " toplam alımı ile ücretsiz kargo eşiğini aştı. Bekleyen tüm etiketleri tek koliyle kargolansın mı?";
 
     /// <summary>Plan yeniden gösteriliyorsa (spec 2026-10-13 §5.3: önceki karar <c>stale</c> aldı, dosya başka
     /// bilgisayarda değişti) çekmecenin başındaki satır içi not; ilk gösterimde null.</summary>
@@ -31,13 +55,14 @@ public sealed class ShipmentThresholdDialogViewModel
 
     /// <summary>Eşiğin hesaplandığı tutar: kişinin bütün açık dosyalarının toplamı (U12 —
     /// yerel taşımadan kalan fazla dosya dahil; tek dosyada dosyanın kendi tutarı).</summary>
-    public decimal CumulativeAmount => Context.PooledAmount;
+    public decimal CumulativeAmount => Context?.PooledAmount ?? 0m;
 
-    public string CumulativeAmountText =>
-        CumulativeAmount.ToString("N2", CultureInfo.GetCultureInfo("tr-TR")) + " TL";
+    public string CumulativeAmountText { get; }
 
-    public string ThresholdText =>
-        FreeShippingThreshold.ToString("N2", CultureInfo.GetCultureInfo("tr-TR")) + " TL";
+    public string ThresholdText { get; }
+
+    private static string FormatAmount(decimal? amount) => amount is { } value
+        ? value.ToString("N2", CultureInfo.GetCultureInfo("tr-TR")) + " TL" : "—";
 
     /// <summary>Vendor kararı — çekmece code-behind'ı set eder. Faz 2b'de
     /// pencerenin code-behind'ından buraya taşındı: zinciri süren

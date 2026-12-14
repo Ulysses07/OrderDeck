@@ -16,6 +16,25 @@ public static class SalesCommandMessages
 {
     /// <summary><c>stale</c> ve <c>plan-stale</c> (§5.3, §5.7).</summary>
     public const string Stale = "Bu arada başka bir bilgisayarda değişti; plan yenilendi.";
+    public const string ManualShipmentIntentChanged =
+        "Ödeme formu veya müşteri bilgisi değişti. Siparişleri yeniden seçin.";
+    public const string ManualShipmentModeUnreadable =
+        "Satış senkronu modu okunamadı. Yeniden Kaydet'e basın.";
+    internal const string DecideFromShipment =
+        "Siparişler bağlandı. Ücretsiz kargo kararını kargo dosyasından verin.";
+    internal static string LocalThresholdUnavailable(bool labelsAttached) =>
+        labelsAttached ? DecideFromShipment : "Kargo durumunu dosyadan kontrol edin.";
+
+    internal const string CheckShipmentDecision =
+        "Kargo kararının sonucunu kargo dosyasından kontrol edin.";
+    internal const string AttachedScopeChanged =
+        "Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.";
+    internal const string AttachedIntentChanged =
+        "Ödeme formu veya müşteri bilgisi değişti. Kargo durumunu dosyadan kontrol edin.";
+    public const string ManualShipmentUnauthorized =
+        "Oturum doğrulanamadı. Biraz sonra yeniden deneyin; sürerse yeniden giriş yapın.";
+    public const string ManualShipmentUnconfirmed =
+        "Bağlama sonucu doğrulanamadı. Siparişlerin güncel durumunu kontrol edin.";
 
     /// <summary><c>client-update-required</c> (§5.3); güncelleme sorusu ayrıca açılır.</summary>
     public const string ClientUpdateRequired = "Bu işlem için uygulamayı güncelle.";

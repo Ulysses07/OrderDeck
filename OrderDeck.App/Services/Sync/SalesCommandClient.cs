@@ -209,9 +209,9 @@ public sealed class SalesCommandClient
 
     /// <summary><c>shipment-decision</c>: dosyanın sürümü yükte, yerel aynanın <see cref="Shipment.ServerVersion"/>'ından
     /// (bilinmiyorsa 0: sunucu <c>stale</c> ve güncel dosyayı döner).</summary>
-    public SalesCommandIntent ShipmentDecision(string shipmentId, string decision)
+    public SalesCommandIntent ShipmentDecision(string shipmentId, string decision, long? expectedVersion = null)
     {
-        var version = _shipments.GetById(shipmentId)?.ServerVersion ?? 0;
+        var version = expectedVersion ?? _shipments.GetById(shipmentId)?.ServerVersion ?? 0;
         return Prepare(new SalesShipmentDecisionPayload(ToGuid(shipmentId), decision, checked((int)version)));
     }
 
@@ -224,6 +224,8 @@ public sealed class SalesCommandClient
     public SalesCommandIntent Prepare(SalesCommandPayload payload, IReadOnlyCollection<string>? expectedLabelIds = null)
     {
         ArgumentNullException.ThrowIfNull(payload);
+        if (payload is SalesAttachShipmentPayload { Subset: true })
+            throw new ArgumentException("Seçimli kargo komutu ekranda görülen sürümleri ister.", nameof(payload));
         var setKind = payload is SalesSetCodePricePayload or SalesAttachShipmentPayload;
         if (setKind && expectedLabelIds is null)
             throw new ArgumentException($"{payload.Kind} beklenen kümeyi (plan ya da adaylar) ister.", nameof(expectedLabelIds));
@@ -242,6 +244,22 @@ public sealed class SalesCommandClient
         return new SalesCommandIntent(Guid.NewGuid(), payload.Kind, payload.ToWireJson(), ReadExpected(expectedIds));
     }
 
+    internal const int MaxShipmentSelection = 10_000;
+
+    /// <summary>Seçimde dondurulmuş sürümlerden tek bir kargo niyeti kurar.</summary>
+    internal SalesCommandIntent PrepareSelectedShipment(
+        string customerId, IReadOnlyList<SalesCommandExpected> expected)
+    {
+        if (expected.Count is < 1 or > MaxShipmentSelection
+            || expected.Any(e => e.OrderId == Guid.Empty || e.Version < 0)
+            || expected.Select(e => e.OrderId).Distinct().Count() != expected.Count)
+            throw new ArgumentException("Seçimdeki sipariş kimlikleri ve sürümler geçersiz.", nameof(expected));
+
+        var payload = new SalesAttachShipmentPayload(customerId, Guid.NewGuid(), Subset: true);
+        return new SalesCommandIntent(Guid.NewGuid(), payload.Kind, payload.ToWireJson(),
+            Array.AsReadOnly(expected.OrderBy(e => e.OrderId).ToArray()));
+    }
+
     // ── gönderim ───────────────────────────────────────────────────────────
 
     /// <summary>
@@ -257,7 +275,20 @@ public sealed class SalesCommandClient
         return Task.Run(() => SendCoreAsync(intent, interactive, ct), ct);
     }
 
-    private async Task<SalesCommandOutcome> SendCoreAsync(SalesCommandIntent intent, bool interactive, CancellationToken ct)
+    internal Task<SalesCommandOutcome> SendGuardedAsync(
+        SalesCommandIntent intent, Func<Guid, Guid, string?> scopeProblem, long authGeneration, CancellationToken ct,
+        Func<bool>? selectionIsCurrent = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null) =>
+        Task.Run(() => SendCoreAsync(intent, interactive: true, ct, scopeProblem, selectionIsCurrent,
+            authGeneration, intentIsCurrent, attachmentIsCurrent), ct);
+
+    internal Task<BankApiResult<ManualShipmentCandidatesDto>> GetManualShipmentCandidateProofAsync(
+        BankStateObservation scope, string customerId, CancellationToken ct) =>
+        _api.GetManualShipmentCandidateProofAsync(scope.LicenseId, scope.ReplicaId, scope.AuthGeneration, customerId, ct);
+
+    private async Task<SalesCommandOutcome> SendCoreAsync(
+        SalesCommandIntent intent, bool interactive, CancellationToken ct,
+        Func<Guid, Guid, string?>? scopeProblem = null, Func<bool>? selectionIsCurrent = null,
+        long? expectedAuthGeneration = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null)
     {
         var rows = new AppliedRows();
 
@@ -290,11 +321,51 @@ public sealed class SalesCommandClient
 
         var current = intent;
         var retried = false;
+        var replicaId = envelope.ReplicaId!.Value;
+
+        SalesCommandOutcome? CheckSubmission()
+        {
+            if (selectionIsCurrent?.Invoke() == false)
+                return Outcome(SalesCommandStatus.Stale, current,
+                    "Seçilen siparişler değişti. Listeyi yenileyip tekrar seçin.", rows);
+            if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } blocked)
+                return Outcome(SalesCommandStatus.NotReady, current, blocked, rows);
+            if (intentIsCurrent?.Invoke() == false)
+                return Outcome(SalesCommandStatus.NotReady, current, current.Kind == SalesCommandKinds.ShipmentDecision
+                    ? SalesCommandMessages.AttachedIntentChanged : SalesCommandMessages.ManualShipmentIntentChanged, rows);
+            // Kapsam okunurken de ücret değişebilir. Bağlamada kişi ve ücret birlikte en son sınanır.
+            if (attachmentIsCurrent?.Invoke() == false)
+                return Outcome(SalesCommandStatus.Stale, current,
+                    "Kargo bilgisi değişti. Siparişleri yeniden seçin.", rows);
+            return null;
+        }
+
         while (true)
         {
-            var request = new SalesCommandRequest(current.CommandId, envelope.ReplicaId!.Value, SalesSyncEnvelope.Protocol,
+            if (CheckSubmission() is { } blocked) return blocked;
+            var request = new SalesCommandRequest(current.CommandId, replicaId, SalesSyncEnvelope.Protocol,
                 envelope.SeenMode, current.Kind, ParsePayload(current.PayloadJson), current.Expected);
-            var http = await _api.PostSalesCommandAsync(licenseId.Value, request, ct).ConfigureAwait(false);
+            // Yenileme sırasında seçim veya form değişmişse ilgili uyarıyı 401 ile örtme.
+            SalesCommandOutcome? retryBlocked = null;
+            bool CanRetry()
+            {
+                retryBlocked = CheckSubmission();
+                return retryBlocked is null;
+            }
+
+            var http = await _api.PostSalesCommandAsync(licenseId.Value, request, ct, expectedAuthGeneration,
+                    canRetry: expectedAuthGeneration is null ? null : CanRetry)
+                .ConfigureAwait(false);
+            if (retryBlocked is not null) return retryBlocked;
+            if (expectedAuthGeneration is not null && http.StatusCode == 401)
+                return Outcome(SalesCommandStatus.Failed, current, SalesCommandMessages.ManualShipmentUnauthorized, rows);
+            if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } scopeChanged)
+            {
+                // Başarılı bir yazım gerçekleşmiş olabilir. Eski kapsamdaki satırları yeni kapsama uygulama.
+                return http.Response is { } applied
+                    ? Outcome(SalesCommandStatus.Applied, current, scopeChanged, rows, applied.Status, applied.Result)
+                    : Outcome(SalesCommandStatus.NotReady, current, scopeChanged, rows);
+            }
             switch (http.Transport)
             {
                 case SalesCommandTransport.Ok:
@@ -316,7 +387,9 @@ public sealed class SalesCommandClient
                 case SalesCommandTransport.Failed:
                     _log.LogWarning("Satış komutu {Kind} {CommandId}: sunucu hatası (HTTP {Status}): {Error}",
                         current.Kind, current.CommandId, http.StatusCode, http.Error);
-                    return Outcome(SalesCommandStatus.Failed, current, SalesCommandMessages.Failed, rows);
+                    var message = expectedAuthGeneration is not null && current.Kind == SalesCommandKinds.AttachShipment
+                        ? SalesCommandMessages.ManualShipmentUnconfirmed : SalesCommandMessages.Failed;
+                    return Outcome(SalesCommandStatus.Failed, current, message, rows);
             }
 
             var problem = http.Problem!;

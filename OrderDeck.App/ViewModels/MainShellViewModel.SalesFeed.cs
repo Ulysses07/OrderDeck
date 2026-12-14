@@ -59,6 +59,8 @@ public sealed partial class MainShellViewModel
     {
         try
         {
+            // Banka bildirimi, yerel kip geçişinden önce işlenmiş olabilir.
+            _openGelenOdemeler?.ManualEntry.RefreshManualShipmentContext();
             RefreshQueueRows(e.LabelIds);
             RefreshPrintedLabels();
             RefreshPrintedEditAvailability();   // W2-05: inen oturum sunucuya geçmiş olabilir (§5.7 düğme durumu)

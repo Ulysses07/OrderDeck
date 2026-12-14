@@ -1,0 +1,223 @@
+<UserControl x:Class="OrderDeck.App.Views.Drawers.ShipmentOrderSelectionDrawer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Language="tr-TR">
+    <UserControl.Resources>
+        <Style x:Key="SelectionWarning" TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
+            <Setter Property="Foreground" Value="{StaticResource OD.Brush.Amber}"/>
+        </Style>
+        <Style TargetType="ItemsControl">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="IsTabStop" Value="False"/>
+        </Style>
+
+        <DataTemplate x:Key="OrderRow">
+            <Border BorderThickness="1" Padding="4" Margin="0,0,0,2" CornerRadius="4">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="BorderBrush" Value="Transparent"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter Property="BorderBrush" Value="{StaticResource OD.Brush.Accent}"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <!-- OD.CheckBox simgesi ve içerik payı, alttaki etiketlerle aynı hizada. -->
+                            <ColumnDefinition Width="28"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <!-- Metinler kendi sütunlarında ölçülür. Tıklamayı satır boyunca tek kutu alır. -->
+                        <CheckBox x:Name="OrderCheck" Grid.ColumnSpan="3" Style="{StaticResource OD.CheckBox}"
+                                  IsEnabled="{Binding CanSelect}" IsChecked="{Binding IsSelected, Mode=TwoWay}">
+                            <AutomationProperties.Name>
+                                <MultiBinding StringFormat="{}{0}, {1:N2} lira">
+                                    <Binding Path="OrderLabel"/>
+                                    <Binding Path="Order.Price"/>
+                                </MultiBinding>
+                            </AutomationProperties.Name>
+                        </CheckBox>
+                        <TextBlock Grid.Column="1" Text="{Binding OrderLabel}" TextWrapping="Wrap"
+                                   FontFamily="{StaticResource OD.Font.Sans}" FontSize="{StaticResource OD.Font.F2}"
+                                   Foreground="{StaticResource OD.Brush.Text}" VerticalAlignment="Center"
+                                   Opacity="{Binding Opacity, ElementName=OrderCheck}" IsHitTestVisible="False"/>
+                        <TextBlock Grid.Column="2" Margin="8,0,0,0" Style="{StaticResource OD.Text.Mono}"
+                                   Text="{Binding Order.Price, StringFormat='{}{0:N2} ₺'}" VerticalAlignment="Center"
+                                   IsHitTestVisible="False"/>
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Margin="28,0,0,0">
+                        <TextBlock Text="{Binding RequestLabel}" Style="{StaticResource OD.Text.Hint}"
+                                   Margin="0,2,8,0"
+                                   Visibility="{Binding RequestLabel, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding PaidLabel}" Style="{StaticResource OD.Text.Hint}"
+                                   Margin="0,2,8,0"
+                                   Visibility="{Binding PaidLabel, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="Canlı" Style="{StaticResource OD.Text.Hint}" Margin="0,2,0,0"
+                                   Visibility="{Binding IsLive, Converter={StaticResource BoolToVisibleConverter}}"/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding BlockedNotice}" Style="{StaticResource SelectionWarning}" Margin="28,2,0,0"
+                               Visibility="{Binding BlockedNotice, Converter={StaticResource NullToCollapsedConverter}}"/>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </UserControl.Resources>
+
+    <Grid x:Name="SelectionBody">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer x:Name="OrderScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False" IsTabStop="False">
+            <StackPanel Margin="{StaticResource OD.Pad.4}">
+                <TextBlock Text="Hangi siparişlerin ödendiğini seçin" Style="{StaticResource OD.Text.Section}"/>
+                <TextBlock Text="Bilgi değişti, yenilendi" AutomationProperties.LiveSetting="Polite"
+                           Style="{StaticResource SelectionWarning}"
+                           Visibility="{Binding IsStale, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock Text="{Binding PreMarkNotice, StringFormat='Ön işaret · {0}'}" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding PreMarkNotice, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <TextBlock Text="{Binding ShortBy, StringFormat='Ödeme işaretlenecek siparişlerden {0:N2} ₺ az.'}"
+                           Style="{StaticResource SelectionWarning}"
+                           Visibility="{Binding ShortBy, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <StackPanel Visibility="{Binding OldestPrefix, Converter={StaticResource NullToCollapsedConverter}}">
+                    <TextBlock Text="{Binding OldestPrefixText}" Style="{StaticResource OD.Text.Hint}" Margin="0"/>
+                    <TextBlock Style="{StaticResource OD.Text.Hint}">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="{}{0} sipariş · {1:N2} ₺ ürün + {2:N2} ₺ kargo (işaretsiz)">
+                                <Binding Path="OldestPrefix.OrderCount"/>
+                                <Binding Path="OldestPrefix.ProductTotal"/>
+                                <Binding Path="OldestPrefix.Fee"/>
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                </StackPanel>
+                <StackPanel Visibility="{Binding LastStream, Converter={StaticResource NullToCollapsedConverter}}">
+                    <TextBlock Text="{Binding LastStreamText}" Style="{StaticResource OD.Text.Hint}" Margin="0"/>
+                    <TextBlock Style="{StaticResource OD.Text.Hint}">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="{}{0:N2} ₺ ürün + {1:N2} ₺ kargo (işaretsiz)">
+                                <Binding Path="LastStream.ProductTotal"/>
+                                <Binding Path="LastStream.Fee"/>
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                </StackPanel>
+
+                <Button x:Name="SelectAllButton" Content="{Binding ToggleAllLabel}" IsEnabled="{Binding CanToggleAll}"
+                        HorizontalAlignment="Left" Margin="{StaticResource OD.Pad.Top4}"
+                        Click="ToggleAll_OnClick" Style="{StaticResource OD.Button.Secondary}"/>
+                <TextBlock Text="Gösterilecek sipariş yok.">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Groups.Count}" Value="0">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+                <ItemsControl ItemsSource="{Binding Groups}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="{StaticResource OD.Pad.Top4}">
+                                <Border Background="{StaticResource OD.Brush.Surface2}" Padding="{StaticResource OD.Pad.3}">
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Right" Text="Canlı" Style="{StaticResource SelectionWarning}"
+                                                   Margin="8,0,0,0" VerticalAlignment="Center"
+                                                   Visibility="{Binding ShowLiveBadge, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                        <TextBlock Style="{StaticResource OD.Text.Label}" Margin="0"
+                                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis">
+                                            <TextBlock.Text>
+                                                <MultiBinding StringFormat="{}{0:g} · {1} ürün · {2:N2} ₺">
+                                                    <Binding Path="StartedAt" TargetNullValue="Yayın bilgisi eksik"/>
+                                                    <Binding Path="ProductCount"/>
+                                                    <Binding Path="ProductTotal"/>
+                                                </MultiBinding>
+                                            </TextBlock.Text>
+                                        </TextBlock>
+                                    </DockPanel>
+                                </Border>
+                                <TextBlock Text="canlı, devredilince bağlanır" Style="{StaticResource SelectionWarning}"
+                                           Visibility="{Binding WaitsForRelease, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                <Button x:Name="SelectGroupButton" Content="{Binding ToggleLabel}" IsEnabled="{Binding CanToggle}"
+                                        Style="{StaticResource OD.Button.Ghost}" HorizontalAlignment="Left"
+                                        Click="ToggleGroup_OnClick"/>
+                                <ItemsControl ItemsSource="{Binding Products}" ItemTemplate="{StaticResource OrderRow}"/>
+                                <TextBlock Text="Bakiyeden ya da başka ödemeyle ödenmiş. Kargoya bağlamak için seçin.">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock" BasedOn="{StaticResource OD.Text.Hint}">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding PaidRequests.Count}" Value="0">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <ItemsControl ItemsSource="{Binding PaidRequests}" ItemTemplate="{StaticResource OrderRow}"/>
+                                <ItemsControl ItemsSource="{Binding BlockedOrders}" ItemTemplate="{StaticResource OrderRow}"/>
+                                <ItemsControl ItemsSource="{Binding ShippingFees}" ItemTemplate="{StaticResource OrderRow}"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border x:Name="SelectionFooter" Grid.Row="1" Background="{StaticResource OD.Brush.Surface2}"
+                BorderBrush="{StaticResource OD.Brush.BorderStrong}" BorderThickness="0,1,0,0"
+                Padding="{StaticResource OD.Pad.4}">
+            <StackPanel>
+                <UniformGrid Columns="2">
+                    <TextBlock Text="{Binding ProductTotal, StringFormat='Ürün · {0:N2} ₺'}"
+                               Style="{StaticResource OD.Text.Label}" Margin="0"/>
+                    <TextBlock Text="{Binding ShippingFee, StringFormat='Kargo · {0:N2} ₺'}"
+                               Style="{StaticResource OD.Text.Label}" Margin="0"/>
+                    <TextBlock Text="{Binding Payment, StringFormat='Ödeme · {0:N2} ₺'}"
+                               Style="{StaticResource OD.Text.Label}" Margin="0"/>
+                    <TextBlock Text="{Binding Difference, StringFormat='Fark · {0:N2} ₺'}"
+                               Style="{StaticResource OD.Text.Label}" Foreground="{StaticResource OD.Brush.Text}"
+                               FontWeight="SemiBold" Margin="0"/>
+                </UniformGrid>
+                <TextBlock x:Name="ReleaseWarning" Text="Canlı yayındaki seçili siparişler yayın devredilince kargoya bağlanacak."
+                           Style="{StaticResource SelectionWarning}"
+                           AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding HasReleasePending, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock x:Name="RequestWarning" Text="Bu siparişlerin ödeme isteği açık görünecek; müşteriye yeniden istek gidebilir."
+                           Style="{StaticResource SelectionWarning}"
+                           AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding HasUnallocatedRequest, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <TextBlock x:Name="SavingNotice" Text="Kaydediliyor…" Visibility="Collapsed"
+                           Style="{StaticResource OD.Text.Hint}" AutomationProperties.LiveSetting="Polite"/>
+
+                <ItemsControl ItemsSource="{Binding AllowedDecisions}" IsEnabled="{Binding CanSubmit}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel/>
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Button Content="{Binding Label}" Style="{StaticResource OD.Button.Primary}"
+                                    Margin="0,8,8,0" Click="Submit_OnClick"/>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <WrapPanel Margin="{StaticResource OD.Pad.Top3}">
+                    <Button x:Name="CloseWithoutAttachButton" Content="{Binding CloseWithoutAttach.Label}"
+                            Visibility="{Binding CloseWithoutAttach, Converter={StaticResource NullToCollapsedConverter}}"
+                            Margin="0,0,8,0" Style="{StaticResource OD.Button.Secondary}" Click="CloseWithoutAttach_OnClick"/>
+                    <Button x:Name="CancelButton" Content="Vazgeç" Style="{StaticResource OD.Button.Ghost}"
+                            Click="Cancel_OnClick"/>
+                </WrapPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

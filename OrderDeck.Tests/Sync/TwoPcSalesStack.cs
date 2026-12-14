@@ -17,6 +17,7 @@ using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using OrderDeck.Licensing;
 using OrderDeck.Licensing.Api;
+using OrderDeck.Licensing.Storage;
 using OrderDeck.Tests.Fakes;
 using OrderDeck.Tests.TestHelpers;
 
@@ -166,6 +167,7 @@ internal sealed class SalesPc
     // ── ödeme isteği (W3-07): AppHost gibi tek ödeme servisi, kira sarmalı ve mod Off kaydı ──
 
     public LicenseApiClient Api { get; }
+    public AuthRecord? BankAuth { get; set; }
     public ICurrentLicenseProvider LicenseProvider { get; }
     public CustomerBusySet Busy { get; }
     public WpfCustomerProjectionSyncService CustomerPush { get; }
@@ -230,7 +232,11 @@ internal sealed class SalesPc
         Settings = store.Load();
         var http = new HttpClient(_link, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.11");
-        var api = new LicenseApiClient(http, new LicenseTokenStore());
+        var api = new LicenseApiClient(http, new LicenseTokenStore(), bankHttp: http)
+        {
+            GetBankAuthSnapshot = () => (BankAuth, 1L),
+            StartBankRetry = (generation, send) => generation == 1 && BankAuth is { } auth ? send(auth) : null,
+        };
         Api = api;
 
         Sessions = new SessionRepository(db);
@@ -256,7 +262,7 @@ internal sealed class SalesPc
         Envelope = new SalesSyncEnvelope(Identity, State, new Hardware(fingerprint), license,
             NullLogger<SalesSyncEnvelope>.Instance);
         StateService = new SalesSyncStateService(api, Envelope, Identity, State, license, () => Settings,
-            NullLogger<SalesSyncStateService>.Instance);
+            NullLogger<SalesSyncStateService>.Instance, () => (BankAuth?.CustomerId, 1L));
         Push = new SessionOrderSyncService(api, Sessions, LabelRepo, license, Envelope, gate, new SalesPushApply(db), clock,
             NullLogger<SessionOrderSyncService>.Instance);
         Push.PushOutcome += (_, e) =>
@@ -298,7 +304,8 @@ internal sealed class SalesPc
             lock (FirstCatchUps) FirstCatchUps.Add(e);
         };
         Editor = new SalesEditRouter(Labels, LabelRepo, Sessions, State, gate, Commands, Sender, Connectivity, Shipments,
-            ShipmentRepo, Customers, () => Pull.Status.LastCaughtUpAt, NullLogger<SalesEditRouter>.Instance);
+            ShipmentRepo, Customers, () => Pull.Status.LastCaughtUpAt, NullLogger<SalesEditRouter>.Instance,
+            new SalesSyncBankStateSource(StateService), Pending);
         Backfill = new SalesBackfillService(api, Envelope, StateService, Push, ShipmentSync, PaymentRecords,
             new SalesBackfillRepository(db), cursors, gate, license, clock, NullLogger<SalesBackfillService>.Instance);
         RemoteSessions = new RemoteSessionsViewModel(liveSessions, State, Sessions, Commands, Connectivity,

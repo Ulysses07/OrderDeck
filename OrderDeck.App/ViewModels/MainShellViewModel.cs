@@ -21,6 +21,7 @@ using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
+using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using OrderDeck.Labeling;
@@ -63,6 +64,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// koşmuyor. Üretimde DI her zaman doldurur.
     /// </summary>
     private readonly Services.Drawers.IDrawerService? _drawers;
+    private readonly Func<GelenOdemelerViewModel>? _gelenOdemelerFactory;
 
     /// <summary>
     /// Sayfa yığını (spec §6.1). Çekmece gibi opsiyonel ve aynı gerekçeyle:
@@ -1154,7 +1156,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         RemoteSessionsViewModel? remoteSessions = null,
         OrderDeck.Chat.Ingestors.Instagram.InstagramHealthMonitor? instagramHealth = null,
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
-        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null)
+        OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
+        Func<GelenOdemelerViewModel>? gelenOdemelerFactory = null,
+        Services.Sync.IBankStateSource? bankStateSource = null)
     {
         _paymentFollowUp = paymentFollowUp;
         _printedNavigator = printedNavigator;
@@ -1163,6 +1167,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         if (_printedNavigator is not null) _printedNavigator.Requested += OnPrintedLabelsRequested;
         _dialogs = dialogs;
         _drawers = drawers;
+        _gelenOdemelerFactory = gelenOdemelerFactory;
+        _bankStateSource = bankStateSource;
         _pages = pages;
         _customerPull = customerPull;
         // İlk RefreshHeroStats'tan (kurucunun sonu) önce: açılışta durum satırı hemen dolsun.
@@ -1260,6 +1266,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         PrintQueue.CollectionChanged += (_, _) => RefreshHeroStats();
         EnsureHeroTimer();
         RefreshHeroStats();
+
+        if (_bankStateSource is not null) _bankStateSource.BankStateChanged += OnBankStateChanged;
+        RefreshBankUi();
     }
 
     // Background queue of chat messages awaiting a UI flush. Bounded so a
@@ -1516,6 +1525,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             _                           => ("Başlatılıyor", Brushes.Gray)
         };
         UpdateLicenseExpiryBanner();
+        RefreshBankUi();
     }
 
     private void UpdateLicenseExpiryBanner()
@@ -1611,25 +1621,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         // (çıkış yap / giriş penceresi kapandı) sayfayı kendisi kapatabilsin.
         await _pages.ShowAsync("account", "Hesap",
             p => Views.Pages.AccountPage.Create(p, vm));
-    }
-
-    private async Task OpenDekontEkleAsync()
-    {
-        if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
-
-        // "Gelen Ödemeler" (2026-10-19'a kadar "Yeni Dekont"). Form ViewModel'i
-        // DI'dan geliyor; kaydetme zincirini kendisi yürütüyor, kabuğun sonucu
-        // okumasına gerek yok. Payment satırı yazmaz (bkz. DekontEkleViewModel).
-        var vm = global::OrderDeck.App.App.Host.Services
-            .GetRequiredService<DekontEkleViewModel>();
-
-        await _drawers.ShowAsync(DekontEkleViewModel.DrawerTitle,
-            d => new Views.Drawers.DekontEkleDrawer(d, vm));
-        // W2-08 (spec 2026-10-13 §5.8): kargo adımı ya da eşik kararı
-        // uygulanamadıysa (mod On: çevrimdışı, komut ucu yok, ret) sebebi
-        // satış şeridinde — açılır pencere yok, "Tamam" kapatır.
-        if (vm.ShipmentWarning is { } shipmentWarning)
-            ShowSalesNotice([], [shipmentWarning]);
+        RefreshBankUi();
     }
 
     private void UpdateStreamStatusLabel()
@@ -2941,13 +2933,14 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// "Basılanlar" (liste, rozetler, sekme sayısı) HER yoldan tazelenir: detayda iptal/geri alma, dekont,
     /// kargoya verme yapılmış olabilir; yalnız Basılanlar'dan açılan yolda tazelenirken öbür yollarda
     /// liste bayat kalıyor, iptal edilmiş satır yeniden basılmak üzere seçilebiliyordu.</summary>
-    private async Task ShowCustomerDetailAsync(string customerId)
+    private async Task ShowCustomerDetailAsync(string customerId, Func<bool>? isBankScopeCurrent = null,
+        Func<DbWrite, bool>? isBankScopeCurrentOnWrite = null)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
         try
         {
             if (CustomerDetailSeam is not null) await CustomerDetailSeam(customerId);
-            else await OpenCustomerDetailDrawerAsync(customerId);
+            else await OpenCustomerDetailDrawerAsync(customerId, isBankScopeCurrent, isBankScopeCurrentOnWrite);
         }
         finally
         {
@@ -2961,18 +2954,42 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     internal Func<string, Task>? CustomerDetailSeam { get; set; }
 
     /// <summary>Yükleme BURADA, view'da değil (Faz 3 kuralı); müşteri bulunamazsa çekmece hiç açılmıyor.</summary>
-    private async Task OpenCustomerDetailDrawerAsync(string customerId)
+    private async Task OpenCustomerDetailDrawerAsync(string customerId, Func<bool>? isBankScopeCurrent,
+        Func<DbWrite, bool>? isBankScopeCurrentOnWrite)
     {
         var vm = App.Host.Services.GetRequiredService<CustomerDetailViewModel>();
-        if (!vm.Load(customerId))
+        var loaded = vm.Load(customerId, isBankScopeCurrent, isBankScopeCurrentOnWrite);
+        if (!vm.CheckBankScope()) return;
+        if (!loaded && isBankScopeCurrent is not null)
+        {
+            await ShowMissingBankCustomerAsync();
+            return;
+        }
+        if (!loaded)
         {
             _dialogs.Show("Müşteri kaydı bulunamadı.", "Müşteri Detayı");
             return;
         }
         // Detaydaki yedek çekmecesinde onaylanan yedek kuyruktaysa ekrandaki kopyası HEMEN güncellenir.
         vm.BackupConfirmed = OnBackupConfirmed;
-        await _drawers!.ShowAsync("Müşteri Detayı",
-            _ => Views.Drawers.CustomerDetailDrawer.Create(vm));
+        Services.Drawers.Drawer? openedDrawer = null;
+        var completion = _drawers!.ShowAsync("Müşteri Detayı", drawer =>
+        {
+            openedDrawer = drawer;
+            var view = Views.Drawers.CustomerDetailDrawer.Create(vm);
+            if (isBankScopeCurrent is not null)
+            {
+                RegisterBankCustomerDrawer(drawer);
+                vm.BankDrawers = (drawer, RegisterBankCustomerDrawer);
+            }
+            return view;
+        });
+        if (isBankScopeCurrent is not null && !completion.IsCompleted)
+        {
+            _ = vm.ReloadBalanceAsync();
+            if (!vm.CheckBankScope()) openedDrawer?.Finish(false);
+        }
+        await completion;
     }
 
     private void RefreshHighlights()
@@ -3023,6 +3040,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        if (_bankStateSource is not null) _bankStateSource.BankStateChanged -= OnBankStateChanged;
+        EndGelenOdemeler();
 
         _chatFlushTimer?.Stop();
         _chatFlushTimer = null;

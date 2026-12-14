@@ -127,9 +127,11 @@ public sealed record SalesReprintPayload(IReadOnlyList<Guid> OrderIds) : SalesCo
     public override string Kind => SalesCommandKinds.Reprint;
 }
 
-/// <summary><c>attach-shipment</c>: <c>{customerId, proposedShipmentId}</c> (<c>AttachShipmentCommandHandler.Payload</c>);
-/// <c>expected</c> istemcinin gördüğü bağlanmamış aday kümesinin tamamıdır.</summary>
-public sealed record SalesAttachShipmentPayload(string CustomerId, Guid ProposedShipmentId) : SalesCommandPayload
+/// <summary><c>attach-shipment</c>: <c>expected</c> bütün adayları, <c>subset: true</c> ile yalnız seçilenleri taşır.</summary>
+public sealed record SalesAttachShipmentPayload(
+    string CustomerId,
+    Guid ProposedShipmentId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Subset = false) : SalesCommandPayload
 {
     [JsonIgnore]
     public override string Kind => SalesCommandKinds.AttachShipment;

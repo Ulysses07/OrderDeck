@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -38,6 +39,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransfersApiFactory>
 {
     private const string Route = "/api/panel/bank-transfers/shipping-steps";
+    private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
     private const string PendingUrl = Route + "?state=pending";
     private const string Instagram = "instagram";
     private const string Tiktok = "tiktok";
@@ -49,6 +51,57 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     private readonly BankTransfersApiFactory _factory;
 
     public PanelShippingStepsControllerTests(BankTransfersApiFactory factory) => _factory = factory;
+
+    [Theory]
+    [InlineData("application/json", HttpStatusCode.BadRequest)]
+    [InlineData("text/plain", HttpStatusCode.UnsupportedMediaType)]
+    public async Task Kargo_Wpf_kapsami_model_baglamasindan_once(string contentType, HttpStatusCode bindingStatus)
+    {
+        var kit = await BankKitAsync();
+        var url = $"{Route}/{Guid.NewGuid()}/decide";
+        foreach (var (header, expected) in new (Guid?, HttpStatusCode)[]
+                 { (null, bindingStatus), (kit.LicenseId, bindingStatus), (Guid.NewGuid(), HttpStatusCode.NotFound) })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent("{", Encoding.UTF8, contentType),
+            };
+            if (header is { } id) request.Headers.Add(BankLicenseHeader, id.ToString());
+
+            using var response = await kit.Client.SendAsync(request);
+            response.StatusCode.Should().Be(expected);
+        }
+    }
+
+    [Fact]
+    public async Task Kargo_Wpf_basligi_uyusmazsa_aday_ve_karar_404_yazim_yok()
+    {
+        var kit = await BankKitAsync();
+        var stranger = await BankKitAsync();
+        var customer = await CustomerAsync(kit, NewUsername());
+        var candidate = await StepAsync(kit, customer, PaymentShipmentStepState.NeedsDecision,
+            PaymentShipmentStepReason.OrderSetUnknown, DateTimeOffset.UtcNow.AddHours(-1));
+        var (step, file, payment) = await DecideStepAsync(kit, customer);
+        var candidateUrl = $"{Route}/{candidate}/candidates";
+        kit.Client.DefaultRequestHeaders.Add(BankLicenseHeader, kit.LicenseId.ToString());
+        (await kit.Client.GetAsync(candidateUrl)).StatusCode.Should().Be(HttpStatusCode.OK);
+        kit.Client.DefaultRequestHeaders.Remove(BankLicenseHeader);
+        kit.Client.DefaultRequestHeaders.Add(BankLicenseHeader, stranger.LicenseId.ToString());
+
+        (await kit.Client.GetAsync(candidateUrl)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await kit.Client.GetAsync(PendingUrl)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await PostDecideAsync(kit.Client, step,
+            new { decision = "hold", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() }, Kit.WpfUserAgent))
+            .StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        var unchanged = await kit.ReadDbAsync(db => db.PaymentShipmentSteps.SingleAsync(s => s.Id == step));
+        (unchanged.State, unchanged.Version, unchanged.Decision).Should().Be((PaymentShipmentStepState.BoundNeedsDecision, 0, null));
+        var shipment = await kit.ShipmentAsync(file);
+        (shipment.Status, shipment.Version).Should().Be((ShipmentStatus.Pending, 1));
+        (await kit.ReadDbAsync(db => db.Orders.CountAsync(o => o.ShipmentId == file))).Should().Be(2);
+        (await kit.ReadDbAsync(db => db.Payments.CountAsync(p => p.Id == payment))).Should().Be(1);
+        (await kit.ReadDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.LicenseId == kit.LicenseId))).Should().BeFalse();
+    }
 
     /// <summary>
     /// Liste (§6, §4.6.3, Karar 22): bekleyen adımlar (<c>NeedsDecision</c>, <c>BoundNeedsDecision</c>; <c>Waiting</c>/

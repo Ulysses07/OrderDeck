@@ -123,7 +123,10 @@ public sealed record AllocationRow(
 /// listelenmeyen bir kaydı olabilir.</param>
 /// <param name="Kind">Tür: S3b'de <c>Payment</c>; ödemesiz türler S5'te.</param>
 /// <param name="Amount">Tutar.</param>
-public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount);
+/// <param name="ScopeKey">Tahsisin yazıldığı isteğin kendi kapsamı.</param>
+/// <param name="RequestedAt">Aynı isteğin başlangıç anı.</param>
+public sealed record ReversibleAllocation(Guid AllocationId, Guid RecordId, PaymentAllocationKind Kind, decimal Amount,
+    string ScopeKey, DateTimeOffset RequestedAt);
 
 /// <summary>
 /// Okunan bir kaydın olgusu (<see cref="PersonExpectations.Facts"/>; S3d planı Görev 2, Karar 5-6): kargo adımının doğum nedeni
@@ -372,44 +375,17 @@ public sealed class PaymentExpectationReader(
                                          && !PaymentRequestRules.IsExpiredLease(r.State, r.LeaseUntil, now));
         var ttlDays = bank.Value.ExpectationTtlDays;
 
-        // Listelenebilir kayıtlar (etkin hâli Delivered ya da Unconfirmed) kapsamlarına göre, istek anı sırasıyla; kapsamlar en
-        // yeni isteklerine göre en yeniden eskiye. Liste en yeni MaxScopes kapsamdır (Karar 8j). Kişinin bayrakları bu sınırı
-        // tanımaz (sık yayında süre 20'den çok kapsamı kapsar); sınırın dışından yalnız en yeni isteğinin süresi geçmemiş
-        // kapsamlar okunur: bayrak yalnız açık ve süresi geçmemiş kayıtta sayılır, en yeni isteği geçmiş kapsamın her kaydı da
-        // geçmiştir.
-        var scopes = records
-            .Select(r => (Record: r, Effective: PaymentRequestRules.EffectiveState(
-                r.State, r.LeaseUntil, r.StartedAt, r.FinishedAt, now)))
-            .Where(x => x.Effective.State is PaymentRequestState.Delivered or PaymentRequestState.Unconfirmed)
-            .GroupBy(x => ScopeOf(x.Record.ScopeKey), StringComparer.Ordinal)
-            .Select(g => g.OrderBy(x => x.Record.StartedAt).ThenBy(x => x.Record.Id).ToList())
-            .OrderByDescending(g => g[^1].Record.StartedAt)
-            .ThenByDescending(g => g[^1].Record.Id)
+        // Liste en yeni MaxScopes kapsamdır (Karar 8j). Kişinin bayrakları için bunların dışındaki
+        // en yeni isteğinin süresi geçmemiş kapsamlar da okunur.
+        var scopes = EffectiveScopes(records, now)
             .Where((g, i) => i < MaxScopes || !IsExpired(g[^1].Record.StartedAt, now, ttlDays))
             .ToList();
         if (scopes.Count == 0) return NoRequests(person, liveLease);
         var inList = scopes.Take(MaxScopes).SelectMany(s => s.Select(x => x.Record.Id)).ToHashSet();
 
-        // Tahsisli vazgeçilmiş kayıtlar (RecordsOfAsync vazgeçilmişlerden yalnız onları getirir) beklenti değildir, kapsamlara
-        // girmez; okunan kapsamlarınkiler siparişleri ve tahsisleriyle okunur, tahsisleri kişi×kapsamın tahsisleridir.
-        var abandoned = records
-            .Where(r => r.State == PaymentRequestState.Abandoned)
-            .ToLookup(r => ScopeOf(r.ScopeKey), StringComparer.Ordinal);
-        IEnumerable<PaymentRequestRecord> AbandonedWith(PaymentRequestRecord record) => abandoned[ScopeOf(record.ScopeKey)];
-
         // Okunan bütün kapsamların değerlendirmeleri (tahsis görüntüsü hepsidir); liste kuralını geçenler de okunan bütün
         // kapsamlardan, satırlar yalnız listedeki kapsamlardan.
-        var read = await ReadDetailsAsync(
-            licenseId, person,
-            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), overlay, ct);
-        var evaluations = scopes
-            .SelectMany(scope => EvaluateScope(
-                scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
-                AbandonedWith(scope[0].Record).Select(r => read.Snapshot(r, r.State, r.FinishedAt)).ToList(),
-                read, now, ttlDays))
-            .OrderBy(e => e.Record.StartedAt)
-            .ThenBy(e => e.Record.Id)
-            .ToList();
+        var (read, evaluations) = await EvaluateAsync(licenseId, person.Members, records, scopes, now, ttlDays, overlay, false, ct);
         var listable = evaluations.Where(e => e.Listed).ToList();
 
         var approvals = await UnallocatedApprovalsAsync(licenseId, person, listable, read, ct);
@@ -473,6 +449,152 @@ public sealed class PaymentExpectationReader(
             facts);
     }
 
+    private sealed record EffectiveRequest(PaymentRequestRecord Record,
+        (PaymentRequestState State, DateTimeOffset? FinishedAt) Effective);
+
+    private static IEnumerable<List<EffectiveRequest>> EffectiveScopes(IEnumerable<PaymentRequestRecord> records, DateTimeOffset now) =>
+        records.Select(r => new EffectiveRequest(r, PaymentRequestRules.EffectiveState(
+                r.State, r.LeaseUntil, r.StartedAt, r.FinishedAt, now)))
+            .Where(x => x.Effective.State is PaymentRequestState.Delivered or PaymentRequestState.Unconfirmed)
+            .GroupBy(x => ScopeOf(x.Record.ScopeKey), StringComparer.Ordinal)
+            .Select(g => g.OrderBy(x => x.Record.StartedAt).ThenBy(x => x.Record.Id).ToList())
+            .OrderByDescending(g => g[^1].Record.StartedAt)
+            .ThenByDescending(g => g[^1].Record.Id);
+
+    /// <summary>Elle gir için yalnız adayları içeren kişi×kapsamların kalanları. Kapsamın öbür kayıtları
+    /// hatırlatma, Birleştir/Ayır ve tahsis hesabına girer. Değerlendirilemeyen siparişe kanıt üretilmez.</summary>
+    internal async Task<IReadOnlyDictionary<Guid, bool?>> ReadOrderProofAsync(
+        Guid licenseId, IReadOnlyList<string> lookup, IReadOnlySet<Guid> orderIds,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        // MemberRecordIdsAsync ile aynı kesişim. Üyeler ve kopyaları küçük harfli N biçiminde.
+        // Üye geçmişini belleğe taşımadan ordinal eşitliği SQL'de doğrula.
+        var members = db.PaymentRequestMembers.Where(m => m.LicenseId == licenseId && lookup.Contains(m.WpfCustomerId));
+        if (db.Database.IsSqlServer())
+            members = members.Where(m => EF.Functions.DataLength(m.WpfCustomerId) == 64
+                && lookup.Contains(EF.Functions.Collate(m.WpfCustomerId, "Latin1_General_100_BIN2")));
+        var history = db.PaymentRequestRecords.AsNoTracking()
+            .Where(r => r.LicenseId == licenseId && members.Any(m => m.RecordId == r.Id)
+                && (r.State != PaymentRequestState.Sending || r.LeaseUntil == null || r.LeaseUntil <= now));
+        var requests = history.Where(r => r.State != PaymentRequestState.Abandoned);
+        var scoped = ProofScopes(history);
+
+        // Adayın kapsamını ve o kapsamdaki kayıtları aynı sorguda oku. Son istekten vazgeçilirse
+        // eski bir kaydı onun zamanıyla değerlendirmemek için süreyi okunan kayıtlardan hesapla.
+        var records = new List<PaymentRequestRecord>();
+        var scopeKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var batch in orderIds.Chunk(1000))
+        {
+            var related = ProofScopes(requests
+                .Where(r => r.RecordOrders.Any(o => o.LicenseId == licenseId && batch.Contains(o.OrderId))))
+                .Select(x => x.Key);
+            var rows = await scoped.Where(x => related.Contains(x.Key))
+                .Where(x => x.Record.State != PaymentRequestState.Abandoned
+                    || db.PaymentExpectationAllocations.Any(a => a.LicenseId == licenseId
+                        && a.ExpectationId == x.Record.Id && a.ReversedAt == null))
+                .ToListAsync(ct);
+
+            // Aynı kapsam birden çok partide çıkabilir. İlk okumanın kayıtlarını ve sorgu anahtarını birlikte tut.
+            foreach (var group in rows.GroupBy(x => ScopeOf(x.Record.ScopeKey), StringComparer.Ordinal))
+                if (scopeKeys.TryAdd(group.Key, group.First().Key))
+                    records.AddRange(group.Select(x => x.Record));
+        }
+
+        var paid = new Dictionary<Guid, bool?>();
+        var scopes = EffectiveScopes(records, now).ToList();
+        if (scopes.Count == 0) return paid;
+        var ttlDays = bank.Value.ExpectationTtlDays;
+        var oldest = scopes[^1][^1].Record.StartedAt;
+        if (IsExpired(oldest, now, ttlDays))
+        {
+            var latest = await LatestScopesAsync(ProofScopes(requests), oldest, ct);
+            scopes.RemoveAll(g => IsExpired(g[^1].Record.StartedAt, now, ttlDays)
+                && !latest.Contains(scopeKeys[ScopeOf(g[^1].Record.ScopeKey)]));
+            if (scopes.Count == 0) return paid;
+        }
+
+        var withCopies = lookup.Select(id => Guid.ParseExact(id, "N")).ToHashSet();
+        var (_, evaluations) = await EvaluateAsync(licenseId, withCopies, records, scopes, now, ttlDays, null, true, ct);
+        // RequestRows ile aynı sıra: siparişi içeren en yeni değerlendirme, kalanı boş olsa da kazanır.
+        foreach (var evaluation in evaluations)
+            foreach (var line in evaluation.Record.Orders)
+                if (orderIds.Contains(line.OrderId))
+                    paid[line.OrderId] = evaluation.Remaining is { } remaining ? remaining <= 0m : null;
+        return paid;
+    }
+
+    private sealed class ScopedRequest
+    {
+        public required PaymentRequestRecord Record { get; init; }
+        public required string Key { get; init; }
+    }
+
+    /// <summary>Aday, kapsam sınırı ve tam kayıt sorguları için ScopeOf ile aynı gruplama.</summary>
+    private IQueryable<ScopedRequest> ProofScopes(IQueryable<PaymentRequestRecord> history)
+    {
+        if (!db.Database.IsSqlServer())
+            return history.Select(r => new ScopedRequest { Record = r, Key = ScopeOf(r.ScopeKey) });
+
+        // SessionOf'un kabul ettiği GUID, çevresindeki boşluklardan bağımsız 32 onaltılık karakterdir.
+        // SQL TRIM sekme gibi boşlukları atmaz. Önekten sonraki ilk basamaktan 32 karakter al.
+        // BIN2 ve son ek, legacy anahtarlarında harf ve sondaki boşluk farkını korur.
+        const string prefix = PaymentRequestRules.SessionScopePrefix;
+        const string ordinal = "Latin1_General_100_BIN2";
+        return history.Select(r => new ScopedRequest
+        {
+            Record = r,
+            Key = EF.Functions.Collate((r.ScopeKey.StartsWith(prefix)
+                ? prefix + r.ScopeKey.Substring(prefix.Length - 1 + (int)EF.Functions.PatIndex(
+                    "%[0-9A-Fa-f]%", EF.Functions.Collate(r.ScopeKey.Substring(prefix.Length), ordinal)), 32).ToLower()
+                : r.ScopeKey) + "/", ordinal),
+        });
+    }
+
+    /// <summary>Yalnız süresi geçmiş adayda kişinin liste sınırı gerekir. Öbür kapsamların kayıtları
+    /// yerine en yeni istek anlarını al. Yirminci sırada eşitlik varsa Guid sırasını bellekte çöz.</summary>
+    private static async Task<HashSet<string>> LatestScopesAsync(
+        IQueryable<ScopedRequest> effective, DateTimeOffset oldest, CancellationToken ct)
+    {
+        var heads = await effective.Where(x => x.Record.StartedAt >= oldest)
+            .GroupBy(x => x.Key)
+            .Select(g => new { g.Key, Last = g.Max(x => x.Record.StartedAt) })
+            .OrderByDescending(g => g.Last).Take(MaxScopes + 1).ToListAsync(ct);
+        if (heads.Count <= MaxScopes || heads[MaxScopes].Last != heads[MaxScopes - 1].Last)
+            return heads.Take(MaxScopes).Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+
+        var boundary = heads[MaxScopes].Last;
+        var latest = heads.Where(g => g.Last > boundary).Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+        var tied = await effective.Where(x => x.Record.StartedAt == boundary)
+            .Select(x => new { x.Record.Id, x.Key }).ToListAsync(ct);
+        foreach (var record in tied.OrderByDescending(r => r.Id))
+        {
+            latest.Add(record.Key);
+            if (latest.Count == MaxScopes) break;
+        }
+        return latest;
+    }
+
+    private async Task<(Details Read, List<Evaluation> Evaluations)> EvaluateAsync(
+        Guid licenseId, IReadOnlySet<Guid> customerIds, List<PaymentRequestRecord> records, List<List<EffectiveRequest>> scopes,
+        DateTimeOffset now, int ttlDays, ExpectationStepOverlay? overlay, bool proofOnly, CancellationToken ct)
+    {
+        // Tahsisli vazgeçilmiş kayıtlar beklenti değildir, tahsisleri kişi×kapsamın tahsisleridir.
+        var abandoned = records.Where(r => r.State == PaymentRequestState.Abandoned)
+            .ToLookup(r => ScopeOf(r.ScopeKey), StringComparer.Ordinal);
+        IEnumerable<PaymentRequestRecord> AbandonedWith(PaymentRequestRecord record) => abandoned[ScopeOf(record.ScopeKey)];
+        var read = await ReadDetailsAsync(licenseId, customerIds,
+            scopes.SelectMany(s => s.Select(x => x.Record).Concat(AbandonedWith(s[0].Record))).ToList(), overlay, proofOnly, ct);
+        var evaluations = scopes
+            .SelectMany(scope => EvaluateScope(
+                scope.Select(x => read.Snapshot(x.Record, x.Effective.State, x.Effective.FinishedAt)).ToList(),
+                AbandonedWith(scope[0].Record).Select(r => read.Snapshot(r, r.State, r.FinishedAt)).ToList(),
+                read, now, ttlDays))
+            .OrderBy(e => e.Record.StartedAt)
+            .ThenBy(e => e.Record.Id)
+            .ToList();
+        return (read, evaluations);
+    }
+
     /// <summary>Okunacak kapsamı olmayan kişi: satır, bayrak ve seçim yok; uygun beklenti olmadığı için tutar kuralı
     /// <c>NoExpectation</c>, boş seçimin borcu 0, <c>OrderSetReliable</c> <c>false</c>; tahsis görüntüsü ve kayıt olguları
     /// boş.</summary>
@@ -527,7 +649,9 @@ public sealed class PaymentExpectationReader(
             .Where(a => a.ReversedAt is null && a.Kind == PaymentAllocationKind.Payment && !a.BankSourced)
             .OrderBy(a => a.CreatedAt)
             .ThenBy(a => a.Id)
-            .Select(a => new ReversibleAllocation(a.Id, a.ExpectationId, a.Kind, a.Amount))
+            // Tahsis listelenmeyen, hatta aynı kapsamdaki vazgeçilmiş bir isteğe yazılmış olabilir.
+            .Join(records, a => a.ExpectationId, r => r.Id,
+                (a, r) => new ReversibleAllocation(a.Id, r.Id, a.Kind, a.Amount, r.ScopeKey, r.StartedAt))
             .ToList();
         return (allocation, tokens, closed);
     }
@@ -652,26 +776,39 @@ public sealed class PaymentExpectationReader(
     /// <summary>Seçilen kapsamların kayıtlarının (tahsisli vazgeçilmişler dahil) siparişleri, üyeleri, adım siparişleri (bindirilen
     /// adımlarınkiler bindirmeden; sınıf özeti, "Bindirme"), tahsisleri ve yayınları.</summary>
     private async Task<Details> ReadDetailsAsync(
-        Guid licenseId, PersonRef person, IReadOnlyList<PaymentRequestRecord> records, ExpectationStepOverlay? overlay,
-        CancellationToken ct)
+        Guid licenseId, IReadOnlySet<Guid> customerIds, IReadOnlyList<PaymentRequestRecord> records, ExpectationStepOverlay? overlay,
+        bool proofOnly, CancellationToken ct)
     {
         var recordIds = records.Select(r => r.Id).ToList();
         var lines = await db.PaymentRequestRecordOrders.AsNoTracking()
             .Where(o => recordIds.Contains(o.RecordId))
             .Select(o => new { o.RecordId, o.OrderId, o.PriceAtRequest })
             .ToListAsync(ct);
-        var members = await db.PaymentRequestMembers.AsNoTracking()
+        // Kayıttaki diğer üyeler yalnız güvenilirlik bayrağı için gerekir. Kalanı değiştirmezler.
+        var members = proofOnly ? [] : await db.PaymentRequestMembers.AsNoTracking()
             .Where(m => recordIds.Contains(m.RecordId))
             .Select(m => new { m.RecordId, m.WpfCustomerId })
             .ToListAsync(ct);
         var orderIds = lines.Select(l => l.OrderId).Distinct().ToList();
-        var orders = await db.Orders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id))
-            .ToListAsync(ct);
+        var orderQuery = db.Orders.AsNoTracking().Where(o => o.LicenseId == licenseId && orderIds.Contains(o.Id));
+        if (proofOnly)
+        {
+            // ToLabelFacts ve tutar hesabının alanları. Siparişin mesajı ve kullanıcı adı gerekmez.
+            orderQuery = orderQuery.Select(o => new Order
+            {
+                Id = o.Id, CustomerId = o.CustomerId, Price = o.Price, Code = o.Code, PrintedAt = o.PrintedAt,
+                CancelledAt = o.CancelledAt, CancelSetAt = o.CancelSetAt, IsTentativeBackup = o.IsTentativeBackup,
+                IsShippingFee = o.IsShippingFee, ShipmentId = o.ShipmentId, ShipmentSetAt = o.ShipmentSetAt,
+            });
+        }
+        var orders = await orderQuery.ToListAsync(ct);
         // Adım siparişleri; bindirilen adımlarınkiler veritabanından değil bindirmeden, aynı süzgeçle (okunan siparişler). Bindirilen
         // adımların veritabanındaki satırları tek Contains süzgeciyle SQL'de dışarıda kalır; bindirme yoksa süzgeç eklenmez.
         var stepRows = db.PaymentShipmentStepOrders.AsNoTracking()
             .Where(s => s.LicenseId == licenseId && orderIds.Contains(s.OrderId));
+        if (proofOnly)
+            stepRows = stepRows.Where(s => s.BoundShipmentId != null && s.BoundSetAt != null
+                && s.Step.State != PaymentShipmentStepState.Reverting && s.Step.State != PaymentShipmentStepState.Closed);
         if (overlay is not null)
         {
             var overlaid = overlay.StepIds.Distinct().ToList();
@@ -688,28 +825,31 @@ public sealed class PaymentExpectationReader(
             .ToList();
         // Tahsisin ödemesi banka kaynaklı mı (onaylı ve BankHuman ya da BankAuto; S3b planı Karar 11 a): salt okunur tahsis
         // satırı onu saymaz (Karar 17). Ödemesiz tahsis (S5 türleri) banka kaynaklı değildir.
-        var allocations = (await db.PaymentExpectationAllocations.AsNoTracking()
-                .Where(a => a.LicenseId == licenseId && recordIds.Contains(a.ExpectationId))
-                .Select(a => new
-                {
-                    a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt,
-                    BankSourced = db.Payments.Any(p => p.Id == a.PaymentId
-                                                       && p.Status == PaymentStatus.Approved
-                                                       && (p.ApprovalSource == PaymentApprovalSource.BankHuman
-                                                           || p.ApprovalSource == PaymentApprovalSource.BankAuto)),
-                })
-                .ToListAsync(ct))
-            .Select(a => new StoredAllocation(
-                a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt, a.BankSourced))
-            .ToList();
-        var sessions = records.Select(r => PaymentRequestRules.SessionOf(r.ScopeKey)).OfType<Guid>().Distinct().ToList();
-        var streams = await db.StreamSessions.AsNoTracking()
-            .Where(s => s.LicenseId == licenseId && sessions.Contains(s.Id))
-            .ToDictionaryAsync(s => s.Id, s => s.StartedAt, ct);
+        var allocationQuery = db.PaymentExpectationAllocations.AsNoTracking()
+            .Where(a => a.LicenseId == licenseId && recordIds.Contains(a.ExpectationId));
+        // Kalan için tahsisin kaynağı ve tahsissiz onayların yayın penceresi gerekmez.
+        var allocations = proofOnly
+            ? await allocationQuery.Where(a => a.ReversedAt == null).Select(a => new StoredAllocation(
+                a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt, false)).ToListAsync(ct)
+            : await allocationQuery.Select(a => new StoredAllocation(
+                a.Id, a.ExpectationId, a.Kind, a.Amount, a.CreatedAt, a.ReversedAt,
+                db.Payments.Any(p => p.Id == a.PaymentId && p.Status == PaymentStatus.Approved
+                    && (p.ApprovalSource == PaymentApprovalSource.BankHuman || p.ApprovalSource == PaymentApprovalSource.BankAuto))))
+                .ToListAsync(ct);
+        var streams = new Dictionary<Guid, DateTimeOffset>();
+        if (!proofOnly)
+        {
+            var sessions = records.Select(r => PaymentRequestRules.SessionOf(r.ScopeKey)).OfType<Guid>().Distinct().ToList();
+            streams = await db.StreamSessions.AsNoTracking()
+                .Where(s => s.LicenseId == licenseId && sessions.Contains(s.Id))
+                .ToDictionaryAsync(s => s.Id, s => s.StartedAt, ct);
+        }
 
-        // Siparişin müşterisi ve kaydın üyeleri asıl kayda tek çözümle: kopyanın Id'siyle saklanmış olabilirler.
-        var canonical = await ids.CanonicalHexOfAsync(
+        // Kanıt okumasında customerIds zaten kopyaları da içerir. Diğer okumalarda siparişin
+        // müşterisi ve kaydın üyeleri asıl kayda birlikte çözülür.
+        var canonical = proofOnly ? null : await ids.CanonicalHexOfAsync(
             licenseId, orders.Select(o => o.CustomerId).Concat(members.Select(m => m.WpfCustomerId)), ct);
+        string CustomerOf(string id) => canonical is null ? id : canonical[id];
 
         return new Details(
             lines.GroupBy(l => l.RecordId).ToDictionary(
@@ -718,15 +858,15 @@ public sealed class PaymentExpectationReader(
                     .Select(l => new ExpectationRecordOrder(l.OrderId, l.PriceAtRequest))
                     .ToList()),
             members
-                .Where(m => !PaymentPersonKey.TryParseGuid(canonical[m.WpfCustomerId], out var id)
-                            || !person.Members.Contains(id))
+                .Where(m => !PaymentPersonKey.TryParseGuid(CustomerOf(m.WpfCustomerId), out var id)
+                            || !customerIds.Contains(id))
                 .Select(m => m.RecordId)
                 .ToHashSet(),
             orders.ToDictionary(o => o.Id, o => new ExpectationOrder(
                 o.Id,
                 o.Price,
                 Contributes: PaymentRequestRules.Contributes(o),
-                InPerson: PaymentRequestRules.IsMemberCustomer(canonical[o.CustomerId], person.Members, NoRawMembers),
+                InPerson: PaymentRequestRules.IsMemberCustomer(CustomerOf(o.CustomerId), customerIds, NoRawMembers),
                 o.CancelledAt,
                 o.CancelSetAt,
                 o.ShipmentId,

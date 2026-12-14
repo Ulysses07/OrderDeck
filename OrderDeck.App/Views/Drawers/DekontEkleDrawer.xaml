@@ -12,7 +12,7 @@
 
          Etiketler alanların ÜSTÜNDE (400px tek sütun); aynı kalıp
          GiveawayDrawer'da da var, iki çekmece tutarlı okunuyor. -->
-    <Grid Margin="{StaticResource OD.Pad.5}">
+    <Grid Margin="{StaticResource OD.Pad.5}" IsEnabled="{Binding CanEdit}">
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -23,6 +23,10 @@
                 <TextBlock Text="Müşteriden ödeme geldiğinde kargo adımını buradan yürüt."
                            Style="{StaticResource OD.Text.Hint}"
                            Margin="0"/>
+                <TextBlock Text="Mod kapalı: müşterinin bütün ödenmemiş siparişleri bağlanır."
+                           Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap"
+                           Visibility="{Binding ShowLocalAttachWarning, Converter={StaticResource BoolToVisibleConverter}}"
+                           Margin="{StaticResource OD.Pad.Top3}"/>
 
                 <!-- Zorunluluğu form söyler: müşteri boşken Kaydet yalnız
                      pasifleşir, satır içi hata görünmez. Eski formdaki
@@ -62,7 +66,10 @@
         <!-- Hata ve eylemler kaydırma DIŞINDA: kaydetme hatası formun neresinde
              olursan ol görünmeli (GiveawayDrawer ile aynı kalıp). -->
         <StackPanel Grid.Row="1" Margin="{StaticResource OD.Pad.Top5}">
-            <TextBlock Text="{Binding ErrorMessage}" TextWrapping="Wrap"
+            <TextBlock Text="Kaydediliyor…" Style="{StaticResource OD.Text.Hint}"
+                       Visibility="{Binding CanEdit, Converter={StaticResource BoolToCollapsedConverter}}"/>
+            <TextBlock x:Name="SaveError" Text="{Binding ErrorMessage}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite"
                        FontFamily="{StaticResource OD.Font.Sans}"
                        FontSize="{StaticResource OD.Font.F1}"
                        Foreground="{StaticResource OD.Brush.Accent}"

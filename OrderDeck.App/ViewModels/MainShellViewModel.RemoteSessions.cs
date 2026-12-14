@@ -23,9 +23,15 @@ public sealed partial class MainShellViewModel
     /// <summary>Satış akışı turunun sonu (arka plan iş parçacığı): dispatcher'a taşınır, turu bekletmez.</summary>
     private void OnSalesTourCompleted(object? sender, EventArgs e)
     {
-        if (RemoteSessions is null) return;
-        if (_dispatcher.CheckAccess()) RefreshRemoteSessions();
-        else _dispatcher.BeginInvoke(RefreshRemoteSessions);
+        void Apply()
+        {
+            // Kip değişen turda akıştan hiçbir satır gelmeyebilir.
+            _openGelenOdemeler?.ManualEntry.RefreshManualShipmentContext();
+            RefreshRemoteSessions();
+        }
+
+        if (_dispatcher.CheckAccess()) Apply();
+        else _dispatcher.BeginInvoke(Apply);
     }
 
     /// <summary>Çipleri ve bandı yeniden kurar (UI iş parçacığında). Hatası kabuğu düşürmez.</summary>

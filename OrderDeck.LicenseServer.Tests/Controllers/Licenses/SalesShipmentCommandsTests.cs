@@ -433,6 +433,39 @@ public sealed class SalesShipmentCommandsTests
         (await kit.ShipmentsOfAsync(alias.ToString("N"))).Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task Attach_BirlestirilmisMusteri_GercekVeSahteAyniAdaylar()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var canonical = Guid.NewGuid();
+        var alias = Guid.NewGuid();
+        await kit.SeedProjectionAsync(canonical);
+        await kit.SeedProjectionAsync(alias, mergedInto: canonical);
+        var customer = canonical.ToString("N");
+        var copy = alias.ToString("N");
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var order = await kit.SeedOrderAsync(session, o => o.CustomerId = customer);
+        var leftover = await kit.SeedOrderAsync(session, o => o.CustomerId = copy);
+        var oldFile = await kit.SeedShipmentAsync(copy, ShipmentStatus.Held, 100m, derived: true);
+        await kit.SeedOrderAsync(session, o => { o.CustomerId = copy; o.ShipmentId = oldFile.Id; });
+
+        using var stale = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), customer, Guid.NewGuid(),
+            [(leftover.Id, leftover.SyncVersion)]));
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var problem = await Kit.ProblemAsync(stale);
+        problem.GetProperty("title").GetString().Should().Be("stale");
+        problem.GetProperty("candidates").EnumerateArray().Single().GetProperty("orderId").GetGuid().Should().Be(order.Id);
+
+        var proposed = Guid.NewGuid();
+        using var success = await kit.SendAsync(AttachSubset(kit, Guid.NewGuid(), copy, proposed, [(order.Id, order.SyncVersion)]));
+        success.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = (await Kit.ReadAsync(success)).Result;
+        result.GetProperty("shipmentId").GetGuid().Should().Be(proposed);
+        result.GetProperty("pool").GetDecimal().Should().Be(order.Price);
+        (await kit.OrderAsync(leftover.Id)).ShipmentId.Should().BeNull();
+        (await kit.OrderAsync(order.Id)).ShipmentId.Should().Be(proposed);
+    }
+
     /// <summary>
     /// Açılacak dosyanın Id'si sunucuda zaten varsa — başka lisansta ya da bu lisansta (ör. kabul edilmiş dosya; seçilmez,
     /// §4.10-6) — 409 <c>content-conflict</c>, 500 değil (Shipments'ın birincil anahtarı yalnız Id). Hiçbir şey yazılmaz;
