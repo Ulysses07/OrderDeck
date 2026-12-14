@@ -22,7 +22,7 @@ internal sealed class BankShippingDecisionFlow(
     ILogger log)
 {
     internal const string Stale = "Bilgi değişti, yenilendi";
-    private const string ModeOff = "Mod kapalı. ‘Elle gir’ sekmesini kullanın.";
+    private const string ModeOff = "Mod kapalı: 'Elle gir' kullanın";
     private const string NotSent = "Kargo kararı gönderilmedi. Havaleler'de güncel durumu kontrol edin.";
     private const string Unconfirmed = "Kargo işleminin sonucu doğrulanamadı. Güncel durumu kontrol edin.";
 
@@ -180,7 +180,8 @@ internal sealed class BankShippingDecisionFlow(
                 "mode-off" => ModeOff,
                 "too-many-candidates" => "Sipariş adayı sayısı sınırı aşıldı. Bu kartta seçim açılamıyor.",
                 "sibling-pending" => "Bağlı bir kargo adımı bekliyor. Listeyi yenileyip kartı yeniden açın.",
-                "orders-not-allowed" or "invalid-request" or "invalid-decision" =>
+                "orders-not-allowed" => "Karar gönderilemedi",
+                "invalid-request" or "invalid-decision" =>
                     "Kargo kararı kabul edilmedi. Güncel kartı açıp yeniden kontrol edin.",
                 _ when status == 404 => "Kargo adımı artık listede yok. Liste yenilendi.",
                 _ when afterStale => "Siparişler okunamadı. Havaleler'de kargo kartını yeniden açın.",

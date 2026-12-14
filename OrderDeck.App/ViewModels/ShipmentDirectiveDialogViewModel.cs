@@ -48,7 +48,7 @@ public sealed partial class ShipmentDirectiveDialogViewModel : ObservableObject
     public string Heading { get; } = "Müşteri kargo ücretini iletmemiş";
     public string Description { get; } =
         "Gelen tutar sadece ürün toplamı kadar; kargo ücreti dahil değil. Kargo nasıl yönlendirilsin?";
-    public string ExpectedLabel => IsBankDecision ? "Borç" : "Beklenen toplam";
+    public string ExpectedLabel => IsBankDecision ? "Kalan borç" : "Beklenen toplam";
 
     public string PayerNamePlaceholder { get; }
     public string ProductTotalText { get; } = "";

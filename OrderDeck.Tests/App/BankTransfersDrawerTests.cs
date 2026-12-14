@@ -1,11 +1,16 @@
+using System.Globalization;
 using System.Net.Http;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using OrderDeck.App.Services.Drawers;
@@ -14,6 +19,7 @@ using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.App.Views.Shell;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Settings;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
@@ -22,6 +28,8 @@ using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Licensing.Storage;
 using OrderDeck.Tests.Sync;
 using OrderDeck.Tests.TestHelpers;
+using AppHost = OrderDeck.App.AppHost;
+using WpfApp = OrderDeck.App.App;
 using static OrderDeck.App.ViewModels.BankTransferDecisionActions;
 
 namespace OrderDeck.Tests.App;
@@ -78,6 +86,60 @@ public sealed class BankTransfersDrawerTests
             }
         });
 
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData(2550, "25,50 ₺ fark, bakiyeye yazılmadı", false)]
+    [InlineData(-125, "-1,25 ₺ fark, bakiyeye yazılmadı", false)]
+    [InlineData(null, null, false)]
+    [InlineData(null, null, true)]
+    public void OnaylananlarSatiri_SunucuFarkiniVeOnayBilgisiniGosterir(int? kurus, string? expected, bool deleted)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var fixture = new Fixture("approved", deleted);
+            var item = fixture.Detail.OpenedItem with
+            {
+                DecidedAt = At.AddHours(2), ApprovedBy = "staff", ApprovalSource = "bankhuman",
+                ShipmentState = "bound", ShipmentDifference = kurus / 100m
+            };
+            var vm = new BankTransfersViewModel(() => fixture.CurrentScope, (_, lane, _, _) =>
+                Task.FromResult(new BankApiResult<BankTransferPage>(
+                    new BankTransferPage(lane == "approved" ? [item] : [], null), 200, null)));
+            vm.ActivateAsync().GetAwaiter().GetResult();
+            vm.SelectLaneAsync(BankTransferLane.Approved).GetAwaiter().GetResult();
+            var view = new BankTransfersView { DataContext = vm };
+            var window = WpfWait.OffScreenWindow(view, width: 400, height: 700);
+            try
+            {
+                ThemeTestHost.Pump();
+                var row = Assert.Single(VisualDescendants<Button>(view),
+                    button => AutomationProperties.GetName(button) == "Havale ayrıntısını aç");
+                var texts = VisualDescendants<TextBlock>(row).Where(t => t.IsVisible).Select(t => t.Text).ToArray();
+                var tr = CultureInfo.GetCultureInfo("tr-TR");
+                if (deleted)
+                {
+                    Assert.Contains(texts, t => t.Contains("Banka hareketi silindi"));
+                    Assert.Contains(texts, t => t.Contains("Ödeme zamanı · " + At.LocalDateTime.ToString("g", tr)));
+                    Assert.DoesNotContain(texts, t => t.Contains("Hareket zamanı"));
+                }
+                else
+                {
+                    Assert.Contains(texts, t => t.Contains("Hareket zamanı · " + At.LocalDateTime.ToString("g", tr)));
+                    Assert.DoesNotContain(texts, t => t.Contains("Banka hareketi silindi") || t.Contains("Ödeme zamanı"));
+                }
+                Assert.Contains(texts, t => t.Contains("Onay zamanı · " + At.AddHours(2).LocalDateTime.ToString("g", tr)));
+                Assert.Contains(texts, t => t.Contains("Personel"));
+                Assert.Contains(texts, t => t.Contains("Banka onayı"));
+                Assert.Contains("Kargo adımı tamamlandı", texts);
+                if (expected is null)
+                    Assert.DoesNotContain(texts, t => t.Contains("fark"));
+                else
+                    Assert.Contains(expected, texts);
+            }
+            finally { window.Close(); }
+        });
         Assert.Null(error);
     }
 
@@ -252,6 +314,533 @@ public sealed class BankTransfersDrawerTests
         });
 
         Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task GeriAlma_SatisTuruDusunce_UyariyiYalnizAyniHesabaBirKezTasir(
+        bool stateFails, bool accountChanged)
+    {
+        using var fixture = new Fixture("approved");
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        var posts = 0;
+        screen.Respond = request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.EndsWith($"/{screen.Item.Id:D}/revert", request.RequestUri!.AbsolutePath);
+            posts++;
+            screen.Item = screen.Item with { Decision = "unmatched", DecisionRevision = Revision + 1 };
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(
+                new BankRevertResultDto("unmatched", Revision + 1, "rejected", false, false, true)));
+        };
+
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var account = TestBankStateSource.Observation();
+        using var sales = new FakeSalesServer
+        {
+            Bank = account.Bank! with { Enabled = false, Revertable = true, Awaiting = 0, Unmatched = 0, ShippingPending = 0 }
+        };
+        using var transport = new HttpMessageInvoker(sales, disposeHandler: false);
+        var reads = 0;
+        using var http = new HttpClient(new FakeHttpMessageHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/sales/state", StringComparison.Ordinal)
+                && Interlocked.Increment(ref reads) == 2 && stateFails)
+            {
+                if (accountChanged)
+                    account = account with { AccountId = Guid.NewGuid(), AuthGeneration = account.AuthGeneration + 1 };
+                return Task.FromResult(FakeHttpMessageHandler.Empty(503));
+            }
+            return transport.SendAsync(request, CancellationToken.None);
+        })) { BaseAddress = new Uri("https://example.invalid") };
+        var license = new HeartbeatLicense(sales.Lisans);
+        var settings = new AppSettings();
+        var state = new SalesSyncStateService(new LicenseApiClient(http, new LicenseTokenStore()),
+            TestSalesEnvelope.For(db, license), new ReplicaIdentityRepository(db), new SalesSyncStateRepository(db),
+            license, () => settings, NullLogger<SalesSyncStateService>.Instance,
+            () => (account.AccountId, account.AuthGeneration));
+        Assert.Equal(SalesStateTourOutcome.Ok, await state.TourOnceAsync(CancellationToken.None));
+        var source = new SalesSyncBankStateSource(state);
+        var scope = Assert.IsType<BankStateObservation>(source.CurrentBankState);
+        const string message = "Havale onayı geri alındı. · Alıcı ödemeli işaretini müşteri kartından kaldırın.";
+        screen.Run((shell, payments, _) =>
+        {
+            var notifications = new List<string>();
+            shell.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(shell.SalesPushWarning) && shell.SalesPushWarning is { } notice)
+                    notifications.Add(notice);
+            };
+            var actions = screen.RevertActions();
+            actions.SelectedReasonCode = "wrong-customer";
+            WaitFor(actions.RevertAsync());
+            Assert.Equal(1, posts);
+            Assert.Equal(2, Volatile.Read(ref reads));
+            Assert.Equal(message, actions.ResultMessage);
+            if (stateFails)
+            {
+                Assert.Null(source.CurrentBankState);
+                Assert.Null(payments.BankTransfers!.DecisionNotice);
+            }
+            else
+            {
+                Assert.True(payments.IsHavalelerActive);
+                Assert.Equal(message, payments.BankTransfers!.DecisionNotice);
+                Assert.True(screen.Stack.CloseTop());
+            }
+            WaitFor(screen.Opening!);
+            Assert.Single(screen.Stack.Items);
+            Assert.Equal(!stateFails, payments.HasBankTransfers);
+            Assert.Equal(!accountChanged, source.IsBankPostIdentityCurrent(scope));
+            if (stateFails && !accountChanged)
+            {
+                Assert.Equal(message, shell.SalesPushWarning);
+                shell.DismissSalesPushWarningCommand.Execute(null);
+                WaitFor(source.RefreshAsync());
+                Assert.True(WpfWait.Until(() => payments.HasBankTransfers));
+                Assert.Equal(message, Assert.Single(notifications));
+            }
+            else
+                Assert.Empty(notifications);
+            Assert.Null(shell.SalesPushWarning);
+        }, source);
+    }
+
+    [Fact]
+    public async Task GeriAlma_BelirsizPostVeBasarisizSatisTuru_UsttekiBagimsizCekmeceleriKapatmaz()
+    {
+        using var fixture = new Fixture("approved");
+        var item = fixture.Detail.OpenedItem;
+        var screen = new DecisionScreen(item with { Customer = item.Proposal });
+        using var db = new InMemorySqlite();
+        using var sales = new FakeSalesServer
+        {
+            Bank = screen.CurrentBankState.Bank! with { Enabled = false, Revertable = true, Awaiting = 0, ShippingPending = 0 }
+        };
+        using var http = new HttpClient(sales, disposeHandler: false) { BaseAddress = new Uri("https://example.invalid") };
+        var source = await StartSalesSourceAsync(db, sales, http);
+        sales.EnqueueStatus(FakeSalesServer.State, 503);
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        screen.RespondAsync = request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.EndsWith($"/{item.Id:D}/revert", request.RequestUri!.AbsolutePath);
+            Interlocked.Increment(ref posts);
+            return reply.Task;
+        };
+
+        screen.Run((shell, payments, detail) =>
+        {
+            var stack = screen.Stack;
+            var owner = stack.Items[0];
+            var bank = stack.Top!;
+            var notices = new List<string>();
+            shell.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName == nameof(shell.SalesPushWarning) && shell.SalesPushWarning is { } notice)
+                    notices.Add(notice);
+            };
+            Assert.True(detail.CanOpenLocalCustomer);
+            var actions = screen.RevertActions();
+            actions.SelectedReasonCode = "wrong-customer";
+            var pending = actions.RevertAsync();
+            Assert.True(WpfWait.Until(() => Volatile.Read(ref posts) == 1));
+            Assert.False(pending.IsCompleted);
+
+            var search = stack.ShowAsync("Müşteriler", _ => new Grid());
+            var searchDrawer = stack.Top;
+            var note = new TextBox();
+            var edit = stack.ShowAsync("Müşteri Detayı", _ => note);
+            var editor = stack.Top;
+            note.Text = "Kaydedilmemiş not";
+            reply.SetException(new HttpRequestException());
+            WaitFor(pending);
+            WaitFor(screen.Opening!);
+
+            Assert.Null(source.CurrentBankState);
+            Assert.False(payments.HasBankTransfers);
+            Assert.False(detail.CanOpenLocalCustomer);
+            Assert.False(actions.IsCurrent);
+            Assert.True(bank.Completion.IsCompletedSuccessfully);
+            Assert.False(bank.Completion.GetAwaiter().GetResult());
+            Assert.Contains(bank, stack.Items);
+            Assert.False(search.IsCompleted);
+            Assert.False(edit.IsCompleted);
+            Assert.Same(editor, stack.Top);
+            Assert.Equal("Kaydedilmemiş not", Assert.IsType<TextBox>(stack.Top!.Content).Text);
+            const string message = "İşlemin sonucu doğrulanamadı. Listeyi yenileyin.";
+            Assert.Equal(message, shell.SalesPushWarning);
+            shell.DismissSalesPushWarningCommand.Execute(null);
+            Assert.True(stack.CloseTop());
+            Assert.Same(searchDrawer, stack.Top);
+            Assert.True(stack.CloseTop());
+            Assert.Same(owner, Assert.Single(stack.Items));
+            ThemeTestHost.Pump();
+            Assert.Equal(message, Assert.Single(notices));
+            Assert.Null(shell.SalesPushWarning);
+            Assert.Equal(1, posts);
+        }, source);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void HavaleKapsamiGecersizlesince_BagliKartVeBakiyeSonlanir_BagimsizKartinNotuKorunur(
+        bool accountChanged, bool covered)
+    {
+        using var fixture = new Fixture("approved");
+        var item = fixture.Detail.OpenedItem;
+        var screen = new DecisionScreen(item with { Customer = item.Proposal });
+        var scope = screen.CurrentBankState with
+        {
+            Bank = screen.CurrentBankState.Bank! with { Enabled = false, Revertable = true, Awaiting = 0 }
+        };
+        var source = new TestBankStateSource { CurrentBankState = scope };
+        screen.Run((shell, _, detail) =>
+        {
+            var h = screen.Harness;
+            var stack = screen.Stack;
+            var id = fixture.CustomerId.ToString("N");
+            h.CustomerRepo.Insert(new Customer(id, "tiktok", "sentetik_musteri", null, null,
+                1000, 1000, false, null, null, 0, 0m, null, null, null));
+            var labels = new LabelRepository(h.Db);
+            var sessions = new SessionRepository(h.Db);
+            var handler = new FakeHttpMessageHandler(request => request.Method == HttpMethod.Get
+                ? FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new CustomerBalanceDetailsResponse(
+                    new CustomerBalanceDto(fixture.CustomerId, scope.LicenseId, 0m, At), [])))
+                : FakeHttpMessageHandler.Empty(204));
+            using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
+            var api = new LicenseApiClient(http, new LicenseTokenStore());
+            using var services = new ServiceCollection()
+                .AddSingleton<IDrawerService>(stack)
+                .AddTransient(_ => new CustomerDetailViewModel(h.CustomerRepo, labels, h.Labels,
+                    new GiveawayRepository(h.Db), h.Sessions, api, stack))
+                .AddTransient(_ => new CustomerSearchViewModel(h.CustomerRepo,
+                    new CustomerService(h.CustomerRepo, sessions, labels, h.Clock.Object),
+                    sessions, labels, paymentService: null!, dialogService: h.Dialogs))
+                .BuildServiceProvider();
+            var host = (AppHost)RuntimeHelpers.GetUninitializedObject(typeof(AppHost));
+            typeof(AppHost).GetField("<Services>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(host, services);
+            var hostProperty = typeof(WpfApp).GetProperty(nameof(WpfApp.Host))!;
+            var previousHost = WpfApp.Host;
+            try
+            {
+                hostProperty.SetValue(null, host);
+                var owner = stack.Items[0];
+                var bank = stack.Top!;
+                Assert.True(detail.CanOpenLocalCustomer);
+                detail.OpenLocalCustomer();
+                var card = stack.Top!;
+                var customer = Assert.IsType<CustomerDetailViewModel>(
+                    Assert.IsType<CustomerDetailDrawer>(card.Content).DataContext);
+                Assert.True(WpfWait.Until(() => customer.BalanceLoaded));
+                var adding = customer.AddBalanceCommand.ExecuteAsync(null);
+                var balance = stack.Top!;
+                var form = Assert.IsType<AddBalanceDrawer>(balance.Content);
+                Assert.IsType<TextBox>(form.FindName("TbAmount")).Text = "25";
+                Assert.True(Assert.IsType<Button>(form.FindName("BtnSave")).IsEnabled);
+                var chain = new[] { balance, card, bank };
+                var closed = new List<Drawer>();
+                foreach (var drawer in chain) drawer.Closed += closed.Add;
+
+                // Aynı müşterinin menüden açılan ikinci kartı havale zincirine ait değil.
+                Task? searching = null;
+                Drawer? search = null;
+                Drawer? independent = null;
+                if (covered)
+                {
+                    searching = shell.OpenCustomerSearchCommand.ExecuteAsync(null);
+                    search = stack.Top!;
+                    var view = Assert.IsType<CustomerSearchDrawer>(search.Content);
+                    var list = Assert.IsType<ListBox>(view.FindName("ResultsList"));
+                    Assert.True(WpfWait.Until(() => list.Items.Count == 1));
+                    list.SelectedIndex = 0;
+                    list.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                    {
+                        RoutedEvent = Control.MouseDoubleClickEvent
+                    });
+                    independent = stack.Top!;
+                    var editor = Assert.IsType<CustomerDetailViewModel>(
+                        Assert.IsType<CustomerDetailDrawer>(independent.Content).DataContext);
+                    Assert.NotSame(customer, editor);
+                    editor.NotesEdit = "Kaydedilmemiş not";
+                }
+
+                source.Publish(accountChanged
+                    ? scope with { AccountId = Guid.NewGuid(), AuthGeneration = scope.AuthGeneration + 1 }
+                    : null);
+                WaitFor(screen.Opening!);
+                Assert.False(detail.IsCurrent);
+                if (covered)
+                {
+                    Assert.Empty(closed);
+                    Assert.Same(independent, stack.Top);
+                    Assert.False(independent!.Completion.IsCompleted);
+                    Assert.False(searching!.IsCompleted);
+                    var editor = Assert.IsType<CustomerDetailViewModel>(
+                        Assert.IsType<CustomerDetailDrawer>(independent.Content).DataContext);
+                    Assert.Equal("Kaydedilmemiş not", editor.NotesEdit);
+                    Assert.Null(h.CustomerRepo.GetById(id)!.Notes);
+                    Assert.True(balance.Completion.IsCompletedSuccessfully);
+                    Assert.True(card.Completion.IsCompletedSuccessfully);
+                    Assert.True(stack.CloseTop());
+                    Assert.Same(search, stack.Top);
+                    Assert.True(stack.CloseTop());
+                    WaitFor(searching);
+                }
+
+                // Eski form yeniden öne çıkarsa operatör Kaydet'e basabilir.
+                if (stack.Top?.Content is AddBalanceDrawer visible)
+                    Assert.IsType<Button>(visible.FindName("BtnSave")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                ThemeTestHost.Pump();
+                Assert.DoesNotContain(handler.Requests, request => request.Method == HttpMethod.Post);
+                Assert.Same(owner, Assert.Single(stack.Items));
+                if (!covered) Assert.Equal(chain, closed);
+                foreach (var drawer in chain)
+                {
+                    Assert.True(drawer.Completion.IsCompletedSuccessfully);
+                    Assert.False(drawer.Completion.GetAwaiter().GetResult());
+                }
+                WaitFor(adding);
+            }
+            finally { hostProperty.SetValue(null, previousHost); }
+        }, source);
+    }
+
+    private static async Task<SalesSyncBankStateSource> StartSalesSourceAsync(
+        InMemorySqlite db, FakeSalesServer sales, HttpClient http)
+    {
+        new MigrationRunner(db).Run();
+        var account = TestBankStateSource.Observation();
+        var license = new HeartbeatLicense(sales.Lisans);
+        var settings = new AppSettings();
+        var state = new SalesSyncStateService(new LicenseApiClient(http, new LicenseTokenStore()),
+            TestSalesEnvelope.For(db, license), new ReplicaIdentityRepository(db), new SalesSyncStateRepository(db),
+            license, () => settings, NullLogger<SalesSyncStateService>.Instance,
+            () => (account.AccountId, account.AuthGeneration));
+        Assert.Equal(SalesStateTourOutcome.Ok, await state.TourOnceAsync(CancellationToken.None));
+        return new SalesSyncBankStateSource(state);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void GeriAlma_SifirdanIlkShortageOlusunca_KartiHemenAcar(bool allocation, bool success) =>
+        CheckReversalShipping(allocation, success ? 200 : 409, expectRefresh: success);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GeriAlma_SifirSayacOlayiGecikince_EskiKartiYeniSoruylaDegistirir(bool allocation) =>
+        CheckReversalShipping(allocation, 200, expectRefresh: true, delayedCount: true);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task GeriAlma_OncekiSatisTurununSifirYanitiGecikince_YeniShortageKartiniKorur(
+        bool allocation, bool lostReply)
+    {
+        using var fixture = new Fixture(allocation ? "awaiting" : "approved");
+        var part = new BankAllocationRowDto(Guid.NewGuid(), fixture.Request.RecordId, "payment", 40m);
+        var item = fixture.Detail.OpenedItem with { Requests = new(false, [fixture.Request], [], [part]) };
+        var screen = new DecisionScreen(item);
+        var counts = screen.CurrentBankState.Bank! with
+        {
+            Enabled = allocation, Revertable = true, Awaiting = allocation ? 1 : 0, ShippingPending = 1
+        };
+        using var db = new InMemorySqlite();
+        using var sales = new FakeSalesServer { Bank = counts };
+        using var transport = new HttpMessageInvoker(sales, disposeHandler: false);
+        var zeroReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliverZero = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        using var http = new HttpClient(new FakeHttpMessageHandler(async request =>
+        {
+            var response = await transport.SendAsync(request, CancellationToken.None).ConfigureAwait(false);
+            if (request.RequestUri!.AbsolutePath.EndsWith("/sales/state", StringComparison.Ordinal)
+                && Interlocked.Increment(ref reads) == 2)
+            {
+                // Sunucu sıfır sayacını yanıta yazdı. İstemciye ancak geri alma sonuçlanınca ulaşacak.
+                zeroReady.SetResult();
+                await deliverZero.Task.ConfigureAwait(false);
+            }
+            return response;
+        })) { BaseAddress = new Uri("https://example.invalid") };
+        var source = await StartSalesSourceAsync(db, sales, http);
+        var oldStep = new ShippingStepItemDto(Guid.NewGuid(), 3, "needsdecision", "shortage", null,
+            Guid.NewGuid(), 80m, item.Proposal!, null, 1, false, false, ["normal", "hold"], 40m, null, At);
+        var newStep = oldStep with { Id = Guid.NewGuid(), PaymentId = Guid.NewGuid() };
+        var posts = 0;
+        screen.Respond = request =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                Assert.Equal("/api/panel/bank-transfers/shipping-steps?state=pending", request.RequestUri!.PathAndQuery);
+                var page = new ShippingStepListDto([posts == 0 ? oldStep : newStep]);
+                return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
+            }
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal(allocation ? $"/api/panel/payment-expectations/allocations/{part.Id:D}/reverse"
+                : $"/api/panel/bank-transfers/{item.Id:D}/revert", request.RequestUri!.AbsolutePath);
+            posts++;
+            sales.Bank = counts;
+            if (!allocation) screen.Item = item with { Decision = "unmatched", DecisionRevision = Revision + 1 };
+            if (lostReply) throw new HttpRequestException();
+            return FakeHttpMessageHandler.Json(200, allocation
+                ? JsonSerializer.Serialize(new AllocationReverseResultDto(part.Id, At))
+                : JsonSerializer.Serialize(new BankRevertResultDto("unmatched", Revision + 1, "rejected", false, false, false)));
+        };
+
+        screen.Run((shell, payments, _) =>
+        {
+            var shipping = Assert.IsType<BankShippingStepsViewModel>(payments.BankTransfers!.ShippingSteps);
+            Assert.True(WpfWait.Until(() => !shipping.IsLoading));
+            Assert.Equal(oldStep.Id, Assert.Single(shipping.Rows).Step.Id);
+            sales.Bank = counts with { ShippingPending = 0 };
+            var previousTour = source.RefreshAsync();
+            Task pending;
+            try
+            {
+                WaitFor(zeroReady.Task);
+                var actions = screen.RevertActions();
+                actions.SelectedReasonCode = "wrong-customer";
+                pending = allocation
+                    ? actions.ReverseAllocationAsync(Assert.Single(actions.Allocations))
+                    : actions.RevertAsync();
+                Assert.True(WpfWait.Until(() => actions.ResultMessage is not null));
+                Assert.Equal(lostReply ? "İşlemin sonucu doğrulanamadı. Listeyi yenileyin."
+                    : allocation ? "Tahsis geri alındı." : "Havale onayı geri alındı.", actions.ResultMessage);
+                Assert.Equal(1, source.CurrentBankState!.Bank!.ShippingPending);
+                Assert.Equal(2, Volatile.Read(ref reads));
+            }
+            finally { deliverZero.TrySetResult(); }
+
+            WaitFor(previousTour);
+            WaitFor(pending);
+            Assert.Equal(3, Volatile.Read(ref reads));
+            Assert.Equal(1, source.CurrentBankState!.Bank!.ShippingPending);
+            Assert.True(WpfWait.Until(() => shipping.HasCard && !shipping.IsLoading
+                && shipping.Rows.Count == 1 && shipping.Rows[0].Step.Id == newStep.Id));
+            Assert.Equal(counts.Awaiting + 1, shell.PendingBankPaymentCount);
+            Assert.Equal(1, posts);
+        }, source);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 200)]
+    [InlineData(true, 200)]
+    [InlineData(false, 408)]
+    [InlineData(true, 503)]
+    public void GeriAlma_BelirsizYanitta_TekPostlaKartiOkurVeBelirsizligiKorur(bool allocation, int status) =>
+        CheckReversalShipping(allocation, status, expectRefresh: true, uncertain: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DekontBaginiKaldirma_SifirSayactaSatisTurunuBaslatmaz(bool uncertain) =>
+        CheckReversalShipping(false, 200, expectRefresh: false, uncertain: uncertain, unlink: true);
+
+    private static void CheckReversalShipping(bool allocation, int status, bool expectRefresh,
+        bool delayedCount = false, bool uncertain = false, bool unlink = false)
+    {
+        using var fixture = new Fixture(allocation ? "awaiting" : unlink ? "closedbyreceipt" : "approved");
+        var part = new BankAllocationRowDto(Guid.NewGuid(), fixture.Request.RecordId, "payment", 40m);
+        var item = fixture.Detail.OpenedItem with { Requests = new(false, [fixture.Request], [], [part]) };
+        var screen = new DecisionScreen(item);
+        var initial = screen.CurrentBankState;
+        if (!allocation)
+            screen.Publish(initial with { Bank = initial.Bank! with { Enabled = false, Revertable = true, Awaiting = 0 } });
+        var zero = screen.CurrentBankState;
+        if (delayedCount)
+            screen.Publish(zero with { Bank = zero.Bank! with { ShippingPending = 1 } });
+        var step = new ShippingStepItemDto(Guid.NewGuid(), 3, "needsdecision", "shortage", null,
+            Guid.NewGuid(), 80m, item.Proposal!, null, 1, false, false, ["normal", "hold"], 40m, null, At);
+        var oldStep = step with { Id = Guid.NewGuid(), PaymentId = Guid.NewGuid() };
+        var refreshes = 0;
+        var posts = 0;
+        var stepReads = 0;
+        screen.OnRefresh = () =>
+        {
+            refreshes++;
+            var current = screen.CurrentBankState;
+            Assert.Equal(0, current.Bank!.ShippingPending);
+            screen.Publish(current with
+            {
+                ObservedAt = current.ObservedAt.AddSeconds(1),
+                Bank = current.Bank! with { ShippingPending = 1 }
+            });
+        };
+        screen.Respond = request =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                Assert.Equal("/api/panel/bank-transfers/shipping-steps?state=pending", request.RequestUri!.PathAndQuery);
+                stepReads++;
+                var page = new ShippingStepListDto([posts == 0 ? oldStep : step]);
+                return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
+            }
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal(allocation ? $"/api/panel/payment-expectations/allocations/{part.Id:D}/reverse"
+                : $"/api/panel/bank-transfers/{item.Id:D}/revert", request.RequestUri!.AbsolutePath);
+            posts++;
+            if (delayedCount)
+                screen.ObserveWithoutNotification(zero with { ObservedAt = zero.ObservedAt.AddSeconds(1) });
+            if (status == 409) return FakeHttpMessageHandler.Problem(409, "stale");
+            if (!allocation) screen.Item = item with { Decision = "unmatched", DecisionRevision = Revision + 1 };
+            if (status == 0) throw new HttpRequestException();
+            if (uncertain) return FakeHttpMessageHandler.Empty(status);
+            return FakeHttpMessageHandler.Json(200, allocation
+                ? JsonSerializer.Serialize(new AllocationReverseResultDto(part.Id, At))
+                : JsonSerializer.Serialize(new BankRevertResultDto("unmatched", Revision + 1,
+                    unlink ? "approved" : "rejected", false, false, false)));
+        };
+
+        screen.Run((shell, payments, _) =>
+        {
+            var shipping = Assert.IsType<BankShippingStepsViewModel>(payments.BankTransfers!.ShippingSteps);
+            Assert.True(WpfWait.Until(() => !shipping.IsLoading));
+            Assert.Equal(delayedCount, shipping.HasCard);
+            if (delayedCount) Assert.Equal(oldStep.Id, Assert.Single(shipping.Rows).Step.Id);
+            var actions = screen.RevertActions();
+            if (allocation)
+                WaitFor(actions.ReverseAllocationAsync(Assert.Single(actions.Allocations)));
+            else
+            {
+                actions.SelectedReasonCode = "wrong-customer";
+                WaitFor(actions.RevertAsync());
+            }
+
+            Assert.Equal(1, posts);
+            Assert.Equal(expectRefresh ? 1 : 0, refreshes);
+            Assert.True(WpfWait.Until(() => !shipping.IsLoading));
+            Assert.Equal((delayedCount ? 1 : 0) + refreshes, stepReads);
+            Assert.Equal(expectRefresh, shipping.HasCard);
+            Assert.Equal(screen.CurrentBankState.Bank!.Awaiting + refreshes, shell.PendingBankPaymentCount);
+            if (expectRefresh)
+                Assert.Equal(step.Id, Assert.Single(shipping.Rows).Step.Id);
+            else
+                Assert.Empty(shipping.Rows);
+            if (uncertain)
+            {
+                Assert.Null(actions.RevertResult);
+                Assert.Equal("İşlemin sonucu doğrulanamadı. Listeyi yenileyin.", actions.ResultMessage);
+                Assert.Equal(actions.ResultMessage, payments.BankTransfers!.DecisionNotice);
+            }
+            Assert.Null(shell.SalesPushWarning);
+        });
     }
 
     [Theory]
@@ -738,8 +1327,10 @@ public sealed class BankTransfersDrawerTests
         };
         public event EventHandler? BankStateChanged;
         public DrawerStack Stack { get; } = new();
+        public MainShellTestHarness.Harness Harness { get; private set; } = null!;
         public Task? Opening { get; private set; }
         public Func<HttpRequestMessage, HttpResponseMessage>? Respond { get; set; }
+        public Func<HttpRequestMessage, Task<HttpResponseMessage>>? RespondAsync { get; set; }
         public Action? OnRefresh { get; set; }
         public int PageReads { get; private set; }
 
@@ -754,6 +1345,9 @@ public sealed class BankTransfersDrawerTests
 
         public void PublishNext() =>
             Publish(CurrentBankState with { ObservedAt = CurrentBankState.ObservedAt.AddSeconds(30) });
+
+        // Satış servisi gözlemi güncelledi, olay henüz arayüze ulaşmadı.
+        public void ObserveWithoutNotification(BankStateObservation next) => CurrentBankState = next;
 
         public void Publish(BankStateObservation next)
         {
@@ -771,13 +1365,21 @@ public sealed class BankTransfersDrawerTests
             return vm;
         }
 
-        public void Run(Action<MainShellViewModel, GelenOdemelerViewModel, BankTransferDecisionViewModel> check)
+        public BankTransferRevertViewModel RevertActions()
+        {
+            var detail = Assert.IsType<BankTransferDecisionDrawer>(Stack.Top!.Content);
+            var panel = Assert.IsType<StackPanel>(detail.FindName("RevertPanels"));
+            return Assert.IsType<BankTransferRevertViewModel>(panel.DataContext);
+        }
+
+        public void Run(Action<MainShellViewModel, GelenOdemelerViewModel, BankTransferDecisionViewModel> check,
+            IBankStateSource? bankState = null)
         {
             var error = ThemeTestHost.RunOnSta(() =>
             {
                 SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
                 var openingDetails = true;
-                var handler = new FakeHttpMessageHandler(request =>
+                var handler = new FakeHttpMessageHandler(async request =>
                 {
                     const string path = "/api/panel/bank-transfers?state=";
                     if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery == path + "awaiting&take=50")
@@ -786,7 +1388,12 @@ public sealed class BankTransfersDrawerTests
                         return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankTransferPage([Item], null)));
                     }
                     if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery == path + "approved&take=50")
-                        return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new BankTransferPage([], null)));
+                    {
+                        var approved = Item.Decision is "approved" or "closedbyreceipt";
+                        if (approved) openingDetails = false;
+                        var page = new BankTransferPage(approved ? [Item] : [], null);
+                        return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(page));
+                    }
                     if (openingDetails && request.Method == HttpMethod.Get && Item.Proposal is { } proposal
                         && request.RequestUri!.PathAndQuery ==
                             $"/api/panel/bank-transfers/{Item.Id:D}/requests?wpfCustomerId={Guid.Parse(proposal.Id):D}")
@@ -794,18 +1401,21 @@ public sealed class BankTransfersDrawerTests
                         openingDetails = false;
                         return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(Item.Requests));
                     }
+                    if (RespondAsync is { } respond) return await respond(request).ConfigureAwait(false);
                     return Respond?.Invoke(request) ?? throw new InvalidOperationException("Beklenmeyen banka isteği.");
                 });
                 using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
-                var scope = CurrentBankState;
+                var source = bankState ?? this;
+                var scope = Assert.IsType<BankStateObservation>(source.CurrentBankState);
                 var auth = new AuthRecord(scope.AccountId, "", "", $"fixture-{Guid.NewGuid():N}", DateTimeOffset.UtcNow.AddHours(1));
                 var api = new LicenseApiClient(http, new LicenseTokenStore(), http)
                 {
                     GetBankAuthSnapshot = () => (auth, scope.AuthGeneration),
                     StartBankRetry = (generation, send) => generation == scope.AuthGeneration ? send(auth) : null
                 };
-                using var harness = MainShellTestHarness.Build(drawers: Stack, bankStateSource: this,
-                    gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => CurrentBankState, api));
+                using var harness = MainShellTestHarness.Build(drawers: Stack, bankStateSource: source,
+                    gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState, api));
+                Harness = harness;
                 var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
                 var owner = Assert.Single(Stack.Items);
                 try

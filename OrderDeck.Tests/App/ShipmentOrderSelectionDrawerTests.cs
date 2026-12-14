@@ -119,7 +119,8 @@ public class ShipmentOrderSelectionDrawerTests
         Assert.True(escape.Handled);
     }
 
-    private static void WithShell(Action<Window, DrawerStack, PageStack> check)
+    internal static void WithShell(Action<Window, DrawerStack, PageStack> check,
+        Func<DrawerStack, PageStack, MainShellTestHarness.Harness>? createHarness = null)
     {
         var error = ThemeTestHost.RunOnSta(() =>
         {
@@ -144,6 +145,8 @@ public class ShipmentOrderSelectionDrawerTests
             try
             {
                 hostProperty.SetValue(null, testHost);
+                using var harness = createHarness?.Invoke(stack, pages);
+                if (harness is not null) shell.DataContext = harness.Vm;
                 window = new Window
                 {
                     Content = shell, Width = 960, Height = 720, Left = -10000, Top = -10000,
@@ -164,6 +167,105 @@ public class ShipmentOrderSelectionDrawerTests
         });
 
         Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void SeciciBilgisi_ToplamVeFarkYonunuGosterir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var first = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var last = new ShipmentSelectionStream(Guid.NewGuid(), first.StartedAt.AddDays(1), true);
+            var older = new ShipmentSelectionOrder(Guid.NewGuid(), 1, first.Id, "tiktok", "A1", 200m);
+            var recent = new ShipmentSelectionOrder(Guid.NewGuid(), 2, last.Id, "tiktok", "B1", 500m);
+            foreach (var (product, expected) in new[]
+            {
+                (500m, "Son yayın: 580 ₺, ödemeden 300 ₺ fazla"),
+                (200m, "Son yayın: 280 ₺, ödemeyle aynı"),
+                (150.5m, "Son yayın: 230,5 ₺, ödemeden 49,5 ₺ az")
+            })
+            {
+                var input = new ShipmentSelectionInput(3, 280m, new(750m, 80m, false),
+                    [first, last], [older, recent with { Price = product }],
+                    OldestPrefix: new(1, 200m, 80m), LastStream: new(last.Id, product, 80m, 280m - product - 80m));
+                var vm = new ShipmentOrderSelectionViewModel(input, [Attach]);
+                var stack = new DrawerStack();
+                _ = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+                var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+                Arrange(view, 400, 650);
+                var texts = Descendants<TextBlock>(view).Where(t => t.Visibility == Visibility.Visible)
+                    .Select(t => t.Text).ToArray();
+                Assert.Contains("En eski siparişler: 280 ₺, ödemeyle aynı", texts);
+                Assert.Contains(expected, texts);
+                Assert.Contains("canlı, devredilince bağlanır", texts);
+                Assert.False(vm.CanSubmit);
+                Assert.False(vm.HasReleasePending);
+                Assert.All(vm.Groups.SelectMany(g => g.Products), row => Assert.False(row.IsSelected));
+                Assert.True(stack.CloseTop());
+            }
+        });
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public void CanliGrup_DarKabukta_BaslikVeToplamTekSatirdaKalir() =>
+        WithShell((window, stack, pages) =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(),
+                new DateTimeOffset(new DateTime(2026, 12, 14, 18, 0, 0, DateTimeKind.Local)), true);
+            var orders = Enumerable.Range(1, 12).Select(n => new ShipmentSelectionOrder(
+                Guid.NewGuid(), n, stream.Id, "tiktok", $"P{n}", 1000m, Live: true)).ToArray();
+            var vm = new ShipmentOrderSelectionViewModel(new(1, 12000m, new(750m, 80m, false),
+                [stream], orders), [Attach]);
+            _ = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            ThemeTestHost.Pump();
+            window.UpdateLayout();
+
+            Assert.InRange(window.ActualWidth, 959d, 961d);
+            Assert.Equal(400d, Assert.Single(Descendants<DrawerHost>(window)).ActualWidth, 1);
+            var group = Assert.Single(vm.Groups);
+            var texts = Descendants<TextBlock>(view).Where(t => t.IsVisible && t.DataContext == group).ToArray();
+            var header = Assert.Single(texts, t => t.Text.Contains("12 ürün · 12.000,00 ₺"));
+            var line = new TextBlock
+            {
+                Style = header.Style, Language = header.Language, Text = header.Text,
+                Margin = new Thickness(0), TextWrapping = TextWrapping.NoWrap
+            };
+            line.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Assert.InRange(header.ActualHeight, line.DesiredSize.Height - 1, line.DesiredSize.Height + 1);
+            Assert.True(header.ActualWidth + 1 >= line.DesiredSize.Width);
+            Assert.Equal(TextWrapping.NoWrap, header.TextWrapping);
+            Assert.Contains(texts, t => t.Text == "canlı, devredilince bağlanır");
+            Assert.False(vm.CanSubmit);
+            Assert.True(stack.CloseTop());
+        });
+
+    [Fact]
+    public void ElleGir_CanliYayiniHemenBaglarken_DevirUyarisiGostermez()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, true);
+            var order = new ShipmentSelectionOrder(Guid.NewGuid(), 1, stream.Id, "tiktok", "A1", 200m,
+                Live: true, WaitsForRelease: false);
+            var vm = new ShipmentOrderSelectionViewModel(new(null, 200m, new(null, null, false),
+                [stream], [order]), [Attach]);
+            var stack = new DrawerStack();
+            _ = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            Arrange(view, 400, 650);
+            var group = Assert.Single(vm.Groups);
+            var labels = Descendants<TextBlock>(view)
+                .Where(t => t.Visibility == Visibility.Visible && t.DataContext == group).Select(t => t.Text).ToArray();
+            Assert.Contains("Canlı", labels);
+            Assert.DoesNotContain(labels, text => text.Contains("devredilince"));
+            Click(Find<Button>(view, "SelectAllButton"));
+            Assert.True(vm.CanSubmit);
+            Assert.False(vm.HasReleasePending);
+            Assert.True(stack.CloseTop());
+        });
+        Assert.Null(error);
     }
 
     [Fact]
@@ -381,7 +483,7 @@ public class ShipmentOrderSelectionDrawerTests
     private static T Find<T>(DependencyObject root, string name) where T : FrameworkElement =>
         Assert.Single(Descendants<T>(root), element => element.Name == name);
 
-    private static IEnumerable<T> Descendants<T>(DependencyObject root) where T : DependencyObject
+    internal static IEnumerable<T> Descendants<T>(DependencyObject root) where T : DependencyObject
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
         {

@@ -17,6 +17,7 @@ public sealed partial class MainShellViewModel
     private BankTransferDecisionActions? _bankDecisionActions;
     private BankTransferRevertViewModel? _bankRevertActions;
     private Drawer? _bankDecisionDrawer;
+    private readonly List<Drawer> _bankCustomerDrawers = [];
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPendingBankPayments), nameof(GelenOdemelerTooltip))]
@@ -58,8 +59,31 @@ public sealed partial class MainShellViewModel
             decision.RefreshContext();
             _bankDecisionActions?.RefreshContext();
             _bankRevertActions?.RefreshContext();
-            if (!decision.IsCurrent) _bankDecisionDrawer?.Close(false);
+            if (!decision.IsCurrent)
+            {
+                // Üstte bağımsız bir çekmece varsa Finish yalnız sonucu tamamlar.
+                // Bu yüzden kaydı Closed olayını beklemeden, en son açılandan başlayarak bırak.
+                while (_bankCustomerDrawers.Count > 0)
+                {
+                    var child = _bankCustomerDrawers[^1];
+                    UnregisterBankCustomerDrawer(child);
+                    child.Finish(false);
+                }
+                _bankDecisionDrawer?.Finish(false);
+            }
         }
+    }
+
+    private void RegisterBankCustomerDrawer(Drawer drawer)
+    {
+        _bankCustomerDrawers.Add(drawer);
+        drawer.Closed += UnregisterBankCustomerDrawer;
+    }
+
+    private void UnregisterBankCustomerDrawer(Drawer drawer)
+    {
+        drawer.Closed -= UnregisterBankCustomerDrawer;
+        _bankCustomerDrawers.Remove(drawer);
     }
 
     private async Task OpenDekontEkleAsync()
@@ -128,17 +152,33 @@ public sealed partial class MainShellViewModel
         using var vm = owner.CreateDecision(row, scope, isSelected, id => _ = OpenBankCustomerAsync(id, scope, isSelected));
         if (vm is null || !vm.IsCurrent || owner.BankTransfers is not { } transfers) return;
 
-        Task CompleteAsync(Guid? removedId, string message)
+        Task CompleteAsync(Guid? removedId, string message, bool mayOpenShippingStep, bool afterReversal = false)
         {
             if (!isSelected()) return Task.CompletedTask;
-            if (transfers.ShippingSteps is { HasCard: true } shipping)
-                return Task.WhenAll(transfers.CompleteDecisionAsync(removedId, message), shipping.RefreshAsync());
-            if (transfers.ShippingSteps is not null && _bankDecisionActions is { ApprovalApplied: true }
+            // Geri almadan önce başlamış bir tur geç gelip sayacı sıfırlayabilir.
+            // Sayaç pozitifken de yeni tur iste. TourOnceAsync önceki turun bitmesini bekler.
+            if (mayOpenShippingStep && transfers.ShippingSteps is not null
                 && owner.IsHavalelerActive
-                && _bankStateSource is { CurrentBankState: { Bank: { ShippingPending: 0 } } current } bankState
+                && _bankStateSource is { CurrentBankState: { Bank: { } bank } current } bankState
+                && (afterReversal || bank.ShippingPending == 0)
                 && BankShippingStepsViewModel.IsScopeCurrent(scope, current))
                 return transfers.CompleteDecisionAsync(removedId, message, () => RefreshBankStateAsync(bankState));
+            if (transfers.ShippingSteps is { HasCard: true } shipping)
+                return Task.WhenAll(transfers.CompleteDecisionAsync(removedId, message), shipping.RefreshAsync());
             return transfers.CompleteDecisionAsync(removedId, message);
+        }
+
+        async Task CompleteReversalAsync(Guid? removedId, string message)
+        {
+            var refreshShipping = _bankRevertActions is { NeedsShippingRefresh: true };
+            await CompleteAsync(removedId, message, refreshShipping, afterReversal: true);
+
+            // Başarısız satış turu gözlemi temizleyip hem ayrıntıyı hem listeyi kapatabilir.
+            if (!refreshShipping || _disposed) return;
+            if (_openBankDecision == vm && vm.IsCurrent && _bankRevertActions?.ResultMessage == message) return;
+            if (_openGelenOdemeler == owner && owner.IsHavalelerActive && transfers.DecisionNotice == message) return;
+            if (_bankStateSource?.IsBankPostIdentityCurrent(scope) == true)
+                ShowBankShippingNotice(scope, message);
         }
 
         async Task RefreshBankStateAsync(IBankStateSource bankState)
@@ -157,8 +197,9 @@ public sealed partial class MainShellViewModel
                 readConflict = vm.DecisionBlockReason;
                 return RefreshBankStateAsync(source);
             };
-        using var actions = owner.CreateDecisionActions(vm, scope, CompleteAsync);
-        using var revert = owner.CreateRevertActions(vm, scope, CompleteAsync);
+        using var actions = owner.CreateDecisionActions(vm, scope, (id, message) =>
+            CompleteAsync(id, message, _bankDecisionActions is { ApprovalApplied: true }));
+        using var revert = owner.CreateRevertActions(vm, scope, CompleteReversalAsync);
         void OnPageRead(BankTransferPage page, BankCountDto counts)
         {
             // Sonucu teslim edilen kararın listeden düşmesi yeni müşteri okuması gerektirmez.

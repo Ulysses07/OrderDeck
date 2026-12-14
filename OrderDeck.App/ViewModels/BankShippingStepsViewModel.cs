@@ -209,7 +209,7 @@ public sealed partial class BankShippingStepsViewModel(
 
         public string Reason => Step.Reason switch
         {
-            "shortage" => "Kargo ücreti eksik",
+            "shortage" => "Ödeme eksik",
             "recipientpays" => "Alıcı ödemeli kargo",
             "ordersetunknown" => "Ödenen siparişler seçilmeli",
             "orderschanged" => "Siparişler değişti",

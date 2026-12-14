@@ -64,11 +64,29 @@
                             <StackPanel>
                                 <TextBlock Text="{Binding Amount, StringFormat='{}{0:N2} ₺'}"
                                            Style="{StaticResource OD.Text.Label}"/>
-                                <TextBlock Text="{Binding OccurredAt.LocalDateTime, StringFormat='{}{0:g}'}"
-                                           Style="{StaticResource OD.Text.Hint}"/>
+                                <TextBlock Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap">
+                                    <TextBlock.Text>
+                                        <MultiBinding Converter="{StaticResource BankTransferShipmentStatusConverter}"
+                                                      ConverterParameter="Times">
+                                            <Binding/>
+                                            <Binding Path="DataContext.Lane"
+                                                     RelativeSource="{RelativeSource AncestorType=ItemsControl}"/>
+                                        </MultiBinding>
+                                    </TextBlock.Text>
+                                </TextBlock>
                                 <TextBlock Style="{StaticResource BankStatus}">
                                     <TextBlock.Text>
                                         <MultiBinding Converter="{StaticResource BankTransferShipmentStatusConverter}">
+                                            <Binding/>
+                                            <Binding Path="DataContext.Lane"
+                                                     RelativeSource="{RelativeSource AncestorType=ItemsControl}"/>
+                                        </MultiBinding>
+                                    </TextBlock.Text>
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource BankStatus}">
+                                    <TextBlock.Text>
+                                        <MultiBinding Converter="{StaticResource BankTransferShipmentStatusConverter}"
+                                                      ConverterParameter="Difference">
                                             <Binding/>
                                             <Binding Path="DataContext.Lane"
                                                      RelativeSource="{RelativeSource AncestorType=ItemsControl}"/>

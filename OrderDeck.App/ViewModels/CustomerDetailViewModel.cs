@@ -38,6 +38,22 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// <summary>Çekmece açmanın tek yolu (spec §6). Çekmece gerektirmeyen testlerde null kalabilir.</summary>
     private readonly IDrawerService? _drawers;
 
+    // Yalnız havaleden açılan kart ve onun işlem çekmeceleri aynı karara bağlıdır.
+    internal (Drawer Card, Action<Drawer> Register)? BankDrawers { get; set; }
+
+    private Task<bool> ShowDrawerAsync(string title, Func<Drawer, object> buildContent)
+    {
+        if (BankDrawers is not { } bank) return _drawers!.ShowAsync(title, buildContent);
+        // Örneğin etiket iptali tamamlandığında kart kapanmış veya örtülmüş olabilir.
+        if (!bank.Card.IsTop || bank.Card.Completion.IsCompleted) return Task.FromResult(false);
+        return _drawers!.ShowAsync(title, drawer =>
+        {
+            var content = buildContent(drawer);
+            bank.Register(drawer);
+            return content;
+        });
+    }
+
     /// <summary>Açık kargo dosyası sayımı (iki açık kargo uyarısı). DI kayıtlı tekil örneği verir;
     /// testlerin çoğu vermez — uyarı o zaman hiç gösterilmez.</summary>
     private readonly ShipmentRepository? _shipments;
@@ -318,7 +334,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
                 return;
             }
 
-            var confirmed = await _drawers.ShowAsync("Alıcı ödemeli işaretini kaldır",
+            var confirmed = await ShowDrawerAsync("Alıcı ödemeli işaretini kaldır",
                 drawer => Views.Drawers.MessageDrawer.ForConfirm(drawer,
                     "Bu kişinin bağlı hesaplarındaki alıcı ödemeli işareti kaldırılsın mı?", "Kaldır"));
             if (!confirmed || !ReferenceEquals(_paymentPerson, person) || !CheckBankScope()) return;
@@ -420,7 +436,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         var label = DisplayName ?? Username;
         Views.Drawers.AddBalanceDrawer? view = null;
-        var ok = await _drawers.ShowAsync("Bakiye Ekle",
+        var ok = await ShowDrawerAsync("Bakiye Ekle",
             d => view = Views.Drawers.AddBalanceDrawer.Create(d, _api, projectionId, label));
 
         if (ok && view!.Saved)
@@ -491,7 +507,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         if (targets.Count == 0) return;
 
         Views.Drawers.CancelLabelDrawer? view = null;
-        var ok = await _drawers.ShowAsync("Etiket İptali",
+        var ok = await ShowDrawerAsync("Etiket İptali",
             d => view = Views.Drawers.CancelLabelDrawer.Create(d));
         if (!ok) return;
 
@@ -530,7 +546,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
                 var parent = _labels.GetById(labelId);
                 if (parent is null) continue;
 
-                await _drawers.ShowAsync(
+                await ShowDrawerAsync(
                     $"'{parent.Username}' yedekleri ({backups.Count})",
                     d => Views.Drawers.BackupTransferDrawer.Create(
                         d, _labelService, parent, backups, BackupConfirmed, _editor));

@@ -7,6 +7,33 @@ namespace OrderDeck.Tests.ViewModels;
 
 public sealed class BankShippingDecisionTests
 {
+    [Theory]
+    [InlineData(409, "stale", "Bilgi değişti, yenilendi")]
+    [InlineData(409, "mode-off", "Mod kapalı: 'Elle gir' kullanın")]
+    [InlineData(400, "orders-not-allowed", "Karar gönderilemedi")]
+    public async Task KargoHatalari_AdimTuruneUygunMesajVerir(int status, string code, string message)
+    {
+        var fixture = new Fixture(selectable: false)
+        {
+            Prompt = _ => Task.FromResult<BankShippingChoice?>(new("hold")),
+            DecisionReply = Task.FromResult(new BankApiResult<ShippingDecideResultDto>(null, status, code))
+        };
+        fixture.Step = fixture.Step with
+        {
+            State = "boundneedsdecision", Reason = "threshold", AllowedDecisions = ["hold", "ship-now"]
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Equal(message, Assert.Single(fixture.Notices));
+        Assert.Empty(fixture.ShellNotices);
+        Assert.Empty(fixture.CandidateReads);
+        Assert.Single(fixture.Prompts);
+        Assert.Null(Assert.Single(fixture.Posts).Request.OrderIds);
+        Assert.Equal(status == 409 ? 1 : 0, fixture.Refreshes);
+        Assert.Empty(fixture.Effects);
+    }
+
     [Fact]
     public async Task GecikenKargoAdayi_BaskaHavaleAcilinca_Gosterilmez()
     {

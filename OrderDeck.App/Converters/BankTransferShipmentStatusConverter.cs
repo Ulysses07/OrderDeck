@@ -7,10 +7,37 @@ namespace OrderDeck.App.Converters;
 
 public sealed class BankTransferShipmentStatusConverter : IMultiValueConverter
 {
-    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture) =>
-        values is [BankTransferItem row, BankTransferLane.Approved]
-            ? BankTransferRevertViewModel.FormatShipmentStatus(row) ?? string.Empty
-            : string.Empty;
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values is not [BankTransferItem row, BankTransferLane lane]) return string.Empty;
+        if (parameter is "Times")
+        {
+            var occurred = row.OccurredAt.LocalDateTime.ToString("g", culture);
+            if (lane != BankTransferLane.Approved) return occurred;
+
+            var lines = new List<string>();
+            if (row.TransactionDeleted)
+            {
+                lines.Add("Banka hareketi silindi");
+                lines.Add($"Ödeme zamanı · {occurred}");
+            }
+            else
+                lines.Add($"Hareket zamanı · {occurred}");
+            if (row.DecidedAt is { } at)
+                lines.Add($"Onay zamanı · {at.LocalDateTime.ToString("g", culture)}");
+            var approval = string.Join(" · ", new[]
+            {
+                BankTransferRevertViewModel.FormatApprovalSource(row.ApprovalSource),
+                BankTransferRevertViewModel.FormatApprovedBy(row.ApprovedBy)
+            }.OfType<string>());
+            if (approval.Length > 0) lines.Add(approval);
+            return string.Join(Environment.NewLine, lines);
+        }
+        if (lane != BankTransferLane.Approved) return string.Empty;
+        return (parameter is "Difference"
+            ? BankTransferRevertViewModel.FormatShipmentDifference(row)
+            : BankTransferRevertViewModel.FormatShipmentStatus(row)) ?? string.Empty;
+    }
 
     public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
         throw new NotSupportedException();

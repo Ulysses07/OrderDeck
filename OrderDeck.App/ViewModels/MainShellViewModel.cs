@@ -2971,12 +2971,18 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var completion = _drawers!.ShowAsync("Müşteri Detayı", drawer =>
         {
             openedDrawer = drawer;
-            return Views.Drawers.CustomerDetailDrawer.Create(vm);
+            var view = Views.Drawers.CustomerDetailDrawer.Create(vm);
+            if (isBankScopeCurrent is not null)
+            {
+                RegisterBankCustomerDrawer(drawer);
+                vm.BankDrawers = (drawer, RegisterBankCustomerDrawer);
+            }
+            return view;
         });
         if (isBankScopeCurrent is not null && !completion.IsCompleted)
         {
             _ = vm.ReloadBalanceAsync();
-            if (!vm.CheckBankScope()) openedDrawer?.Close(false);
+            if (!vm.CheckBankScope()) openedDrawer?.Finish(false);
         }
         await completion;
     }

@@ -1,3 +1,5 @@
+using System.Globalization;
+using OrderDeck.App.Converters;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Licensing.Api.Models;
@@ -94,6 +96,20 @@ public sealed class BankTransferRevertViewModelTests
         Assert.Equal(vm.ResultMessage, Assert.Single(fixture.Refreshes).Message);
         Assert.Equal(Reverted(), vm.RevertResult);
         Assert.Null(vm.RecipientPaysCustomerId);
+    }
+
+    [Fact]
+    public void BosNormal_BoundDurumunda_BaglantiKurulduDemez()
+    {
+        // Bağlamadan kapatılan adım da aynı durumla gelir. Liste ve ayrıntı bağ bilgisi almaz.
+        var row = Row("approved") with { ShipmentState = "bound" };
+        using var fixture = new Fixture(row);
+        var converter = new BankTransferShipmentStatusConverter();
+        var status = converter.Convert([row, BankTransferLane.Approved], typeof(string), null!, CultureInfo.InvariantCulture);
+
+        Assert.Equal("Kargo adımı tamamlandı", status);
+        Assert.Equal("Kargo adımı tamamlandı", fixture.ViewModel.ShipmentStatus);
+        Assert.Equal("bound", fixture.Detail.OpenedItem.ShipmentState);
     }
 
     [Fact]

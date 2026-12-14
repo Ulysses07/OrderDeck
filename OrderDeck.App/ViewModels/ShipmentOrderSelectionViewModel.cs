@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.Shared.Sales;
 
@@ -83,6 +84,7 @@ public sealed class ShipmentOrderSelectionGroup : ObservableObject
         StreamId = streamId;
         StartedAt = stream?.StartedAt.LocalDateTime;
         IsLive = rows.Any(row => row.IsLive);
+        WaitsForRelease = rows.Any(row => row.WaitsForRelease);
         Products = Array.AsReadOnly(rows.Where(row => row.CountsAsProduct && row.CanSelect).ToArray());
         PaidRequests = Array.AsReadOnly(rows.Where(row => row.Order.PaidRequest && !row.Order.IsShippingFee && row.CanSelect).ToArray());
         BlockedOrders = Array.AsReadOnly(rows.Where(row => !row.CanSelect && !row.Order.IsShippingFee).ToArray());
@@ -97,6 +99,8 @@ public sealed class ShipmentOrderSelectionGroup : ObservableObject
     public Guid StreamId { get; }
     public DateTime? StartedAt { get; }
     public bool IsLive { get; }
+    public bool WaitsForRelease { get; }
+    public bool ShowLiveBadge => IsLive && !WaitsForRelease;
     public int ProductCount { get; }
     public decimal ProductTotal { get; }
     public IReadOnlyList<ShipmentOrderSelectionRow> Products { get; }
@@ -187,6 +191,11 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     public decimal? ShortBy { get; }
     public ShipmentSelectionPrefix? OldestPrefix { get; }
     public ShipmentSelectionLastStream? LastStream { get; }
+    // Sunucu bu satırı yalnız ürün ve kargo toplamı ödemeye eşitse döndürür.
+    public string? OldestPrefixText => OldestPrefix is { } prefix
+        ? $"En eski siparişler: {Lira(prefix.ProductTotal + prefix.Fee)}, ödemeyle aynı" : null;
+    public string? LastStreamText => LastStream is { } last
+        ? $"Son yayın: {Lira(last.ProductTotal + last.Fee)}, {CompareWithPayment(last.Difference)}" : null;
     public decimal Payment { get; }
     public decimal ProductTotal => _productTotal;
     public decimal ShippingFee => _shippingFee;
@@ -199,6 +208,16 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     public string ToggleAllLabel => AreAllSelected ? "Tüm seçimi kaldır" : "Hepsini seç";
     public bool CanSubmit => _selectedCount > 0 && AllowedDecisions.Count > 0 && Result is null;
     public ShipmentSelectionResult? Result => _result;
+
+    private static string Lira(decimal amount) => amount.ToString("#,0.##", CultureInfo.GetCultureInfo("tr-TR")) + " ₺";
+
+    // Sunucunun farkı ödeme eksi toplam. Burada toplamı ödemeyle karşılaştırıyoruz.
+    private static string CompareWithPayment(decimal difference) => difference switch
+    {
+        0 => "ödemeyle aynı",
+        < 0 => $"ödemeden {Lira(-difference)} fazla",
+        _ => $"ödemeden {Lira(difference)} az"
+    };
 
     internal void ToggleAll() => Toggle(_selectableRows);
 

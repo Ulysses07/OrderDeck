@@ -68,6 +68,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     public bool IsCurrent => !_disposed && _detail.IsCurrent && _scope.LicenseId == _detail.LicenseId
         && _scope.Bank is { WpfScopeVerified: true };
     public bool IsBusy => _flight is not null;
+    internal bool NeedsShippingRefresh { get; private set; }
     public bool CanInteract => IsCurrent && _detail.DecisionBlockReason is null
         && Row.Id != Guid.Empty && !IsBusy && !_needsNewSelection
         && (IsApproved || _detail.CanReadDetails);
@@ -85,14 +86,16 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
             "closedbyreceipt" => "Dekontla eşleştirildi",
             _ => null
         };
-    public string? ApprovalSourceLabel => Row.ApprovalSource switch
+    public string? ApprovalSourceLabel => FormatApprovalSource(Row.ApprovalSource);
+    public string? ApprovedByLabel => FormatApprovedBy(Row.ApprovedBy);
+    internal static string? FormatApprovalSource(string? source) => source switch
     {
         "bankhuman" => "Banka onayı",
         "bankauto" => "Otomatik banka onayı",
         "receipthuman" => "Dekont onayı",
         _ => null
     };
-    public string? ApprovedByLabel => Row.ApprovedBy switch
+    internal static string? FormatApprovedBy(string? role) => role switch
     {
         "owner" => "Hesap sahibi",
         "staff" => "Personel",
@@ -109,12 +112,13 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         ("waiting", "retryexhausted") => "Kargo bağlantısı yeniden denenecek",
         ("waiting", _) => "Kargo bağlantısı bekliyor",
         ("needsdecision" or "boundneedsdecision", _) => "Kargo kararı bekliyor",
-        ("bound", _) => "Kargo bağlantısı kuruldu",
+        ("bound", _) => "Kargo adımı tamamlandı",
         ("reverting", _) => "Kargo adımının geri alınması bekleniyor",
         ("closed", _) => "Kargo adımı kapandı",
         _ => null
     };
-    public string? ShipmentDifferenceText => Row.ShipmentDifference is { } difference
+    public string? ShipmentDifferenceText => FormatShipmentDifference(Row);
+    internal static string? FormatShipmentDifference(BankTransferItem row) => row.ShipmentDifference is { } difference
         ? $"{difference.ToString("N2", Turkish)} ₺ fark, bakiyeye yazılmadı" : null;
 
     public sealed record RevertReason(string Code, string Label);
@@ -240,6 +244,11 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
             }
 
             var completion = complete(result);
+            // Yanıt kaybolsa da ödeme veya tahsis geri alınmış ve başka bir adım açılmış olabilir.
+            // Dekont bağını kaldırmak kargo adımlarını değiştirmez.
+            NeedsShippingRefresh = (allocation is not null || !IsReceiptLink)
+                && (result.Status is (>= 200 and < 300) or 408 or >= 500
+                    || result is { Status: 0, Code: "network" or null });
             if (completion.BankAllocationId is { } bankAllocationId)
                 _bankAllocationIds.Add(bankAllocationId);
             else

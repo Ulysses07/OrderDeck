@@ -1,11 +1,33 @@
 using OrderDeck.App.Services.Sync;
 using OrderDeck.App.ViewModels;
+using OrderDeck.Core.Payments;
 using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.Tests.ViewModels;
 
 public sealed class BankShippingStepsViewModelTests
 {
+    [Fact]
+    public void Shortage_UcretsizKargoda_UrunEksiginiDogruAnlatir()
+    {
+        // 1.200 ₺ ürün borcuna 1.000 ₺ tahsis edilmiş. Sunucu kalan borcu döndürür.
+        var step = Step() with { Amount = 1000m, Debt = 200m };
+        var row = new BankShippingStepsViewModel.Row(step);
+        var directive = new ShipmentDirectiveDialogViewModel(step);
+
+        Assert.Equal("Ödeme eksik", row.Reason);
+        Assert.Equal("Ödeme eksik", directive.Heading);
+        Assert.Equal("Kalan borç", directive.ExpectedLabel);
+        Assert.Equal($"{200m:N2} TL", directive.ExpectedAmountText);
+        Assert.Equal($"{1000m:N2} TL", directive.DekontAmountText);
+        Assert.Equal("—", new ShipmentDirectiveDialogViewModel(step with { Debt = null }).ExpectedAmountText);
+
+        var manual = new ShipmentDirectiveDialogViewModel(new PaymentMatcherService.MatchResult(
+            PaymentMatcherService.MatchOutcome.ShippingShortage, 200m, 260m, 200m, 60m));
+        Assert.Equal("Müşteri kargo ücretini iletmemiş", manual.Heading);
+        Assert.Equal("Beklenen toplam", manual.ExpectedLabel);
+    }
+
     [Theory]
     [InlineData(200, false)]
     [InlineData(201, true)]

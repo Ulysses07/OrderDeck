@@ -72,26 +72,29 @@
                 <TextBlock Text="{Binding ShortBy, StringFormat='Ödeme işaretlenecek siparişlerden {0:N2} ₺ az.'}"
                            Style="{StaticResource SelectionWarning}"
                            Visibility="{Binding ShortBy, Converter={StaticResource NullToCollapsedConverter}}"/>
-                <TextBlock Style="{StaticResource OD.Text.Hint}"
-                           Visibility="{Binding OldestPrefix, Converter={StaticResource NullToCollapsedConverter}}">
-                    <TextBlock.Text>
-                        <MultiBinding StringFormat="En eski {0} sipariş · {1:N2} ₺ ürün + {2:N2} ₺ kargo (işaretsiz)">
-                            <Binding Path="OldestPrefix.OrderCount"/>
-                            <Binding Path="OldestPrefix.ProductTotal"/>
-                            <Binding Path="OldestPrefix.Fee"/>
-                        </MultiBinding>
-                    </TextBlock.Text>
-                </TextBlock>
-                <TextBlock Style="{StaticResource OD.Text.Hint}"
-                           Visibility="{Binding LastStream, Converter={StaticResource NullToCollapsedConverter}}">
-                    <TextBlock.Text>
-                        <MultiBinding StringFormat="Son yayın · {0:N2} ₺ ürün + {1:N2} ₺ kargo · {2:N2} ₺ fark (işaretsiz)">
-                            <Binding Path="LastStream.ProductTotal"/>
-                            <Binding Path="LastStream.Fee"/>
-                            <Binding Path="LastStream.Difference"/>
-                        </MultiBinding>
-                    </TextBlock.Text>
-                </TextBlock>
+                <StackPanel Visibility="{Binding OldestPrefix, Converter={StaticResource NullToCollapsedConverter}}">
+                    <TextBlock Text="{Binding OldestPrefixText}" Style="{StaticResource OD.Text.Hint}" Margin="0"/>
+                    <TextBlock Style="{StaticResource OD.Text.Hint}">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="{}{0} sipariş · {1:N2} ₺ ürün + {2:N2} ₺ kargo (işaretsiz)">
+                                <Binding Path="OldestPrefix.OrderCount"/>
+                                <Binding Path="OldestPrefix.ProductTotal"/>
+                                <Binding Path="OldestPrefix.Fee"/>
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                </StackPanel>
+                <StackPanel Visibility="{Binding LastStream, Converter={StaticResource NullToCollapsedConverter}}">
+                    <TextBlock Text="{Binding LastStreamText}" Style="{StaticResource OD.Text.Hint}" Margin="0"/>
+                    <TextBlock Style="{StaticResource OD.Text.Hint}">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="{}{0:N2} ₺ ürün + {1:N2} ₺ kargo (işaretsiz)">
+                                <Binding Path="LastStream.ProductTotal"/>
+                                <Binding Path="LastStream.Fee"/>
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                </StackPanel>
 
                 <Button x:Name="SelectAllButton" Content="{Binding ToggleAllLabel}" IsEnabled="{Binding CanToggleAll}"
                         HorizontalAlignment="Left" Margin="{StaticResource OD.Pad.Top4}"
@@ -116,7 +119,7 @@
                                     <DockPanel>
                                         <TextBlock DockPanel.Dock="Right" Text="Canlı" Style="{StaticResource SelectionWarning}"
                                                    Margin="8,0,0,0" VerticalAlignment="Center"
-                                                   Visibility="{Binding IsLive, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                                   Visibility="{Binding ShowLiveBadge, Converter={StaticResource BoolToVisibleConverter}}"/>
                                         <TextBlock Style="{StaticResource OD.Text.Label}" Margin="0"
                                                    TextWrapping="NoWrap" TextTrimming="CharacterEllipsis">
                                             <TextBlock.Text>
@@ -129,6 +132,8 @@
                                         </TextBlock>
                                     </DockPanel>
                                 </Border>
+                                <TextBlock Text="canlı, devredilince bağlanır" Style="{StaticResource SelectionWarning}"
+                                           Visibility="{Binding WaitsForRelease, Converter={StaticResource BoolToVisibleConverter}}"/>
                                 <Button x:Name="SelectGroupButton" Content="{Binding ToggleLabel}" IsEnabled="{Binding CanToggle}"
                                         Style="{StaticResource OD.Button.Ghost}" HorizontalAlignment="Left"
                                         Click="ToggleGroup_OnClick"/>
