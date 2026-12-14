@@ -765,6 +765,40 @@ public sealed class ManualShipmentDrawerFlowTests
             Assert.Null(flow.Shell.SalesPushWarning);
         }, withParent: true, threshold: 100m);
 
+    [Fact]
+    public Task Esik_metni_degerlendirme_ile_ayni_surumu_kullanir() =>
+        WithSelection(flow =>
+        {
+            var server = flow.Bed.Server;
+            var vm = flow.Payments.ManualEntry;
+            var first = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.Equal(60m, first.ShippingFee);
+            flow.Bed.LicenseShipping(500m, 60m, version: 2);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Selection.DataContext is ShipmentOrderSelectionViewModel { IsStale: true }));
+            var updated = Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            Assert.False(updated.CanSubmit);
+            Assert.Null(updated.PreMarkNotice);
+            Assert.Empty(server.CommandCalls);
+
+            Click(Assert.IsType<Button>(flow.Selection.FindName("SelectAllButton")));
+            Assert.Equal(700m, updated.ProductTotal);
+            Assert.Equal(0m, updated.ShippingFee);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Stack.Top?.Content is ShipmentThresholdDrawer));
+            var drawer = Assert.IsType<ShipmentThresholdDrawer>(flow.Stack.Top!.Content);
+            var question = Assert.IsType<ShipmentThresholdDialogViewModel>(drawer.DataContext);
+            Assert.Equal(700m, question.CumulativeAmount);
+            Assert.Equal(500m, question.FreeShippingThreshold);
+            Assert.Equal("500,00 TL", question.ThresholdText);
+            Click(FindButton(drawer, "Evet, Kargolansın"));
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Equal(new[] { "attach-shipment", "shipment-decision" }, server.CommandCalls.Select(c => c.Command.Kind));
+            var file = Assert.IsType<Guid>(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Equal("shipped", server.Shipment(file)!.Row.Status);
+            Assert.Null(vm.ShipmentWarning);
+        }, proof: true, threshold: 1000m, price: 700m);
+
     [Theory]
     [InlineData(0)]
     [InlineData(200)]
@@ -1313,14 +1347,14 @@ public sealed class ManualShipmentDrawerFlowTests
 
     private static async Task WithSelection(Action<SelectionFlow> check, string? directive = null,
         bool showTransfers = true, bool withParent = false, bool proof = false, decimal threshold = 1000m,
-        Action<SalesEditTestBed, Guid>? seed = null, bool recipientPays = false)
+        Action<SalesEditTestBed, Guid>? seed = null, bool recipientPays = false, decimal price = 150m)
     {
         using var bed = new SalesEditTestBed();
         bed.LicenseShipping(threshold, fee: 60m);
         var username = $"test_{Guid.NewGuid():N}"[..20];
         var customer = bed.RemoteCustomer(username);
         var session = bed.RemoteSession();
-        var order = bed.RemoteOrder(session, customer, price: 150m, username: username);
+        var order = bed.RemoteOrder(session, customer, price: price, username: username);
         seed?.Invoke(bed, session);
         await bed.PullAsync();
         bed.ModeOn();
@@ -1352,7 +1386,8 @@ public sealed class ManualShipmentDrawerFlowTests
                 NullLogger<DekontEkleViewModel>.Instance, drawers: stack, editor: router)
             {
                 CustomerPlatform = "tiktok", CustomerUsername = username,
-                AmountText = recipientPays ? "170" : directive is null && threshold > 150m ? "210" : "150",
+                AmountText = recipientPays ? "170" : (directive is null && threshold > price ? price + 60m : price)
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
             using var harness = MainShellTestHarness.Build(drawers: stack, pages: new PageStack(), bankStateSource: state,
                 gelenOdemelerFactory: _ => new GelenOdemelerViewModel(vm));

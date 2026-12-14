@@ -8,7 +8,6 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
-using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Stock;
@@ -302,6 +301,7 @@ public sealed class LicensesSalesController : ControllerBase
 
         var canonical = (await _customerIds.CanonicalHexOfAsync(licenseId, [customerId], ct))[customerId];
         var canReadPayment = Guid.TryParseExact(canonical, "N", out var customer) && customer != Guid.Empty;
+        // Ham anahtarın eşitliği ve tavanın uygulandığı küme bağlama komutuyla aynı kalmalı.
         var orders = await SalesCommandScope.AttachCandidates(_db, licenseId, replica, canonical)
             .AsNoTracking()
             .OrderBy(o => o.Id)
@@ -312,28 +312,28 @@ public sealed class LicensesSalesController : ControllerBase
             .ToListAsync(ct);
         if (orders.Count > SalesCommandService.MaxSetOrders)
             return Problem(title: "too-many-candidates", detail: "Aday sayısı tek komutun sınırını aşıyor.", statusCode: 409);
-        var canSuggest = canReadPayment && await CanSuggestManualShipmentAsync(licenseId, customer, orders, expectations, people, ct);
-        if (!canReadPayment || orders.All(o => o.PaidRequest == false))
-            return Ok(new ManualShipmentCandidatesDto(orders, canSuggest));
+        if (!canReadPayment) return Ok(new ManualShipmentCandidatesDto(orders, false));
 
-        var read = await expectations.ReadAsync(licenseId, customer, 0m, DateTimeOffset.UtcNow, ct);
-        var (_, byOrder) = ShippingStepCandidates.RequestRows(read);
-        return Ok(new ManualShipmentCandidatesDto(orders.Select(o => o with
-        {
-            PaidRequest = ShippingStepCandidates.IsPaidRequest(byOrder.GetValueOrDefault(o.OrderId)) ?? o.PaidRequest,
-        }).ToList(), canSuggest));
-    }
-
-    private async Task<bool> CanSuggestManualShipmentAsync(Guid licenseId, Guid customer,
-        IReadOnlyList<ManualShipmentCandidateDto> orders, PaymentExpectationReader expectations, PaymentPersonResolver people,
-        CancellationToken ct)
-    {
-        if (!await _db.WpfCustomerProjections.AsNoTracking()
-                .AnyAsync(p => p.LicenseId == licenseId && p.Id == customer && p.PurgedAt == null, ct))
-            return false;
+        var hasCustomer = await _db.WpfCustomerProjections.AsNoTracking()
+            .AnyAsync(p => p.LicenseId == licenseId && p.Id == customer && p.PurgedAt == null, ct);
+        var requested = orders.Where(o => o.PaidRequest is null).Select(o => o.OrderId).ToHashSet();
+        if (!hasCustomer && requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, false));
 
         var person = await expectations.PersonOfAsync(licenseId, customer, ct);
         var lookup = await people.WithCopiesAsync(licenseId, person.Members.Select(m => m.ToString("N")).ToList(), ct);
+        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, lookup, orders, ct);
+        if (requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, canSuggest));
+
+        var paid = await expectations.ReadOrderProofAsync(licenseId, lookup, requested, DateTimeOffset.UtcNow, ct);
+        return Ok(new ManualShipmentCandidatesDto(orders.Select(o => o with
+        {
+            PaidRequest = paid.GetValueOrDefault(o.OrderId, o.PaidRequest),
+        }).ToList(), canSuggest));
+    }
+
+    private async Task<bool> CanSuggestManualShipmentAsync(Guid licenseId, IReadOnlyList<string> lookup,
+        IReadOnlyList<ManualShipmentCandidateDto> orders, CancellationToken ct)
+    {
         var candidates = orders.Select(o => o.OrderId).ToHashSet();
         // Aday sayısından bir fazla sipariş bile kümenin sığmadığını gösterir. Karşılaştırma bu yanıtın jetonlarıyladır.
         var unattached = await SalesCommandScope.UnattachedOrders(_db, licenseId).AsNoTracking()

@@ -169,6 +169,38 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
     }
 
     [Fact]
+    public async Task Kanit_ayni_kapsamin_tahsisli_vazgecilen_kaydini_sayar_bilinmeyen_kalani_bos_birakir()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var customer = RunnerSeed.NewCustomer();
+        var copy = Guid.NewGuid();
+        await kit.SeedProjectionAsync(Guid.Parse(customer));
+        await kit.SeedProjectionAsync(copy, mergedInto: Guid.Parse(customer));
+        var session = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var order = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var original = await RunnerSeed.RequestAsync(kit, copy.ToString("N"), session, [], 0m, now.AddHours(-6));
+        var payment = await RunnerSeed.PaymentAsync(kit, 100m);
+        await RunnerSeed.AllocateAsync(kit, payment, original, 100m, now.AddHours(-5));
+        await RunnerSeed.RequestAsync(kit, customer, session, [order], 0m, now.AddHours(-4));
+        var other = await RunnerSeed.OrderAsync(kit, session, customer, 100m);
+        var unknown = await RunnerSeed.RequestAsync(kit, customer, Guid.NewGuid(), [other], 0m, now.AddHours(-2));
+        await kit.WithDbAsync(async db =>
+        {
+            var abandoned = await db.PaymentRequestRecords.SingleAsync(r => r.Id == original);
+            abandoned.State = PaymentRequestState.Abandoned;
+            abandoned.ScopeKey = "session:" + session.ToString("N").ToUpperInvariant();
+            var record = await db.PaymentRequestRecords.SingleAsync(r => r.Id == unknown);
+            record.TotalBeforeBalance = record.NetAmount = null;
+        });
+
+        var json = await ReadAsync(kit, customer);
+        Mark(json, order.Id).GetBoolean().Should().BeTrue();
+        Mark(json, other.Id).ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
     public async Task Okuma_tavani_disindaki_gecmis_istek_bos_kanit_yeni_siparis_false_doner()
     {
         var kit = await SalesCommandTestKit.CreateAsync(factory);

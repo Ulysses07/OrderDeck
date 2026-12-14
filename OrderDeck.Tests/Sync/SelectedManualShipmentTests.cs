@@ -370,17 +370,41 @@ public sealed class SelectedManualShipmentTests : IDisposable
     }
 
     [Fact]
-    public async Task Ayni_secim_ikinci_kez_gonderilmez()
+    public async Task Ayni_secim_ilk_POST_beklerken_ikinci_kez_gonderilemez()
     {
         var (_, customer, order) = await _bed.RemoteLabelAsync();
         var selection = _router.GetManualShipmentCandidates(N(customer));
         var expected = new[] { Pick(selection, order) };
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        Server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.SalesCommands && arrived.TrySetResult()
+                && !release.Wait(TimeSpan.FromSeconds(20)))
+                throw new TimeoutException("İlk bağlama isteği serbest bırakılmadı.");
+        };
 
         var first = _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.Normal, selection, expected);
-        var second = _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.Normal, selection, expected);
-        var results = await Task.WhenAll(first, second);
+        SalesShipmentStepResult applied;
+        try
+        {
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var second = await _router.RunSelectedManualShipmentAsync(N(customer), ShipmentDirective.Normal, selection, expected)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            second.AttachApplied.Should().BeFalse();
+            second.Warning.Should().Be("Bu seçim zaten gönderildi. Siparişleri yeniden seçin.");
+            first.IsCompleted.Should().BeFalse();
+            Server.Order(order)!.Row.ShipmentId.Should().BeNull();
+            Server.CommandCalls.Should().ContainSingle();
+        }
+        finally
+        {
+            release.Set();
+            applied = await first;
+        }
 
-        results.Count(r => r.AttachApplied).Should().Be(1);
+        applied.AttachApplied.Should().BeTrue();
+        Server.Order(order)!.Row.ShipmentId.Should().NotBeNull();
         Server.CommandCalls.Should().ContainSingle();
     }
 

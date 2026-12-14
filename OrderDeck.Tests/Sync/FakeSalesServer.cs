@@ -203,6 +203,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public int ForceEndSilenceMinutes { get; set; } = 15;
     public BankCountDto? Bank { get; set; }
     public bool SupportsShipmentSubset { get; set; }
+    public bool SupportsManualShipmentCandidateProof { get; set; }
     public Action? StateReplyReady { get; set; }
     public ShippingBody? Shipping { get; set; }
     public List<LiveSessionBody> LiveSessions { get; } = new();
@@ -215,6 +216,10 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public IReadOnlyList<HelloCall> Hellos { get { lock (_gate) return _hellos.ToList(); } }
 
     public IReadOnlyList<StateCall> States { get { lock (_gate) return _states.ToList(); } }
+
+    internal sealed record ManualCandidateCall(Guid LicenseId, Guid ReplicaId, string? CustomerId, bool HasQuery);
+    private readonly List<ManualCandidateCall> _manualCandidateCalls = new();
+    public IReadOnlyList<ManualCandidateCall> ManualCandidateCalls { get { lock (_gate) return _manualCandidateCalls.ToList(); } }
 
     /// <summary><c>sales/changes</c> istekleri (kasıtlı arızalar dahil): lisans ve sorgu.</summary>
     public IReadOnlyList<StateCall> ChangesCalls { get { lock (_gate) return _changesCalls.ToList(); } }
@@ -466,6 +471,14 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             var endpoint = match.Groups[2].Value;
             lock (_gate) _salesRequests++;
 
+            ManualCandidateCall? candidateCall = null;
+            if (endpoint == ManualShipmentCandidates && req.Method == HttpMethod.Post)
+            {
+                var raw = req.Content is null ? "" : await req.Content.ReadAsStringAsync(ct);
+                candidateCall = ReadManualCandidateCall(licenseId, req.RequestUri.Query, raw);
+                lock (_gate) _manualCandidateCalls.Add(candidateCall);
+            }
+
             if (licenseId != LicenseId && licenseId != SecondLicenseId)
             {
                 _faults.Enqueue($"başka lisansa istek: {req.Method} {path}");
@@ -498,9 +511,12 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     if (scripted is not null) return scripted();
                     return HandleState(licenseId, query);
                 }
-                case ManualShipmentCandidates when req.Method == HttpMethod.Post && scripted is not null:
+                case ManualShipmentCandidates when candidateCall is not null:
+                {
+                    if (scripted is null && !SupportsManualShipmentCandidateProof) break;
                     await WaitHoldAsync(ManualShipmentCandidates, ct);
-                    return scripted();
+                    return scripted is not null ? scripted() : HandleManualCandidates(candidateCall);
+                }
                 case Changes when req.Method == HttpMethod.Get:
                 {
                     var query = req.RequestUri.Query;
@@ -623,7 +639,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                             : null,
                         s.EndedAt is null ? "live" : "handing-over", s.UnsentLabelCount)));
             state = new StateBody(Mode, ModeChangedAt, MinClientVersion, live, Shipping,
-                ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList(), Bank, SupportsShipmentSubset);
+                ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList(), Bank, SupportsShipmentSubset,
+                SupportsManualShipmentCandidateProof);
         }
         var response = FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(state, Web));
         StateReplyReady?.Invoke();
@@ -2856,12 +2873,76 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
 
     /// <summary><c>LoadOpenShipmentsAsync</c> + <c>NewestFirst</c>: asıl müşterinin açık (Pending/Held) dosyaları, en
     /// yenisi başta (CreatedAt azalan, sonra "N" Id azalan, ordinal).</summary>
-    private List<ServerShipment> OpenShipments(Guid licenseId, string customer) =>
+    private List<ServerShipment> OpenShipments(Guid licenseId, string customer, bool attach = false) =>
         _shipments.Values
-            .Where(s => s.LicenseId == licenseId && IsOpen(s) && ResolveCustomer(s.Row.CustomerId).Id == customer)
+            .Where(s => s.LicenseId == licenseId && IsOpen(s)
+                && (attach ? StoredCustomerMatches(s.Row.CustomerId, customer) : ResolveCustomer(s.Row.CustomerId).Id == customer))
             .OrderByDescending(s => s.Row.CreatedAt)
             .ThenByDescending(s => s.Row.Id.ToString("N"), StringComparer.Ordinal)
             .ToList();
+
+    // Bağlamada yalnız istek asıl kayda çözülür. Kopyada kalmış sipariş ve dosya asıl kaydın değildir.
+    private static bool StoredCustomerMatches(string stored, string customer) =>
+        Guid.TryParseExact(customer, "N", out var id)
+            ? Guid.TryParseExact(stored, "N", out var other) && id == other
+            : string.Equals(stored, customer, StringComparison.Ordinal);
+
+    private List<ServerOrder> AttachCandidates(Guid licenseId, Guid replicaId, string customer) =>
+        _orders.Values
+            .Where(o => o.LicenseId == licenseId && StoredCustomerMatches(o.Row.CustomerId, customer)
+                        && o.Row.ShipmentId is null && o.Row.CancelledAt is null && !o.Row.IsTentativeBackup
+                        && o.OriginReplicaId is not null
+                        && o.Row.SessionId is { } sid && _serverSessions.TryGetValue(sid, out var session)
+                        && session.LicenseId == licenseId
+                        && (session.ReleasedAt is not null || session.OwnerReplicaId == replicaId))
+            .OrderBy(o => o.Row.Id)
+            .ToList();
+
+    private sealed record ManualCandidateBody(string? CustomerId, string? ReplicaId);
+
+    private static ManualCandidateCall ReadManualCandidateCall(Guid licenseId, string query, string raw)
+    {
+        ManualCandidateBody? body;
+        try { body = JsonSerializer.Deserialize<ManualCandidateBody>(raw, Web); }
+        catch (JsonException) { body = null; }
+        Guid.TryParse(body?.ReplicaId, out var replica);
+        return new ManualCandidateCall(licenseId, replica, body?.CustomerId, query.Length != 0);
+    }
+
+    private HttpResponseMessage HandleManualCandidates(ManualCandidateCall call)
+    {
+        var (licenseId, replica, customerId, _) = call;
+        if (string.IsNullOrWhiteSpace(customerId) || customerId.Length > 64 || replica == Guid.Empty)
+            return ProblemResponse(400, "invalid-request", "Müşteri anahtarı veya kopya kimliği geçersiz.");
+
+        lock (_gate)
+        {
+            if (!_replicas.ContainsKey((licenseId, replica))) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (Mode != 1) return ProblemResponse(409, "mode-off", "Satış senkronu bu lisansta kapalı.");
+            var (customer, projection) = ResolveCustomer(customerId);
+            var candidates = AttachCandidates(licenseId, replica, customer);
+            if (candidates.Count > MaxAttachCandidates)
+                return ProblemResponse(409, "too-many-candidates", "Aday sayısı tek komutun sınırını aşıyor.");
+
+            var known = Guid.TryParseExact(customer, "N", out var id) && id != Guid.Empty;
+            var members = WithCopies(ServerGroupMembers(ServerGroupOf(customer)).Append(id.ToString("N")));
+            var candidateIds = candidates.Select(o => o.Row.Id).ToHashSet();
+            var canSuggestSelection = known && projection is { PurgedAt: null } && _orders.Values
+                .Where(o => o.LicenseId == licenseId && o.Row.ShipmentId is null && o.Row.CancelledAt is null
+                    && !o.Row.IsTentativeBackup && Guid.TryParseExact(o.Row.CustomerId, "N", out var stored)
+                    && members.Contains(stored.ToString("N")))
+                .All(o => candidateIds.Contains(o.Row.Id));
+            // İkizde tahsis hesabı yok. Geçmişi olan satıra kanıt uydurma. Ödenmiş istek
+            // senaryolarında testler hesaplanmış yanıtı ayrıca verir.
+            var requested = _paymentRecords.Where(r => r.LicenseId == licenseId).SelectMany(r => r.OrderIds).ToHashSet();
+            var orders = candidates.Select(o => new
+            {
+                orderId = o.Row.Id, version = o.Version, sessionId = o.Row.SessionId,
+                paidRequest = known && !requested.Contains(o.Row.Id) ? false : (bool?)null,
+            });
+            return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new { orders, canSuggestSelection }, Web));
+        }
+    }
 
     /// <summary>DM7: dosyanın tutarı bağlı, iptal edilmemiş, geçici yedek olmayan siparişlerin fiyat toplamı; sürüm +1.</summary>
     private ServerShipment Derive(ServerShipment shipment, DateTimeOffset now)
@@ -2894,16 +2975,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         resultJson = "";
         rejected = null;
         var (customer, _) = ResolveCustomer(command.CustomerId!);
-        var open = OpenShipments(licenseId, customer);
-        var candidates = _orders.Values
-            .Where(o => o.LicenseId == licenseId && ResolveCustomer(o.Row.CustomerId).Id == customer
-                        && o.Row.ShipmentId is null && o.Row.CancelledAt is null && !o.Row.IsTentativeBackup
-                        && o.OriginReplicaId is not null
-                        && o.Row.SessionId is { } sid && _serverSessions.TryGetValue(sid, out var session)
-                        && session.LicenseId == licenseId
-                        && (session.ReleasedAt is not null || session.OwnerReplicaId == replicaId))
-            .OrderBy(o => o.Row.Id)
-            .ToList();
+        var open = OpenShipments(licenseId, customer, attach: true);
+        var candidates = AttachCandidates(licenseId, replicaId, customer);
         if (candidates.Count > MaxAttachCandidates)
         {
             rejected = ProblemResponse(409, "too-many-candidates",
@@ -3565,7 +3638,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     internal sealed record StateBody(
         int Mode, DateTimeOffset? ModeChangedAt, string? MinClientVersion, IReadOnlyList<LiveSessionBody> LiveSessions,
         ShippingBody? Shipping, bool ScrubOrderTextOnPurge, int ForceEndSilenceMinutes,
-        IReadOnlyList<LegacyMachineBody> LegacyMachines, BankCountDto? Bank, bool SupportsShipmentSubset);
+        IReadOnlyList<LegacyMachineBody> LegacyMachines, BankCountDto? Bank, bool SupportsShipmentSubset,
+        bool SupportsManualShipmentCandidateProof);
 
     internal sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,

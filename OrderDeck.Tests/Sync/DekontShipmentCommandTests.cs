@@ -31,7 +31,7 @@ namespace OrderDeck.Tests.Sync;
 public sealed class DekontShipmentCommandTests : IDisposable
 {
     /// <summary>Çekmeceler: içerik STA'da kurulur, ViewModel'e operatörün seçimi yazılır.</summary>
-    private sealed class Drawers : IDrawerService
+    internal sealed class Drawers : IDrawerService
     {
         public List<string> Titles { get; } = new();
         public ShipmentDirective? Directive { get; set; }
@@ -179,6 +179,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         (await vm.SaveAsync()).Should().BeTrue();
 
         Server.Faults.Should().BeEmpty();
+        Server.ManualCandidateCalls.Should().BeEmpty();
         drawers.Titles.Should().Equal("Ödenen siparişleri seç");
         vm.ErrorMessage.Should().BeNull();
         var call = Server.CommandCalls.Should().ContainSingle().Subject;
@@ -291,6 +292,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         (await Vm("170", drawers).SaveAsync()).Should().BeFalse();
 
+        Server.ManualCandidateCalls.Should().ContainSingle().Which.CustomerId.Should().Be(N(customer));
         var group = drawers.Selections.Should().ContainSingle().Subject.Groups.Should().ContainSingle().Subject;
         group.PaidRequests.Should().ContainSingle().Which.Order.Id.Should().Be(paid);
         group.PaidRequests.Should().OnlyContain(row => !row.IsSelected);
@@ -367,6 +369,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         var write = Server.CommandCalls.Should().ContainSingle().Subject;
         write.Command.Expected!.Should().ContainSingle().Which!.OrderId.Should().Be(order);
+        Server.ManualCandidateCalls.Should().BeEmpty();
         Server.Faults.Should().BeEmpty();
     }
 
@@ -1657,6 +1660,47 @@ public sealed class DekontShipmentCommandTests : IDisposable
     }
 
     // ── mod Off: bugünkü yerel yol ─────────────────────────────────────────
+
+    [Theory]
+    [InlineData(ShipmentDirective.Normal, null, ShipmentStatus.Pending)]
+    [InlineData(ShipmentDirective.Hold, null, ShipmentStatus.Held)]
+    [InlineData(ShipmentDirective.RecipientPays, null, ShipmentStatus.RecipientPays)]
+    [InlineData(ShipmentDirective.Normal, ShipmentDecision.Hold, ShipmentStatus.Held)]
+    [InlineData(ShipmentDirective.Normal, ShipmentDecision.ShipNow, ShipmentStatus.Shipped)]
+    public async Task Off_kalirken_SaveAsync_yerel_kararlari_uygular(
+        ShipmentDirective directive, ShipmentDecision? decision, ShipmentStatus expected)
+    {
+        _bed.ModeOff();
+        Threshold(decision is null ? 1000m : 100m, 60m);
+        var customer = N(Guid.NewGuid());
+        var label = _bed.LocalLabel(_bed.LocalSession(ended: false), customer, 150m);
+        var drawers = new Drawers { Directive = directive, Decision = decision };
+        var vm = Vm(directive == ShipmentDirective.Normal && decision is null ? "210" : "150", drawers);
+        vm.CustomerUsername = _bed.Customers.GetById(customer)!.Username;
+        vm.ShowLocalAttachWarning.Should().BeTrue();
+
+        (await vm.SaveAsync()).Should().BeTrue();
+
+        vm.ShowLocalAttachWarning.Should().BeTrue();
+        _bed.Scalar<int>("SELECT Mode FROM SalesSyncState WHERE Id = 1").Should().Be(0);
+        if (decision is not null) drawers.Titles.Should().Equal("Ücretsiz Kargo Hakkı");
+        else if (directive != ShipmentDirective.Normal) drawers.Titles.Should().Equal("Kargo Ücreti Eksik");
+        else drawers.Titles.Should().BeEmpty();
+        ShipmentRows().Should().Be(1);
+        var shipmentId = _bed.LabelRepo.GetById(label)!.ShipmentId;
+        shipmentId.Should().NotBeNull();
+        var file = _bed.ShipmentRepo.GetById(shipmentId!)!;
+        file.Status.Should().Be(expected);
+        file.CumulativeAmount.Should().Be(150m);
+        file.SyncedAt.Should().BeNull();
+        _bed.Customers.GetById(customer)!.RecipientPaysActive.Should().Be(directive == ShipmentDirective.RecipientPays);
+        vm.ErrorMessage.Should().BeNull();
+        vm.ShipmentWarning.Should().BeNull();
+        _bed.HttpCount.Should().Be(0);
+        Server.CommandCalls.Should().BeEmpty();
+        _bed.Pending.List().Should().BeEmpty();
+        PaymentRows().Should().Be(0);
+    }
 
     [Fact]
     public void Mod_Off_yonlendirici_bugunku_yerel_yolu_esZamanli_ve_agsiz_yurutur()

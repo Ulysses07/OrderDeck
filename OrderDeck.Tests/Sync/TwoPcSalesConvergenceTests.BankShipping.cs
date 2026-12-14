@@ -12,6 +12,7 @@ using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views;
 using OrderDeck.App.Views.Drawers;
 using OrderDeck.App.Views.Shell;
+using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
@@ -24,6 +25,85 @@ namespace OrderDeck.Tests.Sync;
 
 public sealed partial class TwoPcSalesConvergenceTests
 {
+    [Fact]
+    public async Task Kalp_atisindan_aday_dogrulamasina_ve_secili_baglamaya_iki_pc()
+    {
+        var (a, b) = await PcsAsync();
+        var stream = a.StartStream();
+        var username = $"test_{Guid.NewGuid():N}"[..20];
+        var selected = a.Sell(stream, username, "A1", 150m);
+        var other = a.Sell(stream, username, "B1", 100m);
+        await a.PrintAsync(selected.Id, other.Id);
+        await SyncAsync(a, b);
+        a.EndStream(stream);
+        await SyncAsync(a, b);
+        var selectedId = G(selected.Id);
+        Assert.NotNull(_server.Order(selectedId)!.SessionReleasedAt);
+        var version = _server.Order(selectedId)!.Version;
+        Assert.Equal((long?)version, b.Row(selected.Id)!.ServerVersion);
+        Assert.NotNull(b.Row(other.Id));
+
+        _server.SupportsShipmentSubset = true;
+        _server.SupportsManualShipmentCandidateProof = true;
+        b.BankAuth = new AuthRecord(Guid.NewGuid(), "", "", $"tok-{Guid.NewGuid():N}", DateTimeOffset.UtcNow.AddHours(1));
+        Assert.Equal(SalesStateTourOutcome.Ok, await b.StateService.TourOnceAsync(CancellationToken.None));
+        var scope = Assert.IsType<BankStateObservation>(b.StateService.CurrentBankState);
+        Assert.True(scope.SupportsShipmentSubset);
+        Assert.True(scope.SupportsManualShipmentCandidateProof);
+        Assert.Equal(b.Replica, scope.ReplicaId);
+        var before = _server.CommandCalls.Count;
+        var drawers = new DekontShipmentCommandTests.Drawers
+        {
+            SelectOrders = list =>
+            {
+                var rows = list.Groups.SelectMany(g => g.Products).ToList();
+                foreach (var row in rows) row.IsSelected = row.Order.Id == selectedId;
+                return list.TrySubmit(list.AllowedDecisions.Single());
+            },
+        };
+        var vm = new DekontEkleViewModel(b.Customers, b.Sessions,
+            new PaymentMatcherService(b.LabelRepo, b.Shipping), b.Shipments, b.Shipping,
+            NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: b.Editor, labelRepository: b.LabelRepo)
+        {
+            AmountText = "310", CustomerPlatform = "tiktok", CustomerUsername = username,
+        };
+
+        Assert.True(await vm.SaveAsync());
+        Assert.Null(vm.ErrorMessage);
+        Assert.Null(vm.ShipmentWarning);
+        var proof = Assert.Single(_server.ManualCandidateCalls);
+        Assert.Equal(_server.LicenseId, proof.LicenseId);
+        Assert.Equal(b.Replica, proof.ReplicaId);
+        Assert.Equal(selected.CustomerId, proof.CustomerId);
+        Assert.False(proof.HasQuery);
+        var selection = Assert.Single(drawers.Selections);
+        Assert.Equal("Ödenmemişlerin hepsi bu yayında", selection.PreMarkNotice);
+        var products = Assert.Single(selection.Groups).Products;
+        Assert.Equal(2, products.Count);
+        Assert.Equal(version, Assert.Single(products, row => row.IsSelected).Order.Version);
+        var call = Assert.Single(_server.CommandCalls.Skip(before));
+        Assert.Equal(_server.LicenseId, call.LicenseId);
+        Assert.Equal("attach-shipment", call.Command.Kind);
+        Assert.Equal(b.Replica, call.Command.ReplicaId);
+        Assert.True(call.Command.Payload!.Value.GetProperty("subset").GetBoolean());
+        Assert.Equal(new FakeSalesServer.ExpectedBody(selectedId, version), Assert.Single(call.Command.Expected!));
+
+        var file = Assert.IsType<Guid>(_server.Order(selectedId)!.Row.ShipmentId);
+        Assert.Null(_server.Order(G(other.Id))!.Row.ShipmentId);
+        Assert.Equal(N(file), b.Row(selected.Id)!.ShipmentId);
+        Assert.Null(a.Row(selected.Id)!.ShipmentId);
+        await AssertConvergedAsync(a, b);
+        foreach (var pc in new[] { a, b })
+        {
+            Assert.Equal(N(file), pc.Row(selected.Id)!.ShipmentId);
+            Assert.Null(pc.Row(other.Id)!.ShipmentId);
+            Assert.Equal(150m, pc.ShipmentRepo.GetById(N(file))!.CumulativeAmount);
+            Assert.Equal(0, pc.Scalar<int>("SELECT COUNT(*) FROM Payment"));
+        }
+        Assert.Single(_server.CommandCalls.Skip(before));
+        Assert.Empty(_server.Faults);
+    }
+
     [Theory]
     [InlineData("orderschanged", "Kargo beklesin", "hold", ShipmentStatus.Held)]
     [InlineData("shortage", "Alıcı Ödemeli", "recipient-pays", ShipmentStatus.RecipientPays)]
