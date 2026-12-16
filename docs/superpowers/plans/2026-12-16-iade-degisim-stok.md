@@ -211,8 +211,10 @@ Virgülle ayrılan her sınıf veya dosya için komutu ayrı çalıştır. `SQL`
 | Önerilen ad | Metin | Sahip kararı |
 | --- | --- | --- |
 | `degisim_bekliyor` | İadeniz alındı. Bakiyeniz {{1}} ₺. Yeni bedeniniz bir sonraki gönderinizle gelecek. | Üçüncü turda verildi |
-| `iade_alindi` | İadeniz alındı. Bakiyenize {{1}} ₺ eklendi. | Onaya sun |
-| `iade_teslim` | İadeniz teslim alındı. | Onaya sun |
+| `iade_alindi` | İadeniz alındı. Bakiyenize {{1}} ₺ eklendi. | Onaylandı (16.12) |
+| `iade_hasarli` | İadeniz teslim alındı. Ürün hasarlı geldiği için iade tutarı yatırılmadı. | Onaylandı (16.12) |
+
+**Sahip kararı (16.12):** Ödenmeyen ürün kargoya çıkmadığı için "kargodan sonra iptal edilmiş, alacaksız dönüş" nadirdir; bu durumda **otomatik mesaj gönderilmez**, ekran yalnız stok ve fireyi işler. `iade_teslim` şablonu kaldırıldı; alacaksız tek mesaj hasarlı-iade-yok durumu içindir (`iade_hasarli`).
 
 Otomatik gönderimde üçü için de Meta onayı gerekir.
 
