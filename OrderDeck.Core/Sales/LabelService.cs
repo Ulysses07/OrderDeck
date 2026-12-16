@@ -533,7 +533,9 @@ public sealed class LabelService
             code: codeOverride ?? parent.Code,
             isBackupPromoted: true,
             parentLabelId: parent.Id,
-            isTentativeBackup: true);
+            isTentativeBackup: true,
+            productId: parent.ProductId,
+            productVariantId: parent.ProductVariantId);
     }
 
     /// <summary>

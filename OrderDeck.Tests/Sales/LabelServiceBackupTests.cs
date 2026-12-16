@@ -21,7 +21,8 @@ namespace OrderDeck.Tests.Sales;
 public class LabelServiceBackupTests
 {
     private static (LabelService Svc, LabelRepository Labels, CustomerRepository Customers,
-                    Mock<IClock> Clock, InMemorySqlite Db, string SessionId, Label Parent) Fx()
+                    Mock<IClock> Clock, InMemorySqlite Db, string SessionId, Label Parent) Fx(
+        decimal price = 199m, string? productId = null, string? productVariantId = null)
     {
         var db = new InMemorySqlite();
         new MigrationRunner(db).Run();
@@ -40,7 +41,8 @@ public class LabelServiceBackupTests
         var parentMsg = new ChatMessage(System.Guid.NewGuid().ToString("N"),
             "instagram", null, "@buyer", "Buyer", null, "MAVI XL aldım", 1000,
             System.Array.Empty<string>());
-        var parent = svc.Add("s1", parentMsg, price: 199m, code: "MAVI");
+        var parent = svc.Add("s1", parentMsg, price, code: "MAVI",
+            productId: productId, productVariantId: productVariantId);
 
         return (svc, labelRepo, customerRepo, clock, db, "s1", parent);
     }
@@ -59,6 +61,40 @@ public class LabelServiceBackupTests
         backup.Price.Should().Be(parent.Price, "default mirrors the original sale's price");
         backup.Code.Should().Be(parent.Code);
         backup.SessionId.Should().Be(parent.SessionId);
+        backup.ProductId.Should().BeNull();
+        backup.ProductVariantId.Should().BeNull();
+    }
+
+    [Fact]
+    public void AddBackup_OnaydaAyniVaryantBirDefaDuser()
+    {
+        var productId = Guid.NewGuid().ToString("N");
+        var variantId = Guid.NewGuid().ToString("N");
+        var (svc, labels, _, _, db, _, original) = Fx(price: 150m, productId: productId, productVariantId: variantId);
+        using var _disposer = db;
+
+        var buyer = $"yedek-{Guid.NewGuid():N}";
+        var candidate = svc.AddBackup(original.Id, "tiktok", buyer, buyer, null,
+            priceOverride: 120m, codeOverride: "YESIL");
+
+        var parent = labels.GetById(original.Id)!;
+        var backup = labels.GetById(candidate.Id)!;
+        parent.Price.Should().Be(150m);
+        backup.Price.Should().Be(120m);
+        backup.Code.Should().Be("YESIL");
+        backup.IsTentativeBackup.Should().BeTrue();
+        backup.Should().BeEquivalentTo(new { parent.ProductId, parent.ProductVariantId });
+
+        var oneSale = new PendingStockDelta(productId, variantId, PendingCount: 1);
+        labels.GetPendingStockDeltas(productId).Should().Equal(oneSale);
+
+        svc.Cancel(new[] { parent.Id }, CancelReasonCodes.Customer);
+        labels.GetPendingStockDeltas(productId).Should().BeEmpty();
+
+        svc.ConfirmBackup(backup.Id);
+        labels.GetPendingStockDeltas(productId).Should().Equal(oneSale);
+        svc.ConfirmBackup(backup.Id);
+        labels.GetPendingStockDeltas(productId).Should().Equal(oneSale);
     }
 
     [Fact]
