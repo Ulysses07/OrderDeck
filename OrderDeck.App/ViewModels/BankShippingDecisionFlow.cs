@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using OrderDeck.App.Services.Sync;
 using OrderDeck.Licensing.Api.Models;
 
 namespace OrderDeck.App.ViewModels;
@@ -9,6 +10,7 @@ internal sealed class BankShippingDecisionFlow(
     Func<bool> isScopeCurrent,
     Func<bool> isUiCurrent,
     Func<bool> isSalesOn,
+    Func<bool> isObservationFresh,
     Func<Guid, CancellationToken, Task<BankApiResult<ShippingCandidatesDto>>> getCandidates,
     Func<Guid, ShippingDecideRequest, CancellationToken, Task<BankApiResult<ShippingDecideResultDto>>> decide,
     Func<ShippingStepItemDto, ShippingCandidatesDto?, Task<BankShippingChoice?>> prompt,
@@ -110,6 +112,11 @@ internal sealed class BankShippingDecisionFlow(
                     return;
                 }
 
+                if (!isObservationFresh())
+                {
+                    pendingResult = $"Kargo kararı gönderilmedi. {SalesCommandMessages.BankConnectionPending}";
+                    return;
+                }
                 var requestId = Guid.NewGuid();
                 var request = new ShippingDecideRequest(choice.Decision, candidates?.StepVersion ?? step.Version,
                     step.Selectable ? null : step.Shipment?.Version, requestId, step.Selectable ? choice.Orders : null);
@@ -176,6 +183,7 @@ internal sealed class BankShippingDecisionFlow(
             if (code == "stale" && !afterStale) selectionIsStale(step.Id);
             var message = code switch
             {
+                "submission-blocked" => $"Kargo kararı gönderilmedi. {SalesCommandMessages.BankConnectionPending}",
                 "stale" => Stale,
                 "mode-off" => ModeOff,
                 "too-many-candidates" => "Sipariş adayı sayısı sınırı aşıldı. Bu kartta seçim açılamıyor.",

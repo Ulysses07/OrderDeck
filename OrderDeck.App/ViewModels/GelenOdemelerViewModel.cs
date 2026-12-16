@@ -12,16 +12,13 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     private const int HavalelerTab = 0;
     private const int ElleGirTab = 1;
 
-    private BankScope? _scope;
+    private BankStateObservation? _scope;
     private bool _scopeChanged;
     private bool _drawerShown;
     private bool _finishingBankRevert;
     private readonly LicenseApiClient? _bankApi;
     private readonly Func<BankStateObservation?>? _getCurrentObservation;
     private int _selectedTabIndex = ElleGirTab;
-
-    private sealed record BankScope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
-        Guid ReplicaId);
 
     public DekontEkleViewModel ManualEntry { get; } = manualEntry;
     public BankTransfersViewModel? BankTransfers { get; }
@@ -66,7 +63,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     {
         if (_bankApi is not { } api || _getCurrentObservation is not { } getCurrent) return null;
         return new BankTransferDecisionActions(api, scope, detail,
-            () => getCurrent()?.Bank is { WpfScopeVerified: true, Enabled: true, Stopped: false }, complete);
+            () => getCurrent() is { IsStale: false, Bank: { WpfScopeVerified: true, Enabled: true, Stopped: false } }, complete);
     }
 
     internal BankTransferRevertViewModel? CreateRevertActions(BankTransferDecisionViewModel detail,
@@ -105,7 +102,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     internal void UpdateBankState(BankStateObservation? observation, bool finishingBankRevert = false)
     {
         UpdateBankState(observation, opening: false, finishingBankRevert: finishingBankRevert);
-        ManualEntry.RefreshManualShipmentContext();
+        ManualEntry.RefreshManualShipmentContext(observation?.IsStale == true);
     }
 
     internal void MarkShown()
@@ -125,9 +122,8 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
         // Açılış boyunca tek kapsam: geçici bağlantı kaybı bu kapsamı sıfırlamaz.
         if (observation is not null)
         {
-            var scope = ScopeOf(observation);
-            _scope ??= scope;
-            _scopeChanged |= _scope != scope;
+            _scope ??= observation;
+            _scopeChanged |= !_scope.HasSameScope(observation);
         }
 
         var verified = !_scopeChanged && observation?.Bank is { WpfScopeVerified: true };
@@ -173,11 +169,7 @@ public sealed class GelenOdemelerViewModel(DekontEkleViewModel manualEntry) : Ob
     private BankStateObservation? GetScopedObservation()
     {
         var current = _getCurrentObservation?.Invoke();
-        return BankState is not null && current is not null && !_scopeChanged && _scope == ScopeOf(current)
+        return BankState is not null && !_scopeChanged && _scope?.HasSameScope(current) == true
             ? current : null;
     }
-
-    private static BankScope ScopeOf(BankStateObservation observation) =>
-        new(observation.LicenseId, observation.LicenseGeneration, observation.AccountId,
-            observation.AuthGeneration, observation.ReplicaId);
 }

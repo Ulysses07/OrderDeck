@@ -241,7 +241,7 @@ public sealed class BankTransfersDrawerTests
             };
             var stack = new DrawerStack();
             using var harness = MainShellTestHarness.Build(drawers: stack, bankStateSource: source,
-                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState, api));
+                gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.GetBankObservation(), api));
             var openPayments = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
             var paymentsDrawer = Assert.Single(stack.Items);
             try
@@ -318,6 +318,360 @@ public sealed class BankTransfersDrawerTests
     }
 
     [Theory]
+    [InlineData(false, "bayat")]
+    [InlineData(true, "bayat")]
+    [InlineData(false, "lisans")]
+    [InlineData(false, "kip")]
+    [InlineData(false, "kopya")]
+    [InlineData(false, "hesap")]
+    public void BS11_01_Kapali_ayrintida_yenileme_sirasinda_kapsam_degisirse_tekrar_gitmez(bool approved, string change)
+    {
+        using var fixture = new Fixture(approved ? "approved" : "awaiting");
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        var unauthorized = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        screen.RefreshSession = () =>
+        {
+            refreshing.SetResult();
+            return resume.Task;
+        };
+        var posts = 0;
+        screen.RespondAsync = _ => ++posts == 1 ? unauthorized.Task : Task.FromResult(FakeHttpMessageHandler.Empty(403));
+        screen.Run((shell, payments, _) =>
+        {
+            var revert = screen.RevertActions();
+            if (approved) revert.SelectedReasonCode = "other";
+            var sent = approved ? revert.RevertAsync() : screen.DecisionActions().DeclineAsync();
+            Assert.Equal(1, posts);
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            unauthorized.SetResult(FakeHttpMessageHandler.Empty(401));
+            WaitFor(refreshing.Task);
+            var scope = screen.CurrentBankState;
+            screen.Publish(change switch
+            {
+                "bayat" => scope with { IsStale = true },
+                "lisans" => scope with { LicenseGeneration = scope.LicenseGeneration + 1 },
+                "kip" => scope with { SalesMode = (1, DateTimeOffset.UtcNow) },
+                "kopya" => scope with { ReplicaId = Guid.NewGuid() },
+                _ => scope with { AccountId = Guid.NewGuid() },
+            });
+            resume.SetResult();
+            WaitFor(sent);
+
+            Assert.Equal(1, posts);
+            if (change == "bayat") Assert.Contains("gönderilmedi", payments.BankTransfers!.DecisionNotice);
+            else Assert.Null(payments.BankTransfers!.DecisionNotice);
+            Assert.Null(shell.SalesPushWarning);
+        }, licensed: false, selectApproved: approved);
+    }
+
+    [Fact]
+    public void BS11_02_Ikinci_havale_acikken_ilk_havalenin_belirsiz_sonucu_seritte_kalir()
+    {
+        using var fixture = new Fixture();
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        screen.RespondAsync = request => request.Method == HttpMethod.Get
+            ? Task.FromResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(screen.Item.Requests)))
+            : ++posts == 1 ? reply.Task : Task.FromResult(FakeHttpMessageHandler.Empty(403));
+        screen.Run((shell, payments, first) =>
+        {
+            var list = payments.BankTransfers!;
+            var sent = screen.DecisionActions().DeclineAsync();
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            screen.Item = screen.Item with { Id = Guid.NewGuid() };
+            WaitFor(list.RefreshAsync());
+            var second = screen.OpenDetail(list);
+            Assert.NotEqual(first.OpenedItem.Id, second.OpenedItem.Id);
+            var reads = screen.PageReads;
+            reply.SetException(new HttpRequestException());
+            WaitFor(sent);
+            Assert.Equal(reads + 1, screen.PageReads);
+            WaitFor(screen.DecisionActions().DeclineAsync());
+            Assert.Equal(2, posts);
+            Assert.Equal("Havale kararı için yetkiniz yok.", list.DecisionNotice);
+            Assert.Equal("İşlemin sonucu doğrulanamadı. Listeyi yenileyin.", shell.SalesPushWarning);
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+        }, licensed: false);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void BS11_03_Sorular_kapandiktan_sonra_baslayan_geri_alma_sonucu_listeye_ulasir(bool stopped, bool close)
+    {
+        using var fixture = new Fixture("approved");
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem) { RespondAsync = _ => reply.Task };
+        screen.Run((shell, payments, _) =>
+        {
+            var list = payments.BankTransfers!;
+            Assert.Equal(BankTransferLane.Approved, list.Lane);
+            var before = screen.CurrentBankState;
+            screen.Publish(before with { Bank = before.Bank! with { Enabled = false, Stopped = stopped, Revertable = true } });
+            Assert.True(WpfWait.Until(() => !list.IsLoading));
+            var revert = screen.RevertActions();
+            revert.SelectedReasonCode = "other";
+            Assert.True(revert.CanRevert);
+            var reads = screen.PageReads;
+            var sent = revert.RevertAsync();
+            Assert.True(screen.PostToken.CanBeCanceled);
+            if (close)
+            {
+                Assert.True(screen.Stack.CloseTop());
+                WaitFor(screen.Opening!);
+            }
+            var cancelled = screen.PostToken.IsCancellationRequested;
+            reply.SetResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(
+                new BankRevertResultDto("unmatched", Revision + 1, "rejected", false, false, false))));
+            WaitFor(sent);
+            Assert.False(cancelled);
+            Assert.Equal(reads + 1, screen.PageReads);
+            Assert.Equal("Havale onayı geri alındı.", list.DecisionNotice);
+            Assert.Null(shell.SalesPushWarning);
+            if (!close)
+            {
+                Assert.Equal(list.DecisionNotice, revert.ResultMessage);
+                Assert.True(screen.Stack.CloseTop());
+                WaitFor(screen.Opening!);
+            }
+        }, licensed: false, selectApproved: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BS11_04_Ayni_havale_yeniden_acilinca_ikinci_yazim_ilk_yanitla_serbest_kalir(bool approved)
+    {
+        using var fixture = new Fixture(approved ? "approved" : "awaiting");
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        screen.RespondAsync = request => request.Method == HttpMethod.Get
+            ? Task.FromResult(FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(screen.Item.Requests)))
+            : ++posts == 1 ? reply.Task : Task.FromResult(FakeHttpMessageHandler.Empty(403));
+        screen.Run((_, payments, _) =>
+        {
+            Task Send()
+            {
+                if (!approved) return screen.DecisionActions().DeclineAsync();
+                var revert = screen.RevertActions();
+                revert.SelectedReasonCode = "other";
+                return revert.RevertAsync();
+            }
+
+            var sent = Send();
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            screen.OpenDetail(payments.BankTransfers!);
+            WaitFor(Send());
+            var concurrent = posts;
+            reply.SetResult(FakeHttpMessageHandler.Empty(403));
+            WaitFor(sent);
+            Assert.Equal(1, concurrent);
+            WaitFor(Send());
+            Assert.Equal(2, posts);
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+        }, licensed: false, selectApproved: approved);
+    }
+
+    [Fact]
+    public async Task BS11_06_Gizlenen_sekme_aciklamasi_satis_gozleminin_yeni_iznine_baglanir()
+    {
+        using var fixture = new Fixture();
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        using var db = new InMemorySqlite();
+        using var sales = new FakeSalesServer { Bank = screen.CurrentBankState.Bank };
+        using var http = new HttpClient(sales, disposeHandler: false) { BaseAddress = new Uri("https://example.invalid") };
+        var source = await StartSalesSourceAsync(db, sales, http);
+        screen.Respond = _ => FakeHttpMessageHandler.Problem(409, "questions-off");
+        screen.Run((shell, payments, vm) =>
+        {
+            sales.Bank = sales.Bank! with { Enabled = false, Revertable = false, Awaiting = 0 };
+            vm.SearchText = "aday";
+            WaitFor(vm.SearchCustomersAsync());
+            WaitFor(screen.Opening!);
+            Assert.False(payments.HasBankTransfers);
+            WaitFor(source.RefreshAsync());
+            ThemeTestHost.Pump();
+            Assert.Equal("Havale soruları kapalı", shell.SalesPushWarning);
+        }, source, licensed: false);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BS1_Basarisiz_tur_acik_havaleyi_ve_secimi_korur_yazimi_bekletir(bool approved)
+    {
+        using var fixture = new Fixture(approved ? "approved" : "awaiting");
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        using var db = new InMemorySqlite();
+        using var sales = new FakeSalesServer
+        {
+            Bank = screen.CurrentBankState.Bank! with { Enabled = !approved, Revertable = approved },
+        };
+        using var http = new HttpClient(sales, disposeHandler: false) { BaseAddress = new Uri("https://example.invalid") };
+        var source = await StartSalesSourceAsync(db, sales, http);
+        var posts = 0;
+        screen.Respond = request =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(screen.Item.Requests));
+            posts++;
+            return FakeHttpMessageHandler.Empty(503);
+        };
+        screen.Run((_, payments, detail) =>
+        {
+            var drawer = screen.Stack.Top;
+            var list = payments.BankTransfers!;
+            var lane = approved ? BankTransferLane.Approved : BankTransferLane.Awaiting;
+            var row = Assert.Single(list.Rows);
+            var actions = screen.DecisionActions();
+            var revert = screen.RevertActions();
+            if (approved) revert.SelectedReasonCode = "other";
+            else Assert.Single(detail.Requests).IsSelected = true;
+            Assert.True(approved ? revert.CanRevert : actions.CanConfirm);
+
+            sales.EnqueueStatus(FakeSalesServer.State, 503);
+            WaitFor(source.RefreshAsync());
+            Assert.Null(source.CurrentBankState);
+            Assert.True(WpfWait.Until(() => payments.BankState is { IsStale: true }));
+            Assert.False(approved ? revert.CanRevert : actions.CanConfirm);
+            WaitFor(approved ? revert.RevertAsync() : actions.ConfirmAsync());
+            Assert.Equal(0, posts);
+            Assert.True(payments.IsHavalelerActive);
+            Assert.True(detail.IsCurrent);
+            Assert.Same(drawer, screen.Stack.Top);
+            Assert.Same(row, Assert.Single(list.Rows));
+            Assert.Equal(lane, list.Lane);
+
+            WaitFor(source.RefreshAsync());
+            Assert.True(WpfWait.Until(() => payments.BankState is { IsStale: false } && !list.IsLoading
+                && screen.PageReads == 2 && (approved ? revert.CanRevert : actions.CanConfirm)));
+            Assert.Same(drawer, screen.Stack.Top);
+            Assert.Equal(lane, list.Lane);
+            if (approved) Assert.Equal("other", revert.SelectedReasonCode);
+            else Assert.True(Assert.Single(detail.Requests).IsSelected);
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+        }, source, licensed: false);
+    }
+
+    [Theory]
+    [InlineData(false, 200, "Öneri reddedildi.")]
+    [InlineData(false, 403, "Havale kararı için yetkiniz yok.")]
+    [InlineData(false, 503, "İşlemin sonucu doğrulanamadı. Listeyi yenileyin.")]
+    [InlineData(true, 200, "Havale onayı geri alındı.")]
+    [InlineData(true, 403, "Geri alma işlemi için yetkiniz yok.")]
+    [InlineData(true, 503, "İşlemin sonucu doğrulanamadı. Listeyi yenileyin.")]
+    public void BS1_Karardan_sonra_cekmece_kapansa_da_yanit_listeye_ulasir(bool approved, int status, string message)
+    {
+        using var fixture = new Fixture(approved ? "approved" : "awaiting");
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem);
+        if (approved) screen.Publish(screen.CurrentBankState with
+        {
+            Bank = screen.CurrentBankState.Bank! with { Enabled = false, Revertable = true },
+        });
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        screen.RespondAsync = _ => reply.Task;
+        screen.Run((shell, payments, _) =>
+        {
+            var actions = screen.DecisionActions();
+            var revert = screen.RevertActions();
+            if (approved) revert.SelectedReasonCode = "other";
+            var sent = approved ? revert.RevertAsync() : actions.DeclineAsync();
+            Assert.True(WpfWait.Until(() => screen.PostToken.CanBeCanceled));
+            var reads = screen.PageReads;
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            var cancelled = screen.PostToken.IsCancellationRequested;
+            reply.SetResult(status != 200 ? FakeHttpMessageHandler.Empty(status)
+                : FakeHttpMessageHandler.Json(200, approved
+                    ? JsonSerializer.Serialize(new BankRevertResultDto("unmatched", Revision + 1, "rejected", false, false, false))
+                    : JsonSerializer.Serialize(new BankDecisionResultDto("unmatched", Revision + 1))));
+            WaitFor(sent);
+
+            Assert.False(cancelled);
+            Assert.Null(actions.ResultMessage);
+            Assert.Null(revert.ResultMessage);
+            Assert.Equal(message, payments.BankTransfers!.DecisionNotice);
+            Assert.Null(shell.SalesPushWarning);
+            Assert.Equal(reads + 1, screen.PageReads);
+        }, licensed: false);
+    }
+
+    [Fact]
+    public async Task BS1_Gonderim_sirasinda_503_ve_kapanis_belirsiz_sonucu_kaybettirmez()
+    {
+        using var fixture = new Fixture();
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem) { RespondAsync = _ => reply.Task };
+        using var db = new InMemorySqlite();
+        using var sales = new FakeSalesServer { Bank = screen.CurrentBankState.Bank };
+        using var http = new HttpClient(sales, disposeHandler: false) { BaseAddress = new Uri("https://example.invalid") };
+        var source = await StartSalesSourceAsync(db, sales, http);
+        screen.Run((shell, payments, detail) =>
+        {
+            var sent = screen.DecisionActions().DeclineAsync();
+            Assert.True(WpfWait.Until(() => screen.PostToken.CanBeCanceled));
+            sales.EnqueueStatus(FakeSalesServer.State, 503);
+            WaitFor(source.RefreshAsync());
+            Assert.True(WpfWait.Until(() => payments.BankState is { IsStale: true }));
+            Assert.True(detail.IsCurrent);
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            Assert.False(screen.PostToken.IsCancellationRequested);
+
+            reply.SetException(new HttpRequestException());
+            WaitFor(sent);
+            Assert.Equal("İşlemin sonucu doğrulanamadı. Listeyi yenileyin.", payments.BankTransfers!.DecisionNotice);
+            Assert.True(WpfWait.Until(() => payments.BankState is { IsStale: false } && screen.PageReads == 2));
+            Assert.Null(shell.SalesPushWarning);
+        }, source, licensed: false);
+    }
+
+    [Theory]
+    [InlineData("aynı")]
+    [InlineData("hesap")]
+    [InlineData("lisans")]
+    [InlineData("kip")]
+    [InlineData("banka")]
+    public void BS1_Liste_de_kapaninca_sonuc_yalniz_ayni_kapsamin_seridine_ulasir(string change)
+    {
+        using var fixture = new Fixture();
+        var reply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var screen = new DecisionScreen(fixture.Detail.OpenedItem) { RespondAsync = _ => reply.Task };
+        screen.Run((shell, payments, _) =>
+        {
+            var sent = screen.DecisionActions().DeclineAsync();
+            Assert.True(WpfWait.Until(() => screen.PostToken.CanBeCanceled));
+            Assert.True(screen.Stack.CloseTop());
+            WaitFor(screen.Opening!);
+            Assert.True(screen.Stack.CloseTop());
+            var before = screen.CurrentBankState;
+            screen.Publish(change switch
+            {
+                "hesap" => before with { AuthGeneration = before.AuthGeneration + 1 },
+                "lisans" => before with { LicenseGeneration = before.LicenseGeneration + 1 },
+                "kip" => before with { SalesMode = (1, DateTimeOffset.UtcNow) },
+                "banka" => before with { Bank = before.Bank! with { Enabled = false } },
+                _ => before with { IsStale = true },
+            });
+            reply.SetException(new HttpRequestException());
+            WaitFor(sent);
+            Assert.Null(payments.BankTransfers!.DecisionNotice);
+            Assert.Equal(change == "aynı" ? "İşlemin sonucu doğrulanamadı. Listeyi yenileyin." : null,
+                shell.SalesPushWarning);
+        }, licensed: false);
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
     [InlineData(false, false)]
@@ -381,31 +735,32 @@ public sealed class BankTransfersDrawerTests
             Assert.Equal(1, posts);
             Assert.Equal(2, Volatile.Read(ref reads));
             Assert.Equal(message, actions.ResultMessage);
-            if (stateFails)
+            if (stateFails) Assert.Null(source.CurrentBankState);
+            if (accountChanged)
             {
-                Assert.Null(source.CurrentBankState);
                 Assert.Null(payments.BankTransfers!.DecisionNotice);
+                Assert.Null(source.GetBankObservation());
             }
             else
             {
                 Assert.True(payments.IsHavalelerActive);
                 Assert.Equal(message, payments.BankTransfers!.DecisionNotice);
+                Assert.Equal(stateFails, payments.BankState!.IsStale);
+                Assert.False(screen.Opening!.IsCompleted);
                 Assert.True(screen.Stack.CloseTop());
             }
             WaitFor(screen.Opening!);
             Assert.Single(screen.Stack.Items);
-            Assert.Equal(!stateFails, payments.HasBankTransfers);
+            Assert.Equal(!accountChanged, payments.HasBankTransfers);
             Assert.Equal(!accountChanged, source.IsBankPostIdentityCurrent(scope));
             if (stateFails && !accountChanged)
             {
-                Assert.Equal(message, shell.SalesPushWarning);
-                shell.DismissSalesPushWarningCommand.Execute(null);
                 WaitFor(source.RefreshAsync());
-                Assert.True(WpfWait.Until(() => payments.HasBankTransfers));
-                Assert.Equal(message, Assert.Single(notifications));
+                Assert.True(WpfWait.Until(() => payments.BankState is { IsStale: false }));
+                Assert.True(payments.IsHavalelerActive);
+                Assert.Equal(message, payments.BankTransfers!.DecisionNotice);
             }
-            else
-                Assert.Empty(notifications);
+            Assert.Empty(notifications);
             Assert.Null(shell.SalesPushWarning);
         }, source);
     }
@@ -460,28 +815,30 @@ public sealed class BankTransfersDrawerTests
             note.Text = "Kaydedilmemiş not";
             reply.SetException(new HttpRequestException());
             WaitFor(pending);
-            WaitFor(screen.Opening!);
 
             Assert.Null(source.CurrentBankState);
-            Assert.False(payments.HasBankTransfers);
-            Assert.False(detail.CanOpenLocalCustomer);
-            Assert.False(actions.IsCurrent);
-            Assert.True(bank.Completion.IsCompletedSuccessfully);
-            Assert.False(bank.Completion.GetAwaiter().GetResult());
+            Assert.True(payments.IsHavalelerActive);
+            Assert.True(detail.CanOpenLocalCustomer);
+            Assert.True(actions.IsCurrent);
+            Assert.False(actions.CanRevert);
+            Assert.False(bank.Completion.IsCompleted);
             Assert.Contains(bank, stack.Items);
             Assert.False(search.IsCompleted);
             Assert.False(edit.IsCompleted);
             Assert.Same(editor, stack.Top);
             Assert.Equal("Kaydedilmemiş not", Assert.IsType<TextBox>(stack.Top!.Content).Text);
             const string message = "İşlemin sonucu doğrulanamadı. Listeyi yenileyin.";
-            Assert.Equal(message, shell.SalesPushWarning);
-            shell.DismissSalesPushWarningCommand.Execute(null);
+            Assert.Equal(message, actions.ResultMessage);
             Assert.True(stack.CloseTop());
             Assert.Same(searchDrawer, stack.Top);
             Assert.True(stack.CloseTop());
+            Assert.Same(bank, stack.Top);
+            Assert.True(stack.CloseTop());
+            WaitFor(screen.Opening!);
             Assert.Same(owner, Assert.Single(stack.Items));
             ThemeTestHost.Pump();
-            Assert.Equal(message, Assert.Single(notices));
+            Assert.Equal(message, payments.BankTransfers!.DecisionNotice);
+            Assert.Empty(notices);
             Assert.Null(shell.SalesPushWarning);
             Assert.Equal(1, posts);
         }, source);
@@ -929,6 +1286,7 @@ public sealed class BankTransfersDrawerTests
             var observed = initial with { Bank = initial.Bank! with { ShippingPending = 1 } };
             var source = new Mock<IBankStateSource>();
             source.SetupGet(s => s.CurrentBankState).Returns(() => observed);
+            source.Setup(s => s.GetBankObservation(null)).Returns(() => observed);
             var scope = observed;
             source.Setup(s => s.IsBankPostIdentityCurrent(scope, null))
                 .Returns(() => BankShippingStepsViewModel.IsScopeCurrent(scope, observed));
@@ -2103,6 +2461,7 @@ public sealed class BankTransfersDrawerTests
         public BankRequestsDto? OpeningRequests { get; init; }
         public bool FailPageRead { get; set; }
         public CancellationToken SearchToken { get; private set; }
+        public CancellationToken PostToken { get; private set; }
         public BankStateObservation CurrentBankState { get; private set; } = TestBankStateSource.Observation() with
         {
             Bank = new BankCountDto(true, false, false, 1, 0, At, 0, 0, false, true)
@@ -2113,6 +2472,7 @@ public sealed class BankTransfersDrawerTests
         public Task? Opening { get; private set; }
         public Func<HttpRequestMessage, HttpResponseMessage>? Respond { get; set; }
         public Func<HttpRequestMessage, Task<HttpResponseMessage>>? RespondAsync { get; set; }
+        public Func<Task>? RefreshSession { get; set; }
         public Action? OnRefresh { get; set; }
         public int PageReads { get; private set; }
 
@@ -2147,6 +2507,13 @@ public sealed class BankTransfersDrawerTests
             return vm;
         }
 
+        public BankTransferDecisionActions DecisionActions()
+        {
+            var detail = Assert.IsType<BankTransferDecisionDrawer>(Stack.Top!.Content);
+            var panel = Assert.IsType<StackPanel>(detail.FindName("ActionPanel"));
+            return Assert.IsType<BankTransferDecisionActions>(panel.DataContext);
+        }
+
         public BankTransferRevertViewModel RevertActions()
         {
             var detail = Assert.IsType<BankTransferDecisionDrawer>(Stack.Top!.Content);
@@ -2155,7 +2522,7 @@ public sealed class BankTransfersDrawerTests
         }
 
         public void Run(Action<MainShellViewModel, GelenOdemelerViewModel, BankTransferDecisionViewModel> check,
-            IBankStateSource? bankState = null)
+            IBankStateSource? bankState = null, bool licensed = true, bool selectApproved = false)
         {
             var error = ThemeTestHost.RunOnSta(() =>
             {
@@ -2172,6 +2539,7 @@ public sealed class BankTransfersDrawerTests
                     }
                     if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery == path + "approved&take=50")
                     {
+                        PageReads++;
                         var approved = Item.Decision is "approved" or "closedbyreceipt";
                         if (approved) openingDetails = false;
                         var page = new BankTransferPage(approved ? [Item] : [], null);
@@ -2186,6 +2554,7 @@ public sealed class BankTransfersDrawerTests
                     }
                     if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/api/panel/bank-transfers/customers")
                         SearchToken = ct;
+                    if (request.Method == HttpMethod.Post) PostToken = ct;
                     if (RespondAsync is { } respond) return await respond(request).ConfigureAwait(false);
                     return Respond?.Invoke(request) ?? throw new InvalidOperationException("Beklenmeyen banka isteği.");
                 });
@@ -2198,14 +2567,23 @@ public sealed class BankTransfersDrawerTests
                     GetBankAuthSnapshot = () => (auth, scope.AuthGeneration),
                     StartBankRetry = (generation, send) => generation == scope.AuthGeneration ? send(auth) : null
                 };
-                using var harness = MainShellTestHarness.Build(drawers: Stack, bankStateSource: source,
-                    gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.CurrentBankState, api));
+                if (RefreshSession is { } refresh)
+                    api.OnSessionUnauthorized = async (_, _, _) =>
+                    {
+                        await refresh().ConfigureAwait(false);
+                        auth = auth with { Token = Guid.NewGuid().ToString("N") };
+                        return auth.Token;
+                    };
+                using var harness = MainShellTestHarness.Build(drawers: Stack, bankStateSource: source, licensed: licensed,
+                    gelenOdemelerFactory: manual => new GelenOdemelerViewModel(manual, () => source.GetBankObservation(), api));
                 Harness = harness;
                 var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
                 var owner = Assert.Single(Stack.Items);
                 try
                 {
                     var payments = Assert.IsType<GelenOdemelerViewModel>(Assert.IsType<GelenOdemelerDrawer>(owner.Content).DataContext);
+                    if (selectApproved)
+                        WaitFor(payments.BankTransfers!.SelectLaneAsync(BankTransferLane.Approved));
                     var detail = OpenDetail(payments.BankTransfers!);
                     Assert.False(openingDetails);
                     check(harness.Vm, payments, detail);
@@ -2216,7 +2594,7 @@ public sealed class BankTransfersDrawerTests
                     WaitFor(opening);
                 }
             });
-            Assert.Null(error);
+            Assert.True(error is null, error);
         }
     }
 

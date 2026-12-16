@@ -206,7 +206,16 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     public bool CanToggleAll => _selectableRows.Length > 0;
     public bool AreAllSelected => CanToggleAll && _selectedCount == _selectableRows.Length;
     public string ToggleAllLabel => AreAllSelected ? "Tüm seçimi kaldır" : "Hepsini seç";
-    public bool CanSubmit => _selectedCount > 0 && AllowedDecisions.Count > 0 && Result is null;
+    private bool _observationStale;
+    internal bool ObservationStale
+    {
+        get => _observationStale;
+        set
+        {
+            if (SetProperty(ref _observationStale, value)) OnPropertyChanged(nameof(CanSubmit));
+        }
+    }
+    public bool CanSubmit => !ObservationStale && _selectedCount > 0 && AllowedDecisions.Count > 0 && Result is null;
     public ShipmentSelectionResult? Result => _result;
 
     private static string Lira(decimal amount) => amount.ToString("#,0.##", CultureInfo.GetCultureInfo("tr-TR")) + " ₺";
@@ -222,6 +231,13 @@ public sealed class ShipmentOrderSelectionViewModel : ObservableObject
     internal void ToggleAll() => Toggle(_selectableRows);
 
     internal void ToggleGroup(ShipmentOrderSelectionGroup group) => Toggle(group.SelectableRows);
+
+    internal void WaitForObservation()
+    {
+        ObservationStale = true;
+        _result = null;
+        OnPropertyChanged(nameof(CanSubmit));
+    }
 
     internal bool TrySubmit(ShipmentSelectionDecision decision)
     {

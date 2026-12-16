@@ -89,7 +89,8 @@ public sealed partial class LicenseApiClient
     // Bir 401 sonrasında aynı gövde baytları (gelecekteki requestId dahil) ve lisans tekrar kullanılır.
     private async Task<BankApiResult<T>> SendBankAsync<T>(
         Guid licenseId, HttpMethod method, string path, CancellationToken ct,
-        object? body = null, Predicate<T>? isValid = null, long? expectedAuthGeneration = null) where T : class
+        object? body = null, Predicate<T>? isValid = null, long? expectedAuthGeneration = null,
+        Func<bool>? canRetry = null) where T : class
     {
         ct.ThrowIfCancellationRequested();
         if (licenseId == Guid.Empty)
@@ -131,9 +132,11 @@ public sealed partial class LicenseApiClient
                 return new(null, 0, "account-changed");
             using var first = await firstPending.ConfigureAwait(false);
             if (first.StatusCode == HttpStatusCode.Unauthorized
-                && OnSessionUnauthorized is { } refresh && StartBankRetry is { } startRetry && IsSameSession(getAuth())
-                && await TryRefreshBankAuthAsync(refresh, initial.Generation, auth.Token, ct).ConfigureAwait(false))
+                && OnSessionUnauthorized is { } refresh && StartBankRetry is { } startRetry && IsSameSession(getAuth()))
             {
+                var retry = await CheckBankRetryAsync(refresh, initial.Generation, auth.Token, canRetry, ct).ConfigureAwait(false);
+                if (retry == BankRetry.Blocked) return new(null, 0, "submission-blocked");
+                if (retry == BankRetry.Failed) return await ReadBankResultAsync(first, isValid, ct).ConfigureAwait(false);
                 var pending = startRetry(initial.Generation, freshAuth =>
                     freshAuth.CustomerId == auth.CustomerId && freshAuth.Token != auth.Token
                         && TryGetBankAuthorization(freshAuth, out var freshAuthorization)
@@ -179,15 +182,19 @@ public sealed partial class LicenseApiClient
             && AuthenticationHeaderValue.TryParse($"Bearer {auth.Token}", out header);
     }
 
-    private static async Task<bool> TryRefreshBankAuthAsync(
+    private enum BankRetry { Failed, Blocked, Ready }
+
+    // Elle gir ve banka yazımları aynı yenileme yolunu kullanır. Yerel kapsamı
+    // oturum kilidine girmeden, yenileme tamamlandıktan sonra yeniden doğrula.
+    private static async Task<BankRetry> CheckBankRetryAsync(
         Func<long, string?, CancellationToken, Task<string?>> refresh,
-        long generation, string rejectedToken, CancellationToken ct)
+        long generation, string rejectedToken, Func<bool>? canRetry, CancellationToken ct)
     {
         try
         {
             var token = await refresh(generation, rejectedToken, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            return !string.IsNullOrWhiteSpace(token) && token != rejectedToken;
+            if (string.IsNullOrWhiteSpace(token) || token == rejectedToken) return BankRetry.Failed;
         }
         catch (Exception ex) when (ex is LicenseApiException or JsonException or HttpRequestException or ExecutionRejectedException
             or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException
@@ -195,8 +202,9 @@ public sealed partial class LicenseApiClient
         {
             // Yenileme hatasının ayrıntıları tanılamaya taşınmaz; ilk 401 korunur.
             ct.ThrowIfCancellationRequested();
-            return false;
+            return BankRetry.Failed;
         }
+        return canRetry?.Invoke() == false ? BankRetry.Blocked : BankRetry.Ready;
     }
 
     private static async Task<BankApiResult<T>> ReadBankResultAsync<T>(

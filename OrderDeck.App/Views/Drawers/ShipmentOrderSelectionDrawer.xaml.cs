@@ -122,6 +122,20 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
             return _view?._viewModel.Result;
         }
 
+        // 401'den sonra tekrar gönderilmediyse işaretleri göster, yalnız vazgeçmeye izin ver.
+        public async Task<bool> WaitForObservationAsync(Task observed)
+        {
+            if (_view is null || _closed is null || _closed.IsCompleted) return false;
+            _view._viewModel.WaitForObservation();
+            _view._drawer.CanClose = true;
+            _view.SelectionBody.IsEnabled = true;
+            var previous = _view.SavingNotice.Text;
+            _view.SavingNotice.Text = "Siparişler gönderilmedi. Bağlantı doğrulanıyor.";
+            await Task.WhenAny(_closed, observed);
+            _view.SavingNotice.Text = previous;
+            return !_closed.IsCompleted;
+        }
+
         public void Dispose()
         {
             if (_view is null) return;

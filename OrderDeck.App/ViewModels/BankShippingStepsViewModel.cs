@@ -74,6 +74,13 @@ public sealed partial class BankShippingStepsViewModel(
             return Task.CompletedTask;
         }
 
+        if (observation.IsStale)
+        {
+            CancelRead();
+            IsLoading = false;
+            _readAt = null;
+            return Task.CompletedTask;
+        }
         return _readAt == observation.ObservedAt && previousCount == PendingCount
             ? Task.CompletedTask : ReadAsync(observation);
     }
@@ -81,7 +88,7 @@ public sealed partial class BankShippingStepsViewModel(
     [RelayCommand]
     public Task RefreshAsync()
     {
-        if (CurrentScope() is not { Bank: { ShippingPending: > 0 } } current) return Task.CompletedTask;
+        if (CurrentScope() is not { IsStale: false, Bank: { ShippingPending: > 0 } } current) return Task.CompletedTask;
         return ReadAsync(current);
     }
 
@@ -89,7 +96,7 @@ public sealed partial class BankShippingStepsViewModel(
     private async Task OpenStepAsync(Row? row)
     {
         if (IsDecisionActive || row is null || !row.CanDecide || !Rows.Contains(row) || ShowStepAsync is not { } open
-            || CurrentScope() is not { Bank: { ShippingPending: > 0 } } current)
+            || CurrentScope() is not { IsStale: false, Bank: { ShippingPending: > 0 } } current)
             return;
 
         var generation = _uiGeneration;
@@ -115,10 +122,7 @@ public sealed partial class BankShippingStepsViewModel(
         current?.Bank is { WpfScopeVerified: true } && IsSameScope(expected, current);
 
     internal static bool IsSameScope(BankStateObservation? expected, BankStateObservation? current) =>
-        expected is not null && current is not null
-        && expected.LicenseId == current.LicenseId && expected.LicenseGeneration == current.LicenseGeneration
-        && expected.AccountId == current.AccountId && expected.AuthGeneration == current.AuthGeneration
-        && expected.ReplicaId == current.ReplicaId;
+        expected?.HasSameScope(current) == true;
 
     private async Task ReadAsync(BankStateObservation observation)
     {
@@ -131,7 +135,7 @@ public sealed partial class BankShippingStepsViewModel(
         try
         {
             var result = await load(observation, read.Token);
-            if (!ReferenceEquals(_read, read) || CurrentScope() is not { Bank: { ShippingPending: > 0 } }) return;
+            if (!ReferenceEquals(_read, read) || CurrentScope() is not { IsStale: false, Bank: { ShippingPending: > 0 } }) return;
             if (result is not { Status: 200, Value: { } page })
             {
                 Rows = [];

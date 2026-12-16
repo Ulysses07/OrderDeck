@@ -44,8 +44,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
     public BankTransferRevertViewModel(LicenseApiClient api, BankStateObservation scope,
         BankTransferDecisionViewModel detail, Func<Guid?, string, Task> completionRefresh)
         : this(scope, detail,
-            (observed, id, request, ct) => api.RevertBankTransferAsync(observed.LicenseId, id, request, observed.AuthGeneration, ct),
-            (observed, id, request, ct) => api.ReverseBankAllocationAsync(observed.LicenseId, id, request, observed.AuthGeneration, ct),
+            (observed, id, request, ct) => api.RevertBankTransferAsync(observed.LicenseId, id, request, observed.AuthGeneration, ct, detail.CanRetryPost),
+            (observed, id, request, ct) => api.ReverseBankAllocationAsync(observed.LicenseId, id, request, observed.AuthGeneration, ct, detail.CanRetryPost),
             completionRefresh)
     {
     }
@@ -71,7 +71,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         && _scope.Bank is { WpfScopeVerified: true };
     public bool IsBusy => _flight is not null;
     internal bool NeedsShippingRefresh { get; private set; }
-    public bool CanInteract => IsCurrent && _detail.DecisionBlockReason is null
+    public bool CanInteract => IsCurrent && _detail.CanWrite && _detail.DecisionBlockReason is null
         && Row.Id != Guid.Empty && !IsBusy && !_needsNewSelection
         && (IsApproved || (_detail.CanReadDetails && !_detail.IsReadingRequests));
     public bool CanRevert => IsApproved && CanInteract && (Row.TransactionDeleted || Row.DecisionRevision is >= 0)
@@ -233,7 +233,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         var flight = _flight;
         _flight = null;
         _inFlightAllocation = null;
-        flight?.Cancel();
+        if (flight is not null && _detail.IsPostOwnerCurrent?.Invoke() != true) flight.Cancel();
         OnPropertyChanged(nameof(IsCurrent));
         OnPropertyChanged(nameof(RecipientPaysCustomerId));
         NotifyAllocations();
@@ -246,10 +246,12 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         using var flight = new CancellationTokenSource();
         _flight = flight;
         _inFlightAllocation = allocation;
+        var registered = false;
         try
         {
             NotifyAvailability();
-            if (_detail.DecisionBlockReason is not null || !IsActionCurrent()) return;
+            if (_detail.DecisionBlockReason is not null || !IsActionCurrent() || !_detail.TryBeginPost()) return;
+            registered = true;
 
             BankApiResult<T> result;
             try
@@ -261,7 +263,8 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
                 result = new(null, 0, "network");
             }
 
-            if (!IsActionCurrent()) return;
+            if (flight.IsCancellationRequested || !(_detail.IsPostOwnerCurrent?.Invoke() ?? IsActionCurrent()))
+                return;
             if (result.Code == "account-changed")
             {
                 Dispose();
@@ -274,26 +277,30 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
             NeedsShippingRefresh = (allocation is not null || !IsReceiptLink)
                 && (result.Status is (>= 200 and < 300) or 408 or >= 500
                     || result is { Status: 0, Code: "network" or null });
-            if (completion.BankAllocationId is { } bankAllocationId)
-                _bankAllocationIds.Add(bankAllocationId);
-            else
-                _needsNewSelection = true;
-
-            if (completion.Reverted is { } reverted)
+            if (IsActionCurrent())
             {
-                _revertResult = reverted;
-                OnPropertyChanged(nameof(RevertResult));
-                OnPropertyChanged(nameof(ApprovalStatus));
-                OnPropertyChanged(nameof(RecipientPaysCustomerId));
-            }
+                if (completion.BankAllocationId is { } bankAllocationId)
+                    _bankAllocationIds.Add(bankAllocationId);
+                else
+                    _needsNewSelection = true;
 
-            if (!IsActionCurrent()) return;
-            ResultMessage = completion.Message;
-            if (IsActionCurrent()) await _completionRefresh(completion.RemovedId, completion.Message);
+                if (completion.Reverted is { } reverted)
+                {
+                    _revertResult = reverted;
+                    OnPropertyChanged(nameof(RevertResult));
+                    OnPropertyChanged(nameof(ApprovalStatus));
+                    OnPropertyChanged(nameof(RecipientPaysCustomerId));
+                }
+
+                if (IsActionCurrent()) ResultMessage = completion.Message;
+            }
+            if (IsActionCurrent() || _detail.IsPostOwnerCurrent?.Invoke() == true)
+                await _completionRefresh(completion.RemovedId, completion.Message);
         }
         catch (OperationCanceledException) when (!IsActionCurrent()) { }
         finally
         {
+            if (registered) _detail.EndPost();
             if (!IsCurrent) Dispose();
             if (ReferenceEquals(_flight, flight))
             {
@@ -374,6 +381,7 @@ public sealed class BankTransferRevertViewModel : ViewModelBase, IDisposable
         "stale" => "Bilgi değişti, yenilendi",
         "revert-window" => "Bu onayı hesap sahibi geri alabilir",
         "owner-only" => "Tahsisi yalnız hesap sahibi geri alabilir.",
+        "submission-blocked" => "Geri alma isteği gönderilmedi. Bağlantıyı ve güncel listeyi kontrol edin.",
         "account-unavailable" or "invalid-license" => "Banka bağlantısı doğrulanamadı.",
         "bank-client-unavailable" => "Banka bağlantısı kullanılamıyor.",
         _ => status switch

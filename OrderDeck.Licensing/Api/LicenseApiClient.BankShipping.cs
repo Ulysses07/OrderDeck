@@ -22,7 +22,8 @@ public sealed partial class LicenseApiClient
             expectedAuthGeneration: expectedAuthGeneration);
 
     public Task<BankApiResult<ShippingDecideResultDto>> DecideBankShippingStepAsync(
-        Guid licenseId, Guid stepId, ShippingDecideRequest request, long expectedAuthGeneration, CancellationToken ct) =>
+        Guid licenseId, Guid stepId, ShippingDecideRequest request, long expectedAuthGeneration, CancellationToken ct,
+        Func<bool>? canRetry = null) =>
         SendBankAsync<ShippingDecideResultDto>(licenseId, HttpMethod.Post,
-            $"{BankShippingStepsPath}/{stepId:D}/decide", ct, request, expectedAuthGeneration: expectedAuthGeneration);
+            $"{BankShippingStepsPath}/{stepId:D}/decide", ct, request, expectedAuthGeneration: expectedAuthGeneration, canRetry: canRetry);
 }

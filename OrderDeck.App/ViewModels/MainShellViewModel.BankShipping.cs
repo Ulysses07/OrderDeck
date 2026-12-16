@@ -23,6 +23,8 @@ public sealed partial class MainShellViewModel
         bool IsInFront() => _pages?.CurrentKey is null
             && (openDrawer ?? _gelenOdemelerDrawer) is { IsTop: true, Completion.IsCompleted: false };
 
+        bool CanSubmit() => !_disposed && scope.CanSubmitTo(_bankStateSource?.GetBankObservation());
+
         void Invalidate()
         {
             uiLifetime.Cancel();
@@ -53,9 +55,10 @@ public sealed partial class MainShellViewModel
                     && _bankStateSource?.IsBankPostIdentityCurrent(scope) == true,
                 isUiCurrent: () => OwnsUi() && shipping.IsUiCurrent(scope),
                 isSalesOn: () => owner.ShippingSettings?.Current().LicenseWide == true,
+                isObservationFresh: CanSubmit,
                 (id, ct) => api.GetBankShippingCandidatesAsync(scope.LicenseId, id, ct, scope.AuthGeneration),
                 (id, request, ct) => api.DecideBankShippingStepAsync(
-                    scope.LicenseId, id, request, scope.AuthGeneration, ct),
+                    scope.LicenseId, id, request, scope.AuthGeneration, ct, CanSubmit),
                 PromptAsync, (requestId, result) => owner.ShippingEffects?.Apply(scope, requestId, result),
                 () => Task.WhenAll(shipping.RefreshAsync(),
                     transfers.Lane == BankTransferLane.Approved ? transfers.RefreshAsync() : Task.CompletedTask),

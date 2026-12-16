@@ -1237,8 +1237,8 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
             if (GetBankAuthSnapshot?.Invoke() is { } current
                 && (current.Generation != generation || current.Auth?.CustomerId != rejected.CustomerId))
                 return first;
-            if (!await TryRefreshBankAuthAsync(refresh, generation, rejected.Token, ct).ConfigureAwait(false)
-                || canRetry?.Invoke() == false)
+            if (await CheckBankRetryAsync(refresh, generation, rejected.Token, canRetry, ct).ConfigureAwait(false)
+                != BankRetry.Ready)
                 return first;
 
             retry = start(generation, Send);

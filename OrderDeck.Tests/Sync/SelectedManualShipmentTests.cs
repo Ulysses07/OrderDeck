@@ -52,9 +52,9 @@ public sealed class SelectedManualShipmentTests : IDisposable
     public void Dispose() => _bed.Dispose();
 
     internal static SalesEditRouter CreateRouter(SalesEditTestBed bed, IBankStateSource bankState,
-        IDbConnectionFactory? stateDb = null, ShipmentService? shipments = null) =>
+        IDbConnectionFactory? stateDb = null, ShipmentService? shipments = null, ShipmentRepository? shipmentRepo = null) =>
         new(bed.Labels, bed.LabelRepo, bed.Sessions, new SalesSyncStateRepository(stateDb ?? bed.Db), bed.Gate, bed.Commands,
-            bed.Sender, bed.Connectivity, shipments ?? bed.Shipments, bed.ShipmentRepo, bed.Customers, () => bed.LastFeedSyncAt,
+            bed.Sender, bed.Connectivity, shipments ?? bed.Shipments, shipmentRepo ?? bed.ShipmentRepo, bed.Customers, () => bed.LastFeedSyncAt,
             NullLogger<SalesEditRouter>.Instance, bankState, bed.Pending);
 
     internal static BankStateObservation Observe(SalesEditTestBed bed)
@@ -135,6 +135,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
     [InlineData("seçim", SalesCommandStatus.Stale)]
     [InlineData("lisans", SalesCommandStatus.NotReady)]
     [InlineData("kopya", SalesCommandStatus.NotReady)]
+    [InlineData("bayat", SalesCommandStatus.NotReady)]
     [InlineData("form", SalesCommandStatus.NotReady)]
     public async Task Yenilemede_secim_kapsam_veya_niyet_degisirse_ikinci_Post_gitmez(
         string degisen, SalesCommandStatus durum)
@@ -149,6 +150,7 @@ public sealed class SelectedManualShipmentTests : IDisposable
                 _bed.Exec("UPDATE Label SET ServerVersion = ServerVersion + 1 WHERE Id = @id", new { id = N(order) });
             if (degisen == "lisans") _bankState.CurrentBankState = scope with { LicenseGeneration = scope.LicenseGeneration + 1 };
             if (degisen == "kopya") _bankState.CurrentBankState = scope with { ReplicaId = Guid.NewGuid() };
+            if (degisen == "bayat") _bankState.CurrentBankState = scope with { IsStale = true };
             if (degisen == "form") current = false;
         });
         Server.EnqueueStatus(FakeSalesServer.Commands, 401);
@@ -299,6 +301,28 @@ public sealed class SelectedManualShipmentTests : IDisposable
         selection.Warning.Should().NotBeNullOrWhiteSpace();
         selection.Candidates.Should().BeEmpty();
         Server.CommandCalls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task BS1_Bayat_gozlem_yazimi_engeller_secimi_tuketmez()
+    {
+        var (_, customer, order) = await _bed.RemoteLabelAsync();
+        var selection = _router.GetManualShipmentCandidates(N(customer));
+        var scope = _bankState.CurrentBankState!;
+        _bankState.CurrentBankState = scope with { IsStale = true };
+        Task<SalesShipmentStepResult> Attach() => _router.RunSelectedManualShipmentAsync(
+            N(customer), ShipmentDirective.Normal, selection, [Pick(selection, order)]);
+
+        Assert.True(_router.IsManualShipmentSelectionCurrent(N(customer), selection));
+        var blocked = await Attach();
+        Assert.Equal(SalesCommandStatus.NotReady, blocked.CommandStatus);
+        Assert.Contains("Bağlantı doğrulanıyor", blocked.Warning);
+        Assert.Empty(Server.CommandCalls);
+        Assert.Empty(_bed.Pending.List());
+
+        _bankState.CurrentBankState = scope with { ObservedAt = scope.ObservedAt.AddSeconds(30) };
+        Assert.True((await Attach()).AttachApplied);
+        Assert.Single(Server.CommandCalls);
     }
 
     [Theory]

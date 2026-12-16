@@ -269,6 +269,49 @@ public sealed class SalesSyncStateServiceTests : IDisposable
         pc.Service.LastState!.SupportsShipmentSubset.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("hesap")]
+    [InlineData("lisans")]
+    [InlineData("kopya")]
+    [InlineData("kip")]
+    [InlineData("banka")]
+    public async Task BS1_Bayat_gozlem_gercek_kapsam_degisince_kullanilmaz(string change)
+    {
+        var pc = NewPc();
+        var source = new SalesSyncBankStateSource(pc.Service);
+        _server.Bank = new BankCountDto(true, false, false, 2, 0, null, 0, 0, false, true);
+        Assert.Equal(SalesStateTourOutcome.Ok, await pc.TourAsync());
+        var scope = Assert.IsType<BankStateObservation>(source.CurrentBankState);
+        for (var i = 0; i < 2; i++)
+        {
+            _server.EnqueueStatus(FakeSalesServer.State, 503);
+            Assert.Equal(SalesStateTourOutcome.Failed, await pc.TourAsync());
+            Assert.Null(source.CurrentBankState);
+            Assert.Equal(scope with { IsStale = true }, source.GetBankObservation());
+        }
+
+        switch (change)
+        {
+            case "hesap": pc.AuthGeneration++; break;
+            case "lisans":
+                pc.License.CurrentLicenseKey = _server.SecondLisans;
+                pc.License.CurrentLicenseKey = _server.Lisans;
+                break;
+            case "kopya": pc.Identity.Rotate(); break;
+            case "kip":
+                _server.Mode = 1;
+                Assert.Equal(SalesStateTourOutcome.Ok, await pc.TourAsync());
+                break;
+            case "banka":
+                _server.Bank = null;
+                Assert.Equal(SalesStateTourOutcome.Ok, await pc.TourAsync());
+                break;
+        }
+
+        Assert.False(source.IsBankPostIdentityCurrent(scope));
+        Assert.False(source.GetBankObservation() is { Bank.WpfScopeVerified: true } current && scope.HasSameScope(current));
+    }
+
     [Fact]
     public async Task Ilk_banka_turu_basarisizsa_abone_bos_gozlem_alir()
     {

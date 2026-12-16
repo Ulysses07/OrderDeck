@@ -174,6 +174,7 @@ public sealed class LicensesSalesController : ControllerBase
     /// <param name="Bank">Havale sayacı (banka havalesi spec'i 2026-10-10 §6, §8; S3a planı Karar 16, S3b planı Karar 18): bu
     /// lisansın kendi sayacı, sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF
     /// bilinmeyen alanı yok sayar. Bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta ya da sayaç düşerse null.</param>
+    /// <param name="BankCountFailed">Sayaç okunamadıysa true. Banka bulunmamasından ayırır.</param>
     public sealed record SalesStateDto(
         int Mode,
         DateTimeOffset? ModeChangedAt,
@@ -185,6 +186,7 @@ public sealed class LicensesSalesController : ControllerBase
         IReadOnlyList<LegacyMachineDto> LegacyMachines,
         bool SupportsShipmentSubset,
         bool SupportsManualShipmentCandidateProof,
+        bool BankCountFailed,
         BankCountDto? Bank);
 
     /// <summary>
@@ -229,6 +231,7 @@ public sealed class LicensesSalesController : ControllerBase
             .SingleOrDefaultAsync(ct);
         var legacyMachines = await LegacyMachinesAsync(licenseId, ct);
 
+        var (bank, countFailed) = await BankCountAsync(licenseId, ct);
         return Ok(new SalesStateDto(
             (int)license.SalesSyncMode,
             license.SalesSyncModeChangedAt,
@@ -240,7 +243,8 @@ public sealed class LicensesSalesController : ControllerBase
             legacyMachines,
             SupportsShipmentSubset: true,
             SupportsManualShipmentCandidateProof: true,
-            Bank: await BankCountAsync(licenseId, ct)));
+            BankCountFailed: countFailed,
+            Bank: bank));
     }
 
     /// <summary>
@@ -250,22 +254,22 @@ public sealed class LicensesSalesController : ControllerBase
     /// Banka okuması düşerse alan null döner ve uyarı logu yalnız lisans Id'sini ve istisna türünü yazar
     /// (§12: istisna metni veri taşıyabilir): kalp atışı ve eski alanlar banka yüzünden düşmez. İptal yutulmaz.
     /// </summary>
-    private async Task<BankCountDto?> BankCountAsync(Guid licenseId, CancellationToken ct)
+    private async Task<(BankCountDto? Bank, bool Failed)> BankCountAsync(Guid licenseId, CancellationToken ct)
     {
         try
         {
             var count = await _bank.LicenseCountAsync(licenseId, DateTimeOffset.UtcNow, ct);
-            if (count is null) return null;
+            if (count is null) return (null, false);
 
             var panelLicense = await _bank.BankLicenseAsync(User.GetTenantCustomerId(), ct);
-            return count with { WpfScopeVerified = panelLicense == licenseId };
+            return (count with { WpfScopeVerified = panelLicense == licenseId }, false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning(
                 "sales/state: havale sayacı hesaplanamadı, bank alanı boş döndü (lisans {LicenseId}, {ExceptionType})",
                 licenseId, ex.GetType().Name);
-            return null;
+            return (null, true);
         }
     }
 

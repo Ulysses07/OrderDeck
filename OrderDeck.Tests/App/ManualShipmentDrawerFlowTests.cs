@@ -832,6 +832,208 @@ public sealed class ManualShipmentDrawerFlowTests
         }, threshold: 100m);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task BS1_Kalp_atisi_kesilince_acik_soru_ve_isaretli_siparis_korunur(bool directive) =>
+        WithSelection(flow =>
+        {
+            var form = flow.Payments.ManualEntry;
+            if (directive)
+            {
+                Assert.True(flow.Stack.CloseTop());
+                Assert.True(WpfWait.Until(() => !form.IsSaving));
+                form.AmountText = "150";
+                Click(FindButton(flow.Form, "Kaydet"));
+            }
+            var drawer = flow.Stack.Top!;
+            var action = directive
+                ? FindButton(Assert.IsType<ShipmentDirectiveDrawer>(drawer.Content), "Alıcı Ödemeli")
+                : flow.Attach;
+            var selection = directive ? null : Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext);
+            flow.Tour(fail: true);
+            Assert.True(WpfWait.Until(() => !action.IsEnabled || drawer.Completion.IsCompleted));
+            Assert.False(drawer.Completion.IsCompleted);
+            Assert.False(action.IsEnabled);
+            Assert.True(form.IsSaving);
+            Assert.Null(form.ErrorMessage);
+            Assert.Empty(flow.Bed.Server.CommandCalls);
+
+            flow.Tour(fail: false);
+            Assert.True(WpfWait.Until(() => action.IsEnabled));
+            Assert.Same(drawer, flow.Stack.Top);
+            if (selection is not null)
+            {
+                Assert.Same(selection, flow.Selection.DataContext);
+                Assert.True(selection.AreAllSelected);
+            }
+            Click(action);
+            if (directive)
+            {
+                Assert.True(WpfWait.Until(() => flow.Stack.Top?.Content is ShipmentOrderSelectionDrawer));
+                Assert.True(flow.Stack.CloseTop());
+                Assert.True(WpfWait.Until(() => !form.IsSaving));
+                Assert.Empty(flow.Bed.Server.CommandCalls);
+                Assert.True(flow.Stack.CloseTop());
+            }
+            else
+            {
+                Assert.True(WpfWait.Until(() => !form.IsSaving));
+                Assert.Equal(SalesCommandKinds.AttachShipment, Assert.Single(flow.Bed.Server.CommandCalls).Command.Kind);
+            }
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Null(flow.Shell.SalesPushWarning);
+        }, heartbeat: true);
+
+    [Fact]
+    public Task BS11_05_Banka_sayaci_okunamayan_basarili_tur_isaretleri_korur() =>
+        WithSelection(flow =>
+        {
+            var server = flow.Bed.Server;
+            var before = server.Bank;
+            server.Bank = null;
+            server.BankCountFailed = true;
+            flow.Tour(fail: false);
+            Assert.True(WpfWait.Until(() => flow.Selector.Completion.IsCompleted || !flow.Attach.IsEnabled));
+            Assert.False(flow.Selector.Completion.IsCompleted);
+            Assert.False(flow.Attach.IsEnabled);
+            Assert.True(Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext).AreAllSelected);
+            Assert.Empty(server.CommandCalls);
+            server.BankCountFailed = false;
+            server.Bank = before;
+            flow.Tour(fail: false);
+            Assert.True(WpfWait.Until(() => flow.Attach.IsEnabled));
+            Assert.Same(flow.Selector, flow.Stack.Top);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            Assert.Single(server.CommandCalls);
+        }, heartbeat: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task BS11_07_Yenilemede_bayatlayan_secim_ayni_surumle_acik_onay_bekler(bool versionChanged) =>
+        WithSelection(flow =>
+        {
+            var bed = flow.Bed;
+            var server = bed.Server;
+            var scope = flow.State.CurrentBankState!;
+            var auth = new AuthRecord(scope.AccountId, "", "", Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow.AddHours(1));
+            bed.Api.GetBankAuthSnapshot = () => (auth, scope.AuthGeneration);
+            bed.Api.StartBankRetry = (generation, send) => generation == scope.AuthGeneration ? send(auth) : null;
+            bed.Api.OnSessionUnauthorized = async (_, _, ct) =>
+            {
+                server.EnqueueStatus(FakeSalesServer.State, 503);
+                Assert.Equal(SalesStateTourOutcome.Failed, await flow.Heartbeat!.TourOnceAsync(ct));
+                auth = auth with { Token = Guid.NewGuid().ToString("N") };
+                return auth.Token;
+            };
+            server.EnqueueStatus(FakeSalesServer.Commands, 401);
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Selector.Completion.IsCompleted
+                || flow.Selection.DataContext is ShipmentOrderSelectionViewModel { ObservationStale: true, Result: null }));
+            Assert.Single(server.CommandCalls);
+            Assert.False(flow.Selector.Completion.IsCompleted);
+            Assert.False(flow.Attach.IsEnabled);
+            Assert.True(Assert.IsType<ShipmentOrderSelectionViewModel>(flow.Selection.DataContext).AreAllSelected);
+            if (versionChanged)
+                bed.Exec("UPDATE Label SET ServerVersion = ServerVersion + 1 WHERE Id = @id",
+                    new { id = SalesEditTestBed.N(flow.Order) });
+            flow.Tour(fail: false);
+            Assert.True(WpfWait.Until(() => flow.Selection.DataContext is ShipmentOrderSelectionViewModel { ObservationStale: false }));
+            Assert.Single(server.CommandCalls);
+            Assert.Same(flow.Selector, flow.Stack.Top);
+            if (versionChanged)
+            {
+                Assert.True(WpfWait.Until(() => flow.Selection.DataContext is ShipmentOrderSelectionViewModel { AreAllSelected: false }));
+                Assert.False(flow.Attach.IsEnabled);
+                Assert.True(flow.Stack.CloseTop());
+                Assert.True(WpfWait.Until(() => !flow.Payments.ManualEntry.IsSaving));
+                Assert.True(flow.Stack.CloseTop());
+                Assert.Single(server.CommandCalls);
+            }
+            else
+            {
+                Assert.True(WpfWait.Until(() => flow.Attach.IsEnabled));
+                Click(flow.Attach);
+                Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+                Assert.Equal(2, server.CommandCalls.Count);
+                Assert.NotNull(server.Order(flow.Order)!.Row.ShipmentId);
+            }
+        }, heartbeat: true);
+
+    [Fact]
+    public Task BS11_08_Karar_uygulanip_ayna_okunamazsa_isaret_uyarisi_verilir()
+    {
+        DekontShipmentCommandTests.ModeReads? mirror = null;
+        return WithSelection(flow =>
+        {
+            var server = flow.Bed.Server;
+            server.DuringPush = endpoint =>
+            {
+                if (endpoint == FakeSalesServer.SalesCommands && server.CommandCalls.Count == 2)
+                    mirror!.FailNext = true;
+            };
+            Click(flow.Attach);
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            var shipment = Assert.IsType<Guid>(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Equal("recipientpays", server.Shipment(shipment)!.Row.Status);
+            Assert.False(mirror!.FailNext);
+            Assert.False(flow.Bed.Customers.GetById(SalesEditTestBed.N(flow.Customer))!.RecipientPaysActive);
+            Assert.Contains("Alıcı ödemeli işareti yazılamadı. Masaüstünden kontrol edin.", flow.Shell.SalesPushWarning);
+        }, "Alıcı Ödemeli", heartbeat: true, shipmentRepo: bed =>
+            new ShipmentRepository(mirror = new DekontShipmentCommandTests.ModeReads(bed.Db)));
+    }
+
+    [Fact]
+    public Task BS1_Kesintiden_sonra_banka_kapanmissa_eski_secim_kullanilmaz() =>
+        WithSelection(flow =>
+        {
+            flow.Tour(fail: true);
+            Assert.True(WpfWait.Until(() => !flow.Attach.IsEnabled));
+            flow.Bed.Server.Bank = null;
+            flow.Tour(fail: false);
+            Assert.True(WpfWait.Until(() => !flow.Payments.ManualEntry.IsSaving));
+            Assert.Same(flow.Owner, Assert.Single(flow.Stack.Items));
+            Assert.Contains("değişti", flow.Payments.ManualEntry.ErrorMessage);
+            Assert.Empty(flow.Bed.Server.CommandCalls);
+            Assert.True(flow.Stack.CloseTop());
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+        }, heartbeat: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task BS1_Alici_odemeli_kararindan_sonraki_503_yerel_isareti_kaybettirmez(bool beforeReply) =>
+        WithSelection(flow =>
+        {
+            var server = flow.Bed.Server;
+            if (beforeReply)
+            {
+                var attach = server.Hold(FakeSalesServer.SalesCommands);
+                Click(flow.Attach);
+                Assert.True(WpfWait.Until(() => attach.Arrived.IsCompleted));
+                var decision = server.Hold(FakeSalesServer.SalesCommands);
+                attach.Release();
+                try
+                {
+                    Assert.True(WpfWait.Until(() => decision.Arrived.IsCompleted));
+                    flow.Tour(fail: true);
+                }
+                finally { decision.Release(); }
+            }
+            else
+            {
+                flow.Selector.Closed += _ => flow.Tour(fail: true);
+                Click(flow.Attach);
+            }
+            Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            var shipment = Assert.IsType<Guid>(server.Order(flow.Order)!.Row.ShipmentId);
+            Assert.Equal("recipientpays", server.Shipment(shipment)!.Row.Status);
+            Assert.True(flow.Bed.Customers.GetById(SalesEditTestBed.N(flow.Customer))!.RecipientPaysActive);
+            Assert.Null(flow.Shell.SalesPushWarning);
+        }, "Alıcı Ödemeli", heartbeat: true);
+
+    [Theory]
     [InlineData("Kargo Beklesin")]
     [InlineData("Alıcı Ödemeli")]
     public Task On_yonerge_uygulandiktan_sonra_kapsam_kaybolursa_yeniden_kayit_onerilmez(string directive) =>
@@ -843,8 +1045,11 @@ public sealed class ManualShipmentDrawerFlowTests
             Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
             Assert.True(flow.Owner.Completion.Result);
             Assert.Null(vm.ErrorMessage);
-            Assert.Equal("Siparişler bağlandı. Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.",
-                flow.Shell.SalesPushWarning);
+            const string changed = "Siparişler bağlandı. Satış senkronu, oturum veya müşteri değişti. Kargo durumunu dosyadan kontrol edin.";
+            Assert.Equal(directive == "Alıcı Ödemeli"
+                ? changed + " Alıcı ödemeli işareti yazılamadı. Masaüstünden kontrol edin."
+                : changed, flow.Shell.SalesPushWarning);
+            Assert.False(flow.Bed.Customers.GetById(SalesEditTestBed.N(flow.Customer))!.RecipientPaysActive);
             var server = flow.Bed.Server;
             Assert.Equal(new[] { SalesCommandKinds.AttachShipment, SalesCommandKinds.ShipmentDecision },
                 server.CommandCalls.Select(call => call.Command.Kind));
@@ -1335,11 +1540,21 @@ public sealed class ManualShipmentDrawerFlowTests
         public GelenOdemelerViewModel Payments => (GelenOdemelerViewModel)View.DataContext;
     }
 
+    private sealed record HeartbeatLicense(string CurrentLicenseKey) : ICurrentLicenseProvider;
+
     private sealed record SelectionFlow(SalesEditTestBed Bed, Guid Customer, Guid Order, DrawerStack Stack,
         DrawerHost Host, MainShellViewModel Shell, Task Opening, Drawer Owner, Drawer Selector, GelenOdemelerDrawer View,
         DekontEkleDrawer Form, SelectedManualShipmentTests.BankState State, Guid Session,
-        DekontShipmentCommandTests.ModeReads ModeReads)
+        DekontShipmentCommandTests.ModeReads ModeReads, SalesSyncStateService? Heartbeat)
     {
+        public void Tour(bool fail)
+        {
+            if (fail) Bed.Server.EnqueueStatus(FakeSalesServer.State, 503);
+            var tour = Heartbeat!.TourOnceAsync(CancellationToken.None);
+            Assert.True(WpfWait.Until(() => tour.IsCompletedSuccessfully));
+            Assert.Equal(fail ? SalesStateTourOutcome.Failed : SalesStateTourOutcome.Ok, tour.Result);
+        }
+
         public GelenOdemelerViewModel Payments => (GelenOdemelerViewModel)View.DataContext;
         public ShipmentOrderSelectionDrawer Selection => Assert.IsType<ShipmentOrderSelectionDrawer>(Selector.Content);
         public Button Attach => Assert.Single(VisualChildren<Button>(Selection), b => Equals(b.Content, "Seçilenleri bağla"));
@@ -1347,7 +1562,8 @@ public sealed class ManualShipmentDrawerFlowTests
 
     private static async Task WithSelection(Action<SelectionFlow> check, string? directive = null,
         bool showTransfers = true, bool withParent = false, bool proof = false, decimal threshold = 1000m,
-        Action<SalesEditTestBed, Guid>? seed = null, bool recipientPays = false, decimal price = 150m)
+        Action<SalesEditTestBed, Guid>? seed = null, bool recipientPays = false, decimal price = 150m,
+        bool heartbeat = false, Func<SalesEditTestBed, ShipmentRepository>? shipmentRepo = null)
     {
         using var bed = new SalesEditTestBed();
         bed.LicenseShipping(threshold, fee: 60m);
@@ -1368,7 +1584,21 @@ public sealed class ManualShipmentDrawerFlowTests
             },
         };
         var modeReads = new DekontShipmentCommandTests.ModeReads(bed.Db);
-        var router = SelectedManualShipmentTests.CreateRouter(bed, state, modeReads);
+        IBankStateSource source = state;
+        SalesSyncStateService? service = null;
+        if (heartbeat)
+        {
+            var observation = state.CurrentBankState!;
+            bed.Server.Bank = observation.Bank;
+            bed.Server.SupportsShipmentSubset = true;
+            bed.Server.Shipping = new(1, threshold, 60m);
+            service = new SalesSyncStateService(bed.Api, bed.Envelope, new ReplicaIdentityRepository(bed.Db),
+                new SalesSyncStateRepository(bed.Db), new HeartbeatLicense(bed.Server.Lisans), () => bed.Settings,
+                NullLogger<SalesSyncStateService>.Instance, () => (observation.AccountId, observation.AuthGeneration));
+            Assert.Equal(SalesStateTourOutcome.Ok, await service.TourOnceAsync(CancellationToken.None));
+            source = new SalesSyncBankStateSource(service);
+        }
+        var router = SelectedManualShipmentTests.CreateRouter(bed, source, modeReads, shipmentRepo: shipmentRepo?.Invoke(bed));
         if (proof)
             bed.Server.EnqueueJson(FakeSalesServer.ManualShipmentCandidates, 200, JsonSerializer.Serialize(new
             {
@@ -1389,8 +1619,8 @@ public sealed class ManualShipmentDrawerFlowTests
                 AmountText = recipientPays ? "170" : (directive is null && threshold > price ? price + 60m : price)
                     .ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
-            using var harness = MainShellTestHarness.Build(drawers: stack, pages: new PageStack(), bankStateSource: state,
-                gelenOdemelerFactory: _ => new GelenOdemelerViewModel(vm));
+            using var harness = MainShellTestHarness.Build(drawers: stack, pages: new PageStack(), bankStateSource: source,
+                licensed: !heartbeat, gelenOdemelerFactory: _ => new GelenOdemelerViewModel(vm));
             var opening = harness.Vm.OpenDekontEkleCommand.ExecuteAsync(null);
             var owner = stack.Top!;
             var view = Assert.IsType<GelenOdemelerDrawer>(owner.Content);
@@ -1411,7 +1641,7 @@ public sealed class ManualShipmentDrawerFlowTests
                     Assert.True(Assert.IsType<ShipmentOrderSelectionViewModel>(selection.DataContext).AreAllSelected);
                 else Click(Assert.IsType<Button>(selection.FindName("SelectAllButton")));
                 check(new SelectionFlow(bed, customer, order, stack, host, harness.Vm, opening, owner, stack.Top!, view, form,
-                    state, session, modeReads));
+                    state, session, modeReads, service));
             }
             finally { window.Close(); }
         });

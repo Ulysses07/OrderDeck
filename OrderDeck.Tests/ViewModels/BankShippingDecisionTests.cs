@@ -35,6 +35,25 @@ public sealed class BankShippingDecisionTests
     }
 
     [Fact]
+    public async Task BS1_Acik_banka_kargo_karari_bayat_gozlemle_gonderilmez()
+    {
+        var fixture = new Fixture();
+        fixture.Prompt = async _ =>
+        {
+            fixture.Observation = fixture.Observation with { IsStale = true };
+            await fixture.ViewModel.ActivateAsync();
+            return new BankShippingChoice("normal", []);
+        };
+
+        await fixture.RunAsync();
+
+        Assert.Empty(fixture.Posts);
+        Assert.Empty(fixture.Effects);
+        Assert.Equal(fixture.Step, Assert.Single(fixture.ViewModel.Rows).Step);
+        Assert.Contains("Bağlantı doğrulanıyor", Assert.Single(fixture.Notices.Concat(fixture.ShellNotices)));
+    }
+
+    [Fact]
     public async Task GecikenKargoAdayi_BaskaHavaleAcilinca_Gosterilmez()
     {
         var reply = new TaskCompletionSource<BankApiResult<ShippingCandidatesDto>>(
@@ -901,6 +920,7 @@ public sealed class BankShippingDecisionTests
                 isScopeCurrent: () => BankShippingStepsViewModel.IsScopeCurrent(scope, Observation),
                 isUiCurrent: () => ViewModel.IsUiCurrent(scope),
                 isSalesOn: () => true,
+                isObservationFresh: () => !Observation.IsStale,
                 getCandidates: (stepId, ct) =>
                 {
                     CandidateReads.Add(stepId);

@@ -4,7 +4,12 @@ namespace OrderDeck.App.Services.Sync;
 
 public interface IBankStateSource
 {
+    /// <summary>Yalnız son tur başarılıysa yazım için geçerli gözlem.</summary>
     BankStateObservation? CurrentBankState { get; }
+
+    /// <summary>Ekran ve tamamlanan işlemler için aynı kapsamdaki son gözlem. Bayat olabilir.</summary>
+    BankStateObservation? GetBankObservation(DbWrite? write = null) =>
+        write is null ? CurrentBankState : GetCurrentBankState(write);
 
     /// <summary>Mevcut satış durumu hizmetiyle bir kez yeni gözlem ister.</summary>
     Task RefreshAsync() => Task.CompletedTask;
@@ -21,6 +26,8 @@ public interface IBankStateSource
 internal sealed class SalesSyncBankStateSource(SalesSyncStateService state) : IBankStateSource
 {
     public BankStateObservation? CurrentBankState => state.CurrentBankState;
+
+    public BankStateObservation? GetBankObservation(DbWrite? write = null) => state.GetBankObservation(write);
 
     public Task RefreshAsync() => Task.Run(() => state.TourOnceAsync(CancellationToken.None));
 

@@ -40,6 +40,7 @@ public sealed partial class ShipmentDirectiveDialogViewModel : ObservableObject
         CanNormal = step.AllowedDecisions.Contains("normal");
     }
 
+    [ObservableProperty] private bool _canDecide = true;
     public bool IsBankDecision { get; }
     public bool IsManualDecision => !IsBankDecision;
     public bool CanHold { get; } = true;
