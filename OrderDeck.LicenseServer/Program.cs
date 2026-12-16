@@ -251,6 +251,7 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Privacy.LicenseMediaPurgeJob>();
         builder.Services.AddSingleton<JwtTokenService>();
         builder.Services.AddScoped<RefreshTokenService>();
+        builder.Services.AddScoped<OperatorRefreshTokenService>();
         builder.Services.AddScoped<EmailConfirmationService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Licensing.LicenseIssuer>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Licensing.LicenseValidator>();
