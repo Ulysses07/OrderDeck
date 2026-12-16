@@ -394,7 +394,8 @@ public sealed class LicenseService : ITrialModeProbe
     public async Task RefreshAsync(CancellationToken ct = default)
     {
         var (auth, generation) = GetAuthSnapshot();
-        var license = CurrentLicense ?? _licenseStore.Load();
+        var selection = _licenseSelection;
+        var license = selection.Record ?? _licenseStore.Load();
         if (license is null || auth is null)
         {
             SetStatus(LicenseStatus.NoLicense);
@@ -428,12 +429,23 @@ public sealed class LicenseService : ITrialModeProbe
         }
         catch (LicenseApiNetworkException)
         {
-            if (_auth.Generation != generation)
-                return;
-            // Offline — grace decision
-            var elapsed = DateTimeOffset.UtcNow - license.LastSuccessfulOnlineAt;
-            var graceWindow = TimeSpan.FromDays(_opt.OfflineGraceDays);
-            SetStatus(elapsed <= graceWindow ? LicenseStatus.OfflineGrace : LicenseStatus.OfflineExpired);
+            // İptal ve süre dolumu da son başarılı doğrulamanın tarihini taşır.
+            var status = MapServerStatus(license.LastKnownStatus);
+            if (status == LicenseStatus.Active)
+            {
+                var elapsed = DateTimeOffset.UtcNow - license.LastSuccessfulOnlineAt;
+                status = elapsed <= TimeSpan.FromDays(_opt.OfflineGraceDays)
+                    ? LicenseStatus.OfflineGrace : LicenseStatus.OfflineExpired;
+            }
+
+            lock (_authLock)
+            {
+                // Aynı lisans için bile daha yeni bir karar geldiyse eski hata onu değiştiremez.
+                if (_auth.Generation != generation || !ReferenceEquals(_licenseSelection, selection)
+                    || CurrentStatus == status) return;
+                CurrentStatus = status;
+            }
+            StatusChanged?.Invoke(this, status);
         }
     }
 

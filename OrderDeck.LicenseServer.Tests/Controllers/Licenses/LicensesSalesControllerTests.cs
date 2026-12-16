@@ -509,6 +509,7 @@ public sealed class LicensesSalesControllerTests
         banklessResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var banklessState = await banklessResponse.Content.ReadFromJsonAsync<JsonElement>();
         banklessState.GetProperty("bank").ValueKind.Should().Be(JsonValueKind.Null);
+        banklessState.GetProperty("bankCountFailed").GetBoolean().Should().BeFalse();
         banklessState.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
         banklessState.Deserialize<StateBody>(JsonSerializerOptions.Web)!.Mode.Should().Be(0);
     }
@@ -573,6 +574,7 @@ public sealed class LicensesSalesControllerTests
         var fallback = fallbackWire.Deserialize<StateBody>(JsonSerializerOptions.Web)!;
 
         fallback.Bank.Should().BeNull("sayaç düştü");
+        fallbackWire.GetProperty("bankCountFailed").GetBoolean().Should().BeTrue();
         fallbackWire.GetProperty("supportsShipmentSubset").GetBoolean().Should().BeTrue();
         (fallback.Mode, fallback.ForceEndSilenceMinutes, fallback.ScrubOrderTextOnPurge).Should().Be((0, 15, true),
             "eski alanlar aynen döner");

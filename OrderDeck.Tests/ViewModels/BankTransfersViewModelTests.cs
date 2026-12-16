@@ -51,6 +51,34 @@ public sealed class BankTransfersViewModelTests
     }
 
     [Fact]
+    public async Task BS1_Eslesmeyen_listesi_kesintide_korunur_ayni_sayacla_yenilenir()
+    {
+        var fixture = new Fixture();
+        var list = fixture.ViewModel;
+        await list.ActivateAsync();
+        var row = Item() with { Decision = "unmatched" };
+        fixture.Reply = _ => Task.FromResult(Page(null, row));
+        await list.SelectLaneAsync(BankTransferLane.Unmatched);
+        var scope = fixture.Observation!;
+
+        fixture.Observation = scope with { IsStale = true };
+        await list.ObserveAsync();
+        await list.RefreshAsync();
+        Assert.Same(row, Assert.Single(list.Rows));
+        Assert.Equal(BankTransferLane.Unmatched, list.Lane);
+        Assert.Equal(2, fixture.Reads.Count);
+
+        var updated = row with { DecisionRevision = row.DecisionRevision + 1 };
+        fixture.Reply = _ => Task.FromResult(Page(null, updated));
+        fixture.Observation = scope with { ObservedAt = scope.ObservedAt.AddSeconds(30) };
+        await list.ObserveAsync();
+        Assert.Equal(BankTransferLane.Unmatched, list.Lane);
+        Assert.Same(updated, Assert.Single(list.Rows));
+        Assert.Equal(3, fixture.Reads.Count);
+        Assert.Equal("unmatched", fixture.Reads[^1].State);
+    }
+
+    [Fact]
     public async Task Ayni_sayacla_degisen_satir_gelir()
     {
         var fixture = new Fixture();

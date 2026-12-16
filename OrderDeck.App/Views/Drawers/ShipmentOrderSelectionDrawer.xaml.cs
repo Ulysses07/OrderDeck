@@ -15,7 +15,6 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
     private readonly HashSet<TextBlock> _pendingWarnings = [];
     private ShipmentOrderSelectionViewModel _viewModel;
     private TaskCompletionSource? _submitted;
-    private bool _lockWhileSending;
 
     internal ShipmentOrderSelectionDrawer(Drawer drawer, ShipmentOrderSelectionViewModel viewModel,
         Action<AutomationPeer, AutomationEvents>? raiseAutomationEvent = null)
@@ -77,7 +76,7 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
     // Aynı çekmece birden çok açık onay alabilir. Her onay yalnız o anda görünen
     // listenin sonucunu verir. Bayat yanıtta eski sonuç ve işaretler taşınmaz.
-    internal sealed class Session(IDrawerService drawers, Action<Drawer?> setActive, bool lockWhileSending = true) : IDisposable
+    internal sealed class Session(IDrawerService drawers, Action<Drawer?> setActive) : IDisposable
     {
         private ShipmentOrderSelectionDrawer? _view;
         private Task<bool>? _closed;
@@ -102,11 +101,7 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
                 _closed = drawers.ShowAsync("Ödenen siparişleri seç", drawer =>
                 {
                     setActive(drawer);
-                    return _view = new ShipmentOrderSelectionDrawer(drawer, vm)
-                    {
-                        _submitted = submitted,
-                        _lockWhileSending = lockWhileSending,
-                    };
+                    return _view = new ShipmentOrderSelectionDrawer(drawer, vm) { _submitted = submitted };
                 });
             }
             else
@@ -122,6 +117,20 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
             return _view?._viewModel.Result;
         }
 
+        // 401'den sonra tekrar gönderilmediyse işaretleri göster, yalnız vazgeçmeye izin ver.
+        public async Task<bool> WaitForObservationAsync(Task observed)
+        {
+            if (_view is null || _closed is null || _closed.IsCompleted) return false;
+            _view._viewModel.WaitForObservation();
+            _view._drawer.CanClose = true;
+            _view.SelectionBody.IsEnabled = true;
+            var previous = _view.SavingNotice.Text;
+            _view.SavingNotice.Text = "Siparişler gönderilmedi. Bağlantı doğrulanıyor.";
+            await Task.WhenAny(_closed, observed);
+            _view.SavingNotice.Text = previous;
+            return !_closed.IsCompleted;
+        }
+
         public void Dispose()
         {
             if (_view is null) return;
@@ -132,10 +141,9 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
     private void SetSending(bool sending)
     {
-        _drawer.CanClose = !sending || !_lockWhileSending;
-        SelectionBody.IsEnabled = _drawer.CanClose;
+        _drawer.CanClose = !sending;
+        SelectionBody.IsEnabled = !sending;
         OrderScroll.IsEnabled = !sending;
-        CloseWithoutAttachButton.IsEnabled = !sending;
         SavingNotice.Visibility = sending ? Visibility.Visible : Visibility.Collapsed;
     }
 

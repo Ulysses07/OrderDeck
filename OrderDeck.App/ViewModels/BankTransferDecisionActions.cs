@@ -32,10 +32,10 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
             && scope.Bank is { WpfScopeVerified: true, Enabled: true, Stopped: false } && canWriteCurrent(),
             (operation, id, request, ct) => operation switch
             {
-                Operation.Confirm => api.ConfirmBankTransferAsync(scope.LicenseId, id, (BankConfirmRequest)request, scope.AuthGeneration, ct),
-                Operation.Decline => api.DeclineBankTransferAsync(scope.LicenseId, id, (BankDecisionRequest)request, scope.AuthGeneration, ct),
-                Operation.Dismiss => api.DismissBankTransferAsync(scope.LicenseId, id, (BankDismissRequest)request, scope.AuthGeneration, ct),
-                Operation.Restore => api.RestoreBankTransferAsync(scope.LicenseId, id, (BankDecisionRequest)request, scope.AuthGeneration, ct),
+                Operation.Confirm => api.ConfirmBankTransferAsync(scope.LicenseId, id, (BankConfirmRequest)request, scope.AuthGeneration, ct, detail.CanRetryPost),
+                Operation.Decline => api.DeclineBankTransferAsync(scope.LicenseId, id, (BankDecisionRequest)request, scope.AuthGeneration, ct, detail.CanRetryPost),
+                Operation.Dismiss => api.DismissBankTransferAsync(scope.LicenseId, id, (BankDismissRequest)request, scope.AuthGeneration, ct, detail.CanRetryPost),
+                Operation.Restore => api.RestoreBankTransferAsync(scope.LicenseId, id, (BankDecisionRequest)request, scope.AuthGeneration, ct, detail.CanRetryPost),
                 _ => throw new ArgumentOutOfRangeException(nameof(operation))
             }, completionRefresh)
     {
@@ -55,7 +55,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
     public bool CanReview => HasDecisionRow && _detail.OpenedItem.Decision is "awaiting" or "unmatched";
     public bool CanRestore => HasDecisionRow && _detail.OpenedItem.Decision == "dismissed";
     public bool CanInteract => !_accepted && _detail.DecisionBlockReason is null
-        && (CanReview || CanRestore) && IsCurrent && _canWriteCurrent();
+        && (CanReview || CanRestore) && !_disposed && _detail.CanWrite && _canWriteCurrent();
     public bool CanConfirm => CanInteract && CanReview && _detail.CanConfirm;
     public bool CanDecline => CanInteract && _detail.OpenedItem.Decision == "awaiting";
     public bool CanDismiss => CanInteract && CanReview
@@ -123,7 +123,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         _detail.PropertyChanged -= OnDetailChanged;
         var flight = _flight;
         _flight = null;
-        flight?.Cancel();
+        if (flight is not null && _detail.IsPostOwnerCurrent?.Invoke() != true) flight.Cancel();
         if (flight is not null) OnPropertyChanged(nameof(IsBusy));
         NotifyAvailability();
     }
@@ -135,13 +135,20 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
         using var flight = new CancellationTokenSource();
         _accepted = true;
         _flight = flight;
+        var registered = false;
 
         try
         {
             OnPropertyChanged(nameof(IsBusy));
             NotifyAvailability();
-            if (!IsCurrent || _detail.DecisionBlockReason is not null || !_canWriteCurrent()) return;
+            if (_disposed || _detail.DecisionBlockReason is not null || !_canWriteCurrent() || !_detail.TryBeginPost())
+            {
+                _accepted = false;
+                NotifyAvailability();
+                return;
+            }
 
+            registered = true;
             BankApiResult<BankDecisionResultDto> result;
             try
             {
@@ -152,17 +159,19 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
                 result = new(null, 0, "network");
             }
 
-            if (!IsCurrent || result.Code == "account-changed") return;
+            if (flight.IsCancellationRequested || result.Code == "account-changed"
+                || !(_detail.IsPostOwnerCurrent?.Invoke() ?? IsCurrent)) return;
             var success = result is { Status: 200, Value: { DecisionRevision: >= 0 } value }
                 && !string.IsNullOrWhiteSpace(value.Decision);
             ApprovalApplied = success && operation == Operation.Confirm && result.Value!.Decision == "approved";
             var message = success ? SuccessMessage(operation, result.Value!) : FailureMessage(result);
-            ResultMessage = message;
-            if (IsCurrent) await _completionRefresh(success ? id : null, message);
+            if (IsCurrent) ResultMessage = message;
+            await _completionRefresh(success ? id : null, message);
         }
         catch (OperationCanceledException) when (!IsCurrent) { }
         finally
         {
+            if (registered) _detail.EndPost();
             if (ReferenceEquals(_flight, flight))
             {
                 _flight = null;
@@ -225,6 +234,7 @@ public sealed class BankTransferDecisionActions : ViewModelBase, IDisposable
     private static string FailureMessage(BankApiResult<BankDecisionResultDto> result) =>
         ConflictMessage(result.Code) ?? (result.Code switch
         {
+            "submission-blocked" => "Havale kararı gönderilmedi. Bağlantıyı ve güncel listeyi kontrol edin.",
             "account-unavailable" or "invalid-license" => "Banka bağlantısı doğrulanamadı.",
             "bank-client-unavailable" => "Banka bağlantısı kullanılamıyor.",
             _ => result.Status switch

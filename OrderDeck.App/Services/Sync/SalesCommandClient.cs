@@ -275,8 +275,12 @@ public sealed class SalesCommandClient
         return Task.Run(() => SendCoreAsync(intent, interactive, ct), ct);
     }
 
+    // Taze gözlem ilk gönderimde ve 401 sonrası yeniden gönderimde şarttır.
+    // Dönmüş yanıtı uygulamak içinse aynı kapsamın korunmuş olması yeterlidir.
+    internal delegate string? ShipmentScopeProblem(Guid licenseId, Guid replicaId, bool submitting = false);
+
     internal Task<SalesCommandOutcome> SendGuardedAsync(
-        SalesCommandIntent intent, Func<Guid, Guid, string?> scopeProblem, long authGeneration, CancellationToken ct,
+        SalesCommandIntent intent, ShipmentScopeProblem scopeProblem, long authGeneration, CancellationToken ct,
         Func<bool>? selectionIsCurrent = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null) =>
         Task.Run(() => SendCoreAsync(intent, interactive: true, ct, scopeProblem, selectionIsCurrent,
             authGeneration, intentIsCurrent, attachmentIsCurrent), ct);
@@ -287,7 +291,7 @@ public sealed class SalesCommandClient
 
     private async Task<SalesCommandOutcome> SendCoreAsync(
         SalesCommandIntent intent, bool interactive, CancellationToken ct,
-        Func<Guid, Guid, string?>? scopeProblem = null, Func<bool>? selectionIsCurrent = null,
+        ShipmentScopeProblem? scopeProblem = null, Func<bool>? selectionIsCurrent = null,
         long? expectedAuthGeneration = null, Func<bool>? intentIsCurrent = null, Func<bool>? attachmentIsCurrent = null)
     {
         var rows = new AppliedRows();
@@ -328,7 +332,7 @@ public sealed class SalesCommandClient
             if (selectionIsCurrent?.Invoke() == false)
                 return Outcome(SalesCommandStatus.Stale, current,
                     "Seçilen siparişler değişti. Listeyi yenileyip tekrar seçin.", rows);
-            if (scopeProblem?.Invoke(licenseId.Value, replicaId) is { } blocked)
+            if (scopeProblem?.Invoke(licenseId.Value, replicaId, submitting: true) is { } blocked)
                 return Outcome(SalesCommandStatus.NotReady, current, blocked, rows);
             if (intentIsCurrent?.Invoke() == false)
                 return Outcome(SalesCommandStatus.NotReady, current, current.Kind == SalesCommandKinds.ShipmentDecision

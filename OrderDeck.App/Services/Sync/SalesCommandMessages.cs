@@ -25,6 +25,8 @@ public static class SalesCommandMessages
     internal static string LocalThresholdUnavailable(bool labelsAttached) =>
         labelsAttached ? DecideFromShipment : "Kargo durumunu dosyadan kontrol edin.";
 
+    internal const string BankConnectionPending = "Bağlantı doğrulanıyor. Biraz sonra yeniden deneyin.";
+    internal const string RecipientPaysFlagMissing = "Alıcı ödemeli işareti yazılamadı. Masaüstünden kontrol edin.";
     internal const string CheckShipmentDecision =
         "Kargo kararının sonucunu kargo dosyasından kontrol edin.";
     internal const string AttachedScopeChanged =

@@ -822,7 +822,7 @@ public sealed class AppHost : IDisposable
             var bankState = sp.GetRequiredService<Services.Sync.IBankStateSource>();
             var licenseApi = sp.GetRequiredService<LicenseApiClient>();
             return new ViewModels.GelenOdemelerViewModel(sp.GetRequiredService<ViewModels.DekontEkleViewModel>(),
-                () => bankState.CurrentBankState, licenseApi, sp.GetRequiredService<IShippingSettingsProvider>(),
+                () => bankState.GetBankObservation(), licenseApi, sp.GetRequiredService<IShippingSettingsProvider>(),
                 sp.GetRequiredService<Services.Sales.BankShippingDecisionEffects>());
         });
         services.AddSingleton<Func<ViewModels.GelenOdemelerViewModel>>(sp =>

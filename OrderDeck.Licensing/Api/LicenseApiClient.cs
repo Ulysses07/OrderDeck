@@ -31,7 +31,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
     /// propagates to the caller as InvalidCredentialsException.</summary>
     public Func<CancellationToken, Task<string?>>? OnUnauthorized { get; set; }
 
-    /// <summary>İlk isteğin oturumunu korur. Banka ayrıca reddedilen belirteci verir.</summary>
+    /// <summary>İlk isteğin oturumunu korur. Banka ve lisans doğrulaması reddedilen belirteci verir.</summary>
     public Func<long, string?, CancellationToken, Task<string?>>? OnSessionUnauthorized { private get; set; }
 
     public LicenseApiClient(HttpClient http, LicenseTokenStore tokenStore)
@@ -125,7 +125,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         if (getAuth().Generation != generation)
             return (null, initial.Token);
         if (OnSessionUnauthorized is { } refresh)
-            await refresh(generation, null, ct);
+            await refresh(generation, initial.Token, ct);
         else if (OnUnauthorized is { } legacyRefresh)
             await legacyRefresh(ct);
         else
@@ -134,6 +134,12 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         var current = getAuth();
         if (current.Generation != generation || current.Auth is not { } auth)
             return (null, initial.Token);
+        if (auth.Token == initial.Token)
+        {
+            // Eski oturumlarda yenileme mümkün değil. İlk ret yeterli.
+            if (auth.RefreshToken is null) return (null, initial.Token);
+            throw new LicenseApiNetworkException("Oturum yenilenemedi. Lisans doğrulaması daha sonra yeniden denenecek.");
+        }
 
         using var second = await SendJsonAsync(HttpMethod.Post, path, req, ct, auth.Token);
         return second.StatusCode == HttpStatusCode.Unauthorized
@@ -1237,8 +1243,8 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
             if (GetBankAuthSnapshot?.Invoke() is { } current
                 && (current.Generation != generation || current.Auth?.CustomerId != rejected.CustomerId))
                 return first;
-            if (!await TryRefreshBankAuthAsync(refresh, generation, rejected.Token, ct).ConfigureAwait(false)
-                || canRetry?.Invoke() == false)
+            if (await CheckBankRetryAsync(refresh, generation, rejected.Token, canRetry, ct).ConfigureAwait(false)
+                != BankRetry.Ready)
                 return first;
 
             retry = start(generation, Send);

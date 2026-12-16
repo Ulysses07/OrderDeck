@@ -98,18 +98,18 @@
         </ScrollViewer>
 
         <StackPanel Grid.Row="1" Margin="{StaticResource OD.Pad.Top5}">
-            <Button Content="Alıcı Ödemeli"
+            <Button Content="Alıcı Ödemeli" IsEnabled="{Binding CanDecide}"
                     Style="{StaticResource OD.Button.Primary}"
                     Visibility="{Binding CanRecipientPays, Converter={StaticResource BoolToVisibleConverter}}"
                     Click="OnRecipientPays"
                     ToolTip="Kargo şirketi alıcıdan tahsil edecek; etikette belirgin işaret olur."/>
-            <Button Content="Kargo Beklesin"
+            <Button Content="Kargo Beklesin" IsEnabled="{Binding CanDecide}"
                     Style="{StaticResource OD.Button.Secondary}"
                     Visibility="{Binding CanHold, Converter={StaticResource BoolToVisibleConverter}}"
                     Margin="{StaticResource OD.Pad.Top5}"
                     Click="OnHold"
                     ToolTip="Kargosu depoda bekler; sonraki yayında toplam eşiği geçince kargolanır."/>
-            <Button Content="Normal"
+            <Button Content="Normal" IsEnabled="{Binding CanDecide}"
                     Style="{StaticResource OD.Button.Secondary}"
                     Margin="{StaticResource OD.Pad.Top5}"
                     Visibility="{Binding CanNormal, Converter={StaticResource BoolToVisibleConverter}}"

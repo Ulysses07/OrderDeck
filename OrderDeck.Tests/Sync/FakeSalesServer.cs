@@ -204,6 +204,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public BankCountDto? Bank { get; set; }
     public bool SupportsShipmentSubset { get; set; }
     public bool SupportsManualShipmentCandidateProof { get; set; }
+    public bool BankCountFailed { get; set; }
     public Action? StateReplyReady { get; set; }
     public ShippingBody? Shipping { get; set; }
     public List<LiveSessionBody> LiveSessions { get; } = new();
@@ -640,7 +641,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                         s.EndedAt is null ? "live" : "handing-over", s.UnsentLabelCount)));
             state = new StateBody(Mode, ModeChangedAt, MinClientVersion, live, Shipping,
                 ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList(), Bank, SupportsShipmentSubset,
-                SupportsManualShipmentCandidateProof);
+                SupportsManualShipmentCandidateProof, BankCountFailed);
         }
         var response = FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(state, Web));
         StateReplyReady?.Invoke();
@@ -3639,7 +3640,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         int Mode, DateTimeOffset? ModeChangedAt, string? MinClientVersion, IReadOnlyList<LiveSessionBody> LiveSessions,
         ShippingBody? Shipping, bool ScrubOrderTextOnPurge, int ForceEndSilenceMinutes,
         IReadOnlyList<LegacyMachineBody> LegacyMachines, BankCountDto? Bank, bool SupportsShipmentSubset,
-        bool SupportsManualShipmentCandidateProof);
+        bool SupportsManualShipmentCandidateProof, bool BankCountFailed);
 
     internal sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,

@@ -221,6 +221,9 @@ public sealed record SalesShipmentStepResult(
 
     public bool DirectiveApplied { get; init; }
 
+    /// <summary>İlk gönderim veya 401 tekrarı, gözlem bayat olduğu için yapılmadı.</summary>
+    internal bool ObservationPending { get; init; }
+
     /// <summary>Elle gir'de yerel işlem kalıcıdır. Yeni etiket bağlanmadıysa AttachApplied yine false olur.</summary>
     internal bool LocalCommitted { get; init; }
 

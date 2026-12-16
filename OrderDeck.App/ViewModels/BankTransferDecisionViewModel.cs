@@ -85,6 +85,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         : OpenedItem.DescriptionPurged ? "Açıklama saklama süresi doldu" : null;
 
     public bool IsCurrent => CurrentScope() is not null;
+    internal bool CanWrite => CurrentScope() is { IsStale: false } && IsPostPending?.Invoke() != true;
     public bool CanReadDetails => !_paymentFieldsOnly && HasDecisionDetails
         && CurrentScope()?.Bank is { Enabled: true, Stopped: false };
     public bool CanSearchCustomers => CanReadDetails && DecisionBlockReason is null;
@@ -102,6 +103,30 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
     public string? SearchNotice { get; private set; }
     public string? DecisionBlockReason { get; private set; }
     internal Func<Task>? RefreshBankStateAsync { get; set; }
+    // Çekmece kapandıktan sonra aynı kapsamdaki liste veya kabuk sonucu devralabilir.
+    internal Func<bool>? IsPostOwnerCurrent { get; set; }
+    internal Func<bool>? IsPostPending { get; set; }
+    internal Action<bool>? PostActivityChanged { get; set; }
+    internal BankStateObservation? PostScope { get; private set; }
+
+    internal bool TryBeginPost()
+    {
+        if (CurrentScope() is not { IsStale: false } current || IsPostPending?.Invoke() == true) return false;
+        // Onaylananlar açıkken sorular kapanmış olabilir. Geri alma bu anın izniyle başlar.
+        PostScope = current;
+        PostActivityChanged?.Invoke(true);
+        return true;
+    }
+
+    // 401 yenilemesi çekmece kapandıktan sonra da tamamlanabilir.
+    internal bool CanRetryPost() => PostScope?.CanSubmitTo(_getCurrentScope()) == true;
+
+    internal void EndPost()
+    {
+        PostScope = null;
+        PostActivityChanged?.Invoke(false);
+    }
+
     internal event Action<Guid, Guid>? CustomerPurged;
 
     private bool HasDecisionDetails => !OpenedItem.TransactionDeleted && OpenedItem.Decision is ("awaiting" or "unmatched")
@@ -169,7 +194,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
 
     public bool CanSelectRequests => SelectedReceipt?.Status != "approved";
 
-    public bool CanConfirm => DecisionBlockReason is null && CanReadDetails
+    public bool CanConfirm => DecisionBlockReason is null && CanReadDetails && CanWrite
         && OpenedItem.Id != Guid.Empty && OpenedItem.DecisionRevision is >= 0
         && SelectedCustomer is not null && !NeedsReceiptCustomer && _hasValidDetails && !RequestInProgress
         && _requestRead is null;
@@ -285,6 +310,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
             Dispose();
             return;
         }
+        OnPropertyChanged(nameof(CanConfirm));
         if (current.Bank is not { Enabled: true, Stopped: false })
         {
             ClearTransactionFields();
@@ -436,10 +462,7 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
             || !_isSelectionCurrent()) return null;
 
         var current = _getCurrentScope();
-        return current is { Bank.WpfScopeVerified: true }
-            && current.LicenseId == _scope.LicenseId && current.AccountId == _scope.AccountId
-            && current.AuthGeneration == _scope.AuthGeneration && current.ReplicaId == _scope.ReplicaId
-            && current.LicenseGeneration == _scope.LicenseGeneration ? current : null;
+        return BankShippingStepsViewModel.IsScopeCurrent(_scope, current) ? current : null;
     }
 
     private Task SelectCustomerCoreAsync(Customer? customer, BankRequestsDto? embedded, CancellationToken ct,

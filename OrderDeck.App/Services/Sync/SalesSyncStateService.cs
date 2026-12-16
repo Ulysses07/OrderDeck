@@ -39,7 +39,8 @@ public sealed record SalesStateSnapshot(
     Guid LicenseId = default,
     BankCountDto? Bank = null,
     bool SupportsShipmentSubset = false,
-    bool SupportsManualShipmentCandidateProof = false);
+    bool SupportsManualShipmentCandidateProof = false,
+    bool BankCountFailed = false);
 
 /// <summary>Banka görünümü ve seçimli kargo için doğrulanan tek satış durumu gözlemi.</summary>
 public sealed record BankStateObservation(
@@ -51,7 +52,28 @@ public sealed record BankStateObservation(
     bool SupportsShipmentSubset,
     DateTimeOffset ObservedAt,
     long LicenseGeneration = 0,
-    bool SupportsManualShipmentCandidateProof = false);
+    bool SupportsManualShipmentCandidateProof = false)
+{
+    /// <summary>Son tur doğrulanamadı. Açık seçimi korur, yeni yazıma izin vermez.</summary>
+    public bool IsStale { get; init; }
+    internal (int Mode, DateTimeOffset? ChangedAt) SalesMode { get; init; }
+
+    internal bool HasSameScope(BankStateObservation? other) => other is not null
+        && LicenseId == other.LicenseId && LicenseGeneration == other.LicenseGeneration
+        && AccountId == other.AccountId && AuthGeneration == other.AuthGeneration
+        && ReplicaId == other.ReplicaId && SalesMode == other.SalesMode;
+
+    internal bool MatchesPostScope(BankStateObservation? current) =>
+        current is not null && HasSameScope(current) && !BankClosed(current.Bank);
+
+    internal bool CanSubmitTo(BankStateObservation? current) =>
+        current is { IsStale: false } && MatchesPostScope(current);
+
+    // Banka olmadan açılan Elle gir formu seçimli kargo desteğiyle çalışabilir.
+    internal bool BankClosed(BankCountDto? current) => Bank is { WpfScopeVerified: true }
+        && (current is not { WpfScopeVerified: true }
+            || (Bank is { Enabled: true, Stopped: false } && (!current.Enabled || current.Stopped)));
+}
 
 /// <summary>Olayın çıktığı tur geçerli bir banka kapsamı yayımladı mı.</summary>
 public sealed class BankStateChangedEventArgs(bool hasObservation) : EventArgs
@@ -143,7 +165,10 @@ public sealed class SalesSyncStateService
     /// <summary>Son başarılı turun güncel hesap, lisans ve yerel kopyaya ait banka gözlemi.</summary>
     public BankStateObservation? CurrentBankState => GetCurrentBankState(null);
 
-    internal BankStateObservation? GetCurrentBankState(DbWrite? write)
+    internal BankStateObservation? GetCurrentBankState(DbWrite? write) =>
+        GetBankObservation(write) is { IsStale: false } current ? current : null;
+
+    internal BankStateObservation? GetBankObservation(DbWrite? write)
     {
         // Kopya sorgusu sırasında daha yeni bir tur bitmişse yeni gözlemi doğrula.
         while (_bankState is { } state)
@@ -163,9 +188,11 @@ public sealed class SalesSyncStateService
         if (scope.Bank is not { WpfScopeVerified: true } || scope.AccountId == Guid.Empty
             || scope.LicenseId == Guid.Empty || scope.ReplicaId == Guid.Empty
             || _last is not { } state || state.LicenseId != scope.LicenseId
-            || state.Bank is { WpfScopeVerified: false })
+            || scope.SalesMode != (state.Mode, state.ModeChangedAt)
+            || (!state.BankCountFailed && scope.BankClosed(state.Bank)))
             return false;
 
+        if (state.BankCountFailed) return scope.MatchesPostScope(GetBankObservation(write));
         return BankReplicaMatches(scope.ReplicaId, write)
             && BankScopeMatches((state.LicenseKey, scope.LicenseGeneration), scope.AccountId, scope.AuthGeneration);
     }
@@ -179,16 +206,34 @@ public sealed class SalesSyncStateService
         try
         {
             var result = await TourCoreAsync(ct).ConfigureAwait(false);
-            if (result != SalesStateTourOutcome.Ok)
+            if (result == SalesStateTourOutcome.Failed)
+                MarkBankObservationStale();
+            else if (result != SalesStateTourOutcome.Ok)
                 PublishBankState(null);
             return result;
         }
         catch (OperationCanceledException)
         {
-            PublishBankState(null);
+            MarkBankObservationStale();
             throw;
         }
         finally { _tourGate.Release(); }
+    }
+
+    private void MarkBankObservationStale()
+    {
+        // hello ya da yerel kayıt başarısız olsa bile state kip veya yetki değişimi
+        // bildirmiş olabilir. Eski sayılar korunabilir, yeni kısıtlar göz ardı edilemez.
+        if (_bankState is { } previous && GetBankObservation(null) is { } observed
+            && _last is { } last && last.LicenseId == observed.LicenseId
+            && (last.Mode, last.ModeChangedAt) == observed.SalesMode
+            && (last.BankCountFailed || (last.Bank?.WpfScopeVerified == observed.Bank?.WpfScopeVerified
+                && last.Bank?.Enabled == observed.Bank?.Enabled && last.Bank?.Stopped == observed.Bank?.Stopped))
+            && last.SupportsShipmentSubset == observed.SupportsShipmentSubset
+            && last.SupportsManualShipmentCandidateProof == observed.SupportsManualShipmentCandidateProof)
+            PublishBankState(previous with { Observation = observed with { IsStale = true } });
+        else
+            PublishBankState(null);
     }
 
     private async Task<SalesStateTourOutcome> TourCoreAsync(CancellationToken ct)
@@ -243,10 +288,16 @@ public sealed class SalesSyncStateService
             return;
         }
 
+        if (state.BankCountFailed)
+        {
+            MarkBankObservationStale();
+            return;
+        }
+
         PublishBankState(new ObservedBankState(license, new BankStateObservation(
             state.LicenseId, accountId, bankAuth.Generation, replicaId,
             state.Bank, state.SupportsShipmentSubset, state.ReceivedAt, license.Generation,
-            state.SupportsManualShipmentCandidateProof)));
+            state.SupportsManualShipmentCandidateProof) { SalesMode = (state.Mode, state.ModeChangedAt) }));
     }
 
     private bool BankReplicaMatches(Guid replicaId, DbWrite? write = null)
@@ -265,7 +316,7 @@ public sealed class SalesSyncStateService
         if (BankStateChanged is not { } handlers) return;
 
         // Olay turun sonucunu taşır, çizim gerekiyorsa abone teslimde güncel kapsamı okur.
-        var args = new BankStateChangedEventArgs(next is not null);
+        var args = new BankStateChangedEventArgs(next is { Observation.IsStale: false });
         foreach (EventHandler handler in handlers.GetInvocationList())
             ThreadPool.QueueUserWorkItem(NotifyBankStateChanged, (handler, args), preferLocal: false);
     }
@@ -462,7 +513,8 @@ public sealed class SalesSyncStateService
             licenseId,
             state.Bank,
             state.SupportsShipmentSubset,
-            state.SupportsManualShipmentCandidateProof);
+            state.SupportsManualShipmentCandidateProof,
+            state.BankCountFailed);
 
         try
         {

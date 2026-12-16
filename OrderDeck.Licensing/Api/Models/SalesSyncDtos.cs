@@ -65,7 +65,8 @@ public sealed record SalesStateDto(
     IReadOnlyList<LegacyMachineDto>? LegacyMachines,
     [property: JsonConverter(typeof(SalesStateBankCountConverter))] BankCountDto? Bank = null,
     bool SupportsShipmentSubset = false,
-    bool SupportsManualShipmentCandidateProof = false);
+    bool SupportsManualShipmentCandidateProof = false,
+    bool BankCountFailed = false);
 
 /// <summary>Elle gir seçicisindeki yerel siparişleri doğrulayan salt okunur sunucu görüntüsü.</summary>
 public sealed record ManualShipmentCandidatesDto(

@@ -1171,6 +1171,8 @@ public sealed class SalesEditRouter : ILabelEditor
                 return new(true, unavailable, []) { ModeSeenAt = mode.ModeSeenAt };
             if (CurrentShipmentSubsetScope() is not { } scope)
                 return new(true, ShipmentSubsetUnavailable, []) { ModeSeenAt = mode.ModeSeenAt };
+            if (scope.IsStale)
+                return new(true, SalesCommandMessages.BankConnectionPending, []) { ModeSeenAt = mode.ModeSeenAt };
 
             var customer = _customers.ResolveId(customerId);
             var labels = _labelRepo.GetUnattachedByCustomer(customer);
@@ -1276,11 +1278,15 @@ public sealed class SalesEditRouter : ILabelEditor
         if (selection.Scope is not { } scope || selection.ResolvedCustomerId is not { } customer)
             return SalesShipmentStepResult.Skipped(selection.Warning ?? ShipmentSubsetUnavailable);
 
-        string? ScopeProblem(Guid licenseId, Guid replicaId) =>
-            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId);
+        string? ScopeProblem(Guid licenseId, Guid replicaId, bool submitting) =>
+            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId, submitting: submitting);
 
-        if (ScopeProblem(scope.LicenseId, scope.ReplicaId) is { } blocked)
-            return SalesShipmentStepResult.Skipped(blocked) with { CommandStatus = SalesCommandStatus.NotReady };
+        if (ScopeProblem(scope.LicenseId, scope.ReplicaId, submitting: true) is { } blocked)
+            return SalesShipmentStepResult.Skipped(blocked) with
+            {
+                CommandStatus = SalesCommandStatus.NotReady,
+                ObservationPending = blocked == SalesCommandMessages.BankConnectionPending,
+            };
 
         var frozen = selection.Candidates.Where(c => c.Expected is not null).ToDictionary(c => c.Expected!);
         var selected = expected.ToArray();
@@ -1306,13 +1312,19 @@ public sealed class SalesEditRouter : ILabelEditor
                 ? SalesCommandMessages.ManualShipmentUnconfirmed
                 : outcome.Message ?? SalesCommandMessages.Failed;
             return SalesShipmentStepResult.Skipped(SalesCommandMessages.DekontShipmentFailed(message), outcome.LabelIds)
-                with { CommandStatus = outcome.Status };
+                with
+                {
+                    CommandStatus = outcome.Status,
+                    ObservationPending = outcome.Status == SalesCommandStatus.NotReady
+                        && outcome.Message == SalesCommandMessages.BankConnectionPending,
+                };
         }
 
         try
         {
-            string? DecisionScopeProblem(Guid licenseId, Guid replicaId) =>
-                SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId, afterAttachment: true);
+            string? DecisionScopeProblem(Guid licenseId, Guid replicaId, bool submitting) =>
+                SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId,
+                    afterAttachment: true, submitting: submitting);
             return await CompleteShipmentStepAsync(outcome, directive, new HashSet<string>(outcome.LabelIds), ct,
                 new SelectedShipmentGuard(DecisionScopeProblem, scope.AuthGeneration, intentIsCurrent)).ConfigureAwait(false);
         }
@@ -1342,10 +1354,11 @@ public sealed class SalesEditRouter : ILabelEditor
         if (selection.Scope is not { } scope)
             return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, SalesCommandMessages.AttachedScopeChanged, []));
 
-        string? ScopeProblem(Guid licenseId, Guid replicaId) =>
-            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId, afterAttachment: true);
+        string? ScopeProblem(Guid licenseId, Guid replicaId, bool submitting) =>
+            SelectedShipmentScopeProblem(selection, customerId, licenseId, replicaId,
+                afterAttachment: true, submitting: submitting);
 
-        if (ScopeProblem(scope.LicenseId, scope.ReplicaId) is { } blocked)
+        if (ScopeProblem(scope.LicenseId, scope.ReplicaId, submitting: true) is { } blocked)
             return Task.FromResult(new SalesShipmentDecisionResult(null, 0m, blocked, []));
 
         return DecideModeOnAsync(shownShipment.Id, decision, ct,
@@ -1360,7 +1373,7 @@ public sealed class SalesEditRouter : ILabelEditor
 
     private BankStateObservation? CurrentShipmentSubsetScope(DbWrite? write = null)
     {
-        var observed = write is null ? _bankState?.CurrentBankState : _bankState?.GetCurrentBankState(write);
+        var observed = _bankState?.GetBankObservation(write);
         return observed is { SupportsShipmentSubset: true } scope && scope.LicenseId != Guid.Empty
             && scope.AccountId != Guid.Empty && scope.ReplicaId != Guid.Empty ? scope : null;
     }
@@ -1377,7 +1390,7 @@ public sealed class SalesEditRouter : ILabelEditor
 
     private string? SelectedShipmentScopeProblem(
         ManualShipmentSelection selection, string customerId, Guid licenseId, Guid replicaId, DbWrite? write = null,
-        bool afterAttachment = false)
+        bool afterAttachment = false, bool submitting = false)
     {
         try
         {
@@ -1385,12 +1398,11 @@ public sealed class SalesEditRouter : ILabelEditor
             if (mode.Mode != 1 || mode.ModeSeenAt != selection.ModeSeenAt
                 || selection.Scope is not { } frozen || CurrentShipmentSubsetScope(write) is not { } current
                 || current.LicenseId != licenseId || current.ReplicaId != replicaId
-                || frozen.LicenseId != licenseId || frozen.ReplicaId != replicaId
-                || current.LicenseGeneration != frozen.LicenseGeneration
-                || current.AccountId != frozen.AccountId || current.AuthGeneration != frozen.AuthGeneration
+                || !frozen.MatchesPostScope(current)
                 || current.SupportsManualShipmentCandidateProof != frozen.SupportsManualShipmentCandidateProof
                 || _customers.ResolveId(customerId, write) != selection.ResolvedCustomerId)
                 return afterAttachment ? SalesCommandMessages.AttachedScopeChanged : ManualShipmentScopeChanged;
+            if (current.IsStale) return submitting ? SalesCommandMessages.BankConnectionPending : null;
             var unavailable = _connectivity.UnavailableReason;
             return afterAttachment && unavailable is not null ? SalesCommandMessages.CheckShipmentDecision : unavailable;
         }
@@ -1506,7 +1518,7 @@ public sealed class SalesEditRouter : ILabelEditor
         return await CompleteShipmentStepAsync(outcome, directive, changed, ct).ConfigureAwait(false);
     }
 
-    private sealed record SelectedShipmentGuard(Func<Guid, Guid, string?> ScopeProblem, long AuthGeneration,
+    private sealed record SelectedShipmentGuard(SalesCommandClient.ShipmentScopeProblem ScopeProblem, long AuthGeneration,
         Func<bool>? IntentIsCurrent);
 
     private async Task<SalesShipmentStepResult> CompleteShipmentStepAsync(
@@ -1585,7 +1597,8 @@ public sealed class SalesEditRouter : ILabelEditor
                 intentIsCurrent: guard.IntentIsCurrent)).ConfigureAwait(false);
         _connectivity.Report(outcome.Status);
         if (outcome.IsApplied && outcome.Message is { } scopeChanged)
-            return new SalesShipmentDecisionResult(null, 0m, scopeChanged, outcome.LabelIds);
+            return new SalesShipmentDecisionResult(null, 0m, guard is not null && decision == ShipmentDecision.RecipientPays
+                ? $"{scopeChanged} {SalesCommandMessages.RecipientPaysFlagMissing}" : scopeChanged, outcome.LabelIds);
         if (!outcome.IsApplied)
         {
             var replan = outcome.Status == SalesCommandStatus.Stale ? Replan(shipmentId) : null;
@@ -1605,7 +1618,15 @@ public sealed class SalesEditRouter : ILabelEditor
         _log.LogInformation(
             "Kargo kararı {Decision}: shipment-decision {CommandId} uygulandı — {Files} dosya, {Unlinked} bağı çözülen etiket",
             decision, outcome.Intent.CommandId, outcome.Result?.Decided?.Count ?? 0, outcome.Result?.Changed?.Count ?? 0);
-        return new SalesShipmentDecisionResult(_shipmentRepo.GetById(shipmentId), pooled, null, outcome.LabelIds);
+        try
+        {
+            return new SalesShipmentDecisionResult(_shipmentRepo.GetById(shipmentId), pooled, null, outcome.LabelIds);
+        }
+        catch (Exception ex) when (guard is not null && decision == ShipmentDecision.RecipientPays)
+        {
+            _log.LogWarning("Uygulanan alıcı ödemeli kararının aynası okunamadı ({ErrorType})", ex.GetType().Name);
+            return new(null, pooled, $"Kargo kararı uygulandı. {SalesCommandMessages.RecipientPaysFlagMissing}", outcome.LabelIds);
+        }
     }
 
     /// <summary>

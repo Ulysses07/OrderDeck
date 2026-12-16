@@ -17,15 +17,8 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     private readonly ObservableCollection<BankTransferItem> _rows = [];
     private readonly HashSet<Guid> _seen = [];
 
-    private readonly record struct Scope(Guid LicenseId, long LicenseGeneration, Guid AccountId, long AuthGeneration,
-        Guid ReplicaId)
-    {
-        public Scope(BankStateObservation observed) : this(observed.LicenseId, observed.LicenseGeneration,
-            observed.AccountId, observed.AuthGeneration, observed.ReplicaId) { }
-    }
-
     private bool _active;
-    private Scope? _scope;
+    private BankStateObservation? _scope;
     private long _selectionGeneration;
     private CancellationTokenSource? _read;
     private BankStateObservation? _lastPageObservation;
@@ -104,14 +97,13 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             return Task.CompletedTask;
         }
 
-        var scope = new Scope(observation);
-        var scopeChanged = _scope != scope;
+        var scopeChanged = !observation.HasSameScope(_scope);
         var enabled = bank.Enabled && !bank.Stopped;
         var laneDisabled = !enabled && Lane != BankTransferLane.Approved;
         if (scopeChanged || laneDisabled)
         {
             ResetScope();
-            _scope = scope;
+            _scope = observation;
             Lane = enabled ? BankTransferLane.Awaiting : BankTransferLane.Approved;
         }
         else if (Enabled != enabled)
@@ -125,6 +117,14 @@ public sealed partial class BankTransfersViewModel : ObservableObject
 
         Enabled = enabled;
         ShippingPending = bank.ShippingPending;
+        if (observation.IsStale)
+        {
+            CancelRead();
+            _lastPageObservation = null;
+            IsLoading = CanLoadNextPage = false;
+            Status = "Bağlantı doğrulanıyor. Son liste gösteriliyor.";
+            return Task.CompletedTask;
+        }
         Status = FormatStatus(bank);
         // Satış turu zaten 30 saniyede bir çalışır. Yeni gözlem, süren okumayı da geçersiz kılar.
         if (_lastPageObservation != observation)
@@ -136,7 +136,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
     public Task SelectLaneAsync(BankTransferLane lane, CancellationToken ct = default)
     {
         if (!_active || Lane == lane || !Enum.IsDefined(lane)
-            || GetCurrentObservation() is not { Bank: { } bank } observation)
+            || GetCurrentObservation() is not { IsStale: false, Bank: { } bank } observation)
             return Task.CompletedTask;
         if (Enabled != (bank.Enabled && !bank.Stopped)) return ObserveAsync(ct);
         if (!Enabled && lane != BankTransferLane.Approved) return Task.CompletedTask;
@@ -170,9 +170,8 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             return Task.CompletedTask;
 
         var lane = Lane;
-        var scope = new Scope(observation);
         var generation = _selectionGeneration;
-        return show(row, observation, () => _active && Lane == lane && _scope == scope
+        return show(row, observation, () => _active && Lane == lane && observation.HasSameScope(_scope)
             && _selectionGeneration == generation);
     }
 
@@ -190,7 +189,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             _rows[_rows.IndexOf(row)] = BankTransferDecisionViewModel.WithoutCustomer(row, customerId);
     }
 
-    internal async Task CompleteDecisionAsync(Guid? removedId, string message, Func<Task>? refreshState = null)
+    internal async Task CompleteDecisionAsync(Guid? removedId, string? message, Func<Task>? refreshState = null)
     {
         if (!_active || GetCurrentObservation() is not { } previous) return;
         if (removedId is { } id && _rows.FirstOrDefault(row => row.Id == id) is { } removed)
@@ -198,7 +197,7 @@ public sealed partial class BankTransfersViewModel : ObservableObject
             _rows.Remove(removed);
             OnPropertyChanged(nameof(IsEmpty));
         }
-        DecisionNotice = message;
+        if (message is not null) DecisionNotice = message;
         if (refreshState is not null)
         {
             // Onayın tetiklediği satış turu ile liste yenilemesi tek sayfa okumasını paylaşır.
@@ -220,10 +219,10 @@ public sealed partial class BankTransfersViewModel : ObservableObject
         _getObservation() is { Bank: { WpfScopeVerified: true } } observation ? observation : null;
 
     private BankStateObservation? GetCurrentObservation() =>
-        GetVerifiedObservation() is { } observed && _scope == new Scope(observed) ? observed : null;
+        GetVerifiedObservation() is { } observed && observed.HasSameScope(_scope) ? observed : null;
 
     private BankStateObservation? GetCurrentLaneObservation() =>
-        GetCurrentObservation() is { Bank: { } bank } observed && Enabled == (bank.Enabled && !bank.Stopped)
+        GetCurrentObservation() is { IsStale: false, Bank: { } bank } observed && Enabled == (bank.Enabled && !bank.Stopped)
             && (Enabled || Lane == BankTransferLane.Approved)
             ? observed : null;
 
