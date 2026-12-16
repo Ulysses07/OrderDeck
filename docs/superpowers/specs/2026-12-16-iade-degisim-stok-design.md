@@ -4,6 +4,13 @@ Tarih: 2026-12-16 · Sahip: Burak · Durum: sahip onayı bekliyor
 
 İlgili: [Stok sistemi tasarımı](2026-08-07-stok-sistemi-design.md). 16.12 stok incelemesinde SATIS-01 (yedek onayı), SATIS-02/DEFTER-04 (bekleyen kargo ve sayım) ve SATIS-07 (her iptal +1) bulguları çıktı. Bu belge onların iade ve iptal kısmını çözer.
 
+> **Revizyon 16.12 akşam — sahip kararları (bu notla çelişen yerlerde bu not geçerlidir):**
+> - **Değişim v1 = iade + not.** Ekran yeni satış açmaz. Dönen ürün iade gibi işlenir (stok +1, bakiye; örnek 1000 − 150 = 850). İstenen beden ya da renk "bekleyen değişim" notu olarak kaydedilir; not stok defterine hareket yazmaz, panelde varyant başına "ayrılmış: N" olarak yalnız gösterilir. Sahip yeni bedeni bir sonraki yayında normal satış olarak yazar (1000 + kargo eşiğe göre) ve notu panelden "Gönderildi" ya da "İptal" ile kapatır. Ekranın satışı kendisi açması sonraki sürüme kaldı (§3.3'teki "değişim = iade + yeni sipariş" tablosu bu sürümde uygulanmaz).
+> - **Hasarlı:** Ekran ayrıca "Para iade edilsin mi?" sorar. Evet → "Hata bizden mi?" cevabına göre normal iade tutarı; Hayır → bakiye yazılmaz, yalnız fire.
+> - **Kargodan sonra iptal edilmiş satır döndüğünde** fiziksel dönüş işlenir, otomatik alacak 0 ₺ (iptal borcu zaten düşürdü); ekran bunu açıkça söyler.
+> - **Ödenmiş ve kargolanmış siparişin iptali** engellenmez; eleman "ürün dönerse İade geldi ekranından işleyin" diye uyarılır.
+> - Değişim mesajı: "İadeniz alındı. Bakiyeniz {tutar} ₺. Yeni bedeniniz bir sonraki gönderinizle gelecek."
+
 ## 1. Amaç
 
 Stok; iptal, iade ve değişimde kimse elle düzeltme yapmadan doğru kalmalı. Bugün stok tıklamaları izliyor: kargoya verilmiş bir siparişin iptali de stoğa +1 yazıyor. Paket kaybolursa ya da ürün hasarlı dönerse stok yanlış kalıyor. Hangi durumda ne yapılacağını elemana bırakmak karışıklık yaratıyor (sahibin sözü: "elemanlara bırakırsak karışabilir").
