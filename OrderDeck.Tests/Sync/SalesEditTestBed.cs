@@ -181,24 +181,26 @@ internal sealed class SalesEditTestBed : IDisposable
     }
 
     public Guid RemoteOrder(Guid sessionId, Guid customer, decimal price = 150m, bool printed = true,
-        bool tentative = false, bool cancelled = false, Guid? parent = null, string username = "alici_ornek")
+        bool tentative = false, bool cancelled = false, Guid? parent = null, string username = "alici_ornek",
+        Guid? productId = null, Guid? productVariantId = null)
     {
         var id = Guid.NewGuid();
         Server.SeedOrder(new FakeSalesServer.OrderBody(id, sessionId, customer.ToString("N"), "tiktok", username,
                 "Takma Ad", "MAVI XL aldım", "A1", price, T0.AddMinutes(1), printed ? T0.AddMinutes(2) : null,
-                cancelled ? T0.AddMinutes(3) : null, cancelled ? "musteri" : null, false, tentative, tentative, null, null,
-                null, parent, null, null, null, null, null),
+                cancelled ? T0.AddMinutes(3) : null, cancelled ? "musteri" : null, false, tentative, tentative,
+                productId, productVariantId, null, parent, null, null, null, null, null),
             version: 1, origin: _otherReplica);
         return id;
     }
 
     /// <summary>Devredilmiş bir yayının etiketi: sunucuda ve (akışla) yerelde, sürüm 1, yayını <c>server</c>.</summary>
     public async Task<(Guid Session, Guid Customer, Guid Order)> RemoteLabelAsync(decimal price = 150m,
-        bool printed = true)
+        bool printed = true, Guid? productId = null, Guid? productVariantId = null)
     {
         var session = RemoteSession();
         var customer = RemoteCustomer();
-        var order = RemoteOrder(session, customer, price, printed);
+        var order = RemoteOrder(session, customer, price, printed,
+            productId: productId, productVariantId: productVariantId);
         await PullAsync();
         return (session, customer, order);
     }

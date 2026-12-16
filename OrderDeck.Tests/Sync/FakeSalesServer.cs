@@ -2313,6 +2313,9 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public IReadOnlyList<PushCall> CommandCalls { get { lock (_gate) return _commandCalls.ToList(); } }
     private readonly List<PushCall> _commandCalls = new();
 
+    /// <summary>Son başarılı <c>sales/commands</c> yanıtının gövdesi.</summary>
+    public CommandResponseBody? LastCommandResponse { get; private set; }
+
     /// <summary>Komut günlüğü satırı (<c>SalesCommandLogs</c>); yoksa null. <see cref="CommandLogEntry.Applications"/>
     /// komutun kaç kez UYGULANDIĞINI (hep 1), <see cref="CommandLogEntry.Replays"/> kaç kez yeniden oynatıldığını sayar.</summary>
     public CommandLogEntry? CommandLog(Guid commandId)
@@ -2824,8 +2827,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     /// <c>unknown-order</c>) ve devredilmiş bir yayında (409 <c>session-live</c>) olmalı; yeni Id sunucuda hiçbir
     /// lisansta olmamalı (409 <c>content-conflict</c>). Ekleme: ebeveynin yayını, müşteri asıl kayda çözülür,
     /// <c>IsTentativeBackup</c> ve <c>IsBackupPromoted</c>, <c>ParentOrderId</c>, <c>OriginReplicaId</c> = çağıran,
-    /// <c>SessionReleasedAt</c> yayının devir anı, <c>AddedAt</c> sunucu saati, fiyat ve kod verilmediyse ebeveyninki;
-    /// ürün ve varyant boş (§12). Birim damgası yok.
+    /// <c>SessionReleasedAt</c> yayının devir anı, <c>AddedAt</c> sunucu saati. Ürün ve varyant ebeveynden alınır.
+    /// Fiyat ve kod verilmediyse ebeveyninki kullanılır. Birim damgası yok.
     /// </summary>
     private bool AddBackup(Guid licenseId, Guid replicaId, ParsedCommand command, DateTimeOffset now,
         out string resultJson, out HttpResponseMessage? rejected)
@@ -2859,8 +2862,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         var (customerId, _) = ResolveCustomer(customer.Id!);
         var row = new OrderBody(newId, session.Id, customerId, customer.Platform!, customer.Username!,
             customer.DisplayName, command.MessageText ?? "", command.Code ?? parent.Row.Code,
-            command.NewPrice ?? parent.Row.Price, now, null, null, null, false, true, true, null, null, null, parentId,
-            null, null, null, null, null);
+            command.NewPrice ?? parent.Row.Price, now, null, null, null, false, true, true,
+            parent.Row.ProductId, parent.Row.ProductVariantId, null, parentId, null, null, null, null, null);
         var inserted = PutOrder(licenseId,
             new ServerOrder(row, 1, replicaId, now) { SessionReleasedAt = releasedAt });
         resultJson = JsonSerializer.Serialize(
@@ -3181,6 +3184,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         using var result = JsonDocument.Parse(resultJson);
         var response = new CommandResponseBody(status, CurrentOrderItems(licenseId, orderIds), shipments, sessions,
             result.RootElement.Clone());
+        LastCommandResponse = response;
         return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(response, Web));
     }
 
