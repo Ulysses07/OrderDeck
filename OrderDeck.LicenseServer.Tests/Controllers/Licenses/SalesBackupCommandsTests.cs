@@ -1,7 +1,10 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using Xunit;
 using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
 
@@ -16,6 +19,42 @@ public sealed class SalesBackupCommandsTests : IClassFixture<SalesSyncConfigured
     private readonly SalesSyncConfiguredApiFactory _factory;
 
     public SalesBackupCommandsTests(SalesSyncConfiguredApiFactory factory) => _factory = factory;
+
+    [Fact]
+    public async Task AddBackup_Iptal_ConfirmBackup_AyniVaryantNetEksiBir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var (product, variant) = await kit.SeedVariantAsync();
+        var parent = await kit.SeedOrderAsync(session, o => (o.ProductId, o.ProductVariantId) = (product, variant));
+        await kit.SeedSaleMovementAsync(parent);
+        (await kit.MovementsAsync(parent.Id)).Should().ContainSingle().Which.Quantity.Should().Be(-1);
+
+        var id = Guid.NewGuid();
+        var add = await kit.SendAsync(kit.AddBackup(Guid.NewGuid(), id, parent.Id, Kit.BackupCustomer.New(),
+            messageText: null, price: 120m, code: "B2"));
+        add.StatusCode.Should().Be(HttpStatusCode.OK, await add.Content.ReadAsStringAsync());
+        var backup = await kit.OrderAsync(id);
+        backup.IsTentativeBackup.Should().BeTrue();
+        (await kit.MovementsAsync(id)).Should().BeEmpty();
+
+        var cancel = await kit.SendAsync(kit.Cancel(Guid.NewGuid(), "İptal", parent));
+        cancel.StatusCode.Should().Be(HttpStatusCode.OK, await cancel.Content.ReadAsStringAsync());
+        (await kit.MovementsAsync(parent.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+
+        var confirm = kit.ConfirmBackup(Guid.NewGuid(), backup);
+        for (var i = 0; i < 2; i++)
+        {
+            var response = await kit.SendAsync(confirm);
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+            var movements = (await kit.MovementsAsync(parent.Id)).Concat(await kit.MovementsAsync(id)).ToList();
+            movements.Sum(m => m.Quantity).Should().Be(-1);
+            movements.Should().HaveCount(3).And.OnlyContain(m => m.ProductId == product && m.ProductVariantId == variant);
+            movements.Single(m => m.OrderId == id).Quantity.Should().Be(-1);
+        }
+        backup.ProductId.Should().Be(product);
+        backup.ProductVariantId.Should().Be(variant);
+    }
 
     /// <summary>
     /// <c>confirm-backup</c> (§4.6, <c>ConfirmBackup</c> aynası): geçici yedek onaylanır, <c>BackupSetAt</c> sunucu saati,
@@ -165,6 +204,96 @@ public sealed class SalesBackupCommandsTests : IClassFixture<SalesSyncConfigured
         (await kit.OrderAsync(inShipped.Id)).IsTentativeBackup.Should().BeFalse();
         (await kit.ShipmentAsync(shipped.Id)).Should().BeEquivalentTo(new { CumulativeAmount = 100m, Version = 3 },
             "Shipped dosyanın tutarı donmuştur");
+    }
+
+    [Fact]
+    public async Task AddBackup_GecersizAsilVeyaVaryant_OnaydaUrunDuzeyineDusmez()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var (product, variant) = await kit.SeedVariantAsync();
+        var otherProduct = await kit.SeedProductAsync();
+        var parents = new[]
+        {
+            await kit.SeedOrderAsync(session, o => { o.ProductId = product; o.IsShippingFee = true; }),
+            await kit.SeedOrderAsync(session, o => { o.ProductId = product; o.IsBackupPromoted = true; }),
+            await kit.SeedOrderAsync(session, o => (o.ProductId, o.ProductVariantId) = (otherProduct, variant)),
+        };
+        foreach (var parent in parents)
+        {
+            var id = Guid.NewGuid();
+            var add = await kit.SendAsync(kit.AddBackup(Guid.NewGuid(), id, parent.Id, Kit.BackupCustomer.New(), null));
+            add.StatusCode.Should().Be(HttpStatusCode.OK, await add.Content.ReadAsStringAsync());
+            var backup = await kit.OrderAsync(id);
+            backup.ProductId.Should().BeNull();
+            backup.ProductVariantId.Should().BeNull();
+            var confirm = await kit.SendAsync(kit.ConfirmBackup(Guid.NewGuid(), backup));
+            confirm.StatusCode.Should().Be(HttpStatusCode.OK, await confirm.Content.ReadAsStringAsync());
+            (await kit.MovementsAsync(id)).Should().BeEmpty();
+        }
+    }
+
+    [Fact]
+    public async Task KomutKapsami_YalnizEklenenAslinKesinYedeginiBaglar()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var (product, variant) = await kit.SeedVariantAsync();
+        var existing = await kit.SeedOrderAsync(session, o => o.ProductId = product);
+        var inserted = new Order
+        {
+            Id = Guid.NewGuid(), LicenseId = kit.LicenseId, SessionId = session, AddedAt = Kit.StartedAt,
+            ProductId = product, ProductVariantId = variant, CustomerId = Guid.NewGuid().ToString("N"),
+        };
+        Task<Order> SeedBackup(Guid id) => kit.SeedOrderAsync(session, o =>
+        {
+            o.IsBackupPromoted = true;
+            o.ParentOrderId = id;
+        });
+        var backup = await SeedBackup(inserted.Id);
+        var untouched = await SeedBackup(existing.Id);
+
+        using var scope = _factory.Services.CreateScope();
+        var handler = new InsertParent(inserted, existing.Id);
+        var service = ActivatorUtilities.CreateInstance<SalesCommandService>(
+            scope.ServiceProvider, new List<ISalesCommandHandler> { handler });
+        var request = new SalesCommandRequest(Guid.NewGuid(), handler.Kind,
+            JsonSerializer.SerializeToElement(handler.CanonicalPayload), [], kit.ReplicaId, 2, 1);
+        var result = await service.ExecuteAsync(kit.LicenseId, request, Kit.WpfUserAgent, default);
+        result.Should().BeOfType<SalesCommandSucceeded>().Which.Response.Orders
+            .Should().ContainSingle().Which.Id.Should().Be(inserted.Id);
+        var linked = await kit.OrderAsync(backup.Id);
+        linked.ProductId.Should().Be(product);
+        linked.ProductVariantId.Should().Be(variant);
+        linked.SyncVersion.Should().Be(backup.SyncVersion + 1);
+        linked.UpdatedAt.Should().BeAfter(backup.UpdatedAt);
+        foreach (var order in new[] { inserted, backup })
+            (await kit.MovementsAsync(order.Id)).Should().ContainSingle().Which.Quantity.Should().Be(-1);
+        (await kit.OrderAsync(untouched.Id)).ProductId.Should().BeNull();
+        (await kit.MovementsAsync(untouched.Id)).Should().BeEmpty();
+    }
+
+    // Bugünkü işleyiciler asıl eklemiyor. Yalnız bu servis örneğinde kapsamın ekleme yolunu sür.
+    private sealed class InsertParent(Order order, Guid existingId) : ISalesCommandHandler, ISalesCommand
+    {
+        public string Kind => AddBackupCommandHandler.KindName;
+        public object CanonicalPayload => new { order.Id };
+        public IReadOnlyList<Guid> OrderIds => [order.Id];
+
+        public bool TryParse(JsonElement payload, IReadOnlyList<SalesCommandExpected> expected,
+            [NotNullWhen(true)] out ISalesCommand? command, [NotNullWhen(false)] out string? error)
+        {
+            command = this;
+            error = null;
+            return true;
+        }
+
+        public async Task<SalesCommandOutcome> ExecuteAsync(SalesCommandScope scope, CancellationToken ct)
+        {
+            await scope.LoadOrdersAsync([existingId], ct);
+            scope.AddOrder(order);
+            return new SalesCommandOutcome(OrderIds, []);
+        }
     }
 
     private static List<Guid> Guids(JsonElement result, string property) =>

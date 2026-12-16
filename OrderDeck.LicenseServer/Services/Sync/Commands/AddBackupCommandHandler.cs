@@ -10,7 +10,7 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// <summary>
 /// <c>add-backup</c> komutu — spec 2026-10-13 §4.6 tablosu, §2 "Oluşum alanları", DM3, DM4. Yük
 /// <c>{newOrderId, parentOrderId, customer {id, platform, username, displayName}, messageText, price?, code?}</c>; yerel
-/// ayna <c>LabelService.AddBackup</c> (ebeveynin fiyatı ve kodu varsayılan, ürünsüz <c>Add</c>).
+/// ayna <c>LabelService.AddBackup</c> (ebeveynin fiyatı ve kodu varsayılan).
 /// <list type="bullet">
 ///   <item><b>Ebeveyn</b> bu lisansta olmalı (400 <c>unknown-order</c>) ve devredilmiş bir yayında olmalı (409
 ///   <c>session-live</c>): canlı ya da devrediliyor yayına yalnız sahibi ekler (Y1, Y8).</item>
@@ -21,9 +21,8 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   (<see cref="CustomerIdResolver.CanonicalHexOfAsync"/>; GUID olmayan Id ham kalır); <c>IsTentativeBackup</c> ve
 ///   <c>IsBackupPromoted</c> = 1, <c>ParentOrderId</c>; <c>OriginReplicaId</c> = çağıran (kargo bağı bilinen sipariş,
 ///   M22); <c>SessionReleasedAt</c> yayının devir anı — sipariş akışa hemen girer (DM3); <c>AddedAt</c> sunucu saati;
-///   fiyat ve kod verilmediyse ebeveyninki. <c>ProductId</c> ve varyant BOŞ: yerel <c>AddBackup</c> de ürünsüz ekler,
-///   iki yol stok defterinde ayrışmasın (§12 "bilerek yapılmayanlar"). Bu yüzden defter satırı yok; birim damgası da
-///   yok (<c>BackupSetAt</c>'i onay basar).</item>
+///   fiyat ve kod verilmediyse ebeveyninki. Doğrulanmış ürün ve varyant asıldan gelir. Geçici yedek onaylanana
+///   kadar satış hareketi ve birim damgası yoktur (<c>BackupSetAt</c>'i onay basar).</item>
 ///   <item><b>KVKK</b> (§9): <c>SalesSync:ScrubOrderTextOnPurge</c> açık ve asıl projeksiyon silinmişse görünen ad ve
 ///   yorum boş yazılır, <c>TextScrubbedAt</c> basılır (<see cref="OrderTextScrub"/>; <c>orders/sync</c>'in ekleme
 ///   kuralıyla aynı).</item>
@@ -181,6 +180,11 @@ public sealed class AddBackupCommandHandler : ISalesCommandHandler
                 OriginReplicaId = scope.ReplicaId,
                 SessionReleasedAt = releasedAt,
             };
+            if (await scope.BackupProducts.CanCopyAsync(scope.LicenseId, parent, ct))
+            {
+                backup.ProductId = parent.ProductId;
+                backup.ProductVariantId = parent.ProductVariantId;
+            }
 
             // KVKK: silmeden sonra eklenen yedek metni geri getirmez (ayar kapalıyken okunmaz).
             if (scrubOrderTextOnPurge)

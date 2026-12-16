@@ -452,8 +452,8 @@ public sealed class LicensesSalesController : ControllerBase
     ///   bağlı sipariş ise orders/sync gibi partinin tamamını 400 <c>unknown-session</c> ile düşürür.</item>
     /// </list>
     /// <b>Bildirim yok:</b> yayıncıya push, WhatsApp <c>OrderReceived</c> etiket kuralı, shopper push ve "Yayın
-    /// başladı" üretilmez — geçmiş yeniden oynatılmaz (D1'in Replay deseni, §10.2). Stok defteri yalnız eklemede ve
-    /// katalog bilen istekte, siparişlerle aynı yazımda.
+    /// başladı" üretilmez — geçmiş yeniden oynatılmaz (D1'in Replay deseni, §10.2). Katalog bilen istekte eklenen
+    /// siparişler ve ürün bağı tamamlanan yedekler aynı yazımda stok defterine girer.
     /// </summary>
     [HttpPost("backfill")]
     public async Task<IActionResult> Backfill(Guid licenseId, [FromBody] BackfillRequest req, CancellationToken ct)
@@ -642,6 +642,7 @@ public sealed class LicensesSalesController : ControllerBase
             && context.ReplicaBefore is { PreviousReplicaId: null, FingerprintConflict: false };
 
         var inserted = new Dictionary<Guid, Order>();
+        var backupCandidates = new List<Order>();
         var changedOrders = new HashSet<Guid>();
         var diverged = new List<BackfillDivergedDto>();
         var affectedShipments = new List<Guid>();
@@ -652,6 +653,7 @@ public sealed class LicensesSalesController : ControllerBase
             if (serverOrders.TryGetValue(item.Id, out var current))
             {
                 var server = current.ToServerRow();
+                var wasTentative = current.IsTentativeBackup;
                 var rule = OrderBackfillRule.Apply(server, item.ToUnitValues());
                 if (rule.Values != server.Values)
                 {
@@ -660,6 +662,7 @@ public sealed class LicensesSalesController : ControllerBase
                     if (current.ShipmentId != server.Values.ShipmentId && current.ShipmentId is { } filledLink)
                         affectedShipments.Add(filledLink);
                 }
+                if (wasTentative) backupCandidates.Add(current);
                 // Kaynak kopya kargo bağının bilindiğini söyler (M22).
                 if (current.OriginReplicaId is null)
                 {
@@ -699,6 +702,7 @@ public sealed class LicensesSalesController : ControllerBase
                 OrderTextScrub.Apply(order, now);
             _db.Orders.Add(order);
             inserted[order.Id] = order;
+            if (order.IsBackupPromoted) backupCandidates.Add(order);
         }
 
         // ── Dosya bağları ──
@@ -736,36 +740,9 @@ public sealed class LicensesSalesController : ControllerBase
             }
         }
 
-        // Satır değiştiyse sürüm bir kez ilerler: jeton eşzamanlı yazıcıyı durdurur, komutlar yeni hâli bekler.
-        foreach (var id in changedOrders)
-        {
-            var order = serverOrders[id];
-            order.UpdatedAt = now;
-            order.SyncVersion++;
-        }
-
-        // K7 (mod On): yazılan bağ ilgili türetilmiş dosyaları aynı yazımda yeniden türetir.
-        var derivedShipments = modeOn
-            ? await _shipmentAmounts.DeriveAsync(
-                licenseId, shipments, affectedShipments, serverOrders.Values.Concat(inserted.Values), now, ct)
-            : Array.Empty<Guid>();
-
-        // Stok defteri yalnız eklemede (mevcut satırın deftere giren durumu geri doldurmayla değişmez) ve katalog
-        // bilen istekte — orders/sync'in gerekçesiyle, siparişlerle aynı SaveChanges'te.
-        if (req.CatalogAware && inserted.Count > 0)
-            await _ledger.ApplyAsync(
-                licenseId,
-                inserted.Values.Select(o => new LedgerOrderInput(
-                    new LedgerOrderState(
-                        o.Id, o.ProductId, o.ProductVariantId, o.IsShippingFee, o.CancelledAt is not null,
-                        o.IsTentativeBackup),
-                    o.AddedAt,
-                    o.CancelledAt)).ToList(),
-                DateTimeOffset.UtcNow,
-                ct);
-
         var localWins = diverged.Count(d => d.LocalWins);
         var serverWins = diverged.Count - localWins;
+        IReadOnlyList<Guid> derivedShipments;
         IReadOnlyList<Guid> released = Array.Empty<Guid>();
         try
         {
@@ -774,6 +751,35 @@ public sealed class LicensesSalesController : ControllerBase
             await using var transaction = relational
                 ? await _db.Database.BeginTransactionAsync(ct)
                 : null;
+            IReadOnlyList<Order> filledBackups = req.CatalogAware
+                ? await new BackupProductLink(_db).FillAsync(licenseId, backupCandidates, inserted.Values.ToList(), ct)
+                : [];
+            foreach (var backup in filledBackups)
+            {
+                if (inserted.ContainsKey(backup.Id)) continue;
+                serverOrders[backup.Id] = backup;
+                changedOrders.Add(backup.Id);
+            }
+
+            // Bağ ile başka bir alan aynı partide dolsa da sürüm yalnız bir kez ilerler.
+            var updatedAt = filledBackups.Count == 0 ? now : DateTimeOffset.UtcNow;
+            foreach (var id in changedOrders)
+            {
+                var order = serverOrders[id];
+                order.UpdatedAt = updatedAt;
+                order.SyncVersion++;
+            }
+
+            // K7 (mod On): yazılan bağ ilgili türetilmiş dosyaları aynı yazımda yeniden türetir.
+            derivedShipments = modeOn
+                ? await _shipmentAmounts.DeriveAsync(
+                    licenseId, shipments, affectedShipments, serverOrders.Values.Concat(inserted.Values), now, ct)
+                : Array.Empty<Guid>();
+
+            if (req.CatalogAware && (inserted.Count > 0 || filledBackups.Count > 0))
+                await _ledger.ApplyAsync(licenseId, BackupProductLink.LedgerRows(inserted.Values, filledBackups),
+                    DateTimeOffset.UtcNow, ct);
+
             await _db.SaveChangesAsync(ct);
             foreach (var (sessionId, endedAt) in endedAtFills)
             {
@@ -791,10 +797,10 @@ public sealed class LicensesSalesController : ControllerBase
             await _replicas.AddBackfillDivergenceAsync(licenseId, caller, localWins, serverWins, ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException
+            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale })
         {
-            // Sipariş (SyncVersion) ya da dosya (Version) jetonu: biz okuduktan sonra başka bir yazım geldi. İşlem
-            // tümüyle geri alındı; orders/sync'in deseni.
+            // Yayın kilidi alınamadı ya da sipariş veya dosya sürümü değişti. İşlem tümüyle geri alındı.
             _log.LogInformation(
                 "sales/backfill çakışması, istemci yeniden denemeli (license={LicenseId}, replica={ReplicaId})",
                 licenseId, caller);
