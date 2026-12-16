@@ -19,11 +19,13 @@ public sealed class AuthController : ControllerBase
     private readonly JwtTokenService _jwt;
     private readonly PasswordResetService _resetService;
     private readonly RefreshTokenService _refreshTokens;
+    private readonly OperatorRefreshTokenService _operatorRefreshTokens;
     private readonly IAuditService _audit;
 
     public AuthController(LicenseDbContext db, PasswordHasher hasher,
         EmailConfirmationService confirm, JwtTokenService jwt, PasswordResetService resetService,
-        RefreshTokenService refreshTokens, IAuditService audit)
+        RefreshTokenService refreshTokens, OperatorRefreshTokenService operatorRefreshTokens,
+        IAuditService audit)
     {
         _db = db;
         _hasher = hasher;
@@ -31,6 +33,7 @@ public sealed class AuthController : ControllerBase
         _jwt = jwt;
         _resetService = resetService;
         _refreshTokens = refreshTokens;
+        _operatorRefreshTokens = operatorRefreshTokens;
         _audit = audit;
     }
 
@@ -134,15 +137,15 @@ public sealed class AuthController : ControllerBase
         Guid TenantCustomerId,
         string Email,
         string Name,
-        string Role);
+        string Role,
+        string RefreshToken,
+        DateTimeOffset RefreshExpiresAt);
 
     /// <summary>
     /// PR-5 Faz 2 (2026-05-14): staff/operator login.
     ///
     /// Customer login'den ayrı tutuldu — operator'lar email confirmation
     /// akışından geçmez (owner Customer hesabı tarafından invite edilir).
-    /// Refresh token henüz desteklenmiyor; access token süresi 15 min,
-    /// staff client'ı yeniden login yapar.
     /// </summary>
     [HttpPost("operator-login")]
     [EnableRateLimiting("auth-login")]
@@ -152,7 +155,8 @@ public sealed class AuthController : ControllerBase
         var op = await _db.OperatorUsers
             .Include(o => o.License)
             .FirstOrDefaultAsync(o => o.Email == email && o.RevokedAt == null, ct);
-        if (op is null || !_hasher.Verify(op.PasswordHash, req.Password ?? string.Empty))
+        if (op is null || !OperatorRoles.IsAssignable(op.Role)
+            || !_hasher.Verify(op.PasswordHash, req.Password ?? string.Empty))
             return Problem(title: "invalid-credentials", statusCode: 401);
 
         // License revoke / expire kontrol — owner Customer'ın lisansı geçersizse
@@ -162,15 +166,34 @@ public sealed class AuthController : ControllerBase
             return Problem(title: "license-inactive", statusCode: 403);
 
         op.LastLoginAt = now;
-        await _db.SaveChangesAsync(ct);
+        // Son giriş ve yeni oturum aynı SaveChanges ile kaydedilir.
+        var grant = await _operatorRefreshTokens.IssueAsync(op, ct);
+        return Ok(OperatorResponse(grant));
+    }
 
+    private OperatorLoginResponse OperatorResponse(OperatorGrant grant)
+    {
+        var op = grant.Operator;
         var (token, expiresAt) = _jwt.IssueOperatorToken(
             op.Id, op.License.CustomerId, op.Email, op.Role);
-        return Ok(new OperatorLoginResponse(
-            token, expiresAt, op.Id, op.License.CustomerId, op.Email, op.Name, op.Role));
+        return new OperatorLoginResponse(
+            token, expiresAt, op.Id, op.License.CustomerId, op.Email, op.Name, op.Role,
+            grant.Raw, grant.ExpiresAt);
     }
 
     public sealed record RefreshRequest(string RefreshToken);
+
+    [HttpPost("operator-refresh")]
+    [EnableRateLimiting("auth-refresh")]
+    [AllowStockStaff]
+    public async Task<IActionResult> OperatorRefresh([FromBody] RefreshRequest req, CancellationToken ct)
+    {
+        var grant = await _operatorRefreshTokens.RotateAsync(req.RefreshToken, ct);
+        if (grant is null)
+            return Problem(title: "invalid-refresh-token", statusCode: 401);
+
+        return Ok(OperatorResponse(grant));
+    }
 
     [HttpPost("refresh")]
     [EnableRateLimiting("auth-refresh")]
@@ -198,6 +221,14 @@ public sealed class AuthController : ControllerBase
     }
 
     public sealed record LogoutRequest(string RefreshToken);
+
+    [HttpPost("operator-logout")]
+    [AllowStockStaff]
+    public async Task<IActionResult> OperatorLogout([FromBody] LogoutRequest req, CancellationToken ct)
+    {
+        await _operatorRefreshTokens.RevokeSessionAsync(req.RefreshToken, ct);
+        return NoContent();
+    }
 
     [HttpPost("logout")]
     [Authorize(AuthenticationSchemes = "Bearer-Customer")]

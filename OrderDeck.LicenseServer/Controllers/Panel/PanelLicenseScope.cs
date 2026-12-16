@@ -1,19 +1,25 @@
+using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Services.Auth;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>
-/// Panel isteğindeki tenant müşterisinden aktif lisansı çözer.
-///
-/// <para>Repoda bu sorgu her controller'da özel bir metot olarak tekrarlanıyor
-/// (<c>PanelOperatorsController.ResolveLicenseAsync</c> vb.). Bu iş üç yeni
-/// controller getiriyor; aynı gövdeyi üç kez daha kopyalamak yerine buraya
-/// alındı. <b>Mevcut controller'lar bilinçli olarak ellenmiyor</b> — bu iş
-/// etiket altyapısı, genel bir yeniden düzenleme değil.</para>
+/// Sahip için ilk aktif lisansı, operatör için bu istekte doğrulanan lisansı seçer.
 /// </summary>
 internal static class PanelLicenseScope
 {
+    public static Task<Guid?> ResolveAsync(
+        LicenseDbContext db, ClaimsPrincipal user, CancellationToken ct)
+    {
+        if (!user.IsOperator())
+            return ResolveAsync(db, user.GetTenantCustomerId(), ct);
+
+        var license = user.FindFirstValue(TenantClaims.ValidatedOperatorLicenseId);
+        return Task.FromResult<Guid?>(Guid.TryParse(license, out var id) ? id : null);
+    }
+
     /// <summary>Tipik kullanımda müşterinin tek lisansı var; birden fazlaysa
     /// ilk aktif olan seçilir.</summary>
     public static Task<Guid?> ResolveAsync(

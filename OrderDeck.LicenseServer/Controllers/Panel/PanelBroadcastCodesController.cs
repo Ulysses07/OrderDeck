@@ -373,13 +373,5 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     }
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
-    {
-        var customerId = User.GetTenantCustomerId();
-        var now = DateTimeOffset.UtcNow;
-        return _db.Licenses
-            .Where(l => l.CustomerId == customerId && l.RevokedAt == null && l.ExpiresAt > now)
-            .OrderBy(l => l.IssuedAt)
-            .Select(l => (Guid?)l.Id)
-            .FirstOrDefaultAsync(ct);
-    }
+        => PanelLicenseScope.ResolveAsync(_db, User, ct);
 }

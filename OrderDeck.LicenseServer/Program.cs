@@ -653,6 +653,7 @@ public class Program
                     ValidateLifetime = true,
                     ClockSkew = TimeSpan.FromSeconds(30)
                 };
+                o.Events = new JwtBearerEvents { OnTokenValidated = ValidateOperatorAsync };
             });
 
         builder.Services.AddOptions<JwtBearerOptions>("Bearer-Admin")
@@ -1643,6 +1644,50 @@ public class Program
                 "`chown -R 1654:1654 /opt/orderdeck/keys` çalıştırılmalı " +
                 "(bkz. deploy/README.md, denetim O-11).", ex);
         }
+    }
+
+    private static async Task ValidateOperatorAsync(TokenValidatedContext context)
+    {
+        var user = context.Principal!;
+        var op = user.FindFirstValue(TenantClaims.OperatorId);
+        var role = user.GetOperatorRole();
+        if (!user.IsOperator())
+        {
+            // Eksik veya tutarsız operatör kimliği sahip yoluna düşmesin.
+            if (op is not null || role is not null)
+                context.Fail("invalid-operator");
+            return;
+        }
+
+        var sub = user.FindFirstValue(TenantClaims.Sub) ?? user.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(op, out var operatorId)
+            || !Guid.TryParse(sub, out var subject) || subject != operatorId
+            || !Guid.TryParse(user.FindFirstValue(TenantClaims.TenantCustomerId), out var customerId)
+            || user.FindFirst(TenantClaims.ValidatedOperatorLicenseId) is not null)
+        {
+            context.Fail("invalid-operator");
+            return;
+        }
+
+        var db = context.HttpContext.RequestServices.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var current = await db.OperatorUsers
+            .Where(o => o.Id == operatorId && o.RevokedAt == null
+                && o.License.CustomerId == customerId && o.License.RevokedAt == null
+                && o.License.ExpiresAt > now)
+            .Select(o => new { o.LicenseId, o.Role })
+            .SingleOrDefaultAsync(context.HttpContext.RequestAborted);
+
+        // Rolsüz eski erişim yalnız hâlâ staff olan operatör için geçerli.
+        if (current is null || !OperatorRoles.IsAssignable(current.Role)
+            || current.Role != (role ?? OperatorRoles.Staff))
+        {
+            context.Fail("operator-token-revoked");
+            return;
+        }
+
+        var identity = (ClaimsIdentity)user.Identity!;
+        identity.AddClaim(new Claim(TenantClaims.ValidatedOperatorLicenseId, current.LicenseId.ToString()));
     }
 
     private static async Task SeedAdminAsync(LicenseDbContext db, IConfiguration cfg)

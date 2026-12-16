@@ -316,11 +316,6 @@ public sealed class PanelStockController : ControllerBase
         return lockCode;
     }
 
-    /// <summary>
-    /// Müşterinin aktif lisansı. Gövde <see cref="PanelLicenseScope"/> ile
-    /// birebir aynıydı; kopya bırakılırsa iki tanım zamanla ayrışır ve stok
-    /// ekranı kardeşlerinden farklı bir lisans seçmeye başlar.
-    /// </summary>
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
-        => PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
+        => PanelLicenseScope.ResolveAsync(_db, User, ct);
 }

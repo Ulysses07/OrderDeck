@@ -88,7 +88,7 @@ public sealed class OperatorRefreshTokenService(LicenseDbContext db, IOptions<Jw
                 .SingleOrDefaultAsync(o => o.Id == session.OperatorId && o.RevokedAt == null
                     && o.LicenseId == session.LicenseId && o.License.CustomerId == session.CustomerId
                     && o.License.RevokedAt == null && o.License.ExpiresAt > now, ct);
-            if (op is null) return null;
+            if (op is null || !OperatorRoles.IsAssignable(op.Role)) return null;
 
             var entry = db.OperatorRefreshTokens.Local.FindEntry(hash) ?? db.OperatorRefreshTokens.Attach(token);
             entry.Entity.ConsumedAt = now;
