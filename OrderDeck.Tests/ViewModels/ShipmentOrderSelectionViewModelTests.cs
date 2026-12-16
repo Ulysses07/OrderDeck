@@ -158,6 +158,27 @@ public class ShipmentOrderSelectionViewModelTests
     }
 
     [Fact]
+    public void Baglamadan_kapat_on_isaretli_ve_elle_secilen_siparisleri_atamaz()
+    {
+        var stream = Stream();
+        var order = Order(stream, 100m);
+        var paid = Order(stream, 50m) with { PaidRequest = true };
+        var vm = new ShipmentOrderSelectionViewModel(
+            new(7, 100m, new(null, null, false), [stream], [order, paid], new("request", [order.Id])),
+            [Normal], Normal with { Label = "Normal (bağlamadan kapat)" });
+
+        Assert.False(vm.TryCloseWithoutAttach());
+        Assert.Null(vm.Result);
+        var group = Assert.Single(vm.Groups);
+        Assert.True(Assert.Single(group.Products).IsSelected);
+        Assert.Single(group.PaidRequests).IsSelected = true;
+        Assert.Single(group.Products).IsSelected = false;
+        Assert.False(vm.TryCloseWithoutAttach());
+        Assert.True(vm.TrySubmit(Normal));
+        Assert.Equal(paid.Id, Assert.Single(vm.Result!.Orders).Id);
+    }
+
+    [Fact]
     public void Baglamadan_kapat_ayri_bos_sonuctur_ve_secenek_yokken_kapali()
     {
         var stream = Stream();

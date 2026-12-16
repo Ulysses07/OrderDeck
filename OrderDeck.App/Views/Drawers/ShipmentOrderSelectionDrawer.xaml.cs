@@ -15,7 +15,6 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
     private readonly HashSet<TextBlock> _pendingWarnings = [];
     private ShipmentOrderSelectionViewModel _viewModel;
     private TaskCompletionSource? _submitted;
-    private bool _lockWhileSending;
 
     internal ShipmentOrderSelectionDrawer(Drawer drawer, ShipmentOrderSelectionViewModel viewModel,
         Action<AutomationPeer, AutomationEvents>? raiseAutomationEvent = null)
@@ -77,7 +76,7 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
     // Aynı çekmece birden çok açık onay alabilir. Her onay yalnız o anda görünen
     // listenin sonucunu verir. Bayat yanıtta eski sonuç ve işaretler taşınmaz.
-    internal sealed class Session(IDrawerService drawers, Action<Drawer?> setActive, bool lockWhileSending = true) : IDisposable
+    internal sealed class Session(IDrawerService drawers, Action<Drawer?> setActive) : IDisposable
     {
         private ShipmentOrderSelectionDrawer? _view;
         private Task<bool>? _closed;
@@ -102,11 +101,7 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
                 _closed = drawers.ShowAsync("Ödenen siparişleri seç", drawer =>
                 {
                     setActive(drawer);
-                    return _view = new ShipmentOrderSelectionDrawer(drawer, vm)
-                    {
-                        _submitted = submitted,
-                        _lockWhileSending = lockWhileSending,
-                    };
+                    return _view = new ShipmentOrderSelectionDrawer(drawer, vm) { _submitted = submitted };
                 });
             }
             else
@@ -146,10 +141,9 @@ public partial class ShipmentOrderSelectionDrawer : UserControl
 
     private void SetSending(bool sending)
     {
-        _drawer.CanClose = !sending || !_lockWhileSending;
-        SelectionBody.IsEnabled = _drawer.CanClose;
+        _drawer.CanClose = !sending;
+        SelectionBody.IsEnabled = !sending;
         OrderScroll.IsEnabled = !sending;
-        CloseWithoutAttachButton.IsEnabled = !sending;
         SavingNotice.Visibility = sending ? Visibility.Visible : Visibility.Collapsed;
     }
 

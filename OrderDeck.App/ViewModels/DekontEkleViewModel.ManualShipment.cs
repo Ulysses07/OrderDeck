@@ -39,7 +39,7 @@ public sealed partial class DekontEkleViewModel
     internal int FormRevision => Volatile.Read(ref _formRevision);
     internal IPageService? ManualShipmentPages { get; set; }
     internal Drawer? ManualShipmentOwner { get; set; }
-    internal Action? ManualShipmentCompleted { get; set; }
+    internal Action<bool>? ManualShipmentCompleted { get; set; }
 
     partial void OnIsSavingChanged(bool value)
     {
@@ -50,10 +50,12 @@ public sealed partial class DekontEkleViewModel
         _completedSaveInputRevision = value || silentCancel ? null : Volatile.Read(ref _inputRevision);
         // Kaydetme sonucu kesinleştikten sonra kilidi kaldır ve bildirimi bir kez teslim et.
         if (value || !_manualShipmentResultPending) return;
+        var normalAttached = _submittedDirective == ShipmentDirective.Normal
+            && ErrorMessage is null && ShipmentWarning is null;
         _manualShipmentResultPending = false;
         _submittedDirective = null;
         OnPropertyChanged(nameof(CanEdit));
-        ManualShipmentCompleted?.Invoke();
+        ManualShipmentCompleted?.Invoke(normalAttached);
     }
 
     public bool ShowLocalAttachWarning => _shownManualMode?.IsModeOn == false;
@@ -176,8 +178,7 @@ public sealed partial class DekontEkleViewModel
                 directive = chosen;
             }
 
-            using (var selector = new ShipmentOrderSelectionDrawer.Session(drawers, drawer => _manualShipmentDrawer = drawer,
-                       lockWhileSending: directive != ShipmentDirective.Normal))
+            using (var selector = new ShipmentOrderSelectionDrawer.Session(drawers, drawer => _manualShipmentDrawer = drawer))
             {
                 // Yönerge açıkken veya önceki seçim gönderilirken siparişler değişmiş olabilir.
                 var reload = shortage is not null;

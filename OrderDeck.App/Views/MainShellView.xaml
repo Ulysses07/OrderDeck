@@ -21,20 +21,42 @@
         <Grid Grid.Column="1" MaxWidth="{StaticResource OD.Layout.ContentMaxWidth}">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>   <!-- üst bar -->
-                <RowDefinition Height="Auto"/>   <!-- şeritler -->
-                <RowDefinition Height="*"/>      <!-- sohbet | sağ sütun -->
+                <RowDefinition Height="*"/>      <!-- şeritler, sohbet ve sağ sütun -->
             </Grid.RowDefinitions>
 
             <shell:ShellTopBar  Grid.Row="0"/>
-            <shell:ShellBanners Grid.Row="1" Margin="{StaticResource OD.Pad.4}"/>
 
-            <Grid Grid.Row="2" Margin="{StaticResource OD.Pad.4}">
+            <Grid Grid.Row="1" Margin="{StaticResource OD.Pad.4}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <shell:ChatPanel Grid.Column="0"/>
+                <!-- Kısa pencerede bağlama sonucu ve uyarılar sohbetin üstünde kalır.
+                     Sağ sütun iki satırı da kullanır, kuyruk ilk satırını kaybetmez. -->
+                <shell:ShellBanners x:Name="Banners" Margin="{StaticResource OD.Pad.Bottom7}">
+                    <shell:ShellBanners.Style>
+                        <Style TargetType="shell:ShellBanners">
+                            <Setter Property="Grid.ColumnSpan" Value="2"/>
+                            <Style.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding IsShort}" Value="True"/>
+                                        <Condition Binding="{Binding ManualShipmentSuccess,
+                                                            Converter={StaticResource NullToCollapsedConverter}}" Value="Visible"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Grid.ColumnSpan" Value="1"/>
+                                </MultiDataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </shell:ShellBanners.Style>
+                </shell:ShellBanners>
+
+                <shell:ChatPanel Grid.Row="1" Grid.Column="0"/>
 
                 <!-- Sağ sütun sabit genişlik: sohbetin genişliği ekran
                      daralınca değişmesin (spec §6 — feda edilen kuyruk).
@@ -43,6 +65,17 @@
                      yüksekliği kazandı hem de sütun genişleyince daraldı. -->
                 <Grid Grid.Column="1" Width="{StaticResource OD.Layout.RightWidth}"
                       Margin="{StaticResource OD.Pad.4}">
+                    <Grid.Style>
+                        <Style TargetType="Grid">
+                            <Setter Property="Grid.Row" Value="1"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ElementName=Banners, Path=(Grid.ColumnSpan)}" Value="1">
+                                    <Setter Property="Grid.Row" Value="0"/>
+                                    <Setter Property="Grid.RowSpan" Value="2"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
                     <Grid.RowDefinitions>
                         <!-- Çekmecenin örttüğü alan. Üst satırın "*" olması
                              şart: yuva Auto olduğu için artan yer buraya
@@ -104,12 +137,12 @@
                 </Grid>
             </Grid>
 
-            <!-- Sayfa katmanı (Faz 3): satır 1-2'yi örter, ÜST BAR AÇIKTA
+            <!-- Sayfa katmanı (Faz 3): şeritleri ve çalışma alanını örter, ÜST BAR AÇIKTA
                  KALIR. Sayfadayken de yayın başlatılıp bitirilebilsin diye —
                  bugünkü modal pencerenin kaybettirdiği şey buydu.
                  Kardeşlerinden SONRA yazılı olması z-düzenini veriyor
                  (DrawerHost'ta da kullanılan kalıp). -->
-            <shell:PageHost Grid.Row="1" Grid.RowSpan="2"/>
+            <shell:PageHost Grid.Row="1"/>
         </Grid>
     </Grid>
 </UserControl>

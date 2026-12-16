@@ -1,7 +1,7 @@
 <UserControl x:Class="OrderDeck.App.Views.Shell.ShellBanners"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- İki satır: üstte geçici şeritler, altta kalıcı band. Şerit zeminleri yarı
+    <!-- Geçici şeritler, kalıcı band ve bağlama sonucu ayrı satırlarda. Şerit zeminleri yarı
          saydam (AmberTint ≈ %8): aynı hücrede üst üste binen iki şeridin metni
          aynı satıra çizilir, ikisi de okunmaz. Band yayının geri kalanı boyunca
          durduğu için geçici şeritlerle aynı hücreyi paylaşmaz. -->
@@ -9,6 +9,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>   <!-- geçici şeritler -->
             <RowDefinition Height="Auto"/>   <!-- kalıcı band -->
+            <RowDefinition Height="Auto"/>   <!-- Elle gir bağlama sonucu -->
         </Grid.RowDefinitions>
 
         <!-- Dokuz geçici şerit aynı hücreyi paylaşır; z-sırası: sunucu → lisans →
@@ -284,6 +285,18 @@
                        FontWeight="SemiBold"
                        Margin="{StaticResource OD.Pad.4}"
                        VerticalAlignment="Center" TextWrapping="Wrap"/>
+        </Border>
+
+        <Border Grid.Row="2" CornerRadius="{StaticResource OD.Radius.Md}"
+                Background="{StaticResource OD.Brush.InfoTint}" BorderThickness="1"
+                BorderBrush="{StaticResource OD.Brush.InfoTintBorder}"
+                Visibility="{Binding ManualShipmentSuccess, Converter={StaticResource NullToCollapsedConverter}, FallbackValue=Collapsed}">
+            <DockPanel Margin="{StaticResource OD.Pad.3}">
+                <Button DockPanel.Dock="Right" Content="Tamam" Style="{StaticResource OD.Button.Ghost}"
+                        Command="{Binding DismissManualShipmentSuccessCommand}"/>
+                <TextBlock Text="{Binding ManualShipmentSuccess}" Foreground="{StaticResource OD.Brush.Text}"
+                           FontWeight="SemiBold" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
         </Border>
     </Grid>
 </UserControl>

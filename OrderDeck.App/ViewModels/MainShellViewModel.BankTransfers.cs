@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services;
 using OrderDeck.App.Services.Drawers;
@@ -27,6 +28,11 @@ public sealed partial class MainShellViewModel
     private long _pendingBankPaymentCount;
 
     public bool HasPendingBankPayments => PendingBankPaymentCount > 0;
+
+    [ObservableProperty] private string? _manualShipmentSuccess;
+
+    [RelayCommand]
+    private void DismissManualShipmentSuccess() => ManualShipmentSuccess = null;
 
     public string GelenOdemelerTooltip => HasPendingBankPayments
         ? $"{DekontEkleViewModel.DrawerTitle} ({PendingBankPaymentCount})"
@@ -111,14 +117,17 @@ public sealed partial class MainShellViewModel
     {
         if (_drawers is null || _gelenOdemelerFactory is null || _disposed) return;
 
+        // Sayfa şeritleri örtüyorsa önceki sonuç henüz okunamadı.
+        if (_pages?.CurrentKey is null) ManualShipmentSuccess = null;
         var vm = _gelenOdemelerFactory();
         // Kısmi sonucu formun kapanmasını beklemeden göster. Satır içi hata
         // yalnız operatör o anda Elle gir formunu görebiliyorsa orada kalır.
         string? reportedWarning = null;
         vm.ManualEntry.ManualShipmentPages = _pages;
-        vm.ManualEntry.ManualShipmentCompleted = () =>
+        vm.ManualEntry.ManualShipmentCompleted = normalAttached =>
         {
             if (_disposed) return;
+            if (normalAttached) ManualShipmentSuccess = "Siparişler bağlandı.";
             reportedWarning = vm.ManualEntry.ShipmentWarning;
             var formOpen = _openGelenOdemeler == vm;
             var formVisible = formOpen && _gelenOdemelerDrawer is { IsTop: true }

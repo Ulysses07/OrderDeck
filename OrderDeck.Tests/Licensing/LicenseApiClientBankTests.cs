@@ -612,6 +612,161 @@ public sealed class LicenseApiClientBankTests
     }
 
     [Theory]
+    [InlineData("revoked", LicenseStatus.Revoked, false)]
+    [InlineData("expired", LicenseStatus.ExpiredOnline, false)]
+    [InlineData("revoked", LicenseStatus.Revoked, true)]
+    [InlineData("expired", LicenseStatus.ExpiredOnline, true)]
+    public async Task Gecici_yenileme_hatasi_son_kesin_lisans_reddini_yazima_acmaz(
+        string refusal, LicenseStatus expected, bool alreadyInFlight)
+    {
+        var initial = NewAuth() with { RefreshToken = NewToken() };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? status = "Active";
+        using var auth = new AuthFixture(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/licenses/activate" => Task.FromResult(FakeHttpMessageHandler.Json(201,
+                $$"""{"activationId":"{{Guid.NewGuid()}}","expiresAt":null}""")),
+            "/api/v1/licenses/validate" => Task.FromResult(status is null
+                ? FakeHttpMessageHandler.Empty(401)
+                : FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new { status }))),
+            "/api/v1/auth/refresh" => WaitForRefresh(),
+            _ => throw new InvalidOperationException()
+        });
+        auth.Seed(initial);
+        await auth.License.ActivateAsync(NewToken(), machineName: null);
+        Assert.Equal(LicenseStatus.Active, auth.License.CurrentStatus);
+        var generation = auth.License.GetAuthSnapshot().Generation;
+
+        if (!alreadyInFlight) await RejectLicenseAsync();
+        status = null;
+        var pending = auth.License.RefreshAsync();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (alreadyInFlight) await RejectLicenseAsync();
+        }
+        finally { refresh.SetException(new TaskCanceledException()); }
+        await pending;
+
+        Assert.False(auth.License.CurrentStatus.IsWritable());
+        Assert.Equal(expected, auth.License.CurrentStatus);
+        Assert.Equal(initial, auth.License.CurrentAuth);
+        Assert.Equal(initial, auth.Store.Load());
+        Assert.Equal(generation, auth.License.GetAuthSnapshot().Generation);
+
+        async Task RejectLicenseAsync()
+        {
+            status = refusal;
+            await auth.License.RefreshAsync();
+            Assert.Equal(expected, auth.License.CurrentStatus);
+        }
+
+        Task<HttpResponseMessage> WaitForRefresh()
+        {
+            started.TrySetResult();
+            return refresh.Task;
+        }
+    }
+
+    [Fact]
+    public async Task Yenileme_belirteci_olmayan_oturum_401_sonrasi_tekrar_gondermeden_kapanir()
+    {
+        var initial = NewAuth();
+        var validations = 0;
+        using var auth = new AuthFixture(request => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/licenses/activate" => FakeHttpMessageHandler.Json(201,
+                $$"""{"activationId":"{{Guid.NewGuid()}}","expiresAt":null}"""),
+            "/api/v1/licenses/validate" => ++validations == 1
+                ? FakeHttpMessageHandler.Json(200, """{"status":"Active"}""")
+                : FakeHttpMessageHandler.Empty(401),
+            _ => throw new InvalidOperationException()
+        }));
+        Assert.Null(initial.RefreshToken);
+        auth.Seed(initial);
+        await auth.License.ActivateAsync(NewToken(), machineName: null);
+        Assert.Equal(LicenseStatus.Active, auth.License.CurrentStatus);
+
+        await auth.License.RefreshAsync();
+
+        Assert.Equal(LicenseStatus.NoLicense, auth.License.CurrentStatus);
+        Assert.Null(auth.License.CurrentAuth);
+        Assert.Null(auth.Store.Load());
+        Assert.Null(auth.SharedToken);
+        Assert.Equal(2, validations);
+        Assert.DoesNotContain(auth.General.Requests, r => r.RequestUri!.AbsolutePath == "/api/v1/auth/refresh");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Validate_suresi_dolmamis_belirteci_yeniler_ayni_belirtecle_oturumu_silmez(bool sameToken)
+    {
+        var initial = RefreshableAuth() with { TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1) };
+        var refreshed = initial with { Token = sameToken ? initial.Token : NewToken(), RefreshToken = NewToken() };
+        var validations = 0;
+        using var auth = new AuthFixture(request => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/licenses/activate" => FakeHttpMessageHandler.Json(201,
+                $$"""{"activationId":"{{Guid.NewGuid()}}","expiresAt":null}"""),
+            "/api/v1/licenses/validate" => ++validations == 1 || request.Headers.Authorization?.Parameter != initial.Token
+                ? FakeHttpMessageHandler.Json(200, """{"status":"Active"}""")
+                : FakeHttpMessageHandler.Empty(401),
+            "/api/v1/auth/refresh" => AuthResponse(refreshed),
+            _ => throw new InvalidOperationException()
+        }));
+        auth.Seed(initial);
+        await auth.License.ActivateAsync(NewToken(), machineName: null);
+        var generation = auth.License.GetAuthSnapshot().Generation;
+
+        await auth.License.RefreshAsync();
+
+        Assert.Single(auth.General.Requests, r => r.RequestUri!.AbsolutePath == "/api/v1/auth/refresh");
+        Assert.Equal(sameToken ? new[] { initial.Token } : new[] { initial.Token, refreshed.Token },
+            auth.General.Requests.Where(r => r.RequestUri!.AbsolutePath == "/api/v1/licenses/validate")
+                .Skip(1).Select(r => r.Headers.Authorization?.Parameter));
+        Assert.Equal(sameToken ? LicenseStatus.OfflineGrace : LicenseStatus.Active, auth.License.CurrentStatus);
+        Assert.Equal(refreshed, auth.License.CurrentAuth);
+        Assert.Equal(refreshed, auth.Store.Load());
+        Assert.Equal(refreshed.Token, auth.SharedToken);
+        Assert.Equal(generation, auth.License.GetAuthSnapshot().Generation);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Validate_yalniz_yeni_belirtecle_tekrar_dener_ve_ikinci_401i_bildirir(
+        bool refreshReturnedToken, bool changed)
+    {
+        var initial = NewAuth() with { RefreshToken = NewToken() };
+        using var fixture = new Fixture(_ => throw new InvalidOperationException(),
+            general: (_, _) => Task.FromResult(FakeHttpMessageHandler.Empty(401))) { Auth = initial };
+        var refreshed = initial with { Token = changed ? NewToken() : initial.Token };
+        fixture.Client.OnSessionUnauthorized = (generation, token, _) =>
+        {
+            Assert.Equal(fixture.Generation, generation);
+            Assert.Equal(initial.Token, token);
+            if (refreshReturnedToken) fixture.Auth = refreshed;
+            return Task.FromResult(refreshReturnedToken ? refreshed.Token : null);
+        };
+
+        // Diskte oturum açmadan doğrulamanın kendi 401 sözleşmesini sına.
+        var validate = typeof(LicenseApiClient).GetMethod("ValidateSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Func<(AuthRecord?, long)> snapshot = () => (fixture.Auth, fixture.Generation);
+        var request = new ValidateRequest(NewToken(), NewToken());
+        var validation = (Task<(ValidateResponse? Response, string? RejectedToken)>)validate.Invoke(fixture.Client,
+            [request, initial, fixture.Generation, snapshot, CancellationToken.None])!;
+        if (changed)
+            Assert.Equal(refreshed.Token, (await validation).RejectedToken);
+        else
+            await Assert.ThrowsAsync<LicenseApiNetworkException>(() => validation);
+        Assert.Equal(changed ? new[] { initial.Token, refreshed.Token } : new[] { initial.Token },
+            fixture.General.Requests.Select(r => r.Headers.Authorization?.Parameter));
+    }
+
+    [Theory]
     [InlineData("none")]
     [InlineData("login")]
     [InlineData("rotation")]

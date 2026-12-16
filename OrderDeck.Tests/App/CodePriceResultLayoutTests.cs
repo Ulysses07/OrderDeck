@@ -116,6 +116,53 @@ public class CodePriceResultLayoutTests
     }
 
     [Theory]
+    [InlineData(960, 720, false)]
+    [InlineData(960, 720, true)]
+    [InlineData(1366, 768, false)]
+    [InlineData(1366, 768, true)]
+    public void Baglama_basarisinda_kuyrugun_asgari_alani_ve_ilk_satiri_korunur(
+        double width, double height, bool salesWarning)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var h = MainShellTestHarness.Build(licensed: false);
+            h.Vm.ActiveCode = "A1";
+            h.Vm.ActivePriceText = "250";
+            h.Vm.AddChatToQueueAsync(MainShellTestHarness.ChatVm($"@{Guid.NewGuid():N}", "A1 aldım"))
+                .GetAwaiter().GetResult();
+            h.Vm.ProductCard.IsUnknown.Should().BeTrue();
+            h.Vm.PriceSourceText.Should().NotBeNullOrEmpty();
+            h.Vm.ManualShipmentSuccess = "Siparişler bağlandı.";
+            if (salesWarning) h.Vm.ShowSalesNotice([], ["Satış değişikliği uygulanamadı."]);
+
+            var shell = new MainShellView { DataContext = h.Vm };
+            Layout(shell, width, height);
+            Find<PageHost>(shell).DataContext = new OrderDeck.App.Services.Pages.PageStack();
+            Find<DrawerHost>(shell).DataContext = new OrderDeck.App.Services.Drawers.DrawerStack();
+            Layout(shell, width, height);
+
+            var banners = Find<ShellBanners>(shell);
+            var success = Find<Button>(banners, b => b.Command == h.Vm.DismissManualShipmentSuccessCommand);
+            IsClickable(shell, success).Should().BeTrue();
+            if (salesWarning)
+            {
+                var warning = Find<Button>(banners, b => b.Command == h.Vm.DismissSalesPushWarningCommand);
+                IsClickable(shell, warning).Should().BeTrue();
+                Bounds(warning, shell).IntersectsWith(Bounds(success, shell)).Should().BeFalse();
+            }
+
+            var queue = Find<PrintQueuePanel>(shell);
+            var list = Find<ListBox>(queue, l => l.Name == "QueueList");
+            list.MinHeight.Should().Be(64);
+            queue.ActualHeight.Should().BeGreaterThanOrEqualTo(queue.ReservedHeight);
+            var first = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+            Bounds(first, shell).Bottom.Should().BeLessThanOrEqualTo(Bounds(queue, shell).Bottom);
+            IsClickable(shell, first).Should().BeTrue();
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Theory]
     [InlineData(1440, 900)]    // açılış boyu
     [InlineData(1920, 1040)]   // tam ekran
     public void Result_leaves_the_queue_a_row_and_keeps_close_reachable(double width, double height)

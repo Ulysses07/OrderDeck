@@ -213,7 +213,18 @@
                 <WrapPanel Margin="{StaticResource OD.Pad.Top3}">
                     <Button x:Name="CloseWithoutAttachButton" Content="{Binding CloseWithoutAttach.Label}"
                             Visibility="{Binding CloseWithoutAttach, Converter={StaticResource NullToCollapsedConverter}}"
-                            Margin="0,0,8,0" Style="{StaticResource OD.Button.Secondary}" Click="CloseWithoutAttach_OnClick"/>
+                            Margin="0,0,8,0" ToolTipService.ShowOnDisabled="True" Click="CloseWithoutAttach_OnClick">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource OD.Button.Secondary}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasSelection}" Value="True">
+                                        <Setter Property="IsEnabled" Value="False"/>
+                                        <Setter Property="ToolTip" Value="Önce işaretleri kaldırın."/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                    </Button>
                     <Button x:Name="CancelButton" Content="Vazgeç" Style="{StaticResource OD.Button.Ghost}"
                             Click="Cancel_OnClick"/>
                 </WrapPanel>

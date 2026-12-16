@@ -206,7 +206,7 @@ public sealed class ManualShipmentDrawerFlowTests
             {
                 Click(flow.Attach);
                 Assert.True(WpfWait.Until(() => reply.Arrived.IsCompleted));
-                Assert.True(flow.Stack.CloseTop());
+                flow.ForceCloseSelector();
                 flow.Payments.SelectedTabIndex = 0;
                 Assert.True(flow.Payments.IsHavalelerActive);
                 if (change != "aynı")
@@ -280,7 +280,7 @@ public sealed class ManualShipmentDrawerFlowTests
                 }
                 else
                 {
-                    Assert.True(flow.Stack.CloseTop());
+                    flow.ForceCloseSelector();
                     if (action == "düzenleme") vm.AmountText = "211";
                     else
                     {
@@ -331,10 +331,14 @@ public sealed class ManualShipmentDrawerFlowTests
         }, withParent: action == "kapanış");
 
     [Theory]
-    [InlineData("Esc")]
-    [InlineData("Kapat")]
-    [InlineData("Vazgeç")]
-    public Task Yonergesiz_baglamada_seciciden_cikilir_ikinci_gonderim_yapilmaz(string exit) =>
+    [InlineData("Esc", false)]
+    [InlineData("Kapat", false)]
+    [InlineData("Vazgeç", false)]
+    [InlineData("Esc", true)]
+    [InlineData("Kapat", true)]
+    [InlineData("Vazgeç", true)]
+    public Task Yonergesiz_baglamada_secici_kilitlenir_zorunlu_kapanista_ikinci_gonderim_yapilmaz(
+        string exit, bool heartbeat) =>
         WithSelection(flow =>
         {
             var vm = flow.Payments.ManualEntry;
@@ -347,17 +351,28 @@ public sealed class ManualShipmentDrawerFlowTests
                 Assert.True(WpfWait.Until(() => reply.Arrived.IsCompleted));
                 ThemeTestHost.Pump();
                 Assert.True(vm.IsSaving);
-                Assert.True(flow.Selector.CanClose);
+                Assert.False(flow.Selector.CanClose);
                 Assert.True(flow.Owner.CanClose);
                 Assert.False(attach.IsEnabled);
                 Assert.False(Assert.IsType<Button>(flow.Selection.FindName("CloseWithoutAttachButton")).IsEnabled);
+                var cancel = Assert.IsType<Button>(flow.Selection.FindName("CancelButton"));
+                var close = Assert.Single(VisualChildren<Button>(flow.Host),
+                    b => Equals(b.ToolTip, "Kapat (ESC)") && b.DataContext == flow.Selector);
+                Assert.False(cancel.IsEnabled);
+                Assert.False(close.IsEnabled);
                 attach.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, attach));
                 if (exit == "Esc") Assert.True(flow.Stack.CloseTop());
-                else if (exit == "Kapat")
-                    Click(Assert.Single(VisualChildren<Button>(flow.Host),
-                        b => Equals(b.ToolTip, "Kapat (ESC)") && b.IsEnabled));
-                else Click(Assert.IsType<Button>(flow.Selection.FindName("CancelButton")));
+                else
+                {
+                    var button = exit == "Kapat" ? close : cancel;
+                    button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, button));
+                }
+                Assert.Same(flow.Selector, flow.Stack.Top);
+                Assert.False(flow.Selector.Completion.IsCompleted);
+                Assert.False(flow.Owner.Completion.IsCompleted);
 
+                // Kullanıcı kapatamaz. Kabuk seçiciyi zorunlu kapatırsa eski komut yine tek kalır.
+                flow.ForceCloseSelector();
                 ThemeTestHost.Pump();
                 Assert.Same(flow.Owner, flow.Stack.Top);
                 Assert.True(FindButton(flow.Form, "İptal").IsEnabled);
@@ -386,7 +401,95 @@ public sealed class ManualShipmentDrawerFlowTests
                 Assert.True(flow.Stack.CloseTop());
             }
             Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
-        });
+        }, heartbeat: heartbeat);
+
+    [Fact]
+    public Task Sayfa_arkasinda_tamamlanan_baglama_yeni_form_acilinca_kaybolmaz() =>
+        WithSelection(flow =>
+        {
+            var pages = flow.Shell.Pages!;
+            var banners = new ShellBanners { DataContext = flow.Shell };
+            var page = new PageHost { DataContext = pages };
+            var layers = new Grid { Children = { banners, page } };
+            var window = WpfWait.OffScreenWindow(layers, 900, 720);
+            try
+            {
+                var reply = flow.Bed.Server.Hold(FakeSalesServer.SalesCommands);
+                try
+                {
+                    Click(flow.Attach);
+                    Assert.True(WpfWait.Until(() => reply.Arrived.IsCompleted));
+                    _ = pages.ShowAsync("history", "Yayın Geçmişi", _ => new Grid());
+                    ThemeTestHost.Pump();
+                }
+                finally { reply.Release(); }
+
+                Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+                window.UpdateLayout();
+                var message = Assert.Single(VisualChildren<TextBlock>(banners),
+                    t => t.IsVisible && t.Text == "Siparişler bağlandı.");
+                DependencyObject HitMessage() => (DependencyObject)layers.InputHitTest(message.TranslatePoint(
+                    new Point(message.ActualWidth / 2, message.ActualHeight / 2), layers));
+                Assert.True(page.IsAncestorOf(HitMessage()));
+
+                var reopened = flow.Shell.OpenDekontEkleCommand.ExecuteAsync(null);
+                Assert.IsType<GelenOdemelerDrawer>(flow.Stack.Top!.Content);
+                Assert.Equal("history", pages.CurrentKey);
+                Assert.True(pages.Back());
+                ThemeTestHost.Pump();
+                window.UpdateLayout();
+                Assert.True(message.IsVisible);
+                Assert.True(banners.IsAncestorOf(HitMessage()));
+                Assert.True(flow.Stack.CloseTop());
+                Assert.True(WpfWait.Until(() => reopened.IsCompletedSuccessfully));
+            }
+            finally { window.Close(); }
+        }, heartbeat: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Yonergesiz_baglamada_basari_kabukta_belirsiz_sonuc_formda_gorunur(bool loseReply) =>
+        WithSelection(flow =>
+        {
+            var server = flow.Bed.Server;
+            var banners = new ShellBanners { DataContext = flow.Shell };
+            var window = WpfWait.OffScreenWindow(banners, 900, 200);
+            try
+            {
+                if (loseReply) server.LoseNextResponse(FakeSalesServer.Commands);
+                Click(flow.Attach);
+                Assert.True(WpfWait.Until(() => !flow.Payments.ManualEntry.IsSaving));
+                ThemeTestHost.Pump();
+                Assert.Equal(SalesCommandKinds.AttachShipment, Assert.Single(server.CommandCalls).Command.Kind);
+                Assert.NotNull(server.Order(flow.Order)!.Row.ShipmentId);
+                Assert.Null(flow.Shell.SalesPushWarning);
+                var success = VisualChildren<TextBlock>(banners)
+                    .Where(t => t.IsVisible && t.Text == "Siparişler bağlandı.").ToArray();
+                if (loseReply)
+                {
+                    Assert.Empty(success);
+                    Assert.Same(flow.Owner, Assert.Single(flow.Stack.Items));
+                    var error = Assert.IsType<TextBlock>(flow.Form.FindName("SaveError"));
+                    Assert.True(error.IsVisible);
+                    Assert.Equal(UnconfirmedWarning, error.Text);
+                    Assert.True(flow.Stack.CloseTop());
+                }
+                else
+                {
+                    Assert.True(flow.Owner.Completion.IsCompletedSuccessfully);
+                    Assert.True(flow.Owner.Completion.Result);
+                    Assert.Empty(flow.Stack.Items);
+                    var message = Assert.Single(success);
+                    var dismiss = Assert.Single(VisualChildren<Button>(banners),
+                        b => b.IsVisible && Equals(b.Content, "Tamam"));
+                    dismiss.Command.Execute(null);
+                    Assert.False(message.IsVisible);
+                }
+                Assert.True(WpfWait.Until(() => flow.Opening.IsCompletedSuccessfully));
+            }
+            finally { window.Close(); }
+        }, heartbeat: true);
 
     [Theory]
     [InlineData("Esc")]
@@ -516,11 +619,11 @@ public sealed class ManualShipmentDrawerFlowTests
             {
                 Click(flow.Attach);
                 Assert.True(WpfWait.Until(() => reply.Arrived.IsCompleted));
-                Assert.Equal(directive is null, flow.Selector.CanClose);
+                Assert.False(flow.Selector.CanClose);
                 Assert.Equal(directive is null, flow.Owner.CanClose);
                 if (directive is null)
                 {
-                    Assert.True(flow.Stack.CloseTop());
+                    flow.ForceCloseSelector();
                     flow.Payments.SelectedTabIndex = 0;
                     Assert.True(flow.Payments.IsHavalelerActive);
                     flow.State.Publish(flow.State.CurrentBankState);
@@ -1077,7 +1180,7 @@ public sealed class ManualShipmentDrawerFlowTests
                 flow.State.Publish(flow.State.CurrentBankState);
                 Assert.False(flow.ModeReads.FailNext);
                 Assert.False(flow.Selector.Completion.IsCompleted);
-                Assert.Equal(directive is null, flow.Selector.CanClose);
+                Assert.False(flow.Selector.CanClose);
             }
             finally { reply.Release(); }
 
@@ -1558,6 +1661,16 @@ public sealed class ManualShipmentDrawerFlowTests
         public GelenOdemelerViewModel Payments => (GelenOdemelerViewModel)View.DataContext;
         public ShipmentOrderSelectionDrawer Selection => Assert.IsType<ShipmentOrderSelectionDrawer>(Selector.Content);
         public Button Attach => Assert.Single(VisualChildren<Button>(Selection), b => Equals(b.Content, "Seçilenleri bağla"));
+
+        public void ForceCloseSelector()
+        {
+            Assert.Same(Selector, Stack.Top);
+            Assert.False(Selector.CanClose);
+            Selector.Finish(false);
+            Assert.True(Selector.Completion.IsCompletedSuccessfully);
+            Assert.False(Selector.Completion.Result);
+            Assert.Same(Owner, Stack.Top);
+        }
     }
 
     private static async Task WithSelection(Action<SelectionFlow> check, string? directive = null,
@@ -2039,6 +2152,8 @@ public sealed class ManualShipmentDrawerFlowTests
                 window.UpdateLayout();
                 Assert.Equal<bool?>(false, Assert.Single(VisualChildren<CheckBox>(selector)).IsChecked);
                 Assert.False(Attach().IsEnabled);
+                var close = Assert.IsType<Button>(selector.FindName("CloseWithoutAttachButton"));
+                Assert.True(close.IsEnabled);
                 Assert.Contains(VisualChildren<TextBlock>(selector),
                     text => text.IsVisible && text.Text == "Bilgi değişti, yenilendi");
                 Assert.Equal(reads + 2, bed.Server.SalesRequestCount); // Bağlama ve yeni aday kanıtı.
@@ -2051,6 +2166,7 @@ public sealed class ManualShipmentDrawerFlowTests
                 {
                     if (endpointMissing) bed.Server.EnqueueStatus(FakeSalesServer.Commands, 404);
                     Click(Assert.IsType<Button>(selector.FindName("SelectAllButton")));
+                    Assert.False(close.IsEnabled);
                     if (recipientPaysChanged)
                     {
                         Assert.Equal(0m, refreshed.ShippingFee);

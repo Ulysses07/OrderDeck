@@ -423,6 +423,48 @@ public class ShipmentOrderSelectionDrawerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void Baglamadan_kapat_yalniz_son_isaret_kaldirilinca_etkinlesir(bool bank)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var stream = new ShipmentSelectionStream(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
+            var orders = Enumerable.Range(1, 3).Select(n =>
+                new ShipmentSelectionOrder(Guid.NewGuid(), n, stream.Id, "tiktok", null, 100m)).ToArray();
+            var vm = new ShipmentOrderSelectionViewModel(
+                new(bank ? 1 : null, 300m, new(null, null, false), [stream], orders), [Attach],
+                bank ? Close with { Label = "Normal (bağlamadan kapat)" } : Close);
+            var stack = new DrawerStack();
+            var done = stack.ShowAsync("Kargo", drawer => ShipmentOrderSelectionDrawer.Create(drawer, vm));
+            var view = Assert.IsType<ShipmentOrderSelectionDrawer>(stack.Top!.Content);
+            Arrange(view, 400, 500);
+            var close = Find<Button>(view, "CloseWithoutAttachButton");
+            Assert.True(close.IsEnabled);
+
+            Click(Find<Button>(view, "SelectAllButton"));
+            Assert.False(close.IsEnabled);
+            Assert.True(ToolTipService.GetShowOnDisabled(close));
+            Assert.Equal("Önce işaretleri kaldırın.", close.ToolTip);
+            Click(close); // Kuyruktaki tıklama da seçimi atamaz.
+            Assert.False(done.IsCompleted);
+            Assert.True(vm.AreAllSelected);
+            var rows = Assert.Single(vm.Groups).Products;
+            rows[0].IsSelected = rows[1].IsSelected = false;
+            Assert.False(close.IsEnabled);
+            rows[2].IsSelected = false;
+            Assert.True(close.IsEnabled);
+            Assert.Null(close.ToolTip);
+            Click(close);
+            Assert.True(done.IsCompletedSuccessfully && done.Result);
+            Assert.True(vm.Result!.CloseWithoutAttach);
+            Assert.Empty(vm.Result.Orders);
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Baglamadan_kapat_vazgecten_farkli_sonuc_verir(bool closeWithoutAttach)
     {
         var error = ThemeTestHost.RunOnSta(() =>
