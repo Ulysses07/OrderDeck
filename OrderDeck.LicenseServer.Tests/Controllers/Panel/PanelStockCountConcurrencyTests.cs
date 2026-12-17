@@ -1,14 +1,16 @@
+using System.Data;
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
-using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -208,6 +210,39 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         (await BalanceAsync(s.LicenseId, s.ProductId, second)).Should().Be(3);
     }
 
+    [Fact]
+    public async Task SayimGoruntusu_YazimdanOnce_AyriBaglantidaTekOkumaIslemi()
+    {
+        var s = await SeedAsync();
+        var reads = new List<(DbTransaction Transaction, DbConnection Connection)>();
+        _gate.Observe = command =>
+        {
+            if (!command.CommandText.Contains("FROM [Products]", StringComparison.Ordinal)
+                && !command.CommandText.Contains("FROM [StockMovements]", StringComparison.Ordinal)
+                && !command.CommandText.Contains("FROM [Orders]", StringComparison.Ordinal)) return;
+            command.Transaction.Should().NotBeNull();
+            command.Transaction!.IsolationLevel.Should().Be(IsolationLevel.Serializable);
+            reads.Add((command.Transaction, command.Connection!));
+        };
+        var version = await VersionAsync(s);
+        reads.Should().HaveCount(3).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
+
+        reads.Clear();
+        var isCount = _gate.Hold;
+        _gate.Hold = db =>
+        {
+            if (!isCount(db)) return false;
+            reads.Should().HaveCount(3).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
+            reads[0].Connection.State.Should().Be(ConnectionState.Closed);
+            reads[0].Connection.Should().NotBeSameAs(db.Database.GetDbConnection());
+            // Kaydın ardından yalnız yanıt için yapılan bakiye okuması görüntünün dışında.
+            _gate.Observe = null;
+            return false;
+        };
+        (await CountAsync(s.Client, s.ProductId, s.VariantId, 2, version)).StatusCode.Should().Be(HttpStatusCode.Created);
+        _gate.Observe.Should().BeNull();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -217,8 +252,8 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         (await EntryAsync(s.Client, s.ProductId, s.VariantId, 10)).EnsureSuccessStatusCode();
         var version = await VersionAsync(s);
         (await BalanceAsync(s.LicenseId, s.ProductId, s.VariantId)).Should().Be(10);
-        // Satış doğrulanan bakiyeyi okuyan komuttan önce, ayrı istekte tamamlanır.
-        _gate.BeforeBalance = async () =>
+        // Satış, görüntünün ilk sipariş okumasından önce ayrı istekte tamamlanır.
+        _gate.BeforeSales = async () =>
         {
             var sale = await SaleAsync(s with { Client = NewClient(s.Jwt) }, general: full);
             sale.EnsureSuccessStatusCode();
@@ -226,12 +261,86 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         var response = await (full
             ? FullAsync(s, version, (s.VariantId, 10))
             : CountAsync(s.Client, s.ProductId, s.VariantId, 10, version));
-        Assert.Null(_gate.BeforeBalance);
+        Assert.Null(_gate.BeforeSales);
         response.StatusCode.Should().Be(HttpStatusCode.Conflict);
         (await response.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
         (await BalanceAsync(s.LicenseId, s.ProductId, s.VariantId)).Should().Be(full ? 10 : 9);
         (await BalanceAsync(s.LicenseId, s.ProductId, null)).Should().Be(full ? -1 : 0);
         await AssertNoCountsAsync(s);
+    }
+
+    [Theory]
+    [InlineData("count-context")]
+    [InlineData("counts")]
+    [InlineData("full-counts")]
+    public async Task SiparisYazildi_HareketBekliyor_SayimSatislaKilitlenmez(string endpoint)
+    {
+        var s = await SeedAsync();
+        (await EntryAsync(s.Client, s.ProductId, s.VariantId, 10)).EnsureSuccessStatusCode();
+        var version = await VersionAsync(s);
+
+        // MaxBatchSize(1) ile ayrı komutlar. Sipariş INSERT'i tamamlanınca aynı işlemin
+        // hareket INSERT'ini beklet. Okuyucu siparişlere geldiğinde satışı serbest bırak.
+        _gate.HoldSaleInsert = true;
+        using var writer = NewClient(s.Jwt);
+        var sale = SaleAsync(s with { Client = writer });
+        using var response = await WhileFirstCountHeldAsync(sale, () =>
+        {
+            _gate.BeforeSales = () =>
+            {
+                _gate.Release();
+                return Task.CompletedTask;
+            };
+            return endpoint switch
+            {
+                "count-context" => s.Client.GetAsync($"/api/panel/stock/count-context?productId={s.ProductId}"),
+                "counts" => CountAsync(s.Client, s.ProductId, s.VariantId, 10, version),
+                _ => FullAsync(s, version, (s.VariantId, 10))
+            };
+        });
+        (await sale).StatusCode.Should().Be(HttpStatusCode.OK);
+        Assert.Null(_gate.BeforeSales);
+        if (endpoint == "count-context")
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            var image = await response.Content.ReadFromJsonAsync<JsonElement>();
+            image.GetProperty("version").GetString().Should().NotBe(version);
+            image.GetProperty("unknownShipmentCount").GetInt32().Should().Be(1);
+            image.GetProperty("rows")[1].GetProperty("quantity").GetInt32().Should().Be(9);
+        }
+        else
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await response.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+        }
+        (await BalanceAsync(s.LicenseId, s.ProductId, s.VariantId)).Should().Be(9);
+        await AssertNoCountsAsync(s);
+    }
+
+    [Fact]
+    public async Task IkiBaglantiliHavuz_IkinciSayim_DisIslemAcmadanCakismaDoner()
+    {
+        _factory.MaxPoolSize = 2;
+        var s = await SeedAsync();
+        var other = s with { ProductId = await AddProductAsync(s.LicenseId) };
+        var version = await VersionAsync(s);
+        var otherVersion = await VersionAsync(other);
+
+        // İlk dış işlem bir bağlantıyı tutuyor. Kalan bağlantı görüntüye ayrılmalı.
+        _gate.HoldOuterTransaction = true;
+        var first = FullAsync(s, version, (s.VariantId, 3));
+        using var second = await WhileFirstCountHeldAsync(first, async () =>
+        {
+            var started = _gate.Transactions;
+            var response = await CountAsync(s.Client, other.ProductId, null, 4, otherVersion);
+            _gate.Transactions.Should().Be(started);
+            return response;
+        });
+        second.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await second.Content.ReadAsStringAsync()).Should().Contain("stock-count-conflict");
+        (await first).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await CountAsync(s.Client, other.ProductId, null, 4, otherVersion))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
     }
 
     [Theory]
@@ -415,7 +524,8 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         db.Database.IsSqlServer().Should().BeTrue();
-        return (await new CountSnapshot(db).ReadAsync(s.LicenseId, s.ProductId, default))!.Version;
+        var image = await s.Client.GetFromJsonAsync<JsonElement>($"/api/panel/stock/count-context?productId={s.ProductId}");
+        return image.GetProperty("version").GetString()!;
     }
 
     private static Task<HttpResponseMessage> FullAsync(Seed s, string version,
@@ -619,8 +729,11 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
 
         public Func<LicenseDbContext, bool> Hold = db => db.ChangeTracker.Entries<StockMovement>()
             .Any(e => e.State == EntityState.Added && e.Entity.Reason == StockMovementReason.CountAdjustment);
-        public Func<Task>? BeforeBalance;
+        public Func<Task>? BeforeSales;
         public Func<Task>? BeforeProduct;
+        public Action<DbCommand>? Observe;
+        public bool HoldOuterTransaction;
+        public bool HoldSaleInsert;
         public bool FailSecondInsert;
         public int CompletedInserts;
         public bool FailedInsert;
@@ -630,12 +743,14 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         public Task Arrived => _arrived.Task;
         public void Release() => _release.TrySetResult(true);
 
-        public override ValueTask<DbTransaction> TransactionStartedAsync(
+        public override async ValueTask<DbTransaction> TransactionStartedAsync(
             DbConnection connection, TransactionEndEventData eventData,
             DbTransaction result, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _transactions);
-            return ValueTask.FromResult(result);
+            if (HoldOuterTransaction && result.IsolationLevel == IsolationLevel.ReadCommitted)
+                await HoldFirstAsync(cancellationToken);
+            return result;
         }
 
         public async Task HoldFirstAsync(CancellationToken ct)
@@ -669,23 +784,32 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
 
     private sealed class CountCommandInterceptor(FirstCountSaveGate gate) : DbCommandInterceptor
     {
-        private bool IsInsert(DbCommand command) => gate.FailSecondInsert
-            && command.CommandText.Contains("INSERT INTO [StockMovements]", StringComparison.Ordinal);
+        private DbTransaction? _orderInsert;
+        private static bool IsInsert(DbCommand command) =>
+            command.CommandText.Contains("INSERT INTO [StockMovements]", StringComparison.Ordinal);
 
         public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
             CancellationToken cancellationToken = default)
         {
+            gate.Observe?.Invoke(command);
             if (command.CommandText.Contains("FROM [Products]", StringComparison.Ordinal)
                 && Interlocked.Exchange(ref gate.BeforeProduct, null) is { } read)
             {
                 command.Transaction.Should().NotBeNull();
                 await read();
             }
-            if (command.CommandText.Contains("FROM [StockMovements]", StringComparison.Ordinal)
-                && Interlocked.Exchange(ref gate.BeforeBalance, null) is { } sale)
+            if (command.CommandText.Contains("FROM [Orders]", StringComparison.Ordinal)
+                && command.Transaction?.IsolationLevel == IsolationLevel.Serializable
+                && Interlocked.Exchange(ref gate.BeforeSales, null) is { } sale)
                 await sale();
-            if (IsInsert(command) && gate.CompletedInserts == 1)
+            if (gate.HoldSaleInsert && IsInsert(command))
+            {
+                _orderInsert.Should().NotBeNull("sipariş hareketten önce yazılmalı");
+                command.Transaction.Should().BeSameAs(_orderInsert);
+                await gate.HoldFirstAsync(cancellationToken);
+            }
+            if (gate.FailSecondInsert && IsInsert(command) && gate.CompletedInserts == 1)
             {
                 gate.FailedInsert = true;
                 throw new DbUpdateException("İkinci hareket yazımı kesildi.");
@@ -697,7 +821,9 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
             CancellationToken cancellationToken = default)
         {
-            if (IsInsert(command)) gate.CompletedInserts++;
+            if (gate.HoldSaleInsert && command.CommandText.Contains("INSERT INTO [Orders]", StringComparison.Ordinal))
+                _orderInsert = command.Transaction;
+            if (gate.FailSecondInsert && IsInsert(command)) gate.CompletedInserts++;
             return ValueTask.FromResult(result);
         }
     }
@@ -705,9 +831,19 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
     private sealed class CountRelationalFactory : RelationalApiFactory
     {
         private readonly FirstCountSaveGate _gate;
+        private readonly string _connectionString;
+        public int? MaxPoolSize { get; set; }
 
         public CountRelationalFactory(string connectionString, FirstCountSaveGate gate)
-            : base(connectionString) => _gate = gate;
+            : base(connectionString) => (_connectionString, _gate) = (connectionString, gate);
+
+        protected override void ConfigureDatabase(DbContextOptionsBuilder opt)
+        {
+            if (MaxPoolSize is { } size)
+                opt.UseSqlServer(new SqlConnectionStringBuilder(_connectionString) { MaxPoolSize = size }.ConnectionString);
+            else
+                base.ConfigureDatabase(opt);
+        }
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt)
             => opt.UseSqlServer(sql => sql.MaxBatchSize(1))

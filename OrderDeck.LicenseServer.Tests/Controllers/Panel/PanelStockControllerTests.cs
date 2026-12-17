@@ -58,11 +58,91 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         return new Seed(client, license.Id, product.Id, variant.Id);
     }
 
-    private async Task<string> VersionAsync(Seed seed)
+    private static async Task<string> VersionAsync(Seed seed) =>
+        (await seed.Client.GetFromJsonAsync<JsonElement>($"/api/panel/stock/count-context?productId={seed.ProductId}"))
+            .GetProperty("version").GetString()!;
+
+    [Fact]
+    public async Task SayimGoruntusu_SatisVeKargoyuBakiyedenOnceOkur()
     {
+        await using var factory = new StockReadProbeFactory();
+        var s = await SeedAsync(factory: factory);
+        await VersionAsync(s);
+        factory.CountReads.Should().Equal(typeof(Order), typeof(Shipment), typeof(StockMovement));
+    }
+
+    [Fact]
+    public async Task SayimGoruntusu_SatissizUrun_SifirlarVePasifVaryantDahil()
+    {
+        var s = await SeedAsync();
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        return (await new CountSnapshot(db).ReadAsync(seed.LicenseId, seed.ProductId, default))!.Version;
+        var product = db.Products.Single(p => p.Id == s.ProductId);
+        product.Axis2Name = "Renk";
+        product.Axis2Role = AxisRole.Seller;
+        var variant = db.ProductVariants.Single(v => v.Id == s.VariantId);
+        variant.Axis2Value = "Yeşil";
+        variant.IsActive = false;
+        await db.SaveChangesAsync();
+
+        var url = $"/api/panel/stock/count-context?productId={s.ProductId}";
+        var response = await s.Client.GetAsync(url);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var image = await response.Content.ReadFromJsonAsync<JsonElement>();
+        image.GetProperty("productId").GetGuid().Should().Be(s.ProductId);
+        var version = image.GetProperty("version").GetString();
+        version.Should().MatchRegex("^[0-9A-F]{64}$").And.Be(await VersionAsync(s));
+        var axes = image.GetProperty("axes").EnumerateArray().ToArray();
+        axes.Select(a => a.GetProperty("name").GetString()).Should().Equal("Beden", "Renk");
+        axes.Select(a => a.GetProperty("role").GetInt32()).Should().Equal((int)AxisRole.Viewer, (int)AxisRole.Seller);
+        image.GetProperty("unshippedCount").GetInt32().Should().Be(0);
+        image.GetProperty("unknownShipmentCount").GetInt32().Should().Be(0);
+        var rows = image.GetProperty("rows").EnumerateArray().ToArray();
+        rows.Should().HaveCount(2);
+        rows[0].GetProperty("productVariantId").ValueKind.Should().Be(JsonValueKind.Null);
+        rows[0].GetProperty("axisValues").GetArrayLength().Should().Be(0);
+        rows[1].GetProperty("productVariantId").GetGuid().Should().Be(s.VariantId);
+        rows[1].GetProperty("axisValues").EnumerateArray().Select(v => v.GetString()).Should().Equal("M", "Yeşil");
+        rows[1].GetProperty("isActive").GetBoolean().Should().BeFalse();
+        foreach (var row in rows)
+        {
+            row.GetProperty("quantity").GetInt32().Should().Be(0);
+            row.GetProperty("unshippedCount").GetInt32().Should().Be(0);
+            row.GetProperty("unknownShipmentCount").GetInt32().Should().Be(0);
+        }
+
+        var other = await SeedAsync();
+        (await other.Client.GetAsync(url)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task BekleyenToplamiAyni_KargoBagiSatirDegistirirse_SayimBayat()
+    {
+        var s = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var shipped = new Shipment
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, CustomerId = Guid.NewGuid().ToString("N"),
+            Status = ShipmentStatus.Shipped, ShippedAt = DateTimeOffset.UtcNow
+        };
+        Order Sale(Guid? variantId, Guid? shipmentId) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = s.ProductId, ProductVariantId = variantId,
+            OriginReplicaId = Guid.NewGuid(), ShipmentId = shipmentId, CustomerId = shipped.CustomerId
+        };
+        var general = Sale(null, shipped.Id);
+        var medium = Sale(s.VariantId, null);
+        db.AddRange(shipped, general, medium);
+        await db.SaveChangesAsync();
+        var version = await VersionAsync(s);
+        (general.ShipmentId, medium.ShipmentId) = (medium.ShipmentId, general.ShipmentId);
+        await db.SaveChangesAsync();
+
+        var stale = await FullAsync(s, version, (s.VariantId, 2));
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await stale.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+        db.StockMovements.Where(m => m.ProductId == s.ProductId).Should().BeEmpty();
     }
 
     private static Task<HttpResponseMessage> FullAsync(Seed s, string? version,

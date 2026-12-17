@@ -79,6 +79,8 @@ public class StockStaffEndpointInventoryTests
         "PanelProductPhotoController.Delete",
 
         "PanelStockController.Balances",
+        // Sayımda satışlardan yalnız iki toplu adet görünür.
+        "PanelStockController.CountContext",
         "PanelStockController.Movements",
         "PanelStockController.CreateEntry",
         "PanelStockController.CreateCount",

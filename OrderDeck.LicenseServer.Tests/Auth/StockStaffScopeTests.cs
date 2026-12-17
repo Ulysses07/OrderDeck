@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +13,7 @@ using Microsoft.IdentityModel.Tokens;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -247,6 +249,40 @@ public class StockStaffScopeTests : IClassFixture<ApiFactory>
         page!.Items.Should().ContainSingle().Which.Id.Should().Be(productId);
     }
 
+    [Fact]
+    public async Task StokRolu_SayimGoruntusu_YalnizSayimAlanlariniDondurur()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(_factory, SalesSyncMode.Off);
+        var (productId, variantId) = await kit.SeedVariantAsync();
+        var shipment = await kit.SeedShipmentAsync(Guid.NewGuid().ToString("N"), ShipmentStatus.Held, 100m, false);
+        var order = await kit.SeedOrderAsync(null, o =>
+        {
+            o.ProductId = productId;
+            o.ProductVariantId = variantId;
+            o.ShipmentId = shipment.Id;
+            o.CustomerId = shipment.CustomerId;
+        });
+        await kit.SeedSaleMovementAsync(order);
+        using var stock = await OperatorClientAsync(kit.Client, OperatorRoles.Stock);
+        var response = await stock.GetAsync($"/api/panel/stock/count-context?productId={productId}");
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var image = await response.Content.ReadFromJsonAsync<JsonElement>();
+        image.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(
+            "productId", "version", "axes", "unshippedCount", "unknownShipmentCount", "rows");
+        image.GetProperty("unshippedCount").GetInt32().Should().Be(1);
+        image.GetProperty("unknownShipmentCount").GetInt32().Should().Be(0);
+        var axis = image.GetProperty("axes").EnumerateArray().Single();
+        axis.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo("name", "role");
+        var rows = image.GetProperty("rows").EnumerateArray().ToArray();
+        rows.Should().HaveCount(2);
+        foreach (var row in rows)
+            row.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(
+                "productVariantId", "axisValues", "isActive", "quantity", "unshippedCount", "unknownShipmentCount");
+        rows[1].GetProperty("axisValues").EnumerateArray().Single().GetString().Should().Be("M");
+        rows[1].GetProperty("quantity").GetInt32().Should().Be(-1);
+        rows[1].GetProperty("unshippedCount").GetInt32().Should().Be(1);
+    }
+
     [Theory]
     [InlineData(OperatorRoles.Stock)]
     [InlineData(OperatorRoles.Staff)]
@@ -256,6 +292,10 @@ public class StockStaffScopeTests : IClassFixture<ApiFactory>
         using var before = WithAccess(login.Token);
         await AssertOnlyProductAsync(before, b, 3);
         await AssertOnlyProductAsync(owner, a, 7);
+        (await before.GetAsync($"/api/panel/stock/count-context?productId={a}"))
+            .StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await before.GetAsync($"/api/panel/stock/count-context?productId={b}"))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
 
         var next = await RefreshAsync(login);
         using var after = WithAccess(next.Token);

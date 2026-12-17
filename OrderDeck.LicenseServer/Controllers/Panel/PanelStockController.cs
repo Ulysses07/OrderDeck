@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using System.Data;
 using System.Globalization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
@@ -31,11 +33,14 @@ public sealed class PanelStockController : ControllerBase
 {
     private readonly LicenseDbContext _db;
     private readonly StockBalanceService _balances;
+    private readonly DbContextOptions<LicenseDbContext> _dbOptions;
 
-    public PanelStockController(LicenseDbContext db, StockBalanceService balances)
+    public PanelStockController(LicenseDbContext db, StockBalanceService balances,
+        DbContextOptions<LicenseDbContext> dbOptions)
     {
         _db = db;
         _balances = balances;
+        _dbOptions = dbOptions;
     }
 
     /// <summary>Tek istekte sorulabilecek ürün sayısı. Katalog ölçeği lisans
@@ -43,7 +48,16 @@ public sealed class PanelStockController : ControllerBase
     /// yok. Sayı <c>AdminWhatsAppConversationsController</c> ile aynı deyimden.</summary>
     private const int MaxBalanceProductIds = 200;
 
+    private const int MaxConcurrentCounts = 16;
+    private const int CountWaitMilliseconds = 100;
+    // Tekil ve tam sayım tüm lisanslarda aynı sınırı paylaşır. Anahtar yalnız kapasitedir (1–16).
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> CountSlots = new();
+
     public sealed record StockBalanceDto(Guid ProductId, Guid? ProductVariantId, int Quantity);
+
+    public sealed record CountAxisDto(string Name, AxisRole? Role);
+    public sealed record CountRowDto(Guid? ProductVariantId, IReadOnlyList<string?> AxisValues,
+        bool IsActive, int Quantity, int UnshippedCount, int UnknownShipmentCount);
 
     public sealed record StockMovementDto(
         Guid Id, Guid ProductId, Guid? ProductVariantId,
@@ -112,6 +126,45 @@ public sealed class PanelStockController : ControllerBase
         return Ok(rows
             .Select(b => new StockBalanceDto(b.ProductId, b.ProductVariantId, b.Quantity))
             .ToList());
+    }
+
+    /// <summary>Tekil ve tam sayımın ortak başlangıcı. Kargo adetleri serbest stok sayımında yalnız bilgi verir.</summary>
+    [HttpGet("count-context")]
+    [AllowStockStaff]
+    public async Task<IActionResult> CountContext([FromQuery] Guid productId, CancellationToken ct)
+    {
+        var licenseId = await ResolveActiveLicenseAsync(ct);
+        if (licenseId is null) return NoLicense();
+
+        var image = await new CountSnapshot(_db).ReadAsync(licenseId.Value, productId, ct);
+        if (image is null) return NotFound(TargetProblem());
+
+        var axes = new List<CountAxisDto>(2);
+        if (image.Axis1Name is { } first) axes.Add(new(first, image.Axis1Role));
+        if (image.Axis2Name is { } second) axes.Add(new(second, image.Axis2Role));
+        var rows = new List<CountRowDto>
+        {
+            new(null, [], true, image.General, image.GeneralSales.UnshippedCount, image.GeneralSales.UnknownShipmentCount)
+        };
+        if (!image.Axisless)
+        {
+            foreach (var variant in image.Variants.Values)
+            {
+                var values = new List<string?>(axes.Count);
+                if (image.Axis1Name is not null) values.Add(variant.Axis1Value);
+                if (image.Axis2Name is not null) values.Add(variant.Axis2Value);
+                rows.Add(new(variant.Id, values, variant.IsActive, variant.Quantity,
+                    variant.Sales.UnshippedCount, variant.Sales.UnknownShipmentCount));
+            }
+        }
+
+        return Ok(new
+        {
+            image.ProductId, image.Version, axes,
+            unshippedCount = rows.Sum(r => r.UnshippedCount),
+            unknownShipmentCount = rows.Sum(r => r.UnknownShipmentCount),
+            rows
+        });
     }
 
     /// <summary>Hareket dökümü — en yeni önce.</summary>
@@ -205,6 +258,34 @@ public sealed class PanelStockController : ControllerBase
     private async Task<IActionResult> CountAsync(Guid productId, IReadOnlyList<CountLine> lines,
         string? note, string? expectedVersion, bool full, CancellationToken ct)
     {
+        // Her sayım dış işlemi tutarken kısa okuma için ikinci bir bağlantı ister.
+        // Küçük havuzlarda da bu bağlantıya yer bırak. İki bağlantıya tek sayım sığar.
+        var limit = MaxConcurrentCounts;
+        if (_db.Database.IsSqlServer())
+        {
+            var pool = new SqlConnectionStringBuilder(_db.Database.GetConnectionString());
+            if (pool.Pooling)
+            {
+                if (pool.MaxPoolSize < 2) return CountConflict();
+                limit = Math.Clamp((pool.MaxPoolSize - 1) / 2, 1, MaxConcurrentCounts);
+            }
+        }
+
+        var slots = CountSlots.GetOrAdd(limit, static n => new SemaphoreSlim(n, n));
+        if (!await slots.WaitAsync(CountWaitMilliseconds, ct)) return CountConflict();
+        try
+        {
+            return await CountCoreAsync(productId, lines, note, expectedVersion, full, ct);
+        }
+        finally
+        {
+            slots.Release();
+        }
+    }
+
+    private async Task<IActionResult> CountCoreAsync(Guid productId, IReadOnlyList<CountLine> lines,
+        string? note, string? expectedVersion, bool full, CancellationToken ct)
+    {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return NoLicense();
 
@@ -223,17 +304,19 @@ public sealed class PanelStockController : ControllerBase
 
         if (transaction is not null && !await LockCountTargetsAsync(
                 licenseId.Value, productId, full, variantId, transaction, ct))
-            return Problem(title: "stock-count-conflict",
-                detail: "Bu stok için başka bir sayım işleniyor. Güncel bakiyeyle yeniden deneyin.",
-                statusCode: StatusCodes.Status409Conflict);
+            return CountConflict();
 
-        var image = await new CountSnapshot(_db).ReadAsync(licenseId.Value, productId, ct);
+        // Yapı ve sayım kilitleri dış işlemde kalır. Ayrı bağlantıdaki kısa okuma
+        // bitince giriş ve satışlar farkın yazılmasını beklemeden devam edebilir.
+        CountSnapshot.Image? image;
+        await using (var reader = new LicenseDbContext(_dbOptions))
+            image = await new CountSnapshot(reader).ReadAsync(licenseId.Value, productId, ct);
         if (image is null) return NotFound(TargetProblem());
 
         // Silinen bir beden de eski görüntünün parçasıydı. Önce sürümü karşılaştır.
         if (expectedVersion is not null && expectedVersion != image.Version)
             return Problem(title: "stock-count-stale",
-                detail: "Stok veya ürün bilgileri değişti. Güncel sayımı açıp yeniden deneyin.",
+                detail: "Stok, ürün veya kargo bilgileri değişti. Güncel sayımı açıp yeniden deneyin.",
                 statusCode: StatusCodes.Status409Conflict);
 
         if (lines.Any(l => l?.ProductVariantId is { } id && !image.Variants.ContainsKey(id)))
@@ -318,6 +401,11 @@ public sealed class PanelStockController : ControllerBase
     /// şey söyler.</summary>
     private IActionResult NoLicense()
         => Problem(title: "no-active-license", statusCode: 400);
+
+    private IActionResult CountConflict() =>
+        Problem(title: "stock-count-conflict",
+            detail: "Bu stok için başka bir sayım işleniyor. Güncel bakiyeyle yeniden deneyin.",
+            statusCode: StatusCodes.Status409Conflict);
 
     private IActionResult AxislessCountProblem() =>
         Problem(title: "axisless-count-use-product",
