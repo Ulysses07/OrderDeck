@@ -3811,6 +3811,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<int>("Reason")
                         .HasColumnType("int");
 
+                    b.Property<Guid?>("RequestId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.HasKey("Id");
 
                     b.HasIndex("ProductId");
@@ -3822,6 +3825,11 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasIndex("LicenseId", "OrderId");
 
                     SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("LicenseId", "OrderId"), new[] { "ProductId", "ProductVariantId", "Quantity" });
+
+                    b.HasIndex("LicenseId", "RequestId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_StockMovements_LicenseId_RequestId")
+                        .HasFilter("[RequestId] IS NOT NULL");
 
                     b.HasIndex("LicenseId", "ProductId", "ProductVariantId");
 

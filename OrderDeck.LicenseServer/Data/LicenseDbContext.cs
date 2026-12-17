@@ -1891,6 +1891,11 @@ public class LicenseDbContext : DbContext
             b.HasIndex(m => new { m.LicenseId, m.ProductId, m.ProductVariantId });
             // WPF çekme imleci: WHERE LicenseId=… AND CreatedAt > @since ORDER BY CreatedAt
             b.HasIndex(m => new { m.LicenseId, m.CreatedAt });
+            // Satışlar, sayımlar ve kimliksiz eski girişler bu indekse girmez.
+            b.HasIndex(m => new { m.LicenseId, m.RequestId })
+                .HasDatabaseName(StockMovement.EntryRequestIndex)
+                .IsUnique()
+                .HasFilter("[RequestId] IS NOT NULL");
             // Mutabakat: WHERE LicenseId=… AND OrderId IN (…) — sipariş senkron
             // paketinin mevcut hareketlerini bulur. LicenseId anahtarda olmasa
             // her isabet için ana tabloya key lookup gerekirdi; Include ile

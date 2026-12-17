@@ -479,6 +479,120 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         (await BalanceOfAsync(s.Client, s.ProductId, s.VariantId)).Should().Be(12);
     }
 
+    private const string Entries = "/api/panel/stock/entries";
+
+    [Fact]
+    public async Task Giris_Tekrar_KanonikHedefVeGuncelBakiye()
+    {
+        var s = await SeedAsync(axisless: true);
+        var request = new
+        {
+            productId = s.ProductId, productVariantId = (Guid?)s.VariantId,
+            quantity = 20, note = "  Raf 1  ", requestId = Guid.NewGuid()
+        };
+        var first = await s.Client.PostAsJsonAsync(Entries, request);
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+        var balance = new StockBalance(s.ProductId, null, 20);
+        (await first.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(balance);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var entry = db.StockMovements.Single(m => m.LicenseId == s.LicenseId);
+        var retry = await s.Client.PostAsJsonAsync(Entries, request with { productVariantId = null, note = "Raf 1" });
+        using (new AssertionScope())
+        {
+            retry.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await retry.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(balance);
+            db.StockMovements.Where(m => m.LicenseId == s.LicenseId).Sum(m => m.Quantity).Should().Be(20);
+        }
+
+        db.StockMovements.Add(new StockMovement
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = s.ProductId,
+            ProductVariantId = s.VariantId, OrderId = Guid.NewGuid(), Quantity = -1,
+            Reason = StockMovementReason.Sale, OccurredAt = DateTimeOffset.UtcNow, CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var again = await s.Client.PostAsJsonAsync(Entries, request);
+        again.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await again.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(balance with { Quantity = 19 });
+
+        var other = await SeedAsync(axisless: true);
+        var foreign = await s.Client.PostAsJsonAsync(Entries, request with { productVariantId = other.VariantId });
+        foreign.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        var independent = await other.Client.PostAsJsonAsync(Entries,
+            request with { productId = other.ProductId, productVariantId = null });
+        independent.StatusCode.Should().Be(HttpStatusCode.Created);
+        db.StockMovements.Where(m => m.LicenseId == s.LicenseId && m.Reason == StockMovementReason.Entry)
+            .Select(m => m.Id).Should().Equal(entry.Id);
+    }
+
+    [Fact]
+    public async Task Giris_AyniKimlikFarkliIcerik_CakismaVeTekHareket()
+    {
+        var s = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var other = new Product
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, Code = "A2", Name = "Kazak",
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        };
+        db.Products.Add(other);
+        await db.SaveChangesAsync();
+        var request = new
+        {
+            productId = s.ProductId, productVariantId = (Guid?)null,
+            quantity = 20, note = "Raf 1", requestId = Guid.NewGuid()
+        };
+        (await s.Client.PostAsJsonAsync(Entries, request)).StatusCode.Should().Be(HttpStatusCode.Created);
+        using var assertions = new AssertionScope();
+        foreach (var changed in new[]
+        {
+            request with { quantity = 21 }, request with { productId = other.Id },
+            request with { productVariantId = s.VariantId }, request with { note = "Raf 2" }
+        })
+        {
+            var response = await s.Client.PostAsJsonAsync(Entries, changed);
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await response.Content.ReadAsStringAsync()).Should().Contain("stock-entry-conflict");
+        }
+        db.StockMovements.Where(m => m.LicenseId == s.LicenseId).Select(m => m.Quantity).Should().Equal(20);
+    }
+
+    [Fact]
+    public async Task Giris_BosGuid_Reddedilir()
+    {
+        var s = await SeedAsync();
+        var response = await s.Client.PostAsJsonAsync(Entries,
+            new { productId = s.ProductId, quantity = 20, requestId = Guid.Empty });
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await BalanceOfAsync(s.Client, s.ProductId, null)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Giris_FarkliKimliklerVeKimliksizIstekler_AyriYazilir()
+    {
+        var s = await SeedAsync();
+        var request = new { productId = s.ProductId, quantity = 20, requestId = (Guid?)Guid.NewGuid() };
+        (await s.Client.PostAsJsonAsync(Entries, request)).StatusCode.Should().Be(HttpStatusCode.Created);
+        var next = request with { requestId = Guid.NewGuid() };
+        var second = await s.Client.PostAsJsonAsync(Entries, next);
+        second.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await second.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(new StockBalance(s.ProductId, null, 40));
+        (await s.Client.PostAsJsonAsync(Entries, request with { requestId = null }))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        (await s.Client.PostAsJsonAsync(Entries, new { productId = s.ProductId, quantity = 20 }))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        foreach (var retry in new[] { request, next })
+        {
+            var response = await s.Client.PostAsJsonAsync(Entries, retry);
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await response.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(new StockBalance(s.ProductId, null, 80));
+        }
+        (await BalanceOfAsync(s.Client, s.ProductId, null)).Should().Be(80);
+    }
+
     [Fact]
     public async Task Entry_rejects_zero_and_negative_quantity()
     {

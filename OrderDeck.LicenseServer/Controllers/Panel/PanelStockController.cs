@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using System.Data;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
@@ -72,7 +73,8 @@ public sealed class PanelStockController : ControllerBase
         Guid ProductId,
         Guid? ProductVariantId,
         [Range(1, 100_000)] int Quantity,
-        [MaxLength(CatalogLimits.MovementNote)] string? Note);
+        [MaxLength(CatalogLimits.MovementNote)] string? Note,
+        Guid? RequestId = null);
 
     public sealed record CreateCountRequest(
         Guid ProductId,
@@ -211,36 +213,70 @@ public sealed class PanelStockController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return NoLicense();
+        if (req.RequestId == Guid.Empty)
+            return Problem(title: "invalid-request-id", detail: "İstek kimliği boş olamaz.",
+                statusCode: StatusCodes.Status400BadRequest);
 
-        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
-        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, req.ProductId, ProductLockMode.Shared, ct))
-            return CatalogWriteConflict.StructureBusy(this);
-
-        var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
-        if (target is null) return NotFound(TargetProblem());
-
-        var key = target.KeyFor(req.ProductVariantId);
-        var now = DateTimeOffset.UtcNow;
-        _db.StockMovements.Add(new StockMovement
+        DbUpdateException? collision = null;
+        while (true)
         {
-            Id = Guid.NewGuid(),
-            LicenseId = licenseId.Value,
-            ProductId = key.ProductId,
-            ProductVariantId = key.ProductVariantId,
-            Quantity = req.Quantity,
-            Reason = StockMovementReason.Entry,
-            Note = req.Note,
-            OccurredAt = now,
-            CreatedAt = now,
-            CreatedByOperatorId = User.GetOperatorId(),
-        });
-        await _db.SaveChangesAsync(ct);
-        if (transaction is not null) await transaction.CommitAsync(ct);
+            await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+            if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, req.ProductId, ProductLockMode.Shared, ct))
+                return CatalogWriteConflict.StructureBusy(this);
 
-        var current = await ProductBalancesAsync(licenseId.Value, target, ct);
-        return StatusCode(StatusCodes.Status201Created,
-            new StockBalanceDto(req.ProductId, key.ProductVariantId, current.GetValueOrDefault(key)));
+            var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
+            if (target is null) return NotFound(TargetProblem());
+
+            var key = target.KeyFor(req.ProductVariantId);
+            var previous = req.RequestId is { } requestId
+                ? await FindEntryAsync(licenseId.Value, requestId, ct)
+                : null;
+            if (previous is not null)
+            {
+                if (previous.ProductId != key.ProductId || previous.ProductVariantId != key.ProductVariantId
+                    || previous.Quantity != req.Quantity || previous.Note?.Trim() != req.Note?.Trim())
+                    return Problem(title: "stock-entry-conflict",
+                        detail: "Bu istek kimliğiyle farklı bir stok girişi kaydedilmiş. Hareketleri kontrol edin.",
+                        statusCode: StatusCodes.Status409Conflict);
+            }
+            else
+            {
+                // Tekil indeks yarışından sonra yalnız kazananı okuruz. İkinci kez yazma.
+                if (collision is not null) ExceptionDispatchInfo.Throw(collision);
+
+                var now = DateTimeOffset.UtcNow;
+                var entry = _db.StockMovements.Add(new StockMovement
+                {
+                    Id = Guid.NewGuid(), LicenseId = licenseId.Value, RequestId = req.RequestId,
+                    ProductId = key.ProductId, ProductVariantId = key.ProductVariantId,
+                    Quantity = req.Quantity, Reason = StockMovementReason.Entry, Note = req.Note,
+                    OccurredAt = now, CreatedAt = now, CreatedByOperatorId = User.GetOperatorId()
+                });
+                try
+                {
+                    await _db.SaveChangesAsync(ct);
+                }
+                catch (DbUpdateException ex) when (transaction is not null && req.RequestId is not null
+                    && ex.InnerException is SqlException { Number: 2601 or 2627 } sql
+                    && sql.Message.Contains(StockMovement.EntryRequestIndex, StringComparison.Ordinal))
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                    entry.State = EntityState.Detached;
+                    collision = ex;
+                    continue;
+                }
+            }
+
+            if (transaction is not null) await transaction.CommitAsync(ct);
+            var current = await ProductBalancesAsync(licenseId.Value, target, ct);
+            return StatusCode(previous is null ? StatusCodes.Status201Created : StatusCodes.Status200OK,
+                new StockBalanceDto(key.ProductId, key.ProductVariantId, current.GetValueOrDefault(key)));
+        }
     }
+
+    private Task<StockMovement?> FindEntryAsync(Guid licenseId, Guid requestId, CancellationToken ct)
+        => _db.StockMovements.AsNoTracking().SingleOrDefaultAsync(m =>
+            m.LicenseId == licenseId && m.RequestId == requestId && m.Reason == StockMovementReason.Entry, ct);
 
     [HttpPost("counts")]
     [AllowStockStaff]
