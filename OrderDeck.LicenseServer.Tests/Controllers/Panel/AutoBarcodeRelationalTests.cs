@@ -1,0 +1,335 @@
+using System.Data.Common;
+using System.Net;
+using System.Net.Http.Json;
+using FluentAssertions;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using Xunit.Abstractions;
+
+namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
+
+[Collection(SqlServerCollection.Name)]
+[Trait("Category", "Testcontainers")]
+public sealed class AutoBarcodeRelationalTests(SqlServerContainerFixture sql, ITestOutputHelper output)
+    : IAsyncLifetime
+{
+    private const string Products = "/api/panel/products";
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
+    private BarcodeFactory _factory = null!;
+    private HttpClient _client = null!;
+    private Guid _licenseId;
+
+    public async Task InitializeAsync()
+    {
+        _factory = new BarcodeFactory(await sql.CreateDatabaseAsync());
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        _client = client;
+        _licenseId = Guid.NewGuid();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Database.IsSqlServer().Should().BeTrue();
+        var now = DateTimeOffset.UtcNow;
+        db.Licenses.Add(new License
+        {
+            Id = _licenseId, CustomerId = customerId, LicenseKey = $"test-{Guid.NewGuid():N}",
+            SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30),
+        });
+        await db.SaveChangesAsync();
+    }
+
+    public Task DisposeAsync() => _factory.DisposeAsync().AsTask();
+
+    [Fact]
+    public async Task IkiEksensizVeEksenKapatma_UcAyriBarkod()
+    {
+        var first = await CreateAsync("Birinci");
+        output.WriteLine($"İlk otomatik barkod '{first.Variants.Single().Barcode}'");
+        var second = await CreateAsync("İkinci");
+        first.Variants.Single().Barcode.Should().Be("0000000001");
+        second.Variants.Single().Barcode.Should().Be("0000000002");
+
+        var third = await CreateAsync("Üçüncü", withAxis: true);
+        third.Variants.Should().BeEmpty();
+        var closed = await UpdateAsync(third.Id, "Üçüncü");
+        closed.StatusCode.Should().Be(HttpStatusCode.OK);
+        var variant = (await closed.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single();
+        variant.Barcode.Should().Be("0000000003");
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var before = await CounterAsync(db);
+        before.Next.Should().Be(4);
+        var renamed = await UpdateAsync(third.Id, "Yeni ad");
+        renamed.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await renamed.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single().Should().Be(variant);
+        var after = await CounterAsync(db);
+        after.Next.Should().Be(before.Next);
+        after.RowVersion.Should().Equal(before.RowVersion);
+        (await db.ProductVariants.Where(v => v.LicenseId == _licenseId).Select(v => v.Barcode)
+            .ToListAsync()).Should().BeEquivalentTo(new[] { "0000000001", "0000000002", "0000000003" });
+    }
+
+    [Fact]
+    public async Task KodYarisi_Sayacsiz()
+    {
+        var results = await RaceAsync(
+            () => PostAsync("Birinci", withAxis: true),
+            () => PostAsync("İkinci", withAxis: true),
+            (a, b) =>
+            {
+                a.Code.Should().Be("SK00001");
+                b.Code.Should().Be(a.Code);
+                a.CounterState.Should().BeNull();
+                b.CounterState.Should().BeNull();
+            });
+
+        await AssertRaceAsync(results, HttpStatusCode.Created, "code-race");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Products.CountAsync(p => p.LicenseId == _licenseId)).Should().Be(1);
+        (await db.BarcodeCounters.AnyAsync(c => c.LicenseId == _licenseId)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SayacYarisi_KodlarFarkli(bool existingCounter)
+    {
+        var first = await CreateAsync("Birinci", withAxis: true);
+        var second = await CreateAsync("İkinci", withAxis: true);
+        first.Code.Should().NotBe(second.Code);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var start = existingCounter ? 7L : 1L;
+        if (existingCounter)
+        {
+            db.BarcodeCounters.Add(new BarcodeCounter { LicenseId = _licenseId, Next = start });
+            await db.SaveChangesAsync();
+        }
+        var original = await db.BarcodeCounters.AsNoTracking()
+            .SingleOrDefaultAsync(c => c.LicenseId == _licenseId);
+        if (existingCounter) original!.RowVersion.Should().NotBeEmpty();
+        else original.Should().BeNull();
+
+        var results = await RaceAsync(
+            () => UpdateAsync(first.Id, "Birinci"),
+            () => UpdateAsync(second.Id, "İkinci"),
+            (a, b) =>
+            {
+                a.Code.Should().NotBe(b.Code);
+                foreach (var write in new[] { a, b })
+                {
+                    write.CounterState.Should().Be(existingCounter ? EntityState.Modified : EntityState.Added);
+                    if (existingCounter) write.OriginalNext.Should().Be(start);
+                    write.RowVersion.Should().Equal(original?.RowVersion ?? []);
+                    write.Next.Should().Be(start + 1);
+                    write.Barcodes.Should().Equal($"{start:D10}");
+                }
+            });
+
+        await AssertRaceAsync(results, HttpStatusCode.OK, "barcode-counter-busy");
+        (await CounterAsync(db)).Next.Should().Be(start + 1);
+        var loser = results[0].StatusCode == HttpStatusCode.Conflict ? first : second;
+        (await db.Products.SingleAsync(p => p.Id == loser.Id)).Axis1Name.Should().Be("Renk");
+        var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
+        saved.ProductId.Should().NotBe(loser.Id);
+        saved.Barcode.Should().Be($"{start:D10}");
+
+        var retry = await UpdateAsync(loser.Id, "Tekrar");
+        retry.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await retry.Content.ReadFromJsonAsync<ProductRow>())!.Variants.Single().Barcode
+            .Should().Be($"{start + 1:D10}");
+        (await CounterAsync(db)).Next.Should().Be(start + 2);
+    }
+
+    [Fact]
+    public async Task UrunVeVaryantYarisi_KaybedenIslemGeriAlinir()
+    {
+        var other = await CreateAsync("Renkli", withAxis: true);
+        // Mevcut ürüne eklenen varyant ve yeni eksensiz kart aynı numarayı istiyor.
+        var results = await RaceAsync(
+            () => PostAsync("Eksensiz", withAxis: false),
+            () => _client.PostAsJsonAsync($"{Products}/{other.Id}/variants",
+                new { axis1Value = "Mavi", isActive = true }),
+            (a, b) =>
+            {
+                a.Code.Should().NotBe(b.Code);
+                a.Barcodes.Should().Equal("0000000001");
+                b.Barcodes.Should().Equal(a.Barcodes);
+            });
+
+        await AssertRaceAsync(results, HttpStatusCode.Created, "barcode-counter-busy");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await CounterAsync(db)).Next.Should().Be(2);
+        var saved = await db.ProductVariants.SingleAsync(v => v.LicenseId == _licenseId);
+        var newProductWon = results[0].StatusCode == HttpStatusCode.Created;
+        var winnerId = newProductWon
+            ? (await results[0].Content.ReadFromJsonAsync<ProductRow>())!.Id
+            : other.Id;
+        saved.ProductId.Should().Be(winnerId);
+        saved.Barcode.Should().Be("0000000001");
+        (await db.Products.CountAsync(p => p.LicenseId == _licenseId))
+            .Should().Be(newProductWon ? 2 : 1);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task VaryantYarisi_OtomatikVeElleGirilenBarkodAyrilir(bool bulk, bool manual)
+    {
+        var first = await CreateAsync("Birinci", withAxis: true);
+        var second = await CreateAsync("İkinci", withAxis: true);
+
+        Task<HttpResponseMessage> SendAsync(Guid productId)
+        {
+            var path = $"{Products}/{productId}/variants";
+            var item = new { axis1Value = "Siyah", isActive = true, barcode = manual ? "0000000001" : null };
+            if (!bulk) return _client.PostAsJsonAsync(path, item);
+
+            // Aynı partide diğer satırın elle girilmiş barkodu iki üründe farklı.
+            var other = new { axis1Value = "Mavi", isActive = true, barcode = (string?)$"M-{productId:N}" };
+            return _client.PostAsJsonAsync($"{path}/bulk", new { items = new[] { other, item } });
+        }
+
+        var results = await RaceAsync(() => SendAsync(first.Id), () => SendAsync(second.Id),
+            (a, b) =>
+            {
+                foreach (var write in new[] { a, b })
+                {
+                    write.Barcodes.Should().Contain("0000000001");
+                    if (manual) write.CounterState.Should().BeNull();
+                    else write.CounterState.Should().Be(EntityState.Added);
+                }
+            });
+
+        await AssertRaceAsync(results, bulk ? HttpStatusCode.OK : HttpStatusCode.Created,
+            manual ? "duplicate-barcode" : "barcode-counter-busy");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.ProductVariants.CountAsync(v => v.LicenseId == _licenseId)).Should().Be(bulk ? 2 : 1);
+        if (manual)
+        {
+            (await db.BarcodeCounters.AnyAsync(c => c.LicenseId == _licenseId)).Should().BeFalse();
+            return;
+        }
+
+        (await CounterAsync(db)).Next.Should().Be(2);
+        var loser = results[0].StatusCode == HttpStatusCode.Conflict ? first : second;
+        var retry = await SendAsync(loser.Id);
+        retry.StatusCode.Should().Be(bulk ? HttpStatusCode.OK : HttpStatusCode.Created);
+        (await CounterAsync(db)).Next.Should().Be(3);
+        (await db.ProductVariants.AnyAsync(v => v.ProductId == loser.Id && v.Barcode == "0000000002"))
+            .Should().BeTrue();
+    }
+
+    private sealed record VariantRow(Guid Id, string Barcode);
+    private sealed record ProductRow(Guid Id, string Code, VariantRow[] Variants);
+
+    private Task<BarcodeCounter> CounterAsync(LicenseDbContext db) =>
+        db.BarcodeCounters.AsNoTracking().SingleAsync(c => c.LicenseId == _licenseId);
+
+    private Task<HttpResponseMessage> PostAsync(string name, bool withAxis) =>
+        _client.PostAsJsonAsync(Products, new
+        {
+            name, defaultPrice = 1m, axis1Name = withAxis ? "Renk" : null, axis1Role = withAxis ? (int?)1 : null,
+        });
+
+    private async Task<ProductRow> CreateAsync(string name, bool withAxis = false)
+    {
+        var response = await PostAsync(name, withAxis);
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        return (await response.Content.ReadFromJsonAsync<ProductRow>())!;
+    }
+
+    private Task<HttpResponseMessage> UpdateAsync(Guid id, string name) =>
+        _client.PutAsJsonAsync($"{Products}/{id}", new { name, defaultPrice = 1m });
+
+    private static async Task AssertRaceAsync(HttpResponseMessage[] results, HttpStatusCode success, string title)
+    {
+        results.Select(r => r.StatusCode).Should().BeEquivalentTo(new[] { success, HttpStatusCode.Conflict });
+        var loser = results.Single(r => r.StatusCode == HttpStatusCode.Conflict);
+        (await loser.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be(title);
+    }
+
+    private sealed record PendingWrite(int Session, Guid ProductId, string Code, EntityState? CounterState,
+        long? OriginalNext, long? Next, byte[] RowVersion, string[] Barcodes);
+
+    // İki bağlantı da okumaları ve tahsisi tamamlayıp ilk yazma komutuna gelmeden SQL'e geçmez.
+    private async Task<HttpResponseMessage[]> RaceAsync(
+        Func<Task<HttpResponseMessage>> first, Func<Task<HttpResponseMessage>> second,
+        Action<PendingWrite, PendingWrite> check)
+    {
+        var firstReady = new TaskCompletionSource<PendingWrite>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReady = new TaskCompletionSource<PendingWrite>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signals = 0;
+        _factory.Probe.BeforeWrite = async write =>
+        {
+            var ready = Interlocked.Increment(ref signals) == 1 ? firstReady : secondReady;
+            ready.SetResult(write);
+            await release.Task.WaitAsync(Limit);
+        };
+
+        var requests = Task.WhenAll(first(), second());
+        try
+        {
+            var a = await firstReady.Task.WaitAsync(Limit);
+            var b = await secondReady.Task.WaitAsync(Limit);
+            output.WriteLine($"İlk yazma sinyali {signals}, SQL oturumları {a.Session} ve {b.Session}");
+            signals.Should().Be(2);
+            a.Session.Should().NotBe(b.Session);
+            a.ProductId.Should().NotBe(b.ProductId);
+            check(a, b);
+        }
+        finally
+        {
+            _factory.Probe.BeforeWrite = null;
+            release.TrySetResult();
+            await requests.WaitAsync(Limit);
+        }
+        return await requests;
+    }
+
+    private sealed class BarcodeFactory(string connection) : RelationalApiFactory(connection)
+    {
+        public WriteProbe Probe { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Probe);
+    }
+
+    private sealed class WriteProbe : DbCommandInterceptor
+    {
+        public Func<PendingWrite, Task>? BeforeWrite;
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken ct = default)
+        {
+            if (eventData.CommandSource != CommandSource.SaveChanges || eventData.Context is not LicenseDbContext db)
+                return result;
+
+            db.Database.IsSqlServer().Should().BeTrue();
+            if (BeforeWrite is not { } before) return result;
+            var product = db.ChangeTracker.Entries<Product>()
+                .SingleOrDefault(e => e.State is EntityState.Added or EntityState.Modified)?.Entity;
+            if (product is null) return result;
+
+            var counter = db.ChangeTracker.Entries<BarcodeCounter>().SingleOrDefault();
+            var barcodes = db.ChangeTracker.Entries<ProductVariant>()
+                .Where(e => e.State == EntityState.Added).Select(e => e.Entity.Barcode).ToArray();
+            await before(new PendingWrite(((SqlConnection)command.Connection!).ServerProcessId,
+                product.Id, product.Code, counter?.State, counter?.Property(c => c.Next).OriginalValue,
+                counter?.Entity.Next, counter?.Entity.RowVersion ?? [], barcodes));
+            return result;
+        }
+    }
+}

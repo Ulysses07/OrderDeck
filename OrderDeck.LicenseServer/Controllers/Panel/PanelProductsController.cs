@@ -29,11 +29,14 @@ public sealed class PanelProductsController : ControllerBase
 
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
+    private readonly BarcodeAllocator _barcodes;
 
-    public PanelProductsController(LicenseDbContext db, IBroadcastMediaStorage storage)
+    public PanelProductsController(
+        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes)
     {
         _db = db;
         _storage = storage;
+        _barcodes = barcodes;
     }
 
     // DİKKAT — positional record'da doğrulama attribute'u PARAMETREYE yazılır,
@@ -330,38 +333,8 @@ public sealed class PanelProductsController : ControllerBase
         };
         _db.Products.Add(product);
 
-        if (product.Axis1Name is null)
-            _db.ProductVariants.Add(BuildAutoVariant(product, now));
-
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (DbUpdateException)
-        {
-            // Yarış: iki istek aynı anda sıradaki numarayı okudu ve aynı kodu
-            // üretti (çift tıklama). Sebebi SQL hata numarasından (2601/2627)
-            // ayıklamıyoruz: sağlayıcıya bağımlı olur ve PostgreSQL göçünde
-            // sessizce çürür. Tekrar SORMAK hem sağlayıcıdan bağımsız hem kesin.
-            //
-            // Yeniden deneme (kodu tazeleyip tekrar kaydetme) BİLEREK yapılmadı:
-            // istisna sonrası entity'leri detach edip yeniden kurmak gerekirdi ve
-            // o yol EF InMemory'de hiç çalışmaz (benzersiz indeks zorlanmıyor) —
-            // yani hiç test edilemeyen bir kurtarma kodu eklerdik. Operatör
-            // kaydete bir daha basınca yeni numara üretilir.
-            // SaveChanges patladıktan sonra ChangeTracker'da başarısız ürün hâlâ
-            // Added durumunda kalır. AsNoTracking olmazsa EF bu kalıntı entity'yi
-            // sonuçla karıştırabilir; AnyAsync şu an EXISTS'e döndüğü için pratikte
-            // fark etmez, ama ileride FirstOrDefault'a dönüşürse yanlış cevap verir.
-            var raced = await _db.Products.AsNoTracking().AnyAsync(
-                p => p.LicenseId == licenseId.Value && p.Code == code && p.Id != product.Id, ct);
-            if (raced)
-                return Problem(title: "code-race",
-                    detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
-                    statusCode: 409);
-            throw; // Benzersizlik değilse (örn. eşzamanlı silinen kategorinin FK'sı)
-                   // yutma — bilinmeyen veri hatası 500 olarak görünmeli.
-        }
+        var conflict = await SaveProductAsync(product, now, ct);
+        if (conflict is not null) return conflict;
 
         var saved = await LoadAsync(product.Id, licenseId.Value, ct);
         return CreatedAtAction(nameof(Get), new { id = product.Id }, await ToDtoAsync(saved!, ct));
@@ -500,22 +473,46 @@ public sealed class PanelProductsController : ControllerBase
         product.Axis2Role = newRole2;
         product.UpdatedAt = now;
 
-        // Eksensiz ürün her zaman tek bir otomatik varyant taşır (eksen yeni
-        // kapatıldıysa satır az önce silinmiş olabilir).
-        if (product.Axis1Name is null && product.Variants.Count == 0)
+        var conflict = await SaveProductAsync(product, now, ct);
+        if (conflict is not null) return conflict;
+
+        return Ok(await ToDtoAsync(product, ct));
+    }
+
+    private async Task<IActionResult?> SaveProductAsync(
+        Product product, DateTimeOffset now, CancellationToken ct)
+    {
+        // Yeni eksensiz kartta veya eksen kapatılınca bir kez ayır. Var olan
+        // varyantın barkodu ve sayaç sıradan bir düzenlemede değişmez.
+        var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
+        if (needsVariant)
         {
+            var allocated = await _barcodes.AllocateAsync(product.LicenseId, 1, ct);
+            var created = BuildAutoVariant(product, now, allocated[0]);
             // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
             // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
             // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
-            var created = BuildAutoVariant(product, now);
             product.Variants.Add(created);
             _db.ProductVariants.Add(created);
         }
 
-        // Ürün kodu burada değişmiyor; benzersizlik yarışı yalnız Create'te olabilir.
-        await _db.SaveChangesAsync(ct);
-
-        return Ok(await ToDtoAsync(product, ct));
+        try
+        {
+            // Sayaç, varyant ve kart aynı işlemde yazılır.
+            await _db.SaveChangesAsync(ct);
+            return null;
+        }
+        catch (DbUpdateException ex) when (CatalogWriteConflict.ProductCode(ex))
+        {
+            return Problem(title: "code-race",
+                detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
+                statusCode: 409);
+        }
+        catch (DbUpdateException ex) when (needsVariant &&
+            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)))
+        {
+            return CatalogWriteConflict.CounterBusy(this);
+        }
     }
 
     [AllowStockStaff]
@@ -752,11 +749,13 @@ public sealed class PanelProductsController : ControllerBase
             : Problem(title: "category-not-found", detail: "Kategori bulunamadı.", statusCode: 400);
     }
 
-    private static ProductVariant BuildAutoVariant(Product product, DateTimeOffset now) => new()
+    private static ProductVariant BuildAutoVariant(
+        Product product, DateTimeOffset now, string barcode) => new()
     {
         Id = Guid.NewGuid(),
         LicenseId = product.LicenseId,
         ProductId = product.Id,
+        Barcode = barcode,
         // Eksen değeri yok; Axis*ValueNorm boş dize kalır ve UNIQUE indeks
         // ürün başına tek otomatik satıra izin verir.
         IsActive = true,

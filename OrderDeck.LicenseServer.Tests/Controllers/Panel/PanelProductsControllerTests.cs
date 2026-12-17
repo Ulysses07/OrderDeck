@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -65,10 +66,12 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
                && errors.TryGetProperty(field, out _);
     }
 
-    private async Task<(HttpClient client, Guid licenseId)> SeedAsync()
+    private Task<(HttpClient client, Guid licenseId)> SeedAsync() => SeedAsync(_factory);
+
+    private static async Task<(HttpClient client, Guid licenseId)> SeedAsync(ApiFactory factory)
     {
-        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
-        using var scope = _factory.Services.CreateScope();
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var license = new License
         {
@@ -196,6 +199,91 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         var second = await CreateProductAsync(client, "İkinci");
 
         second.Code.Should().Be("SK00002");
+        second.Variants.Single().Barcode.Should().Be("0000000002");
+    }
+
+    [Fact]
+    public async Task OtomatikBarkod_ElleAlinmisNumarayiYalnizKendiLisansindaAtlar()
+    {
+        var (client, _) = await SeedAsync();
+        var (other, _) = await SeedAsync();
+        var product = await CreateProductAsync(client, "Renkli", axis1Name: "Renk", axis1Role: 1);
+        var manual = await client.PostAsJsonAsync($"/api/panel/products/{product.Id}/variants",
+            new { axis1Value = "Mavi", isActive = true, barcode = "0000000001" });
+        manual.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var next = await CreateProductAsync(client, "Tek kalem");
+        var first = await CreateProductAsync(other, "Diğer lisans");
+
+        next.Variants.Single().Barcode.Should().Be("0000000002");
+        first.Variants.Single().Barcode.Should().Be("0000000001");
+    }
+
+    // Yalnız HTTP hata eşlemesini sınıyoruz. Gerçek iki yazıcı AutoBarcodeRelationalTests'te.
+    [Theory]
+    [InlineData("urun")]
+    [InlineData("eksen")]
+    [InlineData("tekli")]
+    [InlineData("toplu")]
+    public async Task IlkSayacCakismasi_OtomatikNumarayiElleGirilmisGibiGostermez(string path)
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        var other = await CreateProductAsync(client, "Diğer", axis1Name: "Renk", axis1Role: 1);
+        var target = await CreateProductAsync(client, "Hedef", axis1Name: "Renk", axis1Role: 1);
+        factory.Fault.BeforeFailure = async () => await PostVariantAsync(client, other.Id, "Mavi");
+        var item = new { axis1Value = "Siyah", isActive = true };
+        var variants = $"/api/panel/products/{target.Id}/variants";
+
+        var response = await (path switch
+        {
+            "urun" => PostProductAsync(client, "Yeni"),
+            "eksen" => PutProductAsync(client, target),
+            "tekli" => client.PostAsJsonAsync(variants, item),
+            "toplu" => client.PostAsJsonAsync($"{variants}/bulk", new { items = new[] { item } }),
+            _ => throw new ArgumentOutOfRangeException(nameof(path)),
+        });
+
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await TitleAsync(response)).Should().Be("barcode-counter-busy");
+    }
+
+    [Fact]
+    public async Task SayacKaydindakiIlgisizHata_CakismaOlarakYutulmaz()
+    {
+        await using var factory = new CounterFaultFactory();
+        var (client, _) = await SeedAsync(factory);
+        var target = await CreateProductAsync(client, "Renkli", axis1Name: "Renk", axis1Role: 1);
+        factory.Fault.BeforeFailure = () => Task.CompletedTask;
+        factory.Fault.SqlNumber = 547;
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => PostVariantAsync(client, target.Id, "Siyah"));
+    }
+
+    private sealed class CounterFaultFactory : ApiFactory
+    {
+        public CounterFault Fault { get; } = new();
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Fault);
+    }
+
+    private sealed class CounterFault : SaveChangesInterceptor
+    {
+        public Func<Task>? BeforeFailure;
+        public int SqlNumber = 2627;
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
+        {
+            if (BeforeFailure is not { } before || eventData.Context is not LicenseDbContext db)
+                return result;
+            var counter = db.ChangeTracker.Entries<BarcodeCounter>().SingleOrDefault();
+            if (counter is null) return result;
+
+            BeforeFailure = null;
+            await before();
+            throw new DbUpdateException("Sayaç yazılamadı",
+                SqlExceptionFactory.Create(SqlNumber, "Kayıt hatası 'PK_BarcodeCounters'"), [counter]);
+        }
     }
 
     /// <summary>
@@ -394,6 +482,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         product.Variants.Should().HaveCount(1);
         product.Variants[0].Axis1Value.Should().BeNull();
         product.Variants[0].Axis2Value.Should().BeNull();
+        product.Variants[0].Barcode.Should().Be("0000000001");
     }
 
     [Fact]
@@ -607,7 +696,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Update_keeps_the_single_auto_variant()
     {
-        var (client, _) = await SeedAsync();
+        var (client, licenseId) = await SeedAsync();
         var product = await CreateProductAsync(client, "Tek kalem");
 
         var resp = await client.PutAsJsonAsync($"/api/panel/products/{product.Id}", new
@@ -622,6 +711,11 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         var dto = (await resp.Content.ReadFromJsonAsync<ProductDto>())!;
         dto.Code.Should().Be(product.Code); // SK00001 — değişmez
         dto.Variants.Single().Axis1Value.Should().BeNull();
+        dto.Variants.Single().Id.Should().Be(product.Variants.Single().Id);
+        dto.Variants.Single().Barcode.Should().Be("0000000001");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.BarcodeCounters.Single(c => c.LicenseId == licenseId).Next.Should().Be(2);
     }
 
     [Fact]
@@ -890,6 +984,7 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
         dto.Axis1Name.Should().BeNull();
         dto.Axis1Role.Should().BeNull();
         dto.Variants.Single().Axis1Value.Should().BeNull();
+        dto.Variants.Single().Barcode.Should().Be("0000000001");
         AssertVariantAxesAreUnique(product.Id);
     }
 

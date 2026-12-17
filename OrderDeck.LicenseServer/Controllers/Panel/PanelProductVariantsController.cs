@@ -72,8 +72,9 @@ public sealed class PanelProductVariantsController : ControllerBase
             product.LicenseId, req.Barcode, ct);
         if (barcode is null) return barcodeError!;
 
+        var automatic = Trim(req.Barcode) is null;
         var barcodeConflict = await BarcodeTakenAsync(
-            product.LicenseId, barcode, excludeId: null, ct);
+            product.LicenseId, barcode, excludeId: null, ct, automatic);
         if (barcodeConflict is not null) return barcodeConflict;
 
         var now = DateTimeOffset.UtcNow;
@@ -96,29 +97,18 @@ public sealed class PanelProductVariantsController : ControllerBase
         {
             await _db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException ex)
+        catch (DbUpdateException ex) when (automatic && CatalogWriteConflict.Counter(ex))
         {
-            // Yarış: ön kontrolden sonra başka bir istek aynı kırılımı aldı
-            // (panelde çift tıklama ya da iki sekme yeter). Sebebi SQL hata numarasından
-            // ayıklamıyoruz — sağlayıcıya bağımlı olur, PostgreSQL göçünde
-            // sessizce çürür; tekrar SORMAK hem bağımsız hem kesin.
-            //
-            // DİKKAT — bu üç satır uçtan uca test EDİLEMEZ: EF InMemory benzersiz
-            // indeksi zorlamadığı için istisna testte hiç atılmıyor. Kararın
-            // kendisi bu yüzden burada değil, iki yolun da çağırdığı
-            // VariantValuesTakenAsync'te duruyor; testler onu ön kontrol
-            // üzerinden geçiyor ve burası yalnız tesisat kalıyor.
-            //
-            // excludeId null — toplu yolla (CreateBulk) aynı: satır yazılamadığı
-            // için veritabanında dışlanacak bir kayıt yok. Kendi Id'sini geçmek
-            // etkisiz ama aynı soruyu iki farklı biçimde sormak olurdu.
+            return CounterBusy(ex);
+        }
+        catch (DbUpdateException ex) when (CatalogWriteConflict.Variant(ex))
+        {
             var raced = await VariantValuesTakenAsync(product.Id, built, excludeId: null, ct);
             if (raced is not null) return raced;
             var racedBarcode = await BarcodeTakenAsync(
-                product.LicenseId, barcode, excludeId: null, ct);
+                product.LicenseId, barcode, excludeId: null, ct, automatic);
             if (racedBarcode is not null) return racedBarcode;
-            if (CounterRaced(ex)) return CounterBusy(ex);
-            throw; // Benzersizlik değilse yutma — bilinmeyen veri hatası 500 olmalı.
+            throw;
         }
 
         return Created(
@@ -234,12 +224,20 @@ public sealed class PanelProductVariantsController : ControllerBase
                     detail: $"'{code}' barkodu listede birden fazla kez var.",
                     statusCode: 409);
 
-        foreach (var code in barcodes)
+        // Karışık partide çakışan numaranın kaynağını satırın konumu belirler.
+        async Task<IActionResult?> FindBarcodeConflictAsync()
         {
-            var barcodeConflict = await BarcodeTakenAsync(
-                product.LicenseId, code, excludeId: null, ct);
-            if (barcodeConflict is not null) return barcodeConflict;
+            for (var i = 0; i < barcodes.Count; i++)
+            {
+                var conflict = await BarcodeTakenAsync(
+                    product.LicenseId, barcodes[i], excludeId: null, ct, automatic: explicitCodes[i] is null);
+                if (conflict is not null) return conflict;
+            }
+            return null;
         }
+
+        var barcodeConflict = await FindBarcodeConflictAsync();
+        if (barcodeConflict is not null) return barcodeConflict;
 
         var now = DateTimeOffset.UtcNow;
         var variants = built.Select((segments, i) => new ProductVariant
@@ -262,7 +260,11 @@ public sealed class PanelProductVariantsController : ControllerBase
         {
             await _db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException ex)
+        catch (DbUpdateException ex) when (autoCount > 0 && CatalogWriteConflict.Counter(ex))
+        {
+            return CounterBusy(ex);
+        }
+        catch (DbUpdateException ex) when (CatalogWriteConflict.Variant(ex))
         {
             // Create'teki yarışın aynısı (gerekçe orada). Tek fark: hangi satırın
             // çakıştığını bilmiyoruz, hepsini yeniden soruyoruz.
@@ -271,13 +273,8 @@ public sealed class PanelProductVariantsController : ControllerBase
                 var raced = await VariantValuesTakenAsync(product.Id, segments, null, ct);
                 if (raced is not null) return raced;
             }
-            foreach (var code in barcodes)
-            {
-                var racedBarcode = await BarcodeTakenAsync(
-                    product.LicenseId, code, excludeId: null, ct);
-                if (racedBarcode is not null) return racedBarcode;
-            }
-            if (CounterRaced(ex)) return CounterBusy(ex);
+            var racedBarcode = await FindBarcodeConflictAsync();
+            if (racedBarcode is not null) return racedBarcode;
             throw;
         }
 
@@ -386,7 +383,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         {
             await _db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException ex)
+        catch (DbUpdateException ex) when (CatalogWriteConflict.Variant(ex))
         {
             // Create'teki yarışın aynısı (gerekçe orada); kendi satırı çakışma
             // sayılmasın diye dışlanıyor.
@@ -400,7 +397,6 @@ public sealed class PanelProductVariantsController : ControllerBase
             var racedBarcode = await BarcodeTakenAsync(
                 product.LicenseId, variant.Barcode, id, ct);
             if (racedBarcode is not null) return racedBarcode;
-            if (CounterRaced(ex)) return CounterBusy(ex);
             throw;
         }
 
@@ -559,7 +555,7 @@ public sealed class PanelProductVariantsController : ControllerBase
     /// ön kontrol hem sonrası yarış sınıflandırması tek metottan geçsin.
     /// </summary>
     private async Task<IActionResult?> BarcodeTakenAsync(
-        Guid licenseId, string barcode, Guid? excludeId, CancellationToken ct)
+        Guid licenseId, string barcode, Guid? excludeId, CancellationToken ct, bool automatic = false)
     {
         var exists = await _db.ProductVariants
             .AsNoTracking()
@@ -569,46 +565,21 @@ public sealed class PanelProductVariantsController : ControllerBase
 
         if (!exists) return null;
 
+        // Tahsis ile ön kontrol arasında da başka bir yazıcı numarayı alabilir.
+        if (automatic) return CatalogWriteConflict.CounterBusy(this);
+
         return Problem(title: "duplicate-barcode",
             detail: $"'{barcode}' barkodu başka bir varyantta kullanılıyor.",
             statusCode: 409);
     }
 
-    /// <summary>
-    /// Başarısız yazma <see cref="BarcodeCounter"/> satırı yüzünden mi?
-    ///
-    /// <para>Aynı lisansta iki eşzamanlı varyant yazımı sayacı aynı değerden
-    /// okur. Kaybeden ikisinden birini alır: satır zaten varsa RowVersion
-    /// uyuşmazlığı, lisansta İLK satır oluşuyorsa birincil anahtar çakışması.
-    /// İkisi de <see cref="DbUpdateException"/>, ikisinin de çaresi aynı —
-    /// tekrar dene. <see cref="BarcodeCounter"/>'ın kendi doc'u bu sözü zaten
-    /// veriyor ("çağıran 409 döner"); burada tutulmazsa panel 500 görür,
-    /// operatöre söylenecek hiçbir şey kalmaz ve sunucuda gereksiz bir alarm
-    /// çalar.</para>
-    ///
-    /// <para>SQL hata numarasına DEĞİL, başarısız girdinin türüne bakıyoruz:
-    /// numara sağlayıcıya bağımlı olur ve PostgreSQL göçünde sessizce çürür
-    /// — <c>DbUpdateException</c> yakalarken zaten verilmiş karar.</para>
-    ///
-    /// <para><b>Testsiz:</b> EF InMemory ne benzersiz indeksi ne RowVersion'ı
-    /// zorluyor, istisna testte hiç doğmuyor. Dosyadaki diğer yarış dallarıyla
-    /// aynı durum ve aynı gerekçe.</para>
-    /// </summary>
-    private static bool CounterRaced(DbUpdateException ex) =>
-        ex.Entries.Any(e => e.Entity is BarcodeCounter);
-
-    /// <summary>Sayaç satırının yazımı düştü: 409, tekrar dene. Günlüğe düşer —
-    /// EF'in kendi kayıt hatası günlüğü Debug'da (LicenseDbContext) ve bu dal
-    /// nedeni yalnız girdinin türünden çıkarıyor; beklenmeyen bir hata sessiz
-    /// kalmasın. Yalnız tür + SQL numarası (iletisi anahtar değeri taşıyabilir).</summary>
     private IActionResult CounterBusy(DbUpdateException ex)
     {
+        // SQL iletisi anahtar değeri taşıyabilir. Yalnız tür ve numarayı yaz.
         _log.LogWarning(
             "Varyant kaydında barkod sayacı yazılamadı ({ExceptionType}, SqlError={SqlError}); barcode-counter-busy dönülüyor",
             ex.GetType().Name, (ex.InnerException as Microsoft.Data.SqlClient.SqlException)?.Number);
-        return Problem(title: "barcode-counter-busy",
-            detail: "Aynı anda başka bir barkod işlemi yapıldı; tekrar dene.",
-            statusCode: 409);
+        return CatalogWriteConflict.CounterBusy(this);
     }
 
     /// <summary>
@@ -680,4 +651,29 @@ public sealed class PanelProductVariantsController : ControllerBase
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
         => PanelLicenseScope.ResolveAsync(_db, User, ct);
+}
+
+// Ürün ve varyant aynı kayıtta birden çok tekillik kuralına takılabilir.
+// Yalnız sayaç satırının izlenmesi, hatanın sayaç yarışı olduğunu göstermez.
+internal static class CatalogWriteConflict
+{
+    public static bool Counter(DbUpdateException ex) =>
+        (ex is DbUpdateConcurrencyException && ex.Entries.Any(e => e.Entity is BarcodeCounter))
+        || Violates(ex, "PK_BarcodeCounters");
+
+    public static bool ProductCode(DbUpdateException ex) => Violates(ex, "IX_Products_LicenseId_Code");
+
+    public static bool Barcode(DbUpdateException ex) => Violates(ex, "IX_ProductVariants_LicenseId_Barcode");
+
+    public static bool Variant(DbUpdateException ex) =>
+        Barcode(ex) || Violates(ex, "IX_ProductVariants_ProductId_Axis1ValueNorm_Axis2ValueNorm");
+
+    private static bool Violates(DbUpdateException ex, string index) =>
+        ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 } sql
+        && sql.Message.Contains($"'{index}'", StringComparison.Ordinal);
+
+    public static IActionResult CounterBusy(ControllerBase controller) =>
+        controller.Problem(title: "barcode-counter-busy",
+            detail: "Aynı anda başka bir barkod işlemi yapıldı; tekrar dene.",
+            statusCode: 409);
 }
