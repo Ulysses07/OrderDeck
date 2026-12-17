@@ -23,7 +23,7 @@ namespace OrderDeck.LicenseServer.Tests.Auth;
 /// Stok elemanı rolü (Faz 1a). Kural: <c>stock</c> rolü için her uç varsayılan
 /// olarak kapalı; yalnız <c>[AllowStockStaff]</c> ile işaretli uçlar açık.
 /// </summary>
-public class StockStaffScopeTests : IClassFixture<ApiFactory>
+public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 {
     private readonly ApiFactory _factory;
     public StockStaffScopeTests(ApiFactory f) => _factory = f;
