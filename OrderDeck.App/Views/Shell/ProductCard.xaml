@@ -153,10 +153,10 @@
                         Text="{Binding SellerAxisSuffix, Mode=OneWay}"
                         Foreground="{StaticResource OD.Brush.TextDim}"/></TextBlock>
 
-                <!-- Varyantsız (tek varyantlı, eksensiz) üründe liste tek
-                     rozet gösterir; başlık yine de anlamlı kalıyor. -->
                 <TextBlock Text="VARYANTLAR" Style="{StaticResource OD.Text.Micro}"
-                           Margin="{StaticResource OD.Pad.Top5}"/>
+                           Margin="{StaticResource OD.Pad.Top5}"
+                           Visibility="{Binding HasVisibleVariants,
+                                        Converter={StaticResource BoolToVisibleConverter}}"/>
                 <ItemsControl ItemsSource="{Binding Variants}"
                               ItemTemplate="{StaticResource VariantChip}">
                     <ItemsControl.ItemsPanel>
@@ -165,17 +165,24 @@
                         </ItemsPanelTemplate>
                     </ItemsControl.ItemsPanel>
                 </ItemsControl>
-                <!-- Varyanta bağlanmamış bakiye. Sıfırsa hiç çizilmiyor: her
-                     eksenli üründe "Varyantsız: 0" yazmak kartı gürültüye
-                     boğardı. İki Run arasındaki satır sonu + girinti TEK
-                     BOŞLUĞA sadeleşiyor (yukarıdaki ad/son ek notunun aynısı),
-                     bu yüzden metinde ayrıca boşluk YOK. -->
+                <!-- Görünür rozet yoksa tek stok satırı sıfırda da görünür. -->
                 <TextBlock Style="{StaticResource OD.Text.Micro}"
                            Margin="{StaticResource OD.Pad.Top5}"
                            Visibility="{Binding HasProductLevelQuantity,
                                         Converter={StaticResource BoolToVisibleConverter}}">
-                    <Run Text="Varyantsız:"/>
-                    <Run Text="{Binding ProductLevelQuantity, Mode=OneWay}"/>
+                    <Run Text="{Binding ProductLevelLabel, Mode=OneWay}"/>
+                    <Run Text="{Binding ProductLevelQuantity, Mode=OneWay}">
+                        <Run.Style>
+                            <Style TargetType="Run">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsAxislessStockNegative}" Value="True">
+                                        <Setter Property="Foreground"
+                                                Value="{StaticResource OD.Brush.Accent}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Run.Style>
+                    </Run>
                 </TextBlock>
 
                 <!-- Etiket basma çekmecesini açar. Komut ProductCardViewModel'de

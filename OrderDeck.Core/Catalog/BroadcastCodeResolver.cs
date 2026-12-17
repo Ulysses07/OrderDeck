@@ -181,7 +181,7 @@ public sealed record BroadcastCodeResolution(
 {
     public bool HasViewerAxis => ViewerAxisIndex != 0;
 
-    private bool HasAnyAxis => Product.Axis1Name is not null || Product.Axis2Name is not null;
+    public bool HasAnyAxis => Product.Axis1Name is not null || Product.Axis2Name is not null;
 
     /// <summary>
     /// Sipariş satırına yazılacak varyant kimliği.

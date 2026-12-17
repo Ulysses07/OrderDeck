@@ -22,6 +22,9 @@ public sealed class ProductStockSnapshot
     /// <summary>Varyanta bağlanmamış (ürün düzeyindeki) bakiye.</summary>
     public int ProductLevel { get; }
 
+    /// <summary>Bekleyen satışlar düşüldükten sonra ürün geneli ve tüm varyantların toplamı.</summary>
+    public int Total => ProductLevel + _byVariant.Values.Sum();
+
     /// <summary>
     /// Varyantın bakiyesi. Bilinmeyen varyant <b>0</b> döner, istisna değil:
     /// sunucu sıfır bakiyeli anahtar için hiç satır göndermiyor, "yok" ile

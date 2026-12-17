@@ -104,6 +104,7 @@ public sealed partial class ProductCardViewModel : ObservableObject
     private void RaisePhotoPathChanged() => OnPropertyChanged(nameof(PhotoAbsolutePath));
 
     public ObservableCollection<CatalogVariantViewModel> Variants { get; } = new();
+    public bool HasVisibleVariants => Variants.Count > 0;
 
     private static readonly System.Globalization.CultureInfo TrCulture =
         System.Globalization.CultureInfo.GetCultureInfo("tr-TR");
@@ -153,12 +154,11 @@ public sealed partial class ProductCardViewModel : ObservableObject
     /// </summary>
     public string? PhotoAbsolutePath => _photos.ResolveAbsolute(CoverPhotoKey);
 
-    /// <summary>
-    /// Hiçbir varyanta bağlanmamış bakiye. Sıfırdan farklıysa kartta tek satır
-    /// olarak gösteriliyor: eksensiz ürünlerde satışın tamamı buradan düşer,
-    /// eksenli üründe ise sıfırdan farklı bir değer panelde varyanta
-    /// bağlanmamış bir hareket olduğunu söyler — operatörün görmesi gerekir.
-    /// </summary>
+    private bool IsAxisless => _resolution is { HasAnyAxis: false };
+    public string ProductLevelLabel => IsAxisless ? "Stok:" : "Varyantsız:";
+    public bool IsAxislessStockNegative => IsAxisless && ProductLevelQuantity < 0;
+
+    /// <summary>Eksensiz üründe toplam stok, eksenli üründe varyanta bağlanmamış bakiye.</summary>
     public int ProductLevelQuantity
     {
         get => _productLevelQuantity;
@@ -168,11 +168,12 @@ public sealed partial class ProductCardViewModel : ObservableObject
             _productLevelQuantity = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(HasProductLevelQuantity));
+            OnPropertyChanged(nameof(IsAxislessStockNegative));
         }
     }
     private int _productLevelQuantity;
 
-    public bool HasProductLevelQuantity => ProductLevelQuantity != 0;
+    public bool HasProductLevelQuantity => HasProduct && (!HasVisibleVariants || ProductLevelQuantity != 0);
 
     /// <summary>
     /// Rozetlerdeki sayıları YERİNDE tazeler; koleksiyonu yeniden kurmaz.
@@ -194,7 +195,7 @@ public sealed partial class ProductCardViewModel : ObservableObject
         foreach (var chip in Variants)
             chip.Quantity = snapshot.For(chip.VariantId);
 
-        ProductLevelQuantity = snapshot.ProductLevel;
+        ProductLevelQuantity = _resolution.HasAnyAxis ? snapshot.ProductLevel : snapshot.Total;
     }
 
     /// <summary>
@@ -235,14 +236,21 @@ public sealed partial class ProductCardViewModel : ObservableObject
                 : string.Empty;
 
             Variants.Clear();
-            // Süzme ve pasif eleme çözümleyicide yapıldı; kart yalnız gösteriyor.
-            foreach (var v in _resolution.Variants)
-                Variants.Add(new CatalogVariantViewModel(v, _resolution.Product.Code));
+            // Eksensiz ürünün otomatik varyantı barkod ve baskı için çözümde kalır.
+            if (_resolution.HasAnyAxis)
+            {
+                foreach (var v in _resolution.Variants)
+                    Variants.Add(new CatalogVariantViewModel(v, _resolution.Product.Code));
+            }
         }
 
         RefreshBalances();
 
         OnPropertyChanged(nameof(HasProduct));
         OnPropertyChanged(nameof(IsUnknown));
+        OnPropertyChanged(nameof(HasVisibleVariants));
+        OnPropertyChanged(nameof(ProductLevelLabel));
+        OnPropertyChanged(nameof(HasProductLevelQuantity));
+        OnPropertyChanged(nameof(IsAxislessStockNegative));
     }
 }

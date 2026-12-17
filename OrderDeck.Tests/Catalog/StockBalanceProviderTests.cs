@@ -73,6 +73,27 @@ public class StockBalanceProviderTests
     }
 
     [Fact]
+    public void Total_BekleyenlerDusulduktenSonraTumAnahtarlariToplar()
+    {
+        var (db, stock, labels, provider) = Fx();
+        using var _ = db;
+
+        var pid = Guid.NewGuid().ToString("N");
+        var vid = Guid.NewGuid().ToString("N");
+        stock.ApplyPage([
+            new CatalogStockBalance(pid, vid, 10),
+            new CatalogStockBalance(pid, Guid.NewGuid().ToString("N"), 5),
+            new CatalogStockBalance(pid, null, -3)
+        ], new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+        labels.Insert(Row(Guid.NewGuid().ToString("N"), pid, null));
+        labels.Insert(Row(Guid.NewGuid().ToString("N"), pid, vid));
+        // Bu varyant için henüz sunucu satırı yok.
+        labels.Insert(Row(Guid.NewGuid().ToString("N"), pid, Guid.NewGuid().ToString("N")));
+
+        provider.ForProduct(pid).Total.Should().Be(9);
+    }
+
+    [Fact]
     public void Unknown_variant_reads_as_zero()
     {
         var (db, _s, _l, provider) = Fx();
