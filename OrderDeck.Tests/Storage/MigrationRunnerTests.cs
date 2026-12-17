@@ -9,6 +9,26 @@ namespace OrderDeck.Tests.Storage;
 public class MigrationRunnerTests
 {
     [Fact]
+    public void Goc050_EskiBagsizEtiketiSerbestSatisSaymaz()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
+        using var conn = db.Open();
+        conn.Execute("""
+            INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt)
+            VALUES (@id, 'instagram', @username, 1, 1);
+            INSERT INTO StreamSession (Id, StartedAt) VALUES (@id, 1);
+            INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Code, Price, AddedAt)
+            VALUES (@id, @id, @id, 'instagram', @username, 'A12', 'A12', 90, 1);
+            """, new { id = Guid.NewGuid().ToString("N"), username = $"izleyici-{Guid.NewGuid():N}" });
+
+        new MigrationRunner(db).Run();
+
+        conn.Query<decimal>("SELECT Price FROM Label WHERE IsFreeSale=0 AND ProductId IS NULL AND ProductVariantId IS NULL")
+            .Should().Equal(90m);
+    }
+
+    [Fact]
     public void Run_creates_all_tables_at_version_5_with_dropped_legacy_columns()
     {
         using var db = new InMemorySqlite();
@@ -29,7 +49,7 @@ public class MigrationRunnerTests
         tables.Should().NotContain("LabelBackup");
 
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(49);
+        version.Should().Be(50);
 
         // Migration 018 added the Shipment table for kümülatif kargo dosyası.
         tables.Should().Contain("Shipment");
@@ -82,7 +102,7 @@ public class MigrationRunnerTests
 
         using var conn = db.Open();
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(49);
+        version.Should().Be(50);
     }
 
     [Fact]

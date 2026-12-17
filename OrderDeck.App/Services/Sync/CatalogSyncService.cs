@@ -51,6 +51,9 @@ public sealed class CatalogSyncService
     /// </summary>
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>Boş da olsa tam katalog kaydedildi. Fotoğraflar henüz indirilmemiş olabilir.</summary>
+    public event EventHandler? CatalogReplaced;
+
     // Yalnız kapının içinde okunup yazılıyor (SyncOnceAsync → SyncCoreAsync).
     // Kilit olmasaydı iki tur bu ikiliyi yarı yazılmış hâlde görebilirdi:
     // yeni Key + eski Id, yani BAŞKA bir lisansın katalogu. SemaphoreSlim'in
@@ -104,10 +107,11 @@ public sealed class CatalogSyncService
 
     private async Task<int> SyncCoreAsync(CancellationToken ct)
     {
-        var licenseKey = _licenseProvider.CurrentLicenseKey;
+        var selection = _licenseProvider.GetLicenseSelection();
+        var licenseKey = selection.Key;
         if (string.IsNullOrEmpty(licenseKey)) return 0;
 
-        var licenseId = await ResolveLicenseIdAsync(licenseKey, ct);
+        var licenseId = await ResolveLicenseIdAsync(licenseKey, ct).ConfigureAwait(false);
         if (licenseId is null) return 0;
 
         try
@@ -118,7 +122,7 @@ public sealed class CatalogSyncService
 
             for (var page = 0; page < MaxPages; page++)
             {
-                var batch = await _api.GetCatalogProductsAsync(licenseId.Value, after, PageSize, ct);
+                var batch = await _api.GetCatalogProductsAsync(licenseId.Value, after, PageSize, ct).ConfigureAwait(false);
 
                 // Tek güvenilir bitiş işareti BOŞ sayfa — GetCatalogProductsAsync'in
                 // XML dokümanı bunu koyu yazıyor. "Kısa sayfa = son sayfa" kuralı
@@ -160,14 +164,26 @@ public sealed class CatalogSyncService
                 return 0;
             }
 
-            var categories = await _api.GetCatalogCategoriesAsync(licenseId.Value, ct);
+            var categories = await _api.GetCatalogCategoriesAsync(licenseId.Value, ct).ConfigureAwait(false);
 
             // Buraya geldiysek tam anlık görüntü elimizde: tek transaction'da yaz.
-            _repo.Replace(
+            var committed = _repo.TryReplace(
                 pulled.Select(ToProduct).ToList(),
                 pulled.SelectMany(ToVariants).ToList(),
                 categories.Select(ToCategory).ToList(),
-                pulled.SelectMany(ToBroadcastCodes).ToList());
+                pulled.SelectMany(ToBroadcastCodes).ToList(),
+                () =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return _licenseProvider.GetLicenseSelection() == selection;
+                });
+            if (!committed)
+            {
+                _log.LogInformation("Lisans seçimi değişti. Önceki katalog turu kaydedilmedi.");
+                return 0;
+            }
+
+            CatalogReplaced?.Invoke(this, EventArgs.Empty);
 
             // Save ve Prune AYNI iş parçacığında, sırayla — ve turlar arası
             // örtüşme SyncOnceAsync'teki kapıyla engelleniyor: CatalogPhotoCache

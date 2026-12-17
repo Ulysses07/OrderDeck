@@ -42,6 +42,9 @@ public sealed class CatalogSyncServiceTests
     {
         private string? _key;
         private int _reads;
+        private long _generation;
+
+        public (string? Key, long Generation) GetLicenseSelection() => (CurrentLicenseKey, _generation);
 
         public int Reads => Volatile.Read(ref _reads);
         public Action<int>? OnRead { get; set; }
@@ -54,7 +57,10 @@ public sealed class CatalogSyncServiceTests
                 OnRead?.Invoke(n);
                 return Volatile.Read(ref _key);
             }
-            set => Volatile.Write(ref _key, value);
+            set
+            {
+                if (Interlocked.Exchange(ref _key, value) != value) Interlocked.Increment(ref _generation);
+            }
         }
     }
 
@@ -600,6 +606,59 @@ public sealed class CatalogSyncServiceTests
     }
 
     // ── Ya hep ya hiç ─────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task LisansSecimiTurIcindeDegisipGeriGelirse_GecikenKatalogKaydedilmez()
+    {
+        using var h = Harness.WithProductPages([2]);
+        await h.Service.SyncOnceAsync(CancellationToken.None);
+        var old = h.DropFirstProduct();
+        var events = 0;
+        h.Service.CatalogReplaced += (_, _) => events++;
+        h.OnCategoriesRequest = () =>
+        {
+            h.SetLicenseKey($"lisans-{Guid.NewGuid():N}");
+            h.SetLicenseKey(TestLicenseKey);
+        };
+        (await h.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(0);
+        h.Repo.GetProductById(old.Id.ToString("N")).Should().NotBeNull();
+        events.Should().Be(0);
+
+        h.OnCategoriesRequest = null;
+        (await h.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(1);
+        h.Repo.GetProductById(old.Id.ToString("N")).Should().BeNull();
+        events.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task TamKatalog_CommittenSonraFotograflardanOnce_BirKezBildirir()
+    {
+        using var h = Harness.WithProductPages([1, 1], withPhotos: true);
+        var events = new List<(bool Complete, int Photos)>();
+        h.Service.CatalogReplaced += (_, _) =>
+            events.Add((h.Repo.FindByCode("A2") is not null, h.PhotoDownloads));
+
+        await h.Service.SyncOnceAsync(CancellationToken.None);
+
+        events.Should().Equal((true, 0));
+        h.PhotoDownloads.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task SifirDonenTur_YarimsaBildirmez_BossaBildirir()
+    {
+        using var partial = Harness.WithProductPages([1, 1]);
+        using var empty = Harness.WithProductPages([]);
+        partial.FailProductPage(1);
+        var events = new List<object?>();
+        partial.Service.CatalogReplaced += (sender, _) => events.Add(sender);
+        empty.Service.CatalogReplaced += (sender, _) => events.Add(sender);
+
+        (await partial.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(0);
+        events.Should().BeEmpty();
+        (await empty.Service.SyncOnceAsync(CancellationToken.None)).Should().Be(0);
+        events.Should().ContainSingle().Which.Should().BeSameAs(empty.Service);
+    }
 
     [Fact]
     public async Task A_failure_midway_leaves_the_previous_replica_untouched()

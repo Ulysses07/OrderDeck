@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using OrderDeck.Core.Catalog;
 
 namespace OrderDeck.Core.Sales;
 
@@ -86,7 +87,18 @@ public sealed record CodeCorrectionPlan(string? Code, PriceCorrectionPlan Plan);
 public sealed record CodePrice(decimal Price, int Correctable, IReadOnlyList<PriceGroup> Groups, int Shipped)
 {
     public bool IsMixed => Groups.Count > 1;
+    public decimal? CorrectionPrice { get; init; }
+    internal IReadOnlyDictionary<string, decimal> CorrectionPrices { get; init; } = new Dictionary<string, decimal>();
+
+    // İptal edilenler düşebilir. Onay, gösterilmemiş etikete veya değişmiş tutara genişlemez.
+    public bool Covers(CodePrice current) => current.CorrectionPrices.All(pair =>
+        CorrectionPrices.TryGetValue(pair.Key, out var price) && price == pair.Value);
+
+    internal bool Covers(IEnumerable<Label> current) => current.All(l =>
+        CorrectionPrices.TryGetValue(l.Id, out var price) && price == l.Price);
 }
+
+public sealed record CodePriceApproval(CatalogSaleApproval Sale, CodePrice Shown);
 
 /// <summary>Bir etiketin düzeltmesi: önceki hâli ve yeni fiyatı.</summary>
 public sealed record CorrectedLabel(Label Before, decimal NewPrice)

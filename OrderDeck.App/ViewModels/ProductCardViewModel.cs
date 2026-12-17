@@ -135,7 +135,8 @@ public sealed partial class ProductCardViewModel : ObservableObject
 
     /// <summary>Çözülmüş kod; sipariş akışı bunu kart üzerinden okur.</summary>
     public BroadcastCodeResolution? Resolution => _resolution;
-    private BroadcastCodeResolution? _resolution;
+    internal CatalogSaleTarget SaleTarget { get; private set; } = CatalogSaleTarget.Empty;
+    private BroadcastCodeResolution? _resolution => SaleTarget.Resolution;
 
     /// <summary>R2 nesne anahtarı; dosya yolu değil.</summary>
     [ObservableProperty]
@@ -208,7 +209,7 @@ public sealed partial class ProductCardViewModel : ObservableObject
     {
         var trimmed = (code ?? string.Empty).Trim();
 
-        _resolution = trimmed.Length == 0 ? null : _resolver.Resolve(trimmed);
+        SaleTarget = _resolver.Capture(trimmed);
 
         // Kod çözüldüyse kartta KATALOĞUN yazımı durur ("ates" yazana "Ateş"
         // gösterilir), çözülmediyse operatörün yazdığı ham metin. Kanonik hâli

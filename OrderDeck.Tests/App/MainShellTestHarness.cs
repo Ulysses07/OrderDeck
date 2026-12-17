@@ -114,6 +114,7 @@ internal static class MainShellTestHarness
     /// <param name="chatSources">YouTube, Facebook ve TikTok'un durum izleyicisi (sohbet şeridi, üst nokta, kenar
     /// çubuğu); null = yok, platform satırı çıkmaz.</param>
     /// <param name="chatReconnect">"Sohbeti yenile" sinyali; null = yenileme komutu çalıştırılamaz.</param>
+    /// <param name="catalogSync">Kartla aynı replika ve fotoğraf önbelleğini kullanan katalog servisi.</param>
     public static Harness Build(
         OrderDeck.App.Services.Drawers.IDrawerService? drawers = null,
         ILabelPrinter? printerOverride = null,
@@ -135,9 +136,11 @@ internal static class MainShellTestHarness
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
         OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
         IBankStateSource? bankStateSource = null,
-        Func<DekontEkleViewModel, GelenOdemelerViewModel>? gelenOdemelerFactory = null)
+        Func<DekontEkleViewModel, GelenOdemelerViewModel>? gelenOdemelerFactory = null,
+        Func<CatalogReplicaRepository, CatalogPhotoCache, CatalogSyncService>? catalogSync = null,
+        string? databasePath = null, Action? beforeLabelConnection = null)
     {
-        var db = new InMemorySqlite();
+        var db = new InMemorySqlite(databasePath);
         new MigrationRunner(db).Run();
 
         var clock = new Mock<IClock>();
@@ -150,7 +153,14 @@ internal static class MainShellTestHarness
 
         var customerSvc  = new CustomerService(customerRepo, sessionRepo, labelRepo, clock.Object);
         var sessionSvc   = new StreamSessionService(sessionRepo, clock.Object);
-        var labelSvc     = new LabelService(labelRepo, customerSvc, db, clock.Object);
+        IDbConnectionFactory labelDb = db;
+        if (beforeLabelConnection is not null)
+        {
+            var factory = new Mock<IDbConnectionFactory>();
+            factory.Setup(f => f.Open()).Callback(beforeLabelConnection).Returns(db.Open);
+            labelDb = factory.Object;
+        }
+        var labelSvc     = new LabelService(labelRepo, customerSvc, labelDb, clock.Object);
         var drawer       = new GiveawayDrawer();
         var giveawaySvc  = new GiveawayService(giveawayRepo, customerSvc, drawer, clock.Object);
 
@@ -173,15 +183,14 @@ internal static class MainShellTestHarness
             new PaymentRequestServiceTestHelpers.NullLicenseProvider(), clock.Object,
             NullLogger<IntakeFormSyncService>.Instance);
 
-        sessionSvc.Start("Test", new[] { "instagram" });
+        if (sessionSvc.GetActive() is null) sessionSvc.Start("Test", new[] { "instagram" });
 
         var catalogRepo = new CatalogReplicaRepository(db);
         var stockProvider = new StockBalanceProvider(
             new StockBalanceRepository(db), labelRepo);
-        var productCard = new ProductCardViewModel(
-            new BroadcastCodeResolver(catalogRepo),
-            new CatalogPhotoCache(Path.Combine(Path.GetTempPath(), "od-test-" + Guid.NewGuid().ToString("N"))),
-            stockProvider);
+        var photos = new CatalogPhotoCache(Path.Combine(Path.GetTempPath(), "od-test-" + Guid.NewGuid().ToString("N")));
+        var resolver = new BroadcastCodeResolver(catalogRepo);
+        var productCard = new ProductCardViewModel(resolver, photos, stockProvider);
 
         // Sahte diyalog servisi ŞART: gerçek WpfDialogService modal bir
         // MessageBox açar, koşuyu kilitler ve kendi mesaj döngüsünde alakasız
@@ -214,7 +223,8 @@ internal static class MainShellTestHarness
             viewers: viewers, instagramHealth: instagramHealth,
             chatSources: chatSources, chatReconnect: chatReconnect,
             gelenOdemelerFactory: drawers is null ? null : CreateGelenOdemeler,
-            bankStateSource: bankStateSource);
+            bankStateSource: bankStateSource, catalogSync: catalogSync?.Invoke(catalogRepo, photos),
+            codeResolver: resolver);
 
         return new Harness(vm, printer, db, labelSvc, customerRepo, sessionSvc, clock, dialogs, licenseKey) { Bus = bus };
     }

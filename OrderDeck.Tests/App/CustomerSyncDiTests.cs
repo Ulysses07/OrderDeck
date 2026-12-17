@@ -544,9 +544,13 @@ public sealed class CustomerSyncDiTests
             {
                 typeof(SyncStatusTracker), typeof(SyncPendingCounter), typeof(CustomerChangesPullService),
                 typeof(SessionOrderSyncService), typeof(SalesChangesPullService), typeof(IBankStateSource),
+                typeof(CatalogSyncService),
             });
         foreach (var p in syncParameters)
             host.Services.GetService(p.ParameterType).Should().NotBeNull(p.Name);
+        var hosted = host.Services.GetServices<IHostedService>().OfType<CatalogSyncHostedService>().Single();
+        PrivateField<CatalogSyncService>(hosted, "_service").Should().BeSameAs(
+            host.Services.GetRequiredService<CatalogSyncService>(), "kabuk arka plan turunun bildirimlerini dinler");
         host.Services.GetService<Func<global::OrderDeck.App.ViewModels.GelenOdemelerViewModel>>()
             .Should().NotBeNull("Gelen Ödemeler komutu yeni çekmeceyi bu fabrikadan açar");
     }

@@ -14,7 +14,7 @@ public sealed class LabelRepository
 
     /// <param name="write">Doluysa çağıranın paketinde (<c>LabelService.Add</c>: müşteri + etiket
     /// tek işlem, U12). Boşsa kendi bağlantısı — davranış değişmez.</param>
-    public void Insert(Label l, DbWrite? write = null)
+    public void Insert(Label l, DbWrite? write = null, bool isFreeSale = false)
     {
         // SQLite stores BOOLs as INTEGER — Dapper handles bool→0/1 conversion,
         // but we cast explicitly so the parameter type is unambiguous on
@@ -33,12 +33,13 @@ public sealed class LabelRepository
             @"INSERT INTO Label
               (Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code, Price, AddedAt, PrintedAt,
                IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt,
-               StockSyncedAt, ProductId, ProductVariantId)
+               StockSyncedAt, ProductId, ProductVariantId, IsFreeSale)
               VALUES
               (@Id, @SessionId, " + CustomerIdSql.Resolve("@CustomerId") + @", @Platform, @Username, @DisplayName,
                @MessageText, @Code, @Price, @AddedAt, @PrintedAt,
                @IsBackupPromoted, @ParentLabelId, @IsTentativeBackup, @IsShippingFee, @ShipmentId, @SyncedAt,
-               @SyncedAt, @ProductId, @ProductVariantId)",
+               @SyncedAt, @ProductId, @ProductVariantId,
+               COALESCE((SELECT IsFreeSale FROM Label WHERE Id=@ParentLabelId), @IsFreeSale))",
             new
             {
                 l.Id, l.SessionId, l.CustomerId, l.Platform, l.Username, l.DisplayName, l.MessageText,
@@ -50,7 +51,8 @@ public sealed class LabelRepository
                 l.ShipmentId,
                 l.SyncedAt,
                 l.ProductId,
-                l.ProductVariantId
+                l.ProductVariantId,
+                IsFreeSale = isFreeSale ? 1 : 0
             });
     }
 
@@ -321,17 +323,21 @@ public sealed class LabelRepository
     /// F1–F3): FİYAT kutusu kodun fiyatını buradan okur, kod düzeyinde düzeltme bu etiketleri değiştirir. Kod
     /// eşleşmesi <see cref="SameCode"/> — "BU ÜRÜNDEN" sayacıyla (<see cref="CountSessionLabelsByCode"/>) aynı.</summary>
     public IReadOnlyList<Label> GetActiveBySessionAndCode(string sessionId, string code)
+        => GetActiveBySessionAndCode(sessionId, code, out _);
+
+    internal IReadOnlyList<Label> GetActiveBySessionAndCode(
+        string sessionId, string code, out HashSet<string> freeSales, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        var rows = conn.Query<Row>(
+        var rows = _factory.Query<Row>(write,
             @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
-                     Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
+                     Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision, IsFreeSale
               FROM Label
               WHERE SessionId=@sessionId AND Code IS NOT NULL AND length(Code) = length(@code)
                 AND CancelledAt IS NULL AND IsShippingFee = 0
               ORDER BY AddedAt, rowid",
-            new { sessionId, code }).ToList();
-        return rows.Where(r => SameCode(r.Code, code)).Select(Map).ToList();
+            new { sessionId, code }).Where(r => SameCode(r.Code, code)).ToList();
+        freeSales = rows.Where(r => r.IsFreeSale).Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        return rows.Select(Map).ToList();
     }
 
     /// <summary>
@@ -1022,6 +1028,7 @@ public sealed class LabelRepository
 
     private class Row
     {
+        public bool IsFreeSale { get; init; }
         public string Id { get; init; } = "";
         public string SessionId { get; init; } = "";
         public string CustomerId { get; init; } = "";

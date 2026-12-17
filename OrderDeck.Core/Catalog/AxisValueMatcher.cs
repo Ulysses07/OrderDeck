@@ -68,13 +68,7 @@ public static class AxisValueMatcher
     {
         if (axisValues.Count == 0) return AxisMatchResult.Empty;
 
-        var tokens = Tokenize(comment);
-        if (tokens.Count == 0) return AxisMatchResult.Empty;
-
-        var codeTokens = Tokenize(activeCode);
-        while (RemoveSequence(tokens, codeTokens)) { }
-
-        tokens.RemoveAll(Fillers.Contains);
+        var tokens = CommentTokens(comment, activeCode);
         if (tokens.Count == 0) return AxisMatchResult.Empty;
 
         // Uzun değer dizisi önce denenir: "50 ML" varken "ML" tek başına
@@ -140,6 +134,15 @@ public static class AxisValueMatcher
     }
 
     private sealed record Candidate(int Index, List<string> Tokens);
+
+    internal static List<string> CommentTokens(string? comment, string? activeCode)
+    {
+        var tokens = Tokenize(comment);
+        var codeTokens = Tokenize(activeCode);
+        while (RemoveSequence(tokens, codeTokens)) { }
+        tokens.RemoveAll(Fillers.Contains);
+        return tokens;
+    }
 
     private static IReadOnlyList<string> Project(IReadOnlyList<string> axisValues, SortedSet<int> hits)
         => hits.Select(i => axisValues[i]).ToList();

@@ -109,7 +109,7 @@ public sealed class RestoreServiceReplicaIdentityTests : IDisposable
         newId.Should().NotBe(backupId, "yedeğin kimliğiyle çalışmak yedeği alan veritabanının klonu olmak demek");
         newId.Should().NotBe(currentId);
         restored.GetPendingPreviousReplicaId().Should().Be(backupId);
-        SchemaVersion().Should().Be(49);
+        SchemaVersion().Should().Be(50);
         File.Exists(RestoreReplicaMarker.PathFor(_dbPath)).Should().BeFalse("049 sonrası yedekte işaret gerekmez");
         File.Exists(_dbPath + "-wal").Should().BeFalse();
         File.Exists(_dbPath + ".restoring").Should().BeFalse();
@@ -151,7 +151,7 @@ public sealed class RestoreServiceReplicaIdentityTests : IDisposable
         RestoreReplicaMarker.ApplyAtBoot(_dbPath, identity, NullLogger.Instance)
             .Should().Be(new RestoreMarkerOutcome(currentId, Unresolved: false));
 
-        SchemaVersion().Should().Be(49);
+        SchemaVersion().Should().Be(50);
         identity.GetReplicaId().Should().NotBeNull().And.NotBe(currentId);
         identity.GetPendingPreviousReplicaId().Should().Be(currentId);
         File.Exists(RestoreReplicaMarker.PathFor(_dbPath)).Should().BeFalse();

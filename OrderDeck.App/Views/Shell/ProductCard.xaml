@@ -71,19 +71,25 @@
             <!-- ── D: kod katalogda yok ─────────────────────────────────── -->
             <!-- "Ürün Tanımla" butonu KALDIRILDI: katalogun sahibi panel.
                  Operatöre ne yapacağı söyleniyor, akış kesilmiyor. -->
-            <StackPanel VerticalAlignment="Center"
-                        Visibility="{Binding IsUnknown,
-                                     Converter={StaticResource BoolToVisibleConverter}}">
-                <TextBlock Style="{StaticResource OD.Text.Micro}"
-                           HorizontalAlignment="Center">
-                    <Run Text="{Binding Code, Mode=OneWay}"/>
-                    <Run Text="katalogda yok"/>
-                </TextBlock>
-                <TextBlock Text="Ürünü panelden ekleyin"
-                           Style="{StaticResource OD.Text.Micro}"
-                           HorizontalAlignment="Center"
-                           Margin="{StaticResource OD.Pad.Top5}"/>
-            </StackPanel>
+            <DockPanel VerticalAlignment="Center"
+                       Visibility="{Binding IsUnknown,
+                                    Converter={StaticResource BoolToVisibleConverter}}">
+                <Button DockPanel.Dock="Right" Content="Kataloğu şimdi yenile"
+                        Style="{StaticResource OD.Button.Ghost}"
+                        VerticalAlignment="Center"
+                        FontSize="{StaticResource OD.Font.F1}" Padding="{StaticResource OD.Pad.2}"
+                        Command="{Binding DataContext.RefreshCatalogCommand,
+                                          RelativeSource={RelativeSource AncestorType=UserControl}}"/>
+                <StackPanel Margin="{StaticResource OD.Pad.Right3}">
+                    <TextBlock Style="{StaticResource OD.Text.Micro}" TextTrimming="CharacterEllipsis">
+                        <Run Text="{Binding Code, Mode=OneWay}"/>
+                        <Run Text="katalogda yok"/>
+                    </TextBlock>
+                    <TextBlock Text="Ürünü panelden ekleyin" Style="{StaticResource OD.Text.Micro}"/>
+                    <TextBlock Text="Bu satış stoktan düşmeyecek" Style="{StaticResource OD.Text.Micro}"
+                               Foreground="{StaticResource OD.Brush.Amber}" TextWrapping="Wrap"/>
+                </StackPanel>
+            </DockPanel>
 
             <!-- ── B: görüntüleme ───────────────────────────────────────── -->
             <!-- IsEditing gitti, bu bölümün tek koşulu HasProduct. Ama üç bölüm
@@ -191,11 +197,16 @@
                      UserControl'e — yani bu ProductCard'a, DataContext'i
                      MainShellViewModel — çıkıyor. Pencereye çıkma: MainWindow'un
                      DataContext'i yok (fotoğraf yüksekliğindeki notun aynısı). -->
-                <Button Content="Etiket bas"
-                        Style="{StaticResource OD.Button.Ghost}"
-                        Margin="{StaticResource OD.Pad.Top4}"
-                        Command="{Binding DataContext.PrintLabelsCommand,
-                                          RelativeSource={RelativeSource AncestorType=UserControl}}"/>
+                <DockPanel Margin="{StaticResource OD.Pad.Top4}">
+                    <Button DockPanel.Dock="Right" Content="Kataloğu şimdi yenile"
+                            Style="{StaticResource OD.Button.Ghost}"
+                            Command="{Binding DataContext.RefreshCatalogCommand,
+                                              RelativeSource={RelativeSource AncestorType=UserControl}}"/>
+                    <Button Content="Etiket bas"
+                            Style="{StaticResource OD.Button.Ghost}"
+                            Command="{Binding DataContext.PrintLabelsCommand,
+                                              RelativeSource={RelativeSource AncestorType=UserControl}}"/>
+                </DockPanel>
             </StackPanel>
         </Grid>
     </Border>
