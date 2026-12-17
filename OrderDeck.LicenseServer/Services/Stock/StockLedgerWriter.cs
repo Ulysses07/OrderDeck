@@ -50,16 +50,39 @@ public sealed class StockLedgerWriter
     {
         if (orders.Count == 0) return;
 
-        var orderIds = orders.Select(o => o.State.OrderId).Distinct().ToList();
+        var batch = await PrepareAsync(licenseId, orders.Select(o => o.State.OrderId),
+            orders.Select(o => o.State.ProductId), ct);
+        await ApplyAsync(batch, orders, now, ct);
+    }
+
+    internal sealed record ExistingRow(Guid OrderId, Guid ProductId, Guid? ProductVariantId, int Quantity);
+    internal sealed record Batch(Guid LicenseId, IReadOnlyList<ExistingRow> ExistingRows);
+
+    // Asıllar çözüldü, henüz katalog okunmadı. Geçmiş bağları da aynı kilit sırasına kat.
+    internal async Task<Batch> PrepareAsync(Guid licenseId, IEnumerable<Guid> ids,
+        IEnumerable<Guid?> productIds, CancellationToken ct)
+    {
+        var orderIds = ids.Distinct().ToList();
 
         // Önceki ürün bağı da gerekebilir. Mutabakatın iki tarafı aynı ürünün
         // eksenlerini kullanmalı, yoksa tekrarda yapay bir iade ve satış çıkar.
-        var existingRows = await _db.StockMovements
+        List<ExistingRow> existingRows = orderIds.Count == 0 ? [] : await _db.StockMovements
             .Where(m => m.LicenseId == licenseId
                         && m.OrderId != null
                         && orderIds.Contains(m.OrderId!.Value))
-            .Select(m => new { m.OrderId, m.ProductId, m.ProductVariantId, m.Quantity })
+            .Select(m => new ExistingRow(m.OrderId!.Value, m.ProductId, m.ProductVariantId, m.Quantity))
             .ToListAsync(ct);
+
+        await new ProductStructureLock(_db).AcquireForSalesAsync(licenseId,
+            productIds.OfType<Guid>().Concat(existingRows.Select(r => r.ProductId)), ct);
+        return new Batch(licenseId, existingRows);
+    }
+
+    internal async Task ApplyAsync(Batch batch, IReadOnlyList<LedgerOrderInput> orders,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        if (orders.Count == 0) return;
+        var (licenseId, existingRows) = batch;
 
         // Katalog kimliklerini doğrula. StockMovement GERÇEK FK taşıyor; var
         // olmayan bir id yazmaya kalkarsak tüm paket 500 olur.
@@ -83,7 +106,7 @@ public sealed class StockLedgerWriter
                 .ToDictionaryAsync(v => v.Id, v => v.ProductId, ct);
 
         var existingByOrder = existingRows
-            .GroupBy(r => r.OrderId!.Value)
+            .GroupBy(r => r.OrderId)
             .ToDictionary(
                 g => g.Key,
                 g => (IReadOnlyDictionary<StockKey, int>)g

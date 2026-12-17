@@ -64,7 +64,19 @@ public sealed class PanelStockController : ControllerBase
         Guid ProductId,
         Guid? ProductVariantId,
         [Range(0, 1_000_000)] int CountedQuantity,
-        [MaxLength(CatalogLimits.MovementNote)] string? Note);
+        [MaxLength(CatalogLimits.MovementNote)] string? Note,
+        string? ExpectedVersion = null);
+
+    public sealed record CountLine(
+        Guid? ProductVariantId,
+        [property: System.Text.Json.Serialization.JsonRequired]
+        [Range(0, 1_000_000)] int CountedQuantity);
+
+    public sealed record FullCountRequest(
+        Guid ProductId,
+        [Required] IReadOnlyList<CountLine> Lines,
+        [MaxLength(CatalogLimits.MovementNote)] string? Note = null,
+        string? ExpectedVersion = null);
 
     /// <summary>
     /// Bakiyeler. <c>productId</c> birden çok kez verilebilir; hiç verilmezse
@@ -147,6 +159,10 @@ public sealed class PanelStockController : ControllerBase
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return NoLicense();
 
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, req.ProductId, ProductLockMode.Shared, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
         if (target is null) return NotFound(TargetProblem());
 
@@ -166,90 +182,133 @@ public sealed class PanelStockController : ControllerBase
             CreatedByOperatorId = User.GetOperatorId(),
         });
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
+        var current = await ProductBalancesAsync(licenseId.Value, target, ct);
         return StatusCode(StatusCodes.Status201Created,
-            await CurrentBalanceAsync(licenseId.Value, target, key.ProductVariantId, ct));
+            new StockBalanceDto(req.ProductId, key.ProductVariantId, current.GetValueOrDefault(key)));
     }
 
-    /// <summary>
-    /// Sayım. İstemci <b>sayılan adedi</b> gönderir, sunucu farkı yazar.
-    ///
-    /// Neden fark: aradaki saniyelerde bir satış düşmüş olabilir. İstemci farkı
-    /// hesaplasaydı o satışı sessizce ezerdi. Fark sıfırsa hiçbir satır yazılmaz
-    /// — defter gürültüyle şişmesin.
-    /// </summary>
     [HttpPost("counts")]
     [AllowStockStaff]
-    public async Task<IActionResult> CreateCount(
+    public Task<IActionResult> CreateCount(
         [FromBody] CreateCountRequest req, CancellationToken ct)
+        => CountAsync(req.ProductId, [new CountLine(req.ProductVariantId, req.CountedQuantity)],
+            req.Note, req.ExpectedVersion, full: false, ct);
+
+    [HttpPost("full-counts")]
+    [AllowStockStaff]
+    public Task<IActionResult> CreateFullCount(
+        [FromBody] FullCountRequest req, CancellationToken ct)
+        => CountAsync(req.ProductId, req.Lines, req.Note, req.ExpectedVersion, full: true, ct);
+
+    private async Task<IActionResult> CountAsync(Guid productId, IReadOnlyList<CountLine> lines,
+        string? note, string? expectedVersion, bool full, CancellationToken ct)
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return NoLicense();
 
-        var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
-        if (target is null) return NotFound(TargetProblem());
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Shared, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
-        // Eski panel eksik otomatik satırı 0 gösterir. Bu mutlak sayımı genele
-        // yönlendirmek, hemen önce sayılmış ürünün tamamını sıfırlardı.
-        if (target.Axisless && req.ProductVariantId is not null)
-            return Problem(title: "axisless-count-use-product",
-                detail: "Bu ürün tek stokla sayılır. Paneli güncelle ve Ürün geneli satırını kullan.",
+        // Eski panelin otomatik hedefi, başka bir sayımla yarışmadan önce reddedilmeli.
+        var variantId = full ? null : lines[0].ProductVariantId;
+        if (expectedVersion is null && variantId is not null)
+        {
+            var target = await ResolveTargetAsync(licenseId.Value, productId, variantId, ct);
+            if (target is null) return NotFound(TargetProblem());
+            if (target.Axisless) return AxislessCountProblem();
+        }
+
+        if (transaction is not null && !await LockCountTargetsAsync(
+                licenseId.Value, productId, full, variantId, transaction, ct))
+            return Problem(title: "stock-count-conflict",
+                detail: "Bu stok için başka bir sayım işleniyor. Güncel bakiyeyle yeniden deneyin.",
                 statusCode: StatusCodes.Status409Conflict);
 
-        await using var transaction = _db.Database.IsSqlServer()
-            ? await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct)
-            : null;
-        if (transaction is not null)
-        {
-            var lockCode = await AcquireCountLockAsync(
-                licenseId.Value, req.ProductId, req.ProductVariantId, transaction, ct);
-            if (lockCode is -1 or -3)
-            {
-                await transaction.RollbackAsync(ct);
-                return Problem(
-                    title: "stock-count-conflict",
-                    detail: "Bu stok için başka bir sayım işleniyor; güncel bakiyeyle yeniden deneyin.",
-                    statusCode: StatusCodes.Status409Conflict);
-            }
-            if (lockCode == -2)
-                ct.ThrowIfCancellationRequested();
-            if (lockCode < 0)
-                throw new InvalidOperationException(
-                    $"SQL Server stock-count lock failed with code {lockCode}.");
-        }
+        var image = await new CountSnapshot(_db).ReadAsync(licenseId.Value, productId, ct);
+        if (image is null) return NotFound(TargetProblem());
 
-        var current = await CurrentBalanceAsync(licenseId.Value, target, req.ProductVariantId, ct);
-        var delta = req.CountedQuantity - current.Quantity;
+        // Silinen bir beden de eski görüntünün parçasıydı. Önce sürümü karşılaştır.
+        if (expectedVersion is not null && expectedVersion != image.Version)
+            return Problem(title: "stock-count-stale",
+                detail: "Stok veya ürün bilgileri değişti. Güncel sayımı açıp yeniden deneyin.",
+                statusCode: StatusCodes.Status409Conflict);
 
-        if (delta == 0)
-        {
-            if (transaction is not null)
-                await transaction.CommitAsync(ct);
-            return Ok(current);
-        }
+        if (lines.Any(l => l?.ProductVariantId is { } id && !image.Variants.ContainsKey(id)))
+            return NotFound(TargetProblem());
+        if (image.Axisless && variantId is not null) return AxislessCountProblem();
 
+        if (expectedVersion is null && (full || image.Quantity(lines[0].ProductVariantId) != lines[0].CountedQuantity))
+            return Problem(title: "stock-count-version-required",
+                detail: "Sayımı kaydetmek için paneli güncelleyin ve sayımı yeniden açın.",
+                statusCode: StatusCodes.Status409Conflict);
+
+        if (full && (image.Axisless || image.Variants.Count == 0 || lines.Count != image.Variants.Count
+            || lines.Any(l => l?.ProductVariantId is null)
+            || lines.Select(l => l.ProductVariantId).Distinct().Count() != lines.Count))
+            return Problem(title: "invalid-full-count",
+                detail: "Tam sayım için pasifler dahil tüm varyantları birer kez sayın.",
+                statusCode: StatusCodes.Status400BadRequest);
+
+        // Genel artı veya eksiyi yalnız tam sayım kapatır. Tüm farklar aynı görüntüye aittir.
+        var targets = full ? lines.Prepend(new CountLine(null, 0)) : lines;
         var now = DateTimeOffset.UtcNow;
-        _db.StockMovements.Add(new StockMovement
+        var actor = User.GetOperatorId();
+        var adjustments = new List<StockMovement>();
+        foreach (var line in targets)
         {
-            Id = Guid.NewGuid(),
-            LicenseId = licenseId.Value,
-            ProductId = req.ProductId,
-            ProductVariantId = req.ProductVariantId,
-            Quantity = delta,
-            Reason = StockMovementReason.CountAdjustment,
-            Note = req.Note,
-            OccurredAt = now,
-            CreatedAt = now,
-            CreatedByOperatorId = User.GetOperatorId(),
-        });
-        await _db.SaveChangesAsync(ct);
+            var delta = line.CountedQuantity - image.Quantity(line.ProductVariantId);
+            if (delta == 0) continue;
+            adjustments.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId.Value, ProductId = productId,
+                ProductVariantId = line.ProductVariantId, Quantity = delta,
+                Reason = StockMovementReason.CountAdjustment, Note = note,
+                OccurredAt = now, CreatedAt = now, CreatedByOperatorId = actor
+            });
+        }
 
-        var result = await CurrentBalanceAsync(
-            licenseId.Value, target, req.ProductVariantId, ct);
-        if (transaction is not null)
-            await transaction.CommitAsync(ct);
+        if (adjustments.Count > 0)
+        {
+            _db.StockMovements.AddRange(adjustments);
+            await _db.SaveChangesAsync(ct);
+        }
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
-        return StatusCode(StatusCodes.Status201Created, result);
+        // Yalnız yanıt için güncel toplamı oku. Farklı varyantların yazıcıları kendi
+        // INSERT kilitlerini tutarken birbirinin satırını okumaya çalışmasın.
+        var current = adjustments.Count == 0 ? null
+            : await ProductBalancesAsync(licenseId.Value, new StockKeyPolicy(productId, image.Axisless), ct);
+        var result = targets.Select(l => new StockBalanceDto(productId, l.ProductVariantId,
+            current?.GetValueOrDefault(new StockKey(productId, l.ProductVariantId)) ?? l.CountedQuantity)).ToArray();
+        return StatusCode(adjustments.Count == 0 ? StatusCodes.Status200OK : StatusCodes.Status201Created,
+            full ? result : result[0]);
+    }
+
+    private async Task<bool> LockCountTargetsAsync(Guid licenseId, Guid productId, bool full, Guid? variantId,
+        IDbContextTransaction transaction, CancellationToken ct)
+    {
+        async Task<bool> LockAsync(Guid? id)
+        {
+            var code = await AcquireCountLockAsync(licenseId, productId, id, transaction, ct);
+            if (code is -1 or -3) return false;
+            if (code == -2) ct.ThrowIfCancellationRequested();
+            if (code < 0) throw new InvalidOperationException($"SQL Server stock-count lock failed with code {code}.");
+            return true;
+        }
+
+        if (!await LockAsync(variantId)) return false;
+        if (!full) return true;
+
+        // Yapı kilidi altında küme sabit. SQL Server'ın uniqueidentifier sırasına güvenme.
+        var ids = await _db.ProductVariants
+            .Where(v => v.LicenseId == licenseId && v.ProductId == productId)
+            .Select(v => v.Id).ToListAsync(ct);
+        foreach (var id in ids.Order())
+            if (!await LockAsync(id)) return false;
+        return true;
     }
 
     // ─── yardımcılar ──────────────────────────────────────────────────
@@ -259,6 +318,11 @@ public sealed class PanelStockController : ControllerBase
     /// şey söyler.</summary>
     private IActionResult NoLicense()
         => Problem(title: "no-active-license", statusCode: 400);
+
+    private IActionResult AxislessCountProblem() =>
+        Problem(title: "axisless-count-use-product",
+            detail: "Bu ürün tek stokla sayılır. Paneli güncelle ve Ürün geneli satırını kullan.",
+            statusCode: StatusCodes.Status409Conflict);
 
     private ProblemDetails TargetProblem() => new()
     {
@@ -282,14 +346,13 @@ public sealed class PanelStockController : ControllerBase
         return StockKeyPolicy.ForProducts(products).SingleOrDefaultAsync(ct);
     }
 
-    private async Task<StockBalanceDto> CurrentBalanceAsync(
-        Guid licenseId, StockKeyPolicy target, Guid? variantId, CancellationToken ct)
+    private async Task<Dictionary<StockKey, int>> ProductBalancesAsync(
+        Guid licenseId, StockKeyPolicy target, CancellationToken ct)
     {
         var rows = await _balances.GetAsync(licenseId, [target.ProductId], ct);
         if (target.Axisless)
             rows = StockKeyPolicy.Fold(rows, new HashSet<Guid> { target.ProductId });
-        var match = rows.FirstOrDefault(b => b.ProductVariantId == variantId);
-        return new StockBalanceDto(target.ProductId, variantId, match?.Quantity ?? 0);
+        return rows.ToDictionary(b => new StockKey(b.ProductId, b.ProductVariantId), b => b.Quantity);
     }
 
     private async Task<int> AcquireCountLockAsync(

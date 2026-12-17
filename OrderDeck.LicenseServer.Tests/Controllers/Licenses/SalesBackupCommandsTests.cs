@@ -5,6 +5,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
 
@@ -19,6 +20,20 @@ public sealed class SalesBackupCommandsTests : IClassFixture<SalesSyncConfigured
     private readonly SalesSyncConfiguredApiFactory _factory;
 
     public SalesBackupCommandsTests(SalesSyncConfiguredApiFactory factory) => _factory = factory;
+
+    [Fact]
+    public async Task AddBackup_UrunsuzAsil_DefterHazirliginaGirmez()
+    {
+        await using var factory = new StockReadProbeFactory();
+        var kit = await Kit.CreateAsync(factory);
+        var parent = await kit.SeedOrderAsync(await kit.SeedSessionAsync(Kit.Phase.Released));
+        var id = Guid.NewGuid();
+        var response = await kit.SendAsync(kit.AddBackup(Guid.NewGuid(), id, parent.Id, Kit.BackupCustomer.New(), null));
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        factory.LedgerRead.Should().BeFalse();
+        (await kit.MovementsAsync(id)).Should().BeEmpty();
+        factory.LedgerRead.Should().BeTrue("hareket sorgusu defteri okur");
+    }
 
     [Fact]
     public async Task AddBackup_Iptal_ConfirmBackup_AyniVaryantNetEksiBir()

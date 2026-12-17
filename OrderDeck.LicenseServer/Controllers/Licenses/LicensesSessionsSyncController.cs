@@ -818,10 +818,11 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 : null;
             if (req.CatalogAware)
             {
-                var filled = await new BackupProductLink(_db).FillAsync(licenseId, backupCandidates, inserted, ct);
+                var (filled, batch) = await new BackupProductLink(_db).PrepareAsync(
+                    _ledger, licenseId, rows, backupCandidates, inserted, ct);
                 BackupProductLink.StampAdditional(filled, merges.Keys);
                 // Mutabakat birleşik durumdan yapılır. CreatedAt çekme imleci olduğundan saati taze oku.
-                await _ledger.ApplyAsync(licenseId, BackupProductLink.LedgerRows(rows, filled), DateTimeOffset.UtcNow, ct);
+                await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(rows, filled), DateTimeOffset.UtcNow, ct);
             }
             await _db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);

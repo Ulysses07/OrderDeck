@@ -6,6 +6,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Catalog;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.Shared.Text;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
@@ -55,6 +56,10 @@ public sealed class PanelProductVariantsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadProductAsync(productId, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -111,6 +116,7 @@ public sealed class PanelProductVariantsController : ControllerBase
             throw;
         }
 
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return Created(
             $"/api/panel/products/{product.Id}/variants/{variant.Id}", ToDto(variant));
     }
@@ -138,6 +144,10 @@ public sealed class PanelProductVariantsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadProductAsync(productId, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -278,6 +288,7 @@ public sealed class PanelProductVariantsController : ControllerBase
             throw;
         }
 
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return Ok(new BulkResultDto(variants.Select(ToDto).ToList()));
     }
 
@@ -288,6 +299,10 @@ public sealed class PanelProductVariantsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadProductAsync(productId, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -400,6 +415,7 @@ public sealed class PanelProductVariantsController : ControllerBase
             throw;
         }
 
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return Ok(ToDto(variant));
     }
 
@@ -410,6 +426,10 @@ public sealed class PanelProductVariantsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadProductAsync(productId, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -431,6 +451,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         _db.ProductVariants.Remove(variant);
         product.UpdatedAt = DateTimeOffset.UtcNow;
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return NoContent();
     }
 
@@ -658,6 +679,11 @@ public sealed class PanelProductVariantsController : ControllerBase
 // Yalnız sayaç satırının izlenmesi, hatanın sayaç yarışı olduğunu göstermez.
 internal static class CatalogWriteConflict
 {
+    public static IActionResult StructureBusy(ControllerBase controller) =>
+        controller.Problem(title: "product-structure-conflict",
+            detail: "Bu ürün için başka bir işlem sürüyor. Güncel bilgilerle yeniden deneyin.",
+            statusCode: 409);
+
     public static bool Counter(DbUpdateException ex) =>
         (ex is DbUpdateConcurrencyException && ex.Entries.Any(e => e.Entity is BarcodeCounter))
         || Violates(ex, "PK_BarcodeCounters");

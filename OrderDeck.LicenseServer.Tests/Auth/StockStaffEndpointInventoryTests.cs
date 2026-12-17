@@ -82,6 +82,7 @@ public class StockStaffEndpointInventoryTests
         "PanelStockController.Movements",
         "PanelStockController.CreateEntry",
         "PanelStockController.CreateCount",
+        "PanelStockController.CreateFullCount",
     ];
 
     private static string[] DiscoverOpenEndpoints() =>

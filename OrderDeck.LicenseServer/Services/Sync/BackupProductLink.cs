@@ -23,21 +23,21 @@ internal sealed class BackupProductLink(LicenseDbContext db)
         && order.IsBackupPromoted && !order.IsShippingFee
         && order.ProductId is null && order.ProductVariantId is null;
 
+    // add-backup aslı zaten yükledi. Burada yalnız siparişleri denetle, katalog doğrulaması
+    // diğer adaylarla birlikte sıralı ürün kilitleri alındıktan sonra yapılır.
+    internal bool CanFillFromTrackedParent(Order backup) =>
+        CanFill(backup)
+        && db.Orders.Local.FindEntry(backup.ParentOrderId!.Value)?.Entity is { } parent
+        && parent.LicenseId == backup.LicenseId && parent.SessionId == backup.SessionId
+        && IsParent(parent);
+
     private Task LockAsync(Guid licenseId, Guid sessionId, CancellationToken ct) =>
         SalesCommandLock.AcquireAsync(db, $"backup-link:{licenseId:N}:{sessionId:N}", SalesCommandLock.DefaultTimeout, ct);
 
-    // add-backup ebeveynini kapsamda zaten yükledi. Komut da katalog denetimini atlamaz.
-    internal async Task<bool> CanCopyAsync(Guid licenseId, Order parent, CancellationToken ct)
+    internal async Task<(IReadOnlyList<Order> Filled, StockLedgerWriter.Batch Batch)> PrepareAsync(
+        StockLedgerWriter ledger, Guid licenseId, IReadOnlyCollection<Order> rows,
+        IReadOnlyList<Order> candidates, IReadOnlyList<Order> insertedParents, CancellationToken ct)
     {
-        if (parent.LicenseId != licenseId || !IsParent(parent)) return false;
-        await LockAsync(licenseId, parent.SessionId!.Value, ct);
-        return (await ValidParentsAsync(licenseId, [parent], ct)).ContainsKey(parent.Id);
-    }
-
-    internal async Task<IReadOnlyList<Order>> FillAsync(
-        Guid licenseId, IReadOnlyList<Order> candidates, IReadOnlyList<Order> insertedParents, CancellationToken ct)
-    {
-        if (candidates.Count == 0 && insertedParents.Count == 0) return [];
         var backups = candidates.Where(o => o.LicenseId == licenseId && CanFill(o)).ToDictionary(o => o.Id);
         var parents = insertedParents.Where(o => o.LicenseId == licenseId && IsParent(o)).ToDictionary(o => o.Id);
 
@@ -96,8 +96,6 @@ internal sealed class BackupProductLink(LicenseDbContext db)
             }
         }
 
-        if (backups.Count == 0) return [];
-
         // Parti içinde eklenen ya da birleştirilen asıllar izleniyor. Kalanları tek sorguda oku.
         var missing = new List<Guid>();
         foreach (var id in backups.Values.Select(o => o.ParentOrderId!.Value).Distinct())
@@ -122,6 +120,11 @@ internal sealed class BackupProductLink(LicenseDbContext db)
                 && IsParent(parent) && group.Any(o => o.SessionId == parent.SessionId))
                 matches.Add(parent);
         }
+        // Ebeveyn doğrulaması ilk katalog okumasıdır. Aynı partideki ürünler ve
+        // sonradan bağlanabilecek yedekler için kilitleri bundan önce birlikte al.
+        var batch = await ledger.PrepareAsync(licenseId,
+            rows.Concat(backups.Values).Select(o => o.Id),
+            rows.Concat(matches).Select(o => o.ProductId), ct);
         var valid = await ValidParentsAsync(licenseId, matches, ct);
         var filled = new List<Order>();
         foreach (var backup in backups.Values)
@@ -132,7 +135,7 @@ internal sealed class BackupProductLink(LicenseDbContext db)
             backup.ProductVariantId = parent.ProductVariantId;
             filled.Add(backup);
         }
-        return filled;
+        return (filled, batch);
     }
 
     // Siparişte katalog FK'si yok. Yabancı veya hatalı varyantta ürün düzeyine düşmek de yanlış bağ kurar.

@@ -751,9 +751,14 @@ public sealed class LicensesSalesController : ControllerBase
             await using var transaction = relational
                 ? await _db.Database.BeginTransactionAsync(ct)
                 : null;
-            IReadOnlyList<Order> filledBackups = req.CatalogAware
-                ? await new BackupProductLink(_db).FillAsync(licenseId, backupCandidates, inserted.Values.ToList(), ct)
-                : [];
+            IReadOnlyList<Order> filledBackups = [];
+            StockLedgerWriter.Batch? batch = null;
+            if (req.CatalogAware)
+            {
+                var rows = inserted.Values.ToList();
+                (filledBackups, batch) = await new BackupProductLink(_db).PrepareAsync(
+                    _ledger, licenseId, rows, backupCandidates, rows, ct);
+            }
             foreach (var backup in filledBackups)
             {
                 if (inserted.ContainsKey(backup.Id)) continue;
@@ -776,8 +781,8 @@ public sealed class LicensesSalesController : ControllerBase
                     licenseId, shipments, affectedShipments, serverOrders.Values.Concat(inserted.Values), now, ct)
                 : Array.Empty<Guid>();
 
-            if (req.CatalogAware && (inserted.Count > 0 || filledBackups.Count > 0))
-                await _ledger.ApplyAsync(licenseId, BackupProductLink.LedgerRows(inserted.Values, filledBackups),
+            if (batch is not null && (inserted.Count > 0 || filledBackups.Count > 0))
+                await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(inserted.Values, filledBackups),
                     DateTimeOffset.UtcNow, ct);
 
             await _db.SaveChangesAsync(ct);

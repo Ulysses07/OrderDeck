@@ -219,12 +219,15 @@ public sealed class SalesCommandService
             var confirmed = changes.Where(c => c.Units.Contains(OrderUnit.Backup) && !c.Order.IsTentativeBackup)
                 .Select(c => c.Order).ToList();
             var inserted = scope.TrackedOrders.Where(o => scope.InsertedOrderIds.Contains(o.Id)).ToList();
-            var filled = await scope.BackupProducts.FillAsync(licenseId, confirmed, inserted, ct);
+            var candidates = confirmed.Concat(inserted.Where(scope.BackupProducts.CanFillFromTrackedParent))
+                .DistinctBy(o => o.Id).ToList();
+            var rows = changes.Select(c => c.Order).Where(o => o.ProductId is not null).ToList();
+            var (filled, batch) = await scope.BackupProducts.PrepareAsync(
+                _ledger, licenseId, rows, candidates, inserted, ct);
             BackupProductLink.StampAdditional(filled, changes.Select(c => c.Order.Id));
-            var ledgerRows = BackupProductLink.LedgerRows(
-                changes.Select(c => c.Order).Where(o => o.ProductId is not null), filled);
+            var ledgerRows = BackupProductLink.LedgerRows(rows, filled);
             if (ledgerRows.Count > 0)
-                await _ledger.ApplyAsync(licenseId, ledgerRows, DateTimeOffset.UtcNow, ct);
+                await _ledger.ApplyAsync(batch, ledgerRows, DateTimeOffset.UtcNow, ct);
 
             SalesCommandShipmentAmount AmountOf(Guid id)
             {

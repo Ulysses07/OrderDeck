@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit.Abstractions;
@@ -253,6 +254,93 @@ public sealed class LegacyBackupRelationalTests(SqlServerContainerFixture sql, I
         await CheckLedgerAsync(kit, parent, backup, [], []);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task IlkDusum_YapiKilidiVarkenPaketOnaylanmaz(bool backfill, bool command)
+    {
+        var kit = await CreateAsync(command ? SalesSyncMode.On : SalesSyncMode.Off);
+        var (parent, backup) = await PairAsync(kit);
+        await SendAsync(kit, false, backup with { IsTentativeBackup = command });
+        var open = await kit.OrderAsync(backup.Id);
+        open.ProductId.Should().BeNull();
+        if (command)
+            await kit.SeedOrderAsync(parent.SessionId, o =>
+            {
+                o.Id = parent.Id;
+                o.ProductId = parent.ProductId;
+                o.ProductVariantId = parent.ProductVariantId;
+            });
+        var confirm = kit.ConfirmBackup(Guid.NewGuid(), open);
+        Task<HttpResponseMessage> WriteAsync() => command
+            ? kit.SendAsync(confirm) : PostAsync(kit, backfill, [parent]);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            (await new ProductStructureLock(db).AcquireAsync(kit.LicenseId, parent.ProductId!.Value,
+                ProductLockMode.Exclusive, default)).Should().BeTrue();
+            var blocked = await WriteAsync().WaitAsync(Limit);
+            blocked.StatusCode.Should().Be(HttpStatusCode.Conflict, await blocked.Content.ReadAsStringAsync());
+            (await Kit.ProblemAsync(blocked)).GetProperty("title").GetString().Should().Be(command ? "stale" : "sync-conflict");
+            if (!command) (await kit.OrdersWithIdAsync(parent.Id)).Should().BeEmpty();
+            var unchanged = await kit.OrderAsync(backup.Id);
+            unchanged.SyncVersion.Should().Be(open.SyncVersion);
+            unchanged.ProductId.Should().BeNull();
+            (await kit.LogsAsync()).Should().BeEmpty();
+            await CheckLedgerAsync(kit, parent, backup, [], []);
+            await tx.RollbackAsync();
+        }
+
+        _factory.Save.Before = async writer =>
+        {
+            writer.Database.CurrentTransaction.Should().NotBeNull();
+            await using var tx = await db.Database.BeginTransactionAsync();
+            (await new ProductStructureLock(db).AcquireAsync(kit.LicenseId, parent.ProductId!.Value,
+                ProductLockMode.Exclusive, default)).Should().BeFalse();
+        };
+        (await WriteAsync()).EnsureSuccessStatusCode();
+        Assert.Null(_factory.Save.Before);
+        await CheckLinkAsync(kit, parent, backup);
+        await CheckLedgerAsync(kit, parent, backup, command ? [] : [-1], [-1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TersSiraliPartiler_AsilVeDigerUrunuAyniSiraylaKilitler(bool backfill)
+    {
+        var kit = await CreateAsync();
+        var (parent, backup) = await PairAsync(kit);
+        var product = await kit.SeedProductAsync();
+        var ids = new[] { product, parent.ProductId!.Value }.Order().ToArray();
+        var expected = ids.Select(id => $"orderdeck:product-structure:{kit.LicenseId:N}:{id:N}").ToArray();
+        // İlk pakette ürün yalnız veritabanındaki asıldan geliyor, ikincisinde asıl geç geliyor.
+        await kit.SeedOrderAsync(parent.SessionId, o =>
+        {
+            o.Id = parent.Id;
+            o.ProductId = parent.ProductId;
+            o.ProductVariantId = parent.ProductVariantId;
+        });
+        var other = parent with { Id = Guid.NewGuid(), ProductId = product, ProductVariantId = null };
+        _factory.Read.ExpectedLocks = expected;
+        await SendAsync(kit, backfill, other, backup with { IsTentativeBackup = false });
+        _factory.Read.Locks.Should().Equal(expected);
+        await CheckLinkAsync(kit, parent, backup);
+        _factory.Read.ExpectedLocks = null;
+
+        var late = parent with { Id = Guid.NewGuid() };
+        var waiting = backup with { Id = Guid.NewGuid(), ParentOrderId = late.Id, IsTentativeBackup = false };
+        await SendAsync(kit, false, waiting);
+        _factory.Read.Locks.Clear();
+        _factory.Read.ExpectedLocks = expected;
+        await SendAsync(kit, backfill, late, other with { Id = Guid.NewGuid() });
+        _factory.Read.Locks.Should().Equal(expected);
+        await CheckLinkAsync(kit, late, waiting);
+    }
+
     private sealed class BackupFactory(string connection) : RelationalApiFactory(connection)
     {
         public OrderSaveHook Save { get; } = new();
@@ -270,11 +358,26 @@ public sealed class LegacyBackupRelationalTests(SqlServerContainerFixture sql, I
     {
         public Func<int, Task>? Before;
         public Func<LicenseDbContext, Task>? AfterTracking;
+        public string[]? ExpectedLocks;
+        public List<string> Locks { get; } = [];
 
         public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
             CancellationToken ct = default)
         {
+            if (ExpectedLocks is not null)
+            {
+                if (command.CommandText.Contains("sp_getapplock", StringComparison.Ordinal))
+                {
+                    command.Transaction.Should().NotBeNull();
+                    var values = command.Parameters.Cast<DbParameter>().Select(p => p.Value).OfType<string>().ToList();
+                    values.Should().Contain("Shared");
+                    Locks.Add(values.Single(v => v.StartsWith("orderdeck:product-structure:", StringComparison.Ordinal)));
+                }
+                if (command.CommandText.Contains("FROM [Products]", StringComparison.Ordinal)
+                    || command.CommandText.Contains("FROM [ProductVariants]", StringComparison.Ordinal))
+                    Locks.Should().Equal(ExpectedLocks, "ürün doğrulaması başlamadan bütün kilitler alınmalı");
+            }
             if (command.CommandText.Contains("FROM [Orders]", StringComparison.Ordinal)
                 && Interlocked.Exchange(ref Before, null) is { } before)
                 await before(((SqlConnection)command.Connection!).ServerProcessId);

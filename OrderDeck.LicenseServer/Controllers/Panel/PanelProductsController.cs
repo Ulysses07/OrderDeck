@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.Shared.Text;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
@@ -331,10 +332,15 @@ public sealed class PanelProductsController : ControllerBase
             CreatedAt = now,
             UpdatedAt = now,
         };
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, product.Id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         _db.Products.Add(product);
 
         var conflict = await SaveProductAsync(product, now, ct);
         if (conflict is not null) return conflict;
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         var saved = await LoadAsync(product.Id, licenseId.Value, ct);
         return CreatedAtAction(nameof(Get), new { id = product.Id }, await ToDtoAsync(saved!, ct));
@@ -347,6 +353,10 @@ public sealed class PanelProductsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -465,6 +475,7 @@ public sealed class PanelProductsController : ControllerBase
 
         var conflict = await SaveProductAsync(product, now, ct);
         if (conflict is not null) return conflict;
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         return Ok(await ToDtoAsync(product, ct));
     }
@@ -512,6 +523,10 @@ public sealed class PanelProductsController : ControllerBase
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
 
@@ -523,7 +538,7 @@ public sealed class PanelProductsController : ControllerBase
         // başka lisansın ürününde hareket olup olmadığı 409/404 farkından
         // sızardı.
         var hasMovements = await _db.StockMovements
-            .AnyAsync(m => m.ProductId == id, ct);
+            .AnyAsync(m => m.LicenseId == licenseId.Value && m.ProductId == id, ct);
         if (hasMovements)
             return Problem(title: "product-has-stock-movements",
                 detail: "Bu ürünün stok hareketleri var; silinemez. Arşivleyebilirsiniz.",
@@ -565,6 +580,7 @@ public sealed class PanelProductsController : ControllerBase
         _db.ProductVariants.RemoveRange(product.Variants);
         _db.Products.Remove(product);
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         // Sıra kasıtlı: ÖNCE DB commit, SONRA R2 silme. Tersi olsaydı commit
         // başarısız olduğunda hâlâ duran ürünün fotoğrafı silinmiş olurdu —
@@ -609,6 +625,10 @@ public sealed class PanelProductsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -656,6 +676,7 @@ public sealed class PanelProductsController : ControllerBase
         product.UpdatedAt = now;
 
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         return Ok(await ToDtoAsync(product, ct));
     }
@@ -674,6 +695,10 @@ public sealed class PanelProductsController : ControllerBase
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
 
@@ -685,6 +710,7 @@ public sealed class PanelProductsController : ControllerBase
         product.UpdatedAt = now;
 
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         return Ok(await ToDtoAsync(product, ct));
     }

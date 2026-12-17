@@ -394,6 +394,27 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
 
     // ── add-backup: akış ve eşzamanlı aynı Id ────────────────────────────────
 
+    [Fact]
+    public async Task AddBackup_UrunsuzAsil_YayinBagKilidiniBeklemez()
+    {
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var parent = await _kit.SeedOrderAsync(session);
+        parent.ProductId.Should().BeNull();
+        await using var holder = NewDb();
+        holder.Database.IsSqlServer().Should().BeTrue();
+        await using var tx = await holder.Database.BeginTransactionAsync();
+        await SalesCommandLock.AcquireAsync(holder, $"backup-link:{_kit.LicenseId:N}:{session:N}", TimeSpan.Zero, default);
+
+        var id = Guid.NewGuid();
+        var response = await _kit.SendAsync(_kit.AddBackup(Guid.NewGuid(), id, parent.Id, Kit.BackupCustomer.New(), null));
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var backup = await _kit.OrderAsync(id);
+        backup.ParentOrderId.Should().Be(parent.Id);
+        backup.ProductId.Should().BeNull();
+        backup.ProductVariantId.Should().BeNull();
+        (await _kit.MovementsAsync(id)).Should().BeEmpty();
+    }
+
     /// <summary>
     /// DM3 (§4.6 <c>add-backup</c>, §14-23): devredilmiş yayına eklenen yedek devir anını kopyalar ve akışın bir sonraki
     /// sayfasında iner — devir siparişi bir daha damgalamaz; damgasız eklenseydi akıştan kaçardı.

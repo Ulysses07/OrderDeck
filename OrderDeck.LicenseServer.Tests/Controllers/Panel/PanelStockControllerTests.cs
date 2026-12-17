@@ -19,10 +19,11 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
 
     private sealed record Seed(HttpClient Client, Guid LicenseId, Guid ProductId, Guid VariantId);
 
-    private async Task<Seed> SeedAsync(bool axisless = false)
+    private async Task<Seed> SeedAsync(bool axisless = false, ApiFactory? factory = null)
     {
-        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
-        using var scope = _factory.Services.CreateScope();
+        factory ??= _factory;
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
 
         var license = new License
@@ -47,6 +48,7 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         var variant = new ProductVariant
         {
             Id = Guid.NewGuid(), LicenseId = license.Id, ProductId = product.Id,
+            Barcode = $"ilk-{Guid.NewGuid():N}",
             Axis1Value = axisless ? null : "M",
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
         };
@@ -54,6 +56,188 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
 
         await db.SaveChangesAsync();
         return new Seed(client, license.Id, product.Id, variant.Id);
+    }
+
+    private async Task<string> VersionAsync(Seed seed)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return (await new CountSnapshot(db).ReadAsync(seed.LicenseId, seed.ProductId, default))!.Version;
+    }
+
+    private static Task<HttpResponseMessage> FullAsync(Seed s, string? version,
+        params (Guid? Variant, int Quantity)[] lines)
+        => s.Client.PostAsJsonAsync("/api/panel/stock/full-counts", new
+        {
+            productId = s.ProductId,
+            lines = lines.Select(l => new { productVariantId = l.Variant, countedQuantity = l.Quantity }),
+            expectedVersion = version,
+            note = "Raf sayımı"
+        });
+
+    [Theory]
+    [InlineData(-3)]
+    [InlineData(2)]
+    public async Task TamSayim_VaryantlarVeGenel_TekIslem(int general)
+    {
+        var s = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var large = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        db.ProductVariants.Add(new ProductVariant
+        {
+            Id = large, LicenseId = s.LicenseId, ProductId = s.ProductId, Axis1Value = "L",
+            Barcode = $"ikinci-{Guid.NewGuid():N}",
+            IsActive = false, CreatedAt = now, UpdatedAt = now
+        });
+        StockMovement Initial(Guid? variant, int quantity) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = s.ProductId,
+            ProductVariantId = variant, Quantity = quantity, Reason = StockMovementReason.CountAdjustment,
+            OccurredAt = now, CreatedAt = now
+        };
+        db.StockMovements.AddRange(Initial(s.VariantId, 10), Initial(large, 5), Initial(null, general));
+        await db.SaveChangesAsync();
+        // InMemory, SQL Server'ın lisans başına benzersiz barkod indeksini uygulamıyor.
+        var barcodes = db.ProductVariants.Where(v => v.LicenseId == s.LicenseId).Select(v => v.Barcode).ToList();
+        barcodes.Should().HaveCount(2).And.OnlyHaveUniqueItems().And.OnlyContain(b => b.Length > 0);
+        var version = await VersionAsync(s);
+        Task<HttpResponseMessage> SubmitAsync(string v) => FullAsync(s, v, (large, 4), (s.VariantId, 8));
+
+        // Pasif L'yi atlamak veya onun yerine M'yi iki kez göndermek de geçersiz.
+        (await FullAsync(s, version, (s.VariantId, 8))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await FullAsync(s, version, (s.VariantId, 8), (s.VariantId, 4)))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var response = await SubmitAsync(version);
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        var expected = new[]
+        {
+            new StockBalance(s.ProductId, null, 0), new StockBalance(s.ProductId, s.VariantId, 8),
+            new StockBalance(s.ProductId, large, 4)
+        };
+        (await response.Content.ReadFromJsonAsync<StockBalance[]>()).Should().BeEquivalentTo(expected);
+        var movements = db.StockMovements.Where(m => m.LicenseId == s.LicenseId);
+        var changes = movements.Where(m => m.Note == "Raf sayımı").ToList();
+        changes.Select(m => (m.ProductVariantId, m.Quantity)).Should().BeEquivalentTo(
+            new (Guid?, int)[] { (s.VariantId, -2), (large, -1), (null, -general) });
+        changes.Should().OnlyContain(m => m.Reason == StockMovementReason.CountAdjustment
+            && m.CreatedAt == changes[0].CreatedAt && m.OccurredAt == m.CreatedAt
+            && m.CreatedByOperatorId == changes[0].CreatedByOperatorId);
+        var after = await new StockBalanceService(db).GetAsync(s.LicenseId, [s.ProductId], default);
+        after.Should().BeEquivalentTo(expected);
+        after.Sum(b => b.Quantity).Should().Be(12);
+        var retry = await SubmitAsync(version);
+        retry.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await retry.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+        movements.Count().Should().Be(6);
+        (await SubmitAsync(await VersionAsync(s))).StatusCode.Should().Be(HttpStatusCode.OK);
+        movements.Count().Should().Be(6);
+    }
+
+    [Fact]
+    public async Task TekilSayim_GenelEksiyiDegistirmez()
+    {
+        var s = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.StockMovements.Add(new StockMovement
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = s.ProductId,
+            Quantity = -3, Reason = StockMovementReason.CountAdjustment,
+            CreatedAt = DateTimeOffset.UtcNow, OccurredAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var resp = await s.Client.PostAsJsonAsync("/api/panel/stock/counts", new
+        {
+            productId = s.ProductId, productVariantId = s.VariantId, countedQuantity = 8,
+            expectedVersion = await VersionAsync(s)
+        });
+        resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await BalanceOfAsync(s.Client, s.ProductId, null)).Should().Be(-3);
+        (await BalanceOfAsync(s.Client, s.ProductId, s.VariantId)).Should().Be(8);
+    }
+
+    [Fact]
+    public async Task Surumsuz_YalnizEtkisizTekilSayimKabulEdilir()
+    {
+        var s = await SeedAsync();
+        Task<HttpResponseMessage> SingleAsync(int countedQuantity) =>
+            s.Client.PostAsJsonAsync("/api/panel/stock/counts",
+                new { productId = s.ProductId, productVariantId = s.VariantId, countedQuantity });
+        (await SingleAsync(0)).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await SingleAsync(1)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await FullAsync(s, null, (s.VariantId, 0))).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await BalanceOfAsync(s.Client, s.ProductId, s.VariantId)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task SayimAcikkenBakiyeDegisirse_TekilSayimFarkYazmaz()
+    {
+        var s = await SeedAsync();
+        var version = await VersionAsync(s);
+        (await s.Client.PostAsJsonAsync("/api/panel/stock/entries",
+            new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 9 }))
+            .EnsureSuccessStatusCode();
+        var resp = await s.Client.PostAsJsonAsync("/api/panel/stock/counts", new
+        {
+            productId = s.ProductId, productVariantId = s.VariantId, countedQuantity = 10, expectedVersion = version
+        });
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await resp.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+        (await BalanceOfAsync(s.Client, s.ProductId, s.VariantId)).Should().Be(9);
+    }
+
+    [Fact]
+    public async Task SayimAcikkenBedenDegisirse_SilinenHedeftenOnceSurumDogrulanir()
+    {
+        var s = await SeedAsync();
+        var variant = $"/api/panel/products/{s.ProductId}/variants/{s.VariantId}";
+        var version = await VersionAsync(s);
+        foreach (var item in new[] { new { axis1Value = "XL", isActive = true },
+                                      new { axis1Value = "XL", isActive = false } })
+        {
+            (await s.Client.PutAsJsonAsync(variant, item)).EnsureSuccessStatusCode();
+            var stale = await FullAsync(s, version, (s.VariantId, 1));
+            stale.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await stale.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+            version = await VersionAsync(s);
+        }
+        (await s.Client.DeleteAsync(variant)).EnsureSuccessStatusCode();
+        var removed = await FullAsync(s, version, (s.VariantId, 1));
+        removed.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await removed.Content.ReadAsStringAsync()).Should().Contain("stock-count-stale");
+        var fresh = await VersionAsync(s);
+        (await FullAsync(s, fresh)).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await FullAsync(s, fresh, (s.VariantId, 1))).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await s.Client.GetFromJsonAsync<StockMovement[]>($"/api/panel/stock/movements?productId={s.ProductId}"))
+            .Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task TamSayim_GecersizSatirlarVeYabanciVaryant_Yazilmaz()
+    {
+        var s = await SeedAsync();
+        var other = await SeedAsync(axisless: true);
+        var version = await VersionAsync(s);
+        var id = s.VariantId;
+        foreach (var response in new[]
+        {
+            await FullAsync(s, version),
+            await FullAsync(s, version, (id, 2), (id, 2)),
+            await FullAsync(s, version, (null, 0)),
+            await FullAsync(s, version, (id, -1)),
+            await FullAsync(s, version, (id, 1_000_001)),
+            await FullAsync(other, await VersionAsync(other), (other.VariantId, 2))
+        })
+            response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await FullAsync(s, version, (other.VariantId, 1))).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        var foreign = await s.Client.PostAsJsonAsync("/api/panel/stock/counts", new
+        {
+            productId = s.ProductId, productVariantId = other.VariantId, countedQuantity = 1, expectedVersion = version
+        });
+        foreign.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await BalanceOfAsync(s.Client, s.ProductId, id)).Should().Be(0);
     }
 
     private static async Task<string?> DetailAsync(HttpResponseMessage resp)
@@ -80,6 +264,20 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Eksensiz_SurumsuzOtomatikHedef_DefterOkunmadanReddedilir()
+    {
+        await using var factory = new StockReadProbeFactory();
+        var s = await SeedAsync(axisless: true, factory: factory);
+        var response = await s.Client.PostAsJsonAsync("/api/panel/stock/counts",
+            new { productId = s.ProductId, productVariantId = s.VariantId, countedQuantity = 0 });
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("axisless-count-use-product");
+        factory.LedgerRead.Should().BeFalse();
+        (await BalanceOfAsync(s.Client, s.ProductId, null)).Should().Be(0);
+        factory.LedgerRead.Should().BeTrue("bakiye sorgusu defteri okur");
+    }
+
+    [Fact]
     public async Task Eksensiz_EskiPanel_YediSonraSifir()
     {
         var s = await SeedAsync(axisless: true);
@@ -103,9 +301,9 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         await db.SaveChangesAsync();
 
         // Web ve Android aynı gövdeyi gönderir. Eski panel eksik varyant satırını 0 gösterir.
-        Task<HttpResponseMessage> CountAsync(Guid? productVariantId, int countedQuantity)
+        Task<HttpResponseMessage> CountAsync(Guid? productVariantId, int countedQuantity, string? expectedVersion = null)
             => s.Client.PostAsJsonAsync("/api/panel/stock/counts",
-                new { productId = s.ProductId, productVariantId, countedQuantity, note = (string?)null });
+                new { productId = s.ProductId, productVariantId, countedQuantity, note = (string?)null, expectedVersion });
         var url = $"/api/panel/stock/balances?productId={s.ProductId}";
         var seven = new StockBalance(s.ProductId, null, 7);
         using (new AssertionScope())
@@ -129,7 +327,7 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
             }
         }
 
-        var adjustment = await CountAsync(null, 9);
+        var adjustment = await CountAsync(null, 9, await VersionAsync(s));
         adjustment.StatusCode.Should().Be(HttpStatusCode.Created);
         (await adjustment.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(seven with { Quantity = 9 });
 
@@ -179,7 +377,8 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
             new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 10 }))
             .EnsureSuccessStatusCode();
         var count = await s.Client.PostAsJsonAsync("/api/panel/stock/counts",
-            new { productId = s.ProductId, productVariantId = (Guid?)null, countedQuantity = 3 });
+            new { productId = s.ProductId, productVariantId = (Guid?)null, countedQuantity = 3,
+                expectedVersion = await VersionAsync(s) });
         count.StatusCode.Should().Be(HttpStatusCode.Created);
         var balances = await s.Client.GetFromJsonAsync<StockBalance[]>("/api/panel/stock/balances");
         balances.Should().BeEquivalentTo(new[]
@@ -329,7 +528,8 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
             new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 10 });
 
         var resp = await s.Client.PostAsJsonAsync("/api/panel/stock/counts",
-            new { productId = s.ProductId, productVariantId = s.VariantId, countedQuantity = 7, note = "sayım" });
+            new { productId = s.ProductId, productVariantId = s.VariantId, countedQuantity = 7, note = "sayım",
+                expectedVersion = await VersionAsync(s) });
 
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         (await BalanceOfAsync(s.Client, s.ProductId, s.VariantId)).Should().Be(7);

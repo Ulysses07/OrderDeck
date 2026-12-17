@@ -180,11 +180,7 @@ public sealed class AddBackupCommandHandler : ISalesCommandHandler
                 OriginReplicaId = scope.ReplicaId,
                 SessionReleasedAt = releasedAt,
             };
-            if (await scope.BackupProducts.CanCopyAsync(scope.LicenseId, parent, ct))
-            {
-                backup.ProductId = parent.ProductId;
-                backup.ProductVariantId = parent.ProductVariantId;
-            }
+            // Ürün bağı diğer yedeklerle birlikte, ürün kilitleri alındıktan sonra tamamlanır.
 
             // KVKK: silmeden sonra eklenen yedek metni geri getirmez (ayar kapalıyken okunmaz).
             if (scrubOrderTextOnPurge)
