@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -34,6 +35,44 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
     {
         _factory.Dispose();
         return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Eksensiz_IkiGenelSayim_AyniKilit()
+    {
+        var seed = await SeedAsync(axisless: true);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = seed.LicenseId, ProductId = seed.ProductId,
+                ProductVariantId = seed.VariantId, Quantity = 10, Reason = StockMovementReason.Entry,
+                OccurredAt = DateTimeOffset.UtcNow, CreatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var firstTask = CountAsync(seed.Client, seed.ProductId, null, 5);
+        var second = await WhileFirstCountHeldAsync(firstTask, async () =>
+        {
+            var started = _gate.Transactions;
+            var automatic = await CountAsync(NewClient(seed.Jwt), seed.ProductId, seed.VariantId, 0);
+            automatic.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await automatic.Content.ReadAsStringAsync()).Should().Contain("axisless-count-use-product");
+            _gate.Transactions.Should().Be(started, "otomatik hedef kilit işleminden önce reddedilir");
+
+            var conflict = await CountAsync(NewClient(seed.Jwt), seed.ProductId, null, 7);
+            _gate.Transactions.Should().Be(started + 1);
+            return conflict;
+        });
+
+        (await firstTask).StatusCode.Should().Be(HttpStatusCode.Created);
+        second.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await second.Content.ReadAsStringAsync()).Should().Contain("stock-count-conflict");
+        _gate.Saves.Should().Be(1);
+        (await BalanceAsync(seed.LicenseId, seed.ProductId, seed.VariantId)).Should().Be(10);
+        (await BalanceAsync(seed.LicenseId, seed.ProductId, null)).Should().Be(-5);
     }
 
     [Fact]
@@ -126,12 +165,14 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
 
         independent.Should().OnlyContain(r => r.StatusCode == HttpStatusCode.Created);
         blocked.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await BalanceAsync(first.LicenseId, first.ProductId, first.VariantId)).Should().Be(2);
+        (await BalanceAsync(first.LicenseId, first.ProductId, null)).Should().Be(3);
     }
 
     private sealed record Seed(
         HttpClient Client, string Jwt, Guid LicenseId, Guid ProductId, Guid VariantId);
 
-    private async Task<Seed> SeedAsync()
+    private async Task<Seed> SeedAsync(bool axisless = false)
     {
         var (client, customerId, jwt) =
             await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
@@ -150,12 +191,17 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             ExpiresAt = now.AddDays(30),
         };
         var product = NewProduct(license.Id, "race-main", now);
+        if (!axisless)
+        {
+            product.Axis1Name = "Beden";
+            product.Axis1Role = AxisRole.Viewer;
+        }
         var variant = new ProductVariant
         {
             Id = Guid.NewGuid(),
             LicenseId = license.Id,
             ProductId = product.Id,
-            Axis1Value = "M",
+            Axis1Value = axisless ? null : "M",
             CreatedAt = now,
             UpdatedAt = now,
         };
@@ -302,16 +348,27 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             .SumAsync(m => m.Quantity);
     }
 
-    private sealed class FirstCountSaveGate
+    private sealed class FirstCountSaveGate : DbTransactionInterceptor
     {
         private readonly TaskCompletionSource<bool> _arrived =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _seen;
+        private int _transactions;
 
+        public int Saves => Volatile.Read(ref _seen);
+        public int Transactions => Volatile.Read(ref _transactions);
         public Task Arrived => _arrived.Task;
         public void Release() => _release.TrySetResult(true);
+
+        public override ValueTask<DbTransaction> TransactionStartedAsync(
+            DbConnection connection, TransactionEndEventData eventData,
+            DbTransaction result, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _transactions);
+            return ValueTask.FromResult(result);
+        }
 
         public async Task HoldFirstAsync(CancellationToken ct)
         {
@@ -331,11 +388,12 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             InterceptionResult<int> result,
             CancellationToken cancellationToken = default)
         {
-            if (eventData.Context is not null
-                && eventData.Context.ChangeTracker.Entries<StockMovement>()
+            if (eventData.Context is LicenseDbContext db
+                && db.ChangeTracker.Entries<StockMovement>()
                     .Any(e => e.State == EntityState.Added
                         && e.Entity.Reason == StockMovementReason.CountAdjustment))
             {
+                db.Database.IsSqlServer().Should().BeTrue();
                 await _gate.HoldFirstAsync(cancellationToken);
             }
 
@@ -351,6 +409,6 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             : base(connectionString) => _gate = gate;
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt)
-            => opt.AddInterceptors(new FirstCountSaveInterceptor(_gate));
+            => opt.AddInterceptors(_gate, new FirstCountSaveInterceptor(_gate));
     }
 }

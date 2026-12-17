@@ -86,6 +86,16 @@ public sealed class PanelStockController : ControllerBase
                 statusCode: 400);
 
         var rows = await _balances.GetAsync(licenseId.Value, productId, ct);
+        if (rows.Any(b => b.ProductVariantId is not null))
+        {
+            var products = _db.Products.Where(p => p.LicenseId == licenseId.Value);
+            if (productId is { Length: > 0 })
+                products = products.Where(p => productId.Contains(p.Id));
+
+            var policies = await StockKeyPolicy.ForProducts(products).ToListAsync(ct);
+            var axisless = policies.Where(p => p.Axisless).Select(p => p.ProductId).ToHashSet();
+            rows = StockKeyPolicy.Fold(rows, axisless);
+        }
 
         return Ok(rows
             .Select(b => new StockBalanceDto(b.ProductId, b.ProductVariantId, b.Quantity))
@@ -140,13 +150,14 @@ public sealed class PanelStockController : ControllerBase
         var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
         if (target is null) return NotFound(TargetProblem());
 
+        var key = target.KeyFor(req.ProductVariantId);
         var now = DateTimeOffset.UtcNow;
         _db.StockMovements.Add(new StockMovement
         {
             Id = Guid.NewGuid(),
             LicenseId = licenseId.Value,
-            ProductId = req.ProductId,
-            ProductVariantId = req.ProductVariantId,
+            ProductId = key.ProductId,
+            ProductVariantId = key.ProductVariantId,
             Quantity = req.Quantity,
             Reason = StockMovementReason.Entry,
             Note = req.Note,
@@ -157,7 +168,7 @@ public sealed class PanelStockController : ControllerBase
         await _db.SaveChangesAsync(ct);
 
         return StatusCode(StatusCodes.Status201Created,
-            await CurrentBalanceAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct));
+            await CurrentBalanceAsync(licenseId.Value, target, key.ProductVariantId, ct));
     }
 
     /// <summary>
@@ -177,6 +188,13 @@ public sealed class PanelStockController : ControllerBase
 
         var target = await ResolveTargetAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
         if (target is null) return NotFound(TargetProblem());
+
+        // Eski panel eksik otomatik satırı 0 gösterir. Bu mutlak sayımı genele
+        // yönlendirmek, hemen önce sayılmış ürünün tamamını sıfırlardı.
+        if (target.Axisless && req.ProductVariantId is not null)
+            return Problem(title: "axisless-count-use-product",
+                detail: "Bu ürün tek stokla sayılır. Paneli güncelle ve Ürün geneli satırını kullan.",
+                statusCode: StatusCodes.Status409Conflict);
 
         await using var transaction = _db.Database.IsSqlServer()
             ? await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct)
@@ -200,7 +218,7 @@ public sealed class PanelStockController : ControllerBase
                     $"SQL Server stock-count lock failed with code {lockCode}.");
         }
 
-        var current = await CurrentBalanceAsync(licenseId.Value, req.ProductId, req.ProductVariantId, ct);
+        var current = await CurrentBalanceAsync(licenseId.Value, target, req.ProductVariantId, ct);
         var delta = req.CountedQuantity - current.Quantity;
 
         if (delta == 0)
@@ -227,7 +245,7 @@ public sealed class PanelStockController : ControllerBase
         await _db.SaveChangesAsync(ct);
 
         var result = await CurrentBalanceAsync(
-            licenseId.Value, req.ProductId, req.ProductVariantId, ct);
+            licenseId.Value, target, req.ProductVariantId, ct);
         if (transaction is not null)
             await transaction.CommitAsync(ct);
 
@@ -254,28 +272,24 @@ public sealed class PanelStockController : ControllerBase
     /// Varyantın <c>ProductId</c>'si de kontrol edilir: başka ürünün varyantına
     /// giriş yapmak sessiz veri bozulmasıdır.
     /// </summary>
-    private async Task<bool?> ResolveTargetAsync(
+    private Task<StockKeyPolicy?> ResolveTargetAsync(
         Guid licenseId, Guid productId, Guid? variantId, CancellationToken ct)
     {
-        var productExists = await _db.Products
-            .AnyAsync(p => p.Id == productId && p.LicenseId == licenseId, ct);
-        if (!productExists) return null;
+        var products = _db.Products.Where(p => p.Id == productId && p.LicenseId == licenseId);
+        if (variantId is not null)
+            products = products.Where(p => p.Variants.Any(v => v.Id == variantId && v.LicenseId == licenseId));
 
-        if (variantId is null) return true;
-
-        var variantOk = await _db.ProductVariants
-            .AnyAsync(v => v.Id == variantId
-                        && v.LicenseId == licenseId
-                        && v.ProductId == productId, ct);
-        return variantOk ? true : null;
+        return StockKeyPolicy.ForProducts(products).SingleOrDefaultAsync(ct);
     }
 
     private async Task<StockBalanceDto> CurrentBalanceAsync(
-        Guid licenseId, Guid productId, Guid? variantId, CancellationToken ct)
+        Guid licenseId, StockKeyPolicy target, Guid? variantId, CancellationToken ct)
     {
-        var rows = await _balances.GetAsync(licenseId, new[] { productId }, ct);
+        var rows = await _balances.GetAsync(licenseId, [target.ProductId], ct);
+        if (target.Axisless)
+            rows = StockKeyPolicy.Fold(rows, new HashSet<Guid> { target.ProductId });
         var match = rows.FirstOrDefault(b => b.ProductVariantId == variantId);
-        return new StockBalanceDto(productId, variantId, match?.Quantity ?? 0);
+        return new StockBalanceDto(target.ProductId, variantId, match?.Quantity ?? 0);
     }
 
     private async Task<int> AcquireCountLockAsync(
