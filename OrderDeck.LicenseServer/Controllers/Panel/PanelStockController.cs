@@ -244,6 +244,14 @@ public sealed class PanelStockController : ControllerBase
                 // Tekil indeks yarışından sonra yalnız kazananı okuruz. İkinci kez yazma.
                 if (collision is not null) ExceptionDispatchInfo.Throw(collision);
 
+                // Yalnız yeni girişin gerçek hedefini denetle. Eksensiz üründe hedef geneldir.
+                if (key.ProductVariantId is { } variantId && await _db.ProductVariants.AnyAsync(v =>
+                        v.Id == variantId && v.ProductId == key.ProductId && v.LicenseId == licenseId.Value
+                        && !v.IsActive, ct))
+                    return Problem(title: "variant-inactive",
+                        detail: "Pasif varyanta stok girişi yapılamaz. Ürünü yenileyip aktif bir varyant seçin.",
+                        statusCode: StatusCodes.Status409Conflict);
+
                 var now = DateTimeOffset.UtcNow;
                 var entry = _db.StockMovements.Add(new StockMovement
                 {

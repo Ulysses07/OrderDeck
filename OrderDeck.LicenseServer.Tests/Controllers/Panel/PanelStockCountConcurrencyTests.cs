@@ -384,6 +384,29 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
         (await BalanceAsync(s.LicenseId, s.ProductId, s.VariantId)).Should().Be(0);
     }
 
+    [Fact]
+    public async Task Giris_PasiflestirmeSirasindaVeSonrasinda_HareketYazmaz()
+    {
+        var s = await SeedAsync();
+        _gate.Hold = db => db.ChangeTracker.Entries<ProductVariant>()
+            .Any(e => e.State == EntityState.Modified && !e.Entity.IsActive);
+        var update = NewClient(s.Jwt).PutAsJsonAsync(
+            $"/api/panel/products/{s.ProductId}/variants/{s.VariantId}", new { axis1Value = "M", isActive = false });
+        Task<HttpResponseMessage> EnterAsync() => EntryAsync(s.Client, s.ProductId, s.VariantId, 12);
+
+        var busy = await WhileFirstCountHeldAsync(update, EnterAsync);
+        (await update).StatusCode.Should().Be(HttpStatusCode.OK);
+        busy.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await busy.Content.ReadAsStringAsync()).Should().Contain("product-structure-conflict");
+
+        var inactive = await EnterAsync();
+        inactive.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await inactive.Content.ReadAsStringAsync()).Should().Contain("variant-inactive");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.StockMovements.CountAsync(m => m.LicenseId == s.LicenseId)).Should().Be(0);
+    }
+
     [Theory]
     [InlineData("genel", true)]
     [InlineData("otomatik", true)]
