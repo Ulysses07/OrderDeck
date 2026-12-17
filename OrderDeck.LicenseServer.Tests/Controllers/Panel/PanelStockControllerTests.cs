@@ -482,6 +482,64 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
     private const string Entries = "/api/panel/stock/entries";
 
     [Fact]
+    public async Task Giris_VaryantPasiflesince_YalnizKabulEdilenIstekTekrarlanabilir()
+    {
+        var s = await SeedAsync();
+        var request = new
+        {
+            productId = s.ProductId, productVariantId = s.VariantId,
+            quantity = 12, requestId = (Guid?)Guid.NewGuid()
+        };
+        var first = await s.Client.PostAsJsonAsync(Entries, request);
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+        var balance = new StockBalance(s.ProductId, s.VariantId, 12);
+        (await first.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(balance);
+
+        (await s.Client.PutAsJsonAsync($"/api/panel/products/{s.ProductId}/variants/{s.VariantId}",
+            new { axis1Value = "M", isActive = false })).EnsureSuccessStatusCode();
+
+        var retry = await s.Client.PostAsJsonAsync(Entries, request);
+        retry.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await retry.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(balance);
+        var changed = await s.Client.PostAsJsonAsync(Entries, request with { quantity = 13 });
+        changed.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await changed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("title").GetString()
+            .Should().Be("stock-entry-conflict");
+
+        foreach (var id in new Guid?[] { Guid.NewGuid(), null })
+        {
+            var rejected = await s.Client.PostAsJsonAsync(Entries, request with { requestId = id });
+            rejected.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            var problem = await rejected.Content.ReadFromJsonAsync<JsonElement>();
+            problem.GetProperty("title").GetString().Should().Be("variant-inactive");
+            problem.GetProperty("detail").GetString().Should().NotBeNullOrWhiteSpace();
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var entry = db.StockMovements.Single(m => m.LicenseId == s.LicenseId);
+        entry.RequestId.Should().Be(request.requestId);
+        entry.ProductVariantId.Should().Be(s.VariantId);
+        entry.Quantity.Should().Be(12);
+    }
+
+    [Fact]
+    public async Task Giris_EksensizUrununPasifOtomatikVaryanti_GeneleYazilir()
+    {
+        var s = await SeedAsync(axisless: true);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.ProductVariants.Single(v => v.Id == s.VariantId).IsActive = false;
+        await db.SaveChangesAsync();
+
+        var response = await s.Client.PostAsJsonAsync(Entries,
+            new { productId = s.ProductId, productVariantId = s.VariantId, quantity = 4 });
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await response.Content.ReadFromJsonAsync<StockBalance>()).Should().Be(new StockBalance(s.ProductId, null, 4));
+        db.StockMovements.Single(m => m.LicenseId == s.LicenseId).ProductVariantId.Should().BeNull();
+    }
+
+    [Fact]
     public async Task Giris_Tekrar_KanonikHedefVeGuncelBakiye()
     {
         var s = await SeedAsync(axisless: true);

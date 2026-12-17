@@ -1,10 +1,16 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -207,6 +213,29 @@ public class LicensesWpfStockPullControllerTests : IClassFixture<ApiFactory>
             b => b.GetProperty("productVariantId").GetGuid() == freshVariantId);
         // İmleç de taze satıra atlamamalı; ufkun altındaki son satırda kalır.
         page.GetProperty("cursorCreatedAt").GetDateTimeOffset().Should().Be(Stamp);
+    }
+
+    [Fact]
+    public async Task BalancesSince_OperatoruLisansSorgusundanOnceReddeder()
+    {
+        // Ortak politikadan bağımsız olarak eylemin kendi kontrolünü sına.
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var controller = new LicensesWpfStockPullController(db, new StockBalanceService(db));
+        var identity = new ClaimsIdentity([
+            new Claim(TenantClaims.PrincipalType, "operator"),
+            new Claim(TenantClaims.TenantCustomerId, Guid.NewGuid().ToString()),
+        ]);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(identity) }
+        };
+
+        // İlk veritabanı sorgusu iptal olur. Ret için sorgu gerekmemeli.
+        var result = await controller.BalancesSince(Guid.NewGuid(), Stamp, Guid.Empty,
+            ct: new CancellationToken(canceled: true));
+
+        result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
     }
 
     [Fact]

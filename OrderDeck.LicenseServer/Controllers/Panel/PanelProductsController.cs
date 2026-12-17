@@ -86,7 +86,8 @@ public sealed class PanelProductsController : ControllerBase
         bool IsArchived,
         string? CoverUrl,
         int VariantCount,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        bool HasBroadcastCode);
 
     public sealed record ProductPageDto(IReadOnlyList<ProductRowDto> Items, int Total);
 
@@ -186,7 +187,8 @@ public sealed class PanelProductsController : ControllerBase
             .Take(size)
             .Select(p => new ProductRowDto(
                 p.Id, p.CategoryId, p.Code, p.Name, p.ShelfLocation, p.DefaultPrice, p.IsArchived,
-                null /* CoverUrl — aşağıda doldurulacak */, p.Variants.Count, p.UpdatedAt))
+                null /* CoverUrl — aşağıda doldurulacak */, p.Variants.Count, p.UpdatedAt,
+                p.BroadcastCodes.Any(c => c.LicenseId == licenseId.Value)))
             .ToListAsync(ct);
 
         // Sayfadaki ürünlerin kapakları TEK sorguda çekiliyor; ürün başına sorgu

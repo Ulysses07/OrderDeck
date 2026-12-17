@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Localization;
@@ -1357,7 +1358,18 @@ public class Program
         {
             Authorization = new[] { new HangfireDashboardAuthFilter() }
         });
-        app.MapControllers();
+        // Gövdeden lisans anahtarı alan işlemler de masaüstü kapsamındadır.
+        // Operatörü rolünden bağımsız olarak gövde okunmadan reddet.
+        var desktopOwner = new AuthorizationPolicyBuilder("Bearer-Customer")
+            .RequireAuthenticatedUser()
+            .RequireAssertion(context => !context.User.IsOperator())
+            .Build();
+        app.MapControllers().Add(endpoint =>
+        {
+            if (endpoint is RouteEndpointBuilder route && route.RoutePattern.RawText is { } template
+                && new PathString("/" + template.TrimStart('/')).StartsWithSegments("/api/v1/licenses"))
+                endpoint.Metadata.Add(desktopOwner);
+        });
         app.MapRazorPages();
 
         // Prometheus scrape endpoint at /metrics. Always-on signal regardless of

@@ -36,7 +36,8 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
 
     private sealed record ProductRow(
         Guid Id, Guid? CategoryId, string Code, string Name,
-        decimal DefaultPrice, bool IsArchived, string? CoverUrl, int VariantCount);
+        decimal DefaultPrice, bool IsArchived, string? CoverUrl, int VariantCount,
+        bool? HasBroadcastCode);
 
     private sealed record ProductPage(List<ProductRow> Items, int Total);
 
@@ -494,6 +495,57 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
             axis1Name: "Renk", axis1Role: 2);
 
         product.Variants.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Liste_KodsuzUrunVeArsivDonusu()
+    {
+        var (client, _) = await SeedAsync();
+        var colored = await CreateProductAsync(client, "Renkli ürün", axis1Name: "Renk", axis1Role: 1);
+        await PostVariantAsync(client, colored.Id, "Siyah");
+        await PostVariantAsync(client, colored.Id, "Beyaz");
+        var plain = await CreateProductAsync(client, "Tek seçenekli ürün");
+
+        async Task CheckListAsync(bool plainHasCode)
+        {
+            var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products");
+            page!.Items.Should().HaveCount(2);
+            page.Items.Single(p => p.Id == colored.Id).HasBroadcastCode.Should().BeTrue();
+            page.Items.Single(p => p.Id == plain.Id).HasBroadcastCode.Should().Be(plainHasCode);
+        }
+
+        (await client.PutAsJsonAsync($"/api/panel/products/{colored.Id}/broadcast-codes",
+            new { sellerAxisValue = "Siyah", code = Guid.NewGuid().ToString("N") })).EnsureSuccessStatusCode();
+        await CheckListAsync(false);
+
+        var path = $"/api/panel/products/{plain.Id}";
+        (await client.PutAsJsonAsync($"{path}/broadcast-codes",
+            new { code = Guid.NewGuid().ToString("N") })).EnsureSuccessStatusCode();
+        await CheckListAsync(true);
+
+        (await client.PostAsync($"{path}/archive", null)).EnsureSuccessStatusCode();
+        (await client.PostAsync($"{path}/unarchive", null)).EnsureSuccessStatusCode();
+        await CheckListAsync(false);
+    }
+
+    [Fact]
+    public async Task Liste_AyniUrunKimligindeBaskaLisansinYayinKodunuSaymaz()
+    {
+        var (client, _) = await SeedAsync();
+        var (_, otherLicenseId) = await SeedAsync();
+        var product = await CreateProductAsync(client, "Kodsuz ürün");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        // Yayın kodunun yabancı anahtarı yalnız ProductId, lisans ayrıca süzülmeli.
+        db.ProductBroadcastCodes.Add(new ProductBroadcastCode
+        {
+            ProductId = product.Id, LicenseId = otherLicenseId,
+            Code = Guid.NewGuid().ToString("N"), CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products");
+        page!.Items.Should().ContainSingle().Which.HasBroadcastCode.Should().BeFalse();
     }
 
     [Fact]
