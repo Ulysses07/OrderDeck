@@ -34,6 +34,8 @@ namespace OrderDeck.Core.Storage.Repositories;
 /// <see cref="SalesFeedApplyStatus.Stalled"/>). Yerel <c>ServerVersion</c>'dan eski öğe yazılmaz (sürüm yalnız ileri
 /// gider; aradaki komut yanıtı geri alınmaz). Var olan satıra beş birim (fiyat, iptal, yedek, kargo bağı, baskı) ve
 /// <c>ServerVersion</c> yazılır; oluşum alanları, CustomerId, <c>SyncedAt</c> ve <c>Revision</c> hiç (DM4, DM8).
+/// Tek istisna, yerelde boş ürün bağının sunucunun doldurduğu bağla doldurulmasıdır (<c>LinkFill</c>); bu bir stok
+/// değişikliğidir, yeni bekleme başlar.
 /// Yeni satır yan listedeki oturum ve müşteri sağlandıktan sonra eklenir: CustomerId yönlendirmeden çözülür
 /// (<c>CustomerIdSql.Resolve</c>), <c>SyncedAt = StockSyncedAt = now</c> (aynı etiket stoktan ikinci kez düşmez).
 /// Müşteri yalnız eklemede gerekir (FK); güncelleme müşteriye dokunmaz. Müşteri yerelde yoksa ve aynı kimlik başka
@@ -211,7 +213,7 @@ public sealed class SalesFeedRepository
     private const string ReadLabelSql = @"
         SELECT l.CustomerId, l.Price, l.PriceCorrectedAt, l.PaidPrice, l.CancelledAt, l.CancelReason,
                l.IsTentativeBackup, l.ShipmentId, l.PrintedAt, l.PrintBatchId, l.PrintSeq,
-               l.ProductId, l.IsShippingFee, l.SyncedAt, l.StockSyncedAt, l.StockWaitLicenseId, l.StockInReplica,
+               l.ProductId, l.ProductVariantId, l.IsShippingFee, l.SyncedAt, l.StockSyncedAt, l.StockWaitLicenseId, l.StockInReplica,
                l.ServerVersion, s.Origin AS SessionOrigin
           FROM Label l LEFT JOIN StreamSession s ON s.Id = l.SessionId
          WHERE l.Id = @id";
@@ -233,9 +235,12 @@ public sealed class SalesFeedRepository
            @Version, @Now, @Now)";
 
     /// <summary>Var olan onaylı satıra değişen birimler ve sürüm. Stok değiştiyse yeni bekleme başlar.
-    /// <c>SyncedAt IS NOT NULL</c>: U5 işlem içinde zaten denetlendi; savunma.</summary>
+    /// <c>SyncedAt IS NOT NULL</c>: U5 işlem içinde zaten denetlendi; savunma. <c>@wLink</c>: boş ürün
+    /// bağı yalnız boşken doldurulur (<see cref="LinkFill"/>).</summary>
     private const string WriteUnitsSql = @"
         UPDATE Label SET
+               ProductId         = CASE WHEN @wLink = 1 THEN @ProductId ELSE ProductId END,
+               ProductVariantId  = CASE WHEN @wLink = 1 THEN @ProductVariantId ELSE ProductVariantId END,
                Price             = CASE WHEN @wPrice = 1 THEN @Price ELSE Price END,
                PriceCorrectedAt  = CASE WHEN @wPrice = 1 THEN @PriceCorrectedAt ELSE PriceCorrectedAt END,
                PaidPrice         = CASE WHEN @wPrice = 1 THEN @PaidPrice ELSE PaidPrice END,
@@ -250,7 +255,20 @@ public sealed class SalesFeedRepository
                StockSyncedAt     = @StockSyncedAt,
                StockWaitLicenseId = @StockWaitLicenseId,
                StockInReplica    = @StockInReplica
-         WHERE Id = @Id AND SyncedAt IS NOT NULL";
+         WHERE Id = @Id AND SyncedAt IS NOT NULL
+           AND (@wLink = 0 OR (ProductId IS NULL AND ProductVariantId IS NULL))";
+
+    /// <summary>
+    /// K1'in dar istisnasının yerel karşılığı: sunucu ürün bağı hiç yazılmamış (sürüm öncesi) yedeğe
+    /// bağı asıl satıştan doldurur ve yedeğin düşümünü deftere yazar (sunucu <c>BackupProductLink</c>).
+    /// Yerel satır da bağsızsa bağ buraya geçer; geçmezse yerel satır düşüm de bekleme de almaz ve kart
+    /// uygun çekmeye dek bir fazla gösterir. Yalnız ürün ve varyantın ikisi de yerelde boşken: dolu yerel
+    /// bağ oluşum alanıdır (DM4) ve hiçbir zaman değişmez — sunucu da yalnız boş bağı doldurur, farklı bir
+    /// dolu bağ bu istisnadan gelemez; üzerine yazmak düşümü başka ürüne taşırdı. O durumda bağ yazılmaz,
+    /// birimler her zamanki gibi uygulanır.
+    /// </summary>
+    private static bool LinkFill(LabelRow local, SalesFeedOrder order) =>
+        local.ProductId is null && local.ProductVariantId is null && order.ProductId is not null;
 
     private SalesFeedApplyResult ApplyOrder(
         SalesFeedOrder order,
@@ -335,15 +353,18 @@ public sealed class SalesFeedRepository
                         SalesConflictLog.UnitsReason(changed));
                     catchUp = 1;
                 }
-                if (changed.Count > 0 || versionChanged || local.StockSyncedAt is null)
+                var link = LinkFill(local, order);
+                if (changed.Count > 0 || versionChanged || link || local.StockSyncedAt is null)
                 {
-                    var stock = local.Confirm(now, licenseId, order.CancelledAt, order.IsTentativeBackup);
-                    void Write() => WriteUnits(conn, tx, order, changed, stock);
+                    var stock = local.Confirm(now, licenseId, order.CancelledAt, order.IsTentativeBackup, linked: link);
+                    void Write() => WriteUnits(conn, tx, order, changed, link, stock);
                     // Kart yalnız bekleyen düşümler değiştiyse yenilenir; okuma yazımla aynı işlemde.
+                    // Bağ dolarken satırın önceki ürünü yok: etkilenen tek ürün akıştaki üründür.
                     if (_stock is null) Write();
+                    else if (link) stockChanged = PendingStockChanges(conn, tx, order.ProductId!, Write);
                     else stockChanged = LabelRepository.ChangesPendingStock(conn, tx, [order.Id], Write);
                 }
-                labelChanged = changed.Count > 0 || versionChanged;
+                labelChanged = changed.Count > 0 || versionChanged || link;
             }
 
             // Eski ve yeni CustomerId (§6.1). CustomerId yazılmadığı için güncellemede ikisi aynıdır.
@@ -399,11 +420,14 @@ public sealed class SalesFeedRepository
     /// <summary>Değişen birimlerin alanları ve sürüm. Değişmeyen birim yazılmaz (REAL kolonun değeri decimal'den geri
     /// dönüşte oynamasın).</summary>
     private static void WriteUnits(IDbConnection conn, IDbTransaction tx, SalesFeedOrder o,
-        IReadOnlyCollection<string> changed, StockConfirmation stock)
+        IReadOnlyCollection<string> changed, bool link, StockConfirmation stock)
     {
         var written = conn.Execute(WriteUnitsSql, new
         {
             o.Id, o.Version, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
+            wLink = link ? 1 : 0,
+            o.ProductId,
+            o.ProductVariantId,
             wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
             wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
             wBackup = changed.Contains(SalesPushUnits.Backup) ? 1 : 0,
@@ -422,6 +446,15 @@ public sealed class SalesFeedRepository
         }, tx);
         if (written != 1)
             throw new InvalidOperationException("Etiket aynı işlemde okunduğu hâlde yazılamadı; öğe uygulanmadı.");
+    }
+
+    /// <summary>Ürünün bekleyen düşümleri yazımdan önce ve sonra aynı işlemde; görünen sayı değiştiyse true
+    /// (<see cref="LabelRepository.ChangesPendingStock"/>'un, satırın yazımdan önce ürünü olmadığı hâli).</summary>
+    private static bool PendingStockChanges(IDbConnection conn, IDbTransaction tx, string productId, Action write)
+    {
+        var before = LabelRepository.PendingStockDeltas(conn, tx, productId);
+        write();
+        return !before.SequenceEqual(LabelRepository.PendingStockDeltas(conn, tx, productId));
     }
 
     // ── dosya ────────────────────────────────────────────────────────────
@@ -707,6 +740,7 @@ public sealed class SalesFeedRepository
         public long? PrintSeq { get; set; }
         public long? ServerVersion { get; set; }
         public string? SessionOrigin { get; set; }
+        public string? ProductVariantId { get; set; }
     }
 
     private sealed class ShipmentRow

@@ -7,6 +7,7 @@ using Dapper;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Moq;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
@@ -453,6 +454,115 @@ public sealed class SalesFeedRepositoryTests : IDisposable
             now: Now + 60);
         _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
         LabelRow(id)["StockSyncedAt"].Should().Be(Now + 60);
+    }
+
+    /// <summary>Sürüm öncesi yedek: ürün bağı hiç yazılmamış, ana satışı iptal edilmiş ve yerleşmiş
+    /// (iptalin +1'i replikada). Kart 20 ile açılır.</summary>
+    private (string SessionId, string CustomerId, string ParentId, string BackupId, string ProductId,
+        StockBalanceProvider Stock, SalesFeedRepository Feed) PreUpgradeBackup(bool confirmedHere)
+    {
+        var sessionId = LocalSession(endedAt: LocalEndedAt, synced: true);
+        var customerId = InsertCustomer($"izleyici-{Guid.NewGuid():N}");
+        var pid = NewId();
+        var parentId = InsertLocalLabel(sessionId, customerId, synced: true, productId: pid);
+        Exec("UPDATE Label SET CancelledAt = @at, CancelReason = 'customer', StockSyncedAt = @at, ServerVersion = 4, "
+           + "Revision = Revision + 1 WHERE Id = @parentId", new { parentId, at = StartedAt + 300 });
+        var backupId = InsertLocalLabel(sessionId, customerId, synced: true);
+        Exec("UPDATE Label SET ParentLabelId = @parentId, IsBackupPromoted = 1, IsTentativeBackup = @tentative, "
+           + "StockSyncedAt = SyncedAt, ServerVersion = 5, Revision = Revision + 1 WHERE Id = @backupId",
+            new { parentId, backupId, tentative = confirmedHere ? 0 : 1 });
+        new StockBalanceRepository(_db).ApplyPage([new CatalogStockBalance(pid, null, 20)],
+            new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+        var stock = new StockBalanceProvider(new StockBalanceRepository(_db), _labels);
+        stock.ForProduct(pid).Total.Should().Be(20);
+        return (sessionId, customerId, parentId, backupId, pid, stock, new SalesFeedRepository(_db, stock: stock));
+    }
+
+    private static SalesFeedOrder ConfirmedBackupOnServer(
+        string sessionId, string customerId, string parentId, string backupId, string? productId, int version) =>
+        Order(sessionId, customerId, id: backupId, version: version, productId: productId) with
+        {
+            Username = "alici_yerel", IsBackupPromoted = true, IsTentativeBackup = false, ParentLabelId = parentId,
+        };
+
+    [Theory]
+    [InlineData(false)]   // başka bilgisayar onayladı: akış onayı ve bağı birlikte getirir
+    [InlineData(true)]    // bu bilgisayar onayladı, gönderim yanıtı sürümü zaten yazdı: akış yalnız bağı getirir
+    public void EskiYedekOnayi_AkistakiUrunBagiYerelEtiketeGecer_KartBirFazlaGostermez(bool confirmedHere)
+    {
+        var (sessionId, customerId, parentId, backupId, pid, stock, feed) = PreUpgradeBackup(confirmedHere);
+        var notified = new List<int>();
+        stock.BalancesChanged += (_, _) => notified.Add(stock.ForProduct(pid).Total);
+        var order = ConfirmedBackupOnServer(sessionId, customerId, parentId, backupId, pid,
+            version: confirmedHere ? 5 : 6);
+
+        var result = Apply(OrderItem(order), feed: feed);
+
+        result.Status.Should().Be(SalesFeedApplyStatus.Applied);
+        result.LabelIds.Should().Equal(backupId);
+        var row = LabelRow(backupId);
+        row["ProductId"].Should().Be(pid, "sunucu bağı asıl satıştan doldurdu ve yedeğin düşümünü yazdı");
+        row["ProductVariantId"].Should().BeNull();
+        row["StockSyncedAt"].Should().Be(Now);
+        row["StockWaitLicenseId"].Should().Be(_licenseId.ToString("N"));
+        row["StockInReplica"].Should().Be(0L, "bağsız satırın düşümü replikaya hiç girmedi");
+        stock.ForProduct(pid).Total.Should().Be(19, "kart gerçekten bir fazla göstermez");
+        notified.Should().Equal(19);
+        _labels.HasUnsynced().Should().BeFalse("bağ inişi kuyruğa alınmaz");
+
+        // Aynı öğe tekrar: süre uzamaz, ikinci bildirim yok.
+        Apply(OrderItem(order), feed: feed, now: Now + 30);
+        LabelRow(backupId)["StockSyncedAt"].Should().Be(Now);
+        notified.Should().Equal(19);
+
+        // Uygun tur: replika yedeğin −1'ini taşıyor, bekleme kapanır, ikinci düşüm yok.
+        new StockBalanceRepository(_db).ApplyPage([new CatalogStockBalance(pid, null, 19)],
+            new StockCursor(DateTimeOffset.UnixEpoch.AddSeconds(1), Guid.NewGuid()), expectedOwner: null,
+            isCurrent: null, completeWaits: new StockWaitCompletion(_licenseId, Now + 121))   // 120 sn eşiği geçti
+            .Should().Be(1);
+        stock.ForProduct(pid).Total.Should().Be(19);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void EskiYedek_GeciciykenBagGelirse_BaglanirKartDegismez_SonrakiOnayBirKezDuser()
+    {
+        var (sessionId, customerId, parentId, backupId, pid, stock, feed) = PreUpgradeBackup(confirmedHere: false);
+        var notified = new List<int>();
+        stock.BalancesChanged += (_, _) => notified.Add(stock.ForProduct(pid).Total);
+        var order = ConfirmedBackupOnServer(sessionId, customerId, parentId, backupId, pid, version: 6)
+            with { IsTentativeBackup = true };
+
+        Apply(OrderItem(order), feed: feed).Status.Should().Be(SalesFeedApplyStatus.Applied);
+
+        var row = LabelRow(backupId);
+        row["ProductId"].Should().Be(pid);
+        row["StockWaitLicenseId"].Should().BeNull("geçici yedek sunucuda düşüm üretmez");
+        stock.ForProduct(pid).Total.Should().Be(20);
+        notified.Should().BeEmpty();
+
+        _labels.ConfirmTentativeBackups([backupId]);
+        stock.ForProduct(pid).Total.Should().Be(19, "bağlı yedeğin yerel onayı bir kez düşer");
+    }
+
+    [Fact]
+    public void MevcutYerelBag_AkisFarkliBagGetirse_Ezilmez()
+    {
+        var (sessionId, customerId, parentId, backupId, pid, stock, feed) = PreUpgradeBackup(confirmedHere: true);
+        var localVariant = NewId();
+        Exec("UPDATE Label SET ProductId = @pid, ProductVariantId = @localVariant WHERE Id = @backupId",
+            new { pid, localVariant, backupId });
+        var other = NewId();
+        var order = ConfirmedBackupOnServer(sessionId, customerId, parentId, backupId, other, version: 6)
+            with { ProductVariantId = NewId() };
+
+        Apply(OrderItem(order), feed: feed);
+
+        var row = LabelRow(backupId);
+        row["ProductId"].Should().Be(pid, "ürün bağı oluşum alanıdır; dolu yerel bağ hiçbir zaman değişmez");
+        row["ProductVariantId"].Should().Be(localVariant);
+        row["ServerVersion"].Should().Be(6L);
+        _labels.GetPendingStockDeltas(other).Should().BeEmpty("düşüm başka ürüne taşınmaz");
     }
 
     [Fact]
