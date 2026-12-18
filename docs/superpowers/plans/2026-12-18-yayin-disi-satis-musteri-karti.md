@@ -10,6 +10,24 @@
 
 **Uygulama tabanı** — Sıra **stok düzeltmeleri → eleman yetkileri → bu iş → iade**. Stok ve yetki planları birleştikten sonra LiveDeck'in güncel `master` dalından, panelde yetkilerin birleştiği `main` dalından yeni dal aç. Satır numaraları `stok-fix` çalışma ağacından (`1a796bf4` ve commit edilmemiş S19–S23 dosyaları) ve `stok-panel` ağacından (`c0c944b`) okundu. Birleşmeden sonra satır kayarsa üye ve test adını izle. Yetki planı adımları (Y01–Y33) [2026-12-17-eleman-yetki-kutucuklari.md](2026-12-17-eleman-yetki-kutucuklari.md) dosyasına aittir.
 
+## Yetki dalına göre ön denetim (18.12)
+
+Plan, yetki dalının `81d5cbf6` (LiveDeck) ve `e0d6920` (panel) başlarına karşı denetlendi. Yaklaşık 170 dayanak doğru. Eksik dosya, eksik test sınıfı veya eksik üye yok. Aşağıdaki satırlar plandaki eski satır numaralarının yerine geçer. Davranışı değiştiren düzeltmeler (W06, D14, P04) ayrıca görevlerin içine işlendi.
+
+| Görev | Güncel dayanak |
+|---|---|
+| D02 | `LicenseDbContext.cs`: `Entity<License>` 307, `Entity<StreamSession>` 539–561, indeksler 548–560 (`IX_StreamSessions_LicenseId_Unreleased` 558–560). Açılış damgası için örnek `License.OperatorSectionsEnabledAt` (`License.cs:74`). En yeni sunucu göçü `20261218090725_PanelDevicePrincipal`. |
+| D03, §6 | `sales/state` canlı listesi `LicensesSalesController.cs:211`, `SalesStateDto` 178–190. |
+| D05, D11 | `Program.cs`: ayarlar 207–208, `SalesCommandService` 228, `ISalesCommandHandler` kayıtları 229–248 (sonuncusu `ForceEndCommandHandler`). |
+| D06 | `ProductStructureLock` `internal` ve kurucusunda `db` alır (`ProductStructureLock.cs:46`). İşleyici kendi `new ProductStructureLock(db)` örneğini kurar. Defter (`StockLedgerWriter.PrepareAsync`, satır 62) aynı `Shared` kilidi aynı işlemde yeniden alır, zararsızdır. |
+| D07, Küresel | Masaüstündeki silme: `SalesFeedRepository.cs` silme SQL'i 560–566, `PurgeRemoteRows` 580, `ApplyModeOff` 638. |
+| D12 | `PanelProductsController.List` 154–289, eşleşme bloğu 220–235 (`NameSearch`, `Code`, tam `Barcode`), kapak adresi 262–281. Liste ucu Y12 ile `Catalog\|Stock` ve `PanelViewScope` taşır, satış araması bu kuralı almaz. |
+| P01 | `apiError.ts`: `problemMessage` 14, `problemTitle` 51, `isPanelUpdateRequired` 32, `isSectionForbidden` 37. `stockEntryIntent.ts` 154 satır, `newRequestId` 63. `accessRevision` mağazada (`auth/store.ts:33`), `useAuthStore(s => s.accessRevision)` ile okunur. |
+| R01 | `TwoPcSalesStack.cs` bir dosyadır, içindeki sınıf `SalesPc` (satır 49). `TwoPcSalesConvergenceTests` `.cs` ve `.BankShipping.cs` olarak bölünmüştür. |
+| W01 | En yüksek yerel göç `051_stock_wait.sql`, `052_off_broadcast_session.sql` doğru numara. |
+
+Yetki dalında doğrulanan sözleşmeler: `PanelSection.Orders = 2`, `Returns = 256`, `All = 511`. Öznitelik `[PanelAccess(PanelSection.Orders)]` biçimindedir, yalnız yöntemlere ve eylem başına tek. Y08 `Expected` satırı `Row(Verb, Route, "Controller.Action", "orders")` biçimindedir, yeni eylemler `SharedReads`'e girmez. Yeni denetleyici `[Authorize(AuthenticationSchemes = "Bearer-Customer")]` taşır ve `OrderDeck.LicenseServer.Controllers.Panel` ad alanındadır. Panel sürüm başlığı `OperatorPanelVersion.Header`.
+
 ## Küresel kısıtlar
 
 - **Günlük oturum (sahip kararı, Yaklaşım A).** Her lisans ve her İstanbul günü için en çok bir yayın dışı oturum vardır. Yayın dışı satış yalnız o günün oturumuna yazılır. Oturumsuz satış yoktur.
@@ -273,7 +291,7 @@ Virgülle ayrılan her sınıf için komutu ayrı çalıştır. **SQL** işaretl
 - [ ] **Test** · **SQL** `Oturumlar_VarsayilanYalnizYayin_PencereDolmaz` yaz. Üç yayından daha yeni 40 yayın dışı gün varken `take=5` ve `kind` yok iken üç yayın gelsin, yayın dışı gün gelmesin. `kind=all` yayın dışı günleri `offBroadcastDay` ile versin. `view=reports` `kind=all` ile de yalnız yayın versin. Bilinmeyen `kind` 400 alsın.
 - [ ] `HizliIstatistik_YayinDisiBasilmisSatisCiroda` ile basılmış yayın dışı satış ciroya girsin, `activeStreamId` boş kalsın.
 - [ ] **Kırmızı** · `S(PanelOrdersControllerTests,PanelStatsControllerTests,PanelReportAccessTests)` çalıştır.
-- [ ] **Uygulama** · Süzgeci `OrderByDescending(StartedAt)` ve `Take`'ten önce uygula. Eski panel `kind` göndermez ve yalnız yayın görür. Sipariş ayrıntısı (`sessions/{id}/orders`) iki türde de çalışır. İstatistik koduna dokunma.
+- [ ] **Uygulama** · Y12'den sonra `ListSessions` (`PanelOrdersController.cs:63–103`) `PanelViewScope.Resolve(this, Orders|Reports, out view)` çağırır ve rapor görünümü ayrı `ReportSessionDto` (51–57) döner. `OffBroadcastDay` yalnız `SessionSummaryDto`'ya (41–48) eklenir. Süzgeci `OrderByDescending(StartedAt)` ve `Take`'ten (77–79) önce uygula. `view == Reports` ise `kind` ne olursa olsun `broadcast` uygula. Eski panel `kind` göndermez ve yalnız yayın görür. Sipariş ayrıntısı (`sessions/{id}/orders`) iki türde de çalışır. İstatistik koduna dokunma. Aktif yayın sayacı artık `PanelStatsController.cs:104–105`'te ve 133'te `showOrders ? activeStream?.Id : null` olarak döner. İstatistik testi sahip veya `orders` bölümüyle çağrılmalıdır.
 - [ ] **Yeşil** · Aynı sınıflar yeşil olsun.
 - [ ] **Commit** · LiveDeck · `feat(reports): yayın dışı günleri yayın listelerinden ayır`.
 
@@ -354,7 +372,7 @@ Virgülle ayrılan her sınıf için komutu ayrı çalıştır. **SQL** işaretl
 
 **Dosyalar** — `C/Storage/Repositories/CatalogReplicaRepository.cs:182–278`, `H/Text/SearchNormalizer.cs:22`, `+A/ViewModels/OffBroadcastSaleViewModel.cs`, `+A/Views/Drawers/OffBroadcastSaleDrawer.xaml` ve `.xaml.cs`, `A/ViewModels/CustomerDetailViewModel.cs:60–69,161–200,501–561`, `A/Views/Drawers/CustomerDetailDrawer.xaml:327`, `U/Storage/CatalogReplicaRepositoryTests.cs`, `+U/ViewModels/OffBroadcastSaleViewModelTests.cs`, `U/ViewModels/CustomerDetailViewModelTests.cs`.
 
-**Arayüzler** — **Tüketir** W05. **Üretir** `IReadOnlyList<CatalogReplicaRepository.CatalogProduct> CatalogReplicaRepository.SearchForSale(string query, int take = 20)`, `OffBroadcastSaleViewModel.SearchText`, `ObservableCollection<OffBroadcastSaleLine> OffBroadcastSaleViewModel.Lines`, `IAsyncRelayCommand OffBroadcastSaleViewModel.SaveCommand`, `IAsyncRelayCommand CustomerDetailViewModel.AddOffBroadcastSaleCommand`.
+**Arayüzler** — **Tüketir** W05. **Üretir** `IReadOnlyList<OrderDeck.Core.Catalog.CatalogProduct> CatalogReplicaRepository.SearchForSale(string query, int take = 20)` (tür iç içe değildir, `OrderDeck.Core/Catalog/CatalogReplica.cs:14`), `OffBroadcastSaleViewModel.SearchText`, `ObservableCollection<OffBroadcastSaleLine> OffBroadcastSaleViewModel.Lines`, `IAsyncRelayCommand OffBroadcastSaleViewModel.SaveCommand`, `IAsyncRelayCommand CustomerDetailViewModel.AddOffBroadcastSaleCommand`.
 
 - [ ] **Test** · `YerelArama_KodAdBarkod` yaz. SK kodu, Türkçe harfli ad ve tam barkod ürünü bulsun, barkod varyantı seçili gelsin. `UrunEkle_SifirFiyatOnayIster` ile katalog fiyatı önerilsin, değiştirilebilsin, 0 TL onaysız kaydedilmesin, boş fiyat kaydedilmesin, eksenli üründe varyant seçmeden kaydedilmesin. İki satır tek niyetle gitsin. Kayıt sürerken ikinci tıklama yeni niyet açmasın. Başarıdan sonra kartın etiket listesi yenilensin.
 - [ ] `UrunEkle_ModOffGizli` ile Mod Off ve hazır olmayan lisansta düğme gizli veya sebebiyle pasif olsun.
@@ -421,7 +439,7 @@ Virgülle ayrılan her sınıf için komutu ayrı çalıştır. **SQL** işaretl
 - [ ] `Ana_SonYayinKartiYayinDisiGunuGostermez` yaz. Ana ekranı `kind` göndermeden çağırsın, son yayın kartı yayın dışı günü göstermesin.
 - [ ] `Siparisler_YayinDisiGun_GoreliBitisYok` yaz. Siparişler `kind=all` istesin. Gelecekteki `endedAt` taşıyan yayın dışı gün "az önce" değil "18.12 · Yayın dışı" göstersin, canlı rozeti almasın. Sipariş ayrıntısı yayın dışı günün başlığını bulsun.
 - [ ] **Kırmızı** · `P(screens/CustomerDetailScreen.test.tsx)`, `P(screens/AnaScreen.test.tsx)` ve `P(screens/SiparislerScreen.test.tsx)` çalıştır.
-- [ ] **Uygulama** · Çubuğu müşteri özetinin altına koy. İade düğmesi için yer bırak, bu planda ekleme (iade planı G32). `useSessions` sorgu anahtarına `kind` girsin. Siparişler ve ayrıntı `kind=all`, Ana ve Yayın raporu varsayılanı kullansın. Yayın dışı kartta zamanı `offBroadcastDay`'den yaz.
+- [ ] **Uygulama** · Çubuğu müşteri özetinin altına koy. İade düğmesi için yer bırak, bu planda ekleme (iade planı G32). İzin için `CustomerDetailScreen.tsx:22`'deki mevcut `useSectionOpen` (`auth/access.ts:83`) kalıbını kullan. Y12/Y22'den sonra oturum kodu bölündü: `SessionSummary` `queries.ts:250`, `useSessions(take)` 352 (`view:"orders"` gönderir, anahtar `["sessions","orders",generation,revision,take]`), `useReportSessions` 372. `useSessions` anahtarına `kind` girsin. **`pickOrderSession` (`queries.ts:304–313`) yalnız bildiği alanları kopyalar.** `offBroadcastDay`'i oraya isteğe bağlı metin olarak ekle, yoksa alan sessizce düşer. `useSessions` çağıranlar yalnız Ana (`AnaScreen.tsx:47`, kart 131–145), `SiparislerScreen.tsx:15` ve `SessionDetailScreen.tsx:16`'dır. Siparişler ve ayrıntı `kind=all`, Ana varsayılanı kullansın. Yayın raporu `useReportSessions` (`view=reports`) kullanır ve D14 o görünümü yayınla sınırlar, ona dokunma. Yayın dışı kartta zamanı `offBroadcastDay`'den yaz.
 - [ ] **Yeşil** · Aynı dosyalar, `P(components/SideNav.test.tsx)` ve tip denetimi yeşil olsun.
 - [ ] **Commit** · OrderDeck-Mobile · `feat(panel): müşteri kartında satış işlemleri ve yayın dışı gün listesi`.
 
