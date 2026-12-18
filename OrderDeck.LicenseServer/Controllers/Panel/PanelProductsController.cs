@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -48,12 +49,35 @@ public sealed class PanelProductsController : ControllerBase
         [MaxLength(CatalogLimits.ProductName)] string Name,
         Guid? CategoryId,
         decimal DefaultPrice,
-        decimal? Cost,
         [MaxLength(CatalogLimits.ShelfLocation)] string? ShelfLocation,
         [MaxLength(CatalogLimits.AxisName)] string? Axis1Name,
         AxisRole? Axis1Role,
         [MaxLength(CatalogLimits.AxisName)] string? Axis2Name,
-        AxisRole? Axis2Role);
+        AxisRole? Axis2Role)
+    {
+        private readonly decimal? _cost;
+
+        /// <summary>
+        /// Ürün maliyeti. Kurucu parametresi DEĞİL, bilerek: kurucuda eksik alan ile açık <c>null</c> aynı değere
+        /// düşer. JSON çözücü bu özelliği yalnız alan gövdede varsa atar; <see cref="CostSpecified"/> o anda dolar.
+        /// </summary>
+        public decimal? Cost
+        {
+            get => _cost;
+            init
+            {
+                _cost = value;
+                CostSpecified = true;
+            }
+        }
+
+        /// <summary>
+        /// Gövdede <c>cost</c> alanı vardı (değer <c>null</c> olsa bile). Yalnız sunucu üretir: JSON'dan okunmaz,
+        /// dışarıdan atanamaz; tek yolu <see cref="Cost"/> atamasıdır.
+        /// </summary>
+        [JsonIgnore]
+        public bool CostSpecified { get; private init; }
+    }
 
     public sealed record VariantDto(
         Guid Id, string? Axis1Value, string? Axis2Value, string? Barcode, bool IsActive);
@@ -92,16 +116,18 @@ public sealed class PanelProductsController : ControllerBase
     public sealed record ProductPageDto(IReadOnlyList<ProductRowDto> Items, int Total);
 
     /// <summary>
-    /// Stok elemanı maliyeti ne görür ne yazar (spec: "ciro bilgilerini
-    /// göremez" — alış maliyeti kârın ta kendisi). Kart sahibi (Customer
-    /// token) ve <c>staff</c> operatörü etkilenmez.
+    /// Ürün maliyetini yalnız <c>reports</c> bölümü açık olan görür ve yazar
+    /// (alış maliyeti kârın ta kendisi; ayrı maliyet kutucuğu yok). Karar
+    /// rolden veya jetondan değil, bu istekte veritabanından okunan erişimden
+    /// gelir: sahip her zaman görür, izni kapatılan eleman sonraki istekte
+    /// göremez. Erişim okunamadıysa varsayılan kapalıdır.
     ///
     /// Maskelenen alan için AYRI bir DTO tipi bilerek yapılmadı: sözleşme ikiye
     /// bölünürse panel aynı ucun iki şeklini bilmek zorunda kalır. Tek şekli
     /// koruyup alanı <c>null</c> döndürmek hem istemciyi hem OpenAPI'yi sade
     /// tutuyor.
     /// </summary>
-    private bool HidesCost => User.GetOperatorRole() == OperatorRoles.Stock;
+    private bool HidesCost => PanelAccess.Current(HttpContext)?.Allows(PanelSection.Reports) != true;
 
     [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
@@ -322,9 +348,9 @@ public sealed class PanelProductsController : ControllerBase
             Code = code,
             Name = req.Name.Trim(),
             DefaultPrice = req.DefaultPrice,
-            // Update'teki gibi bir korumaya gerek yok: doğrulama geçtiyse stok
-            // rolünde req.Cost zaten null ve yeni kartın maliyeti doğal olarak boş.
-            Cost = req.Cost,
+            // Doğrulama geçtiyse ya maliyet yetkisi var ya da alan gövdede yok;
+            // gönderilmeyen maliyet (req.Cost null) yeni kartta boş başlar.
+            Cost = req.CostSpecified ? req.Cost : null,
             ShelfLocation = Trim(req.ShelfLocation),
             Axis1Name = Trim(req.Axis1Name),
             Axis1Role = Trim(req.Axis1Name) is null ? null : req.Axis1Role,
@@ -462,12 +488,12 @@ public sealed class PanelProductsController : ControllerBase
         product.CategoryId = req.CategoryId;
         product.Name = req.Name.Trim();
         product.DefaultPrice = req.DefaultPrice;
-        // Stok elemanı maliyeti göremediği için gövdeye de koyamaz; gelen null'ı
-        // "sil" diye okumak, sadece adını düzelten bir tur-gidiş-dönüşte gerçek
-        // maliyeti sessizce siler. Doğrulama bunu yakalayamaz — positional
-        // record'da "null gönderildi" ile "alan hiç gönderilmedi" ayırt edilemez.
-        // Bu rolde alan hiç dokunulmadan bırakılıyor.
-        product.Cost = HidesCost ? product.Cost : req.Cost;
+        // Eksik alan "dokunma", açık null "temizle" demek. Eksiği null diye okumak,
+        // maliyeti göstermeyen bir formdan yalnız adı düzelten kaydetmede gerçek
+        // maliyeti sessizce silerdi. Yetkisiz gönderim Validate'te 403 aldı;
+        // HidesCost burada ikinci kilit.
+        if (req.CostSpecified && !HidesCost)
+            product.Cost = req.Cost;
         product.ShelfLocation = Trim(req.ShelfLocation);
         product.Axis1Name = newAxis1;
         product.Axis1Role = newRole1;
@@ -719,6 +745,16 @@ public sealed class PanelProductsController : ControllerBase
 
     private IActionResult? Validate(UpsertRequest req)
     {
+        // Slug bilerek "section-forbidden"dan ayrı: o "bu uç tamamen kapalı"
+        // demek, bu ise "uç açık ama şu alan yasak". Panel ikisini ayrı ele
+        // alabilmeli (biri sayfayı gizler, öbürü tek girdiyi). Alanın VARLIĞI
+        // yeter (açık null da silme isteğidir) ve kontrol fiyat denetiminden
+        // önce: negatif maliyet bile yetkisize 400 değil 403 döner.
+        if (HidesCost && req.CostSpecified)
+            return Problem(title: "cost-forbidden",
+                detail: "Ürün maliyetini yalnız Raporlar yetkisi olan görebilir ve değiştirebilir.",
+                statusCode: 403);
+
         if (string.IsNullOrWhiteSpace(req.Name))
             return Problem(title: "missing-name",
                 detail: "Ürün adı boş olamaz.", statusCode: 400);
@@ -726,14 +762,6 @@ public sealed class PanelProductsController : ControllerBase
         if (req.DefaultPrice < 0 || req.Cost < 0)
             return Problem(title: "invalid-price",
                 detail: "Fiyat ve maliyet negatif olamaz.", statusCode: 400);
-
-        // Slug bilerek "section-forbidden"dan ayrı: o "bu uç tamamen kapalı"
-        // demek, bu ise "uç açık ama şu alan yasak". Panel ikisini ayrı ele
-        // alabilmeli (biri sayfayı gizler, öbürü tek girdiyi).
-        if (HidesCost && req.Cost is not null)
-            return Problem(title: "cost-forbidden",
-                detail: "Stok elemanı maliyet bilgisini göremez ve değiştiremez.",
-                statusCode: 403);
 
         var axis1 = Trim(req.Axis1Name);
         var axis2 = Trim(req.Axis2Name);
@@ -793,7 +821,8 @@ public sealed class PanelProductsController : ControllerBase
     /// <see cref="ProductDto"/> YALNIZ burada kuruluyor; maliyet maskesi de o
     /// yüzden burada. Çağrı yerine (Get/Create/Update) yazılan bir maske, yarın
     /// eklenen dördüncü çağrıda unutulurdu — kural atlanamayacağı tek noktada.
-    /// Metot bu yüzden static değil: rol <c>User</c>'dan okunuyor.
+    /// Metot bu yüzden static değil: erişim istekten (<see cref="HidesCost"/>) okunuyor.
+    /// Get, Create, Update ve arşiv/geri açma (erken dönüşler dahil) hep buradan geçer.
     /// </summary>
     private async Task<ProductDto> ToDtoAsync(Product p, CancellationToken ct)
     {

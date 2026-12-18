@@ -727,6 +727,29 @@ public class PanelProductsControllerTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
+    /// Sahibin yazma sözleşmesi: gövdede olmayan <c>cost</c> maliyete dokunmaz, açık <c>null</c> temizler.
+    /// Positional kayıtta ikisi aynı <c>null</c> olarak gelir; ayrım JSON'daki alanın varlığından yapılır.
+    /// </summary>
+    [Fact]
+    public async Task Update_without_the_cost_field_keeps_the_cost_and_explicit_null_clears_it()
+    {
+        var (client, _) = await SeedAsync();
+        var created = await PostProductAsync(client, "Maliyetli", cost: 80m);
+        created.StatusCode.Should().Be(HttpStatusCode.Created);
+        var product = (await created.Content.ReadFromJsonAsync<ProductDto>())!;
+
+        var rename = await client.PutAsJsonAsync($"/api/panel/products/{product.Id}",
+            new { name = "Yeni ad", defaultPrice = 100m });
+        rename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await rename.Content.ReadFromJsonAsync<ProductDto>())!.Cost.Should().Be(80m);
+
+        var clear = await client.PutAsJsonAsync($"/api/panel/products/{product.Id}",
+            new { name = "Yeni ad", defaultPrice = 100m, cost = (decimal?)null });
+        clear.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await clear.Content.ReadFromJsonAsync<ProductDto>())!.Cost.Should().BeNull();
+    }
+
+    /// <summary>
     /// Sıradan bir güncelleme (ad/fiyat) sistem koduna dokunmaz.
     /// </summary>
     [Fact]

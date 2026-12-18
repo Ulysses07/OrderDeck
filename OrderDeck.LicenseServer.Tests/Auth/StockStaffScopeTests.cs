@@ -116,13 +116,17 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
     /// Göçteki elemanı canlandırır: rolünün eski bölümleri (staff → dokuz, stock → katalog ve stok) davette açıkça
     /// seçilir. Açık seçim lisansın kutucuklarını açar; giriş ve yenileme güncel panel başlığıyla yapılır.
     /// </summary>
-    private async Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role)
+    private Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role)
+        => LoginOperatorAsync(ownerClient, role, OperatorPanelTestKit.MigratedPermissions(role));
+
+    /// <summary>Rolden bağımsız, davette açıkça verilen bölüm seçimiyle giriş yapan eleman.</summary>
+    private async Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role, string[] permissions)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var password = "pwd-" + Guid.NewGuid().ToString("N");
 
         var invite = await ownerClient.PostAsJsonAsync("/api/panel/operators",
-            new { email, name = "Depo", password, role, permissions = OperatorPanelTestKit.MigratedPermissions(role) });
+            new { email, name = "Depo", password, role, permissions });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
 
         using var anon = _factory.CreateClient().WithCurrentPanel();
@@ -756,14 +760,159 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var created = await CreateProductAsync(owner, "Adı düzeltilecek", cost: 100m);
         var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
 
-        // Stok elemanı maliyeti göremediği için gövdeye null koyup geri gönderir;
-        // bu "sil" demek DEĞİL.
+        // Maliyeti göremeyen panel alanı gövdeye hiç koymaz; eksik alan "sil" demek DEĞİL.
         var put = await stock.PutAsJsonAsync($"/api/panel/products/{id}",
-            new { name = "Adı düzeltildi", defaultPrice = 250m, cost = (decimal?)null });
+            new { name = "Adı düzeltildi", defaultPrice = 250m });
         put.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var ownerView = await ReadProductAsync(owner, id);
         ownerView.Name.Should().Be("Adı düzeltildi");
         ownerView.Cost.Should().Be(100m);
+    }
+
+    private static Task<HttpResponseMessage> PutProductAsync(HttpClient client, Guid id, object body)
+        => client.PutAsJsonAsync($"/api/panel/products/{id}", body);
+
+    private static async Task SetPermissionsAsync(
+        HttpClient owner, Guid operatorId, PanelSection expected, PanelSection permissions)
+    {
+        var resp = await owner.PutAsJsonAsync($"/api/panel/operators/{operatorId}/permissions", new
+        {
+            permissions = PanelSections.Keys(permissions),
+            expectedPermissions = PanelSections.Keys(expected),
+        });
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>
+    /// Ürün maliyeti yalnız <c>reports</c> açık olana görünür; rol değil bölüm belirler. Göçte maliyeti gören
+    /// <c>staff</c> rolü, raporu kapalıyken maliyeti ne okur ne yazar ne de açık <c>null</c> ile siler. Alanı hiç
+    /// göndermeyen düzenleme ise serbest ve maliyete dokunmaz.
+    /// </summary>
+    [Fact]
+    public async Task RaporKapali_MaliyetOkunmazVeDegismez()
+    {
+        var owner = await SeedOwnerAsync();
+        var login = await LoginOperatorAsync(owner, "staff", PanelSections.Keys(PanelSection.Catalog));
+        var staff = WithAccess(login.Token);
+
+        var created = await CreateProductAsync(owner, "Maliyet gizli", cost: 100m);
+        created.StatusCode.Should().Be(HttpStatusCode.Created);
+        var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+
+        var view = await ReadProductAsync(staff, id);
+        view.Name.Should().Be("Maliyet gizli");
+        view.Cost.Should().BeNull();
+
+        // Sayı, açık null ve negatif değer: hepsi fiyat denetiminden önce aynı alan yasağına düşer.
+        foreach (var body in new object[]
+                 {
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = 5m },
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = (decimal?)null },
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = -1m },
+                 })
+        {
+            var put = await PutProductAsync(staff, id, body);
+            put.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await TitleAsync(put)).Should().Be("cost-forbidden");
+        }
+
+        var unchanged = await ReadProductAsync(owner, id);
+        unchanged.Name.Should().Be("Maliyet gizli");
+        unchanged.Cost.Should().Be(100m);
+
+        // Oluşturmada da alanın varlığı yeter: null bile yasak.
+        var createWithNull = await staff.PostAsJsonAsync("/api/panel/products",
+            new { name = "Yeni", defaultPrice = 250m, cost = (decimal?)null });
+        createWithNull.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await TitleAsync(createWithNull)).Should().Be("cost-forbidden");
+
+        // Alanı göndermeyen düzenleme ad değiştirir, maliyete dokunmaz; yanıt da maliyeti göstermez.
+        var rename = await PutProductAsync(staff, id, new { name = "Ad değişti", defaultPrice = 250m });
+        rename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await rename.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().BeNull();
+
+        var after = await ReadProductAsync(owner, id);
+        after.Name.Should().Be("Ad değişti");
+        after.Cost.Should().Be(100m);
+
+        // Arşiv ve geri açma yanıtları da (erken dönüş dahil) maliyeti göstermez.
+        foreach (var path in new[] { "archive", "archive", "unarchive", "unarchive" })
+        {
+            var resp = await staff.PostAsync($"/api/panel/products/{id}/{path}", null);
+            resp.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await resp.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().BeNull();
+        }
+
+        // Yeni üründe gönderilmeyen maliyet boş başlar.
+        var fresh = await staff.PostAsJsonAsync("/api/panel/products", new { name = "Maliyetsiz", defaultPrice = 250m });
+        fresh.StatusCode.Should().Be(HttpStatusCode.Created);
+        var freshId = (await fresh.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+        (await ReadProductAsync(owner, freshId)).Cost.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Eksik <c>cost</c> alanı "dokunma", açık <c>null</c> "temizle" demektir. Rapor izni aynı jetonla açılınca
+    /// <c>stock</c> rolü de maliyeti görür ve yazar; izin geri çekilince açık formdan gönderilen değer 403 alır ve
+    /// hiçbir alan değişmez. Sahip aynı yazma sözleşmesine uyar.
+    /// </summary>
+    [Fact]
+    public async Task Maliyet_EksikAlanIleAcikNullAyrilir()
+    {
+        var owner = await SeedOwnerAsync();
+        var login = await LoginOperatorAsync(owner, "stock", PanelSections.Keys(PanelSection.Catalog));
+        var stock = WithAccess(login.Token);
+
+        var created = await CreateProductAsync(owner, "Maliyetli", cost: 100m);
+        var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+        (await ReadProductAsync(stock, id)).Cost.Should().BeNull();
+
+        await SetPermissionsAsync(owner, login.OperatorId,
+            expected: PanelSection.Catalog, permissions: PanelSection.Catalog | PanelSection.Reports);
+
+        // Aynı jeton, sonraki istek: maliyet görünür ve yalnız ad güncellemesi onu korur.
+        (await ReadProductAsync(stock, id)).Cost.Should().Be(100m);
+        var rename = await PutProductAsync(stock, id, new { name = "Yalnız ad", defaultPrice = 250m });
+        rename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await rename.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().Be(100m);
+
+        var write = await PutProductAsync(stock, id, new { name = "Yalnız ad", defaultPrice = 250m, cost = 75m });
+        write.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().Be(75m);
+
+        var clear = await PutProductAsync(stock, id,
+            new { name = "Yalnız ad", defaultPrice = 250m, cost = (decimal?)null });
+        clear.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().BeNull();
+
+        var createWithCost = await CreateProductAsync(stock, "Raporlu yeni", cost: 40m);
+        createWithCost.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await createWithCost.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().Be(40m);
+
+        // Sahip: eksik alan korur, sayı yazar, açık null temizler.
+        var ownerRename = await PutProductAsync(owner, id, new { name = "Sahip adı", defaultPrice = 250m, cost = 60m });
+        ownerRename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await PutProductAsync(owner, id, new { name = "Sahip yeni adı", defaultPrice = 250m }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var ownerKept = await ReadProductAsync(owner, id);
+        ownerKept.Name.Should().Be("Sahip yeni adı");
+        ownerKept.Cost.Should().Be(60m);
+        (await PutProductAsync(owner, id, new { name = "Sahip yeni adı", defaultPrice = 250m, cost = (decimal?)null }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().BeNull();
+
+        // İzin geri çekilir: açık formdaki değer artık yasak, ad da değişmez.
+        (await PutProductAsync(owner, id, new { name = "Son ad", defaultPrice = 250m, cost = 90m }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        await SetPermissionsAsync(owner, login.OperatorId,
+            expected: PanelSection.Catalog | PanelSection.Reports, permissions: PanelSection.Catalog);
+
+        var stale = await PutProductAsync(stock, id, new { name = "Eski formdan", defaultPrice = 300m, cost = 90m });
+        stale.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await TitleAsync(stale)).Should().Be("cost-forbidden");
+        var final = await ReadProductAsync(owner, id);
+        final.Name.Should().Be("Son ad");
+        final.Cost.Should().Be(90m);
+        (await ReadProductAsync(stock, id)).Cost.Should().BeNull();
     }
 }
