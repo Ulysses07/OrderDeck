@@ -42,6 +42,7 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
         baseline.Metrics.Should().Contain(new Dictionary<string, int>
         {
             ["rcsi-acik"] = 1,
+            ["a-kaynagi"] = 0,
             ["hesap"] = 3,
             ["cok-lisansli-hesap"] = 2,
             ["eleman"] = 9,
@@ -56,6 +57,8 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
             ["ilk-banka-esit-tarih"] = 0,
             ["x-satir"] = seed.ExpectedReference.Count,
             ["a-satir"] = seed.ExpectedReference.Count,
+            ["gecerli-null-maske"] = 0,
+            ["maske-esleme-hatasi"] = 0,
             ["eksilen"] = 0,
             ["eklenen"] = 0,
             ["etkin-olmayan-erisim"] = 0,
@@ -97,6 +100,89 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
         revoked.Metrics["etkin-olmayan-erisim"].Should().Be(1);
     }
 
+    /// <summary>
+    /// Genişletmeden sonra betik A kümesini rolden değil, kayıtlı <c>OperatorUsers.SectionMask</c>'tan kurar.
+    /// Doldurma hatası (stok elemanına 511), unutulan satır (null) ve işlem üretmeyen sapma (iade biti
+    /// eksik 255) <c>#AScope</c>'a elle dokunmadan durdurmalı. Sütun Y02 göçüyle gelir; burada aynı tanımla
+    /// eklenir.
+    /// </summary>
+    [Fact]
+    public async Task GenisletilmisSema_KayitliMaskeyiOkur()
+    {
+        var connection = await sql.CreateDatabaseAsync();
+        await using (var db = new LicenseDbContext(
+                         new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connection).Options))
+        {
+            await db.Database.MigrateAsync();
+            db.Database.IsSqlServer().Should().BeTrue();
+        }
+
+        await using var conn = new SqlConnection(connection);
+        await conn.OpenAsync();
+        var seed = await OperatorScopeSeed.InsertAsync(conn);
+
+        // Eski şemada kaynak rol izdüşümüdür; fark yapısal olarak sıfırdır.
+        var projected = await OperatorScopePreflight.RunAsync(conn);
+        projected.Metrics["a-kaynagi"].Should().Be(0);
+        projected.Metrics["durdur"].Should().Be(0);
+
+        await ExecAsync(conn, "ALTER TABLE dbo.OperatorUsers ADD SectionMask int NULL");
+        await ExecAsync(conn,
+            """
+            UPDATE dbo.OperatorUsers SET SectionMask =
+                CASE Role COLLATE Latin1_General_BIN2 WHEN N'staff' THEN 511 WHEN N'stock' THEN 12 ELSE 0 END
+            """);
+
+        // Doğru doldurma: kayıtlı maske X ile aynı kümeyi verir.
+        var stored = await OperatorScopePreflight.RunAsync(conn);
+        stored.Metrics["a-kaynagi"].Should().Be(1);
+        stored.Candidate.Should().BeEquivalentTo(seed.ExpectedReference);
+        stored.Metrics.Should().Contain(new Dictionary<string, int>
+        {
+            ["gecerli-null-maske"] = 0,
+            ["maske-esleme-hatasi"] = 0,
+            ["eksilen"] = 0,
+            ["eklenen"] = 0,
+            ["durdur"] = 0,
+        });
+
+        // 1) Doldurma hatası: L2'deki stok elemanı 511 alır, hesap geneli işler eklenir.
+        await SetMaskAsync(conn, seed.StockOnL2, 511);
+        var widened = await OperatorScopePreflight.RunAsync(conn);
+        widened.Metrics["eksilen"].Should().Be(0);
+        widened.Metrics["eklenen"].Should().BeGreaterThan(0);
+        widened.Metrics["maske-esleme-hatasi"].Should().Be(1);
+        widened.Metrics["durdur"].Should().Be(1);
+        await SetMaskAsync(conn, seed.StockOnL2, 12);
+
+        // 2) Unutulan satır: null erişim vermez, personelin bütün işleri eksilir.
+        await SetMaskAsync(conn, seed.StaffOnL1, null);
+        var nulled = await OperatorScopePreflight.RunAsync(conn);
+        nulled.Metrics["gecerli-null-maske"].Should().Be(1);
+        nulled.Metrics["eksilen"].Should().Be(
+            seed.ExpectedReference.Count(k => k.OperatorId == seed.StaffOnL1));
+        nulled.Metrics["eklenen"].Should().Be(0);
+        nulled.Metrics["durdur"].Should().Be(1);
+
+        // 3) İşlem kataloğunda karşılığı olmayan bit (iade) eksik: küme farkı yok, eşleme sayacı durdurur.
+        await SetMaskAsync(conn, seed.StaffOnL1, 255);
+        var noReturns = await OperatorScopePreflight.RunAsync(conn);
+        noReturns.Metrics["eksilen"].Should().Be(0);
+        noReturns.Metrics["eklenen"].Should().Be(0);
+        noReturns.Metrics["maske-esleme-hatasi"].Should().Be(1);
+        noReturns.Metrics["durdur"].Should().Be(1);
+    }
+
+    private static async Task SetMaskAsync(SqlConnection conn, Guid operatorId, int? mask)
+    {
+        // Betik oturumda NOCOUNT açık bırakır; etkilenen satırı @@ROWCOUNT ile oku.
+        await using var cmd = new SqlCommand(
+            "UPDATE dbo.OperatorUsers SET SectionMask = @mask WHERE Id = @id; SELECT @@ROWCOUNT;", conn);
+        cmd.Parameters.AddWithValue("@id", operatorId);
+        cmd.Parameters.Add("@mask", System.Data.SqlDbType.Int).Value = (object?)mask ?? DBNull.Value;
+        (await cmd.ExecuteScalarAsync()).Should().Be(1);
+    }
+
     private static void AssertDiff(PreflightRun run, int missing, int extra)
     {
         run.Reference.Except(run.Candidate).Should().HaveCount(missing);
@@ -121,7 +207,8 @@ internal sealed record PreflightRun(
 
 /// <summary>
 /// Ön kontrol betiğini prod'daki gibi tek oturumda, iki toplu işte koşar. <paramref name="alterCandidate"/>
-/// iki toplu işin arasında A kümesini (<c>#AScope</c>) değiştirir; Y02 onu göçün yazdığı maskeden doldurur.
+/// iki toplu işin arasında A kümesini (<c>#AScope</c>) değiştirir. <c>SectionMask</c> sütunu varken betik A
+/// kümesini kayıtlı maskeden kendisi kurar (<c>a-kaynagi</c> 1); Y02 göçten sonra bu yolu kullanır.
 /// Kimlikler yalnız testin belleğinde okunur, betiğin çıktısı adettir.
 /// </summary>
 internal static class OperatorScopePreflight

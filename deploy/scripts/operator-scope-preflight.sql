@@ -4,14 +4,24 @@
 --
 -- NE ÖLÇER
 --   Rol tabanlı sürümde (X) her geçerli elemanın her panel işini hangi lisanslarda yapabildiğini çıkarır ve
---   aynı kesitte rolü bölüm maskesine çevirerek (staff → 511, stock → 12, diğer → 0) yeni sürümün (A)
---   vereceği kümeyle iki yönlü karşılaştırır. Karşılaştırma anahtarı (eleman, işlem, iş lisansı) üçlüsüdür:
---   rol ya da satır sayısı eşit olsa da yanlış lisansa kayan iş fark üretir.
+--   aynı kesitte yeni sürümün (A) vereceği kümeyle iki yönlü karşılaştırır. Karşılaştırma anahtarı
+--   (eleman, işlem, iş lisansı) üçlüsüdür: rol ya da satır sayısı eşit olsa da yanlış lisansa kayan iş fark
+--   üretir. A kümesinin maskesi şemaya göre seçilir (`a-kaynagi`):
+--     0 — OperatorUsers.SectionMask sütunu YOK (göç öncesi X şeması). Maske rolden izdüşürülür
+--         (staff → 511, stock → 12, diğer → 0). Bu izdüşüm X'in rol kapısıyla birebir aynı olduğundan
+--         eksilen/eklenen gerçek veride YAPISAL OLARAK SIFIRDIR; bu koşu bir geçiş denetimi değil, bağ ve
+--         lisans dağılımının (bozuk-bag, ilk-etkin-esit-tarih, ...) ölçümü ve betiğin kendi kodlamasının
+--         sınamasıdır.
+--     1 — Sütun VAR (genişletme ve ilk doldurmadan sonra). A kümesi kayıtlı maskeden kurulur; null 0 sayılır
+--         (eski sütunlarla eklenen null satır erişim vermez). Doldurma hatası, unutulan satır ya da sonradan
+--         daraltılan maske burada fark üretir. Yazımları açmadan önceki geçiş denetimi BU koşudur.
+--   Lisanslarda kutucuklar açıldıktan sonra (sahip seçim yaptıktan sonra) sahibin bilerek değiştirdiği
+--   maskeler de fark ve `maske-esleme-hatasi` üretir; o koşuda farklar sahibin seçimiyle tek tek açıklanır.
 --
 -- KURALLAR
 --   - Yalnız okur. Kalıcı tabloya, şemaya ya da ayara yazmaz; ara sonuçlar oturumun geçici tablolarındadır
 --     ve bağlantı kapanınca silinir. Kimlikler dışarı çıkmaz, çıktı yalnız (Olcu, Adet) satırlarıdır.
---   - Eski sütunlarla çalışır (OperatorUsers.Role). Yeni sütun okumaz; göçten önce ve sonra aynı sonucu verir.
+--   - X şemasında da ayrıştırılır: yeni sütun yalnız varsa ve dinamik SQL ile okunur.
 --   - Kaynak satırlar TEK deyimle yakalanır: RCSI açıkken (prod) tek deyim tek anlık görüntüdür, iki küme aynı
 --     veri ve zaman kesitinden türer. `rcsi-acik` 0 ise kesit garantisi yoktur; ölçümü yazımlar dururken koş.
 --   - Geçerli eleman S05 (Program.ValidateOperatorAsync) ile aynı: satır iptal edilmemiş, bağlı lisans iptal
@@ -35,11 +45,14 @@
 --   oturumda koşmalıdır (sqlcmd -i öyle koşar).
 --
 -- SONUÇ
---   `durdur` 1 ise yazımları açma: eksilen, eklenen, etkin olmayan bağdan erişim ya da yabancı lisans var.
+--   `durdur` 1 ise yazımları açma: eksilen, eklenen, etkin olmayan bağdan erişim, yabancı lisans, geçerli
+--   elemanda null maske (`gecerli-null-maske`) ya da staff ≠ 511 / stock ≠ 12 (`maske-esleme-hatasi`) var.
+--   Son ikisi yalnız `a-kaynagi` 1 iken sıfırdan farklı olabilir. Eşleme sayacı, işlem kataloğunda karşılığı
+--   olmayan bitleri (iade) de yakalar; o bit küme farkı üretmez.
 --   `bozuk-bag`, `bilinmeyen-rol`, `iptal-eleman`, `ilk-etkin-esit-tarih` durdurmaz; tek tek açıklanır.
 --
--- İKİ TOPLU İŞ (GO): 1) yakalama ve kümeler, 2) karşılaştırma. Testler (OperatorScopeParityTests) A kümesini
--- ikisinin arasında değiştirerek karşılaştırmanın farkı yakaladığını sınar.
+-- İKİ TOPLU İŞ (GO): 1) yakalama ve kümeler, 2) karşılaştırma. Testler (OperatorScopeParityTests) hem A
+-- kümesini ikisinin arasında değiştirerek hem de kayıtlı maskeyi bozarak farkın yakalandığını sınar.
 
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -56,9 +69,11 @@ DROP TABLE IF EXISTS #Reach;
 DROP TABLE IF EXISTS #XScope;
 DROP TABLE IF EXISTS #AScope;
 
-CREATE TABLE #Ctx (CapturedAt datetimeoffset NOT NULL, Rcsi bit NOT NULL);
-INSERT INTO #Ctx (CapturedAt, Rcsi)
-SELECT SYSDATETIMEOFFSET(), d.is_read_committed_snapshot_on
+-- StoredMask: OperatorUsers.SectionMask sütunu varsa 1 (A kümesi kayıtlı maskeden), yoksa 0 (rol izdüşümü).
+CREATE TABLE #Ctx (CapturedAt datetimeoffset NOT NULL, Rcsi bit NOT NULL, StoredMask bit NOT NULL);
+INSERT INTO #Ctx (CapturedAt, Rcsi, StoredMask)
+SELECT SYSDATETIMEOFFSET(), d.is_read_committed_snapshot_on,
+       CASE WHEN COL_LENGTH('dbo.OperatorUsers', 'SectionMask') IS NULL THEN 0 ELSE 1 END
 FROM sys.databases d
 WHERE d.database_id = DB_ID();
 
@@ -72,20 +87,27 @@ CREATE TABLE #Src
     IssuedAt datetimeoffset NULL,
     ExpiresAt datetimeoffset NULL,
     RevokedAt datetimeoffset NULL,
-    IsBank bit NULL
+    IsBank bit NULL,
+    SectionMask int NULL
 );
 
--- Tek deyim: lisanslar ve elemanlar aynı anlık görüntüden.
-INSERT INTO #Src (Kind, Id, LicenseId, CustomerId, Role, IssuedAt, ExpiresAt, RevokedAt, IsBank)
-SELECT 'L', l.Id, l.Id, l.CustomerId, NULL, l.IssuedAt, l.ExpiresAt, l.RevokedAt,
+-- Tek deyim: lisanslar, elemanlar ve (varsa) kayıtlı maske aynı anlık görüntüden. Sütun X şemasında yok;
+-- statik başvuru betiği orada derletmez, bu yüzden deyim dinamik kurulur. Deyim yine tektir.
+DECLARE @maskExpr nvarchar(32) =
+    CASE WHEN (SELECT StoredMask FROM #Ctx) = 1 THEN N'o.SectionMask' ELSE N'CAST(NULL AS int)' END;
+DECLARE @capture nvarchar(max) = N'
+INSERT INTO #Src (Kind, Id, LicenseId, CustomerId, Role, IssuedAt, ExpiresAt, RevokedAt, IsBank, SectionMask)
+SELECT ''L'', l.Id, l.Id, l.CustomerId, NULL, l.IssuedAt, l.ExpiresAt, l.RevokedAt,
        CASE WHEN l.BankQuestionsSince IS NOT NULL
                  OR EXISTS (SELECT 1 FROM dbo.ObifinConnections c WHERE c.LicenseId = l.Id)
                  OR EXISTS (SELECT 1 FROM dbo.Payments p WHERE p.LicenseId = l.Id AND p.BankTransactionId IS NOT NULL)
-            THEN 1 ELSE 0 END
+            THEN 1 ELSE 0 END,
+       NULL
 FROM dbo.Licenses l
 UNION ALL
-SELECT 'O', o.Id, o.LicenseId, NULL, o.Role, NULL, NULL, o.RevokedAt, NULL
-FROM dbo.OperatorUsers o;
+SELECT ''O'', o.Id, o.LicenseId, NULL, o.Role, NULL, NULL, o.RevokedAt, NULL, ' + @maskExpr + N'
+FROM dbo.OperatorUsers o;';
+EXEC sys.sp_executesql @capture;
 
 CREATE TABLE #Lic
 (
@@ -107,15 +129,19 @@ CREATE TABLE #Opr
     AccountId uniqueidentifier NULL,
     RoleKey varchar(8) NULL,            -- 'staff' | 'stock' | NULL (bilinmeyen)
     State varchar(16) NOT NULL,         -- 'valid' | 'inactive' | 'broken' | 'unknown-role'
-    ProjectedMask int NOT NULL          -- A'nın göçte yazacağı maske (staff 511, stock 12, diğer 0)
+    ProjectedMask int NOT NULL,         -- rolden izdüşüm: göçün yazması gereken maske (staff 511, stock 12, diğer 0)
+    StoredMask int NULL,                -- kayıtlı SectionMask (yalnız sütun varken; null = hiç yazılmamış)
+    AMask int NOT NULL                  -- A kümesinin kapısı: sütun varsa ISNULL(StoredMask, 0), yoksa ProjectedMask
 );
-INSERT INTO #Opr (OperatorId, LicenseId, AccountId, RoleKey, State, ProjectedMask)
+INSERT INTO #Opr (OperatorId, LicenseId, AccountId, RoleKey, State, ProjectedMask, StoredMask, AMask)
 SELECT o.Id, o.LicenseId, l.AccountId, r.RoleKey,
        CASE WHEN o.RevokedAt IS NOT NULL THEN 'inactive'
             WHEN l.LicenseId IS NULL OR l.RevokedAt IS NOT NULL OR l.ExpiresAt <= c.CapturedAt THEN 'broken'
             WHEN r.RoleKey IS NULL THEN 'unknown-role'
             ELSE 'valid' END,
-       CASE r.RoleKey WHEN 'staff' THEN 511 WHEN 'stock' THEN 12 ELSE 0 END
+       m.ProjectedMask,
+       o.SectionMask,
+       CASE WHEN c.StoredMask = 1 THEN ISNULL(o.SectionMask, 0) ELSE m.ProjectedMask END
 FROM #Src o
 CROSS JOIN #Ctx c
 LEFT JOIN #Lic l ON l.LicenseId = o.LicenseId
@@ -123,6 +149,7 @@ CROSS APPLY (SELECT CASE
         WHEN o.Role COLLATE Latin1_General_BIN2 = N'staff' AND DATALENGTH(o.Role) = DATALENGTH(N'staff') THEN 'staff'
         WHEN o.Role COLLATE Latin1_General_BIN2 = N'stock' AND DATALENGTH(o.Role) = DATALENGTH(N'stock') THEN 'stock'
     END AS RoleKey) r
+CROSS APPLY (SELECT CASE r.RoleKey WHEN 'staff' THEN 511 WHEN 'stock' THEN 12 ELSE 0 END AS ProjectedMask) m
 WHERE o.Kind = 'O';
 
 -- İşlem kataloğu. Section A'nın bitidir (PanelSection), StaffInX/StockInX X'in rol kapısıdır
@@ -209,7 +236,7 @@ JOIN #Opr o ON o.OperatorId = r.OperatorId
 JOIN #Ops p ON p.Operation = r.Operation
 WHERE (o.RoleKey = 'staff' AND p.StaffInX = 1) OR (o.RoleKey = 'stock' AND p.StockInX = 1);
 
--- A: göçün yazacağı maske, bölüm kapısı.
+-- A: bölüm kapısı. Sütun varken kayıtlı maske, yoksa rol izdüşümü (bkz. `a-kaynagi`).
 CREATE TABLE #AScope
 (
     OperatorId uniqueidentifier NOT NULL,
@@ -222,7 +249,7 @@ SELECT r.OperatorId, r.Operation, r.LicenseId
 FROM #Reach r
 JOIN #Opr o ON o.OperatorId = r.OperatorId
 JOIN #Ops p ON p.Operation = r.Operation
-WHERE (o.ProjectedMask & p.Section) <> 0;
+WHERE (o.AMask & p.Section) <> 0;
 GO
 
 -- Karşılaştırma. Yalnız adet döner.
@@ -261,33 +288,46 @@ DECLARE @foreign int = (
     WHERE NOT EXISTS (SELECT 1 FROM #Opr o JOIN #Lic l ON l.AccountId = o.AccountId
                       WHERE o.OperatorId = u.OperatorId AND l.LicenseId = u.LicenseId));
 
+-- Kayıtlı maske denetimi (yalnız sütun varken; yoksa StoredMask hep null ve ikisi de 0). Null erişim
+-- vermez; eşleme sayacı işlem kataloğunda karşılığı olmayan bitleri (iade, 256) de yakalar.
+DECLARE @nullMask int = (
+    SELECT COUNT(*) FROM #Opr o CROSS JOIN #Ctx c
+    WHERE c.StoredMask = 1 AND o.State = 'valid' AND o.StoredMask IS NULL);
+DECLARE @maskMismatch int = (
+    SELECT COUNT(*) FROM #Opr o
+    WHERE o.State = 'valid' AND o.StoredMask IS NOT NULL AND o.StoredMask <> o.ProjectedMask);
+
 SELECT Olcu, Adet
 FROM (VALUES
     (1,  'rcsi-acik',              (SELECT CAST(Rcsi AS int) FROM #Ctx)),
-    (2,  'hesap',                  (SELECT COUNT(DISTINCT AccountId) FROM #Lic)),
-    (3,  'cok-lisansli-hesap',     (SELECT COUNT(*) FROM (SELECT AccountId FROM #Lic GROUP BY AccountId HAVING COUNT(*) > 1) m)),
-    (4,  'eleman',                 (SELECT COUNT(*) FROM #Opr)),
-    (5,  'gecerli-staff',          (SELECT COUNT(*) FROM #Opr WHERE State = 'valid' AND RoleKey = 'staff')),
-    (6,  'gecerli-stock',          (SELECT COUNT(*) FROM #Opr WHERE State = 'valid' AND RoleKey = 'stock')),
-    (7,  'iptal-eleman',           (SELECT COUNT(*) FROM #Opr WHERE State = 'inactive')),
-    (8,  'bozuk-bag',              (SELECT COUNT(*) FROM #Opr WHERE State = 'broken')),
-    (9,  'bilinmeyen-rol',         (SELECT COUNT(*) FROM #Opr WHERE State = 'unknown-role')),
-    (10, 'cok-lisansli-gecerli',   (SELECT COUNT(*) FROM #Opr o WHERE o.State = 'valid'
+    (2,  'a-kaynagi',              (SELECT CAST(StoredMask AS int) FROM #Ctx)),
+    (3,  'hesap',                  (SELECT COUNT(DISTINCT AccountId) FROM #Lic)),
+    (4,  'cok-lisansli-hesap',     (SELECT COUNT(*) FROM (SELECT AccountId FROM #Lic GROUP BY AccountId HAVING COUNT(*) > 1) m)),
+    (5,  'eleman',                 (SELECT COUNT(*) FROM #Opr)),
+    (6,  'gecerli-staff',          (SELECT COUNT(*) FROM #Opr WHERE State = 'valid' AND RoleKey = 'staff')),
+    (7,  'gecerli-stock',          (SELECT COUNT(*) FROM #Opr WHERE State = 'valid' AND RoleKey = 'stock')),
+    (8,  'iptal-eleman',           (SELECT COUNT(*) FROM #Opr WHERE State = 'inactive')),
+    (9,  'bozuk-bag',              (SELECT COUNT(*) FROM #Opr WHERE State = 'broken')),
+    (10, 'bilinmeyen-rol',         (SELECT COUNT(*) FROM #Opr WHERE State = 'unknown-role')),
+    (11, 'cok-lisansli-gecerli',   (SELECT COUNT(*) FROM #Opr o WHERE o.State = 'valid'
                                         AND (SELECT COUNT(*) FROM #Lic l WHERE l.AccountId = o.AccountId) > 1)),
-    (11, 'bagli-ilk-etkin-degil',  (SELECT COUNT(*) FROM #Opr o WHERE o.State = 'valid'
+    (12, 'bagli-ilk-etkin-degil',  (SELECT COUNT(*) FROM #Opr o WHERE o.State = 'valid'
                                         AND NOT EXISTS (SELECT 1 FROM #FirstActive f
                                                         WHERE f.AccountId = o.AccountId AND f.LicenseId = o.LicenseId))),
-    (12, 'ilk-etkin-esit-tarih',   (SELECT COUNT(*) FROM #FirstActive f WHERE f.Tied = 1
+    (13, 'ilk-etkin-esit-tarih',   (SELECT COUNT(*) FROM #FirstActive f WHERE f.Tied = 1
                                         AND EXISTS (SELECT 1 FROM #Opr o WHERE o.State = 'valid' AND o.AccountId = f.AccountId))),
-    (13, 'ilk-banka-esit-tarih',   (SELECT COUNT(*) FROM #FirstBank b WHERE b.Tied = 1
+    (14, 'ilk-banka-esit-tarih',   (SELECT COUNT(*) FROM #FirstBank b WHERE b.Tied = 1
                                         AND EXISTS (SELECT 1 FROM #Opr o WHERE o.State = 'valid' AND o.AccountId = b.AccountId))),
-    (14, 'x-satir',                @x),
-    (15, 'a-satir',                @a),
-    (16, 'eksilen',                @missing),
-    (17, 'eklenen',                @extra),
-    (18, 'etkin-olmayan-erisim',   @inactive),
-    (19, 'yabanci-erisim',         @foreign),
-    (20, 'durdur',                 CASE WHEN @missing + @extra + @inactive + @foreign > 0 THEN 1 ELSE 0 END)
+    (15, 'x-satir',                @x),
+    (16, 'a-satir',                @a),
+    (17, 'gecerli-null-maske',     @nullMask),
+    (18, 'maske-esleme-hatasi',    @maskMismatch),
+    (19, 'eksilen',                @missing),
+    (20, 'eklenen',                @extra),
+    (21, 'etkin-olmayan-erisim',   @inactive),
+    (22, 'yabanci-erisim',         @foreign),
+    (23, 'durdur',                 CASE WHEN @missing + @extra + @inactive + @foreign + @nullMask + @maskMismatch > 0
+                                        THEN 1 ELSE 0 END)
 ) v (Sira, Olcu, Adet)
 ORDER BY Sira;
 GO
