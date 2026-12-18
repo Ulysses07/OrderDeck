@@ -18,7 +18,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Version Include="X" Sha="e1304d63ce4da30809dbdaa2400e998d74cae6c2" Condition="'$(Only)' == '' Or '$(Only)' == 'X'" />
-    <Version Include="A" Sha="952d98df43b46e1e9e46d8935558e0b7bf734bd5" Condition="'$(Only)' == '' Or '$(Only)' == 'A'" />
+    <Version Include="A" Sha="b0596f8d83978164b6111133e7e5c73fe58887a4" Condition="'$(Only)' == '' Or '$(Only)' == 'A'" />
     <Helper Include="ApiFactory;RelationalApiFactory;TestEmailSender;RecordingNotificationSender;RecordingSmsSender;FakeTenantSmsSender;FakeBroadcastMediaStorage" />
   </ItemGroup>
 
