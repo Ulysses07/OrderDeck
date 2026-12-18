@@ -118,6 +118,16 @@ public sealed class SalesEditRouter : ILabelEditor
         _log = log;
     }
 
+    /// <summary>
+    /// <c>offBroadcastReady</c>'in uygulamadaki kaynağı (AppHost): yalnız bu lisansın son <c>sales/state</c>'i
+    /// (<see cref="SalesStateSnapshot.OffBroadcastReady"/>) hazır diyorsa. Durum yoksa, lisans yoksa ya da anlık görüntü
+    /// başka lisansınsa (lisans değişti, yeni tur henüz gelmedi) kapalı.
+    /// </summary>
+    public static Func<bool> OffBroadcastReadyFrom(Func<SalesStateSnapshot?> lastState, Func<string?> currentLicenseKey)
+        => () => lastState() is { OffBroadcastReady: true } state
+                 && currentLicenseKey() is { } key
+                 && string.Equals(state.LicenseKey, key, StringComparison.Ordinal);
+
     // ── karar ──────────────────────────────────────────────────────────────
 
     public IReadOnlyList<SalesEditDecision> Route(IReadOnlyCollection<string> labelIds) =>
@@ -1013,8 +1023,9 @@ public sealed class SalesEditRouter : ILabelEditor
                 _log.LogInformation(
                     "Fiyat düzeltmesi: set-code-price {CommandId} uygulanmadı ({Status}); {Local} yerel, {Changed} komutla yazılmıştı",
                     outcome.Intent.CommandId, outcome.Status, local?.Corrected.Count ?? 0, changed.Count);
-                return new SalesCodePriceResult(local, true, changed, CodePriceProblem(outcome), outcome.Status,
-                    rows.ToList());
+                // 409 off-broadcast-price (D09; yerel ayna günü henüz bilmiyordu) istemciden OffBroadcastPrice metniyle.
+                return new SalesCodePriceResult(local, true, changed, outcome.Message ?? SalesCommandMessages.Failed,
+                    outcome.Status, rows.ToList());
             }
             changed.AddRange((outcome.Result?.Changed ?? []).Select(id => id.ToString("N")));
         }
@@ -1023,13 +1034,6 @@ public sealed class SalesEditRouter : ILabelEditor
             local?.Corrected.Count ?? 0, commands.Count, changed.Count);
         return new SalesCodePriceResult(local, serverIds.Count > 0, changed, null, null, rows.ToList());
     }
-
-    /// <summary>409 <c>off-broadcast-price</c> (plan 2026-12-18 D09; yerel ayna günü henüz bilmiyordu) istemcinin kendi
-    /// denetimiyle aynı metni alır; öbürleri istemcinin metniyle.</summary>
-    private static string CodePriceProblem(SalesCommandOutcome outcome) =>
-        outcome.Problem?.Code == SalesCommandProblemCodes.OffBroadcastPrice
-            ? SalesCommandMessages.OffBroadcastPrice
-            : outcome.Message ?? SalesCommandMessages.Failed;
 
     /// <summary>
     /// Sunucu etiketlerinin komutları: plan ve yayın başına bir <c>set-code-price</c>. Düzeltmenin yayınında kodlu plan
@@ -1201,7 +1205,10 @@ public sealed class SalesEditRouter : ILabelEditor
     /// <c>newOrderId</c>. Sonucu bilinmeyen niyet müşteri anahtarıyla saklanır: aynı satış (aynı ürün, varyant, fiyat ve
     /// sıfır onayı, aynı sırayla) yeniden kaydedilirse o niyet aynen gider; aynı müşteriye farklı satış o niyet
     /// çözülene kadar gönderilmez, sonuç o niyeti "Tekrar dene" için döndürür. <paramref name="resend"/> kapıya
-    /// uğramadan aynen gider (yerel kip Off'sa istemci istek göndermez). Kuyruğa yanıtın satırları girer.
+    /// uğramadan aynen gider (yerel kip Off'sa istemci istek göndermez). Yanıtın satırları yerele yazılır ama baskı
+    /// kuyruğuna girmez: "Basılmamış yayın dışı etiketler" listesinde görünür. Komut yanıtı akış olayı
+    /// (<c>SalesChangesPullService.SalesChanged</c>) üretmez; kart listesini ve "Yayın dışı (N)" sayacını çağıran
+    /// tazeler.
     /// </summary>
     public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
         SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default)
@@ -1247,8 +1254,11 @@ public sealed class SalesEditRouter : ILabelEditor
 
     private static readonly JsonSerializerOptions SaleWire = new(JsonSerializerDefaults.Web);
 
-    /// <summary>Niyeti gönderir; uygulandıysa yanıtın yerele yazılmış satırlarını istek sırasıyla döner. Sonucu
-    /// bilinmeyen niyet (<see cref="SalesCommandOutcome.CanResend"/>) "Tekrar dene" için döner ve saklanır.</summary>
+    /// <summary>Niyeti gönderir; uygulandıysa yanıtın yerele yazılmış satırlarını istek sırasıyla döner. Yeniden
+    /// gönderilebilen niyet (<see cref="SalesCommandOutcome.CanResend"/>) "Tekrar dene" için döner. Yalnız sonucu
+    /// bilinmeyen niyet (çevrimdışı, sunucu hatası: uygulanmış olabilir) saklanır. İstek gitmediyse ya da komut ucu
+    /// yoksa (404) satış yazılmamıştır: aynı müşterinin başka satışını engellemez, saklı niyete de dokunmaz (onun
+    /// sonucu hâlâ bilinmez).</summary>
     private async Task<SalesOffBroadcastSaleResult> SendOffBroadcastSaleAsync(
         string customerId, SalesCommandIntent intent, CancellationToken ct)
     {
@@ -1256,8 +1266,10 @@ public sealed class SalesEditRouter : ILabelEditor
         _connectivity.Report(outcome.Status);
         lock (_unresolvedGate)
         {
-            if (outcome.CanResend) _unresolvedSales[customerId] = outcome.Intent;
-            else if (_unresolvedSales.TryGetValue(customerId, out var known) && known.CommandId == intent.CommandId)
+            if (outcome.Status is SalesCommandStatus.Offline or SalesCommandStatus.Failed)
+                _unresolvedSales[customerId] = outcome.Intent;
+            else if (!outcome.CanResend
+                     && _unresolvedSales.TryGetValue(customerId, out var known) && known.CommandId == intent.CommandId)
                 _unresolvedSales.Remove(customerId);
         }
         if (!outcome.IsApplied)
@@ -1265,7 +1277,9 @@ public sealed class SalesEditRouter : ILabelEditor
             _log.LogInformation(
                 "Yayın dışı satış: add-sale {CommandId} uygulanmadı ({Status}); yeniden gönderilebilir={CanResend}",
                 intent.CommandId, outcome.Status, outcome.CanResend);
-            return SalesOffBroadcastSaleResult.Failed(SaleProblem(outcome), outcome.CanResend ? outcome.Intent : null);
+            // Retlerin metni (off-broadcast-not-ready, product-unavailable, customer-unavailable, stale) istemciden.
+            return SalesOffBroadcastSaleResult.Failed(outcome.Message ?? SalesCommandMessages.Failed,
+                outcome.CanResend ? outcome.Intent : null);
         }
 
         var ids = ReadSaleItems(intent).Select(i => i.NewOrderId.ToString("N")).ToList();
@@ -1275,16 +1289,6 @@ public sealed class SalesEditRouter : ILabelEditor
             intent.CommandId, outcome.ServerStatus, ids.Count, added.Count);
         return new SalesOffBroadcastSaleResult(added, null, null);
     }
-
-    /// <summary>Yalnız <c>add-sale</c>'in retleri (plan 2026-12-18 D05, D06) kendi metnini alır; öbürleri istemcinin
-    /// metniyle.</summary>
-    private static string SaleProblem(SalesCommandOutcome outcome) => outcome.Problem?.Code switch
-    {
-        SalesCommandProblemCodes.OffBroadcastNotReady => SalesCommandMessages.OffBroadcastSaleNotReady,
-        SalesCommandProblemCodes.ProductUnavailable => SalesCommandMessages.OffBroadcastProductUnavailable,
-        SalesCommandProblemCodes.CustomerUnavailable => SalesCommandMessages.OffBroadcastCustomerUnavailable,
-        _ => outcome.Message ?? SalesCommandMessages.Failed,
-    };
 
     /// <summary>Saklanan niyet bu isteğin satırlarını (ürün, varyant, fiyat, sıfır onayı; aynı sırayla) mı taşıyor.</summary>
     private static bool SameSale(SalesCommandIntent intent, SalesOffBroadcastSaleRequest request)

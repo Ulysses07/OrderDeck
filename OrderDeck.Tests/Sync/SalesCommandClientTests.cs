@@ -597,6 +597,52 @@ public sealed class SalesCommandClientTests : IDisposable
         _server.CommandCalls.Should().HaveCount(3);
     }
 
+    /// <summary>Yayın dışı satış niyeti (plan 2026-12-18 W05): iki satır, ham müşteri kimliği.</summary>
+    private SalesCommandIntent AddSaleIntent() => _client.Prepare(new SalesAddSalePayload(N(RemoteCustomer()),
+        [
+            new SalesAddSaleItem(Guid.NewGuid(), Guid.NewGuid(), null, 120m, false),
+            new SalesAddSaleItem(Guid.NewGuid(), Guid.NewGuid(), null, 0m, true),
+        ]));
+
+    // W05/W07 incelemesi: yayın dışı satışın ve fiyat düzeltmesinin iş kuralı retleri (D05, D06, D09) istemci hatası
+    // değildir: kendi metnini taşır, uyarı günlüğü yazmaz; kesin rettir, yeniden gönderilmez.
+    [Theory]
+    [InlineData("off-broadcast-not-ready",
+        "Yayın dışı satış henüz açılmadı; bütün bilgisayarların güncellenmesi bekleniyor.")]
+    [InlineData("product-unavailable",
+        "Ürünlerden biri artık satılamıyor (arşivlenmiş ya da bedeni kapalı); ürünü yeniden seç.")]
+    [InlineData("customer-unavailable", "Müşteri sunucuda bulunamadı; müşteri eşitlenince yeniden dene.")]
+    [InlineData("off-broadcast-price", "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.")]
+    public async Task Yayin_disi_is_kurali_retleri_kendi_metniyle_uyarisiz_doner(string code, string text)
+    {
+        _server.EnqueueProblem(FakeSalesServer.Commands, 409, code);
+
+        var outcome = await _client.SendAsync(AddSaleIntent());
+
+        outcome.Status.Should().Be(SalesCommandStatus.Invalid);
+        outcome.CanResend.Should().BeFalse("kesin ret");
+        outcome.Message.Should().Be(text);
+        outcome.Problem!.Code.Should().Be(code);
+        _log.Warnings.Should().BeEmpty("iş kuralı retti istemci hatası sayılmaz");
+        _server.CommandCalls.Should().ContainSingle();
+        Scalar<long>("SELECT COUNT(*) FROM SalesConflictLog").Should().Be(0);
+    }
+
+    // W05 incelemesi: add-sale'in stale'i (D06) ürünün yapı kilidinden gelir; sunucu geri almıştır. Genel "başka
+    // bilgisayarda değişti" metni satış ekleyene bir şey söylemez.
+    [Fact]
+    public async Task Yayin_disi_satisin_stale_retti_urunun_duzenlendigini_soyler()
+    {
+        _server.EnqueueProblem(FakeSalesServer.Commands, 409, "stale");
+
+        var outcome = await _client.SendAsync(AddSaleIntent());
+
+        outcome.Status.Should().Be(SalesCommandStatus.Stale);
+        outcome.CanResend.Should().BeFalse();
+        outcome.Message.Should().Be("Ürün şu an düzenleniyor; biraz sonra yeniden kaydet.");
+        _server.CommandCalls.Should().ContainSingle("satış kendiliğinden yeniden denenmez");
+    }
+
     // ── taşıma ────────────────────────────────────────────────────────────
 
     [Fact]

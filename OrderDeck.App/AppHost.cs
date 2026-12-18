@@ -751,8 +751,9 @@ public sealed class AppHost : IDisposable
             sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>(),
             sp.GetRequiredService<Services.Sync.IBankStateSource>(),
             sp.GetRequiredService<PendingSalesCommandRepository>(),
-            () => sp.GetRequiredService<Services.Sync.SalesSyncStateService>().LastState is { OffBroadcastReady: true } state
-                && state.LicenseKey == sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>().CurrentLicenseKey));
+            OrderDeck.App.Services.Sales.SalesEditRouter.OffBroadcastReadyFrom(
+                () => sp.GetRequiredService<Services.Sync.SalesSyncStateService>().LastState,
+                () => sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>().CurrentLicenseKey)));
 
         // W2-09 (spec 2026-10-13 §5.7, §4.6 force-end): uzak yayın çipleri, "Yayını bitir…" ve kendi yayınının bandı.
         // Ayna, komut istemcisi ve bağlantı ölçüsü tekil örnekler; sessizlik eşiği bu lisansın son sales/state'inden (15

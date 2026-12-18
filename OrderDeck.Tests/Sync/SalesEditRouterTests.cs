@@ -682,6 +682,8 @@ public sealed class SalesEditRouterTests : IDisposable
     [InlineData("product-unavailable",
         "Ürünlerden biri artık satılamıyor (arşivlenmiş ya da bedeni kapalı); ürünü yeniden seç.")]
     [InlineData("customer-unavailable", "Müşteri sunucuda bulunamadı; müşteri eşitlenince yeniden dene.")]
+    // D06: ürünün yapı kilidi Exclusive tutulurken sunucu geri alır ve 409 stale döner.
+    [InlineData("stale", "Ürün şu an düzenleniyor; biraz sonra yeniden kaydet.")]
     public async Task YayinDisiSatis_SunucuReddi_SatirIciMetin_NiyetBirakilir(string code, string message)
     {
         _bed.ModeOn();
@@ -700,6 +702,73 @@ public sealed class SalesEditRouterTests : IDisposable
         var again = await _bed.Router.AddOffBroadcastSaleAsync(request);
         again.Error.Should().BeNull();
         _bed.Server.CommandCalls[^1].Command.CommandId.Should().NotBe(first!.Value, "reddedilen niyet saklanmaz");
+    }
+
+    // W05 incelemesi: 404'te (komut ucu yok) satış yazılmadı; sonucu bilinmeyen niyet sayılmaz, aynı müşterinin başka
+    // satışını engellemez, "Tekrar dene" yine aynı niyeti gönderebilir. Sonucu gerçekten bilinmeyen niyet (yanıtı
+    // kayboldu) ise tekrarı 404 alsa da saklı kalır.
+    [Fact]
+    public async Task YayinDisiSatis_UygulanmadigiBilinen_SonrakiSatisiEngellemez()
+    {
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = true;
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        var request = SaleRequest(customer, shirt, xl, mug);
+        var other = new SalesOffBroadcastSaleRequest(N(customer), [new SalesOffBroadcastSaleLine(N(mug), null, 120m, false)]);
+        _bed.Server.EnqueueStatus(FakeSalesServer.Commands, 404);
+
+        var missing = await _bed.Router.AddOffBroadcastSaleAsync(request);
+
+        missing.Error.Should().Be("Sunucu güncelleniyor; biraz sonra tekrar dene.");
+        missing.Resend.Should().NotBeNull("uygulanmayan niyet \"Tekrar dene\" ile aynen gönderilebilir");
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(customer)).Should().BeEmpty();
+
+        _bed.Connectivity.Report(SalesCommandStatus.Applied);   // komut ucu geri geldi
+        var next = await _bed.Router.AddOffBroadcastSaleAsync(other);
+
+        next.Error.Should().BeNull("404'lü satış yazılmadı: aynı müşterinin başka satışı beklemez");
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(customer)).Should().ContainSingle();
+
+        _bed.Server.LoseNextResponse(FakeSalesServer.Commands);
+        var lost = await _bed.Router.AddOffBroadcastSaleAsync(request);
+        lost.Resend.Should().NotBeNull();
+        _bed.Server.EnqueueStatus(FakeSalesServer.Commands, 404);
+        var replay = await _bed.Router.AddOffBroadcastSaleAsync(request, lost.Resend);
+        replay.Resend!.CommandId.Should().Be(lost.Resend!.CommandId);
+
+        _bed.Connectivity.Report(SalesCommandStatus.Applied);
+        var refused = await _bed.Router.AddOffBroadcastSaleAsync(
+            new SalesOffBroadcastSaleRequest(N(customer), [new SalesOffBroadcastSaleLine(N(mug), null, 99m, false)]));
+        refused.Error.Should().Be("Önceki satışın sonucu bilinmiyor; önce Tekrar dene ile onu gönder.",
+            "yanıtı kaybolan satış uygulanmış olabilir; 404'lü tekrarı bunu değiştirmez");
+        refused.Resend!.CommandId.Should().Be(lost.Resend.CommandId);
+    }
+
+    // W05 incelemesi: AppHost'un hazır bilgisi yalnız bu lisansın son sales/state'inden okunur.
+    [Fact]
+    public void YayinDisiHazir_YalnizBuLisansinSonDurumundan()
+    {
+        var key = $"lisans-{Guid.NewGuid():N}";
+        string? current = key;
+        SalesStateSnapshot? state = null;
+        var ready = SalesEditRouter.OffBroadcastReadyFrom(() => state, () => current);
+        SalesStateSnapshot Snapshot(string licenseKey, bool offBroadcastReady) =>
+            new(licenseKey, 1, null, null, [], 15, [], DateTimeOffset.UtcNow, OffBroadcastReady: offBroadcastReady);
+
+        ready().Should().BeFalse("henüz sales/state yok");
+
+        state = Snapshot(key, offBroadcastReady: true);
+        ready().Should().BeTrue();
+
+        current = $"lisans-{Guid.NewGuid():N}";
+        ready().Should().BeFalse("başka lisansın bayat durumu sayılmaz");
+
+        current = null;
+        ready().Should().BeFalse("lisans yok");
+
+        current = key;
+        state = Snapshot(key, offBroadcastReady: false);
+        ready().Should().BeFalse("sunucu hazır demedi");
     }
 
     // ── yayın dışı satışta fiyat düzeltme kapalı (plan 2026-12-18 W07) ────
