@@ -6,6 +6,7 @@ using OrderDeck.LicenseServer.Services.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Net.Http.Headers;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
@@ -33,6 +34,8 @@ public sealed class PanelOperatorsController : ControllerBase
     }
 
     public sealed record InviteRequest(string Email, string Name, string Password, string? Role);
+
+    /// <summary>Sahibin gördüğü ekip satırı; <see cref="Permissions"/> satırın bölüm anahtarları, sabit sırayla.</summary>
     public sealed record OperatorDto(
         Guid Id,
         Guid LicenseId,
@@ -41,7 +44,14 @@ public sealed class PanelOperatorsController : ControllerBase
         string Role,
         DateTimeOffset CreatedAt,
         DateTimeOffset? LastLoginAt,
-        DateTimeOffset? RevokedAt);
+        DateTimeOffset? RevokedAt,
+        string[] Permissions);
+
+    /// <summary>
+    /// Elemanın gördüğü ekip satırı. Başka üyenin rolü, lisansı ve bölüm seçimi bilerek yok; eleman kendi
+    /// seçimini yalnız <c>GET /api/panel/access</c> ile okur.
+    /// </summary>
+    public sealed record TeamMemberDto(Guid Id, string Name, string Email, DateTimeOffset? LastLoginAt);
 
     [HttpPost]
     public async Task<IActionResult> Invite([FromBody] InviteRequest req, CancellationToken ct)
@@ -103,23 +113,50 @@ public sealed class PanelOperatorsController : ControllerBase
         return Created($"/api/panel/operators/{op.Id}", ToDto(op));
     }
 
+    /// <summary>
+    /// Hesabın bütün lisanslarındaki ekip. Sahip satırları bölüm anahtarlarıyla, en az bir kullanılabilir bölümü
+    /// olan eleman yalnız <see cref="TeamMemberDto"/> alır; sahip için satır üretilmez. Seçim her istekte
+    /// değişebildiği için yanıt saklanmaz.
+    /// </summary>
     [HttpGet]
+    [PanelAccess(PanelAudience.UsableSection)]
+    // GEÇİCİ (Y06): genel bölüm filtresi Y08'de kaydedilene kadar bu eylemi aynı kuralla (sürüm dahil) korur.
+    // Y08 filtreyi genel kaydedince bu satır kaldırılır; aksi hâlde filtre iki kez çalışır.
+    [TypeFilter(typeof(PanelAccessFilter))]
     public async Task<IActionResult> List(CancellationToken ct)
     {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
         var customerId = User.GetTenantCustomerId();
         var licenseIds = await _db.Licenses
             .Where(l => l.CustomerId == customerId)
             .Select(l => l.Id)
             .ToListAsync(ct);
 
-        var rows = await _db.OperatorUsers
+        var team = _db.OperatorUsers
             .Where(o => licenseIds.Contains(o.LicenseId))
-            .OrderByDescending(o => o.CreatedAt)
-            .Select(o => new OperatorDto(
+            .OrderByDescending(o => o.CreatedAt);
+
+        // Operatör buraya yalnız filtreden kullanılabilir bölümle gelir; başka üyenin seçimi sorgulanmaz bile.
+        if (User.IsOperator())
+        {
+            var members = await team
+                .Select(o => new TeamMemberDto(o.Id, o.Name, o.Email, o.LastLoginAt))
+                .ToListAsync(ct);
+            return Ok(members);
+        }
+
+        var rows = await team
+            .Select(o => new
+            {
                 o.Id, o.LicenseId, o.Email, o.Name, o.Role,
-                o.CreatedAt, o.LastLoginAt, o.RevokedAt))
+                o.CreatedAt, o.LastLoginAt, o.RevokedAt, o.SectionMask,
+            })
             .ToListAsync(ct);
-        return Ok(rows);
+        // Maske sorgudan sonra anahtarlara çevrilir (davet yanıtıyla aynı kural, ToDto).
+        return Ok(rows.Select(o => new OperatorDto(
+            o.Id, o.LicenseId, o.Email, o.Name, o.Role,
+            o.CreatedAt, o.LastLoginAt, o.RevokedAt, PermissionKeys(o.SectionMask))).ToList());
     }
 
     [HttpDelete("{id:guid}")]
@@ -157,7 +194,10 @@ public sealed class PanelOperatorsController : ControllerBase
 
     private static OperatorDto ToDto(OperatorUser o) =>
         new(o.Id, o.LicenseId, o.Email, o.Name, o.Role,
-            o.CreatedAt, o.LastLoginAt, o.RevokedAt);
+            o.CreatedAt, o.LastLoginAt, o.RevokedAt, PermissionKeys(o.SectionMask));
+
+    /// <summary>Null veya geçersiz maske boş dizi olur; doğrulamayla aynı çeviri (<see cref="PanelAccess.FromMask"/>).</summary>
+    private static string[] PermissionKeys(int? mask) => PanelSections.Keys(PanelAccess.FromMask(mask));
 
     private async Task<Guid?> ResolveLicenseAsync(Guid customerId, CancellationToken ct)
     {

@@ -354,7 +354,16 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Operator_can_list_team_members()
     {
-        var (_, _, _, email, password) = await SeedOwnerAndOperatorAsync();
+        var (_, _, licenseId, email, password) = await SeedOwnerAndOperatorAsync();
+
+        // Y06: liste kullanılabilir bölüm ister; üye göçteki gibi dokuz bölümü açık hazırlanır.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var member = await db.OperatorUsers.SingleAsync(o => o.LicenseId == licenseId && o.Email == email);
+            member.SectionMask = (int)PanelSection.All;
+            await db.SaveChangesAsync();
+        }
 
         var anon = _factory.CreateClient();
         var loginResp = await anon.PostAsJsonAsync("/api/v1/auth/operator-login",
@@ -368,5 +377,7 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
         listResp.StatusCode.Should().Be(HttpStatusCode.OK);
         var rows = await listResp.Content.ReadFromJsonAsync<List<OperatorDto>>();
         rows!.Should().ContainSingle(r => r.Email == email);
+        // Eleman görünümü başka üyenin rolünü ve lisansını taşımaz.
+        rows.Should().OnlyContain(r => r.Role == null && r.LicenseId == Guid.Empty);
     }
 }
