@@ -42,6 +42,12 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     public sealed record BroadcastCodeDto(
         string? SellerAxisValue, string Code, DateTimeOffset CreatedAt, bool IsCurrent);
 
+    /// <summary>
+    /// Katalog görünümü (<c>view=catalog</c>): yalnız ürünün kayıtlı kod sayısı, emekliler dahil. Ürün kartı bunu
+    /// "arşivlenirse kodlar silinir" uyarısı için kullanır; kodların kendisi stok düzenleyicisinindir.
+    /// </summary>
+    public sealed record BroadcastCodeCountDto(int Count);
+
     // Doğrulama attribute'ları positional record'un PARAMETRESİNE yazılıyor;
     // deponun yerleşik kalıbı bu (bkz. PanelProductVariantsController içindeki
     // VariantRequest). [property:] hedefiyle ne olacağını denemedik — kalıptan
@@ -64,17 +70,28 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     /// <para>Aynı verinin öteki tüketicisi olan WPF çekme ucu
     /// (<c>LicensesWpfCatalogPullController</c>) emeklileri zaten gönderiyor;
     /// bu uç da artık aynı tabloyu aynı şekilde anlatıyor.</para>
+    ///
+    /// <para><b>Görünüm (Y11):</b> <c>view=stock</c> ve görünümsüz eski istek bu geçmişi dizi olarak,
+    /// <c>view=catalog</c> yalnız <see cref="BroadcastCodeCountDto"/> alır. Stok izni kapanınca katalog görünümü
+    /// diziye geri dönmez; kapalı görünüm 403 (<see cref="PanelViewScope"/>).</para>
     /// </summary>
     [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
     public async Task<IActionResult> Get(Guid productId, CancellationToken ct)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Catalog | PanelSection.Stock, out var view);
+        if (rejected is not null) return rejected;
+
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
         var owns = await _db.Products
             .AnyAsync(p => p.Id == productId && p.LicenseId == licenseId.Value, ct);
         if (!owns) return NotFound();
+
+        if (view == PanelSection.Catalog)
+            return Ok(new BroadcastCodeCountDto(await _db.ProductBroadcastCodes
+                .CountAsync(x => x.LicenseId == licenseId.Value && x.ProductId == productId, ct)));
 
         var rows = await _db.ProductBroadcastCodes.AsNoTracking()
             .Where(x => x.LicenseId == licenseId.Value && x.ProductId == productId)

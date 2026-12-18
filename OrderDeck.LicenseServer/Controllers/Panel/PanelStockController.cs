@@ -25,7 +25,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// Spec'in "müşteri, sipariş, ödeme ve ciro bilgilerini göremez" kuralı
 /// bozulmuyor: hareket dökümü ürün/miktar/sebep alanlarını döner, satışı yapan
-/// müşteriyi değil.
+/// müşteriyi değil; sipariş bağı yalnız <c>orders</c> açıkken dolar.
 /// </summary>
 [ApiController]
 [Route("api/panel/stock")]
@@ -183,10 +183,11 @@ public sealed class PanelStockController : ControllerBase
 
         take = Math.Clamp(take, 1, 500);
 
-        // Stok elemanı sipariş bilgisi göremez (sınıf özetindeki kural).
-        // OrderId siparişe götüren bir tutamaç, o yüzden ona boş dönüyor —
-        // uç kapanmıyor, yalnız bu alan maskeleniyor (maliyet maskesiyle aynı).
-        var hideOrder = User.GetOperatorRole() == OperatorRoles.Stock;
+        // OrderId siparişe götüren bir tutamaç: yalnız `orders` bölümü açık olana
+        // dolu döner (sahip her zaman). Karar rolden veya jetondan değil, bu
+        // istekte veritabanından okunan erişimden gelir; erişim okunamadıysa
+        // gizli. Uç kapanmıyor, yalnız bu alan maskeleniyor (maliyet maskesiyle aynı).
+        var hideOrder = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Orders) != true;
 
         var q = _db.StockMovements
             .Where(m => m.LicenseId == licenseId.Value && m.ProductId == productId);

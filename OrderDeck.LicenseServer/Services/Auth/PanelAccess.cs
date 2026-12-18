@@ -17,6 +17,9 @@ public sealed record PanelAccess(
     PanelSection Sections,
     bool SectionsEnabled)
 {
+    /// <summary>Paylaşılan okumada eksik, geçersiz veya tekrarlı <c>view</c> parametresinin 400 başlığı.</summary>
+    public const string InvalidViewTitle = "invalid-view";
+
     /// <summary>Doğrulanmış istek verisi; doğrulanmamış veya panel kimliği olmayan istekte null.</summary>
     public static PanelAccess? Current(HttpContext context) => context.Features.Get<PanelAccess>();
 
@@ -33,6 +36,56 @@ public sealed record PanelAccess(
 
     /// <summary>Sahip her zaman; eleman kullanılabilir bölümlerden en az biri açıksa.</summary>
     public bool HasUsableSection() => IsOwner || (Sections & UsableSections) != 0;
+
+    /// <summary>Paylaşılan okumanın görünümünü taşıyan sorgu parametresi.</summary>
+    public const string ViewQuery = "view";
+
+    /// <summary>
+    /// Paylaşılan okumada (<c>GET /api/panel/products</c>, <c>/{id}</c>, <c>/{id}/broadcast-codes</c>) istenen
+    /// görünümü çözer. Eylem kuralı (Y05) bölümlerden en az birini aradı; burada TAM istenen görünümün izni aranır.
+    /// <list type="bullet">
+    /// <item><c>view</c> yoksa: sahipte ve kutucukları henüz açılmamış lisansın elemanında
+    /// <paramref name="view"/> <see cref="PanelSection.None"/> döner, uç mevcut yanıtını sürdürür. Kutucuklar açıksa
+    /// elemanda 400; görünüm izin kombinasyonundan tahmin edilmez.</item>
+    /// <item>Birden çok <c>view</c>, bilinmeyen anahtar, büyük harf farkı veya bu uçta olmayan görünüm: 400.</item>
+    /// <item>Geçerli ama izni kapalı görünüm: 403. Başka görünümün gövdesi 200 ile dönmez.</item>
+    /// </list>
+    /// Çağıran, bu karar verilmeden lisans çözmez ve sorguya girmez.
+    /// </summary>
+    /// <param name="allowed">Bu uçta tanımlı görünümler (ör. katalog ve stok).</param>
+    /// <param name="errorStatus">Reddedildiyse 400 veya 403; kabulde 0.</param>
+    public bool TryResolveView(HttpRequest request, PanelSection allowed, out PanelSection view, out int errorStatus)
+    {
+        view = PanelSection.None;
+        errorStatus = 0;
+
+        var values = request.Query[ViewQuery];
+        if (values.Count == 0)
+        {
+            if (IsOwner || !SectionsEnabled) return true;
+            errorStatus = StatusCodes.Status400BadRequest;
+            return false;
+        }
+
+        // Tek anahtar sözlükten çözülür: virgüllü, boş veya tanımsız değer None ya da birden çok bit üretemez.
+        if (values.Count != 1
+            || !PanelSections.TryParse([values[0] ?? string.Empty], out var requested)
+            || requested == PanelSection.None
+            || (requested & allowed & PanelSection.All) != requested)
+        {
+            errorStatus = StatusCodes.Status400BadRequest;
+            return false;
+        }
+
+        if (!Allows(requested))
+        {
+            errorStatus = StatusCodes.Status403Forbidden;
+            return false;
+        }
+
+        view = requested;
+        return true;
+    }
 
     /// <summary>Veritabanındaki maskeyi bölümlere çevirir. Null ve 0–511 dışı değer hiçbir bölüm açmaz.</summary>
     internal static PanelSection FromMask(int? mask) =>

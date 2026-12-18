@@ -52,9 +52,10 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         => client.PostAsJsonAsync("/api/panel/products",
             new { name, defaultPrice = 250m, cost });
 
+    /// <summary>Maliyeti taşıyan ürün kartı: katalog görünümü (Y11).</summary>
     private static async Task<ProductCostView> ReadProductAsync(HttpClient client, Guid id)
     {
-        var resp = await client.GetAsync($"/api/panel/products/{id}");
+        var resp = await client.GetAsync($"/api/panel/products/{id}?view=catalog");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         return (await resp.Content.ReadFromJsonAsync<ProductCostView>())!;
     }
@@ -195,14 +196,14 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         login.RefreshToken.Should().NotBeNullOrEmpty();
         AssertLifetimes(login, loginStarted);
         using var expired = ExpiredAccess(login.Token);
-        (await expired.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await expired.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
 
         var refreshStarted = DateTimeOffset.UtcNow;
         var next = await RefreshAsync(login);
         AssertLifetimes(next, refreshStarted);
         next.Role.Should().Be(OperatorRoles.Stock);
         using var stock = WithAccess(next.Token);
-        (await stock.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await stock.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await stock.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await stock.GetAsync($"/api/panel/sessions/{Guid.NewGuid()}/orders"))
             .StatusCode.Should().Be(HttpStatusCode.Forbidden);
@@ -210,7 +211,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         (await ReadMovementAsync(stock, product.Id)).OrderId.Should().BeNull();
 
         using var expiredNext = ExpiredAccess(next.Token);
-        (await expiredNext.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await expiredNext.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         using var anon = _factory.CreateClient().WithCurrentPanel();
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", new { next.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
@@ -255,7 +256,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var row = balances.Should().ContainSingle().Which;
         row.Quantity.Should().Be(quantity);
         row.ProductId.Should().Be(productId);
-        var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products");
+        var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products?view=stock");
         page!.Items.Should().ContainSingle().Which.Id.Should().Be(productId);
     }
 
@@ -340,7 +341,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         (await stock.GetFromJsonAsync<List<object>>("/api/panel/categories")).Should().ContainSingle();
         (await stock.PostAsJsonAsync($"/api/panel/products/{a}/variants", new { isActive = true }))
             .StatusCode.Should().Be(HttpStatusCode.NotFound);
-        foreach (var route in new[] { "photos", "broadcast-codes" })
+        foreach (var route in new[] { "photos", "broadcast-codes?view=stock" })
         {
             (await stock.GetAsync($"/api/panel/products/{a}/{route}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
             (await stock.GetAsync($"/api/panel/products/{b}/{route}")).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -421,7 +422,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var next = await RefreshAsync(login);
         next.Role.Should().Be(OperatorRoles.Stock);
         using var stock = WithAccess(next.Token);
-        (await stock.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await stock.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await stock.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await AccessKeysAsync(stock)).Should().Equal("catalog", "stock");
     }
@@ -445,10 +446,10 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
                      TenantClaims.PrincipalType, TenantClaims.OperatorRole })
         {
             using var missing = WithModifiedClaims(login.Token, p => p.Remove(claim));
-            (await missing.GetAsync("/api/panel/products"))
+            (await missing.GetAsync("/api/panel/products?view=stock"))
                 .StatusCode.Should().Be(HttpStatusCode.Unauthorized, "{0} alanı eksik", claim);
             using var wrong = WithModifiedClaims(login.Token, p => p[claim] = Guid.NewGuid().ToString());
-            (await wrong.GetAsync("/api/panel/products"))
+            (await wrong.GetAsync("/api/panel/products?view=stock"))
                 .StatusCode.Should().Be(HttpStatusCode.Unauthorized, "{0} alanı geçersiz", claim);
         }
     }
@@ -572,7 +573,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var owner = await SeedOwnerAsync();
         var stock = await OperatorClientAsync(owner, "stock");
 
-        var products = await stock.GetAsync("/api/panel/products");
+        var products = await stock.GetAsync("/api/panel/products?view=catalog");
         var categories = await stock.GetAsync("/api/panel/categories");
 
         products.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -623,7 +624,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
 
         // Stok kısıtına takılan uç (işaretsiz) ve açık uç — ikisi de 200 olmalı.
         var customers = await legacy.GetAsync("/api/panel/customers");
-        var products = await legacy.GetAsync("/api/panel/products");
+        var products = await legacy.GetAsync("/api/panel/products?view=catalog");
 
         customers.StatusCode.Should().Be(HttpStatusCode.OK);
         products.StatusCode.Should().Be(HttpStatusCode.OK);

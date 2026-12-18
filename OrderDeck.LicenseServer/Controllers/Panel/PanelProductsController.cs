@@ -116,6 +116,27 @@ public sealed class PanelProductsController : ControllerBase
     public sealed record ProductPageDto(IReadOnlyList<ProductRowDto> Items, int Total);
 
     /// <summary>
+    /// Stok ızgarasının satırı (<c>view=stock</c>). Fiyat, maliyet, raf, kategori ve güncelleme zamanı yok; stok
+    /// listesi arşivi hiç içermediği için arşiv bayrağı da yok. Kapak, satırı tanımak için kalır.
+    /// </summary>
+    public sealed record StockProductRowDto(
+        Guid Id, string Code, string Name, string? CoverUrl, int VariantCount, bool HasBroadcastCode);
+
+    public sealed record StockProductPageDto(IReadOnlyList<StockProductRowDto> Items, int Total);
+
+    /// <summary>Stok kartının varyantı: barkod yok (barkod katalog verisi).</summary>
+    public sealed record StockVariantDto(Guid Id, string? Axis1Value, string? Axis2Value, bool IsActive);
+
+    /// <summary>
+    /// Stok kartı (<c>view=stock</c>): sayım ve yayın kodu düzenleyicisinin ihtiyacı kadar. Fiyat, raf, kategori,
+    /// fotoğraf galerisi ve maliyet yok; imzalı fotoğraf adresi de üretilmez.
+    /// </summary>
+    public sealed record StockProductDto(
+        Guid Id, string Code, string Name, bool IsArchived,
+        string? Axis1Name, AxisRole? Axis1Role, string? Axis2Name, AxisRole? Axis2Role,
+        IReadOnlyList<StockVariantDto> Variants);
+
+    /// <summary>
     /// Ürün maliyetini yalnız <c>reports</c> bölümü açık olan görür ve yazar
     /// (alış maliyeti kârın ta kendisi; ayrı maliyet kutucuğu yok). Karar
     /// rolden veya jetondan değil, bu istekte veritabanından okunan erişimden
@@ -129,6 +150,11 @@ public sealed class PanelProductsController : ControllerBase
     /// </summary>
     private bool HidesCost => PanelAccess.Current(HttpContext)?.Allows(PanelSection.Reports) != true;
 
+    /// <summary>
+    /// Katalog ve stok ızgaralarının ortak listesi. <c>view=catalog</c> ve görünümsüz eski istek mevcut satırı,
+    /// <c>view=stock</c> dar satırı alır (<see cref="PanelViewScope"/>). Stok görünümünde arşiv ve kategori seçimi
+    /// yok sayılır: kapsam genişlemez, kategori kimliği de sorgulanmaz.
+    /// </summary>
     [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
     public async Task<IActionResult> List(
@@ -139,6 +165,16 @@ public sealed class PanelProductsController : ControllerBase
         [FromQuery] int pageSize,
         CancellationToken ct)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Catalog | PanelSection.Stock, out var view);
+        if (rejected is not null) return rejected;
+
+        var stockView = view == PanelSection.Stock;
+        if (stockView)
+        {
+            includeArchived = false;
+            categoryId = null;
+        }
+
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
@@ -245,6 +281,12 @@ public sealed class PanelProductsController : ControllerBase
             items.Add(row with { CoverUrl = coverUrl });
         }
 
+        if (stockView)
+            return Ok(new StockProductPageDto(
+                items.Select(r => new StockProductRowDto(
+                    r.Id, r.Code, r.Name, r.CoverUrl, r.VariantCount, r.HasBroadcastCode)).ToList(),
+                total));
+
         return Ok(new ProductPageDto(items, total));
     }
 
@@ -305,15 +347,24 @@ public sealed class PanelProductsController : ControllerBase
         return Ok(new AxisValuesDto(axisName, values));
     }
 
+    /// <summary>
+    /// Ürün ayrıntısı. <c>view=catalog</c> ve görünümsüz eski istek düzenleme kartını (<see cref="ProductDto"/>),
+    /// <c>view=stock</c> yalnız stok kartını (<see cref="StockProductDto"/>) alır.
+    /// </summary>
     [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> Get(Guid id, CancellationToken ct)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Catalog | PanelSection.Stock, out var view);
+        if (rejected is not null) return rejected;
+
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
+
+        if (view == PanelSection.Stock) return Ok(ToStockDto(product));
 
         return Ok(await ToDtoAsync(product, ct));
     }
@@ -854,13 +905,26 @@ public sealed class PanelProductsController : ControllerBase
             // değişirdi); ordinal, sırayı sağlayıcıdan ve kültürden bağımsız
             // deterministik tutar. Collation'a karşı asıl önlem WPF çekme ucunda
             // (LicensesWpfCatalogPullController) — sırayı istemci orada devralıyor.
-            p.Variants
-                .OrderBy(v => v.Axis1ValueNorm, StringComparer.Ordinal)
-                .ThenBy(v => v.Axis2ValueNorm, StringComparer.Ordinal)
+            OrderedVariants(p)
                 .Select(v => new VariantDto(
                     v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
                 .ToList());
     }
+
+    /// <summary>
+    /// <see cref="StockProductDto"/> yalnız burada kurulur. Fotoğraf okunmaz ve imzalanmaz; barkod, fiyat, raf,
+    /// kategori ve maliyet bu tipe hiç girmez — alan eklemek tipi değiştirmeyi gerektirir.
+    /// </summary>
+    private static StockProductDto ToStockDto(Product p) => new(
+        p.Id, p.Code, p.Name, p.IsArchived,
+        p.Axis1Name, p.Axis1Role, p.Axis2Name, p.Axis2Role,
+        OrderedVariants(p)
+            .Select(v => new StockVariantDto(v.Id, v.Axis1Value, v.Axis2Value, v.IsActive))
+            .ToList());
+
+    private static IEnumerable<ProductVariant> OrderedVariants(Product p) => p.Variants
+        .OrderBy(v => v.Axis1ValueNorm, StringComparer.Ordinal)
+        .ThenBy(v => v.Axis2ValueNorm, StringComparer.Ordinal);
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
         => PanelLicenseScope.ResolveAsync(_db, User, ct);
