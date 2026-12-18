@@ -26,6 +26,69 @@
     }
 }
 
+# ─── Eleman yetki geçişi: GEÇİCİ yazma engeli (Y32, Y33'te silinir) ─────────
+# Bölüm kutucuklarının ilk kesiminde (X → A) ekip ve cihaz yazımları
+# uygulamaya ULAŞMADAN 503 alır. Sebep geri dönüş: A'da boş seçimle davet
+# edilen ya da kutucuğu kapatılan eleman, X'e dönülünce rolüyle geniş erişim
+# kazanır (X bölüm maskesini tanımıyor), A'da bağlanan cihaz X'te başka
+# kurallarla yazılır. Kural imajdan bağımsız burada durur: license-server
+# X ↔ A arasında geri dönse de, Caddy reload edilse de sürer. Bu dosyayı CI her
+# deploy'da kopyalar; sunucudaki elle düzenlemeye güvenilmez.
+#
+# Kabul işareti `caddy_data` biriminde (kalıcı; yalnız Caddy konteyneri bağlar,
+# license-server göremez): /data/orderdeck/eleman-yetki-gecisi-kabul
+# Yokken engel açık. İşareti YALNIZ yayını yürüten taraf koyar: A kabul
+# edildikten, X dönüş listesinden çıktıktan SONRA:
+#   docker exec orderdeck-caddy sh -c 'mkdir -p /data/orderdeck && touch /data/orderdeck/eleman-yetki-gecisi-kabul'
+# İşaret lisans açmaz, yalnız bu engeli kaldırır. Dosya her istekte okunur;
+# koymak ya da silmek için reload gerekmez.
+#
+# Eşleşme: Caddy `path`i harf duyarsız ve temizlenmiş yolla (çift eğik çizgi,
+# nokta bölümü, yüzde kodlaması çözülmüş) eşler. Önek eğik çizgisiz: son eğik
+# çizgi, `;x`, `%20`, sondaki nokta gibi eklerin hepsi kapsanır (fazlası yalnız
+# var olmayan bir yolu durdurur). Okuma dışındaki HER yöntem durur (küçük harfli `post` dahil:
+# ASP.NET yöntemi harf duyarsız eşler). /ready, /healthz, giriş, yenileme ve
+# okumalar etkilenmez. Hepsini gerçek Caddy imajında
+# OrderDeck.LicenseServer.Tests/Data/OperatorAccessRollbackTests.cs sınar.
+(eleman_yetki_yazma_engeli) {
+    @eleman_yetki_yazma {
+        path /api/panel/operators* /api/panel/devices*
+        not method GET HEAD OPTIONS
+        not file {
+            root /data/orderdeck
+            try_files /eleman-yetki-gecisi-kabul
+        }
+    }
+    # Panel bu sunucuyu çapraz kökenden çağırır; CORS başlığı olmayan 503'ün
+    # gövdesini tarayıcı ve WebView gizler, sahip bakım iletisi yerine genel
+    # bağlantı hatası görür. Yalnız panelin iki kökeni (web ve Capacitor
+    # Android, androidScheme https) kendi sabit değeriyle izin alır; gelen
+    # Origin yansıtılmaz. Koşullar yukarıdakinin aynısı, artı tam köken eşleşmesi.
+    @eleman_yetki_yazma_web {
+        path /api/panel/operators* /api/panel/devices*
+        not method GET HEAD OPTIONS
+        not file {
+            root /data/orderdeck
+            try_files /eleman-yetki-gecisi-kabul
+        }
+        header Origin https://panel.orderdeckapp.com
+    }
+    @eleman_yetki_yazma_android {
+        path /api/panel/operators* /api/panel/devices*
+        not method GET HEAD OPTIONS
+        not file {
+            root /data/orderdeck
+            try_files /eleman-yetki-gecisi-kabul
+        }
+        header Origin https://localhost
+    }
+    header @eleman_yetki_yazma Content-Type "application/problem+json; charset=utf-8"
+    header @eleman_yetki_yazma Vary Origin
+    header @eleman_yetki_yazma_web Access-Control-Allow-Origin "https://panel.orderdeckapp.com"
+    header @eleman_yetki_yazma_android Access-Control-Allow-Origin "https://localhost"
+    respond @eleman_yetki_yazma `{"title":"maintenance","status":503,"detail":"Ekip ve cihaz kayıtları kısa bir bakım için kapalı. Birazdan yeniden deneyin."}` 503
+}
+
 # ─── CSP ve Permissions-Policy hakkında (denetim O-15) ───────────────────────
 # Bu iki başlık BİLEREK snippet'e konmadı: dört yüzeyin dördü de farklı şey
 # yüklüyor (jsdelivr, Meta SDK, R2 presigned URL, YouTube avatarı) ve ortak bir
@@ -157,6 +220,10 @@ license.orderdeckapp.com {
     respond @internal_blocked "Not Found" 404 {
         close
     }
+
+    # Geçici eleman yetki geçişi engeli (Y32). Ters vekilden ÖNCE kalmalı;
+    # gerekçe ve kaldırma koşulu snippet'in başında. Y33'te silinir.
+    import eleman_yetki_yazma_engeli
 
     reverse_proxy license-server:8080
 }
