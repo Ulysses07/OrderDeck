@@ -38,7 +38,7 @@ public sealed class SalesCommandPanelEntryTests : IClassFixture<SalesCommandPane
     /// <summary>Yayın dışı satışın masaüstü alt sürümü (fabrika ayarı); satış senkronununki (0.9.11) daha eski.</summary>
     private const string OffBroadcastMin = "0.9.20";
 
-    private const string CancelUnshipped = "cancel-unshipped";
+    private const string CancelUnshipped = CancelUnshippedCommandHandler.KindName;
 
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 

@@ -126,6 +126,10 @@ public sealed class CancelUnshippedRelationalTests : IAsyncLifetime
     ///   <c>selection-changed</c> alır. Kararın etkisi tam kalır: donmuş tutar seçilen satırları içerir, satırlar
     ///   iptalsiz ve bağlı, stoka +1 yazılmaz.</item>
     /// </list>
+    /// "İptal anı kargoya veriliş anından önce" kilitlerin alındığı sıra için geçerlidir: servis komutun anını kilidi
+    /// beklemeden ÖNCE okur. Anını önce okuyan karar kilidi sonra alırsa <c>ShippedAt</c> birkaç milisaniye
+    /// <c>CancelledAt</c>'ten erken olabilir; donmuş tutar ve bağın çözülmesi yine doğrudur, çünkü karar iptalli
+    /// satırları kilit altında taze okur. Buradaki birinci tur kararı iptal anını okuduktan sonra başlatır.
     /// </summary>
     [Fact]
     public async Task Iptal_KargoKarariEsZamanli_KilitSiralar()
@@ -242,6 +246,55 @@ public sealed class CancelUnshippedRelationalTests : IAsyncLifetime
         (await _kit.ShipmentAsync(file.Id)).Should().BeEquivalentTo(
             new { CumulativeAmount = 250m, Version = file.Version + 1 }, "dosya bir kez türetildi");
         (await _kit.DerivedAmountInDbAsync(file.Id)).Should().Be(250m);
+        (await _kit.LogsAsync()).Should().ContainSingle(l => l.Kind == CancelUnshippedCommandHandler.KindName);
+    }
+
+    /// <summary>
+    /// Aynı <c>CommandId</c>'nin iki kopyası aynı anda (çift dokunuş ya da yanıt kaybı). İkisi de günlüğü boş bulur;
+    /// ikincisi müşterinin kilidinde birincinin commit'ini bekler, satırları kilit altında taze okur ve sürümlerini
+    /// ilerlemiş bulur. Servis retten sonra günlüğü yeniden okur ve birincinin sonucunu oynatır: iki istek de 200 ve aynı
+    /// sonucu alır. Her satır bir kez iptal edilir, her ürün için tek +1 yazılır, dosya bir kez türetilir, günlükte tek
+    /// satır.
+    /// </summary>
+    [Fact]
+    public async Task AyniKomut_EsZamanliIkiKopya_IlkSonucuDoner()
+    {
+        await AssertSqlServerAsync();
+        var (canonical, _) = await SeedPersonAsync();
+        var person = canonical.ToString("N");
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var file = await _kit.SeedShipmentAsync(person, ShipmentStatus.Pending, 350m, derived: true);
+        var a = await SeedSoldAsync(session, person, 100m, file.Id);
+        var b = await SeedSoldAsync(session, person, 200m, file.Id);
+        var kept = await SeedSoldAsync(session, person, 50m, file.Id);
+        var commandId = Guid.NewGuid();
+        Task<SalesCommandReply>? copy = null;
+        var copyWaited = false;
+        _factory.Hook.Arm(CancelUnshippedCommandHandler.KindName, async () =>
+        {
+            copy = CancelAsync(commandId, person, [a, b]);
+            copyWaited = await WaitForLockWaiterAsync();
+        });
+
+        var first = Succeeded(await CancelAsync(commandId, person, [a, b]));
+
+        copy.Should().NotBeNull("kanca ikinci kopyayı ilkinin kaydetmesinde başlatır");
+        var second = Succeeded(await copy!);
+        copyWaited.Should().BeTrue("ikinci kopya müşterinin kilidinde ilkinin commit'ini beklemeli");
+        second.Status.Should().Be(first.Status);
+        second.Result.GetRawText().Should().Be(first.Result.GetRawText());
+        second.Orders.Select(o => (o.Id, o.Version)).Should().Equal(first.Orders.Select(o => (o.Id, o.Version)));
+
+        foreach (var order in new[] { a, b })
+        {
+            var saved = await _kit.OrderAsync(order.Id);
+            saved.CancelledAt.Should().NotBeNull();
+            saved.SyncVersion.Should().Be(2, "bir kez iptal edildi");
+            (await _kit.MovementsAsync(order.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+        }
+        (await _kit.OrderAsync(kept.Id)).CancelledAt.Should().BeNull();
+        (await _kit.ShipmentAsync(file.Id)).Should().BeEquivalentTo(
+            new { CumulativeAmount = 50m, Version = file.Version + 1 }, "dosya bir kez türetildi");
         (await _kit.LogsAsync()).Should().ContainSingle(l => l.Kind == CancelUnshippedCommandHandler.KindName);
     }
 

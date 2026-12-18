@@ -53,8 +53,9 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   birincil anahtarı) günlük yeniden okunarak oynatılır: komut bir kez uygulanır, iki istek de aynı sonucu alır.
 ///   Komutun eklediği siparişin Id'sini eşzamanlı başka bir istek aldıysa (<c>add-backup</c>; birincil anahtar ihlali)
 ///   409 <c>content-conflict</c>. <c>add-sale</c>'de aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası ilk isteği gün
-///   kilidinde bekler ve kaydetmeden reddedilir (kimlik alınmış, ya da arada müşteri ya da katalog değişmiş); servis geri
-///   almadan sonra günlüğü yeniden okur, ilk istek kaydettiyse onun sonucunu oynatır.</item>
+///   kilidinde bekler ve kaydetmeden reddedilir (kimlik alınmış, ya da arada müşteri ya da katalog değişmiş);
+///   <c>cancel-unshipped</c>'de müşterinin kargo kilidinde bekler ve satırların sürümünü ilerlemiş bulup reddedilir. İki
+///   türde de servis geri almadan sonra günlüğü yeniden okur, ilk istek kaydettiyse onun sonucunu oynatır.</item>
 /// </list>
 /// <b>Bildirim yok:</b> komutlar push, WhatsApp etiket kuralı ya da shopper bildirimi üretmez (§10.2). Tek istisna
 /// <c>shipment-decision</c>: bir dosyanın durumu gerçekten değiştiyse işlem commit edildikten sonra
@@ -408,8 +409,11 @@ public sealed class SalesCommandService
 
             // add-sale (plan 2026-12-18 D06): ilk istek işlenirken gelen tekrar günlüğü boş bulmuş, sonra ilk isteği gün
             // kilidinde beklemiş olabilir; kimlik ya da katalog retti onun sonucunu açıklamaz (panel bu retlerde niyeti
-            // bırakır). İlk istek kaydettiyse onun sonucu oynatılır (DbUpdateException yolunun yaptığı gibi).
-            if (kind == AddSaleCommandHandler.KindName && await FindLogAsync(commandId, ct) is { } applied)
+            // bırakır). cancel-unshipped (D11) aynı yoldan: tekrar müşterinin kargo kilidinde bekler, satırları ilk
+            // isteğin iptaliyle ilerlemiş bulup stale alırdı. İlk istek kaydettiyse onun sonucu oynatılır
+            // (DbUpdateException yolunun yaptığı gibi): günlükte aynı CommandId varsa komut zaten uygulanmıştır.
+            if (kind is AddSaleCommandHandler.KindName or CancelUnshippedCommandHandler.KindName
+                && await FindLogAsync(commandId, ct) is { } applied)
             {
                 _log.LogInformation(
                     "sales/commands: {Kind} reddi ({Code}) sonrası günlükte ilk istek bulundu, yeniden oynatılıyor "
