@@ -36,6 +36,12 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   ayrıştırılamıyorsa 409 <c>client-update-required</c> (metin satış kapısınınki). Yeniden oynatmadan SONRA gelir:
 ///   uygulanmış komutun yinelenmesi kapıya takılmaz, ilk yanıtını alır. Mod Off'ta WPF sunucuya gitmez, kapı onu
 ///   etkilemez.</item>
+///   <item><b>Yayın dışı satış kapısı</b> (yalnız <c>add-sale</c>; plan 2026-12-18 D05, tasarım §6 "Eski masaüstü
+///   uyumu"): lisans On, açılış damgası (<c>License.OffBroadcastSalesEnabledAt</c>) dolu ve
+///   <c>OffBroadcast:MinClientVersion</c> ayrıştırılabilir değilse 409 <c>off-broadcast-not-ready</c>
+///   (<see cref="OffBroadcastGate.IsReadyAsync"/>). Masaüstünden gelen satış ayrıca <c>User-Agent</c> sürümünün o alt
+///   sınırı karşılamasını ister (aksi 409 <c>client-update-required</c>). Banka kapısı gibi yeniden oynatmadan SONRA
+///   gelir.</item>
 ///   <item><b>Uygulama</b>, tek işlemde ve tek SaveChanges'te: işleyici görünürlüğü (409 <c>session-live</c>) ve
 ///   beklenen sürümü (409 <c>stale</c>) denetler, alanları ve birim damgalarını sunucu saatiyle yazar; hat değişen
 ///   siparişlerin bağlı türetilmiş dosyalarını yeniden türetir (K7, <see cref="SalesCommandScope.RederiveAffectedAsync"/>;
@@ -52,6 +58,11 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// <c>shipment-decision</c>: bir dosyanın durumu gerçekten değiştiyse işlem commit edildikten sonra
 /// <c>ShipmentStatusChanged</c> etiket kuralı uygulanır (<c>shipments/sync</c> ile eşlik; hata yutulur, yeniden
 /// oynatmada tetiklenmez). Günlüğe yalnız sayı ve kimlik yazılır.
+///
+/// <para><b>Panel girişi</b> (<see cref="ExecutePanelAsync"/>, tasarım §6 "Panel ucu ve tekrar güvencesi"): yalnız
+/// <see cref="PanelKinds"/>. Zarf, kalp atışı ve masaüstü sürüm kapısı yoktur (panel bir masaüstü kopyası değildir,
+/// <c>WpfReplicas</c> satırı açmaz); kopya <see cref="PanelReplicaId"/>. Kip yeniden oynatmadan ÖNCE okunur (On değilse
+/// 409 <c>mode-off</c>); yeniden oynatma, kapılar ve uygulama masaüstü girişiyle aynı yoldan geçer.</para>
 /// </summary>
 public sealed class SalesCommandService
 {
@@ -72,6 +83,21 @@ public sealed class SalesCommandService
     public const string CodeModeOff = "mode-off";
     public const string CodeClientUpdateRequired = "client-update-required";
     public const string CodeContentConflict = "content-conflict";
+    public const string CodeOffBroadcastNotReady = "off-broadcast-not-ready";
+
+    /// <summary>
+    /// Panel girişinin kopyası: <see cref="Guid.Empty"/> (banka koşucusunun emsali, <c>ShippingOrderFilter</c>). Günlük
+    /// satırına ve özete girer. v2 zarfı boş kopyayı reddettiği için (<see cref="SalesEnvelope"/>) hiçbir masaüstü isteği
+    /// bu kimliği taşımaz.
+    /// </summary>
+    public static readonly Guid PanelReplicaId = Guid.Empty;
+
+    /// <summary>
+    /// Panel girişinin kabul ettiği türler; öbürleri (masaüstünün türleri dahil) 400 <c>unknown-kind</c>.
+    /// <c>cancel-unshipped</c>'in işleyicisi D11'de kaydedilir, o zamana dek yalnız adı listededir.
+    /// </summary>
+    public static readonly IReadOnlySet<string> PanelKinds =
+        new HashSet<string>(StringComparer.Ordinal) { AddSaleCommandHandler.KindName, "cancel-unshipped" };
 
     /// <summary>İki sürüm kapısının (satış senkronu ve banka) ortak metni: bugünkü WPF ikisini aynı tanır.</summary>
     private const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
@@ -87,6 +113,7 @@ public sealed class SalesCommandService
     private readonly LabelRuleApplier _labels;
     private readonly SalesSyncOptions _options;
     private readonly BankOptions _bank;
+    private readonly OffBroadcastOptions _offBroadcast;
     private readonly ILogger<SalesCommandService> _log;
     private readonly TimeProvider _clock;
 
@@ -102,6 +129,7 @@ public sealed class SalesCommandService
         LabelRuleApplier labels,
         IOptions<SalesSyncOptions> options,
         IOptions<BankOptions> bankOptions,
+        IOptions<OffBroadcastOptions> offBroadcastOptions,
         ILogger<SalesCommandService> log,
         TimeProvider? clock = null)
     {
@@ -114,6 +142,7 @@ public sealed class SalesCommandService
         _labels = labels;
         _options = options.Value;
         _bank = bankOptions.Value;
+        _offBroadcast = offBroadcastOptions.Value;
         _log = log;
         _clock = clock ?? TimeProvider.System;
     }
@@ -129,30 +158,130 @@ public sealed class SalesCommandService
         if (request.CommandId is not { } commandId || commandId == Guid.Empty)
             return Fail(StatusCodes.Status400BadRequest, CodeInvalidCommand, "commandId boş olamaz.");
         if (request.Kind is null || !_handlers.TryGetValue(request.Kind, out var handler))
-            return Fail(StatusCodes.Status400BadRequest, CodeUnknownKind, "Bu sunucu bu komut türünü tanımıyor.");
-        if (!TryReadExpected(request.Expected, handler.MaxExpected, out var expected, out var expectedError))
+            return UnknownKind();
+
+        return await RunAsync(
+            licenseId, commandId, envelope.ReplicaId, userAgent, handler, request.Expected, request.Payload ?? default,
+            async () =>
+            {
+                var context = await _replicas.AcceptAsync(licenseId, envelope, userAgent, "sales/commands", ct);
+                if (context.Mode != SalesSyncMode.On) return ModeOff();
+                return ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _options.ParseMinClientVersion())
+                    ? null
+                    : ClientUpdateRequired();
+            },
+            ct);
+    }
+
+    /// <summary>
+    /// Panelin komut girişi (tasarım §6 "Panel ucu ve tekrar güvencesi"). Kiracı denetimini ve lisansı çağıran uç yapar;
+    /// <paramref name="commandId"/> panelin istemcide ürettiği istek kimliğidir. Yalnız <see cref="PanelKinds"/>; zarf,
+    /// kalp atışı ve masaüstü sürüm kapısı yok, kopya <see cref="PanelReplicaId"/>. Lisansın kipi yeniden oynatmadan ÖNCE
+    /// okunur: On değilse 409 <c>mode-off</c>. Gerisi (yeniden oynatma, kapılar, uygulama) masaüstü girişiyle ortaktır.
+    /// </summary>
+    public Task<SalesCommandReply> ExecutePanelAsync(
+        Guid licenseId,
+        Guid commandId,
+        string kind,
+        JsonElement payload,
+        IReadOnlyList<SalesCommandExpectedDto>? expected,
+        CancellationToken ct)
+    {
+        if (commandId == Guid.Empty)
+            return Task.FromResult<SalesCommandReply>(
+                Fail(StatusCodes.Status400BadRequest, CodeInvalidCommand, "commandId boş olamaz."));
+        if (!PanelKinds.Contains(kind) || !_handlers.TryGetValue(kind, out var handler))
+            return Task.FromResult<SalesCommandReply>(UnknownKind());
+
+        return RunAsync(
+            licenseId, commandId, PanelReplicaId, userAgent: null, handler, expected, payload,
+            async () => await ReadModeAsync(licenseId, ct) == SalesSyncMode.On ? null : ModeOff(),
+            ct);
+    }
+
+    /// <summary>
+    /// İki girişin ortak yolu: beklenen sürümler ve yük (400), girişin kip ve sürüm kapıları (<paramref name="admit"/>;
+    /// reddederse o yanıt), yeniden oynatma, yeniden oynatmadan SONRA gelen türe özgü kapılar (banka, yayın dışı satış)
+    /// ve uygulama.
+    /// </summary>
+    /// <param name="replicaId">Komutu gönderen kopya; panelde <see cref="PanelReplicaId"/>.</param>
+    /// <param name="userAgent">Masaüstünün <c>User-Agent</c>'ı; panelde null.</param>
+    private async Task<SalesCommandReply> RunAsync(
+        Guid licenseId,
+        Guid commandId,
+        Guid replicaId,
+        string? userAgent,
+        ISalesCommandHandler handler,
+        IReadOnlyList<SalesCommandExpectedDto>? rawExpected,
+        JsonElement payload,
+        Func<Task<SalesCommandFailed?>> admit,
+        CancellationToken ct)
+    {
+        if (!TryReadExpected(rawExpected, handler.MaxExpected, out var expected, out var expectedError))
             return Fail(StatusCodes.Status400BadRequest, CodeInvalidExpected, expectedError);
-        if (!handler.TryParse(request.Payload ?? default, expected, out var command, out var payloadError))
+        if (!handler.TryParse(payload, expected, out var command, out var payloadError))
             return Fail(StatusCodes.Status400BadRequest, CodeInvalidPayload, payloadError);
 
-        var context = await _replicas.AcceptAsync(licenseId, envelope, userAgent, "sales/commands", ct);
-        if (context.Mode != SalesSyncMode.On)
-            return Fail(StatusCodes.Status409Conflict, CodeModeOff,
-                "Satış senkronu bu lisansta kapalı; değişiklik yerel yoldan yapılır.");
-        if (!ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _options.ParseMinClientVersion()))
-            return Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
+        if (await admit() is { } refused) return refused;
 
-        var hash = SalesCommandHash.Compute(handler.Kind, envelope.ReplicaId, command.CanonicalPayload, expected);
+        var hash = SalesCommandHash.Compute(handler.Kind, replicaId, command.CanonicalPayload, expected);
         if (await FindLogAsync(commandId, ct) is { } logged)
             return await ReplayAsync(licenseId, commandId, logged, hash, expected, command, ct);
 
-        // Banka kapısı yeniden oynatmadan SONRA: uygulanmış komutun yinelenmesi yazmaz, ilk yanıtını alır.
+        // Banka ve yayın dışı satış kapıları yeniden oynatmadan SONRA: uygulanmış komutun yinelenmesi yazmaz, ilk
+        // yanıtını alır.
         if (handler.Kind == AttachShipmentCommandHandler.KindName
-            && !await BankClientAllowedAsync(licenseId, envelope.ReplicaId, commandId, userAgent, ct))
-            return Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
+            && !await BankClientAllowedAsync(licenseId, replicaId, commandId, userAgent, ct))
+            return ClientUpdateRequired();
+        if (handler.Kind == AddSaleCommandHandler.KindName
+            && await OffBroadcastRefusalAsync(licenseId, replicaId, commandId, userAgent, ct) is { } notReady)
+            return notReady;
 
-        return await ApplyAsync(licenseId, commandId, envelope.ReplicaId, handler.Kind, hash, expected, command, ct);
+        return await ApplyAsync(licenseId, commandId, replicaId, handler.Kind, hash, expected, command, ct);
     }
+
+    /// <summary>
+    /// Yayın dışı satış kapısı (yalnız <c>add-sale</c>; tasarım §6 "Eski masaüstü uyumu"). Lisans açılmamışsa
+    /// (<see cref="OffBroadcastGate.IsReadyAsync"/>: kip, açılış damgası ya da <c>OffBroadcast:MinClientVersion</c>) 409
+    /// <c>off-broadcast-not-ready</c>. Masaüstünden gelen satışta istemcinin sürümü o alt sınırı karşılamalı (kapalı-hata,
+    /// <see cref="ClientVersion.IsAtLeast"/>), aksi 409 <c>client-update-required</c>: yayın dışı oturumu tanımayan
+    /// masaüstü satış yazmasın. Panel masaüstü değildir, sürüm kapısı ona uygulanmaz. Geçerse null.
+    /// </summary>
+    private async Task<SalesCommandFailed?> OffBroadcastRefusalAsync(
+        Guid licenseId, Guid replicaId, Guid commandId, string? userAgent, CancellationToken ct)
+    {
+        if (!await OffBroadcastGate.IsReadyAsync(_db, licenseId, _offBroadcast, ct))
+        {
+            _log.LogInformation(
+                "sales/commands: add-sale yayın dışı satış bu lisansta açık değil (kip, açılış damgası ya da "
+                + "OffBroadcast:MinClientVersion), 409 off-broadcast-not-ready (license={LicenseId}, replica={ReplicaId}, "
+                + "command={CommandId})",
+                licenseId, replicaId, commandId);
+            return Fail(StatusCodes.Status409Conflict, CodeOffBroadcastNotReady,
+                "Yayın dışı satış bu lisansta henüz açılmadı.");
+        }
+        if (replicaId == PanelReplicaId
+            || ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _offBroadcast.ParseMinClientVersion()))
+            return null;
+
+        _log.LogInformation(
+            "sales/commands: add-sale istemci sürümü {Version} OffBroadcast:MinClientVersion alt sınırının altında ya da "
+            + "bilinmiyor, 409 client-update-required (license={LicenseId}, replica={ReplicaId}, command={CommandId})",
+            ClientVersion.RawFromUserAgent(userAgent) ?? "yok", licenseId, replicaId, commandId);
+        return ClientUpdateRequired();
+    }
+
+    /// <summary>
+    /// Panel girişinde lisansın kipi, kilitli okunur (<see cref="ReadCommittedLock"/>): <c>sales-sync
+    /// disable</c>/<c>enable</c> modu tek işlemde yazar; bundan sonra okuyan istek commit'i bekleyip yeni modu görmeli
+    /// (masaüstü girişinin <see cref="SalesReplicaService.AcceptAsync"/> okumasıyla aynı sözleşme). İşlem açılmadan
+    /// okunur.
+    /// </summary>
+    private Task<SalesSyncMode> ReadModeAsync(Guid licenseId, CancellationToken ct) =>
+        _db.Licenses.WithReadCommittedLock().AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => l.SalesSyncMode)
+            .SingleAsync(ct);
 
     /// <summary>
     /// Banka kapısı (spec 2026-10-10 §4.6.7, §2.7; S3d planı Karar 3), yalnız <c>attach-shipment</c>: havale soruları bir
@@ -567,7 +696,7 @@ public sealed class SalesCommandService
     /// <summary>Beklenen sürümler: sipariş Id'si dolu ve tekil, sürüm ≥ 0, en çok <paramref name="max"/> (türün
     /// tavanı, <see cref="ISalesCommandHandler.MaxExpected"/>).</summary>
     private static bool TryReadExpected(
-        List<SalesCommandExpectedDto>? raw,
+        IReadOnlyList<SalesCommandExpectedDto>? raw,
         int max,
         out IReadOnlyList<SalesCommandExpected> expected,
         [NotNullWhen(false)] out string? error)
@@ -605,4 +734,14 @@ public sealed class SalesCommandService
 
     private static SalesCommandFailed Fail(int statusCode, string code, string detail) =>
         new(statusCode, code, detail, new Dictionary<string, object?>());
+
+    private static SalesCommandFailed UnknownKind() =>
+        Fail(StatusCodes.Status400BadRequest, CodeUnknownKind, "Bu sunucu bu komut türünü tanımıyor.");
+
+    private static SalesCommandFailed ModeOff() =>
+        Fail(StatusCodes.Status409Conflict, CodeModeOff,
+            "Satış senkronu bu lisansta kapalı; değişiklik yerel yoldan yapılır.");
+
+    private static SalesCommandFailed ClientUpdateRequired() =>
+        Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
 }
