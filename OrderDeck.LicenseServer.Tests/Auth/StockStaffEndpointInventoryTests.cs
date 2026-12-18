@@ -1,24 +1,21 @@
 using System.Linq;
 using System.Reflection;
+using System.Security.Claims;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Abstractions;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Routing;
 using OrderDeck.LicenseServer.Services.Auth;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Auth;
 
 /// <summary>
-/// Stok elemanına AÇIK uçların envanteri (Faz 1a).
-///
-/// Yalnız açık küme sabitleniyor, panelin tamamı değil: işaretlenmeyen bir uç
-/// zaten <b>kapalı</b> doğar (<see cref="StockStaffScopeFilter"/> varsayılan-kapalı),
-/// yani unutmanın bedeli güvenli tarafta kalır ve alarma gerek yoktur. Tehlike
-/// tek yönlü — <b>genişleme</b>. <c>[AllowStockStaff]</c> yazan biri bu testi
-/// kırar ve kararını buraya yazarak bilinçli olarak kaydetmek zorunda kalır.
-///
-/// Sınıf seviyesinde işaretleme yapı gereği imkânsız
-/// (<see cref="AllowStockStaffAttribute"/> yalnız <c>AttributeTargets.Method</c>),
-/// bu yüzden burada ayrıca aranmıyor — derleyici zaten geçirmiyor.
+/// Göçteki stok elemanının eylemleri (Faz 1a'nın 31 eylemi). Y08 eski stok işaretini ve kapısını kaldırdı: kapsam artık
+/// bölüm kurallarıyla verilir, eski liste bu kapsamın değişmediğini sabitler. Bütün panel eylemlerinin envanteri
+/// <see cref="PanelEndpointInventoryTests"/>'tedir.
 /// </summary>
 public class StockStaffEndpointInventoryTests
 {
@@ -27,7 +24,7 @@ public class StockStaffEndpointInventoryTests
     /// <summary>
     /// Spec (2026-08-07 stok sistemi): stok elemanı "ürün kartı açar, stok girer,
     /// etiket basar; müşteri, sipariş, ödeme ve ciro bilgilerini göremez".
-    /// Buraya bir satır eklemeden önce ucun bu cümleyi ihlal etmediğini doğrula.
+    /// Göçteki stok elemanı yalnız <c>catalog</c> + <c>stock</c> ile bu 31 eyleme girer; liste sabittir.
     /// </summary>
     private static readonly string[] ExpectedOpenEndpoints =
     [
@@ -87,7 +84,43 @@ public class StockStaffEndpointInventoryTests
         "PanelStockController.CreateFullCount",
     ];
 
-    private static string[] DiscoverOpenEndpoints() =>
+    /// <summary>
+    /// Y08: stok kapısı ve işareti kalktı, 31 eylem bölüm kurallarına taşındı (21 <c>catalog</c>, 7 <c>stock</c>, 3 ortak
+    /// okuma). Göçteki stok elemanı (<c>catalog</c> + <c>stock</c>) bölüm kurallı eylemlerden tam olarak bu 31'ine girer;
+    /// karar gerçek metadata ve gerçek filtreyle verilir. Ortak oturum kuralları (erişim, ekip, cihaz) bölüm kuralı değildir.
+    /// </summary>
+    [Fact]
+    public void StokGecisi_31EyleminTamami()
+    {
+        typeof(Program).Assembly.GetType("OrderDeck.LicenseServer.Services.Auth.AllowStockStaffAttribute")
+            .Should().BeNull("eski stok işareti kaldırıldı; tek kural kaynağı PanelAccess");
+        typeof(Program).Assembly.GetType("OrderDeck.LicenseServer.Services.Auth.StockStaffScopeFilter")
+            .Should().BeNull("eski stok kapısı kaldırıldı; genel kapı PanelAccessFilter");
+
+        var actions = PanelActions().Where(a => a.Rule.Audience is null).ToList();
+        string[] Reached(PanelSection mask) => actions
+            .Where(a => IsAllowed(a.Rule, mask))
+            .Select(a => a.Name)
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToArray();
+
+        ExpectedOpenEndpoints.Should().HaveCount(31, "özgün stok kapsamı 31 eylemdir");
+        Reached(PanelSection.Catalog | PanelSection.Stock).Should().BeEquivalentTo(ExpectedOpenEndpoints,
+            "göçteki stok elemanı eski 31 eyleme girer, fazlasına girmez");
+        actions.Where(a => a.Rule.AnyOf == PanelSection.Catalog).Should().HaveCount(21);
+        actions.Where(a => a.Rule.AnyOf == PanelSection.Stock).Should().HaveCount(7);
+        actions.Where(a => a.Rule.AnyOf == (PanelSection.Catalog | PanelSection.Stock)).Select(a => a.Name)
+            .Should().BeEquivalentTo(
+            [
+                "PanelProductsController.List", "PanelProductsController.Get", "PanelBroadcastCodesController.Get",
+            ]);
+        Reached(PanelSection.Catalog).Should().HaveCount(24, "21 katalog ve 3 ortak okuma");
+        Reached(PanelSection.Stock).Should().HaveCount(10, "7 stok ve 3 ortak okuma");
+        Reached(PanelSection.All & ~(PanelSection.Catalog | PanelSection.Stock))
+            .Should().NotIntersectWith(ExpectedOpenEndpoints, "katalog ve stok kapalıyken 31'in hiçbiri açılmaz");
+    }
+
+    private static List<(string Name, PanelAccessAttribute Rule)> PanelActions() =>
         typeof(Program).Assembly.GetTypes()
             .Where(t =>
                 t.IsClass
@@ -96,24 +129,28 @@ public class StockStaffEndpointInventoryTests
                 && typeof(ControllerBase).IsAssignableFrom(t))
             .SelectMany(t => t
                 .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
-                .Where(m =>
-                    !m.IsSpecialName
-                    && m.GetCustomAttribute<AllowStockStaffAttribute>(inherit: true) is not null)
-                .Select(m => $"{t.Name}.{m.Name}"))
-            .OrderBy(name => name, StringComparer.Ordinal)
-            .ToArray();
+                .Where(m => !m.IsSpecialName && m.GetCustomAttribute<PanelAccessAttribute>(inherit: false) is not null)
+                .Select(m => ($"{t.Name}.{m.Name}", m.GetCustomAttribute<PanelAccessAttribute>(inherit: false)!)))
+            .ToList();
 
-    [Fact]
-    public void Stock_staff_reaches_exactly_the_catalog_endpoints()
+    /// <summary>Gerçek filtrenin kararı; kutucuksuz lisanstaki eleman (sürüm şartı yok).</summary>
+    private static bool IsAllowed(PanelAccessAttribute rule, PanelSection mask)
     {
-        var open = DiscoverOpenEndpoints();
-
-        open.Should().BeEquivalentTo(
-            ExpectedOpenEndpoints,
-            "stok elemanına açık uç kümesi bilerek sabit tutuluyor. Bu test "
-          + "kırıldıysa: [AllowStockStaff] eklediysen, ucun spec'teki 'müşteri, "
-          + "sipariş, ödeme ve ciro bilgilerini göremez' kuralını ihlal "
-          + "etmediğini doğrula ve ExpectedOpenEndpoints listesine ekle; "
-          + "kaldırdıysan listeden çıkar");
+        var access = new PanelAccess(false, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), mask, SectionsEnabled: false);
+        var http = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+            [
+                new Claim(TenantClaims.PrincipalType, "operator"),
+                new Claim(TenantClaims.Sub, access.OperatorId.ToString()!),
+                new Claim(TenantClaims.OperatorId, access.OperatorId.ToString()!),
+                new Claim(TenantClaims.TenantCustomerId, access.CustomerId.ToString()),
+            ], "test")),
+        };
+        http.Request.Path = "/api/panel/probe";
+        http.Features.Set(access);
+        var descriptor = new ActionDescriptor { EndpointMetadata = [rule] };
+        return PanelAccessFilter.IsAllowed(
+            new AuthorizationFilterContext(new ActionContext(http, new RouteData(), descriptor), []));
     }
 }

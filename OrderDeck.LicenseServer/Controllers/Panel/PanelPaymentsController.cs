@@ -63,6 +63,7 @@ public sealed class PanelPaymentsController : ControllerBase
     /// Alıcı Ödemeli tab'ı status=approved&amp;directive=recipientpays kullanır.
     /// </summary>
     [HttpGet]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> List(
         [FromQuery] string? status,
         [FromQuery] string? directive,
@@ -115,6 +116,7 @@ public sealed class PanelPaymentsController : ControllerBase
     /// <param name="request">Aynı/Ayrı ödeme seçimi; gövdesiz istekte boş.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/approve")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Approve(Guid id,
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ReceiptApproveRequest? request, CancellationToken ct)
     {
@@ -136,6 +138,7 @@ public sealed class PanelPaymentsController : ControllerBase
     public sealed record RejectRequest(string? Reason);
 
     [HttpPost("{id:guid}/reject")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Reject(Guid id, [FromBody] RejectRequest req, CancellationToken ct)
         => DecisionResult(await _approvals.RejectAsync(id, User.GetTenantCustomerId(), req?.Reason, ct));
 

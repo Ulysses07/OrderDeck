@@ -79,6 +79,7 @@ public sealed class PanelWhatsAppAccountController : ControllerBase
         DateTimeOffset ConnectedAt);
 
     [HttpPost("embedded-signup")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Complete(
         [FromBody] EmbeddedSignupRequest req, CancellationToken ct)
     {
@@ -293,6 +294,7 @@ public sealed class PanelWhatsAppAccountController : ControllerBase
     }
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Get(CancellationToken ct)
     {
         if (OwnerOnly("Bağlı WhatsApp numarasını yalnız hesap sahibi görebilir.")
@@ -328,6 +330,7 @@ public sealed class PanelWhatsAppAccountController : ControllerBase
     /// Yerel kopma her hâlükârda oluyor, kalan iş yanıtta söyleniyor.</para>
     /// </summary>
     [HttpDelete]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Disconnect(CancellationToken ct)
     {
         if (OwnerOnly("WhatsApp numarasını yalnız hesap sahibi koparabilir.")
@@ -379,6 +382,7 @@ public sealed class PanelWhatsAppAccountController : ControllerBase
     /// <summary>Panelin FB JS SDK'yı açmak için ihtiyaç duyduğu genel değerler.
     /// App Secret BURAYA GİRMEZ — o değerle tenant token'ı üretilebiliyor.</summary>
     [HttpGet("signup-config")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public IActionResult GetSignupConfig()
     {
         if (OwnerOnly("WhatsApp bağlama ayarlarını yalnız hesap sahibi görebilir.")

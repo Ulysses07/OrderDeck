@@ -25,9 +25,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// <summary>
 /// Kargo adımı listesi ve sipariş seçme kartının aday ucu (<c>GET /api/panel/bank-transfers/shipping-steps?state=pending</c>,
 /// <c>GET …/shipping-steps/{stepId}/candidates</c>; banka havalesi spec'i 2026-10-10 §6, §2.7, §4.6.2 "Sipariş seçimi", §4.6.3; S3d
-/// planı Görev 10, Karar 10, 22, 24), InMemory. Liste bekleyen adımlardır (sayaçla tek ifade), üç hâlde de açıktır, stok personeline
-/// kapalıdır; öğe müşterinin kullanıcı adını taşır (silinmişte boş), ad ve mesaj metni hiçbir uçta dönmez. Aday ucu yalnız seçimli
-/// nedenli <c>NeedsDecision</c> adımda açıktır: kişinin bütün asıl kayıtlarının (ve kopyalarının) bağsız, iptalsiz, yedek olmayan,
+/// planı Görev 10, Karar 10, 22, 24), InMemory. Liste bekleyen adımlardır (sayaçla tek ifade), üç hâlde de açıktır, yalnız
+/// <c>payments</c> ister; aday ve karar yalnız sahibindir (Y08); öğe müşterinin kullanıcı adını taşır (silinmişte boş), ad ve
+/// mesaj metni hiçbir uçta dönmez. Aday ucu yalnız seçimli nedenli <c>NeedsDecision</c> adımda açıktır: kişinin bütün asıl kayıtlarının (ve kopyalarının) bağsız, iptalsiz, yedek olmayan,
 /// kaynağı ve yayını bilinen siparişleri, bütün yayınlardan; devredilmemiş yayının siparişi <c>live</c>, kayıtların işaretleri
 /// (<c>inRequest</c>, <c>unallocatedRequest</c>, <c>paidRequest</c>) ve <c>blocked</c> kişinin kayıtlarından ve ödemenin öbür
 /// adımlarından. Kararın ucu (<c>POST …/shipping-steps/{stepId}/decide</c>; Görev 11) burada yalnız teliyle, olayın aktörüyle, gövde
@@ -109,7 +109,8 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     /// <c>Waiting</c>, <c>Bound</c>, <c>Closed</c> ve nedensiz <c>Reverting</c> yok, başka kiracının adımı yok. Öğe sayısı sayacın
     /// <c>shippingPending</c>'ine eşit (tek ifade). Müşteri Onaylananlar'ınki gibi: Id, kullanıcı adı, platform; silinmiş müşteride
     /// kullanıcı adı boş; ad (FullName) yanıtta hiç geçmez. Liste ve aday ucu üç hâlde de açık (§2.7: <c>enabled</c>, <c>stopped</c>,
-    /// <c>off</c>); personel 200, stok personeli 403 <c>stock-staff-forbidden</c>. <c>state</c> yalnız <c>pending</c>, değilse ya da
+    /// <c>off</c>); listede personel 200, <c>payments</c>'ı olmayan stok personeli 403 <c>section-forbidden</c>; aday ucu yalnız sahibe
+    /// (Y08: personel de 403 <c>owner-only</c>). <c>state</c> yalnız <c>pending</c>, değilse ya da
     /// yoksa 400 <c>invalid-state</c>. Banka lisansı olmayan kiracıda liste boş, aday ucu 404.
     /// </summary>
     [Fact]
@@ -158,13 +159,15 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
 
         var staff = await OperatorClientAsync(kit.Client, OperatorRoles.Staff);
         (await ListAsync(staff)).Items.Select(i => i.Id).Should().Equal(expected, "personel listeyi okur (§16-1)");
-        (await staff.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK);
+        var staffCandidates = await staff.GetAsync($"{Route}/{asking}/candidates");
+        staffCandidates.StatusCode.Should().Be(HttpStatusCode.Forbidden, "aday yalnız sahibe (Y08)");
+        (await TitleAsync(staffCandidates)).Should().Be("owner-only");
         var stock = await OperatorClientAsync(kit.Client, OperatorRoles.Stock);
-        foreach (var url in new[] { PendingUrl, $"{Route}/{asking}/candidates" })
+        foreach (var (url, title) in new[] { (PendingUrl, "section-forbidden"), ($"{Route}/{asking}/candidates", "owner-only") })
         {
             var denied = await stock.GetAsync(url);
             denied.StatusCode.Should().Be(HttpStatusCode.Forbidden, url);
-            (await TitleAsync(denied)).Should().Be("stock-staff-forbidden", url);
+            (await TitleAsync(denied)).Should().Be(title, url);
         }
 
         (await kit.Client.GetAsync($"{Route}/{asking}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK, "enabled");
@@ -592,13 +595,53 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     }
 
     /// <summary>
+    /// Y08: <c>payments</c> kargo adımları listesini açar, aday ve kararı açmaz. Yalnız ödemeli eleman da dokuz bölümü açık eleman
+    /// da listeyi okur; geçerli adımın adayı ve kararı 403 <c>owner-only</c> alır. Adım, kargo dosyası ve karar olayı değişmez;
+    /// sahip aynı adayları okur ve karar verir.
+    /// </summary>
+    [Fact]
+    public async Task YalnizOdeme_KargoListesiVar_KararYok()
+    {
+        var kit = await BankKitAsync();
+        var customer = await CustomerAsync(kit, NewUsername());
+        var candidate = await StepAsync(kit, customer, PaymentShipmentStepState.NeedsDecision,
+            PaymentShipmentStepReason.OrderSetUnknown, DateTimeOffset.UtcNow.AddHours(-2));
+        var (step, file, _) = await DecideStepAsync(kit, customer);
+        var payments = await OperatorClientAsync(kit.Client, permissions: ["payments"]);
+        var full = await OperatorClientAsync(kit.Client, permissions: PanelSections.Keys(PanelSection.All));
+        var shipmentVersion = await kit.ReadDbAsync(db => db.Shipments.Where(s => s.Id == file).Select(s => s.Version).SingleAsync());
+
+        foreach (var (who, client) in new[] { ("payments", payments), ("511", full) })
+        {
+            (await ListAsync(client)).Items.Select(i => i.Id).Should().Contain([candidate, step], who);
+            var candidates = await client.GetAsync($"{Route}/{candidate}/candidates");
+            candidates.StatusCode.Should().Be(HttpStatusCode.Forbidden, who);
+            (await TitleAsync(candidates)).Should().Be("owner-only", who);
+            var decided = await PostDecideAsync(client, step,
+                new { decision = "hold", stepVersion = 0, shipmentVersion, requestId = Guid.NewGuid() }, userAgent: null);
+            decided.StatusCode.Should().Be(HttpStatusCode.Forbidden, who);
+            (await TitleAsync(decided)).Should().Be("owner-only", who);
+        }
+
+        var unchanged = await kit.ReadDbAsync(db => db.PaymentShipmentSteps.SingleAsync(s => s.Id == step));
+        (unchanged.State, unchanged.Version, unchanged.Decision).Should().Be((PaymentShipmentStepState.BoundNeedsDecision, 0, null));
+        (await kit.ReadDbAsync(db => db.Shipments.Where(s => s.Id == file).Select(s => s.Version).SingleAsync()))
+            .Should().Be(shipmentVersion, "kargo sürümü değişmez");
+        (await kit.ReadDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.StepId == step))).Should().BeFalse("karar olayı yok");
+
+        (await kit.Client.GetAsync($"{Route}/{candidate}/candidates")).StatusCode.Should().Be(HttpStatusCode.OK, "sahip okur");
+        (await PostDecideAsync(kit.Client, step,
+                new { decision = "hold", stepVersion = 0, shipmentVersion, requestId = Guid.NewGuid() }, userAgent: null))
+            .StatusCode.Should().Be(HttpStatusCode.OK, "sahip karar verir");
+    }
+
+    /// <summary>
     /// <c>decide</c>'ın teli ve yetkisi (§6, §4.6.2; S3d planı Görev 11, Karar 22, 27): yanıt alanları camelCase ve sırasıyla
     /// (<c>state</c>, <c>reason</c>, <c>stepVersion</c>, <c>stored</c>, <c>shipped</c>, <c>shipmentId</c>, <c>shipmentVersion</c>,
     /// <c>pool</c>, <c>customerKey</c>, <c>decision</c>, <c>difference</c>); hâl küçük harf, karar kebab, müşteri satırı adım anahtarı
-    /// biçiminde. Olay <c>ShipmentDecided</c>: aktör uçtan (<see cref="BankActor.From"/>: WPF User-Agent'lı sahip <c>Wpf</c>, personel
-    /// <c>Panel</c> ve Id'si), yanıtlanan neden <c>ReasonCode</c>'da enum adıyla; adım, ödeme ve istek kimliği dolu, hareket ve müşteri
+    /// biçiminde. Olay <c>ShipmentDecided</c>: aktör uçtan (<see cref="BankActor.From"/>: WPF User-Agent'lı sahip <c>Wpf</c>), yanıtlanan neden <c>ReasonCode</c>'da enum adıyla; adım, ödeme ve istek kimliği dolu, hareket ve müşteri
     /// boş. Gövdenin 400'leri adımdan önce (eksik <c>requestId</c>, bilinmeyen karar, sürümsüz sipariş); 409 metinleri (<c>stale</c>,
-    /// <c>mode-off</c>). Personel karar verir (§16-1), stok personeli 403 <c>stock-staff-forbidden</c>; banka lisansı olmayan kiracıda,
+    /// <c>mode-off</c>). Karar yalnız sahibe (Y08): personel ve stok personeli 403 <c>owner-only</c>, olay yazılmaz; banka lisansı olmayan kiracıda,
     /// başka kiracının adımında ve bilinmeyen adımda 404.
     /// </summary>
     [Fact]
@@ -637,17 +680,16 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
 
         var staff = await OperatorClientAsync(kit.Client, OperatorRoles.Staff);
         var (staffStep, _, _) = await DecideStepAsync(kit, customer);
-        (await PostDecideAsync(staff, staffStep, new { decision = "normal", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() },
-            userAgent: null)).StatusCode.Should().Be(HttpStatusCode.OK, "personel karar verir (§16-1)");
-        var byStaff = await kit.ReadDbAsync(db => db.BankDecisionEvents.AsNoTracking()
-            .SingleAsync(e => e.StepId == staffStep && e.Action == BankDecisionActions.ShipmentDecided));
-        (byStaff.ActorKind, byStaff.Surface).Should().Be((BankDecisionActorKind.Staff, BankDecisionSurface.Panel));
-        byStaff.OperatorId.Should().NotBeNull();
+        var byStaff = await PostDecideAsync(staff, staffStep,
+            new { decision = "normal", stepVersion = 0, shipmentVersion = 1, requestId = Guid.NewGuid() }, userAgent: null);
+        byStaff.StatusCode.Should().Be(HttpStatusCode.Forbidden, "karar yalnız sahibe (Y08)");
+        (await TitleAsync(byStaff)).Should().Be("owner-only");
+        (await kit.ReadDbAsync(db => db.BankDecisionEvents.AnyAsync(e => e.StepId == staffStep))).Should().BeFalse();
         var stock = await OperatorClientAsync(kit.Client, OperatorRoles.Stock);
         var denied = await PostDecideAsync(stock, staffStep, new { decision = "normal", stepVersion = 1, requestId = Guid.NewGuid() },
             userAgent: null);
         denied.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        (await TitleAsync(denied)).Should().Be("stock-staff-forbidden");
+        (await TitleAsync(denied)).Should().Be("owner-only");
 
         foreach (var (body, title) in new (object Body, string Title)[]
                  {
@@ -861,14 +903,19 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         return tx.Id;
     }
 
-    /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemci. Giriş bilgisi üretilir.</summary>
-    private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string role)
+    /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemci. Giriş bilgisi üretilir. Eleman göçteki gibi
+    /// rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
+    private Task<HttpClient> OperatorClientAsync(HttpClient owner, string role) =>
+        OperatorClientAsync(owner, OperatorPanelTestKit.MigratedPermissions(role), role);
+
+    private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string[] permissions, string role = OperatorRoles.Staff)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

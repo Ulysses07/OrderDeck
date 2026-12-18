@@ -66,6 +66,13 @@ public sealed class License
     /// <c>bank-questions</c> CLI'ı yazar (spec §2.7).</summary>
     public DateTimeOffset? BankQuestionsSince { get; set; }
 
+    /// <summary>
+    /// Eleman bölüm kutucuklarının bu lisansta açıldığı an: sahibin davette veya düzenlemede ilk geçerli
+    /// seçimi kaydettiği zaman. Doluysa lisansın bütün elemanları güncel panel ister. Göç maskeyi taşır ama bu
+    /// alanı boş bırakır; bir kez dolunca değişmez.
+    /// </summary>
+    public DateTimeOffset? OperatorSectionsEnabledAt { get; set; }
+
     // Protokolsüz satış isteği izi bu satırda DEĞİL, SalesLegacyTrace'te:
     // her UPDATE RowVersion'ı ilerletir ve izlenen License'ı kaydeden yollar
     // (payment-account, shopper-code) o çakışmayı yakalamıyor.

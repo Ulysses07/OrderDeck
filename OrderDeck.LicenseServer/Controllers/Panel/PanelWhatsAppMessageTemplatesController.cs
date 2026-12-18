@@ -20,9 +20,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// WABA kapsamlı DEĞİL. Kimliği doğrudan geçirseydik bir yayıncı, kimliğini
 /// bildiği başka bir yayıncının şablonunu düzenleyebilir ya da silebilirdi.</para>
 ///
-/// <para><b><c>[AllowStockStaff]</c> bilerek yok:</b> şablon oluşturmak marka
+/// <para><b>Yalnız <c>whatsapp</c> bölümü:</b> şablon oluşturmak marka
 /// adına mesaj yazmak demek ve reddedilen şablon WABA'nın kalite notunu
-/// düşürüyor. Stok elemanı bu bölümden dışarıda kalıyor.</para>
+/// düşürüyor. Bölümü olmayan eleman dışarıda kalıyor.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/whatsapp-message-templates")]
@@ -58,6 +58,7 @@ public sealed class PanelWhatsAppMessageTemplatesController : ControllerBase
         string? UnsupportedReason);
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         var (scope, error) = await ResolveScopeAsync(ct);
@@ -90,6 +91,7 @@ public sealed class PanelWhatsAppMessageTemplatesController : ControllerBase
     private const string Language = "tr";
 
     [HttpPost]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Create([FromBody] CreateRequest req, CancellationToken ct)
     {
         var name = (req.Name ?? "").Trim();
@@ -114,6 +116,7 @@ public sealed class PanelWhatsAppMessageTemplatesController : ControllerBase
     }
 
     [HttpPost("{id}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Update(string id, [FromBody] DraftRequest req, CancellationToken ct)
     {
         var draft = ToDraft(req);
@@ -140,6 +143,7 @@ public sealed class PanelWhatsAppMessageTemplatesController : ControllerBase
     }
 
     [HttpDelete("{id}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Delete(string id, CancellationToken ct)
     {
         var (scope, error) = await ResolveScopeAsync(ct);

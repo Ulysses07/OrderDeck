@@ -42,6 +42,7 @@ public sealed class PanelWhatsAppLabelsController : ControllerBase
     }
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -64,9 +65,11 @@ public sealed class PanelWhatsAppLabelsController : ControllerBase
     /// <para>Lisans çözmez: palet yayıncıya ait değil, kod sabiti.</para>
     /// </summary>
     [HttpGet("palette")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public IActionResult Palette() => Ok(WaLabelColors.Palette);
 
     [HttpPost]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Create([FromBody] LabelRequest req, CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -98,6 +101,7 @@ public sealed class PanelWhatsAppLabelsController : ControllerBase
     }
 
     [HttpPatch("{id:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Update(Guid id, [FromBody] LabelRequest req, CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -125,6 +129,7 @@ public sealed class PanelWhatsAppLabelsController : ControllerBase
     }
 
     [HttpDelete("{id:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);

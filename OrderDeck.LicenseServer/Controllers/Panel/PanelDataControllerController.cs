@@ -24,10 +24,12 @@ public sealed class PanelDataControllerController : ControllerBase
     public sealed record DataControllerResponse(DataControllerView? Profile);
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> GetAsync(CancellationToken ct)
         => Ok(new DataControllerResponse(await DataControllerProfiles.ReadAsync(_db, User.GetTenantCustomerId(), ct)));
 
     [HttpPut]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> PutAsync([FromBody] DataControllerInput input, CancellationToken ct)
     {
         if (User.IsOperator())

@@ -62,7 +62,7 @@ public sealed class PanelProductPhotoController : ControllerBase
         Guid Id, string ObjectKey, string ContentType, long SizeBytes,
         int? Width, int? Height, int SortOrder, string Url);
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("upload-url")]
     public async Task<IActionResult> CreateUploadUrl(
         Guid productId, [FromBody] UploadUrlRequest req, CancellationToken ct)
@@ -90,7 +90,7 @@ public sealed class PanelProductPhotoController : ControllerBase
         return Ok(new UploadUrlDto(objectKey, url));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost]
     public async Task<IActionResult> Attach(
         Guid productId, [FromBody] AttachRequest req, CancellationToken ct)
@@ -158,7 +158,7 @@ public sealed class PanelProductPhotoController : ControllerBase
             await ToDtoAsync(photo, ct));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpGet]
     public async Task<IActionResult> List(Guid productId, CancellationToken ct)
     {
@@ -184,7 +184,7 @@ public sealed class PanelProductPhotoController : ControllerBase
     /// kabul edilseydi listede olmayan fotoğrafın sırası belirsiz kalır ve kapak
     /// kullanıcının görmediği bir kurala göre değişirdi.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPut("order")]
     public async Task<IActionResult> Reorder(
         Guid productId, [FromBody] ReorderRequest req, CancellationToken ct)
@@ -219,7 +219,7 @@ public sealed class PanelProductPhotoController : ControllerBase
         return Ok(dtos);
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid productId, Guid id, CancellationToken ct)
     {

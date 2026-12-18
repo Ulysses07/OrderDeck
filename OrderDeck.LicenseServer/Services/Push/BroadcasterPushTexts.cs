@@ -1,6 +1,6 @@
 namespace OrderDeck.LicenseServer.Services.Push;
 
-/// <summary>Yayıncıya (tenant'ın bütün cihazlarına, <see cref="INotificationSender.SendToCustomerAsync"/>) giden bildirimlerden
+/// <summary>Yayıncıya (tenant'ın panel alıcılarına, <see cref="INotificationSender.SendToCustomerAsync"/>) giden bildirimlerden
 /// bu sınıftakilerin metinleri tek yerde: "Yeni dekont" (WPF senkronu ve uygulamadan yükleme) ve "Banka havalesi"
 /// (<c>BankTransferNotifier</c>: koşuda yeni doğan havale soruları). Gövde Google FCM'ye ve kilit ekranına gider: bu sınıftaki
 /// metinlere ödeyen adı, tutar ve uyarı kodu YAZILMAZ, yalnız sayı (KVKK planı karar 9; banka havalesi spec'i 2026-10-10 §6, §12).

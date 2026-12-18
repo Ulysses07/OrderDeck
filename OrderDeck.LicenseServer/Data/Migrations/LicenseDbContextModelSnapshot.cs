@@ -1827,6 +1827,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(40)
                         .HasColumnType("nvarchar(40)");
 
+                    b.Property<DateTimeOffset?>("OperatorSectionsEnabledAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("PaymentAccountHolder")
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
@@ -2145,12 +2148,18 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("nvarchar(16)");
 
+                    b.Property<int?>("SectionMask")
+                        .HasColumnType("int");
+
                     b.HasKey("Id");
 
                     b.HasIndex("LicenseId", "Email")
                         .IsUnique();
 
-                    b.ToTable("OperatorUsers");
+                    b.ToTable("OperatorUsers", t =>
+                        {
+                            t.HasCheckConstraint("CK_OperatorUsers_SectionMask", "[SectionMask] IS NULL OR ([SectionMask] >= 0 AND [SectionMask] <= 511)");
+                        });
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Order", b =>
@@ -3117,6 +3126,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("BindingId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
 
@@ -3131,6 +3143,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<DateTimeOffset>("LastSeenAt")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<Guid?>("OperatorId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<string>("Platform")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -3141,6 +3156,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(512)
                         .HasColumnType("nvarchar(512)");
 
+                    b.Property<bool?>("RegisteredAsOwner")
+                        .HasColumnType("bit");
+
                     b.HasKey("Id");
 
                     b.HasIndex("PushToken");
@@ -3148,7 +3166,14 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasIndex("CustomerId", "DeviceId")
                         .IsUnique();
 
-                    b.ToTable("PushDevices");
+                    b.HasIndex(new[] { "PushToken" }, "IX_PushDevices_PushToken_Bound")
+                        .IsUnique()
+                        .HasFilter("[RegisteredAsOwner] IS NOT NULL");
+
+                    b.ToTable("PushDevices", t =>
+                        {
+                            t.HasCheckConstraint("CK_PushDevices_Principal", "([RegisteredAsOwner] IS NULL AND [OperatorId] IS NULL AND [BindingId] IS NULL) OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 1 AND [OperatorId] IS NULL) OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 0 AND [OperatorId] IS NOT NULL)");
+                        });
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.RefreshToken", b =>

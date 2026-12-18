@@ -32,7 +32,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// tür, S3b öncesi kaynaksız dekont) tohumlanır. Yarışları <see cref="Services.Bank.ReceiptBankInteractionRelationalTests"/> (SQL Server)
 /// sınar. Tohumlar üretilir (kimlik, kullanıcı adı); "enabled" hâlini sınayan her test önce kapının gerçek hâlini iddia eder.
 /// </summary>
-public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiFactory>
+public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<PanelProbeApiFactory>
 {
     private const string Route = "/api/panel/payment-expectations";
     private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
@@ -43,16 +43,14 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
     private const string UseBankRevertDetail =
         "Bankadan onaylanmış ödemenin tahsisi yalnız havale onayının geri alınmasıyla geri alınır.";
 
-    private readonly ApiFactory _factory;
+    private readonly PanelProbeApiFactory _factory;
 
-    public PanelPaymentExpectationsControllerTests(ApiFactory factory) => _factory = factory;
+    public PanelPaymentExpectationsControllerTests(PanelProbeApiFactory factory) => _factory = factory;
 
-    /// <summary>Yalnız sahip (tasarım §6; S3b planı Karar 4, 17): personel 403 <c>owner-only</c> (panelin mevcut deseni; eylemin ilk
-    /// sınaması: <c>requestId</c>'siz personel isteği de 403), stok personeli 403 <c>stock-staff-forbidden</c> (uç
-    /// <c>[AllowStockStaff]</c> taşımaz). Sahibin <c>requestId</c> hataları 400 <c>invalid-request</c>: <c>requestId</c> yok ya da boş
-    /// Guid. Bağlanamayan gövde (Guid olmayan <c>requestId</c>) eyleme ulaşmaz: personel de <c>owner-only</c> değil,
-    /// <c>[ApiController]</c>'ın 400 <c>ValidationProblem</c>'ını alır (koruma). Reddedilen istek hiçbir şey yazmaz (tahsis, kayıt
-    /// jetonu, olay); sahip 200 alır.</summary>
+    /// <summary>Yalnız sahip (tasarım §6; S3b planı Karar 4, 17; Y08): personel ve stok personeli 403 <c>owner-only</c>, yerleşik ret
+    /// metniyle. Sahip kuralı gövde bağlamasından önce gelir: <c>requestId</c>'siz ve bağlanamayan (Guid olmayan <c>requestId</c>)
+    /// personel isteği de 403 alır. Sahibin <c>requestId</c> hataları 400 <c>invalid-request</c>: <c>requestId</c> yok ya da boş
+    /// Guid. Reddedilen istek hiçbir şey yazmaz (tahsis, kayıt jetonu, olay); sahip 200 alır.</summary>
     [Theory]
     [InlineData(null)]
     [InlineData(true)]
@@ -79,14 +77,11 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         denied.GetProperty("detail").GetString().Should().Be(OwnerOnlyDetail);
         await ExpectProblemAsync(await ReverseRawAsync(staff, allocation.Id, new { }), HttpStatusCode.Forbidden, "owner-only",
             "requestId'siz personel isteği: sahip sınaması requestId sınamasından önce");
-        var unbound = await ReverseRawAsync(staff, allocation.Id, new { requestId = "bozuk" });
-        var unboundJson = await unbound.Content.ReadAsStringAsync();
-        unbound.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"bağlanamayan gövde eyleme ulaşmaz: {unboundJson}");
-        using (var doc = JsonDocument.Parse(unboundJson))
-            doc.RootElement.TryGetProperty("errors", out _).Should().BeTrue(
-                $"personel de owner-only değil, [ApiController]'ın ValidationProblem'ını alır: {unboundJson}");
-        await ExpectProblemAsync(await ReverseRawAsync(stock, allocation.Id, ReverseBody()), HttpStatusCode.Forbidden,
-            "stock-staff-forbidden", "stok personeli");
+        var unbound = await ExpectProblemAsync(await ReverseRawAsync(staff, allocation.Id, new { requestId = "bozuk" }),
+            HttpStatusCode.Forbidden, "owner-only", "bağlanamayan gövde: sahip kuralı bağlamadan önce");
+        unbound.TryGetProperty("errors", out _).Should().BeFalse("personel bağlama hatası değil sahip reddi alır");
+        (await ExpectProblemAsync(await ReverseRawAsync(stock, allocation.Id, ReverseBody()), HttpStatusCode.Forbidden,
+            "owner-only", "stok personeli")).GetProperty("detail").GetString().Should().Be(OwnerOnlyDetail);
         if (matchingHeader == false)
         {
             (await ReverseRawAsync(tenant.Client, allocation.Id, ReverseBody())).StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -107,6 +102,82 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
         reversed.AllocationId.Should().Be(allocation.Id);
         (await AllocationAsync(allocation.Id)).ReversedAt.Should().Be(reversed.ReversedAt, "sahip geri alır");
+    }
+
+    /// <summary>
+    /// Y08: yetkisiz personel isteğinde banka başlığı sorgulanmaz. Doğru, yanlış ve eksik başlık; geçerli, bozuk Guid'li, boş,
+    /// bozuk JSON ve desteklenmeyen içerikli gövdeyle her istek 403 <c>owner-only</c> alır, banka lisans filtresine ve model
+    /// bağlamaya girmez (yetki kapısından sonraki ilk kaynak filtresine ulaşan istek yok), tahsis yazılmaz. Sahipte başlık doğru
+    /// ya da eksikken bağlanamayan gövde 400 <c>ValidationProblem</c>, <c>requestId</c>'siz gövde 400 <c>invalid-request</c>,
+    /// uygunsuz içerik 415; yanlış başlık bağlamadan önce 404.
+    /// </summary>
+    [Fact]
+    public async Task BankaBasligi_YetkisizkenSorgulanmaz()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul: dekont tahsisi bayrak açıkken yazılır");
+        var customer = await AddCustomerAsync(license);
+        var (record, _, allocation) = await ReceiptAllocationAsync(tenant, license, customer, 300m, DateTimeOffset.UtcNow.AddHours(-1));
+        var staff = await OperatorClientAsync(tenant.Client, OperatorRoles.Staff);
+        var bodies = new (string Name, string Body, string ContentType)[]
+        {
+            ("geçerli", $"{{\"requestId\":\"{Guid.NewGuid()}\"}}", "application/json"),
+            ("bozuk Guid", "{\"requestId\":\"bozuk\"}", "application/json"),
+            ("boş", "", "application/json"),
+            ("bozuk JSON", "{", "application/json"),
+            ("desteklenmeyen içerik", "{}", "text/plain"),
+        };
+        var headers = new (string Name, Guid? Value)[] { ("doğru", license), ("yanlış", Guid.NewGuid()), ("eksik", null) };
+
+        _factory.Probe.Reset();
+        foreach (var (headerName, header) in headers)
+        foreach (var (bodyName, body, contentType) in bodies)
+        {
+            var problem = await ExpectProblemAsync(await SendReverseAsync(staff, allocation.Id, body, contentType, header),
+                HttpStatusCode.Forbidden, "owner-only", $"personel · {headerName} başlık · {bodyName}");
+            problem.GetProperty("detail").GetString().Should().Be(OwnerOnlyDetail);
+        }
+        _factory.Probe.Snapshot().Should().BeEmpty("banka okuyucusu ve model bağlama çağrılmaz");
+        (await AllocationAsync(allocation.Id)).ReversedAt.Should().BeNull("yazma yok");
+        (await VersionAsync(record)).Should().Be(2, "kapsam jetonu artmaz");
+        (await ReversalEventsAsync(license)).Should().BeEmpty("olay yok");
+
+        // Sahip: aynı isteklerde mevcut sıra.
+        foreach (var (headerName, header) in headers)
+        {
+            var wrong = headerName == "yanlış";
+            foreach (var (bodyName, body, contentType) in bodies.Where(b => b.Name != "geçerli"))
+            {
+                var resp = await SendReverseAsync(tenant.Client, allocation.Id, body, contentType, header);
+                var json = await resp.Content.ReadAsStringAsync();
+                var because = $"sahip · {headerName} başlık · {bodyName}: {json}";
+                if (wrong) resp.StatusCode.Should().Be(HttpStatusCode.NotFound, because);
+                else if (contentType != "application/json")
+                    resp.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType, because);
+                else
+                {
+                    resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, because);
+                    using var doc = JsonDocument.Parse(json);
+                    doc.RootElement.TryGetProperty("errors", out _).Should().BeTrue($"ValidationProblem · {because}");
+                }
+            }
+            var missingId = await SendReverseAsync(tenant.Client, allocation.Id, "{}", "application/json", header);
+            if (wrong) missingId.StatusCode.Should().Be(HttpStatusCode.NotFound, "yanlış başlık bağlamadan önce");
+            else await ExpectProblemAsync(missingId, HttpStatusCode.BadRequest, "invalid-request", $"sahip · {headerName}");
+        }
+        (await AllocationAsync(allocation.Id)).ReversedAt.Should().BeNull("sahibin hatalı istekleri de yazmaz");
+    }
+
+    private static async Task<HttpResponseMessage> SendReverseAsync(HttpClient client, Guid allocationId, string body,
+        string contentType, Guid? bankLicense)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{Route}/allocations/{allocationId}/reverse")
+        {
+            Content = new StringContent(body, Encoding.UTF8, contentType),
+        };
+        if (bankLicense is { } id) request.Headers.Add(BankLicenseHeader, id.ToString());
+        return await client.SendAsync(request);
     }
 
     [Theory]
@@ -433,14 +504,17 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         return new Tenant(client, customerId);
     }
 
-    /// <summary>Kiracının verilen roldeki operatörünü açar, jetonunu taşıyan istemciyi döner. Giriş bilgisi üretilir.</summary>
+    /// <summary>Kiracının verilen roldeki operatörünü açar, jetonunu taşıyan istemciyi döner. Giriş bilgisi üretilir. Eleman
+    /// göçteki gibi rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        var permissions = OperatorPanelTestKit.MigratedPermissions(role);
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

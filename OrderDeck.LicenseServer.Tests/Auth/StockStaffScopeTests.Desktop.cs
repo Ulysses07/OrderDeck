@@ -132,6 +132,9 @@ public partial class StockStaffScopeTests
         using var legacy = WithModifiedClaims(login.Token, p => p.Remove(TenantClaims.OperatorRole));
         using var stock = await OperatorClientAsync(owner, OperatorRoles.Stock);
         using var anonymous = _factory.CreateClient();
+        // Y08: dokuz bölümü açık eleman ve rolsüz eski jeton da masaüstü uçlarına giremez.
+        (await kit.ReadDbAsync(db => db.OperatorUsers.Where(o => o.Id == login.OperatorId).Select(o => o.SectionMask)
+            .SingleAsync())).Should().Be((int)PanelSection.All);
         var replicaId = kit.ReplicaId;
         // İki değişiklik akışı MIN_ACTIVE_ROWVERSION() kullanır. InMemory'de
         // sahibin bilinmeyen lisans için SQL'e varmadan aldığı 404'ü sına.
@@ -195,7 +198,8 @@ public partial class StockStaffScopeTests
             .Concat(LicenseKeyActions.Select(a => $"POST api/v1/licenses/{a.Path}"));
         actual.Should().BeEquivalentTo(expected);
         var actions = endpoints.Select(e => e.Metadata.GetRequiredMetadata<ControllerActionDescriptor>().MethodInfo);
-        actions.Should().NotContain(method => method.IsDefined(typeof(AllowStockStaffAttribute), true));
+        actions.Should().NotContain(method => method.IsDefined(typeof(PanelAccessAttribute), true),
+            "masaüstü uçlarının hiçbiri panel kuralıyla operatöre açılmaz");
 
         using var checks = new AssertionScope();
         var licenseKey = await kit.ReadDbAsync(db => db.Licenses.Where(l => l.Id == kit.LicenseId)
@@ -237,10 +241,12 @@ public partial class StockStaffScopeTests
             await CheckAsync(owner, OperatorRoles.Owner, test.LicenseId ?? kit.LicenseId, test.OwnerStatus);
             await CheckAsync(staff, OperatorRoles.Staff, kit.LicenseId, HttpStatusCode.Forbidden);
             await CheckAsync(stock, OperatorRoles.Stock, kit.LicenseId, HttpStatusCode.Forbidden);
+            await CheckAsync(legacy, "rolsüz", kit.LicenseId, HttpStatusCode.Forbidden);
             if (test.LicenseId is { } other)
             {
                 await CheckAsync(staff, OperatorRoles.Staff, other, HttpStatusCode.Forbidden);
                 await CheckAsync(stock, OperatorRoles.Stock, other, HttpStatusCode.Forbidden);
+                await CheckAsync(legacy, "rolsüz", other, HttpStatusCode.Forbidden);
             }
         }
     }

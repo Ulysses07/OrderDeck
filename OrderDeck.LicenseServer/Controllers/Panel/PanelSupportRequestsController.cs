@@ -52,6 +52,7 @@ public sealed class PanelSupportRequestsController : ControllerBase
     // ── GET — bekleyen + son N tamamlanan ──────────────────────────────────
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> List(
         [FromQuery] bool includeResolved = false,
         [FromQuery] int take = 50,
@@ -88,6 +89,7 @@ public sealed class PanelSupportRequestsController : ControllerBase
     public sealed record IssueTempPasswordResponse(string? TempPassword, string Status);
 
     [HttpPost("{id:guid}/issue-temp-password")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> IssueTempPassword(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();

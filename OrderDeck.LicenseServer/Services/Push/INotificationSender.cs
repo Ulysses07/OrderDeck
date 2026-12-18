@@ -12,13 +12,16 @@ namespace OrderDeck.LicenseServer.Services.Push;
 public interface INotificationSender
 {
     /// <summary>
-    /// Belirli bir customer'ın tüm kayıtlı device'larına push gönderir.
-    /// Stale token'lar (FCM 404 / APNS BadDeviceToken) sessizce drop edilir.
+    /// Belirli bir customer'ın panel cihazlarına push gönderir. Alıcılar her gönderimde
+    /// <see cref="PanelPushAudience.For"/> ile seçilir (Y19): etkin bağ, sahip her olayı, eleman yalnız geçerli bağla,
+    /// olayın iş lisansı hesabınsa ve olayın bölümü (<c>type</c>) açıksa alır. Her iletinin verisine alıcı cihaz
+    /// bağından eklenir. Stale token'lar (FCM 404 / APNS BadDeviceToken) sessizce drop edilir.
     /// </summary>
     /// <param name="customerId">Hedef Customer.Id (License sahibinin Guid'i).</param>
     /// <param name="title">Bildirim başlığı (kısa, &lt;= 50 char).</param>
     /// <param name="body">Bildirim gövdesi (&lt;= 200 char).</param>
-    /// <param name="data">Optional click payload — örn. {"type":"payment","id":"..."}.</param>
+    /// <param name="data">Olay verisi — <c>type</c> ve <c>licenseId</c> alıcı seçimini belirler, örn.
+    /// {"type":"payment","licenseId":"..."}. Alıcı anahtarları buradan alınmaz.</param>
     Task SendToCustomerAsync(
         Guid customerId,
         string title,

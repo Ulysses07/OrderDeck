@@ -18,6 +18,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// LicenseServer'ın kendi Customer (Customers tablosu) entity'siyle
 /// karıştırmamak gerek — bu endpoint license-customer auth altında çalışır,
 /// ama "müşteri" terimini WPF'in alıcı müşterisi olarak kullanır.
+///
+/// <para><b>Bölüm sınırı (Y13):</b> liste ve kart <c>customers</c> ister. Kartın son siparişleri, aktif kargoları ve
+/// kargo sayacı <c>orders</c> da açıksa hesaplanır; kapalıysa sorgu çalışmaz, diziler boş, sayaç null döner.
+/// Müşterinin kendi özeti (sipariş sayısı, ciro, tarihler, bakiye bağı) bölümden bağımsız kalır. Kapsam X ile aynı:
+/// hesabın bütün lisansları, kopya Id'si kendi lisansında asıl kayda çözülür.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -40,7 +45,8 @@ public sealed class PanelCustomersController : ControllerBase
         string Platform,
         int OrderCount,
         decimal TotalRevenue,
-        int ActiveShipmentCount,
+        // Y13: yalnız orders da açıksa sayılır; kapalıysa null (sahte sıfır değil).
+        int? ActiveShipmentCount,
         DateTimeOffset FirstOrderAt,
         DateTimeOffset LastOrderAt,
         List<CustomerRecentOrderDto> RecentOrders,
@@ -97,6 +103,7 @@ public sealed class PanelCustomersController : ControllerBase
         string Platform);
 
     [HttpGet]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> List(
         [FromQuery] string? cursor,
         [FromQuery] string? sort,
@@ -406,9 +413,13 @@ public sealed class PanelCustomersController : ControllerBase
     }
 
     [HttpGet("{customerId}")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Get(string customerId, CancellationToken ct)
     {
         var authCustomerId = User.GetTenantCustomerId();
+
+        // Bu istekte veritabanından okunan erişim; okunamadıysa sipariş ve kargo kapalı.
+        var showOrders = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Orders) == true;
 
         // Tenant filter: customer's licenses (1+).
         var licenseIds = await _db.Licenses
@@ -454,7 +465,7 @@ public sealed class PanelCustomersController : ControllerBase
                 proj.Platform,
                 OrderCount: 0,
                 TotalRevenue: 0m,
-                ActiveShipmentCount: 0,
+                ActiveShipmentCount: showOrders ? 0 : null,
                 FirstOrderAt: proj.UpdatedAt,
                 LastOrderAt: proj.UpdatedAt,
                 RecentOrders: new List<CustomerRecentOrderDto>(),
@@ -493,37 +504,41 @@ public sealed class PanelCustomersController : ControllerBase
             })
             .FirstAsync(ct);
 
-        // Son 20 sipariş (tüm satırlar — UI iptal/kargo badge'lerini gösterir).
-        var recent = await ordersQuery
-            .OrderByDescending(o => o.AddedAt)
-            .Take(20)
-            .Select(o => new CustomerRecentOrderDto(
-                o.Id,
-                o.SessionId,
-                o.Session != null ? o.Session.Title : null,
-                o.MessageText,
-                o.Code,
-                o.Price,
-                o.AddedAt,
-                o.PrintedAt,
-                o.CancelledAt,
-                o.IsShippingFee))
-            .ToListAsync(ct);
+        // Son 20 sipariş (tüm satırlar — UI iptal/kargo badge'lerini gösterir). Yalnız orders açıksa.
+        var recent = showOrders
+            ? await ordersQuery
+                .OrderByDescending(o => o.AddedAt)
+                .Take(20)
+                .Select(o => new CustomerRecentOrderDto(
+                    o.Id,
+                    o.SessionId,
+                    o.Session != null ? o.Session.Title : null,
+                    o.MessageText,
+                    o.Code,
+                    o.Price,
+                    o.AddedAt,
+                    o.PrintedAt,
+                    o.CancelledAt,
+                    o.IsShippingFee))
+                .ToListAsync(ct)
+            : new List<CustomerRecentOrderDto>();
 
-        // Aktif kargo dosyaları (held + recipientpays).
-        var activeShipments = await _db.Shipments
-            .Where(s => licenseIds.Contains(s.LicenseId)
-                && s.CustomerId == customerId
-                && (s.Status == Domain.ShipmentStatus.Held
-                    || s.Status == Domain.ShipmentStatus.RecipientPays))
-            .OrderByDescending(s => s.CreatedAt)
-            .Select(s => new CustomerShipmentDto(
-                s.Id,
-                s.Status.ToString().ToLowerInvariant(),
-                s.CumulativeAmount,
-                s.CreatedAt,
-                s.HeldAt))
-            .ToListAsync(ct);
+        // Aktif kargo dosyaları (held + recipientpays). Yalnız orders açıksa.
+        var activeShipments = showOrders
+            ? await _db.Shipments
+                .Where(s => licenseIds.Contains(s.LicenseId)
+                    && s.CustomerId == customerId
+                    && (s.Status == Domain.ShipmentStatus.Held
+                        || s.Status == Domain.ShipmentStatus.RecipientPays))
+                .OrderByDescending(s => s.CreatedAt)
+                .Select(s => new CustomerShipmentDto(
+                    s.Id,
+                    s.Status.ToString().ToLowerInvariant(),
+                    s.CumulativeAmount,
+                    s.CreatedAt,
+                    s.HeldAt))
+                .ToListAsync(ct)
+            : new List<CustomerShipmentDto>();
 
         // WpfCustomerProjection Id'si — bakiye uçlarının anahtarı. Sipariş
         // müşteri Id'si yukarıda asıl kayda ÇÖZÜLDÜ; projeksiyon o Id'yle
@@ -559,7 +574,7 @@ public sealed class PanelCustomersController : ControllerBase
             identity.Platform,
             stats?.Count ?? 0,
             stats?.Total ?? 0m,
-            activeShipments.Count,
+            showOrders ? activeShipments.Count : null,
             firstLast.First,
             firstLast.Last,
             recent,

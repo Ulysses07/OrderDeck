@@ -5,6 +5,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -810,5 +812,191 @@ public class PanelBroadcastPostsControllerTests : IClassFixture<ApiFactory>
         fetched.DeletedAt.Should().NotBeNull();
 
         (await _factory.BroadcastMedia.HeadAsync(objectKey)).Should().BeNull();
+    }
+
+    // ---- Y17: hesap listesi, ilk etkin lisans ve tekil kaydın lisansı ----
+
+    /// <summary>
+    /// Eleman L2'ye bağlı, hesabın ilk etkin lisansı L1; yalnız <c>announcements</c> açık. X'teki gibi liste hesap
+    /// geneli (L1 + L2), tekil okuma, medya imzası ve sabitleme duyurunun kendi lisansında kalır: L1 sabit sınırında
+    /// iken L2 duyurusu sabitlenir, L1'inki 409 alır. Yükleme adresi ve yeni duyuru ilk etkin lisansa (L1) gider,
+    /// bildirim yalnız L1'in alıcılarına çıkar. Başka lisansın veya yabancı hesabın nesne öneki 400, yabancı hesabın
+    /// duyurusu her işlemde 404 alır.
+    /// </summary>
+    [Fact]
+    public async Task Duyuru_HesapListesiVeIlkEtkinLisans()
+    {
+        await using var factory = new OperatorPanelApiFactory();
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+
+        // Davet anında tek etkin lisans L2: eleman ona bağlanır. L1 sonra eklenir ama veriliş sırası daha eski.
+        var l2 = await PanelMediaAccessTests.AddLicenseAsync(factory, customerId, now.AddDays(-1));
+        var member = await PanelMediaAccessTests.InviteAsync(factory, owner, PanelSection.Announcements);
+        var l1 = await PanelMediaAccessTests.AddLicenseAsync(factory, customerId, now.AddDays(-2));
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.OperatorUsers.Where(o => o.Id == member.Id).Select(o => o.LicenseId).SingleAsync())
+                .Should().Be(l2, "davet o anki ilk etkin lisansa bağlar");
+        }
+        var (_, foreignCustomer, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var lf = await PanelMediaAccessTests.AddLicenseAsync(factory, foreignCustomer, now.AddDays(-3));
+
+        var p1 = await SeedPhotoPostAsync(factory, l1, pinned: false);
+        var p2 = await SeedPhotoPostAsync(factory, l2, pinned: false);
+        var pf = await SeedPhotoPostAsync(factory, lf, pinned: false);
+        var l1Pinned = new List<Guid>();
+        for (var i = 0; i < 5; i++) l1Pinned.Add((await SeedPhotoPostAsync(factory, l1, pinned: true)).Id);
+        var s1 = await SeedLinkedShopperAsync(factory, l1);
+        await SeedLinkedShopperAsync(factory, l2);
+        await SeedLinkedShopperAsync(factory, lf);
+        var c = member.Client;
+
+        // 1) Liste hesap geneli: L1 ve L2, yabancı yok.
+        var list = await PanelMediaAccessTests.ReadAsync<System.Text.Json.JsonElement>(
+            await c.GetAsync("/api/panel/posts?limit=100"));
+        list.GetProperty("posts").EnumerateArray().Select(p => p.GetProperty("id").GetGuid())
+            .Should().BeEquivalentTo(l1Pinned.Append(p1.Id).Append(p2.Id));
+
+        // 2) Tekil okuma ve medya imzası duyurunun kendi lisansında.
+        (await c.GetAsync($"/api/panel/posts/{p2.Id}")).StatusCode.Should().Be(HttpStatusCode.OK);
+        foreach (var post in new[] { p1, p2 })
+        {
+            var url = await PanelMediaAccessTests.ReadAsync<System.Text.Json.JsonElement>(
+                await c.GetAsync($"/api/panel/posts/{post.Id}/media-url"));
+            url.GetProperty("url").GetString().Should().Be($"https://stub.local/{post.Key}?get=1");
+        }
+
+        // 3) Sabitleme sınırı duyurunun lisansında sayılır: L1 dolu, L2 boş.
+        using (var pin = await c.PostAsync($"/api/panel/posts/{p2.Id}/pin", null))
+            pin.StatusCode.Should().Be(HttpStatusCode.OK, await pin.Content.ReadAsStringAsync());
+        using (var pin = await c.PostAsync($"/api/panel/posts/{p1.Id}/pin", null))
+        {
+            pin.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await ReadTitleAsync(pin)).Should().Be("pin-limit-exceeded");
+        }
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var pinned = await db.BroadcastPosts.AsNoTracking().Where(p => p.IsPinned).ToListAsync();
+            pinned.Select(p => p.Id).Should().BeEquivalentTo(l1Pinned.Append(p2.Id));
+        }
+        using (var unpin = await c.DeleteAsync($"/api/panel/posts/{p2.Id}/pin"))
+            unpin.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        // 4) Yükleme ve yeni duyuru ilk etkin lisansta (L1); bildirim yalnız L1'in alıcısına.
+        var upload = await PanelMediaAccessTests.ReadAsync<System.Text.Json.JsonElement>(await c.PostAsJsonAsync(
+            "/api/panel/posts/upload-url", new { type = "photo", sizeBytes = 1024, contentType = "image/jpeg" }));
+        var key = upload.GetProperty("objectKey").GetString()!;
+        key.Should().StartWith(BroadcastMediaKeys.PostPrefix(l1));
+        factory.BroadcastMedia.UploadCalls.Select(u => u.Key).Should().Equal(key);
+        factory.BroadcastMedia.Seed(key, 1024, "image/jpeg");
+        factory.Push.Clear();
+
+        Guid createdId;
+        using (var created = await c.PostAsJsonAsync("/api/panel/posts", PhotoPostBody(key)))
+        {
+            created.StatusCode.Should().Be(HttpStatusCode.Created, await created.Content.ReadAsStringAsync());
+            createdId = (await created.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>())
+                .GetProperty("id").GetGuid();
+        }
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.BroadcastPosts.AsNoTracking().SingleAsync(p => p.Id == createdId)).LicenseId.Should().Be(l1);
+        }
+        var sent = factory.Push.SentToShoppers.Should().ContainSingle().Which;
+        sent.ShopperIds.Should().Equal(s1);
+        sent.Data!["licenseId"].Should().Be(l1.ToString());
+
+        // 5) Başka lisansın ya da yabancı hesabın öneki: nesne kovada olsa da 400, satır ve bildirim yok.
+        factory.Push.Clear();
+        foreach (var other in new[] { l2, lf })
+        {
+            var otherKey = BroadcastMediaKeys.PostKey(other, Guid.NewGuid());
+            factory.BroadcastMedia.Seed(otherKey, 1024, "image/jpeg");
+            using var bad = await c.PostAsJsonAsync("/api/panel/posts", PhotoPostBody(otherKey));
+            bad.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await ReadTitleAsync(bad)).Should().Be("invalid-object-key");
+        }
+        factory.Push.SentToShoppers.Should().BeEmpty();
+
+        // 6) Yabancı hesabın duyurusu: okuma, imza, düzenleme, sabitleme ve silme 404; kayıt değişmez.
+        foreach (var send in new Func<Task<HttpResponseMessage>>[]
+                 {
+                     () => c.GetAsync($"/api/panel/posts/{pf.Id}"),
+                     () => c.GetAsync($"/api/panel/posts/{pf.Id}/media-url"),
+                     () => c.PutAsJsonAsync($"/api/panel/posts/{pf.Id}", new { textBody = "Değişti" }),
+                     () => c.PostAsync($"/api/panel/posts/{pf.Id}/pin", null),
+                     () => c.DeleteAsync($"/api/panel/posts/{pf.Id}/pin"),
+                     () => c.DeleteAsync($"/api/panel/posts/{pf.Id}"),
+                 })
+        {
+            using var resp = await send();
+            resp.StatusCode.Should().Be(HttpStatusCode.NotFound,
+                $"{resp.RequestMessage?.Method} {resp.RequestMessage?.RequestUri}");
+        }
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var foreign = await db.BroadcastPosts.AsNoTracking().SingleAsync(p => p.Id == pf.Id);
+            foreign.DeletedAt.Should().BeNull();
+            foreign.IsPinned.Should().BeFalse();
+            foreign.TextBody.Should().BeNull();
+            (await db.BroadcastPosts.CountAsync(p => p.LicenseId == l2)).Should().Be(1, "L2'ye yeni duyuru yazılmaz");
+        }
+        factory.BroadcastMedia.Contains(pf.Key).Should().BeTrue("yabancı medya silinmez");
+    }
+
+    private sealed record SeededPost(Guid Id, string Key);
+
+    private static object PhotoPostBody(string objectKey) => new
+    {
+        type = "photo",
+        textBody = (string?)null,
+        media = new { objectKey, contentType = "image/jpeg", sizeBytes = 1024, durationSec = (int?)null, width = 800, height = 600 },
+    };
+
+    private static async Task<SeededPost> SeedPhotoPostAsync(ApiFactory factory, Guid licenseId, bool pinned)
+    {
+        var id = Guid.NewGuid();
+        var key = BroadcastMediaKeys.PostKey(licenseId, id);
+        factory.BroadcastMedia.Seed(key, 1024, "image/jpeg");
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.BroadcastPosts.Add(new BroadcastPost
+        {
+            Id = id, LicenseId = licenseId, Type = BroadcastPostType.Photo,
+            MediaObjectKey = key, MediaContentType = "image/jpeg", MediaSizeBytes = 1024,
+            MediaWidth = 800, MediaHeight = 600,
+            CreatedAt = DateTimeOffset.UtcNow,
+            ExpiresAt = pinned ? new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.Zero) : DateTimeOffset.UtcNow.AddDays(30),
+            IsPinned = pinned,
+        });
+        await db.SaveChangesAsync();
+        return new SeededPost(id, key);
+    }
+
+    /// <summary>Lisansa bağlı, duyuru bildirimi açık alıcı.</summary>
+    private static async Task<Guid> SeedLinkedShopperAsync(ApiFactory factory, Guid licenseId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var shopperId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        db.Shoppers.Add(new OrderDeck.LicenseServer.Domain.Shopper
+        {
+            Id = shopperId, FullName = $"Alıcı {shopperId.ToString("N")[..6]}", Phone = TestPhone.NewE164(),
+            PasswordHash = $"h-{Guid.NewGuid():N}", Address = "Adres", CreatedAt = now, UpdatedAt = now,
+            NotificationsEnabledBroadcast = true,
+        });
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopperId, LicenseId = licenseId, Platform = "youtube",
+            Username = $"u{shopperId.ToString("N")[..6]}", JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return shopperId;
     }
 }

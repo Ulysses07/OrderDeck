@@ -53,7 +53,7 @@ public sealed class PanelNetgsmAccountSaveTests : IDisposable
         }
     }
 
-    private sealed class NetgsmApiFactory : ApiFactory
+    private sealed class NetgsmApiFactory : OperatorPanelApiFactory
     {
         public StubIysClient Iys { get; } = new();
 

@@ -118,7 +118,7 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
         var denied = await RevertRawAsync(stock.Client, probe.Id, RevertBody("other", 2));
         denied.StatusCode.Should().Be(HttpStatusCode.Forbidden, hal);
-        (await TitleAsync(denied)).Should().Be("stock-staff-forbidden", hal);
+        (await TitleAsync(denied)).Should().Be("section-forbidden", hal);
         (await RowAsync(probe.Id)).Should().BeEquivalentTo(probeBefore, o => o.Excluding(m => m.BankTransaction),
             "reddedilen istek yazmaz");
         (await EventsAsync(probe.Id)).Select(e => e.Action).Should().Equal(BankDecisionActions.Confirmed);
@@ -1452,14 +1452,16 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
     }
 
     /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemciyi ve operatör Id'sini döner. Giriş bilgisi
-    /// üretilir.</summary>
+    /// üretilir. Eleman göçteki gibi rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<(HttpClient Client, Guid OperatorId)> OperatorClientAsync(HttpClient owner, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        var permissions = OperatorPanelTestKit.MigratedPermissions(role);
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

@@ -24,22 +24,29 @@ namespace OrderDeck.LicenseServer.Services.Push;
 /// FirebaseApp init bir kez yapılır (singleton), DI üzerinden FirebaseMessaging
 /// instance'ı paylaşılır. Program.cs sırasında FCM provider seçilirse init
 /// çalıştırılır; service account JSON path'i bulunamazsa boot başarısız olur.
+///
+/// <para><b>Panel alıcıları (Y19).</b> Yayıncı bildiriminin cihazları her gönderimde
+/// <see cref="PanelPushAudience.For"/> ile o anki veritabanından seçilir: etkin bağ, hesap, elemanın geçerli bağı,
+/// olayın iş lisansı ve olayın gerektirdiği bölüm. İleti ancak bu seçimden sonra hazırlanır; seçilmeyen adrese
+/// başlık, gövde veya veri içeren ileti oluşmaz. Her iletinin verisine alıcı, olay verisinden değil cihaz bağından
+/// yazılır (<see cref="PanelPushAudience.RecipientCustomerKey"/>, elemanda
+/// <see cref="PanelPushAudience.RecipientOperatorKey"/>). Dış çağrı <see cref="IFcmBatchTransport"/>'tadır.</para>
 /// </summary>
 public sealed class FcmNotificationSender : INotificationSender
 {
     private const string AppName = "orderdeck-fcm";
 
     private readonly LicenseDbContext _db;
-    private readonly FirebaseMessaging _messaging;
+    private readonly IFcmBatchTransport _transport;
     private readonly ILogger<FcmNotificationSender> _log;
 
     public FcmNotificationSender(
         LicenseDbContext db,
-        FirebaseMessaging messaging,
+        IFcmBatchTransport transport,
         ILogger<FcmNotificationSender> log)
     {
         _db = db;
-        _messaging = messaging;
+        _transport = transport;
         _log = log;
     }
 
@@ -50,9 +57,11 @@ public sealed class FcmNotificationSender : INotificationSender
         IReadOnlyDictionary<string, string>? data = null,
         CancellationToken ct = default)
     {
-        var devices = await _db.PushDevices
-            .Where(d => d.CustomerId == customerId)
-            .Select(d => new { d.Id, d.PushToken, d.Platform })
+        // Bağ alanları da okunur: eski adres temizliği yalnız bu bağla tam eşleşen satırı siler.
+        var devices = await PanelPushAudience.For(_db, customerId, data, DateTimeOffset.UtcNow)
+            .AsNoTracking()
+            .Select(d => new Recipient(
+                d.Id, d.CustomerId, d.PushToken, d.RegisteredAsOwner, d.OperatorId, d.BindingId))
             .ToListAsync(ct);
 
         if (devices.Count == 0)
@@ -69,7 +78,7 @@ public sealed class FcmNotificationSender : INotificationSender
                 Title = title,
                 Body = body
             },
-            Data = data?.ToDictionary(kv => kv.Key, kv => kv.Value),
+            Data = RecipientData(data, d),
             Android = new AndroidConfig
             {
                 Priority = Priority.High,
@@ -89,10 +98,10 @@ public sealed class FcmNotificationSender : INotificationSender
             }
         }).ToList();
 
-        BatchResponse? response;
+        IReadOnlyList<PushSendResult> results;
         try
         {
-            response = await _messaging.SendEachAsync(messages, ct);
+            results = await _transport.SendEachAsync(messages, ct);
         }
         catch (Exception ex)
         {
@@ -103,37 +112,73 @@ public sealed class FcmNotificationSender : INotificationSender
         }
 
         // Token-level result handling. Stale ones get removed.
-        var staleDeviceIds = new List<Guid>();
-        for (var i = 0; i < response.Responses.Count; i++)
+        var stale = new List<Recipient>();
+        var success = 0;
+        for (var i = 0; i < Math.Min(results.Count, devices.Count); i++)
         {
-            var r = response.Responses[i];
-            if (r.IsSuccess) continue;
-
-            if (IsStaleTokenError(r.Exception?.MessagingErrorCode, r.Exception?.Message))
+            var r = results[i];
+            if (r.IsSuccess)
             {
-                staleDeviceIds.Add(devices[i].Id);
+                success++;
+                continue;
+            }
+
+            if (IsStaleTokenError(r.Code, r.Error))
+            {
+                stale.Add(devices[i]);
             }
             else
             {
                 _log.LogWarning(
                     "Push[FCM] transient error for device={DeviceId} code={Code} msg={Msg}",
-                    devices[i].Id, r.Exception?.MessagingErrorCode, r.Exception?.Message);
+                    devices[i].Id, r.Code, r.Error);
             }
         }
 
-        if (staleDeviceIds.Count > 0)
+        foreach (var d in stale)
         {
+            // Yalnız gönderimdeki bağla tam eşleşen satır: o arada aynı kurulum yeniden kaydolduysa (yeni adres ya da
+            // yeni bağ) yeni kayıt silinmez.
             await _db.PushDevices
-                .Where(d => staleDeviceIds.Contains(d.Id))
+                .Where(x => x.Id == d.Id && x.PushToken == d.PushToken && x.RegisteredAsOwner == d.RegisteredAsOwner
+                    && x.OperatorId == d.OperatorId && x.BindingId == d.BindingId)
                 .ExecuteDeleteAsync(ct);
+        }
+        if (stale.Count > 0)
+        {
             _log.LogInformation(
                 "Push[FCM] removed {Count} stale tokens for customer={CustomerId}",
-                staleDeviceIds.Count, customerId);
+                stale.Count, customerId);
         }
 
         _log.LogInformation(
             "Push[FCM] customer={CustomerId} success={Success} failure={Failure} stale={Stale}",
-            customerId, response.SuccessCount, response.FailureCount, staleDeviceIds.Count);
+            customerId, success, results.Count - success, stale.Count);
+    }
+
+    /// <summary>Seçilen cihazın gönderim anındaki bağı.</summary>
+    private sealed record Recipient(
+        Guid Id, Guid CustomerId, string PushToken, bool? RegisteredAsOwner, Guid? OperatorId, Guid? BindingId);
+
+    /// <summary>
+    /// Olay verisi ve alıcı. Alıcı anahtarları olay verisinden alınmaz, cihaz bağından yazılır: hesap ve elemanda
+    /// eleman kimliği. Sahibe giden iletide eleman anahtarı bulunmaz.
+    /// </summary>
+    private static Dictionary<string, string> RecipientData(IReadOnlyDictionary<string, string>? data, Recipient d)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (data is not null)
+        {
+            foreach (var (key, value) in data)
+            {
+                if (key is PanelPushAudience.RecipientCustomerKey or PanelPushAudience.RecipientOperatorKey) continue;
+                result[key] = value;
+            }
+        }
+        result[PanelPushAudience.RecipientCustomerKey] = d.CustomerId.ToString();
+        if (d.RegisteredAsOwner == false && d.OperatorId is { } operatorId)
+            result[PanelPushAudience.RecipientOperatorKey] = operatorId.ToString();
+        return result;
     }
 
     public async Task SendToShoppersAsync(
@@ -176,10 +221,10 @@ public sealed class FcmNotificationSender : INotificationSender
             }
         }).ToList();
 
-        BatchResponse? response;
+        IReadOnlyList<PushSendResult> results;
         try
         {
-            response = await _messaging.SendEachAsync(messages, ct);
+            results = await _transport.SendEachAsync(messages, ct);
         }
         catch (Exception ex)
         {
@@ -189,16 +234,21 @@ public sealed class FcmNotificationSender : INotificationSender
         }
 
         var staleDeviceIds = new List<Guid>();
-        for (var i = 0; i < response.Responses.Count; i++)
+        var success = 0;
+        for (var i = 0; i < Math.Min(results.Count, devices.Count); i++)
         {
-            var r = response.Responses[i];
-            if (r.IsSuccess) continue;
-            if (IsStaleTokenError(r.Exception?.MessagingErrorCode, r.Exception?.Message))
+            var r = results[i];
+            if (r.IsSuccess)
+            {
+                success++;
+                continue;
+            }
+            if (IsStaleTokenError(r.Code, r.Error))
                 staleDeviceIds.Add(devices[i].Id);
             else
                 _log.LogWarning(
                     "Push[FCM] shopper transient error device={DeviceId} code={Code} msg={Msg}",
-                    devices[i].Id, r.Exception?.MessagingErrorCode, r.Exception?.Message);
+                    devices[i].Id, r.Code, r.Error);
         }
 
         if (staleDeviceIds.Count > 0)
@@ -212,7 +262,7 @@ public sealed class FcmNotificationSender : INotificationSender
 
         _log.LogInformation(
             "Push[FCM] shoppers={ShopperCount} success={Success} failure={Failure} stale={Stale}",
-            shopperIds.Count, response.SuccessCount, response.FailureCount, staleDeviceIds.Count);
+            shopperIds.Count, success, results.Count - success, staleDeviceIds.Count);
     }
 
     /// <summary>

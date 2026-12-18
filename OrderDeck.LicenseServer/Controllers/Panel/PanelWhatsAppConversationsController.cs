@@ -45,9 +45,14 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         _log = log;
     }
 
+    /// <summary>
+    /// Sohbetin son ayrıştırılmış dekontu. Ödeme bölümünün verisidir: <c>payments</c> kapalı elemanda hiç
+    /// okunmaz. Elemanın önizlemesi yalnız <c>PayerName</c> ve <c>Amount</c> taşır; tarih, referans ve
+    /// ayrıştırıcı güveni yalnız sahipte doludur.
+    /// </summary>
     public sealed record DekontDto(
         string? PayerName, decimal? Amount, DateTimeOffset? PaidAt,
-        string? ReferansNo, string ParserConfidence);
+        string? ReferansNo, string? ParserConfidence);
 
     public sealed record ConversationLabelDto(Guid WaLabelId, string Name, string Color, string Source);
 
@@ -67,6 +72,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         List<ConversationLabelDto> Labels, DekontDto? LatestDekont);
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(
         [FromQuery] Guid? labelId, [FromQuery] int limit, CancellationToken ct)
     {
@@ -114,26 +120,40 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
             .GroupBy(x => x.ConversationId)
             .ToDictionary(g => g.Key, g => g.OrderBy(x => x.Dto.Name).Select(x => x.Dto).ToList());
 
-        // Sohbetin EN SON ayrıştırılmış dekontu. Mesaj zaman damgasına göre,
-        // çünkü webhook'lar sırasız gelebilir ama damga müşterinin gönderdiği andır.
-        var dekonts = await (
-            from d in _db.WaDekontExtractions.AsNoTracking()
-            join m in _db.WaMessages on d.WaMessageId equals m.Id
-            where ids.Contains(m.ConversationId)
-            select new { m.ConversationId, m.Timestamp, D = d })
-            .ToListAsync(ct);
+        // Dekont özeti ödeme bölümünün verisi. Bu istekte veritabanından okunan
+        // erişime bakılır; okunamadıysa kapalı sayılır. Ödemeler kapalıysa sorgu
+        // hiç çalışmaz ve alan null kalır — sahte boş özet değil.
+        var access = PanelAccess.Current(HttpContext);
+        var showDekont = access?.Allows(PanelSection.Payments) == true;
+        var fullDekont = access?.IsOwner == true;
 
-        var latestDekont = dekonts
-            .GroupBy(x => x.ConversationId)
-            .ToDictionary(
-                g => g.Key,
-                g =>
-                {
-                    var newest = g.OrderByDescending(x => x.Timestamp).First().D;
-                    return new DekontDto(
-                        newest.PayerName, newest.Amount, newest.PaidAt,
-                        newest.ReferansNo, newest.ParserConfidence);
-                });
+        var latestDekont = new Dictionary<Guid, DekontDto>();
+        if (showDekont)
+        {
+            // Sohbetin EN SON ayrıştırılmış dekontu. Mesaj zaman damgasına göre,
+            // çünkü webhook'lar sırasız gelebilir ama damga müşterinin gönderdiği andır.
+            var dekonts = await (
+                from d in _db.WaDekontExtractions.AsNoTracking()
+                join m in _db.WaMessages on d.WaMessageId equals m.Id
+                where ids.Contains(m.ConversationId)
+                select new { m.ConversationId, m.Timestamp, D = d })
+                .ToListAsync(ct);
+
+            latestDekont = dekonts
+                .GroupBy(x => x.ConversationId)
+                .ToDictionary(
+                    g => g.Key,
+                    g =>
+                    {
+                        var newest = g.OrderByDescending(x => x.Timestamp).First().D;
+                        // Elemanın listesindeki önizleme yalnız "kim ne kadar yolladı".
+                        return fullDekont
+                            ? new DekontDto(
+                                newest.PayerName, newest.Amount, newest.PaidAt,
+                                newest.ReferansNo, newest.ParserConfidence)
+                            : new DekontDto(newest.PayerName, newest.Amount, null, null, null);
+                    });
+        }
 
         var rows = conversations
             .Select(c => new ConversationDto(
@@ -162,6 +182,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         DateTimeOffset? FirstSeenAt, DateTimeOffset? LastSeenAt);
 
     [HttpGet("dropped-inbound")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> DroppedInbound(CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -218,6 +239,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// yayıncı hiç bakmadan sessizce sıfırlanırdı.</para>
     /// </summary>
     [HttpGet("{conversationId:guid}/messages")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Messages(
         Guid conversationId, [FromQuery] int limit, CancellationToken ct)
     {
@@ -284,6 +306,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// <c>Status="failed"</c> satırı olarak yazılıyor, yani sohbette görünüyor.</para>
     /// </summary>
     [HttpPost("{conversationId:guid}/send")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Send(
         Guid conversationId, [FromBody] SendRequest req, CancellationToken ct)
     {
@@ -349,6 +372,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// üstelik şablon <b>ücretli</b>. Göndermeden söylemek doğrusu.</para>
     /// </summary>
     [HttpPost("{conversationId:guid}/send-template")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> SendTemplate(
         Guid conversationId, [FromBody] SendTemplateRequest req, CancellationToken ct)
     {
@@ -416,6 +440,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
 
     /// <summary>Okunmamış rozetini sıfırlar — sohbeti açan panel çağırır.</summary>
     [HttpPost("{conversationId:guid}/read")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> MarkRead(Guid conversationId, CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -437,6 +462,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     }
 
     [HttpPost("{conversationId:guid}/labels/{labelId:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Attach(
         Guid conversationId, Guid labelId, CancellationToken ct)
     {
@@ -490,6 +516,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     }
 
     [HttpDelete("{conversationId:guid}/labels/{labelId:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Detach(
         Guid conversationId, Guid labelId, CancellationToken ct)
     {

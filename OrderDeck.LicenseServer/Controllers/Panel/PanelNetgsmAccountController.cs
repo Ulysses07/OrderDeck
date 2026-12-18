@@ -67,6 +67,7 @@ public sealed class PanelNetgsmAccountController : ControllerBase
             : null;
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> GetAsync(CancellationToken ct)
     {
         if (OwnerOnly() is { } forbidden) return forbidden;
@@ -83,6 +84,7 @@ public sealed class PanelNetgsmAccountController : ControllerBase
     /// <summary>§6 dönüş yolu — İYS ayna içe aktarımını kuyruğa atar.
     /// Yalnız owner; doğrulanmış Netgsm hesabı şart.</summary>
     [HttpPost("iys-mirror")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> StartIysMirrorAsync(CancellationToken ct)
     {
         if (OwnerOnly() is { } forbidden) return forbidden;
@@ -116,6 +118,7 @@ public sealed class PanelNetgsmAccountController : ControllerBase
         string UserCode, string? Password, string Header, string BrandCode);
 
     [HttpPut]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> SaveAsync([FromBody] SaveRequest req, CancellationToken ct)
     {
         if (OwnerOnly() is { } forbidden) return forbidden;

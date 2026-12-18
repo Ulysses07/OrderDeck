@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -48,12 +49,35 @@ public sealed class PanelProductsController : ControllerBase
         [MaxLength(CatalogLimits.ProductName)] string Name,
         Guid? CategoryId,
         decimal DefaultPrice,
-        decimal? Cost,
         [MaxLength(CatalogLimits.ShelfLocation)] string? ShelfLocation,
         [MaxLength(CatalogLimits.AxisName)] string? Axis1Name,
         AxisRole? Axis1Role,
         [MaxLength(CatalogLimits.AxisName)] string? Axis2Name,
-        AxisRole? Axis2Role);
+        AxisRole? Axis2Role)
+    {
+        private readonly decimal? _cost;
+
+        /// <summary>
+        /// Ürün maliyeti. Kurucu parametresi DEĞİL, bilerek: kurucuda eksik alan ile açık <c>null</c> aynı değere
+        /// düşer. JSON çözücü bu özelliği yalnız alan gövdede varsa atar; <see cref="CostSpecified"/> o anda dolar.
+        /// </summary>
+        public decimal? Cost
+        {
+            get => _cost;
+            init
+            {
+                _cost = value;
+                CostSpecified = true;
+            }
+        }
+
+        /// <summary>
+        /// Gövdede <c>cost</c> alanı vardı (değer <c>null</c> olsa bile). Yalnız sunucu üretir: JSON'dan okunmaz,
+        /// dışarıdan atanamaz; tek yolu <see cref="Cost"/> atamasıdır.
+        /// </summary>
+        [JsonIgnore]
+        public bool CostSpecified { get; private init; }
+    }
 
     public sealed record VariantDto(
         Guid Id, string? Axis1Value, string? Axis2Value, string? Barcode, bool IsActive);
@@ -92,18 +116,46 @@ public sealed class PanelProductsController : ControllerBase
     public sealed record ProductPageDto(IReadOnlyList<ProductRowDto> Items, int Total);
 
     /// <summary>
-    /// Stok elemanı maliyeti ne görür ne yazar (spec: "ciro bilgilerini
-    /// göremez" — alış maliyeti kârın ta kendisi). Kart sahibi (Customer
-    /// token) ve <c>staff</c> operatörü etkilenmez.
+    /// Stok ızgarasının satırı (<c>view=stock</c>). Fiyat, maliyet, raf, kategori ve güncelleme zamanı yok; stok
+    /// listesi arşivi hiç içermediği için arşiv bayrağı da yok. Kapak, satırı tanımak için kalır.
+    /// </summary>
+    public sealed record StockProductRowDto(
+        Guid Id, string Code, string Name, string? CoverUrl, int VariantCount, bool HasBroadcastCode);
+
+    public sealed record StockProductPageDto(IReadOnlyList<StockProductRowDto> Items, int Total);
+
+    /// <summary>Stok kartının varyantı: barkod yok (barkod katalog verisi).</summary>
+    public sealed record StockVariantDto(Guid Id, string? Axis1Value, string? Axis2Value, bool IsActive);
+
+    /// <summary>
+    /// Stok kartı (<c>view=stock</c>): sayım ve yayın kodu düzenleyicisinin ihtiyacı kadar. Fiyat, raf, kategori,
+    /// fotoğraf galerisi ve maliyet yok; imzalı fotoğraf adresi de üretilmez.
+    /// </summary>
+    public sealed record StockProductDto(
+        Guid Id, string Code, string Name, bool IsArchived,
+        string? Axis1Name, AxisRole? Axis1Role, string? Axis2Name, AxisRole? Axis2Role,
+        IReadOnlyList<StockVariantDto> Variants);
+
+    /// <summary>
+    /// Ürün maliyetini yalnız <c>reports</c> bölümü açık olan görür ve yazar
+    /// (alış maliyeti kârın ta kendisi; ayrı maliyet kutucuğu yok). Karar
+    /// rolden veya jetondan değil, bu istekte veritabanından okunan erişimden
+    /// gelir: sahip her zaman görür, izni kapatılan eleman sonraki istekte
+    /// göremez. Erişim okunamadıysa varsayılan kapalıdır.
     ///
     /// Maskelenen alan için AYRI bir DTO tipi bilerek yapılmadı: sözleşme ikiye
     /// bölünürse panel aynı ucun iki şeklini bilmek zorunda kalır. Tek şekli
     /// koruyup alanı <c>null</c> döndürmek hem istemciyi hem OpenAPI'yi sade
     /// tutuyor.
     /// </summary>
-    private bool HidesCost => User.GetOperatorRole() == OperatorRoles.Stock;
+    private bool HidesCost => PanelAccess.Current(HttpContext)?.Allows(PanelSection.Reports) != true;
 
-    [AllowStockStaff]
+    /// <summary>
+    /// Katalog ve stok ızgaralarının ortak listesi. <c>view=catalog</c> ve görünümsüz eski istek mevcut satırı,
+    /// <c>view=stock</c> dar satırı alır (<see cref="PanelViewScope"/>). Stok görünümünde arşiv ve kategori seçimi
+    /// yok sayılır: kapsam genişlemez, kategori kimliği de sorgulanmaz.
+    /// </summary>
+    [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
     public async Task<IActionResult> List(
         [FromQuery] Guid? categoryId,
@@ -113,6 +165,16 @@ public sealed class PanelProductsController : ControllerBase
         [FromQuery] int pageSize,
         CancellationToken ct)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Catalog | PanelSection.Stock, out var view);
+        if (rejected is not null) return rejected;
+
+        var stockView = view == PanelSection.Stock;
+        if (stockView)
+        {
+            includeArchived = false;
+            categoryId = null;
+        }
+
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
@@ -219,6 +281,12 @@ public sealed class PanelProductsController : ControllerBase
             items.Add(row with { CoverUrl = coverUrl });
         }
 
+        if (stockView)
+            return Ok(new StockProductPageDto(
+                items.Select(r => new StockProductRowDto(
+                    r.Id, r.Code, r.Name, r.CoverUrl, r.VariantCount, r.HasBroadcastCode)).ToList(),
+                total));
+
         return Ok(new ProductPageDto(items, total));
     }
 
@@ -238,7 +306,7 @@ public sealed class PanelProductsController : ControllerBase
     /// ayrı bir normalleştirilmiş kolon açmak, kazandığından fazlasına mal
     /// olurdu.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpGet("axis-values")]
     public async Task<IActionResult> AxisValues(
         [FromQuery] string? name, CancellationToken ct)
@@ -279,20 +347,29 @@ public sealed class PanelProductsController : ControllerBase
         return Ok(new AxisValuesDto(axisName, values));
     }
 
-    [AllowStockStaff]
+    /// <summary>
+    /// Ürün ayrıntısı. <c>view=catalog</c> ve görünümsüz eski istek düzenleme kartını (<see cref="ProductDto"/>),
+    /// <c>view=stock</c> yalnız stok kartını (<see cref="StockProductDto"/>) alır.
+    /// </summary>
+    [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> Get(Guid id, CancellationToken ct)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Catalog | PanelSection.Stock, out var view);
+        if (rejected is not null) return rejected;
+
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
 
+        if (view == PanelSection.Stock) return Ok(ToStockDto(product));
+
         return Ok(await ToDtoAsync(product, ct));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] UpsertRequest req, CancellationToken ct)
     {
@@ -322,9 +399,9 @@ public sealed class PanelProductsController : ControllerBase
             Code = code,
             Name = req.Name.Trim(),
             DefaultPrice = req.DefaultPrice,
-            // Update'teki gibi bir korumaya gerek yok: doğrulama geçtiyse stok
-            // rolünde req.Cost zaten null ve yeni kartın maliyeti doğal olarak boş.
-            Cost = req.Cost,
+            // Doğrulama geçtiyse ya maliyet yetkisi var ya da alan gövdede yok;
+            // gönderilmeyen maliyet (req.Cost null) yeni kartta boş başlar.
+            Cost = req.CostSpecified ? req.Cost : null,
             ShelfLocation = Trim(req.ShelfLocation),
             Axis1Name = Trim(req.Axis1Name),
             Axis1Role = Trim(req.Axis1Name) is null ? null : req.Axis1Role,
@@ -348,7 +425,7 @@ public sealed class PanelProductsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = product.Id }, await ToDtoAsync(saved!, ct));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(
         Guid id, [FromBody] UpsertRequest req, CancellationToken ct)
@@ -462,12 +539,12 @@ public sealed class PanelProductsController : ControllerBase
         product.CategoryId = req.CategoryId;
         product.Name = req.Name.Trim();
         product.DefaultPrice = req.DefaultPrice;
-        // Stok elemanı maliyeti göremediği için gövdeye de koyamaz; gelen null'ı
-        // "sil" diye okumak, sadece adını düzelten bir tur-gidiş-dönüşte gerçek
-        // maliyeti sessizce siler. Doğrulama bunu yakalayamaz — positional
-        // record'da "null gönderildi" ile "alan hiç gönderilmedi" ayırt edilemez.
-        // Bu rolde alan hiç dokunulmadan bırakılıyor.
-        product.Cost = HidesCost ? product.Cost : req.Cost;
+        // Eksik alan "dokunma", açık null "temizle" demek. Eksiği null diye okumak,
+        // maliyeti göstermeyen bir formdan yalnız adı düzelten kaydetmede gerçek
+        // maliyeti sessizce silerdi. Yetkisiz gönderim Validate'te 403 aldı;
+        // HidesCost burada ikinci kilit.
+        if (req.CostSpecified && !HidesCost)
+            product.Cost = req.Cost;
         product.ShelfLocation = Trim(req.ShelfLocation);
         product.Axis1Name = newAxis1;
         product.Axis1Role = newRole1;
@@ -518,7 +595,7 @@ public sealed class PanelProductsController : ControllerBase
         }
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
@@ -621,7 +698,7 @@ public sealed class PanelProductsController : ControllerBase
     /// <para>Ters yön (<see cref="Unarchive"/>) ürünü <b>kodsuz</b> geri
     /// getirir; yeni kod istemek panelin işi.</para>
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("{id:guid}/archive")]
     public async Task<IActionResult> Archive(Guid id, CancellationToken ct)
     {
@@ -690,7 +767,7 @@ public sealed class PanelProductsController : ControllerBase
     /// doldurmaya mahkûm ederdi). Kodsuz ürün sunucuda hiçbir şeyi bozmaz,
     /// yalnızca yayında eşleşmez.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("{id:guid}/unarchive")]
     public async Task<IActionResult> Unarchive(Guid id, CancellationToken ct)
     {
@@ -719,6 +796,16 @@ public sealed class PanelProductsController : ControllerBase
 
     private IActionResult? Validate(UpsertRequest req)
     {
+        // Slug bilerek "section-forbidden"dan ayrı: o "bu uç tamamen kapalı"
+        // demek, bu ise "uç açık ama şu alan yasak". Panel ikisini ayrı ele
+        // alabilmeli (biri sayfayı gizler, öbürü tek girdiyi). Alanın VARLIĞI
+        // yeter (açık null da silme isteğidir) ve kontrol fiyat denetiminden
+        // önce: negatif maliyet bile yetkisize 400 değil 403 döner.
+        if (HidesCost && req.CostSpecified)
+            return Problem(title: "cost-forbidden",
+                detail: "Ürün maliyetini yalnız Raporlar yetkisi olan görebilir ve değiştirebilir.",
+                statusCode: 403);
+
         if (string.IsNullOrWhiteSpace(req.Name))
             return Problem(title: "missing-name",
                 detail: "Ürün adı boş olamaz.", statusCode: 400);
@@ -726,14 +813,6 @@ public sealed class PanelProductsController : ControllerBase
         if (req.DefaultPrice < 0 || req.Cost < 0)
             return Problem(title: "invalid-price",
                 detail: "Fiyat ve maliyet negatif olamaz.", statusCode: 400);
-
-        // Slug bilerek "stock-staff-forbidden"dan ayrı: o "bu uç tamamen kapalı"
-        // demek, bu ise "uç açık ama şu alan yasak". Panel ikisini ayrı ele
-        // alabilmeli (biri sayfayı gizler, öbürü tek girdiyi).
-        if (HidesCost && req.Cost is not null)
-            return Problem(title: "cost-forbidden",
-                detail: "Stok elemanı maliyet bilgisini göremez ve değiştiremez.",
-                statusCode: 403);
 
         var axis1 = Trim(req.Axis1Name);
         var axis2 = Trim(req.Axis2Name);
@@ -793,7 +872,8 @@ public sealed class PanelProductsController : ControllerBase
     /// <see cref="ProductDto"/> YALNIZ burada kuruluyor; maliyet maskesi de o
     /// yüzden burada. Çağrı yerine (Get/Create/Update) yazılan bir maske, yarın
     /// eklenen dördüncü çağrıda unutulurdu — kural atlanamayacağı tek noktada.
-    /// Metot bu yüzden static değil: rol <c>User</c>'dan okunuyor.
+    /// Metot bu yüzden static değil: erişim istekten (<see cref="HidesCost"/>) okunuyor.
+    /// Get, Create, Update ve arşiv/geri açma (erken dönüşler dahil) hep buradan geçer.
     /// </summary>
     private async Task<ProductDto> ToDtoAsync(Product p, CancellationToken ct)
     {
@@ -825,13 +905,26 @@ public sealed class PanelProductsController : ControllerBase
             // değişirdi); ordinal, sırayı sağlayıcıdan ve kültürden bağımsız
             // deterministik tutar. Collation'a karşı asıl önlem WPF çekme ucunda
             // (LicensesWpfCatalogPullController) — sırayı istemci orada devralıyor.
-            p.Variants
-                .OrderBy(v => v.Axis1ValueNorm, StringComparer.Ordinal)
-                .ThenBy(v => v.Axis2ValueNorm, StringComparer.Ordinal)
+            OrderedVariants(p)
                 .Select(v => new VariantDto(
                     v.Id, v.Axis1Value, v.Axis2Value, v.Barcode, v.IsActive))
                 .ToList());
     }
+
+    /// <summary>
+    /// <see cref="StockProductDto"/> yalnız burada kurulur. Fotoğraf okunmaz ve imzalanmaz; barkod, fiyat, raf,
+    /// kategori ve maliyet bu tipe hiç girmez — alan eklemek tipi değiştirmeyi gerektirir.
+    /// </summary>
+    private static StockProductDto ToStockDto(Product p) => new(
+        p.Id, p.Code, p.Name, p.IsArchived,
+        p.Axis1Name, p.Axis1Role, p.Axis2Name, p.Axis2Role,
+        OrderedVariants(p)
+            .Select(v => new StockVariantDto(v.Id, v.Axis1Value, v.Axis2Value, v.IsActive))
+            .ToList());
+
+    private static IEnumerable<ProductVariant> OrderedVariants(Product p) => p.Variants
+        .OrderBy(v => v.Axis1ValueNorm, StringComparer.Ordinal)
+        .ThenBy(v => v.Axis2ValueNorm, StringComparer.Ordinal);
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
         => PanelLicenseScope.ResolveAsync(_db, User, ct);

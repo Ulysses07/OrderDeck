@@ -119,7 +119,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// yazılır (aktör, personel Id'si, yüzey, durum, listelenen hareket Id'leri; <see cref="BankActor.From"/>); boş sayfa, sayaç,
 /// seçici ve <c>requests</c> yazmaz (hareket metni ve IBAN döndürmezler). Kod ve metinler, maskeleme ve alan kuralları
 /// <see cref="BankTransferReader"/>'dadır.</para>
-/// <para>Uçlar <c>[AllowStockStaff]</c> taşımaz (§6): stok personeli 403 alır (<see cref="StockStaffScopeFilter"/>). Hash, RawJson,
+/// <para>Uçlar <c>payments</c> ister (§6, Y08): bölümü olmayan eleman 403 <c>section-forbidden</c> alır (<see cref="PanelAccessFilter"/>). Hash, RawJson,
 /// gönderen adı ve vergi özeti hiçbir zaman dönmez.</para>
 /// </summary>
 [ApiController]
@@ -171,6 +171,7 @@ public sealed class PanelBankTransfersController(
 
     /// <summary>Havale listesinin bir sayfası (sınıf özeti).</summary>
     [HttpGet]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> List([FromQuery] string? state, [FromQuery] string? cursor,
         [FromQuery] int take = MaxTake, CancellationToken ct = default)
     {
@@ -187,6 +188,7 @@ public sealed class PanelBankTransfersController(
 
     /// <summary>Sayaç (sınıf özeti): personelde Onaylananlar penceresi 48 saat.</summary>
     [HttpGet("count")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Count(CancellationToken ct)
     {
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
@@ -195,6 +197,7 @@ public sealed class PanelBankTransfersController(
 
     /// <summary>"Başka müşteri" seçicisi (sınıf özeti): banka lisansı yoksa boş, <c>enabled</c> değilse 409.</summary>
     [HttpPost("customers")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Customers([FromBody] BankCustomerSearchRequest request, CancellationToken ct)
     {
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
@@ -210,6 +213,7 @@ public sealed class PanelBankTransfersController(
     /// <param name="wpfCustomerId">Seçilen müşteri: projeksiyon Id'si (seçicinin hex'i ya da tireli), kopya da olabilir.</param>
     /// <param name="ct">İptal.</param>
     [HttpGet("{id:guid}/requests")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Requests(Guid id, [FromQuery] Guid wpfCustomerId, CancellationToken ct)
     {
         var tenant = User.GetTenantCustomerId();
@@ -229,6 +233,7 @@ public sealed class PanelBankTransfersController(
     /// <param name="request">Karar jetonu ve istek kimliği.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/decline")]
+    [PanelAccess(PanelSection.Payments)]
     public Task<IActionResult> Decline(Guid id, [FromBody] BankDecisionRequest request, CancellationToken ct) =>
         DecideAsync(request.DecisionRevision, request.RequestId,
             (licenseId, revision, requestId, actor) => decisions.DeclineAsync(licenseId, id, revision, requestId, actor, ct), ct);
@@ -238,6 +243,7 @@ public sealed class PanelBankTransfersController(
     /// <param name="request">Gerekçe, not, karar jetonu ve istek kimliği.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/dismiss")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Dismiss(Guid id, [FromBody] BankDismissRequest request, CancellationToken ct)
     {
         if (request.Reason?.Trim().ToLowerInvariant() is not { } code || !DismissReasons.TryGetValue(code, out var reason))
@@ -261,6 +267,7 @@ public sealed class PanelBankTransfersController(
     /// <param name="request">Karar jetonu ve istek kimliği.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/restore")]
+    [PanelAccess(PanelSection.Payments)]
     public Task<IActionResult> Restore(Guid id, [FromBody] BankDecisionRequest request, CancellationToken ct) =>
         DecideAsync(request.DecisionRevision, request.RequestId,
             (licenseId, revision, requestId, actor) => decisions.RestoreAsync(licenseId, id, revision, requestId, actor, ct), ct);
@@ -271,6 +278,7 @@ public sealed class PanelBankTransfersController(
     /// seçilen istekler.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/confirm")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Confirm(Guid id, [FromBody] BankConfirmRequest request, CancellationToken ct)
     {
         var rows = request.PaymentRequests ?? [];
@@ -303,6 +311,7 @@ public sealed class PanelBankTransfersController(
     /// <param name="request">Gerekçe (kebab), karar jetonu (hareket duruyorsa zorunlu, servis sınar) ve istek kimliği.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{id:guid}/revert")]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> Revert(Guid id, [FromBody] BankRevertRequest request, CancellationToken ct)
     {
         if (request.Reason?.Trim().ToLowerInvariant() is not { } code || !RevertReasons.TryGetValue(code, out var reason))

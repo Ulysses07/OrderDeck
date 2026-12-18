@@ -21,12 +21,14 @@ public sealed class AuthController : ControllerBase
     private readonly RefreshTokenService _refreshTokens;
     private readonly OperatorRefreshTokenService _operatorRefreshTokens;
     private readonly IAuditService _audit;
+    private readonly OperatorPanelVersion _panelVersion;
 
     public AuthController(LicenseDbContext db, PasswordHasher hasher,
         EmailConfirmationService confirm, JwtTokenService jwt, PasswordResetService resetService,
         RefreshTokenService refreshTokens, OperatorRefreshTokenService operatorRefreshTokens,
-        IAuditService audit)
+        IAuditService audit, OperatorPanelVersion panelVersion)
     {
+        _panelVersion = panelVersion;
         _db = db;
         _hasher = hasher;
         _confirm = confirm;
@@ -165,6 +167,11 @@ public sealed class AuthController : ControllerBase
         if (op.License.RevokedAt is not null || op.License.ExpiresAt <= now)
             return Problem(title: "license-inactive", statusCode: 403);
 
+        // Kutucukları açılmış lisansın elemanı güncel panelle girer; ret son girişi ve oturumu yazmaz.
+        if (op.License.OperatorSectionsEnabledAt is not null
+            && !_panelVersion.IsCurrent(OperatorPanelVersion.Read(Request)))
+            return OperatorPanelVersion.Problem(HttpContext);
+
         op.LastLoginAt = now;
         // Son giriş ve yeni oturum aynı SaveChanges ile kaydedilir.
         var grant = await _operatorRefreshTokens.IssueAsync(op, ct);
@@ -185,10 +192,18 @@ public sealed class AuthController : ControllerBase
 
     [HttpPost("operator-refresh")]
     [EnableRateLimiting("auth-refresh")]
-    [AllowStockStaff]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public async Task<IActionResult> OperatorRefresh([FromBody] RefreshRequest req, CancellationToken ct)
     {
-        var grant = await _operatorRefreshTokens.RotateAsync(req.RefreshToken, ct);
+        OperatorGrant? grant;
+        try
+        {
+            grant = await _operatorRefreshTokens.RotateAsync(req.RefreshToken, ct, OperatorPanelVersion.Read(Request));
+        }
+        catch (PanelUpdateRequiredException)
+        {
+            return OperatorPanelVersion.Problem(HttpContext);
+        }
         if (grant is null)
             return Problem(title: "invalid-refresh-token", statusCode: 401);
 
@@ -223,7 +238,7 @@ public sealed class AuthController : ControllerBase
     public sealed record LogoutRequest(string RefreshToken);
 
     [HttpPost("operator-logout")]
-    [AllowStockStaff]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public async Task<IActionResult> OperatorLogout([FromBody] LogoutRequest req, CancellationToken ct)
     {
         await _operatorRefreshTokens.RevokeSessionAsync(req.RefreshToken, ct);

@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -20,17 +21,18 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Auth;
 
 /// <summary>
-/// Stok elemanı rolü (Faz 1a). Kural: <c>stock</c> rolü için her uç varsayılan
-/// olarak kapalı; yalnız <c>[AllowStockStaff]</c> ile işaretli uçlar açık.
+/// Stok elemanı rolü (Faz 1a). Y08'den beri kapsam rolden değil bölümlerden gelir: göçteki stok elemanı
+/// <c>catalog</c> + <c>stock</c> taşır ve yalnız bu bölümlerin kurallı uçlarına girer; geri kalanı 403
+/// <c>section-forbidden</c>.
 /// </summary>
-public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
+public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactory>
 {
     private readonly ApiFactory _factory;
-    public StockStaffScopeTests(ApiFactory f) => _factory = f;
+    public StockStaffScopeTests(OperatorPanelApiFactory f) => _factory = f;
 
     private sealed record OperatorDto(
         Guid Id, Guid LicenseId, string Email, string Name, string Role,
-        DateTimeOffset CreatedAt, DateTimeOffset? LastLoginAt, DateTimeOffset? RevokedAt);
+        DateTimeOffset CreatedAt, DateTimeOffset? LastLoginAt, DateTimeOffset? RevokedAt, string[] Permissions);
 
     private sealed record OperatorLoginResp(
         string Token, DateTimeOffset ExpiresAt, Guid OperatorId, Guid TenantCustomerId,
@@ -51,9 +53,10 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         => client.PostAsJsonAsync("/api/panel/products",
             new { name, defaultPrice = 250m, cost });
 
+    /// <summary>Maliyeti taşıyan ürün kartı: katalog görünümü (Y11).</summary>
     private static async Task<ProductCostView> ReadProductAsync(HttpClient client, Guid id)
     {
-        var resp = await client.GetAsync($"/api/panel/products/{id}");
+        var resp = await client.GetAsync($"/api/panel/products/{id}?view=catalog");
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         return (await resp.Content.ReadFromJsonAsync<ProductCostView>())!;
     }
@@ -103,23 +106,32 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
     private async Task<HttpClient> OperatorClientAsync(HttpClient ownerClient, string role)
         => WithAccess((await LoginOperatorAsync(ownerClient, role)).Token);
 
+    /// <summary>Elemanın jetonunu ve güncel panel başlığını taşıyan istemci.</summary>
     private HttpClient WithAccess(string token)
     {
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
     }
 
-    private async Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role)
+    /// <summary>
+    /// Göçteki elemanı canlandırır: rolünün eski bölümleri (staff → dokuz, stock → katalog ve stok) davette açıkça
+    /// seçilir. Açık seçim lisansın kutucuklarını açar; giriş ve yenileme güncel panel başlığıyla yapılır.
+    /// </summary>
+    private Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role)
+        => LoginOperatorAsync(ownerClient, role, OperatorPanelTestKit.MigratedPermissions(role));
+
+    /// <summary>Rolden bağımsız, davette açıkça verilen bölüm seçimiyle giriş yapan eleman.</summary>
+    private async Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role, string[] permissions)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var password = "pwd-" + Guid.NewGuid().ToString("N");
 
         var invite = await ownerClient.PostAsJsonAsync("/api/panel/operators",
-            new { email, name = "Depo", password, role });
+            new { email, name = "Depo", password, role, permissions });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
 
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         var login = await anon.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = (await login.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
@@ -130,7 +142,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 
     private async Task<OperatorLoginResp> RefreshAsync(OperatorLoginResp login)
     {
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         var response = await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken });
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         var next = (await response.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
@@ -146,7 +158,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
     {
         using var client = WithAccess(login.Token);
         (await client.GetAsync("/api/panel/stock/balances")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
@@ -185,14 +197,14 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         login.RefreshToken.Should().NotBeNullOrEmpty();
         AssertLifetimes(login, loginStarted);
         using var expired = ExpiredAccess(login.Token);
-        (await expired.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await expired.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
 
         var refreshStarted = DateTimeOffset.UtcNow;
         var next = await RefreshAsync(login);
         AssertLifetimes(next, refreshStarted);
         next.Role.Should().Be(OperatorRoles.Stock);
         using var stock = WithAccess(next.Token);
-        (await stock.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await stock.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await stock.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await stock.GetAsync($"/api/panel/sessions/{Guid.NewGuid()}/orders"))
             .StatusCode.Should().Be(HttpStatusCode.Forbidden);
@@ -200,8 +212,8 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         (await ReadMovementAsync(stock, product.Id)).OrderId.Should().BeNull();
 
         using var expiredNext = ExpiredAccess(next.Token);
-        (await expiredNext.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        using var anon = _factory.CreateClient();
+        (await expiredNext.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", new { next.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { next.RefreshToken }))
@@ -245,7 +257,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         var row = balances.Should().ContainSingle().Which;
         row.Quantity.Should().Be(quantity);
         row.ProductId.Should().Be(productId);
-        var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products");
+        var page = await client.GetFromJsonAsync<ProductPage>("/api/panel/products?view=stock");
         page!.Items.Should().ContainSingle().Which.Id.Should().Be(productId);
     }
 
@@ -330,7 +342,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         (await stock.GetFromJsonAsync<List<object>>("/api/panel/categories")).Should().ContainSingle();
         (await stock.PostAsJsonAsync($"/api/panel/products/{a}/variants", new { isActive = true }))
             .StatusCode.Should().Be(HttpStatusCode.NotFound);
-        foreach (var route in new[] { "photos", "broadcast-codes" })
+        foreach (var route in new[] { "photos", "broadcast-codes?view=stock" })
         {
             (await stock.GetAsync($"/api/panel/products/{a}/{route}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
             (await stock.GetAsync($"/api/panel/products/{b}/{route}")).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -379,20 +391,51 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         using var staff = WithAccess(login.Token);
         using var legacy = WithModifiedClaims(login.Token, p => p.Remove(TenantClaims.OperatorRole));
         (await legacy.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.OK);
+        foreach (var client in new[] { staff, legacy })
+            (await AccessKeysAsync(client)).Should().Equal(PanelSections.Keys(PanelSection.All));
 
-        using var scope = _factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
-        op.Role = OperatorRoles.Stock;
-        await db.SaveChangesAsync();
+        // Rol ve maske ayrı ayrı değişir. Önce yalnız maske: S05 rolü doğrular, bölümleri jetondan değil her istekte
+        // veritabanından okur; aynı jeton (rolsüz eski jeton dahil) geçerli kalır ve yeni seçimi görür.
+        const int catalogStock = (int)(PanelSection.Catalog | PanelSection.Stock);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
+            op.SectionMask = catalogStock;
+            await db.SaveChangesAsync();
+        }
+        foreach (var client in new[] { staff, legacy })
+            (await AccessKeysAsync(client)).Should().Equal("catalog", "stock");
+
+        // Sonra yalnız rol (maske aynı kalır): eski ve rolsüz erişim kesilir.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
+            op.Role = OperatorRoles.Stock;
+            await db.SaveChangesAsync();
+            op.SectionMask.Should().Be(catalogStock);
+        }
         (await staff.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         (await legacy.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await staff.GetAsync("/api/panel/access")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
 
         var next = await RefreshAsync(login);
         next.Role.Should().Be(OperatorRoles.Stock);
         using var stock = WithAccess(next.Token);
-        (await stock.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await stock.GetAsync("/api/panel/products?view=stock")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await stock.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await AccessKeysAsync(stock)).Should().Equal("catalog", "stock");
+    }
+
+    /// <summary>Oturumun kendi bölüm anahtarları (<c>GET /api/panel/access</c>).</summary>
+    private static async Task<string[]> AccessKeysAsync(HttpClient client)
+    {
+        var resp = await client.GetAsync("/api/panel/access");
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        using var doc = JsonDocument.Parse(raw);
+        return doc.RootElement.GetProperty("permissions").EnumerateArray().Select(e => e.GetString()!).ToArray();
     }
 
     [Fact]
@@ -404,11 +447,43 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
                      TenantClaims.PrincipalType, TenantClaims.OperatorRole })
         {
             using var missing = WithModifiedClaims(login.Token, p => p.Remove(claim));
-            (await missing.GetAsync("/api/panel/products"))
+            (await missing.GetAsync("/api/panel/products?view=stock"))
                 .StatusCode.Should().Be(HttpStatusCode.Unauthorized, "{0} alanı eksik", claim);
             using var wrong = WithModifiedClaims(login.Token, p => p[claim] = Guid.NewGuid().ToString());
-            (await wrong.GetAsync("/api/panel/products"))
+            (await wrong.GetAsync("/api/panel/products?view=stock"))
                 .StatusCode.Should().Be(HttpStatusCode.Unauthorized, "{0} alanı geçersiz", claim);
+        }
+    }
+
+    /// <summary>
+    /// Y04: imzası geçerli ama tutarsız müşteri jetonunda (sub ≠ tcid, ya da kimlik türü yok) doğrulama erişim
+    /// yazmaz. Erişim okuması sahip ya da boş liste uydurmaz: 403 <c>panel-access-unavailable</c>, Türkçe açıklama,
+    /// gövdede izin yok.
+    /// </summary>
+    [Fact]
+    public async Task TutarsizMusteriJetonu_ErisimOkumasi403_IzinYok()
+    {
+        var (_, customerId, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        await AddLicenseAsync(customerId, DateTimeOffset.UtcNow);
+
+        using (var consistent = WithAccess(jwt))
+            (await AccessKeysAsync(consistent)).Should().Equal(PanelSections.Keys(PanelSection.All));
+
+        foreach (var (why, change) in new (string, Action<JwtPayload>)[]
+                 {
+                     ("sub ≠ tcid", p => p[TenantClaims.TenantCustomerId] = Guid.NewGuid().ToString()),
+                     ("kimlik türü yok", p => p.Remove(TenantClaims.PrincipalType)),
+                 })
+        {
+            using var client = WithModifiedClaims(jwt, change);
+            var resp = await client.GetAsync("/api/panel/access");
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, $"{why}: {raw}");
+            using var doc = JsonDocument.Parse(raw);
+            doc.RootElement.GetProperty("title").GetString().Should().Be(PanelAccessController.UnavailableTitle, why);
+            doc.RootElement.GetProperty("detail").GetString().Should().Be("Erişim bilgisi okunamadı, yeniden giriş yapın.", why);
+            doc.RootElement.TryGetProperty("permissions", out _).Should().BeFalse($"{why}: izin listesi uydurulmaz");
+            doc.RootElement.TryGetProperty("isOwner", out _).Should().BeFalse(why);
         }
     }
 
@@ -428,6 +503,8 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
             email, name = "Eski operatör",
             password = "pwd-" + Guid.NewGuid().ToString("N"),
             role = OperatorRoles.Staff,
+            // Göçteki eski staff gibi dokuz bölüm açık (Y07).
+            permissions = OperatorPanelTestKit.MigratedPermissions(OperatorRoles.Staff),
         });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
         var operatorId = (await invite.Content.ReadFromJsonAsync<OperatorDto>())!.Id;
@@ -459,11 +536,10 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
             .Should().NotContain(c => c.Type == TenantClaims.OperatorRole,
                 "testin bütün anlamı rolsüz token");
 
-        var client = _factory.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return client;
+        return WithAccess(token);
     }
 
+    /// <summary>Seçimsiz davet (Y07): rol yoksa staff yazılır, ama rol bölüm açmaz ve lisans açılmaz.</summary>
     [Fact]
     public async Task Invite_without_a_role_still_creates_a_staff_operator()
     {
@@ -474,8 +550,10 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         var dto = (await resp.Content.ReadFromJsonAsync<OperatorDto>())!;
         dto.Role.Should().Be("staff");
+        await AssertNoSectionsAsync(dto);
     }
 
+    /// <summary>Seçimsiz stok daveti (Y07): rol korunur, göçteki katalog + stok eşlemesi yeni davete uygulanmaz.</summary>
     [Fact]
     public async Task Invite_creates_a_stock_operator()
     {
@@ -486,6 +564,18 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         var dto = (await resp.Content.ReadFromJsonAsync<OperatorDto>())!;
         dto.Role.Should().Be("stock");
+        await AssertNoSectionsAsync(dto);
+    }
+
+    private async Task AssertNoSectionsAsync(OperatorDto dto)
+    {
+        dto.Permissions.Should().BeEmpty();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var row = await db.OperatorUsers.AsNoTracking().Where(o => o.Id == dto.Id)
+            .Select(o => new { o.SectionMask, o.License.OperatorSectionsEnabledAt }).SingleAsync();
+        row.SectionMask.Should().Be(0);
+        row.OperatorSectionsEnabledAt.Should().BeNull();
     }
 
     [Fact]
@@ -516,7 +606,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         var owner = await SeedOwnerAsync();
         var stock = await OperatorClientAsync(owner, "stock");
 
-        var products = await stock.GetAsync("/api/panel/products");
+        var products = await stock.GetAsync("/api/panel/products?view=catalog");
         var categories = await stock.GetAsync("/api/panel/categories");
 
         products.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -532,7 +622,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         var resp = await stock.GetAsync("/api/panel/customers");
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        (await TitleAsync(resp)).Should().Be("stock-staff-forbidden");
+        (await TitleAsync(resp)).Should().Be("section-forbidden");
     }
 
     [Fact]
@@ -548,7 +638,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         // 403 birçok sebepten dönebilir; testin DOĞRU sebebi doğrulaması lazım.
-        (await TitleAsync(resp)).Should().Be("stock-staff-forbidden");
+        (await TitleAsync(resp)).Should().Be("section-forbidden");
     }
 
     /// <summary>
@@ -567,7 +657,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 
         // Stok kısıtına takılan uç (işaretsiz) ve açık uç — ikisi de 200 olmalı.
         var customers = await legacy.GetAsync("/api/panel/customers");
-        var products = await legacy.GetAsync("/api/panel/products");
+        var products = await legacy.GetAsync("/api/panel/products?view=catalog");
 
         customers.StatusCode.Should().Be(HttpStatusCode.OK);
         products.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -691,7 +781,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         var resp = await CreateProductAsync(stock, "Maliyet yazmaya kalkış", cost: 100m);
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        // "stock-staff-forbidden" değil: uç açık, yasak olan yalnız bu alan.
+        // "section-forbidden" değil: uç açık, yasak olan yalnız bu alan.
         (await TitleAsync(resp)).Should().Be("cost-forbidden");
     }
 
@@ -704,14 +794,159 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         var created = await CreateProductAsync(owner, "Adı düzeltilecek", cost: 100m);
         var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
 
-        // Stok elemanı maliyeti göremediği için gövdeye null koyup geri gönderir;
-        // bu "sil" demek DEĞİL.
+        // Maliyeti göremeyen panel alanı gövdeye hiç koymaz; eksik alan "sil" demek DEĞİL.
         var put = await stock.PutAsJsonAsync($"/api/panel/products/{id}",
-            new { name = "Adı düzeltildi", defaultPrice = 250m, cost = (decimal?)null });
+            new { name = "Adı düzeltildi", defaultPrice = 250m });
         put.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var ownerView = await ReadProductAsync(owner, id);
         ownerView.Name.Should().Be("Adı düzeltildi");
         ownerView.Cost.Should().Be(100m);
+    }
+
+    private static Task<HttpResponseMessage> PutProductAsync(HttpClient client, Guid id, object body)
+        => client.PutAsJsonAsync($"/api/panel/products/{id}", body);
+
+    private static async Task SetPermissionsAsync(
+        HttpClient owner, Guid operatorId, PanelSection expected, PanelSection permissions)
+    {
+        var resp = await owner.PutAsJsonAsync($"/api/panel/operators/{operatorId}/permissions", new
+        {
+            permissions = PanelSections.Keys(permissions),
+            expectedPermissions = PanelSections.Keys(expected),
+        });
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>
+    /// Ürün maliyeti yalnız <c>reports</c> açık olana görünür; rol değil bölüm belirler. Göçte maliyeti gören
+    /// <c>staff</c> rolü, raporu kapalıyken maliyeti ne okur ne yazar ne de açık <c>null</c> ile siler. Alanı hiç
+    /// göndermeyen düzenleme ise serbest ve maliyete dokunmaz.
+    /// </summary>
+    [Fact]
+    public async Task RaporKapali_MaliyetOkunmazVeDegismez()
+    {
+        var owner = await SeedOwnerAsync();
+        var login = await LoginOperatorAsync(owner, "staff", PanelSections.Keys(PanelSection.Catalog));
+        var staff = WithAccess(login.Token);
+
+        var created = await CreateProductAsync(owner, "Maliyet gizli", cost: 100m);
+        created.StatusCode.Should().Be(HttpStatusCode.Created);
+        var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+
+        var view = await ReadProductAsync(staff, id);
+        view.Name.Should().Be("Maliyet gizli");
+        view.Cost.Should().BeNull();
+
+        // Sayı, açık null ve negatif değer: hepsi fiyat denetiminden önce aynı alan yasağına düşer.
+        foreach (var body in new object[]
+                 {
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = 5m },
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = (decimal?)null },
+                     new { name = "Ad değişmemeli", defaultPrice = 250m, cost = -1m },
+                 })
+        {
+            var put = await PutProductAsync(staff, id, body);
+            put.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await TitleAsync(put)).Should().Be("cost-forbidden");
+        }
+
+        var unchanged = await ReadProductAsync(owner, id);
+        unchanged.Name.Should().Be("Maliyet gizli");
+        unchanged.Cost.Should().Be(100m);
+
+        // Oluşturmada da alanın varlığı yeter: null bile yasak.
+        var createWithNull = await staff.PostAsJsonAsync("/api/panel/products",
+            new { name = "Yeni", defaultPrice = 250m, cost = (decimal?)null });
+        createWithNull.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await TitleAsync(createWithNull)).Should().Be("cost-forbidden");
+
+        // Alanı göndermeyen düzenleme ad değiştirir, maliyete dokunmaz; yanıt da maliyeti göstermez.
+        var rename = await PutProductAsync(staff, id, new { name = "Ad değişti", defaultPrice = 250m });
+        rename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await rename.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().BeNull();
+
+        var after = await ReadProductAsync(owner, id);
+        after.Name.Should().Be("Ad değişti");
+        after.Cost.Should().Be(100m);
+
+        // Arşiv ve geri açma yanıtları da (erken dönüş dahil) maliyeti göstermez.
+        foreach (var path in new[] { "archive", "archive", "unarchive", "unarchive" })
+        {
+            var resp = await staff.PostAsync($"/api/panel/products/{id}/{path}", null);
+            resp.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await resp.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().BeNull();
+        }
+
+        // Yeni üründe gönderilmeyen maliyet boş başlar.
+        var fresh = await staff.PostAsJsonAsync("/api/panel/products", new { name = "Maliyetsiz", defaultPrice = 250m });
+        fresh.StatusCode.Should().Be(HttpStatusCode.Created);
+        var freshId = (await fresh.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+        (await ReadProductAsync(owner, freshId)).Cost.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Eksik <c>cost</c> alanı "dokunma", açık <c>null</c> "temizle" demektir. Rapor izni aynı jetonla açılınca
+    /// <c>stock</c> rolü de maliyeti görür ve yazar; izin geri çekilince açık formdan gönderilen değer 403 alır ve
+    /// hiçbir alan değişmez. Sahip aynı yazma sözleşmesine uyar.
+    /// </summary>
+    [Fact]
+    public async Task Maliyet_EksikAlanIleAcikNullAyrilir()
+    {
+        var owner = await SeedOwnerAsync();
+        var login = await LoginOperatorAsync(owner, "stock", PanelSections.Keys(PanelSection.Catalog));
+        var stock = WithAccess(login.Token);
+
+        var created = await CreateProductAsync(owner, "Maliyetli", cost: 100m);
+        var id = (await created.Content.ReadFromJsonAsync<ProductCostView>())!.Id;
+        (await ReadProductAsync(stock, id)).Cost.Should().BeNull();
+
+        await SetPermissionsAsync(owner, login.OperatorId,
+            expected: PanelSection.Catalog, permissions: PanelSection.Catalog | PanelSection.Reports);
+
+        // Aynı jeton, sonraki istek: maliyet görünür ve yalnız ad güncellemesi onu korur.
+        (await ReadProductAsync(stock, id)).Cost.Should().Be(100m);
+        var rename = await PutProductAsync(stock, id, new { name = "Yalnız ad", defaultPrice = 250m });
+        rename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await rename.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().Be(100m);
+
+        var write = await PutProductAsync(stock, id, new { name = "Yalnız ad", defaultPrice = 250m, cost = 75m });
+        write.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().Be(75m);
+
+        var clear = await PutProductAsync(stock, id,
+            new { name = "Yalnız ad", defaultPrice = 250m, cost = (decimal?)null });
+        clear.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().BeNull();
+
+        var createWithCost = await CreateProductAsync(stock, "Raporlu yeni", cost: 40m);
+        createWithCost.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await createWithCost.Content.ReadFromJsonAsync<ProductCostView>())!.Cost.Should().Be(40m);
+
+        // Sahip: eksik alan korur, sayı yazar, açık null temizler.
+        var ownerRename = await PutProductAsync(owner, id, new { name = "Sahip adı", defaultPrice = 250m, cost = 60m });
+        ownerRename.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await PutProductAsync(owner, id, new { name = "Sahip yeni adı", defaultPrice = 250m }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        var ownerKept = await ReadProductAsync(owner, id);
+        ownerKept.Name.Should().Be("Sahip yeni adı");
+        ownerKept.Cost.Should().Be(60m);
+        (await PutProductAsync(owner, id, new { name = "Sahip yeni adı", defaultPrice = 250m, cost = (decimal?)null }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        (await ReadProductAsync(owner, id)).Cost.Should().BeNull();
+
+        // İzin geri çekilir: açık formdaki değer artık yasak, ad da değişmez.
+        (await PutProductAsync(owner, id, new { name = "Son ad", defaultPrice = 250m, cost = 90m }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        await SetPermissionsAsync(owner, login.OperatorId,
+            expected: PanelSection.Catalog | PanelSection.Reports, permissions: PanelSection.Catalog);
+
+        var stale = await PutProductAsync(stock, id, new { name = "Eski formdan", defaultPrice = 300m, cost = 90m });
+        stale.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await TitleAsync(stale)).Should().Be("cost-forbidden");
+        var final = await ReadProductAsync(owner, id);
+        final.Name.Should().Be("Son ad");
+        final.Cost.Should().Be(90m);
+        (await ReadProductAsync(stock, id)).Cost.Should().BeNull();
     }
 }

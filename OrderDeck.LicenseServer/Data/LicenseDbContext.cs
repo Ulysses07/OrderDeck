@@ -477,6 +477,16 @@ public class LicenseDbContext : DbContext
             // Same customer + device → upsert (no duplicate per device).
             b.HasIndex(d => new { d.CustomerId, d.DeviceId }).IsUnique();
             b.HasIndex(d => d.PushToken);
+            // Y18: bağ yalnız doğrulanmış oturumdan yazılır. Pasif satırda üçü de boş; sahipte eleman yok, elemanda var.
+            b.ToTable(t => t.HasCheckConstraint(PushDevice.PrincipalCheck,
+                "([RegisteredAsOwner] IS NULL AND [OperatorId] IS NULL AND [BindingId] IS NULL)"
+                + " OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 1 AND [OperatorId] IS NULL)"
+                + " OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 0 AND [OperatorId] IS NOT NULL)"));
+            // Bir teslim adresi tek etkin alıcıya bağlıdır: ortak cihazda önceki hesabın bağı yenisiyle birlikte
+            // kalamaz. Eşzamanlı iki kayıt da bu indekste ayrışır. Pasif (eski) satırlar filtre dışıdır.
+            b.HasIndex(d => d.PushToken, PushDevice.BoundTokenIndex)
+                .IsUnique()
+                .HasFilter("[RegisteredAsOwner] IS NOT NULL");
         });
 
         mb.Entity<Payment>(b =>
@@ -626,6 +636,9 @@ public class LicenseDbContext : DbContext
             b.Property(o => o.Name).HasMaxLength(200).IsRequired();
             b.Property(o => o.PasswordHash).HasMaxLength(256).IsRequired();
             b.Property(o => o.Role).HasMaxLength(16).IsRequired();
+            // Varsayılan değer yok: eski imajın eklediği satır null kalır ve erişim vermez.
+            b.ToTable(t => t.HasCheckConstraint("CK_OperatorUsers_SectionMask",
+                "[SectionMask] IS NULL OR ([SectionMask] >= 0 AND [SectionMask] <= 511)"));
             b.HasOne(o => o.License).WithMany()
                 .HasForeignKey(o => o.LicenseId).OnDelete(DeleteBehavior.Cascade);
             // Aynı License altında aynı email'den ikinci kayıt olmasın.

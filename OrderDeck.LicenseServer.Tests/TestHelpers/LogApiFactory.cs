@@ -17,11 +17,14 @@ public sealed class LogApiFactory : ApiFactory
     }
 }
 
-/// <summary>Information ve üstü günlük satırlarını kategori, düzey, biçimlenmiş metin ve istisnayla toplar (iş parçacığı
-/// güvenli). Tek bir <c>ILogger&lt;T&gt;</c>'yi elle veren testler için <see cref="LogRecorder{T}"/>.</summary>
-public sealed class LogRecorderProvider : ILoggerProvider
+/// <summary>Information (ya da verilen alt sınır) ve üstü günlük satırlarını kategori, düzey, biçimlenmiş metin ve
+/// istisnayla toplar (iş parçacığı güvenli). Tek bir <c>ILogger&lt;T&gt;</c>'yi elle veren testler için
+/// <see cref="LogRecorder{T}"/>. Alt sınır Information'ın altındaysa host'un süzgecini de bu sağlayıcı için açmak
+/// gerekir (<c>AddFilter&lt;LogRecorderProvider&gt;</c>).</summary>
+public sealed class LogRecorderProvider(LogLevel minimum = LogLevel.Information) : ILoggerProvider
 {
     private readonly ConcurrentQueue<LogEntry> _entries = new();
+    private readonly LogLevel _minimum = minimum;
 
     public IReadOnlyList<LogEntry> Entries => _entries.ToArray();
 
@@ -35,7 +38,7 @@ public sealed class LogRecorderProvider : ILoggerProvider
     private sealed class Recorder(LogRecorderProvider owner, string category) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= owner._minimum;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {

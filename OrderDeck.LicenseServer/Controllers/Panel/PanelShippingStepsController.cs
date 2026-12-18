@@ -43,9 +43,10 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <para><b>Panel lisansı (S3a Karar 16).</b> Uçlar kiracının panel lisansınındır (<see cref="BankTransferReader.BankLicenseAsync"/>,
 /// havale uçlarıyla aynı tanım): çok lisanslı kiracıda adımın başka lisansta olması 404'tür.</para>
 /// <para><b>Veri.</b> Ad (FullName), görünen ad ve mesaj metni hiçbir uçta dönmez; kullanıcı adı yalnız listenin müşterisinde (silinmiş
-/// müşteride boş), aday ucunda dönmez (§6). Okuma denetimi yazılmaz: hareket metni ve IBAN dönmez (S3a Karar 18 emsali). Uçlar
-/// <c>[AllowStockStaff]</c> taşımaz: personel listeyi okur ve karar verir (§16-1), stok personeli 403 alır
-/// (<see cref="StockStaffScopeFilter"/>).</para>
+/// müşteride boş), aday ucunda dönmez (§6). Okuma denetimi yazılmaz: hareket metni ve IBAN dönmez (S3a Karar 18 emsali).</para>
+/// <para><b>Yetki (Y08).</b> Liste <c>payments</c> ister; aday ve karar yalnız sahibindir (masaüstünden gelir, aday yanıtı sipariş,
+/// fiyat ve yayın bilgisi taşır): her eleman 403 <c>owner-only</c> alır, bağlamadan ve banka başlığından önce
+/// (<see cref="PanelAccessFilter"/>).</para>
 /// <para>Prod'da canlı ve verisiz: karar katmanı uyurken adım doğmaz, liste boş, aday ucu ve karar 404.</para>
 /// </summary>
 [ApiController]
@@ -62,6 +63,7 @@ public sealed class PanelShippingStepsController(
     /// <param name="state">Yalnız <c>pending</c>.</param>
     /// <param name="ct">İptal.</param>
     [HttpGet]
+    [PanelAccess(PanelSection.Payments)]
     public async Task<IActionResult> List([FromQuery] string? state, CancellationToken ct)
     {
         if (state?.Trim().ToLowerInvariant() != ShippingStepReader.PendingState)
@@ -77,6 +79,7 @@ public sealed class PanelShippingStepsController(
     /// <param name="stepId">Kargo adımı.</param>
     /// <param name="ct">İptal.</param>
     [HttpGet("{stepId:guid}/candidates")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Candidates(Guid stepId, CancellationToken ct)
     {
         var license = await PanelBankLicenseScopeFilter.ResolveAsync(HttpContext, reader, ct);
@@ -101,6 +104,7 @@ public sealed class PanelShippingStepsController(
     /// <param name="request">Karar, adımın jetonu, dosyanın sürümü, istek kimliği ve seçim.</param>
     /// <param name="ct">İptal.</param>
     [HttpPost("{stepId:guid}/decide")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Decide(Guid stepId, [FromBody] ShippingDecideRequest request, CancellationToken ct)
     {
         var tokens = request.OrderIds;

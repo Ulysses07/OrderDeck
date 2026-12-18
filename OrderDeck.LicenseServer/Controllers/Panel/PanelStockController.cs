@@ -19,13 +19,13 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// Panelin stok yüzü: bakiye okuma, mal kabul girişi, sayım düzeltmesi ve
 /// hareket dökümü.
 ///
-/// Tümü <see cref="AllowStockStaffAttribute"/> taşır — stok elemanının işi
-/// tam olarak budur. Öznitelik yalnız metotlara konabiliyor (derleyici
-/// zorluyor), yani yarın bu sınıfa eklenen bir uç kendiliğinden açık gelmez.
+/// Tümü <c>stock</c> bölümü ister (<see cref="PanelAccessAttribute"/>, Y08). Kural yalnız
+/// metotlara konabiliyor (derleyici zorluyor), yani yarın bu sınıfa eklenen bir uç
+/// kendiliğinden açık gelmez.
 ///
 /// Spec'in "müşteri, sipariş, ödeme ve ciro bilgilerini göremez" kuralı
 /// bozulmuyor: hareket dökümü ürün/miktar/sebep alanlarını döner, satışı yapan
-/// müşteriyi değil.
+/// müşteriyi değil; sipariş bağı yalnız <c>orders</c> açıkken dolar.
 /// </summary>
 [ApiController]
 [Route("api/panel/stock")]
@@ -99,7 +99,7 @@ public sealed class PanelStockController : ControllerBase
     /// lisansın tamamı döner.
     /// </summary>
     [HttpGet("balances")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public async Task<IActionResult> Balances(
         [FromQuery] Guid[]? productId, CancellationToken ct)
     {
@@ -132,7 +132,7 @@ public sealed class PanelStockController : ControllerBase
 
     /// <summary>Tekil ve tam sayımın ortak başlangıcı. Kargo adetleri serbest stok sayımında yalnız bilgi verir.</summary>
     [HttpGet("count-context")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public async Task<IActionResult> CountContext([FromQuery] Guid productId, CancellationToken ct)
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
@@ -171,7 +171,7 @@ public sealed class PanelStockController : ControllerBase
 
     /// <summary>Hareket dökümü — en yeni önce.</summary>
     [HttpGet("movements")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public async Task<IActionResult> Movements(
         [FromQuery] Guid productId,
         [FromQuery] Guid? productVariantId,
@@ -183,10 +183,11 @@ public sealed class PanelStockController : ControllerBase
 
         take = Math.Clamp(take, 1, 500);
 
-        // Stok elemanı sipariş bilgisi göremez (sınıf özetindeki kural).
-        // OrderId siparişe götüren bir tutamaç, o yüzden ona boş dönüyor —
-        // uç kapanmıyor, yalnız bu alan maskeleniyor (maliyet maskesiyle aynı).
-        var hideOrder = User.GetOperatorRole() == OperatorRoles.Stock;
+        // OrderId siparişe götüren bir tutamaç: yalnız `orders` bölümü açık olana
+        // dolu döner (sahip her zaman). Karar rolden veya jetondan değil, bu
+        // istekte veritabanından okunan erişimden gelir; erişim okunamadıysa
+        // gizli. Uç kapanmıyor, yalnız bu alan maskeleniyor (maliyet maskesiyle aynı).
+        var hideOrder = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Orders) != true;
 
         var q = _db.StockMovements
             .Where(m => m.LicenseId == licenseId.Value && m.ProductId == productId);
@@ -207,7 +208,7 @@ public sealed class PanelStockController : ControllerBase
 
     /// <summary>Mal kabul / stok girişi.</summary>
     [HttpPost("entries")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public async Task<IActionResult> CreateEntry(
         [FromBody] CreateEntryRequest req, CancellationToken ct)
     {
@@ -287,14 +288,14 @@ public sealed class PanelStockController : ControllerBase
             m.LicenseId == licenseId && m.RequestId == requestId && m.Reason == StockMovementReason.Entry, ct);
 
     [HttpPost("counts")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public Task<IActionResult> CreateCount(
         [FromBody] CreateCountRequest req, CancellationToken ct)
         => CountAsync(req.ProductId, [new CountLine(req.ProductVariantId, req.CountedQuantity)],
             req.Note, req.ExpectedVersion, full: false, ct);
 
     [HttpPost("full-counts")]
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     public Task<IActionResult> CreateFullCount(
         [FromBody] FullCountRequest req, CancellationToken ct)
         => CountAsync(req.ProductId, req.Lines, req.Note, req.ExpectedVersion, full: true, ct);

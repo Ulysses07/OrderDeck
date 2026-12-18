@@ -56,6 +56,7 @@ public sealed class PanelWhatsAppApprovedTemplatesController : ControllerBase
         string? UnsupportedReason);
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);

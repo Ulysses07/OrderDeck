@@ -1,0 +1,41 @@
+<!-- dotnet build OrderDeck.LicenseServer.Tests/TestHelpers/OperatorAccessHosts.proj -m:1
+     Tek sürüm için: -p:Only=X ya da -p:Only=A. Git'ten yalnız okur; arşiv ve çıktı sürüm başına ayrı dizinde.
+     Y32 provasının sürümleri: X = yetki öncesi master (stok düzeltmeleri birleşmiş, #589), A = ilk kesimin sunucusu
+     (Y00–Y31 tamam). B güncel ağaçtır ve süreç içinde koşar; burada derlenmez.
+     Aşağıdaki Sha'lar tek kaynaktır; OperatorAccessRollbackTests bu dosyadan okur. Prova, derlenmiş sunucu DLL'inin
+     ürün sürümündeki commit Sha'yla aynı değilse (Sha değişti, derleme yinelenmedi) ya da kaynak sabitleri bayatsa
+     başarısız olur. Birleşmeden önce A'nın imaj yolları (sunucu ağaçları ve kök derleme dosyaları) HEAD'le, X'inkiler
+     origin/master'la aynı olmalı. Birleşmeden sonra (A origin/master'ın atası) A prodda koşan geri dönüş hedefidir ve
+     origin/master'la aynı olmalı; X ilk kesimin hedefi olarak A'nın atası kalır, A'yı içeren commit'e taşınmaz. Son
+     sunucu commit'inden sonra A'yı yeniden sabitleyip derleyin; birleşmeden sonra A'yı birleşmiş master commit'ine
+     taşıyın (dal silinince eski Sha kaybolur). -->
+<Project DefaultTargets="Build">
+  <PropertyGroup>
+    <Tests>OrderDeck.LicenseServer.Tests</Tests>
+    <Root>$(MSBuildThisFileDirectory)../..</Root>
+    <Out>$(MSBuildThisFileDirectory)../obj/Y32</Out>
+    <Files>Directory.Build.targets Directory.Packages.props global.json OrderDeck.LicenseServer OrderDeck.PdfParsing OrderDeck.Shared OrderDeck.Tests/Sales/Rules $(Tests)/$(Tests).csproj</Files>
+  </PropertyGroup>
+  <ItemGroup>
+    <Version Include="X" Sha="e1304d63ce4da30809dbdaa2400e998d74cae6c2" Condition="'$(Only)' == '' Or '$(Only)' == 'X'" />
+    <Version Include="A" Sha="b0596f8d83978164b6111133e7e5c73fe58887a4" Condition="'$(Only)' == '' Or '$(Only)' == 'A'" />
+    <Helper Include="ApiFactory;RelationalApiFactory;TestEmailSender;RecordingNotificationSender;RecordingSmsSender;FakeTenantSmsSender;FakeBroadcastMediaStorage" />
+  </ItemGroup>
+
+  <Target Name="Restore" Outputs="%(Version.Identity)">
+    <PropertyGroup>
+      <Dir>$(Out)/%(Version.Identity)</Dir>
+    </PropertyGroup>
+    <MakeDir Directories="$(Dir)" />
+    <Exec WorkingDirectory="$(Root)" Command="git archive --format=tar --output=&quot;$(Dir)/source.tar&quot; %(Version.Sha) -- $(Files) @(Helper->'$(Tests)/TestHelpers/%(Identity).cs', ' ')" />
+    <Exec WorkingDirectory="$(Dir)" Command="tar -xf source.tar" />
+    <Copy SourceFiles="OperatorAccessHost.cs" DestinationFolder="$(Dir)/$(Tests)/TestHelpers" />
+    <WriteLinesToFile File="$(Dir)/Main.cs" Lines="await OrderDeck.LicenseServer.Tests.TestHelpers.OperatorAccessHost.RunAsync()%3B" Overwrite="true" />
+    <MSBuild Projects="$(Dir)/$(Tests)/$(Tests).csproj" Targets="Restore" />
+  </Target>
+
+  <Target Name="Build" Outputs="%(Version.Identity)">
+    <MSBuild Projects="$(Out)/%(Version.Identity)/$(Tests)/$(Tests).csproj" Targets="Build"
+             Properties="Configuration=Debug;SourceRevisionId=%(Version.Sha);UseAppHost=true;GeneratedProgramFile=$(Out)/%(Version.Identity)/Main.cs;UseSharedCompilation=false" />
+  </Target>
+</Project>

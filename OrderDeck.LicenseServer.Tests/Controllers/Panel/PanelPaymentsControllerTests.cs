@@ -12,11 +12,11 @@ using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
-public class PanelPaymentsControllerTests : IClassFixture<ApiFactory>
+public class PanelPaymentsControllerTests : IClassFixture<OperatorPanelApiFactory>
 {
     private readonly ApiFactory _factory;
 
-    public PanelPaymentsControllerTests(ApiFactory factory) => _factory = factory;
+    public PanelPaymentsControllerTests(OperatorPanelApiFactory factory) => _factory = factory;
 
     private async Task<(HttpClient client, Guid customerId, Guid licenseId)> CreateAuthedCustomerWithLicenseAsync()
     {
