@@ -320,4 +320,42 @@ public class CatalogReplicaRepositoryTests
         repo.GetBroadcastCodes("p1").Select(c => c.Code)
             .Should().Equal("KAR", "ATES");
     }
+
+    // ── yayın dışı satışın ürün araması (plan 2026-12-18 W06) ─────────────
+
+    [Fact]
+    public void YerelArama_KodAdBarkod()
+    {
+        var repo = Make(out _);
+        var shirt = new CatalogProduct("p-shirt", null, "SK00101", "SK00101", "Kışlık Gömlek", 450m, null,
+            "Beden", 2, null, null, null, 0);
+        repo.Replace(
+            [shirt, Product("p-mug", "SK00202", "Kupa"), Product("p-scarf", "SK00303", "Atkı")],
+            [
+                new CatalogVariant("v-m", "p-shirt", "M", null, "8690000000101", true, 0),
+                new CatalogVariant("v-xl", "p-shirt", "XL", null, "8690000000118", true, 1),
+                new CatalogVariant("v-s", "p-shirt", "S", null, "8690000000125", false, 2),
+                new CatalogVariant("v-mug", "p-mug", null, null, null, true, 0),
+            ],
+            [], []);
+
+        // SK kodu: büyük/küçük harf önemsiz, parça da bulur.
+        repo.SearchForSale("sk00202").Select(p => p.Id).Should().Equal("p-mug");
+        // Türkçe harfli ad: yazılan da saklanan da aynı normalleştiriciden geçer.
+        repo.SearchForSale("kışlık gömlek").Select(p => p.Id).Should().Equal("p-shirt");
+        repo.SearchForSale("KISLIK").Select(p => p.Id).Should().Equal("p-shirt");
+        var found = repo.SearchForSale("gomlek").Should().ContainSingle().Subject;
+        found.DefaultPrice.Should().Be(450m);
+        found.Axis1Name.Should().Be("Beden");
+        // Tam barkod: ham (yalnız kırpılır), yalnız etkin varyant; parça barkod bulmaz.
+        repo.SearchForSale("8690000000118").Select(p => p.Id).Should().Equal("p-shirt");
+        repo.SearchForSale("  8690000000118 ").Select(p => p.Id).Should().Equal("p-shirt");
+        repo.SearchForSale("869000000011").Should().BeEmpty("barkod parça eşleşmez");
+        repo.SearchForSale("8690000000125").Should().BeEmpty("pasif bedenin barkodu satılmaz");
+        // Çok sonuç: kod sırasıyla, sınırlı.
+        repo.SearchForSale("SK00").Select(p => p.Id).Should().Equal("p-shirt", "p-mug", "p-scarf");
+        repo.SearchForSale("SK00", take: 2).Select(p => p.Id).Should().Equal("p-shirt", "p-mug");
+        repo.SearchForSale("k").Should().BeEmpty("iki karakterden kısa iğne aramaz");
+        repo.SearchForSale("yok yok").Should().BeEmpty();
+    }
 }
