@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -65,11 +66,51 @@ public sealed record SaleProductDto(
 /// <summary>Satış aramasındaki etkin varyant.</summary>
 public sealed record SaleVariantDto(Guid Id, string? Axis1Value, string? Axis2Value);
 
+/// <summary>"Ürün ekle" isteği.</summary>
+/// <param name="RequestId">Panelin istemcide ürettiği kimlik; komut kimliğidir. Aynı kimlik ve içerik ilk sonucu alır,
+/// farklı içerik 409 <c>content-conflict</c>. Boşsa 400.</param>
+/// <param name="Lines">Satış satırları, verildiği sırada (<c>add-sale</c> sınırları).</param>
+public sealed record AddOffBroadcastSaleRequest(Guid RequestId, IReadOnlyList<AddSaleLineRequest> Lines);
+
+/// <summary>Bir satış satırı. <c>NewOrderId</c> panelde üretilir, tekrarda aynı gider.</summary>
+/// <param name="Price">Zorunlu; boşsa 400. 0 TL yalnız <c>ZeroPriceConfirmed</c> ile.</param>
+public sealed record AddSaleLineRequest(
+    Guid NewOrderId, Guid ProductId, Guid? ProductVariantId, decimal? Price, bool ZeroPriceConfirmed);
+
+/// <summary>Yayın dışı satışın sonucu: günün oturumu ve yazılan siparişler, istekteki sırayla.</summary>
+public sealed record OffBroadcastSaleResultDto(
+    Guid RequestId, Guid SessionId, string SessionTitle, IReadOnlyList<OffBroadcastSaleOrderDto> Orders);
+
+/// <summary>Yazılan satış satırı.</summary>
+public sealed record OffBroadcastSaleOrderDto(Guid Id, string? Code, string MessageText, decimal Price);
+
+/// <summary>Kargoya çıkmamış satırların toplu iptali.</summary>
+/// <param name="RequestId">Komut kimliği (<see cref="AddOffBroadcastSaleRequest.RequestId"/> gibi).</param>
+/// <param name="Lines">Seçilen satırlar, <c>sales-actions</c>'ta okunan sürümleriyle.</param>
+/// <param name="Reason">İptal nedeni (<c>cancel</c> ile aynı sınır).</param>
+public sealed record CancelOrdersRequest(Guid RequestId, IReadOnlyList<CancelOrderLine> Lines, string Reason);
+
+/// <summary>Seçilen satır ve okunan sürümü.</summary>
+public sealed record CancelOrderLine(Guid OrderId, int Version);
+
+/// <summary>Toplu iptalin sonucu: bu komutla iptal edilen satırlar.</summary>
+public sealed record CancelOrdersResultDto(Guid RequestId, IReadOnlyList<Guid> Cancelled);
+
+/// <summary>Komut retinin <c>current</c> öğesi panelde: yalnız kimlik, sürüm ve iptal durumu; ad ve metin yok.</summary>
+public sealed record PanelOrderStateDto(Guid Id, int Version, bool Cancelled);
+
 /// <summary>
 /// Panel müşteri kartından yayın dışı satış ve kargoya çıkmamış satırların toplu iptali (plan 2026-12-18, tasarım §6).
 /// Eylemler yalnız <c>orders</c> ister. Kiracı denetimi ve lisans <see cref="CustomerIdResolver.LocateForTenantAsync"/>
 /// ile alınır: müşteri kimliği hesabın bir lisansında olmalı (kopya kimliği de bulunur, asıl kayda çözülür), değilse
 /// 404. GUID olmayan (sunucuya eşitlenmemiş) müşteri kimliği 409 <c>customer-not-synced</c>.
+///
+/// <para>İki yazma ucu (<see cref="AddSale"/>, <see cref="CancelOrders"/>) <see cref="SalesCommandService.ExecutePanelAsync"/>
+/// yolundan geçer: panelin <c>requestId</c>'si komut kimliğidir, kayıt, özet ve tekrar o hattındır. Komut yükünün
+/// müşterisi rotadaki <b>ham</b> kimliktir (küçük harf <c>N</c>), çözülmüş asıl kayıt değil: asıl kayıt komut uygulanırken
+/// çözülür, iki deneme arasında müşteri birleştirilse de tekrar aynı özeti üretir. Komutun reddi ProblemDetails'tir
+/// (<c>title</c> = kod); <c>current</c> yalnız kimlik, sürüm ve iptal durumu taşır (<see cref="PanelOrderStateDto"/>).
+/// Günlüğe yalnız lisans, istek kimliği ve sayı yazılır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -88,19 +129,25 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
     /// <summary>Satış aramasının en çok sonucu.</summary>
     public const int MaxSaleProducts = 20;
 
+    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _customerIds;
     private readonly OffBroadcastOptions _offBroadcast;
     private readonly IBroadcastMediaStorage _storage;
+    private readonly SalesCommandService _commands;
+    private readonly ILogger<PanelOffBroadcastSalesController> _log;
 
     public PanelOffBroadcastSalesController(
         LicenseDbContext db, CustomerIdResolver customerIds, IOptions<OffBroadcastOptions> offBroadcast,
-        IBroadcastMediaStorage storage)
+        IBroadcastMediaStorage storage, SalesCommandService commands, ILogger<PanelOffBroadcastSalesController> log)
     {
         _db = db;
         _customerIds = customerIds;
         _offBroadcast = offBroadcast.Value;
         _storage = storage;
+        _commands = commands;
+        _log = log;
     }
 
     /// <summary>
@@ -247,6 +294,137 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
                 own.FirstOrDefault(v => v.Scanned)?.Id);
         }).ToList());
     }
+
+    /// <summary>
+    /// "Ürün ekle": yayın dışı satış (<c>add-sale</c>) günün yayın dışı oturumuna. Yalnız <c>orders</c> ister. Yanıt
+    /// günün oturumu ve yazılan siparişlerdir; aynı <c>requestId</c> ve gövdenin tekrarı aynı yanıtı alır. Retler komut
+    /// hattınındır: Mod Off 409 <c>mode-off</c> (tekrar denetiminden önce); tekrar denetiminden sonra
+    /// <c>off-broadcast-not-ready</c>, <c>product-unavailable</c>, <c>customer-unavailable</c>, <c>stale</c>; aynı kimlik
+    /// başka içerikle 409 <c>content-conflict</c>; bozuk gövde ve boş <c>requestId</c> 400.
+    /// </summary>
+    [HttpPost("{customerId}/off-broadcast-sales")]
+    [PanelAccess(PanelSection.Orders)]
+    public async Task<IActionResult> AddSale(string customerId, AddOffBroadcastSaleRequest req, CancellationToken ct)
+    {
+        if (!Guid.TryParse(customerId, out var requestedId))
+            return Problem(title: CustomerNotSyncedTitle, statusCode: StatusCodes.Status409Conflict,
+                detail: "Müşteri henüz sunucuya eşitlenmedi.");
+
+        if (await _customerIds.LocateForTenantAsync(User.GetTenantCustomerId(), requestedId, ct)
+            is not { } located)
+            return NotFound();
+        var licenseId = located.LicenseId;
+
+        // Ham kimlik, çözülmüş asıl kayıt değil: asıl kayıt komut uygulanırken çözülür.
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            customerId = requestedId.ToString("N"),
+            items = req.Lines?.Select(l => l is null
+                ? null
+                : new
+                {
+                    newOrderId = l.NewOrderId,
+                    productId = l.ProductId,
+                    productVariantId = l.ProductVariantId,
+                    price = l.Price,
+                    zeroPriceConfirmed = l.ZeroPriceConfirmed,
+                }).ToList(),
+        }, Web);
+
+        var reply = await _commands.ExecutePanelAsync(
+            licenseId, req.RequestId, AddSaleCommandHandler.KindName, payload, expected: null, ct);
+        Log(AddSaleCommandHandler.KindName, licenseId, req.RequestId, req.Lines?.Count ?? 0, reply);
+        return Reply(reply, response =>
+        {
+            // Siparişler istekteki sırayla, hepsi günün tek oturumunda.
+            var session = response.Sessions.Single();
+            return new OffBroadcastSaleResultDto(
+                req.RequestId, session.Id, session.Title ?? string.Empty,
+                response.Orders.Select(o => new OffBroadcastSaleOrderDto(o.Id, o.Code, o.MessageText, o.Price))
+                    .ToList());
+        });
+    }
+
+    /// <summary>
+    /// Kargoya çıkmamış satırların toplu iptali (<c>cancel-unshipped</c>): müşterinin kargo kilidi altında hepsi ya da
+    /// hiçbiri. Yalnız <c>orders</c> ister; yayın dışı satış kapısına bakmaz. Her satır <c>sales-actions</c>'ta okunan
+    /// sürümüyle gelir (komutun <c>expected</c>'ı). Yanıt bu komutla iptal edilen satırlardır; tekrar aynı yanıtı alır.
+    /// Retler 409 <c>selection-changed</c>, <c>stale</c>, <c>session-live</c>, <c>mode-off</c>,
+    /// <c>content-conflict</c>; bozuk gövde ve boş <c>requestId</c> 400.
+    /// </summary>
+    [HttpPost("{customerId}/order-cancellations")]
+    [PanelAccess(PanelSection.Orders)]
+    public async Task<IActionResult> CancelOrders(string customerId, CancelOrdersRequest req, CancellationToken ct)
+    {
+        if (!Guid.TryParse(customerId, out var requestedId))
+            return Problem(title: CustomerNotSyncedTitle, statusCode: StatusCodes.Status409Conflict,
+                detail: "Müşteri henüz sunucuya eşitlenmedi.");
+
+        if (await _customerIds.LocateForTenantAsync(User.GetTenantCustomerId(), requestedId, ct)
+            is not { } located)
+            return NotFound();
+        var licenseId = located.LicenseId;
+
+        var lines = req.Lines ?? [];
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            customerId = requestedId.ToString("N"),
+            items = lines.Select(l => l?.OrderId).ToList(),
+            reason = req.Reason,
+        }, Web);
+        var expected = lines.Select(l => new SalesCommandExpectedDto(l?.OrderId, l?.Version)).ToList();
+
+        var reply = await _commands.ExecutePanelAsync(
+            licenseId, req.RequestId, CancelUnshippedCommandHandler.KindName, payload, expected, ct);
+        Log(CancelUnshippedCommandHandler.KindName, licenseId, req.RequestId, lines.Count, reply);
+        return Reply(reply, response =>
+        {
+            var result = response.Result.Deserialize<SalesCommandResult>(Web)
+                         ?? throw new InvalidOperationException("Komutun sonucu okunamadı.");
+            return new CancelOrdersResultDto(req.RequestId, result.Changed);
+        });
+    }
+
+    /// <summary>
+    /// Komut sonucunu yanıta çevirir: başarı 200, ret ProblemDetails (<c>title</c> = kod, ek üyeler komutunkiler).
+    /// Retin satırları akış biçimindedir (ad, kullanıcı adı, mesaj metni; seçimdeki başka müşterinin satırı dahil):
+    /// <c>current</c> panelde yalnız kimlik, sürüm ve iptal durumudur; dosyaların akış biçimi (<c>currentShipments</c>)
+    /// panel sözleşmesinde yoktur, gönderilmez.
+    /// </summary>
+    private IActionResult Reply<T>(SalesCommandReply reply, Func<SalesCommandResponse, T> success)
+    {
+        switch (reply)
+        {
+            case SalesCommandSucceeded succeeded:
+                return Ok(success(succeeded.Response));
+            case SalesCommandFailed failed:
+                var problem = Problem(title: failed.Code, detail: failed.Detail, statusCode: failed.StatusCode);
+                var details = (ProblemDetails)problem.Value!;
+                foreach (var (key, value) in failed.Extensions)
+                {
+                    if (key == "currentShipments") continue;
+                    if (key == "current")
+                    {
+                        if (value is IEnumerable<SalesOrderItem> rows)
+                            details.Extensions[key] = rows
+                                .Select(o => new PanelOrderStateDto(o.Id, o.Version, o.CancelledAt is not null))
+                                .ToList();
+                        continue;
+                    }
+                    details.Extensions[key] = value;
+                }
+                return problem;
+            default:
+                throw new InvalidOperationException($"Bilinmeyen komut sonucu: {reply.GetType().Name}");
+        }
+    }
+
+    /// <summary>Günlüğe yalnız tür, sonuç kodu, lisans, istek kimliği ve satır sayısı.</summary>
+    private void Log(string kind, Guid licenseId, Guid requestId, int lines, SalesCommandReply reply) =>
+        _log.LogInformation(
+            "panel: {Kind} {Status} (license={LicenseId}, request={RequestId}, satır={Lines})",
+            kind, reply is SalesCommandFailed failed ? failed.StatusCode : StatusCodes.Status200OK,
+            licenseId, requestId, lines);
 
     /// <summary>Satış aramasının okuduğu varyant alanları; barkodun kendisi okunmaz, yalnız sorguya eşitliği.</summary>
     private sealed record SaleVariantRow(
