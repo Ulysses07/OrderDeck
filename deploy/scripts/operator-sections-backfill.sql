@@ -3,7 +3,8 @@
 --
 -- NE YAPAR
 --   OperatorSections göçünün Up'ı bu deyimi bir kez çalıştırır (aynı metin: Data/Migrations/*_OperatorSections.cs,
---   OperatorSections.BackfillSql; OperatorSectionsMigrationScriptTests ikisini karşılaştırır). Bu dosya aynı
+--   OperatorSections.BackfillSql; OperatorSectionsMigrationTestsScript.
+--   OperatorSections_BetikYalnizEkler_TekrarDosyasiylaAyniDoldurur ikisini karşılaştırır). Bu dosya aynı
 --   doldurmanın TEKRARIDIR: ilk kesim başarısız olup X imajına dönüldüyse, eski yazıcının sütunu tanımadan
 --   eklediği null satırlar için. EF uygulanmış göçü yeniden çalıştırmaz.
 --
