@@ -102,6 +102,39 @@ public sealed class LabelRepository
         return rows.Select(Map).ToList();
     }
 
+    /// <summary>
+    /// Basılmamış yayın dışı etiketlerin seçim kuralı (plan 2026-12-18 W03): kuyruğun kuralı
+    /// (<see cref="GetUnprintedBySession"/>: basılmamış, iptal edilmemiş, <see cref="NotCoveredByPendingCommand"/>), geçici
+    /// yedek hariç, oturumu günlük yayın dışı oturum (<c>OffBroadcastDay</c> dolu, göç 052). Oturumun kökeni süzülmez:
+    /// günlük oturum sunucuda doğar ve her bilgisayara akışla iner.
+    /// </summary>
+    private const string UnprintedOffBroadcastFilter =
+        @"PrintedAt IS NULL AND CancelledAt IS NULL AND IsTentativeBackup = 0
+                AND EXISTS (SELECT 1 FROM StreamSession s WHERE s.Id = Label.SessionId AND s.OffBroadcastDay IS NOT NULL)
+                AND " + NotCoveredByPendingCommand;
+
+    /// <summary>"Basılmamış yayın dışı etiketler" listesi (plan 2026-12-18 W03): bütün günlerin basılabilir satırları,
+    /// gün (<c>OffBroadcastDay</c>, <c>yyyy-MM-dd</c>) ve <c>AddedAt</c> sırasıyla. Seçim kuralı
+    /// <see cref="UnprintedOffBroadcastFilter"/>; sayaç <see cref="CountUnprintedOffBroadcast"/> aynı kuralı sayar.</summary>
+    public IReadOnlyList<Label> GetUnprintedOffBroadcast()
+    {
+        using var conn = _factory.Open();
+        var rows = conn.Query<Row>(
+            @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
+                     Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
+              FROM Label
+              WHERE " + UnprintedOffBroadcastFilter + @"
+              ORDER BY (SELECT s.OffBroadcastDay FROM StreamSession s WHERE s.Id = Label.SessionId), AddedAt").ToList();
+        return rows.Select(Map).ToList();
+    }
+
+    /// <summary>Sağ paneldeki "Yayın dışı (N)" sayacı: <see cref="GetUnprintedOffBroadcast"/> ile aynı kural.</summary>
+    public int CountUnprintedOffBroadcast()
+    {
+        using var conn = _factory.Open();
+        return conn.ExecuteScalar<int>("SELECT COUNT(*) FROM Label WHERE " + UnprintedOffBroadcastFilter);
+    }
+
     /// <summary>R7-04 (PO-02): verilen oturum DIŞINDA kalan basılmamış,
     /// iptal edilmemiş etiketler. Kuyruk yalnız aktif oturumdan yüklendiği
     /// için önceki yayından basılmadan kalan etiketler ekranda görünmez —
