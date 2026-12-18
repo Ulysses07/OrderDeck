@@ -87,7 +87,11 @@ public sealed record PanelAccess(
         return true;
     }
 
-    /// <summary>Veritabanındaki maskeyi bölümlere çevirir. Null ve 0–511 dışı değer hiçbir bölüm açmaz.</summary>
-    internal static PanelSection FromMask(int? mask) =>
+    /// <summary>
+    /// Veritabanındaki maskeyi bölümlere çevirir. Null ve 0–511 dışı değer hiçbir bölüm açmaz. Ham maske
+    /// <see cref="PanelSections.Keys"/>'e ya da <see cref="Allows"/>'a yalnız bu çeviriden geçerek gider
+    /// (<c>Keys</c> tanımsız bitleri yok sayar ama negatif sayıyı reddetmez).
+    /// </summary>
+    public static PanelSection FromMask(int? mask) =>
         mask is int value && value >= 0 && value <= (int)PanelSection.All ? (PanelSection)value : PanelSection.None;
 }

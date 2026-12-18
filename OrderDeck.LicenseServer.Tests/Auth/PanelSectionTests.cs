@@ -57,7 +57,26 @@ public class PanelSectionTests
         // Bilinmeyen bitler izin sayılmaz.
         PanelSections.Keys((PanelSection)512).Should().BeEmpty();
         PanelSections.Keys((PanelSection)(512 | 4)).Should().Equal("catalog");
-        PanelSections.Keys((PanelSection)(-1)).Should().Equal(Ordered);
+    }
+
+    /// <summary>
+    /// Kayıtlı ham maske izin sözlüğüne yalnız <see cref="PanelAccess.FromMask"/> üzerinden girer: null, negatif ve
+    /// 511'i aşan değer (eski yazıcı, CHECK öncesi satır, bellekteki bozuk değer) hiçbir bölüm açmaz; "hepsi" sayılmaz.
+    /// </summary>
+    [Fact]
+    public void GecersizMaske_HicbirBolumAcmaz()
+    {
+        foreach (var mask in new int?[] { null, -1, int.MinValue, 512, 512 | 4, 1023, int.MaxValue })
+        {
+            var sections = PanelAccess.FromMask(mask);
+            sections.Should().Be(PanelSection.None, $"maske {mask?.ToString() ?? "null"}");
+            PanelSections.Keys(sections).Should().BeEmpty();
+            new PanelAccess(false, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), sections, true)
+                .Allows(PanelSection.All).Should().BeFalse($"maske {mask?.ToString() ?? "null"}");
+        }
+
+        for (var mask = 0; mask <= 511; mask++)
+            ((int)PanelAccess.FromMask(mask)).Should().Be(mask);
     }
 
     public static TheoryData<string[]?> GecersizDiziler => new()
