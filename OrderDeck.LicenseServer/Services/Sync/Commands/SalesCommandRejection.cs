@@ -23,6 +23,7 @@ public sealed class SalesCommandRejection : Exception
     public const string CodeProductUnavailable = "product-unavailable";
     public const string CodeCustomerUnavailable = "customer-unavailable";
     public const string CodeOffBroadcastPrice = "off-broadcast-price";
+    public const string CodeSelectionChanged = "selection-changed";
 
     private SalesCommandRejection(
         int statusCode,
@@ -269,6 +270,19 @@ public sealed class SalesCommandRejection : Exception
             "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.",
             new Dictionary<string, object?> { ["orderIds"] = orderIds },
             withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>selection-changed</c> (<c>cancel-unshipped</c>, plan 2026-12-18 D11, tasarım §6 "Toplu iptalin sunucu
+    /// yolu"): müşterinin kargo kilidi altında yeniden okunan seçimden en az bir satır artık iptal edilebilir değil
+    /// (<see cref="UnshippedCancellation.IsEligible"/>: bu arada kargoya çıktı, iptal edildi, ya da kişinin değil). Seçimin
+    /// tamamı reddedilir, hiçbir şey yazılmaz. Ret uymayan satırları (<c>orderIds</c>, Id'ye göre sıralı) ve seçimin güncel
+    /// hâlini (<c>current</c>) taşır; istemci listeyi yenileyip yeniden seçer.
+    /// </summary>
+    public static SalesCommandRejection SelectionChanged(IReadOnlyList<Guid> orderIds) =>
+        new(StatusCodes.Status409Conflict, CodeSelectionChanged,
+            "Seçilen satırlardan bazıları bu arada kargoya çıktı ya da değişti; listeyi yenileyip yeniden seçin.",
+            new Dictionary<string, object?> { ["orderIds"] = orderIds },
+            withCurrent: true);
 
     /// <summary>
     /// 409 <c>shipment-shipped</c> (K6): kargoya verilmiş dosyaya bağlı siparişin fiyatı değişmez — dosyanın tutarı

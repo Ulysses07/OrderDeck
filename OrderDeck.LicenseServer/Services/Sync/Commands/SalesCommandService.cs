@@ -95,11 +95,14 @@ public sealed class SalesCommandService
     public static readonly Guid PanelReplicaId = Guid.Empty;
 
     /// <summary>
-    /// Panel girişinin kabul ettiği türler; öbürleri (masaüstünün türleri dahil) 400 <c>unknown-kind</c>.
-    /// <c>cancel-unshipped</c>'in işleyicisi D11'de kaydedilir, o zamana dek yalnız adı listededir.
+    /// Panel girişinin kabul ettiği türler: yayın dışı satış ve kargoya çıkmamış satırların toplu iptali. Öbürleri
+    /// (masaüstünün türleri dahil) 400 <c>unknown-kind</c>.
     /// </summary>
     public static readonly IReadOnlySet<string> PanelKinds =
-        new HashSet<string>(StringComparer.Ordinal) { AddSaleCommandHandler.KindName, "cancel-unshipped" };
+        new HashSet<string>(StringComparer.Ordinal)
+        {
+            AddSaleCommandHandler.KindName, CancelUnshippedCommandHandler.KindName,
+        };
 
     /// <summary>İki sürüm kapısının (satış senkronu ve banka) ortak metni: bugünkü WPF ikisini aynı tanır.</summary>
     private const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";

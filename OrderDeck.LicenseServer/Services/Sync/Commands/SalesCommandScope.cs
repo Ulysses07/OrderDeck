@@ -55,9 +55,10 @@ public sealed class SalesCommandScope
     internal BackupProductLink BackupProducts { get; }
 
     /// <summary>
-    /// Komutun bağlamı, servisin açtığı işlemle. Yalnız katalog adımı için (<c>add-sale</c>, plan 2026-12-18 D06): ürün
-    /// yapı kilitleri (<c>ProductStructureLock</c>) işlemin sahibi olan bu bağlamda alınır ve katalog onların altında,
-    /// aynı işlemde okunur. Yazım kapsamın yöntemlerinden geçer.
+    /// Komutun bağlamı, servisin açtığı işlemle. Katalog adımı için (<c>add-sale</c>, plan 2026-12-18 D06): ürün yapı
+    /// kilitleri (<c>ProductStructureLock</c>) işlemin sahibi olan bu bağlamda alınır ve katalog onların altında, aynı
+    /// işlemde okunur. Toplu iptal (<c>cancel-unshipped</c>, D11) satırların yayınlarını kilit altında, izlemeden buradan
+    /// okur. Yazım kapsamın yöntemlerinden geçer.
     /// </summary>
     internal LicenseDbContext Db => _db;
 

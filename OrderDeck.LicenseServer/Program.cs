@@ -254,6 +254,10 @@ public class Program
         // Yayın dışı satış (plan 2026-12-18 D04–D06): panelin ve masaüstünün "Ürün ekle"si; açılış kapısı servisin.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.Commands.ISalesCommandHandler,
             OrderDeck.LicenseServer.Services.Sync.Commands.AddSaleCommandHandler>();
+        // Kargoya çıkmamış satırların toplu iptali (plan 2026-12-18 D11): müşterinin ship kilidi altında, hepsi ya da
+        // hiçbiri.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.Commands.ISalesCommandHandler,
+            OrderDeck.LicenseServer.Services.Sync.Commands.CancelUnshippedCommandHandler>();
         // Ödeme isteği kirası (§6.4, POST payment-requests/begin): kişi×kapsamda bilgisayarlar arası tek istek.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentPersonResolver>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestLeaseService>();
