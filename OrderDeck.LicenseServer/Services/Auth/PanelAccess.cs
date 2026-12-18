@@ -25,6 +25,15 @@ public sealed record PanelAccess(
     /// <summary>Sahip her zaman; eleman verilen bölümlerden en az biri açıksa.</summary>
     public bool Allows(PanelSection anyOf) => IsOwner || (Sections & anyOf & PanelSection.All) != 0;
 
+    /// <summary>
+    /// Sunucuda kullanıma açılmış bölümler. <see cref="PanelSection.Returns"/> saklanır ama iade ekranı ve uçları
+    /// kurulana kadar tek başına hiçbir işlem açmaz.
+    /// </summary>
+    public const PanelSection UsableSections = PanelSection.All & ~PanelSection.Returns;
+
+    /// <summary>Sahip her zaman; eleman kullanılabilir bölümlerden en az biri açıksa.</summary>
+    public bool HasUsableSection() => IsOwner || (Sections & UsableSections) != 0;
+
     /// <summary>Veritabanındaki maskeyi bölümlere çevirir. Null ve 0–511 dışı değer hiçbir bölüm açmaz.</summary>
     internal static PanelSection FromMask(int? mask) =>
         mask is int value && value >= 0 && value <= (int)PanelSection.All ? (PanelSection)value : PanelSection.None;
