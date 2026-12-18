@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Controllers.Panel;
@@ -197,6 +199,115 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "kaldırmadan sonra");
 
         // Yeni geçerli kayıt: yalnız yeni kullanıcının izinli olayları ve onun kimliğiyle.
+        using var paymentsClient = Client(factory, await LoginAsync(factory, payments));
+        await ExpectNoContentAsync(PostAsync(paymentsClient, shared, Guid.NewGuid()), "izinli eleman");
+        await ExpectDeliveryAsync(factory, customerId, licenseId,
+            [otherTarget, new Target(shared.Token, payments.Id, PanelSection.Payments)], "yeni geçerli kayıt");
+    }
+
+    /// <summary>
+    /// Y31 · Geçiş provasının cihaz adımı. Sahibin eski Android uygulaması bildirimi göç öncesi (X) şemaya kaydetmiştir;
+    /// gerçek göçten sonra satır pasiftir. Sahip eski uygulamadan normal çıkış yapar, yapay DELETE yok. Lisansın
+    /// kutucukları davetle açılınca aynı cihazda başlıksız eleman 409, güncel panelde 0 ve yalnız iade seçimli eleman
+    /// 403 alır; her adımdan sonra gerçek gönderici beş olayda bu adrese ileti hazırlamaz, sahibin güncel cihazı kendi
+    /// bildirimini alır. Güncel sahip aynı cihazda kaydolup hesap değişiminde Y29'un gerçek kaldırmasıyla bağı bırakır;
+    /// sonraki izinli kayıtta yalnız yeni kullanıcının izinli olayları bu adrese hazırlanır.
+    /// </summary>
+    [Fact]
+    public async Task Gecis_EskiSahipCihazi_AcilistanSonraIletiHazirlanmaz()
+    {
+        var connection = await sql.CreateDatabaseAsync();
+        var now = DateTimeOffset.UtcNow;
+        var shared = NewInstall();
+        Guid customerId, licenseId;
+        var credential = $"pwd-{Guid.NewGuid():N}";
+        await using (var db = new LicenseDbContext(
+                         new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connection).Options))
+        {
+            db.Database.IsSqlServer().Should().BeTrue();
+            await db.GetService<IMigrator>().MigrateAsync(
+                OrderDeck.LicenseServer.Tests.Data.OperatorSectionsUpgrade.Migrations(db).Previous);
+            await using var conn = new SqlConnection(connection);
+            await conn.OpenAsync();
+            customerId = await OrderDeck.LicenseServer.Tests.Data.OperatorScopeSeed.CustomerAsync(conn, now);
+            licenseId = await OrderDeck.LicenseServer.Tests.Data.OperatorScopeSeed.LicenseAsync(
+                conn, customerId, now.AddDays(-1), now.AddYears(1), bank: false);
+            await using (var cmd = new SqlCommand(
+                             """
+                             INSERT INTO [PushDevices] ([Id], [CustomerId], [DeviceId], [Platform], [PushToken], [CreatedAt], [LastSeenAt])
+                             VALUES (@id, @customer, @device, @platform, @token, @now, @now);
+                             UPDATE [Customers] SET [PasswordHash] = @hash, [EmailConfirmedAt] = @now WHERE [Id] = @customer;
+                             """, conn))
+            {
+                cmd.Parameters.AddWithValue("@id", Guid.NewGuid());
+                cmd.Parameters.AddWithValue("@customer", customerId);
+                cmd.Parameters.AddWithValue("@device", shared.DeviceId);
+                cmd.Parameters.AddWithValue("@platform", Android);
+                cmd.Parameters.AddWithValue("@token", shared.Token);
+                cmd.Parameters.AddWithValue("@now", now);
+                cmd.Parameters.AddWithValue("@hash", new PasswordHasher().Hash(credential));
+                (await cmd.ExecuteNonQueryAsync()).Should().Be(2);
+            }
+            await db.Database.MigrateAsync();
+        }
+
+        await using var factory = new DeliveryFactory(connection);
+        AssertSqlServer(factory);
+        (await ActiveTokensAsync(factory)).Should().BeEmpty("göç öncesi cihaz kaydı pasif kalır");
+        string email;
+        using (var scope = factory.Services.CreateScope())
+            email = await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Customers.AsNoTracking()
+                .Where(c => c.Id == customerId).Select(c => c.Email).SingleAsync();
+        using var owner = factory.CreateClient();
+        using (var login = await owner.PostAsJsonAsync("/api/v1/auth/login", new { email, password = credential }))
+        {
+            login.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
+            owner.DefaultRequestHeaders.Authorization =
+                new AuthenticationHeaderValue("Bearer", doc.RootElement.GetProperty("token").GetString());
+        }
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [], "göçten hemen sonra");
+
+        // Sahibin güncel uygulamalı diğer cihazı; eski uygulamadan normal çıkış hiçbir istek göndermez.
+        var other = NewInstall();
+        await ExpectNoContentAsync(PostAsync(owner, other, Guid.NewGuid()), "sahibin güncel cihazı");
+        var otherTarget = new Target(other.Token, null, PanelSection.All);
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "eski uygulamadan çıkıştan sonra");
+
+        // Kutucuklar davetle açılır.
+        var payments = await InviteAsync(owner, ["payments"]);
+        var zero = await InviteAsync(owner, []);
+        var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
+        using (var scope = factory.Services.CreateScope())
+            (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Licenses.AsNoTracking()
+                .Where(l => l.Id == licenseId).Select(l => l.OperatorSectionsEnabledAt).SingleAsync())
+                .Should().NotBeNull("seçimli davet lisansı açar");
+
+        using (var legacyPanel = Client(factory, await LoginAsync(factory, payments), currentPanel: false))
+            await ExpectProblemAsync(PostAsync(legacyPanel, shared, binding: null), HttpStatusCode.Conflict,
+                OperatorPanelVersion.ProblemTitle, "eski Android'de başlıksız eleman kaydı");
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "başlıksız elemanın 409'undan sonra");
+
+        foreach (var (member, because) in new[] { (zero, "0 seçim"), (returnsOnly, "yalnız 256") })
+        {
+            using var current = Client(factory, await LoginAsync(factory, member));
+            await ExpectProblemAsync(PostAsync(current, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,
+                PanelAccessFilter.SectionForbiddenTitle, because);
+            await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], $"{because} kayıt denemesinden sonra");
+        }
+        (await ActiveTokensAsync(factory)).Should().BeEquivalentTo([other.Token], "reddedilen kayıt bağ kurmaz");
+
+        // Güncel sahip aynı cihazda kaydolur; hesap değişiminde gerçek kaldırma bağı bırakır.
+        var ownerBinding = Guid.NewGuid();
+        await ExpectNoContentAsync(PostAsync(owner, shared, ownerBinding), "güncel sahip kaydı");
+        await ExpectDeliveryAsync(factory, customerId, licenseId,
+            [otherTarget, new Target(shared.Token, null, PanelSection.All)], "güncel sahip bağı");
+        using (var zeroClient = Client(factory, await LoginAsync(factory, zero)))
+            await ExpectNoContentAsync(DeleteAsync(zeroClient, shared.Token, shared.DeviceId, ownerBinding),
+                "hesap değişiminde gerçek kaldırma");
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "kaldırmadan sonra");
+
+        // Sonraki izinli kayıt: yalnız yeni kullanıcının izinli olayları.
         using var paymentsClient = Client(factory, await LoginAsync(factory, payments));
         await ExpectNoContentAsync(PostAsync(paymentsClient, shared, Guid.NewGuid()), "izinli eleman");
         await ExpectDeliveryAsync(factory, customerId, licenseId,

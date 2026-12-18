@@ -290,36 +290,41 @@ internal sealed record OperatorScopeSeed(
     Guid StaffOnL1, Guid StockOnL2, Guid RevokedOperator,
     IReadOnlyCollection<Guid> InactiveOperators, IReadOnlySet<ScopeKey> ExpectedReference)
 {
-    public static async Task<OperatorScopeSeed> InsertAsync(SqlConnection conn)
+    /// <param name="newId">Verilirse bütün kimlikler ve üretilen metinler buradan alınır: aynı diziyi yeniden veren
+    /// kaynakla iki veritabanına birebir aynı veri yazılır (Y31'in X ve A kopyaları).</param>
+    /// <param name="at">Verilirse "şimdi" yerine kullanılır.</param>
+    public static async Task<OperatorScopeSeed> InsertAsync(
+        SqlConnection conn, Func<Guid>? newId = null, DateTimeOffset? at = null)
     {
-        var now = DateTimeOffset.UtcNow;
+        newId ??= Guid.NewGuid;
+        var now = at ?? DateTimeOffset.UtcNow;
         var t0 = now.AddDays(-30);
         var future = now.AddYears(1);
 
-        var account = await CustomerAsync(conn, now);
-        var l4 = await LicenseAsync(conn, account, t0.AddDays(-1), now.AddDays(-1), bank: false);
-        var l1 = await LicenseAsync(conn, account, t0, future, bank: false);
-        var l2 = await LicenseAsync(conn, account, t0.AddDays(1), future, bank: false);
-        var l3 = await LicenseAsync(conn, account, t0.AddDays(2), future, bank: true);
+        var account = await CustomerAsync(conn, now, newId);
+        var l4 = await LicenseAsync(conn, account, t0.AddDays(-1), now.AddDays(-1), bank: false, newId);
+        var l1 = await LicenseAsync(conn, account, t0, future, bank: false, newId);
+        var l2 = await LicenseAsync(conn, account, t0.AddDays(1), future, bank: false, newId);
+        var l3 = await LicenseAsync(conn, account, t0.AddDays(2), future, bank: true, newId);
 
-        var staff = await OperatorAsync(conn, l1, "staff", now, revoked: false);
-        var stock = await OperatorAsync(conn, l2, "stock", now, revoked: false);
-        var revoked = await OperatorAsync(conn, l1, "staff", now, revoked: true);
-        var expiredBinding = await OperatorAsync(conn, l4, "staff", now, revoked: false);
-        var ownerRow = await OperatorAsync(conn, l1, "owner", now, revoked: false);
+        var staff = await OperatorAsync(conn, l1, "staff", now, revoked: false, newId);
+        var stock = await OperatorAsync(conn, l2, "stock", now, revoked: false, newId);
+        var revoked = await OperatorAsync(conn, l1, "staff", now, revoked: true, newId);
+        var expiredBinding = await OperatorAsync(conn, l4, "staff", now, revoked: false, newId);
+        var ownerRow = await OperatorAsync(conn, l1, "owner", now, revoked: false, newId);
         // S05 rolü birebir karşılaştırır; SQL'in harf duyarsız harmanlaması ve sondaki boşluk eşitliği geçerli saymamalı.
-        var caseRole = await OperatorAsync(conn, l1, "Staff", now, revoked: false);
-        var paddedRole = await OperatorAsync(conn, l1, "stock ", now, revoked: false);
+        var caseRole = await OperatorAsync(conn, l1, "Staff", now, revoked: false, newId);
+        var paddedRole = await OperatorAsync(conn, l1, "stock ", now, revoked: false, newId);
 
-        var foreignAccount = await CustomerAsync(conn, now);
-        var lf = await LicenseAsync(conn, foreignAccount, t0, future, bank: false);
-        var foreignStaff = await OperatorAsync(conn, lf, "staff", now, revoked: false);
+        var foreignAccount = await CustomerAsync(conn, now, newId);
+        var lf = await LicenseAsync(conn, foreignAccount, t0, future, bank: false, newId);
+        var foreignStaff = await OperatorAsync(conn, lf, "staff", now, revoked: false, newId);
 
-        var tiedAccount = await CustomerAsync(conn, now);
-        await LicenseAsync(conn, tiedAccount, t0, future, bank: false);
-        await LicenseAsync(conn, tiedAccount, t0, future, bank: false);
-        var g3 = await LicenseAsync(conn, tiedAccount, t0.AddDays(1), future, bank: false);
-        var tiedStock = await OperatorAsync(conn, g3, "stock", now, revoked: false);
+        var tiedAccount = await CustomerAsync(conn, now, newId);
+        await LicenseAsync(conn, tiedAccount, t0, future, bank: false, newId);
+        await LicenseAsync(conn, tiedAccount, t0, future, bank: false, newId);
+        var g3 = await LicenseAsync(conn, tiedAccount, t0.AddDays(1), future, bank: false, newId);
+        var tiedStock = await OperatorAsync(conn, g3, "stock", now, revoked: false, newId);
 
         var expected = new HashSet<ScopeKey>();
         void Add(Guid op, string operation, params Guid[] licenses)
@@ -357,27 +362,30 @@ internal sealed record OperatorScopeSeed(
             [revoked, expiredBinding, ownerRow, caseRole, paddedRole], expected);
     }
 
-    internal static async Task<Guid> CustomerAsync(SqlConnection conn, DateTimeOffset now)
+    internal static async Task<Guid> CustomerAsync(SqlConnection conn, DateTimeOffset now, Func<Guid>? newId = null)
     {
-        var id = Guid.NewGuid();
+        newId ??= Guid.NewGuid;
+        var id = newId();
         await using var cmd = new SqlCommand(
             """
             INSERT INTO Customers (Id, Email, Name, PasswordHash, AuthVersion, CreatedAt, Unsubscribed)
             VALUES (@id, @email, @name, @hash, 0, @now, 0)
             """, conn);
         cmd.Parameters.AddWithValue("@id", id);
-        cmd.Parameters.AddWithValue("@email", $"{Guid.NewGuid():N}@example.test");
-        cmd.Parameters.AddWithValue("@name", Guid.NewGuid().ToString("N"));
-        cmd.Parameters.AddWithValue("@hash", $"hash-{Guid.NewGuid():N}");
+        cmd.Parameters.AddWithValue("@email", $"{newId():N}@example.test");
+        cmd.Parameters.AddWithValue("@name", newId().ToString("N"));
+        cmd.Parameters.AddWithValue("@hash", $"hash-{newId():N}");
         cmd.Parameters.AddWithValue("@now", now);
         await cmd.ExecuteNonQueryAsync();
         return id;
     }
 
     internal static async Task<Guid> LicenseAsync(
-        SqlConnection conn, Guid customerId, DateTimeOffset issuedAt, DateTimeOffset expiresAt, bool bank)
+        SqlConnection conn, Guid customerId, DateTimeOffset issuedAt, DateTimeOffset expiresAt, bool bank,
+        Func<Guid>? newId = null)
     {
-        var id = Guid.NewGuid();
+        newId ??= Guid.NewGuid;
+        var id = newId();
         await using var cmd = new SqlCommand(
             """
             INSERT INTO Licenses (Id, LicenseKey, CustomerId, SkuCode, ActivationSlots, IssuedAt, ExpiresAt,
@@ -386,7 +394,7 @@ internal sealed record OperatorScopeSeed(
             VALUES (@id, @key, @customer, 'STD', 1, @issued, @expires, 0, 0, 0, 0, @bankSince)
             """, conn);
         cmd.Parameters.AddWithValue("@id", id);
-        cmd.Parameters.AddWithValue("@key", $"key-{Guid.NewGuid():N}");
+        cmd.Parameters.AddWithValue("@key", $"key-{newId():N}");
         cmd.Parameters.AddWithValue("@customer", customerId);
         cmd.Parameters.AddWithValue("@issued", issuedAt);
         cmd.Parameters.AddWithValue("@expires", expiresAt);
@@ -396,9 +404,11 @@ internal sealed record OperatorScopeSeed(
     }
 
     internal static async Task<Guid> OperatorAsync(
-        SqlConnection conn, Guid licenseId, string role, DateTimeOffset now, bool revoked)
+        SqlConnection conn, Guid licenseId, string role, DateTimeOffset now, bool revoked,
+        Func<Guid>? newId = null)
     {
-        var id = Guid.NewGuid();
+        newId ??= Guid.NewGuid;
+        var id = newId();
         await using var cmd = new SqlCommand(
             """
             INSERT INTO OperatorUsers (Id, LicenseId, Email, Name, PasswordHash, Role, CreatedAt, RevokedAt)
@@ -406,9 +416,9 @@ internal sealed record OperatorScopeSeed(
             """, conn);
         cmd.Parameters.AddWithValue("@id", id);
         cmd.Parameters.AddWithValue("@license", licenseId);
-        cmd.Parameters.AddWithValue("@email", $"{Guid.NewGuid():N}@example.test");
-        cmd.Parameters.AddWithValue("@name", Guid.NewGuid().ToString("N"));
-        cmd.Parameters.AddWithValue("@hash", $"hash-{Guid.NewGuid():N}");
+        cmd.Parameters.AddWithValue("@email", $"{newId():N}@example.test");
+        cmd.Parameters.AddWithValue("@name", newId().ToString("N"));
+        cmd.Parameters.AddWithValue("@hash", $"hash-{newId():N}");
         cmd.Parameters.AddWithValue("@role", role);
         cmd.Parameters.AddWithValue("@now", now);
         cmd.Parameters.AddWithValue("@revoked", revoked ? (object)now : DBNull.Value);
