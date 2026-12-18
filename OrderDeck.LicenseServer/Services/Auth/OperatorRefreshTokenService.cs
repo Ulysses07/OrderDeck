@@ -7,7 +7,8 @@ namespace OrderDeck.LicenseServer.Services.Auth;
 
 public sealed record OperatorGrant(OperatorUser Operator, string Raw, DateTimeOffset ExpiresAt);
 
-public sealed class OperatorRefreshTokenService(LicenseDbContext db, IOptions<JwtOptions> options)
+public sealed class OperatorRefreshTokenService(
+    LicenseDbContext db, IOptions<JwtOptions> options, OperatorPanelVersion panelVersions)
 {
     public async Task<OperatorGrant> IssueAsync(OperatorUser op, CancellationToken ct)
     {
@@ -39,13 +40,14 @@ public sealed class OperatorRefreshTokenService(LicenseDbContext db, IOptions<Jw
         return new OperatorGrant(op, raw, token.ExpiresAt);
     }
 
-    public Task<OperatorGrant?> RotateAsync(string raw, CancellationToken ct)
-        => ChangeSessionAsync(raw, revoke: false, ct);
+    public Task<OperatorGrant?> RotateAsync(string raw, CancellationToken ct, string? panelVersion = null)
+        => ChangeSessionAsync(raw, revoke: false, ct, panelVersion);
 
     public Task RevokeSessionAsync(string raw, CancellationToken ct)
         => ChangeSessionAsync(raw, revoke: true, ct);
 
-    private async Task<OperatorGrant?> ChangeSessionAsync(string raw, bool revoke, CancellationToken ct)
+    private async Task<OperatorGrant?> ChangeSessionAsync(string raw, bool revoke, CancellationToken ct,
+        string? panelVersion = null)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
 
@@ -89,6 +91,10 @@ public sealed class OperatorRefreshTokenService(LicenseDbContext db, IOptions<Jw
                     && o.LicenseId == session.LicenseId && o.License.CustomerId == session.CustomerId
                     && o.License.RevokedAt == null && o.License.ExpiresAt > now, ct);
             if (op is null || !OperatorRoles.IsAssignable(op.Role)) return null;
+            // Sürüm kararı elemanın bağlı lisansından. Ret geçersiz oturumdan ayrıdır ve hiçbir şey yazmaz:
+            // işlem kaydedilmeden kapanır, değer tüketilmez, yeni değer üretilmez.
+            if (op.License.OperatorSectionsEnabledAt != null && !panelVersions.IsCurrent(panelVersion))
+                throw new PanelUpdateRequiredException();
 
             var entry = db.OperatorRefreshTokens.Local.FindEntry(hash) ?? db.OperatorRefreshTokens.Attach(token);
             entry.Entity.ConsumedAt = now;

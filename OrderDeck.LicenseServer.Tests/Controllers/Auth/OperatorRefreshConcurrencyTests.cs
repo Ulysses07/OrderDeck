@@ -44,22 +44,33 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
     private readonly SqlServerContainerFixture _sql = sql;
 
-    [Fact]
-    public async Task AyniYenileme_TekKazanan()
+    private const string PanelMin = "3.4.0";
+
+    /// <summary>
+    /// Açık lisansta (Y03) yarış güncel panelle aynı kalır: sürüm kontrolü oturum kilidinin içinde, tüketimden
+    /// önce yapılır.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AyniYenileme_TekKazanan(bool acikLisans)
     {
         const int attempts = 8;
         var gate = new SessionGate(attempts);
-        await using var factory = new GatedFactory(await _sql.CreateDatabaseAsync(), gate);
+        await using var factory = new GatedFactory(await _sql.CreateDatabaseAsync(), gate, PanelMin);
         using var scope = factory.Services.CreateScope();
         var db = SqlDb(scope);
         var op = await SeedAsync(db);
+        if (acikLisans) await OpenSectionsAsync(db, op.LicenseId);
         await scope.ServiceProvider.GetRequiredService<RefreshTokenService>()
             .IssueAsync(op.License.CustomerId, 0, null, default);
         var owner = await db.RefreshTokens.AsNoTracking().SingleAsync();
         var grant = await scope.ServiceProvider.GetRequiredService<OperatorRefreshTokenService>().IssueAsync(op, default);
         var sessionId = await db.OperatorRefreshSessions.Select(s => s.Id).SingleAsync();
 
-        var calls = Enumerable.Range(0, attempts).Select(_ => ChangeAsync(factory, grant.Raw, rotate: true)).ToArray();
+        var version = acikLisans ? PanelMin : null;
+        var calls = Enumerable.Range(0, attempts)
+            .Select(_ => ChangeAsync(factory, grant.Raw, rotate: true, version)).ToArray();
         OperatorGrant?[] results;
         try
         {
@@ -78,6 +89,50 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
         (await db.OperatorRefreshTokens.CountAsync()).Should().Be(2);
         (await db.OperatorRefreshTokens.CountAsync(t => t.ConsumedAt != null)).Should().Be(1);
         (await db.RefreshTokens.AsNoTracking().SingleAsync()).Should().BeEquivalentTo(owner);
+    }
+
+    /// <summary>
+    /// Açık lisansta eski panelin eşzamanlı yenilemeleri kilidi alır ama hiçbiri tüketmez veya yeni değer
+    /// üretmez. Aynı değer sonra güncel panelle tek kez çalışır.
+    /// </summary>
+    [Fact]
+    public async Task AcikLisans_EskiPanelYarisi_HicbiriTuketmez()
+    {
+        const int attempts = 8;
+        var gate = new SessionGate(attempts);
+        await using var factory = new GatedFactory(await _sql.CreateDatabaseAsync(), gate, PanelMin);
+        using var scope = factory.Services.CreateScope();
+        var db = SqlDb(scope);
+        var op = await SeedAsync(db);
+        await OpenSectionsAsync(db, op.LicenseId);
+        var service = scope.ServiceProvider.GetRequiredService<OperatorRefreshTokenService>();
+        var grant = await service.IssueAsync(op, default);
+        var sessionId = await db.OperatorRefreshSessions.Select(s => s.Id).SingleAsync();
+
+        var calls = Enumerable.Range(0, attempts)
+            .Select(i => CatchAsync(ChangeAsync(factory, grant.Raw, rotate: true, i % 2 == 0 ? null : "3.3.9")))
+            .ToArray();
+        Exception?[] errors;
+        try
+        {
+            await gate.AllFound.Task.WaitAsync(Limit);
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            errors = await Task.WhenAll(calls).WaitAsync(Limit);
+        }
+
+        CheckSignals(gate, attempts);
+        errors.Should().AllBeOfType<PanelUpdateRequiredException>();
+        (await db.OperatorRefreshTokens.CountAsync()).Should().Be(1);
+        (await db.OperatorRefreshTokens.CountAsync(t => t.ConsumedAt != null)).Should().Be(0);
+        (await LiveAsync(db, sessionId)).Should().Be(1);
+
+        var next = await service.RotateAsync(grant.Raw, default, PanelMin);
+        next.Should().NotBeNull();
+        (await service.RotateAsync(grant.Raw, default, PanelMin)).Should().BeNull();
+        (await LiveAsync(db, sessionId)).Should().Be(1);
     }
 
     [Theory]
@@ -225,16 +280,36 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
         return db;
     }
 
-    private static async Task<OperatorGrant?> ChangeAsync(RelationalApiFactory factory, string raw, bool rotate)
+    private static async Task<OperatorGrant?> ChangeAsync(
+        RelationalApiFactory factory, string raw, bool rotate, string? panelVersion = null)
     {
         using var scope = factory.Services.CreateScope();
         // Özet okuması ile kilit arasında bağlantı havuza dönmesin.
         await SqlDb(scope).Database.OpenConnectionAsync();
         var service = scope.ServiceProvider.GetRequiredService<OperatorRefreshTokenService>();
-        if (rotate) return await service.RotateAsync(raw, default);
+        if (rotate) return await service.RotateAsync(raw, default, panelVersion);
         await service.RevokeSessionAsync(raw, default);
         return null;
     }
+
+    private static async Task<Exception?> CatchAsync(Task task)
+    {
+        try
+        {
+            await task;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+    }
+
+    /// <summary>Kutucukları bağımsız SQL güncellemesiyle açar (Y07/Y09 öncesi).</summary>
+    private static async Task OpenSectionsAsync(LicenseDbContext db, Guid licenseId) =>
+        (await db.Licenses.Where(l => l.Id == licenseId)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.OperatorSectionsEnabledAt, DateTimeOffset.UtcNow)))
+            .Should().Be(1);
 
     private void CheckSignals(SessionGate gate, int expected)
     {
@@ -245,8 +320,12 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
         gate.LockStarts.Should().Be(expected);
     }
 
-    private sealed class GatedFactory(string connection, SessionGate gate) : RelationalApiFactory(connection)
+    private sealed class GatedFactory(string connection, SessionGate gate, string? panelMin = null)
+        : RelationalApiFactory(connection)
     {
+        protected override IDictionary<string, string?> ExtraConfig =>
+            new Dictionary<string, string?> { ["OperatorPanel:MinClientVersion"] = panelMin };
+
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(gate);
     }
 
@@ -371,7 +450,8 @@ public sealed class OperatorRefreshTokenServiceTests
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var op = await SeedAsync(db);
-        var service = new OperatorRefreshTokenService(db, Options.Create(new JwtOptions { RefreshTokenLifetimeDays = 2 }));
+        var service = new OperatorRefreshTokenService(db, Options.Create(new JwtOptions { RefreshTokenLifetimeDays = 2 }),
+            new OperatorPanelVersion(Options.Create(new OperatorPanelOptions())));
 
         var grant = await service.IssueAsync(op, default);
 

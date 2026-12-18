@@ -194,6 +194,12 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalanceVerifier>();
         // Günlük ortak bakiye denetimi (§8.1); takvim SchedulePersonBalanceJobs'ta.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalanceVerifyJob>();
+        // Eleman başına bölüm yetkisi (spec 2026-12-17): kutucukları açılmış lisansın elemanından istenen panel
+        // sürümü; compose ortamından OperatorPanel__MinClientVersion. Boş veya bozuk değerde sunucu açılır, yalnız
+        // açılmış lisansın elemanı 409 panel-update-required alır (kapalı-hata). Sahip ve açılmamış lisans etkilenmez.
+        builder.Services.AddOptions<OperatorPanelOptions>()
+            .Bind(builder.Configuration.GetSection(OperatorPanelOptions.Section));
+        builder.Services.AddSingleton<OperatorPanelVersion>();
         // Yayın ve etiket senkronu (spec 2026-10-13): kopya kaydı ve protokolsüz istek izi; ayarlar compose
         // ortamından (SalesSync__MinClientVersion, SalesSync__ScrubOrderTextOnPurge,
         // SalesSync__ForceEndSilenceMinutes). Sessizlik eşiği açılışta doğrulanır: 0 ya da eksi değer başka
@@ -1669,15 +1675,25 @@ public class Program
         var user = context.Principal!;
         var op = user.FindFirstValue(TenantClaims.OperatorId);
         var role = user.GetOperatorRole();
+        var sub = user.FindFirstValue(TenantClaims.Sub) ?? user.FindFirstValue(ClaimTypes.NameIdentifier);
         if (!user.IsOperator())
         {
             // Eksik veya tutarsız operatör kimliği sahip yoluna düşmesin.
             if (op is not null || role is not null)
+            {
                 context.Fail("invalid-operator");
+                return;
+            }
+            // Sahip erişimi yalnız tutarlı müşteri jetonundan üretilir; eksik veriyle panel erişimi yazılmaz.
+            if (user.FindFirstValue(TenantClaims.PrincipalType) == "customer"
+                && Guid.TryParse(sub, out var owner)
+                && Guid.TryParse(user.FindFirstValue(TenantClaims.TenantCustomerId), out var tenant)
+                && owner == tenant)
+                PanelAccess.Set(context.HttpContext,
+                    new PanelAccess(true, owner, null, null, PanelSection.All, SectionsEnabled: false));
             return;
         }
 
-        var sub = user.FindFirstValue(TenantClaims.Sub) ?? user.FindFirstValue(ClaimTypes.NameIdentifier);
         if (!Guid.TryParse(op, out var operatorId)
             || !Guid.TryParse(sub, out var subject) || subject != operatorId
             || !Guid.TryParse(user.FindFirstValue(TenantClaims.TenantCustomerId), out var customerId)
@@ -1693,7 +1709,7 @@ public class Program
             .Where(o => o.Id == operatorId && o.RevokedAt == null
                 && o.License.CustomerId == customerId && o.License.RevokedAt == null
                 && o.License.ExpiresAt > now)
-            .Select(o => new { o.LicenseId, o.Role })
+            .Select(o => new { o.LicenseId, o.Role, o.SectionMask, o.License.OperatorSectionsEnabledAt })
             .SingleOrDefaultAsync(context.HttpContext.RequestAborted);
 
         // Rolsüz eski erişim yalnız hâlâ staff olan operatör için geçerli.
@@ -1706,6 +1722,11 @@ public class Program
 
         var identity = (ClaimsIdentity)user.Identity!;
         identity.AddClaim(new Claim(TenantClaims.ValidatedOperatorLicenseId, current.LicenseId.ToString()));
+        // Bölümler ve sürüm şartı bu okumadan gelir, jetona yazılmaz. Sürüm kararı panel filtresinde (409) verilir:
+        // burada reddetmek 401'e dönüşür ve panel oturumu düşürür.
+        PanelAccess.Set(context.HttpContext, new PanelAccess(
+            false, customerId, operatorId, current.LicenseId, PanelAccess.FromMask(current.SectionMask),
+            current.OperatorSectionsEnabledAt != null));
     }
 
     private static async Task SeedAdminAsync(LicenseDbContext db, IConfiguration cfg)

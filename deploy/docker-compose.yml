@@ -239,6 +239,14 @@ services:
       SalesSync__MinClientVersion: "${SalesSync__MinClientVersion:-}"
       SalesSync__ScrubOrderTextOnPurge: "${SalesSync__ScrubOrderTextOnPurge:-true}"
       SalesSync__ForceEndSilenceMinutes: "${SalesSync__ForceEndSilenceMinutes:-15}"
+      # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
+      # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
+      # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı
+      # eksik, bozuk ya da bu değerin altındaysa 409 panel-update-required alır.
+      # BOŞ ya da bozuk değer kapalı-hatadır: açılmış lisansların tüm elemanları
+      # reddedilir; sahip ve açılmamış lisans etkilenmez. `:?` DEĞİL `:-`: eksik
+      # satır `config -q` kapısını düşürüp deploy'u kilitlemesin.
+      OperatorPanel__MinClientVersion: "${OperatorPanel__MinClientVersion:-}"
       # Ortak bakiye (spec 2026-10-11 §7.2). MinClientVersion = Wh (W-havuz'u
       # taşıyan ilk Velopack sürümü); Wh yayımlanana kadar BOŞ: boşken
       # `person-balance enable --apply` reddeder, havuz kipindeki lisansta
