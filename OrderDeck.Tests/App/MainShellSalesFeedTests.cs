@@ -404,4 +404,76 @@ public sealed class MainShellSalesFeedTests : IDisposable
         await opened;
         s.Vm.OffBroadcastLabels.Should().BeNull("çekmece kapandı");
     });
+
+    // W04 incelemesi: çekmeceler kipsiz, liste açıkken yayın başlatılabilir. Liste yalnız yayın dışında açılır; yayın
+    // başlayınca kapanır. Kuyruk yeni yayından yüklendiği için listeden alınmış satır kuyruktan çıkar, listede yeniden
+    // seçilebilir görünür.
+    [Fact]
+    public void YayinBaslayinca_ListeKapanir_KuyruktanCikanSecilebilir()
+        => RunOnOwnDispatcher(async () =>
+    {
+        Guid a = default, b = default;
+        using var s = BuildOffBroadcast(bed =>
+        {
+            var customer = bed.RemoteCustomer();
+            var day = bed.Server.SeedOffBroadcastSession(Gun17);
+            a = bed.RemoteOrder(day, customer, 120m, printed: false);
+            b = bed.RemoteOrder(day, customer, 130m, printed: false);
+        });
+        s.H.Dialogs.ConfirmResult = _ => true;
+        await s.Vm.EndStreamCommand.ExecuteAsync(null);
+
+        var opened = s.Vm.OpenOffBroadcastLabelsCommand.ExecuteAsync(null);
+        var list = s.Vm.OffBroadcastLabels!;
+        var closeRequests = 0;
+        list.CloseRequested += (_, _) => closeRequests++;
+        list.Rows.Single(r => r.Id == N(a)).IsSelected = true;
+        list.AddToQueue().Should().Be(1);
+        s.Vm.PrintQueue.Select(r => r.Id).Should().Equal(N(a));
+        list.Rows.Single(r => r.Id == N(a)).IsQueued.Should().BeTrue();
+
+        s.Vm.StartStreamCommand.Execute(null);
+
+        s.Vm.IsStreamActive.Should().BeTrue();
+        closeRequests.Should().Be(1, "canlı yayın sürerken yayın dışı listesi açık kalmaz");
+        s.Vm.PrintQueue.Select(r => r.Id).Should().NotContain(N(a), "kuyruk yeni yayından yüklendi");
+        list.Rows.Select(r => r.Id).Should().BeEquivalentTo([N(a), N(b)]);
+        list.Rows.Should().OnlyContain(r => !r.IsQueued && r.CanSelect, "kuyruktan çıkan satır yeniden seçilebilir");
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(2, "kuyruktan çıkmak basmak ya da iptal değildir");
+        s.Bed.Server.CommandCalls.Should().BeEmpty("yayın başlatmak yayın dışı satırı iptal etmez");
+
+        s.Drawers.CloseTop().Should().BeTrue();
+        await opened;
+        s.Vm.OffBroadcastLabels.Should().BeNull();
+    });
+
+    // W05 incelemesi: kartın "Ürün ekle"si satırları komut yanıtıyla yerele yazar; akış turu onları değişmemiş bulur ve
+    // SalesChanged yükselmez. Sağ paneldeki "Yayın dışı (N)" kart kapanınca tazelenir (kartta yapılan iptal de düşer).
+    [Fact]
+    public void KarttanYayinDisiSatis_KartKapaninaSayacTazelenir()
+        => RunOnOwnDispatcher(async () =>
+    {
+        using var s = BuildOffBroadcast();
+        s.Bed.Server.OffBroadcastReady = true;
+        var customer = s.Bed.SaleCustomer();
+        var mug = Guid.NewGuid();
+        s.Bed.Server.SeedSaleProduct(mug, "SK-202", "Kupa");
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(0);
+        s.Vm.CustomerDetailSeam = async _ =>
+        {
+            var sale = await s.Bed.Router.AddOffBroadcastSaleAsync(
+                new OrderDeck.App.Services.Sales.SalesOffBroadcastSaleRequest(N(customer),
+                    [new OrderDeck.App.Services.Sales.SalesOffBroadcastSaleLine(N(mug), null, 120m, false)]));
+            sale.Error.Should().BeNull();
+            sale.Added.Should().ContainSingle();
+        };
+        var row = new OrderDeck.App.ViewModels.LabelViewModel(
+            new Label("kuyruk-satiri", "oturum", N(customer), "tiktok", "alici_ornek", "Kupa", "SK-202", 120m, 1, null),
+            isCustomerBlacklisted: false);
+
+        await s.Vm.OpenCustomerDetailFromQueueCommand.ExecuteAsync(row);
+
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(1, "kart kapanınca sayaç tazelenir");
+        s.Vm.HasOffBroadcastUnprinted.Should().BeTrue();
+    });
 }

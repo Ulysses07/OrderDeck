@@ -12,8 +12,10 @@ namespace OrderDeck.App.ViewModels;
 //
 // Yayın dışı satış sunucunun günlük oturumuna yazılır ve akışla her bilgisayara iner; hiçbir bilgisayarın canlı yayını
 // değildir, kuyruğa kendiliğinden girmez. Sağ paneldeki "Yayın dışı (N)" düğmesi basılmamış satırları sayar (sıfırda
-// gizli); sayaç açılışta, her akış uygulamasından, baskıdan, kuyruktan çıkarmadan ve kuyruğa eklemeden sonra tazelenir.
-// Düğme listeyi çekmecede açar; canlı yayın sürerken pencere açılmaz (yalnız sayaç), yazma yetkisi yokken düğme pasiftir.
+// gizli); sayaç açılışta, her akış uygulamasından, baskıdan, kuyruktan çıkarmadan, kuyruğa eklemeden, yayın başlarken
+// ve müşteri kartı kapanınca (kartın satışı ve iptali komut yanıtıyla yazılır, akış olayı üretmez) tazelenir.
+// Düğme listeyi çekmecede açar; canlı yayın sürerken pencere açılmaz (yalnız sayaç), açıkken yayın başlarsa kapanır;
+// yazma yetkisi yokken düğme pasiftir.
 // Liste seçilenleri bugünkü AppendToQueue ile kuyruğa alır, kimlikle tekilleştirir; canlı yayının kuyruk satırlarına
 // dokunulmaz. Basım kuyruğun bugünkü yolundan geçer: baskı öncesi tur, MarkPrintedAsync ile mark-printed komutu, sunucunun
 // alreadyPrinted[]'i için bugünkü "kâğıtları imha et" şeridi. Başka bilgisayarda basılan ya da iptal edilen satır akış

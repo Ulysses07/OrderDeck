@@ -63,6 +63,12 @@ public sealed partial class OffBroadcastLabelsViewModel : ViewModelBase
     /// <summary>Son işlemin satır içi sonucu ("2 etiket kuyruğa eklendi."); null = yok.</summary>
     [ObservableProperty] private string? _message;
 
+    /// <summary>Kabuk listeyi kapatmak istiyor: canlı yayın başladı (liste yalnız yayın dışında açılır). Görünüm
+    /// çekmeceyi kapatır.</summary>
+    public event EventHandler? CloseRequested;
+
+    internal void RequestClose() => CloseRequested?.Invoke(this, EventArgs.Empty);
+
     /// <summary>Listeyi veritabanından yeniden kurar. Seçim kimlikle korunur; kuyruğa girmiş satır seçilemez.</summary>
     public void Load()
     {

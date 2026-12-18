@@ -1899,6 +1899,10 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         UpdateStreamStatusLabel();
         UpdateGiveawayCanStart();
         ReloadQueueFromActiveSession();
+        // W04: yayın dışı listesi yalnız yayın dışında açılır; çekmeceler kipsiz olduğu için açıkken yayın başlarsa
+        // kapanır. Kuyruk yeni yayından yüklendi: listeden alınmış satırlar kuyruktan çıktı.
+        OffBroadcastLabels?.RequestClose();
+        RefreshOffBroadcastLabels();
         ShowActiveSessionInPrintedTab();
         ForgetStreamPrice();
 
@@ -3163,6 +3167,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         {
             RefreshPrintedLabels();
             AfterLabelsCancelled();
+            // W04/W06: kartın yayın dışı satışı ve iptali komut yanıtıyla yerele yazılır; akış turu onları değişmemiş
+            // bulur, SalesChanged yükselmez. "Yayın dışı (N)" burada tazelenir.
+            RefreshOffBroadcastLabels();
         }
     }
 
