@@ -53,8 +53,8 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   birincil anahtarı) günlük yeniden okunarak oynatılır: komut bir kez uygulanır, iki istek de aynı sonucu alır.
 ///   Komutun eklediği siparişin Id'sini eşzamanlı başka bir istek aldıysa (<c>add-backup</c>; birincil anahtar ihlali)
 ///   409 <c>content-conflict</c>. <c>add-sale</c>'de aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası ilk isteği gün
-///   kilidinde bekler ve kaydetmeden reddedilir (kimlik alınmış, ya da arada katalog değişmiş); servis geri almadan sonra
-///   günlüğü yeniden okur, ilk istek kaydettiyse onun sonucunu oynatır.</item>
+///   kilidinde bekler ve kaydetmeden reddedilir (kimlik alınmış, ya da arada müşteri ya da katalog değişmiş); servis geri
+///   almadan sonra günlüğü yeniden okur, ilk istek kaydettiyse onun sonucunu oynatır.</item>
 /// </list>
 /// <b>Bildirim yok:</b> komutlar push, WhatsApp etiket kuralı ya da shopper bildirimi üretmez (§10.2). Tek istisna
 /// <c>shipment-decision</c>: bir dosyanın durumu gerçekten değiştiyse işlem commit edildikten sonra

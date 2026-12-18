@@ -23,9 +23,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Sync;
 
 /// <summary>
 /// D06 (plan 2026-12-18, tasarım §6): <c>add-sale</c> satışı günün yayın dışı oturumuna yazar ve stoktan düşer, gerçek
-/// SQL Server'da. Sıra: müşteri asıl kayda çözülür ve projeksiyonu okunur → günün oturumu bulunur ya da açılır (D03) →
-/// sipariş kimlikleri denetlenir → ürünlerin yapı kilitleri sıralı ve <c>Shared</c> alınır → katalog ilk kez kilit
-/// altında okunur → siparişler eklenir; defteri servis yazar. Gün kilidi, ürün kilidi, eşzamanlı tekrar ve geri alma
+/// SQL Server'da. Sıra: günün oturumu bulunur ya da açılır (D03) → sipariş kimlikleri denetlenir → müşteri gün kilidi
+/// altında asıl kayda çözülür ve projeksiyonu okunur → ürünlerin yapı kilitleri sıralı ve <c>Shared</c> alınır → katalog
+/// ilk kez kilit altında okunur → siparişler eklenir; defteri servis yazar. Gün kilidi, ürün kilidi, eşzamanlı tekrar ve geri alma
 /// InMemory'de kanıtlanamaz.
 ///
 /// <para>Satış panel girişinden (<see cref="SalesCommandService.ExecutePanelAsync"/>) gönderilir: kopya
@@ -365,6 +365,9 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
     /// niyeti bırakır. İlk istek kaydetmenin eşiğindeyken (günün kilidini tutuyor, commit etmedi) ürün arşivlenir ve aynı
     /// istek tekrarlanır: tekrar günlüğü boş bulur ve gün kilidinde bekler. İlk istek commit edince tekrar retle karşılaşır
     /// ama servis geri almadan sonra günlüğü yeniden okur ve ilk sonucu döner; ikinci satış yazılmaz.
+    /// <para>Tekrarın buradaki reddi katalog retti değil, katalogdan önceki sipariş kimliği denetiminin
+    /// <c>content-conflict</c>'idir: ilk isteğin siparişleri commit edilmiştir. Aynı gün katalog retti bu yoldan hiç
+    /// gelmez; sınanan, arada arşivlenen ürünün tekrarı ilk sonuçtan ayırmamasıdır.</para>
     /// </summary>
     [Fact]
     public async Task Tekrar_IlkIstekSurerken_KatalogRettiIlkSonucuDoner()
@@ -398,6 +401,50 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
             .Equal(first.Orders.Select(o => (o.Id, o.Version, o.SessionId)));
         (await ProductAsync(product)).IsArchived.Should().BeTrue("ön koşul: ürün arada arşivlendi");
         (await FootprintAsync()).Should().Be(new Footprint(1, 1, 1, 1), "ikinci satış yazılmaz");
+    }
+
+    /// <summary>
+    /// Müşteri denetimi gün kilidi altındadır. İlk istek kaydetmenin eşiğindeyken müşterinin asıl kaydı KVKK ile silinir
+    /// ve aynı istek tekrarlanır: tekrar günlüğü boş bulur ve müşteriye bakmadan ÖNCE gün kilidinde bekler. Kilitten önce
+    /// bakılsaydı ilk istek commit etmeden 409 <c>customer-unavailable</c> alırdı; panel bu retle niyeti bırakır, oysa
+    /// ilk satış yazılır. İlk istek commit edince tekrar reddedilir, servis günlüğü yeniden okur ve ilk sonucu döner;
+    /// ikinci satış yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Tekrar_IlkIstekSurerken_MusteriSilindiIlkSonucuDoner()
+    {
+        await AssertSqlServerAsync();
+        var customer = await SeedCustomerAsync();
+        var product = await _kit.SeedProductAsync();
+        var commandId = Guid.NewGuid();
+        var sale = Payload(customer.Copy, Line(Guid.NewGuid(), product, null, 150m));
+        Task<SalesCommandReply>? retry = null;
+        var sawWaiter = false;
+        _factory.Hook.Arm(async () =>
+        {
+            await _kit.WithDbAsync(async db =>
+                (await db.WpfCustomerProjections.IgnoreQueryFilters()
+                    .SingleAsync(p => p.Id == customer.Canonical.Id)).PurgedAt = T0);
+            retry = SellAsync(commandId, sale);
+            sawWaiter = await WaitForLockWaiterAsync();
+        });
+
+        var first = Succeeded(await SellAsync(commandId, sale));
+
+        retry.Should().NotBeNull("kanca ilk isteğin kaydetmesinde tekrarı başlatır");
+        var second = Succeeded(await retry!);
+        sawWaiter.Should().BeTrue("tekrar müşteriye bakmadan önce günün kilidinde beklemeli");
+        second.Result.GetRawText().Should().Be(first.Result.GetRawText());
+        second.Orders.Select(o => (o.Id, o.Version, o.SessionId)).Should()
+            .Equal(first.Orders.Select(o => (o.Id, o.Version, o.SessionId)));
+        (await FootprintAsync()).Should().Be(new Footprint(1, 1, 1, 1), "ikinci satış yazılmaz");
+
+        var purged = await _kit.ReadDbAsync(db => db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .Where(p => p.Id == customer.Canonical.Id).Select(p => p.PurgedAt).SingleAsync());
+        purged.Should().NotBeNull("ön koşul: müşteri arada silindi");
+        Failed(await SellAsync(Guid.NewGuid(), Payload(customer.Copy, Line(Guid.NewGuid(), product, null, 150m))),
+            SalesCommandRejection.CodeCustomerUnavailable, "silinmiş müşteriye yeni satış yazılmaz");
+        (await FootprintAsync()).Should().Be(new Footprint(1, 1, 1, 1));
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

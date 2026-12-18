@@ -24,14 +24,16 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///
 /// <para><b>Uygulama</b> (D06), servisin işleminde ve bu sırayla:</para>
 /// <list type="number">
-///   <item><b>Müşteri</b> asıl kayda çözülür ve projeksiyonu okunur (<see cref="SalesCommandScope.LoadCustomersAsync"/>).
-///   Projeksiyon yoksa (başka lisansın ya da hiç gelmemiş müşteri) ya da asıl kayıt KVKK ile silinmişse 409
-///   <c>customer-unavailable</c>.</item>
 ///   <item><b>Günün oturumu</b> gün kilidi altında bulunur ya da açılır (<see cref="OffBroadcastSessions"/>); gün komutun
 ///   sunucu anından gelir.</item>
-///   <item><b>Sipariş kimlikleri</b> katalogdan ÖNCE denetlenir: sunucuda herhangi bir lisansta varsa 409
+///   <item><b>Sipariş kimlikleri</b> müşteriden ve katalogdan ÖNCE denetlenir: sunucuda herhangi bir lisansta varsa 409
 ///   <c>content-conflict</c>. Aynı isteğin tekrarı ilk isteği gün kilidinde bekledikten sonra burada durur; servis retten
 ///   sonra günlüğü yeniden okur ve ilk sonucu oynatır.</item>
+///   <item><b>Müşteri</b> gün kilidi altında asıl kayda çözülür ve projeksiyonu okunur
+///   (<see cref="SalesCommandScope.LoadCustomersAsync"/>). Projeksiyon yoksa (başka lisansın ya da hiç gelmemiş müşteri)
+///   ya da asıl kayıt KVKK ile silinmişse 409 <c>customer-unavailable</c>; ret, açılmış olabilecek oturumu da geri alır.
+///   Kilitten önce bakılsaydı ilk istek sürerken gelen tekrar, arada silinen müşteri için ilk isteği beklemeden
+///   reddedilirdi.</item>
 ///   <item><b>Ürün kilitleri</b> (S10): ürünlerin yapı kilidi sıralı ve <c>Shared</c>, beklemesiz
 ///   (<see cref="ProductStructureLock.AcquireForSalesAsync"/>); yapı meşgulse 409 <c>stale</c>.</item>
 ///   <item><b>Katalog</b> ilk kez kilit altında okunur: ürün bu lisansta ve arşivsiz; varyant verildiyse bu lisansta, etkin
@@ -173,17 +175,20 @@ public sealed class AddSaleCommandHandler : ISalesCommandHandler
 
         public async Task<SalesCommandOutcome> ExecuteAsync(SalesCommandScope scope, CancellationToken ct)
         {
+            var session = await OffBroadcastSessions.GetOrCreateAsync(scope, ct);
+
+            // Müşteriden ve katalogdan önce: ilk isteği gün kilidinde bekleyen tekrar, müşteri ya da katalog arada
+            // değişse de burada durur.
+            foreach (var item in payload.Items)
+                if (await scope.OrderIdTakenAsync(item.NewOrderId, ct))
+                    throw SalesCommandRejection.ContentConflict(item.NewOrderId);
+
+            // Gün kilidi altında: kilitten önce bakılsaydı ilk istek sürerken gelen tekrar, arada silinen müşteri için
+            // ilk isteği beklemeden reddedilirdi.
             var customer = (await scope.LoadCustomersAsync([payload.CustomerId], ct))
                 .Resolve(payload.CustomerId).Canonical;
             if (customer is not { PurgedAt: null, MergedIntoId: null })
                 throw SalesCommandRejection.CustomerUnavailable();
-
-            var session = await OffBroadcastSessions.GetOrCreateAsync(scope, ct);
-
-            // Katalogdan önce: ilk isteği gün kilidinde bekleyen tekrar, katalog arada değişse de burada durur.
-            foreach (var item in payload.Items)
-                if (await scope.OrderIdTakenAsync(item.NewOrderId, ct))
-                    throw SalesCommandRejection.ContentConflict(item.NewOrderId);
 
             var db = scope.Db;
             var licenseId = scope.LicenseId;
