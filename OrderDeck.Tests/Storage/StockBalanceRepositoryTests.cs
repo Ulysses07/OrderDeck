@@ -1,3 +1,4 @@
+using Dapper;
 using FluentAssertions;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage;
@@ -246,6 +247,116 @@ public class StockBalanceRepositoryTests
             repo.GetCursor().Should().Be(
                 new StockCursor(DateTimeOffset.MinValue, Guid.Empty),
                 "imleç de ilerlememeli — transaction bütünüyle geri alınır");
+        }
+    }
+
+    // ── S23: bekleme son sayfanın işleminde kapanır ─────────────────────
+
+    private static string SeedWait(InMemorySqlite db, string pid, long? stockSyncedAt, Guid? license)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        using var c = db.Open();
+        c.Execute("""
+            INSERT OR IGNORE INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt)
+            VALUES ('c1', 'instagram', '@a', 1, 1);
+            INSERT OR IGNORE INTO StreamSession (Id, StartedAt) VALUES ('s1', 1);
+            INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt,
+                               ProductId, SyncedAt, StockSyncedAt, StockWaitLicenseId, StockInReplica)
+            VALUES (@id, 's1', 'c1', 'instagram', '@a', '', 90, 1, @pid, @stockSyncedAt, @stockSyncedAt,
+                    @license, 1);
+            """, new { id, pid, stockSyncedAt, license = license?.ToString("N") });
+        return id;
+    }
+
+    private static (long? StockSyncedAt, string? Wait, long InReplica, long? SyncedAt, long Revision) Stamps(
+        InMemorySqlite db, string id)
+    {
+        using var c = db.Open();
+        return c.QuerySingle<(long?, string?, long, long?, long)>(
+            "SELECT StockSyncedAt, StockWaitLicenseId, StockInReplica, SyncedAt, Revision FROM Label WHERE Id = @id",
+            new { id });
+    }
+
+    [Fact]
+    public void SonSayfa_YalnizAyniLisansinEsigiGecmisBeklemeleriniKapatir()
+    {
+        var repo = Build(out var db);
+        using (db)
+        {
+            var pid = Guid.NewGuid().ToString("N");
+            var a = Guid.NewGuid();
+            var b = Guid.NewGuid();
+            var closes = SeedWait(db, pid, 1000, a);
+            var onThreshold = SeedWait(db, pid, 1001, a);   // 1001 + 120 = 1121, kesin büyük değil
+            var otherLicense = SeedWait(db, pid, 900, b);
+            var keyA = $"lisans-{Guid.NewGuid():N}";
+            repo.EnsureTarget(keyA);
+
+            var closed = repo.ApplyPage([], new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()),
+                keyA, () => true, new StockWaitCompletion(a, 1121));
+
+            closed.Should().Be(1, "boş son sayfa da kapatır");
+            Stamps(db, closes).Should().Be((1000L, null, 1L, 1000L, 0L),
+                "yalnız bekleme lisansı boşalır; damga, StockInReplica, iletim ve revizyon kalır");
+            Stamps(db, onThreshold).Wait.Should().Be(a.ToString("N"));
+            Stamps(db, otherLicense).Wait.Should().Be(b.ToString("N"), "A'nın turu B'nin beklemesini kapatmaz");
+        }
+    }
+
+    [Fact]
+    public void SonSayfa_KapanisBozulursaSayfaImlecVeKapanisBirlikteGeriAlinir()
+    {
+        var repo = Build(out var db);
+        using (db)
+        {
+            var pid = Guid.NewGuid().ToString("N");
+            var license = Guid.NewGuid();
+            var id = SeedWait(db, pid, 1000, license);
+            var keyA = $"lisans-{Guid.NewGuid():N}";
+            repo.EnsureTarget(keyA);
+            repo.ApplyPage([new CatalogStockBalance(pid, null, 20)],
+                new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()), keyA).Should().BeTrue();
+            var before = repo.GetCursor();
+            using (var c = db.Open())
+                c.Execute("""
+                    CREATE TRIGGER KapanisHatasi BEFORE UPDATE OF StockWaitLicenseId ON Label
+                    BEGIN SELECT RAISE(ABORT, 'kapanış hatası'); END;
+                    """);
+
+            FluentActions.Invoking(() => repo.ApplyPage([new CatalogStockBalance(pid, null, 19)],
+                    new StockCursor(DateTimeOffset.UnixEpoch.AddMinutes(1), Guid.NewGuid()), keyA,
+                    () => true, new StockWaitCompletion(license, 2000)))
+                .Should().Throw<Microsoft.Data.Sqlite.SqliteException>();
+
+            repo.GetForProduct(pid).Should().ContainSingle().Which.Quantity.Should().Be(20);
+            repo.GetCursor().Should().Be(before);
+            Stamps(db, id).Wait.Should().Be(license.ToString("N"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SecimDegistiyseYaDaSahipUyusmazsa_SayfaVeKapanisYazilmaz(bool sahip)
+    {
+        var repo = Build(out var db);
+        using (db)
+        {
+            var pid = Guid.NewGuid().ToString("N");
+            var license = Guid.NewGuid();
+            var id = SeedWait(db, pid, 1000, license);
+            var keyA = $"lisans-{Guid.NewGuid():N}";
+            repo.EnsureTarget(keyA);
+            if (sahip) repo.EnsureTarget($"lisans-{Guid.NewGuid():N}");
+
+            repo.ApplyPage([new CatalogStockBalance(pid, null, 19)],
+                    new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()), keyA,
+                    () => sahip, new StockWaitCompletion(license, 2000))
+                .Should().BeNull();
+
+            repo.GetForProduct(pid).Should().BeEmpty();
+            repo.GetCursor().Should().Be(new StockCursor(DateTimeOffset.MinValue, Guid.Empty));
+            Stamps(db, id).Wait.Should().Be(license.ToString("N"));
         }
     }
 

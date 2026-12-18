@@ -999,11 +999,47 @@ public sealed class LabelRepository
     public IReadOnlyList<PendingStockDelta> GetPendingStockDeltas(string productId)
     {
         using var conn = _factory.Open();
-        return conn.Query<PendingRow>(PendingLabelsSql("= @productId"), new { productId })
+        return PendingStockDeltas(conn, null, productId);
+    }
+
+    /// <summary><see cref="GetPendingStockDeltas"/>, çağıranın okumasında: kart replikayla aynı
+    /// SQLite görüntüsünden okur (<see cref="StockBalanceRepository.ReadCard"/>).</summary>
+    internal static IReadOnlyList<PendingStockDelta> PendingStockDeltas(
+        IDbConnection conn, IDbTransaction? tx, string productId) =>
+        conn.Query<PendingRow>(PendingLabelsSql("= @productId"), new { productId }, tx)
             .Select(r => new PendingStockDelta(
                 productId, r.ProductVariantId, (int)r.PendingCount))
             .ToList();
-    }
+
+    /// <summary>Onay anından sonra uygun tura dek geçmesi gereken süre: sunucunun 60 sn seçim
+    /// gecikmesi + 60 sn çekme aralığı (S23).</summary>
+    internal const long StockWaitSeconds = 120;
+
+    /// <summary>
+    /// S23: aynı lisansın başarıyla biten tam stok turunun SON sayfasında, o sayfanın işleminde
+    /// çağrılır. Turun başlangıcı onay + <see cref="StockWaitSeconds"/> eşiğini geçmiş beklemeleri
+    /// kapatır; böylece etiketin düşümü artık replikanın mutlak bakiyesinde sayılır.
+    ///
+    /// <para>Yalnız <c>StockWaitLicenseId</c> boşalır. <c>StockSyncedAt</c> kalır: kapanmış bekleme
+    /// "yerleşik" durumdur ve sonraki stok değişikliği o anki düşümü
+    /// <see cref="CaptureStockInReplica"/> ile saklar. <c>StockInReplica</c>'ya dokunulmaz; yerleşik
+    /// satırda okunmaz, yeni değişiklikte yerleşik durumdan yeniden yazılır. Yeni stok değişikliği
+    /// <c>StockSyncedAt</c>'i boşalttığından eski tur yeni beklemeyi kapatamaz. İletim, revizyon ve
+    /// ürün/varyant bağı değişmez. Alan hiçbir 049 tetikleyici listesinde değil: kuyruğa almaz,
+    /// Authority='server' oturumda da geçer.</para>
+    /// </summary>
+    /// <returns>Kapanan bekleme sayısı.</returns>
+    internal static int CompleteStockWaits(
+        IDbConnection conn, IDbTransaction tx, Guid licenseId, long roundStartedAt) =>
+        conn.Execute(CompleteStockWaitsSql,
+            new { licenseId = licenseId.ToString("N"), roundStartedAt, wait = StockWaitSeconds }, tx);
+
+    private const string CompleteStockWaitsSql = """
+        UPDATE Label SET StockWaitLicenseId = NULL
+         WHERE StockWaitLicenseId = @licenseId
+           AND StockSyncedAt IS NOT NULL
+           AND StockSyncedAt + @wait < @roundStartedAt
+        """;
 
     // SQLite COUNT(*) Int64 döner; daraltma burada (bkz. ShipmentRepository.Row).
     private sealed class PendingRow

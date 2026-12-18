@@ -1,3 +1,4 @@
+using OrderDeck.Core.Sales;
 using OrderDeck.Core.Storage.Repositories;
 
 namespace OrderDeck.Core.Catalog;
@@ -46,7 +47,9 @@ public sealed class ProductStockSnapshot
 /// Ürün kartının bakiye kaynağı. Replikadan iletim onayını veya uygun
 /// stok turunu bekleyen etiketleri düşer.
 ///
-/// <para>Normal okumada her iki kaynak da her çağrıda yeniden okunur.</para>
+/// <para>Normal okumada her iki kaynak da her çağrıda, tek görüntüden yeniden okunur.
+/// Bekleme yalnız uygun turun son sayfasında, o sayfanın bakiyeleriyle aynı işlemde
+/// kapanır (S23).</para>
 /// </summary>
 public sealed class StockBalanceProvider
 {
@@ -67,18 +70,22 @@ public sealed class StockBalanceProvider
 
     public void RaiseBalancesChanged() => BalancesChanged?.Invoke(this, EventArgs.Empty);
 
-    public ProductStockSnapshot ForProduct(string productId) =>
-        WithPending(productId, _balances.GetForProduct(productId));
+    /// <summary>Her anahtar için son mutlak replika − bekleyen etiketler, ikisi aynı SQLite
+    /// okumasından (S23). Sıfır ve eksi de sayıdır.</summary>
+    public ProductStockSnapshot ForProduct(string productId)
+    {
+        var (replica, pending) = _balances.ReadCard(productId);
+        return Build(productId, replica, pending);
+    }
 
     /// <summary>Replika okunamadığında açık kartın son ham bakiyesine güncel düşümleri uygular.
     /// Kart bu sayıyı uyarıyla gösterir. Önceki net sayıdan tekrar düşülmez.</summary>
     public ProductStockSnapshot RefreshPending(ProductStockSnapshot previous) =>
-        WithPending(previous.ProductId, previous.Replica);
+        Build(previous.ProductId, previous.Replica, _labels.GetPendingStockDeltas(previous.ProductId));
 
-    private ProductStockSnapshot WithPending(string productId, IReadOnlyList<CatalogStockBalance> server)
+    private static ProductStockSnapshot Build(
+        string productId, IReadOnlyList<CatalogStockBalance> server, IReadOnlyList<PendingStockDelta> pending)
     {
-        var pending = _labels.GetPendingStockDeltas(productId);
-
         var byVariant = new Dictionary<string, int>(StringComparer.Ordinal);
         var productLevel = 0;
 

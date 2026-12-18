@@ -117,6 +117,48 @@ public class StockBalanceProviderTests
         provider.ForProduct(pid).ProductLevel.Should().Be(-1);
     }
 
+    /// <summary>Her <see cref="Open"/> öncesinde verilen işi çalıştırır: kart okumasının arasına
+    /// giren bir stok turunu taklit eder.</summary>
+    private sealed class InterleavingFactory(InMemorySqlite db, Action<int> beforeOpen) : IDbConnectionFactory
+    {
+        private int _opens;
+
+        public System.Data.IDbConnection Open()
+        {
+            beforeOpen(++_opens);
+            return db.Open();
+        }
+    }
+
+    [Fact]
+    public void KartTekOkuma_AradaBitenTurBirFazlaGostermez()
+    {
+        var (db, _, labels, _) = Fx();
+        using var _db = db;
+        var pid = Guid.NewGuid().ToString("N");
+        var license = Guid.NewGuid();
+        var direct = new StockBalanceRepository(db);
+        direct.ApplyPage([new CatalogStockBalance(pid, null, 20)],
+            new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid())).Should().BeTrue();
+        labels.Insert(Row("l1", pid, null));
+        labels.MarkSynced("l1", 1000, 0, license);
+
+        // Uygun turun son sayfası (19 + bekleme kapanışı) kart okumasının ilk
+        // bağlantısından sonra commit ediliyor.
+        var factory = new InterleavingFactory(db, open =>
+        {
+            if (open == 2)
+                direct.ApplyPage([new CatalogStockBalance(pid, null, 19)],
+                        new StockCursor(DateTimeOffset.UnixEpoch.AddMinutes(1), Guid.NewGuid()), null,
+                        null, new StockWaitCompletion(license, 1121))
+                    .Should().Be(1);
+        });
+        var provider = new StockBalanceProvider(new StockBalanceRepository(factory), new LabelRepository(factory));
+
+        provider.ForProduct(pid).Total.Should().Be(19, "eski 20 ile kapanmış bekleme birleşmez");
+        provider.ForProduct(pid).Total.Should().Be(19);
+    }
+
     [Fact]
     public void RaiseBalancesChanged_notifies_subscribers()
     {
