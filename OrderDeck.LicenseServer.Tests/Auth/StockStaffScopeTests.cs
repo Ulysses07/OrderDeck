@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -451,6 +452,38 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
             using var wrong = WithModifiedClaims(login.Token, p => p[claim] = Guid.NewGuid().ToString());
             (await wrong.GetAsync("/api/panel/products?view=stock"))
                 .StatusCode.Should().Be(HttpStatusCode.Unauthorized, "{0} alanı geçersiz", claim);
+        }
+    }
+
+    /// <summary>
+    /// Y04: imzası geçerli ama tutarsız müşteri jetonunda (sub ≠ tcid, ya da kimlik türü yok) doğrulama erişim
+    /// yazmaz. Erişim okuması sahip ya da boş liste uydurmaz: 403 <c>panel-access-unavailable</c>, Türkçe açıklama,
+    /// gövdede izin yok.
+    /// </summary>
+    [Fact]
+    public async Task TutarsizMusteriJetonu_ErisimOkumasi403_IzinYok()
+    {
+        var (_, customerId, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        await AddLicenseAsync(customerId, DateTimeOffset.UtcNow);
+
+        using (var consistent = WithAccess(jwt))
+            (await AccessKeysAsync(consistent)).Should().Equal(PanelSections.Keys(PanelSection.All));
+
+        foreach (var (why, change) in new (string, Action<JwtPayload>)[]
+                 {
+                     ("sub ≠ tcid", p => p[TenantClaims.TenantCustomerId] = Guid.NewGuid().ToString()),
+                     ("kimlik türü yok", p => p.Remove(TenantClaims.PrincipalType)),
+                 })
+        {
+            using var client = WithModifiedClaims(jwt, change);
+            var resp = await client.GetAsync("/api/panel/access");
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, $"{why}: {raw}");
+            using var doc = JsonDocument.Parse(raw);
+            doc.RootElement.GetProperty("title").GetString().Should().Be(PanelAccessController.UnavailableTitle, why);
+            doc.RootElement.GetProperty("detail").GetString().Should().Be("Erişim bilgisi okunamadı, yeniden giriş yapın.", why);
+            doc.RootElement.TryGetProperty("permissions", out _).Should().BeFalse($"{why}: izin listesi uydurulmaz");
+            doc.RootElement.TryGetProperty("isOwner", out _).Should().BeFalse(why);
         }
     }
 

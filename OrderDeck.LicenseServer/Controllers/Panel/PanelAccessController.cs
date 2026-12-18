@@ -27,6 +27,9 @@ public sealed record PanelAccessDto(
 [Route("api/panel/access")]
 public sealed class PanelAccessController : ControllerBase
 {
+    /// <summary>Doğrulamanın erişim yazmadığı (tutarsız müşteri jetonu) isteğin 403 başlığı; gövdede izin yok.</summary>
+    public const string UnavailableTitle = "panel-access-unavailable";
+
     /// <summary>
     /// Her elemana açık ortak okuma: hiç bölümü kalmayan eleman da kendi boş seçimini okur (oturum sürer).
     /// </summary>
@@ -39,7 +42,8 @@ public sealed class PanelAccessController : ControllerBase
         // Doğrulama erişimi yazmadıysa (tutarsız jeton) sahip ya da boş liste uydurulmaz.
         var access = PanelAccess.Current(HttpContext);
         if (access is null)
-            return Problem(title: "panel-access-unavailable", statusCode: StatusCodes.Status403Forbidden);
+            return Problem(title: UnavailableTitle, detail: "Erişim bilgisi okunamadı, yeniden giriş yapın.",
+                statusCode: StatusCodes.Status403Forbidden);
 
         return Ok(new PanelAccessDto(
             access.IsOwner,
