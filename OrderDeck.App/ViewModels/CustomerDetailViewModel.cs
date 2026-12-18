@@ -597,7 +597,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     // kartında iade düğmesi yok (PM kararı): iade yalnız panelde.
 
     private const string OffBroadcastSaleAddedMessage =
-        "Yayın dışı satış eklendi. Etiketi sağ paneldeki \"Yayın dışı\" listesinden basılır.";
+        "Yayın dışı satış eklendi. Etiket sağ paneldeki \"Yayın dışı\" listesinden basılır.";
 
     /// <summary>"Ürün ekle" görünür mü: mod On ve katalog kopyası ile çekmece verilmiş.</summary>
     [ObservableProperty]

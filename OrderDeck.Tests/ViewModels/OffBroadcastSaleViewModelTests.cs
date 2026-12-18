@@ -29,8 +29,9 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
     private sealed record Catalog(Guid Customer, Guid Shirt, Guid M, Guid Xl, Guid Mug);
 
     /// <summary>Mod On ve hazır lisans; sunucuda ve yerel katalog kopyasında aynı iki ürün: eksenli gömlek (M, XL
-    /// etkin, S pasif) ve eksensiz kupa.</summary>
-    private Catalog Seed()
+    /// etkin, S pasif) ve eksensiz kupa. <paramref name="inactiveS"/> pasif S bedeninin kimliğini ve barkodunu
+    /// değiştirir.</summary>
+    private Catalog Seed((Guid Id, string Barcode)? inactiveS = null)
     {
         _bed.ModeOn();
         _bed.Server.OffBroadcastReady = true;
@@ -52,7 +53,8 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
             [
                 new CatalogVariant(N(m), N(shirt), "M", null, "8690000000101", true, 0),
                 new CatalogVariant(N(xl), N(shirt), "XL", null, "8690000000118", true, 1),
-                new CatalogVariant(N(Guid.NewGuid()), N(shirt), "S", null, "8690000000125", false, 2),
+                new CatalogVariant(N(inactiveS?.Id ?? Guid.NewGuid()), N(shirt), "S", null,
+                    inactiveS?.Barcode ?? "8690000000125", false, 2),
                 new CatalogVariant(N(Guid.NewGuid()), N(mug), null, null, null, true, 0),
             ],
             [], []);
@@ -201,7 +203,7 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
 
         added.Should().HaveCount(2);
         card.Labels.Select(l => l.Id).Should().BeEquivalentTo(added, "başarıdan sonra kartın etiket listesi yenilenir");
-        card.LabelsMessage.Should().NotBeNull();
+        card.LabelsMessage.Should().Be("Yayın dışı satış eklendi. Etiket sağ paneldeki \"Yayın dışı\" listesinden basılır.");
         card.OffBroadcastSale.Should().BeNull("çekmece kapandı");
     }
 
@@ -236,5 +238,71 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
         log.Applications.Should().Be(1);
         log.Replays.Should().Be(1);
         _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(c.Customer)).Should().ContainSingle();
+    }
+
+    // W06 incelemesi: aynı müşterinin önceki satışının sonucu bilinmiyor (başka çekmecede yanıtı kayboldu). Bu
+    // çekmecenin satırları gönderilmez ve düzenlenebilir kalır; "Tekrar dene" önceki satışı aynen kaydeder, sonra bu
+    // çekmecenin satışı yeni niyetle gider.
+    [Fact]
+    public async Task OncekiSatisBilinmiyor_TekrarDeneOnuKaydeder_BuSatirlarSonraGider()
+    {
+        var c = Seed();
+        var earlier = Sale(c.Customer);
+        earlier.SearchText = "kupa";
+        earlier.AddCommand.Execute(earlier.Results.Single());
+        _bed.Server.LoseNextResponse(FakeSalesServer.Commands);
+        await earlier.SaveCommand.ExecuteAsync(null);
+        var lost = _bed.Server.CommandCalls.Single().Command.CommandId;
+        _bed.StateReceivedAt = DateTimeOffset.UtcNow.AddSeconds(1);   // yeni sales/state: yeniden çevrimiçi
+
+        var vm = Sale(c.Customer);
+        var applied = 0;
+        vm.LabelsAdded += (_, _) => applied++;
+        vm.SearchText = "SK00101";
+        vm.AddCommand.Execute(vm.Results.Single());
+        vm.Lines[0].SelectedVariant = vm.Lines[0].Variants.Single(v => v.Text == "XL");
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        vm.Error.Should().Be("Önceki satışın sonucu bilinmiyor; önce Tekrar dene ile onu gönder.");
+        vm.CanEdit.Should().BeTrue("bu çekmecenin satırları gönderilmedi");
+        vm.SaveCommand.CanExecute(null).Should().BeTrue();
+        vm.RetryCommand.CanExecute(null).Should().BeTrue();
+        _bed.Server.CommandCalls.Should().ContainSingle("yeni niyet açılmadı");
+
+        await vm.RetryCommand.ExecuteAsync(null);
+
+        vm.Error.Should().BeNull();
+        vm.Info.Should().Be(OffBroadcastSaleViewModel.EarlierSaleSaved);
+        vm.IsSaved.Should().BeFalse("bu çekmecenin satışı henüz gitmedi");
+        vm.CanEdit.Should().BeTrue();
+        vm.RetryCommand.CanExecute(null).Should().BeFalse();
+        applied.Should().Be(1, "önceki satış yazıldı: kart listesi yenilenir");
+        _bed.Server.CommandCalls.Select(x => x.Command.CommandId).Should().Equal(lost, lost);
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(c.Customer)).Should().ContainSingle("önceki satış bir kez");
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        vm.Error.Should().BeNull();
+        vm.IsSaved.Should().BeTrue();
+        applied.Should().Be(2);
+        _bed.Server.CommandCalls.Should().HaveCount(3);
+        _bed.Server.CommandCalls[^1].Command.CommandId.Should().NotBe(lost!.Value, "bu çekmecenin satışı yeni niyetle");
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(c.Customer)).Should().HaveCount(2);
+    }
+
+    // W06 incelemesi: kopyada barkod dizini tekil değil; aynı barkod pasif ve etkin iki bedende olabilir. Ürün etkin
+    // bedenin barkoduyla bulunur; seçili gelen beden de o etkin bedendir (pasif ikiz kimlik sırasında önde olsa da).
+    [Fact]
+    public void Barkod_PasifIkizdeDeVarsa_EtkinBedenSeciliGelir()
+    {
+        var c = Seed(inactiveS: (new Guid("00000000-0000-0000-0000-000000000001"), "8690000000118"));
+        var vm = Sale(c.Customer);
+
+        vm.SearchText = "8690000000118";
+
+        var result = vm.Results.Should().ContainSingle().Subject;
+        result.ProductId.Should().Be(N(c.Shirt));
+        result.MatchedVariantId.Should().Be(N(c.Xl), "pasif beden satılamaz");
     }
 }

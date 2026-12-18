@@ -137,7 +137,7 @@ public sealed partial class OffBroadcastSaleViewModel : ViewModelBase
         {
             var products = _catalog.SearchForSale(text);
             // Barkod eşleşmesi ham ve tam: bulunan varyant etkin ve sonuçtaki ürünün ise o beden seçili gelir.
-            var variant = products.Count == 0 ? null : _catalog.FindVariantByBarcode(text);
+            var variant = products.Count == 0 ? null : _catalog.FindVariantByBarcode(text, activeOnly: true);
             foreach (var product in products)
                 Results.Add(new OffBroadcastSaleSearchResult(product,
                     variant is { IsActive: true } v && v.ProductId == product.Id ? v.Id : null));

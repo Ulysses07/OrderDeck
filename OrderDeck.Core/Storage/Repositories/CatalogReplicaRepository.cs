@@ -273,9 +273,11 @@ public sealed class CatalogReplicaRepository
     /// Sebep: elde tutulan fiziksel etiket bir gerçek, pasifleştirilmiş olması
     /// onu yok saymayı değil, ne yapılacağına ÇAĞIRANIN karar vermesini
     /// gerektirir (sessizce "bulunamadı" demek operatörü etiketin bozuk
-    /// olduğuna inandırırdı).</para>
+    /// olduğuna inandırırdı). <paramref name="activeOnly"/> yalnız satış araması
+    /// içindir (<see cref="SearchForSale"/>, plan 2026-12-18 W06): pasif beden
+    /// satılamaz, aynı barkodlu pasif ikiz etkin bedenin önüne geçmemeli.</para>
     /// </summary>
-    public CatalogVariant? FindVariantByBarcode(string? barcode, IDbTransaction? tx = null)
+    public CatalogVariant? FindVariantByBarcode(string? barcode, IDbTransaction? tx = null, bool activeOnly = false)
     {
         var needle = (barcode ?? string.Empty).Trim();
         if (needle.Length == 0) return null;
@@ -285,10 +287,10 @@ public sealed class CatalogReplicaRepository
             """
             SELECT Id, ProductId, Axis1Value, Axis2Value, Barcode, IsActive, SortOrder
             FROM CatalogVariant
-            WHERE Barcode = @needle
+            WHERE Barcode = @needle AND (@activeOnly = 0 OR IsActive = 1)
             ORDER BY Id LIMIT 1
             """,
-            new { needle }, tx)
+            new { needle, activeOnly }, tx)
             .Select(r => new CatalogVariant(
                 r.Id, r.ProductId, r.Axis1Value, r.Axis2Value,
                 r.Barcode, r.IsActive == 1, r.SortOrder))

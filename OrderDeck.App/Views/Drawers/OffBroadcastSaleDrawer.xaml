@@ -15,7 +15,7 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                       Focusable="False" IsTabStop="False">
             <StackPanel Margin="{StaticResource OD.Pad.4}">
-                <TextBlock Text="Satış bugünün yayın dışı oturumuna yazılır. Etiketi sağ paneldeki &quot;Yayın dışı&quot; listesinden basılır."
+                <TextBlock Text="Satış bugünün yayın dışı oturumuna yazılır. Etiket sağ paneldeki &quot;Yayın dışı&quot; listesinden basılır."
                            TextWrapping="Wrap" Style="{StaticResource OD.Text.Hint}"/>
 
                 <TextBlock Text="ÜRÜN ARA" Style="{StaticResource OD.Text.Micro}"
