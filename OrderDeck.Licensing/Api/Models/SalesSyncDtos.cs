@@ -163,6 +163,8 @@ public sealed record SalesShipmentItem(
 /// <param name="Platforms">Virgülle ayrılmış platformlar (<c>sessions/sync</c> ile aynı yazım).</param>
 /// <param name="ReleasedAt">Devir anı; akıştaki ve yan listedeki oturumda dolu.</param>
 /// <param name="ChangeSeq">Satırın rowversion'ı; yan listede imleci etkilemez.</param>
+/// <param name="OffBroadcastDay">Günlük yayın dışı oturumun İstanbul günü (telde <c>yyyy-MM-dd</c>, plan 2026-12-18
+/// D08); yayın oturumunda boş. Alanı tanımayan sunucunun yanıtında da boş kalır.</param>
 public sealed record SalesSessionItem(
     Guid Id,
     string? Title,
@@ -176,7 +178,8 @@ public sealed record SalesSessionItem(
     string? ForceEndedBy,
     DateTimeOffset? ReleasedAt,
     int? UnsentLabelCount,
-    long ChangeSeq);
+    long ChangeSeq,
+    DateOnly? OffBroadcastDay = null);
 
 /// <summary>Yan listedeki müşteri taslağı (§4.4, §5.4): siparişin müşterisi yerelde yoksa bu taslaktan açılır.</summary>
 /// <param name="Id">Asıl kaydın hex'i; projeksiyonu olmayan müşteride siparişin ham <c>CustomerId</c>'si.</param>

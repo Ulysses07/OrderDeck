@@ -29,7 +29,11 @@ public sealed record StreamSession(
     string Origin = StreamSessionOrigin.Local,
     /// <summary>Göç 049: yayını açan bilgisayarın adı (akıştan; rapor ve geçmiş ekranları için, §5.7). Yerel
     /// oturumda boş. Salt okunur.</summary>
-    string? OwnerMachineName = null);
+    string? OwnerMachineName = null,
+    /// <summary>Göç 052 (plan 2026-12-18 W01): sunucunun günlük yayın dışı oturumunun İstanbul günü,
+    /// <c>yyyy-MM-dd</c>. Yalnız akıştan inen (<c>Origin = 'remote'</c>) satırda dolu olabilir; yayın oturumunda ve
+    /// yerel oturumda boş. Salt okunur.</summary>
+    string? OffBroadcastDay = null);
 
 /// <summary><c>StreamSession.Authority</c> değerleri (göç 049'un CHECK kısıtı).</summary>
 public static class StreamSessionAuthority

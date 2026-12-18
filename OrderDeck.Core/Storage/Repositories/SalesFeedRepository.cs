@@ -28,7 +28,8 @@ namespace OrderDeck.Core.Storage.Repositories;
 /// içinde okunan <c>SalesSyncState.Mode = 1</c> iken (W1 <see cref="SessionRepository.ApplyRelease"/> ile aynı kural).
 /// Kendi hâlâ açık (aktif) oturumu (force-end): yalnız <c>ReleasedAt</c> saklanır, <c>EndedAt</c> ve <c>Authority</c>
 /// olduğu gibi kalır, sonuç <see cref="SalesFeedApplyResult.SessionEndedRemotely"/> taşır — canlı yayın kesilmez (M18).
-/// Her durumda aynı Id'li <c>RemoteLiveSession</c> satırı silinir.</para>
+/// Her durumda aynı Id'li <c>RemoteLiveSession</c> satırı silinir. Yayın dışı günü (<c>OffBroadcastDay</c>, plan
+/// 2026-12-18 W01) yalnız uzak satıra yazılır ve boş değerle silinmez; kendi oturumuna hiç yazılmaz.</para>
 ///
 /// <para><b>Sipariş.</b> Yerel satır onaysızsa (<c>SyncedAt IS NULL</c>) hiçbir şey yazılmaz (U5,
 /// <see cref="SalesFeedApplyStatus.Stalled"/>). Yerel <c>ServerVersion</c>'dan eski öğe yazılmaz (sürüm yalnız ileri
@@ -130,19 +131,21 @@ public sealed class SalesFeedRepository
             AggregateRecomputeResult.None);
     });
 
-    /// <summary>Uzak oturumun eklenmesi: onaylı doğar, açık inmez (§3.2). Tetikleyiciler kilit altında susar.</summary>
+    /// <summary>Uzak oturumun eklenmesi: onaylı doğar, açık inmez (§3.2). Tetikleyiciler kilit altında susar. Yayın
+    /// dışı günü (plan 2026-12-18 W01) yalnız uzak satıra yazılır.</summary>
     private const string InsertRemoteSessionSql = @"
         INSERT INTO StreamSession
-          (Id, Title, StartedAt, EndedAt, Platforms, Notes, SyncedAt, Origin, Authority, OwnerMachineName, ReleasedAt)
+          (Id, Title, StartedAt, EndedAt, Platforms, Notes, SyncedAt, Origin, Authority, OwnerMachineName, ReleasedAt,
+           OffBroadcastDay)
         VALUES
           (@Id, @Title, @StartedAt, @EndedAt, @Platforms, @Notes, @Now, 'remote', 'server', @OwnerMachineName,
-           @ReleasedAt)";
+           @ReleasedAt, @OffBroadcastDay)";
 
     /// <summary>Uzak oturumun güncel hâli (sunucunun satırı). <c>Origin = 'remote'</c> koşulu: kendi oturumuna
-    /// hiçbir zaman sunucunun başlığı ya da kapanışı yazılmaz.</summary>
+    /// hiçbir zaman sunucunun başlığı, kapanışı ya da yayın dışı günü yazılmaz.</summary>
     private const string RefreshRemoteSessionSql = @"
         UPDATE StreamSession SET Title = @Title, EndedAt = @EndedAt, Platforms = @Platforms, Notes = @Notes,
-               OwnerMachineName = @OwnerMachineName, ReleasedAt = @ReleasedAt
+               OwnerMachineName = @OwnerMachineName, ReleasedAt = @ReleasedAt, OffBroadcastDay = @OffBroadcastDay
          WHERE Id = @Id AND Origin = 'remote'";
 
     /// <summary>Kendi oturumunun devri: yalnız <c>ReleasedAt</c> ve (çağıranın kipe göre verdiği)
@@ -157,7 +160,7 @@ public sealed class SalesFeedRepository
     {
         var removedLive = conn.Execute("DELETE FROM RemoteLiveSession WHERE Id = @id", new { id = s.Id }, tx) > 0;
         var local = conn.QuerySingleOrDefault<SessionRow>(
-            @"SELECT Origin, Authority, EndedAt, ReleasedAt, Title, Platforms, Notes, OwnerMachineName
+            @"SELECT Origin, Authority, EndedAt, ReleasedAt, Title, Platforms, Notes, OwnerMachineName, OffBroadcastDay
               FROM StreamSession WHERE Id = @id",
             new { id = s.Id }, tx);
         var platforms = JsonSerializer.Serialize(s.Platforms);
@@ -171,7 +174,7 @@ public sealed class SalesFeedRepository
                 s.Id, s.Title, s.StartedAt,
                 EndedAt = s.EndedAt ?? releasedAt,
                 Platforms = platforms, s.Notes, Now = now, s.OwnerMachineName,
-                ReleasedAt = releasedAt,
+                ReleasedAt = releasedAt, s.OffBroadcastDay,
             }, tx);
             return new SessionWrite(Changed: true, EndedRemotely: false);
         }
@@ -181,17 +184,21 @@ public sealed class SalesFeedRepository
             // EndedAt sunucuda tekdüze (§4.1): dolu değer boşa dönmez. Uzak oturum yerelde de açık kalmaz.
             var endedAt = s.EndedAt ?? local.EndedAt ?? s.ReleasedAt ?? local.ReleasedAt;
             var releasedAt = s.ReleasedAt ?? local.ReleasedAt;
+            // Yayın dışı günü sunucuda bir kez yazılır, hiç boşalmaz: alanı taşımayan öğe (geri dönen eski sunucu)
+            // günü silmez.
+            var offBroadcastDay = s.OffBroadcastDay ?? local.OffBroadcastDay;
             var differs = !string.Equals(local.Title, s.Title, StringComparison.Ordinal)
                           || local.EndedAt != endedAt
                           || !string.Equals(local.Platforms, platforms, StringComparison.Ordinal)
                           || !string.Equals(local.Notes, s.Notes, StringComparison.Ordinal)
                           || !string.Equals(local.OwnerMachineName, s.OwnerMachineName, StringComparison.Ordinal)
-                          || local.ReleasedAt != releasedAt;
+                          || local.ReleasedAt != releasedAt
+                          || !string.Equals(local.OffBroadcastDay, offBroadcastDay, StringComparison.Ordinal);
             if (differs)
                 conn.Execute(RefreshRemoteSessionSql, new
                 {
                     s.Id, s.Title, EndedAt = endedAt, Platforms = platforms, s.Notes, s.OwnerMachineName,
-                    ReleasedAt = releasedAt,
+                    ReleasedAt = releasedAt, OffBroadcastDay = offBroadcastDay,
                 }, tx);
             return new SessionWrite(differs || removedLive, EndedRemotely: false);
         }
@@ -725,6 +732,7 @@ public sealed class SalesFeedRepository
         public string? Platforms { get; set; }
         public string? Notes { get; set; }
         public string? OwnerMachineName { get; set; }
+        public string? OffBroadcastDay { get; set; }
     }
 
     private sealed class LabelRow : LabelStockRow

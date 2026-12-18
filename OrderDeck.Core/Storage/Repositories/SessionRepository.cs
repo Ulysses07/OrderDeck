@@ -50,7 +50,8 @@ public enum SessionAckOutcome
 public sealed class SessionRepository
 {
     private const string Columns =
-        "Id, Title, StartedAt, EndedAt, Platforms, Notes, SyncedAt, Revision, ReleasedAt, Authority, Origin, OwnerMachineName";
+        "Id, Title, StartedAt, EndedAt, Platforms, Notes, SyncedAt, Revision, ReleasedAt, Authority, Origin, OwnerMachineName, " +
+        "OffBroadcastDay";
 
     private readonly IDbConnectionFactory _factory;
     public SessionRepository(IDbConnectionFactory factory) => _factory = factory;
@@ -290,7 +291,8 @@ public sealed class SessionRepository
         r.ReleasedAt,
         r.Authority,
         r.Origin,
-        r.OwnerMachineName);
+        r.OwnerMachineName,
+        r.OffBroadcastDay);
 
     private sealed class Row
     {
@@ -306,5 +308,6 @@ public sealed class SessionRepository
         public string Authority { get; init; } = StreamSessionAuthority.Local;
         public string Origin { get; init; } = StreamSessionOrigin.Local;
         public string? OwnerMachineName { get; init; }
+        public string? OffBroadcastDay { get; init; }
     }
 }
