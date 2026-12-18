@@ -187,7 +187,9 @@ internal static class ShippingStepBinding
         || ex is SalesCommandRejection { Code: SalesCommandRejection.CodeStale or SalesCommandRejection.CodeContentConflict };
 
     /// <summary>Açılacak dosyanın kaynağı (§4.6.4): <see cref="SalesModeDisable"/>'ın kuralı, bağlanacak siparişlerle (yayının sahibi,
-    /// yoksa siparişin kaynağı; zincir en yeniye; payı büyük olan). Bağlanabilir siparişin kaynağı ve yayını doludur.</summary>
+    /// yoksa siparişin kaynağı; zincir en yeniye; payı büyük olan; panelin payı en sonda). Bağlanabilir siparişin kaynağı ve yayını
+    /// doludur. Kaynak planın <c>NewOriginReplicaId</c>'sidir, sonucu (<c>Outcome</c>) değil: yalnız sunucuda doğan satış bağlanırken
+    /// sonuç <c>NoKnownOwner</c> olsa da kaynak panelinkidir (<see cref="SalesCommandService.PanelReplicaId"/>, plan 2026-12-18 D07).</summary>
     private static async Task<Guid> OriginAsync(LicenseDbContext db, Guid licenseId, Guid proposed, IReadOnlyList<Order> orders,
         IReadOnlyDictionary<Guid, StreamSession> sessions, CancellationToken ct)
     {

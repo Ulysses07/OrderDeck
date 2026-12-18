@@ -164,6 +164,15 @@ public sealed class SalesSyncTests
             new[] { "sales-sync", "disable", "--license", license, "--accept-shipment", shipment },
             new[] { "sales-sync", "disable", "--license", license, "--session", order },
             new[] { "sales-sync", "disable", "--session", order, "--apply" },
+            // Yayın dışı satış kaybını kabul bayrağı (D07): yalnız --apply ile, bir kez; değer almaz; lisans yine zorunlu.
+            new[] { "sales-sync", "disable", "--license", license, "--accept-off-broadcast-loss" },
+            new[] { "sales-sync", "disable", "--accept-off-broadcast-loss", "--license", license },
+            new[] { "sales-sync", "disable", "--license", license, "--apply", "--accept-off-broadcast-loss", "--accept-off-broadcast-loss" },
+            new[] { "sales-sync", "disable", "--apply", "--accept-off-broadcast-loss" },
+            new[] { "sales-sync", "disable", "--license", license, "--apply", "--accept-off-broadcast-loss", "evet" },
+            new[] { "sales-sync", "disable", "--license", license, "--apply", "--accept-off-broadcast" },
+            // Bayrak enable'da tanınmaz.
+            new[] { "sales-sync", "enable", "--license", license, "--apply", "--accept-off-broadcast-loss" },
         };
     }
 
@@ -297,7 +306,8 @@ public sealed class SalesSyncTests
         apply.Should().Be(new SalesSync.EnableArgs(license, [], Apply: true));
     }
 
-    /// <summary><c>disable</c>: yalnız <c>--license</c> ve <c>--apply</c>; kuru koşu varsayılan, seçenek sırası serbest.</summary>
+    /// <summary><c>disable</c>: <c>--license</c> ve <c>--apply</c>; kuru koşu varsayılan, kabul bayrağı verilmezse yok,
+    /// seçenek sırası serbest.</summary>
     [Fact]
     public void Disable_lisans_alir_kuru_kosu_varsayilan()
     {
@@ -305,11 +315,26 @@ public sealed class SalesSyncTests
 
         SalesSync.TryParseArgs(["sales-sync", "disable", "--license", license.ToString()], out var dry)
             .Should().BeTrue();
-        dry.Should().Be(new SalesSync.DisableArgs(license, Apply: false));
+        dry.Should().Be(new SalesSync.DisableArgs(license, Apply: false, AcceptOffBroadcastLoss: false));
 
         SalesSync.TryParseArgs(["sales-sync", "disable", "--apply", "--license", license.ToString("N")], out var apply)
             .Should().BeTrue();
-        apply.Should().Be(new SalesSync.DisableArgs(license, Apply: true));
+        apply.Should().Be(new SalesSync.DisableArgs(license, Apply: true, AcceptOffBroadcastLoss: false));
+    }
+
+    /// <summary><c>disable</c>'ın <c>--accept-off-broadcast-loss</c> bayrağı (D07) <c>--apply</c> ile alınır; seçenek
+    /// sırası serbest. Yalnız başına ya da iki kez verilmesi kullanım hatasıdır (<see cref="UsageErrors"/>).</summary>
+    [Fact]
+    public void Disable_kabul_bayragi_apply_ile_alinir()
+    {
+        var license = Guid.NewGuid();
+
+        SalesSync.TryParseArgs(
+                ["sales-sync", "disable", "--accept-off-broadcast-loss", "--license", license.ToString(), "--apply"],
+                out var parsed)
+            .Should().BeTrue();
+
+        parsed.Should().Be(new SalesSync.DisableArgs(license, Apply: true, AcceptOffBroadcastLoss: true));
     }
 
     /// <summary><c>--accept-shipment</c> tekrarlanabilir (her biri tek GUID, biçim serbest); tekrarlar ilk

@@ -25,8 +25,9 @@ namespace OrderDeck.LicenseServer.Tools;
 ///   <item><c>enable --license &lt;guid&gt; [--accept-shipment &lt;guid&gt;]… [--apply]</c> — mod kapısı: ön koşullar
 ///   1–6, bilgi raporu 7, kabul edilen kargo dosyası ve açılışta dosyaların türetilmesi (§4.10, M1). Gövdesi
 ///   <c>SalesSync.Enable.cs</c>'te; koşullar <see cref="SalesModeGate"/>'te.</item>
-///   <item><c>disable --license &lt;guid&gt; [--apply]</c> — acil kapatma: mod 0 ve Shipped olmayan dosyaların mod
-///   Off'taki sahibi bağlı etiketlerin sahibine göre (§4.10, §8.5, M19, §15-38). Gövdesi <c>SalesSync.Disable.cs</c>'te;
+///   <item><c>disable --license &lt;guid&gt; [--apply [--accept-off-broadcast-loss]]</c> — acil kapatma: mod 0 ve
+///   Shipped olmayan dosyaların mod Off'taki sahibi bağlı etiketlerin sahibine göre (§4.10, §8.5, M19, §15-38); iptal
+///   edilmemiş yayın dışı satış varken kabul bayrağı ister (plan 2026-12-18 D07). Gövdesi <c>SalesSync.Disable.cs</c>'te;
 ///   plan <see cref="SalesModeDisable"/>'da.</item>
 /// </list>
 ///
@@ -34,8 +35,9 @@ namespace OrderDeck.LicenseServer.Tools;
 /// basar. <c>status</c> hiç yazmaz; ona <c>--apply</c> vermek kullanım hatasıdır.</para>
 ///
 /// <para>Çıkış kodları: 0 tamam (rapor, kuru koşu, yazıldı ya da yapılacak bir şey yok — ör. mod zaten açıkken
-/// <c>enable</c>, zaten kapalıyken <c>disable</c>); 1 eşzamanlı bir değişiklik kazandı ya da (<c>enable --apply</c>) mod
-/// kapısının bir koşulu tutmuyor, hiçbir şey yazılmadı; 2 kullanım,
+/// <c>enable</c>, zaten kapalıyken <c>disable</c>); 1 eşzamanlı bir değişiklik kazandı, (<c>enable --apply</c>) mod
+/// kapısının bir koşulu tutmuyor ya da (<c>disable --apply</c>) iptal edilmemiş yayın dışı satış var ve
+/// <c>--accept-off-broadcast-loss</c> verilmedi, hiçbir şey yazılmadı; 2 kullanım,
 /// yapılandırma ya da bilinmeyen lisans, yayın, kopya veya kabul edilen dosya.</para>
 ///
 /// <para>Argümanlar katı (<see cref="GroupCustomers"/>, <see cref="SalesAudit"/> deseni): tanınmayan alt komut ya da
@@ -66,7 +68,7 @@ public static partial class SalesSync
         + "  sales-sync force-end --session <guid> [--apply]\n"
         + "  sales-sync adopt-orders --license <guid> --orders <guid,…> --replica <guid> [--apply]\n"
         + "  sales-sync enable --license <guid> [--accept-shipment <guid>]... [--apply]\n"
-        + "  sales-sync disable --license <guid> [--apply]";
+        + "  sales-sync disable --license <guid> [--apply [--accept-off-broadcast-loss]]";
 
     /// <summary>Kopyaların bildirdiği değerlerin penceresi: mod kapısının "son 14 günde görülen" kopyaları (§4.10-2).</summary>
     public static readonly TimeSpan RecentWindow = SalesModeGate.RecentWindow;

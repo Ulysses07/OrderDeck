@@ -3,12 +3,14 @@ using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Tools;
 
 /// <summary>
-/// <c>sales-sync disable --license &lt;guid&gt; [--apply]</c> — acil kapatma anahtarı, spec 2026-10-13 §4.10
-/// "<c>disable</c>", §3.1 <c>Shipments.OriginReplicaId</c>, §8.5 (On → Off), §8.6, §8.7, M15, M19, §12 risk 15, §15-38.
+/// <c>sales-sync disable --license &lt;guid&gt; [--apply [--accept-off-broadcast-loss]]</c> — acil kapatma anahtarı, spec
+/// 2026-10-13 §4.10 "<c>disable</c>", §3.1 <c>Shipments.OriginReplicaId</c>, §8.5 (On → Off), §8.6, §8.7, M15, M19, §12
+/// risk 15, §15-38; yayın dışı satış koruması plan 2026-12-18 D07.
 ///
 /// <para><b>Ne yapar.</b> Lisansın modunu 0 yapar. Damgalar kalır ve bayat push'a karşı komut kararını korumaya devam
 /// eder (K2); birim damgalarına, siparişlere, oturumlara ve ödeme kiralarına dokunulmaz. Aynı işlemde Shipped olmayan
@@ -23,6 +25,15 @@ namespace OrderDeck.LicenseServer.Tools;
 /// basar. Karışık dosyada küçük payın sahibinin bağlı etiketleri risk 15'teki durumda kalır; Burak isterse
 /// <c>--apply</c>'dan önce bu dosyaların kararlarını (kargola, alıcı ödesin) verdirir. Çıktıda yalnız Id, sayı ve tutar
 /// var; müşteri, ad, metin ve makine adı yok.</para>
+///
+/// <para><b>Yayın dışı satış</b> (tasarım 2026-12-18 §6 "Mod Off"). Sunucuda doğan satışın hiçbir masaüstünde yerel
+/// kopyası yoktur; On'dan Off'a dönüşte her masaüstü akıştan inmiş satırları siler: stok düşmüş kalır, etiket
+/// basılamaz, satış bakiye ve ödeme isteğinden çıkar, Mod Off'ta panel de düzeltemez. Kuru koşu ve <c>--apply</c>,
+/// mod yazımından önce lisansın yayın dışı oturumlarındaki (<c>OffBroadcastDay</c> dolu) iptal edilmemiş sipariş
+/// sayısını ve bunların basılmamış olanlarını basar; sayı sıfırdan büyükse çıktı önce etiketleri basmayı, gerekirse
+/// satırları panelden iptal etmeyi önerir. Bu durumda <c>--apply</c> <c>--accept-off-broadcast-loss</c> olmadan
+/// hiçbir şey yazmadan 1 döner. Sayım işlemden önce okunur: sayımla mod yazımı arasında kaydedilen bir panel satışı
+/// (ya da modu bu işlemden önce okumuş, hâlâ uçuştaki bir <c>add-sale</c>) sayılmaz; kalan dar yarış budur.</para>
 ///
 /// <para><b><c>--apply</c></b>, tek işlemde:
 /// <list type="number">
@@ -48,7 +59,9 @@ public static partial class SalesSync
 {
     /// <summary><c>disable</c>'ın ayrıştırılmış argümanları.</summary>
     /// <param name="Apply">false = kuru koşu.</param>
-    public sealed record DisableArgs(Guid License, bool Apply) : SalesSyncArgs;
+    /// <param name="AcceptOffBroadcastLoss"><c>--accept-off-broadcast-loss</c>: iptal edilmemiş yayın dışı satış varken
+    /// <c>--apply</c>'ın masaüstlerinden silinmelerini kabul eder; yalnız <c>--apply</c> ile verilebilir.</param>
+    public sealed record DisableArgs(Guid License, bool Apply, bool AcceptOffBroadcastLoss) : SalesSyncArgs;
 
     /// <summary><c>disable</c>'ın gövdesi: argümanlar ayrıştırılmış, bağlantı nesnesi kurulmuş. Testler gerçek SQL
     /// Server'a buradan girer.</summary>
@@ -75,6 +88,16 @@ public static partial class SalesSync
             return 0;
         }
         output.WriteLine($"Mod: {license.SalesSyncMode} (son değişim={Time(license.SalesSyncModeChangedAt)})");
+
+        // Mod yazımından önce: yayın dışı satışların masaüstlerinde yerel kopyası yok (sınıf dokümanı, "Yayın dışı satış").
+        var offBroadcast = await OffBroadcastSalesAsync(db, args.License, ct);
+        WriteOffBroadcastSales(output, offBroadcast, args);
+        if (args.Apply && offBroadcast.Uncancelled > 0 && !args.AcceptOffBroadcastLoss)
+        {
+            error.WriteLine("İptal edilmemiş yayın dışı satış var ve --accept-off-broadcast-loss verilmedi; hiçbir şey "
+                + "yazılmadı, mod değişmedi.");
+            return 1;
+        }
 
         if (!args.Apply)
         {
@@ -136,7 +159,37 @@ public static partial class SalesSync
         return 0;
     }
 
+    /// <summary>Lisansın yayın dışı oturumlarındaki (<c>OffBroadcastDay</c> dolu) iptal edilmemiş siparişler ve bunlardan
+    /// basılmamış olanlar.</summary>
+    private sealed record OffBroadcastSales(int Uncancelled, int Unprinted);
+
+    /// <summary>İzlemesiz iki sayım; yalnız sayı okunur (müşteri, ad ve metin yok).</summary>
+    private static async Task<OffBroadcastSales> OffBroadcastSalesAsync(
+        LicenseDbContext db, Guid licenseId, CancellationToken ct)
+    {
+        var orders = db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && o.CancelledAt == null
+                        && db.StreamSessions.Any(s => s.LicenseId == licenseId && s.Id == o.SessionId
+                                                      && s.OffBroadcastDay != null));
+        var uncancelled = await orders.CountAsync(ct);
+        var unprinted = uncancelled == 0 ? 0 : await orders.CountAsync(o => o.PrintedAt == null, ct);
+        return new OffBroadcastSales(uncancelled, unprinted);
+    }
+
     // ── Çıktı ────────────────────────────────────────────────────────────────
+
+    private static void WriteOffBroadcastSales(TextWriter output, OffBroadcastSales sales, DisableArgs args)
+    {
+        output.WriteLine($"Yayın dışı satış (iptal edilmemiş): {sales.Uncancelled}; basılmamış: {sales.Unprinted}");
+        if (sales.Uncancelled == 0) return;
+        output.WriteLine("   UYARI: mod Off'ta bu satışlar bütün masaüstlerinden silinecek (hiçbirinde yerel kopyaları "
+            + "yok): stok düşmüş kalır, etiket basılamaz, satış bakiye ve ödeme isteğinden çıkar, Mod Off'ta panel de "
+            + "düzeltemez.");
+        output.WriteLine("   Önce basılmamış etiketleri bas, gerekirse satırları panelden iptal et. Yine de kapatmak için "
+            + "--apply ile birlikte --accept-off-broadcast-loss ver.");
+        if (args.Apply && args.AcceptOffBroadcastLoss)
+            output.WriteLine("   --accept-off-broadcast-loss verildi: satışların masaüstlerinden silinmesi kabul edildi.");
+    }
 
     private static void WriteDisablePlan(TextWriter output, SalesModeDisable.Plan plan)
     {
@@ -162,19 +215,27 @@ public static partial class SalesSync
                 + string.Join(", ", p.Shares.Select(s => $"{s.ReplicaId}={Amount(s.Amount)}")));
         if (mixed.Count > 0)
             output.WriteLine("   Karışık dosya bağlı tutarı (iptalsiz, geçici yedek olmayan) büyük olan kopyaya, eşitlikte "
-                + "küçük ReplicaId'ye gider. Öbür kopyanın bu dosyaya bağlı etiketleri o bilgisayarda yerel olmayan bir "
-                + "dosyaya bağlı kalır (risk 15); istenirse --apply'dan önce bu dosyaların kararları verilir.");
+                + "küçük ReplicaId'ye gider; panelin payı (yayın dışı satış, "
+                + $"{SalesCommandService.PanelReplicaId}) tutarından bağımsız en sondadır. Öbür kopyanın bu dosyaya "
+                + "bağlı etiketleri o bilgisayarda yerel olmayan bir dosyaya bağlı kalır (risk 15); istenirse "
+                + "--apply'dan önce bu dosyaların kararları verilir.");
     }
 
-    /// <summary><c>disable</c>: <c>--license</c> zorunlu, <c>--apply</c> isteğe bağlı.</summary>
+    /// <summary><c>disable</c>: <c>--license</c> zorunlu, <c>--apply</c> isteğe bağlı,
+    /// <c>--accept-off-broadcast-loss</c> yalnız <c>--apply</c> ile.</summary>
     private static bool TryParseDisable(string[] args, int start, [NotNullWhen(true)] out SalesSyncArgs? parsed)
     {
         parsed = null;
-        if (!TryReadOptions(args, start, ["--license"], ["--apply"], out var values, out var flags)
+        if (!TryReadOptions(args, start, ["--license"], ["--apply", "--accept-off-broadcast-loss"],
+                out var values, out var flags)
             || !TryGuidOption(values, "--license", out var license))
             return false;
 
-        parsed = new DisableArgs(license, flags.Contains("--apply"));
+        var apply = flags.Contains("--apply");
+        var accept = flags.Contains("--accept-off-broadcast-loss");
+        if (accept && !apply) return false;
+
+        parsed = new DisableArgs(license, apply, accept);
         return true;
     }
 }
