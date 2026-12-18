@@ -69,7 +69,7 @@ public sealed class PanelWhatsAppMessageTemplatesControllerTests : IDisposable
         }
     }
 
-    private sealed class TemplateApiFactory : ApiFactory
+    private sealed class TemplateApiFactory : OperatorPanelApiFactory
     {
         public FakeCatalog Catalog { get; } = new();
 
@@ -379,15 +379,16 @@ public sealed class PanelWhatsAppMessageTemplatesControllerTests : IDisposable
         // 400 döner, operatör hiç oluşmaz ve 403 iddiası sınanmadan geçerdi.
         var s = await SeedAsync();
 
-        // Stok operatörü davet et
+        // Stok operatörü davet et (göçteki eski stok elemanı gibi yalnız katalog ve stok açık)
         var email    = $"op-{Guid.NewGuid():N}@example.com";
         var password = $"pwd-{Guid.NewGuid():N}";
         var invite   = await s.Client.PostAsJsonAsync("/api/panel/operators",
-            new { email, name = "Depo", password, role = "stock" });
+            new { email, name = "Depo", password, role = "stock",
+                  permissions = OperatorPanelTestKit.MigratedPermissions("stock") });
         Assert.Equal(HttpStatusCode.Created, invite.StatusCode);
 
-        // Stok operatörü olarak giriş yap
-        var anon  = s.Factory.CreateClient();
+        // Stok operatörü olarak güncel panelden giriş yap
+        var anon  = s.Factory.CreateClient().WithCurrentPanel();
         var login = await anon.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 

@@ -861,14 +861,17 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
         return tx.Id;
     }
 
-    /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemci. Giriş bilgisi üretilir.</summary>
+    /// <summary>Kiracının verilen roldeki operatörünü açar; jetonunu taşıyan istemci. Giriş bilgisi üretilir. Eleman göçteki gibi
+    /// rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        var permissions = OperatorPanelTestKit.MigratedPermissions(role);
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

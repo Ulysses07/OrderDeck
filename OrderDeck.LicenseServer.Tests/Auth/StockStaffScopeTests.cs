@@ -23,14 +23,14 @@ namespace OrderDeck.LicenseServer.Tests.Auth;
 /// Stok elemanı rolü (Faz 1a). Kural: <c>stock</c> rolü için her uç varsayılan
 /// olarak kapalı; yalnız <c>[AllowStockStaff]</c> ile işaretli uçlar açık.
 /// </summary>
-public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
+public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactory>
 {
     private readonly ApiFactory _factory;
-    public StockStaffScopeTests(ApiFactory f) => _factory = f;
+    public StockStaffScopeTests(OperatorPanelApiFactory f) => _factory = f;
 
     private sealed record OperatorDto(
         Guid Id, Guid LicenseId, string Email, string Name, string Role,
-        DateTimeOffset CreatedAt, DateTimeOffset? LastLoginAt, DateTimeOffset? RevokedAt);
+        DateTimeOffset CreatedAt, DateTimeOffset? LastLoginAt, DateTimeOffset? RevokedAt, string[] Permissions);
 
     private sealed record OperatorLoginResp(
         string Token, DateTimeOffset ExpiresAt, Guid OperatorId, Guid TenantCustomerId,
@@ -103,23 +103,28 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
     private async Task<HttpClient> OperatorClientAsync(HttpClient ownerClient, string role)
         => WithAccess((await LoginOperatorAsync(ownerClient, role)).Token);
 
+    /// <summary>Elemanın jetonunu ve güncel panel başlığını taşıyan istemci.</summary>
     private HttpClient WithAccess(string token)
     {
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
     }
 
+    /// <summary>
+    /// Göçteki elemanı canlandırır: rolünün eski bölümleri (staff → dokuz, stock → katalog ve stok) davette açıkça
+    /// seçilir. Açık seçim lisansın kutucuklarını açar; giriş ve yenileme güncel panel başlığıyla yapılır.
+    /// </summary>
     private async Task<OperatorLoginResp> LoginOperatorAsync(HttpClient ownerClient, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var password = "pwd-" + Guid.NewGuid().ToString("N");
 
         var invite = await ownerClient.PostAsJsonAsync("/api/panel/operators",
-            new { email, name = "Depo", password, role });
+            new { email, name = "Depo", password, role, permissions = OperatorPanelTestKit.MigratedPermissions(role) });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
 
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         var login = await anon.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = (await login.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
@@ -130,7 +135,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 
     private async Task<OperatorLoginResp> RefreshAsync(OperatorLoginResp login)
     {
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         var response = await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken });
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         var next = (await response.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
@@ -146,7 +151,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
     {
         using var client = WithAccess(login.Token);
         (await client.GetAsync("/api/panel/stock/balances")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
@@ -201,7 +206,7 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
 
         using var expiredNext = ExpiredAccess(next.Token);
         (await expiredNext.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        using var anon = _factory.CreateClient();
+        using var anon = _factory.CreateClient().WithCurrentPanel();
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", new { next.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { next.RefreshToken }))
@@ -379,20 +384,51 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         using var staff = WithAccess(login.Token);
         using var legacy = WithModifiedClaims(login.Token, p => p.Remove(TenantClaims.OperatorRole));
         (await legacy.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.OK);
+        foreach (var client in new[] { staff, legacy })
+            (await AccessKeysAsync(client)).Should().Equal(PanelSections.Keys(PanelSection.All));
 
-        using var scope = _factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
-        op.Role = OperatorRoles.Stock;
-        await db.SaveChangesAsync();
+        // Rol ve maske ayrı ayrı değişir. Önce yalnız maske: S05 rolü doğrular, bölümleri jetondan değil her istekte
+        // veritabanından okur; aynı jeton (rolsüz eski jeton dahil) geçerli kalır ve yeni seçimi görür.
+        const int catalogStock = (int)(PanelSection.Catalog | PanelSection.Stock);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
+            op.SectionMask = catalogStock;
+            await db.SaveChangesAsync();
+        }
+        foreach (var client in new[] { staff, legacy })
+            (await AccessKeysAsync(client)).Should().Equal("catalog", "stock");
+
+        // Sonra yalnız rol (maske aynı kalır): eski ve rolsüz erişim kesilir.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
+            op.Role = OperatorRoles.Stock;
+            await db.SaveChangesAsync();
+            op.SectionMask.Should().Be(catalogStock);
+        }
         (await staff.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         (await legacy.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await staff.GetAsync("/api/panel/access")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
 
         var next = await RefreshAsync(login);
         next.Role.Should().Be(OperatorRoles.Stock);
         using var stock = WithAccess(next.Token);
         (await stock.GetAsync("/api/panel/products")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await stock.GetAsync("/api/panel/customers")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await AccessKeysAsync(stock)).Should().Equal("catalog", "stock");
+    }
+
+    /// <summary>Oturumun kendi bölüm anahtarları (<c>GET /api/panel/access</c>).</summary>
+    private static async Task<string[]> AccessKeysAsync(HttpClient client)
+    {
+        var resp = await client.GetAsync("/api/panel/access");
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        using var doc = JsonDocument.Parse(raw);
+        return doc.RootElement.GetProperty("permissions").EnumerateArray().Select(e => e.GetString()!).ToArray();
     }
 
     [Fact]
@@ -428,6 +464,8 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
             email, name = "Eski operatör",
             password = "pwd-" + Guid.NewGuid().ToString("N"),
             role = OperatorRoles.Staff,
+            // Göçteki eski staff gibi dokuz bölüm açık (Y07).
+            permissions = OperatorPanelTestKit.MigratedPermissions(OperatorRoles.Staff),
         });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
         var operatorId = (await invite.Content.ReadFromJsonAsync<OperatorDto>())!.Id;
@@ -459,11 +497,10 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
             .Should().NotContain(c => c.Type == TenantClaims.OperatorRole,
                 "testin bütün anlamı rolsüz token");
 
-        var client = _factory.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return client;
+        return WithAccess(token);
     }
 
+    /// <summary>Seçimsiz davet (Y07): rol yoksa staff yazılır, ama rol bölüm açmaz ve lisans açılmaz.</summary>
     [Fact]
     public async Task Invite_without_a_role_still_creates_a_staff_operator()
     {
@@ -474,8 +511,10 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         var dto = (await resp.Content.ReadFromJsonAsync<OperatorDto>())!;
         dto.Role.Should().Be("staff");
+        await AssertNoSectionsAsync(dto);
     }
 
+    /// <summary>Seçimsiz stok daveti (Y07): rol korunur, göçteki katalog + stok eşlemesi yeni davete uygulanmaz.</summary>
     [Fact]
     public async Task Invite_creates_a_stock_operator()
     {
@@ -486,6 +525,18 @@ public partial class StockStaffScopeTests : IClassFixture<ApiFactory>
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         var dto = (await resp.Content.ReadFromJsonAsync<OperatorDto>())!;
         dto.Role.Should().Be("stock");
+        await AssertNoSectionsAsync(dto);
+    }
+
+    private async Task AssertNoSectionsAsync(OperatorDto dto)
+    {
+        dto.Permissions.Should().BeEmpty();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var row = await db.OperatorUsers.AsNoTracking().Where(o => o.Id == dto.Id)
+            .Select(o => new { o.SectionMask, o.License.OperatorSectionsEnabledAt }).SingleAsync();
+        row.SectionMask.Should().Be(0);
+        row.OperatorSectionsEnabledAt.Should().BeNull();
     }
 
     [Fact]

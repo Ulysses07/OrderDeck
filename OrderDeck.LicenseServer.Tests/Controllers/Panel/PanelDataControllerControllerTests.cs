@@ -14,13 +14,13 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>KVKK K-3: yayıncı veri sorumlusu bilgilerini panelden girer; yalnız hesap sahibi değiştirir, her panel kullanıcısı
 /// okur. Silinmiş yayıncının hâlâ geçerli erişim jetonu yazamaz.</summary>
-public sealed class PanelDataControllerControllerTests : IClassFixture<ApiFactory>
+public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorPanelApiFactory>
 {
     private const string Path = "/api/panel/data-controller";
     /// <summary>KEP örneği: gerçek bir KEP sağlayıcısının alan adı değil (public repo, gerçek veri yok).</summary>
     private const string Kep = "ornek@kep.example.test";
     private readonly ApiFactory _factory;
-    public PanelDataControllerControllerTests(ApiFactory factory) => _factory = factory;
+    public PanelDataControllerControllerTests(OperatorPanelApiFactory factory) => _factory = factory;
 
     private sealed record ProfileDto(string LegalName, string PostalAddress, string KvkkEmail, string? KepAddress);
     private sealed record Resp(ProfileDto? Profile);

@@ -32,7 +32,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// tür, S3b öncesi kaynaksız dekont) tohumlanır. Yarışları <see cref="Services.Bank.ReceiptBankInteractionRelationalTests"/> (SQL Server)
 /// sınar. Tohumlar üretilir (kimlik, kullanıcı adı); "enabled" hâlini sınayan her test önce kapının gerçek hâlini iddia eder.
 /// </summary>
-public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiFactory>
+public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<OperatorPanelApiFactory>
 {
     private const string Route = "/api/panel/payment-expectations";
     private const string BankLicenseHeader = "X-OrderDeck-Bank-License";
@@ -45,7 +45,7 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
 
     private readonly ApiFactory _factory;
 
-    public PanelPaymentExpectationsControllerTests(ApiFactory factory) => _factory = factory;
+    public PanelPaymentExpectationsControllerTests(OperatorPanelApiFactory factory) => _factory = factory;
 
     /// <summary>Yalnız sahip (tasarım §6; S3b planı Karar 4, 17): personel 403 <c>owner-only</c> (panelin mevcut deseni; eylemin ilk
     /// sınaması: <c>requestId</c>'siz personel isteği de 403), stok personeli 403 <c>stock-staff-forbidden</c> (uç
@@ -433,14 +433,17 @@ public sealed class PanelPaymentExpectationsControllerTests : IClassFixture<ApiF
         return new Tenant(client, customerId);
     }
 
-    /// <summary>Kiracının verilen roldeki operatörünü açar, jetonunu taşıyan istemciyi döner. Giriş bilgisi üretilir.</summary>
+    /// <summary>Kiracının verilen roldeki operatörünü açar, jetonunu taşıyan istemciyi döner. Giriş bilgisi üretilir. Eleman
+    /// göçteki gibi rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<HttpClient> OperatorClientAsync(HttpClient owner, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        var permissions = OperatorPanelTestKit.MigratedPermissions(role);
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

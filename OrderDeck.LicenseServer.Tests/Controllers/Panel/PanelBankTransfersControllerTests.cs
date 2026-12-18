@@ -33,6 +33,8 @@ public sealed class BankTransfersApiFactory : ApiFactory
     protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
     {
         ["OrderDeck:Bank:StaleFeedAfterMinutes"] = StaleFeedAfterMinutes.ToString(CultureInfo.InvariantCulture),
+        // Y07: davet açık seçimle kutucukları açar; elemanın panel isteği bu eşiği karşılayan başlığı açıkça taşır.
+        [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel,
     };
 }
 
@@ -1799,14 +1801,16 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
     }
 
     /// <summary>Kiracının bir operatörünü açar, onun jetonunu taşıyan istemciyi ve operatör Id'sini döner. Giriş bilgisi
-    /// üretilir.</summary>
+    /// üretilir. Eleman göçteki gibi rolünün eski bölümleriyle açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<(HttpClient Client, Guid OperatorId)> OperatorClientAsync(HttpClient owner, string role)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators", new { email, name = "Operatör", password = credential, role }))
+        var permissions = OperatorPanelTestKit.MigratedPermissions(role);
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Operatör", password = credential, role, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

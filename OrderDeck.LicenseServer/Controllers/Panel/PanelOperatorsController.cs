@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
@@ -33,7 +34,14 @@ public sealed class PanelOperatorsController : ControllerBase
         _audit = audit;
     }
 
-    public sealed record InviteRequest(string Email, string Name, string Password, string? Role);
+    /// <summary>
+    /// Davet gövdesi. <see cref="Permissions"/> sahibin seçtiği bölüm anahtarlarıdır; alan yok veya null ise hiçbir
+    /// bölüm açılmaz (eski panel), boş dizi de geçerli bir seçimdir. <see cref="Role"/> geriye uyum için saklanır,
+    /// seçim üretmez. Bilinmeyen alan (ör. sayısal maske) reddedilir.
+    /// </summary>
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public sealed record InviteRequest(
+        string Email, string Name, string Password, string? Role, string[]? Permissions = null);
 
     /// <summary>Sahibin gördüğü ekip satırı; <see cref="Permissions"/> satırın bölüm anahtarları, sabit sırayla.</summary>
     public sealed record OperatorDto(
@@ -53,9 +61,19 @@ public sealed class PanelOperatorsController : ControllerBase
     /// </summary>
     public sealed record TeamMemberDto(Guid Id, string Name, string Email, DateTimeOffset? LastLoginAt);
 
+    /// <summary>
+    /// Sahip, ilk etkin lisansına yeni eleman ekler. Seçilmeyen bölümler kapalıdır. Sahip bir seçim dizisi
+    /// gönderdiyse (<c>[]</c> dahil) bağlı lisansın kutucukları, henüz açılmadıysa, davetle aynı veritabanı
+    /// işleminde açılır; o andan itibaren lisansın elemanları güncel panel ister.
+    /// </summary>
     [HttpPost]
     public async Task<IActionResult> Invite([FromBody] InviteRequest req, CancellationToken ct)
     {
+        // PR-5 Faz 2: Invite owner-only. Staff operator yeni operator ekleyemez. Alan doğrulamasından önce.
+        if (User.IsOperator())
+            return Problem(title: "owner-only",
+                detail: "Sadece sahip yeni kullanıcı ekleyebilir.", statusCode: 403);
+
         if (string.IsNullOrWhiteSpace(req.Email) ||
             string.IsNullOrWhiteSpace(req.Name) ||
             string.IsNullOrWhiteSpace(req.Password))
@@ -73,10 +91,11 @@ public sealed class PanelOperatorsController : ControllerBase
             return Problem(title: "invalid-role",
                 detail: "Rol yalnız 'staff' ya da 'stock' olabilir.", statusCode: 400);
 
-        // PR-5 Faz 2: Invite owner-only. Staff operator yeni operator ekleyemez.
-        if (User.IsOperator())
-            return Problem(title: "owner-only",
-                detail: "Sadece sahip yeni kullanıcı ekleyebilir.", statusCode: 403);
+        // Rol seçim üretmez; göç eşlemesi (staff → 9, stock → 2) yalnız mevcut kayıtlar içindi.
+        var sections = PanelSection.None;
+        if (req.Permissions is not null && !PanelSections.TryParse(req.Permissions, out sections))
+            return Problem(title: "invalid-permissions",
+                detail: "Bölüm seçimi geçersiz.", statusCode: 400);
 
         var customerId = User.GetTenantCustomerId();
         var licenseId = await ResolveLicenseAsync(customerId, ct);
@@ -90,6 +109,7 @@ public sealed class PanelOperatorsController : ControllerBase
         if (duplicate)
             return Problem(title: "email-exists", statusCode: 409);
 
+        var now = DateTimeOffset.UtcNow;
         var op = new OperatorUser
         {
             Id = Guid.NewGuid(),
@@ -98,10 +118,31 @@ public sealed class PanelOperatorsController : ControllerBase
             Name = req.Name.Trim(),
             PasswordHash = _hasher.Hash(req.Password),
             Role = role,
-            CreatedAt = DateTimeOffset.UtcNow
+            // Yeni yazıcı 0 dahil değeri açıkça yazar (null yalnız eski imajın satırıdır).
+            SectionMask = (int)sections,
+            CreatedAt = now
         };
+
+        // Hesap ve lisansın açılışı tek işlemde: biri düşerse ikisi de geri alınır.
+        var relational = _db.Database.IsRelational();
+        await using var transaction = relational ? await _db.Database.BeginTransactionAsync(ct) : null;
         _db.OperatorUsers.Add(op);
+        if (req.Permissions is not null && !relational)
+        {
+            // InMemory: koşullu toplu güncelleme ve eşzamanlılık yok; aynı kural izlenen varlıkla uygulanır.
+            var license = await _db.Licenses.SingleAsync(l => l.Id == licenseId.Value, ct);
+            license.OperatorSectionsEnabledAt ??= now;
+        }
         await _db.SaveChangesAsync(ct);
+        if (req.Permissions is not null && relational)
+        {
+            // Yalnız boşken yazar: yarışta önce commit eden işlemin tarihi ezilmez (UPDATE hedef satırı RCSI'da da
+            // son commit'ten, kilitle okur).
+            await _db.Licenses
+                .Where(l => l.Id == licenseId.Value && l.OperatorSectionsEnabledAt == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(l => l.OperatorSectionsEnabledAt, now), ct);
+        }
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         // Audit: kim hangi staff'ı ekledi (owner attribution).
         await _audit.LogCustomerEventAsync(

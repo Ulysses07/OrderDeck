@@ -64,7 +64,7 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
     }
 
     /// <summary><see cref="ApiFactory"/> + dekont onayının kaydında hata benzetimi (<see cref="SaveFault"/>).</summary>
-    public sealed class ChoiceApiFactory : ApiFactory
+    public sealed class ChoiceApiFactory : OperatorPanelApiFactory
     {
         public SaveFault Fault { get; } = new();
 
@@ -237,6 +237,14 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
         var offLicense = await AddLicenseAsync(tenant.CustomerId, Off);
         // Operatör kiracının lisansında açılır; onay ucu kiracı kuralıyla okur, kiracının her lisansının dekontuna yetkilidir.
         var staff = await StaffClientAsync(tenant.Client);
+        // Davet ilk etkin lisansa bağlar: personelin kaydı (ve kutucukları açılan lisans) birinci lisanstır, olumlu kararı ise
+        // üçüncü lisansın dekontundadır. Tek kayıt hesabın diğer lisanslarındaki işi daraltmaz.
+        var staffBinding = await WithDbAsync(db => db.OperatorUsers.AsNoTracking().Where(o => o.Id == staff.OperatorId)
+            .Select(o => new { o.LicenseId, o.License.OperatorSectionsEnabledAt }).SingleAsync());
+        staffBinding.LicenseId.Should().Be(enabledLicense).And.NotBe(offLicense);
+        staffBinding.OperatorSectionsEnabledAt.Should().NotBeNull("açık seçimli davet bağlı lisansı açar");
+        (await WithDbAsync(db => db.Licenses.Where(l => l.Id == offLicense).Select(l => l.OperatorSectionsEnabledAt).SingleAsync()))
+            .Should().BeNull("üçüncü lisans açılmadı");
         foreach (var (hal, license, state, client, operatorId) in new[]
                  {
                      (Enabled, enabledLicense, BankQuestionState.Enabled, tenant.Client, (Guid?)null),
@@ -589,15 +597,16 @@ public sealed class PanelPaymentsBankChoiceTests : IClassFixture<PanelPaymentsBa
     }
 
     /// <summary>Kiracının personel operatörünü açar; jetonunu taşıyan istemciyi ve operatör Id'sini döner. Giriş bilgisi
-    /// üretilir.</summary>
+    /// üretilir. Eleman göçteki eski staff gibi dokuz bölümü açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<(HttpClient Client, Guid OperatorId)> StaffClientAsync(HttpClient owner)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
+        var permissions = OperatorPanelTestKit.MigratedPermissions(OperatorRoles.Staff);
         (await owner.PostAsJsonAsync("/api/panel/operators",
-                new { email, name = "Operatör", password = credential, role = OperatorRoles.Staff }))
+                new { email, name = "Operatör", password = credential, role = OperatorRoles.Staff, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

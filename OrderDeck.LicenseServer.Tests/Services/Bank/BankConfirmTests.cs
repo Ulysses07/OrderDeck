@@ -1795,15 +1795,16 @@ public sealed class BankConfirmTests : IClassFixture<BankTransfersApiFactory>
     }
 
     /// <summary>Kiracının personel operatörünü açar; jetonunu taşıyan istemciyi ve operatör Id'sini döner. Giriş bilgisi
-    /// üretilir.</summary>
+    /// üretilir. Eleman göçteki eski staff gibi dokuz bölümü açık seçimle davet edilir; istemci güncel paneldir.</summary>
     private async Task<(HttpClient Client, Guid OperatorId)> StaffClientAsync(HttpClient owner)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var credential = $"pw-{Guid.NewGuid():N}";
+        var permissions = OperatorPanelTestKit.MigratedPermissions(OperatorRoles.Staff);
         (await owner.PostAsJsonAsync("/api/panel/operators",
-                new { email, name = "Operatör", password = credential, role = OperatorRoles.Staff }))
+                new { email, name = "Operatör", password = credential, role = OperatorRoles.Staff, permissions }))
             .StatusCode.Should().Be(HttpStatusCode.Created);
-        var client = _factory.CreateClient();
+        var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = credential });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
         using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());

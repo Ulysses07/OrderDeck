@@ -28,10 +28,10 @@ namespace OrderDeck.LicenseServer.Tests.Auth;
 ///  - Revoked license → 403
 ///  - Wrong password → 401
 /// </summary>
-public class OperatorLoginTests : IClassFixture<ApiFactory>
+public class OperatorLoginTests : IClassFixture<OperatorPanelApiFactory>
 {
     private readonly ApiFactory _factory;
-    public OperatorLoginTests(ApiFactory factory) => _factory = factory;
+    public OperatorLoginTests(OperatorPanelApiFactory factory) => _factory = factory;
 
     private sealed record OperatorLoginResp(
         string Token, DateTimeOffset ExpiresAt,
@@ -45,9 +45,14 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
 
     private static string FreshPassword() => "pwd-" + Guid.NewGuid().ToString("N");
 
-    /// <summary>Owner customer + license seed + 1 invited operator.</summary>
+    /// <summary>
+    /// Owner customer + license seed + 1 invited operator. <paramref name="permissions"/> verilmezse davet seçimsizdir
+    /// (eski panel gibi): eleman hiçbir bölüm almaz, lisansın kutucukları açılmaz. Verilirse açık seçim lisansı açar ve
+    /// elemanın girişi güncel panel başlığı ister.
+    /// </summary>
     private async Task<(HttpClient ownerClient, Guid ownerCustomerId, Guid licenseId,
-        string operatorEmail, string operatorPassword)> SeedOwnerAndOperatorAsync(string? role = null)
+        string operatorEmail, string operatorPassword)> SeedOwnerAndOperatorAsync(
+        string? role = null, string[]? permissions = null)
     {
         var (ownerClient, ownerCustomerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
 
@@ -72,10 +77,15 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
 
         var opEmail = $"op-{Guid.NewGuid():N}@example.com";
         var opPassword = FreshPassword();
-        var invite = await ownerClient.PostAsJsonAsync("/api/panel/operators", new
-        {
-            email = opEmail, name = "Staff", password = opPassword, role
-        });
+        var invite = permissions is null
+            ? await ownerClient.PostAsJsonAsync("/api/panel/operators", new
+            {
+                email = opEmail, name = "Staff", password = opPassword, role
+            })
+            : await ownerClient.PostAsJsonAsync("/api/panel/operators", new
+            {
+                email = opEmail, name = "Staff", password = opPassword, role, permissions
+            });
         invite.EnsureSuccessStatusCode();
 
         return (ownerClient, ownerCustomerId, licenseId, opEmail, opPassword);
@@ -105,6 +115,14 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
         body.Token.Should().NotBeNullOrEmpty();
         body.RefreshToken.Should().NotBeNullOrEmpty();
         body.RefreshExpiresAt.Should().BeAfter(body.ExpiresAt);
+
+        // Seçimsiz davet (Y07): rol staff kalır ama hiçbir bölüm açılmaz, lisansın kutucukları da açılmaz; başlıksız
+        // eski panel girişi bu yüzden sürer.
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var op = await db.OperatorUsers.Include(o => o.License).SingleAsync(o => o.Id == body.OperatorId);
+        op.SectionMask.Should().Be(0);
+        op.License.OperatorSectionsEnabledAt.Should().BeNull();
     }
 
     [Fact]
@@ -271,8 +289,10 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Operator_token_can_access_tenant_scoped_endpoints()
     {
-        // Owner seeds an operator + creates a Payment via sync endpoint.
-        var (ownerClient, _, licenseId, email, password) = await SeedOwnerAndOperatorAsync();
+        // Owner seeds an operator + creates a Payment via sync endpoint. Y07: ödeme bölümü açıkça seçilir; açık seçim
+        // lisansın kutucuklarını açtığı için eleman güncel panelden girer.
+        var (ownerClient, _, licenseId, email, password) =
+            await SeedOwnerAndOperatorAsync(permissions: ["payments"]);
 
         // Owner pushes a payment so tenant has data.
         var paymentId = Guid.NewGuid();
@@ -291,11 +311,15 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
 
         // Operator logs in, hits PanelPaymentsController.List
         var anon = _factory.CreateClient();
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password }))
+            .StatusCode.Should().Be(HttpStatusCode.Conflict, "açık lisansta başlıksız giriş eski paneldir");
+        anon.WithCurrentPanel();
         var loginResp = await anon.PostAsJsonAsync("/api/v1/auth/operator-login",
             new { email, password });
+        loginResp.StatusCode.Should().Be(HttpStatusCode.OK);
         var login = await loginResp.Content.ReadFromJsonAsync<OperatorLoginResp>();
 
-        var opClient = _factory.CreateClient();
+        var opClient = _factory.CreateClient().WithCurrentPanel();
         opClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login!.Token);
 
         var paymentsResp = await opClient.GetAsync("/api/panel/payments?status=pending");

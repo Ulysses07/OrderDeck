@@ -248,6 +248,146 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
         stale.Body.Should().Contain(OperatorPanelVersion.ProblemTitle).And.NotContain(catalogStock.Email);
     }
 
+    /// <summary>
+    /// Y07: yeni davette hiçbir bölüm kendiliğinden açılmaz. Alan yok, null veya boş dizi 0 yazar; rol seçim üretmez
+    /// (göç eşlemesi yeni davete uygulanmaz). Geçerli alt küme yalnız seçilenleri açar. Geçersiz, tekrar eden veya
+    /// büyük harfli anahtar, atanamayan rol, sayısal maske ve bilinmeyen alan 400 alır; hesap da denetim kaydı da
+    /// oluşmaz, lisansın kutucukları açılmaz. Eleman davet edemez (403), aynı e-posta 409'dur.
+    /// </summary>
+    [Fact]
+    public async Task Davet_SecilmemisBolumlerKapali()
+    {
+        var (owner, licenseId) = await SeedAsync();
+
+        var invalid = new (string Why, Func<string, object> Body)[]
+        {
+            ("bilinmeyen anahtar", e => Invite(e, permissions: new[] { "admin" })),
+            ("sahip anahtarı", e => Invite(e, permissions: new[] { "owner" })),
+            ("tekrar", e => Invite(e, permissions: new[] { "orders", "orders" })),
+            ("harf büyüklüğü", e => Invite(e, permissions: new[] { "Orders" })),
+            ("boşluk", e => Invite(e, permissions: new[] { " orders" })),
+            ("null öge", e => Invite(e, permissions: new string?[] { "orders", null })),
+            ("sayı metni", e => Invite(e, permissions: new[] { "2" })),
+            ("atanamayan rol", e => Invite(e, role: "admin", permissions: new[] { "orders" })),
+            ("sahip rolü", e => Invite(e, role: OperatorRoles.Owner)),
+            ("sayısal maske", e => new { email = e, name = "X", password = DummyPassword(), permissions = 12 }),
+            ("sayı dizisi", e => new { email = e, name = "X", password = DummyPassword(), permissions = new[] { 4 } }),
+            ("dizi yerine metin", e => new { email = e, name = "X", password = DummyPassword(), permissions = "orders" }),
+            ("maske alanı", e => new { email = e, name = "X", password = DummyPassword(), sectionMask = 12 }),
+            ("bilinmeyen alan", e => new { email = e, name = "X", password = DummyPassword(), permissions = Array.Empty<string>(), isOwner = true }),
+        };
+        foreach (var (why, body) in invalid)
+        {
+            var email = NewEmail();
+            var resp = await owner.PostAsJsonAsync("/api/panel/operators", body(email));
+            resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"{why}: {await resp.Content.ReadAsStringAsync()}");
+            (await CountByEmailAsync(email)).Should().Be((0, 0), why);
+        }
+        (await EnabledAtAsync(licenseId)).Should().BeNull("geçersiz davet lisansın kutucuklarını açmaz");
+
+        // Seçimsiz davet: alan yok veya null → 0; rol korunur ama bölüm açmaz, lisans açılmaz.
+        var missing = await InviteOkAsync(owner, Invite(NewEmail(), role: OperatorRoles.Staff));
+        var nullSelection = await InviteOkAsync(owner, Invite(NewEmail(), role: OperatorRoles.Stock, permissions: null, sendNull: true));
+        nullSelection.Role.Should().Be(OperatorRoles.Stock);
+        missing.Role.Should().Be(OperatorRoles.Staff);
+        foreach (var dto in new[] { missing, nullSelection })
+        {
+            dto.Permissions.Should().BeEmpty();
+            (await MaskAsync(dto.Id)).Should().Be(0, "yeni davet göç eşlemesini tetiklemez");
+        }
+        (await EnabledAtAsync(licenseId)).Should().BeNull("dizi verilmeyen davet kutucukları açmaz");
+
+        // Boş dizi de seçimdir: 0 yazar.
+        var empty = await InviteOkAsync(owner, Invite(NewEmail(), permissions: Array.Empty<string>()));
+        empty.Permissions.Should().BeEmpty();
+        (await MaskAsync(empty.Id)).Should().Be(0);
+        (await EnabledAtAsync(licenseId)).Should().NotBeNull("boş dizi de ilk seçim kaydıdır");
+
+        // Geçerli alt küme: yalnız seçilenler, sabit sırayla.
+        var subset = await InviteOkAsync(owner, Invite(NewEmail(), role: OperatorRoles.Stock, permissions: new[] { "reports", "orders" }));
+        subset.Permissions.Should().Equal("orders", "reports");
+        subset.Role.Should().Be(OperatorRoles.Stock);
+        (await MaskAsync(subset.Id)).Should().Be((int)(PanelSection.Orders | PanelSection.Reports));
+        var all = await InviteOkAsync(owner, Invite(NewEmail(), permissions: PanelSections.Keys(PanelSection.All)));
+        all.Permissions.Should().Equal(PanelSections.Keys(PanelSection.All));
+        (await MaskAsync(all.Id)).Should().Be((int)PanelSection.All);
+
+        // Çakışma: 409, ikinci hesap ve ikinci denetim kaydı yok.
+        var duplicate = await owner.PostAsJsonAsync("/api/panel/operators",
+            Invite(subset.Email, permissions: new[] { "payments" }));
+        duplicate.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await CountByEmailAsync(subset.Email)).Should().Be((1, 1));
+        (await MaskAsync(subset.Id)).Should().Be((int)(PanelSection.Orders | PanelSection.Reports));
+
+        // Eleman (dokuz bölümü açık olsa da) davet edemez; sahip koşulu alan doğrulamasından önce gelir.
+        var member = await AddOperatorAsync(licenseId, (int)PanelSection.All);
+        var staff = Bearer(await LoginAsync(member));
+        foreach (var body in new[]
+                 {
+                     Invite(NewEmail(), permissions: new[] { "orders" }),
+                     new { email = NewEmail(), name = "", password = "" },
+                 })
+        {
+            var resp = await staff.PostAsJsonAsync("/api/panel/operators", body);
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, await resp.Content.ReadAsStringAsync());
+        }
+        (await CountOperatorsAsync(licenseId)).Should().Be(6, "beş davet ve hazır üye; eleman denemeleri hesap açmaz");
+    }
+
+    // ---- Y07 yardımcıları ----
+
+    private static string NewEmail() => $"{Guid.NewGuid():N}@example.test";
+
+    /// <summary>Davet gövdesi. <paramref name="sendNull"/> verilirse <c>permissions</c> alanı JSON'da null olarak bulunur.</summary>
+    private static object Invite(string email, string? role = null, string?[]? permissions = null, bool sendNull = false)
+    {
+        if (permissions is null && !sendNull)
+            return role is null
+                ? new { email, name = "Ekip", password = DummyPassword() }
+                : new { email, name = "Ekip", password = DummyPassword(), role };
+        return new { email, name = "Ekip", password = DummyPassword(), role, permissions };
+    }
+
+    private static async Task<OperatorDto> InviteOkAsync(HttpClient owner, object body)
+    {
+        var resp = await owner.PostAsJsonAsync("/api/panel/operators", body);
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.Created, raw);
+        return JsonSerializer.Deserialize<OperatorDto>(raw, Web)!;
+    }
+
+    private async Task<int?> MaskAsync(Guid operatorId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.OperatorUsers.Where(o => o.Id == operatorId).Select(o => o.SectionMask).SingleAsync();
+    }
+
+    private async Task<DateTimeOffset?> EnabledAtAsync(Guid licenseId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.Licenses.Where(l => l.Id == licenseId).Select(l => l.OperatorSectionsEnabledAt).SingleAsync();
+    }
+
+    private async Task<int> CountOperatorsAsync(Guid licenseId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.OperatorUsers.CountAsync(o => o.LicenseId == licenseId);
+    }
+
+    /// <summary>E-postaya ait hesap ve davet denetim kaydı sayısı.</summary>
+    private async Task<(int Operators, int Audits)> CountByEmailAsync(string email)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var operators = await db.OperatorUsers.CountAsync(o => o.Email == email);
+        var audits = await db.AuditLogs.CountAsync(a =>
+            a.EventType == OrderDeck.LicenseServer.Services.Audit.AuditEvents.OperatorInvited && a.Details!.Contains(email));
+        return (operators, audits);
+    }
+
     // ---- Y06 yardımcıları ----
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);

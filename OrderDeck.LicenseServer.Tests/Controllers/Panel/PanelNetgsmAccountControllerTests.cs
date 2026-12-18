@@ -35,7 +35,7 @@ public sealed class PanelNetgsmAccountControllerTests : IDisposable
 
     private ApiFactory NewFactory()
     {
-        var f = new ApiFactory();
+        var f = new OperatorPanelApiFactory();
         _factories.Add(f);
         return f;
     }
