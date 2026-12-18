@@ -1,4 +1,9 @@
+using System.Data;
+using System.Globalization;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.EntityFrameworkCore.Storage;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -32,8 +37,11 @@ public sealed class PanelDevicesController : ControllerBase
 {
     private const string Android = "android";
 
-    /// <summary>Tekil indeks yarışında (iki eşzamanlı kayıt) toplam deneme sayısı.</summary>
+    /// <summary>Kayıt yarışında (bkz. <see cref="IsRegistrationRace"/>) toplam deneme sayısı.</summary>
     private const int MaxAttempts = 3;
+
+    /// <summary>Adres kilidini bekleme sınırı (<see cref="LockTokenAsync"/>).</summary>
+    private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(5);
 
     private readonly LicenseDbContext _db;
 
@@ -91,9 +99,9 @@ public sealed class PanelDevicesController : ControllerBase
             }
             catch (Exception ex) when (attempt < MaxAttempts && IsRegistrationRace(ex))
             {
-                // Aynı kurulum ya da aynı adres için eşzamanlı başka kayıt önce commit etti (ya da bu işlem kilitlenme
-                // kurbanı oldu). İşlem geri alındı; temiz izleyiciyle yeniden: o kaydın bağı da pasifleşir, adreste
-                // tek etkin bağ kalır.
+                // Aynı kurulum için eşzamanlı başka kayıt önce commit etti, okunan satır yazmadan önce silindi ya da bu
+                // işlem kilit beklerken süre doldu / kilitlenme kurbanı oldu. İşlem geri alındı; temiz izleyiciyle
+                // yeniden: o kaydın bağı da pasifleşir, adreste tek etkin bağ kalır.
                 _db.ChangeTracker.Clear();
             }
         }
@@ -157,9 +165,11 @@ public sealed class PanelDevicesController : ControllerBase
     private sealed record Binding(bool? RegisteredAsOwner, Guid? OperatorId, Guid? BindingId);
 
     /// <summary>
-    /// Önceki bağı kapatma ve yeni bağı kurma tek işlemde. Aynı adresin diğer satırları önce pasifleşir (toplu
-    /// güncelleme hedef satırları son commit'ten, kilitle okur), sonra kurulumun satırı yazılır. RCSI'da göremediğimiz
-    /// eşzamanlı satırı tekil indeksler yakalar.
+    /// Önceki bağı kapatma ve yeni bağı kurma tek işlemde. Önce adresin kilidi (<see cref="LockTokenAsync"/>): aynı
+    /// adrese eşzamanlı kayıtlar sıraya girer. Sonra aynı adresin diğer satırları pasifleşir (toplu güncelleme hedef
+    /// satırları son commit'ten, kilitle okur), en son kurulumun satırı yazılır. Bir adrese etkin bağı yalnız o adresin
+    /// kilidini tutan kayıt yazar; bu yüzden adres indeksinin ihlali normal yolda oluşmaz (ihlal iletisi anahtar
+    /// değerini, yani adresi taşır ve EF onu SaveChangesFailed kaydına koyar). İndeks son savunma hattı olarak kalır.
     /// </summary>
     private async Task UpsertAsync(
         Guid customerId, string deviceId, string platform, string pushToken, Binding binding, CancellationToken ct)
@@ -167,6 +177,7 @@ public sealed class PanelDevicesController : ControllerBase
         var now = DateTimeOffset.UtcNow;
         var relational = _db.Database.IsRelational();
         await using var transaction = relational ? await _db.Database.BeginTransactionAsync(ct) : null;
+        if (transaction is not null) await LockTokenAsync(transaction, pushToken, ct);
 
         var others = _db.PushDevices.Where(d => d.PushToken == pushToken
             && !(d.CustomerId == customerId && d.DeviceId == deviceId)
@@ -216,6 +227,64 @@ public sealed class PanelDevicesController : ControllerBase
         if (transaction is not null) await transaction.CommitAsync(ct);
     }
 
+    /// <summary>
+    /// Adres başına işlem sahipli uygulama kilidi (<c>sp_getapplock</c>; commit ya da geri alma bırakır). Kilit adı
+    /// adresin SHA-256 özeti: adres SQL'e ve sunucunun kilit görünümlerine yalnız özet olarak gider. Özetten önce adres
+    /// sütunun karşılaştırmasıyla eşit sayılan yazımları birleştirecek biçimde katlanır (sondaki boşluk atılır, büyük
+    /// harfe çevrilir): harf duyarsız harmanlamada aynı indeks anahtarına düşen iki yazım aynı kilidi bekler. Fazladan
+    /// katlama yalnız gereksiz bekleme doğurur, hatalı sonuç değil.
+    /// </summary>
+    private async Task LockTokenAsync(IDbContextTransaction transaction, string pushToken, CancellationToken ct)
+    {
+        var folded = pushToken.TrimEnd(' ').ToUpperInvariant();
+        var resource = "orderdeck:push-token:"
+            + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(folded)));
+
+        await using var command = _db.Database.GetDbConnection().CreateCommand();
+        command.Transaction = transaction.GetDbTransaction();
+        command.CommandText = """
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock
+                @Resource = @resource,
+                @LockMode = 'Exclusive',
+                @LockOwner = 'Transaction',
+                @LockTimeout = @timeout;
+            SELECT @result;
+            """;
+        var resourceParameter = command.CreateParameter();
+        resourceParameter.ParameterName = "@resource";
+        resourceParameter.DbType = DbType.String;
+        resourceParameter.Size = 255;
+        resourceParameter.Value = resource;
+        command.Parameters.Add(resourceParameter);
+        var timeoutParameter = command.CreateParameter();
+        timeoutParameter.ParameterName = "@timeout";
+        timeoutParameter.DbType = DbType.Int32;
+        timeoutParameter.Value = (int)LockTimeout.TotalMilliseconds;
+        command.Parameters.Add(timeoutParameter);
+
+        var raw = await command.ExecuteScalarAsync(ct);
+        // 0: hemen, 1: bekledikten sonra. -1 zaman aşımı, -3 kilitlenme kurbanı: yarış, kayıt yeniden denenir.
+        // -2 iptal. -999 çağrı hatası.
+        switch (raw)
+        {
+            case int code when code >= 0:
+                return;
+            case -1 or -3:
+                throw new RegistrationLockException();
+            case -2:
+                ct.ThrowIfCancellationRequested();
+                throw new OperationCanceledException("Bildirim adresi kilidi iptal edildi.");
+            default:
+                throw new InvalidOperationException(
+                    "Bildirim adresi kilidi alınamadı: " + Convert.ToString(raw, CultureInfo.InvariantCulture));
+        }
+    }
+
+    /// <summary>Adres kilidi süresinde alınamadı (ya da kilitlenme kurbanı): kayıt yarışı gibi yeniden denenir.</summary>
+    private sealed class RegistrationLockException()
+        : Exception("Bildirim adresi kilidi süresinde alınamadı.");
+
     private async Task DeleteAsync(IQueryable<PushDevice> target, CancellationToken ct)
     {
         if (_db.Database.IsRelational())
@@ -255,11 +324,14 @@ public sealed class PanelDevicesController : ControllerBase
     }
 
     /// <summary>
-    /// Kayıt yarışı mı: PushDevices'ın iki tekil indeksinden birinin ihlali (2601/2627) ya da kilitlenme kurbanı
-    /// (1205). Başka hatalar yeniden denenmez, olduğu gibi yükselir.
+    /// Kayıt yarışı mı: PushDevices'ın iki tekil indeksinden birinin ihlali (2601/2627), kilitlenme kurbanı (1205),
+    /// süresinde alınamayan adres kilidi ya da okunduktan sonra silinmiş kurulum satırı (güncelleme 0 satır etkiler:
+    /// önceki bağla gecikmiş Android silmesi ya da müşteri temizliği; yeni denemede satır bulunmaz, eklenir). Başka
+    /// hatalar yeniden denenmez, olduğu gibi yükselir.
     /// </summary>
     private static bool IsRegistrationRace(Exception ex) =>
-        (ex as Microsoft.Data.SqlClient.SqlException ?? ex.InnerException as Microsoft.Data.SqlClient.SqlException)
+        ex is DbUpdateConcurrencyException or RegistrationLockException
+        || (ex as Microsoft.Data.SqlClient.SqlException ?? ex.InnerException as Microsoft.Data.SqlClient.SqlException)
         is { } sql
         && (sql.Number == 1205
             || (sql.Number is 2601 or 2627

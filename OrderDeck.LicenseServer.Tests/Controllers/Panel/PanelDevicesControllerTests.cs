@@ -1,11 +1,16 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -427,6 +432,125 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
             }
         }
 
+        /// <summary>
+        /// Aynı adresin iki hesaptan ilk kaydı aynı anda yazmaya varır (ortak cihaz). Adres başına kilit ikinciyi
+        /// bekletir: tekil indeks ihlali olmaz, EF'in komut ve kayıt hatası günlükleri adresi (ihlal iletisindeki
+        /// anahtar değeri) hiçbir düzeyde yazmaz. İkisi de 204, adreste tek etkin bağ (sonra gelenin).
+        /// </summary>
+        [Fact]
+        public async Task AyniAdres_EszamanliIlkKayit_AdresGunlugeYazilmaz()
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (a, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            var (b, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            var install = NewInstall();
+
+            // İlk varan ekleme ikincisini (en çok 3 sn) bekler: kilit yoksa iki ekleme aynı anda indekse varır.
+            var arrived = 0;
+            var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            factory.OnCommand = async (sqlText, ct) =>
+            {
+                if (!sqlText.Contains("INSERT INTO [PushDevices]", StringComparison.Ordinal)) return;
+                if (Interlocked.Increment(ref arrived) >= 2) second.TrySetResult();
+                else await Task.WhenAny(second.Task, Task.Delay(TimeSpan.FromSeconds(3), ct));
+            };
+
+            var sends = new[] { a, b }.Select(c => PostAsync(c, install, Guid.NewGuid())).ToArray();
+            foreach (var send in sends) await ExpectNoContentAsync(send, "eşzamanlı ilk kayıt");
+            factory.OnCommand = (_, _) => Task.CompletedTask;
+
+            arrived.Should().BeGreaterThanOrEqualTo(2, "iki kayıt da eklemeye vardı");
+            (await RowsAsync(factory)).Where(r => r.PushToken == install.Token && r.Active)
+                .Should().ContainSingle("adreste tek etkin bağ");
+            // Debug dahil: SaveChangesFailed (Debug) ihlal istisnasını, dolayısıyla anahtar değerini taşır.
+            factory.Log.Entries
+                .Where(e => $"{e.Message}\n{e.Exception}".Contains(install.Token, StringComparison.OrdinalIgnoreCase))
+                .Select(e => $"{e.Category} {e.Level}")
+                .Should().BeEmpty("adres günlüğe yazılmaz");
+            factory.Log.Entries
+                .Where(e => e.Level >= LogLevel.Error && e.Category.StartsWith("Microsoft.EntityFrameworkCore"))
+                .Select(e => $"{e.Category} {e.Message}")
+                .Should().BeEmpty("normal yarış tekil indekse varmaz");
+        }
+
+        /// <summary>
+        /// Kayıt kurulum satırını okuduktan sonra, yazmadan önce satır silinir (önceki bağla gecikmiş Android silmesi
+        /// ya da müşteri temizliği). Güncelleme 0 satır etkiler; kayıt bunu yarış sayar, yeniden dener ve yeni bağı
+        /// ekler: 204, 500 değil.
+        /// </summary>
+        [Fact]
+        public async Task KayitOkumaIleYazmaArasindaSatirSilinirse_YenidenEklenir()
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            var install = NewInstall();
+            await ExpectNoContentAsync(PostAsync(owner, install, Guid.NewGuid()), "ilk kayıt");
+
+            var deleted = 0;
+            factory.OnCommand = async (sqlText, ct) =>
+            {
+                if (!sqlText.Contains("UPDATE [PushDevices] SET", StringComparison.Ordinal)
+                    || Interlocked.Exchange(ref deleted, 1) == 1) return;
+                await using var connection = new SqlConnection(factory.ConnectionString);
+                await connection.OpenAsync(ct);
+                await using var delete = connection.CreateCommand();
+                delete.CommandText = "DELETE FROM [PushDevices] WHERE [CustomerId] = @c AND [DeviceId] = @d";
+                delete.Parameters.AddWithValue("@c", customerId);
+                delete.Parameters.AddWithValue("@d", install.DeviceId);
+                (await delete.ExecuteNonQueryAsync(ct)).Should().Be(1, "satır okumadan sonra silindi");
+            };
+
+            var binding = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(owner, install, binding), "silinen satıra yeniden kayıt");
+            factory.OnCommand = (_, _) => Task.CompletedTask;
+
+            deleted.Should().Be(1, "silme yazmadan önce çalıştı");
+            var row = (await ActiveAsync(factory, install)).Should().ContainSingle().Which;
+            row.CustomerId.Should().Be(customerId);
+            row.RegisteredAsOwner.Should().BeTrue();
+            row.BindingId.Should().Be(binding);
+        }
+
+        /// <summary>
+        /// Android dışı kaldırma müşteriyle birlikte kullanıcıyı da eşleştirir: aynı lisansta sahip elemanın, eleman
+        /// sahibin, bir eleman ötekinin iOS kaydını silemez (204, satır yerinde). Kendi kaydını silen kaldırır.
+        /// </summary>
+        [Fact]
+        public async Task AndroidDisi_Kaldirma_SahipVeElemanBirbirininKaydiniSilmez()
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            await AddLicenseAsync(factory, customerId);
+            using var staff = Client(factory, await LoginAsync(factory, await InviteAsync(owner, ["orders"])), true);
+            using var peer = Client(factory, await LoginAsync(factory, await InviteAsync(owner, ["payments"])), true);
+
+            var ownerIos = NewInstall();
+            var staffIos = NewInstall();
+            await ExpectNoContentAsync(PostIosAsync(owner, ownerIos), "sahibin iOS kaydı");
+            await ExpectNoContentAsync(PostIosAsync(staff, staffIos), "elemanın iOS kaydı");
+            var before = await RowsAsync(factory);
+            before.Should().HaveCount(2);
+
+            foreach (var (client, install, because) in new[]
+                     {
+                         (staff, ownerIos, "eleman sahibin kaydını"),
+                         (peer, ownerIos, "diğer eleman sahibin kaydını"),
+                         (owner, staffIos, "sahip elemanın kaydını"),
+                         (peer, staffIos, "diğer eleman elemanın kaydını"),
+                     })
+            {
+                await ExpectNoContentAsync(DeleteAsync(client, install.Token, null, null), because);
+                (await RowsAsync(factory)).Should().BeEquivalentTo(before, $"{because} silemez");
+            }
+
+            await ExpectNoContentAsync(DeleteAsync(owner, ownerIos.Token, null, null), "sahip kendi kaydını");
+            await ExpectNoContentAsync(DeleteAsync(staff, staffIos.Token, null, null), "eleman kendi kaydını");
+            (await RowsAsync(factory)).Should().BeEmpty("herkes yalnız kendi kaydını kaldırır");
+        }
+
         // ---- istek ----
 
         private static Install NewInstall() => new($"dev-{Guid.NewGuid():N}", $"fcm-{Guid.NewGuid():N}");
@@ -442,6 +566,10 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
                 {
                     deviceId = install.DeviceId, platform = Android, pushToken = install.Token,
                 });
+
+        private static Task<HttpResponseMessage> PostIosAsync(HttpClient client, Install install) =>
+            client.PostAsJsonAsync("/api/panel/devices",
+                new { deviceId = install.DeviceId, platform = "ios", pushToken = install.Token });
 
         private static async Task<HttpResponseMessage> DeleteAsync(
             HttpClient client, string token, string? deviceId, Guid? binding)
@@ -547,10 +675,54 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         private static async Task<List<Row>> ActiveAsync(ApiFactory factory, Install install) =>
             (await RowsAsync(factory)).Where(r => r.PushToken == install.Token && r.Active).ToList();
 
+        /// <summary>
+        /// Güncel panel sürümü, uygulamanın günlük satırları (<see cref="Log"/>) ve her SQL komutundan hemen önce
+        /// çağrılan kanca (<see cref="OnCommand"/>; yarışları belirli bir sıraya sokmak için).
+        /// </summary>
         private sealed class DevicesFactory(string connection) : RelationalApiFactory(connection)
         {
+            public string ConnectionString { get; } = connection;
+
+            /// <summary>
+            /// Debug ve üstü günlük satırları (prod Information'da; Debug, EF'in SaveChangesFailed kaydını da kapsar).
+            /// Trace dışarıda: MVC orada eylem bağımsız değişkenlerini yazar, uygulamanın açtığı bir düzey değil.
+            /// </summary>
+            public LogRecorderProvider Log { get; } = new(LogLevel.Debug);
+
+            public Func<string, CancellationToken, Task> OnCommand { get; set; } = (_, _) => Task.CompletedTask;
+
             protected override IDictionary<string, string?> ExtraConfig =>
                 new Dictionary<string, string?> { [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel };
+
+            protected override void ConfigureWebHost(IWebHostBuilder builder)
+            {
+                base.ConfigureWebHost(builder);
+                builder.ConfigureLogging(l => l
+                    .AddProvider(Log)
+                    .AddFilter<LogRecorderProvider>(null, LogLevel.Debug));
+            }
+
+            protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+                opt.AddInterceptors(new Hook(this));
+
+            private sealed class Hook(DevicesFactory owner) : DbCommandInterceptor
+            {
+                public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+                    DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+                    CancellationToken ct = default)
+                {
+                    await owner.OnCommand(command.CommandText, ct);
+                    return result;
+                }
+
+                public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+                    DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+                    CancellationToken ct = default)
+                {
+                    await owner.OnCommand(command.CommandText, ct);
+                    return result;
+                }
+            }
         }
     }
 }
