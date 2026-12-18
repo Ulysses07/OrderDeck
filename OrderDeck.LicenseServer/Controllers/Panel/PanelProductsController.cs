@@ -204,34 +204,9 @@ public sealed class PanelProductsController : ControllerBase
                 && c.Path.StartsWith(path)));
         }
 
+        // Eşleşme satış aramasıyla ortak kuraldır (ad, SK kodu, tam varyant barkodu).
         if (!string.IsNullOrWhiteSpace(q))
-        {
-            // Aranan iğne de saklanan değer de AYNI normalleştiriciden geçiyor →
-            // eşleşme veritabanının collation'ından bağımsız (SQL Server duyarsız,
-            // PostgreSQL duyarlı; göçte davranış değişmesin).
-            //
-            // `Code` sistem tarafından üretilir (SK00001…) ve normalleştirilmemiş
-            // sayısal bir sonek içerir; bu nedenle kod araması da needle üzerinden
-            // Contains ile çalışır — ayrı bir normalleştirme adımı gerekmez.
-            //
-            // Barkod NORMALİZE EDİLMEZ: normalleştirici yükü DEĞİŞTİRİR — büyük
-            // harfe çevirir ve ardışık boşlukları daraltır. Barkod doğrulaması
-            // Code128'in tamamını (ASCII 32-126, boşluk dahil) kabul ettiği için
-            // ikisi de gerçek bir yükü kaçırabilir; bu yüzden ham `rawQuery`.
-            // Harf duyarlılığı yine sütunun collation'ına bağlı.
-            var rawQuery = q.Trim();
-            var needle = SearchNormalizer.Normalize(q);
-            if (needle.Length > 0)
-                // `v.LicenseId` koşulu mantıken gereksiz (varyant zaten kendi
-                // ürününün lisansında) ama sorgu için değil indeks için var:
-                // benzersiz indeks (LicenseId, Barcode) sıralı, lider sütun bu
-                // EXISTS içinde bağlı olmazsa seek yerine tarama yapılır.
-                query = query.Where(p =>
-                    p.NameSearch.Contains(needle)
-                    || p.Code.Contains(needle)
-                    || p.Variants.Any(v => v.LicenseId == licenseId.Value
-                                           && v.Barcode == rawQuery));
-        }
+            query = ProductSearch.Match(query, licenseId.Value, q);
 
         var total = await query.CountAsync(ct);
 
@@ -253,33 +228,11 @@ public sealed class PanelProductsController : ControllerBase
                 p.BroadcastCodes.Any(c => c.LicenseId == licenseId.Value)))
             .ToListAsync(ct);
 
-        // Sayfadaki ürünlerin kapakları TEK sorguda çekiliyor; ürün başına sorgu
-        // (N+1) atılmıyor. Presigned URL üretimi ağ çağrısı değil, yerel HMAC
-        // imzalama — 50 satır için maliyeti ihmal edilebilir. Bu yüzden panele
-        // anahtar değil, doğrudan kullanılabilir URL dönüyoruz ve panel ikinci
-        // tur istek atmıyor.
-        //
-        // GroupBy + First() SQL Server'a çevrilemeyebilir; bu yüzden belleğe alıp
-        // gruplamak tercih edildi. Sayfa başına en fazla 50×4 = 200 satır; bu
-        // ölçekte bellek gruplaması N+1 sorgusundan çok daha ucuz.
-        var ids = rows.Select(r => r.Id).ToList();
-        var coverKeys = (await _db.ProductPhotos.AsNoTracking()
-            .Where(p => ids.Contains(p.ProductId))
-            .Select(p => new { p.ProductId, p.ObjectKey, p.SortOrder })
-            .ToListAsync(ct))
-            .GroupBy(p => p.ProductId)
-            .ToDictionary(
-                g => g.Key,
-                g => g.OrderBy(p => p.SortOrder).First().ObjectKey);
-
-        var items = new List<ProductRowDto>(rows.Count);
-        foreach (var row in rows)
-        {
-            var coverUrl = coverKeys.TryGetValue(row.Id, out var key)
-                ? await _storage.CreateDownloadUrlAsync(key, ct)
-                : null;
-            items.Add(row with { CoverUrl = coverUrl });
-        }
+        // Sayfadaki ürünlerin kapakları tek sorguda; satış aramasıyla aynı yoldan.
+        var coverUrls = await ProductSearch.CoverUrlsAsync(_db, _storage, rows.Select(r => r.Id).ToList(), ct);
+        var items = rows
+            .Select(row => row with { CoverUrl = coverUrls.GetValueOrDefault(row.Id) })
+            .ToList();
 
         if (stockView)
             return Ok(new StockProductPageDto(
