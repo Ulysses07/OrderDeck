@@ -163,11 +163,16 @@ public sealed class PanelReportAccessTests(SqlServerContainerFixture sql)
             FieldsOf(row).Should().BeEquivalentTo(ReportSessionFields);
 
         // Kargo: yalnız orders; L2'deki dosya L1'e bağlı elemana X'teki gibi gelir.
+        // Müşteri bölümü kapalı: müşteri detayına giden kimlik (customerId) yazılmaz; sahipte dolu.
         foreach (var member in new[] { orders, both })
         {
             var shipments = await GetJsonAsync(member.Client, "/api/panel/shipments?status=held");
             shipments.EnumerateArray().Select(s => s.GetProperty("licenseId").GetGuid()).Should().Equal(shop.L2);
+            shipments.EnumerateArray().Select(s => s.TryGetProperty("customerId", out _))
+                .Should().Equal(false);
         }
+        (await GetJsonAsync(shop.Owner, "/api/panel/shipments?status=held")).EnumerateArray()
+            .Select(s => s.GetProperty("customerId").GetString()).Should().Equal("c1");
 
         await ExpectForbiddenAsync(await reports.Client.GetAsync("/api/panel/shipments"));
         await ExpectForbiddenAsync(await none.Client.GetAsync("/api/panel/shipments"));
@@ -224,8 +229,19 @@ public sealed class PanelReportAccessTests(SqlServerContainerFixture sql)
         withCustomer.EnumerateArray().Select(r => r.GetProperty("customerId").GetString()).Should().Contain("c1");
         foreach (var row in (await GetJsonAsync(member.Client, $"{sessionOrders}?view=reports")).EnumerateArray())
             FieldsOf(row).Should().BeEquivalentTo(ReportOrderFields, "rapor müşteri açıkken de kimlik taşımaz");
+        // Kargo dosyası da müşteri açıkken kimliği taşır.
+        (await GetJsonAsync(member.Client, "/api/panel/shipments")).EnumerateArray()
+            .Select(s => s.GetProperty("customerId").GetString()).Should().Equal("c1");
 
         await SetPermissionsAsync(shop.Owner, member.Id, three, PanelSection.Orders | PanelSection.Reports);
+        // Aynı jetonla sonraki istekte kimlik yok; dosya ve tutar yine okunur.
+        using (var shipmentsResp = await member.Client.GetAsync("/api/panel/shipments"))
+        {
+            var raw = await shipmentsResp.Content.ReadAsStringAsync();
+            shipmentsResp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            raw.Should().NotContain("\"customerId\"").And.NotContain("\"c1\"");
+            JsonSerializer.Deserialize<JsonElement>(raw, Web).GetArrayLength().Should().Be(1);
+        }
         foreach (var view in new[] { "orders", "reports" })
         {
             using var resp = await member.Client.GetAsync($"{sessionOrders}?view={view}");

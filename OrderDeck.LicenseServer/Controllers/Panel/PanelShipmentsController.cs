@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -46,10 +47,13 @@ public sealed class PanelShipmentsController : ControllerBase
     /// de boşsa null (panel kullanıcı adına, o da yoksa Id'ye düşer). Telefon,
     /// adres vb. kişisel alanlar verilmez.</param>
     /// <param name="CustomerPlatform">Asıl kaydın platformu (küçük harf).</param>
+    /// <param name="CustomerId">WPF müşteri kimliği; panelin müşteri detayına giden bağ. Sahipte ve
+    /// <c>customers</c> bölümü açık elemanda dolar; bölüm kapalıysa (ya da erişim okunamadıysa) JSON'a hiç
+    /// yazılmaz (Y12). Ad alanları her durumda aynı kalır.</param>
     public sealed record ShipmentDto(
         Guid Id,
         Guid LicenseId,
-        string CustomerId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CustomerId,
         string Status,
         decimal CumulativeAmount,
         DateTimeOffset CreatedAt,
@@ -111,7 +115,7 @@ public sealed class PanelShipmentsController : ControllerBase
         foreach (var license in rows.GroupBy(r => r.LicenseId))
         {
             var hexes = await _customerIds.CanonicalHexOfAsync(
-                license.Key, license.Select(r => r.CustomerId), ct);
+                license.Key, license.Select(r => r.CustomerId!), ct);
             foreach (var (raw, hex) in hexes)
                 if (Guid.TryParseExact(hex, "N", out var id))
                     canonicalOf[(license.Key, raw)] = id;
@@ -127,7 +131,12 @@ public sealed class PanelShipmentsController : ControllerBase
                     p.Id, p.LicenseId, p.Platform, p.Username, p.FullName, p.DisplayName, p.PurgedAt))
                 .ToDictionaryAsync(p => p.Id, ct);
 
-        return Ok(rows.Select(r => WithCustomer(r, canonicalOf, customers)).ToList());
+        // Müşteri bağı bu istekte veritabanından okunan erişimden (SessionOrderDto ile aynı kural); okunamadıysa gizli.
+        var withCustomerId = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Customers) == true;
+        return Ok(rows
+            .Select(r => WithCustomer(r, canonicalOf, customers))
+            .Select(r => withCustomerId ? r : r with { CustomerId = null })
+            .ToList());
     }
 
     /// <summary>Kargo satırına adı yazılan asıl müşteri kaydının okunan alanları.</summary>
@@ -148,7 +157,7 @@ public sealed class PanelShipmentsController : ControllerBase
         IReadOnlyDictionary<(Guid LicenseId, string CustomerId), Guid> canonicalOf,
         IReadOnlyDictionary<Guid, CustomerNameRow> customers)
     {
-        if (!canonicalOf.TryGetValue((row.LicenseId, row.CustomerId), out var id)
+        if (!canonicalOf.TryGetValue((row.LicenseId, row.CustomerId!), out var id)
             || !customers.TryGetValue(id, out var customer)
             || customer.LicenseId != row.LicenseId
             || customer.PurgedAt is not null)
