@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Services.Auth;
 using Microsoft.AspNetCore.Authorization;
@@ -19,6 +20,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 ///
 /// Cancelled + tentative backup'lar UI'a default'ta gelir; client filtre yapar.
 /// Pattern: <see cref="PanelPaymentsController"/>.
+///
+/// <para><b>Görünüm (Y12):</b> iki okuma siparişler ve raporlar ekranlarınca paylaşılır. <c>view=orders</c> sipariş
+/// kartının, <c>view=reports</c> yayın raporunun ve CSV'nin alanlarını alır; sunucu tam istenen görünümün iznini arar
+/// (<see cref="PanelViewScope"/>). Görünümsüz istek (sahip, kutucukları açılmamış lisansın elemanı) mevcut tam
+/// yanıtı alır. Kapsam görünümden bağımsızdır: hesabın bütün lisansları, sipariş yayının kendi lisansında.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel")]
@@ -41,12 +47,28 @@ public sealed class PanelOrdersController : ControllerBase
         int OrderCount,
         decimal TotalAmount);
 
+    /// <summary>Rapor görünümünün yayın satırı (<c>view=reports</c>): yayın seçimi için; platform yok.</summary>
+    public sealed record ReportSessionDto(
+        Guid Id,
+        string? Title,
+        DateTimeOffset StartedAt,
+        DateTimeOffset? EndedAt,
+        int OrderCount,
+        decimal TotalAmount);
+
+    /// <summary>
+    /// Yayın listesi. <c>view=orders</c> ve görünümsüz istek <see cref="SessionSummaryDto"/> (platform metni
+    /// dahil), <c>view=reports</c> <see cref="ReportSessionDto"/> alır. Toplamlar ve sıralama görünümden bağımsız.
+    /// </summary>
     [HttpGet("sessions")]
     [PanelAccess(PanelSection.Orders | PanelSection.Reports)]
     public async Task<IActionResult> ListSessions(
         [FromQuery] int take = 30,
         CancellationToken ct = default)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Orders | PanelSection.Reports, out var view);
+        if (rejected is not null) return rejected;
+
         var customerId = User.GetTenantCustomerId();
         take = Math.Clamp(take, 1, 100);
 
@@ -72,6 +94,10 @@ public sealed class PanelOrdersController : ControllerBase
                     .Sum(o => (decimal?)o.Price) ?? 0m))
             .ToListAsync(ct);
 
+        if (view == PanelSection.Reports)
+            return Ok(rows.Select(r => new ReportSessionDto(
+                r.Id, r.Title, r.StartedAt, r.EndedAt, r.OrderCount, r.TotalAmount)).ToList());
+
         return Ok(rows);
     }
 
@@ -93,6 +119,49 @@ public sealed class PanelOrdersController : ControllerBase
         bool IsBackupPromoted,
         bool IsTentativeBackup);
 
+    /// <summary>
+    /// Sipariş görünümünün satırı (<c>view=orders</c>): sipariş kartının alanları. Platform ve oturum kimliği yok.
+    /// Müşteri kimliği müşteri detayına giden bağdır; yalnız <c>customers</c> da açıkken dolar, değilse JSON'a
+    /// hiç yazılmaz.
+    /// </summary>
+    public sealed record SessionOrderDto(
+        Guid Id,
+        string Username,
+        string? DisplayName,
+        string MessageText,
+        string? Code,
+        decimal Price,
+        DateTimeOffset AddedAt,
+        DateTimeOffset? PrintedAt,
+        DateTimeOffset? CancelledAt,
+        string? CancelReason,
+        bool IsShippingFee,
+        bool IsBackupPromoted,
+        bool IsTentativeBackup,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CustomerId);
+
+    /// <summary>
+    /// Rapor görünümünün satırı (<c>view=reports</c>): yayın raporu ve CSV için. Sipariş, oturum ve müşteri kimliği,
+    /// iptal gerekçesi ve yedek terfisi yok — alan eklemek bu tipi değiştirmeyi gerektirir.
+    /// </summary>
+    public sealed record ReportOrderDto(
+        string Platform,
+        string Username,
+        string? DisplayName,
+        string MessageText,
+        string? Code,
+        decimal Price,
+        DateTimeOffset AddedAt,
+        DateTimeOffset? PrintedAt,
+        DateTimeOffset? CancelledAt,
+        bool IsShippingFee,
+        bool IsTentativeBackup);
+
+    /// <summary>
+    /// Bir yayının siparişleri. <c>view=orders</c> <see cref="SessionOrderDto"/>, <c>view=reports</c>
+    /// <see cref="ReportOrderDto"/>, görünümsüz istek <see cref="OrderDto"/> alır. Yayın çağıranın hesabında
+    /// değilse görünümden bağımsız 404.
+    /// </summary>
     [HttpGet("sessions/{sessionId:guid}/orders")]
     [PanelAccess(PanelSection.Orders | PanelSection.Reports)]
     public async Task<IActionResult> ListOrdersBySession(
@@ -100,6 +169,9 @@ public sealed class PanelOrdersController : ControllerBase
         [FromQuery] int take = 500,
         CancellationToken ct = default)
     {
+        var rejected = PanelViewScope.Resolve(this, PanelSection.Orders | PanelSection.Reports, out var view);
+        if (rejected is not null) return rejected;
+
         var customerId = User.GetTenantCustomerId();
         take = Math.Clamp(take, 1, 2000);
 
@@ -112,10 +184,35 @@ public sealed class PanelOrdersController : ControllerBase
             .FirstOrDefaultAsync(ct);
         if (session is null) return NotFound();
 
-        var rows = await _db.Orders
+        var orders = _db.Orders
             .Where(o => o.LicenseId == session.LicenseId && o.SessionId == sessionId)
             .OrderBy(o => o.AddedAt)
-            .Take(take)
+            .Take(take);
+
+        if (view == PanelSection.Reports)
+            return Ok(await orders
+                .Select(o => new ReportOrderDto(
+                    o.Platform, o.Username, o.DisplayName,
+                    o.MessageText, o.Code, o.Price,
+                    o.AddedAt, o.PrintedAt, o.CancelledAt,
+                    o.IsShippingFee, o.IsTentativeBackup))
+                .ToListAsync(ct));
+
+        if (view == PanelSection.Orders)
+        {
+            // Müşteri bağı bu istekte veritabanından okunan erişimden; okunamadıysa gizli.
+            var withCustomer = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Customers) == true;
+            return Ok(await orders
+                .Select(o => new SessionOrderDto(
+                    o.Id, o.Username, o.DisplayName,
+                    o.MessageText, o.Code, o.Price,
+                    o.AddedAt, o.PrintedAt, o.CancelledAt, o.CancelReason,
+                    o.IsShippingFee, o.IsBackupPromoted, o.IsTentativeBackup,
+                    withCustomer ? o.CustomerId : null))
+                .ToListAsync(ct));
+        }
+
+        var rows = await orders
             .Select(o => new OrderDto(
                 o.Id, o.SessionId, o.CustomerId,
                 o.Platform, o.Username, o.DisplayName,

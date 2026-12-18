@@ -12,6 +12,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// ciro, sipariş sayısı, AOV, iptal oranı, aktif yayın, bekleyen dekont/kargo.
 /// "Real sale" tanımı PanelCustomersController.Get(id) ile aynı:
 /// PrintedAt != null && CancelledAt == null && !IsShippingFee && !IsTentativeBackup.
+///
+/// <para><b>Bölüm sınırı (Y12):</b> uç <c>reports</c> ister. Başka bölüme ait alanlar yalnız o bölüm de açıksa
+/// hesaplanır: <c>PendingPaymentCount</c> <c>payments</c>, <c>PendingShipmentCount</c> ve ayrıntıya giden
+/// <c>ActiveStreamId</c> <c>orders</c> ister. Kapalıysa sorgu çalışmaz, alan null döner — sahte sıfır değil.
+/// Sahip her alanı alır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/stats")]
@@ -38,8 +43,8 @@ public sealed class PanelStatsController : ControllerBase
         decimal CancelRate,
         Guid? ActiveStreamId,
         string? ActiveStreamTitle,
-        int PendingPaymentCount,
-        int PendingShipmentCount,
+        int? PendingPaymentCount,
+        int? PendingShipmentCount,
         DateTimeOffset LastUpdatedAt);
 
     [HttpGet]
@@ -62,6 +67,11 @@ public sealed class PanelStatsController : ControllerBase
         var rangeStartUtc = rangeStartTr.ToUniversalTime();
         var rangeEndUtc = rangeEndTr.ToUniversalTime();
 
+        // Bu istekte veritabanından okunan erişim; okunamadıysa ikisi de kapalı.
+        var access = PanelAccess.Current(HttpContext);
+        var showPayments = access?.Allows(PanelSection.Payments) == true;
+        var showOrders = access?.Allows(PanelSection.Orders) == true;
+
         var authCustomerId = User.GetTenantCustomerId();
         var licenseIds = await _db.Licenses
             .Where(l => l.CustomerId == authCustomerId)
@@ -69,7 +79,7 @@ public sealed class PanelStatsController : ControllerBase
             .ToListAsync(ct);
 
         if (licenseIds.Count == 0)
-            return Ok(EmptyResponse(rangeMode, rangeStartTr, rangeEndTr, utcNow));
+            return Ok(EmptyResponse(rangeMode, rangeStartTr, rangeEndTr, utcNow, showPayments, showOrders));
 
         var ordersInRange = _db.Orders
             .Where(o => licenseIds.Contains(o.LicenseId)
@@ -97,16 +107,20 @@ public sealed class PanelStatsController : ControllerBase
             .Select(s => new { s.Id, s.Title })
             .FirstOrDefaultAsync(ct);
 
-        var pendingPaymentCount = await _db.Payments
-            .Where(p => licenseIds.Contains(p.LicenseId)
-                     && p.Status == Domain.PaymentStatus.Pending)
-            .CountAsync(ct);
+        int? pendingPaymentCount = showPayments
+            ? await _db.Payments
+                .Where(p => licenseIds.Contains(p.LicenseId)
+                         && p.Status == Domain.PaymentStatus.Pending)
+                .CountAsync(ct)
+            : null;
 
-        var pendingShipmentCount = await _db.Shipments
-            .Where(s => licenseIds.Contains(s.LicenseId)
-                     && (s.Status == Domain.ShipmentStatus.Held
-                         || s.Status == Domain.ShipmentStatus.RecipientPays))
-            .CountAsync(ct);
+        int? pendingShipmentCount = showOrders
+            ? await _db.Shipments
+                .Where(s => licenseIds.Contains(s.LicenseId)
+                         && (s.Status == Domain.ShipmentStatus.Held
+                             || s.Status == Domain.ShipmentStatus.RecipientPays))
+                .CountAsync(ct)
+            : null;
 
         return Ok(new StatsResponse(
             Range: rangeMode,
@@ -116,15 +130,18 @@ public sealed class PanelStatsController : ControllerBase
             OrderCount: orderCount,
             AverageOrderValue: aov,
             CancelRate: cancelRate,
-            ActiveStreamId: activeStream?.Id,
+            ActiveStreamId: showOrders ? activeStream?.Id : null,
             ActiveStreamTitle: activeStream?.Title,
             PendingPaymentCount: pendingPaymentCount,
             PendingShipmentCount: pendingShipmentCount,
             LastUpdatedAt: utcNow));
     }
 
-    private static StatsResponse EmptyResponse(string rangeMode, DateTimeOffset start, DateTimeOffset end, DateTimeOffset now)
-        => new(rangeMode, start, end, 0m, 0, 0m, 0m, null, null, 0, 0, now);
+    private static StatsResponse EmptyResponse(
+        string rangeMode, DateTimeOffset start, DateTimeOffset end, DateTimeOffset now,
+        bool showPayments, bool showOrders)
+        => new(rangeMode, start, end, 0m, 0, 0m, 0m, null, null,
+            showPayments ? 0 : null, showOrders ? 0 : null, now);
 
     private static (DateTimeOffset start, DateTimeOffset end) ComputeRange(string mode, DateTimeOffset trNow)
     {
