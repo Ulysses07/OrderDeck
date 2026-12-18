@@ -11,6 +11,9 @@ namespace OrderDeck.LicenseServer.Services.Sync;
 /// <summary>Yayın oturumu öğesi.</summary>
 /// <param name="ReleasedAt">Devir anı; akıştaki oturumda hep dolu, yan listede de (devredilmiş yayının siparişi).</param>
 /// <param name="ChangeSeq">Satırın rowversion'ı. Yan listede de satırın kendisininkidir; imleci etkilemez.</param>
+/// <param name="OffBroadcastDay">Doluysa oturum lisansın o İstanbul günündeki yayın dışı satış oturumudur (telde
+/// <c>yyyy-MM-dd</c>); yayında null (plan 2026-12-18 D08). Kaydın sonunda: eski alanların sırası değişmez, eski
+/// masaüstü bilinmeyen alanı yok sayar.</param>
 public sealed record SalesSessionItem(
     Guid Id,
     string? Title,
@@ -24,11 +27,13 @@ public sealed record SalesSessionItem(
     string? ForceEndedBy,
     DateTimeOffset? ReleasedAt,
     int? UnsentLabelCount,
-    long ChangeSeq)
+    long ChangeSeq,
+    DateOnly? OffBroadcastDay = null)
 {
     public static SalesSessionItem From(StreamSession s) => new(
         s.Id, s.Title, s.StartedAt, s.EndedAt, s.Platforms, s.Notes, s.UpdatedAt,
-        s.OwnerReplicaId, s.OwnerMachineName, s.ForceEndedBy, s.ReleasedAt, s.UnsentLabelCount, s.ChangeSeq);
+        s.OwnerReplicaId, s.OwnerMachineName, s.ForceEndedBy, s.ReleasedAt, s.UnsentLabelCount, s.ChangeSeq,
+        s.OffBroadcastDay);
 }
 
 /// <summary>Sipariş (etiket) öğesi: satırın tamamı, birim damgaları bilgi amaçlı.</summary>

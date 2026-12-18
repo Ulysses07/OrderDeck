@@ -1,11 +1,13 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -36,7 +38,7 @@ public sealed class SalesChangesFeedRelationalTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _cs = await _sql.CreateDatabaseAsync();
-        _factory = new RelationalApiFactory(_cs);
+        _factory = new FeedFactory(_cs);
         var (_, customerId, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         _client = _factory.CreateClient();
         _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
@@ -263,6 +265,106 @@ public sealed class SalesChangesFeedRelationalTests : IAsyncLifetime
         });
     }
 
+    // ── Yayın dışı gün (plan 2026-12-18 D08) ─────────────────────────────────
+
+    /// <summary>
+    /// Oturum öğesi yayın dışı gününü taşır: akışta (öğe ve yan liste) ve komut yanıtında günün oturumu
+    /// <c>offBroadcastDay</c> = <c>yyyy-MM-dd</c>, yayın oturumu <c>null</c>. Alan kaydın sonundadır; eski alanların
+    /// telde sırası değişmez, eski masaüstü bilinmeyen alanı yok sayar. Komut masaüstünün <c>sales/commands</c>
+    /// girişinden gider (iki oturumun birer siparişine <c>cancel</c>); bunun için lisans akış okunduktan sonra On'a alınır.
+    /// </summary>
+    [Fact]
+    public async Task Akis_YayinDisiGunuTasir_YayinOturumundaNull()
+    {
+        (await WithDbAsync(db => Task.FromResult(db.Database.IsSqlServer()))).Should().BeTrue();
+        var day = new DateOnly(2026, 12, 18);
+        var broadcast = Guid.NewGuid();
+        await PushSessionAsync(broadcast, EndedAt, release: true);
+        var offBroadcast = Guid.NewGuid();
+        var (dayStart, dayEnd) = OffBroadcastCalendar.Window(day);
+        var openedAt = DateTimeOffset.UtcNow;
+        var broadcastOrder = Guid.NewGuid();
+        var offBroadcastOrder = Guid.NewGuid();
+        await WithDbAsync(async db =>
+        {
+            db.StreamSessions.Add(new StreamSession
+            {
+                Id = offBroadcast, LicenseId = _licenseId, Title = OffBroadcastCalendar.Title(day),
+                StartedAt = dayStart, EndedAt = dayEnd, Platforms = "", UpdatedAt = openedAt, ReleasedAt = openedAt,
+                OffBroadcastDay = day,
+            });
+            var broadcastReleasedAt = await db.StreamSessions.Where(s => s.Id == broadcast)
+                .Select(s => s.ReleasedAt).SingleAsync();
+            var orders = new[]
+            {
+                NewOrder(broadcastOrder, broadcast, broadcastReleasedAt),
+                NewOrder(offBroadcastOrder, offBroadcast, openedAt),
+            };
+            foreach (var order in orders) order.SyncVersion = 1;
+            db.Orders.AddRange(orders);
+            await db.SaveChangesAsync();
+        });
+
+        var feed = await ReadJsonAsync(await _client.GetAsync(
+            $"/api/v1/licenses/{_licenseId}/sales/changes?afterSeq=0&take=500"));
+
+        var itemSessions = feed.GetProperty("items").EnumerateArray()
+            .Where(i => i.GetProperty("kind").GetString() == SalesChangeItem.KindSession)
+            .Select(i => i.GetProperty("session"))
+            .ToList();
+        ShouldCarryOffBroadcastDay(itemSessions, broadcast, offBroadcast, "akış öğeleri");
+        ShouldCarryOffBroadcastDay(
+            feed.GetProperty("sideSessions").EnumerateArray().ToList(), broadcast, offBroadcast, "akışın yan listesi");
+
+        await WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == _licenseId);
+            license.SalesSyncMode = SalesSyncMode.On;
+            license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        });
+        var command = await ReadJsonAsync(await _client.PostAsJsonAsync(
+            $"/api/v1/licenses/{_licenseId}/sales/commands", new
+            {
+                commandId = Guid.NewGuid(),
+                replicaId = Guid.NewGuid(),
+                protocol = 2,
+                seenMode = 1,
+                kind = "cancel",
+                payload = new { items = new[] { broadcastOrder, offBroadcastOrder }, reason = "customer" },
+                expected = new[]
+                {
+                    new { orderId = broadcastOrder, version = 1 },
+                    new { orderId = offBroadcastOrder, version = 1 },
+                },
+            }));
+
+        ShouldCarryOffBroadcastDay(
+            command.GetProperty("sessions").EnumerateArray().ToList(), broadcast, offBroadcast, "komut yanıtı");
+    }
+
+    /// <summary>Oturum öğesinin teldeki alanları, sırasıyla: D08 öncesi alanlar aynı sırada, yeni alan en sonda.</summary>
+    private static readonly string[] SessionWireFields =
+    [
+        "id", "title", "startedAt", "endedAt", "platforms", "notes", "updatedAt", "ownerReplicaId",
+        "ownerMachineName", "forceEndedBy", "releasedAt", "unsentLabelCount", "changeSeq", "offBroadcastDay",
+    ];
+
+    private static void ShouldCarryOffBroadcastDay(
+        IReadOnlyList<JsonElement> sessions, Guid broadcast, Guid offBroadcast, string where)
+    {
+        sessions.Select(s => s.GetProperty("id").GetGuid()).Should().BeEquivalentTo([broadcast, offBroadcast], where);
+        foreach (var session in sessions)
+        {
+            session.EnumerateObject().Select(p => p.Name).Should().Equal(SessionWireFields, where);
+            var day = session.GetProperty("offBroadcastDay");
+            if (session.GetProperty("id").GetGuid() == offBroadcast)
+                day.GetString().Should().Be("2026-12-18", where);
+            else
+                day.ValueKind.Should().Be(JsonValueKind.Null, where);
+        }
+    }
+
     // ── Sahiplik ve kalp atışı ───────────────────────────────────────────────
 
     /// <summary>Başka yayıncının lisansı ya da var olmayan lisans 404.</summary>
@@ -342,6 +444,15 @@ public sealed class SalesChangesFeedRelationalTests : IAsyncLifetime
         return (await resp.Content.ReadFromJsonAsync<SalesChangesPage>())!;
     }
 
+    /// <summary>200 yanıtının ham gövdesi: alan adları ve sırası telde görüldüğü gibi.</summary>
+    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage resp)
+    {
+        var body = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.Clone();
+    }
+
     private async Task PushSessionAsync(Guid sessionId, DateTimeOffset? endedAt, bool release)
     {
         var resp = await _client.PostAsJsonAsync($"/api/v1/licenses/{_licenseId}/sessions/sync", new
@@ -412,5 +523,15 @@ public sealed class SalesChangesFeedRelationalTests : IAsyncLifetime
         db.Licenses.Add(license);
         await db.SaveChangesAsync();
         return license.Id;
+    }
+
+    /// <summary>Gerçek SQL Server ve satış senkronu alt sürümü dolu: komut yanıtını okuyan test masaüstü sürüm kapısından
+    /// geçer. Akış bu ayara bakmaz.</summary>
+    private sealed class FeedFactory(string connectionString) : RelationalApiFactory(connectionString)
+    {
+        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
+        {
+            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+        };
     }
 }
