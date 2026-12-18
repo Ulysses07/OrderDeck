@@ -264,16 +264,17 @@ public sealed class StockEntryIdempotencyTests(SqlServerContainerFixture sql, IT
     private static async Task<Product> AddProductAsync(LicenseDbContext db, Guid customerId)
     {
         var now = DateTimeOffset.UtcNow;
-        var license = new License
-        {
-            Id = Guid.NewGuid(), CustomerId = customerId, LicenseKey = $"stok-{Guid.NewGuid():N}",
-            SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddDays(30)
-        };
+        // Göç testi bunu hedeften önceki şemada da çağırır: lisans yalnız eski sütunlarla yazılır. Bekleyen
+        // müşteri önce kaydedilir.
+        await db.SaveChangesAsync();
+        var licenseId = Guid.NewGuid();
+        await LegacyLicenseRows.InsertLicenseAsync(db, licenseId, customerId, $"stok-{Guid.NewGuid():N}",
+            now, now.AddDays(30));
         var product = new Product
         {
-            Id = Guid.NewGuid(), LicenseId = license.Id, Code = "A1", Name = "Kazak", CreatedAt = now, UpdatedAt = now
+            Id = Guid.NewGuid(), LicenseId = licenseId, Code = "A1", Name = "Kazak", CreatedAt = now, UpdatedAt = now
         };
-        db.AddRange(license, product);
+        db.Products.Add(product);
         await db.SaveChangesAsync();
         return product;
     }

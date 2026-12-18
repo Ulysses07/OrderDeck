@@ -116,15 +116,14 @@ internal sealed class StockFixDatabase
             PasswordHash = new PasswordHasher().Hash(Password), CreatedAt = _time
         };
         var product = NewProduct("SK00001", ProductId);
-        db.AddRange(owner, new License
-        {
-            Id = LicenseId, CustomerId = owner.Id, LicenseKey = $"stok-{Guid.NewGuid():N}", SkuCode = "STD",
-            ActivationSlots = 1, IssuedAt = _time, ExpiresAt = _time.AddDays(30)
-        }, new OperatorUser
-        {
-            Id = _operatorId, LicenseId = LicenseId, Email = OperatorEmail,
-            Name = Guid.NewGuid().ToString("N"), PasswordHash = new PasswordHasher().Hash(OperatorPassword), CreatedAt = _time
-        }, product, new ProductVariant
+        db.Customers.Add(owner);
+        await db.SaveChangesAsync();
+        // Lisans ve eleman eski şemaya yalnız eski sütunlarla yazılır (güncel model sonraki göçlerin sütunlarını ister).
+        await LegacyLicenseRows.InsertLicenseAsync(db, LicenseId, owner.Id, $"stok-{Guid.NewGuid():N}",
+            _time, _time.AddDays(30));
+        await LegacyLicenseRows.InsertOperatorAsync(db, _operatorId, LicenseId, OperatorEmail,
+            Guid.NewGuid().ToString("N"), new PasswordHasher().Hash(OperatorPassword), OperatorRoles.Staff, _time);
+        db.AddRange(product, new ProductVariant
         {
             Id = VariantId, ProductId = ProductId, LicenseId = LicenseId, Barcode = Guid.NewGuid().ToString("N")[..12],
             CreatedAt = _time, UpdatedAt = _time

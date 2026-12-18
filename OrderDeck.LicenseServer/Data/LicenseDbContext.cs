@@ -626,6 +626,9 @@ public class LicenseDbContext : DbContext
             b.Property(o => o.Name).HasMaxLength(200).IsRequired();
             b.Property(o => o.PasswordHash).HasMaxLength(256).IsRequired();
             b.Property(o => o.Role).HasMaxLength(16).IsRequired();
+            // Varsayılan değer yok: eski imajın eklediği satır null kalır ve erişim vermez.
+            b.ToTable(t => t.HasCheckConstraint("CK_OperatorUsers_SectionMask",
+                "[SectionMask] IS NULL OR ([SectionMask] >= 0 AND [SectionMask] <= 511)"));
             b.HasOne(o => o.License).WithMany()
                 .HasForeignKey(o => o.LicenseId).OnDelete(DeleteBehavior.Cascade);
             // Aynı License altında aynı email'den ikinci kayıt olmasın.

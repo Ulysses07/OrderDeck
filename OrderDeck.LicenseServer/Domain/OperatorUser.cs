@@ -29,6 +29,13 @@ public sealed class OperatorUser
     /// alanı ileri faz için tutuluyor.</summary>
     public string Role { get; set; } = "staff";
 
+    /// <summary>
+    /// Açık panel bölümleri (<c>PanelSection</c> bitleri, 0–511). Bölüm izninin tek kaynağı budur;
+    /// <see cref="Role"/> geriye uyum için kalır. Null, sütunu tanımayan eski imajın eklediği satırdır
+    /// ve hiçbir erişim vermez. Yeni yazıcı 0 dahil değeri her zaman açıkça yazar.
+    /// </summary>
+    public int? SectionMask { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? LastLoginAt { get; set; }
     public DateTimeOffset? RevokedAt { get; set; }

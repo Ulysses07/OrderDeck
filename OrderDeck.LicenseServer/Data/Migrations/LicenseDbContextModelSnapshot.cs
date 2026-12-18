@@ -1827,6 +1827,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(40)
                         .HasColumnType("nvarchar(40)");
 
+                    b.Property<DateTimeOffset?>("OperatorSectionsEnabledAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("PaymentAccountHolder")
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
@@ -2145,12 +2148,18 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("nvarchar(16)");
 
+                    b.Property<int?>("SectionMask")
+                        .HasColumnType("int");
+
                     b.HasKey("Id");
 
                     b.HasIndex("LicenseId", "Email")
                         .IsUnique();
 
-                    b.ToTable("OperatorUsers");
+                    b.ToTable("OperatorUsers", t =>
+                        {
+                            t.HasCheckConstraint("CK_OperatorUsers_SectionMask", "[SectionMask] IS NULL OR ([SectionMask] >= 0 AND [SectionMask] <= 511)");
+                        });
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.Order", b =>

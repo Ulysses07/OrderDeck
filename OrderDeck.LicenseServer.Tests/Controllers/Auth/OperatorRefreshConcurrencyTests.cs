@@ -168,7 +168,7 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
     public async Task OperatorRefresh_GocSonrasiTekilOzetVeSilme(bool dolu)
     {
         var connection = await _sql.CreateDatabaseAsync();
-        OperatorUser? before = null;
+        LegacyOperator? before = null;
         await using (var previous = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
             .UseSqlServer(connection).Options))
         {
@@ -177,11 +177,12 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
             var migrator = previous.GetService<IMigrator>();
             await migrator.MigrateAsync(migrations[migrations.IndexOf(target) - 1]);
             if (dolu)
-                before = await SeedAsync(previous);
+                before = await SeedLegacyAsync(previous);
             await migrator.MigrateAsync(target);
             (await previous.Database.GetAppliedMigrationsAsync()).Should().Contain(target);
         }
 
+        // Yeni model ancak son göçten sonra okunur: fabrika açılışta kalan göçleri uygular.
         await using var factory = new RelationalApiFactory(connection);
         using var scope = factory.Services.CreateScope();
         var db = SqlDb(scope);
@@ -194,7 +195,7 @@ public sealed class OperatorRefreshConcurrencyTests(SqlServerContainerFixture sq
             op.Id.Should().Be(before.Id);
             op.Email.Should().Be(before.Email);
             op.License.Id.Should().Be(before.LicenseId);
-            op.License.Customer.Id.Should().Be(before.License.CustomerId);
+            op.License.Customer.Id.Should().Be(before.CustomerId);
         }
 
         var service = scope.ServiceProvider.GetRequiredService<OperatorRefreshTokenService>();
@@ -326,6 +327,30 @@ internal static class OperatorRefreshData
         };
         db.OperatorUsers.Add(op);
         await db.SaveChangesAsync();
+        return op;
+    }
+
+    public sealed record LegacyOperator(Guid Id, string Email, Guid LicenseId, Guid CustomerId);
+
+    /// <summary>
+    /// Göç öncesi şemaya <see cref="SeedAsync"/> ile aynı hesabı yazar, ama lisans ve elemanı yalnız eski
+    /// sütunlarla parametreli ekler: güncel model henüz olmayan sütunları da yazmaya çalışırdı.
+    /// </summary>
+    public static async Task<LegacyOperator> SeedLegacyAsync(LicenseDbContext db)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(), Email = $"{Guid.NewGuid():N}@example.test",
+            Name = Guid.NewGuid().ToString("N"), PasswordHash = $"hash-{Guid.NewGuid():N}", CreatedAt = now
+        };
+        db.Customers.Add(customer);
+        await db.SaveChangesAsync();
+        var op = new LegacyOperator(Guid.NewGuid(), $"{Guid.NewGuid():N}@example.test", Guid.NewGuid(), customer.Id);
+        await LegacyLicenseRows.InsertLicenseAsync(db, op.LicenseId, customer.Id, $"key-{Guid.NewGuid():N}",
+            now, now.AddYears(1));
+        await LegacyLicenseRows.InsertOperatorAsync(db, op.Id, op.LicenseId, op.Email, Guid.NewGuid().ToString("N"),
+            $"hash-{Guid.NewGuid():N}", OperatorRoles.Stock, now);
         return op;
     }
 

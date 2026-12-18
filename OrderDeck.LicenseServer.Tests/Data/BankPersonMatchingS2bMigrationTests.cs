@@ -605,18 +605,17 @@ internal static class BankPersonMatchingS2bMigrationScenario
                 PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = t0,
             };
             db.Customers.Add(account);
+            // Lisans S2a şemasına eski sütunlarla hemen yazılır (güncel model sonraki göçlerin sütunlarını ister);
+            // hesap ondan önce kayıtlı olmalı.
+            db.SaveChanges();
             _account = account.Id;
         }
 
         public Guid License()
         {
-            var license = new License
-            {
-                Id = Guid.NewGuid(), CustomerId = _account, LicenseKey = $"s2b-{Guid.NewGuid():N}", SkuCode = "STD",
-                ActivationSlots = 1, IssuedAt = _t0, ExpiresAt = _t0.AddYears(2),
-            };
-            _db.Licenses.Add(license);
-            return license.Id;
+            var id = Guid.NewGuid();
+            LegacyLicenseRows.InsertLicense(_db, id, _account, $"s2b-{Guid.NewGuid():N}", _t0, _t0.AddYears(2));
+            return id;
         }
 
         /// <param name="provisional">Shopper'ın açtığı geçici kayıt (<c>CreatedByShopper</c>).</param>

@@ -2,6 +2,8 @@ using System.Text.RegularExpressions;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit.Abstractions;
@@ -21,12 +23,13 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
     [Fact]
     public async Task CokLisans_EksilenVeEklenenIsiYakala()
     {
+        // X şeması: Y02 genişletmesinden (OperatorSections) bir önceki göç.
         var connection = await sql.CreateDatabaseAsync();
         await using (var db = new LicenseDbContext(
                          new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connection).Options))
         {
-            await db.Database.MigrateAsync();
             db.Database.IsSqlServer().Should().BeTrue();
+            await db.GetService<IMigrator>().MigrateAsync(OperatorSectionsUpgrade.Migrations(db).Previous);
         }
 
         await using var conn = new SqlConnection(connection);
@@ -103,19 +106,19 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
     /// <summary>
     /// Genişletmeden sonra betik A kümesini rolden değil, kayıtlı <c>OperatorUsers.SectionMask</c>'tan kurar.
     /// Doldurma hatası (stok elemanına 511), unutulan satır (null) ve işlem üretmeyen sapma (iade biti
-    /// eksik 255) <c>#AScope</c>'a elle dokunmadan durdurmalı. Sütun Y02 göçüyle gelir; burada aynı tanımla
-    /// eklenir.
+    /// eksik 255) <c>#AScope</c>'a elle dokunmadan durdurmalı. Sütun ve ilk doldurma gerçek Y02 göçüyle
+    /// (<c>OperatorSections</c>) gelir: veri X şemasına yazılır, sonra yalnız hedef göç uygulanır.
     /// </summary>
     [Fact]
     public async Task GenisletilmisSema_KayitliMaskeyiOkur()
     {
         var connection = await sql.CreateDatabaseAsync();
-        await using (var db = new LicenseDbContext(
-                         new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connection).Options))
-        {
-            await db.Database.MigrateAsync();
-            db.Database.IsSqlServer().Should().BeTrue();
-        }
+        await using var db = new LicenseDbContext(
+            new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(connection).Options);
+        db.Database.IsSqlServer().Should().BeTrue();
+        var migrator = db.GetService<IMigrator>();
+        var (previous, target) = OperatorSectionsUpgrade.Migrations(db);
+        await migrator.MigrateAsync(previous);
 
         await using var conn = new SqlConnection(connection);
         await conn.OpenAsync();
@@ -126,16 +129,12 @@ public sealed class OperatorScopeParityTests(SqlServerContainerFixture sql, ITes
         projected.Metrics["a-kaynagi"].Should().Be(0);
         projected.Metrics["durdur"].Should().Be(0);
 
-        await ExecAsync(conn, "ALTER TABLE dbo.OperatorUsers ADD SectionMask int NULL");
-        await ExecAsync(conn,
-            """
-            UPDATE dbo.OperatorUsers SET SectionMask =
-                CASE Role COLLATE Latin1_General_BIN2 WHEN N'staff' THEN 511 WHEN N'stock' THEN 12 ELSE 0 END
-            """);
+        await migrator.MigrateAsync(target);
 
-        // Doğru doldurma: kayıtlı maske X ile aynı kümeyi verir.
+        // Göçün doldurması: kayıtlı maske X ile aynı kümeyi ve aynı bağları verir.
         var stored = await OperatorScopePreflight.RunAsync(conn);
         stored.Metrics["a-kaynagi"].Should().Be(1);
+        stored.Reference.Should().BeEquivalentTo(projected.Reference);
         stored.Candidate.Should().BeEquivalentTo(seed.ExpectedReference);
         stored.Metrics.Should().Contain(new Dictionary<string, int>
         {
@@ -260,7 +259,7 @@ internal static class OperatorScopePreflight
     }
 
     /// <summary>Testler bin klasöründen koşuyor; repo kökünü yukarı yürüyerek buluyoruz.</summary>
-    private static string FindRepoFile(string relativePath)
+    internal static string FindRepoFile(string relativePath)
     {
         var parts = relativePath.Split('/');
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
@@ -358,7 +357,7 @@ internal sealed record OperatorScopeSeed(
             [revoked, expiredBinding, ownerRow, caseRole, paddedRole], expected);
     }
 
-    private static async Task<Guid> CustomerAsync(SqlConnection conn, DateTimeOffset now)
+    internal static async Task<Guid> CustomerAsync(SqlConnection conn, DateTimeOffset now)
     {
         var id = Guid.NewGuid();
         await using var cmd = new SqlCommand(
@@ -375,7 +374,7 @@ internal sealed record OperatorScopeSeed(
         return id;
     }
 
-    private static async Task<Guid> LicenseAsync(
+    internal static async Task<Guid> LicenseAsync(
         SqlConnection conn, Guid customerId, DateTimeOffset issuedAt, DateTimeOffset expiresAt, bool bank)
     {
         var id = Guid.NewGuid();
@@ -396,7 +395,7 @@ internal sealed record OperatorScopeSeed(
         return id;
     }
 
-    private static async Task<Guid> OperatorAsync(
+    internal static async Task<Guid> OperatorAsync(
         SqlConnection conn, Guid licenseId, string role, DateTimeOffset now, bool revoked)
     {
         var id = Guid.NewGuid();
