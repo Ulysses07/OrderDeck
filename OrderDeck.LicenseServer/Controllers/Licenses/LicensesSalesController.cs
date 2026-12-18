@@ -53,6 +53,7 @@ public sealed class LicensesSalesController : ControllerBase
     private readonly CustomerIdResolver _customerIds;
     private readonly BankTransferReader _bank;
     private readonly SalesSyncOptions _options;
+    private readonly OffBroadcastOptions _offBroadcast;
     private readonly ILogger<LicensesSalesController> _log;
 
     public LicensesSalesController(
@@ -65,6 +66,7 @@ public sealed class LicensesSalesController : ControllerBase
         CustomerIdResolver customerIds,
         BankTransferReader bank,
         IOptions<SalesSyncOptions> options,
+        IOptions<OffBroadcastOptions> offBroadcast,
         ILogger<LicensesSalesController> log)
     {
         _db = db;
@@ -76,6 +78,7 @@ public sealed class LicensesSalesController : ControllerBase
         _customerIds = customerIds;
         _bank = bank;
         _options = options.Value;
+        _offBroadcast = offBroadcast.Value;
         _log = log;
     }
 
@@ -175,6 +178,10 @@ public sealed class LicensesSalesController : ControllerBase
     /// lisansın kendi sayacı, sahip penceresiyle (<see cref="BankTransferReader.LicenseCountAsync"/>). Eklemeli ve sonda: eski WPF
     /// bilinmeyen alanı yok sayar. Bağlantısız, <c>Since</c>'siz ve banka ödemesiz lisansta ya da sayaç düşerse null.</param>
     /// <param name="BankCountFailed">Sayaç okunamadıysa true. Banka bulunmamasından ayırır.</param>
+    /// <param name="OffBroadcastReady">Yayın dışı satış ("Ürün ekle") bu lisansta açık: sunucunun açılış kapısı
+    /// (<see cref="OffBroadcastGate"/> — mod On, açılış damgası dolu, <c>OffBroadcast:MinClientVersion</c>
+    /// ayrıştırılabilir; plan 2026-12-18 D15). Masaüstü "Ürün ekle"yi buna göre gösterir. Eklemeli ve sonda: eski WPF
+    /// bilinmeyen alanı yok sayar.</param>
     public sealed record SalesStateDto(
         int Mode,
         DateTimeOffset? ModeChangedAt,
@@ -187,7 +194,8 @@ public sealed class LicensesSalesController : ControllerBase
         bool SupportsShipmentSubset,
         bool SupportsManualShipmentCandidateProof,
         bool BankCountFailed,
-        BankCountDto? Bank);
+        BankCountDto? Bank,
+        bool OffBroadcastReady = false);
 
     /// <summary>
     /// Lisansın satış senkronu durumu (§4.5). Kalp atışı oturum satırına değil kopya satırına yazılır: canlı
@@ -232,6 +240,7 @@ public sealed class LicensesSalesController : ControllerBase
         var legacyMachines = await LegacyMachinesAsync(licenseId, ct);
 
         var (bank, countFailed) = await BankCountAsync(licenseId, ct);
+        var offBroadcastReady = await OffBroadcastGate.IsReadyAsync(_db, licenseId, _offBroadcast, ct);
         return Ok(new SalesStateDto(
             (int)license.SalesSyncMode,
             license.SalesSyncModeChangedAt,
@@ -244,7 +253,8 @@ public sealed class LicensesSalesController : ControllerBase
             SupportsShipmentSubset: true,
             SupportsManualShipmentCandidateProof: true,
             BankCountFailed: countFailed,
-            Bank: bank));
+            Bank: bank,
+            OffBroadcastReady: offBroadcastReady));
     }
 
     /// <summary>

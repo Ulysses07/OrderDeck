@@ -1,0 +1,373 @@
+using System.Data.Common;
+using FluentAssertions;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using OrderDeck.LicenseServer.Tools;
+using Xunit;
+
+namespace OrderDeck.LicenseServer.Tests.Tools;
+
+/// <summary>
+/// <c>sales-sync off-broadcast status|enable</c> (plan 2026-12-18 D15, tasarım §6 "Eski masaüstü uyumu") gerçek SQL
+/// Server'da. "Ürün ekle" bir lisansta ancak son 14 günde görülmüş her kopyanın <c>ClientVersion</c>'ı
+/// <c>OffBroadcast:MinClientVersion</c>'ı karşılayınca açılır: <c>enable --apply</c> açılış damgasını
+/// (<see cref="License.OffBroadcastSalesEnabledAt"/>) yalnız boşken, koşullu yazar. Eski, boş ya da bozuk sürümlü bir
+/// kopya, mod Off ve tanımsız alt sürüm 1 döndürür ve hiçbir şey yazmaz; kuru koşu ve <c>status</c> hiç yazmaz. Pencere
+/// dışındaki kopyalar yalnız sayılır. Çıktıda kopya kimliği ve sürümü var, makine adı yok. Her senaryo ayrı
+/// veritabanında; ayrıştırma <see cref="SalesSyncTests"/>'te.
+/// </summary>
+[Collection(SqlServerCollection.Name)]
+[Trait("Category", "Testcontainers")]
+public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
+{
+    private const string OffBroadcastMin = "0.9.20";
+
+    private readonly SqlServerContainerFixture _sql;
+    private string _cs = null!;
+    private RelationalApiFactory _factory = null!;
+
+    public SalesSyncOffBroadcastRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
+
+    public async Task InitializeAsync()
+    {
+        _cs = await _sql.CreateDatabaseAsync();
+        _factory = new RelationalApiFactory(_cs);
+        _ = _factory.Services; // göçleri şimdi kur
+    }
+
+    public Task DisposeAsync()
+    {
+        _factory.Dispose();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Son 14 günde görülmüş bir kopyanın sürümü alt sınırın altında (ön sürüm eki dahil), boş ya da ayrıştırılamıyorsa
+    /// <c>enable --apply</c> 1 döner, damga boş kalır, hiçbir tablo değişmez. Çıktı o kopyanın kimliğini ve sürümünü
+    /// verir; güncel kopyalar da kimlikleriyle listelenir. 14 günden eski (kendisi de eski sürümlü) kopya engel değildir
+    /// ve yalnız sayılır; başka lisansın kopyası görünmez; makine adı hiç yok.
+    /// </summary>
+    [Theory]
+    [InlineData("0.9.19", "0.9.19", "ESKİ (alt sınırın altında)")]
+    [InlineData("0.9.20-rc1", "0.9.20-rc1", "ESKİ (alt sınırın altında)")]
+    [InlineData(null, "boş", "ESKİ (sürüm boş)")]
+    [InlineData("  ", "boş", "ESKİ (sürüm boş)")]
+    [InlineData("0.9.x", "0.9.x", "ESKİ (sürüm ayrıştırılamıyor)")]
+    public async Task Acilis_EskiKopyaVarkenYazmaz(string? version, string shown, string verdict)
+    {
+        var seed = await SeedAsync(SalesSyncMode.On, addOdd: true, oddVersion: version);
+        var before = await TableFingerprintsAsync();
+
+        var (exit, output, error) = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true));
+
+        exit.Should().Be(1, output + error);
+        (await StampAsync(seed.LicenseId)).Should().BeNull("eski kopya varken damga yazılmaz");
+        (await TableFingerprintsAsync()).Should().Equal(before, "hiçbir satır, rowversion dahil, değişmez");
+        (await GateAsync(seed.LicenseId)).Should().BeFalse();
+
+        output.Should().Contain($"lisans {seed.LicenseId}").And.Contain("Açılış damgası (OffBroadcastSalesEnabledAt): yok");
+        output.Should().Contain("Kopyalar (son 14 gün): 3; eski, boş ya da bozuk sürümlü: 1");
+        Line(output, seed.Odd!.Value).Should().Contain($"sürüm={shown}, {verdict}");
+        Line(output, seed.Current).Should().Contain($"sürüm={OffBroadcastMin}, güncel");
+        Line(output, seed.Newer).Should().Contain("sürüm=0.9.21+build.7, güncel");
+        output.Should().Contain("14 günden eski kopya: 1 (yalnız sayılır, karşılaştırılmaz)");
+        output.Should().NotContain(seed.Stale.ToString(), "pencere dışındaki kopya yalnız sayılır");
+        output.Should().NotContain(seed.Foreign.ToString(), "başka lisansın kopyası görünmez");
+        error.Should().Contain("1 kopyanın sürümü eski, boş ya da bozuk").And.Contain("hiçbir şey yazılmadı");
+        foreach (var machine in seed.MachineNames)
+            (output + error).Should().NotContain(machine, "çıktıda makine adı yok");
+    }
+
+    /// <summary>
+    /// Koşullar tutunca: <c>status</c> ve <c>enable</c> kuru koşusu hiç yazmaz; <c>enable --apply</c> damgayı yazar ve
+    /// kapı açılır; ikinci <c>--apply</c> hiçbir şey yazmadan 0 döner ve ilk damgayı korur.
+    /// </summary>
+    [Fact]
+    public async Task Acilis_HepsiGuncel_DamgaBirKez()
+    {
+        var seed = await SeedAsync(SalesSyncMode.On);
+        var before = await TableFingerprintsAsync();
+
+        var status = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: false, Apply: false));
+        status.Exit.Should().Be(0, status.Error);
+        status.Output.Should().Contain("DURUM (salt okunur) — sales-sync off-broadcast status")
+            .And.Contain("Mod: On")
+            .And.Contain($"OffBroadcast:MinClientVersion: {OffBroadcastMin}{Environment.NewLine}")
+            .And.Contain("Kopyalar (son 14 gün): 2; eski, boş ya da bozuk sürümlü: 0")
+            .And.Contain("Açılış koşulları tutuyor.")
+            .And.Contain("Ürün ekle: kapalı");
+        var dry = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: false));
+        dry.Exit.Should().Be(0, dry.Error);
+        dry.Output.Should().Contain("KURU ÇALIŞTIRMA — sales-sync off-broadcast enable")
+            .And.Contain("Açılış koşulları tutuyor.")
+            .And.Contain("Kuru çalıştırma: hiçbir şey yazılmadı.");
+        (await TableFingerprintsAsync()).Should().Equal(before, "status ve kuru koşu hiç yazmaz");
+        (await StampAsync(seed.LicenseId)).Should().BeNull();
+
+        var startedAt = DateTimeOffset.UtcNow;
+        var apply = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true));
+
+        apply.Exit.Should().Be(0, apply.Error);
+        apply.Output.Should().Contain("UYGULAMA — sales-sync off-broadcast enable").And.Contain("UYGULANDI");
+        var stamp = await StampAsync(seed.LicenseId);
+        stamp.Should().NotBeNull().And.BeOnOrAfter(startedAt.AddSeconds(-1)).And.BeOnOrBefore(DateTimeOffset.UtcNow);
+        (await GateAsync(seed.LicenseId)).Should().BeTrue("mod On, damga dolu, alt sürüm ayrıştırılabilir");
+        (await StampAsync(seed.Other)).Should().BeNull("başka lisansın damgası yazılmaz");
+
+        var afterFirst = await TableFingerprintsAsync();
+        var again = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true));
+
+        again.Exit.Should().Be(0, again.Error);
+        again.Output.Should().Contain("Damga zaten yazılı").And.Contain("hiçbir şey yazılmadı");
+        (await StampAsync(seed.LicenseId)).Should().Be(stamp, "ikinci çalıştırma eski damgayı korur");
+        (await TableFingerprintsAsync()).Should().Equal(afterFirst);
+
+        var opened = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: false, Apply: false));
+        opened.Output.Should().Contain("Ürün ekle: açık");
+        (await TableFingerprintsAsync()).Should().Equal(afterFirst, "status hiç yazmaz");
+    }
+
+    /// <summary>
+    /// Mod Off ve tanımsız (boş ya da ayrıştırılamayan) alt sürüm: <c>enable --apply</c> 1 döner; kuru koşu 0 döner ve
+    /// hiçbir şey yazmaz. Bilinmeyen lisans 2.
+    /// </summary>
+    [Fact]
+    public async Task Acilis_ModOffVeTanimsizAltSurum_1Doner()
+    {
+        var seed = await SeedAsync(SalesSyncMode.Off);
+        var before = await TableFingerprintsAsync();
+
+        var dry = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: false));
+        dry.Exit.Should().Be(0, dry.Error);
+        dry.Output.Should().Contain("Mod: Off").And.Contain("Açılış koşulu tutmuyor: satış senkronu On değil");
+        var off = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true));
+        off.Exit.Should().Be(1, off.Output);
+        off.Error.Should().Contain("satış senkronu On değil").And.Contain("hiçbir şey yazılmadı");
+        (await TableFingerprintsAsync()).Should().Equal(before);
+
+        await SetModeAsync(seed.LicenseId, SalesSyncMode.On);
+        before = await TableFingerprintsAsync();
+        foreach (var (min, shown) in new[]
+                 {
+                     ((string?)null, "tanımsız"),
+                     ("  ", "tanımsız"),
+                     ("0.9.x", "tanımsız (yazılı değer ayrıştırılamıyor)"),
+                 })
+        {
+            dry = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: false), min);
+            dry.Exit.Should().Be(0, dry.Error);
+            dry.Output.Should().Contain($"OffBroadcast:MinClientVersion: {shown}{Environment.NewLine}")
+                .And.Contain("Kopyalar (son 14 gün): 2; eski, boş ya da bozuk sürümlü: karşılaştırılmadı (alt sınır tanımsız)")
+                .And.Contain("Açılış koşulu tutmuyor: OffBroadcast:MinClientVersion tanımsız");
+
+            var apply = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true), min);
+            apply.Exit.Should().Be(1, apply.Output);
+            apply.Error.Should().Contain("OffBroadcast:MinClientVersion tanımsız").And.Contain("hiçbir şey yazılmadı");
+        }
+        (await TableFingerprintsAsync()).Should().Equal(before, "tanımsız alt sürümle hiçbir şey yazılmaz");
+        (await StampAsync(seed.LicenseId)).Should().BeNull();
+
+        var unknown = await RunAsync(new SalesSync.OffBroadcastArgs(Guid.NewGuid(), Enable: true, Apply: true));
+        unknown.Exit.Should().Be(2);
+        unknown.Error.Should().Contain("Lisans bulunamadı");
+        unknown.Output.Should().BeEmpty();
+        (await TableFingerprintsAsync()).Should().Equal(before);
+    }
+
+    /// <summary>
+    /// Damga koşullu yazılır: değerlendirme ile yazım arasında başka bir yazım damgayı doldurursa komut onun üzerine
+    /// yazmaz, 1 döner. Sıra, CLI'ın kendi bağlamına takılı kancayla kurulur.
+    /// </summary>
+    [Fact]
+    public async Task Acilis_EszamanliDamga_UzerineYazmaz()
+    {
+        var seed = await SeedAsync(SalesSyncMode.On);
+        var earlier = new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);
+        var hook = new BeforeNonQueryHook(
+            sql => sql.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && sql.Contains("OffBroadcastSalesEnabledAt", StringComparison.Ordinal),
+            async () =>
+            {
+                await using var scope = _factory.Services.CreateAsyncScope();
+                var other = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+                await other.Licenses.Where(l => l.Id == seed.LicenseId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(l => l.OffBroadcastSalesEnabledAt, earlier));
+            });
+        await using var db = new LicenseDbContext(
+            new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).AddInterceptors(hook).Options);
+        db.Database.IsSqlServer().Should().BeTrue();
+        var output = new StringWriter();
+        var error = new StringWriter();
+
+        var exit = await SalesSync.RunAsync(
+            db, new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true), Options(OffBroadcastMin),
+            output, error, default);
+
+        hook.Ran.Should().BeTrue("kanca damga yazımından önce koşmalı");
+        exit.Should().Be(1, output.ToString());
+        error.ToString().Should().Contain("bu arada değişti").And.Contain("yeniden çalıştır");
+        (await StampAsync(seed.LicenseId)).Should().Be(earlier, "dolu damganın üzerine yazılmaz");
+    }
+
+    // ── Tohum ve yardımcılar ──────────────────────────────────────────────────
+
+    /// <param name="Odd">Eklendiyse son 14 günde görülmüş, sürümü verilen kopya.</param>
+    /// <param name="Other">Aynı yayıncının başka lisansı (mod On, damga boş).</param>
+    private sealed record Seed(
+        Guid LicenseId, Guid Other, Guid Current, Guid Newer, Guid? Odd, Guid Stale, Guid Foreign,
+        IReadOnlyList<string> MachineNames);
+
+    /// <summary>
+    /// Bir lisans (verilen kipte, damga boş) ve kopyaları: ikisi son 14 günde görülmüş ve güncel (alt sınırın kendisi ve
+    /// derleme ekli bir üstü), biri 20 gün önce görülmüş ve eski (pencere dışı), biri başka lisansta ve eski.
+    /// <paramref name="addOdd"/> ise son 14 günde görülmüş bir kopya daha <paramref name="oddVersion"/> ile eklenir.
+    /// </summary>
+    private async Task<Seed> SeedAsync(SalesSyncMode mode, bool addOdd = false, string? oddVersion = null)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Database.IsSqlServer().Should().BeTrue();
+        var now = DateTimeOffset.UtcNow;
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(), Email = $"musteri-{Guid.NewGuid():N}@example.test", Name = "Açılış Testi",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now,
+        };
+        var license = NewLicense(customer.Id, now, mode);
+        var other = NewLicense(customer.Id, now, SalesSyncMode.On);
+        db.Customers.Add(customer);
+        db.Licenses.AddRange(license, other);
+
+        var machineNames = new List<string>();
+        Guid Replica(Guid licenseId, string? version, DateTimeOffset lastSeenAt)
+        {
+            var machine = $"PC-{Guid.NewGuid():N}"[..12];
+            machineNames.Add(machine);
+            var replica = new WpfReplica
+            {
+                LicenseId = licenseId, ReplicaId = Guid.NewGuid(), MachineName = machine, ClientVersion = version,
+                Protocol = 2, FeatureLevel = 3, FirstSeenAt = lastSeenAt.AddDays(-30), LastSeenAt = lastSeenAt,
+            };
+            db.WpfReplicas.Add(replica);
+            return replica.ReplicaId;
+        }
+
+        var current = Replica(license.Id, OffBroadcastMin, now.AddHours(-1));
+        var newer = Replica(license.Id, "0.9.21+build.7", now.AddDays(-13));
+        Guid? odd = addOdd ? Replica(license.Id, oddVersion, now.AddDays(-2)) : null;
+        var stale = Replica(license.Id, "0.9.5", now.AddDays(-20));
+        var foreign = Replica(other.Id, "0.9.5", now.AddHours(-1));
+        await db.SaveChangesAsync();
+
+        return new Seed(license.Id, other.Id, current, newer, odd, stale, foreign, machineNames);
+    }
+
+    private static License NewLicense(Guid customerId, DateTimeOffset now, SalesSyncMode mode) => new()
+    {
+        Id = Guid.NewGuid(), CustomerId = customerId, LicenseKey = "obs-" + Guid.NewGuid().ToString("N")[..12],
+        SkuCode = "STD", ActivationSlots = 1, IssuedAt = now, ExpiresAt = now.AddYears(1),
+        SalesSyncMode = mode, SalesSyncModeChangedAt = mode == SalesSyncMode.On ? now.AddDays(-40) : null,
+    };
+
+    private static OffBroadcastOptions Options(string? min) => new() { MinClientVersion = min };
+
+    private async Task<(int Exit, string Output, string Error)> RunAsync(
+        SalesSync.OffBroadcastArgs args, string? min = OffBroadcastMin)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Database.IsSqlServer().Should().BeTrue();
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var exit = await SalesSync.RunAsync(db, args, Options(min), output, error, default);
+        return (exit, output.ToString(), error.ToString());
+    }
+
+    private async Task SetModeAsync(Guid licenseId, SalesSyncMode mode)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        await db.Licenses.Where(l => l.Id == licenseId)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.SalesSyncMode, mode));
+    }
+
+    private async Task<DateTimeOffset?> StampAsync(Guid licenseId)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await db.Licenses.AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => l.OffBroadcastSalesEnabledAt)
+            .SingleAsync();
+    }
+
+    private async Task<bool> GateAsync(Guid licenseId)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return await OffBroadcastGate.IsReadyAsync(db, licenseId, Options(OffBroadcastMin), default);
+    }
+
+    /// <summary>Kopyanın satırı: kimliği tam bir satırda geçmeli.</summary>
+    private static string Line(string output, Guid replicaId)
+    {
+        var lines = output.Split(Environment.NewLine).Where(l => l.Contains(replicaId.ToString())).ToList();
+        lines.Should().ContainSingle($"kopya {replicaId} tek satırda listelenmeli:{Environment.NewLine}{output}");
+        return lines[0];
+    }
+
+    /// <summary>
+    /// Veritabanındaki her kullanıcı tablosunun satır sayısı ve satır sağlama toplamı (<see cref="SalesSyncRelationalTests"/>
+    /// ile aynı). rowversion kolonları da toplama girer: bir UPDATE değeri aynı yazsa bile toplam değişir.
+    /// </summary>
+    private async Task<Dictionary<string, (long Rows, int Checksum)>> TableFingerprintsAsync()
+    {
+        await using var conn = new SqlConnection(_cs);
+        await conn.OpenAsync();
+        var tables = new List<string>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT name FROM sys.tables WHERE is_ms_shipped = 0 ORDER BY name";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) tables.Add(reader.GetString(0));
+        }
+
+        var result = new Dictionary<string, (long, int)>();
+        foreach (var table in tables)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT COUNT_BIG(*), ISNULL(CHECKSUM_AGG(BINARY_CHECKSUM(*)), 0) FROM [{table}]";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            result[table] = (reader.GetInt64(0), reader.GetInt32(1));
+        }
+        return result;
+    }
+
+    /// <summary>Okuyucusuz komut kancası: <c>when</c>'i tutan ilk komutun hemen öncesinde <c>before</c>'u bir kez
+    /// koşturur.</summary>
+    private sealed class BeforeNonQueryHook(Func<string, bool> when, Func<Task> before) : DbCommandInterceptor
+    {
+        public bool Ran { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (!Ran && when(command.CommandText))
+            {
+                Ran = true;
+                await before();
+            }
+            return result;
+        }
+    }
+}

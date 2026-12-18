@@ -29,15 +29,20 @@ namespace OrderDeck.LicenseServer.Tools;
 ///   Shipped olmayan dosyaların mod Off'taki sahibi bağlı etiketlerin sahibine göre (§4.10, §8.5, M19, §15-38); iptal
 ///   edilmemiş yayın dışı satış varken kabul bayrağı ister (plan 2026-12-18 D07). Gövdesi <c>SalesSync.Disable.cs</c>'te;
 ///   plan <see cref="SalesModeDisable"/>'da.</item>
+///   <item><c>off-broadcast status --license &lt;guid&gt;</c> ve <c>off-broadcast enable --license &lt;guid&gt; [--apply]</c>
+///   — yayın dışı satışın ("Ürün ekle") açılış damgası: son 14 günde görülmüş her kopya
+///   <c>OffBroadcast:MinClientVersion</c>'ı karşılayınca yazılır (plan 2026-12-18 D15). Gövdesi
+///   <c>SalesSync.OffBroadcast.cs</c>'te; kapı <see cref="OffBroadcastGate"/>'te.</item>
 /// </list>
 ///
 /// <para><b>Kuru koşu varsayılan.</b> Yazan alt komutlar <c>--apply</c> olmadan hiçbir şey yazmaz; yazılacak olanı
-/// basar. <c>status</c> hiç yazmaz; ona <c>--apply</c> vermek kullanım hatasıdır.</para>
+/// basar. <c>status</c> ve <c>off-broadcast status</c> hiç yazmaz; onlara <c>--apply</c> vermek kullanım hatasıdır.</para>
 ///
 /// <para>Çıkış kodları: 0 tamam (rapor, kuru koşu, yazıldı ya da yapılacak bir şey yok — ör. mod zaten açıkken
-/// <c>enable</c>, zaten kapalıyken <c>disable</c>); 1 eşzamanlı bir değişiklik kazandı, (<c>enable --apply</c>) mod
-/// kapısının bir koşulu tutmuyor ya da (<c>disable --apply</c>) iptal edilmemiş yayın dışı satış var ve
-/// <c>--accept-off-broadcast-loss</c> verilmedi, hiçbir şey yazılmadı; 2 kullanım,
+/// <c>enable</c>, zaten kapalıyken <c>disable</c>, damga zaten yazılıyken <c>off-broadcast enable</c>); 1 eşzamanlı bir
+/// değişiklik kazandı, (<c>enable --apply</c>) mod kapısının bir koşulu tutmuyor, (<c>disable --apply</c>) iptal
+/// edilmemiş yayın dışı satış var ve <c>--accept-off-broadcast-loss</c> verilmedi ya da (<c>off-broadcast enable
+/// --apply</c>) açılış koşulu tutmuyor, hiçbir şey yazılmadı; 2 kullanım,
 /// yapılandırma ya da bilinmeyen lisans, yayın, kopya veya kabul edilen dosya.</para>
 ///
 /// <para>Argümanlar katı (<see cref="GroupCustomers"/>, <see cref="SalesAudit"/> deseni): tanınmayan alt komut ya da
@@ -45,8 +50,9 @@ namespace OrderDeck.LicenseServer.Tools;
 /// eksik zorunlu seçenek → 2, yapılandırmaya ve veritabanına dokunmadan. Alt komutlara özgü kurallar kendi
 /// ayrıştırıcılarında.</para>
 ///
-/// Bağlantı dizesi ve <c>SalesSync</c> ayarları web host'unkiyle aynı kaynaktan (appsettings.json ve ortam
-/// değişkenleri: <c>ConnectionStrings:LicenseDb</c>, <c>SalesSync__MinClientVersion</c>). Çıktıda kişisel veri ve
+/// Bağlantı dizesi, <c>SalesSync</c> ve <c>OffBroadcast</c> ayarları web host'unkiyle aynı kaynaktan (appsettings.json ve
+/// ortam değişkenleri: <c>ConnectionStrings:LicenseDb</c>, <c>SalesSync__MinClientVersion</c>,
+/// <c>OffBroadcast__MinClientVersion</c>). Çıktıda kişisel veri ve
 /// makine adı YOK — yalnız sayılar, Id'ler, tutarlar ve zamanlar; GUID olmayan ham müşteri Id'si de basılmaz.
 ///
 /// <para><b>shipping set.</b> Kuru koşu varsayılan: şu anki satırı (sürüm, değerler, yazan), son 14 günde görülmüş
@@ -68,7 +74,9 @@ public static partial class SalesSync
         + "  sales-sync force-end --session <guid> [--apply]\n"
         + "  sales-sync adopt-orders --license <guid> --orders <guid,…> --replica <guid> [--apply]\n"
         + "  sales-sync enable --license <guid> [--accept-shipment <guid>]... [--apply]\n"
-        + "  sales-sync disable --license <guid> [--apply [--accept-off-broadcast-loss]]";
+        + "  sales-sync disable --license <guid> [--apply [--accept-off-broadcast-loss]]\n"
+        + "  sales-sync off-broadcast status --license <guid>\n"
+        + "  sales-sync off-broadcast enable --license <guid> [--apply]";
 
     /// <summary>Kopyaların bildirdiği değerlerin penceresi: mod kapısının "son 14 günde görülen" kopyaları (§4.10-2).</summary>
     public static readonly TimeSpan RecentWindow = SalesModeGate.RecentWindow;
@@ -104,6 +112,8 @@ public static partial class SalesSync
             return 2;
         }
         var salesSync = config.GetSection(SalesSyncOptions.Section).Get<SalesSyncOptions>() ?? new SalesSyncOptions();
+        var offBroadcastOptions =
+            config.GetSection(OffBroadcastOptions.Section).Get<OffBroadcastOptions>() ?? new OffBroadcastOptions();
 
         var options = new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(conn).Options;
         await using var db = new LicenseDbContext(options);
@@ -118,6 +128,7 @@ public static partial class SalesSync
             AdoptOrdersArgs adopt => await RunAsync(db, adopt, output, error, ct),
             EnableArgs enable => await RunAsync(db, enable, salesSync, output, error, ct),
             DisableArgs disable => await RunAsync(db, disable, output, error, ct),
+            OffBroadcastArgs offBroadcast => await RunAsync(db, offBroadcast, offBroadcastOptions, output, error, ct),
             _ => throw new InvalidOperationException($"Bilinmeyen alt komut: {parsed.GetType().Name}"),
         };
     }
@@ -198,6 +209,7 @@ public static partial class SalesSync
             "adopt-orders" => TryParseAdoptOrders(args, 2, out parsed),
             "enable" => TryParseEnable(args, 2, out parsed),
             "disable" => TryParseDisable(args, 2, out parsed),
+            "off-broadcast" => TryParseOffBroadcast(args, 2, out parsed),
             _ => false,
         };
     }

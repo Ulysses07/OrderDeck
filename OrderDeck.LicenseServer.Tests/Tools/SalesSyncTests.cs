@@ -6,7 +6,8 @@ namespace OrderDeck.LicenseServer.Tests.Tools;
 
 /// <summary>
 /// <c>sales-sync</c> CLI'nin argüman ayrıştırması — veritabanı istemez (spec 2026-10-13 §4.8, §4.10). Alt komutlar:
-/// <c>status</c>, <c>shipping set</c>, <c>force-end</c>, <c>adopt-orders</c>, <c>enable</c> ve <c>disable</c>. Kullanım hataları (tanınmayan alt
+/// <c>status</c>, <c>shipping set</c>, <c>force-end</c>, <c>adopt-orders</c>, <c>enable</c>, <c>disable</c> ve
+/// <c>off-broadcast status|enable</c>. Kullanım hataları (tanınmayan alt
 /// komut dahil) 2 döner ve yapılandırmaya/veritabanına HİÇ dokunmadan döner. Gövdeler gerçek SQL Server'da
 /// <see cref="SalesSyncRelationalTests"/>'te.
 /// </summary>
@@ -173,6 +174,32 @@ public sealed class SalesSyncTests
             new[] { "sales-sync", "disable", "--license", license, "--apply", "--accept-off-broadcast" },
             // Bayrak enable'da tanınmaz.
             new[] { "sales-sync", "enable", "--license", license, "--apply", "--accept-off-broadcast-loss" },
+
+            // ── off-broadcast (D15) ──
+            // İkinci kelime yok ya da bilinmiyor; ikinci kelime seçeneklerden önce gelir.
+            new[] { "sales-sync", "off-broadcast" },
+            new[] { "sales-sync", "off-broadcast", "--license", license },
+            new[] { "sales-sync", "off-broadcast", "open", "--license", license },
+            new[] { "sales-sync", "off-broadcast", "disable", "--license", license, "--apply" },
+            new[] { "sales-sync", "off-broadcast", "--license", license, "enable" },
+            new[] { "sales-sync", "enable", "off-broadcast", "--license", license },
+            // status: lisans eksik, değersiz, bozuk ya da iki kez; salt okunur olduğu için --apply tanınmaz.
+            new[] { "sales-sync", "off-broadcast", "status" },
+            new[] { "sales-sync", "off-broadcast", "status", "--license" },
+            new[] { "sales-sync", "off-broadcast", "status", "--license", "lisans-degil" },
+            new[] { "sales-sync", "off-broadcast", "status", "--license", license, "--license", license },
+            new[] { "sales-sync", "off-broadcast", "status", "--license", license, "--apply" },
+            new[] { "sales-sync", "off-broadcast", "status", "--license", license, "evet" },
+            // enable: lisans eksik ya da değer yerine seçenek, iki kez --apply, tanınmayan argüman.
+            new[] { "sales-sync", "off-broadcast", "enable" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--apply" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", "--apply" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", "lisans-degil", "--apply" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", license, "--license", license },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", license, "--apply", "--apply" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", license, "--aply" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", license, "evet" },
+            new[] { "sales-sync", "off-broadcast", "enable", "--license", license, "--apply", "--accept-off-broadcast-loss" },
         };
     }
 
@@ -335,6 +362,27 @@ public sealed class SalesSyncTests
             .Should().BeTrue();
 
         parsed.Should().Be(new SalesSync.DisableArgs(license, Apply: true, AcceptOffBroadcastLoss: true));
+    }
+
+    /// <summary><c>off-broadcast status</c> yalnız <c>--license</c> alır; <c>off-broadcast enable</c> kuru koşu
+    /// varsayılan, seçenek sırası ve GUID biçimi serbest (D15).</summary>
+    [Fact]
+    public void Off_broadcast_status_ve_enable_lisans_alir_kuru_kosu_varsayilan()
+    {
+        var license = Guid.NewGuid();
+
+        SalesSync.TryParseArgs(["sales-sync", "off-broadcast", "status", "--license", license.ToString("N")], out var status)
+            .Should().BeTrue();
+        status.Should().Be(new SalesSync.OffBroadcastArgs(license, Enable: false, Apply: false));
+
+        SalesSync.TryParseArgs(["sales-sync", "off-broadcast", "enable", "--license", license.ToString()], out var dry)
+            .Should().BeTrue();
+        dry.Should().Be(new SalesSync.OffBroadcastArgs(license, Enable: true, Apply: false));
+
+        SalesSync.TryParseArgs(
+                ["sales-sync", "off-broadcast", "enable", "--apply", "--license", license.ToString("N")], out var apply)
+            .Should().BeTrue();
+        apply.Should().Be(new SalesSync.OffBroadcastArgs(license, Enable: true, Apply: true));
     }
 
     /// <summary><c>--accept-shipment</c> tekrarlanabilir (her biri tek GUID, biçim serbest); tekrarlar ilk
