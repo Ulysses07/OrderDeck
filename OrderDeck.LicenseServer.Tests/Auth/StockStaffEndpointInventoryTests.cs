@@ -87,6 +87,17 @@ public class StockStaffEndpointInventoryTests
         "PanelStockController.CreateFullCount",
     ];
 
+    /// <summary>
+    /// Özgün 31 eylemin dışında geçici olarak açılan uçlar. Bölüm yetkisi planı (Y04): oturumun kendi bölüm
+    /// listesini okuduğu ortak GET, bölüm filtresi devreye girene (Y08) kadar stok rolüne bu işaretle açılır.
+    /// Yanıt yalnız arayanın kendi bağını ve seçimini taşır; müşteri, sipariş, ödeme ya da ciro bilgisi yok.
+    /// Y08 bu listeyi kaldırır; buraya stok kapsamını genişleten bir uç ekleme.
+    /// </summary>
+    private static readonly string[] TemporaryOpenEndpoints =
+    [
+        "PanelAccessController.Get",
+    ];
+
     private static string[] DiscoverOpenEndpoints() =>
         typeof(Program).Assembly.GetTypes()
             .Where(t =>
@@ -106,8 +117,9 @@ public class StockStaffEndpointInventoryTests
     [Fact]
     public void Stock_staff_reaches_exactly_the_catalog_endpoints()
     {
-        var open = DiscoverOpenEndpoints();
+        var open = DiscoverOpenEndpoints().Except(TemporaryOpenEndpoints, StringComparer.Ordinal).ToArray();
 
+        ExpectedOpenEndpoints.Should().HaveCount(31, "özgün stok kapsamı 31 eylemdir; geçici izinler ayrı sayılır");
         open.Should().BeEquivalentTo(
             ExpectedOpenEndpoints,
             "stok elemanına açık uç kümesi bilerek sabit tutuluyor. Bu test "
@@ -115,5 +127,14 @@ public class StockStaffEndpointInventoryTests
           + "sipariş, ödeme ve ciro bilgilerini göremez' kuralını ihlal "
           + "etmediğini doğrula ve ExpectedOpenEndpoints listesine ekle; "
           + "kaldırdıysan listeden çıkar");
+    }
+
+    [Fact]
+    public void Temporary_open_endpoints_are_separate_from_the_original_scope()
+    {
+        TemporaryOpenEndpoints.Should().NotIntersectWith(ExpectedOpenEndpoints,
+            "geçici izin özgün 31 eylemden birini tekrar saymamalı");
+        DiscoverOpenEndpoints().Should().Contain(TemporaryOpenEndpoints,
+            "geçici izin listede durup uçtan kalktıysa liste bayattır; ikisini birlikte kaldır");
     }
 }
