@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sales;
+using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
@@ -62,6 +63,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// mod Off'ta bugünkü <see cref="LabelService"/> çağrısı, mod On'da devredilmiş yayının etiketi komutla. DI
     /// yönlendiriciyi verir; verilmezse (testlerin çoğu) yalnız yerel düzenleyici.</summary>
     private readonly ILabelEditor _editor;
+
+    /// <summary>"Ürün ekle"nin yerel katalog kopyası (plan 2026-12-18 W06). DI verir; verilmezse düğme görünmez.</summary>
+    private readonly CatalogReplicaRepository? _catalog;
 
     /// <summary>Yedek çekmecesinde bir yedek onaylandı (Id) — kabuk, yedek kuyruktaysa ekrandaki kopyasını
     /// HEMEN günceller (çekmece açıkken de kuyruk görünüyor; kâğıt ise baskıdan hemen önce veritabanından
@@ -168,7 +172,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         IDrawerService? drawers = null,
         ShipmentRepository? shipments = null,
         ILabelEditor? editor = null,
-        ILogger<CustomerDetailViewModel>? log = null)
+        ILogger<CustomerDetailViewModel>? log = null,
+        CatalogReplicaRepository? catalog = null)
     {
         _customers = customers;
         _labels = labels;
@@ -180,6 +185,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         _shipments = shipments;
         _editor = editor ?? new LocalLabelEditor(labelService);
         _log = log;
+        _catalog = catalog;
 
         SelectedLabels.CollectionChanged += (_, _) =>
         {
@@ -239,6 +245,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
         RecipientPaysMessage = null;
         ShowPerson(card);
+        RefreshOffBroadcastSaleAvailability();
 
         if (!CheckBankScope()) return false;
         ReloadLabels();
@@ -581,6 +588,70 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     private bool CanCancelSelected() => SelectedLabels.Any(l => !l.IsCancelled) && CancelBlockedReason is null;
     private bool CanUncancelSelected() => SelectedLabels.Any(l => l.IsCancelled) && UncancelBlockedReason is null;
+
+    // ── "Ürün ekle": yayın dışı satış (plan 2026-12-18 W06; tasarım §6 "Masaüstü ekranları") ──────────────────
+    //
+    // Satırların yazıcısı sunucudur: mod Off'ta (ve yalnız yerel düzenleyicide) düğme hiç görünmez, toplu iptal bugünkü
+    // yerel yolla sürer. Mod On'da sunucu yayın dışı satışı henüz açmadıysa ya da kullanılamıyorsa düğme pasiftir,
+    // sebep araç ipucundadır. Çekmece yerel katalog kopyasında arar ve add-sale'ı yönlendiriciden gönderir. Masaüstü
+    // kartında iade düğmesi yok (PM kararı): iade yalnız panelde.
+
+    private const string OffBroadcastSaleAddedMessage =
+        "Yayın dışı satış eklendi. Etiket sağ paneldeki \"Yayın dışı\" listesinden basılır.";
+
+    /// <summary>"Ürün ekle" görünür mü: mod On ve katalog kopyası ile çekmece verilmiş.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(AddOffBroadcastSaleCommand))]
+    private bool _isAddOffBroadcastSaleVisible;
+
+    /// <summary>"Ürün ekle" pasifse sebebi (araç ipucu): sunucu yayın dışı satışı henüz açmadı ya da kullanılamıyor.
+    /// Görünmezken null.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(AddOffBroadcastSaleCommand))]
+    private string? _addOffBroadcastSaleBlockedReason;
+
+    /// <summary>Açık "Ürün ekle" çekmecesinin içeriği; kapalıyken null.</summary>
+    internal OffBroadcastSaleViewModel? OffBroadcastSale { get; private set; }
+
+    /// <summary>Kip ve hazır bilgisi yalnız bellekten ve yerel kipten okunur (ağa gitmez).</summary>
+    private void RefreshOffBroadcastSaleAvailability()
+    {
+        var reason = _editor.OffBroadcastSaleBlockedReason;
+        IsAddOffBroadcastSaleVisible = _catalog is not null && _drawers is not null
+            && reason != SalesCommandMessages.OffBroadcastSaleModeOff;
+        AddOffBroadcastSaleBlockedReason = IsAddOffBroadcastSaleVisible ? reason : null;
+    }
+
+    private bool CanAddOffBroadcastSale() =>
+        IsAddOffBroadcastSaleVisible && AddOffBroadcastSaleBlockedReason is null && _customerId is not null;
+
+    /// <summary>"Ürün ekle" çekmecesini açar. Satış yazılınca kartın etiket listesi yenilenir; çekmece kapanınca
+    /// düğmenin durumu yeniden okunur.</summary>
+    [RelayCommand(CanExecute = nameof(CanAddOffBroadcastSale))]
+    private async Task AddOffBroadcastSaleAsync()
+    {
+        // Kart açıkken kip ya da bağlantı değişmiş olabilir: tıklama anında yeniden oku.
+        RefreshOffBroadcastSaleAvailability();
+        if (!CanAddOffBroadcastSale() || _catalog is null || _drawers is null || _customerId is null) return;
+
+        _customerId = _customers.ResolveId(_customerId);
+        var sale = new OffBroadcastSaleViewModel(_customerId, _catalog, _editor, _log);
+        sale.LabelsAdded += (_, _) =>
+        {
+            ReloadLabels();
+            LabelsMessage = OffBroadcastSaleAddedMessage;
+        };
+        OffBroadcastSale = sale;
+        try
+        {
+            await ShowDrawerAsync("Ürün ekle", d => Views.Drawers.OffBroadcastSaleDrawer.Create(d, sale));
+        }
+        finally
+        {
+            if (ReferenceEquals(OffBroadcastSale, sale)) OffBroadcastSale = null;
+            RefreshOffBroadcastSaleAvailability();
+        }
+    }
 }
 
 /// <summary>UI row tipi — server BalanceTransactionDto'sundan map'lenir.</summary>

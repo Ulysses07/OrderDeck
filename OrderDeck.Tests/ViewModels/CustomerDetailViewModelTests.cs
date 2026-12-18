@@ -890,6 +890,67 @@ public class CustomerDetailViewModelTests
         row.KindLabel.Should().Be(expected);
     }
 
+    // ─── "Ürün ekle" (yayın dışı satış; plan 2026-12-18 W06) ─────────────────
+
+    [Fact]
+    public async Task UrunEkle_ModOffGizli()
+    {
+        using var bed = new OrderDeck.Tests.Sync.SalesEditTestBed();
+        var customer = bed.SaleCustomer().ToString("N");
+        var drawers = new Mock<IDrawerService>(MockBehavior.Strict);
+        var balanceApi = new LicenseApiClient(
+            new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") }, new LicenseTokenStore());
+        var clock = new Mock<IClock>();
+        clock.Setup(c => c.UnixNow()).Returns(2_000L);
+
+        CustomerDetailViewModel Card(bool routed = true)
+        {
+            var vm = new CustomerDetailViewModel(bed.Customers, bed.LabelRepo, bed.Labels,
+                new GiveawayRepository(bed.Db), new StreamSessionService(bed.Sessions, clock.Object), balanceApi,
+                drawers.Object, editor: routed ? bed.Router : null, catalog: new CatalogReplicaRepository(bed.Db));
+            vm.Load(customer).Should().BeTrue();
+            return vm;
+        }
+
+        // Mod Off: satışın yazıcısı sunucu değil, düğme hiç görünmez (yerel düzenleyici de böyle).
+        bed.ModeOff();
+        bed.Server.OffBroadcastReady = true;
+        var off = Card();
+        off.IsAddOffBroadcastSaleVisible.Should().BeFalse();
+        off.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse();
+        await off.AddOffBroadcastSaleCommand.ExecuteAsync(null);
+        Card(routed: false).IsAddOffBroadcastSaleVisible.Should().BeFalse();
+
+        // Mod On, sunucu henüz açmadı: görünür, pasif, sebep araç ipucunda.
+        bed.ModeOn();
+        bed.Server.OffBroadcastReady = false;
+        var notReady = Card();
+        notReady.IsAddOffBroadcastSaleVisible.Should().BeTrue();
+        notReady.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse();
+        notReady.AddOffBroadcastSaleBlockedReason.Should()
+            .Be("Yayın dışı satış henüz açılmadı; bütün bilgisayarların güncellenmesi bekleniyor.");
+        await notReady.AddOffBroadcastSaleCommand.ExecuteAsync(null);
+
+        // Çevrimdışı: pasif, sebebiyle.
+        bed.Server.OffBroadcastReady = true;
+        bed.Online = false;
+        var offline = Card();
+        offline.IsAddOffBroadcastSaleVisible.Should().BeTrue();
+        offline.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse();
+        offline.AddOffBroadcastSaleBlockedReason.Should().Be("Bu değişiklik için sunucu bağlantısı gerekli");
+
+        // Hazır: etkin.
+        bed.Online = true;
+        var ready = Card();
+        ready.IsAddOffBroadcastSaleVisible.Should().BeTrue();
+        ready.AddOffBroadcastSaleBlockedReason.Should().BeNull();
+        ready.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeTrue();
+
+        drawers.Verify(d => d.ShowAsync(It.IsAny<string>(), It.IsAny<Func<Drawer, object>>()), Times.Never);
+        bed.Server.CommandCalls.Should().BeEmpty();
+        bed.HttpCount.Should().Be(0);
+    }
+
     /// <summary>Tüm balance HTTP istekleri için sessiz 404 — VM'in
     /// fire-and-forget balance fetch'i test akışını etkilemesin.</summary>
     private sealed class StubHandler : HttpMessageHandler

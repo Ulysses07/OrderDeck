@@ -43,6 +43,10 @@ public sealed class StreamSessionService
 
     public StreamSession? GetActive() => _repo.GetActive();
 
+    /// <summary>Kimliği verilen oturum (yerel ya da akıştan inmiş); yoksa null. "Basılmamış yayın dışı etiketler"
+    /// listesi satırın gününü (<see cref="StreamSession.OffBroadcastDay"/>) buradan okur (plan 2026-12-18 W04).</summary>
+    public StreamSession? GetById(string id) => _repo.GetById(id);
+
     /// <summary>Bu bilgisayarın bitmiş ama sunucuya henüz devredilmemiş bir yayını var mı (spec 2026-10-13 §5.2, §5.7
     /// "Yayın sunucuya devrediliyor…").</summary>
     public bool HasPendingHandover() => _repo.HasPendingHandover();

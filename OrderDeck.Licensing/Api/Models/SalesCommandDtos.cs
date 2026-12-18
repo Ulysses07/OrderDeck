@@ -21,6 +21,9 @@ public static class SalesCommandKinds
     public const string AttachShipment = "attach-shipment";
     public const string ShipmentDecision = "shipment-decision";
     public const string ForceEnd = "force-end";
+
+    /// <summary>Yayın dışı satış (plan 2026-12-18 D04–D06): sunucu satırları günün yayın dışı oturumuna yazar.</summary>
+    public const string AddSale = "add-sale";
 }
 
 /// <summary>Bir siparişin istemcinin gördüğü sürümü (<c>Orders.SyncVersion</c>, telde <c>Version</c>).</summary>
@@ -107,6 +110,26 @@ public sealed record SalesAddBackupPayload(
 {
     [JsonIgnore]
     public override string Kind => SalesCommandKinds.AddBackup;
+}
+
+/// <summary><c>add-sale</c>'in bir satırı (<c>AddSaleCommandHandler.Item</c>). <paramref name="NewOrderId"/> istemcide
+/// niyet başına bir kez üretilir; yeniden denemede aynen gider. 0 TL yalnız <paramref name="ZeroPriceConfirmed"/> ile
+/// geçer.</summary>
+public sealed record SalesAddSaleItem(
+    Guid NewOrderId,
+    Guid ProductId,
+    Guid? ProductVariantId,
+    decimal Price,
+    bool ZeroPriceConfirmed);
+
+/// <summary><c>add-sale</c>: <c>{customerId, items [{newOrderId, productId, productVariantId, price,
+/// zeroPriceConfirmed}]}</c> (<c>AddSaleCommandHandler.Payload</c>, plan 2026-12-18 D04). Müşteri ham kimliktir (asıl
+/// kayda sunucu uygulama anında çözer); satırlar verildiği sırada. <c>expected</c> boş: komut var olan satırı
+/// yazmaz.</summary>
+public sealed record SalesAddSalePayload(string CustomerId, IReadOnlyList<SalesAddSaleItem> Items) : SalesCommandPayload
+{
+    [JsonIgnore]
+    public override string Kind => SalesCommandKinds.AddSale;
 }
 
 /// <summary><c>mark-printed</c>'in bir öğesi: sipariş ve kâğıttaki sırası (1'den).</summary>
@@ -229,6 +252,14 @@ public static class SalesCommandProblemCodes
     public const string HandingOver = "handing-over";
     public const string OwnerActive = "owner-active";
     public const string TooManyCandidates = "too-many-candidates";
+
+    // 409, yalnız add-sale (plan 2026-12-18 D05, D06)
+    public const string OffBroadcastNotReady = "off-broadcast-not-ready";
+    public const string ProductUnavailable = "product-unavailable";
+    public const string CustomerUnavailable = "customer-unavailable";
+
+    // 409, set-code-price: yayın dışı satışta kod fiyatı birliği yok (plan 2026-12-18 D09)
+    public const string OffBroadcastPrice = "off-broadcast-price";
 
     // 400 — istemci hatası
     public const string InvalidEnvelope = "invalid-envelope";

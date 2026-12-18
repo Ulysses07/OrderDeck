@@ -1235,6 +1235,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// </summary>
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(ResyncCustomersCommand))]
+    [NotifyCanExecuteChangedFor(nameof(OpenOffBroadcastLabelsCommand))]   // W04: canlı yayında yalnız sayaç
     private bool _isStreamActive;
     [ObservableProperty] private bool _isGiveawayActive;
     [ObservableProperty] private bool _canStartGiveaway;
@@ -1456,6 +1457,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         UpdateGiveawayCanStart();
         ReloadQueueFromActiveSession();
         RefreshPrintedLabels();
+        RefreshOffBroadcastLabels();   // W04: "Yayın dışı (N)" açılışta önceki eşitlemenin indirdiklerini sayar
 
         // Kuyruk her değiştiğinde (ekleme, silme, iptal, yazdırma) hero
         // sayaçları tazelenir — tek yerden, çağrı noktalarını serpiştirmeden.
@@ -1775,6 +1777,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         FixPrintedPriceCommand.NotifyCanExecuteChanged();
         ReprintPrintedCommand.NotifyCanExecuteChanged();
         CancelPrintedCommand.NotifyCanExecuteChanged();
+        OpenOffBroadcastLabelsCommand.NotifyCanExecuteChanged();
     }
 
     private void OnIntakeSubmissionsSynced(object? sender, int count)
@@ -1896,6 +1899,10 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         UpdateStreamStatusLabel();
         UpdateGiveawayCanStart();
         ReloadQueueFromActiveSession();
+        // W04: yayın dışı listesi yalnız yayın dışında açılır; çekmeceler kipsiz olduğu için açıkken yayın başlarsa
+        // kapanır. Kuyruk yeni yayından yüklendi: listeden alınmış satırlar kuyruktan çıktı.
+        OffBroadcastLabels?.RequestClose();
+        RefreshOffBroadcastLabels();
         ShowActiveSessionInPrintedTab();
         ForgetStreamPrice();
 
@@ -2418,6 +2425,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         for (var i = SelectedQueueItems.Count - 1; i >= 0; i--)
             if (asked.Contains(SelectedQueueItems[i].Id)) SelectedQueueItems.RemoveAt(i);
         AfterLabelsCancelled();
+        RefreshOffBroadcastLabels();   // W04: kuyruktan çıkarılan (iptal edilen) yayın dışı satır sayaçtan düşer
         var notes = result.NoticeTexts.ToList();
         if (result.ProblemText is { } problem) notes.Insert(0, problem);
         if (notes.Count > 0) ShowSalesNotice([], notes);
@@ -2625,6 +2633,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         SelectedQueueItems.Clear();
         // Basılan etiketler "Basılanlar"a düştü (yeni basış grubu en üstte).
         RefreshPrintedLabels();
+        // W04: basılan yayın dışı satır (komut yanıtıyla yazıldı) sayaçtan ve listeden düşer.
+        RefreshOffBroadcastLabels();
         return true;
     }
 
@@ -3157,6 +3167,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         {
             RefreshPrintedLabels();
             AfterLabelsCancelled();
+            // W04/W06: kartın yayın dışı satışı ve iptali komut yanıtıyla yerele yazılır; akış turu onları değişmemiş
+            // bulur, SalesChanged yükselmez. "Yayın dışı (N)" burada tazelenir.
+            RefreshOffBroadcastLabels();
         }
     }
 

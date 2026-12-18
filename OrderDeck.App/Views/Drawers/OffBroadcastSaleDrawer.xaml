@@ -1,0 +1,143 @@
+<UserControl x:Class="OrderDeck.App.Views.Drawers.OffBroadcastSaleDrawer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Language="tr-TR">
+    <!-- "Ürün ekle" (plan 2026-12-18 W06): müşteri kartından yayın dışı satış. Arama yerel katalog
+         kopyasında (SK kodu, ad, tam barkod); sonuca tıklamak satır ekler. Satırda eksenli üründe beden,
+         fiyat (katalog fiyatı gelir, değiştirilebilir) ve 0 TL'de açık onay. Hata ve "Tekrar dene" satır
+         içinde; pop-up yok. Kayıt sürerken form kilitli ve çekmece kapanmaz. -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False" IsTabStop="False">
+            <StackPanel Margin="{StaticResource OD.Pad.4}">
+                <TextBlock Text="Satış bugünün yayın dışı oturumuna yazılır. Etiket sağ paneldeki &quot;Yayın dışı&quot; listesinden basılır."
+                           TextWrapping="Wrap" Style="{StaticResource OD.Text.Hint}"/>
+
+                <TextBlock Text="ÜRÜN ARA" Style="{StaticResource OD.Text.Micro}"
+                           Margin="{StaticResource OD.Pad.Top4}"/>
+                <TextBox x:Name="SearchBox" Style="{StaticResource OD.TextBox}"
+                         Margin="{StaticResource OD.Pad.Top3}"
+                         AutomationProperties.Name="Ürün ara: SK kodu, ürün adı ya da barkod"
+                         IsEnabled="{Binding CanEdit}"
+                         Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"/>
+                <TextBlock Text="SK kodu, ürün adı ya da barkod" Style="{StaticResource OD.Text.Hint}"/>
+                <TextBlock Text="Ürün bulunamadı." Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding NoResults, Converter={StaticResource BoolToVisibleConverter}}"/>
+
+                <ItemsControl ItemsSource="{Binding Results}" Focusable="False" IsTabStop="False">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Button Style="{StaticResource OD.Button.Secondary}"
+                                    Margin="{StaticResource OD.Pad.Top3}"
+                                    HorizontalContentAlignment="Stretch"
+                                    Command="{Binding DataContext.AddCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                    CommandParameter="{Binding}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding Code}" Style="{StaticResource OD.Text.Mono}"
+                                               VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Name}" Margin="8,0,8,0"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Grid.Column="2" Text="{Binding PriceText}" Style="{StaticResource OD.Text.Mono}"
+                                               VerticalAlignment="Center"/>
+                                </Grid>
+                            </Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock Text="EKLENECEK ÜRÜNLER" Style="{StaticResource OD.Text.Micro}"
+                           Margin="{StaticResource OD.Pad.Top5}"
+                           Visibility="{Binding HasLines, Converter={StaticResource BoolToVisibleConverter}}"/>
+
+                <ItemsControl ItemsSource="{Binding Lines}" Focusable="False" IsTabStop="False"
+                              IsEnabled="{Binding CanEdit}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="{StaticResource OD.Brush.Surface2}"
+                                    BorderBrush="{StaticResource OD.Brush.Border}" BorderThickness="1"
+                                    CornerRadius="{StaticResource OD.Radius.Md}"
+                                    Padding="{StaticResource OD.Pad.3}" Margin="{StaticResource OD.Pad.Top3}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding Code}" Style="{StaticResource OD.Text.Mono}"
+                                                   VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Margin="8,0,8,0" FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                        <Button Grid.Column="2" Content="Kaldır" Style="{StaticResource OD.Button.Ghost}"
+                                                AutomationProperties.Name="Satırı kaldır"
+                                                Command="{Binding DataContext.RemoveLineCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}"/>
+                                    </Grid>
+
+                                    <StackPanel Visibility="{Binding HasAxis, Converter={StaticResource BoolToVisibleConverter}}">
+                                        <TextBlock Text="{Binding AxisName}" Style="{StaticResource OD.Text.Micro}"
+                                                   Margin="{StaticResource OD.Pad.Top3}"/>
+                                        <ComboBox Style="{StaticResource OD.ComboBox}"
+                                                  ItemContainerStyle="{StaticResource OD.ComboBoxItem}"
+                                                  Margin="{StaticResource OD.Pad.Top3}"
+                                                  AutomationProperties.Name="{Binding AxisName}"
+                                                  ItemsSource="{Binding Variants}" DisplayMemberPath="Text"
+                                                  SelectedItem="{Binding SelectedVariant, Mode=TwoWay}"/>
+                                    </StackPanel>
+
+                                    <TextBlock Text="FİYAT (TL)" Style="{StaticResource OD.Text.Micro}"
+                                               Margin="{StaticResource OD.Pad.Top3}"/>
+                                    <TextBox Style="{StaticResource OD.TextBox}" Margin="{StaticResource OD.Pad.Top3}"
+                                             AutomationProperties.Name="Fiyat"
+                                             Text="{Binding PriceText, UpdateSourceTrigger=PropertyChanged}"/>
+                                    <CheckBox Style="{StaticResource OD.CheckBox}" Margin="{StaticResource OD.Pad.Top3}"
+                                              Content="0 TL'ye satışı onaylıyorum"
+                                              IsChecked="{Binding ZeroPriceConfirmed, Mode=TwoWay}"
+                                              Visibility="{Binding IsZeroPrice, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                    <TextBlock Text="{Binding Problem}" Style="{StaticResource OD.Text.Hint}"
+                                               Foreground="{StaticResource OD.Brush.Accent}" TextWrapping="Wrap"
+                                               Visibility="{Binding Problem, Converter={StaticResource NullToCollapsedConverter}}"/>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Background="{StaticResource OD.Brush.Surface2}"
+                BorderBrush="{StaticResource OD.Brush.BorderStrong}" BorderThickness="0,1,0,0"
+                Padding="{StaticResource OD.Pad.4}">
+            <StackPanel>
+                <TextBlock Text="{Binding Error}" Style="{StaticResource OD.Text.Hint}"
+                           Foreground="{StaticResource OD.Brush.Accent}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Assertive"
+                           Visibility="{Binding Error, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <TextBlock Text="{Binding Info}" Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding Info, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <TextBlock Text="Kaydediliyor…" Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsSaving, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <Button Content="Tekrar dene" Style="{StaticResource OD.Button.Secondary}"
+                        Margin="{StaticResource OD.Pad.Top3}"
+                        Command="{Binding RetryCommand}"
+                        Visibility="{Binding HasUnresolved, Converter={StaticResource BoolToVisibleConverter}}"/>
+                <Button Content="{Binding SaveLabel}" Style="{StaticResource OD.Button.Primary}"
+                        Margin="{StaticResource OD.Pad.Top3}"
+                        Command="{Binding SaveCommand}"/>
+                <Button Content="Kapat" HorizontalContentAlignment="Center" Margin="{StaticResource OD.Pad.Top3}"
+                        Style="{StaticResource OD.Button.Ghost}" Click="Close_OnClick"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

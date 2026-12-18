@@ -116,6 +116,10 @@ public class MainShellViewCompositionTests
             search.ShowAsync("Etiket İptali", d => CancelLabelDrawer.Create(d));
             Assert.IsType<CancelLabelDrawer>(search.Top!.Content);
 
+            // Detay kartının "Ürün ekle" çekmecesi (yayın dışı satış, plan 2026-12-18 W06).
+            search.ShowAsync("Ürün ekle", d => OffBroadcastSaleDrawer.Create(d, BuildOffBroadcastSaleViewModel()));
+            Assert.IsType<OffBroadcastSaleDrawer>(search.Top!.Content);
+
             // Bakiye çekmecesi ayrı yığında: detay zincirinin kardeşi, aynı
             // anda ikisi birden açılmıyor.
             var balance = new DrawerStack();
@@ -257,6 +261,20 @@ public class MainShellViewCompositionTests
             new GiveawayRepository(db),
             new StreamSessionService(sessions, clock),
             BuildLicenseApi());
+    }
+
+    /// <summary>"Ürün ekle": yerel düzenleyiciyle (gönderim bu testte yok), boş katalog kopyası.</summary>
+    private static OffBroadcastSaleViewModel BuildOffBroadcastSaleViewModel()
+    {
+        var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var customers = new CustomerRepository(db);
+        var sessions = new SessionRepository(db);
+        var labels = new LabelRepository(db);
+        var clock = new SystemClock();
+        var service = new LabelService(labels, new CustomerService(customers, sessions, labels, clock), db, clock);
+        return new OffBroadcastSaleViewModel("c1", new CatalogReplicaRepository(db),
+            new OrderDeck.App.Services.Sales.LocalLabelEditor(service));
     }
 
     /// <summary>Yedek devri çekmecesi: iptal edilen ana etiket + iki yedek.

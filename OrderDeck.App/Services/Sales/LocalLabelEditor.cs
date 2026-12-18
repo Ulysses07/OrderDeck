@@ -79,4 +79,11 @@ public sealed class LocalLabelEditor(LabelService labels, ShipmentService? shipm
         SalesBackupRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default) =>
         Task.FromResult(SalesBackupResult.Added(labels.AddBackup(
             request.ParentLabelId, request.Platform, request.Username, request.DisplayName, request.MessageText)));
+
+    /// <summary>Yayın dışı satışın yazıcısı sunucudur (plan 2026-12-18 W05): yerel düzenleyicide hiç yapılmaz.</summary>
+    public string? OffBroadcastSaleBlockedReason => SalesCommandMessages.OffBroadcastSaleModeOff;
+
+    public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
+        SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default) =>
+        Task.FromResult(SalesOffBroadcastSaleResult.Failed(SalesCommandMessages.OffBroadcastSaleModeOff));
 }

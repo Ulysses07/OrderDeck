@@ -22,6 +22,8 @@ public static class SalesFeedItemKind
 /// devir anı yazılır (sunucunun onarım işi §4.9-d ile aynı kural).</param>
 /// <param name="OwnerMachineName">Yayını açan bilgisayarın adı.</param>
 /// <param name="ReleasedAt">Devir anı; akışta ve yan listede dolu (akış yalnız devredilmiş yayını verir).</param>
+/// <param name="OffBroadcastDay">Günlük yayın dışı oturumun İstanbul günü, <c>yyyy-MM-dd</c> (plan 2026-12-18 W01);
+/// yayın oturumunda ve alanı göndermeyen sunucuda boş.</param>
 public sealed record SalesFeedSession(
     string Id,
     string? Title,
@@ -30,7 +32,8 @@ public sealed record SalesFeedSession(
     IReadOnlyList<string> Platforms,
     string? Notes,
     string? OwnerMachineName,
-    long? ReleasedAt);
+    long? ReleasedAt,
+    string? OffBroadcastDay = null);
 
 /// <summary>Sipariş (etiket): sunucu satırının yerelde tutulan alanları.</summary>
 /// <param name="SessionId">Akış SessionId'si boş siparişi vermez (yerelde NOT NULL FK); boşsa öğe uygulanamaz.</param>
