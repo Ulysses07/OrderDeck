@@ -97,6 +97,10 @@ public static class SalesCommandMessages
     public const string OffBroadcastCustomerUnavailable =
         "Müşteri sunucuda bulunamadı; müşteri eşitlenince yeniden dene.";
 
+    /// <summary>"Fiyatı düzelt" yayın dışı satışta kapalı (plan 2026-12-18 W07; sunucuda 409 <c>off-broadcast-price</c>,
+    /// D09): o oturumda "bir kodun tek fiyatı" kuralı (DM5) yok, her satış ayrı anlaşmadır.</summary>
+    public const string OffBroadcastPrice = "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.";
+
     /// <summary>Ayar ekranının lisans geneli kargo yazımı 409 <c>stale</c> aldı (§4.8, W3-03): önbellek ve form sunucunun
     /// güncel satırını gösterir.</summary>
     public const string ShippingSettingsStale =

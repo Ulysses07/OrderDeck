@@ -258,6 +258,9 @@ public static class SalesCommandProblemCodes
     public const string ProductUnavailable = "product-unavailable";
     public const string CustomerUnavailable = "customer-unavailable";
 
+    // 409, set-code-price: yayın dışı satışta kod fiyatı birliği yok (plan 2026-12-18 D09)
+    public const string OffBroadcastPrice = "off-broadcast-price";
+
     // 400 — istemci hatası
     public const string InvalidEnvelope = "invalid-envelope";
     public const string InvalidCommand = "invalid-command";

@@ -927,6 +927,16 @@ public sealed class SalesEditRouter : ILabelEditor
             || decisions.All(d => d.Route == SalesEditRoute.Local))
             return Task.FromResult(SalesCodePriceResult.AllLocal(writeLocal(request.LabelIds)));
 
+        // Yayın dışı satış (plan 2026-12-18 W07): komutlar kurulmadan ve hiçbir şey yazılmadan ret — karışık seçimin
+        // yerel parçası da yazılmaz. Sebep kalıcıdır, bağlantıdan önce söylenir. Yayın dışı oturum hep sunucu
+        // otoritelidir: mod Off'ta yerelde yoktur, yalnız yerel etiketli seçim ona değmez.
+        if (TouchesOffBroadcast(request.SessionId, decisions))
+        {
+            _log.LogInformation("Fiyat düzeltmesi: seçimde yayın dışı satış var; {Count} etiketlik plan yazılmadı",
+                decisions.Count);
+            return Task.FromResult(SalesCodePriceResult.Refused(SalesCommandMessages.OffBroadcastPrice));
+        }
+
         // Plan tek pakettir: kapalı ya da bağlantısız etiket varsa hiçbir şey yazılmaz.
         if (decisions.FirstOrDefault(d => d.Route is SalesEditRoute.Blocked or SalesEditRoute.Unavailable) is { } refused)
         {
@@ -935,6 +945,16 @@ public sealed class SalesEditRouter : ILabelEditor
         }
         return CorrectCodePricesModeOnAsync(request, decisions, writeLocal, ct);
     }
+
+    /// <summary>
+    /// Düzeltmenin yayını ya da yazacağı etiketlerden birinin yayını yayın dışı gün mü (oturumun
+    /// <c>OffBroadcastDay</c>'i dolu; W01). Yayın dışı oturumda "bir kodun tek fiyatı" kuralı (DM5) yok, her satış ayrı
+    /// anlaşmadır: düzeltme iptal edip yeniden eklemektir (plan 2026-12-18 "Küresel kısıtlar", sunucuda D09).
+    /// </summary>
+    private bool TouchesOffBroadcast(string sessionId, IReadOnlyList<SalesEditDecision> decisions) =>
+        decisions.Select(d => d.SessionId).OfType<string>().Append(sessionId)
+            .Distinct(StringComparer.Ordinal)
+            .Any(id => _sessions.GetById(id)?.OffBroadcastDay is not null);
 
     /// <summary>
     /// Mod On: önce yerel parça (canlı yayın ve kapılı kendi yayını) TEK yerel yazımda, bugünkü paketle — çakışması
@@ -993,8 +1013,8 @@ public sealed class SalesEditRouter : ILabelEditor
                 _log.LogInformation(
                     "Fiyat düzeltmesi: set-code-price {CommandId} uygulanmadı ({Status}); {Local} yerel, {Changed} komutla yazılmıştı",
                     outcome.Intent.CommandId, outcome.Status, local?.Corrected.Count ?? 0, changed.Count);
-                return new SalesCodePriceResult(local, true, changed, outcome.Message ?? SalesCommandMessages.Failed,
-                    outcome.Status, rows.ToList());
+                return new SalesCodePriceResult(local, true, changed, CodePriceProblem(outcome), outcome.Status,
+                    rows.ToList());
             }
             changed.AddRange((outcome.Result?.Changed ?? []).Select(id => id.ToString("N")));
         }
@@ -1003,6 +1023,13 @@ public sealed class SalesEditRouter : ILabelEditor
             local?.Corrected.Count ?? 0, commands.Count, changed.Count);
         return new SalesCodePriceResult(local, serverIds.Count > 0, changed, null, null, rows.ToList());
     }
+
+    /// <summary>409 <c>off-broadcast-price</c> (plan 2026-12-18 D09; yerel ayna günü henüz bilmiyordu) istemcinin kendi
+    /// denetimiyle aynı metni alır; öbürleri istemcinin metniyle.</summary>
+    private static string CodePriceProblem(SalesCommandOutcome outcome) =>
+        outcome.Problem?.Code == SalesCommandProblemCodes.OffBroadcastPrice
+            ? SalesCommandMessages.OffBroadcastPrice
+            : outcome.Message ?? SalesCommandMessages.Failed;
 
     /// <summary>
     /// Sunucu etiketlerinin komutları: plan ve yayın başına bir <c>set-code-price</c>. Düzeltmenin yayınında kodlu plan

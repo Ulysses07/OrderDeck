@@ -701,4 +701,79 @@ public sealed class SalesEditRouterTests : IDisposable
         again.Error.Should().BeNull();
         _bed.Server.CommandCalls[^1].Command.CommandId.Should().NotBe(first!.Value, "reddedilen niyet saklanmaz");
     }
+
+    // ── yayın dışı satışta fiyat düzeltme kapalı (plan 2026-12-18 W07) ────
+
+    /// <summary>"Fiyatı düzelt"in onayı, PriceCorrectionViewModel'in kurduğu istekle: seçimin bütün kodları işaretli;
+    /// yerel yazım bugünkü <see cref="LabelService.CorrectPrices"/> (her çağrı <paramref name="writes"/>'a sayılır).</summary>
+    private Task<SalesCodePriceResult> CorrectCodePricesAsync(
+        string sessionId, IReadOnlyCollection<string> selection, decimal newPrice, List<string>? writes = null)
+    {
+        var plans = _bed.Labels.PlanCodeCorrection(sessionId, selection);
+        var ids = plans.SelectMany(p => p.Plan.Correctable.Concat(p.Plan.Shipped).Concat(p.Plan.Elsewhere))
+            .Select(l => l.Id).Distinct(StringComparer.Ordinal).ToList();
+        return _bed.Router.CorrectCodePricesAsync(
+            new SalesCodePriceRequest(sessionId, plans, selection.ToHashSet(StringComparer.Ordinal), ids, newPrice, null),
+            local =>
+            {
+                writes?.AddRange(local);
+                return _bed.Labels.CorrectPrices(local, newPrice);
+            });
+    }
+
+    [Fact]
+    public async Task FiyatDuzelt_YayinDisiEtikette_Pasif()
+    {
+        const string reason = "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.";
+        SalesCommandMessages.OffBroadcastPrice.Should().Be(reason);
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = true;
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        var sale = await _bed.Router.AddOffBroadcastSaleAsync(SaleRequest(customer, shirt, xl, mug));
+        var offBroadcast = sale.Added[0];
+        offBroadcast.Price.Should().Be(450m);
+        // Kuyrukta canlı yayının etiketiyle birlikte seçildi: kalıntı kuyruk gibi "başka yayından seçilen" olarak plana girer.
+        var live = _bed.LocalSession(ended: false);
+        var liveLabel = _bed.LocalLabel(live, N(customer), 300m, printed: false);
+        var calls = _bed.Server.CommandCalls.Count;
+        var writes = new List<string>();
+
+        var mixed = await CorrectCodePricesAsync(live, [liveLabel, offBroadcast.Id], 500m, writes);
+
+        mixed.Problem.Should().Be(reason);
+        mixed.Local.Should().BeNull();
+        mixed.Commanded.Should().BeFalse();
+        mixed.CommandChanged.Should().BeEmpty();
+        writes.Should().BeEmpty("plan tek pakettir: canlı yayının etiketi de yazılmaz");
+        _bed.Server.CommandCalls.Should().HaveCount(calls, "set-code-price gönderilmez");
+        _bed.Local(liveLabel).Price.Should().Be(300m);
+        _bed.Local(offBroadcast.Id).Price.Should().Be(450m);
+        _bed.Server.Order(Guid.Parse(offBroadcast.Id))!.Row.Price.Should().Be(450m);
+
+        // Yalnız yayın dışı etiket, kendi oturumunda; çevrimdışıyken de sebep aynı (bağlantı gelince de geçmez).
+        var alone = await CorrectCodePricesAsync(offBroadcast.SessionId, [offBroadcast.Id], 500m, writes);
+        alone.Problem.Should().Be(reason);
+        _bed.Online = false;
+        var offline = await CorrectCodePricesAsync(offBroadcast.SessionId, [offBroadcast.Id], 500m, writes);
+        offline.Problem.Should().Be(reason);
+        _bed.Online = true;
+        writes.Should().BeEmpty();
+        _bed.Server.CommandCalls.Should().HaveCount(calls);
+        _bed.Local(offBroadcast.Id).Price.Should().Be(450m);
+
+        // Yerel ayna günü bilmezken sunucunun reddi (409 off-broadcast-price, D09) aynı metinle gösterilir.
+        var session = _bed.RemoteSession();
+        var order = _bed.RemoteOrder(session, customer);
+        await _bed.PullAsync();
+        _bed.Server.EnqueueProblem(FakeSalesServer.Commands, 409, "off-broadcast-price",
+            new Dictionary<string, object?> { ["orderIds"] = new[] { order } });
+
+        var rejected = await CorrectCodePricesAsync(N(session), [N(order)], 175m);
+
+        _bed.Server.CommandCalls[^1].Command.Kind.Should().Be("set-code-price");
+        rejected.Problem.Should().Be(reason);
+        rejected.CommandChanged.Should().BeEmpty();
+        _bed.Local(order).Price.Should().Be(150m);
+        _bed.Server.Order(order)!.Row.Price.Should().Be(150m);
+    }
 }
