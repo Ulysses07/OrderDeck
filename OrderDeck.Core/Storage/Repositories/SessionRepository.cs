@@ -238,12 +238,14 @@ public sealed class SessionRepository
     /// (Authority = 'local') en yeni oturum. Authority koşulu savunma katmanıdır (§5.9): uzak oturum
     /// hiçbir zaman EndedAt NULL olarak inmez, başka bilgisayarın canlı yayını ayrı tabloda durur
     /// (RemoteLiveSession, M5). 'server' bir satır yine de "aktif" sayılsaydı sohbet etiketi o
-    /// oturuma yazılmaya çalışılır, 049'un ABORT tetikleyicisi canlı yolu kırardı.</summary>
+    /// oturuma yazılmaya çalışılır, 049'un ABORT tetikleyicisi canlı yolu kırardı. Sunucunun günlük yayın dışı
+    /// oturumu (<c>OffBroadcastDay</c> dolu, plan 2026-12-18 W02) aynı nedenle hiçbir hâlde canlı yayın sayılmaz.</summary>
     public StreamSession? GetActive(DbWrite? write = null)
     {
         var row = _factory.QueryFirstOrDefault<Row>(write,
             $"SELECT {Columns} " +
-            "FROM StreamSession WHERE EndedAt IS NULL AND Authority = 'local' ORDER BY StartedAt DESC LIMIT 1");
+            "FROM StreamSession WHERE EndedAt IS NULL AND Authority = 'local' AND OffBroadcastDay IS NULL " +
+            "ORDER BY StartedAt DESC LIMIT 1");
         return row is null ? null : Map(row);
     }
 
@@ -256,26 +258,30 @@ public sealed class SessionRepository
         return row is null ? null : Map(row);
     }
 
-    /// <summary>Phase 4g: en son tamamlanmış (EndedAt dolu) session'ı döndürür.</summary>
+    /// <summary>Phase 4g: en son tamamlanmış (EndedAt dolu) yayını döndürür. Sunucunun günlük yayın dışı oturumu
+    /// (<c>OffBroadcastDay</c> dolu, plan 2026-12-18 W02) yayın değildir: bitişi günün sonudur (ertesi 00:00), gece
+    /// biten yayından sonra gelir ve onu "son yayın" seçiminden iterdi.</summary>
     public StreamSession? GetLatestEnded()
     {
         using var conn = _factory.Open();
         var row = conn.QueryFirstOrDefault<Row>(
             $@"SELECT {Columns}
               FROM StreamSession
-              WHERE EndedAt IS NOT NULL
+              WHERE EndedAt IS NOT NULL AND OffBroadcastDay IS NULL
               ORDER BY EndedAt DESC
               LIMIT 1");
         return row is null ? null : Map(row);
     }
 
+    /// <summary>Bitmiş yayınlar, yeniden eskiye ("Yayın geçmişi"). Yayın dışı günler (plan 2026-12-18 W02)
+    /// listelenmez; onların satışı dönem raporunda sayılır.</summary>
     public System.Collections.Generic.IReadOnlyList<Sessions.StreamSession> GetAllEnded(int limit)
     {
         using var conn = _factory.Open();
         var rows = Dapper.SqlMapper.Query<Row>(conn,
             $@"SELECT {Columns}
               FROM StreamSession
-              WHERE EndedAt IS NOT NULL
+              WHERE EndedAt IS NOT NULL AND OffBroadcastDay IS NULL
               ORDER BY StartedAt DESC
               LIMIT @limit",
             new { limit }).ToList();

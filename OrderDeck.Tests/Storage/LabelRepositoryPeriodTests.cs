@@ -1,3 +1,4 @@
+using Dapper;
 using FluentAssertions;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
@@ -179,5 +180,31 @@ public class LabelRepositoryPeriodTests
         labels.Insert(Lbl("l1", "c1", 100m, printedAt: To + 500));
 
         labels.GetPeriodAccountRows(From, To).Should().BeEmpty();
+    }
+
+    // Plan 2026-12-18 W02: "son yayın" okuyucuları yayın dışı günü dışarıda bırakır, dönem raporu bırakmaz — basılmış
+    // yayın dışı satış da faturalanır. Sorgu oturuma bakmaz; bu test o kuralın korunduğunu sınar.
+    [Fact]
+    public void DonemRaporu_YayinDisiSatisiSayar()
+    {
+        var (db, labels, customers) = Fx();
+        using var _ = db;
+        customers.Insert(Cust("c1"));
+        new SessionRepository(db).Insert(
+            new StreamSession("yd", "Yayın dışı satışlar — 18.12", 900, 2_900, System.Array.Empty<string>(), null));
+
+        labels.Insert(Lbl("yayin", "c1", 100m, printedAt: 1_500));
+        labels.Insert(Lbl("yayin-disi", "c1", 40m, printedAt: 1_600) with { SessionId = "yd" });
+        labels.Insert(Lbl("yayin-disi-basilmamis", "c1", 70m, printedAt: null) with { SessionId = "yd" });
+        using (var c = db.Open())
+            c.Execute(
+                @"UPDATE StreamSession SET Origin = 'remote', Authority = 'server', ReleasedAt = 950,
+                         OffBroadcastDay = '2026-12-18'
+                  WHERE Id = 'yd'");
+
+        var row = labels.GetPeriodAccountRows(From, To).Single();
+
+        row.OrderCount.Should().Be(2, "basılmış yayın dışı satış dönemde sayılır, basılmamış sayılmaz");
+        row.TotalAmount.Should().Be(140m);
     }
 }
