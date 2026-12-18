@@ -114,9 +114,11 @@ public sealed class PanelOperatorsController : ControllerBase
             return Problem(title: "no-license",
                 detail: "Önce lisans aktivasyonu yapmalısın.", statusCode: 400);
 
-        // Aynı license + email tekrarına izin verme.
+        // Aynı license + email tekrarına izin verme. Karşılaştırma satıra yazılan biçimle (kırpılmış, küçük harf):
+        // ham değerle aransaydı "A@x" ile "a@x" denetimden geçip benzersiz dizine çarpar, 409 yerine 500 dönerdi.
+        var email = req.Email.Trim().ToLowerInvariant();
         var duplicate = await _db.OperatorUsers
-            .AnyAsync(o => o.LicenseId == licenseId.Value && o.Email == req.Email, ct);
+            .AnyAsync(o => o.LicenseId == licenseId.Value && o.Email == email, ct);
         if (duplicate)
             return Problem(title: "email-exists", statusCode: 409);
 
@@ -125,7 +127,7 @@ public sealed class PanelOperatorsController : ControllerBase
         {
             Id = Guid.NewGuid(),
             LicenseId = licenseId.Value,
-            Email = req.Email.Trim().ToLowerInvariant(),
+            Email = email,
             Name = req.Name.Trim(),
             PasswordHash = _hasher.Hash(req.Password),
             Role = role,

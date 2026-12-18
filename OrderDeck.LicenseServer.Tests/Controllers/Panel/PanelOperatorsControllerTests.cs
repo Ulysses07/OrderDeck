@@ -109,6 +109,35 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
         second.StatusCode.Should().Be(HttpStatusCode.Conflict);
     }
 
+    /// <summary>
+    /// Satır e-postayı kırpılmış ve küçük harfle saklar; tekrar denetimi de aynı biçimle bakar. Harf büyüklüğü ya da
+    /// boşluk farkı ikinci hesap açmaz (gerçek veritabanında benzersiz dizine çarpıp 500 dönerdi), 409 alır.
+    /// </summary>
+    [Fact]
+    public async Task Invite_409_on_duplicate_email_differing_in_case_or_whitespace()
+    {
+        var (client, licenseId) = await SeedAsync();
+        var local = Guid.NewGuid().ToString("N");
+        var first = await client.PostAsJsonAsync("/api/panel/operators", new
+        {
+            email = $"{local}@example.test", name = "First", password = DummyPassword()
+        });
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        foreach (var variant in new[] { $"{local.ToUpperInvariant()}@EXAMPLE.TEST", $"  {local}@example.test " })
+        {
+            var again = await client.PostAsJsonAsync("/api/panel/operators", new
+            {
+                email = variant, name = "Second", password = DummyPassword()
+            });
+            again.StatusCode.Should().Be(HttpStatusCode.Conflict, $"'{variant}': {await again.Content.ReadAsStringAsync()}");
+        }
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.OperatorUsers.CountAsync(o => o.LicenseId == licenseId)).Should().Be(1);
+    }
+
     [Fact]
     public async Task List_returns_only_own_license_operators()
     {
@@ -327,6 +356,9 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
                  {
                      Invite(NewEmail(), permissions: new[] { "orders" }),
                      new { email = NewEmail(), name = "", password = "" },
+                     // Model bağlamadan önce: bilinmeyen alan ve tür hatası da 400 değil 403 owner-only.
+                     new { email = NewEmail(), name = "X", password = DummyPassword(), sectionMask = 12 },
+                     new { email = NewEmail(), name = "X", password = DummyPassword(), permissions = 12 },
                  })
         {
             var resp = await staff.PostAsJsonAsync("/api/panel/operators", body);
