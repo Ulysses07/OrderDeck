@@ -16,7 +16,7 @@ using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
-public class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactory>
+public partial class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactory>
 {
     private readonly ApiFactory _factory;
     public PanelWhatsAppConversationsControllerTests(ApiFactory f) => _factory = f;
@@ -873,6 +873,26 @@ public class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactor
         var w1 = await SeedWhatsAppAsync(factory, l1);
         var w2 = await SeedWhatsAppAsync(factory, l2);
         var wf = await SeedWhatsAppAsync(factory, lf);
+        // Her lisansın aynı olaya kendi etiketini bağlayan kuralı ve kendi düşen-mesaj sayacı (farklı sayılarla).
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            foreach (var (seed, droppedCount) in new[] { (w1, 7), (w2, 11), (wf, 13) })
+            {
+                db.WaLabelRules.Add(new WaLabelRule
+                {
+                    Id = Guid.NewGuid(), LicenseId = seed.LicenseId, EventKey = WaLabelEvent.OrderReceived,
+                    WaLabelId = seed.LabelId, CreatedAt = now,
+                });
+                db.WaDroppedInbounds.Add(new WaDroppedInbound
+                {
+                    Id = Guid.NewGuid(), LicenseId = seed.LicenseId, BsuId = $"bsu-{Guid.NewGuid():N}",
+                    PhoneNumberId = seed.PhoneNumberId, MessageCount = droppedCount,
+                    FirstSeenAt = now.AddHours(-2), LastSeenAt = now.AddHours(-1),
+                });
+            }
+            await db.SaveChangesAsync();
+        }
         var c = member.Client;
 
         // 1) Yalnız whatsapp: L1'in sohbeti, dekont özeti yok.
@@ -891,7 +911,17 @@ public class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactor
         messages.EnumerateArray().Select(x => x.GetProperty("id").GetGuid()).Should().Equal(w1.MessageId);
         (await GetJsonAsync(c, "/api/panel/whatsapp-labels")).EnumerateArray()
             .Select(x => x.GetProperty("id").GetGuid()).Should().Equal(w1.LabelId);
-        (await GetJsonAsync(c, "/api/panel/whatsapp-label-rules")).GetArrayLength().Should().BeGreaterThan(0);
+        // Kurallar L1'den: olaya bağlı etiket L1'inki; L2'nin ve yabancının kuralı (aynı olay) görünmez.
+        var rules = await GetJsonAsync(c, "/api/panel/whatsapp-label-rules");
+        rules.EnumerateArray().Single(r => r.GetProperty("eventKey").GetString() == nameof(WaLabelEvent.OrderReceived))
+            .GetProperty("waLabelId").GetGuid().Should().Be(w1.LabelId);
+        rules.EnumerateArray().Where(r => r.GetProperty("waLabelId").ValueKind != JsonValueKind.Null)
+            .Select(r => r.GetProperty("waLabelId").GetGuid()).Should().Equal(w1.LabelId);
+        rules.GetRawText().Should().NotContain(w2.LabelId.ToString()).And.NotContain(wf.LabelId.ToString());
+        // Düşen mesaj sayacı da L1'den (L1: 7, L2: 11, yabancı: 13).
+        var dropped = await GetJsonAsync(c, "/api/panel/whatsapp-conversations/dropped-inbound");
+        (dropped.GetProperty("customerCount").GetInt32(), dropped.GetProperty("messageCount").GetInt32())
+            .Should().Be((1, 7), "WhatsApp hesabın ilk etkin lisansında");
         (await GetJsonAsync(c, "/api/panel/whatsapp-templates")).GetProperty("paymentTemplate").GetString()
             .Should().Be(w1.PaymentTemplate);
         await GetJsonAsync(c, "/api/panel/whatsapp-approved-templates");
@@ -942,7 +972,10 @@ public class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactor
                 (await db.WaLabels.AsNoTracking().SingleAsync(x => x.Id == other.LabelId)).Name
                     .Should().Be(other.LabelName);
                 (await db.WaMessages.CountAsync(x => x.ConversationId == other.ConversationId)).Should().Be(1);
-                (await db.WaLabelRules.CountAsync(x => x.LicenseId == other.LicenseId)).Should().Be(0);
+                (await db.WaLabelRules.AsNoTracking().Where(x => x.LicenseId == other.LicenseId)
+                        .Select(x => new { x.EventKey, x.WaLabelId }).ToListAsync())
+                    .Should().Equal(new[] { new { EventKey = WaLabelEvent.OrderReceived, WaLabelId = other.LabelId } },
+                        "başka lisansın kuralına dokunulmaz, yeni kural eklenmez");
             }
             (await db.WaConversationLabels.CountAsync(x => x.ConversationId == w1.ConversationId))
                 .Should().Be(1, "L1 sohbetine başka lisansın etiketi yapışmaz");
