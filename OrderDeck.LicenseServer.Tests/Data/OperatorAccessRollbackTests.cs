@@ -115,6 +115,7 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
             gate.Target = b.Address;
             var sessions = await HealthyAsync(gate, seed, "B");
             await BlockedAsync(gate, seed, sessions, "B");
+            await CorsAsync(gate, seed, sessions, "B");
             await gate.ReloadAsync();
             await BlockedAsync(gate, seed, sessions, "B reload");
             await gate.RecreateAsync();
@@ -539,6 +540,54 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
             gate.Hits.Count.Should().Be(before, $"{stage}: {target} aktarıcıya ulaşmamalı");
         }
         output.WriteLine($"{stage}: {probes.Length} yazım + 3 yol oyunu 503/ret, aktarıcıya ulaşan 0.");
+    }
+
+    /// <summary>
+    /// Panel lisans sunucusunu çapraz kökenden çağırır (web <c>panel.orderdeckapp.com</c>, Capacitor Android
+    /// <c>https://localhost</c>). Caddy'nin 503'ü CORS başlığı taşımazsa tarayıcı gövdeyi gizler, sahip bakım iletisi
+    /// yerine genel bağlantı hatası görür. Yalnız bu iki kökene kendi değeriyle izin verilir; başka köken (benzer ad,
+    /// <c>null</c>, kökensiz) başlık almaz, gelen köken yansıtılmaz. Her yanıt <c>Vary: Origin</c> taşır.
+    /// </summary>
+    private async Task CorsAsync(CaddyWriteGate gate, Seed seed, Sessions sessions, string stage)
+    {
+        var owner = sessions.Owner.Token;
+        (string, string)[] Headers(string? origin) => origin is null
+            ? [(OperatorPanelVersion.Header, Current)]
+            : [(OperatorPanelVersion.Header, Current), ("Origin", origin)];
+        var probes = new (string Method, string Target, object? Body)[]
+        {
+            ("POST", "/api/panel/operators", Invite(["orders"])),
+            ("PUT", $"/api/panel/operators/{seed.Staff}/permissions",
+                new { permissions = Array.Empty<string>(), expectedPermissions = PanelSections.Keys(PanelSection.All) }),
+            ("POST", "/api/panel/devices",
+                new { deviceId = $"d-{Guid.NewGuid():N}", platform = Android, pushToken = $"t-{Guid.NewGuid():N}", bindingId = Guid.NewGuid() }),
+        };
+        var before = gate.Hits.Count;
+        foreach (var (method, target, body) in probes)
+        {
+            foreach (var origin in new[] { "https://panel.orderdeckapp.com", "https://localhost" })
+            {
+                var resp = await gate.RawAsync(method, target, owner, body, Headers(origin));
+                resp.Status.Should().Be(503, $"{stage}: {method} {target} {origin}");
+                resp.Title.Should().Be(Maintenance, $"{stage}: {origin} gövdeyi okuyabilmeli");
+                resp.Headers.Should().ContainKey("access-control-allow-origin")
+                    .WhoseValue.Should().Be(origin, $"{stage}: {method} {target} izinli köken");
+                resp.Headers.Should().ContainKey("vary").WhoseValue.Should().Contain("Origin");
+            }
+            foreach (var origin in new string?[]
+                     {
+                         "https://evil.example", "https://panel.orderdeckapp.com.evil.example", "http://panel.orderdeckapp.com",
+                         "https://localhost:8443", "capacitor://localhost", "null", null,
+                     })
+            {
+                var resp = await gate.RawAsync(method, target, owner, body, Headers(origin));
+                resp.Status.Should().Be(503, $"{stage}: {method} {target} {origin ?? "kökensiz"}");
+                resp.Headers.Should().NotContainKey("access-control-allow-origin",
+                    $"{stage}: {method} {target} {origin ?? "kökensiz"} izinsiz; köken yansıtılmaz");
+                resp.Headers.Should().ContainKey("vary").WhoseValue.Should().Contain("Origin");
+            }
+        }
+        gate.Hits.Count.Should().Be(before, $"{stage}: CORS denemeleri aktarıcıya ulaşmamalı");
     }
 
     private static object Invite(string[] permissions) => new

@@ -59,7 +59,33 @@
             try_files /eleman-yetki-gecisi-kabul
         }
     }
+    # Panel bu sunucuyu çapraz kökenden çağırır; CORS başlığı olmayan 503'ün
+    # gövdesini tarayıcı ve WebView gizler, sahip bakım iletisi yerine genel
+    # bağlantı hatası görür. Yalnız panelin iki kökeni (web ve Capacitor
+    # Android, androidScheme https) kendi sabit değeriyle izin alır; gelen
+    # Origin yansıtılmaz. Koşullar yukarıdakinin aynısı, artı tam köken eşleşmesi.
+    @eleman_yetki_yazma_web {
+        path /api/panel/operators* /api/panel/devices*
+        not method GET HEAD OPTIONS
+        not file {
+            root /data/orderdeck
+            try_files /eleman-yetki-gecisi-kabul
+        }
+        header Origin https://panel.orderdeckapp.com
+    }
+    @eleman_yetki_yazma_android {
+        path /api/panel/operators* /api/panel/devices*
+        not method GET HEAD OPTIONS
+        not file {
+            root /data/orderdeck
+            try_files /eleman-yetki-gecisi-kabul
+        }
+        header Origin https://localhost
+    }
     header @eleman_yetki_yazma Content-Type "application/problem+json; charset=utf-8"
+    header @eleman_yetki_yazma Vary Origin
+    header @eleman_yetki_yazma_web Access-Control-Allow-Origin "https://panel.orderdeckapp.com"
+    header @eleman_yetki_yazma_android Access-Control-Allow-Origin "https://localhost"
     respond @eleman_yetki_yazma `{"title":"maintenance","status":503,"detail":"Ekip ve cihaz kayıtları kısa bir bakım için kapalı. Birazdan yeniden deneyin."}` 503
 }
 
