@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
 using System.Threading.Tasks;
 using Dapper;
 using FluentAssertions;
@@ -218,12 +217,20 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         id ?? NewId(), "Yayın dışı satışlar — 18.12", OffDayStart, OffDayEnd, [], null, OwnerMachineName: null,
         ReleasedAt: OffDayOpenedAt, OffBroadcastDay: day);
 
-    /// <summary><c>LicenseApiClient</c>'ın tel ayarlarıyla aynı.</summary>
-    private static readonly JsonSerializerOptions WireOptions = new()
+    /// <summary>Oturum öğesini <c>LicenseApiClient</c>'ın kendi tel ayarlarıyla çözer: öğe tek öğelik bir
+    /// <c>sales/changes</c> sayfasında gelir (ayarların kopyası değil, istemcinin çözümü sınanır).</summary>
+    private static async Task<WireSession> ThroughClientAsync(string sessionJson)
     {
-        PropertyNameCaseInsensitive = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-    };
+        var page = $$"""{"items":[{"kind":"session","changeSeq":12,"session":{{sessionJson}}}],"nextAfterSeq":12}""";
+        var http = new System.Net.Http.HttpClient(
+            new TestHelpers.FakeHttpMessageHandler(_ => TestHelpers.FakeHttpMessageHandler.Json(200, page)))
+        {
+            BaseAddress = new Uri("https://test.local"),
+        };
+        var client = new OrderDeck.Licensing.Api.LicenseApiClient(http, new OrderDeck.Licensing.Api.LicenseTokenStore());
+        var changes = await client.GetSalesChangesAsync(Guid.NewGuid(), afterSeq: 0, take: 500, Guid.NewGuid(), seenMode: 1);
+        return changes.Items.Should().ContainSingle().Subject.Session!;
+    }
 
     [Fact]
     public void AkisOturumu_GunuSaklar_GetActiveGormez()
@@ -264,7 +271,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
     }
 
     [Fact]
-    public void EskiSunucuYaniti_AlanYok_Null()
+    public async Task EskiSunucuYaniti_AlanYok_Null()
     {
         var id = Guid.NewGuid();
         // Alanı tanımayan sunucunun oturum öğesi: offBroadcastDay yok.
@@ -275,7 +282,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
              "forceEndedBy":null,"releasedAt":"2026-12-18T19:05:00+00:00","unsentLabelCount":null,"changeSeq":12}
             """;
 
-        var wire = JsonSerializer.Deserialize<WireSession>(json, WireOptions)!;
+        var wire = await ThroughClientAsync(json);
         wire.OffBroadcastDay.Should().BeNull();
         var session = OrderDeck.App.Services.Sync.SalesFeedMapper.ToCore(wire);
         session.OffBroadcastDay.Should().BeNull();
@@ -286,9 +293,8 @@ public sealed class SalesFeedRepositoryTests : IDisposable
             .Should().Be(1);
 
         // Alanı taşıyan sunucu: gün yyyy-MM-dd olarak geçer.
-        var withDay = JsonSerializer.Deserialize<WireSession>(
-            json.Replace("\"changeSeq\":12", "\"changeSeq\":12,\"offBroadcastDay\":\"2026-12-18\"", StringComparison.Ordinal),
-            WireOptions)!;
+        var withDay = await ThroughClientAsync(
+            json.Replace("\"changeSeq\":12", "\"changeSeq\":12,\"offBroadcastDay\":\"2026-12-18\"", StringComparison.Ordinal));
         withDay.OffBroadcastDay.Should().Be(new DateOnly(2026, 12, 18));
         OrderDeck.App.Services.Sync.SalesFeedMapper.ToCore(withDay).OffBroadcastDay.Should().Be("2026-12-18");
     }
