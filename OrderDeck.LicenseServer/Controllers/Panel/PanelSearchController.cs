@@ -62,6 +62,7 @@ public sealed class PanelSearchController : ControllerBase
         DateTimeOffset CreatedAt);
 
     [HttpGet]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Search([FromQuery] string? q, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(q) || q.Trim().Length < 2)

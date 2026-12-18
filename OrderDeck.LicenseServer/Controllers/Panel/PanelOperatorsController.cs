@@ -67,6 +67,7 @@ public sealed class PanelOperatorsController : ControllerBase
     /// işleminde açılır; o andan itibaren lisansın elemanları güncel panel ister.
     /// </summary>
     [HttpPost]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Invite([FromBody] InviteRequest req, CancellationToken ct)
     {
         // PR-5 Faz 2: Invite owner-only. Staff operator yeni operator ekleyemez. Alan doğrulamasından önce.
@@ -161,9 +162,6 @@ public sealed class PanelOperatorsController : ControllerBase
     /// </summary>
     [HttpGet]
     [PanelAccess(PanelAudience.UsableSection)]
-    // GEÇİCİ (Y06): genel bölüm filtresi Y08'de kaydedilene kadar bu eylemi aynı kuralla (sürüm dahil) korur.
-    // Y08 filtreyi genel kaydedince bu satır kaldırılır; aksi hâlde filtre iki kez çalışır.
-    [TypeFilter(typeof(PanelAccessFilter))]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         Response.Headers[HeaderNames.CacheControl] = "no-store";
@@ -201,6 +199,7 @@ public sealed class PanelOperatorsController : ControllerBase
     }
 
     [HttpDelete("{id:guid}")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
         // PR-5 Faz 2: Delete owner-only.

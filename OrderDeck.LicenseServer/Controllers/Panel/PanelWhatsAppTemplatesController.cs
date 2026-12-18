@@ -34,6 +34,7 @@ public sealed class PanelWhatsAppTemplatesController : ControllerBase
         DateTimeOffset UpdatedAt);
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Get(CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();

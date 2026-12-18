@@ -42,6 +42,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     public sealed record UploadUrlResponse(string UploadUrl, string ObjectKey, DateTimeOffset ExpiresAt);
 
     [HttpPost("upload-url")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> CreateUploadUrl([FromBody] UploadUrlRequest req, CancellationToken ct)
     {
         if (req is null) return Problem(title: "missing-body", statusCode: 400);
@@ -87,6 +88,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
         DateTimeOffset ExpiresAt, bool IsPinned);
 
     [HttpPost]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Create([FromBody] CreatePostRequest req, CancellationToken ct)
     {
         if (req is null) return Problem(title: "missing-body", statusCode: 400);
@@ -238,6 +240,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     public sealed record ListResponse(List<PostDto> Posts, string? NextCursor);
 
     [HttpGet]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> List([FromQuery] string? cursor, [FromQuery] int limit = 20, CancellationToken ct = default)
     {
         if (limit < 1 || limit > 100) limit = 20;
@@ -289,6 +292,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     }
 
     [HttpGet("{id:guid}")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Get(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -302,6 +306,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     public sealed record UpdatePostRequest(string? TextBody);
 
     [HttpPut("{id:guid}")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Update(Guid id, [FromBody] UpdatePostRequest req, CancellationToken ct)
     {
         if (req is null) return Problem(title: "missing-body", statusCode: 400);
@@ -328,6 +333,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     public sealed record MediaUrlResponse(string Url, DateTimeOffset ExpiresAt);
 
     [HttpGet("{id:guid}/media-url")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> GetMediaUrl(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -346,6 +352,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     private static readonly DateTimeOffset PinnedExpiresAt = new(9999, 12, 31, 23, 59, 59, TimeSpan.Zero);
 
     [HttpPost("{id:guid}/pin")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Pin(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -370,6 +377,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     }
 
     [HttpDelete("{id:guid}/pin")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Unpin(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -393,6 +401,7 @@ public sealed class PanelBroadcastPostsController : ControllerBase
     }
 
     [HttpDelete("{id:guid}")]
+    [PanelAccess(PanelSection.Announcements)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();

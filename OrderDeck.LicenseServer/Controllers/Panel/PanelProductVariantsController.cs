@@ -49,7 +49,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         bool IsActive,
         [MaxLength(CatalogLimits.Barcode)] string? Barcode = null);
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost]
     public async Task<IActionResult> Create(
         Guid productId, [FromBody] VariantRequest req, CancellationToken ct)
@@ -137,7 +137,7 @@ public sealed class PanelProductVariantsController : ControllerBase
     /// işlemde gönderiyor. Açık işlem açmak testleri de bozardı: EF InMemory
     /// işlem desteklemiyor, <c>BeginTransaction</c> orada uyarı/istisna üretir.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("bulk")]
     public async Task<IActionResult> CreateBulk(
         Guid productId, [FromBody] BulkRequest req, CancellationToken ct)
@@ -292,7 +292,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         return Ok(new BulkResultDto(variants.Select(ToDto).ToList()));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(
         Guid productId, Guid id, [FromBody] VariantRequest req, CancellationToken ct)
@@ -419,7 +419,7 @@ public sealed class PanelProductVariantsController : ControllerBase
         return Ok(ToDto(variant));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(
         Guid productId, Guid id, CancellationToken ct)

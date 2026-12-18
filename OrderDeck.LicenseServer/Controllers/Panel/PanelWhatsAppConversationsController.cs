@@ -67,6 +67,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         List<ConversationLabelDto> Labels, DekontDto? LatestDekont);
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(
         [FromQuery] Guid? labelId, [FromQuery] int limit, CancellationToken ct)
     {
@@ -162,6 +163,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         DateTimeOffset? FirstSeenAt, DateTimeOffset? LastSeenAt);
 
     [HttpGet("dropped-inbound")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> DroppedInbound(CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -218,6 +220,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// yayıncı hiç bakmadan sessizce sıfırlanırdı.</para>
     /// </summary>
     [HttpGet("{conversationId:guid}/messages")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Messages(
         Guid conversationId, [FromQuery] int limit, CancellationToken ct)
     {
@@ -284,6 +287,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// <c>Status="failed"</c> satırı olarak yazılıyor, yani sohbette görünüyor.</para>
     /// </summary>
     [HttpPost("{conversationId:guid}/send")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Send(
         Guid conversationId, [FromBody] SendRequest req, CancellationToken ct)
     {
@@ -349,6 +353,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     /// üstelik şablon <b>ücretli</b>. Göndermeden söylemek doğrusu.</para>
     /// </summary>
     [HttpPost("{conversationId:guid}/send-template")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> SendTemplate(
         Guid conversationId, [FromBody] SendTemplateRequest req, CancellationToken ct)
     {
@@ -416,6 +421,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
 
     /// <summary>Okunmamış rozetini sıfırlar — sohbeti açan panel çağırır.</summary>
     [HttpPost("{conversationId:guid}/read")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> MarkRead(Guid conversationId, CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -437,6 +443,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     }
 
     [HttpPost("{conversationId:guid}/labels/{labelId:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Attach(
         Guid conversationId, Guid labelId, CancellationToken ct)
     {
@@ -490,6 +497,7 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
     }
 
     [HttpDelete("{conversationId:guid}/labels/{labelId:guid}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Detach(
         Guid conversationId, Guid labelId, CancellationToken ct)
     {

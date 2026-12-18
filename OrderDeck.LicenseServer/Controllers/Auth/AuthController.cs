@@ -192,7 +192,7 @@ public sealed class AuthController : ControllerBase
 
     [HttpPost("operator-refresh")]
     [EnableRateLimiting("auth-refresh")]
-    [AllowStockStaff]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public async Task<IActionResult> OperatorRefresh([FromBody] RefreshRequest req, CancellationToken ct)
     {
         OperatorGrant? grant;
@@ -238,7 +238,7 @@ public sealed class AuthController : ControllerBase
     public sealed record LogoutRequest(string RefreshToken);
 
     [HttpPost("operator-logout")]
-    [AllowStockStaff]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public async Task<IActionResult> OperatorLogout([FromBody] LogoutRequest req, CancellationToken ct)
     {
         await _operatorRefreshTokens.RevokeSessionAsync(req.RefreshToken, ct);

@@ -319,9 +319,10 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
         (await CountByEmailAsync(subset.Email)).Should().Be((1, 1));
         (await MaskAsync(subset.Id)).Should().Be((int)(PanelSection.Orders | PanelSection.Reports));
 
-        // Eleman (dokuz bölümü açık olsa da) davet edemez; sahip koşulu alan doğrulamasından önce gelir.
+        // Eleman (dokuz bölümü açık olsa da) davet edemez; sahip koşulu alan doğrulamasından önce gelir. Lisansın kutucukları
+        // açıldığı için eleman güncel panelle gelir (Y08: sürüm reddi yetki kararından önce).
         var member = await AddOperatorAsync(licenseId, (int)PanelSection.All);
-        var staff = Bearer(await LoginAsync(member));
+        var staff = Bearer(await LoginAsync(member)).WithCurrentPanel();
         foreach (var body in new[]
                  {
                      Invite(NewEmail(), permissions: new[] { "orders" }),
@@ -329,7 +330,9 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
                  })
         {
             var resp = await staff.PostAsJsonAsync("/api/panel/operators", body);
-            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, await resp.Content.ReadAsStringAsync());
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, raw);
+            raw.Should().Contain(PanelAccessFilter.OwnerOnlyTitle);
         }
         (await CountOperatorsAsync(licenseId)).Should().Be(6, "beş davet ve hazır üye; eleman denemeleri hesap açmaz");
     }

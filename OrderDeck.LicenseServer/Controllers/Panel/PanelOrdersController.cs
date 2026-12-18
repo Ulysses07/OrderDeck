@@ -42,6 +42,7 @@ public sealed class PanelOrdersController : ControllerBase
         decimal TotalAmount);
 
     [HttpGet("sessions")]
+    [PanelAccess(PanelSection.Orders | PanelSection.Reports)]
     public async Task<IActionResult> ListSessions(
         [FromQuery] int take = 30,
         CancellationToken ct = default)
@@ -93,6 +94,7 @@ public sealed class PanelOrdersController : ControllerBase
         bool IsTentativeBackup);
 
     [HttpGet("sessions/{sessionId:guid}/orders")]
+    [PanelAccess(PanelSection.Orders | PanelSection.Reports)]
     public async Task<IActionResult> ListOrdersBySession(
         Guid sessionId,
         [FromQuery] int take = 500,

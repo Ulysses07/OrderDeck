@@ -28,11 +28,10 @@ public sealed record PanelAccessDto(
 public sealed class PanelAccessController : ControllerBase
 {
     /// <summary>
-    /// Bölüm filtresi (Y08) devreye girene kadar stok rolü bu ortak okumaya <see cref="AllowStockStaffAttribute"/>
-    /// ile girer; envanter testi bu izni özgün 31 eylemden ayrı sayar.
+    /// Her elemana açık ortak okuma: hiç bölümü kalmayan eleman da kendi boş seçimini okur (oturum sürer).
     /// </summary>
     [HttpGet]
-    [AllowStockStaff]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public IActionResult Get()
     {
         Response.Headers[HeaderNames.CacheControl] = "no-store";

@@ -75,6 +75,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     // ── GET — mevcut bakiye + son N transaction ─────────────────────────────
 
     [HttpGet]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Get(
         Guid wpfCustomerId,
         [FromQuery] int take = 50,
@@ -121,6 +122,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     public sealed record RefundFullRequest(decimal Amount, string? Reason);
 
     [HttpPost("refund-full")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> RefundFull(
         Guid wpfCustomerId,
         [FromBody] RefundFullRequest req,
@@ -153,6 +155,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
         string? Reason);
 
     [HttpPost("refund-net")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> RefundNet(
         Guid wpfCustomerId,
         [FromBody] RefundNetRequest req,
@@ -186,6 +189,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     public sealed record ManualAdjustmentRequest(decimal Amount, string Reason);
 
     [HttpPost("manual-adjustment")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> ManualAdjustment(
         Guid wpfCustomerId,
         [FromBody] ManualAdjustmentRequest req,
@@ -286,6 +290,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     // ── POST reverse (yanlış kayıt iptal) ───────────────────────────────────
 
     [HttpPost("transactions/{transactionId:guid}/reverse")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Reverse(
         Guid wpfCustomerId,
         Guid transactionId,

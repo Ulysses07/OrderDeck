@@ -132,8 +132,9 @@ public class OperatorLoginTests : IClassFixture<OperatorPanelApiFactory>
         var logout = typeof(AuthController).GetMethod(nameof(AuthController.OperatorLogout));
         refresh.Should().NotBeNull();
         logout.Should().NotBeNull();
-        refresh!.GetCustomAttribute<AllowStockStaffAttribute>().Should().NotBeNull();
-        logout!.GetCustomAttribute<AllowStockStaffAttribute>().Should().NotBeNull();
+        // Y08: eski stok işareti yerine ortak oturum kuralı; bölümü olmayan eleman da yenileyip çıkabilir.
+        refresh!.GetCustomAttribute<PanelAccessAttribute>()?.Audience.Should().Be(PanelAudience.AnyOperator);
+        logout!.GetCustomAttribute<PanelAccessAttribute>()?.Audience.Should().Be(PanelAudience.AnyOperator);
         (refresh.GetCustomAttribute<EnableRateLimitingAttribute>()?.PolicyName).Should().Be("auth-refresh");
     }
 

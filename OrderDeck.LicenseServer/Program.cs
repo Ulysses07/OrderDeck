@@ -1010,8 +1010,10 @@ public class Program
                 name: "licensedb",
                 tags: new[] { "ready", "db" });
 
+        // Varsayılan-kapalı panel kapısı (Y08): operatör yalnız tek ve açık PanelAccess kuralı taşıyan eyleme girer.
+        // Yetki filtresi olduğu için model bağlamadan ve kaynak filtrelerinden (banka lisans filtresi) önce çalışır.
         builder.Services.AddControllers(opt =>
-            opt.Filters.Add<OrderDeck.LicenseServer.Services.Auth.StockStaffScopeFilter>());
+            opt.Filters.Add<OrderDeck.LicenseServer.Services.Auth.PanelAccessFilter>());
         builder.Services.AddMemoryCache(); // YouTube handle doğrulama cache'i için
         builder.Services.AddHttpClient();  // YouTubeVerifyController için IHttpClientFactory
 

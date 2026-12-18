@@ -20,8 +20,9 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Auth;
 
 /// <summary>
-/// Stok elemanı rolü (Faz 1a). Kural: <c>stock</c> rolü için her uç varsayılan
-/// olarak kapalı; yalnız <c>[AllowStockStaff]</c> ile işaretli uçlar açık.
+/// Stok elemanı rolü (Faz 1a). Y08'den beri kapsam rolden değil bölümlerden gelir: göçteki stok elemanı
+/// <c>catalog</c> + <c>stock</c> taşır ve yalnız bu bölümlerin kurallı uçlarına girer; geri kalanı 403
+/// <c>section-forbidden</c>.
 /// </summary>
 public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactory>
 {
@@ -583,7 +584,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var resp = await stock.GetAsync("/api/panel/customers");
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        (await TitleAsync(resp)).Should().Be("stock-staff-forbidden");
+        (await TitleAsync(resp)).Should().Be("section-forbidden");
     }
 
     [Fact]
@@ -599,7 +600,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         // 403 birçok sebepten dönebilir; testin DOĞRU sebebi doğrulaması lazım.
-        (await TitleAsync(resp)).Should().Be("stock-staff-forbidden");
+        (await TitleAsync(resp)).Should().Be("section-forbidden");
     }
 
     /// <summary>
@@ -742,7 +743,7 @@ public partial class StockStaffScopeTests : IClassFixture<OperatorPanelApiFactor
         var resp = await CreateProductAsync(stock, "Maliyet yazmaya kalkış", cost: 100m);
 
         resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        // "stock-staff-forbidden" değil: uç açık, yasak olan yalnız bu alan.
+        // "section-forbidden" değil: uç açık, yasak olan yalnız bu alan.
         (await TitleAsync(resp)).Should().Be("cost-forbidden");
     }
 

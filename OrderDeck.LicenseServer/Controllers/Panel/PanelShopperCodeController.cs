@@ -34,6 +34,7 @@ public sealed class PanelShopperCodeController : ControllerBase
     public sealed record SetShopperCodeRequest(string Code);
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Get(CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -50,6 +51,7 @@ public sealed class PanelShopperCodeController : ControllerBase
     }
 
     [HttpPut]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> Set([FromBody] SetShopperCodeRequest req, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();

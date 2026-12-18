@@ -97,6 +97,7 @@ public sealed class PanelCustomersController : ControllerBase
         string Platform);
 
     [HttpGet]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> List(
         [FromQuery] string? cursor,
         [FromQuery] string? sort,
@@ -406,6 +407,7 @@ public sealed class PanelCustomersController : ControllerBase
     }
 
     [HttpGet("{customerId}")]
+    [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Get(string customerId, CancellationToken ct)
     {
         var authCustomerId = User.GetTenantCustomerId();

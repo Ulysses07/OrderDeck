@@ -65,7 +65,7 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     /// (<c>LicensesWpfCatalogPullController</c>) emeklileri zaten gönderiyor;
     /// bu uç da artık aynı tabloyu aynı şekilde anlatıyor.</para>
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
     public async Task<IActionResult> Get(Guid productId, CancellationToken ct)
     {
@@ -116,7 +116,7 @@ public sealed class PanelBroadcastCodesController : ControllerBase
     /// panel kutuları tek tek kaydediyor ve bir kutunun 409'u ötekileri
     /// geri almamalı.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Stock)]
     [HttpPut]
     public async Task<IActionResult> Put(
         Guid productId, [FromBody] BroadcastCodeRequest req, CancellationToken ct)

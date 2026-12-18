@@ -66,8 +66,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
 
     public PanelBankTransfersControllerTests(BankTransfersApiFactory factory) => _factory = factory;
 
-    /// <summary>Uçlar <c>[AllowStockStaff]</c> taşımaz (§6): stok personeli listede, sayaçta, seçicide, <c>requests</c>'te ve
-    /// "Evet"te (<c>confirm</c>) 403 <c>stock-staff-forbidden</c> alır; personel ve sahip 200 (seçici, <c>requests</c> ve
+    /// <summary>Uçlar <c>payments</c> ister (§6, Y08): <c>payments</c>'ı olmayan stok personeli listede, sayaçta, seçicide,
+    /// <c>requests</c>'te ve "Evet"te (<c>confirm</c>) 403 <c>section-forbidden</c> alır; personel ve sahip 200 (seçici, <c>requests</c> ve
     /// <c>confirm</c> karar ucudur: lisans <c>enabled</c>; <c>confirm</c> her çağrıda yeni bir soruya).
     /// Uyuşmayan başlık yalnız yetkili rollerin yanıtını 404 yapar.</summary>
     [Theory]
@@ -110,15 +110,17 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
                 using var response = await send();
                 response.StatusCode.Should().Be(expected, name);
                 if (expected == HttpStatusCode.Forbidden)
-                    (await TitleAsync(response)).Should().Be("stock-staff-forbidden", name);
+                    (await TitleAsync(response)).Should().Be("section-forbidden", name);
             }
 
             if (expected == HttpStatusCode.OK) return;
             if (expected == HttpStatusCode.Forbidden)
             {
+                // Y08: bölüm reddi yetki aşamasındadır, bozuk gövde bağlanmadan 403 alır.
                 using var invalid = await client.PostAsync($"{Route}/{tx.Id}/confirm",
                     new StringContent("{", Encoding.UTF8, "application/json"));
-                invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+                invalid.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+                (await TitleAsync(invalid)).Should().Be("section-forbidden");
             }
 
             var row = await RowAsync(question.Id);

@@ -43,7 +43,7 @@ public sealed class PanelBarcodesController : ControllerBase
     /// Sayıyı tekrar yazmak yerine ona bağlıyoruz ki ikisi ayrışamasın.</summary>
     private const int MaxCount = CatalogLimits.MaxBulkVariants;
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("next")]
     public async Task<IActionResult> Next([FromQuery] int count, CancellationToken ct)
     {

@@ -48,6 +48,7 @@ public sealed class PanelWhatsAppLabelRulesController : ControllerBase
     }
 
     [HttpGet]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         var licenseId = await PanelLicenseScope.ResolveAsync(_db, User.GetTenantCustomerId(), ct);
@@ -69,6 +70,7 @@ public sealed class PanelWhatsAppLabelRulesController : ControllerBase
     }
 
     [HttpPut("{eventKey}")]
+    [PanelAccess(PanelSection.WhatsApp)]
     public async Task<IActionResult> Put(
         string eventKey, [FromBody] RuleRequest req, CancellationToken ct)
     {

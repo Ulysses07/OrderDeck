@@ -103,7 +103,7 @@ public sealed class PanelProductsController : ControllerBase
     /// </summary>
     private bool HidesCost => User.GetOperatorRole() == OperatorRoles.Stock;
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet]
     public async Task<IActionResult> List(
         [FromQuery] Guid? categoryId,
@@ -238,7 +238,7 @@ public sealed class PanelProductsController : ControllerBase
     /// ayrı bir normalleştirilmiş kolon açmak, kazandığından fazlasına mal
     /// olurdu.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpGet("axis-values")]
     public async Task<IActionResult> AxisValues(
         [FromQuery] string? name, CancellationToken ct)
@@ -279,7 +279,7 @@ public sealed class PanelProductsController : ControllerBase
         return Ok(new AxisValuesDto(axisName, values));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog | PanelSection.Stock)]
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> Get(Guid id, CancellationToken ct)
     {
@@ -292,7 +292,7 @@ public sealed class PanelProductsController : ControllerBase
         return Ok(await ToDtoAsync(product, ct));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] UpsertRequest req, CancellationToken ct)
     {
@@ -348,7 +348,7 @@ public sealed class PanelProductsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = product.Id }, await ToDtoAsync(saved!, ct));
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(
         Guid id, [FromBody] UpsertRequest req, CancellationToken ct)
@@ -518,7 +518,7 @@ public sealed class PanelProductsController : ControllerBase
         }
     }
 
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
@@ -621,7 +621,7 @@ public sealed class PanelProductsController : ControllerBase
     /// <para>Ters yön (<see cref="Unarchive"/>) ürünü <b>kodsuz</b> geri
     /// getirir; yeni kod istemek panelin işi.</para>
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("{id:guid}/archive")]
     public async Task<IActionResult> Archive(Guid id, CancellationToken ct)
     {
@@ -690,7 +690,7 @@ public sealed class PanelProductsController : ControllerBase
     /// doldurmaya mahkûm ederdi). Kodsuz ürün sunucuda hiçbir şeyi bozmaz,
     /// yalnızca yayında eşleşmez.
     /// </summary>
-    [AllowStockStaff]
+    [PanelAccess(PanelSection.Catalog)]
     [HttpPost("{id:guid}/unarchive")]
     public async Task<IActionResult> Unarchive(Guid id, CancellationToken ct)
     {
@@ -727,7 +727,7 @@ public sealed class PanelProductsController : ControllerBase
             return Problem(title: "invalid-price",
                 detail: "Fiyat ve maliyet negatif olamaz.", statusCode: 400);
 
-        // Slug bilerek "stock-staff-forbidden"dan ayrı: o "bu uç tamamen kapalı"
+        // Slug bilerek "section-forbidden"dan ayrı: o "bu uç tamamen kapalı"
         // demek, bu ise "uç açık ama şu alan yasak". Panel ikisini ayrı ele
         // alabilmeli (biri sayfayı gizler, öbürü tek girdiyi).
         if (HidesCost && req.Cost is not null)

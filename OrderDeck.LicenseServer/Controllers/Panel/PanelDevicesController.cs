@@ -31,6 +31,7 @@ public sealed class PanelDevicesController : ControllerBase
     public sealed record RegisterDeviceRequest(string DeviceId, string Platform, string PushToken);
 
     [HttpPost]
+    [PanelAccess(PanelAudience.UsableSection)]
     public async Task<IActionResult> Register([FromBody] RegisterDeviceRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.DeviceId) ||
@@ -77,6 +78,7 @@ public sealed class PanelDevicesController : ControllerBase
     }
 
     [HttpDelete("{token}")]
+    [PanelAccess(PanelAudience.AnyOperator)]
     public async Task<IActionResult> Unregister(string token, CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();
@@ -90,6 +92,7 @@ public sealed class PanelDevicesController : ControllerBase
     }
 
     [HttpGet]
+    [PanelAccess(PanelAudience.OwnerOnly)]
     public async Task<IActionResult> List(CancellationToken ct)
     {
         var customerId = User.GetTenantCustomerId();

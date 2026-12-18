@@ -154,9 +154,10 @@ public sealed class OperatorAccessTests(SqlServerContainerFixture sql)
         await SetMaskAsync(factory, seed.OnL1.Id, null);
         (await PanelReadAsync(factory, client, login.Token, claim)).Sections.Should().Be(PanelSection.None);
 
-        // Rol sonucu belirlemez: stok rolündeki elemanın maskesi yalnız siparişse erişimi yalnız sipariştir.
+        // Rol sonucu belirlemez: stok rolündeki elemanın maskesi yalnız siparişse erişimi yalnız sipariştir. L1 açık:
+        // Y08'den beri panel isteği de güncel sürüm ister.
         var stock = await ReadLoginAsync(await OperatorLoginAsync(client, seed.StockOnL1, [Min]));
-        (await PanelReadAsync(factory, client, stock.Token, null)).Should().Be(
+        (await PanelReadAsync(factory, client, stock.Token, [Min])).Should().Be(
             new PanelAccess(false, seed.CustomerId, seed.StockOnL1.Id, seed.L1, PanelSection.Orders, true));
 
         // Sahip başlıksız, tam ve bağsız.
@@ -342,7 +343,8 @@ public sealed class OperatorAccessTests(SqlServerContainerFixture sql)
         PanelFactory factory, HttpClient client, string token, string[]? version)
     {
         factory.Reset();
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/panel/categories");
+        // Her elemana açık ortak okuma (Y08): maske ne olursa olsun 200, erişim yine her istekte okunur.
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/panel/access");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (version is not null) request.Headers.TryAddWithoutValidation(Header, version);
         var resp = await client.SendAsync(request);

@@ -43,6 +43,7 @@ public sealed class PanelStatsController : ControllerBase
         DateTimeOffset LastUpdatedAt);
 
     [HttpGet]
+    [PanelAccess(PanelSection.Reports)]
     public async Task<IActionResult> Get([FromQuery] string? range, CancellationToken ct)
     {
         var rangeMode = range?.ToLowerInvariant() switch

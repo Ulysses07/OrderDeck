@@ -7,7 +7,7 @@ using OrderDeck.LicenseServer.Services.Bank;
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
 /// <summary>Yetkili ve başlık taşıyan isteği, model bağlamasından önce kiracının panel lisansına bağlar.</summary>
-public sealed class PanelBankLicenseScopeFilter(BankTransferReader reader, bool ownerOnly = false) : IAsyncResourceFilter
+public sealed class PanelBankLicenseScopeFilter(BankTransferReader reader) : IAsyncResourceFilter
 {
     private const string Header = "X-OrderDeck-Bank-License";
     private static readonly object VerifiedLicenseKey = new();
@@ -15,10 +15,10 @@ public sealed class PanelBankLicenseScopeFilter(BankTransferReader reader, bool 
     public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
     {
         var httpContext = context.HttpContext;
-        // Rolü reddedilen isteklerde mevcut model bağlama ve yetki sırası korunur.
+        // Bölüm, sahip ve sürüm reddi bu filtreden önce yetki aşamasında döner (PanelAccessFilter); kapıyı geçmemiş bir
+        // istek yine de buraya ulaşırsa başlık sorgulanmaz, lisans aranmaz.
         if (!httpContext.Request.Headers.TryGetValue(Header, out var values)
-            || !StockStaffScopeFilter.IsAllowed(context)
-            || (ownerOnly && httpContext.User.IsOperator()))
+            || !PanelAccessFilter.IsAllowed(context))
         {
             await next();
             return;

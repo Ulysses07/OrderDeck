@@ -118,7 +118,7 @@ public sealed class BankRevertTests : IClassFixture<BankTransfersApiFactory>
         var stock = await OperatorClientAsync(tenant.Client, OperatorRoles.Stock);
         var denied = await RevertRawAsync(stock.Client, probe.Id, RevertBody("other", 2));
         denied.StatusCode.Should().Be(HttpStatusCode.Forbidden, hal);
-        (await TitleAsync(denied)).Should().Be("stock-staff-forbidden", hal);
+        (await TitleAsync(denied)).Should().Be("section-forbidden", hal);
         (await RowAsync(probe.Id)).Should().BeEquivalentTo(probeBefore, o => o.Excluding(m => m.BankTransaction),
             "reddedilen istek yazmaz");
         (await EventsAsync(probe.Id)).Select(e => e.Action).Should().Equal(BankDecisionActions.Confirmed);

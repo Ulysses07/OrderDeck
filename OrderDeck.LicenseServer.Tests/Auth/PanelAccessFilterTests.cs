@@ -109,7 +109,7 @@ public sealed class PanelAccessFilterTests
             ("çoğul aynı", [new PanelAccessAttribute(PanelSection.Payments), new PanelAccessAttribute(PanelSection.Payments)]),
             ("çelişkili hedef", [new PanelAccessAttribute(PanelAudience.OwnerOnly), new PanelAccessAttribute(PanelAudience.AnyOperator)]),
             ("çelişkili bölüm", [new PanelAccessAttribute(PanelSection.Payments), new PanelAccessAttribute(PanelAudience.UsableSection)]),
-            ("ilgisiz metadata", [new AuthorizeAttribute(), new AllowStockStaffAttribute()]),
+            ("ilgisiz metadata", [new AuthorizeAttribute(), new ApiControllerAttribute()]),
         };
         foreach (var (name, metadata) in invalid)
         {
@@ -362,7 +362,8 @@ public sealed class PanelAccessFilterTests
     }
 
     /// <summary>
-    /// Filtreyi genel kayda alan (Y08 öncesi yalnız bu testte) ve yalnız sınama denetleyicisini ekleyen fabrika.
+    /// Yalnız sınama denetleyicisini ekleyen fabrika; filtre Y08'den beri uygulamada genel kayıtlıdır, kayıt yoksa
+    /// (ör. ileride kaldırılırsa) burada eklenir ki bu sınamalar yine gerçek sırayı ölçsün.
     /// Test derlemesi uygulama parçası yapılmaz; başka testlerin uç envanteri değişmez.
     /// </summary>
     private sealed class FilterFactory : ApiFactory

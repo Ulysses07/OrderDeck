@@ -65,6 +65,7 @@ public sealed class PanelShipmentsController : ControllerBase
     /// Default sıralama: en yeni (UpdatedAt DESC).
     /// </summary>
     [HttpGet]
+    [PanelAccess(PanelSection.Orders)]
     public async Task<IActionResult> List(
         [FromQuery] string? status,
         [FromQuery] string? customerId,
