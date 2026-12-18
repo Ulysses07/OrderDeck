@@ -119,6 +119,28 @@ public class LabelRepositoryTests
         repo.CountUnprintedOffBroadcast().Should().Be(list.Count, "sayaç listeyle aynı kuralı sayar");
     }
 
+    // W03 incelemesi: tek add-sale komutunun satırları sunucunun aynı anını taşır (AddedAt eşit). Eşitlikte sıra
+    // tanımsız kalsaydı liste her yeniden okumada satırların yerini değiştirebilirdi; kimlik sırası her okumada ve her
+    // bilgisayarda aynıdır (kimlikler sunucudan iner).
+    [Fact]
+    public void BasilmamisYayinDisi_AyniAnEklenenler_KimlikSirasiyla()
+    {
+        var (db, repo, _, cid) = Fx();
+        using var conn = db;
+        new SessionRepository(db).Insert(new StreamSession("gun-19", "Yayın dışı satışlar — 19.12", 1_000, 2_000,
+            System.Array.Empty<string>(), null));
+        foreach (var id in new[] { "g19-c", "g19-a", "g19-b" })
+            repo.Insert(MakeLabel(id, "gun-19", cid) with { AddedAt = 300 });
+        using (var c = db.Open())
+            Dapper.SqlMapper.Execute(c,
+                @"UPDATE StreamSession SET Origin = 'remote', Authority = 'server', ReleasedAt = StartedAt,
+                         OffBroadcastDay = '2026-12-19'
+                  WHERE Id = 'gun-19'");
+
+        repo.GetUnprintedOffBroadcast().Select(l => l.Id).Should().Equal(
+            new[] { "g19-a", "g19-b", "g19-c" }, "aynı gün ve aynı AddedAt'te kimlik sırası (eklenme sırası değil)");
+    }
+
     // N07: Delete_removes_label_from_unprinted testi kaldırıldı — LabelRepository.Delete
     // kasıtlı olarak silindi (fiziksel DELETE mezar taşını yok eder, bkz. LabelRepository).
 

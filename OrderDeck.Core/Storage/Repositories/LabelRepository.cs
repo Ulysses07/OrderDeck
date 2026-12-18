@@ -114,7 +114,8 @@ public sealed class LabelRepository
                 AND " + NotCoveredByPendingCommand;
 
     /// <summary>"Basılmamış yayın dışı etiketler" listesi (plan 2026-12-18 W03): bütün günlerin basılabilir satırları,
-    /// gün (<c>OffBroadcastDay</c>, <c>yyyy-MM-dd</c>) ve <c>AddedAt</c> sırasıyla. Seçim kuralı
+    /// gün (<c>OffBroadcastDay</c>, <c>yyyy-MM-dd</c>) ve <c>AddedAt</c> sırasıyla; eşitlikte <c>Id</c> (tek
+    /// <c>add-sale</c>'in satırları sunucunun aynı anını taşır, liste her okumada aynı sırada gelsin). Seçim kuralı
     /// <see cref="UnprintedOffBroadcastFilter"/>; sayaç <see cref="CountUnprintedOffBroadcast"/> aynı kuralı sayar.</summary>
     public IReadOnlyList<Label> GetUnprintedOffBroadcast()
     {
@@ -124,7 +125,7 @@ public sealed class LabelRepository
                      Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
               FROM Label
               WHERE " + UnprintedOffBroadcastFilter + @"
-              ORDER BY (SELECT s.OffBroadcastDay FROM StreamSession s WHERE s.Id = Label.SessionId), AddedAt").ToList();
+              ORDER BY (SELECT s.OffBroadcastDay FROM StreamSession s WHERE s.Id = Label.SessionId), AddedAt, Id").ToList();
         return rows.Select(Map).ToList();
     }
 
