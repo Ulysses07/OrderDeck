@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Services.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
@@ -26,12 +27,17 @@ public sealed class PanelOperatorsController : ControllerBase
     private readonly LicenseDbContext _db;
     private readonly PasswordHasher _hasher;
     private readonly IAuditService _audit;
+    private readonly IOptions<OperatorPanelOptions> _panel;
+    private readonly ILogger<PanelOperatorsController> _log;
 
-    public PanelOperatorsController(LicenseDbContext db, PasswordHasher hasher, IAuditService audit)
+    public PanelOperatorsController(LicenseDbContext db, PasswordHasher hasher, IAuditService audit,
+        IOptions<OperatorPanelOptions> panel, ILogger<PanelOperatorsController> log)
     {
         _db = db;
         _hasher = hasher;
         _audit = audit;
+        _panel = panel;
+        _log = log;
     }
 
     /// <summary>
@@ -72,6 +78,12 @@ public sealed class PanelOperatorsController : ControllerBase
     public const string PermissionsConflictTitle = "permissions-conflict";
 
     /// <summary>
+    /// Panel eşiği (<c>OperatorPanel__MinClientVersion</c>) boş ya da bozukken seçim yazımının 503 başlığı. Açılış
+    /// geri alınamaz ve eşiksiz açılmış lisansın her elemanı 409 alırdı; hata elemanı değil açılış isteğini durdurur.
+    /// </summary>
+    public const string PanelThresholdMissingTitle = "panel-threshold-missing";
+
+    /// <summary>
     /// Sahip, ilk etkin lisansına yeni eleman ekler. Seçilmeyen bölümler kapalıdır. Sahip bir seçim dizisi
     /// gönderdiyse (<c>[]</c> dahil) bağlı lisansın kutucukları, henüz açılmadıysa, davetle aynı veritabanı
     /// işleminde açılır; o andan itibaren lisansın elemanları güncel panel ister.
@@ -107,6 +119,8 @@ public sealed class PanelOperatorsController : ControllerBase
         if (req.Permissions is not null && !PanelSections.TryParse(req.Permissions, out sections))
             return Problem(title: "invalid-permissions",
                 detail: "Bölüm seçimi geçersiz.", statusCode: 400);
+        if (req.Permissions is not null && ThresholdMissing() is { } missing)
+            return missing;
 
         var customerId = User.GetTenantCustomerId();
         var licenseId = await ResolveLicenseAsync(customerId, ct);
@@ -232,6 +246,8 @@ public sealed class PanelOperatorsController : ControllerBase
             || !PanelSections.TryParse(req.ExpectedPermissions, out var expected))
             return Problem(title: "invalid-permissions",
                 detail: "Bölüm seçimi geçersiz.", statusCode: 400);
+        if (ThresholdMissing() is { } missing)
+            return missing;
 
         var customerId = User.GetTenantCustomerId();
         var now = DateTimeOffset.UtcNow;
@@ -281,6 +297,19 @@ public sealed class PanelOperatorsController : ControllerBase
         await transaction.CommitAsync(ct);
 
         return Ok(ToDto(current));
+    }
+
+    /// <summary>
+    /// Seçim yazımından (ve lisans açılışından) önce panel eşiği: boş ya da ayrıştırılamıyorsa 503, hiçbir şey
+    /// yazılmaz. Eşik geçerliyse null.
+    /// </summary>
+    private ObjectResult? ThresholdMissing()
+    {
+        if (_panel.Value.ParseMinClientVersion() is not null) return null;
+        _log.LogError("Panel eşiği {Key} boş ya da bozuk; bölüm seçimi yazılmadı, lisans açılmadı.",
+            $"{OperatorPanelOptions.Section}__{nameof(OperatorPanelOptions.MinClientVersion)}");
+        return Problem(title: PanelThresholdMissingTitle,
+            detail: "Ekip yetkileri şu an kaydedilemiyor. Biraz sonra yeniden dene.", statusCode: 503);
     }
 
     private ObjectResult PermissionsConflict() =>

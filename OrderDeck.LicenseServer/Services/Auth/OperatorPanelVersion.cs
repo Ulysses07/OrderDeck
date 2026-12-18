@@ -18,7 +18,8 @@ public sealed class OperatorPanelOptions
 
     /// <summary>
     /// Boş veya ayrıştırılamayan değer tanımsız sayılır: kutucukları açılmış lisansın her elemanı
-    /// <c>panel-update-required</c> alır (kapalı-hata). Açılmamış lisans ve sahip etkilenmez.
+    /// <c>panel-update-required</c> alır (kapalı-hata). Açılmamış lisans ve sahip etkilenmez. Eşik yokken yeni
+    /// lisans da açılmaz: seçimli davet ve seçim kaydı 503 <c>panel-threshold-missing</c> alır.
     /// </summary>
     public string? MinClientVersion { get; set; }
 
