@@ -150,6 +150,16 @@ public sealed class OperatorAccessTests(SqlServerContainerFixture sql)
         (await PanelReadAsync(factory, client, login.Token, claim)).Should().Be(
             access with { Sections = PanelSection.Catalog | PanelSection.Stock, SectionsEnabled = true });
 
+        // Yenilemeden sonra da güncel seçim geçer: yeni jeton bölüm taşımaz, maske yine her istekte okunur.
+        var renewed = await ReadLoginAsync(await RefreshAsync(client, login.RefreshToken, [Min]));
+        (await PanelReadAsync(factory, client, renewed.Token, [Min])).Should().Be(
+            access with { Sections = PanelSection.Catalog | PanelSection.Stock, SectionsEnabled = true });
+        await SetMaskAsync(factory, seed.OnL1.Id, (int)PanelSection.Reports);
+        (await PanelReadAsync(factory, client, renewed.Token, [Min])).Should().Be(
+            access with { Sections = PanelSection.Reports, SectionsEnabled = true }, "yenilenmiş jeton da yeni maskeyi görür");
+        (await PanelReadAsync(factory, client, login.Token, [Min])).Sections.Should().Be(PanelSection.Reports);
+        await SetMaskAsync(factory, seed.OnL1.Id, (int)(PanelSection.Catalog | PanelSection.Stock));
+
         // Eski imajın eklediği null maske hiçbir bölüm açmaz.
         await SetMaskAsync(factory, seed.OnL1.Id, null);
         (await PanelReadAsync(factory, client, login.Token, claim)).Sections.Should().Be(PanelSection.None);
@@ -159,6 +169,13 @@ public sealed class OperatorAccessTests(SqlServerContainerFixture sql)
         var stock = await ReadLoginAsync(await OperatorLoginAsync(client, seed.StockOnL1, [Min]));
         (await PanelReadAsync(factory, client, stock.Token, [Min])).Should().Be(
             new PanelAccess(false, seed.CustomerId, seed.StockOnL1.Id, seed.L1, PanelSection.Orders, true));
+
+        // Tutarsız erişim: jetondaki rol veritabanındakiyle artık uyuşmuyor → 401, erişim verisi yazılmaz. Rol geri
+        // dönünce aynı jeton yeniden geçer (aşağıdaki iptal sınaması rolden bağımsız kalsın).
+        await SetRoleAsync(factory, seed.StockOnL1.Id, OperatorRoles.Staff);
+        await ExpectRejectedAsync(factory, client, stock.Token);
+        await SetRoleAsync(factory, seed.StockOnL1.Id, OperatorRoles.Stock);
+        (await PanelReadAsync(factory, client, stock.Token, [Min])).Sections.Should().Be(PanelSection.Orders);
 
         // Sahip başlıksız, tam ve bağsız.
         var owner = await OwnerLoginAsync(client, seed);
@@ -266,6 +283,13 @@ public sealed class OperatorAccessTests(SqlServerContainerFixture sql)
         await using var scope = factory.Services.CreateAsyncScope();
         (await SqlDb(scope).OperatorUsers.Where(o => o.Id == operatorId)
             .ExecuteUpdateAsync(s => s.SetProperty(o => o.SectionMask, mask))).Should().Be(1);
+    }
+
+    private static async Task SetRoleAsync(PanelFactory factory, Guid operatorId, string role)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        (await SqlDb(scope).OperatorUsers.Where(o => o.Id == operatorId)
+            .ExecuteUpdateAsync(s => s.SetProperty(o => o.Role, role))).Should().Be(1);
     }
 
     private static async Task<Snapshot> SnapshotAsync(PanelFactory factory)
