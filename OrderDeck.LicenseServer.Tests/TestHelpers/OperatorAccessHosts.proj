@@ -3,10 +3,12 @@
      Y32 provasının sürümleri: X = yetki öncesi master (stok düzeltmeleri birleşmiş, #589), A = ilk kesimin sunucusu
      (Y00–Y31 tamam). B güncel ağaçtır ve süreç içinde koşar; burada derlenmez.
      Aşağıdaki Sha'lar tek kaynaktır; OperatorAccessRollbackTests bu dosyadan okur. Prova, derlenmiş sunucu DLL'inin
-     ürün sürümündeki commit Sha'yla aynı değilse (Sha değişti, derleme yinelenmedi) ya da A'nın imaj yolları (sunucu
-     ağaçları ve kök derleme dosyaları) HEAD'le, X'inkiler origin/master'la aynı değilse başarısız olur. Son sunucu
-     commit'inden sonra A'yı yeniden sabitleyip derleyin; birleşmeden sonra A'yı birleşmiş master commit'ine taşıyın
-     (dal silinince eski Sha kaybolur). -->
+     ürün sürümündeki commit Sha'yla aynı değilse (Sha değişti, derleme yinelenmedi) ya da kaynak sabitleri bayatsa
+     başarısız olur. Birleşmeden önce A'nın imaj yolları (sunucu ağaçları ve kök derleme dosyaları) HEAD'le, X'inkiler
+     origin/master'la aynı olmalı. Birleşmeden sonra (A origin/master'ın atası) A prodda koşan geri dönüş hedefidir ve
+     origin/master'la aynı olmalı; X ilk kesimin hedefi olarak A'nın atası kalır, A'yı içeren commit'e taşınmaz. Son
+     sunucu commit'inden sonra A'yı yeniden sabitleyip derleyin; birleşmeden sonra A'yı birleşmiş master commit'ine
+     taşıyın (dal silinince eski Sha kaybolur). -->
 <Project DefaultTargets="Build">
   <PropertyGroup>
     <Tests>OrderDeck.LicenseServer.Tests</Tests>

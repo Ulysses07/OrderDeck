@@ -61,13 +61,20 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
 
     /// <summary>
     /// Sabitler ya da derlenmiş sürümler bayatsa prova yeşil kalmasın; fark atlama değil başarısızlıktır, ileti
-    /// düzeltmeyi söyler. Önce koşacak ikili: <c>obj/Y32/{sürüm}</c> altındaki sunucu DLL'inin ürün sürümünde '+'dan
-    /// sonraki commit sabit Sha olmalı; Sha değişip derleme yinelenmediyse eski kod koşmaz. Sonra kaynak: A'nın imaj
-    /// yolları HEAD'inkilerle (dağıtılacak kod), X'inkiler <c>origin/master</c>'ınkilerle (prodda koşan, geri dönüş
-    /// hedefi) birebir aynı olmalı (<c>git rev-parse</c> dizinde ağacı, dosyada blob'u verir). Y32 son sunucu
-    /// commit'inden sonra, yayın penceresinden önce yeniden koşulur.
+    /// düzeltmeyi söyler. Önce koşacak ikili (<see cref="AssertBuiltFromPins"/>), sonra kaynak
+    /// (<see cref="AssertSourcePins"/>). Y32 son sunucu commit'inden sonra, yayın penceresinden önce yeniden koşulur.
     /// </summary>
     private static void AssertPinsCurrent()
+    {
+        AssertBuiltFromPins();
+        AssertSourcePins();
+    }
+
+    /// <summary>
+    /// <c>obj/Y32/{sürüm}</c> altındaki sunucu DLL'inin ürün sürümünde '+'dan sonraki commit sabit Sha olmalı; Sha
+    /// değişip derleme yinelenmediyse eski kod koşmaz.
+    /// </summary>
+    private static void AssertBuiltFromPins()
     {
         foreach (var image in new[] { "A", "X" })
         {
@@ -78,15 +85,69 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
                 $"{image} ikilisi ({dll}, ürün sürümü '{product}') {HostsProj} içindeki sabit commit'ten derlenmiş " +
                 $"olmalı. Sabit değişti ama derleme yinelenmedi: {BuildCommand}");
         }
+    }
 
-        foreach (var (image, against) in new[] { ("A", "HEAD"), ("X", "origin/master") })
-            foreach (var path in ImagePaths)
-                Git($"rev-parse {Shas[image]}:{path}").Should().Be(Git($"rev-parse {against}:{path}"),
-                    $"{image} ({Shas[image]}) {path} {against} ile aynı olmalı. {image} bayat: " +
-                    $"{HostsProj} içindeki {image} Sha'sını {against} commit'ine sabitleyin, sonra {BuildCommand}");
+    /// <summary>
+    /// Her sabit temsil ettiği commit'le karşılaştırılır; hareketli bir dalla değil. Hangisi olduğu A'nın
+    /// <c>origin/master</c>'a girip girmediğine bağlıdır (A, origin/master'ın atası mı; depo squash ile birleştirir,
+    /// birleşmeden sonra A birleşmiş master commit'ine taşınır). İmaj yolları <c>git rev-parse</c> ile karşılaştırılır:
+    /// dizinde ağacı, dosyada blob'u verir.
+    /// <list type="bullet">
+    /// <item>Birleşmeden önce (ilk kesim): A'nın imaj yolları HEAD'inkilerle (dağıtılacak kod), X'inkiler
+    /// origin/master'ınkilerle (prodda koşan, ilk kesimin geri dönüş hedefi) aynı olmalı.</item>
+    /// <item>Birleşmeden sonra origin/master A'yı içerir; X'i onunla karşılaştırmak X'i A'ya eşitlemeyi ister ve
+    /// X → A → X artık geri dönüş sınamaz. X ilk kesimin hedefi olarak sabit kalır: A'nın atasıdır, A'yı içermez. A
+    /// prodda koşan geri dönüş hedefidir (plan "Sonraki geri dönüş"): imaj yolları origin/master'ınkilerle aynı olmalı;
+    /// B güncel ağaçtır.</item>
+    /// </list>
+    /// </summary>
+    private static void AssertSourcePins()
+    {
+        string a = Shas["A"], x = Shas["X"];
+        if (!IsAncestor(a, "origin/master"))
+        {
+            SamePaths("A", "HEAD",
+                $"A bayat: {HostsProj} içindeki A Sha'sını HEAD commit'ine sabitleyin, sonra {BuildCommand}");
+            SamePaths("X", "origin/master",
+                "X, ilk kesimden önce prodda koşan sürüm olmalı. origin/master A'yı henüz içermiyorsa " +
+                $"{HostsProj} içindeki X Sha'sını origin/master'a sabitleyin, sonra {BuildCommand}. A birleştiyse " +
+                "X'e dokunmayın, A'yı birleşmiş master commit'ine taşıyın: A'yı içeren commit'e sabitlenen X ile " +
+                "X → A → X geri dönüş sınamaz");
+            return;
+        }
+
+        (IsAncestor(x, a) && !IsAncestor(a, x)).Should().BeTrue(
+            $"birleşmeden sonra X ({x}) ilk kesimin geri dönüş hedefi olarak kalır: A'nın ({a}) atası olmalı, A'yı " +
+            "içermemeli. X'i origin/master'a ya da A'yı içeren başka bir commit'e taşımayın; A birleşmeden önce prodda " +
+            $"koşan master commit'ine sabitleyin, sonra {BuildCommand}");
+        SamePaths("A", "origin/master",
+            "birleşmeden sonra A prodda koşan geri dönüş hedefidir, B güncel ağaçtır. " +
+            $"{HostsProj} içindeki A Sha'sını origin/master'daki dağıtılmış commit'e sabitleyin, sonra {BuildCommand}");
+    }
+
+    private static void SamePaths(string image, string against, string fix)
+    {
+        foreach (var path in ImagePaths)
+            Git($"rev-parse {Shas[image]}:{path}").Should().Be(Git($"rev-parse {against}:{path}"),
+                $"{image} ({Shas[image]}) {path} {against} ile aynı olmalı. {fix}");
+    }
+
+    /// <summary><c>git merge-base --is-ancestor</c>: çıkış 0 evet, 1 hayır; başka kod (bilinmeyen commit) hata.</summary>
+    private static bool IsAncestor(string ancestor, string descendant)
+    {
+        var (exit, _, stderr) = RunGit($"merge-base --is-ancestor {ancestor} {descendant}");
+        exit.Should().BeOneOf([0, 1], $"git merge-base --is-ancestor {ancestor} {descendant}: {stderr}");
+        return exit == 0;
     }
 
     private static string Git(string args)
+    {
+        var (exit, stdout, stderr) = RunGit(args);
+        exit.Should().Be(0, $"git {args}: {stderr}");
+        return stdout;
+    }
+
+    private static (int Exit, string Stdout, string Stderr) RunGit(string args)
     {
         var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(
             OperatorScopePreflight.FindRepoFile(HostsProj))))!;
@@ -98,8 +159,7 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
         var stdout = git.StandardOutput.ReadToEnd();
         var stderr = git.StandardError.ReadToEnd();
         git.WaitForExit();
-        git.ExitCode.Should().Be(0, $"git {args}: {stderr.Trim()}");
-        return stdout.Trim();
+        return (git.ExitCode, stdout.Trim(), stderr.Trim());
     }
 
     // Prodda sürümler aynı JWT anahtarını paylaşır: bir imajın verdiği oturum sonrakinde geçerlidir.
