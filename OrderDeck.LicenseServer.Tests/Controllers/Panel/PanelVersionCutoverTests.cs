@@ -108,7 +108,12 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
 
         // Yan etkili yollar: her biri ayrı ve aynı kopyada.
         actual.UnionWith(await NewAnnouncementAsync(replay, at, hash, credential, xRows));
-        actual.UnionWith(await CatalogWriteAsync(replay, at, hash, credential, xRows));
+        // Katalog yazımı ayrı işlemle ölçülür ve okuma kümesine katılmaz: okuma anahtarı yazımın 403'ünü örtmesin.
+        // Her geçerli eleman X'te katalog işi yaptığı lisanslara, yalnız onlara yazmalı.
+        var catalogWrites = await CatalogWriteAsync(replay, at, hash, credential, xRows);
+        catalogWrites.Should().BeEquivalentTo(
+            x.Reference.Where(k => k.Operation == "catalog").Select(k => k with { Operation = "catalog.write" }),
+            "katalog yazımı her elemanda X'in katalog lisanslarıyla aynı olmalı");
         await ReceiptDecisionAsync(replay, at, hash, credential, xRows, x.Reference);
         await BankMatchingAsync(replay, at, hash, credential, xRows, x.Reference);
 
@@ -258,7 +263,10 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
         return keys;
     }
 
-    /// <summary>Katalog yazımı (ayrı kopya): her geçerli eleman bir kategori açar, yazıldığı lisans ölçülür.</summary>
+    /// <summary>
+    /// Katalog yazımı (ayrı kopya): her geçerli eleman bir kategori açar, yazıldığı lisans <c>catalog.write</c> olarak
+    /// ölçülür. 403 alan elemanın anahtarı yoktur; çağıran bunu X'in katalog kümesiyle eleman başına karşılaştırır.
+    /// </summary>
     private async Task<HashSet<ScopeKey>> CatalogWriteAsync(
         Replay replay, DateTimeOffset at, string hash, string credential, Dictionary<string, List<string>> xRows)
     {
@@ -277,7 +285,7 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
             }
             resp.StatusCode.Should().Be(HttpStatusCode.Created, raw);
             var id = JsonDocument.Parse(raw).RootElement.GetProperty("id").GetGuid();
-            keys.Add(new ScopeKey(op.Id, "catalog", await LicenseOfAsync(copy.Connection, "Categories", id)));
+            keys.Add(new ScopeKey(op.Id, "catalog.write", await LicenseOfAsync(copy.Connection, "Categories", id)));
         }
         keys.Should().NotBeEmpty();
         return keys;
@@ -448,6 +456,10 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
             "açılmamış L2 okuma");
         await ReadLoginAsync(await SendAsync(http, HttpMethod.Post, "/api/v1/auth/operator-refresh", null, null,
             new { refreshToken = e2.RefreshToken }));
+        // Sürüm kapısı hesaba değil elemanın bağlı lisansına bakar: aynı hesabın L1'i açık olsa da L2 elemanı eski
+        // panelle yeniden giriş yapabilir.
+        await ReadLoginAsync(await SendAsync(http, HttpMethod.Post, "/api/v1/auth/operator-login", null, null,
+            new { email = seed.OnL2Email, password = seed.Credential }));
         await ExpectStatusAsync(SendAsync(http, HttpMethod.Post, "/api/panel/devices", e2.Token, null,
             new { deviceId = $"dev-{Guid.NewGuid():N}", platform = Android, pushToken = $"fcm-{Guid.NewGuid():N}" }),
             HttpStatusCode.NoContent, "açılmamış L2 cihaz kaydı");
@@ -490,6 +502,17 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
             (!row.TryGetProperty("customerId", out var customerId) || customerId.ValueKind == JsonValueKind.Null)
                 .Should().BeTrue("müşteri bölümü kapalıyken müşteri bağı dönmez");
         }
+        // CSV'nin kaynağı rapor görünümü: aynı yayının satırı önbelleksiz gelir, sipariş ve müşteri kimliği taşımaz.
+        using (var resp = await SendAsync(http, HttpMethod.Get, $"/api/panel/sessions/{seed.Session}/orders?view=reports",
+                   renewed.Token, min))
+        {
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            resp.Headers.CacheControl?.NoStore.Should().BeTrue("CSV yanıtı önbelleğe alınmaz");
+            var row = JsonDocument.Parse(raw).RootElement.EnumerateArray().Should().ContainSingle().Subject;
+            foreach (var field in new[] { "id", "customerId" })
+                row.TryGetProperty(field, out _).Should().BeFalse($"rapor satırında {field} yok");
+        }
 
         // Yalnız catalog kapalı: stok listesi ve ürün ayrıntısı çalışır, katalog alanları dönmez, katalog görünümü 403.
         string[] noCatalog = PanelSections.Keys(PanelSection.All & ~PanelSection.Catalog);
@@ -500,8 +523,10 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
         {
             var raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-            JsonDocument.Parse(raw).RootElement.GetProperty("items").EnumerateArray()
-                .Select(p => p.GetProperty("id").GetGuid()).Should().Equal(seed.Product);
+            var items = JsonDocument.Parse(raw).RootElement.GetProperty("items").EnumerateArray().ToList();
+            items.Select(p => p.GetProperty("id").GetGuid()).Should().Equal(seed.Product);
+            foreach (var field in new[] { "defaultPrice", "shelfLocation", "categoryId", "isArchived" })
+                items[0].TryGetProperty(field, out _).Should().BeFalse($"stok listesi satırında {field} yok");
         }
         using (var resp = await SendAsync(http, HttpMethod.Get, $"/api/panel/products/{seed.Product}?view=stock",
                    renewed.Token, min))
