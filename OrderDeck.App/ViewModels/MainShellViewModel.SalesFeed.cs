@@ -67,6 +67,7 @@ public sealed partial class MainShellViewModel
             RefreshHeroStats();
             RefreshSalesSyncStatus(_attention?.Invoke().SkippedSalesFeedItems ?? 0);
             RefreshRemoteSessions();            // W2-09: kendi yayınının devri ya da force-end'i bandı açar
+            RefreshOffBroadcastLabels();        // W04: "Yayın dışı (N)", açık liste, başka yerde basılan kuyruk satırı
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

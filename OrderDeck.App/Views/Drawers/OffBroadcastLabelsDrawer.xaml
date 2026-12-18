@@ -1,0 +1,115 @@
+<UserControl x:Class="OrderDeck.App.Views.Drawers.OffBroadcastLabelsDrawer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Language="tr-TR">
+    <!-- Basılmamış yayın dışı etiketler (plan 2026-12-18 W04): gün → müşteri → satır, çoklu seçim.
+         "Kuyruğa ekle" seçilenleri yazdırma kuyruğuna alır; basım kuyruğun Yazdır'ından yapılır.
+         Kuyruktaki satır "Kuyrukta" yazar ve seçilemez. Liste akış indikçe kabuk tarafından yeniden okunur. -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False" IsTabStop="False">
+            <StackPanel Margin="{StaticResource OD.Pad.4}">
+                <TextBlock Text="Panelden ya da müşteri kartından yazılmış, henüz hiçbir bilgisayarda basılmamış satışlar."
+                           TextWrapping="Wrap" Style="{StaticResource OD.Text.Hint}"/>
+                <TextBlock Text="Basılmamış yayın dışı etiket yok." Style="{StaticResource OD.Text.Hint}"
+                           Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibleConverter}}"/>
+
+                <Button Content="{Binding ToggleAllLabel}" IsEnabled="{Binding CanToggleAll}"
+                        HorizontalAlignment="Left" Margin="{StaticResource OD.Pad.Top4}"
+                        Style="{StaticResource OD.Button.Secondary}" Click="ToggleAll_OnClick"/>
+
+                <ItemsControl ItemsSource="{Binding Days}" Focusable="False" IsTabStop="False">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="{StaticResource OD.Pad.Top4}">
+                                <Border Background="{StaticResource OD.Brush.Surface2}" Padding="{StaticResource OD.Pad.3}">
+                                    <TextBlock Text="{Binding Title}" Style="{StaticResource OD.Text.Label}" Margin="0"/>
+                                </Border>
+                                <ItemsControl ItemsSource="{Binding Customers}" Focusable="False" IsTabStop="False">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="{StaticResource OD.Pad.Top3}">
+                                                <TextBlock Text="{Binding Name}" Style="{StaticResource OD.Text.Label}"
+                                                           FontWeight="SemiBold" Margin="0,0,0,2"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                                <ItemsControl ItemsSource="{Binding Rows}" Focusable="False" IsTabStop="False">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Grid Margin="0,0,0,2">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <!-- OD.CheckBox simgesi ve içerik payı. -->
+                                                                    <ColumnDefinition Width="28"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <!-- Tıklamayı satır boyunca tek kutu alır; metinler kendi sütunlarında. -->
+                                                                <CheckBox x:Name="RowCheck" Grid.ColumnSpan="4"
+                                                                          Style="{StaticResource OD.CheckBox}"
+                                                                          IsEnabled="{Binding CanSelect}"
+                                                                          IsChecked="{Binding IsSelected, Mode=TwoWay}">
+                                                                    <AutomationProperties.Name>
+                                                                        <MultiBinding StringFormat="{}{0}, {1:N2} lira">
+                                                                            <Binding Path="CodeText"/>
+                                                                            <Binding Path="Price"/>
+                                                                        </MultiBinding>
+                                                                    </AutomationProperties.Name>
+                                                                </CheckBox>
+                                                                <TextBlock Grid.Column="1" Text="{Binding CodeText}"
+                                                                           Style="{StaticResource OD.Text.Mono}"
+                                                                           VerticalAlignment="Center" IsHitTestVisible="False"
+                                                                           Opacity="{Binding Opacity, ElementName=RowCheck}"/>
+                                                                <TextBlock Grid.Column="2" Margin="8,0,8,0"
+                                                                           VerticalAlignment="Center" IsHitTestVisible="False"
+                                                                           TextTrimming="CharacterEllipsis"
+                                                                           Foreground="{StaticResource OD.Brush.Text}"
+                                                                           Opacity="{Binding Opacity, ElementName=RowCheck}">
+                                                                    <Run Text="{Binding TimeText, Mode=OneWay}"/>
+                                                                    <Run Text="·"/>
+                                                                    <Run Text="{Binding MessageText, Mode=OneWay}"/>
+                                                                </TextBlock>
+                                                                <StackPanel Grid.Column="3" Orientation="Horizontal"
+                                                                            VerticalAlignment="Center" IsHitTestVisible="False">
+                                                                    <TextBlock Text="Kuyrukta" Style="{StaticResource OD.Text.Hint}"
+                                                                               Margin="0,0,8,0" VerticalAlignment="Center"
+                                                                               Visibility="{Binding IsQueued, Converter={StaticResource BoolToVisibleConverter}}"/>
+                                                                    <TextBlock Text="{Binding Price, StringFormat='{}{0:N2} ₺'}"
+                                                                               Style="{StaticResource OD.Text.Mono}"
+                                                                               VerticalAlignment="Center"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Background="{StaticResource OD.Brush.Surface2}"
+                BorderBrush="{StaticResource OD.Brush.BorderStrong}" BorderThickness="0,1,0,0"
+                Padding="{StaticResource OD.Pad.4}">
+            <StackPanel>
+                <TextBlock Text="{Binding Message}" Style="{StaticResource OD.Text.Hint}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding Message, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <Button Content="{Binding AddToQueueLabel}"
+                        IsEnabled="{Binding HasSelection}" Margin="{StaticResource OD.Pad.Top3}"
+                        Style="{StaticResource OD.Button.Primary}" Click="AddToQueue_OnClick"/>
+                <Button Content="Kapat" HorizontalContentAlignment="Center" Margin="{StaticResource OD.Pad.Top3}"
+                        Style="{StaticResource OD.Button.Ghost}" Click="Close_OnClick"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

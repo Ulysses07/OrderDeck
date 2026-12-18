@@ -1285,6 +1285,31 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         }
     }
 
+    /// <summary>
+    /// Günlük yayın dışı oturumun aynası (plan 2026-12-18 D03, D08; tasarım §6): lisansın İstanbul günü için sunucunun
+    /// açtığı "Yayın dışı satışlar — GG.AA" oturumu. Sahipsiz ve makinesiz, açıldığı anda devredilmiş (<c>ReleasedAt</c>
+    /// açılış anı); <c>StartedAt</c> günün 00:00'ı, <c>EndedAt</c> ertesi 00:00 (İstanbul 2016'dan beri sabit UTC+3).
+    /// Akışta <c>offBroadcastDay</c> alanını taşır. Siparişleri <see cref="SeedOrder"/> ile eklenir.
+    /// </summary>
+    /// <param name="openedAt">Açılış anı; verilmezse günün başı.</param>
+    public Guid SeedOffBroadcastSession(DateOnly day, DateTimeOffset? openedAt = null, Guid? licenseId = null)
+    {
+        var id = Guid.NewGuid();
+        var start = new DateTimeOffset(day.ToDateTime(TimeOnly.MinValue), TimeSpan.FromHours(3));
+        lock (_gate)
+        {
+            var s = _serverSessions[id] = new ServerSession
+            {
+                Id = id, LicenseId = licenseId ?? LicenseId,
+                Title = $"Yayın dışı satışlar — {day.ToString("dd.MM", System.Globalization.CultureInfo.InvariantCulture)}",
+                StartedAt = start, EndedAt = start.AddDays(1), Platforms = "", ReleasedAt = openedAt ?? start,
+                OffBroadcastDay = day,
+            };
+            CommitSession(s, before: null);
+        }
+        return id;
+    }
+
     /// <summary>Sunucuya önceden var olan bir sipariş koyar.</summary>
     /// <param name="licenseId">Satırın lisansı; verilmezse birinci lisans (<see cref="LicenseId"/>).</param>
     public void SeedOrder(OrderBody row, int version = 0, Guid? origin = null, Guid? licenseId = null)
@@ -3855,6 +3880,9 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         public int? UnsentLabelCount;
         public string? ForceEndedBy;
 
+        /// <summary>Günlük yayın dışı oturumun İstanbul günü (plan 2026-12-18 D03/D08); yayın oturumunda boş.</summary>
+        public DateOnly? OffBroadcastDay;
+
         public SessionResultBody ToResult(DateTimeOffset now, string? reason) => new(
             Id, Title, StartedAt, EndedAt, Platforms, Notes, now, OwnerReplicaId, ReleasedAt, 2,
             reason is null ? "applied" : "ignored", reason);
@@ -3870,7 +3898,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         /// <summary><c>SalesSessionItem.From</c>.</summary>
         public SessionItemBody ToFeedItem() => new(
             Id, Title, StartedAt, EndedAt, Platforms, Notes, ReleasedAt ?? StartedAt, OwnerReplicaId, OwnerMachineName,
-            ForceEndedBy, ReleasedAt, UnsentLabelCount, ChangeSeq);
+            ForceEndedBy, ReleasedAt, UnsentLabelCount, ChangeSeq, OffBroadcastDay);
     }
 
     private sealed record SessionStamp(
@@ -3882,11 +3910,12 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     private sealed record CustomerProjection(
         Guid Id, string Platform, string Username, string? DisplayName, DateTimeOffset? PurgedAt, Guid? MergedInto);
 
-    /// <summary><c>SalesSessionItem</c> (sunucu).</summary>
+    /// <summary><c>SalesSessionItem</c> (sunucu). <paramref name="OffBroadcastDay"/> plan 2026-12-18 D08'in alanı
+    /// (<c>yyyy-MM-dd</c>); yayın oturumunda boş.</summary>
     internal sealed record SessionItemBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string Platforms, string? Notes,
         DateTimeOffset UpdatedAt, Guid? OwnerReplicaId, string? OwnerMachineName, string? ForceEndedBy,
-        DateTimeOffset? ReleasedAt, int? UnsentLabelCount, long ChangeSeq);
+        DateTimeOffset? ReleasedAt, int? UnsentLabelCount, long ChangeSeq, DateOnly? OffBroadcastDay = null);
 
     /// <summary><c>SalesCustomerDraft</c> (sunucu).</summary>
     internal sealed record CustomerDraftBody(
