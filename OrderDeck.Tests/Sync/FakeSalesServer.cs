@@ -205,6 +205,12 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     public bool SupportsShipmentSubset { get; set; }
     public bool SupportsManualShipmentCandidateProof { get; set; }
     public bool BankCountFailed { get; set; }
+
+    /// <summary>Yayın dışı satış açık (plan 2026-12-18 D05 <c>OffBroadcastGate</c>, D15 state alanı): state yanıtında
+    /// <c>offBroadcastReady</c>; kapalıyken <c>add-sale</c> yeniden oynatmadan sonra 409
+    /// <c>off-broadcast-not-ready</c>.</summary>
+    public bool OffBroadcastReady { get; set; }
+
     public Action? StateReplyReady { get; set; }
     public ShippingBody? Shipping { get; set; }
     public List<LiveSessionBody> LiveSessions { get; } = new();
@@ -641,7 +647,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                         s.EndedAt is null ? "live" : "handing-over", s.UnsentLabelCount)));
             state = new StateBody(Mode, ModeChangedAt, MinClientVersion, live, Shipping,
                 ScrubOrderTextOnPurge, ForceEndSilenceMinutes, LegacyMachines.ToList(), Bank, SupportsShipmentSubset,
-                SupportsManualShipmentCandidateProof, BankCountFailed);
+                SupportsManualShipmentCandidateProof, BankCountFailed, OffBroadcastReady);
         }
         var response = FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(state, Web));
         StateReplyReady?.Invoke();
@@ -1308,6 +1314,23 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             CommitSession(s, before: null);
         }
         return id;
+    }
+
+    /// <summary>Yayın dışı satışın kataloğu (plan 2026-12-18 D06'nın kilit altındaki ürün denetimi): SK kodu, ad ve
+    /// etkin varyantlar (Id → eksen değerleri). Varyantsız ürün eksensizdir.</summary>
+    private sealed record SaleProduct(Guid LicenseId, string Code, string Name, IReadOnlyDictionary<Guid, string> Variants);
+
+    private readonly Dictionary<Guid, SaleProduct> _saleProducts = new();
+
+    /// <summary>Satılabilir (arşivsiz) bir ürün koyar. <paramref name="variants"/> verilirse ürün eksenlidir ve satış
+    /// bunlardan birini ister; değeri siparişin metnine eklenen eksen değerleridir.</summary>
+    /// <param name="licenseId">Ürünün lisansı; verilmezse birinci lisans (<see cref="LicenseId"/>).</param>
+    public void SeedSaleProduct(Guid productId, string code, string name,
+        IReadOnlyDictionary<Guid, string>? variants = null, Guid? licenseId = null)
+    {
+        lock (_gate)
+            _saleProducts[productId] = new SaleProduct(licenseId ?? LicenseId, code, name,
+                variants ?? new Dictionary<Guid, string>());
     }
 
     /// <summary>Sunucuya önceden var olan bir sipariş koyar.</summary>
@@ -2359,13 +2382,16 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     /// <summary>Komutun en çok sipariş/beklenen sürüm sayısı (<c>SalesCommandService.MaxOrders</c>).</summary>
     private const int MaxCommandOrders = 500;
 
+    /// <summary><c>add-sale</c>'in en çok satır sayısı (<c>AddSaleCommandHandler.MaxItems</c>, plan 2026-12-18 D04).</summary>
+    private const int MaxSaleItems = 50;
+
     /// <summary>Kümeyi sunucunun kurduğu türlerde (<c>set-code-price</c>'ın planı) beklenen sürümlerin tavanı
     /// (<c>SalesCommandService.MaxSetOrders</c>).</summary>
     private const int MaxSetOrders = 10_000;
 
     private static readonly string[] KnownCommandKinds =
         ["cancel", "uncancel", "mark-printed", "reprint", "confirm-backup", "set-code-price", "add-backup",
-         "attach-shipment", "shipment-decision", "force-end"];
+         "attach-shipment", "shipment-decision", "force-end", "add-sale"];
 
     /// <summary><c>attach-shipment</c>'ın aday tavanı (<c>SalesCommandService.MaxSetOrders</c>); testte küçültülür
     /// (<c>too-many-candidates</c>).</summary>
@@ -2376,7 +2402,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     /// <c>uncancel</c>, <c>mark-printed</c>, <c>reprint</c>, <c>confirm-backup</c>, <c>set-code-price</c> (plan sunucuda
     /// kurulur, <see cref="SetCodePrice"/>), <c>add-backup</c> (<see cref="AddBackup"/>), <c>attach-shipment</c>
     /// (<see cref="AttachShipment"/>), <c>shipment-decision</c> (<see cref="DecideShipment"/>) ve <c>force-end</c>
-    /// (<see cref="ForceEndSession"/>; W2-09).
+    /// (<see cref="ForceEndSession"/>; W2-09); <c>add-sale</c> (<see cref="AddSale"/>; plan 2026-12-18 W05).
     /// Sıra: zarf (v2) → commandId → beklenen sürümler → türün yükü (400'ler <see cref="Faults"/>'a yazılır: istemci
     /// geçersiz gövde göndermemeli) → kalp atışı → mod Off 409 <c>mode-off</c> → alt sürüm 409
     /// <c>client-update-required</c> (UA'daki "OrderDeck-WPF/x" ile <see cref="MinClientVersion"/>; ikisinden biri yoksa
@@ -2444,6 +2470,22 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     Status = endStatus, ResultJson = endResult, Applications = 1,
                 };
                 return CommandSucceeded(licenseId, endStatus, endResult, [], sessionIds: [command.SessionId!.Value]);
+            }
+
+            // add-sale (plan 2026-12-18 D05, D06): açılış kapısı yeniden oynatmadan SONRA — uygulanmış satışın tekrarı
+            // kapıya takılmaz. Satırlar günün yayın dışı oturumuna yazılır.
+            if (command.Kind == "add-sale")
+            {
+                if (!OffBroadcastReady)
+                    return ProblemResponse(409, "off-broadcast-not-ready", "Yayın dışı satış bu lisansta henüz açılmadı.");
+                if (!AddSale(licenseId, replicaId, command, DateTimeOffset.UtcNow, out var saleResult, out var saleRejected))
+                    return saleRejected!;
+                _commandLog[commandId] = new CommandLogEntry
+                {
+                    CommandId = commandId, LicenseId = licenseId, ReplicaId = replicaId, Kind = command.Kind, Hash = hash,
+                    Status = "applied", ResultJson = saleResult, Applications = 1,
+                };
+                return CommandSucceeded(licenseId, "applied", saleResult, command.OrderIds);
             }
 
             // Kargo komutları (§4.6): yayın görünürlüğü yerine kendi süzgeçleri — kargo bağı her oturum hâlinde
@@ -2901,6 +2943,83 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         resultJson = JsonSerializer.Serialize(
             new CommandResultBody([newId], [], [new VersionBody(newId, inserted.Version)], []), Web);
         return true;
+    }
+
+    /// <summary>
+    /// <c>add-sale</c> — <c>AddSaleCommandHandler</c>'ın aynası (plan 2026-12-18 D06): müşteri asıl kayda çözülür,
+    /// projeksiyonu yoksa ya da silinmişse 409 <c>customer-unavailable</c>; yeni Id sunucuda varsa 409
+    /// <c>content-conflict</c>; ürün bu lisansın kataloğunda yoksa (<see cref="SeedSaleProduct"/>), eksenli üründe
+    /// varyant eksik ya da başkasınınsa 409 <c>product-unavailable</c> + <c>productIds</c>. Retlerde hiçbir şey —
+    /// oturum dahil — yazılmaz. Ekleme: günün yayın dışı oturumu (İstanbul günü, sabit UTC+3; yoksa açılır, açılış anı
+    /// devir), <c>Code</c> ürünün SK kodu, metin ürün adı ve varsa eksen değerleri, eksensizde varyant boş,
+    /// <c>AddedAt</c> sunucu saati, <c>OriginReplicaId</c> = çağıran, sürüm 1. Stok defteri yok.
+    /// </summary>
+    private bool AddSale(Guid licenseId, Guid replicaId, ParsedCommand command, DateTimeOffset now,
+        out string resultJson, out HttpResponseMessage? rejected)
+    {
+        resultJson = "";
+        rejected = null;
+        var (customerId, projection) = ResolveCustomer(command.CustomerId!);
+        if (projection is not { PurgedAt: null })
+        {
+            rejected = ProblemResponse(409, "customer-unavailable", "Müşteri bu lisansta bulunamadı ya da silinmiş.");
+            return false;
+        }
+        var taken = command.OrderIds.Where(_orders.ContainsKey).ToList();
+        if (taken.Count > 0)
+        {
+            rejected = ProblemResponse(409, "content-conflict", "Bu sipariş Id'si sunucuda zaten kullanılıyor.",
+                new Dictionary<string, object?> { ["orderId"] = taken[0] });
+            return false;
+        }
+        var items = command.SaleItems!;
+        var unavailable = items
+            .Where(i => !_saleProducts.TryGetValue(i.ProductId, out var p) || p.LicenseId != licenseId
+                        || (p.Variants.Count > 0 && (i.ProductVariantId is not { } v || !p.Variants.ContainsKey(v))))
+            .Select(i => i.ProductId).Distinct().Order().ToList();
+        if (unavailable.Count > 0)
+        {
+            rejected = ProblemResponse(409, "product-unavailable", "Ürünlerden biri satılamıyor.",
+                new Dictionary<string, object?> { ["productIds"] = unavailable });
+            return false;
+        }
+
+        var session = OffBroadcastSessionOf(licenseId, now);
+        var versions = new List<VersionBody>();
+        foreach (var item in items)
+        {
+            var product = _saleProducts[item.ProductId];
+            var variant = product.Variants.Count > 0 ? item.ProductVariantId : null;
+            var text = variant is { } vid ? $"{product.Name} {product.Variants[vid]}" : product.Name;
+            var row = new OrderBody(item.NewOrderId, session.Id, customerId, projection.Platform, projection.Username,
+                projection.DisplayName, text, product.Code, item.Price, now, null, null, null, false, false, false,
+                item.ProductId, variant, null, null, null, null, null, null, null);
+            var inserted = PutOrder(licenseId,
+                new ServerOrder(row, 1, replicaId, now) { SessionReleasedAt = session.ReleasedAt });
+            versions.Add(new VersionBody(item.NewOrderId, inserted.Version));
+        }
+        resultJson = JsonSerializer.Serialize(
+            new CommandResultBody(command.OrderIds, [], versions, []), Web);
+        return true;
+    }
+
+    /// <summary>Lisansın <paramref name="now"/> anındaki İstanbul gününün yayın dışı oturumu; yoksa
+    /// <see cref="SeedOffBroadcastSession"/>'ın biçimiyle, açılış anında devredilmiş olarak açılır.</summary>
+    private ServerSession OffBroadcastSessionOf(Guid licenseId, DateTimeOffset now)
+    {
+        var day = DateOnly.FromDateTime(now.ToOffset(TimeSpan.FromHours(3)).DateTime);
+        var existing = _serverSessions.Values.FirstOrDefault(s => s.LicenseId == licenseId && s.OffBroadcastDay == day);
+        if (existing is not null) return existing;
+        var start = new DateTimeOffset(day.ToDateTime(TimeOnly.MinValue), TimeSpan.FromHours(3));
+        var id = Guid.NewGuid();
+        var session = _serverSessions[id] = new ServerSession
+        {
+            Id = id, LicenseId = licenseId,
+            Title = $"Yayın dışı satışlar — {day.ToString("dd.MM", CultureInfo.InvariantCulture)}",
+            StartedAt = start, EndedAt = start.AddDays(1), Platforms = "", ReleasedAt = now, OffBroadcastDay = day,
+        };
+        CommitSession(session, before: null);
+        return session;
     }
 
     // ── kargo komutları (W2-08) ────────────────────────────────────────────
@@ -3462,6 +3581,57 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     };
                     return true;
                 }
+                case "add-sale":
+                {
+                    // AddSaleCommandHandler.TryParse (plan 2026-12-18 D04); expected boş olmalı (yeni satır ekler).
+                    var b = p.Deserialize<AddSaleBody>(Web);
+                    if (string.IsNullOrWhiteSpace(b?.CustomerId) || b.CustomerId.Length > 64)
+                    {
+                        error = "customerId boş olamaz, en çok 64 karakter.";
+                        return false;
+                    }
+                    if (b.Items is null || b.Items.Count is 0 or > MaxSaleItems)
+                    {
+                        error = $"items en az bir, en çok {MaxSaleItems} satır taşır.";
+                        return false;
+                    }
+                    var items = new List<SaleItem>();
+                    var newIds = new HashSet<Guid>();
+                    foreach (var i in b.Items)
+                    {
+                        if (i?.NewOrderId is not { } newId || newId == Guid.Empty || !newIds.Add(newId))
+                        {
+                            error = "newOrderId dolu ve tekil olmalı.";
+                            return false;
+                        }
+                        if (i.ProductId is not { } productId || productId == Guid.Empty || i.ProductVariantId == Guid.Empty)
+                        {
+                            error = "productId dolu olmalı; productVariantId verilirse dolu olmalı.";
+                            return false;
+                        }
+                        if (i.Price is not { } price || price < 0m || decimal.Round(price, 2) != price)
+                        {
+                            error = "price 0 ya da daha büyük, en çok iki ondalıklı bir tutar olmalı.";
+                            return false;
+                        }
+                        if (price == 0m && i.ZeroPriceConfirmed != true)
+                        {
+                            error = "0 TL açık onay (zeroPriceConfirmed) ister.";
+                            return false;
+                        }
+                        items.Add(new SaleItem(newId, productId, i.ProductVariantId, decimal.Round(price, 2),
+                            i.ZeroPriceConfirmed == true));
+                    }
+                    if (expected.Count > 0) { error = "add-sale yeni satır ekler; expected boş olmalı."; return false; }
+                    command = new ParsedCommand(kind, items.Select(i => i.NewOrderId).ToList(),
+                        $"customer={b.CustomerId};items=" + string.Join(",", items.Select(i =>
+                            $"{i.NewOrderId:N}:{i.ProductId:N}:{i.ProductVariantId?.ToString("N") ?? "null"}:"
+                            + $"{(i.Price + 0.00m).ToString("F2", CultureInfo.InvariantCulture)}:{(i.ZeroPriceConfirmed ? 1 : 0)}")))
+                    {
+                        CustomerId = b.CustomerId, SaleItems = items,
+                    };
+                    return true;
+                }
                 case "attach-shipment":
                 {
                     // AttachShipmentCommandHandler.TryParse; subset yoksa expected bütün adayları taşır.
@@ -3676,7 +3846,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         int Mode, DateTimeOffset? ModeChangedAt, string? MinClientVersion, IReadOnlyList<LiveSessionBody> LiveSessions,
         ShippingBody? Shipping, bool ScrubOrderTextOnPurge, int ForceEndSilenceMinutes,
         IReadOnlyList<LegacyMachineBody> LegacyMachines, BankCountDto? Bank, bool SupportsShipmentSubset,
-        bool SupportsManualShipmentCandidateProof, bool BankCountFailed);
+        bool SupportsManualShipmentCandidateProof, bool BankCountFailed, bool OffBroadcastReady = false);
 
     internal sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,
@@ -4032,6 +4202,13 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         Guid? NewOrderId, Guid? ParentOrderId, AddBackupCustomerBody? Customer, string? MessageText, decimal? Price,
         string? Code);
 
+    /// <summary><c>AddSaleCommandHandler.Body</c> (plan 2026-12-18 D04).</summary>
+    private sealed record AddSaleBody(string? CustomerId, List<AddSaleItemBody?>? Items);
+
+    /// <summary><c>AddSaleCommandHandler.ItemBody</c>.</summary>
+    private sealed record AddSaleItemBody(
+        Guid? NewOrderId, Guid? ProductId, Guid? ProductVariantId, decimal? Price, bool? ZeroPriceConfirmed);
+
     /// <summary><c>AttachShipmentCommandHandler.Body</c>.</summary>
     private sealed record AttachShipmentBody(string? CustomerId, Guid? ProposedShipmentId, bool? Subset);
 
@@ -4071,7 +4248,14 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         public Guid? ParentOrderId { get; init; }
         public AddBackupCustomerBody? Customer { get; init; }
         public string? MessageText { get; init; }
+
+        /// <summary><c>add-sale</c>'in satırları, verildiği sırada (müşteri <see cref="CustomerId"/>'de, ham).</summary>
+        public IReadOnlyList<SaleItem>? SaleItems { get; init; }
     }
+
+    /// <summary><c>AddSaleCommandHandler.Item</c> (doğrulanmış).</summary>
+    private sealed record SaleItem(
+        Guid NewOrderId, Guid ProductId, Guid? ProductVariantId, decimal Price, bool ZeroPriceConfirmed);
 
     /// <summary><c>SalesCommandLogs</c> satırı (kanonik içerik özeti dahil).</summary>
     internal sealed class CommandLogEntry

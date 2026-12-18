@@ -63,6 +63,7 @@ public sealed class SalesEditRouter : ILabelEditor
     private readonly ILogger<SalesEditRouter> _log;
     private readonly IBankStateSource? _bankState;
     private readonly PendingSalesCommandRepository? _pendingCommands;
+    private readonly Func<bool>? _offBroadcastReady;
 
     /// <summary>Bekleyen komutun anlık gönderiminin (kuyruk iptali, kâğıdın <c>mark-printed</c>'i) en çok beklenme süresi
     /// (§5.6-2'nin baskı öncesi turuyla aynı). Süre dolunca beklenmez; gönderim arka planda biter, sonucu
@@ -78,6 +79,8 @@ public sealed class SalesEditRouter : ILabelEditor
     public event EventHandler<PendingSalesCommandsSettled>? DeferredPrintSettled;
 
     /// <param name="lastFeedSyncAt">Satış akışının bu süreçte son yetiştiği an (çevrimdışı yeniden baskının notu).</param>
+    /// <param name="offBroadcastReady">Sunucu yayın dışı satışı bu lisansta açtı mı (son <c>sales/state</c>'in
+    /// <see cref="SalesStateSnapshot.OffBroadcastReady"/>'i); verilmezse kapalı.</param>
     public SalesEditRouter(
         LabelService labels,
         LabelRepository labelRepo,
@@ -93,7 +96,8 @@ public sealed class SalesEditRouter : ILabelEditor
         Func<DateTimeOffset?> lastFeedSyncAt,
         ILogger<SalesEditRouter> log,
         IBankStateSource? bankState = null,
-        PendingSalesCommandRepository? pendingCommands = null)
+        PendingSalesCommandRepository? pendingCommands = null,
+        Func<bool>? offBroadcastReady = null)
     {
         _labels = labels;
         _labelRepo = labelRepo;
@@ -108,6 +112,7 @@ public sealed class SalesEditRouter : ILabelEditor
         _customers = customers;
         _bankState = bankState;
         _pendingCommands = pendingCommands;
+        _offBroadcastReady = offBroadcastReady;
         _localShipments = new LocalShipmentEditor(shipments, customers);
         _lastFeedSyncAt = lastFeedSyncAt;
         _log = log;
@@ -1134,6 +1139,141 @@ public sealed class SalesEditRouter : ILabelEditor
         using var doc = JsonDocument.Parse(intent.PayloadJson);
         return doc.RootElement.GetProperty("newOrderId").GetGuid().ToString("N");
     }
+
+    // ── yayın dışı satış (add-sale) ────────────────────────────────────────
+
+    /// <summary>Sırayla: mod Off (kip okunamazsa da) → sunucu kullanılamıyor (çevrimdışı ya da komut ucu yok) → sunucu
+    /// yayın dışı satışı bu lisansta açmadı (son <c>sales/state</c>'in hazır bilgisi; bağlantıdan sonra okunur, çünkü
+    /// çevrimdışıyken bayat olabilir).</summary>
+    public string? OffBroadcastSaleBlockedReason
+    {
+        get
+        {
+            if (!IsModeOn()) return SalesCommandMessages.OffBroadcastSaleModeOff;
+            if (_connectivity.UnavailableReason is { } unavailable) return unavailable;
+            return IsOffBroadcastReady() ? null : SalesCommandMessages.OffBroadcastSaleNotReady;
+        }
+    }
+
+    private bool IsOffBroadcastReady()
+    {
+        try
+        {
+            return _offBroadcastReady?.Invoke() == true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex, "Yayın dışı satış: hazır bilgisi okunamadı; kapalı sayıldı");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Yayın dışı satış (plan 2026-12-18 W05; tasarım §6 "Masaüstü ekranları"): yerel yazım ve çevrimdışı kuyruk yok —
+    /// satış stok yazar, sonucu bilinmeden ikinci kez denenmemeli. Niyet bir kez kurulur, her satıra bir
+    /// <c>newOrderId</c>. Sonucu bilinmeyen niyet müşteri anahtarıyla saklanır: aynı satış (aynı ürün, varyant, fiyat ve
+    /// sıfır onayı, aynı sırayla) yeniden kaydedilirse o niyet aynen gider; aynı müşteriye farklı satış o niyet
+    /// çözülene kadar gönderilmez, sonuç o niyeti "Tekrar dene" için döndürür. <paramref name="resend"/> kapıya
+    /// uğramadan aynen gider (yerel kip Off'sa istemci istek göndermez). Kuyruğa yanıtın satırları girer.
+    /// </summary>
+    public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
+        SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.CustomerId);
+        if (resend is not null) return SendOffBroadcastSaleAsync(request.CustomerId, resend, ct);
+        if (request.Lines is not { Count: > 0 })
+            throw new ArgumentException("Yayın dışı satış en az bir satır taşır.", nameof(request));
+
+        if (OffBroadcastSaleBlockedReason is { } blocked)
+        {
+            _log.LogInformation("Yayın dışı satış: {Lines} satır gönderilmedi (kapalı ya da sunucu kullanılamıyor)",
+                request.Lines.Count);
+            return Task.FromResult(SalesOffBroadcastSaleResult.Failed(blocked));
+        }
+
+        SalesCommandIntent? known;
+        lock (_unresolvedGate) _unresolvedSales.TryGetValue(request.CustomerId, out known);
+        if (known is not null)
+        {
+            if (SameSale(known, request)) return SendOffBroadcastSaleAsync(request.CustomerId, known, ct);
+            _log.LogInformation(
+                "Yayın dışı satış: önceki add-sale {CommandId} sonucu bilinmiyor; aynı müşteriye yeni niyet açılmadı",
+                known.CommandId);
+            return Task.FromResult(SalesOffBroadcastSaleResult.Failed(SalesCommandMessages.OffBroadcastSalePending, known));
+        }
+
+        var intent = _commands.Prepare(new SalesAddSalePayload(
+            request.CustomerId,
+            request.Lines.Select(l => new SalesAddSaleItem(
+                Guid.NewGuid(),
+                ToGuid(l.ProductId),
+                VariantGuid(l.VariantId),
+                l.Price,
+                l.ZeroPriceConfirmed)).ToList()));
+        return SendOffBroadcastSaleAsync(request.CustomerId, intent, ct);
+    }
+
+    /// <summary>Sonucu bilinmeyen <c>add-sale</c> niyetleri, müşteri kimliği anahtarıyla; uygulanınca ya da kalıcı
+    /// retle düşer.</summary>
+    private readonly Dictionary<string, SalesCommandIntent> _unresolvedSales = new(StringComparer.Ordinal);
+
+    private static readonly JsonSerializerOptions SaleWire = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Niyeti gönderir; uygulandıysa yanıtın yerele yazılmış satırlarını istek sırasıyla döner. Sonucu
+    /// bilinmeyen niyet (<see cref="SalesCommandOutcome.CanResend"/>) "Tekrar dene" için döner ve saklanır.</summary>
+    private async Task<SalesOffBroadcastSaleResult> SendOffBroadcastSaleAsync(
+        string customerId, SalesCommandIntent intent, CancellationToken ct)
+    {
+        var outcome = await _commands.SendAsync(intent, ct).ConfigureAwait(false);
+        _connectivity.Report(outcome.Status);
+        lock (_unresolvedGate)
+        {
+            if (outcome.CanResend) _unresolvedSales[customerId] = outcome.Intent;
+            else if (_unresolvedSales.TryGetValue(customerId, out var known) && known.CommandId == intent.CommandId)
+                _unresolvedSales.Remove(customerId);
+        }
+        if (!outcome.IsApplied)
+        {
+            _log.LogInformation(
+                "Yayın dışı satış: add-sale {CommandId} uygulanmadı ({Status}); yeniden gönderilebilir={CanResend}",
+                intent.CommandId, outcome.Status, outcome.CanResend);
+            return SalesOffBroadcastSaleResult.Failed(SaleProblem(outcome), outcome.CanResend ? outcome.Intent : null);
+        }
+
+        var ids = ReadSaleItems(intent).Select(i => i.NewOrderId.ToString("N")).ToList();
+        var added = ids.Select(id => _labelRepo.GetById(id)).OfType<Label>().ToList();
+        _log.LogInformation(
+            "Yayın dışı satış: add-sale {CommandId} uygulandı ({Status}); {Lines} satır, yerelde {Local}",
+            intent.CommandId, outcome.ServerStatus, ids.Count, added.Count);
+        return new SalesOffBroadcastSaleResult(added, null, null);
+    }
+
+    /// <summary>Yalnız <c>add-sale</c>'in retleri (plan 2026-12-18 D05, D06) kendi metnini alır; öbürleri istemcinin
+    /// metniyle.</summary>
+    private static string SaleProblem(SalesCommandOutcome outcome) => outcome.Problem?.Code switch
+    {
+        SalesCommandProblemCodes.OffBroadcastNotReady => SalesCommandMessages.OffBroadcastSaleNotReady,
+        SalesCommandProblemCodes.ProductUnavailable => SalesCommandMessages.OffBroadcastProductUnavailable,
+        SalesCommandProblemCodes.CustomerUnavailable => SalesCommandMessages.OffBroadcastCustomerUnavailable,
+        _ => outcome.Message ?? SalesCommandMessages.Failed,
+    };
+
+    /// <summary>Saklanan niyet bu isteğin satırlarını (ürün, varyant, fiyat, sıfır onayı; aynı sırayla) mı taşıyor.</summary>
+    private static bool SameSale(SalesCommandIntent intent, SalesOffBroadcastSaleRequest request)
+    {
+        var items = ReadSaleItems(intent);
+        return items.Count == request.Lines.Count && items.Zip(request.Lines).All(p =>
+            p.First.ProductId == ToGuid(p.Second.ProductId)
+            && p.First.ProductVariantId == VariantGuid(p.Second.VariantId)
+            && p.First.Price == p.Second.Price
+            && p.First.ZeroPriceConfirmed == p.Second.ZeroPriceConfirmed);
+    }
+
+    private static Guid? VariantGuid(string? id) => id is null ? null : ToGuid(id);
+
+    private static IReadOnlyList<SalesAddSaleItem> ReadSaleItems(SalesCommandIntent intent) =>
+        JsonSerializer.Deserialize<SalesAddSalePayload>(intent.PayloadJson, SaleWire)?.Items ?? [];
 
     // ── kargo (attach-shipment, shipment-decision) ─────────────────────────
 

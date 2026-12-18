@@ -75,6 +75,28 @@ public static class SalesCommandMessages
     /// var, kuyruğa satış akışıyla iner.</summary>
     public const string BackupAddedRemotely = "Yedek sunucuda eklendi; bu bilgisayara satış akışıyla inecek.";
 
+    /// <summary>Yayın dışı satış (plan 2026-12-18 W05) mod Off'ta ve yalnız yerel düzenleyicide: satışın yazıcısı
+    /// sunucudur.</summary>
+    public const string OffBroadcastSaleModeOff = "Yayın dışı satış yalnız satış senkronu açıkken eklenir.";
+
+    /// <summary>Sunucu yayın dışı satışı bu lisansta henüz açmadı (son <c>sales/state</c>'in hazır bilgisi ya da 409
+    /// <c>off-broadcast-not-ready</c>): açılış bütün bilgisayarlar güncellendikten sonra yapılır.</summary>
+    public const string OffBroadcastSaleNotReady =
+        "Yayın dışı satış henüz açılmadı; bütün bilgisayarların güncellenmesi bekleniyor.";
+
+    /// <summary>Aynı müşteriye önceki yayın dışı satışın sonucu bilinmiyor (zaman aşımı): yeni niyet açılmaz, önce o
+    /// niyet aynen yinelenir — satış stok yazar, sonucu bilinmeden ikinci kez denenmemeli.</summary>
+    public const string OffBroadcastSalePending =
+        "Önceki satışın sonucu bilinmiyor; önce Tekrar dene ile onu gönder.";
+
+    /// <summary>409 <c>product-unavailable</c>: ürün arşivlendi, varyant kapandı ya da artık bu ürünün değil.</summary>
+    public const string OffBroadcastProductUnavailable =
+        "Ürünlerden biri artık satılamıyor (arşivlenmiş ya da bedeni kapalı); ürünü yeniden seç.";
+
+    /// <summary>409 <c>customer-unavailable</c>: müşterinin sunucuda projeksiyonu yok ya da silinmiş.</summary>
+    public const string OffBroadcastCustomerUnavailable =
+        "Müşteri sunucuda bulunamadı; müşteri eşitlenince yeniden dene.";
+
     /// <summary>Ayar ekranının lisans geneli kargo yazımı 409 <c>stale</c> aldı (§4.8, W3-03): önbellek ve form sunucunun
     /// güncel satırını gösterir.</summary>
     public const string ShippingSettingsStale =

@@ -54,6 +54,8 @@ public sealed record LegacyMachineDto(string? MachineName, string? AppVersion, D
 /// <param name="Mode">0 = Off, 1 = On.</param>
 /// <param name="MinClientVersion">Tanımsızsa <c>null</c> (mod kapısı kapalı).</param>
 /// <param name="ForceEndSilenceMinutes">Sunucunun sahip sessizliği eşiği; istemci 15'i sabit yazmaz (§5.7).</param>
+/// <param name="OffBroadcastReady">Yayın dışı satış bu lisansta açık (plan 2026-12-18 D15: açılış damgası dolu ve
+/// kapı sağlanıyor). Alanı tanımayan sunucunun yanıtında false.</param>
 public sealed record SalesStateDto(
     int Mode,
     DateTimeOffset? ModeChangedAt,
@@ -66,7 +68,8 @@ public sealed record SalesStateDto(
     [property: JsonConverter(typeof(SalesStateBankCountConverter))] BankCountDto? Bank = null,
     bool SupportsShipmentSubset = false,
     bool SupportsManualShipmentCandidateProof = false,
-    bool BankCountFailed = false);
+    bool BankCountFailed = false,
+    bool OffBroadcastReady = false);
 
 /// <summary>Elle gir seçicisindeki yerel siparişleri doğrulayan salt okunur sunucu görüntüsü.</summary>
 public sealed record ManualShipmentCandidatesDto(

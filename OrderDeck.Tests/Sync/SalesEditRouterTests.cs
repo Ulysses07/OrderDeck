@@ -506,4 +506,199 @@ public sealed class SalesEditRouterTests : IDisposable
         plan.FromCache.Should().BeFalse();
         _bed.Server.CommandCalls.Should().BeEmpty();
     }
+
+    // ── yayın dışı satış (add-sale; plan 2026-12-18 W05) ──────────────────
+
+    /// <summary>Sunucuda ve yerelde aynı müşteri; eksenli ürün (XL varyantı) ve eksensiz ürün.</summary>
+    private (Guid Customer, Guid Shirt, Guid Xl, Guid Mug) SaleCatalog()
+    {
+        var customer = _bed.SaleCustomer();
+        var shirt = Guid.NewGuid();
+        var xl = Guid.NewGuid();
+        _bed.Server.SeedSaleProduct(shirt, "SK-101", "Gömlek", new Dictionary<Guid, string> { [xl] = "XL" });
+        var mug = Guid.NewGuid();
+        _bed.Server.SeedSaleProduct(mug, "SK-202", "Kupa");
+        return (customer, shirt, xl, mug);
+    }
+
+    private static SalesOffBroadcastSaleRequest SaleRequest(Guid customer, Guid shirt, Guid xl, Guid mug) =>
+        new(N(customer),
+        [
+            new SalesOffBroadcastSaleLine(N(shirt), N(xl), 450m, false),
+            new SalesOffBroadcastSaleLine(N(mug), null, 0m, true),
+        ]);
+
+    private static string IstanbulDay(DateTimeOffset at) =>
+        DateOnly.FromDateTime(at.ToOffset(TimeSpan.FromHours(3)).DateTime)
+            .ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+
+    [Fact]
+    public async Task YayinDisiSatis_KomutlaYazilir_YereleIner()
+    {
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = true;
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        _bed.Router.OffBroadcastSaleBlockedReason.Should().BeNull();
+        var before = DateTimeOffset.UtcNow;
+
+        var result = await _bed.Router.AddOffBroadcastSaleAsync(SaleRequest(customer, shirt, xl, mug));
+
+        result.Error.Should().BeNull();
+        result.Resend.Should().BeNull();
+        var call = _bed.Server.CommandCalls.Should().ContainSingle().Subject.Command;
+        call.Kind.Should().Be("add-sale");
+        call.Expected.Should().BeEmpty("yeni satır ekler, var olan satırı yazmaz");
+        var payload = call.Payload!.Value;
+        payload.GetProperty("customerId").GetString().Should().Be(N(customer));
+        var items = payload.GetProperty("items").EnumerateArray().ToList();
+        items.Select(i => i.GetProperty("productId").GetGuid()).Should().Equal(shirt, mug);
+        items[0].GetProperty("productVariantId").GetGuid().Should().Be(xl);
+        items[1].GetProperty("productVariantId").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        items.Select(i => i.GetProperty("price").GetDecimal()).Should().Equal(450m, 0m);
+        items.Select(i => i.GetProperty("zeroPriceConfirmed").GetBoolean()).Should().Equal(false, true);
+        var newIds = items.Select(i => i.GetProperty("newOrderId").GetGuid()).ToList();
+        newIds.Should().OnlyHaveUniqueItems().And.NotContain(Guid.Empty);
+
+        result.Added.Select(l => l.Id).Should().Equal(newIds.Select(N), "yanıtın satırları yerele indi");
+        result.Added.Select(l => l.Price).Should().Equal(450m, 0m);
+        result.Added.Select(l => l.Code).Should().Equal("SK-101", "SK-202");
+        result.Added.Should().OnlyContain(l => l.CustomerId == N(customer) && l.PrintedAt == null && l.CancelledAt == null);
+        var sessionId = result.Added.Select(l => l.SessionId).Distinct().Should().ContainSingle().Subject;
+        var session = _bed.Sessions.GetById(sessionId)!;
+        session.Origin.Should().Be(StreamSessionOrigin.Remote);
+        session.Authority.Should().Be(StreamSessionAuthority.Server);
+        session.OffBroadcastDay.Should().BeOneOf(IstanbulDay(before), IstanbulDay(DateTimeOffset.UtcNow));
+        _bed.Server.OrdersOfSession(Guid.Parse(sessionId)).Should().HaveCount(2);
+        _bed.LabelRepo.GetUnsynced().Should().BeEmpty("yanıt gönderim kuyruğuna girmez (DM8)");
+        _bed.Router.Route(result.Added.Select(l => l.Id).ToList()).Should()
+            .OnlyContain(d => d.Route == SalesEditRoute.Command, "satırların yazıcısı sunucu");
+    }
+
+    [Fact]
+    public async Task SonucuBilinmeyen_AyniKimlikleYinelenir()
+    {
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = true;
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        var request = SaleRequest(customer, shirt, xl, mug);
+        var other = new SalesOffBroadcastSaleRequest(N(customer), [new SalesOffBroadcastSaleLine(N(mug), null, 120m, false)]);
+        _bed.Server.LoseNextResponse(FakeSalesServer.Commands);
+
+        var lost = await _bed.Router.AddOffBroadcastSaleAsync(request);
+
+        lost.Error.Should().Be("Bu değişiklik için sunucu bağlantısı gerekli");
+        lost.Added.Should().BeEmpty();
+        lost.Resend.Should().NotBeNull("sonucu bilinmeyen niyet \"Tekrar dene\" için döner");
+        var intent = lost.Resend!;
+        _bed.Server.CommandLog(intent.CommandId)!.Applications.Should().Be(1, "sunucu satışı yazdı, yanıt kayboldu");
+
+        // Sonuç bilinmeden aynı müşteriye başka satış yeni niyet açmaz: önce bilinmeyen niyet yinelenmeli.
+        _bed.StateReceivedAt = DateTimeOffset.UtcNow.AddSeconds(1);   // yeni sales/state: yeniden çevrimiçi
+        var refused = await _bed.Router.AddOffBroadcastSaleAsync(other);
+        refused.Error.Should().Be("Önceki satışın sonucu bilinmiyor; önce Tekrar dene ile onu gönder.");
+        refused.Resend.Should().Be(intent);
+        _bed.Server.CommandCalls.Should().HaveCount(1, "yeni niyet gitmedi");
+
+        // Aynı satış yeniden kaydedilir: saklanan niyet aynen gider (yanıtı yine kaybolur).
+        _bed.Server.LoseNextResponse(FakeSalesServer.Commands);
+        var again = await _bed.Router.AddOffBroadcastSaleAsync(request);
+        again.Resend!.CommandId.Should().Be(intent.CommandId);
+
+        // "Tekrar dene".
+        var retried = await _bed.Router.AddOffBroadcastSaleAsync(request, again.Resend);
+
+        retried.Error.Should().BeNull();
+        retried.Resend.Should().BeNull();
+        var calls = _bed.Server.CommandCalls;
+        calls.Should().HaveCount(3);
+        calls.Select(c => c.Command.CommandId).Distinct().Should().ContainSingle().Which.Should().Be(intent.CommandId);
+        calls.Select(c => c.Json.GetProperty("payload").GetRawText()).Distinct().Should()
+            .ContainSingle("aynı newOrderId değerleri");
+        var newIds = calls[0].Command.Payload!.Value.GetProperty("items").EnumerateArray()
+            .Select(i => i.GetProperty("newOrderId").GetGuid()).ToList();
+        retried.Added.Select(l => l.Id).Should().Equal(newIds.Select(N));
+        var log = _bed.Server.CommandLog(intent.CommandId)!;
+        log.Applications.Should().Be(1);
+        log.Replays.Should().Be(2);
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(customer)).Should().HaveCount(2, "tek satış");
+
+        // Sonuç bilindi: aynı müşterinin yeni satışı yeni niyetle gider.
+        var next = await _bed.Router.AddOffBroadcastSaleAsync(other);
+        next.Error.Should().BeNull();
+        _bed.Server.CommandCalls[^1].Command.CommandId.Should().NotBe(intent.CommandId);
+        _bed.Server.AllOrders().Where(o => o.Row.CustomerId == N(customer)).Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task YayinDisiSatis_ModOffHazirDegilCevrimdisi_IstekGitmez()
+    {
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        var request = SaleRequest(customer, shirt, xl, mug);
+
+        async Task Refused(string reason)
+        {
+            _bed.Router.OffBroadcastSaleBlockedReason.Should().Be(reason);
+            var result = await _bed.Router.AddOffBroadcastSaleAsync(request);
+            result.Error.Should().Be(reason);
+            result.Added.Should().BeEmpty();
+            result.Resend.Should().BeNull("istek gitmedi; yinelenecek niyet yok");
+        }
+
+        _bed.ModeOff();
+        _bed.Server.OffBroadcastReady = true;
+        await Refused("Yayın dışı satış yalnız satış senkronu açıkken eklenir.");
+
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = false;
+        await Refused("Yayın dışı satış henüz açılmadı; bütün bilgisayarların güncellenmesi bekleniyor.");
+
+        _bed.Server.OffBroadcastReady = true;
+        _bed.Online = false;
+        await Refused("Bu değişiklik için sunucu bağlantısı gerekli");
+
+        _bed.Server.CommandCalls.Should().BeEmpty();
+        _bed.HttpCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task YayinDisiSatis_YerelDuzenleyiciHepHataDoner()
+    {
+        var editor = new LocalLabelEditor(_bed.Labels);
+        var request = new SalesOffBroadcastSaleRequest(Customer(),
+            [new SalesOffBroadcastSaleLine(N(Guid.NewGuid()), null, 100m, false)]);
+
+        editor.OffBroadcastSaleBlockedReason.Should().Be("Yayın dışı satış yalnız satış senkronu açıkken eklenir.");
+        var result = await editor.AddOffBroadcastSaleAsync(request);
+
+        result.Error.Should().Be("Yayın dışı satış yalnız satış senkronu açıkken eklenir.");
+        result.Added.Should().BeEmpty();
+        result.Resend.Should().BeNull();
+        _bed.HttpCount.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("off-broadcast-not-ready",
+        "Yayın dışı satış henüz açılmadı; bütün bilgisayarların güncellenmesi bekleniyor.")]
+    [InlineData("product-unavailable",
+        "Ürünlerden biri artık satılamıyor (arşivlenmiş ya da bedeni kapalı); ürünü yeniden seç.")]
+    [InlineData("customer-unavailable", "Müşteri sunucuda bulunamadı; müşteri eşitlenince yeniden dene.")]
+    public async Task YayinDisiSatis_SunucuReddi_SatirIciMetin_NiyetBirakilir(string code, string message)
+    {
+        _bed.ModeOn();
+        _bed.Server.OffBroadcastReady = true;
+        var (customer, shirt, xl, mug) = SaleCatalog();
+        var request = SaleRequest(customer, shirt, xl, mug);
+        _bed.Server.EnqueueProblem(FakeSalesServer.Commands, 409, code);
+
+        var result = await _bed.Router.AddOffBroadcastSaleAsync(request);
+
+        result.Error.Should().Be(message);
+        result.Resend.Should().BeNull("kesin ret: niyet bırakılır");
+        result.Added.Should().BeEmpty();
+        var first = _bed.Server.CommandCalls.Single().Command.CommandId;
+
+        var again = await _bed.Router.AddOffBroadcastSaleAsync(request);
+        again.Error.Should().BeNull();
+        _bed.Server.CommandCalls[^1].Command.CommandId.Should().NotBe(first!.Value, "reddedilen niyet saklanmaz");
+    }
 }

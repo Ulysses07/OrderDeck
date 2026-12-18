@@ -126,7 +126,8 @@ internal sealed class SalesEditTestBed : IDisposable
         Shipping = new ShippingSettingsProvider(stateRepo, Settings);
         Shipments = new ShipmentService(ShipmentRepo, LabelRepo, Shipping, () => new Clock(this).UnixNow());
         Router = new SalesEditRouter(Labels, LabelRepo, Sessions, stateRepo, Gate, Commands, Sender, Connectivity,
-            Shipments, ShipmentRepo, Customers, () => LastFeedSyncAt, NullLogger<SalesEditRouter>.Instance);
+            Shipments, ShipmentRepo, Customers, () => LastFeedSyncAt, NullLogger<SalesEditRouter>.Instance,
+            offBroadcastReady: () => Server.OffBroadcastReady);
     }
 
     /// <summary>Kargo (W2-08): yerel ayar (eşik ve ücret), dosya deposu ve yerel servis. Eşik W3'ten beri
@@ -171,6 +172,16 @@ internal sealed class SalesEditTestBed : IDisposable
     {
         var id = Guid.NewGuid();
         Server.SeedCustomer(id, "tiktok", username, "Takma Ad");
+        return id;
+    }
+
+    /// <summary>Müşteri kartının kişisi (plan 2026-12-18 W05): sunucuda projeksiyonu ve yerelde aynı kimlikli kaydı
+    /// var — yayın dışı satışın yanıt satırları yerele yazılabilir.</summary>
+    public Guid SaleCustomer(string username = "alici_ornek")
+    {
+        var id = RemoteCustomer(username);
+        Customers.Insert(new Customer(N(id), "tiktok", username, "Takma Ad", null, 100, 200, false, null, null, 0, 0m,
+            null, null, null));
         return id;
     }
 

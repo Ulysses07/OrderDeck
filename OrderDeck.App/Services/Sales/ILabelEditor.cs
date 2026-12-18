@@ -204,6 +204,29 @@ public sealed record SalesBackupResult(
     public static SalesBackupResult Failed(string problem, SalesCommandIntent? resend = null) => new(null, problem, resend);
 }
 
+/// <summary>Yayın dışı satışın bir satırı (plan 2026-12-18 W05): yerel katalog kopyasından seçilen ürün, eksenli
+/// üründe varyant, satır fiyatı. 0 TL yalnız <paramref name="ZeroPriceConfirmed"/> ile gönderilir.</summary>
+public sealed record SalesOffBroadcastSaleLine(string ProductId, string? VariantId, decimal Price, bool ZeroPriceConfirmed);
+
+/// <summary>Yayın dışı satış (<c>add-sale</c>): müşteri kartının yerel müşteri kimliği ve satırlar, verildiği
+/// sırada.</summary>
+public sealed record SalesOffBroadcastSaleRequest(string CustomerId, IReadOnlyList<SalesOffBroadcastSaleLine> Lines);
+
+/// <summary>Yayın dışı satışın sonucu.</summary>
+/// <param name="Added">Komut uygulandı: yanıtın yerele yazılmış satırları, istek sırasıyla. Yanıtın yerele
+/// yazılamayan satırı akışla iner, burada yoktur. Başarısızlıkta boş.</param>
+/// <param name="Error">Satış yazılmadı ya da sonucu bilinmiyor: satır içi metin; başarıda null.</param>
+/// <param name="Resend">Sonucu bilinmeyen niyet (zaman aşımı, sunucu hatası): "Tekrar dene" AYNI niyeti — aynı
+/// <c>CommandId</c> ve <c>newOrderId</c> değerleri — gönderir, sunucu ikinci kez satmaz. Yoksa null.</param>
+public sealed record SalesOffBroadcastSaleResult(
+    IReadOnlyList<Label> Added,
+    string? Error,
+    SalesCommandIntent? Resend)
+{
+    public static SalesOffBroadcastSaleResult Failed(string error, SalesCommandIntent? resend = null) =>
+        new([], error, resend);
+}
+
 /// <summary>Dekontun kargo adımının sonucu (spec 2026-10-13 §5.3 "Dekont kargo adımı", §5.8 "Dekont kaydı").</summary>
 /// <param name="Threshold">Normal yönergede havuz eşiğe ulaştı: eşik çekmecesi bununla açılır; yoksa null.</param>
 /// <param name="Warning">Kargo adımı yapılamadı ya da yarım kaldı: satır içi uyarı; başarıda null. Bir sonraki kayıt
@@ -431,4 +454,16 @@ public interface ILabelEditor : IShipmentEditor
     /// </summary>
     Task<SalesBackupResult> AddBackupAsync(
         SalesBackupRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default);
+
+    /// <summary>"Ürün ekle" yapılamıyorsa sebebi (mod Off, sunucu kullanılamıyor, sunucu yayın dışı satışı henüz
+    /// açmadı); yapılabiliyorsa null. Yalnız bellekten ve yerel kipten okur, ağa gitmez.</summary>
+    string? OffBroadcastSaleBlockedReason { get; }
+
+    /// <summary>
+    /// Yayın dışı satış (plan 2026-12-18 W05, <c>add-sale</c>): yalnız mod On'da, sunucu kullanılabilir ve hazırken
+    /// komutla; yerel yazım ve çevrimdışı kuyruk yok. Satırlar yanıttan yerele iner (günün uzak yayın dışı oturumu).
+    /// <paramref name="resend"/> verilirse önceki sonucu bilinmeyen niyet aynen yeniden gönderilir.
+    /// </summary>
+    Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
+        SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default);
 }
