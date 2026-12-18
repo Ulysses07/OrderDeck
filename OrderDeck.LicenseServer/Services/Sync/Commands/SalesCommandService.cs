@@ -9,6 +9,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.WhatsApp;
+using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 
@@ -215,18 +216,18 @@ public sealed class SalesCommandService
 
             // Defter birleşik durumdan ve siparişlerle aynı SaveChanges'te (orders/sync'in gerekçesi): ürünü bilinmeyen
             // siparişin defterde satırı yoktur.
-            var ledgerRows = changes
-                .Select(c => c.Order)
-                .Where(o => o.ProductId is not null)
-                .Select(o => new LedgerOrderInput(
-                    new LedgerOrderState(
-                        o.Id, o.ProductId, o.ProductVariantId, o.IsShippingFee, o.CancelledAt is not null,
-                        o.IsTentativeBackup),
-                    o.AddedAt,
-                    o.CancelledAt))
-                .ToList();
+            var confirmed = changes.Where(c => c.Units.Contains(OrderUnit.Backup) && !c.Order.IsTentativeBackup)
+                .Select(c => c.Order).ToList();
+            var inserted = scope.TrackedOrders.Where(o => scope.InsertedOrderIds.Contains(o.Id)).ToList();
+            var candidates = confirmed.Concat(inserted.Where(scope.BackupProducts.CanFillFromTrackedParent))
+                .DistinctBy(o => o.Id).ToList();
+            var rows = changes.Select(c => c.Order).Where(o => o.ProductId is not null).ToList();
+            var (filled, batch) = await scope.BackupProducts.PrepareAsync(
+                _ledger, licenseId, rows, candidates, inserted, ct);
+            BackupProductLink.StampAdditional(filled, changes.Select(c => c.Order.Id));
+            var ledgerRows = BackupProductLink.LedgerRows(rows, filled);
             if (ledgerRows.Count > 0)
-                await _ledger.ApplyAsync(licenseId, ledgerRows, DateTimeOffset.UtcNow, ct);
+                await _ledger.ApplyAsync(batch, ledgerRows, DateTimeOffset.UtcNow, ct);
 
             SalesCommandShipmentAmount AmountOf(Guid id)
             {

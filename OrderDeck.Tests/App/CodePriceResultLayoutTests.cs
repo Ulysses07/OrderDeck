@@ -68,9 +68,9 @@ public class CodePriceResultLayoutTests
     /// <summary>Kabuk: A1'in <paramref name="people"/> etiketi 250 TL'den basılmış, her birine 250 TL'lik yayın
     /// isteği teslim edilmiş; kuyrukta üç basılmamış etiket. Sayfa ve çekmece katmanları testte App.Host'suz —
     /// boş yığınlarla kapalı (gerçekte de kapalılar).</summary>
-    private static (MainShellTestHarness.Harness H, MainShellView Shell) Build(int people)
+    private static (MainShellTestHarness.Harness H, MainShellView Shell) Build(int people, bool licensed = true)
     {
-        var h = MainShellTestHarness.Build(paymentFollowUp: (db, customers, labels) =>
+        var h = MainShellTestHarness.Build(licensed: licensed, paymentFollowUp: (db, customers, labels) =>
             new OrderDeck.App.Services.PriceCorrection.CorrectedPaymentRequests(customers, labels,
                 new PaymentJobRepository(db), OrderDeck.Tests.TestHelpers.LocalShipping.Off(),
                 (_, _, _, _, _) => Task.FromResult(new OrderDeck.App.Services.PaymentRequestOutcome(
@@ -201,6 +201,32 @@ public class CodePriceResultLayoutTests
             queue.ActualHeight.Should().BeApproximately(queueBefore, 0.5, "Kapat'la kuyruk eski boyuna döner");
         });
 
+        error.Should().BeNull();
+    }
+
+    [Fact]
+    public void AsgariBoyutta_FiyatSonucuAcikken_KatalogYenilemeVeKuyrukTiklanabilir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var (h, shell) = Build(people: 4, licensed: false);
+            using var _ = h;
+            Layout(shell, 960, 720);
+            h.Vm.ActivePriceText = "200";
+            h.Vm.ConfirmCodePriceCommand.Execute(null);
+            Layout(shell, 960, 720);
+
+            var card = Find<ProductCard>(shell);
+            var refresh = Find<Button>(card, b => b.Command == h.Vm.RefreshCatalogCommand && b.ActualHeight > 0);
+            var warning = Find<TextBlock>(card, t => t.Text.Contains("Bu satış stoktan düşmeyecek"));
+            var result = Find<CodePriceResultPanel>(shell);
+            warning.ActualHeight.Should().BeGreaterThan(0);
+            Bounds(warning, shell).IntersectsWith(Bounds(refresh, shell)).Should().BeFalse();
+            IsClickable(shell, refresh).Should().BeTrue();
+            IsClickable(shell, Find<Button>(result, b => b.Name == "CloseButton")).Should().BeTrue();
+            Find<ScrollViewer>(result, s => s.Name == "Body").ActualHeight.Should().Be(0);
+            IsClickable(shell, Find<RadioButton>(Find<PrintQueuePanel>(shell))).Should().BeTrue("Kuyruk sekmesi tıklanabilir");
+        });
         error.Should().BeNull();
     }
 

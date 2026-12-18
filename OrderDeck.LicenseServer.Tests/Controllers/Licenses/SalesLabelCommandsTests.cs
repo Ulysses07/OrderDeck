@@ -44,8 +44,8 @@ public sealed class SalesLabelCommandsTests
     /// <summary>
     /// Devredilmiş yayına geçici yedek (§4.6, yerel <c>AddBackup</c> aynası): ebeveynin yayınına, geçici ve "Y" damgalı,
     /// ebeveyne bağlı, kaynak kopya çağıran, devir anı yayınınki (akışa hemen girer, DM3), ekleme anı sunucu saati;
-    /// fiyat ve kod ebeveyninki. Müşteri kopya Id'siyle gelse de asıl kayda çözülür. Ürün KOPYALANMAZ (§12): defter
-    /// satırı yok; birim damgası yok. Ebeveyn değişmez. Günlüğün sonucu Id ve sürüm taşır; ad, kullanıcı adı ve yorum
+    /// fiyat, kod ve ürün ebeveyninki. Müşteri kopya Id'siyle gelse de asıl kayda çözülür. Geçici yedekte defter
+    /// satırı ve birim damgası yok. Ebeveyn değişmez. Günlüğün sonucu Id ve sürüm taşır; ad, kullanıcı adı ve yorum
     /// taşımaz (§9).
     /// </summary>
     [Fact]
@@ -102,7 +102,7 @@ public sealed class SalesLabelCommandsTests
             ParentOrderId = (Guid?)parent.Id,
             OriginReplicaId = (Guid?)kit.ReplicaId,
             SessionReleasedAt = (DateTimeOffset?)Kit.StartedAt.AddHours(2),
-            ProductId = (Guid?)null,
+            ProductId = (Guid?)productId,
             ProductVariantId = (Guid?)null,
             ShipmentId = (Guid?)null,
             PriceSetAt = (DateTimeOffset?)null,
@@ -112,7 +112,7 @@ public sealed class SalesLabelCommandsTests
             SyncVersion = 0,
         });
         saved.AddedAt.Should().BeOnOrAfter(before).And.BeOnOrBefore(after);
-        (await kit.MovementsAsync(newId)).Should().BeEmpty("ürünsüz yedek defterde yok");
+        (await kit.MovementsAsync(newId)).Should().BeEmpty("geçici yedek defterde yok");
         (await kit.OrderAsync(parent.Id)).SyncVersion.Should().Be(1, "ebeveyn yazılmaz");
 
         var log = (await kit.LogsAsync()).Should().ContainSingle().Subject;

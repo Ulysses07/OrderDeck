@@ -1,7 +1,7 @@
 namespace OrderDeck.Core.Sales;
 
 /// <summary>
-/// Yerelde yazılmış ama sunucuya <b>henüz gitmemiş</b> etiketlerin bir
+/// İletim onayını veya onay sonrası stok turunu bekleyen etiketlerin bir
 /// (ürün, varyant) anahtarındaki adedi. Sunucu bakiyesinden düşülür:
 /// <c>gösterilen = sunucu bakiyesi − bekleyen</c>.
 /// </summary>

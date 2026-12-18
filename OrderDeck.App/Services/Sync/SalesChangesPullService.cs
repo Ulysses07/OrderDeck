@@ -746,7 +746,7 @@ public sealed class SalesChangesPullService
                         SalesFeedApplyResult? result = null;
                         try
                         {
-                            result = _feed.ApplyItem(SalesFeedMapper.ToCore(wire), sideSessions, drafts, options, now);
+                            result = _feed.ApplyItem(SalesFeedMapper.ToCore(wire), sideSessions, drafts, options, now, licenseId);
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException
                                                    && !CustomerChangesPullService.IsNotItemSpecific(ex))

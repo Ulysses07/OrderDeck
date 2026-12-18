@@ -187,14 +187,14 @@ public sealed class RefreshTokenService
         return active.Count;
     }
 
-    private static string GenerateRawToken()
+    internal static string GenerateRawToken()
     {
         Span<byte> bytes = stackalloc byte[32];
         RandomNumberGenerator.Fill(bytes);
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    private static string HashToken(string raw)
+    internal static string HashToken(string raw)
     {
         var bytes = System.Text.Encoding.UTF8.GetBytes(raw);
         var hash = SHA256.HashData(bytes);

@@ -14,7 +14,7 @@ public sealed class LabelRepository
 
     /// <param name="write">Doluysa çağıranın paketinde (<c>LabelService.Add</c>: müşteri + etiket
     /// tek işlem, U12). Boşsa kendi bağlantısı — davranış değişmez.</param>
-    public void Insert(Label l, DbWrite? write = null)
+    public void Insert(Label l, DbWrite? write = null, bool isFreeSale = false)
     {
         // SQLite stores BOOLs as INTEGER — Dapper handles bool→0/1 conversion,
         // but we cast explicitly so the parameter type is unambiguous on
@@ -33,12 +33,13 @@ public sealed class LabelRepository
             @"INSERT INTO Label
               (Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code, Price, AddedAt, PrintedAt,
                IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt,
-               StockSyncedAt, ProductId, ProductVariantId)
+               StockSyncedAt, ProductId, ProductVariantId, IsFreeSale)
               VALUES
               (@Id, @SessionId, " + CustomerIdSql.Resolve("@CustomerId") + @", @Platform, @Username, @DisplayName,
                @MessageText, @Code, @Price, @AddedAt, @PrintedAt,
                @IsBackupPromoted, @ParentLabelId, @IsTentativeBackup, @IsShippingFee, @ShipmentId, @SyncedAt,
-               @SyncedAt, @ProductId, @ProductVariantId)",
+               @SyncedAt, @ProductId, @ProductVariantId,
+               COALESCE((SELECT IsFreeSale FROM Label WHERE Id=@ParentLabelId), @IsFreeSale))",
             new
             {
                 l.Id, l.SessionId, l.CustomerId, l.Platform, l.Username, l.DisplayName, l.MessageText,
@@ -50,7 +51,8 @@ public sealed class LabelRepository
                 l.ShipmentId,
                 l.SyncedAt,
                 l.ProductId,
-                l.ProductVariantId
+                l.ProductVariantId,
+                IsFreeSale = isFreeSale ? 1 : 0
             });
     }
 
@@ -177,7 +179,8 @@ public sealed class LabelRepository
         // outbox o. Yalnız StockSyncedAt düşerse satır bir daha push edilmez ve
         // sunucu yedeği ömür boyu "geçici" sanar (bkz. MarkCancelled).
         _factory.Execute(write,
-            "UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
+            "UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
+          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
             new { ids = labelIds.ToArray() });
     }
 
@@ -191,7 +194,8 @@ public sealed class LabelRepository
         // State değişikliği → SyncedAt NULL. CancelledAt stok-ilgili olduğu için
         // StockSyncedAt de düşüyor.
         _factory.Execute(write,
-            "UPDATE Label SET CancelledAt=@cancelledAt, CancelReason=@reason, SyncedAt=NULL, StockSyncedAt=NULL, Revision = Revision + 1 WHERE Id IN @ids",
+            "UPDATE Label SET CancelledAt=@cancelledAt, CancelReason=@reason, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
+          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
             new { cancelledAt, reason, ids = ids.ToArray() });
     }
 
@@ -199,7 +203,8 @@ public sealed class LabelRepository
     public void Uncancel(IEnumerable<string> ids, DbWrite? write = null)
     {
         _factory.Execute(write,
-            "UPDATE Label SET CancelledAt=NULL, CancelReason=NULL, SyncedAt=NULL, StockSyncedAt=NULL, Revision = Revision + 1 WHERE Id IN @ids",
+            "UPDATE Label SET CancelledAt=NULL, CancelReason=NULL, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
+          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
             new { ids = ids.ToArray() });
     }
 
@@ -321,17 +326,21 @@ public sealed class LabelRepository
     /// F1–F3): FİYAT kutusu kodun fiyatını buradan okur, kod düzeyinde düzeltme bu etiketleri değiştirir. Kod
     /// eşleşmesi <see cref="SameCode"/> — "BU ÜRÜNDEN" sayacıyla (<see cref="CountSessionLabelsByCode"/>) aynı.</summary>
     public IReadOnlyList<Label> GetActiveBySessionAndCode(string sessionId, string code)
+        => GetActiveBySessionAndCode(sessionId, code, out _);
+
+    internal IReadOnlyList<Label> GetActiveBySessionAndCode(
+        string sessionId, string code, out HashSet<string> freeSales, DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        var rows = conn.Query<Row>(
+        var rows = _factory.Query<Row>(write,
             @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
-                     Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision
+                     Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsBackupPromoted, ParentLabelId, IsTentativeBackup, IsShippingFee, ShipmentId, SyncedAt, ProductId, ProductVariantId, Revision, IsFreeSale
               FROM Label
               WHERE SessionId=@sessionId AND Code IS NOT NULL AND length(Code) = length(@code)
                 AND CancelledAt IS NULL AND IsShippingFee = 0
               ORDER BY AddedAt, rowid",
-            new { sessionId, code }).ToList();
-        return rows.Where(r => SameCode(r.Code, code)).Select(Map).ToList();
+            new { sessionId, code }).Where(r => SameCode(r.Code, code)).ToList();
+        freeSales = rows.Where(r => r.IsFreeSale).Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        return rows.Select(Map).ToList();
     }
 
     /// <summary>
@@ -434,20 +443,18 @@ public sealed class LabelRepository
         return rows.Select(Map).ToList();
     }
 
-    /// <summary>Push başarılı sonrası SyncedAt'i set eder. StockSyncedAt de
-    /// burada doluyor: push başarılıysa sunucu satırın stok-ilgili hâlini
-    /// görmüş, defterini ona göre kurmuş demektir.
+    /// <summary>Başarılı iletimde SyncedAt yazılır. İlk stok onayının zamanı
+    /// ve lisansı, aynı stok durumu yeniden gönderildiğinde korunur.
     ///
     /// F05: compare-and-set — <paramref name="revision"/> push'a giden satırdan
     /// okunan değer. Push uçuştayken bir mutasyon Revision'ı artırdıysa bu
     /// UPDATE 0 satır etkiler; satır bekleyen kalır ve bir sonraki tick'te
     /// güncel hâliyle tekrar gider. Aksi hâlde onay, uçuş sırasındaki
     /// değişikliği (ör. iptal) sessizce ezerdi.</summary>
-    public void MarkSynced(string id, long syncedAt, long revision)
+    public void MarkSynced(string id, long syncedAt, long revision, Guid licenseId)
     {
         using var conn = _factory.Open();
-        conn.Execute("UPDATE Label SET SyncedAt=@syncedAt, StockSyncedAt=@syncedAt WHERE Id=@id AND Revision=@revision",
-            new { id, syncedAt, revision });
+        conn.Execute(MarkSyncedSql, new { id, syncedAt, revision, licenseId = licenseId.ToString("N") });
     }
 
     /// <summary>Gönderim kuyruğu boş mu — kısmi <c>IX_Label_SyncedAt</c> dizininden tek satır okur. Gönderim
@@ -515,22 +522,22 @@ public sealed class LabelRepository
     /// bilgisayardır, dokunulmaz.</para>
     /// </summary>
     /// <returns>Onaylanan satır sayısı.</returns>
-    public int MarkSyncedBatch(IReadOnlyList<LabelPushAck> acks, long syncedAt)
+    public int MarkSyncedBatch(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
         if (acks.Count == 0) return 0;
         if (acks.Any(a => a.ServerShipmentKnown) && IsSalesModeOn())
-            return MarkSyncedWithServerLinks(acks, syncedAt);
+            return MarkSyncedWithServerLinks(acks, syncedAt, licenseId);
 
         using var write = DbWrite.Begin(_factory);
-        var marked = WriteAcks(write.Connection, write.Transaction, acks, syncedAt);
+        var marked = WriteAcks(write.Connection, write.Transaction, acks, syncedAt, licenseId);
         write.Commit();
         return marked;
     }
 
     /// <summary>Onay (F05) ve sürüm, çağıranın işleminde (<see cref="MarkSyncedBatch"/>).</summary>
-    private static int WriteAcks(IDbConnection conn, IDbTransaction tx, IReadOnlyList<LabelPushAck> acks, long syncedAt)
+    private static int WriteAcks(IDbConnection conn, IDbTransaction tx, IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
-        var marked = conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt), tx);
+        var marked = conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt, licenseId), tx);
         var versioned = acks.Where(a => a.ServerVersion is not null)
             .Select(a => (object)new { id = a.Id, serverVersion = a.ServerVersion })
             .ToArray();
@@ -538,15 +545,28 @@ public sealed class LabelRepository
         return marked;
     }
 
-    private const string MarkSyncedSql =
-        "UPDATE Label SET SyncedAt=@syncedAt, StockSyncedAt=@syncedAt WHERE Id=@id AND Revision=@revision";
+    // SQLite SET ifadelerinin hepsi eski satırı okur. İki alanı da ilk stok
+    // onayında, doğrudan bu isteğin yanıt anı ve lisansıyla doldur.
+    private const string MarkSyncedSql = """
+        UPDATE Label SET
+            SyncedAt = @syncedAt,
+            StockSyncedAt = COALESCE(StockSyncedAt, @syncedAt),
+            StockWaitLicenseId = CASE
+                WHEN StockSyncedAt IS NOT NULL THEN StockWaitLicenseId
+                WHEN ProductId IS NOT NULL AND IsShippingFee = 0 AND IsTentativeBackup = 0 THEN @licenseId
+                ELSE NULL END
+        WHERE Id = @id AND Revision = @revision
+        """;
 
     private const string AppliedVersionSql =
         @"UPDATE Label SET ServerVersion = @serverVersion
           WHERE Id = @id AND (ServerVersion IS NULL OR ServerVersion < @serverVersion)";
 
-    private static object[] AckParams(IReadOnlyList<LabelPushAck> acks, long syncedAt) =>
-        acks.Select(a => (object)new { id = a.Id, revision = a.Revision, syncedAt }).ToArray();
+    private static object[] AckParams(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
+    {
+        var owner = licenseId.ToString("N");
+        return acks.Select(a => (object)new { id = a.Id, revision = a.Revision, syncedAt, licenseId = owner }).ToArray();
+    }
 
     private bool IsSalesModeOn()
     {
@@ -561,7 +581,7 @@ public sealed class LabelRepository
     /// uçuşta değişen satıra dokunulmaz. Mod işlem içinde yeniden denetlenir. Dosya tutarlarına dokunulmaz: mod On'da
     /// yerel dosya sunucunun aynasıdır (K7).
     /// </summary>
-    private int MarkSyncedWithServerLinks(IReadOnlyList<LabelPushAck> acks, long syncedAt)
+    private int MarkSyncedWithServerLinks(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
         using var scope = SyncApplyScope.Begin(_factory);
         scope.Connection.Execute(
@@ -572,7 +592,7 @@ public sealed class LabelRepository
                 .Select(a => new { id = a.Id, revision = a.Revision, shipmentId = a.ServerShipmentId })
                 .ToArray(),
             scope.Transaction);
-        var marked = WriteAcks(scope.Connection, scope.Transaction, acks, syncedAt);
+        var marked = WriteAcks(scope.Connection, scope.Transaction, acks, syncedAt, licenseId);
         scope.Commit();
         return marked;
     }
@@ -922,48 +942,109 @@ public sealed class LabelRepository
             .ToList();
     }
 
+    /// <summary>Yerleşik satırdan (onaylı, beklemesi kapanmış) yeni bir stok değişikliğine geçerken
+    /// o anki düşümü saklar: 1 ise etiketin −1'i replikadadır. Değişiklik sürerken değer korunur;
+    /// beklemede iken yerleşik durum yoktur. SQLite SET ifadeleri eski satırı okur.</summary>
+    internal const string CaptureStockInReplica =
+        "StockInReplica = CASE WHEN StockSyncedAt IS NOT NULL AND StockWaitLicenseId IS NULL "
+      + "THEN (CancelledAt IS NULL AND IsTentativeBackup = 0) ELSE StockInReplica END";
+
+    // Kartta düşülen etiketler. Etkin (iptalsiz) satış, stok değişikliği onaylanıp uygun tur
+    // bitene dek bir kez düşer. Bekleyen iptal kartı yükseltmez: düşümü replikadaysa
+    // (StockInReplica = 1) replika onu zaten taşır, ek düşüm yok. Düşümü replikaya hiç
+    // girmemişse onaya dek bir eksik korunur; bu koruma satış yuvasında (ana etiket ve
+    // yedekleri) bir kezdir ve yuvada etkin satır ya da düşümü replikada bekleyen iptal
+    // varsa kalkar — yedek onayı ana satışın yerini alır, ikinci düşüm olmaz.
+    private static string PendingLabelsSql(string productFilter) => $"""
+        SELECT a.ProductId, a.ProductVariantId, COUNT(*) AS PendingCount
+          FROM Label a
+         WHERE a.ProductId {productFilter}
+           AND a.IsShippingFee = 0 AND a.IsTentativeBackup = 0
+           AND (a.StockSyncedAt IS NULL OR a.StockWaitLicenseId IS NOT NULL)
+           AND (a.CancelledAt IS NULL OR (a.StockInReplica = 0 AND NOT EXISTS (
+                SELECT 1 FROM Label b
+                 WHERE (b.Id = COALESCE(a.ParentLabelId, a.Id) OR b.ParentLabelId = COALESCE(a.ParentLabelId, a.Id))
+                   AND b.Id <> a.Id AND b.ProductId = a.ProductId
+                   AND b.IsShippingFee = 0 AND b.IsTentativeBackup = 0
+                   AND (b.CancelledAt IS NULL
+                        OR ((b.StockSyncedAt IS NULL OR b.StockWaitLicenseId IS NOT NULL)
+                            AND (b.StockInReplica = 1 OR b.rowid < a.rowid))))))
+         GROUP BY a.ProductId, a.ProductVariantId
+         ORDER BY a.ProductId, a.ProductVariantId
+        """;
+
+    /// <summary>Etiketlerin ürünlerindeki bekleyen düşümleri yazımdan önce ve sonra aynı işlemde
+    /// okur; görünen sayı değiştiyse true. Bir etiketin değişikliği yuvadaki diğerini de etkileyebilir.</summary>
+    internal static bool ChangesPendingStock(
+        IDbConnection conn, IDbTransaction tx, IReadOnlyCollection<string> labelIds, Action write)
+    {
+        var before = PendingStockFor(conn, tx, labelIds);
+        write();
+        return !before.SequenceEqual(PendingStockFor(conn, tx, labelIds));
+    }
+
+    private static List<PendingStockDelta> PendingStockFor(
+        IDbConnection conn, IDbTransaction tx, IReadOnlyCollection<string> labelIds) =>
+        conn.Query<PendingRow>(
+                PendingLabelsSql("IN (SELECT ProductId FROM Label WHERE Id IN @ids AND ProductId IS NOT NULL)"),
+                new { ids = labelIds.ToArray() }, tx)
+            .Select(r => new PendingStockDelta(r.ProductId, r.ProductVariantId, (int)r.PendingCount))
+            .ToList();
+
     /// <summary>
-    /// Yerelde yazılmış ama sunucuya <b>henüz gitmemiş</b> etiketleri
-    /// (ürün, varyant) anahtarına göre sayar. Gösterilen bakiye
-    /// <c>sunucu bakiyesi − bu sayı</c> olarak hesaplanır.
-    ///
-    /// <para>Filtre sunucudaki defter sayma kuralının <b>birebir aynası</b>:
-    /// bir etiket stoktan düşer ancak ve ancak ürüne bağlıysa, kargo bedeli
-    /// değilse, iptal edilmemişse ve geçici yedek değilse. Biri unutulursa
-    /// gösterilen bakiye sunucununkiyle kalıcı olarak ayrışır.</para>
-    ///
-    /// <para><c>GROUP BY ProductVariantId</c> NULL'ları tek kovada topluyor —
-    /// SQLite'ta GROUP BY, UNIQUE'in aksine NULL'ları eşit sayar. Ürün
-    /// seviyesindeki (varyantsız) bekleyenler bu sayede tek satır olur.</para>
-    ///
-    /// <para>Süzgeç <c>SyncedAt</c> DEĞİL <c>StockSyncedAt</c>: ilki bir outbox
-    /// bayrağı ve yazdırma/fiyat düzeltme onu yeniden NULL'a çekiyor, oysa o
-    /// satır sunucunun defterinde çoktan sayılmış olur — aynı etiket ikinci kez
-    /// düşülürdü. Ayrıntı göç 030'da.</para>
+    /// Ürünün kartından düşülecek etiket sayıları, (ürün, varyant) anahtarına göre. Her etiket
+    /// en çok bir kez düşer; kural için <see cref="PendingLabelsSql"/>. SyncedAt yalnız gönderim
+    /// kuyruğuna aittir. Fiyat ve baskı onu sıfırlayabilir.
     /// </summary>
     public IReadOnlyList<PendingStockDelta> GetPendingStockDeltas(string productId)
     {
         using var conn = _factory.Open();
-        return conn.Query<PendingRow>(
-            """
-            SELECT ProductVariantId, COUNT(*) AS PendingCount
-            FROM Label
-            WHERE StockSyncedAt IS NULL
-              AND ProductId = @productId
-              AND IsShippingFee = 0
-              AND CancelledAt IS NULL
-              AND IsTentativeBackup = 0
-            GROUP BY ProductVariantId
-            """,
-            new { productId })
+        return PendingStockDeltas(conn, null, productId);
+    }
+
+    /// <summary><see cref="GetPendingStockDeltas"/>, çağıranın okumasında: kart replikayla aynı
+    /// SQLite görüntüsünden okur (<see cref="StockBalanceRepository.ReadCard"/>).</summary>
+    internal static IReadOnlyList<PendingStockDelta> PendingStockDeltas(
+        IDbConnection conn, IDbTransaction? tx, string productId) =>
+        conn.Query<PendingRow>(PendingLabelsSql("= @productId"), new { productId }, tx)
             .Select(r => new PendingStockDelta(
                 productId, r.ProductVariantId, (int)r.PendingCount))
             .ToList();
-    }
+
+    /// <summary>Onay anından sonra uygun tura dek geçmesi gereken süre: sunucunun 60 sn seçim
+    /// gecikmesi + 60 sn çekme aralığı (S23).</summary>
+    internal const long StockWaitSeconds = 120;
+
+    /// <summary>
+    /// S23: aynı lisansın başarıyla biten tam stok turunun SON sayfasında, o sayfanın işleminde
+    /// çağrılır. Turun başlangıcı onay + <see cref="StockWaitSeconds"/> eşiğini geçmiş beklemeleri
+    /// kapatır; böylece etiketin düşümü artık replikanın mutlak bakiyesinde sayılır.
+    ///
+    /// <para>Yalnız <c>StockWaitLicenseId</c> boşalır. <c>StockSyncedAt</c> kalır: kapanmış bekleme
+    /// "yerleşik" durumdur ve sonraki stok değişikliği o anki düşümü
+    /// <see cref="CaptureStockInReplica"/> ile saklar. <c>StockInReplica</c>'ya dokunulmaz; yerleşik
+    /// satırda okunmaz, yeni değişiklikte yerleşik durumdan yeniden yazılır. Yeni stok değişikliği
+    /// <c>StockSyncedAt</c>'i boşalttığından eski tur yeni beklemeyi kapatamaz. İletim, revizyon ve
+    /// ürün/varyant bağı değişmez. Alan hiçbir 049 tetikleyici listesinde değil: kuyruğa almaz,
+    /// Authority='server' oturumda da geçer.</para>
+    /// </summary>
+    /// <returns>Kapanan bekleme sayısı.</returns>
+    internal static int CompleteStockWaits(
+        IDbConnection conn, IDbTransaction tx, Guid licenseId, long roundStartedAt) =>
+        conn.Execute(CompleteStockWaitsSql,
+            new { licenseId = licenseId.ToString("N"), roundStartedAt, wait = StockWaitSeconds }, tx);
+
+    private const string CompleteStockWaitsSql = """
+        UPDATE Label SET StockWaitLicenseId = NULL
+         WHERE StockWaitLicenseId = @licenseId
+           AND StockSyncedAt IS NOT NULL
+           AND StockSyncedAt + @wait < @roundStartedAt
+        """;
 
     // SQLite COUNT(*) Int64 döner; daraltma burada (bkz. ShipmentRepository.Row).
     private sealed class PendingRow
     {
+        public string ProductId { get; init; } = "";
         public string? ProductVariantId { get; init; }
         public long PendingCount { get; init; }
     }
@@ -1022,6 +1103,7 @@ public sealed class LabelRepository
 
     private class Row
     {
+        public bool IsFreeSale { get; init; }
         public string Id { get; init; } = "";
         public string SessionId { get; init; } = "";
         public string CustomerId { get; init; } = "";

@@ -89,7 +89,7 @@ public sealed class SyncOutboxRepositoryTests : IDisposable
         // Her tablonun ölçütü ayrı ayrı: yalnız o tablonun satırı gönderilince sayı bir düşer.
         sessions.MarkSynced(sessionId, syncedAt: 200, revision: sessions.GetById(sessionId)!.Revision);
         _outbox.CountPending(allCustomersPushed).Should().Be(3, "oturum gönderildi");
-        labels.MarkSynced(labelId, syncedAt: 200, revision: labels.GetById(labelId)!.Revision);
+        labels.MarkSynced(labelId, syncedAt: 200, revision: labels.GetById(labelId)!.Revision, licenseId: Guid.NewGuid());
         _outbox.CountPending(allCustomersPushed).Should().Be(2, "etiket gönderildi");
         payments.MarkSynced(paymentId, syncedAt: 200);
         _outbox.CountPending(allCustomersPushed).Should().Be(1, "ödeme gönderildi");

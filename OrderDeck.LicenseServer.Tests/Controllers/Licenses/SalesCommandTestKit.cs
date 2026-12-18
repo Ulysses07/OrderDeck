@@ -212,6 +212,29 @@ public sealed class SalesCommandTestKit
         return product.Id;
     }
 
+    public async Task<(Guid ProductId, Guid VariantId)> SeedVariantAsync()
+    {
+        var productId = await SeedProductAsync();
+        var variantId = Guid.NewGuid();
+        await WithDbAsync(async db =>
+        {
+            var product = await db.Products.SingleAsync(p => p.LicenseId == LicenseId && p.Id == productId);
+            product.Axis1Name = "Beden";
+            product.Axis1Role = AxisRole.Viewer;
+            db.ProductVariants.Add(new ProductVariant
+            {
+                Id = variantId,
+                LicenseId = LicenseId,
+                ProductId = productId,
+                Axis1Value = "M",
+                Barcode = Guid.NewGuid().ToString("N"),
+                CreatedAt = StartedAt,
+                UpdatedAt = StartedAt,
+            });
+        });
+        return (productId, variantId);
+    }
+
     public async Task SeedSaleMovementAsync(Order order)
     {
         await WithDbAsync(db =>
@@ -221,6 +244,7 @@ public sealed class SalesCommandTestKit
                 Id = Guid.NewGuid(),
                 LicenseId = LicenseId,
                 ProductId = order.ProductId!.Value,
+                ProductVariantId = order.ProductVariantId,
                 Quantity = -1,
                 Reason = StockMovementReason.Sale,
                 OrderId = order.Id,

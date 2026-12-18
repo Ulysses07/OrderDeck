@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using Dapper;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 
@@ -143,12 +144,17 @@ public sealed record LabelPushApplyResult(
 public sealed class SalesPushApply
 {
     private readonly IDbConnectionFactory _factory;
+    private readonly StockBalanceProvider? _stock;
 
-    public SalesPushApply(IDbConnectionFactory factory) => _factory = factory;
+    public SalesPushApply(IDbConnectionFactory factory, StockBalanceProvider? stock = null)
+    {
+        _factory = factory;
+        _stock = stock;
+    }
 
     /// <summary>Tek etiketin yanıtını kendi <see cref="SyncApplyScope"/> işleminde uygular.</summary>
     /// <param name="now">Onay ve iz anı (unix saniye).</param>
-    public LabelPushApplyResult Apply(LabelPushVerdict verdict, long now)
+    public LabelPushApplyResult Apply(LabelPushVerdict verdict, long now, Guid licenseId)
     {
         using var scope = SyncApplyScope.Begin(_factory);
         var conn = scope.Connection;
@@ -157,7 +163,8 @@ public sealed class SalesPushApply
         // BEGIN IMMEDIATE: yazma kilidi okumadan önce alındı — okunan satır yazılana kadar değişemez.
         var row = conn.QuerySingleOrDefault<Row>(
             @"SELECT CustomerId, Price, PriceCorrectedAt, PaidPrice, CancelledAt, CancelReason, IsTentativeBackup,
-                     ShipmentId, PrintedAt, PrintBatchId, PrintSeq, SyncedAt, Revision
+                     ShipmentId, PrintedAt, PrintBatchId, PrintSeq, SyncedAt, Revision, ServerVersion,
+                     ProductId, IsShippingFee, StockSyncedAt, StockWaitLicenseId, StockInReplica
               FROM Label WHERE Id = @id",
             new { id = verdict.LabelId }, tx);
         if (row is null) return LabelPushApplyResult.Of(LabelPushApplyStatus.Missing);
@@ -171,9 +178,14 @@ public sealed class SalesPushApply
 
         if (verdict.Current is not { } current)
         {
-            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, Units.Of(row), [], now, serverVersion: null);
+            var terminal = row.Confirm(now, licenseId, row.CancelledAt, row.IsTentativeBackup != 0,
+                rejectedInsert: verdict.Kind == LabelPushVerdictKind.Rejected
+                    && row.ServerVersion is null && row.StockSyncedAt is null);
+            var terminalChanged = WriteStock(conn, tx, verdict.LabelId, () =>
+                WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, Units.Of(row), [], now, terminal, serverVersion: null));
             SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind, reason);
             scope.Commit();
+            if (terminalChanged) _stock?.RaiseBalancesChanged();
             return LabelPushApplyResult.Of(LabelPushApplyStatus.Terminal);
         }
 
@@ -187,7 +199,9 @@ public sealed class SalesPushApply
                            && before.PrintedAt is not null
                            && current.PrintedAt is null;
 
-        WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, current.Version);
+        var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
+        var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
+            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock, current.Version));
         var deltas = ShipmentDeltas(before, after);
         var shipments = deltas.Count == 0
             ? ShipmentAdjustResult.None
@@ -195,14 +209,26 @@ public sealed class SalesPushApply
         CustomerAggregateSql.Recompute(conn, tx, [row.CustomerId]);
         SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind, reason);
         scope.Commit();
+        if (stockChanged) _stock?.RaiseBalancesChanged();
         return new LabelPushApplyResult(LabelPushApplyStatus.Applied, changed, printDiscard, shipments);
+    }
+
+    // Kart yalnız bekleyen düşümler değiştiyse yenilenir; okuma yazımla aynı işlemde.
+    private bool WriteStock(IDbConnection conn, IDbTransaction tx, string labelId, Action write)
+    {
+        if (_stock is null)
+        {
+            write();
+            return false;
+        }
+        return LabelRepository.ChangesPendingStock(conn, tx, [labelId], write);
     }
 
     /// <summary>Değişen birimlerin alanları ve onay. Değişmeyen birim yazılmaz (REAL kolonun değeri decimal'den
     /// geri dönüşte oynamasın). F05 koşulu yazımda da (okumayla aynı işlemde zaten tutar).</summary>
     private static void WriteLabel(
         IDbConnection conn, IDbTransaction tx, string id, long revision, Units u, IReadOnlyCollection<string> changed,
-        long now, int? serverVersion)
+        long now, StockConfirmation stock, int? serverVersion)
     {
         var written = conn.Execute(
             @"UPDATE Label SET
@@ -216,11 +242,13 @@ public sealed class SalesPushApply
                      PrintedAt        = CASE WHEN @wPrint = 1 THEN @PrintedAt ELSE PrintedAt END,
                      PrintBatchId     = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
-                     SyncedAt = @now, StockSyncedAt = @now, ServerVersion = COALESCE(@serverVersion, ServerVersion)
+                     SyncedAt = @now, StockSyncedAt = @StockSyncedAt, StockWaitLicenseId = @StockWaitLicenseId,
+                     StockInReplica = @StockInReplica,
+                     ServerVersion = COALESCE(@serverVersion, ServerVersion)
               WHERE Id = @id AND Revision = @revision",
             new
             {
-                id, revision, now, serverVersion,
+                id, revision, now, serverVersion, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
                 wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
                 wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
                 wBackup = changed.Contains(SalesPushUnits.Backup) ? 1 : 0,
@@ -309,20 +337,18 @@ public sealed class SalesPushApply
                   || (Guid.TryParse(a, out var ga) && Guid.TryParse(b, out var gb) && ga == gb);
     }
 
-    private sealed class Row
+    private sealed class Row : LabelStockRow
     {
         public string CustomerId { get; set; } = "";
         public decimal Price { get; set; }
         public long? PriceCorrectedAt { get; set; }
         public decimal? PaidPrice { get; set; }
-        public long? CancelledAt { get; set; }
         public string? CancelReason { get; set; }
-        public long IsTentativeBackup { get; set; }
         public string? ShipmentId { get; set; }
         public long? PrintedAt { get; set; }
         public string? PrintBatchId { get; set; }
         public long? PrintSeq { get; set; }
-        public long? SyncedAt { get; set; }
+        public long? ServerVersion { get; set; }
         public long Revision { get; set; }
     }
 }

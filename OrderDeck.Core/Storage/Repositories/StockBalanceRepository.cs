@@ -1,8 +1,14 @@
 using System.Globalization;
 using Dapper;
+using Microsoft.Data.Sqlite;
 using OrderDeck.Core.Catalog;
+using OrderDeck.Core.Sales;
 
 namespace OrderDeck.Core.Storage.Repositories;
+
+/// <summary>S23: son sayfada kapatılacak beklemeler — turun lisansı ve tur kapısından
+/// girildiği an (unix sn).</summary>
+public readonly record struct StockWaitCompletion(Guid LicenseId, long RoundStartedAt);
 
 /// <summary>
 /// Sunucu stok defterinin yerel bakiye replikası. Tek yazarı
@@ -121,9 +127,30 @@ public sealed class StockBalanceRepository
     public bool ApplyPage(
         IReadOnlyList<CatalogStockBalance> balances, StockCursor cursor,
         string? expectedOwner = null)
+        => ApplyPage(balances, cursor, expectedOwner, isCurrent: null, completeWaits: null) is not null;
+
+    /// <summary>
+    /// <see cref="ApplyPage(IReadOnlyList{CatalogStockBalance}, StockCursor, string?)"/>; ek olarak
+    /// <paramref name="isCurrent"/> işlemin içinde okunur — false ise (lisans seçimi ya da nesli
+    /// değişti, tur iptal edildi) hiçbir şey yazılmaz.
+    ///
+    /// <para>S23: <paramref name="completeWaits"/> YALNIZ <c>HasMore=false</c> dönen son sayfada
+    /// verilir (boş sayfa dahil). O sayfanın bakiyeleri, imleci ve aynı lisansın eşiği geçmiş
+    /// beklemelerinin kapanışı tek işlemdedir; biri bozulursa üçü birlikte geri alınır.</para>
+    /// </summary>
+    /// <returns>Sayfa yazılmadıysa <c>null</c>; yazıldıysa kapanan bekleme sayısı.</returns>
+    public int? ApplyPage(
+        IReadOnlyList<CatalogStockBalance> balances, StockCursor cursor,
+        string? expectedOwner, Func<bool>? isCurrent, StockWaitCompletion? completeWaits)
     {
         using var conn = _factory.Open();
         using var tx = conn.BeginTransaction();
+
+        if (isCurrent is not null && !isCurrent())
+        {
+            tx.Rollback();
+            return null;
+        }
 
         var cursorSql =
             "UPDATE CatalogStockCursor SET CursorCreatedAt = @createdAt, CursorId = @id "
@@ -141,7 +168,7 @@ public sealed class StockBalanceRepository
         if (affected == 0)
         {
             tx.Rollback();
-            return false;
+            return null;
         }
 
         foreach (var b in balances)
@@ -159,21 +186,44 @@ public sealed class StockBalanceRepository
                 balances.Select(b => new { b.ProductId, b.ProductVariantId, b.Quantity })
                         .ToList(), tx);
 
+        var closed = completeWaits is { } c
+            ? LabelRepository.CompleteStockWaits(conn, tx, c.LicenseId, c.RoundStartedAt)
+            : 0;
+
         tx.Commit();
-        return true;
+        return closed;
     }
 
     /// <summary>Tek ürünün tüm bakiye satırları (varyantlar + ürün seviyesi).</summary>
     public IReadOnlyList<CatalogStockBalance> GetForProduct(string productId)
     {
         using var conn = _factory.Open();
-        return conn.Query<BalanceRow>(
+        return ReadBalances(conn, null, productId);
+    }
+
+    /// <summary>
+    /// S23: kartın iki yarısı — son mutlak replika ve bekleyen etiketler — AYNI SQLite
+    /// görüntüsünden. Ayrı okunsalardı araya giren son sayfa (yeni bakiye + bekleme kapanışı)
+    /// eski replikayı kapanmış bekleme ile birleştirir, kart bir fazla gösterirdi. WAL'da bu
+    /// okuma yazarı bekletmez.
+    /// </summary>
+    public (IReadOnlyList<CatalogStockBalance> Replica, IReadOnlyList<PendingStockDelta> Pending)
+        ReadCard(string productId)
+    {
+        using var conn = _factory.Open();
+        using var tx = ((SqliteConnection)conn).BeginTransaction(deferred: true);
+        var replica = ReadBalances(conn, tx, productId);
+        return (replica, LabelRepository.PendingStockDeltas(conn, tx, productId));
+    }
+
+    private static IReadOnlyList<CatalogStockBalance> ReadBalances(
+        System.Data.IDbConnection conn, System.Data.IDbTransaction? tx, string productId) =>
+        conn.Query<BalanceRow>(
             "SELECT ProductId, ProductVariantId, Quantity FROM CatalogStockBalance "
           + "WHERE ProductId = @productId",
-            new { productId })
+            new { productId }, tx)
             .Select(r => new CatalogStockBalance(r.ProductId, r.ProductVariantId, (int)r.Quantity))
             .ToList();
-    }
 
     private sealed class CursorRow
     {

@@ -238,10 +238,9 @@ public sealed class SessionRepository
     /// hiçbir zaman EndedAt NULL olarak inmez, başka bilgisayarın canlı yayını ayrı tabloda durur
     /// (RemoteLiveSession, M5). 'server' bir satır yine de "aktif" sayılsaydı sohbet etiketi o
     /// oturuma yazılmaya çalışılır, 049'un ABORT tetikleyicisi canlı yolu kırardı.</summary>
-    public StreamSession? GetActive()
+    public StreamSession? GetActive(DbWrite? write = null)
     {
-        using var conn = _factory.Open();
-        var row = conn.QueryFirstOrDefault<Row>(
+        var row = _factory.QueryFirstOrDefault<Row>(write,
             $"SELECT {Columns} " +
             "FROM StreamSession WHERE EndedAt IS NULL AND Authority = 'local' ORDER BY StartedAt DESC LIMIT 1");
         return row is null ? null : Map(row);

@@ -148,6 +148,52 @@ public sealed class SalesBackfillRepositoryTests : IDisposable
     // ── yeniden kuyruğa alma ───────────────────────────────────────────────
 
     [Fact]
+    public void YenidenKuyruk_StokAyrismasindaOncekiBeklemeyiGecersizKilar()
+    {
+        var session = AddSession();
+        var pid = Guid.NewGuid().ToString("N");
+        var id = AddLabel(session, synced: false);
+        Exec("UPDATE Label SET ProductId=@pid WHERE Id=@id", new { id, pid });
+        var first = Guid.NewGuid();
+        _labels.MarkSynced(id, T0, Row(id).Revision, first);
+        string? Owner() => Scalar<string?>("SELECT StockWaitLicenseId FROM Label WHERE Id=@id", new { id });
+        _repo.Requeue(id, [SalesPushUnits.Price], T0 + 1);
+        Owner().Should().Be(first.ToString("N"));
+        _labels.MarkSynced(id, T0 + 2, Row(id).Revision, first);
+        Row(id).StockSyncedAt.Should().Be(T0);
+        _repo.Requeue(id, [SalesPushUnits.Backup], T0 + 3);
+        Owner().Should().BeNull();
+        Row(id).StockSyncedAt.Should().BeNull();
+        _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+        var second = Guid.NewGuid();
+        _labels.MarkSynced(id, T0 + 4, Row(id).Revision, second);
+        Owner().Should().Be(second.ToString("N"));
+        Row(id).StockSyncedAt.Should().Be(T0 + 4);
+    }
+
+    [Fact]
+    public void Requeue_IptalBirimi_YerlesmisSatis_CiftDusumYok()
+    {
+        var session = AddSession();
+        var pid = Guid.NewGuid().ToString("N");
+        // Onaylı ve stok turu bitmiş satış: düşümü replikada.
+        var id = AddLabel(session, synced: true);
+        Exec("UPDATE Label SET ProductId=@pid WHERE Id=@id", new { id, pid });
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+
+        // İptal gönderilmeden ayrışma onarımı yeniden kuyruğa alır.
+        _labels.MarkCancelled([id], T0 + 1, CancelReasonCodes.Customer);
+        _repo.Requeue(id, [SalesPushUnits.Cancel], T0 + 2).Should().Be(BackfillRequeueOutcome.Tracked);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty("iptal yeniden düşüm eklemez");
+
+        // İptal onaylandı, beklemesi kapandı; sunucunun kopyası yine etkin görünüyor.
+        _labels.MarkSynced(id, T0 + 3, Row(id).Revision, Guid.NewGuid());
+        Exec("UPDATE Label SET StockWaitLicenseId=NULL WHERE Id=@id", new { id });
+        _repo.Requeue(id, [SalesPushUnits.Cancel], T0 + 4).Should().Be(BackfillRequeueOutcome.Requeued);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty("sunucudaki etkin kopyanın düşümü replikada");
+    }
+
+    [Fact]
     public void Onayli_satir_bir_kez_kuyruga_alinir_iptalde_stok_damgasi_duser_fiyatta_dusmez()
     {
         var session = AddSession();

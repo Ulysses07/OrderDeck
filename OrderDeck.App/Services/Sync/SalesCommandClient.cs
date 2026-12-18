@@ -375,7 +375,7 @@ public sealed class SalesCommandClient
                 case SalesCommandTransport.Ok:
                 {
                     var response = http.Response!;
-                    ApplyRows(rows, response.Sessions, response.Orders, response.Shipments, current);
+                    ApplyRows(rows, response.Sessions, response.Orders, response.Shipments, current, licenseId.Value);
                     _log.LogInformation(
                         "Satış komutu {Kind} {CommandId}: {Status} — {Labels} etiket, {Sessions} oturum, {Shipments} dosya yerele yazıldı, {Deferred} satır akışa kaldı",
                         current.Kind, current.CommandId, response.Status, rows.Labels.Count, rows.Sessions.Count,
@@ -399,7 +399,7 @@ public sealed class SalesCommandClient
             var problem = http.Problem!;
             if (problem.Code is SalesCommandProblemCodes.Stale or SalesCommandProblemCodes.PlanStale)
             {
-                ApplyRows(rows, null, problem.Current, problem.CurrentShipments, current);
+                ApplyRows(rows, null, problem.Current, problem.CurrentShipments, current, licenseId.Value);
                 if (!retried && IsIdempotent(current.Kind))
                 {
                     var fresh = current with { Expected = ReadExpected(current.Expected.Select(e => e.OrderId).ToList()) };
@@ -420,13 +420,13 @@ public sealed class SalesCommandClient
                     : SalesCommandStatus.Stale;
                 return Outcome(status, current, SalesCommandMessages.Stale, rows, problem: problem);
             }
-            return Rejected(current, problem, rows, interactive);
+            return Rejected(current, problem, rows, interactive, licenseId.Value);
         }
     }
 
     /// <summary>Stale dışındaki retler (§5.3).</summary>
     private SalesCommandOutcome Rejected(
-        SalesCommandIntent intent, SalesCommandProblem problem, AppliedRows rows, bool interactive)
+        SalesCommandIntent intent, SalesCommandProblem problem, AppliedRows rows, bool interactive, Guid licenseId)
     {
         _log.LogInformation("Satış komutu {Kind} {CommandId} reddedildi: {Code}", intent.Kind, intent.CommandId, problem.Code);
         switch (problem.Code)
@@ -441,7 +441,7 @@ public sealed class SalesCommandClient
                 return Outcome(SalesCommandStatus.HandingOver, intent,
                     SalesCommandMessages.HandingOver(problem.Machine, problem.UnsentLabelCount), rows, problem: problem);
             case SalesCommandProblemCodes.ShipmentShipped:
-                ApplyRows(rows, null, problem.Current, problem.CurrentShipments, intent);
+                ApplyRows(rows, null, problem.Current, problem.CurrentShipments, intent, licenseId);
                 return Outcome(SalesCommandStatus.ShipmentShipped, intent,
                     problem.OrderId is not null
                         ? SalesCommandMessages.ShipmentShippedPrice
@@ -530,7 +530,7 @@ public sealed class SalesCommandClient
         IReadOnlyList<SalesSessionItem>? sessions,
         IReadOnlyList<SalesOrderItem>? orders,
         IReadOnlyList<SalesShipmentItem>? shipments,
-        SalesCommandIntent intent)
+        SalesCommandIntent intent, Guid licenseId)
     {
         var now = _clock.UnixNow();
         var side = new List<SalesFeedSession>();
@@ -544,24 +544,24 @@ public sealed class SalesCommandClient
         foreach (var s in sessions ?? [])
             Apply(rows, intent, "session", s.Id,
                 () => new SalesFeedItem(SalesFeedItemKind.Session, s.ChangeSeq, SalesFeedMapper.ToCore(s), null, null),
-                side, drafts, now);
+                side, drafts, now, licenseId);
         foreach (var o in orders ?? [])
             Apply(rows, intent, "order", o.Id,
                 () => new SalesFeedItem(SalesFeedItemKind.Order, o.ChangeSeq, null, SalesFeedMapper.ToCore(o), null),
-                side, drafts, now);
+                side, drafts, now, licenseId);
         foreach (var s in shipments ?? [])
             Apply(rows, intent, "shipment", s.Id,
                 () => new SalesFeedItem(SalesFeedItemKind.Shipment, s.ChangeSeq, null, null, SalesFeedMapper.ToCore(s)),
-                side, drafts, now);
+                side, drafts, now, licenseId);
     }
 
     private void Apply(
         AppliedRows rows, SalesCommandIntent intent, string kind, Guid id, Func<SalesFeedItem> build,
-        IReadOnlyCollection<SalesFeedSession> side, IReadOnlyCollection<SalesFeedCustomerDraft> drafts, long now)
+        IReadOnlyCollection<SalesFeedSession> side, IReadOnlyCollection<SalesFeedCustomerDraft> drafts, long now, Guid licenseId)
     {
         try
         {
-            var result = _feed.ApplyItem(build(), side, drafts, ResponseOptions, now);
+            var result = _feed.ApplyItem(build(), side, drafts, ResponseOptions, now, licenseId);
             if (result.Status is SalesFeedApplyStatus.Stalled or SalesFeedApplyStatus.PendingCustomer
                 or SalesFeedApplyStatus.Busy)
             {

@@ -4,6 +4,7 @@ using Dapper;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
@@ -172,6 +173,112 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         Local(id).SyncedAt.Should().NotBeNull();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IletimOnayi_Iptal_GeriAl_TekBekleyen(bool yanitKaybi)
+    {
+        var pid = Guid.NewGuid().ToString("N");
+        var vid = Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        var path = Path.Combine(Path.GetTempPath(), $"stok-{Guid.NewGuid():N}.db");
+
+        // Her adımda dosyayı, depoları ve gönderim servisini yeniden aç.
+        void Degistir(Action<LabelRepository> edit)
+        {
+            using var db = new InMemorySqlite(path);
+            edit(new LabelRepository(db));
+        }
+
+        async Task Gonder()
+        {
+            using var db = new InMemorySqlite(path);
+            var svc = new SessionOrderSyncService(Api(), new SessionRepository(db), new LabelRepository(db),
+                _license, TestSalesEnvelope.For(db, _license), new HandoverGate(), new SalesPushApply(db), _clock, _log);
+            await svc.SyncOnceAsync();
+        }
+
+        void Kontrol(int adet, int kuyruk, long? onay = null)
+        {
+            using var db = new InMemorySqlite(path);
+            var repo = new LabelRepository(db);
+            new StockBalanceProvider(new StockBalanceRepository(db), repo)
+                .ForProduct(pid).For(vid).Should().Be(20 - adet);
+            repo.GetPendingStockDeltas(pid).Sum(d => d.PendingCount).Should().Be(adet);
+            repo.GetUnsynced().Should().HaveCount(kuyruk);
+            using var c = db.Open();
+            c.QuerySingle<(long?, string?)>("SELECT StockSyncedAt, StockWaitLicenseId FROM Label WHERE Id=@id", new { id })
+                .Should().Be((onay, onay.HasValue ? _server.LicenseId.ToString("N") : null));
+        }
+
+        try
+        {
+            // Göç öncesi sahipsiz satış. Mod Off'ta tek onay kaynağı orders/sync.
+            using (var db = new InMemorySqlite(path))
+            {
+                new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
+                new SessionRepository(db).Insert(_sessions.GetById(_sessionId)!);
+                new CustomerRepository(db).Insert(new CustomerRepository(_db).GetById(_customerId)!);
+                new StockBalanceRepository(db).ApplyPage([new CatalogStockBalance(pid, vid, 20)],
+                    new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+            }
+            using (var db = new InMemorySqlite(path))
+            {
+                new StockBalanceRepository(db).GetForProduct(pid).Should().Equal(new CatalogStockBalance(pid, vid, 20));
+                using var c = db.Open();
+                c.Execute("""
+                    INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Code, Price, AddedAt,
+                                       ProductId, ProductVariantId)
+                    SELECT @id, @session, Id, Platform, Username, '', 'A12', 150, @now, @pid, @vid FROM Customer
+                    """, new { id, session = _sessionId, now = _clock.Now, pid, vid });
+                new MigrationRunner(db).Run();
+            }
+            Kontrol(1, 1);
+            if (yanitKaybi)
+            {
+                _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+                await Gonder();
+                _server.Order(Guid.Parse(id)).Should().NotBeNull();
+                Kontrol(1, 1);
+                _clock.Now += 300;
+            }
+
+            _server.DuringPush = endpoint =>
+            {
+                if (endpoint != FakeSalesServer.OrdersSync) return;
+                _clock.Now += 7;
+                _license.CurrentLicenseKey = _server.SecondLisans;
+            };
+            await Gonder();
+            var ack = _clock.Now;
+            Kontrol(1, 0, ack);
+            _server.DuringPush = null;
+            _license.CurrentLicenseKey = _server.Lisans;
+            _clock.Now += 300;
+            Degistir(repo => repo.UpdatePrice(id, 120));
+            Kontrol(1, 1, ack);
+            await Gonder();
+            Kontrol(1, 0, ack);
+            Degistir(repo => repo.MarkPrinted([id], _clock.Now));
+            Kontrol(1, 1, ack);
+            await Gonder();
+            Kontrol(1, 0, ack);
+
+            _server.Offline = true;
+            Degistir(repo => repo.MarkCancelled([id], _clock.Now, CancelReasonCodes.Customer));
+            Kontrol(1, 1);
+            Degistir(repo => repo.Uncancel([id]));
+            Kontrol(1, 1);
+            _server.Offline = false;
+            await Gonder();
+            Kontrol(1, 0, _clock.Now);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // ── onay ───────────────────────────────────────────────────────────────
 
     [Fact]
@@ -255,6 +362,8 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
     public async Task Ucusta_degisen_satira_hicbir_sey_yazilmaz_sonraki_tur_yeniden_gonderir()
     {
         var id = AddLabel();
+        var pid = Guid.NewGuid().ToString("N");
+        Sql("UPDATE Label SET ProductId=@pid WHERE Id=@id", new { id, pid });
         var cancelled = false;
         _server.DuringPush = endpoint =>
         {
@@ -267,6 +376,8 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
 
         var afterFirst = Local(id);
         afterFirst.SyncedAt.Should().BeNull("uçuştaki iptal onayla ezilmemeli (F05)");
+        afterFirst.StockSyncedAt.Should().BeNull();
+        Scalar<string?>("SELECT StockWaitLicenseId FROM Label WHERE Id=@id", new { id }).Should().BeNull();
         afterFirst.ServerVersion.Should().Be(0, "sunucu bu gönderimi uyguladı: sürümü yazılır, onay yazılmaz");
 
         await _svc.SyncOnceAsync();
@@ -278,6 +389,10 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         OrderJson(calls[1], id).GetProperty("baseVersion").GetInt32().Should().Be(0);
         var final = Local(id);
         final.SyncedAt.Should().NotBeNull();
+        final.StockSyncedAt.Should().Be(_clock.Now);
+        Scalar<string?>("SELECT StockWaitLicenseId FROM Label WHERE Id=@id", new { id })
+            .Should().Be(_server.LicenseId.ToString("N"));
+        _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
         final.ServerVersion.Should().Be(1);
         _server.Order(Guid.Parse(id))!.Row.CancelledAt.Should().NotBeNull();
     }
@@ -325,8 +440,8 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         var id = AddLabel();
         var revision = Local(id).Revision;
 
-        _labels.MarkSyncedBatch(new[] { new LabelPushAck(id, revision, 5) }, _clock.Now).Should().Be(1);
-        _labels.MarkSyncedBatch(new[] { new LabelPushAck(id, revision, 3) }, _clock.Now).Should().Be(1);
+        _labels.MarkSyncedBatch(new[] { new LabelPushAck(id, revision, 5) }, _clock.Now, _server.LicenseId).Should().Be(1);
+        _labels.MarkSyncedBatch(new[] { new LabelPushAck(id, revision, 3) }, _clock.Now, _server.LicenseId).Should().Be(1);
 
         Local(id).ServerVersion.Should().Be(5);
     }
@@ -362,6 +477,8 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         var ignored = AddLabel();
         var rejected = AddLabel(150m, "B2");
         var applied = AddLabel(175m, "C3");
+        var pid = Guid.NewGuid().ToString("N");
+        Sql("UPDATE Label SET ProductId=@pid", new { pid });
         await _svc.SyncOnceAsync();
         foreach (var id in new[] { ignored, rejected, applied }) Local(id).ServerVersion.Should().Be(0);
 
@@ -369,7 +486,12 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         _server.OrderVerdicts[Guid.Parse(ignored)] = new("ignored", "unit-stamped", new[] { "cancel" });
         _server.OrderVerdicts[Guid.Parse(rejected)] = new("rejected", "session-released", new[] { "cancel" });
 
+        _clock.Now += 30;
         await _svc.SyncOnceAsync();
+
+        Scalar<int>("SELECT COUNT(*) FROM Label WHERE StockWaitLicenseId=@owner AND StockSyncedAt=@now",
+            new { owner = _server.LicenseId.ToString("N"), now = _clock.Now }).Should().Be(3);
+        _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 3));
 
         Local(ignored).SyncedAt.Should().NotBeNull();
         Local(rejected).SyncedAt.Should().NotBeNull();

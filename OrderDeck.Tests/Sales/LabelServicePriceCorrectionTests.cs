@@ -191,7 +191,7 @@ public class LabelServicePriceCorrectionTests
         var l = fx.Add("@a", 250m);
         fx.Svc.MarkPrintedAndRecord(new[] { l.Id });
         var revision = fx.Labels.GetById(l.Id)!.Revision;
-        fx.Labels.MarkSynced(l.Id, 2000, revision);
+        fx.Labels.MarkSynced(l.Id, 2000, revision, Guid.NewGuid());
         fx.Labels.GetUnsynced().Should().BeEmpty();
 
         fx.Svc.CorrectPrices(new[] { l.Id }, 205m);

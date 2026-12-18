@@ -1,11 +1,16 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Reflection;
 using FluentAssertions;
+using FluentAssertions.Execution;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Auth;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -31,7 +36,8 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
     private sealed record OperatorLoginResp(
         string Token, DateTimeOffset ExpiresAt,
         Guid OperatorId, Guid TenantCustomerId,
-        string Email, string Name, string Role);
+        string Email, string Name, string Role,
+        string RefreshToken, DateTimeOffset RefreshExpiresAt);
 
     private sealed record OperatorDto(
         Guid Id, Guid LicenseId, string Email, string Name, string Role,
@@ -41,7 +47,7 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
 
     /// <summary>Owner customer + license seed + 1 invited operator.</summary>
     private async Task<(HttpClient ownerClient, Guid ownerCustomerId, Guid licenseId,
-        string operatorEmail, string operatorPassword)> SeedOwnerAndOperatorAsync()
+        string operatorEmail, string operatorPassword)> SeedOwnerAndOperatorAsync(string? role = null)
     {
         var (ownerClient, ownerCustomerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
 
@@ -68,11 +74,19 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
         var opPassword = FreshPassword();
         var invite = await ownerClient.PostAsJsonAsync("/api/panel/operators", new
         {
-            email = opEmail, name = "Staff", password = opPassword
+            email = opEmail, name = "Staff", password = opPassword, role
         });
         invite.EnsureSuccessStatusCode();
 
         return (ownerClient, ownerCustomerId, licenseId, opEmail, opPassword);
+    }
+
+    private async Task<OperatorLoginResp> LoginAsync(string email, string password)
+    {
+        using var client = _factory.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        return (await response.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
     }
 
     [Fact]
@@ -89,6 +103,130 @@ public class OperatorLoginTests : IClassFixture<ApiFactory>
         body!.TenantCustomerId.Should().Be(ownerCustomerId);
         body.Role.Should().Be("staff");
         body.Token.Should().NotBeNullOrEmpty();
+        body.RefreshToken.Should().NotBeNullOrEmpty();
+        body.RefreshExpiresAt.Should().BeAfter(body.ExpiresAt);
+    }
+
+    [Fact]
+    public void OperatorYenilemeVeCikis_StokRoluneAcik_YenilemeSinirli()
+    {
+        var refresh = typeof(AuthController).GetMethod(nameof(AuthController.OperatorRefresh));
+        var logout = typeof(AuthController).GetMethod(nameof(AuthController.OperatorLogout));
+        refresh.Should().NotBeNull();
+        logout.Should().NotBeNull();
+        refresh!.GetCustomAttribute<AllowStockStaffAttribute>().Should().NotBeNull();
+        logout!.GetCustomAttribute<AllowStockStaffAttribute>().Should().NotBeNull();
+        (refresh.GetCustomAttribute<EnableRateLimitingAttribute>()?.PolicyName).Should().Be("auth-refresh");
+    }
+
+    [Theory]
+    [InlineData(OperatorRoles.Owner)]
+    [InlineData("unknown")]
+    public async Task DesteklenmeyenRol_Giris401_OturumAcmaz(string role)
+    {
+        var (_, _, _, email, password) = await SeedOwnerAndOperatorAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var op = await db.OperatorUsers.SingleAsync(o => o.Email == email);
+        op.Role = role;
+        await db.SaveChangesAsync();
+
+        using var client = _factory.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
+
+        using var assertions = new AssertionScope();
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await db.OperatorUsers.AsNoTracking().SingleAsync(o => o.Id == op.Id)).LastLoginAt.Should().BeNull();
+        (await db.OperatorRefreshSessions.CountAsync(s => s.OperatorId == op.Id)).Should().Be(0);
+        (await db.OperatorRefreshTokens.CountAsync(t => t.Session.OperatorId == op.Id)).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(OperatorRoles.Owner)]
+    [InlineData("unknown")]
+    public async Task DesteklenmeyenRol_Yenileme401_DegeriTuketmezVeDevamOlusturmaz(string role)
+    {
+        var (_, _, _, email, password) = await SeedOwnerAndOperatorAsync();
+        var login = await LoginAsync(email, password);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var op = await db.OperatorUsers.SingleAsync(o => o.Id == login.OperatorId);
+        op.Role = role;
+        await db.SaveChangesAsync();
+        var tokens = db.OperatorRefreshTokens.AsNoTracking().Where(t => t.Session.OperatorId == op.Id);
+        var originalHash = await tokens.Select(t => t.TokenHash).SingleAsync();
+
+        using var client = _factory.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken });
+
+        using var assertions = new AssertionScope();
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await db.OperatorRefreshSessions.CountAsync(s => s.OperatorId == op.Id)).Should().Be(1);
+        (await tokens.CountAsync()).Should().Be(1);
+        (await tokens.SingleAsync(t => t.TokenHash == originalHash)).ConsumedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SahipVeOperator_YenilemeVeCikisBirbiriniEtkilemez()
+    {
+        var (owner, customerId, _, email, password) = await SeedOwnerAndOperatorAsync(OperatorRoles.Stock);
+        var login = await LoginAsync(email, password);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var customer = await db.Customers.SingleAsync(c => c.Id == customerId);
+        var grant = await scope.ServiceProvider.GetRequiredService<RefreshTokenService>()
+            .IssueAsync(customer.Id, customer.AuthVersion, null, default);
+        var ownerRequest = new { refreshToken = grant.RawToken };
+        var operatorRequest = new { login.RefreshToken };
+
+        using var anon = _factory.CreateClient();
+        (await anon.PostAsJsonAsync("/api/v1/auth/refresh", operatorRequest))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", ownerRequest))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", ownerRequest))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await owner.PostAsJsonAsync("/api/v1/auth/logout", operatorRequest))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        using var stock = _factory.CreateClient();
+        stock.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login.Token);
+        (await stock.PostAsJsonAsync("/api/v1/auth/logout", operatorRequest))
+            .StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        (await anon.PostAsJsonAsync("/api/v1/auth/refresh", ownerRequest))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", operatorRequest))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task OperatorCikisi_TuketilmisDegerleYalnizIlgiliOturumuKapatir()
+    {
+        var (owner, _, _, email, password) = await SeedOwnerAndOperatorAsync();
+        var first = await LoginAsync(email, password);
+        var otherEmail = $"op-{Guid.NewGuid():N}@example.test";
+        var otherPassword = FreshPassword();
+        (await owner.PostAsJsonAsync("/api/panel/operators",
+            new { email = otherEmail, name = "Depo", password = otherPassword })).EnsureSuccessStatusCode();
+        var other = await LoginAsync(otherEmail, otherPassword);
+
+        using var anon = _factory.CreateClient();
+        var original = new { first.RefreshToken };
+        var rotate = await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", original);
+        rotate.StatusCode.Should().Be(HttpStatusCode.OK);
+        var next = (await rotate.Content.ReadFromJsonAsync<OperatorLoginResp>())!;
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", original))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", new { refreshToken = Guid.NewGuid().ToString("N") }))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-logout", original))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { next.RefreshToken }))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { other.RefreshToken }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
     [Fact]

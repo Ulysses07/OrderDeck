@@ -50,36 +50,51 @@ public sealed class StockLedgerWriter
     {
         if (orders.Count == 0) return;
 
-        var orderIds = orders.Select(o => o.State.OrderId).Distinct().ToList();
+        var batch = await PrepareAsync(licenseId, orders.Select(o => o.State.OrderId),
+            orders.Select(o => o.State.ProductId), ct);
+        await ApplyAsync(batch, orders, now, ct);
+    }
 
-        // Bu siparişlerin bugüne kadarki hareketleri, sipariş+anahtar bazında
-        // TOPLANMIŞ hâlde. Toplam, mutabakatın tek girdisi.
-        var existingRows = await _db.StockMovements
+    internal sealed record ExistingRow(Guid OrderId, Guid ProductId, Guid? ProductVariantId, int Quantity);
+    internal sealed record Batch(Guid LicenseId, IReadOnlyList<ExistingRow> ExistingRows);
+
+    // Asıllar çözüldü, henüz katalog okunmadı. Geçmiş bağları da aynı kilit sırasına kat.
+    internal async Task<Batch> PrepareAsync(Guid licenseId, IEnumerable<Guid> ids,
+        IEnumerable<Guid?> productIds, CancellationToken ct)
+    {
+        var orderIds = ids.Distinct().ToList();
+
+        // Önceki ürün bağı da gerekebilir. Mutabakatın iki tarafı aynı ürünün
+        // eksenlerini kullanmalı, yoksa tekrarda yapay bir iade ve satış çıkar.
+        List<ExistingRow> existingRows = orderIds.Count == 0 ? [] : await _db.StockMovements
             .Where(m => m.LicenseId == licenseId
                         && m.OrderId != null
                         && orderIds.Contains(m.OrderId!.Value))
-            .Select(m => new { m.OrderId, m.ProductId, m.ProductVariantId, m.Quantity })
+            .Select(m => new ExistingRow(m.OrderId!.Value, m.ProductId, m.ProductVariantId, m.Quantity))
             .ToListAsync(ct);
 
-        var existingByOrder = existingRows
-            .GroupBy(r => r.OrderId!.Value)
-            .ToDictionary(
-                g => g.Key,
-                g => (IReadOnlyDictionary<StockKey, int>)g
-                    .GroupBy(r => new StockKey(r.ProductId, r.ProductVariantId))
-                    .ToDictionary(x => x.Key, x => x.Sum(r => r.Quantity)));
+        await new ProductStructureLock(_db).AcquireForSalesAsync(licenseId,
+            productIds.OfType<Guid>().Concat(existingRows.Select(r => r.ProductId)), ct);
+        return new Batch(licenseId, existingRows);
+    }
+
+    internal async Task ApplyAsync(Batch batch, IReadOnlyList<LedgerOrderInput> orders,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        if (orders.Count == 0) return;
+        var (licenseId, existingRows) = batch;
 
         // Katalog kimliklerini doğrula. StockMovement GERÇEK FK taşıyor; var
         // olmayan bir id yazmaya kalkarsak tüm paket 500 olur.
         var productIds = orders
             .Select(o => o.State.ProductId).Where(id => id.HasValue).Select(id => id!.Value)
+            .Concat(existingRows.Select(r => r.ProductId))
             .Distinct().ToList();
         var knownProducts = productIds.Count == 0
-            ? new HashSet<Guid>()
-            : (await _db.Products
-                .Where(p => p.LicenseId == licenseId && productIds.Contains(p.Id))
-                .Select(p => p.Id)
-                .ToListAsync(ct)).ToHashSet();
+            ? new Dictionary<Guid, StockKeyPolicy>()
+            : await StockKeyPolicy.ForProducts(_db.Products
+                    .Where(p => p.LicenseId == licenseId && productIds.Contains(p.Id)))
+                .ToDictionaryAsync(p => p.ProductId, ct);
 
         var variantIds = orders
             .Select(o => o.State.ProductVariantId).Where(id => id.HasValue).Select(id => id!.Value)
@@ -89,6 +104,15 @@ public sealed class StockLedgerWriter
             : await _db.ProductVariants
                 .Where(v => v.LicenseId == licenseId && variantIds.Contains(v.Id))
                 .ToDictionaryAsync(v => v.Id, v => v.ProductId, ct);
+
+        var existingByOrder = existingRows
+            .GroupBy(r => r.OrderId)
+            .ToDictionary(
+                g => g.Key,
+                g => (IReadOnlyDictionary<StockKey, int>)g
+                    .GroupBy(r => StockKeyPolicy.CanonicalKey(r.ProductId, r.ProductVariantId,
+                        knownProducts.GetValueOrDefault(r.ProductId)?.Axisless == true))
+                    .ToDictionary(x => x.Key, x => x.Sum(r => r.Quantity)));
 
         // Sipariş bazında TEKİLLEŞTİR. existingByOrder veritabanından bir kez
         // okunur ve döngü içinde tazelenmez (SaveChanges'i çağıran biz değiliz),
@@ -142,12 +166,12 @@ public sealed class StockLedgerWriter
     private LedgerOrderState Sanitize(
         LedgerOrderState state,
         Guid licenseId,
-        HashSet<Guid> knownProducts,
+        Dictionary<Guid, StockKeyPolicy> knownProducts,
         Dictionary<Guid, Guid> knownVariants)
     {
         if (state.ProductId is null) return state;
 
-        if (!knownProducts.Contains(state.ProductId.Value))
+        if (!knownProducts.TryGetValue(state.ProductId.Value, out var product))
         {
             _log.LogWarning(
                 "Stok hareketi atlandı: bilinmeyen ürün {ProductId} (license={LicenseId}, order={OrderId})",
@@ -166,6 +190,7 @@ public sealed class StockLedgerWriter
             return state with { ProductVariantId = null };
         }
 
-        return state;
+        // Yalnız mutabakat girdisi değişir. Siparişin katalog bağı korunur.
+        return state with { ProductVariantId = product.KeyFor(state.ProductVariantId).ProductVariantId };
     }
 }

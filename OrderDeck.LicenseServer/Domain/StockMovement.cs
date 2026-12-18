@@ -34,6 +34,8 @@ public enum StockMovementReason
 /// </summary>
 public sealed class StockMovement
 {
+    internal const string EntryRequestIndex = "IX_StockMovements_LicenseId_RequestId";
+
     public Guid Id { get; set; }
 
     public Guid LicenseId { get; set; }
@@ -67,6 +69,9 @@ public sealed class StockMovement
     /// kırılgan yapardı. Mutabakat bu kolonu indeksten okur.
     /// </summary>
     public Guid? OrderId { get; set; }
+
+    /// <summary>Mal kabulünde aynı lisansın tekrar gönderdiği isteği tanır. Eski istemcilerde ve diğer hareketlerde boştur.</summary>
+    public Guid? RequestId { get; set; }
 
     public string? Note { get; set; }
 

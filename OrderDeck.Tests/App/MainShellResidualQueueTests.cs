@@ -43,7 +43,7 @@ public sealed class MainShellResidualQueueTests
         SalesEditTestBed? bed = null;
         SalesChangesPullService? pull = null;
         var h = MainShellTestHarness.Build(
-            labelEditor: (db, labels) => (bed = new SalesEditTestBed(db, labels)).Router,
+            labelEditor: (db, labels, stock) => (bed = new SalesEditTestBed(db, labels, stock)).Router,
             salesPull: withPull ? _ => pull = bed!.CreatePull() : null);
         return new Shell { H = h, Bed = bed!, Pull = pull };
     }

@@ -1068,11 +1068,10 @@ public sealed class SalesEditRouter : ILabelEditor
         request.ParentLabelId, request.Platform, request.Username, request.DisplayName, request.MessageText);
 
     /// <summary>
-    /// Devredilmiş yayının ebeveynine yedek (§4.6 <c>add-backup</c>): müşteri yerelde bugünkü kuralla bulunur ya da
-    /// açılır (<see cref="LabelService.EnsureBackupCustomer"/>); niyet yeni <c>newOrderId</c> ile BİR KEZ kurulur
-    /// (ürün yok — §12); yeniden deneme aynı niyeti gönderir. Fiyat ve kod gönderilmez: sunucu ebeveynin GÜNCEL
-    /// değerini yazar — yerel ayna akış gecikmesi kadar bayat olabilir (başka bilgisayarın <c>set-code-price</c>'ı),
-    /// yedek de Y kâğıdı da yanıtın satırından.
+    /// Devredilmiş yayında yedek eklerken (§4.6 <c>add-backup</c>) müşteri yerelde bulunur ya da açılır
+    /// (<see cref="LabelService.EnsureBackupCustomer"/>). Niyet bir kez kurulur. Yeniden denemede aynı
+    /// <c>CommandId</c> ve <c>newOrderId</c> gönderilir. Yerel ayna gecikebildiği için istek fiyat, kod,
+    /// ürün ve varyant kimliklerini içermez. Sunucu bu değerleri asıl siparişten alır. Kuyruğa yanıtın satırı girer.
     /// </summary>
     private Task<SalesBackupResult> AddBackupByCommandAsync(SalesBackupRequest request, CancellationToken ct)
     {

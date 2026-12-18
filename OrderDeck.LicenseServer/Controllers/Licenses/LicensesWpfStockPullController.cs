@@ -97,6 +97,8 @@ public sealed class LicensesWpfStockPullController : ControllerBase
         [FromQuery] int take = 500,
         CancellationToken ct = default)
     {
+        if (User.IsOperator()) return StatusCode(StatusCodes.Status403Forbidden);
+
         var customerId = User.GetTenantCustomerId();
         var ownsLicense = await _db.Licenses
             .AnyAsync(l => l.Id == licenseId && l.CustomerId == customerId, ct);

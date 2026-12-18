@@ -52,7 +52,7 @@ public sealed class MainShellPrintedLabelsRoutingTests
         var navigator = new PrintedLabelsNavigator();
         SalesEditTestBed? bed = null;
         var h = MainShellTestHarness.Build(drawers, printedNavigator: navigator,
-            labelEditor: (db, labels) => (bed = new SalesEditTestBed(db, labels)).Router);
+            labelEditor: (db, labels, stock) => (bed = new SalesEditTestBed(db, labels, stock)).Router);
         return new Shell { H = h, Bed = bed!, Drawers = drawers, Navigator = navigator };
     }
 

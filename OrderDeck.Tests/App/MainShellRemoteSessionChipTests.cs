@@ -26,9 +26,9 @@ public sealed class MainShellRemoteSessionChipTests : IDisposable
     public void Dispose() => _bed?.Dispose();
 
     private MainShellTestHarness.Harness Build() => MainShellTestHarness.Build(
-        labelEditor: (db, labels) =>
+        labelEditor: (db, labels, stock) =>
         {
-            _bed = new SalesEditTestBed(db, labels);
+            _bed = new SalesEditTestBed(db, labels, stock);
             return _bed.Router;
         },
         salesPull: _ => _pull = _bed!.CreatePull(),

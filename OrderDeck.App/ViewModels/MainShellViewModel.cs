@@ -28,6 +28,7 @@ using OrderDeck.Labeling;
 using OrderDeck.Licensing;
 using OrderDeck.Licensing.Services;
 using OrderDeck.Core.Settings;
+using OrderDeck.Shared.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -95,6 +96,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// <summary>Müşteri akışı — yalnız destek eylemi (D5b) için. Opsiyonel, aynı gerekçeyle; üretimde
     /// DI doldurur (<c>CustomerSyncDiTests</c> kaydı sınar).</summary>
     private readonly Services.Sync.CustomerChangesPullService? _customerPull;
+    private readonly Services.Sync.CatalogSyncService? _catalogSync;
+    private readonly BroadcastCodeResolver? _codeResolver;
 
     // 500 messages = ~30 seconds of scroll-back at the projected 30 msg/sec
     // peak across IG + TT + FB + YT, ~70 seconds at the realistic 7 msg/sec
@@ -135,7 +138,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty] private string _activeCode = "";
 
-    /// <summary>Sağ paneldeki ürün kartı. Hero'daki kod her değişince yüklenir.</summary>
+    /// <summary>Sağ paneldeki ürün kartı. Kod ya da katalog değişince yüklenir.</summary>
     public ProductCardViewModel ProductCard { get; }
 
     /// <summary>
@@ -294,14 +297,120 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true;
     }
 
-    partial void OnActiveCodeChanged(string value)
+    [RelayCommand]
+    private Task RefreshCatalogAsync(CancellationToken ct) =>
+        _catalogSync?.SyncOnceAsync(ct) ?? Task.CompletedTask;
+
+    private int _catalogRefreshQueued;
+
+    private void OnCatalogReplaced(object? sender, EventArgs e)
     {
-        // 0 TL onayı ürüne bağlı: başka ürün için verilmiş onay yeni ürüne geçmez, bekleyen soru da
-        // (yorumlar ÖNCEKİ ürün için tıklandı) yeni kodla yazılmaz.
+        if (Interlocked.Exchange(ref _catalogRefreshQueued, 1) != 0) return;
+        if (_dispatcher.CheckAccess()) RefreshQueuedCatalog();
+        else _dispatcher.InvokeAsync(RefreshQueuedCatalog);
+    }
+
+    private void RefreshQueuedCatalog()
+    {
+        if (Interlocked.Exchange(ref _catalogRefreshQueued, 0) != 0) RefreshActiveProduct();
+    }
+
+    // Dispatcher yalnız görsel yüklemeleri birleştirir. A → B → A geçişi
+    // SQLite'taki nesillerde kalır. Bu sayaç kutu ve yayın değişikliklerini de kapsar.
+    private long _approvalGeneration;
+    private readonly record struct SaleContext(string? SessionId, long Login, long License, long WriteGeneration);
+    private SaleContext _approvalContext;
+    private long _writeGeneration;
+    private bool _refreshAfterPicker;
+    private CatalogSaleApproval? _pickerApproval;
+
+    private SaleContext CurrentContext(string? sessionId) => new(sessionId,
+        _licenseService.GetAuthSnapshot().Generation, _licenseService.GetLicenseSelection().Generation, _writeGeneration);
+
+    private void ObserveSession(string? sessionId)
+    {
+        var current = CurrentContext(sessionId);
+        if (_approvalContext == current) return;
+        _approvalContext = current;
+        InvalidateApprovals();
+    }
+
+    private void InvalidateApprovals()
+    {
+        _approvalGeneration++;
         _zeroPriceConfirmed = false;
         DropZeroPricePending();
-        ProductCard.Load(value);
-        ApplyCodePrice();
+        ClosePendingCodePrice();
+    }
+
+    private bool ApprovalsMatch(CatalogSaleTarget before, CatalogSaleTarget now)
+    {
+        if (!before.Matches(now, [], _zeroPriceConfirmed || _pendingCodePrice is not null)) return false;
+        if (_zeroPricePending.Any(p => !p.Approval.Matches(now, [], allOptions: true))) return false;
+        return _pickerApproval is null
+            || _pickerApproval.Matches(now, ActiveVariantPicker!.SelectedValues, _zeroPriceConfirmed);
+    }
+
+    // Onay, arka plan turunun bildirimini dispatcher'da geçebilir. Bekleyen işi burada
+    // tüketirsek çekmecenin finally bloğundan sonra aynı kart ikinci kez yüklenmez.
+    private bool ApprovalIsCurrent(long generation, CatalogSaleApproval approval,
+        IReadOnlyList<string> selected, bool allOptions)
+    {
+        RefreshQueuedCatalog();
+        if (_disposed || !CanWrite()) return false;
+        ObserveSession(_sessions.GetActive()?.Id);
+        if (_priceOwner.Context != _approvalContext)
+        {
+            ApplyCodePrice(resetIfMissing: true);
+            return false;
+        }
+        if (generation != _approvalGeneration || approval.SessionId != _approvalContext.SessionId) return false;
+        var now = _codeResolver?.Capture(ActiveCode) ?? ProductCard.SaleTarget;
+        if (approval.Matches(now, selected, allOptions)) return true;
+        RefreshActiveProduct();
+        return false;
+    }
+
+    partial void OnActiveCodeChanged(string value) => RefreshActiveProduct(codeEdited: true);
+
+    private void RefreshActiveProduct(bool codeEdited = false)
+    {
+        if (_disposed) return;
+        ObserveSession(_sessions.GetActive()?.Id);
+        if (_variantPickerOpen && !codeEdited)
+        {
+            _refreshAfterPicker = true;
+            if (_codeResolver is not null && !ApprovalsMatch(ProductCard.SaleTarget, _codeResolver.Capture(ActiveCode)))
+                InvalidateApprovals();
+            return;
+        }
+
+        var previous = ProductCard.SaleTarget;
+        var previousCode = EffectiveCode;
+        ProductCard.Load(ActiveCode);
+        var now = ProductCard.SaleTarget;
+        _refreshAfterPicker = false;
+        var sameCode = string.Equals(previousCode, EffectiveCode, StringComparison.OrdinalIgnoreCase);
+        var invalidated = !ApprovalsMatch(previous, now);
+        var resetQuestion = invalidated && _pendingCodePrice is not null;
+        if (invalidated) InvalidateApprovals();
+
+        // Kart bir tuş vuruşuyla, bekleyen katalog bildiriminden önce yüklenebilir.
+        // Fiyatın neslini son kart yüklemesinden değil, kutuya uygulanan tutardan oku.
+        var contextChanged = _priceOwner.Context != _approvalContext;
+        var sameTarget = _priceOwner.Target.SamePriceTarget(now, includeCatalogPrice: false);
+        var abandoned = _priceOwner.Source == PriceSource.Proposal && _pendingCodePrice is null;
+        if (!sameCode || !sameTarget || contextChanged || abandoned || _priceUnavailable)
+            ApplyCodePrice(resetIfMissing: !codeEdited || sameCode || contextChanged || abandoned);
+        else if (!_priceOwner.Target.SamePriceTarget(now))
+        {
+            if (_priceOwner.Source == PriceSource.Manual)
+                RememberPrice(PriceSource.Manual);
+            else if (!codeEdited)
+                ApplyCodePrice(resetIfMissing: true);
+        }
+        if (resetQuestion && !codeEdited && !_priceUnavailable)
+            PriceError = "Katalog değişti. Fiyat düzeltmesi uygulanmadı. Fiyatı yeniden gir.";
         RefreshHeroStats();
         ChatView.Refresh();
     }
@@ -316,7 +425,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     //   - Etkin kod değişir → kodun bu yayında etiketi varsa kutu o fiyatı gösterir ("bu yayındaki fiyatı");
     //     yoksa katalogda fiyat varsa onu ("katalog fiyatı"); o da yoksa kutu kalır, değer başka ürünün ise
     //     "önceki üründen kaldı" vurgulanır.
-    //   - Etkin kod aynı kalır ("A1 ", "a1", aynı ürünün barkodu) → hiçbir şey yeniden uygulanmaz.
+    //   - Aynı hedefte kodun yazımı değişirse ("A1 ", "a1", aynı ürünün barkodu) fiyat korunur.
+    //     Katalog yenilenince elle girilen fiyat ve yayın fiyatı korunur. Hedef değişirse onay düşer.
     //   - Etiketi olan kodun fiyatı kutuda değiştirilir → satır içi şerit (F2): "A1 kodunun N etiketi 250,00 TL.
     //     Hepsi 200,00 TL olsun mu?". Tuş vuruşunda değil, TEK onayla uygulanır: "Evet" kodun bütün
     //     düzeltilebilir etiketlerini fiyat düzeltme paketiyle yeni fiyata geçirir; "Vazgeç" kutuyu kodun
@@ -339,14 +449,40 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private const string SessionPriceSource = "bu yayındaki fiyatı";
     private const string CatalogPriceSource = "katalog fiyatı";
 
-    /// <summary>Kutudaki değerin sahibi olan kod: operatör yazdığında o anki kod, kodun etiketlerinden ya da
-    /// katalogdan dolunca o kod, değerle etiket yazılınca etiketin kodu. Null = hiçbir ürüne ait değil (açılış
-    /// "0"ı, kod yokken yazılmış fiyat) — o zaman "önceki üründen kaldı" denmez.</summary>
-    private string? _priceOwner;
+    private enum PriceSource { Empty, Manual, Proposal, Session, Catalog, Carried, PreviousSession }
 
-    /// <summary>Fiyat kurallarının en son uygulandığı etkin kod (<see cref="EffectiveCode"/>). Kod kutusundaki
-    /// metin değişse de etkin kod aynı kaldıysa hiçbir şey yeniden uygulanmaz.</summary>
-    private string? _pricedCode;
+    // F1'de kod harf harf değiştirilirken taşınan fiyatın ilk hedefini de sakla.
+    // Aynı kod başka bir ürüne verildiyse ara tuşlar bu bilgiyi silmemeli.
+    private sealed record PriceOwner(CatalogSaleTarget Target, SaleContext Context, PriceSource Source,
+        CatalogSaleTarget? Origin = null)
+    {
+        public bool Matches(CatalogSaleTarget target, SaleContext context) =>
+            Context == context && Target.SamePriceTarget(target);
+    }
+    private PriceOwner _priceOwner = new(CatalogSaleTarget.Empty, default, PriceSource.Empty);
+    private bool _priceUnavailable;
+
+    private void RememberPrice(PriceSource source, CatalogSaleTarget? origin = null)
+    {
+        _priceOwner = new(ProductCard.SaleTarget, _approvalContext, source, origin);
+        PriceSourceText = source switch
+        {
+            PriceSource.Session => SessionPriceSource,
+            PriceSource.Catalog => CatalogPriceSource,
+            _ => null
+        };
+    }
+
+    private CatalogSaleApproval CaptureApproval(string sessionId, string? comment = null)
+    {
+        var generation = _approvalGeneration;
+        var target = ProductCard.SaleTarget;
+        // LabelService bu koşulu son katalog ve yayın kontrolüyle aynı yazma
+        // işleminde de sınar. Burada yeni bağlantı açılmaz.
+        return new(sessionId, target, comment, () => !_disposed && CanWrite() && !_priceUnavailable
+            && generation == _approvalGeneration && _priceOwner.Matches(target, CurrentContext(sessionId)),
+            () => ProductCard.SaleTarget);
+    }
 
     /// <summary>Kutu programla dolduruluyor (kodun fiyatı, katalog, düzeltme) — değişiklik operatörün
     /// düzenlemesi sayılmaz.</summary>
@@ -382,7 +518,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     /// <summary>0 TL sorusu açıkken tıklanan yorumlar, tıklama sırasıyla ("ilk yazan alır"): soru
     /// hepsini birlikte sorar, "Evet" hepsini bu sırayla yazar. Sonraki tıklama öncekini EZMEZ.</summary>
-    private readonly List<ChatMessageViewModel> _zeroPricePending = new();
+    private sealed record PendingComment(ChatMessageViewModel Message, long Generation, CatalogSaleApproval Approval);
+    private readonly List<PendingComment> _zeroPricePending = new();
 
     /// <summary>Yazılmadan düşen yorumlar (<see cref="ZeroPriceDropped"/>).</summary>
     private readonly List<ChatMessageViewModel> _zeroPriceDroppedItems = new();
@@ -392,7 +529,11 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private bool _zeroPriceConfirmed;
 
     /// <summary>Şeridin beklettiği fiyat değişikliği (F2): hangi yayında, hangi kod, hangi fiyat.</summary>
-    private sealed record PendingCodePrice(string SessionId, string Code, decimal NewPrice);
+    private sealed record PendingCodePrice(long Generation, CodePriceApproval Approval, decimal NewPrice)
+    {
+        public string SessionId => Approval.Sale.SessionId;
+        public string Code => Approval.Sale.Target.Code!;
+    }
 
     private PendingCodePrice? _pendingCodePrice;
 
@@ -424,18 +565,23 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     partial void OnActivePriceTextChanged(string value)
     {
         PriceError = null;
+        _priceUnavailable = false;
+        _approvalGeneration++;
         _zeroPriceConfirmed = false;
-        if (PriceInput.Parse(value) is not { IsOk: true, Value: 0m }) DropZeroPricePending();
+        if (PriceInput.Parse(value) is not { IsOk: true, Value: 0m })
+        {
+            DropZeroPricePending();
+        }
         if (_settingPriceProgrammatically) return;
         // Operatörün düzenlemesi: kutudaki değer artık şimdiki kodun fiyatı (henüz etikete yazılmadı).
-        _priceOwner = EffectiveCode;
+        ObserveSession(_sessions.GetActive()?.Id);
+        RememberPrice(PriceSource.Manual);
         IsPriceCarriedOver = false;
-        PriceSourceText = null;
         EvaluateCodePriceChange(operatorEdit: true);
     }
 
-    /// <summary>Aktif yayında kodun fiyatı (<see cref="LabelService.GetCodePrice"/>); yayın yoksa ya da
-    /// okunamazsa null — kutu katalog/eldeki değerle sürer.</summary>
+    /// <summary>Okuma hatasında yeni fiyatın kaynağı bilinmiyor. Kutu yeniden
+    /// okunana veya operatör fiyat girene kadar satış bekler.</summary>
     private CodePrice? ActiveCodePrice(string? code, out string? sessionId)
     {
         sessionId = null;
@@ -443,42 +589,55 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         try
         {
             sessionId = _sessions.GetActive()?.Id;
-            return sessionId is null ? null : _labels.GetCodePrice(sessionId, code);
+            if (sessionId is null) return null;
+            return _labels.GetCodePrice(sessionId, code, ProductCard.SaleTarget);
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Kodun bu yayındaki fiyatı okunamadı");
+            InvalidateApprovals();
+            ShowPrice("", PriceSource.Empty);
+            _priceUnavailable = true;
+            PriceError = "Yayın fiyatı okunamadı. Kataloğu yenile veya fiyatı yeniden gir.";
+            CodePriceHint = null;
             return null;
         }
     }
 
     /// <summary>Etkin kod değişince (her tuşta): kodun bu yayındaki fiyatı, yoksa katalog fiyatı, o da yoksa kutu
-    /// kalır ve değer başka ürünün ise vurgulanır (F1). Etkin kod aynıysa hiçbir şey yeniden uygulanmaz. Bekleyen
-    /// fiyat değişikliği (F2) başka koda geçince kapanır, uygulanmaz.</summary>
-    private void ApplyCodePrice()
+    /// kalır ve değer başka ürünün ise vurgulanır (F1). Katalog açık kodu başka hedefe bağladıysa eski
+    /// hedefin fiyatını taşımayız. Yeni fiyat yoksa 0 TL yeniden onay ister.</summary>
+    private void ApplyCodePrice(bool resetIfMissing)
     {
+        if (_priceUnavailable) PriceError = null;
+        _priceUnavailable = false;
         var code = EffectiveCode;
-        if (string.Equals(code, _pricedCode, StringComparison.OrdinalIgnoreCase)) return;
-        _pricedCode = code;
-        ClosePendingCodePrice();
-
         var catalogPrice = ProductCard.Resolution?.Product.DefaultPrice ?? 0m;
         var sessionPrice = ActiveCodePrice(code, out _);
+        if (_priceUnavailable) return;
+        var origin = _priceOwner.Origin ?? _priceOwner.Target;
+        var sameOriginCode = string.Equals(origin.Code, code, StringComparison.OrdinalIgnoreCase);
         if (code is not null && sessionPrice is not null)
         {
-            ShowPrice(PriceInput.Format(sessionPrice.Price), code, SessionPriceSource);
+            ShowPrice(PriceInput.Format(sessionPrice.Price), PriceSource.Session);
         }
         else if (code is not null && catalogPrice > 0m)
         {
-            ShowPrice(PriceInput.Format(catalogPrice), code, CatalogPriceSource);
+            ShowPrice(PriceInput.Format(catalogPrice), PriceSource.Catalog);
+        }
+        else if (resetIfMissing || (sameOriginCode && !origin.SamePriceTarget(ProductCard.SaleTarget)))
+        {
+            ShowPrice("0", PriceSource.Empty);
         }
         else
         {
-            PriceSourceText = null;
-            var carried = code is not null
-                && _priceOwner is not null
-                && !string.Equals(_priceOwner, code, StringComparison.OrdinalIgnoreCase)
+            var empty = _priceOwner.Source == PriceSource.Empty;
+            var carried = !empty && code is not null && origin.Code is not null && !sameOriginCode
                 && PriceInput.Parse(ActivePriceText).IsOk;
+            // F1 uyarısı eski tutarı gösterebilir. Başka bir kod için elle
+            // yazılan tutarı yeni hedefin fiyatı olarak kabul etme.
+            if (_priceOwner.Source != PriceSource.Manual || origin.Code is null)
+                RememberPrice(empty ? PriceSource.Empty : PriceSource.Carried, empty ? null : origin);
             if (carried) PriceCarriedOverText = ProductCarryHint;
             IsPriceCarriedOver = carried;
         }
@@ -492,44 +651,43 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// başkaysa kutu artık kodun fiyatı değildir: kaynak kalkar, şerit AÇILMAZ — operatör fiyatı değiştirmedi;
     /// kutunun altındaki ipucu farklı fiyatlı etiketleri söyler (<see cref="UpdateCodePriceHint"/>), yazım kutudaki
     /// fiyatla sürer. Eskiden şerit kendiliğinden açılıyor ve yanıtlanana kadar o kod için etiket yazılmıyordu.
-    /// Etiketi kalmadıysa katalog fiyatıysa kaynak "katalog fiyatı", değilse kutu <paramref name="hint"/> ile
+    /// Etiket kalmadıysa katalogla eşleşen fiyatın kaynağı güncellenir. Diğer tutarlar uyarıyla
     /// vurgulanır — eskiden kaynak "bu yayındaki fiyatı" kalıyor (iptal) ya da hiçbir şey söylenmiyordu (yeni
     /// yayın): aynı kod, operatörün koddan çıkıp dönmesine göre iki ayrı fiyat gösteriyordu.
     /// </summary>
-    private void ReconcilePriceSource(string hint)
+    private void ReconcilePriceSource(bool streamChanged)
     {
-        if (!string.Equals(PriceSourceText, SessionPriceSource, StringComparison.Ordinal)) return;
+        if (_priceOwner.Source != PriceSource.Session) return;
         var code = EffectiveCode;
         var parsed = PriceInput.Parse(ActivePriceText);
         if (code is null || !parsed.IsOk)
         {
-            PriceSourceText = null;
+            RememberPrice(PriceSource.Carried);
             return;
         }
         if (ActiveCodePrice(code, out _) is { } info)
         {
-            if (parsed.Value != info.Price) PriceSourceText = null;
+            if (parsed.Value != info.Price) RememberPrice(PriceSource.Carried);
             return;
         }
+        if (_priceUnavailable) return;
         if (ProductCard.Resolution?.Product.DefaultPrice is > 0m and var catalog && parsed.Value == catalog)
         {
-            PriceSourceText = CatalogPriceSource;
+            RememberPrice(PriceSource.Catalog);
             return;
         }
-        PriceSourceText = null;
-        PriceCarriedOverText = hint;
+        RememberPrice(streamChanged ? PriceSource.PreviousSession : PriceSource.Carried);
+        PriceCarriedOverText = streamChanged ? StreamCarryHint : NoLabelsLeftHint;
         IsPriceCarriedOver = true;
     }
 
-    /// <summary>Kutuyu programla doldurur; değerin sahibi <paramref name="owner"/>, kaynağı
-    /// <paramref name="source"/>. Vurgu kalkar.</summary>
-    private void ShowPrice(string text, string owner, string source)
+    /// <summary>Kutuyu programla doldurur ve kaynağı o anki satış hedefine bağlar.</summary>
+    private void ShowPrice(string text, PriceSource source)
     {
         _settingPriceProgrammatically = true;
         try { ActivePriceText = text; }
         finally { _settingPriceProgrammatically = false; }
-        _priceOwner = owner;
-        PriceSourceText = source;
+        RememberPrice(source);
         IsPriceCarriedOver = false;
     }
 
@@ -541,7 +699,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var code = EffectiveCode;
         var price = ActiveCodePrice(code, out _);
         if (price is not null)
-            ShowPrice(PriceInput.Format(price.Price), code!, SessionPriceSource);
+            ShowPrice(PriceInput.Format(price.Price), PriceSource.Session);
         UpdateCodePriceHint(code, price);
     }
 
@@ -565,13 +723,15 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var info = ActiveCodePrice(code, out var sessionId);
         var asks = info is { Correctable: > 0 } && sessionId is not null && parsed.IsOk
             && (operatorEdit
-                ? parsed.Value != info.Price
+                ? parsed.Value != info.CorrectionPrice
                 : info.Groups.Any(g => g.Price != parsed.Value));
         var mayAsk = operatorEdit
             || (_pendingCodePrice is { } open && string.Equals(open.SessionId, sessionId, StringComparison.Ordinal));
         if (asks && mayAsk)
         {
-            _pendingCodePrice = new PendingCodePrice(sessionId!, code!, parsed.Value);
+            RememberPrice(PriceSource.Proposal);
+            var sale = CaptureApproval(sessionId!);
+            _pendingCodePrice = new PendingCodePrice(_approvalGeneration, new CodePriceApproval(sale, info!), parsed.Value);
             CodePriceQuestion = CodePriceQuestionText(code!, info!, parsed.Value);
             UpdateCodePriceBlocked();
             CodePriceHint = null;
@@ -580,7 +740,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         ClosePendingCodePrice();
         // Kodun fiyatına geri yazıldı: soracak bir şey yok.
         if (info is { Correctable: > 0 } && parsed.IsOk && parsed.Value == info.Price)
-            PriceSourceText = SessionPriceSource;
+            RememberPrice(PriceSource.Session);
+        else if (_priceOwner.Source == PriceSource.Proposal && _priceOwner.Context.SessionId == sessionId)
+            RememberPrice(PriceSource.Manual);
         UpdateCodePriceHint(code, info);
     }
 
@@ -620,7 +782,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var tr = CultureInfo.GetCultureInfo("tr-TR");
         var now = info.IsMixed
             ? $"{code} kodunun {info.Correctable} etiketi: {CodeOption.PricesText(info.Groups)}."
-            : $"{code} kodunun {info.Correctable} etiketi {info.Price.ToString("N2", tr)} TL.";
+            : $"{code} kodunun {info.Correctable} etiketi {info.Groups[0].Price.ToString("N2", tr)} TL.";
         var shipped = info.Shipped > 0 ? $" Kargoya verilmiş {info.Shipped} etiket değişmez." : "";
         return $"{now} Hepsi {newPrice.ToString("N2", tr)} TL olsun mu?{shipped}";
     }
@@ -643,7 +805,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private void ConfirmCodePrice()
     {
         if (_pendingCodePrice is not { } asked) return;
-        if (!string.Equals(_sessions.GetActive()?.Id, asked.SessionId, StringComparison.Ordinal)
+        if (!ApprovalIsCurrent(asked.Generation, asked.Approval.Sale, [], allOptions: true)
             || !string.Equals(EffectiveCode, asked.Code, StringComparison.OrdinalIgnoreCase))
         {
             // Yayın ya da kod değişti: soru artık geçerli değil.
@@ -655,19 +817,28 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         // kilitliyordu.
         EvaluateCodePriceChange(operatorEdit: false);
         if (_pendingCodePrice is not { } pending) return;
+        if (!asked.Approval.Shown.Covers(pending.Approval.Shown)) return;
 
         var vm = WireCorrection(PriceCorrectionViewModel.ForCode(
             _labels, _paymentFollowUp, pending.SessionId, pending.Code, DateTime.Now,
             inFlight: () => _printInFlightIds,
             applied: ApplyPriceCorrection,
             reprint: ReprintAsync,
-            cloudApiEnabled: SafeCloudApiEnabled()));
+            cloudApiEnabled: SafeCloudApiEnabled(), approval: pending.Approval));
         vm.NewPriceText = PriceInput.Format(pending.NewPrice);
         // Şeridin sorusu yeni fiyatı adıyla sordu: 0 TL için ikinci onay istenmez.
         if (pending.NewPrice == 0m) vm.IsZeroConfirmPending = true;
         vm.ConfirmCommand.Execute(null);
         if (!vm.IsDone)
         {
+            if (!ApprovalIsCurrent(pending.Generation, pending.Approval.Sale, [], allOptions: true))
+            {
+                ClosePendingCodePrice();
+                _dialogs.Show("Yayın veya ürün değişti. Fiyat yazılmadı. Fiyatı yeniden gir.",
+                    "Fiyatı kontrol et", DialogSeverity.Warning);
+                return;
+            }
+            EvaluateCodePriceChange(operatorEdit: false);
             CodePriceError = vm.BlockingMessage ?? vm.NewPriceError ?? "Fiyat değiştirilemedi.";
             return;
         }
@@ -738,7 +909,17 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     {
         ClosePendingCodePrice();
         RetireCodePriceCorrection(StreamChangedOutcomeReason);
-        ReconcilePriceSource(StreamCarryHint);
+        ReconcilePriceSource(streamChanged: true);
+        if (_approvalContext.SessionId is not null)
+        {
+            // F1 yalnız önceki yayında gerçekten kullanılmış, işaretli fiyatı
+            // taşıyabilir. Cevapsız düzeltme yeni yayının fiyatı olamaz.
+            if (_priceOwner.Source == PriceSource.PreviousSession
+                && _priceOwner.Context with { SessionId = _approvalContext.SessionId } == _approvalContext)
+                RememberPrice(PriceSource.Carried);
+            else
+                ApplyCodePrice(resetIfMissing: true);
+        }
         RecheckCodePrice();
     }
 
@@ -747,7 +928,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// denetlenir (bayatsa kapanır), ipucu tazelenir (<see cref="RecheckCodePrice"/>).</summary>
     private void AfterLabelsCancelled()
     {
-        ReconcilePriceSource(NoLabelsLeftHint);
+        ReconcilePriceSource(streamChanged: false);
         RecheckCodePrice();
     }
 
@@ -770,12 +951,21 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task ConfirmZeroPriceAsync()
     {
-        var pending = _zeroPricePending.ToList();
-        _zeroPricePending.Clear();
-        ZeroPricePrompt = null;
-        if (pending.Count == 0) return;
-        _zeroPriceConfirmed = true;
-        foreach (var message in pending) await AddChatToQueueAsync(message);
+        // Yalnız sıradaki yorumu al. Çekmece beklerken hedef değişirse kalanları
+        // DropZeroPricePending operatöre adlarıyla gösterebilsin.
+        while (_zeroPricePending.Count > 0)
+        {
+            var pending = _zeroPricePending[0];
+            if (!ApprovalIsCurrent(pending.Generation, pending.Approval, [], allOptions: true))
+            {
+                DropZeroPricePending();
+                return;
+            }
+            ZeroPricePrompt = null;
+            _zeroPriceConfirmed = true;
+            _zeroPricePending.RemoveAt(0);
+            await AddChatToQueueAsync(pending.Message, pending);
+        }
     }
 
     /// <summary>"Vazgeç": operatörün kararı — bekleyen yorumlar yazılmaz.</summary>
@@ -798,8 +988,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private void DropZeroPricePending()
     {
         if (_zeroPricePending.Count == 0) return;
-        foreach (var m in _zeroPricePending)
-            if (!_zeroPriceDroppedItems.Contains(m)) _zeroPriceDroppedItems.Add(m);
+        foreach (var pending in _zeroPricePending)
+            if (!_zeroPriceDroppedItems.Contains(pending.Message)) _zeroPriceDroppedItems.Add(pending.Message);
         _zeroPricePending.Clear();
         ZeroPricePrompt = null;
         UpdateZeroPriceDropped();
@@ -820,8 +1010,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     private string ZeroPriceQuestion()
         => _zeroPricePending.Count == 1
-            ? $"Fiyat 0 TL. '{_zeroPricePending[0].Display}' etiketi 0 TL ile yazılsın mı?"
-            : $"Fiyat 0 TL. {_zeroPricePending.Count} yorum 0 TL ile yazılsın mı? {NameList(_zeroPricePending)}";
+            ? $"Fiyat 0 TL. '{_zeroPricePending[0].Message.Display}' etiketi 0 TL ile yazılsın mı?"
+            : $"Fiyat 0 TL. {_zeroPricePending.Count} yorum 0 TL ile yazılsın mı? {NameList(_zeroPricePending.Select(p => p.Message).ToList())}";
 
     private DispatcherTimer? _heroTimer;
 
@@ -889,7 +1079,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// satırda yok). Lisans yoksa (deneme sürümü — senkron hiç koşmaz) nötr satır, sorgu yok.
     ///
     /// <para><b>Hata yalıtımı:</b> kurucudan, zamanlayıcıdan ve <c>PrintQueue.CollectionChanged</c>'den
-    /// (<c>WriteOrder</c>'ın ortasında) çağrılır. Senkron sorgusunun hatası kabuğun açılmasını
+    /// (<c>WriteOrders</c> içinde) çağrılır. Senkron sorgusunun hatası kabuğun açılmasını
     /// engellememeli, üst üste MessageBox açmamalı, çok varyantlı etiket yazımını yarıda kesmemeli:
     /// yakalanır, satır sarı "Senkron durumu okunamadı" olur, hata serisi başına bir uyarı yazılır.</para>
     ///
@@ -1158,7 +1348,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         OrderDeck.Core.Chat.ChatSourceMonitor? chatSources = null,
         OrderDeck.Core.Chat.ChatReconnectSignal? chatReconnect = null,
         Func<GelenOdemelerViewModel>? gelenOdemelerFactory = null,
-        Services.Sync.IBankStateSource? bankStateSource = null)
+        Services.Sync.IBankStateSource? bankStateSource = null,
+        Services.Sync.CatalogSyncService? catalogSync = null,
+        BroadcastCodeResolver? codeResolver = null)
     {
         _paymentFollowUp = paymentFollowUp;
         _printedNavigator = printedNavigator;
@@ -1233,6 +1425,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
         ChatView = CollectionViewSource.GetDefaultView(ChatMessages);
         ChatView.Filter = ChatFilter;
+        _codeResolver = codeResolver;
+        _catalogSync = catalogSync;
+        if (_catalogSync is not null) _catalogSync.CatalogReplaced += OnCatalogReplaced;
 
         _busSubscription = bus.Subscribe(OnChatMessage);
         EnsureChatFlushTimer();
@@ -1257,6 +1452,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         OpenDekontEkleCommand = new AsyncRelayCommand(OpenDekontEkleAsync);
 
         UpdateStreamStatusLabel();
+        RememberPrice(PriceSource.Empty);
         UpdateGiveawayCanStart();
         ReloadQueueFromActiveSession();
         RefreshPrintedLabels();
@@ -1559,6 +1755,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     partial void OnIsLicenseWritableChanged(bool value)
     {
+        _writeGeneration++;
+        ObserveSession(_sessions.GetActive()?.Id);
+        if (value) ApplyCodePrice(resetIfMissing: true);
         // Refresh CanExecute on all write commands that depend on license state
         (StartStreamCommand as IRelayCommand)?.NotifyCanExecuteChanged();
         (EndStreamCommand as IRelayCommand)?.NotifyCanExecuteChanged();
@@ -1627,6 +1826,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private void UpdateStreamStatusLabel()
     {
         var session = _sessions.GetActive();
+        ObserveSession(session?.Id);
         IsStreamActive = session is not null;
         StreamStatusLabel = session is null
             ? "Yayın aktif değil"
@@ -1852,14 +2052,26 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// <summary>Açık çekmecenin içeriği; testler akışı bunun üzerinden sürer.</summary>
     public VariantPickerViewModel? ActiveVariantPicker { get; private set; }
 
-    public async Task AddChatToQueueAsync(ChatMessageViewModel messageVm)
+    public Task AddChatToQueueAsync(ChatMessageViewModel messageVm) => AddChatToQueueAsync(messageVm, null);
+
+    private async Task AddChatToQueueAsync(ChatMessageViewModel messageVm, PendingComment? approved)
     {
         if (_variantPickerOpen) return;
 
         var session = _sessions.GetActive();
+        ObserveSession(session?.Id);
         if (session is null)
         {
             _dialogs.Show("Önce yayın başlat.", "Aktif yayın yok");
+            return;
+        }
+        if (_disposed || !CanWrite() || _priceUnavailable) return;
+        if (!_priceOwner.Matches(ProductCard.SaleTarget, _approvalContext)
+            || (_priceOwner.Source == PriceSource.Proposal && _pendingCodePrice is null))
+        {
+            InvalidateApprovals();
+            ApplyCodePrice(resetIfMissing: true);
+            WarnOrderTargetChanged();
             return;
         }
 
@@ -1868,6 +2080,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         // kodun düzeltilebilir etiketi kalmadıysa (kabuğun görmediği bir yoldan kargoya verildi) soru bayattır —
         // kapanır, yazım kutudaki fiyatla sürer.
         if (_pendingCodePrice is not null) EvaluateCodePriceChange(operatorEdit: false);
+        if (_priceUnavailable) return;
         if (_pendingCodePrice is not null)
         {
             if (!_codePriceBlockedItems.Contains(messageVm)) _codePriceBlockedItems.Add(messageVm);
@@ -1886,38 +2099,29 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             return;
         }
         var price = parsed.Value;
+        var pending = approved ?? new PendingComment(messageVm, _approvalGeneration,
+            CaptureApproval(session.Id, messageVm.Message.Text));
+        var match = pending.Approval.Match;
         if (price == 0m && !_zeroPriceConfirmed)
         {
-            if (!_zeroPricePending.Contains(messageVm)) _zeroPricePending.Add(messageVm);
+            if (!_zeroPricePending.Any(p => p.Message == messageVm)) _zeroPricePending.Add(pending);
             ZeroPricePrompt = ZeroPriceQuestion();
             return;
         }
         PriceError = null;
 
-        var code = EffectiveCode;
-        var resolution = ProductCard.Resolution;
-
-        // Kod katalogda çözülmediyse veya üründe izleyici ekseni yoksa seçilecek
-        // bir şey yok: satır bugünkü gibi tek seferde yazılır.
-        if (resolution is null || !resolution.HasViewerAxis)
+        // Bilinmeyen kod, izleyici ekseni olmayan ürün veya tek tam eşleşme.
+        if (match is null || !match.NeedsPicker)
         {
-            WriteOrder(session.Id, messageVm, price, code, resolution, null);
-            return;
-        }
-
-        var match = AxisValueMatcher.Match(
-            messageVm.Message.Text, code, resolution.ViewerAxisValues);
-
-        if (!match.NeedsPicker)
-        {
-            WriteOrder(session.Id, messageVm, price, code, resolution, match.Values[0]);
+            WriteOrders(pending, price, match?.Values ?? []);
             return;
         }
 
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
-        var picker = new VariantPickerViewModel(resolution, match);
+        var picker = new VariantPickerViewModel(pending.Approval.Target.Resolution!, match);
         ActiveVariantPicker = picker;
+        _pickerApproval = pending.Approval;
         _variantPickerOpen = true;
         try
         {
@@ -1928,56 +2132,63 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             // Esc / Vazgeç → HİÇBİR sipariş yazılmaz (kabul kriteri 8).
             if (!confirmed) return;
 
-            // R10-UX01: EndStream kapısı her yolu kesemez (örn. kapanışın
-            // baskı await'i sırasında açılan çekmece). Onay dönüşünde
-            // yakalanan oturum artık aktif olan değilse satır YAZILMAZ:
-            // ne kapanmış yayına yazım ne yeni yayına sessiz göç — operatör
-            // gerekirse yorumu yeni yayında tekrar işler.
-            if (_sessions.GetActive()?.Id != session.Id)
-            {
-                _dialogs.Show(
-                    "Yayın bu seçim sürerken bitti; sipariş yazılmadı. " +
-                    "Gerekirse yorumu yeni yayında tekrar işle.",
-                    "Yayın bitti", DialogSeverity.Warning);
-                return;
-            }
-
-            // İşaretlenen her değer AYRI satır (kabul kriteri 9).
-            foreach (var value in picker.SelectedValues)
-                WriteOrder(session.Id, messageVm, price, code, resolution, value);
+            WriteOrders(pending, price, picker.SelectedValues);
         }
         finally
         {
             _variantPickerOpen = false;
+            _pickerApproval = null;
             ActiveVariantPicker = null;
+            RefreshQueuedCatalog();
+            if (_refreshAfterPicker) RefreshActiveProduct();
         }
     }
 
-    private void WriteOrder(
-        string sessionId, ChatMessageViewModel messageVm, decimal price,
-        string? code, BroadcastCodeResolution? resolution, string? viewerAxisValue)
+    private void WarnOrderTargetChanged() =>
+        _dialogs.Show("Yayın, ürün veya varyant değişti. Sipariş yazılmadı. Yorumu yeniden seç.",
+            "Seçimi yenile", DialogSeverity.Warning);
+
+    private void WriteOrders(PendingComment pending, decimal price, IReadOnlyList<string> selected)
     {
-        var label = _labels.Add(sessionId, messageVm.Message, price, code,
-            productId: resolution?.Product.Id,
-            productVariantId: resolution?.ResolveVariantId(viewerAxisValue));
-        PrintQueue.Add(new LabelViewModel(label, messageVm.IsSenderBlacklisted));
+        var messageVm = pending.Message;
+        var approval = pending.Approval;
+        if (!ApprovalIsCurrent(pending.Generation, approval, selected, allOptions: price == 0))
+        {
+            WarnOrderTargetChanged();
+            return;
+        }
+        IReadOnlyList<Label> labels;
+        try
+        {
+            labels = _labels.AddSale(approval, messageVm.Message, price, selected);
+        }
+        catch (System.Data.Common.DbException ex)
+        {
+            _log.LogError(ex, "Sipariş etiketleri kaydedilemedi");
+            _dialogs.Show("Sipariş yazılmadı. Veritabanını kontrol edip yeniden dene.",
+                "Kayıt hatası", DialogSeverity.Warning);
+            return;
+        }
+        if (labels.Count == 0)
+        {
+            InvalidateApprovals();
+            Interlocked.Exchange(ref _catalogRefreshQueued, 0);
+            RefreshActiveProduct();
+            WarnOrderTargetChanged();
+            return;
+        }
 
         // Fiyat bu ürün için KULLANILDI: artık kodun bu yayındaki fiyatı (F1 — kaynağı etiketler). Sonraki
         // fiyatsız ürüne geçişte kutu kalırsa "önceki üründen kaldı" diye vurgulanır (K8).
-        if (code is not null)
+        if (approval.Target.Code is not null)
         {
-            _priceOwner = code;
+            RememberPrice(PriceSource.Session);
             IsPriceCarriedOver = false;
-            PriceSourceText = SessionPriceSource;
         }
         if (_zeroPriceDroppedItems.Remove(messageVm)) UpdateZeroPriceDropped();
         if (_codePriceBlockedItems.Remove(messageVm)) UpdateCodePriceBlocked();
-
-        // Etiket yazmanın tek dar boğazı burası; bakiye senkron turunu
-        // beklemeden düşsün. İPTAL yolu burada DEĞİL: iptal edilen adet
-        // bakiyeye ancak bir sonraki turda (≤60 sn) ya da kart yeniden
-        // yüklendiğinde döner — bilinçli ödünç, gecikme temkinli yönde.
-        ProductCard.RefreshBalances();
+        foreach (var label in labels)
+            PrintQueue.Add(new LabelViewModel(label, messageVm.IsSenderBlacklisted));
     }
 
     /// <summary>
@@ -3042,6 +3253,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         _disposed = true;
 
         if (_bankStateSource is not null) _bankStateSource.BankStateChanged -= OnBankStateChanged;
+        if (_catalogSync is not null) _catalogSync.CatalogReplaced -= OnCatalogReplaced;
         EndGelenOdemeler();
 
         _chatFlushTimer?.Stop();

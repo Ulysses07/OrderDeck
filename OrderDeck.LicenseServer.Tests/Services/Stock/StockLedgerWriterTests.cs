@@ -20,7 +20,7 @@ public class StockLedgerWriterTests : IClassFixture<ApiFactory>
 
     private sealed record Seed(HttpClient Client, Guid LicenseId, Guid ProductId, Guid VariantId);
 
-    private async Task<Seed> SeedAsync()
+    private async Task<Seed> SeedAsync(bool axisless = false)
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         using var scope = _factory.Services.CreateScope();
@@ -42,6 +42,8 @@ public class StockLedgerWriterTests : IClassFixture<ApiFactory>
         {
             Id = Guid.NewGuid(), LicenseId = license.Id,
             Code = "A1", Name = "Tişört", DefaultPrice = 100m,
+            Axis1Name = axisless ? null : "Beden",
+            Axis1Role = axisless ? null : AxisRole.Viewer,
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
         };
         db.Products.Add(product);
@@ -49,7 +51,7 @@ public class StockLedgerWriterTests : IClassFixture<ApiFactory>
         var variant = new ProductVariant
         {
             Id = Guid.NewGuid(), LicenseId = license.Id, ProductId = product.Id,
-            Axis1Value = "M",
+            Axis1Value = axisless ? null : "M",
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
         };
         db.ProductVariants.Add(variant);
@@ -101,6 +103,85 @@ public class StockLedgerWriterTests : IClassFixture<ApiFactory>
             .Where(m => m.LicenseId == licenseId)
             .OrderBy(m => m.CreatedAt).ThenBy(m => m.Id)
             .ToListAsync();
+    }
+
+    [Fact]
+    public async Task EksensizSatis_OtomatikKimlikGelseDeGenel()
+    {
+        var s = await SeedAsync(axisless: true);
+        var orderId = Guid.NewGuid();
+        var sale = Payload(orderId, s.ProductId, s.VariantId);
+        (await SyncAsync(s, sale)).EnsureSuccessStatusCode();
+        (await SyncAsync(s, sale)).EnsureSuccessStatusCode();
+
+        var movement = (await MovementsAsync(s.LicenseId)).Should().ContainSingle().Which;
+        movement.OrderId.Should().Be(orderId);
+        movement.ProductId.Should().Be(s.ProductId);
+        movement.ProductVariantId.Should().BeNull();
+        movement.Quantity.Should().Be(-1);
+        movement.Reason.Should().Be(StockMovementReason.Sale);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var saved = await db.Orders.SingleAsync(o => o.LicenseId == s.LicenseId && o.Id == orderId);
+        saved.ProductVariantId.Should().Be(s.VariantId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EksensizSatis_EskiVaryantHareketi_TekrardaKorunur_IptaldeGeneleDoner(bool automatic)
+    {
+        var s = await SeedAsync(axisless: true);
+        var orderId = Guid.NewGuid();
+        var movementId = Guid.NewGuid();
+        var soldAt = DateTimeOffset.UtcNow.AddHours(-1);
+        Guid? variantId = automatic ? s.VariantId : null;
+        var sale = Payload(orderId, s.ProductId, variantId, addedAt: soldAt);
+        // Siparişi mevcut defteri çalıştırmadan kaydet, eski sürümün düşümünü ekle.
+        (await s.Client.PostAsJsonAsync($"/api/v1/licenses/{s.LicenseId}/orders/sync",
+            new { orders = new[] { sale }, catalogAware = false })).EnsureSuccessStatusCode();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = movementId, LicenseId = s.LicenseId, ProductId = s.ProductId,
+                ProductVariantId = s.VariantId, OrderId = orderId,
+                Reason = StockMovementReason.Sale, Quantity = -1,
+                OccurredAt = soldAt, CreatedAt = soldAt
+            });
+            await db.SaveChangesAsync();
+        }
+
+        (await SyncAsync(s, sale)).EnsureSuccessStatusCode();
+        (await MovementsAsync(s.LicenseId)).Should().ContainSingle().Which.Id.Should().Be(movementId);
+
+        var cancellation = Payload(orderId, s.ProductId, variantId, cancelled: true, addedAt: soldAt);
+        (await SyncAsync(s, cancellation)).EnsureSuccessStatusCode();
+        (await SyncAsync(s, cancellation)).EnsureSuccessStatusCode();
+        var movements = await MovementsAsync(s.LicenseId);
+        movements.Should().HaveCount(2).And.OnlyContain(m => m.OrderId == orderId && m.ProductId == s.ProductId);
+        movements.Should().ContainSingle(m => m.Id == movementId && m.ProductVariantId == s.VariantId && m.Quantity == -1);
+        movements.Should().ContainSingle(m => m.ProductVariantId == null && m.Quantity == 1
+                                             && m.Reason == StockMovementReason.CancelReturn);
+    }
+
+    [Fact]
+    public async Task SilinenVaryant_SatisGeneleBirKezDuser()
+    {
+        var s = await SeedAsync();
+        var sale = Payload(Guid.NewGuid(), s.ProductId, s.VariantId);
+        (await s.Client.DeleteAsync($"/api/panel/products/{s.ProductId}/variants/{s.VariantId}"))
+            .EnsureSuccessStatusCode();
+
+        (await SyncAsync(s, sale)).EnsureSuccessStatusCode();
+        var movement = (await MovementsAsync(s.LicenseId)).Should().ContainSingle().Which;
+        movement.ProductId.Should().Be(s.ProductId);
+        movement.ProductVariantId.Should().BeNull();
+        movement.Quantity.Should().Be(-1);
+        (await SyncAsync(s, sale)).EnsureSuccessStatusCode();
+        (await MovementsAsync(s.LicenseId)).Should().ContainSingle().Which.Id.Should().Be(movement.Id);
     }
 
     [Fact]

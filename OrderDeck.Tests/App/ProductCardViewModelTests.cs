@@ -360,6 +360,59 @@ public class ProductCardViewModelTests
         new(DateTimeOffset.UnixEpoch, Guid.NewGuid());
 
     [Fact]
+    public void EksensizKart_OtomatikOn_GenelEksiUc_TekYedi()
+    {
+        var (vm, repo, _, stock, balances) = Make();
+        var product = Kolye();
+        var automatic = V(Guid.NewGuid().ToString("N"), product.Id, null, null);
+        repo.Replace([product], [automatic], [], [BroadcastCode(product.Id, null, "Buz")]);
+        stock.ApplyPage([
+            new CatalogStockBalance(product.Id, automatic.Id, 10),
+            new CatalogStockBalance(product.Id, null, -3)
+        ], AnyCursor());
+
+        vm.Load("Buz");
+
+        vm.ProductLevelQuantity.Should().Be(7);
+        vm.HasProductLevelQuantity.Should().BeTrue();
+        vm.Variants.Should().BeEmpty();
+        vm.Resolution!.Variants.Should().ContainSingle().Which.Id.Should().Be(automatic.Id);
+
+        stock.ApplyPage([new CatalogStockBalance(product.Id, null, -10)], AnyCursor());
+        balances.RaiseBalancesChanged();
+        vm.ProductLevelQuantity.Should().Be(0);
+        vm.HasProductLevelQuantity.Should().BeTrue();
+    }
+
+    [Fact]
+    public void UrunDegisince_SifirBakiyeSatirininGorunurluguGuncellenir()
+    {
+        var (vm, repo, _, _, _) = Make();
+        var elbise = Elbise();
+        var kolye = Kolye() with { Id = Guid.NewGuid().ToString("N") };
+        repo.Replace([elbise, kolye],
+            [V(Guid.NewGuid().ToString("N"), elbise.Id, "Siyah", "M"),
+             V(Guid.NewGuid().ToString("N"), kolye.Id, null, null)],
+            [], [BroadcastCode(elbise.Id, "Siyah", "Ateş"), BroadcastCode(kolye.Id, null, "Buz")]);
+
+        vm.Load("Ateş");
+        vm.HasProductLevelQuantity.Should().BeFalse();
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        vm.Load("Buz");
+        vm.HasProductLevelQuantity.Should().BeTrue();
+        changed.Should().Contain([nameof(vm.HasProductLevelQuantity), nameof(vm.HasVisibleVariants),
+                                  nameof(vm.ProductLevelLabel)]);
+
+        changed.Clear();
+        vm.Load("Ateş");
+        vm.HasProductLevelQuantity.Should().BeFalse();
+        changed.Should().Contain([nameof(vm.HasProductLevelQuantity), nameof(vm.HasVisibleVariants),
+                                  nameof(vm.ProductLevelLabel)]);
+    }
+
+    [Fact]
     public void Load_fills_variant_quantities_from_the_ledger()
     {
         var (vm, repo, _, stock, _) = Make();

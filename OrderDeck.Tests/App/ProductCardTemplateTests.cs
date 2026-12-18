@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Media;
+using Dapper;
 using OrderDeck.App.Services;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Shell;
@@ -47,6 +49,42 @@ public class ProductCardTemplateTests
         /// (<see cref="A_short_window_shortens_the_product_photo"/>).
         /// </summary>
         public bool IsShort { get; }
+    }
+
+    [Fact]
+    public void OkumaHatasi_SayiyiKorur_UyariIlkBasariliOkumadaKalkar()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var db = new InMemorySqlite();
+            new MigrationRunner(db).Run();
+            var repo = new CatalogReplicaRepository(db);
+            Seed(repo);
+            var stock = new StockBalanceRepository(db);
+            Qty("v1", 19)(stock);
+            var balances = new StockBalanceProvider(stock, new LabelRepository(db));
+            var card = Lay(repo, balances, "Ateş");
+
+            void Check(bool warning)
+            {
+                ThemeTestHost.Pump();
+                card.UpdateLayout();
+                var texts = new List<string>();
+                CollectVisible(card, texts);
+                Assert.Contains("19", texts);
+                Assert.Equal(warning, texts.Any(t => t.Contains("Stok yenilenemedi")));
+            }
+
+            Check(false);
+            using var c = db.Open();
+            c.Execute("ALTER TABLE CatalogStockBalance RENAME TO OkunamayanBakiye");
+            balances.RaiseBalancesChanged();
+            Check(true);
+            c.Execute("ALTER TABLE OkunamayanBakiye RENAME TO CatalogStockBalance");
+            balances.RaiseBalancesChanged();
+            Check(false);
+        });
+        Assert.True(error is null, error);
     }
 
     [Fact]
@@ -160,9 +198,141 @@ public class ProductCardTemplateTests
         Assert.Null(error);
     }
 
+    [Theory]
+    [InlineData(-3, 7)]
+    [InlineData(-10, 0)]
+    [InlineData(-11, -1)]
+    public void EksensizKart_YalnizStokSatiriniGosterir(int general, int total)
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var pid = Guid.NewGuid().ToString("N");
+            var vid = Guid.NewGuid().ToString("N");
+            var card = Lay(repo => repo.Replace(
+                [new CatalogProduct(pid, null, "SK00002", "SK00002", "Kolye", 50m, null,
+                                    null, null, null, null, null, 0)],
+                [new CatalogVariant(vid, pid, null, null, null, true, 0)],
+                [], [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0)]),
+                "Buz", stock: repo => repo.ApplyPage(
+                    [new CatalogStockBalance(pid, vid, 10), new CatalogStockBalance(pid, null, general)],
+                    new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid())));
+
+            var texts = new List<string>();
+            CollectVisible(card, texts);
+            Assert.Equal(new[] { $"Stok: {total}" }, StockLines(texts));
+            Assert.DoesNotContain("VARYANTLAR", texts);
+            Assert.DoesNotContain("SK00002", texts);
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void EksensizKart_NegatifToplamVurgusu_BakiyeVeUrunDegisinceGuncellenir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var db = new InMemorySqlite();
+            new MigrationRunner(db).Run();
+            var repo = new CatalogReplicaRepository(db);
+            var stock = new StockBalanceRepository(db);
+            var balances = new StockBalanceProvider(stock, new LabelRepository(db));
+            var pid = Guid.NewGuid().ToString("N");
+            var vid = Guid.NewGuid().ToString("N");
+            var other = Guid.NewGuid().ToString("N");
+            repo.Replace(
+                [new CatalogProduct(pid, null, "SK00002", "SK00002", "Kolye", 50m, null,
+                                    null, null, null, null, null, 0),
+                 new CatalogProduct(other, null, "SK00001", "SK00001", "Elbise", 100m, null,
+                                    "Beden", 2, null, null, null, 0)],
+                [new CatalogVariant(vid, pid, null, null, null, true, 0),
+                 new CatalogVariant(Guid.NewGuid().ToString("N"), other, "M", null, null, true, 0)],
+                [],
+                [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0),
+                 new CatalogBroadcastCode(other, null, "Ateş", SearchNormalizer.Normalize("Ateş"), 0, 1)]);
+            stock.ApplyPage([new CatalogStockBalance(other, null, -1)],
+                new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+
+            var card = Lay(repo, balances, "Buz");
+            var vm = ((ShellStub)card.DataContext).ProductCard;
+            var line = FindText(card, "Stok: 0");
+            var mute = Application.Current.Resources["OD.Brush.TextMute"];
+            var accent = Application.Current.Resources["OD.Brush.Accent"];
+
+            void AssertLine(string text, object quantityBrush)
+            {
+                ThemeTestHost.Pump();
+                Assert.Equal(text, line.Text);
+                Assert.Same(mute, Assert.IsType<Run>(line.Inlines.FirstInline).Foreground);
+                Assert.Same(quantityBrush, Assert.IsType<Run>(line.Inlines.LastInline).Foreground);
+            }
+
+            void SetAutomaticBalance(int quantity)
+            {
+                stock.ApplyPage([new CatalogStockBalance(pid, vid, quantity)],
+                    new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+                balances.RaiseBalancesChanged();
+            }
+
+            AssertLine("Stok: 0", mute);
+            SetAutomaticBalance(-1);
+            AssertLine("Stok: -1", accent);
+            SetAutomaticBalance(0);
+            AssertLine("Stok: 0", mute);
+
+            // Sayı aynı kalırken uyarı eksenli ürünün genel satırına taşınmamalı.
+            SetAutomaticBalance(-1);
+            AssertLine("Stok: -1", accent);
+            vm.Load("Ateş");
+            AssertLine("Varyantsız: -1", mute);
+            vm.Load("Buz");
+            AssertLine("Stok: -1", accent);
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void EksenliKart_TekAktifVaryantVeGenelAyriKalir()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var texts = new List<string>();
+            CollectVisible(Lay(Seed, "Ateş", stock: Qty("v1", 10) + Qty(null, -3)), texts);
+
+            Assert.Contains("VARYANTLAR", texts);
+            Assert.Contains("Kırmızı · M", texts);
+            Assert.Equal(new[] { "10", "Varyantsız: -3" }, StockLines(texts));
+        });
+
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
+    public void EksenliKart_SonVaryantSilininceSifirGenelBakiyeGorunur()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var pid = Guid.NewGuid().ToString("N");
+            var card = Lay(repo => repo.Replace(
+                [new CatalogProduct(pid, null, "SK00001", "SK00001", "Elbise", 100m, null,
+                                    "Beden", 2, null, null, null, 0)],
+                [], [], [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0)]),
+                "Buz", stock: repo => repo.ApplyPage(
+                    [new CatalogStockBalance(pid, Guid.NewGuid().ToString("N"), 10)],
+                    new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid())));
+
+            var texts = new List<string>();
+            CollectVisible(card, texts);
+            Assert.Equal(new[] { "Varyantsız: 0" }, StockLines(texts));
+            Assert.DoesNotContain("VARYANTLAR", texts);
+        });
+
+        Assert.True(error is null, error);
+    }
+
     /// <summary>
-    /// Varyantsız bakiye satırı yalnız sıfırdan farklıysa çiziliyor: her
-    /// eksenli üründe "Varyantsız: 0" yazmak kartı gürültüye boğardı.
+    /// Rozetler varken varyantsız bakiye satırı yalnız sıfırdan farklıysa çiziliyor.
     /// </summary>
     [Fact]
     public void Product_level_line_appears_only_when_non_zero()
@@ -210,11 +380,17 @@ public class ProductCardTemplateTests
         var balances = new StockBalanceRepository(db);
         stock?.Invoke(balances);
 
+        return Lay(repo, new StockBalanceProvider(balances, new LabelRepository(db)), code, isShort);
+    }
+
+    private static ProductCard Lay(CatalogReplicaRepository repo, StockBalanceProvider balances,
+                                   string code, bool isShort = false)
+    {
         var vm = new ProductCardViewModel(
             new BroadcastCodeResolver(repo),
             new CatalogPhotoCache(
                 Path.Combine(Path.GetTempPath(), "od-test-" + Guid.NewGuid().ToString("N"))),
-            new StockBalanceProvider(balances, new LabelRepository(db)));
+            balances);
         vm.Load(code);
 
         var card = new ProductCard { DataContext = new ShellStub(vm, isShort) };
@@ -237,6 +413,10 @@ public class ProductCardTemplateTests
         => repo => repo.ApplyPage(
             [new CatalogStockBalance("p1", variantId, quantity)],
             new StockCursor(DateTimeOffset.UnixEpoch, Guid.Empty));
+
+    // Rozette sayı kendi TextBlock'unda, genel satırda başlıkla birlikte.
+    private static IEnumerable<string> StockLines(IEnumerable<string> texts) =>
+        texts.Where(t => int.TryParse(t, out _) || t.StartsWith("Stok:") || t.StartsWith("Varyantsız:"));
 
     private static TextBlock? TryFindText(DependencyObject root, string text)
     {

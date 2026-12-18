@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Localization;
@@ -56,6 +57,12 @@ public class Program
         if (args.Length > 0 && args[0] == "sales-audit")
         {
             var exit = await OrderDeck.LicenseServer.Tools.SalesAudit.RunAsync(args);
+            Environment.Exit(exit);
+            return;
+        }
+        if (args.Length > 0 && args[0] == "repair-auto-barcodes")
+        {
+            var exit = await OrderDeck.LicenseServer.Tools.RepairAutoBarcodes.RunAsync(args);
             Environment.Exit(exit);
             return;
         }
@@ -251,6 +258,7 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Privacy.LicenseMediaPurgeJob>();
         builder.Services.AddSingleton<JwtTokenService>();
         builder.Services.AddScoped<RefreshTokenService>();
+        builder.Services.AddScoped<OperatorRefreshTokenService>();
         builder.Services.AddScoped<EmailConfirmationService>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Licensing.LicenseIssuer>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Licensing.LicenseValidator>();
@@ -652,6 +660,7 @@ public class Program
                     ValidateLifetime = true,
                     ClockSkew = TimeSpan.FromSeconds(30)
                 };
+                o.Events = new JwtBearerEvents { OnTokenValidated = ValidateOperatorAsync };
             });
 
         builder.Services.AddOptions<JwtBearerOptions>("Bearer-Admin")
@@ -1349,7 +1358,18 @@ public class Program
         {
             Authorization = new[] { new HangfireDashboardAuthFilter() }
         });
-        app.MapControllers();
+        // Gövdeden lisans anahtarı alan işlemler de masaüstü kapsamındadır.
+        // Operatörü rolünden bağımsız olarak gövde okunmadan reddet.
+        var desktopOwner = new AuthorizationPolicyBuilder("Bearer-Customer")
+            .RequireAuthenticatedUser()
+            .RequireAssertion(context => !context.User.IsOperator())
+            .Build();
+        app.MapControllers().Add(endpoint =>
+        {
+            if (endpoint is RouteEndpointBuilder route && route.RoutePattern.RawText is { } template
+                && new PathString("/" + template.TrimStart('/')).StartsWithSegments("/api/v1/licenses"))
+                endpoint.Metadata.Add(desktopOwner);
+        });
         app.MapRazorPages();
 
         // Prometheus scrape endpoint at /metrics. Always-on signal regardless of
@@ -1642,6 +1662,50 @@ public class Program
                 "`chown -R 1654:1654 /opt/orderdeck/keys` çalıştırılmalı " +
                 "(bkz. deploy/README.md, denetim O-11).", ex);
         }
+    }
+
+    private static async Task ValidateOperatorAsync(TokenValidatedContext context)
+    {
+        var user = context.Principal!;
+        var op = user.FindFirstValue(TenantClaims.OperatorId);
+        var role = user.GetOperatorRole();
+        if (!user.IsOperator())
+        {
+            // Eksik veya tutarsız operatör kimliği sahip yoluna düşmesin.
+            if (op is not null || role is not null)
+                context.Fail("invalid-operator");
+            return;
+        }
+
+        var sub = user.FindFirstValue(TenantClaims.Sub) ?? user.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(op, out var operatorId)
+            || !Guid.TryParse(sub, out var subject) || subject != operatorId
+            || !Guid.TryParse(user.FindFirstValue(TenantClaims.TenantCustomerId), out var customerId)
+            || user.FindFirst(TenantClaims.ValidatedOperatorLicenseId) is not null)
+        {
+            context.Fail("invalid-operator");
+            return;
+        }
+
+        var db = context.HttpContext.RequestServices.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        var current = await db.OperatorUsers
+            .Where(o => o.Id == operatorId && o.RevokedAt == null
+                && o.License.CustomerId == customerId && o.License.RevokedAt == null
+                && o.License.ExpiresAt > now)
+            .Select(o => new { o.LicenseId, o.Role })
+            .SingleOrDefaultAsync(context.HttpContext.RequestAborted);
+
+        // Rolsüz eski erişim yalnız hâlâ staff olan operatör için geçerli.
+        if (current is null || !OperatorRoles.IsAssignable(current.Role)
+            || current.Role != (role ?? OperatorRoles.Staff))
+        {
+            context.Fail("operator-token-revoked");
+            return;
+        }
+
+        var identity = (ClaimsIdentity)user.Identity!;
+        identity.AddClaim(new Claim(TenantClaims.ValidatedOperatorLicenseId, current.LicenseId.ToString()));
     }
 
     private static async Task SeedAdminAsync(LicenseDbContext db, IConfiguration cfg)

@@ -16,7 +16,8 @@ namespace OrderDeck.App.Services.Sync;
 ///
 /// 60 saniye keyfi değil: sunucu <c>UtcNow - 60sn</c>'den yeni hareketleri
 /// hiç okumuyor (commit sırası ≠ zaman damgası sırası), yani daha sık sormak
-/// tanım gereği yeni veri getirmez.
+/// tanım gereği yeni veri getirmez. Yerel düşümün beklemesi bu iki 60 saniyeye
+/// dayanır: onaydan 120 sn sonra başlayan ilk tam tur onu kapatır (S23).
 /// </summary>
 public sealed class StockSyncHostedService : BackgroundService
 {

@@ -1,3 +1,4 @@
+using System.Data;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Shared.Text;
 
@@ -21,6 +22,21 @@ public sealed class BroadcastCodeResolver
     private readonly CatalogReplicaRepository _repo;
 
     public BroadcastCodeResolver(CatalogReplicaRepository repo) => _repo = repo;
+
+    public CatalogSaleTarget Capture(string? code)
+    {
+        var raw = code?.Trim() ?? "";
+        return raw.Length == 0 ? CatalogSaleTarget.Empty : _repo.ReadSnapshot(tx => Capture(raw, tx));
+    }
+
+    internal CatalogSaleTarget Capture(string raw, IDbTransaction tx)
+    {
+        if (raw.Length == 0) return CatalogSaleTarget.Empty;
+        var direct = _repo.FindBroadcastCode(raw, tx);
+        var hit = direct ?? ResolveByBarcode(raw, tx);
+        var resolution = ResolveProduct(hit, tx);
+        return new CatalogSaleTarget(raw, resolution, direct is null, tx);
+    }
 
     /// <summary>
     /// Kutuya yazılan/okutulan metni çözer.
@@ -50,12 +66,13 @@ public sealed class BroadcastCodeResolver
     /// için etkilenmiyor; elle yazılan <c>abc-12</c> barkodu ise kutuya
     /// <c>ABC-12</c> diye yazılırsa eşleşmez.</para>
     /// </summary>
-    public BroadcastCodeResolution? Resolve(string? code)
+    public BroadcastCodeResolution? Resolve(string? code) => Capture(code).Resolution;
+
+    private BroadcastCodeResolution? ResolveProduct(CatalogBroadcastCode? hit, IDbTransaction tx)
     {
-        var hit = _repo.FindBroadcastCode(code) ?? ResolveByBarcode(code);
         if (hit is null) return null;
 
-        var product = _repo.GetProductById(hit.ProductId);
+        var product = _repo.GetProductById(hit.ProductId, tx);
         // Kod var ama ürün yok: replika tutarsız (olmaması gereken durum, ama
         // replika UNIQUE/FK kurmadığı için imkânsız değil). Sessizce
         // "bilinmeyen kod" davranışına düşüyoruz — çökmek yerine.
@@ -64,7 +81,7 @@ public sealed class BroadcastCodeResolver
         var sellerAxis = AxisIndexOf(product, SellerRole);
         var viewerAxis = AxisIndexOf(product, ViewerRole);
 
-        var variants = _repo.GetVariants(product.Id)
+        var variants = _repo.GetVariants(product.Id, tx)
             .Where(v => v.IsActive)
             .Where(v => sellerAxis == 0
                      || Same(AxisValue(v, sellerAxis), hit.SellerAxisValue))
@@ -134,15 +151,15 @@ public sealed class BroadcastCodeResolver
     /// <para>Satıcı ekseni eşleşmesi C#'ta, <see cref="Same"/> ile: SQLite'ta
     /// Türkçe katlama yok, SQL'de karşılaştırmak "İ/ı" çiftlerini kaçırırdı.</para>
     /// </summary>
-    private CatalogBroadcastCode? ResolveByBarcode(string? barcode)
+    private CatalogBroadcastCode? ResolveByBarcode(string? barcode, IDbTransaction tx)
     {
-        var variant = _repo.FindVariantByBarcode(barcode);
+        var variant = _repo.FindVariantByBarcode(barcode, tx);
         if (variant is null || !variant.IsActive) return null;
 
-        var product = _repo.GetProductById(variant.ProductId);
+        var product = _repo.GetProductById(variant.ProductId, tx);
         if (product is null) return null;
 
-        var codes = _repo.GetBroadcastCodes(product.Id);
+        var codes = _repo.GetBroadcastCodes(product.Id, tx);
         if (codes.Count == 0) return null;
 
         var sellerAxis = AxisIndexOf(product, SellerRole);
@@ -181,7 +198,7 @@ public sealed record BroadcastCodeResolution(
 {
     public bool HasViewerAxis => ViewerAxisIndex != 0;
 
-    private bool HasAnyAxis => Product.Axis1Name is not null || Product.Axis2Name is not null;
+    public bool HasAnyAxis => Product.Axis1Name is not null || Product.Axis2Name is not null;
 
     /// <summary>
     /// Sipariş satırına yazılacak varyant kimliği.

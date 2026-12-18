@@ -54,7 +54,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
     public void Taze_veritabani_sema_49_ve_kopya_kimligi_32_kucuk_onaltilik()
     {
         using var c = _db.Open();
-        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(49);
+        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(51);
         var replica = c.ExecuteScalar<string>("SELECT ReplicaId FROM _meta WHERE Id = 1");
         replica.Should().MatchRegex("^[0-9a-f]{32}$");
         Guid.TryParseExact(replica, "N", out _).Should().BeTrue("hello ve sunucu kimliği Guid olarak taşır");
@@ -154,7 +154,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
         new MigrationRunner(db).Run();
 
         using var conn = db.Open();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(49);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(51);
         SchemaDigest.Of(conn, columns).Should().Be(before,
             "yalnız ekleyici: var olan kolonların içeriği (SyncedAt, Revision, StockSyncedAt dahil) değişmez — tohum yazımları tetikleyicilerden önce");
         conn.Query<(string Origin, string Authority)>("SELECT Origin, Authority FROM StreamSession")
@@ -184,9 +184,11 @@ public sealed class SalesSyncMigrationTests : IDisposable
         after.Revision.Should().Be(before.Revision + 1);
         after.StockSyncedAt.Should().Be(before.StockSyncedAt, "kargo bağı stok-ilgili değil (030)");
 
-        _labels.MarkSynced(id, 900, after.Revision);
+        _labels.MarkSynced(id, 900, after.Revision, Guid.NewGuid());
+        var ack = State(id);
+        ack.Should().Be(((long?)900L, (long?)400L, after.Revision), "kargo onayı ilk stok damgasını değiştirmez");
         _shipments.AttachLabel("f1", id);
-        State(id).Should().Be(((long?)900L, (long?)900L, after.Revision), "aynı dosyaya yeniden bağlamak değişiklik değil");
+        State(id).Should().Be(ack, "aynı dosyaya yeniden bağlamak değişiklik değil");
     }
 
     public static TheoryData<string, string, string> RevisionWriters => new()
@@ -282,11 +284,11 @@ public sealed class SalesSyncMigrationTests : IDisposable
 
         // Push uçuştayken düzenleme (tetikleyici yolu: Revision'sız ham yazım).
         Exec("UPDATE Label SET Price = 88 WHERE Id = @id", new { id });
-        _labels.MarkSynced(id, 700, inFlight);
+        _labels.MarkSynced(id, 700, inFlight, Guid.NewGuid());
         State(id).SyncedAt.Should().BeNull("uçuştaki onay düzenlemeyi ezemez — tetikleyici Revision'ı artırdı");
 
         var current = State(id).Revision;
-        _labels.MarkSynced(id, 800, current);
+        _labels.MarkSynced(id, 800, current, Guid.NewGuid());
         Exec("UPDATE Label SET ServerVersion = 9 WHERE Id = @id", new { id });
         State(id).Should().Be(((long?)800L, (long?)800L, current), "SyncedAt, StockSyncedAt ve ServerVersion hiçbir tetikleyici listesinde değil");
     }
@@ -539,7 +541,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
         SetAuthority(Session, "server");
 
         Exec("UPDATE Label SET CustomerId = 'c2' WHERE Id = @id", new { id });
-        _labels.MarkSynced(id, 700, _labels.GetById(id)!.Revision);
+        _labels.MarkSynced(id, 700, _labels.GetById(id)!.Revision, Guid.NewGuid());
         Exec("UPDATE Label SET ServerVersion = 12 WHERE Id = @id", new { id });
         Exec("UPDATE Label SET Price = Price, Code = Code WHERE Id = @id", new { id });
 
@@ -680,7 +682,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
     private string SyncedLabel(bool tentative = false, bool printed = false, bool cancelled = false)
     {
         var id = InsertLabel(tentative, printed, cancelled);
-        _labels.MarkSynced(id, 400, _labels.GetById(id)!.Revision);
+        _labels.MarkSynced(id, 400, _labels.GetById(id)!.Revision, Guid.NewGuid());
         State(id).SyncedAt.Should().Be(400, "ön koşul: etiket gönderilmiş");
         return id;
     }

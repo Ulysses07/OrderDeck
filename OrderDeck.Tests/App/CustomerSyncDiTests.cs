@@ -3,6 +3,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Settings;
@@ -21,6 +22,23 @@ public sealed class CustomerSyncDiTests
 {
     internal static T? PrivateField<T>(object owner, string name) where T : class
         => (T?)owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner);
+
+    [Fact]
+    public void KartVeStokDegistirenYazicilar_AyniSaglayiciyiKullanir()
+    {
+        using var host = new global::OrderDeck.App.AppHost();
+        var stock = host.Services.GetRequiredService<StockBalanceProvider>();
+        object[] consumers =
+        [
+            host.Services.GetRequiredService<OrderDeck.App.ViewModels.ProductCardViewModel>(),
+            host.Services.GetRequiredService<LabelService>(),
+            host.Services.GetRequiredService<SalesPushApply>(),
+            host.Services.GetRequiredService<SalesFeedRepository>(),
+            host.Services.GetRequiredService<SalesBackfillRepository>()
+        ];
+        foreach (var consumer in consumers)
+            PrivateField<StockBalanceProvider>(consumer, "_stock").Should().BeSameAs(stock, consumer.GetType().Name);
+    }
 
     [Fact]
     public void SessionOrderSync_yanit_uygulayicisi_tekil_ve_DIdan_gelir()
@@ -544,9 +562,13 @@ public sealed class CustomerSyncDiTests
             {
                 typeof(SyncStatusTracker), typeof(SyncPendingCounter), typeof(CustomerChangesPullService),
                 typeof(SessionOrderSyncService), typeof(SalesChangesPullService), typeof(IBankStateSource),
+                typeof(CatalogSyncService),
             });
         foreach (var p in syncParameters)
             host.Services.GetService(p.ParameterType).Should().NotBeNull(p.Name);
+        var hosted = host.Services.GetServices<IHostedService>().OfType<CatalogSyncHostedService>().Single();
+        PrivateField<CatalogSyncService>(hosted, "_service").Should().BeSameAs(
+            host.Services.GetRequiredService<CatalogSyncService>(), "kabuk arka plan turunun bildirimlerini dinler");
         host.Services.GetService<Func<global::OrderDeck.App.ViewModels.GelenOdemelerViewModel>>()
             .Should().NotBeNull("Gelen Ödemeler komutu yeni çekmeceyi bu fabrikadan açar");
     }

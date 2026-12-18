@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Storage;
@@ -16,6 +17,7 @@ public sealed class LabelService
     private readonly IDbConnectionFactory _factory;
     private readonly IClock _clock;
     private readonly ShipmentRepository _shipments;
+    private readonly StockBalanceProvider? _stock;
 
     /// <param name="shipments">Fiyat düzeltmesi bağlı kargo dosyasının toplamını aynı pakette düzeltir.
     /// DI tekil örneği verir; verilmezse (testler) aynı bağlantı fabrikası üstünde kurulur — depo
@@ -25,13 +27,15 @@ public sealed class LabelService
         CustomerService customers,
         IDbConnectionFactory factory,
         IClock clock,
-        ShipmentRepository? shipments = null)
+        ShipmentRepository? shipments = null,
+        StockBalanceProvider? stock = null)
     {
         _labels = labels;
         _customers = customers;
         _factory = factory;
         _clock = clock;
         _shipments = shipments ?? new ShipmentRepository(factory);
+        _stock = stock;
     }
 
     /// <summary>
@@ -50,6 +54,71 @@ public sealed class LabelService
         // yerel taşıma (push yanıtı) müşteriyi silebilir → FK hatası = kayıp satış. Paket
         // açıkken her okuma ve yazma paketin bağlantısıyla (U17).
         using var write = DbWrite.Begin(_factory);
+        var label = InsertLabel(write, sessionId, message, price, code, isBackupPromoted, parentLabelId,
+            isTentativeBackup, productId, productVariantId, isFreeSale: false);
+        write.Commit();
+        if (AffectsStock(label)) _stock?.RaiseBalancesChanged();
+        return label;
+    }
+
+    /// <summary>Tek yorumun bütün seçimi. Bayat onayda hiçbir etiket oluşturulmaz.
+    /// Çağıran kuyruğa ancak işlem başarıyla döndükten sonra ekler.</summary>
+    public IReadOnlyList<Label> AddSale(CatalogSaleApproval approval, ChatMessage message, decimal price,
+        IReadOnlyList<string> selected)
+    {
+        using var write = DbWrite.Begin(_factory);
+        if (!IsCurrent(approval, selected, allOptions: price == 0, write)) return [];
+
+        var target = approval.Target;
+        var product = target.Resolution;
+        var labels = new List<Label>();
+        if (product is { HasViewerAxis: true })
+        {
+            foreach (var value in selected)
+                labels.Add(Insert(value));
+        }
+        else labels.Add(Insert(null));
+        write.Commit();
+        if (labels.Any(AffectsStock)) _stock?.RaiseBalancesChanged();
+        return labels;
+
+        Label Insert(string? value) => InsertLabel(write, approval.SessionId, message, price, target.Code,
+            false, null, false, product?.Product.Id, product?.ResolveVariantId(value), isFreeSale: product is null);
+    }
+
+    private static bool AffectsStock(Label label) =>
+        label.ProductId is not null && !label.IsShippingFee && !label.IsTentativeBackup;
+
+    // İptal, geri alma ve yedek onayı kartı yalnız bekleyen düşümler değiştiyse yeniler.
+    // Okuma ve yazım aynı IMMEDIATE işleminde.
+    private bool WriteStock(DbWrite write, IReadOnlyCollection<string> ids, Action change)
+    {
+        if (_stock is null)
+        {
+            change();
+            return false;
+        }
+        return LabelRepository.ChangesPendingStock(write.Connection, write.Transaction, ids, change);
+    }
+
+    // Replika değişimi de IMMEDIATE işlem alır. Son okumadan commit'e kadar
+    // başka bir bağlantı ne hedefi ne de aktif yayını değiştirebilir.
+    private bool IsCurrent(CatalogSaleApproval approval, IReadOnlyList<string> selected, bool allOptions, DbWrite write)
+    {
+        if (new SessionRepository(_factory).GetActive(write)?.Id != approval.SessionId) return false;
+        var resolver = new BroadcastCodeResolver(new CatalogReplicaRepository(_factory));
+        // Soru açıldıktan sonra aynı yayın koduna barkodla geçilmiş olabilir.
+        // İlk kararla birlikte barkodun o andaki bağlarını da doğrula.
+        var input = approval.CurrentInput;
+        var now = resolver.Capture(input.RawCode, write.Transaction);
+        return approval.Matches(now, selected, allOptions)
+            && (ReferenceEquals(input, approval.Target) || input.Matches(now, selected, allOptions));
+    }
+
+    private Label InsertLabel(DbWrite write, string sessionId, ChatMessage message, decimal price, string? code,
+        bool isBackupPromoted, string? parentLabelId, bool isTentativeBackup,
+        string? productId, string? productVariantId, bool isFreeSale)
+    {
         var customer = _customers.GetOrCreate(
             message.Platform, message.Username, message.DisplayName, message.AvatarUrl, write);
 
@@ -71,8 +140,7 @@ public sealed class LabelService
             ProductId: productId,
             ProductVariantId: productVariantId);
 
-        _labels.Insert(label, write);
-        write.Commit();
+        _labels.Insert(label, write, isFreeSale);
         return label;
     }
 
@@ -171,11 +239,13 @@ public sealed class LabelService
         var now = _clock.UnixNow();
         var flipping = _labels.GetByIds(idsToFlip, write).Where(l => !l.CancelledAt.HasValue).ToList();
         if (flipping.Count == 0) return;
-        _labels.MarkCancelled(flipping.Select(l => l.Id).ToList(), now, reason, write);
+        var ids = flipping.Select(l => l.Id).ToList();
+        var stockChanged = WriteStock(write, ids, () => _labels.MarkCancelled(ids, now, reason, write));
         ShipmentAmountAdjuster.Apply(ShipmentAmountAdjuster.ShareDeltas(flipping, sign: -1), write);
         CustomerAggregateSql.Recompute(customers, write);
         CustomerAggregateSql.TouchLastSeen(seen, now, write);
         write.Commit();
+        if (stockChanged) _stock?.RaiseBalancesChanged();
     }
 
     /// <summary>Reverses Cancel — the customer's totals are re-derived from the
@@ -203,11 +273,13 @@ public sealed class LabelService
         using var write = DbWrite.Begin(_factory);
         var flipping = _labels.GetByIds(idsToFlip, write).Where(l => l.CancelledAt.HasValue).ToList();
         if (flipping.Count == 0) return;
-        _labels.Uncancel(flipping.Select(l => l.Id).ToList(), write);
+        var ids = flipping.Select(l => l.Id).ToList();
+        var stockChanged = WriteStock(write, ids, () => _labels.Uncancel(ids, write));
         ShipmentAmountAdjuster.Apply(ShipmentAmountAdjuster.ShareDeltas(flipping, sign: +1), write);
         CustomerAggregateSql.Recompute(customers, write);
         CustomerAggregateSql.TouchLastSeen(seen, _clock.UnixNow(), write);
         write.Commit();
+        if (stockChanged) _stock?.RaiseBalancesChanged();
     }
 
     private static long _lastPrintBatchTicks;
@@ -324,27 +396,45 @@ public sealed class LabelService
     /// başka bilgisayarın dosyasındakiler (§7.4) — ikisi de "değiştirilemiyor ama kodun bu yayındaki fiyatı",
     /// yazılış sırasıyla tek kaynak. Ortak kural (<c>LabelRules.CodePrice</c>) bilmediği dosyayı düzeltilebilir
     /// sayar: sunucuda her dosya bilinir. Masaüstünde dosyası yerelde olmayan etiket düzeltilemediği için kaynakta
-    /// kargoya verilmiş gibi durur (<c>LabelRulesCoreParityTests</c> bu farkı sabitler).</para></summary>
-    public CodePrice? GetCodePrice(string sessionId, string code)
+    /// kargoya verilmiş gibi durur (<c>LabelRulesCoreParityTests</c> bu farkı sabitler).</para>
+    /// <para>Kod başka ürüne verildiyse <paramref name="target"/> yalnız kutuya gelecek fiyatı
+    /// sınırlar. Kod düzeltmesinde gösterilen adetler hâlâ işlemin kapsadığı tüm etiketlerdir.</para></summary>
+    public CodePrice? GetCodePrice(string sessionId, string code, CatalogSaleTarget? target = null)
     {
         if (string.IsNullOrWhiteSpace(code)) return null;
-        var labels = _labels.GetActiveBySessionAndCode(sessionId, code.Trim());
+        var labels = _labels.GetActiveBySessionAndCode(sessionId, code.Trim(), out var freeSales);
         if (labels.Count == 0) return null;
         var plan = Classify(labels);
-        IReadOnlyList<Label> source = plan.Correctable;
+        var product = target?.Resolution;
+        bool Matches(Label l) => target is null || (product is null
+            ? l.ProductId is null
+            : l.ProductId == product.Product.Id && (product.HasViewerAxis
+                ? product.Variants.Any(v => v.Id == l.ProductVariantId)
+                : l.ProductVariantId == product.ResolveVariantId(null)));
+        var candidates = labels.Where(Matches).ToList();
+        if (candidates.Count == 0 && product is not null)
+            candidates = labels.Where(l => l.ProductId is null && !freeSales.Contains(l.Id)).ToList();
+        if (candidates.Count == 0) return null;
+        var eligible = candidates.Select(l => l.Id).ToHashSet(StringComparer.Ordinal);
+        var source = plan.Correctable.Where(l => eligible.Contains(l.Id)).ToList();
         if (source.Count == 0)
         {
             var unchangeable = plan.Shipped.Concat(plan.Elsewhere).Select(l => l.Id).ToHashSet(StringComparer.Ordinal);
-            source = labels.Where(l => unchangeable.Contains(l.Id)).ToList();
+            source = candidates.Where(l => unchangeable.Contains(l.Id)).ToList();
         }
         if (source.Count == 0) return null;
-        // En çok tekrarlanan fiyat; eşitlikte en son yazılanınki (liste yazılış sırasında).
-        var price = source.Select((l, i) => (l.Price, Order: i))
+        return new CodePrice(MostFrequent(source), plan.Correctable.Count, plan.PriceGroups, plan.Shipped.Count)
+        {
+            CorrectionPrice = plan.Correctable.Count == 0 ? null : MostFrequent(plan.Correctable),
+            CorrectionPrices = plan.Correctable.ToDictionary(l => l.Id, l => l.Price)
+        };
+
+        // Eşitlikte en son yazılanınki (liste yazılış sırasında).
+        static decimal MostFrequent(IEnumerable<Label> items) => items.Select((l, i) => (l.Price, Order: i))
             .GroupBy(x => x.Price)
             .OrderByDescending(g => g.Count())
             .ThenByDescending(g => g.Max(x => x.Order))
             .First().Key;
-        return new CodePrice(price, plan.Correctable.Count, plan.PriceGroups, plan.Shipped.Count);
     }
 
     /// <summary>Kod düzeyinde düzeltmenin planı (sahip kararı F3): seçimdeki etiketlerin KODLARI, her biri için
@@ -384,11 +474,11 @@ public sealed class LabelService
     /// Off'ta <c>disable</c> turunun sildiği karışık dosya). Dosyanın durumu bilinmez — kargoya verilmiş olabilir —
     /// bu yüzden fiyatı düzeltilmez ve ayrıca listelenir. Sunucuda her dosya bilinir; ortak kural bu durumu
     /// düzeltilebilir sayar.</summary>
-    private PriceCorrectionPlan Classify(IReadOnlyList<Label> labels)
+    private PriceCorrectionPlan Classify(IReadOnlyList<Label> labels, DbWrite? write = null)
     {
         var shipmentStatus = new Dictionary<string, ShipmentStatus?>(StringComparer.Ordinal);
         foreach (var sid in labels.Select(l => l.ShipmentId).OfType<string>().Distinct(StringComparer.Ordinal))
-            shipmentStatus[sid] = _shipments.GetById(sid)?.Status;
+            shipmentStatus[sid] = _shipments.GetById(sid, write)?.Status;
 
         var correctable = new List<Label>();
         var shipped = new List<Label>();
@@ -427,7 +517,8 @@ public sealed class LabelService
     /// <param name="paidFromBalance">Onları içeren teslim edilmiş istek tamamen bakiyeden düşülmüş etiketler
     /// (ödeme tarafı belirler — paket açılmadan önce okunur); null = yok.</param>
     public PriceCorrectionResult CorrectPrices(
-        IReadOnlyCollection<string> labelIds, decimal newPrice, IReadOnlySet<string>? paidFromBalance = null)
+        IReadOnlyCollection<string> labelIds, decimal newPrice, IReadOnlySet<string>? paidFromBalance = null,
+        CodePriceApproval? approval = null)
     {
         if (newPrice < 0m) throw new ArgumentOutOfRangeException(nameof(newPrice), "Fiyat eksi olamaz.");
 
@@ -452,6 +543,18 @@ public sealed class LabelService
         if (corrected.Count > 0)
         {
             using var write = DbWrite.Begin(_factory);
+            if (approval is not null)
+            {
+                var sale = approval.Sale;
+                if (!IsCurrent(sale, [], allOptions: true, write))
+                    throw new PriceCorrectionConflictException("Yayın veya ürün değişti. Fiyat yazılmadı.");
+                var current = Classify(_labels.GetActiveBySessionAndCode(
+                    sale.SessionId, sale.Target.Code!, out _, write), write);
+                if (!approval.Shown.Covers(current.Correctable)
+                    || !current.Correctable.Where(l => l.Price != newPrice).Select(l => l.Id)
+                        .ToHashSet().SetEquals(targets.Select(l => l.Id)))
+                    throw new PriceCorrectionConflictException("Fiyat grupları değişti. Fiyat yazılmadı.");
+            }
             var now = _clock.UnixNow();
             foreach (var c in corrected)
             {
@@ -533,7 +636,9 @@ public sealed class LabelService
             code: codeOverride ?? parent.Code,
             isBackupPromoted: true,
             parentLabelId: parent.Id,
-            isTentativeBackup: true);
+            isTentativeBackup: true,
+            productId: parent.ProductId,
+            productVariantId: parent.ProductVariantId);
     }
 
     /// <summary>
@@ -588,7 +693,9 @@ public sealed class LabelService
     /// </summary>
     public Label ConfirmBackup(string backupLabelId, decimal? newPrice = null)
     {
-        var lbl = _labels.GetById(backupLabelId)
+        // Eşzamanlı ikinci onay, ilk işlemin bıraktığı güncel satırı görmeli.
+        using var write = DbWrite.Begin(_factory);
+        var lbl = _labels.GetById(backupLabelId, write)
             ?? throw new InvalidOperationException(
                 $"Cannot confirm backup: label {backupLabelId} not found.");
 
@@ -598,7 +705,6 @@ public sealed class LabelService
         // Üç yazma da tek pakette: fiyat güncellemesi, onay damgası, müşteri
         // toplamı. Fiyat de pakete dahil — eskiden onay adımı patladığında
         // fiyat değişmiş, yedek hâlâ "geçici" kalmış oluyordu.
-        using var write = DbWrite.Begin(_factory);
 
         // Optional price update: operator may negotiate a different number
         // when promoting (e.g. discount because the spare buyer hesitated).
@@ -608,7 +714,8 @@ public sealed class LabelService
             lbl = lbl with { Price = newPrice.Value };
         }
 
-        _labels.ConfirmTentativeBackups(new[] { backupLabelId }, write);
+        var stockChanged = WriteStock(write, [backupLabelId],
+            () => _labels.ConfirmTentativeBackups(new[] { backupLabelId }, write));
         // Toplam onaydan SONRA etiketlerden türetilir (§6.1): basılmış yedek artık katkı verir.
         // LastSeenAt bugünkü gibi yalnız sticker zaten basılmışsa ilerler.
         CustomerAggregateSql.Recompute(new[] { lbl.CustomerId }, write);
@@ -616,6 +723,7 @@ public sealed class LabelService
             CustomerAggregateSql.TouchLastSeen(new[] { lbl.CustomerId }, _clock.UnixNow(), write);
         write.Commit();
 
+        if (stockChanged) _stock?.RaiseBalancesChanged();
         return lbl with { IsTentativeBackup = false };
     }
 }

@@ -65,6 +65,8 @@ public class LicenseDbContext : DbContext
     public DbSet<StreamSession> StreamSessions => Set<StreamSession>();
     public DbSet<Order> Orders => Set<Order>();
     public DbSet<OperatorUser> OperatorUsers => Set<OperatorUser>();
+    public DbSet<OperatorRefreshSession> OperatorRefreshSessions => Set<OperatorRefreshSession>();
+    public DbSet<OperatorRefreshToken> OperatorRefreshTokens => Set<OperatorRefreshToken>();
     public DbSet<WhatsAppTemplateSettings> WhatsAppTemplateSettings => Set<WhatsAppTemplateSettings>();
     public DbSet<BroadcastPost> BroadcastPosts => Set<BroadcastPost>();
     public DbSet<Shopper> Shoppers => Set<Shopper>();
@@ -628,6 +630,22 @@ public class LicenseDbContext : DbContext
                 .HasForeignKey(o => o.LicenseId).OnDelete(DeleteBehavior.Cascade);
             // Aynı License altında aynı email'den ikinci kayıt olmasın.
             b.HasIndex(o => new { o.LicenseId, o.Email }).IsUnique();
+        });
+
+        mb.Entity<OperatorRefreshSession>(b =>
+        {
+            b.HasKey(s => s.Id);
+            // Lisans ve müşteri, giriş anındaki bağı korur. Silme yalnız operatörden yayılır.
+            b.HasOne<OperatorUser>().WithMany()
+                .HasForeignKey(s => s.OperatorId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        mb.Entity<OperatorRefreshToken>(b =>
+        {
+            b.HasKey(t => t.TokenHash);
+            b.Property(t => t.TokenHash).HasMaxLength(64);
+            b.HasOne(t => t.Session).WithMany()
+                .HasForeignKey(t => t.SessionId).OnDelete(DeleteBehavior.Cascade);
         });
 
         // Kümülatif kargo PR-D (2026-05-13): WPF lokal Shipment'ların server replikası.
@@ -1873,6 +1891,11 @@ public class LicenseDbContext : DbContext
             b.HasIndex(m => new { m.LicenseId, m.ProductId, m.ProductVariantId });
             // WPF çekme imleci: WHERE LicenseId=… AND CreatedAt > @since ORDER BY CreatedAt
             b.HasIndex(m => new { m.LicenseId, m.CreatedAt });
+            // Satışlar, sayımlar ve kimliksiz eski girişler bu indekse girmez.
+            b.HasIndex(m => new { m.LicenseId, m.RequestId })
+                .HasDatabaseName(StockMovement.EntryRequestIndex)
+                .IsUnique()
+                .HasFilter("[RequestId] IS NOT NULL");
             // Mutabakat: WHERE LicenseId=… AND OrderId IN (…) — sipariş senkron
             // paketinin mevcut hareketlerini bulur. LicenseId anahtarda olmasa
             // her isabet için ana tabloya key lookup gerekirdi; Include ile

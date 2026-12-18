@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.BroadcastPosts;
 using OrderDeck.LicenseServer.Services.Catalog;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.Shared.Text;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
@@ -29,11 +30,14 @@ public sealed class PanelProductsController : ControllerBase
 
     private readonly LicenseDbContext _db;
     private readonly IBroadcastMediaStorage _storage;
+    private readonly BarcodeAllocator _barcodes;
 
-    public PanelProductsController(LicenseDbContext db, IBroadcastMediaStorage storage)
+    public PanelProductsController(
+        LicenseDbContext db, IBroadcastMediaStorage storage, BarcodeAllocator barcodes)
     {
         _db = db;
         _storage = storage;
+        _barcodes = barcodes;
     }
 
     // DİKKAT — positional record'da doğrulama attribute'u PARAMETREYE yazılır,
@@ -82,7 +86,8 @@ public sealed class PanelProductsController : ControllerBase
         bool IsArchived,
         string? CoverUrl,
         int VariantCount,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        bool HasBroadcastCode);
 
     public sealed record ProductPageDto(IReadOnlyList<ProductRowDto> Items, int Total);
 
@@ -182,7 +187,8 @@ public sealed class PanelProductsController : ControllerBase
             .Take(size)
             .Select(p => new ProductRowDto(
                 p.Id, p.CategoryId, p.Code, p.Name, p.ShelfLocation, p.DefaultPrice, p.IsArchived,
-                null /* CoverUrl — aşağıda doldurulacak */, p.Variants.Count, p.UpdatedAt))
+                null /* CoverUrl — aşağıda doldurulacak */, p.Variants.Count, p.UpdatedAt,
+                p.BroadcastCodes.Any(c => c.LicenseId == licenseId.Value)))
             .ToListAsync(ct);
 
         // Sayfadaki ürünlerin kapakları TEK sorguda çekiliyor; ürün başına sorgu
@@ -328,40 +334,15 @@ public sealed class PanelProductsController : ControllerBase
             CreatedAt = now,
             UpdatedAt = now,
         };
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, product.Id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         _db.Products.Add(product);
 
-        if (product.Axis1Name is null)
-            _db.ProductVariants.Add(BuildAutoVariant(product, now));
-
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (DbUpdateException)
-        {
-            // Yarış: iki istek aynı anda sıradaki numarayı okudu ve aynı kodu
-            // üretti (çift tıklama). Sebebi SQL hata numarasından (2601/2627)
-            // ayıklamıyoruz: sağlayıcıya bağımlı olur ve PostgreSQL göçünde
-            // sessizce çürür. Tekrar SORMAK hem sağlayıcıdan bağımsız hem kesin.
-            //
-            // Yeniden deneme (kodu tazeleyip tekrar kaydetme) BİLEREK yapılmadı:
-            // istisna sonrası entity'leri detach edip yeniden kurmak gerekirdi ve
-            // o yol EF InMemory'de hiç çalışmaz (benzersiz indeks zorlanmıyor) —
-            // yani hiç test edilemeyen bir kurtarma kodu eklerdik. Operatör
-            // kaydete bir daha basınca yeni numara üretilir.
-            // SaveChanges patladıktan sonra ChangeTracker'da başarısız ürün hâlâ
-            // Added durumunda kalır. AsNoTracking olmazsa EF bu kalıntı entity'yi
-            // sonuçla karıştırabilir; AnyAsync şu an EXISTS'e döndüğü için pratikte
-            // fark etmez, ama ileride FirstOrDefault'a dönüşürse yanlış cevap verir.
-            var raced = await _db.Products.AsNoTracking().AnyAsync(
-                p => p.LicenseId == licenseId.Value && p.Code == code && p.Id != product.Id, ct);
-            if (raced)
-                return Problem(title: "code-race",
-                    detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
-                    statusCode: 409);
-            throw; // Benzersizlik değilse (örn. eşzamanlı silinen kategorinin FK'sı)
-                   // yutma — bilinmeyen veri hatası 500 olarak görünmeli.
-        }
+        var conflict = await SaveProductAsync(product, now, ct);
+        if (conflict is not null) return conflict;
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         var saved = await LoadAsync(product.Id, licenseId.Value, ct);
         return CreatedAtAction(nameof(Get), new { id = product.Id }, await ToDtoAsync(saved!, ct));
@@ -374,6 +355,10 @@ public sealed class PanelProductsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -419,20 +404,10 @@ public sealed class PanelProductsController : ControllerBase
                           + "Önce varyantları silmelisin.",
                     statusCode: 409);
 
-            // Eksensiz kartın otomatik varyantı hasValued'a TAKILMAZ (BuildAutoVariant
-            // eksen değeri doldurmuyor, ikisi de null) — ama o varyantın defteri
-            // olabilir: stok elemanı eksensiz ürüne pekâlâ mal kabul girer. Bu
-            // satırlar duruyorken RemoveRange, Restrict FK'sına çarpıp 500'e düşerdi
-            // ve ürün bir daha ASLA eksen kazanamazdı (hareket de silinemez).
-            //
-            // Kontrolün yeri kasıtlı: RemoveRange'ten ÖNCE ve sahiplik/lisans
-            // doğrulandıktan SONRA. Aşağı kaydırılırsa silme zaten denenmiş olur —
-            // Türkçe 409 yerine yine 500 döneriz. Yukarı taşınırsa başka lisansın
-            // defteri 409/404 farkından sızar.
-            var variantIds = product.Variants.Select(v => v.Id).ToList();
+            // Eksen değiştirmek geçmiş bakiyelerin nasıl toplanacağını da değiştirir.
+            // RemoveRange öncesinde hem ürün genelini hem eski otomatik varyantı koru.
             var hasMovements = await _db.StockMovements
-                .AnyAsync(m => m.ProductVariantId != null
-                               && variantIds.Contains(m.ProductVariantId.Value), ct);
+                .AnyAsync(m => m.LicenseId == product.LicenseId && m.ProductId == product.Id, ct);
             if (hasMovements)
                 return Problem(title: "axis-in-use-stock",
                     detail: "Bu ürünün stok hareketleri var; eksen yapısı artık "
@@ -500,22 +475,47 @@ public sealed class PanelProductsController : ControllerBase
         product.Axis2Role = newRole2;
         product.UpdatedAt = now;
 
-        // Eksensiz ürün her zaman tek bir otomatik varyant taşır (eksen yeni
-        // kapatıldıysa satır az önce silinmiş olabilir).
-        if (product.Axis1Name is null && product.Variants.Count == 0)
+        var conflict = await SaveProductAsync(product, now, ct);
+        if (conflict is not null) return conflict;
+        if (transaction is not null) await transaction.CommitAsync(ct);
+
+        return Ok(await ToDtoAsync(product, ct));
+    }
+
+    private async Task<IActionResult?> SaveProductAsync(
+        Product product, DateTimeOffset now, CancellationToken ct)
+    {
+        // Yeni eksensiz kartta veya eksen kapatılınca bir kez ayır. Var olan
+        // varyantın barkodu ve sayaç sıradan bir düzenlemede değişmez.
+        var needsVariant = product.Axis1Name is null && product.Variants.Count == 0;
+        if (needsVariant)
         {
+            var allocated = await _barcodes.AllocateAsync(product.LicenseId, 1, ct);
+            var created = BuildAutoVariant(product, now, allocated[0]);
             // Önce navigasyona, sonra DbSet'e: EF'in fixup'ı koleksiyonda zaten varsa
             // bir daha eklemez. Ters sırada aynı satır listeye İKİ kez giriyor ve
             // yanıt DTO'su varyantı çift gösteriyordu (DB'de tek satır vardı).
-            var created = BuildAutoVariant(product, now);
             product.Variants.Add(created);
             _db.ProductVariants.Add(created);
         }
 
-        // Ürün kodu burada değişmiyor; benzersizlik yarışı yalnız Create'te olabilir.
-        await _db.SaveChangesAsync(ct);
-
-        return Ok(await ToDtoAsync(product, ct));
+        try
+        {
+            // Sayaç, varyant ve kart aynı işlemde yazılır.
+            await _db.SaveChangesAsync(ct);
+            return null;
+        }
+        catch (DbUpdateException ex) when (CatalogWriteConflict.ProductCode(ex))
+        {
+            return Problem(title: "code-race",
+                detail: "Ürün kodu üretilirken çakışma oldu. Lütfen tekrar kaydet.",
+                statusCode: 409);
+        }
+        catch (DbUpdateException ex) when (needsVariant &&
+            (CatalogWriteConflict.Counter(ex) || CatalogWriteConflict.Barcode(ex)))
+        {
+            return CatalogWriteConflict.CounterBusy(this);
+        }
     }
 
     [AllowStockStaff]
@@ -524,6 +524,10 @@ public sealed class PanelProductsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -536,7 +540,7 @@ public sealed class PanelProductsController : ControllerBase
         // başka lisansın ürününde hareket olup olmadığı 409/404 farkından
         // sızardı.
         var hasMovements = await _db.StockMovements
-            .AnyAsync(m => m.ProductId == id, ct);
+            .AnyAsync(m => m.LicenseId == licenseId.Value && m.ProductId == id, ct);
         if (hasMovements)
             return Problem(title: "product-has-stock-movements",
                 detail: "Bu ürünün stok hareketleri var; silinemez. Arşivleyebilirsiniz.",
@@ -578,6 +582,7 @@ public sealed class PanelProductsController : ControllerBase
         _db.ProductVariants.RemoveRange(product.Variants);
         _db.Products.Remove(product);
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         // Sıra kasıtlı: ÖNCE DB commit, SONRA R2 silme. Tersi olsaydı commit
         // başarısız olduğunda hâlâ duran ürünün fotoğrafı silinmiş olurdu —
@@ -622,6 +627,10 @@ public sealed class PanelProductsController : ControllerBase
     {
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
 
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
@@ -669,6 +678,7 @@ public sealed class PanelProductsController : ControllerBase
         product.UpdatedAt = now;
 
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         return Ok(await ToDtoAsync(product, ct));
     }
@@ -687,6 +697,10 @@ public sealed class PanelProductsController : ControllerBase
         var licenseId = await ResolveActiveLicenseAsync(ct);
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
+        await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
+        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, id, ProductLockMode.Exclusive, ct))
+            return CatalogWriteConflict.StructureBusy(this);
+
         var product = await LoadAsync(id, licenseId.Value, ct);
         if (product is null) return NotFound();
 
@@ -698,6 +712,7 @@ public sealed class PanelProductsController : ControllerBase
         product.UpdatedAt = now;
 
         await _db.SaveChangesAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         return Ok(await ToDtoAsync(product, ct));
     }
@@ -752,11 +767,13 @@ public sealed class PanelProductsController : ControllerBase
             : Problem(title: "category-not-found", detail: "Kategori bulunamadı.", statusCode: 400);
     }
 
-    private static ProductVariant BuildAutoVariant(Product product, DateTimeOffset now) => new()
+    private static ProductVariant BuildAutoVariant(
+        Product product, DateTimeOffset now, string barcode) => new()
     {
         Id = Guid.NewGuid(),
         LicenseId = product.LicenseId,
         ProductId = product.Id,
+        Barcode = barcode,
         // Eksen değeri yok; Axis*ValueNorm boş dize kalır ve UNIQUE indeks
         // ürün başına tek otomatik satıra izin verir.
         IsActive = true,
@@ -817,13 +834,5 @@ public sealed class PanelProductsController : ControllerBase
     }
 
     private Task<Guid?> ResolveActiveLicenseAsync(CancellationToken ct)
-    {
-        var customerId = User.GetTenantCustomerId();
-        var now = DateTimeOffset.UtcNow;
-        return _db.Licenses
-            .Where(l => l.CustomerId == customerId && l.RevokedAt == null && l.ExpiresAt > now)
-            .OrderBy(l => l.IssuedAt)
-            .Select(l => (Guid?)l.Id)
-            .FirstOrDefaultAsync(ct);
-    }
+        => PanelLicenseScope.ResolveAsync(_db, User, ct);
 }

@@ -1,14 +1,20 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Dapper;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Catalog;
+using OrderDeck.Core.Customers;
+using OrderDeck.Core.Sales;
+using OrderDeck.Core.Sessions;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Core.Time;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Tests.TestHelpers;
 using Xunit;
@@ -59,7 +65,7 @@ public class StockSyncServiceTests
         var api = new LicenseApiClient(http, new LicenseTokenStore());
         return new StockSyncService(
             api, new StockBalanceRepository(db), provider,
-            new FakeLicenseProvider(licenseKey),
+            new FakeLicenseProvider(licenseKey), new FakeClock(),
             new RecordingLogger<StockSyncService>());
     }
 
@@ -278,7 +284,7 @@ public class StockSyncServiceTests
         { BaseAddress = new Uri("https://test.local") };
         var api = new LicenseApiClient(http, new LicenseTokenStore());
         var license = new FakeLicenseProvider("LDK-A");
-        var svc = new StockSyncService(api, repo, provider, license,
+        var svc = new StockSyncService(api, repo, provider, license, new FakeClock(),
             new RecordingLogger<StockSyncService>());
 
         (await svc.SyncOnceAsync(CancellationToken.None)).Should().Be(1);
@@ -324,5 +330,515 @@ public class StockSyncServiceTests
         // imleç yerinde kalır — bir sonraki tur kaldığı yerden devam eder.
         (await svc.SyncOnceAsync(CancellationToken.None)).Should().Be(0);
         repo.GetCursor().Id.Should().Be(Guid.Empty);
+    }
+
+    // ── S23: bekleme yalnız eşikten sonra başlayan başarılı turun son sayfasında biter ──
+    //
+    // Onay anı + 60 sn sunucu seçim gecikmesi + 60 sn çekme aralığı = 120 sn. Tur
+    // başlangıcı bu eşiği GEÇMELİ ve tur son sayfasıyla (HasMore=false) bitmelidir.
+    // Kart = son mutlak replika − bekleyen etiketler; en çok geçici bir eksik, asla fazla.
+
+    private sealed class FakeClock : IClock
+    {
+        public long Now;
+        public long UnixNow() => Now;
+    }
+
+    /// <summary>Anahtar her atandığında nesil artar (A → B → A de iki değişimdir).</summary>
+    private sealed class SelectionProvider : ICurrentLicenseProvider
+    {
+        private string? _key;
+        private long _generation = 1;
+
+        public SelectionProvider(string key) => _key = key;
+
+        public string? CurrentLicenseKey
+        {
+            get => _key;
+            set { _key = value; _generation++; }
+        }
+
+        public (string? Key, long Generation) GetLicenseSelection() => (_key, _generation);
+    }
+
+    private sealed class Waits : IDisposable
+    {
+        private int _cursor;
+
+        public InMemorySqlite Db { get; }
+        public FakeClock Clock { get; } = new();
+        public string KeyA { get; }
+        public string KeyB { get; } = $"lisans-{Guid.NewGuid():N}";
+        public Guid IdA { get; } = Guid.NewGuid();
+        public Guid IdB { get; } = Guid.NewGuid();
+        public string Pid { get; }
+        public SelectionProvider License { get; }
+        public StockBalanceRepository Replica { get; private set; } = null!;
+        public LabelRepository Labels { get; private set; } = null!;
+        public StockBalanceProvider Provider { get; private set; } = null!;
+        public StockSyncService Svc { get; private set; } = null!;
+        public int Http;
+        public Func<Guid, CancellationToken, HttpResponseMessage> OnStock { get; set; } =
+            (_, _) => throw new InvalidOperationException("stok sayfası tanımlanmadı");
+
+        public Waits(InMemorySqlite? db = null, string? keyA = null, string? pid = null)
+        {
+            KeyA = keyA ?? $"lisans-{Guid.NewGuid():N}";
+            Pid = pid ?? Guid.NewGuid().ToString("N");
+            License = new SelectionProvider(KeyA);
+            if (db is null)
+            {
+                db = new InMemorySqlite();
+                new MigrationRunner(db).Run();
+                new SessionRepository(db).Insert(
+                    new StreamSession("s1", null, 100, null, new[] { "instagram" }, null));
+                new CustomerRepository(db).Insert(
+                    new Customer("c1", "instagram", "@a", null, null, 100, 100,
+                        false, null, null, 0, 0m, BlacklistedAt: null, Address: null, Phone: null));
+            }
+            Db = db;
+            Reopen();
+        }
+
+        /// <summary>Uygulamanın yeniden açılışı: aynı veritabanı, yeni nesneler.</summary>
+        public void Reopen()
+        {
+            Replica = new StockBalanceRepository(Db);
+            Labels = new LabelRepository(Db);
+            Provider = new StockBalanceProvider(Replica, Labels);
+            var http = new HttpClient(new FakeHttpMessageHandler((req, ct) => Task.FromResult(Respond(req, ct))))
+            { BaseAddress = new Uri("https://test.local") };
+            Svc = new StockSyncService(new LicenseApiClient(http, new LicenseTokenStore()),
+                Replica, Provider, License, Clock, new RecordingLogger<StockSyncService>());
+        }
+
+        private HttpResponseMessage Respond(HttpRequestMessage req, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Http);
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.Contains("/me/licenses"))
+                return FakeHttpMessageHandler.Json(200, $$"""
+                    [{"id":"{{IdA}}","licenseKey":"{{KeyA}}"},{"id":"{{IdB}}","licenseKey":"{{KeyB}}"}]
+                    """);
+            return OnStock(path.Contains(IdA.ToString()) ? IdA : IdB, ct);
+        }
+
+        /// <summary>Mutlak bakiye sayfası; imleç her sayfada ilerler.</summary>
+        public HttpResponseMessage Page(bool more = false, params (string Pid, string? Vid, int Q)[] rows)
+        {
+            var at = DateTimeOffset.UnixEpoch.AddMinutes(++_cursor);
+            var items = string.Join(",", rows.Select(r =>
+                $$"""{"productId":"{{Guid.ParseExact(r.Pid, "N")}}","productVariantId":{{(r.Vid is null ? "null" : $"\"{Guid.ParseExact(r.Vid, "N")}\"")}},"quantity":{{r.Q}}}"""));
+            return FakeHttpMessageHandler.Json(200, $$"""
+                {"balances":[{{items}}],"cursorCreatedAt":"{{at:O}}","cursorId":"{{Guid.NewGuid()}}","hasMore":{{(more ? "true" : "false")}}}
+                """);
+        }
+
+        public HttpResponseMessage Page(int quantity) => Page(false, (Pid, null, quantity));
+
+        public Task<int> Round(long startedAt, Func<HttpResponseMessage> stock)
+        {
+            Clock.Now = startedAt;
+            OnStock = (_, _) => stock();
+            return Svc.SyncOnceAsync(CancellationToken.None);
+        }
+
+        public void SeedReplica(int quantity)
+        {
+            Replica.EnsureTarget(KeyA);
+            Replica.ApplyPage([new CatalogStockBalance(Pid, null, quantity)],
+                new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()), KeyA).Should().BeTrue();
+        }
+
+        public string Sell(string? variant = null, bool settled = false, bool tentative = false, string? parent = null)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            Labels.Insert(new Label(id, "s1", "c1", "instagram", "@a", "mesaj", "A12", 100m, 150, 200,
+                ParentLabelId: parent, IsTentativeBackup: tentative, SyncedAt: settled ? 500 : null,
+                ProductId: Pid, ProductVariantId: variant));
+            return id;
+        }
+
+        public void Ack(string id, long at, Guid? license = null) =>
+            Labels.MarkSynced(id, at, Labels.GetById(id)!.Revision, license ?? IdA);
+
+        public int Card => Provider.ForProduct(Pid).Total;
+        public int Pending => Labels.GetPendingStockDeltas(Pid).Sum(d => d.PendingCount);
+
+        public int Waiting
+        {
+            get
+            {
+                using var c = Db.Open();
+                return c.ExecuteScalar<int>("SELECT COUNT(*) FROM Label WHERE StockWaitLicenseId IS NOT NULL");
+            }
+        }
+
+        public string? WaitOwner(string id)
+        {
+            using var c = Db.Open();
+            return c.ExecuteScalar<string?>("SELECT StockWaitLicenseId FROM Label WHERE Id = @id", new { id });
+        }
+
+        public void Dispose() => Db.Dispose();
+    }
+
+    /// <summary>20'lik replikada onaylanmış (beklemede) tek satış: kart 19.</summary>
+    private static Waits SoldAndAcked(long ackAt = 1000)
+    {
+        var w = new Waits();
+        w.SeedReplica(20);
+        var id = w.Sell();
+        w.Ack(id, ackAt);
+        w.Card.Should().Be(19);
+        w.WaitOwner(id).Should().Be(w.IdA.ToString("N"));
+        return w;
+    }
+
+    [Fact]
+    public async Task OnayArti120_BaslangicVeSonSayfaGerekir()
+    {
+        // 1119'da başlayıp 1125'te biten tur ve tam 1120'de başlayan tur: eşik geçilmedi.
+        // Bitiş saatine bakan uygulama 1119 turunu yanlışlıkla kapatırdı.
+        foreach (var (start, get) in new[] { (1119L, 20), (1119L, 19), (1120L, 20), (1120L, 19) })
+        {
+            using var w = SoldAndAcked();
+            (await w.Round(start, () => { w.Clock.Now = 1125; return w.Page(get); })).Should().Be(1);
+            w.Waiting.Should().Be(1, $"{start}'de başlayan tur onay + 120'yi geçmedi");
+            w.Pending.Should().Be(1);
+            w.Card.Should().Be(get - 1, $"erken GET {get}: kart son mutlak replika − bekleyen");
+        }
+
+        using (var w = SoldAndAcked())
+        {
+            await w.Round(1121, () => w.Page(19));
+            w.Card.Should().Be(19);
+            w.Pending.Should().Be(0);
+            w.Waiting.Should().Be(0);
+        }
+
+        // Önceki erken tur 19'u zaten yazmış; uygun turun son sayfası boş.
+        using (var w = SoldAndAcked())
+        {
+            await w.Round(1119, () => w.Page(19));
+            w.Card.Should().Be(18);
+            var seen = new List<int>();
+            w.Provider.BalancesChanged += (_, _) => seen.Add(w.Card);
+
+            (await w.Round(1121, () => w.Page())).Should().Be(0);
+
+            w.Card.Should().Be(19);
+            seen.Should().Equal(new[] { 19 }, "bekleme kapanışı tek başına değişikliktir");
+        }
+    }
+
+    [Fact]
+    public async Task DusukGet_YeniSatisiGizlemez()
+    {
+        // İlk beklemeyi kapatan GET 17 getirir (başka yerden satışlar).
+        using (var w = SoldAndAcked())
+        {
+            await w.Round(1121, () => w.Page(17));
+            w.Card.Should().Be(17);
+
+            var second = w.Sell();
+            w.Card.Should().Be(16, "çevrimdışı ikinci satış");
+            w.Reopen();
+            w.Card.Should().Be(16);
+            await w.Round(1200, () => w.Page());
+            w.Card.Should().Be(16, "boş GET yeni satışı gizlemez");
+            await w.Round(1300, () => w.Page(17));
+            w.Card.Should().Be(16, "aynı 17'nin tekrarı yeni satışı gizlemez");
+
+            w.Ack(second, 1400);
+            await w.Round(1450, () => w.Page(16));
+            w.Card.Should().Be(15, "ikinci satış onaylandı, uygun tur henüz yok: geçici bir eksik");
+            await w.Round(1521, () => w.Page(16));
+            w.Card.Should().Be(16);
+            w.Pending.Should().Be(0);
+        }
+
+        // GET 17 ilk süreden ÖNCE geldi: aynı satış için geçici bir eksik.
+        using (var w = SoldAndAcked())
+        {
+            await w.Round(1100, () => w.Page(17));
+            w.Card.Should().Be(16);
+            var second = w.Sell();
+            w.Card.Should().Be(15, "yeni satış sayıyı yine bir azaltır");
+            await w.Round(1121, () => w.Page());
+            w.Card.Should().Be(16, "ilk bekleme kapandı");
+
+            w.Ack(second, 1200);
+            await w.Round(1321, () => w.Page(16));
+            w.Card.Should().Be(16);
+            w.Pending.Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task SilinenVaryant_GenelEksiBir_KaliciCiftDususYok()
+    {
+        using var w = new Waits();
+        w.Replica.EnsureTarget(w.KeyA);
+        var v = Guid.NewGuid().ToString("N");
+        // Hareketsiz V'ye çevrimdışı satış: V'nin replika satırı yok.
+        var id = w.Sell(variant: v);
+        w.Card.Should().Be(-1);
+
+        // V sunucuda silindi, satış gönderildi; sunucu düşümü genele −1 yazdı.
+        w.Ack(id, 1000);
+        await w.Round(1050, () => w.Page(-1));
+        w.Card.Should().Be(-2, "uygun tur gelene dek geçici bir eksik");
+        await w.Round(1121, () => w.Page(-1));
+        w.Card.Should().Be(-1);
+        w.Pending.Should().Be(0);
+        w.Labels.GetById(id)!.ProductVariantId.Should().Be(v, "tarihsel ürün bağı değişmez");
+
+        w.Reopen();
+        await w.Round(1200, () => w.Page());
+        w.Card.Should().Be(-1, "kalıcı çift düşüm yok");
+
+        // İptal: kendi süresi sonunda toplam 0.
+        w.Labels.MarkCancelled([id], 1250, CancelReasonCodes.Customer);
+        w.Card.Should().Be(-1);
+        w.Ack(id, 1300);
+        await w.Round(1400, () => w.Page(-1));
+        w.Card.Should().Be(-1);
+        w.Waiting.Should().Be(1);
+        await w.Round(1421, () => w.Page(0));
+        w.Card.Should().Be(0);
+        w.Pending.Should().Be(0);
+
+        // Geri alma: kendi süresi sonunda toplam −1.
+        w.Labels.Uncancel([id]);
+        w.Card.Should().Be(-1);
+        w.Ack(id, 1500);
+        await w.Round(1600, () => w.Page(0));
+        w.Card.Should().Be(-1);
+        await w.Round(1621, () => w.Page(-1));
+        w.Card.Should().Be(-1);
+        w.Pending.Should().Be(0);
+        w.Waiting.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task EskiBekleyen_ModOff_SahipDegisimi()
+    {
+        // Dolu 049: replika 20 (A ile çekilmiş), gönderilmemiş 1 satış.
+        var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
+        var keyA = $"lisans-{Guid.NewGuid():N}";
+        var pid = Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        using (var c = db.Open())
+            c.Execute("""
+                INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt)
+                VALUES ('c1', 'instagram', @username, 1, 1);
+                INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1);
+                INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt,
+                                   ProductId, StockSyncedAt, SyncedAt)
+                VALUES (@id, 's1', 'c1', 'instagram', @username, '', 90, 1, @pid, NULL, NULL);
+                INSERT INTO CatalogStockBalance (ProductId, ProductVariantId, Quantity) VALUES (@pid, NULL, 20);
+                UPDATE CatalogStockCursor SET LicenseKey = @keyA WHERE Id = 1;
+                """, new { id, pid, keyA, username = $"izleyici-{Guid.NewGuid():N}" });
+        new MigrationRunner(db).Run();
+
+        using var w = new Waits(db, keyA, pid);
+        w.Card.Should().Be(19, "ilk çevrimdışı açılış");
+        await w.Round(5000, () => throw new HttpRequestException("ağ yok"));
+        w.Card.Should().Be(19);
+        await w.Round(5010, () => FakeHttpMessageHandler.Json(200, "null"));
+        w.Card.Should().Be(19, "bozuk gövde");
+        await w.Round(5020, () => w.Page(20));
+        w.Card.Should().Be(19, "sahipsiz bekleyen hiçbir turla kapanmaz");
+
+        // A'nın Mod Off onayı.
+        w.Labels.MarkSyncedBatch([new LabelPushAck(id, w.Labels.GetById(id)!.Revision, null)], 6000, w.IdA)
+            .Should().Be(1);
+        w.WaitOwner(id).Should().Be(w.IdA.ToString("N"));
+
+        // B'nin boş turu A'nın beklemesini kapatmaz.
+        w.License.CurrentLicenseKey = w.KeyB;
+        await w.Round(7000, () => w.Page());
+        w.WaitOwner(id).Should().Be(w.IdA.ToString("N"));
+
+        // A'nın turu uçuştayken A → B → A.
+        w.License.CurrentLicenseKey = w.KeyA;
+        await w.Round(8000, () =>
+        {
+            w.License.CurrentLicenseKey = w.KeyB;
+            w.License.CurrentLicenseKey = w.KeyA;
+            return w.Page(19);
+        });
+        w.WaitOwner(id).Should().Be(w.IdA.ToString("N"), "uçuşta seçim değişti");
+
+        await w.Round(9000, () => w.Page(19));
+        w.Card.Should().Be(19);
+        w.Pending.Should().Be(0);
+        w.Waiting.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task IkinciSayfaHatasi_IlkSayfaKalir_KapanisYok()
+    {
+        using var w = SoldAndAcked();
+        var other = Guid.NewGuid().ToString("N");
+        w.Replica.ApplyPage([new CatalogStockBalance(other, null, 4)],
+            new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()), w.KeyA).Should().BeTrue();
+        var calls = 0;
+
+        await w.Round(1200, () => calls++ == 0
+            ? w.Page(true, (other, null, 7))
+            : throw new HttpRequestException("ikinci sayfada ağ koptu"));
+
+        w.Replica.GetForProduct(other).Should().ContainSingle().Which.Quantity.Should().Be(7);
+        w.Waiting.Should().Be(1, "tur son sayfaya varmadı");
+        w.Card.Should().Be(19);
+
+        await w.Round(1260, () => w.Page(19));
+        w.Waiting.Should().Be(0, "sonraki tam tur beklemeyi bitirir");
+        w.Card.Should().Be(19);
+    }
+
+    [Theory]
+    [InlineData("sayfa-tavani")]
+    [InlineData("bozuk-govde")]
+    [InlineData("ag-hatasi")]
+    [InlineData("iptal")]
+    [InlineData("sahip-degisimi")]
+    [InlineData("nesil-degisimi")]
+    public async Task SonSayfaOlmadan_BeklemeKapanmaz(string ariza)
+    {
+        using var w = SoldAndAcked();
+        using var cts = new CancellationTokenSource();
+        w.Clock.Now = 1200;
+        w.OnStock = (_, _) =>
+        {
+            switch (ariza)
+            {
+                case "sayfa-tavani": return w.Page(true, (w.Pid, null, 19));
+                case "bozuk-govde": return FakeHttpMessageHandler.Json(200, "null");
+                case "ag-hatasi": throw new HttpRequestException("ağ yok");
+                case "iptal": cts.Cancel(); return w.Page(19);
+                case "sahip-degisimi": w.License.CurrentLicenseKey = w.KeyB; return w.Page(19);
+                default: w.License.CurrentLicenseKey = w.KeyA; return w.Page(19);
+            }
+        };
+
+        try { await w.Svc.SyncOnceAsync(cts.Token); }
+        catch (OperationCanceledException) when (ariza == "iptal") { }
+
+        w.Waiting.Should().Be(1);
+        w.Pending.Should().Be(1);
+        w.Card.Should().BeLessThanOrEqualTo(19, "asla fazla");
+    }
+
+    [Fact]
+    public async Task TurSurerkenIptal_YeniRevizyonBekler_ArtisYalnizUygunTurda()
+    {
+        using var w = SoldAndAcked();
+        var label = LabelIds(w).Single();
+
+        // Uygun tur uçuştayken iptal: yeni revizyonun onayı yok, eski tur kapatamaz.
+        await w.Round(1200, () =>
+        {
+            w.Labels.MarkCancelled([label], 1201, CancelReasonCodes.Customer);
+            return w.Page(19);
+        });
+        w.Labels.GetById(label)!.CancelledAt.Should().NotBeNull();
+        w.Pending.Should().Be(1);
+        w.Card.Should().BeLessThanOrEqualTo(19, "iptal onaylanmadan artış yok");
+
+        w.Ack(label, 1300);
+        await w.Round(1400, () => w.Page(20));
+        w.Waiting.Should().Be(1, "iptalin kendi eşiği 1420");
+        w.Card.Should().BeLessThan(20, "19 → 20 artışı yalnız uygun turun sonunda");
+        await w.Round(1421, () => w.Page(20));
+        w.Card.Should().Be(20);
+        w.Pending.Should().Be(0);
+    }
+
+    private static IReadOnlyList<string> LabelIds(Waits w)
+    {
+        using var c = w.Db.Open();
+        return c.Query<string>("SELECT Id FROM Label ORDER BY rowid").ToList();
+    }
+
+    [Theory]
+    [InlineData("iptal")]
+    [InlineData("geri-al")]
+    [InlineData("iptal-geri-al")]
+    [InlineData("yedek")]
+    public async Task YerlesmisSatistanDegisim_YeniEsiktenOnceKapanmaz_GercekDegereVarir(string degisim)
+    {
+        using var w = new Waits();
+        // Yerleşik satış: onaylı, beklemesi kapanmış, düşümü replikada (20 → 19).
+        var main = w.Sell(settled: true);
+        string? backup = null;
+        if (degisim == "geri-al")
+        {
+            w.Labels.MarkCancelled([main], 600, CancelReasonCodes.Customer);
+            w.Ack(main, 700);
+            using var c = w.Db.Open();
+            c.Execute("UPDATE Label SET StockWaitLicenseId = NULL WHERE Id = @main", new { main });
+        }
+        if (degisim == "yedek") backup = w.Sell(tentative: true, settled: true, parent: main);
+        var before = degisim == "geri-al" ? 20 : 19;
+        w.SeedReplica(before);
+        w.Card.Should().Be(before);
+
+        int expected;
+        switch (degisim)
+        {
+            case "iptal":
+                w.Labels.MarkCancelled([main], 2000, CancelReasonCodes.Customer);
+                expected = 20;
+                break;
+            case "geri-al":
+                w.Labels.Uncancel([main]);
+                expected = 19;
+                break;
+            case "iptal-geri-al":
+                w.Labels.MarkCancelled([main], 2000, CancelReasonCodes.Customer);
+                w.Labels.Uncancel([main]);
+                expected = 19;
+                break;
+            default:
+                w.Labels.MarkCancelled([main], 2000, CancelReasonCodes.Customer);
+                w.Labels.ConfirmTentativeBackups([backup!]);
+                expected = 19;
+                break;
+        }
+        w.Card.Should().BeLessThanOrEqualTo(expected, "asla fazla");
+        w.Card.Should().BeGreaterThanOrEqualTo(expected - 1, "en çok bir eksik");
+
+        w.Ack(main, 2100);
+        if (backup is not null) w.Ack(backup, 2100);
+        await w.Round(2200, () => w.Page(before));
+        w.Waiting.Should().BeGreaterThan(0, "yeni eşikten önceki tur 0 bekleme kapatır");
+        w.Card.Should().BeLessThanOrEqualTo(expected);
+
+        await w.Round(2221, () => w.Page(expected));
+        w.Card.Should().Be(expected, "geçici eksik uygun turla gerçek değere döner");
+        w.Pending.Should().Be(0);
+        w.Waiting.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task BesYuzBirBekleyen_SayfalamaDisindaHttpYok()
+    {
+        using var w = new Waits();
+        w.SeedReplica(1000);
+        var ids = Enumerable.Range(0, 501).Select(_ => w.Sell()).ToList();
+        foreach (var id in ids) w.Ack(id, 1000);
+        w.Card.Should().Be(499);
+
+        await w.Round(1121, () => w.Page(499));
+
+        w.Http.Should().Be(2, "lisans çözümü + tek stok sayfası");
+        w.Waiting.Should().Be(0);
+        w.Card.Should().Be(499);
+        await w.Round(1200, () => w.Page());
+        w.Http.Should().Be(3, "lisans önbellekte, yalnız sayfa");
     }
 }

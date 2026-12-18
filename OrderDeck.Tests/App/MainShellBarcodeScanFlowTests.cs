@@ -2,6 +2,8 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using FluentAssertions;
+using Moq;
+using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage.Repositories;
@@ -51,6 +53,45 @@ public class MainShellBarcodeScanFlowTests
 
         h.Vm.ActivePriceText = "100";
         return h;
+    }
+
+    [Fact]
+    public async Task EksensizOtomatikBarkod_TekUrun_SeciciYok()
+    {
+        var drawers = new Mock<IDrawerService>();
+        using var h = MainShellTestHarness.Build(drawers.Object, licensed: false);
+        var pid = Guid.NewGuid().ToString("N");
+        var vid = Guid.NewGuid().ToString("N");
+        var barcode = Random.Shared.Next(1, int.MaxValue).ToString("D10");
+        new CatalogReplicaRepository(h.Db).Replace(
+            [new CatalogProduct(pid, null, "SK00002", "SK00002", "Kolye", 50m, null,
+                                null, null, null, null, null, 0)],
+            [new CatalogVariant(vid, pid, null, null, barcode, true, 0)],
+            [], [new CatalogBroadcastCode(pid, null, "Buz", "BUZ", 0, 0)]);
+        new StockBalanceRepository(h.Db).ApplyPage(
+            [new CatalogStockBalance(pid, vid, 10), new CatalogStockBalance(pid, null, -3)],
+            new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid()));
+
+        h.Vm.ActiveCode = barcode;
+
+        var card = h.Vm.ProductCard;
+        card.ProductLevelQuantity.Should().Be(7);
+        card.HasProductLevelQuantity.Should().BeTrue();
+        card.Variants.Should().BeEmpty();
+        var print = new BarcodeLabelViewModel();
+        print.Load(card.Resolution);
+        print.BuildLabels().Should().ContainSingle().Which.Barcode.Should().Be(barcode);
+
+        await h.Vm.AddChatToQueueAsync(MainShellTestHarness.ChatVm($"izleyici-{Guid.NewGuid():N}", "buz"));
+
+        drawers.Verify(d => d.ShowAsync(It.IsAny<string>(), It.IsAny<Func<Drawer, object>>()), Times.Never);
+        var label = h.Vm.PrintQueue.Should().ContainSingle().Which.Label;
+        label.ProductId.Should().Be(pid);
+        label.ProductVariantId.Should().BeNull();
+        label.Code.Should().Be("Buz");
+        card.ProductLevelQuantity.Should().Be(6);
+        card.HasProductLevelQuantity.Should().BeTrue();
+        card.Variants.Should().BeEmpty();
     }
 
     [Fact]

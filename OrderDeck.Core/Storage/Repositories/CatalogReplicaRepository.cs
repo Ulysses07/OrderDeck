@@ -1,4 +1,6 @@
+using System.Data;
 using Dapper;
+using Microsoft.Data.Sqlite;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Shared.Text;
 
@@ -14,6 +16,50 @@ public sealed class CatalogReplicaRepository
 
     public CatalogReplicaRepository(IDbConnectionFactory factory) => _factory = factory;
 
+    // Kartın çözümü ve nesilleri aynı SQLite görüntüsünden okunur. WAL'da okuma
+    // yazarı bekletmez. Son onay ise etiketin zaten aldığı yazma kilidiyle okunur.
+    internal T ReadSnapshot<T>(Func<IDbTransaction, T> read)
+    {
+        using var conn = _factory.Open();
+        using var tx = ((SqliteConnection)conn).BeginTransaction(deferred: true);
+        return read(tx);
+    }
+
+    internal static IReadOnlyDictionary<string, long> Generations(IDbTransaction tx, IEnumerable<string> targets) =>
+        tx.Connection!.Query<(string Target, long Generation)>(
+            "SELECT Target, Generation FROM CatalogSaleGeneration WHERE Target IN @targets",
+            new { targets }, tx).ToDictionary(row => row.Target, row => row.Generation);
+
+    internal static string SaleScope(string productId, string? sellerValue) =>
+        productId + ":" + SearchNormalizer.Normalize(sellerValue);
+
+    // Çözümleyici satıcı eksenine göre süzer. Başka renge eklenen satırlar
+    // bu rengin seçenek sırasını veya barkodun seçtiği ilk kodu değiştirmez.
+    private const string SaleFacts = """
+        WITH Options AS (
+            SELECT v.*, sale_scope(v.ProductId, CASE WHEN p.Axis1Role = 1 THEN v.Axis1Value
+                                                     WHEN p.Axis2Role = 1 THEN v.Axis2Value END) AS Scope
+            FROM CatalogVariant v JOIN CatalogProduct p ON p.Id = v.ProductId
+            WHERE v.IsActive = 1
+        ), Codes AS (
+            SELECT sale_scope(ProductId, SellerAxisValue) AS Scope, Code, SortOrder
+            FROM CatalogBroadcastCode
+        )
+        SELECT 'code:' || CodeNormalized AS Target, json_array(ProductId, Code, SellerAxisValue) AS Value
+        FROM CatalogBroadcastCode
+        UNION ALL SELECT 'codes:' || Scope, first_value(Code) OVER (PARTITION BY Scope ORDER BY SortOrder, Code)
+        FROM Codes
+        UNION ALL SELECT 'product:' || Id, json_array(Axis1Role, Axis1Name, Axis2Role, Axis2Name, DefaultPrice)
+        FROM CatalogProduct
+        UNION ALL SELECT 'barcode:' || Barcode, json_array(ProductId, Id, Axis1Value, Axis2Value)
+        FROM CatalogVariant WHERE IsActive = 1 AND Barcode IS NOT NULL
+        UNION ALL SELECT 'variant:' || Id, json_array(ProductId, Axis1Value, Axis2Value)
+        FROM CatalogVariant WHERE IsActive = 1
+        UNION ALL SELECT 'options:' || Scope, json_array(Id, Axis1Value, Axis2Value,
+            row_number() OVER (PARTITION BY Scope ORDER BY SortOrder))
+        FROM Options
+        """;
+
     /// <summary>
     /// Replikayı baştan yazar. <b>Kısmi çağrılmamalı</b>: çağıran, sunucudan
     /// gelen TAM anlık görüntüyü elinde topladıktan sonra bir kez çağırır.
@@ -25,9 +71,21 @@ public sealed class CatalogReplicaRepository
         IReadOnlyList<CatalogVariant> variants,
         IReadOnlyList<CatalogCategory> categories,
         IReadOnlyList<CatalogBroadcastCode> broadcastCodes)
+        => TryReplace(products, variants, categories, broadcastCodes, () => true);
+
+    /// <summary>Son denetim yalnız bellekteki lisans seçimini okur. Değişmişse
+    /// eski turun verisi ve satış nesilleri birlikte geri alınır.</summary>
+    public bool TryReplace(
+        IReadOnlyList<CatalogProduct> products,
+        IReadOnlyList<CatalogVariant> variants,
+        IReadOnlyList<CatalogCategory> categories,
+        IReadOnlyList<CatalogBroadcastCode> broadcastCodes,
+        Func<bool> canCommit)
     {
         using var conn = _factory.Open();
+        ((SqliteConnection)conn).CreateFunction<string, string?, string>("sale_scope", SaleScope, isDeterministic: true);
         using var tx = conn.BeginTransaction();
+        conn.Execute($"CREATE TEMP TABLE PreviousSaleFacts AS {SaleFacts}", transaction: tx);
 
         // Silme sırası önemsiz (FK yok — replikada bütünlüğü sunucu garanti
         // ediyor, yerel cascade kurmak yanlış güven verirdi), ama hepsi AYNI
@@ -95,7 +153,20 @@ public sealed class CatalogReplicaRepository
                 """,
                 broadcastCodes, tx);
 
+        // DELETE + INSERT her turda çalışır. Yalnız gerçekten eklenen, silinen veya
+        // değişen hedefler ilerler. Geri alındığında nesil de replikayla geri alınır.
+        conn.Execute($"""
+            WITH CurrentFacts AS ({SaleFacts}),
+                 Removed AS (SELECT * FROM PreviousSaleFacts EXCEPT SELECT * FROM CurrentFacts),
+                 Added AS (SELECT * FROM CurrentFacts EXCEPT SELECT * FROM PreviousSaleFacts)
+            INSERT INTO CatalogSaleGeneration (Target, Generation)
+            SELECT Target, 1 FROM (SELECT Target FROM Removed UNION SELECT Target FROM Added) WHERE true
+            ON CONFLICT(Target) DO UPDATE SET Generation = Generation + 1;
+            DROP TABLE PreviousSaleFacts;
+            """, transaction: tx);
+        if (!canCommit()) return false;
         tx.Commit();
+        return true;
     }
 
     /// <summary>
@@ -131,20 +202,20 @@ public sealed class CatalogReplicaRepository
     /// (= en yeni) kodu verir; <c>ProductId</c> ikincil anahtarı sırayı
     /// deterministik yapar.
     /// </summary>
-    public CatalogBroadcastCode? FindBroadcastCode(string? code)
+    public CatalogBroadcastCode? FindBroadcastCode(string? code, IDbTransaction? tx = null)
     {
         var needle = SearchNormalizer.Normalize(code);
         if (needle.Length == 0) return null;
 
-        using var conn = _factory.Open();
-        return conn.Query<BroadcastCodeRow>(
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<BroadcastCodeRow>(
             """
             SELECT ProductId, SellerAxisValue, Code, CodeNormalized, CreatedAt, SortOrder
             FROM CatalogBroadcastCode
             WHERE CodeNormalized = @needle
             ORDER BY SortOrder, ProductId LIMIT 1
             """,
-            new { needle })
+            new { needle }, tx)
             .Select(r => new CatalogBroadcastCode(
                 r.ProductId, r.SellerAxisValue, r.Code, r.CodeNormalized,
                 r.CreatedAt, r.SortOrder))
@@ -152,26 +223,26 @@ public sealed class CatalogReplicaRepository
     }
 
     /// <summary>Yayın kodundan gelen kimlikle ürünü çeker.</summary>
-    public CatalogProduct? GetProductById(string productId)
+    public CatalogProduct? GetProductById(string productId, IDbTransaction? tx = null)
     {
-        using var conn = _factory.Open();
-        return conn.Query<ProductRow>(
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<ProductRow>(
             $"SELECT {ProductColumns} FROM CatalogProduct WHERE Id = @productId LIMIT 1",
-            new { productId })
+            new { productId }, tx)
             .Select(Map).FirstOrDefault();
     }
 
-    public IReadOnlyList<CatalogVariant> GetVariants(string productId)
+    public IReadOnlyList<CatalogVariant> GetVariants(string productId, IDbTransaction? tx = null)
     {
-        using var conn = _factory.Open();
-        return conn.Query<VariantRow>(
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<VariantRow>(
             """
             SELECT Id, ProductId, Axis1Value, Axis2Value, Barcode, IsActive, SortOrder
             FROM CatalogVariant
             WHERE ProductId = @productId
             ORDER BY SortOrder
             """,
-            new { productId })
+            new { productId }, tx)
             .Select(r => new CatalogVariant(
                 r.Id, r.ProductId, r.Axis1Value, r.Axis2Value,
                 r.Barcode, r.IsActive == 1, r.SortOrder))
@@ -204,20 +275,20 @@ public sealed class CatalogReplicaRepository
     /// gerektirir (sessizce "bulunamadı" demek operatörü etiketin bozuk
     /// olduğuna inandırırdı).</para>
     /// </summary>
-    public CatalogVariant? FindVariantByBarcode(string? barcode)
+    public CatalogVariant? FindVariantByBarcode(string? barcode, IDbTransaction? tx = null)
     {
         var needle = (barcode ?? string.Empty).Trim();
         if (needle.Length == 0) return null;
 
-        using var conn = _factory.Open();
-        return conn.Query<VariantRow>(
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<VariantRow>(
             """
             SELECT Id, ProductId, Axis1Value, Axis2Value, Barcode, IsActive, SortOrder
             FROM CatalogVariant
             WHERE Barcode = @needle
             ORDER BY Id LIMIT 1
             """,
-            new { needle })
+            new { needle }, tx)
             .Select(r => new CatalogVariant(
                 r.Id, r.ProductId, r.Axis1Value, r.Axis2Value,
                 r.Barcode, r.IsActive == 1, r.SortOrder))
@@ -247,17 +318,17 @@ public sealed class CatalogReplicaRepository
     /// buraya da iniyor. Sıralama sayesinde ilk satır GÜNCEL olan; "eksensiz
     /// ürün = tek kod" diye düşünen çağıran yanılır.</para>
     /// </summary>
-    public IReadOnlyList<CatalogBroadcastCode> GetBroadcastCodes(string productId)
+    public IReadOnlyList<CatalogBroadcastCode> GetBroadcastCodes(string productId, IDbTransaction? tx = null)
     {
-        using var conn = _factory.Open();
-        return conn.Query<BroadcastCodeRow>(
+        using var conn = tx is null ? _factory.Open() : null;
+        return (tx?.Connection ?? conn!).Query<BroadcastCodeRow>(
             """
             SELECT ProductId, SellerAxisValue, Code, CodeNormalized, CreatedAt, SortOrder
             FROM CatalogBroadcastCode
             WHERE ProductId = @productId
             ORDER BY SortOrder, Code
             """,
-            new { productId })
+            new { productId }, tx)
             .Select(r => new CatalogBroadcastCode(
                 r.ProductId, r.SellerAxisValue, r.Code, r.CodeNormalized,
                 r.CreatedAt, r.SortOrder))

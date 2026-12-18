@@ -38,6 +38,7 @@ public sealed class SalesCommandScope
         IReadOnlyList<SalesCommandExpected> expected)
     {
         _db = db;
+        BackupProducts = new BackupProductLink(db);
         _shipmentAmounts = shipmentAmounts;
         _releaser = releaser;
         LicenseId = licenseId;
@@ -50,6 +51,8 @@ public sealed class SalesCommandScope
 
     /// <summary>Komutu gönderen kopya.</summary>
     public Guid ReplicaId { get; }
+
+    internal BackupProductLink BackupProducts { get; }
 
     /// <summary>Komutun sunucu anı: yazılan her zaman alanı ve birim damgası bu (istemci saati hiçbir yerde yok, §2).</summary>
     public DateTimeOffset Now { get; }

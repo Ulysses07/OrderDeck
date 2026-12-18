@@ -6,6 +6,7 @@ using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Push;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.Shared.Sales;
 using Microsoft.AspNetCore.Authorization;
@@ -648,6 +649,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         // varlıklar). Defter paketten değil bunlardan beslenir: yazılmayan bir
         // alan deftere bayat durum taşımasın (spec 2026-10-13 §4.2, M4).
         var rows = new List<Order>(orders.Count);
+        var backupCandidates = new List<Order>();
+        var inserted = new List<Order>();
         var merges = new Dictionary<Guid, OrderMergeResult>();
         var rejectedInserts = new HashSet<Guid>();
         var k5ExceptionAccepted = 0;
@@ -666,8 +669,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 // - K1: oluşum alanları (SessionId, MessageText, Code,
                 //   IsShippingFee, IsBackupPromoted, ProductId,
                 //   ProductVariantId; CustomerId ve görünen ad zaten
-                //   yazılmıyordu) yalnız eklemede yazılır. Katalog bilmeyen
-                //   istemcinin ProductId'yi NULL'laması böyle kapanır.
+                //   yazılmıyordu) yalnız eklemede yazılır. Tek istisna, yedeğin
+                //   boş ürün bağının doğrulanmış asıldan tamamlanmasıdır.
                 // - K2: komutun damgaladığı fiyat, iptal ve yedeği v1 yazamaz;
                 //   v2 yalnız satırın güncel sürümünü gördüyse (baseVersion =
                 //   Version) yazar, damga kalır. Damgasız birimde bugünkü
@@ -707,8 +710,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                         && linked.Status == ShipmentStatus.Shipped,
                 };
                 var shipmentBefore = current.ShipmentId;
+                var wasTentative = current.IsTentativeBackup;
                 var merge = OrderUnitMerge.Merge(current.ToServerRow(), PushOf(item), mergeContext);
                 current.ApplyUnits(merge.Merged);
+                if (wasTentative && !current.IsTentativeBackup) backupCandidates.Add(current);
                 merges[item.Id] = merge;
                 if (modeOn)
                 {
@@ -775,6 +780,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                     OrderTextScrub.Apply(order, now);
                 _db.Orders.Add(order);
                 rows.Add(order);
+                if (!order.IsBackupPromoted) inserted.Add(order);
+                else if (v2) backupCandidates.Add(order);
                 // Sadece basılmış (printed), iptal değil, kargo ücreti değil,
                 // backup değil order'ları gerçek satış olarak say. Chat akışı
                 // üst limit basma operasyonu — sayım yeterli, push'ı spam'lemez.
@@ -802,53 +809,29 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             ? await _shipmentAmounts.DeriveShippedInWindowAsync(licenseId, shipments, windowLinks, caller, rows, now, ct)
             : Array.Empty<Guid>();
 
-        // Katalog bilmeyen istemcinin paketi deftere HİÇ girmez: siparişler her
-        // zamanki gibi kaydediliyor, yalnız mutabakat atlanıyor. Ayrım şart,
-        // çünkü mutabakat "gönderilmeyen anahtar = artık geçersiz" varsayıyor
-        // ve bu varsayım yalnız katalog bilen istemci için doğru.
-        if (req.CatalogAware)
-        {
-            // Defter, siparişlerle AYNI SaveChanges'te yazılır: "sipariş kaydedildi
-            // ama stok düşmedi" ara durumu hiç oluşmasın.
-            //
-            // Defter satırlarının damgası WPF çekme imlecinin sütunu (CreatedAt), bu
-            // yüzden yukarıdaki `now` yerine burada TAZE okunuyor: okuma ile commit
-            // arasındaki pencere ne kadar darsa imlecin gerisine düşme riski o kadar
-            // küçülür. Asıl güvence yine de çekme ucundaki kararlılık ufku; bu sadece
-            // ikinci katman. Sipariş alanları `now`'u kullanmaya devam ediyor —
-            // onların damgası imleç sütunu değil.
-            var ledgerNow = DateTimeOffset.UtcNow;
-
-            // Birleştirilmiş satırdan (spec §4.2): güncellemede yazılmayan ürün
-            // bağı, yok sayılan iptal ya da yedek deftere paketteki hâliyle
-            // girseydi defter satırın gerçek durumundan ayrışır, satışı geri
-            // sarardı.
-            await _ledger.ApplyAsync(
-                licenseId,
-                rows.Select(o => new Services.Stock.LedgerOrderInput(
-                    new Services.Stock.LedgerOrderState(
-                        o.Id,
-                        o.ProductId,
-                        o.ProductVariantId,
-                        o.IsShippingFee,
-                        o.CancelledAt is not null,
-                        o.IsTentativeBackup),
-                    o.AddedAt,
-                    o.CancelledAt)).ToList(),
-                ledgerNow,
-                ct);
-        }
-
         try
         {
+            // Katalog bilmeyen istemcinin paketi deftere girmez. Eksik anahtar, daha önce
+            // yazılmış bir satışı geri sarmamalı. Yayın kilidi ortak yazıma kadar tutulur.
+            await using var transaction = req.CatalogAware && _db.Database.IsRelational()
+                ? await _db.Database.BeginTransactionAsync(ct)
+                : null;
+            if (req.CatalogAware)
+            {
+                var (filled, batch) = await new BackupProductLink(_db).PrepareAsync(
+                    _ledger, licenseId, rows, backupCandidates, inserted, ct);
+                BackupProductLink.StampAdditional(filled, merges.Keys);
+                // Mutabakat birleşik durumdan yapılır. CreatedAt çekme imleci olduğundan saati taze oku.
+                await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(rows, filled), DateTimeOffset.UtcNow, ct);
+            }
             await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException
+            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale })
         {
-            // Bu paketteki bir sipariş, biz okuduktan sonra başka bir istek
-            // tarafından yazılmış (istemci zaman aşımı sanıp aynı partiyi
-            // yeniden yollamış olabilir). Jeton yazmayı durdurdu ve İŞLEM
-            // TÜMÜYLE geri sarıldı — yarım uygulanmış paket yok.
+            // Yayın kilidi alınamadı ya da bir sipariş biz okuduktan sonra değişti.
+            // İşlem tümüyle geri sarıldı, yarım uygulanmış paket yok.
             //
             // Kaybedene "tamam" demek en tehlikeli cevap olurdu: hem stok
             // hareketi yazılmadı hem de WPF satırları senkronlandı diye

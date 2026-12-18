@@ -1,6 +1,9 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using Xunit;
@@ -29,6 +32,44 @@ public class StockModelTests
         var prop = Model().FindEntityType(typeof(StockMovement))!
             .FindProperty(nameof(StockMovement.Note))!;
         prop.GetMaxLength().Should().Be(CatalogLimits.MovementNote);
+    }
+
+    [Fact]
+    public void GirisKimligi_LisanstaYalnizDoluysaTekil()
+    {
+        var movement = Model().FindEntityType(typeof(StockMovement))!;
+        var request = movement.FindProperty("RequestId");
+        request.Should().NotBeNull();
+        request!.ClrType.Should().Be(typeof(Guid?));
+        request.IsNullable.Should().BeTrue();
+        var index = movement.GetIndexes().Should().ContainSingle(i =>
+            i.Properties.Count == 2 && i.Properties[0].Name == nameof(StockMovement.LicenseId)
+            && i.Properties[1] == request).Which;
+        index.IsUnique.Should().BeTrue();
+        index.GetFilter().Should().Be("[RequestId] IS NOT NULL");
+    }
+
+    [Fact]
+    public void GirisGocu_OperatorRefreshUzerineYalnizSutunVeIndeksEkler()
+    {
+        using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseSqlServer().Options);
+        var assembly = db.GetService<IMigrationsAssembly>();
+        var ids = assembly.Migrations.Keys.ToList();
+        var id = ids.Should().ContainSingle(m => m.EndsWith("_StockEntryRequestId")).Which;
+        ids[ids.IndexOf(id) - 1].Should().EndWith("_OperatorRefresh");
+        var up = assembly.CreateMigration(assembly.Migrations[id], db.Database.ProviderName!).UpOperations;
+        up.Should().HaveCount(2);
+        var column = up[0].Should().BeOfType<AddColumnOperation>().Which;
+        (column.Table, column.Name, column.ClrType, column.IsNullable)
+            .Should().Be(("StockMovements", "RequestId", typeof(Guid), true));
+        column.DefaultValue.Should().BeNull();
+        column.DefaultValueSql.Should().BeNull();
+        var index = up[1].Should().BeOfType<CreateIndexOperation>().Which;
+        index.Table.Should().Be("StockMovements");
+        index.Columns.Should().Equal("LicenseId", "RequestId");
+        index.IsUnique.Should().BeTrue();
+        index.Filter.Should().Be("[RequestId] IS NOT NULL");
     }
 
     [Fact]

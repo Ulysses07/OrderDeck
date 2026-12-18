@@ -31,6 +31,9 @@ public static class TenantClaims
     /// Ad bilerek "role" değil — JWT handler "role"ü ClaimTypes.Role'e eşliyor.</summary>
     public const string OperatorRole = "oprole";
 
+    /// <summary>Yalnız istek sırasında doğrulanan lisans. JWT'den kabul edilmez.</summary>
+    internal const string ValidatedOperatorLicenseId = "validated_operator_license_id";
+
     /// <summary>Shopper parolası değiştiğinde artırılan access-token sürümü.</summary>
     public const string ShopperAuthVersion = "shopper_auth_version";
 

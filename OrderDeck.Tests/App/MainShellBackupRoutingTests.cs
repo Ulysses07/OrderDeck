@@ -28,18 +28,21 @@ public sealed class MainShellBackupRoutingTests
         }
     }
 
-    private static Shell Build()
+    private static Shell Build(bool licensed = true)
     {
         SalesEditTestBed? bed = null;
-        var h = MainShellTestHarness.Build(labelEditor: (db, labels) => (bed = new SalesEditTestBed(db, labels)).Router);
+        var h = MainShellTestHarness.Build(licensed: licensed,
+            labelEditor: (db, labels, stock) => (bed = new SalesEditTestBed(db, labels, stock)).Router);
         return new Shell { H = h, Bed = bed! };
     }
 
     /// <summary>Devredilmiş yayının basılmamış etiketi kuyrukta (§5.5 kalıntı kuyruk): sunucuda ve yerelde, yayını
     /// <c>server</c>.</summary>
-    private static async Task<(Guid Session, Guid Parent, LabelViewModel Row)> ReleasedParentAsync(Shell s)
+    private static async Task<(Guid Session, Guid Parent, LabelViewModel Row)> ReleasedParentAsync(
+        Shell s, Guid? productId = null, Guid? productVariantId = null)
     {
-        var (session, _, order) = await s.Bed.RemoteLabelAsync(150m, printed: false);
+        var (session, _, order) = await s.Bed.RemoteLabelAsync(150m, printed: false,
+            productId: productId, productVariantId: productVariantId);
         var row = new LabelViewModel(s.Bed.LabelRepo.GetById(N(order))!, isCustomerBlacklisted: false);
         s.H.Vm.PrintQueue.Add(row);
         return (session, order, row);
@@ -86,7 +89,8 @@ public sealed class MainShellBackupRoutingTests
         backup.Id.Should().Be(N(newId));
         backup.Label.ParentLabelId.Should().Be(N(parent));
         backup.Label.SessionId.Should().Be(N(session));
-        backup.Label.ProductId.Should().BeNull("add-backup ürün kopyalamaz (§12)");
+        backup.Label.ProductId.Should().BeNull("asıl siparişin ürün bağı yok");
+        backup.Label.ProductVariantId.Should().BeNull();
         row.BackupCount.Should().Be(1);
         s.Bed.Local(newId).SyncedAt.Should().NotBeNull("yanıtın satırı onaylı yazıldı: gönderim kuyruğuna girmez");
         s.Bed.Local(newId).ServerVersion.Should().Be(1);
@@ -97,6 +101,49 @@ public sealed class MainShellBackupRoutingTests
 
     private static bool Absent(System.Text.Json.JsonElement payload, string name) =>
         !payload.TryGetProperty(name, out var value) || value.ValueKind == System.Text.Json.JsonValueKind.Null;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UzakYedek_BagSunucudanIner(bool loseResponse)
+    {
+        // Satış komutunun lisansını SalesEditTestBed sağlar. Kabuk için diske lisans yazmak gerekmez.
+        using var s = Build(licensed: false);
+        s.Bed.ModeOn();
+        var productId = Guid.NewGuid();
+        var productVariantId = Guid.NewGuid();
+        var (_, parent, row) = await ReleasedParentAsync(s, productId, productVariantId);
+        if (loseResponse) s.Bed.Server.LoseNextResponse(FakeSalesServer.Commands);
+
+        Assign(s, row, $"yedek-{Guid.NewGuid():N}");
+        await s.H.Vm.BackupAssignment;
+
+        var call = s.Bed.Server.CommandCalls.Should().ContainSingle().Subject.Command;
+        call.Kind.Should().Be("add-backup");
+        var payload = call.Payload!.Value;
+        payload.GetProperty("parentOrderId").GetGuid().Should().Be(parent);
+        payload.TryGetProperty("productId", out _).Should().BeFalse();
+        payload.TryGetProperty("productVariantId", out _).Should().BeFalse();
+        var newId = payload.GetProperty("newOrderId").GetGuid();
+
+        if (loseResponse)
+        {
+            s.H.Vm.CanRetryBackup.Should().BeTrue();
+            await s.H.Vm.RetryBackupCommand.ExecuteAsync(null);
+            var calls = s.Bed.Server.CommandCalls;
+            calls.Should().HaveCount(2);
+            calls[1].Command.CommandId.Should().Be(call.CommandId);
+            calls[1].Command.Payload!.Value.GetProperty("newOrderId").GetGuid().Should().Be(newId);
+            s.Bed.Server.CommandLog(call.CommandId!.Value)!.Applications.Should().Be(1);
+        }
+
+        var response = s.Bed.Server.LastCommandResponse!.Orders.Should().ContainSingle().Which;
+        response.Should().BeEquivalentTo(new { Id = newId, ProductId = productId, ProductVariantId = productVariantId });
+        var expected = new { Id = N(newId), ProductId = N(productId), ProductVariantId = N(productVariantId) };
+        s.Bed.LabelRepo.GetById(N(newId)).Should().BeEquivalentTo(expected);
+        var backup = s.H.Vm.PrintQueue.Should().ContainSingle(r => r.Label.IsTentativeBackup).Which;
+        backup.Label.Should().BeEquivalentTo(expected);
+    }
 
     [Fact]
     public async Task Akis_gecikmisken_yedek_ebeveynin_sunucudaki_guncel_fiyatini_alir()

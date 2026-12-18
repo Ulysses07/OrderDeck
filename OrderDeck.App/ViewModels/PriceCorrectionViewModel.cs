@@ -205,13 +205,15 @@ public sealed partial class PriceCorrectionViewModel : ObservableObject
     public static PriceCorrectionViewModel ForCode(
         LabelService labels, CorrectedPaymentRequests? payments, string sessionId, string code, DateTime streamDate,
         Func<IReadOnlySet<string>?> inFlight, Action<PriceCorrectionResult> applied,
-        Func<IReadOnlyList<string>, Task<string?>> reprint, bool cloudApiEnabled)
+        Func<IReadOnlyList<string>, Task<string?>> reprint, bool cloudApiEnabled, CodePriceApproval? approval = null)
         => new(labels, payments, sessionId, () => new[] { labels.PlanCodeCorrection(sessionId, code) },
             new HashSet<string>(StringComparer.Ordinal), streamDate, inFlight, applied,
-            reprint, cloudApiEnabled, editor: null, liveStream: true);
+            reprint, cloudApiEnabled, editor: null, liveStream: true) { CodeApproval = approval };
 
     /// <summary>Çekmeceyi (ya da FİYAT kutusunun altındaki satır içi sonucu) kapatır; testte boş.</summary>
     public Action? Close { get; set; }
+
+    private CodePriceApproval? CodeApproval { get; init; }
 
     /// <summary>Yeniden baskı ya da toplu gönderim BİTTİ; argümanlar o işin sonucu ("Fiyat düzeltmesi: …" —
     /// baskı hatası, "elle bakılmalı" ve "WhatsApp'ta doğrulanmalı" adları) ve sonucun operatöre iş bırakıp
@@ -461,7 +463,7 @@ public sealed partial class PriceCorrectionViewModel : ObservableObject
             outcome = await _editor.CorrectCodePricesAsync(
                 new SalesCodePriceRequest(_sessionId, chosen, _selection, ids, newPrice, paidFromBalance),
                 local => CorrectPricesSeam?.Invoke(local, newPrice)
-                         ?? _labels.CorrectPrices(local, newPrice, paidFromBalance));
+                         ?? _labels.CorrectPrices(local, newPrice, paidFromBalance, CodeApproval));
         }
         catch (PriceCorrectionConflictException ex)
         {
