@@ -104,7 +104,8 @@ public sealed class PanelPaymentScopeRelationalTests(SqlServerContainerFixture s
             .Select(o => new { o.LicenseId, o.SectionMask }).SingleAsync());
         binding.LicenseId.Should().Be(l1);
         binding.SectionMask.Should().Be((int)PanelSection.Payments);
-        (await SectionsEnabledAtAsync(factory, l1)).Should().NotBeNull("açık seçimli davet bağlı lisansı açar");
+        var l1OpenedAt = await SectionsEnabledAtAsync(factory, l1);
+        l1OpenedAt.Should().NotBeNull("açık seçimli davet bağlı lisansı açar");
         (await SectionsEnabledAtAsync(factory, l2)).Should().BeNull("L2 dekontunu işlemek sürüm kararını L2'ye taşımaz");
 
         var initial = await SnapshotAsync(connection);
@@ -217,6 +218,11 @@ public sealed class PanelPaymentScopeRelationalTests(SqlServerContainerFixture s
         // Baştan sona: L1'de hiçbir satır değişmedi; değişenler yalnız üç L2 dekontu, iki etiket ve bir olay.
         Changes(initial, state).Should().OnlyContain(c => c.LicenseId == l2.ToString(), "L1'de ve yabancı hesapta değişiklik yok");
         Changes(initial, state).Should().HaveCount(6);
+
+        // Licenses anlık görüntüde yok: L2 dekontlarının onay ve reddi L2'nin kutucuklarını açmadı, L1'in açılışı
+        // da değişmedi (sürüm kararı elemanın bağlı lisansında kalır).
+        (await SectionsEnabledAtAsync(factory, l2)).Should().BeNull("L2 dekontunu işlemek sürüm kararını L2'ye taşımaz");
+        (await SectionsEnabledAtAsync(factory, l1)).Should().Be(l1OpenedAt);
     }
 
     // ---- HTTP ----
