@@ -88,18 +88,21 @@ public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorP
     /// <summary>
     /// Y08: son kullanılabilir bölümü kapanan eleman aynı jetonla Ekip'i, profili ve cihaz kaydını kaybeder; oturumu
     /// sürer. Erişim okuması boş diziyle 200, yenileme çalışır, yeni jetonla da liste kapalı kalır, çıkış başarılı.
-    /// Y09 öncesinde son izin ikinci bağlamdan (doğrudan kayıt) kaldırılır.
+    /// Son izin ya ikinci bağlamdan (doğrudan kayıt) ya da Y09'un gerçek sahip isteğiyle (PUT) kaldırılır.
     /// </summary>
-    [Fact]
-    public async Task SonKutu_EkipVeProfilKapali_OturumAcik()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SonKutu_EkipVeProfilKapali_OturumAcik(bool sahipIstegi)
     {
         var (owner, _) = await OwnerAsync();
         var email = $"staff-{Guid.NewGuid():N}@example.test";
         var secret = $"pw-{Guid.NewGuid():N}";
         var memberName = $"uye-{Guid.NewGuid():N}";
-        (await owner.PostAsJsonAsync("/api/panel/operators",
-                new { email, password = secret, name = memberName, permissions = new[] { "orders" } }))
-            .StatusCode.Should().Be(HttpStatusCode.Created);
+        var invited = await owner.PostAsJsonAsync("/api/panel/operators",
+            new { email, password = secret, name = memberName, permissions = new[] { "orders" } });
+        invited.StatusCode.Should().Be(HttpStatusCode.Created);
+        var memberId = (await invited.Content.ReadFromJsonAsync<InvitedBody>())!.Id;
         var other = $"diger-{Guid.NewGuid():N}@example.test";
         (await owner.PostAsJsonAsync("/api/panel/operators",
                 new { email = other, password = $"pw-{Guid.NewGuid():N}", name = "Diğer", permissions = new[] { "payments" } }))
@@ -112,9 +115,18 @@ public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorP
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
         (await client.GetAsync("/api/panel/operators")).StatusCode.Should().Be(HttpStatusCode.OK, "ilk Ekip okuması");
 
-        // İkinci bağlam: son izin kalkar.
-        using (var scope = _factory.Services.CreateScope())
+        if (sahipIstegi)
         {
+            // Sahip son kutuyu Ekip'ten kaldırır: açılışta okuduğu seçim beklenen dizi olarak gider.
+            var put = await owner.PutAsJsonAsync($"/api/panel/operators/{memberId}/permissions",
+                new { permissions = Array.Empty<string>(), expectedPermissions = new[] { "orders" } });
+            put.StatusCode.Should().Be(HttpStatusCode.OK, await put.Content.ReadAsStringAsync());
+            (await put.Content.ReadFromJsonAsync<AccessBody>())!.Permissions.Should().BeEmpty();
+        }
+        else
+        {
+            // İkinci bağlam: son izin kalkar.
+            using var scope = _factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
             var row = await db.OperatorUsers.SingleAsync(o => o.Email == email);
             row.SectionMask = 0;
@@ -155,6 +167,7 @@ public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorP
 
     private sealed record OperatorSession(string Token, string RefreshToken);
     private sealed record AccessBody(string[] Permissions);
+    private sealed record InvitedBody(Guid Id);
 
     [Fact]
     public async Task Silinmis_yayicinin_hala_gecerli_jetonu_bilgi_yazamaz()

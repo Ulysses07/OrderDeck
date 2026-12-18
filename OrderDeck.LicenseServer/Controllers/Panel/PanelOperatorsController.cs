@@ -62,6 +62,16 @@ public sealed class PanelOperatorsController : ControllerBase
     public sealed record TeamMemberDto(Guid Id, string Name, string Email, DateTimeOffset? LastLoginAt);
 
     /// <summary>
+    /// Seçim kaydı. <see cref="Permissions"/> yeni bölüm anahtarları (<c>[]</c> geçerli), <see cref="ExpectedPermissions"/>
+    /// sahibin ekranı açarken okuduğu seçim. İkisi de zorunlu; bilinmeyen alan (rol, sayısal maske) reddedilir.
+    /// </summary>
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public sealed record SetPermissionsRequest(string[] Permissions, string[] ExpectedPermissions);
+
+    /// <summary>Eski seçimle yazan isteğin 409 başlığı; panel güncel satırı yeniden okur, üzerine yazmaz.</summary>
+    public const string PermissionsConflictTitle = "permissions-conflict";
+
+    /// <summary>
     /// Sahip, ilk etkin lisansına yeni eleman ekler. Seçilmeyen bölümler kapalıdır. Sahip bir seçim dizisi
     /// gönderdiyse (<c>[]</c> dahil) bağlı lisansın kutucukları, henüz açılmadıysa, davetle aynı veritabanı
     /// işleminde açılır; o andan itibaren lisansın elemanları güncel panel ister.
@@ -197,6 +207,84 @@ public sealed class PanelOperatorsController : ControllerBase
             o.Id, o.LicenseId, o.Email, o.Name, o.Role,
             o.CreatedAt, o.LastLoginAt, o.RevokedAt, PermissionKeys(o.SectionMask))).ToList());
     }
+
+    /// <summary>
+    /// Sahip bir elemanın bölüm seçimini kaydeder. Yalnız bu müşterinin etkin lisansına bağlı, iptal edilmemiş eleman
+    /// satırı hedeflenir; sahip hesabı bu tabloda olmadığı için hiçbir yoldan güncellenmez. Maske, beklenen (sahibin
+    /// okuduğu) seçim hâlâ satırdaysa tek koşullu güncellemeyle değişir: eski seçimle yazan sekme 409 alır, aynı
+    /// isteğin tekrarı 200 alır. Rol, yenileme oturumları ve bağlı lisans değişmez. İlk başarılı kayıt (<c>[]</c> ve
+    /// mevcut seçimi onaylama dahil) bağlı lisansın kutucuklarını, henüz açılmadıysa, aynı veritabanı işleminde açar.
+    /// </summary>
+    [HttpPut("{id:guid}/permissions")]
+    [PanelAccess(PanelAudience.OwnerOnly)]
+    public async Task<IActionResult> SetPermissions(Guid id, [FromBody] SetPermissionsRequest req, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        if (User.IsOperator())
+            return Problem(title: "owner-only",
+                detail: "Sadece sahip ekip yetkilerini değiştirebilir.", statusCode: 403);
+
+        if (req?.Permissions is null || req.ExpectedPermissions is null
+            || !PanelSections.TryParse(req.Permissions, out var requested)
+            || !PanelSections.TryParse(req.ExpectedPermissions, out var expected))
+            return Problem(title: "invalid-permissions",
+                detail: "Bölüm seçimi geçersiz.", statusCode: 400);
+
+        var customerId = User.GetTenantCustomerId();
+        var now = DateTimeOffset.UtcNow;
+        // Kimlik doğrulamasıyla (ValidateOperatorAsync) aynı kapsam: etkin, bu müşterinin lisansındaki iptalsiz eleman.
+        var target = _db.OperatorUsers.Where(o => o.Id == id && o.RevokedAt == null
+            && o.License.CustomerId == customerId && o.License.RevokedAt == null && o.License.ExpiresAt > now);
+        var expectedMask = (int)expected;
+        var requestedMask = (int)requested;
+
+        if (!_db.Database.IsRelational())
+        {
+            // InMemory: koşullu toplu güncelleme ve eşzamanlılık yok; aynı kural izlenen varlıkla uygulanır.
+            var row = await target.Include(o => o.License).SingleOrDefaultAsync(ct);
+            if (row is null) return NotFound();
+            if (PanelAccess.FromMask(row.SectionMask) != expected)
+                return PanelAccess.FromMask(row.SectionMask) == requested ? Ok(ToDto(row)) : PermissionsConflict();
+            row.SectionMask = requestedMask;
+            row.License.OperatorSectionsEnabledAt ??= now;
+            await _db.SaveChangesAsync(ct);
+            return Ok(ToDto(row));
+        }
+
+        // Maske ve lisansın açılışı tek işlemde: biri düşerse ikisi de geri alınır.
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        // Kontrol satırın kendisinde: hedef satır kilitle ve son commit'ten değerlendirilir (RCSI'da da), arada
+        // yazan diğer sekme veya silme bu güncellemeyi sıfır satıra düşürür. Null maske hiçbir bölüm açmaz, [] sayılır.
+        var changed = await target
+            .Where(o => o.SectionMask == expectedMask || (expectedMask == 0 && o.SectionMask == null))
+            .ExecuteUpdateAsync(s => s.SetProperty(o => o.SectionMask, requestedMask), ct);
+
+        var current = await target.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (changed == 0)
+        {
+            // Yarış kaybı, eski seçim, silinmiş veya yabancı satır: hiçbir şey yazılmadı, açılış denenmez.
+            if (current is null) return NotFound();
+            return PanelAccess.FromMask(current.SectionMask) == requested ? Ok(ToDto(current)) : PermissionsConflict();
+        }
+
+        // Güncellenen satır bu işlemde kilitli; okuma kendi yazımını görür.
+        if (current is null)
+            throw new InvalidOperationException("Güncellenen eleman satırı aynı işlemde okunamadı.");
+
+        // Y07 ile aynı açılış kuralı: yalnız boşken yazar, yarışta önce commit eden işlemin tarihi ezilmez.
+        await _db.Licenses
+            .Where(l => l.Id == current.LicenseId && l.OperatorSectionsEnabledAt == null)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.OperatorSectionsEnabledAt, now), ct);
+        await transaction.CommitAsync(ct);
+
+        return Ok(ToDto(current));
+    }
+
+    private ObjectResult PermissionsConflict() =>
+        Problem(title: PermissionsConflictTitle,
+            detail: "Bu elemanın yetkileri sen ekranı açtıktan sonra değişti. Güncel seçimi görüp yeniden kaydet.",
+            statusCode: 409);
 
     [HttpDelete("{id:guid}")]
     [PanelAccess(PanelAudience.OwnerOnly)]

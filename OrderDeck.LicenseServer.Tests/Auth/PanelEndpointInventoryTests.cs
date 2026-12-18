@@ -95,6 +95,7 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         new("POST", "api/panel/operators", "PanelOperatorsController.Invite", "OwnerOnly"),
         new("GET", "api/panel/operators", "PanelOperatorsController.List", "UsableSection"),
         new("DELETE", "api/panel/operators/{id:guid}", "PanelOperatorsController.Delete", "OwnerOnly"),
+        new("PUT", "api/panel/operators/{id:guid}/permissions", "PanelOperatorsController.SetPermissions", "OwnerOnly"),
 
         new("GET", "api/panel/sessions", "PanelOrdersController.ListSessions", "orders|reports"),
         new("GET", "api/panel/sessions/{sessionId:guid}/orders", "PanelOrdersController.ListOrdersBySession", "orders|reports"),
@@ -237,7 +238,7 @@ public sealed class PanelEndpointInventoryTests : IClassFixture<PanelProbeApiFac
         expected.Should().OnlyHaveUniqueItems();
         found.Except(expected).Should().BeEmpty("tabloda olmayan eylem, fiil, rota veya genişlemiş kural");
         expected.Except(found).Should().BeEmpty("tablodaki eylem uygulamada yok ya da kuralı değişmiş");
-        actual.Should().HaveCount(109, "108 mevcut eylem ve Y04 erişim okuması");
+        actual.Should().HaveCount(110, "108 mevcut eylem, Y04 erişim okuması ve Y09 seçim kaydı");
         actual.Where(r => r.Rule.Contains('|')).Select(r => (r.Verb, r.Action))
             .Should().BeEquivalentTo(SharedReads.Select(a => ("GET", a)), "yalnız beş ortak GET birden çok bölüm kabul eder");
 
