@@ -49,21 +49,40 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
         System.Xml.Linq.XDocument.Load(OperatorScopePreflight.FindRepoFile(HostsProj)).Descendants("Version")
             .ToDictionary(v => (string)v.Attribute("Include")!, v => (string)v.Attribute("Sha")!));
 
-    /// <summary>Sürüm imajına giren sunucu ağaçları (<c>OperatorAccessHosts.proj</c>'taki <c>Files</c>).</summary>
-    private static readonly string[] ServerTrees = ["OrderDeck.LicenseServer", "OrderDeck.PdfParsing", "OrderDeck.Shared"];
+    /// <summary>
+    /// Sürüm imajına giren yollar (<c>OperatorAccessHosts.proj</c>'taki <c>Files</c>): sunucu ağaçları ve Dockerfile'ın
+    /// <c>COPY . .</c> ile kullandığı kök derleme dosyaları. Paket ya da SDK sürümü değişse de fark sayılır.
+    /// </summary>
+    private static readonly string[] ImagePaths =
+    [
+        "OrderDeck.LicenseServer", "OrderDeck.PdfParsing", "OrderDeck.Shared",
+        "Directory.Build.targets", "Directory.Packages.props", "global.json",
+    ];
 
     /// <summary>
-    /// Sabitler bayatsa prova yeşil kalmasın: A'nın sunucu ağaçları HEAD'inkilerle (dağıtılacak kod), X'inkiler
-    /// <c>origin/master</c>'ınkilerle (prodda koşan, geri dönüş hedefi) birebir aynı olmalı. Fark, atlama değil
-    /// başarısızlıktır; ileti yeniden sabitleme adımını söyler. Y32 son sunucu commit'inden sonra, yayın penceresinden
-    /// önce yeniden koşulur.
+    /// Sabitler ya da derlenmiş sürümler bayatsa prova yeşil kalmasın; fark atlama değil başarısızlıktır, ileti
+    /// düzeltmeyi söyler. Önce koşacak ikili: <c>obj/Y32/{sürüm}</c> altındaki sunucu DLL'inin ürün sürümünde '+'dan
+    /// sonraki commit sabit Sha olmalı; Sha değişip derleme yinelenmediyse eski kod koşmaz. Sonra kaynak: A'nın imaj
+    /// yolları HEAD'inkilerle (dağıtılacak kod), X'inkiler <c>origin/master</c>'ınkilerle (prodda koşan, geri dönüş
+    /// hedefi) birebir aynı olmalı (<c>git rev-parse</c> dizinde ağacı, dosyada blob'u verir). Y32 son sunucu
+    /// commit'inden sonra, yayın penceresinden önce yeniden koşulur.
     /// </summary>
     private static void AssertPinsCurrent()
     {
+        foreach (var image in new[] { "A", "X" })
+        {
+            var dll = Path.Combine(Path.GetDirectoryName(Executable(image))!, "OrderDeck.LicenseServer.dll");
+            var product = FileVersionInfo.GetVersionInfo(dll).ProductVersion ?? "";
+            var plus = product.IndexOf('+');
+            (plus < 0 ? "" : product[(plus + 1)..]).Should().Be(Shas[image],
+                $"{image} ikilisi ({dll}, ürün sürümü '{product}') {HostsProj} içindeki sabit commit'ten derlenmiş " +
+                $"olmalı. Sabit değişti ama derleme yinelenmedi: {BuildCommand}");
+        }
+
         foreach (var (image, against) in new[] { ("A", "HEAD"), ("X", "origin/master") })
-            foreach (var tree in ServerTrees)
-                Git($"rev-parse {Shas[image]}:{tree}").Should().Be(Git($"rev-parse {against}:{tree}"),
-                    $"{image} ({Shas[image]}) {tree} ağacı {against} ile aynı olmalı. {image} bayat: " +
+            foreach (var path in ImagePaths)
+                Git($"rev-parse {Shas[image]}:{path}").Should().Be(Git($"rev-parse {against}:{path}"),
+                    $"{image} ({Shas[image]}) {path} {against} ile aynı olmalı. {image} bayat: " +
                     $"{HostsProj} içindeki {image} Sha'sını {against} commit'ine sabitleyin, sonra {BuildCommand}");
     }
 
