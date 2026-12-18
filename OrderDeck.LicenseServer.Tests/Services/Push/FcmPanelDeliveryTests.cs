@@ -207,7 +207,8 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
 
     /// <summary>
     /// Y31 · Geçiş provasının cihaz adımı. Sahibin eski Android uygulaması bildirimi göç öncesi (X) şemaya kaydetmiştir;
-    /// gerçek göçten sonra satır pasiftir. Sahip eski uygulamadan normal çıkış yapar, yapay DELETE yok. Lisansın
+    /// gerçek göçten sonra satır pasiftir ve lisans açılana kadar X'teki gibi her olayı alır. Sahip eski uygulamadan
+    /// normal çıkış yapar, yapay DELETE yok. Lisansın
     /// kutucukları davetle açılınca aynı cihazda başlıksız eleman 409, güncel panelde 0 ve yalnız iade seçimli eleman
     /// 403 alır; her adımdan sonra gerçek gönderici beş olayda bu adrese ileti hazırlamaz, sahibin güncel cihazı kendi
     /// bildirimini alır. Güncel sahip aynı cihazda kaydolup hesap değişiminde Y29'un gerçek kaldırmasıyla bağı bırakır;
@@ -254,6 +255,8 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         await using var factory = new DeliveryFactory(connection);
         AssertSqlServer(factory);
         (await ActiveTokensAsync(factory)).Should().BeEmpty("göç öncesi cihaz kaydı pasif kalır");
+        // Lisans açılana kadar pasif satır X'teki gibi her olayı alır: ilk dağıtım sahibin bildirimini kesmez.
+        var legacyTarget = new Target(shared.Token, null, PanelSection.All);
         string email;
         using (var scope = factory.Services.CreateScope())
             email = await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Customers.AsNoTracking()
@@ -266,13 +269,14 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
             owner.DefaultRequestHeaders.Authorization =
                 new AuthenticationHeaderValue("Bearer", doc.RootElement.GetProperty("token").GetString());
         }
-        await ExpectDeliveryAsync(factory, customerId, licenseId, [], "göçten hemen sonra");
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [legacyTarget], "göçten hemen sonra, açılış öncesi");
 
         // Sahibin güncel uygulamalı diğer cihazı; eski uygulamadan normal çıkış hiçbir istek göndermez.
         var other = NewInstall();
         await ExpectNoContentAsync(PostAsync(owner, other, Guid.NewGuid()), "sahibin güncel cihazı");
         var otherTarget = new Target(other.Token, null, PanelSection.All);
-        await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "eski uygulamadan çıkıştan sonra");
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget, legacyTarget],
+            "eski uygulamadan çıkıştan sonra, açılış öncesi (X'te de alırdı)");
 
         // Kutucuklar davetle açılır.
         var payments = await InviteAsync(owner, ["payments"]);

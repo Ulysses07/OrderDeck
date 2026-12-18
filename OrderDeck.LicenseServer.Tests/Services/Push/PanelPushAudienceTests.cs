@@ -35,11 +35,12 @@ public sealed class PanelPushAudienceTests(SqlServerContainerFixture sql)
         db.Database.IsSqlServer().Should().BeTrue();
         var now = DateTimeOffset.UtcNow;
 
-        var l1 = AddLicense(db, customerId, now.AddDays(30));
+        // Kutucukları açılmış iki hesap: pasif satırın X geçişi (AcilmamisHesap_...) burada kapalıdır.
+        var l1 = AddLicense(db, customerId, now.AddDays(30), openedAt: now.AddDays(-1));
         var l2 = AddLicense(db, customerId, now.AddDays(30));
         var expired = AddLicense(db, customerId, now.AddMinutes(-1));
         var revokedLicense = AddLicense(db, customerId, now.AddDays(30), revokedAt: now.AddDays(-1));
-        var foreignLicense = AddLicense(db, foreignId, now.AddDays(30));
+        var foreignLicense = AddLicense(db, foreignId, now.AddDays(30), openedAt: now.AddDays(-1));
 
         var expected = new Dictionary<string, string>();   // adres → ad; yardımcılar adı döndürür
         var devices = new List<PushDevice>();
@@ -132,17 +133,92 @@ public sealed class PanelPushAudienceTests(SqlServerContainerFixture sql)
             .Select(t => expected[t]).Should().BeEquivalentTo(["yabanci-sahip"]);
     }
 
+    /// <summary>
+    /// İlk dağıtım bildirimi kesmez. Göç bütün eski satırları pasif bırakır ve bağ göndermeyen eski Android
+    /// uygulamasının kaydı da pasif yazılır. Hesabın hiçbir lisansında kutucuklar açılmamışken
+    /// (<c>OperatorSectionsEnabledAt</c> boş) pasif satır X'teki gibi her olayı alır, sahip cihazı gibi. Etkin eleman
+    /// cihazı yine bölümüyle seçilir. Hesabın herhangi bir lisansı açılınca pasif satır hiçbir olayda seçilmez. Başka
+    /// hesabın açılışı bu hesabı, bu hesabın açılmamışlığı başka hesabı etkilemez.
+    /// </summary>
+    [Fact]
+    public async Task AcilmamisHesap_PasifSatirXGibiAlir_AcilincaKesilir()
+    {
+        await using var factory = new RelationalApiFactory(await sql.CreateDatabaseAsync());
+        var (_, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var (_, openedId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Database.IsSqlServer().Should().BeTrue();
+        var now = DateTimeOffset.UtcNow;
+
+        var l1 = AddLicense(db, customerId, now.AddDays(30));
+        var l2 = AddLicense(db, customerId, now.AddDays(30));
+        var openedLicense = AddLicense(db, openedId, now.AddDays(30), openedAt: now.AddDays(-1));
+
+        var names = new Dictionary<string, string>();
+        var devices = new List<PushDevice>();
+        string Add(string name, PushDevice d)
+        {
+            devices.Add(d);
+            return names[d.PushToken] = name;
+        }
+
+        var owner = Add("sahip", Device(customerId, Android, true, null, Guid.NewGuid()));
+        var legacyAndroid = Add("pasif-android", Device(customerId, Android, null, null, null));
+        var legacyIos = Add("pasif-ios", Device(customerId, "ios", null, null, null));
+        var op = new OperatorUser
+        {
+            Id = Guid.NewGuid(), LicenseId = l1, Email = $"{Guid.NewGuid():N}@example.test", Name = "Ekip",
+            PasswordHash = $"hash-{Guid.NewGuid():N}", Role = OperatorRoles.Staff,
+            SectionMask = (int)PanelSection.Payments, CreatedAt = now,
+        };
+        db.OperatorUsers.Add(op);
+        var pay = Add("eleman-odeme", Device(customerId, Android, false, op.Id, Guid.NewGuid()));
+        var openedOwner = Add("acik-hesap-sahibi", Device(openedId, Android, true, null, Guid.NewGuid()));
+        Add("acik-hesap-pasif", Device(openedId, Android, null, null, null));
+        db.PushDevices.AddRange(devices);
+        await db.SaveChangesAsync();
+
+        async Task<IEnumerable<string>> Audience(Guid customer, Dictionary<string, string>? data) =>
+            (await PanelPushAudience.For(db, customer, data, now).Select(d => d.PushToken).ToListAsync())
+            .Select(t => names[t]);
+
+        string[] x = [owner, legacyAndroid, legacyIos];
+        var cases = new (string Because, Dictionary<string, string>? Data, string[] Expected)[]
+        {
+            ("payment", Event("payment", l1), [.. x, pay]),
+            ("bank-transfer", Event(BroadcasterPushTexts.BankTransferType, l2), [.. x, pay]),
+            ("orders", Event("orders", l1), x),
+            ("session-started", Event("session-started", l2), x),
+            ("support-request", new() { ["type"] = "support-request", ["kind"] = "forgot-password" }, x),
+            ("verisiz", null, x),
+        };
+        foreach (var (because, data, want) in cases)
+            (await Audience(customerId, data)).Should().BeEquivalentTo(want, $"açılmamış hesap, {because}");
+
+        (await Audience(openedId, Event("payment", openedLicense))).Should().BeEquivalentTo([openedOwner],
+            "kutucukları açılmış hesapta pasif satır seçilmez");
+
+        // Hesabın lisanslarından biri açılır: pasif satır bütün olaylarda kesilir.
+        await db.Licenses.Where(l => l.Id == l2)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.OperatorSectionsEnabledAt, now));
+        foreach (var (because, data, want) in cases)
+            (await Audience(customerId, data)).Should().BeEquivalentTo(
+                want.Except([legacyAndroid, legacyIos]), $"lisans açıldı, {because}");
+    }
+
     private static Dictionary<string, string> Event(string type, Guid licenseId) =>
         new() { ["type"] = type, ["licenseId"] = licenseId.ToString() };
 
     private static Guid AddLicense(LicenseDbContext db, Guid customerId, DateTimeOffset expiresAt,
-        DateTimeOffset? revokedAt = null)
+        DateTimeOffset? revokedAt = null, DateTimeOffset? openedAt = null)
     {
         var license = new License
         {
             Id = Guid.NewGuid(), CustomerId = customerId, LicenseKey = $"key-{Guid.NewGuid():N}", SkuCode = "STD",
             ActivationSlots = 1, IssuedAt = DateTimeOffset.UtcNow.AddDays(-2), ExpiresAt = expiresAt,
-            RevokedAt = revokedAt,
+            RevokedAt = revokedAt, OperatorSectionsEnabledAt = openedAt,
         };
         db.Licenses.Add(license);
         return license.Id;

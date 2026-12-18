@@ -10,7 +10,12 @@ namespace OrderDeck.LicenseServer.Services.Push;
 /// veya kaldırılan bağ sonraki gönderimde, cihaz yeniden kaydolmadan, alıcı dışında kalır.
 /// <list type="bullet">
 /// <item>Yalnız etkin bağ: pasif satır (Y18, <see cref="PushDevice.RegisteredAsOwner"/> null) ve Android'de
-/// <see cref="PushDevice.BindingId"/> bulunmayan satır hiçbir olayda seçilmez — sahipte de.</item>
+/// <see cref="PushDevice.BindingId"/> bulunmayan satır seçilmez — sahipte de. Tek istisna ilk dağıtım içindir:
+/// hesabın hiçbir lisansında kutucuklar açılmamışken (<see cref="License.OperatorSectionsEnabledAt"/> hepsinde boş)
+/// pasif satır X'teki gibi her olayı sahip cihazı gibi alır. Göç bütün eski satırları pasif bırakır, bağ göndermeyen
+/// eski Android uygulamasının kaydı da pasif yazılır ve cihaz yazımları geçici engel kalkana kadar kapalıdır;
+/// istisna olmasa sahiplerin bildirimi o süre boyunca kesilirdi. Hesabın herhangi bir lisansı açılınca pasif satır
+/// hiçbir olayda seçilmez.</item>
 /// <item>Hesap: cihaz bu müşterinin. Sahip cihazı (<c>RegisteredAsOwner = true</c>) her olayı alır.</item>
 /// <item>Eleman cihazı ancak S05'in (<c>ValidateOperatorAsync</c>) bugün kabul edeceği bağla: eleman iptal
 /// edilmemiş, rolü atanabilir, bağlı lisansı bu hesabın, iptal edilmemiş ve süresi dolmamış.</item>
@@ -45,10 +50,12 @@ public static class PanelPushAudience
     public static IQueryable<PushDevice> For(
         LicenseDbContext db, Guid customerId, IReadOnlyDictionary<string, string>? data, DateTimeOffset now)
     {
-        var active = db.PushDevices.Where(d => d.CustomerId == customerId
-            && d.RegisteredAsOwner != null
-            && (d.Platform != Android || d.BindingId != null));
-        var owners = active.Where(d => d.RegisteredAsOwner == true && d.OperatorId == null);
+        // Sahip cihazı ya da açılmamış hesabın pasif satırı (X'in teslimi, sınıf özeti): her olayı alır.
+        var mine = db.PushDevices.Where(d => d.CustomerId == customerId);
+        var owners = mine.Where(d =>
+            (d.RegisteredAsOwner == true && d.OperatorId == null && (d.Platform != Android || d.BindingId != null))
+            || (d.RegisteredAsOwner == null
+                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null)));
 
         if (data is null
             || !data.TryGetValue("type", out var type)
@@ -59,8 +66,11 @@ public static class PanelPushAudience
 
         var mask = (int)section;
         var all = (int)PanelSection.All;
-        return active.Where(d => (d.RegisteredAsOwner == true && d.OperatorId == null)
-            || (d.RegisteredAsOwner == false && d.OperatorId != null
+        return mine.Where(d =>
+            (d.RegisteredAsOwner == true && d.OperatorId == null && (d.Platform != Android || d.BindingId != null))
+            || (d.RegisteredAsOwner == null
+                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null))
+            || (d.RegisteredAsOwner == false && d.OperatorId != null && (d.Platform != Android || d.BindingId != null)
                 && db.Licenses.Any(l => l.Id == licenseId && l.CustomerId == customerId)
                 && db.OperatorUsers.Any(o => o.Id == d.OperatorId
                     && o.RevokedAt == null
