@@ -6,8 +6,8 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Services.Sales;
 
 /// <summary>
-/// Yayın dışı gün İstanbul saatiyle 00:00'da başlar. Girdinin ofseti, makinenin yerel saat dilimi
-/// ve iş parçacığının kültürü sonucu değiştirmez.
+/// Yayın dışı gün İstanbul saatiyle 00:00'da başlar. Girdinin ofseti ve iş parçacığının kültürü sonucu
+/// değiştirmez. Makinenin yerel saat dilimi testte değiştirilemez; tip onu hiç okumaz (yalnız İstanbul'u çözer).
 /// </summary>
 public class OffBroadcastCalendarTests
 {
@@ -53,14 +53,15 @@ public class OffBroadcastCalendarTests
     }
 
     // İstanbul'da 19.12 00:30. UTC'de ve batıdaki ofsetlerde aynı an hâlâ 18.12'dir; günü girdinin
-    // kendi tarihi ya da makinenin yerel saati belirlerse sonuç kayar.
+    // kendi tarihi belirlerse sonuç kayar. ToLocalTime() yalnız makinenin o anki ofsetini bir girdi ofseti
+    // olarak ekler (geliştirme PC'sinde İstanbul, CI'da UTC); yerel saat diliminden bağımsızlığı kanıtlamaz.
     [Theory]
     [InlineData(0)]
     [InlineData(3)]
     [InlineData(-5)]
     [InlineData(-12)]
     [InlineData(14)]
-    public void AyniAn_OfsettenVeYerelSaattenBagimsiz(int offsetHours)
+    public void AyniAn_GirdininOfsetindenBagimsiz(int offsetHours)
     {
         var instant = Utc("2026-12-18T21:30:00Z");
         var expected = new DateOnly(2026, 12, 19);

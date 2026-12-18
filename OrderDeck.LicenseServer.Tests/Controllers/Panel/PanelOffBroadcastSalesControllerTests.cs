@@ -183,7 +183,9 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
     /// Toplu iptalin retleri ProblemDetails'tir: <c>title</c> komutun kodu (<c>selection-changed</c>, <c>stale</c>,
     /// <c>session-live</c>, <c>mode-off</c>), 409. Retin <c>current</c>'ı yalnız sipariş kimliği, sürüm ve iptal durumu
     /// taşır; ad, kullanıcı adı ve mesaj metni yanıtın hiçbir yerinde yoktur (seçimdeki başka müşterinin satırı dahil).
-    /// Başarı <c>{requestId, cancelled}</c>; aynı istek ilk yanıtı alır.
+    /// Başarı <c>{requestId, cancelled}</c>; aynı istek ilk yanıtı alır. Ucun kuralları "Ürün ekle"ninkiyle aynıdır:
+    /// yalnız <c>customers</c>, yalnız <c>returns</c> ve boş seçim 403 <c>section-forbidden</c>, anonim 401, başka hesabın
+    /// müşterisi 404, GUID olmayan müşteri 409 <c>customer-not-synced</c>, boş <c>requestId</c> 400; hiçbiri yazmaz.
     /// </summary>
     [Fact]
     public async Task TopluIptal_RetBicimi()
@@ -203,7 +205,8 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
         var inShipped = NewOrder(license, released, person, o => o.ShipmentId = shipped);
         var foreign = NewOrder(license, released, other.ToString("N"));
         var onAir = NewOrder(license, live, person);
-        var all = new[] { open, inShipped, foreign, onAir };
+        var spare = NewOrder(license, released, person);
+        var all = new[] { open, inShipped, foreign, onAir, spare };
         await WithDbAsync(factory, db =>
         {
             db.Orders.AddRange(all);
@@ -248,6 +251,32 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
         // session-live: canlı yayındaki satır.
         await RejectedAsync(owner, path, "session-live", personal, (onAir.Id, onAir.SyncVersion));
 
+        // Ucun kuralları: aksi hâlde iptal edilebilir satır (spare) hiçbir retle yazılmaz.
+        var spareLine = (spare.Id, spare.SyncVersion);
+        foreach (var sections in new[] { PanelSection.Customers, PanelSection.Returns, PanelSection.None })
+        {
+            var denied = await OperatorClientAsync(factory, license, sections);
+            var (status, raw) = await PostAsync(denied, path, CancelBody(Guid.NewGuid(), spareLine));
+            status.Should().Be(HttpStatusCode.Forbidden, $"{sections}: {raw}");
+            TitleOf(raw).Should().Be(PanelAccessFilter.SectionForbiddenTitle, sections.ToString());
+        }
+        using (var anonymous = factory.CreateClient())
+        {
+            var (status, _) = await PostAsync(anonymous, path, CancelBody(Guid.NewGuid(), spareLine));
+            status.Should().Be(HttpStatusCode.Unauthorized);
+        }
+        var (_, foreignAccount, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var foreignCustomer = await AddProjectionAsync(factory, await AddLicenseAsync(factory, foreignAccount));
+        var (notFound, rawNotFound) = await PostAsync(owner, CancelPath(foreignCustomer),
+            CancelBody(Guid.NewGuid(), spareLine));
+        notFound.Should().Be(HttpStatusCode.NotFound, $"başka hesabın müşterisi: {rawNotFound}");
+        var (unsynced, rawUnsynced) = await PostAsync(owner,
+            $"/api/panel/customers/eski-{Guid.NewGuid():N}/order-cancellations", CancelBody(Guid.NewGuid(), spareLine));
+        unsynced.Should().Be(HttpStatusCode.Conflict, rawUnsynced);
+        TitleOf(rawUnsynced).Should().Be(CustomerNotSynced);
+        var (empty, rawEmpty) = await PostAsync(owner, path, CancelBody(Guid.Empty, spareLine));
+        empty.Should().Be(HttpStatusCode.BadRequest, rawEmpty);
+
         // mode-off: satış senkronu kapalı.
         await WithDbAsync(factory, async db =>
             (await db.Licenses.SingleAsync(l => l.Id == license)).SalesSyncMode = SalesSyncMode.Off);
@@ -259,6 +288,7 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
         rows[inShipped.Id].SyncVersion.Should().Be(inShipped.SyncVersion, "retler yazmaz");
         rows[foreign.Id].SyncVersion.Should().Be(foreign.SyncVersion);
         rows[onAir.Id].SyncVersion.Should().Be(onAir.SyncVersion);
+        rows[spare.Id].SyncVersion.Should().Be(spare.SyncVersion, "ucun retleri yazmaz");
     }
 
     // ---- kurulum ----

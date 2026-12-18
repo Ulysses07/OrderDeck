@@ -102,7 +102,8 @@ public sealed class SalesCommandPanelEntryTests : IClassFixture<SalesCommandPane
     /// <summary>
     /// Mod Off lisansta panel girişinin iki türü 409 <c>mode-off</c> alır: sipariş, günlük ve kopya satırı yazılmaz. Kip
     /// yeniden oynatmadan ÖNCE denetlenir (masaüstü girişiyle aynı): On iken uygulanmış isteğin tekrarı da Off'ta
-    /// <c>mode-off</c> alır; panel bu yüzden niyeti bırakmaz.
+    /// <c>mode-off</c> alır; panel bu yüzden niyeti bırakmaz. Açılış kapısı da kendi başına okunduğunda (kartın
+    /// <c>offBroadcastReady</c>'si) damga dolu ve alt sürüm geçerliyken Mod Off lisansı hazır saymaz.
     /// </summary>
     [Fact]
     public async Task ModOff_HicbirSeyYazmaz()
@@ -112,6 +113,8 @@ public sealed class SalesCommandPanelEntryTests : IClassFixture<SalesCommandPane
 
         using var scope = _factory.Services.CreateScope();
         var service = scope.ServiceProvider.GetRequiredService<SalesCommandService>();
+        (await OffBroadcastGate.IsReadyAsync(Db(scope.ServiceProvider), off.LicenseId, GateOptions(OffBroadcastMin), default))
+            .Should().BeFalse("kapı lisansın On olmasını ister");
 
         foreach (var (kind, payload) in new[]
                  {
