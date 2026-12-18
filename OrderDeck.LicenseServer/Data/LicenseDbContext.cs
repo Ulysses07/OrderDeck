@@ -477,6 +477,16 @@ public class LicenseDbContext : DbContext
             // Same customer + device → upsert (no duplicate per device).
             b.HasIndex(d => new { d.CustomerId, d.DeviceId }).IsUnique();
             b.HasIndex(d => d.PushToken);
+            // Y18: bağ yalnız doğrulanmış oturumdan yazılır. Pasif satırda üçü de boş; sahipte eleman yok, elemanda var.
+            b.ToTable(t => t.HasCheckConstraint(PushDevice.PrincipalCheck,
+                "([RegisteredAsOwner] IS NULL AND [OperatorId] IS NULL AND [BindingId] IS NULL)"
+                + " OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 1 AND [OperatorId] IS NULL)"
+                + " OR ([RegisteredAsOwner] IS NOT NULL AND [RegisteredAsOwner] = 0 AND [OperatorId] IS NOT NULL)"));
+            // Bir teslim adresi tek etkin alıcıya bağlıdır: ortak cihazda önceki hesabın bağı yenisiyle birlikte
+            // kalamaz. Eşzamanlı iki kayıt da bu indekste ayrışır. Pasif (eski) satırlar filtre dışıdır.
+            b.HasIndex(d => d.PushToken, PushDevice.BoundTokenIndex)
+                .IsUnique()
+                .HasFilter("[RegisteredAsOwner] IS NOT NULL");
         });
 
         mb.Entity<Payment>(b =>

@@ -248,8 +248,12 @@ public sealed class OperatorSectionsMigrationTests(SqlServerContainerFixture sql
         }
 
         await migrator.MigrateAsync(target);
+        (await db.Database.GetAppliedMigrationsAsync()).Last().Should().Be(target);
+        // Sonraki göçler (Y18 PanelDevicePrincipal vb.) bu tablolara dokunmaz; uygulamanın açılıştaki şemasına getir.
+        (await db.Database.GetPendingMigrationsAsync()).Should()
+            .Equal(db.Database.GetMigrations().SkipWhile(m => m != target).Skip(1));
+        await migrator.MigrateAsync();
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
-        applied.Last().Should().Be(target);
         (await db.Database.GetPendingMigrationsAsync()).Should().BeEmpty();
         (await NewColumnsAsync(db)).Should().BeEquivalentTo(new[]
         {

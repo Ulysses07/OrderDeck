@@ -1,9 +1,15 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -38,6 +44,10 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         device.PushToken.Should().Be("fixture-apns-tok");
         device.CreatedAt.Should().BeCloseTo(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(10));
         device.LastSeenAt.Should().BeCloseTo(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(10));
+        // Android dışı kayıt doğrulanmış sahibe bağlanır.
+        device.RegisteredAsOwner.Should().BeTrue();
+        device.OperatorId.Should().BeNull();
+        device.BindingId.Should().BeNull();
     }
 
     [Fact]
@@ -67,6 +77,10 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         var devices = await db.PushDevices.Where(d => d.CustomerId == customerId).ToListAsync();
         devices.Should().HaveCount(1, "same deviceId should upsert, not insert");
         devices[0].PushToken.Should().Be("fixture-fcm-tok-after");
+        // Bağ göndermeyen (eski) Android paneli 204 alır ama kaydı hiçbir oturuma bağlanmaz.
+        devices[0].RegisteredAsOwner.Should().BeNull();
+        devices[0].OperatorId.Should().BeNull();
+        devices[0].BindingId.Should().BeNull();
     }
 
     [Fact]
@@ -193,5 +207,350 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         // pushToken must NOT leak through the List response
         body.Should().NotContain("fixture-list-tok-1");
         body.Should().NotContain("fixture-list-tok-2");
+    }
+
+    /// <summary>
+    /// Y18 · Ortak Android cihazında bildirim bağı. Kayıt kullanıcıyı yalnız bu istekteki doğrulamadan alır; bağ
+    /// göndermeyen eski panelin kaydı 204 alır ama pasif kalır. Android'de kaldırma cihaz kimliği, bağ ve adresin
+    /// üçüyle yapılır, hesap değişse de yalnız tam eşleşeni siler ve okuma ya da kayıt hakkı vermez. Reddedilen kayıt
+    /// hiçbir satıra dokunmaz. Filtreli tekil indeks, toplu güncelleme ve eşzamanlı kayıt InMemory'de yok: gerçek
+    /// SQL Server, her senaryo ayrı veritabanında.
+    /// </summary>
+    [Collection(SqlServerCollection.Name)]
+    [Trait("Category", "Testcontainers")]
+    public sealed class Sql(SqlServerContainerFixture sql)
+    {
+        private const string Android = "android";
+        private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+        private sealed record Install(string DeviceId, string Token);
+        private sealed record Member(Guid Id, string Email, string Password);
+
+        private sealed record Row(Guid Id, Guid CustomerId, string DeviceId, string Platform, string PushToken,
+            DateTimeOffset LastSeenAt, bool? RegisteredAsOwner, Guid? OperatorId, Guid? BindingId)
+        {
+            /// <summary>Y19'un teslim edeceği satır: bağlı kullanıcı var, Android'de bağ değeri de var.</summary>
+            public bool Active => RegisteredAsOwner != null && (Platform != Android || BindingId != null);
+        }
+
+        /// <summary>
+        /// Sahip önce güncel panelle kaydolur, sonra aynı cihaz eski sürüme döner: eski kayıt 204 alır ve kurulumun
+        /// bağını pasifleştirir. Eski uygulamada çıkış kaydı kaldırmaz (yapay DELETE yok). Aynı cihazda kutucukları
+        /// açık lisansın elemanı başlıksız kaydolunca 409, güncel panelde 0 ve yalnız iade seçimli eleman 403 alır.
+        /// Hiçbirinde etkin bağ oluşmaz, reddedilen istek satırlara dokunmaz; sahibin başka cihazındaki bağ kalır.
+        /// </summary>
+        [Fact]
+        public async Task OrtakAndroid_SahipKaydiHesapDegisinceKullanilmaz()
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            await AddLicenseAsync(factory, customerId);
+            // Seçim dizisiyle davet lisansın kutucuklarını açar: elemanın her panel isteği güncel sürüm ister.
+            var payments = await InviteAsync(owner, ["payments"]);
+            var zero = await InviteAsync(owner, []);
+            var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
+
+            var shared = NewInstall();
+            var other = NewInstall();
+            var otherBinding = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(owner, other, otherBinding), "sahibin diğer cihazı");
+            await ExpectNoContentAsync(PostAsync(owner, shared, Guid.NewGuid()), "ortak cihaz, güncel panel");
+            (await RowsAsync(factory)).Where(r => r.Active).Should().HaveCount(2, "iki sahip cihazı bağlı");
+
+            // Uygulamanın önceki sürümüne dönüş: bağsız kayıt normal 204, kurulumun önceki bağı pasif.
+            await ExpectNoContentAsync(PostAsync(owner, shared, binding: null), "eski panelde sahip kaydı");
+            var afterLegacy = await RowsAsync(factory);
+            var legacyRow = afterLegacy.Should().ContainSingle(r => r.DeviceId == shared.DeviceId).Which;
+            legacyRow.CustomerId.Should().Be(customerId);
+            legacyRow.PushToken.Should().Be(shared.Token);
+            ExpectPassive(legacyRow, "eski panelin kaydı hiçbir oturuma bağlanmaz");
+
+            // Normal çıkış (eski uygulama cihazı kaldırmaz), aynı cihazda eleman açılır.
+            using var legacyPanel = Client(factory, await LoginAsync(factory, payments), currentPanel: false);
+            await ExpectProblemAsync(PostAsync(legacyPanel, shared, binding: null), HttpStatusCode.Conflict,
+                OperatorPanelVersion.ProblemTitle, "başlıksız eleman kaydı");
+            await ExpectProblemAsync(PostAsync(legacyPanel, shared, Guid.NewGuid()), HttpStatusCode.Conflict,
+                OperatorPanelVersion.ProblemTitle, "başlıksız eleman kaydı, bağlı");
+
+            foreach (var (member, because) in new[] { (zero, "0 seçim"), (returnsOnly, "yalnız 256") })
+            {
+                using var current = Client(factory, await LoginAsync(factory, member), currentPanel: true);
+                await ExpectProblemAsync(PostAsync(current, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,
+                    PanelAccessFilter.SectionForbiddenTitle, because);
+                await ExpectProblemAsync(PostAsync(current, shared, binding: null), HttpStatusCode.Forbidden,
+                    PanelAccessFilter.SectionForbiddenTitle, $"{because}, bağsız");
+            }
+
+            var rows = await RowsAsync(factory);
+            rows.Should().BeEquivalentTo(afterLegacy, "reddedilen kayıt satır eklemez, değiştirmez, temizlemez");
+            rows.Where(r => r.PushToken == shared.Token || r.DeviceId == shared.DeviceId)
+                .Should().ContainSingle().Which.Active.Should().BeFalse("ortak adreste etkin bağ yok");
+            var kept = rows.Where(r => r.Active).Should().ContainSingle("yalnız diğer sahip cihazı bağlı").Which;
+            kept.DeviceId.Should().Be(other.DeviceId);
+            kept.PushToken.Should().Be(other.Token);
+            kept.RegisteredAsOwner.Should().BeTrue();
+            kept.OperatorId.Should().BeNull();
+            kept.BindingId.Should().Be(otherBinding);
+        }
+
+        /// <summary>
+        /// Sahipten 0'a veya yalnız iadeye geçiş: önceki bağı yeni oturum cihaz kimliği, bağ ve adresle kaldırır (204).
+        /// Eksik veya yanlış üçlü hiçbir kaydı silmez; kaldırma kayıt ya da liste hakkı vermez. Sonraki izinli eleman
+        /// kaydolur; önceki bağla gelen gecikmiş silme yeni bağı etkilemez. Başka hesaba geçişte yalnız tam üçlü
+        /// eski kaydı kaldırır; aynı adresin yeni hesaptaki kaydı öncekini pasifleştirir. Sahibin diğer cihazı ve
+        /// yanıtlar değişmez.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData((int)PanelSection.Returns)]
+        public async Task CihazBaginiKaldirmak_KayitYetkisiVermez(int mask)
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            await AddLicenseAsync(factory, customerId);
+            var empty = await InviteAsync(owner, PanelSections.Keys((PanelSection)mask));
+            var permitted = await InviteAsync(owner, ["orders"]);
+
+            var shared = NewInstall();
+            var other = NewInstall();
+            await ExpectNoContentAsync(PostAsync(owner, other, Guid.NewGuid()), "sahibin diğer cihazı");
+            var otherRow = (await RowsAsync(factory)).Single();
+            var first = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(owner, shared, first), "ortak cihazda sahip");
+
+            // Sahip çıkar, aynı cihazda seçimsiz eleman açılır; önceki bağ bu oturumla kaldırılır.
+            using var e = Client(factory, await LoginAsync(factory, empty), currentPanel: true);
+            var other2 = NewInstall();
+            foreach (var (token, device, binding, because) in new (string, string?, Guid?, string)[]
+                     {
+                         (shared.Token, null, null, "yalnız adres"),
+                         (shared.Token, shared.DeviceId, null, "adres ve cihaz"),
+                         (shared.Token, null, first, "adres ve bağ"),
+                         (shared.Token, shared.DeviceId, Guid.NewGuid(), "yanlış bağ"),
+                         (shared.Token, other2.DeviceId, first, "yanlış cihaz"),
+                         (other2.Token, shared.DeviceId, first, "yanlış adres"),
+                     })
+            {
+                await ExpectNoContentAsync(DeleteAsync(e, token, device, binding), because);
+                await ExpectNoContentAsync(DeleteAsync(owner, token, device, binding), $"sahipten {because}");
+                (await ActiveAsync(factory, shared)).Should().ContainSingle(because)
+                    .Which.BindingId.Should().Be(first, because);
+            }
+
+            await ExpectNoContentAsync(DeleteAsync(e, shared.Token, shared.DeviceId, first), "tam üçlü");
+            (await RowsAsync(factory)).Where(r => r.PushToken == shared.Token).Should().BeEmpty("bağ kaldırıldı");
+
+            // Kaldırma hak vermez: kayıt ve başkalarının cihaz listesi kapalı.
+            await ExpectProblemAsync(PostAsync(e, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,
+                PanelAccessFilter.SectionForbiddenTitle, "kaldırmadan sonra kayıt");
+            await ExpectProblemAsync(e.GetAsync("/api/panel/devices"), HttpStatusCode.Forbidden,
+                PanelAccessFilter.OwnerOnlyTitle, "seçimsiz elemanın listesi");
+            (await RowsAsync(factory)).Where(r => r.PushToken == shared.Token).Should().BeEmpty();
+
+            // Sonraki izinli eleman kaydolur ve bağ ona yazılır.
+            using var p = Client(factory, await LoginAsync(factory, permitted), currentPanel: true);
+            var second = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(p, shared, second), "izinli eleman");
+            var bound = (await ActiveAsync(factory, shared)).Should().ContainSingle().Which;
+            bound.CustomerId.Should().Be(customerId);
+            bound.RegisteredAsOwner.Should().BeFalse();
+            bound.OperatorId.Should().Be(permitted.Id);
+            bound.BindingId.Should().Be(second);
+
+            // Önceki bağla gecikmiş silme, kimden gelirse gelsin, yeni bağı etkilemez; tekrarlı çıkış da.
+            foreach (var client in new[] { e, owner, p, e })
+                await ExpectNoContentAsync(DeleteAsync(client, shared.Token, shared.DeviceId, first), "gecikmiş silme");
+            (await ActiveAsync(factory, shared)).Should().ContainSingle().Which.Should().BeEquivalentTo(bound);
+            await ExpectProblemAsync(p.GetAsync("/api/panel/devices"), HttpStatusCode.Forbidden,
+                PanelAccessFilter.OwnerOnlyTitle, "izinli eleman başkalarının cihazlarını listeleyemez");
+
+            // Başka hesaba geçiş: eksik üçlü kaldıramaz, tam üçlü kaldırır, tekrarı etkisiz.
+            var (foreign, foreignId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            await ExpectNoContentAsync(DeleteAsync(foreign, shared.Token, null, null), "yabancı, yalnız adres");
+            await ExpectNoContentAsync(DeleteAsync(foreign, shared.Token, shared.DeviceId, null), "yabancı, bağsız");
+            (await ActiveAsync(factory, shared)).Should().ContainSingle().Which.BindingId.Should().Be(second);
+            await ExpectNoContentAsync(DeleteAsync(foreign, shared.Token, shared.DeviceId, second), "yabancı, tam üçlü");
+            await ExpectNoContentAsync(DeleteAsync(foreign, shared.Token, shared.DeviceId, second), "tekrarlı çıkış");
+            (await RowsAsync(factory)).Where(r => r.PushToken == shared.Token).Should().BeEmpty();
+
+            // Kaldırılmadan hesap değişse de adres tek alıcıya bağlı kalır: yeni hesabın kaydı öncekini pasifleştirir.
+            var third = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(p, shared, third), "izinli eleman yeniden");
+            var fourth = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(foreign, shared, fourth), "yabancı sahip aynı adreste");
+            await ExpectNoContentAsync(DeleteAsync(p, shared.Token, shared.DeviceId, third), "eski hesabın gecikmiş silmesi");
+            var moved = (await ActiveAsync(factory, shared)).Should().ContainSingle().Which;
+            moved.CustomerId.Should().Be(foreignId);
+            moved.RegisteredAsOwner.Should().BeTrue();
+            moved.OperatorId.Should().BeNull();
+            moved.BindingId.Should().Be(fourth);
+
+            var rows = await RowsAsync(factory);
+            rows.Where(r => r.PushToken == shared.Token && !r.Active).Should().ContainSingle()
+                .Which.Should().Match<Row>(r => r.CustomerId == customerId && r.RegisteredAsOwner == null
+                    && r.OperatorId == null && r.BindingId == null, "önceki hesabın kaydı pasif");
+            rows.Single(r => r.Id == otherRow.Id).Should().BeEquivalentTo(otherRow, "sahibin diğer cihazı değişmez");
+
+            // Liste yalnız sahipte; adres ve bağ yanıtta yok.
+            using var list = await owner.GetAsync("/api/panel/devices");
+            list.StatusCode.Should().Be(HttpStatusCode.OK);
+            var body = await list.Content.ReadAsStringAsync();
+            body.Should().Contain(other.DeviceId).And.Contain(shared.DeviceId);
+            foreach (var secret in new[] { other.Token, shared.Token, first.ToString(), second.ToString(),
+                         third.ToString(), fourth.ToString(), otherRow.BindingId!.Value.ToString() })
+                body.Should().NotContainEquivalentOf(secret);
+        }
+
+        /// <summary>
+        /// Aynı adrese iki hesaptan ve aynı hesaptan eşzamanlı kayıt: hepsi 204, adreste tek etkin bağ. Tekil indeks
+        /// yarışı ayırır, kayıt temiz izleyiciyle yeniden denenir; 500 dönmez.
+        /// </summary>
+        [Fact]
+        public async Task AyniAdres_EszamanliKayit_TekEtkinBag()
+        {
+            await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());
+            AssertSqlServer(factory);
+            var (a, aId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+            var (b, bId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+
+            for (var round = 0; round < 6; round++)
+            {
+                var install = NewInstall();
+                var sends = new[] { a, b, a, b }.Select(c => PostAsync(c, install, Guid.NewGuid())).ToArray();
+                foreach (var send in sends) await ExpectNoContentAsync(send, $"tur {round}");
+
+                var rows = (await RowsAsync(factory)).Where(r => r.PushToken == install.Token).ToList();
+                rows.Select(r => r.CustomerId).Should().BeEquivalentTo([aId, bId], "hesap başına tek kurulum satırı");
+                rows.Where(r => r.Active).Should().ContainSingle($"tur {round}: adreste tek etkin bağ");
+            }
+        }
+
+        // ---- istek ----
+
+        private static Install NewInstall() => new($"dev-{Guid.NewGuid():N}", $"fcm-{Guid.NewGuid():N}");
+
+        /// <summary>Bağ verilmezse alan hiç gönderilmez (eski panel).</summary>
+        private static Task<HttpResponseMessage> PostAsync(HttpClient client, Install install, Guid? binding) =>
+            binding is { } value
+                ? client.PostAsJsonAsync("/api/panel/devices", new
+                {
+                    deviceId = install.DeviceId, platform = Android, pushToken = install.Token, bindingId = value,
+                })
+                : client.PostAsJsonAsync("/api/panel/devices", new
+                {
+                    deviceId = install.DeviceId, platform = Android, pushToken = install.Token,
+                });
+
+        private static async Task<HttpResponseMessage> DeleteAsync(
+            HttpClient client, string token, string? deviceId, Guid? binding)
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Delete, $"/api/panel/devices/{Uri.EscapeDataString(token)}");
+            if (deviceId is not null)
+                request.Headers.TryAddWithoutValidation(PanelDevicesController.DeviceIdHeader, deviceId);
+            if (binding is not null)
+                request.Headers.TryAddWithoutValidation(PanelDevicesController.BindingHeader, binding.Value.ToString());
+            return await client.SendAsync(request);
+        }
+
+        private static async Task ExpectNoContentAsync(Task<HttpResponseMessage> send, string because)
+        {
+            using var resp = await send;
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.NoContent, $"{because}: {raw}");
+            raw.Should().BeEmpty(because);
+        }
+
+        private static async Task ExpectProblemAsync(
+            Task<HttpResponseMessage> send, HttpStatusCode status, string title, string because)
+        {
+            using var resp = await send;
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(status, $"{because}: {raw}");
+            JsonSerializer.Deserialize<ProblemDetails>(raw, Web)!.Title.Should().Be(title, because);
+        }
+
+        private static void ExpectPassive(Row row, string because)
+        {
+            row.RegisteredAsOwner.Should().BeNull(because);
+            row.OperatorId.Should().BeNull(because);
+            row.BindingId.Should().BeNull(because);
+            row.Active.Should().BeFalse(because);
+        }
+
+        private static async Task<Member> InviteAsync(HttpClient owner, string[] permissions)
+        {
+            var email = $"{Guid.NewGuid():N}@example.test";
+            var password = $"pwd-{Guid.NewGuid():N}";
+            using var resp = await owner.PostAsJsonAsync("/api/panel/operators",
+                new { email, name = "Ekip", password, permissions });
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.Created, raw);
+            using var doc = JsonDocument.Parse(raw);
+            return new Member(doc.RootElement.GetProperty("id").GetGuid(), email, password);
+        }
+
+        private static async Task<string> LoginAsync(ApiFactory factory, Member who)
+        {
+            using var client = factory.CreateClient().WithCurrentPanel();
+            using var resp = await client.PostAsJsonAsync("/api/v1/auth/operator-login",
+                new { email = who.Email, password = who.Password });
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            using var doc = JsonDocument.Parse(raw);
+            return doc.RootElement.GetProperty("token").GetString()!;
+        }
+
+        /// <summary>Aynı oturumun güncel ya da eski (başlıksız) paneli.</summary>
+        private static HttpClient Client(ApiFactory factory, string token, bool currentPanel)
+        {
+            var client = factory.CreateClient();
+            if (currentPanel) client.WithCurrentPanel();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            return client;
+        }
+
+        // ---- veritabanı ----
+
+        private static void AssertSqlServer(ApiFactory factory)
+        {
+            using var scope = factory.Services.CreateScope();
+            scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Database.IsSqlServer().Should().BeTrue();
+        }
+
+        private static async Task AddLicenseAsync(ApiFactory factory, Guid customerId)
+        {
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Licenses.Add(new License
+            {
+                Id = Guid.NewGuid(), CustomerId = customerId, LicenseKey = $"key-{Guid.NewGuid():N}",
+                SkuCode = "STD", ActivationSlots = 1, IssuedAt = DateTimeOffset.UtcNow.AddDays(-1),
+                ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        private static async Task<List<Row>> RowsAsync(ApiFactory factory)
+        {
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            return await db.PushDevices.AsNoTracking()
+                .OrderBy(d => d.DeviceId).ThenBy(d => d.CustomerId)
+                .Select(d => new Row(d.Id, d.CustomerId, d.DeviceId, d.Platform, d.PushToken, d.LastSeenAt,
+                    d.RegisteredAsOwner, d.OperatorId, d.BindingId))
+                .ToListAsync();
+        }
+
+        private static async Task<List<Row>> ActiveAsync(ApiFactory factory, Install install) =>
+            (await RowsAsync(factory)).Where(r => r.PushToken == install.Token && r.Active).ToList();
+
+        private sealed class DevicesFactory(string connection) : RelationalApiFactory(connection)
+        {
+            protected override IDictionary<string, string?> ExtraConfig =>
+                new Dictionary<string, string?> { [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel };
+        }
     }
 }
