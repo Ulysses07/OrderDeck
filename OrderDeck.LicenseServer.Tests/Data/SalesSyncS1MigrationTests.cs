@@ -328,7 +328,13 @@ internal static class SalesSyncS1MigrationScenario
         license.SalesSyncModeChangedAt.Should().BeNull();
         (await db.SalesLegacyTraces.AsNoTracking().AnyAsync()).Should().BeFalse("göç iz yazmaz");
 
-        var sessions = await db.StreamSessions.AsNoTracking().Where(s => s.LicenseId == seed.LicenseId).ToListAsync();
+        //    StreamSessions de öyle: model sonraki göçün OffBroadcastDay'ini taşır.
+        var sessions = await db.StreamSessions.AsNoTracking().Where(s => s.LicenseId == seed.LicenseId)
+            .Select(s => new
+            {
+                s.ChangeSeq, s.OwnerReplicaId, s.OwnerMachineName, s.ForceEndedBy, s.ReleasedAt, s.UnsentLabelCount,
+            })
+            .ToListAsync();
         sessions.Should().HaveCount(2).And.OnlyContain(s =>
             s.ChangeSeq > 0 && s.OwnerReplicaId == null && s.OwnerMachineName == null &&
             s.ForceEndedBy == null && s.ReleasedAt == null && s.UnsentLabelCount == null);

@@ -767,7 +767,8 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
                 UpdatedAt = t,
             });
             context.Payments.Add(NewReceipt(m.Receipt, license, 100m + n, t, customer: null));
-            context.StreamSessions.Add(NewSession(m.Session, license, t));
+            // Yayın yalnız eski sütunlarla: güncel model sonraki bir göçün sütununu (D02 OffBroadcastDay) da yazardı.
+            await InsertLegacySessionAsync(context, NewSession(m.Session, license, t));
             context.Orders.Add(NewOrder(m.Order, license, m.Session, m.Customer.ToString("N"), t));
             context.Products.Add(NewProduct(m.Product, license, t));
             context.WaConversations.Add(new WaConversation
@@ -814,6 +815,11 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
         Id = id, LicenseId = license, Title = "Yayın", StartedAt = at, EndedAt = at.AddMinutes(30), Platforms = "instagram",
         UpdatedAt = at,
     };
+
+    private static Task<int> InsertLegacySessionAsync(LicenseDbContext db, StreamSession s) => db.Database.ExecuteSqlAsync($"""
+        INSERT INTO [StreamSessions] ([Id], [LicenseId], [Title], [StartedAt], [EndedAt], [Platforms], [UpdatedAt])
+        VALUES ({s.Id}, {s.LicenseId}, {s.Title}, {s.StartedAt}, {s.EndedAt}, {s.Platforms}, {s.UpdatedAt})
+        """);
 
     private static Order NewOrder(Guid id, Guid license, Guid session, string customerId, DateTimeOffset at) => new()
     {

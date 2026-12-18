@@ -558,6 +558,11 @@ public class LicenseDbContext : DbContext
             b.HasIndex(s => s.LicenseId)
                 .HasFilter("[ReleasedAt] IS NULL")
                 .HasDatabaseName("IX_StreamSessions_LicenseId_Unreleased");
+            // Yayın dışı satış (plan 2026-12-18 D02): lisans ve İstanbul günü başına en çok bir günlük oturum.
+            // Yayınlarda gün boş; süzgeç onları tekillikten dışlar.
+            b.HasIndex(s => new { s.LicenseId, s.OffBroadcastDay })
+                .IsUnique()
+                .HasFilter("[OffBroadcastDay] IS NOT NULL");
         });
 
         mb.Entity<Order>(b =>

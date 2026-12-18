@@ -48,6 +48,13 @@ public sealed class StreamSession
     /// gönderilmemiş etiket sayısı (§4.1).</summary>
     public int? UnsentLabelCount { get; set; }
 
+    // ── Yayın dışı satış (plan 2026-12-18, tasarım §6).
+
+    /// <summary>Doluysa satır, lisansın o İstanbul günü için sunucunun açtığı tek yayın dışı satış oturumudur
+    /// (lisans ve gün başına tekil, süzgeçli indeks). NULL = yayın. Gün istemciden gelmez; sunucunun komutu
+    /// uyguladığı andan belirlenir.</summary>
+    public DateOnly? OffBroadcastDay { get; set; }
+
     /// <summary>SQL Server rowversion — değişiklik akışının imleci (§4.4).
     /// Eşzamanlılık jetonu DEĞİL. InMemory sağlayıcısında hep 0 kalır; bkz.
     /// <see cref="WpfCustomerProjection.ChangeSeq"/>.</summary>
