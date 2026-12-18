@@ -103,10 +103,14 @@ public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorP
             new { email, password = secret, name = memberName, permissions = new[] { "orders" } });
         invited.StatusCode.Should().Be(HttpStatusCode.Created);
         var memberId = (await invited.Content.ReadFromJsonAsync<InvitedBody>())!.Id;
-        var other = $"diger-{Guid.NewGuid():N}@example.test";
-        (await owner.PostAsJsonAsync("/api/panel/operators",
-                new { email = other, password = $"pw-{Guid.NewGuid():N}", name = "Diğer", permissions = new[] { "payments" } }))
-            .StatusCode.Should().Be(HttpStatusCode.Created);
+        var otherEmail = $"diger-{Guid.NewGuid():N}@example.test";
+        var otherName = $"diger-{Guid.NewGuid():N}";
+        var otherInvite = await owner.PostAsJsonAsync("/api/panel/operators",
+            new { email = otherEmail, password = $"pw-{Guid.NewGuid():N}", name = otherName, permissions = new[] { "payments" } });
+        otherInvite.StatusCode.Should().Be(HttpStatusCode.Created);
+        var other = new TeamMember(
+            (await otherInvite.Content.ReadFromJsonAsync<InvitedBody>())!.Id, otherEmail, otherName);
+        var self = new TeamMember(memberId, email, memberName);
 
         var client = _factory.CreateClient().WithCurrentPanel();
         var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = secret });
@@ -133,22 +137,28 @@ public sealed class PanelDataControllerControllerTests : IClassFixture<OperatorP
             await db.SaveChangesAsync();
         }
 
-        await ExpectClosedAsync(client, other);
+        await ExpectClosedAsync(client, other, self);
         var refresh = await client.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { refreshToken = session.RefreshToken });
         refresh.StatusCode.Should().Be(HttpStatusCode.OK, await refresh.Content.ReadAsStringAsync());
         var renewed = (await refresh.Content.ReadFromJsonAsync<OperatorSession>())!;
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", renewed.Token);
-        await ExpectClosedAsync(client, other);
+        await ExpectClosedAsync(client, other, self);
         (await client.PostAsJsonAsync("/api/v1/auth/operator-logout", new { refreshToken = renewed.RefreshToken }))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
     }
 
-    private static async Task ExpectClosedAsync(HttpClient client, string otherEmail)
+    /// <summary>Ekip listesinin taşıdığı üye bilgileri; kapalı yanıtta hiçbiri bulunmamalı.</summary>
+    private sealed record TeamMember(Guid Id, string Email, string Name);
+
+    private static async Task ExpectClosedAsync(HttpClient client, params TeamMember[] members)
     {
         var team = await client.GetAsync("/api/panel/operators");
         var teamBody = await team.Content.ReadAsStringAsync();
         team.StatusCode.Should().Be(HttpStatusCode.Forbidden, teamBody);
-        teamBody.Should().Contain(PanelAccessFilter.SectionForbiddenTitle).And.NotContain(otherEmail, "gövdede üye yok");
+        teamBody.Should().Contain(PanelAccessFilter.SectionForbiddenTitle);
+        foreach (var member in members)
+            foreach (var value in new[] { member.Id.ToString(), member.Email, member.Name })
+                teamBody.Should().NotContainEquivalentOf(value, "gövdede üye bilgisi yok");
         await ExpectOwnerOnlyAsync(await client.GetAsync(Path), "profil");
         var device = await client.PostAsJsonAsync("/api/panel/devices",
             new { deviceId = $"d-{Guid.NewGuid():N}", platform = "android", pushToken = $"t-{Guid.NewGuid():N}" });
