@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
@@ -5,6 +6,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OrderDeck.LicenseServer.Data;
@@ -192,7 +194,9 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
     /// <summary>
     /// İptal edilmemiş iki yayın dışı satış (biri basılmamış) varken: kuru koşu iki sayıyı ve "masaüstlerinden silinecek"
     /// uyarısını basar, hiçbir şey yazmaz. Bayraksız <c>--apply</c> 1 döner; mod On, dosyalar ve siparişler (bütün tablolar)
-    /// aynı. Bayraklı <c>--apply</c> bugünkü gibi uygular. Yayın dışı satışları hepsi iptal edilmiş lisansta ve yalnız yayın
+    /// aynı. Lisansın planın yeniden yazacağı açık bir dosyası var (PC-B'nin açtığı dosyada yayının sahibi PC-A'nın
+    /// satışı): kuru koşu onu basar, reddedilen <c>--apply</c> kaynağına ve sürümüne dokunmaz, bayraklı <c>--apply</c>
+    /// bugünkü gibi uygular ve onu PC-A'ya yazar. Yayın dışı satışları hepsi iptal edilmiş lisansta ve yalnız yayın
     /// satışı olan lisansta bayrak gerekmez; başka lisansın yayın dışı satışı sayılmaz. Çıktıda müşteri, ad ve metin yok.
     /// </summary>
     [Fact]
@@ -213,7 +217,11 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
             gone.CancelReason = "customer";
         });
         var broadcast = await _kit.SeedSessionAsync(Kit.Phase.Released);
-        await _kit.SeedOrderAsync(broadcast, o => o.PrintedAt = null);
+        var pcOrder = await _kit.SeedOrderAsync(broadcast, o => o.PrintedAt = null);
+        var (pcA, pcB) = (_kit.OwnerReplicaId, _kit.ReplicaId);
+        var rewritable = await AddShipmentAsync(
+            _kit, Guid.ParseExact(pcOrder.CustomerId, "N"), pcB, pcOrder.Price, pcOrder.Id);
+        var rewritableBefore = await _kit.ShipmentAsync(rewritable);
         secrets.Add((await _kit.OrderAsync(printed)).MessageText);
         var before = await TableFingerprintsAsync();
 
@@ -224,6 +232,8 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
             .And.Contain("Yayın dışı satış (iptal edilmemiş): 2; basılmamış: 1")
             .And.Contain("masaüstlerinden silinecek")
             .And.Contain("--accept-off-broadcast-loss");
+        dry.Output.Should().Contain("Sahibi yeniden yazılacak dosya: 1").And.Contain($"{rewritable}: {pcB} → {pcA}",
+            "ön koşul: plan bu dosyayı yeniden yazar");
         (await TableFingerprintsAsync()).Should().Equal(before, "kuru koşu hiçbir şey yazmaz");
 
         var refused = await DisableAsync(_kit.LicenseId, apply: true, accept: false);
@@ -234,6 +244,8 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
         refused.Error.Should().Contain("--accept-off-broadcast-loss").And.Contain("hiçbir şey yazılmadı");
         (await ModeAsync(_kit.LicenseId)).Should().Be(SalesSyncMode.On);
         (await TableFingerprintsAsync()).Should().Equal(before, "mod, dosyalar ve siparişler değişmez");
+        (await _kit.ShipmentAsync(rewritable)).Should().BeEquivalentTo(rewritableBefore, o => o.Excluding(s => s.License),
+            "reddedilen --apply dosyanın kaynağını ve sürümünü yeniden yazmaz");
 
         var applied = await DisableAsync(_kit.LicenseId, apply: true, accept: true);
 
@@ -242,6 +254,9 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
         applied.Output.Should().Contain("Yayın dışı satış (iptal edilmemiş): 2; basılmamış: 1")
             .And.Contain("UYGULANDI: mod Off");
         (await ModeAsync(_kit.LicenseId)).Should().Be(SalesSyncMode.Off);
+        (await _kit.ShipmentAsync(rewritable)).Should().BeEquivalentTo(
+            new { OriginReplicaId = (Guid?)pcA, Version = rewritableBefore.Version + 1 },
+            "bayraklı --apply planı uygular");
 
         var allCancelled = await _kit.SecondLicenseAsync();
         await EnableOffBroadcastAsync(allCancelled);
@@ -272,6 +287,40 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
         foreach (var run in runs)
         foreach (var secret in secrets)
             (run.Output + run.Error).Should().NotContain(secret, "çıktıda müşteri, ad ve metin yok");
+    }
+
+    /// <summary>
+    /// Yayın dışı satış sayımı işlemden önce okunur. Sayım sıfır döndükten sonra, mod yazımından önce panelden bir satış
+    /// kaydedilir. Bayraksız <c>--apply</c> koşullu UPDATE'ten sonra, lisans satırı kilitliyken, aynı işlemde yeniden
+    /// sayar: satışı bulur, işlemi geri alır ve 1 döner; mod On kalır, satış yerindedir. Ardından bayraklı
+    /// <c>--apply</c> uygular.
+    /// </summary>
+    [Fact]
+    public async Task Disable_SayimdanSonraKaydedilenSatis_BayraksizUygulanmaz()
+    {
+        await AssertSqlServerAsync();
+        var customer = await SeedCustomerAsync(_kit);
+        var product = await _kit.SeedProductAsync();
+        var late = Guid.NewGuid();
+        var afterCount = new AfterOffBroadcastCount(async () =>
+            Succeeded(await SellAsync(_kit, customer, Line(late, product, 90m))));
+
+        var refused = await DisableAsync(_kit.LicenseId, apply: true, accept: false, afterCount);
+
+        afterCount.Fired.Should().BeTrue("ön koşul: satış sayımdan sonra, mod yazımından önce kaydedildi");
+        refused.Output.Should().Contain("Yayın dışı satış (iptal edilmemiş): 0; basılmamış: 0", "sayım satıştan önce okundu");
+        refused.Exit.Should().Be(1, refused.Output);
+        refused.Output.Should().NotContain("UYGULANDI");
+        refused.Error.Should().Contain("--accept-off-broadcast-loss").And.Contain("hiçbir şey yazılmadı");
+        (await ModeAsync(_kit.LicenseId)).Should().Be(SalesSyncMode.On, "işlem mod yazımı dahil geri alındı");
+        (await _kit.OrderAsync(late)).CancelledAt.Should().BeNull("satış yerinde");
+
+        var applied = await DisableAsync(_kit.LicenseId, apply: true, accept: true);
+
+        applied.Exit.Should().Be(0, applied.Error);
+        applied.Output.Should().Contain("Yayın dışı satış (iptal edilmemiş): 1; basılmamış: 1")
+            .And.Contain("UYGULANDI: mod Off");
+        (await ModeAsync(_kit.LicenseId)).Should().Be(SalesSyncMode.Off);
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
@@ -348,10 +397,16 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
         return shipment.Id;
     }
 
-    private async Task<(int Exit, string Output, string Error)> DisableAsync(Guid licenseId, bool apply, bool accept)
+    /// <param name="interceptor">Verilirse komut bu kesiciyi taşıyan kendi bağlamıyla koşar.</param>
+    private async Task<(int Exit, string Output, string Error)> DisableAsync(
+        Guid licenseId, bool apply, bool accept, IInterceptor? interceptor = null)
     {
         await using var scope = _factory.Services.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        await using var own = interceptor is null
+            ? null
+            : new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+                .UseSqlServer(_connection).AddInterceptors(interceptor).Options);
+        var db = own ?? scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var output = new StringWriter();
         var error = new StringWriter();
         var exit = await SalesSync.RunAsync(db, new SalesSync.DisableArgs(licenseId, apply, accept), output, error, default);
@@ -388,6 +443,36 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
             result[table] = (reader.GetInt64(0), reader.GetInt32(1));
         }
         return result;
+    }
+
+    /// <summary>
+    /// <c>disable</c>'ın yayın dışı satış sayımının okuyucusu kapanırken (sayı okundu, mod yazımının işlemi henüz
+    /// açılmadı) verilen işi bir kez çalıştırır.
+    /// </summary>
+    private sealed class AfterOffBroadcastCount(Func<Task> action) : DbCommandInterceptor
+    {
+        private int _fired;
+
+        public bool Fired => _fired == 1;
+
+        public override InterceptionResult DataReaderClosing(
+            DbCommand command, DataReaderClosingEventData eventData, InterceptionResult result)
+        {
+            if (IsDue(command)) action().GetAwaiter().GetResult();
+            return result;
+        }
+
+        public override async ValueTask<InterceptionResult> DataReaderClosingAsync(
+            DbCommand command, DataReaderClosingEventData eventData, InterceptionResult result)
+        {
+            if (IsDue(command)) await action();
+            return result;
+        }
+
+        private bool IsDue(DbCommand command) =>
+            command.CommandText.Contains("COUNT(*)", StringComparison.Ordinal)
+            && command.CommandText.Contains("[OffBroadcastDay] IS NOT NULL", StringComparison.Ordinal)
+            && Interlocked.Exchange(ref _fired, 1) == 0;
     }
 
     /// <summary>Sabit saat (<c>BankFeedWatchdogJobTests</c> deseni); yalnız komut servisine verilir.</summary>

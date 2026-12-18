@@ -32,8 +32,10 @@ namespace OrderDeck.LicenseServer.Tools;
 /// mod yazımından önce lisansın yayın dışı oturumlarındaki (<c>OffBroadcastDay</c> dolu) iptal edilmemiş sipariş
 /// sayısını ve bunların basılmamış olanlarını basar; sayı sıfırdan büyükse çıktı önce etiketleri basmayı, gerekirse
 /// satırları panelden iptal etmeyi önerir. Bu durumda <c>--apply</c> <c>--accept-off-broadcast-loss</c> olmadan
-/// hiçbir şey yazmadan 1 döner. Sayım işlemden önce okunur: sayımla mod yazımı arasında kaydedilen bir panel satışı
-/// (ya da modu bu işlemden önce okumuş, hâlâ uçuştaki bir <c>add-sale</c>) sayılmaz; kalan dar yarış budur.</para>
+/// hiçbir şey yazmadan 1 döner. Sayım işlemden önce okunur; bayraksız <c>--apply</c> koşullu UPDATE'ten sonra, lisans
+/// satırı kilitliyken, aynı işlemde yeniden sayar: sayımla mod yazımı arasında kaydedilmiş bir panel satışı varsa işlem
+/// geri alınır, 1. Modu bu işlemden önce okumuş ve yeniden sayımdan sonra kaydedilen, hâlâ uçuştaki bir
+/// <c>add-sale</c> sayılmaz; kalan dar yarış budur.</para>
 ///
 /// <para><b><c>--apply</c></b>, tek işlemde:
 /// <list type="number">
@@ -107,12 +109,13 @@ public static partial class SalesSync
             return 0;
         }
 
-        return await ApplyDisableAsync(db, args.License, now, output, error, ct);
+        return await ApplyDisableAsync(db, args.License, args.AcceptOffBroadcastLoss, now, output, error, ct);
     }
 
     /// <summary><c>--apply</c>'ın işlemi; bkz. sınıf dokümanı.</summary>
     private static async Task<int> ApplyDisableAsync(
-        LicenseDbContext db, Guid licenseId, DateTimeOffset now, TextWriter output, TextWriter error, CancellationToken ct)
+        LicenseDbContext db, Guid licenseId, bool acceptOffBroadcastLoss, DateTimeOffset now, TextWriter output,
+        TextWriter error, CancellationToken ct)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var updated = await db.Licenses
@@ -124,6 +127,18 @@ public static partial class SalesSync
         {
             await transaction.RollbackAsync(ct);
             error.WriteLine("Mod bu arada değişti (başka bir disable?); hiçbir şey yazılmadı. Komutu yeniden çalıştır.");
+            return 1;
+        }
+
+        // Yayın dışı satış sayımı işlemden önce okundu; sayımla bu UPDATE arasında kaydedilen satış burada, lisans satırı
+        // kilitliyken yakalanır.
+        if (!acceptOffBroadcastLoss
+            && await OffBroadcastSalesAsync(db, licenseId, ct) is { Uncancelled: > 0 } late)
+        {
+            await transaction.RollbackAsync(ct);
+            error.WriteLine($"Sayımdan sonra yayın dışı satış kaydedildi (iptal edilmemiş: {late.Uncancelled}; basılmamış: "
+                + $"{late.Unprinted}) ve --accept-off-broadcast-loss verilmedi; hiçbir şey yazılmadı, mod değişmedi. "
+                + "Komutu yeniden çalıştır.");
             return 1;
         }
 
