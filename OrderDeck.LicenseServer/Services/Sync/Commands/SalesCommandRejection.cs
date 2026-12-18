@@ -20,6 +20,8 @@ public sealed class SalesCommandRejection : Exception
     public const string CodeHandingOver = "handing-over";
     public const string CodeOwnerActive = "owner-active";
     public const string CodeTooManyCandidates = "too-many-candidates";
+    public const string CodeProductUnavailable = "product-unavailable";
+    public const string CodeCustomerUnavailable = "customer-unavailable";
 
     private SalesCommandRejection(
         int statusCode,
@@ -230,6 +232,28 @@ public sealed class SalesCommandRejection : Exception
     public static SalesCommandRejection ContentConflict(Guid orderId) =>
         new(StatusCodes.Status409Conflict, CodeContentConflict, "Bu sipariş Id'si sunucuda zaten kullanılıyor.",
             new Dictionary<string, object?> { ["orderId"] = orderId },
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>product-unavailable</c> (<c>add-sale</c>, plan 2026-12-18 D06): satılan ürünlerden biri bu lisansta yok,
+    /// arşivli, ya da satırın varyantı pasif, başka ürünün ya da eksenli üründe eksik. Katalog ürün kilidi altında okunur;
+    /// tek uygun olmayan satır bütün satışı reddeder, hiçbir şey (günün oturumu dahil) yazılmaz. Ret satılamayan ürünleri
+    /// (<c>productIds</c>) taşır; istemci seçimi yenileyip yeni istekle dener.
+    /// </summary>
+    public static SalesCommandRejection ProductUnavailable(IReadOnlyList<Guid> productIds) =>
+        new(StatusCodes.Status409Conflict, CodeProductUnavailable,
+            "Seçilen ürünlerden bazıları artık satılamıyor; ürün listesini yenileyip tekrar deneyin.",
+            new Dictionary<string, object?> { ["productIds"] = productIds },
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>customer-unavailable</c> (<c>add-sale</c>, plan 2026-12-18 D06): müşterinin bu lisansta satılabilir bir asıl
+    /// kaydı yok — projeksiyonu hiç gelmemiş, başka lisansın, ya da asıl kaydı KVKK ile silinmiş. Hiçbir şey yazılmaz.
+    /// </summary>
+    public static SalesCommandRejection CustomerUnavailable() =>
+        new(StatusCodes.Status409Conflict, CodeCustomerUnavailable,
+            "Müşteri kaydı bulunamadı ya da silinmiş.",
+            new Dictionary<string, object?>(),
             withCurrent: false);
 
     /// <summary>

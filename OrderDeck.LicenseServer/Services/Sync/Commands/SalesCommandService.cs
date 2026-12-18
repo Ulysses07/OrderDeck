@@ -52,7 +52,9 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   <c>stale</c> ve taze satırlar döner. Aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası (jeton ya da günlüğün
 ///   birincil anahtarı) günlük yeniden okunarak oynatılır: komut bir kez uygulanır, iki istek de aynı sonucu alır.
 ///   Komutun eklediği siparişin Id'sini eşzamanlı başka bir istek aldıysa (<c>add-backup</c>; birincil anahtar ihlali)
-///   409 <c>content-conflict</c>.</item>
+///   409 <c>content-conflict</c>. <c>add-sale</c>'de aynı <c>CommandId</c>'nin eşzamanlı ikinci kopyası ilk isteği gün
+///   kilidinde bekler ve kaydetmeden reddedilir (kimlik alınmış, ya da arada katalog değişmiş); servis geri almadan sonra
+///   günlüğü yeniden okur, ilk istek kaydettiyse onun sonucunu oynatır.</item>
 /// </list>
 /// <b>Bildirim yok:</b> komutlar push, WhatsApp etiket kuralı ya da shopper bildirimi üretmez (§10.2). Tek istisna
 /// <c>shipment-decision</c>: bir dosyanın durumu gerçekten değiştiyse işlem commit edildikten sonra
@@ -400,6 +402,19 @@ public sealed class SalesCommandService
         catch (SalesCommandRejection rejection)
         {
             await RollbackAsync(transaction);
+
+            // add-sale (plan 2026-12-18 D06): ilk istek işlenirken gelen tekrar günlüğü boş bulmuş, sonra ilk isteği gün
+            // kilidinde beklemiş olabilir; kimlik ya da katalog retti onun sonucunu açıklamaz (panel bu retlerde niyeti
+            // bırakır). İlk istek kaydettiyse onun sonucu oynatılır (DbUpdateException yolunun yaptığı gibi).
+            if (kind == AddSaleCommandHandler.KindName && await FindLogAsync(commandId, ct) is { } applied)
+            {
+                _log.LogInformation(
+                    "sales/commands: {Kind} reddi ({Code}) sonrası günlükte ilk istek bulundu, yeniden oynatılıyor "
+                    + "(license={LicenseId}, replica={ReplicaId}, command={CommandId})",
+                    kind, rejection.Code, licenseId, replicaId, commandId);
+                return await ReplayAsync(licenseId, commandId, applied, hash, expected, command, ct);
+            }
+
             _log.LogInformation(
                 "sales/commands: {Kind} reddedildi: {Code} (license={LicenseId}, replica={ReplicaId}, "
                 + "command={CommandId})",

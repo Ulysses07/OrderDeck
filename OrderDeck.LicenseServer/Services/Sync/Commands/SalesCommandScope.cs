@@ -54,6 +54,13 @@ public sealed class SalesCommandScope
 
     internal BackupProductLink BackupProducts { get; }
 
+    /// <summary>
+    /// Komutun bağlamı, servisin açtığı işlemle. Yalnız katalog adımı için (<c>add-sale</c>, plan 2026-12-18 D06): ürün
+    /// yapı kilitleri (<c>ProductStructureLock</c>) işlemin sahibi olan bu bağlamda alınır ve katalog onların altında,
+    /// aynı işlemde okunur. Yazım kapsamın yöntemlerinden geçer.
+    /// </summary>
+    internal LicenseDbContext Db => _db;
+
     /// <summary>Komutun sunucu anı: yazılan her zaman alanı ve birim damgası bu (istemci saati hiçbir yerde yok, §2).</summary>
     public DateTimeOffset Now { get; }
 
