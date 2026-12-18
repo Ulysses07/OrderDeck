@@ -224,7 +224,8 @@ public sealed class PanelBankScopeRelationalTests(SqlServerContainerFixture sql)
         state = await ExpectChangesAsync(connection, state, $"{why}: uyuşmayan başlık hiçbir şey yazmaz");
 
         // 7) Onay (başlıksız): fazla ödemeli havale tek ödeme, tek tahsis (200; 100 havuzda), tek adım ve tek olay yazar; bakiye
-        // hareketi yok; tek bildirim doğru alıcıya.
+        // hareketi yok; tek bildirim doğru alıcıya. Plandaki "tek hareket" = tek ödeme + tek tahsis; CustomerBalanceTransactions
+        // S5'e kadar yazılmaz.
         var confirmId = Guid.NewGuid();
         var confirmBody = ConfirmBody(customer, 1, confirmId, lease);
         var confirmed = await OkAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{tx}/confirm", confirmBody), $"{why}: onay");
@@ -252,9 +253,16 @@ public sealed class PanelBankScopeRelationalTests(SqlServerContainerFixture sql)
             .Should().Be(confirmed, $"{why}: aynı requestId ilk yanıtı döner");
         // Diğer lisansın ve yabancının havalesi iki yolda 404 (kendi müşterisiyle de, seçilen lisansın müşterisiyle de).
         foreach (var header in new[] { none, own })
+        {
             foreach (var (txId, who) in new[] { (otherTx, otherCustomer), (otherTx, customer), (foreignTx, customer) })
                 await ExpectStatusAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{txId}/confirm",
                     ConfirmBody(who, 1, Guid.NewGuid(), null), header), HttpStatusCode.NotFound, $"{why}: başka lisansın onayı");
+            // "Hayır" da işlemi lisansla çözer: kimlik tek başına başka lisansın sorusunu kapatamaz.
+            foreach (var txId in new[] { otherTx, foreignTx })
+                await ExpectStatusAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{txId}/decline",
+                    new { decisionRevision = 1, requestId = Guid.NewGuid() }, header), HttpStatusCode.NotFound,
+                    $"{why}: başka lisansın hayır yanıtı");
+        }
         state = await ExpectChangesAsync(connection, state, $"{why}: tekrar ve başka lisansın onayı hiçbir şey yazmaz");
         factory.Push.SentToShoppers.Should().HaveCount(1, $"{why}: tekrar bildirim göndermez");
 
@@ -288,9 +296,15 @@ public sealed class PanelBankScopeRelationalTests(SqlServerContainerFixture sql)
         (await OkAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{tx}/revert", revertBody), $"{why}: tekrar"))
             .Should().Be(reverted, $"{why}: aynı requestId ilk yanıtı döner");
         foreach (var header in new[] { none, own })
+        {
             await ExpectStatusAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{otherTx}/revert",
                 new { reason = "other", decisionRevision = 1, requestId = Guid.NewGuid() }, header), HttpStatusCode.NotFound,
                 $"{why}: başka lisansın geri alması");
+            foreach (var txId in new[] { otherTx, foreignTx })
+                await ExpectStatusAsync(await SendAsync(staff, HttpMethod.Post, $"{Route}/{txId}/decline",
+                    new { decisionRevision = 1, requestId = Guid.NewGuid() }, header), HttpStatusCode.NotFound,
+                    $"{why}: başka lisansın hayır yanıtı");
+        }
         state = await ExpectChangesAsync(connection, state, $"{why}: tekrar ve başka lisansın geri alması hiçbir şey yazmaz");
         factory.Push.SentToShoppers.Should().HaveCount(1, $"{why}: geri alma bildirim göndermez");
 
