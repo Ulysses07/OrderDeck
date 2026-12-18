@@ -88,7 +88,10 @@ public sealed class SalesCommandService
     private readonly SalesSyncOptions _options;
     private readonly BankOptions _bank;
     private readonly ILogger<SalesCommandService> _log;
+    private readonly TimeProvider _clock;
 
+    /// <param name="clock">Komutun sunucu anının (<see cref="SalesCommandScope.Now"/>) kaynağı; yayın dışı satışın günü
+    /// bu andan belirlenir. Varsayılan <see cref="TimeProvider.System"/>; testler sabit saat verir.</param>
     public SalesCommandService(
         LicenseDbContext db,
         SalesReplicaService replicas,
@@ -99,7 +102,8 @@ public sealed class SalesCommandService
         LabelRuleApplier labels,
         IOptions<SalesSyncOptions> options,
         IOptions<BankOptions> bankOptions,
-        ILogger<SalesCommandService> log)
+        ILogger<SalesCommandService> log,
+        TimeProvider? clock = null)
     {
         _db = db;
         _replicas = replicas;
@@ -111,6 +115,7 @@ public sealed class SalesCommandService
         _options = options.Value;
         _bank = bankOptions.Value;
         _log = log;
+        _clock = clock ?? TimeProvider.System;
     }
 
     /// <summary>Bir komutu işler. Lisans sahipliği çağıran uçta denetlenmiş olmalı.</summary>
@@ -195,7 +200,7 @@ public sealed class SalesCommandService
         ISalesCommand command,
         CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _clock.GetUtcNow();
         string status;
         string resultJson;
         SalesCommandResult result;

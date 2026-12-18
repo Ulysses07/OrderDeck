@@ -65,6 +65,15 @@ public static class SalesCommandLock
         $"ship:{licenseId:N}:{(Guid.TryParseExact(customerId, "N", out var id) ? id.ToString("N") : customerId)}";
 
     /// <summary>
+    /// Bir lisansın bir İstanbul günündeki yayın dışı oturumunun kilit adı (plan 2026-12-18 D03, tasarım §6): günün
+    /// oturumunu bulan ya da açan komut (<see cref="OffBroadcastSessions.GetOrCreateAsync"/>) bunu alır. Henüz var olmayan
+    /// satırı iki komutun birden açmasını önler; aynı günü isteyen ikinci komut satırı birincinin commit'inden sonra okur.
+    /// Gün sunucunun komut anından gelir; ad kültürden bağımsızdır (<c>yyyyMMdd</c>).
+    /// </summary>
+    public static string OffBroadcastResource(Guid licenseId, DateOnly day) =>
+        $"off-broadcast:{licenseId:N}:{day.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}";
+
+    /// <summary>
     /// Kilidi açık işlemde alır. İşlem yoksa (ilişkisel sağlayıcıda) programlama hatasıdır: kilit bir şeyi korumazdı.
     /// </summary>
     /// <param name="lockMode">Yalnız <see cref="ExclusiveMode"/> (varsayılan) ya da <see cref="SharedMode"/>.</param>

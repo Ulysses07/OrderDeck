@@ -578,6 +578,28 @@ public sealed class SalesCommandScope
     /// <summary>Komutun eklediği siparişler (<see cref="AddOrder"/>).</summary>
     internal IReadOnlyCollection<Guid> InsertedOrderIds => _inserted;
 
+    /// <summary>
+    /// Bu lisansın verilen İstanbul günündeki yayın dışı oturumu (<see cref="OffBroadcastSessions"/>), izlenerek: önce bu
+    /// kapsamda eklenmiş (henüz kaydedilmemiş) satır, yoksa veritabanı. Yalnız gün kilidi
+    /// (<see cref="SalesCommandLock.OffBroadcastResource"/>) altında çağrılır: günün tek yazıcısı aynı kilidi tutar ve
+    /// bırakmadan önce commit eder, kilitten sonra başlayan düz okuma (RCSI'da da) onun satırını görür.
+    /// </summary>
+    internal async Task<StreamSession?> FindOffBroadcastSessionAsync(DateOnly day, CancellationToken ct) =>
+        _db.StreamSessions.Local.FirstOrDefault(s => s.LicenseId == LicenseId && s.OffBroadcastDay == day)
+        ?? await _db.StreamSessions.SingleOrDefaultAsync(s => s.LicenseId == LicenseId && s.OffBroadcastDay == day, ct);
+
+    /// <summary>
+    /// Komutun açtığı yeni oturumu kaydeder (günün yayın dışı oturumu, <see cref="OffBroadcastSessions"/>): yalnız bu
+    /// lisansın satırı izlenir. Kaydetmeyi servis yapar.
+    /// </summary>
+    internal void AddSession(StreamSession session)
+    {
+        if (session.LicenseId != LicenseId)
+            throw new InvalidOperationException("Komut yalnız kendi lisansına oturum açar.");
+
+        _db.StreamSessions.Add(session);
+    }
+
     /// <summary>Kapsamın izlediği siparişler (değişenler bellekteki hâlleriyle).</summary>
     internal IReadOnlyCollection<Order> TrackedOrders => _orders.Values;
 
