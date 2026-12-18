@@ -22,6 +22,7 @@ public sealed class SalesCommandRejection : Exception
     public const string CodeTooManyCandidates = "too-many-candidates";
     public const string CodeProductUnavailable = "product-unavailable";
     public const string CodeCustomerUnavailable = "customer-unavailable";
+    public const string CodeOffBroadcastPrice = "off-broadcast-price";
 
     private SalesCommandRejection(
         int statusCode,
@@ -254,6 +255,19 @@ public sealed class SalesCommandRejection : Exception
         new(StatusCodes.Status409Conflict, CodeCustomerUnavailable,
             "Müşteri kaydı bulunamadı ya da silinmiş.",
             new Dictionary<string, object?>(),
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>off-broadcast-price</c> (<c>set-code-price</c>, plan 2026-12-18 D09): komutun yayını ya da plan adaylarından
+    /// birinin oturumu yayın dışı satış oturumudur (<c>OffBroadcastDay</c> dolu). O oturumda "bir kodun tek fiyatı" (DM5)
+    /// yoktur: her satış ayrı anlaşmadır, fiyat satır başınadır; düzeltme iptal edip yeniden eklemektir. Kalıcıdır,
+    /// yeniden denenmez; hiçbir şey yazılmaz (yayın oturumundaki plan satırları da). Ret adaylardaki yayın dışı
+    /// siparişleri (<c>orderIds</c>, Id'ye göre sıralı) taşır.
+    /// </summary>
+    public static SalesCommandRejection OffBroadcastPrice(IReadOnlyList<Guid> orderIds) =>
+        new(StatusCodes.Status409Conflict, CodeOffBroadcastPrice,
+            "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.",
+            new Dictionary<string, object?> { ["orderIds"] = orderIds },
             withCurrent: false);
 
     /// <summary>
