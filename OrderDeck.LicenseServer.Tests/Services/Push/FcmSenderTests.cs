@@ -7,8 +7,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.Push;
 
 /// <summary>
 /// FCM sender'ın hata kodu sınıflandırma logic'i — bu pure fonksiyon
-/// gerçek FCM HTTP çağrısı olmadan test edilebilir. End-to-end gönderim
-/// testi gerçek Firebase project + service account JSON gerektirir,
+/// gerçek FCM HTTP çağrısı olmadan test edilebilir. Göndericinin alıcı seçimi
+/// ve hazırladığı ileti listesi <see cref="FcmPanelDeliveryTests"/>'te, yalnız
+/// dış aktarım (<see cref="IFcmBatchTransport"/>) değiştirilerek sınanır. Google'a
+/// gerçek gönderim Firebase project + service account JSON gerektirir,
 /// onu manuel smoke test yapacağız (deploy doc).
 /// </summary>
 public class FcmSenderTests

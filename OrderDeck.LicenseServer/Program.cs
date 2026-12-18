@@ -563,6 +563,10 @@ public class Program
             var messaging = OrderDeck.LicenseServer.Services.Push
                 .FcmNotificationSender.InitializeMessaging(fcmOptions);
             builder.Services.AddSingleton(messaging);
+            // Dış FCM çağrısı; alıcı seçimi ve ileti hazırlığı göndericide (Y19).
+            builder.Services.AddSingleton<
+                OrderDeck.LicenseServer.Services.Push.IFcmBatchTransport,
+                OrderDeck.LicenseServer.Services.Push.FcmBatchTransport>();
 
             builder.Services.AddScoped<
                 OrderDeck.LicenseServer.Services.Push.INotificationSender,

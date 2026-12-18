@@ -152,7 +152,8 @@ public class ApiFactory : WebApplicationFactory<Program>
             if (emailDescriptor is not null) services.Remove(emailDescriptor);
             services.AddSingleton<IEmailSender>(Email);
 
-            // Push sender override — RecordingNotificationSender tüm bildirimi yakalar.
+            // Push sender override — RecordingNotificationSender tüm bildirimi yakalar. Alıcı seçmez: cihaz bazında
+            // kimin aldığı (Y19) gerçek FcmNotificationSender'la FcmPanelDeliveryTests'te sınanır.
             services.RemoveAll<INotificationSender>();
             services.AddSingleton<INotificationSender>(Push);
 

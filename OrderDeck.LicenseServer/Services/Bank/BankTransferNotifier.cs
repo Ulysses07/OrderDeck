@@ -33,8 +33,8 @@ public sealed class NewAwaitingTally
 /// Yayıncıya havale bildirimi (banka havalesi spec'i 2026-10-10 §6 "Yayıncıya push"; S3c planı Karar 4-5): koşuda yeni doğan
 /// <c>Awaiting</c> sorular lisans başına TEK bildirimde. Başlık <see cref="BroadcasterPushTexts.BankTransferTitle"/>, gövde yalnız
 /// sayı (<see cref="BroadcasterPushTexts.BankTransferBody"/>; ad ve tutar yok, §12), data <c>{type=bank-transfer, licenseId}</c>
-/// (sayı anahtarı yok). Alıcı lisansın kiracısı (<see cref="Domain.License.CustomerId"/>): tenant'ın bütün cihazları, stok personeli
-/// dahil (<see cref="INotificationSender.SendToCustomerAsync"/> rol ayırmıyor; gövde yalnız sayı taşıdığı için kabul).
+/// (sayı anahtarı yok). Alıcı lisansın kiracısı (<see cref="Domain.License.CustomerId"/>): sahibin cihazları ve ödemeler bölümü açık
+/// geçerli elemanlar (<see cref="PanelPushAudience.For"/>, Y19).
 /// <para><b>Kaynaklar.</b> Yalnız tarama koşusu (<see cref="BankMatchSweepJob"/>, lisans başına 1. aşama, 1b ve 3. aşama toplamı)
 /// ve sink (bağlantı başına; S3c planı Görev 5) çağırır, ikisi de <c>finally</c>'den ve <see cref="CancellationToken.None"/> ile:
 /// sorular commit edildi, iptal ya da koşunun hatası bildirimi düşürseydi tarama onları bir daha değerlendirmez
