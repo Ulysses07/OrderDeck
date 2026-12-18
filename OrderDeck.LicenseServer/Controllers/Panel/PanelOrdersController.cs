@@ -38,6 +38,12 @@ public sealed class PanelOrdersController : ControllerBase
         _db = db;
     }
 
+    /// <summary>Bilinmeyen, boş veya tekrarlı <c>kind</c> parametresinin 400 başlığı.</summary>
+    public const string InvalidKindTitle = "invalid-kind";
+
+    /// <param name="OffBroadcastDay">Doluysa satır lisansın o İstanbul günündeki yayın dışı satış oturumudur (telde
+    /// <c>yyyy-MM-dd</c>); yayında null. Yalnız <c>kind=all</c> okumasında dolu gelir. Bu oturumun <c>EndedAt</c>'i gün
+    /// sonudur, gün bitene kadar gelecektedir.</param>
     public sealed record SessionSummaryDto(
         Guid Id,
         string? Title,
@@ -45,7 +51,8 @@ public sealed class PanelOrdersController : ControllerBase
         DateTimeOffset? EndedAt,
         string Platforms,
         int OrderCount,
-        decimal TotalAmount);
+        decimal TotalAmount,
+        DateOnly? OffBroadcastDay);
 
     /// <summary>Rapor görünümünün yayın satırı (<c>view=reports</c>): yayın seçimi için; platform yok.</summary>
     public sealed record ReportSessionDto(
@@ -59,23 +66,38 @@ public sealed class PanelOrdersController : ControllerBase
     /// <summary>
     /// Yayın listesi. <c>view=orders</c> ve görünümsüz istek <see cref="SessionSummaryDto"/> (platform metni
     /// dahil), <c>view=reports</c> <see cref="ReportSessionDto"/> alır. Toplamlar ve sıralama görünümden bağımsız.
+    ///
+    /// <para><b>Tür (D14):</b> <c>kind=broadcast</c> (varsayılan; eski panel <c>kind</c> göndermez) yalnız yayınları,
+    /// <c>kind=all</c> yayın dışı günleri de döner. Süzgeç sıralı pencereden (<c>Take</c>) önce uygulanır, günlük
+    /// oturumlar yayın penceresini doldurmaz. Rapor görünümü <c>kind</c> ne olursa olsun yalnız yayındır. Bilinmeyen,
+    /// boş veya tekrarlı <c>kind</c> 400 <c>invalid-kind</c>.</para>
     /// </summary>
     [HttpGet("sessions")]
     [PanelAccess(PanelSection.Orders | PanelSection.Reports)]
     public async Task<IActionResult> ListSessions(
         [FromQuery] int take = 30,
+        [FromQuery] string? kind = null,
         CancellationToken ct = default)
     {
         var rejected = PanelViewScope.Resolve(this, PanelSection.Orders | PanelSection.Reports, out var view);
         if (rejected is not null) return rejected;
 
+        // Parametre verildiyse tam bir kez ve bilinen değerle; "?kind=" bağlamada null olur, sayıdan yakalanır.
+        if (Request.Query["kind"].Count > 1
+            || (Request.Query.ContainsKey("kind") && kind is not ("broadcast" or "all")))
+            return Problem(title: InvalidKindTitle,
+                detail: "Tür (kind) yalnız 'broadcast' veya 'all' olabilir ve bir kez verilir.", statusCode: 400);
+
         var customerId = User.GetTenantCustomerId();
         take = Math.Clamp(take, 1, 100);
 
+        var sessions = _db.StreamSessions.Where(s => s.License.CustomerId == customerId);
+        if (kind != "all" || view == PanelSection.Reports)
+            sessions = sessions.Where(s => s.OffBroadcastDay == null);
+
         // Her yayın için sipariş sayısı + toplam — server-side aggregate
         // (mobile başına ~30 satır geliyor, network maliyeti minimum).
-        var rows = await _db.StreamSessions
-            .Where(s => s.License.CustomerId == customerId)
+        var rows = await sessions
             .OrderByDescending(s => s.StartedAt)
             .Take(take)
             .Select(s => new SessionSummaryDto(
@@ -91,7 +113,8 @@ public sealed class PanelOrdersController : ControllerBase
                         && o.CancelledAt == null
                         && !o.IsTentativeBackup
                         && !o.IsShippingFee)
-                    .Sum(o => (decimal?)o.Price) ?? 0m))
+                    .Sum(o => (decimal?)o.Price) ?? 0m,
+                s.OffBroadcastDay))
             .ToListAsync(ct);
 
         if (view == PanelSection.Reports)

@@ -30,7 +30,8 @@ public sealed class PanelReportAccessTests(SqlServerContainerFixture sql)
     private static readonly string[] ReportSessionFields =
         ["id", "title", "startedAt", "endedAt", "orderCount", "totalAmount"];
 
-    private static readonly string[] OrderSessionFields = [.. ReportSessionFields, "platforms"];
+    /// <summary>Sipariş görünümü ve görünümsüz istek: rapor alanları, platform ve yayın dışı günü (D14; yayında null).</summary>
+    private static readonly string[] OrderSessionFields = [.. ReportSessionFields, "platforms", "offBroadcastDay"];
 
     private static readonly string[] CommonOrderFields =
     [
