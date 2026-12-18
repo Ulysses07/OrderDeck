@@ -32,7 +32,7 @@ public sealed class MainShellBackupRoutingTests
     {
         SalesEditTestBed? bed = null;
         var h = MainShellTestHarness.Build(licensed: licensed,
-            labelEditor: (db, labels) => (bed = new SalesEditTestBed(db, labels)).Router);
+            labelEditor: (db, labels, stock) => (bed = new SalesEditTestBed(db, labels, stock)).Router);
         return new Shell { H = h, Bed = bed! };
     }
 

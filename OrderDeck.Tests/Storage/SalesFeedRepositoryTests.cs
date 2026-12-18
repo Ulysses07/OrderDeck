@@ -35,6 +35,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
 
     private readonly string _path = Path.Combine(Path.GetTempPath(), $"od-salesfeed-{Guid.NewGuid():N}.db");
     private readonly SqliteConnectionFactory _db;
+    private readonly Guid _licenseId = Guid.NewGuid();
     private readonly SalesFeedRepository _feed;
     private readonly SessionRepository _sessions;
     private readonly LabelRepository _labels;
@@ -70,8 +71,8 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         IEnumerable<SalesFeedSession>? sessions = null,
         IEnumerable<SalesFeedCustomerDraft>? drafts = null,
         SalesFeedApplyOptions? options = null,
-        SalesFeedRepository? feed = null)
-        => (feed ?? _feed).ApplyItem(item, (sessions ?? []).ToList(), (drafts ?? []).ToList(), options ?? Plain, Now);
+        SalesFeedRepository? feed = null, long now = Now)
+        => (feed ?? _feed).ApplyItem(item, (sessions ?? []).ToList(), (drafts ?? []).ToList(), options ?? Plain, now, _licenseId);
 
     private static SalesFeedItem SessionItem(SalesFeedSession s) => new(SalesFeedItemKind.Session, 101, s, null, null);
     private static SalesFeedItem OrderItem(SalesFeedOrder o) => new(SalesFeedItemKind.Order, 102, null, o, null);
@@ -410,9 +411,11 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         after["PrintBatchId"].Should().Be("b-0002");
         after["PrintSeq"].Should().Be(2L);
         after["ServerVersion"].Should().Be(9L);
+        after["StockSyncedAt"].Should().Be(Now, "iptal stok birimini değiştirdi");
+        after["StockWaitLicenseId"].Should().Be(_licenseId.ToString("N"));
         foreach (var unchanged in new[]
                  {
-                     "SyncedAt", "StockSyncedAt", "Revision", "CustomerId", "SessionId", "Platform", "Username",
+                     "SyncedAt", "Revision", "CustomerId", "SessionId", "Platform", "Username",
                      "DisplayName", "MessageText", "Code", "AddedAt", "IsShippingFee", "IsBackupPromoted", "ProductId",
                      "ProductVariantId", "ParentLabelId",
                  })
@@ -423,6 +426,34 @@ public sealed class SalesFeedRepositoryTests : IDisposable
     }
 
     // ── (g) yeni satır ────────────────────────────────────────────────────
+
+    [Fact]
+    public void VarOlanEtiketinStokDegisikligi_YanitAniniAlir_TekrarVeFiyatUzatmaz()
+    {
+        var sessionId = LocalSession(endedAt: LocalEndedAt, synced: true);
+        var customerId = InsertCustomer($"izleyici-{Guid.NewGuid():N}");
+        var pid = NewId();
+        var id = InsertLocalLabel(sessionId, customerId, synced: true, productId: pid);
+        var order = Order(sessionId, customerId, id, productId: pid) with { CancelledAt = Now - 5 };
+        Apply(OrderItem(order));
+        // Yerleşmiş satışın düşümü replikada: sunucu iptali ikinci kez düşmez.
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+        var row = LabelRow(id);
+        row["StockSyncedAt"].Should().Be(Now);
+        row["StockWaitLicenseId"].Should().Be(_licenseId.ToString("N"));
+        Apply(OrderItem(order), now: Now + 20).Status.Should().Be(SalesFeedApplyStatus.Unchanged);
+        var priced = order with { Price = 90, Version = order.Version + 1 };
+        Apply(OrderItem(priced), now: Now + 40);
+        LabelRow(id)["StockSyncedAt"].Should().Be(Now);
+        Apply(OrderItem(order with { CancelledAt = null })).Status.Should().Be(SalesFeedApplyStatus.Unchanged);
+        LabelRow(id)["CancelledAt"].Should().Be(order.CancelledAt);
+
+        // Sunucu iptali geri aldı: tek düşüm.
+        Apply(OrderItem(priced with { CancelledAt = null, CancelReason = null, Version = priced.Version + 1 }),
+            now: Now + 60);
+        _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+        LabelRow(id)["StockSyncedAt"].Should().Be(Now + 60);
+    }
 
     [Fact]
     public void Yeni_satir_onayli_ve_stokta_sayilmis_dogar()

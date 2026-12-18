@@ -49,7 +49,7 @@ public class MigrationRunnerTests
         tables.Should().NotContain("LabelBackup");
 
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(50);
+        version.Should().Be(51);
 
         // Migration 018 added the Shipment table for kümülatif kargo dosyası.
         tables.Should().Contain("Shipment");
@@ -76,6 +76,14 @@ public class MigrationRunnerTests
         // "sunucu bu satırı stok defterine yazdı mı" damgası.
         conn.Query<string>("SELECT name FROM pragma_table_info('Label')")
             .Should().Contain("StockSyncedAt");
+        conn.ExecuteScalar<int>("""
+            SELECT COUNT(*) FROM pragma_table_info('Label')
+            WHERE name = 'StockWaitLicenseId' AND type = 'TEXT' AND "notnull" = 0 AND dflt_value IS NULL
+            """).Should().Be(1);
+        conn.ExecuteScalar<int>("""
+            SELECT COUNT(*) FROM pragma_table_info('Label')
+            WHERE name = 'StockInReplica' AND type = 'INTEGER' AND "notnull" = 1 AND dflt_value = '0'
+            """).Should().Be(1);
 
         var customerColumns = conn.Query<string>(
             "SELECT name FROM pragma_table_info('Customer')").AsList();
@@ -102,7 +110,7 @@ public class MigrationRunnerTests
 
         using var conn = db.Open();
         var version = conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(50);
+        version.Should().Be(51);
     }
 
     [Fact]

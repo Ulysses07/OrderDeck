@@ -348,8 +348,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         lock (_gate) Script(endpoint).Enqueue(() => ProblemResponse(status, title, "fake", extensions));
     }
 
-    /// <summary>Bu uca gelen sıradaki istek NORMAL işlenir (komut uygulanır, günlüğe yazılır), ama yanıt istemciye
-    /// varmaz: HttpClient zaman aşımı (<see cref="TaskCanceledException"/>). Yanıtı kaybolan komut.</summary>
+    /// <summary>Komut veya gönderim sunucuda işlenir. Yanıt istemciye ulaşmadan
+    /// HttpClient zaman aşımına uğrar (<see cref="TaskCanceledException"/>).</summary>
     public void LoseNextResponse(string endpoint)
     {
         lock (_gate) _lostResponses.Add(endpoint);
@@ -679,12 +679,19 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
 
             DuringPush?.Invoke(endpoint);
 
-            return endpoint switch
+            var response = endpoint switch
             {
                 OrdersSync => HandleOrders(licenseId, raw),
                 SessionsSync => HandleSessions(licenseId, raw),
                 _ => HandleShipments(licenseId, raw),
             };
+            lock (_gate)
+                if (_lostResponses.Remove(endpoint))
+                {
+                    response.Dispose();
+                    throw new TaskCanceledException("Sunucuda yazıldı, yanıt kayboldu.");
+                }
+            return response;
         }
         finally
         {

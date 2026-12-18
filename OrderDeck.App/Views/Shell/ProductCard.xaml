@@ -159,6 +159,10 @@
                         Text="{Binding SellerAxisSuffix, Mode=OneWay}"
                         Foreground="{StaticResource OD.Brush.TextDim}"/></TextBlock>
 
+                <TextBlock Text="Stok yenilenemedi. Gösterilen sayılar güncel olmayabilir."
+                           TextWrapping="Wrap" Foreground="{StaticResource OD.Brush.Accent}"
+                           Margin="{StaticResource OD.Pad.Top5}"
+                           Visibility="{Binding StockRefreshFailed, Converter={StaticResource BoolToVisibleConverter}}"/>
                 <TextBlock Text="VARYANTLAR" Style="{StaticResource OD.Text.Micro}"
                            Margin="{StaticResource OD.Pad.Top5}"
                            Visibility="{Binding HasVisibleVariants,

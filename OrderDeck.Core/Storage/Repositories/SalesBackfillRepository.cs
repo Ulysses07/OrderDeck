@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using Dapper;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
 
@@ -77,8 +78,13 @@ public readonly record struct BackfillCompletionState(int AwaitingPush, int NotA
 public sealed class SalesBackfillRepository
 {
     private readonly IDbConnectionFactory _factory;
+    private readonly StockBalanceProvider? _stock;
 
-    public SalesBackfillRepository(IDbConnectionFactory factory) => _factory = factory;
+    public SalesBackfillRepository(IDbConnectionFactory factory, StockBalanceProvider? stock = null)
+    {
+        _factory = factory;
+        _stock = stock;
+    }
 
     /// <summary>Yerel, onaylı oturumlar; <paramref name="afterRowId"/>'den sonra, rowid sırasıyla ve imleçten sonraki
     /// ilk bekleyen oturumdan önce (imleç onu geçmez). Boşsa <see cref="GetSessionWait"/> nedenini söyler.</summary>
@@ -269,7 +275,8 @@ public sealed class SalesBackfillRepository
     /// <param name="units">Ayrışan birimler (teldeki adlarıyla, <see cref="SalesPushUnits"/>).</param>
     public BackfillRequeueOutcome Requeue(string labelId, IReadOnlyCollection<string> units, long now)
     {
-        var stock = units.Contains(SalesPushUnits.Cancel) || units.Contains(SalesPushUnits.Backup);
+        var cancel = units.Contains(SalesPushUnits.Cancel);
+        var stock = cancel || units.Contains(SalesPushUnits.Backup);
         using var write = DbWrite.Begin(_factory);
         var syncedAt = write.Connection.QuerySingleOrDefault<SyncedRow>(
             "SELECT SyncedAt FROM Label WHERE Id = @labelId", new { labelId }, write.Transaction);
@@ -279,16 +286,29 @@ public sealed class SalesBackfillRepository
         if (pending && IsTracked(write, labelId)) return BackfillRequeueOutcome.AlreadyQueued;
 
         // SET ifadeleri eski satırla değerlendirilir: Revision yalnız onaylı satırda artar.
-        write.Connection.Execute(
+        // İptal birimi ayrışmış yerel iptalde sunucunun kopyası etkindir: düşümü replikada
+        // sayılır, iptal ikinci kez düşülmez. Diğer durumlarda yerleşik düşüm saklanır.
+        void Write() => write.Connection.Execute(
             @"UPDATE Label SET
                   Revision = CASE WHEN SyncedAt IS NOT NULL THEN Revision + 1 ELSE Revision END,
                   SyncedAt = NULL,
-                  StockSyncedAt = CASE WHEN @stock THEN NULL ELSE StockSyncedAt END
+                  StockSyncedAt = CASE WHEN @stock THEN NULL ELSE StockSyncedAt END,
+                  StockWaitLicenseId = CASE WHEN @stock THEN NULL ELSE StockWaitLicenseId END,
+                  StockInReplica = CASE
+                      WHEN NOT @stock THEN StockInReplica
+                      WHEN @cancel AND CancelledAt IS NOT NULL THEN 1
+                      WHEN StockSyncedAt IS NOT NULL AND StockWaitLicenseId IS NULL
+                          THEN (CancelledAt IS NULL AND IsTentativeBackup = 0)
+                      ELSE StockInReplica END
               WHERE Id = @labelId",
-            new { labelId, stock }, write.Transaction);
+            new { labelId, stock, cancel }, write.Transaction);
+        var stockChanged = false;
+        if (_stock is null || !stock) Write();
+        else stockChanged = LabelRepository.ChangesPendingStock(write.Connection, write.Transaction, [labelId], Write);
         SalesConflictLog.Insert(write.Connection, write.Transaction, now, labelId,
             SalesConflictLog.BackfillRequeued, SalesConflictLog.UnitsReason(units));
         write.Commit();
+        if (stockChanged) _stock?.RaiseBalancesChanged();
         return pending ? BackfillRequeueOutcome.Tracked : BackfillRequeueOutcome.Requeued;
     }
 

@@ -1,4 +1,6 @@
+using Dapper;
 using FluentAssertions;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
@@ -10,8 +12,8 @@ using Xunit;
 namespace OrderDeck.Tests.Storage;
 
 /// <summary>
-/// Gösterilen bakiyenin yerel yarısı. Filtre sunucudaki defter sayma kuralının
-/// birebir aynası olmalı — biri kayarsa iki taraf kalıcı olarak ayrışır.
+/// Gösterilen bakiyenin yerel yarısı. Sunucunun onayladığı düşüm de
+/// uygun stok turuna kadar kartta kalır.
 /// </summary>
 public class LabelRepositoryPendingStockTests
 {
@@ -36,6 +38,80 @@ public class LabelRepositoryPendingStockTests
         new(id, "s1", "c1", "instagram", "@a", "mesaj", "A12", 100m, 150, 200,
             IsTentativeBackup: tentative, IsShippingFee: shippingFee,
             SyncedAt: syncedAt, ProductId: productId, ProductVariantId: variantId);
+
+    [Theory]
+    [InlineData(49)]
+    [InlineData(50)]
+    public void Goc051_EskiBekleyeniSahipsizKorur_OnayliyiYenidenDusmez(int surum)
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(surum)).Run();
+        var pid = Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        var other = Guid.NewGuid().ToString("N");
+        using var conn = db.Open();
+        conn.Execute("""
+            INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt)
+            VALUES (@id, 'instagram', @username, 1, 1);
+            INSERT INTO StreamSession (Id, StartedAt) VALUES (@id, 1);
+            INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt,
+                               ProductId, StockSyncedAt, SyncedAt)
+            VALUES (@id, @id, @id, 'instagram', @username, '', 90, 1, @pid, NULL, NULL),
+                   (@other, @id, @id, 'instagram', @username, '', 90, 2, @pid, 10, NULL);
+            """, new { id, other, pid, username = $"izleyici-{Guid.NewGuid():N}" });
+
+        new MigrationRunner(db).Run();
+
+        var repo = new LabelRepository(db);
+        repo.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+        conn.ExecuteScalar<int>("SELECT COUNT(*) FROM Label WHERE StockWaitLicenseId IS NOT NULL").Should().Be(0);
+        var licenseId = Guid.NewGuid();
+        repo.MarkSyncedBatch([new(id, 0, 1), new(other, 0, 1)], 40, licenseId);
+        repo.HasUnsynced().Should().BeFalse();
+        repo.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+        conn.QuerySingle<(long, string)>("SELECT StockSyncedAt, StockWaitLicenseId FROM Label WHERE Id=@id", new { id })
+            .Should().Be((40L, licenseId.ToString("N")));
+        conn.QuerySingle<(long, string?)>("SELECT StockSyncedAt, StockWaitLicenseId FROM Label WHERE Id=@other", new { other })
+            .Should().Be((10L, null));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TekilVeKargoBagliOnay_IlkDamgaVeLisansKorunur(bool kargo)
+    {
+        var (db, repo) = Fx();
+        using var disposer = db;
+        using var conn = db.Open();
+        var pid = Guid.NewGuid().ToString("N");
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var id = Guid.NewGuid().ToString("N");
+        var shipment = Guid.NewGuid().ToString("N");
+        repo.Insert(Row(id, pid, null));
+        conn.Execute("UPDATE SalesSyncState SET Mode=1 WHERE Id=1");
+        void Ack(long now, long rev, Guid licenseId)
+        {
+            if (kargo) repo.MarkSyncedBatch([new(id, rev, 1, true, shipment)], now, licenseId);
+            else repo.MarkSynced(id, now, rev, licenseId);
+        }
+        Ack(100, 0, first);
+        repo.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+        repo.HasUnsynced().Should().BeFalse();
+        repo.GetById(id)!.ShipmentId.Should().Be(kargo ? shipment : null);
+        repo.MarkPrinted([id], 110);
+        Ack(200, 1, second);
+        (long? Time, string? Owner) Wait() => conn.QuerySingle<(long?, string?)>(
+            "SELECT StockSyncedAt, StockWaitLicenseId FROM Label WHERE Id=@id", new { id });
+        Wait().Should().Be((100L, first.ToString("N")));
+        repo.MarkCancelled([id], 210, CancelReasonCodes.Customer);
+        Ack(220, 1, second);
+        Wait().Should().Be((null, null));
+        repo.HasUnsynced().Should().BeTrue();
+        Ack(230, 2, second);
+        Wait().Should().Be((230L, second.ToString("N")));
+        repo.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+    }
 
     [Fact]
     public void Counts_unsynced_labels_per_variant()
@@ -70,10 +146,14 @@ public class LabelRepositoryPendingStockTests
 
         repo.GetPendingStockDeltas(pid).Should()
             .ContainSingle().Which.PendingCount.Should().Be(1);
+
+        repo.MarkSyncedBatch([new("l3", 0, 1), new("l4", 0, 1)], 3000, Guid.NewGuid()).Should().Be(2);
+        using var c = db.Open();
+        c.ExecuteScalar<int>("SELECT COUNT(*) FROM Label WHERE StockWaitLicenseId IS NOT NULL").Should().Be(0);
     }
 
     [Fact]
-    public void Excludes_cancelled_labels()
+    public void Excludes_cancelled_labels_yalniz_bekleme_bitince()
     {
         var (db, repo) = Fx();
         using var _ = db;
@@ -83,9 +163,85 @@ public class LabelRepositoryPendingStockTests
         repo.Insert(Row("l2", pid, null));
         // Insert kasıtlı olarak CancelledAt yazmıyor; iptal sonradan oluyor.
         repo.MarkCancelled(new[] { "l2" }, 300, "test");
+        repo.GetPendingStockDeltas(pid).Should().ContainSingle().Which.PendingCount.Should().Be(2);
+
+        // İptalin onayı ve uygun stok turu tamamlandı.
+        using var conn = db.Open();
+        conn.Execute("UPDATE Label SET SyncedAt=400, StockSyncedAt=400, StockWaitLicenseId=NULL WHERE Id='l2'");
 
         repo.GetPendingStockDeltas(pid).Should()
             .ContainSingle().Which.PendingCount.Should().Be(1);
+    }
+
+    // Kart = son mutlak replika − bekleyen düşümler.
+    private static StockBalanceProvider Card(InMemorySqlite db, LabelRepository repo, string pid, int replica)
+    {
+        var balances = new StockBalanceRepository(db);
+        balances.ApplyPage([new CatalogStockBalance(pid, null, replica)],
+            new StockCursor(DateTimeOffset.UnixEpoch, Guid.NewGuid())).Should().BeTrue();
+        return new StockBalanceProvider(balances, repo);
+    }
+
+    [Fact]
+    public void YerlesmisSatisIptal_KartIkiEksikGostermez()
+    {
+        var (db, repo) = Fx();
+        using var _ = db;
+        var pid = Guid.NewGuid().ToString("N");
+        // Onaylanmış ve stok turu bitmiş satış: düşümü replikada (gerçek 20 → 19).
+        repo.Insert(Row("l1", pid, null, syncedAt: 1000));
+        var card = Card(db, repo, pid, 19);
+        card.ForProduct(pid).Total.Should().Be(19);
+
+        repo.MarkCancelled(new[] { "l1" }, 1100, "test");
+        card.ForProduct(pid).Total.Should().Be(19, "iptal onaylanana dek replika; gerçek 20, asla 18");
+        repo.GetPendingStockDeltas(pid).Should().BeEmpty();
+        repo.MarkSynced("l1", 1200, revision: 1, licenseId: Guid.NewGuid());
+        card.ForProduct(pid).Total.Should().Be(19);
+        Card(db, repo, pid, 20).ForProduct(pid).Total.Should().Be(20, "replika iptali getirdi");
+
+        // Hiç onaylanmamış satışın iptali bugünkü gibi onaya dek bir eksik bekler.
+        repo.Insert(Row("l2", pid, null));
+        repo.MarkCancelled(new[] { "l2" }, 1300, "test");
+        card.ForProduct(pid).Total.Should().Be(19);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IptalGeriAlIptal_KaliciCiftDusumYok(bool cevrimici)
+    {
+        var (db, repo) = Fx();
+        using var _ = db;
+        using var conn = db.Open();
+        var pid = Guid.NewGuid().ToString("N");
+        var license = Guid.NewGuid();
+        repo.Insert(Row("l1", pid, null, syncedAt: 1000));
+        var card = Card(db, repo, pid, 19);
+        void Onay(long now)
+        {
+            if (cevrimici) repo.MarkSynced("l1", now, repo.GetById("l1")!.Revision, license);
+        }
+
+        repo.MarkCancelled(new[] { "l1" }, 1100, "test");
+        Onay(1110);
+        card.ForProduct(pid).Total.Should().Be(19);
+        repo.Uncancel(new[] { "l1" });
+        Onay(1120);
+        card.ForProduct(pid).Total.Should().Be(18, "geri alma onaylanana dek gerçek 19'dan en çok bir eksik");
+        repo.MarkCancelled(new[] { "l1" }, 1200, "test");
+        Onay(1210);
+        card.ForProduct(pid).Total.Should().Be(19);
+
+        // Son iptal iletildi; uygun tur 20'yi getirdi ve beklemeyi kapattı (S23'ün kapanışı elle).
+        repo.MarkSynced("l1", 1300, repo.GetById("l1")!.Revision, license);
+        conn.Execute("UPDATE Label SET StockWaitLicenseId=NULL WHERE Id='l1'").Should().Be(1);
+        Card(db, repo, pid, 20).ForProduct(pid).Total.Should().Be(20);
+        repo.GetPendingStockDeltas(pid).Should().BeEmpty();
+
+        // Kapanmış iptalin geri alınması tek düşüm.
+        repo.Uncancel(new[] { "l1" });
+        card.ForProduct(pid).Total.Should().Be(19);
     }
 
     [Fact]
@@ -126,7 +282,9 @@ public class LabelRepositoryPendingStockTests
 
         var pid = Guid.NewGuid().ToString("N");
         repo.Insert(Row("l1", pid, null));
-        repo.MarkSynced("l1", 2000, revision: 0);
+        repo.MarkSynced("l1", 2000, revision: 0, licenseId: Guid.NewGuid());
+        using var c = db.Open();
+        c.Execute("UPDATE Label SET StockWaitLicenseId=NULL WHERE Id='l1'").Should().Be(1);
 
         repo.MarkPrinted(new[] { "l1" }, 2500);
 
@@ -136,6 +294,9 @@ public class LabelRepositoryPendingStockTests
         // yazdırılan adet kadar EKSİK gösterir.
         repo.GetPendingStockDeltas(pid).Should().BeEmpty();
         repo.GetUnsynced().Should().ContainSingle().Which.Id.Should().Be("l1");
+        repo.MarkSynced("l1", 3000, revision: 1, licenseId: Guid.NewGuid());
+        repo.GetPendingStockDeltas(pid).Should().BeEmpty();
+        c.ExecuteScalar<long>("SELECT StockSyncedAt FROM Label").Should().Be(2000);
     }
 
     [Fact]
@@ -146,11 +307,16 @@ public class LabelRepositoryPendingStockTests
 
         var pid = Guid.NewGuid().ToString("N");
         repo.Insert(Row("l1", pid, null));
-        repo.MarkSynced("l1", 2000, revision: 0);
+        repo.MarkSynced("l1", 2000, revision: 0, licenseId: Guid.NewGuid());
+        using var c = db.Open();
+        c.Execute("UPDATE Label SET StockWaitLicenseId=NULL WHERE Id='l1'").Should().Be(1);
 
         repo.UpdatePrice("l1", 250m);
 
         repo.GetPendingStockDeltas(pid).Should().BeEmpty();
+        repo.MarkSynced("l1", 3000, revision: 1, licenseId: Guid.NewGuid());
+        repo.GetPendingStockDeltas(pid).Should().BeEmpty();
+        c.ExecuteScalar<long>("SELECT StockSyncedAt FROM Label").Should().Be(2000);
     }
 
     [Fact]
@@ -161,10 +327,13 @@ public class LabelRepositoryPendingStockTests
 
         var pid = Guid.NewGuid().ToString("N");
         repo.Insert(Row("l1", pid, null));
-        repo.MarkSynced("l1", 2000, revision: 0);
+        repo.MarkSynced("l1", 2000, revision: 0, licenseId: Guid.NewGuid());
         repo.MarkCancelled(new[] { "l1" }, 2100, "test");
         // İptal Revision'ı 1'e çıkardı; onay güncel revision ile geliyor.
-        repo.MarkSynced("l1", 2200, revision: 1);   // iptal sunucuya gitti → hareket silindi
+        repo.MarkSynced("l1", 2200, revision: 1, licenseId: Guid.NewGuid());
+        using var conn = db.Open();
+        conn.Execute("UPDATE Label SET StockWaitLicenseId=NULL WHERE Id='l1'");
+        repo.GetPendingStockDeltas(pid).Should().BeEmpty();
 
         repo.Uncancel(new[] { "l1" });
 
@@ -182,7 +351,7 @@ public class LabelRepositoryPendingStockTests
 
         var pid = Guid.NewGuid().ToString("N");
         repo.Insert(Row("l1", pid, null, tentative: true));
-        repo.MarkSynced("l1", 2000, revision: 0);   // sunucu geçici yedek gördü → hareket yok
+        repo.MarkSynced("l1", 2000, revision: 0, licenseId: Guid.NewGuid());   // sunucu geçici yedek gördü → hareket yok
 
         repo.ConfirmTentativeBackups(new[] { "l1" });
 
@@ -199,7 +368,7 @@ public class LabelRepositoryPendingStockTests
 
         var pid = Guid.NewGuid().ToString("N");
         repo.Insert(Row("l1", pid, null, tentative: true));
-        repo.MarkSynced("l1", 2000, revision: 0);
+        repo.MarkSynced("l1", 2000, revision: 0, licenseId: Guid.NewGuid());
 
         repo.ConfirmTentativeBackups(new[] { "l1" });
 

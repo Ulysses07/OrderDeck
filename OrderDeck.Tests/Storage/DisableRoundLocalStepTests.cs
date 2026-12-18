@@ -102,7 +102,7 @@ public sealed class DisableRoundLocalStepTests : IDisposable
             null, null, null);
         (feed ?? new SalesFeedRepository(_db)).ApplyItem(
             new SalesFeedItem(SalesFeedItemKind.Order, 1, null, order, null), [session], [],
-            new SalesFeedApplyOptions(ApplyShipments: true, CountCatchUpOverwrite: false), Now);
+            new SalesFeedApplyOptions(ApplyShipments: true, CountCatchUpOverwrite: false), Now, Guid.NewGuid());
         return order.Id;
     }
 

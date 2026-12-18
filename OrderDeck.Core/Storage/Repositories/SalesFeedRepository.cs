@@ -4,6 +4,7 @@ using System.Data;
 using System.Linq;
 using System.Text.Json;
 using Dapper;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
@@ -61,13 +62,15 @@ public sealed class SalesFeedRepository
 {
     private readonly IDbConnectionFactory _factory;
     private readonly CustomerBusySet? _busy;
+    private readonly StockBalanceProvider? _stock;
 
     /// <param name="busy">Ödeme akışındaki müşteriler (U13). DI tekil örneği verir; null yalnız testlerde (hiçbir
     /// müşteri meşgul sayılmaz).</param>
-    public SalesFeedRepository(IDbConnectionFactory factory, CustomerBusySet? busy = null)
+    public SalesFeedRepository(IDbConnectionFactory factory, CustomerBusySet? busy = null, StockBalanceProvider? stock = null)
     {
         _factory = factory;
         _busy = busy;
+        _stock = stock;
     }
 
     /// <summary>Tek akış öğesini kendi <see cref="SyncApplyScope"/> işleminde uygular.</summary>
@@ -80,7 +83,7 @@ public sealed class SalesFeedRepository
         IReadOnlyCollection<SalesFeedSession> sideSessions,
         IReadOnlyCollection<SalesFeedCustomerDraft> drafts,
         SalesFeedApplyOptions options,
-        long now)
+        long now, Guid licenseId)
     {
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(sideSessions);
@@ -92,7 +95,7 @@ public sealed class SalesFeedRepository
             case SalesFeedItemKind.Session:
                 return ApplySession(item.Session ?? throw Missing(item), options, now);
             case SalesFeedItemKind.Order:
-                return ApplyOrder(item.Order ?? throw Missing(item), sideSessions, drafts, options, now);
+                return ApplyOrder(item.Order ?? throw Missing(item), sideSessions, drafts, options, now, licenseId);
             case SalesFeedItemKind.Shipment:
                 var shipment = item.Shipment ?? throw Missing(item);
                 return options.ApplyShipments
@@ -208,7 +211,8 @@ public sealed class SalesFeedRepository
     private const string ReadLabelSql = @"
         SELECT l.CustomerId, l.Price, l.PriceCorrectedAt, l.PaidPrice, l.CancelledAt, l.CancelReason,
                l.IsTentativeBackup, l.ShipmentId, l.PrintedAt, l.PrintBatchId, l.PrintSeq,
-               l.SyncedAt, l.StockSyncedAt, l.ServerVersion, s.Origin AS SessionOrigin
+               l.ProductId, l.IsShippingFee, l.SyncedAt, l.StockSyncedAt, l.StockWaitLicenseId, l.StockInReplica,
+               l.ServerVersion, s.Origin AS SessionOrigin
           FROM Label l LEFT JOIN StreamSession s ON s.Id = l.SessionId
          WHERE l.Id = @id";
 
@@ -228,7 +232,7 @@ public sealed class SalesFeedRepository
            @ShipmentId, @ProductId, @ProductVariantId, @PrintBatchId, @PrintSeq, @PriceCorrectedAt, @PaidPrice,
            @Version, @Now, @Now)";
 
-    /// <summary>Var olan onaylı satıra değişen birimler ve sürüm. <c>StockSyncedAt</c> yalnız boşsa onayla doldurulur.
+    /// <summary>Var olan onaylı satıra değişen birimler ve sürüm. Stok değiştiyse yeni bekleme başlar.
     /// <c>SyncedAt IS NOT NULL</c>: U5 işlem içinde zaten denetlendi; savunma.</summary>
     private const string WriteUnitsSql = @"
         UPDATE Label SET
@@ -243,7 +247,9 @@ public sealed class SalesFeedRepository
                PrintBatchId      = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                PrintSeq          = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
                ServerVersion     = @Version,
-               StockSyncedAt     = COALESCE(StockSyncedAt, SyncedAt)
+               StockSyncedAt     = @StockSyncedAt,
+               StockWaitLicenseId = @StockWaitLicenseId,
+               StockInReplica    = @StockInReplica
          WHERE Id = @Id AND SyncedAt IS NOT NULL";
 
     private SalesFeedApplyResult ApplyOrder(
@@ -251,14 +257,15 @@ public sealed class SalesFeedRepository
         IReadOnlyCollection<SalesFeedSession> sideSessions,
         IReadOnlyCollection<SalesFeedCustomerDraft> drafts,
         SalesFeedApplyOptions options,
-        long now)
+        long now, Guid licenseId)
     {
         if (order.SessionId is not { } sessionId)
             throw new SalesFeedContractException($"Sipariş oturumsuz: {order.Id}.");
         var side = sideSessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal));
         var draft = drafts.FirstOrDefault(d => string.Equals(d.Id, order.CustomerId, StringComparison.Ordinal));
 
-        return Locked(isBusy =>
+        var stockChanged = false;
+        var result = Locked(isBusy =>
         {
             using var scope = SyncApplyScope.Begin(_factory);
             var conn = scope.Connection;
@@ -329,7 +336,13 @@ public sealed class SalesFeedRepository
                     catchUp = 1;
                 }
                 if (changed.Count > 0 || versionChanged || local.StockSyncedAt is null)
-                    WriteUnits(conn, tx, order, changed);
+                {
+                    var stock = local.Confirm(now, licenseId, order.CancelledAt, order.IsTentativeBackup);
+                    void Write() => WriteUnits(conn, tx, order, changed, stock);
+                    // Kart yalnız bekleyen düşümler değiştiyse yenilenir; okuma yazımla aynı işlemde.
+                    if (_stock is null) Write();
+                    else stockChanged = LabelRepository.ChangesPendingStock(conn, tx, [order.Id], Write);
+                }
                 labelChanged = changed.Count > 0 || versionChanged;
             }
 
@@ -349,6 +362,9 @@ public sealed class SalesFeedRepository
                 catchUp,
                 aggregates);
         });
+        // SQLite işlemi ve müşteri kilidi bırakıldı. Abone yeni bağlantıyla okuyabilir.
+        if (stockChanged) _stock?.RaiseBalancesChanged();
+        return result;
     }
 
     /// <summary>Yan listede oturum yoksa yerelde olmalı (FK); değilse öğe sözleşmeye uymuyor.</summary>
@@ -382,11 +398,12 @@ public sealed class SalesFeedRepository
 
     /// <summary>Değişen birimlerin alanları ve sürüm. Değişmeyen birim yazılmaz (REAL kolonun değeri decimal'den geri
     /// dönüşte oynamasın).</summary>
-    private static void WriteUnits(IDbConnection conn, IDbTransaction tx, SalesFeedOrder o, IReadOnlyCollection<string> changed)
+    private static void WriteUnits(IDbConnection conn, IDbTransaction tx, SalesFeedOrder o,
+        IReadOnlyCollection<string> changed, StockConfirmation stock)
     {
         var written = conn.Execute(WriteUnitsSql, new
         {
-            o.Id, o.Version,
+            o.Id, o.Version, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
             wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
             wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
             wBackup = changed.Contains(SalesPushUnits.Backup) ? 1 : 0,
@@ -677,21 +694,17 @@ public sealed class SalesFeedRepository
         public string? OwnerMachineName { get; set; }
     }
 
-    private sealed class LabelRow
+    private sealed class LabelRow : LabelStockRow
     {
         public string CustomerId { get; set; } = "";
         public decimal Price { get; set; }
         public long? PriceCorrectedAt { get; set; }
         public decimal? PaidPrice { get; set; }
-        public long? CancelledAt { get; set; }
         public string? CancelReason { get; set; }
-        public long IsTentativeBackup { get; set; }
         public string? ShipmentId { get; set; }
         public long? PrintedAt { get; set; }
         public string? PrintBatchId { get; set; }
         public long? PrintSeq { get; set; }
-        public long? SyncedAt { get; set; }
-        public long? StockSyncedAt { get; set; }
         public long? ServerVersion { get; set; }
         public string? SessionOrigin { get; set; }
     }

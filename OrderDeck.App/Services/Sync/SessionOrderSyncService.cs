@@ -470,8 +470,8 @@ public sealed class SessionOrderSyncService
         }
 
         var now = _clock.UnixNow();
-        var (verdicts, unknown) = Acknowledge(batch, items, response, now);
-        var outcome = ApplyVerdicts(verdicts, now);
+        var (verdicts, unknown) = Acknowledge(batch, items, response, now, licenseId);
+        var outcome = ApplyVerdicts(verdicts, now, licenseId);
         if (unknown > 0)
             _log.LogWarning(
                 "orders/sync: {Unknown} etiketin durumu tanınmadı; satırlar sürümsüz onaylandı", unknown);
@@ -491,7 +491,7 @@ public sealed class SessionOrderSyncService
     /// </summary>
     private (List<LabelPushVerdict> Verdicts, int Unknown) Acknowledge(
         IReadOnlyList<LabelPushRow> batch, IReadOnlyList<SyncOrderItem> items, IReadOnlyList<SyncedOrderV2Dto> response,
-        long now)
+        long now, System.Guid licenseId)
     {
         var byId = new Dictionary<System.Guid, SyncedOrderV2Dto>(response.Count);
         foreach (var r in response) byId[r.Id] = r;
@@ -528,7 +528,7 @@ public sealed class SessionOrderSyncService
 
         // F05: onay Revision karşılaştırmalı; uçuş sırasında değişen satır onaylanmaz, sonraki tur güncel hâliyle
         // gönderir. applied'ın sürümü yine yazılır: sonraki gönderimin baseVersion'ı sunucununki olur.
-        _labels.MarkSyncedBatch(acks, now);
+        _labels.MarkSyncedBatch(acks, now, licenseId);
         return (verdicts, unknown);
     }
 
@@ -554,7 +554,7 @@ public sealed class SessionOrderSyncService
     /// değişen satır atlanır, yeni hâli sonraki turda gider. Günlüğe yalnız sayılar düşer (§9).
     /// </summary>
     /// <returns>Bu turda uygulanan satır varsa arayüze gidecek sonuç; yoksa <c>null</c>.</returns>
-    private SalesPushOutcome? ApplyVerdicts(IReadOnlyList<LabelPushVerdict> verdicts, long now)
+    private SalesPushOutcome? ApplyVerdicts(IReadOnlyList<LabelPushVerdict> verdicts, long now, System.Guid licenseId)
     {
         if (verdicts.Count == 0) return null;
 
@@ -563,7 +563,7 @@ public sealed class SessionOrderSyncService
         var discard = new List<string>();
         foreach (var verdict in verdicts)
         {
-            var result = _pushApply.Apply(verdict, now);
+            var result = _pushApply.Apply(verdict, now, licenseId);
             switch (result.Status)
             {
                 case LabelPushApplyStatus.Applied or LabelPushApplyStatus.Terminal:

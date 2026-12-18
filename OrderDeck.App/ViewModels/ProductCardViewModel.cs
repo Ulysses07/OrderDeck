@@ -1,7 +1,9 @@
 using System;
 using System.Collections.ObjectModel;
+using System.Data.Common;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
+using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services;
 using OrderDeck.Core.Catalog;
 
@@ -27,6 +29,11 @@ public sealed partial class ProductCardViewModel : ObservableObject
     private readonly BroadcastCodeResolver _resolver;
     private readonly CatalogPhotoCache _photos;
     private readonly StockBalanceProvider _stock;
+    private readonly ILogger<ProductCardViewModel>? _log;
+    private ProductStockSnapshot? _lastStock;
+
+    [ObservableProperty]
+    private bool _stockRefreshFailed;
 
     /// <summary>
     /// Kartı yaratan iş parçacığının dispatcher'ı — üretimde UI thread'i
@@ -37,8 +44,10 @@ public sealed partial class ProductCardViewModel : ObservableObject
     private readonly Dispatcher _dispatcher;
 
     public ProductCardViewModel(
-        BroadcastCodeResolver resolver, CatalogPhotoCache photos, StockBalanceProvider stock)
+        BroadcastCodeResolver resolver, CatalogPhotoCache photos, StockBalanceProvider stock,
+        ILogger<ProductCardViewModel>? log = null)
     {
+        _log = log;
         _resolver = resolver;
         _photos = photos;
         _stock = stock;
@@ -53,7 +62,7 @@ public sealed partial class ProductCardViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Senkron turu replikaya yazdı. Olay arka plan iş parçacığından geliyor;
+    /// Yerel satış veya eşitleme bakiyeyi değiştirdi. Olay arka plandan da gelebilir.
     /// <see cref="RefreshBalances"/> gözlemlenen koleksiyonun elemanlarına
     /// yazdığı için UI iş parçacığına geçmek ŞART (fotoğraf yolundaki gibi
     /// InvokeAsync — senkron turu UI'yı beklemesin).
@@ -62,11 +71,32 @@ public sealed partial class ProductCardViewModel : ObservableObject
     {
         if (!_dispatcher.CheckAccess())
         {
-            _dispatcher.InvokeAsync(RefreshBalances);
+            _dispatcher.InvokeAsync(RefreshAfterCommit);
             return;
         }
 
-        RefreshBalances();
+        RefreshAfterCommit();
+    }
+
+    private void RefreshAfterCommit()
+    {
+        // Etiket artık kalıcı. Kartın okuma hatası yazana geri dönüp
+        // "sipariş yazılmadı" uyarısına ve mükerrer satışa yol açmamalı.
+        try
+        {
+            RefreshBalances();
+        }
+        catch (DbException ex)
+        {
+            _log?.LogWarning(ex, "Kartın stok bakiyesi yenilenemedi");
+            StockRefreshFailed = true;
+            if (_lastStock is null) return;
+            try { ShowStock(_stock.RefreshPending(_lastStock)); }
+            catch (DbException readError)
+            {
+                _log?.LogWarning(readError, "Kartın bekleyen satışları da okunamadı");
+            }
+        }
     }
 
     /// <summary>
@@ -189,10 +219,18 @@ public sealed partial class ProductCardViewModel : ObservableObject
         if (_resolution is null)
         {
             ProductLevelQuantity = 0;
+            StockRefreshFailed = false;
             return;
         }
 
-        var snapshot = _stock.ForProduct(_resolution.Product.Id);
+        _lastStock = _stock.ForProduct(_resolution.Product.Id);
+        ShowStock(_lastStock);
+        StockRefreshFailed = false;
+    }
+
+    private void ShowStock(ProductStockSnapshot snapshot)
+    {
+        if (_resolution is null) return;
         foreach (var chip in Variants)
             chip.Quantity = snapshot.For(chip.VariantId);
 
@@ -209,6 +247,7 @@ public sealed partial class ProductCardViewModel : ObservableObject
     {
         var trimmed = (code ?? string.Empty).Trim();
 
+        _lastStock = null;
         SaleTarget = _resolver.Capture(trimmed);
 
         // Kod çözüldüyse kartta KATALOĞUN yazımı durur ("ates" yazana "Ateş"

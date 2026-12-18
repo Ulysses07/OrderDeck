@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using OrderDeck.App.Services;
 using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
@@ -60,6 +61,7 @@ internal sealed class SalesEditTestBed : IDisposable
     public FakeSalesServer Server { get; } = new();
     public InMemorySqlite Db { get; }
     public LabelService Labels { get; }
+    public StockBalanceProvider Stock { get; }
     public LabelRepository LabelRepo { get; }
     public SessionRepository Sessions { get; }
     public CustomerRepository Customers { get; }
@@ -88,16 +90,17 @@ internal sealed class SalesEditTestBed : IDisposable
 
     /// <param name="db">Verilirse (göç koşmuş) o veritabanı kullanılır ve kapatılmaz; yoksa yatak kendi kurar.</param>
     /// <param name="labels">Verilirse yerel yol bu servisi çağırır (kabuk harness'inin servisi).</param>
-    public SalesEditTestBed(InMemorySqlite? db = null, LabelService? labels = null)
+    public SalesEditTestBed(InMemorySqlite? db = null, LabelService? labels = null, StockBalanceProvider? stock = null)
     {
         _ownsDb = db is null;
         Db = db ?? new InMemorySqlite();
         if (_ownsDb) new MigrationRunner(Db).Run();
         LabelRepo = new LabelRepository(Db);
+        Stock = stock ?? new StockBalanceProvider(new StockBalanceRepository(Db), LabelRepo);
         Sessions = new SessionRepository(Db);
         Customers = new CustomerRepository(Db);
         Labels = labels ?? new LabelService(LabelRepo,
-            new CustomerService(Customers, Sessions, LabelRepo, new Clock(this)), Db, new Clock(this));
+            new CustomerService(Customers, Sessions, LabelRepo, new Clock(this)), Db, new Clock(this), stock: Stock);
 
         Server.Mode = 1;
         Server.MinClientVersion = "0.9.11";
@@ -108,7 +111,7 @@ internal sealed class SalesEditTestBed : IDisposable
         Envelope = TestSalesEnvelope.For(Db, _license);
         var stateRepo = new SalesSyncStateRepository(Db);
         Commands = new SalesCommandClient(Api, Envelope, stateRepo, LabelRepo, new ShipmentRepository(Db),
-            new SalesFeedRepository(Db), new SalesConflictLogRepository(Db), _prompt, _license, new Clock(this),
+            new SalesFeedRepository(Db, stock: Stock), new SalesConflictLogRepository(Db), _prompt, _license, new Clock(this),
             NullLogger<SalesCommandClient>.Instance);
         Connectivity = new SalesConnectivity(
             () => Online
@@ -208,7 +211,7 @@ internal sealed class SalesEditTestBed : IDisposable
     /// <summary>Sunucunun akışını yerele uygular (W2-03'ün akış yolu, dosyalar dahil).</summary>
     public async Task PullAsync()
     {
-        var feed = new SalesFeedRepository(Db);
+        var feed = new SalesFeedRepository(Db, stock: Stock);
         long after = 0;
         while (true)
         {
@@ -219,7 +222,7 @@ internal sealed class SalesEditTestBed : IDisposable
             foreach (var item in page.Items)
             {
                 var status = feed.ApplyItem(SalesFeedMapper.ToCore(item), side, drafts,
-                    new SalesFeedApplyOptions(true, false), DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Status;
+                    new SalesFeedApplyOptions(true, false), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Server.LicenseId).Status;
                 if (status is not (SalesFeedApplyStatus.Applied or SalesFeedApplyStatus.Unchanged))
                     throw new InvalidOperationException($"Akış öğesi uygulanamadı: {status}");
             }
@@ -303,9 +306,9 @@ internal sealed class SalesEditTestBed : IDisposable
         return new SalesChangesPullService(Api,
             new SalesSyncStateService(Api, Envelope, identity, stateRepo, _license, () => new AppSettings(),
                 NullLogger<SalesSyncStateService>.Instance),
-            stateRepo, Envelope, new SalesFeedRepository(Db, busy), new SalesFeedFailureRepository(Db),
+            stateRepo, Envelope, new SalesFeedRepository(Db, busy, Stock), new SalesFeedFailureRepository(Db),
             new RemoteLiveSessionRepository(Db), cursors, LabelRepo, customerPush,
-            new SessionOrderSyncService(Api, Sessions, LabelRepo, _license, Envelope, Gate, new SalesPushApply(Db), clock,
+            new SessionOrderSyncService(Api, Sessions, LabelRepo, _license, Envelope, Gate, new SalesPushApply(Db, Stock), clock,
                 NullLogger<SessionOrderSyncService>.Instance),
             new CustomerChangesPullService(Api, Customers, customerSync, cursors, customerPush, _license, clock,
                 new SyncStatusTracker(), NullLogger<CustomerChangesPullService>.Instance),

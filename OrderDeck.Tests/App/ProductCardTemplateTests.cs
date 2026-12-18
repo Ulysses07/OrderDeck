@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
+using Dapper;
 using OrderDeck.App.Services;
 using OrderDeck.App.ViewModels;
 using OrderDeck.App.Views.Shell;
@@ -48,6 +49,42 @@ public class ProductCardTemplateTests
         /// (<see cref="A_short_window_shortens_the_product_photo"/>).
         /// </summary>
         public bool IsShort { get; }
+    }
+
+    [Fact]
+    public void OkumaHatasi_SayiyiKorur_UyariIlkBasariliOkumadaKalkar()
+    {
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            using var db = new InMemorySqlite();
+            new MigrationRunner(db).Run();
+            var repo = new CatalogReplicaRepository(db);
+            Seed(repo);
+            var stock = new StockBalanceRepository(db);
+            Qty("v1", 19)(stock);
+            var balances = new StockBalanceProvider(stock, new LabelRepository(db));
+            var card = Lay(repo, balances, "Ateş");
+
+            void Check(bool warning)
+            {
+                ThemeTestHost.Pump();
+                card.UpdateLayout();
+                var texts = new List<string>();
+                CollectVisible(card, texts);
+                Assert.Contains("19", texts);
+                Assert.Equal(warning, texts.Any(t => t.Contains("Stok yenilenemedi")));
+            }
+
+            Check(false);
+            using var c = db.Open();
+            c.Execute("ALTER TABLE CatalogStockBalance RENAME TO OkunamayanBakiye");
+            balances.RaiseBalancesChanged();
+            Check(true);
+            c.Execute("ALTER TABLE OkunamayanBakiye RENAME TO CatalogStockBalance");
+            balances.RaiseBalancesChanged();
+            Check(false);
+        });
+        Assert.True(error is null, error);
     }
 
     [Fact]

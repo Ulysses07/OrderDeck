@@ -229,7 +229,7 @@ public sealed class SalesSyncStateRepositoryTests : IDisposable
         Enable().Should().Be(new SalesModeEnableResult(SalesModeEnableStatus.Backlog, 0, 1, 0));
         _repo.GetMode().Should().Be(0);
 
-        new LabelRepository(_db).MarkSynced(pending, T0 + 300, new LabelRepository(_db).GetById(pending)!.Revision);
+        new LabelRepository(_db).MarkSynced(pending, T0 + 300, new LabelRepository(_db).GetById(pending)!.Revision, Guid.NewGuid());
         var live = Session(endedAt: null);
         Label(live, customer, synced: false);              // canlı yayının etiketi denetime girmez
 

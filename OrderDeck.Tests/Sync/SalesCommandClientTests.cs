@@ -147,7 +147,7 @@ public sealed class SalesCommandClientTests : IDisposable
             var drafts = SalesFeedMapper.Drafts(page);
             foreach (var item in page.Items)
                 feed.ApplyItem(SalesFeedMapper.ToCore(item), side, drafts, new SalesFeedApplyOptions(true, false),
-                    DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds(), _server.LicenseId)
                     .Status.Should().BeOneOf(SalesFeedApplyStatus.Applied, SalesFeedApplyStatus.Unchanged);
             after = page.NextAfterSeq;
         }

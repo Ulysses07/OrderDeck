@@ -13,8 +13,14 @@ public sealed class ProductStockSnapshot
 {
     private readonly IReadOnlyDictionary<string, int> _byVariant;
 
-    internal ProductStockSnapshot(IReadOnlyDictionary<string, int> byVariant, int productLevel)
+    internal string ProductId { get; }
+    internal IReadOnlyList<CatalogStockBalance> Replica { get; }
+
+    internal ProductStockSnapshot(string productId, IReadOnlyList<CatalogStockBalance> replica,
+        IReadOnlyDictionary<string, int> byVariant, int productLevel)
     {
+        ProductId = productId;
+        Replica = replica;
         _byVariant = byVariant;
         ProductLevel = productLevel;
     }
@@ -37,13 +43,10 @@ public sealed class ProductStockSnapshot
 }
 
 /// <summary>
-/// Ürün kartının bakiye kaynağı. Sunucudan çekilmiş replikayı yerelde henüz
-/// senkronlanmamış etiketlerle mahsuplaştırır.
+/// Ürün kartının bakiye kaynağı. Replikadan iletim onayını veya uygun
+/// stok turunu bekleyen etiketleri düşer.
 ///
-/// <para>Sorgu <b>her çağrıda</b> tazeleniyor — önbellek yok. Ürün kartı
-/// yalnız kod çözümlemesinde ve sipariş yazıldığında soruyor, yani saniyede
-/// birkaç kez; iki indeksli SQLite sorgusu bu hız için fazlasıyla yeterli.
-/// Önbellek eklemek "ne zaman geçersiz kılınır" sorusunu getirirdi.</para>
+/// <para>Normal okumada her iki kaynak da her çağrıda yeniden okunur.</para>
 /// </summary>
 public sealed class StockBalanceProvider
 {
@@ -57,17 +60,23 @@ public sealed class StockBalanceProvider
     }
 
     /// <summary>
-    /// Senkron turu replikaya yazdığında tetiklenir; arayüz bunu dinleyip
-    /// tazeleniyor. Olayı <b>tetikleyen</b> taraf (senkron servisi) UI iş
-    /// parçacığında değil — abonelerin dispatcher'a geçmesi kendi sorumluluğu.
+    /// Yerel düşüm veya stok replikası değiştiğinde işlem tamamlandıktan sonra
+    /// tetiklenir. Arka plandan gelen olaylarda aboneler dispatcher'a geçer.
     /// </summary>
     public event EventHandler? BalancesChanged;
 
     public void RaiseBalancesChanged() => BalancesChanged?.Invoke(this, EventArgs.Empty);
 
-    public ProductStockSnapshot ForProduct(string productId)
+    public ProductStockSnapshot ForProduct(string productId) =>
+        WithPending(productId, _balances.GetForProduct(productId));
+
+    /// <summary>Replika okunamadığında açık kartın son ham bakiyesine güncel düşümleri uygular.
+    /// Kart bu sayıyı uyarıyla gösterir. Önceki net sayıdan tekrar düşülmez.</summary>
+    public ProductStockSnapshot RefreshPending(ProductStockSnapshot previous) =>
+        WithPending(previous.ProductId, previous.Replica);
+
+    private ProductStockSnapshot WithPending(string productId, IReadOnlyList<CatalogStockBalance> server)
     {
-        var server = _balances.GetForProduct(productId);
         var pending = _labels.GetPendingStockDeltas(productId);
 
         var byVariant = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -86,6 +95,6 @@ public sealed class StockBalanceProvider
                 (byVariant.TryGetValue(p.ProductVariantId, out var q) ? q : 0) - p.PendingCount;
         }
 
-        return new ProductStockSnapshot(byVariant, productLevel);
+        return new ProductStockSnapshot(productId, server, byVariant, productLevel);
     }
 }

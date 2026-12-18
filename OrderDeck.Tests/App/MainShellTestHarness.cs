@@ -83,6 +83,7 @@ internal static class MainShellTestHarness
     {
         /// <summary>Kabuğun dinlediği sohbet veri yolu: buna basılan mesaj kabuğa ulaşır.</summary>
         public IChatBus Bus { get; init; } = null!;
+        public StockBalanceProvider Stock { get; init; } = null!;
 
         public void Dispose()
         {
@@ -129,7 +130,7 @@ internal static class MainShellTestHarness
             OrderDeck.App.Services.PriceCorrection.CorrectedPaymentRequests>? paymentFollowUp = null,
         Func<InMemorySqlite, OrderDeck.App.Services.Sync.SessionOrderSyncService>? orderSync = null,
         Func<InMemorySqlite, OrderDeck.App.Services.Sync.SalesChangesPullService>? salesPull = null,
-        Func<InMemorySqlite, LabelService, OrderDeck.App.Services.Sales.ILabelEditor>? labelEditor = null,
+        Func<InMemorySqlite, LabelService, StockBalanceProvider, OrderDeck.App.Services.Sales.ILabelEditor>? labelEditor = null,
         Func<InMemorySqlite, RemoteSessionsViewModel>? remoteSessions = null,
         OrderDeck.Chat.Ingestors.Instagram.InstagramHealthMonitor? instagramHealth = null,
         OrderDeck.Core.Chat.ViewerCountTracker? viewers = null,
@@ -160,7 +161,8 @@ internal static class MainShellTestHarness
             factory.Setup(f => f.Open()).Callback(beforeLabelConnection).Returns(db.Open);
             labelDb = factory.Object;
         }
-        var labelSvc     = new LabelService(labelRepo, customerSvc, labelDb, clock.Object);
+        var stockProvider = new StockBalanceProvider(new StockBalanceRepository(db), labelRepo);
+        var labelSvc     = new LabelService(labelRepo, customerSvc, labelDb, clock.Object, stock: stockProvider);
         var drawer       = new GiveawayDrawer();
         var giveawaySvc  = new GiveawayService(giveawayRepo, customerSvc, drawer, clock.Object);
 
@@ -186,8 +188,6 @@ internal static class MainShellTestHarness
         if (sessionSvc.GetActive() is null) sessionSvc.Start("Test", new[] { "instagram" });
 
         var catalogRepo = new CatalogReplicaRepository(db);
-        var stockProvider = new StockBalanceProvider(
-            new StockBalanceRepository(db), labelRepo);
         var photos = new CatalogPhotoCache(Path.Combine(Path.GetTempPath(), "od-test-" + Guid.NewGuid().ToString("N")));
         var resolver = new BroadcastCodeResolver(catalogRepo);
         var productCard = new ProductCardViewModel(resolver, photos, stockProvider);
@@ -199,7 +199,7 @@ internal static class MainShellTestHarness
         var dialogs = new FakeDialogService();
 
         // Düzenleyici akış servisinden ÖNCE kurulur: W2-07 testleri ikisini aynı yatakla (aynı gönderici) kurar.
-        var editor = labelEditor?.Invoke(db, labelSvc);
+        var editor = labelEditor?.Invoke(db, labelSvc, stockProvider);
 
         GelenOdemelerViewModel CreateGelenOdemeler()
         {
@@ -226,7 +226,7 @@ internal static class MainShellTestHarness
             bankStateSource: bankStateSource, catalogSync: catalogSync?.Invoke(catalogRepo, photos),
             codeResolver: resolver);
 
-        return new Harness(vm, printer, db, labelSvc, customerRepo, sessionSvc, clock, dialogs, licenseKey) { Bus = bus };
+        return new Harness(vm, printer, db, labelSvc, customerRepo, sessionSvc, clock, dialogs, licenseKey) { Bus = bus, Stock = stockProvider };
     }
 
     public static ChatMessageViewModel ChatVm(string username, string text,

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Dapper;
 using FluentAssertions;
+using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Sessions;
@@ -30,6 +31,7 @@ public sealed class SalesPushApplyTests : IDisposable
     private readonly ShipmentRepository _shipments;
     private readonly CustomerRepository _customers;
     private readonly SalesPushApply _apply;
+    private readonly Guid _licenseId = Guid.NewGuid();
     private readonly string _sessionId = Guid.NewGuid().ToString("N");
     private long _addedAt = 1_760_000_100L;
 
@@ -154,7 +156,7 @@ public sealed class SalesPushApplyTests : IDisposable
         Sql("UPDATE Customer SET TotalLabelsPrinted = 7, TotalAmount = 999 WHERE Id = @CustomerId", new { CustomerId });
         var revision = Row(id).Revision;
 
-        var result = _apply.Apply(IgnoredPrice90(id), Now);
+        var result = _apply.Apply(IgnoredPrice90(id), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Applied);
         result.ChangedUnits.Should().Equal(SalesPushUnits.Price);
@@ -194,7 +196,7 @@ public sealed class SalesPushApplyTests : IDisposable
             Price = 90m, CancelledAt = 1_760_004_000L, CancelReason = "sunucuda", PrintBatchId = null, PrintSeq = null,
         });
 
-        _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped", [SalesPushUnits.Cancel], current), Now);
+        _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped", [SalesPushUnits.Cancel], current), Now, _licenseId);
 
         var row = Row(id);
         row.CancelledAt.Should().Be(1_760_004_000L);
@@ -213,7 +215,7 @@ public sealed class SalesPushApplyTests : IDisposable
         Sql("UPDATE Label SET CancelledAt = 1760003000, CancelReason = 'vazgeçti' WHERE Id = @id", new { id });
         var current = ServerState(id, change: s => s with { CancelledAt = null, CancelReason = null });
 
-        _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped", [SalesPushUnits.Cancel], current), Now);
+        _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped", [SalesPushUnits.Cancel], current), Now, _licenseId);
 
         Row(id).CancelledAt.Should().BeNull();
         _shipments.GetById(f.Id)!.CumulativeAmount.Should().Be(300m);
@@ -230,7 +232,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var id = AddLabel(100m, f1.Id);
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped",
-            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = f2.Id })), Now);
+            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = f2.Id })), Now, _licenseId);
 
         result.ChangedUnits.Should().Equal(SalesPushUnits.Shipment);
         Row(id).ShipmentId.Should().Be(f2.Id);
@@ -248,7 +250,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var dashed = Guid.ParseExact(f.Id, "N").ToString("D");
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped",
-            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = dashed })), Now);
+            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = dashed })), Now, _licenseId);
 
         result.ChangedUnits.Should().BeEmpty();
         Row(id).ShipmentId.Should().Be(f.Id, "aynı GUID: yerel yazım korunur");
@@ -263,7 +265,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var elsewhere = NewId();
 
         var act = () => _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped",
-            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = elsewhere })), Now);
+            [SalesPushUnits.Shipment], ServerState(id, change: s => s with { ShipmentId = elsewhere })), Now, _licenseId);
 
         var result = act.Should().NotThrow().Subject;
         result.Status.Should().Be(LabelPushApplyStatus.Applied);
@@ -278,7 +280,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var shipped = AddShipment(300m, ShipmentStatus.Shipped);
         var id = AddLabel(100m, shipped.Id);
 
-        var result = _apply.Apply(IgnoredPrice90(id), Now);
+        var result = _apply.Apply(IgnoredPrice90(id), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Applied);
         result.Shipments.Shipped.Should().Equal(shipped.Id);
@@ -293,7 +295,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var id = AddLabel(100m, f.Id);
         Sql("UPDATE Label SET IsTentativeBackup = 1 WHERE Id = @id", new { id });
 
-        _apply.Apply(IgnoredPrice90(id), Now);
+        _apply.Apply(IgnoredPrice90(id), Now, _licenseId);
 
         Row(id).Price.Should().Be(90m);
         _shipments.GetById(f.Id)!.Should().Be(f);
@@ -311,7 +313,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var before = Row(id);
         var fileBefore = _shipments.GetById(f.Id)!;
 
-        var result = _apply.Apply(verdict, Now);
+        var result = _apply.Apply(verdict, Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Stale);
         Row(id).Should().Be(before, "yeni değişiklik sonraki turda gider (F05)");
@@ -323,7 +325,7 @@ public sealed class SalesPushApplyTests : IDisposable
     public void Etiket_yerelde_yoksa_hicbir_sey_yazilmaz()
     {
         var result = _apply.Apply(new LabelPushVerdict(NewId(), 0, LabelPushVerdictKind.Ignored,
-            [SalesPushUnits.Price], "unit-stamped", null), Now);
+            [SalesPushUnits.Price], "unit-stamped", null), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Missing);
         Conflicts().Should().BeEmpty();
@@ -343,7 +345,7 @@ public sealed class SalesPushApplyTests : IDisposable
         });
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "cancelled-elsewhere",
-            [SalesPushUnits.Cancel, SalesPushUnits.Print], current), Now);
+            [SalesPushUnits.Cancel, SalesPushUnits.Print], current), Now, _licenseId);
 
         result.PrintDiscard.Should().BeTrue();
         result.ChangedUnits.Should().BeEquivalentTo(new[] { SalesPushUnits.Cancel, SalesPushUnits.Print });
@@ -369,7 +371,7 @@ public sealed class SalesPushApplyTests : IDisposable
         });
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Rejected, "session-released",
-            [SalesPushUnits.Price, SalesPushUnits.Print], current), Now);
+            [SalesPushUnits.Price, SalesPushUnits.Print], current), Now, _licenseId);
 
         result.PrintDiscard.Should().BeTrue();
     }
@@ -381,7 +383,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var current = ServerState(id, change: s => s with { PrintedAt = 1_760_000_100L });
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "already-printed",
-            [SalesPushUnits.Print], current), Now);
+            [SalesPushUnits.Print], current), Now, _licenseId);
 
         result.PrintDiscard.Should().BeFalse();
         Row(id).PrintedAt.Should().Be(1_760_000_100L, "baskı birimi sunucunun değerini alır");
@@ -401,7 +403,7 @@ public sealed class SalesPushApplyTests : IDisposable
             1_760_000_150L, "00000000000000040000000000000004", 7);
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Rejected, "session-released",
-            [SalesPushUnits.Price], current), Now);
+            [SalesPushUnits.Price], current), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Applied);
         result.ChangedUnits.Should().BeEquivalentTo(SalesPushUnits.All);
@@ -428,6 +430,59 @@ public sealed class SalesPushApplyTests : IDisposable
     }
 
     [Fact]
+    public void StokDuzeltmesi_Bekler_FiyatOnayiDamgayiDegistirmez()
+    {
+        var pid = NewId();
+        var id = AddLabel();
+        Sql("UPDATE Label SET ProductId=@pid, SyncedAt=10, StockSyncedAt=10 WHERE Id=@id", new { id, pid });
+        var stock = new StockBalanceProvider(new StockBalanceRepository(_db), _labels);
+        var balances = new List<int>();
+        stock.BalancesChanged += (_, _) => balances.Add(stock.ForProduct(pid).Total);
+        var apply = new SalesPushApply(_db, stock);
+        _labels.UpdatePrice(id, 110);
+        apply.Apply(IgnoredPrice90(id), Now, _licenseId);
+        balances.Should().BeEmpty();
+        Row(id).StockSyncedAt.Should().Be(10);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+
+        _labels.UpdatePrice(id, 100);
+        var current = ServerState(id, version: 6, change: s => s with { CancelledAt = Now - 1 });
+        var verdict = Verdict(id, LabelPushVerdictKind.Rejected, "session-released", [], current);
+        apply.Apply(verdict, Now + 10, _licenseId);
+        apply.Apply(verdict, Now + 20, _licenseId).Status.Should().Be(LabelPushApplyStatus.AlreadyAcknowledged);
+        // Yerleşmiş satışın düşümü replikada: sunucu iptali ikinci kez düşmez, uygun tura dek replika gösterilir.
+        balances.Should().BeEmpty();
+        Row(id).StockSyncedAt.Should().Be(Now + 10);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+
+        // Sunucu iptali geri aldı: tek düşüm, yeni bekleme.
+        _labels.UpdatePrice(id, 105);
+        var restored = ServerState(id, version: 7, change: s => s with { CancelledAt = null, CancelReason = null });
+        apply.Apply(Verdict(id, LabelPushVerdictKind.Rejected, "session-released", [], restored), Now + 30, _licenseId);
+        balances.Should().Equal(-1);
+        Row(id).StockSyncedAt.Should().Be(Now + 30);
+        _labels.GetPendingStockDeltas(pid).Should().Equal(new PendingStockDelta(pid, null, 1));
+    }
+
+    [Fact]
+    public void SunucuIptali_YerlesmisSatis_CiftDusumYok()
+    {
+        var pid = NewId();
+        var id = AddLabel();
+        // Onaylanmış, beklemesi kapanmış satış: düşümü replikada.
+        Sql("UPDATE Label SET ProductId=@pid, SyncedAt=10, StockSyncedAt=10 WHERE Id=@id", new { id, pid });
+        _labels.MarkCancelled([id], 20, CancelReasonCodes.Customer);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+
+        // Sunucu yerel iptali kendi anıyla düzeltti.
+        var current = ServerState(id, version: 6, change: s => s with { CancelledAt = Now - 1 });
+        _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "unit-stamped", [SalesPushUnits.Cancel], current),
+            Now, _licenseId).Status.Should().Be(LabelPushApplyStatus.Applied);
+        _labels.GetPendingStockDeltas(pid).Should().BeEmpty();
+        Row(id).StockSyncedAt.Should().Be(Now);
+    }
+
+    [Fact]
     public void Currentsiz_reddedilen_ekleme_son_durumdur_iz_ve_onay_birimler_degismez()
     {
         var f = AddShipment(300m);
@@ -435,7 +490,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var before = Row(id);
 
         var result = _apply.Apply(new LabelPushVerdict(id, before.Revision, LabelPushVerdictKind.Rejected,
-            Array.Empty<string>(), "session-owned-elsewhere", null), Now);
+            Array.Empty<string>(), "session-owned-elsewhere", null), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Terminal);
         var row = Row(id);
@@ -459,7 +514,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var current = ServerState(id, change: s => s with { Price = 90m, ShipmentId = f2.Id });
 
         var result = _apply.Apply(Verdict(id, LabelPushVerdictKind.Ignored, "shipment-server-owned",
-            [SalesPushUnits.Price, SalesPushUnits.Shipment], current), Now);
+            [SalesPushUnits.Price, SalesPushUnits.Shipment], current), Now, _licenseId);
 
         result.Shipments.ServerOwned.Should().BeTrue();
         Row(id).Price.Should().Be(90m);
@@ -474,7 +529,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var id = AddLabel(100m);
         Sql("UPDATE StreamSession SET Authority = 'server' WHERE Id = @_sessionId", new { _sessionId });
 
-        var result = _apply.Apply(IgnoredPrice90(id), Now);
+        var result = _apply.Apply(IgnoredPrice90(id), Now, _licenseId);
 
         result.Status.Should().Be(LabelPushApplyStatus.Applied);
         Row(id).Price.Should().Be(90m);
@@ -489,8 +544,8 @@ public sealed class SalesPushApplyTests : IDisposable
         var id = AddLabel(100m, f.Id);
         var verdict = IgnoredPrice90(id);
 
-        _apply.Apply(verdict, Now).Status.Should().Be(LabelPushApplyStatus.Applied);
-        var second = _apply.Apply(verdict, Now + 10);
+        _apply.Apply(verdict, Now, _licenseId).Status.Should().Be(LabelPushApplyStatus.Applied);
+        var second = _apply.Apply(verdict, Now + 10, _licenseId);
 
         second.Status.Should().Be(LabelPushApplyStatus.AlreadyAcknowledged);
         _shipments.GetById(f.Id)!.CumulativeAmount.Should().Be(290m);
@@ -508,11 +563,11 @@ public sealed class SalesPushApplyTests : IDisposable
         var f = AddShipment(300m);
         var id = AddLabel(100m, f.Id);
         var verdict = IgnoredPrice90(id);
-        _apply.Apply(verdict, Now);
+        _apply.Apply(verdict, Now, _licenseId);
         Sql("UPDATE Label SET SyncedAt = NULL WHERE Id = @id", new { id });
         var fileAfterFirst = _shipments.GetById(f.Id)!;
 
-        var again = _apply.Apply(verdict, Now + 10);
+        var again = _apply.Apply(verdict, Now + 10, _licenseId);
 
         again.Status.Should().Be(LabelPushApplyStatus.Applied);
         again.ChangedUnits.Should().BeEmpty();
@@ -529,7 +584,7 @@ public sealed class SalesPushApplyTests : IDisposable
         var before = Row(id);
 
         _apply.Apply(Verdict(id, LabelPushVerdictKind.Rejected, "session-released", [SalesPushUnits.Price],
-            ServerState(id, change: s => s with { Price = 90m })), Now);
+            ServerState(id, change: s => s with { Price = 90m })), Now, _licenseId);
 
         var row = Row(id);
         row.CustomerId.Should().Be(before.CustomerId);

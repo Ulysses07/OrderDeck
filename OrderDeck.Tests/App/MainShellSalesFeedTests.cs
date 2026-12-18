@@ -112,7 +112,7 @@ public sealed class MainShellSalesFeedTests : IDisposable
         MainShellTestHarness.EnqueueLabel(h.Vm, "ornek_alici", 100m);
         var queued = h.Vm.PrintQueue.Single();
         var labels = new LabelRepository(h.Db);
-        labels.MarkSynced(queued.Id, 1000, labels.GetById(queued.Id)!.Revision);
+        labels.MarkSynced(queued.Id, 1000, labels.GetById(queued.Id)!.Revision, Guid.NewGuid());
         var session = new SessionRepository(h.Db).GetActive()!;
         var sessionId = Guid.ParseExact(session.Id, "N");
         _server.SeedSession(sessionId, DateTimeOffset.FromUnixTimeSeconds(session.StartedAt), null,

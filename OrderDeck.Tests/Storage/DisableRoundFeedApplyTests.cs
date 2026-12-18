@@ -90,7 +90,7 @@ public sealed class DisableRoundFeedApplyTests : IDisposable
         SalesFeedApplyOptions? options = null)
         => _feed.ApplyItem(item, side is null ? [] : [side],
             draftFor is null ? [] : [new SalesFeedCustomerDraft(draftFor, "tiktok", "alici", "Takma Ad", null)],
-            options ?? Round, Now);
+            options ?? Round, Now, Guid.NewGuid());
 
     private static SalesFeedItem OrderItem(SalesFeedOrder o) => new(SalesFeedItemKind.Order, 2, null, o, null);
 
@@ -116,7 +116,7 @@ public sealed class DisableRoundFeedApplyTests : IDisposable
         var remote = Session(NewId());
         var id = NewId();
         _feed.ApplyItem(OrderItem(Order(id, remote.Id, customer)), [remote], [],
-            new SalesFeedApplyOptions(ApplyShipments: true, CountCatchUpOverwrite: false), Now);
+            new SalesFeedApplyOptions(ApplyShipments: true, CountCatchUpOverwrite: false), Now, Guid.NewGuid());
 
         Apply(OrderItem(Order(id, remote.Id, customer, cancelledAt: Now - 5)), side: remote).Status
             .Should().Be(SalesFeedApplyStatus.Ignored);

@@ -102,7 +102,7 @@ public sealed class PaymentJobMigrationTests
         eskiTablo.Should().Be(0);
 
         var version = conn.ExecuteScalar<long>("SELECT SchemaVersion FROM _meta WHERE Id = 1");
-        version.Should().Be(50);
+        version.Should().Be(51);
     }
 
     [Fact]
