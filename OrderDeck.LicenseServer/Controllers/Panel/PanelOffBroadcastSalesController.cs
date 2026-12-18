@@ -186,6 +186,7 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
 
         var liveOrderCount = await candidates.CountAsync(o => o.Session!.ReleasedAt == null, ct);
 
+        // Kırpılma sayımı Candidates ile IsEligible'ın devredilmiş satırlarda eşdeğer olmasına dayanır (bkz. Candidates).
         var rows = await candidates
             .Where(o => o.Session!.ReleasedAt != null)
             .Include(o => o.Session)

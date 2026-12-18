@@ -9,7 +9,7 @@ public sealed class OffBroadcastOptions
     public const string Section = "OffBroadcast";
 
     /// <summary>
-    /// Yayın dışı oturumu tanıyan ilk masaüstü sürümü; sürüm yayımlanıp bütün bilgisayarlar güncellenince Burak yazar.
+    /// Yayın dışı oturumu tanıyan ilk masaüstü sürümü; sürüm yayımlanıp bütün bilgisayarlar güncellenince sahip yazar.
     /// Boş = tanımsız: <c>add-sale</c> iki girişte de 409 <c>off-broadcast-not-ready</c> alır
     /// (<see cref="OffBroadcastGate"/>, kapalı-hata). Masaüstünden gelen <c>add-sale</c> ayrıca istemcinin
     /// <c>User-Agent</c>'taki sürümünün bu değeri karşılamasını ister (409 <c>client-update-required</c>).

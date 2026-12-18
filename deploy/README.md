@@ -181,6 +181,20 @@ SalesSync__ScrubOrderTextOnPurge=true
 # olmalı; 0 ya da eksi değerle sunucu açılmaz.
 SalesSync__ForceEndSilenceMinutes=15
 
+# Yayın dışı satış (plan 2026-12-18 D05, D15). docker-compose.yml'de listeli.
+# Yayın dışı oturumu tanıyan ilk masaüstü sürümünün numarası. O sürüm
+# yayımlanıp bütün PC'ler güncellenene kadar BOŞ kalır: boş ya da bozukken
+# "Ürün ekle" (add-sale) 409 off-broadcast-not-ready alır, toplu iptal
+# etkilenmez. Sürümü yaz, `docker compose up -d license-server`; sonra lisans
+# başına `sales-sync off-broadcast status --license <id>` ile kopyaları gör,
+# `sales-sync off-broadcast enable --license <id>` kuru koşusundan sonra
+# `--apply` ver. Geç uyanan eski PC'yi (kalan risk) `sales-sync status` değil
+# `sales-sync off-broadcast status` gösterir (eski sürümlü kopya sayısı). Damga
+# bir kez yazılır, silinmez: `sales-sync disable` ve yeniden `enable`'dan sonra
+# kapı hemen açık döner, sürümler yeniden denetlenmez; "Ürün ekle"yi yeniden
+# kullanmadan önce `sales-sync off-broadcast status --license <id>` koş.
+OffBroadcast__MinClientVersion=
+
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
 # Wh'nin (ortak bakiyenin WPF değişikliklerini — W-havuz — taşıyan ilk Velopack
 # sürümü) numarası. Wh yayımlanana kadar BOŞ kalır: boşken

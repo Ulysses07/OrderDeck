@@ -13,7 +13,7 @@ namespace OrderDeck.LicenseServer.Tools;
 ///
 /// <para>Sunucu ve panel masaüstünden önce çıkar. "Ürün ekle" açılış damgası
 /// (<see cref="License.OffBroadcastSalesEnabledAt"/>) dolana kadar kapalıdır (<see cref="OffBroadcastGate"/>), böylece
-/// eski masaüstü yayın dışı oturumu hiç görmez. Tek masaüstü sürümü çıkıp bütün bilgisayarlar güncellenince Burak
+/// eski masaüstü yayın dışı oturumu hiç görmez. Tek masaüstü sürümü çıkıp bütün bilgisayarlar güncellenince sahip
 /// <c>OffBroadcast__MinClientVersion</c>'ı o sürüme ayarlar ve bu komutla damgayı yazar.</para>
 ///
 /// <para><b>Açılış koşulları</b> (<c>enable</c>): satış senkronu On; <c>OffBroadcast:MinClientVersion</c>
@@ -32,7 +32,8 @@ namespace OrderDeck.LicenseServer.Tools;
 /// SalesSyncMode = On</c>. Satır bulunmazsa (değerlendirme ile yazım arasında başka bir yazım damgayı doldurdu ya da mod
 /// kapandı) hiçbir şey yazılmaz, 1 — yeniden çalıştır. Damga zaten doluysa mesaj, hiçbir şey yazılmaz, 0: ikinci
 /// çalıştırma ilk damgayı korur. Kalan dar yarış: kopyaların okunmasından sonra ama yazımdan önce eski sürümle ilk kez
-/// görünen bilgisayar sayılmaz; <c>status</c> onu sonradan gösterir.</para>
+/// görünen bilgisayar sayılmaz; <c>off-broadcast status</c> onu sonradan gösterir (<c>sales-sync status</c> kopyaların
+/// sürümünü bu alt sınırla karşılaştırmaz).</para>
 /// </summary>
 public static partial class SalesSync
 {
