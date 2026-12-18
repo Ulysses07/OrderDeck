@@ -319,6 +319,50 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
     }
 
     /// <summary>
+    /// Açılmamış hesabın X istisnası başka hesaba etkin bağlanmış adresi kapsamaz. A'nın sahibi ortak Android
+    /// cihazında güncel panelle bağ kurar; çıkıştaki DELETE sunucuya hiç ulaşmaz. B'nin sahibi aynı cihazda bağla
+    /// kaydolur: A'nın satırı pasifleşir ve A'nın kutucukları hiç açılmasa da A'nın hiçbir olayı (sipariş tutarı,
+    /// ödeme, havale, destek talebindeki müşteri adı) bu adrese hazırlanmaz. A'nın göçten kalma pasif satırı da adresi
+    /// B'ye bağlanınca kesilir. B aynı cihazda eski panelle (bağsız) kaydolursa adreste etkin bağ kalmaz; X'teki gibi
+    /// A'nın olayları yine gider.
+    /// </summary>
+    [Fact]
+    public async Task AcilmamisHesap_BaskaHesabaBaglananAdreseGitmez()
+    {
+        await using var factory = new DeliveryFactory(await sql.CreateDatabaseAsync());
+        AssertSqlServer(factory);
+        var (ownerA, customerA, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var licenseA = await AddLicenseAsync(factory, customerA);
+        var (ownerB, customerB, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var licenseB = await AddLicenseAsync(factory, customerB);
+
+        var otherA = NewInstall();
+        var shared = NewInstall();
+        var legacy = NewInstall();
+        await ExpectNoContentAsync(PostAsync(ownerA, otherA, Guid.NewGuid()), "A'nın diğer cihazı");
+        await ExpectNoContentAsync(PostAsync(ownerA, shared, Guid.NewGuid()), "A ortak cihazda, güncel panel");
+        await AddPassiveAsync(factory, customerA, legacy);
+        var otherTarget = new Target(otherA.Token, null, PanelSection.All);
+        var sharedTarget = new Target(shared.Token, null, PanelSection.All);
+        var legacyTarget = new Target(legacy.Token, null, PanelSection.All);
+        await ExpectDeliveryAsync(factory, customerA, licenseA, [otherTarget, sharedTarget, legacyTarget],
+            "B'den önce: A'nın bağı ve göçten kalma pasif satırı");
+
+        // A'nın çıkış DELETE'i ulaşmadı; B'nin sahibi iki cihazda da güncel panelle bağ kurar.
+        await ExpectNoContentAsync(PostAsync(ownerB, shared, Guid.NewGuid()), "B ortak cihazda, güncel panel");
+        await ExpectNoContentAsync(PostAsync(ownerB, legacy, Guid.NewGuid()), "B eski cihazda, güncel panel");
+        (await OpenedLicensesAsync(factory, customerA)).Should().Be(0, "A'nın kutucukları hiç açılmadı");
+        await ExpectDeliveryAsync(factory, customerA, licenseA, [otherTarget], "adresler B'ye etkin bağlı");
+        await ExpectDeliveryAsync(factory, customerB, licenseB, [sharedTarget, legacyTarget], "B kendi bağıyla alır");
+
+        // X eşdeğeri: B ortak cihazda eski panelle kaydolur; adreste etkin bağ kalmaz, iki hesap da X'teki gibi alır.
+        await ExpectNoContentAsync(PostAsync(ownerB, shared, binding: null), "B ortak cihazda, eski panel");
+        await ExpectDeliveryAsync(factory, customerA, licenseA, [otherTarget, sharedTarget], "ortak adreste etkin bağ yok");
+        await ExpectDeliveryAsync(factory, customerB, licenseB, [sharedTarget, legacyTarget],
+            "B açılmamış: pasif satırı X gibi, eski cihazı bağıyla");
+    }
+
+    /// <summary>
     /// FCM bir adres için "kayıtsız" dönerken aynı kurulum o arada yeni bağla (ya da yeni adresle) kaydolduysa
     /// temizlik yeni kaydı silmez. Bağ değişmeden gelen kayıtsız yanıt satırı siler; diğer cihaz kalır.
     /// </summary>
@@ -607,6 +651,27 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         db.Licenses.Add(license);
         await db.SaveChangesAsync();
         return license.Id;
+    }
+
+    /// <summary>Göçten kalma pasif satır: bağ alanlarının üçü de boş.</summary>
+    private static async Task AddPassiveAsync(ApiFactory factory, Guid customerId, Install install)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        db.PushDevices.Add(new PushDevice
+        {
+            Id = Guid.NewGuid(), CustomerId = customerId, DeviceId = install.DeviceId, Platform = Android,
+            PushToken = install.Token, CreatedAt = now, LastSeenAt = now,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task<int> OpenedLicensesAsync(ApiFactory factory, Guid customerId)
+    {
+        using var scope = factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Licenses.AsNoTracking()
+            .CountAsync(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null);
     }
 
     /// <summary>Uygulamanın bağlamından bağımsız SQL bağlantısıyla tek komut.</summary>

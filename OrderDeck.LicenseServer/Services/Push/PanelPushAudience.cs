@@ -14,8 +14,11 @@ namespace OrderDeck.LicenseServer.Services.Push;
 /// hesabın hiçbir lisansında kutucuklar açılmamışken (<see cref="License.OperatorSectionsEnabledAt"/> hepsinde boş)
 /// pasif satır X'teki gibi her olayı sahip cihazı gibi alır. Göç bütün eski satırları pasif bırakır, bağ göndermeyen
 /// eski Android uygulamasının kaydı da pasif yazılır ve cihaz yazımları geçici engel kalkana kadar kapalıdır;
-/// istisna olmasa sahiplerin bildirimi o süre boyunca kesilirdi. Hesabın herhangi bir lisansı açılınca pasif satır
-/// hiçbir olayda seçilmez.</item>
+/// istisna olmasa sahiplerin bildirimi o süre boyunca kesilirdi. İstisna yalnız adresi hiçbir hesapta etkin bağlı
+/// olmayan pasif satırı kapsar: ortak cihazda başka hesap ya da kullanıcı aynı adrese bağ kurunca (önceki satır
+/// pasifleşir, çıkıştaki silme ulaşmamış olabilir) adres onundur ve bu hesabın hiçbir olayı oraya gitmez. Adreste
+/// etkin bağ yoksa (yeni kayıt da bağsız, eski panel) X'teki gibi alır. Hesabın herhangi bir lisansı açılınca pasif
+/// satır hiçbir olayda seçilmez.</item>
 /// <item>Hesap: cihaz bu müşterinin. Sahip cihazı (<c>RegisteredAsOwner = true</c>) her olayı alır.</item>
 /// <item>Eleman cihazı ancak S05'in (<c>ValidateOperatorAsync</c>) bugün kabul edeceği bağla: eleman iptal
 /// edilmemiş, rolü atanabilir, bağlı lisansı bu hesabın, iptal edilmemiş ve süresi dolmamış.</item>
@@ -50,12 +53,14 @@ public static class PanelPushAudience
     public static IQueryable<PushDevice> For(
         LicenseDbContext db, Guid customerId, IReadOnlyDictionary<string, string>? data, DateTimeOffset now)
     {
-        // Sahip cihazı ya da açılmamış hesabın pasif satırı (X'in teslimi, sınıf özeti): her olayı alır.
+        // Sahip cihazı ya da açılmamış hesabın pasif satırı (X'in teslimi, sınıf özeti): her olayı alır. Pasif satırın
+        // adresi herhangi bir hesapta etkin bağlıysa adres artık o bağın kullanıcısınındır; istisna onu kapsamaz.
         var mine = db.PushDevices.Where(d => d.CustomerId == customerId);
         var owners = mine.Where(d =>
             (d.RegisteredAsOwner == true && d.OperatorId == null && (d.Platform != Android || d.BindingId != null))
             || (d.RegisteredAsOwner == null
-                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null)));
+                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null)
+                && !db.PushDevices.Any(o => o.PushToken == d.PushToken && o.RegisteredAsOwner != null)));
 
         if (data is null
             || !data.TryGetValue("type", out var type)
@@ -69,7 +74,8 @@ public static class PanelPushAudience
         return mine.Where(d =>
             (d.RegisteredAsOwner == true && d.OperatorId == null && (d.Platform != Android || d.BindingId != null))
             || (d.RegisteredAsOwner == null
-                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null))
+                && !db.Licenses.Any(l => l.CustomerId == customerId && l.OperatorSectionsEnabledAt != null)
+                && !db.PushDevices.Any(o => o.PushToken == d.PushToken && o.RegisteredAsOwner != null))
             || (d.RegisteredAsOwner == false && d.OperatorId != null && (d.Platform != Android || d.BindingId != null)
                 && db.Licenses.Any(l => l.Id == licenseId && l.CustomerId == customerId)
                 && db.OperatorUsers.Any(o => o.Id == d.OperatorId
