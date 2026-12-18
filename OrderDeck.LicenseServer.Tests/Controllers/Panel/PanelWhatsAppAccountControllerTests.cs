@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -110,8 +111,12 @@ public sealed class PanelWhatsAppAccountControllerTests : IDisposable
                 {
                     ["OrderDeck:WhatsApp:AppId"] = "1234567890",
                     ["OrderDeck:WhatsApp:EmbeddedSignupConfigId"] = "9876543210",
+                    [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel,
                 }
-                : new Dictionary<string, string?>();
+                : new Dictionary<string, string?>
+                {
+                    [OperatorPanelTestKit.ConfigKey] = OperatorPanelTestKit.MinPanel,
+                };
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -158,17 +163,22 @@ public sealed class PanelWhatsAppAccountControllerTests : IDisposable
 
     /// <summary>Yayıncının davet ettiği bir personel adına giriş yapmış client.
     /// Rol bilerek "staff": "stock" zaten genel kapıya takıldığı için sahiplik
-    /// kuralını yalnız staff sınayabilir.</summary>
-    private static async Task<HttpClient> StaffClientAsync(Seed seed)
+    /// kuralını yalnız staff sınayabilir. <paramref name="permissions"/> verilirse
+    /// davet o seçimle yapılır (lisansın kutucukları açılır) ve client güncel
+    /// panel başlığını gönderir; null ise seçimsiz eski davet.</summary>
+    private static async Task<HttpClient> StaffClientAsync(Seed seed, string[]? permissions = null)
     {
         var email = $"op-{Guid.NewGuid():N}@example.com";
         var password = "pwd-" + Guid.NewGuid().ToString("N");
 
         var invite = await seed.Client.PostAsJsonAsync("/api/panel/operators",
-            new { email, name = "Personel", password, role = "staff" });
+            permissions is null
+                ? new { email, name = "Personel", password, role = "staff" }
+                : (object)new { email, name = "Personel", password, role = "staff", permissions });
         invite.StatusCode.Should().Be(HttpStatusCode.Created);
 
         var client = seed.Factory.CreateClient();
+        if (permissions is not null) client.WithCurrentPanel();
         var login = await client.PostAsJsonAsync(
             "/api/v1/auth/operator-login", new { email, password });
         login.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -555,20 +565,28 @@ public sealed class PanelWhatsAppAccountControllerTests : IDisposable
     public async Task A_staff_operator_cannot_touch_the_whatsapp_connection()
     {
         var seed = await SeedAsync();
-        var staff = await StaffClientAsync(seed);
 
-        var connect = await staff.PostAsJsonAsync(
-            "/api/panel/whatsapp/account/embedded-signup", Body);
-        var read = await staff.GetAsync("/api/panel/whatsapp/account");
-        var config = await staff.GetAsync("/api/panel/whatsapp/account/signup-config");
-        var disconnect = await staff.DeleteAsync("/api/panel/whatsapp/account");
-
-        // Numara bağlamak/koparmak hesap düzeyinde bir karar; personelin
-        // yayıncının WhatsApp kimliğini devralmasının yolu olmamalı.
-        foreach (var resp in new[] { connect, read, config, disconnect })
+        // Önce seçimsiz eski davet (lisansın kutucukları kapalı), sonra dokuz
+        // bölümün hepsi seçili davet: WhatsApp bölümü açık olsa da numara
+        // bağlama yalnız sahipte. Sıra bilerek böyle — dokuzlu davet lisansı
+        // açtıktan sonra başlıksız eski client 409 alırdı.
+        foreach (var permissions in new[] { null, PanelSections.Keys(PanelSection.All) })
         {
-            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-            (await TitleAsync(resp)).Should().Be("owner-only");
+            var staff = await StaffClientAsync(seed, permissions);
+
+            var connect = await staff.PostAsJsonAsync(
+                "/api/panel/whatsapp/account/embedded-signup", Body);
+            var read = await staff.GetAsync("/api/panel/whatsapp/account");
+            var config = await staff.GetAsync("/api/panel/whatsapp/account/signup-config");
+            var disconnect = await staff.DeleteAsync("/api/panel/whatsapp/account");
+
+            // Numara bağlamak/koparmak hesap düzeyinde bir karar; personelin
+            // yayıncının WhatsApp kimliğini devralmasının yolu olmamalı.
+            foreach (var resp in new[] { connect, read, config, disconnect })
+            {
+                resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+                (await TitleAsync(resp)).Should().Be("owner-only");
+            }
         }
 
         // Asıl mesele 403 değil: personelin isteği Meta'ya HİÇ gitmemeli.

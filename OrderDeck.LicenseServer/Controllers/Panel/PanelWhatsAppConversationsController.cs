@@ -45,9 +45,14 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
         _log = log;
     }
 
+    /// <summary>
+    /// Sohbetin son ayrıştırılmış dekontu. Ödeme bölümünün verisidir: <c>payments</c> kapalı elemanda hiç
+    /// okunmaz. Elemanın önizlemesi yalnız <c>PayerName</c> ve <c>Amount</c> taşır; tarih, referans ve
+    /// ayrıştırıcı güveni yalnız sahipte doludur.
+    /// </summary>
     public sealed record DekontDto(
         string? PayerName, decimal? Amount, DateTimeOffset? PaidAt,
-        string? ReferansNo, string ParserConfidence);
+        string? ReferansNo, string? ParserConfidence);
 
     public sealed record ConversationLabelDto(Guid WaLabelId, string Name, string Color, string Source);
 
@@ -115,26 +120,40 @@ public sealed class PanelWhatsAppConversationsController : ControllerBase
             .GroupBy(x => x.ConversationId)
             .ToDictionary(g => g.Key, g => g.OrderBy(x => x.Dto.Name).Select(x => x.Dto).ToList());
 
-        // Sohbetin EN SON ayrıştırılmış dekontu. Mesaj zaman damgasına göre,
-        // çünkü webhook'lar sırasız gelebilir ama damga müşterinin gönderdiği andır.
-        var dekonts = await (
-            from d in _db.WaDekontExtractions.AsNoTracking()
-            join m in _db.WaMessages on d.WaMessageId equals m.Id
-            where ids.Contains(m.ConversationId)
-            select new { m.ConversationId, m.Timestamp, D = d })
-            .ToListAsync(ct);
+        // Dekont özeti ödeme bölümünün verisi. Bu istekte veritabanından okunan
+        // erişime bakılır; okunamadıysa kapalı sayılır. Ödemeler kapalıysa sorgu
+        // hiç çalışmaz ve alan null kalır — sahte boş özet değil.
+        var access = PanelAccess.Current(HttpContext);
+        var showDekont = access?.Allows(PanelSection.Payments) == true;
+        var fullDekont = access?.IsOwner == true;
 
-        var latestDekont = dekonts
-            .GroupBy(x => x.ConversationId)
-            .ToDictionary(
-                g => g.Key,
-                g =>
-                {
-                    var newest = g.OrderByDescending(x => x.Timestamp).First().D;
-                    return new DekontDto(
-                        newest.PayerName, newest.Amount, newest.PaidAt,
-                        newest.ReferansNo, newest.ParserConfidence);
-                });
+        var latestDekont = new Dictionary<Guid, DekontDto>();
+        if (showDekont)
+        {
+            // Sohbetin EN SON ayrıştırılmış dekontu. Mesaj zaman damgasına göre,
+            // çünkü webhook'lar sırasız gelebilir ama damga müşterinin gönderdiği andır.
+            var dekonts = await (
+                from d in _db.WaDekontExtractions.AsNoTracking()
+                join m in _db.WaMessages on d.WaMessageId equals m.Id
+                where ids.Contains(m.ConversationId)
+                select new { m.ConversationId, m.Timestamp, D = d })
+                .ToListAsync(ct);
+
+            latestDekont = dekonts
+                .GroupBy(x => x.ConversationId)
+                .ToDictionary(
+                    g => g.Key,
+                    g =>
+                    {
+                        var newest = g.OrderByDescending(x => x.Timestamp).First().D;
+                        // Elemanın listesindeki önizleme yalnız "kim ne kadar yolladı".
+                        return fullDekont
+                            ? new DekontDto(
+                                newest.PayerName, newest.Amount, newest.PaidAt,
+                                newest.ReferansNo, newest.ParserConfidence)
+                            : new DekontDto(newest.PayerName, newest.Amount, null, null, null);
+                    });
+        }
 
         var rows = conversations
             .Select(c => new ConversationDto(

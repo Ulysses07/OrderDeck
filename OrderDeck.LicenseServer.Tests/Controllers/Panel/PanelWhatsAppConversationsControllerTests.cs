@@ -1,10 +1,15 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -831,5 +836,397 @@ public class PanelWhatsAppConversationsControllerTests : IClassFixture<ApiFactor
         var resp = await anon.GetAsync("/api/panel/whatsapp-conversations/dropped-inbound");
 
         resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    // ---- Y16: bölüm seçimi ----
+
+    /// <summary>
+    /// Eleman L2'ye bağlı, hesabın ilk etkin lisansı L1. WhatsApp X'teki gibi ilk etkin lisansta çalışır: yalnız
+    /// <c>whatsapp</c> açık eleman L1'in sohbetlerini, mesajlarını, etiketlerini ve şablonlarını görür, mesajı L1'in
+    /// hattından gönderir. L2'nin ve yabancı hesabın sohbetiyle okuma, gönderim ve etiket değişikliği yapılamaz.
+    /// Ödeme kapalıyken ayrıştırılmış dekont null; ödeme açılınca önizleme yalnız ödeyen adı ve tutarla gelir,
+    /// kapanınca sonraki istekte yine null. Sahip tam dekontu görür. Dokuz seçimle bile numara bağlama uçları 403
+    /// alır ve Meta'ya hiçbir çağrı gitmez.
+    /// </summary>
+    [Fact]
+    public async Task Sohbet_IlkEtkinLisans_Dekontsuz_BaglamaYasak()
+    {
+        await using var factory = new WaAccessFactory();
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+
+        // Davet anında hesabın tek etkin lisansı L2: eleman ona bağlanır. L1 sonra eklenir ama veriliş sırası daha
+        // eski; hesabın ilk etkin lisansı artık L1.
+        var l2 = await AddWaLicenseAsync(factory, customerId, now.AddDays(-1));
+        var member = await InviteAsync(factory, owner, PanelSection.WhatsApp);
+        var l1 = await AddWaLicenseAsync(factory, customerId, now.AddDays(-2));
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.OperatorUsers.Where(o => o.Id == member.Id).Select(o => o.LicenseId).SingleAsync())
+                .Should().Be(l2, "davet o anki ilk etkin lisansa bağlar");
+        }
+
+        var (foreignOwner, foreignCustomer, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var lf = await AddWaLicenseAsync(factory, foreignCustomer, now.AddDays(-3));
+
+        var w1 = await SeedWhatsAppAsync(factory, l1);
+        var w2 = await SeedWhatsAppAsync(factory, l2);
+        var wf = await SeedWhatsAppAsync(factory, lf);
+        var c = member.Client;
+
+        // 1) Yalnız whatsapp: L1'in sohbeti, dekont özeti yok.
+        var list = await GetJsonAsync(c, "/api/panel/whatsapp-conversations");
+        list.EnumerateArray().Select(x => x.GetProperty("id").GetGuid())
+            .Should().Equal(new[] { w1.ConversationId }, "WhatsApp hesabın ilk etkin lisansında; L2 ve yabancı yok");
+        var row = list.EnumerateArray().Single();
+        row.GetProperty("unreadCount").GetInt32().Should().Be(3);
+        row.GetProperty("labels").EnumerateArray().Select(x => x.GetProperty("waLabelId").GetGuid())
+            .Should().Equal(w1.LabelId);
+        row.GetProperty("latestDekont").ValueKind.Should().Be(JsonValueKind.Null, "ödemeler kapalı");
+        list.GetRawText().Should().NotContain(w1.PayerName).And.NotContain(w1.ReferansNo);
+
+        // Mesajlar, etiketler, kurallar ve üç şablon okuması L1'den.
+        var messages = await GetJsonAsync(c, $"/api/panel/whatsapp-conversations/{w1.ConversationId}/messages");
+        messages.EnumerateArray().Select(x => x.GetProperty("id").GetGuid()).Should().Equal(w1.MessageId);
+        (await GetJsonAsync(c, "/api/panel/whatsapp-labels")).EnumerateArray()
+            .Select(x => x.GetProperty("id").GetGuid()).Should().Equal(w1.LabelId);
+        (await GetJsonAsync(c, "/api/panel/whatsapp-label-rules")).GetArrayLength().Should().BeGreaterThan(0);
+        (await GetJsonAsync(c, "/api/panel/whatsapp-templates")).GetProperty("paymentTemplate").GetString()
+            .Should().Be(w1.PaymentTemplate);
+        await GetJsonAsync(c, "/api/panel/whatsapp-approved-templates");
+        factory.Catalog.SeenWabaIds.Should().Equal(w1.WabaId);
+        await GetJsonAsync(c, "/api/panel/whatsapp-message-templates");
+        factory.Catalog.SeenWabaIds.Should().Equal(w1.WabaId, w1.WabaId);
+
+        // Gönderim L1'in hattından, L1'in sohbetine.
+        using (var sent = await c.PostAsJsonAsync(
+                   $"/api/panel/whatsapp-conversations/{w1.ConversationId}/send", new { text = "Merhaba" }))
+        {
+            sent.StatusCode.Should().Be(HttpStatusCode.OK, await sent.Content.ReadAsStringAsync());
+            (await sent.Content.ReadFromJsonAsync<SendResponse>())!.Ok.Should().BeTrue();
+        }
+        factory.Sender.PhoneNumberIds.Should().Equal(w1.PhoneNumberId);
+
+        // 2) L2 ve yabancı hesabın sohbeti: okuma, gönderim, okundu ve etiket yazmaları 404, yan etki yok.
+        foreach (var other in new[] { w2, wf })
+        {
+            var basePath = $"/api/panel/whatsapp-conversations/{other.ConversationId}";
+            await ExpectNotFoundAsync(await c.GetAsync($"{basePath}/messages"));
+            await ExpectNotFoundAsync(await c.PostAsJsonAsync($"{basePath}/send", new { text = "Merhaba" }));
+            await ExpectNotFoundAsync(await c.PostAsJsonAsync($"{basePath}/send-template",
+                new { name = "hello_world", language = "tr" }));
+            await ExpectNotFoundAsync(await c.PostAsync($"{basePath}/read", null));
+            await ExpectNotFoundAsync(await c.PostAsync($"{basePath}/labels/{w1.LabelId}", null));
+            await ExpectNotFoundAsync(await c.PostAsync(
+                $"/api/panel/whatsapp-conversations/{w1.ConversationId}/labels/{other.LabelId}", null));
+            using (var detach = await c.DeleteAsync($"{basePath}/labels/{other.LabelId}"))
+                detach.StatusCode.Should().Be(HttpStatusCode.NoContent, "kaldırma idempotent, başka lisansa dokunmaz");
+            await ExpectNotFoundAsync(await c.PatchAsJsonAsync($"/api/panel/whatsapp-labels/{other.LabelId}",
+                new { name = "Değişti", color = WaLabelColors.Palette[1] }));
+            await ExpectNotFoundAsync(await c.DeleteAsync($"/api/panel/whatsapp-labels/{other.LabelId}"));
+            await ExpectNotFoundAsync(await c.PutAsJsonAsync(
+                $"/api/panel/whatsapp-label-rules/{WaLabelEvent.PaymentApproved}", new { waLabelId = other.LabelId }));
+        }
+        factory.Sender.PhoneNumberIds.Should().Equal(new[] { w1.PhoneNumberId }, "başka hatta gönderim yok");
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            foreach (var other in new[] { w2, wf })
+            {
+                (await db.WaConversations.AsNoTracking().SingleAsync(x => x.Id == other.ConversationId))
+                    .UnreadCount.Should().Be(3, "başka lisansın rozeti sıfırlanmaz");
+                (await db.WaConversationLabels.AsNoTracking().Where(x => x.ConversationId == other.ConversationId)
+                    .Select(x => x.WaLabelId).ToListAsync()).Should().Equal(other.LabelId);
+                (await db.WaLabels.AsNoTracking().SingleAsync(x => x.Id == other.LabelId)).Name
+                    .Should().Be(other.LabelName);
+                (await db.WaMessages.CountAsync(x => x.ConversationId == other.ConversationId)).Should().Be(1);
+                (await db.WaLabelRules.CountAsync(x => x.LicenseId == other.LicenseId)).Should().Be(0);
+            }
+            (await db.WaConversationLabels.CountAsync(x => x.ConversationId == w1.ConversationId))
+                .Should().Be(1, "L1 sohbetine başka lisansın etiketi yapışmaz");
+        }
+
+        // 3) Ödeme açılınca önizleme yalnız ödeyen adı ve tutarla; kapanınca sonraki istekte yine null.
+        await SetPermissionsAsync(owner, member.Id, PanelSection.WhatsApp, PanelSection.WhatsApp | PanelSection.Payments);
+        var preview = (await GetJsonAsync(c, "/api/panel/whatsapp-conversations")).EnumerateArray().Single()
+            .GetProperty("latestDekont");
+        preview.GetProperty("payerName").GetString().Should().Be(w1.PayerName);
+        preview.GetProperty("amount").GetDecimal().Should().Be(w1.Amount);
+        foreach (var hidden in new[] { "paidAt", "referansNo", "parserConfidence" })
+            preview.GetProperty(hidden).ValueKind.Should().Be(JsonValueKind.Null, $"{hidden} önizlemede yok");
+
+        await SetPermissionsAsync(owner, member.Id, PanelSection.WhatsApp | PanelSection.Payments, PanelSection.WhatsApp);
+        (await GetJsonAsync(c, "/api/panel/whatsapp-conversations")).EnumerateArray().Single()
+            .GetProperty("latestDekont").ValueKind.Should().Be(JsonValueKind.Null, "ödeme kapandı");
+
+        // Sahip X'teki tam özeti görür.
+        var full = (await GetJsonAsync(owner, "/api/panel/whatsapp-conversations")).EnumerateArray().Single()
+            .GetProperty("latestDekont");
+        full.GetProperty("payerName").GetString().Should().Be(w1.PayerName);
+        full.GetProperty("referansNo").GetString().Should().Be(w1.ReferansNo);
+        full.GetProperty("parserConfidence").GetString().Should().Be("High");
+        full.GetProperty("paidAt").ValueKind.Should().Be(JsonValueKind.String);
+
+        // 4) Dokuz seçimle bile numara bağlama, okuma, ayar ve koparma yalnız sahipte.
+        await SetPermissionsAsync(owner, member.Id, PanelSection.WhatsApp, PanelSection.All);
+        foreach (var resp in new[]
+                 {
+                     await c.PostAsJsonAsync("/api/panel/whatsapp/account/embedded-signup",
+                         new { code = "CODE_1", wabaId = "1001", phoneNumberId = "2002" }),
+                     await c.GetAsync("/api/panel/whatsapp/account"),
+                     await c.GetAsync("/api/panel/whatsapp/account/signup-config"),
+                     await c.DeleteAsync("/api/panel/whatsapp/account"),
+                 })
+        {
+            using (resp)
+            {
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, $"{resp.RequestMessage?.RequestUri}: {raw}");
+                JsonDocument.Parse(raw).RootElement.GetProperty("title").GetString()
+                    .Should().Be(PanelAccessFilter.OwnerOnlyTitle);
+            }
+        }
+        factory.Onboarding.Calls.Should().Be(0, "elemanın isteği Meta'ya hiç gitmez");
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.WhatsAppAccounts.AsNoTracking().SingleAsync(a => a.LicenseId == l1)).Status
+                .Should().Be("active", "koparma denemesi hesabı değiştirmez");
+        }
+    }
+
+    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+    private sealed record Member(Guid Id, HttpClient Client);
+    private sealed record OperatorBody(Guid Id);
+    private sealed record LoginBody(string Token);
+
+    private sealed record WaSeed(
+        Guid LicenseId, Guid ConversationId, Guid MessageId, Guid LabelId, string LabelName,
+        string WabaId, string PhoneNumberId, string PaymentTemplate,
+        string PayerName, decimal Amount, string ReferansNo);
+
+    /// <summary>Dış uçları kaydeden çiftlerle ve kutucuklu lisansın panel eşiğiyle kurulan fabrika.</summary>
+    private sealed class WaAccessFactory : OperatorPanelApiFactory
+    {
+        public RecordingSender Sender { get; } = new();
+        public RecordingCatalog Catalog { get; } = new();
+        public CountingOnboarding Onboarding { get; } = new();
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureTestServices(s =>
+            {
+                s.AddSingleton<IWhatsAppSender>(Sender);
+                s.AddSingleton<IWhatsAppTemplateCatalog>(Catalog);
+                s.AddSingleton<IWhatsAppOnboardingClient>(Onboarding);
+            });
+        }
+    }
+
+    private sealed class RecordingSender : IWhatsAppSender
+    {
+        private readonly List<string> _phoneNumberIds = [];
+
+        public IReadOnlyList<string> PhoneNumberIds
+        {
+            get { lock (_phoneNumberIds) return _phoneNumberIds.ToList(); }
+        }
+
+        public Task<WhatsAppSendResult> SendTextAsync(
+            WhatsAppSendContext ctx, string toPhoneE164, string text, CancellationToken ct = default) => Record(ctx);
+
+        public Task<WhatsAppSendResult> SendTemplateAsync(
+            WhatsAppSendContext ctx, string toPhoneE164, WhatsAppTemplate template, CancellationToken ct = default)
+            => Record(ctx);
+
+        private Task<WhatsAppSendResult> Record(WhatsAppSendContext ctx)
+        {
+            lock (_phoneNumberIds) _phoneNumberIds.Add(ctx.PhoneNumberId);
+            return Task.FromResult(WhatsAppSendResult.Success($"wamid.{Guid.NewGuid():N}"));
+        }
+    }
+
+    private sealed class RecordingCatalog : IWhatsAppTemplateCatalog
+    {
+        private readonly List<string> _wabaIds = [];
+
+        public IReadOnlyList<string> SeenWabaIds
+        {
+            get { lock (_wabaIds) return _wabaIds.ToList(); }
+        }
+
+        public Task<GraphResult<IReadOnlyList<WabaTemplate>>> ListApprovedAsync(
+            string wabaId, string businessToken, CancellationToken ct) => List(wabaId);
+
+        public Task<GraphResult<IReadOnlyList<WabaTemplate>>> ListAllAsync(
+            string wabaId, string businessToken, CancellationToken ct) => List(wabaId);
+
+        private Task<GraphResult<IReadOnlyList<WabaTemplate>>> List(string wabaId)
+        {
+            lock (_wabaIds) _wabaIds.Add(wabaId);
+            return Task.FromResult(GraphResult<IReadOnlyList<WabaTemplate>>.Success([]));
+        }
+
+        public Task<GraphResult<WhatsAppTemplateCreated>> CreateAsync(
+            string wabaId, string businessToken, string name, string category, string language,
+            WhatsAppTemplateDraft draft, CancellationToken ct) =>
+            throw new NotSupportedException("Bu test yalnız listeyi kullanıyor.");
+
+        public Task<GraphResult<bool>> UpdateAsync(
+            string templateId, string businessToken, WhatsAppTemplateDraft draft, CancellationToken ct) =>
+            throw new NotSupportedException("Bu test yalnız listeyi kullanıyor.");
+
+        public Task<GraphResult<bool>> DeleteAsync(
+            string wabaId, string businessToken, string templateId, string name, CancellationToken ct) =>
+            throw new NotSupportedException("Bu test yalnız listeyi kullanıyor.");
+    }
+
+    /// <summary>Numara bağlama Graph istemcisi; her çağrıyı sayar ve başarısız döner.</summary>
+    private sealed class CountingOnboarding : IWhatsAppOnboardingClient
+    {
+        private int _calls;
+        public int Calls => Volatile.Read(ref _calls);
+
+        private Task<GraphResult<T>> Fail<T>()
+        {
+            Interlocked.Increment(ref _calls);
+            return Task.FromResult(GraphResult<T>.Failure("test", "Bu testte Meta çağrısı beklenmiyor."));
+        }
+
+        public Task<GraphResult<string>> ExchangeCodeAsync(string code, CancellationToken ct) => Fail<string>();
+        public Task<GraphResult<bool>> SubscribeAppAsync(string wabaId, string businessToken, CancellationToken ct)
+            => Fail<bool>();
+        public Task<GraphResult<bool>> UnsubscribeAppAsync(string wabaId, string businessToken, CancellationToken ct)
+            => Fail<bool>();
+        public Task<GraphResult<WhatsAppPhoneNumberInfo>> ReadPhoneNumberAsync(
+            string wabaId, string phoneNumberId, string businessToken, CancellationToken ct)
+            => Fail<WhatsAppPhoneNumberInfo>();
+        public Task<GraphResult<bool>> RegisterPhoneNumberAsync(
+            string phoneNumberId, string pin, string businessToken, CancellationToken ct) => Fail<bool>();
+        public Task<GraphResult<string>> SyncSmbAppDataAsync(
+            string phoneNumberId, string syncType, string businessToken, CancellationToken ct) => Fail<string>();
+    }
+
+    private static async Task<Guid> AddWaLicenseAsync(ApiFactory factory, Guid customerId, DateTimeOffset issuedAt)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var license = new License
+        {
+            Id = Guid.NewGuid(), CustomerId = customerId, LicenseKey = $"key-{Guid.NewGuid():N}",
+            SkuCode = "STD", ActivationSlots = 1, IssuedAt = issuedAt, ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+        };
+        db.Licenses.Add(license);
+        await db.SaveChangesAsync();
+        return license.Id;
+    }
+
+    /// <summary>
+    /// Lisansa bağlı WhatsApp hesabı, penceresi açık bir sohbet (3 okunmamış), ayrıştırılmış dekontlu tek gelen mesaj,
+    /// sohbete yapışık bir etiket ve ödeme şablonu. Kimlikler ve metinler her lisansta ayrı üretilir.
+    /// </summary>
+    private static async Task<WaSeed> SeedWhatsAppAsync(ApiFactory factory, Guid licenseId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var accounts = scope.ServiceProvider.GetRequiredService<WhatsAppAccountService>();
+        var now = DateTimeOffset.UtcNow;
+        var hex = Guid.NewGuid().ToString("N");
+
+        var seed = new WaSeed(
+            licenseId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), $"etiket-{hex[..8]}",
+            $"WABA_{hex[..10]}", $"PNID_{hex[..10]}", $"ödeme şablonu {hex[..8]}",
+            $"ÖDEYEN {hex[..8].ToUpperInvariant()}", 1250.50m, $"REF{hex[..12]}");
+
+        db.WhatsAppAccounts.Add(new WhatsAppAccount
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, WabaId = seed.WabaId, PhoneNumberId = seed.PhoneNumberId,
+            DisplayPhoneNumber = TestPhone.NewE164(), AccessTokenProtected = accounts.ProtectToken($"tok-{hex}"),
+            Status = "active", ConnectedAt = now,
+        });
+        db.WaConversations.Add(new WaConversation
+        {
+            Id = seed.ConversationId, LicenseId = licenseId, CustomerPhone = TestPhone.NewE164()[1..],
+            PhoneNumberId = seed.PhoneNumberId, ProfileName = "Müşteri", Status = "open", UnreadCount = 3,
+            LastMessageAt = now.AddMinutes(-5), LastInboundAt = now.AddMinutes(-5), CreatedAt = now.AddDays(-1),
+        });
+        db.WaMessages.Add(new WaMessage
+        {
+            Id = seed.MessageId, ConversationId = seed.ConversationId, LicenseId = licenseId,
+            WamId = $"wamid.{hex}", Direction = "in", Type = "document", Status = "received",
+            Timestamp = now.AddMinutes(-5), CreatedAt = now.AddMinutes(-5),
+        });
+        db.WaDekontExtractions.Add(new WaDekontExtraction
+        {
+            WaMessageId = seed.MessageId, LicenseId = licenseId, PayerName = seed.PayerName, Amount = seed.Amount,
+            PaidAt = now.AddMinutes(-6), ReferansNo = seed.ReferansNo, PdfHash = $"h{hex}",
+            ParserConfidence = "High", CreatedAt = now.AddMinutes(-5),
+        });
+        db.WaLabels.Add(new WaLabel
+        {
+            Id = seed.LabelId, LicenseId = licenseId, Name = seed.LabelName, Color = WaLabelColors.Palette[0],
+            CreatedAt = now,
+        });
+        db.WaConversationLabels.Add(new WaConversationLabel
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ConversationId = seed.ConversationId,
+            WaLabelId = seed.LabelId, Source = "manual", CreatedAt = now,
+        });
+        db.WhatsAppTemplateSettings.Add(new WhatsAppTemplateSettings
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, PaymentTemplate = seed.PaymentTemplate,
+            ShippingWonTemplate = $"kargo şablonu {hex[..8]}", UpdatedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return seed;
+    }
+
+    /// <summary>Davetle açık seçim: bağlı lisansın kutucukları açılır, eleman güncel panel başlığıyla giriş yapar.</summary>
+    private static async Task<Member> InviteAsync(ApiFactory factory, HttpClient owner, PanelSection sections)
+    {
+        var email = $"{Guid.NewGuid():N}@example.test";
+        var password = $"pwd-{Guid.NewGuid():N}";
+        using var invite = await owner.PostAsJsonAsync("/api/panel/operators",
+            new { email, name = "Ekip", password, role = OperatorRoles.Staff, permissions = PanelSections.Keys(sections) });
+        var raw = await invite.Content.ReadAsStringAsync();
+        invite.StatusCode.Should().Be(HttpStatusCode.Created, raw);
+        var id = JsonSerializer.Deserialize<OperatorBody>(raw, Web)!.Id;
+
+        var client = factory.CreateClient().WithCurrentPanel();
+        using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password });
+        login.StatusCode.Should().Be(HttpStatusCode.OK, await login.Content.ReadAsStringAsync());
+        var token = (await login.Content.ReadFromJsonAsync<LoginBody>(Web))!.Token;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return new Member(id, client);
+    }
+
+    private static async Task SetPermissionsAsync(
+        HttpClient owner, Guid operatorId, PanelSection expected, PanelSection permissions)
+    {
+        using var resp = await owner.PutAsJsonAsync($"/api/panel/operators/{operatorId}/permissions", new
+        {
+            permissions = PanelSections.Keys(permissions),
+            expectedPermissions = PanelSections.Keys(expected),
+        });
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+    }
+
+    private static async Task<JsonElement> GetJsonAsync(HttpClient client, string path)
+    {
+        using var resp = await client.GetAsync(path);
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{path}: {raw}");
+        return JsonSerializer.Deserialize<JsonElement>(raw, Web);
+    }
+
+    private static async Task ExpectNotFoundAsync(HttpResponseMessage resp)
+    {
+        using (resp)
+            resp.StatusCode.Should().Be(HttpStatusCode.NotFound,
+                $"{resp.RequestMessage?.Method} {resp.RequestMessage?.RequestUri}: {await resp.Content.ReadAsStringAsync()}");
     }
 }
