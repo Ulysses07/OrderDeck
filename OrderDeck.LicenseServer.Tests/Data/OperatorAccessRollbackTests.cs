@@ -39,11 +39,49 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
     private const string Current = OperatorAccessHostFactory.MinPanel;
     private const string Maintenance = "maintenance";
 
-    private static readonly IReadOnlyDictionary<string, string> Shas = new Dictionary<string, string>
+    private const string HostsProj = "OrderDeck.LicenseServer.Tests/TestHelpers/OperatorAccessHosts.proj";
+    private const string BuildCommand = $"dotnet build {HostsProj} -m:1";
+
+    /// <summary>X ve A'nın sabit commit'leri; tek kaynak <c>OperatorAccessHosts.proj</c>'taki <c>Version</c> satırları.</summary>
+    private static IReadOnlyDictionary<string, string> Shas => PinnedShas.Value;
+
+    private static readonly Lazy<IReadOnlyDictionary<string, string>> PinnedShas = new(() =>
+        System.Xml.Linq.XDocument.Load(OperatorScopePreflight.FindRepoFile(HostsProj)).Descendants("Version")
+            .ToDictionary(v => (string)v.Attribute("Include")!, v => (string)v.Attribute("Sha")!));
+
+    /// <summary>Sürüm imajına giren sunucu ağaçları (<c>OperatorAccessHosts.proj</c>'taki <c>Files</c>).</summary>
+    private static readonly string[] ServerTrees = ["OrderDeck.LicenseServer", "OrderDeck.PdfParsing", "OrderDeck.Shared"];
+
+    /// <summary>
+    /// Sabitler bayatsa prova yeşil kalmasın: A'nın sunucu ağaçları HEAD'inkilerle (dağıtılacak kod), X'inkiler
+    /// <c>origin/master</c>'ınkilerle (prodda koşan, geri dönüş hedefi) birebir aynı olmalı. Fark, atlama değil
+    /// başarısızlıktır; ileti yeniden sabitleme adımını söyler. Y32 son sunucu commit'inden sonra, yayın penceresinden
+    /// önce yeniden koşulur.
+    /// </summary>
+    private static void AssertPinsCurrent()
     {
-        ["X"] = "e1304d63ce4da30809dbdaa2400e998d74cae6c2",
-        ["A"] = "952d98df43b46e1e9e46d8935558e0b7bf734bd5",
-    };
+        foreach (var (image, against) in new[] { ("A", "HEAD"), ("X", "origin/master") })
+            foreach (var tree in ServerTrees)
+                Git($"rev-parse {Shas[image]}:{tree}").Should().Be(Git($"rev-parse {against}:{tree}"),
+                    $"{image} ({Shas[image]}) {tree} ağacı {against} ile aynı olmalı. {image} bayat: " +
+                    $"{HostsProj} içindeki {image} Sha'sını {against} commit'ine sabitleyin, sonra {BuildCommand}");
+    }
+
+    private static string Git(string args)
+    {
+        var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(
+            OperatorScopePreflight.FindRepoFile(HostsProj))))!;
+        using var git = Process.Start(new ProcessStartInfo("git", args)
+        {
+            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        })!;
+        var stdout = git.StandardOutput.ReadToEnd();
+        var stderr = git.StandardError.ReadToEnd();
+        git.WaitForExit();
+        git.ExitCode.Should().Be(0, $"git {args}: {stderr.Trim()}");
+        return stdout.Trim();
+    }
 
     // Prodda sürümler aynı JWT anahtarını paylaşır: bir imajın verdiği oturum sonrakinde geçerlidir.
     private readonly string _signingKey = $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
@@ -105,6 +143,7 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
     [OperatorAccessVersionsFact("X", "A")]
     public async Task X_A_HazirlikHatasi_X()
     {
+        AssertPinsCurrent();
         var connection = await sql.CreateDatabaseAsync();
         await using var gate = await CaddyWriteGate.StartAsync();
         Seed seed;
@@ -255,6 +294,7 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
     [OperatorAccessVersionsFact("X", "A")]
     public async Task AyniSema_B_A_B()
     {
+        AssertPinsCurrent();
         var connection = await sql.CreateDatabaseAsync();
         await using var gate = await CaddyWriteGate.StartAsync();
         await gate.SetMarkerAsync(true);   // ilk kesim kabul edildi; engel kalktı
@@ -867,15 +907,50 @@ public sealed class OperatorAccessRollbackTests(SqlServerContainerFixture sql, I
         "../../../obj/Y32", version, "OrderDeck.LicenseServer.Tests/bin/Debug/net10.0",
         OperatingSystem.IsWindows() ? "OrderDeck.LicenseServer.Tests.exe" : "OrderDeck.LicenseServer.Tests"));
 
-    /// <summary>Sürüm hazırlığı yoksa ya da yarıda kaldıysa yalnız o sürümü kullanan prova atlanır.</summary>
+    /// <summary>
+    /// Sürüm hazırlığı yoksa ya da yarıda kaldıysa yalnız o sürümü kullanan prova atlanır (CI'da her zaman). Atlama
+    /// nedeni eksik sürümü, sabit commit'ini, commit'in bu depoda bulunup bulunmadığını ve düzeltme komutunu söyler:
+    /// birleşmeden sonra dal silinince sabit commit kaybolur ve prova sessizce yeniden üretilemez hâle gelmesin.
+    /// </summary>
     internal sealed class OperatorAccessVersionsFactAttribute : FactAttribute
     {
         public OperatorAccessVersionsFactAttribute(params string[] required)
         {
             var missing = required.Where(version => !File.Exists(Executable(version))).ToArray();
             if (missing.Length > 0)
-                Skip = $"Eksik sürüm {string.Join(", ", missing)}. Önce dotnet build " +
-                       "OrderDeck.LicenseServer.Tests/TestHelpers/OperatorAccessHosts.proj -m:1 çalıştırın.";
+                Skip = "Y32 PROVASI KOŞMADI. " + string.Join(" ", missing.Select(Describe)) +
+                       $" Düzeltme: {BuildCommand} (git archive sabit commit'i ister).";
+        }
+
+        private static string Describe(string version)
+        {
+            string sha;
+            try { sha = Shas[version]; }
+            catch (Exception e) { return $"Eksik sürüm {version}: {HostsProj} okunamadı ({e.Message})."; }
+
+            bool? exists;
+            try
+            {
+                using var git = Process.Start(new ProcessStartInfo("git", $"cat-file -e {sha}^{{commit}}")
+                {
+                    WorkingDirectory = AppContext.BaseDirectory, UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardError = true,
+                })!;
+                git.StandardError.ReadToEnd();
+                git.WaitForExit();
+                exists = git.ExitCode == 0;
+            }
+            catch (Exception)
+            {
+                exists = null;
+            }
+            return exists switch
+            {
+                true => $"Eksik sürüm {version}: commit {sha} derlenmemiş ({Executable(version)} yok).",
+                false => $"Eksik sürüm {version}: commit {sha} bu depoda YOK (dal silinmiş ya da squash ile " +
+                         $"birleşmiş olabilir); {HostsProj} içindeki {version} Sha'sını var olan commit'e yeniden sabitleyin.",
+                null => $"Eksik sürüm {version}: commit {sha} derlenmemiş; git çalıştırılamadı.",
+            };
         }
     }
 }
