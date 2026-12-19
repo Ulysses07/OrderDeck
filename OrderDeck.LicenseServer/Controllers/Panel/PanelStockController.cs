@@ -54,7 +54,13 @@ public sealed class PanelStockController : ControllerBase
     // Tekil ve tam sayım tüm lisanslarda aynı sınırı paylaşır. Anahtar yalnız kapasitedir (1–16).
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> CountSlots = new();
 
-    public sealed record StockBalanceDto(Guid ProductId, Guid? ProductVariantId, int Quantity);
+    /// <param name="ReservedCount">Varyantın açık değişim notu sayısı ("ayrılmış: N", iade planı G26). Yalnız
+    /// <c>GET balances</c> yanıtında ve yalnız <c>stock</c> ile <c>returns</c> birlikte açıkken dolar; aksi hâlde alan
+    /// JSON'da hiç yoktur. Gösterim içindir: miktardan düşülmez, sayım görüntüsüne ve sürümüne girmez.</param>
+    public sealed record StockBalanceDto(Guid ProductId, Guid? ProductVariantId, int Quantity,
+        [property: System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        int? ReservedCount = null);
 
     public sealed record CountAxisDto(string Name, AxisRole? Role);
     public sealed record CountRowDto(Guid? ProductVariantId, IReadOnlyList<string?> AxisValues,
@@ -125,9 +131,52 @@ public sealed class PanelStockController : ControllerBase
             rows = StockKeyPolicy.Fold(rows, axisless);
         }
 
-        return Ok(rows
-            .Select(b => new StockBalanceDto(b.ProductId, b.ProductVariantId, b.Quantity))
-            .ToList());
+        // İade planı G26: açık değişim notu sayısı yalnız stock VE returns birlikte açıkken. Allows verilen bitlerden
+        // herhangi birini yeterli saydığından iki bölüm ayrı ayrı sorulur (sahip ikisine de erişir). Aksi hâlde not
+        // sorgusu çalışmaz, alan JSON'da yer almaz ve not yüzünden satır eklenmez.
+        var access = PanelAccess.Current(HttpContext);
+        if (access is null || !access.Allows(PanelSection.Stock) || !access.Allows(PanelSection.Returns))
+            return Ok(rows
+                .Select(b => new StockBalanceDto(b.ProductId, b.ProductVariantId, b.Quantity))
+                .ToList());
+
+        // Sayı yalnız gösterilir: miktar defterden gelir, sayı ondan düşülmez. Notu olmayan satırda 0.
+        var reserved = await OpenExchangeCountsAsync(licenseId.Value, productId, ct);
+        var result = rows
+            .Select(b => new StockBalanceDto(b.ProductId, b.ProductVariantId, b.Quantity,
+                reserved.GetValueOrDefault(new StockKey(b.ProductId, b.ProductVariantId))))
+            .ToList();
+        // Hareketsiz ama açık notlu varyant birleşime miktar 0 ile girer.
+        var listed = rows.Select(b => new StockKey(b.ProductId, b.ProductVariantId)).ToHashSet();
+        result.AddRange(reserved
+            .Where(r => !listed.Contains(r.Key))
+            .Select(r => new StockBalanceDto(r.Key.ProductId, r.Key.ProductVariantId, 0, r.Value)));
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Lisansın açık değişim notlarını gerçek hedef ürün ve varyanta göre tek sorguda sayar (iade planı G26), bakiyeyle
+    /// aynı ürün süzgeciyle. Yalnız lisansın katalogdaki eksenli ürününün kendi varyantı sayılır (pasif dahil): genel
+    /// satır, eksensiz ürünün otomatik varyantı ve katalogda olmayan hedef ayrı not satırı üretmez. Ad, paket veya
+    /// müşteri bilgisi okunmaz.
+    /// </summary>
+    private async Task<Dictionary<StockKey, int>> OpenExchangeCountsAsync(
+        Guid licenseId, Guid[]? productIds, CancellationToken ct)
+    {
+        var notes = _db.PendingExchanges
+            .Where(p => p.LicenseId == licenseId && p.Status == PendingExchangeStatus.Open);
+        if (productIds is { Length: > 0 })
+            notes = notes.Where(p => productIds.Contains(p.ProductId));
+
+        // Eksensizlik StockKeyPolicy ile aynı tanım: iki eksen adı da boş.
+        var counts = await notes
+            .Where(p => _db.ProductVariants.Any(v => v.LicenseId == licenseId && v.Id == p.ProductVariantId
+                && v.ProductId == p.ProductId && v.Product.LicenseId == licenseId
+                && (v.Product.Axis1Name != null || v.Product.Axis2Name != null)))
+            .GroupBy(p => new { p.ProductId, p.ProductVariantId })
+            .Select(g => new { g.Key.ProductId, g.Key.ProductVariantId, Count = g.Count() })
+            .ToListAsync(ct);
+        return counts.ToDictionary(c => new StockKey(c.ProductId, c.ProductVariantId), c => c.Count);
     }
 
     /// <summary>Tekil ve tam sayımın ortak başlangıcı. Kargo adetleri serbest stok sayımında yalnız bilgi verir.</summary>

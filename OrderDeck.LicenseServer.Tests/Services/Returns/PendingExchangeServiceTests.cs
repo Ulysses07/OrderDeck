@@ -94,6 +94,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         // Diğer not açık kalır; satışsız iptalde hedef 5, kapatma hareket yazmaz.
         (await NoteAsync(s, second)).Should().BeEquivalentTo(Opened(opened, second));
         (await BalanceAsync(s)).Should().Be(5);
+        (await ReservedAsync(s)).Should().Be(1, "yalnız açık not sayılır");
         (await MovementCountAsync(s)).Should().Be(moves);
 
         // Gerçek eşzamanlılık: iki karar ayrı bağlantılardan aynı anda. Biri geçer, öbürü kazananı okur.
@@ -129,6 +130,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
     {
         var s = await SeedAsync();
         var moves = await MovementCountAsync(s);
+        (await ReservedAsync(s)).Should().Be(0);
 
         // İki ayrı kaynaktan aynı müşteri ve varyanta iki açık not; not hareket üretmez, hedef 5 kalır.
         var notes = await OpenNotesAsync(s);
@@ -147,6 +149,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         opened.Select(n => n.BatchId).Distinct().Should().ContainSingle();
         (await MovementCountAsync(s)).Should().Be(moves, "not stok hareketi yazmaz");
         (await BalanceAsync(s)).Should().Be(5);
+        (await ReservedAsync(s)).Should().Be(2, "panelde ayrılmış: 2, miktardan düşülmez");
 
         // Sahip yeni bedeni olağan satış olarak yazar: hedef 4, iki not açık ve aynı. Tekrar etkisiz.
         var sale = NewItem(s.Session) with
@@ -156,6 +159,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         await SyncAsync(s, sale);
         (await BalanceAsync(s)).Should().Be(4);
         (await NotesAsync(s)).Should().BeEquivalentTo(opened, "satış notu aramaz");
+        (await ReservedAsync(s)).Should().Be(2);
         await SyncAsync(s, sale);
         (await BalanceAsync(s)).Should().Be(4);
         (await NotesAsync(s)).Should().BeEquivalentTo(opened);
@@ -172,6 +176,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         dispatched.ClosedByOperatorId.Should().Be(staff);
         (await NoteAsync(s, notes[1])).Should().BeEquivalentTo(Opened(opened, notes[1]));
         (await BalanceAsync(s)).Should().Be(4);
+        (await ReservedAsync(s)).Should().Be(1);
         (await MovementCountAsync(s)).Should().Be(afterSale, "kapatma satış aramaz, hareket yazmaz");
 
         // Satışın iptali notlara dokunmaz.
@@ -192,6 +197,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         cancelled.Size.Should().Be(TargetSize);
         cancelled.Color.Should().Be(Color);
         (await NoteAsync(s, notes[0])).Should().BeEquivalentTo(dispatched);
+        (await ReservedAsync(s)).Should().Be(0, "iki karar da açık sayıdan düşer");
     }
 
     [Fact]
@@ -352,7 +358,7 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }
 
-    private sealed record BalanceRow(Guid ProductId, Guid? ProductVariantId, int Quantity);
+    private sealed record BalanceRow(Guid ProductId, Guid? ProductVariantId, int Quantity, int? ReservedCount);
 
     /// <summary>Hedef varyantın panelde görünen bakiyesi.</summary>
     private static async Task<int> BalanceAsync(Setup s)
@@ -360,6 +366,14 @@ public sealed class PendingExchangeServiceTests : IAsyncLifetime
         var rows = await s.Kit.Client.GetFromJsonAsync<List<BalanceRow>>(
             $"/api/panel/stock/balances?productId={s.Product}");
         return rows!.Where(r => r.ProductVariantId == s.Target).Sum(r => r.Quantity);
+    }
+
+    /// <summary>Hedef varyantın panelde sahibe görünen açık not sayısı (G26); satır veya alan yoksa null.</summary>
+    private static async Task<int?> ReservedAsync(Setup s)
+    {
+        var rows = await s.Kit.Client.GetFromJsonAsync<List<BalanceRow>>(
+            $"/api/panel/stock/balances?productId={s.Product}");
+        return rows!.SingleOrDefault(r => r.ProductVariantId == s.Target)?.ReservedCount;
     }
 
     private static Task<int> MovementCountAsync(Setup s) =>

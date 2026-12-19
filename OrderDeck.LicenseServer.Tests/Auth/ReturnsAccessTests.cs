@@ -182,6 +182,70 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
         foreach (var (_, client) in denied) client.Dispose();
     }
 
+    /// <summary>
+    /// G26: bakiye ucunun tek kuralı <c>stock</c> kalır. Açık değişim notu sayısı (<c>reservedCount</c>) ve yalnız nottan
+    /// gelen 0 miktarlı satır ancak <c>stock</c> ve <c>returns</c> birlikte açıkken gelir (sahip ikisine de erişir).
+    /// Yalnız stok, katalog+stok ve iade dışındaki sekiz izin aynı miktarları alır, ham yanıtta alan yoktur; yalnız iade
+    /// 403 alır. İzin aynı oturumda değişince (Y09) sonraki GET yeni seçime göre cevaplanır; gerçek bakiyesi sıfır olan
+    /// olağan satır her durumda kalır. Gerçek SQL Server: sayım sorgusu ve izin okuması gerçek veritabanında.
+    /// </summary>
+    [Fact]
+    public async Task Bakiye_NotIcinIkiIzin()
+    {
+        await using var factory = new ReturnsFactory(await sql.CreateDatabaseAsync());
+        AssertSqlServer(factory);
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, customerId);
+        await OpenSectionsAsync(factory, license);
+        var stock = await SeedStockNotesAsync(factory, license);
+        var url = $"/api/panel/stock/balances?productId={stock.ProductId}";
+
+        BalanceRow[] ledgerOnly =
+        [
+            new(stock.ProductId, stock.Stocked, 5, null),
+            new(stock.ProductId, stock.Zero, 0, null),
+        ];
+        BalanceRow[] withNotes =
+        [
+            new(stock.ProductId, stock.Stocked, 5, 2),
+            new(stock.ProductId, stock.Zero, 0, 0),
+            new(stock.ProductId, stock.NoteOnly, 0, 1),
+        ];
+
+        foreach (var mask in new[]
+                 {
+                     (int)PanelSection.Stock,
+                     (int)(PanelSection.Catalog | PanelSection.Stock),
+                     (int)(PanelSection.All & ~PanelSection.Returns),
+                 })
+        {
+            using var client = await LoginAsync(factory, await SeedOperatorAsync(factory, license, mask));
+            await ExpectBalancesAsync(client, url, ledgerOnly, $"maske {mask}");
+        }
+
+        using (var onlyReturns = await LoginAsync(factory, await SeedOperatorAsync(factory, license, (int)PanelSection.Returns)))
+            await ExpectProblemAsync(await onlyReturns.GetAsync(url), HttpStatusCode.Forbidden,
+                PanelAccessFilter.SectionForbiddenTitle, "yalnız iade");
+
+        await ExpectBalancesAsync(owner, url, withNotes, "sahip");
+
+        const PanelSection both = PanelSection.Stock | PanelSection.Returns;
+        var member = await SeedOperatorAsync(factory, license, (int)both);
+        using var staff = await LoginAsync(factory, member);
+        await ExpectBalancesAsync(staff, url, withNotes, "stok+iade");
+
+        // Sahip iadeyi kapatır: aynı oturumun sonraki GET'inde sayı ve yalnız nottan gelen satır yok.
+        await PutOkAsync(owner, member.Id, PanelSections.Keys(PanelSection.Stock), PanelSections.Keys(both));
+        await ExpectBalancesAsync(staff, url, ledgerOnly, "iade kapatıldı");
+
+        // İade geri açılır; sonra iki izinden yalnız stok kaldırılır: 403.
+        await PutOkAsync(owner, member.Id, PanelSections.Keys(both), PanelSections.Keys(PanelSection.Stock));
+        await ExpectBalancesAsync(staff, url, withNotes, "iade yeniden açıldı");
+        await PutOkAsync(owner, member.Id, PanelSections.Keys(PanelSection.Returns), PanelSections.Keys(both));
+        await ExpectProblemAsync(await staff.GetAsync(url), HttpStatusCode.Forbidden,
+            PanelAccessFilter.SectionForbiddenTitle, "stok kaldırıldı");
+    }
+
     // ---- iade örnekleri ----
 
     /// <summary>Bir iade eylemini geçerli veriyle çağıran istek ve başarılı yanıtın denetimi.</summary>
@@ -295,6 +359,74 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
         return new ReturnsData(customer.Id, customer.FullName!, order.Id, note.Id);
     }
 
+    /// <summary>Eksenli ürünün üç varyantı: 5 adetli (iki açık, bir kapanmış not), defteri olmayan (bir açık not) ve
+    /// girişi sayımla sıfırlanmış, notsuz (gerçek bakiye 0).</summary>
+    private sealed record StockNotes(Guid ProductId, Guid Stocked, Guid NoteOnly, Guid Zero);
+
+    /// <summary>Panelin bakiye satırı; <c>reservedCount</c> yanıtta yoksa null.</summary>
+    private sealed record BalanceRow(Guid ProductId, Guid? ProductVariantId, int Quantity, int? ReservedCount);
+
+    private static async Task<StockNotes> SeedStockNotesAsync(ApiFactory factory, Guid licenseId)
+    {
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var now = DateTimeOffset.UtcNow;
+        var product = new Product
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Code = $"R{tag}", Name = "Kazak", DefaultPrice = 100m,
+            Axis1Name = "Beden", Axis1Role = AxisRole.Viewer, CreatedAt = now, UpdatedAt = now,
+        };
+        ProductVariant Variant(string size) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id, Axis1Value = size,
+            Barcode = Guid.NewGuid().ToString("N"), CreatedAt = now, UpdatedAt = now,
+        };
+        var (stocked, noteOnly, zero) = (Variant("M"), Variant("L"), Variant("S"));
+        StockMovement Move(Guid variantId, int quantity, StockMovementReason reason) => new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = product.Id, ProductVariantId = variantId,
+            Quantity = quantity, Reason = reason, OccurredAt = now, CreatedAt = now,
+        };
+
+        // Notların kaynakları ayrı siparişler (sipariş başına tek not), paketleri ortak.
+        var customer = Guid.NewGuid();
+        var batch = new ReturnBatch { LicenseId = licenseId, Id = Guid.NewGuid(), WpfCustomerId = customer, CreatedAt = now };
+        var orders = new List<Order>();
+        PendingExchange Note(Guid variantId, PendingExchangeStatus status)
+        {
+            var source = new Order
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.ToString("N"), Platform = "instagram",
+                Username = $"u{tag}", MessageText = "kazak", Code = $"D-{tag}-{orders.Count}", Price = 100m,
+                ReturnBatchId = batch.Id, ReturnedAs = ReturnKind.Exchange, AddedAt = now, UpdatedAt = now,
+            };
+            orders.Add(source);
+            return new PendingExchange
+            {
+                LicenseId = licenseId, Id = Guid.NewGuid(), BatchId = batch.Id, SourceOrderId = source.Id,
+                WpfCustomerId = customer, ProductId = product.Id, ProductVariantId = variantId, CreatedAt = now,
+                Status = status, ClosedAt = status == PendingExchangeStatus.Open ? null : now,
+            };
+        }
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Products.Add(product);
+        db.ProductVariants.AddRange(stocked, noteOnly, zero);
+        db.StockMovements.AddRange(
+            Move(stocked.Id, 5, StockMovementReason.Entry),
+            Move(zero.Id, 2, StockMovementReason.Entry),
+            Move(zero.Id, -2, StockMovementReason.CountAdjustment));
+        db.ReturnBatches.Add(batch);
+        db.PendingExchanges.AddRange(
+            Note(stocked.Id, PendingExchangeStatus.Open),
+            Note(stocked.Id, PendingExchangeStatus.Open),
+            Note(stocked.Id, PendingExchangeStatus.Dispatched),
+            Note(noteOnly.Id, PendingExchangeStatus.Open));
+        db.Orders.AddRange(orders);
+        await db.SaveChangesAsync();
+        return new StockNotes(product.Id, stocked.Id, noteOnly.Id, zero.Id);
+    }
+
     private sealed record Writes(int Batches, int Exchanges, int ClosedExchanges, int Orders, int Movements, int BalanceRows,
         int Customers);
 
@@ -386,6 +518,17 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
         var raw = await resp.Content.ReadAsStringAsync();
         resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         return JsonSerializer.Deserialize<AccessDto>(raw, Web)!;
+    }
+
+    /// <summary>200 ve beklenen satırlar. Not sayısı beklenmiyorsa ham yanıtta <c>reservedCount</c> anahtarı da yoktur.</summary>
+    private static async Task ExpectBalancesAsync(HttpClient client, string url, BalanceRow[] expected, string because)
+    {
+        using var resp = await client.GetAsync(url);
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{because}: {raw}");
+        JsonSerializer.Deserialize<BalanceRow[]>(raw, Web).Should().BeEquivalentTo(expected, because);
+        if (expected.All(r => r.ReservedCount is null))
+            raw.Should().NotContain("reservedCount", because);
     }
 
     private static async Task ExpectProblemAsync(HttpResponseMessage resp, HttpStatusCode status, string title, string because)
