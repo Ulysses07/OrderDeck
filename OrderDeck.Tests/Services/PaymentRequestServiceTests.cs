@@ -793,6 +793,75 @@ public partial class PaymentRequestServiceTests : IDisposable
         _launcher.LaunchedUrls[0].Should().Contain("5.300%2C00%20TL");
     }
 
+    // ── Müşteriye giden ad: {ad} (ortak sözleşme 2026-12-19) ─────────────
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string ChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    private static Customer YouTubeCustomer(string channelId, string? displayName, string? fullName, string? phone = null) =>
+        MakeCustomer(phone) with { Platform = "youtube", Username = channelId, DisplayName = displayName, FullName = fullName };
+
+    [Fact]
+    public void MessageNameOf_prefers_the_full_name_then_the_shown_name()
+    {
+        var id = ChannelId("Zq_7");
+
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, "@ornekkanal", " Örnek Müşteri ")).Should().Be("Örnek Müşteri");
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, "@ornekkanal", null)).Should().Be("@ornekkanal");
+        PaymentRequestService.MessageNameOf(MakeCustomer(null)).Should().Be("Alice");
+        PaymentRequestService.MessageNameOf(MakeCustomer(null) with { FullName = "Örnek Müşteri" }).Should().Be("Örnek Müşteri");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]     // boş ad gitmez: "??" boş dizeyi kaçırıyordu
+    [InlineData("  ")]
+    public void MessageNameOf_never_sends_a_channel_id_or_an_empty_name(string? displayName)
+    {
+        var id = ChannelId("Zq_7");
+
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, displayName, null)).Should().Be("YouTube …Zq_7");
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, displayName, "Örnek Müşteri")).Should().Be("Örnek Müşteri");
+        // Öbür platformda görünen ad yoksa kullanıcı adı gider (bugünkü davranış), boş ad değil.
+        PaymentRequestService.MessageNameOf(MakeCustomer(null) with { DisplayName = displayName }).Should().Be("alice");
+    }
+
+    [Fact]
+    public void OpenShippingWonWhatsApp_never_puts_the_youtube_channel_id_into_the_message()
+    {
+        var settings = new AppSettings();
+        settings.Payment.ShippingWonTemplate = "Tebrikler {ad}, {kumulatif_tutar} TL aldın!";
+        _store.Save(settings);
+        var id = ChannelId("Zq_7");
+
+        var sut = MakeSut(_store, _launcher);
+        sut.OpenShippingWonWhatsApp(YouTubeCustomer(id, displayName: "", fullName: null, Telefon), 5300m)
+            .Should().Be(PaymentRequestResult.Opened);
+        sut.OpenShippingWonWhatsApp(YouTubeCustomer(id, displayName: "", fullName: "Örnek Müşteri", Telefon), 5300m)
+            .Should().Be(PaymentRequestResult.Opened);
+
+        _launcher.LaunchedUrls.Should().HaveCount(2);
+        _launcher.LaunchedUrls.Should().OnlyContain(url => !url.Contains(id));
+        _launcher.LaunchedUrls[0].Should().Contain(Uri.EscapeDataString("Tebrikler YouTube …Zq_7,"));
+        _launcher.LaunchedUrls[1].Should().Contain(Uri.EscapeDataString("Tebrikler Örnek Müşteri,"));
+    }
+
+    [Fact]
+    public void OpenWhatsApp_greets_a_youtube_customer_by_handle_not_by_channel_id()
+    {
+        var settings = new AppSettings();
+        settings.Payment.WhatsAppMessageTemplate = "Merhaba {ad}, {tutar} TL";
+        _store.Save(settings);
+        var id = ChannelId();
+
+        var sut = MakeSut(_store, _launcher);
+        sut.OpenWhatsApp(YouTubeCustomer(id, "@ornekkanal", null, Telefon), 100m, new DateTime(2026, 4, 30))
+            .Should().Be(PaymentRequestResult.Opened);
+
+        _launcher.LaunchedUrls.Should().ContainSingle().Which.Should()
+            .Contain(Uri.EscapeDataString("Merhaba @ornekkanal,")).And.NotContain(id);
+    }
+
     // ── WhatsApp Cloud API ile doğrudan gönderim (2026-07-28) ────────────
 
     [Fact]

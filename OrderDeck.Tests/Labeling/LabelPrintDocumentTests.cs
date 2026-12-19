@@ -188,6 +188,52 @@ public class LabelPrintDocumentTests
         LabelPrintDocument.BuildLines(name, "kod 5", 100m)[0].Text.Should().Be("YouTube …Zq_7");
     }
 
+    // ── WithPaperNames: görünen ad yoksa kâğıda Ad Soyad ─────────────────
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void WithPaperNames_prints_the_full_name_when_a_channel_id_label_has_no_display_name(string? displayName)
+    {
+        var channelId = ChannelId("Zq_7");
+        var labels = new[] { MakeLabel("@ayse_y", null), MakeLabel(channelId, displayName) };
+
+        var named = LabelPrintDocument.WithPaperNames(labels, l => l.Username == channelId ? "Örnek Müşteri" : "Başka Ad");
+
+        named.Should().HaveCount(2);
+        named[0].Should().BeSameAs(labels[0], "kanal kimliği olmayan etikete dokunulmaz");
+        named[1].Id.Should().Be(labels[1].Id, "işaretler etiket kimliğiyle eşleşir");
+        named[1].Username.Should().Be(channelId, "kimlik değişmez");
+        LabelPrintDocument.ResolveDisplayLabel(named[1]).Should().Be("Örnek Müşteri");
+        LabelPrintDocument.ResolveDisplayLabel(named[0]).Should().Be("@ayse_y");
+    }
+
+    [Fact]
+    public void WithPaperNames_leaves_the_placeholder_when_the_full_name_is_unknown()
+    {
+        var channelId = ChannelId("Zq_7");
+        var labels = new[] { MakeLabel(channelId, null) };
+
+        LabelPrintDocument.WithPaperNames(labels, _ => null).Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, _ => "   ").Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, null).Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, _ => throw new InvalidOperationException("arama düştü"))
+            .Should().BeSameAs(labels, "ad araması baskıyı düşürmez");
+        LabelPrintDocument.ResolveDisplayLabel(labels[0]).Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void WithPaperNames_never_looks_up_a_label_that_already_has_a_name()
+    {
+        var labels = new[] { MakeLabel(ChannelId(), "@ornekkanal"), MakeLabel("@ayse_y", null) };
+        var lookups = 0;
+
+        var named = LabelPrintDocument.WithPaperNames(labels, _ => { lookups++; return "Örnek Müşteri"; });
+
+        named.Should().BeSameAs(labels);
+        lookups.Should().Be(0);
+    }
+
     // ── "DÜZELTME" işareti (K5, 2026-10-12) ────────────────────────────
     // Fiyatı düzeltilmiş etiketin yeniden baskısında küçük kutulu işaret: eski (yanlış fiyatlı) kâğıt da
     // pakette durabilir. Sayfa gerçek yazıcı olmadan bir bit eşleme çizilir; işaretli ve işaretsiz baskı

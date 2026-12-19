@@ -16,11 +16,17 @@ public sealed class LabelPrinter : ILabelPrinter
 {
     private readonly AppSettings _settings;
     private readonly ILogger<LabelPrinter> _log;
+    private readonly Func<Label, string?>? _fullNameOf;
 
-    public LabelPrinter(AppSettings settings, ILogger<LabelPrinter>? log = null)
+    /// <param name="fullNameOf">Etiketin müşterisinin Ad Soyad'ı (yoksa null). Görünen adı olmayan YouTube kanal
+    /// kimlikli etiketin kâğıdına kanal kimliği yerine Ad Soyad basmak için
+    /// (<see cref="LabelPrintDocument.WithPaperNames"/>); verilmezse o etiketlere yer tutucu basılır.</param>
+    public LabelPrinter(AppSettings settings, ILogger<LabelPrinter>? log = null,
+        Func<Label, string?>? fullNameOf = null)
     {
         _settings = settings;
         _log = log ?? NullLogger<LabelPrinter>.Instance;
+        _fullNameOf = fullNameOf;
     }
 
     /// <summary>
@@ -38,6 +44,7 @@ public sealed class LabelPrinter : ILabelPrinter
             return;
         }
 
+        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf);
         using var doc = LabelPrintDocument.Build(labels, _settings, _settings.PrinterName,
             recipientPaysLabelIds, correctionLabelIds: correctionLabelIds);
         _log.LogInformation(
@@ -71,6 +78,7 @@ public sealed class LabelPrinter : ILabelPrinter
             return;
         }
 
+        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf);
         using var doc = LabelPrintDocument.Build(labels, _settings, _settings.PrinterName,
             recipientPaysLabelIds: null, giftMode: true);
         _log.LogInformation("Printing {Count} gift label(s) on '{Printer}'",

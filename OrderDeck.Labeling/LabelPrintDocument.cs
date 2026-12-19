@@ -56,6 +56,37 @@ public static class LabelPrintDocument
     public static string ResolveDisplayLabel(Label label)
         => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName).Trim();
 
+    /// <summary>
+    /// Kâğıt adını müşterinin Ad Soyad'ıyla tamamlar (ortak sözleşme 2026-12-19, basamak 3): görünen adı olmayan
+    /// YouTube kanal kimlikli etikette Ad Soyad biliniyorsa o basılır; bilinmiyorsa etiket olduğu gibi kalır ve
+    /// <see cref="ResolveDisplayLabel"/> yer tutucuyu basar. Öbür etiketlere dokunulmaz; liste değişmediyse aynı
+    /// örnek döner. Etiket kimlikleri korunur (alıcı ödemeli ve düzeltme işaretleri kimlikle eşleşir).
+    /// </summary>
+    /// <param name="fullNameOf">Etiketin müşterisinin Ad Soyad'ı (yoksa null). Null verilirse ya da hata
+    /// fırlatırsa ad tamamlanmaz: baskı ad araması yüzünden düşmez.</param>
+    public static IReadOnlyList<Label> WithPaperNames(IReadOnlyList<Label> labels, Func<Label, string?>? fullNameOf)
+    {
+        if (fullNameOf is null) return labels;
+
+        List<Label>? named = null;
+        for (var i = 0; i < labels.Count; i++)
+        {
+            var label = labels[i];
+            if (!string.IsNullOrWhiteSpace(label.DisplayName)
+                || !CustomerIdentity.IsYouTubeChannelId(label.Platform, label.Username))
+                continue;
+
+            string? fullName;
+            try { fullName = fullNameOf(label); }
+            catch (Exception) { continue; }
+            if (string.IsNullOrWhiteSpace(fullName)) continue;
+
+            named ??= new List<Label>(labels);
+            named[i] = label with { DisplayName = fullName };
+        }
+        return named ?? labels;
+    }
+
     private static string FormatPrice(decimal price)
     {
         // Drop trailing zeros so 100.00 → "100", 99.50 → "99.5".
