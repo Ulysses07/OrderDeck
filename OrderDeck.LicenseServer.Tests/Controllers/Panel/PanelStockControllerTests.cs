@@ -452,12 +452,18 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
     /// <summary>Bakiye satırı ve varsa açık değişim notu sayısı (iade planı G26); alan yanıtta yoksa null.</summary>
     private sealed record ReservedRow(Guid ProductId, Guid? ProductVariantId, int Quantity, int? ReservedCount);
 
+    /// <summary>WPF'in stok çekme sayfası (<c>LicensesWpfStockPullController.BalancesSince</c>).</summary>
+    private sealed record WpfPage(WpfRow[] Balances, DateTimeOffset CursorCreatedAt, Guid CursorId, bool HasMore);
+
+    private sealed record WpfRow(Guid ProductId, Guid? ProductVariantId, int Quantity);
+
     /// <summary>
     /// İade planı G26: sahipte (<c>stock</c> ve <c>returns</c> açık) bakiye satırı varyantın açık değişim notu sayısını
     /// taşır. Not hareket değildir: miktar defterden gelir, sayı ondan düşülmez. Kapanmış not, başka varyant, başka
     /// lisans ve ürün geneli ayrı kalır; defteri olmayan hedef 0 miktarla görünür. Not kapatma iki kararda da yalnız
-    /// sayıyı değiştirir: defter, iki kargo adedi ve sayım sürümü aynı kalır, kapatmadan önce alınmış sürümle yapılan
-    /// sayım fark yazmaz. Giriş ve sayım yanıtları yeni alanı taşımaz. Eksensiz üründe ayrı not satırı yoktur.
+    /// sayıyı değiştirir: defter, iki kargo adedi, sayım sürümü, WPF bakiyesi ve imleci aynı kalır, kapatmadan önce
+    /// alınmış sürümle yapılan sayım fark yazmaz. Giriş ve sayım yanıtları yeni alanı taşımaz. Eksensiz üründe ayrı not
+    /// satırı yoktur.
     /// </summary>
     [Fact]
     public async Task AcikNotSayisi_VaryantLisansFiltre_SifirHareket()
@@ -483,6 +489,11 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
             entry.StatusCode.Should().Be(HttpStatusCode.Created);
             (await entry.Content.ReadAsStringAsync()).Should().NotContain("reservedCount");
         }
+
+        // WPF çekmesi 60 sn kararlılık ufkunun gerisini okur: iki giriş ufkun gerisine alınır ki WPF bakiyesi görünsün.
+        foreach (var movement in db.StockMovements.Where(m => m.LicenseId == s.LicenseId).ToList())
+            movement.CreatedAt = now.AddMinutes(-5);
+        await db.SaveChangesAsync();
 
         // Varyantta iki açık, bir gönderilmiş, bir iptal edilmiş not; defteri olmayan hedefte bir açık not. Başka
         // lisansta aynı ürün ve varyant kimliğine açılmış not bu lisansta sayılmaz.
@@ -515,16 +526,25 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         (await theirs.Client.GetFromJsonAsync<ReservedRow[]>(url))
             .Should().BeEmpty("not başka lisansın ürünü için satır üretmez");
 
-        // İki karar da yalnız açık sayıyı değiştirir: defter, iki kargo adedi ve sayım sürümü aynı kalır.
+        // İki karar da yalnız açık sayıyı değiştirir: defter, iki kargo adedi, sayım sürümü, WPF bakiyesi ve imleci aynı
+        // kalır.
         var contextUrl = $"/api/panel/stock/count-context?productId={s.ProductId}";
         var context = await s.Client.GetStringAsync(contextUrl);
         var version = await VersionAsync(s);
         var moves = db.StockMovements.Count(m => m.LicenseId == s.LicenseId);
+        var wpfUrl = $"/api/v1/licenses/{s.LicenseId}/stock/balances/since"
+                     + $"?since={Uri.EscapeDataString(DateTimeOffset.UnixEpoch.ToString("O"))}&sinceId={Guid.Empty}&take=100";
+        var wpf = await s.Client.GetStringAsync(wpfUrl);
+        var wpfPage = JsonSerializer.Deserialize<WpfPage>(wpf, JsonSerializerOptions.Web)!;
+        wpfPage.Balances.Should().BeEquivalentTo(new WpfRow[] { new(s.ProductId, null, 3), new(s.ProductId, s.VariantId, 5) },
+            "WPF ham defteri görür, not sayısını görmez");
+        wpfPage.CursorId.Should().NotBe(Guid.Empty);
         const string exchanges = "/api/panel/returns/pending-exchanges";
         (await s.Client.PostAsJsonAsync($"{exchanges}/{open[0].Id}/close", new { status = "Dispatched" }))
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await s.Client.GetFromJsonAsync<ReservedRow[]>(url)).Should().BeEquivalentTo(Expected(1));
         (await s.Client.GetStringAsync(contextUrl)).Should().Be(context);
+        (await s.Client.GetStringAsync(wpfUrl)).Should().Be(wpf, "not kapatma WPF bakiyesini ve imlecini değiştirmez");
 
         // Kapatmadan önce alınmış sürümle 5 sayılır: fark ve hareket yok, yanıtta not alanı yok.
         var count = await s.Client.PostAsJsonAsync("/api/panel/stock/counts",
@@ -538,6 +558,7 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
             .StatusCode.Should().Be(HttpStatusCode.NoContent);
         (await s.Client.GetFromJsonAsync<ReservedRow[]>(url)).Should().BeEquivalentTo(Expected(0));
         (await s.Client.GetStringAsync(contextUrl)).Should().Be(context);
+        (await s.Client.GetStringAsync(wpfUrl)).Should().Be(wpf, "not kapatma WPF bakiyesini ve imlecini değiştirmez");
         db.StockMovements.Count(m => m.LicenseId == s.LicenseId).Should().Be(moves);
 
         // Tam sayım yanıtı da yeni alanı taşımaz (genel 3 kapanır, varyantlar aynı).
