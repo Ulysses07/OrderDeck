@@ -24,11 +24,8 @@
   var inputs = table.querySelectorAll('input[data-customer-search]');
   for (var i = 0; i < inputs.length; i++) setup(inputs[i]);
 
-  // hit.username gösterilen tanıtıcıdır (sunucu: CustomerHandle; YouTube kanal kimliği yerine @handle), kimlik hit.id.
-  // Ad tanıtıcının aynısıysa (kanal kimlikli müşteride ikisi de görünen addır) etikette yinelenmez.
   function labelOf(hit) {
-    var name = hit.name === hit.username ? null : hit.name;
-    return [hit.username, name, hit.platform].filter(function (p) { return p; }).join(' · ');
+    return [hit.username, hit.name, hit.platform].filter(function (p) { return p; }).join(' · ');
   }
 
   function setup(input) {

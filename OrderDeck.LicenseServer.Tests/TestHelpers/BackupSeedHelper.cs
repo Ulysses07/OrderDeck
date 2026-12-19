@@ -16,9 +16,9 @@ public static class BackupSeedHelper
     /// <summary>
     /// Seeds a Customer + a CustomerBackup row with an encrypted blob containing a
     /// minimal valid orderdeck.db zip (1 customer "alice" + 1 session "Yayın #1" + 2 labels of 75 TL each = 150 TL).
-    /// Returns (customerId, backupId).
+    /// Returns (customerId, backupId). <paramref name="extraSql"/> örnek satırlardan sonra koşar (ek müşteri, etiket).
     /// </summary>
-    public static async Task<(Guid customerId, Guid backupId)> SeedSampleBackupAsync(ApiFactory factory)
+    public static async Task<(Guid customerId, Guid backupId)> SeedSampleBackupAsync(ApiFactory factory, string extraSql = "")
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -35,7 +35,7 @@ public static class BackupSeedHelper
         db.Customers.Add(customer);
         await db.SaveChangesAsync();
 
-        var zipBytes = BuildSampleDbZip();
+        var zipBytes = BuildSampleDbZip(extraSql);
         var (encrypted, keyVersion) = storage.Encrypt(zipBytes);
         var path = await storage.WriteBlobAsync(customer.Id, encrypted);
 
@@ -55,7 +55,7 @@ public static class BackupSeedHelper
         return (customer.Id, backup.Id);
     }
 
-    private static byte[] BuildSampleDbZip()
+    private static byte[] BuildSampleDbZip(string extraSql)
     {
         var dbPath = Path.Combine(Path.GetTempPath(), $"sample-{Guid.NewGuid():N}.db");
         using (var conn = new SqliteConnection($"Data Source={dbPath}"))
@@ -95,6 +95,7 @@ public static class BackupSeedHelper
                     ('l1','s1','c1','twitch','alice','Apple',NULL,75.0,1600,1700);
                 INSERT INTO Label VALUES
                     ('l2','s1','c1','twitch','alice','Pear',NULL,75.0,1650,1750);
+                {extraSql}
             ";
             cmd.ExecuteNonQuery();
         }

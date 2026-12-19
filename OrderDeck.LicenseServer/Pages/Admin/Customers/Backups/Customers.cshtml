@@ -32,7 +32,10 @@ else if (p is not null)
             @foreach (var r in p.Rows)
             {
                 <tr>
-                    <td><strong>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Username))</strong></td>
+                    @* Kalın sütun gösterilen tanıtıcıdır (CustomerHandle.For; ortak sözleşme 2026-12-19): YouTube kanal kimliği
+                       yerine yedekteki görünen ad, o da yoksa "YouTube …XXXX". Öbür müşterilerde kullanıcı adının kendisi. *@
+                    <td><strong>@Html.Raw(System.Net.WebUtility.HtmlEncode(
+                        OrderDeck.LicenseServer.Domain.CustomerHandle.For(r.Platform, r.Username, r.DisplayName)))</strong></td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Platform))</td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.DisplayName ?? "—"))</td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Address ?? "—"))</td>
