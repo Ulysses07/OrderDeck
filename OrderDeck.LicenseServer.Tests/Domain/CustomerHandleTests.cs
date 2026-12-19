@@ -172,6 +172,51 @@ public sealed class CustomerHandleTests
         CustomerHandle.For(YouTube, channelId, nearMiss, fullName).Should().Be(nearMiss, "kalıba uymayan görünen ad aynen");
     }
 
+    /// <summary>Ek 2: Ad Soyad da kanal kimliği biçimindeyse (kırpılmış hâliyle) boş sayılır ve yer tutucuya düşülür; görünen ad
+    /// okunabiliyorsa o kazanır. Kalıba uymayan Ad Soyad aynen döner.</summary>
+    [Fact]
+    public void Kanal_kimliginde_ad_soyad_da_kimlik_bicimindeyse_bos_sayilir_yer_tutucuya_dusulur()
+    {
+        var channelId = NewChannelId();
+        var handle = $"@{Letters(10)}";
+        var placeholder = $"YouTube …{channelId[^4..]}";
+
+        foreach (var fullName in new[] { channelId, NewChannelId(), $" {channelId} ", $"\t{NewChannelId()}  " })
+        {
+            CustomerHandle.For(YouTube, channelId, null, fullName).Should().Be(placeholder, "görünen ad yok, Ad Soyad kimlik biçiminde");
+            CustomerHandle.For(YouTube, channelId, channelId, fullName).Should().Be(placeholder, "ikisi de kimlik biçiminde");
+            CustomerHandle.For(YouTube, channelId, handle, fullName).Should().Be(handle, "okunabilen görünen ad kazanır");
+        }
+
+        var nearMiss = channelId[..^1];
+        CustomerHandle.For(YouTube, channelId, null, nearMiss).Should().Be(nearMiss, "kalıba uymayan Ad Soyad aynen");
+    }
+
+    /// <summary>Adın kalıp denetimi tek yerdedir: kırpılmış değere bakar, platforma bakmaz; <see cref="CustomerHandle.ReadableName"/>
+    /// boş ve kimlik biçimindeki adı eler, öbürünü aynen verir.</summary>
+    [Fact]
+    public void Adin_kimlik_bicimi_kirpilmis_degere_bakar_okunabilir_ad_bos_ve_kimlik_bicimini_eler()
+    {
+        var channelId = NewChannelId();
+        var name = $"Gorunen {Letters(8)}";
+
+        foreach (var shaped in new[] { channelId, $" {channelId}", $"{channelId}\t", $"  {channelId}  " })
+        {
+            CustomerHandle.IsChannelIdShaped(shaped).Should().BeTrue("'{0}' kırpılınca kalıba uyar", shaped);
+            CustomerHandle.ReadableName(shaped).Should().BeNull();
+        }
+        foreach (var plain in new[] { name, $"@{Letters(10)}", channelId[..^1], channelId + "a", "uc" + channelId[2..] })
+        {
+            CustomerHandle.IsChannelIdShaped(plain).Should().BeFalse("'{0}' kalıba uymaz", plain);
+            CustomerHandle.ReadableName(plain).Should().Be(plain);
+        }
+        foreach (var blank in new[] { null, "", "   " })
+        {
+            CustomerHandle.IsChannelIdShaped(blank).Should().BeFalse();
+            CustomerHandle.ReadableName(blank).Should().BeNull();
+        }
+    }
+
     /// <summary>Öbür platformda <c>UC…</c> biçimli görünen ad hiçbir şeyi değiştirmez: kural zaten kullanıcı adını aynen döndürür.</summary>
     [Theory]
     [InlineData("instagram")]

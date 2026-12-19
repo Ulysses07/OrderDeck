@@ -1004,11 +1004,14 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
     private sealed record HandleCase(string CustomerId, string Username, string ExpectedHandle);
 
     /// <summary>
-    /// Altı müşteri, sırayla: (0) siparişsiz, kanal kimlikli, form adı dolu (görünen ad form adına düşer; tanıtıcı takma
+    /// Dokuz müşteri, sırayla: (0) siparişsiz, kanal kimlikli, form adı dolu (görünen ad form adına düşer; tanıtıcı takma
     /// ad); (1) siparişli, kanal kimlikli, asıl kaydı var (tanıtıcı asıl kaydın takma adı; sipariş satırınınki eski);
     /// (2) siparişli, kanal kimlikli, asıl kaydı yok (sipariş satırının takma adı; platform büyük harfle yazılmış);
     /// (3) siparişli, kanal kimlikli, hiçbir adı yok (son dört karakterli etiket); (4) başka platform (kullanıcı adı
-    /// aynen, görünen adı okunmaz); (5) YouTube ama kullanıcı adı kanal kimliği değil (zaten handle, aynen).
+    /// aynen, görünen adı okunmaz); (5) YouTube ama kullanıcı adı kanal kimliği değil (zaten handle, aynen);
+    /// (6) siparişsiz, kanal kimlikli, görünen adı yok, form adı dolu (Ad Soyad basamağı); (7) siparişsiz, kanal kimlikli,
+    /// KVKK ile silinmiş (adları boşaltılmış: yer tutucu; <c>username</c> bugünkü gibi aynen); (8) siparişli, kanal kimlikli,
+    /// asıl kaydının görünen adı kimlik biçiminde (boş sayılır: sipariş satırının takma adı).
     /// </summary>
     private async Task<(HttpClient Client, List<HandleCase> Cases)> SeedHandleCasesAsync()
     {
@@ -1032,6 +1035,18 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
         var instagramUsername = $"@alici{Guid.NewGuid():N}"[..16];
         var plainId = Guid.NewGuid().ToString("N");
         var plainUsername = $"@yt{Guid.NewGuid():N}"[..14];
+
+        var namedId = Guid.NewGuid();
+        var namedChannel = NewChannelId();
+        await SeedProjectionAsync(licenseId, namedId, HandleFormName, namedChannel, "youtube");
+
+        var purgedId = Guid.NewGuid();
+        var purgedChannel = NewChannelId();
+        await SeedProjectionAsync(licenseId, purgedId, HandleFormName, purgedChannel, "youtube", displayName: NewHandle());
+
+        var shapedId = Guid.NewGuid();
+        var (shapedChannel, shapedOrderHandle) = (NewChannelId(), NewHandle());
+        await SeedProjectionAsync(licenseId, shapedId, fullName: null, shapedChannel, "youtube", displayName: $" {shapedChannel} ");
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -1040,7 +1055,9 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
                 MakeListOrder(licenseId, snapshotId, "YouTube", snapshotChannel, snapshotHandle, 10m, now.AddDays(-2)),
                 MakeListOrder(licenseId, bareId, "youtube", bareChannel, null, 10m, now.AddDays(-3)),
                 MakeListOrder(licenseId, instagramId, "instagram", instagramUsername, "Gorunen Ad", 10m, now.AddDays(-4)),
-                MakeListOrder(licenseId, plainId, "youtube", plainUsername, HandleFormName, 10m, now.AddDays(-5)));
+                MakeListOrder(licenseId, plainId, "youtube", plainUsername, HandleFormName, 10m, now.AddDays(-5)),
+                MakeListOrder(licenseId, shapedId.ToString("N"), "youtube", shapedChannel, shapedOrderHandle, 10m, now.AddDays(-6)));
+            (await db.WpfCustomerProjections.SingleAsync(c => c.Id == purgedId)).MarkPurged(now);
             await db.SaveChangesAsync();
         }
 
@@ -1052,6 +1069,9 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
             new(bareId, bareChannel, $"YouTube …{bareChannel[^4..]}"),
             new(instagramId, instagramUsername, instagramUsername),
             new(plainId, plainUsername, plainUsername),
+            new(namedId.ToString("N"), namedChannel, HandleFormName),
+            new(purgedId.ToString("N"), purgedChannel, $"YouTube …{purgedChannel[^4..]}"),
+            new(shapedId.ToString("N"), shapedChannel, shapedOrderHandle),
         });
     }
 

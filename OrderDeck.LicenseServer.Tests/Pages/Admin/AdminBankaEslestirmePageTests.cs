@@ -901,7 +901,8 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
     public async Task Kanal_kimlikli_musteri_oneri_ve_gercek_hucrede_handle_ile_gosterilir_kanal_kimligi_sayfaya_cikmaz()
     {
         // Ortak sözleşme 2026-12-19 (CustomerHandle): YouTube kanal kimliği saklanır, sahibe handle (görünen ad) gösterilir.
-        // Başka platformun müşterisi aynen (görünen adı okunmaz); silinmiş kanal kimlikli müşteri bugünkü gibi maskelenir.
+        // Görünen adı yoksa ad soyad, o da yoksa "YouTube …XXXX". Başka platformun müşterisi aynen (görünen adı okunmaz);
+        // silinmiş kanal kimlikli müşteri bugünkü gibi maskelenir.
         var (lic, _, _) = await SeedAsync();
         var channelId = NewChannelId();
         var purgedChannelId = NewChannelId();
@@ -911,11 +912,16 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
         var youTube = await AddCustomerAsync(lic, "youtube", channelId, displayName: handle);
         var instagram = await AddCustomerAsync(lic, "instagram", instagramUsername, displayName: instagramDisplayName);
         var purged = await AddCustomerAsync(lic, "youtube", purgedChannelId, displayName: handle, purged: true);
+        var namedChannelId = NewChannelId();
+        var fullName = $"Alici {Guid.NewGuid():N}";
+        var named = await AddCustomerAsync(lic, "youtube", namedChannelId, fullName: fullName);
+        var bareChannelId = NewChannelId();
+        var bare = await AddCustomerAsync(lic, "youtube", bareChannelId);
         var txOf = new Dictionary<Guid, Guid>();
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-            foreach (var customer in new[] { youTube, instagram, purged })
+            foreach (var customer in new[] { youTube, instagram, purged, named, bare })
             {
                 var tx = Tx(lic, 90m, "EFT GELEN");
                 txOf[customer] = tx.Id;
@@ -931,7 +937,8 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
 
         var html = await client.GetStringAsync(PathFor(lic));
 
-        html.Should().NotContain(channelId).And.NotContain(purgedChannelId, "kanal kimliği sayfaya çıkmaz");
+        foreach (var id in new[] { channelId, purgedChannelId, namedChannelId, bareChannelId })
+            html.Should().NotContain(id, "kanal kimliği sayfaya çıkmaz");
         html.Should().NotContain(instagramDisplayName, "kanal kimliği olmayan müşteride görünen ad okunmaz");
         var doc = await ParseAsync(html);
         string Proposed(Guid customer) => doc.QuerySelector($"tr[data-tx='{txOf[customer]}'] [data-cell='proposed'] b")!.TextContent.Trim();
@@ -942,6 +949,10 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
         Actual(instagram).Should().Contain(instagramUsername);
         Proposed(purged).Should().Be(IndexModel.PurgedCustomerLabel);
         Actual(purged).Should().Contain(IndexModel.PurgedCustomerLabel);
+        Proposed(named).Should().Be(fullName, "görünen ad yok: ad soyad");
+        Actual(named).Should().Contain(fullName);
+        Proposed(bare).Should().Be($"YouTube …{bareChannelId[^4..]}", "hiçbir ad yok: yer tutucu");
+        Actual(bare).Should().Contain($"YouTube …{bareChannelId[^4..]}");
     }
 
     [Fact]

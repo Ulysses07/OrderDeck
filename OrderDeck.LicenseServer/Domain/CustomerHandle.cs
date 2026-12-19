@@ -37,7 +37,22 @@ public static class CustomerHandle
         return string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "youtube", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>Değer <c>^UC[A-Za-z0-9_-]{22}$</c> kalıbına birebir uyuyor mu (platforma bakmadan).</summary>
+    /// <summary>
+    /// Bir AD (görünen ad, Ad Soyad) kanal kimliği biçiminde mi: KIRPILMIŞ hâli <c>^UC[A-Za-z0-9_-]{22}$</c> kalıbına uyuyor
+    /// (<c>" UC… "</c> de kimlik biçimindedir; sözleşmenin Ek 2'si). Platforma bakmaz. Kalıbın ad tarafındaki tek tanımı:
+    /// adı gösteren ya da ada göre arayan her yer bunu (ya da <see cref="ReadableName"/>'i) çağırır, kalıbı kopyalamaz.
+    /// </summary>
+    public static bool IsChannelIdShaped(string? value) => value is not null && MatchesChannelIdPattern(value.Trim());
+
+    /// <summary>
+    /// Kanal kimlikli satırda gösterilebilecek ad: boşsa (null, boş, yalnız boşluk) ya da kanal kimliği biçimindeyse
+    /// (<see cref="IsChannelIdShaped"/>) null, değilse aynen. <see cref="For"/>'un 2. ve 3. basamağının süzgeci; kanal kimlikli
+    /// satırın adını tele yazan ya da adıyla arayan yer de aynısını kullanır (kimlik ad yolundan da basılmaz, eşleşmez).
+    /// </summary>
+    public static string? ReadableName(string? value) =>
+        string.IsNullOrWhiteSpace(value) || IsChannelIdShaped(value) ? null : value;
+
+    /// <summary>Değer <c>^UC[A-Za-z0-9_-]{22}$</c> kalıbına birebir uyuyor mu (kırpmadan, platforma bakmadan).</summary>
     private static bool MatchesChannelIdPattern(string? value)
     {
         if (value is null || value.Length != ChannelIdLength) return false;
@@ -57,9 +72,9 @@ public static class CustomerHandle
     ///   kanal kimliğiyle kayıtlı olmayan YouTube satırları (orada kullanıcı adı zaten handle'dır, görünen ad Ad Soyad
     ///   olabilir).</item>
     ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (yalnız boşluk boş sayılır) görünen ad aynen: başındaki <c>@</c>
-    ///   korunur, eklenmez, silinmez. Görünen adın kendisi kanal kimliği kalıbındaysa (kırpılmış hâliyle) BOŞ sayılır ve sonraki
-    ///   basamağa düşülür (sözleşmenin eki): kimlik bu yoldan da basılmaz.</item>
-    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad (Ad Soyad'da kalıp denetimi yoktur).</item>
+    ///   korunur, eklenmez, silinmez. Görünen adın kendisi kanal kimliği biçimindeyse (<see cref="IsChannelIdShaped"/>, kırpılmış
+    ///   hâliyle) BOŞ sayılır ve sonraki basamağa düşülür (sözleşmenin eki): kimlik bu yoldan da basılmaz.</item>
+    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad. Ad Soyad da kimlik biçimindeyse boş sayılır (Ek 2).</item>
     ///   <item>Hiçbiri yoksa <c>YouTube …XXXX</c> (kanal kimliğinin son dört karakteri). Kanal kimliğinin tamamı hiçbir zaman
     ///   ana metin olarak basılmaz.</item>
     /// </list>
@@ -72,8 +87,6 @@ public static class CustomerHandle
     {
         ArgumentNullException.ThrowIfNull(username);
         if (!IsYouTubeChannelId(platform, username)) return username;
-        if (!string.IsNullOrWhiteSpace(displayName) && !MatchesChannelIdPattern(displayName.Trim())) return displayName;
-        if (!string.IsNullOrWhiteSpace(fullName)) return fullName;
-        return FallbackPrefix + username[^FallbackTailLength..];
+        return ReadableName(displayName) ?? ReadableName(fullName) ?? FallbackPrefix + username[^FallbackTailLength..];
     }
 }

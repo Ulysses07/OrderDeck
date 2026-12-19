@@ -1931,8 +1931,8 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var prefix = $"sec{NewLettersWithoutU(8)}";
         var fullName = $"Alici {NewLettersWithoutU(10)}";
         var formName = $"Alici {NewLettersWithoutU(10)}";
-        var (firstChannel, firstHandle) = (NewChannelId(), $"@{prefix}aaa");
-        var (secondChannel, secondHandle) = (NewChannelId(), $"@{prefix}bbb");
+        var (firstChannel, firstHandle) = (NewChannelId(), $"@{prefix}bbb");
+        var (secondChannel, secondHandle) = (NewChannelId(), $"@{prefix}ccc");
         var (lastChannel, lastHandle) = (NewChannelId(), $"{prefix}zzz");
         var first = await AddCustomerAsync(license, firstChannel, YouTube, c => c.DisplayName = firstHandle);
         var second = await AddCustomerAsync(license, secondChannel, YouTube, c =>
@@ -1946,41 +1946,95 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             c.DisplayName = lastHandle;
             c.FullName = $" @{lastHandle.ToUpperInvariant()} ";
         });
-        var instagramUsername = $"{prefix}ccc";
+        var instagramUsername = $"{prefix}aaa";
         var instagram = await AddCustomerAsync(license, instagramUsername);
         var instagramSameUsername = $"{prefix}ddd";
         var instagramSame = await AddCustomerAsync(license, instagramSameUsername, shape: c => c.DisplayName = instagramSameUsername);
         var youTubeHandleUsername = $"{prefix}eee";
         var youTubeHandle = await AddCustomerAsync(license, youTubeHandleUsername, YouTube, c => c.DisplayName = formName);
 
+        // Kanal kimlikli, ad soyadsız: ad (görünen ad) tanıtıcının aynısı, yinelenmez.
+        var firstHit = new BankCustomerHitDto(first.ToString("N"), firstHandle, null, YouTube);
+        // Kanal kimlikli, ad soyadı farklı: aynen.
+        var secondHit = new BankCustomerHitDto(second.ToString("N"), secondHandle, fullName, YouTube);
+        // Kanal kimlikli, ad soyadı tanıtıcının @'li, büyük harfli, boşluklu hâli: aynı metin, yinelenmez.
+        var lastHit = new BankCustomerHitDto(last.ToString("N"), lastHandle, null, YouTube);
+        // Sıra normalleşmiş tanıtıcıya göre (aaa, bbb, ccc, …): @'li handle'lar öbür platformların önüne geçmez.
         var expected = new[]
         {
-            // Kanal kimlikli, ad soyadsız: ad (görünen ad) tanıtıcının aynısı, yinelenmez.
-            new BankCustomerHitDto(first.ToString("N"), firstHandle, null, YouTube),
-            // Kanal kimlikli, ad soyadı farklı: aynen.
-            new BankCustomerHitDto(second.ToString("N"), secondHandle, fullName, YouTube),
             new BankCustomerHitDto(instagram.ToString("N"), instagramUsername, null, Platform),
+            firstHit,
+            secondHit,
             // Başka platform: ad kullanıcı adının aynısı olsa da bugünkü gibi dolu.
             new BankCustomerHitDto(instagramSame.ToString("N"), instagramSameUsername, instagramSameUsername, Platform),
             new BankCustomerHitDto(youTubeHandle.ToString("N"), youTubeHandleUsername, formName, YouTube),
-            // Kanal kimlikli, ad soyadı tanıtıcının @'li, büyük harfli, boşluklu hâli: aynı metin, yinelenmez.
-            new BankCustomerHitDto(last.ToString("N"), lastHandle, null, YouTube),
+            lastHit,
         };
         var raw = await CustomersRawAsync(tenant.Client, prefix);
         var body = await raw.Content.ReadAsStringAsync();
         raw.StatusCode.Should().Be(HttpStatusCode.OK, body);
         JsonSerializer.Deserialize<List<BankCustomerHitDto>>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))
-            .Should().Equal(expected, "handle'ı sorguyla başlayanlar; kanal kimliğine değil handle'a göre sıralı (@ sıraya girer)");
+            .Should().Equal(expected, "handle'ı sorguyla başlayanlar; kanal kimliğine değil normalleşmiş handle'a göre sıralı");
         foreach (var channelId in new[] { firstChannel, secondChannel, lastChannel })
             body.Should().NotContain(channelId, "kanal kimliği tele çıkmaz");
 
-        (await CustomersAsync(tenant.Client, firstHandle)).Should().Equal(new[] { expected[0] }, "@'li sorgu handle'ı bulur");
-        (await CustomersAsync(tenant.Client, lastHandle.ToUpperInvariant())).Should().Equal(new[] { expected[5] });
-        (await CustomersAsync(tenant.Client, fullName)).Should().Equal(new[] { expected[1] }, "ad soyadda arar");
+        (await CustomersAsync(tenant.Client, firstHandle)).Should().Equal(new[] { firstHit }, "@'li sorgu handle'ı bulur");
+        (await CustomersAsync(tenant.Client, lastHandle.ToUpperInvariant())).Should().Equal(new[] { lastHit });
+        (await CustomersAsync(tenant.Client, fullName)).Should().Equal(new[] { secondHit }, "ad soyadda arar");
         foreach (var q in new[] { "uc", "UC", firstChannel[..8], firstChannel[..^1] })
             (await CustomersAsync(tenant.Client, q)).Should().BeEmpty("kanal kimliğinin parçası ('{0}') eşleşme değildir", q);
-        (await CustomersAsync(tenant.Client, firstChannel)).Should().Equal(new[] { expected[0] },
+        (await CustomersAsync(tenant.Client, firstChannel)).Should().Equal(new[] { firstHit },
             "kanal kimliğinin tamamı o müşteriyi bulur; yanıt yine handle'ı taşır");
+    }
+
+    /// <summary>Kimlik biçimindeki ad ve yer tutucu (sözleşmenin eki ve Ek 2): kanal kimlikli satırda görünen ad ya da ad soyad da
+    /// kanal kimliği biçimindeyse boş sayılır; ne <c>name</c> olarak tele çıkar ne eşleşir ("uc" boş döner). Hiçbir adı kalmayan
+    /// satırın tanıtıcısı yer tutucudur (<c>YouTube …XXXX</c>): yalnız son dört karakteriyle bulunur, "you", "tube" ve "youtube"
+    /// onu getirmez. Hiçbir yanıtta kanal kimliği geçmez. Üretilen adlar 'u' içermez.</summary>
+    [Fact]
+    public async Task Secici_kimlik_bicimli_adi_bos_sayar_yer_tutucu_yalniz_son_dort_karakterle_eslesir()
+    {
+        var tenant = await TenantAsync();
+        var license = await AddLicenseAsync(tenant.CustomerId);
+        (await GateAsync(license)).Should().Be(BankQuestionState.Enabled, "ön koşul");
+        var fullName = $"Alici {NewLettersWithoutU(10)}";
+        var handle = $"@kanal{NewLettersWithoutU(10)}";
+        // Görünen ad kimliğin kendisi, ad soyad okunabilir: tanıtıcı ad soyad, name yinelenmez.
+        var namedChannel = NewChannelId();
+        var named = await AddCustomerAsync(license, namedChannel, YouTube, c =>
+        {
+            c.DisplayName = namedChannel;
+            c.FullName = fullName;
+        });
+        // Görünen ad kimlik biçiminde (kenar boşluklu), ad soyad yok: yer tutucu. Son dört karakter rakam (adlara çarpmasın).
+        var bareChannel = NewChannelId()[..20] + "7391";
+        var bare = await AddCustomerAsync(license, bareChannel, YouTube, c => c.DisplayName = $" {bareChannel} ");
+        // Ad soyad kimlik biçiminde (Ek 2), görünen ad okunabilir: tanıtıcı görünen ad, name yinelenmez.
+        var shapedFullNameChannel = NewChannelId();
+        var shapedFullName = await AddCustomerAsync(license, shapedFullNameChannel, YouTube, c =>
+        {
+            c.DisplayName = handle;
+            c.FullName = NewChannelId();
+        });
+        var channelIds = new[] { namedChannel, bareChannel, shapedFullNameChannel };
+
+        async Task<List<BankCustomerHitDto>> SearchAsync(string q)
+        {
+            var raw = await CustomersRawAsync(tenant.Client, q);
+            var body = await raw.Content.ReadAsStringAsync();
+            raw.StatusCode.Should().Be(HttpStatusCode.OK, body);
+            foreach (var channelId in channelIds)
+                body.Should().NotContain(channelId, "kanal kimliği '{0}' sorgusunun yanıtında yok", q);
+            return JsonSerializer.Deserialize<List<BankCustomerHitDto>>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        }
+
+        (await SearchAsync(fullName)).Should().Equal(new BankCustomerHitDto(named.ToString("N"), fullName, null, YouTube));
+        (await SearchAsync(handle)).Should().Equal(new BankCustomerHitDto(shapedFullName.ToString("N"), handle, null, YouTube));
+        var placeholder = new BankCustomerHitDto(bare.ToString("N"), $"YouTube …{bareChannel[^4..]}", null, YouTube);
+        (await SearchAsync(bareChannel[^4..])).Should().Equal(placeholder);
+        foreach (var q in new[] { "uc", "UC", "you", "tube", "youtube", "YouTube …", bareChannel[..8] })
+            (await SearchAsync(q)).Should().BeEmpty("'{0}' kimlik parçası ya da yer tutucunun sabit kısmı: eşleşme değildir", q);
+        (await SearchAsync(bareChannel)).Should().Equal(new[] { placeholder }, "kanal kimliğinin tamamı yine bulur; yanıtta kimlik yok");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

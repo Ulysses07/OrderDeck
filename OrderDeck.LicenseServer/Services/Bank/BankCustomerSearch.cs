@@ -22,12 +22,17 @@ public sealed record BankCustomerHit(Guid Id, string Username, string? Name, str
 /// <see cref="BankTextNormalizer"/>'la (eşleştiricinin normalleştirmesi: Türkçe karakter, büyük/küçük harf, ayraç farkı yok):
 /// sorgunun her parçası tanıtıcıda, ad soyadda ya da görünen adda geçmeli. Kural Türkçe katlama istediği için SQL'de değil
 /// bellekte koşar — <see cref="PaymentMatcher"/> da lisansın müşterilerini böyle okur. Sıra: tanıtıcısı sorguyla başlayanlar,
-/// sonra tanıtıcısında geçenler, sonra adda geçenler; her grupta tanıtıcıya, platforma ve Id'ye göre. Normalleşmiş sorgu
-/// <see cref="MinQueryLength"/> karakterden kısaysa boş.</para>
+/// sonra tanıtıcısında geçenler, sonra adda geçenler; her grupta önce normalleşmiş tanıtıcıya (baştaki <c>@</c> ve harf büyüklüğü
+/// sırayı değiştirmez: <c>@</c>'li handle'lar öbür platformların önüne geçmez), sonra ham tanıtıcıya, platforma ve Id'ye göre.
+/// Normalleşmiş sorgu <see cref="MinQueryLength"/> karakterden kısaysa boş.</para>
 /// <para><b>Tanıtıcı</b> gösterilen addır (<see cref="CustomerHandle.For"/>; ortak sözleşme 2026-12-19): kullanıcı adı, YouTube kanal
 /// kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise görünen ad (<c>@handle</c>). Kanal kimliği eşleşmeye ve sıraya parça olarak girmez:
 /// "uc" yazan herkese lisansın bütün YouTube müşterilerini getirir, sahibin görmediği bir değere göre sıralardı. Tek istisna
 /// kimliğin TAMAMIDIR (veritabanından kopyalanıp yapıştırılan kanal kimliği o müşteriyi bulur; ad eşleşmesi sayılır).</para>
+/// <para><b>Kimlik biçimindeki ad</b> (sözleşmenin eki ve Ek 2): kanal kimlikli satırda görünen ad ya da ad soyad da kanal kimliği
+/// biçimindeyse (<see cref="CustomerHandle.ReadableName"/>) boş sayılır: eşleşmeye girmez ("uc" onu getirmez) ve <c>name</c>
+/// olarak tele çıkmaz. Hiçbir adı kalmayan satırın tanıtıcısı yer tutucudur (<c>YouTube …XXXX</c>): eşleşmeye yalnız son dört
+/// karakteri girer ("you", "tube" adsız bütün YouTube müşterilerini getirmez); sırada yer tutucunun kendisi durur.</para>
 /// <para><b>Ad</b> (<c>name</c>) ad soyaddır, boşsa görünen ad. Kanal kimlikli müşteride tanıtıcı da görünen addır: ad tanıtıcıyla
 /// aynı metni taşıyorsa (<see cref="SameText"/>) boş döner, yoksa kurulu panel "@handle [YT] @handle", masaüstü "@handle · @handle ·
 /// youtube" basardı. Farklıysa (ad soyad) aynen kalır. Yalnız kanal kimlikli YouTube satırında: öbür platformların çıktısı
@@ -51,20 +56,28 @@ public static class BankCustomerSearch
         var rows = await db.WpfCustomerProjections.AsNoTracking()
             .Where(c => c.LicenseId == licenseId && c.PurgedAt == null)
             .Select(c => new { c.Id, c.Username, c.FullName, c.DisplayName, c.Platform }).ToListAsync(ct);
-        var hits = new List<(int Rank, BankCustomerHit Hit)>();
+        var hits = new List<(int Rank, string SortKey, BankCustomerHit Hit)>();
         foreach (var r in rows)
         {
             // Eşleşme ve sıra gösterilen tanıtıcı üstünden (sınıf özeti, "Tanıtıcı"): kanal kimlikli satırda görünen ad.
             var channelId = CustomerHandle.IsYouTubeChannelId(r.Platform, r.Username);
+            // Kanal kimlikli satırda kimlik biçimindeki ad boş sayılır (sınıf özeti, "Kimlik biçimindeki ad"): ne eşleşir ne tele çıkar.
+            var rowDisplayName = channelId ? CustomerHandle.ReadableName(r.DisplayName) : r.DisplayName;
+            var rowFullName = channelId ? CustomerHandle.ReadableName(r.FullName) : r.FullName;
             var handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName, r.FullName);
-            var username = BankTextNormalizer.Tokenize(handle).Joined;
+            var sortKey = BankTextNormalizer.Tokenize(handle).Joined;
+            // Adsız kanal kimliğinin tanıtıcısı yer tutucudur ("YouTube …XXXX"): yalnız son dört karakteri eşleşir.
+            var placeholder = channelId && rowDisplayName is null && rowFullName is null;
+            var username = placeholder
+                ? BankTextNormalizer.Tokenize(r.Username[^CustomerHandle.FallbackTailLength..]).Joined
+                : sortKey;
             int rank;
             if (username.StartsWith(query.Joined, StringComparison.Ordinal)) rank = 0;
             else if (query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal))) rank = 1;
             else
             {
-                var fullName = BankTextNormalizer.Tokenize(r.FullName).Joined;
-                var displayName = BankTextNormalizer.Tokenize(r.DisplayName).Joined;
+                var fullName = BankTextNormalizer.Tokenize(rowFullName).Joined;
+                var displayName = BankTextNormalizer.Tokenize(rowDisplayName).Joined;
                 var named = query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal)
                     || fullName.Contains(t, StringComparison.Ordinal) || displayName.Contains(t, StringComparison.Ordinal));
                 // Kanal kimliği yalnız tamamıyla bulunur; parçası eşleşme değildir.
@@ -73,13 +86,14 @@ public static class BankCustomerSearch
                 if (!named && !wholeChannelId) continue;
                 rank = 2;
             }
-            var name = string.IsNullOrWhiteSpace(r.FullName) ? r.DisplayName : r.FullName;
+            var name = string.IsNullOrWhiteSpace(rowFullName) ? rowDisplayName : rowFullName;
             // Kanal kimlikli satırda tanıtıcı zaten görünen addır: aynı metin iki alanda yinelenmez (sınıf özeti, "Ad").
             if (channelId && SameText(name, handle)) name = null;
-            hits.Add((rank, new BankCustomerHit(r.Id, handle, name, r.Platform)));
+            hits.Add((rank, sortKey, new BankCustomerHit(r.Id, handle, name, r.Platform)));
         }
         return hits
-            .OrderBy(h => h.Rank).ThenBy(h => h.Hit.Username, StringComparer.Ordinal)
+            .OrderBy(h => h.Rank).ThenBy(h => h.SortKey, StringComparer.Ordinal)
+            .ThenBy(h => h.Hit.Username, StringComparer.Ordinal)
             .ThenBy(h => h.Hit.Platform, StringComparer.Ordinal).ThenBy(h => h.Hit.Id)
             .Take(max).Select(h => h.Hit).ToList();
     }

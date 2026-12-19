@@ -317,16 +317,16 @@ public sealed class PanelCustomersController : ControllerBase
 
     /// <summary>
     /// Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"): <see cref="CustomerHandle.For"/>, görünen ad olarak asıl kaydınki
-    /// (<paramref name="canonicalDisplayName"/>), o boşsa yanıtta gösterilen (<paramref name="shownDisplayName"/>: sipariş
-    /// satırının takma adı; siparişsiz müşteride ad soyada düşmüş olabilir, o zaman kuralın Ad Soyad basamağıyla aynı sonuç).
-    /// Kullanıcı adı yoksa (kimliği okunamayan satır) null.
+    /// (<paramref name="canonicalDisplayName"/>), o boşsa ya da kanal kimliği biçimindeyse (<see cref="CustomerHandle.ReadableName"/>)
+    /// yanıtta gösterilen (<paramref name="shownDisplayName"/>: sipariş satırının takma adı; siparişsiz müşteride ad soyada düşmüş
+    /// olabilir, o zaman kuralın Ad Soyad basamağıyla aynı sonuç). Kullanıcı adı yoksa (kimliği okunamayan satır) null.
     /// </summary>
     internal static string? HandleOf(string platform, string username, string? shownDisplayName,
         string? canonicalDisplayName, string? fullName)
         => string.IsNullOrEmpty(username)
             ? null
             : CustomerHandle.For(platform, username,
-                string.IsNullOrWhiteSpace(canonicalDisplayName) ? shownDisplayName : canonicalDisplayName, fullName);
+                CustomerHandle.ReadableName(canonicalDisplayName) ?? shownDisplayName, fullName);
 
     /// <summary>
     /// Pass 2: Verilen müşteri ID listesi için identity bilgisi
