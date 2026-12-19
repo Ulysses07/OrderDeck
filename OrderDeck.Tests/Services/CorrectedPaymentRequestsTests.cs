@@ -129,6 +129,35 @@ public sealed class CorrectedPaymentRequestsTests : IDisposable
     }
 
     [Fact]
+    public void Resend_row_names_a_channel_id_customer_by_handle_and_an_instagram_customer_as_before()
+    {
+        // Satırın adı etiketten gelir (DisplayOf): kanal kimlikli YouTube'da handle ya da yer tutucu, kimlik değil;
+        // Instagram'da bu işten önceki gibi "görünen ad, yoksa kullanıcı adı".
+        Label AddAs(string platform, string user, string? displayName)
+            => _labels.Add("s1", new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, user, displayName, null,
+                $"{user} aldım", 1000, Array.Empty<string>()), 250m, "A12");
+        var named = "UC" + new string('x', 18) + "Zq_7";
+        var bare = "UC" + new string('x', 18) + "k9Lm";
+        var rows = new[]
+        {
+            AddAs("youtube", named, "@ornekkanal"),
+            AddAs("youtube", bare, ""),
+            AddAs("instagram", "ornek.hesap", "Görünen Ad"),
+            AddAs("instagram", "baska.hesap", null),
+        };
+        var ids = rows.Select(l => l.Id).ToArray();
+        _labels.MarkPrintedAndRecord(ids);
+        foreach (var label in rows)
+            Delivered(_customers.GetPaymentPerson(label.CustomerId).OwnerId!, "session:s1", 250m);
+        var result = _labels.CorrectPrices(ids, 205m);
+
+        var plan = Sut().Plan("s1", result.Corrected.Select(c => (c.Before, c.Delta)));
+
+        plan.ToResend.Select(r => r.Display).Should()
+            .BeEquivalentTo("@ornekkanal", "YouTube …k9Lm", "Görünen Ad", "baska.hesap");
+    }
+
+    [Fact]
     public void Changed_request_is_listed_once_per_person_with_the_person_total()
     {
         var (a1, a2, _, person) = GroupedPersonWithRequest();

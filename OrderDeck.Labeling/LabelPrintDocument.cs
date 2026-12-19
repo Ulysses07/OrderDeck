@@ -65,11 +65,16 @@ public static class LabelPrintDocument
     /// </summary>
     /// <param name="fullNameOf">Etiketin müşterisinin Ad Soyad'ı (yoksa null). Null verilirse ya da hata
     /// fırlatırsa ad tamamlanmaz: baskı ad araması yüzünden düşmez.</param>
-    public static IReadOnlyList<Label> WithPaperNames(IReadOnlyList<Label> labels, Func<Label, string?>? fullNameOf)
+    /// <param name="onLookupFailed">Ad araması hata fırlattıysa parti başına BİR KEZ çağrılır: ilk hata ve adı
+    /// tamamlanamayan etiket sayısı. Hata sessiz yutulmasın diye (çağıran günlüğe yazar); baskı yine sürer.</param>
+    public static IReadOnlyList<Label> WithPaperNames(IReadOnlyList<Label> labels, Func<Label, string?>? fullNameOf,
+        Action<Exception, int>? onLookupFailed = null)
     {
         if (fullNameOf is null) return labels;
 
         List<Label>? named = null;
+        Exception? firstFailure = null;
+        var failed = 0;
         for (var i = 0; i < labels.Count; i++)
         {
             var label = labels[i];
@@ -79,12 +84,19 @@ public static class LabelPrintDocument
 
             string? fullName;
             try { fullName = fullNameOf(label); }
-            catch (Exception) { continue; }
-            if (string.IsNullOrWhiteSpace(fullName)) continue;
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+                failed++;
+                continue;
+            }
+            // Kimlik biçimindeki Ad Soyad da boş sayılır (ortak sözleşme, Ek 2): yer tutucu basılır.
+            if (!CustomerIdentity.HasShownName(label.Platform, fullName)) continue;
 
             named ??= new List<Label>(labels);
             named[i] = label with { DisplayName = fullName };
         }
+        if (firstFailure is not null) onLookupFailed?.Invoke(firstFailure, failed);
         return named ?? labels;
     }
 

@@ -29,6 +29,13 @@ public sealed class LabelPrinter : ILabelPrinter
         _fullNameOf = fullNameOf;
     }
 
+    /// <summary>Kâğıt adı araması hata verdi: baskı yer tutucuyla sürer ama hata sessiz kalmaz. Günlüğe yalnız
+    /// hata türü ve etiket sayısı yazılır — kişi adı, kanal kimliği ve hata iletisi (değer taşıyabilir) yazılmaz.</summary>
+    internal void OnPaperNameLookupFailed(Exception ex, int count)
+        => _log.LogWarning(
+            "Etiket adı tamamlanamadı ({ErrorType}): {Count} etiket yer tutucuyla basılıyor",
+            ex.GetType().Name, count);
+
     /// <summary>
     /// Prints the given labels in order. No-op if no labels.
     /// Kargo PR F: <paramref name="recipientPaysLabelIds"/> set'inde olan
@@ -44,7 +51,7 @@ public sealed class LabelPrinter : ILabelPrinter
             return;
         }
 
-        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf);
+        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf, OnPaperNameLookupFailed);
         using var doc = LabelPrintDocument.Build(labels, _settings, _settings.PrinterName,
             recipientPaysLabelIds, correctionLabelIds: correctionLabelIds);
         _log.LogInformation(
@@ -78,7 +85,7 @@ public sealed class LabelPrinter : ILabelPrinter
             return;
         }
 
-        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf);
+        labels = LabelPrintDocument.WithPaperNames(labels, _fullNameOf, OnPaperNameLookupFailed);
         using var doc = LabelPrintDocument.Build(labels, _settings, _settings.PrinterName,
             recipientPaysLabelIds: null, giftMode: true);
         _log.LogInformation("Printing {Count} gift label(s) on '{Printer}'",

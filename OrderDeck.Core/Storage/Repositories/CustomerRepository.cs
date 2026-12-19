@@ -250,14 +250,16 @@ public sealed class CustomerRepository
     /// 2026-12-19).
     /// <list type="number">
     ///   <item>Birebir (Platform, Username) — bu çözümden önceki davranış, her platformda ve her satırda.</item>
-    ///   <item>YouTube, yalnız KANAL KİMLİKLİ satırlar: görünen adı ("@"sız, harf duyarsız) yazılanla aynı olan
-    ///   satır — <see cref="FindExistingForIntake"/>'in üçüncü adımıyla aynı eşleşme. Silinmiş (KVKK) satır aday
-    ///   değildir.</item>
+    ///   <item>YouTube, yalnız KANAL KİMLİKLİ ve görünen adı (kırpılmış) "@" ile başlayan satırlar: görünen adı
+    ///   ("@"sız, harf duyarsız) yazılanla aynı olan satır. Yazılan ad "@"lı da "@"sız da olabilir. Silinmiş (KVKK)
+    ///   satır aday değildir.</item>
     /// </list>
+    /// "@"sız görünen ad bir handle değildir (kanal başlığı ya da Ad Soyad) ve tekil olmaz: onunla eşleşme YOK,
+    /// yazılan ad eskisi gibi "bulunamadı" sonucunu alır — "Elle gir" yanlış kişinin siparişini ödenmiş sayabilir.
     /// Kanal kimliği olmayan satırlar (öbür platformlar, formdan açılan YouTube satırı) eskisi gibi yalnız birebir
     /// kullanıcı adıyla bulunur. İkinci adımda birden çok aday varsa hiçbiri seçilmez
-    /// (<see cref="TypedHandleMatch.Ambiguous"/>): "@"sız görünen adlar tekil değildir; yanlış kişiye ödeme bağlamak
-    /// ya da yanlış kişiyi kara listeye almak, işlemi yapmamaktan kötüdür.
+    /// (<see cref="TypedHandleMatch.Ambiguous"/>): yanlış kişiye ödeme bağlamak ya da yanlış kişiyi kara listeye
+    /// almak, işlemi yapmamaktan kötüdür.
     /// </summary>
     public TypedHandleMatch FindByTypedHandle(string platform, string typed)
     {
@@ -275,6 +277,7 @@ public sealed class CustomerRepository
               WHERE Platform = 'youtube' COLLATE NOCASE
                 AND PurgedAt IS NULL
                 AND LENGTH(Username) = @idLength AND SUBSTR(Username, 1, 2) = 'UC'
+                AND SUBSTR(TRIM(DisplayName), 1, 1) = '@'
                 AND LTRIM(TRIM(DisplayName), '@') = @handle COLLATE NOCASE
               ORDER BY LastSeenAt DESC, Id
               LIMIT 8",

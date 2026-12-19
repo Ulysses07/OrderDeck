@@ -163,6 +163,25 @@ public sealed class CustomerIdentityHandleTests
     }
 
     [Fact]
+    public void Ek_2_kimlik_bicimindeki_Ad_Soyad_da_bos_sayilir_yer_tutucuya_dusulur()
+    {
+        var id = ChannelId("Zq_7");
+        var other = ChannelId("k9Lm");
+
+        // Ad Soyad alanına kimliğin kendisi, başka bir kimlik ya da kenarı boşluklu bir kimlik yazılmış.
+        foreach (var fullName in new[] { id, other, "  " + other + " " })
+        {
+            CustomerIdentity.HandleOf("youtube", id, displayName: null, fullName).Should().Be("YouTube …Zq_7");
+            CustomerIdentity.NameOf("youtube", id, displayName: "  ", fullName).Should().Be("YouTube …Zq_7");
+            // Görünen ad da Ad Soyad da kimlik biçiminde: ikisi de basılmaz.
+            CustomerIdentity.NameOf(null, id, displayName: id, fullName).Should().Be("YouTube …Zq_7");
+        }
+
+        // Olağan Ad Soyad eskisi gibi üçüncü basamaktır.
+        CustomerIdentity.HandleOf("youtube", id, displayName: null, "Örnek Müşteri").Should().Be("Örnek Müşteri");
+    }
+
+    [Fact]
     public void Kanal_kimligi_olmayan_youtube_satirinda_da_kimlik_bicimindeki_gorunen_ad_basilmaz()
     {
         // Formdan açılan satır: kullanıcı adı handle; görünen ad bir kanal kimliğiyse düşüş kullanıcı adıdır.

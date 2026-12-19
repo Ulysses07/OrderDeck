@@ -131,7 +131,8 @@ public static class CustomerIdentity
     ///   zaten handle'dır, görünen ad Ad Soyad olabilir).</item>
     ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (<see cref="HasShownName"/>: yalnız boşluk ve kanal kimliği
     ///   biçimindeki değer boş sayılır) görünen ad aynen: başındaki <c>@</c> korunur, eklenmez, silinmez.</item>
-    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad.</item>
+    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad (aynı denetimle: kimlik biçimindeki Ad Soyad da
+    ///   boş sayılır).</item>
     ///   <item>Hiçbiri yoksa <c>YouTube …XXXX</c> (kanal kimliğinin son dört karakteri). Kanal kimliğinin tamamı
     ///   hiçbir zaman ana metin olarak basılmaz.</item>
     /// </list>
@@ -148,7 +149,8 @@ public static class CustomerIdentity
         if (username is null) return string.Empty;
         if (!IsYouTubeChannelId(platform, username)) return username;
         if (HasShownName(platform, displayName)) return displayName;
-        if (!string.IsNullOrWhiteSpace(fullName)) return fullName;
+        // Ek 2: Ad Soyad da kimlik biçimindeyse (kırpılmış) boş sayılır, yer tutucuya düşülür.
+        if (HasShownName(platform, fullName)) return fullName;
         return YouTubeFallbackPrefix + username[^YouTubeFallbackTailLength..];
     }
 

@@ -85,7 +85,9 @@ public sealed partial class PrintedLabelRowViewModel : ObservableObject
     public string Id => Label.Id;
     public string CustomerId => Label.CustomerId;
 
-    /// <summary>Kâğıttaki ad (LabelPrintDocument.ResolveDisplayLabel ile aynı kural).</summary>
+    /// <summary>Satırda görünen ad: etiketin kendi alanlarından, <c>LabelPrintDocument.ResolveDisplayLabel</c> ile
+    /// aynı kural. Kâğıt bir adım fazlasını yapar: görünen adı olmayan kanal kimlikli etikette müşteri kaydındaki
+    /// Ad Soyad'ı basar (<c>LabelPrintDocument.WithPaperNames</c>); ekran onu aramaz, yer tutucuyu gösterir.</summary>
     public string Display => CustomerIdentity.NameOf(Label.Platform, Label.Username, Label.DisplayName?.Trim());
 
     public string CodeText => Label.IsShippingFee ? "kargo" : Label.Code ?? "—";
