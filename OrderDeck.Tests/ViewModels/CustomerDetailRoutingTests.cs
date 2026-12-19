@@ -133,6 +133,55 @@ public sealed class CustomerDetailRoutingTests : IDisposable
         vm.Labels.Single(l => l.Id == target).IsCancelled.Should().BeFalse();
     }
 
+    // ── kargolanmış siparişin iptali (plan 2026-12-16 G18) ─────────────────
+
+    private const string KargoUyarisi = "Bu sipariş kargolanmış. Ürün dönerse İade geldi ekranından işleyin.";
+
+    /// <summary>Mod Off'ta yerel dosya açar ve etiketleri ona bağlar; bağlı etiket ödenmiştir (bağ ve ödenen
+    /// fiyat).</summary>
+    private static string LocalShipment(SalesEditTestBed bed, string customer, ShipmentStatus status,
+        params string[] labels)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        bed.ShipmentRepo.Insert(new Shipment(id, customer, status, 600, status == ShipmentStatus.Held ? 700 : null,
+            status == ShipmentStatus.Shipped ? 800 : null, 0m));
+        bed.Exec("UPDATE Label SET ShipmentId = @id, PaidPrice = Price WHERE Id IN @labels", new { id, labels });
+        return id;
+    }
+
+    [Fact]
+    public async Task OdenmisShipped_Uyarir_IptaliSurdurur()
+    {
+        var bed = Bed();
+        var customer = Guid.NewGuid().ToString("N");
+        var session = bed.LocalSession(ended: true);
+        var shipped1 = bed.LocalLabel(session, customer, 250m);
+        var shipped2 = bed.LocalLabel(session, customer, 150m);
+        var held = bed.LocalLabel(session, customer, 120m);
+        var free1 = bed.LocalLabel(session, customer, 110m);
+        var free2 = bed.LocalLabel(session, customer, 105m);
+        var shippedFile = LocalShipment(bed, customer, ShipmentStatus.Shipped, shipped1, shipped2);
+        LocalShipment(bed, customer, ShipmentStatus.Held, held);
+        var (vm, _) = Detail(bed);
+        vm.Load(customer).Should().BeTrue();
+
+        // Held ve bağsız satırda uyarı yok.
+        await vm.CancelLabelsAsync([held, free1], CancelReasonCodes.Customer);
+        vm.LabelsMessage.Should().BeNull();
+        bed.Local(held).CancelledAt.Should().NotBeNull();
+
+        // İki ödenmiş ve kargolanmış satır ile bağsız satır: iptal sürer, uyarı bir kez.
+        await vm.CancelLabelsAsync([shipped1, free2, shipped2], CancelReasonCodes.Customer);
+        vm.LabelsMessage.Should().Be(KargoUyarisi);
+        foreach (var id in new[] { shipped1, shipped2, free2 })
+        {
+            bed.Local(id).CancelReason.Should().Be(CancelReasonCodes.Customer);
+            vm.Labels.Single(l => l.Id == id).IsCancelled.Should().BeTrue();
+        }
+        bed.ShipmentRepo.GetById(shippedFile)!.Status.Should().Be(ShipmentStatus.Shipped);
+        bed.HttpCount.Should().Be(0);
+    }
+
     // ── mod On ────────────────────────────────────────────────────────────
 
     [Fact]

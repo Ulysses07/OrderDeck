@@ -527,16 +527,20 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// <summary>
     /// İptalin çekirdeği (sebep seçildikten sonra): yönlendiriciden geçer (spec 2026-10-13 §5.3 "Müşteri kartı") — mod
     /// Off'ta bugünkü <see cref="LabelService.Cancel"/>, mod On'da devredilmiş yayının etiketi komutla, karışık seçim
-    /// bölünür. Uygulanamayanlar ve sebebi satır içi (<see cref="LabelsMessage"/>). İptal edilen her etiketin yedeği
-    /// varsa yedek çekmecesi açılır — komutla iptal edilende de, yerel aynadaki satırlarla.
+    /// bölünür. Uygulanamayanlar ve sebebi satır içi (<see cref="LabelsMessage"/>); kargolanmış sipariş iptal edildiyse
+    /// aynı satırda bir kez fiziksel iade uyarısı (<see cref="ShippedCancelNotice"/>, G18). İptal edilen her etiketin
+    /// yedeği varsa yedek çekmecesi açılır — komutla iptal edilende de, yerel aynadaki satırlarla.
     /// </summary>
     internal async Task CancelLabelsAsync(IReadOnlyList<string> targets, string reason)
     {
         try
         {
             var result = await _editor.CancelAsync(targets, reason);
+            // G18: kargolanmış sipariş iptal edildiyse fiziksel iade uyarısı, sorunla aynı satırda.
+            var shipped = ShippedCancelNotice.For(_labels, result);
             ReloadLabels();
-            LabelsMessage = result.ProblemText;
+            LabelsMessage = shipped is null ? result.ProblemText
+                : result.ProblemText is { } problem ? $"{shipped} {problem}" : shipped;
             if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
             // For each cancelled label that has backups, surface the transfer
