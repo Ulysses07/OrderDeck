@@ -88,7 +88,8 @@ public sealed class StockMovement
     /// <summary>
     /// <b>İş zamanı</b> — hareketin gerçekte olduğu an. Geçmişe dönük olabilir:
     /// WPF çevrimdışıyken satılan sipariş kendi <c>AddedAt</c> damgasıyla saatler
-    /// sonra ulaşır.
+    /// sonra ulaşır. <see cref="StockMovementReason.Return"/> ve
+    /// <see cref="StockMovementReason.Waste"/> için iade paketinin anıdır.
     /// </summary>
     public DateTimeOffset OccurredAt { get; set; }
 
@@ -99,6 +100,7 @@ public sealed class StockMovement
     /// </summary>
     public DateTimeOffset CreatedAt { get; set; }
 
-    /// <summary>Elle girişlerde işlemi yapan operatör; senkrondan gelenlerde null.</summary>
+    /// <summary>Elle girişlerde ve iade paketinin dönüş ve fire hareketlerinde işlemi yapan operatör; sahipte ve
+    /// senkrondan gelenlerde null.</summary>
     public Guid? CreatedByOperatorId { get; set; }
 }

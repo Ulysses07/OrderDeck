@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -393,5 +394,225 @@ public class StockLedgerWriterTests : IClassFixture<ApiFactory>
         var compensation = movements.Single(m => m.Quantity == 1);
         compensation.OccurredAt.Should().BeCloseTo(cancelledAt, TimeSpan.FromSeconds(2));
         compensation.OccurredAt.Should().NotBeCloseTo(soldAt, TimeSpan.FromMinutes(1));
+    }
+
+    // ── İade planı 2026-12-16 G12: dönüş ve fire yazımı. Paket servisi (G28) henüz yok; yazıcı doğrudan
+    //    sürülür, her yazım kendi kapsamında kaydedilir (ayrı kayıtlarda aynı paketin yeniden uygulanması).
+
+    private static LedgerOrderInput Returned(
+        Guid orderId, Guid productId, Guid? variantId, ReturnKind kind,
+        DateTimeOffset soldAt, DateTimeOffset returnedAt, Guid? operatorId,
+        DateTimeOffset? cancelledAt = null) => new(
+        new LedgerOrderState(orderId, productId, variantId, IsShippingFee: false,
+            IsCancelled: cancelledAt is not null, IsTentativeBackup: false, ReturnedAs: kind),
+        soldAt, cancelledAt, returnedAt, operatorId);
+
+    private async Task<IReadOnlyList<LedgerWrite>> WriteAsync(
+        Guid licenseId, DateTimeOffset now, params LedgerOrderInput[] inputs)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var writer = scope.ServiceProvider.GetRequiredService<StockLedgerWriter>();
+        var written = await writer.ApplyAsync(licenseId, inputs, now, default);
+        await db.SaveChangesAsync();
+        return written;
+    }
+
+    /// <summary>
+    /// Hasarlı dönüşün tek firesi: aynı paket ayrı kayıtlarda yeniden uygulansa da fire bir kez yazılır, toplam −1
+    /// kalır. Fire miktarına bakılmadan geçmişten tanınır (0 fire de dönüşü kaydetmiştir). Eski telafili satışta
+    /// son hareket −1 fire olur; ilk satış dışında satış veya ayrıca sıfır miktarlı fire çıkmaz. Başka lisansın aynı
+    /// sipariş kimlikli firesi bu lisansın ilk firesini bastırmaz.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Hasar_IkiYazim_TekFire(bool oldCompensation)
+    {
+        var s = await SeedAsync();
+        var orderId = Guid.NewGuid();
+        var soldAt = DateTimeOffset.UtcNow.AddDays(-3);
+        var cancelledAt = DateTimeOffset.UtcNow.AddDays(-2);
+        var returnedAt = DateTimeOffset.UtcNow.AddHours(-1);
+        var operatorId = Guid.NewGuid();
+
+        (await SyncAsync(s, Payload(orderId, s.ProductId, s.VariantId, addedAt: soldAt)))
+            .EnsureSuccessStatusCode();
+        if (oldCompensation)
+            (await SyncAsync(s, Payload(orderId, s.ProductId, s.VariantId,
+                cancelled: true, addedAt: soldAt, cancelledAt: cancelledAt))).EnsureSuccessStatusCode();
+
+        var other = await SeedAsync();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = other.LicenseId, ProductId = other.ProductId,
+                OrderId = orderId, Reason = StockMovementReason.Waste, Quantity = 0,
+                OccurredAt = soldAt, CreatedAt = soldAt
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var history = await MovementsAsync(s.LicenseId);
+        history.Should().HaveCount(oldCompensation ? 2 : 1);
+        var damaged = Returned(orderId, s.ProductId, s.VariantId, ReturnKind.Damaged,
+            soldAt, returnedAt, operatorId, oldCompensation ? cancelledAt : null);
+        var firstAt = DateTimeOffset.UtcNow;
+        await WriteAsync(s.LicenseId, firstAt, damaged);
+        await WriteAsync(s.LicenseId, DateTimeOffset.UtcNow, damaged);
+
+        var movements = await MovementsAsync(s.LicenseId);
+        movements.Should().HaveCount(history.Count + 1);
+        movements.Sum(m => m.Quantity).Should().Be(-1);
+        movements.Where(m => history.Select(h => h.Id).Contains(m.Id)).Should().BeEquivalentTo(history);
+        movements.Should().ContainSingle(m => m.Reason == StockMovementReason.Sale)
+            .Which.Id.Should().Be(history[0].Id);
+
+        var waste = movements.Should().ContainSingle(m => m.Reason == StockMovementReason.Waste).Which;
+        movements[^1].Id.Should().Be(waste.Id);
+        waste.Quantity.Should().Be(oldCompensation ? -1 : 0);
+        waste.OrderId.Should().Be(orderId);
+        waste.RequestId.Should().BeNull();
+        waste.ProductId.Should().Be(s.ProductId);
+        waste.ProductVariantId.Should().Be(s.VariantId);
+        waste.OccurredAt.Should().Be(returnedAt);
+        waste.CreatedAt.Should().Be(firstAt);
+        waste.CreatedByOperatorId.Should().Be(operatorId);
+
+        (await MovementsAsync(other.LicenseId)).Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Sağlam dönüş tek gerçek +1 <see cref="StockMovementReason.Return"/> yazar; paket ayrı kayıtta yeniden
+    /// uygulanınca ikinci +1 çıkmaz, iadede toplam 0 kalır. Aynı pakette iki dönüş, eski otomatik varyant anahtarında
+    /// duran satış (S09: genel +1) ve silinen varyantın genele yazılmış satışı birlikte. Eski satış zamanı, yeni
+    /// hareketin paket anı, kayıt anı ve aktörü ayrı; geçmiş satırlar aynen kalır.
+    /// </summary>
+    [Fact]
+    public async Task Iade_GercekZamanda_TekArtiBir()
+    {
+        var s = await SeedAsync();
+        var soldAt = DateTimeOffset.UtcNow.AddDays(-3);
+        var returnedAt = DateTimeOffset.UtcNow.AddHours(-1);
+        var operatorId = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var automatic = Guid.NewGuid();
+        var deleted = Guid.NewGuid();
+
+        // Aynı lisansta eksensiz ürün (otomatik varyantlı) ve silinecek ikinci beden.
+        var axisless = new Product
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, Code = "B1", Name = "Şapka", DefaultPrice = 100m,
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        };
+        var automaticVariant = new ProductVariant
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = axisless.Id,
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        };
+        var removedVariant = new ProductVariant
+        {
+            Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = s.ProductId, Axis1Value = "L",
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Products.Add(axisless);
+            db.ProductVariants.AddRange(automaticVariant, removedVariant);
+            // Eski sürümün otomatik varyant anahtarına yazdığı düşüm.
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = s.LicenseId, ProductId = axisless.Id,
+                ProductVariantId = automaticVariant.Id, OrderId = automatic,
+                Reason = StockMovementReason.Sale, Quantity = -1,
+                OccurredAt = soldAt, CreatedAt = soldAt
+            });
+            await db.SaveChangesAsync();
+        }
+        (await s.Client.DeleteAsync($"/api/panel/products/{s.ProductId}/variants/{removedVariant.Id}"))
+            .EnsureSuccessStatusCode();
+
+        (await SyncAsync(s,
+            Payload(first, s.ProductId, s.VariantId, addedAt: soldAt),
+            Payload(second, s.ProductId, s.VariantId, addedAt: soldAt),
+            Payload(deleted, s.ProductId, removedVariant.Id, addedAt: soldAt))).EnsureSuccessStatusCode();
+
+        var history = await MovementsAsync(s.LicenseId);
+        history.Should().HaveCount(4).And.OnlyContain(m => m.Reason == StockMovementReason.Sale
+                                                          && m.Quantity == -1 && m.CreatedByOperatorId == null);
+        history.Single(m => m.OrderId == deleted).ProductVariantId.Should().BeNull();
+        history.Single(m => m.OrderId == first).OccurredAt.Should().BeCloseTo(soldAt, TimeSpan.FromSeconds(1));
+
+        LedgerOrderInput[] package =
+        [
+            Returned(first, s.ProductId, s.VariantId, ReturnKind.Refund, soldAt, returnedAt, operatorId),
+            Returned(second, s.ProductId, s.VariantId, ReturnKind.Exchange, soldAt, returnedAt, operatorId),
+            Returned(automatic, axisless.Id, automaticVariant.Id, ReturnKind.Refund, soldAt, returnedAt, operatorId),
+            Returned(deleted, s.ProductId, removedVariant.Id, ReturnKind.Refund, soldAt, returnedAt, operatorId),
+        ];
+        var firstAt = DateTimeOffset.UtcNow;
+        await WriteAsync(s.LicenseId, firstAt, package);
+        await WriteAsync(s.LicenseId, DateTimeOffset.UtcNow, package);
+
+        var movements = await MovementsAsync(s.LicenseId);
+        movements.Sum(m => m.Quantity).Should().Be(0);
+        movements.Should().HaveCount(history.Count + package.Length);
+        movements.Where(m => history.Select(h => h.Id).Contains(m.Id)).Should().BeEquivalentTo(history);
+
+        var added = movements.Where(m => !history.Select(h => h.Id).Contains(m.Id)).ToList();
+        added.Should().OnlyContain(m => m.Reason == StockMovementReason.Return && m.Quantity == 1
+                                        && m.OccurredAt == returnedAt && m.CreatedAt == firstAt
+                                        && m.CreatedByOperatorId == operatorId && m.RequestId == null);
+        added.Select(m => m.OrderId).Should().BeEquivalentTo(new Guid?[] { first, second, automatic, deleted });
+        added.Single(m => m.OrderId == first).ProductVariantId.Should().Be(s.VariantId);
+        added.Single(m => m.OrderId == second).ProductVariantId.Should().Be(s.VariantId);
+        var general = added.Single(m => m.OrderId == automatic);
+        general.ProductId.Should().Be(axisless.Id);
+        general.ProductVariantId.Should().BeNull();
+        added.Single(m => m.OrderId == deleted).ProductVariantId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Yazıcının sonucu yalnız bu çağrının eklediği hareketleri taşır (G28'in stok özeti). Telafisiz hasarın 0 firesi
+    /// sonuçta yer alır; eski telafiyle net 0 olan sağlam teslim hareket yazmaz ve sonucu boş bırakır; tekrar boştur.
+    /// </summary>
+    [Fact]
+    public async Task MutabakatSonucu_SifirFire()
+    {
+        var s = await SeedAsync();
+        var damagedId = Guid.NewGuid();
+        var deliveredId = Guid.NewGuid();
+        var soldAt = DateTimeOffset.UtcNow.AddDays(-2);
+        var cancelledAt = DateTimeOffset.UtcNow.AddDays(-1);
+        var returnedAt = DateTimeOffset.UtcNow.AddHours(-1);
+
+        (await SyncAsync(s,
+            Payload(damagedId, s.ProductId, s.VariantId, addedAt: soldAt),
+            Payload(deliveredId, s.ProductId, s.VariantId, addedAt: soldAt))).EnsureSuccessStatusCode();
+        (await SyncAsync(s, Payload(deliveredId, s.ProductId, s.VariantId,
+            cancelled: true, addedAt: soldAt, cancelledAt: cancelledAt))).EnsureSuccessStatusCode();
+        var history = await MovementsAsync(s.LicenseId);
+        history.Should().HaveCount(3);
+
+        var delivered = Returned(deliveredId, s.ProductId, s.VariantId, ReturnKind.Refund,
+            soldAt, returnedAt, operatorId: null, cancelledAt);
+        var damaged = Returned(damagedId, s.ProductId, s.VariantId, ReturnKind.Damaged,
+            soldAt, returnedAt, operatorId: null);
+
+        (await WriteAsync(s.LicenseId, DateTimeOffset.UtcNow, delivered)).Should().BeEmpty();
+        (await MovementsAsync(s.LicenseId)).Should().HaveCount(history.Count);
+
+        (await WriteAsync(s.LicenseId, DateTimeOffset.UtcNow, damaged, delivered)).Should()
+            .Equal(new LedgerWrite(damagedId, 0, StockMovementReason.Waste));
+        (await WriteAsync(s.LicenseId, DateTimeOffset.UtcNow, damaged, delivered)).Should().BeEmpty();
+
+        var movements = await MovementsAsync(s.LicenseId);
+        movements.Should().HaveCount(history.Count + 1);
+        movements[^1].Reason.Should().Be(StockMovementReason.Waste);
+        movements[^1].CreatedByOperatorId.Should().BeNull();
     }
 }
