@@ -470,6 +470,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnPaymentEvidence>();
         // Bekleyen değişim notunun elle kapatılması (G25); G27 kapatma ucu kullanır.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.PendingExchangeService>();
+        // Kesinleşmiş iade bildirimini lisansın hattından gönderen iş (G30); takvim ScheduleReturnJobs'ta.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob>();
         builder.Services.AddSingleton<WhatsAppLinkBuilder>();
         // Tekil: bağımlılıkları (IHttpClientFactory/IMemoryCache/IConfiguration) tekil.
         // Cache'in paylaşılması önemli — istemcinin canlı doğrulaması ile gönderimdeki
@@ -1272,6 +1274,9 @@ public class Program
             // Ortak bakiye denetimi (04:58 UTC): takvim ve gerekçe SchedulePersonBalanceJobs'ta.
             SchedulePersonBalanceJobs(manager);
 
+            // İade bildirimi (dakikada bir): takvim ve gerekçe ScheduleReturnJobs'ta.
+            ScheduleReturnJobs(manager);
+
             // Ürün fotoğrafı mutabakatı — R2'de kalmış yetim nesneleri süpürür.
             // Ürün silme ucundaki inline silme yetmiyor: Attach edilmeden yüklenen
             // dosyalar DB'ye hiç yazılmıyor, lisans cascade'i o uçtan geçmiyor.
@@ -1550,6 +1555,18 @@ public class Program
             OrderDeck.LicenseServer.Services.CustomerSync.PersonBalanceVerifyJob.JobId,
             j => j.RunAsync(CancellationToken.None),
             OrderDeck.LicenseServer.Services.CustomerSync.PersonBalanceVerifyJob.Cron);
+
+    /// <summary>
+    /// İade bildiriminin Hangfire takvimi (iade planı 2026-12-16 G30; UTC). <c>return-notifications</c> dakikada bir:
+    /// paket kaydı (G28) dış çağrı yapmaz, kesinleşmiş <c>Pending</c> mesajı yalnız bu süpürme gönderir, gecikme en çok
+    /// bir dakikadır. Boşta yalnız bekleyen ve gönderilmekte olan paketleri okur; sahiplenme ve süre aşımı işin içinde,
+    /// üst üste binen iki koşu aynı mesajı iki kez göndermez. Açılışta kuyruğa alınmaz: ilk tık bir dakika içinde gelir.
+    /// </summary>
+    public static void ScheduleReturnJobs(IRecurringJobManager manager) =>
+        manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob>(
+            OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.JobId,
+            j => j.RunAsync(CancellationToken.None),
+            OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob.Cron);
 
     /// <summary>
     /// Banka işlerinin Hangfire takvimi (saatler UTC — Hangfire varsayılanı, bu repo saat dilimi vermiyor).
