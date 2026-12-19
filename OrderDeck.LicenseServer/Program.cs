@@ -476,6 +476,9 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnPaymentEvidence>();
         // Bekleyen değişim notunun elle kapatılması (G25); G27 kapatma ucu kullanır.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.PendingExchangeService>();
+        // İade paketinin tek işlemli kaydı (G28) ve alacak yazıcısı (G24); G29 kayıt ucu kullanır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnBalanceWriter>();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnService>();
         // Kesinleşmiş iade bildirimini lisansın hattından gönderen iş (G30); takvim ScheduleReturnJobs'ta.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob>();
         builder.Services.AddSingleton<WhatsAppLinkBuilder>();

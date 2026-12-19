@@ -93,9 +93,61 @@ public sealed record PendingExchangeDto(
 public sealed record PendingExchangePage(PendingExchangeDto[] Items, DateTimeOffset? NextAt, Guid? NextId);
 
 /// <summary>
+/// İade paketinin bir satırı (<c>POST /api/panel/returns</c>). <paramref name="Version"/> listede okunan
+/// <c>SyncVersion</c>'dır. <paramref name="RefundDamaged"/> yalnız <see cref="ReturnKind.Damaged"/>, <paramref name="NewVariantId"/>
+/// yalnız <see cref="ReturnKind.Exchange"/> satırında doludur. Fiyat, stok miktarı ve istek kimliği istemciden alınmaz.
+/// </summary>
+public sealed record ReturnLineRequest(Guid OrderId, int Version, ReturnKind Kind, bool? RefundDamaged, Guid? NewVariantId);
+
+/// <summary>
+/// İade paketini kaydetme isteği (iade planı G28). <paramref name="BatchId"/> istemcinin ürettiği paket kimliğidir; yanıt
+/// kaybında aynı kimlikle sonuç okunur, ikinci kayıt reddedilir. <paramref name="CustomerId"/> asıl müşteri ya da birleşmiş
+/// kopyası olabilir. <paramref name="OurFault"/> ("Hata bizden mi?") zorunludur. <paramref name="ShippingFee"/> lisans
+/// ayarından gelen düzenlenebilir dönüş ücretidir; <paramref name="SettingsVersion"/> o ayarın listede okunan sürümüdür.
+/// </summary>
+public sealed record SaveReturnRequest(
+    Guid BatchId,
+    Guid CustomerId,
+    ReturnLineRequest[] Lines,
+    bool? OurFault,
+    decimal? ShippingFee,
+    int SettingsVersion);
+
+/// <summary>
+/// Paketin kayıt anındaki stok özeti: bu paketin kaynak satırları için aynı yazımda eklenen hareketlerin net adet farkı
+/// (<paramref name="StockDelta"/>), miktarı 0 olan (<paramref name="WasteZeroCount"/>) ve −1 olan
+/// (<paramref name="WasteMinusOneCount"/>) <c>Waste</c> hareketlerinin sayısı. Önceki telafi, başka siparişlerin farkları
+/// ve notlar girmez.
+/// </summary>
+public sealed record ReturnStockSummary(int StockDelta, int WasteZeroCount, int WasteMinusOneCount);
+
+/// <summary>
+/// Kaydedilmiş paketin sonucu: kayıt anındaki tutarlar, stok özeti, oluşturulan not kimlikleri (boş olabilir, null
+/// olmaz), sabit mesaj metni ve gönderim durumu (<see cref="ReturnMessageStatus"/> adı; mesajsız pakette ikisi de boş).
+/// </summary>
+public sealed record ReturnResultDto(
+    Guid BatchId,
+    ReturnTotals Totals,
+    ReturnStockSummary StockSummary,
+    Guid[] ExchangeNoteIds,
+    string? Message,
+    string? MessageStatus);
+
+/// <summary>
 /// İade isteği biçim ya da tutar kuralına uymuyor (uçta 400). <see cref="Code"/> telde problem başlığıdır.
 /// </summary>
 public sealed class InvalidReturnException(string code) : Exception(code)
+{
+    public string Code { get; } = code;
+}
+
+/// <summary>
+/// İade paketi güncel durumla çatışıyor (uçta 409): satır zaten işlenmiş, sürüm ya da ayar bayat, satır artık uygun
+/// değil, kesin yedeğin ürün bağı doğrulanamadı, değişim hedefi uygun değil, paket zaten kayıtlı, iade kuralı kapalı ya
+/// da ürün yapısı meşgul. Hiçbir şey yazılmamıştır; çoğu durumda istemci listeyi yenileyip yeniden dener.
+/// <see cref="Code"/> telde problem başlığıdır.
+/// </summary>
+public sealed class ReturnConflictException(string code, string? message = null) : Exception(message ?? code)
 {
     public string Code { get; } = code;
 }

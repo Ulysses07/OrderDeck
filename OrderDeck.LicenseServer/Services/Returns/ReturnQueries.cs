@@ -374,7 +374,7 @@ public sealed class ReturnQueries
 
                 if (!product.IsArchived)
                     options = own
-                        .Where(v => v.IsActive && v.Id != link.VariantId)
+                        .Where(v => IsExchangeTarget(product.IsArchived, axisless: false, v.IsActive, v.Id, link.VariantId))
                         .OrderBy(v => v.Axis1Norm, StringComparer.Ordinal)
                         .ThenBy(v => v.Axis2Norm, StringComparer.Ordinal)
                         .Select(v =>
@@ -390,6 +390,15 @@ public sealed class ReturnQueries
             order.Id, order.SyncVersion, order.Code, order.Price, shipment.ShippedAt, photo, size, color, barcode,
             order.CancelledAt is not null, payment.EligibleAmount, options);
     }
+
+    /// <summary>
+    /// Değişim hedefinin tek kuralı: liste seçenekleri (<see cref="ToDto"/>) ve kayıt (G28, S10 kilidi altında
+    /// <c>ReturnService</c>) aynı koşulu kullanır. Ürün arşivlenmemiş ve eksenli, varyant etkin ve siparişin varyantından
+    /// farklı olmalı. Varyantın aynı lisansta aynı ürüne ait olduğunu çağıran ayrıca doğrular.
+    /// </summary>
+    internal static bool IsExchangeTarget(
+        bool productArchived, bool axisless, bool variantActive, Guid variantId, Guid? currentVariantId) =>
+        !productArchived && !axisless && variantActive && variantId != currentVariantId;
 
     /// <summary>Eksen rolüne göre beden ve renk (<see cref="SizeAndColor"/>).</summary>
     private static (string? Size, string? Color) AxesOf(ProductRow product, VariantRow variant) =>
