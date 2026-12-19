@@ -142,7 +142,10 @@ public sealed class PanelReturnsController : ControllerBase
     /// ve sayım sürümü istemciden alınmaz. Biçim ya da satır tekrarı 400; kapsam dışı müşteri ya da sipariş 404; işlenmiş
     /// satır, aslı doğrulanamayan yedek, artık uygun olmayan hedef, sürüm çakışması, ürün yapısı meşgul ya da paket
     /// kimliği zaten kayıtlı 409. Aynı paketin ikinci kaydı her gövdeyle 409'dur: yanıtı kaybolan istemci sonucu
-    /// <see cref="Result"/> ile okur. Diğer SQL hataları gizlenmez.
+    /// <see cref="Result"/> ile okur. Bayatlığın iki başlığı vardır: lisans, kargo, yedek ya da ürün yapısı kilidi
+    /// alınamazsa <c>stale</c> (<see cref="Services.Sync.Commands.SalesCommandRejection.CodeStale"/>), satır, ayar, müşteri ya da bakiye
+    /// çakışmasında <c>return-stale</c> (<see cref="ReturnService.CodeStale"/>); panel yalnız 409'a bakar ve aynı paket
+    /// kimliğiyle GET'e geçer. Diğer SQL hataları gizlenmez.
     /// </summary>
     [HttpPost]
     [PanelAccess(PanelSection.Returns)]

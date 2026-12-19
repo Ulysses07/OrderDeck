@@ -112,6 +112,41 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         });
     }
 
+    /// <summary>
+    /// Müşterinin bakiye satırı yokken paket alacağı yeni satırla yazar. Kayıttan hemen önce başka bağlantı aynı satırı
+    /// açarsa tekil <c>(LicenseId, WpfCustomerId)</c> indeksi paketi reddeder: var olan satırın jeton yarışı gibi 409
+    /// <c>return-stale</c>; paket, alacak, hareket ve not yazılmaz, kilit sızmaz. Aynı paket yeniden denenince alacak
+    /// açılan satıra eklenir.
+    /// </summary>
+    [Fact]
+    public async Task IlkBakiyeSatiriYarisi_409Bayat()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var a = await SaleAsync(s);
+        var request = Request(s, Line(a, ReturnKind.Refund));
+        var before = await SnapshotAsync(s);
+        before.Balances.Should().BeEmpty("ön koşul: müşterinin bakiye satırı yok");
+
+        _factory.Hook.Once(() => s.Kit.WithDbAsync(db =>
+        {
+            db.CustomerBalances.Add(new CustomerBalance
+            {
+                Id = Guid.NewGuid(), LicenseId = s.Kit.LicenseId, WpfCustomerId = s.Customer, Balance = 0m,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        }));
+        var act = () => SaveAsync(s, request);
+        (await act.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+        (await SnapshotAsync(s)).Should().BeEquivalentTo(before with { Balances = [0m] },
+            "yalnız öbür bağlantının açtığı satır kalır");
+        await ProductsFreeAsync(s, s.Product);
+
+        var saved = await SaveAsync(s, request);
+        saved.Totals.Should().Be(new ReturnTotals(Price, Fee, Price - Fee));
+        (await SnapshotAsync(s)).Balances.Should().Equal(Price - Fee);
+    }
+
     [Fact]
     public async Task Iade_SatildiKalir()
     {

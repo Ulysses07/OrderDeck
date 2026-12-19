@@ -104,6 +104,9 @@ public sealed record ReturnLineRequest(Guid OrderId, int Version, ReturnKind Kin
 /// kaybında aynı kimlikle sonuç okunur, ikinci kayıt reddedilir. <paramref name="CustomerId"/> asıl müşteri ya da birleşmiş
 /// kopyası olabilir. <paramref name="OurFault"/> ("Hata bizden mi?") zorunludur. <paramref name="ShippingFee"/> lisans
 /// ayarından gelen düzenlenebilir dönüş ücretidir; <paramref name="SettingsVersion"/> o ayarın listede okunan sürümüdür.
+/// Boş ücret "ücret yok" demek değildir: hata müşterideyken sunucunun kilit altında yeniden hesapladığı matrah 0'dan
+/// büyükse paket 400 <see cref="ReturnPricing.CodeInvalidFee"/> ile reddedilir (form korunur), sessizce ücretsiz
+/// kaydedilmez. Panel boş ücreti yalnız kendi tahmini matrahı 0 iken gönderir.
 /// </summary>
 public sealed record SaveReturnRequest(
     Guid BatchId,

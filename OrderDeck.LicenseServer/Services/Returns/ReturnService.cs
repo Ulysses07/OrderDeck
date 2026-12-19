@@ -133,9 +133,18 @@ public sealed class ReturnService
             _db.ChangeTracker.Clear();
             throw new ReturnConflictException(CodeBatchExists, "Bu paket zaten kaydedildi.");
         }
+        catch (DbUpdateException e) when (PersonBalance.IsDuplicateBalanceRow(e))
+        {
+            // Satır yokken alacak INSERT ile yazılırken başka yazım aynı müşterinin bakiye satırını açtı: var olan satırın
+            // UpdatedAt jetonu yarışı gibi bütün paket geri alınır, yeniden denenebilir.
+            _db.ChangeTracker.Clear();
+            throw new ReturnConflictException(CodeStale, "Satırlar bu arada değişti; listeyi yenileyip yeniden deneyin.");
+        }
         catch (DbUpdateException e) when (IsExchangeSourceViolation(e))
         {
-            // Kesişen paket aynı satırın notunu önce yazdı: koşullu güncelleme gibi bütün paket geri alınır.
+            // Kesişen paket aynı satırın notunu önce yazdı: koşullu güncelleme gibi bütün paket geri alınır. Savunma dalı:
+            // kesişen paketler müşteri ve kargo kilidinde sıralandığından kaybeden önce order-already-returned ya da
+            // eşzamanlılık hatası alır; bu indeks ihlali yalnız o sıralama bir gün delinirse görülür.
             _db.ChangeTracker.Clear();
             throw new ReturnConflictException(CodeStale, "Satırlar bu arada değişti; listeyi yenileyip yeniden deneyin.");
         }
