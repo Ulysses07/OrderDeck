@@ -37,7 +37,11 @@ else if (p is not null)
                     <td><strong>@Html.Raw(System.Net.WebUtility.HtmlEncode(
                         OrderDeck.LicenseServer.Domain.CustomerHandle.For(r.Platform, r.Username, r.DisplayName)))</strong></td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Platform))</td>
-                    <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.DisplayName ?? "—"))</td>
+                    @* Kanal kimlikli satırda görünen ad da kimlik biçimindeyse basılmaz (CustomerHandle.ReadableName); öbür satırlar aynen. *@
+                    <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(
+                        (OrderDeck.LicenseServer.Domain.CustomerHandle.IsYouTubeChannelId(r.Platform, r.Username)
+                            ? OrderDeck.LicenseServer.Domain.CustomerHandle.ReadableName(r.DisplayName)
+                            : r.DisplayName) ?? "—"))</td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Address ?? "—"))</td>
                     <td>@Html.Raw(System.Net.WebUtility.HtmlEncode(r.Phone ?? "—"))</td>
                     <td class="text-end">@r.TotalAmount.ToString("N2") TL</td>

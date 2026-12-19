@@ -1952,6 +1952,11 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var instagramSame = await AddCustomerAsync(license, instagramSameUsername, shape: c => c.DisplayName = instagramSameUsername);
         var youTubeHandleUsername = $"{prefix}eee";
         var youTubeHandle = await AddCustomerAsync(license, youTubeHandleUsername, YouTube, c => c.DisplayName = formName);
+        // Ordinal ile normalleşmiş sıranın ayrıştığı öbür-platform çifti: '.' (0x2E) '9'dan (0x39) önce gelir; normalleşince
+        // ("…b" ile "…9") sıra tersine dönerdi. İşten önceki sıra (ham kullanıcı adı, Ordinal) korunur.
+        var (dottedUsername, digitUsername) = ($"{prefix}.b", $"{prefix}9");
+        var dotted = await AddCustomerAsync(license, dottedUsername);
+        var digit = await AddCustomerAsync(license, digitUsername);
 
         // Kanal kimlikli, ad soyadsız: ad (görünen ad) tanıtıcının aynısı, yinelenmez.
         var firstHit = new BankCustomerHitDto(first.ToString("N"), firstHandle, null, YouTube);
@@ -1959,9 +1964,12 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var secondHit = new BankCustomerHitDto(second.ToString("N"), secondHandle, fullName, YouTube);
         // Kanal kimlikli, ad soyadı tanıtıcının @'li, büyük harfli, boşluklu hâli: aynı metin, yinelenmez.
         var lastHit = new BankCustomerHitDto(last.ToString("N"), lastHandle, null, YouTube);
-        // Sıra normalleşmiş tanıtıcıya göre (aaa, bbb, ccc, …): @'li handle'lar öbür platformların önüne geçmez.
+        // Sıra Ordinal: öbür platformlar ham kullanıcı adıyla (işten önceki sıra), kanal kimlikli satır @'siz handle'ıyla araya
+        // girer (aaa, bbb, ccc, …): @'li handle'lar öbür platformların önüne geçmez.
         var expected = new[]
         {
+            new BankCustomerHitDto(dotted.ToString("N"), dottedUsername, null, Platform),
+            new BankCustomerHitDto(digit.ToString("N"), digitUsername, null, Platform),
             new BankCustomerHitDto(instagram.ToString("N"), instagramUsername, null, Platform),
             firstHit,
             secondHit,
@@ -1974,7 +1982,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
         var body = await raw.Content.ReadAsStringAsync();
         raw.StatusCode.Should().Be(HttpStatusCode.OK, body);
         JsonSerializer.Deserialize<List<BankCustomerHitDto>>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))
-            .Should().Equal(expected, "handle'ı sorguyla başlayanlar; kanal kimliğine değil normalleşmiş handle'a göre sıralı");
+            .Should().Equal(expected, "handle'ı sorguyla başlayanlar; öbür platformlar ham kullanıcı adıyla, kanal kimlikli satır @'siz handle'ıyla");
         foreach (var channelId in new[] { firstChannel, secondChannel, lastChannel })
             body.Should().NotContain(channelId, "kanal kimliği tele çıkmaz");
 

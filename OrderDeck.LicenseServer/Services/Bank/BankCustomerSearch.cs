@@ -22,8 +22,9 @@ public sealed record BankCustomerHit(Guid Id, string Username, string? Name, str
 /// <see cref="BankTextNormalizer"/>'la (eşleştiricinin normalleştirmesi: Türkçe karakter, büyük/küçük harf, ayraç farkı yok):
 /// sorgunun her parçası tanıtıcıda, ad soyadda ya da görünen adda geçmeli. Kural Türkçe katlama istediği için SQL'de değil
 /// bellekte koşar — <see cref="PaymentMatcher"/> da lisansın müşterilerini böyle okur. Sıra: tanıtıcısı sorguyla başlayanlar,
-/// sonra tanıtıcısında geçenler, sonra adda geçenler; her grupta önce normalleşmiş tanıtıcıya (baştaki <c>@</c> ve harf büyüklüğü
-/// sırayı değiştirmez: <c>@</c>'li handle'lar öbür platformların önüne geçmez), sonra ham tanıtıcıya, platforma ve Id'ye göre.
+/// sonra tanıtıcısında geçenler, sonra adda geçenler. <b>Sıra</b> her grupta Ordinal: kanal kimliği olmayan satırlar ham kullanıcı
+/// adıyla (kendi aralarında bu işten önceki sıra aynen), kanal kimlikli satır kırpılmış, baştaki <c>@</c>'i atılmış handle'ıyla araya
+/// girer (<c>@</c>'li handle'lar öbür platformların önüne geçmez); sonra tanıtıcıya, platforma ve Id'ye göre.
 /// Normalleşmiş sorgu <see cref="MinQueryLength"/> karakterden kısaysa boş.</para>
 /// <para><b>Tanıtıcı</b> gösterilen addır (<see cref="CustomerHandle.For"/>; ortak sözleşme 2026-12-19): kullanıcı adı, YouTube kanal
 /// kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise görünen ad (<c>@handle</c>). Kanal kimliği eşleşmeye ve sıraya parça olarak girmez:
@@ -65,12 +66,14 @@ public static class BankCustomerSearch
             var rowDisplayName = channelId ? CustomerHandle.ReadableName(r.DisplayName) : r.DisplayName;
             var rowFullName = channelId ? CustomerHandle.ReadableName(r.FullName) : r.FullName;
             var handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName, r.FullName);
-            var sortKey = BankTextNormalizer.Tokenize(handle).Joined;
+            // Sıra anahtarı (sınıf özeti, "Sıra"): öbür platformlarda ham kullanıcı adı (işten önceki sıra aynen), kanal kimlikli
+            // satırda @'siz handle.
+            var sortKey = channelId ? Bare(handle) : r.Username;
             // Adsız kanal kimliğinin tanıtıcısı yer tutucudur ("YouTube …XXXX"): yalnız son dört karakteri eşleşir.
             var placeholder = channelId && rowDisplayName is null && rowFullName is null;
             var username = placeholder
                 ? BankTextNormalizer.Tokenize(r.Username[^CustomerHandle.FallbackTailLength..]).Joined
-                : sortKey;
+                : BankTextNormalizer.Tokenize(handle).Joined;
             int rank;
             if (username.StartsWith(query.Joined, StringComparison.Ordinal)) rank = 0;
             else if (query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal))) rank = 1;
