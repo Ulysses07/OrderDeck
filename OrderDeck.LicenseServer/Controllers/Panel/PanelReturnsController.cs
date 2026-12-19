@@ -28,15 +28,21 @@ public sealed class PanelReturnsController : ControllerBase
     /// <summary>Not bu lisansta yok (404).</summary>
     public const string ExchangeNotFoundTitle = "exchange-not-found";
 
+    /// <summary>Paket, müşteri ya da sipariş bu kapsamda yok; sonuçta ayrıca paket bu aktörün değil (404).</summary>
+    public const string ReturnNotFoundTitle = "return-not-found";
+
     private readonly LicenseDbContext _db;
     private readonly ReturnQueries _queries;
     private readonly PendingExchangeService _exchanges;
+    private readonly ReturnService _returns;
 
-    public PanelReturnsController(LicenseDbContext db, ReturnQueries queries, PendingExchangeService exchanges)
+    public PanelReturnsController(
+        LicenseDbContext db, ReturnQueries queries, PendingExchangeService exchanges, ReturnService returns)
     {
         _db = db;
         _queries = queries;
         _exchanges = exchanges;
+        _returns = returns;
     }
 
     /// <summary>
@@ -128,5 +134,59 @@ public sealed class PanelReturnsController : ControllerBase
         {
             return Problem(title: ExchangeNotFoundTitle, statusCode: 404);
         }
+    }
+
+    /// <summary>
+    /// İade paketini tek işlemde kaydeder (<see cref="ReturnService.SaveAsync"/>; iade planı G28–G29) ve kayıt anındaki
+    /// sonucu döner. Sahip ve operatör jetondan (<see cref="TenantClaims"/>) çözülür; fiyat, stok miktarı, istek kimliği
+    /// ve sayım sürümü istemciden alınmaz. Biçim ya da satır tekrarı 400; kapsam dışı müşteri ya da sipariş 404; işlenmiş
+    /// satır, aslı doğrulanamayan yedek, artık uygun olmayan hedef, sürüm çakışması, ürün yapısı meşgul ya da paket
+    /// kimliği zaten kayıtlı 409. Aynı paketin ikinci kaydı her gövdeyle 409'dur: yanıtı kaybolan istemci sonucu
+    /// <see cref="Result"/> ile okur. Diğer SQL hataları gizlenmez.
+    /// </summary>
+    [HttpPost]
+    [PanelAccess(PanelSection.Returns)]
+    public async Task<IActionResult> Save(SaveReturnRequest req, CancellationToken ct)
+    {
+        var licenseId = await PanelLicenseScope.ResolveAsync(_db, User, ct);
+        if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        try
+        {
+            return Ok(await _returns.SaveAsync(
+                licenseId.Value, User.GetTenantCustomerId(), User.GetOperatorId(), req, ct));
+        }
+        catch (InvalidReturnException e)
+        {
+            return Problem(title: e.Code, statusCode: 400);
+        }
+        catch (KeyNotFoundException)
+        {
+            return Problem(title: ReturnNotFoundTitle, statusCode: 404);
+        }
+        catch (ReturnConflictException e)
+        {
+            return Problem(title: e.Code, statusCode: 409);
+        }
+    }
+
+    /// <summary>
+    /// Kaydedilmiş paketin sonucu (<see cref="ReturnService.ResultAsync"/>): kayıt anındaki tutarlar, stok özeti, not
+    /// kimlikleri, sabit metin ve gönderim durumu. Sahip lisansının her paketini, eleman yalnız kendi kaydettiğini okur;
+    /// kaydedilmemiş, başka lisansın ya da başka elemanın paketi 404. Yalnız iade ister, <c>stock</c> aranmaz. Okuma
+    /// hiçbir şey yazmaz ve önbelleğe alınmaz.
+    /// </summary>
+    [HttpGet("{batchId:guid}")]
+    [PanelAccess(PanelSection.Returns)]
+    public async Task<IActionResult> Result(Guid batchId, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        var licenseId = await PanelLicenseScope.ResolveAsync(_db, User, ct);
+        if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        return await _returns.ResultAsync(licenseId.Value, batchId, User.GetOperatorId(), ct) is { } result
+            ? Ok(result)
+            : Problem(title: ReturnNotFoundTitle, statusCode: 404);
     }
 }

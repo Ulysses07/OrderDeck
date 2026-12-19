@@ -189,8 +189,8 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
     /// <summary>
     /// Y06: sahip hesabın bütün lisanslarındaki satırları eski alanlar ve doğru bölüm dizisiyle görür. Kullanılabilir
     /// bölümü olan eleman aynı satır kümesini yalnız <c>id, name, email, lastLoginAt</c> ile görür; başkasının rolü,
-    /// lisansı veya seçimi ham JSON'a hiç girmez. Sıfır, eski null veya yalnız kurulmamış <c>returns</c> seçimiyle
-    /// liste 403'tür. Başka müşterinin satırı hiçbir yanıtta yoktur.
+    /// lisansı veya seçimi ham JSON'a hiç girmez. Yalnız <c>returns</c> seçimi altı iade eylemi kurulduğu
+    /// için (G29) kullanılabilir bölümdür, Ekip'i salt okunur görür. Sıfır veya eski null seçimle liste 403'tür. Başka müşterinin satırı hiçbir yanıtta yoktur.
     /// </summary>
     [Fact]
     public async Task Ekip_HamJsonBaskaUyeninYetkisiniTasimaz()
@@ -243,7 +243,7 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
         (await ListOkAsync(lonelyOwner, withVersion: false)).Should().Be("[]");
 
         // Kullanılabilir bölümü olan eleman: aynı hesabın satırları, yalnız dört alan.
-        foreach (var member in new[] { everything, catalogStock })
+        foreach (var member in new[] { everything, catalogStock, returnsOnly })
         {
             var client = Bearer(await LoginAsync(member));
             var raw = await ListOkAsync(client, withVersion: true);
@@ -262,8 +262,8 @@ public class PanelOperatorsControllerTests : IClassFixture<PanelOperatorsControl
         var foreignRaw = await ListOkAsync(Bearer(await LoginAsync(foreign)), withVersion: true);
         foreach (var member in team) foreignRaw.Should().NotContain(member.Id.ToString());
 
-        // Sıfır, yalnız returns ve eski null maske: 403, gövdede üye bilgisi yok.
-        foreach (var member in new[] { none, returnsOnly, legacyNull })
+        // Sıfır ve eski null maske: 403, gövdede üye bilgisi yok.
+        foreach (var member in new[] { none, legacyNull })
         {
             var (status, body) = await ListAsync(Bearer(await LoginAsync(member)), withVersion: true);
             status.Should().Be(HttpStatusCode.Forbidden, body);

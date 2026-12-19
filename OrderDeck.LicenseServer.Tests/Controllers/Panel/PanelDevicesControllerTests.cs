@@ -241,7 +241,8 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         /// <summary>
         /// Sahip önce güncel panelle kaydolur, sonra aynı cihaz eski sürüme döner: eski kayıt 204 alır ve kurulumun
         /// bağını pasifleştirir. Eski uygulamada çıkış kaydı kaldırmaz (yapay DELETE yok). Aynı cihazda kutucukları
-        /// açık lisansın elemanı başlıksız kaydolunca 409, güncel panelde 0 ve yalnız iade seçimli eleman 403 alır.
+        /// açık lisansın elemanı başlıksız kaydolunca 409, güncel panelde 0 seçimli eleman 403 alır (yalnız iade G29'dan beri
+        /// kullanılabilir bölümdür, kaydolabilir).
         /// Hiçbirinde etkin bağ oluşmaz, reddedilen istek satırlara dokunmaz; sahibin başka cihazındaki bağ kalır.
         /// </summary>
         [Fact]
@@ -254,7 +255,6 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
             // Seçim dizisiyle davet lisansın kutucuklarını açar: elemanın her panel isteği güncel sürüm ister.
             var payments = await InviteAsync(owner, ["payments"]);
             var zero = await InviteAsync(owner, []);
-            var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
 
             var shared = NewInstall();
             var other = NewInstall();
@@ -278,7 +278,7 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
             await ExpectProblemAsync(PostAsync(legacyPanel, shared, Guid.NewGuid()), HttpStatusCode.Conflict,
                 OperatorPanelVersion.ProblemTitle, "başlıksız eleman kaydı, bağlı");
 
-            foreach (var (member, because) in new[] { (zero, "0 seçim"), (returnsOnly, "yalnız 256") })
+            foreach (var (member, because) in new[] { (zero, "0 seçim") })
             {
                 using var current = Client(factory, await LoginAsync(factory, member), currentPanel: true);
                 await ExpectProblemAsync(PostAsync(current, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,
@@ -300,7 +300,7 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         }
 
         /// <summary>
-        /// Sahipten 0'a veya yalnız iadeye geçiş: önceki bağı yeni oturum cihaz kimliği, bağ ve adresle kaldırır (204).
+        /// Sahipten 0'a geçiş (yalnız iade G29'dan beri kayıt hakkı verir): önceki bağı yeni oturum cihaz kimliği, bağ ve adresle kaldırır (204).
         /// Eksik veya yanlış üçlü hiçbir kaydı silmez; kaldırma kayıt ya da liste hakkı vermez. Sonraki izinli eleman
         /// kaydolur; önceki bağla gelen gecikmiş silme yeni bağı etkilemez. Başka hesaba geçişte yalnız tam üçlü
         /// eski kaydı kaldırır; aynı adresin yeni hesaptaki kaydı öncekini pasifleştirir. Sahibin diğer cihazı ve
@@ -308,7 +308,6 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         /// </summary>
         [Theory]
         [InlineData(0)]
-        [InlineData((int)PanelSection.Returns)]
         public async Task CihazBaginiKaldirmak_KayitYetkisiVermez(int mask)
         {
             await using var factory = new DevicesFactory(await sql.CreateDatabaseAsync());

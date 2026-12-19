@@ -551,6 +551,76 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "liste yazmaz");
     }
 
+    /// <summary>
+    /// G29 HTTP biçimi: kayıt gövdesinde eksik paket kimliği, sayı ya da farklı yazımlı tür, tanımsız tür ve satır tekrarı
+    /// işlem açılmadan 400; türler telde yalnız tanımlı adlarıyla metin. Bilinmeyen paketin sonucu 404
+    /// <c>return-not-found</c>. Lisansı olmayan sahip 400 <c>no-active-license</c>. Hiçbiri satır yazmaz. Kilit, yarış
+    /// ve tekillik gerçek SQL Server'da <c>PanelReturnsConcurrencyTests</c>'te.
+    /// </summary>
+    [Fact]
+    public async Task Kaydet_Bicim400_Sonuc404()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var license = NewLicense(customerId, DateTimeOffset.UtcNow.AddDays(-1), sectionsEnabled: false);
+        await ChangeAsync(db => db.Licenses.Add(license));
+        var before = await OrderStateAsync(license.Id);
+        var order = Guid.NewGuid();
+
+        object Body(Guid batchId, params object[] lines) => new
+        {
+            batchId, customerId = Guid.NewGuid(), lines, ourFault = true, shippingFee = (decimal?)null, settingsVersion = 0,
+        };
+        object Line(object kind, Guid? id = null) => new
+        {
+            orderId = id ?? order, version = 1, kind, refundDamaged = (bool?)null, newVariantId = (Guid?)null,
+        };
+
+        var cases = new (string Why, object Body, string? Title)[]
+        {
+            ("boş gövde", new { }, null),
+            ("boş paket kimliği", Body(Guid.Empty, Line("Refund")), "invalid-return"),
+            ("satırsız", Body(Guid.NewGuid()), "invalid-return"),
+            ("sayı tür", Body(Guid.NewGuid(), Line(0)), null),
+            ("küçük harf tür", Body(Guid.NewGuid(), Line("refund")), null),
+            ("tanımsız tür", Body(Guid.NewGuid(), Line("Lost")), null),
+            ("satır tekrarı", Body(Guid.NewGuid(), Line("Refund"), Line("Refund")), "duplicate-line"),
+        };
+        foreach (var (why, body, title) in cases)
+        {
+            using var resp = await owner.PostAsJsonAsync("/api/panel/returns", body);
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"{why}: {raw}");
+            if (title is not null)
+                JsonSerializer.Deserialize<ProblemDetails>(raw, Web)!.Title.Should().Be(title, why);
+        }
+
+        using (var resp = await owner.GetAsync($"/api/panel/returns/{Guid.NewGuid()}"))
+        {
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.NotFound, raw);
+            JsonSerializer.Deserialize<ProblemDetails>(raw, Web)!.Title.Should().Be("return-not-found");
+            resp.Headers.CacheControl?.NoStore.Should().BeTrue();
+        }
+
+        // Lisansı olmayan sahip: kapsam çözülmez.
+        var (lonely, _, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        foreach (var resp in new[]
+                 {
+                     await lonely.PostAsJsonAsync("/api/panel/returns", Body(Guid.NewGuid(), Line("Refund"))),
+                     await lonely.GetAsync($"/api/panel/returns/{Guid.NewGuid()}"),
+                 })
+        {
+            using (resp)
+            {
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, raw);
+                JsonSerializer.Deserialize<ProblemDetails>(raw, Web)!.Title.Should().Be("no-active-license");
+            }
+        }
+
+        (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "biçim reddi yazmaz");
+    }
+
     // ---- HTTP ----
 
     private static Task<HttpResponseMessage> PostSearchAsync(HttpClient client, string query) =>

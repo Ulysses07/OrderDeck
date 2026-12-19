@@ -29,10 +29,11 @@ public sealed record PanelAccess(
     public bool Allows(PanelSection anyOf) => IsOwner || (Sections & anyOf & PanelSection.All) != 0;
 
     /// <summary>
-    /// Sunucuda kullanıma açılmış bölümler. <see cref="PanelSection.Returns"/> saklanır ama iade ekranı ve uçları
-    /// kurulana kadar tek başına hiçbir işlem açmaz.
+    /// Sunucuda kullanıma açılmış bölümler: dokuzu da. <see cref="PanelSection.Returns"/> iade planı G29'da altı iade
+    /// eylemi (arama, seçenekler, not listesi, not kapatma, kayıt ve sonuç) kurulunca katıldı; yalnız iade seçili eleman
+    /// da salt okunur Ekip'i ve cihaz kaydını açar. Elemanların kayıtlı seçimleri değişmez.
     /// </summary>
-    public const PanelSection UsableSections = PanelSection.All & ~PanelSection.Returns;
+    public const PanelSection UsableSections = PanelSection.All;
 
     /// <summary>Sahip her zaman; eleman kullanılabilir bölümlerden en az biri açıksa.</summary>
     public bool HasUsableSection() => IsOwner || (Sections & UsableSections) != 0;

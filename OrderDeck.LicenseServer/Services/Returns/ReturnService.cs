@@ -66,6 +66,9 @@ public sealed class ReturnService
 
     private const string BatchPrimaryKey = "PK_ReturnBatches";
 
+    /// <summary>Kaynak sipariş başına tek değişim notu: kesişen eşzamanlı paketin bilinen benzersizliği.</summary>
+    private const string ExchangeSourceIndex = "IX_PendingExchanges_LicenseId_SourceOrderId";
+
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _customers;
     private readonly ReturnPaymentEvidence _evidence;
@@ -129,6 +132,12 @@ public sealed class ReturnService
         {
             _db.ChangeTracker.Clear();
             throw new ReturnConflictException(CodeBatchExists, "Bu paket zaten kaydedildi.");
+        }
+        catch (DbUpdateException e) when (IsExchangeSourceViolation(e))
+        {
+            // Kesişen paket aynı satırın notunu önce yazdı: koşullu güncelleme gibi bütün paket geri alınır.
+            _db.ChangeTracker.Clear();
+            throw new ReturnConflictException(CodeStale, "Satırlar bu arada değişti; listeyi yenileyip yeniden deneyin.");
         }
         catch
         {
@@ -312,8 +321,49 @@ public sealed class ReturnService
         }
 
         return new ReturnResultDto(
-            batch.Id, totals, summary, notes, batch.MessageText, batch.MessageStatus?.ToString());
+            batch.Id, totals, summary, SortedNotes(notes), batch.MessageText, batch.MessageStatus?.ToString());
     }
+
+    /// <summary>
+    /// Kaydedilmiş paketin sonucu (iade planı G29; yanıtı kaybolan istemci aynı paket kimliğiyle okur). Yalnız paketin
+    /// kayıtta sabitlenen değerleri: tutarlar, stok özeti, bu paketin açtığı notların kimlikleri (kapanmış olsalar da),
+    /// sabit metin ve gönderimin güncel durumu. Açık not listesinden, güncel bakiyeden ya da hareket geçmişinden sonuç
+    /// türetilmez; hiçbir şey yazılmaz. Sonuç aynı lisansın sahibine (<paramref name="operatorId"/> boş) ya da paketi
+    /// kaydeden elemana açıktır; başka elemanın, başka lisansın ya da kaydedilmemiş paket null döner (uçta 404).
+    /// </summary>
+    /// <param name="licenseId">Çağıranın çözdüğü lisans.</param>
+    /// <param name="batchId">İstemcinin paket kimliği.</param>
+    /// <param name="operatorId">İsteyen eleman; sahipte boş.</param>
+    /// <param name="ct">İptal.</param>
+    public async Task<ReturnResultDto?> ResultAsync(
+        Guid licenseId, Guid batchId, Guid? operatorId, CancellationToken ct)
+    {
+        var batch = await _db.ReturnBatches.AsNoTracking()
+            .Where(b => b.LicenseId == licenseId && b.Id == batchId
+                        && (operatorId == null || b.OperatorId == operatorId))
+            .Select(b => new
+            {
+                b.Id, b.Original, b.ReturnFee, b.Credit, b.StockDelta, b.WasteZeroCount, b.WasteMinusOneCount,
+                b.MessageText, b.MessageStatus,
+            })
+            .SingleOrDefaultAsync(ct);
+        if (batch is null) return null;
+
+        var notes = await _db.PendingExchanges.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && p.BatchId == batchId)
+            .Select(p => p.Id)
+            .ToListAsync(ct);
+        return new ReturnResultDto(
+            batch.Id,
+            new ReturnTotals(batch.Original, batch.ReturnFee, batch.Credit),
+            new ReturnStockSummary(batch.StockDelta, batch.WasteZeroCount, batch.WasteMinusOneCount),
+            SortedNotes(notes),
+            batch.MessageText,
+            batch.MessageStatus?.ToString());
+    }
+
+    /// <summary>Not kimlikleri kayıtta ve okumada aynı sırada (.NET GUID sırası): iki yanıt birebir aynıdır.</summary>
+    private static Guid[] SortedNotes(IEnumerable<Guid> ids) => ids.Order().ToArray();
 
     /// <summary>
     /// Değişim satırlarının hedefleri, ürünleriyle (izlenen; not beden ve rengi eksen rolünden okur). S10 kilitleri
@@ -389,4 +439,10 @@ public sealed class ReturnService
     private static bool IsBatchKeyViolation(DbUpdateException e) =>
         e.InnerException is SqlException { Number: 2627 or 2601 } sql
         && sql.Message.Contains(BatchPrimaryKey, StringComparison.Ordinal);
+
+    /// <summary>Aynı kaynak siparişin notunu eşzamanlı başka paket yazdı (kaynak başına tek not). Mal kabulünün
+    /// <c>RequestId</c> indeksi gibi başka benzersizlikler iade tekrarı sayılmaz, gizlenmez.</summary>
+    private static bool IsExchangeSourceViolation(DbUpdateException e) =>
+        e.InnerException is SqlException { Number: 2627 or 2601 } sql
+        && sql.Message.Contains(ExchangeSourceIndex, StringComparison.Ordinal);
 }
