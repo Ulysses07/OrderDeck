@@ -270,6 +270,7 @@ public sealed partial class ReturnRollbackRelationalTests
         Guid[] notes;
         Snapshot reference;
         object request;
+        var receiptId = Guid.NewGuid();
 
         // B: açılış ve iki not.
         await using (var b = await StartAsync("A", connection))
@@ -281,7 +282,9 @@ public sealed partial class ReturnRollbackRelationalTests
             await LicenseCallOnAsync(owner, "validate", seed, CurrentAgent);
             (await EnableOnAsync(connection, seed.License)).Exit.Should().Be(0);
 
-            (product, var source, target) = await SizedProductAsync(connection, seed.License, targetStock: 5);
+            (product, var source, target) = await SizedProductAsync(connection, seed.License);
+            await ReceiveAsync(owner, product, target, receiptId, HttpStatusCode.Created);
+            await CheckSalesPathsAsync(owner, seed, connection);
             customer = Guid.NewGuid();
             await ProjectionAsync(connection, seed.License, customer);
             shipped = await ShipmentAsync(connection, seed.License, customer, ShipmentStatus.Shipped);
@@ -320,6 +323,9 @@ public sealed partial class ReturnRollbackRelationalTests
         {
             await ReadyAsync(a, "B → A");
             using var owner = await OwnerAsync(a, seed);
+            await ReceiveAsync(owner, product, target, receiptId, HttpStatusCode.OK);
+            await CheckSalesPathsAsync(owner, seed, connection);
+            (await SnapshotAsync(connection, seed.License, target)).Target.Should().Be((5, 1));
             await PushAsync(owner, seed, v2: true, Sale(product) with { ProductVariantId = target });
             var afterSale = await SnapshotAsync(connection, seed.License, target);
             afterSale.Target.Should().Be((4, 2), "olağan satış hedefi düşer");
@@ -333,6 +339,9 @@ public sealed partial class ReturnRollbackRelationalTests
         {
             await ReadyAsync(b, "A → B");
             using var owner = await OwnerAsync(b, seed);
+            await ReceiveAsync(owner, product, target, receiptId, HttpStatusCode.OK);
+            (await RequestIdsAsync(connection, seed.License)).Should().Be(1);
+            await CheckSalesPathsAsync(owner, seed, connection);
             await CloseAsync(owner, notes[0], "Dispatched");
             await CloseAsync(owner, notes[1], "Cancelled");
             using (var again = await owner.PostAsJsonAsync("/api/panel/returns", request))
@@ -351,6 +360,72 @@ public sealed partial class ReturnRollbackRelationalTests
     // ================================================================================================================
     // Olaylar
     // ================================================================================================================
+
+    private static async Task ReceiveAsync(HttpClient owner, Guid productId, Guid productVariantId, Guid requestId,
+        HttpStatusCode expected)
+    {
+        using var response = await owner.PostAsJsonAsync("/api/panel/stock/entries",
+            new { productId, productVariantId, quantity = 5, requestId });
+        response.StatusCode.Should().Be(expected, await response.Content.ReadAsStringAsync());
+    }
+
+    private static async Task CheckSalesPathsAsync(HttpClient owner, Seed seed, string connection)
+    {
+        var replicaId = seed.Replica;
+        var product = await ProductAsync(connection, seed.License);
+        var sale = Sale(product);
+        var session = new
+        {
+            id = Guid.NewGuid(), title = "Prova", startedAt = Kit.StartedAt, endedAt = Kit.StartedAt.AddHours(2),
+            platforms = "youtube", release = true, unsentLabelCount = 0,
+        };
+        var shipment = new
+        {
+            id = Guid.NewGuid(), customerId = sale.CustomerId, status = "shipped", cumulativeAmount = Price,
+            createdAt = Kit.StartedAt, shippedAt = Kit.StartedAt.AddHours(3),
+        };
+        var paths = new (string Path, object Body)[]
+        {
+            ("sessions/sync", new { sessions = new[] { session }, replicaId, protocol = 2, seenMode = 0 }),
+            ("orders/sync", new { orders = new[] { sale }, catalogAware = true }),
+            ("shipments/sync", new { shipments = new[] { shipment }, replicaId, protocol = 2, seenMode = 0 }),
+            ("sales/backfill", new
+            {
+                sessions = Array.Empty<object>(), orders = new[] { sale }, shipments = Array.Empty<object>(),
+                catalogAware = true, replicaId, protocol = 2, seenMode = 0,
+            }),
+            ("sales/commands", new
+            {
+                commandId = Guid.NewGuid(), replicaId, protocol = 2, seenMode = 0, kind = "cancel",
+                payload = new { items = new[] { sale.Id }, reason = "customer" },
+                expected = new[] { new { orderId = sale.Id, version = 1 } },
+            }),
+        };
+
+        foreach (var (path, body) in paths)
+        {
+            var url = $"/api/v1/licenses/{seed.License}/{path}";
+            using var old = await OrderReturnsClientGateTests.SendAsync(owner, url, body, OldAgent);
+            old.StatusCode.Should().Be(HttpStatusCode.Conflict, path);
+            (await Kit.ProblemAsync(old)).GetProperty("title").GetString().Should().Be("client-update-required", path);
+
+            using var current = await OrderReturnsClientGateTests.SendAsync(owner, url, body, CurrentAgent);
+            if (path == "sales/commands")
+            {
+                current.StatusCode.Should().Be(HttpStatusCode.Conflict, path);
+                (await Kit.ProblemAsync(current)).GetProperty("title").GetString().Should().Be("mode-off");
+            }
+            else
+                current.StatusCode.Should().Be(HttpStatusCode.OK, $"{path} {await current.Content.ReadAsStringAsync()}");
+        }
+        await using var db = StockFixDatabase.Open(connection);
+        var savedSession = await db.StreamSessions.SingleAsync(s => s.Id == session.id);
+        savedSession.EndedAt.Should().NotBeNull();
+        savedSession.ReleasedAt.Should().NotBeNull();
+        (await db.Shipments.SingleAsync(s => s.Id == shipment.id)).Status.Should().Be(ShipmentStatus.Shipped);
+        (await db.Orders.SingleAsync(o => o.Id == sale.Id)).OriginReplicaId.Should().Be(replicaId);
+        (await MovementsOfAsync(connection, sale.Id)).Should().Equal((-1, StockMovementReason.Sale));
+    }
 
     /// <summary>Aynı durumu v2 ve v1 biçiminde ikişer kez gönderir; her gönderimden sonra çift aynı kalır.</summary>
     private async Task TwiceBothAsync(
@@ -509,7 +584,7 @@ public sealed partial class ReturnRollbackRelationalTests
 
     /// <summary>"Beden" eksenli ürün, M (kaynak) ve L (hedef) varyantı; hedefte mal kabulüyle stok.</summary>
     private static async Task<(Guid Product, Guid Source, Guid Target)> SizedProductAsync(
-        string connection, Guid license, int targetStock)
+        string connection, Guid license)
     {
         var product = await ProductAsync(connection, license);
         var (source, target) = (Guid.NewGuid(), Guid.NewGuid());
@@ -523,11 +598,6 @@ public sealed partial class ReturnRollbackRelationalTests
                 Id = id, LicenseId = license, ProductId = product, Axis1Value = size,
                 Barcode = Guid.NewGuid().ToString("N"), CreatedAt = Kit.StartedAt, UpdatedAt = Kit.StartedAt,
             });
-        db.StockMovements.Add(new StockMovement
-        {
-            Id = Guid.NewGuid(), LicenseId = license, ProductId = product, ProductVariantId = target,
-            Quantity = targetStock, Reason = StockMovementReason.Entry, OccurredAt = Kit.StartedAt, CreatedAt = Kit.StartedAt,
-        });
         await db.SaveChangesAsync();
         return (product, source, target);
     }

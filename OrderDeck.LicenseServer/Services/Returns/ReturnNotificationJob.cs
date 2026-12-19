@@ -217,8 +217,10 @@ public sealed class ReturnNotificationJob
         WhatsAppMessagingService.SendOutcome outcome;
         try
         {
+            // Katalog çağrısı ve sahiplik geçişi sırasında izin, asıl kayıt veya telefon değişebilir.
             outcome = await _messaging.SendTemplateAsync(
-                licenseId, delivery.Phone, delivery.Template, Origin, delivery.Sender, CancellationToken.None);
+                licenseId, delivery.Recipient.Phone, delivery.Template, Origin, delivery.Sender, CancellationToken.None,
+                async () => await RecipientAsync(started, CancellationToken.None) == delivery.Recipient);
         }
         catch (Exception ex)
         {
@@ -277,8 +279,8 @@ public sealed class ReturnNotificationJob
         if (waba is null || waba.WabaId != wabaId)
             return (null, "line-changed");
 
-        var phone = await RecipientAsync(batch, ct);
-        if (phone is null)
+        var recipient = await RecipientAsync(batch, ct);
+        if (recipient is null)
             return (null, "customer");
 
         // Meta'da onaylı: ad, dil, gövde ve parametre sayısı sahip onaylı metinle aynı.
@@ -296,7 +298,7 @@ public sealed class ReturnNotificationJob
             return (null, "template");
 
         return (new Delivery(
-            phone, new WhatsAppTemplate(name, language, parameters), new ReturnSender(accountId, wabaId, phoneNumberId)),
+            recipient, new WhatsAppTemplate(name, language, parameters), new ReturnSender(accountId, wabaId, phoneNumberId)),
             "");
     }
 
@@ -304,15 +306,16 @@ public sealed class ReturnNotificationJob
     /// Paketin müşterisi asıl kayda çözülür (sonradan birleşmiş olabilir). Silinmiş (KVKK) ya da WhatsApp izni kapalı
     /// müşteriye ve geçerli TR cep numarası olmayan telefona gönderilmez. Dönen telefon wa_id biçimindedir.
     /// </summary>
-    private async Task<string?> RecipientAsync(ReturnBatch batch, CancellationToken ct)
+    private async Task<Recipient?> RecipientAsync(ReturnBatch batch, CancellationToken ct)
     {
         var canonical = await _customers.CanonicalOfAsync(batch.LicenseId, batch.WpfCustomerId, ct);
         var customer = await _db.WpfCustomerProjections.AsNoTracking()
-            .Where(p => p.LicenseId == batch.LicenseId && p.Id == canonical)
+            .Where(p => p.LicenseId == batch.LicenseId && p.Id == canonical && p.MergedIntoId == null)
             .Select(p => new { p.Phone, p.WhatsAppConsent, p.PurgedAt })
             .SingleOrDefaultAsync(ct);
         return customer is { PurgedAt: null, WhatsAppConsent: true }
-            ? LabelRuleApplier.ToConversationPhone(customer.Phone)
+               && LabelRuleApplier.ToConversationPhone(customer.Phone) is { Length: > 0 } phone
+            ? new Recipient(canonical, phone)
             : null;
     }
 
@@ -366,13 +369,13 @@ public sealed class ReturnNotificationJob
     }
 
     /// <summary>
-    /// Sonucu bilinmeyen ret: taşıma hatası ya da gövdesiz 5xx yanıtı (istek Meta'ya ulaşmış olabilir). Meta'nın hata
+    /// Mesaj kimliği eksik başarı, taşıma hatası ve gövdesiz 5xx yanıtında sonuç belirsizdir. Meta'nın hata
     /// gövdesi taşıyan yanıtı kesin rettir; 5xx durumla gelen geçici Meta hatası da (ör. hizmet kullanılamıyor) böyle
     /// sayılır, çünkü <see cref="WhatsAppMessagingService.SendOutcome"/> HTTP durumunu taşımaz. İki hâlde de kendiliğinden
     /// yeniden gönderim yoktur; yalnız gösterilen durum (<c>CopyOnly</c> ya da <c>Unknown</c>) farklıdır.
     /// </summary>
     private static bool IsUncertain(WhatsAppMessagingService.SendOutcome outcome) =>
-        outcome.ErrorCode == NetworkError
+        outcome.ErrorCode is NetworkError or WhatsAppSendResult.Unconfirmed
         || (int.TryParse(outcome.ErrorCode, NumberStyles.None, CultureInfo.InvariantCulture, out var http)
             && http is >= 500 and <= 599);
 
@@ -386,5 +389,6 @@ public sealed class ReturnNotificationJob
         return text;
     }
 
-    private sealed record Delivery(string Phone, WhatsAppTemplate Template, ReturnSender Sender);
+    private sealed record Recipient(Guid Customer, string Phone);
+    private sealed record Delivery(Recipient Recipient, WhatsAppTemplate Template, ReturnSender Sender);
 }

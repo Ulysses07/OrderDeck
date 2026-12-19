@@ -78,7 +78,7 @@ public sealed class ReturnQueries
     public async Task<IReadOnlyList<ReturnCustomerDto>> SearchCustomersAsync(
         Guid licenseId, string? query, CancellationToken ct)
     {
-        var term = query?.Trim() ?? "";
+        var term = query?.Trim().TrimStart('@').TrimStart() ?? "";
         if (term.Length < MinQueryLength) return [];
 
         // Siparişten: satırın müşteri kimliği birleşmiş bir kopyanınki olabilir; en son güncellenen müşteriler önce.
@@ -96,7 +96,8 @@ public sealed class ReturnQueries
         var phone = PhoneNormalizer.TryNormalize(term, out var normalized) ? normalized : null;
         var fromCustomers = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId
-                && ((p.FullName != null && p.FullName.Contains(term)) || (phone != null && p.Phone == phone)))
+                && (p.Username.Contains(term) || (p.DisplayName != null && p.DisplayName.Contains(term))
+                    || (p.FullName != null && p.FullName.Contains(term)) || (phone != null && p.Phone == phone)))
             .OrderByDescending(p => p.UpdatedAt)
             .Take(CandidateWindow)
             .Select(p => p.Id)
@@ -113,14 +114,11 @@ public sealed class ReturnQueries
         var canonical = (await _resolver.CanonicalOfAsync(licenseId, candidates, ct)).Values.Distinct().ToList();
         var rows = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && canonical.Contains(p.Id) && p.PurgedAt == null)
-            .Select(p => new { p.Id, p.FullName, p.DisplayName, p.Username })
+            .Select(p => new { p.Id, p.Platform, p.FullName, p.DisplayName, p.Username })
             .ToListAsync(ct);
 
         return rows
-            .Select(r => new ReturnCustomerDto(
-                r.Id,
-                FirstFilled(r.FullName, r.DisplayName) ?? r.Username,
-                string.IsNullOrWhiteSpace(r.Username) ? null : r.Username))
+            .Select(r => Customer(r.Id, r.Platform, r.Username, r.DisplayName, r.FullName))
             .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(c => c.CustomerId)
             .Take(MaxCustomers)
@@ -142,6 +140,10 @@ public sealed class ReturnQueries
         var settings = await LicenseShippingSettingsStore.ReadAsync(_db, licenseId, ct);
 
         var canonical = await _resolver.CanonicalOfAsync(licenseId, customerId, ct);
+        if (!await _db.WpfCustomerProjections.AsNoTracking()
+                .AnyAsync(p => p.LicenseId == licenseId && p.Id == canonical && p.PurgedAt == null, ct))
+            return new ReturnOptionsDto(settings.Fee, settings.Version, []);
+
         var person = (await _resolver.CopiesOfAsync(licenseId, [canonical], ct))
             .Prepend(canonical)
             .Select(id => id.ToString("N"))
@@ -236,21 +238,23 @@ public sealed class ReturnQueries
         var sourceIds = rows.Select(r => r.SourceOrderId).ToList();
         var sources = await _db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && sourceIds.Contains(o.Id))
-            .Select(o => new { o.Id, o.Code, o.DisplayName, o.Username })
+            .Select(o => new { o.Id, o.Code, o.Platform, o.DisplayName, o.Username })
             .ToDictionaryAsync(o => o.Id, ct);
         var canonicalOf = await _resolver.CanonicalOfAsync(licenseId, rows.Select(r => r.WpfCustomerId), ct);
         var canonicalIds = canonicalOf.Values.Distinct().ToList();
         var names = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && canonicalIds.Contains(p.Id))
-            .Select(p => new { p.Id, p.FullName, p.DisplayName, p.Username })
-            .ToDictionaryAsync(p => p.Id, p => FirstFilled(p.FullName, p.DisplayName, p.Username), ct);
+            .Select(p => new { p.Id, p.Platform, p.FullName, p.DisplayName, p.Username, p.PurgedAt })
+            .ToDictionaryAsync(p => p.Id, p => p.PurgedAt is not null ? "Silinmiş müşteri"
+                : Filled(Customer(p.Id, p.Platform, p.Username, p.DisplayName, p.FullName).Name), ct);
 
         var items = rows
             .Select(r =>
             {
                 var customer = canonicalOf[r.WpfCustomerId];
                 var source = sources.GetValueOrDefault(r.SourceOrderId);
-                var name = names.GetValueOrDefault(customer) ?? FirstFilled(source?.DisplayName, source?.Username) ?? "";
+                var name = names.GetValueOrDefault(customer)
+                    ?? Customer(customer, source?.Platform, source?.Username, source?.DisplayName, null).Name;
                 return new PendingExchangeDto(
                     r.Id, customer, name, source?.Code ?? "", r.ProductVariantId, r.Size, r.Color, r.CreatedAt);
             })
@@ -426,6 +430,28 @@ public sealed class ReturnQueries
             if (role == AxisRole.Viewer) size = value;
             else if (role == AxisRole.Seller) color = value;
         }
+    }
+
+    // Kimlik eşleştirmesi için username korunur. Kanal kimliğini görünen ad
+    // veya ad soyad üzerinden de ekrana taşımayalım.
+    private static ReturnCustomerDto Customer(
+        Guid id, string? platform, string? username, string? displayName, string? fullName)
+    {
+        static bool Channel(string? value) => value?.Trim() is { Length: 24 } text
+            && text.StartsWith("UC", StringComparison.Ordinal)
+            && text.AsSpan(2).IndexOfAnyExcept("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") < 0;
+
+        var user = Filled(username);
+        if (Channel(user) && (string.IsNullOrWhiteSpace(platform)
+                             || string.Equals(platform.Trim(), "youtube", StringComparison.OrdinalIgnoreCase)))
+        {
+            var full = Channel(fullName) ? null : Filled(fullName);
+            var display = Channel(displayName) ? null : Filled(displayName);
+            var handle = display ?? full ?? "YouTube …" + user!.Trim()[^4..];
+            return new ReturnCustomerDto(id, full ?? handle, user, handle);
+        }
+
+        return new ReturnCustomerDto(id, FirstFilled(fullName, displayName, user) ?? "", user);
     }
 
     private static string? Filled(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;

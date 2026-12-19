@@ -509,13 +509,16 @@ public sealed class LabelRepository
     }
 
     /// <summary>
-    /// v2 gönderiminin kuyruğu (spec 2026-10-13 §4.2, §5.2): <see cref="GetUnsynced"/>'in sırası ve süzgeci, ek olarak
-    /// 048 alanları, yedek ebeveyni, kargo bağı ve <c>ServerVersion</c> (<c>baseVersion</c>). <see cref="Label"/>
+    /// v2 gönderiminin kuyruğu (spec 2026-10-13 §4.2, §5.2): <see cref="GetUnsynced"/> sırasını kullanır. İptalden önceki sevkin
+    /// onayı bekleniyorsa iptali şimdilik atlar. Ayrıca 048 alanlarını, yedek ebeveynini, kargo bağını
+    /// ve <c>ServerVersion</c> (<c>baseVersion</c>) değerini taşır. <see cref="Label"/>
     /// yerine ayrı satır tipi: bu alanlar yalnız gönderimin girdisi.
     /// </summary>
     public IReadOnlyList<LabelPushRow> GetUnsyncedForPush(int limit)
     {
         using var conn = _factory.Open();
+        // Çevrimdışı sevkten sonra gelen iptal, sevkin kendi revizyonu
+        // onaylanana kadar kuyrukta kalır. Diğer etiketler ilerleyebilir.
         return conn.Query<PushRow>(
                 @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                          Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
@@ -523,6 +526,11 @@ public sealed class LabelRepository
                          PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision
                   FROM Label
                   WHERE SyncedAt IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM Shipment s
+                        WHERE Label.CancelledAt IS NOT NULL AND s.Id = Label.ShipmentId
+                          AND s.Status = 'Shipped' AND s.SyncedAt IS NULL
+                          AND (s.ShippedAt IS NULL OR s.ShippedAt <= Label.CancelledAt))
                   ORDER BY AddedAt
                   LIMIT @limit",
                 new { limit })
@@ -934,12 +942,32 @@ public sealed class LabelRepository
     {
         if (labelIds.Count == 0) return false;
         using var conn = _factory.Open();
-        return conn.ExecuteScalar<long>(
+        return AnyShipped(conn, labelIds, null);
+    }
+
+    private static bool AnyShipped(IDbConnection conn, IReadOnlyCollection<string> ids, IDbTransaction? tx) =>
+        conn.ExecuteScalar<long>(
             @"SELECT EXISTS (
                 SELECT 1 FROM Label l
                 JOIN Shipment s ON s.Id = l.ShipmentId
                 WHERE l.Id IN @ids AND s.Status = 'Shipped')",
-            new { ids = labelIds.Distinct().ToArray() }) == 1;
+            new { ids }, tx) == 1;
+
+    // İlk kontrol ve bekleyen komutlara aynı seçim kimliğini koyma tek işlemdir.
+    // Başarı yanıtı daha önce işlendiyse güncel aynayı burada görürüz.
+    public bool CheckShippedOrWatch(IReadOnlyCollection<string> ids, IReadOnlyCollection<string> pending)
+    {
+        if (pending.Count == 0) return AnyShipped(ids);
+        using var write = DbWrite.Begin(_factory);
+        if (AnyShipped(write.Connection, ids, write.Transaction)) return true;
+        write.Connection.Execute(
+            @"UPDATE PendingSalesCommand
+              SET PayloadJson = json_set(PayloadJson, '$.shipmentNotice', @selection)
+              WHERE Kind = 'cancel' AND json_valid(PayloadJson) AND CommandId IN
+                (SELECT CommandId FROM PendingSalesCommandLabel WHERE LabelId IN @pending)",
+            new { pending, selection = System.Guid.NewGuid().ToString("N") }, write.Transaction);
+        write.Commit();
+        return false;
     }
 
     /// <summary>

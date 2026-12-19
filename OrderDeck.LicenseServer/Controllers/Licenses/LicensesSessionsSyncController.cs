@@ -905,6 +905,20 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             // Koruma eşzamanlılık belirteçleridir: arada değişen dosya (Shipment.Version) ya da sipariş (Order.SyncVersion)
             // kaydetmeyi 409 sync-conflict'e çevirir, istemcinin yeniden gönderimi işlemi baştan dener.
             await Services.Stock.StockCancellationPolicy.ApplyAsync(_db, licenseId, cancellations, ct);
+            // Kilit altında korunan Shipped bağı için yalnız çelişen birimi reddet.
+            // Güncel satır, kabul edilen iptali de içerecek.
+            foreach (var evidence in cancellations)
+            {
+                var order = evidence.Order;
+                if (!merges.TryGetValue(order.Id, out var merge) || merge.Merged.ShipmentId == order.ShipmentId)
+                    continue;
+                merges[order.Id] = merge with
+                {
+                    Merged = merge.Merged with { ShipmentId = order.ShipmentId },
+                    ChangedUnits = merge.ChangedUnits.Where(u => u != OrderUnit.Shipment).ToList(),
+                    Ignored = [.. merge.Ignored, new IgnoredOrderUnit(OrderUnit.Shipment, OrderUnitMerge.ReasonShipmentShipped)],
+                };
+            }
             if (req.CatalogAware)
             {
                 var (filled, batch) = await new BackupProductLink(_db).PrepareAsync(
@@ -950,7 +964,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         if (k5Rejected > 0 || k6Rejected > 0 || k5ExceptionAccepted > 0)
             _log.LogInformation(
                 "orders/sync: devredilmiş oturumda {K5Rejected} satır reddedildi (K5), kargolanmış dosyada {K6Rejected} "
-                + "fiyat reddedildi (K6), K5 istisnasıyla {K5Exception} satırda birim alındı (license={LicenseId}, "
+                + "birim reddedildi (K6), K5 istisnasıyla {K5Exception} satırda birim alındı (license={LicenseId}, "
                 + "protocol={Protocol})",
                 k5Rejected, k6Rejected, k5ExceptionAccepted, licenseId, envelope.Protocol);
         var returnedRejected = merges.Values.Count(m => m.Ignored.Any(i => i.Reason == OrderUnitMerge.ReasonOrderReturned));

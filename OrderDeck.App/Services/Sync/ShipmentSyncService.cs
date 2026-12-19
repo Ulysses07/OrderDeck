@@ -103,9 +103,19 @@ public sealed class ShipmentSyncService
 
     // ─── Push (outbox) ────────────────────────────────────────────────
 
-    private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct)
+    // Açılış ve kapanış normalde önce etiketleri boşaltır. Sevkten sonra
+    // iptal edilen satırların beklediği dosyaları öne al.
+    internal async Task<int> PushBeforeCancellationsAsync(CancellationToken ct)
     {
-        var batch = _shipments.GetUnsynced(PushBatchSize);
+        if (_salesState?.GetMode() == 1) return 0;
+        var batch = _shipments.GetUnsynced(PushBatchSize, beforeCancellation: true);
+        if (batch.Count == 0 || await ResolveLicenseIdAsync(ct) is not { } license) return 0;
+        return await PushOutboxAsync(license, ct, batch).ConfigureAwait(false);
+    }
+
+    private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct, IReadOnlyList<Shipment>? selected = null)
+    {
+        var batch = selected ?? _shipments.GetUnsynced(PushBatchSize);
         if (batch.Count == 0)
         {
             _tracker?.MarkPushOk(PushStatusName, DateTimeOffset.UtcNow);   // I-3: gönderecek bir şey yok

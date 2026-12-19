@@ -111,10 +111,14 @@ public sealed class ReturnService
             : null;
         try
         {
-            var result = await StageAsync(licenseId, ownerId, operatorId, request, lines, ct);
+            var staged = await StageAsync(licenseId, ownerId, operatorId, request, lines, ct);
             await _db.SaveChangesAsync(ct);
-            if (transaction is not null) await transaction.CommitAsync(ct);
-            return result;
+            if (transaction is not null)
+            {
+                await VerifyAsync(staged, ct);
+                await transaction.CommitAsync(ct);
+            }
+            return staged.Result;
         }
         catch (SalesCommandRejection rejection)
         {
@@ -155,8 +159,35 @@ public sealed class ReturnService
         }
     }
 
+    private sealed record Staged(ReturnResultDto Result, ReturnBatch Batch, List<Order> Rows,
+        IReadOnlyDictionary<Guid, ReturnPayment> Payments, ReturnBalanceWriter.Card Card);
+
+    // Müşteri birleştirme ve banka geri alımı sipariş sürümünü artırmadan da
+    // gerçekleşebilir. Kendi yazımlarımızdan sonra son doğrulamayı kilitli yap.
+    private async Task VerifyAsync(Staged staged, CancellationToken ct)
+    {
+        var batch = staged.Batch;
+        var license = batch.LicenseId;
+        if (!await _db.WpfCustomerProjections.WithRepeatableRead().AsNoTracking()
+                .AnyAsync(p => p.LicenseId == license && p.Id == batch.WpfCustomerId
+                    && p.MergedIntoId == null && p.PurgedAt == null, ct))
+            throw new DbUpdateConcurrencyException();
+
+        var ids = staged.Rows.Select(o => o.Id).ToList();
+        var owners = await _db.Orders.AsNoTracking().Where(o => o.LicenseId == license && ids.Contains(o.Id))
+            .ToDictionaryAsync(o => o.Id, o => o.CustomerId, ct);
+        if (staged.Rows.Any(o => owners.GetValueOrDefault(o.Id) != o.CustomerId))
+            throw new DbUpdateConcurrencyException();
+
+        var payments = await _evidence.ReadAsync(license, staged.Rows, ct, hold: true);
+        if (staged.Rows.Any(o => payments[o.Id] != staged.Payments[o.Id]))
+            throw new DbUpdateConcurrencyException();
+
+        await _balance.VerifyAsync(batch, staged.Card, ct);
+    }
+
     /// <summary>Kaydetmeden önceki bütün okuma, kilit ve hazırlık; yalnız izleyiciye yazar.</summary>
-    private async Task<ReturnResultDto> StageAsync(
+    private async Task<Staged> StageAsync(
         Guid licenseId, Guid ownerId, Guid? operatorId, SaveReturnRequest request,
         IReadOnlyList<ReturnLineRequest> lines, CancellationToken ct)
     {
@@ -296,14 +327,14 @@ public sealed class ReturnService
         batch.WasteMinusOneCount = summary.WasteMinusOneCount;
 
         // 8. Tek alacak (G24) ve değişim notları (G25).
-        var cardBalance = await _balance.StageAsync(batch, ownerId, totals, ct);
+        var card = await _balance.StageCardAsync(batch, ownerId, totals, ct);
         var notes = lines
             .Where(l => l.Kind == ReturnKind.Exchange)
             .Select(l => _exchanges.Create(batch, orders[l.OrderId], targets[l.OrderId]).Id)
             .ToArray();
 
         // 9. Mesaj kayıt anında sabitlenir (G09); iptal nedeniyle alacaksız teslimde niyet yok.
-        var draft = ReturnMessage.Build(priced, totals, cardBalance);
+        var draft = ReturnMessage.Build(priced, totals, card.Amount);
         if (draft is not null)
         {
             batch.MessageText = draft.Text;
@@ -329,8 +360,9 @@ public sealed class ReturnService
             }
         }
 
-        return new ReturnResultDto(
+        var result = new ReturnResultDto(
             batch.Id, totals, summary, SortedNotes(notes), batch.MessageText, batch.MessageStatus?.ToString());
+        return new Staged(result, batch, rows, payments, card);
     }
 
     /// <summary>

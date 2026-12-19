@@ -446,6 +446,9 @@ public sealed class SalesCommandClient
             case SalesCommandProblemCodes.HandingOver:
                 return Outcome(SalesCommandStatus.HandingOver, intent,
                     SalesCommandMessages.HandingOver(problem.Machine, problem.UnsentLabelCount), rows, problem: problem);
+            case SalesCommandProblemCodes.OrderReturned:
+                ApplyRows(rows, null, problem.Current, problem.CurrentShipments, intent, licenseId);
+                return Outcome(SalesCommandStatus.Invalid, intent, SalesCommandMessages.OrderReturned, rows, problem: problem);
             case SalesCommandProblemCodes.ShipmentShipped:
                 ApplyRows(rows, null, problem.Current, problem.CurrentShipments, intent, licenseId);
                 return Outcome(SalesCommandStatus.ShipmentShipped, intent,

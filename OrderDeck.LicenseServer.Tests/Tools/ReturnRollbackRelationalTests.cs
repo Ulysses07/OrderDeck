@@ -135,6 +135,14 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
         (await DeviceRowAsync(late, lateDevice)).OrderReturnsVersionAt
             .Should().BeNull("daha yeni sürümsüz bildirim satır sürümünü ilerletti; geciken yazım kanıtı canlandıramaz");
         await RefusedAsync(late, "geciken eski yazım");
+
+        await LicenseCallAsync(late, "validate", lateKey, lateDevice, CurrentAgent);
+        _factory.VersionWrite.Arm(() => LicenseCallAsync(late, "validate", lateKey, lateDevice, null), clearing: true);
+        await LicenseCallAsync(late, "validate", lateKey, lateDevice, CurrentAgent);
+        _factory.VersionWrite.Fired.Should().BeTrue();
+        (await DeviceRowAsync(late, lateDevice)).OrderReturnsVersionAt.Should().BeNull(
+            "ilk temizleme sırasında daha yeni bildirim tamamlandı");
+        await RefusedAsync(late, "geciken ilk temizleme");
     }
 
     /// <summary>
@@ -627,8 +635,11 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
 
         public bool Fired { get; private set; }
 
-        public void Arm(Func<Task> before)
+        private bool _clearing;
+
+        public void Arm(Func<Task> before, bool clearing = false)
         {
+            _clearing = clearing;
             Fired = false;
             Volatile.Write(ref _before, before);
         }
@@ -638,7 +649,7 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
         {
             if (eventData.Context is { } context
                 && context.ChangeTracker.Entries<Activation>().Any(e =>
-                    e.State == EntityState.Modified && e.Entity.OrderReturnsVersionAt is not null)
+                    e.State == EntityState.Modified && (e.Entity.OrderReturnsVersionAt is null) == _clearing)
                 && Interlocked.Exchange(ref _before, null) is { } before)
             {
                 Fired = true;

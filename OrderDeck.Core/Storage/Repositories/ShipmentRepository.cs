@@ -151,16 +151,19 @@ public sealed class ShipmentRepository
     /// PR-D outbox query: henüz LicenseServer'a push edilmemiş Shipment'lar.
     /// Sync service tick'inde batch alıp push'lar, dönerse MarkSynced.
     /// </summary>
-    public IReadOnlyList<Shipment> GetUnsynced(int limit = 50)
+    public IReadOnlyList<Shipment> GetUnsynced(int limit = 50, bool beforeCancellation = false)
     {
         using var conn = _factory.Open();
         var rows = conn.Query<Row>(
             @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
-              FROM Shipment
+              FROM Shipment s
               WHERE SyncedAt IS NULL
+                AND (@beforeCancellation = 0 OR (s.Status = 'Shipped' AND EXISTS (
+                    SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
+                      AND l.CancelledAt IS NOT NULL AND (s.ShippedAt IS NULL OR s.ShippedAt <= l.CancelledAt))))
               ORDER BY CreatedAt
               LIMIT @limit",
-            new { limit }).ToList();
+            new { limit, beforeCancellation }).ToList();
         return rows.Select(Map).ToList();
     }
 

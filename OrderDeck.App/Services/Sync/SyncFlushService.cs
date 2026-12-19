@@ -98,6 +98,7 @@ public sealed class SyncFlushService
                 return r.Sent + r.Dropped;
             })),
             new("müşteri", ct => customers.SyncOnceAsync(ct), CustomerShare),
+            new("iptalden önceki sevk", Drain(shipments.PushBeforeCancellationsAsync)),
             new("oturum ve etiket", Drain(async ct =>
             {
                 var r = await sessionsAndOrders.SyncOnceAsync(ct).ConfigureAwait(false);

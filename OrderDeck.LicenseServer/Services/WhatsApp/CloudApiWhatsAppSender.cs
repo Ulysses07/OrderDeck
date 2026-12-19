@@ -92,43 +92,52 @@ public sealed class CloudApiWhatsAppSender : IWhatsAppSender
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "WhatsApp send network error → {To}", ctx.PhoneNumberId);
+            _log.LogWarning("WhatsApp send network error ({Type})", ex.GetType().Name);
             return WhatsAppSendResult.Failure("network", ex.Message);
         }
 
+        using var response = resp;
         var body = await resp.Content.ReadAsStringAsync(ct);
+        WhatsAppSendResult Unparsed() => resp.IsSuccessStatusCode
+            ? WhatsAppSendResult.Failure(WhatsAppSendResult.Unconfirmed, null)
+            : WhatsAppSendResult.Failure(((int)resp.StatusCode).ToString(), body);
         try
         {
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
 
+            if (root.ValueKind != JsonValueKind.Object) return Unparsed();
             if (resp.IsSuccessStatusCode &&
                 root.TryGetProperty("messages", out var msgs) &&
                 msgs.ValueKind == JsonValueKind.Array && msgs.GetArrayLength() > 0 &&
-                msgs[0].TryGetProperty("id", out var idEl))
+                msgs[0].ValueKind == JsonValueKind.Object &&
+                msgs[0].TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(idEl.GetString()))
             {
-                return WhatsAppSendResult.Success(idEl.GetString() ?? "");
+                return WhatsAppSendResult.Success(idEl.GetString()!);
             }
 
             // Hata gövdesi: { "error": { "message", "code", "error_data": { "details" } } }
-            if (root.TryGetProperty("error", out var err))
+            if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object)
             {
-                var code = err.TryGetProperty("code", out var c) ? c.ToString() : null;
-                var msg = err.TryGetProperty("message", out var m) ? m.GetString() : null;
-                if (err.TryGetProperty("error_data", out var ed) &&
-                    ed.TryGetProperty("details", out var det))
+                var code = err.TryGetProperty("code", out var c) && int.TryParse(c.ToString(), out var number)
+                    ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+                if (code is null) return Unparsed();
+                var msg = err.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+                if (err.TryGetProperty("error_data", out var ed) && ed.ValueKind == JsonValueKind.Object &&
+                    ed.TryGetProperty("details", out var det) && det.ValueKind == JsonValueKind.String)
                 {
                     msg = $"{msg} — {det.GetString()}";
                 }
-                _log.LogWarning("WhatsApp send failed ({Code}): {Msg}", code, msg);
+                _log.LogWarning("WhatsApp send failed ({Code}, HTTP {Status})", code, (int)resp.StatusCode);
                 return WhatsAppSendResult.Failure(code, msg);
             }
 
-            return WhatsAppSendResult.Failure(((int)resp.StatusCode).ToString(), body);
+            return Unparsed();
         }
         catch (JsonException)
         {
-            return WhatsAppSendResult.Failure(((int)resp.StatusCode).ToString(), body);
+            return Unparsed();
         }
     }
 

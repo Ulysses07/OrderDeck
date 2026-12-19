@@ -250,7 +250,8 @@ public sealed class PendingSalesCommandSender
             switch (disposition)
             {
                 case Disposition.Done:
-                    _repo.Delete(row.CommandId);
+                    _repo.Delete(row.CommandId, intent.Kind == SalesCommandKinds.Cancel, out var notifyShipped);
+                    if (notifyShipped) warnings.Add(ShippedCancelNotice.Text);
                     changed.UnionWith(row.LabelIds);
                     if (intent.Kind == SalesCommandKinds.MarkPrinted && outcome.Result is { } result)
                     {

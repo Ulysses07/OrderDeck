@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FluentAssertions;
+using OrderDeck.App.Services.Sales;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Storage.Repositories;
@@ -39,6 +40,39 @@ public sealed class PendingSalesCommandSenderTests : IDisposable
 
     private long ConflictRows(string kind) =>
         _bed.Scalar<long>("SELECT COUNT(*) FROM SalesConflictLog WHERE Kind = @kind", new { kind });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BekleyenIptal_SevkUyarisiBirKez(bool known)
+    {
+        _bed.ModeOn();
+        var (_, customer, labels) = _bed.OwnResidual();
+        var file = Guid.NewGuid();
+        _bed.Server.SeedShipment(new FakeSalesServer.ShipmentBody(file, customer, known ? "shipped" : "held",
+            100m, T0, T0.AddHours(2), known ? T0.AddHours(3) : null));
+        _bed.Server.MutateOrder(Guid.Parse(labels[0]), o => o with { ShipmentId = file });
+        await _bed.PullAsync();
+        if (!known) _bed.Server.MutateShipment(file, f => f with { Status = "shipped", ShippedAt = T0.AddHours(4) });
+
+        var hold = _bed.Server.Hold(FakeSalesServer.SalesCommands);
+        try
+        {
+            var send = _bed.Router.CancelQueueAsync(labels, CancelReasonCodes.QueueRemoved);
+            await hold.Arrived.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = await send;
+            result.PendingLabelIds.Should().Equal(labels);
+            ShippedCancelNotice.For(_bed.LabelRepo, result).Should().Be(known ? ShippedCancelNotice.Text : null);
+        }
+        finally
+        {
+            hold.Release();
+        }
+        await _bed.Sender.FlushAsync(CancellationToken.None);
+        _bed.Pending.List().Should().BeEmpty();
+        _bed.ShipmentRepo.GetById(file.ToString("N"))!.Status.Should().Be(ShipmentStatus.Shipped);
+        _bed.Settled.SelectMany(s => s.Warnings).Count(w => w == ShippedCancelNotice.Text).Should().Be(known ? 0 : 1);
+    }
 
     [Fact]
     public async Task Cevrimdisi_komut_kuyrukta_kalir_baglaninca_uygulanir_ve_ortu_kalkar()

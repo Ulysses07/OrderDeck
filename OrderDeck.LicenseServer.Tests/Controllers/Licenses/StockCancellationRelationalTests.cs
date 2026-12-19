@@ -148,7 +148,7 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     /// <summary>
     /// İlk iptal ve bağın silinmesi aynı v2 isteğinde (Mod Off): kanıt önceki bağdır. Önceki dosya Shipped ise ürün
     /// kargodadır: karar <see cref="StockCancellation.AfterShipment"/>, +1 yazılmaz. Önceki dosya Pending ise
-    /// <see cref="StockCancellation.BeforeShipment"/> ve tek +1. İki satırda da bağ silinir.
+    /// <see cref="StockCancellation.BeforeShipment"/> ve tek +1. Yalnız açık dosyanın bağı silinir.
     /// </summary>
     [Fact]
     public async Task IlkIptalVeBagSilme_AyniIstek_OncekiBagKanit()
@@ -160,17 +160,25 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         var customer = Guid.NewGuid().ToString("N");
         var shipped = await kit.SeedShipmentAsync(customer, ShipmentStatus.Shipped, 100m, derived: false);
         var pending = await kit.SeedShipmentAsync(customer, ShipmentStatus.Pending, 100m, derived: false);
+        await kit.SeedProjectionAsync(Guid.Parse(customer));
         var inShipped = Sold(product) with { CustomerId = customer, ShipmentId = shipped.Id };
         var inPending = Sold(product) with { CustomerId = customer, ShipmentId = pending.Id };
         await PushV2Async(kit, replica, inShipped, inPending);
         (await BalanceAsync(kit, product)).Should().Be(3, "ön koşul: iki satış düştü");
 
-        await PushV2Async(kit, replica,
+        using var response = await SendV2Async(kit, replica, Kit.WpfUserAgent,
             inShipped with { CancelledAt = CancelledAt, CancelReason = "customer", ShipmentId = null },
             inPending with { CancelledAt = CancelledAt, CancelReason = "customer", ShipmentId = null });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var replies = await response.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>();
+        replies!.Single(r => r.Id == inPending.Id).Status.Should().Be("applied");
+        var rejected = replies!.Single(r => r.Id == inShipped.Id);
+        rejected.Status.Should().Be("rejected");
+        rejected.IgnoredUnits.Should().Equal("shipment");
+        rejected.Current!.ShipmentId.Should().Be(shipped.Id);
 
         var afterShipment = await kit.OrderAsync(inShipped.Id);
-        afterShipment.ShipmentId.Should().BeNull("ön koşul: bağ aynı istekte silindi");
+        afterShipment.ShipmentId.Should().Be(shipped.Id, "fiziksel iade için önceki Shipped bağı korunur");
         afterShipment.StockCancellation.Should().Be(StockCancellation.AfterShipment);
         (await kit.MovementsAsync(inShipped.Id)).Select(m => m.Quantity).Should().Equal(-1);
         var beforeShipment = await kit.OrderAsync(inPending.Id);
@@ -179,6 +187,30 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         (await kit.MovementsAsync(inPending.Id)).Select(m => (m.Quantity, m.Reason)).Should()
             .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
         (await BalanceAsync(kit, product)).Should().Be(4);
+
+        await PushV2Async(kit, replica, inShipped with { BaseVersion = afterShipment.SyncVersion });
+        var restored = await kit.OrderAsync(inShipped.Id);
+        restored.CancelledAt.Should().BeNull();
+        await PushV2Async(kit, replica, inShipped with
+        {
+            BaseVersion = restored.SyncVersion, CancelledAt = CancelledAt, CancelReason = "customer",
+        });
+        var again = await kit.OrderAsync(inShipped.Id);
+        again.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        (await kit.MovementsAsync(inShipped.Id)).Select(m => m.Quantity).Should().Equal(-1);
+
+        var request = new
+        {
+            batchId = Guid.NewGuid(), customerId = Guid.Parse(customer), ourFault = true, settingsVersion = 0,
+            lines = new[] { new { orderId = inShipped.Id, version = again.SyncVersion, kind = "Refund" } },
+        };
+        using var returned = await kit.Client.PostAsJsonAsync("/api/panel/returns", request);
+        returned.StatusCode.Should().Be(HttpStatusCode.OK, await returned.Content.ReadAsStringAsync());
+        using var replay = await kit.Client.PostAsJsonAsync("/api/panel/returns", request);
+        replay.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await kit.MovementsAsync(inShipped.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.Return));
+        (await BalanceAsync(kit, product)).Should().Be(5);
     }
 
     /// <summary>

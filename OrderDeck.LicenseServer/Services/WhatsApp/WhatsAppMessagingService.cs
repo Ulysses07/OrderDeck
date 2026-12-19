@@ -138,8 +138,8 @@ public sealed class WhatsAppMessagingService
 
         if (!result.Ok)
             _log.LogWarning(
-                "WhatsApp {Type} gönderilemedi (license={License}, code={Code}): {Msg}",
-                windowOpen ? "text" : "template", licenseId, result.ErrorCode, result.ErrorMessage);
+                "WhatsApp {Type} gönderilemedi (license={License}, code={Code})",
+                windowOpen ? "text" : "template", licenseId, result.ErrorCode);
 
         return new SendOutcome(result.Ok, result.ErrorCode, result.ErrorMessage, msg.Id);
     }
@@ -161,8 +161,8 @@ public sealed class WhatsAppMessagingService
         var outcome = await SendTemplateCoreAsync(licenseId, phone, ctx, template, origin, ct);
 
         if (!outcome.Ok)
-            _log.LogWarning("WhatsApp template '{Name}' gönderilemedi (license={License}, code={Code}): {Msg}",
-                template.Name, licenseId, outcome.ErrorCode, outcome.ErrorMessage);
+            _log.LogWarning("WhatsApp template '{Name}' gönderilemedi (license={License}, code={Code})",
+                template.Name, licenseId, outcome.ErrorCode);
 
         return outcome;
     }
@@ -185,7 +185,8 @@ public sealed class WhatsAppMessagingService
     /// bildirimi, iade planı G30). Gönderimden hemen önce lisansın etkin hesabında
     /// <see cref="ReturnSender.AccountId"/>, <see cref="ReturnSender.WabaId"/> ve
     /// <see cref="ReturnSender.PhoneNumberId"/> üçlüsü yeniden doğrulanır; doğrulanan
-    /// numaranın bağlamı göndericiye doğrudan geçer.
+    /// numaranın bağlamı göndericiye doğrudan geçer. Sağlayıcı çağrısından önce
+    /// <paramref name="recipientAllowed"/> ile alıcının güncel izni ve telefonu doğrulanır.
     ///
     /// <para><b>Genel hesaba düşmez:</b> <see cref="WhatsAppAccountService.ResolveSendContextAsync"/>'in
     /// yapılandırma yedeği kullanılmaz. Üçlü değiştiyse ya da hat yoksa <see cref="ErrSenderChanged"/>,
@@ -198,7 +199,7 @@ public sealed class WhatsAppMessagingService
     /// </summary>
     public async Task<SendOutcome> SendTemplateAsync(
         Guid licenseId, string toPhone, WhatsAppTemplate template, string origin,
-        ReturnSender expected, CancellationToken ct)
+        ReturnSender expected, CancellationToken ct, Func<Task<bool>>? recipientAllowed = null)
     {
         ArgumentNullException.ThrowIfNull(template);
         ArgumentNullException.ThrowIfNull(expected);
@@ -225,7 +226,7 @@ public sealed class WhatsAppMessagingService
             return SendOutcome.Fail(ErrNoAccount, "Bu lisansa bağlı aktif WhatsApp hesabı yok.");
 
         var outcome = await SendTemplateCoreAsync(
-            licenseId, phone, new WhatsAppSendContext(expected.PhoneNumberId, token), template, origin, ct);
+            licenseId, phone, new WhatsAppSendContext(expected.PhoneNumberId, token), template, origin, ct, recipientAllowed);
 
         if (!outcome.Ok)
             _log.LogWarning("WhatsApp template '{Name}' gönderilemedi (license={License}, code={Code})",
@@ -238,10 +239,15 @@ public sealed class WhatsAppMessagingService
     /// sonucu <see cref="WaMessage"/> olarak yazar. Günlüğe yazmaz; çağıran yazar.</summary>
     private async Task<SendOutcome> SendTemplateCoreAsync(
         Guid licenseId, string phone, WhatsAppSendContext ctx, WhatsAppTemplate template,
-        string origin, CancellationToken ct)
+        string origin, CancellationToken ct, Func<Task<bool>>? recipientAllowed = null)
     {
         var now = DateTimeOffset.UtcNow;
         var convo = await GetOrCreateConversationAsync(licenseId, phone, ctx.PhoneNumberId, null, now, ct);
+        if (recipientAllowed is not null && !await recipientAllowed())
+        {
+            if (_db.Entry(convo).State == EntityState.Added) _db.Entry(convo).State = EntityState.Detached;
+            return SendOutcome.Fail("recipient_changed", "Alıcı veya iletişim izni değişti.");
+        }
 
         // Serbest metinle aynı gerekçe (bkz. GraphCallBudget): template gönderimi
         // business-initiated ve ÜCRETLİ, yarıda kesilmesi daha da pahalı.

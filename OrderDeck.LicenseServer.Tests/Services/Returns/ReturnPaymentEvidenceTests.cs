@@ -60,6 +60,43 @@ public sealed class ReturnPaymentEvidenceTests
     }
 
     [Fact]
+    public async Task EksikTahsilat_YalnizKanitiKadar_TamamlanincaTam()
+    {
+        using var w = new World();
+        var order = w.AddOrder(1000m);
+        var file = w.AddShipment();
+        var first = w.AddPayment(400m, T0);
+        var request = w.AddRecord([order], T0, fee: 150m, applied: 150m);
+        w.Allocate(request, 400m, first);
+        w.AddBankStep(order, first, 1000m, file, T0.AddHours(1), request);
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(400m);
+
+        var rest = w.Allocate(request, 600m, w.AddPayment(600m, T0.AddHours(2)));
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(1000m);
+        w.Reverse(rest, T0.AddHours(3));
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(400m);
+
+        var direct = w.AddOrder(1000m);
+        w.AddBankStep(direct, w.AddPayment(400m, T0), 1000m, file, T0.AddHours(1), record: null);
+        (await w.ReadAsync(direct))[direct.Id].EligibleAmount.Should().Be(400m);
+    }
+
+    [Fact]
+    public async Task EksikTahsilat_CokUrun_TamamiKarsilanmadanDagitilmaz()
+    {
+        using var w = new World();
+        var order = w.AddOrder(1000m);
+        var other = w.AddOrder(600m);
+        var request = w.AddRecord([order, other], T0);
+        var first = w.AddPayment(400m, T0);
+        w.Allocate(request, 400m, first);
+        w.AddBankStep(order, first, 1000m, w.AddShipment(), T0.AddHours(1), request);
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(0m);
+        w.Allocate(request, 1200m, w.AddPayment(1200m, T0.AddHours(2)));
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(1000m);
+    }
+
+    [Fact]
     public async Task Baglantisiz_IkisiDe200_SiparisTahminEdilmez()
     {
         using var w = new World();

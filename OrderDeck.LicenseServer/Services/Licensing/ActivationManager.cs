@@ -172,45 +172,30 @@ public sealed class ActivationManager
         string licenseKey, Guid customerId, string hardwareFingerprint, string? legacyFingerprint,
         string? appVersion = null, CancellationToken ct = default)
     {
-        Activation? activation;
+        foreach (var entry in _db.ChangeTracker.Entries().ToList())
+            entry.State = EntityState.Detached;
+
+        var activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
         var migrate = false;
-        for (var attempt = 0; ; attempt++)
+        if (activation is null && !string.IsNullOrEmpty(legacyFingerprint))
         {
-            foreach (var entry in _db.ChangeTracker.Entries().ToList())
-                entry.State = EntityState.Detached;
-
-            activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
-            migrate = false;
-            if (activation is null && !string.IsNullOrEmpty(legacyFingerprint))
-            {
-                activation = await FindActivationAsync(licenseKey, customerId, legacyFingerprint, ct);
-                migrate = activation is not null;
-            }
-
-            if (activation is null) return false;
-
-            // 1. Kanıtı temizle: yalnız bu alan, okunan satır sürümüyle; değer aynı olsa da yazılır (satır sürümü ilerler).
-            activation.OrderReturnsVersionAt = null;
-            _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
-            try
-            {
-                await _db.SaveChangesAsync(ct);
-                break;
-            }
-            catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries)
-            {
-                // Temizleme her zaman güvenlidir: güncel satırla yeniden dene.
-            }
+            activation = await FindActivationAsync(licenseKey, customerId, legacyFingerprint, ct);
+            migrate = activation is not null;
         }
+        if (activation is null) return false;
 
-        // 2. Telemetri ve kanıt: temizlemenin döndürdüğü satır sürümüyle koşullu.
-        var now = DateTimeOffset.UtcNow;
-        activation.LastSeenAt = now;
-        if (appVersion is not null) activation.AppVersion = appVersion;
-        if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
-        if (ClientVersion.Parse(appVersion) is not null) activation.OrderReturnsVersionAt = now;
         try
         {
+            // İlk okumanın sürümünü kaybedersek bu bildirimi yeni sürümle tekrar yazamayız.
+            activation.OrderReturnsVersionAt = null;
+            _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
+            await _db.SaveChangesAsync(ct);
+
+            var now = DateTimeOffset.UtcNow;
+            activation.LastSeenAt = now;
+            if (appVersion is not null) activation.AppVersion = appVersion;
+            if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
+            if (ClientVersion.Parse(appVersion) is not null) activation.OrderReturnsVersionAt = now;
             await _db.SaveChangesAsync(ct);
             return true;
         }

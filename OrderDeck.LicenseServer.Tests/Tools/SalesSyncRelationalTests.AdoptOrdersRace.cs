@@ -24,6 +24,33 @@ namespace OrderDeck.LicenseServer.Tests.Tools;
 /// </summary>
 public sealed partial class SalesSyncRelationalTests
 {
+    [Fact]
+    public async Task AdoptOrders_IlkSecimdenSonraIptal_KararBeklemez()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        var replica = kit.OwnerReplicaId;
+        await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddMinutes(-5));
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt =
+                DateTimeOffset.UtcNow.AddHours(-1);
+        });
+        var sold = OrderSyncV2Tests.NewItem(null) with
+        {
+            ProductId = await kit.SeedProductAsync(), PrintedAt = Kit.StartedAt.AddMinutes(11),
+        };
+        await V1Async(kit, sold);
+        var cancelled = sold with { CancelledAt = Kit.StartedAt.AddHours(1), CancelReason = "customer" };
+        _factory.ShortRead.AfterSelection = () => V1Async(kit, cancelled);
+        var args = new SalesSync.AdoptOrdersArgs(kit.LicenseId, [sold.Id], replica, Apply: true);
+        var run = await AdoptAsync(args);
+        run.Exit.Should().Be(0, run.Output + run.Error);
+        var row = await kit.OrderAsync(sold.Id);
+        row.OriginReplicaId.Should().Be(replica);
+        row.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await kit.MovementsAsync(sold.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+    }
+
     /// <summary>
     /// Bekleyen <c>AwaitingLink</c> iptali (5 → 4). Kaynak atanmadan sayım farkı yazılmaz (409 <c>stock-count-stale</c>). Sayım kısa
     /// okumasına girmişken benimseme kargo kararı kilidini alamaz: 1 döner, kaynak ve karar eski hâlinde kalır. Geri doldurma aynı
@@ -155,6 +182,21 @@ public sealed partial class SalesSyncRelationalTests
     /// <summary>Sayımın ayrı bağlantıdaki kısa okumasının (Serializable) ilk sorgusundan hemen önce gövdeyi bir kez koşturur.</summary>
     private sealed class ShortReadHook : DbCommandInterceptor
     {
+        public Func<Task>? AfterSelection { get; set; }
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
+            CancellationToken cancellationToken = default)
+        {
+            if (AfterSelection is { } after && command.Transaction is not null
+                && command.CommandText.Contains("FROM [Orders]", StringComparison.Ordinal))
+            {
+                AfterSelection = null;
+                await after();
+            }
+            return result;
+        }
+
         private Func<Task>? _before;
         private int _running;
 

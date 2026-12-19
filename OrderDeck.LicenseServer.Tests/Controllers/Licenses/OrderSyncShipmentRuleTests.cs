@@ -31,6 +31,40 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
 
     // ── K4, mod Off ───────────────────────────────────────────────────────────
 
+    [Fact]
+    public async Task IptalleGelenBosBag_ShippedKorunur_YalnizKargoReddedilir()
+    {
+        var (client, licenseId) = await SetupAsync(SalesSyncMode.Off);
+        var shipped = await SeedShipmentAsync(licenseId, ShipmentStatus.Shipped, 100m, derived: false);
+        var order = await SeedOrderAsync(licenseId, o => o.ShipmentId = shipped.Id);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Licenses.SingleAsync(l => l.Id == licenseId)).StockCancellationEnabledAt = AddedAt;
+        await db.SaveChangesAsync();
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(SalesCommandTestKit.WpfUserAgent);
+        var replicaId = Guid.NewGuid();
+        foreach (var cancel in new[] { true, true, false, true })
+        {
+            var current = await OrderAsync(order.Id);
+            var item = ItemOf(current) with
+            {
+                ShipmentId = null, CancelledAt = cancel ? AddedAt.AddHours(1) : null,
+                CancelReason = cancel ? "customer" : null,
+            };
+            using var response = await client.PostAsJsonAsync(Url(licenseId),
+                new { orders = new[] { item }, catalogAware = true, format = 2, replicaId, protocol = 2, seenMode = 0 });
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+            var reply = (await response.Content.ReadFromJsonAsync<List<V2Result>>())!.Single();
+            reply.Status.Should().Be("rejected");
+            reply.IgnoredUnits.Should().Equal("shipment");
+            reply.Current!.ShipmentId.Should().Be(shipped.Id);
+            reply.Current.CancelledAt.Should().Be(item.CancelledAt);
+            var saved = await OrderAsync(order.Id);
+            saved.ShipmentId.Should().Be(shipped.Id);
+            saved.StockCancellation.Should().Be(cancel ? StockCancellation.AfterShipment : null);
+        }
+    }
+
     /// <summary>K4 mod Off: damgasız bağı v2 yazar ve boşaltır (yerel dosya bağı mod Off'ta push'la gider).</summary>
     [Fact]
     public async Task K4_mod_Off_v2_bagi_yazar_ve_bosaltir()

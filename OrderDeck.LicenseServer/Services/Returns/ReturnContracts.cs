@@ -27,7 +27,8 @@ public sealed record ReturnSearchRequest(string Query);
 /// İade aramasının bir sonucu: çözülmüş lisanstaki asıl müşteri kaydının kimliği, gösterilecek adı ve kullanıcı adı.
 /// Telefon, ödeme ve bakiye taşımaz.
 /// </summary>
-public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username);
+public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>
 /// Değişimde seçilebilecek hedef: aynı lisansta arşivlenmemiş aynı ürünün etkin, siparişinkinden farklı varyantı.
@@ -97,7 +98,7 @@ public sealed record PendingExchangePage(PendingExchangeDto[] Items, DateTimeOff
 /// <c>SyncVersion</c>'dır. <paramref name="RefundDamaged"/> yalnız <see cref="ReturnKind.Damaged"/>, <paramref name="NewVariantId"/>
 /// yalnız <see cref="ReturnKind.Exchange"/> satırında doludur. Fiyat, stok miktarı ve istek kimliği istemciden alınmaz.
 /// </summary>
-public sealed record ReturnLineRequest(Guid OrderId, int Version, ReturnKind Kind, bool? RefundDamaged, Guid? NewVariantId);
+public sealed record ReturnLineRequest(Guid OrderId, int Version, [property: JsonRequired] ReturnKind Kind, bool? RefundDamaged, Guid? NewVariantId);
 
 /// <summary>
 /// İade paketini kaydetme isteği (iade planı G28). <paramref name="BatchId"/> istemcinin ürettiği paket kimliğidir; yanıt

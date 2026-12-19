@@ -176,21 +176,19 @@ public static partial class SalesSync
             .Where(l => l.Id == licenseId)
             .Select(l => l.StockCancellationEnabledAt)
             .SingleAsync(ct);
-        // Seçim, iptal ve bağlar işlem içinde yeniden okunur.
-        Task<List<Order>> SelectionAsync() => db.Orders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && adoptable.Contains(o.Id) && o.OriginReplicaId == null
-                && o.ShipmentId == null && o.CancelledAt != null
-                && o.StockCancellation == StockCancellation.AwaitingLink)
-            .ToListAsync(ct);
-        var selection = enabledAt is null ? [] : await SelectionAsync();
-        if (selection.Count > 0)
-        {
-            // Ön okuma yalnız müşterileri belirler: kargo kilitlerinden sonra seçim yeniden okunur (G17).
-            await StockCancellationPolicy.LockCustomersAsync(
-                db, licenseId, selection.Select(o => o.CustomerId), Array.Empty<Guid>(), ct);
-            selection = await SelectionAsync();
-        }
+        var candidates = db.Orders.Where(o => o.LicenseId == licenseId && adoptable.Contains(o.Id)
+            && o.OriginReplicaId == null);
+        if (enabledAt is null)
+            return await candidates.ExecuteUpdateAsync(u => u.SetProperty(o => o.OriginReplicaId, (Guid?)replica), ct);
+
+        // İlk okumada normal görünen satış da kilit alınana kadar iptal edilebilir.
+        var customers = await candidates.AsNoTracking().Select(o => o.CustomerId).Distinct().ToListAsync(ct);
+        await StockCancellationPolicy.LockCustomersAsync(db, licenseId, customers, Array.Empty<Guid>(), ct);
+        var selection = await candidates.AsNoTracking().ToListAsync(ct);
+        if (selection.Any(o => !customers.Contains(o.CustomerId))) throw new DbUpdateConcurrencyException();
         var resolving = selection
+            .Where(o => o.ShipmentId == null && o.CancelledAt != null
+                && o.StockCancellation == StockCancellation.AwaitingLink)
             .Select(o => (Order: o, Decision: StockCancellationPolicy.Decide(
                 o, wasCancelled: true, linkKnown: true, status: null)))
             .Where(x => x.Decision != x.Order.StockCancellation)
@@ -209,12 +207,17 @@ public static partial class SalesSync
                 db, licenseId, resolving.Select(x => x.Order.ProductId).OfType<Guid>(), ct);
         }
 
-        var others = adoptable.Except(resolving.Select(x => x.Order.Id)).ToList();
-        var updated = others.Count == 0
-            ? 0
-            : await db.Orders
-                .Where(o => o.LicenseId == licenseId && others.Contains(o.Id) && o.OriginReplicaId == null)
+        var updated = 0;
+        foreach (var group in selection.Where(o => o.StockCancellation != StockCancellation.AwaitingLink)
+                     .GroupBy(o => o.SyncVersion))
+        {
+            var ids = group.Select(o => o.Id).ToList();
+            var version = group.Key;
+            updated += await db.Orders.Where(o => o.LicenseId == licenseId && ids.Contains(o.Id)
+                    && o.OriginReplicaId == null && o.SyncVersion == version
+                    && o.StockCancellation != StockCancellation.AwaitingLink)
                 .ExecuteUpdateAsync(u => u.SetProperty(o => o.OriginReplicaId, (Guid?)replica), ct);
+        }
         if (resolving.Count == 0) return updated;
 
         var now = DateTimeOffset.UtcNow;

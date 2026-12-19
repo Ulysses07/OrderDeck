@@ -321,6 +321,65 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         }
     }
 
+    [Fact]
+    public async Task YouTube_GuncelHandleVeSilinenMusteri()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var channel = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var display = Guid.NewGuid().ToString("N")[..12];
+        var customer = Projection(license.Id, channel);
+        customer.Platform = " YouTube ";
+        customer.DisplayName = display;
+        var shipment = NewShipment(license.Id, customer, ShipmentStatus.Shipped, now);
+        var sale = Sale(license.Id, customer, shipment, now);
+        var note = new PendingExchange
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, WpfCustomerId = customer.Id,
+            SourceOrderId = sale.Id, CreatedAt = now, Status = PendingExchangeStatus.Open,
+        };
+        await ChangeAsync(db =>
+        {
+            db.Licenses.Add(license);
+            db.WpfCustomerProjections.Add(customer);
+            db.Shipments.Add(shipment);
+            db.Orders.Add(sale);
+            db.PendingExchanges.Add(note);
+        });
+
+        using var response = await PostSearchAsync(owner, "@" + display);
+        var hit = (await response.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Single();
+        hit.GetProperty("name").GetString().Should().Be(display);
+        hit.GetProperty("username").GetString().Should().Be(channel);
+        hit.GetProperty("handle").GetString().Should().Be(display);
+        const string path = "/api/panel/returns/pending-exchanges";
+        async Task<string?> NoteName() =>
+            (await owner.GetFromJsonAsync<JsonElement>(path)).GetProperty("items")[0].GetProperty("name").GetString();
+
+        (await NoteName()).Should().Be(display);
+        await ChangeAsync(db =>
+        {
+            var row = db.WpfCustomerProjections.Single(p => p.Id == customer.Id);
+            row.DisplayName = " ";
+            row.FullName = display;
+        });
+        (await NoteName()).Should().Be(display);
+        await ChangeAsync(db =>
+        {
+            var row = db.WpfCustomerProjections.Single(p => p.Id == customer.Id);
+            row.DisplayName = row.FullName = " " + channel + " ";
+        });
+        (await NoteName()).Should().Be("YouTube …" + channel[^4..]);
+        (await OptionsAsync(owner, customer.Id)).Orders.Should().ContainSingle();
+
+        await ChangeAsync(db => db.WpfCustomerProjections.Single(p => p.Id == customer.Id).PurgedAt = now);
+        (await NoteName()).Should().Be("Silinmiş müşteri");
+        (await OptionsAsync(owner, customer.Id)).Orders.Should().BeEmpty();
+        using var closed = await owner.PostAsJsonAsync($"{path}/{note.Id}/close", new { status = "Cancelled" });
+        closed.StatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
     /// <summary>
     /// G23: Mod On ve Mod Off'ta, devredilmemiş yayında da aynı satır aynı seçeneklerle gelir: iade ve hasar her
     /// listelenen satırda, değişim seçeneği varsa seçilebilir. Dönüş ücreti lisansın düzenlenebilir kargo ücretidir;
@@ -580,6 +639,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             ("boş gövde", new { }, null),
             ("boş paket kimliği", Body(Guid.Empty, Line("Refund")), "invalid-return"),
             ("satırsız", Body(Guid.NewGuid()), "invalid-return"),
+            ("eksik tür", Body(Guid.NewGuid(), new { orderId = order, version = 1 }), null),
             ("sayı tür", Body(Guid.NewGuid(), Line(0)), null),
             ("küçük harf tür", Body(Guid.NewGuid(), Line("refund")), null),
             ("tanımsız tür", Body(Guid.NewGuid(), Line("Lost")), null),

@@ -249,6 +249,7 @@ public static class SalesCommandProblemCodes
     public const string PlanStale = "plan-stale";
     public const string SessionLive = "session-live";
     public const string ShipmentShipped = "shipment-shipped";
+    public const string OrderReturned = "order-returned";
     public const string HandingOver = "handing-over";
     public const string OwnerActive = "owner-active";
     public const string TooManyCandidates = "too-many-candidates";

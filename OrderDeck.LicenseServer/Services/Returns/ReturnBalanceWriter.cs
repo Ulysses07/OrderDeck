@@ -26,12 +26,8 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// onun jetonuna dokunur, kayıt yine jetonda çakışır; bu koruma yalnız asıl müşterinin satırı varken ve alacak ona
 /// yazılırken geçerlidir.</para>
 ///
-/// <para><b>Görülmeyen dar pencereler.</b> Satır yokken (alacak INSERT ile yazılır) asıl müşterinin grubu ikinci üyelik
-/// okumasından sonra değişirse kancanın dokunacağı satır yoktur. Havuz kipinde öbür üyelerin bakiyesi ikinci okumayla
-/// kayıt arasında değişirse de görülmez: yalnız asıl müşterinin satırı jetonla korunur, plan öbür üyelerin satırına
-/// yazmayı yasaklar. Alacak 0 iken satır yazılmaz, jeton denetimi de yoktur (havuzda yalnız üyelik denetimi kalır). Bu
-/// durumlarda defter ve para doğrudur; yalnız mesajdaki kişi toplamı ("Bakiyeniz X ₺") bayat olabilir
-/// (<c>PersonBalance.DrawAsync</c>'in de aynı sınırı var).</para>
+/// <para>ReturnService yazımdan sonra, kesinleştirmeden önce kartın son halini kilitli okuyarak
+/// üyeliği ve tutarı doğrular. Öbür üyelere veya jetonlarına yazmak gerekmez.</para>
 /// </summary>
 public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance person)
 {
@@ -57,6 +53,12 @@ public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance perso
     /// <exception cref="DbUpdateConcurrencyException">Havuz kipinde kişinin üyeliği iki okuma arasında değişti; hiçbir
     /// şey hazırlanmadı, paket baştan kurulmalı.</exception>
     public async Task<decimal> StageAsync(
+        ReturnBatch batch, Guid createdByCustomerId, ReturnTotals totals, CancellationToken ct) =>
+        (await StageCardAsync(batch, createdByCustomerId, totals, ct)).Amount;
+
+    internal sealed record Card(decimal Amount, PersonBalance.Person? Pool);
+
+    internal async Task<Card> StageCardAsync(
         ReturnBatch batch, Guid createdByCustomerId, ReturnTotals totals, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(batch);
@@ -138,7 +140,23 @@ public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance perso
             batch.CreditTransactionId = credit.Id;
         }
 
-        return current + totals.Credit + others;
+        return new Card(current + totals.Credit + others, before);
+    }
+
+    internal async Task VerifyAsync(ReturnBatch batch, Card expected, CancellationToken ct)
+    {
+        var id = batch.WpfCustomerId;
+        var license = batch.LicenseId;
+        var pool = await db.Licenses.WithRepeatableRead().AsNoTracking()
+            .Where(l => l.Id == license).Select(l => l.PersonBalancePoolSince != null).SingleAsync(ct);
+        if (pool != (expected.Pool is not null)) throw new DbUpdateConcurrencyException();
+
+        if (expected.Pool is { } before)
+        {
+            var after = await person.MembersAsync(license, id, ct, hold: true);
+            if (MembershipChanged(before, after) || after.Members.Sum(m => m.Balance) != expected.Amount)
+                throw new DbUpdateConcurrencyException();
+        }
     }
 
     /// <summary>

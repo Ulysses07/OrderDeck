@@ -16,16 +16,12 @@ public static class ShippedCancelNotice
     /// İptalden SONRA okunur: yazılan ya da bekleyen komuta giren etiketlerden biri kargolanmış dosyaya bağlıysa metin,
     /// değilse null. Mod On'da komut yanıtı etiketleri ve bağlı dosyalarını aynaya yazmıştır; yerel ayna gerideyse
     /// yenilenen dosya böyle denetlenir. Seçimde kaç kargolanmış satır olursa olsun metin bir kez döner; uygulanamayan
-    /// etiket uyarı üretmez. Yalnız okur: yerel stok, bekleyen düşüm ve stok bildirimi değişmez.
-    ///
-    /// <para><b>Sınır:</b> çevrimdışı iptalde yalnız bekleyen komuta giren etiket (<see cref="SalesEditResult.PendingLabelIds"/>)
-    /// komut yanıtı olmadan, o anki aynayla bir kez denetlenir. Ayna geride kaldıysa (dosya sunucuda kargolanmış, akış
-    /// inmemiş) uyarı çıkmaz ve bekleyen komut sonradan gönderildiğinde de gösterilmez. Sunucunun stok kararı bundan
-    /// etkilenmez (G14); fiziksel dönüş yine İade geldi ekranında işlenir.</para>
+    /// etiket uyarı üretmez. İlk okumada sevk görünmüyorsa aynı seçim bekleyen iptallerin
+    /// yerel zarfına işaretlenir. Komut başarıyla bitince güncel ayna bir kez daha denetlenir.
     /// </summary>
     public static string? For(LabelRepository labels, SalesEditResult result)
     {
         var ids = result.Applied.Concat(result.PendingLabelIds).Distinct(StringComparer.Ordinal).ToList();
-        return ids.Count > 0 && labels.AnyShipped(ids) ? Text : null;
+        return labels.CheckShippedOrWatch(ids, result.PendingLabelIds) ? Text : null;
     }
 }

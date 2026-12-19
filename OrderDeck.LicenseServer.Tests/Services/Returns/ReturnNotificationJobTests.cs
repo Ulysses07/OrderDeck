@@ -6,6 +6,7 @@ using Hangfire.Storage;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -300,6 +301,7 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         {
             () => Task.FromResult(WhatsAppSendResult.Failure("network", "Bağlantı koptu.")),
             () => throw new HttpRequestException("Bağlantı koptu."),
+            () => Task.FromResult(WhatsAppSendResult.Failure("unconfirmed", null)),
             () => Task.FromResult(WhatsAppSendResult.Failure("502", "<html>Bad Gateway</html>")),
         };
         foreach (var respond in outcomes)
@@ -320,6 +322,60 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
             sender.Templates.Should().ContainSingle("sonucu bilinmeyen gönderim kendiliğinden tekrar yollanmaz");
             (await BatchAsync(s, batch)).MessageStatus.Should().Be(ReturnMessageStatus.Unknown);
         }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData(null)]
+    public async Task SaglayiciYanitiniIsle_HamAyrintiGunlugeGirmez(string? body)
+    {
+        var s = await SeedAsync();
+        var batch = await SeedBatchAsync(s, ReturnMessageStatus.Pending, ExchangeDraft(), s.Line);
+        var marker = Guid.NewGuid().ToString("N");
+        var lines = new List<string>();
+        var handler = new Reply(body ?? System.Text.Json.JsonSerializer.Serialize(
+            new { error = new { code = 131047, message = marker, error_data = new { details = marker } } }));
+        using var http = new HttpClient(handler);
+        var sender = new CloudApiWhatsAppSender(http, Options.Create(new WhatsAppOptions
+        {
+            GraphBaseUrl = "https://graph.test", GraphApiVersion = "v25.0",
+        }), new Capture<CloudApiWhatsAppSender>(lines));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var accounts = scope.ServiceProvider.GetRequiredService<WhatsAppAccountService>();
+        var messaging = new WhatsAppMessagingService(db, sender, accounts, new Capture<WhatsAppMessagingService>(lines));
+        var job = ActivatorUtilities.CreateInstance<ReturnNotificationJob>(scope.ServiceProvider,
+            accounts, (IWhatsAppTemplateCatalog)ApprovedCatalog(), messaging,
+            new Capture<ReturnNotificationJob>(lines), (TimeProvider)new TestClock());
+
+        await job.RunAsync(default);
+        await job.RunAsync(default);
+
+        handler.Calls.Should().Be(1);
+        (await BatchAsync(s, batch)).MessageStatus.Should().Be(
+            body is null ? ReturnMessageStatus.CopyOnly : ReturnMessageStatus.Unknown);
+        if (body is null) lines.Should().Contain(line => line.Contains("131047"));
+        lines.Should().NotContain(line => line.Contains(marker));
+    }
+
+    private sealed class Reply(string body) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    private sealed class Capture<T>(List<string> lines) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => lines.Add(formatter(state, exception) + exception);
     }
 
     [Fact]
@@ -371,6 +427,30 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         once.Templates.Should().ContainSingle();
         (await BatchAsync(s, first)).MessageStatus.Should().Be(ReturnMessageStatus.Unknown);
         (await BatchAsync(s, second)).MessageText.Should().Be(draft.Text);
+    }
+
+    [Theory]
+    [InlineData("izin")]
+    [InlineData("silme")]
+    [InlineData("telefon")]
+    public async Task KatalogSirasindaAliciDegisti_Gondermez(string change)
+    {
+        var s = await SeedAsync();
+        var draft = ExchangeDraft();
+        var sender = new FakeSender();
+        var batch = await SeedBatchAsync(s, ReturnMessageStatus.Pending, draft, s.Line);
+        var catalog = ApprovedCatalog();
+        catalog.OnList = () => s.Kit.WithDbAsync(async db =>
+        {
+            var row = await db.WpfCustomerProjections.SingleAsync(p => p.Id == s.Customer);
+            if (change == "izin") row.WhatsAppConsent = false;
+            if (change == "silme") row.PurgedAt = DateTimeOffset.UtcNow;
+            if (change == "telefon") row.Phone = "0" + TestPhone.NewNational();
+        });
+        await RunAsync(sender, catalog, new TestClock());
+        catalog.Calls.Should().Be(1);
+        sender.Templates.Should().BeEmpty();
+        await AssertCopyOnlyAsync(s, batch, draft);
     }
 
     [Fact]

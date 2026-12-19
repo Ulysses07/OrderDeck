@@ -50,6 +50,10 @@ public static class ReadCommittedLock
     public static IQueryable<T> WithRepeatableRead<T>(this DbSet<T> set) where T : class =>
         WithTableHint(set, "REPEATABLEREAD");
 
+    /// <summary>Son doğrulamada okunan satırları ve aralığa yeni girişleri işlem sonuna kadar korur.</summary>
+    internal static IQueryable<T> WithHoldLock<T>(this DbSet<T> set, bool hold = true) where T : class =>
+        hold ? WithTableHint(set, "HOLDLOCK") : set;
+
     private static IQueryable<T> WithTableHint<T>(DbSet<T> set, string hint) where T : class
     {
         var db = set.GetService<ICurrentDbContext>().Context;

@@ -273,6 +273,23 @@ public sealed class SalesCommandClientTests : IDisposable
     // ── stale ─────────────────────────────────────────────────────────────
 
     [Fact]
+    public async Task IadesiAlinmisSiparis_GuncelSatiriUygular_TekrarDenemez()
+    {
+        var id = await RemoteLabelAsync();
+        _server.MutateOrder(id, row => row with { Price = 175m });
+        _server.EnqueueProblem(FakeSalesServer.Commands, 409, "order-returned",
+            new Dictionary<string, object?> { ["current"] = new[] { _server.Order(id)!.ToItem() } });
+
+        var outcome = await _client.SendAsync(_client.Cancel([N(id)], "customer"));
+
+        outcome.IsApplied.Should().BeFalse();
+        outcome.Message.Should().Be("Bu siparişin iadesi alındı. İptal durumu değiştirilemez.");
+        Local(id).Price.Should().Be(175m);
+        Local(id).ServerVersion.Should().Be(2);
+        _server.CommandCalls.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task Iptalde_stale_guncel_satiri_uygular_ve_taze_surumle_ayni_kimlikle_bir_kez_yeniden_dener()
     {
         var order = await RemoteLabelAsync();

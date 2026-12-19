@@ -133,7 +133,13 @@ public sealed class PendingSalesCommandRepository
         conn.Execute(
             """
             UPDATE PendingSalesCommand
-            SET Attempts = Attempts + 1, LastError = @error, PayloadJson = COALESCE(@payloadJson, PayloadJson)
+            SET Attempts = Attempts + 1, LastError = @error,
+                PayloadJson = CASE
+                    WHEN @payloadJson IS NULL THEN PayloadJson
+                    WHEN Kind <> 'cancel' OR NOT json_valid(PayloadJson) OR NOT json_valid(@payloadJson) THEN @payloadJson
+                    WHEN json_extract(PayloadJson, '$.shipmentNotice') IS NOT NULL
+                        THEN json_set(@payloadJson, '$.shipmentNotice', json_extract(PayloadJson, '$.shipmentNotice'))
+                    ELSE @payloadJson END
             WHERE CommandId = @commandId
             """,
             new
@@ -145,9 +151,25 @@ public sealed class PendingSalesCommandRepository
     }
 
     /// <summary>Komutu ve etiket bağlarını (örtü) siler; örtü kalkar. Satır yoksa false.</summary>
-    public bool Delete(string commandId)
+    public bool Delete(string commandId) => Delete(commandId, false, out _);
+
+    public bool Delete(string commandId, bool appliedCancel, out bool notifyShipped)
     {
         using var write = DbWrite.Begin(_factory);
+        // Komut yanıtı aynaya uygulandı. Aynı seçim birkaç komuta bölünmüş
+        // olsa da ilk kargolanmış satır bütün seçimin uyarısını tüketir.
+        notifyShipped = appliedCancel && write.Connection.Execute(
+            """
+            UPDATE PendingSalesCommand SET PayloadJson = json_remove(PayloadJson, '$.shipmentNotice')
+            WHERE Kind = 'cancel' AND json_valid(PayloadJson)
+              AND json_extract(PayloadJson, '$.shipmentNotice') = (
+                SELECT json_extract(c.PayloadJson, '$.shipmentNotice')
+                FROM PendingSalesCommand c
+                JOIN PendingSalesCommandLabel p ON c.CommandId = p.CommandId
+                JOIN Label l ON p.LabelId = l.Id
+                JOIN Shipment s ON s.Id = l.ShipmentId
+                WHERE c.CommandId = @commandId AND s.Status = 'Shipped' LIMIT 1)
+            """, new { commandId }, write.Transaction) > 0;
         // Bağlar şemada ON DELETE CASCADE; yabancı anahtar denetimi kapalı bir bağlantıda da örtü kalmasın diye açıkça.
         write.Connection.Execute("DELETE FROM PendingSalesCommandLabel WHERE CommandId = @commandId",
             new { commandId }, write.Transaction);

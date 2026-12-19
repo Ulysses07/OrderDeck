@@ -22,9 +22,9 @@ public static class PersonMembership
     /// <summary>Lisansın, numarası <paramref name="groupId"/> ile ordinal eşit asıl kayıtları (silinmişler dahil,
     /// kopyalar hariç — varsayılan sorgu süzgeci).</summary>
     public static async Task<IReadOnlyList<MemberRow>> GroupMembersAsync(
-        LicenseDbContext db, Guid licenseId, string groupId, CancellationToken ct)
+        LicenseDbContext db, Guid licenseId, string groupId, CancellationToken ct, bool hold = false)
     {
-        var rows = await db.WpfCustomerProjections.AsNoTracking()
+        var rows = await db.WpfCustomerProjections.WithHoldLock(hold).AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.MergedIntoId == null && p.GroupId == groupId)
             .Select(p => new { p.Id, p.GroupId, p.PurgedAt })
             .ToListAsync(ct);

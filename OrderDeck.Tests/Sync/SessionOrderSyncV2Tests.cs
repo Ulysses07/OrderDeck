@@ -108,6 +108,29 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
     // ── gövde ──────────────────────────────────────────────────────────────
 
     [Fact]
+    public async Task OnceSevkSonraIptal_SevkOnaylanmadanIptalGitmez()
+    {
+        var shipment = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 100m, SyncedAt: 120));
+        var id = AddLabel();
+        Sql("UPDATE Label SET ShipmentId = @shipment WHERE Id = @id", new { shipment, id });
+        await _svc.SyncOnceAsync();
+        shipments.Update(shipments.GetById(shipment)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        _labels.MarkCancelled([id], 150, "customer");
+        var other = AddLabel();
+        await _svc.SyncOnceAsync();
+
+        Local(id).SyncedAt.Should().BeNull();
+        _server.Order(Guid.Parse(id))!.Row.CancelledAt.Should().BeNull();
+        Local(other).SyncedAt.Should().NotBeNull("bekleyen sevk diğer etiketleri durdurmaz");
+        shipments.MarkSynced(shipment, 160, shipments.GetById(shipment)!.Revision);
+        await _svc.SyncOnceAsync();
+        _server.Order(Guid.Parse(id))!.Row.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(150));
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task V2_govdesi_zarfi_ve_her_v2_alanini_dogru_cevirir()
     {
         var parent = AddLabel(250m, "A7", printedAt: 1_760_000_150L);

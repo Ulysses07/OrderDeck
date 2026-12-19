@@ -36,6 +36,7 @@ public interface ISalesOpeningFlush
 ///   varsa açılış burada durur, sonraki tur sürdürür. Boşaltma sürerken yazılan kayıt sonda yeniden sayılır.</item>
 ///   <item>Müşteri (<see cref="WpfCustomerProjectionSyncService"/>; tur kuyruğu kendisi parti parti boşaltır). Tavan
 ///   gönderimden ÖNCE okunur: gönderim sırasında doğan müşteri (yayında sohbet) açılışı bekletmez.</item>
+///   <item>İptalin beklediği sevkler.</item>
 ///   <item>Oturum ve etiket (<see cref="SessionOrderSyncService"/>, gönderim kapısından; tur bir şey gönderdikçe
 ///   yinelenir). Canlı yayının oturumu ve etiketleri sayılmaz: iki kipte aynı yargılanırlar.</item>
 ///   <item>Kargo (<see cref="ShipmentSyncService"/>, yinelenir).</item>
@@ -94,6 +95,7 @@ public sealed class SalesOpeningFlush : ISalesOpeningFlush
         backlog = Backlog(licenseKey, ceiling, ct);
         if (backlog.Customers > 0) return SalesOpeningFlushResult.Blocked(CustomersQueue, backlog.Customers);
 
+        await DrainAsync(_shipments.PushBeforeCancellationsAsync, ct).ConfigureAwait(false);
         await DrainAsync(async t =>
         {
             var r = await _sales.SyncOnceAsync(t).ConfigureAwait(false);

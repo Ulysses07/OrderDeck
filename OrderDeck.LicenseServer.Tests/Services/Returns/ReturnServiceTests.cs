@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync;
@@ -110,6 +111,90 @@ public sealed class ReturnServiceTests : IAsyncLifetime
             Original = 2 * Price, ReturnFee = Fee, Credit = 2 * Price - Fee, StockDelta = 1, WasteZeroCount = 1,
             WasteMinusOneCount = 0, ShippingFee = (decimal?)Fee,
         });
+    }
+
+    [Fact]
+    public async Task KayitOncesiBirlesme_EskiMusteriyeAlacakYazilmaz()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var other = Guid.NewGuid();
+        await s.Kit.SeedProjectionAsync(other);
+        var order = await SaleAsync(s);
+        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        {
+            (await db.WpfCustomerProjections.SingleAsync(p => p.Id == s.Customer)).MergedIntoId = other;
+            await new CustomerIdentityMerger(db).RepointReferencesAsync(s.Kit.LicenseId, s.Customer, other, default);
+        }));
+        await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+        (await s.Kit.OrderAsync(order.Id)).CustomerId.Should().Be(other.ToString("N"));
+    }
+
+    [Fact]
+    public async Task KayitOncesiOdemeGeriAlindi_PaketGeriAlinir()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var at = Kit.StartedAt.AddHours(1);
+        var order = await SaleAsync(s, o => o.ShipmentSetAt = at);
+        var payment = Guid.NewGuid();
+        await s.Kit.WithDbAsync(db =>
+        {
+            db.Payments.Add(new Payment
+            {
+                Id = payment, LicenseId = s.Kit.LicenseId, WpfCustomerId = s.Customer, Amount = Price,
+                ReferansNo = Guid.NewGuid().ToString("N"), PaidAt = at, ApprovedAt = at, CreatedAt = at, UpdatedAt = at,
+                Status = PaymentStatus.Approved, ApprovalSource = PaymentApprovalSource.BankHuman,
+            });
+            db.PaymentShipmentSteps.Add(new PaymentShipmentStep
+            {
+                Id = Guid.NewGuid(), PaymentId = payment, LicenseId = s.Kit.LicenseId, CustomerKey = order.CustomerId,
+                State = PaymentShipmentStepState.Bound, Version = 1, CreatedAt = at, StateChangedAt = at,
+                Orders = [new PaymentShipmentStepOrder
+                {
+                    OrderId = order.Id, LicenseId = s.Kit.LicenseId, PriceAtApproval = Price,
+                    BoundShipmentId = order.ShipmentId, BoundSetAt = at,
+                }],
+            });
+            return Task.CompletedTask;
+        });
+        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        {
+            var row = await db.Payments.SingleAsync(p => p.Id == payment);
+            row.Status = PaymentStatus.Pending;
+            row.ApprovedAt = null;
+            row.ApprovalSource = null;
+        }));
+        await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+    }
+
+    [Fact]
+    public async Task SonOkumadanSonraHavuzDegisti_MesajSabitlenmez()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var other = Guid.NewGuid();
+        await s.Kit.SeedProjectionAsync(other);
+        var order = await SaleAsync(s);
+        await s.Kit.WithDbAsync(async db =>
+        {
+            var group = Guid.NewGuid().ToString("N");
+            foreach (var member in await db.WpfCustomerProjections.Where(p => p.Id == s.Customer || p.Id == other).ToListAsync())
+                member.GroupId = group;
+            (await db.Licenses.SingleAsync(l => l.Id == s.Kit.LicenseId)).PersonBalancePoolSince = Kit.StartedAt;
+            db.CustomerBalances.Add(new CustomerBalance
+            {
+                Id = Guid.NewGuid(), LicenseId = s.Kit.LicenseId, WpfCustomerId = other, Balance = 200m, UpdatedAt = Kit.StartedAt,
+            });
+        });
+        var before = await SnapshotAsync(s);
+        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        {
+            var row = await db.CustomerBalances.SingleAsync(b => b.WpfCustomerId == other);
+            row.Balance += 100m;
+            row.UpdatedAt = DateTimeOffset.UtcNow;
+        }));
+        var request = Request(s, Line(order, ReturnKind.Exchange, target: s.Target));
+        var act = () => SaveAsync(s, request);
+        (await act.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+        (await SnapshotAsync(s)).Should().BeEquivalentTo(before with { Balances = [300m] });
     }
 
     /// <summary>

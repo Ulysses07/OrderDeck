@@ -27,8 +27,8 @@ public sealed record ReturnPayment(bool Paid, decimal EligibleAmount)
 /// <list type="number">
 ///   <item><b>Banka onayı.</b> Siparişin dışlanmamış <see cref="PaymentShipmentStepOrder"/> satırı canlı adımda
 ///   (<c>Reverting</c> ya da <c>Closed</c> değil), bağı ve damgası siparişin bugünkü bağıyla aynı, ödemesi <c>Approved</c> ve
-///   sipariş aynı lisans ve müşterinin geçerli dosyasında. Ödenen tutar onay fiyatıdır (<c>PriceAtApproval</c>;
-///   <c>ShippingStepBinding.BindAsync</c> bağda bunu ödendiği fiyat sayar).</item>
+///   sipariş aynı lisans ve müşterinin geçerli dosyasında. Onay fiyatı üst sınırdır. Eksik tahsilat
+///   yalnız tek ürünlü kapsamda ürüne bağlanabilir.</item>
 ///   <item><b>Bakiye.</b> Bir kapsamda (<see cref="PaymentRequestRecord.ScopeKey"/>) siparişi
 ///   <see cref="PaymentRequestRecordOrder.OrderId"/> ile kapsayan son kesin (<see cref="PaymentRequestState.Delivered"/>)
 ///   isteğin tamamı bakiyeden karşılanmış (<c>FullyFromBalance</c>). Masaüstünün ölçütüyle aynı, kapsam başına: öbür
@@ -67,8 +67,9 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     /// <param name="licenseId">Lisans: bütün kanıtlar bu lisanstan okunur.</param>
     /// <param name="orders">Siparişler (çağıranın okuduğu hâl).</param>
     /// <param name="ct">İptal.</param>
+    /// <param name="hold">Kayıt sonunda okunan kanıtları işlem bitene kadar koru.</param>
     public async Task<IReadOnlyDictionary<Guid, ReturnPayment>> ReadAsync(
-        Guid licenseId, IReadOnlyList<Order> orders, CancellationToken ct)
+        Guid licenseId, IReadOnlyList<Order> orders, CancellationToken ct, bool hold = false)
     {
         ArgumentNullException.ThrowIfNull(orders);
         var result = new Dictionary<Guid, ReturnPayment>();
@@ -83,20 +84,20 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         if (candidates.Count == 0) return result;
 
         var ids = candidates.Select(o => o.Id).ToList();
-        var steps = await StepRowsAsync(licenseId, ids, ct);
-        var requests = await RequestsAsync(licenseId, ids, ct);
-        var files = await ValidFilesAsync(licenseId, candidates, ct);
+        var steps = await StepRowsAsync(licenseId, ids, ct, hold);
+        var requests = await RequestsAsync(licenseId, ids, ct, hold);
+        var files = await ValidFilesAsync(licenseId, candidates, ct, hold);
         var approved = await ApprovedPaymentsAsync(licenseId,
             steps.Select(s => s.PaymentId)
                 .Concat(requests.Allocations.Where(a => a.PaymentId is not null).Select(a => a.PaymentId!.Value)),
-            ct);
+            ct, hold);
 
         var stepsByOrder = steps.ToLookup(s => s.OrderId);
         var linesByOrder = requests.Lines.ToLookup(l => l.OrderId);
         foreach (var order in candidates)
         {
             var lines = linesByOrder[order.Id].ToList();
-            if (Proof(order, stepsByOrder[order.Id].ToList(), lines, requests.Records, files.Contains(order.Id), approved)
+            if (Proof(order, stepsByOrder[order.Id].ToList(), lines, requests, files.Contains(order.Id), approved)
                 is not { } proof)
                 continue;
 
@@ -109,24 +110,46 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
 
     /// <summary>Siparişin ödeme kanıtı ve ödenen tutarı (sınıf özeti, "Kanıt sırası"); kanıt yoksa null.</summary>
     private static PaymentProof? Proof(
-        Order order, List<StepRow> steps, List<RequestLine> lines, IReadOnlyDictionary<Guid, RequestRow> records,
-        bool validFile, IReadOnlySet<Guid> approved)
+        Order order, List<StepRow> steps, List<RequestLine> lines, Requests requests,
+        bool validFile, IReadOnlyDictionary<Guid, decimal> approved)
     {
         var live = steps
             .Where(s => s.State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed)
-                        && approved.Contains(s.PaymentId)
+                        && approved.ContainsKey(s.PaymentId)
                         && s.BoundShipmentId is { } bound && bound == order.ShipmentId
                         && s.BoundSetAt is { } boundAt && boundAt == order.ShipmentSetAt)
             .ToList();
         if (validFile && live.Count > 0)
-            return new PaymentProof(live.Min(s => s.PriceAtApproval), live.Min(s => s.CreatedAt), FromRequest: null,
+        {
+            var ceiling = live.Min(s => s.PriceAtApproval);
+            var paid = 0m;
+            foreach (var step in live)
+            {
+                if (step.RecordId is not { } id)
+                {
+                    // Eski adımlarda talep yok. Aynı tahsilatı birden çok ürüne dağıtma.
+                    if (step.SingleOrder) paid = Math.Max(paid, approved[step.PaymentId]);
+                    continue;
+                }
+                if (!requests.Records.TryGetValue(id, out var record) || !lines.Any(l => l.RecordId == id))
+                    continue;
+
+                var amount = ProductPayment(record, requests, approved, NoPayments);
+                if (requests.ScopeSizes.GetValueOrDefault(id) == 1)
+                    paid = Math.Max(paid, amount);
+                else if (record.ProductTotal is > 0m && amount >= record.ProductTotal &&
+                         lines.First(l => l.RecordId == id).PriceAtRequest is { } price)
+                    paid = Math.Max(paid, price);
+            }
+            return new PaymentProof(Math.Min(ceiling, paid), live.Min(s => s.CreatedAt), FromRequest: null,
                 live.Select(s => s.PaymentId).ToHashSet());
+        }
 
         // Kapsam başına (masaüstünün CorrectedPaymentRequests ölçütü): bir kapsamın siparişi kapsayan son kesin isteği
         // tamamen bakiyeden karşılandıysa ödendi; öbür kapsamın sonraki isteği bunu düşürmez. Birden çok kapsam uyarsa
         // en son istek kanıttır.
         var last = Newest(lines
-                .Select(l => (Line: l, Record: records.GetValueOrDefault(l.RecordId)))
+                .Select(l => (Line: l, Record: requests.Records.GetValueOrDefault(l.RecordId)))
                 .Where(x => x.Record is { State: PaymentRequestState.Delivered })
                 .GroupBy(x => x.Record!.ScopeKey, StringComparer.Ordinal)
                 .Select(scope => Newest(scope).First())
@@ -157,7 +180,7 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
 
     /// <summary>Kanıttan sonra doğrulanan, henüz ödenen tutara girmemiş fark (sınıf özeti, "Sonradan doğrulanan fark").</summary>
     private static decimal VerifiedIncrease(
-        PaymentProof proof, List<RequestLine> lines, Requests requests, IReadOnlySet<Guid> approved)
+        PaymentProof proof, List<RequestLine> lines, Requests requests, IReadOnlyDictionary<Guid, decimal> approved)
     {
         // Bağ anı bilinmeyen eski dekont bağında "sonra" tanımsızdır: fark doğrulanmaz.
         if (proof.Since is not { } since) return 0m;
@@ -174,20 +197,7 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         {
             if (line.PriceAtRequest is not { } atRequest || atRequest <= verified) continue;
 
-            var money = requests.Allocations
-                .Where(a => a.ExpectationId == record!.Id
-                            && (a.Kind == PaymentAllocationKind.OffBank
-                                || a.PaymentId is { } payment && approved.Contains(payment)
-                                                             && !proof.OwnPayments.Contains(payment)))
-                .Sum(a => a.Amount);
-            if (record!.State == PaymentRequestState.Delivered) money += record.AppliedAmount ?? 0m;
-
-            // İstekte istenen kargo ücreti (PaymentExpectationMath.RequestedFee'nin kuralı): önce o karşılanır.
-            var fee = record is { TotalBeforeBalance: { } beforeBalance, ProductTotal: { } productTotal }
-                      && beforeBalance > productTotal
-                ? beforeBalance - productTotal
-                : 0m;
-            var productPaid = money - fee;
+            var productPaid = ProductPayment(record!, requests, approved, proof.OwnPayments);
             if (productPaid <= 0m) continue;
 
             verified += Math.Min(atRequest - verified, productPaid);
@@ -196,27 +206,46 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         return verified - proof.Paid;
     }
 
+    private static decimal ProductPayment(RequestRow record, Requests requests,
+        IReadOnlyDictionary<Guid, decimal> approved, IReadOnlySet<Guid> alreadyCounted)
+    {
+        var allocations = requests.Allocations.Where(a => a.ExpectationId == record.Id).ToList();
+        var money = allocations.Where(a => a.Kind == PaymentAllocationKind.OffBank).Sum(a => a.Amount);
+        foreach (var group in allocations.Where(a => a.Kind == PaymentAllocationKind.Payment).GroupBy(a => a.PaymentId))
+            if (group.Key is { } id && !alreadyCounted.Contains(id) && approved.TryGetValue(id, out var received))
+                money += Math.Min(received, group.Sum(a => a.Amount));
+
+        if (record.State == PaymentRequestState.Delivered) money += record.AppliedAmount ?? 0m;
+        var fee = record is { TotalBeforeBalance: { } before, ProductTotal: { } total }
+            ? Math.Max(0m, before - total) : 0m;
+        return Math.Max(0m, money - fee);
+    }
+
     /// <summary>Siparişlerin dışlanmamış adım satırları, adımın hâli ve ödemesiyle. İzlemesiz.</summary>
-    private async Task<List<StepRow>> StepRowsAsync(Guid licenseId, List<Guid> orderIds, CancellationToken ct)
+    private async Task<List<StepRow>> StepRowsAsync(Guid licenseId, List<Guid> orderIds, CancellationToken ct, bool hold)
     {
         var rows = new List<StepRow>();
+        var steps = db.PaymentShipmentSteps.WithHoldLock(hold).AsNoTracking().Where(s => s.LicenseId == licenseId);
+        var lines = db.PaymentShipmentStepOrders.WithHoldLock(hold).AsNoTracking().Where(r => r.LicenseId == licenseId);
+        var linked = from line in lines join step in steps on line.StepId equals step.Id select new { line, step };
         foreach (var chunk in orderIds.Chunk(LoadChunk))
-            rows.AddRange(await db.PaymentShipmentStepOrders.AsNoTracking()
-                .Where(r => r.LicenseId == licenseId && chunk.Contains(r.OrderId) && !r.Excluded
-                            && r.Step.LicenseId == licenseId)
-                .Select(r => new StepRow(r.OrderId, r.Step.PaymentId, r.Step.State, r.Step.CreatedAt, r.PriceAtApproval,
-                    r.BoundShipmentId, r.BoundSetAt))
+            rows.AddRange(await linked
+                .Where(r => chunk.Contains(r.line.OrderId) && !r.line.Excluded)
+                .Select(r => new StepRow(r.line.OrderId, r.step.PaymentId, r.step.State, r.step.CreatedAt,
+                    r.line.PriceAtApproval, r.line.BoundShipmentId, r.line.BoundSetAt, r.line.RecordId,
+                    r.line.RecordId == null && !linked.Any(other => other.step.PaymentId == r.step.PaymentId
+                        && other.line.OrderId != r.line.OrderId)))
                 .ToListAsync(ct));
         return rows;
     }
 
     /// <summary>Siparişleri kapsayan istekler: satırları, kayıtları, kapsadıkları farklı sipariş sayısı ve geri alınmamış
     /// tahsilat tahsisleri (<c>Payment</c>, <c>OffBank</c>). İzlemesiz.</summary>
-    private async Task<Requests> RequestsAsync(Guid licenseId, List<Guid> orderIds, CancellationToken ct)
+    private async Task<Requests> RequestsAsync(Guid licenseId, List<Guid> orderIds, CancellationToken ct, bool hold)
     {
         var lines = new List<RequestLine>();
         foreach (var chunk in orderIds.Chunk(LoadChunk))
-            lines.AddRange(await db.PaymentRequestRecordOrders.AsNoTracking()
+            lines.AddRange(await db.PaymentRequestRecordOrders.WithHoldLock(hold).AsNoTracking()
                 .Where(o => o.LicenseId == licenseId && chunk.Contains(o.OrderId))
                 .Select(o => new RequestLine(o.RecordId, o.OrderId, o.PriceAtRequest))
                 .ToListAsync(ct));
@@ -227,20 +256,20 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         var allocations = new List<AllocationRow>();
         foreach (var chunk in recordIds.Chunk(LoadChunk))
         {
-            foreach (var record in await db.PaymentRequestRecords.AsNoTracking()
+            foreach (var record in await db.PaymentRequestRecords.WithHoldLock(hold).AsNoTracking()
                          .Where(r => r.LicenseId == licenseId && chunk.Contains(r.Id))
                          .Select(r => new RequestRow(r.Id, r.ScopeKey, r.State, r.ProductTotal, r.TotalBeforeBalance,
                              r.AppliedAmount, r.FullyFromBalance, r.StartedAt, r.FinishedAt))
                          .ToListAsync(ct))
                 records[record.Id] = record;
 
-            scope.AddRange((await db.PaymentRequestRecordOrders.AsNoTracking()
+            scope.AddRange((await db.PaymentRequestRecordOrders.WithHoldLock(hold).AsNoTracking()
                     .Where(o => chunk.Contains(o.RecordId))
                     .Select(o => new { o.RecordId, o.OrderId })
                     .ToListAsync(ct))
                 .Select(o => (o.RecordId, o.OrderId)));
 
-            allocations.AddRange(await db.PaymentExpectationAllocations.AsNoTracking()
+            allocations.AddRange(await db.PaymentExpectationAllocations.WithHoldLock(hold).AsNoTracking()
                 .Where(a => a.LicenseId == licenseId && chunk.Contains(a.ExpectationId) && a.ReversedAt == null
                             && (a.Kind == PaymentAllocationKind.Payment || a.Kind == PaymentAllocationKind.OffBank))
                 .Select(a => new AllocationRow(a.ExpectationId, a.Kind, a.Amount, a.PaymentId))
@@ -254,14 +283,14 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     }
 
     /// <summary>Aynı lisansta var olan ve müşterisi siparişin müşterisiyle aynı asıl kayda çözülen dosyaya bağlı siparişler.</summary>
-    private async Task<HashSet<Guid>> ValidFilesAsync(Guid licenseId, List<Order> orders, CancellationToken ct)
+    private async Task<HashSet<Guid>> ValidFilesAsync(Guid licenseId, List<Order> orders, CancellationToken ct, bool hold)
     {
         var linked = orders.Where(o => o.ShipmentId is not null && o.CustomerId.Length > 0).ToList();
         if (linked.Count == 0) return [];
 
         var shipments = new Dictionary<Guid, string>();
         foreach (var chunk in linked.Select(o => o.ShipmentId!.Value).Distinct().Chunk(LoadChunk))
-            foreach (var shipment in await db.Shipments.AsNoTracking()
+            foreach (var shipment in await db.Shipments.WithHoldLock(hold).AsNoTracking()
                          .Where(s => s.LicenseId == licenseId && chunk.Contains(s.Id))
                          .Select(s => new { s.Id, s.CustomerId })
                          .ToListAsync(ct))
@@ -279,14 +308,15 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     }
 
     /// <summary>Verilen ödemelerden bu lisansta <c>Approved</c> olanlar.</summary>
-    private async Task<HashSet<Guid>> ApprovedPaymentsAsync(Guid licenseId, IEnumerable<Guid> paymentIds, CancellationToken ct)
+    private async Task<Dictionary<Guid, decimal>> ApprovedPaymentsAsync(Guid licenseId, IEnumerable<Guid> paymentIds, CancellationToken ct, bool hold)
     {
-        var approved = new HashSet<Guid>();
+        var approved = new Dictionary<Guid, decimal>();
         foreach (var chunk in paymentIds.Distinct().Chunk(LoadChunk))
-            approved.UnionWith(await db.Payments.AsNoTracking()
+            foreach (var payment in await db.Payments.WithHoldLock(hold).AsNoTracking()
                 .Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id) && p.Status == PaymentStatus.Approved)
-                .Select(p => p.Id)
-                .ToListAsync(ct));
+                .Select(p => new { p.Id, p.Amount })
+                .ToListAsync(ct))
+                approved[payment.Id] = payment.Amount;
         return approved;
     }
 
@@ -298,7 +328,7 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
 
     private sealed record StepRow(
         Guid OrderId, Guid PaymentId, PaymentShipmentStepState State, DateTimeOffset CreatedAt, decimal PriceAtApproval,
-        Guid? BoundShipmentId, DateTimeOffset? BoundSetAt);
+        Guid? BoundShipmentId, DateTimeOffset? BoundSetAt, Guid? RecordId, bool SingleOrder);
 
     private sealed record RequestLine(Guid RecordId, Guid OrderId, decimal? PriceAtRequest);
 

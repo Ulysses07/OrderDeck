@@ -86,10 +86,11 @@ public static class StockCancellationPolicy
 
         var rows = accepted.Where(e => e.Order.LicenseId == licenseId).DistinctBy(e => e.Order.Id).ToList();
         var deciding = rows
-            .Where(e => e.Order.CancelledAt is not null && (!e.WasCancelled || IsAwaiting(e.Order.StockCancellation)))
+            .Where(e => e.Order.CancelledAt is not null && (!e.WasCancelled || IsAwaiting(e.Order.StockCancellation))
+                || e.Order.StockCancellation == StockCancellation.AfterShipment && e.PreviousLink != e.Order.ShipmentId)
             .ToList();
         var links = deciding
-            .SelectMany(e => new[] { e.Order.ShipmentId, e.WasCancelled ? null : e.PreviousLink })
+            .SelectMany(e => new[] { e.Order.ShipmentId, e.PreviousLink })
             .OfType<Guid>()
             .Distinct()
             .ToList();
@@ -101,10 +102,15 @@ public static class StockCancellationPolicy
         foreach (var (order, wasCancelled, previousLink, linkKnown) in rows)
         {
             ShipmentStatus? status = null;
-            // İlk iptalde önceki Shipped bağı aynı istekte silinse de ürün kargodadır.
-            if (!wasCancelled && previousLink is { } previous
+            // Aynı istekte gelen çelişkili bağ ilk iptalde, tekrarda veya geri almada sevk kanıtını silemez.
+            if ((!wasCancelled && order.CancelledAt is not null || order.StockCancellation == StockCancellation.AfterShipment)
+                && previousLink is { } previous
                 && statuses.TryGetValue(previous, out var before) && before == ShipmentStatus.Shipped)
+            {
+                // İptal, tekrar gönderimi veya geri alma fiziksel iadenin bağını silemez.
+                order.ShipmentId = previous;
                 status = ShipmentStatus.Shipped;
+            }
             else if (order.ShipmentId is { } link && statuses.TryGetValue(link, out var linked))
                 status = linked;
 
