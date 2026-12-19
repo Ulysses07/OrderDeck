@@ -344,7 +344,10 @@ internal static class SalesSyncS1MigrationScenario
             s.ChangeSeq > 0 && s.Version == 0 && s.AmountDerivedAt == null &&
             s.CommandedAt == null && s.OriginReplicaId == null);
 
-        var order = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == seed.SampleOrderId);
+        //    Orders da öyle: model iade göçünün (G10) sütunlarını taşır.
+        var order = await db.Orders.AsNoTracking().Where(o => o.Id == seed.SampleOrderId)
+            .Select(o => new { o.ChangeSeq, o.ShipmentId, o.SessionReleasedAt, o.PaidPrice })
+            .SingleAsync();
         order.ChangeSeq.Should().BeGreaterThan(0);
         order.ShipmentId.Should().BeNull();
         order.SessionReleasedAt.Should().BeNull();

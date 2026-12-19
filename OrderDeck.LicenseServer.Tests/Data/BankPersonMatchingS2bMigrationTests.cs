@@ -307,7 +307,13 @@ internal static class BankPersonMatchingS2bMigrationScenario
         }
 
         await using (var db = S2a.NewDb(connectionString))
-            await db.GetService<IMigrator>().MigrateAsync(target, ct);
+        {
+            var migrator = db.GetService<IMigrator>();
+            await migrator.MigrateAsync(target, ct);
+            // Hizmetler güncel modelle çalışır: uygulamanın açılıştaki şemasına getir. Sonraki göçler bu satırlara
+            // dokunmaz, ama güncel model onların sütunlarını ister (silme, iade göçünün (G10) Orders sütunlarını okur).
+            await migrator.MigrateAsync(null, ct);
+        }
 
         // (1) Dekont onayı: öneri asıl kayıt, karar onu doğrular, taşınan bağ tazelenir.
         await using (var db = S2a.NewDb(connectionString))

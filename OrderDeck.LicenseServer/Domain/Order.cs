@@ -140,4 +140,48 @@ public sealed class Order
     /// Eşzamanlılık jetonu DEĞİL (jeton <see cref="SyncVersion"/>). InMemory
     /// sağlayıcısında hep 0 kalır; bkz. <see cref="WpfCustomerProjection.ChangeSeq"/>.</summary>
     public long ChangeSeq { get; set; }
+
+    // ── İade ve iptalde stok (iade planı 2026-12-16 G10). Hepsi boş olabilir: göç doldurmaz; göç öncesi satırlarda,
+    //    eski imajın yazdığı satırlarda ve lisansın iade kuralı açılmadan (License.StockCancellationEnabledAt boşken)
+    //    NULL kalırlar.
+
+    /// <summary>İptalin kargo kararına göre stok sınıfı (G14). Boş: iptal yok, geri alındı ya da iptal kural açılmadan
+    /// önce kabul edildi (sınıfsız eski iptal, toplu düzeltilmez).</summary>
+    public StockCancellation? StockCancellation { get; set; }
+
+    /// <summary>
+    /// Siparişin fiziksel dönüşünü kaydeden paket (<see cref="ReturnBatch"/>). Sipariş bir adettir, iadesi tektir: bağ
+    /// boşken bir kez dolar, sonra değişmez. <see cref="SyncVersion"/> ile birlikte eşzamanlılık jetonudur; aynı satırı
+    /// iki paket yazamaz. Yabancı anahtar <c>(LicenseId, ReturnBatchId)</c>: başka lisansın paketine bağlanamaz.
+    /// </summary>
+    public Guid? ReturnBatchId { get; set; }
+
+    /// <summary>Paketteki satır türü; <see cref="ReturnBatchId"/> ile birlikte dolar.</summary>
+    public ReturnKind? ReturnedAs { get; set; }
+
+    /// <summary>Hasarlı satırın "Para iade edilsin mi?" yanıtı; diğer türlerde boş.</summary>
+    public bool? RefundDamaged { get; set; }
+
+    /// <summary>Kayıt anında satırın alacağa katılabilen kanıtlı tutarı (G08); ödenmemiş ya da iptalli satırda 0.</summary>
+    public decimal? ReturnEligibleAmount { get; set; }
+}
+
+/// <summary>
+/// İptalin kargo kararına göre stok sınıfı (iade planı 2026-12-16 G10, G14). Kolon <c>tinyint</c>; değerler kalıcıdır,
+/// değişmez.
+/// </summary>
+public enum StockCancellation : byte
+{
+    /// <summary>Kargoya çıkmadan iptal: bağsız olduğu kanıtlı ya da dosya Pending, Held veya RecipientPays. Stok hedefi
+    /// 0.</summary>
+    BeforeShipment = 0,
+
+    /// <summary>Dosya Shipped iken iptal: ürün müşteride, fiziksel dönüşe dek stok hedefi −1.</summary>
+    AfterShipment = 1,
+
+    /// <summary>Kargo bağı bilinmiyor; karar gelene dek stok hedefi −1.</summary>
+    AwaitingLink = 2,
+
+    /// <summary>Kargo kimliği var, aynı lisansın dosyası henüz yok; karar gelene dek stok hedefi −1.</summary>
+    AwaitingShipment = 3,
 }
