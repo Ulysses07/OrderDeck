@@ -201,7 +201,8 @@ SalesSync__ForceEndSilenceMinutes=15
 # "İptal edilmiş bilgisayarın kopyası (son 14 gün): N (sayılmaz)" satırında
 # görünür. PC yeniden açılıp etkinleşirse ya da kopyası iptalden sonra yine
 # görülürse kendiliğinden yeniden sayılır. Veritabanı başka bir PC'ye
-# kopyalanmış (klon izi olan) kopya iptalden sonra da sayılır. İptalden önce
+# kopyalanmış (klon izi olan) kopya iptalden sonra da sayılır; klon izi
+# `sales-sync status` çıktısında görünür. İptalden önce
 # PC'nin gerçekten kullanılmadığından emin ol: açılış damgası bir kez yazılır,
 # geri alınmaz; sonradan eski sürümle geri dönen PC yayın dışı oturumu sıradan
 # bir uzak yayın gibi görür.
