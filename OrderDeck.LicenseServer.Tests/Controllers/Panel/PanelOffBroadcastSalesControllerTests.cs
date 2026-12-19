@@ -38,6 +38,10 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
     private static readonly string[] CancelFields = ["requestId", "cancelled"];
     private static readonly string[] CurrentFields = ["id", "version", "cancelled"];
 
+    /// <summary>Retin üyeleri: ProblemDetails'in standartları ve panele izin verilen ekler (PA-01).</summary>
+    private static readonly string[] ProblemFields =
+        ["type", "title", "status", "detail", "instance", "traceId", "orderIds", "productIds", "orderId", "current"];
+
     private enum Phase { Live, Released }
 
     private sealed class Factory(string connection) : RelationalApiFactory(connection)
@@ -248,8 +252,10 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
             (inShipped.Id, inShipped.SyncVersion, false), (foreign.Id, foreign.SyncVersion, false),
         });
 
-        // session-live: canlı yayındaki satır.
-        await RejectedAsync(owner, path, "session-live", personal, (onAir.Id, onAir.SyncVersion));
+        // session-live: canlı yayındaki satır. Masaüstünün ekleri (yayının sahibi bilgisayarın adı, son sinyali, yayın
+        // kimliği) panele taşınmaz (PA-01).
+        var onAirProblem = await RejectedAsync(owner, path, "session-live", personal, (onAir.Id, onAir.SyncVersion));
+        FieldsOf(onAirProblem).Should().NotContain(["machine", "ownerLastSeenAt", "sessionId"]);
 
         // Ucun kuralları: aksi hâlde iptal edilebilir satır (spare) hiçbir retle yazılmaz.
         var spareLine = (spare.Id, spare.SyncVersion);
@@ -478,8 +484,8 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
     }
 
     /// <summary>
-    /// Yeni istek kimliğiyle iptal gönderir; 409 ve beklenen <c>title</c> ister. Yanıtta kişisel metin yoktur; varsa
-    /// <c>current</c>'ın her öğesi yalnız <see cref="CurrentFields"/> taşır.
+    /// Yeni istek kimliğiyle iptal gönderir; 409 ve beklenen <c>title</c> ister. Yanıtta kişisel metin yoktur, üyeleri
+    /// <see cref="ProblemFields"/>'tandır; varsa <c>current</c>'ın her öğesi yalnız <see cref="CurrentFields"/> taşır.
     /// </summary>
     private static async Task<JsonElement> RejectedAsync(
         HttpClient client, string path, string title, IReadOnlyList<string> personal,
@@ -490,6 +496,7 @@ public sealed class PanelOffBroadcastSalesControllerTests(SqlServerContainerFixt
         TitleOf(raw).Should().Be(title, raw);
         foreach (var text in personal) raw.Should().NotContain(text, $"{title}: ad ve mesaj metni yanıtta yok");
         var problem = Parse(raw);
+        FieldsOf(problem).Should().BeSubsetOf(ProblemFields, $"{title}: yalnız izinli ekler");
         if (problem.TryGetProperty("current", out var current))
             foreach (var row in current.EnumerateArray())
                 FieldsOf(row).Should().BeEquivalentTo(CurrentFields, title);
