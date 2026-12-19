@@ -1,8 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.CustomerSync;
-using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.LicenseServer.Services.Returns;
@@ -35,7 +35,10 @@ public sealed record ReturnPayment(bool Paid, decimal EligibleAmount)
 ///   kapsamın sonraki isteği bunu düşürmez. Ödenen tutar ilk <c>PaidPrice</c>, yoksa istekteki fiyat, o da yoksa fiyat.</item>
 ///   <item><b>Eski dekont akışı.</b> Ürün bazında adım satırı hiç yoksa mevcut sistemin ödeme saydığı kargo bağı: sipariş aynı
 ///   lisans ve müşterinin geçerli dosyasında. Ödenen tutar <c>PaidPrice ?? Price</c>. Geri alınmış ya da reddedilmiş onayın
-///   satırı varsa bu yol onu canlandırmaz.</item>
+///   satırı varsa bu yol onu canlandırmaz. Plan gereği ("ürün bazında başka kayıt yoksa") her dışlanmamış adım satırı bu
+///   yolu kapatır; siparişi bağlamamış onaylı ödemenin satırı da (ör. başka yoldan bağlı siparişi atlayan koşucu, kargolanmış
+///   dosyada geri almadan sonra yeniden onay). O sipariş ödenmiş olsa da kanıtsız döner: bilerek temkinli, eksik alacağı
+///   sahip kart geçmişiyle karşılaştırarak düzeltir (G34).</item>
 /// </list>
 /// <para>İki yoldaki ödenen tutar <see cref="LabelRules.PaidPriceOnCorrection"/> kuralıyla çözülür: ödenmiş etiketin ilk
 /// düzeltmede saklanan fiyatı, saklanmamışsa düzeltmeden önceki fiyat. Geçerli dosya: siparişin <c>ShipmentId</c>'si aynı
@@ -269,7 +272,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             linked.Select(o => o.CustomerId).Concat(shipments.Values.Where(c => c.Length > 0)), ct);
         return linked
             .Where(o => shipments.TryGetValue(o.ShipmentId!.Value, out var owner) && owner.Length > 0
-                        && string.Equals(KeyOf(canonical[o.CustomerId]), KeyOf(canonical[owner]), StringComparison.Ordinal))
+                        && string.Equals(ShippingOrderInputs.KeyOf(canonical[o.CustomerId]),
+                            ShippingOrderInputs.KeyOf(canonical[owner]), StringComparison.Ordinal))
             .Select(o => o.Id)
             .ToHashSet();
     }
@@ -285,10 +289,6 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
                 .ToListAsync(ct));
         return approved;
     }
-
-    /// <summary>Asıl kaydın karşılaştırma biçimi: GUID'li ("N") kayıt küçük harf "N", GUID'siz yerel müşteri ham.</summary>
-    private static string KeyOf(string canonicalCustomer) =>
-        PaymentPersonKey.TryParseGuid(canonicalCustomer, out var id) ? id.ToString("N") : canonicalCustomer;
 
     /// <param name="Paid">Kanıtın ödenen tutarı.</param>
     /// <param name="Since">Kanıtın anı; fark yalnız bundan sonra başlayan isteklerden doğrulanır. Boşsa fark doğrulanmaz.</param>

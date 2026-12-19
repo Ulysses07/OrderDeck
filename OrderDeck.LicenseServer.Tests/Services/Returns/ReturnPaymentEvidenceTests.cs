@@ -16,8 +16,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.Returns;
 /// Güncel fiyat, <c>PaidPrice</c>, istek, kargo tarihi ya da karttaki serbest tutarlı iade tek başına tahsilat değildir.
 /// Kural testi: InMemory yeterli, okuyucu yalnız okur. Kimlik alanları koşumda üretilir, kişisel veri yok.
 ///
-/// <para>Net tutarlar G07'nin kuralıyla gösterilir: hata müşterideyse matrahtan tek dönüş ücreti (örnekte 150 ₺) düşer.
-/// G07'nin hesaplayıcısı bu dalda henüz yok; burada yalnız matrahın değeri sınanır.</para>
+/// <para>Net tutarlar G07'nin hesaplayıcısından (<see cref="ReturnPricing.Calculate"/>) gelir: hata müşterideyse
+/// matrahtan tek dönüş ücreti (örnekte 150 ₺) düşer.</para>
 /// </summary>
 public sealed class ReturnPaymentEvidenceTests
 {
@@ -25,6 +25,11 @@ public sealed class ReturnPaymentEvidenceTests
     private const decimal ReturnFee = 150m;
 
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+
+    /// <summary>Tek sağlam iade satırının alacağı, hata müşteride (G07).</summary>
+    private static decimal Net(decimal eligible) =>
+        ReturnPricing.Calculate([new PricedReturnLine(ReturnKind.Refund, false, null, eligible)], ourFault: false,
+            fee: ReturnFee).Credit;
 
     [Fact]
     public async Task OdendiBin_DuzeltmeKanitsizArtmaz()
@@ -44,14 +49,14 @@ public sealed class ReturnPaymentEvidenceTests
 
         var unverified = (await w.ReadAsync(order))[order.Id];
         unverified.Should().Be(new ReturnPayment(true, 1000m));
-        (unverified.EligibleAmount - ReturnFee).Should().Be(850m);
+        Net(unverified.EligibleAmount).Should().Be(850m);
 
         // +200 ayrı bir onaylı havaleyle yalnız bu siparişin fark isteğine tahsis edildi: doğrulandı.
         w.Allocate(difference, 200m, w.AddPayment(200m, T0.AddHours(4)));
 
         var verified = (await w.ReadAsync(order))[order.Id];
         verified.Should().Be(new ReturnPayment(true, 1200m));
-        (verified.EligibleAmount - ReturnFee).Should().Be(1050m);
+        Net(verified.EligibleAmount).Should().Be(1050m);
     }
 
     [Fact]
@@ -79,7 +84,7 @@ public sealed class ReturnPaymentEvidenceTests
         foreach (var order in new[] { receipt, bank })
         {
             result[order.Id].Should().Be(new ReturnPayment(true, 1000m));
-            (result[order.Id].EligibleAmount - ReturnFee).Should().Be(850m);
+            Net(result[order.Id].EligibleAmount).Should().Be(850m);
         }
 
         w.Db.ChangeTracker.HasChanges().Should().BeFalse("okuyucu yazmaz");
