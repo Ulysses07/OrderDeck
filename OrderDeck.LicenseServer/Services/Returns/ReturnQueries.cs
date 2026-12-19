@@ -3,7 +3,11 @@ using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.BroadcastPosts;
+using OrderDeck.LicenseServer.Services.Catalog;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Stock;
+using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Returns;
 
@@ -26,13 +30,21 @@ public sealed class ReturnQueries
     /// </summary>
     private const int CandidateWindow = MaxCustomers * 5;
 
+    /// <summary>Tek sorguya giren en çok Id (SQL Server'ın 2100 parametre sınırının altında).</summary>
+    private const int LoadChunk = 1000;
+
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _resolver;
+    private readonly ReturnPaymentEvidence _evidence;
+    private readonly IBroadcastMediaStorage _storage;
 
-    public ReturnQueries(LicenseDbContext db, CustomerIdResolver resolver)
+    public ReturnQueries(
+        LicenseDbContext db, CustomerIdResolver resolver, ReturnPaymentEvidence evidence, IBroadcastMediaStorage storage)
     {
         _db = db;
         _resolver = resolver;
+        _evidence = evidence;
+        _storage = storage;
     }
 
     /// <summary>
@@ -103,6 +115,230 @@ public sealed class ReturnQueries
             .ToList();
     }
 
+    /// <summary>
+    /// Müşterinin iade edilebilir satırları ve lisansın dönüş ücreti (iade planı G23). Müşteri kimliği asıl kayda çözülür
+    /// (birleşmiş kopyanın kimliği de gelebilir); asıl kaydın ve gerçek kopyalarının bu lisanstaki siparişleri taranır,
+    /// aynı kişi grubundaki (<c>GroupId</c>) ayrı müşteriler taranmaz. Her satıra kayıtla aynı kural uygulanır
+    /// (<see cref="ReturnEligibility.Allows"/>); aslı doğrulanmamış kesin yedek (<see cref="ReturnEligibility.RequiresBackupProduct"/>)
+    /// listelenmez, doğrulanan yedek asılın ürünüyle gösterilir. Matrah G08'in kanıtıdır (<see cref="ReturnPaymentEvidence"/>).
+    ///
+    /// <para>Salt okuma: siparişe, sürüme, deftere ve yedek bağına yazmaz. Kayıt (G28) aynı koşulları S10 kilidi altında
+    /// yeniden doğrular.</para>
+    /// </summary>
+    public async Task<ReturnOptionsDto> OptionsAsync(Guid licenseId, Guid customerId, CancellationToken ct)
+    {
+        var settings = await LicenseShippingSettingsStore.ReadAsync(_db, licenseId, ct);
+
+        var canonical = await _resolver.CanonicalOfAsync(licenseId, customerId, ct);
+        var person = (await _resolver.CopiesOfAsync(licenseId, [canonical], ct))
+            .Prepend(canonical)
+            .Select(id => id.ToString("N"))
+            .ToList();
+
+        // Ön süzgeç yalnız hacmi daraltır; karar her satırda ReturnEligibility.Allows'tadır.
+        var rows = await _db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && person.Contains(o.CustomerId)
+                        && o.ShipmentId != null && o.ReturnBatchId == null)
+            .ToListAsync(ct);
+
+        var shipments = new Dictionary<Guid, Shipment>();
+        foreach (var chunk in rows.Select(o => o.ShipmentId!.Value).Distinct().Chunk(LoadChunk))
+            foreach (var shipment in await _db.Shipments.AsNoTracking()
+                         .Where(s => s.LicenseId == licenseId && chunk.Contains(s.Id))
+                         .ToListAsync(ct))
+                shipments[shipment.Id] = shipment;
+
+        var allowed = rows
+            .Where(o => ReturnEligibility.Allows(o, shipments.GetValueOrDefault(o.ShipmentId!.Value)))
+            .ToList();
+        var backupParents = await VerifiedBackupParentsAsync(
+            licenseId, allowed.Where(ReturnEligibility.RequiresBackupProduct).ToList(), ct);
+        var listed = allowed
+            .Where(o => !ReturnEligibility.RequiresBackupProduct(o) || backupParents.ContainsKey(o.Id))
+            .ToList();
+        if (listed.Count == 0) return new ReturnOptionsDto(settings.Fee, settings.Version, []);
+
+        // Doğrulanan yedeğin ürünü asılınkidir; liste bu bağı siparişe yazmaz.
+        var links = listed.ToDictionary(o => o.Id, o => backupParents.TryGetValue(o.Id, out var parent)
+            ? new CatalogLink(parent.ProductId, parent.ProductVariantId)
+            : new CatalogLink(o.ProductId, o.ProductVariantId));
+        var catalog = await CatalogAsync(
+            licenseId, links.Values.Select(l => l.ProductId).OfType<Guid>().Distinct().ToList(), ct);
+        var payments = await _evidence.ReadAsync(licenseId, listed, ct);
+
+        var orders = listed
+            .Select(o => (Order: o, Shipment: shipments[o.ShipmentId!.Value]))
+            .OrderByDescending(x => x.Shipment.ShippedAt)
+            .ThenByDescending(x => x.Order.AddedAt)
+            .ThenBy(x => x.Order.Id)
+            .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog, payments[x.Order.Id]))
+            .ToArray();
+        return new ReturnOptionsDto(settings.Fee, settings.Version, orders);
+    }
+
+    /// <summary>
+    /// Kesin yedeklerden kayıtlı ebeveyni aynı lisans ve yayında geçerli asıl satış olanlar, yedek Id'sine göre asılla.
+    /// S02'nin (<c>BackupProductLink</c>) koşullarını salt okunur uygular: ebeveyn kimliği yalnız kayıttan gelir
+    /// (<see cref="ReturnEligibility.RecordedParentOf"/>), asıl <see cref="ReturnEligibility.IsBackupParent"/> olmalı ve
+    /// ürünü lisansta bulunmalı; varsa varyantı aynı lisansta o ürünün varyantı olmalı. Kilit almaz, bağ kurmaz.
+    /// </summary>
+    private async Task<Dictionary<Guid, Order>> VerifiedBackupParentsAsync(
+        Guid licenseId, List<Order> backups, CancellationToken ct)
+    {
+        var recorded = backups
+            .Select(b => (Backup: b, ParentId: ReturnEligibility.RecordedParentOf(b)))
+            .Where(x => x.ParentId is not null)
+            .ToList();
+        if (recorded.Count == 0) return [];
+
+        var parents = new Dictionary<Guid, Order>();
+        foreach (var chunk in recorded.Select(x => x.ParentId!.Value).Distinct().Chunk(LoadChunk))
+            foreach (var parent in await _db.Orders.AsNoTracking()
+                         .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id))
+                         .ToListAsync(ct))
+                parents[parent.Id] = parent;
+
+        var matched = recorded
+            .Where(x => parents.TryGetValue(x.ParentId!.Value, out var parent)
+                        && ReturnEligibility.IsBackupParent(x.Backup, parent))
+            .Select(x => (x.Backup, Parent: parents[x.ParentId!.Value]))
+            .ToList();
+        if (matched.Count == 0) return [];
+
+        // Siparişte katalog FK'si yok: yabancı veya başka ürünün varyantı yanlış bağ kurar.
+        var productIds = matched.Select(x => x.Parent.ProductId!.Value).Distinct().ToList();
+        var products = await _db.Products.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && productIds.Contains(p.Id))
+            .Select(p => p.Id)
+            .ToHashSetAsync(ct);
+        var variantIds = matched
+            .Where(x => x.Parent.ProductVariantId is not null)
+            .Select(x => x.Parent.ProductVariantId!.Value)
+            .Distinct()
+            .ToList();
+        var variants = variantIds.Count == 0
+            ? new Dictionary<Guid, Guid>()
+            : await _db.ProductVariants.AsNoTracking()
+                .Where(v => v.LicenseId == licenseId && variantIds.Contains(v.Id))
+                .ToDictionaryAsync(v => v.Id, v => v.ProductId, ct);
+
+        return matched
+            .Where(x => products.Contains(x.Parent.ProductId!.Value)
+                        && (x.Parent.ProductVariantId is not { } variantId
+                            || (variants.TryGetValue(variantId, out var owner) && owner == x.Parent.ProductId)))
+            .ToDictionary(x => x.Backup.Id, x => x.Parent);
+    }
+
+    /// <summary>Ürünler (lisansta olanlar), eksensizlikleri (<see cref="StockKeyPolicy"/>), pasifler dahil bütün varyantları
+    /// ve kapak adresleri (<see cref="ProductSearch.CoverUrlsAsync"/>: en küçük fotoğraf sırası).</summary>
+    private async Task<CatalogView> CatalogAsync(Guid licenseId, List<Guid> productIds, CancellationToken ct)
+    {
+        var products = new Dictionary<Guid, ProductRow>();
+        var axisless = new Dictionary<Guid, bool>();
+        var variants = new List<VariantRow>();
+        foreach (var chunk in productIds.Chunk(LoadChunk))
+        {
+            var owned = _db.Products.AsNoTracking().Where(p => p.LicenseId == licenseId && chunk.Contains(p.Id));
+            foreach (var product in await owned
+                         .Select(p => new ProductRow(
+                             p.Id, p.IsArchived, p.Axis1Name, p.Axis1Role, p.Axis2Name, p.Axis2Role))
+                         .ToListAsync(ct))
+                products[product.Id] = product;
+            foreach (var policy in await StockKeyPolicy.ForProducts(owned).ToListAsync(ct))
+                axisless[policy.ProductId] = policy.Axisless;
+            variants.AddRange(await _db.ProductVariants.AsNoTracking()
+                .Where(v => v.LicenseId == licenseId && chunk.Contains(v.ProductId))
+                .Select(v => new VariantRow(
+                    v.Id, v.ProductId, v.Axis1Value, v.Axis2Value, v.Axis1ValueNorm, v.Axis2ValueNorm, v.Barcode,
+                    v.IsActive))
+                .ToListAsync(ct));
+        }
+
+        var covers = await ProductSearch.CoverUrlsAsync(_db, _storage, products.Keys.ToList(), ct);
+        return new CatalogView(products, axisless, variants.ToLookup(v => v.ProductId), covers);
+    }
+
+    /// <summary>
+    /// Satırın tel biçimi. Eksenli üründe siparişin kendi varyantı (pasif olsa da) beden, renk ve barkodu verir; varyant
+    /// bağı yoksa ya da başka ürüne aitse bunlar boş kalır, bağ tahmin edilmez. Seçenekler yalnız arşivlenmemiş üründe,
+    /// etkin ve siparişinkinden farklı varyantlardır. Eksensiz üründe seçenek üretilmez; barkod yalnız aynı ürünün tek
+    /// otomatik varyantınınkidir (S07/S08), ürün geneli satır o varyanta bağlanmaz.
+    /// </summary>
+    private static ReturnOrderDto ToDto(
+        Order order, Shipment shipment, CatalogLink link, CatalogView catalog, ReturnPayment payment)
+    {
+        string? photo = null, size = null, color = null, barcode = null;
+        VariantOptionDto[] options = [];
+        if (link.ProductId is { } productId && catalog.Products.TryGetValue(productId, out var product))
+        {
+            photo = catalog.Covers.GetValueOrDefault(productId);
+            var own = catalog.Variants[productId].ToList();
+            if (catalog.Axisless.GetValueOrDefault(productId))
+            {
+                var autos = own.Where(v => v.Axis1Norm.Length == 0 && v.Axis2Norm.Length == 0).ToList();
+                if (autos.Count == 1 && (link.VariantId is null || link.VariantId == autos[0].Id))
+                    barcode = Filled(autos[0].Barcode);
+            }
+            else
+            {
+                if (link.VariantId is { } variantId && own.FirstOrDefault(v => v.Id == variantId) is { } current)
+                {
+                    (size, color) = AxesOf(product, current);
+                    barcode = Filled(current.Barcode);
+                }
+
+                if (!product.IsArchived)
+                    options = own
+                        .Where(v => v.IsActive && v.Id != link.VariantId)
+                        .OrderBy(v => v.Axis1Norm, StringComparer.Ordinal)
+                        .ThenBy(v => v.Axis2Norm, StringComparer.Ordinal)
+                        .Select(v =>
+                        {
+                            var (optionSize, optionColor) = AxesOf(product, v);
+                            return new VariantOptionDto(v.Id, optionSize, optionColor);
+                        })
+                        .ToArray();
+            }
+        }
+
+        return new ReturnOrderDto(
+            order.Id, order.SyncVersion, order.Code, order.Price, shipment.ShippedAt, photo, size, color, barcode,
+            order.CancelledAt is not null, payment.EligibleAmount, options);
+    }
+
+    /// <summary>Eksen rolüne göre beden (izleyici ekseni) ve renk (satıcı ekseni); <see cref="AxisRole"/>.</summary>
+    private static (string? Size, string? Color) AxesOf(ProductRow product, VariantRow variant)
+    {
+        string? size = null, color = null;
+        Place(product.Axis1Name, product.Axis1Role, variant.Axis1Value);
+        Place(product.Axis2Name, product.Axis2Role, variant.Axis2Value);
+        return (size, color);
+
+        void Place(string? axis, AxisRole? role, string? value)
+        {
+            if (axis is null || string.IsNullOrWhiteSpace(value)) return;
+            if (role == AxisRole.Viewer) size = value;
+            else if (role == AxisRole.Seller) color = value;
+        }
+    }
+
+    private static string? Filled(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
     private static string? FirstFilled(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+    private readonly record struct CatalogLink(Guid? ProductId, Guid? VariantId);
+
+    private sealed record ProductRow(
+        Guid Id, bool IsArchived, string? Axis1Name, AxisRole? Axis1Role, string? Axis2Name, AxisRole? Axis2Role);
+
+    private sealed record VariantRow(
+        Guid Id, Guid ProductId, string? Axis1Value, string? Axis2Value, string Axis1Norm, string Axis2Norm, string Barcode,
+        bool IsActive);
+
+    private sealed record CatalogView(
+        IReadOnlyDictionary<Guid, ProductRow> Products,
+        IReadOnlyDictionary<Guid, bool> Axisless,
+        ILookup<Guid, VariantRow> Variants,
+        IReadOnlyDictionary<Guid, string> Covers);
 }

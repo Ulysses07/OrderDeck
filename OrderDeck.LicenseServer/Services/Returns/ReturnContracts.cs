@@ -30,6 +30,39 @@ public sealed record ReturnSearchRequest(string Query);
 public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username);
 
 /// <summary>
+/// Değişimde seçilebilecek hedef: aynı lisansta arşivlenmemiş aynı ürünün etkin, siparişinkinden farklı varyantı.
+/// Beden ve renk eksen rolünden gelir (izleyici ekseni beden, satıcı ekseni renk).
+/// </summary>
+public sealed record VariantOptionDto(Guid Id, string? Size, string? Color);
+
+/// <summary>
+/// İade edilebilir bir satır (<see cref="ReturnEligibility.Allows"/>). <paramref name="Version"/> siparişin
+/// <c>SyncVersion</c>'ıdır, kayıtta aynen geri gönderilir. <paramref name="EligibleAmount"/> G08 matrahıdır (kanıtlanmış
+/// ödeme; iptalli ve kanıtsız satırda 0). <paramref name="Cancelled"/> kargodan sonra iptal edilmiş satırdır: teslim
+/// alınır, alacak 0 ₺. <paramref name="Variants"/> boşsa yalnız değişim yapılamaz.
+/// </summary>
+public sealed record ReturnOrderDto(
+    Guid OrderId,
+    int Version,
+    string? Code,
+    decimal Price,
+    DateTimeOffset? ShippedAt,
+    string? PhotoUrl,
+    string? Size,
+    string? Color,
+    string? Barcode,
+    bool Cancelled,
+    decimal EligibleAmount,
+    VariantOptionDto[] Variants);
+
+/// <summary>
+/// İade ekranının seçenekleri (<c>GET /api/panel/returns/customers/{id}/orders</c>). <paramref name="Fee"/> lisansın
+/// düzenlenebilir dönüş ücreti (kargo ayarındaki ücret; ayar yoksa boş), <paramref name="SettingsVersion"/> o ayarın
+/// sürümü (satır yoksa 0); ikisi kayıtta geri gönderilir.
+/// </summary>
+public sealed record ReturnOptionsDto(decimal? Fee, int SettingsVersion, ReturnOrderDto[] Orders);
+
+/// <summary>
 /// İade isteği biçim ya da tutar kuralına uymuyor (uçta 400). <see cref="Code"/> telde problem başlığıdır.
 /// </summary>
 public sealed class InvalidReturnException(string code) : Exception(code)

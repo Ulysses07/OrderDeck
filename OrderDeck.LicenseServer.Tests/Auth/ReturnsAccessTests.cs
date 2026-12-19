@@ -36,7 +36,7 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
     private sealed record LoginBody(string Token);
 
     /// <summary>İade bölümüyle işaretli panel eylemleri; her görev kendi eylemini ve aşağıdaki örneğini ekler.</summary>
-    private static readonly string[] ReturnsActions = ["PanelReturnsController.Search"];
+    private static readonly string[] ReturnsActions = ["PanelReturnsController.Search", "PanelReturnsController.Orders"];
 
     /// <summary>İade uçlarını açmayan seçimler: yalnız stok (8), katalog+stok (12), iade dışındaki sekiz izin (255), boş (0).</summary>
     private static readonly int[] DeniedReturnsMasks =
@@ -182,8 +182,8 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
     private sealed record ReturnsCase(
         string Action, Func<HttpClient, Task<HttpResponseMessage>> Send, Func<HttpResponseMessage, string, Task> ExpectOk);
 
-    /// <summary>Lisansta koşumda üretilen asıl müşteri ve onun bir siparişi.</summary>
-    private sealed record ReturnsData(Guid CustomerId, string Name);
+    /// <summary>Lisansta koşumda üretilen asıl müşteri ve onun Shipped dosyasına bağlı bir siparişi.</summary>
+    private sealed record ReturnsData(Guid CustomerId, string Name, Guid OrderId);
 
     private sealed record ReturnCustomer(Guid CustomerId, string Name, string? Username);
 
@@ -201,6 +201,20 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
                         .Should().ContainSingle(because).Which.CustomerId.Should().Be(data.CustomerId, because);
                 }
             }),
+        new("PanelReturnsController.Orders",
+            client => client.GetAsync($"/api/panel/returns/customers/{data.CustomerId}/orders"),
+            async (resp, because) =>
+            {
+                using (resp)
+                {
+                    var raw = await resp.Content.ReadAsStringAsync();
+                    resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{because}: {raw}");
+                    using var json = JsonDocument.Parse(raw);
+                    json.RootElement.GetProperty("orders").EnumerateArray()
+                        .Select(o => o.GetProperty("orderId").GetGuid())
+                        .Should().Equal([data.OrderId], because);
+                }
+            }),
     ];
 
     private static async Task<ReturnsData> SeedReturnsDataAsync(ApiFactory factory, Guid licenseId)
@@ -212,17 +226,26 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
             Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = $"u{tag}",
             FullName = $"Ad {tag}", Phone = TestPhone.NewE164(), UpdatedAt = now,
         };
-        using var scope = factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        db.WpfCustomerProjections.Add(customer);
-        db.Orders.Add(new Order
+        var shipment = new Shipment
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"),
+            Status = ShipmentStatus.Shipped, CreatedAt = now.AddDays(-3), ShippedAt = now.AddDays(-2),
+            UpdatedAt = now.AddDays(-2),
+        };
+        var order = new Order
         {
             Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"), Platform = customer.Platform,
             Username = customer.Username, MessageText = "kazak", Code = $"K-{tag}", Price = 100m,
+            ShipmentId = shipment.Id, ShipmentSetAt = now.AddDays(-3),
             AddedAt = now.AddDays(-3), UpdatedAt = now.AddDays(-3),
-        });
+        };
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.WpfCustomerProjections.Add(customer);
+        db.Shipments.Add(shipment);
+        db.Orders.Add(order);
         await db.SaveChangesAsync();
-        return new ReturnsData(customer.Id, customer.FullName!);
+        return new ReturnsData(customer.Id, customer.FullName!, order.Id);
     }
 
     private sealed record Writes(int Batches, int Exchanges, int ClosedExchanges, int Orders, int Movements, int BalanceRows,

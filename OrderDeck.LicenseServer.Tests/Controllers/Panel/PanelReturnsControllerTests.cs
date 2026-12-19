@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -18,6 +19,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 /// G22: iade ekranının müşteri araması. Kapsam istekte çözülen tek lisanstır: sahipte ilk etkin lisans, elemanda
 /// doğrulanmış bağlı lisans. Yanıt yalnız asıl müşteri kaydının kimliğini, adını ve kullanıcı adını taşır. Bölüm kuralının
 /// gerçek SQL üzerindeki seçim matrisi <c>ReturnsAccessTests</c>'te.
+///
+/// <para>G23: müşterinin iade edilebilir satırları. Liste ve kayıt aynı uygunluk kuralını (<c>ReturnEligibility</c>)
+/// kullanır; aslı doğrulanmamış kesin yedek listelenmez, okuma hiçbir şey yazmaz.</para>
 /// </summary>
 public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApiFactory>
 {
@@ -30,6 +34,14 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
 
     private sealed record ReturnCustomer(Guid CustomerId, string Name, string? Username);
     private sealed record LoginBody(string Token, string RefreshToken, Guid OperatorId);
+
+    private sealed record VariantOption(Guid Id, string? Size, string? Color);
+
+    private sealed record ReturnOrder(
+        Guid OrderId, int Version, string? Code, decimal Price, DateTimeOffset? ShippedAt, string? PhotoUrl, string? Size,
+        string? Color, string? Barcode, bool Cancelled, decimal EligibleAmount, VariantOption[] Variants);
+
+    private sealed record ReturnOptions(decimal? Fee, int SettingsVersion, ReturnOrder[] Orders);
 
     [Fact]
     public async Task YalnizIade_AdVeTelefon_KendiLisansinda()
@@ -133,6 +145,412 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         (await PostSearchAsync(renewedClient, $"Ad {tag}")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
+    /// <summary>
+    /// G23: yalnız aynı lisansın Shipped dosyasına bağlı, iadesi işlenmemiş satırlar; asıl müşteri ve birleşmiş kopyası
+    /// birlikte. Kargodan sonra iptal 0 ₺ alacakla görünür; kargo öncesi iptal, açık dosya, ücret, aday yedek ve başka
+    /// müşteri görünmez. Eksensiz üründe otomatik varyantın barkodu gelir, seçenek yoktur; tek etkin varyantı kalan
+    /// eksenli ürün eksenli kalır.
+    /// </summary>
+    [Fact]
+    public async Task Shipped_IptalliDahil_IslenmisHaric()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var group = $"g{tag}";
+
+        // Sahibin ilk lisansı L; aynı müşteri kimliği ikinci lisansın siparişinde de geçiyor.
+        var license = NewLicense(customerId, now.AddDays(-2), sectionsEnabled: true);
+        var second = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}", groupId: group);
+        var copy = Projection(license.Id, $"a{tag}", mergedInto: a.Id);
+        // Aynı kişi grubundaki ayrı müşteri: A seçilince B'nin satırı görünmez.
+        var b = Projection(license.Id, $"b{tag}", fullName: $"B {tag}", groupId: group);
+
+        var shipped = NewShipment(license.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
+        var pending = NewShipment(license.Id, a, ShipmentStatus.Pending, now.AddDays(-2));
+        var held = NewShipment(license.Id, a, ShipmentStatus.Held, now.AddDays(-2));
+        var recipientPays = NewShipment(license.Id, a, ShipmentStatus.RecipientPays, now.AddDays(-2));
+        var shippedB = NewShipment(license.Id, b, ShipmentStatus.Shipped, now.AddDays(-2));
+        var foreign = NewShipment(second.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
+
+        // Eksenli ürün: kapak en küçük sıradaki fotoğraf; pasif varyant seçenek olmaz.
+        var sweater = NewProduct(license.Id, "Beden", AxisRole.Viewer, "Renk", AxisRole.Seller);
+        var m = NewVariant(sweater, "M", "Siyah");
+        var l = NewVariant(sweater, "L", "Siyah");
+        var passive = NewVariant(sweater, "S", "Beyaz", active: false);
+        var coverKey = $"{license.Id:N}/products/{sweater.Id:N}/{Guid.NewGuid():N}.img";
+        var laterKey = $"{license.Id:N}/products/{sweater.Id:N}/{Guid.NewGuid():N}.img";
+        // Eksensiz ürün ve otomatik varyantı (S07/S08 barkodu).
+        var bag = NewProduct(license.Id);
+        var auto = NewVariant(bag);
+        // Eksenli ama tek etkin varyantı kalmış ürün.
+        var skirt = NewProduct(license.Id, "Beden", AxisRole.Viewer);
+        var skirtS = NewVariant(skirt, "S");
+        var skirtM = NewVariant(skirt, "M", active: false);
+
+        var batch = new ReturnBatch { LicenseId = license.Id, Id = Guid.NewGuid(), WpfCustomerId = a.Id, CreatedAt = now };
+
+        var at = now.AddDays(-3);
+        var normal = Sale(license.Id, a, shipped, at, m);
+        var viaCopy = Sale(license.Id, copy, shipped, at.AddMinutes(1), product: sweater);
+        var cancelledAfter = With(Sale(license.Id, a, shipped, at.AddMinutes(2), l), o =>
+        {
+            o.CancelledAt = now.AddDays(-1);
+            o.StockCancellation = StockCancellation.AfterShipment;
+        });
+        var cancelledUnclassified = With(Sale(license.Id, a, shipped, at.AddMinutes(3), m), o => o.CancelledAt = now.AddDays(-1));
+        var bagGeneral = Sale(license.Id, a, shipped, at.AddMinutes(4), product: bag);
+        var bagAuto = Sale(license.Id, a, shipped, at.AddMinutes(5), auto);
+        var skirtActive = Sale(license.Id, a, shipped, at.AddMinutes(6), skirtS);
+        var skirtPassive = Sale(license.Id, a, shipped, at.AddMinutes(7), skirtM);
+        var bOrder = Sale(license.Id, b, shippedB, at, m);
+        Order[] hidden =
+        [
+            With(Sale(license.Id, a, shipped, at, m), o =>
+            {
+                o.CancelledAt = now.AddDays(-1);
+                o.StockCancellation = StockCancellation.BeforeShipment;
+            }),
+            Sale(license.Id, a, pending, at, m),
+            Sale(license.Id, a, held, at, m),
+            Sale(license.Id, a, recipientPays, at, m),
+            With(Sale(license.Id, a, shipped, at, price: 50m), o => o.IsShippingFee = true),
+            With(Sale(license.Id, a, shipped, at, m), o =>
+            {
+                o.IsBackupPromoted = true;
+                o.IsTentativeBackup = true;
+            }),
+            With(Sale(license.Id, a, shipped, at, m), o =>
+            {
+                o.ReturnBatchId = batch.Id;
+                o.ReturnedAs = ReturnKind.Refund;
+            }),
+            Sale(license.Id, a, null, at, m),
+            Sale(license.Id, a, foreign, at, m),
+            Sale(second.Id, a, foreign, at),
+            bOrder,
+        ];
+        Order[] visible = [normal, viaCopy, cancelledAfter, cancelledUnclassified, bagGeneral, bagAuto, skirtActive, skirtPassive];
+
+        var member = Credential.New();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var hasher = scope.ServiceProvider.GetRequiredService<PasswordHasher>();
+            db.Licenses.AddRange(license, second);
+            db.WpfCustomerProjections.AddRange(a, copy, b);
+            db.Shipments.AddRange(shipped, pending, held, recipientPays, shippedB, foreign);
+            db.Products.AddRange(sweater, bag, skirt);
+            db.ProductVariants.AddRange(m, l, passive, auto, skirtS, skirtM);
+            db.ProductPhotos.AddRange(Photo(sweater, laterKey, 1), Photo(sweater, coverKey, 0));
+            db.ReturnBatches.Add(batch);
+            db.Orders.AddRange(visible.Concat(hidden));
+            db.OperatorUsers.Add(new OperatorUser
+            {
+                Id = member.Id, LicenseId = license.Id, Email = member.Email, Name = Guid.NewGuid().ToString("N"),
+                PasswordHash = hasher.Hash(member.Password), Role = OperatorRoles.Staff,
+                SectionMask = (int)PanelSection.Returns, CreatedAt = now,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Tel biçimi: panelin okuduğu camelCase alanlar; adres tiresiz 32 haneli kimliği de kabul eder.
+        using (var resp = await owner.GetAsync(OrdersPath(a.Id.ToString("N"))))
+        {
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            using var json = JsonDocument.Parse(raw);
+            json.RootElement.EnumerateObject().Select(p => p.Name).Should().Equal("fee", "settingsVersion", "orders");
+            var row = json.RootElement.GetProperty("orders").EnumerateArray()
+                .Single(o => o.GetProperty("orderId").GetGuid() == normal.Id);
+            row.EnumerateObject().Select(p => p.Name).Should().Equal(
+                "orderId", "version", "code", "price", "shippedAt", "photoUrl", "size", "color", "barcode", "cancelled",
+                "eligibleAmount", "variants");
+            row.GetProperty("variants").EnumerateArray().Single().EnumerateObject().Select(p => p.Name)
+                .Should().Equal("id", "size", "color");
+        }
+
+        var options = await OptionsAsync(owner, a.Id);
+        options.Fee.Should().BeNull("lisansın kargo ayarı yok");
+        options.SettingsVersion.Should().Be(0);
+        options.Orders.Select(o => o.OrderId).Should().BeEquivalentTo(visible.Select(o => o.Id));
+
+        var cover = await _factory.BroadcastMedia.CreateDownloadUrlAsync(coverKey);
+        var byId = options.Orders.ToDictionary(o => o.OrderId);
+        byId[normal.Id].Should().BeEquivalentTo(new ReturnOrder(
+            normal.Id, normal.SyncVersion, normal.Code, 1000m, shipped.ShippedAt, cover, "M", "Siyah", m.Barcode,
+            Cancelled: false, EligibleAmount: 1000m, [new VariantOption(l.Id, "L", "Siyah")]));
+        // Kopyanın ürün geneli satırı: eksenli üründe bağ tahmin edilmez, bütün etkin seçenekler sunulur.
+        byId[viaCopy.Id].Should().BeEquivalentTo(new ReturnOrder(
+            viaCopy.Id, viaCopy.SyncVersion, viaCopy.Code, 1000m, shipped.ShippedAt, cover, null, null, null,
+            Cancelled: false, EligibleAmount: 1000m,
+            [new VariantOption(l.Id, "L", "Siyah"), new VariantOption(m.Id, "M", "Siyah")]));
+        byId[cancelledAfter.Id].Should().BeEquivalentTo(new ReturnOrder(
+            cancelledAfter.Id, cancelledAfter.SyncVersion, cancelledAfter.Code, 1000m, shipped.ShippedAt, cover, "L",
+            "Siyah", l.Barcode, Cancelled: true, EligibleAmount: 0m, [new VariantOption(m.Id, "M", "Siyah")]));
+        byId[cancelledUnclassified.Id].Cancelled.Should().BeTrue("önceden iptal edilmiş kargolu satır sınıfsız da görünür");
+        byId[cancelledUnclassified.Id].EligibleAmount.Should().Be(0m);
+        foreach (var order in new[] { bagGeneral, bagAuto })
+            byId[order.Id].Should().BeEquivalentTo(new ReturnOrder(
+                order.Id, order.SyncVersion, order.Code, 1000m, shipped.ShippedAt, null, null, null, auto.Barcode,
+                Cancelled: false, EligibleAmount: 1000m, []));
+        byId[skirtActive.Id].Should().BeEquivalentTo(new ReturnOrder(
+            skirtActive.Id, skirtActive.SyncVersion, skirtActive.Code, 1000m, shipped.ShippedAt, null, "S", null,
+            skirtS.Barcode, Cancelled: false, EligibleAmount: 1000m, []));
+        // Pasif varyantın beden ve barkodu okunur; seçenek yalnız etkin olan.
+        byId[skirtPassive.Id].Should().BeEquivalentTo(new ReturnOrder(
+            skirtPassive.Id, skirtPassive.SyncVersion, skirtPassive.Code, 1000m, shipped.ShippedAt, null, "M", null,
+            skirtM.Barcode, Cancelled: false, EligibleAmount: 1000m, [new VariantOption(skirtS.Id, "S", null)]));
+
+        // Kopyanın kimliği asıl müşteriye çözülür; B seçilince yalnız B'nin satırı.
+        (await OptionsAsync(owner, copy.Id)).Should().BeEquivalentTo(options);
+        (await OptionsAsync(owner, b.Id)).Orders.Select(o => o.OrderId).Should().Equal(bOrder.Id);
+
+        // Yalnız iade açık eleman aynı seçenekleri alır; genel sipariş, katalog ve müşteri uçları kapalı kalır.
+        using var client = _factory.CreateClient().WithCurrentPanel();
+        var login = await LoginAsync(client, member);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login.Token);
+        (await OptionsAsync(client, a.Id)).Should().BeEquivalentTo(options);
+        foreach (var path in new[] { "/api/panel/sessions?view=orders", "/api/panel/products", "/api/panel/customers" })
+        {
+            using var resp = await client.GetAsync(path);
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden, path);
+            (await resp.Content.ReadFromJsonAsync<ProblemDetails>(Web))!.Title
+                .Should().Be(PanelAccessFilter.SectionForbiddenTitle, path);
+        }
+    }
+
+    /// <summary>
+    /// G23: Mod On ve Mod Off'ta, devredilmemiş yayında da aynı satır aynı seçeneklerle gelir: iade ve hasar her
+    /// listelenen satırda, değişim seçeneği varsa seçilebilir. Dönüş ücreti lisansın düzenlenebilir kargo ücretidir;
+    /// ayar yoksa boş, sürüm 0.
+    /// </summary>
+    [Fact]
+    public async Task IkiKip_AyniNot()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}");
+        var broadcast = NewSession(license.Id, now.AddDays(-5));
+        var offBroadcast = With(NewSession(license.Id, now.AddDays(-4)),
+            s => s.OffBroadcastDay = DateOnly.FromDateTime(now.AddDays(-4).UtcDateTime));
+        var shipped = NewShipment(license.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
+        var sweater = NewProduct(license.Id, "Beden", AxisRole.Viewer);
+        var m = NewVariant(sweater, "M");
+        var l = NewVariant(sweater, "L");
+        var xl = NewVariant(sweater, "XL");
+        var live = With(Sale(license.Id, a, shipped, now.AddDays(-5), m), o =>
+        {
+            o.SessionId = broadcast.Id;
+            o.SessionReleasedAt = broadcast.ReleasedAt;
+        });
+        var offSale = With(Sale(license.Id, a, shipped, now.AddDays(-4), l), o =>
+        {
+            o.SessionId = offBroadcast.Id;
+            o.SessionReleasedAt = offBroadcast.ReleasedAt;
+        });
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Licenses.Add(license);
+            db.WpfCustomerProjections.Add(a);
+            db.StreamSessions.AddRange(broadcast, offBroadcast);
+            db.Shipments.Add(shipped);
+            db.Products.Add(sweater);
+            db.ProductVariants.AddRange(m, l, xl);
+            db.Orders.AddRange(live, offSale);
+            await db.SaveChangesAsync();
+        }
+
+        var off = await OptionsAsync(owner, a.Id);
+        off.Fee.Should().BeNull("ayar eksik");
+        off.SettingsVersion.Should().Be(0);
+        off.Orders.Select(o => o.OrderId).Should().BeEquivalentTo([live.Id, offSale.Id]);
+        off.Orders.Should().OnlyContain(o => o.Variants.Length == 2, "değişim için diğer iki beden seçilebilir");
+
+        await ChangeAsync(db => db.LicenseShippingSettings.Add(new LicenseShippingSettings
+        {
+            LicenseId = license.Id, FreeShippingThreshold = 2000m, ShippingFee = 150m, Version = 1, UpdatedAt = now,
+            UpdatedBy = LicenseShippingSettings.UpdatedByCli,
+        }));
+        var withFee = await OptionsAsync(owner, a.Id);
+        withFee.Fee.Should().Be(150m);
+        withFee.SettingsVersion.Should().Be(1);
+        withFee.Orders.Should().BeEquivalentTo(off.Orders, o => o.WithStrictOrdering());
+
+        await ChangeAsync(db => db.Licenses.Single(x => x.Id == license.Id).SalesSyncMode = SalesSyncMode.On);
+        (await OptionsAsync(owner, a.Id)).Should().BeEquivalentTo(withFee, o => o.WithStrictOrdering(), "Mod On");
+
+        // Devredilmemiş (canlı) yayın.
+        await ChangeAsync(db =>
+        {
+            var session = db.StreamSessions.Single(s => s.Id == broadcast.Id);
+            session.EndedAt = null;
+            session.ReleasedAt = null;
+            db.Orders.Single(o => o.Id == live.Id).SessionReleasedAt = null;
+        });
+        (await OptionsAsync(owner, a.Id)).Should().BeEquivalentTo(withFee, o => o.WithStrictOrdering(), "devredilmemiş yayın");
+
+        await ChangeAsync(db => db.Licenses.Single(x => x.Id == license.Id).SalesSyncMode = SalesSyncMode.Off);
+        (await OptionsAsync(owner, a.Id)).Should().BeEquivalentTo(withFee, o => o.WithStrictOrdering(), "Mod Off");
+    }
+
+    /// <summary>
+    /// G23: Shipped dosyada, güvenilir <c>ParentOrderId</c> taşıyan ve ürün bağı boş kesin yedek, asıl gelmeden
+    /// listelenmez. Aynı lisans ve yayındaki ürünü ve varyantı geçerli asıl gelince listelenir (asıl iptalli olsa da).
+    /// Çelişkili bağ (başka yayın, başka lisans, başka ürünün varyantı, kendine işaret, ürünsüz varyant) listelenmez. İki
+    /// GET de siparişe, sürüme ve deftere yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task KesinYedek_AsilBekleniyor()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var license = NewLicense(customerId, now.AddDays(-2), sectionsEnabled: false);
+        var second = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}");
+        var first = Projection(license.Id, $"p{tag}", fullName: $"P {tag}");
+        var session = NewSession(license.Id, now.AddDays(-5));
+        var otherSession = NewSession(license.Id, now.AddDays(-6));
+        var foreignSession = NewSession(second.Id, now.AddDays(-5));
+        var shipped = NewShipment(license.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
+        var sweater = NewProduct(license.Id, "Beden", AxisRole.Viewer);
+        var m = NewVariant(sweater, "M");
+        var l = NewVariant(sweater, "L");
+        var hat = NewProduct(license.Id, "Beden", AxisRole.Viewer);
+        var hatS = NewVariant(hat, "S");
+        var foreignProduct = NewProduct(second.Id, "Beden", AxisRole.Viewer);
+        var foreignM = NewVariant(foreignProduct, "M");
+
+        var at = now.AddDays(-5);
+        var parentId = Guid.NewGuid();
+        var backup = Backup(license.Id, a, shipped, session, parentId, at);
+        var control = Sale(license.Id, a, shipped, at, m);
+
+        var inOtherSession = Parent(license.Id, first, otherSession, m, at);
+        var crossedVariant = With(Parent(license.Id, first, session, l, at), o => o.ProductVariantId = hatS.Id);
+        var inOtherLicense = Parent(second.Id, first, foreignSession, foreignM, at);
+        Order[] conflicting =
+        [
+            Backup(license.Id, a, shipped, session, inOtherSession.Id, at),
+            Backup(license.Id, a, shipped, session, crossedVariant.Id, at),
+            Backup(license.Id, a, shipped, session, inOtherLicense.Id, at),
+            With(Backup(license.Id, a, shipped, session, parentId, at), o => o.ParentOrderId = o.Id),
+            With(Backup(license.Id, a, shipped, session, parentId, at), o => o.ProductVariantId = m.Id),
+        ];
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Licenses.AddRange(license, second);
+            db.WpfCustomerProjections.AddRange(a, first);
+            db.StreamSessions.AddRange(session, otherSession, foreignSession);
+            db.Shipments.Add(shipped);
+            db.Products.AddRange(sweater, hat, foreignProduct);
+            db.ProductVariants.AddRange(m, l, hatS, foreignM);
+            db.Orders.AddRange(new[] { backup, control, inOtherSession, crossedVariant, inOtherLicense }.Concat(conflicting));
+            await db.SaveChangesAsync();
+        }
+        var before = await OrderStateAsync(license.Id);
+
+        (await OptionsAsync(owner, a.Id)).Orders.Select(o => o.OrderId)
+            .Should().Equal([control.Id], "doğrulanabilir asıl yokken kesin yedek seçilemez");
+        (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "liste yazmaz");
+
+        // Asıl gelir: aynı lisans ve yayında, ürünü ve varyantı geçerli. İptalli de olsa yedeğin ürününü kanıtlar.
+        var parent = With(Parent(license.Id, first, session, m, at), o =>
+        {
+            o.Id = parentId;
+            o.CancelledAt = now.AddDays(-4);
+        });
+        await ChangeAsync(db => db.Orders.Add(parent));
+        before = await OrderStateAsync(license.Id);
+
+        var options = await OptionsAsync(owner, a.Id);
+        options.Orders.Select(o => o.OrderId).Should().BeEquivalentTo([control.Id, backup.Id]);
+        options.Orders.Single(o => o.OrderId == backup.Id).Should().BeEquivalentTo(new ReturnOrder(
+            backup.Id, backup.SyncVersion, backup.Code, backup.Price, shipped.ShippedAt, null, "M", null, m.Barcode,
+            Cancelled: false, EligibleAmount: backup.Price, [new VariantOption(l.Id, "L", null)]));
+        (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "liste yazmaz");
+        var stored = (await OrderStateAsync(license.Id)).Orders.Single(o => o.Id == backup.Id);
+        stored.ProductId.Should().BeNull("liste yedeğin bağını kurmaz");
+        stored.ProductVariantId.Should().BeNull();
+        stored.SyncVersion.Should().Be(backup.SyncVersion);
+    }
+
+    /// <summary>
+    /// G23: katalog bilen, ebeveynsiz ve ürünsüz kesin v1 yedeği yalnız Shipped dosyasına bağlı olsa da listelenmez; asıl
+    /// ve ebeveyn kimliği doğrulanınca listelenir. Ürün geneline bağlı yedek ve yedek olmayan ürünsüz satış kendi
+    /// kuralıyla (bağ beklemeden) listelenir.
+    /// </summary>
+    [Fact]
+    public async Task KesinV1Yedek_EbeveynsizListelenmez()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var a = Projection(license.Id, $"a{tag}", fullName: $"A {tag}");
+        var first = Projection(license.Id, $"p{tag}", fullName: $"P {tag}");
+        var session = NewSession(license.Id, now.AddDays(-5));
+        var shipped = NewShipment(license.Id, a, ShipmentStatus.Shipped, now.AddDays(-2));
+        var sweater = NewProduct(license.Id, "Beden", AxisRole.Viewer);
+        var m = NewVariant(sweater, "M");
+        var l = NewVariant(sweater, "L");
+
+        var at = now.AddDays(-5);
+        var v1 = Backup(license.Id, a, shipped, session, parentId: null, at);
+        var productLevel = With(Backup(license.Id, a, shipped, session, parentId: null, at), o => o.ProductId = sweater.Id);
+        var productless = Sale(license.Id, a, shipped, at);
+        var control = Sale(license.Id, a, shipped, at, m);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Licenses.Add(license);
+            db.WpfCustomerProjections.AddRange(a, first);
+            db.StreamSessions.Add(session);
+            db.Shipments.Add(shipped);
+            db.Products.Add(sweater);
+            db.ProductVariants.AddRange(m, l);
+            db.Orders.AddRange(v1, productLevel, productless, control);
+            await db.SaveChangesAsync();
+        }
+        var before = await OrderStateAsync(license.Id);
+
+        var options = await OptionsAsync(owner, a.Id);
+        options.Orders.Select(o => o.OrderId).Should().BeEquivalentTo(
+            [productLevel.Id, productless.Id, control.Id], "ebeveynsiz kesin v1 yedeği Shipped bağıyla listelenmez");
+        options.Orders.Single(o => o.OrderId == productLevel.Id).Should().BeEquivalentTo(new ReturnOrder(
+            productLevel.Id, productLevel.SyncVersion, productLevel.Code, 1000m, shipped.ShippedAt, null, null, null, null,
+            Cancelled: false, EligibleAmount: 1000m, [new VariantOption(l.Id, "L", null), new VariantOption(m.Id, "M", null)]));
+        options.Orders.Single(o => o.OrderId == productless.Id).Should().BeEquivalentTo(new ReturnOrder(
+            productless.Id, productless.SyncVersion, productless.Code, 1000m, shipped.ShippedAt, null, null, null, null,
+            Cancelled: false, EligibleAmount: 1000m, []));
+        (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "liste yazmaz");
+
+        // Asıl ve ebeveyn kimliği doğrulanır: aynı lisans ve yayında, ürünü ve varyantı geçerli.
+        var parent = Parent(license.Id, first, session, l, at);
+        await ChangeAsync(db =>
+        {
+            db.Orders.Add(parent);
+            db.Orders.Single(o => o.Id == v1.Id).ParentOrderId = parent.Id;
+        });
+        before = await OrderStateAsync(license.Id);
+
+        var linked = await OptionsAsync(owner, a.Id);
+        linked.Orders.Select(o => o.OrderId).Should().BeEquivalentTo([v1.Id, productLevel.Id, productless.Id, control.Id]);
+        linked.Orders.Single(o => o.OrderId == v1.Id).Should().BeEquivalentTo(new ReturnOrder(
+            v1.Id, v1.SyncVersion, v1.Code, 1000m, shipped.ShippedAt, null, "L", null, l.Barcode,
+            Cancelled: false, EligibleAmount: 1000m, [new VariantOption(m.Id, "M", null)]));
+        (await OrderStateAsync(license.Id)).Should().BeEquivalentTo(before, "liste yazmaz");
+    }
+
     // ---- HTTP ----
 
     private static Task<HttpResponseMessage> PostSearchAsync(HttpClient client, string query) =>
@@ -144,6 +562,16 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         var raw = await resp.Content.ReadAsStringAsync();
         resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         return JsonSerializer.Deserialize<List<ReturnCustomer>>(raw, Web)!;
+    }
+
+    private static string OrdersPath(string customerId) => $"/api/panel/returns/customers/{customerId}/orders";
+
+    private static async Task<ReturnOptions> OptionsAsync(HttpClient client, Guid customerId)
+    {
+        using var resp = await client.GetAsync(OrdersPath(customerId.ToString()));
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        return JsonSerializer.Deserialize<ReturnOptions>(raw, Web)!;
     }
 
     private static async Task ExpectOnlyAsync(HttpClient client, ReturnCustomer expected, string national, params string[] queries)
@@ -190,12 +618,112 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
 
     private static WpfCustomerProjection Projection(
         Guid licenseId, string username, string? fullName = null, string? phone = null,
-        Guid? mergedInto = null, DateTimeOffset? purgedAt = null) => new()
+        Guid? mergedInto = null, DateTimeOffset? purgedAt = null, string? groupId = null) => new()
     {
         Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = username,
-        FullName = fullName, Phone = phone, MergedIntoId = mergedInto, PurgedAt = purgedAt,
+        FullName = fullName, Phone = phone, MergedIntoId = mergedInto, PurgedAt = purgedAt, GroupId = groupId,
         UpdatedAt = DateTimeOffset.UtcNow,
     };
+
+    private static T With<T>(T value, Action<T> change)
+    {
+        change(value);
+        return value;
+    }
+
+    private static StreamSession NewSession(Guid licenseId, DateTimeOffset at) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, Title = "yayin", StartedAt = at, EndedAt = at.AddHours(2),
+        ReleasedAt = at.AddHours(3), Platforms = "instagram", UpdatedAt = at,
+    };
+
+    private static Shipment NewShipment(Guid licenseId, WpfCustomerProjection customer, ShipmentStatus status, DateTimeOffset at) =>
+        new()
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"), Status = status,
+            CreatedAt = at.AddDays(-1), ShippedAt = status == ShipmentStatus.Shipped ? at : null, UpdatedAt = at,
+        };
+
+    private static Product NewProduct(
+        Guid licenseId, string? axis1 = null, AxisRole? role1 = null, string? axis2 = null, AxisRole? role2 = null) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, Code = $"SK{Guid.NewGuid():N}"[..12], Name = $"urun {Guid.NewGuid():N}",
+        Axis1Name = axis1, Axis1Role = role1, Axis2Name = axis2, Axis2Role = role2,
+        CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+    };
+
+    private static ProductVariant NewVariant(Product product, string? axis1 = null, string? axis2 = null, bool active = true) =>
+        new()
+        {
+            Id = Guid.NewGuid(), LicenseId = product.LicenseId, ProductId = product.Id, Axis1Value = axis1, Axis2Value = axis2,
+            Barcode = Random.Shared.NextInt64(1_000_000_000L, 10_000_000_000L).ToString(CultureInfo.InvariantCulture),
+            IsActive = active, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+        };
+
+    private static ProductPhoto Photo(Product product, string key, int sortOrder) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = product.LicenseId, ProductId = product.Id, ObjectKey = key,
+        ContentType = "image/jpeg", SizeBytes = 10, SortOrder = sortOrder, CreatedAt = DateTimeOffset.UtcNow,
+    };
+
+    /// <summary>Kargo dosyasına bağlı satış; varyant verilirse ürünü varyantın ürünüdür.</summary>
+    private static Order Sale(
+        Guid licenseId, WpfCustomerProjection customer, Shipment? shipment, DateTimeOffset at,
+        ProductVariant? variant = null, Product? product = null, decimal price = 1000m) => new()
+    {
+        Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"), Platform = customer.Platform,
+        Username = customer.Username, MessageText = "kazak", Code = $"K-{Guid.NewGuid():N}"[..10], Price = price,
+        ProductId = variant?.ProductId ?? product?.Id, ProductVariantId = variant?.Id,
+        ShipmentId = shipment?.Id, ShipmentSetAt = shipment is null ? null : at,
+        AddedAt = at, UpdatedAt = at, SyncVersion = 2,
+    };
+
+    /// <summary>Shipped dosyasındaki kesin yedek: ürün bağı boş, ebeveyni verilen kimlik.</summary>
+    private static Order Backup(
+        Guid licenseId, WpfCustomerProjection customer, Shipment shipment, StreamSession session, Guid? parentId,
+        DateTimeOffset at) => With(Sale(licenseId, customer, shipment, at), o =>
+    {
+        o.SessionId = session.Id;
+        o.IsBackupPromoted = true;
+        o.ParentOrderId = parentId;
+        o.SyncVersion = 3;
+    });
+
+    /// <summary>Yayının asıl satışı (başka müşteri); kargo dosyası yok.</summary>
+    private static Order Parent(
+        Guid licenseId, WpfCustomerProjection customer, StreamSession session, ProductVariant variant, DateTimeOffset at) =>
+        With(Sale(licenseId, customer, null, at, variant), o => o.SessionId = session.Id);
+
+    private async Task ChangeAsync(Action<LicenseDbContext> change)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        change(db);
+        await db.SaveChangesAsync();
+    }
+
+    private sealed record OrderState(
+        Guid Id, Guid? ProductId, Guid? ProductVariantId, Guid? ParentOrderId, Guid? ReturnBatchId, int SyncVersion,
+        DateTimeOffset UpdatedAt);
+
+    private sealed record LedgerState(List<OrderState> Orders, int Movements, int Batches);
+
+    /// <summary>Lisansın siparişleri, hareket ve paket sayısı: listenin yazmadığını gösterir.</summary>
+    private async Task<LedgerState> OrderStateAsync(Guid licenseId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var orders = await db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId)
+            .OrderBy(o => o.Id)
+            .Select(o => new OrderState(
+                o.Id, o.ProductId, o.ProductVariantId, o.ParentOrderId, o.ReturnBatchId, o.SyncVersion, o.UpdatedAt))
+            .ToListAsync();
+        return new LedgerState(
+            orders,
+            await db.StockMovements.CountAsync(m => m.LicenseId == licenseId),
+            await db.ReturnBatches.CountAsync(b => b.LicenseId == licenseId));
+    }
 
     private static Order NewOrder(
         Guid licenseId, WpfCustomerProjection customer, DateTimeOffset at, string? username = null) => new()

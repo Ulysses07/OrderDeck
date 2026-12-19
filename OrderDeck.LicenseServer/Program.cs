@@ -466,6 +466,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Stock.StockBalanceService>();
         // İade ekranının okumaları (iade planı G22): lisans çağıranda çözülür.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnQueries>();
+        // İade matrahının ödeme kanıtı (G08); G23 listesi okur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnPaymentEvidence>();
         builder.Services.AddSingleton<WhatsAppLinkBuilder>();
         // Tekil: bağımlılıkları (IHttpClientFactory/IMemoryCache/IConfiguration) tekil.
         // Cache'in paylaşılması önemli — istemcinin canlı doğrulaması ile gönderimdeki

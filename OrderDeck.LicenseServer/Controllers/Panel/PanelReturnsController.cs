@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Net.Http.Headers;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Returns;
@@ -42,5 +43,22 @@ public sealed class PanelReturnsController : ControllerBase
         if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
 
         return Ok(await _queries.SearchCustomersAsync(licenseId.Value, req.Query, ct));
+    }
+
+    /// <summary>
+    /// Müşterinin iade edilebilir satırları, lisansın dönüş ücreti ve ayar sürümü (<see cref="ReturnQueries.OptionsAsync"/>).
+    /// Kimlik tireli ya da tiresiz gelebilir, birleşmiş kopyanınki de olabilir; asıl kayda çözülür. Yalnız iade ister:
+    /// yanıt iade için gereken seçenekleri taşır. Satır ve ayar sürümleri kayıtta geri gönderildiği için önbelleğe alınmaz.
+    /// </summary>
+    [HttpGet("customers/{id:guid}/orders")]
+    [PanelAccess(PanelSection.Returns)]
+    public async Task<IActionResult> Orders(Guid id, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        var licenseId = await PanelLicenseScope.ResolveAsync(_db, User, ct);
+        if (licenseId is null) return Problem(title: "no-active-license", statusCode: 400);
+
+        return Ok(await _queries.OptionsAsync(licenseId.Value, id, ct));
     }
 }
