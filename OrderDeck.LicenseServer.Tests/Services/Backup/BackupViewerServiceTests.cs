@@ -17,8 +17,9 @@ public class BackupViewerServiceTests : IClassFixture<ApiFactory>
 
     private static readonly string MusteriTelefonu = TestPhone.NewE164();
 
-    /// <summary>Builds a minimal valid orderdeck.db zip with one Customer + one Session + one Label.</summary>
-    private static byte[] BuildSampleDbZip()
+    /// <summary>Builds a minimal valid orderdeck.db zip with one Customer + one Session + one Label.
+    /// <paramref name="extraSql"/> örnek satırlardan sonra koşar (ek müşteri ve etiket).</summary>
+    private static byte[] BuildSampleDbZip(string extraSql = "")
     {
         var dbPath = Path.Combine(Path.GetTempPath(), $"sample-{Guid.NewGuid():N}.db");
         var connStr = $"Data Source={dbPath}";
@@ -59,6 +60,7 @@ public class BackupViewerServiceTests : IClassFixture<ApiFactory>
                     ('l1','s1','c1','twitch','alice','Apple',NULL,75.0,1600,1700);
                 INSERT INTO Label VALUES
                     ('l2','s1','c1','twitch','alice','Pear',NULL,75.0,1650,1750);
+                {extraSql}
             ";
             cmd.ExecuteNonQuery();
         }
@@ -78,7 +80,7 @@ public class BackupViewerServiceTests : IClassFixture<ApiFactory>
         return ms.ToArray();
     }
 
-    private async Task<Guid> SeedBackupAsync()
+    private async Task<Guid> SeedBackupAsync(string extraSql = "")
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -93,7 +95,7 @@ public class BackupViewerServiceTests : IClassFixture<ApiFactory>
         db.Customers.Add(customer);
         await db.SaveChangesAsync();
 
-        var zipBytes = BuildSampleDbZip();
+        var zipBytes = BuildSampleDbZip(extraSql);
         var (encrypted, keyVersion) = storage.Encrypt(zipBytes);
         var path = await storage.WriteBlobAsync(customer.Id, encrypted);
 
@@ -129,6 +131,41 @@ public class BackupViewerServiceTests : IClassFixture<ApiFactory>
         summary.TotalRevenue.Should().Be(150m);
         summary.TopCustomer!.Username.Should().Be("alice");
         summary.TopCustomer.Total.Should().Be(150m);
+    }
+
+    /// <summary>Özetin "en çok harcayan"ı ve etiket satırları müşteriyi gösterilen tanıtıcısıyla verir (ortak sözleşme
+    /// 2026-12-19): YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı müşteride yedekteki görünen ad, görünen adı da yoksa
+    /// <c>YouTube …XXXX</c>; başka platformun müşterisi kullanıcı adıyla. Müşteriler tablosu ham kullanıcı adını ve
+    /// görünen adı ayrı sütunlarda vermeyi sürdürür.</summary>
+    [Fact]
+    public async Task Ozet_ve_etiketler_kanal_kimlikli_musteriyi_gorunen_adiyla_verir_musteriler_tablosu_ham_kalir()
+    {
+        var channelId = "UC" + $"{Guid.NewGuid():N}"[..22];
+        var bareChannelId = "UC" + $"{Guid.NewGuid():N}"[..22];
+        var handle = $"@kanal{Guid.NewGuid():N}"[..18];
+        var backupId = await SeedBackupAsync($@"
+                INSERT INTO Customer VALUES
+                    ('c2','youtube','{channelId}','{handle}',NULL,1000,2100,0,NULL,NULL,1,500.0,NULL,NULL,NULL);
+                INSERT INTO Customer VALUES
+                    ('c3','youtube','{bareChannelId}',NULL,NULL,1000,2050,0,NULL,NULL,1,10.0,NULL,NULL,NULL);
+                INSERT INTO Label VALUES
+                    ('l3','s1','c2','youtube','{channelId}','Plum',NULL,500.0,1670,1770);
+                INSERT INTO Label VALUES
+                    ('l4','s1','c3','youtube','{bareChannelId}','Fig',NULL,10.0,1660,1760);");
+        using var scope = _factory.Services.CreateScope();
+        var viewer = scope.ServiceProvider.GetRequiredService<BackupViewerService>();
+
+        await using var session = await viewer.OpenAsync(backupId);
+        var summary = await session.GetSummaryAsync();
+        var labels = await session.GetLabelsAsync(page: 1, sessionId: null);
+        var customers = await session.GetCustomersAsync(page: 1, search: null);
+
+        summary.TopCustomer!.Username.Should().Be(handle, "en çok harcayan kanal kimliğiyle değil görünen adıyla");
+        summary.TopCustomer.Total.Should().Be(500m);
+        // Etiketler eklenme anına göre azalan: l3, l4, l2, l1.
+        labels.Rows.Select(l => l.Username).Should().Equal(handle, $"YouTube …{bareChannelId[^4..]}", "alice", "alice");
+        var raw = customers.Rows.Single(c => c.Id == "c2");
+        (raw.Username, raw.DisplayName).Should().Be((channelId, handle), "müşteriler tablosu ham alanları ayrı sütunlarda verir");
     }
 
     [Fact]
