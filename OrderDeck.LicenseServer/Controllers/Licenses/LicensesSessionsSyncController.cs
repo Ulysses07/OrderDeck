@@ -649,6 +649,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         // varlıklar). Defter paketten değil bunlardan beslenir: yazılmayan bir
         // alan deftere bayat durum taşımasın (spec 2026-10-13 §4.2, M4).
         var rows = new List<Order>(orders.Count);
+        // İptalin kargo kararının kanıtı (iade planı G14): kabulden önceki iptal ve bağ, kabul edilmiş v2 bağ birimi.
+        var cancellations = new List<Services.Stock.StockCancellationPolicy.Evidence>(orders.Count);
         var backupCandidates = new List<Order>();
         var inserted = new List<Order>();
         var merges = new Dictionary<Guid, OrderMergeResult>();
@@ -711,10 +713,14 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 };
                 var shipmentBefore = current.ShipmentId;
                 var wasTentative = current.IsTentativeBackup;
+                var wasCancelled = current.CancelledAt is not null;
                 var merge = OrderUnitMerge.Merge(current.ToServerRow(), PushOf(item), mergeContext);
                 current.ApplyUnits(merge.Merged);
                 if (wasTentative && !current.IsTentativeBackup) backupCandidates.Add(current);
                 merges[item.Id] = merge;
+                // Reddedilen ya da yok sayılan birim birleşik duruma girmez; yalnız kabul edilen bağ birimi kanıttır.
+                cancellations.Add(new(current, wasCancelled, shipmentBefore,
+                    merge.ChangedUnits.Contains(OrderUnit.Shipment)));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(
@@ -768,6 +774,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 });
                 order.ShipmentId = insert.Merged.ShipmentId;
                 merges[item.Id] = insert;
+                // v2 eklemesi kaynak kopyayı yazdı; v1 eklemesinde kaynak boş ve bağ bilinmiyor.
+                cancellations.Add(new(order, WasCancelled: false));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(
@@ -816,6 +824,9 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             await using var transaction = req.CatalogAware && _db.Database.IsRelational()
                 ? await _db.Database.BeginTransactionAsync(ct)
                 : null;
+            // İptalin kargo kararı (iade planı G14) kabul edilen birleşik durumdan; mutabakat onu aynı yazımda okur.
+            // Dosya kip ne olursa olsun lisansıyla okunur. Kural açılmamış lisansta hiçbir şeye dokunmaz.
+            await Services.Stock.StockCancellationPolicy.ApplyAsync(_db, licenseId, cancellations, ct);
             if (req.CatalogAware)
             {
                 var (filled, batch) = await new BackupProductLink(_db).PrepareAsync(

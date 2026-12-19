@@ -404,8 +404,8 @@ public sealed class LicensesSalesController : ControllerBase
     /// Geri doldurma partisi (§4.3, §8.2-3). Oturum ve sipariş öğeleri <c>sessions/sync</c> ve <c>orders/sync</c> v2
     /// öğeleriyle aynı biçimdedir (siparişte <c>baseVersion</c> okunmaz).
     /// </summary>
-    /// <param name="CatalogAware">orders/sync ile aynı: istemci katalog kimliklerini doldurabiliyor; yalnız eklemede
-    /// stok defterine yazılır.</param>
+    /// <param name="CatalogAware">orders/sync ile aynı: istemci katalog kimliklerini doldurabiliyor; eklemede ve iptalin
+    /// kargo kararı çözülen mevcut siparişte stok defterine yazılır.</param>
     public sealed record BackfillRequest(
         List<SyncSessionItem>? Sessions,
         List<SyncOrderItem>? Orders,
@@ -463,7 +463,8 @@ public sealed class LicensesSalesController : ControllerBase
     /// </list>
     /// <b>Bildirim yok:</b> yayıncıya push, WhatsApp <c>OrderReceived</c> etiket kuralı, shopper push ve "Yayın
     /// başladı" üretilmez — geçmiş yeniden oynatılmaz (D1'in Replay deseni, §10.2). Katalog bilen istekte eklenen
-    /// siparişler ve ürün bağı tamamlanan yedekler aynı yazımda stok defterine girer.
+    /// siparişler, ürün bağı tamamlanan yedekler ve iptalinin kargo kararı bu partide çözülen mevcut siparişler (iade
+    /// planı G14) aynı yazımda stok defterine girer.
     /// </summary>
     [HttpPost("backfill")]
     public async Task<IActionResult> Backfill(Guid licenseId, [FromBody] BackfillRequest req, CancellationToken ct)
@@ -763,11 +764,24 @@ public sealed class LicensesSalesController : ControllerBase
                 : null;
             IReadOnlyList<Order> filledBackups = [];
             StockLedgerWriter.Batch? batch = null;
+            // İptalin kargo kararı (iade planı G14), dosya bağlarından ve kaynak kopyadan sonra: eklemede ilk iptal
+            // sınıflanır, mevcut siparişte bekleyen karar çözülür (geri doldurma birimleri yazmaz, iptali değişmez).
+            // Kararı çözülen mevcut siparişler eklemelerle birlikte hazırlanır ve mutabakata girer; ekleme olmasa da.
+            var resolved = await StockCancellationPolicy.ApplyAsync(_db, licenseId,
+                inserted.Values.Select(o => new StockCancellationPolicy.Evidence(o, WasCancelled: false))
+                    .Concat(serverOrders.Values.Select(o =>
+                        new StockCancellationPolicy.Evidence(o, WasCancelled: o.CancelledAt is not null)))
+                    .ToList(),
+                ct);
+            var rows = inserted.Values
+                .Concat(resolved.Where(o => !inserted.ContainsKey(o.Id)))
+                .ToList();
+            foreach (var order in rows.Where(o => !inserted.ContainsKey(o.Id))) changedOrders.Add(order.Id);
             if (req.CatalogAware)
             {
-                var rows = inserted.Values.ToList();
+                // Ters sorgunun asılları yalnız gerçek eklemelerdir.
                 (filledBackups, batch) = await new BackupProductLink(_db).PrepareAsync(
-                    _ledger, licenseId, rows, backupCandidates, rows, ct);
+                    _ledger, licenseId, rows, backupCandidates, inserted.Values.ToList(), ct);
             }
             foreach (var backup in filledBackups)
             {
@@ -791,8 +805,8 @@ public sealed class LicensesSalesController : ControllerBase
                     licenseId, shipments, affectedShipments, serverOrders.Values.Concat(inserted.Values), now, ct)
                 : Array.Empty<Guid>();
 
-            if (batch is not null && (inserted.Count > 0 || filledBackups.Count > 0))
-                await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(inserted.Values, filledBackups),
+            if (batch is not null && (rows.Count > 0 || filledBackups.Count > 0))
+                await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(rows, filledBackups),
                     DateTimeOffset.UtcNow, ct);
 
             await _db.SaveChangesAsync(ct);

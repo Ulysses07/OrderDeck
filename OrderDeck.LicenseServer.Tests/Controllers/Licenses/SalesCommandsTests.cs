@@ -405,6 +405,69 @@ public sealed class SalesCommandsTests : IClassFixture<SalesSyncConfiguredApiFac
         });
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansta (iade planı G14) <c>cancel</c> kargo kararını komutun birleşik durumundan yazar: açık
+    /// dosyada ve bilinen bağsız satışta kargodan önce (+1), Shipped dosyada kargodan sonra, bağ bilinmiyorsa ya da
+    /// dosya eksikse karar bekler (artış yok). Panelden doğan satışın kopyası <see cref="Guid.Empty"/>'dir ve bağı
+    /// bilinir (PM kararı 4). <c>uncancel</c> kararı temizler; satışı yalnız +1 almış siparişte yeniden düşer.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_damgali_lisansta_kargo_kararini_yazar_uncancel_temizler()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        await kit.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt = DateTimeOffset.UtcNow);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var customer = Guid.NewGuid().ToString("N");
+        var productId = await kit.SeedProductAsync();
+        var open = await kit.SeedShipmentAsync(customer, ShipmentStatus.Pending, 100m, derived: true);
+        var shipped = await kit.SeedShipmentAsync(customer, ShipmentStatus.Shipped, 100m, derived: true);
+        async Task<Order> SoldAsync(Action<Order> shape)
+        {
+            var order = await kit.SeedOrderAsync(session, o =>
+            {
+                o.CustomerId = customer;
+                o.ProductId = productId;
+                shape(o);
+            });
+            await kit.SeedSaleMovementAsync(order);
+            return order;
+        }
+        var cases = new (Order Order, StockCancellation Decision)[]
+        {
+            (await SoldAsync(o => o.ShipmentId = open.Id), StockCancellation.BeforeShipment),
+            (await SoldAsync(o => o.ShipmentId = shipped.Id), StockCancellation.AfterShipment),
+            (await SoldAsync(_ => { }), StockCancellation.BeforeShipment),
+            (await SoldAsync(o => o.OriginReplicaId = SalesCommandService.PanelReplicaId), StockCancellation.BeforeShipment),
+            (await SoldAsync(o => o.OriginReplicaId = null), StockCancellation.AwaitingLink),
+            (await SoldAsync(o => o.ShipmentId = Guid.NewGuid()), StockCancellation.AwaitingShipment),
+        };
+
+        var cancel = await kit.SendAsync(kit.Cancel(Guid.NewGuid(), "customer", cases.Select(c => c.Order).ToArray()));
+
+        cancel.StatusCode.Should().Be(HttpStatusCode.OK, await cancel.Content.ReadAsStringAsync());
+        var cancelled = new List<Order>();
+        foreach (var (order, decision) in cases)
+        {
+            var saved = await kit.OrderAsync(order.Id);
+            saved.StockCancellation.Should().Be(decision, order.ShipmentId?.ToString() ?? "bağsız");
+            int[] ledger = decision == StockCancellation.BeforeShipment ? [-1, 1] : [-1];
+            (await kit.MovementsAsync(order.Id)).Select(m => m.Quantity).Should().Equal(ledger);
+            cancelled.Add(saved);
+        }
+
+        var uncancel = await kit.SendAsync(kit.Uncancel(Guid.NewGuid(), cancelled.ToArray()));
+
+        uncancel.StatusCode.Should().Be(HttpStatusCode.OK, await uncancel.Content.ReadAsStringAsync());
+        foreach (var (order, decision) in cases)
+        {
+            (await kit.OrderAsync(order.Id)).StockCancellation.Should().BeNull("geri alma kararı temizler");
+            int[] ledger = decision == StockCancellation.BeforeShipment ? [-1, 1, -1] : [-1];
+            (await kit.MovementsAsync(order.Id)).Select(m => m.Quantity).Should()
+                .Equal(ledger, "satış yalnız +1 varsa düşer");
+        }
+    }
+
     // ── Yeniden oynatma ──────────────────────────────────────────────────────
 
     /// <summary>

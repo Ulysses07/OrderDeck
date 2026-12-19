@@ -219,6 +219,56 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<ApiFactory>
         frozen.Version.Should().Be(shipment.Version);
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansta (iade planı G14) iptal edilen siparişin kargo kararı bağlı dosyanın durumundan verilir:
+    /// Shipped dosyadaki satış stoka dönmez (<see cref="StockCancellation.AfterShipment"/>, artış yok), açık dosyadaki
+    /// döner (+1). Mod Off'ta da karar için dosya lisansıyla okunur. Tekrar gönderim hareket sayısını değiştirmez.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesSyncMode.Off)]
+    [InlineData(SalesSyncMode.On)]
+    public async Task Damgali_lisansta_iptal_kargolanmis_dosyada_stoka_donmez(SalesSyncMode mode)
+    {
+        var (client, licenseId) = await SetupAsync(mode);
+        var productId = await SeedProductAsync(licenseId);
+        var shipped = await SeedShipmentAsync(licenseId, ShipmentStatus.Shipped, 100m, derived: true);
+        var open = await SeedShipmentAsync(licenseId, ShipmentStatus.Held, 100m, derived: true);
+        var inShipped = await SeedOrderAsync(licenseId, o => { o.ProductId = productId; o.ShipmentId = shipped.Id; });
+        var inOpen = await SeedOrderAsync(licenseId, o => { o.ProductId = productId; o.ShipmentId = open.Id; });
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.Licenses.SingleAsync(l => l.Id == licenseId)).StockCancellationEnabledAt = DateTimeOffset.UtcNow;
+            foreach (var order in new[] { inShipped, inOpen })
+                db.StockMovements.Add(new StockMovement
+                {
+                    Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId, Quantity = -1,
+                    Reason = StockMovementReason.Sale, OrderId = order.Id, OccurredAt = AddedAt, CreatedAt = AddedAt,
+                });
+            await db.SaveChangesAsync();
+        }
+
+        var cancelledAt = AddedAt.AddDays(1);
+        for (var round = 0; round < 2; round++)
+        {
+            var resp = await client.PostAsJsonAsync(Url(licenseId), new
+            {
+                orders = new[]
+                {
+                    ItemOf(inShipped) with { CancelledAt = cancelledAt, CancelReason = "iade" },
+                    ItemOf(inOpen) with { CancelledAt = cancelledAt, CancelReason = "iade" },
+                },
+                catalogAware = true,
+            });
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+
+            (await OrderAsync(inShipped.Id)).StockCancellation.Should().Be(StockCancellation.AfterShipment);
+            (await MovementsAsync(inShipped.Id)).Select(m => m.Quantity).Should().Equal(-1);
+            (await OrderAsync(inOpen.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+            (await MovementsAsync(inOpen.Id)).Select(m => m.Quantity).Should().BeEquivalentTo([-1, 1]);
+        }
+    }
+
     // ── K7 ────────────────────────────────────────────────────────────────────
 
     /// <summary>

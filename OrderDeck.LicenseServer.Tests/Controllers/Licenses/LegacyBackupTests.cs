@@ -229,6 +229,44 @@ public abstract class LegacyBackupCases
         await CheckLedgerAsync(kit, parent, backup, sales, [-1]);
     }
 
+    /// <summary>
+    /// İade kuralı açıkken (iade planı G14) asıl siparişin iptali kargo kararına uyar, yedek onayı S02'nin kuralıyla
+    /// düşer. Kargodan önce iptal edilen asıl +1 alır, yedek −1: net −1. Kargolanmış dosyadaki asıl iptali artış yazmaz,
+    /// ayrı onaylanan yedek de düşer: fiziksel dönüşe dek net −2. Tekrarda hareket sayısı sabit.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task YeniKural_AsilIptaliVeYedekOnayi_KargoyaGoreNet(bool shipped, bool backfill)
+    {
+        var kit = await CreateAsync();
+        await kit.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt = DateTimeOffset.UtcNow);
+        var (parent, backup) = await PairAsync(kit);
+        var file = await kit.SeedShipmentAsync(
+            parent.CustomerId, shipped ? ShipmentStatus.Shipped : ShipmentStatus.Pending, parent.Price, derived: false);
+        var linked = parent with { ShipmentId = file.Id };
+        await SendAsync(kit, backfill, linked, backup);
+        await CheckLedgerAsync(kit, parent, backup, [-1], []);
+
+        var cancelled = linked with { CancelledAt = Kit.StartedAt.AddHours(1) };
+        await SendAsync(kit, false, cancelled);
+        (await kit.OrderAsync(parent.Id)).StockCancellation.Should()
+            .Be(shipped ? StockCancellation.AfterShipment : StockCancellation.BeforeShipment);
+        int[] sales = shipped ? [-1] : [-1, 1];
+        await CheckLedgerAsync(kit, parent, backup, sales, []);
+
+        var confirmed = backup with { IsTentativeBackup = false };
+        await SendAsync(kit, false, confirmed);
+        await CheckLinkAsync(kit, parent, backup);
+        await CheckLedgerAsync(kit, parent, backup, sales, [-1]);
+        await SendAsync(kit, backfill, cancelled, confirmed);
+        await SendAsync(kit, false, cancelled, confirmed);
+        await CheckLedgerAsync(kit, parent, backup, sales, [-1]);
+    }
+
     [Fact]
     public async Task GeriDoldurma_AcikV1AdayinBosEbeveyniVeUrunuTekSurumdeDolar()
     {

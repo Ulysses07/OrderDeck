@@ -354,6 +354,16 @@ public sealed class SalesCommandService
             // kapsamdadır (RederiveAffectedAsync): banka havalesinin kargo adımı (koşucu, decide) aynısını çağırır.
             var (shipments, derived) = await scope.RederiveAffectedAsync(ct);
 
+            // İptalin kargo kararı (iade planı G14) komutun kabul ettiği değişikliklerden ve dosyaların son durumundan;
+            // yayın dışı satış ve toplu iptal (panel girişi) de buradan geçer. Kural açılmamış lisansta dokunmaz.
+            await StockCancellationPolicy.ApplyAsync(_db, licenseId, changes
+                .Select(c => new StockCancellationPolicy.Evidence(
+                    c.Order,
+                    WasCancelled: !scope.InsertedOrderIds.Contains(c.Order.Id)
+                        && _db.Entry(c.Order).Property(o => o.CancelledAt).OriginalValue is not null,
+                    PreviousLink: c.ShipmentBefore))
+                .ToList(), ct);
+
             // Defter birleşik durumdan ve siparişlerle aynı SaveChanges'te (orders/sync'in gerekçesi): ürünü bilinmeyen
             // siparişin defterde satırı yoktur.
             var confirmed = changes.Where(c => c.Units.Contains(OrderUnit.Backup) && !c.Order.IsTentativeBackup)
