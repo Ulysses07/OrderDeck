@@ -285,6 +285,41 @@ public sealed class PendingSalesCommandSenderTests : IDisposable
         _bed.Pending.GetCoveredLabelIds(labels).Should().Equal(labels, "güncellenince gider");
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansın sunucusu güncel olmayan masaüstünün bekleyen komutunu 409 <c>client-update-required</c>
+    /// ile reddeder (iade planı G15): komut onaylanmaz, kuyrukta ve örtüsüyle kalır, tur güncelleme sorusunu açmaz, yerel
+    /// satır değişmez. Masaüstü güncellenince aynı komut (aynı <c>CommandId</c>) bir kez uygulanır.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        _bed.ModeOn();
+        var (_, _, labels) = _bed.OwnResidual();
+        var intent = QueueCancel(labels);
+        _bed.Server.RequireClientUpdate(FakeSalesServer.SalesCommands);
+
+        for (var tour = 0; tour < 2; tour++)
+            (await _bed.Sender.FlushAsync(CancellationToken.None))
+                .Should().BeEquivalentTo(new { Sent = 0, Kept = 1, Dropped = 0, Remaining = 1 });
+
+        _bed.UpdatePrompts.Should().Be(0, "arka plan turu güncelleme sorusunu açmaz");
+        var row = _bed.Pending.Get(intent.CommandId.ToString("N"))!;
+        row.LastError.Should().Be("ClientUpdateRequired");
+        row.Attempts.Should().Be(2);
+        _bed.Pending.GetCoveredLabelIds(labels).Should().Equal(labels, "örtü kalır");
+        _bed.Local(labels[0]).CancelledAt.Should().BeNull("etiket satırına dokunulmadı");
+        _bed.Settled.Should().BeEmpty();
+
+        _bed.Server.ClientUpdated();
+        (await _bed.Sender.FlushAsync(CancellationToken.None))
+            .Should().BeEquivalentTo(new { Sent = 1, Kept = 0, Dropped = 0, Remaining = 0 });
+
+        _bed.Local(labels[0]).CancelledAt.Should().NotBeNull("sonuç yanıttan yazıldı");
+        _bed.Pending.List().Should().BeEmpty();
+        _bed.Server.CommandCalls.Should().HaveCount(3);
+        _bed.Server.CommandCalls.Select(c => c.Command.CommandId).Should().OnlyContain(id => id == intent.CommandId);
+    }
+
     [Fact]
     public async Task Operatorun_aninda_gonderimi_guncelleme_sorusunu_surec_basina_bir_kez_acar()
     {

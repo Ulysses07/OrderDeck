@@ -20,13 +20,13 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// (<c>orderUnitMerge</c>, <c>shipmentAmount</c>); burada ucun onu kipe, açılış penceresine ve dosyalara doğru
 /// bağladığı sabitlenir. K5'in gerçek SQL Server kanıtı <see cref="OrderSyncV2RelationalTests"/>'te.
 /// </summary>
-public sealed class OrderSyncShipmentRuleTests : IClassFixture<ApiFactory>
+public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfiguredApiFactory>
 {
     private static readonly DateTimeOffset AddedAt = new(2026, 10, 12, 18, 10, 0, TimeSpan.Zero);
 
     private readonly ApiFactory _factory;
 
-    public OrderSyncShipmentRuleTests(ApiFactory factory) => _factory = factory;
+    public OrderSyncShipmentRuleTests(OrderReturnsConfiguredApiFactory factory) => _factory = factory;
 
     // ── K4, mod Off ───────────────────────────────────────────────────────────
 
@@ -248,6 +248,8 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<ApiFactory>
             await db.SaveChangesAsync();
         }
 
+        // İade kuralı açık lisansta yalnız güncel masaüstü yazar (G15).
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(SalesCommandTestKit.WpfUserAgent);
         var cancelledAt = AddedAt.AddDays(1);
         for (var round = 0; round < 2; round++)
         {

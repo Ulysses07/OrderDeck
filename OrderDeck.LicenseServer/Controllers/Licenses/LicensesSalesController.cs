@@ -54,6 +54,7 @@ public sealed class LicensesSalesController : ControllerBase
     private readonly BankTransferReader _bank;
     private readonly SalesSyncOptions _options;
     private readonly OffBroadcastOptions _offBroadcast;
+    private readonly OrderReturnsClientGate _returnsGate;
     private readonly ILogger<LicensesSalesController> _log;
 
     public LicensesSalesController(
@@ -67,6 +68,7 @@ public sealed class LicensesSalesController : ControllerBase
         BankTransferReader bank,
         IOptions<SalesSyncOptions> options,
         IOptions<OffBroadcastOptions> offBroadcast,
+        OrderReturnsClientGate returnsGate,
         ILogger<LicensesSalesController> log)
     {
         _db = db;
@@ -79,6 +81,7 @@ public sealed class LicensesSalesController : ControllerBase
         _bank = bank;
         _options = options.Value;
         _offBroadcast = offBroadcast.Value;
+        _returnsGate = returnsGate;
         _log = log;
     }
 
@@ -474,6 +477,11 @@ public sealed class LicensesSalesController : ControllerBase
         // Geri doldurma çağıranı bilmek zorunda (sahip, kaynak kopya, yerel kazanır): yalnız v2.
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError) || !envelope.IsV2)
             return Problem(title: "invalid-envelope", detail: envelopeError ?? "backfill v2 isteğidir.", statusCode: 400);
+        // İade planı G15: katalog bilmeyen parti de reddedilir; kalp atışından ve ilk yazımdan önce.
+        if (!await _returnsGate.AllowsAsync(licenseId, "sales/backfill", Request.Headers.UserAgent.ToString(),
+                catalogDenied: !req.CatalogAware, ct))
+            return Problem(title: SalesCommandService.CodeClientUpdateRequired, detail: OrderReturnsClientGate.Detail,
+                statusCode: 409);
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "sales/backfill", ct);
 

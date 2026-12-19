@@ -349,6 +349,7 @@ public sealed class LegacyBackupRelationalTests(SqlServerContainerFixture sql, I
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Save, Read);

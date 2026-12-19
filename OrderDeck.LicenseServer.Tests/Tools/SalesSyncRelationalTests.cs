@@ -341,13 +341,14 @@ public sealed partial class SalesSyncRelationalTests : IAsyncLifetime
     private LicenseDbContext HookedDb(IInterceptor hook) =>
         new(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).AddInterceptors(hook).Options);
 
-    /// <summary>Gerçek SQL Server; satış senkronu komutlarının sürüm kapısı tanımlı
-    /// (<see cref="SalesCommandTestKit.WpfUserAgent"/> onu geçer).</summary>
+    /// <summary>Gerçek SQL Server; satış senkronu komutlarının ve iade kuralının (G15) sürüm kapısı tanımlı
+    /// (<see cref="SalesCommandTestKit.WpfUserAgent"/> ikisini de geçer).</summary>
     private sealed class SalesSyncFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
     }
 }

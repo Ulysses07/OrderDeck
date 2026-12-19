@@ -280,10 +280,11 @@ public sealed partial class SalesSyncRelationalTests
         }
     }
 
-    /// <summary>Kopya kimliği göndermeyen, katalog bilen v1 istemci (geri doldurması tamamlanmış güncel masaüstü).</summary>
+    /// <summary>Kopya kimliği göndermeyen, katalog bilen v1 istemci (geri doldurması tamamlanmış güncel masaüstü; iade
+    /// kuralının sürüm kapısını geçen başlıkla, G15).</summary>
     private static async Task V1Async(Kit kit, params OrderSyncV2Tests.Item[] orders)
     {
-        using var response = await kit.Client.PostAsJsonAsync(
+        using var response = await kit.SendToAsync(
             $"/api/v1/licenses/{kit.LicenseId}/orders/sync", new { orders, catalogAware = true });
         response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }

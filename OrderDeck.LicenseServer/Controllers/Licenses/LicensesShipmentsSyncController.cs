@@ -33,11 +33,12 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
     private readonly CustomerIdResolver _customerIds;
     private readonly SalesReplicaService _replicas;
     private readonly ShipmentAmountDeriver _shipmentAmounts;
+    private readonly OrderReturnsClientGate _returnsGate;
     private readonly ILogger<LicensesShipmentsSyncController> _log;
 
     public LicensesShipmentsSyncController(
         LicenseDbContext db, LabelRuleApplier labels, CustomerIdResolver customerIds,
-        SalesReplicaService replicas, ShipmentAmountDeriver shipmentAmounts,
+        SalesReplicaService replicas, ShipmentAmountDeriver shipmentAmounts, OrderReturnsClientGate returnsGate,
         ILogger<LicensesShipmentsSyncController> log)
     {
         _db = db;
@@ -45,6 +46,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         _customerIds = customerIds;
         _replicas = replicas;
         _shipmentAmounts = shipmentAmounts;
+        _returnsGate = returnsGate;
         _log = log;
     }
 
@@ -109,6 +111,11 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
 
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError))
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
+        // İade planı G15: kalp atışından, boş yanıttan, Mod Off yazımından ve Mod On'un iki dalından önce.
+        if (!await _returnsGate.AllowsAsync(
+                licenseId, "shipments/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
+            return Problem(title: Services.Sync.Commands.SalesCommandService.CodeClientUpdateRequired,
+                detail: OrderReturnsClientGate.Detail, statusCode: 409);
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "shipments/sync", ct);
         var v2 = envelope.IsV2;

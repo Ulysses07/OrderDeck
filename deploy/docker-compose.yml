@@ -247,6 +247,16 @@ services:
       # `:?` DEĞİL `:-`: eksik satır `config -q` kapısını düşürüp deploy'u
       # kilitlemesin.
       OffBroadcast__MinClientVersion: "${OffBroadcast__MinClientVersion:-}"
+      # İade kuralı (iade planı 2026-12-16 G15, G38). MinClientVersion = stok
+      # düzeltmelerini içeren ve iade kuralını tanıyan ilk masaüstü sürümü.
+      # Kuralı açılmış lisansta (StockCancellationEnabledAt dolu) beş satış
+      # yolu (sessions/orders/shipments sync, sales/backfill, sales/commands)
+      # bundan eski, sürümsüz ya da katalog beyansız isteği 409
+      # client-update-required ile reddeder; açılış komutu da bu değeri okur.
+      # BOŞ ya da bozuk değer kapalı-hatadır: açılmış lisansın satış yazımları
+      # reddedilir, açılmamış lisans etkilenmez. `:?` DEĞİL `:-`: eksik satır
+      # `config -q` kapısını düşürüp deploy'u kilitlemesin.
+      OrderReturns__MinClientVersion: "${OrderReturns__MinClientVersion:-}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
       # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı

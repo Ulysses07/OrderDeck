@@ -512,6 +512,39 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         return c.ExecuteScalar<long?>("SELECT CancelledAt FROM Label WHERE Id = @id", new { id });
     }
 
+    // ── iade kuralının sürüm kapısı (iade planı G15) ───────────────────────
+
+    /// <summary>
+    /// İade kuralı açık lisansın sunucusu güncel olmayan masaüstünün oturum ve etiket gönderimini 409
+    /// <c>client-update-required</c> ile reddeder: etiket onaylanmaz (<c>SyncedAt</c>, <c>StockSyncedAt</c> ve sürüm boş),
+    /// kuyrukta kalır, her tur yeniden dener. Masaüstü güncellenince aynı etiket yeniden gönderilir ve onaylanır.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        var id = AddLabel(printedAt: 1_760_000_150L);
+        var revision = Local(id).Revision;
+        _server.RequireClientUpdate(FakeSalesServer.SessionsSync, FakeSalesServer.OrdersSync);
+
+        for (var round = 0; round < 2; round++)
+            await _svc.SyncOnceAsync();
+
+        _server.Calls(FakeSalesServer.OrdersSync).Should().HaveCount(2, "her tur yeniden dener");
+        _server.Order(Guid.Parse(id)).Should().BeNull("sunucu hiçbir şey yazmadı");
+        Local(id).Should().Be(new LocalRow(null, null, null, revision), "409'da etiket onaylanmaz");
+        _labels.HasUnsynced().Should().BeTrue("etiket kuyrukta kalır");
+
+        _server.ClientUpdated();
+        await _svc.SyncOnceAsync();
+
+        _server.Calls(FakeSalesServer.OrdersSync)[^1].Orders.Orders!.Select(o => o.Id.ToString("N"))
+            .Should().Equal(id);
+        _server.Order(Guid.Parse(id)).Should().NotBeNull();
+        Local(id).SyncedAt.Should().NotBeNull();
+        Local(id).ServerVersion.Should().NotBeNull();
+        _labels.HasUnsynced().Should().BeFalse();
+    }
+
     // ── gönderim kapısı ────────────────────────────────────────────────────
 
     [Fact]

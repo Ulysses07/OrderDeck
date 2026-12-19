@@ -21,7 +21,8 @@ using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 
-/// <summary><see cref="ApiFactory"/> + <c>SalesSync</c> ayarları dolu (Ws yayımlanmış, KVKK boşaltması açık).</summary>
+/// <summary><see cref="ApiFactory"/> + <c>SalesSync</c> ayarları dolu (Ws yayımlanmış, KVKK boşaltması açık). İade kuralının
+/// masaüstü alt sınırı da aynı sürüm (iade planı G15): kuralı açılmış lisans örnekleri kitin WPF başlığıyla yazar.</summary>
 public sealed class SalesSyncConfiguredApiFactory : ApiFactory
 {
     public const string MinClientVersion = "0.9.11";
@@ -30,6 +31,7 @@ public sealed class SalesSyncConfiguredApiFactory : ApiFactory
     {
         ["SalesSync:MinClientVersion"] = MinClientVersion,
         ["SalesSync:ScrubOrderTextOnPurge"] = "true",
+        [OrderReturnsConfiguredApiFactory.ConfigKey] = MinClientVersion,
     };
 }
 

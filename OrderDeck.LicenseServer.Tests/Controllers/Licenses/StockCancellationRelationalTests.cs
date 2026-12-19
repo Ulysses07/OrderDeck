@@ -270,10 +270,10 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     private static Task<int> BalanceAsync(Kit kit, Guid product) => kit.ReadDbAsync(db => db.StockMovements
         .Where(m => m.LicenseId == kit.LicenseId && m.ProductId == product).SumAsync(m => m.Quantity));
 
-    /// <summary>Kopya kimliği göndermeyen, katalog bilen v1 istemci.</summary>
+    /// <summary>Kopya kimliği göndermeyen, katalog bilen güncel v1 istemci (iade kuralının sürüm kapısı, G15).</summary>
     private static async Task PushV1Async(Kit kit, params Item[] orders)
     {
-        using var response = await kit.Client.PostAsJsonAsync(
+        using var response = await kit.SendToAsync(
             $"/api/v1/licenses/{kit.LicenseId}/orders/sync", new { orders, catalogAware = true });
         response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }
@@ -301,6 +301,7 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
     }
 }

@@ -332,6 +332,58 @@ public sealed class SessionOrderSyncHandoverTests : IDisposable
         _sessions.GetById(session)!.ReleasedAt.Should().NotBeNull();
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansın sunucusu güncel olmayan masaüstünün kapanışını ve iptalini 409
+    /// <c>client-update-required</c> ile reddeder (iade planı G15): yayın kapanmaz ve devredilmez, oturum ve iptal
+    /// kuyrukta kalır. Erken devir Mod On'da iptali engellerdi. Masaüstü güncellenince sahip önce gönderilmemiş etiket
+    /// sayısını gönderir, iptal onaylanıp kuyruk boşalınca aynı turda yayını devreder.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        var session = NewSession();
+        var label = AddLabel(session);
+        await _svc.SyncOnceAsync();
+        _server.Order(Guid.Parse(label)).Should().NotBeNull("ön koşul: canlı yayının satışı sunucuda");
+        _labels.MarkCancelled(new[] { label }, 1_760_000_800L, "vazgeçti");
+        _sessions.End(session, 1_760_000_900L);
+        _server.RequireClientUpdate(FakeSalesServer.SessionsSync, FakeSalesServer.OrdersSync);
+        var refusedFrom = _server.PushCalls.Count;
+
+        for (var round = 0; round < 2; round++)
+            await _svc.SyncOnceAsync();
+
+        _server.PushCalls.Skip(refusedFrom).Select(c => c.Endpoint).Should().Equal(
+            new[]
+            {
+                FakeSalesServer.SessionsSync, FakeSalesServer.OrdersSync,
+                FakeSalesServer.SessionsSync, FakeSalesServer.OrdersSync,
+            },
+            "her tur kapanışı ve iptali yeniden dener; reddedilen kapanış devir geçişine girmez");
+        var server = _server.Session(Guid.Parse(session))!;
+        server.EndedAt.Should().BeNull("kapanış yazılmadı");
+        server.ReleasedAt.Should().BeNull("yayın devredilmedi");
+        _server.Order(Guid.Parse(label))!.Row.CancelledAt.Should().BeNull("iptal sunucuya ulaşmadı");
+        var local = _sessions.GetById(session)!;
+        local.SyncedAt.Should().BeNull("kapanış kuyrukta");
+        local.ReleasedAt.Should().BeNull();
+        _labels.CountUnsyncedBySession(session).Should().Be(1, "iptal kuyrukta");
+
+        _server.ClientUpdated();
+        var sentFrom = SentFor(session).Count;
+        await _svc.SyncOnceAsync();
+
+        var sent = SentFor(session).Skip(sentFrom).ToList();
+        sent.Should().HaveCount(2, "önce bekletilen kapanış, iptal gidince devir");
+        sent[0].Release.Should().BeFalse();
+        sent[0].UnsentLabelCount.Should().Be(1);
+        sent[1].Release.Should().BeTrue();
+        _server.Order(Guid.Parse(label))!.Row.CancelledAt.Should().NotBeNull("iptal devirden önce gitti");
+        _server.Session(Guid.Parse(session))!.ReleasedAt.Should().NotBeNull();
+        _sessions.GetById(session)!.ReleasedAt.Should().NotBeNull();
+        _labels.CountUnsyncedBySession(session).Should().Be(0);
+    }
+
     // ── 4. geri alma penceresi ────────────────────────────────────────────
 
     [Fact]

@@ -213,6 +213,12 @@ public class Program
         // (kapalı-hata); toplu iptal etkilenmez.
         builder.Services.AddOptions<OrderDeck.LicenseServer.Services.Sync.OffBroadcastOptions>()
             .Bind(builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.Sync.OffBroadcastOptions.Section));
+        // İade kuralı (iade planı 2026-12-16 G15): kuralı açılmış lisansın beş satış yolunda istenen masaüstü sürümü;
+        // compose ortamından OrderReturns__MinClientVersion. Boş ya da bozuk değerde sunucu açılır, yalnız açılmış
+        // lisansın satış yazımları 409 client-update-required alır (kapalı-hata). Açılmamış lisans etkilenmez.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.Sync.OrderReturnsOptions>()
+            .Bind(builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.Sync.OrderReturnsOptions.Section));
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.OrderReturnsClientGate>();
         // Ortak bakiye (spec 2026-10-11 §7.2, M1): havuz kipinin istemci alt sınırı (Wh) ve enable'ın etkin PC
         // penceresi. Compose ortamından yalnız PersonBalance__MinClientVersion gelir; pencere kod varsayılanı 14
         // (satış senkronu kapısıyla aynı ölçüt). 0 ya da eksi pencere hiçbir PC'yi etkin saymaz ve enable'ın 1.

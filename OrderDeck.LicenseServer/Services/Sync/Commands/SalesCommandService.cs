@@ -21,6 +21,10 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// <list type="number">
 ///   <item><b>İstek.</b> v2 zarfı (aksi 400 <c>invalid-envelope</c>), <c>commandId</c>, kayıtlı bir tür (aksi 400
 ///   <c>unknown-kind</c>), beklenen sürümler ve türün yükü (400). Lisans sahipliğini uç denetler (404).</item>
+///   <item><b>İade kuralının sürüm kapısı</b> (iade planı G15, <see cref="OrderReturnsClientGate"/>): lisansın iade kuralı
+///   açıksa istemcinin <c>User-Agent</c> sürümü <c>OrderReturns:MinClientVersion</c>'ı karşılamalı ve zarf açıkça
+///   <c>catalogAware = false</c> taşımamalı; aksi 409 <c>client-update-required</c>. Kalp atışından ve yeniden oynatmadan
+///   ÖNCE: uyumsuz istek kopya kaydı yazmaz, kayıtlı komutun tekrarı da reddedilir.</item>
 ///   <item><b>Kalp atışı ve kapılar.</b> İstek kopyanın kalp atışıdır (<see cref="SalesReplicaService.AcceptAsync"/>).
 ///   Mod Off ise 409 <c>mode-off</c>: bugünkü (v0.9.10) davranış değişmez, komut hiçbir şey yazmaz. Alt sürüm
 ///   (<c>SalesSync:MinClientVersion</c>) tanımsız ya da ayrıştırılamıyorsa, ya da istemcinin <c>User-Agent</c>'taki sürümü
@@ -120,6 +124,7 @@ public sealed class SalesCommandService
     private readonly SalesSyncOptions _options;
     private readonly BankOptions _bank;
     private readonly OffBroadcastOptions _offBroadcast;
+    private readonly OrderReturnsClientGate _returnsGate;
     private readonly ILogger<SalesCommandService> _log;
     private readonly TimeProvider _clock;
 
@@ -136,6 +141,7 @@ public sealed class SalesCommandService
         IOptions<SalesSyncOptions> options,
         IOptions<BankOptions> bankOptions,
         IOptions<OffBroadcastOptions> offBroadcastOptions,
+        OrderReturnsClientGate returnsGate,
         ILogger<SalesCommandService> log,
         TimeProvider? clock = null)
     {
@@ -149,6 +155,7 @@ public sealed class SalesCommandService
         _options = options.Value;
         _bank = bankOptions.Value;
         _offBroadcast = offBroadcastOptions.Value;
+        _returnsGate = returnsGate;
         _log = log;
         _clock = clock ?? TimeProvider.System;
     }
@@ -170,6 +177,10 @@ public sealed class SalesCommandService
             licenseId, commandId, envelope.ReplicaId, userAgent, handler, request.Expected, request.Payload ?? default,
             async () =>
             {
+                // İade planı G15: kalp atışından ve yeniden oynatmadan önce; panel girişi masaüstü değildir, geçmez.
+                if (!await _returnsGate.AllowsAsync(
+                        licenseId, "sales/commands", userAgent, catalogDenied: request.CatalogAware == false, ct))
+                    return ClientUpdateRequired();
                 var context = await _replicas.AcceptAsync(licenseId, envelope, userAgent, "sales/commands", ct);
                 if (context.Mode != SalesSyncMode.On) return ModeOff();
                 return ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _options.ParseMinClientVersion())

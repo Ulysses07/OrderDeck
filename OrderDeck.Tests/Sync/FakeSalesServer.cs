@@ -354,6 +354,33 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         lock (_gate) Script(endpoint).Enqueue(() => ProblemResponse(status, title, "fake", extensions));
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansta güncel olmayan masaüstü (iade planı G15): verilen satış yazım uçları
+    /// (<see cref="SessionsSync"/>, <see cref="OrdersSync"/>, <see cref="ShipmentsSync"/>, <see cref="SalesBackfill"/>,
+    /// <see cref="SalesCommands"/>) <see cref="ClientUpdated"/>'e kadar her isteğe 409 <c>client-update-required</c>
+    /// döner. Gerçek sunucu gibi kalp atışı saymaz, hiçbir şey yazmaz; istek kaydedilir.
+    /// </summary>
+    public void RequireClientUpdate(params string[] endpoints)
+    {
+        lock (_gate) _clientUpdateRequired.UnionWith(endpoints);
+    }
+
+    /// <summary>Masaüstü güncellendi: <see cref="RequireClientUpdate"/>'in uçları yeniden kabul eder.</summary>
+    public void ClientUpdated()
+    {
+        lock (_gate) _clientUpdateRequired.Clear();
+    }
+
+    private readonly HashSet<string> _clientUpdateRequired = new();
+
+    private HttpResponseMessage? ClientUpdateRefusal(string endpoint)
+    {
+        lock (_gate)
+            return _clientUpdateRequired.Contains(endpoint)
+                ? ProblemResponse(409, "client-update-required", "Bu işlem için uygulamanın güncel sürümü gerekiyor.")
+                : null;
+    }
+
     /// <summary>Komut veya gönderim sunucuda işlenir. Yanıt istemciye ulaşmadan
     /// HttpClient zaman aşımına uğrar (<see cref="TaskCanceledException"/>).</summary>
     public void LoseNextResponse(string endpoint)
@@ -544,6 +571,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     lock (_gate) _holds.TryGetValue(SalesBackfill, out hold);
                     if (hold is not null) await hold.WaitAsync(ct);
                     if (scripted is not null) return scripted();
+                    if (ClientUpdateRefusal(SalesBackfill) is { } refused) return refused;
                     DuringPush?.Invoke(SalesBackfill);
                     return HandleBackfill(licenseId, raw);
                 }
@@ -552,6 +580,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     var raw = await req.Content!.ReadAsStringAsync(ct);
                     lock (_gate) _commandCalls.Add(new PushCall(SalesCommands, licenseId, raw));
                     if (scripted is not null) return scripted();
+                    if (ClientUpdateRefusal(SalesCommands) is { } refused) return refused;
                     DuringPush?.Invoke(SalesCommands);
                     var reply = HandleCommand(licenseId, raw, req.Headers.UserAgent.ToString());
                     // Komut sunucuda işlendi, istemci henüz yanıtı almadı.
@@ -682,6 +711,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             lock (_gate)
                 if (_scripted.TryGetValue(endpoint, out var q) && q.Count > 0) scripted = q.Dequeue();
             if (scripted is not null) return scripted();
+            if (ClientUpdateRefusal(endpoint) is { } refused) return refused;
 
             DuringPush?.Invoke(endpoint);
 

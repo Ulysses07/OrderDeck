@@ -34,6 +34,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     private readonly SessionReleaser _releaser;
     private readonly ShipmentAmountDeriver _shipmentAmounts;
     private readonly SalesSyncOptions _salesSync;
+    private readonly OrderReturnsClientGate _returnsGate;
     private readonly ILogger<LicensesSessionsSyncController> _log;
 
     public LicensesSessionsSyncController(
@@ -46,6 +47,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         SessionReleaser releaser,
         ShipmentAmountDeriver shipmentAmounts,
         IOptions<SalesSyncOptions> salesSync,
+        OrderReturnsClientGate returnsGate,
         ILogger<LicensesSessionsSyncController> log)
     {
         _db = db;
@@ -57,8 +59,13 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         _releaser = releaser;
         _shipmentAmounts = shipmentAmounts;
         _salesSync = salesSync.Value;
+        _returnsGate = returnsGate;
         _log = log;
     }
+
+    /// <summary>İade kuralı açık lisansta güncel olmayan masaüstünün yazımı (iade planı G15): 409, hiçbir şey yazılmaz.</summary>
+    private ObjectResult ClientUpdateRequired() => Problem(
+        title: SalesCommandService.CodeClientUpdateRequired, detail: OrderReturnsClientGate.Detail, statusCode: 409);
 
     // ─── Session sync ─────────────────────────────────────────────────
 
@@ -133,6 +140,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
 
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError))
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
+        // G15: kalp atışından, boş yanıttan ve kapanış/devir yazımından önce.
+        if (!await _returnsGate.AllowsAsync(
+                licenseId, "sessions/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
+            return ClientUpdateRequired();
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "sessions/sync", ct);
 
@@ -537,6 +548,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
         if (!TryReadFormat(req?.Format, envelope, out var format, out var formatError))
             return Problem(title: "invalid-format", detail: formatError, statusCode: 400);
+        // G15: katalog bilmeyen istek de reddedilir; kalp atışından, boş yanıttan ve birleşmeden önce.
+        if (!await _returnsGate.AllowsAsync(licenseId, "orders/sync", Request.Headers.UserAgent.ToString(),
+                catalogDenied: req?.CatalogAware != true, ct))
+            return ClientUpdateRequired();
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "orders/sync", ct);
         var v2 = format == OrderPushFormat.V2;

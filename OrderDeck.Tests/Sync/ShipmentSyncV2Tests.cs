@@ -91,6 +91,33 @@ public sealed class ShipmentSyncV2Tests : IDisposable
         _shipments.GetUnsynced().Should().BeEmpty("yanıt okunur, bugünkü gibi onaylanır");
     }
 
+    /// <summary>
+    /// Mod Off'ta iade kuralı açık lisansın sunucusu güncel olmayan masaüstünün kargo dosyasını 409
+    /// <c>client-update-required</c> ile reddeder (iade planı G15): dosya sunucuda yazılmaz, onaylanmaz ve kuyrukta
+    /// kalır; her tur yeniden dener. Masaüstü güncellenince aynı dosya yeniden gönderilir ve onaylanır.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        var id = AddShipment();
+        _server.RequireClientUpdate(FakeSalesServer.ShipmentsSync);
+
+        for (var round = 0; round < 2; round++)
+            (await _svc.SyncOnceAsync()).Pushed.Should().Be(0);
+
+        _server.Calls(FakeSalesServer.ShipmentsSync).Should().HaveCount(2, "her tur yeniden dener");
+        _server.Shipment(Guid.Parse(id)).Should().BeNull("sunucu yazmadı");
+        _shipments.GetUnsynced().Select(s => s.Id).Should().Equal(id);
+
+        _server.ClientUpdated();
+        (await _svc.SyncOnceAsync()).Pushed.Should().Be(1);
+
+        _server.Calls(FakeSalesServer.ShipmentsSync)[^1].Shipments.Shipments!.Select(s => s.Id.ToString("N"))
+            .Should().Equal(id);
+        _server.Shipment(Guid.Parse(id)).Should().NotBeNull();
+        _shipments.GetUnsynced().Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Eski_sunucunun_v1_yaniti_okunur_dosya_onaylanir()
     {
