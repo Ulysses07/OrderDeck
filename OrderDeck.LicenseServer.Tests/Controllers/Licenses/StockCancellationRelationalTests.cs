@@ -146,6 +146,42 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     }
 
     /// <summary>
+    /// İlk iptal ve bağın silinmesi aynı v2 isteğinde (Mod Off): kanıt önceki bağdır. Önceki dosya Shipped ise ürün
+    /// kargodadır: karar <see cref="StockCancellation.AfterShipment"/>, +1 yazılmaz. Önceki dosya Pending ise
+    /// <see cref="StockCancellation.BeforeShipment"/> ve tek +1. İki satırda da bağ silinir.
+    /// </summary>
+    [Fact]
+    public async Task IlkIptalVeBagSilme_AyniIstek_OncekiBagKanit()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var product = await SeedStockAsync(kit, 5);
+        var replica = Guid.NewGuid();
+        var customer = Guid.NewGuid().ToString("N");
+        var shipped = await kit.SeedShipmentAsync(customer, ShipmentStatus.Shipped, 100m, derived: false);
+        var pending = await kit.SeedShipmentAsync(customer, ShipmentStatus.Pending, 100m, derived: false);
+        var inShipped = Sold(product) with { CustomerId = customer, ShipmentId = shipped.Id };
+        var inPending = Sold(product) with { CustomerId = customer, ShipmentId = pending.Id };
+        await PushV2Async(kit, replica, inShipped, inPending);
+        (await BalanceAsync(kit, product)).Should().Be(3, "ön koşul: iki satış düştü");
+
+        await PushV2Async(kit, replica,
+            inShipped with { CancelledAt = CancelledAt, CancelReason = "customer", ShipmentId = null },
+            inPending with { CancelledAt = CancelledAt, CancelReason = "customer", ShipmentId = null });
+
+        var afterShipment = await kit.OrderAsync(inShipped.Id);
+        afterShipment.ShipmentId.Should().BeNull("ön koşul: bağ aynı istekte silindi");
+        afterShipment.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        (await kit.MovementsAsync(inShipped.Id)).Select(m => m.Quantity).Should().Equal(-1);
+        var beforeShipment = await kit.OrderAsync(inPending.Id);
+        beforeShipment.ShipmentId.Should().BeNull("ön koşul: bağ aynı istekte silindi");
+        beforeShipment.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await kit.MovementsAsync(inPending.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+        (await BalanceAsync(kit, product)).Should().Be(4);
+    }
+
+    /// <summary>
     /// Önce iptal (açık dosya, +1), sonra dosya Shipped: verilmiş karar sabittir; push ve geri doldurma tekrarında net 0
     /// kalır. Geri alma yalnız daha önce +1 yazılmışsa satışı yeniden düşer: kargo sonrası iptalin geri alınması hareket
     /// yazmaz. İade kuralından önce kabul edilmiş sınıfsız eski iptalin toplamı ve hareketleri değişmez.
