@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using OrderDeck.Core.Chat;
@@ -46,6 +47,14 @@ public sealed class GiveawayService
     /// needs a happens-before guarantee, which the volatile read/write
     /// barriers provide. No lock needed on the hot path.</summary>
     private volatile HashSet<string>? _activePreviousWinners;
+
+    /// <summary>Katılım anındaki sohbet adı: çekiliş Id → katılımcı Id → ad (boş olabilir).
+    /// Overlay izleyiciye açıktır ve yalnız kişinin sohbette zaten göründüğü adı gösterir.
+    /// <c>Customer.DisplayName</c> kullanılmaz: kayıt formu, takma adı boş satıra Ad Soyad yazar
+    /// ve sohbet onu sonradan düzeltmez. Bellekte tutulur — çekiliş uygulama yeniden başlayınca
+    /// sürmez; kayıt yoksa ad boş gider ve overlay kullanıcı adına düşer. Çekilince ya da iptal
+    /// edilince çekilişin kaydı silinir.</summary>
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string?>> _chatNames = new();
 
     /// <summary>Live participant count for the active giveaway, or 0 when none active.</summary>
     public int GetActiveParticipantCount() =>
@@ -167,6 +176,8 @@ public sealed class GiveawayService
             return;
         }
 
+        _chatNames.GetOrAdd(g.Id, _ => new())[participant.Id] = message.DisplayName;
+
         // Successful add → broadcast count
         var total = _giveaways.GetParticipants(g.Id).Count;
         ParticipantAdded?.Invoke(new GiveawayParticipantEvent(
@@ -222,10 +233,11 @@ public sealed class GiveawayService
             _activePreviousWinners = null;
         }
 
-        var animationPool = BuildAnimationPool(participants, winners);
+        _chatNames.TryRemove(g.Id, out var chatNames);
+        var animationPool = BuildAnimationPool(participants, winners, chatNames);
         WinnersDrawn?.Invoke(new GiveawayWinnersDrawnEvent(
             g.Id,
-            winners.Select(ToWinnerDto).ToList(),
+            winners.Select(w => ToWinnerDto(w, chatNames)).ToList(),
             animationPool,
             participants.Count));
 
@@ -236,6 +248,7 @@ public sealed class GiveawayService
     public void Cancel(string giveawayId)
     {
         _giveaways.MarkCancelled(giveawayId, _clock.UnixNow());
+        _chatNames.TryRemove(giveawayId, out _);
         if (Active?.Id == giveawayId)
         {
             Active = null;
@@ -247,14 +260,15 @@ public sealed class GiveawayService
     /// <summary>
     /// Builds the OBS roulette animation pool: a shuffled prefix of participants ending
     /// with the actual winners. Capped at 50 entries to keep the overlay snappy.
-    /// DisplayName is looked up per participant from the Customer table so the
+    /// DisplayName is the chat name captured at entry (see <see cref="_chatNames"/>) so the
     /// overlay shows the human-readable name rather than the channel ID
     /// (avatar URL is intentionally not propagated — the animations don't
     /// render avatars and we want to keep the WS payload small).
     /// </summary>
-    private IReadOnlyList<GiveawayWinnerDto> BuildAnimationPool(
+    private static IReadOnlyList<GiveawayWinnerDto> BuildAnimationPool(
         IReadOnlyList<GiveawayParticipant> participants,
-        IReadOnlyList<GiveawayParticipant> winners)
+        IReadOnlyList<GiveawayParticipant> winners,
+        IReadOnlyDictionary<string, string?>? chatNames)
     {
         const int MaxPoolSize = 50;
         if (participants.Count == 0) return Array.Empty<GiveawayWinnerDto>();
@@ -276,23 +290,20 @@ public sealed class GiveawayService
         int filler = Math.Max(0, total - winners.Count);
         var pool = new List<GiveawayWinnerDto>(total);
         for (int i = 0; i < filler && i < nonWinners.Count; i++)
-            pool.Add(ToWinnerDto(nonWinners[i]));
-        foreach (var w in winners) pool.Add(ToWinnerDto(w));
+            pool.Add(ToWinnerDto(nonWinners[i], chatNames));
+        foreach (var w in winners) pool.Add(ToWinnerDto(w, chatNames));
         return pool;
     }
 
-    /// <summary>Resolves DisplayName from the Customer table so the overlay
-    /// shows e.g. "Ali Yıldız" instead of the YouTube channel ID
-    /// (UCxxxxxx...). Customer is guaranteed to exist at this point because
-    /// AddParticipantFromChat creates one before storing the participant.
+    /// <summary>DisplayName, katılım anındaki sohbet adıdır (bkz. <see cref="_chatNames"/>) —
+    /// YouTube'da overlay kanal kimliği (UCxxxxxx...) yerine sohbette görünen adı gösterir.
+    /// Müşteri tablosundan OKUNMAZ: oradaki takma ad formdan gelen Ad Soyad olabilir.
     /// AvatarUrl is intentionally not propagated to the WS payload.</summary>
-    private GiveawayWinnerDto ToWinnerDto(GiveawayParticipant p)
-    {
-        var customer = _customers.Find(p.Platform, p.Username);
-        return new GiveawayWinnerDto(
+    private static GiveawayWinnerDto ToWinnerDto(
+        GiveawayParticipant p, IReadOnlyDictionary<string, string?>? chatNames) =>
+        new(
             Username: p.Username,
-            DisplayName: customer?.DisplayName,
+            DisplayName: chatNames is not null && chatNames.TryGetValue(p.Id, out var name) ? name : null,
             AvatarUrl: null,
             Platform: p.Platform);
-    }
 }
