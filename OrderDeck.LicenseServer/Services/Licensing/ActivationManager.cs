@@ -1,6 +1,7 @@
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Licensing;
 
@@ -77,7 +78,10 @@ public sealed class ActivationManager
 
             if (existing is not null)
             {
+                // G38: yeniden etkinleştirme sürüm bildirmez; cihazın önceki iade kanıtı aynı yazımda düşer. Cihaz yeniden
+                // kanıt vermek için sürümlü validate ya da heartbeat'i başarıyla kaydettirmeli.
                 existing.LastSeenAt = DateTimeOffset.UtcNow;
+                existing.OrderReturnsVersionAt = null;
                 try { await _db.SaveChangesAsync(ct); return existing; }
                 catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries) { continue; }
             }
@@ -153,30 +157,70 @@ public sealed class ActivationManager
         => HeartbeatAsync(licenseKey, customerId, hardwareFingerprint, legacyFingerprint: null,
             appVersion: null, ct);
 
+    /// <summary>
+    /// Cihazın bildirimi (<c>validate</c> ve <c>heartbeat</c>): <c>LastSeenAt</c>, <c>AppVersion</c> ve eski parmak izi
+    /// göçü. İade planı G38: önce yalnız bu satırın <see cref="Activation.OrderReturnsVersionAt"/> kanıtı ayrı, koşullu
+    /// (satır sürümüyle) bir yazımla temizlenir ve kesinleşir; kanıt zaten boşsa da yazım satır sürümünü ilerletir. Ardından
+    /// telemetri, dönen satır sürümüyle koşullu yazılır; kanıt yalnız bu isteğin sürümü ayrıştırılabiliyorsa
+    /// <c>LastSeenAt</c> ile aynı sunucu anıyla dolar (eski sürüm de kaydedilir, açılış onu karşılaştırır). Sürümsüz ya da
+    /// bozuk bildirimde kanıt boş kalır, <c>AppVersion</c> bugünkü gibi korunur.
+    /// <para>İkinci yazım başarısız olursa ilk temizleme geri alınmaz (hata çağırana gider; <c>validate</c> onu yutar ve
+    /// 200 döner). Araya başka bir bildirim girip satır sürümünü değiştirdiyse geciken istek yeniden denemez: eski kanıtı
+    /// daha yeni bir bildirimin üstüne canlandırmaz; satır hâlâ etkinse true döner.</para>
+    /// </summary>
     public async Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, string? legacyFingerprint,
         string? appVersion = null, CancellationToken ct = default)
     {
+        Activation? activation;
+        var migrate = false;
         for (var attempt = 0; ; attempt++)
         {
-            var activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
+            foreach (var entry in _db.ChangeTracker.Entries().ToList())
+                entry.State = EntityState.Detached;
+
+            activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
+            migrate = false;
             if (activation is null && !string.IsNullOrEmpty(legacyFingerprint))
             {
                 activation = await FindActivationAsync(licenseKey, customerId, legacyFingerprint, ct);
-                if (activation is not null) activation.HardwareFingerprint = hardwareFingerprint;
+                migrate = activation is not null;
             }
 
             if (activation is null) return false;
 
-            activation.LastSeenAt = DateTimeOffset.UtcNow;
-            if (appVersion is not null) activation.AppVersion = appVersion;
-            try { await _db.SaveChangesAsync(ct); return true; }
+            // 1. Kanıtı temizle: yalnız bu alan, okunan satır sürümüyle; değer aynı olsa da yazılır (satır sürümü ilerler).
+            activation.OrderReturnsVersionAt = null;
+            _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                break;
+            }
             catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries)
             {
-                foreach (var entry in _db.ChangeTracker.Entries().ToList())
-                    entry.State = EntityState.Detached;
-                continue;
+                // Temizleme her zaman güvenlidir: güncel satırla yeniden dene.
             }
+        }
+
+        // 2. Telemetri ve kanıt: temizlemenin döndürdüğü satır sürümüyle koşullu.
+        var now = DateTimeOffset.UtcNow;
+        activation.LastSeenAt = now;
+        if (appVersion is not null) activation.AppVersion = appVersion;
+        if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
+        if (ClientVersion.Parse(appVersion) is not null) activation.OrderReturnsVersionAt = now;
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Daha yeni bir bildirim (ya da devre dışı bırakma) satırı değiştirdi; geciken yazım yinelenmez.
+            var id = activation.Id;
+            foreach (var entry in _db.ChangeTracker.Entries().ToList())
+                entry.State = EntityState.Detached;
+            return await _db.Activations.AsNoTracking().AnyAsync(a => a.Id == id && a.DeactivatedAt == null, ct);
         }
     }
 

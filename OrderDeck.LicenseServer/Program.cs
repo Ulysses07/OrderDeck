@@ -96,6 +96,12 @@ public class Program
             Environment.Exit(exit);
             return;
         }
+        if (args.Length > 0 && args[0] == OrderDeck.LicenseServer.Tools.EnableOrderReturns.Command)
+        {
+            var exit = await OrderDeck.LicenseServer.Tools.EnableOrderReturns.RunAsync(args);
+            Environment.Exit(exit);
+            return;
+        }
 
         var builder = WebApplication.CreateBuilder(args);
 

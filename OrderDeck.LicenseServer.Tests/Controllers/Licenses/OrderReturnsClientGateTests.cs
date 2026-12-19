@@ -334,7 +334,7 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
 
     // ── Beş yol ───────────────────────────────────────────────────────────────
 
-    private enum CatalogRule
+    internal enum CatalogRule
     {
         /// <summary>Zarfta katalog alanı yok (oturum ve kargo): yalnız sürüm.</summary>
         None,
@@ -348,12 +348,12 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
 
     /// <summary>Beş satış yolundan biri. Gövde her çağrıda taze kimliklerle kurulur; <c>catalogAware</c> null ise alan
     /// gönderilmez.</summary>
-    private sealed record Probe(string Name, string Url, CatalogRule Catalog, Func<bool?, Task<object>> Body)
+    internal sealed record Probe(string Name, string Url, CatalogRule Catalog, Func<bool?, Task<object>> Body)
     {
         public bool IsCommand => Catalog == CatalogRule.ExplicitFalseRefused;
     }
 
-    private static async Task<IReadOnlyList<Probe>> ProbesAsync(Kit kit, SalesSyncMode mode)
+    internal static async Task<IReadOnlyList<Probe>> ProbesAsync(Kit kit, SalesSyncMode mode)
     {
         var seenMode = mode == SalesSyncMode.On ? 1 : 0;
         var product = await kit.SeedProductAsync();
@@ -535,7 +535,7 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
     }
 
     /// <summary>Lisansın satış, kargo, oturum, defter, komut günlüğü, kopya kaydı ve protokolsüz istek izi.</summary>
-    private static Task<string> FingerprintAsync(Kit kit) => kit.ReadDbAsync(async db =>
+    internal static Task<string> FingerprintAsync(Kit kit) => kit.ReadDbAsync(async db =>
     {
         var id = kit.LicenseId;
         var orders = await db.Orders.AsNoTracking().Where(o => o.LicenseId == id).OrderBy(o => o.Id)
@@ -574,7 +574,7 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
         return client;
     }
 
-    private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string url, object body, string? agent)
+    internal static async Task<HttpResponseMessage> SendAsync(HttpClient client, string url, object body, string? agent)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body, body.GetType()) };
         if (agent is not null) request.Headers.UserAgent.ParseAdd(agent);

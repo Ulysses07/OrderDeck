@@ -1,0 +1,37 @@
+<!-- dotnet build OrderDeck.LicenseServer.Tests/TestHelpers/ReturnRollbackHosts.proj -m:1
+     G38 provasının geri dönüş hedefi X: iade kuralını tanımayan, bölüm yetkilerini uygulayan sunucu. PM kararı: yayın
+     dışı satış önce yayımlandığı için X onun sürümüdür. yds 6d770fab ile master'a squash olarak girdi (#593); sunucu
+     ağacı yds dal ucu 28d867e8 ile aynı, dal silinince kaybolmasın diye birleşmiş master commit'ine sabitlendi.
+     A (ilk iade sunucusu) güncel ağaçtır ve süreç içinde koşar; burada derlenmez. Aşağıdaki Sha tek kaynaktır;
+     ReturnRollbackRelationalTests bu dosyadan okur. Prova, derlenmiş sunucu DLL'inin ürün sürümündeki commit Sha'yla
+     aynı değilse (Sha değişti, derleme yinelenmedi) ya da X'in imaj yolları prodda koşan origin/master'ınkilerle aynı
+     değilse başarısız olur. İade birleştikten sonra X A'nın atası kalır (ilk kesimin hedefi), taşınmaz. -->
+<Project DefaultTargets="Build">
+  <PropertyGroup>
+    <Tests>OrderDeck.LicenseServer.Tests</Tests>
+    <Root>$(MSBuildThisFileDirectory)../..</Root>
+    <Out>$(MSBuildThisFileDirectory)../obj/G38</Out>
+    <Files>Directory.Build.targets Directory.Packages.props global.json OrderDeck.LicenseServer OrderDeck.PdfParsing OrderDeck.Shared OrderDeck.Tests/Sales/Rules $(Tests)/$(Tests).csproj</Files>
+  </PropertyGroup>
+  <ItemGroup>
+    <Version Include="X" Sha="6d770fabde4cb260f3100a7ef6c68d23831e1f23" />
+    <Helper Include="ApiFactory;RelationalApiFactory;TestEmailSender;RecordingNotificationSender;RecordingSmsSender;FakeTenantSmsSender;FakeBroadcastMediaStorage" />
+  </ItemGroup>
+
+  <Target Name="Restore" Outputs="%(Version.Identity)">
+    <PropertyGroup>
+      <Dir>$(Out)/%(Version.Identity)</Dir>
+    </PropertyGroup>
+    <MakeDir Directories="$(Dir)" />
+    <Exec WorkingDirectory="$(Root)" Command="git archive --format=tar --output=&quot;$(Dir)/source.tar&quot; %(Version.Sha) -- $(Files) @(Helper->'$(Tests)/TestHelpers/%(Identity).cs', ' ')" />
+    <Exec WorkingDirectory="$(Dir)" Command="tar -xf source.tar" />
+    <Copy SourceFiles="ReturnRollbackHost.cs" DestinationFolder="$(Dir)/$(Tests)/TestHelpers" />
+    <WriteLinesToFile File="$(Dir)/Main.cs" Lines="await OrderDeck.LicenseServer.Tests.TestHelpers.ReturnRollbackHost.RunAsync()%3B" Overwrite="true" />
+    <MSBuild Projects="$(Dir)/$(Tests)/$(Tests).csproj" Targets="Restore" />
+  </Target>
+
+  <Target Name="Build" Outputs="%(Version.Identity)">
+    <MSBuild Projects="$(Out)/%(Version.Identity)/$(Tests)/$(Tests).csproj" Targets="Build"
+             Properties="Configuration=Debug;SourceRevisionId=%(Version.Sha);UseAppHost=true;GeneratedProgramFile=$(Out)/%(Version.Identity)/Main.cs;UseSharedCompilation=false" />
+  </Target>
+</Project>

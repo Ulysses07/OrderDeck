@@ -91,6 +91,16 @@ public static class SalesCommandLock
         AcquireAsync(db, OrderReturnsResource(licenseId), DefaultTimeout, ct, SharedMode);
 
     /// <summary>
+    /// Kuralı açan komutun ilk kilidi (G38): <see cref="OrderReturnsResource"/> üzerinde <see cref="ExclusiveMode"/>.
+    /// Damgayı okuyan yazıcıların işlemleri bitene dek bekler; alındıktan sonra yeni yazıcı damgayı ancak komutun commit ya
+    /// da geri almasından sonra okur.
+    /// </summary>
+    /// <exception cref="SalesCommandRejection"><paramref name="timeout"/> içinde alınamadı: 409 <c>stale</c>.</exception>
+    public static Task AcquireOrderReturnsExclusiveAsync(
+        LicenseDbContext db, Guid licenseId, TimeSpan timeout, CancellationToken ct) =>
+        AcquireAsync(db, OrderReturnsResource(licenseId), timeout, ct, ExclusiveMode);
+
+    /// <summary>
     /// Müşterilerin kargo kilitlerini (<see cref="ShipmentResource"/>) tekil ve adlarının ordinal sırasıyla alır (G17): iptal,
     /// banka adımları ve kargo komutları aynı adı ister, iki yazıcı birbirini kilitlenmeye sokmaz. Müşteriler çağıranın çözdüğü
     /// asıl kayıtlardır.
