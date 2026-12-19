@@ -597,7 +597,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
         var next = (await resp.Content.ReadFromJsonAsync<LoginBody>(Web))!;
         next.OperatorId.Should().Be(who.Id);
-        next.Token.Should().NotBe(login.Token);
+        next.RefreshToken.Should().NotBe(login.RefreshToken);
         return next;
     }
 
