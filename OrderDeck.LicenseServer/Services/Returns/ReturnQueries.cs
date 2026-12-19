@@ -391,12 +391,24 @@ public sealed class ReturnQueries
             order.CancelledAt is not null, payment.EligibleAmount, options);
     }
 
-    /// <summary>Eksen rolüne göre beden (izleyici ekseni) ve renk (satıcı ekseni); <see cref="AxisRole"/>.</summary>
-    private static (string? Size, string? Color) AxesOf(ProductRow product, VariantRow variant)
+    /// <summary>Eksen rolüne göre beden ve renk (<see cref="SizeAndColor"/>).</summary>
+    private static (string? Size, string? Color) AxesOf(ProductRow product, VariantRow variant) =>
+        SizeAndColor(product.Axis1Name, product.Axis1Role, variant.Axis1Value,
+            product.Axis2Name, product.Axis2Role, variant.Axis2Value);
+
+    /// <summary>
+    /// Eksen rolüne göre beden (izleyici ekseni) ve renk (satıcı ekseni); <see cref="AxisRole"/>. Adsız eksen ya da boş
+    /// değer boş kalır. İade listesinin seçenekleri (<see cref="VariantOptionDto"/>) ve değişim notunun sakladığı beden ve
+    /// renk (<see cref="PendingExchangeService.Create"/>) bu tek kuralı kullanır: panelin sunduğu seçenek notta aynı
+    /// yazılır.
+    /// </summary>
+    internal static (string? Size, string? Color) SizeAndColor(
+        string? axis1Name, AxisRole? axis1Role, string? axis1Value,
+        string? axis2Name, AxisRole? axis2Role, string? axis2Value)
     {
         string? size = null, color = null;
-        Place(product.Axis1Name, product.Axis1Role, variant.Axis1Value);
-        Place(product.Axis2Name, product.Axis2Role, variant.Axis2Value);
+        Place(axis1Name, axis1Role, axis1Value);
+        Place(axis2Name, axis2Role, axis2Value);
         return (size, color);
 
         void Place(string? axis, AxisRole? role, string? value)

@@ -116,19 +116,9 @@ public sealed class PendingExchangeService(LicenseDbContext db)
         }
     }
 
-    /// <summary>Eksen rolüne göre beden (izleyici ekseni) ve renk (satıcı ekseni); boş değer boş kalır.</summary>
-    private static (string? Size, string? Color) SizeAndColorOf(Product product, ProductVariant variant)
-    {
-        string? size = null, color = null;
-        Place(product.Axis1Name, product.Axis1Role, variant.Axis1Value);
-        Place(product.Axis2Name, product.Axis2Role, variant.Axis2Value);
-        return (size, color);
-
-        void Place(string? axis, AxisRole? role, string? value)
-        {
-            if (axis is null || string.IsNullOrWhiteSpace(value)) return;
-            if (role == AxisRole.Viewer) size = value;
-            else if (role == AxisRole.Seller) color = value;
-        }
-    }
+    /// <summary>Eksen rolüne göre beden ve renk: iade listesinin seçenekleriyle tek kural
+    /// (<see cref="ReturnQueries.SizeAndColor"/>).</summary>
+    private static (string? Size, string? Color) SizeAndColorOf(Product product, ProductVariant variant) =>
+        ReturnQueries.SizeAndColor(product.Axis1Name, product.Axis1Role, variant.Axis1Value,
+            product.Axis2Name, product.Axis2Role, variant.Axis2Value);
 }
