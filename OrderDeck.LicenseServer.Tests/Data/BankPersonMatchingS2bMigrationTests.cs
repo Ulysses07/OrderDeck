@@ -312,7 +312,13 @@ internal static class BankPersonMatchingS2bMigrationScenario
             await migrator.MigrateAsync(target, ct);
             // Hizmetler güncel modelle çalışır: uygulamanın açılıştaki şemasına getir. Sonraki göçler bu satırlara
             // dokunmaz, ama güncel model onların sütunlarını ister (silme, iade göçünün (G10) Orders sütunlarını okur).
+            // Dokunmadıkları burada denetlenir: S2b'nin bağları ve eşleme satırları sıçramadan önce ve sonra aynı.
+            var bondsAtTarget = await AllBondsAsync(connectionString);
+            var matchesAtTarget = await AllMatchesAsync(connectionString);
             await migrator.MigrateAsync(null, ct);
+            (await AllBondsAsync(connectionString)).Should().Equal(bondsAtTarget, "sonraki göçler bağlara dokunmaz");
+            (await AllMatchesAsync(connectionString)).Should().Equal(matchesAtTarget,
+                "sonraki göçler eşleme satırlarına dokunmaz");
         }
 
         // (1) Dekont onayı: öneri asıl kayıt, karar onu doğrular, taşınan bağ tazelenir.
