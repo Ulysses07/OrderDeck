@@ -19,9 +19,10 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Auth;
 
 /// <summary>
-/// Y20: <c>returns</c> anahtarı bu sürümde yalnız saklanır. İade ekranı ve uçları iade planıyla gelene kadar tek
-/// başına hiçbir panel işini açmaz; eski <c>staff</c> rolü de 256 maskesinde genel iş erişimi geri getirmez. Seçim
-/// gerçek sahip PUT isteğiyle kaydedilir ve gerçek SQL Server üzerinde tam döngüde okunur.
+/// Y20: <c>returns</c> anahtarı tek başına yalnız iade uçlarını açar (iade planı G22–G29, <see cref="ReturnsActions"/>);
+/// mevcut hiçbir panel işini açmaz, eski <c>staff</c> rolü de 256 maskesinde genel iş erişimi geri getirmez. Seçim
+/// gerçek sahip PUT isteğiyle kaydedilir ve gerçek SQL Server üzerinde tam döngüde okunur. Her iade eylemi gerçek HTTP
+/// ile aynı seçim matrisinde sınanır (<see cref="IadeUclari_YalnizIadeVeSahipGecer"/>).
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -33,6 +34,18 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
     private sealed record AccessDto(bool IsOwner, Guid CustomerId, Guid? OperatorId, Guid? LicenseId, string[] Permissions);
     private sealed record Member(Guid Id, string Email, string Password);
     private sealed record LoginBody(string Token);
+
+    /// <summary>İade bölümüyle işaretli panel eylemleri; her görev kendi eylemini ve aşağıdaki örneğini ekler.</summary>
+    private static readonly string[] ReturnsActions = ["PanelReturnsController.Search"];
+
+    /// <summary>İade uçlarını açmayan seçimler: yalnız stok (8), katalog+stok (12), iade dışındaki sekiz izin (255), boş (0).</summary>
+    private static readonly int[] DeniedReturnsMasks =
+    [
+        (int)PanelSection.Stock,
+        (int)(PanelSection.Catalog | PanelSection.Stock),
+        (int)(PanelSection.All & ~PanelSection.Returns),
+        (int)PanelSection.None,
+    ];
 
     [Fact]
     public async Task IadeAnahtari_Saklanir_BugunIslemAcmaz()
@@ -75,16 +88,18 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
                 PanelAccessFilter.SectionForbiddenTitle, path);
         }
 
-        // Bu sürümde hiçbir panel eylemi iade bölümüyle işaretli değil.
+        // İade bölümüyle işaretli eylemler yalnız iade uçları; her biri yalnız iadeyi ister.
         var endpoints = PanelEndpoints(factory);
         endpoints.Should().NotBeEmpty();
-        endpoints.Where(e => (e.Rule.AnyOf & PanelSection.Returns) != 0).Select(e => e.Name)
-            .Should().BeEmpty("iade uçları iade planıyla, kendi envanter satırıyla gelir");
+        var returnsEndpoints = endpoints.Where(e => (e.Rule.AnyOf & PanelSection.Returns) != 0).ToList();
+        returnsEndpoints.Select(e => e.Name)
+            .Should().BeEquivalentTo(ReturnsActions, "iade uçları iade planıyla, kendi envanter satırıyla gelir");
+        returnsEndpoints.Should().OnlyContain(e => e.Rule.AnyOf == PanelSection.Returns);
         (PanelAccess.UsableSections & PanelSection.Returns).Should().Be(PanelSection.None);
 
         // Mevcut hiçbir iş ucuna yalnız iadeyle erişilmez: her eylem yetki kapısında kalır, lisans filtresine,
         // bağlamaya ve eyleme girmez. Yalnız her elemana açık oturum uçları (erişim okuması, kendi cihazını kaldırma)
-        // kapıdan geçer; istek orada durdurulur.
+        // ve iade uçları kapıdan geçer; istek orada durdurulur.
         factory.Probe.Reset();
         var failures = new List<string>();
         var sessionOnly = new List<string>();
@@ -95,6 +110,7 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
                 sessionOnly.Add(e.Name);
                 continue;
             }
+            if (e.Rule.AnyOf == PanelSection.Returns) continue;
             var title = e.Rule.Audience == PanelAudience.OwnerOnly
                 ? PanelAccessFilter.OwnerOnlyTitle
                 : PanelAccessFilter.SectionForbiddenTitle;
@@ -103,13 +119,128 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
         failures.Should().BeEmpty();
         factory.Probe.Snapshot().Should().BeEmpty("reddedilen istek yetki kapısından sonrasına ulaşmaz");
         sessionOnly.Should().BeEquivalentTo("PanelAccessController.Get", "PanelDevicesController.Unregister");
-        foreach (var e in endpoints.Where(e => e.Rule.Audience == PanelAudience.AnyOperator))
+        foreach (var e in endpoints.Where(e => e.Rule.Audience == PanelAudience.AnyOperator)
+                     .Concat(returnsEndpoints))
             await CollectAsync(failures, await SendAsync(client, e), (HttpStatusCode)PanelRouteProbeFilter.ReachedStatus,
                 null, e.Name);
         failures.Should().BeEmpty();
 
         // Sahibin iade seçimi lisans sahibini etkilemez.
         (await owner.GetAsync("/api/panel/operators")).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>
+    /// Her iade eylemi gerçek HTTP ile aynı seçimlerde: sahip ve yalnız iade (256) geçerli veride başarılı; yalnız stok,
+    /// katalog+stok, iade dışındaki sekiz izin ve boş seçim 403 <c>section-forbidden</c>, anonim 401. Ret yetki kapısında
+    /// kalır: kaynak filtresine, bağlamaya, iş sorgusuna ulaşmaz ve hiçbir satır yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task IadeUclari_YalnizIadeVeSahipGecer()
+    {
+        await using var factory = new ReturnsFactory(await sql.CreateDatabaseAsync());
+        AssertSqlServer(factory);
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+        var license = await AddLicenseAsync(factory, customerId);
+        await OpenSectionsAsync(factory, license);
+        var data = await SeedReturnsDataAsync(factory, license);
+
+        var cases = ReturnsCases(data);
+        cases.Select(c => c.Action).Should().BeEquivalentTo(ReturnsActions, "her iade eyleminin kendi örneği olmalı");
+        cases.Select(c => c.Action).Should().BeEquivalentTo(
+            PanelEndpoints(factory).Where(e => (e.Rule.AnyOf & PanelSection.Returns) != 0).Select(e => e.Name));
+
+        using var member = await LoginAsync(factory, await SeedOperatorAsync(factory, license, (int)PanelSection.Returns));
+        var denied = new List<(int Mask, HttpClient Client)>();
+        foreach (var mask in DeniedReturnsMasks)
+            denied.Add((mask, await LoginAsync(factory, await SeedOperatorAsync(factory, license, mask))));
+        using var anonymous = factory.CreateClient().WithCurrentPanel();
+
+        var before = await WritesAsync(factory);
+        factory.Probe.Reset();
+        foreach (var c in cases)
+        {
+            foreach (var (mask, client) in denied)
+                await ExpectProblemAsync(await c.Send(client), HttpStatusCode.Forbidden,
+                    PanelAccessFilter.SectionForbiddenTitle, $"{c.Action} · maske {mask}");
+            using var anonymousResp = await c.Send(anonymous);
+            anonymousResp.StatusCode.Should().Be(HttpStatusCode.Unauthorized, $"{c.Action} · anonim");
+        }
+        factory.Probe.Snapshot().Should().BeEmpty("reddedilen istek yetki kapısından sonrasına ve iş sorgusuna ulaşmaz");
+        (await WritesAsync(factory)).Should().Be(before, "ret hiçbir satır yazmaz");
+
+        foreach (var c in cases)
+        {
+            await c.ExpectOk(await c.Send(owner), $"{c.Action} · sahip");
+            await c.ExpectOk(await c.Send(member), $"{c.Action} · yalnız iade");
+        }
+        foreach (var (_, client) in denied) client.Dispose();
+    }
+
+    // ---- iade örnekleri ----
+
+    /// <summary>Bir iade eylemini geçerli veriyle çağıran istek ve başarılı yanıtın denetimi.</summary>
+    private sealed record ReturnsCase(
+        string Action, Func<HttpClient, Task<HttpResponseMessage>> Send, Func<HttpResponseMessage, string, Task> ExpectOk);
+
+    /// <summary>Lisansta koşumda üretilen asıl müşteri ve onun bir siparişi.</summary>
+    private sealed record ReturnsData(Guid CustomerId, string Name);
+
+    private sealed record ReturnCustomer(Guid CustomerId, string Name, string? Username);
+
+    private static List<ReturnsCase> ReturnsCases(ReturnsData data) =>
+    [
+        new("PanelReturnsController.Search",
+            client => client.PostAsJsonAsync("/api/panel/returns/search", new { query = data.Name }),
+            async (resp, because) =>
+            {
+                using (resp)
+                {
+                    var raw = await resp.Content.ReadAsStringAsync();
+                    resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{because}: {raw}");
+                    JsonSerializer.Deserialize<List<ReturnCustomer>>(raw, Web)!
+                        .Should().ContainSingle(because).Which.CustomerId.Should().Be(data.CustomerId, because);
+                }
+            }),
+    ];
+
+    private static async Task<ReturnsData> SeedReturnsDataAsync(ApiFactory factory, Guid licenseId)
+    {
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var now = DateTimeOffset.UtcNow;
+        var customer = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = $"u{tag}",
+            FullName = $"Ad {tag}", Phone = TestPhone.NewE164(), UpdatedAt = now,
+        };
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.WpfCustomerProjections.Add(customer);
+        db.Orders.Add(new Order
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"), Platform = customer.Platform,
+            Username = customer.Username, MessageText = "kazak", Code = $"K-{tag}", Price = 100m,
+            AddedAt = now.AddDays(-3), UpdatedAt = now.AddDays(-3),
+        });
+        await db.SaveChangesAsync();
+        return new ReturnsData(customer.Id, customer.FullName!);
+    }
+
+    private sealed record Writes(int Batches, int Exchanges, int ClosedExchanges, int Orders, int Movements, int BalanceRows,
+        int Customers);
+
+    /// <summary>İade işinin yazabileceği tabloların satır sayıları.</summary>
+    private static async Task<Writes> WritesAsync(ApiFactory factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        return new Writes(
+            await db.ReturnBatches.CountAsync(),
+            await db.PendingExchanges.CountAsync(),
+            await db.PendingExchanges.CountAsync(p => p.ClosedAt != null),
+            await db.Orders.CountAsync(),
+            await db.StockMovements.CountAsync(),
+            await db.CustomerBalanceTransactions.CountAsync(),
+            await db.WpfCustomerProjections.IgnoreQueryFilters().CountAsync());
     }
 
     // ---- uçlar ----
@@ -230,6 +361,16 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
         db.Licenses.Add(license);
         await db.SaveChangesAsync();
         return license.Id;
+    }
+
+    /// <summary>Lisansın kutucuklarını açar: eleman istekleri güncel panel sürümü ister.</summary>
+    private static async Task OpenSectionsAsync(ApiFactory factory, Guid licenseId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Licenses.Where(l => l.Id == licenseId)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.OperatorSectionsEnabledAt, DateTimeOffset.UtcNow)))
+            .Should().Be(1);
     }
 
     private static async Task<Member> SeedOperatorAsync(ApiFactory factory, Guid licenseId, int mask)

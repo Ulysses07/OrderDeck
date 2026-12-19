@@ -18,6 +18,18 @@ public sealed record PricedReturnLine(ReturnKind Kind, bool Cancelled, bool? Ref
 public sealed record ReturnTotals(decimal Original, decimal ReturnFee, decimal Credit);
 
 /// <summary>
+/// İade ekranının müşteri araması (<c>POST /api/panel/returns/search</c>). Arama metni gövdede gider, adrese ve
+/// günlüğe yazılmaz.
+/// </summary>
+public sealed record ReturnSearchRequest(string Query);
+
+/// <summary>
+/// İade aramasının bir sonucu: çözülmüş lisanstaki asıl müşteri kaydının kimliği, gösterilecek adı ve kullanıcı adı.
+/// Telefon, ödeme ve bakiye taşımaz.
+/// </summary>
+public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username);
+
+/// <summary>
 /// İade isteği biçim ya da tutar kuralına uymuyor (uçta 400). <see cref="Code"/> telde problem başlığıdır.
 /// </summary>
 public sealed class InvalidReturnException(string code) : Exception(code)
