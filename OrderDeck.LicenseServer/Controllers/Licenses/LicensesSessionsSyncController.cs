@@ -545,6 +545,13 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     /// <summary><c>Orders.PrintBatchId</c> kolonunun uzunluğu (<c>LicenseDbContext</c>).</summary>
     internal const int PrintBatchIdMaxLength = 40;
 
+    /// <summary>
+    /// v1 yanıtının öğesi (bugünkü liste). İade planı G20: yalnız iade korumasıyla (G19,
+    /// <see cref="OrderUnitMerge.ReasonOrderReturned"/>) reddedilen satırda <see cref="Status"/>,
+    /// <see cref="IgnoredUnits"/>, <see cref="Reason"/> ve <see cref="Current"/> dolar — v2 yanıtıyla aynı anlam ve
+    /// kaynak; istemci v1 gövdesindeki yerel iptali sunucunun değeriyle düzeltir. Sıradan satırda dördü boştur ve
+    /// JSON'a yazılmaz: liste biçimi ve eski okuyucu değişmez.
+    /// </summary>
     public sealed record SyncedOrderDto(
         Guid Id, Guid? SessionId, string CustomerId,
         string Platform, string Username, string? DisplayName,
@@ -553,7 +560,28 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         DateTimeOffset? CancelledAt, string? CancelReason,
         bool IsShippingFee, bool IsBackupPromoted, bool IsTentativeBackup,
         Guid? ProductId, Guid? ProductVariantId,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt)
+    {
+        /// <summary>G20: iade korumasında <c>rejected</c>; aksi hâlde boş.</summary>
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? Status { get; init; }
+
+        /// <summary>G20: gerçekten yazılmayan birimler (<c>price</c>, <c>cancel</c>, …).</summary>
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string>? IgnoredUnits { get; init; }
+
+        /// <summary>G20: satırın nedeni (<c>order-returned</c>).</summary>
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? Reason { get; init; }
+
+        /// <summary>G20: kaydedilmiş satırın sürümünü taşıyan güncel hâli, akış öğesi biçiminde (müşteri maskesiyle).</summary>
+        [System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public SalesOrderItem? Current { get; init; }
+    }
 
     [HttpPost("orders/sync")]
     public async Task<IActionResult> SyncOrders(
@@ -995,7 +1023,44 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 o.UpdatedAt))
             .ToListAsync(ct);
 
-        return Ok(echoed);
+        return Ok(await WithReturnGuardAsync(licenseId, echoed, merges, ct));
+    }
+
+    /// <summary>
+    /// İade planı G20: v1 listesinde iade korumasıyla (G19) en az bir birimi reddedilen satıra v2 yanıtındaki gibi
+    /// <c>rejected</c>, yok sayılan birimler, neden ve kaydedilmiş satırın güncel hâli eklenir (aynı kaynak:
+    /// <see cref="SalesOrderItem.From"/> ve <see cref="SalesCustomerDirectory"/> maskesi). Kopya kimliği eksik güncel
+    /// masaüstü yerel iptalini bununla geri alır; durumsuz satır onu başarılı sayardı. Öbür satırlar olduğu gibi kalır.
+    /// </summary>
+    private async Task<List<SyncedOrderDto>> WithReturnGuardAsync(
+        Guid licenseId,
+        List<SyncedOrderDto> echoed,
+        IReadOnlyDictionary<Guid, OrderMergeResult> merges,
+        CancellationToken ct)
+    {
+        var guarded = merges
+            .Where(m => m.Value.Ignored.Any(i => i.Reason == OrderUnitMerge.ReasonOrderReturned))
+            .Select(m => m.Key)
+            .ToList();
+        if (guarded.Count == 0) return echoed;
+
+        var saved = await _db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && guarded.Contains(o.Id))
+            .ToDictionaryAsync(o => o.Id, ct);
+        var customers = await SalesCustomerDirectory.LoadAsync(
+            _db, licenseId, saved.Values.Select(o => o.CustomerId), ct);
+        return echoed.Select(row =>
+        {
+            if (!saved.TryGetValue(row.Id, out var order)) return row;
+            var merge = merges[row.Id];
+            return row with
+            {
+                Status = StatusRejected,
+                IgnoredUnits = merge.Ignored.Select(i => i.Unit.WireName()).Distinct().ToList(),
+                Reason = merge.Reason,
+                Current = SalesOrderItem.From(order, customers.Resolve(order.CustomerId)),
+            };
+        }).ToList();
     }
 
     /// <summary>Yayının birim kararına giren hâli (sahiplik ve devir).</summary>

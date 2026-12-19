@@ -9,8 +9,10 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
+using OrderDeck.Shared.Sales;
 using Xunit;
 using Item = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.Item;
 using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
@@ -423,6 +425,125 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         (await BalanceAsync(kit, raceProduct)).Should().Be(5, "sayım farkı yazılmadı, bekleyen iptal +1 yazmaz");
         (await AdjustmentsAsync(kit, raceProduct)).Should().Be(1, "yalnız ilk sayımın farkı");
     }
+
+    /// <summary>
+    /// İade planı G20: kopya kimliği eksik güncel masaüstü (G15'i geçen sürüm, <c>CatalogAware=true</c>) iadeden sonra
+    /// yerel iptali v1 ile gönderir. Liste biçimi aynı kalır; yalnız iade korumasıyla (G19) reddedilen satır
+    /// <c>rejected</c>, <c>["cancel"]</c>, <c>order-returned</c> ve sürümlü güncel sunucu satırını taşır, sıradan satırda
+    /// bu dört alan hiç yazılmaz. Sunucuda iptal alanları boş, satış katkısı 1000 ₺, defter neti 0 ve alacak tek kalır;
+    /// yeniden gönderim ikinci alacak, hareket ya da toplam farkı üretmez.
+    /// </summary>
+    [Fact]
+    public async Task V1_IadeKoruma_EskiListe_GuncelSatir()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var product = await SeedStockAsync(kit, 5);
+        var customer = Guid.NewGuid();
+        await kit.SeedProjectionAsync(customer);
+        var shipped = await kit.SeedShipmentAsync(customer.ToString("N"), ShipmentStatus.Shipped, 1000m, derived: true);
+        var sold = Sold(product) with { CustomerId = customer.ToString("N"), Price = 1000m };
+        await PushV1Async(kit, sold);
+        (await BalanceAsync(kit, product)).Should().Be(4, "ön koşul: satış düştü");
+
+        // G10 kayıtlarıyla iade: kargolanmış 1000 ₺ satış döndü, 150 ₺ kesintiyle tek +850 ₺ alacak.
+        var batchId = Guid.NewGuid();
+        var creditId = Guid.NewGuid();
+        var returnedAt = SoldAt.AddDays(3);
+        await kit.WithDbAsync(async db =>
+        {
+            var order = await db.Orders.SingleAsync(o => o.LicenseId == kit.LicenseId && o.Id == sold.Id);
+            order.ShipmentId = shipped.Id;
+            order.ReturnBatchId = batchId;
+            order.ReturnedAs = ReturnKind.Refund;
+            order.ReturnEligibleAmount = 1000m;
+            db.CustomerBalances.Add(new CustomerBalance
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, WpfCustomerId = customer, Balance = 850m,
+                UpdatedAt = returnedAt,
+            });
+            db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
+            {
+                Id = creditId, LicenseId = kit.LicenseId, WpfCustomerId = customer, Amount = 850m,
+                Kind = "refund-net", OriginalAmount = 1000m, ShippingDeducted = 150m,
+                CreatedByCustomerId = kit.CustomerId, CreatedAt = returnedAt,
+            });
+            db.ReturnBatches.Add(new ReturnBatch
+            {
+                LicenseId = kit.LicenseId, Id = batchId, WpfCustomerId = customer, CreatedAt = returnedAt,
+                Original = 1000m, ReturnFee = 150m, Credit = 850m, StockDelta = 1, CreditTransactionId = creditId,
+            });
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, ProductId = product, Quantity = 1,
+                Reason = StockMovementReason.Return, OrderId = sold.Id, OccurredAt = returnedAt, CreatedAt = returnedAt,
+            });
+        });
+        (await BalanceAsync(kit, product)).Should().Be(5, "ön koşul: dönen ürün stokta");
+
+        // Masaüstü iadeyi bilmez: yerelde iptal etti; aynı pakette sıradan bir yeni satış.
+        var locallyCancelled = sold with { CancelledAt = returnedAt.AddHours(1), CancelReason = "vazgeçti" };
+        var ordinary = Sold(product);
+        string[] legacyNames =
+        [
+            "id", "sessionId", "customerId", "platform", "username", "displayName", "messageText", "code", "price",
+            "addedAt", "printedAt", "cancelledAt", "cancelReason", "isShippingFee", "isBackupPromoted",
+            "isTentativeBackup", "productId", "productVariantId", "updatedAt",
+        ];
+
+        for (var round = 0; round < 2; round++)
+        {
+            using var response = await SendV1Async(kit, locallyCancelled, ordinary);
+            var raw = await response.Content.ReadAsStringAsync();
+            response.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+            var saved = await kit.OrderAsync(sold.Id);
+
+            using var doc = JsonDocument.Parse(raw);
+            doc.RootElement.ValueKind.Should().Be(JsonValueKind.Array, "v1 yanıtı liste olarak kalır");
+            var rows = doc.RootElement.EnumerateArray().ToDictionary(r => r.GetProperty("id").GetGuid());
+            rows.Should().HaveCount(2);
+
+            var plain = rows[ordinary.Id];
+            plain.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(legacyNames,
+                "sıradan v1 satırında yeni alanlar yazılmaz");
+
+            var guarded = rows[sold.Id];
+            guarded.EnumerateObject().Select(p => p.Name).Should()
+                .BeEquivalentTo(legacyNames.Concat(["status", "ignoredUnits", "reason", "current"]));
+            guarded.GetProperty("status").GetString().Should().Be("rejected");
+            guarded.GetProperty("ignoredUnits").EnumerateArray().Select(u => u.GetString()).Should().Equal("cancel");
+            guarded.GetProperty("reason").GetString().Should().Be("order-returned");
+            guarded.GetProperty("cancelledAt").ValueKind.Should().Be(JsonValueKind.Null);
+            var current = guarded.GetProperty("current").Deserialize<SalesOrderItem>(JsonWeb)!;
+            current.Id.Should().Be(sold.Id);
+            current.Version.Should().Be(saved.SyncVersion, "güncel satır kaydedilmiş sürümü taşır");
+            current.CustomerId.Should().Be(customer.ToString("N"));
+            current.Price.Should().Be(1000m);
+            current.CancelledAt.Should().BeNull();
+            current.CancelReason.Should().BeNull();
+            current.PrintedAt.Should().Be(saved.PrintedAt);
+            current.ShipmentId.Should().Be(shipped.Id);
+            current.ProductId.Should().Be(product);
+
+            saved.CancelledAt.Should().BeNull("iade edilmiş satışın iptali yazılmaz");
+            saved.CancelReason.Should().BeNull();
+            saved.StockCancellation.Should().BeNull();
+            saved.ReturnBatchId.Should().Be(batchId);
+            LabelRules.Contribution(saved.ToLabelFacts()).Should().Be((1, 1000m), "satış katkısı 1000 ₺ kalır");
+            (await kit.MovementsAsync(sold.Id)).Select(m => m.Quantity).Should().BeEquivalentTo([-1, 1],
+                "defter neti 0; tekrar hareket yazmaz");
+            (await kit.MovementsAsync(ordinary.Id)).Select(m => m.Quantity).Should().Equal(-1);
+            (await BalanceAsync(kit, product)).Should().Be(4);
+            var credits = await kit.ReadDbAsync(db => db.CustomerBalanceTransactions.AsNoTracking()
+                .Where(t => t.LicenseId == kit.LicenseId && t.WpfCustomerId == customer).ToListAsync());
+            credits.Should().ContainSingle().Which.Amount.Should().Be(850m, "alacak tek kalır");
+            (await kit.ReadDbAsync(db => db.CustomerBalances.AsNoTracking()
+                    .SingleAsync(b => b.LicenseId == kit.LicenseId && b.WpfCustomerId == customer)))
+                .Balance.Should().Be(850m);
+        }
+    }
+
+    private static readonly JsonSerializerOptions JsonWeb = new(JsonSerializerDefaults.Web);
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
