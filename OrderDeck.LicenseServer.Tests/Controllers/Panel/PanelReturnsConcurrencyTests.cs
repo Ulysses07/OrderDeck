@@ -399,10 +399,14 @@ public sealed class PanelReturnsConcurrencyTests(SqlServerContainerFixture sql) 
     // ── İptal ve iade ─────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Ödenmiş, kargolanmış 1000 ₺'lik satışta iptal ve iade, her izinli yazma yolunda (komut Mod On, v1 ve v2 Mod Off).
-    /// İptal önce: katkı 0, stok −1 (kargodan sonra iptal), eski sürümlü iade 409; güncel sürümle fiziksel teslim stok 0,
-    /// alacak 0, mesaj yok. İade önce: tek 850 ₺ alacak, katkı 1000 ₺, stok 0; bayat iptal ödeme etkisini değiştirmez,
-    /// tekrarında da satış ve iade için tam iki hareket kalır.
+    /// Ödenmiş, kargolanmış 1000 ₺'lik satışta iptal ve iade, her izinli yazma yolunda (komut Mod On, v1 ve v2 Mod Off),
+    /// iki sırada gerçek yarışla: üretim kilit sırası değişmez, öndeki işlem kaydını yazmak üzereyken (kilitleri elinde)
+    /// öbürü başlar ve SQL Server'da kilit beklediği görülür; ikisi de uçuştayken öndeki kesinleşir.
+    /// İptal önce: katkı 0, stok −1 (kargodan sonra iptal), eski sürümlü iade 409 <c>return-stale</c>, paket ve alacak
+    /// yok; güncel sürümle fiziksel teslim stok 0, alacak 0, mesaj yok. İade önce: tek 850 ₺ alacak, katkı 1000 ₺, stok
+    /// 0, satış ve iade için tam iki hareket; uçuştaki iptal geri alınır (komut 409 <c>stale</c>, v1/v2 409
+    /// <c>sync-conflict</c>), bayat iptalin tekrarları da etkisiz (komut 409 <c>stale</c>, v1/v2 200 ve satırda
+    /// <c>rejected</c>/<c>order-returned</c>).
     /// </summary>
     [Fact]
     public async Task IptalVeIade_TekEkonomikSonuc()
@@ -411,40 +415,124 @@ public sealed class PanelReturnsConcurrencyTests(SqlServerContainerFixture sql) 
         {
             var s = await SeedAsync(path == "komut" ? SalesSyncMode.On : SalesSyncMode.Off);
 
-            // İptal önce.
+            // İptal önce: iptal siparişi yazmak üzereyken (müşterinin kargo kilidi elinde) eski sürümlü iade başlar.
             var first = await SaleAsync(s);
+            var lateReturn = Request(s, Line(first, "Refund"));
+            Task<HttpResponseMessage>? returning = null;
+            var returnWaited = false;
+            _factory.Saves.Arm(db => db.ChangeTracker.Entries<Order>().Any(e =>
+                    e.State == EntityState.Modified && e.Entity.Id == first.Id && e.Entity.CancelledAt != null),
+                async () =>
+                {
+                    returning = PostAsync(s.Kit.Client, lateReturn);
+                    returnWaited = await WaitsOnLockAsync(s, returning);
+                });
             using (var cancel = await CancelAsync(s, path, first))
                 cancel.StatusCode.Should().Be(HttpStatusCode.OK, await cancel.Content.ReadAsStringAsync());
+            returning.Should().NotBeNull($"{path}: kanca iadeyi iptalin kaydından önce başlatmalı");
+            returnWaited.Should().BeTrue($"{path}: iade, iptal kesinleşirken kilit beklemeli (ikisi de uçuşta)");
+            await ExpectConflictAsync(await returning!, ReturnService.CodeStale);
             var cancelled = await s.Kit.OrderAsync(first.Id);
             cancelled.CancelledAt.Should().NotBeNull(path);
             cancelled.StockCancellation.Should().Be(StockCancellation.AfterShipment, path);
+            cancelled.ReturnBatchId.Should().BeNull($"{path}: kaybeden iade satıra dokunmaz");
             LabelRules.Contribution(cancelled.ToLabelFacts()).Should().Be((0, 0m), $"{path}: iptal katkıyı sıfırlar");
             (await s.Kit.MovementsAsync(first.Id)).Select(m => m.Quantity).Should().Equal([-1], path);
+            (await BatchCountAsync(s, lateReturn.BatchId)).Should().Be(0, $"{path}: kaybeden paket yazılmaz");
+            (await TransactionsAsync(s)).Should().BeEmpty($"{path}: kaybeden iade alacak yazmaz");
+
             await ExpectConflictAsync(await PostAsync(s.Kit.Client, Request(s, Line(first, "Refund"))),
                 ReturnService.CodeStale);
             var delivered = await SaveOkAsync(s.Kit.Client, Request(s, Line(cancelled, "Refund")));
             delivered.Totals.Should().Be(new ReturnTotals(0m, 0m, 0m), path);
             delivered.Message.Should().BeNull(path);
             (await s.Kit.MovementsAsync(first.Id)).Sum(m => m.Quantity).Should().Be(0, $"{path}: fiziksel teslimde stok 0");
+            (await TransactionsAsync(s)).Should().BeEmpty($"{path}: iptalli teslim alacak yazmaz");
 
-            // İade önce; bayat iptal ve tekrarı.
+            // İade önce: iade paketini yazmak üzereyken (kargo ve ürün kilitleri elinde) aynı sürümlü iptal başlar.
             var second = await SaleAsync(s);
+            Task<HttpResponseMessage>? cancelling = null;
+            var cancelWaited = false;
+            _factory.Saves.Arm(db => db.ChangeTracker.Entries<ReturnBatch>().Any(e => e.State == EntityState.Added),
+                async () =>
+                {
+                    cancelling = CancelAsync(s, path, second);
+                    cancelWaited = await WaitsOnLockAsync(s, cancelling);
+                });
             var refund = await SaveOkAsync(s.Kit.Client, Request(s, Line(second, "Refund")));
             refund.Totals.Credit.Should().Be(850m, path);
+            cancelling.Should().NotBeNull($"{path}: kanca iptali iadenin kaydından önce başlatmalı");
+            cancelWaited.Should().BeTrue($"{path}: iptal, iade kesinleşirken kilit beklemeli (ikisi de uçuşta)");
+            (await CancelOutcomeAsync(await cancelling!, second.Id)).Should().Be(
+                path == "komut" ? (HttpStatusCode.Conflict, "stale") : (HttpStatusCode.Conflict, "sync-conflict"),
+                $"{path}: uçuştaki iptal geri alınır");
+            await ReturnWonAsync(s, second, $"{path}: yarış");
+
+            // Bayat iptalin tekrarları (iade kesinleştikten sonra) da etkisiz.
             for (var round = 0; round < 2; round++)
             {
-                using var stale = await CancelAsync(s, path, second);
-                var raw = await stale.Content.ReadAsStringAsync();
-                if (path == "komut") stale.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
-                else ((int)stale.StatusCode).Should().BeLessThan(500, raw);
-                var kept = await s.Kit.OrderAsync(second.Id);
-                kept.CancelledAt.Should().BeNull($"{path}: iade satışı iptal ettirmez");
-                LabelRules.Contribution(kept.ToLabelFacts()).Should().Be((1, Price), path);
-                (await s.Kit.MovementsAsync(second.Id)).Select(m => m.Quantity).Should().Equal([-1, 1], path);
+                (await CancelOutcomeAsync(await CancelAsync(s, path, second), second.Id)).Should().Be(
+                    path == "komut"
+                        ? (HttpStatusCode.Conflict, "stale")
+                        : (HttpStatusCode.OK, "rejected/" + OrderUnitMerge.ReasonOrderReturned),
+                    $"{path}: bayat iptal, tur {round}");
+                await ReturnWonAsync(s, second, $"{path}: tekrar {round}");
             }
-            (await TransactionsAsync(s)).Select(t => t.Amount).Should().Equal([850m], $"{path}: tek alacak");
         }
     }
+
+    /// <summary>İade kazandı: iptal yok, katkı 1000 ₺, satış ve iade için tam iki hareket (net 0), tek 850 ₺ alacak.</summary>
+    private static async Task ReturnWonAsync(Setup s, Order sale, string because)
+    {
+        var kept = await s.Kit.OrderAsync(sale.Id);
+        kept.CancelledAt.Should().BeNull($"{because}: iade satışı iptal ettirmez");
+        kept.ReturnBatchId.Should().NotBeNull(because);
+        LabelRules.Contribution(kept.ToLabelFacts()).Should().Be((1, Price), because);
+        (await s.Kit.MovementsAsync(sale.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal([(-1, StockMovementReason.Sale), (1, StockMovementReason.Return)], because);
+        (await TransactionsAsync(s)).Select(t => t.Amount).Should().Equal([850m], $"{because}: tek alacak");
+    }
+
+    /// <summary>
+    /// İptal yanıtının sonucu: komutta durum ve sorun başlığı; v1/v2'de durum ve siparişin satırındaki
+    /// <c>status/reason</c> (200), ya da 409'da sorun başlığı.
+    /// </summary>
+    private static async Task<(HttpStatusCode Status, string? Code)> CancelOutcomeAsync(
+        HttpResponseMessage response, Guid orderId)
+    {
+        using (response)
+        {
+            var raw = await response.Content.ReadAsStringAsync();
+            using var json = JsonDocument.Parse(raw);
+            if (json.RootElement.ValueKind != JsonValueKind.Array)
+                return (response.StatusCode,
+                    json.RootElement.TryGetProperty("title", out var title) ? title.GetString() : raw);
+            var row = json.RootElement.EnumerateArray().Single(o => o.GetProperty("id").GetGuid() == orderId);
+            string? Text(string name) => row.TryGetProperty(name, out var v) ? v.GetString() : null;
+            return (response.StatusCode, $"{Text("status")}/{Text("reason")}");
+        }
+    }
+
+    /// <summary>
+    /// Kayıt kancasının içinde: öbür işlem bu veritabanında bir kilit beklemeye başlayınca true; kilide takılmadan
+    /// biterse ya da 30 sn içinde beklemeye girmezse false. Bekleme <c>sys.dm_tran_locks</c>'tan ayrı bağlamla okunur.
+    /// </summary>
+    private static async Task<bool> WaitsOnLockAsync(Setup s, Task other)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!other.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            var waiting = await s.Kit.ReadDbAsync(db => db.Database.SqlQuery<int>(
+                    $"SELECT COUNT(*) AS [Value] FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID() AND request_status = 'WAIT'")
+                .SingleAsync());
+            if (waiting > 0) return true;
+            await Task.Delay(20);
+        }
+        return false;
+    }
+
+    private static Task<int> BatchCountAsync(Setup s, Guid batchId) =>
+        s.Kit.ReadDbAsync(db => db.ReturnBatches.CountAsync(b => b.LicenseId == s.Kit.LicenseId && b.Id == batchId));
 
     // ── Yedek ve geç gelen asıl ───────────────────────────────────────────────
 
