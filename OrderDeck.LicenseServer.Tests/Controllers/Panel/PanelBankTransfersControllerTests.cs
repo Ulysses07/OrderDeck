@@ -1915,10 +1915,13 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
     }
 
     /// <summary>Seçici kanal kimlikli müşteriyi handle'ıyla bulur, handle'ıyla gösterir ve handle'ına göre sıralar
-    /// (<see cref="BankCustomerSearch"/>; ortak sözleşme 2026-12-19). <c>username</c> gösterilen tanıtıcıdır; <c>name</c> bugünkü
-    /// anlamıyla kalır (ad soyad, boşsa görünen ad). Kanal kimliği eşleşmeye parça olarak girmez ("uc" lisansın bütün YouTube
-    /// müşterilerini getirmez) ve yanıtta geçmez; yalnız TAMAMI o müşteriyi bulur. Kanal kimliği olmayan satırlar (başka platform,
-    /// kullanıcı adı zaten handle olan YouTube müşterisi) aynen. Üretilen adlar 'u' içermez: "uc" rastlantıyla çarpmasın.</summary>
+    /// (<see cref="BankCustomerSearch"/>; ortak sözleşme 2026-12-19). <c>username</c> gösterilen tanıtıcıdır; <c>name</c> ad soyad,
+    /// boşsa görünen addır. Kanal kimlikli müşteride ad tanıtıcıyla aynı metni taşıyorsa (baştaki <c>@</c>, harf büyüklüğü ve kenar
+    /// boşluğu yok sayılarak) boş döner: kurulu panel ve masaüstü tanıtıcıyla adı yan yana basar, "@handle … @handle" olmasın; ad
+    /// soyadı farklıysa aynen kalır. Başka platformda ad kullanıcı adının aynısı olsa da bugünkü gibi dolu döner. Kanal kimliği
+    /// eşleşmeye parça olarak girmez ("uc" lisansın bütün YouTube müşterilerini getirmez) ve yanıtta geçmez; yalnız TAMAMI o müşteriyi
+    /// bulur. Kanal kimliği olmayan satırlar (başka platform, kullanıcı adı zaten handle olan YouTube müşterisi) aynen. Üretilen adlar
+    /// 'u' içermez: "uc" rastlantıyla çarpmasın.</summary>
     [Fact]
     public async Task Secici_kanal_kimlikli_musteriyi_handle_ile_bulur_gosterir_siralar_kanal_kimligi_parcasi_eslesmez()
     {
@@ -1937,19 +1940,31 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             c.DisplayName = secondHandle;
             c.FullName = fullName;
         });
-        var last = await AddCustomerAsync(license, lastChannel, YouTube, c => c.DisplayName = lastHandle);
+        // Ad soyadı takma adın @'li, büyük harfli ve kenar boşluklu hâli: aynı metin sayılır.
+        var last = await AddCustomerAsync(license, lastChannel, YouTube, c =>
+        {
+            c.DisplayName = lastHandle;
+            c.FullName = $" @{lastHandle.ToUpperInvariant()} ";
+        });
         var instagramUsername = $"{prefix}ccc";
         var instagram = await AddCustomerAsync(license, instagramUsername);
+        var instagramSameUsername = $"{prefix}ddd";
+        var instagramSame = await AddCustomerAsync(license, instagramSameUsername, shape: c => c.DisplayName = instagramSameUsername);
         var youTubeHandleUsername = $"{prefix}eee";
         var youTubeHandle = await AddCustomerAsync(license, youTubeHandleUsername, YouTube, c => c.DisplayName = formName);
 
         var expected = new[]
         {
-            new BankCustomerHitDto(first.ToString("N"), firstHandle, firstHandle, YouTube),
+            // Kanal kimlikli, ad soyadsız: ad (görünen ad) tanıtıcının aynısı, yinelenmez.
+            new BankCustomerHitDto(first.ToString("N"), firstHandle, null, YouTube),
+            // Kanal kimlikli, ad soyadı farklı: aynen.
             new BankCustomerHitDto(second.ToString("N"), secondHandle, fullName, YouTube),
             new BankCustomerHitDto(instagram.ToString("N"), instagramUsername, null, Platform),
+            // Başka platform: ad kullanıcı adının aynısı olsa da bugünkü gibi dolu.
+            new BankCustomerHitDto(instagramSame.ToString("N"), instagramSameUsername, instagramSameUsername, Platform),
             new BankCustomerHitDto(youTubeHandle.ToString("N"), youTubeHandleUsername, formName, YouTube),
-            new BankCustomerHitDto(last.ToString("N"), lastHandle, lastHandle, YouTube),
+            // Kanal kimlikli, ad soyadı tanıtıcının @'li, büyük harfli, boşluklu hâli: aynı metin, yinelenmez.
+            new BankCustomerHitDto(last.ToString("N"), lastHandle, null, YouTube),
         };
         var raw = await CustomersRawAsync(tenant.Client, prefix);
         var body = await raw.Content.ReadAsStringAsync();
@@ -1960,7 +1975,7 @@ public sealed class PanelBankTransfersControllerTests : IClassFixture<BankTransf
             body.Should().NotContain(channelId, "kanal kimliği tele çıkmaz");
 
         (await CustomersAsync(tenant.Client, firstHandle)).Should().Equal(new[] { expected[0] }, "@'li sorgu handle'ı bulur");
-        (await CustomersAsync(tenant.Client, lastHandle.ToUpperInvariant())).Should().Equal(new[] { expected[4] });
+        (await CustomersAsync(tenant.Client, lastHandle.ToUpperInvariant())).Should().Equal(new[] { expected[5] });
         (await CustomersAsync(tenant.Client, fullName)).Should().Equal(new[] { expected[1] }, "ad soyadda arar");
         foreach (var q in new[] { "uc", "UC", firstChannel[..8], firstChannel[..^1] })
             (await CustomersAsync(tenant.Client, q)).Should().BeEmpty("kanal kimliğinin parçası ('{0}') eşleşme değildir", q);

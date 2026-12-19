@@ -188,7 +188,8 @@ public sealed record BankCustomerSearchRequest(string? Q);
 /// <summary>Seçicinin bir sonucu (§6): yalnız asıl, silinmemiş kayıt. <paramref name="Id"/> projeksiyon Id'sinin hex'idir ("N";
 /// <see cref="BankCustomerRef"/> ile aynı biçim, <c>requests</c>'in <c>wpfCustomerId</c>'si).</summary>
 /// <param name="Username">Gösterilen tanıtıcı, <see cref="BankCustomerRef.Username"/> ile aynı kural; zorunlu dize.</param>
-/// <param name="Name">Ad soyad; boşsa görünen ad.</param>
+/// <param name="Name">Ad soyad; boşsa görünen ad. YouTube kanal kimliğiyle kayıtlı müşteride tanıtıcının aynısıysa (baştaki
+/// <c>@</c> ve harf büyüklüğü yok sayılarak) boş: iki istemci de tanıtıcıyı ve adı yan yana basar, aynı metin yinelenmez.</param>
 public sealed record BankCustomerHitDto(string Id, string Username, string? Name, string Platform);
 
 /// <summary>"Hayır" ve "Geri aç"ın isteği (<c>POST {id}/decline</c>, <c>POST {id}/restore</c>; §3, §6). İkisi de zorunludur; biri

@@ -948,17 +948,25 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
     public async Task Musteri_aramasi_kanal_kimlikli_musteriyi_handle_ile_bulur_ve_dondurur_kanal_kimligi_parcasi_eslesmez()
     {
         // Arama listesinin etiketi (banka-eslestirme.js, labelOf) yanıtın username'ini basar: kanal kimlikli müşteride handle.
-        // Ad bugünkü anlamıyla (ad soyad, boşsa görünen ad). Kanal kimliği parça olarak eşleşmez, tamamı o müşteriyi bulur.
+        // Ad ad soyaddır, boşsa görünen ad; kanal kimlikli müşteride tanıtıcının aynısıysa boş döner (yinelenmez), ad soyadı
+        // farklıysa aynen. Başka platformda ad kullanıcı adının aynısı olsa da bugünkü gibi dolu. Kanal kimliği parça olarak
+        // eşleşmez, tamamı o müşteriyi bulur.
         var (lic, txId, _) = await SeedAsync();
         var channelId = NewChannelId();
         var stem = $"kanal{Guid.NewGuid():N}"[..15];
-        var (handle, namedHandle) = ($"@{stem}a", $"@{stem}b");
+        var (handle, namedHandle, instagramUsername) = ($"@{stem}a", $"@{stem}b", $"{stem}c");
         var id = await AddCustomerAsync(lic, "youtube", channelId, displayName: handle);
         var named = await AddCustomerAsync(lic, "youtube", NewChannelId(), fullName: "Deneme Kisi", displayName: namedHandle);
+        var instagram = await AddCustomerAsync(lic, "instagram", instagramUsername, displayName: instagramUsername);
         var client = await _factory.CreateLoggedInAdminClientAsync();
         var token = await TokenAsync(client, lic);
 
-        var expected = new[] { new Hit(id, handle, handle, "youtube"), new Hit(named, namedHandle, "Deneme Kisi", "youtube") };
+        var expected = new[]
+        {
+            new Hit(id, handle, null, "youtube"),
+            new Hit(named, namedHandle, "Deneme Kisi", "youtube"),
+            new Hit(instagram, instagramUsername, instagramUsername, "instagram"),
+        };
         (await SearchAsync(client, token, txId, stem)).Should().Equal(expected, "handle'ı sorguyla başlayanlar, handle'a göre sıralı");
         (await SearchAsync(client, token, txId, handle)).Should().Equal(new[] { expected[0] }, "@'li sorgu handle'ı bulur");
         (await SearchAsync(client, token, txId, "deneme kisi")).Should().Equal(new[] { expected[1] }, "ad soyadda arar");

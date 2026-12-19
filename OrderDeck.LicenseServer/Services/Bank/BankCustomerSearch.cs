@@ -10,7 +10,8 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <param name="Username">Gösterilen tanıtıcı (<see cref="CustomerHandle.For"/>), saklanan kullanıcı adı değil: YouTube kanal
 /// kimliğiyle kayıtlı müşteride görünen ad (<c>@handle</c>), öbür müşterilerde kullanıcı adının kendisi. Yalnız ekrana basılır;
 /// seçim <paramref name="Id"/> ile yapılır.</param>
-/// <param name="Name">Ad soyad; boşsa görünen ad.</param>
+/// <param name="Name">Ad soyad; boşsa görünen ad. YouTube kanal kimliğiyle kayıtlı müşteride tanıtıcının aynısıysa boş
+/// (<see cref="BankCustomerSearch.SameText"/>): tanıtıcı zaten o addır, istemciler ikisini yan yana basar.</param>
 public sealed record BankCustomerHit(Guid Id, string Username, string? Name, string Platform);
 
 /// <summary>
@@ -27,6 +28,10 @@ public sealed record BankCustomerHit(Guid Id, string Username, string? Name, str
 /// kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise görünen ad (<c>@handle</c>). Kanal kimliği eşleşmeye ve sıraya parça olarak girmez:
 /// "uc" yazan herkese lisansın bütün YouTube müşterilerini getirir, sahibin görmediği bir değere göre sıralardı. Tek istisna
 /// kimliğin TAMAMIDIR (veritabanından kopyalanıp yapıştırılan kanal kimliği o müşteriyi bulur; ad eşleşmesi sayılır).</para>
+/// <para><b>Ad</b> (<c>name</c>) ad soyaddır, boşsa görünen ad. Kanal kimlikli müşteride tanıtıcı da görünen addır: ad tanıtıcıyla
+/// aynı metni taşıyorsa (<see cref="SameText"/>) boş döner, yoksa kurulu panel "@handle [YT] @handle", masaüstü "@handle · @handle ·
+/// youtube" basardı. Farklıysa (ad soyad) aynen kalır. Yalnız kanal kimlikli YouTube satırında: öbür platformların çıktısı
+/// değişmez (orada ad kullanıcı adının aynısı olsa da dolu döner).</para>
 /// <para>Salt okunur ve izlemesizdir. Sorgu da sonuç da günlüğe yazılmaz; iki yüzey de POST'tur, ad parçası URL'ye (dolayısıyla
 /// erişim günlüğüne) girmez.</para>
 /// </summary>
@@ -50,6 +55,7 @@ public static class BankCustomerSearch
         foreach (var r in rows)
         {
             // Eşleşme ve sıra gösterilen tanıtıcı üstünden (sınıf özeti, "Tanıtıcı"): kanal kimlikli satırda görünen ad.
+            var channelId = CustomerHandle.IsYouTubeChannelId(r.Platform, r.Username);
             var handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName, r.FullName);
             var username = BankTextNormalizer.Tokenize(handle).Joined;
             int rank;
@@ -62,17 +68,26 @@ public static class BankCustomerSearch
                 var named = query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal)
                     || fullName.Contains(t, StringComparison.Ordinal) || displayName.Contains(t, StringComparison.Ordinal));
                 // Kanal kimliği yalnız tamamıyla bulunur; parçası eşleşme değildir.
-                var wholeChannelId = CustomerHandle.IsYouTubeChannelId(r.Platform, r.Username)
+                var wholeChannelId = channelId
                     && string.Equals(BankTextNormalizer.Tokenize(r.Username).Joined, query.Joined, StringComparison.Ordinal);
                 if (!named && !wholeChannelId) continue;
                 rank = 2;
             }
-            hits.Add((rank, new BankCustomerHit(r.Id, handle,
-                string.IsNullOrWhiteSpace(r.FullName) ? r.DisplayName : r.FullName, r.Platform)));
+            var name = string.IsNullOrWhiteSpace(r.FullName) ? r.DisplayName : r.FullName;
+            // Kanal kimlikli satırda tanıtıcı zaten görünen addır: aynı metin iki alanda yinelenmez (sınıf özeti, "Ad").
+            if (channelId && SameText(name, handle)) name = null;
+            hits.Add((rank, new BankCustomerHit(r.Id, handle, name, r.Platform)));
         }
         return hits
             .OrderBy(h => h.Rank).ThenBy(h => h.Hit.Username, StringComparer.Ordinal)
             .ThenBy(h => h.Hit.Platform, StringComparer.Ordinal).ThenBy(h => h.Hit.Id)
             .Take(max).Select(h => h.Hit).ToList();
     }
+
+    /// <summary>Ad tanıtıcıyla aynı metni mi taşıyor: ikisi de kırpılmış, baştaki <c>@</c> ve harf büyüklüğü yok sayılarak
+    /// ("@Ornek" ile " ornek " aynıdır). Boş ad hiçbir şeyle aynı değildir.</summary>
+    internal static bool SameText(string? name, string handle) =>
+        !string.IsNullOrWhiteSpace(name) && string.Equals(Bare(name), Bare(handle), StringComparison.OrdinalIgnoreCase);
+
+    private static string Bare(string text) => text.Trim().TrimStart('@').Trim();
 }
