@@ -47,8 +47,9 @@ public sealed class OrderReturnsOptions
 /// </summary>
 public sealed class OrderReturnsClientGate
 {
-    /// <summary>Retin <c>ProblemDetails.detail</c>'i; satış kapısınınkiyle aynı metin (WPF ikisini aynı tanır).</summary>
-    public const string Detail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
+    /// <summary>Retin <c>ProblemDetails.detail</c>'i; satış kapısının sabiti, iki ret aynı metni taşır (WPF ikisini aynı
+    /// tanır).</summary>
+    public const string Detail = Commands.SalesCommandService.ClientUpdateRequiredDetail;
 
     private readonly LicenseDbContext _db;
     private readonly OrderReturnsOptions _options;

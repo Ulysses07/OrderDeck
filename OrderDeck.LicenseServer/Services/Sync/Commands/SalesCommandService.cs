@@ -110,7 +110,7 @@ public sealed class SalesCommandService
         };
 
     /// <summary>İki sürüm kapısının (satış senkronu ve banka) ortak metni: bugünkü WPF ikisini aynı tanır.</summary>
-    private const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
+    internal const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
 
     private static readonly JsonSerializerOptions ResultJsonOptions = new(JsonSerializerDefaults.Web);
 
