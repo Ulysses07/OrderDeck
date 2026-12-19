@@ -5,9 +5,13 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 // Kargo adımı listesinin, sipariş seçme kartının aday ucunun ve kararın teli (banka havalesi spec'i 2026-10-10 §6, §4.6.2, §4.6.3; S3d
 // planı Görev 10, 11, Karar 22). Alan adları camelCase; hâl ve neden küçük harf (ToString().ToLowerInvariant()), karar ve ön işaretin
 // türü kebab (S3a'nın tel kuralı: normal, hold, ship-now, recipient-pays; request, single-stream). Müşteri ve sipariş satırının Id'si
-// projeksiyon Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni hiçbir uçta dönmez;
-// kullanıcı adı yalnız listenin müşterisinde, aday ucunda ve kararda hiç dönmez. Okuyucular ve karar Services/Bank/Shipping'dedir
-// (ShippingStepReader, ShippingStepCandidates, ShippingPreMark, ShippingStepDecisionService).
+// projeksiyon Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni ayrı alan olarak hiçbir
+// uçta dönmez; müşterinin tanıtıcısı (telde username) yalnız listenin müşterisinde, aday ucunda ve kararda hiç dönmez. Tanıtıcı
+// gösterim içindir (CustomerHandle.For; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride kanal kimliği yerine
+// görünen adı (@handle), o boşsa ad soyadı taşır; öbür müşterilerde kullanıcı adının kendisidir. Yani görünen ad ve ad soyad yalnız
+// bu yoldan, yalnız kanal kimlikli müşteride tele çıkar (bilinçli: sahip kanal kimliğinden kimin ödediğini anlayamıyordu).
+// Okuyucular ve karar Services/Bank/Shipping'dedir (ShippingStepReader, ShippingStepCandidates, ShippingPreMark,
+// ShippingStepDecisionService).
 
 /// <summary>Bekleyen kargo adımlarının listesi (<c>GET /api/panel/bank-transfers/shipping-steps?state=pending</c>):
 /// <c>StateChangedAt</c> sırasıyla, en çok 200, sayfasız.</summary>
@@ -26,8 +30,8 @@ public sealed record ShippingStepListDto(IReadOnlyList<ShippingStepItemDto> Item
 /// gelir, kartın ön seçimi değildir. Kararı düşmüş adımda (<c>NothingToBind</c>) boş.</param>
 /// <param name="PaymentId">Onaylanan ödeme (banka satırı ya da dekont).</param>
 /// <param name="Amount">Ödemenin tutarı.</param>
-/// <param name="Customer">Adımın müşteri satırı (asıl kaydı): Onaylananlar'daki gibi Id, kullanıcı adı ve platform; silinmişse kullanıcı
-/// adı boş, bulunamazsa kullanıcı adı ve platform boş.</param>
+/// <param name="Customer">Adımın müşteri satırı (asıl kaydı): Onaylananlar'daki gibi Id, tanıtıcı (<see cref="BankCustomerRef.Username"/>:
+/// gösterilen handle) ve platform; silinmişse tanıtıcı boş, bulunamazsa tanıtıcı ve platform boş.</param>
 /// <param name="Shipment">Adımın dosyası (koşucunun ve 5 dakikalık işin tek kuralı): kurduğu bağların, yoksa kümesinin bugünkü, yoksa
 /// satırlarının kayıtlı dosyalarından açık olanların en yenisi, açık yoksa en yenisi; bilinmiyorsa boş. Doluysa seçimsiz nedende
 /// <c>decide</c> onun sürümünü ister (<c>shipmentVersion</c>), seçimli nedende yalnız bilgidir (Karar 23).</param>

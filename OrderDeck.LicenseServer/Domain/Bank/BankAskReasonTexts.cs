@@ -9,8 +9,9 @@ namespace OrderDeck.LicenseServer.Domain.Bank;
 /// <c>DetailsJson.requested</c>'ı), Y gelen (havalenin tutarı); tutarlar tr-TR, iki ondalık ("380,00 ₺"), iş parçacığının
 /// kültüründen bağımsız. X bilinmiyorsa (olayda <c>requested</c> yoksa) metin X'siz, enum özetindeki tanım; bu metin §5.2'de ve
 /// planda yok: değerlendirme X'i olaya yazar (Karar 7), X'siz metin liste düşmesin diye yalnız savunmadır.
-/// <c>ReceiptOtherCustomer</c>'da dekontun müşterisinin kullanıcı adı; metin ada ek getirmez (sabit <c>'nin</c> eki ünsüzle biten
-/// adda ses uyumunu bozardı), ad bilinmiyorsa "Başka bir müşterinin dekontuyla aynı tutar". Öbür kodlar değişken okumaz.</para>
+/// <c>ReceiptOtherCustomer</c>'da dekontun müşterisinin gösterilen tanıtıcısı (<see cref="CustomerHandle.For"/>: kullanıcı adı,
+/// YouTube kanal kimlikli müşteride <c>@handle</c>; kanal kimliği metne girmez); metin ada ek getirmez (sabit <c>'nin</c> eki ünsüzle
+/// biten adda ses uyumunu bozardı), ad bilinmiyorsa "Başka bir müşterinin dekontuyla aynı tutar". Öbür kodlar değişken okumaz.</para>
 /// <para><c>TooOld</c>'un "3 gün"ü kuralın <c>BankAutoApproveRule.MaxAge</c>'idir; biri değişirse öbürü de değişir.</para>
 /// </summary>
 public static class BankAskReasonTexts
@@ -22,7 +23,8 @@ public static class BankAskReasonTexts
     /// <param name="reason">Sorma nedeni.</param>
     /// <param name="requested">Yalnız <c>AmountMismatch</c>: istenen tutar (X).</param>
     /// <param name="amount">Yalnız <c>AmountMismatch</c>: havalenin tutarı (Y).</param>
-    /// <param name="receiptUsername">Yalnız <c>ReceiptOtherCustomer</c>: dekontun müşterisinin kullanıcı adı.</param>
+    /// <param name="receiptUsername">Yalnız <c>ReceiptOtherCustomer</c>: dekontun müşterisinin gösterilen tanıtıcısı (çağıran
+    /// <see cref="CustomerHandle.For"/>'dan verir; saklanan kullanıcı adı değil).</param>
     public static string Text(BankAskReason reason, decimal? requested, decimal amount, string? receiptUsername) => reason switch
     {
         BankAskReason.UsernameOnly => "Öneri yalnız açıklamadaki kullanıcı adına dayanıyor",

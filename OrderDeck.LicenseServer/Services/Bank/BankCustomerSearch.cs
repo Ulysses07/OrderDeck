@@ -1,11 +1,15 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 
 namespace OrderDeck.LicenseServer.Services.Bank;
 
-/// <summary>Müşteri aramasının bir sonucu (<see cref="BankCustomerSearch"/>): "kullanıcı adı · ad · platform" ve seçim için kimlik
+/// <summary>Müşteri aramasının bir sonucu (<see cref="BankCustomerSearch"/>): "tanıtıcı · ad · platform" ve seçim için kimlik
 /// (asıl kayıt). Yöneticinin arama yanıtı bunu olduğu gibi yazar (Id tireli); panelin seçicisi Id'yi hex'e çevirir
 /// (<c>BankCustomerHitDto</c>).</summary>
+/// <param name="Username">Gösterilen tanıtıcı (<see cref="CustomerHandle.For"/>), saklanan kullanıcı adı değil: YouTube kanal
+/// kimliğiyle kayıtlı müşteride görünen ad (<c>@handle</c>), öbür müşterilerde kullanıcı adının kendisi. Yalnız ekrana basılır;
+/// seçim <paramref name="Id"/> ile yapılır.</param>
 /// <param name="Name">Ad soyad; boşsa görünen ad.</param>
 public sealed record BankCustomerHit(Guid Id, string Username, string? Name, string Platform);
 
@@ -15,10 +19,14 @@ public sealed record BankCustomerHit(Guid Id, string Username, string? Name, str
 /// seçicisi (<c>PanelBankTransfersController</c>; panel lisansı). Lisansı ve en çok sonucu çağıran verir.
 /// <para>Yalnız lisansın silinmemiş asıl kayıtları aranır (birleştirilmiş kopyalar sorgu süzgeciyle dışarıda). Eşleme
 /// <see cref="BankTextNormalizer"/>'la (eşleştiricinin normalleştirmesi: Türkçe karakter, büyük/küçük harf, ayraç farkı yok):
-/// sorgunun her parçası kullanıcı adında, ad soyadda ya da görünen adda geçmeli. Kural Türkçe katlama istediği için SQL'de değil
-/// bellekte koşar — <see cref="PaymentMatcher"/> da lisansın müşterilerini böyle okur. Sıra: kullanıcı adı sorguyla başlayanlar,
-/// sonra kullanıcı adında geçenler, sonra adda geçenler; her grupta kullanıcı adına, platforma ve Id'ye göre. Normalleşmiş sorgu
+/// sorgunun her parçası tanıtıcıda, ad soyadda ya da görünen adda geçmeli. Kural Türkçe katlama istediği için SQL'de değil
+/// bellekte koşar — <see cref="PaymentMatcher"/> da lisansın müşterilerini böyle okur. Sıra: tanıtıcısı sorguyla başlayanlar,
+/// sonra tanıtıcısında geçenler, sonra adda geçenler; her grupta tanıtıcıya, platforma ve Id'ye göre. Normalleşmiş sorgu
 /// <see cref="MinQueryLength"/> karakterden kısaysa boş.</para>
+/// <para><b>Tanıtıcı</b> gösterilen addır (<see cref="CustomerHandle.For"/>; ortak sözleşme 2026-12-19): kullanıcı adı, YouTube kanal
+/// kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise görünen ad (<c>@handle</c>). Kanal kimliği eşleşmeye ve sıraya parça olarak girmez:
+/// "uc" yazan herkese lisansın bütün YouTube müşterilerini getirir, sahibin görmediği bir değere göre sıralardı. Tek istisna
+/// kimliğin TAMAMIDIR (veritabanından kopyalanıp yapıştırılan kanal kimliği o müşteriyi bulur; ad eşleşmesi sayılır).</para>
 /// <para>Salt okunur ve izlemesizdir. Sorgu da sonuç da günlüğe yazılmaz; iki yüzey de POST'tur, ad parçası URL'ye (dolayısıyla
 /// erişim günlüğüne) girmez.</para>
 /// </summary>
@@ -41,7 +49,9 @@ public static class BankCustomerSearch
         var hits = new List<(int Rank, BankCustomerHit Hit)>();
         foreach (var r in rows)
         {
-            var username = BankTextNormalizer.Tokenize(r.Username).Joined;
+            // Eşleşme ve sıra gösterilen tanıtıcı üstünden (sınıf özeti, "Tanıtıcı"): kanal kimlikli satırda görünen ad.
+            var handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName, r.FullName);
+            var username = BankTextNormalizer.Tokenize(handle).Joined;
             int rank;
             if (username.StartsWith(query.Joined, StringComparison.Ordinal)) rank = 0;
             else if (query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal))) rank = 1;
@@ -49,12 +59,15 @@ public static class BankCustomerSearch
             {
                 var fullName = BankTextNormalizer.Tokenize(r.FullName).Joined;
                 var displayName = BankTextNormalizer.Tokenize(r.DisplayName).Joined;
-                if (!query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal)
-                        || fullName.Contains(t, StringComparison.Ordinal) || displayName.Contains(t, StringComparison.Ordinal)))
-                    continue;
+                var named = query.Tokens.All(t => username.Contains(t, StringComparison.Ordinal)
+                    || fullName.Contains(t, StringComparison.Ordinal) || displayName.Contains(t, StringComparison.Ordinal));
+                // Kanal kimliği yalnız tamamıyla bulunur; parçası eşleşme değildir.
+                var wholeChannelId = CustomerHandle.IsYouTubeChannelId(r.Platform, r.Username)
+                    && string.Equals(BankTextNormalizer.Tokenize(r.Username).Joined, query.Joined, StringComparison.Ordinal);
+                if (!named && !wholeChannelId) continue;
                 rank = 2;
             }
-            hits.Add((rank, new BankCustomerHit(r.Id, r.Username,
+            hits.Add((rank, new BankCustomerHit(r.Id, handle,
                 string.IsNullOrWhiteSpace(r.FullName) ? r.DisplayName : r.FullName, r.Platform)));
         }
         return hits

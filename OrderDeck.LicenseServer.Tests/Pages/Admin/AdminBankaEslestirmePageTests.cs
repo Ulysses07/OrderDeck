@@ -894,6 +894,82 @@ public sealed class AdminBankaEslestirmePageTests : IClassFixture<ApiFactory>
         row.QuerySelector("[data-cell='actual']")!.TextContent.Should().Contain(IndexModel.PurgedCustomerLabel);
     }
 
+    /// <summary>Üretilmiş YouTube kanal kimliği: <c>UC</c> + 22 karakter.</summary>
+    private static string NewChannelId() => "UC" + $"{Guid.NewGuid():N}"[..22];
+
+    [Fact]
+    public async Task Kanal_kimlikli_musteri_oneri_ve_gercek_hucrede_handle_ile_gosterilir_kanal_kimligi_sayfaya_cikmaz()
+    {
+        // Ortak sözleşme 2026-12-19 (CustomerHandle): YouTube kanal kimliği saklanır, sahibe handle (görünen ad) gösterilir.
+        // Başka platformun müşterisi aynen (görünen adı okunmaz); silinmiş kanal kimlikli müşteri bugünkü gibi maskelenir.
+        var (lic, _, _) = await SeedAsync();
+        var channelId = NewChannelId();
+        var purgedChannelId = NewChannelId();
+        var handle = $"@kanal{Guid.NewGuid():N}"[..18];
+        var instagramUsername = $"alici_{Guid.NewGuid():N}";
+        var instagramDisplayName = $"Gorunen {Guid.NewGuid():N}";
+        var youTube = await AddCustomerAsync(lic, "youtube", channelId, displayName: handle);
+        var instagram = await AddCustomerAsync(lic, "instagram", instagramUsername, displayName: instagramDisplayName);
+        var purged = await AddCustomerAsync(lic, "youtube", purgedChannelId, displayName: handle, purged: true);
+        var txOf = new Dictionary<Guid, Guid>();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            foreach (var customer in new[] { youTube, instagram, purged })
+            {
+                var tx = Tx(lic, 90m, "EFT GELEN");
+                txOf[customer] = tx.Id;
+                db.BankTransactions.Add(tx);
+                db.PaymentMatches.Add(new PaymentMatch { Id = Guid.NewGuid(), LicenseId = lic, BankTransactionId = tx.Id, PaymentId = Guid.NewGuid(),
+                    Status = PaymentMatchStatus.ConfirmedByHuman, Layer = PaymentMatchLayer.UsernameInDescription, Confidence = PaymentMatcher.UsernameConfidence,
+                    ProposedWpfCustomerId = customer, ActualWpfCustomerId = customer, DecidedAt = DateTimeOffset.UtcNow,
+                    CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+            }
+            await db.SaveChangesAsync();
+        }
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+
+        var html = await client.GetStringAsync(PathFor(lic));
+
+        html.Should().NotContain(channelId).And.NotContain(purgedChannelId, "kanal kimliği sayfaya çıkmaz");
+        html.Should().NotContain(instagramDisplayName, "kanal kimliği olmayan müşteride görünen ad okunmaz");
+        var doc = await ParseAsync(html);
+        string Proposed(Guid customer) => doc.QuerySelector($"tr[data-tx='{txOf[customer]}'] [data-cell='proposed'] b")!.TextContent.Trim();
+        string Actual(Guid customer) => doc.QuerySelector($"tr[data-tx='{txOf[customer]}'] [data-cell='actual']")!.TextContent;
+        Proposed(youTube).Should().Be(handle);
+        Actual(youTube).Should().Contain(handle);
+        Proposed(instagram).Should().Be(instagramUsername);
+        Actual(instagram).Should().Contain(instagramUsername);
+        Proposed(purged).Should().Be(IndexModel.PurgedCustomerLabel);
+        Actual(purged).Should().Contain(IndexModel.PurgedCustomerLabel);
+    }
+
+    [Fact]
+    public async Task Musteri_aramasi_kanal_kimlikli_musteriyi_handle_ile_bulur_ve_dondurur_kanal_kimligi_parcasi_eslesmez()
+    {
+        // Arama listesinin etiketi (banka-eslestirme.js, labelOf) yanıtın username'ini basar: kanal kimlikli müşteride handle.
+        // Ad bugünkü anlamıyla (ad soyad, boşsa görünen ad). Kanal kimliği parça olarak eşleşmez, tamamı o müşteriyi bulur.
+        var (lic, txId, _) = await SeedAsync();
+        var channelId = NewChannelId();
+        var stem = $"kanal{Guid.NewGuid():N}"[..15];
+        var (handle, namedHandle) = ($"@{stem}a", $"@{stem}b");
+        var id = await AddCustomerAsync(lic, "youtube", channelId, displayName: handle);
+        var named = await AddCustomerAsync(lic, "youtube", NewChannelId(), fullName: "Deneme Kisi", displayName: namedHandle);
+        var client = await _factory.CreateLoggedInAdminClientAsync();
+        var token = await TokenAsync(client, lic);
+
+        var expected = new[] { new Hit(id, handle, handle, "youtube"), new Hit(named, namedHandle, "Deneme Kisi", "youtube") };
+        (await SearchAsync(client, token, txId, stem)).Should().Equal(expected, "handle'ı sorguyla başlayanlar, handle'a göre sıralı");
+        (await SearchAsync(client, token, txId, handle)).Should().Equal(new[] { expected[0] }, "@'li sorgu handle'ı bulur");
+        (await SearchAsync(client, token, txId, "deneme kisi")).Should().Equal(new[] { expected[1] }, "ad soyadda arar");
+        foreach (var q in new[] { "uc", "UC", channelId[..10], channelId[..^1] })
+            (await SearchAsync(client, token, txId, q)).Should().BeEmpty($"kanal kimliğinin parçası ('{q}') eşleşme değildir");
+        (await SearchAsync(client, token, txId, channelId)).Should().Equal(new[] { expected[0] }, "kanal kimliğinin tamamı bulur");
+
+        var raw = await (await SearchRawAsync(client, token, txId, stem)).Content.ReadAsStringAsync();
+        raw.Should().NotContain(channelId, "kanal kimliği yanıta çıkmaz");
+    }
+
     [Fact]
     public async Task Olcum_kutusu_Faz2_satirinda_yalniz_dekont_onayli_kararlari_sayar_sayfa_kararlarini_ayri_gosterir()
     {
