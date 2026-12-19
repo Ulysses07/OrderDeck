@@ -27,7 +27,10 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// <para><b>Ne zaman gönderir:</b> gönderen gerçek sağlayıcıdır (günlük göndericisi değil), lisansın etkin hesabı
 /// kayıttaki <see cref="ReturnSender"/> üçlüsünün aynısıdır, asıl müşteri silinmemiş, WhatsApp izni açık ve telefonu
 /// geçerli bir TR cep numarasıdır, şablon Meta'da sahip onaylı gövdeyle (ad, dil, gövde, parametre sayısı) onaylıdır.
-/// Biri eksikse HTTP çağrısı yapılmadan <c>CopyOnly</c>. Üçlü dış çağrıdan hemen önce
+/// Biri eksikse HTTP çağrısı yapılmadan <c>CopyOnly</c>. Meta'nın şablon listesi alınamazsa (geçici Graph hatası dahil)
+/// onay eksik sayılır: kayıt <c>CopyOnly</c> olur ve kendiliğinden yeniden denenmez; sahip metni kopyalar, iş ikinci
+/// kez göndermez. Saklı parametre dizisi yoksa (<c>null</c>) içerik eksiktir; parametresiz şablon boş dizi saklar.
+/// Üçlü dış çağrıdan hemen önce
 /// <see cref="WhatsAppMessagingService.SendTemplateAsync(Guid, string, WhatsAppTemplate, string, ReturnSender, CancellationToken)"/>
 /// içinde yeniden doğrulanır; genel (yapılandırma) hesaba düşülmez.</para>
 ///
@@ -364,7 +367,9 @@ public sealed class ReturnNotificationJob
 
     /// <summary>
     /// Sonucu bilinmeyen ret: taşıma hatası ya da gövdesiz 5xx yanıtı (istek Meta'ya ulaşmış olabilir). Meta'nın hata
-    /// gövdesi taşıyan yanıtı kesin rettir.
+    /// gövdesi taşıyan yanıtı kesin rettir; 5xx durumla gelen geçici Meta hatası da (ör. hizmet kullanılamıyor) böyle
+    /// sayılır, çünkü <see cref="WhatsAppMessagingService.SendOutcome"/> HTTP durumunu taşımaz. İki hâlde de kendiliğinden
+    /// yeniden gönderim yoktur; yalnız gösterilen durum (<c>CopyOnly</c> ya da <c>Unknown</c>) farklıdır.
     /// </summary>
     private static bool IsUncertain(WhatsAppMessagingService.SendOutcome outcome) =>
         outcome.ErrorCode == NetworkError

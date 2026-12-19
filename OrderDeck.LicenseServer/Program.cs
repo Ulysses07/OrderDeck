@@ -1559,8 +1559,10 @@ public class Program
     /// <summary>
     /// İade bildiriminin Hangfire takvimi (iade planı 2026-12-16 G30; UTC). <c>return-notifications</c> dakikada bir:
     /// paket kaydı (G28) dış çağrı yapmaz, kesinleşmiş <c>Pending</c> mesajı yalnız bu süpürme gönderir, gecikme en çok
-    /// bir dakikadır. Boşta yalnız bekleyen ve gönderilmekte olan paketleri okur; sahiplenme ve süre aşımı işin içinde,
-    /// üst üste binen iki koşu aynı mesajı iki kez göndermez. Açılışta kuyruğa alınmaz: ilk tık bir dakika içinde gelir.
+    /// bir dakikadır. Boşta iki koşullu sorgu çalışır (bekleyen ya da süresi dolmuş sahiplenme, süresi aşılmış gönderim);
+    /// <c>MessageStatus</c> üzerinde indeks yok, ikisi de paket tablosunu tarar. Tablo büyürse süzgeçli indeks ayrı bir
+    /// eklemeli göçle eklenir. Sahiplenme ve süre aşımı işin içinde, üst üste binen iki koşu aynı mesajı iki kez
+    /// göndermez. Açılışta kuyruğa alınmaz: ilk tık bir dakika içinde gelir.
     /// </summary>
     public static void ScheduleReturnJobs(IRecurringJobManager manager) =>
         manager.AddOrUpdate<OrderDeck.LicenseServer.Services.Returns.ReturnNotificationJob>(

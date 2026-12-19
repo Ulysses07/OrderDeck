@@ -512,6 +512,147 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         unsent.TemplateName.Should().BeNull();
     }
 
+    /// <summary>
+    /// Gönderim kapıları tek tek: saklı içerik G09'un onaylı gövdesine karşılık gelmiyor ya da eksikse, müşterinin izni,
+    /// silinmesi ya da telefonu engelliyorsa, Meta'daki şablonun adı, durumu, dili, gövdesi, parametre sayısı ya da biçimi
+    /// tutmuyorsa ve şablon listesi alınamıyorsa paket sağlayıcı çağrısı ve <see cref="WaMessage"/> olmadan kopyaya düşer.
+    /// Birleşmiş kopyanın paketi asıl kayda çözülür: izin ve telefon asılınkidir. Değişimsiz iade şablonu ve parametresiz
+    /// hasar şablonu da gönderilir; parametresiz şablonda kayıt boş dizi saklar (G28), boş parametre eksik içeriktir.
+    /// </summary>
+    [Fact]
+    public async Task Kapilar_TekTek_KopyayaDuser_SifirCagri()
+    {
+        var s = await SeedAsync();
+        var clock = new TestClock();
+        var sender = new FakeSender();
+        var exchange = ExchangeDraft();
+        var refund = RefundDraft();
+        var damaged = DamagedDraft();
+        damaged.Template.BodyParams.Should().BeEmpty("hasar şablonu parametresizdir");
+
+        async Task<Guid> Seed(ReturnMessageDraft draft, Action<ReturnBatch>? change = null)
+        {
+            var batch = NewBatch(s, ReturnMessageStatus.Pending, draft, s.Line);
+            change?.Invoke(batch);
+            await s.Kit.WithDbAsync(db =>
+            {
+                db.ReturnBatches.Add(batch);
+                return Task.CompletedTask;
+            });
+            return batch.Id;
+        }
+
+        async Task<Guid> Customer(Action<WpfCustomerProjection> change)
+        {
+            var customer = new WpfCustomerProjection
+            {
+                Id = Guid.NewGuid(),
+                LicenseId = s.Kit.LicenseId,
+                Platform = "youtube",
+                Username = Generated("u"),
+                Phone = TestPhone.NewE164(),
+                WhatsAppConsent = true,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
+            change(customer);
+            await s.Kit.WithDbAsync(db =>
+            {
+                db.WpfCustomerProjections.Add(customer);
+                return Task.CompletedTask;
+            });
+            return customer.Id;
+        }
+
+        // Saklı içerik: metin gövdeyle doldurulmuş hâl değil, dil, parametre sayısı, bilinmeyen şablon, boş parametre.
+        var content = new[]
+        {
+            await Seed(exchange, b => b.MessageText += " "),
+            await Seed(exchange, b => b.TemplateLanguageCode = "en"),
+            await Seed(exchange, b => b.TemplateParams = ["850", "1"]),
+            await Seed(exchange, b => b.TemplateName = "bilinmeyen_sablon"),
+            await Seed(damaged, b => b.TemplateParams = null),
+        };
+
+        // Müşteri: izin kapalı, silinmiş (KVKK), kısa ya da yurt dışı ya da boş telefon; kopyanın kendi izni ve telefonu
+        // geçerli ama asıl kaydın izni kapalı.
+        var noConsent = await Customer(c => c.WhatsAppConsent = false);
+        var customers = new[]
+        {
+            noConsent,
+            await Customer(c => c.PurgedAt = DateTimeOffset.UtcNow),
+            await Customer(c => c.Phone = TestPhone.Digits(6)),
+            await Customer(c => c.Phone = "+1" + TestPhone.Digits(10)),
+            await Customer(c => c.Phone = null),
+            await Customer(c => c.MergedIntoId = noConsent),
+        };
+        var blocked = new List<Guid>();
+        foreach (var customer in customers)
+            blocked.Add(await Seed(exchange, b => b.WpfCustomerId = customer));
+
+        // Gönderilecekler: izni ve telefonu olmayan kopya izinli asıl kayda çözülür; iade ve parametresiz hasar şablonu.
+        var copy = await Customer(c =>
+        {
+            c.MergedIntoId = s.Customer;
+            c.WhatsAppConsent = false;
+            c.Phone = null;
+        });
+        var sent = new[]
+        {
+            await Seed(exchange, b => b.WpfCustomerId = copy),
+            await Seed(refund),
+            await Seed(damaged),
+        };
+
+        await RunAsync(sender, ApprovedCatalog(), clock);
+
+        foreach (var id in content.Concat(blocked))
+        {
+            var batch = await BatchAsync(s, id);
+            batch.MessageStatus.Should().Be(ReturnMessageStatus.CopyOnly);
+            batch.ProviderMessageId.Should().BeNull();
+        }
+        foreach (var id in sent)
+            (await BatchAsync(s, id)).MessageStatus.Should().Be(ReturnMessageStatus.Sent);
+        (await BatchAsync(s, sent[2])).TemplateParams.Should().NotBeNull().And.BeEmpty("parametresiz şablonda boş dizi");
+        sender.Templates.Should().OnlyContain(c => c.To == s.Recipient && c.PhoneNumberId == s.Line!.PhoneNumberId);
+        sender.Templates.Select(c => (c.Template.Name, string.Join("|", c.Template.BodyParams))).Should().BeEquivalentTo(
+            new[]
+            {
+                (ReturnMessage.ExchangeTemplate, "850"),
+                (ReturnMessage.RefundTemplate, "850"),
+                (ReturnMessage.DamagedTemplate, ""),
+            });
+
+        // Meta: şablon yok, onay bekliyor, gövde, dil, parametre sayısı ya da biçim farklı, liste alınamadı. Liste
+        // hatası geçici olsa da kopyaya düşer (yeniden denenmez).
+        var exchangeTemplate = Approved(ReturnMessage.ExchangeTemplate, ReturnMessage.ExchangeBody);
+        var gates = new (string Why, FakeCatalog Catalog)[]
+        {
+            ("şablon yok", CatalogWithExchange(exchange: null)),
+            ("onay bekliyor", CatalogWithExchange(exchangeTemplate with { Status = "PENDING" })),
+            ("gövde farklı", CatalogWithExchange(exchangeTemplate with { BodyText = ReturnMessage.ExchangeBody + " " })),
+            ("dil farklı", CatalogWithExchange(exchangeTemplate with { Language = "en" })),
+            ("parametre sayısı farklı", CatalogWithExchange(exchangeTemplate with { ParameterCount = 2 })),
+            ("desteklenmeyen biçim", CatalogWithExchange(exchangeTemplate with { UnsupportedReason = "header" })),
+            ("liste alınamadı", new FakeCatalog
+            {
+                Failure = GraphResult<IReadOnlyList<WabaTemplate>>.Failure("500", null),
+            }),
+        };
+        foreach (var (why, gate) in gates)
+        {
+            var id = await Seed(exchange);
+            await RunAsync(sender, gate, clock);
+            gate.Calls.Should().Be(1, why);
+            var batch = await BatchAsync(s, id);
+            batch.MessageStatus.Should().Be(ReturnMessageStatus.CopyOnly, why);
+            batch.MessageText.Should().Be(exchange.Text, why);
+        }
+
+        sender.Templates.Should().HaveCount(3, "kapılardan biri eksikken sağlayıcıya çağrı yok");
+        (await WaMessageCountAsync(s)).Should().Be(3);
+    }
+
     [Fact]
     public async Task Is_DakikadaBirKaydolur_VeKapsamdanCozulur()
     {
@@ -555,6 +696,27 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         var totals = ReturnPricing.Calculate(lines, ourFault: false, fee: 150m);
         totals.Should().Be(new ReturnTotals(1000m, 150m, 850m));
         return ReturnMessage.Build(lines, totals, cardBalance: totals.Credit)!;
+    }
+
+    /// <summary>G07 ve G09: değişimsiz 1000 ₺ iade, hata müşteride, 150 ₺ dönüş ücreti → +850 ₺.</summary>
+    private static ReturnMessageDraft RefundDraft()
+    {
+        PricedReturnLine[] lines = [new(ReturnKind.Refund, Cancelled: false, RefundDamaged: null, EligibleAmount: 1000m)];
+        var totals = ReturnPricing.Calculate(lines, ourFault: false, fee: 150m);
+        var draft = ReturnMessage.Build(lines, totals, cardBalance: totals.Credit)!;
+        draft.Template.Name.Should().Be(ReturnMessage.RefundTemplate);
+        return draft;
+    }
+
+    /// <summary>G07 ve G09: parası verilmeyen hasarlı satır, alacaksız paket → parametresiz hasar şablonu.</summary>
+    private static ReturnMessageDraft DamagedDraft()
+    {
+        PricedReturnLine[] lines = [new(ReturnKind.Damaged, Cancelled: false, RefundDamaged: false, EligibleAmount: 1000m)];
+        var totals = ReturnPricing.Calculate(lines, ourFault: false, fee: 150m);
+        totals.Credit.Should().Be(0m);
+        var draft = ReturnMessage.Build(lines, totals, cardBalance: 0m)!;
+        draft.Template.Name.Should().Be(ReturnMessage.DamagedTemplate);
+        return draft;
     }
 
     /// <summary>Lisans (Mod Off), WhatsApp izni olan müşteri (telefon yerel yazımla) ve istenirse etkin hat.</summary>
@@ -806,6 +968,16 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         return catalog;
     }
 
+    /// <summary>İade ve hasar şablonları onaylı; değişim şablonu verilen hâliyle ya da hiç yok.</summary>
+    private static FakeCatalog CatalogWithExchange(WabaTemplate? exchange)
+    {
+        var catalog = new FakeCatalog();
+        catalog.Approved.Add(Approved(ReturnMessage.RefundTemplate, ReturnMessage.RefundBody));
+        catalog.Approved.Add(Approved(ReturnMessage.DamagedTemplate, ReturnMessage.DamagedBody));
+        if (exchange is not null) catalog.Approved.Add(exchange);
+        return catalog;
+    }
+
     /// <summary>Meta'yı sorarken duran katalog: <c>Stalled</c> çalışan sahiplendikten sonra tamamlanır.</summary>
     private static (TaskCompletionSource Stalled, TaskCompletionSource Resume, FakeCatalog Catalog) StallingCatalog()
     {
@@ -862,6 +1034,9 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
 
         public Func<Task>? OnList { get; set; }
 
+        /// <summary>Doluysa liste alınamaz (Graph hatası); onaylı şablonlar dönmez.</summary>
+        public GraphResult<IReadOnlyList<WabaTemplate>>? Failure { get; init; }
+
         public int Calls => Volatile.Read(ref _calls);
 
         public async Task<GraphResult<IReadOnlyList<WabaTemplate>>> ListApprovedAsync(
@@ -869,7 +1044,7 @@ public sealed class ReturnNotificationJobTests : IAsyncLifetime
         {
             Interlocked.Increment(ref _calls);
             if (OnList is { } hook) await hook();
-            return GraphResult<IReadOnlyList<WabaTemplate>>.Success(Approved.ToList());
+            return Failure ?? GraphResult<IReadOnlyList<WabaTemplate>>.Success(Approved.ToList());
         }
 
         public Task<GraphResult<IReadOnlyList<WabaTemplate>>> ListAllAsync(
