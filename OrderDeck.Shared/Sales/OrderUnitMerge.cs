@@ -163,6 +163,7 @@ public static class OrderUnitMerge
         {
             if (p.IsTentativeBackup)
                 ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonBackupOneWay));
+            // Savunma amaçlı: iade uygunluğu geçici yedeği dışlar, sunucuda 1 olan iadeli satır beklenmez.
             else if (returned)
                 ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonOrderReturned));
             else if (releasedLock)

@@ -1935,9 +1935,11 @@ public class LicenseDbContext : DbContext
                 .HasFilter("[RequestId] IS NOT NULL");
             // Mutabakat: WHERE LicenseId=… AND OrderId IN (…) — sipariş senkron
             // paketinin mevcut hareketlerini bulur. LicenseId anahtarda olmasa
-            // her isabet için ana tabloya key lookup gerekirdi; Include ile
-            // sorgunun okuduğu üç sütun da yaprakta durduğundan sorgu covering
-            // olur, ana tabloya hiç gitmez. Yayın boyunca sürekli koşan sıcak
+            // her isabet için ana tabloya key lookup gerekirdi. Include'daki üç
+            // sütun yaprakta durur. İade planı G12'den beri sorgu Reason'ı da
+            // okur (iade ve fire hareketlerini ayırmak için); Reason Include'da
+            // olmadığından her isabet satırı için ana tabloya key lookup yapılır.
+            // Include'a eklemek bir göç ister. Yayın boyunca sürekli koşan sıcak
             // yol: WPF her sipariş güncellemesinde paketi yeniden gönderiyor ve
             // paket başına 200 sipariş id'sine kadar çıkabiliyor.
             b.HasIndex(m => new { m.LicenseId, m.OrderId })

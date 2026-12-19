@@ -900,7 +900,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             // yazılmış bir satışı geri sarmamalı. Yayın kilidi ortak yazıma kadar tutulur (işlem girişte açıldı).
             // İptalin kargo kararı (iade planı G14) kabul edilen birleşik durumdan; mutabakat onu aynı yazımda okur.
             // Dosya kip ne olursa olsun lisansıyla okunur. Kural açılmamış lisansta hiçbir şeye dokunmaz. Karar
-            // verilecekse önce müşterinin kargo kilidi (G17).
+            // verilecekse önce müşterinin kargo kilidi (G17). Komut yolundan farkı: yukarıdaki K7 türetmesi ve siparişlerin
+            // okunması bu kilitten önce yapıldı, kilit altında yeniden okunmaz ve değişen küme sunucuda yeniden denenmez.
+            // Koruma eşzamanlılık belirteçleridir: arada değişen dosya (Shipment.Version) ya da sipariş (Order.SyncVersion)
+            // kaydetmeyi 409 sync-conflict'e çevirir, istemcinin yeniden gönderimi işlemi baştan dener.
             await Services.Stock.StockCancellationPolicy.ApplyAsync(_db, licenseId, cancellations, ct);
             if (req.CatalogAware)
             {

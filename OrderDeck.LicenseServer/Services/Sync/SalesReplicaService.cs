@@ -119,7 +119,10 @@ public sealed class SalesReplicaService
     /// <remarks>
     /// Ucun SQL işlemi açıksa (iade planı G17: beş satış yolu işlemi sürüm kapısından ve kalp atışından önce açar) kalp
     /// atışı ayrı bir veritabanı bağlamında, kendi kaydıyla yazılır: satış işleminin geri alınması (409) kalp atışını
-    /// silmez, kalp atışı da ucun işlemine ve kilitlerine karışmaz.
+    /// silmez, kalp atışı da ucun işlemine ve kilitlerine karışmaz. Bilinen bedel: istek bu sırada havuzdan ikinci bir
+    /// bağlantı ister, ilki işlemle açık kalır. Havuz boyutu (varsayılan 100) kadar eşzamanlı satış isteği ilk
+    /// bağlantısını tutup ikincisini beklerse havuz zaman aşımı 500 verir; sayım ucundaki havuz koruması burada yok.
+    /// Lisans başına birkaç masaüstüyle bu sınıra yaklaşılmaz; kabul edildi.
     /// </remarks>
     public async Task<SalesRequestContext> AcceptAsync(
         Guid licenseId, SalesEnvelope envelope, string? userAgent, string endpoint, CancellationToken ct)

@@ -332,7 +332,9 @@ public class LicensesWpfStockPullControllerTests : IClassFixture<ApiFactory>
                 foreach (var order in new[] { a, b, c }) Move(-1, StockMovementReason.Sale, order, past);
                 Move(1, StockMovementReason.CancelReturn, c, past);
 
-                // Aynı iade yazımı: A sağlam (+1), B telafisiz hasar (0 fire), C telafili hasar (−1 fire).
+                // Aynı iade yazımı: A sağlam (+1), B telafisiz hasar (0 fire), C telafili hasar (−1 fire). Satırlar
+                // elle eklenir; aynı CreatedAt, StockLedgerWriter'ın bir yazımdaki bütün satırlara tek `now` basmasının
+                // (G12, CreatedAt = now) aynasıdır; yazıcının kendisi burada koşmaz.
                 returnId = Move(1, StockMovementReason.Return, a, t0).Id;
                 zeroWasteId = Move(0, StockMovementReason.Waste, b, t0).Id;
                 wasteId = Move(-1, StockMovementReason.Waste, c, t0).Id;
