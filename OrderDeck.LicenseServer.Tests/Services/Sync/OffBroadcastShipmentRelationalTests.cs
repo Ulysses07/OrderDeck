@@ -159,6 +159,51 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// F2: masaüstünden eklenen yayın dışı satışın kaynağı o masaüstüdür (PC-B), ama Mod Off'ta onda da yerel kopyası
+    /// yoktur (akıştan inmiş satır silinir). <c>disable</c> planı yayın dışı oturumdaki satışı panel payı gibi sayar
+    /// (<see cref="Disable_SunucuKaynakliPayPcyiEzmez"/>'in kuralı): 500 TL masaüstü yayın dışı satışı ve 100 TL bilgisayar
+    /// satışı (yayının sahibi PC-A) aynı dosyadaysa dosyanın yeni kaynağı PC-A'dır. Yalnız masaüstü yayın dışı satışı olan
+    /// dosyanın sahibi bilinmez: PC-A'nın açtığı dosya PC-B'ye yeniden yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Disable_MasaustuYayinDisiSatisiPayAlmaz()
+    {
+        await AssertSqlServerAsync();
+        var (pcA, pcB) = (_kit.OwnerReplicaId, _kit.ReplicaId);
+        var product = await _kit.SeedProductAsync();
+        var broadcast = await _kit.SeedSessionAsync(Kit.Phase.Released);
+
+        var mixedCustomer = await SeedCustomerAsync(_kit);
+        var pcSale = await _kit.SeedOrderAsync(broadcast, o =>
+        {
+            o.CustomerId = mixedCustomer.ToString("N");
+            o.Price = 100m;
+        });
+        var mixedDesktopSale = Guid.NewGuid();
+        await SellFromDesktopAsync(_kit, mixedCustomer, Line(mixedDesktopSale, product, 500m));
+        (await _kit.OrderAsync(mixedDesktopSale)).OriginReplicaId.Should().Be(pcB,
+            "ön koşul: satışın kaynağı onu ekleyen masaüstü");
+        var mixed = await AddShipmentAsync(_kit, mixedCustomer, pcB, 600m, pcSale.Id, mixedDesktopSale);
+
+        var desktopCustomer = await SeedCustomerAsync(_kit);
+        var desktopSale = Guid.NewGuid();
+        await SellFromDesktopAsync(_kit, desktopCustomer, Line(desktopSale, product, 500m));
+        var desktopOnly = await AddShipmentAsync(_kit, desktopCustomer, pcA, 500m, desktopSale);
+        var desktopOnlyBefore = await _kit.ShipmentAsync(desktopOnly);
+
+        var (exit, output, error) = await DisableAsync(_kit.LicenseId, apply: true, accept: true);
+
+        exit.Should().Be(0, error);
+        output.Should().Contain("Sahibi yeniden yazılacak dosya: 1").And.Contain($"{mixed}: {pcB} → {pcA}");
+        output.Should().Contain("Bağlı siparişlerinin sahibi bilinmeyen, değişmeyecek: 1").And.Contain(desktopOnly.ToString());
+        (await _kit.ShipmentAsync(mixed)).OriginReplicaId.Should().Be(pcA,
+            "500 TL masaüstü yayın dışı payı 100 TL bilgisayar payının önüne geçmez");
+        (await _kit.ShipmentAsync(desktopOnly)).Should().BeEquivalentTo(desktopOnlyBefore,
+            o => o.Excluding(s => s.License),
+            "yalnız masaüstü yayın dışı satışı olan dosyanın sahibi bilinmez, o masaüstüne yeniden yazılmaz");
+    }
+
+    /// <summary>
     /// Banka koşucusunun kargo adımı yalnız panel satışını bağlarken dosyayı açar: kaynağı panelinki
     /// (<see cref="Guid.Empty"/>), <see cref="InvalidOperationException"/> yok, adım <c>Bound</c>.
     /// </summary>
@@ -359,6 +404,16 @@ public sealed class OffBroadcastShipmentRelationalTests : IAsyncLifetime
         return await service.ExecutePanelAsync(
             kit.LicenseId, Guid.NewGuid(), AddSaleCommandHandler.KindName,
             JsonSerializer.SerializeToElement(payload, WebJson), null, default);
+    }
+
+    /// <summary>Satışı masaüstü girişinden (<c>POST sales/commands</c>, yayın dışı alt sürümünü karşılayan istemci)
+    /// gönderir; kopya kitinki (PC-B).</summary>
+    private static async Task SellFromDesktopAsync(Kit kit, Guid customerId, params object[] items)
+    {
+        var payload = new { customerId = customerId.ToString("N"), items };
+        var response = await kit.SendAsync(
+            kit.Body(Guid.NewGuid(), AddSaleCommandHandler.KindName, payload, []), $"OrderDeck-WPF/{OffBroadcastMin}");
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }
 
     private static object Line(Guid newOrderId, Guid productId, decimal price) =>

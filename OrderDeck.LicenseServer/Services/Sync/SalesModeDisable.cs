@@ -128,11 +128,16 @@ public static class SalesModeDisable
     /// <summary>
     /// Verilen (Shipped olmayan) dosyaların planı: bağlı siparişleri ve lisansın kopya satırlarını okur. Dosyaları
     /// çağıran yükler — <c>--apply</c> izleyerek, aynı işlemde (sürüm jetonu).
+    ///
+    /// <para>Yayın dışı oturumdaki (<c>OffBroadcastDay</c> dolu) sipariş, masaüstünden eklenmiş olsa da (kaynağı o
+    /// masaüstü) sunucuda doğmuş sayılır (F2): Mod Off'ta hiçbir masaüstünde yerel kopyası yoktur, payı panelinkidir
+    /// (<see cref="SalesCommandService.PanelReplicaId"/>). Oturumun sahibi okunmaz (yayın dışı oturum sahipsiz doğar).</para>
     /// </summary>
     public static async Task<Plan> PlanAsync(
         LicenseDbContext db, Guid licenseId, IReadOnlyCollection<Shipment> shipments, CancellationToken ct)
     {
         var ids = shipments.Select(s => s.Id).ToList();
+        var panel = SalesCommandService.PanelReplicaId;
         var linked = ids.Count == 0
             ? []
             : await db.Orders.AsNoTracking()
@@ -140,8 +145,8 @@ public static class SalesModeDisable
                 .Select(o => new LinkedOrder(
                     o.Id,
                     o.ShipmentId!.Value,
-                    o.Session != null ? o.Session.OwnerReplicaId : null,
-                    o.OriginReplicaId,
+                    o.Session != null && o.Session.OffBroadcastDay == null ? o.Session.OwnerReplicaId : null,
+                    o.Session != null && o.Session.OffBroadcastDay != null ? panel : o.OriginReplicaId,
                     o.Price,
                     o.CancelledAt != null,
                     o.IsTentativeBackup))
