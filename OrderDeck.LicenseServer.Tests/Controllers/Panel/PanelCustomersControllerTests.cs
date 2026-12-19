@@ -990,4 +990,103 @@ public class PanelCustomersControllerTests : IClassFixture<ApiFactory>
         using var doc = System.Text.Json.JsonDocument.Parse(body);
         doc.RootElement.GetProperty("displayName").GetString().Should().Be("DetayTakmaAd");
     }
+
+    // ─── Tanıtıcı (handle; ortak sözleşme 2026-12-19) ─────────────────────────
+    //     YouTube kanal kimliği (UC…) saklanır ve username'de aynen döner; gösterilecek ad ayrı alandadır.
+
+    /// <summary>Üretilmiş YouTube kanal kimliği: <c>UC</c> + 22 karakter.</summary>
+    private static string NewChannelId() => "UC" + $"{Guid.NewGuid():N}"[..22];
+
+    private static string NewHandle() => $"@kanal{Guid.NewGuid():N}"[..18];
+
+    private const string HandleFormName = "Form Adi";
+
+    private sealed record HandleCase(string CustomerId, string Username, string ExpectedHandle);
+
+    /// <summary>
+    /// Altı müşteri, sırayla: (0) siparişsiz, kanal kimlikli, form adı dolu (görünen ad form adına düşer; tanıtıcı takma
+    /// ad); (1) siparişli, kanal kimlikli, asıl kaydı var (tanıtıcı asıl kaydın takma adı; sipariş satırınınki eski);
+    /// (2) siparişli, kanal kimlikli, asıl kaydı yok (sipariş satırının takma adı; platform büyük harfle yazılmış);
+    /// (3) siparişli, kanal kimlikli, hiçbir adı yok (son dört karakterli etiket); (4) başka platform (kullanıcı adı
+    /// aynen, görünen adı okunmaz); (5) YouTube ama kullanıcı adı kanal kimliği değil (zaten handle, aynen).
+    /// </summary>
+    private async Task<(HttpClient Client, List<HandleCase> Cases)> SeedHandleCasesAsync()
+    {
+        var (client, licenseId) = await SeedListAsync();
+        var now = DateTimeOffset.UtcNow;
+
+        var zeroId = Guid.NewGuid();
+        var (zeroChannel, zeroHandle) = (NewChannelId(), NewHandle());
+        await SeedProjectionAsync(licenseId, zeroId, HandleFormName, zeroChannel, "youtube", displayName: zeroHandle);
+
+        var canonicalId = Guid.NewGuid();
+        var (canonicalChannel, canonicalHandle) = (NewChannelId(), NewHandle());
+        await SeedProjectionAsync(licenseId, canonicalId, fullName: null, canonicalChannel, "youtube",
+            displayName: canonicalHandle);
+
+        var snapshotId = Guid.NewGuid().ToString("N");
+        var (snapshotChannel, snapshotHandle) = (NewChannelId(), NewHandle());
+        var bareId = Guid.NewGuid().ToString("N");
+        var bareChannel = NewChannelId();
+        var instagramId = Guid.NewGuid().ToString("N");
+        var instagramUsername = $"@alici{Guid.NewGuid():N}"[..16];
+        var plainId = Guid.NewGuid().ToString("N");
+        var plainUsername = $"@yt{Guid.NewGuid():N}"[..14];
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Orders.AddRange(
+                MakeListOrder(licenseId, canonicalId.ToString("N"), "youtube", canonicalChannel, NewHandle(), 10m, now.AddDays(-1)),
+                MakeListOrder(licenseId, snapshotId, "YouTube", snapshotChannel, snapshotHandle, 10m, now.AddDays(-2)),
+                MakeListOrder(licenseId, bareId, "youtube", bareChannel, null, 10m, now.AddDays(-3)),
+                MakeListOrder(licenseId, instagramId, "instagram", instagramUsername, "Gorunen Ad", 10m, now.AddDays(-4)),
+                MakeListOrder(licenseId, plainId, "youtube", plainUsername, HandleFormName, 10m, now.AddDays(-5)));
+            await db.SaveChangesAsync();
+        }
+
+        return (client, new List<HandleCase>
+        {
+            new(zeroId.ToString("N"), zeroChannel, zeroHandle),
+            new(canonicalId.ToString("N"), canonicalChannel, canonicalHandle),
+            new(snapshotId, snapshotChannel, snapshotHandle),
+            new(bareId, bareChannel, $"YouTube …{bareChannel[^4..]}"),
+            new(instagramId, instagramUsername, instagramUsername),
+            new(plainId, plainUsername, plainUsername),
+        });
+    }
+
+    [Fact]
+    public async Task List_handle_kanal_kimlikli_musteride_takma_ad_oburlerinde_kullanici_adi_username_aynen()
+    {
+        var (client, cases) = await SeedHandleCasesAsync();
+
+        using var doc = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync("/api/panel/customers"));
+
+        var customers = doc.RootElement.GetProperty("customers").EnumerateArray()
+            .ToDictionary(c => c.GetProperty("id").GetString()!);
+        customers.Should().HaveCount(cases.Count);
+        for (var i = 0; i < cases.Count; i++)
+        {
+            var customer = customers[cases[i].CustomerId];
+            customer.GetProperty("handle").GetString().Should().Be(cases[i].ExpectedHandle, "vaka {0}", i);
+            customer.GetProperty("username").GetString().Should().Be(cases[i].Username, "kullanıcı adı kimliktir (vaka {0})", i);
+        }
+        customers[cases[0].CustomerId].GetProperty("displayName").GetString().Should().Be(HandleFormName,
+            "görünen ad form adına düşer; panel handle'ı ondan türetemez");
+    }
+
+    [Fact]
+    public async Task Get_handle_kanal_kimlikli_musteride_takma_ad_oburlerinde_kullanici_adi_username_aynen()
+    {
+        var (client, cases) = await SeedHandleCasesAsync();
+
+        for (var i = 0; i < cases.Count; i++)
+        {
+            var resp = await client.GetAsync($"/api/panel/customers/{cases[i].CustomerId}");
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, "vaka {0}", i);
+            using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            doc.RootElement.GetProperty("handle").GetString().Should().Be(cases[i].ExpectedHandle, "vaka {0}", i);
+            doc.RootElement.GetProperty("username").GetString().Should().Be(cases[i].Username, "vaka {0}", i);
+        }
+    }
 }

@@ -47,6 +47,11 @@ public sealed class PanelShipmentsController : ControllerBase
     /// de boşsa null (panel kullanıcı adına, o da yoksa Id'ye düşer). Telefon,
     /// adres vb. kişisel alanlar verilmez.</param>
     /// <param name="CustomerPlatform">Asıl kaydın platformu (küçük harf).</param>
+    /// <param name="CustomerHandle">Gösterilecek tanıtıcı (<see cref="Domain.CustomerHandle.For"/>; ortak sözleşme
+    /// 2026-12-19), asıl kaydın platformu, kullanıcı adı, takma adı ve ad soyadıyla: kullanıcı adı, YouTube kanal
+    /// kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise takma ad (<c>@handle</c>; başına <c>@</c> eklenmez). Görünen ad form
+    /// adı olabildiği için panel handle'ı ondan türetemez. Kullanıcı adı yoksa (öbür üç ad alanı gibi) null. Sona
+    /// eklendi: eski panel görmezden gelir.</param>
     /// <param name="CustomerId">WPF müşteri kimliği; panelin müşteri detayına giden bağ. Sahipte ve
     /// <c>customers</c> bölümü açık elemanda dolar; bölüm kapalıysa (ya da erişim okunamadıysa) JSON'a hiç
     /// yazılmaz (Y12). Ad alanları her durumda aynı kalır.</param>
@@ -62,7 +67,8 @@ public sealed class PanelShipmentsController : ControllerBase
         DateTimeOffset UpdatedAt,
         string? CustomerUsername,
         string? CustomerDisplayName,
-        string? CustomerPlatform);
+        string? CustomerPlatform,
+        string? CustomerHandle);
 
     /// <summary>
     /// GET /api/panel/shipments?status=held&amp;customerId=...&amp;take=50.
@@ -103,7 +109,7 @@ public sealed class PanelShipmentsController : ControllerBase
                 s.Status.ToString().ToLowerInvariant(),
                 s.CumulativeAmount,
                 s.CreatedAt, s.HeldAt, s.ShippedAt, s.UpdatedAt,
-                null, null, null))
+                null, null, null, null))
             .ToListAsync(ct);
 
         // Müşteri adları sayfa kesildikten SONRA, toplu (satır başına sorgu
@@ -148,7 +154,9 @@ public sealed class PanelShipmentsController : ControllerBase
     /// Satıra müşterinin adını ekler. Id asıl kayda çözülmüştür (birleştirmeden
     /// sonra eski bir bilgisayar dosyayı kopyanın Id'siyle göndermiş olabilir;
     /// kopyanın kişisel alanları boştur). Görünen ad müşteri detayıyla aynı
-    /// kuraldan gelir (<see cref="PanelCustomersController.ResolveDisplayName"/>).
+    /// kuraldan gelir (<see cref="PanelCustomersController.ResolveDisplayName"/>);
+    /// tanıtıcı (<c>customerHandle</c>) asıl kaydın ham alanlarından, satırlar
+    /// okunduktan sonra bellekte (<see cref="Domain.CustomerHandle.For"/>).
     /// Asıl kayıt yoksa, başka lisansınsa ya da KVKK ile silinmişse satır adsız
     /// kalır. Satırın <c>CustomerId</c>'si değişmez.
     /// </summary>
@@ -168,6 +176,9 @@ public sealed class PanelShipmentsController : ControllerBase
             CustomerDisplayName = NullIfBlank(
                 PanelCustomersController.ResolveDisplayName(customer.FullName, customer.DisplayName)),
             CustomerPlatform = NullIfBlank(customer.Platform),
+            CustomerHandle = string.IsNullOrWhiteSpace(customer.Username)
+                ? null
+                : Domain.CustomerHandle.For(customer.Platform, customer.Username, customer.DisplayName, customer.FullName),
         };
     }
 

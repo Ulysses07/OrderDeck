@@ -124,6 +124,54 @@ public class PanelOrdersControllerTests : IClassFixture<ApiFactory>
         body.Should().Contain(o => o.IsShippingFee);
     }
 
+    /// <summary>
+    /// Üç sipariş satırı da (görünümsüz, <c>view=orders</c>, <c>view=reports</c>) gösterilecek tanıtıcıyı verir
+    /// (<c>handle</c>; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı siparişte takma ad
+    /// (<c>@</c> eklenmez), takma adı boşsa <c>YouTube …XXXX</c>; başka platformda kullanıcı adının kendisi.
+    /// <c>username</c> saklanan kimlik olarak aynen kalır. Sipariş görünümü platform taşımaz: panel kuralı kendisi
+    /// uygulayamaz, tanıtıcı sunucudan gelir.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("?view=orders")]
+    [InlineData("?view=reports")]
+    public async Task ListOrdersBySession_handle_kanal_kimlikli_sipariste_takma_ad_oburlerinde_kullanici_adi(string view)
+    {
+        var (client, licenseId, sessionId) = await SeedAsync();
+        var channelId = "UC" + $"{Guid.NewGuid():N}"[..22];
+        var bareChannelId = "UC" + $"{Guid.NewGuid():N}"[..22];
+        var handle = $"@kanal{Guid.NewGuid():N}"[..18];
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Orders.AddRange(
+                new Order { Id = Guid.NewGuid(), LicenseId = licenseId, SessionId = sessionId,
+                    CustomerId = Guid.NewGuid().ToString("N"), Platform = "youtube", Username = channelId, DisplayName = handle,
+                    MessageText = "kanal takma adli", Price = 10m, AddedAt = now.AddMinutes(-20), UpdatedAt = now },
+                new Order { Id = Guid.NewGuid(), LicenseId = licenseId, SessionId = sessionId,
+                    CustomerId = Guid.NewGuid().ToString("N"), Platform = "YouTube", Username = bareChannelId, DisplayName = null,
+                    MessageText = "kanal adsiz", Price = 10m, AddedAt = now.AddMinutes(-19), UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+
+        var resp = await client.GetAsync($"/api/panel/sessions/{sessionId}/orders{view}");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var rows = doc.RootElement.EnumerateArray()
+            .ToDictionary(r => r.GetProperty("messageText").GetString()!);
+        rows.Should().HaveCount(6);
+        (string? Handle, string? Username) Of(string text) =>
+            (rows[text].GetProperty("handle").GetString(), rows[text].GetProperty("username").GetString());
+        Of("kanal takma adli").Should().Be((handle, channelId));
+        Of("kanal adsiz").Should().Be(($"YouTube …{bareChannelId[^4..]}", bareChannelId));
+        Of("ürün 1").Should().Be(("@a", "@a"));
+        Of("ürün 2").Should().Be(("@b", "@b"));
+        rows["kanal takma adli"].TryGetProperty("platform", out _).Should().Be(view != "?view=orders",
+            "sipariş görünümü platform taşımaz; öbür ikisi taşır");
+    }
+
     [Fact]
     public async Task ListOrdersBySession_returns_404_for_unknown_session()
     {

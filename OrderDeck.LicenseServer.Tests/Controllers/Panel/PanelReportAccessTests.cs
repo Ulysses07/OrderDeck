@@ -33,10 +33,11 @@ public sealed class PanelReportAccessTests(SqlServerContainerFixture sql)
     /// <summary>Sipariş görünümü ve görünümsüz istek: rapor alanları, platform ve yayın dışı günü (D14; yayında null).</summary>
     private static readonly string[] OrderSessionFields = [.. ReportSessionFields, "platforms", "offBroadcastDay"];
 
+    /// <summary><c>handle</c>: gösterilecek tanıtıcı (ortak sözleşme 2026-12-19), üç sipariş satırında da sonda.</summary>
     private static readonly string[] CommonOrderFields =
     [
         "addedAt", "displayName", "username", "code", "messageText", "price", "cancelledAt", "isShippingFee",
-        "isTentativeBackup", "printedAt",
+        "isTentativeBackup", "printedAt", "handle",
     ];
 
     private static readonly string[] ReportOrderFields = [.. CommonOrderFields, "platform"];
@@ -49,7 +50,7 @@ public sealed class PanelReportAccessTests(SqlServerContainerFixture sql)
     [
         "id", "sessionId", "customerId", "platform", "username", "displayName", "messageText", "code", "price",
         "addedAt", "printedAt", "cancelledAt", "cancelReason", "isShippingFee", "isBackupPromoted",
-        "isTentativeBackup",
+        "isTentativeBackup", "handle",
     ];
 
     private sealed record Member(Guid Id, HttpClient Client);
