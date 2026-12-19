@@ -302,7 +302,8 @@ public class ChatPanelLayoutTests
 
     /// <summary>
     /// Uzun ad KESİLMEZ: tek satırda, tamamı görünür. Yer mesajdan alınır: o satırın mesajı daha sağdan başlar
-    /// (sığmazsa zaten alt satıra iner). Rozet adın hemen ardındadır. Ham ad eskisi gibi ipucunda durur.
+    /// (sığmazsa zaten alt satıra iner). Rozet adın hemen ardındadır. İpucu görünen adın kendisidir: ham kullanıcı
+    /// adı (YouTube'da kanal kimliği) ipucunda da gösterilmez.
     /// </summary>
     [Fact]
     public void Uzun_ad_kesilmez_yeri_mesajdan_alinir() => OnSta(() =>
@@ -325,7 +326,8 @@ public class ChatPanelLayoutTests
         Left(message, panel).Should().BeGreaterThan(MessageX(panel, shortRow), "yer mesajdan alınır: bu satırın mesajı daha sağdan başlar");
         message.ActualWidth.Should().BeGreaterThan(0, "mesaj görünür kalır");
         Right(message, panel).Should().BeLessThanOrEqualTo(Right(RowContent(message), panel) + 0.01, "mesaj satırın dışına taşmaz");
-        name.ToolTip.Should().Be(longRow.Username);
+        name.ToolTip.Should().Be(longRow.Display);
+        name.ToolTip.Should().NotBe(longRow.Username, "ipucu kimliği değil görünen adı taşır");
     });
 
     /// <summary>

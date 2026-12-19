@@ -164,9 +164,25 @@ public class MainShellViewModelBackupTests
         backups[0].IsTentativeBackup.Should().BeTrue();
     }
 
-    private static ChatMessageViewModel NamelessChat(string platform, string username) => new(
-        new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, username, DisplayName: null, null,
-            "ben de", 1000, Array.Empty<string>()), isSenderBlacklisted: false);
+    private static ChatMessageViewModel Chat(string platform, string username, string? displayName) => new(
+        new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, username, displayName, null,
+            $"ben de {Guid.NewGuid():N}", 1000, Array.Empty<string>()), isSenderBlacklisted: false);
+
+    private static ChatMessageViewModel NamelessChat(string platform, string username) => Chat(platform, username, null);
+
+    [Fact]
+    public void Backup_mode_banner_names_a_youtube_label_by_its_handle_not_the_channel_id()
+    {
+        using var h = MainShellTestHarness.Build();
+        var channelId = "UC" + new string('x', 18) + "Zq_7";
+        h.Vm.ActivePriceText = "199";
+        h.Vm.AddChatToQueueAsync(Chat("youtube", channelId, "@ornekkanal")).GetAwaiter().GetResult();
+        var label = h.Vm.PrintQueue[0];
+
+        h.Vm.BeginAddBackupCommand.Execute(label);
+
+        h.Vm.BackupModeBanner.Should().Contain("'@ornekkanal'").And.NotContain(channelId);
+    }
 
     [Fact]
     public void Backup_of_a_nameless_youtube_sender_never_stores_the_channel_id_as_display_name()

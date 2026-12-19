@@ -44,4 +44,13 @@ public static class CustomerIdentityText
                             && string.IsNullOrWhiteSpace(customer.DisplayName);
         return handleUnknown ? handle : "@" + handle;
     }
+
+    /// <summary>
+    /// Sunucunun gönderdiği gösterim adı için savunma (banka DTO'larının <c>username</c> alanı). Ortak sözleşmeye
+    /// göre sunucu bu alana handle'ı yazar; eski sunucu ham kullanıcı adını gönderir ve YouTube'da bu kanal
+    /// kimliğidir. Kalıba uyan değer gelirse kimlik yerine yer tutucu (<c>YouTube …XXXX</c>) döner; öbür her değer
+    /// aynen. Null (silinmiş müşteri) null kalır: o davranış çağıranındır.
+    /// </summary>
+    public static string? ServerHandle(string? platform, string? username)
+        => username is null ? null : CustomerIdentity.HandleOf(platform, username, displayName: null);
 }

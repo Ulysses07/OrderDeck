@@ -1260,7 +1260,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     public string? BackupModeBanner => BackupTargetLabel is null
         ? null
-        : $"Yedek modu: '{BackupTargetLabel.Username}' etiketi için chat'ten birini seç (ESC iptal)";
+        : $"Yedek modu: '{BackupTargetLabel.Display}' etiketi için chat'ten birini seç (ESC iptal)";
 
     partial void OnBackupTargetLabelChanged(LabelViewModel? value)
     {
@@ -3098,19 +3098,21 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private async Task AddChatSenderToBlacklistAsync(ChatMessageViewModel? msg)
     {
         if (msg is null) return;
-        await BlacklistPrefilledAsync(msg.Platform, msg.Username);
+        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Display);
     }
 
     [RelayCommand(CanExecute = nameof(CanWrite))]
     private async Task AddQueueRowToBlacklistAsync(LabelViewModel? row)
     {
         if (row is null) return;
-        await BlacklistPrefilledAsync(row.Label.Platform, row.Username);
+        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Display);
     }
 
     /// <summary>Kimliği hazır gelen (sohbet/kuyruk satırı) kara liste akışı:
     /// sebep çekmecede sorulur, onaylanırsa kayıt işaretlenir.</summary>
-    private async Task BlacklistPrefilledAsync(string platform, string username)
+    /// <param name="shownName">Çekmecenin salt okunur kutusunda görünen ad (satırdaki ad). Kimlik
+    /// <paramref name="username"/>'dir ve kutudan okunmaz: YouTube'da kanal kimliği ekrana basılmaz.</param>
+    private async Task BlacklistPrefilledAsync(string platform, string username, string shownName)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
@@ -3118,7 +3120,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var ok = await _drawers.ShowAsync("Kara Listeye Al",
             d => view = Views.Drawers.AddToBlacklistDrawer.Create(
                 d, Views.Drawers.AddToBlacklistDrawer.DrawerMode.Prefilled,
-                platform, username));
+                platform, username, shownName));
         if (!ok) return;
 
         _customers.EnsureBlacklistedManual(platform, username, view!.ReasonText);

@@ -558,7 +558,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
                 if (parent is null) continue;
 
                 await ShowDrawerAsync(
-                    $"'{parent.Username}' yedekleri ({backups.Count})",
+                    $"'{CustomerIdentity.NameOf(parent.Platform, parent.Username, parent.DisplayName)}' yedekleri ({backups.Count})",
                     d => Views.Drawers.BackupTransferDrawer.Create(
                         d, _labelService, parent, backups, BackupConfirmed, _editor));
             }

@@ -229,6 +229,28 @@ public class PeriodReportBuilderTests
     }
 
     [Fact]
+    public void Accounts_show_the_handle_of_a_youtube_channel_id_never_the_id()
+    {
+        var channelId = ChannelId("Zq_7");
+
+        var person = PeriodReportBuilder.Build(new[]
+        {
+            Row("c1", "instagram", "ornek.hesap", groupId: "g1"),
+            Row("c2", "youtube", channelId, groupId: "g1", displayName: "@ornekkanal"),
+        })[0];
+        var named = PeriodReportBuilder.Build(new[] { Row("c3", "youtube", channelId, fullName: "Örnek Müşteri") })[0];
+        var bare = PeriodReportBuilder.Build(new[] { Row("c4", "youtube", channelId) })[0];
+        // Formdan açılan YouTube satırı: kullanıcı adı zaten handle, görünen ad Ad Soyad.
+        var form = PeriodReportBuilder.Build(new[] { Row("c5", "youtube", "ornekkanal", displayName: "Örnek Müşteri") })[0];
+
+        person.Accounts.Should().Be("instagram/ornek.hesap, youtube/@ornekkanal");
+        named.Accounts.Should().Be("youtube/Örnek Müşteri");
+        bare.Accounts.Should().Be("youtube/YouTube …Zq_7");
+        form.Accounts.Should().Be("youtube/ornekkanal");
+        new[] { person, named, bare }.Should().OnlyContain(p => !p.Accounts.Contains(channelId));
+    }
+
+    [Fact]
     public void People_are_ordered_by_total_amount_descending()
     {
         var result = PeriodReportBuilder.Build(new[]

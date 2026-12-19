@@ -179,8 +179,10 @@ public static class PeriodReportBuilder
         var pick = PickerFor(g);
         var fullName = pick(r => r.FullName);
 
+        // "Platform/handle": hesap sütunu yalnız gösterimdir (kişi anahtarı GroupId/CustomerId'dir).
+        // YouTube kanal kimliği yerine handle yazılır (CustomerIdentity.HandleOf).
         var accounts = g
-            .Select(r => $"{r.Platform}/{r.Username}")
+            .Select(r => $"{r.Platform}/{CustomerIdentity.HandleOf(r.Platform, r.Username, r.DisplayName, r.FullName)}")
             .Distinct(StringComparer.Ordinal)
             .OrderBy(s => s, StringComparer.Ordinal);
 

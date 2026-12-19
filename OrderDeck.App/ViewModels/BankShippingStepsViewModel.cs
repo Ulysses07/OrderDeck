@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Licensing.Api.Models;
 
@@ -198,7 +199,8 @@ public sealed partial class BankShippingStepsViewModel(
         {
             get
             {
-                var username = Step.Customer.Username;
+                // Sunucunun gösterim alanı (handle); eski sunucunun yolladığı YouTube kanal kimliği basılmaz.
+                var username = CustomerIdentityText.ServerHandle(Step.Customer.Platform, Step.Customer.Username);
                 var platform = Step.Customer.Platform;
                 if (string.IsNullOrWhiteSpace(username)) username = "Müşteri adı yok";
                 return string.IsNullOrWhiteSpace(platform) ? username : $"{username} · {platform}";
