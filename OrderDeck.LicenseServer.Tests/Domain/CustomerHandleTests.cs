@@ -151,6 +151,38 @@ public sealed class CustomerHandleTests
         CustomerHandle.For(YouTube, channelId, displayName).Should().Be(handle, "Ad Soyad verilmeyince de aynı etiket");
     }
 
+    /// <summary>Sözleşmenin eki: görünen adın kendisi kanal kimliği kalıbındaysa BOŞ sayılır ve sonraki basamağa düşülür (Ad
+    /// Soyad, o da yoksa <c>YouTube …XXXX</c>); kimlik bu yoldan da basılmaz. Görünen ad kullanıcı adının aynısı da olabilir,
+    /// başka bir kanal kimliği de; kenar boşluğu fark etmez. Kalıba uymayan (ör. küçük harfle başlayan) görünen ad aynen döner.</summary>
+    [Fact]
+    public void Kanal_kimliginde_gorunen_ad_da_kimlik_bicimindeyse_bos_sayilir_sonraki_basamaga_dusulur()
+    {
+        var channelId = NewChannelId();
+        var fullName = $"Alici {Letters(8)}";
+
+        foreach (var displayName in new[] { channelId, NewChannelId(), $" {channelId} " })
+        {
+            CustomerHandle.For(YouTube, channelId, displayName, fullName).Should().Be(fullName, "Ad Soyad varsa o");
+            var placeholder = CustomerHandle.For(YouTube, channelId, displayName);
+            placeholder.Should().Be($"YouTube …{channelId[^4..]}", "Ad Soyad yoksa yer tutucu");
+            placeholder.Should().NotContain(displayName.Trim(), "kimlik görünen ad yolundan da basılmaz");
+        }
+
+        var nearMiss = "uc" + channelId[2..];
+        CustomerHandle.For(YouTube, channelId, nearMiss, fullName).Should().Be(nearMiss, "kalıba uymayan görünen ad aynen");
+    }
+
+    /// <summary>Öbür platformda <c>UC…</c> biçimli görünen ad hiçbir şeyi değiştirmez: kural zaten kullanıcı adını aynen döndürür.</summary>
+    [Theory]
+    [InlineData("instagram")]
+    [InlineData("tiktok")]
+    public void Baska_platformda_kimlik_bicimli_gorunen_ad_kullanici_adini_degistirmez(string platform)
+    {
+        var username = $"alici_{Letters(10)}";
+
+        CustomerHandle.For(platform, username, NewChannelId(), $"Alici {Letters(8)}").Should().Be(username);
+    }
+
     [Fact]
     public void Kullanici_adi_null_ise_kural_cagrilmaz()
     {

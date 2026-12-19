@@ -32,15 +32,22 @@ public static class CustomerHandle
     /// </summary>
     public static bool IsYouTubeChannelId(string? platform, string? username)
     {
-        if (username is null || username.Length != ChannelIdLength) return false;
-        if (username[0] != 'U' || username[1] != 'C') return false;
-        for (var i = 2; i < username.Length; i++)
-        {
-            var c = username[i];
-            if (!(char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-')) return false;
-        }
+        if (!MatchesChannelIdPattern(username)) return false;
         var trimmed = platform?.Trim();
         return string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "youtube", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Değer <c>^UC[A-Za-z0-9_-]{22}$</c> kalıbına birebir uyuyor mu (platforma bakmadan).</summary>
+    private static bool MatchesChannelIdPattern(string? value)
+    {
+        if (value is null || value.Length != ChannelIdLength) return false;
+        if (value[0] != 'U' || value[1] != 'C') return false;
+        for (var i = 2; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-')) return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -50,8 +57,9 @@ public static class CustomerHandle
     ///   kanal kimliğiyle kayıtlı olmayan YouTube satırları (orada kullanıcı adı zaten handle'dır, görünen ad Ad Soyad
     ///   olabilir).</item>
     ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (yalnız boşluk boş sayılır) görünen ad aynen: başındaki <c>@</c>
-    ///   korunur, eklenmez, silinmez.</item>
-    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad.</item>
+    ///   korunur, eklenmez, silinmez. Görünen adın kendisi kanal kimliği kalıbındaysa (kırpılmış hâliyle) BOŞ sayılır ve sonraki
+    ///   basamağa düşülür (sözleşmenin eki): kimlik bu yoldan da basılmaz.</item>
+    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad (Ad Soyad'da kalıp denetimi yoktur).</item>
     ///   <item>Hiçbiri yoksa <c>YouTube …XXXX</c> (kanal kimliğinin son dört karakteri). Kanal kimliğinin tamamı hiçbir zaman
     ///   ana metin olarak basılmaz.</item>
     /// </list>
@@ -64,7 +72,7 @@ public static class CustomerHandle
     {
         ArgumentNullException.ThrowIfNull(username);
         if (!IsYouTubeChannelId(platform, username)) return username;
-        if (!string.IsNullOrWhiteSpace(displayName)) return displayName;
+        if (!string.IsNullOrWhiteSpace(displayName) && !MatchesChannelIdPattern(displayName.Trim())) return displayName;
         if (!string.IsNullOrWhiteSpace(fullName)) return fullName;
         return FallbackPrefix + username[^FallbackTailLength..];
     }
