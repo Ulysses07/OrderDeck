@@ -17,6 +17,11 @@ public static class ShippedCancelNotice
     /// değilse null. Mod On'da komut yanıtı etiketleri ve bağlı dosyalarını aynaya yazmıştır; yerel ayna gerideyse
     /// yenilenen dosya böyle denetlenir. Seçimde kaç kargolanmış satır olursa olsun metin bir kez döner; uygulanamayan
     /// etiket uyarı üretmez. Yalnız okur: yerel stok, bekleyen düşüm ve stok bildirimi değişmez.
+    ///
+    /// <para><b>Sınır:</b> çevrimdışı iptalde yalnız bekleyen komuta giren etiket (<see cref="SalesEditResult.PendingLabelIds"/>)
+    /// komut yanıtı olmadan, o anki aynayla bir kez denetlenir. Ayna geride kaldıysa (dosya sunucuda kargolanmış, akış
+    /// inmemiş) uyarı çıkmaz ve bekleyen komut sonradan gönderildiğinde de gösterilmez. Sunucunun stok kararı bundan
+    /// etkilenmez (G14); fiziksel dönüş yine İade geldi ekranında işlenir.</para>
     /// </summary>
     public static string? For(LabelRepository labels, SalesEditResult result)
     {
