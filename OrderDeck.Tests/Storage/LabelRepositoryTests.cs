@@ -66,6 +66,81 @@ public class LabelRepositoryTests
             new[] { "yerel-kalinti" }, "uzak oturumun etiketi de aktif oturumunki de kalıntı değil");
     }
 
+    // Plan 2026-12-18 W03: "Basılmamış yayın dışı etiketler" listesi ve sayacı. Günlük yayın dışı oturum sunucuda doğar
+    // ve akışla iner (Origin = 'remote', Authority = 'server', OffBroadcastDay dolu). Etiketler oturum yerelken yazılır,
+    // sonra oturum SQL ile sunucu otoritesine çevrilir: sunucu oturumuna yerel yazımı tetikleyici reddeder.
+    [Fact]
+    public void BasilmamisYayinDisi_BekleyenKomutOrtusuHaric()
+    {
+        var (db, repo, sid, cid) = Fx();
+        using var _ = db;
+        var sessions = new SessionRepository(db);
+        sessions.Insert(new StreamSession("gun-19", "Yayın dışı satışlar — 19.12", 1_000, 2_000,
+            System.Array.Empty<string>(), null));
+        sessions.Insert(new StreamSession("gun-18", "Yayın dışı satışlar — 18.12", 500, 1_000,
+            System.Array.Empty<string>(), null));
+        sessions.Insert(new StreamSession("uzak-yayin", null, 300, 400, new[] { "instagram" }, null));
+
+        // Gün sırası AddedAt sırasından önce gelir: 18.12'nin satırı 19.12'ninkilerden geç eklenmiş görünse de önde.
+        repo.Insert(MakeLabel("g18-a", "gun-18", cid) with { AddedAt = 900 });
+        repo.Insert(MakeLabel("g19-b", "gun-19", cid) with { AddedAt = 400 });
+        repo.Insert(MakeLabel("g19-a", "gun-19", cid) with { AddedAt = 300 });
+        repo.Insert(MakeLabel("g19-basili", "gun-19", cid, printedAt: 350) with { AddedAt = 310 });
+        repo.Insert(MakeLabel("g19-iptal", "gun-19", cid) with { AddedAt = 320 });
+        repo.Insert(MakeLabel("g19-yedek", "gun-19", cid) with
+        {
+            AddedAt = 330, ParentLabelId = "g19-a", IsTentativeBackup = true
+        });
+        repo.Insert(MakeLabel("g19-ortulu", "gun-19", cid) with { AddedAt = 340 });
+        repo.Insert(MakeLabel("yayin", sid, cid) with { AddedAt = 200 });
+        repo.Insert(MakeLabel("uzak-yayin-satiri", "uzak-yayin", cid) with { AddedAt = 350 });
+        repo.MarkCancelled(new[] { "g19-iptal" }, cancelledAt: 360, reason: "test");
+        using (var c = db.Open())
+        {
+            Dapper.SqlMapper.Execute(c,
+                @"UPDATE StreamSession SET Origin = 'remote', Authority = 'server', ReleasedAt = StartedAt,
+                         OffBroadcastDay = CASE Id WHEN 'gun-18' THEN '2026-12-18' ELSE '2026-12-19' END
+                  WHERE Id IN ('gun-18', 'gun-19')");
+            Dapper.SqlMapper.Execute(c,
+                "UPDATE StreamSession SET Origin = 'remote', Authority = 'server' WHERE Id = 'uzak-yayin'");
+        }
+
+        repo.GetUnprintedOffBroadcast().Select(l => l.Id).Should().Equal(
+            new[] { "g18-a", "g19-a", "g19-ortulu", "g19-b" }, "örtü henüz yok");
+
+        using (var c = db.Open())
+            Dapper.SqlMapper.Execute(c, "UPDATE SalesSyncState SET Mode = 1 WHERE Id = 1");
+        new PendingSalesCommandRepository(db).Enqueue(System.Guid.NewGuid().ToString("N"),
+            PendingSalesCommandKinds.MarkPrinted, "{}", new[] { "g19-ortulu" }, createdAt: 700).Should().BeTrue();
+
+        var list = repo.GetUnprintedOffBroadcast();
+        list.Select(l => l.Id).Should().Equal(new[] { "g18-a", "g19-a", "g19-b" },
+            "basılmış, iptalli, geçici yedek, yayın oturumundaki ve bekleyen komutun örttüğü satır listede yok");
+        repo.CountUnprintedOffBroadcast().Should().Be(list.Count, "sayaç listeyle aynı kuralı sayar");
+    }
+
+    // W03 incelemesi: tek add-sale komutunun satırları sunucunun aynı anını taşır (AddedAt eşit). Eşitlikte sıra
+    // tanımsız kalsaydı liste her yeniden okumada satırların yerini değiştirebilirdi; kimlik sırası her okumada ve her
+    // bilgisayarda aynıdır (kimlikler sunucudan iner).
+    [Fact]
+    public void BasilmamisYayinDisi_AyniAnEklenenler_KimlikSirasiyla()
+    {
+        var (db, repo, _, cid) = Fx();
+        using var conn = db;
+        new SessionRepository(db).Insert(new StreamSession("gun-19", "Yayın dışı satışlar — 19.12", 1_000, 2_000,
+            System.Array.Empty<string>(), null));
+        foreach (var id in new[] { "g19-c", "g19-a", "g19-b" })
+            repo.Insert(MakeLabel(id, "gun-19", cid) with { AddedAt = 300 });
+        using (var c = db.Open())
+            Dapper.SqlMapper.Execute(c,
+                @"UPDATE StreamSession SET Origin = 'remote', Authority = 'server', ReleasedAt = StartedAt,
+                         OffBroadcastDay = '2026-12-19'
+                  WHERE Id = 'gun-19'");
+
+        repo.GetUnprintedOffBroadcast().Select(l => l.Id).Should().Equal(
+            new[] { "g19-a", "g19-b", "g19-c" }, "aynı gün ve aynı AddedAt'te kimlik sırası (eklenme sırası değil)");
+    }
+
     // N07: Delete_removes_label_from_unprinted testi kaldırıldı — LabelRepository.Delete
     // kasıtlı olarak silindi (fiziksel DELETE mezar taşını yok eder, bkz. LabelRepository).
 

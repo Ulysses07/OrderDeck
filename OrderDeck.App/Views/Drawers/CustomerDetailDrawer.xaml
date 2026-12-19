@@ -303,6 +303,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
@@ -311,10 +312,21 @@
                     <TextBlock Grid.Row="0" Text="{Binding LabelsSectionTitle}"
                                Style="{StaticResource OD.Text.Micro}"/>
 
+                    <!-- Yayın dışı satış (plan 2026-12-18 W06): mod Off'ta hiç görünmez; sunucu
+                         henüz açmadıysa ya da kullanılamıyorsa pasif, sebep araç ipucunda.
+                         Masaüstü kartında iade düğmesi yok (iade yalnız panelde). -->
+                    <Button Grid.Row="1" Content="Ürün ekle"
+                            Style="{StaticResource OD.Button.Secondary}"
+                            Margin="{StaticResource OD.Pad.Top3}"
+                            ToolTip="{Binding AddOffBroadcastSaleBlockedReason}"
+                            ToolTipService.ShowOnDisabled="True"
+                            Command="{Binding AddOffBroadcastSaleCommand}"
+                            Visibility="{Binding IsAddOffBroadcastSaleVisible, Converter={StaticResource BoolToVisibleConverter}}"/>
+
                     <!-- Başka bilgisayarın devredilmiş yayınındaki etiket çevrimdışıyken
                          düzenlenemez: düğme pasif, sebep araç ipucunda (spec 2026-10-13
                          §5.7) — pasif düğmede de görünsün. -->
-                    <Grid Grid.Row="1" Margin="{StaticResource OD.Pad.Top3}">
+                    <Grid Grid.Row="2" Margin="{StaticResource OD.Pad.Top3}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="*"/>
@@ -335,7 +347,7 @@
 
                     <!-- Son işlemin satır içi sonucu: uygulanamayan etiketler ve sebebi
                          (ör. "Bu yayın PC-A'da canlı"). Pop-up yok; seçim değişince kalkar. -->
-                    <TextBlock Grid.Row="2"
+                    <TextBlock Grid.Row="3"
                                Text="{Binding LabelsMessage}"
                                Style="{StaticResource OD.Text.Hint}"
                                Foreground="{StaticResource OD.Brush.Text}"
@@ -343,7 +355,7 @@
                                TextWrapping="Wrap"
                                Visibility="{Binding LabelsMessage, Converter={StaticResource NullToCollapsedConverter}}"/>
 
-                    <Grid Grid.Row="3" Margin="{StaticResource OD.Pad.Top3}">
+                    <Grid Grid.Row="4" Margin="{StaticResource OD.Pad.Top3}">
                         <ListBox x:Name="LabelsList"
                                  Style="{StaticResource CardList}"
                                  ItemContainerStyle="{StaticResource CardItem}"

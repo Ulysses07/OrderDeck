@@ -428,6 +428,58 @@ public sealed class LicensesSalesControllerTests
             .StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
+    /// <summary>
+    /// <c>offBroadcastReady</c> (plan 2026-12-18 D15): masaüstü "Ürün ekle"yi sunucunun açılış kapısıyla
+    /// (<see cref="OrderDeck.LicenseServer.Services.Sync.OffBroadcastGate"/>) açar — mod On, açılış damgası dolu ve
+    /// <c>OffBroadcast:MinClientVersion</c> ayrıştırılabilir. Biri eksikse false; damga kalsa da mod Off kapıyı kapatır.
+    /// </summary>
+    [Fact]
+    public async Task State_HazirBilgisi()
+    {
+        using var factory = new OffBroadcastConfiguredApiFactory();
+        var (client, licenseId) = await SetupAsync(factory);
+        var stamp = DateTimeOffset.UtcNow.AddDays(-1);
+
+        (await StateAsync(client, licenseId)).OffBroadcastReady.Should().BeFalse("mod Off, damga boş");
+
+        await SetOffBroadcastAsync(factory, licenseId, SalesSyncMode.On, enabledAt: null);
+        (await StateAsync(client, licenseId)).OffBroadcastReady.Should().BeFalse("damga boş");
+
+        await SetOffBroadcastAsync(factory, licenseId, SalesSyncMode.On, stamp);
+        var ready = await StateAsync(client, licenseId);
+        ready.Mode.Should().Be(1);
+        ready.OffBroadcastReady.Should().BeTrue("mod On, damga dolu, alt sürüm ayrıştırılabilir");
+
+        await SetOffBroadcastAsync(factory, licenseId, SalesSyncMode.Off, stamp);
+        (await StateAsync(client, licenseId)).OffBroadcastReady.Should().BeFalse("mod Off: damga kalsa da kapı kapalı");
+
+        // OffBroadcast:MinClientVersion tanımsız fabrika: damga ve mod tamam olsa da kapı kapalı.
+        var (other, otherLicense) = await SetupAsync(_configured);
+        await SetOffBroadcastAsync(_configured, otherLicense, SalesSyncMode.On, stamp);
+        (await StateAsync(other, otherLicense)).OffBroadcastReady.Should().BeFalse("alt sürüm tanımsız");
+    }
+
+    /// <summary><see cref="ApiFactory"/> + satış senkronunun ve yayın dışı satışın alt sürümleri tanımlı.</summary>
+    private sealed class OffBroadcastConfiguredApiFactory : ApiFactory
+    {
+        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
+        {
+            ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            ["OffBroadcast:MinClientVersion"] = "0.9.20",
+        };
+    }
+
+    private static async Task SetOffBroadcastAsync(
+        ApiFactory factory, Guid licenseId, SalesSyncMode mode, DateTimeOffset? enabledAt)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var license = await db.Licenses.SingleAsync(l => l.Id == licenseId);
+        license.SalesSyncMode = mode;
+        license.OffBroadcastSalesEnabledAt = enabledAt;
+        await db.SaveChangesAsync();
+    }
+
     /// <summary>Alt sürüm tanımlıyken eski makine: son 14 günde görülmüş, devre dışı olmayan ve sürümü bilinmeyen ya
     /// da alt sınırın altındaki etkinleştirme.</summary>
     [Fact]
@@ -531,9 +583,11 @@ public sealed class LicensesSalesControllerTests
         raw.StatusCode.Should().Be(HttpStatusCode.OK);
         using (var doc = System.Text.Json.JsonDocument.Parse(await raw.Content.ReadAsStringAsync()))
         {
-            var last = doc.RootElement.EnumerateObject().Last();
-            (last.Name, last.Value.ValueKind).Should().Be(("bank", System.Text.Json.JsonValueKind.Null),
-                "alan sona eklenir; bağlantısız ve Since'siz lisansta null");
+            // Eklemeli alanlar sonda: önce bank, ardından yayın dışı hazır bilgisi (plan 2026-12-18 D15).
+            doc.RootElement.EnumerateObject().Select(p => p.Name).TakeLast(2).Should()
+                .Equal(["bank", "offBroadcastReady"], "alanlar sona eklenir");
+            doc.RootElement.GetProperty("bank").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null,
+                "bağlantısız ve Since'siz lisansta null");
         }
 
         var (connectedClient, connectedOnly) = await SetupAsync(_defaults);
@@ -690,7 +744,8 @@ public sealed class LicensesSalesControllerTests
         bool ScrubOrderTextOnPurge,
         int ForceEndSilenceMinutes,
         List<LegacyMachineBody> LegacyMachines,
-        BankCountDto? Bank);
+        BankCountDto? Bank,
+        bool OffBroadcastReady);
 
     private sealed record LiveSessionBody(
         Guid Id, string? Title, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? OwnerMachineName,

@@ -1,10 +1,13 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -225,5 +228,150 @@ public class PanelOrdersControllerTests : IClassFixture<ApiFactory>
             .Content.ReadFromJsonAsync<List<OrderDto>>();
         orders.Should().HaveCount(4);
         orders!.Should().NotContain(o => o.Price == 9999m);
+    }
+
+    /// <summary>
+    /// D14 · Yayın listesinde yayın dışı günler. <c>kind</c> yoksa ya da <c>broadcast</c> ise yalnız yayınlar gelir;
+    /// süzgeç sıralı pencereden (<c>Take</c>) önce uygulanır, yeni yayın dışı günler pencereyi doldurmaz. <c>kind=all</c>
+    /// günleri <c>offBroadcastDay</c> (<c>yyyy-MM-dd</c>) ile verir, yayında alan boştur. Rapor görünümü her zaman yalnız
+    /// yayındır. Süzgeçli sıralı pencerenin SQL çevirisi InMemory'de kanıtlanamaz: gerçek SQL Server, ayrı veritabanı.
+    /// </summary>
+    [Collection(SqlServerCollection.Name)]
+    [Trait("Category", "Testcontainers")]
+    public sealed class Sql(SqlServerContainerFixture sql)
+    {
+        private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+        private static readonly string[] ReportSessionFields =
+            ["id", "title", "startedAt", "endedAt", "orderCount", "totalAmount"];
+
+        /// <summary>
+        /// Üç yayından daha yeni 40 yayın dışı gün varken <c>take=5</c> ve <c>kind</c> yokken üç yayın gelir, gün gelmez.
+        /// <c>kind=all</c> en yeni günleri gün değeriyle verir; <c>view=reports</c> <c>kind=all</c> ile de yalnız yayın
+        /// verir. Yayın dışı günün sipariş ayrıntısı açılır. Bilinmeyen <c>kind</c> 400.
+        /// </summary>
+        [Fact]
+        public async Task Oturumlar_VarsayilanYalnizYayin_PencereDolmaz()
+        {
+            await using var factory = new RelationalApiFactory(await sql.CreateDatabaseAsync());
+            using (var scope = factory.Services.CreateScope())
+                scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Database.IsSqlServer().Should().BeTrue();
+            var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(factory);
+
+            var now = DateTimeOffset.UtcNow;
+            var today = OffBroadcastCalendar.DayOf(now);
+            var licenseId = Guid.NewGuid();
+            // En yenisi önce: üç yayın, hepsi yayın dışı günlerin en eskisinden de eski.
+            var broadcasts = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+            // En yenisi önce: bugün ve önceki 39 gün.
+            var days = Enumerable.Range(0, 40).Select(i => today.AddDays(-i)).ToList();
+            var dayIds = days.Select(_ => Guid.NewGuid()).ToList();
+            var saleId = Guid.NewGuid();
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+                db.Licenses.Add(new License
+                {
+                    Id = licenseId, CustomerId = customerId, LicenseKey = $"key-{Guid.NewGuid():N}", SkuCode = "STD",
+                    ActivationSlots = 1, IssuedAt = now.AddDays(-90), ExpiresAt = now.AddDays(30),
+                });
+                for (var i = 0; i < broadcasts.Length; i++)
+                {
+                    var started = now.AddDays(-60 - i);
+                    db.StreamSessions.Add(new StreamSession
+                    {
+                        Id = broadcasts[i], LicenseId = licenseId, Title = $"Yayın {i + 1}", StartedAt = started,
+                        EndedAt = started.AddHours(2), ReleasedAt = started.AddHours(2), Platforms = "instagram",
+                        UpdatedAt = now,
+                    });
+                }
+                for (var i = 0; i < days.Count; i++)
+                {
+                    var (start, end) = OffBroadcastCalendar.Window(days[i]);
+                    db.StreamSessions.Add(new StreamSession
+                    {
+                        Id = dayIds[i], LicenseId = licenseId, Title = OffBroadcastCalendar.Title(days[i]),
+                        StartedAt = start, EndedAt = end, ReleasedAt = start, Platforms = "",
+                        OffBroadcastDay = days[i], UpdatedAt = now,
+                    });
+                }
+                db.Orders.Add(new Order
+                {
+                    Id = saleId, LicenseId = licenseId, SessionId = dayIds[0], CustomerId = $"{Guid.NewGuid():N}",
+                    Platform = "instagram", Username = "@izleyici", MessageText = "Ürün", Code = "SK1", Price = 250m,
+                    AddedAt = now, PrintedAt = now, UpdatedAt = now,
+                });
+                await db.SaveChangesAsync();
+            }
+
+            // Varsayılan ve açık broadcast: üç yayın, gün değeri boş; pencere günlerle dolmaz.
+            foreach (var query in new[]
+                     {
+                         "take=5", "take=5&kind=broadcast", "take=5&view=orders", "take=5&view=orders&kind=broadcast",
+                     })
+            {
+                var rows = await GetJsonAsync(owner, $"/api/panel/sessions?{query}");
+                Ids(rows).Should().Equal(broadcasts, query);
+                rows.EnumerateArray().Select(r => r.GetProperty("offBroadcastDay").ValueKind)
+                    .Should().OnlyContain(k => k == JsonValueKind.Null, query);
+            }
+
+            // kind=all: en yeni beş satır yayın dışı günlerdir, gün yyyy-MM-dd.
+            foreach (var query in new[] { "take=5&kind=all", "take=5&view=orders&kind=all" })
+            {
+                var rows = await GetJsonAsync(owner, $"/api/panel/sessions?{query}");
+                Ids(rows).Should().Equal(dayIds.Take(5), query);
+                rows.EnumerateArray().Select(r => r.GetProperty("offBroadcastDay").GetString()).Should().Equal(
+                    days.Take(5).Select(d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), query);
+                var newest = rows[0];
+                newest.GetProperty("title").GetString().Should().Be(OffBroadcastCalendar.Title(today));
+                newest.GetProperty("orderCount").GetInt32().Should().Be(1);
+                newest.GetProperty("totalAmount").GetDecimal().Should().Be(250m);
+            }
+
+            var everything = await GetJsonAsync(owner, "/api/panel/sessions?take=100&view=orders&kind=all");
+            Ids(everything).Should().Equal(dayIds.Concat(broadcasts));
+            everything.EnumerateArray().Skip(days.Count).Select(r => r.GetProperty("offBroadcastDay").ValueKind)
+                .Should().OnlyContain(k => k == JsonValueKind.Null);
+
+            // Rapor görünümü kind ne olursa olsun yalnız yayın; alan kümesi değişmez.
+            foreach (var query in new[] { "take=5&view=reports", "take=5&view=reports&kind=all", "take=100&view=reports&kind=all" })
+            {
+                var rows = await GetJsonAsync(owner, $"/api/panel/sessions?{query}");
+                Ids(rows).Should().Equal(broadcasts, query);
+                foreach (var row in rows.EnumerateArray())
+                    row.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(ReportSessionFields, query);
+            }
+
+            // Sipariş ayrıntısı yayın dışı günde de çalışır.
+            var detail = await GetJsonAsync(owner, $"/api/panel/sessions/{dayIds[0]}/orders?view=orders");
+            Ids(detail).Should().Equal(saleId);
+
+            // Bilinmeyen, boş veya tekrarlı kind 400.
+            foreach (var query in new[]
+                     {
+                         "kind=", "kind=live", "kind=All", "kind=all,broadcast", "kind=all&kind=all",
+                         "kind=broadcast&kind=all", "view=orders&kind=offbroadcast", "view=reports&kind=offbroadcast",
+                     })
+            {
+                using var resp = await owner.GetAsync($"/api/panel/sessions?{query}");
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, query);
+                using var doc = JsonDocument.Parse(raw);
+                doc.RootElement.GetProperty("title").GetString().Should().Be("invalid-kind", query);
+            }
+        }
+
+        private static IEnumerable<Guid> Ids(JsonElement rows)
+            => rows.EnumerateArray().Select(r => r.GetProperty("id").GetGuid()).ToList();
+
+        private static async Task<JsonElement> GetJsonAsync(HttpClient client, string path)
+        {
+            using var resp = await client.GetAsync(path);
+            var raw = await resp.Content.ReadAsStringAsync();
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{path}: {raw}");
+            return JsonSerializer.Deserialize<JsonElement>(raw, Web);
+        }
     }
 }

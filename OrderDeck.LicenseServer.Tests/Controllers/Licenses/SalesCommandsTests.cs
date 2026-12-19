@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.WhatsApp;
@@ -647,6 +648,73 @@ public sealed class SalesCommandsTests : IClassFixture<SalesSyncConfiguredApiFac
         var acquire = () => SalesCommandLock.AcquireAsync(db, $"ship:{Guid.NewGuid():N}", TimeSpan.FromSeconds(1), default);
 
         await acquire.Should().NotThrowAsync();
+    }
+
+    // ── set-code-price: yayın dışı oturum (plan 2026-12-18 D09) ──────────────
+
+    /// <summary>
+    /// Yayın dışı oturumda "bir kodun tek fiyatı" (DM5) yoktur: her satış ayrı anlaşmadır, fiyat satır başınadır. Aynı SK
+    /// kodu iki müşteriye 500 ve 450 TL satılmışken o oturuma <c>set-code-price</c> 409 <c>off-broadcast-price</c> alır;
+    /// ret yayın dışı siparişleri taşır, iki fiyat, sürüm ve günlük değişmez.
+    /// </summary>
+    [Fact]
+    public async Task KodFiyati_YayinDisiOturumdaReddedilir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await SeedOffBroadcastSessionAsync(kit, new DateOnly(2026, 12, 18));
+        var first = await kit.SeedOrderAsync(session, o =>
+        {
+            o.Code = "SK1042";
+            o.Price = 500m;
+            o.PrintedAt = null;
+            o.OriginReplicaId = Guid.Empty;
+        });
+        var second = await kit.SeedOrderAsync(session, o =>
+        {
+            o.Code = "SK1042";
+            o.Price = 450m;
+            o.OriginReplicaId = Guid.Empty;
+        });
+
+        var resp = await kit.SendAsync(kit.SetCodePrice(Guid.NewGuid(), session, "SK1042", 450m, [first, second]));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        var problem = await Kit.ProblemAsync(resp);
+        problem.GetProperty("title").GetString().Should().Be("off-broadcast-price");
+        Guids(problem, "orderIds").Should().BeEquivalentTo([first.Id, second.Id]);
+        (await kit.OrderAsync(first.Id)).Should().BeEquivalentTo(
+            new { Price = 500m, SyncVersion = 1, PriceSetAt = (DateTimeOffset?)null });
+        (await kit.OrderAsync(second.Id)).Should().BeEquivalentTo(
+            new { Price = 450m, SyncVersion = 1, PriceSetAt = (DateTimeOffset?)null });
+        (await kit.LogsAsync()).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Lisansın verilen İstanbul günündeki yayın dışı oturumu, sunucunun açtığı biçimde (plan D03): sahipsiz, açılışta
+    /// devredilmiş, pencere günün kendisi.
+    /// </summary>
+    internal static async Task<Guid> SeedOffBroadcastSessionAsync(Kit kit, DateOnly day)
+    {
+        var (start, end) = OffBroadcastCalendar.Window(day);
+        var openedAt = start.AddHours(10);
+        var session = new StreamSession
+        {
+            Id = Guid.NewGuid(),
+            LicenseId = kit.LicenseId,
+            Title = OffBroadcastCalendar.Title(day),
+            StartedAt = start,
+            EndedAt = end,
+            ReleasedAt = openedAt,
+            Platforms = "",
+            UpdatedAt = openedAt,
+            OffBroadcastDay = day,
+        };
+        await kit.WithDbAsync(db =>
+        {
+            db.StreamSessions.Add(session);
+            return Task.CompletedTask;
+        });
+        return session.Id;
     }
 
     private static readonly DateTimeOffset StartedAt = Kit.StartedAt;

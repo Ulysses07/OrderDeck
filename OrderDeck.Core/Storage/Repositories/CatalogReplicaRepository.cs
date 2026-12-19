@@ -273,9 +273,11 @@ public sealed class CatalogReplicaRepository
     /// Sebep: elde tutulan fiziksel etiket bir gerçek, pasifleştirilmiş olması
     /// onu yok saymayı değil, ne yapılacağına ÇAĞIRANIN karar vermesini
     /// gerektirir (sessizce "bulunamadı" demek operatörü etiketin bozuk
-    /// olduğuna inandırırdı).</para>
+    /// olduğuna inandırırdı). <paramref name="activeOnly"/> yalnız satış araması
+    /// içindir (<see cref="SearchForSale"/>, plan 2026-12-18 W06): pasif beden
+    /// satılamaz, aynı barkodlu pasif ikiz etkin bedenin önüne geçmemeli.</para>
     /// </summary>
-    public CatalogVariant? FindVariantByBarcode(string? barcode, IDbTransaction? tx = null)
+    public CatalogVariant? FindVariantByBarcode(string? barcode, IDbTransaction? tx = null, bool activeOnly = false)
     {
         var needle = (barcode ?? string.Empty).Trim();
         if (needle.Length == 0) return null;
@@ -285,10 +287,10 @@ public sealed class CatalogReplicaRepository
             """
             SELECT Id, ProductId, Axis1Value, Axis2Value, Barcode, IsActive, SortOrder
             FROM CatalogVariant
-            WHERE Barcode = @needle
+            WHERE Barcode = @needle AND (@activeOnly = 0 OR IsActive = 1)
             ORDER BY Id LIMIT 1
             """,
-            new { needle }, tx)
+            new { needle, activeOnly }, tx)
             .Select(r => new CatalogVariant(
                 r.Id, r.ProductId, r.Axis1Value, r.Axis2Value,
                 r.Barcode, r.IsActive == 1, r.SortOrder))
@@ -332,6 +334,45 @@ public sealed class CatalogReplicaRepository
             .Select(r => new CatalogBroadcastCode(
                 r.ProductId, r.SellerAxisValue, r.Code, r.CodeNormalized,
                 r.CreatedAt, r.SortOrder))
+            .ToList();
+    }
+
+    /// <summary><see cref="SearchForSale"/>'in en kısa iğnesi (normalleştirilmiş hâliyle; sunucunun satış araması
+    /// gibi).</summary>
+    public const int MinSaleQueryLength = 2;
+
+    /// <summary>
+    /// Müşteri kartının "Ürün ekle" araması (plan 2026-12-18 W06; panelin satış aramasıyla aynı dar alan, D12): SK
+    /// kodu ya da ürün adı <see cref="SearchNormalizer.Normalize"/>'dan geçmiş iğneyi içerir, ya da etkin bir varyantın
+    /// barkodu yazılanla birebir aynıdır.
+    ///
+    /// <para>Kod ve ad bellekte süzülür: SQLite'ta Türkçe harf katlaması yok, adın normalleştirilmiş kopyası da
+    /// saklanmıyor. Barkod <b>normalize edilmez</b>, yalnız kırpılır (<see cref="FindVariantByBarcode"/> ile aynı
+    /// gerekçe). Pasif varyantın barkodu ürünü getirmez: o beden satılamaz. Replikada arşivli ürün yoktur (sunucu
+    /// göndermez).</para>
+    ///
+    /// <para>Sıra: barkodla bulunan önce, sonra SK kodu ve <c>Id</c> (kararlı). İğne
+    /// <see cref="MinSaleQueryLength"/>'ten kısaysa boş döner.</para>
+    /// </summary>
+    public IReadOnlyList<CatalogProduct> SearchForSale(string query, int take = 20)
+    {
+        var needle = SearchNormalizer.Normalize(query);
+        if (needle.Length < MinSaleQueryLength || take <= 0) return [];
+        var barcode = (query ?? string.Empty).Trim();
+
+        using var conn = _factory.Open();
+        var byBarcode = conn.Query<string>(
+            "SELECT DISTINCT ProductId FROM CatalogVariant WHERE IsActive = 1 AND Barcode = @barcode",
+            new { barcode }).ToHashSet(StringComparer.Ordinal);
+        return conn.Query<ProductRow>($"SELECT {ProductColumns} FROM CatalogProduct")
+            .Select(Map)
+            .Where(p => byBarcode.Contains(p.Id)
+                        || SearchNormalizer.Normalize(p.Code).Contains(needle, StringComparison.Ordinal)
+                        || SearchNormalizer.Normalize(p.Name).Contains(needle, StringComparison.Ordinal))
+            .OrderBy(p => byBarcode.Contains(p.Id) ? 0 : 1)
+            .ThenBy(p => p.Code, StringComparer.Ordinal)
+            .ThenBy(p => p.Id, StringComparer.Ordinal)
+            .Take(take)
             .ToList();
     }
 

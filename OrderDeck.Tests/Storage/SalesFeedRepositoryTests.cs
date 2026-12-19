@@ -16,6 +16,7 @@ using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using Xunit;
+using WireSession = OrderDeck.Licensing.Api.Models.SalesSessionItem;
 
 namespace OrderDeck.Tests.Storage;
 
@@ -202,6 +203,100 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         var again = Apply(SessionItem(remote with { Title = "Yeni başlık" }));
         again.Status.Should().Be(SalesFeedApplyStatus.Unchanged);
         again.SessionIds.Should().BeEmpty();
+    }
+
+    // ── (a2) yayın dışı günü (plan 2026-12-18 W01) ────────────────────────
+
+    /// <summary>İstanbul'un 18.12 günü: [17.12 21:00Z, 18.12 21:00Z).</summary>
+    private static readonly long OffDayStart = new DateTimeOffset(2026, 12, 17, 21, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+    private static readonly long OffDayEnd = new DateTimeOffset(2026, 12, 18, 21, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+    private static readonly long OffDayOpenedAt = new DateTimeOffset(2026, 12, 18, 9, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+
+    /// <summary>Sunucunun günlük yayın dışı oturumu: sahipsiz, platformsuz, açıldığı anda devredilmiş.</summary>
+    private static SalesFeedSession OffBroadcastSession(string? id = null, string? day = "2026-12-18") => new(
+        id ?? NewId(), "Yayın dışı satışlar — 18.12", OffDayStart, OffDayEnd, [], null, OwnerMachineName: null,
+        ReleasedAt: OffDayOpenedAt, OffBroadcastDay: day);
+
+    /// <summary>Oturum öğesini <c>LicenseApiClient</c>'ın kendi tel ayarlarıyla çözer: öğe tek öğelik bir
+    /// <c>sales/changes</c> sayfasında gelir (ayarların kopyası değil, istemcinin çözümü sınanır).</summary>
+    private static async Task<WireSession> ThroughClientAsync(string sessionJson)
+    {
+        var page = $$"""{"items":[{"kind":"session","changeSeq":12,"session":{{sessionJson}}}],"nextAfterSeq":12}""";
+        var http = new System.Net.Http.HttpClient(
+            new TestHelpers.FakeHttpMessageHandler(_ => TestHelpers.FakeHttpMessageHandler.Json(200, page)))
+        {
+            BaseAddress = new Uri("https://test.local"),
+        };
+        var client = new OrderDeck.Licensing.Api.LicenseApiClient(http, new OrderDeck.Licensing.Api.LicenseTokenStore());
+        var changes = await client.GetSalesChangesAsync(Guid.NewGuid(), afterSeq: 0, take: 500, Guid.NewGuid(), seenMode: 1);
+        return changes.Items.Should().ContainSingle().Subject.Session!;
+    }
+
+    [Fact]
+    public void AkisOturumu_GunuSaklar_GetActiveGormez()
+    {
+        var off = OffBroadcastSession();
+
+        Apply(SessionItem(off)).Status.Should().Be(SalesFeedApplyStatus.Applied);
+
+        var row = _sessions.GetById(off.Id)!;
+        row.Origin.Should().Be(StreamSessionOrigin.Remote);
+        row.Authority.Should().Be(StreamSessionAuthority.Server);
+        row.OffBroadcastDay.Should().Be("2026-12-18");
+        (row.StartedAt, row.EndedAt, row.ReleasedAt).Should().Be((OffDayStart, (long?)OffDayEnd, (long?)OffDayOpenedAt));
+        row.OwnerMachineName.Should().BeNull();
+        Scalar<string>("SELECT OffBroadcastDay FROM StreamSession WHERE Id = @id", new { id = off.Id })
+            .Should().Be("2026-12-18", "gün yyyy-MM-dd metni olarak saklanır");
+        _sessions.GetActive().Should().BeNull("yayın dışı gün bu bilgisayarın canlı yayını değildir");
+
+        // Güncelleme: sunucunun yeni hâli yazılır, gün korunur.
+        Apply(SessionItem(off with { Title = "Yayın dışı satışlar — 18.12 (yeni)" }))
+            .Status.Should().Be(SalesFeedApplyStatus.Applied);
+        var refreshed = _sessions.GetById(off.Id)!;
+        refreshed.Title.Should().Be("Yayın dışı satışlar — 18.12 (yeni)");
+        refreshed.OffBroadcastDay.Should().Be("2026-12-18");
+
+        // Alanı taşımayan güncelleme (geri dönen eski sunucu) günü silmez ve değişiklik sayılmaz.
+        var withoutField = Apply(SessionItem(off with { Title = "Yayın dışı satışlar — 18.12 (yeni)", OffBroadcastDay = null }));
+        withoutField.Status.Should().Be(SalesFeedApplyStatus.Unchanged);
+        _sessions.GetById(off.Id)!.OffBroadcastDay.Should().Be("2026-12-18", "sunucuda gün bir kez yazılır, hiç boşalmaz");
+
+        // Yerel oturuma dokunulmaz: aynı Id'li öğe gün taşısa bile kendi oturumunun günü boş kalır.
+        var own = LocalSession(endedAt: LocalEndedAt, synced: true);
+        Apply(SessionItem(OffBroadcastSession(own)));
+        _sessions.GetById(own)!.OffBroadcastDay.Should().BeNull("yerel oturuma sunucunun günü yazılmaz");
+
+        var live = LocalSession(endedAt: null);
+        _sessions.GetActive()!.Id.Should().Be(live, "yayın dışı gün canlı yayının seçimini değiştirmez");
+    }
+
+    [Fact]
+    public async Task EskiSunucuYaniti_AlanYok_Null()
+    {
+        var id = Guid.NewGuid();
+        // Alanı tanımayan sunucunun oturum öğesi: offBroadcastDay yok.
+        var json = $$"""
+            {"id":"{{id}}","title":"Akşam yayını","startedAt":"2026-12-18T17:00:00+00:00",
+             "endedAt":"2026-12-18T19:00:00+00:00","platforms":"tiktok","notes":null,
+             "updatedAt":"2026-12-18T19:05:00+00:00","ownerReplicaId":"{{Guid.NewGuid()}}","ownerMachineName":"PC-B",
+             "forceEndedBy":null,"releasedAt":"2026-12-18T19:05:00+00:00","unsentLabelCount":null,"changeSeq":12}
+            """;
+
+        var wire = await ThroughClientAsync(json);
+        wire.OffBroadcastDay.Should().BeNull();
+        var session = OrderDeck.App.Services.Sync.SalesFeedMapper.ToCore(wire);
+        session.OffBroadcastDay.Should().BeNull();
+
+        Apply(SessionItem(session)).Status.Should().Be(SalesFeedApplyStatus.Applied);
+        _sessions.GetById(session.Id)!.OffBroadcastDay.Should().BeNull();
+        Scalar<long>("SELECT COUNT(*) FROM StreamSession WHERE Id = @id AND OffBroadcastDay IS NULL", new { id = session.Id })
+            .Should().Be(1);
+
+        // Alanı taşıyan sunucu: gün yyyy-MM-dd olarak geçer.
+        var withDay = await ThroughClientAsync(
+            json.Replace("\"changeSeq\":12", "\"changeSeq\":12,\"offBroadcastDay\":\"2026-12-18\"", StringComparison.Ordinal));
+        withDay.OffBroadcastDay.Should().Be(new DateOnly(2026, 12, 18));
+        OrderDeck.App.Services.Sync.SalesFeedMapper.ToCore(withDay).OffBroadcastDay.Should().Be("2026-12-18");
     }
 
     // ── (b) kendi bitmiş oturumu ──────────────────────────────────────────

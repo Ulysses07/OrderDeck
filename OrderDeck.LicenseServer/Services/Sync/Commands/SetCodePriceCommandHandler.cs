@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.Shared.Sales;
 
@@ -36,6 +37,9 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// satır yazılmaz, sürümü ilerlemez.</para>
 ///
 /// <para><b>Görünürlük.</b> Komutun yayını ve her plan satırının yayını devredilmiş olmalı (409 <c>session-live</c>).</para>
+///
+/// <para><b>Yayın dışı oturum</b> (plan 2026-12-18 D09). Orada DM5 yoktur, fiyat satır başınadır: komutun yayını ya da
+/// adaylardan biri yayın dışı oturumdaysa plan kurulmadan 409 <c>off-broadcast-price</c>, hiçbir şey yazılmaz.</para>
 /// </summary>
 public sealed class SetCodePriceCommandHandler : ISalesCommandHandler
 {
@@ -141,6 +145,7 @@ public sealed class SetCodePriceCommandHandler : ISalesCommandHandler
             var shipments = new Dictionary<Guid, Shipment>(
                 await scope.LoadShipmentsAsync(peeked.Values.Select(o => o.ShipmentId).OfType<Guid>(), ct));
             var orders = await scope.LoadOrdersAsync(candidates, ct);
+            await EnsureNoOffBroadcastAsync(scope, payload.SessionId, orders.Values, ct);
 
             // Ön okumadan sonra bağlanan sipariş (eşzamanlı bağlama, ör. geri doldurma): dosyası yalnız sınıflama için
             // şimdi yüklenir — yüklenmeseydi "bilinmiyor" sayılır, kargolanmış dosyadaki sipariş düzeltilebilir görünürdü.
@@ -184,6 +189,32 @@ public sealed class SetCodePriceCommandHandler : ISalesCommandHandler
             }
 
             return new SalesCommandOutcome(changed, orderIds.Except(changed).ToList());
+        }
+
+        /// <summary>
+        /// Yayın dışı oturumda kod fiyatı birliği (DM5) yoktur (plan 2026-12-18 D09): komutun yayını ya da adaylardan
+        /// birinin oturumu yayın dışıysa (<c>OffBroadcastDay</c> dolu) plan kurulmadan 409 <c>off-broadcast-price</c>,
+        /// adaylardaki yayın dışı siparişlerle. Oturumlar tek sorguda okunur; oturum siparişin oluşum alanıdır (K1),
+        /// kilitten sonra da aynıdır.
+        /// </summary>
+        private static async Task EnsureNoOffBroadcastAsync(
+            SalesCommandScope scope, Guid sessionId, IEnumerable<Order> candidates, CancellationToken ct)
+        {
+            var list = candidates.ToList();
+            var sessionIds = list.Select(o => o.SessionId).OfType<Guid>().Append(sessionId).Distinct().ToList();
+            var licenseId = scope.LicenseId;
+            var offBroadcast = (await scope.Db.StreamSessions.AsNoTracking()
+                    .Where(s => s.LicenseId == licenseId && sessionIds.Contains(s.Id) && s.OffBroadcastDay != null)
+                    .Select(s => s.Id)
+                    .ToListAsync(ct))
+                .ToHashSet();
+            if (offBroadcast.Count == 0) return;
+
+            throw SalesCommandRejection.OffBroadcastPrice(list
+                .Where(o => o.SessionId is { } id && offBroadcast.Contains(id))
+                .Select(o => o.Id)
+                .Order()
+                .ToList());
         }
     }
 }

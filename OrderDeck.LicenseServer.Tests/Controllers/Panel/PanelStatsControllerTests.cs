@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -215,5 +216,45 @@ public class PanelStatsControllerTests : IClassFixture<ApiFactory>
 
         doc.RootElement.GetProperty("revenue").GetDecimal().Should().Be(100m);
         doc.RootElement.GetProperty("range").GetString().Should().Be("month");
+    }
+
+    /// <summary>
+    /// D14 · Ciro tarih aralığıdır: günün yayın dışı oturumundaki basılmış satış sayılır, basılmamışı sayılmaz. Yayın
+    /// dışı gün canlı yayın değildir (<c>EndedAt</c> gün sonu, gelecekte): sahipte bile <c>activeStreamId</c> boş kalır.
+    /// </summary>
+    [Fact]
+    public async Task HizliIstatistik_YayinDisiBasilmisSatisCiroda()
+    {
+        var (client, licenseId) = await SeedAsync();
+        var todayTs = TodayTimestamps(2);
+        var day = OffBroadcastCalendar.DayOf(DateTimeOffset.UtcNow);
+        var (start, end) = OffBroadcastCalendar.Window(day);
+        var sessionId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.StreamSessions.Add(new StreamSession
+            {
+                Id = sessionId, LicenseId = licenseId, Title = OffBroadcastCalendar.Title(day),
+                StartedAt = start, EndedAt = end, ReleasedAt = start, Platforms = "",
+                OffBroadcastDay = day, UpdatedAt = start,
+            });
+            var printed = MakeOrder(licenseId, 250m, todayTs[0].UtcDateTime);
+            var unprinted = MakeOrder(licenseId, 400m, todayTs[1].UtcDateTime, printed: false);
+            printed.SessionId = sessionId;
+            unprinted.SessionId = sessionId;
+            db.Orders.AddRange(printed, unprinted);
+            await db.SaveChangesAsync();
+        }
+
+        var resp = await client.GetAsync("/api/panel/stats?range=today");
+        var body = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+
+        doc.RootElement.GetProperty("revenue").GetDecimal().Should().Be(250m);
+        doc.RootElement.GetProperty("orderCount").GetInt32().Should().Be(1);
+        doc.RootElement.GetProperty("activeStreamId").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        doc.RootElement.GetProperty("activeStreamTitle").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
     }
 }

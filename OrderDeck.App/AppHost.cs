@@ -731,6 +731,7 @@ public sealed class AppHost : IDisposable
         // Devir kapısı TEK örnek: kapanış gönderimiyle aynı kilitler. Bağlantı ölçüsü son sales/state'ten (satış akışı
         // turunun kalp atışı); yeniden baskının önbellek notu akışın son yetiştiği andan. W2-08: dekontun kargo adımı ve
         // eşik kararı da buradan (mod Off'ta aynı ShipmentService, mod On'da attach-shipment / shipment-decision).
+        // Plan 2026-12-18 W05: yayın dışı satışın (add-sale) hazır bilgisi bu lisansın son sales/state'inden.
         services.AddSingleton<Services.Sales.SalesConnectivity>(sp => new Services.Sales.SalesConnectivity(
             () => sp.GetRequiredService<Services.Sync.SalesSyncStateService>().LastState,
             () => sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>().CurrentLicenseKey));
@@ -749,7 +750,10 @@ public sealed class AppHost : IDisposable
             () => sp.GetRequiredService<Services.Sync.SalesChangesPullService>().Status.LastCaughtUpAt,
             sp.GetRequiredService<ILogger<Services.Sales.SalesEditRouter>>(),
             sp.GetRequiredService<Services.Sync.IBankStateSource>(),
-            sp.GetRequiredService<PendingSalesCommandRepository>()));
+            sp.GetRequiredService<PendingSalesCommandRepository>(),
+            OrderDeck.App.Services.Sales.SalesEditRouter.OffBroadcastReadyFrom(
+                () => sp.GetRequiredService<Services.Sync.SalesSyncStateService>().LastState,
+                () => sp.GetRequiredService<Services.Sync.ICurrentLicenseProvider>().CurrentLicenseKey)));
 
         // W2-09 (spec 2026-10-13 §5.7, §4.6 force-end): uzak yayın çipleri, "Yayını bitir…" ve kendi yayınının bandı.
         // Ayna, komut istemcisi ve bağlantı ölçüsü tekil örnekler; sessizlik eşiği bu lisansın son sales/state'inden (15

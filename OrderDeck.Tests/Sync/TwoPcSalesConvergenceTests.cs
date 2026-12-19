@@ -1366,6 +1366,66 @@ public sealed partial class TwoPcSalesConvergenceTests : IDisposable
         _server.Faults.Should().BeEmpty();
     }
 
+    // ── yayın dışı satış: iki bilgisayarda aynı basılmamış liste (plan 2026-12-18 R01) ──
+
+    /// <summary>
+    /// A müşteri kartından iki ürün satar (<c>add-sale</c>); satırlar A'nın "Basılmamış yayın dışı etiketler" listesine
+    /// girer, B akışla aynı listeyi görür. B birinci etiketi basar: akıştan sonra satır A'nın listesinden düşer, A'nın eski
+    /// kuyruğu onu kâğıda vermez. B ikinci etiketi basar; A bunu görmeden eski kuyruğuyla basar: kâğıt bir kez çıkar,
+    /// sunucu satırın başka bilgisayarda basıldığını söyler, A'ya "kâğıdı imha et" denir. Akıştan sonra iki listede de satır
+    /// kalmaz, iki bilgisayar yakınsar.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public async Task YayinDisiSatis_IkiBilgisayardaAyniListe(string order)
+    {
+        Use(order);
+        _server.OffBroadcastReady = true;
+        var (a, b) = await PcsAsync();
+        var (mug, shirt) = (Guid.NewGuid(), Guid.NewGuid());
+        _server.SeedSaleProduct(mug, "SK-101", "Kupa");
+        _server.SeedSaleProduct(shirt, "SK-202", "Gömlek");
+        var customer = a.SaleCustomer("alici_yayin_disi");
+
+        var sale = await a.SellOffBroadcastAsync(customer, (mug, 120m), (shirt, 350m));
+
+        sale.Error.Should().BeNull();
+        var ids = sale.Added.Select(l => l.Id).ToList();
+        ids.Should().HaveCount(2);
+        var (first, second) = (ids[0], ids[1]);
+        a.UnprintedOffBroadcast().Should().BeEquivalentTo(ids, "satış A'nın listesine girer");
+
+        await SyncAsync(a, b);
+
+        b.UnprintedOffBroadcast().Should().Equal(a.UnprintedOffBroadcast(), "B akışla aynı listeyi görür");
+        var day = a.Row(first)!.SessionId;
+        b.SessionOf(day)!.Origin.Should().Be(StreamSessionOrigin.Remote);
+        b.SessionOf(day)!.Authority.Should().Be(StreamSessionAuthority.Server);
+
+        // B birinci etiketi basar; akıştan sonra satır A'nın listesinden düşer.
+        await b.PrintAsync(first);
+        b.Papers[first].Should().Be(1);
+        await SyncAsync(a, b);
+        a.UnprintedOffBroadcast().Should().Equal(second);
+        b.UnprintedOffBroadcast().Should().Equal(second);
+        await a.PrintAsync(first);
+        a.Papers.Should().NotContainKey(first, "basılmış satır eski kuyruktan kâğıda gitmez");
+
+        // B ikinci etiketi basar; A bunu görmeden eski kuyruğuyla basar.
+        await b.PrintAsync(second);
+        await a.PrintAsync(second);
+        a.Papers[second].Should().Be(1);
+        a.Discarded.Should().Contain(second, "\"kâğıdı imha et\"");
+        b.Discarded.Should().BeEmpty();
+
+        await SyncAsync(a, b);
+
+        a.UnprintedOffBroadcast().Should().BeEmpty();
+        b.UnprintedOffBroadcast().Should().BeEmpty();
+        a.Row(second)!.PrintBatchId.Should().Be(b.Row(second)!.PrintBatchId, "B'nin baskısı kalır");
+        await AssertConvergedAsync(a, b);
+    }
+
     /// <summary>Ödeme kartının/raporunun tutar tanımıyla istek: kişinin bütün üyelerinin kapsamdaki basılmış etiketleri.</summary>
     private static Task<OrderDeck.App.Services.PaymentRequestOutcome> RequestAsync(SalesPc pc, string customerId, string scope)
         => pc.Payments.RequestPaymentAsync(pc.Customers.GetById(customerId)!,

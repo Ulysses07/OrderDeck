@@ -54,6 +54,8 @@ public sealed record LegacyMachineDto(string? MachineName, string? AppVersion, D
 /// <param name="Mode">0 = Off, 1 = On.</param>
 /// <param name="MinClientVersion">Tanımsızsa <c>null</c> (mod kapısı kapalı).</param>
 /// <param name="ForceEndSilenceMinutes">Sunucunun sahip sessizliği eşiği; istemci 15'i sabit yazmaz (§5.7).</param>
+/// <param name="OffBroadcastReady">Yayın dışı satış bu lisansta açık (plan 2026-12-18 D15: açılış damgası dolu ve
+/// kapı sağlanıyor). Alanı tanımayan sunucunun yanıtında false.</param>
 public sealed record SalesStateDto(
     int Mode,
     DateTimeOffset? ModeChangedAt,
@@ -66,7 +68,8 @@ public sealed record SalesStateDto(
     [property: JsonConverter(typeof(SalesStateBankCountConverter))] BankCountDto? Bank = null,
     bool SupportsShipmentSubset = false,
     bool SupportsManualShipmentCandidateProof = false,
-    bool BankCountFailed = false);
+    bool BankCountFailed = false,
+    bool OffBroadcastReady = false);
 
 /// <summary>Elle gir seçicisindeki yerel siparişleri doğrulayan salt okunur sunucu görüntüsü.</summary>
 public sealed record ManualShipmentCandidatesDto(
@@ -163,6 +166,8 @@ public sealed record SalesShipmentItem(
 /// <param name="Platforms">Virgülle ayrılmış platformlar (<c>sessions/sync</c> ile aynı yazım).</param>
 /// <param name="ReleasedAt">Devir anı; akıştaki ve yan listedeki oturumda dolu.</param>
 /// <param name="ChangeSeq">Satırın rowversion'ı; yan listede imleci etkilemez.</param>
+/// <param name="OffBroadcastDay">Günlük yayın dışı oturumun İstanbul günü (telde <c>yyyy-MM-dd</c>, plan 2026-12-18
+/// D08); yayın oturumunda boş. Alanı tanımayan sunucunun yanıtında da boş kalır.</param>
 public sealed record SalesSessionItem(
     Guid Id,
     string? Title,
@@ -176,7 +181,8 @@ public sealed record SalesSessionItem(
     string? ForceEndedBy,
     DateTimeOffset? ReleasedAt,
     int? UnsentLabelCount,
-    long ChangeSeq);
+    long ChangeSeq,
+    DateOnly? OffBroadcastDay = null);
 
 /// <summary>Yan listedeki müşteri taslağı (§4.4, §5.4): siparişin müşterisi yerelde yoksa bu taslaktan açılır.</summary>
 /// <param name="Id">Asıl kaydın hex'i; projeksiyonu olmayan müşteride siparişin ham <c>CustomerId</c>'si.</param>

@@ -494,7 +494,8 @@ public sealed class SalesSyncDisableRelationalTests : IAsyncLifetime
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         var output = new StringWriter();
         var error = new StringWriter();
-        var exit = await SalesSync.RunAsync(db, new SalesSync.DisableArgs(licenseId, apply), output, error, default);
+        var exit = await SalesSync.RunAsync(
+            db, new SalesSync.DisableArgs(licenseId, apply, AcceptOffBroadcastLoss: false), output, error, default);
         return (exit, output.ToString(), error.ToString());
     }
 
@@ -505,7 +506,8 @@ public sealed class SalesSyncDisableRelationalTests : IAsyncLifetime
             new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).AddInterceptors(hook).Options);
         var output = new StringWriter();
         var error = new StringWriter();
-        var exit = await SalesSync.RunAsync(db, new SalesSync.DisableArgs(licenseId, Apply: true), output, error, default);
+        var exit = await SalesSync.RunAsync(
+            db, new SalesSync.DisableArgs(licenseId, Apply: true, AcceptOffBroadcastLoss: false), output, error, default);
         return (exit, output.ToString(), error.ToString());
     }
 

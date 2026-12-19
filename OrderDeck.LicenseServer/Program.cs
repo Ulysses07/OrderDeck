@@ -208,6 +208,11 @@ public class Program
             .Bind(builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.Sync.SalesSyncOptions.Section))
             .Validate(o => o.ForceEndSilenceMinutes > 0, "SalesSync:ForceEndSilenceMinutes 0'dan büyük olmalı.")
             .ValidateOnStart();
+        // Yayın dışı satış (plan 2026-12-18 D05): "Ürün ekle"nin masaüstü alt sürümü; compose ortamından
+        // OffBroadcast__MinClientVersion. Boş ya da bozuk değerde sunucu açılır, add-sale 409 off-broadcast-not-ready alır
+        // (kapalı-hata); toplu iptal etkilenmez.
+        builder.Services.AddOptions<OrderDeck.LicenseServer.Services.Sync.OffBroadcastOptions>()
+            .Bind(builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.Sync.OffBroadcastOptions.Section));
         // Ortak bakiye (spec 2026-10-11 §7.2, M1): havuz kipinin istemci alt sınırı (Wh) ve enable'ın etkin PC
         // penceresi. Compose ortamından yalnız PersonBalance__MinClientVersion gelir; pencere kod varsayılanı 14
         // (satış senkronu kapısıyla aynı ölçüt). 0 ya da eksi pencere hiçbir PC'yi etkin saymaz ve enable'ın 1.
@@ -246,6 +251,13 @@ public class Program
             OrderDeck.LicenseServer.Services.Sync.Commands.ShipmentDecisionCommandHandler>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.Commands.ISalesCommandHandler,
             OrderDeck.LicenseServer.Services.Sync.Commands.ForceEndCommandHandler>();
+        // Yayın dışı satış (plan 2026-12-18 D04–D06): panelin ve masaüstünün "Ürün ekle"si; açılış kapısı servisin.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.Commands.ISalesCommandHandler,
+            OrderDeck.LicenseServer.Services.Sync.Commands.AddSaleCommandHandler>();
+        // Kargoya çıkmamış satırların toplu iptali (plan 2026-12-18 D11): müşterinin ship kilidi altında, hepsi ya da
+        // hiçbiri.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.Commands.ISalesCommandHandler,
+            OrderDeck.LicenseServer.Services.Sync.Commands.CancelUnshippedCommandHandler>();
         // Ödeme isteği kirası (§6.4, POST payment-requests/begin): kişi×kapsamda bilgisayarlar arası tek istek.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentPersonResolver>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestLeaseService>();

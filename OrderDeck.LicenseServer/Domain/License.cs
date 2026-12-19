@@ -73,6 +73,13 @@ public sealed class License
     /// </summary>
     public DateTimeOffset? OperatorSectionsEnabledAt { get; set; }
 
+    /// <summary>
+    /// Yayın dışı satışın ("Ürün ekle") bu lisansta açıldığı an. Boşken satış komutu 409
+    /// <c>off-broadcast-not-ready</c> alır; toplu iptal bu damgaya bakmaz. Yalnız
+    /// <c>sales-sync off-broadcast enable</c> CLI'ı yazar; göç boş bırakır.
+    /// </summary>
+    public DateTimeOffset? OffBroadcastSalesEnabledAt { get; set; }
+
     // Protokolsüz satış isteği izi bu satırda DEĞİL, SalesLegacyTrace'te:
     // her UPDATE RowVersion'ı ilerletir ve izlenen License'ı kaydeden yollar
     // (payment-account, shopper-code) o çakışmayı yakalamıyor.

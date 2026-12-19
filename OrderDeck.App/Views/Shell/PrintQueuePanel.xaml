@@ -70,6 +70,21 @@
                                      Visibility="{Binding PrintedLabels.HasUnreadOutcomes, Converter={StaticResource BoolToVisibleConverter}}"/>
                         </StackPanel>
                     </RadioButton>
+                    <!-- W04 (plan 2026-12-18): basılmamış yayın dışı etiketlerin sayacı; sıfırda gizli.
+                         Yayın dışında listeyi çekmecede açar. Canlı yayın sürerken ve yazma yetkisi
+                         yokken pasif: yalnız sayı görünür. -->
+                    <Button DockPanel.Dock="Right"
+                            Style="{StaticResource OD.Button.Ghost}"
+                            FontSize="{StaticResource OD.Font.F0}"
+                            Command="{Binding OpenOffBroadcastLabelsCommand}"
+                            AutomationProperties.Name="Basılmamış yayın dışı etiketler"
+                            ToolTipService.ShowOnDisabled="True"
+                            ToolTip="Basılmamış yayın dışı etiketler. Liste yayın dışında açılır; canlı yayın sürerken yalnız sayı görünür."
+                            Visibility="{Binding HasOffBroadcastUnprinted, Converter={StaticResource BoolToVisibleConverter}}">
+                        <TextBlock>
+                            <Run Text="Yayın dışı ("/><Run Text="{Binding OffBroadcastUnprintedCount, Mode=OneWay}"/><Run Text=")"/>
+                        </TextBlock>
+                    </Button>
                     <!-- K4/F3: kuyrukta seçili satırların KODLARI — aynı çekmece. Kodun
                          yayındaki bütün etiketleri düzelir; basılmış olanı da varsa
                          yeniden baskı sorulur. -->

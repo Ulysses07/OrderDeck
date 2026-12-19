@@ -305,7 +305,9 @@ internal sealed class SalesPc
         };
         Editor = new SalesEditRouter(Labels, LabelRepo, Sessions, State, gate, Commands, Sender, Connectivity, Shipments,
             ShipmentRepo, Customers, () => Pull.Status.LastCaughtUpAt, NullLogger<SalesEditRouter>.Instance,
-            new SalesSyncBankStateSource(StateService), Pending);
+            new SalesSyncBankStateSource(StateService), Pending,
+            // AppHost gibi: "Ürün ekle" bu lisansın son sales/state'i hazır diyorsa açık (plan 2026-12-18 W05).
+            SalesEditRouter.OffBroadcastReadyFrom(() => StateService.LastState, () => license.CurrentLicenseKey));
         Backfill = new SalesBackfillService(api, Envelope, StateService, Push, ShipmentSync, PaymentRecords,
             new SalesBackfillRepository(db), cursors, gate, license, clock, NullLogger<SalesBackfillService>.Instance);
         RemoteSessions = new RemoteSessionsViewModel(liveSessions, State, Sessions, Commands, Connectivity,
@@ -521,6 +523,31 @@ internal sealed class SalesPc
     /// <summary>Önceki yayınlardan basılmamış etiketler sorusunun teklifi (yerel oturumlar, örtü dışında).</summary>
     public IReadOnlyList<string> ResidualOffer() =>
         LabelRepo.GetUnprintedOutsideSession(Guid.NewGuid().ToString("N")).Select(l => l.Id).ToList();
+
+    // ── yayın dışı satış (plan 2026-12-18) ─────────────────────────────────
+
+    /// <summary>Müşteri kartının kişisi (<c>SalesEditTestBed.SaleCustomer</c> deseni): sunucuda projeksiyonu, bu
+    /// bilgisayarda aynı kimlikli kaydı var. Öbür bilgisayar kişiyi akışın müşteri taslağından alır.</summary>
+    public Guid SaleCustomer(string username)
+    {
+        var id = Guid.NewGuid();
+        Server.SeedCustomer(id, "tiktok", username, "Takma Ad");
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Customers.Insert(new Customer(id.ToString("N"), "tiktok", username, "Takma Ad", null, now, now, false, null,
+            null, 0, 0m, null, null, null));
+        return id;
+    }
+
+    /// <summary>Müşteri kartında "Ürün ekle"nin kaydı (<see cref="OffBroadcastSaleViewModel"/>'in çağrısı): eksensiz
+    /// ürünler, satır fiyatıyla, verildiği sırada.</summary>
+    public Task<SalesOffBroadcastSaleResult> SellOffBroadcastAsync(
+        Guid customerId, params (Guid Product, decimal Price)[] lines) =>
+        Editor.AddOffBroadcastSaleAsync(new SalesOffBroadcastSaleRequest(customerId.ToString("N"),
+            lines.Select(l => new SalesOffBroadcastSaleLine(l.Product.ToString("N"), null, l.Price, false)).ToList()));
+
+    /// <summary>"Basılmamış yayın dışı etiketler" çekmecesinin satırları, listedeki sırasıyla.</summary>
+    public IReadOnlyList<string> UnprintedOffBroadcast() =>
+        LabelRepo.GetUnprintedOffBroadcast().Select(l => l.Id).ToList();
 
     // ── okuma ─────────────────────────────────────────────────────────────
 

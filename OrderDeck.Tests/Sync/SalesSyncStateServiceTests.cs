@@ -616,6 +616,25 @@ public sealed class SalesSyncStateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task State_yayin_disi_hazir_bilgisini_son_anlik_goruntude_tasir()
+    {
+        // Plan 2026-12-18 W05: "Ürün ekle"nin hazır bilgisi son sales/state'ten okunur.
+        var pc = NewPc();
+
+        await pc.TourAsync();
+        pc.Service.LastState!.OffBroadcastReady.Should().BeFalse("sunucu hazır demedi");
+
+        _server.OffBroadcastReady = true;
+        await pc.TourAsync();
+        pc.Service.LastState!.OffBroadcastReady.Should().BeTrue();
+
+        _server.OffBroadcastReady = false;
+        await pc.TourAsync();
+        pc.Service.LastState!.OffBroadcastReady.Should().BeFalse();
+        _server.Faults.Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task Sunucu_mod_1_bildirse_de_durum_turu_yerel_kipi_yazmaz_ve_uyari_dusmez()
     {
         // Kip geçişi açılış turunun işi (SalesModeCoordinator, §8.4; W2-10): durum turu yalnız sunucunun söylediğini

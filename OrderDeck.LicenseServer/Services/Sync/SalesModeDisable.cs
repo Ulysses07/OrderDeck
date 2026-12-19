@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.Sync;
 
@@ -25,6 +26,13 @@ namespace OrderDeck.LicenseServer.Services.Sync;
 ///   <item><b>Karar:</b> tek sahip → o kopya. Birden çok sahip (<b>karışık</b>, Y2 altında ancak iki PC'den yayın
 ///   açılmışsa) → payı büyük olan; eşitlikte küçük ReplicaId. Bağlı siparişi olmayan ya da hiçbir bağlı siparişinin
 ///   sahibi bilinmeyen dosya değişmez.</item>
+///   <item><b>Sunucuda doğan satış</b> (yayın dışı satış, plan 2026-12-18 D07, tasarım §6 "Panel satışının kargo
+///   bağı"): kaynağı panelin kopyasıdır (<see cref="SalesCommandService.PanelReplicaId"/> = <see cref="Guid.Empty"/>),
+///   oturumunun sahibi yoktur. Bu pay hiçbir bilgisayarın değildir ve Mod Off'ta satırın yerel kopyası yoktur: pay
+///   tutarından bağımsız en sona sıralanır, gerçek bilgisayarın önüne geçmez. Tek sahip panelse dosyanın sahibi bilinmez
+///   (<see cref="ShipmentOutcome.NoKnownOwner"/>), dosya yeniden yazılmaz; koşucu ise yalnız panel satışı bağlarken
+///   açtığı dosyanın kaynağı olarak <see cref="ShipmentPlan.NewOriginReplicaId"/>'yi (<see cref="Guid.Empty"/>)
+///   kullanır.</item>
 /// </list>
 ///
 /// <para><b>"Küçük ReplicaId"</b> GUID'in <c>"N"</c> metninin ordinal sırasıdır (<see cref="IdOrder"/>; tire sabit
@@ -73,25 +81,28 @@ public static class SalesModeDisable
         /// <summary>Şimdiki <c>OriginReplicaId</c> zaten sahip: yazılmaz.</summary>
         AlreadyOwner,
 
-        /// <summary>Bağlı sipariş yok ya da hiçbirinin sahibi bilinmiyor: değer değişmez.</summary>
+        /// <summary>Bağlı sipariş yok, hiçbirinin sahibi bilinmiyor ya da tek sahip panel
+        /// (<see cref="SalesCommandService.PanelReplicaId"/>): değer değişmez.</summary>
         NoKnownOwner,
     }
 
     /// <summary>Bir dosyanın planı.</summary>
-    /// <param name="Shares">Sahip başına bağlı tutar, kazanandan başlayarak: tutar büyükten küçüğe, eşitlikte
-    /// <see cref="IdOrder"/>.</param>
+    /// <param name="Shares">Sahip başına bağlı tutar, kazanandan başlayarak: panelin payı en sonda, öbürleri tutar
+    /// büyükten küçüğe, eşitlikte <see cref="IdOrder"/>.</param>
     /// <param name="LinkedOrders">Bağlı sipariş sayısı (sahibi bilinmeyenler dahil).</param>
     public sealed record ShipmentPlan(
         Guid Id, Guid? CurrentOriginReplicaId, IReadOnlyList<OwnerShare> Shares, int LinkedOrders)
     {
-        /// <summary>Kazanan sahip; sahip bilinmiyorsa null.</summary>
+        /// <summary>Kazanan sahip; sahip bilinmiyorsa null. Tek sahip panelse <see cref="Guid.Empty"/> (sonuç yine
+        /// <see cref="ShipmentOutcome.NoKnownOwner"/>).</summary>
         public Guid? NewOriginReplicaId => Shares.Count > 0 ? Shares[0].ReplicaId : null;
 
         /// <summary>Birden çok kopyanın etiketi bağlı (risk 15).</summary>
         public bool Mixed => Shares.Count > 1;
 
         public ShipmentOutcome Outcome =>
-            NewOriginReplicaId is not { } owner ? ShipmentOutcome.NoKnownOwner
+            NewOriginReplicaId is not { } owner || owner == SalesCommandService.PanelReplicaId
+                ? ShipmentOutcome.NoKnownOwner
             : owner == CurrentOriginReplicaId ? ShipmentOutcome.AlreadyOwner
             : ShipmentOutcome.Rewrite;
     }
@@ -117,11 +128,16 @@ public static class SalesModeDisable
     /// <summary>
     /// Verilen (Shipped olmayan) dosyaların planı: bağlı siparişleri ve lisansın kopya satırlarını okur. Dosyaları
     /// çağıran yükler — <c>--apply</c> izleyerek, aynı işlemde (sürüm jetonu).
+    ///
+    /// <para>Yayın dışı oturumdaki (<c>OffBroadcastDay</c> dolu) sipariş, masaüstünden eklenmiş olsa da (kaynağı o
+    /// masaüstü) sunucuda doğmuş sayılır (F2): Mod Off'ta hiçbir masaüstünde yerel kopyası yoktur, payı panelinkidir
+    /// (<see cref="SalesCommandService.PanelReplicaId"/>). Oturumun sahibi okunmaz (yayın dışı oturum sahipsiz doğar).</para>
     /// </summary>
     public static async Task<Plan> PlanAsync(
         LicenseDbContext db, Guid licenseId, IReadOnlyCollection<Shipment> shipments, CancellationToken ct)
     {
         var ids = shipments.Select(s => s.Id).ToList();
+        var panel = SalesCommandService.PanelReplicaId;
         var linked = ids.Count == 0
             ? []
             : await db.Orders.AsNoTracking()
@@ -129,8 +145,8 @@ public static class SalesModeDisable
                 .Select(o => new LinkedOrder(
                     o.Id,
                     o.ShipmentId!.Value,
-                    o.Session != null ? o.Session.OwnerReplicaId : null,
-                    o.OriginReplicaId,
+                    o.Session != null && o.Session.OffBroadcastDay == null ? o.Session.OwnerReplicaId : null,
+                    o.Session != null && o.Session.OffBroadcastDay != null ? panel : o.OriginReplicaId,
                     o.Price,
                     o.CancelledAt != null,
                     o.IsTentativeBackup))
@@ -151,8 +167,11 @@ public static class SalesModeDisable
     {
         var successors = Successors(replicas);
         var newest = new Dictionary<Guid, Guid>();
+        // Panel bir kopya değildir, zinciri yoktur.
         Guid Resolve(Guid replica) =>
-            newest.TryGetValue(replica, out var known) ? known : (newest[replica] = Newest(replica, successors));
+            replica == SalesCommandService.PanelReplicaId ? replica
+            : newest.TryGetValue(replica, out var known) ? known
+            : (newest[replica] = Newest(replica, successors));
 
         var byShipment = linked.GroupBy(o => o.ShipmentId).ToDictionary(g => g.Key, g => g.ToList());
         var plans = shipments
@@ -160,11 +179,13 @@ public static class SalesModeDisable
             .Select(s =>
             {
                 var orders = byShipment.GetValueOrDefault(s.Id) ?? [];
+                // Panelin payı tutarından bağımsız en sondadır (sınıf dokümanı, "Sunucuda doğan satış").
                 var shares = orders
                     .Where(o => o.Owner is not null)
                     .GroupBy(o => Resolve(o.Owner!.Value))
                     .Select(g => new OwnerShare(g.Key, g.Sum(o => o.LinkedAmount)))
-                    .OrderByDescending(share => share.Amount)
+                    .OrderBy(share => share.ReplicaId == SalesCommandService.PanelReplicaId)
+                    .ThenByDescending(share => share.Amount)
                     .ThenBy(share => share.ReplicaId, IdOrder)
                     .ToList();
                 return new ShipmentPlan(s.Id, s.OriginReplicaId, shares, orders.Count);

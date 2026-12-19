@@ -36,7 +36,20 @@ namespace OrderDeck.LicenseServer.Data;
 public static class ReadCommittedLock
 {
     /// <summary><paramref name="set"/>'in tablosu; ilişkisel sağlayıcıda <c>WITH (READCOMMITTEDLOCK)</c> ile okunur.</summary>
-    public static IQueryable<T> WithReadCommittedLock<T>(this DbSet<T> set) where T : class
+    public static IQueryable<T> WithReadCommittedLock<T>(this DbSet<T> set) where T : class =>
+        WithTableHint(set, "READCOMMITTEDLOCK");
+
+    /// <summary>
+    /// <paramref name="set"/>'in tablosu; ilişkisel sağlayıcıda <c>WITH (REPEATABLEREAD)</c> ile okunur: okunan satırın
+    /// paylaşımlı kilidi işlemin sonuna kadar tutulur. Yalnız açık bir işlemin içinde anlamlıdır. Okuma yazarın X kilidini
+    /// bekler (RCSI'da da); tutulan kilit de o satırı bundan sonra yazmak isteyeni bu işlemin commit'ine kadar bekletir
+    /// (ör. yayın dışı satışın lisans modu okuması ile <c>sales-sync disable</c>'ın mod yazımı). Kilitlenme kuralı
+    /// <see cref="WithReadCommittedLock{T}"/>'unkiyle aynı: kilit, işlemin kendi yazımlarından önce alınır.
+    /// </summary>
+    public static IQueryable<T> WithRepeatableRead<T>(this DbSet<T> set) where T : class =>
+        WithTableHint(set, "REPEATABLEREAD");
+
+    private static IQueryable<T> WithTableHint<T>(DbSet<T> set, string hint) where T : class
     {
         var db = set.GetService<ICurrentDbContext>().Context;
         if (!db.Database.IsRelational()) return set;
@@ -46,8 +59,8 @@ public static class ReadCommittedLock
         var table = entity.GetTableName()
             ?? throw new InvalidOperationException($"{typeof(T).Name} bir tabloya eşlenmemiş.");
         var schema = entity.GetSchema();
-        // Ad modelden gelir, dışarıdan veri almaz.
-        var sql = "SELECT * FROM " + (schema is null ? $"[{table}]" : $"[{schema}].[{table}]") + " WITH (READCOMMITTEDLOCK)";
+        // Ad modelden, ipucu bu sınıftan gelir; dışarıdan veri almaz.
+        var sql = "SELECT * FROM " + (schema is null ? $"[{table}]" : $"[{schema}].[{table}]") + $" WITH ({hint})";
         return set.FromSqlRaw(sql);
     }
 }

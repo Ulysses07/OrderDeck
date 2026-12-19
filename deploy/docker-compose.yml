@@ -239,6 +239,14 @@ services:
       SalesSync__MinClientVersion: "${SalesSync__MinClientVersion:-}"
       SalesSync__ScrubOrderTextOnPurge: "${SalesSync__ScrubOrderTextOnPurge:-true}"
       SalesSync__ForceEndSilenceMinutes: "${SalesSync__ForceEndSilenceMinutes:-15}"
+      # Yayın dışı satış (plan 2026-12-18 D05, D15). MinClientVersion = yayın
+      # dışı oturumu tanıyan ilk masaüstü sürümü; o sürüm yayımlanıp bütün
+      # bilgisayarlar güncellenene kadar BOŞ. Boş ya da bozuk değer kapalı-
+      # hatadır: "Ürün ekle" (add-sale) 409 off-broadcast-not-ready alır, toplu
+      # iptal etkilenmez. Doluyken masaüstünün add-sale'i bu sürümü ister.
+      # `:?` DEĞİL `:-`: eksik satır `config -q` kapısını düşürüp deploy'u
+      # kilitlemesin.
+      OffBroadcast__MinClientVersion: "${OffBroadcast__MinClientVersion:-}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
       # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı

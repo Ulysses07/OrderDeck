@@ -362,6 +362,53 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
         (await _kit.OrderAsync(linkedLate.Id)).Should().BeEquivalentTo(new { Price = 100m, SyncVersion = 2 });
     }
 
+    /// <summary>
+    /// Plan 2026-12-18 D09: komutun yayını bir yayın oturumu, <c>alsoSelectedIds</c> içinde yayın dışı bir sipariş (aynı
+    /// kodlu, aynı dosyaya bağlı). Yayın dışı satışın fiyatı satır başınadır: komut 409 <c>off-broadcast-price</c> alır
+    /// ve ret yayın dışı siparişi taşır. Hiçbir şey yazılmaz — yayın oturumundaki plan satırları dahil hiçbir fiyat,
+    /// <c>PaidPrice</c>, sürüm ve dosya tutarı değişmez. İstemcinin beklediği plan sunucununkiyle aynıdır: ret plan
+    /// uyuşmazlığından değil, yayın dışı seçimden gelir.
+    /// </summary>
+    [Fact]
+    public async Task KodFiyati_DigerSecimYayinDisi_Reddedilir()
+    {
+        (await _kit.ReadDbAsync(db => Task.FromResult(db.Database.IsSqlServer()))).Should().BeTrue();
+        var broadcast = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var offBroadcast = await SalesCommandsTests.SeedOffBroadcastSessionAsync(_kit, new DateOnly(2026, 12, 18));
+        var customer = Guid.NewGuid().ToString("N");
+        var shipment = await _kit.SeedShipmentAsync(customer, ShipmentStatus.Held, 200m, derived: true);
+        var linked = await _kit.SeedOrderAsync(broadcast, o => { o.CustomerId = customer; o.ShipmentId = shipment.Id; });
+        var unlinked = await _kit.SeedOrderAsync(broadcast);
+        var sold = await _kit.SeedOrderAsync(offBroadcast, o =>
+        {
+            o.CustomerId = customer;
+            o.ShipmentId = shipment.Id;
+            o.PrintedAt = null;
+            o.OriginReplicaId = Guid.Empty;
+        });
+
+        var resp = await _kit.SendAsync(_kit.SetCodePrice(
+            Guid.NewGuid(), broadcast, "A1", 120m, [linked, unlinked, sold], alsoSelected: [sold.Id]));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
+        var problem = await Kit.ProblemAsync(resp);
+        problem.GetProperty("title").GetString().Should().Be("off-broadcast-price");
+        problem.GetProperty("orderIds").EnumerateArray().Select(e => e.GetGuid()).Should().Equal(sold.Id);
+        foreach (var order in new[] { linked, unlinked, sold })
+            (await _kit.OrderAsync(order.Id)).Should().BeEquivalentTo(
+                new
+                {
+                    Price = 100m,
+                    PaidPrice = (decimal?)null,
+                    SyncVersion = 1,
+                    PriceSetAt = (DateTimeOffset?)null,
+                    PriceCorrectedAt = (DateTimeOffset?)null,
+                },
+                "hiçbir satır yazılmaz");
+        (await _kit.ShipmentAsync(shipment.Id)).Should().BeEquivalentTo(new { CumulativeAmount = 200m, Version = 1 });
+        (await _kit.LogsAsync()).Should().BeEmpty();
+    }
+
     // ── Uygulama kilidi ──────────────────────────────────────────────────────
 
     /// <summary>

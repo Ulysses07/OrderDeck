@@ -60,7 +60,7 @@ public static class SalesAuditReport
     /// işi kapatır).</param>
     /// <param name="ReportedShipping">Kargo ayarı bildiren kopyalar (en az bir değeri dolu).</param>
     /// <param name="ReplicasWithoutShipping">Hiç değer bildirmemiş (ya da kargoyu kapalı bildiren) kopya sayısı.</param>
-    /// <param name="PriceViolations">Tek fiyat ihlali olan yayınlar (DM5).</param>
+    /// <param name="PriceViolations">Tek fiyat ihlali olan yayınlar (DM5); yayın dışı oturumlar sayılmaz.</param>
     /// <param name="DuplicateDeductions">Aynı müşteri satırı × kapsamda birden çok geri alınmamış düşüm (§6.6).</param>
     /// <param name="ShipmentsWithoutOrigin">Shipped olmayan ve OriginReplicaId'si boş dosyalar.</param>
     /// <param name="ShipmentsWithAmountWithoutLinks">Shipped olmayan, tutarı &gt; 0 ve bağlı siparişi olmayan dosyalar.</param>
@@ -225,13 +225,15 @@ public static class SalesAuditReport
     /// vardır (#508 F1). Kurallar ortak koddan (<see cref="LabelRules"/>) ve bellekte: SQL harmanı Türkçe harfleri
     /// katlamaz. Yayının her kodu için (kırpılmış kod, harf duyarsız) kodun etiketleri <see cref="LabelRules.SameCode"/>
     /// ile seçilir, fiyat <see cref="LabelRules.CodePrice(IReadOnlyList{LabelFacts}, Func{string, SalesShipmentStatus?})"/>;
-    /// o fiyattan farklı bir düzeltilebilir etiket varsa kod ihlaldedir.
+    /// o fiyattan farklı bir düzeltilebilir etiket varsa kod ihlaldedir. Yayın dışı oturumlar (<c>OffBroadcastDay</c>
+    /// dolu) dışarıda kalır: orada her satış ayrı anlaşmadır, fiyat satır başınadır (plan 2026-12-18 D09).
     /// </summary>
     private static async Task<IReadOnlyList<PriceViolation>> PriceViolationsAsync(
         LicenseDbContext db, Guid licenseId, CancellationToken ct)
     {
         var orders = await db.Orders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && o.SessionId != null && o.Code != null)
+            .Where(o => o.LicenseId == licenseId && o.SessionId != null && o.Code != null
+                        && (o.Session == null || o.Session.OffBroadcastDay == null))
             .Select(o => new
             {
                 SessionId = o.SessionId!.Value, o.Id, o.Code, o.Price, o.AddedAt, o.PrintedAt, o.CancelledAt,

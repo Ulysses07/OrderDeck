@@ -20,6 +20,10 @@ public sealed class SalesCommandRejection : Exception
     public const string CodeHandingOver = "handing-over";
     public const string CodeOwnerActive = "owner-active";
     public const string CodeTooManyCandidates = "too-many-candidates";
+    public const string CodeProductUnavailable = "product-unavailable";
+    public const string CodeCustomerUnavailable = "customer-unavailable";
+    public const string CodeOffBroadcastPrice = "off-broadcast-price";
+    public const string CodeSelectionChanged = "selection-changed";
 
     private SalesCommandRejection(
         int statusCode,
@@ -231,6 +235,64 @@ public sealed class SalesCommandRejection : Exception
         new(StatusCodes.Status409Conflict, CodeContentConflict, "Bu sipariş Id'si sunucuda zaten kullanılıyor.",
             new Dictionary<string, object?> { ["orderId"] = orderId },
             withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>product-unavailable</c> (<c>add-sale</c>, plan 2026-12-18 D06): satılan ürünlerden biri bu lisansta yok,
+    /// arşivli, ya da satırın varyantı pasif, başka ürünün ya da eksenli üründe eksik. Katalog ürün kilidi altında okunur;
+    /// tek uygun olmayan satır bütün satışı reddeder, hiçbir şey (günün oturumu dahil) yazılmaz. Ret satılamayan ürünleri
+    /// (<c>productIds</c>) taşır; istemci seçimi yenileyip yeni istekle dener.
+    /// </summary>
+    public static SalesCommandRejection ProductUnavailable(IReadOnlyList<Guid> productIds) =>
+        new(StatusCodes.Status409Conflict, CodeProductUnavailable,
+            "Seçilen ürünlerden bazıları artık satılamıyor; ürün listesini yenileyip tekrar deneyin.",
+            new Dictionary<string, object?> { ["productIds"] = productIds },
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>mode-off</c> (<c>add-sale</c>, F1): girişin kapısından sonra, işlemin içinde kilitle yeniden okunan mod Off —
+    /// <c>sales-sync disable</c> bu arada commit etti. Girişin kendi retiyle aynı kod ve metin
+    /// (<see cref="SalesCommandService.CodeModeOff"/>); hiçbir şey yazılmaz.
+    /// </summary>
+    public static SalesCommandRejection ModeOff() =>
+        new(StatusCodes.Status409Conflict, SalesCommandService.CodeModeOff, SalesCommandService.ModeOffDetail,
+            new Dictionary<string, object?>(),
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>customer-unavailable</c> (<c>add-sale</c>, plan 2026-12-18 D06): müşterinin bu lisansta satılabilir bir asıl
+    /// kaydı yok — projeksiyonu hiç gelmemiş, başka lisansın, ya da asıl kaydı KVKK ile silinmiş. Hiçbir şey yazılmaz.
+    /// </summary>
+    public static SalesCommandRejection CustomerUnavailable() =>
+        new(StatusCodes.Status409Conflict, CodeCustomerUnavailable,
+            "Müşteri kaydı bulunamadı ya da silinmiş.",
+            new Dictionary<string, object?>(),
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>off-broadcast-price</c> (<c>set-code-price</c>, plan 2026-12-18 D09): komutun yayını ya da plan adaylarından
+    /// birinin oturumu yayın dışı satış oturumudur (<c>OffBroadcastDay</c> dolu). O oturumda "bir kodun tek fiyatı" (DM5)
+    /// yoktur: her satış ayrı anlaşmadır, fiyat satır başınadır; düzeltme iptal edip yeniden eklemektir. Kalıcıdır,
+    /// yeniden denenmez; hiçbir şey yazılmaz (yayın oturumundaki plan satırları da). Ret adaylardaki yayın dışı
+    /// siparişleri (<c>orderIds</c>, Id'ye göre sıralı) taşır.
+    /// </summary>
+    public static SalesCommandRejection OffBroadcastPrice(IReadOnlyList<Guid> orderIds) =>
+        new(StatusCodes.Status409Conflict, CodeOffBroadcastPrice,
+            "Yayın dışı satışın fiyatı satır başına. İptal edip yeniden ekleyin.",
+            new Dictionary<string, object?> { ["orderIds"] = orderIds },
+            withCurrent: false);
+
+    /// <summary>
+    /// 409 <c>selection-changed</c> (<c>cancel-unshipped</c>, plan 2026-12-18 D11, tasarım §6 "Toplu iptalin sunucu
+    /// yolu"): müşterinin kargo kilidi altında yeniden okunan seçimden en az bir satır artık iptal edilebilir değil
+    /// (<see cref="UnshippedCancellation.IsEligible"/>: bu arada kargoya çıktı, iptal edildi, ya da kişinin değil). Seçimin
+    /// tamamı reddedilir, hiçbir şey yazılmaz. Ret uymayan satırları (<c>orderIds</c>, Id'ye göre sıralı) ve seçimin güncel
+    /// hâlini (<c>current</c>) taşır; istemci listeyi yenileyip yeniden seçer.
+    /// </summary>
+    public static SalesCommandRejection SelectionChanged(IReadOnlyList<Guid> orderIds) =>
+        new(StatusCodes.Status409Conflict, CodeSelectionChanged,
+            "Seçilen satırlardan bazıları bu arada kargoya çıktı ya da değişti; listeyi yenileyip yeniden seçin.",
+            new Dictionary<string, object?> { ["orderIds"] = orderIds },
+            withCurrent: true);
 
     /// <summary>
     /// 409 <c>shipment-shipped</c> (K6): kargoya verilmiş dosyaya bağlı siparişin fiyatı değişmez — dosyanın tutarı

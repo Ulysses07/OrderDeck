@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -67,22 +68,28 @@ public sealed class CancelCommandHandler : ISalesCommandHandler
             var changed = new List<Guid>();
             var skipped = new List<Guid>();
             foreach (var id in payload.Items)
-            {
-                var order = orders[id];
-                if (order.CancelledAt is not null)
-                {
-                    skipped.Add(id);
-                    continue;
-                }
-
-                order.CancelledAt = scope.Now;
-                order.CancelReason = payload.Reason;
-                order.CancelSetAt = scope.Now;
-                scope.MarkChanged(order, OrderUnit.Cancel);
-                changed.Add(id);
-            }
+                (Apply(scope, orders[id], payload.Reason) ? changed : skipped).Add(id);
 
             return new SalesCommandOutcome(changed, skipped);
         }
+    }
+
+    /// <summary>
+    /// Bir siparişin iptal birimi; <c>cancel</c> ve toplu iptal (<c>cancel-unshipped</c>, plan 2026-12-18 D11) aynı
+    /// değişikliği yazar. Zaten iptal edilmiş sipariş atlanır: hiçbir alanı ve sürümü değişmez. Öbüründe
+    /// <c>CancelledAt</c> ve birim damgası <c>CancelSetAt</c> komutun sunucu anı, <c>CancelReason</c> verilen neden;
+    /// sipariş <see cref="OrderUnit.Cancel"/> birimiyle değişmiş bildirilir (K7 dosya türetmesi ve stok defteri servisin).
+    /// Görünürlüğü ve beklenen sürümü çağıran denetler.
+    /// </summary>
+    /// <returns><c>true</c>: iptal yazıldı. <c>false</c>: sipariş zaten iptal edilmişti.</returns>
+    internal static bool Apply(SalesCommandScope scope, Order order, string reason)
+    {
+        if (order.CancelledAt is not null) return false;
+
+        order.CancelledAt = scope.Now;
+        order.CancelReason = reason;
+        order.CancelSetAt = scope.Now;
+        scope.MarkChanged(order, OrderUnit.Cancel);
+        return true;
     }
 }

@@ -71,7 +71,9 @@ public enum SalesCommandStatus
     /// <summary>5xx ya da çözümlenemeyen yanıt: komut uygulanmış olabilir; aynı niyet aynen yeniden gönderilir.</summary>
     Failed,
 
-    /// <summary>400: istemci hatası (geçersiz zarf, yük ya da bilinmeyen satır); yeniden denenmez.</summary>
+    /// <summary>400: istemci hatası (geçersiz zarf, yük ya da bilinmeyen satır); yeniden denenmez. Yayın dışı satışın ve
+    /// fiyat düzeltmesinin iş kuralı retleri de (409 <c>off-broadcast-not-ready</c>, <c>product-unavailable</c>,
+    /// <c>customer-unavailable</c>, <c>off-broadcast-price</c>) bu kesin rettir, kendi metinleriyle.</summary>
     Invalid,
 
     /// <summary>Hiç istek gitmedi: yerel kip Off, zarf hazır değil (geri yüklemeden sonra kip tazelenmedi, kimlik yok)
@@ -418,7 +420,11 @@ public sealed class SalesCommandClient
                 var status = problem.Code == SalesCommandProblemCodes.PlanStale
                     ? SalesCommandStatus.PlanStale
                     : SalesCommandStatus.Stale;
-                return Outcome(status, current, SalesCommandMessages.Stale, rows, problem: problem);
+                // add-sale'in stale'i var olan satırdan değil ürünün yapı kilidinden gelir (plan 2026-12-18 D06).
+                var staleMessage = current.Kind == SalesCommandKinds.AddSale
+                    ? SalesCommandMessages.OffBroadcastSaleBusy
+                    : SalesCommandMessages.Stale;
+                return Outcome(status, current, staleMessage, rows, problem: problem);
             }
             return Rejected(current, problem, rows, interactive, licenseId.Value);
         }
@@ -462,6 +468,20 @@ public sealed class SalesCommandClient
             case SalesCommandProblemCodes.ModeOff:
                 RaiseModeOffDetected();
                 return Outcome(SalesCommandStatus.ModeOff, intent, SalesCommandMessages.ModeOff, rows, problem: problem);
+            // Yayın dışı satışın ve fiyat düzeltmesinin iş kuralı retleri (plan 2026-12-18 D05, D06, D09): istemci
+            // hatası değil, uyarı günlüğü yok; kesin ret, yeniden gönderilmez.
+            case SalesCommandProblemCodes.OffBroadcastNotReady:
+                return Outcome(SalesCommandStatus.Invalid, intent, SalesCommandMessages.OffBroadcastSaleNotReady, rows,
+                    problem: problem);
+            case SalesCommandProblemCodes.ProductUnavailable:
+                return Outcome(SalesCommandStatus.Invalid, intent, SalesCommandMessages.OffBroadcastProductUnavailable,
+                    rows, problem: problem);
+            case SalesCommandProblemCodes.CustomerUnavailable:
+                return Outcome(SalesCommandStatus.Invalid, intent, SalesCommandMessages.OffBroadcastCustomerUnavailable,
+                    rows, problem: problem);
+            case SalesCommandProblemCodes.OffBroadcastPrice:
+                return Outcome(SalesCommandStatus.Invalid, intent, SalesCommandMessages.OffBroadcastPrice, rows,
+                    problem: problem);
             default:
                 _log.LogWarning("Satış komutu {Kind} {CommandId}: istemci hatası sayılan ret {Code}", intent.Kind,
                     intent.CommandId, problem.Code);

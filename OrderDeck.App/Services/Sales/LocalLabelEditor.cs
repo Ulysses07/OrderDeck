@@ -51,6 +51,9 @@ public sealed class LocalLabelEditor(LabelService labels, ShipmentService? shipm
     /// <summary>Yerel düzenleyici işareti hep eşzamanlı bitirir: arka plan sonucu yok, hiç gelmez.</summary>
     public event EventHandler<PendingSalesCommandsSettled>? DeferredPrintSettled { add { } remove { } }
 
+    /// <summary>Yerel düzenleyici komut göndermez: hiç gelmez.</summary>
+    public event EventHandler? CommandLabelsWritten { add { } remove { } }
+
     public IReadOnlySet<string> PrintHeldRows(IReadOnlyCollection<string> labelIds) => new HashSet<string>();
 
     public Task<SalesEditResult> UncancelAsync(IReadOnlyList<string> labelIds, CancellationToken ct = default)
@@ -79,4 +82,11 @@ public sealed class LocalLabelEditor(LabelService labels, ShipmentService? shipm
         SalesBackupRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default) =>
         Task.FromResult(SalesBackupResult.Added(labels.AddBackup(
             request.ParentLabelId, request.Platform, request.Username, request.DisplayName, request.MessageText)));
+
+    /// <summary>Yayın dışı satışın yazıcısı sunucudur (plan 2026-12-18 W05): yerel düzenleyicide hiç yapılmaz.</summary>
+    public string? OffBroadcastSaleBlockedReason => SalesCommandMessages.OffBroadcastSaleModeOff;
+
+    public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
+        SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default) =>
+        Task.FromResult(SalesOffBroadcastSaleResult.Failed(SalesCommandMessages.OffBroadcastSaleModeOff));
 }

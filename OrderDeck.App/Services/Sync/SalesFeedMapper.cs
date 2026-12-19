@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OrderDeck.Core.Sales;
 using OrderDeck.Licensing.Api.Models;
@@ -9,8 +10,9 @@ namespace OrderDeck.App.Services.Sync;
 /// <summary>
 /// Satış akışının tel kayıtlarını (<see cref="SalesChangesPage"/>, spec 2026-10-13 §4.4) Core'un yerel biçimine çevirir
 /// (<see cref="SalesFeedItem"/>): GUID'ler "N" biçimli metin, zamanlar unix saniye, oturumun virgüllü platformları
-/// liste, dosyanın teldeki durumu (<c>recipientpays</c>) yerel enum. Saf: G/Ç yok, durum yok. Müşteri Id'si ham
-/// geçer — sunucu GUID olmayan değeri aynen saklar, "N" olmayan yazımı ham sayar (taslağın Id'si de aynı metin).
+/// liste, dosyanın teldeki durumu (<c>recipientpays</c>) yerel enum, yayın dışı günü <c>yyyy-MM-dd</c> metin.
+/// Saf: G/Ç yok, durum yok. Müşteri Id'si ham geçer — sunucu GUID olmayan değeri aynen saklar, "N" olmayan yazımı
+/// ham sayar (taslağın Id'si de aynı metin).
 ///
 /// <para>Öğe başına çevrilir: bozuk tek öğe (bilinmeyen tür ya da durum) <see cref="FormatException"/> atar ve akış
 /// servisi onu uygulanamayan öğe sayar (U10); sayfanın geri kalanı çevrilmeye devam eder.</para>
@@ -36,7 +38,8 @@ internal static class SalesFeedMapper
         Platforms: SplitPlatforms(s.Platforms),
         Notes: s.Notes,
         OwnerMachineName: s.OwnerMachineName,
-        ReleasedAt: s.ReleasedAt?.ToUnixTimeSeconds());
+        ReleasedAt: s.ReleasedAt?.ToUnixTimeSeconds(),
+        OffBroadcastDay: s.OffBroadcastDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
 
     public static SalesFeedOrder ToCore(SalesOrderItem o) => new(
         Id: o.Id.ToString("N"),

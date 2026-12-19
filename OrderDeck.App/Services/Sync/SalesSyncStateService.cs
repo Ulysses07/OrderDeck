@@ -27,6 +27,8 @@ public enum SalesStateTourOutcome
 /// Son <c>sales/state</c> yanıtının bellekteki kopyası (§4.5). W1 yalnız saklar; mod, canlı yayın başlıkları,
 /// asgari sürüm ve sessizlik eşiği W2'nin (kip geçişleri, çip, force-end) girdisidir.
 /// </summary>
+/// <param name="OffBroadcastReady">Sunucu yayın dışı satışı bu lisansta açtı (plan 2026-12-18 W05, D15): "Ürün
+/// ekle"nin hazır bilgisi.</param>
 public sealed record SalesStateSnapshot(
     string LicenseKey,
     int Mode,
@@ -40,7 +42,8 @@ public sealed record SalesStateSnapshot(
     BankCountDto? Bank = null,
     bool SupportsShipmentSubset = false,
     bool SupportsManualShipmentCandidateProof = false,
-    bool BankCountFailed = false);
+    bool BankCountFailed = false,
+    bool OffBroadcastReady = false);
 
 /// <summary>Banka görünümü ve seçimli kargo için doğrulanan tek satış durumu gözlemi.</summary>
 public sealed record BankStateObservation(
@@ -514,7 +517,8 @@ public sealed class SalesSyncStateService
             state.Bank,
             state.SupportsShipmentSubset,
             state.SupportsManualShipmentCandidateProof,
-            state.BankCountFailed);
+            state.BankCountFailed,
+            state.OffBroadcastReady);
 
         try
         {

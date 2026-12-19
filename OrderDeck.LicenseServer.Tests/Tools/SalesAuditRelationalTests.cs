@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sales;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using OrderDeck.LicenseServer.Tools;
@@ -145,6 +146,61 @@ public sealed class SalesAuditRelationalTests : IAsyncLifetime
         error.Should().Contain("Lisans bulunamadı");
         output.Should().BeEmpty("yazım hatalı Id sıfırlı, 'temiz' bir rapor üretmemeli");
         (await TableFingerprintsAsync()).Should().Equal(before);
+    }
+
+    /// <summary>
+    /// Plan 2026-12-18 D09: yayın dışı oturumda kod fiyatı birliği (DM5) yoktur — her satış ayrı anlaşmadır, fiyat satır
+    /// başınadır. Aynı SK kodunun farklı fiyatlı düzeltilebilir satırları yayın dışı oturumda ihlal sayılmaz; yayın
+    /// oturumundaki aynı durum sayılmaya devam eder.
+    /// </summary>
+    [Fact]
+    public async Task Denetim_YayinDisiFarkliFiyatIhlalDegil()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var accountId = Guid.NewGuid();
+        var licenseId = Guid.NewGuid();
+        var broadcast = Guid.NewGuid();
+        var broadcastReleasedAt = now.AddHours(-48);
+        var offBroadcast = Guid.NewGuid();
+        var day = new DateOnly(2026, 12, 18);
+        var (dayStart, dayEnd) = OffBroadcastCalendar.Window(day);
+        var openedAt = dayStart.AddHours(10);
+
+        await WithDbAsync(async db =>
+        {
+            db.Database.IsSqlServer().Should().BeTrue();
+            db.Customers.Add(new Customer
+            {
+                Id = accountId, Email = $"yayinci-{Guid.NewGuid():N}@example.test", Name = "Denetim Testi",
+                PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = now,
+            });
+            db.Licenses.Add(new License
+            {
+                Id = licenseId, CustomerId = accountId, LicenseKey = "sa-" + Guid.NewGuid().ToString("N")[..12],
+                SkuCode = "STD", ActivationSlots = 2, IssuedAt = now, ExpiresAt = now.AddYears(1),
+            });
+            db.StreamSessions.AddRange(
+                NewSession(
+                    licenseId, broadcast, now.AddHours(-50), broadcastReleasedAt, Guid.NewGuid(), broadcastReleasedAt),
+                new StreamSession
+                {
+                    Id = offBroadcast, LicenseId = licenseId, Title = OffBroadcastCalendar.Title(day),
+                    StartedAt = dayStart, EndedAt = dayEnd, ReleasedAt = openedAt, Platforms = "", UpdatedAt = openedAt,
+                    OffBroadcastDay = day,
+                });
+            db.Orders.AddRange(
+                NewOrder(licenseId, broadcast, Guid.NewGuid().ToString("N"), "SK1042", 500m, broadcastReleasedAt),
+                NewOrder(licenseId, broadcast, Guid.NewGuid().ToString("N"), "SK1042", 450m, broadcastReleasedAt),
+                NewOrder(licenseId, offBroadcast, Guid.NewGuid().ToString("N"), "SK1042", 500m, openedAt),
+                NewOrder(licenseId, offBroadcast, Guid.NewGuid().ToString("N"), "SK1042", 450m, openedAt));
+            await db.SaveChangesAsync();
+        });
+
+        SalesAuditReport.Result r = null!;
+        await WithDbAsync(async db => r = (await SalesAuditReport.BuildAsync(db, licenseId, now, default))!);
+
+        // Yayın dışı oturum listede yok: orada farklı fiyat ihlal değildir.
+        r.PriceViolations.Should().Equal(new SalesAuditReport.PriceViolation(broadcast, 1));
     }
 
     // ── Tohum ─────────────────────────────────────────────────────────────────

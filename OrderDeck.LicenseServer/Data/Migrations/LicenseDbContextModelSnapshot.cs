@@ -1827,6 +1827,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(40)
                         .HasColumnType("nvarchar(40)");
 
+                    b.Property<DateTimeOffset?>("OffBroadcastSalesEnabledAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<DateTimeOffset?>("OperatorSectionsEnabledAt")
                         .HasColumnType("datetimeoffset");
 
@@ -3886,6 +3889,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("nvarchar(2000)");
 
+                    b.Property<DateOnly?>("OffBroadcastDay")
+                        .HasColumnType("date");
+
                     b.Property<string>("OwnerMachineName")
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
@@ -3921,6 +3927,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasFilter("[ReleasedAt] IS NULL");
 
                     b.HasIndex("LicenseId", "ChangeSeq");
+
+                    b.HasIndex("LicenseId", "OffBroadcastDay")
+                        .IsUnique()
+                        .HasFilter("[OffBroadcastDay] IS NOT NULL");
 
                     b.HasIndex("LicenseId", "StartedAt");
 
