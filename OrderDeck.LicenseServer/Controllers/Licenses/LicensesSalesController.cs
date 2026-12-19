@@ -577,7 +577,9 @@ public sealed class LicensesSalesController : ControllerBase
             else
             {
                 var changed = false;
-                if (session.OwnerReplicaId is null)
+                // Günün yayın dışı oturumu (OffBroadcastDay dolu, plan 2026-12-18 D03) sunucuda sahipsiz doğar, hiçbir
+                // bilgisayarın yayını değildir: sahibi doldurulmaz (F3), aşağıda başka kopyanınki gibi dokunulmaz.
+                if (session.OwnerReplicaId is null && session.OffBroadcastDay is null)
                 {
                     session.OwnerReplicaId = caller;
                     changed = true;
