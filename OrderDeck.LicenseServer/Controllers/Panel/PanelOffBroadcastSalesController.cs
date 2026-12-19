@@ -387,10 +387,18 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
     }
 
     /// <summary>
-    /// Komut sonucunu yanıta çevirir: başarı 200, ret ProblemDetails (<c>title</c> = kod, ek üyeler komutunkiler).
-    /// Retin satırları akış biçimindedir (ad, kullanıcı adı, mesaj metni; seçimdeki başka müşterinin satırı dahil):
-    /// <c>current</c> panelde yalnız kimlik, sürüm ve iptal durumudur; dosyaların akış biçimi (<c>currentShipments</c>)
-    /// panel sözleşmesinde yoktur, gönderilmez.
+    /// Retin panele taşınan ekleri (PA-01, izin listesi): satır ve ürün kimlikleri. Masaüstü sözleşmesinin öbür ekleri
+    /// (ör. <c>session-live</c>'ın yayının sahibi bilgisayarın adı, son sinyali ve yayın kimliği) <c>orders</c> elemanına
+    /// gösterilmez; yeni bir ek de buraya eklenmeden panele çıkmaz.
+    /// </summary>
+    private static readonly HashSet<string> PanelExtensions =
+        new(StringComparer.Ordinal) { "orderIds", "productIds", "orderId" };
+
+    /// <summary>
+    /// Komut sonucunu yanıta çevirir: başarı 200, ret ProblemDetails (<c>title</c> = kod, ek üyeler yalnız
+    /// <see cref="PanelExtensions"/> ve <c>current</c>). Retin satırları akış biçimindedir (ad, kullanıcı adı, mesaj
+    /// metni; seçimdeki başka müşterinin satırı dahil): <c>current</c> panelde yalnız kimlik, sürüm ve iptal durumudur;
+    /// dosyaların akış biçimi (<c>currentShipments</c>) panel sözleşmesinde yoktur, gönderilmez.
     /// </summary>
     private IActionResult Reply<T>(SalesCommandReply reply, Func<SalesCommandResponse, T> success)
     {
@@ -403,7 +411,6 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
                 var details = (ProblemDetails)problem.Value!;
                 foreach (var (key, value) in failed.Extensions)
                 {
-                    if (key == "currentShipments") continue;
                     if (key == "current")
                     {
                         if (value is IEnumerable<SalesOrderItem> rows)
@@ -412,7 +419,7 @@ public sealed class PanelOffBroadcastSalesController : ControllerBase
                                 .ToList();
                         continue;
                     }
-                    details.Extensions[key] = value;
+                    if (PanelExtensions.Contains(key)) details.Extensions[key] = value;
                 }
                 return problem;
             default:

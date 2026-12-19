@@ -476,4 +476,149 @@ public sealed class MainShellSalesFeedTests : IDisposable
         s.Vm.OffBroadcastUnprintedCount.Should().Be(1, "kart kapanınca sayaç tazelenir");
         s.Vm.HasOffBroadcastUnprinted.Should().BeTrue();
     });
+
+    // M1 incelemesi: müşteri araması ve kara liste kartı kabuğun açılış yolundan (ShowCustomerDetailAsync) geçmeden açar.
+    // Kartın yazımı komut yanıtıyla yerele iner, akış olayı üretmez; "Yayın dışı (N)" açılış yoluna değil yazıma bağlıdır.
+
+    /// <summary>Kart çekmecesinin sahte yığını: "Ürün ekle" açılınca testin verdiği işi yapar.</summary>
+    private sealed class ScriptedDrawers : IDrawerService
+    {
+        public Func<Task<bool>>? OnShow { get; set; }
+
+        public Task<bool> ShowAsync(string title, Func<Drawer, object> buildContent) =>
+            OnShow?.Invoke() ?? Task.FromResult(false);
+
+        public bool CloseTop() => false;
+    }
+
+    /// <summary>Bakiye isteği için sessiz 404.</summary>
+    private sealed class NotFoundHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+    }
+
+    /// <summary>Müşteri aramasının açtığı gibi kart: DI'daki görünüm modeli yüklenir ve çekmeceye konur; kabuğun açılış
+    /// yolu koşmaz. Yönlendirici ve yerel katalog kopyası yatağınki.</summary>
+    private static OrderDeck.App.ViewModels.CustomerDetailViewModel SearchOpenedCard(
+        OffShell s, IDrawerService drawers, Guid customer)
+    {
+        var balanceApi = new LicenseApiClient(
+            new HttpClient(new NotFoundHandler()) { BaseAddress = new Uri("https://stub") }, new LicenseTokenStore());
+        var card = new OrderDeck.App.ViewModels.CustomerDetailViewModel(s.Bed.Customers, s.Bed.LabelRepo, s.Bed.Labels,
+            new GiveawayRepository(s.Bed.Db), new StreamSessionService(s.Bed.Sessions, new SystemClock()), balanceApi,
+            drawers, editor: s.Bed.Router, catalog: new CatalogReplicaRepository(s.Bed.Db));
+        card.Load(N(customer)).Should().BeTrue();
+        return card;
+    }
+
+    [Fact]
+    public void AramadanAcilanKart_UrunEkle_SayacYazimlaTazelenir()
+        => RunOnOwnDispatcher(async () =>
+    {
+        using var s = BuildOffBroadcast();
+        s.Bed.Server.OffBroadcastReady = true;
+        var customer = s.Bed.SaleCustomer();
+        var mug = Guid.NewGuid();
+        s.Bed.Server.SeedSaleProduct(mug, "SK00202", "Kupa");
+        new CatalogReplicaRepository(s.Bed.Db).Replace(
+            [new OrderDeck.Core.Catalog.CatalogProduct(N(mug), null, "SK00202", "SK00202", "Kupa", 120m, null,
+                null, null, null, null, null, 0)],
+            [new OrderDeck.Core.Catalog.CatalogVariant(N(Guid.NewGuid()), N(mug), null, null, null, true, 0)],
+            [], []);
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(0);
+        var drawers = new ScriptedDrawers();
+        var card = SearchOpenedCard(s, drawers, customer);
+        drawers.OnShow = async () =>
+        {
+            var sale = card.OffBroadcastSale!;
+            sale.SearchText = "kupa";
+            sale.AddCommand.Execute(sale.Results.Single());
+            await sale.SaveCommand.ExecuteAsync(null);
+            sale.Error.Should().BeNull();
+            sale.IsSaved.Should().BeTrue();
+            return true;
+        };
+
+        await card.AddOffBroadcastSaleCommand.ExecuteAsync(null);
+        await Dispatcher.Yield(DispatcherPriority.Background);
+
+        s.Bed.Server.CommandCalls.Should().ContainSingle(c => c.Command.Kind == "add-sale", "ön koşul: satış yazıldı");
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(1, "kartın satışı sayaca kabuğun açılış yolu olmadan da girer");
+        s.Vm.HasOffBroadcastUnprinted.Should().BeTrue("liste düğmesi görünür");
+    });
+
+    [Fact]
+    public void AramadanAcilanKart_Iptal_SayactanDuser()
+        => RunOnOwnDispatcher(async () =>
+    {
+        Guid a = default, customer = default;
+        using var s = BuildOffBroadcast(bed =>
+        {
+            customer = bed.SaleCustomer();
+            var day = bed.Server.SeedOffBroadcastSession(Gun17);
+            a = bed.RemoteOrder(day, customer, 120m, printed: false);
+            bed.RemoteOrder(day, customer, 130m, printed: false);
+        });
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(2);
+        var card = SearchOpenedCard(s, new ScriptedDrawers(), customer);
+
+        await card.CancelLabelsAsync([N(a)], CancelReasonCodes.Customer);
+        await Dispatcher.Yield(DispatcherPriority.Background);
+
+        s.Bed.LabelRepo.GetById(N(a))!.CancelledAt.Should().NotBeNull("ön koşul: iptal komut yanıtıyla yerele yazıldı");
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(1, "karttan iptal edilen yayın dışı satış sayaçtan düşer");
+    });
+
+    // m1 (PM kararı): yayın dışı listesinden kuyruğa alınmış satır "Seçilenleri Sil" (Delete) ve "Hepsini Temizle" ile
+    // yalnız kuyruktan çıkar, "Yayın dışı" listesine döner: satış iptal edilmez, sunucuya komut gitmez, stok değişmez.
+    // Yayın dışı satışın iptali müşteri kartının "İptal et"indedir. Canlı yayının kuyruk satırı bugünkü gibi iptal edilir.
+    [Fact]
+    public void KuyruktanSil_YayinDisiSatiriIptalEtmez_ListeyeDondurur()
+        => RunOnOwnDispatcher(async () =>
+    {
+        Guid a = default, b = default;
+        using var s = BuildOffBroadcast(bed =>
+        {
+            var customer = bed.RemoteCustomer();
+            var day = bed.Server.SeedOffBroadcastSession(Gun17);
+            a = bed.RemoteOrder(day, customer, 120m, printed: false);
+            b = bed.RemoteOrder(day, customer, 130m, printed: false);
+        });
+        MainShellTestHarness.EnqueueLabel(s.Vm, "canli_alici", 100m);
+        var live = s.Vm.PrintQueue.Single();
+        s.Vm.EnqueueOffBroadcastLabels([N(a), N(b)]).Should().Be(2);
+
+        // Hepsini Temizle, karışık kuyruk: onay yalnız canlı yayının satırını iptal edilecek sayar; reddedilince dokunulmaz.
+        await s.Vm.ClearQueueCommand.ExecuteAsync(null);
+
+        var asked = s.H.Dialogs.Confirmations.Should().ContainSingle().Subject.Message;
+        asked.Should().Contain("Kuyruktaki 1 etiket iptal edilecek")
+            .And.Contain("yayın dışı listesinden alınan 2 etiket listeye döner");
+        s.Vm.PrintQueue.Should().HaveCount(3, "onay reddedildi");
+
+        // Seçilenleri Sil, karışık seçim: canlı satır iptal edilir, yayın dışı satır listeye döner.
+        s.Vm.SelectedQueueItems.Add(live);
+        s.Vm.SelectedQueueItems.Add(s.Vm.PrintQueue.Single(r => r.Id == N(a)));
+        await s.Vm.RemoveSelectedFromQueueCommand.ExecuteAsync(null);
+
+        s.Vm.PrintQueue.Select(r => r.Id).Should().Equal(N(b));
+        s.Vm.SelectedQueueItems.Should().BeEmpty();
+        s.Bed.LabelRepo.GetById(live.Id)!.CancelReason.Should().Be(CancelReasonCodes.QueueRemoved,
+            "canlı yayının kuyruk satırı bugünkü gibi iptal edilir");
+        s.Bed.LabelRepo.GetById(N(a))!.CancelledAt.Should().BeNull("yayın dışı satış iptal edilmez");
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(2, "satır listeye döner");
+
+        // Hepsini Temizle, yalnız yayın dışı satır: iptal edilecek satır yok, onay sorulmaz.
+        await s.Vm.ClearQueueCommand.ExecuteAsync(null);
+
+        s.Vm.PrintQueue.Should().BeEmpty();
+        s.H.Dialogs.Confirmations.Should().HaveCount(1, "iptal edilecek satır yokken onay sorulmaz");
+        s.Bed.LabelRepo.GetById(N(b))!.CancelledAt.Should().BeNull();
+        s.Vm.OffBroadcastUnprintedCount.Should().Be(2);
+        s.Bed.Server.CommandCalls.Should().BeEmpty("yayın dışı satışın iptali sunucuya gitmez");
+        s.Bed.Server.AllOrders().Where(o => o.Row.Id == a || o.Row.Id == b)
+            .Should().HaveCount(2).And.OnlyContain(o => o.Row.CancelledAt == null);
+        s.H.Dialogs.Shown.Should().BeEmpty("açılır pencere yok");
+    });
 }

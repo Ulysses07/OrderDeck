@@ -466,4 +466,13 @@ public interface ILabelEditor : IShipmentEditor
     /// </summary>
     Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
         SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default);
+
+    /// <summary>
+    /// Bir düzenleme komutunun yanıtı yerel satırları yazdı: yayın dışı satış (<see cref="AddOffBroadcastSaleAsync"/>) ya
+    /// da komut yolundaki iptal, iptali geri alma, yedek onayı (<see cref="CancelAsync"/>, <see cref="UncancelAsync"/>,
+    /// <see cref="ConfirmBackupAsync"/>). Akış turu bu satırları değişmemiş bulur, <c>SalesChanged</c> yükselmez; kartın
+    /// hangi yoldan açıldığından bağımsız olarak "Yayın dışı (N)" sayacı bununla tazelenir. Komutun iş parçacığından
+    /// gelir, dinleyici arayüzü dispatcher'a taşımalı. Mod Off'ta hiç gelmez.
+    /// </summary>
+    event EventHandler? CommandLabelsWritten;
 }

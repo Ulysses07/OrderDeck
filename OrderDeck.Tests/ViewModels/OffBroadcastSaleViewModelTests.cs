@@ -207,6 +207,38 @@ public sealed class OffBroadcastSaleViewModelTests : IDisposable
         card.OffBroadcastSale.Should().BeNull("çekmece kapandı");
     }
 
+    /// <summary>
+    /// m3 (PM kararı): canlı yayın sürerken de "Ürün ekle" açıktır. Kart yalnız bu yayının etiketlerini gösterir ve
+    /// "Yayın dışı" listesi yayın bitene kadar açılmaz; başarı metni etiketin yayın bitince basılacağını söyler.
+    /// </summary>
+    [Fact]
+    public async Task UrunEkle_YayinSurerken_EtiketYayinBitinceBasilir()
+    {
+        var c = Seed();
+        _bed.LocalSession(ended: false);
+        var drawers = new ScriptedDrawers();
+        var card = Card(drawers);
+        card.Load(N(c.Customer)).Should().BeTrue();
+        card.LabelsSectionTitle.Should().Be("Bu yayındaki etiketler", "ön koşul: canlı yayın sürüyor");
+        card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeTrue("yayın sürerken de satış eklenebilir");
+        drawers.OnShow = async () =>
+        {
+            var vm = card.OffBroadcastSale!;
+            vm.SearchText = "kupa";
+            vm.AddCommand.Execute(vm.Results.Single());
+            await vm.SaveCommand.ExecuteAsync(null);
+            vm.Error.Should().BeNull();
+            vm.IsSaved.Should().BeTrue();
+            return true;
+        };
+
+        await card.AddOffBroadcastSaleCommand.ExecuteAsync(null);
+
+        _bed.Server.CommandCalls.Should().ContainSingle(call => call.Command.Kind == "add-sale");
+        card.LabelsMessage.Should().Be(
+            "Yayın dışı satış eklendi. Etiket yayın bitince sağ paneldeki \"Yayın dışı\" listesinden basılır.");
+    }
+
     [Fact]
     public async Task SonucuBilinmeyen_SatirIcindeTekrarDene()
     {

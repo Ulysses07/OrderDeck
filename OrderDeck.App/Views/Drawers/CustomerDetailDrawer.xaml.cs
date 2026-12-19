@@ -27,12 +27,18 @@ public partial class CustomerDetailDrawer : UserControl
             Interval = TimeSpan.FromSeconds(2),
         };
         refresh.Tick += (_, _) => vm.RefreshRecipientPays();
+        // "Ürün ekle" kart açıkken her satış turunun bitişinde yeniden okunur; çekmece kalkınca abonelik bırakılır.
         Loaded += (_, _) =>
         {
             vm.RefreshRecipientPays();
             refresh.Start();
+            vm.StartSalesStateWatch();
         };
-        Unloaded += (_, _) => refresh.Stop();
+        Unloaded += (_, _) =>
+        {
+            refresh.Stop();
+            vm.StopSalesStateWatch();
+        };
     }
 
     /// <summary>Çekmece fabrikası. <see cref="Services.Drawers.Drawer"/>

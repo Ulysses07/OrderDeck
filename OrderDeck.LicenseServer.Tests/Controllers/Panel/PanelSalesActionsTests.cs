@@ -365,7 +365,7 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
     private static async Task<HttpClient> OperatorClientAsync(ApiFactory factory, Guid licenseId, PanelSection sections)
     {
         var email = $"{Guid.NewGuid():N}@example.test";
-        var secret = $"pw-{Guid.NewGuid():N}";
+        var girisDegeri = $"pw-{Guid.NewGuid():N}";
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -373,14 +373,14 @@ public sealed class PanelSalesActionsTests(SqlServerContainerFixture sql)
             db.OperatorUsers.Add(new OperatorUser
             {
                 Id = Guid.NewGuid(), LicenseId = licenseId, Email = email, Name = Guid.NewGuid().ToString("N"),
-                PasswordHash = hasher.Hash(secret), Role = OperatorRoles.Staff, SectionMask = (int)sections,
+                PasswordHash = hasher.Hash(girisDegeri), Role = OperatorRoles.Staff, SectionMask = (int)sections,
                 CreatedAt = DateTimeOffset.UtcNow,
             });
             await db.SaveChangesAsync();
         }
 
         var client = factory.CreateClient().WithCurrentPanel();
-        using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = secret });
+        using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = girisDegeri });
         var raw = await login.Content.ReadAsStringAsync();
         login.StatusCode.Should().Be(HttpStatusCode.OK, raw);
         var token = JsonSerializer.Deserialize<JsonElement>(raw, Web).GetProperty("token").GetString();

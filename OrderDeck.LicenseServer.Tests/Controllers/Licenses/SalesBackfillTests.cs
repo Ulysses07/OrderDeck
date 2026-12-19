@@ -221,6 +221,53 @@ public sealed class SalesBackfillTests
         (await SessionAsync(_factory, ownEnded))!.EndedAt.Should().Be(EndedAt, "dolu EndedAt değişmez");
     }
 
+    /// <summary>
+    /// F3: günün yayın dışı oturumu (<c>OffBroadcastDay</c> dolu) sunucuda doğar ve sahipsizdir (plan 2026-12-18 D03);
+    /// hiçbir bilgisayarın yayını değildir. Geri doldurma onu sahipsiz bulsa da çağırana yazmaz: sahip, makine adı ve
+    /// güncelleme anı değişmez.
+    /// </summary>
+    [Fact]
+    public async Task Yayin_disi_oturumun_sahibi_doldurulmaz()
+    {
+        var ctx = await SetupAsync(_factory);
+        var replicaId = Guid.NewGuid();
+        var day = new DateOnly(2026, 12, 18);
+        var openedAt = new DateTimeOffset(2026, 12, 18, 9, 30, 0, TimeSpan.Zero);
+        var offBroadcast = new StreamSession
+        {
+            Id = Guid.NewGuid(),
+            LicenseId = ctx.LicenseId,
+            Title = "Yayın dışı 18.12.2026",
+            StartedAt = new DateTimeOffset(2026, 12, 17, 21, 0, 0, TimeSpan.Zero),
+            EndedAt = new DateTimeOffset(2026, 12, 18, 21, 0, 0, TimeSpan.Zero),
+            Platforms = "",
+            UpdatedAt = openedAt,
+            ReleasedAt = openedAt,
+            OffBroadcastDay = day,
+        };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.StreamSessions.Add(offBroadcast);
+            await db.SaveChangesAsync();
+        }
+
+        await BackfillAsync(ctx, replicaId, sessions:
+        [
+            NewSession(offBroadcast.EndedAt, release: true) with
+            {
+                Id = offBroadcast.Id, Title = offBroadcast.Title, StartedAt = offBroadcast.StartedAt,
+            },
+        ]);
+
+        var after = await SessionAsync(_factory, offBroadcast.Id);
+        after!.OwnerReplicaId.Should().BeNull("yayın dışı oturum hiçbir bilgisayarın değildir");
+        after.OwnerMachineName.Should().BeNull();
+        after.UpdatedAt.Should().Be(openedAt, "geri doldurma oturuma yazmaz");
+        after.ReleasedAt.Should().Be(openedAt);
+        after.OffBroadcastDay.Should().Be(day);
+    }
+
     /// <summary>Eksik oturum eklenir (sahip çağıran); aynı istekteki siparişleri ona bağlanabilir ve oturum devredilirse
     /// onlar da damgalanır. Devredilmiş oturuma eklenen sipariş devir anını kopyalar (DM3).</summary>
     [Fact]

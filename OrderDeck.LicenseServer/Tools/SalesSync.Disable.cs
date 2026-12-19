@@ -34,8 +34,9 @@ namespace OrderDeck.LicenseServer.Tools;
 /// satırları panelden iptal etmeyi önerir. Bu durumda <c>--apply</c> <c>--accept-off-broadcast-loss</c> olmadan
 /// hiçbir şey yazmadan 1 döner. Sayım işlemden önce okunur; bayraksız <c>--apply</c> koşullu UPDATE'ten sonra, lisans
 /// satırı kilitliyken, aynı işlemde yeniden sayar: sayımla mod yazımı arasında kaydedilmiş bir panel satışı varsa işlem
-/// geri alınır, 1. Modu bu işlemden önce okumuş ve yeniden sayımdan sonra kaydedilen, hâlâ uçuştaki bir
-/// <c>add-sale</c> sayılmaz; kalan dar yarış budur.</para>
+/// geri alınır, 1. Uçuştaki <c>add-sale</c> lisansın modunu gün kilidinden sonra paylaşımlı kilitle, commit'ine kadar
+/// tutarak yeniden okur (<see cref="OffBroadcastSessions"/>, F1): mod yazımı onun commit'ini bekler ve yeniden sayım onu
+/// görür; mod yazımından sonra okuyan satış Off görür, 409 <c>mode-off</c> alır ve hiçbir şey yazmaz.</para>
 ///
 /// <para><b><c>--apply</c></b>, tek işlemde:
 /// <list type="number">

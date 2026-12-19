@@ -5,6 +5,7 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,6 +17,7 @@ using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
+using OrderDeck.LicenseServer.Tools;
 using Xunit;
 using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
 
@@ -493,7 +495,99 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
         (await _kit.MovementsAsync(legacy.Id)).Select(m => m.Quantity).Should().Equal(-1);
     }
 
+    // ── F1: satış ile acil kapatma (sales-sync disable) ──────────────────────
+    //
+    // Girişin mod okuması işlemden önce ve kilidi bırakarak yapılır. Satış günün kilidinden sonra lisansın modunu
+    // paylaşımlı kilitle, işlem sonuna kadar tutarak yeniden okur: Off ise 409 mode-off, hiçbir şey yazılmaz. disable'ın
+    // mod yazımı uçuştaki satışın commit'ini bekler ve yeniden sayımı onu görür (RCSI'da satır sürümlü okuma görmezdi).
+
+    /// <summary>
+    /// Satış girişin mod kapısını geçmiş, günün kilidinde bekliyor; bu arada <c>disable --apply</c> modu Off yazıp commit
+    /// eder (sayılacak satış yok). Kilit açılınca satış modu kilit altında yeniden okur, Off görür: 409 <c>mode-off</c>,
+    /// sipariş, günün oturumu, günlük ve stok hareketi yazılmaz (D07'nin bayraksız yasakladığı hâl doğmaz).
+    /// </summary>
+    [Fact]
+    public async Task Disable_GununKilidindeBekleyenSatis_ModOffGorur()
+    {
+        await AssertSqlServerAsync();
+        var customer = await SeedCustomerAsync();
+        var product = await _kit.SeedProductAsync();
+        await using var holder = new SqlConnection(_connection);
+        await holder.OpenAsync();
+        await using var held = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using (var take = holder.CreateCommand())
+        {
+            take.Transaction = held;
+            take.CommandText = """
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+                    @LockOwner = 'Transaction', @LockTimeout = 0;
+                SELECT @result;
+                """;
+            take.Parameters.AddWithValue("@resource", SalesCommandLock.OffBroadcastResource(_kit.LicenseId, Day));
+            ((int)(await take.ExecuteScalarAsync())!).Should().Be(0, "ön koşul: günün kilidi testte");
+        }
+
+        var selling = SellAsync(Guid.NewGuid(), Payload(customer.Copy, Line(Guid.NewGuid(), product, null, 90m)));
+        (await WaitForLockWaiterAsync()).Should().BeTrue("ön koşul: satış modu On okudu, günün kilidinde bekliyor");
+        var run = await DisableAsync();
+        run.Exit.Should().Be(0, run.Output + run.Error);
+        (await ModeAsync()).Should().Be(SalesSyncMode.Off, "ön koşul: mod satıştan önce Off yazıldı");
+        await held.CommitAsync();
+
+        Failed(await selling, SalesCommandService.CodeModeOff, "Mod Off'tan sonra yayın dışı satış yazılmaz");
+        (await FootprintAsync()).Should().Be(Footprint.Empty);
+    }
+
+    /// <summary>
+    /// Satış modu On okudu, işlemi açık, kaydetmenin eşiğinde (kanca); bu arada <c>disable --apply</c> koşar. disable'ın
+    /// mod yazımı satışın paylaşımlı kilidinde bekler (SQL Server'da görülür), satış commit olur, yeniden sayım onu bulur:
+    /// disable geri alınır, 1 döner; mod On, satış yerinde.
+    /// </summary>
+    [Fact]
+    public async Task Disable_UcustakiSatisinCommitiniBekler()
+    {
+        await AssertSqlServerAsync();
+        var customer = await SeedCustomerAsync();
+        var product = await _kit.SeedProductAsync();
+        var sale = Guid.NewGuid();
+        Task<(int Exit, string Output, string Error)>? disable = null;
+        var sawWaiter = false;
+        _factory.Hook.Arm(async context =>
+        {
+            var blocker = ((SqlConnection)context.Database.GetDbConnection()).ServerProcessId;
+            disable = Task.Run(DisableAsync);
+            sawWaiter = await BlockedRequestProbe.WaitsOnAsync(_connection, blocker, disable, SalesCommandLock.DefaultTimeout);
+        });
+
+        var reply = await SellAsync(Guid.NewGuid(), Payload(customer.Copy, Line(sale, product, null, 90m)));
+        var run = await disable!;
+
+        sawWaiter.Should().BeTrue("disable'ın mod yazımı uçuştaki satışın commit'ini beklemeli");
+        Succeeded(reply);
+        run.Exit.Should().Be(1, run.Output + run.Error);
+        run.Error.Should().Contain("Sayımdan sonra yayın dışı satış kaydedildi");
+        (await ModeAsync()).Should().Be(SalesSyncMode.On, "disable mod yazımı dahil geri alındı");
+        (await _kit.OrderAsync(sale)).CancelledAt.Should().BeNull("satış yerinde");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>Bayraksız <c>sales-sync disable --apply</c>, kendi DI kapsamında.</summary>
+    private async Task<(int Exit, string Output, string Error)> DisableAsync()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var exit = await SalesSync.RunAsync(db, new SalesSync.DisableArgs(_kit.LicenseId, Apply: true,
+            AcceptOffBroadcastLoss: false), output, error, default);
+        return (exit, output.ToString(), error.ToString());
+    }
+
+    private Task<SalesSyncMode> ModeAsync() =>
+        _kit.ReadDbAsync(db => db.Licenses.AsNoTracking()
+            .Where(l => l.Id == _kit.LicenseId).Select(l => l.SalesSyncMode).SingleAsync());
 
     private async Task AssertSqlServerAsync() =>
         (await _kit.ReadDbAsync(db => Task.FromResult(db.Database.IsSqlServer()))).Should().BeTrue();
@@ -633,10 +727,13 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
     /// </summary>
     private sealed class FirstCommandSaveHook : SaveChangesInterceptor
     {
-        private Func<Task>? _onFirst;
+        private Func<DbContext, Task>? _onFirst;
         private int _fired;
 
-        public void Arm(Func<Task> onFirst)
+        public void Arm(Func<Task> onFirst) => Arm(_ => onFirst());
+
+        /// <summary>İş, kaydeden bağlamı alır (ör. bağlantısının oturum kimliği).</summary>
+        public void Arm(Func<DbContext, Task> onFirst)
         {
             _fired = 0;
             _onFirst = onFirst;
@@ -650,7 +747,7 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
             if (_onFirst is { } onFirst
                 && eventData.Context!.ChangeTracker.Entries<SalesCommandLog>().Any(e => e.State == EntityState.Added)
                 && Interlocked.Exchange(ref _fired, 1) == 0)
-                await onFirst();
+                await onFirst(eventData.Context!);
             return result;
         }
     }

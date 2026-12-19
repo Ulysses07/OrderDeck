@@ -250,6 +250,16 @@ public sealed class SalesCommandRejection : Exception
             withCurrent: false);
 
     /// <summary>
+    /// 409 <c>mode-off</c> (<c>add-sale</c>, F1): girişin kapısından sonra, işlemin içinde kilitle yeniden okunan mod Off —
+    /// <c>sales-sync disable</c> bu arada commit etti. Girişin kendi retiyle aynı kod ve metin
+    /// (<see cref="SalesCommandService.CodeModeOff"/>); hiçbir şey yazılmaz.
+    /// </summary>
+    public static SalesCommandRejection ModeOff() =>
+        new(StatusCodes.Status409Conflict, SalesCommandService.CodeModeOff, SalesCommandService.ModeOffDetail,
+            new Dictionary<string, object?>(),
+            withCurrent: false);
+
+    /// <summary>
     /// 409 <c>customer-unavailable</c> (<c>add-sale</c>, plan 2026-12-18 D06): müşterinin bu lisansta satılabilir bir asıl
     /// kaydı yok — projeksiyonu hiç gelmemiş, başka lisansın, ya da asıl kaydı KVKK ile silinmiş. Hiçbir şey yazılmaz.
     /// </summary>

@@ -12,12 +12,15 @@ namespace OrderDeck.App.ViewModels;
 //
 // Yayın dışı satış sunucunun günlük oturumuna yazılır ve akışla her bilgisayara iner; hiçbir bilgisayarın canlı yayını
 // değildir, kuyruğa kendiliğinden girmez. Sağ paneldeki "Yayın dışı (N)" düğmesi basılmamış satırları sayar (sıfırda
-// gizli); sayaç açılışta, her akış uygulamasından, baskıdan, kuyruktan çıkarmadan, kuyruğa eklemeden, yayın başlarken
-// ve müşteri kartı kapanınca (kartın satışı ve iptali komut yanıtıyla yazılır, akış olayı üretmez) tazelenir.
+// gizli); sayaç açılışta, her akış uygulamasından, baskıdan, kuyruktan çıkarmadan, kuyruğa eklemeden, yayın başlarken,
+// müşteri kartı kapanınca ve kartın her komut yazımında (satış ve iptal komut yanıtıyla yazılır, akış olayı üretmez;
+// ILabelEditor.CommandLabelsWritten — kart müşteri aramasından ya da kara listeden açılmış olsa da) tazelenir.
 // Düğme listeyi çekmecede açar; canlı yayın sürerken pencere açılmaz (yalnız sayaç), açıkken yayın başlarsa kapanır;
 // yazma yetkisi yokken düğme pasiftir.
 // Liste seçilenleri bugünkü AppendToQueue ile kuyruğa alır, kimlikle tekilleştirir; canlı yayının kuyruk satırlarına
-// dokunulmaz. Basım kuyruğun bugünkü yolundan geçer: baskı öncesi tur, MarkPrintedAsync ile mark-printed komutu, sunucunun
+// dokunulmaz. Listeden alınmış satır "Seçilenleri Sil" (Delete) ve "Hepsini Temizle" ile yalnız kuyruktan çıkar, listeye
+// döner (PM kararı, m1): satış iptal edilmez, komut gitmez. Yayın dışı satışın iptali müşteri kartının "İptal et"indedir.
+// Basım kuyruğun bugünkü yolundan geçer: baskı öncesi tur, MarkPrintedAsync ile mark-printed komutu, sunucunun
 // alreadyPrinted[]'i için bugünkü "kâğıtları imha et" şeridi. Başka bilgisayarda basılan ya da iptal edilen satır akış
 // inince listeden ve (buradan eklendiyse) kuyruktan düşer.
 public sealed partial class MainShellViewModel
@@ -80,6 +83,34 @@ public sealed partial class MainShellViewModel
         _log.LogInformation("Yayın dışı etiketler kuyruğa eklendi: {Added} (istenen {Asked})", labels.Count, wanted.Count);
         RefreshOffBroadcastLabels();
         return labels.Count;
+    }
+
+    /// <summary>Kuyruktan çıkarılacak kimliklerden yayın dışı listesinden alınmış olanlar (m1): iptal edilmez, listeye
+    /// döner.</summary>
+    private HashSet<string> OffBroadcastQueuedAmong(IEnumerable<string> ids) =>
+        ids.Where(_offBroadcastQueued.Contains).ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>Yayın dışı listesinden alınmış satırları yalnız kuyruktan çıkarır (m1): satış, stok ve sunucu
+    /// değişmez; satır "Yayın dışı" listesinde yeniden seçilebilir.</summary>
+    private void ReturnOffBroadcastRows(IReadOnlySet<string> ids)
+    {
+        if (ids.Count == 0) return;
+        RemoveQueueRows(ids);
+        _offBroadcastQueued.ExceptWith(ids);
+        _log.LogInformation("Yayın dışı etiketler kuyruktan listeye döndü: {Count}", ids.Count);
+    }
+
+    /// <summary>Kartın komutu satırları yerele yazdı (M1; <see cref="Services.Sales.ILabelEditor.CommandLabelsWritten"/>):
+    /// komutun iş parçacığından gelir, sayaç dispatcher'da tazelenir.</summary>
+    private void OnCommandLabelsWritten(object? sender, EventArgs e)
+    {
+        void Apply()
+        {
+            if (!_disposed) RefreshOffBroadcastLabels();
+        }
+
+        if (_dispatcher.CheckAccess()) Apply();
+        else _dispatcher.BeginInvoke(Apply);
     }
 
     /// <summary>Sayaç, açık liste ve listeden kuyruğa alınmış satırlar (UI iş parçacığında). Kuyruktaki yayın dışı satır

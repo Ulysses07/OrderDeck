@@ -951,6 +951,143 @@ public class CustomerDetailViewModelTests
         bed.HttpCount.Should().Be(0);
     }
 
+    /// <summary>
+    /// m2 incelemesi: kart açıkken sunucu yayın dışı satışı açar ya da bağlantı gidip gelir. "Ürün ekle" her satış turunun
+    /// bitişinde (<c>SalesChangesPullService.TourCompleted</c>) yeniden okunur; tur arka planda biter, okuma kartın açıldığı
+    /// bağlamda (arayüz) yapılır. Kart kapanınca (<c>StopSalesStateWatch</c>) abonelik bırakılır.
+    /// </summary>
+    [Fact]
+    public void UrunEkle_KartAcikken_TurBitinceYenidenOkunur()
+    {
+        using var bed = new OrderDeck.Tests.Sync.SalesEditTestBed();
+        var customer = bed.SaleCustomer().ToString("N");
+        bed.ModeOn();
+        bed.Server.OffBroadcastReady = false;
+        var pull = bed.CreatePull();
+        var balanceApi = new LicenseApiClient(
+            new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") }, new LicenseTokenStore());
+        var clock = new Mock<IClock>();
+        clock.Setup(c => c.UnixNow()).Returns(2_000L);
+        void Tour() => Task.Run(() => pull.TourOnceAsync(System.Threading.CancellationToken.None)).GetAwaiter().GetResult();
+
+        var previous = System.Threading.SynchronizationContext.Current;
+        var ui = new PumpedContext();
+        System.Threading.SynchronizationContext.SetSynchronizationContext(ui);
+        try
+        {
+            var card = new CustomerDetailViewModel(bed.Customers, bed.LabelRepo, bed.Labels,
+                new GiveawayRepository(bed.Db), new StreamSessionService(bed.Sessions, clock.Object), balanceApi,
+                new Mock<IDrawerService>(MockBehavior.Strict).Object, editor: bed.Router,
+                catalog: new CatalogReplicaRepository(bed.Db), salesPull: pull);
+            card.Load(customer).Should().BeTrue();
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse("ön koşul: sunucu henüz açmadı");
+            card.StartSalesStateWatch();
+
+            bed.Server.OffBroadcastReady = true;
+            Tour();
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse("tur arka planda biter, okuma arayüz bağlamında");
+            ui.Pump();
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeTrue("kart açıkken sunucu yayın dışı satışı açtı");
+            card.AddOffBroadcastSaleBlockedReason.Should().BeNull();
+
+            bed.Online = false;
+            Tour();
+            ui.Pump();
+            card.AddOffBroadcastSaleBlockedReason.Should().Be("Bu değişiklik için sunucu bağlantısı gerekli");
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeFalse();
+
+            bed.Online = true;
+            Tour();
+            ui.Pump();
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeTrue("bağlantı geri geldi");
+
+            card.StopSalesStateWatch();
+            bed.Online = false;
+            Tour();
+            ui.Pump();
+            card.AddOffBroadcastSaleCommand.CanExecute(null).Should().BeTrue("kapanan kart turu dinlemez");
+        }
+        finally
+        {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    /// <summary>
+    /// Yayın dışı satış yalnız karttan iptal edilir. Satır çevrimdışıyken seçildiyse "İptal" sunucu bağlantısı sebebiyle
+    /// pasiftir; bağlantı geri gelince satış turunun bitişinde (<c>TourCompleted</c>) seçili satırların düğmeleri de
+    /// yeniden okunur, operatör seçimi yenilemek zorunda kalmaz. Kart kapanınca (<c>StopSalesStateWatch</c>) tepki yok.
+    /// </summary>
+    [Fact]
+    public void Iptal_KartAcikken_BaglantiDonunce_TurBitinceYenidenOkunur()
+    {
+        using var bed = new OrderDeck.Tests.Sync.SalesEditTestBed();
+        var customerId = bed.SaleCustomer();
+        var customer = customerId.ToString("N");
+        bed.ModeOn();
+        bed.Server.OffBroadcastReady = true;
+        var day = bed.Server.SeedOffBroadcastSession(new DateOnly(2026, 12, 17));
+        bed.RemoteOrder(day, customerId, 120m, printed: false);
+        var pull = bed.CreatePull();
+        var balanceApi = new LicenseApiClient(
+            new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") }, new LicenseTokenStore());
+        var clock = new Mock<IClock>();
+        clock.Setup(c => c.UnixNow()).Returns(2_000L);
+        void Tour() => Task.Run(() => pull.TourOnceAsync(System.Threading.CancellationToken.None)).GetAwaiter().GetResult();
+        Tour();   // satırı akışla yerele indirir
+
+        var previous = System.Threading.SynchronizationContext.Current;
+        var ui = new PumpedContext();
+        System.Threading.SynchronizationContext.SetSynchronizationContext(ui);
+        try
+        {
+            var card = new CustomerDetailViewModel(bed.Customers, bed.LabelRepo, bed.Labels,
+                new GiveawayRepository(bed.Db), new StreamSessionService(bed.Sessions, clock.Object), balanceApi,
+                new Mock<IDrawerService>(MockBehavior.Strict).Object, editor: bed.Router,
+                catalog: new CatalogReplicaRepository(bed.Db), salesPull: pull);
+            card.Load(customer).Should().BeTrue();
+            card.Labels.Should().ContainSingle("ön koşul: kartta yayın dışı satırı");
+            card.StartSalesStateWatch();
+
+            bed.Online = false;
+            card.SelectedLabels.Add(card.Labels.Single());
+            card.CancelBlockedReason.Should().Be("Bu değişiklik için sunucu bağlantısı gerekli");
+            card.CancelSelectedCommand.CanExecute(null).Should().BeFalse("seçim çevrimdışıyken yapıldı");
+
+            bed.Online = true;
+            Tour();
+            card.CancelSelectedCommand.CanExecute(null).Should().BeFalse("tur arka planda biter, okuma arayüz bağlamında");
+            ui.Pump();
+            card.CancelBlockedReason.Should().BeNull("bağlantı geri geldi");
+            card.CancelSelectedCommand.CanExecute(null).Should().BeTrue("seçim yenilenmeden etkin");
+
+            card.StopSalesStateWatch();
+            bed.Online = false;
+            Tour();
+            ui.Pump();
+            card.CancelBlockedReason.Should().BeNull("kapanan kart turu dinlemez");
+            card.CancelSelectedCommand.CanExecute(null).Should().BeTrue();
+        }
+        finally
+        {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    /// <summary>Arayüz bağlamının yerine: gönderilen işleri test sırayla çalıştırır.</summary>
+    private sealed class PumpedContext : System.Threading.SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(System.Threading.SendOrPostCallback Work, object? State)>
+            _posted = new();
+
+        public override void Post(System.Threading.SendOrPostCallback d, object? state) => _posted.Enqueue((d, state));
+
+        public void Pump()
+        {
+            while (_posted.TryDequeue(out var item)) item.Work(item.State);
+        }
+    }
+
     /// <summary>Tüm balance HTTP istekleri için sessiz 404 — VM'in
     /// fire-and-forget balance fetch'i test akışını etkilemesin.</summary>
     private sealed class StubHandler : HttpMessageHandler
