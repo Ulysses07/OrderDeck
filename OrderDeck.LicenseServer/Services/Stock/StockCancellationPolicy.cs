@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.Stock;
 
@@ -60,7 +62,15 @@ public static class StockCancellationPolicy
 
     /// <summary>
     /// Kabul edilen siparişlerin kararını yazar; kaydetmez. Damga boşsa hiçbir şeye dokunmaz. Dosya durumları kip ne olursa
-    /// olsun aynı lisanstan okunur, önce izlenen nesneden (komutun değiştirdiği son durum).
+    /// olsun aynı lisanstan okunur: bu yazımın eklediği ya da değiştirdiği dosya izlenen nesnesinden (komutun son durumu),
+    /// öbürü veritabanından.
+    ///
+    /// <para><b>Sıra</b> (iade planı G17). Damga, çağıranın ilk kilidi olan lisans kaynağının
+    /// (<see cref="SalesCommandLock.OrderReturnsResource"/>) altında okunur. Kararı verilecek iptal varsa durum okunmadan
+    /// önce siparişlerin ve bağlı dosyaların asıl müşterilerinin <c>ship</c> kilitleri ordinal sırayla alınır: kargoya veren
+    /// üç yol (<c>shipment-decision</c>, kargo adımının koşucusu, <c>decide</c>) aynı kilidi tutar. Önce kargolanırsa iptal
+    /// Shipped'i görür; önce iptal kesinleşirse kargoya veren iptali görür. Kilit altında asıl müşteri eşlemesi ve dosyaların
+    /// müşterisi yeniden okunur; küme değiştiyse 409 <c>stale</c> (yeniden denenir).</para>
     /// </summary>
     /// <returns>Kararı değişen siparişler (defter farkı bunlar için hesaplanmalı).</returns>
     internal static async Task<IReadOnlyList<Order>> ApplyAsync(
@@ -78,8 +88,14 @@ public static class StockCancellationPolicy
         var deciding = rows
             .Where(e => e.Order.CancelledAt is not null && (!e.WasCancelled || IsAwaiting(e.Order.StockCancellation)))
             .ToList();
-        var statuses = await StatusesAsync(db, licenseId,
-            deciding.SelectMany(e => new[] { e.Order.ShipmentId, e.WasCancelled ? null : e.PreviousLink }), ct);
+        var links = deciding
+            .SelectMany(e => new[] { e.Order.ShipmentId, e.WasCancelled ? null : e.PreviousLink })
+            .OfType<Guid>()
+            .Distinct()
+            .ToList();
+        if (deciding.Count > 0)
+            await LockCustomersAsync(db, licenseId, deciding.Select(e => e.Order.CustomerId), links, ct);
+        var statuses = await StatusesAsync(db, licenseId, links.Cast<Guid?>(), ct);
 
         var changed = new List<Order>();
         foreach (var (order, wasCancelled, previousLink, linkKnown) in rows)
@@ -139,6 +155,113 @@ public static class StockCancellationPolicy
         return resolved;
     }
 
+    /// <summary>
+    /// Kargo kararının kilitleri (iade planı G17), kayıttan önce: ürün bağı doğrulanmış bir iptal bu yazımda kargo kararı
+    /// beklemeye girdiyse, bekleme durumları arasında geçtiyse ya da beklemeden çıktıysa (karar, iptal, ürün bağı, ücret ya da
+    /// geçici yedek değişikliğiyle) o ürünün kargo kararı kilidi özel alınır
+    /// (<see cref="ProductStructureLock.AcquireShipmentDecisionAsync"/>). Ürünler tekil ve GUID sırasıyla; bekleme süresi
+    /// sıfır. Değişiklikler izleyiciden okunur (eklenen ve değişen siparişler, özgün ve güncel değerleriyle). Çağıran yapı
+    /// kilitlerinden (<c>StockLedgerWriter.PrepareAsync</c>) sonra, kaydetmeden hemen önce çağırır. Olağan satış ve iade kilit
+    /// almaz.
+    /// </summary>
+    /// <exception cref="SalesCommandRejection">Ürünün sayımı sürüyor: 409 <c>stale</c>, çağıran işlemi geri alır.</exception>
+    internal static async Task LockAwaitingChangesAsync(LicenseDbContext db, Guid licenseId, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlServer()) return;
+        var products = new HashSet<Guid>();
+        foreach (var entry in db.ChangeTracker.Entries<Order>())
+        {
+            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            var order = entry.Entity;
+            if (order.LicenseId != licenseId) continue;
+
+            var after = Awaits(order.ProductId, order.CancelledAt, order.IsShippingFee, order.IsTentativeBackup,
+                order.StockCancellation);
+            var added = entry.State == EntityState.Added;
+            var productBefore = added ? null : entry.Property(o => o.ProductId).OriginalValue;
+            var decisionBefore = added ? null : entry.Property(o => o.StockCancellation).OriginalValue;
+            var before = !added && Awaits(productBefore, entry.Property(o => o.CancelledAt).OriginalValue,
+                entry.Property(o => o.IsShippingFee).OriginalValue, entry.Property(o => o.IsTentativeBackup).OriginalValue,
+                decisionBefore);
+            if (!before && !after) continue;
+            if (before && after && productBefore == order.ProductId && decisionBefore == order.StockCancellation) continue;
+            if (before && productBefore is { } previous) products.Add(previous);
+            if (after && order.ProductId is { } current) products.Add(current);
+        }
+        await LockAwaitingProductsAsync(db, licenseId, products, ct);
+    }
+
+    /// <summary>Verilen ürünlerin kargo kararı kilitlerini özel alır (<see cref="LockAwaitingChangesAsync"/>); değişikliği
+    /// izleyiciden geçmeyen yazıcı (<c>adopt-orders</c>) ürünleri kendisi verir.</summary>
+    internal static async Task LockAwaitingProductsAsync(
+        LicenseDbContext db, Guid licenseId, IEnumerable<Guid> productIds, CancellationToken ct)
+    {
+        var locks = new ProductStructureLock(db);
+        foreach (var id in productIds.Distinct().Order())
+            if (!await locks.AcquireShipmentDecisionAsync(licenseId, id, ProductLockMode.Exclusive, ct))
+                throw SalesCommandRejection.Stale(
+                    "Bu ürünün sayımı sürüyor; kargo kararı bekleyen iptal yazılamadı. Güncel satırlarla yeniden deneyin.");
+    }
+
+    /// <summary>Sayımın kargo kararı bekleyen iptal kümesine girer mi (<see cref="CountSnapshot"/> ile aynı süzgeç).</summary>
+    private static bool Awaits(Guid? productId, DateTimeOffset? cancelledAt, bool isShippingFee, bool isTentativeBackup,
+        StockCancellation? decision) =>
+        productId is not null && cancelledAt is not null && !isShippingFee && !isTentativeBackup && IsAwaiting(decision);
+
+    /// <summary>
+    /// Müşteri kargo kilitleri (G17, <see cref="ApplyAsync"/>): siparişlerin ve dosyaların asıl müşterileri ön okumayla
+    /// belirlenir, <see cref="SalesCommandLock.AcquireShipmentsAsync"/> ile alınır, kilit altında yeniden çözülür. Kilit
+    /// alınmamış bir müşteri çıkarsa (birleştirme arada koştu) 409 <c>stale</c>. InMemory'de kilit yoktur.
+    /// </summary>
+    internal static async Task LockCustomersAsync(LicenseDbContext db, Guid licenseId, IEnumerable<string> customers,
+        IReadOnlyCollection<Guid> shipmentIds, CancellationToken ct)
+    {
+        if (!db.Database.IsRelational()) return;
+        var raw = customers.ToList();
+        var locked = await CustomerKeysAsync(db, licenseId, raw, shipmentIds, ct);
+        await SalesCommandLock.AcquireShipmentsAsync(db, licenseId, locked, ct);
+        var current = await CustomerKeysAsync(db, licenseId, raw, shipmentIds, ct);
+        if (!current.IsSubsetOf(locked))
+            throw SalesCommandRejection.Stale("Müşteri kaydı bu arada değişti; güncel satırlarla yeniden deneyin.");
+    }
+
+    /// <summary>
+    /// <c>shipments/sync</c>'in kargo kilitleri (G17): iade kuralı açık lisansta, dosyalar okunmadan önce gönderimin ve var
+    /// olan dosyaların asıl müşterileri. Damga lisans kaynağının altında (kapı aldı) yeniden okunur; boşsa kilit yok.
+    /// </summary>
+    internal static async Task LockShipmentCustomersAsync(LicenseDbContext db, Guid licenseId,
+        IEnumerable<string> customers, IReadOnlyCollection<Guid> shipmentIds, CancellationToken ct)
+    {
+        if (!db.Database.IsRelational()) return;
+        var enabledAt = await db.Licenses.AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => l.StockCancellationEnabledAt)
+            .SingleOrDefaultAsync(ct);
+        if (enabledAt is null) return;
+        await LockCustomersAsync(db, licenseId, customers, shipmentIds, ct);
+    }
+
+    private static async Task<HashSet<string>> CustomerKeysAsync(LicenseDbContext db, Guid licenseId,
+        IReadOnlyCollection<string> customers, IReadOnlyCollection<Guid> shipmentIds, CancellationToken ct)
+    {
+        var raw = customers.ToList();
+        if (shipmentIds.Count > 0)
+        {
+            var ids = shipmentIds.ToList();
+            raw.AddRange(await db.Shipments.AsNoTracking()
+                .Where(s => s.LicenseId == licenseId && ids.Contains(s.Id))
+                .Select(s => s.CustomerId)
+                .ToListAsync(ct));
+            raw.AddRange(db.Shipments.Local
+                .Where(s => s.LicenseId == licenseId && ids.Contains(s.Id))
+                .Select(s => s.CustomerId));
+        }
+        raw = raw.Where(c => !string.IsNullOrEmpty(c)).Distinct(StringComparer.Ordinal).ToList();
+        if (raw.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
+        var canonical = await new CustomerIdResolver(db).CanonicalHexOfAsync(licenseId, raw, ct);
+        return raw.Select(c => canonical.GetValueOrDefault(c, c)).ToHashSet(StringComparer.Ordinal);
+    }
+
     private static async Task<Dictionary<Guid, ShipmentStatus>> StatusesAsync(
         LicenseDbContext db, Guid licenseId, IEnumerable<Guid?> ids, CancellationToken ct)
     {
@@ -146,9 +269,11 @@ public static class StockCancellationPolicy
         var missing = new List<Guid>();
         foreach (var id in ids.OfType<Guid>().Distinct())
         {
-            if (db.Shipments.Local.FindEntry(id)?.Entity is { } tracked)
+            // Bu yazımın eklediği ya da değiştirdiği dosya bellekteki son durumuyla; değişmemiş izlenen nesne kilitten önce
+            // okunmuş olabilir (G17), durumu veritabanından.
+            if (db.Shipments.Local.FindEntry(id) is { State: EntityState.Added or EntityState.Modified } entry)
             {
-                if (tracked.LicenseId == licenseId) result[id] = tracked.Status;
+                if (entry.Entity.LicenseId == licenseId) result[id] = entry.Entity.Status;
             }
             else
                 missing.Add(id);

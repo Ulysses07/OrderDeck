@@ -345,10 +345,19 @@ public sealed partial class SalesSyncRelationalTests : IAsyncLifetime
     /// (<see cref="SalesCommandTestKit.WpfUserAgent"/> ikisini de geçer).</summary>
     private sealed class SalesSyncFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
+        /// <summary>Sayımın kısa okumasından önce bir kez (iade planı G17 yarışları).</summary>
+        public ShortReadHook ShortRead { get; } = new();
+
+        /// <summary>Sıradaki SQL işleminden önce bir kez (iade planı G17 yarışları).</summary>
+        public BeforeTransactionHook BeforeTransaction { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
             [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(ShortRead, BeforeTransaction);
     }
 }

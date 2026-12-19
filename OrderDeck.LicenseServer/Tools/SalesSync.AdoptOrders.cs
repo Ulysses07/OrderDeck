@@ -38,6 +38,11 @@ namespace OrderDeck.LicenseServer.Tools;
 /// döner, sürüm bir kez artar, <c>UpdatedAt</c> tazelenir ve stok defterine tek +1 yazılır. Kuru koşu bu siparişleri
 /// sayar. Ürün kilidi alınamazsa ya da satır okunduktan sonra değişirse seçimin tamamı geri alınır, 1 döner. Damga boşsa
 /// ya da karar çözülmüyorsa yukarıdaki olağan atama geçerlidir.</para>
+///
+/// <para><b>Kilit sırası</b> (iade planı G17): işlem açılır açılmaz lisansın iade kaynağı (paylaşımlı), damga ondan sonra
+/// okunur; bekleyen iptallerin asıl müşterilerinin kargo kilitleri, seçimin kilit altında yeniden okunması, ürün yapısı
+/// (paylaşımlı, defter hazırlığı) ve kargo kararı kilitleri (özel) hiçbir yazımdan önce. Sayım sürerken kargo kararı kilidi
+/// alınamaz: hiçbir şey yazılmaz, 1 döner.</para>
 /// </summary>
 public static partial class SalesSync
 {
@@ -165,23 +170,44 @@ public static partial class SalesSync
     private static async Task<int> ApplyAdoptionAsync(
         LicenseDbContext db, Guid licenseId, IReadOnlyList<Guid> adoptable, Guid replica, CancellationToken ct)
     {
+        // G17: ilk kilit lisansın iade kaynağı; damga onun altında okunur, açılış araya giremez.
+        await SalesCommandLock.AcquireOrderReturnsSharedAsync(db, licenseId, ct);
         var enabledAt = await db.Licenses.AsNoTracking()
             .Where(l => l.Id == licenseId)
             .Select(l => l.StockCancellationEnabledAt)
             .SingleAsync(ct);
         // Seçim, iptal ve bağlar işlem içinde yeniden okunur.
-        List<Order> selection = enabledAt is null
-            ? []
-            : await db.Orders.AsNoTracking()
-                .Where(o => o.LicenseId == licenseId && adoptable.Contains(o.Id) && o.OriginReplicaId == null
-                    && o.ShipmentId == null && o.CancelledAt != null
-                    && o.StockCancellation == StockCancellation.AwaitingLink)
-                .ToListAsync(ct);
+        Task<List<Order>> SelectionAsync() => db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && adoptable.Contains(o.Id) && o.OriginReplicaId == null
+                && o.ShipmentId == null && o.CancelledAt != null
+                && o.StockCancellation == StockCancellation.AwaitingLink)
+            .ToListAsync(ct);
+        var selection = enabledAt is null ? [] : await SelectionAsync();
+        if (selection.Count > 0)
+        {
+            // Ön okuma yalnız müşterileri belirler: kargo kilitlerinden sonra seçim yeniden okunur (G17).
+            await StockCancellationPolicy.LockCustomersAsync(
+                db, licenseId, selection.Select(o => o.CustomerId), Array.Empty<Guid>(), ct);
+            selection = await SelectionAsync();
+        }
         var resolving = selection
             .Select(o => (Order: o, Decision: StockCancellationPolicy.Decide(
                 o, wasCancelled: true, linkKnown: true, status: null)))
             .Where(x => x.Decision != x.Order.StockCancellation)
             .ToList();
+
+        // Defter farkı: ürün kilitleri ve geçmiş hareketler tek hazırlıkta, katalog doğrulaması aynı partiyle; kargo
+        // kararı kilitleri (özel) yapı kilitlerinden sonra. Hepsi hiçbir yazımdan önce.
+        StockLedgerWriter? ledger = null;
+        StockLedgerWriter.Batch? batch = null;
+        if (resolving.Count > 0)
+        {
+            ledger = new StockLedgerWriter(db, NullLogger<StockLedgerWriter>.Instance);
+            batch = await ledger.PrepareAsync(licenseId,
+                resolving.Select(x => x.Order.Id), resolving.Select(x => x.Order.ProductId), ct);
+            await StockCancellationPolicy.LockAwaitingProductsAsync(
+                db, licenseId, resolving.Select(x => x.Order.ProductId).OfType<Guid>(), ct);
+        }
 
         var others = adoptable.Except(resolving.Select(x => x.Order.Id)).ToList();
         var updated = others.Count == 0
@@ -191,10 +217,6 @@ public static partial class SalesSync
                 .ExecuteUpdateAsync(u => u.SetProperty(o => o.OriginReplicaId, (Guid?)replica), ct);
         if (resolving.Count == 0) return updated;
 
-        // Defter farkı: ürün kilitleri ve geçmiş hareketler tek hazırlıkta, katalog doğrulaması aynı partiyle.
-        var ledger = new StockLedgerWriter(db, NullLogger<StockLedgerWriter>.Instance);
-        var batch = await ledger.PrepareAsync(licenseId,
-            resolving.Select(x => x.Order.Id), resolving.Select(x => x.Order.ProductId), ct);
         var now = DateTimeOffset.UtcNow;
         var inputs = new List<LedgerOrderInput>(resolving.Count);
         foreach (var (order, decision) in resolving)
@@ -222,7 +244,7 @@ public static partial class SalesSync
 
         if (inputs.Count > 0)
         {
-            await ledger.ApplyAsync(batch, inputs, DateTimeOffset.UtcNow, ct);
+            await ledger!.ApplyAsync(batch!, inputs, DateTimeOffset.UtcNow, ct);
             await db.SaveChangesAsync(ct);
         }
         return updated;

@@ -67,6 +67,22 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     private ObjectResult ClientUpdateRequired() => Problem(
         title: SalesCommandService.CodeClientUpdateRequired, detail: OrderReturnsClientGate.Detail, statusCode: 409);
 
+    /// <summary>İade kuralının açılış kilidi zamanında bırakılmadı (iade planı G17): 409, hiçbir şey yazılmaz; istemci
+    /// paketi yeniden gönderir.</summary>
+    private ObjectResult GateConflict() => Problem(
+        title: "sync-conflict",
+        detail: "Bu lisansta iade kuralı şu anda güncelleniyor; paketi yeniden gönderin.",
+        statusCode: 409);
+
+    /// <summary>
+    /// Satış yazımının SQL işlemi ve ilk kilidi (iade planı G17): işlem sürüm kapısından ve kalp atışından ÖNCE açılır;
+    /// kapı lisansın iade kaynağını paylaşımlı alır ve damgayı onun altında okur (<see cref="OrderReturnsClientGate"/>).
+    /// Kalp atışı ayrı bağlamda yazılır (<see cref="SalesReplicaService.AcceptAsync"/>). İlişkisel olmayan sağlayıcıda işlem
+    /// yok.
+    /// </summary>
+    private async Task<Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction?> BeginWriteAsync(CancellationToken ct) =>
+        _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+
     // ─── Session sync ─────────────────────────────────────────────────
 
     /// <param name="Release">v2, sahip (spec 2026-10-13 §4.1, M2): yayın bitti ve etiket kuyruğu boş — yayını
@@ -140,10 +156,19 @@ public sealed class LicensesSessionsSyncController : ControllerBase
 
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError))
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
+        // G17: kapanış ile devir tek işlemde; işlem kapıdan ve kalp atışından önce açılır (bkz. BeginWriteAsync).
+        await using var transaction = await BeginWriteAsync(ct);
         // G15: kalp atışından, boş yanıttan ve kapanış/devir yazımından önce.
-        if (!await _returnsGate.AllowsAsync(
-                licenseId, "sessions/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
-            return ClientUpdateRequired();
+        try
+        {
+            if (!await _returnsGate.AllowsAsync(
+                    licenseId, "sessions/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
+                return ClientUpdateRequired();
+        }
+        catch (SalesCommandRejection rejection) when (rejection.Code == SalesCommandRejection.CodeStale)
+        {
+            return GateConflict();
+        }
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "sessions/sync", ct);
 
@@ -305,28 +330,23 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         }
 
         // Kapanış ile devir tek işlemde: devir düşerse kapanış da yazılmaz, istemcinin yeniden gönderimi ikisini
-        // birlikte yapar (oturum satırı devir görülene kadar kuyrukta kalır, §5.2).
+        // birlikte yapar (oturum satırı devir görülene kadar kuyrukta kalır, §5.2). İşlem girişte açıldı (G17).
         IReadOnlyList<Guid> released = Array.Empty<Guid>();
-        await using (var transaction = (toRelease.Count > 0 || endedAtFills.Count > 0) && relational
-            ? await _db.Database.BeginTransactionAsync(ct)
-            : null)
+        await _db.SaveChangesAsync(ct);
+        foreach (var (sessionId, endedAt) in endedAtFills)
         {
-            await _db.SaveChangesAsync(ct);
-            foreach (var (sessionId, endedAt) in endedAtFills)
-            {
-                var filled = await _db.StreamSessions
-                    .Where(s => s.LicenseId == licenseId && s.Id == sessionId && s.EndedAt == null)
-                    .ExecuteUpdateAsync(u => u.SetProperty(s => s.EndedAt, endedAt), ct);
-                if (filled == 0)
-                    _log.LogInformation(
-                        "sessions/sync: oturum {SessionId} kapanışı yazılmadı, EndedAt bu arada dolmuş (force-end) "
-                        + "(license={LicenseId})",
-                        sessionId, licenseId);
-            }
-            if (toRelease.Count > 0)
-                released = await _releaser.ReleaseAsync(licenseId, toRelease, now, ct);
-            if (transaction is not null) await transaction.CommitAsync(ct);
+            var filled = await _db.StreamSessions
+                .Where(s => s.LicenseId == licenseId && s.Id == sessionId && s.EndedAt == null)
+                .ExecuteUpdateAsync(u => u.SetProperty(s => s.EndedAt, endedAt), ct);
+            if (filled == 0)
+                _log.LogInformation(
+                    "sessions/sync: oturum {SessionId} kapanışı yazılmadı, EndedAt bu arada dolmuş (force-end) "
+                    + "(license={LicenseId})",
+                    sessionId, licenseId);
         }
+        if (toRelease.Count > 0)
+            released = await _releaser.ReleaseAsync(licenseId, toRelease, now, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
 
         // Mod On'da miras yoldan (protokolsüz istek ya da sahipsiz oturum) devir bir izdir (§4.1): eski sürüm
         // bilgisayar dönmüş ya da eski sürümde açılmış yayın kapanıyor. Yalnız kimlik ve sayı.
@@ -548,10 +568,20 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
         if (!TryReadFormat(req?.Format, envelope, out var format, out var formatError))
             return Problem(title: "invalid-format", detail: formatError, statusCode: 400);
+        // G17: tek SQL işlemi kapıdan ve kalp atışından önce açılır (bkz. BeginWriteAsync); sipariş, karar ve defter
+        // birlikte kesinleşir, kilitler işlem sonuna dek tutulur.
+        await using var transaction = await BeginWriteAsync(ct);
         // G15: katalog bilmeyen istek de reddedilir; kalp atışından, boş yanıttan ve birleşmeden önce.
-        if (!await _returnsGate.AllowsAsync(licenseId, "orders/sync", Request.Headers.UserAgent.ToString(),
-                catalogDenied: req?.CatalogAware != true, ct))
-            return ClientUpdateRequired();
+        try
+        {
+            if (!await _returnsGate.AllowsAsync(licenseId, "orders/sync", Request.Headers.UserAgent.ToString(),
+                    catalogDenied: req?.CatalogAware != true, ct))
+                return ClientUpdateRequired();
+        }
+        catch (SalesCommandRejection rejection) when (rejection.Code == SalesCommandRejection.CodeStale)
+        {
+            return GateConflict();
+        }
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "orders/sync", ct);
         var v2 = format == OrderPushFormat.V2;
@@ -602,7 +632,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         // yazılmaz (K1); paketteki değer bayat olabilir. Kilitli okunur (ReadCommittedLock): prod'da RCSI açık ve
         // satır sürümlü okuma, oturuma yazmış ama commit olmamış bir devri beklemeden "devredilmemiş" görür; devrin
         // sipariş damgası bu eklemeden önce koştuysa sipariş damgasız kalır (SessionReleaser'ın kalan penceresi
-        // devrin işleminin sonuna uzardı). Okuma işlem açılmadan yapılır, bekleyen istek kilit tutmaz.
+        // devrin işleminin sonuna uzardı). Okuma ilk yazımdan önce yapılır: bekleyen istek yalnız lisansın iade
+        // kaynağını (paylaşımlı, G17) tutar, satır kilidi tutmaz.
         var sessionKeys = sessionIds
             .Concat(existing.Values.Where(o => o.SessionId != null).Select(o => o.SessionId!.Value))
             .Distinct()
@@ -835,12 +866,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         try
         {
             // Katalog bilmeyen istemcinin paketi deftere girmez. Eksik anahtar, daha önce
-            // yazılmış bir satışı geri sarmamalı. Yayın kilidi ortak yazıma kadar tutulur.
-            await using var transaction = req.CatalogAware && _db.Database.IsRelational()
-                ? await _db.Database.BeginTransactionAsync(ct)
-                : null;
+            // yazılmış bir satışı geri sarmamalı. Yayın kilidi ortak yazıma kadar tutulur (işlem girişte açıldı).
             // İptalin kargo kararı (iade planı G14) kabul edilen birleşik durumdan; mutabakat onu aynı yazımda okur.
-            // Dosya kip ne olursa olsun lisansıyla okunur. Kural açılmamış lisansta hiçbir şeye dokunmaz.
+            // Dosya kip ne olursa olsun lisansıyla okunur. Kural açılmamış lisansta hiçbir şeye dokunmaz. Karar
+            // verilecekse önce müşterinin kargo kilidi (G17).
             await Services.Stock.StockCancellationPolicy.ApplyAsync(_db, licenseId, cancellations, ct);
             if (req.CatalogAware)
             {
@@ -850,6 +879,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 // Mutabakat birleşik durumdan yapılır. CreatedAt çekme imleci olduğundan saati taze oku.
                 await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(rows, filled), DateTimeOffset.UtcNow, ct);
             }
+            // Kargo kararı beklemeye giren, bekleme durumları arasında geçen ya da beklemeden çıkan ürünler (G17).
+            await Services.Stock.StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }

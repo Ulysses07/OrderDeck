@@ -700,6 +700,8 @@ public sealed partial class SalesCommandsRelationalTests : IAsyncLifetime
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
+            // İade kuralı açılmış lisansın sürüm kapısı (G15); damgasız lisansları etkilemez.
+            [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>

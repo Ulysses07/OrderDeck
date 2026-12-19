@@ -77,9 +77,18 @@ public sealed class OrderReturnsClientGate
     /// <param name="userAgent">İsteğin <c>User-Agent</c>'ı.</param>
     /// <param name="catalogDenied">İstek katalog beyanını karşılamıyor: sipariş ve geri doldurmada
     /// <c>CatalogAware</c> <c>true</c> değil, komutta açıkça <c>false</c>; oturum ve kargoda hep false.</param>
+    /// <remarks>
+    /// Damga ilk lisans kilidinin altında okunur (iade planı G17): kapı önce lisansın <c>order-returns</c> kaynağını
+    /// paylaşımlı alır (<see cref="SalesCommandLock.AcquireOrderReturnsSharedAsync"/>), sonra damgayı veritabanından
+    /// okur. Kilit çağıranın açık SQL işlemine aittir ve commit ya da geri almaya dek tutulur: kuralın açılışı (G38) kapı
+    /// ile yazım arasına giremez, açılış sürerken de kapı eski değeri okuyamaz. Çağıran işlemi kapıdan ve kalp atışından
+    /// önce açar.
+    /// </remarks>
+    /// <exception cref="Commands.SalesCommandRejection">Açılış kilidi zamanında bırakılmadı (409 <c>stale</c>).</exception>
     public async Task<bool> AllowsAsync(
         Guid licenseId, string endpoint, string? userAgent, bool catalogDenied, CancellationToken ct)
     {
+        await Commands.SalesCommandLock.AcquireOrderReturnsSharedAsync(_db, licenseId, ct);
         var enabledAt = await _db.Licenses.AsNoTracking()
             .Where(l => l.Id == licenseId)
             .Select(l => l.StockCancellationEnabledAt)

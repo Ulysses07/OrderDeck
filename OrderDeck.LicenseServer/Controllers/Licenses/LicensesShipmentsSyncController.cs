@@ -125,11 +125,24 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
 
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError))
             return Problem(title: "invalid-envelope", detail: envelopeError, statusCode: 400);
+        // İade planı G16–G17: iki yazım dalı tek SQL işleminde; işlem sürüm kapısından ve kalp atışından önce açılır. Kapı
+        // lisansın iade kaynağını paylaşımlı alıp damgayı onun altında okur; kalp atışı ayrı bağlamda yazılır. Dosya,
+        // bekleyen iptalin kararı, sipariş sürümü ve defter farkı birlikte kesinleşir; kilitler işlem sonuna dek tutulur.
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
         // İade planı G15: kalp atışından, boş yanıttan, Mod Off yazımından ve Mod On'un iki dalından önce.
-        if (!await _returnsGate.AllowsAsync(
-                licenseId, "shipments/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
-            return Problem(title: Services.Sync.Commands.SalesCommandService.CodeClientUpdateRequired,
-                detail: OrderReturnsClientGate.Detail, statusCode: 409);
+        try
+        {
+            if (!await _returnsGate.AllowsAsync(
+                    licenseId, "shipments/sync", Request.Headers.UserAgent.ToString(), catalogDenied: false, ct))
+                return Problem(title: Services.Sync.Commands.SalesCommandService.CodeClientUpdateRequired,
+                    detail: OrderReturnsClientGate.Detail, statusCode: 409);
+        }
+        catch (SalesCommandRejection rejection) when (rejection.Code == SalesCommandRejection.CodeStale)
+        {
+            return SyncConflict();
+        }
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "shipments/sync", ct);
         var v2 = envelope.IsV2;
@@ -143,11 +156,17 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         if (context.Mode == SalesSyncMode.On && !context.OpeningWindow)
             return await IgnoreInModeOnAsync(licenseId, req.Shipments, envelope, ct);
 
-        // İade planı G16: G15'ten geçen isteğin iki yazım dalı tek SQL işleminde. Dosya, bekleyen iptalin kararı,
-        // sipariş sürümü ve defter farkı birlikte kesinleşir; ürün yapısı kilidi işlem sonuna dek tutulur.
-        await using var transaction = _db.Database.IsRelational()
-            ? await _db.Database.BeginTransactionAsync(ct)
-            : null;
+        // İade planı G17: iade kuralı açık lisansta kabul edilecek dosyaların asıl müşterilerinin kargo kilitleri, dosyalar
+        // okunmadan önce: iptalin kargo kararıyla aynı kilit (bir iptal durumu okurken dosya kargolanamaz).
+        try
+        {
+            await StockCancellationPolicy.LockShipmentCustomersAsync(
+                _db, licenseId, req.Shipments.Select(s => s.CustomerId), req.Shipments.Select(s => s.Id).ToList(), ct);
+        }
+        catch (SalesCommandRejection rejection) when (rejection.Code == SalesCommandRejection.CodeStale)
+        {
+            return SyncConflict();
+        }
 
         if (context.Mode == SalesSyncMode.On)
             return await SyncOpeningWindowAsync(licenseId, req.Shipments, envelope.ReplicaId, transaction, ct);
@@ -277,6 +296,8 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         try
         {
             await ApplyLedgerAsync(licenseId, resolved, ct);
+            // Kargo kararı beklemeden çıkan ürünler (G17), yapı kilitlerinden sonra.
+            await StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }
@@ -460,6 +481,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         try
         {
             await ApplyLedgerAsync(licenseId, resolved, ct);
+            await StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }
@@ -541,6 +563,12 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         // CreatedAt çekme imleci olduğundan saati taze oku (orders/sync'in gerekçesi).
         await _ledger.ApplyAsync(licenseId, BackupProductLink.LedgerRows(resolved, []), DateTimeOffset.UtcNow, ct);
     }
+
+    /// <summary>Kilit ya da sürüm çakışması: 409 <c>sync-conflict</c>, hiçbir şey yazılmaz; WPF partiyi yeniden gönderir.</summary>
+    private ObjectResult SyncConflict() => Problem(
+        title: "sync-conflict",
+        detail: "Bu kargo dosyaları eşzamanlı başka bir istekle yazıldı; paketi yeniden gönderin.",
+        statusCode: 409);
 
     /// <summary>Gözlem: dosyayla kararı çözülen iptallerin sayısı; kimlik ve metin yazılmaz.</summary>
     private void LogResolved(Guid licenseId, IReadOnlyList<Order> resolved)

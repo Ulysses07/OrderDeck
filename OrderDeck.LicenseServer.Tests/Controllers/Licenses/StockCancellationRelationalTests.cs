@@ -1,10 +1,15 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using Item = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.Item;
@@ -28,11 +33,15 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     private static readonly DateTimeOffset SoldAt = Kit.StartedAt.AddMinutes(10);
     private static readonly DateTimeOffset CancelledAt = Kit.StartedAt.AddHours(1);
 
+    private const string OldAgent = "OrderDeck-WPF/0.9.10";
+
     private CancellationFactory _factory = null!;
+    private string _connection = null!;
 
     public async Task InitializeAsync()
     {
-        _factory = new CancellationFactory(await sql.CreateDatabaseAsync());
+        _connection = await sql.CreateDatabaseAsync();
+        _factory = new CancellationFactory(_connection);
         using var scope = _factory.Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Database.IsSqlServer().Should().BeTrue();
     }
@@ -236,7 +245,289 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         (await BalanceAsync(kit, product)).Should().Be(5);
     }
 
+    /// <summary>
+    /// İptal ile iade kuralının açılışı aynı lisans kaynağında sıralanır (G17): yazıcı SQL işlemini açar açmaz
+    /// <c>order-returns</c> kilidini paylaşımlı alır, damgayı ondan sonra okur ve kilidi commit'e dek tutar. (1) İptal boş
+    /// damgayı okuduktan sonra, müşteri kilidinden önce durur: aynı lisansın etkinleştirme kilidi (özel) alınamaz, başka
+    /// lisansınki alınır; iptal eski kuralla (+1, sınıfsız) kesinleşince kilit serbesttir. (2) Ters sıra: etkinleştirme kilidi
+    /// tutup damgayı yazar, commit etmez. Başka lisansın iptali ilerler; eski sürümlü iptal kilitte bekler, eski (boş) değeri
+    /// okuyamaz: commit'ten sonra damgayı görür ve 409 <c>client-update-required</c> alır, hiçbir şey yazılmaz. Güncel
+    /// istemcinin aynı iptali kargodan sonradır, +1 yok.
+    /// </summary>
+    [Fact]
+    public async Task Iptal_DamgaOkundu_EtkinlestirmeBekler()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        var product = await SeedStockAsync(kit, 5);
+        var replica = Guid.NewGuid();
+        var customer = Guid.NewGuid().ToString("N");
+        var file = await kit.SeedShipmentAsync(customer, ShipmentStatus.Shipped, 100m, derived: false);
+        var first = Sold(product) with { CustomerId = customer, ShipmentId = file.Id };
+        var second = Sold(product) with { CustomerId = customer, ShipmentId = file.Id };
+        await PushV2Async(kit, replica, first, second);
+        (await BalanceAsync(kit, product)).Should().Be(3, "ön koşul: iki satış düştü");
+        var other = await kit.SecondLicenseAsync(SalesSyncMode.Off);
+        var otherProduct = await SeedStockAsync(other, 5);
+        var otherSold = Sold(otherProduct);
+        await PushV2Async(other, replica, otherSold);
+
+        // (1) İptal boş damgayı okudu, henüz kesinleşmedi.
+        (int Same, int Other)? probe = null;
+        _factory.StampRead.Arm(async () =>
+            probe = (await TryActivationLockAsync(kit.LicenseId), await TryActivationLockAsync(other.LicenseId)));
+        await PushV2Async(kit, replica, first with { CancelledAt = CancelledAt, CancelReason = "customer" });
+        probe.Should().NotBeNull("kanca damga okunduktan sonra koşmalı");
+        probe!.Value.Same.Should().Be(-1, "iptal kesinleşmeden aynı lisansın damgası yazılamaz");
+        probe.Value.Other.Should().BeGreaterThanOrEqualTo(0, "başka lisansın açılışı ilerler");
+        (await kit.OrderAsync(first.Id)).StockCancellation.Should().BeNull("damga boşken okunan eski kural");
+        (await kit.MovementsAsync(first.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+        (await TryActivationLockAsync(kit.LicenseId)).Should().BeGreaterThanOrEqualTo(0, "iptal bitince kilit serbest");
+
+        // (2) Açılış damgayı yazdı, commit etmedi.
+        await using var activation = new SqlConnection(_connection);
+        await activation.OpenAsync();
+        await using var transaction = (SqlTransaction)await activation.BeginTransactionAsync();
+        (await ActivationLockAsync(activation, transaction, kit.LicenseId, timeoutMs: 0))
+            .Should().BeGreaterThanOrEqualTo(0, "ön koşul: açılış kilidi aldı");
+        await using (var stamp = activation.CreateCommand())
+        {
+            stamp.Transaction = transaction;
+            stamp.CommandText = "UPDATE Licenses SET StockCancellationEnabledAt = SYSDATETIMEOFFSET() WHERE Id = @id";
+            stamp.Parameters.AddWithValue("@id", kit.LicenseId);
+            (await stamp.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+        await PushV2Async(other, replica, otherSold with { CancelledAt = CancelledAt, CancelReason = "customer" })
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var stale = Task.Run(() => SendV2Async(kit, replica, OldAgent,
+            second with { CancelledAt = CancelledAt, CancelReason = "customer" }));
+        var waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connection, TimeSpan.FromSeconds(10), default);
+        await transaction.CommitAsync();
+
+        using (var refused = await stale)
+        {
+            refused.StatusCode.Should().Be(HttpStatusCode.Conflict, await refused.Content.ReadAsStringAsync());
+            (await Kit.ProblemAsync(refused)).GetProperty("title").GetString().Should().Be("client-update-required",
+                "açılıştan sonra eski sürüm yazamaz; iptal eski (boş) damgayı okumadı");
+        }
+        (await kit.OrderAsync(second.Id)).CancelledAt.Should().BeNull("ret hiçbir şey yazmaz");
+        (await kit.MovementsAsync(second.Id)).Should().ContainSingle();
+
+        await PushV2Async(kit, replica, second with { CancelledAt = CancelledAt, CancelReason = "customer" });
+        (await kit.OrderAsync(second.Id)).StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        (await kit.MovementsAsync(second.Id)).Should().ContainSingle("kargodan sonra +1 yok");
+        (await BalanceAsync(kit, product)).Should().Be(4);
+        waited.Should().BeTrue("eski sürümlü iptal açılışın kilidinde bekler");
+    }
+
+    /// <summary>
+    /// Kargo kararı bekleyen iptal (G17) sayımı durdurur: katalog bilen satış 5 → 4; iptal kargo kimliği dolu ama dosya eksikken
+    /// <see cref="StockCancellation.AwaitingShipment"/>, bağı bilinmeyen v1'de <see cref="StockCancellation.AwaitingLink"/>.
+    /// İptalden sonra alınan yeni görüntünün sürümüyle tekil ve tam sayım 409 <c>stock-count-stale</c>, fark yok, bakiye 4.
+    /// Kanıt gelince (ilk Pending dosyası, bağsızlığı doğrulayan geri doldurma) tek +1 ve bakiye 5; bekleme dönemindeki
+    /// görüntü reddedilir, güncel görüntüyle 5 kabul edilir, kanıtın tekrarı sabittir. Sayımın kısa okuması ile commit'i
+    /// arasına bekleme başlangıcı giremez: iptal kargo kararı kilidinde 409 <c>sync-conflict</c> alır; ters sırada bekleme
+    /// başlatan iptal kayıttayken sayım 409 <c>stock-count-conflict</c> alır.
+    /// </summary>
+    [Fact]
+    public async Task KargoKarariBekleyenIptal_GuncelSayimiDurdurur()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var replica = Guid.NewGuid();
+        var customer = Guid.NewGuid().ToString("N");
+        var shipmentId = Guid.NewGuid();
+        var (shipProduct, shipVariant) = await SeedVariantStockAsync(kit, 5);
+        var (linkProduct, linkVariant) = await SeedVariantStockAsync(kit, 5);
+        var shipSold = Sold(shipProduct) with
+        {
+            ProductVariantId = shipVariant, CustomerId = customer, ShipmentId = shipmentId,
+        };
+        var linkSold = Sold(linkProduct) with { ProductVariantId = linkVariant };
+        await PushV2Async(kit, replica, shipSold);
+        await PushV1Async(kit, linkSold);
+        (await BalanceAsync(kit, shipProduct)).Should().Be(4, "ön koşul: satış düştü");
+        (await BalanceAsync(kit, linkProduct)).Should().Be(4);
+
+        var shipCancelled = shipSold with { CancelledAt = CancelledAt, CancelReason = "customer" };
+        var linkCancelled = linkSold with { CancelledAt = CancelledAt, CancelReason = "customer" };
+        await PushV2Async(kit, replica, shipCancelled);
+        await PushV1Async(kit, linkCancelled);
+        (await kit.OrderAsync(shipSold.Id)).StockCancellation.Should().Be(StockCancellation.AwaitingShipment);
+        (await kit.OrderAsync(linkSold.Id)).StockCancellation.Should().Be(StockCancellation.AwaitingLink);
+
+        var waitingVersions = new Dictionary<Guid, string>();
+        foreach (var (product, variant) in new[] { (shipProduct, shipVariant), (linkProduct, linkVariant) })
+        {
+            var version = waitingVersions[product] = await CountVersionAsync(kit, product);
+            await ShouldBeCountStaleAsync(await CountAsync(kit, product, variant, 5, version));
+            await ShouldBeCountStaleAsync(await FullCountAsync(kit, product, variant, 5, version));
+            (await BalanceAsync(kit, product)).Should().Be(4, "beklerken güncel sürümle de sayım kesinleşmez");
+            (await AdjustmentsAsync(kit, product)).Should().Be(0);
+        }
+
+        // Kanıt: ilk Pending dosyası ve bağsızlığı doğrulayan geri doldurma; tekrar sabit.
+        for (var round = 0; round < 2; round++)
+        {
+            await ShipmentsSyncAsync(kit, replica, shipmentId, customer);
+            await BackfillAsync(kit, replica, [linkCancelled], []);
+            foreach (var (id, product) in new[] { (shipSold.Id, shipProduct), (linkSold.Id, linkProduct) })
+            {
+                (await kit.OrderAsync(id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+                (await kit.MovementsAsync(id)).Select(m => (m.Quantity, m.Reason)).Should()
+                    .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+                (await BalanceAsync(kit, product)).Should().Be(5);
+            }
+        }
+
+        foreach (var (product, variant) in new[] { (shipProduct, shipVariant), (linkProduct, linkVariant) })
+        {
+            await ShouldBeCountStaleAsync(await CountAsync(kit, product, variant, 5, waitingVersions[product]));
+            await ShouldBeCountStaleAsync(await FullCountAsync(kit, product, variant, 5, waitingVersions[product]));
+            var fresh = await CountVersionAsync(kit, product);
+            fresh.Should().NotBe(waitingVersions[product], "bekleme bitince sürüm değişir");
+            (await CountAsync(kit, product, variant, 5, fresh)).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await FullCountAsync(kit, product, variant, 5, fresh)).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await BalanceAsync(kit, product)).Should().Be(5);
+            (await AdjustmentsAsync(kit, product)).Should().Be(0);
+        }
+
+        // Sayım kısa okumasını bitirdi, farkı yazmak üzere: bekleme başlatan iptal kargo kararı kilidinde düşer.
+        var (raceProduct, raceVariant) = await SeedVariantStockAsync(kit, 5);
+        var raceSold = Sold(raceProduct) with { ProductVariantId = raceVariant };
+        await PushV1Async(kit, raceSold);
+        var raceCancelled = raceSold with { CancelledAt = CancelledAt, CancelReason = "customer" };
+        HttpResponseMessage? blocked = null;
+        _factory.Saves.Arm(db => db.ChangeTracker.Entries<StockMovement>()
+                .Any(e => e.State == EntityState.Added && e.Entity.Reason == StockMovementReason.CountAdjustment),
+            async () => blocked = await SendV1Async(kit, raceCancelled));
+        (await CountAsync(kit, raceProduct, raceVariant, 5, await CountVersionAsync(kit, raceProduct)))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+        blocked.Should().NotBeNull("kanca iptali sayımın kaydından önce koşturmalı");
+        blocked!.StatusCode.Should().Be(HttpStatusCode.Conflict, await blocked.Content.ReadAsStringAsync());
+        (await Kit.ProblemAsync(blocked)).GetProperty("title").GetString().Should().Be("sync-conflict");
+        (await kit.OrderAsync(raceSold.Id)).CancelledAt.Should().BeNull("düşen iptal hiçbir şey yazmaz");
+        (await BalanceAsync(kit, raceProduct)).Should().Be(5);
+
+        // Ters sıra: iptal bekleme kararını kaydederken sayım kargo kararı kilidini alamaz.
+        HttpResponseMessage? refused = null;
+        var raceVersion = await CountVersionAsync(kit, raceProduct);
+        _factory.Saves.Arm(db => db.ChangeTracker.Entries<Order>().Any(e =>
+                e.State == EntityState.Modified && e.Entity.StockCancellation == StockCancellation.AwaitingLink),
+            async () => refused = await CountAsync(kit, raceProduct, raceVariant, 7, raceVersion));
+        await PushV1Async(kit, raceCancelled);
+        refused.Should().NotBeNull("kanca sayımı iptalin kaydından önce koşturmalı");
+        refused!.StatusCode.Should().Be(HttpStatusCode.Conflict, await refused.Content.ReadAsStringAsync());
+        (await Kit.ProblemAsync(refused)).GetProperty("title").GetString().Should().Be("stock-count-conflict");
+        (await kit.OrderAsync(raceSold.Id)).StockCancellation.Should().Be(StockCancellation.AwaitingLink);
+        (await BalanceAsync(kit, raceProduct)).Should().Be(5, "sayım farkı yazılmadı, bekleyen iptal +1 yazmaz");
+        (await AdjustmentsAsync(kit, raceProduct)).Should().Be(1, "yalnız ilk sayımın farkı");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    /// <summary>Ayrı bağlantıda aynı lisansın açılış kilidini (özel) kısa sürede dener ve bırakır; <c>sp_getapplock</c> sonucu.</summary>
+    private async Task<int> TryActivationLockAsync(Guid licenseId)
+    {
+        await using var connection = new SqlConnection(_connection);
+        await connection.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        var code = await ActivationLockAsync(connection, transaction, licenseId, timeoutMs: 300);
+        await transaction.RollbackAsync();
+        return code;
+    }
+
+    private static async Task<int> ActivationLockAsync(
+        SqlConnection connection, SqlTransaction transaction, Guid licenseId, int timeoutMs)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+                @LockOwner = 'Transaction', @LockTimeout = @timeout;
+            SELECT @result;
+            """;
+        command.Parameters.AddWithValue("@resource", SalesCommandLock.OrderReturnsResource(licenseId));
+        command.Parameters.AddWithValue("@timeout", timeoutMs);
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// <summary>Eksenli ürün, tek varyantı ve varyanta mal kabulüyle <paramref name="quantity"/> adet.</summary>
+    private static async Task<(Guid Product, Guid Variant)> SeedVariantStockAsync(Kit kit, int quantity)
+    {
+        var (product, variant) = await kit.SeedVariantAsync();
+        await kit.WithDbAsync(db =>
+        {
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, ProductId = product, ProductVariantId = variant,
+                Quantity = quantity, Reason = StockMovementReason.Entry, OccurredAt = Kit.StartedAt,
+                CreatedAt = Kit.StartedAt,
+            });
+            return Task.CompletedTask;
+        });
+        return (product, variant);
+    }
+
+    private static async Task<string> CountVersionAsync(Kit kit, Guid product)
+    {
+        using var response = await kit.Client.GetAsync($"/api/panel/stock/count-context?productId={product}");
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("version").GetString()!;
+    }
+
+    private static Task<HttpResponseMessage> CountAsync(Kit kit, Guid product, Guid variant, int counted, string version) =>
+        kit.Client.PostAsJsonAsync("/api/panel/stock/counts", new
+        {
+            productId = product, productVariantId = variant, countedQuantity = counted, expectedVersion = version,
+        });
+
+    private static Task<HttpResponseMessage> FullCountAsync(Kit kit, Guid product, Guid variant, int counted, string version) =>
+        kit.Client.PostAsJsonAsync("/api/panel/stock/full-counts", new
+        {
+            productId = product,
+            lines = new[] { new { productVariantId = variant, countedQuantity = counted } },
+            expectedVersion = version,
+        });
+
+    private static async Task ShouldBeCountStaleAsync(HttpResponseMessage response)
+    {
+        using (response)
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict, await response.Content.ReadAsStringAsync());
+            (await Kit.ProblemAsync(response)).GetProperty("title").GetString().Should().Be("stock-count-stale");
+        }
+    }
+
+    private static Task<int> AdjustmentsAsync(Kit kit, Guid product) => kit.ReadDbAsync(db => db.StockMovements
+        .CountAsync(m => m.LicenseId == kit.LicenseId && m.ProductId == product
+            && m.Reason == StockMovementReason.CountAdjustment));
+
+    /// <summary>Mod Off'ta kopyanın ilk Pending dosyası (G16'nın kabulü).</summary>
+    private static async Task ShipmentsSyncAsync(Kit kit, Guid replica, Guid shipmentId, string customer)
+    {
+        using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+        {
+            shipments = new[]
+            {
+                new
+                {
+                    id = shipmentId, customerId = customer, status = "pending", cumulativeAmount = 100m,
+                    createdAt = CancelledAt.AddMinutes(5), heldAt = (DateTimeOffset?)null, shippedAt = (DateTimeOffset?)null,
+                },
+            },
+            replicaId = replica, protocol = 2, seenMode = 0,
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+    }
+
+    private static Task<HttpResponseMessage> SendV1Async(Kit kit, params Item[] orders) =>
+        kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/orders/sync", new { orders, catalogAware = true });
+
+    private static Task<HttpResponseMessage> SendV2Async(Kit kit, Guid replica, string userAgent, params Item[] orders) =>
+        kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/orders/sync",
+            new { orders, catalogAware = true, replicaId = replica, protocol = 2, seenMode = 0, format = 2 }, userAgent);
 
     private static Item Sold(Guid product) =>
         OrderSyncV2Tests.NewItem(null) with { ProductId = product, AddedAt = SoldAt, PrintedAt = SoldAt.AddMinutes(1) };
@@ -298,10 +589,81 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
 
     private sealed class CancellationFactory(string connection) : RelationalApiFactory(connection)
     {
+        /// <summary>Damga okumasından hemen sonra bir kez koşan kanca (G17).</summary>
+        public StampReadHook StampRead { get; } = new();
+
+        /// <summary>Koşulu tutan kayıttan hemen önce bir kez koşan kanca (G17).</summary>
+        public PredicateSaveHook Saves { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
         {
             ["SalesSync:MinClientVersion"] = SalesSyncConfiguredApiFactory.MinClientVersion,
             [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
         };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(StampRead, Saves);
+    }
+
+    /// <summary>Lisansın iade damgasını okuyan ilk sorgu yürüdükten hemen sonra gövdeyi bir kez koşturur; yeniden girmez.</summary>
+    private sealed class StampReadHook : DbCommandInterceptor
+    {
+        private Func<Task>? _after;
+        private int _running;
+
+        public void Arm(Func<Task> after) => Volatile.Write(ref _after, after);
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("[StockCancellationEnabledAt]", StringComparison.Ordinal)
+                && command.CommandText.Contains("FROM [Licenses]", StringComparison.Ordinal)
+                && Volatile.Read(ref _after) is not null
+                && Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            {
+                try
+                {
+                    if (Interlocked.Exchange(ref _after, null) is { } after) await after();
+                }
+                finally
+                {
+                    Volatile.Write(ref _running, 0);
+                }
+            }
+            return result;
+        }
+    }
+
+    /// <summary>Koşulu tutan ilk kaydın hemen öncesinde gövdeyi bir kez koşturur; yeniden girmez.</summary>
+    private sealed class PredicateSaveHook : SaveChangesInterceptor
+    {
+        private Func<DbContext, bool>? _when;
+        private Func<Task>? _before;
+        private int _running;
+
+        public void Arm(Func<DbContext, bool> when, Func<Task> before)
+        {
+            _when = when;
+            Volatile.Write(ref _before, before);
+        }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _before) is not null && _when is { } when && when(eventData.Context!)
+                && Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            {
+                try
+                {
+                    if (Interlocked.Exchange(ref _before, null) is { } before) await before();
+                }
+                finally
+                {
+                    Volatile.Write(ref _running, 0);
+                }
+            }
+            return result;
+        }
     }
 }

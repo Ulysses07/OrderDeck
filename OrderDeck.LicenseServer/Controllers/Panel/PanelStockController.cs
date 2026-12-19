@@ -12,6 +12,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Stock;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Controllers.Panel;
 
@@ -335,8 +336,25 @@ public sealed class PanelStockController : ControllerBase
         if (licenseId is null) return NoLicense();
 
         await using var transaction = await ProductStructureLock.BeginAsync(_db, ct);
-        if (!await new ProductStructureLock(_db).AcquireAsync(licenseId.Value, productId, ProductLockMode.Shared, ct))
+        // İade planı G17: sıra lisans (paylaşımlı) → ürün yapısı (paylaşımlı) → kargo kararı (paylaşımlı) → sayım hedefleri
+        // → kısa okuma. Lisans kaynağı iade kuralının açılışıyla, kargo kararı kilidi bekleyen iptalin başlangıç ve sonuyla
+        // sıralar: kısa okuma ile commit arasına bekleme başlangıcı giremez. Kilit çakışmasında fark yazılmaz.
+        if (transaction is not null)
+        {
+            try
+            {
+                await SalesCommandLock.AcquireOrderReturnsSharedAsync(_db, licenseId.Value, ct);
+            }
+            catch (SalesCommandRejection)
+            {
+                return CountConflict();
+            }
+        }
+        var structure = new ProductStructureLock(_db);
+        if (!await structure.AcquireAsync(licenseId.Value, productId, ProductLockMode.Shared, ct))
             return CatalogWriteConflict.StructureBusy(this);
+        if (!await structure.AcquireShipmentDecisionAsync(licenseId.Value, productId, ProductLockMode.Shared, ct))
+            return CountConflict();
 
         // Eski panelin otomatik hedefi, başka bir sayımla yarışmadan önce reddedilmeli.
         var variantId = full ? null : lines[0].ProductVariantId;
@@ -357,6 +375,14 @@ public sealed class PanelStockController : ControllerBase
         await using (var reader = new LicenseDbContext(_dbOptions))
             image = await new CountSnapshot(reader).ReadAsync(licenseId.Value, productId, ct);
         if (image is null) return NotFound(TargetProblem());
+
+        // Kargo kararı bekleyen iptal (G17): sürüm güncel, eski ya da eksik olsa da sayım kesinleşmez. Sayım kararı
+        // çözmez; kanıt gelince karar ve defter farkı yazıcının işleminde kesinleşir, sayım yeni görüntüyle tekrarlanır.
+        if (image.AwaitsShipmentDecision)
+            return Problem(title: "stock-count-stale",
+                detail: "Bu ürünün iptal edilmiş bir satışı için kargo bilgisi bekleniyor. Kargo bilgisi gelince sayımı "
+                    + "yeniden açıp tekrarlayın.",
+                statusCode: StatusCodes.Status409Conflict);
 
         // Silinen bir beden de eski görüntünün parçasıydı. Önce sürümü karşılaştır.
         if (expectedVersion is not null && expectedVersion != image.Version)

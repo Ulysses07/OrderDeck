@@ -68,7 +68,8 @@ public class PanelStockControllerTests : IClassFixture<ApiFactory>
         await using var factory = new StockReadProbeFactory();
         var s = await SeedAsync(factory: factory);
         await VersionAsync(s);
-        factory.CountReads.Should().Equal(typeof(Order), typeof(Shipment), typeof(StockMovement));
+        // Kargo adetleri, kargo kararı bekleyen iptaller (iade planı G17), sonra hareketler.
+        factory.CountReads.Should().Equal(typeof(Order), typeof(Shipment), typeof(Order), typeof(StockMovement));
     }
 
     [Fact]

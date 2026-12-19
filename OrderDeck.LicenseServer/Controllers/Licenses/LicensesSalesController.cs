@@ -477,11 +477,26 @@ public sealed class LicensesSalesController : ControllerBase
         // Geri doldurma çağıranı bilmek zorunda (sahip, kaynak kopya, yerel kazanır): yalnız v2.
         if (!SalesEnvelope.TryRead(req, out var envelope, out var envelopeError) || !envelope.IsV2)
             return Problem(title: "invalid-envelope", detail: envelopeError ?? "backfill v2 isteğidir.", statusCode: 400);
+        // İade planı G17: yazım, devir ve ayrışma sayısının tek SQL işlemi kapıdan ve kalp atışından önce açılır; kapı
+        // lisansın iade kaynağını paylaşımlı alıp damgayı onun altında okur, kalp atışı ayrı bağlamda yazılır.
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
         // İade planı G15: katalog bilmeyen parti de reddedilir; kalp atışından ve ilk yazımdan önce.
-        if (!await _returnsGate.AllowsAsync(licenseId, "sales/backfill", Request.Headers.UserAgent.ToString(),
-                catalogDenied: !req.CatalogAware, ct))
-            return Problem(title: SalesCommandService.CodeClientUpdateRequired, detail: OrderReturnsClientGate.Detail,
+        try
+        {
+            if (!await _returnsGate.AllowsAsync(licenseId, "sales/backfill", Request.Headers.UserAgent.ToString(),
+                    catalogDenied: !req.CatalogAware, ct))
+                return Problem(title: SalesCommandService.CodeClientUpdateRequired,
+                    detail: OrderReturnsClientGate.Detail, statusCode: 409);
+        }
+        catch (SalesCommandRejection rejection) when (rejection.Code == SalesCommandRejection.CodeStale)
+        {
+            return Problem(
+                title: "sync-conflict",
+                detail: "Bu lisansta iade kuralı şu anda güncelleniyor; partiyi yeniden gönderin.",
                 statusCode: 409);
+        }
         var context = await _replicas.AcceptAsync(
             licenseId, envelope, Request.Headers.UserAgent.ToString(), "sales/backfill", ct);
 
@@ -526,7 +541,8 @@ public sealed class LicensesSalesController : ControllerBase
         // hiçbir şey yazılmaz. Başka lisansta var olan oturum ise satır başına reddedilir (aşağıda): StreamSessions'ın
         // birincil anahtarı yalnız Id; onu "eksik" sanıp eklemek 500 olurdu ve parti her denemede aynı yerde düşerdi.
         // Oturumlar kilitli okunur (ReadCommittedLock; orders/sync'in gerekçesi, DM3): uçuştaki bir devrin commit'i
-        // beklenir, ekleme devir anını kopyalar. Okuma işlemden önce, bekleyen istek kilit tutmaz.
+        // beklenir, ekleme devir anını kopyalar. Okuma ilk yazımdan önce: bekleyen istek yalnız lisansın iade kaynağını
+        // (paylaşımlı, G17) tutar, satır kilidi tutmaz.
         var requestSessionIds = sessions.Select(s => s.Id).ToHashSet();
         var sessionKeys = requestSessionIds
             .Concat(orders.Where(o => o.SessionId != null).Select(o => o.SessionId!.Value))
@@ -765,11 +781,8 @@ public sealed class LicensesSalesController : ControllerBase
         IReadOnlyList<Guid> released = Array.Empty<Guid>();
         try
         {
-            // Yazım, devir ve ayrışma sayısı tek işlemde: biri düşerse hiçbiri yazılmaz, istemci partiyi yeniden
-            // gönderir (geri doldurma idempotent).
-            await using var transaction = relational
-                ? await _db.Database.BeginTransactionAsync(ct)
-                : null;
+            // Yazım, devir ve ayrışma sayısı tek işlemde (girişte açıldı, G17): biri düşerse hiçbiri yazılmaz, istemci
+            // partiyi yeniden gönderir (geri doldurma idempotent).
             IReadOnlyList<Order> filledBackups = [];
             StockLedgerWriter.Batch? batch = null;
             // İptalin kargo kararı (iade planı G14), dosya bağlarından ve kaynak kopyadan sonra: eklemede ilk iptal
@@ -817,6 +830,8 @@ public sealed class LicensesSalesController : ControllerBase
                 await _ledger.ApplyAsync(batch, BackupProductLink.LedgerRows(rows, filledBackups),
                     DateTimeOffset.UtcNow, ct);
 
+            // Kargo kararı beklemeden çıkan ya da beklemeye giren ürünler (G17), yapı kilitlerinden sonra.
+            await StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
             await _db.SaveChangesAsync(ct);
             foreach (var (sessionId, endedAt) in endedAtFills)
             {

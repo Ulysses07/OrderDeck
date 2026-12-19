@@ -19,13 +19,26 @@ public sealed class ProductStructureLock(LicenseDbContext db)
             ? await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct)
             : null;
 
-    public async Task<bool> AcquireAsync(Guid licenseId, Guid productId, ProductLockMode mode, CancellationToken ct)
+    public Task<bool> AcquireAsync(Guid licenseId, Guid productId, ProductLockMode mode, CancellationToken ct)
+        => AcquireCoreAsync($"orderdeck:product-structure:{licenseId:N}:{productId:N}", mode, ct);
+
+    /// <summary>
+    /// Ürünün kargo kararı kilidi (iade planı 2026-12-16 G17), yapı kilidinden ayrı kaynak. Ürün bağı doğrulanmış bir iptal
+    /// kargo kararı beklemeye (<see cref="Domain.StockCancellation.AwaitingLink"/>,
+    /// <see cref="Domain.StockCancellation.AwaitingShipment"/>) girerken, bu durumlar arasında geçerken ya da beklemeden çıkarken
+    /// karar yazıcısı <see cref="ProductLockMode.Exclusive"/>, sayım <see cref="ProductLockMode.Shared"/> alır; ikisi de yapı
+    /// kilidinden sonra ve işlem sonuna dek. Bekleme süresi sıfırdır: sayımın kısa okuması ile commit'i arasına bekleme
+    /// başlangıcı ya da sonu giremez, giremeyen taraf geri alınır.
+    /// </summary>
+    public Task<bool> AcquireShipmentDecisionAsync(Guid licenseId, Guid productId, ProductLockMode mode, CancellationToken ct)
+        => AcquireCoreAsync($"orderdeck:shipment-decision:{licenseId:N}:{productId:N}", mode, ct);
+
+    private async Task<bool> AcquireCoreAsync(string resource, ProductLockMode mode, CancellationToken ct)
     {
         if (!db.Database.IsSqlServer()) return true;
         if (db.Database.CurrentTransaction is null)
             throw new InvalidOperationException("Ürün kilidi açık işlem gerektirir.");
 
-        var resource = $"orderdeck:product-structure:{licenseId:N}:{productId:N}";
         var codes = await db.Database.SqlQuery<int>($"""
             DECLARE @result int;
             EXEC @result = sys.sp_getapplock
