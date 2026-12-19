@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Printing;
 using System.Globalization;
 using System.Runtime.Versioning;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Settings;
 
@@ -47,15 +48,13 @@ public static class LabelPrintDocument
     /// Etikette gösterilecek "kişi adı"nı çözer. YouTube label'larında
     /// <see cref="Label.Username"/> stabil channel ID (UCxxx...) — operatör
     /// için anlamsız. <see cref="Label.DisplayName"/> varsa onu kullan;
-    /// yoksa Username'e düş. Bu davranış sticker üzerindeki "isim"in her
-    /// platformda okunabilir olmasını garantiler.
+    /// yoksa tanıtıcıya düş (<see cref="CustomerIdentity.NameOf"/>): öbür
+    /// platformlarda kullanıcı adı, kanal kimliğinde yer tutucu
+    /// (<c>YouTube …XXXX</c>) — kimliğin tamamı kâğıda basılmaz. Bu davranış
+    /// sticker üzerindeki "isim"in her platformda okunabilir olmasını garantiler.
     /// </summary>
     public static string ResolveDisplayLabel(Label label)
-    {
-        if (!string.IsNullOrWhiteSpace(label.DisplayName))
-            return label.DisplayName!.Trim();
-        return label.Username ?? string.Empty;
-    }
+        => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName).Trim();
 
     private static string FormatPrice(decimal price)
     {

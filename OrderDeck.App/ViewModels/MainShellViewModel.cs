@@ -2257,8 +2257,13 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
         var target = BackupTargetLabel;
         var message = messageVm.Message;
+        // Görünen ad burada VERİDİR (yedeğin etiketine ve müşterisine yazılır), gösterim değil: adı gelmeyen
+        // mesajda kullanıcı adı kopyalanır, ama YouTube kanal kimliği görünen ad diye yazılmaz — yazılsaydı
+        // gösterim kuralı (CustomerIdentity.NameOf) onu gerçek ad sanıp ekrana ve kâğıda basardı.
+        var backupDisplayName = message.DisplayName
+            ?? (CustomerIdentity.IsYouTubeChannelId(message.Platform, message.Username) ? "" : message.Username);
         var request = new Services.Sales.SalesBackupRequest(
-            target.Id, message.Platform, message.Username, message.DisplayName ?? message.Username, message.Text);
+            target.Id, message.Platform, message.Username, backupDisplayName, message.Text);
         // Aynı kişi aynı ebeveyne yeniden seçildiyse sonucu bilinmeyen önceki niyet aynen gider (aynı newOrderId).
         var resend = _backupRetry is { } pending && ReferenceEquals(pending.Target, target) && pending.Request == request
             ? pending.Intent

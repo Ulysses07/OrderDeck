@@ -1,6 +1,7 @@
 using System.Linq;
 using FluentAssertions;
 using OrderDeck.App.ViewModels;
+using OrderDeck.Core.Chat;
 using Xunit;
 
 namespace OrderDeck.Tests.App;
@@ -161,5 +162,41 @@ public class MainShellViewModelBackupTests
         backups.Should().HaveCount(1);
         backups[0].Username.Should().Be("@yedek");
         backups[0].IsTentativeBackup.Should().BeTrue();
+    }
+
+    private static ChatMessageViewModel NamelessChat(string platform, string username) => new(
+        new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, username, DisplayName: null, null,
+            "ben de", 1000, Array.Empty<string>()), isSenderBlacklisted: false);
+
+    [Fact]
+    public void Backup_of_a_nameless_youtube_sender_never_stores_the_channel_id_as_display_name()
+    {
+        // Görünen ad yedeğin etiketine VERİ olarak yazılır. Kanal kimliği oraya kopyalansaydı
+        // gösterim kuralı onu gerçek ad sanıp kuyruğa ve kâğıda basardı.
+        using var h = MainShellTestHarness.Build();
+        MainShellTestHarness.EnqueueLabel(h.Vm, "@buyer", 199m);
+        h.Vm.BeginAddBackupCommand.Execute(h.Vm.PrintQueue[0]);
+        var channelId = "UC" + new string('x', 18) + "Zq_7";
+
+        h.Vm.TryAssignChatAsBackup(NamelessChat("youtube", channelId)).Should().BeTrue();
+
+        var backup = h.Vm.PrintQueue.Single(l => l.Label.IsTentativeBackup);
+        backup.Label.Username.Should().Be(channelId, "kimlik değişmez");
+        backup.Label.DisplayName.Should().BeNullOrEmpty();
+        backup.Display.Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Backup_of_a_nameless_sender_on_another_platform_still_copies_the_username()
+    {
+        using var h = MainShellTestHarness.Build();
+        MainShellTestHarness.EnqueueLabel(h.Vm, "@buyer", 199m);
+        h.Vm.BeginAddBackupCommand.Execute(h.Vm.PrintQueue[0]);
+
+        h.Vm.TryAssignChatAsBackup(NamelessChat("tiktok", "yedek.hesap")).Should().BeTrue();
+
+        var backup = h.Vm.PrintQueue.Single(l => l.Label.IsTentativeBackup);
+        backup.Label.DisplayName.Should().Be("yedek.hesap");
+        backup.Display.Should().Be("yedek.hesap");
     }
 }

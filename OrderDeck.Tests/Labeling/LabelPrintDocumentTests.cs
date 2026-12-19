@@ -160,6 +160,34 @@ public class LabelPrintDocumentTests
         LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("Örnek Müşteri");
     }
 
+    /// <summary>Kalıba uyan kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string ChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void ResolveDisplayLabel_prints_the_handle_of_a_channel_id_label()
+    {
+        var channelId = ChannelId();
+        var label = MakeLabel(channelId, "@ornekkanal");
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("@ornekkanal");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]      // YouTube adı gelmeyen mesajda boş dize verir
+    [InlineData("   ")]
+    public void ResolveDisplayLabel_never_prints_the_channel_id_when_DisplayName_is_missing(string? displayName)
+    {
+        var channelId = ChannelId("Zq_7");
+        var label = MakeLabel(channelId, displayName);
+
+        var name = LabelPrintDocument.ResolveDisplayLabel(label);
+
+        name.Should().Be("YouTube …Zq_7", "kâğıda kimliğin tamamı değil, son dört karakterli yer tutucu basılır");
+        name.Should().NotContain(channelId);
+        LabelPrintDocument.BuildLines(name, "kod 5", 100m)[0].Text.Should().Be("YouTube …Zq_7");
+    }
+
     // ── "DÜZELTME" işareti (K5, 2026-10-12) ────────────────────────────
     // Fiyatı düzeltilmiş etiketin yeniden baskısında küçük kutulu işaret: eski (yanlış fiyatlı) kâğıt da
     // pakette durabilir. Sayfa gerçek yazıcı olmadan bir bit eşleme çizilir; işaretli ve işaretsiz baskı

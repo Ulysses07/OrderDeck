@@ -213,6 +213,21 @@ public class PeriodReportBuilderTests
         raw.DisplayLabel.Should().Be("UCzz");
     }
 
+    /// <summary>Kalıba uyan kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string ChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void DisplayLabel_never_falls_back_to_a_channel_id()
+    {
+        var channelId = ChannelId("Zq_7");
+
+        var bare = PeriodReportBuilder.Build(new[] { Row("c1", "youtube", channelId) })[0];
+        var nick = PeriodReportBuilder.Build(new[] { Row("c2", "youtube", channelId, displayName: "@ornekkanal") })[0];
+
+        bare.DisplayLabel.Should().Be("YouTube …Zq_7");
+        nick.DisplayLabel.Should().Be("@ornekkanal");
+    }
+
     [Fact]
     public void People_are_ordered_by_total_amount_descending()
     {

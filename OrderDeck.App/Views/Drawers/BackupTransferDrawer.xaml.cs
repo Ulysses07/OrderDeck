@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sales;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 // System.Windows.Controls.Label ile OrderDeck.Core.Sales.Label çakışıyor;
@@ -72,7 +73,7 @@ public partial class BackupTransferDrawer : UserControl
 
         foreach (var (parent, backups) in groups)
         {
-            var header = $"'{parent.DisplayName ?? parent.Username}' etiketinin yedeği — orijinal fiyat " +
+            var header = $"'{CustomerIdentity.NameOf(parent.Platform, parent.Username, parent.DisplayName)}' etiketinin yedeği — orijinal fiyat " +
                          $"{parent.Price.ToString("N2", CultureInfo.CurrentCulture)} TL";
             foreach (var b in backups)
                 Rows.Add(BackupRowViewModel.Create(b, _editor, header));

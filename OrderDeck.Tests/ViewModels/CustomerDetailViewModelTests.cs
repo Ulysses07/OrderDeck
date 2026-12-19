@@ -582,13 +582,58 @@ public class CustomerDetailViewModelTests
     public void YouTube_identity_badge_shows_the_handle_because_username_is_a_channel_id()
     {
         var h = Build();
+        var channelId = YouTubeChannelId();
         SeedCustomer(h, id: "c1", platform: "youtube",
-                     username: "UCabc123", displayName: "@ornekmusteri");
+                     username: channelId, displayName: "@ornekmusteri");
 
         h.Vm.Load("c1").Should().BeTrue();
 
         h.Vm.Identities.Should().ContainSingle()
             .Which.Should().Be("YouTube: @ornekmusteri");
+        h.Vm.HeaderName.Should().Be("@ornekmusteri");
+        h.Vm.HeaderName.Should().NotContain(channelId);
+    }
+
+    /// <summary>Kalıba uyan kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string YouTubeChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void YouTube_form_row_badge_shows_the_handle_kept_in_username_not_the_persons_name()
+    {
+        // Formdan açılan YouTube satırı: kullanıcı adı zaten handle, görünen ad Ad Soyad.
+        // Kural platforma değil kalıba bakar: "YouTube: Örnek Müşteri" yazılmaz.
+        var h = Build();
+        SeedCustomer(h, id: "c1", platform: "youtube",
+                     username: "ornekkanal", displayName: "Örnek Müşteri");
+
+        h.Vm.Load("c1").Should().BeTrue();
+
+        h.Vm.Identities.Should().ContainSingle()
+            .Which.Should().Be("YouTube: ornekkanal");
+    }
+
+    [Fact]
+    public void YouTube_channel_id_without_a_handle_shows_the_full_name_then_a_placeholder_never_the_id()
+    {
+        var h = Build();
+        var named = YouTubeChannelId("Zq_7");
+        var bare = YouTubeChannelId("k9Lm");
+        h.Customers.Insert(SeedTemplate("c1", named) with { FullName = "Örnek Müşteri" });
+        h.Customers.Insert(SeedTemplate("c2", bare));
+
+        h.Vm.Load("c1").Should().BeTrue();
+        h.Vm.Identities.Should().ContainSingle().Which.Should().Be("YouTube: Örnek Müşteri");
+        h.Vm.Display.Should().Be("Örnek Müşteri");
+        h.Vm.HeaderName.Should().Be("Örnek Müşteri");
+
+        h.Vm.Load("c2").Should().BeTrue();
+        h.Vm.Identities.Should().ContainSingle().Which.Should().Be("YouTube: YouTube …k9Lm");
+        h.Vm.Display.Should().Be("YouTube …k9Lm");
+        h.Vm.HeaderName.Should().Be("YouTube …k9Lm");
+        h.Vm.HeaderName.Should().NotContain(bare);
+
+        static Customer SeedTemplate(string id, string channelId) =>
+            new(id, "youtube", channelId, DisplayName: "", null, 100, 200, false, null, null, 0, 0m, null, null, null);
     }
 
     // ─── Section title (active session vs lifetime) ──────────────────────────
