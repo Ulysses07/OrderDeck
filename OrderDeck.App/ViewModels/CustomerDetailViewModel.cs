@@ -633,8 +633,8 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
 
     /// <summary>
     /// Kart açıkken (çekmece yüklüyken; m2) her satış turunun bitişinde (<see cref="SalesChangesPullService.TourCompleted"/>)
-    /// "Ürün ekle" yeniden okunur: tur <c>sales/state</c>'i (sunucunun yayın dışı satışı açması, kip) ve bağlantıyı
-    /// yeniler. Tur arka planda biter; okuma bu çağrının bağlamına taşınır. Kart kapanınca <see cref="StopSalesStateWatch"/>.
+    /// "Ürün ekle" ve seçili satırların "İptal"/"İptali Geri Al"ı yeniden okunur: tur <c>sales/state</c>'i (sunucunun
+    /// yayın dışı satışı açması, kip) ve bağlantıyı yeniler. Tur arka planda biter; okuma bu çağrının bağlamına taşınır. Kart kapanınca <see cref="StopSalesStateWatch"/>.
     /// </summary>
     internal void StartSalesStateWatch()
     {
@@ -657,10 +657,16 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         void Apply()
         {
             if (!_watchingSales) return;
-            try { RefreshOffBroadcastSaleAvailability(); }
+            try
+            {
+                RefreshOffBroadcastSaleAvailability();
+                // Yayın dışı satış yalnız karttan iptal edilir: çevrimdışıyken seçilen satırın "İptal"i bağlantı
+                // dönünce seçim yenilenmeden açılsın.
+                RefreshEditAvailability();
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _log?.LogWarning(ex, "Yayın dışı satış: \"Ürün ekle\" durumu tazelenemedi; sonraki turda yeniden");
+                _log?.LogWarning(ex, "Yayın dışı satış: kart düğmelerinin durumu tazelenemedi; sonraki turda yeniden");
             }
         }
 
