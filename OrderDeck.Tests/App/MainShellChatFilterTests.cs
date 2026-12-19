@@ -58,30 +58,37 @@ public class MainShellChatFilterTests
     }
 
     [Fact]
-    public void Search_finds_a_sender_by_display_name_on_other_platforms_too()
+    public void Search_on_other_platforms_is_unchanged_username_and_text_only()
     {
+        // Öbür platformlar değişmez: arama eskisi gibi yalnız kullanıcı adına ve metne bakar; görünen ad
+        // aranmaz, baştaki "@" kırpılmaz. Kanal kimliğiyle kayıtlı olmayan YouTube satırı da böyledir.
         using var h = MainShellTestHarness.Build();
         h.Vm.ChatMessages.Add(Chat("instagram", "ornek.hesap", "Görünen Ad", "merhaba"));
-        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm("zeynep", "başka"));
+        h.Vm.ChatMessages.Add(Chat("youtube", "ornekkanal", "Başka Görünen", "selam"));
+        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm("ayse", "e-posta: a@b"));
 
         h.Vm.ChatSearchText = "görünen";
+        VisibleCount(h.Vm).Should().Be(0);
 
-        VisibleCount(h.Vm).Should().Be(1);
+        h.Vm.ChatSearchText = "@ayse";
+        VisibleCount(h.Vm).Should().Be(0);
+
+        h.Vm.ChatSearchText = "ornek";
+        VisibleCount(h.Vm).Should().Be(2);
+
+        h.Vm.ChatSearchText = "@";
+        VisibleCount(h.Vm).Should().Be(1, "yalnız metninde \"@\" geçen satır");
     }
 
     [Fact]
-    public void Search_with_a_leading_at_still_matches_plain_usernames_and_at_alone_does_not_hide_everything()
+    public void Search_with_only_an_at_sign_does_not_match_every_youtube_handle()
     {
         using var h = MainShellTestHarness.Build();
-        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm("ayse", "merhaba"));
-        h.Vm.ChatMessages.Add(MainShellTestHarness.ChatVm("fatma", "e-posta: a@b"));
+        h.Vm.ChatMessages.Add(Chat("youtube", "UC" + Guid.NewGuid().ToString("N")[..22], "@ornekkanal", "merhaba"));
 
-        h.Vm.ChatSearchText = "@ayse";
-        VisibleCount(h.Vm).Should().Be(1);
-
-        // Yalnız "@": ad eşleşmesi boş sorguya düşmez; "@" geçen satır bulunur.
         h.Vm.ChatSearchText = "@";
-        VisibleCount(h.Vm).Should().Be(1);
+
+        VisibleCount(h.Vm).Should().Be(0);
     }
 
     [Fact]

@@ -54,7 +54,8 @@ public static class LabelPrintDocument
     /// sticker üzerindeki "isim"in her platformda okunabilir olmasını garantiler.
     /// </summary>
     public static string ResolveDisplayLabel(Label label)
-        => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName).Trim();
+        // Görünen ad eskisi gibi kırpılarak basılır; düşüş (kullanıcı adı ya da yer tutucu) kırpılmaz.
+        => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName?.Trim());
 
     /// <summary>
     /// Kâğıt adını müşterinin Ad Soyad'ıyla tamamlar (ortak sözleşme 2026-12-19, basamak 3): görünen adı olmayan
@@ -72,7 +73,7 @@ public static class LabelPrintDocument
         for (var i = 0; i < labels.Count; i++)
         {
             var label = labels[i];
-            if (!string.IsNullOrWhiteSpace(label.DisplayName)
+            if (CustomerIdentity.HasShownName(label.Platform, label.DisplayName)
                 || !CustomerIdentity.IsYouTubeChannelId(label.Platform, label.Username))
                 continue;
 

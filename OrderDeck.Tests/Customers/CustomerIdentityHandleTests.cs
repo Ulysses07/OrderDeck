@@ -143,4 +143,68 @@ public sealed class CustomerIdentityHandleTests
         CustomerIdentity.NameOf("youtube", id, null).Should().Be("YouTube …a1B2");
         CustomerIdentity.NameOf("youtube", id, "  ", "  ").Should().NotContain(id);
     }
+
+    // ── Ek: kanal kimliği biçimindeki görünen ad boş sayılır ────────────
+
+    [Fact]
+    public void Kanal_kimligi_bicimindeki_gorunen_ad_bos_sayilir_sonraki_basamaga_dusulur()
+    {
+        var id = ChannelId("Zq_7");
+        var other = ChannelId("k9Lm");
+
+        // Görünen ad kimliğin kendisi, başka bir kanal kimliği ya da kenarında boşluk olan bir kimlik: hiçbiri basılmaz.
+        foreach (var shown in new[] { id, other, " " + id + " " })
+        {
+            CustomerIdentity.HandleOf("youtube", id, shown, "Örnek Müşteri").Should().Be("Örnek Müşteri");
+            CustomerIdentity.HandleOf("youtube", id, shown).Should().Be("YouTube …Zq_7");
+            CustomerIdentity.NameOf("youtube", id, shown, "Örnek Müşteri").Should().Be("Örnek Müşteri");
+            CustomerIdentity.NameOf(null, id, shown).Should().Be("YouTube …Zq_7");
+        }
+    }
+
+    [Fact]
+    public void Kanal_kimligi_olmayan_youtube_satirinda_da_kimlik_bicimindeki_gorunen_ad_basilmaz()
+    {
+        // Formdan açılan satır: kullanıcı adı handle; görünen ad bir kanal kimliğiyse düşüş kullanıcı adıdır.
+        var shown = ChannelId();
+
+        CustomerIdentity.NameOf("youtube", "ornekkanal", shown).Should().Be("ornekkanal");
+        CustomerIdentity.HasShownName("youtube", shown).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Baska_platformun_kimlik_bicimli_gorunen_adi_eskisi_gibi_basilir()
+    {
+        // Kural yalnız YouTube'un kanal kimliğini gizler: başka platformda "UC…" bir takma ad olabilir.
+        var shown = ChannelId();
+
+        CustomerIdentity.NameOf("instagram", "ornek.hesap", shown).Should().Be(shown);
+        CustomerIdentity.HasShownName("instagram", shown).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("@ornekkanal", true)]
+    [InlineData("Örnek Müşteri", true)]
+    public void HasShownName_bos_olmayan_olagan_adi_kabul_eder(string? displayName, bool expected)
+        => CustomerIdentity.HasShownName("youtube", displayName).Should().Be(expected);
+
+    // ── Öbür platformlar değişmez ───────────────────────────────────────
+
+    [Theory]
+    [InlineData("instagram", "ornek.hesap", "Görünen Ad", "Başka Ad")]
+    [InlineData("tiktok", "@eski.yazim", null, "Başka Ad")]
+    [InlineData("facebook", " bosluklu ", "", null)]
+    [InlineData("youtube", "ornekkanal", "Örnek Müşteri", "Başka Ad")]   // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void Kanal_kimligi_olmayan_satirda_HandleOf_kullanici_adini_NameOf_eski_sirayi_aynen_verir(
+        string platform, string username, string? displayName, string? fullName)
+    {
+        // Bu işten önceki iki kalıp: "ham kullanıcı adı" ve "görünen ad boşsa kullanıcı adı".
+        var oldName = string.IsNullOrWhiteSpace(displayName) ? username : displayName;
+
+        CustomerIdentity.HandleOf(platform, username, displayName, fullName).Should().Be(username);
+        CustomerIdentity.NameOf(platform, username, displayName, fullName).Should().Be(oldName);
+    }
 }

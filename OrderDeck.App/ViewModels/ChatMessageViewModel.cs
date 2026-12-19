@@ -29,6 +29,11 @@ public sealed partial class ChatMessageViewModel : ObservableObject
     /// YouTube adı gelmeyen mesajda boş dize verir) tanıtıcı; kanal kimliğinin kendisi hiçbir zaman.</summary>
     public string Display  => CustomerIdentity.NameOf(Message.Platform, Message.Username, Message.DisplayName);
 
+    /// <summary>Adın ipucunda ve kara listeye alma kutusunda gösterilen tanıtıcı
+    /// (<see cref="CustomerIdentity.HandleOf"/>): öbür platformlarda eskisi gibi ham kullanıcı adı, kanal kimlikli
+    /// YouTube satırında handle. Kimlik <see cref="Username"/>'dir ve değişmez.</summary>
+    public string Handle => CustomerIdentity.HandleOf(Message.Platform, Message.Username, Message.DisplayName);
+
     /// <summary>
     /// Drives which moderation items the chat context menu shows. A message
     /// only ever belongs to one platform, so showing the YouTube and Facebook

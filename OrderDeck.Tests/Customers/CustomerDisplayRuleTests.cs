@@ -53,12 +53,37 @@ public sealed class CustomerDisplayRuleTests
     // ── Kimlik rozeti ve "@"lı yazım ────────────────────────────────────
 
     [Fact]
-    public void Handle_formdan_acilan_youtube_satirinda_kullanici_adini_verir_Ad_Soyadi_degil()
-        => CustomerIdentityText.Handle(Cust("youtube", "ornekkanal", "Örnek Müşteri")).Should().Be("ornekkanal");
-
-    [Fact]
     public void Handle_kanal_kimliginde_gorunen_adi_verir()
         => CustomerIdentityText.Handle(Cust("youtube", ChannelId(), "@ornekkanal")).Should().Be("@ornekkanal");
+
+    [Fact]
+    public void Handle_platformu_bilinmeyen_kanal_kimliginde_de_kimligi_basmaz()
+    {
+        var id = ChannelId("k9Lm");
+
+        CustomerIdentityText.Handle(Cust("", id, "@ornekkanal")).Should().Be("@ornekkanal");
+        CustomerIdentityText.Handle(Cust(" YouTube ", id, null)).Should().Be("YouTube …k9Lm");
+    }
+
+    [Theory]
+    [InlineData("instagram", "ornek.hesap", "Örnek Müşteri", "ornek.hesap")]   // öbür platform: kullanıcı adı
+    [InlineData("tiktok", "ornek.hesap", null, "ornek.hesap")]
+    [InlineData("youtube", "ornekkanal", "Örnek Müşteri", "Örnek Müşteri")]     // form satırı: gösterilen ad
+    [InlineData("youtube", "ornekkanal", null, "ornekkanal")]
+    [InlineData("YouTube", "ornekkanal", "Örnek Müşteri", "Örnek Müşteri")]     // eski denetim harf duyarsız
+    [InlineData(" youtube ", "ornekkanal", "Örnek Müşteri", "ornekkanal")]      // …ama kırpmaz: eskisi gibi
+    public void Handle_kanal_kimligi_olmayan_satirda_bu_isten_onceki_sonucu_verir(
+        string platform, string username, string? displayName, string expected)
+    {
+        var c = Cust(platform, username, displayName, fullName: "Başka Ad");
+
+        // Bu işten önceki tanım, birebir: YouTube'da gösterilen ad, öbür platformlarda kullanıcı adı.
+        var before = c.Platform.ToLowerInvariant() == "youtube"
+            ? (string.IsNullOrWhiteSpace(c.DisplayName) ? c.Username : c.DisplayName!)
+            : c.Username;
+
+        CustomerIdentityText.Handle(c).Should().Be(before).And.Be(expected);
+    }
 
     [Fact]
     public void AtHandle_at_isaretini_yalniz_eksikse_ve_yalniz_gercek_taniticiya_ekler()
@@ -105,6 +130,47 @@ public sealed class CustomerDisplayRuleTests
     [InlineData("")]
     public void Sohbet_satirinda_adi_gelmeyen_obur_platform_mesaji_kullanici_adiyla_gorunur(string? displayName)
         => Chat("tiktok", "ornek.hesap", displayName).Display.Should().Be("ornek.hesap");
+
+    // ── Tanıtıcı (ipucu, şerit, kutu): eskiden ham kullanıcı adı basan yerler ──
+
+    [Fact]
+    public void Sohbet_ve_kuyruk_satirinin_taniticisi_obur_platformda_eskisi_gibi_ham_kullanici_adidir()
+    {
+        // Görünen ad kullanıcı adından farklı olsa da ipucu kullanıcı adını gösterir: bu işten önceki gibi.
+        Chat("instagram", "ornek.hesap", "Görünen Ad").Handle.Should().Be("ornek.hesap");
+        Chat("tiktok", "ornek.hesap", null).Handle.Should().Be("ornek.hesap");
+        new LabelViewModel(Lbl("instagram", "ornek.hesap", "Görünen Ad"), isCustomerBlacklisted: false).Handle
+            .Should().Be("ornek.hesap");
+        new LabelViewModel(Lbl("youtube", "ornekkanal", "Örnek Müşteri"), isCustomerBlacklisted: false).Handle
+            .Should().Be("ornekkanal", "kanal kimliğiyle kayıtlı olmayan YouTube satırı da değişmez");
+    }
+
+    [Fact]
+    public void Sohbet_ve_kuyruk_satirinin_taniticisi_kanal_kimliginde_handle_dir_kimlik_degil()
+    {
+        var id = ChannelId("Zq_7");
+
+        Chat("youtube", id, "@ornekkanal").Handle.Should().Be("@ornekkanal");
+        Chat("youtube", id, "").Handle.Should().Be("YouTube …Zq_7");
+        new LabelViewModel(Lbl("youtube", id, "@ornekkanal"), isCustomerBlacklisted: false).Handle
+            .Should().Be("@ornekkanal");
+        new LabelViewModel(Lbl("youtube", id, null), isCustomerBlacklisted: false).Handle
+            .Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Kuyruk_satiri_yerinde_guncellenince_tanitici_da_bildirilir()
+    {
+        var id = ChannelId();
+        var row = new LabelViewModel(Lbl("youtube", id, null), isCustomerBlacklisted: false);
+        var changed = new List<string?>();
+        row.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        row.Replace(Lbl("youtube", id, "@ornekkanal"));
+
+        changed.Should().Contain(nameof(LabelViewModel.Handle));
+        row.Handle.Should().Be("@ornekkanal");
+    }
 
     // ── Kuyruk, Basılanlar, rapor satırı ────────────────────────────────
 

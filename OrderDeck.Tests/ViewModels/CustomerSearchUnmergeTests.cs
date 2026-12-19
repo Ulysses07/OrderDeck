@@ -364,8 +364,8 @@ public sealed class CustomerSearchUnmergeTests : IDisposable
         mesaj.Should().NotContain(kimlik).And.NotContain("@YouTube");
     }
 
-    [Fact] // Formdan açılan YouTube satırı: kullanıcı adı zaten handle, görünen ad Ad Soyad → handle yazılır
-    public async Task YouTube_form_satirinda_kullanici_adi_tanitici_olarak_yazilir()
+    [Fact] // Kanal kimliği olmayan YouTube satırı (formdan açılmış): satır bu işten önceki gibi yazılır
+    public async Task Kanal_kimligi_olmayan_YouTube_uyesi_eskisi_gibi_yazilir()
     {
         var yt = Satir("youtube", displayName: "Örnek Müşteri", username: "ornekkanal");
         var ig = Satir("instagram", phone: true);
@@ -376,7 +376,7 @@ public sealed class CustomerSearchUnmergeTests : IDisposable
         await _vm.UnmergeGroupCommand.ExecuteAsync(kart);
 
         _dialogs.Confirmations.Should().ContainSingle().Subject.Message
-            .Should().Contain("YouTube @ornekkanal: 25,00 TL");
+            .Should().Contain("YouTube @Örnek Müşteri: 25,00 TL").And.Contain($"Instagram @{ig.Username}: 0,00 TL");
     }
 
     [Fact] // İstemci verilmemiş kurulum (DI dışı) bugünkü gibi: sorusuz, sunucuya gidilmez, komut senkron biter

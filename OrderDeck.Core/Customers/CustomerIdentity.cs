@@ -129,12 +129,14 @@ public static class CustomerIdentity
     ///   <item>Kullanıcı adı kanal kimliği değilse (<see cref="IsYouTubeChannelId"/>) kullanıcı adı aynen: öbür
     ///   platformlar ve kanal kimliğiyle kayıtlı olmayan YouTube satırları (formdan açılan satırda kullanıcı adı
     ///   zaten handle'dır, görünen ad Ad Soyad olabilir).</item>
-    ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (yalnız boşluk boş sayılır) görünen ad aynen: başındaki
-    ///   <c>@</c> korunur, eklenmez, silinmez.</item>
+    ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (<see cref="HasShownName"/>: yalnız boşluk ve kanal kimliği
+    ///   biçimindeki değer boş sayılır) görünen ad aynen: başındaki <c>@</c> korunur, eklenmez, silinmez.</item>
     ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad.</item>
     ///   <item>Hiçbiri yoksa <c>YouTube …XXXX</c> (kanal kimliğinin son dört karakteri). Kanal kimliğinin tamamı
     ///   hiçbir zaman ana metin olarak basılmaz.</item>
     /// </list>
+    /// Kanal kimliği olmayan satırda sonuç bu kuraldan önceki hâliyle aynıdır (kullanıcı adı): kural yalnız kanal
+    /// kimlikli YouTube satırının görünümünü değiştirir.
     /// </summary>
     /// <param name="platform">Platform; bilinmiyorsa null (kalıba uyan kullanıcı adı yine kanal kimliği sayılır).</param>
     /// <param name="username">Saklanan kullanıcı adı (kimlik). Null gelirse boş metin döner: silinmiş müşteride kural
@@ -145,16 +147,26 @@ public static class CustomerIdentity
     {
         if (username is null) return string.Empty;
         if (!IsYouTubeChannelId(platform, username)) return username;
-        if (!string.IsNullOrWhiteSpace(displayName)) return displayName;
+        if (HasShownName(platform, displayName)) return displayName;
         if (!string.IsNullOrWhiteSpace(fullName)) return fullName;
         return YouTubeFallbackPrefix + username[^YouTubeFallbackTailLength..];
     }
 
     /// <summary>
-    /// Liste ve başlıkta gösterilecek ad: görünen ad boş değilse (yalnız boşluk boş sayılır) o, yoksa
-    /// <see cref="HandleOf"/>. "Görünen ad boşsa kullanıcı adı" diyen bütün yerlerin tek tanımı: düşüş artık ham
-    /// kullanıcı adı değil kuralın çıktısıdır, yani kanal kimliği yerine Ad Soyad ya da yer tutucu.
+    /// Liste ve başlıkta gösterilecek ad: görünen ad boş değilse (<see cref="HasShownName"/>) o, yoksa
+    /// <see cref="HandleOf"/>. "Görünen ad boşsa kullanıcı adı" diyen bütün yerlerin tek tanımı: sıra aynı kalır,
+    /// yalnız düşüş ham kullanıcı adı yerine kuralın çıktısıdır — kanal kimliği yerine Ad Soyad ya da yer tutucu.
     /// </summary>
     public static string NameOf(string? platform, string? username, string? displayName, string? fullName = null)
-        => string.IsNullOrWhiteSpace(displayName) ? HandleOf(platform, username, displayName, fullName) : displayName;
+        => HasShownName(platform, displayName) ? displayName : HandleOf(platform, username, displayName, fullName);
+
+    /// <summary>
+    /// Görünen ad basılabilir mi: boş değil (yalnız boşluk boş sayılır) VE kendisi bir kanal kimliği değil. Kanal
+    /// kimliği biçimindeki görünen ad BOŞ sayılır (ortak sözleşmenin eki): kimlik bu yoldan da basılmaz, bir sonraki
+    /// basamağa düşülür. Kalıp denetimi <see cref="IsYouTubeChannelId"/> ile aynıdır (platform youtube ya da
+    /// bilinmiyor): başka platformun <c>UC…</c> biçimli görünen adı eskisi gibi basılır.
+    /// </summary>
+    public static bool HasShownName(string? platform,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? displayName)
+        => !string.IsNullOrWhiteSpace(displayName) && !IsYouTubeChannelId(platform, displayName.Trim());
 }

@@ -86,7 +86,7 @@ public sealed partial class PrintedLabelRowViewModel : ObservableObject
     public string CustomerId => Label.CustomerId;
 
     /// <summary>Kâğıttaki ad (LabelPrintDocument.ResolveDisplayLabel ile aynı kural).</summary>
-    public string Display => CustomerIdentity.NameOf(Label.Platform, Label.Username, Label.DisplayName).Trim();
+    public string Display => CustomerIdentity.NameOf(Label.Platform, Label.Username, Label.DisplayName?.Trim());
 
     public string CodeText => Label.IsShippingFee ? "kargo" : Label.Code ?? "—";
     public string PriceText => Label.Price.ToString("N2", Tr) + " TL";

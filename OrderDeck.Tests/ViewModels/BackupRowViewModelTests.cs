@@ -27,8 +27,14 @@ public sealed class BackupRowViewModelTests
     }
 
     [Fact]
-    public void Card_names_a_backup_without_a_display_name_by_its_username_on_other_platforms()
-        => Row().DisplayName.Should().Be("@yedek");
+    public void Card_still_names_a_backup_on_another_platform_by_its_raw_username()
+    {
+        // Öbür platformlar değişmez: kart eskisi gibi kullanıcı adını yazar, görünen ad olsa da.
+        Row().DisplayName.Should().Be("@yedek");
+        new BackupRowViewModel(new Label("b1", "s1", "c1", "instagram", "yedek.hesap", "ben de", "A12", 250m, 1000L, null,
+                IsBackupPromoted: true, ParentLabelId: "p1", IsTentativeBackup: true, DisplayName: "Görünen Ad"))
+            .DisplayName.Should().Be("yedek.hesap");
+    }
 
     [Fact]
     public void Zero_price_needs_a_second_click_before_it_is_confirmed()

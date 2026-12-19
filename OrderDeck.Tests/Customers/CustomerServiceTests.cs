@@ -158,6 +158,85 @@ public class CustomerServiceTests
     }
 
     [Fact]
+    public void EnsureBlacklistedManual_never_stores_a_channel_id_as_the_shown_name()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out _, out _, out _);
+        var channelId = ChannelId();
+
+        svc.EnsureBlacklistedManual("youtube", channelId, "Spam", displayName: channelId).DisplayName.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("instagram", "ornek.hesap")]
+    [InlineData("tiktok", "ornek.hesap")]
+    [InlineData("youtube", "ornekkanal")]      // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void EnsureBlacklistedManual_opens_rows_without_a_channel_id_nameless_as_before(string platform, string username)
+    {
+        // Öbür platformlar değişmez: görünen ad verilse de satır bu işten önceki gibi adsız açılır.
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out _, out _, out _);
+
+        var c = svc.EnsureBlacklistedManual(platform, username, "Spam", displayName: "Görünen Ad");
+
+        c.IsBlacklisted.Should().BeTrue();
+        c.DisplayName.Should().BeNull();
+        c.Display.Should().Be(username);
+    }
+
+    /// <summary>Form: bir kişi Instagram hesabını ve YouTube handle'ını bildirdi (tek grup).</summary>
+    private static void SeedFormPerson(CustomerRepository customers) =>
+        customers.UpsertPersonFromIntake(
+            new (string, string, string?)[] { ("instagram", "ornek.hesap", null), ("youtube", "ornekkanal", null) },
+            "Örnek Müşteri", "İstanbul", null, null, null, false, false, 1000,
+            formId: Guid.NewGuid(), submittedAtMs: 1_000_000);
+
+    [Fact]
+    public void EnsureBlacklistedManual_does_not_change_groups_the_scope_stays_the_row()
+    {
+        // Görünen ad satıra yazılır ama grup benimsemesini TETİKLEMEZ: benimseme görünen ad eşleşmesine
+        // dayanır ve "@"sız görünen adlar tekil değildir — kara listeye alma yanlış kişiyi bütün
+        // platformlarda kara listeye almamalı. Kapsam bu işten önceki gibi: yalnız o satır.
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out var customers, out _, out _);
+        SeedFormPerson(customers);
+        var channelId = ChannelId();
+
+        var blacklisted = svc.EnsureBlacklistedManual("youtube", channelId, "Spam", displayName: "@ornekkanal");
+
+        blacklisted.IsBlacklisted.Should().BeTrue();
+        blacklisted.DisplayName.Should().Be("@ornekkanal");
+        blacklisted.GroupId.Should().BeNullOrEmpty("kara listeye alma satırı kimsenin grubuna bağlamaz");
+        customers.FindByPlatformAndUsername("instagram", "ornek.hesap")!.IsBlacklisted.Should().BeFalse();
+        customers.FindByPlatformAndUsername("youtube", "ornekkanal")!.IsBlacklisted.Should().BeFalse();
+
+        // Sohbet yolu değişmedi: aynı görünen adla gelen etiket/çekiliş mesajı eskisi gibi benimsenir.
+        svc.GetOrCreate("youtube", ChannelId(), "@ornekkanal", null).GroupId.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public void EnsureBlacklistedManual_on_a_known_sender_neither_adopts_nor_renames()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out var customers, out _, out _);
+        var channelId = ChannelId();
+        var known = svc.GetOrCreate("youtube", channelId, displayName: null, avatarUrl: null);   // adsız açılmış satır
+        SeedFormPerson(customers);
+
+        var blacklisted = svc.EnsureBlacklistedManual("youtube", channelId, "Spam", displayName: "@ornekkanal");
+
+        blacklisted.Id.Should().Be(known.Id);
+        blacklisted.IsBlacklisted.Should().BeTrue();
+        blacklisted.GroupId.Should().BeNullOrEmpty();
+        blacklisted.DisplayName.Should().BeNull("mevcut müşterinin adı bu yoldan değişmez");
+        customers.FindByPlatformAndUsername("instagram", "ornek.hesap")!.IsBlacklisted.Should().BeFalse();
+    }
+
+    [Fact]
     public void BlacklistTyped_finds_the_channel_id_customer_by_the_typed_handle()
     {
         using var db = new InMemorySqlite();

@@ -302,8 +302,7 @@ public class ChatPanelLayoutTests
 
     /// <summary>
     /// Uzun ad KESİLMEZ: tek satırda, tamamı görünür. Yer mesajdan alınır: o satırın mesajı daha sağdan başlar
-    /// (sığmazsa zaten alt satıra iner). Rozet adın hemen ardındadır. İpucu görünen adın kendisidir: ham kullanıcı
-    /// adı (YouTube'da kanal kimliği) ipucunda da gösterilmez.
+    /// (sığmazsa zaten alt satıra iner). Rozet adın hemen ardındadır. Ham ad eskisi gibi ipucunda durur.
     /// </summary>
     [Fact]
     public void Uzun_ad_kesilmez_yeri_mesajdan_alinir() => OnSta(() =>
@@ -326,8 +325,27 @@ public class ChatPanelLayoutTests
         Left(message, panel).Should().BeGreaterThan(MessageX(panel, shortRow), "yer mesajdan alınır: bu satırın mesajı daha sağdan başlar");
         message.ActualWidth.Should().BeGreaterThan(0, "mesaj görünür kalır");
         Right(message, panel).Should().BeLessThanOrEqualTo(Right(RowContent(message), panel) + 0.01, "mesaj satırın dışına taşmaz");
-        name.ToolTip.Should().Be(longRow.Display);
-        name.ToolTip.Should().NotBe(longRow.Username, "ipucu kimliği değil görünen adı taşır");
+        name.ToolTip.Should().Be(longRow.Username);
+    });
+
+    /// <summary>
+    /// İpucu satırın tanıtıcısına bağlıdır (<see cref="ChatMessageViewModel.Handle"/>): öbür platformlarda eskisi gibi
+    /// ham kullanıcı adı, kanal kimlikli YouTube satırında handle — kanal kimliği ipucunda da gösterilmez.
+    /// </summary>
+    [Fact]
+    public void Adin_ipucu_kanal_kimligini_degil_handle_i_gosterir_obur_platformda_ham_kullanici_adini() => OnSta(() =>
+    {
+        var channelId = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var youtube = new ChatMessageViewModel(
+            new ChatMessage(Guid.NewGuid().ToString("N"), "youtube", null, channelId, "@ornekkanal", null,
+                $"mesaj {Guid.NewGuid():N}", 1_800_000_000, Array.Empty<string>()), isSenderBlacklisted: false);
+        var instagram = Row("Görünen Ad", registered: false, username: "ornek.hesap");
+        var panel = Layout(new ChatStub { ChatView = { youtube, instagram } });
+
+        BindingOperations.GetBinding(Name(panel, youtube), FrameworkElement.ToolTipProperty)!.Path.Path
+            .Should().Be(nameof(ChatMessageViewModel.Handle));
+        Name(panel, youtube).ToolTip.Should().Be("@ornekkanal");
+        Name(panel, instagram).ToolTip.Should().Be("ornek.hesap");
     });
 
     /// <summary>

@@ -30,8 +30,9 @@ public partial class AddToBlacklistDrawer : UserControl
         _mode = mode;
         _prefilledUsername = username ?? "";
 
-        // Prefilled kipte kutu salt okunur ve yalnız "kim" olduğunu söyler: görünen ad basılır
-        // (YouTube'da kimlik kanal kimliğidir, operatöre anlamsız). Kimlik ayrı tutulur.
+        // Prefilled kipte kutu salt okunur ve yalnız "kim" olduğunu söyler: satırın tanıtıcısı basılır
+        // (öbür platformlarda kullanıcı adının kendisi; YouTube'da kimlik kanal kimliğidir, operatöre
+        // anlamsız, onun yerine handle). Kimlik ayrı tutulur.
         UsernameBox.Text = mode == DrawerMode.Prefilled && !string.IsNullOrWhiteSpace(shownName)
             ? shownName
             : _prefilledUsername;
@@ -57,7 +58,7 @@ public partial class AddToBlacklistDrawer : UserControl
         };
     }
 
-    /// <param name="shownName">Prefilled kipte kutuda gösterilecek ad (görünen ad / handle). Boşsa
+    /// <param name="shownName">Prefilled kipte kutuda gösterilecek tanıtıcı (satırın handle'ı). Boşsa
     /// kullanıcı adı gösterilir. Manual kipte yok sayılır: orada kutuyu operatör yazar.</param>
     public static AddToBlacklistDrawer Create(
         Drawer drawer, DrawerMode mode, string? platform = null, string? username = null,

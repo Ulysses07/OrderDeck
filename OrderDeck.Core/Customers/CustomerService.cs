@@ -51,29 +51,38 @@ public sealed class CustomerService
     /// yazımlar arasında yerel taşıma (push yanıtı) müşteriyi silebilirdi.</param>
     public Customer GetOrCreate(string platform, string username,
         string? displayName, string? avatarUrl, Storage.DbWrite? write = null)
+        => GetOrCreate(platform, username, displayName, avatarUrl, write, adoptYouTubeGroup: true);
+
+    /// <param name="adoptYouTubeGroup">Sohbet yolunda TRUE. FALSE (kara listeye alma): görünen ad yeni satıra
+    /// yazılır ama YouTube grup benimsemesi (<see cref="MaybeAdoptYouTube"/>) YAPILMAZ — benimseme görünen ad
+    /// eşleşmesine dayanır ve "@"sız görünen adlar tekil değildir; kara listeye alma bir satırı başkasının
+    /// grubuna bağlayıp o kişiyi bütün platformlarda kara listeye almamalı.</param>
+    private Customer GetOrCreate(string platform, string username,
+        string? displayName, string? avatarUrl, Storage.DbWrite? write, bool adoptYouTubeGroup)
     {
         // Tek giriş noktası: hangi kaynak "@ad" verirse versin kimlik "@"sız açılır ve aranır
         // (form ile aynı); eski "@ad" satırı aramanın yedeğiyle yine bulunur.
         username = CustomerIdentity.ChatHandleOf(platform, username);
         if (write is not null)
-            return GetOrCreateIn(write, platform, username, displayName, avatarUrl);
+            return GetOrCreateIn(write, platform, username, displayName, avatarUrl, adoptYouTubeGroup);
 
         var known = _repo.FindByPlatformAndUsername(platform, username);
-        if (known is not null && FindYouTubeGroupToAdopt(known, platform, displayName, write: null) is null)
+        if (known is not null
+            && (!adoptYouTubeGroup || FindYouTubeGroupToAdopt(known, platform, displayName, write: null) is null))
             return known;
 
         using var own = _repo.BeginWrite();
-        var customer = GetOrCreateIn(own, platform, username, displayName, avatarUrl);
+        var customer = GetOrCreateIn(own, platform, username, displayName, avatarUrl, adoptYouTubeGroup);
         own.Commit();
         return customer;
     }
 
     private Customer GetOrCreateIn(Storage.DbWrite write, string platform, string username,
-        string? displayName, string? avatarUrl)
+        string? displayName, string? avatarUrl, bool adoptYouTubeGroup)
     {
         var existing = _repo.FindByPlatformAndUsername(platform, username, write);
         if (existing is not null)
-            return MaybeAdoptYouTube(existing, platform, displayName, write) ?? existing;
+            return (adoptYouTubeGroup ? MaybeAdoptYouTube(existing, platform, displayName, write) : null) ?? existing;
 
         var now = _clock.UnixNow();
         var customer = new Customer(
@@ -93,7 +102,7 @@ public sealed class CustomerService
             Address: null,
             Phone: null);
         _repo.Insert(customer, write);
-        return MaybeAdoptYouTube(customer, platform, displayName, write) ?? customer;
+        return (adoptYouTubeGroup ? MaybeAdoptYouTube(customer, platform, displayName, write) : null) ?? customer;
     }
 
     /// <summary>U12: Id'lerin güncel karşılıkları tek sorguda (çekilişte kişi başına tek şans).</summary>
@@ -169,15 +178,20 @@ public sealed class CustomerService
     /// Used by the chat/queue "Kara listeye al" flow and, through <see cref="BlacklistTyped"/>,
     /// by the "+ Manuel Ekle" flow in the Blacklist page.
     /// </summary>
-    /// <param name="displayName">Satırda görünen ad (sohbet mesajının ya da etiketin görünen adı).
-    /// Müşteri sohbet yolundaki gibi açılır (<see cref="GetOrCreate"/>): ad yalnız satır BU çağrıda
-    /// açılıyorsa yazılır, mevcut müşterinin adı değişmez. YouTube'da kullanıcı adı kanal kimliğidir;
-    /// görünen ad olmadan açılan satırın kara liste sayfasında okunabilir adı olmazdı.</param>
+    /// <param name="displayName">Satırda görünen ad (sohbet mesajının ya da etiketin görünen adı). YALNIZ kanal
+    /// kimlikli YouTube satırı BU çağrıda açılıyorsa yazılır: orada kullanıcı adı kanal kimliğidir, görünen ad
+    /// olmadan açılan satırın kara liste sayfasında okunabilir adı olmazdı. Öbür platformlarda satır eskisi gibi
+    /// adsız açılır, mevcut müşterinin adı hiçbir platformda değişmez. Ad yalnız YAZILIR: grup benimsemesini
+    /// tetiklemez — kara listenin kapsamı bu parametre eklenmeden önceki gibidir (satırın kendisi; satır zaten
+    /// bir gruptaysa o grup).</param>
     public Customer EnsureBlacklistedManual(string platform, string username, string? reason,
         string? displayName = null)
     {
-        var c = GetOrCreate(platform, username,
-            displayName: string.IsNullOrWhiteSpace(displayName) ? null : displayName, avatarUrl: null);
+        var shownName = CustomerIdentity.IsYouTubeChannelId(platform, username)
+                        && CustomerIdentity.HasShownName(platform, displayName)
+            ? displayName
+            : null;
+        var c = GetOrCreate(platform, username, shownName, avatarUrl: null, write: null, adoptYouTubeGroup: false);
         AddToBlacklist(c.Id, reason);
         return _repo.GetById(c.Id)!;
     }
@@ -190,7 +204,8 @@ public sealed class CustomerService
     /// </summary>
     public Customer? BlacklistTyped(string platform, string typed, string? reason)
     {
-        var match = _repo.FindByTypedHandle(platform, typed);
+        // Birebir arama eskisi gibi sohbet yazımıyla yapılır ("@ad" → "ad"): mevcut müşteriyi bulan yol değişmez.
+        var match = _repo.FindByTypedHandle(platform, CustomerIdentity.ChatHandleOf(platform, typed));
         if (match.Ambiguous) return null;
         if (match.Customer is not { } existing) return EnsureBlacklistedManual(platform, typed, reason);
 

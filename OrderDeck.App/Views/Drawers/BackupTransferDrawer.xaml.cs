@@ -136,8 +136,9 @@ public sealed partial class BackupRowViewModel : ObservableObject
         return row;
     }
 
-    /// <summary>Kartta görünen ad (tek tanım): görünen ad, yoksa tanıtıcı — YouTube kanal kimliği değil.</summary>
-    public string DisplayName => CustomerIdentity.NameOf(Backup.Platform, Backup.Username, Backup.DisplayName);
+    /// <summary>Kartta görünen tanıtıcı (<see cref="CustomerIdentity.HandleOf"/>): öbür platformlarda eskisi gibi
+    /// kullanıcı adı, kanal kimlikli YouTube yedeğinde handle (kimliğin kendisi değil).</summary>
+    public string DisplayName => CustomerIdentity.HandleOf(Backup.Platform, Backup.Username, Backup.DisplayName);
     public string MessageText => string.IsNullOrEmpty(Backup.MessageText) ? "—" : Backup.MessageText;
 
     /// <summary>Marka ikonu şablonunu seçen ayrım — kartın DataContext'i bu VM

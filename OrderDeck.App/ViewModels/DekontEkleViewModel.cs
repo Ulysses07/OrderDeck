@@ -300,9 +300,14 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         customer = ResolveCustomer(out var ambiguous);
         if (customer is null)
         {
-            _log.LogInformation(
-                "Gelen ödeme: müşteri {Outcome} ({Platform}/{Username}); hiçbir şey yazılmadı.",
-                ambiguous ? "belirsiz (birden çok aday)" : "bulunamadı", CustomerPlatform, CustomerUsername);
+            if (ambiguous)
+                _log.LogInformation(
+                    "Gelen ödeme: yazılan ad birden çok müşteriyle eşleşti ({Platform}/{Username}); hiçbir şey yazılmadı.",
+                    CustomerPlatform, CustomerUsername);
+            else
+                _log.LogInformation(
+                    "Gelen ödeme: müşteri bulunamadı ({Platform}/{Username}); hiçbir şey yazılmadı.",
+                    CustomerPlatform, CustomerUsername);
             ErrorMessage = ambiguous
                 ? AmbiguousCustomerMessage
                 : "Müşteri bulunamadı. Platformu ve kullanıcı adını kontrol et.";

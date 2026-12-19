@@ -46,10 +46,24 @@ public sealed class OverlayNamesTests
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    public void Adi_gelmeyen_obur_platform_mesaji_kullanici_adiyla_gider(string? displayName)
-        => OverlayNames.ForViewers(Chat("tiktok", "ornek.hesap", displayName)).DisplayName.Should().Be("ornek.hesap");
+    [InlineData("tiktok", "ornek.hesap", null)]
+    [InlineData("tiktok", "ornek.hesap", "")]
+    [InlineData("instagram", "ornek.hesap", "Görünen Ad")]
+    [InlineData("youtube", "ornekkanal", null)]          // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void Kanal_kimligi_olmayan_mesajin_yuku_degismez(string platform, string username, string? displayName)
+    {
+        // Öbür platformlar değişmez: görünen ad AYNEN gider (boşsa boş); düşüşü eskisi gibi overlay'in
+        // JavaScript'i yapar. Tel üstündeki yük bu işten öncekiyle bayt bayt aynıdır.
+        var message = Chat(platform, username, displayName);
+        var before = new OrderDeck.Overlay.Models.ChatMessageEvent(message.Id, message.Platform, message.Username,
+            message.DisplayName, message.AvatarUrl, message.Text, message.ReceivedAt);
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        var evt = OverlayNames.ForViewers(message);
+
+        evt.Should().Be(before);
+        JsonSerializer.Serialize(evt, options).Should().Be(JsonSerializer.Serialize(before, options));
+    }
 
     [Fact]
     public void Cekilis_katilimcisi_ve_kazananlari_cozulmus_adla_gider()
@@ -68,8 +82,11 @@ public sealed class OverlayNamesTests
 
         participant.DisplayName.Should().Be("YouTube …Zq_7");
         participant.Username.Should().Be(bare);
-        drawn.Winners.Select(w => w.DisplayName).Should().Equal("@ornekkanal", "YouTube …Zq_7", "ornek.hesap");
-        drawn.AnimationPool.Select(w => w.DisplayName).Should().Equal("@ornekkanal", "YouTube …Zq_7", "ornek.hesap");
+        // Kanal kimlikli kazananlar çözülmüş adla gider; öbür platformun kazananı eskisi gibi AYNEN (adı yoksa boş:
+        // düşüşü overlay'in JavaScript'i yapar).
+        drawn.Winners.Select(w => w.DisplayName).Should().Equal("@ornekkanal", "YouTube …Zq_7", null);
+        drawn.AnimationPool.Select(w => w.DisplayName).Should().Equal("@ornekkanal", "YouTube …Zq_7", null);
+        drawn.Winners[2].Should().Be(winners[2]);
         drawn.Winners.Select(w => w.Username).Should().Equal(known, bare, "ornek.hesap");
         drawn.ParticipantCount.Should().Be(3);
     }

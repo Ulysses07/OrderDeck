@@ -33,6 +33,11 @@ public sealed partial class LabelViewModel : ObservableObject
     /// capture a separate display name. A YouTube channel id is never shown as the name.</summary>
     public string Display => CustomerIdentity.NameOf(Label.Platform, Label.Username, Label.DisplayName);
 
+    /// <summary>Satırın ipucunda, yedek modu şeridinde ve kara listeye alma kutusunda gösterilen tanıtıcı
+    /// (<see cref="CustomerIdentity.HandleOf"/>): öbür platformlarda eskisi gibi ham kullanıcı adı, kanal kimlikli
+    /// YouTube satırında handle. Kimlik <see cref="Username"/>'dir ve değişmez.</summary>
+    public string Handle => CustomerIdentity.HandleOf(Label.Platform, Label.Username, Label.DisplayName);
+
     public string MessageText => Label.MessageText;
     public decimal Price      => Label.Price;
     public string Id          => Label.Id;
@@ -57,5 +62,6 @@ public sealed partial class LabelViewModel : ObservableObject
         OnPropertyChanged(nameof(MessageText));
         OnPropertyChanged(nameof(Display));
         OnPropertyChanged(nameof(Username));
+        OnPropertyChanged(nameof(Handle));
     }
 }

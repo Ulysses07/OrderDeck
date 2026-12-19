@@ -83,6 +83,27 @@ public class MainShellBlacklistTests
     }
 
     [Fact]
+    public void Obur_platformda_kutu_eskisi_gibi_ham_kullanici_adini_gosterir()
+    {
+        // Öbür platformlar değişmez: görünen ad kullanıcı adından farklı olsa da kutuda kullanıcı adı yazar.
+        var error = ThemeTestHost.RunOnSta(() =>
+        {
+            var drawers = new ConfirmingDrawers();
+            using var h = MainShellTestHarness.Build(drawers: drawers);
+
+            h.Vm.AddChatSenderToBlacklistCommand.ExecuteAsync(Chat("instagram", "ornek.hesap", "Görünen Ad"))
+                .GetAwaiter().GetResult();
+
+            Assert.Equal("ornek.hesap", drawers.ShownUsernameBoxText);
+            var customer = h.CustomerRepo.FindByPlatformAndUsername("instagram", "ornek.hesap");
+            Assert.True(customer!.IsBlacklisted);
+            Assert.Null(customer.DisplayName);                     // satır eskisi gibi adsız açılır
+            Assert.Equal("ornek.hesap", customer.Display);         // kara liste sayfasında eskisi gibi kullanıcı adı
+        });
+        Assert.True(error is null, error);
+    }
+
+    [Fact]
     public void Kuyruk_satirindan_kara_listeye_almada_da_kutu_satirdaki_adi_gosterir()
     {
         var error = ThemeTestHost.RunOnSta(() =>

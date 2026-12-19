@@ -273,7 +273,7 @@
                                                FontWeight="SemiBold" TextWrapping="Wrap"
                                                VerticalAlignment="Center"
                                                Margin="{StaticResource OD.Pad.Right3}"
-                                               ToolTip="{Binding Display}"/>
+                                               ToolTip="{Binding Handle}"/>
                                 </DockPanel>
                                 <TextBlock Text="{Binding Text}"
                                            TextWrapping="Wrap" VerticalAlignment="Center"

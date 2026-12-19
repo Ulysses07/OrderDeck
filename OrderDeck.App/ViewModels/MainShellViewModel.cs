@@ -293,13 +293,16 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         if (string.IsNullOrWhiteSpace(ChatSearchText)) return true;
 
         var q = ChatSearchText.Trim();
-        // Ad araması GÖRÜNEN adı da kapsar: YouTube'da kullanıcı adı kanal kimliğidir, operatör satırda handle'ı
-        // görür ve onu yazar. Baştaki "@" ad eşleşmesinde yok sayılır (handle "@"lı da "@"sız da durabilir).
-        var name = q.TrimStart('@');
-        if (name.Length == 0) name = q;
-        return m.Display.Contains(name, StringComparison.OrdinalIgnoreCase)
-            || m.Username?.Contains(name, StringComparison.OrdinalIgnoreCase) == true
-            || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true;
+        if (m.Username?.Contains(q, StringComparison.OrdinalIgnoreCase) == true
+            || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+            return true;
+
+        // Kanal kimlikli YouTube satırı: kullanıcı adı kanal kimliğidir, operatör satırda handle'ı görür ve onu
+        // yazar — o satır handle ile de bulunur (baştaki "@" yok sayılır: handle "@"lı da "@"sız da durabilir).
+        // Öbür bütün satırlarda arama eskisi gibi yalnız kullanıcı adına ve metne bakar.
+        if (!CustomerIdentity.IsYouTubeChannelId(m.Platform, m.Username)) return false;
+        var handle = q.TrimStart('@');
+        return handle.Length > 0 && m.Handle.Contains(handle, StringComparison.OrdinalIgnoreCase);
     }
 
     [RelayCommand]
@@ -1265,7 +1268,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     public string? BackupModeBanner => BackupTargetLabel is null
         ? null
-        : $"Yedek modu: '{BackupTargetLabel.Display}' etiketi için chat'ten birini seç (ESC iptal)";
+        : $"Yedek modu: '{BackupTargetLabel.Handle}' etiketi için chat'ten birini seç (ESC iptal)";
 
     partial void OnBackupTargetLabelChanged(LabelViewModel? value)
     {
@@ -3103,22 +3106,24 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private async Task AddChatSenderToBlacklistAsync(ChatMessageViewModel? msg)
     {
         if (msg is null) return;
-        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Display, msg.Message.DisplayName);
+        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Handle, msg.Message.DisplayName);
     }
 
     [RelayCommand(CanExecute = nameof(CanWrite))]
     private async Task AddQueueRowToBlacklistAsync(LabelViewModel? row)
     {
         if (row is null) return;
-        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Display, row.Label.DisplayName);
+        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Handle, row.Label.DisplayName);
     }
 
     /// <summary>Kimliği hazır gelen (sohbet/kuyruk satırı) kara liste akışı:
     /// sebep çekmecede sorulur, onaylanırsa kayıt işaretlenir.</summary>
-    /// <param name="shownName">Çekmecenin salt okunur kutusunda görünen ad (satırdaki ad). Kimlik
+    /// <param name="shownName">Çekmecenin salt okunur kutusunda görünen tanıtıcı (satırın <c>Handle</c>'ı: öbür
+    /// platformlarda eskisi gibi kullanıcı adı, kanal kimlikli YouTube satırında handle). Kimlik
     /// <paramref name="username"/>'dir ve kutudan okunmaz: YouTube'da kanal kimliği ekrana basılmaz.</param>
-    /// <param name="displayName">Satırın HAM görünen adı (mesajın ya da etiketin). Müşteri bu çağrıda açılıyorsa
-    /// kaydına yazılır: adı olmadan açılan YouTube satırı kara liste sayfasında okunamazdı.</param>
+    /// <param name="displayName">Satırın HAM görünen adı (mesajın ya da etiketin). Kanal kimlikli YouTube müşterisi
+    /// bu çağrıda açılıyorsa kaydına yazılır (adı olmadan açılan satır kara liste sayfasında okunamazdı); öbür
+    /// platformlarda servis onu yok sayar, satır eskisi gibi açılır.</param>
     private async Task BlacklistPrefilledAsync(string platform, string username, string shownName, string? displayName)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu

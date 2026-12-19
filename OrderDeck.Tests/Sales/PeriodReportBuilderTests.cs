@@ -226,6 +226,28 @@ public class PeriodReportBuilderTests
 
         bare.DisplayLabel.Should().Be("YouTube …Zq_7");
         nick.DisplayLabel.Should().Be("@ornekkanal");
+
+        // Görünen ad alanına kanal kimliği yazılmışsa o da basılmaz.
+        var idAsName = PeriodReportBuilder.Build(new[] { Row("c3", "youtube", channelId, displayName: channelId) })[0];
+        idAsName.DisplayLabel.Should().Be("YouTube …Zq_7");
+        idAsName.Accounts.Should().Be("youtube/YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Accounts_and_DisplayLabel_are_unchanged_for_accounts_without_a_channel_id()
+    {
+        // Öbür platformlar ve kanal kimliğiyle kayıtlı olmayan YouTube: bu işten önceki gibi "platform/kullanıcı adı".
+        var result = PeriodReportBuilder.Build(new[]
+        {
+            Row("c1", "instagram", "ornek.hesap", groupId: "g1", displayName: "Görünen Ad", lastSeenAt: 200),
+            Row("c2", "youtube", "ornekkanal", groupId: "g1", displayName: "Örnek Müşteri", lastSeenAt: 100),
+        })[0];
+        var raw = PeriodReportBuilder.Build(new[] { Row("c3", "tiktok", "ornek.tiktok") })[0];
+
+        result.Accounts.Should().Be("instagram/ornek.hesap, youtube/ornekkanal");
+        result.DisplayLabel.Should().Be("Görünen Ad");
+        raw.Accounts.Should().Be("tiktok/ornek.tiktok");
+        raw.DisplayLabel.Should().Be("ornek.tiktok");
     }
 
     [Fact]

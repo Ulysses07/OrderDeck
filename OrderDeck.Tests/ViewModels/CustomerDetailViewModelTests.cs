@@ -598,10 +598,10 @@ public class CustomerDetailViewModelTests
     private static string YouTubeChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
 
     [Fact]
-    public void YouTube_form_row_badge_shows_the_handle_kept_in_username_not_the_persons_name()
+    public void YouTube_row_without_a_channel_id_keeps_its_badge_as_it_was()
     {
-        // Formdan açılan YouTube satırı: kullanıcı adı zaten handle, görünen ad Ad Soyad.
-        // Kural platforma değil kalıba bakar: "YouTube: Örnek Müşteri" yazılmaz.
+        // Formdan açılan YouTube satırı (kullanıcı adı kanal kimliği değil): kural yalnız kanal kimlikli
+        // satırın görünümünü değiştirir, bu satırın rozeti bu işten önceki gibi gösterilen adı taşır.
         var h = Build();
         SeedCustomer(h, id: "c1", platform: "youtube",
                      username: "ornekkanal", displayName: "Örnek Müşteri");
@@ -609,7 +609,7 @@ public class CustomerDetailViewModelTests
         h.Vm.Load("c1").Should().BeTrue();
 
         h.Vm.Identities.Should().ContainSingle()
-            .Which.Should().Be("YouTube: ornekkanal");
+            .Which.Should().Be("YouTube: Örnek Müşteri");
     }
 
     [Fact]

@@ -70,13 +70,30 @@ public sealed class CustomerTypedHandleTests : IDisposable
     }
 
     [Fact]
-    public void Formdan_acilan_youtube_satiri_at_isaretli_yazimla_da_bulunur()
+    public void Kanal_kimligi_olmayan_youtube_satiri_eskisi_gibi_yalniz_birebir_kullanici_adiyla_bulunur()
     {
-        // Form satırında kullanıcı adı handle'dır ve "@"sız tutulur; görünen ad Ad Soyad.
+        // Formdan açılan satır: kullanıcı adı handle ("@"sız), görünen ad Ad Soyad. Çözüm yalnız kanal kimlikli
+        // satırlar içindir: bu satır bu işten önceki gibi görünen adıyla ya da "@"lı yazımla bulunmaz.
         var form = Seed("youtube", "ornekkanal", "Örnek Müşteri");
 
         _customers.FindByTypedHandle("youtube", "ornekkanal").Customer!.Id.Should().Be(form.Id);
-        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer!.Id.Should().Be(form.Id);
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer.Should().BeNull();
+        _customers.FindByTypedHandle("youtube", "Örnek Müşteri").Customer.Should().BeNull();
+    }
+
+    [Fact]
+    public void Gorunen_adi_yazilanla_ayni_olan_kanal_kimliksiz_satir_aday_olmaz()
+    {
+        // Görünen ad eşleşmesi yalnız kanal kimlikli satırlara bakar: aynı görünen adı taşıyan form satırı
+        // ne tek başına bulunur ne de kanal kimlikli satırla belirsizlik yaratır.
+        Seed("youtube", "baskakanal", "@ornekkanal");
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Should().Be(default(TypedHandleMatch));
+
+        var chat = Seed("youtube", ChannelId(), "@ornekkanal");
+        var match = _customers.FindByTypedHandle("youtube", "@ornekkanal");
+
+        match.Ambiguous.Should().BeFalse();
+        match.Customer!.Id.Should().Be(chat.Id);
     }
 
     [Fact]
@@ -84,12 +101,10 @@ public sealed class CustomerTypedHandleTests : IDisposable
     {
         // Aynı kişi: form satırı (kullanıcı adı = handle) ve sohbet satırı (kanal kimliği, görünen ad = @handle).
         var form = Seed("youtube", "ornekkanal", "Örnek Müşteri");
-        Seed("youtube", ChannelId(), "@ornekkanal");
+        var chat = Seed("youtube", ChannelId(), "@ornekkanal");
 
-        var match = _customers.FindByTypedHandle("youtube", "@ornekkanal");
-
-        match.Ambiguous.Should().BeFalse();
-        match.Customer!.Id.Should().Be(form.Id);
+        _customers.FindByTypedHandle("youtube", "ornekkanal").Customer!.Id.Should().Be(form.Id, "birebir kullanıcı adı");
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer!.Id.Should().Be(chat.Id, "handle ile kanal kimlikli satır");
     }
 
     [Fact]

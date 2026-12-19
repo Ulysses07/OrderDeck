@@ -215,9 +215,7 @@ public sealed class CustomerDetailRoutingTests : IDisposable
         await vm.CancelLabelsAsync([N(parent)], CancelReasonCodes.Customer);
 
         bed.Local(parent).CancelledAt.Should().NotBeNull();
-        // Başlık etiketin GÖRÜNEN adını taşır (kuyruk satırındaki ad), ham kullanıcı adını değil:
-        // YouTube'da kullanıcı adı kanal kimliğidir ve başlığa basılmaz.
-        drawers.Titles.Should().Equal("'Takma Ad' yedekleri (1)");
+        drawers.Titles.Should().Equal("'alici_ornek' yedekleri (1)");
     }
 
     [Fact]

@@ -801,15 +801,49 @@ public partial class PaymentRequestServiceTests : IDisposable
     private static Customer YouTubeCustomer(string channelId, string? displayName, string? fullName, string? phone = null) =>
         MakeCustomer(phone) with { Platform = "youtube", Username = channelId, DisplayName = displayName, FullName = fullName };
 
+    [Theory]
+    [InlineData("instagram", "ornek.hesap", "Takma Ad", "Takma Ad")]   // görünen ad: Ad Soyad öne ALINMAZ
+    [InlineData("tiktok", "ornek.hesap", "Takma Ad", "Takma Ad")]
+    [InlineData("instagram", "ornek.hesap", null, "ornek.hesap")]      // görünen ad yoksa kullanıcı adı
+    [InlineData("youtube", "ornekkanal", "Takma Ad", "Takma Ad")]      // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void MessageNameOf_is_unchanged_for_customers_without_a_channel_id(
+        string platform, string username, string? displayName, string expected)
+    {
+        // Öbür platformların müşterisine giden ad bu işten önceki gibidir: "görünen ad, yoksa kullanıcı adı".
+        // Kayıt formundaki Ad Soyad bilinse de sıra değişmez.
+        var customer = MakeCustomer(null) with
+        {
+            Platform = platform, Username = username, DisplayName = displayName, FullName = "Örnek Müşteri",
+        };
+
+        PaymentRequestService.MessageNameOf(customer).Should().Be(customer.DisplayName ?? customer.Username).And.Be(expected);
+    }
+
     [Fact]
-    public void MessageNameOf_prefers_the_full_name_then_the_shown_name()
+    public void OpenShippingWonWhatsApp_sends_an_instagram_customer_the_same_text_as_before()
+    {
+        var settings = new AppSettings();
+        settings.Payment.ShippingWonTemplate = "Tebrikler {ad}, {kumulatif_tutar} TL aldın!";
+        _store.Save(settings);
+        var customer = MakeCustomer(Telefon) with
+        {
+            Platform = "instagram", Username = "ornek.hesap", DisplayName = "Takma Ad", FullName = "Örnek Müşteri",
+        };
+
+        MakeSut(_store, _launcher).OpenShippingWonWhatsApp(customer, 5300m).Should().Be(PaymentRequestResult.Opened);
+
+        _launcher.LaunchedUrls.Should().ContainSingle().Which.Should()
+            .Be($"https://wa.me/{Telefon[1..]}?text="
+                + Uri.EscapeDataString("Tebrikler Takma Ad, 5.300,00 TL aldın!"));
+    }
+
+    [Fact]
+    public void MessageNameOf_sends_the_handle_of_a_channel_id_customer_even_when_the_full_name_is_known()
     {
         var id = ChannelId("Zq_7");
 
-        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, "@ornekkanal", " Örnek Müşteri ")).Should().Be("Örnek Müşteri");
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, "@ornekkanal", "Örnek Müşteri")).Should().Be("@ornekkanal");
         PaymentRequestService.MessageNameOf(YouTubeCustomer(id, "@ornekkanal", null)).Should().Be("@ornekkanal");
-        PaymentRequestService.MessageNameOf(MakeCustomer(null)).Should().Be("Alice");
-        PaymentRequestService.MessageNameOf(MakeCustomer(null) with { FullName = "Örnek Müşteri" }).Should().Be("Örnek Müşteri");
     }
 
     [Theory]
@@ -820,9 +854,12 @@ public partial class PaymentRequestServiceTests : IDisposable
     {
         var id = ChannelId("Zq_7");
 
-        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, displayName, null)).Should().Be("YouTube …Zq_7");
+        // Düşüş kanal kimliği olacaksa ortak kuralın basamakları: Ad Soyad, o da yoksa yer tutucu.
         PaymentRequestService.MessageNameOf(YouTubeCustomer(id, displayName, "Örnek Müşteri")).Should().Be("Örnek Müşteri");
-        // Öbür platformda görünen ad yoksa kullanıcı adı gider (bugünkü davranış), boş ad değil.
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, displayName, null)).Should().Be("YouTube …Zq_7");
+        // Görünen adı kanal kimliğinin kendisi olan satır da kimliği göndermez.
+        PaymentRequestService.MessageNameOf(YouTubeCustomer(id, id, null)).Should().Be("YouTube …Zq_7");
+        // Öbür platformda görünen ad boşsa kullanıcı adı gider, boş ad değil.
         PaymentRequestService.MessageNameOf(MakeCustomer(null) with { DisplayName = displayName }).Should().Be("alice");
     }
 

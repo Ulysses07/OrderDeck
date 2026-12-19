@@ -188,6 +188,34 @@ public class LabelPrintDocumentTests
         LabelPrintDocument.BuildLines(name, "kod 5", 100m)[0].Text.Should().Be("YouTube …Zq_7");
     }
 
+    [Fact]
+    public void ResolveDisplayLabel_treats_a_channel_id_shaped_display_name_as_missing()
+    {
+        // Görünen ad alanına kanal kimliğinin kendisi yazılmış etiket: kâğıda kimlik bu yoldan da basılmaz.
+        var channelId = ChannelId("Zq_7");
+        var label = MakeLabel(channelId, channelId);
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("YouTube …Zq_7");
+        LabelPrintDocument.WithPaperNames(new[] { label }, _ => "Örnek Müşteri")[0].DisplayName
+            .Should().Be("Örnek Müşteri", "adı yok sayılan etiketin kâğıdı Ad Soyad'la tamamlanır");
+    }
+
+    [Theory]
+    [InlineData("instagram", "ornek.hesap", "  Görünen Ad  ", "Görünen Ad")]   // görünen ad kırpılır (eskisi gibi)
+    [InlineData("instagram", "ornek.hesap", null, "ornek.hesap")]
+    [InlineData("tiktok", " bosluklu ", "   ", " bosluklu ")]                  // düşüş kırpılmaz (eskisi gibi)
+    [InlineData("youtube", "ornekkanal", "Örnek Müşteri", "Örnek Müşteri")]    // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void ResolveDisplayLabel_is_unchanged_for_labels_without_a_channel_id(
+        string platform, string username, string? displayName, string expected)
+    {
+        var label = MakeLabel(username, displayName) with { Platform = platform };
+
+        // Bu işten önceki tanım, birebir.
+        var before = !string.IsNullOrWhiteSpace(label.DisplayName) ? label.DisplayName!.Trim() : label.Username;
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be(before).And.Be(expected);
+    }
+
     // ── WithPaperNames: görünen ad yoksa kâğıda Ad Soyad ─────────────────
 
     [Theory]

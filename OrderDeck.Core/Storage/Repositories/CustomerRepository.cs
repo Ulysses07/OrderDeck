@@ -249,14 +249,15 @@ public sealed class CustomerRepository
     /// görür ve onu yazar, YouTube'un sohbet satırında ise kullanıcı adı kanal kimliğidir (ortak sözleşme
     /// 2026-12-19).
     /// <list type="number">
-    ///   <item>Birebir (Platform, Username) — bugünkü davranış, her platformda.</item>
-    ///   <item>YouTube: yazılan "@" ile başlıyorsa "@"sız kullanıcı adı (formdan açılan satırda kullanıcı adı
-    ///   handle'dır ve "@"sız tutulur).</item>
-    ///   <item>YouTube: görünen adı ("@"sız, harf duyarsız) yazılanla aynı olan satır —
-    ///   <see cref="FindExistingForIntake"/>'in üçüncü adımıyla aynı eşleşme. Silinmiş (KVKK) satır aday değildir.</item>
+    ///   <item>Birebir (Platform, Username) — bu çözümden önceki davranış, her platformda ve her satırda.</item>
+    ///   <item>YouTube, yalnız KANAL KİMLİKLİ satırlar: görünen adı ("@"sız, harf duyarsız) yazılanla aynı olan
+    ///   satır — <see cref="FindExistingForIntake"/>'in üçüncü adımıyla aynı eşleşme. Silinmiş (KVKK) satır aday
+    ///   değildir.</item>
     /// </list>
-    /// Üçüncü adımda birden çok aday varsa hiçbiri seçilmez (<see cref="TypedHandleMatch.Ambiguous"/>): yanlış kişiye
-    /// ödeme bağlamak ya da yanlış kişiyi kara listeye almak, işlemi yapmamaktan kötüdür.
+    /// Kanal kimliği olmayan satırlar (öbür platformlar, formdan açılan YouTube satırı) eskisi gibi yalnız birebir
+    /// kullanıcı adıyla bulunur. İkinci adımda birden çok aday varsa hiçbiri seçilmez
+    /// (<see cref="TypedHandleMatch.Ambiguous"/>): "@"sız görünen adlar tekil değildir; yanlış kişiye ödeme bağlamak
+    /// ya da yanlış kişiyi kara listeye almak, işlemi yapmamaktan kötüdür.
     /// </summary>
     public TypedHandleMatch FindByTypedHandle(string platform, string typed)
     {
@@ -266,23 +267,24 @@ public sealed class CustomerRepository
 
         var handle = CustomerIdentity.IntakeHandleOf(typed);
         if (handle.Length == 0) return default;
-        if (!string.Equals(handle, typed, StringComparison.Ordinal)
-            && FindByPlatformAndUsername(platform, handle) is { } bare)
-            return new TypedHandleMatch(bare, Ambiguous: false);
 
+        // Kalıbın ucuz ön süzgeci SQL'de (uzunluk + "UC" öneki), kesin denetim C#'ta (IsYouTubeChannelId).
         using var conn = _factory.Open();
-        var rows = conn.Query<Row>(
+        var matches = conn.Query<Row>(
             @"SELECT * FROM Customer
               WHERE Platform = 'youtube' COLLATE NOCASE
                 AND PurgedAt IS NULL
+                AND LENGTH(Username) = @idLength AND SUBSTR(Username, 1, 2) = 'UC'
                 AND LTRIM(TRIM(DisplayName), '@') = @handle COLLATE NOCASE
               ORDER BY LastSeenAt DESC, Id
-              LIMIT 2",
-            new { handle }).ToList();
-        return rows.Count switch
+              LIMIT 8",
+            new { handle, idLength = CustomerIdentity.YouTubeChannelIdLength })
+            .Where(r => CustomerIdentity.IsYouTubeChannelId(r.Platform, r.Username))
+            .ToList();
+        return matches.Count switch
         {
             0 => default,
-            1 => new TypedHandleMatch(Map(rows[0]), Ambiguous: false),
+            1 => new TypedHandleMatch(Map(matches[0]), Ambiguous: false),
             _ => new TypedHandleMatch(null, Ambiguous: true),
         };
     }

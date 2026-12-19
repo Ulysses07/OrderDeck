@@ -197,7 +197,8 @@ public static class PeriodReportBuilder
             Email:        pick(r => r.Email),
             Accounts:     string.Join(", ", accounts),
             DisplayLabel: fullName
-                          ?? pick(r => r.DisplayName)
+                          // Kanal kimliği biçimindeki görünen ad boş sayılır (kimlik bu yoldan da basılmaz).
+                          ?? pick(r => CustomerIdentity.HasShownName(r.Platform, r.DisplayName) ? r.DisplayName : null)
                           ?? HandleOfLatest(g),
             AccountCount: g.Select(r => r.CustomerId).Distinct(StringComparer.Ordinal).Count(),
             DayCount:     g.Select(r => r.Day).Distinct(StringComparer.Ordinal).Count(),
