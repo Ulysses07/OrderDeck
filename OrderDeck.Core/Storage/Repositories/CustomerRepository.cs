@@ -254,12 +254,14 @@ public sealed class CustomerRepository
     ///   ("@"sız, harf duyarsız) yazılanla aynı olan satır. Yazılan ad "@"lı da "@"sız da olabilir. Silinmiş (KVKK)
     ///   satır aday değildir.</item>
     /// </list>
-    /// "@"sız görünen ad bir handle değildir (kanal başlığı ya da Ad Soyad) ve tekil olmaz: onunla eşleşme YOK,
+    /// "@"sız görünen ad bir handle değildir (kanal başlığı ya da Ad Soyad) ve tekil olmaz: tek başına ADAY DEĞİLDİR,
     /// yazılan ad eskisi gibi "bulunamadı" sonucunu alır — "Elle gir" yanlış kişinin siparişini ödenmiş sayabilir.
+    /// Ama belirsizlik yaratır: operatör "@"sız yazdıysa ve aynı metni taşıyan "@"sız görünen adlı bir kanal kimlikli
+    /// satır da varsa, ekranda gördüğü o satır olabilir; "@"lı handle'ın sahibi sessizce seçilmez
+    /// (<see cref="TypedHandleMatch.Ambiguous"/>). "@" ile yazan handle'ı kastetmiştir: yalnız "@"lı adaylara bakılır.
     /// Kanal kimliği olmayan satırlar (öbür platformlar, formdan açılan YouTube satırı) eskisi gibi yalnız birebir
-    /// kullanıcı adıyla bulunur. İkinci adımda birden çok aday varsa hiçbiri seçilmez
-    /// (<see cref="TypedHandleMatch.Ambiguous"/>): yanlış kişiye ödeme bağlamak ya da yanlış kişiyi kara listeye
-    /// almak, işlemi yapmamaktan kötüdür.
+    /// kullanıcı adıyla bulunur. Birden çok "@"lı aday varsa da hiçbiri seçilmez: yanlış kişiye ödeme bağlamak ya da
+    /// yanlış kişiyi kara listeye almak, işlemi yapmamaktan kötüdür.
     /// </summary>
     public TypedHandleMatch FindByTypedHandle(string platform, string typed)
     {
@@ -269,27 +271,29 @@ public sealed class CustomerRepository
 
         var handle = CustomerIdentity.IntakeHandleOf(typed);
         if (handle.Length == 0) return default;
+        var typedWithAt = typed.TrimStart().StartsWith('@');
 
-        // Kalıbın ucuz ön süzgeci SQL'de (uzunluk + "UC" öneki), kesin denetim C#'ta (IsYouTubeChannelId).
+        // Kalıbın ucuz ön süzgeci SQL'de (uzunluk + "UC" öneki), kesin denetim C#'ta (IsYouTubeChannelId). "@"
+        // süzgeci bellekte: "@"sız görünen ad aday değildir ama belirsizliği belirler. "@"lı satırlar önce gelir ki
+        // sınır onları kesmesin.
         using var conn = _factory.Open();
-        var matches = conn.Query<Row>(
+        var sameText = conn.Query<Row>(
             @"SELECT * FROM Customer
               WHERE Platform = 'youtube' COLLATE NOCASE
                 AND PurgedAt IS NULL
                 AND LENGTH(Username) = @idLength AND SUBSTR(Username, 1, 2) = 'UC'
-                AND SUBSTR(TRIM(DisplayName), 1, 1) = '@'
                 AND LTRIM(TRIM(DisplayName), '@') = @handle COLLATE NOCASE
-              ORDER BY LastSeenAt DESC, Id
-              LIMIT 8",
+              ORDER BY (SUBSTR(TRIM(DisplayName), 1, 1) = '@') DESC, LastSeenAt DESC, Id
+              LIMIT 16",
             new { handle, idLength = CustomerIdentity.YouTubeChannelIdLength })
             .Where(r => CustomerIdentity.IsYouTubeChannelId(r.Platform, r.Username))
             .ToList();
-        return matches.Count switch
-        {
-            0 => default,
-            1 => new TypedHandleMatch(Map(matches[0]), Ambiguous: false),
-            _ => new TypedHandleMatch(null, Ambiguous: true),
-        };
+        var handles = sameText.Where(r => r.DisplayName!.TrimStart().StartsWith('@')).ToList();
+        var titles = sameText.Count - handles.Count;
+
+        if (handles.Count == 0) return default;
+        if (handles.Count > 1 || (!typedWithAt && titles > 0)) return new TypedHandleMatch(null, Ambiguous: true);
+        return new TypedHandleMatch(Map(handles[0]), Ambiguous: false);
     }
 
     /// <summary>Birebir (Platform, Username), yoksa kimlik anahtarı (U7); ikisi de tutmazsa aynı

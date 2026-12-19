@@ -67,21 +67,75 @@ public sealed class CustomerTypedHandleTests : IDisposable
         _customers.FindByTypedHandle("youtube", typed).Should().Be(default(TypedHandleMatch));
     }
 
-    [Fact]
-    public void At_isaretli_handle_ayni_metni_tasiyan_basliktan_ayirt_edilir()
+    // A'nın görünen adı "ornekkanal" ("@"sız başlık), B'ninki "@ornekkanal" (handle). İkisi de kanal kimlikli.
+
+    [Theory]
+    [InlineData("@ornekkanal")]
+    [InlineData("@OrnekKanal")]
+    public void At_ile_yazilan_ad_handle_i_kasteder_ayni_metinli_baslik_karistirmaz(string typed)
     {
-        // Biri handle ("@ornekkanal"), öbürü aynı metinli kanal başlığı ("ornekkanal"): yalnız handle adaydır,
-        // belirsizlik çıkmaz.
-        var handle = Seed("youtube", ChannelId(), " @ornekkanal ");
+        Seed("youtube", ChannelId(), "ornekkanal");
+        var b = Seed("youtube", ChannelId(), " @ornekkanal ");
+
+        var match = _customers.FindByTypedHandle("youtube", typed);
+
+        match.Ambiguous.Should().BeFalse();
+        match.Customer!.Id.Should().Be(b.Id);
+    }
+
+    [Theory]
+    [InlineData("ornekkanal")]
+    [InlineData("OrnekKanal")]
+    public void At_siz_yazilan_ad_ayni_metinli_baslik_da_varsa_belirsizdir_handle_sessizce_secilmez(string typed)
+    {
+        // Operatör A'yı ekranda gördüğü gibi ("ornekkanal") yazmış olabilir: B'yi sessizce bulup B'nin
+        // siparişlerini bağlamak yerine işlem yapılmaz.
+        Seed("youtube", ChannelId(), "ornekkanal");
+        Seed("youtube", ChannelId(), "@ornekkanal");
+
+        var match = _customers.FindByTypedHandle("youtube", typed);
+
+        match.Ambiguous.Should().BeTrue();
+        match.Customer.Should().BeNull();
+    }
+
+    [Fact]
+    public void Yalniz_at_siz_baslik_varken_at_siz_yazilan_ad_bulunamaz()
+    {
+        // "@"sız başlık tek başına aday değildir: belirsizlik değil, eskisi gibi "bulunamadı".
+        Seed("youtube", ChannelId(), "ornekkanal");
         Seed("youtube", ChannelId(), "ornekkanal");
 
-        foreach (var typed in new[] { "@ornekkanal", "ornekkanal" })
-        {
-            var match = _customers.FindByTypedHandle("youtube", typed);
+        _customers.FindByTypedHandle("youtube", "ornekkanal").Should().Be(default(TypedHandleMatch));
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Should().Be(default(TypedHandleMatch));
+    }
 
-            match.Ambiguous.Should().BeFalse();
-            match.Customer!.Id.Should().Be(handle.Id);
-        }
+    [Fact]
+    public void Yalniz_at_li_handle_varken_at_siz_yazilan_ad_da_bulunur()
+    {
+        var b = Seed("youtube", ChannelId(), "@ornekkanal");
+        Seed("youtube", ChannelId(), "@baskakanal");
+        Seed("youtube", ChannelId(), "Başka Başlık");
+
+        var match = _customers.FindByTypedHandle("youtube", "ornekkanal");
+
+        match.Ambiguous.Should().BeFalse();
+        match.Customer!.Id.Should().Be(b.Id);
+    }
+
+    [Fact]
+    public void Basliklar_ne_kadar_cok_olursa_olsun_at_li_adaylar_gozden_kacmaz()
+    {
+        // Sorgunun sınırı "@"lı satırları kesmez: çok sayıda aynı metinli başlık arasında iki handle yine belirsizdir,
+        // tek handle "@" ile yazılınca yine bulunur.
+        for (var i = 0; i < 20; i++) Seed("youtube", ChannelId(), "ornekkanal", lastSeen: 1000 + i);
+        var first = Seed("youtube", ChannelId(), "@ornekkanal", lastSeen: 1);
+
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer!.Id.Should().Be(first.Id);
+        _customers.FindByTypedHandle("youtube", "ornekkanal").Ambiguous.Should().BeTrue();
+
+        Seed("youtube", ChannelId(), "@ornekkanal", lastSeen: 2);
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Ambiguous.Should().BeTrue();
     }
 
     [Fact]
