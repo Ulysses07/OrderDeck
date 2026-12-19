@@ -3,11 +3,14 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace OrderDeck.LicenseServer.Controllers.Licenses;
 
@@ -34,12 +37,13 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
     private readonly SalesReplicaService _replicas;
     private readonly ShipmentAmountDeriver _shipmentAmounts;
     private readonly OrderReturnsClientGate _returnsGate;
+    private readonly StockLedgerWriter _ledger;
     private readonly ILogger<LicensesShipmentsSyncController> _log;
 
     public LicensesShipmentsSyncController(
         LicenseDbContext db, LabelRuleApplier labels, CustomerIdResolver customerIds,
         SalesReplicaService replicas, ShipmentAmountDeriver shipmentAmounts, OrderReturnsClientGate returnsGate,
-        ILogger<LicensesShipmentsSyncController> log)
+        StockLedgerWriter ledger, ILogger<LicensesShipmentsSyncController> log)
     {
         _db = db;
         _labels = labels;
@@ -47,6 +51,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         _replicas = replicas;
         _shipmentAmounts = shipmentAmounts;
         _returnsGate = returnsGate;
+        _ledger = ledger;
         _log = log;
     }
 
@@ -97,6 +102,15 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
     /// düşer. Tek istisna açılış penceresindeki kopyanın v2 gönderimidir
     /// (§4.0, §8.4): kararları alınır, tutar bağlardan türetilir
     /// (<see cref="SyncOpeningWindowAsync"/>).</para>
+    ///
+    /// <para><b>Geç gelen dosya</b> (iade planı 2026-12-16 G16): iade kuralı
+    /// açık lisansta kabul edilen dosyaya bağlı, kargo kararı bekleyen iptal
+    /// dosyanın ilk durumuyla çözülür
+    /// (<see cref="StockCancellationPolicy.ResolveAwaitingAsync"/>): ilk
+    /// gelişte Shipped ise kargodan sonra (bağ kalır), değilse kargodan önce ve
+    /// tek +1. Kabul eden iki yol (mod Off ve açılış penceresi) dosyayı, kararı,
+    /// sipariş sürümünü ve defter farkını tek SQL işleminde yazar; ürün yapısı
+    /// kilidi alınamazsa tüm parti geri alınır, 409 <c>sync-conflict</c>.</para>
     /// </summary>
     [HttpPost("sync")]
     public async Task<IActionResult> Sync(
@@ -126,10 +140,17 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         if (req.Shipments.Count > 200)
             return Problem(title: "batch-too-large", detail: "Max 200 shipment per batch.", statusCode: 400);
 
+        if (context.Mode == SalesSyncMode.On && !context.OpeningWindow)
+            return await IgnoreInModeOnAsync(licenseId, req.Shipments, envelope, ct);
+
+        // İade planı G16: G15'ten geçen isteğin iki yazım dalı tek SQL işleminde. Dosya, bekleyen iptalin kararı,
+        // sipariş sürümü ve defter farkı birlikte kesinleşir; ürün yapısı kilidi işlem sonuna dek tutulur.
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
+
         if (context.Mode == SalesSyncMode.On)
-            return context.OpeningWindow
-                ? await SyncOpeningWindowAsync(licenseId, req.Shipments, envelope.ReplicaId, ct)
-                : await IgnoreInModeOnAsync(licenseId, req.Shipments, envelope, ct);
+            return await SyncOpeningWindowAsync(licenseId, req.Shipments, envelope.ReplicaId, transaction, ct);
 
         var now = DateTimeOffset.UtcNow;
 
@@ -138,6 +159,9 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         // sohbet her turda yeniden etiketlenmeye çalışılırdı.
         var statusChangedCustomers = new List<string>();
         var ignoredShipped = 0;
+        // Kabul edilen dosyaların ilk durumu (iade planı G16): yeni dosyada gelen, var olanda bu istekten önceki durum.
+        // Shipped dosyanın yok sayılan gönderimi kabul değildir.
+        var firstStates = new Dictionary<Guid, ShipmentStatus>();
 
         var ids = req.Shipments.Select(s => s.Id).ToList();
         var existing = await _db.Shipments
@@ -199,6 +223,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
 
                 if (current.Status != status && !string.IsNullOrWhiteSpace(customerHex))
                     statusChangedCustomers.Add(customerHex);
+                firstStates.TryAdd(current.Id, current.Status);
 
                 // WPF authoritative — tüm mutable alanları update
                 current.CustomerId = customerHex;
@@ -220,6 +245,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
                 // ilk sync'te bile olay sayılır.
                 if (status != ShipmentStatus.Pending && !string.IsNullOrWhiteSpace(customerHex))
                     statusChangedCustomers.Add(customerHex);
+                firstStates.TryAdd(item.Id, status);
 
                 _db.Shipments.Add(new Shipment
                 {
@@ -239,14 +265,27 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             }
         }
 
+        // Geç gelen dosya (iade planı G16): bekleyen iptal dosyanın ilk durumuyla çözülür. Mod Off'ta bağ WPF'indir,
+        // sunucu bağ çözmez.
+        var resolved = await StockCancellationPolicy.ResolveAwaitingAsync(_db, licenseId, firstStates, ct);
+        foreach (var order in resolved)
+        {
+            order.UpdatedAt = now;
+            order.SyncVersion++;
+        }
+
         try
         {
+            await ApplyLedgerAsync(licenseId, resolved, ct);
             await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException
+            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale })
         {
             // Sürüm jetonu (spec 2026-10-13 §3.1): dosyayı biz okuduktan sonra
-            // başka bir yazım (eşzamanlı parti, K7 türetmesi) yazdı. İşlem
+            // başka bir yazım (eşzamanlı parti, K7 türetmesi) yazdı ya da
+            // kararı çözülen ürünün yapı kilidi alınamadı (iade planı G16). İşlem
             // tümüyle geri sarıldı; 409 diyoruz, WPF'in outbox'ı partiyi
             // işaretlemediği için bir sonraki turda yeniden gönderir (sipariş
             // partisinin deseni).
@@ -263,6 +302,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             _log.LogInformation(
                 "shipments/sync: kargolanmış {Count} dosyaya gelen değişiklik yok sayıldı (license={LicenseId})",
                 ignoredShipped, licenseId);
+        LogResolved(licenseId, resolved);
 
         await _labels.TryApplyAndSaveByWpfCustomersAsync(
             licenseId, WaLabelEvent.ShipmentStatusChanged, statusChangedCustomers, ct);
@@ -294,12 +334,19 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
     ///   <item><b>Kargoya geçişte</b> (§7.2) türetilmiş dosyada o anda iptal edilmiş bağlı siparişlerin bağı çözülür
     ///   (<see cref="ShipmentShipping.UnlinkCancelled"/>, <c>shipment-decision</c> ile aynı kural; kabul edilmiş dosyada
     ///   bağ kalır), sonra dosya türetilir ve tutarı donar.</item>
+    ///   <item><b>İlk Shipped aktarımı yeni kargolama değildir</b> (iade planı 2026-12-16 G16): kargo kararı bekleyen
+    ///   iptal, dosyanın ilk durumuyla (yeni dosyada kabul edilen durum, var olanda pencereden önceki durum) bağ
+    ///   kuralından önce çözülür. Dosya ilk gelişinde Shipped ise karar kargodan sonradır ve bağı çözülmez — kargo anında
+    ///   iptal edilmiş olsaydı yerelde bağ orada çözülmüştü. Yalnız önceden açık dosyanın kargolanması bağ kuralını
+    ///   bekleyen satıra da uygular.</item>
     /// </list>
-    /// Sürüm jetonu ve 409 <c>sync-conflict</c> Off yolundaki gibidir. Durum gerçekten değiştiyse etiket kuralı
-    /// tetiklenir (yeni dosyada Pending dışında doğduysa). Yanıt güncel satırlardır.
+    /// Sürüm jetonu ve 409 <c>sync-conflict</c> Off yolundaki gibidir; dosya, karar, sipariş sürümü ve defter farkı
+    /// çağıranın açtığı tek SQL işleminde yazılır. Durum gerçekten değiştiyse etiket kuralı tetiklenir (yeni dosyada
+    /// Pending dışında doğduysa). Yanıt güncel satırlardır.
     /// </summary>
     private async Task<IActionResult> SyncOpeningWindowAsync(
-        Guid licenseId, IReadOnlyList<SyncShipmentItem> items, Guid caller, CancellationToken ct)
+        Guid licenseId, IReadOnlyList<SyncShipmentItem> items, Guid caller, IDbContextTransaction? transaction,
+        CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var ids = items.Select(s => s.Id).ToList();
@@ -366,6 +413,15 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             }
         }
 
+        // Geç gelen dosya (iade planı G16), bağ kuralından ÖNCE: bekleyen iptal dosyanın ilk durumuyla çözülür. Yeni
+        // dosyada ilk durum kabul edilen karardır (Shipped, geçici Pending nesnesine üstün gelir), var olanda pencereden
+        // önceki durum. Sürümü aşağıda, bağ çözümüyle birlikte bir kez ilerler.
+        var inserted = decisions.Where(d => d.Inserted).Select(d => d.Shipment.Id).ToHashSet();
+        var resolved = await StockCancellationPolicy.ResolveAwaitingAsync(_db, licenseId,
+            decisions.ToDictionary(d => d.Shipment.Id, d => d.Inserted ? d.Status : d.Shipment.Status), ct);
+        // İlk gelişte Shipped olan dosyaya bağlı bekleyen satış kolideydi: bağı kalır.
+        var arrivedLinked = resolved.Where(o => inserted.Contains(o.ShipmentId!.Value)).Select(o => o.Id).ToHashSet();
+
         // Kargoya geçiş (§7.2): türetilmiş dosyada o anda iptal edilmiş bağlar çözülür (kabul edilmiş dosyada bağ kalır);
         // bağ değişikliği siparişin bir yazımıdır (jeton).
         IReadOnlyList<Order> unlinked = Array.Empty<Order>();
@@ -376,12 +432,13 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             var linked = await _db.Orders
                 .Where(o => o.LicenseId == licenseId && o.ShipmentId != null && shippingIds.Contains(o.ShipmentId.Value))
                 .ToListAsync(ct);
-            unlinked = ShipmentShipping.UnlinkCancelled(linked, shipping, now);
-            foreach (var order in unlinked)
-            {
-                order.UpdatedAt = now;
-                order.SyncVersion++;
-            }
+            unlinked = ShipmentShipping.UnlinkCancelled(
+                linked.Where(o => !arrivedLinked.Contains(o.Id)), shipping, now);
+        }
+        foreach (var order in unlinked.Concat(resolved).DistinctBy(o => o.Id))
+        {
+            order.UpdatedAt = now;
+            order.SyncVersion++;
         }
 
         // Tutar bağlardan (DM7), karar yazılmadan ÖNCE: Shipped dosya türetilmez, kargoya verilecek dosyanın tutarı
@@ -402,12 +459,16 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
 
         try
         {
+            await ApplyLedgerAsync(licenseId, resolved, ct);
             await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException
+            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale })
         {
-            // Off yolundaki gerekçe: dosya ya da bağı çözülen sipariş, biz okuduktan sonra başka bir yazımla değişti;
-            // işlem tümüyle geri sarıldı, istemci partiyi yeniden gönderir.
+            // Off yolundaki gerekçe: dosya ya da bağı çözülen sipariş, biz okuduktan sonra başka bir yazımla değişti
+            // ya da kararı çözülen ürünün yapı kilidi alınamadı; işlem tümüyle geri sarıldı, istemci partiyi yeniden
+            // gönderir.
             _log.LogInformation(
                 "Shipment sync çakışması (açılış penceresi), istemci yeniden denemeli (license={LicenseId}, "
                 + "count={Count})",
@@ -426,6 +487,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             + "replica={ReplicaId})",
             decisions.Count, decisions.Count(d => d.Inserted), derived.Count, unlinked.Count, ignoredCommanded,
             ignoredShipped, licenseId, caller);
+        LogResolved(licenseId, resolved);
 
         await _labels.TryApplyAndSaveByWpfCustomersAsync(
             licenseId, WaLabelEvent.ShipmentStatusChanged, statusChangedCustomers, ct);
@@ -464,6 +526,30 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
                 items.Count, changed, inserts, licenseId);
 
         return await CurrentRowsAsync(licenseId, ids, envelope.IsV2, ct);
+    }
+
+    /// <summary>
+    /// Dosyayla kararı çözülen siparişlerin defter farkı (iade planı G16): kargodan önce +1, kargodan sonra fark yok.
+    /// Yalnız kararı değişen siparişler girer, tek partide: <see cref="StockLedgerWriter"/> eski hareketleri okur ve ürün
+    /// yapısı kilidini (sayımla ortak, <c>Shared</c>) açık işlem adına alır; alınamazsa
+    /// <see cref="SalesCommandRejection.CodeStale"/>. Dosyaya bağlı başka satır, ürün bağı tamamlanmamış yedek ve
+    /// etkinleştirmeden kalmış satır dosya geldi diye deftere girmez. Kaydetmez.
+    /// </summary>
+    private async Task ApplyLedgerAsync(Guid licenseId, IReadOnlyList<Order> resolved, CancellationToken ct)
+    {
+        if (resolved.Count == 0) return;
+        // CreatedAt çekme imleci olduğundan saati taze oku (orders/sync'in gerekçesi).
+        await _ledger.ApplyAsync(licenseId, BackupProductLink.LedgerRows(resolved, []), DateTimeOffset.UtcNow, ct);
+    }
+
+    /// <summary>Gözlem: dosyayla kararı çözülen iptallerin sayısı; kimlik ve metin yazılmaz.</summary>
+    private void LogResolved(Guid licenseId, IReadOnlyList<Order> resolved)
+    {
+        if (resolved.Count == 0) return;
+        _log.LogInformation(
+            "shipments/sync: kargo kararı bekleyen {Count} iptal dosyanın ilk durumuyla çözüldü ({After} kargodan sonra) "
+            + "(license={LicenseId})",
+            resolved.Count, resolved.Count(o => o.StockCancellation == StockCancellation.AfterShipment), licenseId);
     }
 
     /// <summary>Gönderilen satır sunucudakinden karar ya da tutarda farklı mı?</summary>

@@ -109,7 +109,8 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
     /// Mod On açılış penceresinde (kip değişiminden önce kayıtlı, kipi görmemiş kopya, <c>SeenMode=0</c>) aynı dosya v2
     /// ile. Hepsi 409 <c>client-update-required</c>: <c>EndedAt</c>, <c>ReleasedAt</c>, <c>SessionReleasedAt</c>, kopya
     /// kaydı, dosya, karar, sipariş sürümü ve stok değişmez. Güncel masaüstü aynı kuyrukta iptal onaylandıktan sonra
-    /// yayını devreder; dosyası kabul edilir.
+    /// yayını devreder; dosyası kabul edilir ve yalnız kabulden sonra bekleyen iptal kargodan önce sayılır, +1 iki
+    /// gönderimde bir kez yazılır (G16).
     /// </summary>
     [Fact]
     public async Task EskiKapanisVeKargo_DevirVeStokDegismez()
@@ -160,9 +161,14 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
         var offBody = new { shipments = new[] { offFile } };
         await RefusedBodyAsync(off, off.Client, ShipmentsUrl(off), offBody, OldAgent, "Mod Off eski v1 dosya");
         await CheckWaitingAsync(off, offFile, offWaiting);
-        using (var accepted = await SendAsync(off.Client, ShipmentsUrl(off), offBody, CurrentAgent))
-            accepted.StatusCode.Should().Be(HttpStatusCode.OK, await accepted.Content.ReadAsStringAsync());
-        (await off.ShipmentAsync(offFile.Id)).Status.Should().Be(ShipmentStatus.Pending, "güncel sürümün dosyası kabul edilir");
+        for (var round = 0; round < 2; round++)
+        {
+            using (var accepted = await SendAsync(off.Client, ShipmentsUrl(off), offBody, CurrentAgent))
+                accepted.StatusCode.Should().Be(HttpStatusCode.OK, await accepted.Content.ReadAsStringAsync());
+            (await off.ShipmentAsync(offFile.Id)).Status.Should().Be(ShipmentStatus.Pending,
+                "güncel sürümün dosyası kabul edilir");
+            await CheckResolvedAsync(off, offWaiting);
+        }
 
         // Mod On açılış penceresi: kip değişiminden önce kayıtlı, Mod On'u görmemiş kopya eski v2 ile gönderir.
         var on = await kit.SecondLicenseAsync(SalesSyncMode.On);
@@ -173,9 +179,13 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
         var onBody = new { shipments = new[] { onFile }, replicaId = window, protocol = 2, seenMode = 0 };
         await RefusedBodyAsync(on, on.Client, ShipmentsUrl(on), onBody, OldAgent, "açılış penceresi eski v2 dosya");
         await CheckWaitingAsync(on, onFile, onWaiting);
-        using (var accepted = await SendAsync(on.Client, ShipmentsUrl(on), onBody, CurrentAgent))
-            accepted.StatusCode.Should().Be(HttpStatusCode.OK, await accepted.Content.ReadAsStringAsync());
-        (await on.ShipmentAsync(onFile.Id)).Status.Should().Be(ShipmentStatus.Pending, "pencerenin kararı alınır");
+        for (var round = 0; round < 2; round++)
+        {
+            using (var accepted = await SendAsync(on.Client, ShipmentsUrl(on), onBody, CurrentAgent))
+                accepted.StatusCode.Should().Be(HttpStatusCode.OK, await accepted.Content.ReadAsStringAsync());
+            (await on.ShipmentAsync(onFile.Id)).Status.Should().Be(ShipmentStatus.Pending, "pencerenin kararı alınır");
+            await CheckResolvedAsync(on, onWaiting);
+        }
     }
 
     /// <summary>
@@ -509,6 +519,19 @@ public sealed class OrderReturnsClientGateTests(SqlServerContainerFixture sql) :
         after.StockCancellation.Should().Be(StockCancellation.AwaitingShipment);
         after.SyncVersion.Should().Be(waiting.SyncVersion);
         (await kit.MovementsAsync(waiting.Id)).Select(m => m.Quantity).Should().Equal(-1);
+    }
+
+    /// <summary>Güncel sürümün dosyası kabul edildi (iade planı G16): dosyanın ilk Pending durumu bekleyen iptali kargodan
+    /// önce sayar. Karar <see cref="StockCancellation.BeforeShipment"/>, bağ kalır, sürüm bir kez ilerler ve tek +1 yazılır;
+    /// dosyanın tekrarı hiçbirini değiştirmez.</summary>
+    private static async Task CheckResolvedAsync(Kit kit, Order waiting)
+    {
+        var after = await kit.OrderAsync(waiting.Id);
+        after.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        after.ShipmentId.Should().Be(waiting.ShipmentId);
+        after.SyncVersion.Should().Be(waiting.SyncVersion + 1);
+        (await kit.MovementsAsync(waiting.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
     }
 
     /// <summary>Lisansın satış, kargo, oturum, defter, komut günlüğü, kopya kaydı ve protokolsüz istek izi.</summary>

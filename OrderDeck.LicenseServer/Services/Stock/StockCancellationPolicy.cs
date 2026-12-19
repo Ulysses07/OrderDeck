@@ -100,6 +100,45 @@ public static class StockCancellationPolicy
         return changed;
     }
 
+    /// <summary>
+    /// Kabul edilen kargo dosyalarına bağlı, kargo kararı bekleyen iptalleri çözer (iade planı 2026-12-16 G16): dosya
+    /// geç geldi, karar dosyanın <b>ilk</b> durumundan verilir. Yeni dosyada kabul edilen durum (ilk gelişte Shipped,
+    /// pencerenin geçici Pending nesnesine üstün gelir), var olan dosyada bu istekten önceki durum. Shipped ise
+    /// <see cref="StockCancellation.AfterShipment"/> (ürün kolideydi), değilse
+    /// <see cref="StockCancellation.BeforeShipment"/>. Bekleyen satırlar lisans ve verilen dosyalarla sınırlı tek
+    /// sorguyla, izlenerek okunur; bekleyen karar yalnız iade kuralı açık lisansta yazıldığından damga ayrıca okunmaz.
+    /// Kaydetmez, sürüm ilerletmez: bağ kuralı, sürüm ve defter farkı çağıranın aynı yazımındadır.
+    /// </summary>
+    /// <param name="firstStates">Bu istekte kabul edilen dosyalar ve ilk durumları; reddedilen, yok sayılan ya da başka
+    /// lisansın dosyası girmez.</param>
+    /// <returns>Kararı değişen siparişler, Id sırasıyla.</returns>
+    internal static async Task<IReadOnlyList<Order>> ResolveAwaitingAsync(
+        LicenseDbContext db, Guid licenseId, IReadOnlyDictionary<Guid, ShipmentStatus> firstStates,
+        CancellationToken ct)
+    {
+        if (firstStates.Count == 0) return [];
+        var ids = firstStates.Keys.ToList();
+        var waiting = await db.Orders
+            .Where(o => o.LicenseId == licenseId
+                        && o.ShipmentId != null && ids.Contains(o.ShipmentId.Value)
+                        && o.CancelledAt != null
+                        && (o.StockCancellation == StockCancellation.AwaitingLink
+                            || o.StockCancellation == StockCancellation.AwaitingShipment))
+            .ToListAsync(ct);
+
+        var resolved = new List<Order>();
+        foreach (var order in waiting.OrderBy(o => o.Id))
+        {
+            // İzlenen siparişin bellekteki bağı esastır (çağıran bağ kuralından önce çağırır; yine de korunur).
+            if (order.ShipmentId is not { } link || !firstStates.TryGetValue(link, out var first)) continue;
+            var decision = Decide(order, wasCancelled: true, linkKnown: false, first);
+            if (decision == order.StockCancellation) continue;
+            order.StockCancellation = decision;
+            resolved.Add(order);
+        }
+        return resolved;
+    }
+
     private static async Task<Dictionary<Guid, ShipmentStatus>> StatusesAsync(
         LicenseDbContext db, Guid licenseId, IEnumerable<Guid?> ids, CancellationToken ct)
     {
