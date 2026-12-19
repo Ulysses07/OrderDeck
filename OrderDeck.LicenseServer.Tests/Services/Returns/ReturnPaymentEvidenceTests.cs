@@ -175,7 +175,8 @@ public sealed class ReturnPaymentEvidenceTests
         (await w.ReadAsync(order))[order.Id].Should().Be(new ReturnPayment(true, 1200m));
     }
 
-    /// <summary>Masaüstünün ölçütü: etiketi kapsayan son kesin (<c>Delivered</c>) isteğin tamamı bakiyeden düşüldüyse ödendi;
+    /// <summary>Masaüstünün ölçütü kapsam başına: bir kapsamda etiketi kapsayan son kesin (<c>Delivered</c>) isteğin tamamı
+    /// bakiyeden düşüldüyse ödendi, öbür kapsamın sonraki isteği bunu düşürmez (<c>CorrectedPaymentRequests</c>);
     /// birleşmiş kopyanın siparişi asıl kaydın dosyasıyla geçerli bağdır.</summary>
     [Fact]
     public async Task TamBakiye_SonKesinIstek_VeKopyaMusteri()
@@ -185,10 +186,17 @@ public sealed class ReturnPaymentEvidenceTests
         var byBalance = w.AddOrder(1000m);
         w.AddRecord([byBalance], T0, applied: 1000m);
 
-        // Sonraki kesin istek kalanı müşteriden istedi: bakiyeyle ödendi sayılmaz.
+        // Aynı kapsamda sonraki kesin istek kalanı müşteriden istedi: bakiyeyle ödendi sayılmaz.
         var laterAsked = w.AddOrder(1000m);
         w.AddRecord([laterAsked], T0, applied: 1000m);
         w.AddRecord([laterAsked], T0.AddHours(1));
+
+        // Yayın kapsamının son isteği tamamen bakiyeden; sonraki kümülatif istek ödenmiş siparişi de kapsadı. Masaüstü
+        // kapsam başına bakar: ödendi.
+        var otherScope = w.AddOrder(1000m);
+        w.AddRecord([otherScope], T0, applied: 1000m,
+            scope: PaymentRequestRules.SessionScopePrefix + Guid.NewGuid().ToString("N"));
+        w.AddRecord([otherScope], T0.AddHours(1));
 
         // Sonucu bilinmeyen istek kesin değil.
         var unconfirmed = w.AddOrder(1000m);
@@ -199,10 +207,11 @@ public sealed class ReturnPaymentEvidenceTests
         var merged = w.AddOrder(1000m, customer: copy);
         w.Link(merged, w.AddShipment(), T0);
 
-        var result = await w.ReadAsync(byBalance, laterAsked, unconfirmed, merged);
+        var result = await w.ReadAsync(byBalance, laterAsked, otherScope, unconfirmed, merged);
 
         result[byBalance.Id].Should().Be(new ReturnPayment(true, 1000m));
         result[laterAsked.Id].Should().Be(new ReturnPayment(false, 0m));
+        result[otherScope.Id].Should().Be(new ReturnPayment(true, 1000m));
         result[unconfirmed.Id].Should().Be(new ReturnPayment(false, 0m));
         result[merged.Id].Should().Be(new ReturnPayment(true, 1000m));
     }
@@ -364,7 +373,7 @@ public sealed class ReturnPaymentEvidenceTests
         /// düşülen <paramref name="applied"/>.</summary>
         public PaymentRequestRecord AddRecord(
             IReadOnlyList<Order> orders, DateTimeOffset at, PaymentRequestState state = PaymentRequestState.Delivered,
-            decimal fee = 0m, decimal applied = 0m)
+            decimal fee = 0m, decimal applied = 0m, string scope = PaymentRequestRules.CumulativeScope)
         {
             var id = Guid.NewGuid();
             var personKey = PaymentPersonKey.ForCanonical(Customer, null);
@@ -372,7 +381,7 @@ public sealed class ReturnPaymentEvidenceTests
             var record = new PaymentRequestRecord
             {
                 Id = id, LicenseId = LicenseId, PersonKey = personKey, PersonKeyHash = PaymentPersonKey.Hash(personKey),
-                ScopeKey = PaymentRequestRules.CumulativeScope, OwnerWpfCustomerId = Customer.ToString("N"),
+                ScopeKey = scope, OwnerWpfCustomerId = Customer.ToString("N"),
                 ReplicaId = Guid.NewGuid(), Kind = PaymentRequestKind.Lease, State = state,
                 ProductTotal = productTotal, TotalBeforeBalance = productTotal + fee,
                 NetAmount = productTotal + fee - applied, AppliedAmount = applied,

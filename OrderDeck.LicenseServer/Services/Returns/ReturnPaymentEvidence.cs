@@ -29,9 +29,10 @@ public sealed record ReturnPayment(bool Paid, decimal EligibleAmount)
 ///   (<c>Reverting</c> ya da <c>Closed</c> değil), bağı ve damgası siparişin bugünkü bağıyla aynı, ödemesi <c>Approved</c> ve
 ///   sipariş aynı lisans ve müşterinin geçerli dosyasında. Ödenen tutar onay fiyatıdır (<c>PriceAtApproval</c>;
 ///   <c>ShippingStepBinding.BindAsync</c> bağda bunu ödendiği fiyat sayar).</item>
-///   <item><b>Bakiye.</b> Siparişi <see cref="PaymentRequestRecordOrder.OrderId"/> ile kapsayan son kesin
-///   (<see cref="PaymentRequestState.Delivered"/>) isteğin tamamı bakiyeden karşılanmış (<c>FullyFromBalance</c>). Masaüstünün
-///   ölçütüyle aynı. Ödenen tutar ilk <c>PaidPrice</c>, yoksa istekteki fiyat, o da yoksa fiyat.</item>
+///   <item><b>Bakiye.</b> Bir kapsamda (<see cref="PaymentRequestRecord.ScopeKey"/>) siparişi
+///   <see cref="PaymentRequestRecordOrder.OrderId"/> ile kapsayan son kesin (<see cref="PaymentRequestState.Delivered"/>)
+///   isteğin tamamı bakiyeden karşılanmış (<c>FullyFromBalance</c>). Masaüstünün ölçütüyle aynı, kapsam başına: öbür
+///   kapsamın sonraki isteği bunu düşürmez. Ödenen tutar ilk <c>PaidPrice</c>, yoksa istekteki fiyat, o da yoksa fiyat.</item>
 ///   <item><b>Eski dekont akışı.</b> Ürün bazında adım satırı hiç yoksa mevcut sistemin ödeme saydığı kargo bağı: sipariş aynı
 ///   lisans ve müşterinin geçerli dosyasında. Ödenen tutar <c>PaidPrice ?? Price</c>. Geri alınmış ya da reddedilmiş onayın
 ///   satırı varsa bu yol onu canlandırmaz.</item>
@@ -118,14 +119,17 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             return new PaymentProof(live.Min(s => s.PriceAtApproval), live.Min(s => s.CreatedAt), FromRequest: null,
                 live.Select(s => s.PaymentId).ToHashSet());
 
-        var last = lines
-            .Select(l => (Line: l, Record: records.GetValueOrDefault(l.RecordId)))
-            .Where(x => x.Record is { State: PaymentRequestState.Delivered })
-            .OrderByDescending(x => x.Record!.FinishedAt ?? x.Record!.StartedAt)
-            .ThenByDescending(x => x.Record!.StartedAt)
-            .ThenByDescending(x => x.Record!.Id)
+        // Kapsam başına (masaüstünün CorrectedPaymentRequests ölçütü): bir kapsamın siparişi kapsayan son kesin isteği
+        // tamamen bakiyeden karşılandıysa ödendi; öbür kapsamın sonraki isteği bunu düşürmez. Birden çok kapsam uyarsa
+        // en son istek kanıttır.
+        var last = Newest(lines
+                .Select(l => (Line: l, Record: records.GetValueOrDefault(l.RecordId)))
+                .Where(x => x.Record is { State: PaymentRequestState.Delivered })
+                .GroupBy(x => x.Record!.ScopeKey, StringComparer.Ordinal)
+                .Select(scope => Newest(scope).First())
+                .Where(x => x.Record!.FullyFromBalance == true))
             .FirstOrDefault();
-        if (last.Record is { FullyFromBalance: true } balance)
+        if (last.Record is { } balance)
             return new PaymentProof(
                 LabelRules.PaidPriceOnCorrection(order.PaidPrice, last.Line.PriceAtRequest ?? order.Price,
                     linkedToShipment: false, paidFromBalance: true)!.Value,
@@ -139,6 +143,14 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
 
         return null;
     }
+
+    /// <summary>İstekleri en yeniden eskiye sıralar: bitiş (yoksa başlangıç) anı, başlangıç anı, Id.</summary>
+    private static IOrderedEnumerable<(RequestLine Line, RequestRow? Record)> Newest(
+        IEnumerable<(RequestLine Line, RequestRow? Record)> requests) =>
+        requests
+            .OrderByDescending(x => x.Record!.FinishedAt ?? x.Record!.StartedAt)
+            .ThenByDescending(x => x.Record!.StartedAt)
+            .ThenByDescending(x => x.Record!.Id);
 
     /// <summary>Kanıttan sonra doğrulanan, henüz ödenen tutara girmemiş fark (sınıf özeti, "Sonradan doğrulanan fark").</summary>
     private static decimal VerifiedIncrease(
@@ -214,8 +226,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         {
             foreach (var record in await db.PaymentRequestRecords.AsNoTracking()
                          .Where(r => r.LicenseId == licenseId && chunk.Contains(r.Id))
-                         .Select(r => new RequestRow(r.Id, r.State, r.ProductTotal, r.TotalBeforeBalance, r.AppliedAmount,
-                             r.FullyFromBalance, r.StartedAt, r.FinishedAt))
+                         .Select(r => new RequestRow(r.Id, r.ScopeKey, r.State, r.ProductTotal, r.TotalBeforeBalance,
+                             r.AppliedAmount, r.FullyFromBalance, r.StartedAt, r.FinishedAt))
                          .ToListAsync(ct))
                 records[record.Id] = record;
 
@@ -291,8 +303,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     private sealed record RequestLine(Guid RecordId, Guid OrderId, decimal? PriceAtRequest);
 
     private sealed record RequestRow(
-        Guid Id, PaymentRequestState State, decimal? ProductTotal, decimal? TotalBeforeBalance, decimal? AppliedAmount,
-        bool? FullyFromBalance, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt);
+        Guid Id, string ScopeKey, PaymentRequestState State, decimal? ProductTotal, decimal? TotalBeforeBalance,
+        decimal? AppliedAmount, bool? FullyFromBalance, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt);
 
     private sealed record AllocationRow(Guid ExpectationId, PaymentAllocationKind Kind, decimal Amount, Guid? PaymentId);
 
