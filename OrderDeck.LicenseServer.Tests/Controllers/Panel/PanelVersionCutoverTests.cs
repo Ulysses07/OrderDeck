@@ -769,7 +769,9 @@ public sealed class PanelVersionCutoverTests(SqlServerContainerFixture sql, ITes
             context.Payments.Add(NewReceipt(m.Receipt, license, 100m + n, t, customer: null));
             // Yayın yalnız eski sütunlarla: güncel model sonraki bir göçün sütununu (D02 OffBroadcastDay) da yazardı.
             await InsertLegacySessionAsync(context, NewSession(m.Session, license, t));
-            context.Orders.Add(NewOrder(m.Order, license, m.Session, m.Customer.ToString("N"), t));
+            // Sipariş de öyle: güncel model iade göçünün (G10) sütunlarını yazardı.
+            await PreOrderReturnsRows.InsertOrderAsync(context,
+                NewOrder(m.Order, license, m.Session, m.Customer.ToString("N"), t));
             context.Products.Add(NewProduct(m.Product, license, t));
             context.WaConversations.Add(new WaConversation
             {

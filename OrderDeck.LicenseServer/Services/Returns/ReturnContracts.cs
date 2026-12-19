@@ -1,0 +1,54 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using OrderDeck.LicenseServer.Domain;
+
+namespace OrderDeck.LicenseServer.Services.Returns;
+
+/// <summary>
+/// <see cref="ReturnPricing.Calculate"/> girdisi: paketin bir satırı. <paramref name="EligibleAmount"/> siparişin
+/// kanıtlanmış ödemesinden gelen hak edilen tutardır (ödenmemiş satırda 0). <paramref name="RefundDamaged"/> yalnız
+/// <see cref="ReturnKind.Damaged"/> satırın "Para iade edilsin mi?" yanıtıdır, diğer türlerde boştur.
+/// </summary>
+public sealed record PricedReturnLine(ReturnKind Kind, bool Cancelled, bool? RefundDamaged, decimal EligibleAmount);
+
+/// <summary>
+/// Paketin iade alacağı: <paramref name="Original"/> alacağa katılan satırların toplamı, <paramref name="ReturnFee"/>
+/// paket başına bir kez düşülen dönüş kargo ücreti, <paramref name="Credit"/> bakiyeye yazılacak tutar.
+/// </summary>
+public sealed record ReturnTotals(decimal Original, decimal ReturnFee, decimal Credit);
+
+/// <summary>
+/// İade isteği biçim ya da tutar kuralına uymuyor (uçta 400). <see cref="Code"/> telde problem başlığıdır.
+/// </summary>
+public sealed class InvalidReturnException(string code) : Exception(code)
+{
+    public string Code { get; } = code;
+}
+
+/// <summary>
+/// İade türlerini telde yalnız tanımlı adlarıyla (büyük-küçük harf birebir) yazar ve okur. Sayı, farklı yazım ya da
+/// tanımsız değer <see cref="JsonException"/> verir. Sunucuda genel enum dönüştürücüsü olmadığı için türün üzerine
+/// öznitelikle bağlanır.
+/// </summary>
+public sealed class ReturnEnumJsonConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
+{
+    public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String
+            && reader.GetString() is { } text
+            && Enum.GetNames<TEnum>().Contains(text, StringComparer.Ordinal))
+        {
+            return Enum.Parse<TEnum>(text);
+        }
+
+        throw new JsonException($"{typeof(TEnum).Name} yalnız tanımlı adlarından biri olabilir.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+    {
+        if (!Enum.IsDefined(value))
+            throw new JsonException($"{typeof(TEnum).Name} için tanımsız değer yazılamaz.");
+
+        writer.WriteStringValue(value.ToString());
+    }
+}

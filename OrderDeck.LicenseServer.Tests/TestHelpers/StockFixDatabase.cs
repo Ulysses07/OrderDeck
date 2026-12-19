@@ -128,10 +128,13 @@ internal sealed class StockFixDatabase
             Id = VariantId, ProductId = ProductId, LicenseId = LicenseId, Barcode = Guid.NewGuid().ToString("N")[..12],
             CreatedAt = _time, UpdatedAt = _time
         });
-        db.Orders.AddRange(NewOrder(VariantId), NewOrder(null), NewOrder(null));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
-        _orders = await db.Orders.AsNoTracking().OrderBy(o => o.Id).ToArrayAsync();
+        // Siparişler de öyle: model iade göçünün (G10) sütunlarını taşır; yazım ve okuma yalnız önceki sütunlarla.
+        foreach (var order in new[] { NewOrder(VariantId), NewOrder(null), NewOrder(null) })
+            await PreOrderReturnsRows.InsertOrderAsync(db, order);
+        _orders = await db.Orders.AsNoTracking().OrderBy(o => o.Id)
+            .Select(PreOrderReturnsRows.OrderColumns).ToArrayAsync();
         _orders.Should().HaveCount(3);
         await OldEntry(ProductId, VariantId, 10).InsertAsync(db);
         foreach (var order in _orders)
@@ -152,7 +155,8 @@ internal sealed class StockFixDatabase
         rows.Should().Equal(_original);
         (await db.StockMovements.CountAsync(m => ids.Contains(m.Id) && m.RequestId != null)).Should().Be(0);
         var orderIds = _orders.Select(o => o.Id).ToArray();
-        var orders = await db.Orders.AsNoTracking().Where(o => orderIds.Contains(o.Id)).ToListAsync();
+        var orders = await db.Orders.AsNoTracking().Where(o => orderIds.Contains(o.Id))
+            .Select(PreOrderReturnsRows.OrderColumns).ToListAsync();
         foreach (var old in _orders)
         {
             var current = orders.Single(o => o.Id == old.Id);

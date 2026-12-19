@@ -19,6 +19,13 @@ public sealed class Activation
     [MaxLength(32)]
     public string? AppVersion { get; set; }
 
+    /// <summary>
+    /// Bu cihazın son bildiriminde sürümünün doğrulandığı sunucu zamanı (iade planı 2026-12-16 G10, G38). İade kuralını
+    /// açan komut her etkin cihazda bunu dolu ve <see cref="LastSeenAt"/> ile aynı ister. Boş = kanıt yok: göç doldurmaz,
+    /// <see cref="AppVersion"/> ve <see cref="LastSeenAt"/>'ten geçmişe kanıt üretilmez.
+    /// </summary>
+    public DateTimeOffset? OrderReturnsVersionAt { get; set; }
+
     /// <summary>Concurrency token — protects LastSeenAt / DeactivatedAt from lost
     /// updates when Heartbeat and Deactivate race.</summary>
     [Timestamp]
