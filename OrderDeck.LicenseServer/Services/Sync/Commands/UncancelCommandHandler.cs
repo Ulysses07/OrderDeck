@@ -15,6 +15,7 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   <item>Kargo bağı ve <c>PaidPrice</c> KALIR: etiket aynı dosyaya döner, "Ödendi" rozeti yerinde. Dosya türetilmiş ve
 ///   Shipped değilse tutar eski hâline döner (K7); Shipped dosya donmuştur.</item>
 ///   <item>Stok defteri birleşik durumdan, yalnız ürünü bilinen siparişte (servis yazar).</item>
+///   <item>Fiziksel dönüşü işlenmiş siparişin iptalini geri alma 409 <c>order-returned</c> (iade planı G19).</item>
 /// </list>
 /// Her öğe devredilmiş bir yayında olmalı ve <c>expected</c> her öğenin güncel sürümünü taşımalı.
 /// </summary>
@@ -55,6 +56,9 @@ public sealed class UncancelCommandHandler : ISalesCommandHandler
             var orders = await scope.LoadOrdersAsync(payload.Items, ct);
             await scope.EnsureReleasedAsync(orders.Values, ct);
             scope.EnsureExpectedVersions(orders.Values);
+            // İade planı G19: iade iptali geri almaz; kargodan sonra iptal edilip iadesi işlenmiş siparişin iptalini
+            // geri almak para etkisini değiştirirdi.
+            CancelCommandHandler.EnsureNotReturned(orders.Values.Where(o => o.CancelledAt is not null));
 
             var changed = new List<Guid>();
             var skipped = new List<Guid>();

@@ -756,6 +756,9 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                     LinkedShipmentShipped = current.ShipmentId is { } linkedId
                         && shipments.TryGetValue(linkedId, out var linked)
                         && linked.Status == ShipmentStatus.Shipped,
+                    // İade planı G19: fiziksel dönüşü işlenmiş satırın para ve stok etkisi sabit; gecikmiş push'un
+                    // fiyat, iptal, yedek ve bağ farkı order-returned ile reddedilir.
+                    IsReturned = current.ReturnBatchId is not null,
                 };
                 var shipmentBefore = current.ShipmentId;
                 var wasTentative = current.IsTentativeBackup;
@@ -919,6 +922,12 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 + "fiyat reddedildi (K6), K5 istisnasıyla {K5Exception} satırda birim alındı (license={LicenseId}, "
                 + "protocol={Protocol})",
                 k5Rejected, k6Rejected, k5ExceptionAccepted, licenseId, envelope.Protocol);
+        var returnedRejected = merges.Values.Count(m => m.Ignored.Any(i => i.Reason == OrderUnitMerge.ReasonOrderReturned));
+        if (returnedRejected > 0)
+            _log.LogInformation(
+                "orders/sync: iadesi işlenmiş {Count} siparişte birim reddedildi (G19, license={LicenseId}, "
+                + "protocol={Protocol})",
+                returnedRejected, licenseId, envelope.Protocol);
         if (derivedShipments.Count > 0)
             _log.LogInformation(
                 "orders/sync: {Count} kargo dosyası yeniden türetildi (K7, license={LicenseId})",

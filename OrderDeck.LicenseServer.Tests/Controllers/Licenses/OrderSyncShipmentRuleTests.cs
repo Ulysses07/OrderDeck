@@ -10,6 +10,7 @@ using OrderDeck.Shared.Sales;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 using Item = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.Item;
+using V1Row = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncedOrderDto;
 using V2Result = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.V2Result;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
@@ -268,6 +269,165 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
             (await MovementsAsync(inShipped.Id)).Select(m => m.Quantity).Should().Equal(-1);
             (await OrderAsync(inOpen.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
             (await MovementsAsync(inOpen.Id)).Select(m => m.Quantity).Should().BeEquivalentTo([-1, 1]);
+        }
+    }
+
+    // ── İade (iade planı G19) ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// İade planı G19: fiziksel dönüşü işlenmiş siparişin (<see cref="Order.ReturnBatchId"/> dolu) para ve stok etkisi
+    /// sabittir. Güncel masaüstünün iadeden sonra gönderdiği gecikmiş v1 ya da v2 güncellemesi — satırın güncel sürümünü
+    /// görmüş olsa da — iptali (yeni iptal ya da kargodan sonraki iptalin geri alınması), fiyatı, ürünü ve kargo bağını
+    /// bozamaz: v2 satırı <c>rejected</c>, <c>order-returned</c> ve güncel sunucu satırıyla döner, v1 sunucunun satırını
+    /// yansıtır. İptal sınıfı ve iade alanları kalır; defter neti sağlam dönüşte 0, hasarlıda −1 ve tek fire, tekrar
+    /// hareket yazmaz. Aynı paketteki ayrı sipariş (sonraki yayının satışı) kendi kuralıyla iptal edilir.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesSyncMode.Off, 1, ReturnKind.Refund, false)]
+    [InlineData(SalesSyncMode.Off, 2, ReturnKind.Refund, false)]
+    [InlineData(SalesSyncMode.Off, 1, ReturnKind.Damaged, false)]
+    [InlineData(SalesSyncMode.Off, 2, ReturnKind.Damaged, true)]
+    [InlineData(SalesSyncMode.Off, 1, ReturnKind.Exchange, true)]
+    [InlineData(SalesSyncMode.On, 2, ReturnKind.Refund, true)]
+    public async Task EskiPush_IadeyiSilmez(SalesSyncMode mode, int format, ReturnKind kind, bool cancelledBeforeReturn)
+    {
+        var (client, licenseId) = await SetupAsync(mode);
+        // İade kuralı açık lisansta yalnız güncel masaüstü yazar (G15).
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(SalesCommandTestKit.WpfUserAgent);
+        var replica = Guid.NewGuid();
+        var productId = await SeedProductAsync(licenseId);
+        var otherProductId = await SeedProductAsync(licenseId);
+        var shipped = await SeedShipmentAsync(licenseId, ShipmentStatus.Shipped, 1000m, derived: true);
+        var cancelledAt = AddedAt.AddDays(2);
+        var returnedAt = AddedAt.AddDays(5);
+        var batchId = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.Licenses.SingleAsync(l => l.Id == licenseId)).StockCancellationEnabledAt = AddedAt;
+            db.ReturnBatches.Add(new ReturnBatch
+            {
+                LicenseId = licenseId,
+                Id = batchId,
+                WpfCustomerId = Guid.Parse(shipped.CustomerId),
+                CreatedAt = returnedAt,
+            });
+            await db.SaveChangesAsync();
+        }
+        var returned = await SeedOrderAsync(licenseId, o =>
+        {
+            o.CustomerId = shipped.CustomerId;
+            o.Price = 1000m;
+            o.ProductId = productId;
+            o.ShipmentId = shipped.Id;
+            o.OriginReplicaId = replica;
+            o.SyncVersion = 3;
+            if (cancelledBeforeReturn)
+            {
+                o.CancelledAt = cancelledAt;
+                o.CancelReason = "vazgeçti";
+                o.StockCancellation = StockCancellation.AfterShipment;
+            }
+            o.ReturnBatchId = batchId;
+            o.ReturnedAs = kind;
+            o.RefundDamaged = kind == ReturnKind.Damaged ? false : null;
+            o.ReturnEligibleAmount = cancelledBeforeReturn || kind == ReturnKind.Damaged ? 0m : 1000m;
+        });
+        var ordinary = await SeedOrderAsync(licenseId, o =>
+        {
+            o.Price = 1000m;
+            o.ProductId = productId;
+            o.OriginReplicaId = replica;
+        });
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            void Movement(Order order, int quantity, StockMovementReason reason, DateTimeOffset at) =>
+                db.StockMovements.Add(new StockMovement
+                {
+                    Id = Guid.NewGuid(), LicenseId = licenseId, ProductId = productId, Quantity = quantity,
+                    Reason = reason, OrderId = order.Id, OccurredAt = at, CreatedAt = at,
+                });
+            Movement(returned, -1, StockMovementReason.Sale, AddedAt);
+            if (kind == ReturnKind.Damaged) Movement(returned, 0, StockMovementReason.Waste, returnedAt);
+            else Movement(returned, 1, StockMovementReason.Return, returnedAt);
+            Movement(ordinary, -1, StockMovementReason.Sale, AddedAt);
+            await db.SaveChangesAsync();
+        }
+
+        // Masaüstü iadeyi bilmez: yerel satır iadeden önceki hâlidir, üstünde gecikmiş bir düzenleme taşır.
+        var lateAt = returnedAt.AddDays(1);
+        var delayed = ItemOf(returned) with
+        {
+            Price = 1200m,
+            PriceCorrectedAt = lateAt,
+            PaidPrice = 1000m,
+            CancelledAt = cancelledBeforeReturn ? null : lateAt,
+            CancelReason = cancelledBeforeReturn ? null : "vazgeçti",
+            ProductId = otherProductId,
+            ShipmentId = null,
+        };
+        var ordinaryCancel = ItemOf(ordinary) with { CancelledAt = lateAt, CancelReason = "vazgeçti" };
+        object body = format == 2
+            ? new
+            {
+                orders = new[] { delayed, ordinaryCancel },
+                catalogAware = true,
+                format = 2,
+                replicaId = replica,
+                protocol = 2,
+                seenMode = mode == SalesSyncMode.On ? 1 : 0,
+            }
+            : new { orders = new[] { delayed, ordinaryCancel }, catalogAware = true };
+
+        for (var round = 0; round < 2; round++)
+        {
+            var resp = await client.PostAsJsonAsync(Url(licenseId), body);
+            resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+
+            var saved = await OrderAsync(returned.Id);
+            if (format == 2)
+            {
+                var rows = (await resp.Content.ReadFromJsonAsync<List<V2Result>>())!;
+                var row = rows.Single(r => r.Id == returned.Id);
+                row.Status.Should().Be("rejected");
+                row.Reason.Should().Be("order-returned");
+                row.IgnoredUnits.Should().BeEquivalentTo("price", "cancel", "shipment");
+                row.Current!.Price.Should().Be(1000m);
+                row.Current.CancelledAt.Should().Be(saved.CancelledAt);
+                row.Current.ProductId.Should().Be(productId);
+                row.Current.ShipmentId.Should().Be(shipped.Id);
+                rows.Single(r => r.Id == ordinary.Id).Status.Should().Be("applied");
+            }
+            else
+            {
+                var echoed = (await resp.Content.ReadFromJsonAsync<List<V1Row>>())!.Single(r => r.Id == returned.Id);
+                echoed.Price.Should().Be(1000m);
+                echoed.CancelledAt.Should().Be(saved.CancelledAt);
+                echoed.ProductId.Should().Be(productId);
+            }
+
+            saved.Price.Should().Be(1000m, "iade edilmiş satışın fiyatı sabittir");
+            saved.PriceCorrectedAt.Should().BeNull();
+            saved.PaidPrice.Should().BeNull();
+            saved.CancelledAt.Should().Be(cancelledBeforeReturn ? cancelledAt : null, "iade iptali ne yazar ne geri alır");
+            saved.CancelReason.Should().Be(cancelledBeforeReturn ? "vazgeçti" : null);
+            saved.ProductId.Should().Be(productId);
+            saved.ShipmentId.Should().Be(shipped.Id, "fiziksel iade Shipped bağını korur");
+            saved.StockCancellation.Should().Be(cancelledBeforeReturn ? StockCancellation.AfterShipment : null);
+            saved.ReturnBatchId.Should().Be(batchId);
+            saved.ReturnedAs.Should().Be(kind);
+            LabelRules.Contribution(saved.ToLabelFacts()).Should()
+                .Be(cancelledBeforeReturn ? (0, 0m) : (1, 1000m), "iade satışı iptal etmez, iptali de geri almaz");
+            var movements = await MovementsAsync(returned.Id);
+            movements.Should().HaveCount(2, "gecikmiş güncelleme deftere hareket yazmaz");
+            movements.Sum(m => m.Quantity).Should().Be(kind == ReturnKind.Damaged ? -1 : 0);
+            movements.Count(m => m.Reason == StockMovementReason.Waste).Should().Be(kind == ReturnKind.Damaged ? 1 : 0);
+
+            var next = await OrderAsync(ordinary.Id);
+            next.CancelledAt.Should().Be(lateAt, "ayrı sipariş kendi iptal kuralına tabidir");
+            next.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+            (await MovementsAsync(ordinary.Id)).Select(m => m.Quantity).Should().BeEquivalentTo([-1, 1]);
         }
     }
 

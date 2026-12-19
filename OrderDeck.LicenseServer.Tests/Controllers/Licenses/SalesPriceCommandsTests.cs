@@ -170,6 +170,42 @@ public sealed class SalesPriceCommandsTests : IClassFixture<SalesSyncConfiguredA
         Guids(body.Result, "skipped").Should().BeEmpty();
     }
 
+    /// <summary>
+    /// İade planı G19: fiziksel dönüşü işlenmiş satır (<see cref="Order.ReturnBatchId"/> dolu) kargolanmış satır gibi
+    /// planın dışında kalır ve fiyatı değişmez; para etkisi iade kaydında sabitlendi. İadeli satır Shipped dosyaya bağlı
+    /// olduğu için K6 onu zaten dışlar; kural bağdan bağımsızdır, burada bağsız satırla sınanır.
+    /// </summary>
+    [Fact]
+    public async Task SetCodePrice_iadeli_satir_plan_disinda_kalir()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var batchId = Guid.NewGuid();
+        await kit.WithDbAsync(db =>
+        {
+            db.ReturnBatches.Add(new ReturnBatch
+            {
+                LicenseId = kit.LicenseId, Id = batchId, WpfCustomerId = Guid.NewGuid(), CreatedAt = StartedAt.AddDays(5),
+            });
+            return Task.CompletedTask;
+        });
+        var printed = await kit.SeedOrderAsync(session);
+        var returned = await kit.SeedOrderAsync(session, o =>
+        {
+            o.ReturnBatchId = batchId;
+            o.ReturnedAs = ReturnKind.Refund;
+        });
+
+        var resp = await kit.SendAsync(kit.SetCodePrice(Guid.NewGuid(), session, "A1", 120m, [printed]));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await kit.OrderAsync(printed.Id)).Price.Should().Be(120m);
+        var saved = await kit.OrderAsync(returned.Id);
+        saved.Price.Should().Be(100m, "iadeli satırın fiyatı değişmez");
+        saved.PriceSetAt.Should().BeNull();
+        saved.SyncVersion.Should().Be(1);
+    }
+
     // ── set-code-price: etkiler ──────────────────────────────────────────────
 
     /// <summary>

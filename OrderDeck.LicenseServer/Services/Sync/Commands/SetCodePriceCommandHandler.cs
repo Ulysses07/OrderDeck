@@ -157,10 +157,13 @@ public sealed class SetCodePriceCommandHandler : ISalesCommandHandler
 
             var statuses = shipments.Values.ToDictionary(
                 s => s.Id.ToString("N"), s => (SalesShipmentStatus)(int)s.Status, StringComparer.Ordinal);
+            // İade planı G19: fiziksel dönüşü işlenmiş satırın para etkisi iade kaydında sabitlendi; kargolanmış satır
+            // (K6) gibi planın dışında kalır ve değişmez.
             var plan = orders.Values
-                .Where(o => LabelRules.Classify(
-                    o.ToLabelFacts(),
-                    sid => statuses.TryGetValue(sid, out var status) ? status : null) == LabelPriceClass.Correctable)
+                .Where(o => o.ReturnBatchId is null
+                    && LabelRules.Classify(
+                        o.ToLabelFacts(),
+                        sid => statuses.TryGetValue(sid, out var status) ? status : null) == LabelPriceClass.Correctable)
                 .OrderBy(o => o.Id)
                 .ToList();
 
