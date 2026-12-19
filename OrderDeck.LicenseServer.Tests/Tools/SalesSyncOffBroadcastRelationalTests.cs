@@ -21,8 +21,9 @@ namespace OrderDeck.LicenseServer.Tests.Tools;
 /// (<see cref="License.OffBroadcastSalesEnabledAt"/>) yalnız boşken, koşullu yazar. Eski, boş ya da bozuk sürümlü bir
 /// kopya, mod Off ve tanımsız alt sürüm 1 döndürür ve hiçbir şey yazmaz; kuru koşu ve <c>status</c> hiç yazmaz. Pencere
 /// dışındaki kopyalar yalnız sayılır. Bilgisayarı iptal edildiği kesin bilinen kopya (<see cref="ReplicaVersions"/>)
-/// koşulda sayılmaz ve listelenmez, yalnız sayısı basılır; kuralın her dalı ayrı senaryoda. Çıktıda kopya kimliği ve
-/// sürümü var, makine adı ve parmak izi yok. Her senaryo ayrı veritabanında; ayrıştırma <see cref="SalesSyncTests"/>'te.
+/// koşulda sayılmaz ve listelenmez, yalnız sayısı basılır; kuralın her dalı (klon izi dahil) ayrı senaryoda. Çıktıda
+/// kopya kimliği ve sürümü var, makine adı ve parmak izi yok. Her senaryo ayrı veritabanında; ayrıştırma
+/// <see cref="SalesSyncTests"/>'te.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -230,7 +231,8 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
     /// Sahip onu yönetim panelindeki yoldan (<see cref="ActivationManager.ForceDeactivateAsync"/>) iptal edince, kopya
     /// iptalden beri görülmediği için sayılmaz ve listelenmez: <c>status</c> yalnız sayısını basar, hiç yazmaz;
     /// <c>enable --apply</c> damgayı yazar. Pencere dışındaki kopya, bilgisayarı iptal edilmiş olsa da "14 günden eski"
-    /// sayılır. Çıktıda parmak izi ve makine adı yok.
+    /// sayılır. Sahibin çalışan başka bir bilgisayarının (farklı parmak izi) etkin etkinleştirmesi ve aynı parmak izinin
+    /// başka lisanstaki etkin etkinleştirmesi hükmü değiştirmez. Çıktıda parmak izi ve makine adı yok.
     /// </summary>
     [Fact]
     public async Task Acilis_IptalEdilmisBilgisayarinGorulmeyenKopyasi_Sayilmaz()
@@ -240,6 +242,8 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         var fingerprint = NewFingerprint();
         var unused = await AddOldReplicaAsync(seed.LicenseId, fingerprint, now.AddDays(-2));
         var activation = await AddActivationAsync(seed.LicenseId, fingerprint, deactivatedAt: null);
+        await AddActivationAsync(seed.LicenseId, NewFingerprint(), deactivatedAt: null);
+        await AddActivationAsync(seed.Other, fingerprint, deactivatedAt: null);
         var staleFingerprint = NewFingerprint();
         var stale = await AddOldReplicaAsync(seed.LicenseId, staleFingerprint, now.AddDays(-20));
         await AddActivationAsync(seed.LicenseId, staleFingerprint, deactivatedAt: now.AddDays(-19));
@@ -254,7 +258,7 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         var status = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: false, Apply: false));
         status.Exit.Should().Be(0, status.Error);
         status.Output.Should().Contain("Kopyalar (son 14 gün): 2; eski, boş ya da bozuk sürümlü: 0")
-            .And.Contain("İptal edilmiş bilgisayarın kopyası: 1 (sayılmaz)")
+            .And.Contain("İptal edilmiş bilgisayarın kopyası (son 14 gün): 1 (sayılmaz)")
             .And.Contain("14 günden eski kopya: 2 (yalnız sayılır, karşılaştırılmaz)")
             .And.Contain("Açılış koşulları tutuyor.");
         status.Output.Should().NotContain(unused.ToString(), "bilgisayarı iptal edilmiş kopya listelenmez")
@@ -264,7 +268,8 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         var apply = await RunAsync(new SalesSync.OffBroadcastArgs(seed.LicenseId, Enable: true, Apply: true));
 
         apply.Exit.Should().Be(0, apply.Output + apply.Error);
-        apply.Output.Should().Contain("İptal edilmiş bilgisayarın kopyası: 1 (sayılmaz)").And.Contain("UYGULANDI");
+        apply.Output.Should().Contain("İptal edilmiş bilgisayarın kopyası (son 14 gün): 1 (sayılmaz)")
+            .And.Contain("UYGULANDI");
         (await StampAsync(seed.LicenseId)).Should().NotBeNull("sayılan bütün kopyalar güncel");
         (await GateAsync(seed.LicenseId)).Should().BeTrue();
         AssertNoDeviceIdentity(status.Output + status.Error + apply.Output + apply.Error);
@@ -340,8 +345,45 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         await AssertCountedAsync(seed, replica);
     }
 
+    /// <summary>
+    /// Klon izi (aynı veritabanı iki makinede), gerçek yoldan: kopya önce A'dan, sonra A'nın veritabanı kopyalanmış
+    /// B'den <c>sales/hello</c> ile görülür. Parmak izinde ilk yazan kazanır, satırda A'nınki kalır ve
+    /// <see cref="WpfReplica.HardwareFingerprintConflictAt"/> yazılır. Sahip A'yı iptal eder; B henüz yeniden
+    /// görülmemiştir, yani iptal anı son görülmeden önce değildir. Satırı B de ilerlettiği için iptal edilenin hangi
+    /// makine olduğu bilinemez: kopya sayılır, <c>enable --apply</c> 1 döner, damga yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Acilis_KlonIziOlanKopya_BilgisayariIptalEdilseDeSayilir()
+    {
+        var seed = await SeedAsync(SalesSyncMode.On);
+        var replicaId = Guid.NewGuid();
+        var (firstPrint, secondPrint) = (NewFingerprint(), NewFingerprint());
+        await HelloAsync(seed.LicenseId, replicaId, firstPrint);
+        var firstActivation = await AddActivationAsync(seed.LicenseId, firstPrint, deactivatedAt: null);
+        await HelloAsync(seed.LicenseId, replicaId, secondPrint);
+        await AddActivationAsync(seed.LicenseId, secondPrint, deactivatedAt: null);
+
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<ActivationManager>().ForceDeactivateAsync(firstActivation))
+                .Should().BeTrue();
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            var row = await db.WpfReplicas.AsNoTracking()
+                .SingleAsync(r => r.LicenseId == seed.LicenseId && r.ReplicaId == replicaId);
+            var cancelledAt = await db.Activations.AsNoTracking()
+                .Where(a => a.Id == firstActivation).Select(a => a.DeactivatedAt).SingleAsync();
+            row.HardwareFingerprint.Should().Be(firstPrint, "ilk yazan kazanır");
+            row.HardwareFingerprintConflictAt.Should().NotBeNull("ikinci makine klon izi bırakır");
+            cancelledAt.Should().NotBeNull().And.BeOnOrAfter(row.LastSeenAt,
+                "kopya iptalden sonra görülmedi: klon izi olmasa sayılmazdı");
+        }
+
+        await AssertCountedAsync(seed, replicaId);
+    }
+
     /// <summary>Sınır, gerçek SQL'de: iptal anı son görülmeye eşitse kopya iptalden sonra görülmemiştir (sayılmaz); son
-    /// görülme bir tık sonraysa görülmüştür (sayılır). Hüküm pencereden bağımsızdır.</summary>
+    /// görülme bir tık sonraysa görülmüştür (sayılır). Hüküm pencereden bağımsızdır; lisansın başka bir bilgisayarının
+    /// (farklı parmak izi) etkin etkinleştirmesi onu değiştirmez.</summary>
     [Fact]
     public async Task Kural_IptalAniSonGorulmeyeEsitse_Sayilmaz_BirTikSonraysa_Sayilir()
     {
@@ -353,6 +395,7 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         var earlier = await AddOldReplicaAsync(seed.LicenseId, earlierPrint, cancelledAt.AddTicks(-1));
         foreach (var print in new[] { equalPrint, laterPrint, earlierPrint })
             await AddActivationAsync(seed.LicenseId, print, deactivatedAt: cancelledAt);
+        await AddActivationAsync(seed.LicenseId, NewFingerprint(), deactivatedAt: null);
 
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -472,6 +515,25 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
         return activation.Id;
     }
 
+    /// <summary>Bir makinenin <c>sales/hello</c>'su, sunucunun kendi yolundan
+    /// (<see cref="SalesReplicaService.HelloAsync"/>): kopya satırını ekler ya da ilerletir. Sürüm User-Agent'tan gelir
+    /// (<see cref="OldVersion"/>); parmak izi ve makine adı çıktıda aranmak üzere kaydedilir.</summary>
+    private async Task HelloAsync(Guid licenseId, Guid replicaId, string fingerprint)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var replicas = scope.ServiceProvider.GetRequiredService<SalesReplicaService>();
+        var machine = NewMachineName();
+        _deviceIdentity.Add(machine);
+        _deviceIdentity.Add(fingerprint);
+        await replicas.HelloAsync(
+            licenseId,
+            new ReplicaHello(
+                new SalesEnvelope(SalesEnvelope.V2, replicaId, SalesSyncMode.On), PreviousReplicaId: null,
+                MachineName: machine, HardwareFingerprint: fingerprint, FeatureLevel: 3, ReportsShipping: false,
+                ReportedThreshold: null, ReportedFee: null, BackfillCompleted: true, PaymentHistoryCompleted: true),
+            $"OrderDeck-WPF/{OldVersion}", default);
+    }
+
     private static string NewMachineName() => $"PC-{Guid.NewGuid():N}"[..12];
 
     /// <summary>Tohumun üstüne eklenen tek eski sürümlü kopya koşulda sayılıyor: listede ESKİ, iptal sayısı 0;
@@ -484,7 +546,7 @@ public sealed class SalesSyncOffBroadcastRelationalTests : IAsyncLifetime
 
         exit.Should().Be(1, output + error);
         output.Should().Contain("Kopyalar (son 14 gün): 3; eski, boş ya da bozuk sürümlü: 1")
-            .And.Contain("İptal edilmiş bilgisayarın kopyası: 0 (sayılmaz)")
+            .And.Contain("İptal edilmiş bilgisayarın kopyası (son 14 gün): 0 (sayılmaz)")
             .And.Contain($"14 günden eski kopya: {outside} (yalnız sayılır, karşılaştırılmaz)");
         Line(output, replicaId).Should().Contain($"sürüm={OldVersion}, ESKİ (alt sınırın altında)");
         error.Should().Contain("1 kopyanın sürümü eski, boş ya da bozuk").And.Contain("hiçbir şey yazılmadı");

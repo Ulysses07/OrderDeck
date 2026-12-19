@@ -193,12 +193,18 @@ SalesSync__ForceEndSilenceMinutes=15
 # bir kez yazılır, silinmez: `sales-sync disable` ve yeniden `enable`'dan sonra
 # kapı hemen açık döner, sürümler yeniden denetlenmez; "Ürün ekle"yi yeniden
 # kullanmadan önce `sales-sync off-broadcast status --license <id>` koş.
-# Artık kullanılmayan bir PC'nin eski sürümlü kopyası açılışı bekletiyorsa:
-# Admin → lisans → Aktivasyonlar → "İptal Et". İptalden sonra bir daha
-# görülmeyen kopya sürüm koşulunda sayılmaz ve listelenmez; çıktıda
-# "İptal edilmiş bilgisayarın kopyası: N (sayılmaz)" satırında görünür.
-# PC yeniden açılıp etkinleşirse ya da kopyası iptalden sonra yine görülürse
-# kendiliğinden yeniden sayılır.
+# Artık kullanılmayan bir PC'nin eski sürümlü kopyası açılışı bekletiyorsa
+# etkinleştirmesini iptal et: Admin → lisans → Aktivasyonlar → "İptal Et"
+# (bilgisayarın kendi kaldırma isteği de aynı sonucu verir). Etkinleştirmesi
+# iptal edilmiş ve iptalden sonra bir daha görülmeyen PC'nin kopyası sürüm
+# koşulunda sayılmaz ve listelenmez; çıktıda
+# "İptal edilmiş bilgisayarın kopyası (son 14 gün): N (sayılmaz)" satırında
+# görünür. PC yeniden açılıp etkinleşirse ya da kopyası iptalden sonra yine
+# görülürse kendiliğinden yeniden sayılır. Veritabanı başka bir PC'ye
+# kopyalanmış (klon izi olan) kopya iptalden sonra da sayılır. İptalden önce
+# PC'nin gerçekten kullanılmadığından emin ol: açılış damgası bir kez yazılır,
+# geri alınmaz; sonradan eski sürümle geri dönen PC yayın dışı oturumu sıradan
+# bir uzak yayın gibi görür.
 OffBroadcast__MinClientVersion=
 
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.

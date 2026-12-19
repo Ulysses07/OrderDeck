@@ -9,9 +9,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.Sync;
 
 /// <summary>
 /// <see cref="ReplicaVersions"/>: "bilgisayarı iptal edilmiş kopya" kuralının doğruluk tablosu (InMemory, hızlı). Kopya
-/// ancak parmak izi doluyken, aynı lisansta o parmak iziyle etkin etkinleştirme yokken ve iptal anı son görülmeden önce
-/// değilken dışlanır; her koşulun TEK BAŞINA bozulması kopyayı yeniden saydırır (kapalı-hata). SQL çevirisi ve komutun
-/// çıktısı gerçek SQL Server'da: <c>SalesSyncOffBroadcastRelationalTests</c>.
+/// ancak parmak izi doluyken, klon izi yokken, aynı lisansta o parmak iziyle etkin etkinleştirme yokken ve iptal anı son
+/// görülmeden önce değilken dışlanır; her koşulun TEK BAŞINA bozulması kopyayı yeniden saydırır (kapalı-hata). SQL
+/// çevirisi ve komutun çıktısı gerçek SQL Server'da: <c>SalesSyncOffBroadcastRelationalTests</c>.
 /// </summary>
 public sealed class ReplicaVersionsTests
 {
@@ -26,6 +26,8 @@ public sealed class ReplicaVersionsTests
 
     private static string NewFingerprint() => $"{Guid.NewGuid():N}{Guid.NewGuid():N}";
 
+    /// <summary>Lisansın çalışan başka bir bilgisayarı (farklı parmak iziyle etkin etkinleştirme) hükmü değiştirmez:
+    /// etkin etkinleştirme yalnız kopyanın kendi parmak izinde aranır.</summary>
     [Fact]
     public async Task Iptalden_beri_gorulmeyen_kopya_iptal_edilmis_sayilir()
     {
@@ -35,6 +37,7 @@ public sealed class ReplicaVersionsTests
         var equalReplica = await AddReplicaAsync(equal);
         await AddActivationAsync(after, SeenAt.AddDays(1));
         await AddActivationAsync(equal, SeenAt);
+        await AddActivationAsync(NewFingerprint(), deactivatedAt: null);
 
         var verdict = await VerdictsAsync();
 
@@ -84,6 +87,25 @@ public sealed class ReplicaVersionsTests
         verdict[empty].Should().BeFalse();
     }
 
+    /// <summary>Klon izi (kopya ikinci bir parmak iziyle görülmüş): satırı birden çok makine ilerletir, iptal edilenin
+    /// hangisi olduğu bilinemez. Parmak izinin etkinleştirmesi iptal edilmiş ve kopya o andan beri görülmemiş olsa da
+    /// sayılır; aynı durumdaki klon izsiz kopya sayılmaz.</summary>
+    [Fact]
+    public async Task Klon_izi_olan_kopya_bilgisayari_iptal_edilse_de_sayilir()
+    {
+        var cloned = NewFingerprint();
+        var single = NewFingerprint();
+        var clonedReplica = await AddReplicaAsync(cloned, conflictAt: SeenAt.AddDays(-3));
+        var singleReplica = await AddReplicaAsync(single);
+        await AddActivationAsync(cloned, SeenAt.AddDays(1));
+        await AddActivationAsync(single, SeenAt.AddDays(1));
+
+        var verdict = await VerdictsAsync();
+
+        verdict[clonedReplica].Should().BeFalse("klon izi varsa hangi makinenin iptal edildiği bilinemez");
+        verdict[singleReplica].Should().BeTrue();
+    }
+
     [Fact]
     public async Task Eslesmeyen_ya_da_baska_lisanstaki_iptal_kopyayi_dislamaz()
     {
@@ -126,6 +148,7 @@ public sealed class ReplicaVersionsTests
         await AddActivationAsync(recancelled, SeenAt.AddDays(2));
         await AddActivationAsync(allBefore, SeenAt.AddDays(-5));
         await AddActivationAsync(allBefore, SeenAt.AddDays(-1));
+        await AddActivationAsync(NewFingerprint(), deactivatedAt: null);
 
         var verdict = await VerdictsAsync();
 
@@ -156,15 +179,16 @@ public sealed class ReplicaVersionsTests
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private async Task<Guid> AddReplicaAsync(
-        string? fingerprint, string? version = "0.9.5", DateTimeOffset? lastSeenAt = null, Guid? licenseId = null)
+        string? fingerprint, string? version = "0.9.5", DateTimeOffset? lastSeenAt = null, Guid? licenseId = null,
+        DateTimeOffset? conflictAt = null)
     {
         await using var db = Db();
         var seenAt = lastSeenAt ?? SeenAt;
         var replica = new WpfReplica
         {
             LicenseId = licenseId ?? _license, ReplicaId = Guid.NewGuid(), HardwareFingerprint = fingerprint,
-            ClientVersion = version, Protocol = 2, FeatureLevel = 3, FirstSeenAt = seenAt.AddDays(-30),
-            LastSeenAt = seenAt,
+            HardwareFingerprintConflictAt = conflictAt, ClientVersion = version, Protocol = 2, FeatureLevel = 3,
+            FirstSeenAt = seenAt.AddDays(-30), LastSeenAt = seenAt,
         };
         db.WpfReplicas.Add(replica);
         await db.SaveChangesAsync();

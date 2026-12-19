@@ -21,10 +21,10 @@ namespace OrderDeck.LicenseServer.Tools;
 /// <c>ClientVersion</c>'ı <see cref="ClientVersion.IsAtLeast"/> ile alt sınırı karşılıyor. Sürümü boş ya da
 /// ayrıştırılamayan kopya eski sayılır (kapalı-hata). 14 günden önce görülmüş kopyalar yalnız sayılır, engel değildir:
 /// geç uyanan eski bilgisayar oturumu sıradan bir uzak yayın gibi görür, kalan risk budur ve buradaki sayıyla izlenir.
-/// Bilgisayarı iptal edildiği kesin bilinen kopya da (yönetim panelinde Aktivasyonlar, "İptal Et"; kural
-/// <see cref="ReplicaVersions"/>'ta: aynı parmak iziyle etkin etkinleştirme yok ve kopya iptalden sonra görülmedi)
-/// koşulda sayılmaz. Hüküm her çalıştırmada yeniden hesaplanır: bilgisayar yeniden etkinleşir ya da kopya yeniden
-/// görülürse kendiliğinden yeniden sayılır.</para>
+/// Bilgisayarının etkinleştirmesi iptal edildiği (yönetim paneli ya da bilgisayarın kendi kaldırma isteği) kesin
+/// bilinen kopya da koşulda sayılmaz; kural <see cref="ReplicaVersions"/>'ta: klon izi yok, aynı parmak iziyle etkin
+/// etkinleştirme yok ve kopya iptalden sonra görülmedi. Hüküm her çalıştırmada yeniden hesaplanır: bilgisayar yeniden
+/// etkinleşir ya da kopya yeniden görülürse kendiliğinden yeniden sayılır.</para>
 ///
 /// <para><b>Çıktı.</b> Mod, alt sınır, damga, kapının hâli ("Ürün ekle: açık/kapalı") ve son 14 günde görülmüş,
 /// koşulda sayılan her kopyanın kimliği, sürümü ve hükmü (güncel ya da eski, neden); bilgisayarı iptal edilmiş
@@ -37,8 +37,9 @@ namespace OrderDeck.LicenseServer.Tools;
 /// SalesSyncMode = On</c>. Satır bulunmazsa (değerlendirme ile yazım arasında başka bir yazım damgayı doldurdu ya da mod
 /// kapandı) hiçbir şey yazılmaz, 1 — yeniden çalıştır. Damga zaten doluysa mesaj, hiçbir şey yazılmaz, 0: ikinci
 /// çalıştırma ilk damgayı korur. Kalan dar yarış: kopyaların okunmasından sonra ama yazımdan önce eski sürümle ilk kez
-/// görünen bilgisayar sayılmaz; <c>off-broadcast status</c> onu sonradan gösterir (<c>sales-sync status</c> kopyaların
-/// sürümünü bu alt sınırla karşılaştırmaz).</para>
+/// görünen bilgisayar sayılmaz; iptal edilmiş bilgisayarın aynı aralıkta yeniden etkinleşmesi ya da kopyasının yeniden
+/// görülmesi de aynı dar pencerede kaçar. <c>off-broadcast status</c> onu sonradan gösterir (<c>sales-sync status</c>
+/// kopyaların sürümünü bu alt sınırla karşılaştırmaz).</para>
 /// </summary>
 public static partial class SalesSync
 {
@@ -92,7 +93,7 @@ public static partial class SalesSync
             + (min is null ? "karşılaştırılmadı (alt sınır tanımsız)" : old.ToString()));
         foreach (var r in recent)
             output.WriteLine($"- Kopya {r.ReplicaId}: sürüm={VersionText(r.ClientVersion)}, {r.Verdict}");
-        output.WriteLine($"İptal edilmiş bilgisayarın kopyası: {cancelled} (sayılmaz)");
+        output.WriteLine($"İptal edilmiş bilgisayarın kopyası (son {RecentWindow.Days} gün): {cancelled} (sayılmaz)");
         output.WriteLine($"{RecentWindow.Days} günden eski kopya: {outside} (yalnız sayılır, karşılaştırılmaz)");
 
         if (license.OffBroadcastSalesEnabledAt is { } enabledAt)
