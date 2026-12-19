@@ -1414,6 +1414,9 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         // §5.6-4: devir kilidi süresinde alınamayan kâğıt satırlarının arka planda biten işareti aynı şeride (uyarı,
         // imha listesi, yazılamayan kayıt) — _dispatcher'dan sonra.
         _editor.DeferredPrintSettled += OnPendingCommandsSettled;
+        // M1 (W04/W06): kartın komutla yazdığı satış ve iptal akış olayı üretmez; "Yayın dışı (N)" kartın hangi yoldan
+        // açıldığından bağımsız tazelenir — _dispatcher'dan sonra.
+        _editor.CommandLabelsWritten += OnCommandLabelsWritten;
         // _settingsStore must be assigned BEFORE EnsureChatFlushTimer() because
         // that method calls UpdateChatHealth() synchronously, which reads
         // _settingsStore. Previously a first-chance NRE leaked here (caught by
@@ -2382,10 +2385,13 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     {
         if (IsPrintedTabActive || SelectedQueueItems.Count == 0) return;
 
-        // Kesişim yoksa eskisi gibi onaysız (hızlı akış bozulmasın).
-        var inFlight = CountInFlight(SelectedQueueItems);
+        // Kesişim yoksa eskisi gibi onaysız (hızlı akış bozulmasın). Yayın dışı listesinden alınmış satır iptal edilmez
+        // (m1), onaya ve uçuş uyarısına girmez.
+        var back = OffBroadcastQueuedAmong(SelectedQueueItems.Select(vm => vm.Id));
+        var toCancel = SelectedQueueItems.Where(vm => !back.Contains(vm.Id)).ToList();
+        var inFlight = CountInFlight(toCancel);
         if (inFlight > 0 && !_dialogs.Confirm(
-            $"Seçili {SelectedQueueItems.Count} etiket iptal edilecek." +
+            $"Seçili {toCancel.Count} etiket iptal edilecek." +
             InFlightWarning(inFlight) + "\n\nDevam edilsin mi?",
             "Kuyruktan Çıkar"))
             return;
@@ -2400,11 +2406,20 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
         // R7-04 Soru B: baskı uçuştaysa kağıt-imha uyarısı; bkz. CountInFlight.
         // "Silinecek" değil "iptal edilecek" — F06'dan beri gerçek işlem
-        // soft-cancel, metin işlemi doğru anlatmalı.
-        var msg = $"Kuyruktaki {PrintQueue.Count} etiket iptal edilecek. Emin misin?";
-        var inFlight = CountInFlight(PrintQueue);
-        if (inFlight > 0) msg += InFlightWarning(inFlight);
-        if (!_dialogs.Confirm(msg, "Hepsini Temizle")) return;
+        // soft-cancel, metin işlemi doğru anlatmalı. Yayın dışı listesinden alınmış satır iptal edilmez, listeye döner
+        // (m1): iptal edilecek satır yoksa onay sorulmaz.
+        var back = OffBroadcastQueuedAmong(PrintQueue.Select(i => i.Id));
+        var toCancel = PrintQueue.Where(i => !back.Contains(i.Id)).ToList();
+        if (toCancel.Count > 0)
+        {
+            var msg = back.Count == 0
+                ? $"Kuyruktaki {toCancel.Count} etiket iptal edilecek. Emin misin?"
+                : $"Kuyruktaki {toCancel.Count} etiket iptal edilecek; yayın dışı listesinden alınan {back.Count} etiket "
+                  + "listeye döner. Emin misin?";
+            var inFlight = CountInFlight(toCancel);
+            if (inFlight > 0) msg += InFlightWarning(inFlight);
+            if (!_dialogs.Confirm(msg, "Hepsini Temizle")) return;
+        }
 
         await CancelQueueRowsAsync(PrintQueue.Select(i => i.Id).ToList());
     }
@@ -2414,18 +2429,22 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     /// yönlendiriciden geçer. Mod Off'ta bugünkü <see cref="LabelService.Cancel"/> — eşzamanlı biter, ağ yok. Mod On'da
     /// canlı yayının etiketleri yerelde, devredilmiş kendi yayınının kalıntıları komutla ya da (çevrimdışı, komut ucu
     /// yok) bekleyen komutla; ikisi de kuyruktan çıkar (bekleyen komutun etiketi örtülü). Uygulanamayanlar kuyrukta kalır,
-    /// sebebi satış şeridinde (pop-up yok).
+    /// sebebi satış şeridinde (pop-up yok). Yayın dışı listesinden alınmış satırlar iptal edilmez, yalnız kuyruktan çıkıp
+    /// listeye döner (PM kararı, m1): yayın dışı satışın iptali müşteri kartındadır.
     /// </summary>
     private async Task CancelQueueRowsAsync(System.Collections.Generic.IReadOnlyList<string> ids)
     {
-        var result = await _editor.CancelQueueAsync(ids, CancelReasonCodes.QueueRemoved);
+        var back = OffBroadcastQueuedAmong(ids);
+        ReturnOffBroadcastRows(back);
+        var result = await _editor.CancelQueueAsync(
+            ids.Where(id => !back.Contains(id)).ToList(), CancelReasonCodes.QueueRemoved);
         RemoveQueueRows(result.Applied.Concat(result.PendingLabelIds).ToHashSet(StringComparer.Ordinal));
         // Uygulanamayan satır kuyrukta kalır ama seçimden çıkar (bugünkü gibi seçim boşalır).
         var asked = ids.ToHashSet(StringComparer.Ordinal);
         for (var i = SelectedQueueItems.Count - 1; i >= 0; i--)
             if (asked.Contains(SelectedQueueItems[i].Id)) SelectedQueueItems.RemoveAt(i);
         AfterLabelsCancelled();
-        RefreshOffBroadcastLabels();   // W04: kuyruktan çıkarılan (iptal edilen) yayın dışı satır sayaçtan düşer
+        RefreshOffBroadcastLabels();   // W04: listeye dönen yayın dışı satır açık listede yeniden seçilebilir
         var notes = result.NoticeTexts.ToList();
         if (result.ProblemText is { } problem) notes.Insert(0, problem);
         if (notes.Count > 0) ShowSalesNotice([], notes);
@@ -3168,7 +3187,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             RefreshPrintedLabels();
             AfterLabelsCancelled();
             // W04/W06: kartın yayın dışı satışı ve iptali komut yanıtıyla yerele yazılır; akış turu onları değişmemiş
-            // bulur, SalesChanged yükselmez. "Yayın dışı (N)" burada tazelenir.
+            // bulur, SalesChanged yükselmez. "Yayın dışı (N)" her yazımda CommandLabelsWritten ile (kart hangi yoldan
+            // açılmış olursa olsun), kart kapanınca burada bir kez daha tazelenir.
             RefreshOffBroadcastLabels();
         }
     }
@@ -3294,6 +3314,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
             _salesPull.ModeOffFinished -= OnSalesModeOffFinished;
         }
         _editor.DeferredPrintSettled -= OnPendingCommandsSettled;
+        _editor.CommandLabelsWritten -= OnCommandLabelsWritten;
 
         Banner.Dispose();
         _busSubscription.Dispose();

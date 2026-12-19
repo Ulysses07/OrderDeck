@@ -78,6 +78,20 @@ public sealed class SalesEditRouter : ILabelEditor
     /// <inheritdoc/>
     public event EventHandler<PendingSalesCommandsSettled>? DeferredPrintSettled;
 
+    /// <inheritdoc/>
+    public event EventHandler? CommandLabelsWritten;
+
+    /// <summary>Komut yanıtının satırları yerele yazıldı (<see cref="CommandLabelsWritten"/>). Dinleyicinin hatası
+    /// düzenlemeyi düşürmez.</summary>
+    private void OnCommandLabelsWritten(string kind)
+    {
+        try { CommandLabelsWritten?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Satış düzenlemesi {Kind}: komut yanıtının yerel yazımı arayüze iletilemedi", kind);
+        }
+    }
+
     /// <param name="lastFeedSyncAt">Satış akışının bu süreçte son yetiştiği an (çevrimdışı yeniden baskının notu).</param>
     /// <param name="offBroadcastReady">Sunucu yayın dışı satışı bu lisansta açtı mı (son <c>sales/state</c>'in
     /// <see cref="SalesStateSnapshot.OffBroadcastReady"/>'i); verilmezse kapalı.</param>
@@ -274,6 +288,7 @@ public sealed class SalesEditRouter : ILabelEditor
 
         var server = decisions.Where(d => d.Route == SalesEditRoute.Command).Select(d => d.LabelId).ToList();
         string? unreachable = null;
+        var commandWrote = false;
         foreach (var chunk in server.Chunk(MaxCommandOrders))
         {
             // Sunucunun tek komut tavanı (SalesCommandService.MaxOrders): büyük seçim parça parça, her parça kendi
@@ -286,6 +301,7 @@ public sealed class SalesEditRouter : ILabelEditor
             var outcome = await _commands.SendAsync(prepareCommand(chunk), ct).ConfigureAwait(false);
             _connectivity.Report(outcome.Status);
             result.Changed(outcome.LabelIds);
+            commandWrote |= outcome.LabelIds.Count > 0;
             if (outcome.IsApplied) result.Applied(chunk);
             else
             {
@@ -293,6 +309,8 @@ public sealed class SalesEditRouter : ILabelEditor
                 if (outcome.CanResend) unreachable = outcome.Message ?? SalesCommandMessages.Failed;
             }
         }
+        // Yanıtın satırları (uygulanan ya da retle gelen güncel hâl) yerele yazıldı; akış olayı üretmez.
+        if (commandWrote) OnCommandLabelsWritten(kind);
 
         _log.LogInformation(
             "Satış düzenlemesi {Kind}: {Local} yerel ({Gated} kapılı), {Command} komut, {Blocked} kapalı, "
@@ -1207,8 +1225,8 @@ public sealed class SalesEditRouter : ILabelEditor
     /// çözülene kadar gönderilmez, sonuç o niyeti "Tekrar dene" için döndürür. <paramref name="resend"/> kapıya
     /// uğramadan aynen gider (yerel kip Off'sa istemci istek göndermez). Yanıtın satırları yerele yazılır ama baskı
     /// kuyruğuna girmez: "Basılmamış yayın dışı etiketler" listesinde görünür. Komut yanıtı akış olayı
-    /// (<c>SalesChangesPullService.SalesChanged</c>) üretmez; kart listesini ve "Yayın dışı (N)" sayacını çağıran
-    /// tazeler.
+    /// (<c>SalesChangesPullService.SalesChanged</c>) üretmez; kart listesini çağıran tazeler, "Yayın dışı (N)" sayacı
+    /// <see cref="CommandLabelsWritten"/> ile tazelenir.
     /// </summary>
     public Task<SalesOffBroadcastSaleResult> AddOffBroadcastSaleAsync(
         SalesOffBroadcastSaleRequest request, SalesCommandIntent? resend = null, CancellationToken ct = default)
@@ -1287,6 +1305,7 @@ public sealed class SalesEditRouter : ILabelEditor
         _log.LogInformation(
             "Yayın dışı satış: add-sale {CommandId} uygulandı ({Status}); {Lines} satır, yerelde {Local}",
             intent.CommandId, outcome.ServerStatus, ids.Count, added.Count);
+        OnCommandLabelsWritten("add-sale");
         return new SalesOffBroadcastSaleResult(added, null, null);
     }
 
