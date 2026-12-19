@@ -108,6 +108,28 @@ public class ReturnMessageTests
     }
 
     [Fact]
+    public void OdenmemisIadeVeParaVerilenHasar_AlacaksizTaslakYok()
+    {
+        // Ödenmemiş (uygun tutarı 0) iptalsiz iade ya da parası verilen hasar alacak doğurmaz; parası verilmeyen hasar da
+        // yoksa metin seçilmez: "Bakiyenize 0 ₺ eklendi" gönderilmez.
+        PricedReturnLine[] unpaid =
+        [
+            Line(ReturnKind.Refund, 0m),
+            Line(ReturnKind.Damaged, 0m, refundDamaged: true),
+        ];
+        foreach (var ourFault in new[] { false, true })
+        {
+            foreach (var before in new[] { 0m, 200m, -200m })
+            {
+                foreach (var line in unpaid)
+                    Save([line], ourFault, before).Should().BeNull("{0} hata bizde={1}", line, ourFault);
+
+                Save(unpaid, ourFault, before).Should().BeNull();
+            }
+        }
+    }
+
+    [Fact]
     public void KarisikPaket_BildirilecekSatirlardanTekMetin()
     {
         // İptalli değişim seçimden çıkar: kalan iade için eklenen alacak söylenir, değişim metni seçilmez.
