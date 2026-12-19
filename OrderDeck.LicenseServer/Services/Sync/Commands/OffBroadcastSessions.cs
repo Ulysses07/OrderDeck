@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sales;
 
@@ -26,14 +28,28 @@ public static class OffBroadcastSessions
     /// <summary>
     /// Kapsamın lisansında, kapsamın anının İstanbul günündeki yayın dışı oturumu bulur; yoksa açar ve kapsama ekler
     /// (<see cref="SalesCommandScope.AddSession"/>). Kaydetmez: servis komutun yazımlarıyla birlikte kaydeder.
+    ///
+    /// <para><b>Mod</b> (F1, plan 2026-12-18 D07): girişin kapısı modu işlemden önce okur ve kilidi bırakır; gün
+    /// kilidinde bekleyen satış <c>sales-sync disable</c>'ın Off yazımından sonra commit olabilir, disable'ın yeniden
+    /// sayımı RCSI'da uçuştaki satışı göremez. Bu yüzden gün kilidinden sonra, hiçbir şey yazmadan, lisansın modu
+    /// <c>REPEATABLEREAD</c> ile okunur ve paylaşımlı kilit işlemin sonuna kadar tutulur: Off ise 409 <c>mode-off</c>;
+    /// On ise disable'ın mod yazımı bu satışın commit'ini bekler ve yeniden sayımı onu görür.</para>
     /// </summary>
-    /// <exception cref="SalesCommandRejection">Gün kilidi zaman aşımı: 409 <c>stale</c>.</exception>
+    /// <exception cref="SalesCommandRejection">Gün kilidi zaman aşımı: 409 <c>stale</c>; mod Off: 409
+    /// <c>mode-off</c>.</exception>
     public static async Task<StreamSession> GetOrCreateAsync(SalesCommandScope scope, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(scope);
         var now = scope.Now;
         var day = OffBroadcastCalendar.DayOf(now);
         await scope.AcquireLockAsync(SalesCommandLock.OffBroadcastResource(scope.LicenseId, day), ct);
+
+        var licenseId = scope.LicenseId;
+        var mode = await scope.Db.Licenses.WithRepeatableRead().AsNoTracking()
+            .Where(l => l.Id == licenseId)
+            .Select(l => l.SalesSyncMode)
+            .SingleAsync(ct);
+        if (mode != SalesSyncMode.On) throw SalesCommandRejection.ModeOff();
 
         if (await scope.FindOffBroadcastSessionAsync(day, ct) is { } existing) return existing;
 

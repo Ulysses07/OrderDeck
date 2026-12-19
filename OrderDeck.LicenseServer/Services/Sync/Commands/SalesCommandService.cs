@@ -760,9 +760,12 @@ public sealed class SalesCommandService
     private static SalesCommandFailed UnknownKind() =>
         Fail(StatusCodes.Status400BadRequest, CodeUnknownKind, "Bu sunucu bu komut türünü tanımıyor.");
 
+    /// <summary>409 <c>mode-off</c>'un metni: girişin retinde ve işlemin içindeki kilitli okumanın retinde
+    /// (<see cref="SalesCommandRejection.ModeOff"/>) aynı.</summary>
+    internal const string ModeOffDetail = "Satış senkronu bu lisansta kapalı; değişiklik yerel yoldan yapılır.";
+
     private static SalesCommandFailed ModeOff() =>
-        Fail(StatusCodes.Status409Conflict, CodeModeOff,
-            "Satış senkronu bu lisansta kapalı; değişiklik yerel yoldan yapılır.");
+        Fail(StatusCodes.Status409Conflict, CodeModeOff, ModeOffDetail);
 
     private static SalesCommandFailed ClientUpdateRequired() =>
         Fail(StatusCodes.Status409Conflict, CodeClientUpdateRequired, ClientUpdateRequiredDetail);
