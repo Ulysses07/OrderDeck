@@ -193,6 +193,12 @@ SalesSync__ForceEndSilenceMinutes=15
 # bir kez yazılır, silinmez: `sales-sync disable` ve yeniden `enable`'dan sonra
 # kapı hemen açık döner, sürümler yeniden denetlenmez; "Ürün ekle"yi yeniden
 # kullanmadan önce `sales-sync off-broadcast status --license <id>` koş.
+# Artık kullanılmayan bir PC'nin eski sürümlü kopyası açılışı bekletiyorsa:
+# Admin → lisans → Aktivasyonlar → "İptal Et". İptalden sonra bir daha
+# görülmeyen kopya sürüm koşulunda sayılmaz ve listelenmez; çıktıda
+# "İptal edilmiş bilgisayarın kopyası: N (sayılmaz)" satırında görünür.
+# PC yeniden açılıp etkinleşirse ya da kopyası iptalden sonra yine görülürse
+# kendiliğinden yeniden sayılır.
 OffBroadcast__MinClientVersion=
 
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
