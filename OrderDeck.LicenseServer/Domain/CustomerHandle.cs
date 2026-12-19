@@ -1,0 +1,71 @@
+namespace OrderDeck.LicenseServer.Domain;
+
+/// <summary>
+/// Müşterinin İNSANA gösterilen tanıtıcısı (handle) — tek tanım. YouTube müşterisinin kalıcı kimliği kanal kimliğidir
+/// (<c>Username = "UC…"</c>, 24 karakter); okunabilir ad (<c>@handle</c>) <c>DisplayName</c>'de durur. Kanal kimliği saklanır
+/// ve kimlik olarak kullanılmaya devam eder (eşleştirme anahtarı, tekil indeks, senkron protokolü); sahibe ise her yerde
+/// handle gösterilir. Masaüstü ve panel aynı kuralı uygular (ortak sözleşme 2026-12-19): üç kod tabanında aynı dört basamak.
+///
+/// <para><b>Yalnız gösterim.</b> Çıktı hiçbir zaman kimlik değildir: arama anahtarı, sıra anahtarı ya da bir sonraki isteğin
+/// parametresi olarak <see cref="WpfCustomerProjection.Username"/> / <see cref="WpfCustomerProjection.IdentityKey"/> kullanılır.
+/// Sorgu içinde çağrılmaz (EF çeviremez): satırlar okunduktan sonra bellekte uygulanır.</para>
+///
+/// <para><b>Silinmiş müşteri.</b> Kullanıcı adı gösterilmeyen satırda (KVKK silmesi: "(silinmiş müşteri)" ya da null) kural
+/// çağrılmaz; o davranış çağıranındır ve değişmez.</para>
+/// </summary>
+public static class CustomerHandle
+{
+    /// <summary>Kanal kimliğinin uzunluğu: <c>UC</c> + 22 karakter.</summary>
+    public const int ChannelIdLength = 24;
+
+    /// <summary>Kanal kimliğinin okunabilir adı yokken basılan etiketin öneki: ardından kimliğin son
+    /// <see cref="FallbackTailLength"/> karakteri gelir (<c>YouTube …a1B2</c>).</summary>
+    public const string FallbackPrefix = "YouTube …";
+
+    /// <summary>Okunabilir adı olmayan kanal kimliğinden etikete giren son karakter sayısı.</summary>
+    public const int FallbackTailLength = 4;
+
+    /// <summary>
+    /// Kullanıcı adı bir YouTube kanal kimliği mi: <c>^UC[A-Za-z0-9_-]{22}$</c> kalıbına birebir uyuyor (kırpılmaz, büyük-küçük
+    /// harf duyarlı) VE platform <c>youtube</c> (kırpılmış, harf duyarsız) ya da bilinmiyor (null, boş, yalnız boşluk).
+    /// Başka platformun <c>UC…</c> biçimli kullanıcı adı kanal kimliği sayılmaz: orada kullanıcı adı zaten okunabilir addır.
+    /// </summary>
+    public static bool IsYouTubeChannelId(string? platform, string? username)
+    {
+        if (username is null || username.Length != ChannelIdLength) return false;
+        if (username[0] != 'U' || username[1] != 'C') return false;
+        for (var i = 2; i < username.Length; i++)
+        {
+            var c = username[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-')) return false;
+        }
+        var trimmed = platform?.Trim();
+        return string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "youtube", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Gösterilecek tanıtıcı, dört basamak:
+    /// <list type="number">
+    ///   <item>Kullanıcı adı kanal kimliği değilse (<see cref="IsYouTubeChannelId"/>) kullanıcı adı aynen: öbür platformlar ve
+    ///   kanal kimliğiyle kayıtlı olmayan YouTube satırları (orada kullanıcı adı zaten handle'dır, görünen ad Ad Soyad
+    ///   olabilir).</item>
+    ///   <item>Kanal kimliğiyse ve görünen ad boş değilse (yalnız boşluk boş sayılır) görünen ad aynen: başındaki <c>@</c>
+    ///   korunur, eklenmez, silinmez.</item>
+    ///   <item>Görünen ad boşsa ve Ad Soyad biliniyorsa Ad Soyad.</item>
+    ///   <item>Hiçbiri yoksa <c>YouTube …XXXX</c> (kanal kimliğinin son dört karakteri). Kanal kimliğinin tamamı hiçbir zaman
+    ///   ana metin olarak basılmaz.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="platform">Müşterinin platformu; bilinmiyorsa null (kalıba uyan kullanıcı adı yine kanal kimliği sayılır).</param>
+    /// <param name="username">Saklanan kullanıcı adı (kimlik). Null olamaz: silinmiş müşteride kural çağrılmaz.</param>
+    /// <param name="displayName">Platform takma adı (sohbetteki ad).</param>
+    /// <param name="fullName">Ad Soyad; çağıranın elinde yoksa (ör. sipariş satırı) verilmez.</param>
+    public static string For(string? platform, string username, string? displayName, string? fullName = null)
+    {
+        ArgumentNullException.ThrowIfNull(username);
+        if (!IsYouTubeChannelId(platform, username)) return username;
+        if (!string.IsNullOrWhiteSpace(displayName)) return displayName;
+        if (!string.IsNullOrWhiteSpace(fullName)) return fullName;
+        return FallbackPrefix + username[^FallbackTailLength..];
+    }
+}
