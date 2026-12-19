@@ -225,12 +225,22 @@ public sealed class LabelRepository
     /// </param>
     public void MarkCancelled(IEnumerable<string> ids, long cancelledAt, string reason, DbWrite? write = null)
     {
-        // State değişikliği → SyncedAt NULL. CancelledAt stok-ilgili olduğu için
-        // StockSyncedAt de düşüyor.
-        _factory.Execute(write,
+        // Unix saniyesi sevkle aynı olabilir. Sırayı yerel iptal işleminin içinde, etiket başına
+        // kaydet. İşaret yalnız onaya kadar gerekir ve sunucuya gönderilmez.
+        using var own = write is null ? DbWrite.Begin(_factory) : null;
+        var batch = write ?? own!;
+        var rows = ids.ToArray();
+        _factory.Execute(batch, """
+            INSERT OR REPLACE INTO Settings (Key, Value)
+            SELECT 'cancel-shipment:' || l.Id, s.Id || CASE WHEN s.Status = 'Shipped' THEN ':after' ELSE ':before' END
+            FROM Label l JOIN Shipment s ON s.Id = l.ShipmentId
+            WHERE l.Id IN @rows AND l.CancelledAt IS NULL
+            """, new { rows });
+        _factory.Execute(batch,
             "UPDATE Label SET CancelledAt=@cancelledAt, CancelReason=@reason, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
           + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
-            new { cancelledAt, reason, ids = ids.ToArray() });
+            new { cancelledAt, reason, ids = rows });
+        own?.Commit();
     }
 
     /// <param name="write"><inheritdoc cref="MarkCancelled" path="/param[@name='write']"/></param>
@@ -487,8 +497,7 @@ public sealed class LabelRepository
     /// değişikliği (ör. iptal) sessizce ezerdi.</summary>
     public void MarkSynced(string id, long syncedAt, long revision, Guid licenseId)
     {
-        using var conn = _factory.Open();
-        conn.Execute(MarkSyncedSql, new { id, syncedAt, revision, licenseId = licenseId.ToString("N") });
+        MarkSyncedBatch([new LabelPushAck(id, revision, null)], syncedAt, licenseId);
     }
 
     /// <summary>Gönderim kuyruğu boş mu — kısmi <c>IX_Label_SyncedAt</c> dizininden tek satır okur. Gönderim
@@ -524,13 +533,13 @@ public sealed class LabelRepository
                          Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
                          IsTentativeBackup, ProductId, ProductVariantId, ParentLabelId, ShipmentId,
                          PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision
-                  FROM Label
+                  FROM Label l
                   WHERE SyncedAt IS NULL
                     AND NOT EXISTS (
                         SELECT 1 FROM Shipment s
-                        WHERE Label.CancelledAt IS NOT NULL AND s.Id = Label.ShipmentId
+                        WHERE l.CancelledAt IS NOT NULL AND s.Id = l.ShipmentId
                           AND s.Status = 'Shipped' AND s.SyncedAt IS NULL
-                          AND (s.ShippedAt IS NULL OR s.ShippedAt <= Label.CancelledAt))
+                          AND NOT (" + CancelledBeforeShipmentSql + @"))
                   ORDER BY AddedAt
                   LIMIT @limit",
                 new { limit })
@@ -580,12 +589,28 @@ public sealed class LabelRepository
     private static int WriteAcks(IDbConnection conn, IDbTransaction tx, IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
         var marked = conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt, licenseId), tx);
+        if (marked > 0) ClearAcknowledgedCancellationOrder(conn, tx, acks.Select(a => a.Id).ToArray());
         var versioned = acks.Where(a => a.ServerVersion is not null)
             .Select(a => (object)new { id = a.Id, serverVersion = a.ServerVersion })
             .ToArray();
         if (versioned.Length > 0) conn.Execute(AppliedVersionSql, versioned, tx);
         return marked;
     }
+
+    // l = etiket, s = sevk. Eski sürümden kalan kuyrukta işaret yoksa bilinen zaman sırasını kullan.
+    internal const string CancelledBeforeShipmentSql = """
+        CASE (SELECT Value FROM Settings WHERE Key = 'cancel-shipment:' || l.Id)
+            WHEN s.Id || ':before' THEN 1
+            WHEN s.Id || ':after' THEN 0
+            ELSE s.ShippedAt IS NOT NULL AND l.CancelledAt < s.ShippedAt
+        END
+        """;
+
+    internal static void ClearAcknowledgedCancellationOrder(IDbConnection conn, IDbTransaction tx, string[] ids) =>
+        conn.Execute("""
+            DELETE FROM Settings WHERE Key IN
+                (SELECT 'cancel-shipment:' || Id FROM Label WHERE Id IN @ids AND SyncedAt IS NOT NULL)
+            """, new { ids }, tx);
 
     // SQLite SET ifadelerinin hepsi eski satırı okur. İki alanı da ilk stok
     // onayında, doğrudan bu isteğin yanıt anı ve lisansıyla doldur.

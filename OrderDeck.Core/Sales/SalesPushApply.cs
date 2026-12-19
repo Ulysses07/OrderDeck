@@ -267,6 +267,7 @@ public sealed class SalesPushApply
             }, tx);
         if (written != 1)
             throw new InvalidOperationException("Etiket aynı işlemde okunduğu hâlde bulunamadı; yanıt uygulanmadı.");
+        LabelRepository.ClearAcknowledgedCancellationOrder(conn, tx, [id]);
     }
 
     /// <summary>Etiketin dosyadaki payının farkı: önceki dosyadan önceki pay düşülür, sonraki dosyaya sonraki pay

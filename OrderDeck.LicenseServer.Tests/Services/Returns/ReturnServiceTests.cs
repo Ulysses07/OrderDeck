@@ -133,6 +133,13 @@ public sealed class ReturnServiceTests : IAsyncLifetime
     public async Task KayitOncesiOdemeGeriAlindi_PaketGeriAlinir()
     {
         var s = await SeedAsync(SalesSyncMode.Off);
+        var (order, payment) = await PaidSaleAsync(s);
+        _factory.Hook.Once(() => RevokeAsync(s, payment));
+        await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+    }
+
+    private static async Task<(Order Order, Guid Payment)> PaidSaleAsync(Setup s)
+    {
         var at = Kit.StartedAt.AddHours(1);
         var order = await SaleAsync(s, o => o.ShipmentSetAt = at);
         var payment = Guid.NewGuid();
@@ -156,14 +163,97 @@ public sealed class ReturnServiceTests : IAsyncLifetime
             });
             return Task.CompletedTask;
         });
-        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        return (order, payment);
+    }
+
+    private static Task RevokeAsync(Setup s, Guid payment) => s.Kit.WithDbAsync(async db =>
+    {
+        var row = await db.Payments.SingleAsync(p => p.Id == payment);
+        row.Status = PaymentStatus.Pending;
+        row.ApprovedAt = null;
+        row.ApprovalSource = null;
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HavuzKapali_AlacaksizDegisimdeBakiyeDegisirsePaketGeriAlinir(bool existing)
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var (order, payment) = await PaidSaleAsync(s);
+        await RevokeAsync(s, payment);
+        Task IncreaseAsync(decimal amount) => s.Kit.WithDbAsync(async db =>
         {
-            var row = await db.Payments.SingleAsync(p => p.Id == payment);
-            row.Status = PaymentStatus.Pending;
-            row.ApprovedAt = null;
-            row.ApprovalSource = null;
-        }));
-        await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+            var row = await db.CustomerBalances.SingleOrDefaultAsync(b => b.WpfCustomerId == s.Customer);
+            if (row is null)
+            {
+                row = new CustomerBalance { Id = Guid.NewGuid(), LicenseId = s.Kit.LicenseId, WpfCustomerId = s.Customer };
+                db.CustomerBalances.Add(row);
+            }
+            row.Balance += amount;
+            row.UpdatedAt = DateTimeOffset.UtcNow;
+        });
+        if (existing) await IncreaseAsync(200m);
+        var before = await SnapshotAsync(s);
+        _factory.Hook.Once(() => IncreaseAsync(100m));
+        var request = Request(s, Line(order, ReturnKind.Exchange, target: s.Target));
+        var act = () => SaveAsync(s, request);
+        (await act.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+        (await SnapshotAsync(s)).Should().BeEquivalentTo(before with { Balances = [existing ? 300m : 100m] });
+
+        var retried = await SaveAsync(s, request);
+        retried.Totals.Credit.Should().Be(0m);
+        retried.Message.Should().Be(ReturnMessage.ExchangeBody.Replace("{{1}}", existing ? "300" : "100"));
+    }
+
+    [Fact]
+    public async Task AyniHavuz_IkinciIadeIlkYazimdanOnceSiralanir()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var other = Guid.NewGuid();
+        await s.Kit.SeedProjectionAsync(other);
+        var (product, variant) = await s.Kit.SeedVariantAsync();
+        var file = await s.Kit.SeedShipmentAsync(other.ToString("N"), ShipmentStatus.Shipped, Price, false);
+        var second = s with { Customer = other, Shipment = file.Id, Product = product, Source = variant };
+        var firstRequest = Request(s, Line(await SaleAsync(s), ReturnKind.Exchange, target: s.Target));
+        var secondRequest = Request(second, Line(await SaleAsync(second), ReturnKind.Refund));
+        await s.Kit.WithDbAsync(async db =>
+        {
+            var group = Guid.NewGuid().ToString("N");
+            (await db.Licenses.SingleAsync(l => l.Id == s.Kit.LicenseId)).PersonBalancePoolSince = Kit.StartedAt;
+            foreach (var row in await db.WpfCustomerProjections.Where(p => p.Id == s.Customer || p.Id == other).ToListAsync())
+            {
+                row.GroupId = group;
+                db.CustomerBalances.Add(new CustomerBalance
+                {
+                    Id = Guid.NewGuid(), LicenseId = s.Kit.LicenseId, WpfCustomerId = row.Id,
+                    Balance = 200m, UpdatedAt = Kit.StartedAt,
+                });
+            }
+        });
+
+        // RCSI'da ilk iade kayda geldiğinde ikinci bağlantı henüz kendi bakiyesine yazamamalı.
+        _factory.Hook.Once(async () =>
+        {
+            var attempt = () => SaveAsync(second, secondRequest);
+            (await attempt.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+        });
+        (await SaveAsync(s, firstRequest)).Message.Should().Be(ReturnMessage.ExchangeBody.Replace("{{1}}", "1250"));
+        (await SaveAsync(second, secondRequest)).Totals.Credit.Should().Be(850m);
+        var final = await SnapshotAsync(s);
+        final.Balances.Should().Equal(1050m, 1050m);
+        final.Batches.Should().Be(2);
+        final.Transactions.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task KayitSonrasiKilitlenme_409BayatVeTamGeriAlma()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var request = Request(s, Line(await SaleAsync(s), ReturnKind.Exchange, target: s.Target));
+        _factory.Faults.Save.Deadlock = true;
+        await RefusedAsync(s, request, ReturnService.CodeStale);
+        (await SaveAsync(s, request)).Totals.Credit.Should().Be(850m);
     }
 
     [Fact]
@@ -943,6 +1033,7 @@ public sealed class ReturnServiceTests : IAsyncLifetime
     private sealed class SaveFault : SaveChangesInterceptor
     {
         private int _armed;
+        public bool Deadlock { get; set; }
 
         public bool Armed
         {
@@ -953,6 +1044,12 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         public override ValueTask<int> SavedChangesAsync(
             SaveChangesCompletedEventData eventData, int result, CancellationToken ct = default)
         {
+            if (Deadlock)
+            {
+                Deadlock = false;
+                throw new InvalidOperationException("Geçici hata",
+                    new DbUpdateException("Kayıt", SqlExceptionFactory.Create(1205, "Kilitlenme")));
+            }
             if (Interlocked.Exchange(ref _armed, 0) == 1)
                 throw new InvalidOperationException("Test: son yazımdan sonra, commit'ten önce hata.");
             return ValueTask.FromResult(result);

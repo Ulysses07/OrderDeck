@@ -126,9 +126,9 @@ public sealed class ReturnService
             _db.ChangeTracker.Clear();
             throw new ReturnConflictException(rejection.Code, rejection.Message);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException || PersonBalance.IsDeadlock(ex))
         {
-            // Siparişin koşullu güncellemesi ya da bakiye jetonu kaybetti: paketin tamamı geri alınır.
+            // Koşullu güncelleme çatışmasında ve SQL kilitlenmesinde tüm paket baştan kurulmalı.
             _db.ChangeTracker.Clear();
             throw new ReturnConflictException(CodeStale, "Satırlar bu arada değişti; listeyi yenileyip yeniden deneyin.");
         }

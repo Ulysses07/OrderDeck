@@ -76,8 +76,13 @@ public static class StockCancellationPolicy
     internal static async Task<IReadOnlyList<Order>> ApplyAsync(
         LicenseDbContext db, Guid licenseId, IReadOnlyCollection<Evidence> accepted, CancellationToken ct)
     {
-        // İptalsiz ve kararsız satırlarda yapılacak bir şey yok: olağan satış trafiği lisansı okumaz.
-        if (accepted.All(e => e.Order.CancelledAt is null && e.Order.StockCancellation is null)) return [];
+        // Yalnız v2 eşitlemesinde kabul edilen bağ birimini denetle. Sevk komutu türetilmiş
+        // dosyadaki iptalli bağı kendisi çözer ve aynı işlemde dosyayı Shipped yapar.
+        static Guid? ReplacedByPush(Evidence e) =>
+            e.LinkKnown && e.PreviousLink != e.Order.ShipmentId ? e.PreviousLink : null;
+
+        if (accepted.All(e => e.Order.CancelledAt is null && e.Order.StockCancellation is null && ReplacedByPush(e) is null))
+            return [];
         var enabledAt = await db.Licenses.AsNoTracking()
             .Where(l => l.Id == licenseId)
             .Select(l => l.StockCancellationEnabledAt)
@@ -87,7 +92,7 @@ public static class StockCancellationPolicy
         var rows = accepted.Where(e => e.Order.LicenseId == licenseId).DistinctBy(e => e.Order.Id).ToList();
         var deciding = rows
             .Where(e => e.Order.CancelledAt is not null && (!e.WasCancelled || IsAwaiting(e.Order.StockCancellation))
-                || e.Order.StockCancellation == StockCancellation.AfterShipment && e.PreviousLink != e.Order.ShipmentId)
+                || ReplacedByPush(e) is not null)
             .ToList();
         var links = deciding
             .SelectMany(e => new[] { e.Order.ShipmentId, e.PreviousLink })
@@ -96,15 +101,23 @@ public static class StockCancellationPolicy
             .ToList();
         if (deciding.Count > 0)
             await LockCustomersAsync(db, licenseId, deciding.Select(e => e.Order.CustomerId), links, ct);
+        // Normal benimseme SyncVersion artırmaz. İlk okumayla müşteri kilidi arasında dolan
+        // kaynağı izlemesiz oku. İzlenen siparişin diğer, henüz yazılmamış birimlerine dokunma.
+        var unknown = deciding.Where(e => !e.LinkKnown && e.Order.CancelledAt is not null
+                && e.Order.ShipmentId is null && e.Order.OriginReplicaId is null)
+            .Select(e => e.Order.Id).ToList();
+        var adopted = unknown.Count == 0 ? new HashSet<Guid>() : await db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && unknown.Contains(o.Id) && o.OriginReplicaId != null)
+            .Select(o => o.Id).ToHashSetAsync(ct);
         var statuses = await StatusesAsync(db, licenseId, links.Cast<Guid?>(), ct);
 
         var changed = new List<Order>();
-        foreach (var (order, wasCancelled, previousLink, linkKnown) in rows)
+        foreach (var evidence in rows)
         {
+            var order = evidence.Order;
             ShipmentStatus? status = null;
-            // Aynı istekte gelen çelişkili bağ ilk iptalde, tekrarda veya geri almada sevk kanıtını silemez.
-            if ((!wasCancelled && order.CancelledAt is not null || order.StockCancellation == StockCancellation.AfterShipment)
-                && previousLink is { } previous
+            // Geri alma tekrarlanırsa iptal kararı artık boştur. Sevk kanıtı yine korunur.
+            if (ReplacedByPush(evidence) is { } previous
                 && statuses.TryGetValue(previous, out var before) && before == ShipmentStatus.Shipped)
             {
                 // İptal, tekrar gönderimi veya geri alma fiziksel iadenin bağını silemez.
@@ -114,7 +127,7 @@ public static class StockCancellationPolicy
             else if (order.ShipmentId is { } link && statuses.TryGetValue(link, out var linked))
                 status = linked;
 
-            var decision = Decide(order, wasCancelled, linkKnown, status);
+            var decision = Decide(order, evidence.WasCancelled, evidence.LinkKnown || adopted.Contains(order.Id), status);
             if (decision == order.StockCancellation) continue;
             order.StockCancellation = decision;
             changed.Add(order);

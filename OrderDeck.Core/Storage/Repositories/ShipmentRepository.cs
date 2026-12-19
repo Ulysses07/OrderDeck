@@ -158,9 +158,12 @@ public sealed class ShipmentRepository
             @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
               FROM Shipment s
               WHERE SyncedAt IS NULL
+                AND (s.Status <> 'Shipped' OR NOT EXISTS (
+                    SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
+                      AND l.CancelledAt IS NOT NULL AND (" + LabelRepository.CancelledBeforeShipmentSql + @")))
                 AND (@beforeCancellation = 0 OR (s.Status = 'Shipped' AND EXISTS (
                     SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
-                      AND l.CancelledAt IS NOT NULL AND (s.ShippedAt IS NULL OR s.ShippedAt <= l.CancelledAt))))
+                      AND l.CancelledAt IS NOT NULL)))
               ORDER BY CreatedAt
               LIMIT @limit",
             new { limit, beforeCancellation }).ToList();

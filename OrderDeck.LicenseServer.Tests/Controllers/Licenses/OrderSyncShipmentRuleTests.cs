@@ -1,6 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
@@ -9,6 +12,7 @@ using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.Shared.Sales;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
+using SyncController = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController;
 using Item = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.Item;
 using V1Row = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncedOrderDto;
 using V2Result = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.V2Result;
@@ -32,6 +36,42 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
     // ── K4, mod Off ───────────────────────────────────────────────────────────
 
     [Fact]
+    public async Task V1Iptal_IzlenenKaynakEskiyseBenimsenmisSiparisBeklemez()
+    {
+        var (_, licenseId) = await SetupAsync(SalesSyncMode.Off);
+        var order = await SeedOrderAsync(licenseId);
+        using var pending = _factory.Services.CreateScope();
+        var db = pending.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var current = await db.Orders.SingleAsync(o => o.Id == order.Id);
+        current.OriginReplicaId.Should().BeNull();
+
+        using var other = _factory.Services.CreateScope();
+        var adopted = other.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var license = await adopted.Licenses.SingleAsync(l => l.Id == licenseId);
+        license.StockCancellationEnabledAt = AddedAt;
+        (await adopted.Orders.SingleAsync(o => o.Id == order.Id)).OriginReplicaId = Guid.NewGuid();
+        await adopted.SaveChangesAsync();
+
+        // Denetleyici ilk okumasında aynı bağlamın önceden izlediği satırı görür.
+        var controller = ActivatorUtilities.CreateInstance<SyncController>(pending.ServiceProvider);
+        var http = new DefaultHttpContext
+        {
+            RequestServices = pending.ServiceProvider,
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, license.CustomerId.ToString())])),
+        };
+        http.Request.Headers.UserAgent = SalesCommandTestKit.WpfUserAgent;
+        controller.ControllerContext = new ControllerContext { HttpContext = http };
+        var cancel = new SyncController.SyncOrderItem(order.Id, order.SessionId, order.CustomerId, order.Platform,
+            order.Username, order.DisplayName, order.MessageText, order.Code, order.Price, order.AddedAt, order.PrintedAt,
+            AddedAt.AddHours(1), "customer", false, false, false);
+        (await controller.SyncOrders(licenseId, new([cancel], CatalogAware: true), default))
+            .Should().BeOfType<OkObjectResult>();
+        var saved = await OrderAsync(order.Id);
+        saved.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        saved.OriginReplicaId.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task IptalleGelenBosBag_ShippedKorunur_YalnizKargoReddedilir()
     {
         var (client, licenseId) = await SetupAsync(SalesSyncMode.Off);
@@ -43,7 +83,8 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
         await db.SaveChangesAsync();
         client.DefaultRequestHeaders.UserAgent.ParseAdd(SalesCommandTestKit.WpfUserAgent);
         var replicaId = Guid.NewGuid();
-        foreach (var cancel in new[] { true, true, false, true })
+        Item? undo = null;
+        foreach (var cancel in new[] { true, true, false, false, true })
         {
             var current = await OrderAsync(order.Id);
             var item = ItemOf(current) with
@@ -51,6 +92,8 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
                 ShipmentId = null, CancelledAt = cancel ? AddedAt.AddHours(1) : null,
                 CancelReason = cancel ? "customer" : null,
             };
+            // İlk geri alma yanıtı kayboldu. Aynı gövdeyi ve aynı BaseVersion değerini yeniden yolla.
+            if (!cancel) item = undo ??= item;
             using var response = await client.PostAsJsonAsync(Url(licenseId),
                 new { orders = new[] { item }, catalogAware = true, format = 2, replicaId, protocol = 2, seenMode = 0 });
             response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());

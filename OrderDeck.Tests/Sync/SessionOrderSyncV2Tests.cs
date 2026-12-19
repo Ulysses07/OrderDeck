@@ -107,6 +107,40 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
 
     // ── gövde ──────────────────────────────────────────────────────────────
 
+    [Theory]
+    [InlineData(130, 150)]
+    [InlineData(140, 140)]
+    public async Task AyniDosya_OnceIptalSonraSevkSonraIptal(long firstAt, long lastAt)
+    {
+        var shipment = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 200m, SyncedAt: 120));
+        var first = AddLabel();
+        var last = AddLabel();
+        Sql("UPDATE Label SET ShipmentId = @shipment WHERE Id IN (@first, @last)", new { shipment, first, last });
+        await _svc.SyncOnceAsync();
+
+        _labels.MarkCancelled([first], firstAt, "customer");
+        shipments.Update(shipments.GetById(shipment)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        _labels.MarkCancelled([last], lastAt, "customer");
+
+        // Önceki satışın geç gelen yanıtı yeni iptalin sırasını silemez.
+        _labels.MarkSynced(first, 145, Local(first).Revision - 1, Guid.NewGuid());
+        new LabelRepository(_db).GetUnsyncedForPush(10).Select(l => l.Id).Should().Equal(first);
+        new ShipmentRepository(_db).GetUnsynced().Should().BeEmpty("ilk iptal onaylanmadan kargo gitmez");
+        shipments.GetUnsynced(beforeCancellation: true).Should().BeEmpty();
+        await _svc.SyncOnceAsync();
+        Local(first).SyncedAt.Should().NotBeNull();
+        Local(last).SyncedAt.Should().BeNull();
+        var file = shipments.GetUnsynced().Should().ContainSingle().Which;
+        shipments.MarkSynced(shipment, 160, file.Revision);
+        await _svc.SyncOnceAsync();
+        Local(last).SyncedAt.Should().NotBeNull();
+        using var db = _db.Open();
+        db.ExecuteScalar<int>("SELECT COUNT(*) FROM Settings WHERE Key LIKE 'cancel-shipment:%'")
+            .Should().Be(0, "onaylanan iptal işaretleri silinir");
+    }
+
     [Fact]
     public async Task OnceSevkSonraIptal_SevkOnaylanmadanIptalGitmez()
     {

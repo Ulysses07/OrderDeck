@@ -12,7 +12,9 @@ using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Bank.Shipping;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.Controllers.Panel;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -575,6 +577,15 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
             var stepId = await CardAsync(kit, await RunnerSeed.PaymentAsync(kit, 280m), customer);
             var step = await RunnerSeed.LoadStepAsync(kit, stepId);
             await OkAsync(await DecideAsync(kit, stepId, Body("normal", step.Version, orders: orders.Take(selected))));
+            var ids = orders.Take(selected).Select(o => o.Id).ToArray();
+            var paid = await kit.ReadDbAsync(async db =>
+            {
+                var bound = await db.Orders.AsNoTracking().Where(o => ids.Contains(o.Id)).ToListAsync();
+                var evidence = new ReturnPaymentEvidence(db, new CustomerIdResolver(db));
+                return await evidence.ReadAsync(kit.LicenseId, bound, default);
+            });
+            paid.Should().HaveCount(selected);
+            paid.Values.Should().OnlyContain(p => p.EligibleAmount == (selected == 2 ? 100m : 0m));
             return DetailsOf((await DecidedAsync(kit, stepId)).Single());
         }
 

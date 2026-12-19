@@ -95,12 +95,7 @@ public sealed class SalesOpeningFlush : ISalesOpeningFlush
         backlog = Backlog(licenseKey, ceiling, ct);
         if (backlog.Customers > 0) return SalesOpeningFlushResult.Blocked(CustomersQueue, backlog.Customers);
 
-        await DrainAsync(_shipments.PushBeforeCancellationsAsync, ct).ConfigureAwait(false);
-        await DrainAsync(async t =>
-        {
-            var r = await _sales.SyncOnceAsync(t).ConfigureAwait(false);
-            return r.SessionsPushed + r.OrdersPushed;
-        }, ct).ConfigureAwait(false);
+        await SyncFlushService.DrainSalesAsync(_sales, _shipments)(ct).ConfigureAwait(false);
         backlog = Backlog(licenseKey, ceiling, ct);
         if (backlog.EndedSessions + backlog.EndedSessionLabels > 0)
             return SalesOpeningFlushResult.Blocked(SalesQueue, backlog.EndedSessions + backlog.EndedSessionLabels);

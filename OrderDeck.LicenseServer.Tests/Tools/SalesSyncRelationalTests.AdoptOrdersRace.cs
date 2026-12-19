@@ -25,6 +25,39 @@ namespace OrderDeck.LicenseServer.Tests.Tools;
 public sealed partial class SalesSyncRelationalTests
 {
     [Fact]
+    public async Task V1Iptal_IlkOkumadanSonraBenimseme_KaynakYenidenOkunur()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        var replica = kit.OwnerReplicaId;
+        await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddMinutes(-5));
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.WpfReplicas.SingleAsync(r => r.LicenseId == kit.LicenseId && r.ReplicaId == replica))
+                .BackfillCompletedAt = DateTimeOffset.UtcNow.AddDays(-1);
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt =
+                DateTimeOffset.UtcNow.AddHours(-1);
+        });
+        var sold = OrderSyncV2Tests.NewItem(null) with
+        {
+            ProductId = await kit.SeedProductAsync(), PrintedAt = Kit.StartedAt.AddMinutes(11),
+        };
+        await V1Async(kit, sold);
+        var initial = await kit.OrderAsync(sold.Id);
+        initial.OriginReplicaId.Should().BeNull();
+        _factory.ShortRead.AfterSelection = async () =>
+        {
+            var run = await AdoptAsync(new SalesSync.AdoptOrdersArgs(kit.LicenseId, [sold.Id], replica, Apply: true));
+            run.Exit.Should().Be(0, run.Output + run.Error);
+            (await kit.OrderAsync(sold.Id)).SyncVersion.Should().Be(initial.SyncVersion);
+        };
+        await V1Async(kit, sold with { CancelledAt = Kit.StartedAt.AddHours(1), CancelReason = "customer" });
+        var row = await kit.OrderAsync(sold.Id);
+        row.OriginReplicaId.Should().Be(replica);
+        row.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await kit.MovementsAsync(sold.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+    }
+
+    [Fact]
     public async Task AdoptOrders_IlkSecimdenSonraIptal_KararBeklemez()
     {
         var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);

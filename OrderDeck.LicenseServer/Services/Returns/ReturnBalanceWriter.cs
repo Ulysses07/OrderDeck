@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 
 namespace OrderDeck.LicenseServer.Services.Returns;
@@ -82,6 +83,20 @@ public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance perso
         // Kip lisans başına, her istekte okunur (ortak bakiye spec 2026-10-11 §4.0).
         var pool = await person.IsPoolModeAsync(licenseId, ct);
         var before = pool ? await person.MembersAsync(licenseId, customerId, ct) : null;
+        // İki üye önce kendi satırına yazıp sonra birbirinin satırını kilitli okursa
+        // kilitlenebilir. Havuzdaki iadeleri ilk bakiye yazımından önce sırala.
+        if (before?.GroupId is { } group && PersonMembership.IsGrouped(group))
+        {
+            var resource = $"return-pool:{licenseId:N}:{Convert.ToHexString(PaymentPersonKey.Hash(group))}";
+            try
+            {
+                await SalesCommandLock.AcquireAsync(db, resource, SalesCommandLock.DefaultTimeout, ct);
+            }
+            catch (SalesCommandRejection e) when (e.Code == SalesCommandRejection.CodeStale)
+            {
+                throw new DbUpdateConcurrencyException("Havuzdaki diğer iade henüz tamamlanmadı.", e);
+            }
+        }
 
         // Asıl müşterinin satırı izlenir: yazılırsa UPDATE'i UpdatedAt jetonuyla korunur. AsTracking: bağlamın varsayılanı
         // ne olursa olsun.
@@ -156,6 +171,14 @@ public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance perso
             var after = await person.MembersAsync(license, id, ct, hold: true);
             if (MembershipChanged(before, after) || after.Members.Sum(m => m.Balance) != expected.Amount)
                 throw new DbUpdateConcurrencyException();
+        }
+        else if (batch.Credit == 0m && batch.TemplateName == ReturnMessage.ExchangeTemplate)
+        {
+            // Sıfır alacakta UPDATE jetonu yok. Henüz açılmamış kartın aralığını da koru.
+            var current = await db.CustomerBalances.WithHoldLock().AsNoTracking()
+                .Where(b => b.LicenseId == license && b.WpfCustomerId == id)
+                .Select(b => (decimal?)b.Balance).SingleOrDefaultAsync(ct) ?? 0m;
+            if (current != expected.Amount) throw new DbUpdateConcurrencyException();
         }
     }
 

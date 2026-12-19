@@ -262,6 +262,32 @@ public sealed class SalesModeCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task Acilis_AyniDosyadaOnceIptalSonraSevkSonraIptal()
+    {
+        var customer = LocalCustomer();
+        var session = LocalSession(endedAt: T0.AddHours(1), synced: false);
+        var first = LocalLabel(session, customer);
+        var last = LocalLabel(session, customer);
+        var file = Guid.NewGuid().ToString("N");
+        var at = T0.AddHours(2).ToUnixTimeSeconds();
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(file, customer, ShipmentStatus.Held, at - 5, at - 4, null, 80m, SyncedAt: at - 3));
+        Exec("UPDATE Label SET ShipmentId = @file WHERE Id IN (@first, @last)", new { file, first, last });
+        var labels = new LabelRepository(_db);
+        labels.MarkCancelled([first], at, "customer");
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = at });
+        labels.MarkCancelled([last], at, "customer");
+        ServerModeOn();
+
+        (await NewPc().TourAsync()).Should().Be(SalesPullOutcome.CaughtUp);
+        _server.PushCalls.Where(c => c.Endpoint is FakeSalesServer.OrdersSync or FakeSalesServer.ShipmentsSync)
+            .Select(c => c.Endpoint == FakeSalesServer.OrdersSync
+                ? c.Json.GetProperty("orders").EnumerateArray().Single().GetProperty("id").GetGuid()
+                : c.Json.GetProperty("shipments").EnumerateArray().Single().GetProperty("id").GetGuid())
+            .Should().Equal(Guid.Parse(first), Guid.Parse(file), Guid.Parse(last));
+    }
+
+    [Fact]
     public async Task Bir_gonderim_duserse_yerel_kip_0_kalir_durum_aciliyor_der_sonraki_tur_tamamlar()
     {
         var customer = LocalCustomer();

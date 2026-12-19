@@ -1,8 +1,10 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
@@ -57,6 +59,150 @@ public sealed class ReturnPaymentEvidenceTests
         var verified = (await w.ReadAsync(order))[order.Id];
         verified.Should().Be(new ReturnPayment(true, 1200m));
         Net(verified.EligibleAmount).Should().Be(1050m);
+    }
+
+    [Theory]
+    [InlineData(280, 2, 100)]
+    [InlineData(180, 2, 0)]
+    [InlineData(140, 1, 60)]
+    public async Task IsteksizKarar_SecilenUrunlerVeKargo(int received, int selected, int expected)
+    {
+        using var w = new World();
+        var payment = w.AddPayment(received, T0);
+        var chosen = Enumerable.Range(0, selected).Select(_ => w.AddOrder(100m)).ToArray();
+        var step = w.AddCardStep(payment, 80m, chosen);
+        var excluded = w.AddOrder(300m);
+        step.Orders.Add(new PaymentShipmentStepOrder
+        {
+            OrderId = excluded.Id, LicenseId = w.LicenseId, PriceAtApproval = excluded.Price, Excluded = true,
+        });
+        w.Db.SaveChanges();
+
+        foreach (var order in chosen)
+            (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(280, 0)]
+    [InlineData(360, 100)]
+    public async Task IsteksizKarar_AyniOdemeninIkiKartindaHerUcretBirKezDusulur(int received, int expected)
+    {
+        using var w = new World();
+        var payment = w.AddPayment(received, T0);
+        var first = w.AddOrder(100m);
+        var second = w.AddOrder(100m);
+        w.AddCardStep(payment, 80m, first);
+        w.AddCardStep(payment, 80m, second);
+
+        (await w.ReadAsync(first))[first.Id].EligibleAmount.Should().Be(expected);
+        (await w.ReadAsync(second))[second.Id].EligibleAmount.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task IsteksizKarar_BaskaIsteginTahsisatiIkinciKezSayilmaz()
+    {
+        using var w = new World();
+        var payment = w.AddPayment(200m, T0);
+        var order = w.AddOrder(100m);
+        w.AddCardStep(payment, 80m, order);
+        var other = w.AddRecord([w.AddOrder(100m)], T0);
+        var allocation = w.Allocate(other, 100m, payment);
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(20m);
+        w.Reverse(allocation, T0.AddDays(1));
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(100m);
+    }
+
+    [Theory]
+    [InlineData(true, 100)]
+    [InlineData(false, 0)]
+    public async Task KuculenKume_YalnizOnaydanOncekiIptalDusulur(bool cancelledBefore, int expected)
+    {
+        using var w = new World();
+        var kept = w.AddOrder(100m);
+        var other = w.AddOrder(100m);
+        var request = w.AddRecord([kept, other], T0, fee: 80m);
+        if (cancelledBefore) w.Cancel(other, T0.AddMinutes(10));
+        var payment = w.AddPayment(180m, T0.AddMinutes(30));
+        w.Allocate(request, 180m, payment);
+        w.AddBankStep(kept, payment, 100m, w.AddShipment(), T0.AddHours(1), request);
+        if (!cancelledBefore) w.Cancel(other, T0.AddHours(2));
+
+        (await w.ReadAsync(kept))[kept.Id].EligibleAmount.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task KuculenKume_UcretsizKargoEsigiKaybedilinceOnayUcretiDusulur()
+    {
+        using var w = new World();
+        var kept = w.AddOrder(100m);
+        var other = w.AddOrder(100m);
+        var request = w.AddRecord([kept, other], T0);
+        request.ShippingThresholdAtRequest = 150m;
+        request.ShippingFeeAtRequest = 80m;
+        request.RecipientPaysAtRequest = false;
+        w.Cancel(other, T0.AddMinutes(10));
+        var payment = w.AddPayment(140m, T0.AddMinutes(30));
+        w.Allocate(request, 140m, payment);
+        w.AddBankStep(kept, payment, 100m, w.AddShipment(), T0.AddHours(1), request);
+
+        (await w.ReadAsync(kept))[kept.Id].EligibleAmount.Should().Be(60m);
+    }
+
+    [Fact]
+    public async Task AyniKapsam_KargoVeBakiyeBirKez_DigerKisininTahsilatiHaric()
+    {
+        using var w = new World();
+        var order = w.AddOrder(1000m);
+        var other = w.AddRecord([order], T0);
+        other.OwnerWpfCustomerId = w.AddCustomer(w.LicenseId).ToString("N");
+        w.Allocate(other, 200m, w.AddPayment(200m, T0));
+        var original = w.AddRecord([order], T0.AddMinutes(10), fee: 80m, applied: 100m);
+        var reminder = w.AddRecord([order], T0.AddMinutes(20), fee: 80m, applied: 100m);
+        var payment = w.AddPayment(400m, T0.AddMinutes(30));
+        w.Allocate(original, 400m, payment);
+        w.Allocate(reminder, 500m, null, PaymentAllocationKind.OffBank);
+        w.AddBankStep(order, payment, 1000m, w.AddShipment(), T0.AddHours(1), original);
+
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(920m);
+    }
+
+    [Fact]
+    public async Task AyniKapsam_HatirlatmadakiTahsilatBirKezSayilir()
+    {
+        using var w = new World();
+        var order = w.AddOrder(1000m);
+        var session = Guid.NewGuid().ToString("N");
+        var original = w.AddRecord([order], T0, scope: PaymentRequestRules.SessionScopePrefix + session);
+        var reminder = w.AddRecord([order], T0.AddMinutes(20),
+            scope: PaymentRequestRules.SessionScopePrefix + session.ToUpperInvariant());
+        var copy = w.AddCustomer(w.LicenseId, mergedInto: w.Customer);
+        original.Members.Add(new PaymentRequestMember
+        {
+            LicenseId = w.LicenseId, WpfCustomerId = copy.ToString("N"), ScopeKey = original.ScopeKey,
+        });
+        var first = w.AddPayment(400m, T0.AddMinutes(10));
+        var last = w.AddPayment(600m, T0.AddMinutes(30));
+        var part = w.Allocate(original, 400m, first);
+        w.Allocate(reminder, 600m, last);
+        w.AddBankStep(order, last, 1000m, w.AddShipment(), T0.AddHours(1), reminder);
+
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(1000m);
+        w.Reverse(part, T0.AddHours(2));
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(600m);
+    }
+
+    [Fact]
+    public async Task AyrilanKapsam_BaskaUrununTahsilatiEklenmez()
+    {
+        using var w = new World();
+        var order = w.AddOrder(1000m);
+        var first = w.AddRecord([order, w.AddOrder(400m)], T0);
+        var second = w.AddRecord([order], T0.AddMinutes(30));
+        var payment = w.AddPayment(600m, T0.AddHours(1));
+        w.Allocate(first, 400m, w.AddPayment(400m, T0));
+        w.Allocate(second, 600m, payment);
+        w.AddBankStep(order, payment, 1000m, w.AddShipment(), T0.AddHours(1), second);
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(600m);
     }
 
     [Fact]
@@ -351,6 +497,36 @@ public sealed class ReturnPaymentEvidenceTests
             order.Price = price;
             order.PriceCorrectedAt = T0.AddHours(2);
             Db.SaveChanges();
+        }
+
+        public PaymentShipmentStep AddCardStep(Payment payment, decimal fee, params Order[] orders)
+        {
+            var at = T0.AddHours(1);
+            var file = AddShipment();
+            var step = AddBankStep(orders[0], payment, orders[0].Price, file, at, null);
+            foreach (var order in orders.Skip(1))
+            {
+                step.Orders.Add(new PaymentShipmentStepOrder
+                {
+                    OrderId = order.Id, LicenseId = LicenseId, PriceAtApproval = order.Price,
+                    BoundShipmentId = file, BoundSetAt = at,
+                });
+                order.ShipmentId = file;
+                order.ShipmentSetAt = at;
+            }
+            var debt = orders.Sum(o => o.Price) + fee;
+            Db.BankDecisionEvents.Add(new BankDecisionEvent
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, PaymentId = payment.Id, StepId = step.Id,
+                CreatedAt = at, Action = BankDecisionActions.ShipmentDecided,
+                DetailsJson = JsonSerializer.Serialize(new
+                {
+                    fee, debt, shownDifference = payment.Amount - debt,
+                    orders = orders.Select(o => new { id = o.Id, price = o.Price, counted = true }),
+                }),
+            });
+            Db.SaveChanges();
+            return step;
         }
 
         public void Cancel(Order order, DateTimeOffset at)
