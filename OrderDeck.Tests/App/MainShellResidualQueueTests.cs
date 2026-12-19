@@ -169,6 +169,49 @@ public sealed class MainShellResidualQueueTests
         s.Bed.Pending.List().Should().BeEmpty();
     }
 
+    // ── kargolanmış siparişin iptali (plan 2026-12-16 G18) ─────────────────
+
+    private const string KargoUyarisi = "Bu sipariş kargolanmış. Ürün dönerse İade geldi ekranından işleyin.";
+
+    /// <summary>Sunucuda dosya açar ve kalıntıları ona bağlar; bağlı sipariş ödenmiştir (bağ ve ödenen fiyat).</summary>
+    private static void ShipmentOnServer(Shell s, string customer, string status, params string[] labels)
+    {
+        var id = Guid.NewGuid();
+        s.Bed.Server.SeedShipment(new FakeSalesServer.ShipmentBody(id, customer, status,
+            labels.Sum(l => s.Bed.LabelRepo.GetById(l)!.Price), T0, status == "held" ? T0.AddHours(2) : null,
+            status == "shipped" ? T0.AddHours(3) : null));
+        foreach (var label in labels)
+            s.Bed.Server.MutateOrder(Guid.Parse(label), o => o with { ShipmentId = id, PaidPrice = o.Price });
+    }
+
+    [Fact]
+    public async Task OdenmisShipped_Uyarir_IptaliSurdurur()
+    {
+        using var s = Build();
+        s.Bed.ModeOn();
+        var labels = await OfferResidualAsync(s, count: 3);
+        var customer = s.Bed.LabelRepo.GetById(labels[0])!.CustomerId;
+        ShipmentOnServer(s, customer, "shipped", labels[0]);
+        ShipmentOnServer(s, customer, "held", labels[1]);
+        await s.Bed.PullAsync();
+
+        // Held ve bağsız kalıntı kuyruktan çıkar: uyarı yok.
+        foreach (var id in labels.Skip(1)) s.Vm.SelectedQueueItems.Add(s.Vm.PrintQueue.Single(r => r.Id == id));
+        await s.Vm.RemoveSelectedFromQueueCommand.ExecuteAsync(null);
+        s.Vm.SalesPushWarning.Should().BeNull();
+
+        // Ödenmiş ve kargolanmış kalıntı: iptal sürer, uyarı bir kez.
+        s.Vm.SelectedQueueItems.Add(s.Vm.PrintQueue.Single(r => r.Id == labels[0]));
+        await s.Vm.RemoveSelectedFromQueueCommand.ExecuteAsync(null);
+
+        s.Vm.PrintQueue.Should().BeEmpty();
+        s.Vm.SalesPushWarning.Should().Be(KargoUyarisi);
+        foreach (var id in labels)
+            s.Bed.Local(id).CancelReason.Should().Be(CancelReasonCodes.QueueRemoved, "komut yanıtından");
+        s.Bed.Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("cancel", "cancel");
+        s.Bed.Pending.List().Should().BeEmpty();
+    }
+
     // ── kuyruk baskısı ────────────────────────────────────────────────────
 
     [Fact]

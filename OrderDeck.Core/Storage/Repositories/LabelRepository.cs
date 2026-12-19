@@ -926,6 +926,23 @@ public sealed class LabelRepository
     }
 
     /// <summary>
+    /// Plan 2026-12-16 G18: verilen etiketlerden biri kargolanmış (<see cref="ShipmentStatus.Shipped"/>) bir dosyaya
+    /// bağlı mı — mod Off'ta yerel dosya, mod On'da sunucunun aynası. Pending, Held, alıcı ödemeli ve bağsız etiket
+    /// sayılmaz; yerelde bulunmayan dosya da. İptal durumu süzülmez: iptal kargo bağını korur (Y5). Yalnız okur.
+    /// </summary>
+    public bool AnyShipped(IReadOnlyCollection<string> labelIds)
+    {
+        if (labelIds.Count == 0) return false;
+        using var conn = _factory.Open();
+        return conn.ExecuteScalar<long>(
+            @"SELECT EXISTS (
+                SELECT 1 FROM Label l
+                JOIN Shipment s ON s.Id = l.ShipmentId
+                WHERE l.Id IN @ids AND s.Status = 'Shipped')",
+            new { ids = labelIds.Distinct().ToArray() }) == 1;
+    }
+
+    /// <summary>
     /// Kümülatif kargo PR-C/2 (2026-05-12): Bir müşterinin henüz herhangi bir
     /// Shipment dosyasına bağlanmamış aktif Label'ları. ShipmentService payment
     /// onayı sonrası bunları açık Shipment'a attach eder.

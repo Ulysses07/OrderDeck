@@ -126,6 +126,64 @@ public sealed class MainShellPrintedLabelsRoutingTests
         s.H.Vm.PrintedLabels.VisibleRows.Select(r => r.Id).Should().NotContain([N(a), N(b)]);
     }
 
+    // ── kargolanmış siparişin iptali (plan 2026-12-16 G18) ─────────────────
+
+    private const string KargoUyarisi = "Bu sipariş kargolanmış. Ürün dönerse İade geldi ekranından işleyin.";
+
+    /// <summary>Sunucuda dosya açar ve siparişleri ona bağlar; bağlı sipariş ödenmiştir (bağ ve ödenen fiyat).</summary>
+    private static Guid ShipmentOnServer(Shell s, Guid customer, string status, params Guid[] orders)
+    {
+        var id = Guid.NewGuid();
+        s.Bed.Server.SeedShipment(new FakeSalesServer.ShipmentBody(id, N(customer), status,
+            orders.Sum(o => s.Bed.Server.Order(o)!.Row.Price), T0, status == "held" ? T0.AddHours(2) : null,
+            status == "shipped" ? T0.AddHours(3) : null));
+        foreach (var order in orders)
+            s.Bed.Server.MutateOrder(order, o => o with { ShipmentId = id, PaidPrice = o.Price });
+        return id;
+    }
+
+    [Fact]
+    public async Task OdenmisShipped_Uyarir_IptaliSurdurur()
+    {
+        using var s = Build();
+        s.Bed.ModeOn();
+        var session = s.Bed.RemoteSession();
+        var customer = s.Bed.RemoteCustomer();
+        var shipped1 = s.Bed.RemoteOrder(session, customer, 150m);
+        var shipped2 = s.Bed.RemoteOrder(session, customer, 160m);
+        var held1 = s.Bed.RemoteOrder(session, customer, 170m);
+        var held2 = s.Bed.RemoteOrder(session, customer, 175m);
+        var free1 = s.Bed.RemoteOrder(session, customer, 180m);
+        var free2 = s.Bed.RemoteOrder(session, customer, 185m);
+        var behind = s.Bed.RemoteOrder(session, customer, 190m);
+        await s.Bed.PullAsync();
+        var shippedFile = ShipmentOnServer(s, customer, "shipped", shipped1, shipped2);
+        ShipmentOnServer(s, customer, "held", held1, held2);
+        var laterFile = ShipmentOnServer(s, customer, "pending", behind);
+        await s.Bed.PullAsync();
+        // Yerel ayna geride: dosya sunucuda kargolandı, akış henüz inmedi.
+        s.Bed.Server.MutateShipment(laterFile, f => f with { Status = "shipped", ShippedAt = T0.AddHours(4) });
+        s.Bed.ShipmentRepo.GetById(N(laterFile))!.Status.Should().Be(ShipmentStatus.Pending, "ön koşul");
+        OpenPrinted(s, session);
+
+        // Held ve bağsız satırda uyarı yok.
+        await s.H.Vm.CancelLabelsAsync([N(held1), N(free1)], CancelReasonCodes.Customer);
+        s.H.Vm.PrintedLabels.Message.Should().Be("2 etiket iptal edildi.");
+
+        // Karışık toplu seçim: iki ödenmiş ve kargolanmış satır, Held ve bağsız satır. İptal sürer, uyarı bir kez.
+        await s.H.Vm.CancelLabelsAsync([N(shipped1), N(held2), N(shipped2), N(free2)], CancelReasonCodes.Customer);
+        s.H.Vm.PrintedLabels.Message.Should().Be("4 etiket iptal edildi. " + KargoUyarisi);
+        foreach (var id in new[] { shipped1, shipped2, held2, free2 })
+            s.Bed.Local(id).CancelReason.Should().Be(CancelReasonCodes.Customer);
+        s.Bed.ShipmentRepo.GetById(N(shippedFile))!.Status.Should().Be(ShipmentStatus.Shipped);
+
+        // Yerel ayna gerideyken komutun yanıtıyla yenilenen dosya denetlenir.
+        await s.H.Vm.CancelLabelsAsync([N(behind)], CancelReasonCodes.Customer);
+        s.H.Vm.PrintedLabels.Message.Should().Be("1 etiket iptal edildi. " + KargoUyarisi);
+        s.Bed.Local(behind).CancelledAt.Should().NotBeNull();
+        s.Bed.Server.CommandCalls.Select(c => c.Command.Kind).Should().Equal("cancel", "cancel", "cancel");
+    }
+
     [Fact]
     public async Task Session_live_reddi_basilanlar_satirinda()
     {

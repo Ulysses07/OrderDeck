@@ -390,7 +390,8 @@ public sealed partial class MainShellViewModel
     /// (yedek aktarımı için) döner. İptal yönlendiriciden geçer (spec 2026-10-13 §5.3 "Basılanlar toplu iptal"):
     /// mod Off'ta bugünkü <see cref="LabelService.Cancel"/> (eşzamanlı biter), mod On'da başka bilgisayarın
     /// devredilmiş yayınının etiketleri komutla, karışık seçim bölünür. Uygulanamayanlar ve sebebi aynı satır içi
-    /// iletide; yedekler yerel aynadan okunur.</summary>
+    /// iletide; yedekler yerel aynadan okunur. Kargolanmış sipariş iptal edildiyse aynı iletide bir kez fiziksel iade
+    /// uyarısı (<see cref="ShippedCancelNotice"/>, G18).</summary>
     internal async Task<IReadOnlyList<(Label Parent, IReadOnlyList<Label> Backups)>> CancelLabelsAsync(
         IReadOnlyList<string> ids, string reason)
     {
@@ -402,6 +403,8 @@ public sealed partial class MainShellViewModel
             ? ids.Where(inFlightIds.Contains).ToHashSet(StringComparer.Ordinal)
             : null;
         var result = await _editor.CancelAsync(ids, reason);
+        // G18: kargolanmış sipariş iptal edildiyse fiziksel iade uyarısı (komut yanıtıyla yenilenen ayna dahil).
+        var shipped = ShippedCancelNotice.For(_labelRepo, result);
         var withBackups = new List<(Label Parent, IReadOnlyList<Label> Backups)>();
         foreach (var id in result.Applied)
         {
@@ -419,7 +422,7 @@ public sealed partial class MainShellViewModel
                   "ya da sonradan çıkacak kâğıtları imha et."
                 : "")
             : null;
-        PrintedLabels.Message = string.Join(" ", new[] { done, result.ProblemText }.Where(t => t is not null));
+        PrintedLabels.Message = string.Join(" ", new[] { done, shipped, result.ProblemText }.Where(t => t is not null));
         return withBackups;
     }
 }
