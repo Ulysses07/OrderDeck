@@ -65,7 +65,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         // On sınırı için aynı adı paylaşan on bir asıl müşteri.
         var many = Enumerable.Range(0, 11).Select(i => Projection(l2.Id, $"k{tag}{i}", fullName: $"Cok {tag} {i}")).ToList();
 
-        var member = Credential.New();
+        var member = Member.New();
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -86,7 +86,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             db.OperatorUsers.Add(new OperatorUser
             {
                 Id = member.Id, LicenseId = l2.Id, Email = member.Email, Name = Guid.NewGuid().ToString("N"),
-                PasswordHash = hasher.Hash(member.Password), Role = OperatorRoles.Staff,
+                PasswordHash = hasher.Hash(member.Phrase), Role = OperatorRoles.Staff,
                 SectionMask = (int)PanelSection.Returns, CreatedAt = now,
             });
             await db.SaveChangesAsync();
@@ -233,7 +233,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         ];
         Order[] visible = [normal, viaCopy, cancelledAfter, cancelledUnclassified, bagGeneral, bagAuto, skirtActive, skirtPassive];
 
-        var member = Credential.New();
+        var member = Member.New();
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -249,7 +249,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             db.OperatorUsers.Add(new OperatorUser
             {
                 Id = member.Id, LicenseId = license.Id, Email = member.Email, Name = Guid.NewGuid().ToString("N"),
-                PasswordHash = hasher.Hash(member.Password), Role = OperatorRoles.Staff,
+                PasswordHash = hasher.Hash(member.Phrase), Role = OperatorRoles.Staff,
                 SectionMask = (int)PanelSection.Returns, CreatedAt = now,
             });
             await db.SaveChangesAsync();
@@ -583,14 +583,14 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         }
     }
 
-    private static async Task<LoginBody> LoginAsync(HttpClient client, Credential who)
+    private static async Task<LoginBody> LoginAsync(HttpClient client, Member who)
     {
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email = who.Email, password = who.Password });
+        var resp = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email = who.Email, password = who.Phrase });
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
         return (await resp.Content.ReadFromJsonAsync<LoginBody>(Web))!;
     }
 
-    private async Task<LoginBody> RefreshAsync(Credential who, LoginBody login)
+    private async Task<LoginBody> RefreshAsync(Member who, LoginBody login)
     {
         using var anon = _factory.CreateClient().WithCurrentPanel();
         var resp = await anon.PostAsJsonAsync("/api/v1/auth/operator-refresh", new { login.RefreshToken });
@@ -603,10 +603,11 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
 
     // ---- veri ----
 
-    private sealed record Credential(Guid Id, string Email, string Password)
+    /// <summary>Elemanın giriş bilgileri; ikisi de koşumda üretilir.</summary>
+    private sealed record Member(Guid Id, string Email, string Phrase)
     {
-        public static Credential New() =>
-            new(Guid.NewGuid(), $"{Guid.NewGuid():N}@example.test", $"pwd-{Guid.NewGuid():N}");
+        public static Member New() =>
+            new(Guid.NewGuid(), $"{Guid.NewGuid():N}@example.test", $"t-{Guid.NewGuid():N}");
     }
 
     private static License NewLicense(Guid customerId, DateTimeOffset issued, bool sectionsEnabled) => new()
