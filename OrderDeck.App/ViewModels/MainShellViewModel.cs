@@ -293,7 +293,12 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         if (string.IsNullOrWhiteSpace(ChatSearchText)) return true;
 
         var q = ChatSearchText.Trim();
-        return m.Username?.Contains(q, StringComparison.OrdinalIgnoreCase) == true
+        // Ad araması GÖRÜNEN adı da kapsar: YouTube'da kullanıcı adı kanal kimliğidir, operatör satırda handle'ı
+        // görür ve onu yazar. Baştaki "@" ad eşleşmesinde yok sayılır (handle "@"lı da "@"sız da durabilir).
+        var name = q.TrimStart('@');
+        if (name.Length == 0) name = q;
+        return m.Display.Contains(name, StringComparison.OrdinalIgnoreCase)
+            || m.Username?.Contains(name, StringComparison.OrdinalIgnoreCase) == true
             || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true;
     }
 
@@ -3098,21 +3103,23 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private async Task AddChatSenderToBlacklistAsync(ChatMessageViewModel? msg)
     {
         if (msg is null) return;
-        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Display);
+        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Display, msg.Message.DisplayName);
     }
 
     [RelayCommand(CanExecute = nameof(CanWrite))]
     private async Task AddQueueRowToBlacklistAsync(LabelViewModel? row)
     {
         if (row is null) return;
-        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Display);
+        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Display, row.Label.DisplayName);
     }
 
     /// <summary>Kimliği hazır gelen (sohbet/kuyruk satırı) kara liste akışı:
     /// sebep çekmecede sorulur, onaylanırsa kayıt işaretlenir.</summary>
     /// <param name="shownName">Çekmecenin salt okunur kutusunda görünen ad (satırdaki ad). Kimlik
     /// <paramref name="username"/>'dir ve kutudan okunmaz: YouTube'da kanal kimliği ekrana basılmaz.</param>
-    private async Task BlacklistPrefilledAsync(string platform, string username, string shownName)
+    /// <param name="displayName">Satırın HAM görünen adı (mesajın ya da etiketin). Müşteri bu çağrıda açılıyorsa
+    /// kaydına yazılır: adı olmadan açılan YouTube satırı kara liste sayfasında okunamazdı.</param>
+    private async Task BlacklistPrefilledAsync(string platform, string username, string shownName, string? displayName)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
@@ -3123,7 +3130,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
                 platform, username, shownName));
         if (!ok) return;
 
-        _customers.EnsureBlacklistedManual(platform, username, view!.ReasonText);
+        _customers.EnsureBlacklistedManual(platform, username, view!.ReasonText, displayName);
         RefreshHighlights();
     }
 

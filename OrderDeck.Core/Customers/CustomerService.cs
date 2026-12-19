@@ -166,13 +166,36 @@ public sealed class CustomerService
 
     /// <summary>
     /// Creates the customer if missing, then blacklists. Returns the post-blacklist record.
-    /// Used by the "+ Manuel Ekle" flow in the Blacklist dialog.
+    /// Used by the chat/queue "Kara listeye al" flow and, through <see cref="BlacklistTyped"/>,
+    /// by the "+ Manuel Ekle" flow in the Blacklist page.
     /// </summary>
-    public Customer EnsureBlacklistedManual(string platform, string username, string? reason)
+    /// <param name="displayName">Satırda görünen ad (sohbet mesajının ya da etiketin görünen adı).
+    /// Müşteri sohbet yolundaki gibi açılır (<see cref="GetOrCreate"/>): ad yalnız satır BU çağrıda
+    /// açılıyorsa yazılır, mevcut müşterinin adı değişmez. YouTube'da kullanıcı adı kanal kimliğidir;
+    /// görünen ad olmadan açılan satırın kara liste sayfasında okunabilir adı olmazdı.</param>
+    public Customer EnsureBlacklistedManual(string platform, string username, string? reason,
+        string? displayName = null)
     {
-        var c = GetOrCreate(platform, username, displayName: null, avatarUrl: null);
+        var c = GetOrCreate(platform, username,
+            displayName: string.IsNullOrWhiteSpace(displayName) ? null : displayName, avatarUrl: null);
         AddToBlacklist(c.Id, reason);
         return _repo.GetById(c.Id)!;
+    }
+
+    /// <summary>
+    /// "Manuel Ekle": operatörün YAZDIĞI tanıtıcıyı çözer (<see cref="CustomerRepository.FindByTypedHandle"/>)
+    /// ve kara listeye alır. YouTube'da handle yazılınca kanal kimlikli mevcut müşteri bulunur (kimlik
+    /// değişmez); kimse bulunamazsa bugünkü gibi yazılan adla yeni satır açılır. Yazılan ad birden çok
+    /// müşteriyle eşleşiyorsa HİÇBİR ŞEY yapılmaz ve null döner: çağıran operatöre doğru kişiyi seçmesini söyler.
+    /// </summary>
+    public Customer? BlacklistTyped(string platform, string typed, string? reason)
+    {
+        var match = _repo.FindByTypedHandle(platform, typed);
+        if (match.Ambiguous) return null;
+        if (match.Customer is not { } existing) return EnsureBlacklistedManual(platform, typed, reason);
+
+        AddToBlacklist(existing.Id, reason);
+        return _repo.GetById(existing.Id)!;
     }
 
     /// <summary>

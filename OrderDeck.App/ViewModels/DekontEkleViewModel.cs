@@ -297,13 +297,15 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
         // Kargo zinciri müşterisiz çalışmaz: eskiden bulunamayan müşteride yalnız dekont yazılıyordu, artık
         // yazılacak bir şey kalmadı — sessizce kapanmak "oldu" sanılırdı.
-        customer = ResolveCustomer();
+        customer = ResolveCustomer(out var ambiguous);
         if (customer is null)
         {
             _log.LogInformation(
-                "Gelen ödeme: müşteri bulunamadı ({Platform}/{Username}); hiçbir şey yazılmadı.",
-                CustomerPlatform, CustomerUsername);
-            ErrorMessage = "Müşteri bulunamadı. Platformu ve kullanıcı adını kontrol et.";
+                "Gelen ödeme: müşteri {Outcome} ({Platform}/{Username}); hiçbir şey yazılmadı.",
+                ambiguous ? "belirsiz (birden çok aday)" : "bulunamadı", CustomerPlatform, CustomerUsername);
+            ErrorMessage = ambiguous
+                ? AmbiguousCustomerMessage
+                : "Müşteri bulunamadı. Platformu ve kullanıcı adını kontrol et.";
             return new SaveResult(SaveResultKind.Error, Error: ErrorMessage);
         }
 
@@ -526,14 +528,29 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         }
     }
 
-    private Customer? ResolveCustomer()
+    private Customer? ResolveCustomer() => ResolveCustomer(out _);
+
+    /// <summary>Formda yazılan platform + kullanıcı adından müşteri. Operatör ekranda gördüğünü yazar: YouTube'da bu
+    /// handle'dır, müşterinin kimliği ise kanal kimliği — yazılan ad çözülür
+    /// (<see cref="CustomerRepository.FindByTypedHandle"/>), kimlik değişmez.</summary>
+    /// <param name="ambiguous">Yazılan ad birden çok müşteriyle eşleşti: kimse seçilmedi (dönüş null).</param>
+    private Customer? ResolveCustomer(out bool ambiguous)
     {
+        ambiguous = false;
         var platform = CustomerPlatform?.Trim();
         var username = CustomerUsername?.Trim();
         if (string.IsNullOrWhiteSpace(platform) || string.IsNullOrWhiteSpace(username))
             return null;
-        return _customers.FindByPlatformAndUsername(platform, username);
+        var match = _customers.FindByTypedHandle(platform, username);
+        ambiguous = match.Ambiguous;
+        return match.Customer;
     }
+
+    /// <summary>Yazılan ad birden çok YouTube müşterisiyle eşleşti: yanlış kişiye ödeme bağlanmasın diye hiçbir şey
+    /// yazılmaz.</summary>
+    internal const string AmbiguousCustomerMessage =
+        "Bu ad birden çok YouTube müşterisiyle eşleşiyor; hiçbir şey yazılmadı. " +
+        "Doğru kişiyi müşteri aramasından bul.";
 
     private string? Validate()
     {

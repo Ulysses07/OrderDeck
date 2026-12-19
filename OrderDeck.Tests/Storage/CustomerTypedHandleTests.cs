@@ -1,0 +1,147 @@
+using FluentAssertions;
+using OrderDeck.Core.Customers;
+using OrderDeck.Core.Storage;
+using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Tests.TestHelpers;
+using Xunit;
+
+namespace OrderDeck.Tests.Storage;
+
+/// <summary>
+/// Operatörün elle yazdığı tanıtıcının çözümü (<see cref="CustomerRepository.FindByTypedHandle"/>; "Elle gir" ve
+/// kara liste "Manuel Ekle"). Operatör ekranda handle'ı görür ve onu yazar; YouTube'un sohbet satırında kimlik
+/// kanal kimliğidir. Kimlik araması değişmez: bu yalnız girişin çözümüdür (ortak sözleşme 2026-12-19).
+/// </summary>
+public sealed class CustomerTypedHandleTests : IDisposable
+{
+    private readonly InMemorySqlite _db = new();
+    private readonly CustomerRepository _customers;
+
+    public CustomerTypedHandleTests()
+    {
+        new MigrationRunner(_db).Run();
+        _customers = new CustomerRepository(_db);
+    }
+
+    public void Dispose() => _db.Dispose();
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (her çağrıda farklı).</summary>
+    private static string ChannelId() => "UC" + Guid.NewGuid().ToString("N")[..22];
+
+    private Customer Seed(string platform, string username, string? displayName, long lastSeen = 100)
+    {
+        var c = new Customer(Guid.NewGuid().ToString("N"), platform, username, displayName, null,
+            100, lastSeen, false, null, null, 0, 0m, null, null, null);
+        _customers.Insert(c);
+        return c;
+    }
+
+    [Theory]
+    [InlineData("@ornekkanal")]
+    [InlineData("ornekkanal")]
+    [InlineData("ORNEKKANAL")]
+    [InlineData("  @OrnekKanal ")]
+    public void YouTube_da_handle_yazilinca_kanal_kimlikli_musteri_bulunur(string typed)
+    {
+        var chat = Seed("youtube", ChannelId(), "@ornekkanal");
+        Seed("youtube", ChannelId(), "@baskakanal");
+
+        var match = _customers.FindByTypedHandle("youtube", typed.Trim());
+
+        match.Ambiguous.Should().BeFalse();
+        match.Customer!.Id.Should().Be(chat.Id);
+        match.Customer.Username.Should().Be(chat.Username, "kimlik değişmez: bulunan satır kanal kimlikli satırdır");
+    }
+
+    [Fact]
+    public void Gorunen_adi_at_isaretsiz_tutulan_satir_da_bulunur()
+    {
+        var chat = Seed("youtube", ChannelId(), "ornekkanal");
+
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer!.Id.Should().Be(chat.Id);
+    }
+
+    [Fact]
+    public void Kanal_kimliginin_kendisi_yazilirsa_birebir_bulunur()
+    {
+        var chat = Seed("youtube", ChannelId(), "@ornekkanal");
+
+        _customers.FindByTypedHandle("youtube", chat.Username).Customer!.Id.Should().Be(chat.Id);
+    }
+
+    [Fact]
+    public void Formdan_acilan_youtube_satiri_at_isaretli_yazimla_da_bulunur()
+    {
+        // Form satırında kullanıcı adı handle'dır ve "@"sız tutulur; görünen ad Ad Soyad.
+        var form = Seed("youtube", "ornekkanal", "Örnek Müşteri");
+
+        _customers.FindByTypedHandle("youtube", "ornekkanal").Customer!.Id.Should().Be(form.Id);
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer!.Id.Should().Be(form.Id);
+    }
+
+    [Fact]
+    public void Birebir_kullanici_adi_gorunen_ad_eslesmesinden_once_gelir()
+    {
+        // Aynı kişi: form satırı (kullanıcı adı = handle) ve sohbet satırı (kanal kimliği, görünen ad = @handle).
+        var form = Seed("youtube", "ornekkanal", "Örnek Müşteri");
+        Seed("youtube", ChannelId(), "@ornekkanal");
+
+        var match = _customers.FindByTypedHandle("youtube", "@ornekkanal");
+
+        match.Ambiguous.Should().BeFalse();
+        match.Customer!.Id.Should().Be(form.Id);
+    }
+
+    [Fact]
+    public void Ayni_gorunen_adli_iki_kanal_varsa_kimse_secilmez()
+    {
+        Seed("youtube", ChannelId(), "@ornekkanal", lastSeen: 100);
+        Seed("youtube", ChannelId(), "@OrnekKanal", lastSeen: 200);
+
+        var match = _customers.FindByTypedHandle("youtube", "@ornekkanal");
+
+        match.Ambiguous.Should().BeTrue();
+        match.Customer.Should().BeNull("yanlış kişiye işlem yapmak, işlemi yapmamaktan kötüdür");
+    }
+
+    [Fact]
+    public void Eslesme_yoksa_bos_doner()
+    {
+        Seed("youtube", ChannelId(), "@ornekkanal");
+
+        var match = _customers.FindByTypedHandle("youtube", "@bilinmeyen");
+
+        match.Customer.Should().BeNull();
+        match.Ambiguous.Should().BeFalse();
+        _customers.FindByTypedHandle("youtube", "@").Should().Be(default(TypedHandleMatch));
+    }
+
+    [Fact]
+    public void Obur_platformlarda_yalniz_kullanici_adi_aranir_gorunen_ad_degil()
+    {
+        var ig = Seed("instagram", "ornek.hesap", "Örnek Müşteri");
+
+        _customers.FindByTypedHandle("instagram", "ornek.hesap").Customer!.Id.Should().Be(ig.Id);
+        _customers.FindByTypedHandle("instagram", "@ornek.hesap").Customer!.Id.Should().Be(ig.Id, "bugünkü \"@\" yazımı kuralı");
+        _customers.FindByTypedHandle("instagram", "Örnek Müşteri").Customer.Should().BeNull();
+    }
+
+    [Fact]
+    public void Silinmis_musteri_gorunen_adla_aday_olmaz()
+    {
+        var chat = Seed("youtube", ChannelId(), "@ornekkanal");
+        _customers.RecordPurge("youtube", chat.Username, purgedAtUnix: 5000);
+
+        _customers.FindByTypedHandle("youtube", "@ornekkanal").Customer.Should().BeNull();
+    }
+
+    [Fact]
+    public void Kimlik_aramasi_degismez_handle_ile_bulmaz()
+    {
+        Seed("youtube", ChannelId(), "@ornekkanal");
+
+        // FindByPlatformAndUsername kimlik yoludur (sohbet, senkron): görünen adla eşleşmez.
+        _customers.FindByPlatformAndUsername("youtube", "@ornekkanal").Should().BeNull();
+        _customers.FindByPlatformAndUsername("youtube", "ornekkanal").Should().BeNull();
+    }
+}

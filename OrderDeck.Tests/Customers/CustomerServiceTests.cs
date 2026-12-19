@@ -120,6 +120,89 @@ public class CustomerServiceTests
         blacklisted.IsBlacklisted.Should().BeTrue();
     }
 
+    // ── YouTube handle (ortak sözleşme 2026-12-19) ───────────────────────────
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (her çağrıda farklı).</summary>
+    private static string ChannelId() => "UC" + Guid.NewGuid().ToString("N")[..22];
+
+    [Fact]
+    public void EnsureBlacklistedManual_keeps_the_shown_name_of_a_new_youtube_sender()
+    {
+        // Sohbetten kara listeye alınan, henüz etiketi olmayan YouTube izleyicisi: kimlik kanal kimliği.
+        // Görünen ad geçmezse satır adsız açılır ve kara liste sayfasında okunabilir adı olmaz.
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out _, out _, out _);
+        var channelId = ChannelId();
+
+        var c = svc.EnsureBlacklistedManual("youtube", channelId, "Spam", displayName: "@ornekkanal");
+
+        c.Username.Should().Be(channelId, "kimlik değişmez");
+        c.IsBlacklisted.Should().BeTrue();
+        c.DisplayName.Should().Be("@ornekkanal");
+        c.Display.Should().Be("@ornekkanal");
+    }
+
+    [Fact]
+    public void EnsureBlacklistedManual_without_a_shown_name_still_never_displays_the_channel_id()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out _, out _, out _);
+        var channelId = ChannelId();
+
+        var c = svc.EnsureBlacklistedManual("youtube", channelId, "Spam", displayName: "  ");
+
+        c.DisplayName.Should().BeNull();
+        c.Display.Should().Be("YouTube …" + channelId[^4..]);
+    }
+
+    [Fact]
+    public void BlacklistTyped_finds_the_channel_id_customer_by_the_typed_handle()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out var customers, out _, out _);
+        var chat = svc.GetOrCreate("youtube", ChannelId(), "@ornekkanal", null);
+
+        var blacklisted = svc.BlacklistTyped("youtube", "ornekkanal", "Spam");
+
+        blacklisted!.Id.Should().Be(chat.Id, "yeni satır açılmaz: sohbetle eşleşen kanal kimlikli satır kara listeye girer");
+        blacklisted.IsBlacklisted.Should().BeTrue();
+        blacklisted.BlacklistReason.Should().Be("Spam");
+        customers.CountAll().Should().Be(1);
+        svc.IsBlacklisted("youtube", chat.Username).Should().BeTrue("sohbet kimlikle sorar");
+    }
+
+    [Fact]
+    public void BlacklistTyped_does_nothing_when_the_typed_name_matches_several_customers()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out var customers, out _, out _);
+        var first = svc.GetOrCreate("youtube", ChannelId(), "@ornekkanal", null);
+        var second = svc.GetOrCreate("youtube", ChannelId(), "@ornekkanal", null);
+
+        svc.BlacklistTyped("youtube", "@ornekkanal", "Spam").Should().BeNull();
+
+        customers.CountAll().Should().Be(2, "yeni satır da açılmaz");
+        customers.GetById(first.Id)!.IsBlacklisted.Should().BeFalse();
+        customers.GetById(second.Id)!.IsBlacklisted.Should().BeFalse();
+    }
+
+    [Fact]
+    public void BlacklistTyped_creates_the_row_as_before_when_nobody_matches()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db).Run();
+        var svc = MakeSvc(db, Mock.Of<IClock>(c => c.UnixNow() == 9000L), out _, out _, out _);
+
+        var c = svc.BlacklistTyped("tiktok", "@spammer", "Spam");
+
+        c!.Username.Should().Be("spammer");
+        c.IsBlacklisted.Should().BeTrue();
+    }
+
     // --- Phase 4g Task 6: GetLastStreamShoppers ---
 
     [Fact]

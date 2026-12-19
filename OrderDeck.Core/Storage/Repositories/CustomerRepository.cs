@@ -20,6 +20,11 @@ public enum IntakeApplyMode
     FillOnly,
 }
 
+/// <summary>Operatörün elle yazdığı tanıtıcının çözümü (<see cref="CustomerRepository.FindByTypedHandle"/>).</summary>
+/// <param name="Customer">Bulunan müşteri; bulunamadıysa ya da aday belirsizse null.</param>
+/// <param name="Ambiguous">Yazılan ad birden çok müşteriyle eşleşti: hiçbiri seçilmedi, işlem yapılmamalı.</param>
+public readonly record struct TypedHandleMatch(Customer? Customer, bool Ambiguous);
+
 public sealed class CustomerRepository
 {
     private readonly IDbConnectionFactory _factory;
@@ -236,6 +241,50 @@ public sealed class CustomerRepository
         using var conn = _factory.Open();
         var row = FindRow(conn, null, platform, username);
         return row is null ? null : Map(row);
+    }
+
+    /// <summary>
+    /// Operatörün ELLE yazdığı tanıtıcıdan müşteri ("Elle gir", kara liste "Manuel Ekle"). Kimlik araması
+    /// (<see cref="FindByPlatformAndUsername"/>) DEĞİŞMEZ; bu yalnız girişin çözümüdür: operatör ekranda handle'ı
+    /// görür ve onu yazar, YouTube'un sohbet satırında ise kullanıcı adı kanal kimliğidir (ortak sözleşme
+    /// 2026-12-19).
+    /// <list type="number">
+    ///   <item>Birebir (Platform, Username) — bugünkü davranış, her platformda.</item>
+    ///   <item>YouTube: yazılan "@" ile başlıyorsa "@"sız kullanıcı adı (formdan açılan satırda kullanıcı adı
+    ///   handle'dır ve "@"sız tutulur).</item>
+    ///   <item>YouTube: görünen adı ("@"sız, harf duyarsız) yazılanla aynı olan satır —
+    ///   <see cref="FindExistingForIntake"/>'in üçüncü adımıyla aynı eşleşme. Silinmiş (KVKK) satır aday değildir.</item>
+    /// </list>
+    /// Üçüncü adımda birden çok aday varsa hiçbiri seçilmez (<see cref="TypedHandleMatch.Ambiguous"/>): yanlış kişiye
+    /// ödeme bağlamak ya da yanlış kişiyi kara listeye almak, işlemi yapmamaktan kötüdür.
+    /// </summary>
+    public TypedHandleMatch FindByTypedHandle(string platform, string typed)
+    {
+        var exact = FindByPlatformAndUsername(platform, typed);
+        if (exact is not null) return new TypedHandleMatch(exact, Ambiguous: false);
+        if (!string.Equals(platform.Trim(), "youtube", StringComparison.OrdinalIgnoreCase)) return default;
+
+        var handle = CustomerIdentity.IntakeHandleOf(typed);
+        if (handle.Length == 0) return default;
+        if (!string.Equals(handle, typed, StringComparison.Ordinal)
+            && FindByPlatformAndUsername(platform, handle) is { } bare)
+            return new TypedHandleMatch(bare, Ambiguous: false);
+
+        using var conn = _factory.Open();
+        var rows = conn.Query<Row>(
+            @"SELECT * FROM Customer
+              WHERE Platform = 'youtube' COLLATE NOCASE
+                AND PurgedAt IS NULL
+                AND LTRIM(TRIM(DisplayName), '@') = @handle COLLATE NOCASE
+              ORDER BY LastSeenAt DESC, Id
+              LIMIT 2",
+            new { handle }).ToList();
+        return rows.Count switch
+        {
+            0 => default,
+            1 => new TypedHandleMatch(Map(rows[0]), Ambiguous: false),
+            _ => new TypedHandleMatch(null, Ambiguous: true),
+        };
     }
 
     /// <summary>Birebir (Platform, Username), yoksa kimlik anahtarı (U7); ikisi de tutmazsa aynı
