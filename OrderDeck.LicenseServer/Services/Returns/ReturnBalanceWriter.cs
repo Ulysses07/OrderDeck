@@ -19,10 +19,19 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// <para><b>Kaydetmez.</b> Yalnız izleyiciye yazar; paketin tek SQL işlemi (G28) siparişler, stok, notlar ve mesajla
 /// birlikte kaydeder ya da hepsini geri alır. Kart yazıcısının "yeniden yükle, deltayı yeniden uygula" denemesi burada
 /// yoktur: dış işlemde yeniden denemek önceki yazımları sessizce geri alırdı. Dönen toplamın bayatlığını dış işlem şu üç
-/// yoldan görür ve bütün paketi geri alır: asıl müşterinin satırına araya giren yazım <c>UpdatedAt</c> jetonunda,
-/// satır yokken eşzamanlı açılan satır tekil indekste (<see cref="PersonBalance.IsDuplicateBalanceRow"/>), havuz kipinde
-/// iki okuma arasında değişen üyelik burada <see cref="DbUpdateConcurrencyException"/> ile. Satır izlendikten sonra asıl
-/// müşterinin grubu değişirse grup kancası onun jetonuna dokunur, kayıt yine jetonda çakışır.</para>
+/// yoldan görür ve bütün paketi geri alır: alacak var olan satıra yazıldıysa asıl müşterinin satırına araya giren yazım
+/// <c>UpdatedAt</c> jetonunda, satır yokken eşzamanlı açılan satır tekil indekste
+/// (<see cref="PersonBalance.IsDuplicateBalanceRow"/>), havuz kipinde iki okuma arasında değişen üyelik burada
+/// <see cref="DbUpdateConcurrencyException"/> ile. Satır izlendikten sonra asıl müşterinin grubu değişirse grup kancası
+/// onun jetonuna dokunur, kayıt yine jetonda çakışır; bu koruma yalnız asıl müşterinin satırı varken ve alacak ona
+/// yazılırken geçerlidir.</para>
+///
+/// <para><b>Görülmeyen dar pencereler.</b> Satır yokken (alacak INSERT ile yazılır) asıl müşterinin grubu ikinci üyelik
+/// okumasından sonra değişirse kancanın dokunacağı satır yoktur. Havuz kipinde öbür üyelerin bakiyesi ikinci okumayla
+/// kayıt arasında değişirse de görülmez: yalnız asıl müşterinin satırı jetonla korunur, plan öbür üyelerin satırına
+/// yazmayı yasaklar. Alacak 0 iken satır yazılmaz, jeton denetimi de yoktur (havuzda yalnız üyelik denetimi kalır). Bu
+/// durumlarda defter ve para doğrudur; yalnız mesajdaki kişi toplamı ("Bakiyeniz X ₺") bayat olabilir
+/// (<c>PersonBalance.DrawAsync</c>'in de aynı sınırı var).</para>
 /// </summary>
 public sealed class ReturnBalanceWriter(LicenseDbContext db, PersonBalance person)
 {
