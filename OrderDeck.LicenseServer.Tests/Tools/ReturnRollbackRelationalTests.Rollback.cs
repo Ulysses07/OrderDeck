@@ -256,9 +256,9 @@ public sealed partial class ReturnRollbackRelationalTests
     // ================================================================================================================
 
     /// <summary>
-    /// Açık lisansta (B) iki değişim notu açılır: +850 ₺ iki alacak, tek mesaj. A'ya dönülür: <c>/ready</c> başarılı,
-    /// notlardan birinin hedefinde olağan satış yazılır (5 → 4), iki not açık kalır; panelden biri “Gönderildi”, diğeri
-    /// “İptal” ile kapanır. B'ye dönülüp kararlar yinelenir: açık sayı 0, hedefte yalnız tek satış −1, ilk alacaklar ve
+    /// Açık lisansta (B) iki değişim notu açılır: toplam +1850 ₺ tek alacak (iki 1000 ₺ satır, ücret bir kez düşer),
+    /// tek mesaj. A'ya dönülür: <c>/ready</c> başarılı, notlardan birinin hedefinde olağan satış yazılır (5 → 4), iki not
+    /// açık kalır; panelden biri “Gönderildi”, diğeri “İptal” ile kapanır. B'ye dönülüp kararlar yinelenir: açık sayı 0, hedefte yalnız tek satış −1, ilk alacaklar ve
     /// mesaj sabit; aynı pakete ikinci POST reddedilir, bakiye ve bildirim artmaz. B ile A aynı ağaçtır (yeniden başlatma).
     /// </summary>
     [Fact]

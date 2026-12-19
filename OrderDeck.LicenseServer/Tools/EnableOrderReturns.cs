@@ -154,6 +154,9 @@ public static class EnableOrderReturns
             ? minClientVersion!.Trim()
             : string.IsNullOrWhiteSpace(minClientVersion) ? "TANIMSIZ" : "AYRIŞTIRILAMIYOR"));
         output.WriteLine($"Denetlenen etkin cihaz: {devices.Count}; eski: {old}; doğrulanamayan: {unverified}");
+        if (devices.Count == 0)
+            output.WriteLine("Uyarı: lisansta etkin cihaz yok; cihaz denetimi hiçbir cihaza bakmadan geçer. Sonradan "
+                + "etkinleşen eski masaüstü beş satış yolunda 409 alır.");
 
         var failing = new List<string>(3);
         if (min is null) failing.Add("alt sınır tanımsız ya da bozuk");

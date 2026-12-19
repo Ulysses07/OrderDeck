@@ -137,6 +137,50 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
         await RefusedAsync(late, "geciken eski yazım");
     }
 
+    /// <summary>
+    /// Eski parmak izi göçü de kanıtı düşürür: kanıtlı cihaz yeni parmak iziyle ve eskisini vererek yeniden
+    /// <c>activate</c> olunca ya da sürümsüz <c>validate</c> ile göçünce satır göçer, kanıt boşalır ve açılış reddedilir.
+    /// Güncel sürümlü <c>heartbeat</c> ile göçte satır göçer, kanıt yeni bildirimle aynı anda yeniden yazılır. Göç yeni
+    /// satır açmaz, eski parmak iziyle etkin satır kalmaz.
+    /// </summary>
+    [Fact]
+    public async Task CihazKaniti_EskiParmakIziGocu()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        await SlotsAsync(kit, 4);
+        var key = await KeyAsync(kit);
+        var from = NewFingerprint();
+        await LicenseCallAsync(kit, "activate", key, from, CurrentAgent);
+
+        foreach (var (name, action, agent, proven) in new (string, string, string?, bool)[]
+                 {
+                     ("eski izle activate", "activate", CurrentAgent, false),
+                     ("eski izle sürümsüz validate", "validate", null, false),
+                     ("eski izle güncel heartbeat", "heartbeat", CurrentAgent, true),
+                 })
+        {
+            await LicenseCallAsync(kit, "validate", key, from, CurrentAgent);
+            (await DeviceRowAsync(kit, from)).OrderReturnsVersionAt.Should().NotBeNull($"{name}: ön koşul kanıt");
+
+            var to = NewFingerprint();
+            await LicenseCallAsync(kit, action, key, to, agent, legacy: from);
+            var rows = await kit.ReadDbAsync(db => db.Activations.AsNoTracking()
+                .Where(a => a.LicenseId == kit.LicenseId && a.DeactivatedAt == null).ToListAsync());
+            var row = rows.Should().ContainSingle($"{name}: göç yeni satır açmaz").Which;
+            row.HardwareFingerprint.Should().Be(to, $"{name}: parmak izi göçtü");
+            if (proven)
+            {
+                row.OrderReturnsVersionAt.Should().NotBeNull(name).And.Be(row.LastSeenAt, name);
+            }
+            else
+            {
+                row.OrderReturnsVersionAt.Should().BeNull(name);
+                await RefusedAsync(kit, name);
+            }
+            from = to;
+        }
+    }
+
     // ================================================================================================================
     // Bütün etkin masaüstleri
     // ================================================================================================================
@@ -193,6 +237,28 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
                 .Should().BeTrue("komut kesinleşince kilit kalkar; sonradan gelen eskiyi beş yolda G15 reddeder");
             (await StampAsync(otherLicense)).Should().BeNull("başka lisans etkilenmez");
         }
+    }
+
+    /// <summary>
+    /// Etkin cihazı olmayan lisans denetimden boşuna geçer (0 eski, 0 doğrulanamayan) ve kural açılır; çıktı hiçbir
+    /// cihazın denetlenmediğini ayrıca söyler. Devre dışı kayıt cihaz sayılmaz. Etkin cihazı olan lisansta bu satır
+    /// yoktur. Sonradan etkinleşen eski masaüstünü beş yolda G15 reddeder.
+    /// </summary>
+    [Fact]
+    public async Task EtkinCihazYok_AcilirVeSoylenir()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        await DeviceAsync(kit, OldVersion, DateTimeOffset.UtcNow, evidence: true, deactivated: true);
+        var (exit, text) = await EnableAsync(kit.LicenseId);
+        exit.Should().Be(0, text);
+        text.Should().Contain("Denetlenen etkin cihaz: 0").And.Contain("etkin cihaz yok");
+        (await StampAsync(kit)).Should().NotBeNull();
+
+        var other = await kit.SecondLicenseAsync(SalesSyncMode.Off);
+        await DeviceAsync(other, CurrentVersion, DateTimeOffset.UtcNow, evidence: true);
+        (exit, text) = await EnableAsync(other.LicenseId);
+        exit.Should().Be(0, text);
+        text.Should().NotContain("etkin cihaz yok");
     }
 
     // ================================================================================================================
@@ -447,11 +513,20 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
             && a.DeactivatedAt == null));
 
     /// <summary>Masaüstünün lisans çağrısı (<c>validate</c>, <c>heartbeat</c>, <c>activate</c>); başarı beklenir.</summary>
-    private static async Task LicenseCallAsync(Kit kit, string action, string key, string fingerprint, string? agent)
+    private static async Task LicenseCallAsync(
+        Kit kit, string action, string key, string fingerprint, string? agent, string? legacy = null)
     {
-        object body = action == "activate"
-            ? new { licenseKey = key, hardwareFingerprint = fingerprint, machineName = (string?)null }
-            : new { licenseKey = key, hardwareFingerprint = fingerprint };
+        object body = (action, legacy) switch
+        {
+            ("activate", null) => new { licenseKey = key, hardwareFingerprint = fingerprint, machineName = (string?)null },
+            ("activate", _) => new
+            {
+                licenseKey = key, hardwareFingerprint = fingerprint, machineName = (string?)null,
+                legacyHardwareFingerprint = legacy,
+            },
+            (_, null) => new { licenseKey = key, hardwareFingerprint = fingerprint },
+            _ => new { licenseKey = key, hardwareFingerprint = fingerprint, legacyHardwareFingerprint = legacy },
+        };
         using var response = await OrderReturnsClientGateTests.SendAsync(
             kit.Client, $"/api/v1/licenses/{action}", body, agent);
         response.IsSuccessStatusCode.Should().BeTrue($"{action}: {response.StatusCode} {await response.Content.ReadAsStringAsync()}");
