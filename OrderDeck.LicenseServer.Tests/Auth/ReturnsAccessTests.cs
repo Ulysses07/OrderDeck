@@ -36,7 +36,13 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
     private sealed record LoginBody(string Token);
 
     /// <summary>İade bölümüyle işaretli panel eylemleri; her görev kendi eylemini ve aşağıdaki örneğini ekler.</summary>
-    private static readonly string[] ReturnsActions = ["PanelReturnsController.Search", "PanelReturnsController.Orders"];
+    private static readonly string[] ReturnsActions =
+    [
+        "PanelReturnsController.Search",
+        "PanelReturnsController.Orders",
+        "PanelReturnsController.PendingExchanges",
+        "PanelReturnsController.CloseExchange",
+    ];
 
     /// <summary>İade uçlarını açmayan seçimler: yalnız stok (8), katalog+stok (12), iade dışındaki sekiz izin (255), boş (0).</summary>
     private static readonly int[] DeniedReturnsMasks =
@@ -182,8 +188,9 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
     private sealed record ReturnsCase(
         string Action, Func<HttpClient, Task<HttpResponseMessage>> Send, Func<HttpResponseMessage, string, Task> ExpectOk);
 
-    /// <summary>Lisansta koşumda üretilen asıl müşteri ve onun Shipped dosyasına bağlı bir siparişi.</summary>
-    private sealed record ReturnsData(Guid CustomerId, string Name, Guid OrderId);
+    /// <summary>Lisansta koşumda üretilen asıl müşteri, onun Shipped dosyasına bağlı bir siparişi ve başka bir
+    /// siparişinden açılmış bekleyen değişim notu.</summary>
+    private sealed record ReturnsData(Guid CustomerId, string Name, Guid OrderId, Guid NoteId);
 
     private sealed record ReturnCustomer(Guid CustomerId, string Name, string? Username);
 
@@ -215,6 +222,29 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
                         .Should().Equal([data.OrderId], because);
                 }
             }),
+        new("PanelReturnsController.PendingExchanges",
+            client => client.GetAsync($"/api/panel/returns/pending-exchanges?customerId={data.CustomerId}"),
+            async (resp, because) =>
+            {
+                using (resp)
+                {
+                    var raw = await resp.Content.ReadAsStringAsync();
+                    resp.StatusCode.Should().Be(HttpStatusCode.OK, $"{because}: {raw}");
+                    using var json = JsonDocument.Parse(raw);
+                    json.RootElement.GetProperty("items").EnumerateArray()
+                        .Select(o => o.GetProperty("id").GetGuid())
+                        .Should().Equal([data.NoteId], because);
+                }
+            }),
+        // Sahip ve eleman aynı kararı verir: ilki kapatır, tekrar etkisizdir; ikisi de 204.
+        new("PanelReturnsController.CloseExchange",
+            client => client.PostAsJsonAsync($"/api/panel/returns/pending-exchanges/{data.NoteId}/close",
+                new { status = "Dispatched" }),
+            async (resp, because) =>
+            {
+                using (resp)
+                    resp.StatusCode.Should().Be(HttpStatusCode.NoContent, $"{because}: {await resp.Content.ReadAsStringAsync()}");
+            }),
     ];
 
     private static async Task<ReturnsData> SeedReturnsDataAsync(ApiFactory factory, Guid licenseId)
@@ -239,13 +269,30 @@ public sealed class ReturnsAccessTests(SqlServerContainerFixture sql)
             ShipmentId = shipment.Id, ShipmentSetAt = now.AddDays(-3),
             AddedAt = now.AddDays(-3), UpdatedAt = now.AddDays(-3),
         };
+        // Değişim olarak işlenmiş ayrı satır ve açık notu (G28'in yazacağı biçim); liste ve kapatma örneği için.
+        var batch = new ReturnBatch { LicenseId = licenseId, Id = Guid.NewGuid(), WpfCustomerId = customer.Id, CreatedAt = now };
+        var exchanged = new Order
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customer.Id.ToString("N"), Platform = customer.Platform,
+            Username = customer.Username, MessageText = "kazak", Code = $"D-{tag}", Price = 100m,
+            ShipmentId = shipment.Id, ShipmentSetAt = now.AddDays(-3), ReturnBatchId = batch.Id,
+            ReturnedAs = ReturnKind.Exchange, AddedAt = now.AddDays(-3), UpdatedAt = now,
+        };
+        var note = new PendingExchange
+        {
+            LicenseId = licenseId, Id = Guid.NewGuid(), BatchId = batch.Id, SourceOrderId = exchanged.Id,
+            WpfCustomerId = customer.Id, ProductId = Guid.NewGuid(), ProductVariantId = Guid.NewGuid(), Size = "L",
+            CreatedAt = now, Status = PendingExchangeStatus.Open,
+        };
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
         db.WpfCustomerProjections.Add(customer);
         db.Shipments.Add(shipment);
-        db.Orders.Add(order);
+        db.Orders.AddRange(order, exchanged);
+        db.ReturnBatches.Add(batch);
+        db.PendingExchanges.Add(note);
         await db.SaveChangesAsync();
-        return new ReturnsData(customer.Id, customer.FullName!, order.Id);
+        return new ReturnsData(customer.Id, customer.FullName!, order.Id, note.Id);
     }
 
     private sealed record Writes(int Batches, int Exchanges, int ClosedExchanges, int Orders, int Movements, int BalanceRows,

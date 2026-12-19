@@ -63,6 +63,36 @@ public sealed record ReturnOrderDto(
 public sealed record ReturnOptionsDto(decimal? Fee, int SettingsVersion, ReturnOrderDto[] Orders);
 
 /// <summary>
+/// Bekleyen değişim notunu elle kapatma (<c>POST /api/panel/returns/pending-exchanges/{id}/close</c>). Durum telde
+/// metindir; yalnız <see cref="PendingExchangeStatus.Dispatched"/> ("Gönderildi") ve
+/// <see cref="PendingExchangeStatus.Cancelled"/> ("İptal") kabul edilir.
+/// </summary>
+public sealed record CloseExchangeRequest(PendingExchangeStatus Status);
+
+/// <summary>
+/// Açık bir değişim notu (<c>GET /api/panel/returns/pending-exchanges</c>). <paramref name="CustomerId"/> ve
+/// <paramref name="Name"/> asıl müşterinindir; <paramref name="Code"/> dönen satırın kodu (kodsuz satırda boş metin).
+/// Hedef varyant, beden ve renk kayıt anındaki değerlerdir; varyant sonradan pasifleşse ya da değişse de aynı kalır.
+/// Telefon, tutar ve kaynak satışın kimliği taşınmaz.
+/// </summary>
+public sealed record PendingExchangeDto(
+    Guid Id,
+    Guid CustomerId,
+    string Name,
+    string Code,
+    Guid ProductVariantId,
+    string? Size,
+    string? Color,
+    DateTimeOffset CreatedAt);
+
+/// <summary>
+/// Açık notların bir sayfası, <c>(CreatedAt, Id)</c> artan sırada. Devamı varsa <paramref name="NextAt"/> ve
+/// <paramref name="NextId"/> son dönen notun iki değeridir ve birlikte dolar; sonraki istekte <c>afterAt</c> ve
+/// <c>afterId</c> olarak aynen geri gönderilir. Son sayfada ikisi de boştur.
+/// </summary>
+public sealed record PendingExchangePage(PendingExchangeDto[] Items, DateTimeOffset? NextAt, Guid? NextId);
+
+/// <summary>
 /// İade isteği biçim ya da tutar kuralına uymuyor (uçta 400). <see cref="Code"/> telde problem başlığıdır.
 /// </summary>
 public sealed class InvalidReturnException(string code) : Exception(code)

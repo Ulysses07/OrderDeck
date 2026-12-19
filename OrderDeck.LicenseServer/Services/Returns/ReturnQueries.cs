@@ -33,6 +33,18 @@ public sealed class ReturnQueries
     /// <summary>Tek sorguya giren en çok Id (SQL Server'ın 2100 parametre sınırının altında).</summary>
     private const int LoadChunk = 1000;
 
+    /// <summary>Bekleyen not sayfasının varsayılan boyutu.</summary>
+    public const int DefaultExchangePage = 50;
+
+    /// <summary>Bekleyen not sayfasının en büyük boyutu; en küçüğü 1.</summary>
+    public const int MaxExchangePage = 100;
+
+    /// <summary>İmlecin yalnız bir değeri geldi (uçta 400).</summary>
+    public const string CodeInvalidCursor = "invalid-cursor";
+
+    /// <summary>Sayfa boyutu 1–<see cref="MaxExchangePage"/> dışında (uçta 400).</summary>
+    public const string CodeInvalidPageSize = "invalid-page-size";
+
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _resolver;
     private readonly ReturnPaymentEvidence _evidence;
@@ -174,6 +186,79 @@ public sealed class ReturnQueries
             .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog, payments[x.Order.Id]))
             .ToArray();
         return new ReturnOptionsDto(settings.Fee, settings.Version, orders);
+    }
+
+    /// <summary>
+    /// Lisansın açık değişim notları (iade planı G27): <c>(CreatedAt, Id)</c> artan sırada, imleçten sonraki en çok
+    /// <paramref name="take"/> not. Lisans, açık durum ve varsa müşteri süzgeci sayfalamadan önce uygulanır. Müşteri
+    /// verilirse kimlik asıl kayda çözülür (kopyanınki de gelebilir); asıl kaydın ve birleşmiş kopyalarının notları
+    /// taranır: not açıldığı andaki asıl kaydın kimliğini taşır, o kayıt sonradan başkasına birleşmiş olabilir.
+    ///
+    /// <para>İmleç son dönen notun iki değeridir, notun kendisi değil: arada kapanan not sonrakini atlatmaz. Devamı
+    /// varsa yalnız o zaman dolar (bir fazla satır okunur). Satırın müşterisi ve adı asıl kayıttandır, ad yoksa kaynak
+    /// satırın takma ya da kullanıcı adı; kod kaynak satırındır. Beden, renk ve hedef kayıt anındaki değerlerdir. Telefon,
+    /// tutar ve kaynak satış kimliği dönmez. Salt okuma.</para>
+    /// </summary>
+    /// <param name="licenseId">Çağıranın çözdüğü lisans.</param>
+    /// <param name="customerId">Süzülecek müşteri; boşsa lisansın bütün açık notları.</param>
+    /// <param name="afterAt">İmlecin anı; <paramref name="afterId"/> ile birlikte verilir ya da ikisi de boş kalır.</param>
+    /// <param name="afterId">İmlecin not kimliği.</param>
+    /// <param name="take">Sayfa boyutu, 1–<see cref="MaxExchangePage"/>.</param>
+    /// <param name="ct">İptal jetonu.</param>
+    /// <exception cref="InvalidReturnException"><see cref="CodeInvalidCursor"/>: imlecin yalnız bir değeri var;
+    /// <see cref="CodeInvalidPageSize"/>: sayfa boyutu aralık dışında. Sorgu çalışmaz.</exception>
+    public async Task<PendingExchangePage> PendingExchangesAsync(
+        Guid licenseId, Guid? customerId, DateTimeOffset? afterAt, Guid? afterId, int take, CancellationToken ct)
+    {
+        if ((afterAt is null) != (afterId is null)) throw new InvalidReturnException(CodeInvalidCursor);
+        if (take is < 1 or > MaxExchangePage) throw new InvalidReturnException(CodeInvalidPageSize);
+
+        var notes = _db.PendingExchanges.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && p.Status == PendingExchangeStatus.Open);
+        if (customerId is { } selected)
+        {
+            var canonical = await _resolver.CanonicalOfAsync(licenseId, selected, ct);
+            var person = (await _resolver.CopiesOfAsync(licenseId, [canonical], ct)).Prepend(canonical).ToList();
+            notes = notes.Where(p => person.Contains(p.WpfCustomerId));
+        }
+        if (afterAt is { } at && afterId is { } after)
+            notes = notes.Where(p => p.CreatedAt > at || (p.CreatedAt == at && p.Id.CompareTo(after) > 0));
+
+        var rows = await notes
+            .OrderBy(p => p.CreatedAt).ThenBy(p => p.Id)
+            .Take(take + 1)
+            .Select(p => new { p.Id, p.WpfCustomerId, p.SourceOrderId, p.ProductVariantId, p.Size, p.Color, p.CreatedAt })
+            .ToListAsync(ct);
+        var more = rows.Count > take;
+        if (more) rows.RemoveAt(take);
+        if (rows.Count == 0) return new PendingExchangePage([], null, null);
+
+        var sourceIds = rows.Select(r => r.SourceOrderId).ToList();
+        var sources = await _db.Orders.AsNoTracking()
+            .Where(o => o.LicenseId == licenseId && sourceIds.Contains(o.Id))
+            .Select(o => new { o.Id, o.Code, o.DisplayName, o.Username })
+            .ToDictionaryAsync(o => o.Id, ct);
+        var canonicalOf = await _resolver.CanonicalOfAsync(licenseId, rows.Select(r => r.WpfCustomerId), ct);
+        var canonicalIds = canonicalOf.Values.Distinct().ToList();
+        var names = await _db.WpfCustomerProjections.AsNoTracking()
+            .Where(p => p.LicenseId == licenseId && canonicalIds.Contains(p.Id))
+            .Select(p => new { p.Id, p.FullName, p.DisplayName, p.Username })
+            .ToDictionaryAsync(p => p.Id, p => FirstFilled(p.FullName, p.DisplayName, p.Username), ct);
+
+        var items = rows
+            .Select(r =>
+            {
+                var customer = canonicalOf[r.WpfCustomerId];
+                var source = sources.GetValueOrDefault(r.SourceOrderId);
+                var name = names.GetValueOrDefault(customer) ?? FirstFilled(source?.DisplayName, source?.Username) ?? "";
+                return new PendingExchangeDto(
+                    r.Id, customer, name, source?.Code ?? "", r.ProductVariantId, r.Size, r.Color, r.CreatedAt);
+            })
+            .ToArray();
+        var last = rows[^1];
+        return more
+            ? new PendingExchangePage(items, last.CreatedAt, last.Id)
+            : new PendingExchangePage(items, null, null);
     }
 
     /// <summary>

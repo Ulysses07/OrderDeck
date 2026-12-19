@@ -468,6 +468,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnQueries>();
         // İade matrahının ödeme kanıtı (G08); G23 listesi okur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnPaymentEvidence>();
+        // Bekleyen değişim notunun elle kapatılması (G25); G27 kapatma ucu kullanır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.PendingExchangeService>();
         builder.Services.AddSingleton<WhatsAppLinkBuilder>();
         // Tekil: bağımlılıkları (IHttpClientFactory/IMemoryCache/IConfiguration) tekil.
         // Cache'in paylaşılması önemli — istemcinin canlı doğrulaması ile gönderimdeki
