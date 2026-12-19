@@ -516,6 +516,11 @@ public sealed class PanelReturnsConcurrencyTests(SqlServerContainerFixture sql) 
     /// <summary>
     /// Kayıt kancasının içinde: öbür işlem bu veritabanında bir kilit beklemeye başlayınca true; kilide takılmadan
     /// biterse ya da 30 sn içinde beklemeye girmezse false. Bekleme <c>sys.dm_tran_locks</c>'tan ayrı bağlamla okunur.
+    /// <para>Sayım bilerek veritabanı geneli, geç gelen işlemin oturumuna daraltılmaz: her test kendi veritabanında, koleksiyon
+    /// testleri sırayla koşar ve öndeki işlem kayıt kancasında park edilmiştir; bu veritabanında bekleyebilecek tek istek
+    /// geç gelen işlemdir. Aynı veritabanına yazan arka plan işi eklenirse sorgu o oturuma
+    /// (<c>sys.dm_exec_requests.blocking_session_id</c>) daraltılmalı. Görünüm <c>VIEW SERVER STATE</c> ister
+    /// (Testcontainers'ın <c>sa</c> girişinde var).</para>
     /// </summary>
     private static async Task<bool> WaitsOnLockAsync(Setup s, Task other)
     {

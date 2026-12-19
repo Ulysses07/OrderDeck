@@ -241,9 +241,9 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
         /// <summary>
         /// Sahip önce güncel panelle kaydolur, sonra aynı cihaz eski sürüme döner: eski kayıt 204 alır ve kurulumun
         /// bağını pasifleştirir. Eski uygulamada çıkış kaydı kaldırmaz (yapay DELETE yok). Aynı cihazda kutucukları
-        /// açık lisansın elemanı başlıksız kaydolunca 409, güncel panelde 0 seçimli eleman 403 alır (yalnız iade G29'dan beri
-        /// kullanılabilir bölümdür, kaydolabilir).
-        /// Hiçbirinde etkin bağ oluşmaz, reddedilen istek satırlara dokunmaz; sahibin başka cihazındaki bağ kalır.
+        /// açık lisansın elemanı başlıksız kaydolunca 409, güncel panelde 0 seçimli eleman 403 alır. Hiçbirinde etkin
+        /// bağ oluşmaz, reddedilen istek satırlara dokunmaz; sahibin başka cihazındaki bağ kalır. Yalnız iade seçimli
+        /// eleman (G29'dan beri kullanılabilir bölüm) aynı cihazda kaydolur ve bağ ona yazılır.
         /// </summary>
         [Fact]
         public async Task OrtakAndroid_SahipKaydiHesapDegisinceKullanilmaz()
@@ -297,11 +297,21 @@ public class PanelDevicesControllerTests : IClassFixture<ApiFactory>
             kept.RegisteredAsOwner.Should().BeTrue();
             kept.OperatorId.Should().BeNull();
             kept.BindingId.Should().Be(otherBinding);
+
+            // Yalnız iade seçimli eleman (G29'dan beri kullanılabilir bölüm) aynı cihazda güncel panelle kaydolur.
+            var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
+            using var returnsPanel = Client(factory, await LoginAsync(factory, returnsOnly), currentPanel: true);
+            var returnsBinding = Guid.NewGuid();
+            await ExpectNoContentAsync(PostAsync(returnsPanel, shared, returnsBinding), "yalnız 256");
+            var bound = (await ActiveAsync(factory, shared)).Should().ContainSingle("yalnız 256").Which;
+            bound.RegisteredAsOwner.Should().BeFalse();
+            bound.OperatorId.Should().Be(returnsOnly.Id);
+            bound.BindingId.Should().Be(returnsBinding);
         }
 
         /// <summary>
-        /// Sahipten 0'a geçiş (yalnız iade G29'dan beri kayıt hakkı verir): önceki bağı yeni oturum cihaz kimliği, bağ ve adresle kaldırır (204).
-        /// Eksik veya yanlış üçlü hiçbir kaydı silmez; kaldırma kayıt ya da liste hakkı vermez. Sonraki izinli eleman
+        /// Sahipten 0'a geçiş (yalnız iade G29'dan beri kayıt hakkı verir): önceki bağı yeni oturum cihaz kimliği, bağ
+        /// ve adresle kaldırır (204). Eksik veya yanlış üçlü hiçbir kaydı silmez; kaldırma kayıt ya da liste hakkı vermez. Sonraki izinli eleman
         /// kaydolur; önceki bağla gelen gecikmiş silme yeni bağı etkilemez. Başka hesaba geçişte yalnız tam üçlü
         /// eski kaydı kaldırır; aynı adresin yeni hesaptaki kaydı öncekini pasifleştirir. Sahibin diğer cihazı ve
         /// yanıtlar değişmez.
