@@ -173,8 +173,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         ShipmentRepository? shipments = null,
         ILabelEditor? editor = null,
         ILogger<CustomerDetailViewModel>? log = null,
-        CatalogReplicaRepository? catalog = null)
+        CatalogReplicaRepository? catalog = null,
+        SalesChangesPullService? salesPull = null)
     {
+        _salesPull = salesPull;
         _customers = customers;
         _labels = labels;
         _labelService = labelService;
@@ -537,6 +539,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             var result = await _editor.CancelAsync(targets, reason);
             ReloadLabels();
             LabelsMessage = result.ProblemText;
+            RefreshOffBroadcastSaleAvailability();   // m2: komutun sonucu bağlantı ölçüsünü değiştirmiş olabilir
             if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
             // For each cancelled label that has backups, surface the transfer
@@ -578,6 +581,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
             var result = await _editor.UncancelAsync(targets);
             ReloadLabels();
             LabelsMessage = result.ProblemText;
+            RefreshOffBroadcastSaleAvailability();   // m2: komutun sonucu bağlantı ölçüsünü değiştirmiş olabilir
         }
         catch (Exception ex)
         {
@@ -599,6 +603,11 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     private const string OffBroadcastSaleAddedMessage =
         "Yayın dışı satış eklendi. Etiket sağ paneldeki \"Yayın dışı\" listesinden basılır.";
 
+    /// <summary>m3 (PM kararı): canlı yayın sürerken kart yalnız bu yayının etiketlerini gösterir, "Yayın dışı" listesi
+    /// yayın bitene kadar açılmaz; metin etiketin ne zaman basılacağını söyler.</summary>
+    private const string OffBroadcastSaleAddedDuringStreamMessage =
+        "Yayın dışı satış eklendi. Etiket yayın bitince sağ paneldeki \"Yayın dışı\" listesinden basılır.";
+
     /// <summary>"Ürün ekle" görünür mü: mod On ve katalog kopyası ile çekmece verilmiş.</summary>
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(AddOffBroadcastSaleCommand))]
@@ -613,7 +622,55 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// <summary>Açık "Ürün ekle" çekmecesinin içeriği; kapalıyken null.</summary>
     internal OffBroadcastSaleViewModel? OffBroadcastSale { get; private set; }
 
-    /// <summary>Kip ve hazır bilgisi yalnız bellekten ve yerel kipten okunur (ağa gitmez).</summary>
+    /// <summary>Satış turunun bitişi (m2): DI verir; verilmezse "Ürün ekle" yalnız açılışta ve kartın kendi işlemlerinden
+    /// sonra okunur.</summary>
+    private readonly SalesChangesPullService? _salesPull;
+
+    /// <summary>İzleme başladığında çağıranın bağlamı (uygulamada arayüz iş parçacığı); null ise doğrudan okunur.</summary>
+    private SynchronizationContext? _salesWatchContext;
+
+    private bool _watchingSales;
+
+    /// <summary>
+    /// Kart açıkken (çekmece yüklüyken; m2) her satış turunun bitişinde (<see cref="SalesChangesPullService.TourCompleted"/>)
+    /// "Ürün ekle" yeniden okunur: tur <c>sales/state</c>'i (sunucunun yayın dışı satışı açması, kip) ve bağlantıyı
+    /// yeniler. Tur arka planda biter; okuma bu çağrının bağlamına taşınır. Kart kapanınca <see cref="StopSalesStateWatch"/>.
+    /// </summary>
+    internal void StartSalesStateWatch()
+    {
+        if (_salesPull is null || _watchingSales) return;
+        _salesWatchContext = SynchronizationContext.Current;
+        _watchingSales = true;
+        _salesPull.TourCompleted += OnSalesTourCompleted;
+    }
+
+    /// <summary>Kart kapandı: tur bitişi artık okunmaz.</summary>
+    internal void StopSalesStateWatch()
+    {
+        if (_salesPull is null || !_watchingSales) return;
+        _salesPull.TourCompleted -= OnSalesTourCompleted;
+        _watchingSales = false;
+    }
+
+    private void OnSalesTourCompleted(object? sender, EventArgs e)
+    {
+        void Apply()
+        {
+            if (!_watchingSales) return;
+            try { RefreshOffBroadcastSaleAvailability(); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log?.LogWarning(ex, "Yayın dışı satış: \"Ürün ekle\" durumu tazelenemedi; sonraki turda yeniden");
+            }
+        }
+
+        if (_salesWatchContext is { } context) context.Post(_ => Apply(), null);
+        else Apply();
+    }
+
+    /// <summary>Kip ve hazır bilgisi yalnız bellekten ve yerel kipten okunur (ağa gitmez). Açılışta, kartın komutlarından
+    /// sonra (bağlantı ölçüsü komut sonucuyla değişir) ve kart açıkken her satış turunun bitişinde
+    /// (<see cref="StartSalesStateWatch"/>).</summary>
     private void RefreshOffBroadcastSaleAvailability()
     {
         var reason = _editor.OffBroadcastSaleBlockedReason;
@@ -639,7 +696,9 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         sale.LabelsAdded += (_, _) =>
         {
             ReloadLabels();
-            LabelsMessage = OffBroadcastSaleAddedMessage;
+            LabelsMessage = _sessions.GetActive() is null
+                ? OffBroadcastSaleAddedMessage
+                : OffBroadcastSaleAddedDuringStreamMessage;
         };
         OffBroadcastSale = sale;
         try
