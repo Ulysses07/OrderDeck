@@ -62,6 +62,7 @@ public sealed record LabelServerState(
 /// <param name="Current">Sunucunun güncel satırı; reddedilen eklemede (sunucuda satır yok) boş.</param>
 /// <param name="ReplayUndo">Sevk öncesi geri alma gönderildi. Yereldeki son iptal henüz gönderilmedi.</param>
 /// <param name="CancelAccepted">Birleştirmenin iptal birimini yazma kararı. Eski sunucuda boş.</param>
+/// <param name="DeferredUnits">Tekrarlanan geri almadan sonra düzenlenen ve henüz gönderilmeyen birimler.</param>
 public sealed record LabelPushVerdict(
     string LabelId,
     long Revision,
@@ -70,7 +71,8 @@ public sealed record LabelPushVerdict(
     string? Reason,
     LabelServerState? Current,
     bool ReplayUndo = false,
-    bool? CancelAccepted = null);
+    bool? CancelAccepted = null,
+    IReadOnlyList<string>? DeferredUnits = null);
 
 /// <summary><see cref="SalesPushApply.Apply"/>'ın sonucu.</summary>
 public enum LabelPushApplyStatus
@@ -113,6 +115,7 @@ public sealed record LabelPushApplyResult(
 ///
 /// <para><b>Ne yazılır.</b> <c>ignored</c>: yalnız yok sayılan birimler (<c>ignoredUnits</c>) <c>current</c>'tan —
 /// öbür birimleri sunucu push'tan aldı. <c>rejected</c> yanıtında bütün birimler <c>current</c>'tan alınır.
+/// Geri alma tekrarında sonradan değişen birimler korunur ve kendi onayını bekler.
 /// Ara geri almada iptal birimi yazılabildiyse henüz gönderilmemiş son iptal ve stok onayı bekler.
 /// Oluşum alanları ve CustomerId hiç yazılmaz (DM4; <see cref="LabelServerState"/>'te yoklar).
 /// Kargo bağı GUID olarak karşılaştırılır: aynı dosyanın başka yazımı bağ değişikliği sayılmaz.</para>
@@ -207,17 +210,23 @@ public sealed class SalesPushApply
         var keepFinalCancel = legacyReplay || (verdict.ReplayUndo && verdict.CancelAccepted == true);
         if (keepFinalCancel) write.Remove(SalesPushUnits.Cancel);
         else if (verdict.ReplayUndo) write.Add(SalesPushUnits.Cancel);
+        // Makbuz yalnız ilk gönderimin alanlarını onaylar. Sonraki düzenlemeler
+        // ilk yanıt reddedilmiş olsa da sevkten önce kendi kararını alır.
+        var deferred = verdict.DeferredUnits is { Count: > 0 };
+        if (verdict.DeferredUnits is { } units) write.ExceptWith(units);
         var before = Units.Of(row);
         var after = before.Take(current, write);
         var changed = before.ChangedUnits(after);
-        var printDiscard = verdict.IgnoredUnits.Contains(SalesPushUnits.Print, StringComparer.Ordinal)
+        var printDiscard = write.Contains(SalesPushUnits.Print)
+                           && verdict.IgnoredUnits.Contains(SalesPushUnits.Print, StringComparer.Ordinal)
                            && before.PrintedAt is not null
                            && current.PrintedAt is null;
 
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
         var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
             WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock,
-                legacyReplay ? null : current.Version, keepFinalCancel));
+                legacyReplay || (deferred && verdict.CancelAccepted != true) ? null : current.Version,
+                keepFinalCancel, deferred));
         var deltas = ShipmentDeltas(before, after);
         var shipments = deltas.Count == 0
             ? ShipmentAdjustResult.None
@@ -244,7 +253,7 @@ public sealed class SalesPushApply
     /// geri dönüşte oynamasın). F05 koşulu yazımda da (okumayla aynı işlemde zaten tutar).</summary>
     private static void WriteLabel(
         IDbConnection conn, IDbTransaction tx, string id, long revision, Units u, IReadOnlyCollection<string> changed,
-        long now, StockConfirmation stock, int? serverVersion, bool undoAccepted = false)
+        long now, StockConfirmation stock, int? serverVersion, bool keepFinalCancel = false, bool deferred = false)
     {
         var written = conn.Execute(
             @"UPDATE Label SET
@@ -258,15 +267,16 @@ public sealed class SalesPushApply
                      PrintedAt        = CASE WHEN @wPrint = 1 THEN @PrintedAt ELSE PrintedAt END,
                      PrintBatchId     = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
-                     SyncedAt = CASE WHEN @undoAccepted THEN SyncedAt ELSE @now END,
-                     StockSyncedAt = CASE WHEN @undoAccepted THEN StockSyncedAt ELSE @StockSyncedAt END,
-                     StockWaitLicenseId = CASE WHEN @undoAccepted THEN StockWaitLicenseId ELSE @StockWaitLicenseId END,
-                     StockInReplica = CASE WHEN @undoAccepted THEN StockInReplica ELSE @StockInReplica END,
+                     SyncedAt = CASE WHEN @pending THEN SyncedAt ELSE @now END,
+                     StockSyncedAt = CASE WHEN @pending THEN StockSyncedAt ELSE @StockSyncedAt END,
+                     StockWaitLicenseId = CASE WHEN @pending THEN StockWaitLicenseId ELSE @StockWaitLicenseId END,
+                     StockInReplica = CASE WHEN @pending THEN StockInReplica ELSE @StockInReplica END,
                      ServerVersion = COALESCE(@serverVersion, ServerVersion)
               WHERE Id = @id AND Revision = @revision",
             new
             {
-                id, revision, now, serverVersion, undoAccepted, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
+                id, revision, now, serverVersion, pending = keepFinalCancel || deferred,
+                stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
                 wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
                 wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
                 wBackup = changed.Contains(SalesPushUnits.Backup) ? 1 : 0,
@@ -285,7 +295,7 @@ public sealed class SalesPushApply
             }, tx);
         if (written != 1)
             throw new InvalidOperationException("Etiket aynı işlemde okunduğu hâlde bulunamadı; yanıt uygulanmadı.");
-        if (undoAccepted) LabelRepository.AcknowledgeUndo(conn, tx, id, revision);
+        if (keepFinalCancel || deferred) LabelRepository.AcknowledgeUndo(conn, tx, id, revision, deferred, keepFinalCancel);
         else LabelRepository.ClearAcknowledgedCancellationOrder(conn, tx, [id]);
     }
 

@@ -21,8 +21,8 @@ namespace OrderDeck.App.Services.Sync;
 /// <c>Protocol = 2</c>, görülen kip) ve <c>Format = 2</c>'yi taşır; her etiket 048 alanlarını, yedek ebeveynini,
 /// kargo bağını ve <c>baseVersion = ServerVersion</c>'ı. Yanıt öğe başınadır: <c>applied</c> satırda
 /// <c>SyncedAt</c> ve <c>StockSyncedAt</c> tek kısa işlemde, F05 karşılaştır-ve-yaz kuralıyla yazılır;
-/// <c>ServerVersion</c> aynı işlemde, satır uçuşta değişmiş olsa da (sunucu o sürümde; bkz.
-/// <see cref="LabelRepository.MarkSyncedBatch"/>). Durumsuz öğe ya da v1 listesi eski sunucudur — bugünkü gibi
+/// iptal birimi açıkça reddedilmemişse uçuşta değişen satır da yazımın <c>ServerVersion</c> değerini alır
+/// (<see cref="LabelRepository.MarkSyncedBatch"/>). Durumsuz öğe ya da v1 listesi eski sunucudur — bugünkü gibi
 /// onaylanır, sürüm bilinmez. Kopya kimliği
 /// eksik ya da bozuksa gönderim durmaz, zarfsız (v1) gövde gider (<see cref="SalesSyncEnvelope.ForPush"/>); geri
 /// yüklemeden sonra hello gidene kadar tur atlanır (§8.7).</para>
@@ -450,6 +450,7 @@ public sealed class SessionOrderSyncService
         var batch = _labels.GetUnsyncedForPush(OrderBatchSize);
         if (batch.Count == 0) return (0, true);
 
+        if (envelope.IsV2) _labels.RememberUndoAttempts(batch);
         var items = batch.Select(ToSyncOrderItem).ToList();
         // Bu istemci katalog kimliği gönderebiliyor; sunucu stok hareketini yalnız bu bayrak açıkken üretiyor.
         var request = envelope.IsV2
@@ -507,14 +508,8 @@ public sealed class SessionOrderSyncService
             string? serverShipment = null;
             if (byId.TryGetValue(items[i].Id, out var r) && !r.IsLegacy)
             {
-                if (r.UndoReceiptOnly && batch[i].UndoOperationId is not null && !batch[i].ReplayUndo)
-                {
-                    // Yanıt kaybından sonra aynı geri almayla başka bir düzenleme de gelebilir.
-                    // Yalnız geri almayı kuyruktan düşür. Güncel satır sonraki turda kendi onayını alır.
-                    acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, r.CancelAccepted == true ? r.Version : null,
-                        ReplayUndo: true, CancelAccepted: r.CancelAccepted));
-                    continue;
-                }
+                // UndoReceiptOnly de ilk gönderimin tam kararıdır. Tekrarda o birimler gönderildi,
+                // sonradan değişenler DeferredUnits içinde ayrı bir gönderimi bekliyor.
                 switch (r.Status)
                 {
                     // İki boş iptal değerinde de sunucu ara adımı yazamamış olabilir.
@@ -536,11 +531,11 @@ public sealed class SessionOrderSyncService
                 }
             }
             acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, version, shipmentKnown, serverShipment,
-                batch[i].ReplayUndo, r?.CancelAccepted));
+                batch[i].ReplayUndo, r?.CancelAccepted, batch[i].DeferredUnits is { Count: > 0 }));
         }
 
         // F05: onay Revision karşılaştırmalı; uçuş sırasında değişen satır onaylanmaz, sonraki tur güncel hâliyle
-        // gönderir. Uçuşta değişmişse yalnız iptal birimini de kabul eden yazımın sürümü aktarılır.
+        // gönderir. İptal birimi açıkça reddedilmişse değişen satıra sürüm aktarılmaz.
         _labels.MarkSyncedBatch(acks, now, licenseId);
         return (verdicts, unknown);
     }
@@ -556,14 +551,16 @@ public sealed class SessionOrderSyncService
         r.Current is { } c
             ? new LabelServerState(
                 // Ara onayın sürümü sabittir. Güncel satır araya giren bir komuta ait olabilir.
-                pushed.ReplayUndo && r.CancelAccepted == true ? r.Version ?? c.Version : c.Version,
+                (pushed.ReplayUndo || r.UndoReceiptOnly) && r.CancelAccepted == true
+                    ? r.Version ?? c.Version : c.Version,
                 c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
                 c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
                 c.ShipmentId?.ToString("N"),
                 c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq)
             : null,
         pushed.ReplayUndo,
-        r.CancelAccepted);
+        r.CancelAccepted,
+        pushed.DeferredUnits);
 
     /// <summary>
     /// <c>ignored</c> ve <c>rejected</c> satırlarda sunucunun değeri — etiket başına kendi kilitli işleminde

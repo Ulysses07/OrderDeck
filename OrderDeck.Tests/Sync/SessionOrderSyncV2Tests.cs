@@ -355,6 +355,16 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
 
     private async Task OtherCancellationAsync(Guid order, string kind)
     {
+        var items = new[] { order };
+        var payload = kind == "cancel"
+            ? JsonSerializer.SerializeToElement(new { items, reason = "customer" })
+            : JsonSerializer.SerializeToElement(new { items });
+        await OtherCommandAsync(order, kind, payload);
+        _server.Order(order)!.CancelSetAt.Should().NotBeNull();
+    }
+
+    private async Task OtherCommandAsync(Guid order, string kind, JsonElement payload)
+    {
         _server.ReleaseSession(Guid.Parse(_sessionId));
         _server.Mode = 1;
         _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
@@ -362,14 +372,259 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         using var http = new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.16");
         var other = new LicenseApiClient(http, new LicenseTokenStore());
-        var items = new[] { order };
-        var payload = kind == "cancel"
-            ? JsonSerializer.SerializeToElement(new { items, reason = "customer" })
-            : JsonSerializer.SerializeToElement(new { items });
         var command = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
             Guid.NewGuid(), _server.OtherReplicaId, 2, 1, kind, payload, [new(order, _server.Order(order)!.Version)]));
         command.StatusCode.Should().Be(200);
-        _server.Order(order)!.CancelSetAt.Should().NotBeNull();
+    }
+
+    private void Duzelt(string id)
+    {
+        using var write = DbWrite.Begin(_db);
+        _labels.UpdatePriceForCorrection(id, 1000m, true, false, false, 800m, 125, write).Should().Be(1);
+        write.Commit();
+    }
+
+    private void AcilistaHeld(string file, decimal amount)
+    {
+        _server.Mode = 1;
+        _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
+        _server.SeedShipment(new FakeSalesServer.ShipmentBody(Guid.Parse(file), _customerId, "held", amount,
+            DateTimeOffset.FromUnixTimeSeconds(100), DateTimeOffset.FromUnixTimeSeconds(110), null),
+            origin: ReplicaId, derived: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NormalGeriAlma_KayipYanittaYokSayilanFiyat_BaskaKopyaninDuzeltmesiniEzmez(bool laterPrint)
+    {
+        var file = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(file, _customerId, ShipmentStatus.Held, 100, 110, null, 1000m, SyncedAt: 120));
+        var id = AddLabel(1000m, printedAt: laterPrint ? null : 100);
+        var order = Guid.Parse(id);
+        Sql("UPDATE Label SET ShipmentId = @file WHERE Id = @id", new { file, id });
+        await _svc.SyncOnceAsync();
+        _labels.MarkCancelled([id], 115, "customer");
+        _labels.Uncancel([id]);
+        AcilistaHeld(file, 1000m);
+        await OtherCommandAsync(order, "set-code-price", JsonSerializer.SerializeToElement(new
+        {
+            sessionId = Guid.Parse(_sessionId), alsoSelectedIds = new[] { order }, newPrice = 800m,
+        }));
+        _server.Order(order)!.PriceSetAt.Should().NotBeNull();
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        _server.Order(order)!.Row.Price.Should().Be(800m);
+        Local(id).SyncedAt.Should().BeNull();
+        var batch = Guid.NewGuid().ToString("N");
+        if (laterPrint) _labels.MarkPrintedBatch([(id, 1)], 125, batch);
+
+        var sender = ShipmentSender(shipments);
+        await SyncFlushService.DrainSalesAsync(_svc, sender)(default);
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        await sender.SyncOnceAsync();
+        _server.Order(order)!.Row.Price.Should().Be(800m, "yok sayılan eski fiyat yeni sürümle yinelenemez");
+        _labels.GetById(id)!.Price.Should().Be(800m);
+        _labels.GetPaidPrices([id])[id].Should().Be(1000m);
+        if (laterPrint)
+        {
+            _server.Order(order)!.Row.PrintBatchId.Should().Be(batch);
+            _server.Order(order)!.Row.PrintedAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(125));
+        }
+        _server.Shipment(Guid.Parse(file))!.Row.CumulativeAmount.Should().Be(800m);
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NormalGeriAlma_UcustaFiyatVeYenidenIptal_FiyatSevktenOnceKendiOnayiniAlir(bool otherUndo)
+    {
+        var (shipments, file, id) = await IptalliHeldAsync(120, 1000m, printedAt: 100);
+        var order = Guid.Parse(id);
+        _labels.Uncancel([id]);
+        var hold = _server.Hold(FakeSalesServer.OrdersSync);
+        var flight = _svc.SyncOnceAsync();
+        try
+        {
+            await hold.Arrived.WaitAsync(TestPatience.Upper);
+            Duzelt(id);
+            shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+            _labels.MarkCancelled([id], 150, "customer");
+            AcilistaHeld(file, 0m);
+            if (otherUndo) await OtherCancellationAsync(order, "uncancel");
+        }
+        finally { hold.Release(); }
+        await flight;
+        Local(id).SyncedAt.Should().BeNull();
+        var sender = ShipmentSender(shipments);
+        await SyncFlushService.DrainSalesAsync(_svc, sender)(default);
+        await sender.SyncOnceAsync();
+
+        var saved = _server.Order(order)!.Row;
+        saved.CancelledAt.Should().Be(otherUndo ? null : DateTimeOffset.FromUnixTimeSeconds(150));
+        saved.Price.Should().Be(800m, "fiyat ayrı bir kabul veya ret almalı");
+        saved.PaidPrice.Should().Be(1000m);
+        _labels.GetById(id)!.CancelledAt.Should().Be(otherUndo ? null : 150L);
+        _labels.GetById(id)!.Price.Should().Be(800m);
+        Local(id).SyncedAt.Should().NotBeNull();
+        _server.Shipment(Guid.Parse(file))!.Row.Status.Should().Be("shipped");
+        _server.Shipment(Guid.Parse(file))!.Row.CumulativeAmount.Should().Be(800m);
+        new CustomerRepository(_db).GetById(_customerId)!.TotalAmount.Should().Be(otherUndo ? 800m : 0m);
+    }
+
+    [Fact]
+    public async Task NormalGeriAlma_Reddedilince_BekleyenFiyatSunucudakiIptaliGeriAlmaz()
+    {
+        var (shipments, file, id) = await IptalliHeldAsync(120, 1000m, printedAt: 100);
+        var order = Guid.Parse(id);
+        _labels.Uncancel([id]);
+        AcilistaHeld(file, 0m);
+        await OtherCancellationAsync(order, "uncancel");
+        await OtherCancellationAsync(order, "cancel");
+        var cancelled = _server.Order(order)!.Row.CancelledAt!.Value;
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        Duzelt(id);
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        _labels.MarkCancelled([id], 150, "customer");
+        await _svc.SyncOnceAsync();
+
+        var edit = _labels.GetUnsyncedForPush(10).Should().ContainSingle().Which;
+        edit.Price.Should().Be(800m);
+        edit.CancelledAt.Should().Be(cancelled.ToUnixTimeSeconds());
+        edit.ReplayUndo.Should().BeFalse();
+        edit.CancelledAfterShipment.Should().BeFalse();
+        shipments.GetUnsynced().Should().BeEmpty();
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(shipments))(default);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(cancelled);
+        _server.Order(order)!.Row.Price.Should().Be(800m);
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task NormalGeriAlma_KayipOnay_BaskaIptalAyniDosyayiFiyattanOnceSevkEdemez()
+    {
+        var (shipments, file, id) = await IptalliHeldAsync(120, 1000m, printedAt: 100);
+        var other = AddLabel(100m, printedAt: 100);
+        Sql("UPDATE Label SET ShipmentId = @file WHERE Id = @other", new { file, other });
+        await _svc.SyncOnceAsync();
+        _labels.Uncancel([id]);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        _server.Order(Guid.Parse(id))!.Row.CancelledAt.Should().BeNull();
+        Duzelt(id);
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140, CumulativeAmount = 900m });
+        _labels.MarkCancelled([other], 150, "customer");
+        AcilistaHeld(file, 1100m);
+        var start = _server.PushCalls.Count;
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(shipments))(default);
+
+        _server.Order(Guid.Parse(id))!.Row.Price.Should().Be(800m);
+        _labels.GetById(id)!.Price.Should().Be(800m);
+        _server.Order(Guid.Parse(other))!.Row.CancelledAt.Should().NotBeNull();
+        _server.Shipment(Guid.Parse(file))!.Row.CumulativeAmount.Should().Be(900m);
+        _server.PushCalls.Skip(start).Select(c => c.Endpoint).Should().Equal(
+            FakeSalesServer.OrdersSync, FakeSalesServer.OrdersSync, FakeSalesServer.ShipmentsSync, FakeSalesServer.OrdersSync);
+        _labels.HasUnsynced().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task XSurumu_NormalApplied_UcustaIptalDamgaliSatirinSurumunuAlir()
+    {
+        var (_, _, id) = await DamgaliIptalOffAsync();
+        var order = Guid.Parse(id);
+        await OtherCancellationAsync(order, "uncancel");
+        _server.Mode = 0;
+        var before = _server.Order(order)!.Version;
+        _labels.Uncancel([id]);
+        _labels.MarkSyncedBatch([new LabelPushAck(id, Local(id).Revision, before)], 126, _server.LicenseId);
+        Duzelt(id);
+        _server.OrdersResponse = FakeSalesServer.PushResponseKind.V2BeforeReturns;
+        _server.DuringPush = endpoint =>
+        {
+            if (endpoint == FakeSalesServer.OrdersSync) _labels.MarkCancelled([id], 150, "customer");
+        };
+        await _svc.SyncOnceAsync();
+        _server.DuringPush = null;
+        Local(id).SyncedAt.Should().BeNull();
+        var version = Local(id).ServerVersion;
+        await _svc.SyncOnceAsync();
+        _server.Order(order)!.Row.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(150));
+        _labels.GetById(id)!.CancelledAt.Should().Be(150);
+        version.Should().Be(before + 1);
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task DamgaliIptal_KayipGeriAlmaOnayi_SevkOncesiYenidenIptalKorunur()
+    {
+        var (shipments, file, id) = await DamgaliIptalOffAsync();
+        var order = Guid.Parse(id);
+        var other = AddLabel(100m, printedAt: 100);
+        Sql("UPDATE Label SET ShipmentId = @file WHERE Id = @other", new { file, other });
+        _labels.Uncancel([id]);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        var accepted = _server.Order(order)!;
+        accepted.Row.CancelledAt.Should().BeNull();
+        Local(id).SyncedAt.Should().BeNull();
+        _labels.MarkCancelled([id], 130, "customer");
+        var queue = new LabelRepository(_db).GetUnsyncedForPush(10);
+        queue.Select(r => r.Id).Should().BeEquivalentTo([id, other]);
+        var pending = queue.Single(r => r.Id == id);
+        pending.ReplayUndo.Should().BeTrue();
+        pending.CancelledBeforeShipment.Should().BeFalse();
+        pending.UndoOperationId.Should().Be(OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id)
+            .GetProperty("undoOperationId").GetGuid());
+        var sender = ShipmentSender(shipments);
+        await SyncFlushService.DrainSalesAsync(_svc, sender)(default);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(130));
+        _labels.GetById(id)!.CancelledAt.Should().Be(130);
+        var last = OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id);
+        last.GetProperty("baseVersion").GetInt32().Should().Be(accepted.Version);
+        last.GetProperty("cancelledBeforeShipment").GetBoolean().Should().BeTrue();
+        Local(id).StockSyncedAt.Should().NotBeNull();
+
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140, CumulativeAmount = 100m });
+        AcilistaHeld(file, 100m);
+        await sender.SyncOnceAsync();
+        _server.Order(order)!.Row.ShipmentId.Should().BeNull();
+        _server.Shipment(Guid.Parse(file))!.Row.CumulativeAmount.Should().Be(100m);
+    }
+
+    [Fact]
+    public async Task DamgaliIptal_KayipGeriAlmaOnayi_SevkOncesiIptalYeniKomutuEzmez()
+    {
+        var (shipments, _, id) = await DamgaliIptalOffAsync();
+        var order = Guid.Parse(id);
+        _labels.Uncancel([id]);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        var accepted = _server.Order(order)!;
+        _labels.MarkCancelled([id], 130, "customer");
+        await OtherCancellationAsync(order, "cancel");
+        await OtherCancellationAsync(order, "uncancel");
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(shipments))(default);
+        OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id).GetProperty("baseVersion").GetInt32()
+            .Should().Be(accepted.Version);
+        _server.Order(order)!.Row.CancelledAt.Should().BeNull();
+        _labels.GetById(id)!.CancelledAt.Should().BeNull();
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task DamgaliIptal_GonderilmemisGeriAlma_SevkOncesiIptaleAraYazimEklemez()
+    {
+        var (shipments, _, id) = await DamgaliIptalOffAsync();
+        _labels.Uncancel([id]);
+        _labels.MarkCancelled([id], 130, "customer");
+        var count = _server.Calls(FakeSalesServer.OrdersSync).Count;
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(shipments))(default);
+        var only = _server.Calls(FakeSalesServer.OrdersSync).Skip(count).Should().ContainSingle().Which;
+        OrderJson(only, id).GetProperty("cancelledBeforeShipment").GetBoolean().Should().BeTrue();
+        _server.Order(Guid.Parse(id))!.Row.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(130));
     }
 
     [Fact]
@@ -407,10 +662,7 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         new CustomerRepository(_db).GetById(_customerId)!.TotalAmount.Should().Be(1000m);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DamgaliIptal_AraGeriAlmaYanitiKaybolursa_AyniIslemSonIptaliKorur(bool normalFirst)
+    private async Task<(ShipmentRepository Files, string File, string Id)> DamgaliIptalOffAsync()
     {
         var file = Guid.NewGuid().ToString("N");
         var shipments = new ShipmentRepository(_db);
@@ -425,6 +677,16 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         _labels.MarkCancelled([id], cancelled.Row.CancelledAt!.Value.ToUnixTimeSeconds(), "customer");
         _labels.MarkSyncedBatch([new LabelPushAck(id, Local(id).Revision, cancelled.Version)], 125, _server.LicenseId);
         _server.Mode = 0;
+        return (shipments, file, id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DamgaliIptal_AraGeriAlmaYanitiKaybolursa_AyniIslemSonIptaliKorur(bool normalFirst)
+    {
+        var (shipments, file, id) = await DamgaliIptalOffAsync();
+        var order = Guid.Parse(id);
         _labels.Uncancel([id]);
         void ShipAndCancel()
         {

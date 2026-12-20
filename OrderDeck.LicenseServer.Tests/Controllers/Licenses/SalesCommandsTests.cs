@@ -260,6 +260,16 @@ public sealed class SalesCommandsTests : IClassFixture<SalesSyncConfiguredApiFac
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task NormalGeriAlma_TekrardaFiyatVeIptalKararlariAyridir(bool priceCommand) =>
+        StockCancellationRelationalTests.MakbuzFiyatiAsync(_factory, priceCommand);
+
+    [Fact]
+    public Task DamgaliIptal_KayipGeriAlmaOnayi_SevkOncesiIptalStoguGeriVerir() =>
+        StockCancellationRelationalTests.DamgaliIptalTekrariAsync(_factory, normalFirst: true, beforeShipment: true);
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task DamgaliIptal_AraGeriAlmaTekrari_IlkOnayiDondurur(bool normalFirst) =>

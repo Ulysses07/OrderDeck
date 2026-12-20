@@ -914,6 +914,9 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             PushResponseKind.EmptyList => FakeHttpMessageHandler.Json(200, "[]"),
             PushResponseKind.V1List => FakeHttpMessageHandler.Json(200,
                 JsonSerializer.Serialize(echoed.Select(o => V1Of(o, results)).ToList(), Web)),
+            PushResponseKind.V2BeforeReturns => FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(
+                results.Select(r => new { r.Id, r.Version, r.ShipmentId, r.SessionReleasedAt, r.Status,
+                    r.IgnoredUnits, r.Reason, r.Current }), Web)),
             _ => FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(results, Web)),
         };
     }
@@ -3957,6 +3960,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         Auto,
         /// <summary>Öğe başına yanıt (yalnız iç kullanım; Auto'nun v2 dalı).</summary>
         V2,
+        /// <summary>G38 geri dönüş imajının v2 yanıtı. İptal biriminin kabul bilgisi yoktur.</summary>
+        V2BeforeReturns,
         /// <summary>Eski sunucu: bugünkü DTO listesi (durumsuz).</summary>
         V1List,
         /// <summary>Eski sunucu: boş liste.</summary>

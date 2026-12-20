@@ -63,12 +63,78 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         AcilistaYenidenIptalAsync(_factory, sameSecond, legacy);
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task NormalGeriAlma_TekrardaFiyatVeIptalKararlariAyridir(bool priceCommand) =>
+        MakbuzFiyatiAsync(_factory, priceCommand);
+
+    [Fact]
+    public Task DamgaliIptal_KayipGeriAlmaOnayi_SevkOncesiIptalStoguGeriVerir() =>
+        DamgaliIptalTekrariAsync(_factory, normalFirst: true, beforeShipment: true);
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task DamgaliIptal_AraGeriAlmaTekrari_IlkOnayiDondurur(bool normalFirst) =>
         DamgaliIptalTekrariAsync(_factory, normalFirst);
 
-    internal static async Task DamgaliIptalTekrariAsync(ApiFactory factory, bool normalFirst)
+    internal static async Task MakbuzFiyatiAsync(ApiFactory factory, bool priceCommand)
+    {
+        const string agent = "OrderDeck-WPF/0.9.16";
+        var kit = await Kit.CreateAsync(factory);
+        await EnableAsync(kit);
+        var owner = kit.OwnerReplicaId;
+        await kit.SeedReplicaAsync(owner, DateTimeOffset.UtcNow.AddDays(-2));
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var sale = Sold(await SeedStockAsync(kit, 5)) with { SessionId = session, Price = 1000m };
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, sale.Price, derived: true, createdAt: SoldAt);
+        sale = sale with { ShipmentId = file.Id };
+        async Task<OrderSyncV2Tests.V2Result> SendAsync(Item item)
+        {
+            using var response = await SendV2Async(kit, owner, agent, item);
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+            return (await response.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single();
+        }
+        await SendAsync(sale);
+        if (!priceCommand)
+            await SendAsync(sale with { CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = true });
+        var before = await kit.OrderAsync(sale.Id);
+        var command = priceCommand
+            ? kit.SetCodePrice(Guid.NewGuid(), session, null, 800m, [before], [sale.Id])
+            : kit.Uncancel(Guid.NewGuid(), before);
+        using var result = await kit.SendAsync(command, agent);
+        result.StatusCode.Should().Be(HttpStatusCode.OK, await result.Content.ReadAsStringAsync());
+
+        var undo = sale with { BaseVersion = before.SyncVersion, UndoOperationId = Guid.NewGuid() };
+        var lost = await SendAsync(undo);
+        var retry = await SendAsync(undo with { ReplayUndo = !priceCommand });
+        retry.Version.Should().Be(lost.Version);
+        retry.CancelAccepted.Should().Be(priceCommand);
+        retry.UndoReceiptOnly.Should().Be(priceCommand);
+        if (priceCommand)
+        {
+            retry.IgnoredUnits.Should().Equal("price");
+            retry.Current!.Price.Should().Be(800m);
+        }
+        else
+        {
+            retry.Current!.CancelledAt.Should().BeNull();
+            var edit = await SendAsync(undo with { UndoOperationId = Guid.NewGuid(), Price = 800m,
+                PaidPrice = 1000m, PriceCorrectedAt = DateTimeOffset.UtcNow });
+            edit.Status.Should().Be("applied");
+            edit.CancelAccepted.Should().BeFalse("fiyat kabul edilse de damgalı iptal birimi yazılamaz");
+        }
+
+        var held = await kit.ShipmentAsync(file.Id);
+        using var ship = await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), file.Id, "ship-now", held.Version), agent);
+        ship.StatusCode.Should().Be(HttpStatusCode.OK, await ship.Content.ReadAsStringAsync());
+        var saved = await kit.OrderAsync(sale.Id);
+        saved.CancelledAt.Should().BeNull();
+        (await kit.ShipmentAsync(file.Id)).CumulativeAmount.Should().Be(800m);
+        ReturnPricing.EligibleAmount(saved).Should().Be(800m);
+    }
+
+    internal static async Task DamgaliIptalTekrariAsync(ApiFactory factory, bool normalFirst, bool beforeShipment = false)
     {
         const string agent = "OrderDeck-WPF/0.9.16";
         var kit = await Kit.CreateAsync(factory);
@@ -113,6 +179,35 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         repeated.CancelAccepted.Should().BeTrue("damgalı geri alma aynı işlemin tekrarı");
         repeated.Version.Should().Be(lost.Version);
         (await kit.OrderAsync(sale.Id)).SyncVersion.Should().Be(lost.Version!.Value);
+        if (beforeShipment)
+        {
+            var remaining = sale with { Id = Guid.NewGuid(), ProductId = null, Price = 100m };
+            (await SendAsync(remaining, owner)).Status.Should().Be("applied");
+            var cancelAgain = sale with { BaseVersion = repeated.Version, CancelledAt = DateTimeOffset.UtcNow,
+                CancelReason = "customer", CancelledBeforeShipment = true };
+            (await SendAsync(cancelAgain, owner)).CancelAccepted.Should().BeTrue();
+            (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+            (await BalanceAsync(kit, product)).Should().Be(5);
+            await kit.WithDbAsync(async db =>
+            {
+                var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
+                license.SalesSyncMode = SalesSyncMode.On;
+                license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+            });
+            using var shipping = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+            {
+                shipments = new[] { new { file.Id, sale.CustomerId, status = "shipped", cumulativeAmount = remaining.Price,
+                    createdAt = SoldAt, heldAt = SoldAt, shippedAt = DateTimeOffset.UtcNow } },
+                replicaId = owner, protocol = 2, seenMode = 0,
+            }, agent);
+            shipping.StatusCode.Should().Be(HttpStatusCode.OK, await shipping.Content.ReadAsStringAsync());
+            (await kit.OrderAsync(sale.Id)).ShipmentId.Should().BeNull();
+            (await kit.OrderAsync(remaining.Id)).ShipmentId.Should().Be(file.Id);
+            (await kit.ShipmentAsync(file.Id)).CumulativeAmount.Should().Be(remaining.Price);
+            (await BalanceAsync(kit, product)).Should().Be(5);
+            (await kit.MovementsAsync(sale.Id)).Should().HaveCount(4);
+            return;
+        }
         var shippedAt = DateTimeOffset.UtcNow;
         using var ship = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
         {
