@@ -245,12 +245,34 @@ public sealed class IysConsentPushJob
         }
 
         var stamp = DateTimeOffset.UtcNow;
+        var rejected = result.Rejected.ToHashSet(StringComparer.Ordinal);
         foreach (var c in batch)
         {
             AddEvent(c, account, IysConsentEventType.PushAttempt,
                 result.Code, result.RawBody, error: null);
 
-            if (result.Queued)
+            if (result.UnmatchedErrorItems > 0)
+            {
+                // erroritem var ama hangi kaleme ait olduğu bilinmiyor: partinin
+                // hiçbir kalemi için "kuyruğa alındı" denemez (fail-closed).
+                // Failed → kurtarma işi yeniden dener; refid tekrarı zararsız kılar.
+                c.PushState = IysPushState.Failed;
+                c.LastError = Truncate(
+                    $"iys-add code={result.Code} erroritem eşlenemedi ({result.UnmatchedErrorItems})", 500);
+            }
+            else if (rejected.Contains(c.Recipient))
+            {
+                // Netgsm bu kalemi geri çevirdi — parti code 0 olsa bile İYS'ye
+                // GİTMEDİ. Pushed yazmak 2026-12-12'de İYS'de olmayan bir kaydı
+                // doğrulama partisine soktu; o partinin cevabı okunamaz oldu ve
+                // aynı markanın 14 geçerli onayı 7 gün doğrulanamadı. Aynı kalem
+                // 46 kez code 70 ile döndü: kalıcı veri hatası, yeniden denemek
+                // boşuna — Expired (admin "Sorunlu" listesinde görünür).
+                c.PushState = IysPushState.Expired;
+                c.NextVerifyAt = null;
+                c.LastError = Truncate($"iys-add-erroritem code={result.Code}", 500);
+            }
+            else if (result.Queued)
             {
                 // KUYRUĞA ALINDI — kabul DEĞİL.
                 c.PushState = IysPushState.Pushed;

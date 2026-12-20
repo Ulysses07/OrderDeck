@@ -81,9 +81,15 @@ public class IndexModel : PageModel
 
         // Sorunlu: düşmüş ya da penceresi kaçmış. Elle karar gerektirir —
         // kişiden yeni onay istemek dışında yapılabilecek bir şey yok.
+        // Ayrıca İYS'den uzun süredir okunabilir cevap alınamayan Pushed
+        // satırlar: 2026-12-13 → 20 arası 15 onay böyle 7 gün takıldı ve bu
+        // sayfada hiçbir iz yoktu (yalnız günlükte).
         Problem = await _db.IysConsents.AsNoTracking()
             .Where(c => c.PushState == IysPushState.Failed
-                        || c.PushState == IysPushState.Expired)
+                        || c.PushState == IysPushState.Expired
+                        || (c.PushState == IysPushState.Pushed
+                            && c.LastError != null
+                            && c.LastError.StartsWith(IysConsentVerifyJob.UnansweredErrorPrefix)))
             .OrderByDescending(c => c.UpdatedAt)
             .Take(ListSize)
             .Select(c => new Row(c.Recipient, c.Status, c.PushState, c.LastVerifiedStatus,

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using FluentAssertions;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
@@ -23,6 +24,10 @@ public class IysConsentVerifyJobTests
         /// <summary>Yanıtın <c>code</c> alanı; "0" dışı Netgsm'in isteği işlemediği demek.</summary>
         public string Code { get; set; } = "0";
 
+        /// <summary>Verilirse <see cref="Answer"/>/<see cref="Code"/> yerine bu
+        /// cevaplar — çağrıya (parti mi, tek mi) göre farklı yanıt için.</summary>
+        public Func<IReadOnlyList<string>, IysSearchResult>? SearchBehavior { get; set; }
+
         public List<IReadOnlyList<string>> SearchCalls { get; } = new();
         public List<IysAccountContext> SearchAccounts { get; } = new();
 
@@ -46,6 +51,7 @@ public class IysConsentVerifyJobTests
             SearchAccounts.Add(account);
             SearchCalls.Add(recipients);
             if (ThrowByBrand.TryGetValue(account.BrandCode, out var ex)) throw ex;
+            if (SearchBehavior is not null) return Task.FromResult(SearchBehavior(recipients));
             return Task.FromResult(new IysSearchResult(Code, $"{{\"code\":\"{Code}\"}}", Answer));
         }
     }
@@ -102,7 +108,7 @@ public class IysConsentVerifyJobTests
             .AddInterceptors(interceptors).Options);
 
     private static IysConsentVerifyJob Job(LicenseDbContext db, IIysClient client)
-        => new(db, client, Accounts(db), NullLogger<IysConsentVerifyJob>.Instance);
+        => new(db, client, Accounts(db), NullLogger<IysConsentVerifyJob>.Instance, TimeSpan.Zero);
 
     /// <summary>A ve B markalarının alıcıları: aynı üretilen gövde, farklı son hane —
     /// iki numara kesin farklı.</summary>
@@ -363,9 +369,13 @@ public class IysConsentVerifyJobTests
             var client = new FakeIysClient { Answer = { [okunan] = IysConsentStatus.Onay } };
             if (satirVarDurumOkunamadi) client.Answer[okunamayan] = IysConsentStatus.Unknown;
 
-            await new IysConsentVerifyJob(db, client, Accounts(db), log).RunAsync();
+            await new IysConsentVerifyJob(db, client, Accounts(db), log, TimeSpan.Zero).RunAsync();
 
-            client.SearchCalls.Should().ContainSingle("ikisi aynı partide soruldu");
+            client.SearchCalls[0].Should().BeEquivalentTo(new[] { okunan, okunamayan },
+                "ikisi aynı partide soruldu");
+            client.SearchCalls.Skip(1).Should().ContainSingle()
+                .Which.Should().Equal(new[] { okunamayan },
+                    "okunamayan satır aynı koşuda TEK BAŞINA bir kez daha sorulur");
         }
 
         using var fresh = NewDb(name);
@@ -458,6 +468,177 @@ public class IysConsentVerifyJobTests
         await new IysConsentRecoveryJob(db, NullLogger<IysConsentRecoveryJob>.Instance).RunAsync();
         (await db.IysConsents.SingleAsync()).PushState.Should().Be(IysPushState.Pushed,
             "kurtarma yalnız Failed'a bakar; cevapsız kayıt Expired'a sürüklenmez");
+    }
+
+    [Fact]
+    public async Task DI_kapsayicisi_isi_istege_bagli_bekleme_parametresiyle_kurar()
+    {
+        // Program.cs işi AddScoped ile kaydeder, Hangfire oradan çözer. Kurucudaki
+        // isteğe bağlı TimeSpan? kayıtlı bir servis değil; kapsayıcı varsayılanı
+        // kullanmazsa iş prod'da hiç başlamaz — ve hiçbir birim testi bunu görmez.
+        var services = new ServiceCollection();
+        services.AddDbContext<LicenseDbContext>(o =>
+            o.UseInMemoryDatabase($"iys-verify-di-{Guid.NewGuid():N}"));
+        services.AddSingleton<IIysClient>(new FakeIysClient());
+        services.AddSingleton(Protection);
+        services.AddScoped<NetgsmAccountService>();
+        services.AddLogging();
+        services.AddScoped<IysConsentVerifyJob>();
+
+        await using var sp = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
+        await using var scope = sp.CreateAsyncScope();
+
+        var job = scope.ServiceProvider.GetRequiredService<IysConsentVerifyJob>();
+        await job.RunAsync();   // hesap yok → sessiz no-op
+    }
+
+    /// <summary>Üç ayrı numara: aynı üretilen gövde, farklı son hane.</summary>
+    private static string[] Phones(int count)
+    {
+        var govde = TestPhone.NewNational()[..9];
+        return Enumerable.Range(0, count).Select(i => $"+90{govde}{i}").ToArray();
+    }
+
+    /// <summary>
+    /// Netgsm'in 2026-12-13 → 20 prod davranışı: içinde İYS'ye hiç girmemiş bir
+    /// numara bulunan ÇOK alıcılı sorguda <c>query</c> dizisinden tek satır
+    /// okunamıyor; aynı numaralar tek başına sorulunca nesne yanıtı okunuyor.
+    /// </summary>
+    private static Func<IReadOnlyList<string>, IysSearchResult> ZehirliParti(
+        string zehirli, params string[] onayli)
+        => recipients =>
+        {
+            var answer = new Dictionary<string, IysConsentStatus>();
+            if (recipients.Count == 1 && onayli.Contains(recipients[0]))
+                answer[recipients[0]] = IysConsentStatus.Onay;
+            return new IysSearchResult("0", "{\"code\":\"0\"}", answer);
+        };
+
+    /// <summary>
+    /// 2026-12-20 prod olayı: İYS'ye hiç girmemiş TEK numara, doğrulama partisini
+    /// 7 gün okunamaz yaptı — 14 geçerli onay her 5 dakikada yeniden sorulup
+    /// hiç doğrulanamadı. Çok alıcılı yanıtta okunamayan satırlar aynı koşuda
+    /// tek tek sorulur; zehirli numara yalnız kendini bekletir.
+    /// </summary>
+    [Fact]
+    public async Task Okunamayan_cok_alicili_partide_satirlar_tek_tek_sorulur_zehirli_numara_digerlerini_kilitlemez()
+    {
+        var name = $"iys-verify-{Guid.NewGuid():N}";
+        var p = Phones(3);
+        var (a, b, zehirli) = (p[0], p[1], p[2]);
+        var client = new FakeIysClient { SearchBehavior = ZehirliParti(zehirli, a, b) };
+        using (var db = NewDb(name))
+        {
+            SeedAccount(db, LicenseA, BrandA);
+            db.IysConsents.AddRange(Pushed(a, BrandA), Pushed(b, BrandA), Pushed(zehirli, BrandA));
+            await db.SaveChangesAsync();
+
+            await Job(db, client).RunAsync();
+        }
+
+        client.SearchCalls[0].Should().HaveCount(3, "önce parti halinde sorulur");
+        client.SearchCalls.Skip(1).Should().OnlyContain(c => c.Count == 1)
+            .And.HaveCount(3, "okunamayan her satır tek başına bir kez");
+
+        using var fresh = NewDb(name);
+        var rows = await fresh.IysConsents.AsNoTracking().ToDictionaryAsync(c => c.Recipient);
+        rows[a].PushState.Should().Be(IysPushState.Confirmed);
+        rows[b].PushState.Should().Be(IysPushState.Confirmed);
+        rows[zehirli].PushState.Should().Be(IysPushState.Pushed, "cevapsız kalan ertelenir, düşmez");
+        rows[zehirli].VerifyAttempts.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Tek_tek_sorgu_kosu_basina_sinirli_kalani_sonraki_kosuya_kalir()
+    {
+        // Netgsm ~10 istek/dk: parti başına 20 tekli sorgu oran sınırına çarpar
+        // ve push işinin kotasını da yer. Fazlası ertelenir, sonraki koşuda sıra alır.
+        // Hepsi tek başına okunur, parti halinde hiçbiri: kaç tanesinin
+        // onaylandığı doğrudan sınırı gösterir (sıralamadan bağımsız).
+        var p = Phones(IysConsentVerifyJob.MaxSingleFallbackPerBrandPerRun + 3);
+        var client = new FakeIysClient { SearchBehavior = ZehirliParti(zehirli: "", p) };
+        using var db = NewDb();
+        SeedAccount(db, LicenseA, BrandA);
+        db.IysConsents.AddRange(p.Select(x => Pushed(x, BrandA)));
+        await db.SaveChangesAsync();
+
+        await Job(db, client).RunAsync();
+
+        client.SearchCalls.Should().HaveCount(1 + IysConsentVerifyJob.MaxSingleFallbackPerBrandPerRun);
+        (await db.IysConsents.CountAsync(c => c.PushState == IysPushState.Confirmed))
+            .Should().Be(IysConsentVerifyJob.MaxSingleFallbackPerBrandPerRun);
+    }
+
+    [Fact]
+    public async Task Kod_sifir_degilse_tek_tek_sorulmaz()
+    {
+        // code ≠ 0 Netgsm'in isteği işlemediği demek (çoğu kez oran sınırı):
+        // üstüne tekli sorgu yağdırmak durumu kötüleştirir.
+        var p = Phones(2);
+        var client = new FakeIysClient { Code = "80" };
+        using var db = NewDb();
+        SeedAccount(db, LicenseA, BrandA);
+        db.IysConsents.AddRange(p.Select(x => Pushed(x, BrandA)));
+        await db.SaveChangesAsync();
+
+        await Job(db, client).RunAsync();
+
+        client.SearchCalls.Should().ContainSingle();
+    }
+
+    /// <summary>
+    /// Sınırsız 5 dk ertelemesi 7 gün boyunca 2.000'e yakın sorgu ve günde ~170
+    /// görülmeyen hata satırı üretti; admin sayfasında hiçbir iz yoktu. Push'tan
+    /// <see cref="IysConsentVerifyJob.UnansweredAlarmAfter"/> sonra hâlâ
+    /// cevapsız kayıt: görünür hata notu + seyrek deneme. Durumu DEĞİŞMEZ —
+    /// İYS cevap verince kendiliğinden doğrulanır (kayıp yok, fail-closed).
+    /// </summary>
+    [Fact]
+    public async Task Uzun_suredir_cevapsiz_kayit_isaretlenir_ve_seyrek_sorulur()
+    {
+        var name = $"iys-verify-{Guid.NewGuid():N}";
+        var log = new LogRecorder<IysConsentVerifyJob>();
+        using (var db = NewDb(name))
+        {
+            SeedAccount(db, LicenseA, BrandA);
+            var row = Pushed(Phone, BrandA);
+            row.LastPushedAt = DateTimeOffset.UtcNow - IysConsentVerifyJob.UnansweredAlarmAfter
+                               - TimeSpan.FromMinutes(1);
+            db.IysConsents.Add(row);
+            await db.SaveChangesAsync();
+
+            await new IysConsentVerifyJob(db, new FakeIysClient(), Accounts(db), log, TimeSpan.Zero)
+                .RunAsync();
+        }
+
+        using var fresh = NewDb(name);
+        var r = await fresh.IysConsents.AsNoTracking().SingleAsync();
+        r.PushState.Should().Be(IysPushState.Pushed);
+        r.VerifyAttempts.Should().Be(0);
+        r.LastError.Should().StartWith(IysConsentVerifyJob.UnansweredErrorPrefix);
+        r.NextVerifyAt.Should().BeAfter(DateTimeOffset.UtcNow + IysConsentVerifyJob.TransientRetryDelay,
+            "tavan: artık 5 dakikada bir değil");
+        r.NextVerifyAt.Should().BeOnOrBefore(DateTimeOffset.UtcNow + IysConsentVerifyJob.UnansweredSlowDelay);
+        log.Entries.Should().Contain(e => e.Level == LogLevel.Error
+                                          && e.Message.Contains("saattir"));
+    }
+
+    [Fact]
+    public async Task Cevapsiz_isaretli_kayit_sonra_dogrulanirsa_not_temizlenir()
+    {
+        using var db = NewDb();
+        SeedAccount(db, LicenseA, BrandA);
+        var row = Pushed(Phone, BrandA);
+        row.LastError = IysConsentVerifyJob.UnansweredErrorPrefix + " önceki koşu";
+        db.IysConsents.Add(row);
+        await db.SaveChangesAsync();
+
+        await Job(db, new FakeIysClient { Answer = { [Phone] = IysConsentStatus.Onay } }).RunAsync();
+
+        var r = await db.IysConsents.SingleAsync();
+        r.PushState.Should().Be(IysPushState.Confirmed);
+        r.LastError.Should().BeNull();
     }
 
     [Fact]
@@ -570,8 +751,11 @@ public class IysConsentVerifyJobTests
             + "satırına yazılır — hiçbir hata fırlamaz, sessiz veri bozulması olur");
         askedForB.Should().OnlyContain(p => bPhones.Contains(p), "aynısı ters yönde");
 
-        askedForA.Should().HaveCount(IysConsentVerifyJob.MaxPerBrandPerRun);
-        askedForB.Should().HaveCount(IysConsentVerifyJob.MaxPerBrandPerRun,
+        // Distinct: sahte istemci kimseyi yanıtlamıyor, okunamayan satırların bir
+        // kısmı tek başına yeniden soruluyor (zehirli parti yalıtımı). Kota
+        // sorulan KAYIT sayısıdır, istek sayısı değil.
+        askedForA.Distinct().Should().HaveCount(IysConsentVerifyJob.MaxPerBrandPerRun);
+        askedForB.Distinct().Should().HaveCount(IysConsentVerifyJob.MaxPerBrandPerRun,
             "koşu sınırı marka BAŞINA uygulanır; ortak havuz olsaydı B, A'nın "
             + "kuyruğunun arkasında yarım kotayla kalırdı (hat başı tıkanması)");
     }
