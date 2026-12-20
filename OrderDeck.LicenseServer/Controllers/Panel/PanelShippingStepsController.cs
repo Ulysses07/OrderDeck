@@ -42,8 +42,10 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <c>off</c>); soruların hâl kapısı yoktur. Kill switch onları da kapatsaydı takılı kargo adımı kapatılamazdı.</para>
 /// <para><b>Panel lisansı (S3a Karar 16).</b> Uçlar kiracının panel lisansınındır (<see cref="BankTransferReader.BankLicenseAsync"/>,
 /// havale uçlarıyla aynı tanım): çok lisanslı kiracıda adımın başka lisansta olması 404'tür.</para>
-/// <para><b>Veri.</b> Ad (FullName), görünen ad ve mesaj metni hiçbir uçta dönmez; kullanıcı adı yalnız listenin müşterisinde (silinmiş
-/// müşteride boş), aday ucunda dönmez (§6). Okuma denetimi yazılmaz: hareket metni ve IBAN dönmez (S3a Karar 18 emsali).</para>
+/// <para><b>Veri.</b> Ad (FullName), görünen ad ve mesaj metni ayrı alan olarak hiçbir uçta dönmez; müşterinin tanıtıcısı (telde
+/// <c>username</c>) yalnız listenin müşterisinde (silinmiş müşteride boş), aday ucunda dönmez (§6). Tanıtıcı gösterilen handle'dır
+/// (<see cref="BankCustomerRef.Username"/>): YouTube kanal kimlikli müşteride görünen adı, o boşsa ad soyadı taşır. Okuma denetimi
+/// yazılmaz: hareket metni ve IBAN dönmez (S3a Karar 18 emsali).</para>
 /// <para><b>Yetki (Y08).</b> Liste <c>payments</c> ister; aday ve karar yalnız sahibindir (masaüstünden gelir, aday yanıtı sipariş,
 /// fiyat ve yayın bilgisi taşır): her eleman 403 <c>owner-only</c> alır, bağlamadan ve banka başlığından önce
 /// (<see cref="PanelAccessFilter"/>).</para>

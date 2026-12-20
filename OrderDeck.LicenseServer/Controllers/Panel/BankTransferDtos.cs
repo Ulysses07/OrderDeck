@@ -57,7 +57,7 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// <param name="DescriptionPurged">Açıklama saklama süresi doldu ("açıklama saklama süresi doldu").</param>
 /// <param name="Proposal">Önerilen müşteri (asıl kayıt).</param>
 /// <param name="ManualCustomer">Eşleşmeyenler'de elle eşlenmiş satırın (karar anı dolu, dekontu yok; S3b planı Karar 2, 18)
-/// yöneticinin seçtiği müşterisi (<c>ActualWpfCustomerId</c>), önerinin (<paramref name="Proposal"/>) yanında: silinmişse kullanıcı adı
+/// yöneticinin seçtiği müşterisi (<c>ActualWpfCustomerId</c>), önerinin (<paramref name="Proposal"/>) yanında: silinmişse tanıtıcı
 /// yok, KVKK boşalttıysa boş. Öbür satırlarda ve listelerde boş.</param>
 /// <param name="Layer">Önerinin katmanı, küçük harf; öneri yoksa boş.</param>
 /// <param name="Candidates">"Bu havale kimin?" adayları: yalnız önerisiz <c>awaiting</c> satırda (§2.4).</param>
@@ -74,7 +74,7 @@ public sealed record BankTransferPage(IReadOnlyList<BankTransferItem> Items, str
 /// <param name="PaymentId">Onaylananlar'da onaylanan ödeme (banka satırı, "Evet"le onaylanan dekont ya da <c>ClosedByReceipt</c>'in
 /// dekontu); öbür listelerde boş.</param>
 /// <param name="Customer">Onaylananlar'da ödemenin müşterisi (<c>Payment.WpfCustomerId</c>; ödeme alanıdır: <c>enabled</c> değilken
-/// de döner). Silinmişse kullanıcı adı yok; müşteri bağı boşalmışsa (shopper silmesinin 2. adımı, S3b planı Karar 22) ya da
+/// de döner). Silinmişse tanıtıcı yok; müşteri bağı boşalmışsa (shopper silmesinin 2. adımı, S3b planı Karar 22) ya da
 /// dekontun müşterisi bilinmiyorsa boş; öbür listelerde boş.</param>
 /// <param name="TransactionDeleted">Banka hareketi silindi ("banka hareketi silindi"; saklama işi, hesap reddi, "Kaldır ve sil"):
 /// öğe yalnız ödeme alanlarıyla döner, geri alma revizyonsuz çağrılır (§6, §11.2).</param>
@@ -170,18 +170,26 @@ public sealed record BankRequestRowDto(
 /// jetonu olarak geri gönderir (<see cref="BankConfirmRequest.ReceiptStatus"/>).</param>
 public sealed record BankReceiptDto(Guid PaymentId, string Status, decimal Amount, DateTimeOffset PaidAt, BankCustomerRef? Customer);
 
-/// <summary>Müşteri: projeksiyon Id'sinin hex'i ("N"), kullanıcı adı ve platform. Kayıt bulunamazsa (birleştirilmiş kopya, başka
-/// lisans) kullanıcı adı ve platform boş; silinmişse (KVKK) yalnız kullanıcı adı boş.</summary>
+/// <summary>Müşteri: projeksiyon Id'sinin hex'i ("N"), tanıtıcı ve platform. Kayıt bulunamazsa (birleştirilmiş kopya, başka
+/// lisans) tanıtıcı ve platform boş; silinmişse (KVKK) yalnız tanıtıcı boş.</summary>
+/// <param name="Id">Kimlik: karar uçlarına bu gider.</param>
+/// <param name="Username">GÖSTERİLEN tanıtıcı (<see cref="OrderDeck.LicenseServer.Domain.CustomerHandle.For"/>; ortak sözleşme
+/// 2026-12-19), saklanan kullanıcı adı değil: YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı müşteride görünen ad (<c>@handle</c>), o
+/// boşsa ad soyad, o da yoksa <c>YouTube …XXXX</c>; öbür her müşteride kullanıcı adının kendisi. Alanın adı <c>username</c> kalır:
+/// panel de masaüstü de onu yalnız ekrana basar, kurulu sürümler sürüm beklemeden handle gösterir. Kimlik olarak kullanılmaz.</param>
+/// <param name="Platform">Asıl kaydın platformu.</param>
 public sealed record BankCustomerRef(string Id, string? Username, string? Platform);
 
 /// <summary>"Başka müşteri" seçicisinin isteği (<c>POST /api/panel/bank-transfers/customers</c>, §6): sorgu gövdededir, URL'de
 /// değil (ad parçası erişim günlüğüne girmez).</summary>
-/// <param name="Q">Kullanıcı adının, ad soyadın ya da görünen adın parçası.</param>
+/// <param name="Q">Kullanıcı adının (YouTube kanal kimlikli müşteride handle'ın), ad soyadın ya da görünen adın parçası.</param>
 public sealed record BankCustomerSearchRequest(string? Q);
 
 /// <summary>Seçicinin bir sonucu (§6): yalnız asıl, silinmemiş kayıt. <paramref name="Id"/> projeksiyon Id'sinin hex'idir ("N";
 /// <see cref="BankCustomerRef"/> ile aynı biçim, <c>requests</c>'in <c>wpfCustomerId</c>'si).</summary>
-/// <param name="Name">Ad soyad; boşsa görünen ad.</param>
+/// <param name="Username">Gösterilen tanıtıcı, <see cref="BankCustomerRef.Username"/> ile aynı kural; zorunlu dize.</param>
+/// <param name="Name">Ad soyad; boşsa görünen ad. YouTube kanal kimliğiyle kayıtlı müşteride tanıtıcının aynısıysa (baştaki
+/// <c>@</c> ve harf büyüklüğü yok sayılarak) boş: iki istemci de tanıtıcıyı ve adı yan yana basar, aynı metin yinelenmez.</param>
 public sealed record BankCustomerHitDto(string Id, string Username, string? Name, string Platform);
 
 /// <summary>"Hayır" ve "Geri aç"ın isteği (<c>POST {id}/decline</c>, <c>POST {id}/restore</c>; §3, §6). İkisi de zorunludur; biri

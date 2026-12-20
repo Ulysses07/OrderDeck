@@ -1,12 +1,16 @@
 using System.IO.Compression;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using OrderDeck.LicenseServer.Domain;
 
 namespace OrderDeck.LicenseServer.Services.Backup;
 
 /// <summary>
 /// Phase 5a admin viewer: per-request lifecycle wrapping a decrypted SQLite db on temp disk.
 /// Owns temp directory + read-only SqliteConnection. Dispose deletes temp + closes connection.
+/// <para>Özetin "en çok harcayan"ı ve etiket satırları müşteriyi gösterilen tanıtıcısıyla verir
+/// (<see cref="CustomerHandle.For"/>; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride kanal kimliği
+/// yerine yedekteki görünen ad. Müşteriler tablosu ham kullanıcı adını ve görünen adı ayrı sütunlarda vermeyi sürdürür.</para>
 /// </summary>
 public sealed class BackupSession : IAsyncDisposable, IDisposable
 {
@@ -58,14 +62,15 @@ public sealed class BackupSession : IAsyncDisposable, IDisposable
         await using (var cmd = _conn.CreateCommand())
         {
             cmd.CommandText = @"
-                SELECT c.Username, SUM(l.Price) AS Total, COUNT(*) AS LabelCount
+                SELECT c.Username, SUM(l.Price) AS Total, COUNT(*) AS LabelCount, c.Platform, c.DisplayName
                 FROM Customer c JOIN Label l ON l.CustomerId = c.Id
                 WHERE l.PrintedAt IS NOT NULL
                 GROUP BY c.Id ORDER BY Total DESC LIMIT 1";
             await using var r = await cmd.ExecuteReaderAsync(ct);
             if (await r.ReadAsync(ct))
             {
-                topCustomer = new TopCustomer(r.GetString(0), r.GetDecimal(1), r.GetInt32(2));
+                topCustomer = new TopCustomer(HandleOf(r, username: 0, platform: 3, displayName: 4),
+                    r.GetDecimal(1), r.GetInt32(2));
             }
         }
 
@@ -150,7 +155,7 @@ public sealed class BackupSession : IAsyncDisposable, IDisposable
         var rows = new List<LabelRow>();
         await using var cmd = _conn.CreateCommand();
         cmd.CommandText = $@"
-            SELECT l.Id, l.SessionId, c.Username, l.Code, l.Price, l.AddedAt, l.PrintedAt
+            SELECT l.Id, l.SessionId, c.Username, l.Code, l.Price, l.AddedAt, l.PrintedAt, c.Platform, c.DisplayName
             FROM Label l JOIN Customer c ON c.Id = l.CustomerId
             {where}
             ORDER BY l.AddedAt DESC
@@ -162,13 +167,22 @@ public sealed class BackupSession : IAsyncDisposable, IDisposable
         while (await r.ReadAsync(ct))
         {
             rows.Add(new LabelRow(
-                r.GetString(0), r.GetString(1), r.GetString(2),
+                r.GetString(0), r.GetString(1), HandleOf(r, username: 2, platform: 7, displayName: 8),
                 r.IsDBNull(3) ? null : r.GetString(3),
                 r.GetDecimal(4), r.GetInt64(5),
                 r.IsDBNull(6) ? null : r.GetInt64(6)));
         }
         return new PagedResult<LabelRow>(rows, (int)total, page, DefaultPageSize);
     }
+
+    /// <summary>Satırın müşterisinin gösterilen tanıtıcısı (sınıf özeti): yedeğin <c>Customer</c> satırındaki kullanıcı adı,
+    /// platform ve görünen addan. Yedekte ad soyad sütunu aranmaz (eski yedeklerde yok): görünen adı da boş olan kanal
+    /// kimliği <c>YouTube …XXXX</c> olarak görünür.</summary>
+    private static string HandleOf(SqliteDataReader r, int username, int platform, int displayName) =>
+        CustomerHandle.For(
+            r.IsDBNull(platform) ? null : r.GetString(platform),
+            r.GetString(username),
+            r.IsDBNull(displayName) ? null : r.GetString(displayName));
 
     public async Task<PagedResult<GiveawayRow>> GetGiveawaysAsync(int page, CancellationToken ct = default)
     {

@@ -21,7 +21,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 ///
 /// <para><b>Öğe.</b> Hâl ve neden küçük harf, karar kebab (Karar 13'ün anlamıyla: saklı ya da uygulanmış, olduğu gibi). Müşteri adımın
 /// müşteri satırının asıl kaydıdır, Onaylananlar'ın kuralıyla (<see cref="BankTransferReader.CustomerRefsAsync(LicenseDbContext, Guid, IEnumerable{Guid}, CancellationToken)"/>:
-/// Id, kullanıcı adı, platform; silinmişte kullanıcı adı boş; GUID'siz yerel müşteride yalnız Id). Ad ve mesaj metni dönmez. Tutar
+/// Id, tanıtıcı (gösterilen handle), platform; silinmişte tanıtıcı boş; GUID'siz yerel müşteride yalnız Id). Ad ve mesaj metni ayrı
+/// alan olarak dönmez. Tutar
 /// ödemeninkidir. Sipariş sayısı adımın <c>Excluded</c> olmayan satırları.</para>
 ///
 /// <para><b>Dosya</b> adımın dosyasının tek kuralıdır (<see cref="PaymentShipmentSteps.StepFilesAsync"/>: koşucu, 5 dakikalık iş ve

@@ -23,6 +23,14 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// kargo sayacı <c>orders</c> da açıksa hesaplanır; kapalıysa sorgu çalışmaz, diziler boş, sayaç null döner.
 /// Müşterinin kendi özeti (sipariş sayısı, ciro, tarihler, bakiye bağı) bölümden bağımsız kalır. Kapsam X ile aynı:
 /// hesabın bütün lisansları, kopya Id'si kendi lisansında asıl kayda çözülür.</para>
+///
+/// <para><b>Tanıtıcı (<c>handle</c>; ortak sözleşme 2026-12-19).</b> Liste ve kart, <c>username</c>'in yanında gösterilecek
+/// tanıtıcıyı da verir (<see cref="CustomerHandle.For"/>): kullanıcı adı, YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı müşteride
+/// ise görünen ad (<c>@handle</c>; başına <c>@</c> eklenmez). <c>username</c> saklanan kimlik olarak aynen kalır; <c>displayName</c>
+/// de değişmez (kartta ad soyad olabilir, o yüzden panel handle'ı ondan türetemez). Kural satırlar okunduktan sonra bellekte
+/// uygulanır; sıralama ve imleç ona bakmaz. Girdisi asıl kaydın görünen adı ve Ad Soyad'ıdır (banka ekranlarıyla aynı kaynak:
+/// müşteri her ekranda aynı tanıtıcıyla görünür); asıl kaydı ya da onun görünen adı yoksa kimliğin okunduğu sipariş satırının
+/// görünen adı (<see cref="HandleOf"/>).</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -55,7 +63,9 @@ public sealed class PanelCustomersController : ControllerBase
         // eski müşteri Id'sinde Platform+Username eşleşmesi). Müşteri panel
         // balance endpoint'ine bunu geçer. Projeksiyon yoksa null — bakiye
         // özelliği bu müşteri için kullanılamaz.
-        Guid? WpfCustomerProjectionId);
+        Guid? WpfCustomerProjectionId,
+        // Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"). Sona eklendi: eski panel görmezden gelir.
+        string? Handle);
 
     public sealed record CustomerRecentOrderDto(
         Guid Id,
@@ -84,7 +94,9 @@ public sealed class PanelCustomersController : ControllerBase
         decimal TotalSpent,
         int OrderCount,
         DateTimeOffset LastOrderAt,
-        bool IsActive);
+        bool IsActive,
+        // Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"). Sona eklendi: eski panel görmezden gelir.
+        string? Handle);
 
     public sealed record CustomerListResponse(
         List<CustomerListItem> Customers,
@@ -281,19 +293,40 @@ public sealed class PanelCustomersController : ControllerBase
             rows = rows.Take(limit).ToList();
         }
 
+        // Tanıtıcı (sınıf özeti): asıl kayıtlar yukarıda zaten okundu, ek sorgu yok. Sıra ve imleç kesildikten sonra, bellekte.
+        var canonical = projections.ToDictionary(p => p.Id.ToString("N"), p => (p.DisplayName, p.FullName), StringComparer.Ordinal);
+
         var activeCutoff = DateTimeOffset.UtcNow.AddDays(-30);
-        var items = rows.Select(r => new CustomerListItem(
-            r.CustomerId,
-            r.DisplayName,
-            r.Username,
-            r.Platform,
-            r.TotalSpent,
-            r.OrderCount,
-            r.LastOrderAt,
-            r.LastOrderAt > activeCutoff)).ToList();
+        var items = rows.Select(r =>
+        {
+            canonical.TryGetValue(r.CustomerId, out var known);
+            return new CustomerListItem(
+                r.CustomerId,
+                r.DisplayName,
+                r.Username,
+                r.Platform,
+                r.TotalSpent,
+                r.OrderCount,
+                r.LastOrderAt,
+                r.LastOrderAt > activeCutoff,
+                HandleOf(r.Platform, r.Username, r.DisplayName, known.DisplayName, known.FullName));
+        }).ToList();
 
         return Ok(new CustomerListResponse(items, nextCursor));
     }
+
+    /// <summary>
+    /// Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"): <see cref="CustomerHandle.For"/>, görünen ad olarak asıl kaydınki
+    /// (<paramref name="canonicalDisplayName"/>), o boşsa ya da kanal kimliği biçimindeyse (<see cref="CustomerHandle.ReadableName"/>)
+    /// yanıtta gösterilen (<paramref name="shownDisplayName"/>: sipariş satırının takma adı; siparişsiz müşteride ad soyada düşmüş
+    /// olabilir, o zaman kuralın Ad Soyad basamağıyla aynı sonuç). Kullanıcı adı yoksa (kimliği okunamayan satır) null.
+    /// </summary>
+    internal static string? HandleOf(string platform, string username, string? shownDisplayName,
+        string? canonicalDisplayName, string? fullName)
+        => string.IsNullOrEmpty(username)
+            ? null
+            : CustomerHandle.For(platform, username,
+                CustomerHandle.ReadableName(canonicalDisplayName) ?? shownDisplayName, fullName);
 
     /// <summary>
     /// Pass 2: Verilen müşteri ID listesi için identity bilgisi
@@ -470,7 +503,8 @@ public sealed class PanelCustomersController : ControllerBase
                 LastOrderAt: proj.UpdatedAt,
                 RecentOrders: new List<CustomerRecentOrderDto>(),
                 ActiveShipments: new List<CustomerShipmentDto>(),
-                WpfCustomerProjectionId: proj.Id));
+                WpfCustomerProjectionId: proj.Id,
+                Handle: HandleOf(proj.Platform, proj.Username, null, proj.DisplayName, proj.FullName)));
         }
 
         // Display identity — order satırlarından en güncel (UpdatedAt en yeni)
@@ -547,23 +581,24 @@ public sealed class PanelCustomersController : ControllerBase
         // arama başka birinin kaydını seçerdi. O Id'nin projeksiyonu yoksa
         // (müşteri senkronu siparişlerin gerisinde) null — bakiye açılmaz.
         // Guid olmayan eski müşteri Id'si için eski platform + kullanıcı adı
-        // araması kalır.
-        Guid? wpfProjectionId;
+        // araması kalır. Aynı okuma tanıtıcının girdisini de getirir (asıl
+        // kaydın görünen adı ve Ad Soyad'ı; sınıf özeti, "Tanıtıcı").
+        CanonicalNames? canonical;
         if (Guid.TryParseExact(customerId, "N", out var resolvedId))
         {
-            wpfProjectionId = await _db.WpfCustomerProjections
+            canonical = await _db.WpfCustomerProjections
                 .Where(p => p.Id == resolvedId && licenseIds.Contains(p.LicenseId))
-                .Select(p => (Guid?)p.Id)
+                .Select(p => new CanonicalNames(p.Id, p.DisplayName, p.FullName))
                 .FirstOrDefaultAsync(ct);
         }
         else
         {
             var platformLower = identity.Platform.ToLowerInvariant();
-            wpfProjectionId = await _db.WpfCustomerProjections
+            canonical = await _db.WpfCustomerProjections
                 .Where(p => licenseIds.Contains(p.LicenseId)
                     && p.Platform == platformLower
                     && p.Username == identity.Username)
-                .Select(p => (Guid?)p.Id)
+                .Select(p => new CanonicalNames(p.Id, p.DisplayName, p.FullName))
                 .FirstOrDefaultAsync(ct);
         }
 
@@ -579,7 +614,11 @@ public sealed class PanelCustomersController : ControllerBase
             firstLast.Last,
             recent,
             activeShipments,
-            wpfProjectionId));
+            canonical?.Id,
+            HandleOf(identity.Platform, identity.Username, identity.DisplayName, canonical?.DisplayName, canonical?.FullName)));
     }
+
+    /// <summary>Asıl kaydın Id'si ve tanıtıcının girdileri (kartın tek projeksiyon okuması).</summary>
+    private sealed record CanonicalNames(Guid Id, string? DisplayName, string? FullName);
 
 }

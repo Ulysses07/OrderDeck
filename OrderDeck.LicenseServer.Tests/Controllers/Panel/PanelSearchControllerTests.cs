@@ -22,11 +22,11 @@ public class PanelSearchControllerTests : IClassFixture<ApiFactory>
         List<PaymentHitDto> Payments);
 
     private sealed record CustomerHitDto(
-        string CustomerId, string Username, string? DisplayName, string Platform);
+        string CustomerId, string Username, string? DisplayName, string Platform, string? Handle = null);
 
     private sealed record OrderHitDto(
         Guid Id, Guid? SessionId, string? Code, string MessageText,
-        string Username, string? DisplayName, decimal Price, DateTimeOffset AddedAt);
+        string Username, string? DisplayName, decimal Price, DateTimeOffset AddedAt, string? Handle = null);
 
     private sealed record PaymentHitDto(
         Guid Id, string ReferansNo, string PayerName, decimal Amount,
@@ -171,5 +171,72 @@ public class PanelSearchControllerTests : IClassFixture<ApiFactory>
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         (await resp.Content.ReadFromJsonAsync<SearchResultDto>())!.Payments.Select(p => p.Id)
             .Should().Equal(new[] { receiptId }, "dekont listede, banka satırı yok");
+    }
+
+    // ─── Handle (ortak sözleşme 2026-12-19) ───────────────────────────────────
+
+    private async Task<SearchResultDto> SearchAsync(HttpClient client, string q)
+    {
+        var resp = await client.GetAsync($"/api/panel/search?q={Uri.EscapeDataString(q)}");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, q);
+        return (await resp.Content.ReadFromJsonAsync<SearchResultDto>())!;
+    }
+
+    /// <summary>Sorgunun başındaki <c>@</c> kırpılır: "@ali" yazan, kullanıcı adı <c>@</c>'siz saklanan müşteriyi de bulur.
+    /// En kısa sorgu kırpılmış hâle bakar: "@a" tek harftir, "@" ve "@@" boştur.</summary>
+    [Fact]
+    public async Task Search_bastaki_at_isareti_kirpilir_en_kisa_sorgu_kirpilmis_hale_bakar()
+    {
+        var (client, _) = await SeedAsync();
+
+        (await SearchAsync(client, "@ali")).Customers.Should().ContainSingle(c => c.Username == "alibaba");
+        (await SearchAsync(client, " @@ali ")).Customers.Should().ContainSingle(c => c.Username == "alibaba");
+        (await SearchAsync(client, "@BZ-002")).Orders.Should().ContainSingle(o => o.Code == "BZ-002", "@ her grupta kırpılır");
+        foreach (var q in new[] { "@a", "@", "@@", " @ " })
+        {
+            var body = await SearchAsync(client, q);
+            body.Customers.Should().BeEmpty("'{0}' kırpılınca 2 karakterden kısa", q);
+            body.Orders.Should().BeEmpty();
+            body.Payments.Should().BeEmpty();
+        }
+    }
+
+    /// <summary>YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı müşteri takma adıyla bulunur (<c>@</c>'li de <c>@</c>'siz de) ve
+    /// isabetler gösterilecek tanıtıcıyı verir (<c>handle</c>): müşteri ve sipariş isabetinde takma ad; kanal kimliği
+    /// <c>username</c>'de aynen kalır. Başka platformun isabetinde tanıtıcı kullanıcı adının kendisi.</summary>
+    [Fact]
+    public async Task Search_kanal_kimlikli_musteriyi_takma_adiyla_bulur_isabetler_handle_tasir()
+    {
+        var (client, licenseId) = await SeedAsync();
+        var channelId = "UC" + $"{Guid.NewGuid():N}"[..22];
+        var stem = $"kanal{Guid.NewGuid():N}"[..15];
+        var handle = $"@{stem}";
+        var code = $"YT-{Guid.NewGuid():N}"[..11];
+        var customerId = Guid.NewGuid().ToString("N");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.Orders.Add(new Order
+            {
+                Id = Guid.NewGuid(), LicenseId = licenseId, CustomerId = customerId,
+                Platform = "youtube", Username = channelId, DisplayName = handle,
+                MessageText = "Kırmızı kazak", Code = code, Price = 120m,
+                AddedAt = DateTimeOffset.UtcNow.AddMinutes(-1), UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Büyük-küçük harf burada sınanmaz: InMemory Contains harf duyarlıdır (SQL Server'ın harmanı değildir).
+        foreach (var q in new[] { handle, stem })
+        {
+            var hit = (await SearchAsync(client, q)).Customers.Should().ContainSingle(q).Subject;
+            hit.Should().Be(new CustomerHitDto(customerId, channelId, handle, "youtube", handle));
+        }
+        var orderHit = (await SearchAsync(client, code)).Orders.Should().ContainSingle().Subject;
+        (orderHit.Username, orderHit.DisplayName, orderHit.Handle).Should().Be((channelId, handle, handle));
+
+        var other = await SearchAsync(client, "beyza");
+        other.Customers.Should().ContainSingle().Which.Handle.Should().Be("beyza", "kanal kimliği olmayan kullanıcı adı aynen");
+        (await SearchAsync(client, "BZ-002")).Orders.Should().ContainSingle().Which.Handle.Should().Be("beyza");
     }
 }
