@@ -54,6 +54,82 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
+        AcilistaYenidenIptalAsync(_factory, sameSecond);
+
+    internal static async Task AcilistaYenidenIptalAsync(ApiFactory factory, bool sameSecond)
+    {
+        var kit = await Kit.CreateAsync(factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var replica = kit.ReplicaId;
+        await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddDays(-2));
+        var product = await SeedStockAsync(kit, 5);
+        var sale = Sold(product);
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, sale.Price,
+            derived: false, createdAt: SoldAt);
+        sale = sale with { ShipmentId = file.Id };
+        await PushV2Async(kit, replica, sale);
+        (await BalanceAsync(kit, product)).Should().Be(4);
+        var first = sale with { CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = true };
+        await PushV2Async(kit, replica, first);
+        (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await BalanceAsync(kit, product)).Should().Be(5);
+
+        // Kopya çevrimdışıyken mod açıldı ve mevcut Held dosyasının tutarı bağlardan türetildi.
+        await kit.WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
+            license.SalesSyncMode = SalesSyncMode.On;
+            license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+            var held = await db.Shipments.SingleAsync(s => s.Id == file.Id);
+            held.AmountDerivedAt = license.SalesSyncModeChangedAt;
+            held.CumulativeAmount = 0m;
+        });
+
+        // Masaüstünün üç gönderimini de yanıt kaybında olduğu gibi tekrarla.
+        var shippedAt = sameSecond ? CancelledAt : CancelledAt.AddSeconds(1);
+        var undo = sale with { BaseVersion = (await kit.OrderAsync(sale.Id)).SyncVersion };
+        await PushV2Async(kit, replica, undo);
+        await PushV2Async(kit, replica, undo);
+        var active = await kit.OrderAsync(sale.Id);
+        active.CancelledAt.Should().BeNull();
+        active.StockCancellation.Should().BeNull();
+        (await BalanceAsync(kit, product)).Should().Be(4);
+
+        for (var round = 0; round < 2; round++)
+        {
+            using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+            {
+                shipments = new[] { new { file.Id, sale.CustomerId, status = "shipped", cumulativeAmount = 0m,
+                    createdAt = SoldAt, heldAt = SoldAt, shippedAt } },
+                replicaId = replica, protocol = 2, seenMode = 0,
+            });
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        }
+        var shipped = await kit.ShipmentAsync(file.Id);
+        shipped.Status.Should().Be(ShipmentStatus.Shipped);
+        shipped.CumulativeAmount.Should().Be(sale.Price);
+        var last = sale with
+        {
+            BaseVersion = active.SyncVersion, CancelledAfterShipment = true, CancelReason = "customer",
+            CancelledAt = sameSecond ? shippedAt : shippedAt.AddSeconds(1),
+        };
+        await PushV2Async(kit, replica, last);
+        await PushV2Async(kit, replica, last);
+        var saved = await kit.OrderAsync(sale.Id);
+        saved.ShipmentId.Should().Be(file.Id);
+        saved.ShipmentSetAt.Should().BeNull();
+        saved.CancelledAt.Should().Be(last.CancelledAt);
+        saved.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        ReturnEligibility.Allows(saved, shipped).Should().BeTrue();
+        (await BalanceAsync(kit, product)).Should().Be(4);
+        (await kit.MovementsAsync(sale.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn), (-1, StockMovementReason.Sale));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public Task IkiEsitlemeArasinda_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
         YenidenIptalAsync(_factory, sameSecond);
 

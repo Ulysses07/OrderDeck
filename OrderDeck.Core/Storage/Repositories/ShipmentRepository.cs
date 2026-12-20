@@ -160,7 +160,8 @@ public sealed class ShipmentRepository
               WHERE SyncedAt IS NULL
                 AND (s.Status <> 'Shipped' OR NOT EXISTS (
                     SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
-                      AND l.CancelledAt IS NOT NULL AND (" + LabelRepository.CancelledBeforeShipmentSql + @")))
+                      AND ((l.CancelledAt IS NOT NULL AND (" + LabelRepository.CancelledBeforeShipmentSql + @"))
+                           OR EXISTS (SELECT 1 FROM Settings WHERE Key = 'cancel-undo:' || l.Id AND Value = s.Id))))
                 AND (@beforeCancellation = 0 OR (s.Status = 'Shipped' AND EXISTS (
                     SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
                       AND l.CancelledAt IS NOT NULL)))

@@ -36,6 +36,12 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
+        StockCancellationRelationalTests.AcilistaYenidenIptalAsync(_factory, sameSecond);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public Task IkiEsitlemeArasinda_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
         StockCancellationRelationalTests.YenidenIptalAsync(_factory, sameSecond);
 

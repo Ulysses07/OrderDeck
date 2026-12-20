@@ -523,7 +523,8 @@ public sealed class SessionOrderSyncService
                         break;
                 }
             }
-            acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, version, shipmentKnown, serverShipment));
+            acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, version, shipmentKnown, serverShipment,
+                batch[i].ReplayUndo));
         }
 
         // F05: onay Revision karşılaştırmalı; uçuş sırasında değişen satır onaylanmaz, sonraki tur güncel hâliyle
@@ -546,7 +547,8 @@ public sealed class SessionOrderSyncService
                 c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
                 c.ShipmentId?.ToString("N"),
                 c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq)
-            : null);
+            : null,
+        pushed.ReplayUndo);
 
     /// <summary>
     /// <c>ignored</c> ve <c>rejected</c> satırlarda sunucunun değeri — etiket başına kendi kilitli işleminde

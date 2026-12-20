@@ -36,9 +36,9 @@ public interface ISalesOpeningFlush
 ///   varsa açılış burada durur, sonraki tur sürdürür. Boşaltma sürerken yazılan kayıt sonda yeniden sayılır.</item>
 ///   <item>Müşteri (<see cref="WpfCustomerProjectionSyncService"/>; tur kuyruğu kendisi parti parti boşaltır). Tavan
 ///   gönderimden ÖNCE okunur: gönderim sırasında doğan müşteri (yayında sohbet) açılışı bekletmez.</item>
-///   <item>İptalin beklediği sevkler.</item>
-///   <item>Oturum ve etiket (<see cref="SessionOrderSyncService"/>, gönderim kapısından; tur bir şey gönderdikçe
-///   yinelenir). Canlı yayının oturumu ve etiketleri sayılmaz: iki kipte aynı yargılanırlar.</item>
+///   <item>Oturum ve etiket (<see cref="SessionOrderSyncService"/>, gönderim kapısından). Her turda sevk öncesi
+///   iptaller ve geri almalar onaylanınca bekleyen sevkler de gider. Sevk sonrası iptal bir sonraki turda gider.
+///   Canlı yayının oturumu ve etiketleri sayılmaz: iki kipte aynı yargılanırlar.</item>
 ///   <item>Kargo (<see cref="ShipmentSyncService"/>, yinelenir).</item>
 ///   <item>Dekont (<see cref="PaymentSyncService"/>, yinelenir).</item>
 /// </list>

@@ -59,13 +59,15 @@ public sealed record LabelServerState(
 /// <param name="IgnoredUnits">Sunucunun yazmadığı birimler (teldeki adlarıyla, <see cref="SalesPushUnits"/>).</param>
 /// <param name="Reason">Satırın nedeni (<c>unit-stamped</c>, <c>cancelled-elsewhere</c>, <c>session-released</c>, …).</param>
 /// <param name="Current">Sunucunun güncel satırı; reddedilen eklemede (sunucuda satır yok) boş.</param>
+/// <param name="ReplayUndo">Sevk öncesi geri alma gönderildi. Yereldeki son iptal henüz gönderilmedi.</param>
 public sealed record LabelPushVerdict(
     string LabelId,
     long Revision,
     LabelPushVerdictKind Kind,
     IReadOnlyList<string> IgnoredUnits,
     string? Reason,
-    LabelServerState? Current);
+    LabelServerState? Current,
+    bool ReplayUndo = false);
 
 /// <summary><see cref="SalesPushApply.Apply"/>'ın sonucu.</summary>
 public enum LabelPushApplyStatus
@@ -199,9 +201,12 @@ public sealed class SalesPushApply
                            && before.PrintedAt is not null
                            && current.PrintedAt is null;
 
+        // Başka bir birim yok sayılsa bile geri alma kabul edilmiş olabilir.
+        // İptal birimi reddedildiyse her zamanki gibi sunucunun kararı geçerlidir.
+        var undoAccepted = verdict.ReplayUndo && !write.Contains(SalesPushUnits.Cancel);
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
         var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
-            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock, current.Version));
+            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock, current.Version, undoAccepted));
         var deltas = ShipmentDeltas(before, after);
         var shipments = deltas.Count == 0
             ? ShipmentAdjustResult.None
@@ -228,7 +233,7 @@ public sealed class SalesPushApply
     /// geri dönüşte oynamasın). F05 koşulu yazımda da (okumayla aynı işlemde zaten tutar).</summary>
     private static void WriteLabel(
         IDbConnection conn, IDbTransaction tx, string id, long revision, Units u, IReadOnlyCollection<string> changed,
-        long now, StockConfirmation stock, int? serverVersion)
+        long now, StockConfirmation stock, int? serverVersion, bool undoAccepted = false)
     {
         var written = conn.Execute(
             @"UPDATE Label SET
@@ -242,13 +247,15 @@ public sealed class SalesPushApply
                      PrintedAt        = CASE WHEN @wPrint = 1 THEN @PrintedAt ELSE PrintedAt END,
                      PrintBatchId     = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
-                     SyncedAt = @now, StockSyncedAt = @StockSyncedAt, StockWaitLicenseId = @StockWaitLicenseId,
-                     StockInReplica = @StockInReplica,
+                     SyncedAt = CASE WHEN @undoAccepted THEN SyncedAt ELSE @now END,
+                     StockSyncedAt = CASE WHEN @undoAccepted THEN StockSyncedAt ELSE @StockSyncedAt END,
+                     StockWaitLicenseId = CASE WHEN @undoAccepted THEN StockWaitLicenseId ELSE @StockWaitLicenseId END,
+                     StockInReplica = CASE WHEN @undoAccepted THEN StockInReplica ELSE @StockInReplica END,
                      ServerVersion = COALESCE(@serverVersion, ServerVersion)
               WHERE Id = @id AND Revision = @revision",
             new
             {
-                id, revision, now, serverVersion, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
+                id, revision, now, serverVersion, undoAccepted, stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
                 wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
                 wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
                 wBackup = changed.Contains(SalesPushUnits.Backup) ? 1 : 0,
@@ -267,7 +274,8 @@ public sealed class SalesPushApply
             }, tx);
         if (written != 1)
             throw new InvalidOperationException("Etiket aynı işlemde okunduğu hâlde bulunamadı; yanıt uygulanmadı.");
-        LabelRepository.ClearAcknowledgedCancellationOrder(conn, tx, [id]);
+        if (undoAccepted) LabelRepository.AcknowledgeUndo(conn, tx, id, revision);
+        else LabelRepository.ClearAcknowledgedCancellationOrder(conn, tx, [id]);
     }
 
     /// <summary>Etiketin dosyadaki payının farkı: önceki dosyadan önceki pay düşülür, sonraki dosyaya sonraki pay

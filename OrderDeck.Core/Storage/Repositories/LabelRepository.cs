@@ -246,10 +246,22 @@ public sealed class LabelRepository
     /// <param name="write"><inheritdoc cref="MarkCancelled" path="/param[@name='write']"/></param>
     public void Uncancel(IEnumerable<string> ids, DbWrite? write = null)
     {
-        _factory.Execute(write,
+        // Açılışta sunucu türetilmiş dosyanın hâlâ iptalli bağlarını çözer. Sevkten önceki
+        // geri alma, sonradan aynı etikete yazılan ikinci iptalle birleşip kaybolmasın.
+        using var own = write is null ? DbWrite.Begin(_factory) : null;
+        var batch = write ?? own!;
+        var rows = ids.ToArray();
+        _factory.Execute(batch, """
+            INSERT OR REPLACE INTO Settings (Key, Value)
+            SELECT 'cancel-undo:' || l.Id, s.Id
+            FROM Label l JOIN Shipment s ON s.Id = l.ShipmentId
+            WHERE l.Id IN @rows AND l.CancelledAt IS NOT NULL AND s.Status <> 'Shipped'
+            """, new { rows });
+        _factory.Execute(batch,
             "UPDATE Label SET CancelledAt=NULL, CancelReason=NULL, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
           + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
-            new { ids = ids.ToArray() });
+            new { ids = rows });
+        own?.Commit();
     }
 
     /// <param name="write"><inheritdoc cref="MarkCancelled" path="/param[@name='write']"/></param>
@@ -526,8 +538,8 @@ public sealed class LabelRepository
     public IReadOnlyList<LabelPushRow> GetUnsyncedForPush(int limit)
     {
         using var conn = _factory.Open();
-        // Çevrimdışı sevkten sonra gelen iptal, sevkin kendi revizyonu
-        // onaylanana kadar kuyrukta kalır. Diğer etiketler ilerleyebilir.
+        // Sevk onaylanana kadar son iptal bekler. Aynı dosyada sevkten önce
+        // geri alma da bekliyorsa yalnız gönderilen kopyada etiketi etkin göster.
         return conn.Query<PushRow>(
                 @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                          Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
@@ -538,26 +550,30 @@ public sealed class LabelRepository
                                AND (" + CancelledBeforeShipmentSql + @")) AS CancelledBeforeShipment,
                          l.CancelledAt IS NOT NULL AND EXISTS (
                              SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
-                               AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment
+                               AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment,
+                         undo.Value IS NOT NULL AS PendingUndo
                   FROM Label l
+                  LEFT JOIN Settings undo ON undo.Key = 'cancel-undo:' || l.Id AND undo.Value = l.ShipmentId
+                      AND EXISTS (SELECT 1 FROM Shipment s WHERE s.Id = l.ShipmentId
+                                  AND s.Status = 'Shipped' AND s.SyncedAt IS NULL)
                   WHERE SyncedAt IS NULL
-                    AND NOT EXISTS (
+                    AND (undo.Value IS NOT NULL OR NOT EXISTS (
                         SELECT 1 FROM Shipment s
                         WHERE l.CancelledAt IS NOT NULL AND s.Id = l.ShipmentId
                           AND s.Status = 'Shipped' AND s.SyncedAt IS NULL
-                          AND NOT (" + CancelledBeforeShipmentSql + @"))
+                          AND NOT (" + CancelledBeforeShipmentSql + @")))
                   ORDER BY AddedAt
                   LIMIT @limit",
                 new { limit })
             .Select(r => new LabelPushRow(
                 r.Id, r.SessionId, r.CustomerId, r.Platform, r.Username, r.DisplayName, r.MessageText, r.Code,
-                r.Price, r.AddedAt, r.PrintedAt, r.CancelledAt, r.CancelReason,
+                r.Price, r.AddedAt, r.PrintedAt, r.ReplayUndo ? null : r.CancelledAt, r.ReplayUndo ? null : r.CancelReason,
                 IsShippingFee: r.IsShippingFee != 0,
                 IsBackupPromoted: r.IsBackupPromoted != 0,
                 IsTentativeBackup: r.IsTentativeBackup != 0,
                 r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
                 r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision,
-                r.CancelledBeforeShipment != 0, r.CancelledAfterShipment != 0))
+                r.CancelledBeforeShipment != 0, !r.ReplayUndo && r.CancelledAfterShipment != 0, r.ReplayUndo))
             .ToList();
     }
 
@@ -595,8 +611,12 @@ public sealed class LabelRepository
     /// <summary>Onay (F05) ve sürüm, çağıranın işleminde (<see cref="MarkSyncedBatch"/>).</summary>
     private static int WriteAcks(IDbConnection conn, IDbTransaction tx, IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
-        var marked = conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt, licenseId), tx);
-        if (marked > 0) ClearAcknowledgedCancellationOrder(conn, tx, acks.Select(a => a.Id).ToArray());
+        // Geri alma onayı yalnız sevkin önünü açar. Son iptal ve stok onayı hâlâ bekler.
+        var final = acks.Where(a => !a.ReplayUndo).ToArray();
+        var marked = conn.Execute(MarkSyncedSql, AckParams(final, syncedAt, licenseId), tx);
+        if (marked > 0) ClearAcknowledgedCancellationOrder(conn, tx, final.Select(a => a.Id).ToArray());
+        foreach (var ack in acks)
+            if (ack.ReplayUndo) AcknowledgeUndo(conn, tx, ack.Id, ack.Revision);
         var versioned = acks.Where(a => a.ServerVersion is not null)
             .Select(a => (object)new { id = a.Id, serverVersion = a.ServerVersion })
             .ToArray();
@@ -613,10 +633,18 @@ public sealed class LabelRepository
         END
         """;
 
+    internal static void AcknowledgeUndo(IDbConnection conn, IDbTransaction tx, string id, long revision) =>
+        conn.Execute("""
+            DELETE FROM Settings WHERE Key = 'cancel-undo:' || @id
+                AND EXISTS (SELECT 1 FROM Label WHERE Id = @id AND Revision = @revision)
+            """, new { id, revision }, tx);
+
     internal static void ClearAcknowledgedCancellationOrder(IDbConnection conn, IDbTransaction tx, string[] ids) =>
         conn.Execute("""
-            DELETE FROM Settings WHERE Key IN
-                (SELECT 'cancel-shipment:' || Id FROM Label WHERE Id IN @ids AND SyncedAt IS NOT NULL)
+            DELETE FROM Settings WHERE Key IN (
+                SELECT 'cancel-shipment:' || Id FROM Label WHERE Id IN @ids AND SyncedAt IS NOT NULL
+                UNION ALL
+                SELECT 'cancel-undo:' || Id FROM Label WHERE Id IN @ids AND SyncedAt IS NOT NULL)
             """, new { ids }, tx);
 
     // SQLite SET ifadelerinin hepsi eski satırı okur. İki alanı da ilk stok
@@ -1204,6 +1232,8 @@ public sealed class LabelRepository
         public long Revision { get; init; }
         public long CancelledBeforeShipment { get; init; }
         public long CancelledAfterShipment { get; init; }
+        public long PendingUndo { get; init; }
+        public bool ReplayUndo => PendingUndo != 0 && CancelledAfterShipment != 0;
     }
 
     private sealed class PrintedRow : Row
@@ -1301,6 +1331,7 @@ public sealed record PrintedTotal(decimal Total, IReadOnlyList<string> LabelIds)
 /// <param name="Revision">F05: onay yalnız bu değer değişmemişse yazar.</param>
 /// <param name="CancelledBeforeShipment">Aynı dosyada sevkten önce iptal kanıtı. Eski kuyrukta kesin zaman sırası da geçerlidir.</param>
 /// <param name="CancelledAfterShipment">Yalnız aynı dosyanın açık sevk sonrası işareti. İşaretsiz tekrar kanıt sayılmaz.</param>
+/// <param name="ReplayUndo">Sevkten önceki geri alma gönderiliyor. Son iptal sevk onayından sonra gider.</param>
 public sealed record LabelPushRow(
     string Id,
     string SessionId,
@@ -1329,7 +1360,8 @@ public sealed record LabelPushRow(
     long? ServerVersion,
     long Revision,
     bool CancelledBeforeShipment = false,
-    bool CancelledAfterShipment = false);
+    bool CancelledAfterShipment = false,
+    bool ReplayUndo = false);
 
 /// <summary>Bir gönderim onayı (<see cref="LabelRepository.MarkSyncedBatch"/>).</summary>
 /// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05).</param>
@@ -1338,8 +1370,10 @@ public sealed record LabelPushRow(
 /// <param name="ServerShipmentKnown">Yanıt sunucudaki kargo bağını taşıyor (v2 <c>applied</c>).</param>
 /// <param name="ServerShipmentId">Sunucudaki kargo bağı ("N" biçiminde; bağ yoksa boş). Yalnız mod On'da yazılır
 /// (K4, §5.2).</param>
+/// <param name="ReplayUndo">Ara onay yalnız geri alma işaretini kaldırır.</param>
 public readonly record struct LabelPushAck(
-    string Id, long Revision, int? ServerVersion, bool ServerShipmentKnown = false, string? ServerShipmentId = null);
+    string Id, long Revision, int? ServerVersion, bool ServerShipmentKnown = false, string? ServerShipmentId = null,
+    bool ReplayUndo = false);
 
 /// <summary>"Basılanlar" sekmesinin satırı (göç 048). <see cref="BatchKey"/> grubun anahtarıdır:
 /// basışın kimliği, 048 öncesi basılmış etiketlerde aynı PrintedAt'i taşıyanlar tek grup.
