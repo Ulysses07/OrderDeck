@@ -972,8 +972,25 @@ public sealed class AppHost : IDisposable
         services.AddSingleton(sp =>
         {
             var factory = sp.GetRequiredService<IHttpClientFactory>();
+            var outbox = sp.GetService<SyncOutboxRepository>();
             return new LicenseApiClient(factory.CreateClient(nameof(LicenseApiClient)),
-                sp.GetRequiredService<LicenseTokenStore>(), factory.CreateClient(LicenseApiClient.BankHttpClientName));
+                sp.GetRequiredService<LicenseTokenStore>(), factory.CreateClient(LicenseApiClient.BankHttpClientName))
+            {
+                ReadSalesSyncQueueEmpty = license =>
+                {
+                    try
+                    {
+                        return outbox?.IsSalesSyncQueueEmpty(
+                            license, OrderDeck.App.Services.Sync.WpfCustomerProjectionSyncService.CursorName);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Kuyruğu doğrulayamamak lisans doğrulamasını engellememeli.
+                        Log.Warning(ex, "Satış kuyruğu okunamadı. Kuyruk durumu bilinmiyor.");
+                        return null;
+                    }
+                },
+            };
         });
 
         IHttpClientBuilder AddClient(string name) => services.AddHttpClient(name, (sp, http) =>

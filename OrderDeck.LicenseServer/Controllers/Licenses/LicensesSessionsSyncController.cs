@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
@@ -532,7 +533,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     /// <param name="Reason">Satırın nedeni; uygulandıysa null.</param>
     /// <param name="Current">Sunucunun güncel satırı, akış öğesi biçiminde (<see cref="SalesOrderItem"/>):
     /// <c>ignored</c> ve <c>rejected</c>'da hep dolu (istemci onu uygular); reddedilen eklemede sunucuda satır yoktur
-    /// ve null kalır; <c>applied</c>'da gönderilmez.</param>
+    /// ve null kalır. Ara geri almada iptal birimi yazılamadıysa <c>applied</c> için de döner.</param>
+    /// <param name="CancelAccepted">Yalnız ara geri almada, değerler eşit olsa bile iptal biriminin yazılabilirliği.</param>
     public sealed record SyncedOrderV2Dto(
         Guid Id,
         int? Version,
@@ -541,7 +543,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         string Status,
         IReadOnlyList<string> IgnoredUnits,
         string? Reason,
-        SalesOrderItem? Current);
+        SalesOrderItem? Current,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CancelAccepted = null);
 
     private const string StatusRejected = "rejected";
 
@@ -1040,7 +1043,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         }
 
         if (v2)
-            return Ok(await V2ResponseAsync(licenseId, orders, merges, rejectedInserts, ct));
+            return Ok(await V2ResponseAsync(licenseId, orders, rows, merges, rejectedInserts, ct));
 
         var echoed = await _db.Orders
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
@@ -1133,13 +1136,14 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     }
 
     /// <summary>
-    /// v2 yanıtı (§4.2): istekteki sırayla öğe başına satırın yazımdan sonraki hâli. <c>current</c> yalnız yok
-    /// sayılan ve reddedilen satırda, akış öğesi biçiminde (<see cref="SalesOrderItem.From"/>: asıl kaydın Id'si ve
+    /// v2 yanıtı (§4.2): istekteki sırayla öğe başına satırın yazımdan sonraki hâli. <c>current</c> yok sayılan,
+    /// reddedilen veya ara geri alması yazılamayan satırda, akış öğesi biçiminde (<see cref="SalesOrderItem.From"/>: asıl kaydın Id'si ve
     /// KVKK okuma maskesi akıştakiyle aynı).
     /// </summary>
     private async Task<List<SyncedOrderV2Dto>> V2ResponseAsync(
         Guid licenseId,
         IReadOnlyList<SyncOrderItem> orders,
+        IReadOnlyList<Order> written,
         IReadOnlyDictionary<Guid, OrderMergeResult> merges,
         IReadOnlySet<Guid> rejectedInserts,
         CancellationToken ct)
@@ -1148,7 +1152,16 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         var saved = await _db.Orders.AsNoTracking()
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
             .ToDictionaryAsync(o => o.Id, ct);
-        var withCurrent = merges.Where(m => m.Value.Status != OrderMergeStatus.Applied).Select(m => m.Key).ToList();
+        // Ara onay yalnız kendi yazımının sürümünü verebilir. Commit sonrasında başka bir
+        // kopyanın damgaladığı sürümü son iptalin baseVersion'ı olarak kullandırma.
+        var replays = orders.Where(o => o.ReplayUndo).Select(o => o.Id).ToHashSet();
+        if (replays.Count != 0)
+            foreach (var row in written)
+                if (replays.Contains(row.Id)) saved[row.Id] = row;
+
+        var withCurrent = merges.Where(m => m.Value.Status != OrderMergeStatus.Applied
+                || (replays.Contains(m.Key) && !m.Value.CancelAccepted))
+            .Select(m => m.Key).ToList();
         var customers = withCurrent.Count == 0
             ? SalesCustomerDirectory.Empty
             : await SalesCustomerDirectory.LoadAsync(
@@ -1161,18 +1174,21 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                     item.Id, null, null, null, StatusRejected, Array.Empty<string>(), ReasonOwnedElsewhere, null);
 
             var row = saved[item.Id];
-            var merge = merges.GetValueOrDefault(item.Id);
-            if (merge is null || merge.Status == OrderMergeStatus.Applied)
+            var merge = merges[item.Id];
+            bool? cancelAccepted = item.ReplayUndo ? merge.CancelAccepted : null;
+            if (merge.Status == OrderMergeStatus.Applied)
                 return new SyncedOrderV2Dto(
                     row.Id, row.SyncVersion, row.ShipmentId, row.SessionReleasedAt, StatusApplied,
-                    Array.Empty<string>(), null, null);
+                    Array.Empty<string>(), null,
+                    cancelAccepted == false ? SalesOrderItem.From(row, customers.Resolve(row.CustomerId)) : null,
+                    cancelAccepted);
 
             return new SyncedOrderV2Dto(
                 row.Id, row.SyncVersion, row.ShipmentId, row.SessionReleasedAt,
                 merge.Status == OrderMergeStatus.Rejected ? StatusRejected : StatusIgnored,
                 merge.Ignored.Select(i => i.Unit.WireName()).Distinct().ToList(),
                 merge.Reason,
-                SalesOrderItem.From(row, customers.Resolve(row.CustomerId)));
+                SalesOrderItem.From(row, customers.Resolve(row.CustomerId)), cancelAccepted);
         }).ToList();
     }
 

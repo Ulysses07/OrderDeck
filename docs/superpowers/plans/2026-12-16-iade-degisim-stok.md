@@ -666,6 +666,8 @@ Kargodan sonra iptal edilmiş alacaksız dönüşte ekran yalnız stok ve fire s
 
 ### G38 · Tüm masaüstü sürümlerini doğrula, iki aşamada aç ve geri dönüşü sına — 6,5 saat
 
+> **20.12 PM — kuyruğu boşalmış cihaz koşulu.** Her etkin masaüstü son doğrulanmış bildiriminde hem eşik sürümünü karşıladığını hem de bekleyen satış eşitlemesi olmadığını bildirmelidir. Kuyruk durumu bilinmiyorsa kural açılmaz.
+
 **Dosyalar** — `S/Program.cs:62–70,1032–1042`, `S/Services/Sync/Commands/SalesCommandLock.cs:32–36,72–94`, `+S/Tools/EnableOrderReturns.cs`, `+T/Tools/ReturnRollbackRelationalTests.cs`. Dağıtım dayanağı `.github/workflows/license-server-deploy.yml:32–35,582–585,594–609,643–658` ve `deploy/scripts/rollback-license-server.sh:102–111`. Y32'nin kabul edilmiş yetki sunucusu bu görevdeki A'nın öncülüdür. A ve B burada iki iade sürümüdür (`2026-12-17-eleman-yetki-kutucuklari.md:686–693,716–717`).
 
 **Cihaz başına kanıt** — `S/Domain/Activation.cs:7–25`, `S/Controllers/Licenses/LicensesController.cs:34–65,77–87,106–127` ve `S/Services/Licensing/ActivationManager.cs:61–106,156–179`. WPF olağan doğrulamada `Validate` üzerinden `HeartbeatAsync` çağrısına ulaşır. Sürüm yoksa `AppVersion` kalabilir. Aynı cihaz yeniden etkinleştirilince yalnız `LastSeenAt` güncellenebilir. Telemetri yazımı başarısız olsa bile `Validate` başarılı dönebilir. `T/Services/ActivationManagerTests.cs:85–100,165–200,225–254` ve `T/Licenses/ValidateTelemetryFaultTests.cs:31–60,100–115` kapsamındaki davranışları koru.

@@ -65,6 +65,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .ValueGeneratedOnAddOrUpdate()
                         .HasColumnType("rowversion");
 
+                    b.Property<bool?>("SalesSyncQueueEmpty")
+                        .HasColumnType("bit");
+
                     b.HasKey("Id");
 
                     b.HasIndex("LicenseId", "HardwareFingerprint")

@@ -15,12 +15,13 @@ namespace OrderDeck.LicenseServer.Tools;
 ///   docker exec orderdeck-license dotnet OrderDeck.LicenseServer.dll enable-order-returns --license &lt;guid&gt;
 /// İade, değişim ve iptalde stok kuralını bir lisansta açar (iade planı 2026-12-16 G38): boş
 /// <see cref="License.StockCancellationEnabledAt"/> damgasını, lisansın bütün etkin masaüstlerinin sürümü sunucuda
-/// doğrulandıysa sunucu saatiyle bir kez yazar. Kuru koşu yoktur: koşul tutmazsa hiçbir şey yazmaz ve nedenini sayılarla
+/// doğrulandıysa ve satış kuyrukları boşsa sunucu saatiyle bir kez yazar. Koşul tutmazsa hiçbir şey yazmaz ve nedenini sayılarla
 /// raporlar; tutarsa açar. Damga dolu ise dokunmaz.
 ///
 /// <para><b>Ön koşul (işletim).</b> Geri dönüş hedefi kuralı tanıyan ilk iade sunucusu (A) olmalı ve lisansın bütün
-/// masaüstleri <c>OrderReturns:MinClientVersion</c> sürümüne güncellenip A kurulduktan sonra en az bir kez doğrulanmış
-/// olmalı. Açıldıktan sonra kuralı tanımayan sunucuya dönülmez: o sunucu kargodan sonraki iptali +1 sayar.</para>
+/// masaüstleri <c>OrderReturns:MinClientVersion</c> sürümüne güncellenmeli. A kurulduktan sonra her cihaz satış
+/// kuyruklarını boşaltıp aynı bildirimde hem sürümünü hem kuyruklarının boş olduğunu doğrulamalı.
+/// Açıldıktan sonra kuralı tanımayan sunucuya dönülmez: o sunucu kargodan sonraki iptali +1 sayar.</para>
 ///
 /// <para><b>Sıra.</b> Tek SQL işlemi (<c>Serializable</c>). İlk kilit lisansın iade kaynağı
 /// (<see cref="SalesCommandLock.OrderReturnsResource"/>) <see cref="SalesCommandLock.ExclusiveMode"/>'dur: damgayı
@@ -33,7 +34,8 @@ namespace OrderDeck.LicenseServer.Tools;
 /// <para><b>Cihaz kanıtı.</b> Bir cihaz ancak <see cref="Activation.OrderReturnsVersionAt"/> dolu ve aynı satırın
 /// <see cref="Activation.LastSeenAt"/>'ine eşitse (son bildirim sürümlüydü ve başarıyla kaydedildi) doğrulanmıştır; o zaman
 /// <see cref="Activation.AppVersion"/> <see cref="ClientVersion.Parse"/> ile okunur ve G15'in ortak alt sınırıyla
-/// (<see cref="OrderReturnsClientGate.Accepts"/>) karşılaştırılır. Kanıtı eksik ya da önceki bildirime ait, sürümü
+/// (<see cref="OrderReturnsClientGate.Accepts"/>) karşılaştırılır. Aynı bildirimin <see cref="Activation.SalesSyncQueueEmpty"/>
+/// değeri yalnızca <c>true</c> ise kuyruk boş sayılır. Kanıtı eksik ya da önceki bildirime ait, sürümü
 /// ayrıştırılamayan cihaz doğrulanamaz; tek bir cihaz bile eski ya da doğrulanamazsa, ya da alt sınır tanımsız veya
 /// bozuksa açılmaz.</para>
 ///
@@ -136,14 +138,16 @@ public static class EnableOrderReturns
         var devices = await db.Activations.AsNoTracking()
             .Where(a => a.LicenseId == licenseId && a.DeactivatedAt == null)
             .OrderBy(a => a.Id)
-            .Select(a => new { a.AppVersion, a.LastSeenAt, a.OrderReturnsVersionAt })
+            .Select(a => new { a.AppVersion, a.LastSeenAt, a.OrderReturnsVersionAt, a.SalesSyncQueueEmpty })
             .ToListAsync(ct);
 
         var min = ClientVersion.Parse(minClientVersion);
         var unverified = 0;
         var old = 0;
+        var notDrained = 0;
         foreach (var device in devices)
         {
+            if (device.SalesSyncQueueEmpty != true) notDrained++;
             var proven = device.OrderReturnsVersionAt is { } at && at == device.LastSeenAt;
             var version = proven ? ClientVersion.Parse(device.AppVersion) : null;
             if (version is null) unverified++;
@@ -153,16 +157,19 @@ public static class EnableOrderReturns
         output.WriteLine("Alt sınır (OrderReturns:MinClientVersion): " + (min is not null
             ? minClientVersion!.Trim()
             : string.IsNullOrWhiteSpace(minClientVersion) ? "TANIMSIZ" : "AYRIŞTIRILAMIYOR"));
-        output.WriteLine($"Denetlenen etkin cihaz: {devices.Count}; eski: {old}; doğrulanamayan: {unverified}");
+        output.WriteLine($"Denetlenen etkin cihaz: {devices.Count}; eski: {old}; doğrulanamayan: {unverified}; "
+            + $"kuyruğu boşalmamış cihaz: {notDrained}");
         if (devices.Count == 0)
             output.WriteLine("Uyarı: lisansta etkin cihaz yok; cihaz denetimi hiçbir cihaza bakmadan geçer. Sonradan "
                 + "etkinleşen eski masaüstü beş satış yolunda 409 alır.");
 
-        var failing = new List<string>(3);
+        var failing = new List<string>(4);
         if (min is null) failing.Add("alt sınır tanımsız ya da bozuk");
         if (old > 0) failing.Add($"{old} cihaz alt sınırın altında");
         if (unverified > 0)
             failing.Add($"{unverified} cihazın son bildirimi sürümü kanıtlamıyor (güncel sürümle yeniden doğrulanmalı)");
+        if (notDrained > 0)
+            failing.Add($"{notDrained} cihaz satış kuyruğunun boş olduğunu bildirmedi");
         if (failing.Count > 0)
         {
             output.WriteLine($"Sonuç: AÇILMADI — {string.Join("; ", failing)}. Hiçbir şey yazılmadı.");

@@ -29,7 +29,7 @@ public static class SalesPushUnits
     public static IReadOnlyList<string> All { get; } = [Price, Cancel, Backup, Shipment, Print];
 }
 
-/// <summary>Satırın v2 yanıtındaki durumu: yok sayıldı ya da reddedildi (<c>applied</c> bu yoldan geçmez).</summary>
+/// <summary>Sunucunun değeri uygulanacak satır. Ara geri alma yazılamadıysa <c>applied</c> da bu yoldan geçer.</summary>
 public enum LabelPushVerdictKind
 {
     Ignored,
@@ -61,6 +61,7 @@ public sealed record LabelServerState(
 /// <param name="Reason">Satırın nedeni (<c>unit-stamped</c>, <c>cancelled-elsewhere</c>, <c>session-released</c>, …).</param>
 /// <param name="Current">Sunucunun güncel satırı; reddedilen eklemede (sunucuda satır yok) boş.</param>
 /// <param name="ReplayUndo">Sevk öncesi geri alma gönderildi. Yereldeki son iptal henüz gönderilmedi.</param>
+/// <param name="CancelAccepted">Birleştirmenin iptal birimini yazma kararı. Eski sunucuda boş.</param>
 public sealed record LabelPushVerdict(
     string LabelId,
     long Revision,
@@ -68,7 +69,8 @@ public sealed record LabelPushVerdict(
     IReadOnlyList<string> IgnoredUnits,
     string? Reason,
     LabelServerState? Current,
-    bool ReplayUndo = false);
+    bool ReplayUndo = false,
+    bool? CancelAccepted = null);
 
 /// <summary><see cref="SalesPushApply.Apply"/>'ın sonucu.</summary>
 public enum LabelPushApplyStatus
@@ -111,7 +113,7 @@ public sealed record LabelPushApplyResult(
 ///
 /// <para><b>Ne yazılır.</b> <c>ignored</c>: yalnız yok sayılan birimler (<c>ignoredUnits</c>) <c>current</c>'tan —
 /// öbür birimleri sunucu push'tan aldı. <c>rejected</c> yanıtında bütün birimler <c>current</c>'tan alınır.
-/// Ara geri almada K6 yalnız fiyatı reddettiyse henüz gönderilmemiş son iptal ve stok onayı bekler.
+/// Ara geri almada iptal birimi yazılabildiyse henüz gönderilmemiş son iptal ve stok onayı bekler.
 /// Oluşum alanları ve CustomerId hiç yazılmaz (DM4; <see cref="LabelServerState"/>'te yoklar).
 /// Kargo bağı GUID olarak karşılaştırılır: aynı dosyanın başka yazımı bağ değişikliği sayılmaz.</para>
 ///
@@ -195,12 +197,16 @@ public sealed class SalesPushApply
         var write = verdict.Kind == LabelPushVerdictKind.Rejected
             ? SalesPushUnits.All.ToHashSet(StringComparer.Ordinal)
             : verdict.IgnoredUnits.ToHashSet(StringComparer.Ordinal);
-        // K6 satırı reddedilmiş bildirir ama yalnız fiyatı kilitler. İptalin de yok
-        // sayıldığını birim listesi söyler. İade ve devirde sunucunun kararı korunur.
-        var undoAccepted = verdict.ReplayUndo
+        // ignoredUnits yalnız farklı değerleri içerir. Başka kopya iptali zaten geri
+        // almışsa iki boş değer eşittir ama bayat gönderim damgalı birimi yazamaz.
+        // Eski sunucu bu kararı bildirmez. Önceden beklettiğimiz iptali kaybetme,
+        // fakat ona ara yanıtın sürümünü verme. Damgalı birimi yine K2 korur.
+        var legacyReplay = verdict.ReplayUndo && verdict.CancelAccepted is null
             && (verdict.Kind == LabelPushVerdictKind.Ignored || verdict.Reason == OrderUnitMerge.ReasonShipmentShipped)
             && !verdict.IgnoredUnits.Contains(SalesPushUnits.Cancel, StringComparer.Ordinal);
-        if (undoAccepted) write.Remove(SalesPushUnits.Cancel);
+        var keepFinalCancel = legacyReplay || (verdict.ReplayUndo && verdict.CancelAccepted == true);
+        if (keepFinalCancel) write.Remove(SalesPushUnits.Cancel);
+        else if (verdict.ReplayUndo) write.Add(SalesPushUnits.Cancel);
         var before = Units.Of(row);
         var after = before.Take(current, write);
         var changed = before.ChangedUnits(after);
@@ -210,7 +216,8 @@ public sealed class SalesPushApply
 
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
         var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
-            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock, current.Version, undoAccepted));
+            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock,
+                legacyReplay ? null : current.Version, keepFinalCancel));
         var deltas = ShipmentDeltas(before, after);
         var shipments = deltas.Count == 0
             ? ShipmentAdjustResult.None

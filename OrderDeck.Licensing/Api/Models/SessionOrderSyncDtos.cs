@@ -124,7 +124,8 @@ public sealed record SyncedOrderDto(
 /// eski sunucuda boş.</param>
 /// <param name="IgnoredUnits">Yazılmayan birimler: <c>price</c>, <c>cancel</c>, <c>backup</c>, <c>shipment</c>,
 /// <c>print</c>.</param>
-/// <param name="Current">Sunucunun güncel satırı (akış öğesi biçiminde); <c>ignored</c> ve <c>rejected</c>'da dolu.</param>
+/// <param name="Current">Sunucunun güncel satırı. Ara geri alma yazılamadıysa <c>applied</c> için de döner.</param>
+/// <param name="CancelAccepted">Ara geri almada iptal birimi yazılabildi mi? Eşit değerler tek başına onay değildir.</param>
 public sealed record SyncedOrderV2Dto(
     System.Guid Id,
     int? Version,
@@ -133,7 +134,8 @@ public sealed record SyncedOrderV2Dto(
     string? Status,
     System.Collections.Generic.IReadOnlyList<string>? IgnoredUnits,
     string? Reason,
-    SalesOrderItem? Current)
+    SalesOrderItem? Current,
+    bool? CancelAccepted = null)
 {
     public const string StatusApplied = "applied";
     public const string StatusIgnored = "ignored";

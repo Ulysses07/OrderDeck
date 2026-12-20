@@ -1,6 +1,8 @@
-﻿using FluentAssertions;
+﻿using System.Text.Json;
+using FluentAssertions;
 using OrderDeck.Licensing.Api;
 using OrderDeck.Licensing.Api.Models;
+using OrderDeck.Licensing.Storage;
 using OrderDeck.Licensing.Tests.TestHelpers;
 using Xunit;
 
@@ -70,6 +72,47 @@ public class LicenseApiClientTests
         var act = async () => await client.RegisterAsync(new RegisterRequest("u@x", "n", "p"));
         var ex = await act.Should().ThrowAsync<ValidationException>();
         ex.Which.Code.Should().Be("password-too-short");
+    }
+
+    [Theory]
+    [InlineData("session")]
+    [InlineData("validate")]
+    [InlineData("heartbeat")]
+    public async Task SatisKuyrugu_OturumYenileninceTekrarOkunur(string report)
+    {
+        var states = new List<bool>();
+        var handler = new FakeHttpMessageHandler(async request =>
+        {
+            var body = JsonSerializer.Deserialize<JsonElement>(await request.Content!.ReadAsStringAsync());
+            states.Add(body.GetProperty("salesSyncQueueEmpty").GetBoolean());
+            return states.Count == 1 ? FakeHttpMessageHandler.Empty(401)
+                : FakeHttpMessageHandler.Json(200, """{"status":"active"}""");
+        });
+        var license = Guid.NewGuid().ToString("N");
+        var device = Guid.NewGuid().ToString("N");
+        var owner = Guid.NewGuid();
+        AuthRecord NewSession() => new(owner, "", "", Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow.AddHours(1));
+        var initial = NewSession();
+        var current = initial;
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid") };
+        var client = new LicenseApiClient(http, new LicenseTokenStore())
+        {
+            ReadSalesSyncQueueEmpty = requested => requested == license && current == initial,
+            OnUnauthorized = _ =>
+            {
+                current = NewSession();
+                return Task.FromResult<string?>(current.Token);
+            },
+        };
+
+        if (report == "session")
+            await client.ValidateSessionAsync(new(license, device), initial, 1, () => (current, 1), default);
+        else if (report == "validate")
+            await client.ValidateAsync(new(license, device));
+        else
+            await client.HeartbeatAsync(new(license, device));
+
+        states.Should().Equal(true, false);
     }
 
     [Fact]

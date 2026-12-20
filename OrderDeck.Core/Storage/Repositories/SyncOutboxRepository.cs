@@ -1,4 +1,6 @@
 using Dapper;
+using OrderDeck.Core.Payments;
+using OrderDeck.Core.Sales;
 
 namespace OrderDeck.Core.Storage.Repositories;
 
@@ -41,6 +43,39 @@ public sealed class SyncOutboxRepository
                  + (SELECT COUNT(*) FROM Customer      WHERE SyncSeq > @c AND PurgedAt IS NULL)
                  + (SELECT COUNT(*) FROM PendingPaymentRecord)",
             new { c = customerPushCursor });
+    }
+
+    /// <summary>
+    /// İade açılışı (G38). Satış açılışında boşaltılan tüm kuyrukları canlı yayın dahil,
+    /// çevrimdışı komutları, geri yükleme bildirimini ve iki geri doldurmayı tek SQLite görüntüsünde denetler.
+    /// Sıradaki gönderim partisi boş olsa da sevk ya da iptal onayı bekleyen satır sayılır.
+    /// </summary>
+    public bool IsSalesSyncQueueEmpty(string licenseKey, string customerCursorName)
+    {
+        using var conn = _factory.Open();
+        var row = conn.QuerySingle<(long Pending, string? Replica, string? Sales, string? Payments)>(
+            """
+            SELECT EXISTS (SELECT 1 FROM StreamSession WHERE SyncedAt IS NULL)
+                OR EXISTS (SELECT 1 FROM Label WHERE SyncedAt IS NULL)
+                OR EXISTS (SELECT 1 FROM Shipment WHERE SyncedAt IS NULL)
+                OR EXISTS (SELECT 1 FROM PendingSalesCommand)
+                OR EXISTS (SELECT 1 FROM Payment WHERE SyncedAt IS NULL)
+                OR EXISTS (SELECT 1 FROM PendingPaymentRecord)
+                OR EXISTS (SELECT 1 FROM Customer WHERE PurgedAt IS NULL AND SyncSeq > COALESCE(
+                    (SELECT Seq FROM SyncCursor WHERE Name = @customerCursorName AND LicenseKey = @licenseKey), 0)),
+                (SELECT ReplicaId FROM _meta WHERE Id = 1 AND PreviousReplicaId IS NULL),
+                (SELECT LastId FROM SyncCursor WHERE Name = @sales AND LicenseKey = @licenseKey AND Seq = @salesDone),
+                (SELECT LastId FROM SyncCursor WHERE Name = @payments AND LicenseKey = @licenseKey AND Seq = @paymentsDone)
+            """,
+            new
+            {
+                licenseKey, customerCursorName,
+                sales = SalesBackfillCursor.Name, salesDone = SalesBackfillCursor.Completed.Encode(),
+                payments = PaymentHistoryCursor.Name, paymentsDone = PaymentHistoryCursor.Completed.Encode(),
+            });
+        return row.Pending == 0 && Guid.TryParse(row.Replica, out var replica) && replica != Guid.Empty
+            && Guid.TryParse(row.Sales, out var sales) && sales == replica
+            && Guid.TryParse(row.Payments, out var payments) && payments == replica;
     }
 
     /// <summary>Operatörün bilmesi gereken kalıcı durumlar (bkz. <see cref="SyncAttention"/>).

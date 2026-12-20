@@ -19,6 +19,35 @@ using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestK
 
 namespace OrderDeck.LicenseServer.Tests.Tools;
 
+public sealed class EnableOrderReturnsTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task SatisKuyrugu_DoluVeyaBilinmiyor_IseAcilmaz(bool? empty)
+    {
+        // Ret, SQL Server'a özgü damga yazımından önce gelmeli. Kilit ve başarılı açılış aşağıda gerçek SQL ile sınanır.
+        await using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .ConfigureWarnings(w => w.Ignore(InMemoryEventId.TransactionIgnoredWarning)).Options);
+        var license = Guid.NewGuid();
+        db.Licenses.Add(new License { Id = license });
+        var now = DateTimeOffset.UtcNow;
+        foreach (var state in new bool?[] { true, empty })
+            db.Activations.Add(new Activation
+            {
+                Id = Guid.NewGuid(), LicenseId = license, HardwareFingerprint = Guid.NewGuid().ToString("N"),
+                LastSeenAt = now, OrderReturnsVersionAt = now, AppVersion = "0.9.16", SalesSyncQueueEmpty = state,
+            });
+        await db.SaveChangesAsync();
+
+        using var output = new StringWriter();
+        (await EnableOrderReturns.RunAsync(db, license, "0.9.16", output, default)).Should().Be(1);
+        output.ToString().Should().Contain("Denetlenen etkin cihaz: 2").And.Contain("kuyruğu boşalmamış cihaz: 1");
+        (await db.Licenses.SingleAsync()).StockCancellationEnabledAt.Should().BeNull();
+    }
+}
+
 /// <summary>
 /// G38 (iade planı 2026-12-16): iade kuralını açan komut (<see cref="EnableOrderReturns"/>), cihaz başına sürüm kanıtı
 /// (<see cref="Activation.OrderReturnsVersionAt"/>) ve iki aşamalı açılışın geri dönüşü, gerçek SQL Server'da.
@@ -110,6 +139,7 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
         await LicenseCallAsync(kit, "validate", key, device, CurrentAgent);
         _factory.VersionWrite.Fired.Should().BeTrue("kanca sürüm yazımında koşmalı");
         (await DeviceRowAsync(kit, device)).OrderReturnsVersionAt.Should().BeNull("eski kanıt yazımdan önce temizlendi");
+        (await DeviceRowAsync(kit, device)).SalesSyncQueueEmpty.Should().BeNull();
         await RefusedAsync(kit, "telemetri hatasında 200 dönse bile eski kanıt açılışa yetmez");
 
         // Başka bilgisayarın doğrulaması eksiği kapatmaz.
@@ -192,6 +222,42 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
     // ================================================================================================================
     // Bütün etkin masaüstleri
     // ================================================================================================================
+
+    [Theory]
+    [InlineData(SalesSyncMode.Off)]
+    [InlineData(SalesSyncMode.On)]
+    public async Task SatisKuyrugu_TumCihazlarAyniBildirimdeBosOlmadanAcilmaz(SalesSyncMode mode)
+    {
+        var kit = await Kit.CreateAsync(_factory, mode);
+        var licenseKey = await KeyAsync(kit);
+        var hardwareFingerprint = NewFingerprint();
+        await DeviceAsync(kit, CurrentVersion, DateTimeOffset.UtcNow, evidence: true);
+        await LicenseCallAsync(kit, "activate", licenseKey, hardwareFingerprint, CurrentAgent);
+
+        foreach (var empty in new bool?[] { false, true, null, true })
+        {
+            object body = empty.HasValue ? new { licenseKey, hardwareFingerprint, salesSyncQueueEmpty = empty }
+                : new { licenseKey, hardwareFingerprint };
+            using var response = await OrderReturnsClientGateTests.SendAsync(
+                kit.Client, "/api/v1/licenses/validate", body, CurrentAgent);
+            response.EnsureSuccessStatusCode();
+            var row = await DeviceRowAsync(kit, hardwareFingerprint);
+            row.OrderReturnsVersionAt.Should().Be(row.LastSeenAt);
+            row.SalesSyncQueueEmpty.Should().Be(empty);
+            if (empty == true) continue;
+
+            var denied = await EnableAsync(kit.LicenseId);
+            denied.Exit.Should().Be(1, denied.Text);
+            denied.Text.Should().Contain("Denetlenen etkin cihaz: 2").And.Contain("eski: 0")
+                .And.Contain("doğrulanamayan: 0").And.Contain("kuyruğu boşalmamış cihaz: 1");
+            (await StampAsync(kit)).Should().BeNull();
+        }
+
+        var allowed = await EnableAsync(kit.LicenseId);
+        allowed.Exit.Should().Be(0, allowed.Text);
+        allowed.Text.Should().Contain("kuyruğu boşalmamış cihaz: 0");
+        (await StampAsync(kit)).Should().NotBeNull();
+    }
 
     /// <summary>
     /// İki satış kipinde: güncel bilgisayarın yanında 14 günden uzun süredir çevrimdışı eski bilgisayar, kanıtlı ama boş
@@ -509,6 +575,7 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
                 Id = id, LicenseId = kit.LicenseId, HardwareFingerprint = fingerprint ?? NewFingerprint(),
                 ActivatedAt = lastSeen.AddDays(-30), LastSeenAt = lastSeen, AppVersion = version,
                 OrderReturnsVersionAt = evidence ? lastSeen : null,
+                SalesSyncQueueEmpty = evidence ? true : null,
                 DeactivatedAt = deactivated ? lastSeen : null,
             });
             return Task.CompletedTask;
@@ -532,7 +599,12 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
                 licenseKey = key, hardwareFingerprint = fingerprint, machineName = (string?)null,
                 legacyHardwareFingerprint = legacy,
             },
+            (_, null) when agent == CurrentAgent => new { licenseKey = key, hardwareFingerprint = fingerprint, salesSyncQueueEmpty = true },
             (_, null) => new { licenseKey = key, hardwareFingerprint = fingerprint },
+            _ when agent == CurrentAgent => new
+            {
+                licenseKey = key, hardwareFingerprint = fingerprint, legacyHardwareFingerprint = legacy, salesSyncQueueEmpty = true,
+            },
             _ => new { licenseKey = key, hardwareFingerprint = fingerprint, legacyHardwareFingerprint = legacy },
         };
         using var response = await OrderReturnsClientGateTests.SendAsync(

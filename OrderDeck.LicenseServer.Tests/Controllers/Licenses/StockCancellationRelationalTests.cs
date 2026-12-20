@@ -62,6 +62,60 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond, bool legacy) =>
         AcilistaYenidenIptalAsync(_factory, sameSecond, legacy);
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task AraGeriAlma_DigerKopyaninGeriAlmasiYazilamaz(bool priceChanged) =>
+        BayatGeriAlmaAsync(_factory, priceChanged);
+
+    internal static async Task BayatGeriAlmaAsync(ApiFactory factory, bool priceChanged)
+    {
+        const string agent = "OrderDeck-WPF/0.9.16";
+        var kit = await Kit.CreateAsync(factory);
+        await EnableAsync(kit);
+        await kit.SeedReplicaAsync(kit.OwnerReplicaId, DateTimeOffset.UtcNow.AddDays(-2));
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var product = await SeedStockAsync(kit, 5);
+        var sale = Sold(product) with { SessionId = session, Price = 1000m };
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, 0m, derived: true);
+        sale = sale with { ShipmentId = file.Id };
+        foreach (var item in new[] { sale, sale with { CancelledAt = CancelledAt, CancelReason = "customer" } })
+        {
+            using var response = await SendV2Async(kit, kit.OwnerReplicaId, agent, item);
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+            (await response.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single().Status.Should().Be("applied");
+        }
+        var first = await kit.OrderAsync(sale.Id);
+
+        // İkinci kopya iptali geri alıp dosyayı sevk etti. Sahibi hâlâ açılış penceresinde.
+        using var undo = await kit.SendAsync(kit.Uncancel(Guid.NewGuid(), first), agent);
+        undo.StatusCode.Should().Be(HttpStatusCode.OK, await undo.Content.ReadAsStringAsync());
+        var held = await kit.ShipmentAsync(file.Id);
+        using var ship = await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), file.Id, "ship-now", held.Version), agent);
+        ship.StatusCode.Should().Be(HttpStatusCode.OK, await ship.Content.ReadAsStringAsync());
+        var active = await kit.OrderAsync(sale.Id);
+        active.CancelSetAt.Should().NotBeNull();
+        active.SyncVersion.Should().BeGreaterThan(first.SyncVersion);
+
+        var replay = sale with { ReplayUndo = true, BaseVersion = first.SyncVersion, Price = priceChanged ? 800m : 1000m };
+        using var reply = await SendV2Async(kit, kit.OwnerReplicaId, agent, replay);
+        reply.StatusCode.Should().Be(HttpStatusCode.OK, await reply.Content.ReadAsStringAsync());
+        var row = (await reply.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single();
+        row.Status.Should().Be(priceChanged ? "rejected" : "applied");
+        row.IgnoredUnits.Should().Equal(priceChanged ? new[] { "price" } : Array.Empty<string>());
+        row.CancelAccepted.Should().BeFalse("iki boş iptal değeri damgalı birimi yazma hakkı vermez");
+        row.Current.Should().NotBeNull();
+        row.Current!.CancelledAt.Should().BeNull();
+        row.Current.Version.Should().Be(row.Version!.Value);
+        var saved = await kit.OrderAsync(sale.Id);
+        ReturnPricing.EligibleAmount(saved).Should().Be(1000m);
+        (await BalanceAsync(kit, product)).Should().Be(4);
+
+        using var fresh = await SendV2Async(kit, kit.OwnerReplicaId, agent, replay with { BaseVersion = saved.SyncVersion });
+        fresh.StatusCode.Should().Be(HttpStatusCode.OK, await fresh.Content.ReadAsStringAsync());
+        (await fresh.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single().CancelAccepted.Should().BeTrue();
+    }
+
     internal static async Task BelirsizIptalAsync(ApiFactory factory)
     {
         var kit = await Kit.CreateAsync(factory, SalesSyncMode.On);

@@ -82,6 +82,7 @@ public sealed class ActivationManager
                 // kanıt vermek için sürümlü validate ya da heartbeat'i başarıyla kaydettirmeli.
                 existing.LastSeenAt = DateTimeOffset.UtcNow;
                 existing.OrderReturnsVersionAt = null;
+                existing.SalesSyncQueueEmpty = null;
                 try { await _db.SaveChangesAsync(ct); return existing; }
                 catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries) { continue; }
             }
@@ -155,11 +156,11 @@ public sealed class ActivationManager
     public Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, CancellationToken ct = default)
         => HeartbeatAsync(licenseKey, customerId, hardwareFingerprint, legacyFingerprint: null,
-            appVersion: null, ct);
+            appVersion: null, ct: ct);
 
     /// <summary>
     /// Cihazın bildirimi (<c>validate</c> ve <c>heartbeat</c>): <c>LastSeenAt</c>, <c>AppVersion</c> ve eski parmak izi
-    /// göçü. İade planı G38: önce yalnız bu satırın <see cref="Activation.OrderReturnsVersionAt"/> kanıtı ayrı, koşullu
+    /// göçü. İade planı G38: önce yalnız bu satırın sürüm ve boş kuyruk kanıtı ayrı, koşullu
     /// (satır sürümüyle) bir yazımla temizlenir ve kesinleşir; kanıt zaten boşsa da yazım satır sürümünü ilerletir. Ardından
     /// telemetri, dönen satır sürümüyle koşullu yazılır; kanıt yalnız bu isteğin sürümü ayrıştırılabiliyorsa
     /// <c>LastSeenAt</c> ile aynı sunucu anıyla dolar (eski sürüm de kaydedilir, açılış onu karşılaştırır). Sürümsüz ya da
@@ -170,7 +171,7 @@ public sealed class ActivationManager
     /// </summary>
     public async Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, string? legacyFingerprint,
-        string? appVersion = null, CancellationToken ct = default)
+        string? appVersion = null, bool? salesSyncQueueEmpty = null, CancellationToken ct = default)
     {
         foreach (var entry in _db.ChangeTracker.Entries().ToList())
             entry.State = EntityState.Detached;
@@ -188,6 +189,7 @@ public sealed class ActivationManager
         {
             // İlk okumanın sürümünü kaybedersek bu bildirimi yeni sürümle tekrar yazamayız.
             activation.OrderReturnsVersionAt = null;
+            activation.SalesSyncQueueEmpty = null;
             _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
             await _db.SaveChangesAsync(ct);
 
@@ -195,7 +197,11 @@ public sealed class ActivationManager
             activation.LastSeenAt = now;
             if (appVersion is not null) activation.AppVersion = appVersion;
             if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
-            if (ClientVersion.Parse(appVersion) is not null) activation.OrderReturnsVersionAt = now;
+            if (ClientVersion.Parse(appVersion) is not null)
+            {
+                activation.OrderReturnsVersionAt = now;
+                activation.SalesSyncQueueEmpty = salesSyncQueueEmpty;
+            }
             await _db.SaveChangesAsync(ct);
             return true;
         }

@@ -491,7 +491,7 @@ public sealed partial class ReturnRollbackRelationalTests
     {
         object body = action == "activate"
             ? new { licenseKey = seed.LicenseKey, hardwareFingerprint = seed.Device, machineName = (string?)null }
-            : new { licenseKey = seed.LicenseKey, hardwareFingerprint = seed.Device };
+            : new { licenseKey = seed.LicenseKey, hardwareFingerprint = seed.Device, salesSyncQueueEmpty = true };
         using var response = await OrderReturnsClientGateTests.SendAsync(owner, $"/api/v1/licenses/{action}", body, agent);
         response.IsSuccessStatusCode.Should().BeTrue($"{action}: {response.StatusCode} {await response.Content.ReadAsStringAsync()}");
     }
@@ -735,7 +735,7 @@ public sealed partial class ReturnRollbackRelationalTests
         await using var conn = new SqlConnection(connection);
         await conn.OpenAsync();
         return await ScalarAsync<int>(conn, """
-            SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) = SUM(CASE WHEN OrderReturnsVersionAt = LastSeenAt THEN 1 ELSE 0 END)
+            SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) = SUM(CASE WHEN OrderReturnsVersionAt = LastSeenAt AND SalesSyncQueueEmpty = 1 THEN 1 ELSE 0 END)
                         THEN 1 ELSE 0 END
             FROM dbo.Activations WHERE LicenseId = @id AND DeactivatedAt IS NULL
             """, license) == 1;

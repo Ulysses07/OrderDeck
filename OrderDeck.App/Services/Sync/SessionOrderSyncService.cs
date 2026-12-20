@@ -487,7 +487,8 @@ public sealed class SessionOrderSyncService
     /// Yanıtı satırlarla eşler. <c>applied</c>: sürümüyle (<c>ServerVersion</c>) onay. Eski sunucu (durumsuz öğe, v1
     /// listesi, yanıtta olmayan satır): bugünkü gibi, sürümsüz onay. Tanınmayan durum: sürümsüz onay (sürüm yazmak
     /// sonraki gönderimi "güncel sürümü gördüm" diye damgalı birimi ezebilir hâle getirirdi, K2). Onaylar tek işlemde
-    /// yazılır. <c>ignored</c> ve <c>rejected</c> onaylanmaz: <see cref="ApplyVerdicts"/>'e döner.
+    /// yazılır. <c>ignored</c>, <c>rejected</c> ve ara geri alması yazılamayan <c>applied</c> satırları
+    /// <see cref="ApplyVerdicts"/>'e döner.
     /// </summary>
     private (List<LabelPushVerdict> Verdicts, int Unknown) Acknowledge(
         IReadOnlyList<LabelPushRow> batch, IReadOnlyList<SyncOrderItem> items, IReadOnlyList<SyncedOrderV2Dto> response,
@@ -508,16 +509,19 @@ public sealed class SessionOrderSyncService
             {
                 switch (r.Status)
                 {
-                    case SyncedOrderV2Dto.StatusApplied:
-                        version = r.Version;
-                        // Mod On'da kargo bağı sunucunundur (K4): onayla birlikte yazılır (Core kipi denetler).
-                        shipmentKnown = true;
-                        serverShipment = r.ShipmentId?.ToString("N");
-                        break;
+                    // İki boş iptal değerinde de sunucu ara adımı yazamamış olabilir.
+                    case SyncedOrderV2Dto.StatusApplied when batch[i].ReplayUndo && r.CancelAccepted == false:
                     case SyncedOrderV2Dto.StatusIgnored:
                     case SyncedOrderV2Dto.StatusRejected:
                         verdicts.Add(ToVerdict(batch[i], r));
                         continue;
+                    case SyncedOrderV2Dto.StatusApplied:
+                        // Eski sunucu yazılabilirliği bildirmez. Son iptal eski sürümüyle gider.
+                        version = batch[i].ReplayUndo && r.CancelAccepted is null ? null : r.Version;
+                        // Mod On'da kargo bağı sunucunundur (K4): onayla birlikte yazılır (Core kipi denetler).
+                        shipmentKnown = true;
+                        serverShipment = r.ShipmentId?.ToString("N");
+                        break;
                     default:
                         unknown++;
                         break;
@@ -548,7 +552,8 @@ public sealed class SessionOrderSyncService
                 c.ShipmentId?.ToString("N"),
                 c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq)
             : null,
-        pushed.ReplayUndo);
+        pushed.ReplayUndo,
+        r.CancelAccepted);
 
     /// <summary>
     /// <c>ignored</c> ve <c>rejected</c> satırlarda sunucunun değeri — etiket başına kendi kilitli işleminde

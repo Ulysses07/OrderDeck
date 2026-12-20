@@ -14,6 +14,7 @@ using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.Core.Time;
 using OrderDeck.Licensing.Api;
+using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Tests.TestHelpers;
 using Xunit;
 
@@ -352,6 +353,65 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
             _clock, new CapturingLogger<ShipmentSyncService>());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AraGeriAlma_DigerKopyaninGeriAlmasiniSonIptalleEzmez(bool priceChanged)
+    {
+        var shipment = Guid.NewGuid();
+        var file = shipment.ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(file, _customerId, ShipmentStatus.Held, 100, 110, null, 1000m, SyncedAt: 120));
+        var id = AddLabel(1000m, printedAt: 100);
+        var order = Guid.Parse(id);
+        Sql("UPDATE Label SET ShipmentId = @file WHERE Id = @id", new { file, id });
+        _labels.MarkCancelled([id], 120, "customer");
+        await _svc.SyncOnceAsync();
+        var first = _server.Order(order)!;
+        first.Row.CancelledAt.Should().NotBeNull();
+
+        _labels.Uncancel([id]);
+        if (priceChanged)
+        {
+            using var write = DbWrite.Begin(_db);
+            _labels.UpdatePriceForCorrection(id, 1000m, true, false, false, 800m, 125, write).Should().Be(1);
+            write.Commit();
+        }
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        _labels.MarkCancelled([id], 150, "customer");
+
+        _server.ReleaseSession(Guid.Parse(_sessionId));
+        _server.Mode = 1;
+        _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
+        _server.MinClientVersion = "0.9.16";
+        using var http = new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.16");
+        var other = new LicenseApiClient(http, new LicenseTokenStore());
+        var undo = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
+            Guid.NewGuid(), _server.OtherReplicaId, 2, 1, "uncancel",
+            JsonSerializer.SerializeToElement(new { items = new[] { order } }), [new(order, first.Version)]));
+        undo.StatusCode.Should().Be(200);
+        _server.Order(order)!.CancelSetAt.Should().NotBeNull();
+        _server.SeedShipment(new FakeSalesServer.ShipmentBody(shipment, _customerId, "shipped", 1000m,
+            DateTimeOffset.FromUnixTimeSeconds(100), DateTimeOffset.FromUnixTimeSeconds(110),
+            DateTimeOffset.FromUnixTimeSeconds(145)), origin: ReplicaId, derived: true);
+
+        var sent = _server.Calls(FakeSalesServer.OrdersSync).Count;
+        var sender = ShipmentSender(shipments);
+        await SyncFlushService.DrainSalesAsync(_svc, sender)(default);
+        await sender.SyncOnceAsync();
+        var saved = _server.Order(order)!;
+        saved.Row.CancelledAt.Should().BeNull("damgalı geri alma bayat sürümle değiştirilemez");
+        saved.Row.Price.Should().Be(1000m);
+        var replay = _server.Calls(FakeSalesServer.OrdersSync).Skip(sent).Should().ContainSingle().Which;
+        OrderJson(replay, id).GetProperty("replayUndo").GetBoolean().Should().BeTrue();
+        _labels.GetById(id)!.CancelledAt.Should().BeNull();
+        Local(id).SyncedAt.Should().NotBeNull();
+        Local(id).ServerVersion.Should().Be(saved.Version);
+        new CustomerRepository(_db).GetById(_customerId)!.TotalAmount.Should().Be(1000m);
+        shipments.GetUnsynced().Should().BeEmpty();
+    }
+
     [Fact]
     public async Task GeriAlma_K6FiyatReddi_SonIptalSevktenSonraGider()
     {
@@ -526,6 +586,8 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         shipments.Update(shipments.GetById(shipment)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
         _labels.MarkCancelled([id], 150, "customer");
 
+        // Önceki sunucu CancelAccepted döndürmez. Son iptal korunursa eski sürümüyle gidebilir.
+        var firstVersion = Local(id).ServerVersion;
         string[] ignoredUnits = reason == "shipment-shipped" ? ["price", "cancel"] : [ignored];
         _server.OrderVerdicts[Guid.Parse(id)] = new(status, reason, ignoredUnits,
             current => ignored == "cancel" ? current : current with { Price = 80m, CancelledAt = null, CancelReason = null });
@@ -548,6 +610,7 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         last.CancelledAfterShipment.Should().BeTrue();
         last.CancelledAt.Should().Be(150);
         last.Price.Should().Be(80m);
+        last.ServerVersion.Should().Be(firstVersion);
     }
 
     [Fact]

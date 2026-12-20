@@ -413,7 +413,8 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         string Status,
         List<string> IgnoredUnits,
         string? Reason,
-        SalesOrderItem? Current);
+        SalesOrderItem? Current,
+        bool? CancelAccepted = null);
 
     internal static Item NewItem(Guid? sessionId) => new(
         Id: Guid.NewGuid(),

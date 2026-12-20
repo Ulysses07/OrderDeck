@@ -1,5 +1,6 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Licensing;
@@ -38,6 +39,40 @@ public class ActivationManagerTests : IClassFixture<ApiFactory>
         db.Licenses.Add(license);
         await db.SaveChangesAsync();
         return (customer, license);
+    }
+
+    [Theory]
+    [InlineData("validate", "heartbeat")]
+    [InlineData("heartbeat", "validate")]
+    public async Task SatisKuyrugu_YalnizSonBildirimGecerlidir(string report, string legacy)
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(_factory);
+        var licenseKey = await kit.ReadDbAsync(db => db.Licenses.Where(l => l.Id == kit.LicenseId)
+            .Select(l => l.LicenseKey).SingleAsync());
+        var hardwareFingerprint = Guid.NewGuid().ToString("N");
+        var device = new { licenseKey, hardwareFingerprint };
+        async Task<Activation> SendAsync(string action, object body)
+        {
+            using var response = await OrderReturnsClientGateTests.SendAsync(kit.Client,
+                $"/api/v1/licenses/{action}", body, "OrderDeck-WPF/0.9.16");
+            response.EnsureSuccessStatusCode();
+            return await kit.ReadDbAsync(db => db.Activations.AsNoTracking().SingleAsync(a => a.LicenseId == kit.LicenseId));
+        }
+
+        var initial = await SendAsync("activate", device);
+        initial.SalesSyncQueueEmpty.Should().BeNull();
+        foreach (var empty in new[] { false, true })
+        {
+            var row = await SendAsync(report, new { licenseKey, hardwareFingerprint, salesSyncQueueEmpty = empty });
+            row.Id.Should().Be(initial.Id);
+            row.OrderReturnsVersionAt.Should().Be(row.LastSeenAt);
+            row.AppVersion.Should().Be("0.9.16");
+            row.SalesSyncQueueEmpty.Should().Be(empty);
+        }
+        (await SendAsync(legacy, device)).SalesSyncQueueEmpty.Should().BeNull("eksik alan eski onayı düşürür");
+        (await SendAsync(report, new { licenseKey, hardwareFingerprint, salesSyncQueueEmpty = true }))
+            .SalesSyncQueueEmpty.Should().BeTrue();
+        (await SendAsync("activate", device)).SalesSyncQueueEmpty.Should().BeNull();
     }
 
     [Fact]

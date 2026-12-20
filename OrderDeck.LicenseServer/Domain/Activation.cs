@@ -26,6 +26,9 @@ public sealed class Activation
     /// </summary>
     public DateTimeOffset? OrderReturnsVersionAt { get; set; }
 
+    /// <summary>Son bildirimin satış eşitleme kuyruğu boştu. Null ise cihaz bunu doğrulamadı.</summary>
+    public bool? SalesSyncQueueEmpty { get; set; }
+
     /// <summary>Concurrency token — protects LastSeenAt / DeactivatedAt from lost
     /// updates when Heartbeat and Deactivate race.</summary>
     [Timestamp]

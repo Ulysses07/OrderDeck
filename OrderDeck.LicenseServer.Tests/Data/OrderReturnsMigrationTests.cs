@@ -53,6 +53,20 @@ public sealed class OrderReturnsMigrationTestsJson
     }
 }
 
+public sealed class OrderReturnsMigrationTestsModel
+{
+    [Fact]
+    public void SatisKuyrugu_GocVeModel_BosBirakilabilirBit()
+    {
+        using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer().Options);
+        var (previous, target) = OrderReturnsUpgrade.Migrations(db);
+        var migrator = db.GetService<IMigrator>();
+        migrator.GenerateScript(previous, target).Should().Contain("ALTER TABLE [Activations] ADD [SalesSyncQueueEmpty] bit NULL");
+        migrator.GenerateScript(target, previous).Should().Contain("ALTER TABLE [Activations] DROP COLUMN [SalesSyncQueueEmpty]");
+        db.Database.HasPendingModelChanges().Should().BeFalse();
+    }
+}
+
 /// <summary>
 /// G10 (iade planı 2026-12-16): iade paketi, bekleyen değişim notu, iptal sınıfı, lisansın etkinleştirme damgası ve
 /// cihazın sürüm kanıtı eklemeli göçle gelir. Önceki şema (S04 → S12 → Y02 → Y18 → D02) boş ve dolu sınanır: eski
@@ -171,7 +185,8 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
             (await app.Licenses.AsNoTracking().ToListAsync()).Should().HaveCount(dolu ? 2 : 1)
                 .And.OnlyContain(l => l.StockCancellationEnabledAt == null && l.OperatorSectionsEnabledAt != null);
             (await app.Activations.AsNoTracking().ToListAsync()).Should().HaveCount(dolu ? 2 : 1)
-                .And.OnlyContain(a => a.AppVersion == CurrentAppVersion && a.OrderReturnsVersionAt == null);
+                .And.OnlyContain(a => a.AppVersion == CurrentAppVersion && a.OrderReturnsVersionAt == null
+                    && a.SalesSyncQueueEmpty == null);
             (await app.OperatorUsers.AsNoTracking().Select(o => o.SectionMask).ToListAsync()).Should().OnlyContain(m => m == 12);
 
             // Yeni yazıcı: paket, not ve siparişin iade bağı aynı kayıtta.
@@ -336,6 +351,7 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
     private static readonly string[] ExpectedAdditions =
     [
         "Activations.OrderReturnsVersionAt datetimeoffset NULL",
+        "Activations.SalesSyncQueueEmpty bit NULL",
         "Licenses.StockCancellationEnabledAt datetimeoffset NULL",
         "Orders.StockCancellation tinyint NULL",
         "Orders.ReturnBatchId uniqueidentifier NULL",
@@ -580,7 +596,7 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
                 WHERE [StockCancellation] IS NOT NULL OR [ReturnBatchId] IS NOT NULL OR [ReturnedAs] IS NOT NULL
                    OR [RefundDamaged] IS NOT NULL OR [ReturnEligibleAmount] IS NOT NULL)
              + (SELECT COUNT(*) FROM [Licenses] WHERE [StockCancellationEnabledAt] IS NOT NULL)
-             + (SELECT COUNT(*) FROM [Activations] WHERE [OrderReturnsVersionAt] IS NOT NULL) AS [Value]
+             + (SELECT COUNT(*) FROM [Activations] WHERE [OrderReturnsVersionAt] IS NOT NULL OR [SalesSyncQueueEmpty] IS NOT NULL) AS [Value]
         """).SingleAsync();
 
     /// <summary>Şemanın karşılaştırılabilir dökümü: sütunlar, indeksler, kısıtlar ve yabancı anahtarlar.</summary>

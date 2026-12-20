@@ -106,6 +106,9 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
 
     // ─── Licenses (Bearer-Customer) ───────────────────────────────────
 
+    /// <summary>G38: WPF her bildirimde istenen lisansın yerel satış kuyruklarını yeniden okur.</summary>
+    public Func<string, bool?>? ReadSalesSyncQueueEmpty { private get; init; }
+
     /// <summary>Returns null when license/customer not found (404). All other errors throw.</summary>
     public async Task<ValidateResponse?> ValidateAsync(ValidateRequest req, CancellationToken ct = default)
     {
@@ -1269,6 +1272,16 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         }
     }
 
+    // 401 sonrası yeniden gönderim ayrı bir bildirimdir. Oturum yenilenirken kuyruk değişmiş olabilir.
+    private JsonContent RequestContent<TReq>(TReq body) => body switch
+    {
+        ValidateRequest req when ReadSalesSyncQueueEmpty is { } read =>
+            JsonContent.Create(req with { SalesSyncQueueEmpty = read(req.LicenseKey) }, options: JsonOpts),
+        HeartbeatRequest req when ReadSalesSyncQueueEmpty is { } read =>
+            JsonContent.Create(req with { SalesSyncQueueEmpty = read(req.LicenseKey) }, options: JsonOpts),
+        _ => JsonContent.Create(body, options: JsonOpts),
+    };
+
     private async Task<HttpResponseMessage> SendJsonAsync<TReq>(
         HttpMethod method, string path, TReq body, CancellationToken ct, string? bearerToken = null,
         HttpClient? client = null)
@@ -1283,7 +1296,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
         {
             var req = new HttpRequestMessage(method, path)
             {
-                Content = JsonContent.Create(body, options: JsonOpts)
+                Content = RequestContent(body)
             };
             if (bearerToken is not null)
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
@@ -1301,7 +1314,7 @@ public sealed partial class LicenseApiClient : OrderDeck.Core.Chat.IFacebookOAut
             {
                 // Rotation gave up. Re-issue the request once unauthenticated so
                 // the caller observes a deterministic 401 (not a stale resp).
-                req = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body, options: JsonOpts) };
+                req = new HttpRequestMessage(method, path) { Content = RequestContent(body) };
                 try { return await http.SendAsync(req, ct); }
                 catch (HttpRequestException ex) { throw new LicenseApiNetworkException(ex.Message, ex); }
                 catch (TaskCanceledException ex) when (!ct.IsCancellationRequested) { throw new LicenseApiNetworkException("timeout", ex); }

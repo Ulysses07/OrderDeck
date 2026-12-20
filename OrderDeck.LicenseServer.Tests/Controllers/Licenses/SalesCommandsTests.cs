@@ -259,6 +259,12 @@ public sealed class SalesCommandsTests : IClassFixture<SalesSyncConfiguredApiFac
         (await kit.LogsAsync()).Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task AraGeriAlma_DigerKopyaninGeriAlmasiYazilamaz(bool priceChanged) =>
+        StockCancellationRelationalTests.BayatGeriAlmaAsync(_factory, priceChanged);
+
     // ── cancel ve uncancel ───────────────────────────────────────────────────
 
     /// <summary>

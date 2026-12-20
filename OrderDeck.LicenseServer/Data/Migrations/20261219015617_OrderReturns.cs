@@ -55,6 +55,12 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                 type: "datetimeoffset",
                 nullable: true);
 
+            migrationBuilder.AddColumn<bool>(
+                name: "SalesSyncQueueEmpty",
+                table: "Activations",
+                type: "bit",
+                nullable: true);
+
             migrationBuilder.AddColumn<DateTimeOffset>(
                 name: "OrderReturnsVersionAt",
                 table: "Activations",
@@ -251,6 +257,10 @@ namespace OrderDeck.LicenseServer.Data.Migrations
             migrationBuilder.DropColumn(
                 name: "StockCancellationEnabledAt",
                 table: "Licenses");
+
+            migrationBuilder.DropColumn(
+                name: "SalesSyncQueueEmpty",
+                table: "Activations");
 
             migrationBuilder.DropColumn(
                 name: "OrderReturnsVersionAt",
