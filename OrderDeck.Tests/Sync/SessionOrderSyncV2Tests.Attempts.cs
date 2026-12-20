@@ -468,6 +468,35 @@ public sealed partial class SessionOrderSyncV2Tests
         files.GetUnsynced().Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task DivergedCancellation_RequeuedByBackfill_WaitsForShipment()
+    {
+        var (files, file, id) = await IptalliHeldAsync(150);
+        var order = Guid.Parse(id);
+        files.Update(files.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        Scalar<long?>("SELECT ServerCancelledAt FROM Label WHERE Id=@id", new { id }).Should().Be(150);
+
+        // Eski kuyrukta iptal sevkten sonra. Karşılaştırma sunucuda satışın etkin olduğunu gösterdi.
+        _server.MutateOrder(order, o => o with { CancelledAt = null, CancelReason = null });
+        var repo = new SalesBackfillRepository(_db);
+        repo.WriteServerVersions([new(id, Local(id).Revision, _server.Order(order)!.Version)]).Should().Be(1);
+        repo.Requeue(id, [SalesPushUnits.Cancel], _clock.Now).Should().Be(BackfillRequeueOutcome.Requeued);
+        Scalar<long?>("SELECT ServerCancelledAt FROM Label WHERE Id=@id", new { id }).Should().BeNull();
+
+        var start = _server.PushCalls.Count;
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(files))(default);
+        var calls = _server.PushCalls.Skip(start).ToArray();
+        calls.Select(c => c.Endpoint).Should().Equal(
+            FakeSalesServer.OrdersSync, FakeSalesServer.ShipmentsSync, FakeSalesServer.OrdersSync);
+        var first = calls[0].Orders.Orders!.Single();
+        first.ReplayUndo.Should().BeTrue();
+        first.CancelledAt.Should().BeNull();
+        var cancelled = DateTimeOffset.FromUnixTimeSeconds(150);
+        LastOrder().CancelledAt.Should().Be(cancelled);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(cancelled);
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
     [Theory]
     [InlineData(1, 0)]
     [InlineData(1, 9000000)]

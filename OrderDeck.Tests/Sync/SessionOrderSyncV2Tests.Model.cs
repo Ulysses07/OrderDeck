@@ -165,7 +165,7 @@ public sealed partial class SessionOrderSyncV2Tests
         decimal frozenAmount = 0;
         // 40, üç kip arasında döner. İlk üç birikme açılış, Off ve canlı On'dur.
         var hasBacklog = (seed - 42000) % 40 == 0;
-        var priceAtShipment = seed is 42001 or 42006;
+        var priceAtShipment = seed is 42001 or 42002 or 42006;
         var count = hasBacklog ? 2 : random.Next(2, 4);
         var shipAt = priceAtShipment ? 1 : hasBacklog ? 2 : random.Next(10, 25);
 
@@ -248,7 +248,8 @@ public sealed partial class SessionOrderSyncV2Tests
         {
             var local = line.Local;
             // LabelService.Classify iptalli ve kargoya verilmiş satırları atlar.
-            if (action == Unit.Price && (local.Cancel.At.HasValue || (shipped && local.File.HasValue)))
+            if (action == Unit.Price && (local.Cancel.At.HasValue ||
+                (local.File.HasValue && files.GetById(fileId)!.Status == ShipmentStatus.Shipped)))
             {
                 trace.Add($"fiyat atlandı{lines.IndexOf(line)}");
                 return;
@@ -627,14 +628,27 @@ public sealed partial class SessionOrderSyncV2Tests
             }
             if (priceAtShipment && step <= 5)
             {
-                // İlk düzeltme sevkten önce kuyrukta, ikincisi sevk yüzünden atlanır.
-                if (step is 0 or 2) Edit(lines[0], Unit.Price);
-                else if (step == 4) await Push();
+                // Panelden sevkte yerel dosya hâlâ Held. İkinci düzeltmeyi sunucu K6 ile reddeder.
+                if (step is 0 or 2)
+                {
+                    Edit(lines[0], Unit.Price);
+                    if (step == 2) Assert.Equal(ownedOn ? 602m : 600m, lines[0].Local.Price.Amount);
+                }
+                else if (step == 4)
+                {
+                    await Push();
+                    if (ownedOn)
+                    {
+                        var reply = Assert.Single(transport.Replies);
+                        Assert.Equal("rejected", reply.Status);
+                        Assert.Equal("shipment-shipped", reply.Reason);
+                    }
+                }
                 else await Timer();
                 if (step == 5)
                 {
                     Assert.True(delivered);
-                    Assert.Equal(600m, lines[0].AcceptedPrice);
+                    Assert.Equal(ownedOn ? 1000m : 600m, lines[0].AcceptedPrice);
                 }
                 continue;
             }

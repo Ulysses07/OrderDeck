@@ -200,6 +200,32 @@ public sealed class SalesSyncMigrationTests : IDisposable
         pending.Where(l => l.ReplayUndo).Should().ContainSingle().Which.Id.Should().Be("unknown");
     }
 
+    [Fact]
+    public void Goc054_049KuyrugundakiOnaysizIptaliSunucununBildiginiVarsaymaz()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(49)).Run();
+        using var conn = db.Open();
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(49);
+        conn.Execute("""
+            INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt, TotalLabelsPrinted, TotalAmount)
+            VALUES (@Customer, 'tiktok', @handle, 1, 1, 0, 0);
+            INSERT INTO StreamSession (Id, StartedAt) VALUES (@Session, 100);
+            INSERT INTO Shipment (Id, CustomerId, Status, CreatedAt, ShippedAt, CumulativeAmount)
+            VALUES ('file', @Customer, 'Shipped', 100, 140, 100);
+            INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt,
+                               ShipmentId, CancelledAt, CancelReason, SyncedAt, StockSyncedAt)
+            VALUES ('pending', @Session, @Customer, 'tiktok', @handle, '', 100, 110, 'file', 150, 'customer', NULL, NULL);
+            """, new { Customer, Session, handle = Guid.NewGuid().ToString("N") });
+
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(54);
+        conn.QuerySingle<long?>("""
+            SELECT ServerCancelledAt FROM Label
+            WHERE Id = 'pending' AND CancelledAt = 150 AND SyncedAt IS NULL AND StockSyncedAt IS NULL
+            """).Should().BeNull();
+    }
+
     // ── 4: TR_Label_Enqueue ───────────────────────────────────────────
 
     [Fact]
