@@ -57,7 +57,68 @@ public sealed class NetgsmIysClient : IIysClient
         }).ToArray();
 
         var (code, body) = await PostAsync(account, "add", data, ct);
-        return new IysAddResult(code, Diagnostic(body), Queued: code == "0");
+        var (rejected, unmatched) = ReadErrorItems(body, items);
+        if (rejected.Count > 0 || unmatched > 0)
+            _log.LogWarning(
+                "İYS add: code={Code} yanıtında {Rejected}/{Count} kalem reddedildi (erroritem), "
+                + "{Unmatched} girdi eşlenemedi", code, rejected.Count, items.Count, unmatched);
+        return new IysAddResult(code, Diagnostic(body), Queued: code == "0", rejected, unmatched);
+    }
+
+    /// <summary>
+    /// <c>erroritem</c> listesini gönderilen kalemlere eşler. Netgsm alıcıyı
+    /// kendi biçiminde yansıtıyor (prod 2026-12-12: <c>" +905…"</c>, başta
+    /// boşluk) — karşılaştırma son 10 hane üzerinden yapılır. Telefon log'a
+    /// yazılmaz (KVKK); yalnız sayılar.
+    /// </summary>
+    private static (IReadOnlyCollection<string> Rejected, int Unmatched) ReadErrorItems(
+        string body, IReadOnlyList<IysConsentRecord> items)
+    {
+        var rejected = new HashSet<string>(StringComparer.Ordinal);
+        var unmatched = 0;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("erroritem", out var list))
+                return (rejected, 0);
+
+            IEnumerable<JsonElement> entries = list.ValueKind switch
+            {
+                JsonValueKind.Array => list.EnumerateArray().ToArray(),
+                JsonValueKind.Object => new[] { list },
+                JsonValueKind.Null => Array.Empty<JsonElement>(),
+                _ => new[] { list },
+            };
+
+            foreach (var entry in entries)
+            {
+                var raw = entry.ValueKind == JsonValueKind.Object
+                          && entry.TryGetProperty("recipient", out var r)
+                          && r.ValueKind == JsonValueKind.String
+                    ? r.GetString()
+                    : null;
+                var key = Last10Digits(raw);
+                var match = key is null
+                    ? null
+                    : items.FirstOrDefault(i => Last10Digits(i.Recipient) == key);
+                if (match is null) unmatched++;
+                else rejected.Add(match.Recipient);
+            }
+        }
+        catch (JsonException)
+        {
+            // Gövde ayrıştırılamadı: code da okunamamıştır (ReadCode aynı gövde),
+            // çağıran zaten "0" görmeyecek. erroritem yok sayılır.
+        }
+        return (rejected, unmatched);
+    }
+
+    private static string? Last10Digits(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return null;
+        var digits = new string(s.Where(char.IsAsciiDigit).ToArray());
+        return digits.Length >= 10 ? digits[^10..] : null;
     }
 
     public async Task<IysSearchResult> SearchAsync(

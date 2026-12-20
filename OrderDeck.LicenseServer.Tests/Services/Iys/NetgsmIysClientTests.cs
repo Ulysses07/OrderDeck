@@ -138,6 +138,64 @@ public class NetgsmIysClientTests
             .Should().NotContain(new[] { "Confirmed", "Accepted" });
     }
 
+    // 2026-12-12 prod olayı: Netgsm bir numarayı "erroritem" listesinde reddetti,
+    // ama aynı partideki başka kayıtla birlikte parti code 0 döndü. "code 0 →
+    // hepsi kuyruğa alındı" okuması bu numarayı Pushed yaptı; İYS'de hiç
+    // olmayan kayıt doğrulama partisine girip 14 geçerli onayı 7 gün kilitledi.
+    // Gövdedeki biçim prod'dan: alıcı BAŞINDA BOŞLUKLA yansıyor (" +905…").
+    [Theory]
+    [InlineData("0")]
+    [InlineData("70")]
+    public async Task AddAsync_erroritem_alicisini_reddedilmis_olarak_doner(string code)
+    {
+        var (gecerli, hatali) = TwoPhones();
+        var (client, _) = Build($$"""
+        {"code":"{{code}}","error":"false","uid":"54545dc5",
+         "erroritem":[{"recipient":" {{hatali}}"}]}
+        """);
+
+        var result = await client.AddAsync(
+            Account("731734"), new[] { Rec(gecerli), Rec(hatali) });
+
+        result.Rejected.Should().BeEquivalentTo(new[] { hatali },
+            "erroritem'daki numara istenen E.164 biçimine eşlenmeli");
+        result.UnmatchedErrorItems.Should().Be(0);
+        result.Queued.Should().Be(code == "0", "Queued partinin kodudur, kalem kararı Rejected'ta");
+    }
+
+    [Fact]
+    public async Task AddAsync_erroritem_gonderilmeyen_numarayi_gosterirse_eslesmedi_sayilir()
+    {
+        var (gecerli, yabanci) = TwoPhones();
+        var (client, _) = Build($$"""
+        {"code":"0","error":"false","erroritem":[{"recipient":"{{yabanci}}"},{"foo":"bar"}]}
+        """);
+
+        var result = await client.AddAsync(Account("731734"), new[] { Rec(gecerli) });
+
+        result.Rejected.Should().BeEmpty();
+        result.UnmatchedErrorItems.Should().Be(2,
+            "hangi kalemin düştüğü bilinmiyorsa çağıran partiye güvenmemeli");
+    }
+
+    [Fact]
+    public async Task AddAsync_erroritem_yoksa_reddedilen_yok()
+    {
+        var (client, _) = Build("{\"code\":\"0\",\"error\":\"false\",\"uid\":\"x\"}");
+
+        var result = await client.AddAsync(Account("731734"), new[] { Rec(TestPhone.NewE164()) });
+
+        result.Rejected.Should().BeEmpty();
+        result.UnmatchedErrorItems.Should().Be(0);
+    }
+
+    /// <summary>Aynı üretilen gövde, farklı son hane — iki numara kesin farklı.</summary>
+    private static (string A, string B) TwoPhones()
+    {
+        var govde = TestPhone.NewNational()[..9];
+        return ($"+90{govde}1", $"+90{govde}2");
+    }
+
     [Fact]
     public async Task SearchAsync_query_dizisinden_alici_bazinda_durum_cikarir()
     {

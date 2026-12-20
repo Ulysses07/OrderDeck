@@ -26,7 +26,23 @@ public sealed record IysConsentRecord(
 /// doğrulanır; 2026-09-17'de 284 kaydı bu ayrımı yapmadığımız için kaybettik.
 /// </summary>
 /// <param name="RawBody">Tanı kopyası, en fazla 2000 karakter — ayrıştırılmaz.</param>
-public sealed record IysAddResult(string Code, string RawBody, bool Queued);
+/// <param name="Rejected">Netgsm'in <c>erroritem</c> listesinde geri çevirdiği
+/// kalemler, <b>gönderdiğimiz biçimde</b> (E.164). <see cref="Queued"/> partinin
+/// kodudur; <c>code 0</c> bir partide bile bu kalemler İYS'ye GİTMEDİ. 2026-12-12'de
+/// bu ayrım yapılmadığı için İYS'de olmayan bir kayıt Pushed sayıldı ve doğrulama
+/// partisini 7 gün kilitledi.</param>
+/// <param name="UnmatchedErrorItems"><c>erroritem</c>'da olup gönderilen hiçbir
+/// kaleme eşlenemeyen girdi sayısı. Sıfır değilse hangi kalemin düştüğü
+/// bilinmiyor — çağıran partinin hiçbir kalemine "kuyruğa alındı" dememeli.</param>
+public sealed record IysAddResult(
+    string Code,
+    string RawBody,
+    bool Queued,
+    IReadOnlyCollection<string>? Rejected = null,
+    int UnmatchedErrorItems = 0)
+{
+    public IReadOnlyCollection<string> Rejected { get; init; } = Rejected ?? Array.Empty<string>();
+}
 
 /// <summary><c>/iys/search</c> yanıtı; <see cref="Statuses"/> alıcı → İYS durumu.</summary>
 /// <param name="RawBody">Tanı kopyası, en fazla 2000 karakter — ayrıştırılmaz;

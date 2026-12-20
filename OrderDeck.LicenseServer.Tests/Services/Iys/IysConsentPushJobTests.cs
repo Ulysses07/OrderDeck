@@ -213,6 +213,94 @@ public class IysConsentPushJobTests
         row.NextVerifyAt.Should().NotBeNull("doğrulama randevusu alınmalı");
     }
 
+    /// <summary>Aynı üretilen gövde, farklı son hane — iki numara kesin farklı.</summary>
+    private static (string A, string B) TwoPhones()
+    {
+        var govde = TestPhone.NewNational()[..9];
+        return ($"+90{govde}1", $"+90{govde}2");
+    }
+
+    private static async Task<LicenseDbContext> SeedPairAsync(string a, string b)
+    {
+        var db = NewDb();
+        SeedAccount(db, LicenseA, BrandA);
+        db.IysConsents.AddRange(Pending(a), Pending(b));
+        await db.SaveChangesAsync();
+        return db;
+    }
+
+    [Fact]
+    public async Task Code_sifir_partide_erroritem_kalemi_Pushed_olmaz_Expired_olur()
+    {
+        // 2026-12-12 prod olayı: parti code 0 döndü ama bir numara erroritem'daydı.
+        // Pushed sayılan bu kayıt İYS'de hiç yoktu; doğrulama partisine girip
+        // aynı markanın 14 geçerli onayını 7 gün kilitledi. Netgsm aynı kalemi
+        // 46 kez code 70 ile reddetmişti — kalıcı veri hatası, yeniden denemek boşuna.
+        var (gecerli, hatali) = TwoPhones();
+        using var db = await SeedPairAsync(gecerli, hatali);
+        var client = new FakeIysClient
+        {
+            AddBehavior = _ => new IysAddResult("0", "{\"code\":\"0\"}", Queued: true,
+                Rejected: new[] { hatali }),
+        };
+
+        await Job(db, client).RunAsync();
+
+        var ok = await db.IysConsents.SingleAsync(c => c.Recipient == gecerli);
+        ok.PushState.Should().Be(IysPushState.Pushed);
+        ok.NextVerifyAt.Should().NotBeNull();
+
+        var bad = await db.IysConsents.SingleAsync(c => c.Recipient == hatali);
+        bad.PushState.Should().Be(IysPushState.Expired,
+            "İYS'ye gitmedi; Pushed sayılırsa doğrulama partisini zehirler");
+        bad.NextVerifyAt.Should().BeNull();
+        bad.LastPushedAt.Should().BeNull();
+        bad.LastError.Should().Contain("erroritem");
+    }
+
+    [Fact]
+    public async Task Hatali_kodlu_partide_erroritem_kalemi_Expired_digerleri_yeniden_denenir()
+    {
+        // code 70 + erroritem: partinin geri kalanı Failed (kurtarma işi 20 dk
+        // sonra yeniden kuyruğa alır, bu kez bozuk kalem olmadan); bozuk kalem
+        // Expired — eskiden 46 kez aynı hatayla geri dönüyordu.
+        var (gecerli, hatali) = TwoPhones();
+        using var db = await SeedPairAsync(gecerli, hatali);
+        var client = new FakeIysClient
+        {
+            AddBehavior = _ => new IysAddResult("70", "{\"code\":\"70\"}", Queued: false,
+                Rejected: new[] { hatali }),
+        };
+
+        await Job(db, client).RunAsync();
+
+        (await db.IysConsents.SingleAsync(c => c.Recipient == gecerli))
+            .PushState.Should().Be(IysPushState.Failed);
+        (await db.IysConsents.SingleAsync(c => c.Recipient == hatali))
+            .PushState.Should().Be(IysPushState.Expired);
+    }
+
+    [Fact]
+    public async Task Eslenemeyen_erroritem_varsa_partiye_guvenilmez_hepsi_Failed()
+    {
+        // Hangi kalemin düştüğü bilinmiyor: hiçbirine "kuyruğa alındı" demek
+        // güvenli değil. Failed → kurtarma yeniden dener; refid mükerrer
+        // bildirimi zararsız kılar.
+        var (a, b) = TwoPhones();
+        using var db = await SeedPairAsync(a, b);
+        var client = new FakeIysClient
+        {
+            AddBehavior = _ => new IysAddResult("0", "{\"code\":\"0\"}", Queued: true,
+                UnmatchedErrorItems: 1),
+        };
+
+        await Job(db, client).RunAsync();
+
+        var rows = await db.IysConsents.ToListAsync();
+        rows.Should().OnlyContain(c => c.PushState == IysPushState.Failed);
+        rows.Should().OnlyContain(c => c.LastError!.Contains("erroritem"));
+    }
+
     [Fact]
     public async Task Ham_yanit_olay_tablosuna_yazilir()
     {
