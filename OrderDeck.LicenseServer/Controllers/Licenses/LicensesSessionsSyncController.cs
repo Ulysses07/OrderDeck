@@ -436,7 +436,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         int? PrintSeq = null,
         DateTimeOffset? PriceCorrectedAt = null,
         decimal? PaidPrice = null,
-        Guid? ShipmentId = null)
+        Guid? ShipmentId = null,
+        bool CancelledBeforeShipment = false)
     {
         /// <summary>Öğenin birim kuralına giren değerleri. Bütün alanlar taşınır; v1'in taşımadığı alanları (düzeltme
         /// damgası, ödenen fiyat, baskı grubu, kargo bağı, ebeveyn) birim kuralı <see cref="OrderPushFormat.V1"/>'de
@@ -708,6 +709,11 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         // K6 ve K7 (mod On): siparişlerin bağlı olduğu ve v2 push'unun bağladığı dosyalar. Türetmenin okuduğu bağlı
         // siparişlerden ÖNCE yüklenir (sıra ve jeton gerekçesi ShipmentAmountDeriver'da).
         var modeOn = context.Mode == SalesSyncMode.On;
+        // Yerel sıra yalnız aynı dosya ve kabul edilen iptal için, masaüstünün yetkili olduğu dönemde geçerli.
+        bool BeforeShipment(SyncOrderItem item, Order order) =>
+            v2 && (!modeOn || context.OpeningWindow) && item.CancelledBeforeShipment
+            && item.ShipmentId is { } file && order.ShipmentId == file
+            && item.CancelledAt is not null && order.CancelledAt == item.CancelledAt;
         var shipments = modeOn
             ? await _shipmentAmounts.LoadAsync(
                 licenseId,
@@ -797,7 +803,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 merges[item.Id] = merge;
                 // Reddedilen ya da yok sayılan birim birleşik duruma girmez; yalnız kabul edilen bağ birimi kanıttır.
                 cancellations.Add(new(current, wasCancelled, shipmentBefore,
-                    merge.ChangedUnits.Contains(OrderUnit.Shipment)));
+                    merge.ChangedUnits.Contains(OrderUnit.Shipment), BeforeShipment(item, current)));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(
@@ -852,7 +858,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 order.ShipmentId = insert.Merged.ShipmentId;
                 merges[item.Id] = insert;
                 // v2 eklemesi kaynak kopyayı yazdı; v1 eklemesinde kaynak boş ve bağ bilinmiyor.
-                cancellations.Add(new(order, WasCancelled: false));
+                cancellations.Add(new(order, WasCancelled: false, CancelledBeforeShipment: BeforeShipment(item, order)));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(

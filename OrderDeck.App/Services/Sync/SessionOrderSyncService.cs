@@ -638,7 +638,8 @@ public sealed class SessionOrderSyncService
         PrintSeq: l.PrintSeq is { } seq ? (int)seq : null,
         PriceCorrectedAt: FromUnix(l.PriceCorrectedAt),
         PaidPrice: l.PaidPrice,
-        ShipmentId: ParseGuid(l.ShipmentId));
+        ShipmentId: ParseGuid(l.ShipmentId),
+        CancelledBeforeShipment: l.CancelledBeforeShipment);
 
     private static System.Guid? ParseGuid(string? value) => System.Guid.TryParse(value, out var g) ? g : null;
 

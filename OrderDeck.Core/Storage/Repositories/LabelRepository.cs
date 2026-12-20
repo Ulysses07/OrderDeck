@@ -226,7 +226,7 @@ public sealed class LabelRepository
     public void MarkCancelled(IEnumerable<string> ids, long cancelledAt, string reason, DbWrite? write = null)
     {
         // Unix saniyesi sevkle aynı olabilir. Sırayı yerel iptal işleminin içinde, etiket başına
-        // kaydet. İşaret yalnız onaya kadar gerekir ve sunucuya gönderilmez.
+        // kaydet. İlk kez sevk edilmiş gelecek dosya için v2, sevk öncesi kanıtını da taşır.
         using var own = write is null ? DbWrite.Begin(_factory) : null;
         var batch = write ?? own!;
         var rows = ids.ToArray();
@@ -532,7 +532,10 @@ public sealed class LabelRepository
                 @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
                          Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
                          IsTentativeBackup, ProductId, ProductVariantId, ParentLabelId, ShipmentId,
-                         PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision
+                         PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision,
+                         l.CancelledAt IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
+                               AND Value = l.ShipmentId || ':before') AS CancelledBeforeShipment
                   FROM Label l
                   WHERE SyncedAt IS NULL
                     AND NOT EXISTS (
@@ -550,7 +553,8 @@ public sealed class LabelRepository
                 IsBackupPromoted: r.IsBackupPromoted != 0,
                 IsTentativeBackup: r.IsTentativeBackup != 0,
                 r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
-                r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision))
+                r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision,
+                r.CancelledBeforeShipment != 0))
             .ToList();
     }
 
@@ -1195,6 +1199,7 @@ public sealed class LabelRepository
         public decimal? PaidPrice { get; init; }
         public long? ServerVersion { get; init; }
         public long Revision { get; init; }
+        public long CancelledBeforeShipment { get; init; }
     }
 
     private sealed class PrintedRow : Row
@@ -1290,6 +1295,7 @@ public sealed record PrintedTotal(decimal Total, IReadOnlyList<string> LabelIds)
 /// (TEXT kimlikler, unix saniye); tel biçimine çeviri gönderim servisinde.</summary>
 /// <param name="ServerVersion">Son <c>applied</c> onayında sunucunun bildirdiği sürüm; hiç onaylanmadıysa boş.</param>
 /// <param name="Revision">F05: onay yalnız bu değer değişmemişse yazar.</param>
+/// <param name="CancelledBeforeShipment">Aynı kargo bağı için iptal sırasında kaydedilen sevk öncesi kanıtı.</param>
 public sealed record LabelPushRow(
     string Id,
     string SessionId,
@@ -1316,7 +1322,8 @@ public sealed record LabelPushRow(
     long? PriceCorrectedAt,
     decimal? PaidPrice,
     long? ServerVersion,
-    long Revision);
+    long Revision,
+    bool CancelledBeforeShipment = false);
 
 /// <summary>Bir gönderim onayı (<see cref="LabelRepository.MarkSyncedBatch"/>).</summary>
 /// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05).</param>

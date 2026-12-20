@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -49,6 +50,57 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
     }
 
     public Task DisposeAsync() => _factory.DisposeAsync().AsTask();
+
+    [Fact]
+    public Task IlkShipped_SevkOncesiKanitliIptal() => IlkShippedAsync(_factory, true);
+
+    internal static async Task IlkShippedAsync(ApiFactory factory, bool proof, bool conflicting = false)
+    {
+        var kit = await Kit.CreateAsync(factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var product = await SeedStockAsync(kit, 5);
+        var replica = Guid.NewGuid();
+        var file = Guid.NewGuid();
+        var a = Sold(product);
+        var b = Sold(product) with { CustomerId = a.CustomerId };
+        await PushV2Async(kit, replica, a, b);
+        (await BalanceAsync(kit, product)).Should().Be(3);
+
+        // Dosya henüz sunucuda yok. İki iptal ve sevk aynı saniyede.
+        var first = a with
+        {
+            ShipmentId = file, CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = proof,
+        };
+        await PushV2Async(kit, replica, first);
+        using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+        {
+            shipments = new[]
+            {
+                new
+                {
+                    id = file, customerId = a.CustomerId, status = "shipped", cumulativeAmount = b.Price,
+                    createdAt = SoldAt, heldAt = SoldAt, shippedAt = CancelledAt,
+                },
+            },
+            replicaId = replica, protocol = 2, seenMode = 0,
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        await PushV2Async(kit, replica, first, b with
+        {
+            ShipmentId = file, CancelledAt = CancelledAt, CancelReason = "customer",
+            CancelledBeforeShipment = conflicting, // Sunucunun gördüğü sevk önceliklidir.
+        });
+
+        var shipment = await kit.ShipmentAsync(file);
+        var before = await kit.OrderAsync(a.Id);
+        var after = await kit.OrderAsync(b.Id);
+        before.StockCancellation.Should().Be(proof ? StockCancellation.BeforeShipment : StockCancellation.AfterShipment);
+        after.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        ReturnEligibility.Allows(before, shipment).Should().Be(!proof);
+        ReturnEligibility.Allows(after, shipment).Should().BeTrue();
+        (await BalanceAsync(kit, product)).Should().Be(proof ? 4 : 3);
+    }
+
 
     /// <summary>
     /// Katalog bilen v1 iptali kaynak kopyası ve bağı olmayan siparişte bekler (<see cref="StockCancellation.AwaitingLink"/>):

@@ -108,13 +108,14 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
     // ── gövde ──────────────────────────────────────────────────────────────
 
     [Theory]
-    [InlineData(130, 150)]
-    [InlineData(140, 140)]
-    public async Task AyniDosya_OnceIptalSonraSevkSonraIptal(long firstAt, long lastAt)
+    [InlineData(130, 150, 120L)]
+    [InlineData(140, 140, 120L)]
+    [InlineData(140, 140, null)]
+    public async Task AyniDosya_OnceIptalSonraSevkSonraIptal(long firstAt, long lastAt, long? syncedAt)
     {
         var shipment = Guid.NewGuid().ToString("N");
         var shipments = new ShipmentRepository(_db);
-        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 200m, SyncedAt: 120));
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 200m, SyncedAt: syncedAt));
         var first = AddLabel();
         var last = AddLabel();
         Sql("UPDATE Label SET ShipmentId = @shipment WHERE Id IN (@first, @last)", new { shipment, first, last });
@@ -130,11 +131,15 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         new ShipmentRepository(_db).GetUnsynced().Should().BeEmpty("ilk iptal onaylanmadan kargo gitmez");
         shipments.GetUnsynced(beforeCancellation: true).Should().BeEmpty();
         await _svc.SyncOnceAsync();
+        OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), first)
+            .GetProperty("cancelledBeforeShipment").GetBoolean().Should().BeTrue();
         Local(first).SyncedAt.Should().NotBeNull();
         Local(last).SyncedAt.Should().BeNull();
         var file = shipments.GetUnsynced().Should().ContainSingle().Which;
         shipments.MarkSynced(shipment, 160, file.Revision);
         await _svc.SyncOnceAsync();
+        OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), last)
+            .TryGetProperty("cancelledBeforeShipment", out _).Should().BeFalse();
         Local(last).SyncedAt.Should().NotBeNull();
         using var db = _db.Open();
         db.ExecuteScalar<int>("SELECT COUNT(*) FROM Settings WHERE Key LIKE 'cancel-shipment:%'")

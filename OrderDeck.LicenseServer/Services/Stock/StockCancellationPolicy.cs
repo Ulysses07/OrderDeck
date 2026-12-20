@@ -32,7 +32,9 @@ public static class StockCancellationPolicy
     /// birimi).</param>
     /// <param name="status">Bağlı dosyanın aynı lisanstaki durumu; dosya yoksa ya da bağ yoksa boş. İlk iptalde önceki
     /// Shipped bağı aynı istekte silinse de çağıran onu verir.</param>
-    public static StockCancellation? Decide(Order current, bool wasCancelled, bool linkKnown, ShipmentStatus? status)
+    /// <param name="cancelledBeforeShipment">Masaüstünde aynı dosya için kaydedilmiş sevk öncesi iptal kanıtı.</param>
+    public static StockCancellation? Decide(Order current, bool wasCancelled, bool linkKnown, ShipmentStatus? status,
+        bool cancelledBeforeShipment = false)
     {
         // İptal yok ya da geri alındı: karar temizlenir.
         if (current.CancelledAt is null) return null;
@@ -43,7 +45,9 @@ public static class StockCancellationPolicy
         if (status is { } found)
             return found == ShipmentStatus.Shipped ? StockCancellation.AfterShipment : StockCancellation.BeforeShipment;
 
-        if (current.ShipmentId is not null) return StockCancellation.AwaitingShipment;
+        // Dosya sunucuya ilk kez Shipped gelebilir. Kesin yerel sıra yoksa ilk durumu bekle.
+        if (current.ShipmentId is not null)
+            return cancelledBeforeShipment ? StockCancellation.BeforeShipment : StockCancellation.AwaitingShipment;
 
         return linkKnown || current.OriginReplicaId is not null
             ? StockCancellation.BeforeShipment
@@ -58,7 +62,9 @@ public static class StockCancellationPolicy
     /// <param name="WasCancelled">Kabulden önceki iptal (eklemede false).</param>
     /// <param name="PreviousLink">Kabulden önceki kargo bağı (eklemede boş).</param>
     /// <param name="LinkKnown">Bkz. <see cref="Decide"/>.</param>
-    internal sealed record Evidence(Order Order, bool WasCancelled, Guid? PreviousLink = null, bool LinkKnown = false);
+    /// <param name="CancelledBeforeShipment">Bkz. <see cref="Decide"/>.</param>
+    internal sealed record Evidence(Order Order, bool WasCancelled, Guid? PreviousLink = null,
+        bool LinkKnown = false, bool CancelledBeforeShipment = false);
 
     /// <summary>
     /// Kabul edilen siparişlerin kararını yazar; kaydetmez. Damga boşsa hiçbir şeye dokunmaz. Dosya durumları kip ne olursa
@@ -127,7 +133,8 @@ public static class StockCancellationPolicy
             else if (order.ShipmentId is { } link && statuses.TryGetValue(link, out var linked))
                 status = linked;
 
-            var decision = Decide(order, evidence.WasCancelled, evidence.LinkKnown || adopted.Contains(order.Id), status);
+            var decision = Decide(order, evidence.WasCancelled, evidence.LinkKnown || adopted.Contains(order.Id),
+                status, evidence.CancelledBeforeShipment);
             if (decision == order.StockCancellation) continue;
             order.StockCancellation = decision;
             changed.Add(order);

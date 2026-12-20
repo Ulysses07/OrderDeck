@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -117,27 +116,33 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     private static PaymentProof? Proof(
         Order order, List<StepRow> steps, List<RequestLine> lines, Requests requests,
         bool validFile, IReadOnlyDictionary<Guid, decimal> approved,
-        IReadOnlyDictionary<(Guid Payment, Guid Order), decimal> cards)
+        IReadOnlyDictionary<(Guid Payment, Guid Order), decimal?> cards)
     {
         var live = steps
             .Where(s => s.Live && approved.ContainsKey(s.PaymentId)
                         && s.BoundShipmentId is { } bound && bound == order.ShipmentId
                         && s.BoundSetAt is { } boundAt && boundAt == order.ShipmentSetAt)
             .ToList();
+        PaymentProof? bank = null;
         if (validFile && live.Count > 0)
         {
             var ceiling = live.Min(s => s.PriceAtApproval);
             var paid = 0m;
+            var paidEarlier = false;
             foreach (var step in live)
             {
-                if (step.RecordId is null)
-                    paid = Math.Max(paid, cards.GetValueOrDefault((step.PaymentId, order.Id)));
-                else if (requests.Records.TryGetValue(step.RecordId.Value, out var record)
+                if (cards.TryGetValue((step.PaymentId, order.Id), out var card))
+                {
+                    if (card is null) paidEarlier = true;
+                    else paid = Math.Max(paid, card.Value);
+                }
+                else if (step.RecordId is { } id && requests.Records.TryGetValue(id, out var record)
                          && lines.Any(l => l.RecordId == record.Id))
-                    paid = Math.Max(paid, RequestPayment(order, step, record, lines, requests, approved));
+                    paid = Math.Max(paid, RequestPayment(order, step, record, requests, approved));
             }
-            return new PaymentProof(Math.Min(ceiling, paid), live.Min(s => s.CreatedAt), FromRequest: null,
-                live.Select(s => s.PaymentId).ToHashSet());
+            bank = new PaymentProof(Math.Min(ceiling, paid), live.Min(s => s.CreatedAt), FromRequest: null,
+                live.Select(s => s.PaymentId).ToHashSet(), ceiling);
+            if (!paidEarlier || paid > 0m) return bank;
         }
 
         // Kapsam başına (masaüstünün CorrectedPaymentRequests ölçütü): bir kapsamın siparişi kapsayan son kesin isteği
@@ -154,7 +159,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             return new PaymentProof(
                 LabelRules.PaidPriceOnCorrection(order.PaidPrice, last.Line.PriceAtRequest ?? order.Price,
                     linkedToShipment: false, paidFromBalance: true)!.Value,
-                balance.StartedAt, FromRequest: balance.Id, NoPayments);
+                balance.StartedAt, FromRequest: balance.Id, bank?.OwnPayments ?? NoPayments);
+        if (bank is not null) return bank;
 
         if (validFile && steps.Count == 0)
             return new PaymentProof(
@@ -190,7 +196,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             .ThenBy(x => x.Record!.Id);
         foreach (var (line, record) in later)
         {
-            if (line.PriceAtRequest is not { } atRequest || atRequest <= verified) continue;
+            // Aynı fiyattaki hatırlatmanın tahsisi ana hesapta zaten kullanıldı.
+            if (line.PriceAtRequest is not { } atRequest || atRequest <= verified || atRequest <= proof.BankPrice) continue;
 
             var productPaid = ProductPayment(record!, requests, approved, proof.OwnPayments);
             if (productPaid <= 0m) continue;
@@ -201,108 +208,115 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         return verified - proof.Paid;
     }
 
-    // RecordId boşsa karar kartının seçimi istek satırlarında yoktur. Aynı ödemenin
-    // diğer tahsislerini ve kart başına karar anındaki ücreti tahsilattan bir kez düş.
-    private async Task<Dictionary<(Guid Payment, Guid Order), decimal>> CardPaymentsAsync(
+    // Kümülatif isteğin de RecordId'si olabilir. Kartın saydığı ve bu havalenin
+    // tahsislerinin karşılamadığı ürünler, kart ücreti düşülmüş kalanı paylaşır.
+    private async Task<Dictionary<(Guid Payment, Guid Order), decimal?>> CardPaymentsAsync(
         Guid licenseId, List<StepRow> steps, IReadOnlyDictionary<Guid, decimal> approved,
         CancellationToken ct, bool hold)
     {
-        var result = new Dictionary<(Guid Payment, Guid Order), decimal>();
-        var live = steps.Where(s => s.Live && s.RecordId is null && approved.ContainsKey(s.PaymentId))
-            .ToLookup(s => s.PaymentId);
+        var result = new Dictionary<(Guid Payment, Guid Order), decimal?>();
+        var live = steps.Where(s => s.Live && approved.ContainsKey(s.PaymentId)).ToLookup(s => s.PaymentId);
         foreach (var chunk in live.Select(g => g.Key).Chunk(LoadChunk))
         {
-            var allocated = await db.PaymentExpectationAllocations.WithHoldLock(hold).AsNoTracking()
+            // Kart başka müşterinin ürünlerini kardeş adıma taşıyabilir. Asıl adımda satır kalması gerekmez.
+            var heads = await db.PaymentShipmentSteps.WithHoldLock(hold).AsNoTracking()
+                .Where(s => s.LicenseId == licenseId && chunk.Contains(s.PaymentId)
+                            && s.State != PaymentShipmentStepState.Reverting && s.State != PaymentShipmentStepState.Closed)
+                .Select(s => new { s.Id, s.PaymentId, s.LastRequestId, s.ReturnCardJson }).ToListAsync(ct);
+            var byPayment = heads.ToLookup(s => s.PaymentId);
+            var history = (await (from e in db.BankDecisionEvents.WithHoldLock(hold).AsNoTracking()
+                                  join s in db.PaymentShipmentSteps.WithHoldLock(hold).AsNoTracking()
+                                      on e.StepId equals s.Id
+                                  where e.LicenseId == licenseId && s.LicenseId == licenseId && e.PaymentId == s.PaymentId
+                                        && s.ReturnCardJson == null && chunk.Contains(s.PaymentId)
+                                        && e.Action == BankDecisionActions.ShipmentDecided
+                                  orderby e.CreatedAt descending, e.Id descending
+                                  select new { s.Id, e.DetailsJson }).ToListAsync(ct))
+                .ToLookup(e => e.Id, e => e.DetailsJson);
+            if (heads.All(s => s.ReturnCardJson is null && !history.Contains(s.Id))
+                && chunk.All(payment => live[payment].All(s => s.RecordId is not null)))
+                continue;
+
+            var allocations = db.PaymentExpectationAllocations.WithHoldLock(hold).AsNoTracking()
                 .Where(a => a.LicenseId == licenseId && a.PaymentId != null && chunk.Contains(a.PaymentId.Value)
-                            && a.ReversedAt == null && a.Kind == PaymentAllocationKind.Payment)
-                .GroupBy(a => a.PaymentId!.Value)
+                            && a.ReversedAt == null && a.Kind == PaymentAllocationKind.Payment);
+            var allocated = await allocations.GroupBy(a => a.PaymentId!.Value)
                 .Select(g => new { Payment = g.Key, Amount = g.Sum(a => a.Amount) })
                 .ToDictionaryAsync(a => a.Payment, a => a.Amount, ct);
-            var events = await (from e in db.BankDecisionEvents.WithHoldLock(hold).AsNoTracking()
-                                join s in db.PaymentShipmentSteps.WithHoldLock(hold).AsNoTracking()
-                                    on e.StepId equals s.Id
-                                where e.LicenseId == licenseId && s.LicenseId == licenseId && e.PaymentId == s.PaymentId
-                                      && chunk.Contains(s.PaymentId) && e.Action == BankDecisionActions.ShipmentDecided
-                                      && s.State != PaymentShipmentStepState.Reverting && s.State != PaymentShipmentStepState.Closed
-                                orderby e.CreatedAt descending, e.Id descending
-                                select new { s.PaymentId, s.Id, e.DetailsJson }).ToListAsync(ct);
-            var history = events.ToLookup(e => e.PaymentId);
+            var covered = (await (from a in allocations
+                                  join line in db.PaymentRequestRecordOrders.WithHoldLock(hold).AsNoTracking()
+                                      on a.ExpectationId equals line.RecordId
+                                  where line.LicenseId == licenseId
+                                  select new { Payment = a.PaymentId!.Value, Order = line.OrderId }).ToListAsync(ct))
+                .Select(x => (x.Payment, x.Order)).ToHashSet();
             foreach (var payment in chunk)
             {
                 var selected = live[payment].DistinctBy(s => s.OrderId).ToDictionary(s => s.OrderId);
                 var available = approved[payment] - allocated.GetValueOrDefault(payment);
                 var counted = new HashSet<Guid>();
-                try
+                foreach (var step in byPayment[payment])
                 {
-                    // Aynı adımdaki sonraki seçimsiz kargo kararı ilk kartı geçersiz kılmaz.
-                    foreach (var group in history[payment].GroupBy(e => e.Id))
+                    var card = ShipmentCardEvidence.Read(step.ReturnCardJson, history[step.Id]);
+                    if (card is null) continue;
+                    var before = counted.Count;
+                    foreach (var line in card.Orders)
                     {
-                        var card = group.Select(e => e.DetailsJson is null ? null
-                                : JsonSerializer.Deserialize<CardDecision>(e.DetailsJson, JsonSerializerOptions.Web))
-                            .FirstOrDefault(c => c?.ShownDifference is not null);
-                        if (card?.Orders is null) continue;
-                        var before = counted.Count;
-                        foreach (var line in card.Orders.Where(o => o.Counted && selected.ContainsKey(o.Id)))
-                            counted.Add(line.Id);
-                        if (counted.Count > before) available -= card.Fee ?? 0m;
+                        if (!selected.ContainsKey(line.Id)) continue;
+                        if (!line.Counted) result[(payment, line.Id)] = null; // Önceki ödemenin kanıtına bak.
+                        else if (!covered.Contains((payment, line.Id))) counted.Add(line.Id);
                     }
+                    if (counted.Count > before) available -= card.Fee;
                 }
-                catch (JsonException)
-                {
-                    // Bozuk olaydan otomatik alacak üretme.
-                    continue;
-                }
-                // Kart olayından eski, ürünü tek ve ücreti bilinmeyen doğrudan bağ.
-                if (!history.Contains(payment) && selected.Count == 1) counted.Add(selected.Keys.Single());
-                if (counted.Count == 0 || available <= 0m) continue;
-                if (counted.Count > 1 && available < counted.Sum(id => selected[id].PriceAtApproval)) continue;
+
+                // Karar verilmemiş eski doğrudan bağda tek ürün bilinir. Kaybolmuş kartın ücreti varsayılmaz.
+                if (selected.Count == 1 && selected.Values.Single().RecordId is null
+                    && byPayment[payment].All(s => s.LastRequestId is null && s.ReturnCardJson is null && !history.Contains(s.Id)))
+                    counted.Add(selected.Keys.Single());
+                var enough = available > 0m && (counted.Count == 1 || available >= counted.Sum(id => selected[id].PriceAtApproval));
                 foreach (var id in counted)
-                    result[(payment, id)] = Math.Min(available, selected[id].PriceAtApproval);
+                    result[(payment, id)] = enough ? Math.Min(available, selected[id].PriceAtApproval) : 0m;
             }
         }
         return result;
     }
 
-    private sealed record CardDecision(decimal? ShownDifference, decimal? Fee, CardOrder[]? Orders);
-    private sealed record CardOrder(Guid Id, bool Counted);
-
     // Banka, aynı kişinin aynı kapsamındaki hatırlatmaları tek tahsilat birimi sayar.
     // Eski kesin isteğin hâlâ katkı veren bir ürünü son kümede yoksa her kayıt kendi birimidir.
     private static decimal RequestPayment(Order order, StepRow step, RequestRow record,
-        List<RequestLine> lines, Requests requests, IReadOnlyDictionary<Guid, decimal> approved)
+        Requests requests, IReadOnlyDictionary<Guid, decimal> approved)
     {
         var frozen = requests.Frozen[step.PaymentId];
         bool Kept(RequestLine line) => frozen.ContainsKey(line.OrderId)
             || line.CancelledAt is null || line.CancelledAt >= step.CreatedAt;
 
-        var unit = lines.Select(l => requests.Records[l.RecordId])
-            .Where(r => r.Id == record.Id || r.StartedAt <= step.CreatedAt && r.ScopeKey == record.ScopeKey
+        var unit = requests.Records.Values
+            .Where(r => r.Id == record.Id || r.ScopeKey == record.ScopeKey
                         && requests.People[r.Id].Contains(requests.Owners[order.Id])
                         && requests.People[record.Id].Contains(requests.Owners[order.Id]))
             .OrderBy(r => r.StartedAt).ThenBy(r => r.Id).ToList();
         var delivered = unit.Where(r => r.State == PaymentRequestState.Delivered).ToList();
-        var latest = delivered.LastOrDefault() ?? record;
-        var newestIds = requests.Scope[latest.Id].Select(l => l.OrderId).ToHashSet();
-        if (delivered.Any(r => requests.Scope[r.Id].Any(l => Kept(l) && !newestIds.Contains(l.OrderId))))
+        if (delivered.Count > 1)
         {
-            unit = [record];
-            latest = record;
+            var newestIds = requests.Scope[delivered[^1].Id].Select(l => l.OrderId).ToHashSet();
+            if (delivered.Any(r => requests.Scope[r.Id].Any(l => l.Contributes && !newestIds.Contains(l.OrderId))))
+                unit = [record];
         }
 
-        // Ödeme sonrasındaki iptal donmuş borcu küçültmez. Müşteriye kalan ürünleri
-        // istekteki bedel ve onay fiyatıyla sınırla, kargoyu bir kez düş.
-        // Güvenilir banka onayında esas olan donmuş kümedir. Onaydan sonra
-        // geri alınan iptal, o gün tahsil edilmeyen ürünü borca eklememeli.
-        var useFrozen = step.OrderSetReliable && latest.Id == record.Id;
-        var selected = requests.Scope[latest.Id]
-            .Where(l => useFrozen ? frozen.ContainsKey(l.OrderId) : Kept(l)).ToList();
+        // Sonraki hatırlatma aynı borcu kapatır. Gerçek fiyat artışını yalnız VerifiedIncrease doğrular.
+        var payments = unit.Where(r => r.Id == record.Id || r.StartedAt <= step.CreatedAt
+                || !requests.Scope[r.Id].Any(l => l.OrderId == order.Id && l.PriceAtRequest > step.PriceAtApproval))
+            .Select(r => r.Id).ToHashSet();
+
+        // En yeni kesin istek yalnız birleştirme/ayırma denetimi içindir. Onayda seçilen
+        // temsilci Unconfirmed da olabilir. Sonraki iptal, onayın donmuş borcunu küçültmez.
+        var selected = requests.Scope[record.Id]
+            .Where(l => step.OrderSetReliable ? frozen.ContainsKey(l.OrderId) : Kept(l)).ToList();
         decimal Price(RequestLine line) => frozen.TryGetValue(line.OrderId, out var sale)
             ? Math.Min(sale.PriceAtApproval, line.PriceAtRequest ?? sale.PriceAtApproval)
             : line.PriceAtRequest ?? 0m;
         if (selected.Any(l => l.PriceAtRequest is null && !frozen.ContainsKey(l.OrderId))) return 0m;
         var total = selected.Sum(Price);
-        var amount = ProductPayment(latest, requests, approved, NoPayments,
-            unit.Select(r => r.Id).ToHashSet(), total);
+        var amount = ProductPayment(record, requests, approved, NoPayments, payments, total);
         if (selected.Count == 1) return amount;
         return amount >= total && selected.FirstOrDefault(l => l.OrderId == order.Id) is { } own ? Price(own) : 0m;
     }
@@ -366,6 +380,7 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             recordIds.UnionWith(await orderLines.Where(o => chunk.Contains(o.OrderId))
                 .Select(o => o.RecordId).Distinct().ToListAsync(ct));
 
+        await ExpandRequestsAsync(licenseId, orders, steps, recordIds, ct, hold);
         var records = new Dictionary<Guid, RequestRow>();
         var scope = new List<RequestLine>();
         var members = new List<(Guid Record, string Member)>();
@@ -394,16 +409,23 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
                 .ToListAsync(ct));
         }
 
-        var cancelled = new Dictionary<Guid, DateTimeOffset>();
+        var facts = new Dictionary<Guid, (DateTimeOffset? CancelledAt, bool Contributes)>();
         if (steps.Count > 0)
             foreach (var chunk in scope.Select(l => l.OrderId).Distinct().Chunk(LoadChunk))
                 foreach (var row in await db.Orders.WithHoldLock(hold).AsNoTracking()
-                             .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id) && o.CancelledAt != null)
-                             .Select(o => new { o.Id, At = o.CancelSetAt ?? o.CancelledAt!.Value }).ToListAsync(ct))
-                    cancelled[row.Id] = row.At;
+                             .Where(o => o.LicenseId == licenseId && chunk.Contains(o.Id))
+                             .Select(o => new Order
+                             {
+                                 Id = o.Id, Price = o.Price, Code = o.Code, PrintedAt = o.PrintedAt,
+                                 CancelledAt = o.CancelledAt, CancelSetAt = o.CancelSetAt,
+                                 IsTentativeBackup = o.IsTentativeBackup, IsShippingFee = o.IsShippingFee,
+                             }).ToListAsync(ct))
+                    facts[row.Id] = (row.CancelledAt is null ? null : row.CancelSetAt ?? row.CancelledAt,
+                        PaymentRequestRules.Contributes(row));
 
         var lines = scope.Where(l => records.ContainsKey(l.RecordId))
-            .Select(l => cancelled.TryGetValue(l.OrderId, out var at) ? l with { CancelledAt = at } : l).ToList();
+            .Select(l => facts.TryGetValue(l.OrderId, out var fact)
+                ? l with { CancelledAt = fact.CancelledAt, Contributes = fact.Contributes } : l).ToList();
         var owners = new Dictionary<Guid, string>();
         var people = new List<(Guid Record, string Person)>();
         if (steps.Count > 0 && records.Count > 1)
@@ -421,6 +443,36 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
             .ToDictionary(g => g.Key, g => g.DistinctBy(s => s.OrderId).ToDictionary(s => s.OrderId));
         return new Requests(lines, records, lines.ToLookup(l => l.RecordId), allocations, frozen, owners,
             people.ToLookup(m => m.Record, m => m.Person));
+    }
+
+    // İadede yalnız yeni ürün seçilmiş olsa bile aynı kişinin bu kapsamda daha önce
+    // yaptığı ödemeler de birime aittir. Üyeler, kopyalar ve kapsam banka okuyucusuyla aynıdır.
+    private async Task ExpandRequestsAsync(Guid licenseId, List<Order> orders, List<StepRow> steps,
+        HashSet<Guid> recordIds, CancellationToken ct, bool hold)
+    {
+        var anchors = steps.Where(s => s.Live && s.RecordId is { } id && recordIds.Contains(id))
+            .Select(s => s.RecordId!.Value).Distinct().ToList();
+        if (anchors.Count == 0) return;
+
+        var canonical = await customerIds.CanonicalHexOfAsync(licenseId, orders.Select(o => o.CustomerId), ct);
+        var members = canonical.Values.ToHashSet(StringComparer.Ordinal);
+        var seen = new HashSet<Guid>();
+        foreach (var owner in canonical.Values)
+        {
+            if (!PaymentPersonKey.TryParseGuid(owner, out var id) || seen.Contains(id)) continue;
+            var person = await PaymentExpectationReader.ReadPersonAsync(db, licenseId, id, ct);
+            seen.UnionWith(person.Members);
+        }
+        members.UnionWith(seen.Select(id => id.ToString("N")));
+        var lookup = await new PaymentPersonResolver(db, customerIds).WithCopiesAsync(licenseId, members.ToList(), ct);
+        var peers = db.PaymentRequestMembers.WithHoldLock(hold).AsNoTracking()
+            .Where(m => m.LicenseId == licenseId && lookup.Contains(m.WpfCustomerId));
+        var history = db.PaymentRequestRecords.WithHoldLock(hold).AsNoTracking().Where(r => r.LicenseId == licenseId);
+        var related = PaymentExpectationReader.ProofScopes(db, history.Where(r => anchors.Contains(r.Id)))
+            .Select(x => x.Key);
+        var candidates = PaymentExpectationReader.ProofScopes(db, history
+            .Where(r => lookup.Contains(r.OwnerWpfCustomerId) || peers.Any(m => m.RecordId == r.Id)));
+        recordIds.UnionWith(await candidates.Where(x => related.Contains(x.Key)).Select(x => x.Record.Id).ToListAsync(ct));
     }
 
     private async Task<Dictionary<string, string>> PersonsAsync(
@@ -482,7 +534,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
     /// <param name="Since">Kanıtın anı; fark yalnız bundan sonra başlayan isteklerden doğrulanır. Boşsa fark doğrulanmaz.</param>
     /// <param name="FromRequest">Bakiye kanıtının isteği: kendi bakiye düşümü farkı doğrulayabilir.</param>
     /// <param name="OwnPayments">Banka kanıtının ödemeleri: farka ikinci kez girmez.</param>
-    private sealed record PaymentProof(decimal Paid, DateTimeOffset? Since, Guid? FromRequest, IReadOnlySet<Guid> OwnPayments);
+    private sealed record PaymentProof(decimal Paid, DateTimeOffset? Since, Guid? FromRequest,
+        IReadOnlySet<Guid> OwnPayments, decimal? BankPrice = null);
 
     private sealed record StepRow(
         Guid OrderId, Guid PaymentId, PaymentShipmentStepState State, DateTimeOffset CreatedAt, decimal PriceAtApproval,
@@ -491,7 +544,8 @@ public sealed class ReturnPaymentEvidence(LicenseDbContext db, CustomerIdResolve
         public bool Live => State is not (PaymentShipmentStepState.Reverting or PaymentShipmentStepState.Closed);
     }
 
-    private sealed record RequestLine(Guid RecordId, Guid OrderId, decimal? PriceAtRequest, DateTimeOffset? CancelledAt);
+    private sealed record RequestLine(Guid RecordId, Guid OrderId, decimal? PriceAtRequest,
+        DateTimeOffset? CancelledAt, bool Contributes = false);
 
     private sealed record RequestRow(
         Guid Id, string ScopeKey, PaymentRequestState State, decimal? ProductTotal, decimal? TotalBeforeBalance,

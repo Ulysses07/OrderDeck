@@ -563,6 +563,50 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
     /// yazmaz (seçimsiz karar farkı doğurmaz). IG ve TT kartı ayrı kararlanınca ikincinin <c>shownDifference</c>'ı iki kartın seçimini
     /// sayar (280 − 180 − 180), birincininki yalnız kendisini.
     /// </summary>
+    [Theory]
+    [InlineData(140, 1, 60, false)]
+    [InlineData(280, 2, 100, false)]
+    [InlineData(140, 1, 60, true)]
+    [InlineData(280, 2, 100, true)]
+    public async Task KartKarari_SaklamaSonrasiIadeMatrahiDegismez(int received, int count, int expected, bool legacy)
+    {
+        var kit = await BankKitAsync();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var customer = await CustomerAsync(kit);
+        var orders = new List<Order>();
+        for (var i = 0; i < count; i++) orders.Add(await RunnerSeed.OrderAsync(kit, session, customer, 100m));
+        var stepId = await CardAsync(kit, await RunnerSeed.PaymentAsync(kit, received), customer);
+        var step = await RunnerSeed.LoadStepAsync(kit, stepId);
+        await OkAsync(await DecideAsync(kit, stepId, Body("normal", step.Version, orders: orders)));
+
+        async Task VerifyAsync()
+        {
+            var ids = orders.Select(o => o.Id).ToArray();
+            var paid = await kit.ReadDbAsync(async db =>
+            {
+                var bound = await db.Orders.AsNoTracking().Where(o => ids.Contains(o.Id)).ToListAsync();
+                return await new ReturnPaymentEvidence(db, new CustomerIdResolver(db))
+                    .ReadAsync(kit.LicenseId, bound, default);
+            });
+            paid.Should().HaveCount(count);
+            paid.Values.Should().OnlyContain(p => p.EligibleAmount == expected);
+        }
+
+        await kit.WithDbAsync(async db =>
+        {
+            var current = await db.PaymentShipmentSteps.SingleAsync(s => s.Id == stepId);
+            current.ReturnCardJson.Should().NotBeNull();
+            if (legacy) current.ReturnCardJson = null;
+            (await db.BankDecisionEvents.SingleAsync(e => e.StepId == stepId && e.Action == BankDecisionActions.ShipmentDecided))
+                .CreatedAt = DateTimeOffset.UtcNow.AddYears(-3);
+        });
+        await VerifyAsync();
+        using var scope = _factory.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<BankDataRetentionJob>().RunAsync();
+        (await DecidedAsync(kit, stepId)).Should().BeEmpty();
+        await VerifyAsync();
+    }
+
     [Fact]
     public async Task Fark_olayi_odeme_borc_fark_bakiyeye_yazilmaz()
     {

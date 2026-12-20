@@ -398,7 +398,9 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         int? PrintSeq = null,
         DateTimeOffset? PriceCorrectedAt = null,
         decimal? PaidPrice = null,
-        Guid? ShipmentId = null);
+        Guid? ShipmentId = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        bool CancelledBeforeShipment = false);
 
     internal sealed record V2Result(
         Guid Id,

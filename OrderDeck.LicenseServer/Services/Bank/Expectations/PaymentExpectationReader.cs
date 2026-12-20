@@ -477,7 +477,7 @@ public sealed class PaymentExpectationReader(
             .Where(r => r.LicenseId == licenseId && members.Any(m => m.RecordId == r.Id)
                 && (r.State != PaymentRequestState.Sending || r.LeaseUntil == null || r.LeaseUntil <= now));
         var requests = history.Where(r => r.State != PaymentRequestState.Abandoned);
-        var scoped = ProofScopes(history);
+        var scoped = ProofScopes(db, history);
 
         // Adayın kapsamını ve o kapsamdaki kayıtları aynı sorguda oku. Son istekten vazgeçilirse
         // eski bir kaydı onun zamanıyla değerlendirmemek için süreyi okunan kayıtlardan hesapla.
@@ -485,7 +485,7 @@ public sealed class PaymentExpectationReader(
         var scopeKeys = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var batch in orderIds.Chunk(1000))
         {
-            var related = ProofScopes(requests
+            var related = ProofScopes(db, requests
                 .Where(r => r.RecordOrders.Any(o => o.LicenseId == licenseId && batch.Contains(o.OrderId))))
                 .Select(x => x.Key);
             var rows = await scoped.Where(x => related.Contains(x.Key))
@@ -507,7 +507,7 @@ public sealed class PaymentExpectationReader(
         var oldest = scopes[^1][^1].Record.StartedAt;
         if (IsExpired(oldest, now, ttlDays))
         {
-            var latest = await LatestScopesAsync(ProofScopes(requests), oldest, ct);
+            var latest = await LatestScopesAsync(ProofScopes(db, requests), oldest, ct);
             scopes.RemoveAll(g => IsExpired(g[^1].Record.StartedAt, now, ttlDays)
                 && !latest.Contains(scopeKeys[ScopeOf(g[^1].Record.ScopeKey)]));
             if (scopes.Count == 0) return paid;
@@ -523,14 +523,14 @@ public sealed class PaymentExpectationReader(
         return paid;
     }
 
-    private sealed class ScopedRequest
+    internal sealed class ScopedRequest
     {
         public required PaymentRequestRecord Record { get; init; }
         public required string Key { get; init; }
     }
 
     /// <summary>Aday, kapsam sınırı ve tam kayıt sorguları için ScopeOf ile aynı gruplama.</summary>
-    private IQueryable<ScopedRequest> ProofScopes(IQueryable<PaymentRequestRecord> history)
+    internal static IQueryable<ScopedRequest> ProofScopes(LicenseDbContext db, IQueryable<PaymentRequestRecord> history)
     {
         if (!db.Database.IsSqlServer())
             return history.Select(r => new ScopedRequest { Record = r, Key = ScopeOf(r.ScopeKey) });

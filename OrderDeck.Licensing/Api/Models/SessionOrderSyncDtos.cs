@@ -52,6 +52,7 @@ public sealed record SyncedSessionDto(
 /// <param name="PrintBatchId">v2: basış kimliği (048); sunucu en çok 40 karakter kabul eder.</param>
 /// <param name="ShipmentId">v2: kargo bağı. Mod Off'ta boş değer de bir değerdir (bağ yok, K4): her zaman yerel
 /// değer gönderilir.</param>
+/// <param name="CancelledBeforeShipment">Etiket bu dosya henüz sevk edilmeden iptal edildiyse gönderilir.</param>
 public sealed record SyncOrderItem(
     System.Guid Id,
     System.Guid? SessionId,
@@ -77,7 +78,8 @@ public sealed record SyncOrderItem(
     int? PrintSeq = null,
     System.DateTimeOffset? PriceCorrectedAt = null,
     decimal? PaidPrice = null,
-    System.Guid? ShipmentId = null);
+    System.Guid? ShipmentId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false);
 
 /// <param name="CatalogAware">
 /// Bu istemcinin <c>SyncOrderItem.ProductId</c>/<c>ProductVariantId</c>

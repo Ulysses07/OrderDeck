@@ -99,6 +99,18 @@ public sealed class ReturnPaymentEvidenceTests
     }
 
     [Fact]
+    public async Task KayipKartKarari_BilinmeyenKargoSifirSayilmaz()
+    {
+        using var w = new World();
+        var order = w.AddOrder(100m);
+        var step = w.AddCardStep(w.AddPayment(140m, T0), 80m, order);
+        w.Db.BankDecisionEvents.RemoveRange(w.Db.BankDecisionEvents.Where(e => e.StepId == step.Id));
+        w.Db.SaveChanges();
+
+        (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(0m);
+    }
+
+    [Fact]
     public async Task IsteksizKarar_BaskaIsteginTahsisatiIkinciKezSayilmaz()
     {
         using var w = new World();
@@ -189,6 +201,96 @@ public sealed class ReturnPaymentEvidenceTests
         (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(1000m);
         w.Reverse(part, T0.AddHours(2));
         (await w.ReadAsync(order))[order.Id].EligibleAmount.Should().Be(600m);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task BagdanSonraHatirlatma_KargoBirKezDusulur(int count)
+    {
+        using var w = new World();
+        var scope = PaymentRequestRules.SessionScopePrefix + Guid.NewGuid().ToString("N");
+        var orders = Enumerable.Range(0, count).Select(_ => w.AddOrder(1000m / count)).ToArray();
+        var original = w.AddRecord(orders, T0, fee: 80m, scope: scope);
+        var first = w.AddPayment(480m, T0.AddMinutes(10));
+        w.Allocate(original, 480m, first);
+        w.AddBoundStep(first, original, orders);
+        var reminder = w.AddRecord(orders, T0.AddHours(2), fee: 80m, scope: scope);
+        var rest = w.Allocate(reminder, 600m, w.AddPayment(600m, T0.AddHours(3)));
+
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == 1000m / count);
+        w.Reverse(rest, T0.AddHours(4));
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == (count == 1 ? 400m : 0m));
+
+        w.Allocate(reminder, 200m, w.AddPayment(200m, T0.AddHours(5)));
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == (count == 1 ? 600m : 0m));
+    }
+
+    [Fact]
+    public async Task GenisleyenKapsam_YeniUrunTekBasinaDaEskiTahsisleriGorur()
+    {
+        using var w = new World();
+        var scope = PaymentRequestRules.SessionScopePrefix + Guid.NewGuid().ToString("N");
+        var orders = Enumerable.Range(0, 4).Select(_ => w.AddOrder(100m)).ToArray();
+        var original = w.AddRecord(orders[..3], T0, fee: 80m, scope: scope);
+        w.Allocate(original, 380m, w.AddPayment(380m, T0.AddMinutes(10)));
+        var expanded = w.AddRecord(orders, T0.AddMinutes(20), fee: 80m, scope: scope);
+        var last = w.AddPayment(100m, T0.AddMinutes(30));
+        w.Allocate(expanded, 100m, last);
+        w.AddBoundStep(last, expanded, orders);
+
+        (await w.ReadAsync(orders[3]))[orders[3].Id].EligibleAmount.Should().Be(100m);
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == 100m);
+    }
+
+    [Fact]
+    public async Task EskiKesinIstek_YeniOnayinBelirsizTahsilatiniTekUruneYazmaz()
+    {
+        using var w = new World();
+        var scope = PaymentRequestRules.SessionScopePrefix + Guid.NewGuid().ToString("N");
+        var orders = new[] { w.AddOrder(100m), w.AddOrder(100m) };
+        w.AddRecord([orders[0]], T0, scope: scope);
+        var current = w.AddRecord(orders, T0.AddMinutes(10), PaymentRequestState.Unconfirmed, scope: scope);
+        var payment = w.AddPayment(100m, T0.AddMinutes(30));
+        w.Allocate(current, 100m, payment);
+        w.AddBoundStep(payment, current, orders);
+        w.Db.BankDecisionEvents.Add(new BankDecisionEvent
+        {
+            Id = Guid.NewGuid(), LicenseId = w.LicenseId, PaymentId = payment.Id, CreatedAt = payment.PaidAt,
+            Action = BankDecisionActions.Confirmed, OrderSetReliable = true,
+        });
+        w.Db.SaveChanges();
+
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == 0m);
+        w.Allocate(current, 100m, w.AddPayment(100m, T0.AddHours(2)));
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == 100m);
+    }
+
+    [Fact]
+    public async Task KumulatifKarar_TahsisYoksaKartTahsilatiGecerlidir()
+    {
+        using var w = new World();
+        var orders = new[] { w.AddOrder(100m), w.AddOrder(100m) };
+        var request = w.AddRecord(orders, T0, fee: 80m);
+        var step = w.AddCardStep(w.AddPayment(280m, T0.AddMinutes(10)), 80m, orders);
+        foreach (var line in step.Orders) line.RecordId = request.Id;
+        w.Db.SaveChanges();
+
+        (await w.ReadAsync(orders)).Values.Should().OnlyContain(p => p.EligibleAmount == 100m);
+    }
+
+    [Fact]
+    public async Task KarttaSayilmayanUrun_KesinBakiyeOdemesiniKorur()
+    {
+        using var w = new World();
+        var paid = w.AddOrder(100m);
+        w.AddRecord([paid], T0, applied: 100m);
+        var other = w.AddOrder(200m);
+        w.AddCardStep(w.AddPayment(280m, T0.AddMinutes(20)), 80m, [paid, other], paid.Id);
+
+        var amounts = await w.ReadAsync(paid, other);
+        amounts[paid.Id].EligibleAmount.Should().Be(100m);
+        amounts[other.Id].EligibleAmount.Should().Be(200m);
     }
 
     [Fact]
@@ -499,30 +601,41 @@ public sealed class ReturnPaymentEvidenceTests
             Db.SaveChanges();
         }
 
-        public PaymentShipmentStep AddCardStep(Payment payment, decimal fee, params Order[] orders)
+        public PaymentShipmentStep AddBoundStep(Payment payment, PaymentRequestRecord? record, Order[] orders)
         {
             var at = T0.AddHours(1);
             var file = AddShipment();
-            var step = AddBankStep(orders[0], payment, orders[0].Price, file, at, null);
+            var step = AddBankStep(orders[0], payment, orders[0].Price, file, at, record);
             foreach (var order in orders.Skip(1))
             {
                 step.Orders.Add(new PaymentShipmentStepOrder
                 {
-                    OrderId = order.Id, LicenseId = LicenseId, PriceAtApproval = order.Price,
+                    OrderId = order.Id, LicenseId = LicenseId, PriceAtApproval = order.Price, RecordId = record?.Id,
                     BoundShipmentId = file, BoundSetAt = at,
                 });
                 order.ShipmentId = file;
                 order.ShipmentSetAt = at;
             }
-            var debt = orders.Sum(o => o.Price) + fee;
+            Db.SaveChanges();
+            return step;
+        }
+
+        public PaymentShipmentStep AddCardStep(Payment payment, decimal fee, params Order[] orders)
+            => AddCardStep(payment, fee, orders, null);
+
+        public PaymentShipmentStep AddCardStep(Payment payment, decimal fee, Order[] orders, Guid? alreadyPaid)
+        {
+            var step = AddBoundStep(payment, null, orders);
+            step.LastRequestId = Guid.NewGuid();
+            var debt = orders.Where(o => o.Id != alreadyPaid).Sum(o => o.Price) + fee;
             Db.BankDecisionEvents.Add(new BankDecisionEvent
             {
                 Id = Guid.NewGuid(), LicenseId = LicenseId, PaymentId = payment.Id, StepId = step.Id,
-                CreatedAt = at, Action = BankDecisionActions.ShipmentDecided,
+                CreatedAt = step.CreatedAt, Action = BankDecisionActions.ShipmentDecided,
                 DetailsJson = JsonSerializer.Serialize(new
                 {
                     fee, debt, shownDifference = payment.Amount - debt,
-                    orders = orders.Select(o => new { id = o.Id, price = o.Price, counted = true }),
+                    orders = orders.Select(o => new { id = o.Id, price = o.Price, counted = o.Id != alreadyPaid }),
                 }),
             });
             Db.SaveChanges();

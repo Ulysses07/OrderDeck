@@ -33,6 +33,13 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
 
     public OrderSyncShipmentRuleTests(OrderReturnsConfiguredApiFactory factory) => _factory = factory;
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public Task IlkShipped_SevkOncesiKanitliVeKanitsizIptal(bool proof, bool conflicting) =>
+        StockCancellationRelationalTests.IlkShippedAsync(_factory, proof, conflicting);
+
     // ── K4, mod Off ───────────────────────────────────────────────────────────
 
     [Fact]

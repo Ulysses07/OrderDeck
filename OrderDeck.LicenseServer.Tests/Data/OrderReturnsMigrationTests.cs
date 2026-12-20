@@ -342,6 +342,7 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         "Orders.ReturnedAs tinyint NULL",
         "Orders.RefundDamaged bit NULL",
         "Orders.ReturnEligibleAmount decimal(18,2) NULL",
+        "PaymentShipmentSteps.ReturnCardJson nvarchar(max) NULL",
         "ReturnBatches.LicenseId uniqueidentifier NOT NULL",
         "ReturnBatches.Id uniqueidentifier NOT NULL",
         "ReturnBatches.WpfCustomerId uniqueidentifier NOT NULL",
