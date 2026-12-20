@@ -39,7 +39,8 @@ public enum LabelPushVerdictKind
 
 /// <summary>
 /// Sunucunun güncel satırının (<c>current</c>, akış öğesi biçimi) birim alanları, yerel biçimde: unix saniye,
-/// "N" biçimli kimlik. Oluşum alanları ve CustomerId bilerek YOK: yanıt uygulaması onları hiç yazmaz (DM4).
+/// "N" biçimli kimlik. Çakışma kaydı için komut ve baskı damgaları tam hassasiyetle taşınır.
+/// Oluşum alanları ve CustomerId bilerek YOK: yanıt uygulaması onları hiç yazmaz (DM4).
 /// </summary>
 /// <param name="Version">Satırın sunucudaki sürümü — yerelde <c>ServerVersion</c> olur, sonraki gönderimin
 /// <c>baseVersion</c>'ı.</param>
@@ -55,7 +56,10 @@ public sealed record LabelServerState(
     long? PrintedAt,
     string? PrintBatchId,
     long? PrintSeq,
-    long? CancelSubsecondTicks = null);
+    long? CancelSubsecondTicks = null,
+    DateTimeOffset? PriceSetAt = null, DateTimeOffset? CancelSetAt = null,
+    DateTimeOffset? BackupSetAt = null, DateTimeOffset? ShipmentSetAt = null,
+    DateTimeOffset? SessionReleasedAt = null, DateTimeOffset? PrintStamp = null);
 
 /// <summary>Tek yanıt ve ona ait değişmez gönderim. Deneme dışı yerel uygulamalarda
 /// <c>Revision</c> karşılaştırması geçerlidir. Reddedilen eklemede Current boştur.</summary>
@@ -249,10 +253,35 @@ public sealed class SalesPushApply
             if (deltas.Count > 0) shipments = ShipmentAmountAdjuster.Apply(deltas, scope);
             CustomerAggregateSql.Recompute(conn, tx, [row.CustomerId]);
             SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind,
-                SalesConflictLog.PushReason(verdict.Reason, verdict.Attempt is null ? verdict.IgnoredUnits : different));
+                ConflictReason(verdict, different));
         }
         return new LabelPushApplyResult(LabelPushApplyStatus.Applied, changed, printDiscard, shipments)
             { HasConflict = conflict };
+    }
+
+    private static string ConflictReason(LabelPushVerdict verdict, IReadOnlyList<string> different)
+    {
+        if (verdict.Attempt is not { } attempt || verdict.Current is not { } current)
+            return SalesConflictLog.PushReason(verdict.Reason, verdict.IgnoredUnits);
+
+        // K2 birimi damgalar ama tabanı satır düzeyinde denetler. Başka bir
+        // birimdeki yeni komut da tabanı eskitebilir. Değer veya metin kaydetme.
+        var stamps = new List<string>();
+        void Add(string unit, DateTimeOffset? at)
+        {
+            if (at.HasValue) stamps.Add($"{unit}@{at.Value.UtcTicks}");
+        }
+        Add(SalesPushUnits.Price, current.PriceSetAt);
+        Add(SalesPushUnits.Cancel, current.CancelSetAt);
+        Add(SalesPushUnits.Backup, current.BackupSetAt);
+        Add(SalesPushUnits.Shipment, current.ShipmentSetAt);
+        if (verdict.Reason == "session-released") Add("session", current.SessionReleasedAt);
+        if (different.Contains(SalesPushUnits.Print)) Add(SalesPushUnits.Print, current.PrintStamp);
+
+        var reason = verdict.Reason;
+        if (stamps.Count != 0)
+            reason += $"; base={attempt.ServerVersion}; current={current.Version}; stamps={string.Join(",", stamps)}";
+        return SalesConflictLog.PushReason(reason, different);
     }
 
     // Kart yalnız bekleyen düşümler değiştiyse yenilenir; okuma yazımla aynı işlemde.
@@ -287,7 +316,7 @@ public sealed class SalesPushApply
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
                      SyncedAt = CASE WHEN @pending THEN NULL ELSE @now END,
                      PendingActive = CASE WHEN @pending THEN @pendingActive END,
-                     CancelSubsecondTicks = CASE WHEN NOT @pending THEN NULL
+                     CancelSubsecondTicks = CASE WHEN @CancelledAt IS NULL THEN NULL
                          WHEN @wCancel THEN @cancelSubsecondTicks ELSE CancelSubsecondTicks END,
                      CancelShipmentId = CASE WHEN NOT @pending THEN NULL WHEN @wCancel THEN @ShipmentId ELSE CancelShipmentId END,
                      CancelledAfterShipment = CASE WHEN NOT @pending OR @wCancel THEN NULL ELSE CancelledAfterShipment END,

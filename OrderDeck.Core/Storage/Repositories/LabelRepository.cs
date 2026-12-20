@@ -213,9 +213,16 @@ public sealed class LabelRepository
         // sayılsın, SyncedAt de düşüyor ki sunucu bu değişikliği GÖRSÜN — tek
         // outbox o. Yalnız StockSyncedAt düşerse satır bir daha push edilmez ve
         // sunucu yedeği ömür boyu "geçici" sanar (bkz. MarkCancelled).
-        _factory.Execute(write,
-            "UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
-          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
+        // Yalnız yedeğin onayıyla yeniden kuyruğa giren iptal sunucuda zaten
+        // biliniyor. Stok damgasını kaldırırken onu 0.9.15'in işaretsiz,
+        // sevkten sonra yapılmış iptaliyle karıştırma.
+        _factory.Execute(write, """
+            UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL,
+                PendingActive = CASE WHEN StockSyncedAt IS NOT NULL AND CancelledAt IS NOT NULL
+                                     THEN 0 ELSE PendingActive END,
+                CancelShipmentId = CASE WHEN StockSyncedAt IS NOT NULL AND CancelledAt IS NOT NULL
+                                        THEN ShipmentId ELSE CancelShipmentId END,
+            """ + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
             new { ids = labelIds.ToArray() });
     }
 

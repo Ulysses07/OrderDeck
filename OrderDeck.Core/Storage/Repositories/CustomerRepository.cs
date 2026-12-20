@@ -1747,7 +1747,9 @@ public sealed class CustomerRepository
                   WHERE Platform = @platform
                     AND (Username = @spelling COLLATE NOCASE OR IdentityKey = @key)",
                 new { platform, spelling, purgedAtUnix, key }, tx);
-            labels += conn.Execute(ScrubPurgedLabelTextSql, new { platform, spelling, key }, tx);
+            var match = new { platform, spelling, key };
+            labels += conn.Execute(ScrubPurgedLabelTextSql, match, tx);
+            conn.Execute(ScrubPurgedAttemptTextSql, match, tx);
         }
 
         scope.Commit();
@@ -1774,13 +1776,23 @@ public sealed class CustomerRepository
     /// <para>Zaten boş satır yeniden yazılmaz: tekrarlanan silme hiçbir şey değiştirmez ve sayılmaz.
     /// Parametreler <c>@platform</c>, <c>@spelling</c>, <c>@key</c> — müşteri boşaltmasının eşlemesiyle aynı.</para>
     /// </summary>
+    private const string PurgedLabelFilter = @"
+        EXISTS (SELECT 1 FROM SalesSyncState WHERE Id = 1 AND ScrubOrderText = 1)
+        AND CustomerId IN (SELECT c.Id FROM Customer c
+                           WHERE c.Platform = @platform
+                             AND (c.Username = @spelling COLLATE NOCASE OR c.IdentityKey = @key))";
+
     private const string ScrubPurgedLabelTextSql = @"
         UPDATE Label SET DisplayName = NULL, MessageText = ''
-         WHERE EXISTS (SELECT 1 FROM SalesSyncState WHERE Id = 1 AND ScrubOrderText = 1)
-           AND CustomerId IN (SELECT c.Id FROM Customer c
-                               WHERE c.Platform = @platform
-                                 AND (c.Username = @spelling COLLATE NOCASE OR c.IdentityKey = @key))
-           AND (DisplayName IS NOT NULL OR MessageText <> '')";
+         WHERE " + PurgedLabelFilter + @" AND (DisplayName IS NOT NULL OR MessageText <> '')";
+
+    // Aynı işlemde belirsiz gönderimdeki metni de sil. İşlem kimliği, taban ve
+    // karar birimleri değişmez. Sayaca yalnız Label satırları girer.
+    private const string ScrubPurgedAttemptTextSql = $"""
+        UPDATE Settings SET Value = json_set(Value, '$.DisplayName', NULL, '$.MessageText', '')
+         WHERE Key IN (SELECT 'push-attempt:' || Id FROM Label WHERE {PurgedLabelFilter})
+           AND (json_extract(Value, '$.DisplayName') IS NOT NULL OR json_extract(Value, '$.MessageText') <> '')
+        """;
 
     /// <summary>Mezar taşını yazar (ilk tarih korunur); kimlik için ilk karar mıydı.</summary>
     private static bool UpsertTombstone(System.Data.IDbConnection conn, System.Data.IDbTransaction tx,

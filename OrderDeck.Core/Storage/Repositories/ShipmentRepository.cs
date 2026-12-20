@@ -167,14 +167,13 @@ public sealed class ShipmentRepository
             """, new { limit }).Select(Map).ToList();
     }
 
-    public IReadOnlyList<string> GetBlockedShipmentIds(long shippedBefore)
+    public IReadOnlyList<string> GetBlockedShipmentIds()
     {
         using var conn = _factory.Open();
         return conn.Query<string>($"""
             SELECT s.Id FROM Shipment s
-            WHERE s.SyncedAt IS NULL AND COALESCE(s.ShippedAt, s.CreatedAt) < @shippedBefore
-              AND ({WaitingForLabelsSql})
-            """, new { shippedBefore }).ToList();
+            WHERE s.SyncedAt IS NULL AND ({WaitingForLabelsSql})
+            """).ToList();
     }
 
     /// <summary>0.9.15 kuyruğunda sevkle aynı saniyeye düşen veya sevk saati eksik olan iptaller.

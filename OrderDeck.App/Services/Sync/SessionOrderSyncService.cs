@@ -511,7 +511,8 @@ public sealed class SessionOrderSyncService
                 ? new LabelServerState(c.Version, c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
                     c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
                     c.ShipmentId?.ToString("N"), c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq,
-                    c.CancelledAt?.UtcTicks % TimeSpan.TicksPerSecond)
+                    c.CancelledAt?.UtcTicks % TimeSpan.TicksPerSecond,
+                    c.PriceSetAt, c.CancelSetAt, c.BackupSetAt, c.ShipmentSetAt, c.SessionReleasedAt, c.PrintedAt)
                 : null, pushed);
     }
 

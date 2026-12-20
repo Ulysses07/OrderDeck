@@ -55,9 +55,16 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
     private readonly string _sessionId = Guid.NewGuid().ToString("N");
     private long _addedAt = 1_760_000_100L;
 
-    public SessionOrderSyncV2Tests()
+    public SessionOrderSyncV2Tests() : this(null) { }
+
+    private SessionOrderSyncV2Tests(Microsoft.Data.Sqlite.SqliteConnection? schema)
     {
-        new MigrationRunner(_db).Run();
+        if (schema is null) new MigrationRunner(_db).Run();
+        else
+        {
+            using var target = (Microsoft.Data.Sqlite.SqliteConnection)_db.Open();
+            schema.BackupDatabase(target);
+        }
         _sessions = new SessionRepository(_db);
         _labels = new LabelRepository(_db);
         _license = new License(_server.Lisans);
@@ -75,8 +82,8 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         _server.Dispose();
     }
 
-    private LicenseApiClient Api() => new(
-        new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") },
+    private LicenseApiClient Api(HttpMessageHandler? handler = null) => new(
+        new HttpClient(handler ?? _server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") },
         new LicenseTokenStore());
 
     private Guid ReplicaId => new ReplicaIdentityRepository(_db).GetReplicaId()!.Value;
@@ -352,7 +359,7 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
     {
         var store = new SettingsStore(Path.Combine(AppContext.BaseDirectory, $"{Guid.NewGuid():N}.json"));
         return new ShipmentSyncService(Api(), shipments, store, new AppSettings(), _license, _envelope,
-            _clock, log ?? new CapturingLogger<ShipmentSyncService>());
+            _clock, log ?? new CapturingLogger<ShipmentSyncService>(), salesState: new SalesSyncStateRepository(_db));
     }
 
     private async Task OtherCancellationAsync(Guid order, string kind)
@@ -365,7 +372,7 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         _server.Order(order)!.CancelSetAt.Should().NotBeNull();
     }
 
-    private async Task OtherCommandAsync(Guid order, string kind, JsonElement payload)
+    private async Task OtherCommandAsync(Guid? order, string kind, JsonElement payload)
     {
         _server.ReleaseSession(Guid.Parse(_sessionId));
         _server.Mode = 1;
@@ -375,7 +382,8 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.16");
         var other = new LicenseApiClient(http, new LicenseTokenStore());
         var command = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
-            Guid.NewGuid(), _server.OtherReplicaId, 2, 1, kind, payload, [new(order, _server.Order(order)!.Version)]));
+            Guid.NewGuid(), _server.OtherReplicaId, 2, 1, kind, payload,
+            order is { } id ? [new(id, _server.Order(id)!.Version)] : []));
         command.StatusCode.Should().Be(200);
     }
 

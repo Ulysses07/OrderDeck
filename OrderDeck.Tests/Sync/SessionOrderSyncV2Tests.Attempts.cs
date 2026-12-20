@@ -144,6 +144,10 @@ public sealed partial class SessionOrderSyncV2Tests
         _server.Calls(FakeSalesServer.OrdersSync).SelectMany(c => c.Orders.Orders!)
             .Should().NotContain(o => o.Price == 900m && o.BaseVersion >= stampVersion);
         ConflictCount(id).Should().Be(1);
+        var reason = Scalar<string>("SELECT Reason FROM SalesConflictLog WHERE LabelId=@id", new { id });
+        reason.Should().Contain("unit-stamped").And.Contain("units=price")
+            .And.Contain($"price@{stamped.PriceSetAt!.Value.UtcTicks}")
+            .And.Contain($"current={stamped.Version}");
         Local(id).SyncedAt.Should().NotBeNull();
     }
 
@@ -377,6 +381,95 @@ public sealed partial class SessionOrderSyncV2Tests
         OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id)
             .GetProperty("cancelledBeforeShipment").GetBoolean().Should().BeTrue();
         files.GetUnsynced().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task ConfirmBackup_AfterAdoptingPanelCancellation_DoesNotInventUndo()
+    {
+        var (files, file, _) = await ActiveHeldAsync();
+        var id = AddLabel(100m);
+        var order = Guid.Parse(id);
+        Sql("UPDATE Label SET ShipmentId=@file, IsTentativeBackup=1 WHERE Id=@id", new { id, file });
+        await _svc.SyncOnceAsync();
+
+        _labels.UpdatePrice(id, 90m);
+        files.Update(files.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = _clock.Now });
+        await OtherCancellationAsync(order, "cancel");
+        _server.Mode = 0;
+        var cancelled = _server.Order(order)!.Row.CancelledAt!.Value;
+        await _svc.SyncOnceAsync();
+        Local(id).SyncedAt.Should().NotBeNull();
+        _labels.GetById(id)!.CancelledAt.Should().Be(cancelled.ToUnixTimeSeconds());
+
+        // Yalnız yedek birimi değişiyor. Stok onayının sıfırlanması, daha
+        // önce benimsenmiş iptali eski kuyruğun bekleyen iptaline çeviremez.
+        _labels.ConfirmTentativeBackups([id]);
+        files.GetUnsynced().Should().BeEmpty();
+        await _svc.SyncOnceAsync();
+        var item = LastOrder();
+        item.ReplayUndo.Should().BeFalse();
+        item.UndoOperationId.Should().BeNull();
+        item.IsTentativeBackup.Should().BeFalse();
+        item.CancelledAt.Should().Be(cancelled);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(cancelled);
+        Credit(_server.Order(order)!.Row).Should().Be(0m);
+        files.GetUnsynced().Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PurgeDuringLostResponse_ScrubsStoredAndRetriedTextWhenEnabled(bool scrub)
+    {
+        var id = AddLabel(1000m, printedAt: 100);
+        await _svc.SyncOnceAsync();
+        _labels.MarkCancelled([id], 120, "customer");
+        _labels.Uncancel([id]);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        var original = LastOrder();
+        original.UndoOperationId.Should().NotBeNull();
+        original.DisplayName.Should().NotBeNullOrEmpty();
+        original.MessageText.Should().NotBeEmpty();
+        Sql("UPDATE SalesSyncState SET ScrubOrderText=@scrub WHERE Id=1", new { scrub });
+        var customers = new CustomerRepository(_db);
+        customers.RecordPurge(original.Platform, original.Username, _clock.Now, out _, out var count);
+        count.Should().Be(scrub ? 1 : 0);
+        var expected = scrub ? original with { DisplayName = null, MessageText = "" } : original;
+        var stored = Scalar<string>("SELECT Value FROM Settings WHERE Key='push-attempt:' || @id", new { id });
+        var frozen = JsonSerializer.Deserialize<LabelPushRow>(stored)!;
+        frozen.DisplayName.Should().Be(expected.DisplayName);
+        frozen.MessageText.Should().Be(expected.MessageText);
+        frozen.OperationId.Should().Be(original.UndoOperationId!.Value);
+        _labels.UpdatePrice(id, 900m);
+        await _svc.SyncOnceAsync();
+        LastOrder().Should().Be(expected);
+        await _svc.SyncOnceAsync();
+        LastOrder().Price.Should().Be(900m);
+        LastOrder().DisplayName.Should().Be(expected.DisplayName);
+        LastOrder().MessageText.Should().Be(expected.MessageText);
+    }
+
+    [Fact]
+    public async Task Shipped_OldOfflineFile_WarnsOnlyAfterContinuousBlocking()
+    {
+        var (files, file, id) = await ActiveHeldAsync();
+        files.Update(files.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = _clock.Now - 3600 });
+        Duzelt(id);
+        var log = new CapturingLogger<ShipmentSyncService>();
+        var sender = ShipmentSender(files, log);
+        await sender.PushPendingAsync(default);
+        _clock.Now += 299;
+        await sender.PushPendingAsync(default);
+        log.Warnings.Should().BeEmpty();
+        _clock.Now += 1;
+        await sender.PushPendingAsync(default);
+        log.Warnings.Should().ContainSingle().Which.Message.Should().Contain(file);
+        await _svc.SyncOnceAsync();
+        (await sender.PushPendingAsync(default)).Should().Be(1);
+        _clock.Now += 301;
+        await sender.PushPendingAsync(default);
+        log.Warnings.Should().ContainSingle();
     }
 
     [Fact]

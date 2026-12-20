@@ -111,19 +111,31 @@ public sealed class ShipmentSyncService
     }
 
     private const int WaitMinutes = 5;
-    private long _nextWaitCheck;
+    private readonly Dictionary<string, long> _blockedSince = new();
+
+    // Çevrimdışıyken yapılan sevk, etiketin ne zaman beklemeye başladığını söylemez.
+    // Zamanlayıcı ve açılış aynı dosyayı görebilir. Engel kalkınca süreyi sıfırla.
+    private void WarnBlockedShipments()
+    {
+        lock (_blockedSince)
+        {
+            var blocked = _shipments.GetBlockedShipmentIds().ToHashSet();
+            var now = _clock.UnixNow();
+            foreach (var id in _blockedSince.Keys.Where(id => !blocked.Contains(id)).ToArray())
+                _blockedSince.Remove(id);
+            foreach (var id in blocked)
+            {
+                if (_blockedSince.TryAdd(id, now) || now - _blockedSince[id] < WaitMinutes * 60) continue;
+                _blockedSince[id] = now;
+                _log.LogWarning("Kargo dosyası {ShipmentId} en az {Minutes} dakikadır etiket onayı bekliyor",
+                    id, WaitMinutes);
+            }
+        }
+    }
 
     private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct)
     {
-        var checkAt = _clock.UnixNow();
-        if (checkAt >= _nextWaitCheck)
-        {
-            _nextWaitCheck = checkAt + WaitMinutes * 60;
-            foreach (var id in _shipments.GetBlockedShipmentIds(checkAt - WaitMinutes * 60))
-                _log.LogWarning("Kargo dosyası {ShipmentId}, {Minutes} dakikadan uzun süredir etiket onayı bekliyor",
-                    id, WaitMinutes);
-        }
-
+        WarnBlockedShipments();
         var batch = _shipments.GetUnsynced(PushBatchSize);
         if (batch.Count == 0)
         {
