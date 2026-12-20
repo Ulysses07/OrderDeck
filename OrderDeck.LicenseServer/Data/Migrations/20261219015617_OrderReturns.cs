@@ -7,7 +7,7 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 {
     /// <summary>
     /// İade paketi, bekleyen değişim notu ve iptalde stok sınıfı (genişletme, iade planı 2026-12-16 G10). Orders,
-    /// Licenses, Activations ve PaymentShipmentSteps'e boş bırakılabilir sütunlar, Orders ile CustomerBalanceTransactions'a lisans sınırlı
+    /// Licenses ve Activations'a boş bırakılabilir sütunlar, Orders ile CustomerBalanceTransactions'a lisans sınırlı
     /// bağlar için (LicenseId, Id) tekil kısıtı, iki yeni tablo ve indeksleri ekler; veri doldurmaz, varsayılan değer
     /// koymaz, mevcut sütun ve indekslere dokunmaz. Eski siparişler sınıfsız ve iadesiz, lisanslar kapalı, cihazlar
     /// sürüm kanıtsız kalır. Deploy'un otomatik geri dönüşü göçü geri almaz; <c>Down</c> elle çalıştırılmaz.
@@ -17,12 +17,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.AddColumn<string>(
-                name: "ReturnCardJson",
-                table: "PaymentShipmentSteps",
-                type: "nvarchar(max)",
-                nullable: true);
-
             migrationBuilder.AddColumn<bool>(
                 name: "RefundDamaged",
                 table: "Orders",
@@ -212,10 +206,6 @@ namespace OrderDeck.LicenseServer.Data.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropColumn(
-                name: "ReturnCardJson",
-                table: "PaymentShipmentSteps");
-
             migrationBuilder.DropForeignKey(
                 name: "FK_Orders_ReturnBatches_LicenseId_ReturnBatchId",
                 table: "Orders");

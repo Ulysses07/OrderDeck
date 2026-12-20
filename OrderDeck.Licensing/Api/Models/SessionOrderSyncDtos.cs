@@ -53,6 +53,7 @@ public sealed record SyncedSessionDto(
 /// <param name="ShipmentId">v2: kargo bağı. Mod Off'ta boş değer de bir değerdir (bağ yok, K4): her zaman yerel
 /// değer gönderilir.</param>
 /// <param name="CancelledBeforeShipment">Etiket bu dosya henüz sevk edilmeden iptal edildiyse gönderilir.</param>
+/// <param name="CancelledAfterShipment">Aynı saniyedeki yeniden iptali ayıran açık sevk sonrası işareti.</param>
 public sealed record SyncOrderItem(
     System.Guid Id,
     System.Guid? SessionId,
@@ -79,7 +80,8 @@ public sealed record SyncOrderItem(
     System.DateTimeOffset? PriceCorrectedAt = null,
     decimal? PaidPrice = null,
     System.Guid? ShipmentId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledAfterShipment = false);
 
 /// <param name="CatalogAware">
 /// Bu istemcinin <c>SyncOrderItem.ProductId</c>/<c>ProductVariantId</c>

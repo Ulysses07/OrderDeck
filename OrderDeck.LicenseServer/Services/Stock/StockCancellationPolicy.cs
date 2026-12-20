@@ -27,7 +27,7 @@ public static class StockCancellationPolicy
 {
     /// <summary>Kabul edilmiş birleşik siparişin kargo kararı.</summary>
     /// <param name="current">Yazımdan sonraki birleşik sipariş; mevcut kararı <see cref="Order.StockCancellation"/>.</param>
-    /// <param name="wasCancelled">Sipariş bu kabulden önce de iptal edilmişti (ilk iptal değil).</param>
+    /// <param name="wasCancelled">Aynı iptal daha önce kabul edilmişti. Geri alıp yeniden iptal etmede false.</param>
     /// <param name="linkKnown">Bu kabulde kaynak kopya dışında bir kanıt bağın bilindiğini gösterdi (kabul edilmiş v2 bağ
     /// birimi).</param>
     /// <param name="status">Bağlı dosyanın aynı lisanstaki durumu; dosya yoksa ya da bağ yoksa boş. İlk iptalde önceki
@@ -59,7 +59,7 @@ public static class StockCancellationPolicy
 
     /// <summary>Yazıcının kabul ettiği bir sipariş ve kararın kanıtı.</summary>
     /// <param name="Order">İzlenen, birleşik sipariş; karar ona yazılır.</param>
-    /// <param name="WasCancelled">Kabulden önceki iptal (eklemede false).</param>
+    /// <param name="WasCancelled">Aynı iptalin tekrarı (eklemede ve yeniden iptalde false).</param>
     /// <param name="PreviousLink">Kabulden önceki kargo bağı (eklemede boş).</param>
     /// <param name="LinkKnown">Bkz. <see cref="Decide"/>.</param>
     /// <param name="CancelledBeforeShipment">Bkz. <see cref="Decide"/>.</param>

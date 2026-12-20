@@ -108,11 +108,11 @@ public class ReturnMessageTests
     }
 
     [Fact]
-    public void OdenmemisIadeVeParaVerilenHasar_AlacaksizTaslakYok()
+    public void SifirFiyatliIadeVeParaVerilenHasar_AlacaksizTaslakYok()
     {
-        // Ödenmemiş (uygun tutarı 0) iptalsiz iade ya da parası verilen hasar alacak doğurmaz; parası verilmeyen hasar da
+        // Fiyatı sıfır olan iptalsiz iade ya da parası verilen hasar alacak doğurmaz; parası verilmeyen hasar da
         // yoksa metin seçilmez: "Bakiyenize 0 ₺ eklendi" gönderilmez.
-        PricedReturnLine[] unpaid =
+        PricedReturnLine[] zeroPrice =
         [
             Line(ReturnKind.Refund, 0m),
             Line(ReturnKind.Damaged, 0m, refundDamaged: true),
@@ -121,10 +121,10 @@ public class ReturnMessageTests
         {
             foreach (var before in new[] { 0m, 200m, -200m })
             {
-                foreach (var line in unpaid)
+                foreach (var line in zeroPrice)
                     Save([line], ourFault, before).Should().BeNull("{0} hata bizde={1}", line, ourFault);
 
-                Save(unpaid, ourFault, before).Should().BeNull();
+                Save(zeroPrice, ourFault, before).Should().BeNull();
             }
         }
     }

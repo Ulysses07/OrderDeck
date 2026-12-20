@@ -14,10 +14,8 @@ using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Shipping;
-using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.Pagination;
 using OrderDeck.LicenseServer.Services.Privacy;
-using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Services.Bank;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
@@ -524,55 +522,6 @@ public sealed class PanelBankTransfersApprovedTests : IClassFixture<BankTransfer
         new[] { live, modeOff, asking, reverting, bound }.Select(tx => ShipmentOf(items[tx])).Should().Equal(
             ("waiting", "sessionlive", null), ("waiting", "modeoff", null), ("needsdecision", "shortage", null),
             ("reverting", "retryexhausted", null), ("bound", null, null));
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Iade_KarttaTahsisOlmadanOdenenUrunlerVeOncekiBakiye(bool cumulative)
-    {
-        var kit = await BankKitAsync();
-        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
-        var customer = await AddCustomerAsync(kit.LicenseId, NewUsername());
-        var orders = await OrdersAsync(kit, session, customer, 2);
-        var at = DateTimeOffset.UtcNow.AddHours(-5);
-        Guid tx;
-        if (cumulative)
-        {
-            var record = await RequestAsync(kit, customer, PaymentRequestRules.CumulativeScope, orders, at);
-            tx = await ConfirmedTransferAsync(kit, customer, 280m, record);
-        }
-        else
-        {
-            var previous = (await OrdersAsync(kit, session, customer, 1)).Single();
-            var record = await RequestAsync(kit, customer, SessionScope(session), [previous], at);
-            await kit.WithDbAsync(async db =>
-            {
-                var request = await db.PaymentRequestRecords.SingleAsync(r => r.Id == record);
-                request.AppliedAmount = request.TotalBeforeBalance;
-                request.NetAmount = 0m;
-                request.FullyFromBalance = true;
-            });
-            orders.Add(previous);
-            tx = await ConfirmedTransferAsync(kit, customer, 280m);
-        }
-        var step = (await StepsOfAsync(tx)).Single();
-        (await AllocationCountAsync(tx)).Should().Be(0);
-        await DecideOkAsync(kit, step.Id, "normal", orders);
-        if (cumulative)
-            (await StepsOfAsync(tx)).Single().Orders.Should().OnlyContain(o => o.RecordId != null);
-        else
-            (await DecidedOrdersAsync(step.Id)).Should().Contain((orders[^1].Id, false));
-
-        var ids = orders.Select(o => o.Id).ToList();
-        var paid = await kit.ReadDbAsync(async db =>
-        {
-            var bound = await db.Orders.AsNoTracking().Where(o => ids.Contains(o.Id)).ToListAsync();
-            return await new ReturnPaymentEvidence(db, new CustomerIdResolver(db))
-                .ReadAsync(kit.LicenseId, bound, default);
-        });
-        paid.Should().HaveCount(orders.Count);
-        paid.Values.Should().OnlyContain(p => p.EligibleAmount == 100m);
     }
 
     /// <summary>

@@ -169,6 +169,8 @@ Virgülle ayrılan her sınıf veya dosya için komutu ayrı çalıştır. `SQL`
 
 ### G08 · Ödeme kanıtını ve düzeltilmiş fiyatı siparişten çöz — 2,5 saat
 
+> **20.12 sahip kararı** — G08’deki ödeme kanıtı kuralının ve ona dayanan eski açıklamaların yerini bu karar alır. G23’e uygun kargolanmış satırın iade matrahı, varsa düzeltme sonrası güncel sipariş fiyatıdır (`Order.Price`). İptalli satırda matrah 0 ₺’dir. Ödeme kaydı aranmaz. Liste ve kayıt aynı kuralı kullanır. Kayıtta sipariş kilit altında yeniden okunur, sürüm değişmişse 409 döner.
+
 **Dosyalar** — `+S/Services/Returns/ReturnPaymentEvidence.cs`, `+T/Services/Returns/ReturnPaymentEvidenceTests.cs`. `S/Domain/Order.cs:33,37–48,105–123`, `S/Domain/PaymentRequestRecord.cs:74–92,120–132`, `S/Domain/PaymentRequestRecordOrder.cs:12–22`, `S/Domain/PaymentExpectationAllocation.cs:5–22,32–45`, `S/Domain/PaymentShipmentStep.cs:84–96,132–160`, `S/Domain/Payment.cs:3–7,54–62`.
 
 **Arayüzler** — **Tüketir** `decimal? LabelRules.PaidPriceOnCorrection(decimal? paidPrice, decimal priceBefore, bool linkedToShipment, bool paidFromBalance)` (`H/Sales/LabelRules.cs:93–103`) ve `S/Services/Bank/Shipping/ShippingStepBinding.cs:47–54` onay fiyatı. **Üretir** `Task<IReadOnlyDictionary<Guid, ReturnPayment>> ReturnPaymentEvidence.ReadAsync(Guid licenseId, IReadOnlyList<Order> orders, CancellationToken ct)`, `ReturnPayment(bool Paid, decimal EligibleAmount)`.

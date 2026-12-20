@@ -639,7 +639,8 @@ public sealed class SessionOrderSyncService
         PriceCorrectedAt: FromUnix(l.PriceCorrectedAt),
         PaidPrice: l.PaidPrice,
         ShipmentId: ParseGuid(l.ShipmentId),
-        CancelledBeforeShipment: l.CancelledBeforeShipment);
+        CancelledBeforeShipment: l.CancelledBeforeShipment,
+        CancelledAfterShipment: l.CancelledAfterShipment);
 
     private static System.Guid? ParseGuid(string? value) => System.Guid.TryParse(value, out var g) ? g : null;
 

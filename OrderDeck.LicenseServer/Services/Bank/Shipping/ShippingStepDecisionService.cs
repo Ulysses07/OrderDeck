@@ -379,9 +379,6 @@ public sealed class ShippingStepDecisionService(
         step.Attempts = 0;
         if (!write.Shipped) step.Decision = input.Decision;
         step.LastRequestId = input.RequestId;
-        if (write.Card && amounts.Fee is { } fee)
-            step.ReturnCardJson = new ShipmentCardEvidence(fee,
-                write.Orders.Select(o => new ShipmentCardEvidence.Line(o.Id, o.Counted)).ToArray()).ToJson();
         step.StateChangedAt = now;
         step.Version++;
 

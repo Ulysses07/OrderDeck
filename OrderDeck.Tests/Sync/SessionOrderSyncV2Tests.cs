@@ -108,6 +108,39 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
     // ── gövde ──────────────────────────────────────────────────────────────
 
     [Theory]
+    [InlineData(130, true)]
+    [InlineData(140, false)]
+    [InlineData(150, false)]
+    public async Task EskiKuyruk_IsaretsizIptal_YalnizSevktenOnceyseKanitGonderir(long cancelledAt, bool before)
+    {
+        var shipment = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Shipped, 100, 110, 140, 100m));
+        var id = AddLabel();
+        // 0.9.15 iptal saatini yazdı, Settings içinde iptal sırası yok.
+        Sql("""
+            UPDATE Label SET ShipmentId=@shipment, CancelledAt=@cancelledAt, CancelReason='customer',
+                SyncedAt=NULL, StockSyncedAt=NULL, Revision=Revision+1 WHERE Id=@id
+            """, new { shipment, cancelledAt, id });
+
+        _labels.GetUnsyncedForPush(10).Any(l => l.Id == id).Should().Be(before);
+        if (before)
+            shipments.GetUnsynced().Should().BeEmpty();
+        else
+        {
+            var file = shipments.GetUnsynced().Should().ContainSingle().Which;
+            shipments.MarkSynced(shipment, 160, file.Revision);
+        }
+
+        await _svc.SyncOnceAsync();
+        var row = OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id);
+        row.TryGetProperty("cancelledBeforeShipment", out var proof).Should().Be(before);
+        if (before) proof.GetBoolean().Should().BeTrue();
+        row.TryGetProperty("cancelledAfterShipment", out _).Should().BeFalse();
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
+    [Theory]
     [InlineData(130, 150, 120L)]
     [InlineData(140, 140, 120L)]
     [InlineData(140, 140, null)]
@@ -144,6 +177,32 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         using var db = _db.Open();
         db.ExecuteScalar<int>("SELECT COUNT(*) FROM Settings WHERE Key LIKE 'cancel-shipment:%'")
             .Should().Be(0, "onaylanan iptal işaretleri silinir");
+    }
+
+    [Fact]
+    public async Task AyniSaniyedeGeriAlSevkEtYenidenIptal_SonIptalinSirasiniGonderir()
+    {
+        var shipment = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 100m, SyncedAt: 120));
+        var id = AddLabel();
+        Sql("UPDATE Label SET ShipmentId = @shipment WHERE Id = @id", new { shipment, id });
+        _labels.MarkCancelled([id], 140, "customer");
+        await _svc.SyncOnceAsync();
+        var first = OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id);
+        first.GetProperty("cancelledBeforeShipment").GetBoolean().Should().BeTrue();
+        first.TryGetProperty("cancelledAfterShipment", out _).Should().BeFalse();
+
+        _labels.Uncancel([id]);
+        shipments.Update(shipments.GetById(shipment)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+        _labels.MarkCancelled([id], 140, "customer");
+        _labels.GetUnsyncedForPush(10).Should().BeEmpty();
+        var file = shipments.GetUnsynced().Should().ContainSingle().Which;
+        shipments.MarkSynced(shipment, 150, file.Revision);
+        await _svc.SyncOnceAsync();
+        var last = OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id);
+        last.TryGetProperty("cancelledBeforeShipment", out _).Should().BeFalse();
+        last.GetProperty("cancelledAfterShipment").GetBoolean().Should().BeTrue();
     }
 
     [Fact]

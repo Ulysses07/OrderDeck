@@ -478,8 +478,6 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Stock.StockBalanceService>();
         // İade ekranının okumaları (iade planı G22): lisans çağıranda çözülür.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnQueries>();
-        // İade matrahının ödeme kanıtı (G08); G23 listesi okur.
-        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.ReturnPaymentEvidence>();
         // Bekleyen değişim notunun elle kapatılması (G25); G27 kapatma ucu kullanır.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Returns.PendingExchangeService>();
         // İade paketinin tek işlemli kaydı (G28) ve alacak yazıcısı (G24); G29 kayıt ucu kullanır.

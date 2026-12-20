@@ -129,13 +129,47 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         (await s.Kit.OrderAsync(order.Id)).CustomerId.Should().Be(other.ToString("N"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task KayitSirasindaFiyatDegisti_PaketGeriAlinir(bool versioned)
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var order = await SaleAsync(s);
+        var request = Request(s, Line(order, ReturnKind.Refund));
+        _factory.Hook.Once(() => s.Kit.WithDbAsync(async db =>
+        {
+            var sale = await db.Orders.SingleAsync(o => o.Id == order.Id);
+            sale.PaidPrice = sale.Price;
+            sale.Price = 1200m;
+            sale.PriceCorrectedAt = DateTimeOffset.UtcNow;
+            if (versioned) sale.SyncVersion++;
+        }));
+
+        var act = () => SaveAsync(s, request);
+        (await act.Should().ThrowAsync<ReturnConflictException>()).Which.Code.Should().Be(ReturnService.CodeStale);
+        var current = await s.Kit.OrderAsync(order.Id);
+        current.Price.Should().Be(1200m);
+        current.ReturnBatchId.Should().BeNull();
+        var rejected = await SnapshotAsync(s);
+        (rejected.Batches, rejected.Transactions).Should().Be((0, 0));
+        rejected.Balances.Should().BeEmpty();
+        (await s.Kit.MovementsAsync(order.Id)).Should().ContainSingle();
+
+        var saved = await SaveAsync(s, request with { Lines = [Line(current, ReturnKind.Refund)] });
+        saved.Totals.Should().Be(new ReturnTotals(1200m, Fee, 1200m - Fee));
+        (await s.Kit.OrderAsync(order.Id)).ReturnEligibleAmount.Should().Be(1200m);
+    }
+
     [Fact]
-    public async Task KayitOncesiOdemeGeriAlindi_PaketGeriAlinir()
+    public async Task KayitOncesiOdemeGeriAlindi_MatrahDegismez()
     {
         var s = await SeedAsync(SalesSyncMode.Off);
         var (order, payment) = await PaidSaleAsync(s);
         _factory.Hook.Once(() => RevokeAsync(s, payment));
-        await RefusedAsync(s, Request(s, Line(order, ReturnKind.Refund)), ReturnService.CodeStale);
+        var saved = await SaveAsync(s, Request(s, Line(order, ReturnKind.Refund)));
+        saved.Totals.Should().Be(new ReturnTotals(Price, Fee, Price - Fee));
+        (await s.Kit.OrderAsync(order.Id)).ReturnEligibleAmount.Should().Be(Price);
     }
 
     private static async Task<(Order Order, Guid Payment)> PaidSaleAsync(Setup s)
@@ -180,8 +214,7 @@ public sealed class ReturnServiceTests : IAsyncLifetime
     public async Task HavuzKapali_AlacaksizDegisimdeBakiyeDegisirsePaketGeriAlinir(bool existing)
     {
         var s = await SeedAsync(SalesSyncMode.Off);
-        var (order, payment) = await PaidSaleAsync(s);
-        await RevokeAsync(s, payment);
+        var order = await SaleAsync(s, o => o.Price = 0m);
         Task IncreaseAsync(decimal amount) => s.Kit.WithDbAsync(async db =>
         {
             var row = await db.CustomerBalances.SingleOrDefaultAsync(b => b.WpfCustomerId == s.Customer);
@@ -603,7 +636,7 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         }
 
         // Geçerli asıl kayıtlı, yedek bağsız ve defteri boş: bağ paket içinde kurulur, tek −1 fire, (−1, 0, 1).
-        var linked = await BackupAsync(s, parent.Id);
+        var linked = await BackupAsync(s, parent.Id, o => o.Price = 750m);
         var recorded = await RecordedSaveAsync(s, Request(s, Line(linked, ReturnKind.Damaged, refund: false)));
         recorded.Result.StockSummary.Should().Be(new ReturnStockSummary(-1, 0, 1));
         recorded.Locks.Should().Equal(new[] { $"orderdeck:product-structure:{s.Kit.LicenseId:N}:{s.Product:N}" },
@@ -868,6 +901,7 @@ public sealed class ReturnServiceTests : IAsyncLifetime
         {
             ProductId = parent.ProductId, ProductVariantId = parent.ProductVariantId,
             ReturnBatchId = (Guid?)result.BatchId, SyncVersion = backup.SyncVersion + 1,
+            ReturnEligibleAmount = (decimal?)backup.Price,
         });
         (await s.Kit.MovementsAsync(backup.Id)).Should().ContainSingle().Which.Should().BeEquivalentTo(new
         {

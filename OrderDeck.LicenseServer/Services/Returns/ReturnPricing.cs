@@ -9,6 +9,10 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 /// </summary>
 public static class ReturnPricing
 {
+    /// <summary>G23’ü geçen satırın liste ve kayıttaki matrahı (20.12 sahip kararı).
+    /// Düzeltme varsa siparişin son fiyatı geçerlidir. İptal borcu zaten düşürmüştür.</summary>
+    public static decimal EligibleAmount(Order order) => order.CancelledAt is null ? order.Price : 0m;
+
     /// <summary>Satır tutarı ya da toplam <see cref="PaymentRequestRules.IsMoney"/> sınırının dışında.</summary>
     public const string CodeInvalidAmount = "invalid-amount";
 

@@ -6,7 +6,7 @@ namespace OrderDeck.LicenseServer.Services.Returns;
 
 /// <summary>
 /// <see cref="ReturnPricing.Calculate"/> girdisi: paketin bir satırı. <paramref name="EligibleAmount"/> siparişin
-/// kanıtlanmış ödemesinden gelen hak edilen tutardır (ödenmemiş satırda 0). <paramref name="RefundDamaged"/> yalnız
+/// güncel fiyatıdır (iptalli satırda 0 ₺). <paramref name="RefundDamaged"/> yalnız
 /// <see cref="ReturnKind.Damaged"/> satırın "Para iade edilsin mi?" yanıtıdır, diğer türlerde boştur.
 /// </summary>
 public sealed record PricedReturnLine(ReturnKind Kind, bool Cancelled, bool? RefundDamaged, decimal EligibleAmount);
@@ -39,8 +39,8 @@ public sealed record VariantOptionDto(Guid Id, string? Size, string? Color);
 
 /// <summary>
 /// İade edilebilir bir satır (<see cref="ReturnEligibility.Allows"/>). <paramref name="Version"/> siparişin
-/// <c>SyncVersion</c>'ıdır, kayıtta aynen geri gönderilir. <paramref name="EligibleAmount"/> G08 matrahıdır (kanıtlanmış
-/// ödeme; iptalli ve kanıtsız satırda 0). <paramref name="Cancelled"/> kargodan sonra iptal edilmiş satırdır: teslim
+/// <c>SyncVersion</c>'ıdır, kayıtta aynen geri gönderilir. <paramref name="EligibleAmount"/> güncel sipariş
+/// fiyatıdır (iptalli satırda 0 ₺). <paramref name="Cancelled"/> kargodan sonra iptal edilmiş satırdır: teslim
 /// alınır, alacak 0 ₺. <paramref name="Variants"/> boşsa yalnız değişim yapılamaz.
 /// </summary>
 public sealed record ReturnOrderDto(

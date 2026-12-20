@@ -65,6 +65,8 @@ Etiketsiz durumda okutma zorunlu değildir; işaretlemek yeterlidir.
 
 ### 3.3 Para
 
+> **20.12 sahip kararı** — G08’deki ödeme kanıtı kuralının ve ona dayanan eski açıklamaların yerini bu karar alır. G23’e uygun kargolanmış satırın iade matrahı, varsa düzeltme sonrası güncel sipariş fiyatıdır (`Order.Price`). İptalli satırda matrah 0 ₺’dir. Ödeme kaydı aranmaz. Liste ve kayıt aynı kuralı kullanır. Kayıtta sipariş kilit altında yeniden okunur, sürüm değişmişse 409 döner.
+
 Örnekte ürün 1000 ₺, kargo 150 ₺ (kargo ücreti lisansın kargo ayarından gelir, eleman değiştirebilir).
 
 **İade:**

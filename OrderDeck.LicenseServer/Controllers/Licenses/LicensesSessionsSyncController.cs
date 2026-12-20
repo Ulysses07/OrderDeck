@@ -437,7 +437,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         DateTimeOffset? PriceCorrectedAt = null,
         decimal? PaidPrice = null,
         Guid? ShipmentId = null,
-        bool CancelledBeforeShipment = false)
+        bool CancelledBeforeShipment = false,
+        bool CancelledAfterShipment = false)
     {
         /// <summary>Öğenin birim kuralına giren değerleri. Bütün alanlar taşınır; v1'in taşımadığı alanları (düzeltme
         /// damgası, ödenen fiyat, baskı grubu, kargo bağı, ebeveyn) birim kuralı <see cref="OrderPushFormat.V1"/>'de
@@ -710,8 +711,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         // siparişlerden ÖNCE yüklenir (sıra ve jeton gerekçesi ShipmentAmountDeriver'da).
         var modeOn = context.Mode == SalesSyncMode.On;
         // Yerel sıra yalnız aynı dosya ve kabul edilen iptal için, masaüstünün yetkili olduğu dönemde geçerli.
-        bool BeforeShipment(SyncOrderItem item, Order order) =>
-            v2 && (!modeOn || context.OpeningWindow) && item.CancelledBeforeShipment
+        bool LocalCancellation(SyncOrderItem item, Order order) =>
+            v2 && (!modeOn || context.OpeningWindow)
             && item.ShipmentId is { } file && order.ShipmentId == file
             && item.CancelledAt is not null && order.CancelledAt == item.CancelledAt;
         var shipments = modeOn
@@ -796,14 +797,22 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 };
                 var shipmentBefore = current.ShipmentId;
                 var wasTentative = current.IsTentativeBackup;
-                var wasCancelled = current.CancelledAt is not null;
+                var previousCancellation = current.CancelledAt;
                 var merge = OrderUnitMerge.Merge(current.ToServerRow(), PushOf(item), mergeContext);
                 current.ApplyUnits(merge.Merged);
                 if (wasTentative && !current.IsTentativeBackup) backupCandidates.Add(current);
                 merges[item.Id] = merge;
-                // Reddedilen ya da yok sayılan birim birleşik duruma girmez; yalnız kabul edilen bağ birimi kanıttır.
-                cancellations.Add(new(current, wasCancelled, shipmentBefore,
-                    merge.ChangedUnits.Contains(OrderUnit.Shipment), BeforeShipment(item, current)));
+                // İki eşitleme arasında geri alınıp yeniden iptal edilebilir. Masaüstü saniye
+                // çözünürlüğünde çalışır. Aynı saniyede ancak açık sevk sonrası işareti,
+                // önceki sevk öncesi iptalden farklı bir olayı kanıtlar.
+                var local = merge.CancelAccepted && LocalCancellation(item, current);
+                var afterShipment = local && item.CancelledAfterShipment && !item.CancelledBeforeShipment
+                    && current.StockCancellation == StockCancellation.BeforeShipment;
+                var sameCancellation = previousCancellation is { } previous
+                    && current.CancelledAt?.ToUnixTimeSeconds() == previous.ToUnixTimeSeconds()
+                    && !afterShipment;
+                cancellations.Add(new(current, sameCancellation, shipmentBefore,
+                    merge.ChangedUnits.Contains(OrderUnit.Shipment), local && item.CancelledBeforeShipment));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(
@@ -858,7 +867,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 order.ShipmentId = insert.Merged.ShipmentId;
                 merges[item.Id] = insert;
                 // v2 eklemesi kaynak kopyayı yazdı; v1 eklemesinde kaynak boş ve bağ bilinmiyor.
-                cancellations.Add(new(order, WasCancelled: false, CancelledBeforeShipment: BeforeShipment(item, order)));
+                cancellations.Add(new(order, WasCancelled: false,
+                    CancelledBeforeShipment: item.CancelledBeforeShipment && LocalCancellation(item, order)));
                 if (modeOn)
                 {
                     affectedShipments.AddRange(ShipmentAmountDeriver.AffectedBy(

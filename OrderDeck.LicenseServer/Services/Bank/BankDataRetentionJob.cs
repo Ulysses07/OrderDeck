@@ -6,7 +6,6 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
-using OrderDeck.LicenseServer.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Services.Observability;
 using OrderDeck.LicenseServer.Services.Privacy;
 
@@ -166,8 +165,7 @@ public sealed class BankDataRetentionJob
         var holdsLive = HoldsLiveBankPayment(_db);
         var decisionEvents = await DeleteInBatchesAsync(
             _db.BankDecisionEvents.Where(e => e.CreatedAt < eventCutoff).Where(Not(holdsLive)).OrderBy(e => e.Id),
-            e => e.LicenseId, "BankDecisionEvents", $"CreatedAt+{_opt.DecisionEventRetentionMonths}ay", ct,
-            PreserveCardEvidenceAsync);
+            e => e.LicenseId, "BankDecisionEvents", $"CreatedAt+{_opt.DecisionEventRetentionMonths}ay", ct);
         var decisionEventCustomers = await PurgeInBatchesAsync(
             _db.BankDecisionEvents.Where(e => e.CreatedAt < eventCutoff && e.WpfCustomerId != null).Where(holdsLive)
                 .OrderBy(e => e.Id),
@@ -202,29 +200,6 @@ public sealed class BankDataRetentionJob
             && (p.ApprovalSource == PaymentApprovalSource.BankHuman || p.ApprovalSource == PaymentApprovalSource.BankAuto)
             && ((e.Action == BankDecisionActions.SameAsBankPayment && p.Id == e.RelatedPaymentId)
                 || (e.Action == BankDecisionActions.Confirmed && p.Id == e.PaymentId)));
-
-    // Genişletmeden önce verilen kararın kişisel veri içermeyen kısmını, olayı silen aynı kayıtta koru.
-    private async Task PreserveCardEvidenceAsync(List<BankDecisionEvent> batch, CancellationToken ct)
-    {
-        var ids = batch.Where(e => e.Action == BankDecisionActions.ShipmentDecided && e.StepId != null)
-            .Select(e => e.StepId!.Value).Distinct().ToList();
-        if (ids.Count == 0) return;
-
-        var steps = await _db.PaymentShipmentSteps
-            .Where(s => ids.Contains(s.Id) && s.ReturnCardJson == null
-                        && s.State != PaymentShipmentStepState.Closed && s.State != PaymentShipmentStepState.Reverting)
-            .ToListAsync(ct);
-        if (steps.Count == 0) return;
-
-        // Silme sırası olay zamanı değildir. Aynı adımın halen saklanan en yeni seçimini kullan.
-        var events = await _db.BankDecisionEvents.AsNoTracking()
-            .Where(e => e.StepId != null && ids.Contains(e.StepId.Value) && e.Action == BankDecisionActions.ShipmentDecided)
-            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
-            .Select(e => new { e.LicenseId, e.PaymentId, e.StepId, e.DetailsJson }).ToListAsync(ct);
-        var byStep = events.ToLookup(e => (e.LicenseId, e.PaymentId, e.StepId), e => e.DetailsJson);
-        foreach (var step in steps)
-            step.ReturnCardJson = ShipmentCardEvidence.Read(null, byStep[(step.LicenseId, step.PaymentId, step.Id)])?.ToJson();
-    }
 
     private static Expression<Func<T, bool>> Not<T>(Expression<Func<T, bool>> predicate) =>
         Expression.Lambda<Func<T, bool>>(Expression.Not(predicate.Body), predicate.Parameters);
@@ -267,14 +242,13 @@ public sealed class BankDataRetentionJob
     /// <summary>Sıralı sorgunun seçtiği satırları <see cref="BatchSize"/>'lık partilerle siler; silinen satır sorgudan düşer,
     /// her parti baştan sorgulanır.</summary>
     private async Task<int> DeleteInBatchesAsync<T>(IQueryable<T> expired, Func<T, Guid> licenseOf, string target,
-        string criterion, CancellationToken ct, Func<List<T>, CancellationToken, Task>? beforeDelete = null) where T : class
+        string criterion, CancellationToken ct) where T : class
     {
         var total = 0;
         while (true)
         {
             var batch = await expired.Take(BatchSize).ToListAsync(ct);
             if (batch.Count == 0) return total;
-            if (beforeDelete is not null) await beforeDelete(batch, ct);
             _db.RemoveRange(batch);
             RecordPerLicense(batch.Select(licenseOf), target, DataDestruction.Actions.Deleted, criterion);
             await _db.SaveChangesAsync(ct);

@@ -7,7 +7,6 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.CustomerSync;
-using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -42,60 +41,6 @@ public sealed class PaymentExpectationReaderRelationalTests : IAsyncLifetime
     public Task DisposeAsync() => Task.CompletedTask;
 
     private static DateTimeOffset T(double hours) => S0.AddHours(hours);
-
-    [Fact]
-    public async Task Iade_GenisleyenKapsam_YeniUrunIcinEskiTahsisVeSonrakiHatirlatmaBirlikteOkunur()
-    {
-        var (license, customer, stream, file) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        var (original, expanded, reminder) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        var (first, second, rest) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        var orders = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
-        var scope = Seed.SessionScope(stream);
-        await using var db = NewSqlDb();
-        Seed.Tenant(db, license, Guid.NewGuid());
-        Seed.Customer(db, license, customer, null);
-        Seed.Stream(db, license, stream, S0);
-        foreach (var id in orders) Seed.Order(db, license, id, stream, customer, 100m);
-        Seed.Lease(db, license, original, scope, T(1), orders[..3], 100m, [customer]);
-        Seed.Lease(db, license, expanded, scope, T(3), orders, 100m, [customer]);
-        Seed.Lease(db, license, reminder, scope, T(6), orders, 100m, [customer]);
-        Seed.ApprovedPayment(db, license, first, customer, 380m, T(2));
-        Seed.ApprovedPayment(db, license, second, customer, 40m, T(4));
-        Seed.ApprovedPayment(db, license, rest, customer, 60m, T(7));
-        Seed.Allocation(db, license, first, original, 380m, T(2));
-        Seed.Allocation(db, license, second, expanded, 40m, T(4));
-        Seed.Allocation(db, license, rest, reminder, 60m, T(7));
-        db.Shipments.Add(new Shipment
-        {
-            Id = file, LicenseId = license, CustomerId = customer.ToString("N"), Status = ShipmentStatus.Shipped,
-            CumulativeAmount = 400m, CreatedAt = T(5), ShippedAt = T(8), UpdatedAt = T(8),
-        });
-        var step = new PaymentShipmentStep
-        {
-            Id = Guid.NewGuid(), PaymentId = second, LicenseId = license, CustomerKey = customer.ToString("N"),
-            State = PaymentShipmentStepState.Bound, CreatedAt = T(4), StateChangedAt = T(5),
-        };
-        foreach (var order in db.Orders.Local)
-        {
-            order.ShipmentId = file;
-            order.ShipmentSetAt = T(5);
-            step.Orders.Add(new PaymentShipmentStepOrder
-            {
-                OrderId = order.Id, LicenseId = license, RecordId = expanded, PriceAtApproval = 100m,
-                BoundShipmentId = file, BoundSetAt = T(5),
-            });
-        }
-        db.PaymentShipmentSteps.Add(step);
-        await db.SaveChangesAsync();
-        db.ChangeTracker.Clear();
-
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        var last = orders[^1];
-        var added = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == last);
-        var evidence = new ReturnPaymentEvidence(db, new CustomerIdResolver(db));
-        var paid = await evidence.ReadAsync(license, [added], default, hold: true);
-        paid[last].EligibleAmount.Should().Be(100m);
-    }
 
     /// <summary>
     /// S3d geri alınınca önceki imaj (S3a) S3d'nin kart seçimiyle yazdığı boş <c>RecordId</c>'li adım siparişini düşmeden

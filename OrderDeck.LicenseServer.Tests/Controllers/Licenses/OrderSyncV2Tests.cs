@@ -400,7 +400,9 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         decimal? PaidPrice = null,
         Guid? ShipmentId = null,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-        bool CancelledBeforeShipment = false);
+        bool CancelledBeforeShipment = false,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        bool CancelledAfterShipment = false);
 
     internal sealed record V2Result(
         Guid Id,

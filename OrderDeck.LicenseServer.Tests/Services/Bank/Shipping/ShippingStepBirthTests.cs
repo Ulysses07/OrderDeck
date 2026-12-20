@@ -13,9 +13,6 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
-using OrderDeck.LicenseServer.Services.Bank.Shipping;
-using OrderDeck.LicenseServer.Services.CustomerSync;
-using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Controllers.Panel;
@@ -186,36 +183,6 @@ public sealed class ShippingStepBirthTests : IClassFixture<BankTransfersApiFacto
         (details.Reason, details.Difference, confirmed.OrderSetReliable)
             .Should().Be(((string?)null, (decimal?)null, (bool?)true));
         details.Shrunk.Should().Equal(new Shrink(record, 100m, 1));
-
-        // Onayın dondurduğu satırı gerçek koşucuyla bağla. İade, güncel ayardaki
-        // 150 ₺ yerine talebin 80 ₺ ücretini ayırıp kalan ürünü tam ödenmiş bulmalı.
-        await WithDbAsync(async db =>
-        {
-            (await db.Licenses.SingleAsync(l => l.Id == license)).SalesSyncMode = SalesSyncMode.On;
-            var session = await db.StreamSessions.SingleAsync(s => s.Id == stream);
-            session.EndedAt = now.AddHours(-2);
-            session.ReleasedAt = now;
-            var remaining = await db.Orders.SingleAsync(o => o.Id == kept);
-            remaining.SessionReleasedAt = now;
-            remaining.OriginReplicaId = Guid.NewGuid();
-            await db.SaveChangesAsync();
-        });
-        using var scope = _factory.Services.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<PaymentShipmentStepRunner>().RunAsync(step.Id, default);
-        await WithDbAsync(async db =>
-        {
-            var order = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == kept);
-            order.ShipmentId.Should().NotBeNull();
-            var evidence = new ReturnPaymentEvidence(db, new CustomerIdResolver(db));
-            (await evidence.ReadAsync(license, [order], default))[kept].EligibleAmount.Should().Be(100m);
-
-            // Sonradan geri alınan iptal de bankanın dondurduğu kümeyi büyütmez.
-            var restored = await db.Orders.SingleAsync(o => o.Id == cancelled);
-            restored.CancelledAt = null;
-            restored.CancelSetAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync();
-            (await evidence.ReadAsync(license, [order], default))[kept].EligibleAmount.Should().Be(100m);
-        });
     }
 
     /// <summary>

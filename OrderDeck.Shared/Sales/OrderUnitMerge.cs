@@ -145,6 +145,7 @@ public static class OrderUnitMerge
         // İptal {CancelledAt, CancelReason}. İade ve K5 reddeder; K6 iptale dokunmaz (§7.2).
         var cancelDiffers = !SameSecond(p.CancelledAt, s.CancelledAt)
                             || !string.Equals(p.CancelReason, s.CancelReason, StringComparison.Ordinal);
+        var cancelAccepted = false;
         if (returned)
         {
             if (cancelDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonOrderReturned));
@@ -154,7 +155,10 @@ public static class OrderUnitMerge
             if (cancelDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonSessionReleased));
         }
         else if (Writable(server.CancelSetAt))
+        {
+            cancelAccepted = true;
             merged = merged with { CancelledAt = p.CancelledAt, CancelReason = p.CancelReason };
+        }
         else if (cancelDiffers)
             ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonUnitStamped));
 
@@ -227,7 +231,7 @@ public static class OrderUnitMerge
         if (v2 && s.ParentOrderId is null)
             merged = merged with { ParentOrderId = p.ParentOrderId };
 
-        return new OrderMergeResult(merged, ChangedUnits(s, merged), ignored);
+        return new OrderMergeResult(merged, ChangedUnits(s, merged), ignored) { CancelAccepted = cancelAccepted };
     }
 
     /// <summary>
@@ -418,6 +422,9 @@ public sealed record OrderMergeResult(
     IReadOnlyList<OrderUnit> ChangedUnits,
     IReadOnlyList<IgnoredOrderUnit> Ignored)
 {
+    /// <summary>İptal birimi yazılabildi. Aynı saniyedeki yeniden iptalde değer değişmese de doğrudur.</summary>
+    public bool CancelAccepted { get; init; }
+
     public OrderMergeStatus Status => Ignored.Count == 0 ? OrderMergeStatus.Applied
         : Ignored.Any(i => i.Rejected) ? OrderMergeStatus.Rejected
         : OrderMergeStatus.Ignored;

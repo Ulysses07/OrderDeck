@@ -71,7 +71,6 @@ public sealed class ReturnService
 
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _customers;
-    private readonly ReturnPaymentEvidence _evidence;
     private readonly ReturnBalanceWriter _balance;
     private readonly PendingExchangeService _exchanges;
     private readonly StockLedgerWriter _ledger;
@@ -79,14 +78,12 @@ public sealed class ReturnService
     public ReturnService(
         LicenseDbContext db,
         CustomerIdResolver customers,
-        ReturnPaymentEvidence evidence,
         ReturnBalanceWriter balance,
         PendingExchangeService exchanges,
         StockLedgerWriter ledger)
     {
         _db = db;
         _customers = customers;
-        _evidence = evidence;
         _balance = balance;
         _exchanges = exchanges;
         _ledger = ledger;
@@ -160,10 +157,10 @@ public sealed class ReturnService
     }
 
     private sealed record Staged(ReturnResultDto Result, ReturnBatch Batch, List<Order> Rows,
-        IReadOnlyDictionary<Guid, ReturnPayment> Payments, ReturnBalanceWriter.Card Card);
+        ReturnBalanceWriter.Card Card);
 
-    // Müşteri birleştirme ve banka geri alımı sipariş sürümünü artırmadan da
-    // gerçekleşebilir. Kendi yazımlarımızdan sonra son doğrulamayı kilitli yap.
+    // Müşteri birleşmesi sürümü artırmayabilir. Yazımdan sonra satır kilitleri
+    // bizdeyken müşteriyi ve hesapta kullanılan fiyatı son kez doğrula.
     private async Task VerifyAsync(Staged staged, CancellationToken ct)
     {
         var batch = staged.Batch;
@@ -174,13 +171,11 @@ public sealed class ReturnService
             throw new DbUpdateConcurrencyException();
 
         var ids = staged.Rows.Select(o => o.Id).ToList();
-        var owners = await _db.Orders.AsNoTracking().Where(o => o.LicenseId == license && ids.Contains(o.Id))
-            .ToDictionaryAsync(o => o.Id, o => o.CustomerId, ct);
-        if (staged.Rows.Any(o => owners.GetValueOrDefault(o.Id) != o.CustomerId))
-            throw new DbUpdateConcurrencyException();
-
-        var payments = await _evidence.ReadAsync(license, staged.Rows, ct, hold: true);
-        if (staged.Rows.Any(o => payments[o.Id] != staged.Payments[o.Id]))
+        var saved = await _db.Orders.AsNoTracking().Where(o => o.LicenseId == license && ids.Contains(o.Id))
+            .Select(o => new { o.Id, o.CustomerId, o.Price })
+            .ToDictionaryAsync(o => o.Id, ct);
+        if (staged.Rows.Any(o => !saved.TryGetValue(o.Id, out var row)
+                || row.CustomerId != o.CustomerId || row.Price != o.Price))
             throw new DbUpdateConcurrencyException();
 
         await _balance.VerifyAsync(batch, staged.Card, ct);
@@ -274,16 +269,15 @@ public sealed class ReturnService
             ledgerBatch = await _ledger.PrepareAsync(licenseId, rows.Select(o => o.Id), rows.Select(o => o.ProductId), ct);
         }
 
-        // 5. Kilitler altında: ayar sürümü, değişim hedefleri ve ödeme kanıtı (G08).
+        // 5. Kilitler altında: ayar sürümü, değişim hedefleri ve siparişin güncel fiyatı (G08).
         var settings = await LicenseShippingSettingsStore.ReadAsync(_db, licenseId, ct);
         if (settings.Version != request.SettingsVersion)
             throw new ReturnConflictException(CodeStale, "Kargo ayarı bu arada değişti; listeyi yenileyin.");
 
         var targets = await TargetsAsync(licenseId, lines, orders, ct);
-        var payments = await _evidence.ReadAsync(licenseId, rows, ct);
         var priced = lines
             .Select(l => new PricedReturnLine(
-                l.Kind, orders[l.OrderId].CancelledAt is not null, l.RefundDamaged, payments[l.OrderId].EligibleAmount))
+                l.Kind, orders[l.OrderId].CancelledAt is not null, l.RefundDamaged, ReturnPricing.EligibleAmount(orders[l.OrderId])))
             .ToList();
         var totals = ReturnPricing.Calculate(priced, request.OurFault!.Value, request.ShippingFee);
 
@@ -311,7 +305,7 @@ public sealed class ReturnService
             order.ReturnBatchId = batch.Id;
             order.ReturnedAs = line.Kind;
             order.RefundDamaged = line.RefundDamaged;
-            order.ReturnEligibleAmount = payments[line.OrderId].EligibleAmount;
+            order.ReturnEligibleAmount = ReturnPricing.EligibleAmount(order);
             order.SyncVersion++;
             order.UpdatedAt = now;
         }
@@ -362,7 +356,7 @@ public sealed class ReturnService
 
         var result = new ReturnResultDto(
             batch.Id, totals, summary, SortedNotes(notes), batch.MessageText, batch.MessageStatus?.ToString());
-        return new Staged(result, batch, rows, payments, card);
+        return new Staged(result, batch, rows, card);
     }
 
     /// <summary>

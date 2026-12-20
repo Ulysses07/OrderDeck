@@ -162,7 +162,7 @@ public sealed class Order
     /// <summary>Hasarlı satırın "Para iade edilsin mi?" yanıtı; diğer türlerde boş.</summary>
     public bool? RefundDamaged { get; set; }
 
-    /// <summary>Kayıt anında satırın alacağa katılabilen kanıtlı tutarı (G08); ödenmemiş ya da iptalli satırda 0.</summary>
+    /// <summary>Kayıt anındaki sipariş fiyatı (G08). İptalli satırda 0 ₺.</summary>
     public decimal? ReturnEligibleAmount { get; set; }
 }
 

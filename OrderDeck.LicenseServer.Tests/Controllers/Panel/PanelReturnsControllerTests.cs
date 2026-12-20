@@ -324,6 +324,68 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         }
     }
 
+    [Theory]
+    [InlineData(1200, false)]
+    [InlineData(800, true)]
+    public async Task OdemeKaydiOlmadan_SonFiyatlaListeVeKayit_AyniMatrah(int correctedPrice, bool ourFault)
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        license.StockCancellationEnabledAt = now;
+        var customer = Projection(license.Id, Guid.NewGuid().ToString("N"));
+        var shipment = NewShipment(license.Id, customer, ShipmentStatus.Shipped, now);
+        var normal = Sale(license.Id, customer, shipment, now, price: 500m);
+        var corrected = Sale(license.Id, customer, shipment, now);
+        var cancelled = Sale(license.Id, customer, shipment, now);
+        cancelled.CancelledAt = now.AddMinutes(1);
+        cancelled.StockCancellation = StockCancellation.AfterShipment;
+        await ChangeAsync(db =>
+        {
+            db.Licenses.Add(license);
+            db.WpfCustomerProjections.Add(customer);
+            db.Shipments.Add(shipment);
+            db.Orders.AddRange(normal, corrected, cancelled);
+        });
+
+        object Body(ReturnOptions options) => new
+        {
+            batchId = Guid.NewGuid(), customerId = customer.Id, ourFault,
+            shippingFee = ourFault ? (decimal?)null : 150m, options.SettingsVersion,
+            lines = options.Orders.Select(o => new { o.OrderId, o.Version, kind = "Refund" }),
+        };
+
+        var old = await OptionsAsync(owner, customer.Id);
+        old.Orders.Should().HaveCount(3);
+        await ChangeAsync(db =>
+        {
+            var sale = db.Orders.Single(o => o.Id == corrected.Id);
+            sale.PaidPrice = sale.Price;
+            sale.Price = correctedPrice;
+            sale.PriceCorrectedAt = now.AddMinutes(2);
+            sale.SyncVersion++;
+        });
+        using var stale = await owner.PostAsJsonAsync("/api/panel/returns", Body(old));
+        stale.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await stale.Content.ReadFromJsonAsync<ProblemDetails>())!.Title.Should().Be("return-stale");
+
+        var listed = await OptionsAsync(owner, customer.Id);
+        var amounts = listed.Orders.ToDictionary(o => o.OrderId, o => o.EligibleAmount);
+        amounts[normal.Id].Should().Be(500m);
+        amounts[cancelled.Id].Should().Be(0m);
+        amounts[corrected.Id].Should().Be(correctedPrice);
+        using var saved = await owner.PostAsJsonAsync("/api/panel/returns", Body(listed));
+        saved.StatusCode.Should().Be(HttpStatusCode.OK, await saved.Content.ReadAsStringAsync());
+        var totals = (await saved.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("totals");
+        totals.GetProperty("original").GetDecimal().Should().Be(amounts.Values.Sum());
+        totals.GetProperty("credit").GetDecimal().Should().Be(500m + correctedPrice - (ourFault ? 0m : 150m));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var rows = await db.Orders.Where(o => o.LicenseId == license.Id).ToListAsync();
+        rows.Should().HaveCount(3);
+        foreach (var row in rows) row.ReturnEligibleAmount.Should().Be(amounts[row.Id]);
+    }
+
     [Fact]
     public async Task Kopya_SatirKalmayincaDa_AsilKimlik()
     {
@@ -558,6 +620,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         var at = now.AddDays(-5);
         var parentId = Guid.NewGuid();
         var backup = Backup(license.Id, a, shipped, session, parentId, at);
+        backup.Price = 750m; // Yedek yalnız ürün bağını asıldan alır.
         var control = Sale(license.Id, a, shipped, at, m);
 
         var inOtherSession = Parent(license.Id, first, otherSession, m, at);

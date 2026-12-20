@@ -47,15 +47,13 @@ public sealed class ReturnQueries
 
     private readonly LicenseDbContext _db;
     private readonly CustomerIdResolver _resolver;
-    private readonly ReturnPaymentEvidence _evidence;
     private readonly IBroadcastMediaStorage _storage;
 
     public ReturnQueries(
-        LicenseDbContext db, CustomerIdResolver resolver, ReturnPaymentEvidence evidence, IBroadcastMediaStorage storage)
+        LicenseDbContext db, CustomerIdResolver resolver, IBroadcastMediaStorage storage)
     {
         _db = db;
         _resolver = resolver;
-        _evidence = evidence;
         _storage = storage;
     }
 
@@ -130,7 +128,7 @@ public sealed class ReturnQueries
     /// (birleşmiş kopyanın kimliği de gelebilir); asıl kaydın ve gerçek kopyalarının bu lisanstaki siparişleri taranır,
     /// aynı kişi grubundaki (<c>GroupId</c>) ayrı müşteriler taranmaz. Her satıra kayıtla aynı kural uygulanır
     /// (<see cref="ReturnEligibility.Allows"/>); aslı doğrulanmamış kesin yedek (<see cref="ReturnEligibility.RequiresBackupProduct"/>)
-    /// listelenmez, doğrulanan yedek asılın ürünüyle gösterilir. Matrah G08'in kanıtıdır (<see cref="ReturnPaymentEvidence"/>).
+    /// listelenmez, doğrulanan yedek asılın ürünüyle gösterilir. Matrahı <see cref="ReturnPricing.EligibleAmount"/> belirler.
     ///
     /// <para>Salt okuma: siparişe, sürüme, deftere ve yedek bağına yazmaz. Kayıt (G28) aynı koşulları S10 kilidi altında
     /// yeniden doğrular.</para>
@@ -178,14 +176,13 @@ public sealed class ReturnQueries
             : new CatalogLink(o.ProductId, o.ProductVariantId));
         var catalog = await CatalogAsync(
             licenseId, links.Values.Select(l => l.ProductId).OfType<Guid>().Distinct().ToList(), ct);
-        var payments = await _evidence.ReadAsync(licenseId, listed, ct);
 
         var orders = listed
             .Select(o => (Order: o, Shipment: shipments[o.ShipmentId!.Value]))
             .OrderByDescending(x => x.Shipment.ShippedAt)
             .ThenByDescending(x => x.Order.AddedAt)
             .ThenBy(x => x.Order.Id)
-            .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog, payments[x.Order.Id]))
+            .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog))
             .ToArray();
         return new ReturnOptionsDto(settings.Fee, settings.Version, orders, canonical);
     }
@@ -358,7 +355,7 @@ public sealed class ReturnQueries
     /// otomatik varyantınınkidir (S07/S08), ürün geneli satır o varyanta bağlanmaz.
     /// </summary>
     private static ReturnOrderDto ToDto(
-        Order order, Shipment shipment, CatalogLink link, CatalogView catalog, ReturnPayment payment)
+        Order order, Shipment shipment, CatalogLink link, CatalogView catalog)
     {
         string? photo = null, size = null, color = null, barcode = null;
         VariantOptionDto[] options = [];
@@ -396,7 +393,7 @@ public sealed class ReturnQueries
 
         return new ReturnOrderDto(
             order.Id, order.SyncVersion, order.Code, order.Price, shipment.ShippedAt, photo, size, color, barcode,
-            order.CancelledAt is not null, payment.EligibleAmount, options);
+            order.CancelledAt is not null, ReturnPricing.EligibleAmount(order), options);
     }
 
     /// <summary>

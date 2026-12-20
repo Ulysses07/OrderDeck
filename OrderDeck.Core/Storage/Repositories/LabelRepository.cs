@@ -534,8 +534,11 @@ public sealed class LabelRepository
                          IsTentativeBackup, ProductId, ProductVariantId, ParentLabelId, ShipmentId,
                          PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision,
                          l.CancelledAt IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM Shipment s WHERE s.Id = l.ShipmentId
+                               AND (" + CancelledBeforeShipmentSql + @")) AS CancelledBeforeShipment,
+                         l.CancelledAt IS NOT NULL AND EXISTS (
                              SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
-                               AND Value = l.ShipmentId || ':before') AS CancelledBeforeShipment
+                               AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment
                   FROM Label l
                   WHERE SyncedAt IS NULL
                     AND NOT EXISTS (
@@ -554,7 +557,7 @@ public sealed class LabelRepository
                 IsTentativeBackup: r.IsTentativeBackup != 0,
                 r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
                 r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision,
-                r.CancelledBeforeShipment != 0))
+                r.CancelledBeforeShipment != 0, r.CancelledAfterShipment != 0))
             .ToList();
     }
 
@@ -1200,6 +1203,7 @@ public sealed class LabelRepository
         public long? ServerVersion { get; init; }
         public long Revision { get; init; }
         public long CancelledBeforeShipment { get; init; }
+        public long CancelledAfterShipment { get; init; }
     }
 
     private sealed class PrintedRow : Row
@@ -1295,7 +1299,8 @@ public sealed record PrintedTotal(decimal Total, IReadOnlyList<string> LabelIds)
 /// (TEXT kimlikler, unix saniye); tel biçimine çeviri gönderim servisinde.</summary>
 /// <param name="ServerVersion">Son <c>applied</c> onayında sunucunun bildirdiği sürüm; hiç onaylanmadıysa boş.</param>
 /// <param name="Revision">F05: onay yalnız bu değer değişmemişse yazar.</param>
-/// <param name="CancelledBeforeShipment">Aynı kargo bağı için iptal sırasında kaydedilen sevk öncesi kanıtı.</param>
+/// <param name="CancelledBeforeShipment">Aynı dosyada sevkten önce iptal kanıtı. Eski kuyrukta kesin zaman sırası da geçerlidir.</param>
+/// <param name="CancelledAfterShipment">Yalnız aynı dosyanın açık sevk sonrası işareti. İşaretsiz tekrar kanıt sayılmaz.</param>
 public sealed record LabelPushRow(
     string Id,
     string SessionId,
@@ -1323,7 +1328,8 @@ public sealed record LabelPushRow(
     decimal? PaidPrice,
     long? ServerVersion,
     long Revision,
-    bool CancelledBeforeShipment = false);
+    bool CancelledBeforeShipment = false,
+    bool CancelledAfterShipment = false);
 
 /// <summary>Bir gönderim onayı (<see cref="LabelRepository.MarkSyncedBatch"/>).</summary>
 /// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05).</param>

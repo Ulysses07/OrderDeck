@@ -34,6 +34,12 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
     public OrderSyncShipmentRuleTests(OrderReturnsConfiguredApiFactory factory) => _factory = factory;
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task IkiEsitlemeArasinda_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
+        StockCancellationRelationalTests.YenidenIptalAsync(_factory, sameSecond);
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]
@@ -76,6 +82,42 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
         var saved = await OrderAsync(order.Id);
         saved.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
         saved.OriginReplicaId.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task IptalTekrari_SaniyeAltiFarkVeBayatIsaretKarariDegistirmez(bool stale, bool changedTime)
+    {
+        var (client, licenseId) = await SetupAsync();
+        var shipped = await SeedShipmentAsync(licenseId, ShipmentStatus.Shipped, 100m, derived: false);
+        var at = AddedAt.AddMinutes(5);
+        var order = await SeedOrderAsync(licenseId, o =>
+        {
+            o.ShipmentId = shipped.Id;
+            o.CancelledAt = o.CancelSetAt = at.AddMilliseconds(250);
+            o.CancelReason = "customer";
+            o.StockCancellation = StockCancellation.BeforeShipment;
+            o.SyncVersion = 2;
+        });
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.Licenses.SingleAsync(l => l.Id == licenseId)).StockCancellationEnabledAt = AddedAt;
+        await db.SaveChangesAsync();
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(SalesCommandTestKit.WpfUserAgent);
+
+        var item = ItemOf(order) with
+        {
+            BaseVersion = stale ? 1 : 2, CancelledAt = changedTime ? at.AddSeconds(1) : at,
+            CancelledAfterShipment = stale,
+        };
+        using var response = await client.PostAsJsonAsync(Url(licenseId),
+            new { orders = new[] { item }, catalogAware = true, format = 2, replicaId = Guid.NewGuid(), protocol = 2, seenMode = 0 });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var saved = await OrderAsync(order.Id);
+        saved.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        saved.CancelledAt.Should().Be(stale ? order.CancelledAt : at);
     }
 
     [Fact]

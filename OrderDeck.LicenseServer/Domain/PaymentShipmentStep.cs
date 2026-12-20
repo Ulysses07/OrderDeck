@@ -110,9 +110,6 @@ public sealed class PaymentShipmentStep
     /// <summary>Son karar isteğinin kimliği: yinelenen istek aynı sonucu alır.</summary>
     public Guid? LastRequestId { get; set; }
 
-    /// <summary>Karar olayından uzun yaşayan iade kanıtı. Yalnız kart ücreti, sipariş kimlikleri ve borca katılım.</summary>
-    public string? ReturnCardJson { get; set; }
-
     public int Attempts { get; set; }
     public DateTimeOffset? NextAttemptAt { get; set; }
 

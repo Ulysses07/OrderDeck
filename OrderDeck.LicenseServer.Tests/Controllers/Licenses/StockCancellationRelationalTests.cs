@@ -51,6 +51,65 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
 
     public Task DisposeAsync() => _factory.DisposeAsync().AsTask();
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task IkiEsitlemeArasinda_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
+        YenidenIptalAsync(_factory, sameSecond);
+
+    internal static async Task YenidenIptalAsync(ApiFactory factory, bool sameSecond)
+    {
+        var kit = await Kit.CreateAsync(factory, SalesSyncMode.Off);
+        await EnableAsync(kit);
+        var product = await SeedStockAsync(kit, 5);
+        var replica = Guid.NewGuid();
+        var sale = Sold(product);
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, sale.Price,
+            derived: false, createdAt: SoldAt);
+        sale = sale with { ShipmentId = file.Id };
+        await PushV2Async(kit, replica, sale);
+        var first = sale with { CancelledAt = CancelledAt, CancelReason = "customer" };
+        await PushV2Async(kit, replica, first);
+        (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await BalanceAsync(kit, product)).Should().Be(5);
+
+        using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+        {
+            shipments = new[]
+            {
+                new
+                {
+                    file.Id, sale.CustomerId, status = "shipped", cumulativeAmount = sale.Price,
+                    createdAt = SoldAt, heldAt = SoldAt, shippedAt = CancelledAt,
+                },
+            },
+            replicaId = replica, protocol = 2, seenMode = 0,
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var shipped = await kit.ShipmentAsync(file.Id);
+        shipped.Status.Should().Be(ShipmentStatus.Shipped);
+        await PushV2Async(kit, replica, first);
+        (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment,
+            "aynı iptalin işaretsiz tekrarı ilk kararı korur");
+        (await BalanceAsync(kit, product)).Should().Be(5);
+
+        // Geri alma sunucuya ayrı ulaşmadı. Yalnız ikinci iptal geliyor.
+        var last = first with
+        {
+            CancelledAt = sameSecond ? CancelledAt : CancelledAt.AddSeconds(1),
+            CancelledAfterShipment = sameSecond,
+        };
+        await PushV2Async(kit, replica, last);
+        await PushV2Async(kit, replica, last);
+        var saved = await kit.OrderAsync(sale.Id);
+        saved.CancelledAt.Should().Be(last.CancelledAt);
+        saved.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        ReturnEligibility.Allows(saved, shipped).Should().BeTrue();
+        (await BalanceAsync(kit, product)).Should().Be(4);
+        (await kit.MovementsAsync(sale.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn), (-1, StockMovementReason.Sale));
+    }
+
     [Fact]
     public Task IlkShipped_SevkOncesiKanitliIptal() => IlkShippedAsync(_factory, true);
 

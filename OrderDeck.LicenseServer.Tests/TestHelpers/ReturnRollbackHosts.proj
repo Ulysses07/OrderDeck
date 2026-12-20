@@ -1,7 +1,6 @@
 <!-- dotnet build OrderDeck.LicenseServer.Tests/TestHelpers/ReturnRollbackHosts.proj -m:1
-     G38 provasının geri dönüş hedefi X: iade kuralını tanımayan, bölüm yetkilerini uygulayan sunucu. PM kararı: yayın
-     dışı satış önce yayımlandığı için X onun sürümüdür. yds 6d770fab ile master'a squash olarak girdi (#593); sunucu
-     ağacı yds dal ucu 28d867e8 ile aynı, dal silinince kaybolmasın diye birleşmiş master commit'ine sabitlendi.
+     G38 provasının geri dönüş hedefi X: iade kuralını tanımayan, bölüm yetkilerini uygulayan sunucu.
+     X, yayın dışı satışın birleşmesinden (#593) sonraki sunucu düzeltmelerini de içeren iade öncesi master sürümüdür.
      A (ilk iade sunucusu) güncel ağaçtır ve süreç içinde koşar; burada derlenmez. Aşağıdaki Sha tek kaynaktır;
      ReturnRollbackRelationalTests bu dosyadan okur. Prova, derlenmiş sunucu DLL'inin ürün sürümündeki commit Sha'yla
      aynı değilse (Sha değişti, derleme yinelenmedi) ya da X'in imaj yolları prodda koşan origin/master'ınkilerle aynı
@@ -14,7 +13,7 @@
     <Files>Directory.Build.targets Directory.Packages.props global.json OrderDeck.LicenseServer OrderDeck.PdfParsing OrderDeck.Shared OrderDeck.Tests/Sales/Rules $(Tests)/$(Tests).csproj</Files>
   </PropertyGroup>
   <ItemGroup>
-    <Version Include="X" Sha="6d770fabde4cb260f3100a7ef6c68d23831e1f23" />
+    <Version Include="X" Sha="256c984b83b1b387a2a85bf84848ddb8801c0351" />
     <Helper Include="ApiFactory;RelationalApiFactory;TestEmailSender;RecordingNotificationSender;RecordingSmsSender;FakeTenantSmsSender;FakeBroadcastMediaStorage" />
   </ItemGroup>
 
