@@ -1,6 +1,7 @@
 using System.Linq;
 using FluentAssertions;
 using OrderDeck.App.ViewModels;
+using OrderDeck.Core.Chat;
 using Xunit;
 
 namespace OrderDeck.Tests.App;
@@ -161,5 +162,77 @@ public class MainShellViewModelBackupTests
         backups.Should().HaveCount(1);
         backups[0].Username.Should().Be("@yedek");
         backups[0].IsTentativeBackup.Should().BeTrue();
+    }
+
+    private static ChatMessageViewModel Chat(string platform, string username, string? displayName) => new(
+        new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, username, displayName, null,
+            $"ben de {Guid.NewGuid():N}", 1000, Array.Empty<string>()), isSenderBlacklisted: false);
+
+    private static ChatMessageViewModel NamelessChat(string platform, string username) => Chat(platform, username, null);
+
+    /// <summary><see cref="MainShellTestHarness.EnqueueLabel"/>'in verilen sohbet satırıyla hâli: çekmece servisi
+    /// verilmemiş harness'te ekleme baştan sona senkron koşar, köprü güvenlidir.</summary>
+    private static void Enqueue(MainShellViewModel vm, ChatMessageViewModel chat)
+    {
+        vm.ActivePriceText = "199";
+        vm.AddChatToQueueAsync(chat).GetAwaiter().GetResult();
+    }
+
+    [Fact]
+    public void Backup_mode_banner_names_a_youtube_label_by_its_handle_not_the_channel_id()
+    {
+        using var h = MainShellTestHarness.Build();
+        var channelId = "UC" + new string('x', 18) + "Zq_7";
+        Enqueue(h.Vm, Chat("youtube", channelId, "@ornekkanal"));
+        var label = h.Vm.PrintQueue[0];
+
+        h.Vm.BeginAddBackupCommand.Execute(label);
+
+        h.Vm.BackupModeBanner.Should().Contain("'@ornekkanal'").And.NotContain(channelId);
+    }
+
+    [Fact]
+    public void Backup_mode_banner_still_names_a_label_on_another_platform_by_its_raw_username()
+    {
+        // Öbür platformlar değişmez: görünen ad kullanıcı adından farklı olsa da şerit eskisi gibi kullanıcı adını yazar.
+        using var h = MainShellTestHarness.Build();
+        Enqueue(h.Vm, Chat("instagram", "ornek.hesap", "Görünen Ad"));
+        var label = h.Vm.PrintQueue[0];
+
+        h.Vm.BeginAddBackupCommand.Execute(label);
+
+        h.Vm.BackupModeBanner.Should().Be("Yedek modu: 'ornek.hesap' etiketi için chat'ten birini seç (ESC iptal)");
+    }
+
+    [Fact]
+    public void Backup_of_a_nameless_youtube_sender_never_stores_the_channel_id_as_display_name()
+    {
+        // Görünen ad yedeğin etiketine VERİ olarak yazılır. Kanal kimliği oraya kopyalansaydı
+        // gösterim kuralı onu gerçek ad sanıp kuyruğa ve kâğıda basardı.
+        using var h = MainShellTestHarness.Build();
+        MainShellTestHarness.EnqueueLabel(h.Vm, "@buyer", 199m);
+        h.Vm.BeginAddBackupCommand.Execute(h.Vm.PrintQueue[0]);
+        var channelId = "UC" + new string('x', 18) + "Zq_7";
+
+        h.Vm.TryAssignChatAsBackup(NamelessChat("youtube", channelId)).Should().BeTrue();
+
+        var backup = h.Vm.PrintQueue.Single(l => l.Label.IsTentativeBackup);
+        backup.Label.Username.Should().Be(channelId, "kimlik değişmez");
+        backup.Label.DisplayName.Should().BeNullOrEmpty();
+        backup.Display.Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Backup_of_a_nameless_sender_on_another_platform_still_copies_the_username()
+    {
+        using var h = MainShellTestHarness.Build();
+        MainShellTestHarness.EnqueueLabel(h.Vm, "@buyer", 199m);
+        h.Vm.BeginAddBackupCommand.Execute(h.Vm.PrintQueue[0]);
+
+        h.Vm.TryAssignChatAsBackup(NamelessChat("tiktok", "yedek.hesap")).Should().BeTrue();
+
+        var backup = h.Vm.PrintQueue.Single(l => l.Label.IsTentativeBackup);
+        backup.Label.DisplayName.Should().Be("yedek.hesap");
+        backup.Display.Should().Be("yedek.hesap");
     }
 }

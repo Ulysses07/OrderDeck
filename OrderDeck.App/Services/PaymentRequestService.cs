@@ -322,7 +322,7 @@ public sealed class PaymentRequestService
             ComputeShipping(customer, productTotal, _shipping.Current().Settings);
 
         var ctx = new PaymentContext(
-            DisplayName: customer.DisplayName ?? customer.Username,
+            DisplayName: MessageNameOf(customer),
             TotalAmount: totalAmount,
             StreamDate: streamDate,
             Iban: settings.Payment.Iban,
@@ -866,7 +866,7 @@ public sealed class PaymentRequestService
         PaymentRequestOutcome Done(PaymentRequestResult result) => new(result, null, ownerId, demoted);
 
         var ctx = new PaymentContext(
-            DisplayName: customer.DisplayName ?? customer.Username,
+            DisplayName: MessageNameOf(customer),
             TotalAmount: totalAmount,
             StreamDate: streamDate,
             Iban: settings.Payment.Iban,
@@ -2180,6 +2180,13 @@ public sealed class PaymentRequestService
     public PaymentRequestResult OpenShippingWonWhatsApp(Customer customer, decimal cumulativeAmount) =>
         OpenShippingWonWhatsApp(customer, cumulativeAmount, canLaunch: null);
 
+    /// <summary>Müşteriye GİDEN mesajdaki ad (<c>{ad}</c> ve Cloud şablonunun "Müşteri adı" parametresi) — tek tanım.
+    /// Sıra eskisi gibi: görünen ad, yoksa kullanıcı adı (<see cref="Customer.Display"/>). Öbür platformların
+    /// müşterisine giden metin değişmez. İki fark: boş ad gitmez, ve düşüş bir YouTube kanal kimliği olacaksa onun
+    /// yerine ortak kuralın basamakları gider (Ad Soyad, o da yoksa yer tutucu) — kanal kimliği müşteriye hiçbir
+    /// zaman gönderilmez (ortak sözleşme 2026-12-19).</summary>
+    internal static string MessageNameOf(Customer customer) => customer.Display;
+
     internal PaymentRequestResult OpenShippingWonWhatsApp(Customer customer, decimal cumulativeAmount, Func<bool>? canLaunch)
     {
         if (!PhoneNormalizer.IsValidTr(customer.Phone))
@@ -2192,7 +2199,7 @@ public sealed class PaymentRequestService
 
         var message = _messageBuilder.BuildShippingWonMessage(
             template,
-            customer.DisplayName ?? customer.Username,
+            MessageNameOf(customer),
             cumulativeAmount);
         var link = _messageBuilder.BuildWaMeLink(customer.Phone!, message);
 

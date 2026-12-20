@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using OrderDeck.Core.Customers;
 
 namespace OrderDeck.Core.Sales;
 
@@ -178,8 +179,10 @@ public static class PeriodReportBuilder
         var pick = PickerFor(g);
         var fullName = pick(r => r.FullName);
 
+        // "Platform/handle": hesap sütunu yalnız gösterimdir (kişi anahtarı GroupId/CustomerId'dir).
+        // YouTube kanal kimliği yerine handle yazılır (CustomerIdentity.HandleOf).
         var accounts = g
-            .Select(r => $"{r.Platform}/{r.Username}")
+            .Select(r => $"{r.Platform}/{CustomerIdentity.HandleOf(r.Platform, r.Username, r.DisplayName, r.FullName)}")
             .Distinct(StringComparer.Ordinal)
             .OrderBy(s => s, StringComparer.Ordinal);
 
@@ -194,12 +197,22 @@ public static class PeriodReportBuilder
             Email:        pick(r => r.Email),
             Accounts:     string.Join(", ", accounts),
             DisplayLabel: fullName
-                          ?? pick(r => r.DisplayName)
-                          ?? g.OrderByDescending(r => r.LastSeenAt).First().Username,
+                          // Kanal kimliği biçimindeki görünen ad boş sayılır (kimlik bu yoldan da basılmaz).
+                          ?? pick(r => CustomerIdentity.HasShownName(r.Platform, r.DisplayName) ? r.DisplayName : null)
+                          ?? HandleOfLatest(g),
             AccountCount: g.Select(r => r.CustomerId).Distinct(StringComparer.Ordinal).Count(),
             DayCount:     g.Select(r => r.Day).Distinct(StringComparer.Ordinal).Count(),
             OrderCount:   g.Sum(r => r.OrderCount),
             TotalAmount:  g.Sum(r => r.TotalAmount));
+    }
+
+    /// <summary>Adı da görünen adı da olmayan kişinin etiketi: en son görülen hesabının tanıtıcısı
+    /// (<see cref="CustomerIdentity.HandleOf"/>). Öbür platformlarda kullanıcı adı; YouTube kanal
+    /// kimliğinde yer tutucu — kimliğin tamamı rapora basılmaz.</summary>
+    private static string HandleOfLatest(IEnumerable<PeriodAccountRow> rows)
+    {
+        var latest = rows.OrderByDescending(r => r.LastSeenAt).First();
+        return CustomerIdentity.HandleOf(latest.Platform, latest.Username, latest.DisplayName, latest.FullName);
     }
 
     private static PeriodInvoiceRow? BuildInvoice(IGrouping<(string Person, string Day), PeriodAccountRow> g)

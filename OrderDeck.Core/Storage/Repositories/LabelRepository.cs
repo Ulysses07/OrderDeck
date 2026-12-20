@@ -775,6 +775,7 @@ public sealed class LabelRepository
                      c.GroupId,
                      c.Username,
                      c.DisplayName,
+                     c.FullName,
                      l.Platform,
                      COUNT(*)   AS LabelCount,
                      SUM(l.Price) AS TotalAmount
@@ -794,7 +795,8 @@ public sealed class LabelRepository
             .Select(r => new TopCustomer(r.Username, r.Platform, r.LabelCount, r.TotalAmount, r.DisplayName, r.CustomerId,
                 persons.TryGetValue(CustomerGroup.PersonKey(r.CustomerId, r.GroupId), out var personTotal)
                     ? personTotal
-                    : null))
+                    : null,
+                r.FullName))
             .ToList();
     }
 
@@ -1269,6 +1271,7 @@ public sealed class LabelRepository
         public string? GroupId { get; init; }
         public string Username { get; init; } = "";
         public string? DisplayName { get; init; }
+        public string? FullName { get; init; }
         public string Platform { get; init; } = "";
         public int LabelCount { get; init; }
         public decimal TotalAmount { get; init; }
@@ -1397,7 +1400,8 @@ public sealed record PlatformBreakdown(
 /// <summary>
 /// Bir yayında ürün alan müşteri (rapor + arama için). <see cref="Username"/> ham
 /// platform kimliği (YouTube'da channel id); insan-okur gösterim için <see
-/// cref="Display"/> kullan — DisplayName varsa onu, yoksa Username'e düşer.
+/// cref="Display"/> kullan — DisplayName varsa onu, yoksa tanıtıcıya düşer
+/// (<see cref="CustomerIdentity.NameOf"/>: kanal kimliği yerine Ad Soyad ya da yer tutucu).
 /// <see cref="CustomerId"/>: satırın toplandığı yerel müşteri Id'si (U12, Bölüm C — rapor açıkken
 /// yerel taşıma o Id'yi silmişse ödeme isteği satırı bayat sayar).
 /// <see cref="PersonTotalAmount"/>: aynı kişinin bu raporda başka satırı da varsa kişinin yayın
@@ -1406,9 +1410,9 @@ public sealed record PlatformBreakdown(
 /// </summary>
 public sealed record TopCustomer(
     string Username, string Platform, int LabelCount, decimal TotalAmount, string? DisplayName = null,
-    string? CustomerId = null, decimal? PersonTotalAmount = null)
+    string? CustomerId = null, decimal? PersonTotalAmount = null, string? FullName = null)
 {
-    public string Display => string.IsNullOrWhiteSpace(DisplayName) ? Username : DisplayName!;
+    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
 }
 
 /// <summary>UI projection of a Label for the customer detail dialog.</summary>

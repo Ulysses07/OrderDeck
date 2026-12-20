@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.App.Services.Drawers;
 using OrderDeck.App.Services.Sales;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 // System.Windows.Controls.Label ile OrderDeck.Core.Sales.Label çakışıyor;
@@ -72,7 +73,7 @@ public partial class BackupTransferDrawer : UserControl
 
         foreach (var (parent, backups) in groups)
         {
-            var header = $"'{parent.DisplayName ?? parent.Username}' etiketinin yedeği — orijinal fiyat " +
+            var header = $"'{CustomerIdentity.NameOf(parent.Platform, parent.Username, parent.DisplayName)}' etiketinin yedeği — orijinal fiyat " +
                          $"{parent.Price.ToString("N2", CultureInfo.CurrentCulture)} TL";
             foreach (var b in backups)
                 Rows.Add(BackupRowViewModel.Create(b, _editor, header));
@@ -135,7 +136,9 @@ public sealed partial class BackupRowViewModel : ObservableObject
         return row;
     }
 
-    public string DisplayName => Backup.Username;
+    /// <summary>Kartta görünen tanıtıcı (<see cref="CustomerIdentity.HandleOf"/>): öbür platformlarda eskisi gibi
+    /// kullanıcı adı, kanal kimlikli YouTube yedeğinde handle (kimliğin kendisi değil).</summary>
+    public string DisplayName => CustomerIdentity.HandleOf(Backup.Platform, Backup.Username, Backup.DisplayName);
     public string MessageText => string.IsNullOrEmpty(Backup.MessageText) ? "—" : Backup.MessageText;
 
     /// <summary>Marka ikonu şablonunu seçen ayrım — kartın DataContext'i bu VM

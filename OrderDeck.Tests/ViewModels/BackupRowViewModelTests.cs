@@ -14,6 +14,29 @@ public sealed class BackupRowViewModelTests
             IsBackupPromoted: true, ParentLabelId: "p1", IsTentativeBackup: true));
 
     [Fact]
+    public void Card_names_a_youtube_backup_by_its_handle_never_the_channel_id()
+    {
+        var channelId = "UC" + new string('x', 18) + "Zq_7";
+        BackupRowViewModel YouTubeRow(string? displayName) =>
+            new(new Label("b1", "s1", "c1", "youtube", channelId, "ben de", "A12", 250m, 1000L, null,
+                IsBackupPromoted: true, ParentLabelId: "p1", IsTentativeBackup: true, DisplayName: displayName));
+
+        YouTubeRow("@ornekkanal").DisplayName.Should().Be("@ornekkanal");
+        YouTubeRow(null).DisplayName.Should().Be("YouTube …Zq_7");
+        YouTubeRow("").DisplayName.Should().NotContain(channelId);
+    }
+
+    [Fact]
+    public void Card_still_names_a_backup_on_another_platform_by_its_raw_username()
+    {
+        // Öbür platformlar değişmez: kart eskisi gibi kullanıcı adını yazar, görünen ad olsa da.
+        Row().DisplayName.Should().Be("@yedek");
+        new BackupRowViewModel(new Label("b1", "s1", "c1", "instagram", "yedek.hesap", "ben de", "A12", 250m, 1000L, null,
+                IsBackupPromoted: true, ParentLabelId: "p1", IsTentativeBackup: true, DisplayName: "Görünen Ad"))
+            .DisplayName.Should().Be("yedek.hesap");
+    }
+
+    [Fact]
     public void Zero_price_needs_a_second_click_before_it_is_confirmed()
     {
         var row = Row();

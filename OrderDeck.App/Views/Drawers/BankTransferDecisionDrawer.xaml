@@ -1,8 +1,10 @@
 <UserControl x:Class="OrderDeck.App.Views.Drawers.BankTransferDecisionDrawer"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:converters="clr-namespace:OrderDeck.App.Converters"
              Language="tr-TR">
     <UserControl.Resources>
+        <converters:BankCustomerHandleConverter x:Key="BankCustomerHandleConverter"/>
         <DataTemplate x:Key="CustomerChoice">
             <Button Style="{StaticResource OD.Button.Secondary}"
                     Height="Auto" MinHeight="{StaticResource OD.Layout.ButtonHeight}"
@@ -172,7 +174,8 @@
                                                    Style="{StaticResource OD.Text.Section}"/>
                                         <TextBlock Text="{Binding PaidAt.LocalDateTime, StringFormat='{}{0:g}'}"
                                                    Style="{StaticResource OD.Text.Hint}"/>
-                                        <TextBlock Text="{Binding Customer.Username}" Style="{StaticResource OptionalHint}"/>
+                                        <TextBlock Text="{Binding Customer, Converter={StaticResource BankCustomerHandleConverter}}"
+                                                   Style="{StaticResource OptionalHint}"/>
                                         <TextBlock Text="{Binding Customer.Platform}" Style="{StaticResource OptionalHint}"/>
                                         <TextBlock>
                                             <TextBlock.Style>

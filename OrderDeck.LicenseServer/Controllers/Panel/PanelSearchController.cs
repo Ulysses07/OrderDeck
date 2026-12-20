@@ -21,6 +21,13 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// Sorgu min 2 char — daha kısa input early-out. Case-insensitive contains.
 /// Tenant izolasyonu: auth customer'ın License.Id seti üzerinden.
 ///
+/// <para><b>Handle (ortak sözleşme 2026-12-19).</b> Sorgunun başındaki <c>@</c> kırpılır: "@ad" yazan, kullanıcı adı ya da
+/// takma adı <c>@</c>'siz saklanan müşteriyi de bulur (<c>@</c>'li saklanan ad zaten "ad"ı içerir); en kısa sorgu kırpılmış
+/// hâle bakar. YouTube kanal kimliğiyle kayıtlı müşteri takma adıyla (<c>@handle</c>) bulunur: arama sipariş satırının
+/// kullanıcı adına ve takma adına ayrı ayrı bakar. Müşteri ve sipariş isabetleri <c>username</c>'in yanında gösterilecek
+/// tanıtıcıyı da verir (<c>handle</c>; <see cref="CustomerHandle.For"/>, satırlar okunduktan sonra bellekte): kanal kimliği
+/// yerine takma ad. <c>username</c> ve <c>displayName</c> aynen kalır.</para>
+///
 /// <para><b>Bölüm sınırı (Y13):</b> uç <c>customers</c> ister; müşteri satırları her zaman döner. Sipariş grubu
 /// <c>orders</c>, dekont grubu <c>payments</c> da açıksa aranır; kapalıysa sorgu çalışmaz, dizi boş döner. Sahip
 /// üç grubu alır. Kapsam bölümden bağımsızdır: hesabın bütün lisansları.</para>
@@ -46,7 +53,9 @@ public sealed class PanelSearchController : ControllerBase
         string CustomerId,
         string Username,
         string? DisplayName,
-        string Platform);
+        string Platform,
+        // Gösterilecek tanıtıcı (sınıf özeti, "Handle"). Sona eklendi: eski panel görmezden gelir.
+        string? Handle);
 
     public sealed record OrderHitDto(
         Guid Id,
@@ -56,7 +65,9 @@ public sealed class PanelSearchController : ControllerBase
         string Username,
         string? DisplayName,
         decimal Price,
-        DateTimeOffset AddedAt);
+        DateTimeOffset AddedAt,
+        // Gösterilecek tanıtıcı (sınıf özeti, "Handle"). Sona eklendi: eski panel görmezden gelir.
+        string? Handle);
 
     public sealed record PaymentHitDto(
         Guid Id,
@@ -70,10 +81,10 @@ public sealed class PanelSearchController : ControllerBase
     [PanelAccess(PanelSection.Customers)]
     public async Task<IActionResult> Search([FromQuery] string? q, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(q) || q.Trim().Length < 2)
+        // Baştaki @ kırpılır (sınıf özeti, "Handle"); en kısa sorgu kırpılmış hâle bakar ("@a" tek harftir).
+        var term = (q ?? "").Trim().TrimStart('@').TrimStart();
+        if (term.Length < 2)
             return Ok(new SearchResultDto(new(), new(), new()));
-
-        var term = q.Trim();
 
         // Bu istekte veritabanından okunan erişim; okunamadıysa iki grup da kapalı.
         var access = PanelAccess.Current(HttpContext);
@@ -95,30 +106,41 @@ public sealed class PanelSearchController : ControllerBase
         // In-memory provider tests için string.Contains kullanılır (server-
         // tarafı translation in-memory'de aynı semantik).
         // Müşteri koşulu iade aramasıyla ortak (ReturnQueries.MatchCustomer); lisans süzgeci burada.
-        var customers = await _db.Orders
-            .Where(o => licenseIds.Contains(o.LicenseId))
-            .Where(ReturnQueries.MatchCustomer(term))
-            .GroupBy(o => new { o.CustomerId, o.Platform })
-            .Select(g => new CustomerHitDto(
-                g.Key.CustomerId,
-                g.OrderByDescending(o => o.UpdatedAt).First().Username,
-                g.OrderByDescending(o => o.UpdatedAt).First().DisplayName,
-                g.Key.Platform))
-            .Take(10)
-            .ToListAsync(ct);
+        // Tanıtıcı sorguda hesaplanmaz (GroupBy içinden çıkan satırlar): okunur, kural bellekte uygulanır.
+        var customers = (await _db.Orders
+                .Where(o => licenseIds.Contains(o.LicenseId))
+                .Where(ReturnQueries.MatchCustomer(term))
+                .GroupBy(o => new { o.CustomerId, o.Platform })
+                .Select(g => new CustomerHitDto(
+                    g.Key.CustomerId,
+                    g.OrderByDescending(o => o.UpdatedAt).First().Username,
+                    g.OrderByDescending(o => o.UpdatedAt).First().DisplayName,
+                    g.Key.Platform,
+                    null))
+                .Take(10)
+                .ToListAsync(ct))
+            .Select(c => c with { Handle = CustomerHandle.For(c.Platform, c.Username, c.DisplayName) })
+            .ToList();
 
         // ─── Orders by code or message ────────────────────────────────
+        // Sipariş isabeti platform taşımaz: kural için yanında okunur, tele yazılmaz.
         var orders = showOrders
-            ? await _db.Orders
-                .Where(o => licenseIds.Contains(o.LicenseId)
-                    && ((o.Code != null && o.Code.Contains(term))
-                        || o.MessageText.Contains(term)))
-                .OrderByDescending(o => o.AddedAt)
-                .Take(10)
-                .Select(o => new OrderHitDto(
-                    o.Id, o.SessionId, o.Code, o.MessageText,
-                    o.Username, o.DisplayName, o.Price, o.AddedAt))
-                .ToListAsync(ct)
+            ? (await _db.Orders
+                    .Where(o => licenseIds.Contains(o.LicenseId)
+                        && ((o.Code != null && o.Code.Contains(term))
+                            || o.MessageText.Contains(term)))
+                    .OrderByDescending(o => o.AddedAt)
+                    .Take(10)
+                    .Select(o => new
+                    {
+                        Hit = new OrderHitDto(
+                            o.Id, o.SessionId, o.Code, o.MessageText,
+                            o.Username, o.DisplayName, o.Price, o.AddedAt, null),
+                        o.Platform,
+                    })
+                    .ToListAsync(ct))
+                .Select(o => o.Hit with { Handle = CustomerHandle.For(o.Platform, o.Hit.Username, o.Hit.DisplayName) })
+                .ToList()
             : new List<OrderHitDto>();
 
         // ─── Payments by ReferansNo or PayerName ──────────────────────

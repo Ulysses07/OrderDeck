@@ -11,20 +11,31 @@ public partial class AddToBlacklistDrawer : UserControl
     public enum DrawerMode { Prefilled, Manual }
 
     private readonly Drawer _drawer;
+    private readonly DrawerMode _mode;
+    private readonly string _prefilledUsername;
 
     /// <summary>Onaylandıysa okunacak sonuçlar. Çekmece kapandıktan sonra
-    /// çağıran bu view örneğinden alır (Drawer sonuç taşımıyor).</summary>
+    /// çağıran bu view örneğinden alır (Drawer sonuç taşımıyor).
+    /// <see cref="UsernameText"/> kimliktir: Prefilled kipte kutuda görünen ad
+    /// değil, çağıranın verdiği kullanıcı adı döner.</summary>
     public string PlatformText { get; private set; } = "instagram";
     public string UsernameText { get; private set; } = "";
     public string? ReasonText { get; private set; }
 
     private AddToBlacklistDrawer(
-        Drawer drawer, DrawerMode mode, string? platform, string? username)
+        Drawer drawer, DrawerMode mode, string? platform, string? username, string? shownName)
     {
         InitializeComponent();
         _drawer = drawer;
+        _mode = mode;
+        _prefilledUsername = username ?? "";
 
-        UsernameBox.Text = username ?? "";
+        // Prefilled kipte kutu salt okunur ve yalnız "kim" olduğunu söyler: satırın tanıtıcısı basılır
+        // (öbür platformlarda kullanıcı adının kendisi; YouTube'da kimlik kanal kimliğidir, operatöre
+        // anlamsız, onun yerine handle). Kimlik ayrı tutulur.
+        UsernameBox.Text = mode == DrawerMode.Prefilled && !string.IsNullOrWhiteSpace(shownName)
+            ? shownName
+            : _prefilledUsername;
         var target = platform ?? "instagram";
         foreach (ComboBoxItem item in PlatformBox.Items)
         {
@@ -47,13 +58,17 @@ public partial class AddToBlacklistDrawer : UserControl
         };
     }
 
+    /// <param name="shownName">Prefilled kipte kutuda gösterilecek tanıtıcı (satırın handle'ı). Boşsa
+    /// kullanıcı adı gösterilir. Manual kipte yok sayılır: orada kutuyu operatör yazar.</param>
     public static AddToBlacklistDrawer Create(
-        Drawer drawer, DrawerMode mode, string? platform = null, string? username = null)
-        => new(drawer, mode, platform, username);
+        Drawer drawer, DrawerMode mode, string? platform = null, string? username = null,
+        string? shownName = null)
+        => new(drawer, mode, platform, username, shownName);
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
-        var username = UsernameBox.Text.Trim();
+        // Prefilled: kimlik çağıranın verdiği kullanıcı adıdır, kutudaki görünen ad değil.
+        var username = _mode == DrawerMode.Prefilled ? _prefilledUsername.Trim() : UsernameBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(username))
         {
             WarningText.Text = "Kullanıcı adı boş olamaz.";

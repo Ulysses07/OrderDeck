@@ -182,6 +182,60 @@ public sealed class DekontEkleViewModelTests
         fx.ShipmentRows().Should().Be(0);
     }
 
+    // ── YouTube: operatör handle yazar, kimlik kanal kimliğidir (ortak sözleşme 2026-12-19) ──
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (her çağrıda farklı).</summary>
+    private static string ChannelId() => "UC" + System.Guid.NewGuid().ToString("N")[..22];
+
+    private static Customer SeedYouTubeChatCustomer(Fixture fx, string id, string displayName)
+    {
+        var c = new Customer(id, "youtube", ChannelId(), displayName, null,
+            FirstSeenAt: 500, LastSeenAt: 1000,
+            IsBlacklisted: false, BlacklistReason: null, Notes: null,
+            TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null,
+            Address: null, Phone: null);
+        fx.Customers.Insert(c);
+        return c;
+    }
+
+    [Theory]
+    [InlineData("@ornekkanal")]
+    [InlineData("ornekkanal")]
+    public void YouTube_musterisi_handle_yazilinca_bulunur(string typed)
+    {
+        var fx = new Fixture();
+        SeedActiveSession(fx);
+        SeedYouTubeChatCustomer(fx, "c-yt", "@ornekkanal");
+        FillValid(fx.Vm);
+        fx.Vm.CustomerPlatform = "youtube";
+        fx.Vm.CustomerUsername = typed;
+
+        var result = fx.Vm.TrySave();
+
+        result.Kind.Should().Be(DekontEkleViewModel.SaveResultKind.Saved, "kanal kimliğini bilmek gerekmez");
+        fx.Vm.ErrorMessage.Should().BeNull();
+    }
+
+    [Fact]
+    public void Ayni_handle_li_iki_youtube_musterisinde_kayit_yok_acik_ileti()
+    {
+        var fx = new Fixture();
+        SeedActiveSession(fx);
+        SeedYouTubeChatCustomer(fx, "c-yt1", "@ornekkanal");
+        SeedYouTubeChatCustomer(fx, "c-yt2", "@ornekkanal");
+        FillValid(fx.Vm);
+        fx.Vm.CustomerPlatform = "youtube";
+        fx.Vm.CustomerUsername = "@ornekkanal";
+
+        var result = fx.Vm.TrySave();
+
+        result.Kind.Should().Be(DekontEkleViewModel.SaveResultKind.Error);
+        fx.Vm.ErrorMessage.Should().Be(DekontEkleViewModel.AmbiguousCustomerMessage);
+        fx.Vm.ErrorMessage.Should().Contain("birden çok").And.Contain("müşteri aramasından");
+        fx.PaymentRows().Should().Be(0);
+        fx.ShipmentRows().Should().Be(0);
+    }
+
     [Theory]
     [InlineData("250,50")]
     [InlineData("250.50")]

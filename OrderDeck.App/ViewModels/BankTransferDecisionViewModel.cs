@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net.Http;
+using OrderDeck.App.Formatting;
 using OrderDeck.App.Services.Sync;
 using OrderDeck.Licensing.Api.Models;
 
@@ -690,7 +691,9 @@ public sealed class BankTransferDecisionViewModel : ViewModelBase, IDisposable
         {
             get
             {
-                var display = string.Join(" · ", new[] { Username, Name, Platform }
+                // Username sunucunun gösterim alanıdır (handle). Eski sunucu ham kullanıcı adını yollar: YouTube
+                // kanal kimliği ekrana basılmaz, yer tutucu basılır (CustomerIdentityText.ServerHandle).
+                var display = string.Join(" · ", new[] { CustomerIdentityText.ServerHandle(Platform, Username), Name, Platform }
                     .Where(value => !string.IsNullOrWhiteSpace(value)));
                 return display.Length == 0 ? "Müşteri bilgisi bulunamadı" : display;
             }

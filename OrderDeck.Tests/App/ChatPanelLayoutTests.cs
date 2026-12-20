@@ -329,6 +329,26 @@ public class ChatPanelLayoutTests
     });
 
     /// <summary>
+    /// İpucu satırın tanıtıcısına bağlıdır (<see cref="ChatMessageViewModel.Handle"/>): öbür platformlarda eskisi gibi
+    /// ham kullanıcı adı, kanal kimlikli YouTube satırında handle — kanal kimliği ipucunda da gösterilmez.
+    /// </summary>
+    [Fact]
+    public void Adin_ipucu_kanal_kimligini_degil_handle_i_gosterir_obur_platformda_ham_kullanici_adini() => OnSta(() =>
+    {
+        var channelId = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var youtube = new ChatMessageViewModel(
+            new ChatMessage(Guid.NewGuid().ToString("N"), "youtube", null, channelId, "@ornekkanal", null,
+                $"mesaj {Guid.NewGuid():N}", 1_800_000_000, Array.Empty<string>()), isSenderBlacklisted: false);
+        var instagram = Row("Görünen Ad", registered: false, username: "ornek.hesap");
+        var panel = Layout(new ChatStub { ChatView = { youtube, instagram } });
+
+        BindingOperations.GetBinding(Name(panel, youtube), FrameworkElement.ToolTipProperty)!.Path.Path
+            .Should().Be(nameof(ChatMessageViewModel.Handle));
+        Name(panel, youtube).ToolTip.Should().Be("@ornekkanal");
+        Name(panel, instagram).ToolTip.Should().Be("ornek.hesap");
+    });
+
+    /// <summary>
     /// Ad alanının tavanı (OD.Layout.ChatNameColumnMax): tavana sığmayan ad alt satıra iner (yine kesilmez), mesaja
     /// yer kalır. Tavan olmasaydı çok uzun bir ad satırı tek başına doldurur, mesaj görünmez olurdu.
     /// </summary>

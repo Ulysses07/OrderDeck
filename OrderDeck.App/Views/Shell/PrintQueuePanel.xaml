@@ -150,7 +150,7 @@
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0" Text="{Binding Display}"
                                        FontWeight="Bold" TextTrimming="CharacterEllipsis"
-                                       ToolTip="{Binding Username}"/>
+                                       ToolTip="{Binding Handle}"/>
                             <TextBlock Grid.Column="1" Text="{Binding MessageText}"
                                        TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
                                        Margin="6,0,6,0"/>

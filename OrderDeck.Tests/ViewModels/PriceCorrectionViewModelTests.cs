@@ -47,6 +47,71 @@ public sealed class PriceCorrectionViewModelTests : IDisposable
         => _labels.Add("s1", new ChatMessage(Guid.NewGuid().ToString("N"), "instagram", null, user, user, null,
             "aldım", 1000, Array.Empty<string>()), price, code);
 
+    private Label AddAs(string platform, string user, string? displayName, decimal price = 250m)
+        => _labels.Add("s1", new ChatMessage(Guid.NewGuid().ToString("N"), platform, null, user, displayName, null,
+            "aldım", 1000, Array.Empty<string>()), price, "A12");
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (son dördü verilir).</summary>
+    private static string ChannelId(string tail) => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void Unchanged_shipped_labels_are_named_by_handle_for_a_channel_id_and_as_before_on_instagram()
+    {
+        var (named, bare) = (ChannelId("Zq_7"), ChannelId("k9Lm"));
+        var skipped = new[]
+        {
+            AddAs("youtube", named, "@ornekkanal"),
+            AddAs("youtube", bare, ""),
+            AddAs("instagram", "ornek.hesap", "Görünen Ad"),
+        };
+        var open = Add("@a", 250m);
+        _labels.MarkPrintedAndRecord(skipped.Select(l => l.Id).Append(open.Id).ToArray());
+        var shipments = new ShipmentService(new ShipmentRepository(_db), _labelRepo, LocalShipping.Off());
+        foreach (var label in skipped)
+        {
+            var file = shipments.GetOrCreateOpenShipment(label.CustomerId);
+            shipments.AttachLabels(file.Id, new[] { label.Id });
+            shipments.ApplyDecision(file.Id, ShipmentDecision.ShipNow);
+        }
+        var vm = Vm(new[] { open });
+
+        vm.NewPriceText = "205";
+        vm.ConfirmCommand.Execute(null);
+
+        var line = vm.ResultText!.Split('\n').Single(l => l.Contains("kargoya verildi, değişmedi"));
+        line.Should().StartWith("3 etiket kargoya verildi, değişmedi: ");
+        line[line.IndexOf(": ", StringComparison.Ordinal)..].Split(", ").Select(n => n.TrimStart(':', ' '))
+            .Should().BeEquivalentTo("@ornekkanal", "YouTube …k9Lm", "Görünen Ad");   // Instagram: eskisi gibi görünen ad
+        line.Should().NotContain(named).And.NotContain(bare);
+    }
+
+    [Fact]
+    public void Unchanged_labels_in_another_pcs_file_are_named_by_handle_for_a_channel_id_and_as_before_on_instagram()
+    {
+        var (named, bare) = (ChannelId("Zq_7"), ChannelId("k9Lm"));
+        var skipped = new[]
+        {
+            AddAs("youtube", named, "@ornekkanal"),
+            AddAs("youtube", bare, ""),
+            AddAs("instagram", "ornek.hesap", "Görünen Ad"),
+        };
+        var open = Add("@a", 250m);
+        using (var c = _db.Open())
+            foreach (var label in skipped)
+                Dapper.SqlMapper.Execute(c, "UPDATE Label SET ShipmentId = @sid WHERE Id = @id",
+                    new { sid = Guid.NewGuid().ToString("N"), id = label.Id });
+        var vm = Vm(new[] { open });
+
+        vm.NewPriceText = "205";
+        vm.ConfirmCommand.Execute(null);
+
+        var line = vm.ResultText!.Split('\n').Single(l => l.Contains("başka bilgisayarın dosyasında, değişmedi"));
+        line.Should().StartWith("3 etiket başka bilgisayarın dosyasında, değişmedi: ");
+        line[line.IndexOf(": ", StringComparison.Ordinal)..].Split(", ").Select(n => n.TrimStart(':', ' '))
+            .Should().BeEquivalentTo("@ornekkanal", "YouTube …k9Lm", "Görünen Ad");   // Instagram: eskisi gibi görünen ad
+        line.Should().NotContain(named).And.NotContain(bare);
+    }
+
     private PriceCorrectionViewModel Vm(IEnumerable<Label> labels)
         => new(_labels, payments: null, "s1", labels.Select(l => l.Id).ToList(), DateTime.Now,
             inFlight: () => _inFlight,

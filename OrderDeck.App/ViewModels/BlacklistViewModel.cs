@@ -56,10 +56,22 @@ public sealed partial class BlacklistViewModel : ViewModelBase
                 d, Views.Drawers.AddToBlacklistDrawer.DrawerMode.Manual));
         if (!ok) return;
 
-        _customers.EnsureBlacklistedManual(
-            view!.PlatformText, view.UsernameText, view.ReasonText);
+        // Operatör ekranda gördüğünü yazar: YouTube'da bu handle'dır, müşterinin kimliği ise kanal kimliği.
+        // Yazılan ad çözülür; birden çok müşteriyle eşleşiyorsa kimse kara listeye alınmaz.
+        var blacklisted = _customers.BlacklistTyped(view!.PlatformText, view.UsernameText, view.ReasonText);
+        if (blacklisted is null)
+        {
+            MessageBox.Show(AmbiguousHandleMessage, "Kara Listeye Al",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
         Reload();
     }
+
+    /// <summary>"Manuel Ekle"de yazılan ad birden çok YouTube müşterisiyle eşleşti: kimse kara listeye alınmadı.</summary>
+    internal const string AmbiguousHandleMessage =
+        "Bu ad birden çok YouTube müşterisiyle eşleşiyor; kimse kara listeye alınmadı. " +
+        "Doğru kişiyi müşteri aramasından bul, ya da sohbetteki / kuyruktaki satırına sağ tıklayıp kara listeye al.";
 
     /// <summary>Müşteri detay çekmecesini açar. Yükleme burada, view'da değil
     /// (Faz 3 kuralı). Servisler App.Host'tan çözülüyor — bu ViewModel'in

@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -25,6 +26,12 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// kartının, <c>view=reports</c> yayın raporunun ve CSV'nin alanlarını alır; sunucu tam istenen görünümün iznini arar
 /// (<see cref="PanelViewScope"/>). Görünümsüz istek (sahip, kutucukları açılmamış lisansın elemanı) mevcut tam
 /// yanıtı alır. Kapsam görünümden bağımsızdır: hesabın bütün lisansları, sipariş yayının kendi lisansında.</para>
+///
+/// <para><b>Tanıtıcı (<c>handle</c>; ortak sözleşme 2026-12-19).</b> Üç sipariş satırı da <c>username</c>'in yanında gösterilecek
+/// tanıtıcıyı verir (<see cref="CustomerHandle.For"/>, sipariş satırının kendi platformu, kullanıcı adı ve takma adıyla): kullanıcı
+/// adı, YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı müşteride ise takma ad (<c>@handle</c>; başına <c>@</c> eklenmez), o da boşsa
+/// (KVKK ile metni boşaltılmış sipariş) <c>YouTube …XXXX</c>. Sipariş görünümünde platform alanı yoktur, panel kuralı kendisi
+/// uygulayamaz. <c>username</c> ve <c>displayName</c> aynen kalır. Kural satırlar okunduktan sonra bellekte uygulanır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel")]
@@ -140,12 +147,14 @@ public sealed class PanelOrdersController : ControllerBase
         string? CancelReason,
         bool IsShippingFee,
         bool IsBackupPromoted,
-        bool IsTentativeBackup);
+        bool IsTentativeBackup,
+        // Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"). Sona eklendi: eski panel görmezden gelir.
+        string? Handle);
 
     /// <summary>
     /// Sipariş görünümünün satırı (<c>view=orders</c>): sipariş kartının alanları. Platform ve oturum kimliği yok.
     /// Müşteri kimliği müşteri detayına giden bağdır; yalnız <c>customers</c> da açıkken dolar, değilse JSON'a
-    /// hiç yazılmaz.
+    /// hiç yazılmaz. Tanıtıcı (<c>handle</c>) sondadır, her durumda yazılır.
     /// </summary>
     public sealed record SessionOrderDto(
         Guid Id,
@@ -161,11 +170,13 @@ public sealed class PanelOrdersController : ControllerBase
         bool IsShippingFee,
         bool IsBackupPromoted,
         bool IsTentativeBackup,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CustomerId);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CustomerId,
+        string? Handle);
 
     /// <summary>
     /// Rapor görünümünün satırı (<c>view=reports</c>): yayın raporu ve CSV için. Sipariş, oturum ve müşteri kimliği,
-    /// iptal gerekçesi ve yedek terfisi yok — alan eklemek bu tipi değiştirmeyi gerektirir.
+    /// iptal gerekçesi ve yedek terfisi yok — alan eklemek bu tipi değiştirmeyi gerektirir. Tanıtıcı (<c>handle</c>)
+    /// sondadır: rapor ve CSV kanal kimliği yerine onu basar.
     /// </summary>
     public sealed record ReportOrderDto(
         string Platform,
@@ -178,7 +189,8 @@ public sealed class PanelOrdersController : ControllerBase
         DateTimeOffset? PrintedAt,
         DateTimeOffset? CancelledAt,
         bool IsShippingFee,
-        bool IsTentativeBackup);
+        bool IsTentativeBackup,
+        string? Handle);
 
     /// <summary>
     /// Bir yayının siparişleri. <c>view=orders</c> <see cref="SessionOrderDto"/>, <c>view=reports</c>
@@ -212,37 +224,52 @@ public sealed class PanelOrdersController : ControllerBase
             .OrderBy(o => o.AddedAt)
             .Take(take);
 
+        // Tanıtıcı (sınıf özeti) sorguda hesaplanmaz: satırlar okunur, kural bellekte uygulanır.
         if (view == PanelSection.Reports)
-            return Ok(await orders
-                .Select(o => new ReportOrderDto(
-                    o.Platform, o.Username, o.DisplayName,
-                    o.MessageText, o.Code, o.Price,
-                    o.AddedAt, o.PrintedAt, o.CancelledAt,
-                    o.IsShippingFee, o.IsTentativeBackup))
-                .ToListAsync(ct));
+            return Ok((await orders
+                    .Select(o => new ReportOrderDto(
+                        o.Platform, o.Username, o.DisplayName,
+                        o.MessageText, o.Code, o.Price,
+                        o.AddedAt, o.PrintedAt, o.CancelledAt,
+                        o.IsShippingFee, o.IsTentativeBackup,
+                        null))
+                    .ToListAsync(ct))
+                .Select(r => r with { Handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName) })
+                .ToList());
 
         if (view == PanelSection.Orders)
         {
             // Müşteri bağı bu istekte veritabanından okunan erişimden; okunamadıysa gizli.
             var withCustomer = PanelAccess.Current(HttpContext)?.Allows(PanelSection.Customers) == true;
-            return Ok(await orders
-                .Select(o => new SessionOrderDto(
-                    o.Id, o.Username, o.DisplayName,
+            // Sipariş görünümünün satırı platform taşımaz: kural için yanında okunur, tele yazılmaz.
+            return Ok((await orders
+                    .Select(o => new
+                    {
+                        Row = new SessionOrderDto(
+                            o.Id, o.Username, o.DisplayName,
+                            o.MessageText, o.Code, o.Price,
+                            o.AddedAt, o.PrintedAt, o.CancelledAt, o.CancelReason,
+                            o.IsShippingFee, o.IsBackupPromoted, o.IsTentativeBackup,
+                            withCustomer ? o.CustomerId : null,
+                            null),
+                        o.Platform,
+                    })
+                    .ToListAsync(ct))
+                .Select(r => r.Row with { Handle = CustomerHandle.For(r.Platform, r.Row.Username, r.Row.DisplayName) })
+                .ToList());
+        }
+
+        var rows = (await orders
+                .Select(o => new OrderDto(
+                    o.Id, o.SessionId, o.CustomerId,
+                    o.Platform, o.Username, o.DisplayName,
                     o.MessageText, o.Code, o.Price,
                     o.AddedAt, o.PrintedAt, o.CancelledAt, o.CancelReason,
                     o.IsShippingFee, o.IsBackupPromoted, o.IsTentativeBackup,
-                    withCustomer ? o.CustomerId : null))
-                .ToListAsync(ct));
-        }
-
-        var rows = await orders
-            .Select(o => new OrderDto(
-                o.Id, o.SessionId, o.CustomerId,
-                o.Platform, o.Username, o.DisplayName,
-                o.MessageText, o.Code, o.Price,
-                o.AddedAt, o.PrintedAt, o.CancelledAt, o.CancelReason,
-                o.IsShippingFee, o.IsBackupPromoted, o.IsTentativeBackup))
-            .ToListAsync(ct);
+                    null))
+                .ToListAsync(ct))
+            .Select(r => r with { Handle = CustomerHandle.For(r.Platform, r.Username, r.DisplayName) })
+            .ToList();
 
         return Ok(rows);
     }

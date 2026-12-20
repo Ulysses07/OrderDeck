@@ -8,6 +8,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OrderDeck.App.Services.PriceCorrection;
 using OrderDeck.App.Services.Sales;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 namespace OrderDeck.App.ViewModels;
@@ -322,6 +323,9 @@ public sealed partial class PriceCorrectionViewModel : ObservableObject
     private static string Signed(decimal amount)
         => $"{(amount >= 0 ? "+" : "−")}{Math.Abs(amount).ToString("N2", Tr)}";
 
+    /// <summary>Etiketin gösterilen adı (tek tanım): görünen ad, yoksa tanıtıcı — kanal kimliği değil.</summary>
+    private static string NameOf(Label l) => CustomerIdentity.NameOf(l.Platform, l.Username, l.DisplayName);
+
     private static List<Label> DistinctLabels(IEnumerable<Label> labels)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -565,10 +569,10 @@ public sealed partial class PriceCorrectionViewModel : ObservableObject
         };
         if (result.Shipped.Count > 0)
             lines.Add($"{result.Shipped.Count} etiket kargoya verildi, değişmedi: " +
-                      string.Join(", ", result.Shipped.Select(l => l.DisplayName ?? l.Username).Distinct().Take(10)));
+                      string.Join(", ", result.Shipped.Select(NameOf).Distinct().Take(10)));
         if (result.Elsewhere.Count > 0)
             lines.Add($"{result.Elsewhere.Count} etiket başka bilgisayarın dosyasında, değişmedi: " +
-                      string.Join(", ", result.Elsewhere.Select(l => l.DisplayName ?? l.Username).Distinct().Take(10)));
+                      string.Join(", ", result.Elsewhere.Select(NameOf).Distinct().Take(10)));
         ResultText = string.Join("\n", lines);
 
         // Soru nereden açıldığına (kuyruk, "Basılanlar", FİYAT şeridi) değil sonuca bağlı (K5: "basılmış etiket

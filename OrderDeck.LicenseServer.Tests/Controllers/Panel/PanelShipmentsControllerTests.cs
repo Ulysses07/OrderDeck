@@ -26,7 +26,7 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         DateTimeOffset CreatedAt, DateTimeOffset? HeldAt, DateTimeOffset? ShippedAt,
         DateTimeOffset UpdatedAt,
         string? CustomerUsername = null, string? CustomerDisplayName = null,
-        string? CustomerPlatform = null);
+        string? CustomerPlatform = null, string? CustomerHandle = null);
 
     private async Task<(HttpClient client, Guid licenseId)> SeedFixtureAsync()
     {
@@ -202,6 +202,54 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
             .And.NotContain(named.Address!);
     }
 
+    /// <summary>Tanıtıcı (<c>customerHandle</c>; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride
+    /// takma ad (<c>@</c> eklenmez, silinmez), o boşsa form adı, o da yoksa <c>YouTube …XXXX</c>. Görünen ad form adına
+    /// düştüğü için panel handle'ı ondan türetemez: ayrı alan. Başka platformun müşterisinde ve kanal kimliğiyle kayıtlı
+    /// olmayan YouTube müşterisinde kullanıcı adının kendisi. <c>customerUsername</c> saklanan kimlik olarak aynen kalır.</summary>
+    [Fact]
+    public async Task List_customer_handle_is_display_name_for_youtube_channel_id_username_otherwise()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var handle = $"@kanal{Guid.NewGuid():N}"[..18];
+        var formName = $"Form {Guid.NewGuid():N}";
+        var namelessChannel = NewChannelId();
+        var cases = new (string Username, string Platform, string? DisplayName, string? FullName, string Expected)[]
+        {
+            (NewChannelId(), "youtube", handle, formName, handle),
+            (NewChannelId(), "youtube", "Takma Ad", null, "Takma Ad"),
+            (NewChannelId(), "youtube", null, formName, formName),
+            (namelessChannel, "youtube", null, null, $"YouTube …{namelessChannel[^4..]}"),
+            (NewChannelId(), "instagram", handle, formName, ""),
+            ($"@yt{Guid.NewGuid():N}", "youtube", formName, formName, ""),
+        };
+        var ids = new List<Guid>();
+        foreach (var (username, platform, displayName, fullName, _) in cases)
+        {
+            var id = Guid.NewGuid();
+            ids.Add(id);
+            await AddAsync(Projection(licenseId, id, username, displayName, platform, fullName),
+                HeldShipment(licenseId, id.ToString("N")));
+        }
+
+        var raw = await client.GetStringAsync("/api/panel/shipments");
+        var rows = JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+
+        rows.Should().HaveCount(cases.Length);
+        for (var i = 0; i < cases.Length; i++)
+        {
+            var row = rows.Single(r => r.CustomerId == ids[i].ToString("N"));
+            var expected = cases[i].Expected.Length == 0 ? cases[i].Username : cases[i].Expected;
+            row.CustomerHandle.Should().Be(expected, "vaka {0}", i);
+            row.CustomerUsername.Should().Be(cases[i].Username, "kullanıcı adı kimliktir, değişmez (vaka {0})", i);
+        }
+        rows.Single(r => r.CustomerId == ids[0].ToString("N")).CustomerDisplayName.Should().Be(formName,
+            "görünen ad form adına düşer; handle ondan okunamaz");
+        raw.Should().Contain("\"customerHandle\"", "sözleşme camelCase");
+    }
+
+    /// <summary>Üretilmiş YouTube kanal kimliği: <c>UC</c> + 22 karakter.</summary>
+    private static string NewChannelId() => "UC" + $"{Guid.NewGuid():N}"[..22];
+
     /// <summary>Görünen ad müşteri detayıyla aynı kuraldan gelir: form adı
     /// (FullName) doluysa o, takma ad değil — depo personeli paketi form
     /// adıyla tanır ve panel bu adı müşteri detayında zaten gösteriyor.</summary>
@@ -306,7 +354,8 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
     }
 
     private static bool HasNoCustomerFields(ShipmentDto row) =>
-        row.CustomerUsername is null && row.CustomerDisplayName is null && row.CustomerPlatform is null;
+        row.CustomerUsername is null && row.CustomerDisplayName is null && row.CustomerPlatform is null
+        && row.CustomerHandle is null;
 
     private async Task<ShipmentDto> GetSingleAsync(HttpClient client, string customerId)
     {

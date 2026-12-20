@@ -318,8 +318,9 @@ public sealed class OverlayHost : IAsyncDisposable
                 e.StartedAt, e.AnimationId, audio.Volume, audio.Muted);
             BroadcastGiveaway("giveaway.started", wire);
         };
-        _onParticipant = e => BroadcastGiveaway("giveaway.participant", e);
-        _onWinners = e => BroadcastGiveaway("giveaway.winners.drawn", e);
+        // Adlar izleyiciye çözülmüş gider (OverlayNames): overlay kanal kimliğine düşmesin.
+        _onParticipant = e => BroadcastGiveaway("giveaway.participant", OverlayNames.ForViewers(e));
+        _onWinners = e => BroadcastGiveaway("giveaway.winners.drawn", OverlayNames.ForViewers(e));
         _onCancelled = e => BroadcastGiveaway("giveaway.cancelled", e);
 
         _giveaway.Started += _onStarted;
@@ -425,16 +426,13 @@ public sealed class OverlayHost : IAsyncDisposable
         var recent = _bus.RecentMessages();
         var list = new System.Collections.Generic.List<ChatMessageEvent>(recent.Count);
         foreach (var m in recent)
-            list.Add(new ChatMessageEvent(m.Id, m.Platform, m.Username, m.DisplayName,
-                m.AvatarUrl, m.Text, m.ReceivedAt));
+            list.Add(OverlayNames.ForViewers(m));
         return list;
     }
 
     private void BroadcastChatMessage(ChatMessage m)
     {
-        var evt = new OverlayEvent("chat.message",
-            new ChatMessageEvent(m.Id, m.Platform, m.Username, m.DisplayName,
-                m.AvatarUrl, m.Text, m.ReceivedAt));
+        var evt = new OverlayEvent("chat.message", OverlayNames.ForViewers(m));
         var bytes = Serialize(evt);
         // Snapshot the value collection before iterating: enumerating a
         // ConcurrentDictionary is technically allowed but a concurrent

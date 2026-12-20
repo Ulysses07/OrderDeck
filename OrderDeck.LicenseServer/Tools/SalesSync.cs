@@ -30,8 +30,8 @@ namespace OrderDeck.LicenseServer.Tools;
 ///   edilmemiş yayın dışı satış varken kabul bayrağı ister (plan 2026-12-18 D07). Gövdesi <c>SalesSync.Disable.cs</c>'te;
 ///   plan <see cref="SalesModeDisable"/>'da.</item>
 ///   <item><c>off-broadcast status --license &lt;guid&gt;</c> ve <c>off-broadcast enable --license &lt;guid&gt; [--apply]</c>
-///   — yayın dışı satışın ("Ürün ekle") açılış damgası: son 14 günde görülmüş her kopya
-///   <c>OffBroadcast:MinClientVersion</c>'ı karşılayınca yazılır (plan 2026-12-18 D15). Gövdesi
+///   — yayın dışı satışın ("Ürün ekle") açılış damgası: son 14 günde görülmüş her kopya (bilgisayarı iptal edilmiş
+///   olanlar hariç) <c>OffBroadcast:MinClientVersion</c>'ı karşılayınca yazılır (plan 2026-12-18 D15). Gövdesi
 ///   <c>SalesSync.OffBroadcast.cs</c>'te; kapı <see cref="OffBroadcastGate"/>'te.</item>
 /// </list>
 ///

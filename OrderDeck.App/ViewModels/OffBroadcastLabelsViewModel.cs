@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 namespace OrderDeck.App.ViewModels;
@@ -132,7 +133,7 @@ public sealed partial class OffBroadcastLabelsViewModel : ViewModelBase
     }
 
     private static string NameOf(Label label)
-        => string.IsNullOrWhiteSpace(label.DisplayName) ? label.Username : label.DisplayName!;
+        => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName);
 
     /// <summary>"17.12.2026 Perşembe"; gün okunamazsa "Gün bilinmiyor".</summary>
     private static string DayTitle(string day)

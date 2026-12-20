@@ -79,13 +79,14 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     private bool _bankScopeChanged;
 
     [ObservableProperty][NotifyPropertyChangedFor(nameof(Display))][NotifyPropertyChangedFor(nameof(HeaderName))] private string _username = "";
-    [ObservableProperty] private string _platform = "";
+    [ObservableProperty][NotifyPropertyChangedFor(nameof(Display))][NotifyPropertyChangedFor(nameof(HeaderName))] private string _platform = "";
     [ObservableProperty][NotifyPropertyChangedFor(nameof(Display))][NotifyPropertyChangedFor(nameof(HeaderName))] private string? _displayName;
 
-    /// <summary>Gösterilecek ad: DisplayName varsa o, yoksa Username'e düşer.
-    /// YouTube'da Username = channelId (kalıcı kimlik) ama operatöre okunabilir
-    /// ad (DisplayName, ör. @handle) gösterilir.</summary>
-    public string Display => string.IsNullOrWhiteSpace(DisplayName) ? Username : DisplayName!;
+    /// <summary>Gösterilecek ad: DisplayName varsa o, yoksa tanıtıcıya düşer
+    /// (<see cref="CustomerIdentity.NameOf"/>). YouTube'da Username = channelId (kalıcı
+    /// kimlik) ama operatöre okunabilir ad (DisplayName, ör. @handle) gösterilir; o da
+    /// boşsa Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman.</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
 
     /// <summary>Başlıkta gösterilecek ad: kayıt formundaki gerçek Ad Soyad varsa o,
     /// yoksa platform takma adına (Display) düşer.</summary>
@@ -128,7 +129,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     private string? _uncancelBlockedReason;
 
     // Kayıt formu / iletişim bilgileri (form doldurulduysa dolu; chat-only müşteride boş).
-    [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))][NotifyPropertyChangedFor(nameof(HeaderName))] private string? _fullName;
+    [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))][NotifyPropertyChangedFor(nameof(HeaderName))][NotifyPropertyChangedFor(nameof(Display))] private string? _fullName;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _phone;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _email;
     [ObservableProperty][NotifyPropertyChangedFor(nameof(HasContactInfo))] private string? _address;
@@ -443,7 +444,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
         }
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
-        var label = DisplayName ?? Username;
+        var label = Display;
         Views.Drawers.AddBalanceDrawer? view = null;
         var ok = await ShowDrawerAsync("Bakiye Ekle",
             d => view = Views.Drawers.AddBalanceDrawer.Create(d, _api, projectionId, label));
@@ -561,7 +562,7 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
                 if (parent is null) continue;
 
                 await ShowDrawerAsync(
-                    $"'{parent.Username}' yedekleri ({backups.Count})",
+                    $"'{CustomerIdentity.HandleOf(parent.Platform, parent.Username, parent.DisplayName)}' yedekleri ({backups.Count})",
                     d => Views.Drawers.BackupTransferDrawer.Create(
                         d, _labelService, parent, backups, BackupConfirmed, _editor));
             }

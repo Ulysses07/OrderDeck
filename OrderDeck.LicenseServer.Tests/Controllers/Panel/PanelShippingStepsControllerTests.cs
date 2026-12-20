@@ -193,6 +193,47 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     }
 
     /// <summary>
+    /// Listenin müşterisi kanal kimliği yerine handle taşır (Onaylananlar'ın başvurusuyla tek kural,
+    /// <c>BankTransferReader.CustomerRefsAsync</c>; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride
+    /// <c>username</c> görünen addır ve kanal kimliği yanıtta geçmez; başka platformun müşterisi aynen; silinmiş kanal kimlikli
+    /// müşteride tanıtıcı bugünkü gibi boş.
+    /// </summary>
+    [Fact]
+    public async Task Liste_kanal_kimlikli_musteride_username_handle_tasir_kanal_kimligi_donmez()
+    {
+        const string youTube = "youtube";
+        var kit = await BankKitAsync();
+        var now = DateTimeOffset.UtcNow;
+        var channelId = NewChannelId();
+        var goneChannelId = NewChannelId();
+        var handle = $"@{NewLetters(10)}";
+        var channel = await CustomerAsync(kit, channelId, platform: youTube);
+        var gone = await CustomerAsync(kit, goneChannelId, platform: youTube);
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.WpfCustomerProjections.SingleAsync(p => p.Id == channel)).DisplayName = handle;
+            var purged = await db.WpfCustomerProjections.SingleAsync(p => p.Id == gone);
+            purged.DisplayName = handle;
+            purged.MarkPurged(now.AddMinutes(-5));
+        });
+        var username = NewUsername();
+        var plain = await CustomerAsync(kit, username);
+        await StepAsync(kit, channel, PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrdersChanged, now.AddHours(-3));
+        await StepAsync(kit, plain, PaymentShipmentStepState.NeedsDecision, PaymentShipmentStepReason.OrdersChanged, now.AddHours(-2));
+        await StepAsync(kit, gone, PaymentShipmentStepState.Waiting, PaymentShipmentStepReason.ModeOff, now.AddHours(-1));
+
+        var resp = await kit.Client.GetAsync(PendingUrl);
+        var body = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        var list = JsonSerializer.Deserialize<ShippingStepListDto>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        list.Items.Select(i => i.Customer).Should().Equal(
+            new BankCustomerRef(Hex(channel), handle, youTube),
+            new BankCustomerRef(Hex(plain), username, Instagram),
+            new BankCustomerRef(Hex(gone), null, youTube));
+        body.Should().NotContain(channelId).And.NotContain(goneChannelId, "kanal kimliği tele çıkmaz");
+    }
+
+    /// <summary>
     /// Liste öğesinin kart girdileri (Karar 22; B-W1 çekmeceleri): <c>debt</c> seçimin okuma anındaki güncel borcu, ödemenin kendi
     /// tahsisi düşülmüş (5×100 + 80'e 500 ⇒ 80), seçimli nedende boş; aynı kapsamın daha yeni isteği onaydaki kaydı "en yeni"den
     /// düşürünce de 80 (birim okunuyor: <c>Shortage</c> izleyicisinin birim kuralı, Karar 19); <c>pool</c> koşucunun (d)'sindeki
@@ -989,6 +1030,9 @@ public sealed class PanelShippingStepsControllerTests : IClassFixture<BankTransf
     }
 
     private static string Hex(Guid customer) => customer.ToString("N");
+
+    /// <summary>Üretilmiş YouTube kanal kimliği: <c>UC</c> + 22 karakter.</summary>
+    private static string NewChannelId() => "UC" + $"{Guid.NewGuid():N}"[..22];
 
     private static string NewLetters(int length) =>
         new(Enumerable.Range(0, length).Select(_ => (char)('a' + Random.Shared.Next(26))).ToArray());

@@ -57,7 +57,10 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// <para><b>Alanlar (§6, §12).</b> Açıklama maskelenir (<see cref="BankDescriptionMasker.Mask"/>; kayıtta zaten maskelidir, maske
 /// idempotenttir), silinmişse boş ve "silindi" işaretli; IBAN yalnız saklı maskesiyle. Gönderen adı, IBAN ve vergi özeti ve RawJson
 /// sorguya bile girmez (aday hesabının hareketi dışında: eşleştirici hareketin tamamını okur, tele hiçbiri yazılmaz). Müşteri
-/// projeksiyon Id'sinin hex'i, kullanıcı adı ve platformuyla döner; silinmiş müşterinin kullanıcı adı dönmez. Eşleşmeyenler'de elle
+/// projeksiyon Id'sinin hex'i, tanıtıcısı ve platformuyla döner; telin <c>username</c> alanı saklanan kullanıcı adını değil
+/// gösterilen tanıtıcıyı taşır (<see cref="CustomerHandle.For"/>: YouTube kanal kimliğinde görünen ad, o boşsa ad soyad; öbür her
+/// müşteride kullanıcı adının kendisi). Alan iki istemcide de salt gösterimdir, kimlik <c>id</c>'dir. Silinmiş müşterinin tanıtıcısı
+/// dönmez. Eşleşmeyenler'de elle
 /// eşlenmiş satır (karar anı dolu, dekontu yok; S3b Karar 2) yöneticinin seçtiği müşteriyi (<c>ActualWpfCustomerId</c>) önerinin
 /// yanında taşır (<c>manualCustomer</c>; KVKK boşalttıysa boş); öbür satırlarda ve listelerde boş. Onaylananlar'ın ödeme alanları
 /// (S3b Karar 18; <c>enabled</c> değilken de): ödemenin onay kaynağı (<c>ClosedByReceipt</c>'te dekontunki), onaylayan (hareketin son
@@ -70,7 +73,7 @@ namespace OrderDeck.LicenseServer.Services.Bank;
 /// (<see cref="ApprovalsAsync"/>). Revizyon yalnız hareketi silinmiş banka ödemesinde boştur.</para>
 ///
 /// <para><b>Nedenler ve dekont (Karar 19, §4.4).</b> Kodlar satırın <c>AskReasons</c>'ından (madde 11 ve "Hayır" onu değiştirir),
-/// metin değişkenleri (<c>requested</c>, dekontun müşterisinin kullanıcı adı) ve dekont adayı hareketin son
+/// metin değişkenleri (<c>requested</c>, dekontun müşterisinin tanıtıcısı) ve dekont adayı hareketin son
 /// <see cref="BankDecisionActions.Evaluated"/>/<see cref="BankDecisionActions.Reevaluated"/> olayının <c>DetailsJson</c>'ından.
 /// <c>awaiting</c>'de istekler önerinin kişisinindir (<see cref="PaymentExpectationReader"/>; canlı kira
 /// <c>RequestInProgress</c>, kapanmış isteklerin salt okunur tahsisleri <c>Allocations</c>); önerisiz satırda istek ve tahsis satırı yok,
@@ -639,6 +642,7 @@ public sealed class BankTransferReader(
 
         return parts.Select(p =>
         {
+            // Başvurunun Username'i gösterilen tanıtıcıdır (CustomerRefsAsync): metne kanal kimliği değil handle girer.
             var receiptUsername = p.Evaluation?.ReceiptPaymentId is { } receiptId && eventReceipts.TryGetValue(receiptId, out var r)
                 ? RefOf(r.Receipt.CustomerId)?.Username
                 : null;
@@ -756,14 +760,15 @@ public sealed class BankTransferReader(
             requests.Allocations.Select(a => new BankAllocationRowDto(
                 a.AllocationId, a.RecordId, Lower(a.Kind), a.Amount, a.ScopeKey, a.RequestedAt)).ToList());
 
-    /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
-    /// platform boş, silinmişse kullanıcı adı boş.</summary>
+    /// <summary>Müşteri başvuruları (sınıf özeti, "Alanlar"): asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) tanıtıcı ve
+    /// platform boş, silinmişse tanıtıcı boş.</summary>
     private Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(Guid license, IEnumerable<Guid> ids, CancellationToken ct) =>
         CustomerRefsAsync(db, license, ids, ct);
 
     /// <summary>Müşteri başvurularının tek kuralı (sınıf özeti, "Alanlar"; kargo adımı listesinin müşterisi de bunu okur, S3d planı
-    /// Görev 10): Id projeksiyon Id'sinin hex'i ("N"); asıl kayıt bulunamazsa (birleştirilmiş kopya, başka lisans) kullanıcı adı ve
-    /// platform boş, silinmişse kullanıcı adı boş. İzlemesiz okur.</summary>
+    /// Görev 10): Id projeksiyon Id'sinin hex'i ("N"); <c>Username</c> gösterilen tanıtıcıdır (<see cref="CustomerHandle.For"/>,
+    /// satırlar okunduktan sonra bellekte: YouTube kanal kimliği yerine görünen ad, o boşsa ad soyad). Asıl kayıt bulunamazsa
+    /// (birleştirilmiş kopya, başka lisans) tanıtıcı ve platform boş, silinmişse tanıtıcı boş (kural çağrılmaz). İzlemesiz okur.</summary>
     internal static async Task<Dictionary<Guid, BankCustomerRef>> CustomerRefsAsync(LicenseDbContext db, Guid license,
         IEnumerable<Guid> ids, CancellationToken ct)
     {
@@ -771,10 +776,11 @@ public sealed class BankTransferReader(
         if (wanted.Count == 0) return new Dictionary<Guid, BankCustomerRef>();
         var found = await db.WpfCustomerProjections.AsNoTracking()
             .Where(c => c.LicenseId == license && wanted.Contains(c.Id))
-            .Select(c => new { c.Id, c.Username, c.Platform, c.PurgedAt })
+            .Select(c => new { c.Id, c.Username, c.Platform, c.PurgedAt, c.DisplayName, c.FullName })
             .ToDictionaryAsync(c => c.Id, ct);
         return wanted.ToDictionary(id => id, id => found.TryGetValue(id, out var c)
-            ? new BankCustomerRef(id.ToString("N"), c.PurgedAt is null ? c.Username : null, c.Platform)
+            ? new BankCustomerRef(id.ToString("N"),
+                c.PurgedAt is null ? CustomerHandle.For(c.Platform, c.Username, c.DisplayName, c.FullName) : null, c.Platform)
             : new BankCustomerRef(id.ToString("N"), null, null));
     }
 

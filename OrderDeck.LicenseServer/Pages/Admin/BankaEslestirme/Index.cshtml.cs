@@ -21,7 +21,11 @@ namespace OrderDeck.LicenseServer.Pages.Admin.BankaEslestirme;
 /// başka her istisna programlama hatasıdır, yukarı gider (Obifin sayfasıyla aynı kural). Bildirime çevrilen hata günlüğe yalnız
 /// işleyici adı ve istisna türüyle düşer (<see cref="LogHandled"/>).</para>
 /// <para>Görünüme ham JSON ve IBAN/VKN hash'i çıkmaz (satır modeli onları taşımaz, sorgu okumaz); karşı IBAN yalnız
-/// maskeli. Açıklama ve kanıt admin'e gösterilir. KVKK'yla silinmiş müşterinin kullanıcı adı gösterilmez. Audit ayrıntısı
+/// maskeli. Açıklama ve kanıt admin'e gösterilir. Öneri ve Gerçek sütunları müşterinin gösterilen tanıtıcısını basar
+/// (<see cref="CustomerHandle.For"/>; ortak sözleşme 2026-12-19): kullanıcı adı, YouTube kanal kimliğiyle (<c>UC…</c>) kayıtlı
+/// müşteride ise görünen ad (<c>@handle</c>); arama listesinin etiketi de aynı tanıtıcıdır (<see cref="BankCustomerHit"/>). Kanıt
+/// metni (<c>username=…</c>) ve JS'siz kutunun tam kullanıcı adı yolu kimliktir, değişmez. KVKK'yla silinmiş müşterinin kullanıcı
+/// adı gösterilmez. Audit ayrıntısı
 /// yalnız müşteri kayıt numarasıdır (KVKK Ö-14; kullanıcı adı, açıklama, tutar, IBAN girmez); lisans seçili sayfanın her
 /// görüntülenmesi de denetime yazılır (<see cref="AuditEvents.BankPageView"/>, KVKK Ö-4). Kararı yazan çağrı (elle eşle,
 /// kaldır) ve ardından audit <see cref="CancellationToken.None"/> ile koşar: sınırlı admin işlemleridir; istek karar
@@ -133,6 +137,10 @@ public class IndexModel : PageModel
     }
 
     public sealed record LicenseOption(Guid Id, string Label);
+
+    /// <param name="ProposedUsername">Önerilen müşterinin gösterilen tanıtıcısı (<see cref="CustomerHandle.For"/>); silinmişse
+    /// <see cref="PurgedCustomerLabel"/>.</param>
+    /// <param name="ActualUsername">Gerçek müşterinin gösterilen tanıtıcısı, aynı kuralla.</param>
     public sealed record Row(Guid TransactionId, DateTimeOffset OccurredAt, decimal Amount, string Currency, string BankaKodu,
         string? Description, string? CounterpartyIbanMasked, string? ProposedUsername, PaymentMatchLayer Layer, decimal Confidence,
         string? Evidence, PaymentMatchStatus? Status, string? ActualUsername, Guid? PaymentId)
@@ -200,13 +208,16 @@ public class IndexModel : PageModel
         var matches = await _db.PaymentMatches.AsNoTracking()
             .Where(m => m.LicenseId == LicenseId && txIds.Contains(m.BankTransactionId))
             .ToDictionaryAsync(m => m.BankTransactionId, ct);
-        // Yalnız bu sayfanın önerdiği ya da bağlandığı müşteriler okunur.
+        // Yalnız bu sayfanın önerdiği ya da bağlandığı müşteriler okunur. Gösterilen ad tanıtıcıdır (CustomerHandle.For, satırlar
+        // okunduktan sonra bellekte): YouTube kanal kimliği yerine handle; silinmiş müşteride kural çağrılmaz.
         var customerIds = matches.Values.SelectMany(m => new[] { m.ProposedWpfCustomerId, m.ActualWpfCustomerId })
             .OfType<Guid>().Distinct().ToList();
         var names = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(c => c.LicenseId == LicenseId && customerIds.Contains(c.Id))
-            .Select(c => new { c.Id, c.Username, c.PurgedAt })
-            .ToDictionaryAsync(c => c.Id, c => c.PurgedAt == null ? c.Username : PurgedCustomerLabel, ct);
+            .Select(c => new { c.Id, c.Username, c.Platform, c.DisplayName, c.FullName, c.PurgedAt })
+            .ToDictionaryAsync(c => c.Id,
+                c => c.PurgedAt == null ? CustomerHandle.For(c.Platform, c.Username, c.DisplayName, c.FullName) : PurgedCustomerLabel,
+                ct);
         string? NameOf(Guid? id) => id is { } g && names.TryGetValue(g, out var u) ? u : null;
         Rows = txs.Select(t =>
         {

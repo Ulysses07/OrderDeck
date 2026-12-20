@@ -30,7 +30,7 @@ public sealed class PanelCustomerAccessTests(SqlServerContainerFixture sql)
     private static readonly string[] CardFields =
     [
         "customerId", "displayName", "username", "platform", "orderCount", "totalRevenue", "activeShipmentCount",
-        "firstOrderAt", "lastOrderAt", "recentOrders", "activeShipments", "wpfCustomerProjectionId",
+        "firstOrderAt", "lastOrderAt", "recentOrders", "activeShipments", "wpfCustomerProjectionId", "handle",
     ];
 
     private sealed record Member(Guid Id, HttpClient Client);

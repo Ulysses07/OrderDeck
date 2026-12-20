@@ -160,6 +160,188 @@ public class LabelPrintDocumentTests
         LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("Örnek Müşteri");
     }
 
+    /// <summary>Kalıba uyan kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string ChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void ResolveDisplayLabel_prints_the_handle_of_a_channel_id_label()
+    {
+        var channelId = ChannelId();
+        var label = MakeLabel(channelId, "@ornekkanal");
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("@ornekkanal");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]      // YouTube adı gelmeyen mesajda boş dize verir
+    [InlineData("   ")]
+    public void ResolveDisplayLabel_never_prints_the_channel_id_when_DisplayName_is_missing(string? displayName)
+    {
+        var channelId = ChannelId("Zq_7");
+        var label = MakeLabel(channelId, displayName);
+
+        var name = LabelPrintDocument.ResolveDisplayLabel(label);
+
+        name.Should().Be("YouTube …Zq_7", "kâğıda kimliğin tamamı değil, son dört karakterli yer tutucu basılır");
+        name.Should().NotContain(channelId);
+        LabelPrintDocument.BuildLines(name, "kod 5", 100m)[0].Text.Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void ResolveDisplayLabel_treats_a_channel_id_shaped_display_name_as_missing()
+    {
+        // Görünen ad alanına kanal kimliğinin kendisi yazılmış etiket: kâğıda kimlik bu yoldan da basılmaz.
+        var channelId = ChannelId("Zq_7");
+        var label = MakeLabel(channelId, channelId);
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be("YouTube …Zq_7");
+        LabelPrintDocument.WithPaperNames(new[] { label }, _ => "Örnek Müşteri")[0].DisplayName
+            .Should().Be("Örnek Müşteri", "adı yok sayılan etiketin kâğıdı Ad Soyad'la tamamlanır");
+    }
+
+    [Theory]
+    [InlineData("instagram", "ornek.hesap", "  Görünen Ad  ", "Görünen Ad")]   // görünen ad kırpılır (eskisi gibi)
+    [InlineData("instagram", "ornek.hesap", null, "ornek.hesap")]
+    [InlineData("tiktok", " bosluklu ", "   ", " bosluklu ")]                  // düşüş kırpılmaz (eskisi gibi)
+    [InlineData("youtube", "ornekkanal", "Örnek Müşteri", "Örnek Müşteri")]    // kanal kimliğiyle kayıtlı olmayan YouTube
+    public void ResolveDisplayLabel_is_unchanged_for_labels_without_a_channel_id(
+        string platform, string username, string? displayName, string expected)
+    {
+        var label = MakeLabel(username, displayName) with { Platform = platform };
+
+        // Bu işten önceki tanım, birebir.
+        var before = !string.IsNullOrWhiteSpace(label.DisplayName) ? label.DisplayName!.Trim() : label.Username;
+
+        LabelPrintDocument.ResolveDisplayLabel(label).Should().Be(before).And.Be(expected);
+    }
+
+    // ── WithPaperNames: görünen ad yoksa kâğıda Ad Soyad ─────────────────
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void WithPaperNames_prints_the_full_name_when_a_channel_id_label_has_no_display_name(string? displayName)
+    {
+        var channelId = ChannelId("Zq_7");
+        var labels = new[] { MakeLabel("@ayse_y", null), MakeLabel(channelId, displayName) };
+
+        var named = LabelPrintDocument.WithPaperNames(labels, l => l.Username == channelId ? "Örnek Müşteri" : "Başka Ad");
+
+        named.Should().HaveCount(2);
+        named[0].Should().BeSameAs(labels[0], "kanal kimliği olmayan etikete dokunulmaz");
+        named[1].Id.Should().Be(labels[1].Id, "işaretler etiket kimliğiyle eşleşir");
+        named[1].Username.Should().Be(channelId, "kimlik değişmez");
+        LabelPrintDocument.ResolveDisplayLabel(named[1]).Should().Be("Örnek Müşteri");
+        LabelPrintDocument.ResolveDisplayLabel(named[0]).Should().Be("@ayse_y");
+    }
+
+    [Fact]
+    public void WithPaperNames_leaves_the_placeholder_when_the_full_name_is_unknown()
+    {
+        var channelId = ChannelId("Zq_7");
+        var labels = new[] { MakeLabel(channelId, null) };
+
+        LabelPrintDocument.WithPaperNames(labels, _ => null).Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, _ => "   ").Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, null).Should().BeSameAs(labels);
+        LabelPrintDocument.WithPaperNames(labels, _ => throw new InvalidOperationException("arama düştü"))
+            .Should().BeSameAs(labels, "ad araması baskıyı düşürmez");
+        LabelPrintDocument.ResolveDisplayLabel(labels[0]).Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void WithPaperNames_reports_a_failed_lookup_once_per_batch_and_still_returns_the_labels()
+    {
+        // Ad araması hata verirse baskı sürer (yer tutucu basılır) ama hata sessiz kalmaz: parti başına bir bildirim.
+        var first = ChannelId("Zq_7");
+        var second = ChannelId("k9Lm");
+        var labels = new[] { MakeLabel(first, null), MakeLabel("@ayse_y", null), MakeLabel(second, "") };
+        var reports = new List<(Exception Error, int Count)>();
+
+        var named = LabelPrintDocument.WithPaperNames(labels,
+            _ => throw new InvalidOperationException("arama düştü"),
+            (error, count) => reports.Add((error, count)));
+
+        named.Should().BeSameAs(labels);
+        reports.Should().ContainSingle();
+        reports[0].Error.Should().BeOfType<InvalidOperationException>();
+        reports[0].Count.Should().Be(2, "adı tamamlanamayan iki kanal kimlikli etiket");
+    }
+
+    [Fact]
+    public void WithPaperNames_keeps_the_names_it_found_when_another_lookup_fails_and_stays_silent_on_success()
+    {
+        var ok = ChannelId("Zq_7");
+        var broken = ChannelId("k9Lm");
+        var labels = new[] { MakeLabel(ok, null), MakeLabel(broken, null) };
+        var reports = 0;
+
+        var named = LabelPrintDocument.WithPaperNames(labels,
+            l => l.Username == ok ? "Örnek Müşteri" : throw new InvalidOperationException("arama düştü"),
+            (_, count) => reports += count);
+
+        named[0].DisplayName.Should().Be("Örnek Müşteri");
+        named[1].Should().BeSameAs(labels[1]);
+        reports.Should().Be(1);
+
+        var silent = 0;
+        LabelPrintDocument.WithPaperNames(new[] { MakeLabel(ok, null) }, _ => "Örnek Müşteri", (_, _) => silent++);
+        silent.Should().Be(0);
+    }
+
+    [Fact]
+    public void WithPaperNames_ignores_a_channel_id_shaped_full_name()
+    {
+        // Ek 2: Ad Soyad alanında kimlik biçiminde bir değer varsa kâğıda o da basılmaz.
+        var channelId = ChannelId("Zq_7");
+        var labels = new[] { MakeLabel(channelId, null) };
+
+        var named = LabelPrintDocument.WithPaperNames(labels, _ => " " + channelId + " ");
+
+        named.Should().BeSameAs(labels);
+        LabelPrintDocument.ResolveDisplayLabel(named[0]).Should().Be("YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Printer_logs_a_failed_name_lookup_without_names_or_channel_ids()
+    {
+        var log = new RecordingLogger();
+        var printer = new LabelPrinter(new AppSettings(), log);
+        var channelId = ChannelId("Zq_7");
+
+        printer.OnPaperNameLookupFailed(new InvalidOperationException($"Örnek Müşteri {channelId}"), 3);
+
+        var entry = log.Entries.Should().ContainSingle().Subject;
+        entry.Level.Should().Be(Microsoft.Extensions.Logging.LogLevel.Warning);
+        entry.Message.Should().Contain("InvalidOperationException").And.Contain("3");
+        entry.Message.Should().NotContain(channelId).And.NotContain("Örnek Müşteri");
+        entry.Exception.Should().BeNull("hata iletisi değer taşıyabilir: günlüğe yalnız türü yazılır");
+    }
+
+    private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger<LabelPrinter>
+    {
+        public List<(Microsoft.Extensions.Logging.LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId,
+            TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception), exception));
+    }
+
+    [Fact]
+    public void WithPaperNames_never_looks_up_a_label_that_already_has_a_name()
+    {
+        var labels = new[] { MakeLabel(ChannelId(), "@ornekkanal"), MakeLabel("@ayse_y", null) };
+        var lookups = 0;
+
+        var named = LabelPrintDocument.WithPaperNames(labels, _ => { lookups++; return "Örnek Müşteri"; });
+
+        named.Should().BeSameAs(labels);
+        lookups.Should().Be(0);
+    }
+
     // ── "DÜZELTME" işareti (K5, 2026-10-12) ────────────────────────────
     // Fiyatı düzeltilmiş etiketin yeniden baskısında küçük kutulu işaret: eski (yanlış fiyatlı) kâğıt da
     // pakette durabilir. Sayfa gerçek yazıcı olmadan bir bit eşleme çizilir; işaretli ve işaretsiz baskı
