@@ -56,18 +56,18 @@ public sealed class PersonBalance
     /// S(a) ve üye başına bakiye. <paramref name="canonicalId"/> asıl kayıt olmalı (çağıran
     /// <see cref="CustomerIdResolver"/>'dan geçirir). Projeksiyon yoksa kişi yalnız a'dır.
     /// </summary>
-    public async Task<Person> MembersAsync(Guid licenseId, Guid canonicalId, CancellationToken ct)
+    public async Task<Person> MembersAsync(Guid licenseId, Guid canonicalId, CancellationToken ct, bool hold = false)
     {
-        var head = await _db.WpfCustomerProjections.AsNoTracking()
+        var head = await _db.WpfCustomerProjections.WithHoldLock(hold).AsNoTracking()
             .Where(p => p.LicenseId == licenseId && p.Id == canonicalId)
             .Select(p => new { p.GroupId, p.PurgedAt })
             .FirstOrDefaultAsync(ct);
         IReadOnlyList<PersonMembership.MemberRow> rows = head is not null && PersonMembership.IsGrouped(head.GroupId)
-            ? await PersonMembership.GroupMembersAsync(_db, licenseId, head.GroupId!, ct)
+            ? await PersonMembership.GroupMembersAsync(_db, licenseId, head.GroupId!, ct, hold)
             : [new PersonMembership.MemberRow(canonicalId, head?.PurgedAt is not null)];
 
         var ids = rows.Select(r => r.Id).ToList();
-        var balances = await _db.CustomerBalances.AsNoTracking()
+        var balances = await _db.CustomerBalances.WithHoldLock(hold).AsNoTracking()
             .Where(b => b.LicenseId == licenseId && ids.Contains(b.WpfCustomerId))
             .ToDictionaryAsync(b => b.WpfCustomerId, b => b.Balance, ct);
         var members = rows

@@ -273,6 +273,23 @@ public sealed class SalesCommandClientTests : IDisposable
     // ── stale ─────────────────────────────────────────────────────────────
 
     [Fact]
+    public async Task IadesiAlinmisSiparis_GuncelSatiriUygular_TekrarDenemez()
+    {
+        var id = await RemoteLabelAsync();
+        _server.MutateOrder(id, row => row with { Price = 175m });
+        _server.EnqueueProblem(FakeSalesServer.Commands, 409, "order-returned",
+            new Dictionary<string, object?> { ["current"] = new[] { _server.Order(id)!.ToItem() } });
+
+        var outcome = await _client.SendAsync(_client.Cancel([N(id)], "customer"));
+
+        outcome.IsApplied.Should().BeFalse();
+        outcome.Message.Should().Be("Bu siparişin iadesi alındı. İptal durumu değiştirilemez.");
+        Local(id).Price.Should().Be(175m);
+        Local(id).ServerVersion.Should().Be(2);
+        _server.CommandCalls.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task Iptalde_stale_guncel_satiri_uygular_ve_taze_surumle_ayni_kimlikle_bir_kez_yeniden_dener()
     {
         var order = await RemoteLabelAsync();
@@ -441,6 +458,43 @@ public sealed class SalesCommandClientTests : IDisposable
     }
 
     // ── 409'lar ───────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// İade kuralı açık lisansın sunucusu güncel olmayan masaüstünün komutunu 409 <c>client-update-required</c> ile
+    /// reddeder (iade planı G15). Arka plan gönderimi güncelleme sorusunu açmaz; operatörün işleminde mevcut soru süreç
+    /// başına bir kez açılır, satır içi metin her retle döner. Yerel satır değişmez. Masaüstü güncellenince aynı niyet
+    /// (aynı <c>CommandId</c>) bir kez uygulanır.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        var order = await RemoteLabelAsync(price: 90m, printed: false, tentative: true);
+        var before = Local(order);
+        _server.RequireClientUpdate(FakeSalesServer.SalesCommands);
+
+        var background = await _client.SendAsync(_client.ConfirmBackup(N(order), 120m), interactive: false);
+        background.Status.Should().Be(SalesCommandStatus.ClientUpdateRequired);
+        _prompt.Calls.Should().Be(0, "arka plan gönderimi güncelleme sorusunu açmaz");
+        for (var round = 0; round < 2; round++)
+        {
+            var outcome = await _client.SendAsync(background.Intent);
+            outcome.Status.Should().Be(SalesCommandStatus.ClientUpdateRequired);
+            outcome.Message.Should().Be(SalesCommandMessages.ClientUpdateRequired);
+            outcome.IsApplied.Should().BeFalse();
+        }
+        _prompt.Calls.Should().Be(1, "operatörün işleminde süreç başına bir kez");
+        Local(order).Should().BeEquivalentTo(before, "ret yerel satırı değiştirmez");
+
+        _server.ClientUpdated();
+        var applied = await _client.SendAsync(background.Intent);
+
+        applied.IsApplied.Should().BeTrue();
+        _server.CommandCalls.Should().HaveCount(4);
+        _server.CommandCalls.Select(c => c.Command.CommandId).Distinct().Should().ContainSingle("aynı niyet yeniden gider");
+        Local(order).IsTentativeBackup.Should().Be(0);
+        Local(order).Price.Should().Be(120m);
+        _prompt.Calls.Should().Be(1);
+    }
 
     private static readonly DateTimeOffset SignalAt = new(2026, 10, 10, 18, 14, 0, TimeSpan.Zero);
 

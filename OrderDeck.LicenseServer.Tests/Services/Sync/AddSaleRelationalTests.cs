@@ -449,6 +449,52 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
         (await FootprintAsync()).Should().Be(new Footprint(1, 1, 1, 1));
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansta (<see cref="License.StockCancellationEnabledAt"/> dolu) panel girişi. Masaüstü sürüm
+    /// kapısı (iade planı G15) panelin komut girişinden geçmez: <c>User-Agent</c>'sız <c>add-sale</c> ve
+    /// <c>cancel-unshipped</c> 409 <c>client-update-required</c> almaz (alt sınır bu fabrikada tanımsız; kapı uygulansaydı
+    /// kapalı-hata reddederdi). Panelden doğan satırın kaynak kopyası <see cref="Guid.Empty"/>'dir ve bağsızlığı
+    /// bilinir: iptali <see cref="StockCancellation.BeforeShipment"/>, tek +1 iade hareketi (G14). Aynı kişinin kaynak
+    /// kopyası bilinmeyen (v1) bağsız satırı aynı iptalde <see cref="StockCancellation.AwaitingLink"/> olur, +1 yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task IadeKuraliAcik_PanelGirisiKapilanmaz_PanelSatiriKargodanOnceIptal()
+    {
+        await AssertSqlServerAsync();
+        await _kit.WithDbAsync(async db =>
+            (await db.Licenses.SingleAsync(l => l.Id == _kit.LicenseId)).StockCancellationEnabledAt = T0.AddDays(-1));
+        var customer = await SeedCustomerAsync();
+        var product = await _kit.SeedProductAsync();
+        var sold = Guid.NewGuid();
+
+        Succeeded(await SellAsync(Guid.NewGuid(), Payload(customer.Copy, Line(sold, product, null, 150m))));
+
+        var session = await OffBroadcastSessionAsync(Day);
+        var legacyProduct = await _kit.SeedProductAsync();
+        var legacy = await _kit.SeedOrderAsync(session.Id, o =>
+        {
+            o.CustomerId = customer.Canonical.Id.ToString("N");
+            o.ProductId = legacyProduct;
+            o.OriginReplicaId = null;
+        });
+        await _kit.SeedSaleMovementAsync(legacy);
+        var panelOrder = await _kit.OrderAsync(sold);
+        panelOrder.OriginReplicaId.Should().Be(Guid.Empty, "ön koşul: panelden doğan satır");
+
+        Succeeded(await CancelUnshippedAsync(customer.Canonical.Id, [panelOrder, legacy]));
+
+        var cancelled = await _kit.OrderAsync(sold);
+        cancelled.CancelledAt.Should().Be(T0);
+        cancelled.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await _kit.MovementsAsync(sold)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+
+        var awaiting = await _kit.OrderAsync(legacy.Id);
+        awaiting.CancelledAt.Should().Be(T0);
+        awaiting.StockCancellation.Should().Be(StockCancellation.AwaitingLink, "v1 kaynaklı bağsızlık kanıt değildir");
+        (await _kit.MovementsAsync(legacy.Id)).Select(m => m.Quantity).Should().Equal(-1);
+    }
+
     // ── F1: satış ile acil kapatma (sales-sync disable) ──────────────────────
     //
     // Girişin mod okuması işlemden önce ve kilidi bırakarak yapılır. Satış günün kilidinden sonra lisansın modunu
@@ -554,6 +600,22 @@ public sealed class AddSaleRelationalTests : IAsyncLifetime
         return await service.ExecutePanelAsync(
             _kit.LicenseId, commandId, AddSaleCommandHandler.KindName,
             JsonSerializer.SerializeToElement(payload, WebJson), null, default);
+    }
+
+    /// <summary>Kişinin satırlarını panelin toplu iptaliyle, kendi DI kapsamında iptal eder; beklenen sürümler
+    /// satırlardan.</summary>
+    private async Task<SalesCommandReply> CancelUnshippedAsync(Guid customerId, IReadOnlyList<Order> orders)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<SalesCommandService>();
+        var payload = new
+        {
+            customerId = customerId.ToString("N"), items = orders.Select(o => o.Id).ToArray(), reason = "customer",
+        };
+        return await service.ExecutePanelAsync(
+            _kit.LicenseId, Guid.NewGuid(), CancelUnshippedCommandHandler.KindName,
+            JsonSerializer.SerializeToElement(payload, WebJson),
+            orders.Select(o => new SalesCommandExpectedDto(o.Id, o.SyncVersion)).ToList(), default);
     }
 
     /// <summary>Panelin gönderdiği biçim: müşterinin ham kimliği (küçük harf "N") ve satırlar.</summary>

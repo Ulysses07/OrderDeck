@@ -46,7 +46,9 @@ public sealed class PanelAccessFilterTests
         usage.Inherited.Should().BeFalse();
         typeof(PanelAccessAttribute).IsSealed.Should().BeTrue();
 
-        const PanelSection usable = PanelSection.All & ~PanelSection.Returns;
+        // G29: altı iade eylemi kuruldu; dokuz bölümün hepsi kullanılabilir, yalnız iade de.
+        const PanelSection usable = PanelSection.All;
+        PanelAccess.UsableSections.Should().Be(usable);
         var rules = new List<(string Name, PanelAccessAttribute Rule, Func<PanelSection, bool> Expected)>();
         for (var i = 0; i < 9; i++)
         {
@@ -83,11 +85,15 @@ public sealed class PanelAccessFilterTests
         }
         failures.Should().BeEmpty();
 
-        // Son kural: hiç bölüm ve henüz kurulu olmayan yalnız returns kapalı, kullanılabilir tek bölüm açık.
+        // Son kural: hiç bölüm kapalı; kullanılabilir tek bölüm, kurulan yalnız returns dahil, açık.
         var usableRule = new PanelAccessAttribute(PanelAudience.UsableSection);
-        foreach (var closed in new[] { PanelSection.None, PanelSection.Returns })
-            (await RunAsync(OperatorUser(Operator(closed)), Operator(closed), [usableRule])).Should().NotBeNull($"{closed}");
-        foreach (var open in new[] { PanelSection.Payments, PanelSection.Reports, PanelSection.Returns | PanelSection.Stock })
+        (await RunAsync(OperatorUser(Operator(PanelSection.None)), Operator(PanelSection.None), [usableRule]))
+            .Should().NotBeNull("hiç bölüm yok");
+        foreach (var open in new[]
+                 {
+                     PanelSection.Payments, PanelSection.Reports, PanelSection.Returns,
+                     PanelSection.Returns | PanelSection.Stock,
+                 })
             (await RunAsync(OperatorUser(Operator(open)), Operator(open), [usableRule])).Should().BeNull($"{open}");
 
         // Sahip: maske ve kural sonucu belirlemez; işaretsiz eylem de sahibe kapalı değildir.

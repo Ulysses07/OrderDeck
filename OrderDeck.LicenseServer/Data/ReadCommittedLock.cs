@@ -25,7 +25,8 @@ namespace OrderDeck.LicenseServer.Data;
 ///
 /// <para>Bekleyen okuma, beklediği işlemin de bekleyebileceği bir kilit tutmamalı: işlemin içinde, kendi yazımlarından sonra
 /// yapılan kilitli okuma kilitlenmeye (1205) açılır. Satış senkronunun çağıranları (oturum ve lisans modu okumaları) okumayı
-/// işlem açılmadan yapar. Dekont onayının Aynı/Ayrı araması
+/// ilk yazımdan önce yapar; işlemleri açıksa (iade planı G17) yalnız lisansın paylaşımlı iade kaynağını tutarlar, onu
+/// özel alan açılış komutu satır yazmadan önce alır. Kalp atışının mod okuması ayrı bağlamdadır. Dekont onayının Aynı/Ayrı araması
 /// (<see cref="Services.Bank.BankPaymentTraces.BankApprovedLikeAsync"/>; S3b planı Karar 11 c) bayrak açıkken ya da aday varken
 /// karar işleminin içinde okur: paylaşımlı banka karar kilidinden (<see cref="Services.Bank.BankDecisionAppLock"/>) sonra,
 /// kendi yazımlarından önce; beklerken yalnız o kilidi tutar. Döngü kurulmaz: bu kaynağı alan her yol (karar yazarları
@@ -48,6 +49,10 @@ public static class ReadCommittedLock
     /// </summary>
     public static IQueryable<T> WithRepeatableRead<T>(this DbSet<T> set) where T : class =>
         WithTableHint(set, "REPEATABLEREAD");
+
+    /// <summary>Son doğrulamada okunan satırları ve aralığa yeni girişleri işlem sonuna kadar korur.</summary>
+    internal static IQueryable<T> WithHoldLock<T>(this DbSet<T> set, bool hold = true) where T : class =>
+        hold ? WithTableHint(set, "HOLDLOCK") : set;
 
     private static IQueryable<T> WithTableHint<T>(DbSet<T> set, string hint) where T : class
     {

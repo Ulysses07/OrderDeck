@@ -9,7 +9,7 @@ public enum StockMovementReason
     /// <summary>Yayında satış — WPF sipariş senkronundan türer.</summary>
     Sale = 1,
 
-    /// <summary>Satışın iptali veya iadesi — satışın ters işaretlisi.</summary>
+    /// <summary>Satışın iptali — satışın ters işaretlisi. Fiziksel iade <see cref="Return"/> ile ayrı yazılır.</summary>
     CancelReturn = 2,
 
     /// <summary>Mal kabul / stok girişi — panelden elle.</summary>
@@ -17,6 +17,14 @@ public enum StockMovementReason
 
     /// <summary>Sayım düzeltmesi — sayılan ile defterin farkı kadar.</summary>
     CountAdjustment = 4,
+
+    /// <summary>Sağlam fiziksel dönüş (iade ya da değişimin dönen ürünü) — satışın +1 telafisi. Satış eski
+    /// iptalle zaten telafi edildiyse yazılmaz.</summary>
+    Return = 5,
+
+    /// <summary>Hasarlı fiziksel dönüşün tek fire satırı. Telafisiz satışta 0, eski +1 telafiden sonra −1; sıfır
+    /// miktarla yazılabilen tek gerekçe. Sipariş başına en fazla bir kez.</summary>
+    Waste = 6,
 }
 
 /// <summary>
@@ -55,15 +63,17 @@ public sealed class StockMovement
 
     /// <summary>
     /// <b>İşaretli</b> miktar: satış negatif, giriş/iade pozitif. Sıfır satır
-    /// hiç yazılmaz (mutabakat sıfır farkı üretmez).
+    /// yazılmaz (mutabakat sıfır farkı üretmez); tek istisna hasarlı dönüşün ilk
+    /// <see cref="StockMovementReason.Waste"/> satırıdır.
     /// </summary>
     public int Quantity { get; set; }
 
     public StockMovementReason Reason { get; set; }
 
     /// <summary>
-    /// Kaynak sipariş — <see cref="StockMovementReason.Sale"/> ve
-    /// <see cref="StockMovementReason.CancelReturn"/> için dolu, elle girişlerde
+    /// Kaynak sipariş — <see cref="StockMovementReason.Sale"/>,
+    /// <see cref="StockMovementReason.CancelReturn"/>, <see cref="StockMovementReason.Return"/> ve
+    /// <see cref="StockMovementReason.Waste"/> için dolu, elle girişlerde ve sayımda
     /// null. FK <b>değil</b>: <c>Order</c> ile <c>StockMovement</c> aynı işlemde
     /// yazılıyor ve sipariş kimliği WPF'ten geliyor; sert bağ kurmak senkronu
     /// kırılgan yapardı. Mutabakat bu kolonu indeksten okur.
@@ -78,7 +88,8 @@ public sealed class StockMovement
     /// <summary>
     /// <b>İş zamanı</b> — hareketin gerçekte olduğu an. Geçmişe dönük olabilir:
     /// WPF çevrimdışıyken satılan sipariş kendi <c>AddedAt</c> damgasıyla saatler
-    /// sonra ulaşır.
+    /// sonra ulaşır. <see cref="StockMovementReason.Return"/> ve
+    /// <see cref="StockMovementReason.Waste"/> için iade paketinin anıdır.
     /// </summary>
     public DateTimeOffset OccurredAt { get; set; }
 
@@ -89,6 +100,7 @@ public sealed class StockMovement
     /// </summary>
     public DateTimeOffset CreatedAt { get; set; }
 
-    /// <summary>Elle girişlerde işlemi yapan operatör; senkrondan gelenlerde null.</summary>
+    /// <summary>Elle girişlerde ve iade paketinin dönüş ve fire hareketlerinde işlemi yapan operatör; sahipte ve
+    /// senkrondan gelenlerde null.</summary>
     public Guid? CreatedByOperatorId { get; set; }
 }

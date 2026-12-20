@@ -52,6 +52,10 @@ public sealed record SyncedSessionDto(
 /// <param name="PrintBatchId">v2: basış kimliği (048); sunucu en çok 40 karakter kabul eder.</param>
 /// <param name="ShipmentId">v2: kargo bağı. Mod Off'ta boş değer de bir değerdir (bağ yok, K4): her zaman yerel
 /// değer gönderilir.</param>
+/// <param name="CancelledBeforeShipment">Etiket bu dosya henüz sevk edilmeden iptal edildiyse gönderilir.</param>
+/// <param name="CancelledAfterShipment">Aynı saniyedeki yeniden iptali ayıran açık sevk sonrası işareti.</param>
+/// <param name="ReplayUndo">Sevk öncesi geri almanın ara gönderimi. Yeni satış bildirimi ve sipariş etiketi üretmez.</param>
+/// <param name="UndoOperationId">Yanıtı alınamayan geri alma yeniden gönderildiğinde değişmez.</param>
 public sealed record SyncOrderItem(
     System.Guid Id,
     System.Guid? SessionId,
@@ -77,7 +81,11 @@ public sealed record SyncOrderItem(
     int? PrintSeq = null,
     System.DateTimeOffset? PriceCorrectedAt = null,
     decimal? PaidPrice = null,
-    System.Guid? ShipmentId = null);
+    System.Guid? ShipmentId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledAfterShipment = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReplayUndo = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] System.Guid? UndoOperationId = null);
 
 /// <param name="CatalogAware">
 /// Bu istemcinin <c>SyncOrderItem.ProductId</c>/<c>ProductVariantId</c>
@@ -118,7 +126,9 @@ public sealed record SyncedOrderDto(
 /// eski sunucuda boş.</param>
 /// <param name="IgnoredUnits">Yazılmayan birimler: <c>price</c>, <c>cancel</c>, <c>backup</c>, <c>shipment</c>,
 /// <c>print</c>.</param>
-/// <param name="Current">Sunucunun güncel satırı (akış öğesi biçiminde); <c>ignored</c> ve <c>rejected</c>'da dolu.</param>
+/// <param name="Current">Sunucunun güncel satırı. Ara geri alma yazılamadıysa <c>applied</c> için de döner.</param>
+/// <param name="CancelAccepted">İptal birimi yazılabildi mi? Eşit değerler tek başına onay değildir.</param>
+/// <param name="UndoReceiptOnly">Olağan gönderimde önceki geri almanın onayı. Yeni düzenlemeler bekler.</param>
 public sealed record SyncedOrderV2Dto(
     System.Guid Id,
     int? Version,
@@ -127,7 +137,9 @@ public sealed record SyncedOrderV2Dto(
     string? Status,
     System.Collections.Generic.IReadOnlyList<string>? IgnoredUnits,
     string? Reason,
-    SalesOrderItem? Current)
+    SalesOrderItem? Current,
+    bool? CancelAccepted = null,
+    bool UndoReceiptOnly = false)
 {
     public const string StatusApplied = "applied";
     public const string StatusIgnored = "ignored";

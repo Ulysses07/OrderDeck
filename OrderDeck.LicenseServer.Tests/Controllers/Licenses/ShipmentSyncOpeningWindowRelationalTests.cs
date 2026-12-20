@@ -9,6 +9,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
+using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
 using OrderItem = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.Item;
 using OrderResult = OrderDeck.LicenseServer.Tests.Controllers.Licenses.OrderSyncV2Tests.V2Result;
 
@@ -36,7 +37,9 @@ public sealed class ShipmentSyncOpeningWindowRelationalTests : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        _factory = new RelationalApiFactory(await _sql.CreateDatabaseAsync());
+        _factory = new WindowFactory(await _sql.CreateDatabaseAsync());
+        using (var scope = _factory.Services.CreateScope())
+            scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Database.IsSqlServer().Should().BeTrue();
         var (_, customerId, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         _customerId = customerId;
         _client = _factory.CreateClient();
@@ -203,6 +206,193 @@ public sealed class ShipmentSyncOpeningWindowRelationalTests : IAsyncLifetime
         (await OrderAsync(order.Id)).ShipmentId.Should().BeNull();
     }
 
+    // ── İlk Shipped aktarımı ve yeni kargolama (iade planı 2026-12-16 G16) ─────
+
+    private static readonly DateTimeOffset SoldAt = Kit.StartedAt.AddMinutes(10);
+    private static readonly DateTimeOffset FileCreatedAt = Kit.StartedAt.AddHours(2);
+    private static readonly DateTimeOffset HeldAt = Kit.StartedAt.AddHours(3);
+    private static readonly DateTimeOffset ShippedAt = Kit.StartedAt.AddHours(4);
+    private static readonly DateTimeOffset CancelledAt = Kit.StartedAt.AddHours(5);
+
+    /// <summary>
+    /// İlk Shipped aktarımı yeni kargolama değildir (G16). İade kuralı açık lisansta açılış penceresindeki kopya, kargodan
+    /// sonra iptal edilmiş ve dosyasına bağlı satışı ile kargolanmış dosyayı gönderir; aynı veri bir kez sipariş önce, bir
+    /// kez dosya önce gelir. Sipariş önce gelirse iptal dosyayı bekler (<see cref="StockCancellation.AwaitingShipment"/>);
+    /// dosya ilk gelişinde Shipped olduğundan karar <see cref="StockCancellation.AfterShipment"/> olur ve bağ çözülmez —
+    /// iptal kargo anında olsaydı yerelde bağ orada çözülmüştü. Dosya önce gelirse sipariş gerçek Shipped durumunu okur
+    /// (G14). İki sırada da net −1, aynı bağ, Shipped dosya, iade adayı satış ve eşit hareket sayısı; dosyanın tekrarı hiçbir
+    /// şeyi değiştirmez. Etkinleştirmeden önce kalmış, defterde satışı olmayan bağlı satır yalnız dosya geldi diye ilk
+    /// satışını yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task Acilis_IlkShipped_IkiGelisSirasiEsit()
+    {
+        var outcomes = new List<(int Net, int Movements)>();
+        foreach (var fileFirst in new[] { false, true })
+        {
+            var (kit, window, product) = await WindowKitAsync();
+            var customer = Guid.NewGuid().ToString("N");
+            var fileId = Guid.NewGuid();
+            var legacy = await kit.SeedOrderAsync(null, o =>
+            {
+                o.CustomerId = customer; o.ProductId = product; o.ShipmentId = fileId;
+            });
+            await EnableAsync(kit);
+            var sale = CancelledSale(product, customer, fileId);
+            var file = new ShipmentItem(fileId, customer, "shipped", 9999m, FileCreatedAt, null, ShippedAt);
+
+            if (fileFirst)
+            {
+                await WindowShipmentsAsync(kit, window, file);
+                await WindowOrdersAsync(kit, window, sale);
+            }
+            else
+            {
+                await WindowOrdersAsync(kit, window, sale);
+                var waiting = await kit.OrderAsync(sale.Id);
+                waiting.StockCancellation.Should().Be(StockCancellation.AwaitingShipment, "dosya henüz sunucuda yok");
+                waiting.ShipmentId.Should().Be(fileId);
+                (await BalanceAsync(kit, product)).Should().Be(4, "kargo kararı beklenirken artış yok");
+
+                await WindowShipmentsAsync(kit, window, file);
+                (await kit.OrderAsync(sale.Id)).SyncVersion.Should().Be(waiting.SyncVersion + 1,
+                    "karar dosyayla bir kez çözülür");
+            }
+
+            var settled = await kit.OrderAsync(sale.Id);
+            await WindowShipmentsAsync(kit, window, file);
+
+            var order = await kit.OrderAsync(sale.Id);
+            order.SyncVersion.Should().Be(settled.SyncVersion, "kargolanmış dosyanın tekrarı siparişe dokunmaz");
+            order.ShipmentId.Should().Be(fileId, "ürün kolideydi: ilk Shipped aktarımı bağı çözmez");
+            order.ShipmentSetAt.Should().BeNull();
+            order.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+            // İade adayı: kargolanmış dosyaya bağlı, henüz iadesi kaydedilmemiş satış.
+            order.ReturnBatchId.Should().BeNull();
+            order.ReturnedAs.Should().BeNull();
+            (await kit.ShipmentAsync(fileId)).Status.Should().Be(ShipmentStatus.Shipped);
+            (await kit.MovementsAsync(sale.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+                .Equal((-1, StockMovementReason.Sale));
+            (await kit.MovementsAsync(legacy.Id)).Should().BeEmpty("eski satıra dosya geldi diye ilk satış yazılmaz");
+            (await kit.OrderAsync(legacy.Id)).ShipmentId.Should().Be(fileId);
+
+            outcomes.Add((await BalanceAsync(kit, product) - 5, await MovementCountAsync(kit)));
+        }
+
+        outcomes.Should().Equal([(-1, 2), (-1, 2)], "iki geliş sırasında da net −1, mal kabulü ve tek satış");
+    }
+
+    /// <summary>
+    /// Var olan açık dosyanın kargolanması yeni kargolamadır (G16): normal bağ kuralı sürer. İade kuralı açık lisansta
+    /// pencerenin iptal edilmiş, dosyasına bağlı satışı dosyadan önce gelir ve dosyayı bekler. Dosya ilk gelişinde Held
+    /// olduğundan iptal kargodan öncedir (<see cref="StockCancellation.BeforeShipment"/>): kabulle tek +1 yazılır, bağ
+    /// kalır. Aynı dosya sonra kargolanınca türetilmiş dosyada o anda iptalli satışın bağı çözülür; karar sabit, net 0.
+    /// İki tekrarda sürüm, bağ ve hareketler değişmez.
+    /// </summary>
+    [Fact]
+    public async Task MevcutHeld_SimdiSevk_IptalliBagCozulur()
+    {
+        var (kit, window, product) = await WindowKitAsync();
+        await EnableAsync(kit);
+        var customer = Guid.NewGuid().ToString("N");
+        var fileId = Guid.NewGuid();
+        var sale = CancelledSale(product, customer, fileId);
+        await WindowOrdersAsync(kit, window, sale);
+        var waiting = await kit.OrderAsync(sale.Id);
+        waiting.StockCancellation.Should().Be(StockCancellation.AwaitingShipment, "ön koşul: dosya henüz yok");
+        (await BalanceAsync(kit, product)).Should().Be(4);
+
+        var held = new ShipmentItem(fileId, customer, "held", 9999m, FileCreatedAt, HeldAt, null);
+        await WindowShipmentsAsync(kit, window, held);
+        var open = await kit.OrderAsync(sale.Id);
+        open.StockCancellation.Should().Be(StockCancellation.BeforeShipment, "dosya ilk gelişinde açıktı");
+        open.ShipmentId.Should().Be(fileId, "açık dosyada bağ kalır");
+        open.SyncVersion.Should().Be(waiting.SyncVersion + 1);
+        (await kit.MovementsAsync(sale.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+            .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+        (await BalanceAsync(kit, product)).Should().Be(5);
+        var opened = await kit.ShipmentAsync(fileId);
+        opened.Status.Should().Be(ShipmentStatus.Held);
+        opened.AmountDerivedAt.Should().NotBeNull("pencerenin yeni dosyası türetilmiştir");
+
+        var before = DateTimeOffset.UtcNow;
+        for (var round = 0; round < 2; round++)
+        {
+            await WindowShipmentsAsync(kit, window, held with { Status = "shipped", ShippedAt = ShippedAt });
+            (await kit.ShipmentAsync(fileId)).Status.Should().Be(ShipmentStatus.Shipped);
+            var order = await kit.OrderAsync(sale.Id);
+            order.ShipmentId.Should().BeNull("türetilmiş dosyada kargo anında iptal edilmiş satışın bağı çözülür");
+            order.ShipmentSetAt.Should().BeOnOrAfter(before);
+            order.StockCancellation.Should().Be(StockCancellation.BeforeShipment, "verilmiş karar sabit");
+            order.SyncVersion.Should().Be(open.SyncVersion + 1, "bağ bir kez çözülür");
+            (await kit.MovementsAsync(sale.Id)).Should().HaveCount(2, "tekrarda hareket sayısı sabit");
+            (await BalanceAsync(kit, product)).Should().Be(5, "net 0");
+        }
+    }
+
+    /// <summary>Mod On lisansı (kitin), açılış penceresindeki kopya (kip değişiminden önce kayıtlı, kipi görmemiş) ve mal
+    /// kabulüyle 5 adetlik ürün. İade kuralı ayrıca açılır (<see cref="EnableAsync"/>).</summary>
+    private async Task<(Kit Kit, Guid Window, Guid Product)> WindowKitAsync()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.On);
+        var window = Guid.NewGuid();
+        await kit.SeedReplicaAsync(window, DateTimeOffset.UtcNow.AddDays(-2));
+        var product = await kit.SeedProductAsync();
+        await kit.WithDbAsync(db =>
+        {
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(),
+                LicenseId = kit.LicenseId,
+                ProductId = product,
+                Quantity = 5,
+                Reason = StockMovementReason.Entry,
+                OccurredAt = Kit.StartedAt,
+                CreatedAt = Kit.StartedAt,
+            });
+            return Task.CompletedTask;
+        });
+        return (kit, window, product);
+    }
+
+    /// <summary>Lisansın iade kuralını açar (G38'in tek yazımının yerine).</summary>
+    private static Task EnableAsync(Kit kit) => kit.WithDbAsync(async db =>
+        (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt =
+            DateTimeOffset.UtcNow.AddMinutes(-1));
+
+    /// <summary>Kargodan sonra iptal edilmiş, dosyasına bağlı katalog satışı (yerelde bağ kargo anında çözülmedi).</summary>
+    private static OrderItem CancelledSale(Guid product, string customer, Guid fileId) =>
+        OrderSyncV2Tests.NewItem(null) with
+        {
+            CustomerId = customer, ProductId = product, ShipmentId = fileId, AddedAt = SoldAt,
+            PrintedAt = SoldAt.AddMinutes(1), CancelledAt = CancelledAt, CancelReason = "customer",
+        };
+
+    /// <summary>Pencerenin kargo gönderimi, güncel masaüstü başlığıyla (iade kuralının sürüm kapısı, G15).</summary>
+    private static async Task<List<SalesShipmentItem>> WindowShipmentsAsync(
+        Kit kit, Guid window, params ShipmentItem[] items)
+    {
+        using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync",
+            new { shipments = items, replicaId = window, protocol = 2, seenMode = 0 });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        return (await response.Content.ReadFromJsonAsync<List<SalesShipmentItem>>())!;
+    }
+
+    /// <summary>Pencerenin katalog bilen etiket gönderimi; her satır alınır.</summary>
+    private static async Task WindowOrdersAsync(Kit kit, Guid window, params OrderItem[] items)
+    {
+        using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/orders/sync",
+            new { orders = items, catalogAware = true, format = 2, replicaId = window, protocol = 2, seenMode = 0 });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        (await response.Content.ReadFromJsonAsync<List<OrderResult>>())!.Should().OnlyContain(r => r.Status == "applied");
+    }
+
+    private static Task<int> BalanceAsync(Kit kit, Guid product) => kit.ReadDbAsync(db => db.StockMovements
+        .Where(m => m.LicenseId == kit.LicenseId && m.ProductId == product).SumAsync(m => m.Quantity));
+
+    private static Task<int> MovementCountAsync(Kit kit) => kit.ReadDbAsync(db => db.StockMovements
+        .CountAsync(m => m.LicenseId == kit.LicenseId));
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private sealed record ShipmentItem(
@@ -344,5 +534,15 @@ public sealed class ShipmentSyncOpeningWindowRelationalTests : IAsyncLifetime
             await SeedReplicaAsync(license.Id, window, modeChangedAt.AddDays(-2));
             return (license.Id, window, modeChangedAt);
         }
+    }
+
+    /// <summary>Gerçek SQL Server; iade kuralının masaüstü alt sınırı kitin WPF sürümünde (G15). Kuralı açılmamış
+    /// lisansın örnekleri etkilenmez.</summary>
+    private sealed class WindowFactory(string connection) : RelationalApiFactory(connection)
+    {
+        protected override IDictionary<string, string?> ExtraConfig => new Dictionary<string, string?>
+        {
+            [OrderReturnsConfiguredApiFactory.ConfigKey] = SalesSyncConfiguredApiFactory.MinClientVersion,
+        };
     }
 }

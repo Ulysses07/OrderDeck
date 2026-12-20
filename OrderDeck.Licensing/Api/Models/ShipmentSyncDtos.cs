@@ -10,7 +10,8 @@ public sealed record SyncShipmentItem(
     decimal CumulativeAmount,
     DateTimeOffset CreatedAt,
     DateTimeOffset? HeldAt,
-    DateTimeOffset? ShippedAt);
+    DateTimeOffset? ShippedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid[]? UnorderedCancellationIds = null);
 
 /// <param name="ReplicaId">v2 zarfı (spec 2026-10-13 §4.0, §7.1): kopya kimliği, <c>Protocol = 2</c> ve görülen kip.
 /// Sunucu v2'de dosyanın boş <c>OriginReplicaId</c>'sini çağıranla doldurur ve yanıtı akış öğesi

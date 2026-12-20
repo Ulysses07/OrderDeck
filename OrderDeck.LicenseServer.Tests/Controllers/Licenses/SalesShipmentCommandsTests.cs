@@ -1018,6 +1018,43 @@ public sealed class SalesShipmentCommandsTests
                 new { ShipmentId = (Guid?)file.Id, SyncVersion = 1, ShipmentSetAt = (DateTimeOffset?)null });
     }
 
+    [Fact]
+    public async Task Decision_ship_now_iade_kurali_acikken_sevk_oncesi_iptalin_bagini_geri_kurmaz()
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt = StartedAt;
+        });
+        var customer = NewCustomer();
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var product = await kit.SeedProductAsync();
+        var file = await kit.SeedShipmentAsync(customer, ShipmentStatus.Held, 100m, derived: true);
+        var order = await kit.SeedOrderAsync(session, o =>
+        {
+            o.CustomerId = customer;
+            o.ProductId = product;
+            o.ShipmentId = file.Id;
+            o.ShipmentSetAt = file.CreatedAt;
+        });
+        await kit.SeedSaleMovementAsync(order);
+
+        using var cancel = await kit.SendAsync(kit.Cancel(Guid.NewGuid(), "customer", order));
+        cancel.StatusCode.Should().Be(HttpStatusCode.OK, await cancel.Content.ReadAsStringAsync());
+        var cancelled = await kit.OrderAsync(order.Id);
+        cancelled.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        cancelled.ShipmentId.Should().Be(file.Id);
+
+        var version = (await kit.ShipmentAsync(file.Id)).Version;
+        using var ship = await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), file.Id, "ship-now", version));
+        ship.StatusCode.Should().Be(HttpStatusCode.OK, await ship.Content.ReadAsStringAsync());
+        var saved = await kit.OrderAsync(order.Id);
+        saved.ShipmentId.Should().BeNull();
+        saved.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        (await Kit.ReadAsync(ship)).Orders.Should().ContainSingle().Which.ShipmentId.Should().BeNull();
+        (await kit.MovementsAsync(order.Id)).Select(m => m.Quantity).Should().Equal(-1, 1);
+    }
+
     /// <summary>
     /// §7.2, §4.10-6: kargoya verirken iptalli bağ yalnız TÜRETİLMİŞ dosyada çözülür. Kabul edilmiş (türetilmemiş,
     /// <c>--accept-shipment</c>) dosyanın saklanan tutarı iptalle düşmez, o siparişi de içerir; bağı çözülseydi sipariş

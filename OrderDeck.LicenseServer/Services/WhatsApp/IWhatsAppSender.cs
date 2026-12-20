@@ -33,6 +33,8 @@ public sealed record WhatsAppTemplate(string Name, string LanguageCode, IReadOnl
 /// değilse <see cref="ErrorCode"/>/<see cref="ErrorMessage"/>.</summary>
 public sealed record WhatsAppSendResult(bool Ok, string? MessageId, string? ErrorCode, string? ErrorMessage)
 {
+    public const string Unconfirmed = "unconfirmed";
+
     public static WhatsAppSendResult Success(string messageId) => new(true, messageId, null, null);
     public static WhatsAppSendResult Failure(string? code, string? message) => new(false, null, code, message);
 }

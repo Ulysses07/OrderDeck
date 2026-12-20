@@ -38,5 +38,6 @@
     <ProjectReference Include="..\OrderDeck.Chat\OrderDeck.Chat.csproj" />
     <ProjectReference Include="..\OrderDeck.Labeling\OrderDeck.Labeling.csproj" />
     <ProjectReference Include="..\OrderDeck.App\OrderDeck.App.csproj" />
+    <ProjectReference Include="..\OrderDeck.LicenseServer\OrderDeck.LicenseServer.csproj" />
   </ItemGroup>
 </Project>

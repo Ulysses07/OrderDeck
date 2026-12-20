@@ -24,6 +24,7 @@ public sealed class SalesCommandRejection : Exception
     public const string CodeCustomerUnavailable = "customer-unavailable";
     public const string CodeOffBroadcastPrice = "off-broadcast-price";
     public const string CodeSelectionChanged = "selection-changed";
+    public const string CodeOrderReturned = "order-returned";
 
     private SalesCommandRejection(
         int statusCode,
@@ -291,6 +292,19 @@ public sealed class SalesCommandRejection : Exception
     public static SalesCommandRejection SelectionChanged(IReadOnlyList<Guid> orderIds) =>
         new(StatusCodes.Status409Conflict, CodeSelectionChanged,
             "Seçilen satırlardan bazıları bu arada kargoya çıktı ya da değişti; listeyi yenileyip yeniden seçin.",
+            new Dictionary<string, object?> { ["orderIds"] = orderIds },
+            withCurrent: true);
+
+    /// <summary>
+    /// 409 <c>order-returned</c> (<c>cancel</c>, <c>uncancel</c>; iade planı 2026-12-16 G19): siparişin fiziksel dönüşü
+    /// "İade geldi" ekranında işlendi, para ve stok etkisi paket kaydında sabitlendi. İade satışı iptal etmez, iptali de
+    /// geri almaz; iptal ya da geri alma artık müşterinin borcunu değiştirirdi. Kalıcıdır, yeniden denenmez; hiçbir şey
+    /// yazılmaz. Ret iadeli siparişleri (<c>orderIds</c>, Id'ye göre sıralı) ve komutun siparişlerinin güncel hâlini
+    /// (<c>current</c>) taşır.
+    /// </summary>
+    public static SalesCommandRejection OrderReturned(IReadOnlyList<Guid> orderIds) =>
+        new(StatusCodes.Status409Conflict, CodeOrderReturned,
+            "Bu sipariş İade geldi ekranında işlendi; iptali artık değiştirilemez.",
             new Dictionary<string, object?> { ["orderIds"] = orderIds },
             withCurrent: true);
 

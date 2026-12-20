@@ -45,6 +45,7 @@ public sealed class LicensesWpfStockPullController : ControllerBase
 {
     private readonly LicenseDbContext _db;
     private readonly StockBalanceService _balances;
+    private readonly TimeProvider _clock;
 
     // Kararlılık ufku: commit sırası damga sırasına eşit DEĞİL. Bir yazıcı
     // (sipariş senkron ucu) damgasını okuduktan sonra commit'e kadar onlarca
@@ -63,10 +64,14 @@ public sealed class LicensesWpfStockPullController : ControllerBase
     // yansır.
     private static readonly TimeSpan StabilityHorizon = TimeSpan.FromSeconds(60);
 
-    public LicensesWpfStockPullController(LicenseDbContext db, StockBalanceService balances)
+    /// <param name="clock">Kararlılık ufkunun saati. Varsayılan <see cref="TimeProvider.System"/>; testler eşiği
+    /// sabit saatle sınar.</param>
+    public LicensesWpfStockPullController(
+        LicenseDbContext db, StockBalanceService balances, TimeProvider? clock = null)
     {
         _db = db;
         _balances = balances;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public sealed record StockBalancePullItem(
@@ -106,7 +111,7 @@ public sealed class LicensesWpfStockPullController : ControllerBase
 
         take = Math.Clamp(take, 1, 1000);
 
-        var horizon = DateTimeOffset.UtcNow - StabilityHorizon;
+        var horizon = _clock.GetUtcNow() - StabilityHorizon;
 
         var page = await _db.StockMovements
             .Where(m => m.LicenseId == licenseId

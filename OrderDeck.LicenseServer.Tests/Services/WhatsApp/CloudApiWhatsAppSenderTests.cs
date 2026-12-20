@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Services.WhatsApp;
@@ -78,7 +79,8 @@ public sealed class CloudApiWhatsAppSenderTests
         HttpStatusCode status = HttpStatusCode.OK,
         string? body = null,
         string contentType = "application/json",
-        Exception? throwOnSend = null)
+        Exception? throwOnSend = null,
+        ILogger<CloudApiWhatsAppSender>? logger = null)
     {
         var handler = new CapturingHandler(status, body ?? OkBody, contentType, throwOnSend);
         var sender = new CloudApiWhatsAppSender(
@@ -88,7 +90,7 @@ public sealed class CloudApiWhatsAppSenderTests
                 GraphBaseUrl = "https://graph.test/",
                 GraphApiVersion = "v25.0",
             }),
-            NullLogger<CloudApiWhatsAppSender>.Instance);
+            logger ?? NullLogger<CloudApiWhatsAppSender>.Instance);
         return (sender, handler);
     }
 
@@ -223,6 +225,42 @@ public sealed class CloudApiWhatsAppSenderTests
         result.Ok.Should().BeFalse();
         result.ErrorCode.Should().Be("network");
         result.ErrorMessage.Should().Contain("no route to host");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("""{"messages":[{"id":null}]}""")]
+    [InlineData("""{"messages":[{"id":" "}]}""")]
+    [InlineData("""{"messages":[{"id":42}]}""")]
+    public async Task Success_without_confirmed_id_is_uncertain(string body)
+    {
+        var (sender, _) = Build(body: body);
+        var result = await sender.SendTextAsync(Ctx, Alici, Guid.NewGuid().ToString("N"));
+        result.Ok.Should().BeFalse();
+        result.ErrorCode.Should().Be("unconfirmed");
+    }
+
+    private sealed class Capture : ILogger<CloudApiWhatsAppSender>
+    {
+        public List<string> Lines { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Lines.Add(formatter(state, exception) + exception);
+    }
+
+    [Fact]
+    public async Task Provider_details_stay_out_of_logs()
+    {
+        var marker = Guid.NewGuid().ToString("N");
+        var log = new Capture();
+        var body = JsonSerializer.Serialize(new { error = new { code = 131047, message = marker, error_data = new { details = marker } } });
+        var (sender, _) = Build(HttpStatusCode.BadRequest, body, logger: log);
+        var result = await sender.SendTextAsync(Ctx, Alici, marker);
+        result.ErrorMessage.Should().Contain(marker);
+        log.Lines.Should().ContainSingle().Which.Should().Contain("131047").And.NotContain(marker);
     }
 
     [Fact]

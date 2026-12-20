@@ -19,6 +19,9 @@ public sealed record SalesCommandExpectedDto(Guid? OrderId, int? Version);
 /// <param name="Kind">Komut türü (<c>cancel</c>, <c>uncancel</c>, …); bilinmeyen tür 400 <c>unknown-kind</c>.</param>
 /// <param name="Payload">Türe özgü yük; türün işleyicisi tipli okur.</param>
 /// <param name="Expected">İstemcinin gördüğü satır sürümleri (iyimser eşzamanlılık). Kapsamı türe özgüdür.</param>
+/// <param name="CatalogAware">İsteğe bağlı katalog beyanı (iade planı G15); bugünkü WPF göndermez. Yalnız iade kuralı açık
+/// lisansın sürüm kapısı okur: açık <c>false</c> reddedilir, yoksa katalog desteği sürüm eşiğinden belirlenir, <c>true</c>
+/// sürüm koşulunu kaldırmaz. Komutun içeriğine ve özetine girmez.</param>
 public sealed record SalesCommandRequest(
     Guid? CommandId,
     string? Kind,
@@ -26,7 +29,8 @@ public sealed record SalesCommandRequest(
     List<SalesCommandExpectedDto>? Expected,
     Guid? ReplicaId = null,
     int? Protocol = null,
-    int? SeenMode = null) : ISalesEnvelopeFields;
+    int? SeenMode = null,
+    bool? CatalogAware = null) : ISalesEnvelopeFields;
 
 /// <summary>
 /// Başarılı komutun (ve yeniden oynatmanın) yanıtı (§4.6 adım 7). Satırlar akış öğesi biçimindedir

@@ -74,6 +74,51 @@ public static class SalesCommandLock
         $"off-broadcast:{licenseId:N}:{day.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}";
 
     /// <summary>
+    /// Bir lisansın iade kuralı kaynağı (iade planı 2026-12-16 G17, G38): sipariş yazıcıları ve sayım SQL işlemini açar
+    /// açmaz <b>ilk kilit</b> olarak bunu <see cref="SharedMode"/> alır, damgayı
+    /// (<c>License.StockCancellationEnabledAt</c>) ancak ondan sonra okur; kuralı açan komut (G38) aynı kaynağı
+    /// <see cref="ExclusiveMode"/> alıp damgayı yazar. Kilit işlemin sonuna dek tutulur: damga okunduktan sonra
+    /// açılış araya giremez, açılış sürerken de yazıcı eski değeri okuyamaz.
+    /// </summary>
+    public static string OrderReturnsResource(Guid licenseId) => $"order-returns:{licenseId:N}";
+
+    /// <summary>
+    /// Yazıcının ilk kilidi (G17): <see cref="OrderReturnsResource"/> üzerinde <see cref="SharedMode"/>. Paylaşımlı
+    /// tutanlar birbirini beklemez; yalnız açılış komutunun özel kilidini bekler.
+    /// </summary>
+    /// <exception cref="SalesCommandRejection">Açılış <see cref="DefaultTimeout"/> içinde bitmedi: 409 <c>stale</c>.</exception>
+    public static Task AcquireOrderReturnsSharedAsync(LicenseDbContext db, Guid licenseId, CancellationToken ct) =>
+        AcquireAsync(db, OrderReturnsResource(licenseId), DefaultTimeout, ct, SharedMode);
+
+    /// <summary>
+    /// Kuralı açan komutun ilk kilidi (G38): <see cref="OrderReturnsResource"/> üzerinde <see cref="ExclusiveMode"/>.
+    /// Damgayı okuyan yazıcıların işlemleri bitene dek bekler; alındıktan sonra yeni yazıcı damgayı ancak komutun commit ya
+    /// da geri almasından sonra okur.
+    /// </summary>
+    /// <exception cref="SalesCommandRejection"><paramref name="timeout"/> içinde alınamadı: 409 <c>stale</c>.</exception>
+    public static Task AcquireOrderReturnsExclusiveAsync(
+        LicenseDbContext db, Guid licenseId, TimeSpan timeout, CancellationToken ct) =>
+        AcquireAsync(db, OrderReturnsResource(licenseId), timeout, ct, ExclusiveMode);
+
+    /// <summary>
+    /// Müşterilerin kargo kilitlerini (<see cref="ShipmentResource"/>) tekil ve adlarının ordinal sırasıyla alır (G17): iptal,
+    /// banka adımları ve kargo komutları aynı adı ister, iki yazıcı birbirini kilitlenmeye sokmaz. Müşteriler çağıranın çözdüğü
+    /// asıl kayıtlardır.
+    /// </summary>
+    public static async Task AcquireShipmentsAsync(
+        LicenseDbContext db, Guid licenseId, IReadOnlyCollection<string> canonicalCustomers, CancellationToken ct)
+    {
+        var resources = canonicalCustomers
+            .Where(c => !string.IsNullOrEmpty(c))
+            .Select(c => ShipmentResource(licenseId, c))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        foreach (var resource in resources)
+            await AcquireAsync(db, resource, DefaultTimeout, ct);
+    }
+
+    /// <summary>
     /// Kilidi açık işlemde alır. İşlem yoksa (ilişkisel sağlayıcıda) programlama hatasıdır: kilit bir şeyi korumazdı.
     /// </summary>
     /// <param name="lockMode">Yalnız <see cref="ExclusiveMode"/> (varsayılan) ya da <see cref="SharedMode"/>.</param>

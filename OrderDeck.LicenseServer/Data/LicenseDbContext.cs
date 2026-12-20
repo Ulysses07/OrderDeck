@@ -113,6 +113,9 @@ public class LicenseDbContext : DbContext
     public DbSet<ProductBroadcastCode> ProductBroadcastCodes => Set<ProductBroadcastCode>();
     public DbSet<ProductPhoto> ProductPhotos => Set<ProductPhoto>();
     public DbSet<StockMovement> StockMovements => Set<StockMovement>();
+    public DbSet<OrderUndoReceipt> OrderUndoReceipts => Set<OrderUndoReceipt>();
+    public DbSet<ReturnBatch> ReturnBatches => Set<ReturnBatch>();
+    public DbSet<PendingExchange> PendingExchanges => Set<PendingExchange>();
     public DbSet<BarcodeCounter> BarcodeCounters => Set<BarcodeCounter>();
     public DbSet<IysConsent> IysConsents => Set<IysConsent>();
     public DbSet<IysConsentEvent> IysConsentEvents => Set<IysConsentEvent>();
@@ -605,6 +608,30 @@ public class LicenseDbContext : DbContext
             // Dosya türetmesi (DM7): bağlı siparişler; bağsızlar indekste yok.
             b.HasIndex(o => new { o.LicenseId, o.ShipmentId })
                 .HasFilter("[ShipmentId] IS NOT NULL");
+            // İade ve iptalde stok (iade planı 2026-12-16 G10). Yeni alanlar boş bırakılabilir, göç doldurmaz.
+            b.Property(o => o.ReturnEligibleAmount).HasPrecision(18, 2);
+            // Tek iade: paket bağı SyncVersion ile birlikte jeton. Paket kaydı siparişi "aynı lisans, boş bağ, okunan
+            // sürüm" koşuluyla günceller; iki paket aynı satırı yazamaz.
+            b.Property(o => o.ReturnBatchId).IsConcurrencyToken();
+            // Paket bağı lisans sınırını taşır: (LicenseId, ReturnBatchId) yalnız aynı lisansın paketine gider. Sipariş
+            // ve paket lisansla kaskadla gider; aralarındaki bağ NoAction (ikinci kaskad yolu olmasın).
+            b.HasOne<ReturnBatch>().WithMany()
+                .HasForeignKey(o => new { o.LicenseId, o.ReturnBatchId })
+                .OnDelete(DeleteBehavior.NoAction);
+            // Paketin satırları; iade edilmemiş siparişler indekste yok.
+            b.HasIndex(o => new { o.LicenseId, o.ReturnBatchId })
+                .HasFilter("[ReturnBatchId] IS NOT NULL");
+            // Değişim notunun kaynak bağı lisans sınırını taşısın diye (bkz. PendingExchange): (LicenseId, Id) tekil.
+            b.HasAlternateKey(o => new { o.LicenseId, o.Id });
+        });
+
+        mb.Entity<OrderUndoReceipt>(b =>
+        {
+            b.HasKey(r => new { r.LicenseId, r.OrderId, r.ReplicaId, r.OperationId });
+            b.HasOne<Order>().WithMany()
+                .HasForeignKey(r => new { r.LicenseId, r.OrderId })
+                .HasPrincipalKey(o => new { o.LicenseId, o.Id })
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         // WhatsApp template sync (PR 2026-05-15): WPF PaymentSettings replikası.
@@ -1197,6 +1224,8 @@ public class LicenseDbContext : DbContext
             b.HasIndex(t => t.DrawGroupId)
              .HasFilter("[DrawGroupId] IS NOT NULL")
              .HasDatabaseName("IX_CustomerBalanceTransactions_DrawGroupId");
+            // İade paketinin alacak bağı lisans sınırını taşısın diye (bkz. ReturnBatch): (LicenseId, Id) tekil.
+            b.HasAlternateKey(t => new { t.LicenseId, t.Id });
         });
 
         // Ortak bakiye denetiminin taban çizgisi (spec §3.1, §7.3). Projeksiyona FK yok, çünkü
@@ -1916,13 +1945,72 @@ public class LicenseDbContext : DbContext
                 .HasFilter("[RequestId] IS NOT NULL");
             // Mutabakat: WHERE LicenseId=… AND OrderId IN (…) — sipariş senkron
             // paketinin mevcut hareketlerini bulur. LicenseId anahtarda olmasa
-            // her isabet için ana tabloya key lookup gerekirdi; Include ile
-            // sorgunun okuduğu üç sütun da yaprakta durduğundan sorgu covering
-            // olur, ana tabloya hiç gitmez. Yayın boyunca sürekli koşan sıcak
+            // her isabet için ana tabloya key lookup gerekirdi. Include'daki üç
+            // sütun yaprakta durur. İade planı G12'den beri sorgu Reason'ı da
+            // okur (iade ve fire hareketlerini ayırmak için); Reason Include'da
+            // olmadığından her isabet satırı için ana tabloya key lookup yapılır.
+            // Include'a eklemek bir göç ister. Yayın boyunca sürekli koşan sıcak
             // yol: WPF her sipariş güncellemesinde paketi yeniden gönderiyor ve
             // paket başına 200 sipariş id'sine kadar çıkabiliyor.
             b.HasIndex(m => new { m.LicenseId, m.OrderId })
                 .IncludeProperties(m => new { m.ProductId, m.ProductVariantId, m.Quantity });
+        });
+
+        // İade paketi (iade planı 2026-12-16 G10). Anahtar lisans başına istemci kimliği: aynı lisansta ikinci kayıt
+        // birincil anahtarda reddedilir. Lisansla kaskadla gider; diğer bağlar lisans sınırlı ve NoAction.
+        mb.Entity<ReturnBatch>(b =>
+        {
+            b.HasKey(r => new { r.LicenseId, r.Id });
+            b.HasOne<License>().WithMany()
+                .HasForeignKey(r => r.LicenseId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(r => r.ShippingFee).HasPrecision(18, 2);
+            b.Property(r => r.Original).HasPrecision(18, 2);
+            b.Property(r => r.ReturnFee).HasPrecision(18, 2);
+            b.Property(r => r.Credit).HasPrecision(18, 2);
+            b.Property(r => r.MessageText).HasMaxLength(1000);
+            b.Property(r => r.TemplateName).HasMaxLength(200);
+            b.Property(r => r.TemplateLanguageCode).HasMaxLength(16);
+            b.Property(r => r.SenderWabaId).HasMaxLength(64);
+            b.Property(r => r.SenderPhoneNumberId).HasMaxLength(64);
+            b.Property(r => r.ProviderMessageId).HasMaxLength(128);
+            b.Property(r => r.MessageVersion).IsConcurrencyToken();
+            // Alacağın tek hareketi aynı lisansta ve en çok bir pakette.
+            b.HasOne<CustomerBalanceTransaction>().WithMany()
+                .HasForeignKey(r => new { r.LicenseId, r.CreditTransactionId })
+                .HasPrincipalKey(t => new { t.LicenseId, t.Id })
+                .OnDelete(DeleteBehavior.NoAction);
+            b.HasIndex(r => new { r.LicenseId, r.CreditTransactionId })
+                .IsUnique()
+                .HasFilter("[CreditTransactionId] IS NOT NULL");
+        });
+
+        // Bekleyen değişim notu (G10). Kaynak sipariş başına tek not; aynı varyanta ayrı siparişlerden birden çok not
+        // olabilir. Paket ve kaynak bağı lisans sınırlı ve NoAction. Katalog bağı bilerek yok: hedef kayıt anındaki
+        // değerleriyle saklanır, ürün silme ve pasifleştirme davranışı değişmez.
+        mb.Entity<PendingExchange>(b =>
+        {
+            b.HasKey(p => new { p.LicenseId, p.Id });
+            b.HasOne<License>().WithMany()
+                .HasForeignKey(p => p.LicenseId).OnDelete(DeleteBehavior.Cascade);
+            b.HasOne<ReturnBatch>().WithMany()
+                .HasForeignKey(p => new { p.LicenseId, p.BatchId })
+                .OnDelete(DeleteBehavior.NoAction);
+            b.HasOne<Order>().WithMany()
+                .HasForeignKey(p => new { p.LicenseId, p.SourceOrderId })
+                .HasPrincipalKey(o => new { o.LicenseId, o.Id })
+                .OnDelete(DeleteBehavior.NoAction);
+            b.Property(p => p.Size).HasMaxLength(CatalogLimits.AxisValue);
+            b.Property(p => p.Color).HasMaxLength(CatalogLimits.AxisValue);
+            b.Property(p => p.Status).IsConcurrencyToken();
+            b.HasIndex(p => new { p.LicenseId, p.SourceOrderId }).IsUnique();
+            // Açık notlar (Open = 0): lisans altında (CreatedAt, Id) sayfalama ve varyant başına sayım. Kapanan notlar
+            // indekste yok.
+            b.HasIndex(p => new { p.LicenseId, p.CreatedAt, p.Id })
+                .HasFilter("[Status] = 0")
+                .HasDatabaseName("IX_PendingExchanges_Open_LicenseId_CreatedAt_Id");
+            b.HasIndex(p => new { p.LicenseId, p.ProductId, p.ProductVariantId })
+                .HasFilter("[Status] = 0")
+                .HasDatabaseName("IX_PendingExchanges_Open_LicenseId_ProductId_ProductVariantId");
         });
 
         // Seed SKUs

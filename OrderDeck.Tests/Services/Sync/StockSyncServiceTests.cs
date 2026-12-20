@@ -824,6 +824,100 @@ public class StockSyncServiceTests
         w.Waiting.Should().Be(0);
     }
 
+    /// <summary>
+    /// İade planı G21: sunucuda fiziksel dönüşü işlenmiş yerleşik satış (replika 19) yerelde iptal edilir,
+    /// G20'nin v1 <c>order-returned</c> reddi iptali geri alır. Düzeltme yanıt anında (2100) ve isteğin
+    /// lisansıyla tek bekleyen düşüm açar; aynı yanıtın tekrarı süreyi uzatmaz. Panel iadesi yalnız
+    /// sunucudan çekilir (mutlak 20). Tam +120'de başlayan, erken başlayıp geç biten, yarım kalan ve seçimi
+    /// uçuşta değişen tur beklemeyi kapatmaz; yalnız 2220'den sonra başlayan tam turun boş son sayfası
+    /// kapatır. Sonraki turda aynı mutlak bakiyenin tekrarı toplamı değiştirmez.
+    /// </summary>
+    [Fact]
+    public async Task G20Duzeltmesi_YalnizUygunTurKapatir_SonrakiTurSabit()
+    {
+        using var w = new Waits();
+        var main = w.Sell(settled: true);
+        w.SeedReplica(19);
+        w.Labels.GetPendingStockDeltas(w.Pid).Should().BeEmpty("yerleşik satışın düşümü replikada");
+        w.Card.Should().Be(19);
+
+        // Yerel iptal (iade sonrası, sunucudan habersiz): düşüm replikada kalır, kart yükselmez.
+        w.Labels.MarkCancelled([main], 2000, CancelReasonCodes.Customer);
+        w.Labels.GetPendingStockDeltas(w.Pid).Should().BeEmpty();
+        w.Card.Should().Be(19);
+        w.Labels.HasUnsynced().Should().BeTrue();
+
+        // G20: v1 yanıtı iptali reddeder, güncel sunucu satırı iptalsiz.
+        var verdict = new LabelPushVerdict(main, w.Labels.GetById(main)!.Revision, LabelPushVerdictKind.Rejected,
+            [SalesPushUnits.Cancel], "order-returned",
+            new LabelServerState(Version: 3, Price: 100m, PriceCorrectedAt: null, PaidPrice: null,
+                CancelledAt: null, CancelReason: null, IsTentativeBackup: false, ShipmentId: null,
+                PrintedAt: 200, PrintBatchId: null, PrintSeq: null));
+        var apply = new SalesPushApply(w.Db, w.Provider);
+        var result = apply.Apply(verdict, 2100, w.IdA);
+        result.Status.Should().Be(LabelPushApplyStatus.Applied);
+        result.ChangedUnits.Should().Equal(SalesPushUnits.Cancel);
+        w.Labels.GetById(main)!.CancelledAt.Should().BeNull();
+        w.Labels.HasUnsynced().Should().BeFalse("iletim onayı kuyruğu boşaltır");
+        w.Labels.GetPendingStockDeltas(w.Pid).Should().Equal(new PendingStockDelta(w.Pid, null, 1));
+        w.WaitOwner(main).Should().Be(w.IdA.ToString("N"), "isteğin lisansı");
+        StockSyncedAt(w, main).Should().Be(2100, "yanıt anı");
+
+        apply.Apply(verdict, 2150, w.IdA).Status.Should().Be(LabelPushApplyStatus.AlreadyAcknowledged);
+        StockSyncedAt(w, main).Should().Be(2100, "yinelenen yanıt süreyi uzatmaz");
+
+        // Erken tur: sunucunun mutlak 20'si (satış −1, dönüş +1) gelir, düşüm bir kez sürer.
+        await w.Round(2200, () => w.Page(20));
+        w.Card.Should().Be(19);
+        w.Waiting.Should().Be(1);
+
+        // Tam onay + 120'de başlayan tur kapatmaz.
+        await w.Round(2220, () => w.Page(20));
+        w.Waiting.Should().Be(1, "2220 eşiği geçmez");
+
+        // Erken başlayıp geç biten tur kapatmaz: başlangıç sayılır.
+        await w.Round(2219, () => { w.Clock.Now = 2300; return w.Page(20); });
+        w.Waiting.Should().Be(1, "tur 2219'da başladı");
+
+        // Yarım kalan tur kapatmaz.
+        var calls = 0;
+        await w.Round(2300, () => calls++ == 0
+            ? w.Page(true, (w.Pid, null, 20))
+            : throw new HttpRequestException("ikinci sayfada ağ koptu"));
+        w.Waiting.Should().Be(1, "son sayfaya varılmadı");
+
+        // Seçimi uçuşta değişen tur kapatmaz.
+        await w.Round(2300, () =>
+        {
+            w.License.CurrentLicenseKey = w.KeyB;
+            w.License.CurrentLicenseKey = w.KeyA;
+            return w.Page(20);
+        });
+        w.Waiting.Should().Be(1, "lisans seçimi uçuşta değişti");
+        w.Card.Should().Be(19, "eksik hiçbir ara turda ikiye çıkmaz");
+
+        // Uygun tam tur: boş son sayfa da geçerli.
+        await w.Round(2400, () => w.Page());
+        w.Waiting.Should().Be(0);
+        w.Labels.GetPendingStockDeltas(w.Pid).Should().BeEmpty();
+        w.Card.Should().Be(20, "mutlak bakiye dönüşü taşır, yerel düşüm kalktı");
+
+        // Sonraki turlar: aynı mutlak bakiyenin tekrarı ve boş sayfa toplamı değiştirmez.
+        await w.Round(2500, () => w.Page(20));
+        await w.Round(2600, () => w.Page(20));
+        await w.Round(2700, () => w.Page());
+        w.Card.Should().Be(20);
+        w.Replica.GetForProduct(w.Pid).Should().ContainSingle().Which.Quantity.Should().Be(20);
+        w.Labels.GetPendingStockDeltas(w.Pid).Should().BeEmpty();
+        StockSyncedAt(w, main).Should().Be(2100, "kapanan bekleme yerleşik kalır");
+    }
+
+    private static long? StockSyncedAt(Waits w, string id)
+    {
+        using var c = w.Db.Open();
+        return c.ExecuteScalar<long?>("SELECT StockSyncedAt FROM Label WHERE Id = @id", new { id });
+    }
+
     [Fact]
     public async Task BesYuzBirBekleyen_SayfalamaDisindaHttpYok()
     {

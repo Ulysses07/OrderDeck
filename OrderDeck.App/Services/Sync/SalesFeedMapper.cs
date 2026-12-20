@@ -66,7 +66,8 @@ internal static class SalesFeedMapper
         PrintBatchId: o.PrintBatchId,
         PrintSeq: o.PrintSeq,
         PriceCorrectedAt: o.PriceCorrectedAt?.ToUnixTimeSeconds(),
-        PaidPrice: o.PaidPrice);
+        PaidPrice: o.PaidPrice,
+        CancelSubsecondTicks: o.CancelledAt?.UtcTicks % TimeSpan.TicksPerSecond);
 
     public static SalesFeedShipment ToCore(SalesShipmentItem s) => new(
         Id: s.Id.ToString("N"),

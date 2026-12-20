@@ -292,6 +292,7 @@ public sealed class SalesBackfillRepository
             @"UPDATE Label SET
                   Revision = CASE WHEN SyncedAt IS NOT NULL THEN Revision + 1 ELSE Revision END,
                   SyncedAt = NULL,
+                  ServerCancelledAt = CASE WHEN @cancel THEN NULL ELSE ServerCancelledAt END,
                   StockSyncedAt = CASE WHEN @stock THEN NULL ELSE StockSyncedAt END,
                   StockWaitLicenseId = CASE WHEN @stock THEN NULL ELSE StockWaitLicenseId END,
                   StockInReplica = CASE

@@ -218,7 +218,7 @@ public sealed class SalesFeedRepository
     // ── sipariş ──────────────────────────────────────────────────────────
 
     private const string ReadLabelSql = @"
-        SELECT l.CustomerId, l.Price, l.PriceCorrectedAt, l.PaidPrice, l.CancelledAt, l.CancelReason,
+        SELECT l.CustomerId, l.Price, l.PriceCorrectedAt, l.PaidPrice, l.CancelledAt, l.CancelSubsecondTicks, l.CancelReason,
                l.IsTentativeBackup, l.ShipmentId, l.PrintedAt, l.PrintBatchId, l.PrintSeq,
                l.ProductId, l.ProductVariantId, l.IsShippingFee, l.SyncedAt, l.StockSyncedAt, l.StockWaitLicenseId, l.StockInReplica,
                l.ServerVersion, s.Origin AS SessionOrigin
@@ -231,13 +231,15 @@ public sealed class SalesFeedRepository
     private static readonly string InsertLabelSql = @"
         INSERT INTO Label
           (Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code, Price, AddedAt, PrintedAt,
-           CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted, IsTentativeBackup, ParentLabelId, ShipmentId,
+           CancelledAt, ServerCancelledAt, CancelSubsecondTicks, CancelReason, IsShippingFee, IsBackupPromoted,
+           IsTentativeBackup, ParentLabelId, ShipmentId,
            ProductId, ProductVariantId, PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion,
            SyncedAt, StockSyncedAt)
         VALUES
           (@Id, @SessionId, " + CustomerIdSql.Resolve("@CustomerId") + @", @Platform, @Username, @DisplayName,
            @MessageText, @Code, @Price, @AddedAt, @PrintedAt,
-           @CancelledAt, @CancelReason, @IsShippingFee, @IsBackupPromoted, @IsTentativeBackup, @ParentLabelId,
+           @CancelledAt, @CancelledAt, @CancelSubsecondTicks, @CancelReason, @IsShippingFee, @IsBackupPromoted,
+           @IsTentativeBackup, @ParentLabelId,
            @ShipmentId, @ProductId, @ProductVariantId, @PrintBatchId, @PrintSeq, @PriceCorrectedAt, @PaidPrice,
            @Version, @Now, @Now)";
 
@@ -252,6 +254,8 @@ public sealed class SalesFeedRepository
                PriceCorrectedAt  = CASE WHEN @wPrice = 1 THEN @PriceCorrectedAt ELSE PriceCorrectedAt END,
                PaidPrice         = CASE WHEN @wPrice = 1 THEN @PaidPrice ELSE PaidPrice END,
                CancelledAt       = CASE WHEN @wCancel = 1 THEN @CancelledAt ELSE CancelledAt END,
+               ServerCancelledAt = @CancelledAt,
+               CancelSubsecondTicks = @CancelSubsecondTicks,
                CancelReason      = CASE WHEN @wCancel = 1 THEN @CancelReason ELSE CancelReason END,
                IsTentativeBackup = CASE WHEN @wBackup = 1 THEN @IsTentativeBackup ELSE IsTentativeBackup END,
                ShipmentId        = CASE WHEN @wShipment = 1 THEN @ShipmentId ELSE ShipmentId END,
@@ -338,7 +342,7 @@ public sealed class SalesFeedRepository
                     DisplayName = masked ? null : order.DisplayName,
                     MessageText = masked ? "" : order.MessageText,
                     order.Code, Price = (double)order.Price, order.AddedAt, order.PrintedAt,
-                    order.CancelledAt, order.CancelReason,
+                    order.CancelledAt, order.CancelSubsecondTicks, order.CancelReason,
                     IsShippingFee = order.IsShippingFee ? 1 : 0,
                     IsBackupPromoted = order.IsBackupPromoted ? 1 : 0,
                     IsTentativeBackup = order.IsTentativeBackup ? 1 : 0,
@@ -361,7 +365,10 @@ public sealed class SalesFeedRepository
                     catchUp = 1;
                 }
                 var link = LinkFill(local, order);
-                if (changed.Count > 0 || versionChanged || link || local.StockSyncedAt is null)
+                // İki iptal aynı saniyeye sığabilir. Akışın kesri yalnızca o
+                // iptale aittir, önceki kararın kesri sonraki gönderime sızmasın.
+                if (changed.Count > 0 || versionChanged || link || local.StockSyncedAt is null
+                    || local.CancelSubsecondTicks != order.CancelSubsecondTicks)
                 {
                     var stock = local.Confirm(now, licenseId, order.CancelledAt, order.IsTentativeBackup, linked: link);
                     void Write() => WriteUnits(conn, tx, order, changed, link, stock);
@@ -444,6 +451,7 @@ public sealed class SalesFeedRepository
             o.PriceCorrectedAt,
             PaidPrice = (double?)o.PaidPrice,
             o.CancelledAt,
+            o.CancelSubsecondTicks,
             o.CancelReason,
             IsTentativeBackup = o.IsTentativeBackup ? 1 : 0,
             o.ShipmentId,
@@ -741,6 +749,7 @@ public sealed class SalesFeedRepository
         public decimal Price { get; set; }
         public long? PriceCorrectedAt { get; set; }
         public decimal? PaidPrice { get; set; }
+        public long? CancelSubsecondTicks { get; set; }
         public string? CancelReason { get; set; }
         public string? ShipmentId { get; set; }
         public long? PrintedAt { get; set; }

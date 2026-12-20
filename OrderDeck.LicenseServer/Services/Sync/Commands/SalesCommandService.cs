@@ -21,6 +21,10 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 /// <list type="number">
 ///   <item><b>İstek.</b> v2 zarfı (aksi 400 <c>invalid-envelope</c>), <c>commandId</c>, kayıtlı bir tür (aksi 400
 ///   <c>unknown-kind</c>), beklenen sürümler ve türün yükü (400). Lisans sahipliğini uç denetler (404).</item>
+///   <item><b>İade kuralının sürüm kapısı</b> (iade planı G15, <see cref="OrderReturnsClientGate"/>): lisansın iade kuralı
+///   açıksa istemcinin <c>User-Agent</c> sürümü <c>OrderReturns:MinClientVersion</c>'ı karşılamalı ve zarf açıkça
+///   <c>catalogAware = false</c> taşımamalı; aksi 409 <c>client-update-required</c>. Kalp atışından ve yeniden oynatmadan
+///   ÖNCE: uyumsuz istek kopya kaydı yazmaz, kayıtlı komutun tekrarı da reddedilir.</item>
 ///   <item><b>Kalp atışı ve kapılar.</b> İstek kopyanın kalp atışıdır (<see cref="SalesReplicaService.AcceptAsync"/>).
 ///   Mod Off ise 409 <c>mode-off</c>: bugünkü (v0.9.10) davranış değişmez, komut hiçbir şey yazmaz. Alt sürüm
 ///   (<c>SalesSync:MinClientVersion</c>) tanımsız ya da ayrıştırılamıyorsa, ya da istemcinin <c>User-Agent</c>'taki sürümü
@@ -106,7 +110,7 @@ public sealed class SalesCommandService
         };
 
     /// <summary>İki sürüm kapısının (satış senkronu ve banka) ortak metni: bugünkü WPF ikisini aynı tanır.</summary>
-    private const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
+    internal const string ClientUpdateRequiredDetail = "Bu işlem için uygulamanın güncel sürümü gerekiyor.";
 
     private static readonly JsonSerializerOptions ResultJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -120,6 +124,7 @@ public sealed class SalesCommandService
     private readonly SalesSyncOptions _options;
     private readonly BankOptions _bank;
     private readonly OffBroadcastOptions _offBroadcast;
+    private readonly OrderReturnsClientGate _returnsGate;
     private readonly ILogger<SalesCommandService> _log;
     private readonly TimeProvider _clock;
 
@@ -136,6 +141,7 @@ public sealed class SalesCommandService
         IOptions<SalesSyncOptions> options,
         IOptions<BankOptions> bankOptions,
         IOptions<OffBroadcastOptions> offBroadcastOptions,
+        OrderReturnsClientGate returnsGate,
         ILogger<SalesCommandService> log,
         TimeProvider? clock = null)
     {
@@ -149,6 +155,7 @@ public sealed class SalesCommandService
         _options = options.Value;
         _bank = bankOptions.Value;
         _offBroadcast = offBroadcastOptions.Value;
+        _returnsGate = returnsGate;
         _log = log;
         _clock = clock ?? TimeProvider.System;
     }
@@ -170,6 +177,10 @@ public sealed class SalesCommandService
             licenseId, commandId, envelope.ReplicaId, userAgent, handler, request.Expected, request.Payload ?? default,
             async () =>
             {
+                // İade planı G15: kalp atışından ve yeniden oynatmadan önce; panel girişi masaüstü değildir, geçmez.
+                if (!await _returnsGate.AllowsAsync(
+                        licenseId, "sales/commands", userAgent, catalogDenied: request.CatalogAware == false, ct))
+                    return ClientUpdateRequired();
                 var context = await _replicas.AcceptAsync(licenseId, envelope, userAgent, "sales/commands", ct);
                 if (context.Mode != SalesSyncMode.On) return ModeOff();
                 return ClientVersion.IsAtLeast(ClientVersion.FromUserAgent(userAgent), _options.ParseMinClientVersion())
@@ -201,7 +212,13 @@ public sealed class SalesCommandService
 
         return RunAsync(
             licenseId, commandId, PanelReplicaId, userAgent: null, handler, expected, payload,
-            async () => await ReadModeAsync(licenseId, ct) == SalesSyncMode.On ? null : ModeOff(),
+            async () =>
+            {
+                // İade planı G17: panelde sürüm kapısı yok, ilk kilit yine lisansın iade kaynağı (paylaşımlı); sıra
+                // lisans → gün (add-sale) ya da müşterinin kargo kilidi (cancel-unshipped) → ürünler.
+                await SalesCommandLock.AcquireOrderReturnsSharedAsync(_db, licenseId, ct);
+                return await ReadModeAsync(licenseId, ct) == SalesSyncMode.On ? null : ModeOff();
+            },
             ct);
     }
 
@@ -209,6 +226,11 @@ public sealed class SalesCommandService
     /// İki girişin ortak yolu: beklenen sürümler ve yük (400), girişin kip ve sürüm kapıları (<paramref name="admit"/>;
     /// reddederse o yanıt), yeniden oynatma, yeniden oynatmadan SONRA gelen türe özgü kapılar (banka, yayın dışı satış)
     /// ve uygulama.
+    ///
+    /// <para><b>Tek işlem</b> (iade planı G17): SQL işlemi kapılardan ve kalp atışından ÖNCE açılır, uygulama aynı işlemde
+    /// yazar (ikinci işlem yok). Kapı ilk kilit olarak lisansın iade kaynağını paylaşımlı alır ve damgayı onun altında okur;
+    /// kalp atışı ayrı bağlamda yazılır, retin geri alması onu silmez. Ret, geri alma ve yeniden oynatma yolu aynıdır: geri
+    /// alınan işlemden sonra günlük yeniden okunur.</para>
     /// </summary>
     /// <param name="replicaId">Komutu gönderen kopya; panelde <see cref="PanelReplicaId"/>.</param>
     /// <param name="userAgent">Masaüstünün <c>User-Agent</c>'ı; panelde null.</param>
@@ -228,22 +250,40 @@ public sealed class SalesCommandService
         if (!handler.TryParse(payload, expected, out var command, out var payloadError))
             return Fail(StatusCodes.Status400BadRequest, CodeInvalidPayload, payloadError);
 
-        if (await admit() is { } refused) return refused;
+        var transaction = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        try
+        {
+            SalesCommandFailed? refused;
+            try
+            {
+                refused = await admit();
+            }
+            catch (SalesCommandRejection rejection)
+            {
+                // İade kaynağının açılış kilidi zamanında bırakılmadı: hiçbir şey yazılmadı, istemci yeniden dener.
+                return Fail(rejection.StatusCode, rejection.Code, rejection.Message);
+            }
+            if (refused is not null) return refused;
 
-        var hash = SalesCommandHash.Compute(handler.Kind, replicaId, command.CanonicalPayload, expected);
-        if (await FindLogAsync(commandId, ct) is { } logged)
-            return await ReplayAsync(licenseId, commandId, logged, hash, expected, command, ct);
+            var hash = SalesCommandHash.Compute(handler.Kind, replicaId, command.CanonicalPayload, expected);
+            if (await FindLogAsync(commandId, ct) is { } logged)
+                return await ReplayAsync(licenseId, commandId, logged, hash, expected, command, ct);
 
-        // Banka ve yayın dışı satış kapıları yeniden oynatmadan SONRA: uygulanmış komutun yinelenmesi yazmaz, ilk
-        // yanıtını alır.
-        if (handler.Kind == AttachShipmentCommandHandler.KindName
-            && !await BankClientAllowedAsync(licenseId, replicaId, commandId, userAgent, ct))
-            return ClientUpdateRequired();
-        if (handler.Kind == AddSaleCommandHandler.KindName
-            && await OffBroadcastRefusalAsync(licenseId, replicaId, commandId, userAgent, ct) is { } notReady)
-            return notReady;
+            // Banka ve yayın dışı satış kapıları yeniden oynatmadan SONRA: uygulanmış komutun yinelenmesi yazmaz, ilk
+            // yanıtını alır.
+            if (handler.Kind == AttachShipmentCommandHandler.KindName
+                && !await BankClientAllowedAsync(licenseId, replicaId, commandId, userAgent, ct))
+                return ClientUpdateRequired();
+            if (handler.Kind == AddSaleCommandHandler.KindName
+                && await OffBroadcastRefusalAsync(licenseId, replicaId, commandId, userAgent, ct) is { } notReady)
+                return notReady;
 
-        return await ApplyAsync(licenseId, commandId, replicaId, handler.Kind, hash, expected, command, ct);
+            return await ApplyAsync(licenseId, commandId, replicaId, handler.Kind, hash, expected, command, transaction, ct);
+        }
+        finally
+        {
+            if (transaction is not null) await transaction.DisposeAsync();
+        }
     }
 
     /// <summary>
@@ -280,8 +320,8 @@ public sealed class SalesCommandService
     /// <summary>
     /// Panel girişinde lisansın kipi, kilitli okunur (<see cref="ReadCommittedLock"/>): <c>sales-sync
     /// disable</c>/<c>enable</c> modu tek işlemde yazar; bundan sonra okuyan istek commit'i bekleyip yeni modu görmeli
-    /// (masaüstü girişinin <see cref="SalesReplicaService.AcceptAsync"/> okumasıyla aynı sözleşme). İşlem açılmadan
-    /// okunur.
+    /// (masaüstü girişinin <see cref="SalesReplicaService.AcceptAsync"/> okumasıyla aynı sözleşme). Komutun işleminde,
+    /// lisansın iade kaynağından (G17) sonra ve hiçbir yazımdan önce okunur: beklerken yalnız o paylaşımlı kilidi tutar.
     /// </summary>
     private Task<SalesSyncMode> ReadModeAsync(Guid licenseId, CancellationToken ct) =>
         _db.Licenses.WithReadCommittedLock().AsNoTracking()
@@ -325,6 +365,7 @@ public sealed class SalesCommandService
         return false;
     }
 
+    /// <param name="transaction">Girişin açtığı işlem (<see cref="RunAsync"/>); komut ikinci işlem açmaz.</param>
     private async Task<SalesCommandReply> ApplyAsync(
         Guid licenseId,
         Guid commandId,
@@ -333,6 +374,7 @@ public sealed class SalesCommandService
         byte[] hash,
         IReadOnlyList<SalesCommandExpected> expected,
         ISalesCommand command,
+        IDbContextTransaction? transaction,
         CancellationToken ct)
     {
         var now = _clock.GetUtcNow();
@@ -340,14 +382,23 @@ public sealed class SalesCommandService
         string resultJson;
         SalesCommandResult result;
         IReadOnlyList<string> statusChangedCustomers;
-        IDbContextTransaction? transaction = _db.Database.IsRelational()
-            ? await _db.Database.BeginTransactionAsync(ct)
-            : null;
         var scope = new SalesCommandScope(_db, _shipmentAmounts, _releaser, licenseId, replicaId, now, expected);
         try
         {
             var outcome = await command.ExecuteAsync(scope, ct);
             var changes = scope.Changes;
+
+            // İptalin kargo kararı (iade planı G14) komutun kabul ettiği değişikliklerden ve dosyaların son durumundan;
+            // yayın dışı satış ve toplu iptal (panel girişi) de buradan geçer. Kural açılmamış lisansta dokunmaz. Karar
+            // verilecekse müşterinin kargo kilidi durum okumasından önce alınır (G17); K7 türetmesi ondan SONRA yüklediği
+            // dosyaları kilit altında görür (kargolanmış dosya türetilmez, jetona çarpmaz).
+            await StockCancellationPolicy.ApplyAsync(_db, licenseId, changes
+                .Select(c => new StockCancellationPolicy.Evidence(
+                    c.Order,
+                    WasCancelled: !scope.InsertedOrderIds.Contains(c.Order.Id)
+                        && _db.Entry(c.Order).Property(o => o.CancelledAt).OriginalValue is not null,
+                    PreviousLink: c.ShipmentBefore))
+                .ToList(), ct);
 
             // K7: değişen birimin bağlı türetilmiş dosyaları aynı yazımda; dosyalar türetmenin okuduğu bağlı
             // siparişlerden ÖNCE yüklenir, işleyicinin bu komutta kendisi türettiği dosya yeniden türetilmez. Kural
@@ -368,6 +419,8 @@ public sealed class SalesCommandService
             var ledgerRows = BackupProductLink.LedgerRows(rows, filled);
             if (ledgerRows.Count > 0)
                 await _ledger.ApplyAsync(batch, ledgerRows, DateTimeOffset.UtcNow, ct);
+            // Kargo kararı beklemeye giren, geçen ya da çıkan ürünler (G17), yapı kilitlerinden sonra.
+            await StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
 
             SalesCommandShipmentAmount AmountOf(Guid id)
             {
@@ -479,10 +532,6 @@ public sealed class SalesCommandService
                 SalesCommandRejection.Stale("Satırlar eşzamanlı başka bir istekle yazıldı; güncel sürümlerle yeniden deneyin."),
                 command,
                 ct);
-        }
-        finally
-        {
-            if (transaction is not null) await transaction.DisposeAsync();
         }
 
         // İş kaydı commit edildi; etiket kuralı ondan sonra ve hatası yutularak (LabelRuleApplier'ın kuralı: karar

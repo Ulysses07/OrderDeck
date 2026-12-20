@@ -81,6 +81,7 @@ public sealed class SalesReplicaService
     private readonly LicenseDbContext _db;
     private readonly SalesSyncOptions _options;
     private readonly ILogger<SalesReplicaService> _log;
+    private readonly DbContextOptions<LicenseDbContext>? _dbOptions;
 
     // Devralma yargısının istek içi belleği (servis istek kapsamlı, Program.cs): çağıranın sessiz önceki kopyaları
     // istek başına bir kez okunur; Y8 engeli oturum başına bir kez günlüğe düşer (200 satırlık paket 200 satır
@@ -89,12 +90,23 @@ public sealed class SalesReplicaService
         _lineages = new();
     private readonly HashSet<(Guid LicenseId, Guid SessionId)> _loggedTakeoverBlocks = new();
 
+    /// <param name="dbOptions">Ucun işlemi açıkken kalp atışının yazıldığı ayrı bağlamın seçenekleri
+    /// (<see cref="AcceptAsync"/>).</param>
     public SalesReplicaService(
-        LicenseDbContext db, IOptions<SalesSyncOptions> options, ILogger<SalesReplicaService> log)
+        LicenseDbContext db, IOptions<SalesSyncOptions> options, ILogger<SalesReplicaService> log,
+        DbContextOptions<LicenseDbContext>? dbOptions = null)
+        : this(db, options.Value, log, dbOptions)
+    {
+    }
+
+    private SalesReplicaService(
+        LicenseDbContext db, SalesSyncOptions options, ILogger<SalesReplicaService> log,
+        DbContextOptions<LicenseDbContext>? dbOptions)
     {
         _db = db;
-        _options = options.Value;
+        _options = options;
         _log = log;
+        _dbOptions = dbOptions;
     }
 
     private sealed record LicenseMode(SalesSyncMode Mode, DateTimeOffset? ChangedAt);
@@ -104,9 +116,24 @@ public sealed class SalesReplicaService
     /// sahipliği çağıran uçta denetlenmiş olmalı.
     /// </summary>
     /// <param name="endpoint">Günlük için ucun adı ("orders/sync").</param>
+    /// <remarks>
+    /// Ucun SQL işlemi açıksa (iade planı G17: beş satış yolu işlemi sürüm kapısından ve kalp atışından önce açar) kalp
+    /// atışı ayrı bir veritabanı bağlamında, kendi kaydıyla yazılır: satış işleminin geri alınması (409) kalp atışını
+    /// silmez, kalp atışı da ucun işlemine ve kilitlerine karışmaz. Bilinen bedel: istek bu sırada havuzdan ikinci bir
+    /// bağlantı ister, ilki işlemle açık kalır. Havuz boyutu (varsayılan 100) kadar eşzamanlı satış isteği ilk
+    /// bağlantısını tutup ikincisini beklerse havuz zaman aşımı 500 verir; sayım ucundaki havuz koruması burada yok.
+    /// Lisans başına birkaç masaüstüyle bu sınıra yaklaşılmaz; kabul edildi.
+    /// </remarks>
     public async Task<SalesRequestContext> AcceptAsync(
         Guid licenseId, SalesEnvelope envelope, string? userAgent, string endpoint, CancellationToken ct)
     {
+        if (_db.Database.CurrentTransaction is not null && _dbOptions is not null)
+        {
+            await using var own = new LicenseDbContext(_dbOptions);
+            return await new SalesReplicaService(own, _options, _log, null)
+                .AcceptAsync(licenseId, envelope, userAgent, endpoint, ct);
+        }
+
         var now = DateTimeOffset.UtcNow;
         var license = await ReadModeAsync(licenseId, ct);
 

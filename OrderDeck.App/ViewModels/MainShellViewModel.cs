@@ -2460,6 +2460,8 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         RefreshOffBroadcastLabels();   // W04: listeye dönen yayın dışı satır açık listede yeniden seçilebilir
         var notes = result.NoticeTexts.ToList();
         if (result.ProblemText is { } problem) notes.Insert(0, problem);
+        // G18: kuyruktan çıkan (ya da bekleyen komuta giren) sipariş kargolanmış dosyadaysa fiziksel iade uyarısı.
+        if (Services.Sales.ShippedCancelNotice.For(_labelRepo, result) is { } shipped) notes.Add(shipped);
         if (notes.Count > 0) ShowSalesNotice([], notes);
         // §5.8: bekletilen satır kuyruktan çıktıysa (ör. bağlantı geldi, "Kuyruğu temizle") "kuyrukta bekliyor" notu
         // bayat — şeritten kalkar. Bekletilen satır kuyrukta kaldıysa (çevrimdışı iptali uygulanamadı) not kalır.

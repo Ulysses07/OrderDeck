@@ -78,6 +78,7 @@ public sealed class ShipmentSyncService
         // Mod On (§7.1): dosya sunucunun; gönderilecek bir şey yok, /since da yok — sıfır HTTP.
         if (_salesState?.GetMode() == 1)
         {
+            ResetBlockedWait();
             _tracker?.MarkPushOk(PushStatusName, DateTimeOffset.UtcNow);
             return default;
         }
@@ -85,6 +86,7 @@ public sealed class ShipmentSyncService
         var licenseId = await ResolveLicenseIdAsync(ct);
         if (licenseId is null)
         {
+            ResetBlockedWait();
             _log.LogDebug("Shipment sync skipped — no active license resolved");
             return default;
         }
@@ -103,8 +105,49 @@ public sealed class ShipmentSyncService
 
     // ─── Push (outbox) ────────────────────────────────────────────────
 
+    // Açılış ve kapanışta satış turları arasında yalnız giden kuyruğu işle.
+    internal async Task<int> PushPendingAsync(CancellationToken ct)
+    {
+        if (_salesState?.GetMode() == 1 || await ResolveLicenseIdAsync(ct) is not { } license)
+        {
+            ResetBlockedWait();
+            return 0;
+        }
+        return await PushOutboxAsync(license, ct).ConfigureAwait(false);
+    }
+
+    private const int WaitMinutes = 5;
+    private readonly Dictionary<string, long> _blockedSince = new();
+
+    // Gönderim kapalıyken aynı dosyanın kesintisiz beklediğini bilemeyiz.
+    private void ResetBlockedWait()
+    {
+        lock (_blockedSince) _blockedSince.Clear();
+    }
+
+    // Çevrimdışıyken yapılan sevk, etiketin ne zaman beklemeye başladığını söylemez.
+    // Zamanlayıcı ve açılış aynı dosyayı görebilir. Engel kalkınca süreyi sıfırla.
+    private void WarnBlockedShipments()
+    {
+        lock (_blockedSince)
+        {
+            var blocked = _shipments.GetBlockedShipmentIds().ToHashSet();
+            var now = _clock.UnixNow();
+            foreach (var id in _blockedSince.Keys.Where(id => !blocked.Contains(id)).ToArray())
+                _blockedSince.Remove(id);
+            foreach (var id in blocked)
+            {
+                if (_blockedSince.TryAdd(id, now) || now - _blockedSince[id] < WaitMinutes * 60) continue;
+                _blockedSince[id] = now;
+                _log.LogWarning("Kargo dosyası {ShipmentId} en az {Minutes} dakikadır etiket onayı bekliyor",
+                    id, WaitMinutes);
+            }
+        }
+    }
+
     private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct)
     {
+        WarnBlockedShipments();
         var batch = _shipments.GetUnsynced(PushBatchSize);
         if (batch.Count == 0)
         {
@@ -121,6 +164,9 @@ public sealed class ShipmentSyncService
             return 0;
         }
 
+        var unordered = envelope.IsV2
+            ? _shipments.GetUnorderedCancellations(batch.Where(s => s.Status == ShipmentStatus.Shipped).Select(s => s.Id))
+            : null;
         var items = batch.Select(s => new SyncShipmentItem(
             Id: Guid.Parse(s.Id),
             CustomerId: s.CustomerId,
@@ -128,7 +174,8 @@ public sealed class ShipmentSyncService
             CumulativeAmount: s.CumulativeAmount,
             CreatedAt: DateTimeOffset.FromUnixTimeSeconds(s.CreatedAt),
             HeldAt: s.HeldAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.HeldAt.Value) : null,
-            ShippedAt: s.ShippedAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.ShippedAt.Value) : null
+            ShippedAt: s.ShippedAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.ShippedAt.Value) : null,
+            UnorderedCancellationIds: unordered?.GetValueOrDefault(s.Id)
         )).ToList();
 
         List<SalesShipmentItem> response;

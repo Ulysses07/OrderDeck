@@ -39,6 +39,12 @@ namespace OrderDeck.Shared.Sales;
 /// kurallarıyla yargılanır (§4.0), donmuş tutar her durumda korunur. K7 (türetilmiş dosya) bu fonksiyonun dışında,
 /// çağıranın işidir; girdisi <see cref="OrderMergeResult.ChangedUnits"/>.</para>
 ///
+/// <para><b>İade (iade planı 2026-12-16 G19).</b> Fiziksel dönüşü işlenmiş satırın
+/// (<see cref="OrderMergeContext.IsReturned"/>) para ve stok etkisi paket kaydında sabitlendi: fiyat, iptal, yedek ve
+/// kargo bağı birimleri hiçbir push'tan yazılmaz — güncel sürümü görmüş v2'den de, kipten ve oturum hâlinden bağımsız
+/// (<see cref="ReasonOrderReturned"/>, ret; K5 ve K6'dan önce gelir). İade satışı iptal etmez, iptali de geri almaz.
+/// Baskı (K3) ve ebeveyn (K1) kuralları değişmez.</para>
+///
 /// <para><b>Yok sayma ve ret.</b> Bir birim, push o birimde sunucunun yazdığından farklı bir değer taşıdıysa yok
 /// sayılmış ya da reddedilmiş sayılır; aynı değeri taşıyan push uygulanmış sayılır. Ret
 /// (<see cref="IsRejection"/>) push'un o birimi değiştirmeye yetkisi olmadığı demektir; yok sayma bayat bir değerdir.
@@ -74,9 +80,13 @@ public static class OrderUnitMerge
     /// <summary>K6 (ret): kargoya verilmiş dosyaya bağlı siparişin fiyatı değişmez.</summary>
     public const string ReasonShipmentShipped = "shipment-shipped";
 
+    /// <summary>İade (ret, iade planı G19): fiziksel dönüşü işlenmiş siparişin fiyatı, iptali, yedeği ve kargo bağı
+    /// değişmez.</summary>
+    public const string ReasonOrderReturned = "order-returned";
+
     /// <summary>Neden bir ret mi (push'un o birimi değiştirme yetkisi yok), yoksa bayat değerin yok sayılması mı.</summary>
     public static bool IsRejection(string reason)
-        => reason is ReasonSessionReleased or ReasonShipmentShipped;
+        => reason is ReasonSessionReleased or ReasonShipmentShipped or ReasonOrderReturned;
 
     /// <summary>
     /// K5 bu push'a uygulanır mı: mod On, oturum devredilmiş ve push istisna değil. İstisnalar yalnız v2'dedir:
@@ -103,17 +113,23 @@ public static class OrderUnitMerge
         var merged = s;
         var ignored = new List<IgnoredOrderUnit>();
         var releasedLock = LocksReleasedSession(context);
+        // İade (G19): fiziksel dönüşü işlenmiş satırın fiyat, iptal, yedek ve bağ birimleri sabit; K5 ve K6'dan önce.
+        var returned = context.IsReturned;
 
         // K2: damgasız birim → son gelen kazanır; damgalı birim yalnız güncel sürümü görmüş v2'den.
         bool Writable(DateTimeOffset? setAt) => setAt is null || (v2 && push.BaseVersion == server.Version);
 
-        // Fiyat {Price, PriceCorrectedAt, PaidPrice}; v1 yalnız Price taşır. K5 ve K6 reddeder.
+        // Fiyat {Price, PriceCorrectedAt, PaidPrice}; v1 yalnız Price taşır. İade, K5 ve K6 reddeder.
         var pushCorrectedAt = v2 ? p.PriceCorrectedAt : s.PriceCorrectedAt;
         var pushPaidPrice = v2 ? p.PaidPrice : s.PaidPrice;
         var priceDiffers = p.Price != s.Price
                            || !SameSecond(pushCorrectedAt, s.PriceCorrectedAt)
                            || pushPaidPrice != s.PaidPrice;
-        if (releasedLock)
+        if (returned)
+        {
+            if (priceDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Price, ReasonOrderReturned));
+        }
+        else if (releasedLock)
         {
             if (priceDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Price, ReasonSessionReleased));
         }
@@ -126,15 +142,23 @@ public static class OrderUnitMerge
         else if (priceDiffers)
             ignored.Add(new IgnoredOrderUnit(OrderUnit.Price, ReasonUnitStamped));
 
-        // İptal {CancelledAt, CancelReason}. K5 reddeder; K6 iptale dokunmaz (§7.2).
+        // İptal {CancelledAt, CancelReason}. İade ve K5 reddeder; K6 iptale dokunmaz (§7.2).
         var cancelDiffers = !SameSecond(p.CancelledAt, s.CancelledAt)
                             || !string.Equals(p.CancelReason, s.CancelReason, StringComparison.Ordinal);
-        if (releasedLock)
+        var cancelAccepted = false;
+        if (returned)
+        {
+            if (cancelDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonOrderReturned));
+        }
+        else if (releasedLock)
         {
             if (cancelDiffers) ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonSessionReleased));
         }
         else if (Writable(server.CancelSetAt))
+        {
+            cancelAccepted = true;
             merged = merged with { CancelledAt = p.CancelledAt, CancelReason = p.CancelReason };
+        }
         else if (cancelDiffers)
             ignored.Add(new IgnoredOrderUnit(OrderUnit.Cancel, ReasonUnitStamped));
 
@@ -143,6 +167,9 @@ public static class OrderUnitMerge
         {
             if (p.IsTentativeBackup)
                 ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonBackupOneWay));
+            // Savunma amaçlı: iade uygunluğu geçici yedeği dışlar, sunucuda 1 olan iadeli satır beklenmez.
+            else if (returned)
+                ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonOrderReturned));
             else if (releasedLock)
                 ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonSessionReleased));
             else if (Writable(server.BackupSetAt))
@@ -151,10 +178,12 @@ public static class OrderUnitMerge
                 ignored.Add(new IgnoredOrderUnit(OrderUnit.Backup, ReasonUnitStamped));
         }
 
-        // Kargo bağı {ShipmentId} (K4): yalnız v2 taşır.
+        // Kargo bağı {ShipmentId} (K4): yalnız v2 taşır. Fiziksel iade Shipped bağını korur.
         if (v2 && p.ShipmentId != s.ShipmentId)
         {
-            if (!context.ModeOn)
+            if (returned)
+                ignored.Add(new IgnoredOrderUnit(OrderUnit.Shipment, ReasonOrderReturned));
+            else if (!context.ModeOn)
             {
                 if (Writable(server.ShipmentSetAt))
                     merged = merged with { ShipmentId = p.ShipmentId };
@@ -202,7 +231,7 @@ public static class OrderUnitMerge
         if (v2 && s.ParentOrderId is null)
             merged = merged with { ParentOrderId = p.ParentOrderId };
 
-        return new OrderMergeResult(merged, ChangedUnits(s, merged), ignored);
+        return new OrderMergeResult(merged, ChangedUnits(s, merged), ignored) { CancelAccepted = cancelAccepted };
     }
 
     /// <summary>
@@ -324,6 +353,10 @@ public sealed record OrderMergeContext
 
     /// <summary>Sunucu satırının bağlı olduğu kargo dosyası Shipped (K6).</summary>
     public bool LinkedShipmentShipped { get; init; }
+
+    /// <summary>Sunucu satırının fiziksel dönüşü işlendi (iade paketine bağlı; iade planı 2026-12-16 G19): fiyat, iptal,
+    /// yedek ve kargo bağı birimleri sabittir (<see cref="OrderUnitMerge.ReasonOrderReturned"/>).</summary>
+    public bool IsReturned { get; init; }
 }
 
 /// <summary>Push biçimi: v1 ≤0.9.10'un satırı, v2 satış senkronunu bilen istemcinin satırı.</summary>
@@ -376,7 +409,7 @@ public enum OrderMergeStatus
     /// <summary>En az bir birim yazılmadı; istemci sunucunun güncel satırını uygulamalı.</summary>
     Ignored,
 
-    /// <summary>Kural en az bir birimi reddetti (K5, K6); istemci sunucunun güncel satırını uygulamalı.</summary>
+    /// <summary>Kural en az bir birimi reddetti (K5, K6, iade); istemci sunucunun güncel satırını uygulamalı.</summary>
     Rejected,
 }
 
@@ -389,6 +422,9 @@ public sealed record OrderMergeResult(
     IReadOnlyList<OrderUnit> ChangedUnits,
     IReadOnlyList<IgnoredOrderUnit> Ignored)
 {
+    /// <summary>İptal birimi yazılabildi. Aynı saniyedeki yeniden iptalde değer değişmese de doğrudur.</summary>
+    public bool CancelAccepted { get; init; }
+
     public OrderMergeStatus Status => Ignored.Count == 0 ? OrderMergeStatus.Applied
         : Ignored.Any(i => i.Rejected) ? OrderMergeStatus.Rejected
         : OrderMergeStatus.Ignored;

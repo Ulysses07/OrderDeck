@@ -98,14 +98,22 @@ public sealed class SyncFlushService
                 return r.Sent + r.Dropped;
             })),
             new("müşteri", ct => customers.SyncOnceAsync(ct), CustomerShare),
-            new("oturum ve etiket", Drain(async ct =>
-            {
-                var r = await sessionsAndOrders.SyncOnceAsync(ct).ConfigureAwait(false);
-                return r.SessionsPushed + r.OrdersPushed;
-            })),
+            new("oturum ve etiket", DrainSalesAsync(sessionsAndOrders, shipments)),
             new("ödeme", Drain(async ct => (await payments.SyncOnceAsync(ct).ConfigureAwait(false)).Pushed)),
             new("kargo", Drain(async ct => (await shipments.SyncOnceAsync(ct).ConfigureAwait(false)).Pushed)),
         }, log);
+
+    // Etiket partisinden sonra dosya kendi etiketleri hazırsa gönderilebilir.
+    // Sevk sonrası iptaller ancak sonraki turda seçilebilir.
+    internal static Func<CancellationToken, Task> DrainSalesAsync(
+        SessionOrderSyncService sales, ShipmentSyncService shipments) =>
+        Drain(async ct =>
+        {
+            var r = await sales.SyncOnceAsync(ct).ConfigureAwait(false);
+            var sent = sales.HasPendingOrders
+                ? await shipments.PushPendingAsync(ct).ConfigureAwait(false) : 0;
+            return r.SessionsPushed + r.OrdersPushed + sent;
+        });
 
     /// <summary>Turda tek parti gönderen servis için: tur bir şey gönderdikçe, belirteç canlıyken ve
     /// en çok <paramref name="maxRounds"/> kez yineler.</summary>

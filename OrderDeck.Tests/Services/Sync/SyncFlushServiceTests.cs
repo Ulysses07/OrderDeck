@@ -397,7 +397,10 @@ public sealed class SyncFlushServiceTests
                     .Select(r => new { recordId = r.GetProperty("recordId").GetGuid(), status = "applied" }).ToList();
                 return FakeHttpMessageHandler.Json(200, JsonSerializer.Serialize(new { records }));
             }
-            if (path.EndsWith("/sessions/sync", StringComparison.Ordinal)) return FakeHttpMessageHandler.Json(200, "[]");
+            if (path.EndsWith("/sessions/sync", StringComparison.Ordinal)
+                || path.EndsWith("/shipments/sync", StringComparison.Ordinal)
+                || path.EndsWith("/orders/sync", StringComparison.Ordinal))
+                return FakeHttpMessageHandler.Json(200, "[]");
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 
@@ -409,6 +412,62 @@ public sealed class SyncFlushServiceTests
             Db.Dispose();
             File.Delete(_settingsPath);
         }
+    }
+
+    [Fact]
+    public async Task GonderVeKapat_AyniSaniyedeIkiIptalinArasindaSevk()
+    {
+        using var h = new CloseHarness();
+        var customer = Guid.NewGuid().ToString("N");
+        var session = Guid.NewGuid().ToString("N");
+        var shipment = Guid.NewGuid().ToString("N");
+        var first = Guid.NewGuid().ToString("N");
+        var last = Guid.NewGuid().ToString("N");
+        var handle = Guid.NewGuid().ToString("N");
+        new CustomerRepository(h.Db).Insert(new Customer(customer, "youtube", handle, handle,
+            null, 1, 1, false, null, null, 0, 0m, null, null, null));
+        new SessionRepository(h.Db).Insert(new StreamSession(session, "Prova", 1, null, ["youtube"], null));
+        var shipments = new ShipmentRepository(h.Db);
+        shipments.Insert(new Shipment(shipment, customer, ShipmentStatus.Held, 40, 50, null, 200m, SyncedAt: 55));
+        var labels = new LabelRepository(h.Db);
+        foreach (var id in new[] { first, last })
+            labels.Insert(new Label(id, session, customer, "youtube", handle, "A1", "A1", 100m, 20, 30, ShipmentId: shipment));
+        labels.MarkCancelled([first], 60, "customer");
+        shipments.Update(shipments.GetById(shipment)! with { Status = ShipmentStatus.Shipped, ShippedAt = 60 });
+        labels.MarkCancelled([last], 60, "customer");
+
+        await h.Flush.FlushAsync(SyncFlushService.CloseBudget);
+        h.Requests.Where(r => r.EndsWith("/shipments/sync") || r.EndsWith("/orders/sync"))
+            .Select(r => r.Split('/')[^2]).Should().Equal("orders", "shipments", "orders");
+        labels.GetUnsynced().Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GonderVeKapat_SevkOnayindanSonraIptaliGonderir(bool activeSynced)
+    {
+        using var h = new CloseHarness();
+        var customer = Guid.NewGuid().ToString("N");
+        var session = Guid.NewGuid().ToString("N");
+        var shipment = Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        var handle = Guid.NewGuid().ToString("N");
+        new CustomerRepository(h.Db).Insert(new Customer(customer, "youtube", handle, handle,
+            null, 1, 1, false, null, null, 0, 0m, null, null, null));
+        new SessionRepository(h.Db).Insert(new StreamSession(session, "Prova", 1, null, ["youtube"], null));
+        new ShipmentRepository(h.Db).Insert(new Shipment(shipment, customer, ShipmentStatus.Shipped, 40, 50, 60, 100m));
+        var labels = new LabelRepository(h.Db);
+        labels.Insert(new Label(id, session, customer, "youtube", handle, "A1", "A1", 100m, 20, 30,
+            ShipmentId: shipment, SyncedAt: activeSynced ? 55 : null));
+        labels.MarkCancelled([id], 70, "customer");
+
+        await h.Flush.FlushAsync(SyncFlushService.CloseBudget);
+        h.Requests.Where(r => r.EndsWith("/shipments/sync") || r.EndsWith("/orders/sync"))
+            .Select(r => r.Split('/')[^2]).Should().Equal(activeSynced
+                ? new[] { "shipments", "orders" }
+                : new[] { "orders", "shipments", "orders" });
+        labels.GetUnsynced().Should().BeEmpty();
     }
 
     [Fact]

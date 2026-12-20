@@ -1,6 +1,7 @@
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using Microsoft.EntityFrameworkCore;
+using OrderDeck.LicenseServer.Services.Sync;
 
 namespace OrderDeck.LicenseServer.Services.Licensing;
 
@@ -77,7 +78,11 @@ public sealed class ActivationManager
 
             if (existing is not null)
             {
+                // G38: yeniden etkinleştirme sürüm bildirmez; cihazın önceki iade kanıtı aynı yazımda düşer. Cihaz yeniden
+                // kanıt vermek için sürümlü validate ya da heartbeat'i başarıyla kaydettirmeli.
                 existing.LastSeenAt = DateTimeOffset.UtcNow;
+                existing.OrderReturnsVersionAt = null;
+                existing.SalesSyncQueueEmpty = null;
                 try { await _db.SaveChangesAsync(ct); return existing; }
                 catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries) { continue; }
             }
@@ -151,32 +156,80 @@ public sealed class ActivationManager
     public Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, CancellationToken ct = default)
         => HeartbeatAsync(licenseKey, customerId, hardwareFingerprint, legacyFingerprint: null,
-            appVersion: null, ct);
+            appVersion: null, ct: ct);
 
+    /// <summary>
+    /// Cihazın bildirimi (<c>validate</c> ve <c>heartbeat</c>): <c>LastSeenAt</c>, <c>AppVersion</c> ve eski parmak izi
+    /// göçü. İade planı G38: önce yalnız bu satırın sürüm ve boş kuyruk kanıtı ayrı, koşullu
+    /// (satır sürümüyle) bir yazımla temizlenir ve kesinleşir; kanıt zaten boşsa da yazım satır sürümünü ilerletir. Ardından
+    /// telemetri, dönen satır sürümüyle koşullu yazılır; kanıt yalnız bu isteğin sürümü ayrıştırılabiliyorsa
+    /// <c>LastSeenAt</c> ile aynı sunucu anıyla dolar (eski sürüm de kaydedilir, açılış onu karşılaştırır). Sürümsüz ya da
+    /// bozuk bildirimde kanıt boş kalır, <c>AppVersion</c> bugünkü gibi korunur.
+    /// <para>İkinci yazım başarısız olursa ilk temizleme geri alınmaz (hata çağırana gider; <c>validate</c> onu yutar ve
+    /// 200 döner). Çakışmada olumlu kanıt yeniden yazılmaz. Kuyruğun boş olduğunu doğrulamayan bildirimin
+    /// ilk temizlemesi çakışırsa yalnız temizleme yinelenir. Satır hâlâ etkinse true döner.</para>
+    /// </summary>
     public async Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, string? legacyFingerprint,
-        string? appVersion = null, CancellationToken ct = default)
+        string? appVersion = null, bool? salesSyncQueueEmpty = null, CancellationToken ct = default)
     {
-        for (var attempt = 0; ; attempt++)
+        foreach (var entry in _db.ChangeTracker.Entries().ToList())
+            entry.State = EntityState.Detached;
+
+        var activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
+        var migrate = false;
+        if (activation is null && !string.IsNullOrEmpty(legacyFingerprint))
         {
-            var activation = await FindActivationAsync(licenseKey, customerId, hardwareFingerprint, ct);
-            if (activation is null && !string.IsNullOrEmpty(legacyFingerprint))
+            activation = await FindActivationAsync(licenseKey, customerId, legacyFingerprint, ct);
+            migrate = activation is not null;
+        }
+        if (activation is null) return false;
+
+        var id = activation.Id;
+        var versionKnown = ClientVersion.Parse(appVersion) is not null;
+        try
+        {
+            var clearOnly = false;
+            while (true)
             {
-                activation = await FindActivationAsync(licenseKey, customerId, legacyFingerprint, ct);
-                if (activation is not null) activation.HardwareFingerprint = hardwareFingerprint;
+                activation.OrderReturnsVersionAt = null;
+                activation.SalesSyncQueueEmpty = null;
+                // Boş satırda da yaz. İlk temizlemesini bitirmiş bir olumlu bildirimin sürümü geçersizleşmeli.
+                _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
+                try
+                {
+                    await _db.SaveChangesAsync(ct);
+                    break;
+                }
+                catch (DbUpdateConcurrencyException) when (salesSyncQueueEmpty != true || !versionKnown)
+                {
+                    // Önceki doğrulama tam bu arada true yazmış olabilir. Sadece kanıtı düşür,
+                    // çakışan bildirimin sürümünü, zamanını veya parmak izini yeniden yazma.
+                    _db.ChangeTracker.Clear();
+                    activation = await _db.Activations.SingleOrDefaultAsync(a => a.Id == id && a.DeactivatedAt == null, ct);
+                    if (activation is null) return false;
+                    clearOnly = true;
+                }
             }
+            if (clearOnly) return true;
 
-            if (activation is null) return false;
-
-            activation.LastSeenAt = DateTimeOffset.UtcNow;
+            var now = DateTimeOffset.UtcNow;
+            activation.LastSeenAt = now;
             if (appVersion is not null) activation.AppVersion = appVersion;
-            try { await _db.SaveChangesAsync(ct); return true; }
-            catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyRetries)
+            if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
+            if (versionKnown)
             {
-                foreach (var entry in _db.ChangeTracker.Entries().ToList())
-                    entry.State = EntityState.Detached;
-                continue;
+                activation.OrderReturnsVersionAt = now;
+                activation.SalesSyncQueueEmpty = salesSyncQueueEmpty;
             }
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Daha yeni bir bildirim (ya da devre dışı bırakma) satırı değiştirdi; geciken yazım yinelenmez.
+            _db.ChangeTracker.Clear();
+            return await _db.Activations.AsNoTracking().AnyAsync(a => a.Id == id && a.DeactivatedAt == null, ct);
         }
     }
 

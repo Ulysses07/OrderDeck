@@ -18,10 +18,26 @@ namespace OrderDeck.LicenseServer.Services.Stock;
 /// İptal anı; sipariş iptal değilse null. Null olduğu hâlde pozitif delta
 /// üretilebilir (varyant yeniden bağlama) — o durumda olay <b>şimdi</b> olur.
 /// </param>
+/// <param name="ReturnedAt">
+/// Fiziksel dönüşü kaydeden paketin anı (iade planı 2026-12-16 G12). Yeni dönüşte paket yazımı doldurur; dönüş
+/// (<see cref="StockMovementReason.Return"/>) ve fire (<see cref="StockMovementReason.Waste"/>) hareketlerinin
+/// <c>OccurredAt</c>'i budur. Boşsa (senkron yolları) olay <b>şimdi</b> olur.
+/// </param>
+/// <param name="OperatorId">
+/// Paketi kaydeden eleman; dönüş ve fire hareketlerinin <c>CreatedByOperatorId</c>'si. Sahipte ve senkronda boş.
+/// </param>
 public sealed record LedgerOrderInput(
     LedgerOrderState State,
     DateTimeOffset SoldAt,
-    DateTimeOffset? CancelledAt);
+    DateTimeOffset? CancelledAt,
+    DateTimeOffset? ReturnedAt = null,
+    Guid? OperatorId = null);
+
+/// <summary>
+/// Yazıcının bu çağrıda bir siparişe eklediği tek hareket: miktar ve gerekçe. Önceki hareketler girmez; hasarlı
+/// dönüşün 0 firesi de girer. İade paketinin stok özeti (G28) bundan hesaplanır.
+/// </summary>
+public sealed record LedgerWrite(Guid OrderId, int Quantity, StockMovementReason Reason);
 
 /// <summary>
 /// <see cref="StockLedgerReconciler"/>'ı veritabanına bağlar: mevcut hareketleri
@@ -42,20 +58,21 @@ public sealed class StockLedgerWriter
         _log = log;
     }
 
-    public async Task ApplyAsync(
+    public async Task<IReadOnlyList<LedgerWrite>> ApplyAsync(
         Guid licenseId,
         IReadOnlyList<LedgerOrderInput> orders,
         DateTimeOffset now,
         CancellationToken ct)
     {
-        if (orders.Count == 0) return;
+        if (orders.Count == 0) return [];
 
         var batch = await PrepareAsync(licenseId, orders.Select(o => o.State.OrderId),
             orders.Select(o => o.State.ProductId), ct);
-        await ApplyAsync(batch, orders, now, ct);
+        return await ApplyAsync(batch, orders, now, ct);
     }
 
-    internal sealed record ExistingRow(Guid OrderId, Guid ProductId, Guid? ProductVariantId, int Quantity);
+    internal sealed record ExistingRow(Guid OrderId, Guid ProductId, Guid? ProductVariantId, int Quantity,
+        StockMovementReason Reason);
     internal sealed record Batch(Guid LicenseId, IReadOnlyList<ExistingRow> ExistingRows);
 
     // Asıllar çözüldü, henüz katalog okunmadı. Geçmiş bağları da aynı kilit sırasına kat.
@@ -70,7 +87,7 @@ public sealed class StockLedgerWriter
             .Where(m => m.LicenseId == licenseId
                         && m.OrderId != null
                         && orderIds.Contains(m.OrderId!.Value))
-            .Select(m => new ExistingRow(m.OrderId!.Value, m.ProductId, m.ProductVariantId, m.Quantity))
+            .Select(m => new ExistingRow(m.OrderId!.Value, m.ProductId, m.ProductVariantId, m.Quantity, m.Reason))
             .ToListAsync(ct);
 
         await new ProductStructureLock(_db).AcquireForSalesAsync(licenseId,
@@ -78,10 +95,11 @@ public sealed class StockLedgerWriter
         return new Batch(licenseId, existingRows);
     }
 
-    internal async Task ApplyAsync(Batch batch, IReadOnlyList<LedgerOrderInput> orders,
+    /// <returns>Yalnız bu çağrının eklediği hareketler (bkz. <see cref="LedgerWrite"/>).</returns>
+    internal async Task<IReadOnlyList<LedgerWrite>> ApplyAsync(Batch batch, IReadOnlyList<LedgerOrderInput> orders,
         DateTimeOffset now, CancellationToken ct)
     {
-        if (orders.Count == 0) return;
+        if (orders.Count == 0) return [];
         var (licenseId, existingRows) = batch;
 
         // Katalog kimliklerini doğrula. StockMovement GERÇEK FK taşıyor; var
@@ -114,6 +132,15 @@ public sealed class StockLedgerWriter
                         knownProducts.GetValueOrDefault(r.ProductId)?.Axisless == true))
                     .ToDictionary(x => x.Key, x => x.Sum(r => r.Quantity)));
 
+        // Hasarlı dönüşün firesi miktara bakılmadan tanınır: 0 fire de dönüşü kaydetmiştir ve
+        // toplamda görünmez. Okuma lisans ve sipariş süzgeçli; başka lisansın firesi girmez.
+        var wasted = existingRows
+            .Where(r => r.Reason == StockMovementReason.Waste)
+            .Select(r => r.OrderId)
+            .ToHashSet();
+
+        var written = new List<LedgerWrite>();
+
         // Sipariş bazında TEKİLLEŞTİR. existingByOrder veritabanından bir kez
         // okunur ve döngü içinde tazelenmez (SaveChanges'i çağıran biz değiliz),
         // yani aynı id ikinci turda yine eski toplamı görüp AYNI farkı bir daha
@@ -122,7 +149,9 @@ public sealed class StockLedgerWriter
         // Son giriş kazanır: payload sırası istemcinin niyet sırasıdır.
         foreach (var input in orders.GroupBy(o => o.State.OrderId).Select(g => g.Last()))
         {
-            var state = Sanitize(input.State, licenseId, knownProducts, knownVariants);
+            // Fire bilgisi çağırandan değil geçmişten gelir.
+            var state = Sanitize(input.State with { HasWaste = wasted.Contains(input.State.OrderId) },
+                licenseId, knownProducts, knownVariants);
 
             var existing = existingByOrder.TryGetValue(state.OrderId, out var e)
                 ? e
@@ -130,6 +159,13 @@ public sealed class StockLedgerWriter
 
             foreach (var delta in StockLedgerReconciler.Reconcile(state, existing))
             {
+                // Mutabakatın açık gerekçesi (Return, Waste) önce gelir. Yoksa işaret
+                // belirler: eksiye giden düşüm satıştır, artıya dönen iptal telafisidir.
+                var reason = delta.Reason ?? (delta.QuantityDelta < 0
+                    ? StockMovementReason.Sale
+                    : StockMovementReason.CancelReturn);
+                // Dönüş ve fire paketin anında olmuştur ve paketi kaydedenindir.
+                var returned = reason is StockMovementReason.Return or StockMovementReason.Waste;
                 _db.StockMovements.Add(new StockMovement
                 {
                     Id = Guid.NewGuid(),
@@ -137,23 +173,26 @@ public sealed class StockLedgerWriter
                     ProductId = delta.Key.ProductId,
                     ProductVariantId = delta.Key.ProductVariantId,
                     Quantity = delta.QuantityDelta,
-                    // İşaret gerekçeyi belirler: eksiye giden düşüm satıştır,
-                    // artıya dönen her şey iptal/iadedir.
-                    Reason = delta.QuantityDelta < 0
-                        ? StockMovementReason.Sale
-                        : StockMovementReason.CancelReturn,
+                    Reason = reason,
                     OrderId = state.OrderId,
                     // İş zamanı da işarete bağlı: düşüm satış anında olmuştur.
                     // Telafi ise iptal anında — iptal yoksa (varyant yeniden
                     // bağlama: A'dan B'ye taşınan sipariş A için +1 üretir) olay
-                    // tam da şimdi oluyor, o yüzden now'a düşülür.
-                    OccurredAt = delta.QuantityDelta < 0
-                        ? input.SoldAt
-                        : input.CancelledAt ?? now,
+                    // tam da şimdi oluyor, o yüzden now'a düşülür. Dönüş ve fire
+                    // paket anındadır; kayıt anı (CreatedAt) her zaman bu yazımdır.
+                    OccurredAt = returned
+                        ? input.ReturnedAt ?? now
+                        : delta.QuantityDelta < 0
+                            ? input.SoldAt
+                            : input.CancelledAt ?? now,
                     CreatedAt = now,
+                    CreatedByOperatorId = returned ? input.OperatorId : null,
                 });
+                written.Add(new LedgerWrite(state.OrderId, delta.QuantityDelta, reason));
             }
         }
+
+        return written;
     }
 
     /// <summary>

@@ -232,7 +232,7 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
     // ── 4. uçuşta değişen satır ────────────────────────────────────────────
 
     [Fact]
-    public async Task Ucusta_degisen_satira_hicbir_sey_uygulanmaz_yeni_degisiklik_sonraki_turda_gider()
+    public async Task Ucusta_degisen_iptal_korunur_sunucu_fiyati_ve_surumu_hemen_uygulanir()
     {
         var f = AddShipment(300m);
         var id = AddLabel(100m, f.Id);
@@ -248,11 +248,14 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
         await _svc.SyncOnceAsync();
 
         var afterFirst = Row(id);
-        afterFirst.Price.Should().Be(100m, "uçuştaki düzenlemenin üstüne sunucunun değeri yazılmaz (F05)");
+        afterFirst.Price.Should().Be(90m, "denemenin fiyatından farklı olan Current hemen uygulanır");
+        afterFirst.ServerVersion.Should().Be(_server.Order(Guid.Parse(id))!.Version);
+        afterFirst.CancelledAt.Should().Be(1_760_004_500L);
         afterFirst.SyncedAt.Should().BeNull();
         _shipments.GetById(f.Id)!.Should().Be(f);
-        Conflicts().Should().BeEmpty();
-        _outcomes.Should().BeEmpty("yalnız uygulanan satırlar bildirilir");
+        Conflicts().Should().ContainSingle().Which.Should().Be(
+            new ConflictRow(id, SalesConflictLog.PushIgnored, "unit-stamped; units=price"));
+        _outcomes.Should().ContainSingle().Which.Ignored.Should().Be(1);
 
         _server.OrderVerdicts.Clear();
         await _svc.SyncOnceAsync();
@@ -260,6 +263,8 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
         var calls = _server.Calls(FakeSalesServer.OrdersSync);
         calls.Should().HaveCount(2);
         calls[1].Orders.Orders!.Single().CancelledAt.Should().Be(At(1_760_004_500L), "yeni değişiklik gider");
+        calls[1].Orders.Orders!.Single().Price.Should().Be(90m);
+        calls[1].Orders.Orders!.Single().BaseVersion.Should().Be((int)afterFirst.ServerVersion!.Value);
         Row(id).SyncedAt.Should().NotBeNull();
     }
 
@@ -409,6 +414,133 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
                                                   && w.Message.Contains("2 etiket reddedildi"));
         foreach (var c in Conflicts())
             c.Reason.Should().NotContain(DisplayName).And.NotContain(Username).And.NotContain(Message);
+    }
+
+    // ── 11. iade sonrası v1 iptal (iade planı G20) ─────────────────────────
+
+    /// <summary>
+    /// Mod Off'ta kopya kimliği eksik güncel masaüstü (zarfsız v1) iadesi sunucuda işlenmiş 1000 ₺ satışı yerelde iptal
+    /// eder: müşteri toplamı 0'a iner. Gerçek v1 gövdesine sunucu listeyi korur, iade korumasıyla reddedilen satırda
+    /// <c>rejected</c>, <c>order-returned</c> ve güncel satırı döner. İstemci iptali geri alır; aynı SQLite dosyası kapatılıp
+    /// yeniden açıldığında iptal alanları boş, toplam 1 etiket ve 1000 ₺, sunucu sürümü ve eşitleme damgası kayıtlıdır;
+    /// uyarı şeridi bir değişikliğin uygulanamadığını söyler, tek bekleyen düşüm korunur ve sonraki tur süreyi uzatmaz.
+    /// </summary>
+    [Fact]
+    public async Task V1_IadeSonrasiIptal_YenidenAcilis()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"orderdeck-g20-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "orderdeck.db");
+        var productId = Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        var licenseHex = _server.LicenseId.ToString("N");
+        try
+        {
+            long correctedAt;
+            {
+                var db = new SqliteConnectionFactory(path);
+                new MigrationRunner(db).Run();
+                using (var c = db.Open())
+                {
+                    c.Execute("UPDATE SalesSyncState SET ShipmentsDerivedAt = 900 WHERE Id = 1");
+                    // Kopya kimliği eksik: gönderim zarfsız v1 sürer (SalesSyncEnvelope.ForPush → Legacy).
+                    c.Execute("UPDATE _meta SET ReplicaId = NULL WHERE Id = 1");
+                }
+                var sessions = new SessionRepository(db);
+                var labels = new LabelRepository(db);
+                var customers = new CustomerRepository(db);
+                customers.Insert(new Customer(_customerId, "tiktok", Username, DisplayName,
+                    null, 1, 1, false, null, null, 0, 0m, null, null, null));
+                sessions.Insert(new StreamSession(_sessionId, "Örnek yayın", 1_760_000_000L, null, new[] { "tiktok" }, null));
+                labels.Insert(new Label(id, _sessionId, _customerId, "tiktok", Username, Message, "A1", 1000m,
+                    1_760_000_100L, 1_760_000_200L, DisplayName: DisplayName, ProductId: productId));
+                using (var c = db.Open())
+                    c.Execute("UPDATE Customer SET TotalLabelsPrinted = 1, TotalAmount = 1000 WHERE Id = @id",
+                        new { id = _customerId });
+                var service = new LabelService(labels, new CustomerService(customers, sessions, labels, _clock), db, _clock);
+                var outcomes = new List<SalesPushOutcome>();
+                var svc = new SessionOrderSyncService(
+                    new LicenseApiClient(
+                        new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") },
+                        new LicenseTokenStore()),
+                    sessions, labels, _license, TestSalesEnvelope.For(db, _license), new HandoverGate(),
+                    new SalesPushApply(db), _clock, _log);
+                svc.PushOutcome += (_, outcome) => { lock (outcomes) outcomes.Add(outcome); };
+
+                await svc.SyncOnceAsync();
+                _server.Order(Guid.Parse(id)).Should().NotBeNull("ön koşul: satış sunucuda");
+                labels.HasUnsynced().Should().BeFalse();
+
+                // Sunucuda fiziksel dönüş işlendi; masaüstü bunu bilmeden yerelde iptal eder.
+                _server.MarkReturned(Guid.Parse(id));
+                _clock.Now += 100;
+                service.Cancel([id], "vazgeçti");
+                customers.GetById(_customerId)!.TotalAmount.Should().Be(0m, "ön koşul: yerel iptal toplamı düşürür");
+                customers.GetById(_customerId)!.TotalLabelsPrinted.Should().Be(0);
+
+                _clock.Now += 100;
+                correctedAt = _clock.Now;
+                await svc.SyncOnceAsync();
+
+                _server.Faults.Should().BeEmpty();
+                var sent = _server.Calls(FakeSalesServer.OrdersSync).Last().Orders;
+                sent.ReplicaId.Should().BeNull("kopya kimliği yok: zarfsız gövde");
+                sent.Format.Should().BeNull("v1 biçimi");
+                sent.CatalogAware.Should().BeTrue();
+                sent.Orders!.Single().CancelledAt.Should().NotBeNull("gerçek v1 gövdesi yerel iptali taşır");
+
+                var outcome = outcomes.Should().ContainSingle().Subject;
+                outcome.Rejected.Should().Equal(new RejectedLabelPush(id, "order-returned"));
+                outcome.NeedsAttention.Should().BeTrue();
+                var byReason = outcome.Rejected.GroupBy(r => r.Reason ?? "").ToDictionary(g => g.Key, g => g.Count());
+                OrderDeck.App.ViewModels.MainShellViewModel.SalesPushWarningText(byReason, outcome.PrintDiscardLabelIds.Count)
+                    .Should().StartWith("1 değişiklik uygulanamadı");
+            }
+
+            // Aynı dosya kapatılıp yeniden açılır (süreç yeniden başlamış gibi).
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            var reopened = new SqliteConnectionFactory(path);
+            var reopenedLabels = new LabelRepository(reopened);
+            using (var c = reopened.Open())
+            {
+                var row = c.QuerySingle<(long? CancelledAt, string? CancelReason, long? SyncedAt, long? ServerVersion,
+                    long? StockSyncedAt, string? StockWaitLicenseId)>(
+                    @"SELECT CancelledAt, CancelReason, SyncedAt, ServerVersion, StockSyncedAt, StockWaitLicenseId
+                      FROM Label WHERE Id = @id", new { id });
+                row.CancelledAt.Should().BeNull("iade edilmiş satışın yerel iptali sunucunun değeriyle düzelir");
+                row.CancelReason.Should().BeNull();
+                row.SyncedAt.Should().Be(correctedAt);
+                row.ServerVersion.Should().Be(_server.Order(Guid.Parse(id))!.Version);
+                row.StockSyncedAt.Should().Be(correctedAt, "yanıt anı");
+                row.StockWaitLicenseId.Should().Be(licenseHex, "isteğin lisansı");
+            }
+            var customer = new CustomerRepository(reopened).GetById(_customerId)!;
+            customer.TotalLabelsPrinted.Should().Be(1);
+            customer.TotalAmount.Should().Be(1000m);
+            reopenedLabels.HasUnsynced().Should().BeFalse();
+            reopenedLabels.GetPendingStockDeltas(productId).Should().Equal(new PendingStockDelta(productId, null, 1));
+
+            // Sonraki tur: gönderilecek bir şey yok, süre uzamaz.
+            var calls = _server.Calls(FakeSalesServer.OrdersSync).Count;
+            _clock.Now += 500;
+            var next = new SessionOrderSyncService(
+                new LicenseApiClient(
+                    new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") },
+                    new LicenseTokenStore()),
+                new SessionRepository(reopened), reopenedLabels, _license, TestSalesEnvelope.For(reopened, _license),
+                new HandoverGate(), new SalesPushApply(reopened), _clock, _log);
+            await next.SyncOnceAsync();
+            _server.Calls(FakeSalesServer.OrdersSync).Should().HaveCount(calls);
+            using (var c = reopened.Open())
+                c.ExecuteScalar<long>("SELECT StockSyncedAt FROM Label WHERE Id = @id", new { id })
+                    .Should().Be(correctedAt);
+            reopenedLabels.GetPendingStockDeltas(productId).Should().Equal(new PendingStockDelta(productId, null, 1));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
     }
 
     // ── olay ───────────────────────────────────────────────────────────────

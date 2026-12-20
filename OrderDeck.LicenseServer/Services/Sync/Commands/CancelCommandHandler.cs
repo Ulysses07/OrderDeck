@@ -16,6 +16,8 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///   tutarı siparişin fiyatı kadar düşer (K7, DM7); Shipped dosyanın tutarı donmuştur, kabul edilmiş (türetilmemiş)
 ///   dosya saklanan tutarıyla kalır.</item>
 ///   <item>Stok defteri birleşik durumdan, yalnız ürünü bilinen siparişte (servis yazar).</item>
+///   <item>Ödenmiş ve kargolanmış sipariş de iptal edilir (iade planı G19). Fiziksel dönüşü işlenmiş siparişin iptali
+///   409 <c>order-returned</c>: iade satışı iptal etmez.</item>
 /// </list>
 /// Her öğe devredilmiş bir yayında olmalı (görünürlük) ve <c>expected</c> her öğenin güncel sürümünü taşımalı.
 /// </summary>
@@ -64,6 +66,9 @@ public sealed class CancelCommandHandler : ISalesCommandHandler
             var orders = await scope.LoadOrdersAsync(payload.Items, ct);
             await scope.EnsureReleasedAsync(orders.Values, ct);
             scope.EnsureExpectedVersions(orders.Values);
+            // İade planı G19: fiziksel dönüşü işlenmiş siparişin iptali para etkisini değiştirirdi. Zaten iptal
+            // edilmiş olan aşağıda olağan biçimde atlanır.
+            EnsureNotReturned(orders.Values.Where(o => o.CancelledAt is null));
 
             var changed = new List<Guid>();
             var skipped = new List<Guid>();
@@ -91,5 +96,17 @@ public sealed class CancelCommandHandler : ISalesCommandHandler
         order.CancelSetAt = scope.Now;
         scope.MarkChanged(order, OrderUnit.Cancel);
         return true;
+    }
+
+    /// <summary>
+    /// İade planı 2026-12-16 G19: komutun değiştireceği siparişlerden biri fiziksel dönüşü işlenmiş (iade paketine bağlı)
+    /// ise 409 <c>order-returned</c> (<see cref="SalesCommandRejection.OrderReturned"/>); iptal birimi iadeden sonra
+    /// yalnız iade kaydının bıraktığı hâlde kalır. <c>cancel</c> ve <c>uncancel</c> ortak kullanır.
+    /// </summary>
+    /// <param name="changing">Komutun iptal birimini değiştireceği siparişler.</param>
+    internal static void EnsureNotReturned(IEnumerable<Order> changing)
+    {
+        var returned = changing.Where(o => o.ReturnBatchId is not null).Select(o => o.Id).Order().ToList();
+        if (returned.Count > 0) throw SalesCommandRejection.OrderReturned(returned);
     }
 }

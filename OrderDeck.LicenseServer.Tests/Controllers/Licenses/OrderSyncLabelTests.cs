@@ -115,6 +115,75 @@ public class OrderSyncLabelTests : IClassFixture<ApiFactory>
         }
     };
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IlkBasilmisSatis_GeriAlmaAraGonderimi_BildirimVeEtiketUretmez(bool replayUndo)
+    {
+        var s = await SeedAsync();
+        var shopper = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        var username = shopper.ToString("N")[..10];
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        db.Shoppers.Add(new OrderDeck.LicenseServer.Domain.Shopper
+        {
+            Id = shopper, Phone = TestPhone.NewE164(), NotificationsEnabledOrders = true,
+            CreatedAt = now, UpdatedAt = now,
+        });
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper, LicenseId = s.LicenseId, WpfCustomerId = s.WpfCustomerId,
+            Platform = "youtube", Username = username, JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        _factory.Push.Clear();
+
+        var replicaId = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        var shipmentId = Guid.NewGuid();
+        var customerId = s.WpfCustomerId.ToString("N");
+        var url = $"/api/v1/licenses/{s.LicenseId}";
+        async Task SendAsync(bool undo, DateTimeOffset? cancelledAt)
+        {
+            using var response = await s.Client.PostAsJsonAsync($"{url}/orders/sync", new
+            {
+                replicaId, protocol = 2, seenMode = 0, format = 2, catalogAware = true,
+                orders = new[] { new
+                {
+                    id, customerId, platform = "youtube", username, messageText = "", price = 100m,
+                    shipmentId, addedAt = now, printedAt = now, replayUndo = undo,
+                    cancelledAt, cancelReason = cancelledAt is null ? null : "customer",
+                    cancelledAfterShipment = cancelledAt is not null,
+                } },
+            });
+            response.EnsureSuccessStatusCode();
+        }
+
+        await SendAsync(replayUndo, null);
+        await SendAsync(replayUndo, null);
+        if (replayUndo)
+        {
+            using var response = await s.Client.PostAsJsonAsync($"{url}/shipments/sync", new
+            {
+                replicaId, protocol = 2, seenMode = 0,
+                shipments = new[] { new { id = shipmentId, customerId, status = "shipped",
+                    cumulativeAmount = 100m, createdAt = now, shippedAt = now.AddSeconds(1) } },
+            });
+            response.EnsureSuccessStatusCode();
+            await SendAsync(false, now.AddSeconds(2));
+        }
+        var saved = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == id);
+        saved.ShipmentId.Should().Be(shipmentId);
+        saved.PrintedAt.Should().NotBeNull();
+        saved.CancelledAt.HasValue.Should().Be(replayUndo);
+        var expected = replayUndo ? 0 : 1;
+        using var checks = new FluentAssertions.Execution.AssertionScope();
+        _factory.Push.Sent.Should().HaveCount(expected);
+        _factory.Push.SentToShoppers.Should().HaveCount(expected);
+        (await LabelCountAsync(s.ConversationId)).Should().Be(expected);
+    }
+
     [Fact]
     public async Task A_new_printed_order_labels_the_conversation()
     {

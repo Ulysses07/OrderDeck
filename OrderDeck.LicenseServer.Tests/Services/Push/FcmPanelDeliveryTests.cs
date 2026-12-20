@@ -38,8 +38,9 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Sahip, farklı seçimli iki eleman, iptal edilmiş eleman, eski bağsız cihaz ve başka hesap. Her olay yalnız
-    /// sahibe ve o olayın bölümü açık elemana gider. İki gönderim arasında izin başka bağlantıdan kalkınca, cihaz
+    /// Sahip, farklı seçimli iki eleman, yalnız iade seçimli eleman, iptal edilmiş eleman, eski bağsız cihaz ve başka
+    /// hesap. Her olay yalnız sahibe ve o olayın bölümü açık elemana gider; yalnız iade seçimli eleman kaydolur (G29) ama
+    /// beş olayın hiçbirini almaz. İki gönderim arasında izin başka bağlantıdan kalkınca, cihaz
     /// yeniden kaydolmadan, ikinci gönderimde o adres yoktur; diğer geçerli alıcılar korunur. Son alıcı da gidince
     /// aktarım hiç çağrılmaz.
     /// </summary>
@@ -52,6 +53,7 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         var licenseId = await AddLicenseAsync(factory, customerId);
         var pay = await InviteAsync(owner, ["payments"]);
         var ord = await InviteAsync(owner, ["orders"]);
+        var ret = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
         var revoked = await InviteAsync(owner, ["payments", "orders"]);
         var foreign = await ForeignOwnerAsync(factory);
 
@@ -61,12 +63,15 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         await ExpectNoContentAsync(PostAsync(owner, NewInstall(), binding: null), "eski bağsız sahip cihazı");
         using var payClient = Client(factory, await LoginAsync(factory, pay));
         using var ordClient = Client(factory, await LoginAsync(factory, ord));
+        using var retClient = Client(factory, await LoginAsync(factory, ret));
         using var revokedClient = Client(factory, await LoginAsync(factory, revoked));
         var payDev = NewInstall();
         var ordDev = NewInstall();
+        var retDev = NewInstall();
         var revokedDev = NewInstall();
         await ExpectNoContentAsync(PostAsync(payClient, payDev, Guid.NewGuid()), "ödeme elemanı");
         await ExpectNoContentAsync(PostAsync(ordClient, ordDev, Guid.NewGuid()), "sipariş elemanı");
+        await ExpectNoContentAsync(PostAsync(retClient, retDev, Guid.NewGuid()), "yalnız iade elemanı");
         await ExpectNoContentAsync(PostAsync(revokedClient, revokedDev, Guid.NewGuid()), "sonra iptal edilen eleman");
         await ExecAsync(factory, "UPDATE OperatorUsers SET RevokedAt = SYSDATETIMEOFFSET() WHERE Id = @id",
             revoked.Id);
@@ -74,7 +79,10 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         var ownerTarget = new Target(ownerDev.Token, null, PanelSection.All);
         var payTarget = new Target(payDev.Token, pay.Id, PanelSection.Payments);
         var ordTarget = new Target(ordDev.Token, ord.Id, PanelSection.Orders);
-        await ExpectDeliveryAsync(factory, customerId, licenseId, [ownerTarget, payTarget, ordTarget], "ilk gönderim");
+        // Yalnız iade seçimli kayıt hedefler arasında: beş olaydan hiçbirinin bölümü açık değil, ileti hazırlanmamalı.
+        var retTarget = new Target(retDev.Token, ret.Id, PanelSection.Returns);
+        await ExpectDeliveryAsync(factory, customerId, licenseId, [ownerTarget, payTarget, ordTarget, retTarget],
+            "ilk gönderim");
         await ExpectDeliveryAsync(factory, foreign.CustomerId, foreign.LicenseId,
             [new Target(foreign.Token, null, PanelSection.All)], "başka hesap yalnız kendi sahibine");
 
@@ -147,9 +155,9 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
 
     /// <summary>
     /// Y18'in ortak Android senaryosu gerçek göndericide: sahip güncel panelle kaydolur, sonra eski sürüme döner
-    /// (bağsız kayıt) ve normal çıkış yapar, yapay DELETE yok. Aynı cihazda başlıksız eleman 409, güncel panelde 0 ve
-    /// yalnız iade seçimli eleman 403 alır. Her adımdan sonra beş olayda bu adrese tek ileti hazırlanmaz; sahibin
-    /// diğer cihazı kendi bildirimini alır. Sonra güncel uygulamanın hesap değişimindeki gerçek kaldırması: yeni
+    /// (bağsız kayıt) ve normal çıkış yapar, yapay DELETE yok. Aynı cihazda başlıksız eleman 409, güncel panelde 0
+    /// seçimli eleman 403 alır (yalnız iade G29'dan beri kullanılabilir bölümdür). Her adımdan sonra beş olayda bu
+    /// adrese tek ileti hazırlanmaz; sahibin diğer cihazı kendi bildirimini alır. Sonra güncel uygulamanın hesap değişimindeki gerçek kaldırması: yeni
     /// geçerli kayıttan sonra yalnız yeni kullanıcının izinli olayları bu adrese ulaşır.
     /// </summary>
     [Fact]
@@ -161,7 +169,6 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         var licenseId = await AddLicenseAsync(factory, customerId);
         var payments = await InviteAsync(owner, ["payments"]);
         var zero = await InviteAsync(owner, []);
-        var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
 
         var shared = NewInstall();
         var other = NewInstall();
@@ -180,7 +187,7 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
             OperatorPanelVersion.ProblemTitle, "başlıksız eleman kaydı");
         await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "başlıksız elemanın 409'undan sonra");
 
-        foreach (var (member, because) in new[] { (zero, "0 seçim"), (returnsOnly, "yalnız 256") })
+        foreach (var (member, because) in new[] { (zero, "0 seçim") })
         {
             using var current = Client(factory, await LoginAsync(factory, member));
             await ExpectProblemAsync(PostAsync(current, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,
@@ -209,9 +216,9 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
     /// Y31 · Geçiş provasının cihaz adımı. Sahibin eski Android uygulaması bildirimi göç öncesi (X) şemaya kaydetmiştir;
     /// gerçek göçten sonra satır pasiftir ve lisans açılana kadar X'teki gibi her olayı alır. Sahip eski uygulamadan
     /// normal çıkış yapar, yapay DELETE yok. Lisansın
-    /// kutucukları davetle açılınca aynı cihazda başlıksız eleman 409, güncel panelde 0 ve yalnız iade seçimli eleman
-    /// 403 alır; her adımdan sonra gerçek gönderici beş olayda bu adrese ileti hazırlamaz, sahibin güncel cihazı kendi
-    /// bildirimini alır. Güncel sahip aynı cihazda kaydolup hesap değişiminde Y29'un gerçek kaldırmasıyla bağı bırakır;
+    /// kutucukları davetle açılınca aynı cihazda başlıksız eleman 409, güncel panelde 0 seçimli eleman 403 alır (yalnız
+    /// iade G29'dan beri kullanılabilir bölümdür); her adımdan sonra gerçek gönderici beş olayda bu adrese ileti
+    /// hazırlamaz, sahibin güncel cihazı kendi bildirimini alır. Güncel sahip aynı cihazda kaydolup hesap değişiminde Y29'un gerçek kaldırmasıyla bağı bırakır;
     /// sonraki izinli kayıtta yalnız yeni kullanıcının izinli olayları bu adrese hazırlanır.
     /// </summary>
     [Fact]
@@ -281,7 +288,6 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
         // Kutucuklar davetle açılır.
         var payments = await InviteAsync(owner, ["payments"]);
         var zero = await InviteAsync(owner, []);
-        var returnsOnly = await InviteAsync(owner, PanelSections.Keys(PanelSection.Returns));
         using (var scope = factory.Services.CreateScope())
             (await scope.ServiceProvider.GetRequiredService<LicenseDbContext>().Licenses.AsNoTracking()
                 .Where(l => l.Id == licenseId).Select(l => l.OperatorSectionsEnabledAt).SingleAsync())
@@ -292,7 +298,7 @@ public sealed class FcmPanelDeliveryTests(SqlServerContainerFixture sql)
                 OperatorPanelVersion.ProblemTitle, "eski Android'de başlıksız eleman kaydı");
         await ExpectDeliveryAsync(factory, customerId, licenseId, [otherTarget], "başlıksız elemanın 409'undan sonra");
 
-        foreach (var (member, because) in new[] { (zero, "0 seçim"), (returnsOnly, "yalnız 256") })
+        foreach (var (member, because) in new[] { (zero, "0 seçim") })
         {
             using var current = Client(factory, await LoginAsync(factory, member));
             await ExpectProblemAsync(PostAsync(current, shared, Guid.NewGuid()), HttpStatusCode.Forbidden,

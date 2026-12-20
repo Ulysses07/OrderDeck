@@ -208,6 +208,14 @@ SalesSync__ForceEndSilenceMinutes=15
 # bir uzak yayın gibi görür.
 OffBroadcast__MinClientVersion=
 
+# İade kuralı (iade planı 2026-12-16 G15, G38). docker-compose.yml'de listeli.
+# Stok düzeltmelerini içeren ve iade kuralını tanıyan ilk masaüstü sürümünün
+# numarası. Kuralı açılmış lisansta beş satış yolu bundan eski, sürümsüz ya da
+# katalog beyansız isteği 409 client-update-required ile reddeder. Boş ya da
+# bozukken açılmış lisansın satış yazımları reddedilir; açılmamış lisans
+# etkilenmez. Kural lisansta açılmadan önce yazılmalı.
+OrderReturns__MinClientVersion=
+
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
 # Wh'nin (ortak bakiyenin WPF değişikliklerini — W-havuz — taşıyan ilk Velopack
 # sürümü) numarası. Wh yayımlanana kadar BOŞ kalır: boşken

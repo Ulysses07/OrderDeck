@@ -80,6 +80,13 @@ public sealed class License
     /// </summary>
     public DateTimeOffset? OffBroadcastSalesEnabledAt { get; set; }
 
+    /// <summary>
+    /// İade, değişim ve iptalde stok kuralının bu lisansta açıldığı an (iade planı 2026-12-16 G10). Boşken mevcut iptal
+    /// kuralı sürer ve iade paketi yazılmaz. Yalnız lisansın bütün etkin masaüstlerinin sürümü doğrulandıktan sonra
+    /// etkinleştirme komutu (G38) yazar; göç boş bırakır.
+    /// </summary>
+    public DateTimeOffset? StockCancellationEnabledAt { get; set; }
+
     // Protokolsüz satış isteği izi bu satırda DEĞİL, SalesLegacyTrace'te:
     // her UPDATE RowVersion'ı ilerletir ve izlenen License'ı kaydeden yollar
     // (payment-account, shopper-code) o çakışmayı yakalamıyor.

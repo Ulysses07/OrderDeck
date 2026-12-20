@@ -27,7 +27,9 @@ public sealed class LicensesController : ControllerBase
         _logger = logger;
     }
 
-    public sealed record LicenseHwRequest(string LicenseKey, string HardwareFingerprint, string? LegacyHardwareFingerprint = null);
+    public sealed record LicenseHwRequest(
+        string LicenseKey, string HardwareFingerprint, string? LegacyHardwareFingerprint = null,
+        bool? SalesSyncQueueEmpty = null);
     public sealed record ActivateRequest(string LicenseKey, string HardwareFingerprint, string? MachineName, string? LegacyHardwareFingerprint = null);
 
     [HttpPost("validate")]
@@ -55,7 +57,7 @@ public sealed class LicensesController : ControllerBase
         {
             await _activations.HeartbeatAsync(
                 req.LicenseKey, customerId, req.HardwareFingerprint,
-                req.LegacyHardwareFingerprint, ClientAppVersion(), ct);
+                req.LegacyHardwareFingerprint, ClientAppVersion(), req.SalesSyncQueueEmpty, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -109,7 +111,7 @@ public sealed class LicensesController : ControllerBase
         var customerId = GetCustomerId();
         var ok = await _activations.HeartbeatAsync(
             req.LicenseKey, customerId, req.HardwareFingerprint, req.LegacyHardwareFingerprint,
-            ClientAppVersion(), ct);
+            ClientAppVersion(), req.SalesSyncQueueEmpty, ct);
         if (!ok) return Problem(title: "not-activated", statusCode: 404);
 
         // Return basic status for client offline grace handling (4b will need this).

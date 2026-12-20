@@ -262,6 +262,42 @@ public sealed class SalesModeCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task Acilis_AyniDosyadaOnceIptalSonraSevkSonraIptal()
+    {
+        var customer = LocalCustomer();
+        var session = LocalSession(endedAt: T0.AddHours(1), synced: false);
+        var first = LocalLabel(session, customer);
+        var last = LocalLabel(session, customer);
+        var file = Guid.NewGuid().ToString("N");
+        var at = T0.AddHours(2).ToUnixTimeSeconds();
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(file, customer, ShipmentStatus.Held, at - 5, at - 4, null, 80m, SyncedAt: at - 3));
+        Exec("UPDATE Label SET ShipmentId = @file WHERE Id IN (@first, @last)", new { file, first, last });
+        var labels = new LabelRepository(_db);
+        labels.MarkCancelled([first], at, "customer");
+        shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = at });
+        labels.MarkCancelled([last], at, "customer");
+        ServerModeOn();
+
+        (await NewPc().TourAsync()).Should().Be(SalesPullOutcome.CaughtUp);
+        var pushes = _server.PushCalls.Where(c => c.Endpoint is FakeSalesServer.OrdersSync or FakeSalesServer.ShipmentsSync)
+            .ToArray();
+        pushes.Select(c => c.Endpoint).Should().Equal(
+            FakeSalesServer.OrdersSync, FakeSalesServer.ShipmentsSync, FakeSalesServer.OrdersSync);
+        // Son satırın dosya bağı da henüz gitmedi. İptalden önce etkin satışın bağı gönderilir.
+        var before = pushes[0].Orders.Orders!;
+        before.Should().HaveCount(2);
+        before.Single(o => o.Id == Guid.Parse(first)).CancelledAt.Should().NotBeNull();
+        var active = before.Single(o => o.Id == Guid.Parse(last));
+        active.ShipmentId.Should().Be(Guid.Parse(file));
+        active.CancelledAt.Should().BeNull();
+        pushes[1].Shipments.Shipments!.Single().Id.Should().Be(Guid.Parse(file));
+        var after = pushes[2].Orders.Orders!.Single();
+        after.Id.Should().Be(Guid.Parse(last));
+        after.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(at));
+    }
+
+    [Fact]
     public async Task Bir_gonderim_duserse_yerel_kip_0_kalir_durum_aciliyor_der_sonraki_tur_tamamlar()
     {
         var customer = LocalCustomer();

@@ -61,6 +61,8 @@ public static class SalesCommandMessages
     /// komutu gönderir, sunucu ikinci kez uygulamaz.</summary>
     public const string Failed = "Sunucu işlemi tamamlayamadı; biraz sonra tekrar dene.";
 
+    public const string OrderReturned = "Bu siparişin iadesi alındı. İptal durumu değiştirilemez.";
+
     /// <summary><c>shipment-shipped</c>, etiket fiyatında (K6).</summary>
     public const string ShipmentShippedPrice = "Bu etiket kargoya verilmiş bir dosyada; fiyatı değişmez.";
 

@@ -1,10 +1,13 @@
 using System.Net;
+using System.Net.Http.Json;
 using FluentAssertions;
 using FluentAssertions.Equivalency;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Stock;
+using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tools;
 using Xunit;
 using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestKit;
@@ -184,6 +187,106 @@ public sealed partial class SalesSyncRelationalTests
         attach.StatusCode.Should().Be(HttpStatusCode.OK, await attach.Content.ReadAsStringAsync());
         (await seed.Kit.OrderAsync(seed.Unknown1.Id)).ShipmentId.Should().Be(shipmentId);
         (await seed.Kit.ShipmentAsync(shipmentId)).CumulativeAmount.Should().Be(seed.Unknown1.Price);
+    }
+
+    /// <summary>
+    /// İade planı G14: geri doldurması tamamlanmış (yeni parti göndermeyen) güncel masaüstü, kopya kimliği olmadan
+    /// katalog bilen v1 ile satışı ve iptali onaylatır: 5 → 4, iptal kargo bağını bekler
+    /// (<see cref="StockCancellation.AwaitingLink"/>, kaynak boş). Yeni eşitleme olmadan kuru koşu hiçbir şey yazmaz.
+    /// Ürün kilidi alınamadığında <c>--apply</c> 1 döner ve seçimin tamamı geri alınır. Doğrulanmış kopyayla ilk
+    /// uygulama kaynağı yazar, kararı <see cref="StockCancellation.BeforeShipment"/> yapar, sürümü bir kez artırır ve
+    /// tek +1 <see cref="StockMovementReason.CancelReturn"/> ile stok 5 olur. Bekleyen kararı olmayan siparişe kaynak
+    /// atanırken sürüm değişmez. İkinci uygulama hiçbir şey yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task AdoptOrders_BekleyenIptal_TekFark()
+    {
+        var kit = await Kit.CreateAsync(_factory, SalesSyncMode.Off);
+        var replica = kit.OwnerReplicaId;
+        await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddMinutes(-5));
+        var product = await kit.SeedProductAsync();
+        await kit.WithDbAsync(async db =>
+        {
+            (await db.WpfReplicas.SingleAsync(r => r.LicenseId == kit.LicenseId && r.ReplicaId == replica))
+                .BackfillCompletedAt = DateTimeOffset.UtcNow.AddDays(-1);
+            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).StockCancellationEnabledAt =
+                DateTimeOffset.UtcNow.AddHours(-1);
+            db.StockMovements.Add(new StockMovement
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, ProductId = product, Quantity = 5,
+                Reason = StockMovementReason.Entry, OccurredAt = Kit.StartedAt, CreatedAt = Kit.StartedAt,
+            });
+        });
+        Task<int> BalanceAsync() => kit.ReadDbAsync(db => db.StockMovements
+            .Where(m => m.LicenseId == kit.LicenseId && m.ProductId == product).SumAsync(m => m.Quantity));
+
+        var sold = OrderSyncV2Tests.NewItem(null) with { ProductId = product, PrintedAt = Kit.StartedAt.AddMinutes(11) };
+        var plain = OrderSyncV2Tests.NewItem(null) with { PrintedAt = Kit.StartedAt.AddMinutes(12) };
+        await V1Async(kit, sold, plain);
+        (await BalanceAsync()).Should().Be(4);
+        await V1Async(kit, sold with { CancelledAt = Kit.StartedAt.AddHours(1), CancelReason = "customer" });
+        var pending = await kit.OrderAsync(sold.Id);
+        pending.StockCancellation.Should().Be(StockCancellation.AwaitingLink);
+        pending.OriginReplicaId.Should().BeNull();
+        (await BalanceAsync()).Should().Be(4, "kargo bağı bilinmeden +1 yok");
+        var plainBefore = await kit.OrderAsync(plain.Id);
+        plainBefore.OriginReplicaId.Should().BeNull();
+
+        var fingerprint = await TableFingerprintsAsync();
+        var dry = await AdoptAsync(new SalesSync.AdoptOrdersArgs(kit.LicenseId, [sold.Id, plain.Id], replica, Apply: false));
+        dry.Exit.Should().Be(0, dry.Error);
+        dry.Output.Should().Contain("Bunlardan kargo kararı bekleyen iptal (kargodan önce sayılır, ürünü stoka döner): 1");
+        (await TableFingerprintsAsync()).Should().Equal(fingerprint, "kuru koşu yazmaz");
+
+        // Ürün kilidi alınamazsa defter yazılamaz: seçimin tamamı geri alınır.
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            await using var tx = await db.Database.BeginTransactionAsync();
+            (await new ProductStructureLock(db).AcquireAsync(kit.LicenseId, product, ProductLockMode.Exclusive, default))
+                .Should().BeTrue();
+            var blocked = await AdoptAsync(new SalesSync.AdoptOrdersArgs(
+                kit.LicenseId, [sold.Id, plain.Id], replica, Apply: true));
+            blocked.Exit.Should().Be(1);
+            blocked.Error.Should().Contain("yeniden çalıştır");
+            blocked.Output.Should().NotContain("UYGULANDI");
+            await tx.RollbackAsync();
+        }
+        (await TableFingerprintsAsync()).Should().Equal(fingerprint, "kilit düşünce hiçbir satır yazılmaz");
+
+        for (var round = 0; round < 2; round++)
+        {
+            var apply = await AdoptAsync(new SalesSync.AdoptOrdersArgs(
+                kit.LicenseId, [sold.Id, plain.Id], replica, Apply: true));
+            apply.Exit.Should().Be(0, apply.Error);
+            apply.Output.Should().Contain(round == 0
+                ? $"UYGULANDI: 2 sipariş benimsendi, OriginReplicaId = {replica}"
+                : "Benimsenecek sipariş yok");
+
+            var adopted = await kit.OrderAsync(sold.Id);
+            adopted.OriginReplicaId.Should().Be(replica);
+            adopted.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+            adopted.SyncVersion.Should().Be(pending.SyncVersion + 1, "sürüm yalnız ilk uygulamada bir kez artar");
+            adopted.UpdatedAt.Should().BeAfter(pending.UpdatedAt);
+            (await kit.MovementsAsync(sold.Id)).Select(m => (m.Quantity, m.Reason)).Should()
+                .Equal((-1, StockMovementReason.Sale), (1, StockMovementReason.CancelReturn));
+            (await BalanceAsync()).Should().Be(5);
+
+            var plainAfter = await kit.OrderAsync(plain.Id);
+            plainAfter.OriginReplicaId.Should().Be(replica);
+            plainAfter.SyncVersion.Should().Be(plainBefore.SyncVersion, "bekleyen kararı olmayan satırın sürümü değişmez");
+            plainAfter.UpdatedAt.Should().Be(plainBefore.UpdatedAt);
+            plainAfter.StockCancellation.Should().BeNull();
+        }
+    }
+
+    /// <summary>Kopya kimliği göndermeyen, katalog bilen v1 istemci (geri doldurması tamamlanmış güncel masaüstü; iade
+    /// kuralının sürüm kapısını geçen başlıkla, G15).</summary>
+    private static async Task V1Async(Kit kit, params OrderSyncV2Tests.Item[] orders)
+    {
+        using var response = await kit.SendToAsync(
+            $"/api/v1/licenses/{kit.LicenseId}/orders/sync", new { orders, catalogAware = true });
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }
 
     // ── Tohum ve yardımcılar ──────────────────────────────────────────────────

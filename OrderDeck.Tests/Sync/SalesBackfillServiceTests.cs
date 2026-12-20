@@ -547,6 +547,37 @@ public sealed class SalesBackfillServiceTests : IDisposable
         labels.Should().OnlyContain(id => _server.Order(Guid.Parse(id)) != null);
     }
 
+    /// <summary>
+    /// İade kuralı açık lisansın sunucusu güncel olmayan masaüstünün geri doldurma partisini 409
+    /// <c>client-update-required</c> ile reddeder (iade planı G15): tur başarısız, imleç ilerlemez, sunucu hiçbir şey
+    /// yazmaz. Masaüstü güncellenince aynı parti yeniden gider ve tur tamamlanır.
+    /// </summary>
+    [Fact]
+    public async Task GuncellemeGerekli_KuyrukVeImlecKorunur()
+    {
+        var session = AddSession(T0, T0 + 3600);
+        var labels = AddLabels(session, 3);
+        SeedServerSession(session, T0, T0 + 3600, releasedAt: T0 + 3700);
+        await Ws.HelloAsync();
+        var before = Cursor()?.Seq;
+        _server.RequireClientUpdate(FakeSalesServer.SalesBackfill);
+
+        for (var round = 0; round < 2; round++)
+            (await Ws.TourAsync()).Should().Be(SalesBackfillTourOutcome.Failed);
+
+        Cursor()?.Seq.Should().Be(before, "parti düştü: imleç ilerlemez");
+        _server.BackfillCalls.Should().HaveCount(2, "her tur aynı ilk partiyi yeniden dener");
+        _server.BackfillCalls[1].RawJson.Should().Be(_server.BackfillCalls[0].RawJson);
+        labels.Should().OnlyContain(id => _server.Order(Guid.Parse(id)) == null);
+
+        _server.ClientUpdated();
+        (await Ws.TourAsync()).Should().Be(SalesBackfillTourOutcome.Completed);
+
+        _server.BackfillCalls[2].RawJson.Should().Be(_server.BackfillCalls[0].RawJson, "aynı parti yeniden gider");
+        labels.Should().OnlyContain(id => _server.Order(Guid.Parse(id)) != null);
+        Cursor()!.Seq.Should().Be(SalesBackfillCursor.Completed.Encode());
+    }
+
     // ── 6. Kesilme, yeniden başlatma, tekrar ve kayıp imleç ─────────────────
 
     [Fact]

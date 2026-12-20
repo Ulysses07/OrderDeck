@@ -225,14 +225,14 @@ public sealed class PanelStockCountConcurrencyTests : IAsyncLifetime
             reads.Add((command.Transaction, command.Connection!));
         };
         var version = await VersionAsync(s);
-        reads.Should().HaveCount(3).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
+        reads.Should().HaveCount(4).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
 
         reads.Clear();
         var isCount = _gate.Hold;
         _gate.Hold = db =>
         {
             if (!isCount(db)) return false;
-            reads.Should().HaveCount(3).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
+            reads.Should().HaveCount(4).And.OnlyContain(r => r.Transaction == reads[0].Transaction);
             reads[0].Connection.State.Should().Be(ConnectionState.Closed);
             reads[0].Connection.Should().NotBeSameAs(db.Database.GetDbConnection());
             // Kaydın ardından yalnız yanıt için yapılan bakiye okuması görüntünün dışında.

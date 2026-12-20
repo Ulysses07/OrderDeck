@@ -173,9 +173,11 @@ internal sealed class BackupProductLink(LicenseDbContext db)
         }
     }
 
+    // Birleşik siparişin iptal sınıfı ve fiziksel dönüşü de mutabakata girer (iade planı G12). Yeni dönüşte paket
+    // anını ve aktörü paket yazımı aynı girdiye ekler (LedgerOrderInput.ReturnedAt, OperatorId).
     internal static List<LedgerOrderInput> LedgerRows(IEnumerable<Order> rows, IReadOnlyList<Order> filled) =>
         rows.Concat(filled).DistinctBy(o => o.Id).Select(o => new LedgerOrderInput(
             new LedgerOrderState(o.Id, o.ProductId, o.ProductVariantId, o.IsShippingFee,
-                o.CancelledAt is not null, o.IsTentativeBackup),
+                o.CancelledAt is not null, o.IsTentativeBackup, o.StockCancellation, o.ReturnedAs),
             o.AddedAt, o.CancelledAt)).ToList();
 }

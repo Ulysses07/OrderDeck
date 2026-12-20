@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Returns;
 using OrderDeck.LicenseServer.Services.WhatsApp;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -184,6 +185,22 @@ public sealed class WhatsAppMessagingServiceTests
         msg.Status.Should().Be("failed");
         msg.ErrorCode.Should().Be("131026");
         msg.WamId.Should().StartWith("local:");
+    }
+
+    [Fact]
+    public async Task Return_recipient_changed_before_provider_skips_send_and_conversation()
+    {
+        var (db, svc, sender, licenseId) = Build();
+        var account = await db.WhatsAppAccounts.SingleAsync();
+        var expected = new ReturnSender(account.Id, account.WabaId, account.PhoneNumberId);
+        var result = await svc.SendTemplateAsync(licenseId, Telefon, new WhatsAppTemplate("iade", "tr", []),
+            "return", expected, default, () => Task.FromResult(false));
+
+        result.Ok.Should().BeFalse();
+        sender.Templates.Should().BeEmpty();
+        await db.SaveChangesAsync();
+        db.WaConversations.Should().BeEmpty();
+        db.WaMessages.Should().BeEmpty();
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
+using OrderDeck.LicenseServer.Services.Returns;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -104,12 +105,11 @@ public sealed class PanelSearchController : ControllerBase
         // SQL Server collation default _CI_ → contains zaten case-insensitive.
         // In-memory provider tests için string.Contains kullanılır (server-
         // tarafı translation in-memory'de aynı semantik).
+        // Müşteri koşulu iade aramasıyla ortak (ReturnQueries.MatchCustomer); lisans süzgeci burada.
         // Tanıtıcı sorguda hesaplanmaz (GroupBy içinden çıkan satırlar): okunur, kural bellekte uygulanır.
         var customers = (await _db.Orders
-                .Where(o => licenseIds.Contains(o.LicenseId)
-                    && (o.Username.Contains(term)
-                        || (o.DisplayName != null && o.DisplayName.Contains(term))
-                        || o.CustomerId.Contains(term)))
+                .Where(o => licenseIds.Contains(o.LicenseId))
+                .Where(ReturnQueries.MatchCustomer(term))
                 .GroupBy(o => new { o.CustomerId, o.Platform })
                 .Select(g => new CustomerHitDto(
                     g.Key.CustomerId,

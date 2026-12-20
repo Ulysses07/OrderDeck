@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
+using System.Text.Json;
 using Dapper;
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
@@ -225,11 +226,20 @@ public sealed class LabelRepository
     /// </param>
     public void MarkCancelled(IEnumerable<string> ids, long cancelledAt, string reason, DbWrite? write = null)
     {
-        // State değişikliği → SyncedAt NULL. CancelledAt stok-ilgili olduğu için
-        // StockSyncedAt de düşüyor.
-        _factory.Execute(write,
-            "UPDATE Label SET CancelledAt=@cancelledAt, CancelReason=@reason, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
-          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
+        // Unix saniyesi sevkle aynı olabilir. Sırayı ve o anda henüz onaylanmamış
+        // etkin satırı, iptalle aynı yazımda sakla. Gönderim denemesine dokunma.
+        _factory.Execute(write, """
+            UPDATE Label SET
+                CancelShipmentId = CASE WHEN CancelledAt IS NULL THEN ShipmentId ELSE CancelShipmentId END,
+                CancelledAfterShipment = CASE WHEN CancelledAt IS NULL
+                    THEN (SELECT Status = 'Shipped' FROM Shipment WHERE Id = Label.ShipmentId)
+                    ELSE CancelledAfterShipment END,
+                PendingActive = CASE WHEN CancelledAt IS NULL THEN SyncedAt IS NULL AND EXISTS (
+                    SELECT 1 FROM Shipment WHERE Id = Label.ShipmentId AND Status = 'Shipped' AND SyncedAt IS NULL)
+                    ELSE PendingActive END,
+                CancelledAt = @cancelledAt, CancelSubsecondTicks = NULL, CancelReason = @reason,
+                SyncedAt = NULL, StockSyncedAt = NULL, StockWaitLicenseId = NULL,
+            """ + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
             new { cancelledAt, reason, ids = ids.ToArray() });
     }
 
@@ -238,6 +248,7 @@ public sealed class LabelRepository
     {
         _factory.Execute(write,
             "UPDATE Label SET CancelledAt=NULL, CancelReason=NULL, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
+          + "CancelShipmentId=NULL, CancelledAfterShipment=NULL, CancelSubsecondTicks=NULL, PendingActive=1, "
           + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids",
             new { ids = ids.ToArray() });
     }
@@ -487,8 +498,7 @@ public sealed class LabelRepository
     /// değişikliği (ör. iptal) sessizce ezerdi.</summary>
     public void MarkSynced(string id, long syncedAt, long revision, Guid licenseId)
     {
-        using var conn = _factory.Open();
-        conn.Execute(MarkSyncedSql, new { id, syncedAt, revision, licenseId = licenseId.ToString("N") });
+        MarkSyncedBatch([new LabelPushAck(id, revision, null)], syncedAt, licenseId);
     }
 
     /// <summary>Gönderim kuyruğu boş mu — kısmi <c>IX_Label_SyncedAt</c> dizininden tek satır okur. Gönderim
@@ -508,53 +518,100 @@ public sealed class LabelRepository
             "SELECT COUNT(*) FROM Label WHERE SessionId = @sessionId AND SyncedAt IS NULL", new { sessionId });
     }
 
-    /// <summary>
-    /// v2 gönderiminin kuyruğu (spec 2026-10-13 §4.2, §5.2): <see cref="GetUnsynced"/>'in sırası ve süzgeci, ek olarak
-    /// 048 alanları, yedek ebeveyni, kargo bağı ve <c>ServerVersion</c> (<c>baseVersion</c>). <see cref="Label"/>
-    /// yerine ayrı satır tipi: bu alanlar yalnız gönderimin girdisi.
-    /// </summary>
+    // l = etiket, s = dosya. İşaretsiz eski kuyrukta kesin zaman sırasını kullan.
+    internal const string UnmarkedCancellationSql = "l.CancelShipmentId IS NOT s.Id";
+    private const string CancelledBeforeShipmentSql = $"""
+        CASE WHEN {UnmarkedCancellationSql} THEN s.ShippedAt IS NOT NULL AND l.CancelledAt < s.ShippedAt
+             ELSE l.CancelledAfterShipment IS 0 END
+        """;
+
+    // İşaretsiz kuyrukta stok onayı yedek değiştiği için de düşebilir.
+    // Her iki durumda satır sevki bekletir, ama sunucunun bildiği iptali
+    // yeniden gönderirken araya etkin bir satış eklenmez.
+    private const string PendingBeforeShipmentSql = """
+        s.Status IS 'Shipped' AND s.SyncedAt IS NULL AND l.CancelledAt IS NOT NULL
+        AND ((l.PendingActive IS 1 AND l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS 1)
+             OR (l.PendingActive IS NULL AND l.StockSyncedAt IS NULL AND l.CancelledAt > s.ShippedAt))
+        """;
+
+    // Yalnız sevk sonrası iptal dosyayı bekler. Önceki bir deneme veya dosyanın
+    // tutarına girecek etkin değerler varsa onlar iptalden bağımsız olarak gider.
+    internal const string PushEligibleSql = $"""
+        l.CancelledAt IS NULL OR s.Status IS NOT 'Shipped' OR s.SyncedAt IS NOT NULL
+        OR ({CancelledBeforeShipmentSql}) OR ({PendingBeforeShipmentSql})
+        OR (l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS NULL)
+        OR EXISTS (SELECT 1 FROM Settings WHERE Key = 'push-attempt:' || l.Id)
+        """;
+
+    /// <summary>Okuma, işlem kimliği üretmez. Önceki deneme varsa yerel düzenlemelerden etkilenmez.</summary>
     public IReadOnlyList<LabelPushRow> GetUnsyncedForPush(int limit)
     {
         using var conn = _factory.Open();
-        return conn.Query<PushRow>(
-                @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
-                         Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
-                         IsTentativeBackup, ProductId, ProductVariantId, ParentLabelId, ShipmentId,
-                         PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision
-                  FROM Label
-                  WHERE SyncedAt IS NULL
-                  ORDER BY AddedAt
-                  LIMIT @limit",
-                new { limit })
-            .Select(r => new LabelPushRow(
-                r.Id, r.SessionId, r.CustomerId, r.Platform, r.Username, r.DisplayName, r.MessageText, r.Code,
-                r.Price, r.AddedAt, r.PrintedAt, r.CancelledAt, r.CancelReason,
-                IsShippingFee: r.IsShippingFee != 0,
-                IsBackupPromoted: r.IsBackupPromoted != 0,
-                IsTentativeBackup: r.IsTentativeBackup != 0,
-                r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
-                r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision))
-            .ToList();
+        return GetUnsyncedForPush(conn, null, limit);
     }
 
-    /// <summary>
-    /// Gönderim onayı, tek kısa yazma işleminde (spec 2026-10-13 §5.2): <c>SyncedAt</c> ve <c>StockSyncedAt</c>
-    /// <see cref="MarkSynced"/>'in F05 karşılaştır-ve-yaz kuralıyla — <c>WHERE Revision = gönderilen</c>. Uçuş
-    /// sırasında değişen satır onaylanmaz; bekleyen kalır ve sonraki tur güncel hâliyle gönderir.
-    ///
-    /// <para><c>ServerVersion</c> yalnız sürümü bilinen onayda yazılır (<see cref="LabelPushAck.ServerVersion"/>
-    /// dolu: v2 <c>applied</c>); eski sunucunun onayı mevcut değeri korur. Sürüm Revision koşuluna BAĞLI DEĞİL:
-    /// <c>applied</c>'ın sürümü bu istemcinin kendi yazımının sonucudur, satır uçuşta yeniden düzenlense de sunucu o
-    /// sürümdedir. Yazılmasaydı sonraki gönderim eski <c>baseVersion</c> ile gider, damgalı birimde (K2/K4) sunucu
-    /// onu bayat sayar ve operatörün yeni düzenlemesi <c>current</c> ile sessizce geri alınırdı. Araya başka bir
-    /// yazım (komut) girdiyse sunucunun sürümü daha ileridedir ve sonraki gönderim yine doğru biçimde yok sayılır.
-    /// Sürüm geri gitmez (daha yeni bir <c>current</c> ya da geri doldurma sürümü ezilmez).</para>
-    ///
-    /// <para><c>SyncedAt</c>, <c>StockSyncedAt</c> ve <c>ServerVersion</c> 049 tetikleyicilerinin hiçbir listesinde
-    /// değil: yazım kuyruğa almaz, <c>Revision</c> değişmez (DM8) ve her kipte geçer. Mod On'da sunucunun farklı
-    /// kargo bağı da aynı işlemde yazılır (<see cref="MarkSyncedWithServerLinks"/>); mod Off'ta bağın yazıcısı bu
-    /// bilgisayardır, dokunulmaz.</para>
-    /// </summary>
+    private static IReadOnlyList<LabelPushRow> GetUnsyncedForPush(IDbConnection conn, IDbTransaction? tx, int limit)
+        => conn.Query<PushRow>($"""
+            SELECT l.Id, l.SessionId, l.CustomerId, l.Platform, l.Username, l.DisplayName, l.MessageText, l.Code,
+                   l.Price, l.AddedAt, l.PrintedAt, l.CancelledAt, l.CancelReason, l.IsShippingFee, l.IsBackupPromoted,
+                   l.IsTentativeBackup, l.ProductId, l.ProductVariantId, l.ParentLabelId, l.ShipmentId,
+                   l.PrintBatchId, l.PrintSeq, l.PriceCorrectedAt, l.PaidPrice, l.ServerVersion, l.Revision,
+                   l.CancelledAt IS NOT NULL AND ({CancelledBeforeShipmentSql}) AS CancelledBeforeShipment,
+                   l.CancelledAt IS NOT NULL AND l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS 1
+                       AS CancelledAfterShipment,
+                   l.PendingActive IS 1 AS PendingActive, l.CancelSubsecondTicks,
+                   ({PendingBeforeShipmentSql}) AND (l.PendingActive IS 1 OR l.ServerCancelledAt IS NOT l.CancelledAt)
+                       AS ActiveBeforeShipment,
+                   (SELECT Value FROM Settings WHERE Key = 'push-attempt:' || l.Id) AS Attempt
+            FROM Label l LEFT JOIN Shipment s ON s.Id = l.ShipmentId
+            WHERE l.SyncedAt IS NULL AND ({PushEligibleSql})
+            ORDER BY l.AddedAt
+            LIMIT @limit
+            """, new { limit }, tx).Select(ToPushRow).ToList();
+
+    private static LabelPushRow ToPushRow(PushRow r)
+    {
+        if (r.Attempt is not null)
+            return JsonSerializer.Deserialize<LabelPushRow>(r.Attempt)
+                ?? throw new JsonException("Etiket gönderim denemesi okunamadı.");
+
+        var active = r.ActiveBeforeShipment != 0;
+        return new LabelPushRow(
+            r.Id, r.SessionId, r.CustomerId, r.Platform, r.Username, r.DisplayName, r.MessageText, r.Code,
+            r.Price, r.AddedAt, r.PrintedAt, active ? null : r.CancelledAt, active ? null : r.CancelReason,
+            r.IsShippingFee != 0, r.IsBackupPromoted != 0, r.IsTentativeBackup != 0,
+            r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
+            r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision,
+            !active && r.CancelledBeforeShipment != 0, !active && r.CancelledAfterShipment != 0,
+            ReplayUndo: active, IsUndo: active || (r.CancelledAt is null && r.PendingActive != 0),
+            CancelSubsecondTicks: active ? null : r.CancelSubsecondTicks);
+    }
+
+    /// <summary>Seçim ve ilk denemenin yazımı tek kısa SQLite işlemidir. HTTP yalnız
+    /// kalıcılaştırılan görüntüyle başlar. Yanıt kaybında aynı kimlik ve aynı değerler döner.</summary>
+    public IReadOnlyList<LabelPushRow> RememberAttempts(int limit)
+    {
+        using var write = DbWrite.Begin(_factory);
+        var rows = GetUnsyncedForPush(write.Connection, write.Transaction, limit);
+        var batch = new List<LabelPushRow>(rows.Count);
+        foreach (var row in rows)
+        {
+            if (row.OperationId != Guid.Empty)
+            {
+                batch.Add(row);
+                continue;
+            }
+            var attempt = row with { OperationId = Guid.NewGuid() };
+            write.Connection.Execute("""
+                INSERT INTO Settings (Key, Value) VALUES ('push-attempt:' || @Id, @snapshot)
+                """, new { attempt.Id, snapshot = JsonSerializer.Serialize(attempt) }, write.Transaction);
+            batch.Add(attempt);
+        }
+        write.Commit();
+        return batch;
+    }
+
+    /// <summary>Deneme dışındaki doğrudan onaylar yalnız aynı revizyonu onaylar.</summary>
     /// <returns>Onaylanan satır sayısı.</returns>
     public int MarkSyncedBatch(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
@@ -570,36 +627,29 @@ public sealed class LabelRepository
 
     /// <summary>Onay (F05) ve sürüm, çağıranın işleminde (<see cref="MarkSyncedBatch"/>).</summary>
     private static int WriteAcks(IDbConnection conn, IDbTransaction tx, IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
-    {
-        var marked = conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt, licenseId), tx);
-        var versioned = acks.Where(a => a.ServerVersion is not null)
-            .Select(a => (object)new { id = a.Id, serverVersion = a.ServerVersion })
-            .ToArray();
-        if (versioned.Length > 0) conn.Execute(AppliedVersionSql, versioned, tx);
-        return marked;
-    }
+        => conn.Execute(MarkSyncedSql, AckParams(acks, syncedAt, licenseId), tx);
 
     // SQLite SET ifadelerinin hepsi eski satırı okur. İki alanı da ilk stok
     // onayında, doğrudan bu isteğin yanıt anı ve lisansıyla doldur.
     private const string MarkSyncedSql = """
         UPDATE Label SET
-            SyncedAt = @syncedAt,
+            SyncedAt = @syncedAt, PendingActive = NULL, CancelShipmentId = NULL, CancelledAfterShipment = NULL,
+            ServerCancelledAt = CancelledAt,
+            ServerVersion = CASE WHEN ServerVersion IS NULL OR ServerVersion < @ServerVersion
+                                 THEN @ServerVersion ELSE ServerVersion END,
             StockSyncedAt = COALESCE(StockSyncedAt, @syncedAt),
             StockWaitLicenseId = CASE
                 WHEN StockSyncedAt IS NOT NULL THEN StockWaitLicenseId
                 WHEN ProductId IS NOT NULL AND IsShippingFee = 0 AND IsTentativeBackup = 0 THEN @licenseId
                 ELSE NULL END
         WHERE Id = @id AND Revision = @revision
+          AND NOT EXISTS (SELECT 1 FROM Settings WHERE Key = 'push-attempt:' || @id)
         """;
-
-    private const string AppliedVersionSql =
-        @"UPDATE Label SET ServerVersion = @serverVersion
-          WHERE Id = @id AND (ServerVersion IS NULL OR ServerVersion < @serverVersion)";
 
     private static object[] AckParams(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
         var owner = licenseId.ToString("N");
-        return acks.Select(a => (object)new { id = a.Id, revision = a.Revision, syncedAt, licenseId = owner }).ToArray();
+        return acks.Select(a => (object)new { id = a.Id, revision = a.Revision, a.ServerVersion, syncedAt, licenseId = owner }).ToArray();
     }
 
     private bool IsSalesModeOn()
@@ -621,6 +671,7 @@ public sealed class LabelRepository
         scope.Connection.Execute(
             @"UPDATE Label SET ShipmentId = @shipmentId
               WHERE Id = @id AND Revision = @revision AND ShipmentId IS NOT @shipmentId
+                AND NOT EXISTS (SELECT 1 FROM Settings WHERE Key = 'push-attempt:' || @id)
                 AND (SELECT Mode FROM SalesSyncState WHERE Id = 1) = 1",
             acks.Where(a => a.ServerShipmentKnown)
                 .Select(a => new { id = a.Id, revision = a.Revision, shipmentId = a.ServerShipmentId })
@@ -928,6 +979,43 @@ public sealed class LabelRepository
     }
 
     /// <summary>
+    /// Plan 2026-12-16 G18: verilen etiketlerden biri kargolanmış (<see cref="ShipmentStatus.Shipped"/>) bir dosyaya
+    /// bağlı mı — mod Off'ta yerel dosya, mod On'da sunucunun aynası. Pending, Held, alıcı ödemeli ve bağsız etiket
+    /// sayılmaz; yerelde bulunmayan dosya da. İptal durumu süzülmez: iptal kargo bağını korur (Y5). Yalnız okur.
+    /// </summary>
+    public bool AnyShipped(IReadOnlyCollection<string> labelIds)
+    {
+        if (labelIds.Count == 0) return false;
+        using var conn = _factory.Open();
+        return AnyShipped(conn, labelIds, null);
+    }
+
+    private static bool AnyShipped(IDbConnection conn, IReadOnlyCollection<string> ids, IDbTransaction? tx) =>
+        conn.ExecuteScalar<long>(
+            @"SELECT EXISTS (
+                SELECT 1 FROM Label l
+                JOIN Shipment s ON s.Id = l.ShipmentId
+                WHERE l.Id IN @ids AND s.Status = 'Shipped')",
+            new { ids }, tx) == 1;
+
+    // İlk kontrol ve bekleyen komutlara aynı seçim kimliğini koyma tek işlemdir.
+    // Başarı yanıtı daha önce işlendiyse güncel aynayı burada görürüz.
+    public bool CheckShippedOrWatch(IReadOnlyCollection<string> ids, IReadOnlyCollection<string> pending)
+    {
+        if (pending.Count == 0) return AnyShipped(ids);
+        using var write = DbWrite.Begin(_factory);
+        if (AnyShipped(write.Connection, ids, write.Transaction)) return true;
+        write.Connection.Execute(
+            @"UPDATE PendingSalesCommand
+              SET PayloadJson = json_set(PayloadJson, '$.shipmentNotice', @selection)
+              WHERE Kind = 'cancel' AND json_valid(PayloadJson) AND CommandId IN
+                (SELECT CommandId FROM PendingSalesCommandLabel WHERE LabelId IN @pending)",
+            new { pending, selection = System.Guid.NewGuid().ToString("N") }, write.Transaction);
+        write.Commit();
+        return false;
+    }
+
+    /// <summary>
     /// Kümülatif kargo PR-C/2 (2026-05-12): Bir müşterinin henüz herhangi bir
     /// Shipment dosyasına bağlanmamış aktif Label'ları. ShipmentService payment
     /// onayı sonrası bunları açık Shipment'a attach eder.
@@ -1127,6 +1215,12 @@ public sealed class LabelRepository
         public decimal? PaidPrice { get; init; }
         public long? ServerVersion { get; init; }
         public long Revision { get; init; }
+        public long CancelledBeforeShipment { get; init; }
+        public long CancelledAfterShipment { get; init; }
+        public long PendingActive { get; init; }
+        public long? CancelSubsecondTicks { get; init; }
+        public long ActiveBeforeShipment { get; init; }
+        public string? Attempt { get; init; }
     }
 
     private sealed class PrintedRow : Row
@@ -1221,8 +1315,13 @@ public sealed record PrintedTotal(decimal Total, IReadOnlyList<string> LabelIds)
 
 /// <summary>v2 etiket gönderiminin bir satırı (<see cref="LabelRepository.GetUnsyncedForPush"/>): yerel biçimde
 /// (TEXT kimlikler, unix saniye); tel biçimine çeviri gönderim servisinde.</summary>
-/// <param name="ServerVersion">Son <c>applied</c> onayında sunucunun bildirdiği sürüm; hiç onaylanmadıysa boş.</param>
-/// <param name="Revision">F05: onay yalnız bu değer değişmemişse yazar.</param>
+/// <param name="ServerVersion">Son uygulanan sunucu durumunun sürümü. İlk gönderimde boş olabilir.</param>
+/// <param name="Revision">Görüntünün alındığı yerel revizyon.</param>
+/// <param name="CancelledBeforeShipment">Aynı dosyada sevkten önce iptal kanıtı. Eski kuyrukta kesin zaman sırası da geçerlidir.</param>
+/// <param name="CancelledAfterShipment">Yalnız aynı dosyanın açık sevk sonrası işareti. İşaretsiz tekrar kanıt sayılmaz.</param>
+/// <param name="ReplayUndo">Sevkte etkin satırın ara gönderimi. Normal geri alma tekrarında öğe aynen kalır.</param>
+/// <param name="IsUndo">Sunucuda geri alma makbuzu alınacak deneme.</param>
+/// <param name="OperationId">HTTP öncesinde oluşturulur, denemeye gelen ilk yanıtla tüketilir.</param>
 public sealed record LabelPushRow(
     string Id,
     string SessionId,
@@ -1249,7 +1348,17 @@ public sealed record LabelPushRow(
     long? PriceCorrectedAt,
     decimal? PaidPrice,
     long? ServerVersion,
-    long Revision);
+    long Revision,
+    bool CancelledBeforeShipment = false,
+    bool CancelledAfterShipment = false,
+    bool ReplayUndo = false,
+    bool IsUndo = false,
+    Guid OperationId = default,
+    long? CancelSubsecondTicks = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Guid? UndoOperationId => IsUndo && OperationId != Guid.Empty ? OperationId : null;
+}
 
 /// <summary>Bir gönderim onayı (<see cref="LabelRepository.MarkSyncedBatch"/>).</summary>
 /// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05).</param>

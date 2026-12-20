@@ -53,11 +53,17 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
 
+                    b.Property<DateTimeOffset?>("OrderReturnsVersionAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<byte[]>("RowVersion")
                         .IsConcurrencyToken()
                         .IsRequired()
                         .ValueGeneratedOnAddOrUpdate()
                         .HasColumnType("rowversion");
+
+                    b.Property<bool?>("SalesSyncQueueEmpty")
+                        .HasColumnType("bit");
 
                     b.HasKey("Id");
 
@@ -1877,6 +1883,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .IsRequired()
                         .HasColumnType("nvarchar(16)");
 
+                    b.Property<DateTimeOffset?>("StockCancellationEnabledAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.HasKey("Id");
 
                     b.HasIndex("CustomerId");
@@ -2263,6 +2272,20 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<Guid?>("ProductVariantId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<bool?>("RefundDamaged")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid?>("ReturnBatchId")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal?>("ReturnEligibleAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<byte?>("ReturnedAs")
+                        .HasColumnType("tinyint");
+
                     b.Property<Guid?>("SessionId")
                         .HasColumnType("uniqueidentifier");
 
@@ -2274,6 +2297,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.Property<DateTimeOffset?>("ShipmentSetAt")
                         .HasColumnType("datetimeoffset");
+
+                    b.Property<byte?>("StockCancellation")
+                        .HasColumnType("tinyint");
 
                     b.Property<int>("SyncVersion")
                         .IsConcurrencyToken()
@@ -2300,6 +2326,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
 
                     b.HasIndex("LicenseId", "ProductId");
 
+                    b.HasIndex("LicenseId", "ReturnBatchId")
+                        .HasFilter("[ReturnBatchId] IS NOT NULL");
+
                     b.HasIndex("LicenseId", "ShipmentId")
                         .HasFilter("[ShipmentId] IS NOT NULL");
 
@@ -2308,6 +2337,34 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasIndex("LicenseId", "SessionId", "AddedAt");
 
                     b.ToTable("Orders");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrderUndoReceipt", b =>
+                {
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ReplicaId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<bool>("CancelAccepted")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("IgnoredJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("SyncVersion")
+                        .HasColumnType("int");
+
+                    b.HasKey("LicenseId", "OrderId", "ReplicaId", "OperationId");
+
+                    b.ToTable("OrderUndoReceipts");
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrphanedMediaObject", b =>
@@ -2878,6 +2935,68 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.ToTable("PaymentSubmissionAudits");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PendingExchange", b =>
+                {
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("BatchId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("ClosedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("ClosedByOperatorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Color")
+                        .HasMaxLength(60)
+                        .HasColumnType("nvarchar(60)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ProductVariantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Size")
+                        .HasMaxLength(60)
+                        .HasColumnType("nvarchar(60)");
+
+                    b.Property<Guid>("SourceOrderId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<byte>("Status")
+                        .IsConcurrencyToken()
+                        .HasColumnType("tinyint");
+
+                    b.Property<Guid>("WpfCustomerId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("LicenseId", "Id");
+
+                    b.HasIndex("LicenseId", "BatchId");
+
+                    b.HasIndex("LicenseId", "SourceOrderId")
+                        .IsUnique();
+
+                    b.HasIndex("LicenseId", "CreatedAt", "Id")
+                        .HasDatabaseName("IX_PendingExchanges_Open_LicenseId_CreatedAt_Id")
+                        .HasFilter("[Status] = 0");
+
+                    b.HasIndex("LicenseId", "ProductId", "ProductVariantId")
+                        .HasDatabaseName("IX_PendingExchanges_Open_LicenseId_ProductId_ProductVariantId")
+                        .HasFilter("[Status] = 0");
+
+                    b.ToTable("PendingExchanges");
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PersonBalanceBaseline", b =>
                 {
                     b.Property<Guid>("LicenseId")
@@ -3222,6 +3341,112 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.HasIndex("CustomerId", "RevokedAt");
 
                     b.ToTable("RefreshTokens");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ReturnBatch", b =>
+                {
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<decimal>("Credit")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<Guid?>("CreditTransactionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("MessageClaimExpiresAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("MessageClaimId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("MessageSendStartedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<byte?>("MessageStatus")
+                        .HasColumnType("tinyint");
+
+                    b.Property<string>("MessageText")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<int>("MessageVersion")
+                        .IsConcurrencyToken()
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("OperatorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("Original")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<bool>("OurFault")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<decimal>("ReturnFee")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<Guid?>("SenderAccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("SenderPhoneNumberId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("SenderWabaId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<int>("SettingsVersion")
+                        .HasColumnType("int");
+
+                    b.Property<decimal?>("ShippingFee")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<int>("StockDelta")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TemplateLanguageCode")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("TemplateName")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.PrimitiveCollection<string>("TemplateParams")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("WasteMinusOneCount")
+                        .HasColumnType("int");
+
+                    b.Property<int>("WasteZeroCount")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("WpfCustomerId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("LicenseId", "Id");
+
+                    b.HasIndex("LicenseId", "CreditTransactionId")
+                        .IsUnique()
+                        .HasFilter("[CreditTransactionId] IS NOT NULL");
+
+                    b.ToTable("ReturnBatches");
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.SalesCommandLog", b =>
@@ -5033,9 +5258,24 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasForeignKey("SessionId")
                         .OnDelete(DeleteBehavior.NoAction);
 
+                    b.HasOne("OrderDeck.LicenseServer.Domain.ReturnBatch", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "ReturnBatchId")
+                        .OnDelete(DeleteBehavior.NoAction);
+
                     b.Navigation("License");
 
                     b.Navigation("Session");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrderUndoReceipt", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.Order", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "OrderId")
+                        .HasPrincipalKey("LicenseId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PasswordResetToken", b =>
@@ -5125,6 +5365,28 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Navigation("Step");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PendingExchange", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.License", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("OrderDeck.LicenseServer.Domain.ReturnBatch", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "BatchId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.HasOne("OrderDeck.LicenseServer.Domain.Order", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "SourceOrderId")
+                        .HasPrincipalKey("LicenseId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PersonBalanceBaseline", b =>
                 {
                     b.HasOne("OrderDeck.LicenseServer.Domain.License", null)
@@ -5205,6 +5467,21 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Customer");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.ReturnBatch", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.License", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("OrderDeck.LicenseServer.Domain.CustomerBalanceTransaction", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "CreditTransactionId")
+                        .HasPrincipalKey("LicenseId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.SalesCommandLog", b =>
