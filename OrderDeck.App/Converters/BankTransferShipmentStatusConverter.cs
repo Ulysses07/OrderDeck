@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Windows.Data;
+using OrderDeck.App.Formatting;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Licensing.Api.Models;
 
@@ -24,7 +25,9 @@ public sealed class BankTransferShipmentStatusConverter : IMultiValueConverter
             if (customer is null || (string.IsNullOrWhiteSpace(customer.Username) && string.IsNullOrWhiteSpace(customer.Platform)))
                 return name;
             name += $" · {label}";
-            if (!string.IsNullOrWhiteSpace(customer.Username)) name += $" · {customer.Username}";
+            // Sunucunun gösterim alanı (handle); eski sunucunun yolladığı YouTube kanal kimliği okunmaz.
+            var handle = CustomerIdentityText.ServerHandle(customer.Platform, customer.Username);
+            if (!string.IsNullOrWhiteSpace(handle)) name += $" · {handle}";
             if (!string.IsNullOrWhiteSpace(customer.Platform)) name += $" · {customer.Platform}";
             return name;
         }

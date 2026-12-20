@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Printing;
 using System.Globalization;
 using System.Runtime.Versioning;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Settings;
 
@@ -47,14 +48,56 @@ public static class LabelPrintDocument
     /// Etikette gösterilecek "kişi adı"nı çözer. YouTube label'larında
     /// <see cref="Label.Username"/> stabil channel ID (UCxxx...) — operatör
     /// için anlamsız. <see cref="Label.DisplayName"/> varsa onu kullan;
-    /// yoksa Username'e düş. Bu davranış sticker üzerindeki "isim"in her
-    /// platformda okunabilir olmasını garantiler.
+    /// yoksa tanıtıcıya düş (<see cref="CustomerIdentity.NameOf"/>): öbür
+    /// platformlarda kullanıcı adı, kanal kimliğinde yer tutucu
+    /// (<c>YouTube …XXXX</c>) — kimliğin tamamı kâğıda basılmaz. Bu davranış
+    /// sticker üzerindeki "isim"in her platformda okunabilir olmasını garantiler.
     /// </summary>
     public static string ResolveDisplayLabel(Label label)
+        // Görünen ad eskisi gibi kırpılarak basılır; düşüş (kullanıcı adı ya da yer tutucu) kırpılmaz.
+        => CustomerIdentity.NameOf(label.Platform, label.Username, label.DisplayName?.Trim());
+
+    /// <summary>
+    /// Kâğıt adını müşterinin Ad Soyad'ıyla tamamlar (ortak sözleşme 2026-12-19, basamak 3): görünen adı olmayan
+    /// YouTube kanal kimlikli etikette Ad Soyad biliniyorsa o basılır; bilinmiyorsa etiket olduğu gibi kalır ve
+    /// <see cref="ResolveDisplayLabel"/> yer tutucuyu basar. Öbür etiketlere dokunulmaz; liste değişmediyse aynı
+    /// örnek döner. Etiket kimlikleri korunur (alıcı ödemeli ve düzeltme işaretleri kimlikle eşleşir).
+    /// </summary>
+    /// <param name="fullNameOf">Etiketin müşterisinin Ad Soyad'ı (yoksa null). Null verilirse ya da hata
+    /// fırlatırsa ad tamamlanmaz: baskı ad araması yüzünden düşmez.</param>
+    /// <param name="onLookupFailed">Ad araması hata fırlattıysa parti başına BİR KEZ çağrılır: ilk hata ve adı
+    /// tamamlanamayan etiket sayısı. Hata sessiz yutulmasın diye (çağıran günlüğe yazar); baskı yine sürer.</param>
+    public static IReadOnlyList<Label> WithPaperNames(IReadOnlyList<Label> labels, Func<Label, string?>? fullNameOf,
+        Action<Exception, int>? onLookupFailed = null)
     {
-        if (!string.IsNullOrWhiteSpace(label.DisplayName))
-            return label.DisplayName!.Trim();
-        return label.Username ?? string.Empty;
+        if (fullNameOf is null) return labels;
+
+        List<Label>? named = null;
+        Exception? firstFailure = null;
+        var failed = 0;
+        for (var i = 0; i < labels.Count; i++)
+        {
+            var label = labels[i];
+            if (CustomerIdentity.HasShownName(label.Platform, label.DisplayName)
+                || !CustomerIdentity.IsYouTubeChannelId(label.Platform, label.Username))
+                continue;
+
+            string? fullName;
+            try { fullName = fullNameOf(label); }
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+                failed++;
+                continue;
+            }
+            // Kimlik biçimindeki Ad Soyad da boş sayılır (ortak sözleşme, Ek 2): yer tutucu basılır.
+            if (!CustomerIdentity.HasShownName(label.Platform, fullName)) continue;
+
+            named ??= new List<Label>(labels);
+            named[i] = label with { DisplayName = fullName };
+        }
+        if (firstFailure is not null) onLookupFailed?.Invoke(firstFailure, failed);
+        return named ?? labels;
     }
 
     private static string FormatPrice(decimal price)

@@ -293,8 +293,16 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         if (string.IsNullOrWhiteSpace(ChatSearchText)) return true;
 
         var q = ChatSearchText.Trim();
-        return m.Username?.Contains(q, StringComparison.OrdinalIgnoreCase) == true
-            || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true;
+        if (m.Username?.Contains(q, StringComparison.OrdinalIgnoreCase) == true
+            || m.Text?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+            return true;
+
+        // Kanal kimlikli YouTube satırı: kullanıcı adı kanal kimliğidir, operatör satırda handle'ı görür ve onu
+        // yazar — o satır handle ile de bulunur (baştaki "@" yok sayılır: handle "@"lı da "@"sız da durabilir).
+        // Öbür bütün satırlarda arama eskisi gibi yalnız kullanıcı adına ve metne bakar.
+        if (!CustomerIdentity.IsYouTubeChannelId(m.Platform, m.Username)) return false;
+        var handle = q.TrimStart('@');
+        return handle.Length > 0 && m.Handle.Contains(handle, StringComparison.OrdinalIgnoreCase);
     }
 
     [RelayCommand]
@@ -1260,7 +1268,7 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
     public string? BackupModeBanner => BackupTargetLabel is null
         ? null
-        : $"Yedek modu: '{BackupTargetLabel.Username}' etiketi için chat'ten birini seç (ESC iptal)";
+        : $"Yedek modu: '{BackupTargetLabel.Handle}' etiketi için chat'ten birini seç (ESC iptal)";
 
     partial void OnBackupTargetLabelChanged(LabelViewModel? value)
     {
@@ -2257,8 +2265,13 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
 
         var target = BackupTargetLabel;
         var message = messageVm.Message;
+        // Görünen ad burada VERİDİR (yedeğin etiketine ve müşterisine yazılır), gösterim değil: adı gelmeyen
+        // mesajda kullanıcı adı kopyalanır, ama YouTube kanal kimliği görünen ad diye yazılmaz — yazılsaydı
+        // gösterim kuralı (CustomerIdentity.NameOf) onu gerçek ad sanıp ekrana ve kâğıda basardı.
+        var backupDisplayName = message.DisplayName
+            ?? (CustomerIdentity.IsYouTubeChannelId(message.Platform, message.Username) ? "" : message.Username);
         var request = new Services.Sales.SalesBackupRequest(
-            target.Id, message.Platform, message.Username, message.DisplayName ?? message.Username, message.Text);
+            target.Id, message.Platform, message.Username, backupDisplayName, message.Text);
         // Aynı kişi aynı ebeveyne yeniden seçildiyse sonucu bilinmeyen önceki niyet aynen gider (aynı newOrderId).
         var resend = _backupRetry is { } pending && ReferenceEquals(pending.Target, target) && pending.Request == request
             ? pending.Intent
@@ -3093,19 +3106,25 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
     private async Task AddChatSenderToBlacklistAsync(ChatMessageViewModel? msg)
     {
         if (msg is null) return;
-        await BlacklistPrefilledAsync(msg.Platform, msg.Username);
+        await BlacklistPrefilledAsync(msg.Platform, msg.Username, msg.Handle, msg.Message.DisplayName);
     }
 
     [RelayCommand(CanExecute = nameof(CanWrite))]
     private async Task AddQueueRowToBlacklistAsync(LabelViewModel? row)
     {
         if (row is null) return;
-        await BlacklistPrefilledAsync(row.Label.Platform, row.Username);
+        await BlacklistPrefilledAsync(row.Label.Platform, row.Username, row.Handle, row.Label.DisplayName);
     }
 
     /// <summary>Kimliği hazır gelen (sohbet/kuyruk satırı) kara liste akışı:
     /// sebep çekmecede sorulur, onaylanırsa kayıt işaretlenir.</summary>
-    private async Task BlacklistPrefilledAsync(string platform, string username)
+    /// <param name="shownName">Çekmecenin salt okunur kutusunda görünen tanıtıcı (satırın <c>Handle</c>'ı: öbür
+    /// platformlarda eskisi gibi kullanıcı adı, kanal kimlikli YouTube satırında handle). Kimlik
+    /// <paramref name="username"/>'dir ve kutudan okunmaz: YouTube'da kanal kimliği ekrana basılmaz.</param>
+    /// <param name="displayName">Satırın HAM görünen adı (mesajın ya da etiketin). Kanal kimlikli YouTube müşterisi
+    /// bu çağrıda açılıyorsa kaydına yazılır (adı olmadan açılan satır kara liste sayfasında okunamazdı); öbür
+    /// platformlarda servis onu yok sayar, satır eskisi gibi açılır.</param>
+    private async Task BlacklistPrefilledAsync(string platform, string username, string shownName, string? displayName)
     {
         if (_drawers is null) return;   // yalnız testte; bkz. alanın notu
 
@@ -3113,10 +3132,10 @@ public sealed partial class MainShellViewModel : ViewModelBase, IDisposable
         var ok = await _drawers.ShowAsync("Kara Listeye Al",
             d => view = Views.Drawers.AddToBlacklistDrawer.Create(
                 d, Views.Drawers.AddToBlacklistDrawer.DrawerMode.Prefilled,
-                platform, username));
+                platform, username, shownName));
         if (!ok) return;
 
-        _customers.EnsureBlacklistedManual(platform, username, view!.ReasonText);
+        _customers.EnsureBlacklistedManual(platform, username, view!.ReasonText, displayName);
         RefreshHighlights();
     }
 

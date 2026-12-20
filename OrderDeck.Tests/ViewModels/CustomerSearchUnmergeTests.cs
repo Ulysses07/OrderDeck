@@ -331,7 +331,7 @@ public sealed class CustomerSearchUnmergeTests : IDisposable
     public async Task YouTube_uyesinde_gorunen_tanitici_cift_at_yok()
     {
         var ad = $"y{Guid.NewGuid():N}"[..12];
-        var yt = Satir("youtube", displayName: "@" + ad);
+        var yt = Satir("youtube", displayName: "@" + ad, username: KanalKimligi());
         var ig = Satir("instagram", phone: true);
         var kart = Kart(_vm, yt, ig);
         _stub.PanelMembers.Add((G(yt), 25m, false));
@@ -342,6 +342,41 @@ public sealed class CustomerSearchUnmergeTests : IDisposable
         var mesaj = _dialogs.Confirmations.Should().ContainSingle().Subject.Message;
         mesaj.Should().Contain($"YouTube @{ad}: 25,00 TL").And.NotContain("@@");
         mesaj.Should().NotContain(yt.Username, "YouTube'da Username channelId'dir, gösterilmez");
+    }
+
+    /// <summary>Kalıba uyan YouTube kanal kimliği: "UC" + 22 karakter (her çağrıda farklı).</summary>
+    private static string KanalKimligi() => "UC" + Guid.NewGuid().ToString("N")[..22];
+
+    [Fact] // Handle'ı bilinmeyen kanal kimliği: kimlik yerine yer tutucu, başına "@" gelmez
+    public async Task YouTube_uyesinin_handle_i_bilinmiyorsa_kimlik_yerine_yer_tutucu_yazilir()
+    {
+        var kimlik = KanalKimligi();
+        var yt = Satir("youtube", displayName: null, username: kimlik);
+        var ig = Satir("instagram", phone: true);
+        var kart = Kart(_vm, yt, ig);
+        _stub.PanelMembers.Add((G(yt), 25m, false));
+        _stub.PanelMembers.Add((G(ig), 0m, false));
+
+        await _vm.UnmergeGroupCommand.ExecuteAsync(kart);
+
+        var mesaj = _dialogs.Confirmations.Should().ContainSingle().Subject.Message;
+        mesaj.Should().Contain($"YouTube YouTube …{kimlik[^4..]}: 25,00 TL");
+        mesaj.Should().NotContain(kimlik).And.NotContain("@YouTube");
+    }
+
+    [Fact] // Kanal kimliği olmayan YouTube satırı (formdan açılmış): satır bu işten önceki gibi yazılır
+    public async Task Kanal_kimligi_olmayan_YouTube_uyesi_eskisi_gibi_yazilir()
+    {
+        var yt = Satir("youtube", displayName: "Örnek Müşteri", username: "ornekkanal");
+        var ig = Satir("instagram", phone: true);
+        var kart = Kart(_vm, yt, ig);
+        _stub.PanelMembers.Add((G(yt), 25m, false));
+        _stub.PanelMembers.Add((G(ig), 0m, false));
+
+        await _vm.UnmergeGroupCommand.ExecuteAsync(kart);
+
+        _dialogs.Confirmations.Should().ContainSingle().Subject.Message
+            .Should().Contain("YouTube @Örnek Müşteri: 25,00 TL").And.Contain($"Instagram @{ig.Username}: 0,00 TL");
     }
 
     [Fact] // İstemci verilmemiş kurulum (DI dışı) bugünkü gibi: sorusuz, sunucuya gidilmez, komut senkron biter

@@ -44,8 +44,9 @@ public sealed record Customer(
     // uygulama kodu ASLA set etmez (bu yüzden Insert'te de gönderilmiyor).
     long SyncSeq = 0)
 {
-    /// <summary>Operatöre gösterilecek ad: DisplayName varsa o, yoksa Username'e
-    /// düşer. YouTube'da Username = channelId (kalıcı kimlik); listede okunabilir
-    /// ad (DisplayName, ör. @handle) gösterilir.</summary>
-    public string Display => string.IsNullOrWhiteSpace(DisplayName) ? Username : DisplayName!;
+    /// <summary>Operatöre gösterilecek ad: DisplayName varsa o, yoksa tanıtıcı
+    /// (<see cref="CustomerIdentity.NameOf"/>). YouTube'da Username = channelId (kalıcı
+    /// kimlik); listede okunabilir ad (DisplayName, ör. @handle) gösterilir, o da boşsa
+    /// Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman.</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
 }

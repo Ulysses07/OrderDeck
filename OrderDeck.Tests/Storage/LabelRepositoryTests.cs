@@ -226,6 +226,31 @@ public class LabelRepositoryTests
     }
 
     [Fact]
+    public void GetTopCustomersBySession_Display_never_shows_a_channel_id()
+    {
+        var (db, repo, sid, _) = Fx();
+        using var _2 = db;
+
+        // Kanal kimlikli iki müşteri, görünen adları yok: biri formdan Ad Soyad taşıyor, öbürü hiçbir şey.
+        var named = "UC" + new string('x', 18) + "Zq_7";
+        var bare = "UC" + new string('x', 18) + "k9Lm";
+        var customers = new CustomerRepository(db);
+        customers.Insert(new Customer("cn", "youtube", named, null, null,
+            100, 100, false, null, null, 0, 0m, BlacklistedAt: null, Address: null, Phone: null,
+            FullName: "Örnek Müşteri"));
+        customers.Insert(new Customer("cb", "youtube", bare, "", null,
+            100, 100, false, null, null, 0, 0m, BlacklistedAt: null, Address: null, Phone: null));
+        repo.Insert(new Label("ln", sid, "cn", "youtube", named, "kod 5", "5", 300m, AddedAt: 200, PrintedAt: 500));
+        repo.Insert(new Label("lb", sid, "cb", "youtube", bare, "kod 6", "6", 200m, AddedAt: 200, PrintedAt: 500));
+
+        var top = repo.GetTopCustomersBySession(sid, int.MaxValue);
+
+        top.Single(t => t.Username == named).Display.Should().Be("Örnek Müşteri"); // Ad Soyad müşteri kaydından okunur
+        top.Single(t => t.Username == bare).Display.Should().Be("YouTube …k9Lm");
+        top.Select(t => t.Display).Should().NotContain(new[] { named, bare });
+    }
+
+    [Fact]
     public void GetTopCustomersBySession_with_MaxValue_returns_all_buyers_not_just_top10()
     {
         var (db, repo, sid, _) = Fx(); // c1 hazır

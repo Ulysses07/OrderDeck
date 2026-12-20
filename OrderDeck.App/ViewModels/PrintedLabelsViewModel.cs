@@ -8,6 +8,7 @@ using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OrderDeck.App.Services.PriceCorrection;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Storage.Repositories;
 
@@ -84,8 +85,10 @@ public sealed partial class PrintedLabelRowViewModel : ObservableObject
     public string Id => Label.Id;
     public string CustomerId => Label.CustomerId;
 
-    /// <summary>Kâğıttaki ad (LabelPrintDocument.ResolveDisplayLabel ile aynı kural).</summary>
-    public string Display => string.IsNullOrWhiteSpace(Label.DisplayName) ? Label.Username : Label.DisplayName!.Trim();
+    /// <summary>Satırda görünen ad: etiketin kendi alanlarından, <c>LabelPrintDocument.ResolveDisplayLabel</c> ile
+    /// aynı kural. Kâğıt bir adım fazlasını yapar: görünen adı olmayan kanal kimlikli etikette müşteri kaydındaki
+    /// Ad Soyad'ı basar (<c>LabelPrintDocument.WithPaperNames</c>); ekran onu aramaz, yer tutucuyu gösterir.</summary>
+    public string Display => CustomerIdentity.NameOf(Label.Platform, Label.Username, Label.DisplayName?.Trim());
 
     public string CodeText => Label.IsShippingFee ? "kargo" : Label.Code ?? "—";
     public string PriceText => Label.Price.ToString("N2", Tr) + " TL";

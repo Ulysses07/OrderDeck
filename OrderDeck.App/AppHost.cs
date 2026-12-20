@@ -352,9 +352,19 @@ public sealed class AppHost : IDisposable
             }));
 
         // Printing
-        services.AddSingleton<LabelPrinter>(sp => new LabelPrinter(
-            sp.GetRequiredService<AppSettings>(),
-            sp.GetRequiredService<ILogger<LabelPrinter>>()));
+        services.AddSingleton<LabelPrinter>(sp =>
+        {
+            var customers = sp.GetRequiredService<CustomerRepository>();
+            return new LabelPrinter(
+                sp.GetRequiredService<AppSettings>(),
+                sp.GetRequiredService<ILogger<LabelPrinter>>(),
+                // Görünen adı olmayan YouTube etiketinin kâğıdına kanal kimliği yerine Ad Soyad basılır
+                // (ortak sözleşme 2026-12-19); o da yoksa yer tutucu. Çekiliş etiketinin müşteri Id'si
+                // yoktur: platform + kullanıcı adıyla bulunur.
+                fullNameOf: label => (string.IsNullOrEmpty(label.CustomerId)
+                    ? customers.FindByPlatformAndUsername(label.Platform, label.Username)
+                    : customers.GetById(label.CustomerId))?.FullName);
+        });
         services.AddSingleton<ILabelPrinter>(sp => sp.GetRequiredService<LabelPrinter>());
         // Barkod etiketi ayrı bir sınıf (yükü farklı), ILabelPrinter'a bağlanmıyor.
         services.AddSingleton<BarcodeLabelPrinter>(sp => new BarcodeLabelPrinter(

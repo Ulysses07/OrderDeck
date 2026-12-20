@@ -311,8 +311,7 @@ public sealed partial class CustomerSearchViewModel : ViewModelBase
                 if (m.Balance != 0m) return UnmergeFallbackMessage;
                 continue;
             }
-            var handle = CustomerIdentityText.Handle(local);
-            live.Add($"{CustomerIdentityText.PlatformLabel(local.Platform)} {(handle.StartsWith('@') ? handle : "@" + handle)}: {amount}");
+            live.Add($"{CustomerIdentityText.PlatformLabel(local.Platform)} {CustomerIdentityText.AtHandle(local)}: {amount}");
         }
         return "Ayırınca her hesap kendi bakiyesiyle kalır: " + string.Join(" · ", live.Concat(purged))
              + ". Başka hesaptan bu kişinin alışverişine kullanılmış tutarlar, o satış geri alınmadıkça geri dönmez.";

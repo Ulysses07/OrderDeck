@@ -1,6 +1,7 @@
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using OrderDeck.Core.Chat;
+using OrderDeck.Core.Customers;
 
 namespace OrderDeck.App.ViewModels;
 
@@ -24,7 +25,14 @@ public sealed partial class ChatMessageViewModel : ObservableObject
     public string Platform => Message.Platform;
     public string Username => Message.Username;
     public string Text     => Message.Text;
-    public string Display  => Message.DisplayName ?? Message.Username;
+    /// <summary>Satırda görünen ad (<see cref="CustomerIdentity.NameOf"/>): görünen ad boşsa (boş dize dahil —
+    /// YouTube adı gelmeyen mesajda boş dize verir) tanıtıcı; kanal kimliğinin kendisi hiçbir zaman.</summary>
+    public string Display  => CustomerIdentity.NameOf(Message.Platform, Message.Username, Message.DisplayName);
+
+    /// <summary>Adın ipucunda ve kara listeye alma kutusunda gösterilen tanıtıcı
+    /// (<see cref="CustomerIdentity.HandleOf"/>): öbür platformlarda eskisi gibi ham kullanıcı adı, kanal kimlikli
+    /// YouTube satırında handle. Kimlik <see cref="Username"/>'dir ve değişmez.</summary>
+    public string Handle => CustomerIdentity.HandleOf(Message.Platform, Message.Username, Message.DisplayName);
 
     /// <summary>
     /// Drives which moderation items the chat context menu shows. A message

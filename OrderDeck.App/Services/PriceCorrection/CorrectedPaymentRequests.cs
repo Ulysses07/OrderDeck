@@ -569,5 +569,5 @@ public sealed class CorrectedPaymentRequests
         => _labels.GetPrintedTotal(person.MemberIds.ToList(),
             scopeKey.StartsWith("session:", StringComparison.Ordinal) ? sessionId : null).Total;
 
-    private static string DisplayOf(Label l) => string.IsNullOrWhiteSpace(l.DisplayName) ? l.Username : l.DisplayName!;
+    private static string DisplayOf(Label l) => CustomerIdentity.NameOf(l.Platform, l.Username, l.DisplayName);
 }

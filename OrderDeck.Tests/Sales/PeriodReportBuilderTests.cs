@@ -213,6 +213,65 @@ public class PeriodReportBuilderTests
         raw.DisplayLabel.Should().Be("UCzz");
     }
 
+    /// <summary>Kalıba uyan kanal kimliği: "UC" + 22 karakter (son dördü verilebilir).</summary>
+    private static string ChannelId(string tail = "a1B2") => "UC" + new string('x', 22 - tail.Length) + tail;
+
+    [Fact]
+    public void DisplayLabel_never_falls_back_to_a_channel_id()
+    {
+        var channelId = ChannelId("Zq_7");
+
+        var bare = PeriodReportBuilder.Build(new[] { Row("c1", "youtube", channelId) })[0];
+        var nick = PeriodReportBuilder.Build(new[] { Row("c2", "youtube", channelId, displayName: "@ornekkanal") })[0];
+
+        bare.DisplayLabel.Should().Be("YouTube …Zq_7");
+        nick.DisplayLabel.Should().Be("@ornekkanal");
+
+        // Görünen ad alanına kanal kimliği yazılmışsa o da basılmaz.
+        var idAsName = PeriodReportBuilder.Build(new[] { Row("c3", "youtube", channelId, displayName: channelId) })[0];
+        idAsName.DisplayLabel.Should().Be("YouTube …Zq_7");
+        idAsName.Accounts.Should().Be("youtube/YouTube …Zq_7");
+    }
+
+    [Fact]
+    public void Accounts_and_DisplayLabel_are_unchanged_for_accounts_without_a_channel_id()
+    {
+        // Öbür platformlar ve kanal kimliğiyle kayıtlı olmayan YouTube: bu işten önceki gibi "platform/kullanıcı adı".
+        var result = PeriodReportBuilder.Build(new[]
+        {
+            Row("c1", "instagram", "ornek.hesap", groupId: "g1", displayName: "Görünen Ad", lastSeenAt: 200),
+            Row("c2", "youtube", "ornekkanal", groupId: "g1", displayName: "Örnek Müşteri", lastSeenAt: 100),
+        })[0];
+        var raw = PeriodReportBuilder.Build(new[] { Row("c3", "tiktok", "ornek.tiktok") })[0];
+
+        result.Accounts.Should().Be("instagram/ornek.hesap, youtube/ornekkanal");
+        result.DisplayLabel.Should().Be("Görünen Ad");
+        raw.Accounts.Should().Be("tiktok/ornek.tiktok");
+        raw.DisplayLabel.Should().Be("ornek.tiktok");
+    }
+
+    [Fact]
+    public void Accounts_show_the_handle_of_a_youtube_channel_id_never_the_id()
+    {
+        var channelId = ChannelId("Zq_7");
+
+        var person = PeriodReportBuilder.Build(new[]
+        {
+            Row("c1", "instagram", "ornek.hesap", groupId: "g1"),
+            Row("c2", "youtube", channelId, groupId: "g1", displayName: "@ornekkanal"),
+        })[0];
+        var named = PeriodReportBuilder.Build(new[] { Row("c3", "youtube", channelId, fullName: "Örnek Müşteri") })[0];
+        var bare = PeriodReportBuilder.Build(new[] { Row("c4", "youtube", channelId) })[0];
+        // Formdan açılan YouTube satırı: kullanıcı adı zaten handle, görünen ad Ad Soyad.
+        var form = PeriodReportBuilder.Build(new[] { Row("c5", "youtube", "ornekkanal", displayName: "Örnek Müşteri") })[0];
+
+        person.Accounts.Should().Be("instagram/ornek.hesap, youtube/@ornekkanal");
+        named.Accounts.Should().Be("youtube/Örnek Müşteri");
+        bare.Accounts.Should().Be("youtube/YouTube …Zq_7");
+        form.Accounts.Should().Be("youtube/ornekkanal");
+        new[] { person, named, bare }.Should().OnlyContain(p => !p.Accounts.Contains(channelId));
+    }
+
     [Fact]
     public void People_are_ordered_by_total_amount_descending()
     {
