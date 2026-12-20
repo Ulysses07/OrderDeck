@@ -20,11 +20,16 @@ namespace OrderDeck.LicenseServer.Tools;
 /// ayrıştırılabilir (boş ya da bozuk değer tanımsızdır); son 14 günde görülmüş her <c>WpfReplicas</c> satırının
 /// <c>ClientVersion</c>'ı <see cref="ClientVersion.IsAtLeast"/> ile alt sınırı karşılıyor. Sürümü boş ya da
 /// ayrıştırılamayan kopya eski sayılır (kapalı-hata). 14 günden önce görülmüş kopyalar yalnız sayılır, engel değildir:
-/// geç uyanan eski bilgisayar oturumu sıradan bir uzak yayın gibi görür, kalan risk budur ve buradaki sayıyla izlenir.</para>
+/// geç uyanan eski bilgisayar oturumu sıradan bir uzak yayın gibi görür, kalan risk budur ve buradaki sayıyla izlenir.
+/// Bilgisayarının etkinleştirmesi iptal edildiği (yönetim paneli ya da bilgisayarın kendi kaldırma isteği) kesin
+/// bilinen kopya da koşulda sayılmaz; kural <see cref="ReplicaVersions"/>'ta: klon izi yok, aynı parmak iziyle etkin
+/// etkinleştirme yok ve kopya iptalden sonra görülmedi. Hüküm her çalıştırmada yeniden hesaplanır: bilgisayar yeniden
+/// etkinleşir ya da kopya yeniden görülürse kendiliğinden yeniden sayılır.</para>
 ///
-/// <para><b>Çıktı.</b> Mod, alt sınır, damga, kapının hâli ("Ürün ekle: açık/kapalı") ve son 14 günde görülmüş her
-/// kopyanın kimliği, sürümü ve hükmü (güncel ya da eski, neden); pencere dışındakilerin yalnız sayısı. Makine adı ve
-/// parmak izi veritabanından hiç okunmaz.</para>
+/// <para><b>Çıktı.</b> Mod, alt sınır, damga, kapının hâli ("Ürün ekle: açık/kapalı") ve son 14 günde görülmüş,
+/// koşulda sayılan her kopyanın kimliği, sürümü ve hükmü (güncel ya da eski, neden); bilgisayarı iptal edilmiş
+/// kopyaların ve pencere dışındakilerin yalnız sayısı. Makine adı veritabanından hiç okunmaz. Parmak izi yalnız
+/// veritabanındaki karşılaştırmada (iptal edilmiş bilgisayar kuralı) kullanılır; seçilmez, basılmaz.</para>
 ///
 /// <para><b><c>status</c></b> salt okunurdur, hiç yazmaz; <c>--apply</c> kullanım hatasıdır. <b><c>enable</c></b> kuru
 /// koşu varsayılan: koşulları basar, hiçbir şey yazmaz, 0. <c>--apply</c> koşulları yeniden değerlendirir; biri tutmazsa
@@ -32,8 +37,9 @@ namespace OrderDeck.LicenseServer.Tools;
 /// SalesSyncMode = On</c>. Satır bulunmazsa (değerlendirme ile yazım arasında başka bir yazım damgayı doldurdu ya da mod
 /// kapandı) hiçbir şey yazılmaz, 1 — yeniden çalıştır. Damga zaten doluysa mesaj, hiçbir şey yazılmaz, 0: ikinci
 /// çalıştırma ilk damgayı korur. Kalan dar yarış: kopyaların okunmasından sonra ama yazımdan önce eski sürümle ilk kez
-/// görünen bilgisayar sayılmaz; <c>off-broadcast status</c> onu sonradan gösterir (<c>sales-sync status</c> kopyaların
-/// sürümünü bu alt sınırla karşılaştırmaz).</para>
+/// görünen bilgisayar sayılmaz; iptal edilmiş bilgisayarın aynı aralıkta yeniden etkinleşmesi ya da kopyasının yeniden
+/// görülmesi de aynı dar pencerede kaçar. <c>off-broadcast status</c> onu sonradan gösterir (<c>sales-sync status</c>
+/// kopyaların sürümünü bu alt sınırla karşılaştırmaz).</para>
 /// </summary>
 public static partial class SalesSync
 {
@@ -61,17 +67,17 @@ public static partial class SalesSync
 
         var min = options.ParseMinClientVersion();
         var since = now - RecentWindow;
-        // Makine adı ve parmak izi seçilmez: çıktıya ancak okunursa sızabilir.
-        var replicas = await db.WpfReplicas.AsNoTracking()
-            .Where(r => r.LicenseId == args.License)
-            .Select(r => new { r.ReplicaId, r.ClientVersion, r.LastSeenAt })
-            .ToListAsync(ct);
-        var recent = replicas
-            .Where(r => r.LastSeenAt >= since)
+        // Makine adı ve parmak izi seçilmez: çıktıya ancak okunursa sızabilir. Bilgisayarı iptal edilmiş kopya
+        // (ReplicaVersions'taki kural) sürüm koşulunda sayılmaz ve listelenmez; yalnız sayısı basılır.
+        var replicas = await ReplicaVersions.ListAsync(db, args.License, ct);
+        var seen = replicas.Where(r => r.LastSeenAt >= since).ToList();
+        var recent = seen
+            .Where(r => !r.DeviceCancelled)
             .OrderBy(r => r.ReplicaId.ToString("N"), StringComparer.Ordinal)
             .Select(r => Judge(r.ReplicaId, r.ClientVersion, min))
             .ToList();
-        var outside = replicas.Count - recent.Count;
+        var cancelled = seen.Count - recent.Count;
+        var outside = replicas.Count - seen.Count;
         var old = recent.Count(r => !r.Current);
         var ready = await OffBroadcastGate.IsReadyAsync(db, args.License, options, ct);
 
@@ -87,6 +93,7 @@ public static partial class SalesSync
             + (min is null ? "karşılaştırılmadı (alt sınır tanımsız)" : old.ToString()));
         foreach (var r in recent)
             output.WriteLine($"- Kopya {r.ReplicaId}: sürüm={VersionText(r.ClientVersion)}, {r.Verdict}");
+        output.WriteLine($"İptal edilmiş bilgisayarın kopyası (son {RecentWindow.Days} gün): {cancelled} (sayılmaz)");
         output.WriteLine($"{RecentWindow.Days} günden eski kopya: {outside} (yalnız sayılır, karşılaştırılmaz)");
 
         if (license.OffBroadcastSalesEnabledAt is { } enabledAt)
