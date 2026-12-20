@@ -442,8 +442,10 @@ public sealed class SyncFlushServiceTests
         labels.GetUnsynced().Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task GonderVeKapat_SevkOnayindanSonraIptaliGonderir()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GonderVeKapat_SevkOnayindanSonraIptaliGonderir(bool activeSynced)
     {
         using var h = new CloseHarness();
         var customer = Guid.NewGuid().ToString("N");
@@ -456,12 +458,15 @@ public sealed class SyncFlushServiceTests
         new SessionRepository(h.Db).Insert(new StreamSession(session, "Prova", 1, null, ["youtube"], null));
         new ShipmentRepository(h.Db).Insert(new Shipment(shipment, customer, ShipmentStatus.Shipped, 40, 50, 60, 100m));
         var labels = new LabelRepository(h.Db);
-        labels.Insert(new Label(id, session, customer, "youtube", handle, "A1", "A1", 100m, 20, 30, ShipmentId: shipment));
+        labels.Insert(new Label(id, session, customer, "youtube", handle, "A1", "A1", 100m, 20, 30,
+            ShipmentId: shipment, SyncedAt: activeSynced ? 55 : null));
         labels.MarkCancelled([id], 70, "customer");
 
         await h.Flush.FlushAsync(SyncFlushService.CloseBudget);
         h.Requests.Where(r => r.EndsWith("/shipments/sync") || r.EndsWith("/orders/sync"))
-            .Select(r => r.Split('/')[^2]).Should().Equal("shipments", "orders");
+            .Select(r => r.Split('/')[^2]).Should().Equal(activeSynced
+                ? new[] { "shipments", "orders" }
+                : new[] { "orders", "shipments", "orders" });
         labels.GetUnsynced().Should().BeEmpty();
     }
 

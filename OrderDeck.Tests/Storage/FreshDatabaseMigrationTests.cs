@@ -105,7 +105,7 @@ public sealed class FreshDatabaseMigrationTests : IDisposable
         new MigrationRunner(factory).Run();
 
         using var conn = factory.Open();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(52);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(53);
         SchemaDigest.Of(conn, columns).Should().Be(before, "yalnız ekleyici: var olan kolonların içeriği değişmez");
         conn.QuerySingle<(string Type, long NotNull)>(
                 @"SELECT type, ""notnull"" FROM pragma_table_info('StreamSession') WHERE name = 'OffBroadcastDay'")

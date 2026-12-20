@@ -103,19 +103,28 @@ public sealed class ShipmentSyncService
 
     // ─── Push (outbox) ────────────────────────────────────────────────
 
-    // Açılış ve kapanış normalde önce etiketleri boşaltır. Sevkten sonra
-    // iptal edilen satırların beklediği dosyaları öne al.
-    internal async Task<int> PushBeforeCancellationsAsync(CancellationToken ct)
+    // Açılış ve kapanışta satış turları arasında yalnız giden kuyruğu işle.
+    internal async Task<int> PushPendingAsync(CancellationToken ct)
     {
-        if (_salesState?.GetMode() == 1) return 0;
-        var batch = _shipments.GetUnsynced(PushBatchSize, beforeCancellation: true);
-        if (batch.Count == 0 || await ResolveLicenseIdAsync(ct) is not { } license) return 0;
-        return await PushOutboxAsync(license, ct, batch).ConfigureAwait(false);
+        if (_salesState?.GetMode() == 1 || await ResolveLicenseIdAsync(ct) is not { } license) return 0;
+        return await PushOutboxAsync(license, ct).ConfigureAwait(false);
     }
 
-    private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct, IReadOnlyList<Shipment>? selected = null)
+    private const int WaitMinutes = 5;
+    private long _nextWaitCheck;
+
+    private async Task<int> PushOutboxAsync(Guid licenseId, CancellationToken ct)
     {
-        var batch = selected ?? _shipments.GetUnsynced(PushBatchSize);
+        var checkAt = _clock.UnixNow();
+        if (checkAt >= _nextWaitCheck)
+        {
+            _nextWaitCheck = checkAt + WaitMinutes * 60;
+            foreach (var id in _shipments.GetBlockedShipmentIds(checkAt - WaitMinutes * 60))
+                _log.LogWarning("Kargo dosyası {ShipmentId}, {Minutes} dakikadan uzun süredir etiket onayı bekliyor",
+                    id, WaitMinutes);
+        }
+
+        var batch = _shipments.GetUnsynced(PushBatchSize);
         if (batch.Count == 0)
         {
             _tracker?.MarkPushOk(PushStatusName, DateTimeOffset.UtcNow);   // I-3: gönderecek bir şey yok

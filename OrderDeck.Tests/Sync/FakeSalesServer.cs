@@ -778,7 +778,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             foreach (var order in orders)
             {
                 _orders.TryGetValue(order.Id, out var current);
-                if (v2 && order.CancelledAt is null && order.UndoOperationId is { } operation && operation != Guid.Empty
+                if (v2 && OrdersResponse != PushResponseKind.V2BeforeReturns
+                    && order.CancelledAt is null && order.UndoOperationId is { } operation && operation != Guid.Empty
                     && _undoReceipts.TryGetValue((licenseId, order.Id, envelope!.ReplicaId, operation), out var receipt))
                 {
                     var includeCurrent = receipt.Status != "applied" || (order.ReplayUndo && receipt.CancelAccepted == false);
@@ -894,7 +895,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     reason, CurrentItem(row), cancelAccepted));
             }
 
-            if (v2)
+            if (v2 && OrdersResponse != PushResponseKind.V2BeforeReturns)
             {
                 foreach (var (item, result) in orders.Zip(results))
                     if (item.CancelledAt is null && item.UndoOperationId is { } operation && operation != Guid.Empty
@@ -3960,7 +3961,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         Auto,
         /// <summary>Öğe başına yanıt (yalnız iç kullanım; Auto'nun v2 dalı).</summary>
         V2,
-        /// <summary>G38 geri dönüş imajının v2 yanıtı. İptal biriminin kabul bilgisi yoktur.</summary>
+        /// <summary>G38 geri dönüş imajı X. Makbuz okumaz ve yazmaz, her güncellemede
+        /// sürümü artırır. Yanıtta iptal biriminin kabul bilgisi yoktur.</summary>
         V2BeforeReturns,
         /// <summary>Eski sunucu: bugünkü DTO listesi (durumsuz).</summary>
         V1List,

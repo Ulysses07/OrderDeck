@@ -280,11 +280,21 @@ public sealed class SalesModeCoordinatorTests : IDisposable
         ServerModeOn();
 
         (await NewPc().TourAsync()).Should().Be(SalesPullOutcome.CaughtUp);
-        _server.PushCalls.Where(c => c.Endpoint is FakeSalesServer.OrdersSync or FakeSalesServer.ShipmentsSync)
-            .Select(c => c.Endpoint == FakeSalesServer.OrdersSync
-                ? c.Json.GetProperty("orders").EnumerateArray().Single().GetProperty("id").GetGuid()
-                : c.Json.GetProperty("shipments").EnumerateArray().Single().GetProperty("id").GetGuid())
-            .Should().Equal(Guid.Parse(first), Guid.Parse(file), Guid.Parse(last));
+        var pushes = _server.PushCalls.Where(c => c.Endpoint is FakeSalesServer.OrdersSync or FakeSalesServer.ShipmentsSync)
+            .ToArray();
+        pushes.Select(c => c.Endpoint).Should().Equal(
+            FakeSalesServer.OrdersSync, FakeSalesServer.ShipmentsSync, FakeSalesServer.OrdersSync);
+        // Son satırın dosya bağı da henüz gitmedi. İptalden önce etkin satışın bağı gönderilir.
+        var before = pushes[0].Orders.Orders!;
+        before.Should().HaveCount(2);
+        before.Single(o => o.Id == Guid.Parse(first)).CancelledAt.Should().NotBeNull();
+        var active = before.Single(o => o.Id == Guid.Parse(last));
+        active.ShipmentId.Should().Be(Guid.Parse(file));
+        active.CancelledAt.Should().BeNull();
+        pushes[1].Shipments.Shipments!.Single().Id.Should().Be(Guid.Parse(file));
+        var after = pushes[2].Orders.Orders!.Single();
+        after.Id.Should().Be(Guid.Parse(last));
+        after.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(at));
     }
 
     [Fact]

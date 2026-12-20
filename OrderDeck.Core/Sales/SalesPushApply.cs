@@ -25,13 +25,14 @@ public static class SalesPushUnits
     /// <summary>Baskı {PrintedAt, PrintBatchId, PrintSeq}.</summary>
     public const string Print = "print";
 
-    /// <summary>Bütün birimler — <c>rejected</c>'da <c>current</c>'tan hepsi yazılır.</summary>
+    /// <summary>Karşılaştırılan beş birim.</summary>
     public static IReadOnlyList<string> All { get; } = [Price, Cancel, Backup, Shipment, Print];
 }
 
-/// <summary>Sunucunun değeri uygulanacak satır. Ara geri alma yazılamadıysa <c>applied</c> da bu yoldan geçer.</summary>
+/// <summary>Sunucunun gönderilen satır için bildirdiği sonuç.</summary>
 public enum LabelPushVerdictKind
 {
+    Applied,
     Ignored,
     Rejected,
 }
@@ -53,16 +54,11 @@ public sealed record LabelServerState(
     string? ShipmentId,
     long? PrintedAt,
     string? PrintBatchId,
-    long? PrintSeq);
+    long? PrintSeq,
+    long? CancelSubsecondTicks = null);
 
-/// <summary>Gönderilen bir etiketin <c>ignored</c> ya da <c>rejected</c> yanıtı.</summary>
-/// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05): uygulama yalnız satır o hâldeyse yazar.</param>
-/// <param name="IgnoredUnits">Sunucunun yazmadığı birimler (teldeki adlarıyla, <see cref="SalesPushUnits"/>).</param>
-/// <param name="Reason">Satırın nedeni (<c>unit-stamped</c>, <c>cancelled-elsewhere</c>, <c>session-released</c>, …).</param>
-/// <param name="Current">Sunucunun güncel satırı; reddedilen eklemede (sunucuda satır yok) boş.</param>
-/// <param name="ReplayUndo">Sevk öncesi geri alma gönderildi. Yereldeki son iptal henüz gönderilmedi.</param>
-/// <param name="CancelAccepted">Birleştirmenin iptal birimini yazma kararı. Eski sunucuda boş.</param>
-/// <param name="DeferredUnits">Tekrarlanan geri almadan sonra düzenlenen ve henüz gönderilmeyen birimler.</param>
+/// <summary>Tek yanıt ve ona ait değişmez gönderim. Deneme dışı yerel uygulamalarda
+/// <c>Revision</c> karşılaştırması geçerlidir. Reddedilen eklemede Current boştur.</summary>
 public sealed record LabelPushVerdict(
     string LabelId,
     long Revision,
@@ -70,21 +66,21 @@ public sealed record LabelPushVerdict(
     IReadOnlyList<string> IgnoredUnits,
     string? Reason,
     LabelServerState? Current,
-    bool ReplayUndo = false,
-    bool? CancelAccepted = null,
-    IReadOnlyList<string>? DeferredUnits = null);
+    LabelPushRow? Attempt = null,
+    int? AppliedVersion = null,
+    string? ServerShipmentId = null);
 
 /// <summary><see cref="SalesPushApply.Apply"/>'ın sonucu.</summary>
 public enum LabelPushApplyStatus
 {
-    /// <summary><c>current</c> uygulandı, satır onaylandı, iz yazıldı.</summary>
+    /// <summary>Yanıt uygulandı. Sunucudan farklı kalan yerel birimler sonraki turda gider.</summary>
     Applied,
 
     /// <summary><c>current</c> yok (reddedilen ekleme): iz yazıldı ve satır onaylandı — son durum, yeniden
     /// gönderilmez.</summary>
     Terminal,
 
-    /// <summary>Satır gönderimden sonra değişti (F05): hiçbir şey yazılmadı, yeni hâli sonraki turda gider.</summary>
+    /// <summary>Deneme dışındaki doğrudan uygulamanın revizyonu artık geçerli değil.</summary>
     Stale,
 
     /// <summary>Satır zaten onaylanmış (aynı yanıt ikinci kez): hiçbir şey yazılmadı.</summary>
@@ -104,28 +100,23 @@ public sealed record LabelPushApplyResult(
     bool PrintDiscard,
     ShipmentAdjustResult Shipments)
 {
+    public bool HasConflict { get; init; }
+
     internal static LabelPushApplyResult Of(LabelPushApplyStatus status) =>
         new(status, Array.Empty<string>(), false, ShipmentAdjustResult.None);
 }
 
 /// <summary>
-/// v2 <c>orders/sync</c> yanıtının <c>ignored</c> ve <c>rejected</c> satırlarını yerele uygular (spec 2026-10-13
-/// §5.2 "Yanıtın işlenmesi", §4.2 Yanıt, §7.4, §6.1; W1-08). Akışın uygulanmadığı mod Off'ta da yerel değer böylece
-/// sunucuyla ayrışık kalmaz (§15-26).
-///
-/// <para><b>Ne yazılır.</b> <c>ignored</c>: yalnız yok sayılan birimler (<c>ignoredUnits</c>) <c>current</c>'tan —
-/// öbür birimleri sunucu push'tan aldı. <c>rejected</c> yanıtında bütün birimler <c>current</c>'tan alınır.
-/// Geri alma tekrarında sonradan değişen birimler korunur ve kendi onayını bekler.
-/// Ara geri almada iptal birimi yazılabildiyse henüz gönderilmemiş son iptal ve stok onayı bekler.
-/// Oluşum alanları ve CustomerId hiç yazılmaz (DM4; <see cref="LabelServerState"/>'te yoklar).
-/// Kargo bağı GUID olarak karşılaştırılır: aynı dosyanın başka yazımı bağ değişikliği sayılmaz.</para>
+/// orders/sync yanıtını deneme ile karşılaştırır. Uygulanan yazımda sunucu durumu gönderilen
+/// görüntüdür. Yok sayılan veya reddedilen yazımda durum ve sürüm birlikte Current'tan gelir.
+/// Sunucuda denemeden farklı olan birimler yerelde de değiştirilir. Diğer birimlerde uçuşta
+/// yapılmış düzenlemeler kalır. Oluşum alanları ve CustomerId yazılmaz (DM4).
 ///
 /// <para><b>Aynı işlemde</b> (kilit sırası U17: tek bağlantı, kapsamın işlemi):</para>
 /// <list type="bullet">
 /// <item>Etiket kilit altında (<see cref="SyncApplyScope"/>) yazılır: 049 tetikleyicileri susar — mod 1'deki kargo
 /// bağı ve <c>Authority = 'server'</c> oturumun etiketi de yazılır, kuyruğa alma tetikleyicisi Revision'ı artırmaz.
-/// Satır <c>SyncedAt</c>, <c>StockSyncedAt</c> ve <c>ServerVersion = current.Version</c> ile onaylanır; Revision
-/// değişmez (DM8).</item>
+/// Satır yalnız bütün birimler uzlaştığında onaylanır. Revision değişmez (DM8).</item>
 /// <item>Y5 dosya bloğu (<see cref="ShipmentAmountAdjuster"/>, §7.4): etiketin dosyadaki payı (bağlı ∧ iptal
 /// edilmemiş ∧ geçici yedek değil → fiyat; <c>LabelRules.DerivedShipmentAmount</c>) önce ve sonra hesaplanır, fark
 /// dosyaya yazılır; bağ değiştiyse eski dosyadan düşülür, yenisine eklenir. Mod 1'de, kargolanmış ve yerelde olmayan
@@ -133,13 +124,11 @@ public sealed record LabelPushApplyResult(
 /// kez uygulamak sıfır fark üretir.</item>
 /// <item>Müşteri toplamı etiketlerden türetilir (<see cref="CustomerAggregateSql"/>, §6.1). CustomerId yazılmadığı
 /// için eski ve yeni müşteri aynıdır.</item>
-/// <item>Tek <c>SalesConflictLog</c> satırı: tür <see cref="SalesConflictLog.PushIgnored"/> ya da
-/// <see cref="SalesConflictLog.PushRejected"/>, etiket kimliği, neden ve yanıttaki birimler — ad yok (§9).</item>
+/// <item>Çakışmada tek <c>SalesConflictLog</c> satırı, yalnız neden ve birimler (§9).</item>
 /// </list>
 ///
-/// <para><b>Karşılaştır-ve-yaz (F05).</b> Satır gönderilen <c>Revision</c>'da ve hâlâ onaysızsa (<c>SyncedAt IS
-/// NULL</c>) uygulanır. Gönderimden sonra değiştiyse hiçbir şey yazılmaz (ne birim, ne dosya, ne iz): yeni değişiklik
-/// sonraki turda gider, sunucunun yanıtı yine gelir. Onaylanmış satır aynı yanıtı ikinci kez almaz.</para>
+/// <para>Deneme kimliği aynı işlemde tüketilir. Tekrarlanan bir yanıt daha yeni denemeyi
+/// onaylayamaz. Bir hata bütün yazımları ve denemenin silinmesini birlikte geri alır.</para>
 ///
 /// <para><b>Reddedilen ekleme</b> (<c>current</c> yok, ör. <c>session-owned-elsewhere</c>): iz ve onay; son durum —
 /// satır yeniden gönderilmez, birimlerine dokunulmaz.</para>
@@ -160,15 +149,39 @@ public sealed class SalesPushApply
         _stock = stock;
     }
 
-    /// <summary>Tek etiketin yanıtını kendi <see cref="SyncApplyScope"/> işleminde uygular.</summary>
-    /// <param name="now">Onay ve iz anı (unix saniye).</param>
-    public LabelPushApplyResult Apply(LabelPushVerdict verdict, long now, Guid licenseId)
+    public LabelPushApplyResult Apply(LabelPushVerdict verdict, long now, Guid licenseId) =>
+        ApplyBatch([verdict], now, licenseId)[0];
+
+    public IReadOnlyList<LabelPushApplyResult> ApplyBatch(
+        IReadOnlyList<LabelPushVerdict> verdicts, long now, Guid licenseId)
     {
+        if (verdicts.Count == 0) return [];
         using var scope = SyncApplyScope.Begin(_factory);
+        var modeOn = scope.Connection.ExecuteScalar<int>("SELECT Mode FROM SalesSyncState WHERE Id = 1",
+            transaction: scope.Transaction) == 1;
+        var results = new List<LabelPushApplyResult>(verdicts.Count);
+        var stockChanged = false;
+        foreach (var verdict in verdicts)
+            results.Add(Apply(scope, verdict, now, licenseId, modeOn, ref stockChanged));
+        scope.Commit();
+        if (stockChanged) _stock?.RaiseBalancesChanged();
+        return results;
+    }
+
+    private LabelPushApplyResult Apply(SyncApplyScope scope, LabelPushVerdict verdict, long now,
+        Guid licenseId, bool modeOn, ref bool stockChanged)
+    {
         var conn = scope.Connection;
         var tx = scope.Transaction;
+        if (verdict.Attempt is { } attempt)
+        {
+            var consumed = conn.Execute("""
+                DELETE FROM Settings WHERE Key = 'push-attempt:' || @id
+                  AND json_extract(Value, '$.OperationId') = @operation
+                """, new { id = verdict.LabelId, operation = attempt.OperationId.ToString("D") }, tx);
+            if (consumed == 0) return LabelPushApplyResult.Of(LabelPushApplyStatus.AlreadyAcknowledged);
+        }
 
-        // BEGIN IMMEDIATE: yazma kilidi okumadan önce alındı — okunan satır yazılana kadar değişemez.
         var row = conn.QuerySingleOrDefault<Row>(
             @"SELECT CustomerId, Price, PriceCorrectedAt, PaidPrice, CancelledAt, CancelReason, IsTentativeBackup,
                      ShipmentId, PrintedAt, PrintBatchId, PrintSeq, SyncedAt, Revision, ServerVersion,
@@ -176,66 +189,70 @@ public sealed class SalesPushApply
               FROM Label WHERE Id = @id",
             new { id = verdict.LabelId }, tx);
         if (row is null) return LabelPushApplyResult.Of(LabelPushApplyStatus.Missing);
-        if (row.Revision != verdict.Revision) return LabelPushApplyResult.Of(LabelPushApplyStatus.Stale);
+        if (verdict.Attempt is null && row.Revision != verdict.Revision)
+            return LabelPushApplyResult.Of(LabelPushApplyStatus.Stale);
         if (row.SyncedAt is not null) return LabelPushApplyResult.Of(LabelPushApplyStatus.AlreadyAcknowledged);
 
         var kind = verdict.Kind == LabelPushVerdictKind.Rejected
             ? SalesConflictLog.PushRejected
             : SalesConflictLog.PushIgnored;
-        var reason = SalesConflictLog.PushReason(verdict.Reason, verdict.IgnoredUnits);
-
-        if (verdict.Current is not { } current)
+        var before = Units.Of(row);
+        var sent = verdict.Attempt is { } pushed ? Units.Of(pushed) : before;
+        var applied = verdict.Kind == LabelPushVerdictKind.Applied;
+        if (!applied && verdict.Current is null)
         {
             var terminal = row.Confirm(now, licenseId, row.CancelledAt, row.IsTentativeBackup != 0,
                 rejectedInsert: verdict.Kind == LabelPushVerdictKind.Rejected
                     && row.ServerVersion is null && row.StockSyncedAt is null);
-            var terminalChanged = WriteStock(conn, tx, verdict.LabelId, () =>
-                WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, Units.Of(row), [], now, terminal, serverVersion: null));
-            SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind, reason);
-            scope.Commit();
-            if (terminalChanged) _stock?.RaiseBalancesChanged();
-            return LabelPushApplyResult.Of(LabelPushApplyStatus.Terminal);
+            stockChanged |= WriteStock(conn, tx, verdict.LabelId, () =>
+                WriteLabel(conn, tx, verdict.LabelId, row.Revision, before, [], now, terminal, serverVersion: null));
+            SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind,
+                SalesConflictLog.PushReason(verdict.Reason, verdict.IgnoredUnits));
+            return LabelPushApplyResult.Of(LabelPushApplyStatus.Terminal) with { HasConflict = true };
         }
 
-        var write = verdict.Kind == LabelPushVerdictKind.Rejected
-            ? SalesPushUnits.All.ToHashSet(StringComparer.Ordinal)
-            : verdict.IgnoredUnits.ToHashSet(StringComparer.Ordinal);
-        // ignoredUnits yalnız farklı değerleri içerir. Başka kopya iptali zaten geri
-        // almışsa iki boş değer eşittir ama bayat gönderim damgalı birimi yazamaz.
-        // Eski sunucu bu kararı bildirmez. Önceden beklettiğimiz iptali kaybetme,
-        // fakat ona ara yanıtın sürümünü verme. Damgalı birimi yine K2 korur.
-        var legacyReplay = verdict.ReplayUndo && verdict.CancelAccepted is null
-            && (verdict.Kind == LabelPushVerdictKind.Ignored || verdict.Reason == OrderUnitMerge.ReasonShipmentShipped)
-            && !verdict.IgnoredUnits.Contains(SalesPushUnits.Cancel, StringComparer.Ordinal);
-        var keepFinalCancel = legacyReplay || (verdict.ReplayUndo && verdict.CancelAccepted == true);
-        if (keepFinalCancel) write.Remove(SalesPushUnits.Cancel);
-        else if (verdict.ReplayUndo) write.Add(SalesPushUnits.Cancel);
-        // Makbuz yalnız ilk gönderimin alanlarını onaylar. Sonraki düzenlemeler
-        // ilk yanıt reddedilmiş olsa da sevkten önce kendi kararını alır.
-        var deferred = verdict.DeferredUnits is { Count: > 0 };
-        if (verdict.DeferredUnits is { } units) write.ExceptWith(units);
-        var before = Units.Of(row);
-        var after = before.Take(current, write);
+        // K4: mod On'da kargo bağını sunucu belirler. Sürümsüz v1 yanıtı bağ taşımaz.
+        var server = applied
+            ? modeOn && verdict.AppliedVersion is not null ? sent with { ShipmentId = verdict.ServerShipmentId } : sent
+            : Units.Of(verdict.Current!);
+        var version = applied ? verdict.AppliedVersion : verdict.Current!.Version;
+        var different = sent.ChangedUnits(server);
+        var write = verdict.Attempt is null && verdict.Kind == LabelPushVerdictKind.Ignored
+            ? verdict.IgnoredUnits : different;
+        var after = before.Take(server, write);
         var changed = before.ChangedUnits(after);
+        var remaining = after.ChangedUnits(server);
+        var pending = verdict.Attempt is not null && remaining.Count > 0;
         var printDiscard = write.Contains(SalesPushUnits.Print)
                            && verdict.IgnoredUnits.Contains(SalesPushUnits.Print, StringComparer.Ordinal)
-                           && before.PrintedAt is not null
-                           && current.PrintedAt is null;
+                           && before.PrintedAt is not null && server.PrintedAt is null;
 
+        // Sevkten sonraki iptal tek başına kaldığında sıra dosyadadır. Henüz
+        // gitmemiş bir fiyat veya geri alma varsa önce etkin hâli gönder.
+        var pendingCancel = pending && remaining.Contains(SalesPushUnits.Cancel);
+        var pendingActive = pendingCancel && (server.CancelledAt is not null || remaining.Count > 1);
+        // Fiyat, baskı veya bağın beklemesi, sunucuyla uzlaşan stok kararını geciktirmez.
+        var pendingStock = pendingCancel || (pending && remaining.Contains(SalesPushUnits.Backup));
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
-        var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
-            WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock,
-                legacyReplay || (deferred && verdict.CancelAccepted != true) ? null : current.Version,
-                keepFinalCancel, deferred));
-        var deltas = ShipmentDeltas(before, after);
-        var shipments = deltas.Count == 0
-            ? ShipmentAdjustResult.None
-            : ShipmentAmountAdjuster.Apply(deltas, scope);
-        CustomerAggregateSql.Recompute(conn, tx, [row.CustomerId]);
-        SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind, reason);
-        scope.Commit();
-        if (stockChanged) _stock?.RaiseBalancesChanged();
-        return new LabelPushApplyResult(LabelPushApplyStatus.Applied, changed, printDiscard, shipments);
+        void Save() => WriteLabel(conn, tx, verdict.LabelId, row.Revision, after, changed,
+            now, stock, version, pending, pendingActive, pendingStock, verdict.Current?.CancelSubsecondTicks);
+        // Eski bir ret tekrar okunurken güncel değerler denemeyle yeniden
+        // eşleşebilir. Bu durumda karar kaybı ve operatöre uyarı yoktur.
+        var conflict = !applied && (verdict.Attempt is null || different.Count > 0);
+        if (conflict) stockChanged |= WriteStock(conn, tx, verdict.LabelId, Save);
+        else Save();
+
+        var shipments = ShipmentAdjustResult.None;
+        if (conflict)
+        {
+            var deltas = ShipmentDeltas(before, after);
+            if (deltas.Count > 0) shipments = ShipmentAmountAdjuster.Apply(deltas, scope);
+            CustomerAggregateSql.Recompute(conn, tx, [row.CustomerId]);
+            SalesConflictLog.Insert(conn, tx, now, verdict.LabelId, kind,
+                SalesConflictLog.PushReason(verdict.Reason, verdict.Attempt is null ? verdict.IgnoredUnits : different));
+        }
+        return new LabelPushApplyResult(LabelPushApplyStatus.Applied, changed, printDiscard, shipments)
+            { HasConflict = conflict };
     }
 
     // Kart yalnız bekleyen düşümler değiştiyse yenilenir; okuma yazımla aynı işlemde.
@@ -253,7 +270,8 @@ public sealed class SalesPushApply
     /// geri dönüşte oynamasın). F05 koşulu yazımda da (okumayla aynı işlemde zaten tutar).</summary>
     private static void WriteLabel(
         IDbConnection conn, IDbTransaction tx, string id, long revision, Units u, IReadOnlyCollection<string> changed,
-        long now, StockConfirmation stock, int? serverVersion, bool keepFinalCancel = false, bool deferred = false)
+        long now, StockConfirmation stock, int? serverVersion, bool pending = false, bool pendingActive = false,
+        bool pendingStock = false, long? cancelSubsecondTicks = null)
     {
         var written = conn.Execute(
             @"UPDATE Label SET
@@ -267,15 +285,20 @@ public sealed class SalesPushApply
                      PrintedAt        = CASE WHEN @wPrint = 1 THEN @PrintedAt ELSE PrintedAt END,
                      PrintBatchId     = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
-                     SyncedAt = CASE WHEN @pending THEN SyncedAt ELSE @now END,
-                     StockSyncedAt = CASE WHEN @pending THEN StockSyncedAt ELSE @StockSyncedAt END,
-                     StockWaitLicenseId = CASE WHEN @pending THEN StockWaitLicenseId ELSE @StockWaitLicenseId END,
-                     StockInReplica = CASE WHEN @pending THEN StockInReplica ELSE @StockInReplica END,
+                     SyncedAt = CASE WHEN @pending THEN NULL ELSE @now END,
+                     PendingActive = CASE WHEN @pending THEN @pendingActive END,
+                     CancelSubsecondTicks = CASE WHEN NOT @pending THEN NULL
+                         WHEN @wCancel THEN @cancelSubsecondTicks ELSE CancelSubsecondTicks END,
+                     CancelShipmentId = CASE WHEN NOT @pending THEN NULL WHEN @wCancel THEN @ShipmentId ELSE CancelShipmentId END,
+                     CancelledAfterShipment = CASE WHEN NOT @pending OR @wCancel THEN NULL ELSE CancelledAfterShipment END,
+                     StockSyncedAt = CASE WHEN @pendingStock THEN StockSyncedAt ELSE @StockSyncedAt END,
+                     StockWaitLicenseId = CASE WHEN @pendingStock THEN StockWaitLicenseId ELSE @StockWaitLicenseId END,
+                     StockInReplica = CASE WHEN @pendingStock THEN StockInReplica ELSE @StockInReplica END,
                      ServerVersion = COALESCE(@serverVersion, ServerVersion)
               WHERE Id = @id AND Revision = @revision",
             new
             {
-                id, revision, now, serverVersion, pending = keepFinalCancel || deferred,
+                id, revision, now, serverVersion, pending, pendingActive, pendingStock, cancelSubsecondTicks,
                 stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
                 wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
                 wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,
@@ -295,8 +318,6 @@ public sealed class SalesPushApply
             }, tx);
         if (written != 1)
             throw new InvalidOperationException("Etiket aynı işlemde okunduğu hâlde bulunamadı; yanıt uygulanmadı.");
-        if (keepFinalCancel || deferred) LabelRepository.AcknowledgeUndo(conn, tx, id, revision, deferred, keepFinalCancel);
-        else LabelRepository.ClearAcknowledgedCancellationOrder(conn, tx, [id]);
     }
 
     /// <summary>Etiketin dosyadaki payının farkı: önceki dosyadan önceki pay düşülür, sonraki dosyaya sonraki pay
@@ -322,8 +343,15 @@ public sealed class SalesPushApply
             r.Price, r.PriceCorrectedAt, r.PaidPrice, r.CancelledAt, r.CancelReason, r.IsTentativeBackup != 0,
             r.ShipmentId, r.PrintedAt, r.PrintBatchId, r.PrintSeq);
 
-        /// <summary>Verilen birimleri <paramref name="s"/>'ten alır; öbürleri olduğu gibi kalır.</summary>
-        public Units Take(LabelServerState s, IReadOnlySet<string> units)
+        public static Units Of(LabelPushRow r) => new(
+            r.Price, r.PriceCorrectedAt, r.PaidPrice, r.CancelledAt, r.CancelReason, r.IsTentativeBackup,
+            r.ShipmentId, r.PrintedAt, r.PrintBatchId, r.PrintSeq);
+
+        public static Units Of(LabelServerState s) => new(
+            s.Price, s.PriceCorrectedAt, s.PaidPrice, s.CancelledAt, s.CancelReason, s.IsTentativeBackup,
+            s.ShipmentId, s.PrintedAt, s.PrintBatchId, s.PrintSeq);
+
+        public Units Take(Units s, IReadOnlyList<string> units)
         {
             var u = this;
             if (units.Contains(SalesPushUnits.Price))
@@ -348,7 +376,7 @@ public sealed class SalesPushApply
                 changed.Add(SalesPushUnits.Cancel);
             if (IsTentativeBackup != after.IsTentativeBackup)
                 changed.Add(SalesPushUnits.Backup);
-            if (!string.Equals(ShipmentId, after.ShipmentId, StringComparison.Ordinal))
+            if (!SameShipment(ShipmentId, after.ShipmentId))
                 changed.Add(SalesPushUnits.Shipment);
             if (PrintedAt != after.PrintedAt || !string.Equals(PrintBatchId, after.PrintBatchId, StringComparison.Ordinal)
                 || PrintSeq != after.PrintSeq)

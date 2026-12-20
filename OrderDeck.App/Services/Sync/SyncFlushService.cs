@@ -103,14 +103,15 @@ public sealed class SyncFlushService
             new("kargo", Drain(async ct => (await shipments.SyncOnceAsync(ct).ConfigureAwait(false)).Pushed)),
         }, log);
 
-    // Her tur önce sevk öncesi iptalleri ve geri almaları, sonra bunların onayını bekleyen sevkleri gönderir.
+    // Etiket partisinden sonra dosya kendi etiketleri hazırsa gönderilebilir.
     // Sevk sonrası iptaller ancak sonraki turda seçilebilir.
     internal static Func<CancellationToken, Task> DrainSalesAsync(
         SessionOrderSyncService sales, ShipmentSyncService shipments) =>
         Drain(async ct =>
         {
             var r = await sales.SyncOnceAsync(ct).ConfigureAwait(false);
-            var sent = await shipments.PushBeforeCancellationsAsync(ct).ConfigureAwait(false);
+            var sent = sales.HasPendingOrders
+                ? await shipments.PushPendingAsync(ct).ConfigureAwait(false) : 0;
             return r.SessionsPushed + r.OrdersPushed + sent;
         });
 

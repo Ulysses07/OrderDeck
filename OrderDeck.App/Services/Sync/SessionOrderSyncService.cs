@@ -19,20 +19,15 @@ namespace OrderDeck.App.Services.Sync;
 ///
 /// <para><b>v2 etiket gönderimi</b> (spec 2026-10-13 §4.2, §5.2; W1-06): istek v2 zarfını (kopya kimliği,
 /// <c>Protocol = 2</c>, görülen kip) ve <c>Format = 2</c>'yi taşır; her etiket 048 alanlarını, yedek ebeveynini,
-/// kargo bağını ve <c>baseVersion = ServerVersion</c>'ı. Yanıt öğe başınadır: <c>applied</c> satırda
-/// <c>SyncedAt</c> ve <c>StockSyncedAt</c> tek kısa işlemde, F05 karşılaştır-ve-yaz kuralıyla yazılır;
-/// iptal birimi açıkça reddedilmemişse uçuşta değişen satır da yazımın <c>ServerVersion</c> değerini alır
-/// (<see cref="LabelRepository.MarkSyncedBatch"/>). Durumsuz öğe ya da v1 listesi eski sunucudur — bugünkü gibi
-/// onaylanır, sürüm bilinmez. Kopya kimliği
+/// kargo bağını ve <c>baseVersion = ServerVersion</c>'ı. HTTP'den önce her etiketin denemesi saklanır.
+/// Yanıt alınana kadar aynı öğe gönderilir. Durumsuz öğe ya da v1 listesi eski sunucudur, sürümsüz
+/// onaylanır. Kopya kimliği
 /// eksik ya da bozuksa gönderim durmaz, zarfsız (v1) gövde gider (<see cref="SalesSyncEnvelope.ForPush"/>); geri
 /// yüklemeden sonra hello gidene kadar tur atlanır (§8.7).</para>
 ///
-/// <para><b>Yok sayılan ve reddedilen satır</b> (§5.2, §4.2; W1-08): sunucunun güncel satırı (<c>current</c>)
-/// etiket başına kendi kilitli işleminde uygulanır (<see cref="SalesPushApply"/>): <c>ignored</c>'da yok sayılan
-/// birimler, <c>rejected</c>'da bütün birimler; mod Off'ta Y5 dosya bloğu dosya tutarını düzeltir, müşteri toplamı
-/// türetilir, satır <c>ServerVersion = current.Version</c> ile onaylanır (Revision değişmez, DM8) ve
-/// <c>SalesConflictLog</c>'a tek iz düşer. Uçuşta değişen satıra hiçbir şey yazılmaz. Uygulanan satırlar
-/// <see cref="PushOutcome"/> ile arayüze gider: reddedilenler ("N değişiklik uygulanamadı") ve başka bilgisayarda
+/// <para><b>Yanıt</b> (§5.2, §4.2): <see cref="SalesPushApply"/> her birimde denemeyi sunucunun
+/// bildirdiği durumla karşılaştırır. Uçuşta yapılan düzenlemeler yalnız aynı birimde bir çakışma
+/// varsa düşer. Çakışmalar <see cref="PushOutcome"/> ile arayüze gider: reddedilenler ve
 /// iptal edilmiş basılı kâğıtlar ("kâğıtları imha et"). Günlüğe yalnız sayılar ve kimlikler düşer (§9).</para>
 ///
 /// <para><b>Oturumlar ve devir</b> (§4.1, §5.2, M2; W1-07): oturumlar da v2 zarfıyla gider, her öğe makine adını
@@ -143,6 +138,8 @@ public sealed class SessionOrderSyncService
     /// (devri görülmemiş) oturumun gönderimi sayılmaz (§5.2): kapanıştaki boşaltma döngüsü yalnız bir şey
     /// gönderildikçe yineler.</param>
     public readonly record struct SyncResult(int SessionsPushed, int OrdersPushed);
+
+    internal bool HasPendingOrders => _labels.HasUnsynced();
 
     /// <summary>Bir gönderim turu; gönderim kapısından geçer (eşzamanlı çağrılar sıraya girer). Belirteç kapıyı
     /// beklerken de dinlenir: kapanışın payı dolunca beklemeden çıkar.</summary>
@@ -447,10 +444,9 @@ public sealed class SessionOrderSyncService
     private async Task<(int Pushed, bool Ok)> PushOrdersAsync(
         System.Guid licenseId, SalesPushEnvelope envelope, System.Threading.CancellationToken ct)
     {
-        var batch = _labels.GetUnsyncedForPush(OrderBatchSize);
+        var batch = _labels.RememberAttempts(OrderBatchSize);
         if (batch.Count == 0) return (0, true);
 
-        if (envelope.IsV2) _labels.RememberUndoAttempts(batch);
         var items = batch.Select(ToSyncOrderItem).ToList();
         // Bu istemci katalog kimliği gönderebiliyor; sunucu stok hareketini yalnız bu bayrak açıkken üretiyor.
         var request = envelope.IsV2
@@ -471,116 +467,70 @@ public sealed class SessionOrderSyncService
         }
 
         var now = _clock.UnixNow();
-        var (verdicts, unknown) = Acknowledge(batch, items, response, now, licenseId);
+        var byId = response.DistinctBy(r => r.Id).ToDictionary(r => r.Id);
+        var hasVerdicts = response.Any(r => !r.IsLegacy);
+        var unknown = 0;
+        var verdicts = new List<LabelPushVerdict>(batch.Count);
+        for (var i = 0; i < batch.Count; i++)
+        {
+            // Eski sunucunun boş listesi tüm partinin onayıdır. v2 sonuçları
+            // arasında eksik kalan öğenin ise henüz uygulanacak yanıtı yok.
+            if (!byId.TryGetValue(items[i].Id, out var result) && hasVerdicts) continue;
+            if (result is { IsLegacy: false, Status: not (SyncedOrderV2Dto.StatusApplied
+                or SyncedOrderV2Dto.StatusIgnored or SyncedOrderV2Dto.StatusRejected) })
+                unknown++;
+            verdicts.Add(ToVerdict(batch[i], result));
+        }
         var outcome = ApplyVerdicts(verdicts, now, licenseId);
         if (unknown > 0)
             _log.LogWarning(
                 "orders/sync: {Unknown} etiketin durumu tanınmadı; satırlar sürümsüz onaylandı", unknown);
+        var missing = batch.Count - verdicts.Count;
+        if (missing > 0)
+            _log.LogWarning("orders/sync yanıtında {Missing} etiket eksik, aynı denemeler yeniden gönderilecek", missing);
         if (outcome is not null)
             RaisePushOutcome(outcome);
-        return (batch.Count, true);
+        return (verdicts.Count, missing == 0);
     }
 
     /// <summary>v2 öğe biçimi (§4.2).</summary>
     private const int OrderFormatV2 = 2;
 
-    /// <summary>
-    /// Yanıtı satırlarla eşler. <c>applied</c>: sürümüyle (<c>ServerVersion</c>) onay. Eski sunucu (durumsuz öğe, v1
-    /// listesi, yanıtta olmayan satır): bugünkü gibi, sürümsüz onay. Tanınmayan durum: sürümsüz onay (sürüm yazmak
-    /// sonraki gönderimi "güncel sürümü gördüm" diye damgalı birimi ezebilir hâle getirirdi, K2). Onaylar tek işlemde
-    /// yazılır. <c>ignored</c>, <c>rejected</c> ve ara geri alması yazılamayan <c>applied</c> satırları
-    /// <see cref="ApplyVerdicts"/>'e döner.
-    /// </summary>
-    private (List<LabelPushVerdict> Verdicts, int Unknown) Acknowledge(
-        IReadOnlyList<LabelPushRow> batch, IReadOnlyList<SyncOrderItem> items, IReadOnlyList<SyncedOrderV2Dto> response,
-        long now, System.Guid licenseId)
+    /// <summary>Sürüm yalnız tarif ettiği durumla gelir. Eski liste ve tanınmayan
+    /// durum bugünkü gibi sürümsüz onaylanır.</summary>
+    internal static LabelPushVerdict ToVerdict(LabelPushRow pushed, SyncedOrderV2Dto? r)
     {
-        var byId = new Dictionary<System.Guid, SyncedOrderV2Dto>(response.Count);
-        foreach (var r in response) byId[r.Id] = r;
+        if (r?.Status is not (SyncedOrderV2Dto.StatusIgnored or SyncedOrderV2Dto.StatusRejected))
+            return new(pushed.Id, pushed.Revision, LabelPushVerdictKind.Applied, [], null, null, pushed,
+                r?.Status == SyncedOrderV2Dto.StatusApplied ? r.Version : null, r?.ShipmentId?.ToString("N"));
 
-        var unknown = 0;
-        var verdicts = new List<LabelPushVerdict>();
-        var acks = new List<LabelPushAck>(batch.Count);
-        for (var i = 0; i < batch.Count; i++)
-        {
-            int? version = null;
-            var shipmentKnown = false;
-            string? serverShipment = null;
-            if (byId.TryGetValue(items[i].Id, out var r) && !r.IsLegacy)
-            {
-                // UndoReceiptOnly de ilk gönderimin tam kararıdır. Tekrarda o birimler gönderildi,
-                // sonradan değişenler DeferredUnits içinde ayrı bir gönderimi bekliyor.
-                switch (r.Status)
-                {
-                    // İki boş iptal değerinde de sunucu ara adımı yazamamış olabilir.
-                    case SyncedOrderV2Dto.StatusApplied when batch[i].ReplayUndo && r.CancelAccepted == false:
-                    case SyncedOrderV2Dto.StatusIgnored:
-                    case SyncedOrderV2Dto.StatusRejected:
-                        verdicts.Add(ToVerdict(batch[i], r));
-                        continue;
-                    case SyncedOrderV2Dto.StatusApplied:
-                        // Eski sunucu yazılabilirliği bildirmez. Son iptal eski sürümüyle gider.
-                        version = batch[i].ReplayUndo && r.CancelAccepted is null ? null : r.Version;
-                        // Mod On'da kargo bağı sunucunundur (K4): onayla birlikte yazılır (Core kipi denetler).
-                        shipmentKnown = true;
-                        serverShipment = r.ShipmentId?.ToString("N");
-                        break;
-                    default:
-                        unknown++;
-                        break;
-                }
-            }
-            acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, version, shipmentKnown, serverShipment,
-                batch[i].ReplayUndo, r?.CancelAccepted, batch[i].DeferredUnits is { Count: > 0 }));
-        }
-
-        // F05: onay Revision karşılaştırmalı; uçuş sırasında değişen satır onaylanmaz, sonraki tur güncel hâliyle
-        // gönderir. İptal birimi açıkça reddedilmişse değişen satıra sürüm aktarılmaz.
-        _labels.MarkSyncedBatch(acks, now, licenseId);
-        return (verdicts, unknown);
+        return new(pushed.Id, pushed.Revision,
+            r.Status == SyncedOrderV2Dto.StatusRejected ? LabelPushVerdictKind.Rejected : LabelPushVerdictKind.Ignored,
+            r.IgnoredUnits ?? [], r.Reason,
+            r.Current is { } c
+                ? new LabelServerState(c.Version, c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
+                    c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
+                    c.ShipmentId?.ToString("N"), c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq,
+                    c.CancelledAt?.UtcTicks % TimeSpan.TicksPerSecond)
+                : null, pushed);
     }
 
-    /// <summary>Tel yanıtından Core'un girdisi: gönderilen satırın Revision'ı (F05) ve <c>current</c>'ın birim
-    /// alanları yerel biçimde (unix saniye, "N" kimlik). Oluşum alanları ve CustomerId taşınmaz.</summary>
-    internal static LabelPushVerdict ToVerdict(LabelPushRow pushed, SyncedOrderV2Dto r) => new(
-        pushed.Id,
-        pushed.Revision,
-        r.Status == SyncedOrderV2Dto.StatusRejected ? LabelPushVerdictKind.Rejected : LabelPushVerdictKind.Ignored,
-        r.IgnoredUnits ?? System.Array.Empty<string>(),
-        r.Reason,
-        r.Current is { } c
-            ? new LabelServerState(
-                // Ara onayın sürümü sabittir. Güncel satır araya giren bir komuta ait olabilir.
-                (pushed.ReplayUndo || r.UndoReceiptOnly) && r.CancelAccepted == true
-                    ? r.Version ?? c.Version : c.Version,
-                c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
-                c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
-                c.ShipmentId?.ToString("N"),
-                c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq)
-            : null,
-        pushed.ReplayUndo,
-        r.CancelAccepted,
-        pushed.DeferredUnits);
-
-    /// <summary>
-    /// <c>ignored</c> ve <c>rejected</c> satırlarda sunucunun değeri — etiket başına kendi kilitli işleminde
-    /// (<see cref="SalesPushApply"/>; §5.2): birimler, Y5 dosya bloğu, müşteri toplamı, sürümlü onay ve iz. Uçuşta
-    /// değişen satır atlanır, yeni hâli sonraki turda gider. Günlüğe yalnız sayılar düşer (§9).
-    /// </summary>
-    /// <returns>Bu turda uygulanan satır varsa arayüze gidecek sonuç; yoksa <c>null</c>.</returns>
     private SalesPushOutcome? ApplyVerdicts(IReadOnlyList<LabelPushVerdict> verdicts, long now, System.Guid licenseId)
     {
         if (verdicts.Count == 0) return null;
 
-        int ignored = 0, stale = 0, missing = 0, missingFiles = 0, shippedFiles = 0;
+        int ignored = 0, missing = 0, missingFiles = 0, shippedFiles = 0;
         var rejected = new List<RejectedLabelPush>();
         var discard = new List<string>();
-        foreach (var verdict in verdicts)
+        var results = _pushApply.ApplyBatch(verdicts, now, licenseId);
+        for (var i = 0; i < verdicts.Count; i++)
         {
-            var result = _pushApply.Apply(verdict, now, licenseId);
+            var verdict = verdicts[i];
+            var result = results[i];
+            if (verdict.Kind == LabelPushVerdictKind.Applied) continue;
             switch (result.Status)
             {
-                case LabelPushApplyStatus.Applied or LabelPushApplyStatus.Terminal:
+                case LabelPushApplyStatus.Applied or LabelPushApplyStatus.Terminal when result.HasConflict:
                     if (verdict.Kind == LabelPushVerdictKind.Rejected)
                         rejected.Add(new RejectedLabelPush(verdict.LabelId, verdict.Reason));
                     else
@@ -591,21 +541,19 @@ public sealed class SessionOrderSyncService
                     _log.LogDebug("orders/sync: etiket {LabelId} {Status}, neden {Reason}, değişen birim {Units}",
                         verdict.LabelId, result.Status, verdict.Reason, string.Join(",", result.ChangedUnits));
                     break;
-                case LabelPushApplyStatus.Stale:
-                    stale++;
-                    break;
                 case LabelPushApplyStatus.Missing:
                     missing++;
                     break;
             }
         }
 
+        if (ignored + rejected.Count + missing == 0) return null;
         _log.LogWarning(
             "orders/sync: {Ignored} etiket yok sayıldı, {Rejected} etiket reddedildi; sunucunun değeri uygulandı. "
-          + "{Stale} etiket uçuşta değişti (sonraki turda yeniden gider), {Missing} etiket yerelde yok, "
+          + "{Missing} etiket yerelde yok, "
           + "{Discard} kâğıt imha edilmeli; kargo bloğu {MissingFiles} dosyayı yerelde bulamadı, "
           + "{ShippedFiles} kargolanmış dosyaya dokunmadı",
-            ignored, rejected.Count, stale, missing, discard.Count, missingFiles, shippedFiles);
+            ignored, rejected.Count, missing, discard.Count, missingFiles, shippedFiles);
 
         return ignored + rejected.Count == 0 ? null : new SalesPushOutcome(ignored, rejected, discard);
     }
@@ -639,7 +587,7 @@ public sealed class SessionOrderSyncService
         Price: l.Price,
         AddedAt: System.DateTimeOffset.FromUnixTimeSeconds(l.AddedAt),
         PrintedAt: FromUnix(l.PrintedAt),
-        CancelledAt: FromUnix(l.CancelledAt),
+        CancelledAt: FromUnix(l.CancelledAt)?.AddTicks(l.CancelSubsecondTicks ?? 0),
         CancelReason: l.CancelReason,
         IsShippingFee: l.IsShippingFee,
         IsBackupPromoted: l.IsBackupPromoted,

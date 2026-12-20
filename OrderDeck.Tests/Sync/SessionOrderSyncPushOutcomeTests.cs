@@ -232,7 +232,7 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
     // ── 4. uçuşta değişen satır ────────────────────────────────────────────
 
     [Fact]
-    public async Task Ucusta_degisen_satira_hicbir_sey_uygulanmaz_yeni_degisiklik_sonraki_turda_gider()
+    public async Task Ucusta_degisen_iptal_korunur_sunucu_fiyati_ve_surumu_hemen_uygulanir()
     {
         var f = AddShipment(300m);
         var id = AddLabel(100m, f.Id);
@@ -248,11 +248,14 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
         await _svc.SyncOnceAsync();
 
         var afterFirst = Row(id);
-        afterFirst.Price.Should().Be(100m, "uçuştaki düzenlemenin üstüne sunucunun değeri yazılmaz (F05)");
+        afterFirst.Price.Should().Be(90m, "denemenin fiyatından farklı olan Current hemen uygulanır");
+        afterFirst.ServerVersion.Should().Be(_server.Order(Guid.Parse(id))!.Version);
+        afterFirst.CancelledAt.Should().Be(1_760_004_500L);
         afterFirst.SyncedAt.Should().BeNull();
         _shipments.GetById(f.Id)!.Should().Be(f);
-        Conflicts().Should().BeEmpty();
-        _outcomes.Should().BeEmpty("yalnız uygulanan satırlar bildirilir");
+        Conflicts().Should().ContainSingle().Which.Should().Be(
+            new ConflictRow(id, SalesConflictLog.PushIgnored, "unit-stamped; units=price"));
+        _outcomes.Should().ContainSingle().Which.Ignored.Should().Be(1);
 
         _server.OrderVerdicts.Clear();
         await _svc.SyncOnceAsync();
@@ -260,6 +263,8 @@ public sealed class SessionOrderSyncPushOutcomeTests : IDisposable
         var calls = _server.Calls(FakeSalesServer.OrdersSync);
         calls.Should().HaveCount(2);
         calls[1].Orders.Orders!.Single().CancelledAt.Should().Be(At(1_760_004_500L), "yeni değişiklik gider");
+        calls[1].Orders.Orders!.Single().Price.Should().Be(90m);
+        calls[1].Orders.Orders!.Single().BaseVersion.Should().Be((int)afterFirst.ServerVersion!.Value);
         Row(id).SyncedAt.Should().NotBeNull();
     }
 
