@@ -54,7 +54,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
     public void Taze_veritabani_sema_49_ve_kopya_kimligi_32_kucuk_onaltilik()
     {
         using var c = _db.Open();
-        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(53);
+        c.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(54);
         var replica = c.ExecuteScalar<string>("SELECT ReplicaId FROM _meta WHERE Id = 1");
         replica.Should().MatchRegex("^[0-9a-f]{32}$");
         Guid.TryParseExact(replica, "N", out _).Should().BeTrue("hello ve sunucu kimliği Guid olarak taşır");
@@ -154,7 +154,7 @@ public sealed class SalesSyncMigrationTests : IDisposable
         new MigrationRunner(db).Run();
 
         using var conn = db.Open();
-        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(53);
+        conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(54);
         SchemaDigest.Of(conn, columns).Should().Be(before,
             "yalnız ekleyici: var olan kolonların içeriği (SyncedAt, Revision, StockSyncedAt dahil) değişmez — tohum yazımları tetikleyicilerden önce");
         conn.Query<(string Origin, string Authority)>("SELECT Origin, Authority FROM StreamSession")
@@ -166,6 +166,38 @@ public sealed class SalesSyncMigrationTests : IDisposable
         conn.ExecuteScalar<long>("SELECT COUNT(*) FROM Shipment WHERE ServerVersion IS NOT NULL").Should().Be(0);
         conn.Query("PRAGMA foreign_key_check").Should().BeEmpty();
         conn.ExecuteScalar<string>("PRAGMA integrity_check").Should().Be("ok");
+    }
+
+    [Fact]
+    public void Goc054_YalnizSunucununBildigiIptalleriIsaretler()
+    {
+        using var db = new InMemorySqlite();
+        new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(53)).Run();
+        using var conn = db.Open();
+        conn.Execute("""
+            INSERT INTO Customer (Id, Platform, Username, FirstSeenAt, LastSeenAt, TotalLabelsPrinted, TotalAmount)
+            VALUES (@Customer, 'tiktok', @handle, 1, 1, 0, 0);
+            INSERT INTO StreamSession (Id, StartedAt) VALUES (@Session, 100);
+            INSERT INTO Shipment (Id, CustomerId, Status, CreatedAt, ShippedAt, CumulativeAmount)
+            VALUES ('file', @Customer, 'Shipped', 100, 140, 100);
+            INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt,
+                               ShipmentId, CancelledAt, CancelReason, SyncedAt, StockSyncedAt, CancelSubsecondTicks)
+            SELECT Id, @Session, @Customer, 'tiktok', @handle, '', 100, 110,
+                   'file', 150, 'customer', Synced, Stock, Ticks
+            FROM (
+                SELECT 'confirmed' AS Id, 160 AS Synced, 160 AS Stock, NULL AS Ticks
+                UNION ALL SELECT 'printing', NULL, 160, NULL
+                UNION ALL SELECT 'adopted', NULL, NULL, 0
+                UNION ALL SELECT 'unknown', NULL, NULL, NULL
+            );
+            """, new { Customer, Session, handle = Guid.NewGuid().ToString("N") });
+
+        new MigrationRunner(db).Run();
+        conn.Query<string>("SELECT Id FROM Label WHERE ServerCancelledAt = 150")
+            .Should().BeEquivalentTo("confirmed", "printing", "adopted");
+        var pending = new LabelRepository(db).GetUnsyncedForPush(10);
+        pending.Single(l => l.Id == "adopted").CancelledAt.Should().Be(150);
+        pending.Where(l => l.ReplayUndo).Should().ContainSingle().Which.Id.Should().Be("unknown");
     }
 
     // ── 4: TR_Label_Enqueue ───────────────────────────────────────────

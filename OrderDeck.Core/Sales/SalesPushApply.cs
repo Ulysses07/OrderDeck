@@ -239,7 +239,8 @@ public sealed class SalesPushApply
         var pendingStock = pendingCancel || (pending && remaining.Contains(SalesPushUnits.Backup));
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
         void Save() => WriteLabel(conn, tx, verdict.LabelId, row.Revision, after, changed,
-            now, stock, version, pending, pendingActive, pendingStock, verdict.Current?.CancelSubsecondTicks);
+            now, stock, version, pending, pendingActive, pendingStock, verdict.Current?.CancelSubsecondTicks,
+            serverCancelledAt: server.CancelledAt);
         // Eski bir ret tekrar okunurken güncel değerler denemeyle yeniden
         // eşleşebilir. Bu durumda karar kaybı ve operatöre uyarı yoktur.
         var conflict = !applied && (verdict.Attempt is null || different.Count > 0);
@@ -300,7 +301,7 @@ public sealed class SalesPushApply
     private static void WriteLabel(
         IDbConnection conn, IDbTransaction tx, string id, long revision, Units u, IReadOnlyCollection<string> changed,
         long now, StockConfirmation stock, int? serverVersion, bool pending = false, bool pendingActive = false,
-        bool pendingStock = false, long? cancelSubsecondTicks = null)
+        bool pendingStock = false, long? cancelSubsecondTicks = null, long? serverCancelledAt = null)
     {
         var written = conn.Execute(
             @"UPDATE Label SET
@@ -315,6 +316,7 @@ public sealed class SalesPushApply
                      PrintBatchId     = CASE WHEN @wPrint = 1 THEN @PrintBatchId ELSE PrintBatchId END,
                      PrintSeq         = CASE WHEN @wPrint = 1 THEN @PrintSeq ELSE PrintSeq END,
                      SyncedAt = CASE WHEN @pending THEN NULL ELSE @now END,
+                     ServerCancelledAt = @serverCancelledAt,
                      PendingActive = CASE WHEN @pending THEN @pendingActive END,
                      CancelSubsecondTicks = CASE WHEN @CancelledAt IS NULL THEN NULL
                          WHEN @wCancel THEN @cancelSubsecondTicks ELSE CancelSubsecondTicks END,
@@ -327,7 +329,7 @@ public sealed class SalesPushApply
               WHERE Id = @id AND Revision = @revision",
             new
             {
-                id, revision, now, serverVersion, pending, pendingActive, pendingStock, cancelSubsecondTicks,
+                id, revision, now, serverVersion, pending, pendingActive, pendingStock, cancelSubsecondTicks, serverCancelledAt,
                 stock.StockSyncedAt, stock.StockWaitLicenseId, stock.StockInReplica,
                 wPrice = changed.Contains(SalesPushUnits.Price) ? 1 : 0,
                 wCancel = changed.Contains(SalesPushUnits.Cancel) ? 1 : 0,

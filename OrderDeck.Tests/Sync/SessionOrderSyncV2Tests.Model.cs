@@ -163,10 +163,11 @@ public sealed partial class SessionOrderSyncV2Tests
         var shipped = false;
         var delivered = false;
         decimal frozenAmount = 0;
-        var hasBacklog = (seed - 42000) % 39 == 0; // Açılışta, R47 biçimi.
-        var latePrice = seed is 42001 or 42006; // Off ve açılışta yerel sevkten sonra.
+        // 40, üç kip arasında döner. İlk üç birikme açılış, Off ve canlı On'dur.
+        var hasBacklog = (seed - 42000) % 40 == 0;
+        var priceAtShipment = seed is 42001 or 42006;
         var count = hasBacklog ? 2 : random.Next(2, 4);
-        var shipAt = latePrice ? 0 : hasBacklog ? 2 : random.Next(10, 25);
+        var shipAt = priceAtShipment ? 1 : hasBacklog ? 2 : random.Next(10, 25);
 
         files.Insert(new Shipment(fileId, _customerId, ShipmentStatus.Held, 100, 110, null, 1100m, SyncedAt: 120));
         for (int i = 0; i < count; ++i)
@@ -180,7 +181,16 @@ public sealed partial class SessionOrderSyncV2Tests
         }
         Assert.Equal(count, (await _svc.SyncOnceAsync()).OrdersPushed);
         AcilistaHeld(fileId, 1100m);
-        _server.ReleaseSession(Guid.Parse(_sessionId));
+        var ownedOn = mode == Regime.On && seed % 2 == 0;
+        var sessionId = Guid.Parse(_sessionId);
+        var locked = mode == Regime.On && !ownedOn;
+        if (!ownedOn) _server.ReleaseSession(sessionId);
+        trace.Add(ownedOn ? "canlı" : "devredilmiş");
+        if (ownedOn)
+        {
+            Assert.Equal(ReplicaId, _server.Session(sessionId)!.OwnerReplicaId);
+            Assert.Null(_server.Session(sessionId)!.ReleasedAt);
+        }
         Sql("UPDATE SalesSyncState SET Mode=@seen, ShipmentsDerivedAt=1 WHERE Id=1", new { seen = mode == Regime.On ? 1 : 0 });
         void SetRegime()
         {
@@ -195,6 +205,31 @@ public sealed partial class SessionOrderSyncV2Tests
         var receipts = new HashSet<Guid>();
         LabelPushVerdict? duplicate = null;
         FakeSalesServer.ServerOrder Server(ModelLine line) => _server.Order(line.Order)!;
+
+        // Sevk öncesi iptalde türetilen dosyadan bağ çözülür. Sevk sonrası
+        // iptalde ürün kargoda kalır, tutar donmuştur ve iade alacağı sıfırdır.
+        void CheckCredit(ModelLine line, FakeSalesServer.OrderBody row)
+        {
+            switch (line.AcceptedCancel)
+            {
+                case Cancellation.BeforeShipment:
+                    if (mode != Regime.Off) Assert.Null(row.ShipmentId);
+                    Assert.Equal(0m, Credit(row));
+                    break;
+                case Cancellation.AfterShipment:
+                    Assert.Equal(file, row.ShipmentId);
+                    Assert.Equal(frozenAmount, _server.Shipment(file)!.Row.CumulativeAmount);
+                    Assert.Equal(0m, Credit(row));
+                    break;
+                default:
+                    Assert.Equal(line.AcceptedPrice, Credit(row));
+                    break;
+            }
+        }
+
+        Cancellation CancelPhase(ModelLine line) => delivered && line.Linked
+            ? Cancellation.AfterShipment : Cancellation.BeforeShipment;
+
         void Record(ModelLine line)
         {
             var actual = Server(line);
@@ -203,6 +238,7 @@ public sealed partial class SessionOrderSyncV2Tests
             Assert.Equal(line.AcceptedCancel != Cancellation.Active, state.Cancel.At.HasValue);
             Assert.Equal(line.Tentative, state.Backup);
             Assert.Equal(line.Linked ? file : (Guid?)null, state.File);
+            if (delivered) CheckCredit(line, actual.Row);
             if (line.History.TryGetValue(actual.Version, out var old)) Assert.Equal(old, state);
             else line.History.Add(actual.Version, state);
         }
@@ -211,6 +247,12 @@ public sealed partial class SessionOrderSyncV2Tests
         void Edit(ModelLine line, Unit action)
         {
             var local = line.Local;
+            // LabelService.Classify iptalli ve kargoya verilmiş satırları atlar.
+            if (action == Unit.Price && (local.Cancel.At.HasValue || (shipped && local.File.HasValue)))
+            {
+                trace.Add($"fiyat atlandı{lines.IndexOf(line)}");
+                return;
+            }
             var id = line.Id;
             var at = 200L + step;
             using var write = DbWrite.Begin(_db);
@@ -223,8 +265,10 @@ public sealed partial class SessionOrderSyncV2Tests
                     ? ShipmentAmountAdjuster.ShareDeltas([row], 1).GetValueOrDefault(fileId) : 0m;
             }
             var before = StoredShare();
-            if (action == Unit.Price && local.Cancel.At is null)
+            if (action == Unit.Price)
             {
+                if (local.File is not null)
+                    Assert.NotEqual(ShipmentStatus.Shipped, files.GetById(fileId, write)!.Status);
                 var amount = 600m + step;
                 Assert.Equal(1, _labels.UpdatePriceForCorrection(id, local.Price.Amount, local.Print.At.HasValue,
                     local.Backup, false, amount, at, write));
@@ -269,6 +313,18 @@ public sealed partial class SessionOrderSyncV2Tests
         async Task Command(ModelLine line, Unit action)
         {
             var order = line.Order;
+            if (ownedOn)
+            {
+                // Diğer kopya canlı yayının etiketini değiştiremez. Kargo
+                // kararı ise yayının devrini gerektirmez.
+                var before = Server(line);
+                trace.Add($"panel{lines.IndexOf(line)}.canlı");
+                await OtherCommandAsync(order, "cancel", JsonSerializer.SerializeToElement(
+                    new { items = new[] { order }, reason = "customer" }), live: true);
+                Assert.Equal(before, Server(line));
+                SetRegime();
+                return;
+            }
             DateTimeOffset at;
             if (action == Unit.Price && !delivered && line.AcceptedCancel == Cancellation.Active)
             {
@@ -295,8 +351,7 @@ public sealed partial class SessionOrderSyncV2Tests
                 action = Unit.Cancel;
                 var cancel = line.AcceptedCancel == Cancellation.Active;
                 await OtherCancellationAsync(order, cancel ? "cancel" : "uncancel");
-                line.AcceptedCancel = !cancel ? Cancellation.Active
-                    : delivered ? Cancellation.AfterShipment : Cancellation.BeforeShipment;
+                line.AcceptedCancel = cancel ? CancelPhase(line) : Cancellation.Active;
                 at = Server(line).CancelSetAt!.Value;
             }
             line.Stamps[action] = new(Server(line).Version, at.UtcTicks);
@@ -342,7 +397,7 @@ public sealed partial class SessionOrderSyncV2Tests
                 Assert.Contains(unit.ToString().ToLowerInvariant(), units);
                 // K5 ve K6 tek başına da yazımı kilitler. K5 yüzünden iptal
                 // kaldıysa ona bağlı kâğıdın reddi de aynı devirden kaynaklanır.
-                var released = reason == "session-released" && mode == Regime.On;
+                var released = reason == "session-released" && locked;
                 if (released)
                 {
                     Assert.Contains($"session@{Server(line).SessionReleasedAt!.Value.UtcTicks}", log);
@@ -351,7 +406,7 @@ public sealed partial class SessionOrderSyncV2Tests
                 }
                 if (unit == Unit.Price && reason == "shipment-shipped")
                 {
-                    Assert.True(delivered && line.Linked && mode == Regime.Opening);
+                    Assert.True(delivered && line.Linked && mode != Regime.Off && !locked);
                     continue;
                 }
                 // K3'te üst neden K5/K6 da olabilir. Baskıyı engelleyen
@@ -417,6 +472,7 @@ public sealed partial class SessionOrderSyncV2Tests
             {
                 var body = JsonSerializer.Deserialize<FakeSalesServer.OrdersBody>(raw, JsonSerializerOptions.Web)!;
                 Assert.Equal(mode == Regime.On ? 1 : 0, body.SeenMode);
+                if (ownedOn) Assert.Null(_server.Session(sessionId)!.ReleasedAt);
                 using var json = JsonDocument.Parse(raw);
                 using var db = _db.Open();
                 var items = body.Orders!;
@@ -479,16 +535,16 @@ public sealed partial class SessionOrderSyncV2Tests
                 {
                     var receipt = !xImage && item.UndoOperationId is { } op && !receipts.Add(op);
                     Assert.Equal(before.Version + (receipt ? 0 : 1), Server(line).Version);
-                    if (!receipt && mode != Regime.On)
+                    if (!receipt && !locked)
                     {
                         bool Accept(Unit unit) => !line.Stamps.ContainsKey(unit) || item.ServerVersion == before.Version;
-                        if (Accept(Unit.Price) && !(mode == Regime.Opening && delivered && line.Linked))
+                        if (Accept(Unit.Price) && !(mode != Regime.Off && delivered && line.Linked))
                             line.AcceptedPrice = attempt.Sent.Price.Amount;
                         if (Accept(Unit.Cancel))
                         {
                             if (attempt.Sent.Cancel.At is null) line.AcceptedCancel = Cancellation.Active;
                             else if (line.AcceptedCancel == Cancellation.Active)
-                                line.AcceptedCancel = delivered ? Cancellation.AfterShipment : Cancellation.BeforeShipment;
+                                line.AcceptedCancel = CancelPhase(line);
                         }
                         if (Accept(Unit.Backup) && !attempt.Sent.Backup) line.Tentative = false;
                     }
@@ -505,6 +561,7 @@ public sealed partial class SessionOrderSyncV2Tests
             var actual = _server.Shipment(file)!.Row;
             Assert.Equal("shipped", actual.Status);
             Assert.Equal(frozenAmount, actual.CumulativeAmount);
+            delivered = true;
             foreach (var line in lines)
             {
                 if (mode != Regime.Off && line.AcceptedCancel == Cancellation.BeforeShipment)
@@ -514,7 +571,6 @@ public sealed partial class SessionOrderSyncV2Tests
                 }
                 Record(line);
             }
-            delivered = true;
         }
 
         async Task Ship()
@@ -527,7 +583,7 @@ public sealed partial class SessionOrderSyncV2Tests
                 var version = _server.Shipment(file)!.Version;
                 var payload = JsonSerializer.SerializeToElement(
                     new { shipmentId = file, decision = "ship-now", expectedVersion = version });
-                await OtherCommandAsync(null, "shipment-decision", payload);
+                await OtherCommandAsync(null, "shipment-decision", payload, live: ownedOn);
                 SetRegime();
                 CheckDelivery();
                 return;
@@ -569,13 +625,17 @@ public sealed partial class SessionOrderSyncV2Tests
                 await Ship();
                 continue;
             }
-            if (latePrice && step <= 4)
+            if (priceAtShipment && step <= 5)
             {
-                // Off'ta teslimden sonra da son fiyat alacağı belirler.
-                // Açılışta bekleyen fiyatı sevk öncesi dosyaya kat.
-                if (step == (mode == Regime.Off ? 2 : 1)) Edit(lines[0], Unit.Price);
-                else if (step == 3) await Push();
+                // İlk düzeltme sevkten önce kuyrukta, ikincisi sevk yüzünden atlanır.
+                if (step is 0 or 2) Edit(lines[0], Unit.Price);
+                else if (step == 4) await Push();
                 else await Timer();
+                if (step == 5)
+                {
+                    Assert.True(delivered);
+                    Assert.Equal(600m, lines[0].AcceptedPrice);
+                }
                 continue;
             }
             if (hasBacklog && step < 8)
@@ -652,14 +712,8 @@ public sealed partial class SessionOrderSyncV2Tests
             var end = ModelUnits.From(final);
             foreach (var unit in line.Local.Differences(end))
                 Assert.True(line.Stamps[unit].Version > line.Observed);
-            var credit = line.AcceptedCancel switch
-            {
-                Cancellation.BeforeShipment => 0m,
-                Cancellation.AfterShipment => 0m,
-                _ => line.AcceptedPrice,
-            };
             Assert.Equal(line.AcceptedPrice, final.Price);
-            Assert.Equal(credit, Credit(final));
+            CheckCredit(line, final);
         }
     }
 }

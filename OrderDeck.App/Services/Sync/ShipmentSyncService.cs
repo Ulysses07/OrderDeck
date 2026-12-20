@@ -78,6 +78,7 @@ public sealed class ShipmentSyncService
         // Mod On (§7.1): dosya sunucunun; gönderilecek bir şey yok, /since da yok — sıfır HTTP.
         if (_salesState?.GetMode() == 1)
         {
+            ResetBlockedWait();
             _tracker?.MarkPushOk(PushStatusName, DateTimeOffset.UtcNow);
             return default;
         }
@@ -85,6 +86,7 @@ public sealed class ShipmentSyncService
         var licenseId = await ResolveLicenseIdAsync(ct);
         if (licenseId is null)
         {
+            ResetBlockedWait();
             _log.LogDebug("Shipment sync skipped — no active license resolved");
             return default;
         }
@@ -106,12 +108,22 @@ public sealed class ShipmentSyncService
     // Açılış ve kapanışta satış turları arasında yalnız giden kuyruğu işle.
     internal async Task<int> PushPendingAsync(CancellationToken ct)
     {
-        if (_salesState?.GetMode() == 1 || await ResolveLicenseIdAsync(ct) is not { } license) return 0;
+        if (_salesState?.GetMode() == 1 || await ResolveLicenseIdAsync(ct) is not { } license)
+        {
+            ResetBlockedWait();
+            return 0;
+        }
         return await PushOutboxAsync(license, ct).ConfigureAwait(false);
     }
 
     private const int WaitMinutes = 5;
     private readonly Dictionary<string, long> _blockedSince = new();
+
+    // Gönderim kapalıyken aynı dosyanın kesintisiz beklediğini bilemeyiz.
+    private void ResetBlockedWait()
+    {
+        lock (_blockedSince) _blockedSince.Clear();
+    }
 
     // Çevrimdışıyken yapılan sevk, etiketin ne zaman beklemeye başladığını söylemez.
     // Zamanlayıcı ve açılış aynı dosyayı görebilir. Engel kalkınca süreyi sıfırla.

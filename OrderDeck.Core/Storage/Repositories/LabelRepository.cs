@@ -213,16 +213,9 @@ public sealed class LabelRepository
         // sayılsın, SyncedAt de düşüyor ki sunucu bu değişikliği GÖRSÜN — tek
         // outbox o. Yalnız StockSyncedAt düşerse satır bir daha push edilmez ve
         // sunucu yedeği ömür boyu "geçici" sanar (bkz. MarkCancelled).
-        // Yalnız yedeğin onayıyla yeniden kuyruğa giren iptal sunucuda zaten
-        // biliniyor. Stok damgasını kaldırırken onu 0.9.15'in işaretsiz,
-        // sevkten sonra yapılmış iptaliyle karıştırma.
-        _factory.Execute(write, """
-            UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL,
-                PendingActive = CASE WHEN StockSyncedAt IS NOT NULL AND CancelledAt IS NOT NULL
-                                     THEN 0 ELSE PendingActive END,
-                CancelShipmentId = CASE WHEN StockSyncedAt IS NOT NULL AND CancelledAt IS NOT NULL
-                                        THEN ShipmentId ELSE CancelShipmentId END,
-            """ + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
+        _factory.Execute(write,
+            "UPDATE Label SET IsTentativeBackup = 0, SyncedAt=NULL, StockSyncedAt=NULL, StockWaitLicenseId=NULL, "
+          + CaptureStockInReplica + ", Revision = Revision + 1 WHERE Id IN @ids AND IsTentativeBackup = 1",
             new { ids = labelIds.ToArray() });
     }
 
@@ -532,9 +525,10 @@ public sealed class LabelRepository
              ELSE l.CancelledAfterShipment IS 0 END
         """;
 
-    // 0.9.15'te son iptal kesin olarak sevkten sonraysa sevk anındaki etkin değerler
-    // önce gider. Yeni satırda bu adım ancak iptal edildiğinde zaten bekliyorsa gerekir.
-    private const string ActiveBeforeShipmentSql = """
+    // İşaretsiz kuyrukta stok onayı yedek değiştiği için de düşebilir.
+    // Her iki durumda satır sevki bekletir, ama sunucunun bildiği iptali
+    // yeniden gönderirken araya etkin bir satış eklenmez.
+    private const string PendingBeforeShipmentSql = """
         s.Status IS 'Shipped' AND s.SyncedAt IS NULL AND l.CancelledAt IS NOT NULL
         AND ((l.PendingActive IS 1 AND l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS 1)
              OR (l.PendingActive IS NULL AND l.StockSyncedAt IS NULL AND l.CancelledAt > s.ShippedAt))
@@ -544,7 +538,7 @@ public sealed class LabelRepository
     // tutarına girecek etkin değerler varsa onlar iptalden bağımsız olarak gider.
     internal const string PushEligibleSql = $"""
         l.CancelledAt IS NULL OR s.Status IS NOT 'Shipped' OR s.SyncedAt IS NOT NULL
-        OR ({CancelledBeforeShipmentSql}) OR ({ActiveBeforeShipmentSql})
+        OR ({CancelledBeforeShipmentSql}) OR ({PendingBeforeShipmentSql})
         OR (l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS NULL)
         OR EXISTS (SELECT 1 FROM Settings WHERE Key = 'push-attempt:' || l.Id)
         """;
@@ -566,7 +560,8 @@ public sealed class LabelRepository
                    l.CancelledAt IS NOT NULL AND l.CancelShipmentId = s.Id AND l.CancelledAfterShipment IS 1
                        AS CancelledAfterShipment,
                    l.PendingActive IS 1 AS PendingActive, l.CancelSubsecondTicks,
-                   ({ActiveBeforeShipmentSql}) AS ActiveBeforeShipment,
+                   ({PendingBeforeShipmentSql}) AND (l.PendingActive IS 1 OR l.ServerCancelledAt IS NOT l.CancelledAt)
+                       AS ActiveBeforeShipment,
                    (SELECT Value FROM Settings WHERE Key = 'push-attempt:' || l.Id) AS Attempt
             FROM Label l LEFT JOIN Shipment s ON s.Id = l.ShipmentId
             WHERE l.SyncedAt IS NULL AND ({PushEligibleSql})
@@ -639,7 +634,7 @@ public sealed class LabelRepository
     private const string MarkSyncedSql = """
         UPDATE Label SET
             SyncedAt = @syncedAt, PendingActive = NULL, CancelShipmentId = NULL, CancelledAfterShipment = NULL,
-            CancelSubsecondTicks = NULL,
+            ServerCancelledAt = CancelledAt,
             ServerVersion = CASE WHEN ServerVersion IS NULL OR ServerVersion < @ServerVersion
                                  THEN @ServerVersion ELSE ServerVersion END,
             StockSyncedAt = COALESCE(StockSyncedAt, @syncedAt),

@@ -66,7 +66,8 @@ public sealed record SalesFeedOrder(
     string? PrintBatchId,
     long? PrintSeq,
     long? PriceCorrectedAt,
-    decimal? PaidPrice);
+    decimal? PaidPrice,
+    long? CancelSubsecondTicks = null);
 
 /// <summary>Kargo dosyası: yerel aynanın alanları (§7.1). Yalnız mod On'da ve <c>disable</c> turunda uygulanır.</summary>
 /// <param name="CustomerId">Yalnız eklemede yazılır (yönlendirmeden çözülerek).</param>

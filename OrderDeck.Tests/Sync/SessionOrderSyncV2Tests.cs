@@ -372,9 +372,9 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         _server.Order(order)!.CancelSetAt.Should().NotBeNull();
     }
 
-    private async Task OtherCommandAsync(Guid? order, string kind, JsonElement payload)
+    private async Task OtherCommandAsync(Guid? order, string kind, JsonElement payload, bool live = false)
     {
-        _server.ReleaseSession(Guid.Parse(_sessionId));
+        if (!live) _server.ReleaseSession(Guid.Parse(_sessionId));
         _server.Mode = 1;
         _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
         _server.MinClientVersion = "0.9.16";
@@ -384,7 +384,12 @@ public sealed partial class SessionOrderSyncV2Tests : IDisposable
         var command = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
             Guid.NewGuid(), _server.OtherReplicaId, 2, 1, kind, payload,
             order is { } id ? [new(id, _server.Order(id)!.Version)] : []));
-        command.StatusCode.Should().Be(200);
+        if (live && order is not null)
+        {
+            command.StatusCode.Should().Be(409);
+            (command.Problem?.Code).Should().Be("session-live");
+        }
+        else command.StatusCode.Should().Be(200);
     }
 
     private void Duzelt(string id)

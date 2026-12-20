@@ -5,6 +5,7 @@ using OrderDeck.Core.Sales;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
 using OrderDeck.LicenseServer.Services.Returns;
+using OrderDeck.Licensing.Api.Models;
 using OrderDeck.Tests.TestHelpers;
 
 namespace OrderDeck.Tests.Sync;
@@ -12,7 +13,15 @@ namespace OrderDeck.Tests.Sync;
 public sealed partial class SessionOrderSyncV2Tests
 {
     private static decimal Credit(FakeSalesServer.OrderBody row) =>
-        ReturnPricing.EligibleAmount(new() { Price = row.Price, CancelledAt = row.CancelledAt });
+        ReturnPricing.EligibleAmount(new()
+        {
+            Price = row.Price,
+            PaidPrice = row.PaidPrice,
+            PriceCorrectedAt = row.PriceCorrectedAt,
+            CancelledAt = row.CancelledAt,
+            ShipmentId = row.ShipmentId,
+            IsTentativeBackup = row.IsTentativeBackup,
+        });
 
     private int ConflictCount(string id) =>
         Scalar<int>("SELECT COUNT(*) FROM SalesConflictLog WHERE LabelId=@id", new { id });
@@ -419,6 +428,79 @@ public sealed partial class SessionOrderSyncV2Tests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task KnownCancellation_RequeuedByBackfillOrTrigger_DoesNotInventUndo(bool backfill)
+    {
+        var (files, file, _) = await ActiveHeldAsync();
+        var id = AddLabel(100m);
+        var order = Guid.Parse(id);
+        Sql("UPDATE Label SET ShipmentId=@file, IsTentativeBackup=@tentative WHERE Id=@id",
+            new { id, file, tentative = !backfill });
+        await _svc.SyncOnceAsync();
+        _labels.UpdatePrice(id, 90m);
+        files.Update(files.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = _clock.Now });
+        await OtherCancellationAsync(order, "cancel");
+        _server.Mode = 0;
+        var cancelled = _server.Order(order)!.Row.CancelledAt!.Value;
+        cancelled.ToUnixTimeSeconds().Should().BeGreaterThan(_clock.Now);
+        await _svc.SyncOnceAsync();
+        Local(id).StockSyncedAt.Should().NotBeNull();
+        _labels.GetById(id)!.CancelledAt.Should().Be(cancelled.ToUnixTimeSeconds());
+
+        if (backfill)
+        {
+            // Yalnız yedek ayrıştı. Sunucunun bildiği iptalde değişiklik yok.
+            _server.MutateOrder(order, o => o with { IsTentativeBackup = true });
+            var repo = new SalesBackfillRepository(_db);
+            repo.WriteServerVersions([new(id, Local(id).Revision, _server.Order(order)!.Version)]).Should().Be(1);
+            repo.Requeue(id, [SalesPushUnits.Backup], _clock.Now).Should().Be(BackfillRequeueOutcome.Requeued);
+        }
+        else Sql("UPDATE Label SET IsTentativeBackup=0 WHERE Id=@id", new { id });
+
+        Local(id).StockSyncedAt.Should().BeNull();
+        files.GetUnsynced().Should().BeEmpty();
+        (await _svc.SyncOnceAsync()).OrdersPushed.Should().Be(1);
+        var sent = LastOrder();
+        sent.ReplayUndo.Should().BeFalse();
+        sent.UndoOperationId.Should().BeNull();
+        sent.CancelledAt.Should().Be(cancelled);
+        sent.IsTentativeBackup.Should().BeFalse();
+        _server.Order(order)!.Row.CancelledAt.Should().Be(cancelled);
+        files.GetUnsynced().Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(1, 9000000)]
+    [InlineData(0, 9000000)]
+    public async Task FeedReplacesCancellation_RepushUsesLatestFraction(int seconds, long ticks)
+    {
+        var (_, _, id) = await ActiveHeldAsync();
+        var order = Guid.Parse(id);
+        Duzelt(id);
+        await OtherCancellationAsync(order, "cancel");
+        _server.Mode = 0;
+        var at = DateTimeOffset.FromUnixTimeSeconds(_clock.Now);
+        _server.MutateOrder(order, o => o with { CancelledAt = at.AddTicks(4000000) });
+        await _svc.SyncOnceAsync();
+        Scalar<long>("SELECT CancelSubsecondTicks FROM Label WHERE Id=@id", new { id }).Should().Be(4000000);
+
+        var next = at.AddSeconds(seconds).AddTicks(ticks);
+        _server.MutateOrder(order, o => o with { CancelledAt = next });
+        var wire = JsonSerializer.SerializeToElement(_server.Order(order)!.ToItem()).Deserialize<SalesOrderItem>()!;
+        var feed = new SalesFeedRepository(_db);
+        var item = new SalesFeedItem(SalesFeedItemKind.Order, wire.ChangeSeq, null, SalesFeedMapper.ToCore(wire), null);
+        feed.ApplyItem(item, [], [], new(false, false), _clock.Now, _server.LicenseId)
+            .Status.Should().Be(SalesFeedApplyStatus.Applied);
+
+        _labels.MarkPrinted([id], _clock.Now + 10);
+        (await _svc.SyncOnceAsync()).OrdersPushed.Should().Be(1);
+        LastOrder().CancelledAt.Should().Be(next);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(next);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task PurgeDuringLostResponse_ScrubsStoredAndRetriedTextWhenEnabled(bool scrub)
     {
         var id = AddLabel(1000m, printedAt: 100);
@@ -470,6 +552,40 @@ public sealed partial class SessionOrderSyncV2Tests
         _clock.Now += 301;
         await sender.PushPendingAsync(default);
         log.Warnings.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Shipped_SkippedTour_DiscardsStaleWait(bool modeOn, bool timer)
+    {
+        var (files, file, id) = await ActiveHeldAsync();
+        Duzelt(id);
+        files.Update(files.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = _clock.Now });
+        var log = new CapturingLogger<ShipmentSyncService>();
+        var sender = ShipmentSender(files, log);
+        await sender.PushPendingAsync(default);
+        await _svc.SyncOnceAsync();
+        files.GetUnsynced().Should().ContainSingle();
+
+        if (modeOn) Sql("UPDATE SalesSyncState SET Mode=1 WHERE Id=1");
+        else _license.CurrentLicenseKey = null;
+        _clock.Now += 3600;
+        if (timer) await sender.SyncOnceAsync();
+        else await sender.PushPendingAsync(default);
+        _license.CurrentLicenseKey = _server.Lisans;
+        Sql("UPDATE SalesSyncState SET Mode=0 WHERE Id=1");
+
+        _labels.MarkPrinted([id], _clock.Now);
+        await sender.PushPendingAsync(default);
+        _clock.Now += 299;
+        await sender.PushPendingAsync(default);
+        log.Warnings.Should().BeEmpty();
+        _clock.Now += 1;
+        await sender.PushPendingAsync(default);
+        log.Warnings.Should().ContainSingle().Which.Message.Should().Contain(file);
     }
 
     [Fact]
