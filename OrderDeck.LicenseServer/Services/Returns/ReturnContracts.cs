@@ -28,7 +28,8 @@ public sealed record ReturnSearchRequest(string Query);
 /// Telefon, ödeme ve bakiye taşımaz.
 /// </summary>
 public sealed record ReturnCustomerDto(Guid CustomerId, string Name, string? Username,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Platform = null);
 
 /// <summary>
 /// Değişimde seçilebilecek hedef: aynı lisansta arşivlenmemiş aynı ürünün etkin, siparişinkinden farklı varyantı.
@@ -59,9 +60,11 @@ public sealed record ReturnOrderDto(
 /// <summary>
 /// İade ekranının seçenekleri (<c>GET /api/panel/returns/customers/{id}/orders</c>). <paramref name="Fee"/> lisansın
 /// düzenlenebilir dönüş ücreti (kargo ayarındaki ücret; ayar yoksa boş), <paramref name="SettingsVersion"/> o ayarın
-/// sürümü (satır yoksa 0); ikisi kayıtta geri gönderilir.
+/// sürümü (satır yoksa 0). <paramref name="CustomerId"/> bu lisansta bulunan, silinmemiş asıl müşterinin
+/// kimliğidir. Sipariş kalmasa da kayıp paket aynı müşteri üzerinden sorgulanabilir.
 /// </summary>
-public sealed record ReturnOptionsDto(decimal? Fee, int SettingsVersion, ReturnOrderDto[] Orders);
+public sealed record ReturnOptionsDto(decimal? Fee, int SettingsVersion, ReturnOrderDto[] Orders,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? CustomerId = null);
 
 /// <summary>
 /// Bekleyen değişim notunu elle kapatma (<c>POST /api/panel/returns/pending-exchanges/{id}/close</c>). Durum telde
@@ -84,7 +87,9 @@ public sealed record PendingExchangeDto(
     Guid ProductVariantId,
     string? Size,
     string? Color,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Platform = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>
 /// Açık notların bir sayfası, <c>(CreatedAt, Id)</c> artan sırada. Devamı varsa <paramref name="NextAt"/> ve

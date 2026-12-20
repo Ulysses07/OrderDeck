@@ -170,7 +170,7 @@ public sealed class ReturnQueries
         var listed = allowed
             .Where(o => !ReturnEligibility.RequiresBackupProduct(o) || backupParents.ContainsKey(o.Id))
             .ToList();
-        if (listed.Count == 0) return new ReturnOptionsDto(settings.Fee, settings.Version, []);
+        if (listed.Count == 0) return new ReturnOptionsDto(settings.Fee, settings.Version, [], canonical);
 
         // Doğrulanan yedeğin ürünü asılınkidir; liste bu bağı siparişe yazmaz.
         var links = listed.ToDictionary(o => o.Id, o => backupParents.TryGetValue(o.Id, out var parent)
@@ -187,7 +187,7 @@ public sealed class ReturnQueries
             .ThenBy(x => x.Order.Id)
             .Select(x => ToDto(x.Order, x.Shipment, links[x.Order.Id], catalog, payments[x.Order.Id]))
             .ToArray();
-        return new ReturnOptionsDto(settings.Fee, settings.Version, orders);
+        return new ReturnOptionsDto(settings.Fee, settings.Version, orders, canonical);
     }
 
     /// <summary>
@@ -242,21 +242,25 @@ public sealed class ReturnQueries
             .ToDictionaryAsync(o => o.Id, ct);
         var canonicalOf = await _resolver.CanonicalOfAsync(licenseId, rows.Select(r => r.WpfCustomerId), ct);
         var canonicalIds = canonicalOf.Values.Distinct().ToList();
-        var names = await _db.WpfCustomerProjections.AsNoTracking()
+        var customers = await _db.WpfCustomerProjections.AsNoTracking()
             .Where(p => p.LicenseId == licenseId && canonicalIds.Contains(p.Id))
             .Select(p => new { p.Id, p.Platform, p.FullName, p.DisplayName, p.Username, p.PurgedAt })
-            .ToDictionaryAsync(p => p.Id, p => p.PurgedAt is not null ? "Silinmiş müşteri"
-                : Filled(Customer(p.Id, p.Platform, p.Username, p.DisplayName, p.FullName).Name), ct);
+            .ToDictionaryAsync(p => p.Id, p => p.PurgedAt is not null
+                ? new ReturnCustomerDto(p.Id, "Silinmiş müşteri", null)
+                : Customer(p.Id, p.Platform, p.Username, p.DisplayName, p.FullName), ct);
 
         var items = rows
             .Select(r =>
             {
                 var customer = canonicalOf[r.WpfCustomerId];
                 var source = sources.GetValueOrDefault(r.SourceOrderId);
-                var name = names.GetValueOrDefault(customer)
-                    ?? Customer(customer, source?.Platform, source?.Username, source?.DisplayName, null).Name;
+                var person = customers.GetValueOrDefault(customer);
+                // Silinmiş kaydın etiketi doludur. Kaynak satışın eski kimliği bu durumda kullanılmaz.
+                if (person is null || string.IsNullOrWhiteSpace(person.Name))
+                    person = Customer(customer, source?.Platform, source?.Username, source?.DisplayName, null);
                 return new PendingExchangeDto(
-                    r.Id, customer, name, source?.Code ?? "", r.ProductVariantId, r.Size, r.Color, r.CreatedAt);
+                    r.Id, customer, person.Name, source?.Code ?? "", r.ProductVariantId, r.Size, r.Color, r.CreatedAt,
+                    person.Platform, person.Handle);
             })
             .ToArray();
         var last = rows[^1];
@@ -448,10 +452,10 @@ public sealed class ReturnQueries
             var full = Channel(fullName) ? null : Filled(fullName);
             var display = Channel(displayName) ? null : Filled(displayName);
             var handle = display ?? full ?? "YouTube …" + user!.Trim()[^4..];
-            return new ReturnCustomerDto(id, full ?? handle, user, handle);
+            return new ReturnCustomerDto(id, full ?? handle, user, handle, Filled(platform));
         }
 
-        return new ReturnCustomerDto(id, FirstFilled(fullName, displayName, user) ?? "", user);
+        return new ReturnCustomerDto(id, FirstFilled(fullName, displayName, user) ?? "", user, user, Filled(platform));
     }
 
     private static string? Filled(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;

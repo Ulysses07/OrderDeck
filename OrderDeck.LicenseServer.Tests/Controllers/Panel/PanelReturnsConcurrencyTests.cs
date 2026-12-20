@@ -159,6 +159,46 @@ public sealed class PanelReturnsConcurrencyTests(SqlServerContainerFixture sql) 
         (await ResultAsync(member, shared)).Should().BeEquivalentTo(foreignResult);
     }
 
+    [Fact]
+    public async Task Kopya_KayipYanit_BosListedenAyniPaket()
+    {
+        var s = await SeedAsync(SalesSyncMode.Off);
+        var copy = Guid.NewGuid();
+        await s.Kit.SeedProjectionAsync(copy, mergedInto: s.Customer);
+        var sold = await SaleAsync(s);
+        var client = s.Kit.Client;
+        async Task<JsonElement> Options(Guid id) =>
+            await client.GetFromJsonAsync<JsonElement>($"{ReturnsPath}/customers/{id}/orders");
+
+        var initial = await Options(copy);
+        var original = initial.GetProperty("customerId").GetGuid();
+        original.Should().Be(s.Customer);
+        initial.GetProperty("orders").EnumerateArray().Single().GetProperty("orderId").GetGuid().Should().Be(sold.Id);
+        var request = Request(s, Line(sold, "Refund")) with { CustomerId = original };
+        HttpStatusCode? first = null;
+        _factory.Saves.Arm(db => db.ChangeTracker.Entries<ReturnBatch>().Any(e => e.State == EntityState.Added),
+            async () =>
+            {
+                using var early = await client.GetAsync($"{ReturnsPath}/{request.BatchId}");
+                first = early.StatusCode;
+            });
+        // Yanıt gövdesi kayboldu. İlk sorgu kayıt kesinleşmeden, ikincisi aramadan dönüşte.
+        using (var response = await PostAsync(client, request))
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+        first.Should().Be(HttpStatusCode.NotFound);
+        var username = await s.Kit.ReadDbAsync(db => db.WpfCustomerProjections
+            .Where(p => p.Id == original).Select(p => p.Username).SingleAsync());
+        using var search = await client.PostAsJsonAsync($"{ReturnsPath}/search", new { query = username });
+        var found = (await search.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Single();
+        var empty = await Options(found.GetProperty("customerId").GetGuid());
+        empty.GetProperty("orders").GetArrayLength().Should().Be(0);
+        empty.GetProperty("customerId").GetGuid().Should().Be(original);
+        var result = await ResultAsync(client, request.BatchId);
+        result.BatchId.Should().Be(request.BatchId);
+        result.Totals.Credit.Should().Be(Price - Fee);
+        result.Message.Should().NotBeNullOrEmpty();
+    }
+
     /// <summary>
     /// Kayıt anında sabitlenen metin iki son karardan sonra da aynıdır: “Gönderildi” ve “İptal” notu kapatır, GET aynı
     /// metni, durumu, tutarları, özeti ve not kimliklerini verir. Kapatma ve tekrarı alacak, defter ya da mesaj yazmaz.

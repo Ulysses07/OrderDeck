@@ -71,7 +71,7 @@ public sealed class PendingExchangeRelationalTests(SqlServerContainerFixture sql
         person.Should().HaveCount(51);
         var codes = x.Concat(viaCopy).Concat(y).Concat(z).ToDictionary(n => n.Id, n => n.Code);
 
-        // Tel biçimi: yalnız sekiz alan; telefon, tutar ve kaynak satış kimliği yok. Sayfa 50, devamı ikili imleçle.
+        // Tel biçimi: telefon, tutar ve kaynak satış kimliği yok. Sayfa 50, devamı ikili imleçle.
         using (var resp = await w.Owner.GetAsync(ListPath))
         {
             var raw = await resp.Content.ReadAsStringAsync();
@@ -80,7 +80,14 @@ public sealed class PendingExchangeRelationalTests(SqlServerContainerFixture sql
             using var json = JsonDocument.Parse(raw);
             json.RootElement.EnumerateObject().Select(p => p.Name).Should().Equal("items", "nextAt", "nextId");
             json.RootElement.GetProperty("items").EnumerateArray().First().EnumerateObject().Select(p => p.Name)
-                .Should().Equal("id", "customerId", "name", "code", "productVariantId", "size", "color", "createdAt");
+                .Should().Equal("id", "customerId", "name", "code", "productVariantId", "size", "color", "createdAt",
+                    "platform", "handle");
+            foreach (var item in json.RootElement.GetProperty("items").EnumerateArray())
+            {
+                var customer = item.GetProperty("customerId").GetGuid() == w.X.Id ? w.X : w.Y;
+                item.GetProperty("platform").GetString().Should().Be(customer.Platform);
+                item.GetProperty("handle").GetString().Should().Be(customer.Username);
+            }
             raw.Should().NotContain(w.X.Phone!.TrimStart('+')).And.NotContain(w.Y.Phone!.TrimStart('+'));
             foreach (var note in person.Concat(y))
                 raw.Should().NotContain(note.SourceOrderId.ToString()).And.NotContain(note.SourceOrderId.ToString("N"));

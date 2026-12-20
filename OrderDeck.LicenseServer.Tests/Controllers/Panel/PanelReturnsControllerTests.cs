@@ -17,7 +17,7 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>
 /// G22: iade ekranının müşteri araması. Kapsam istekte çözülen tek lisanstır: sahipte ilk etkin lisans, elemanda
-/// doğrulanmış bağlı lisans. Yanıt yalnız asıl müşteri kaydının kimliğini, adını ve kullanıcı adını taşır. Bölüm kuralının
+/// doğrulanmış bağlı lisans. Yanıt yalnız asıl müşteri kimliğini ve gösterim alanlarını taşır. Bölüm kuralının
 /// gerçek SQL üzerindeki seçim matrisi <c>ReturnsAccessTests</c>'te.
 ///
 /// <para>G23: müşterinin iade edilebilir satırları. Liste ve kayıt aynı uygunluk kuralını (<c>ReturnEligibility</c>)
@@ -41,7 +41,7 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         Guid OrderId, int Version, string? Code, decimal Price, DateTimeOffset? ShippedAt, string? PhotoUrl, string? Size,
         string? Color, string? Barcode, bool Cancelled, decimal EligibleAmount, VariantOption[] Variants);
 
-    private sealed record ReturnOptions(decimal? Fee, int SettingsVersion, ReturnOrder[] Orders);
+    private sealed record ReturnOptions(decimal? Fee, int SettingsVersion, ReturnOrder[] Orders, Guid? CustomerId);
 
     [Fact]
     public async Task YalnizIade_AdVeTelefon_KendiLisansinda()
@@ -100,14 +100,16 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login.Token);
         await ExpectOnlyAsync(client, expected, national, $"Ad {tag}", $"u{tag}", $"eski{tag}", "0" + national, phone);
 
-        // Sonuç gövdesinde telefon, ödeme veya bakiye yok; yalnız üç alan.
+        // Sonuç gövdesinde telefon, ödeme veya bakiye yok.
         using (var resp = await PostSearchAsync(client, "0" + national))
         {
             var raw = await resp.Content.ReadAsStringAsync();
             raw.Should().NotContain(national);
             using var json = JsonDocument.Parse(raw);
-            json.RootElement.EnumerateArray().Single().EnumerateObject().Select(p => p.Name)
-                .Should().Equal("customerId", "name", "username");
+            var hit = json.RootElement.EnumerateArray().Single();
+            hit.EnumerateObject().Select(p => p.Name).Should().Equal("customerId", "name", "username", "handle", "platform");
+            hit.GetProperty("platform").GetString().Should().Be(canonical.Platform);
+            hit.GetProperty("handle").GetString().Should().Be(canonical.Username);
         }
 
         // En az iki karakter, en çok on eşleşme.
@@ -261,7 +263,8 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
             var raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
             using var json = JsonDocument.Parse(raw);
-            json.RootElement.EnumerateObject().Select(p => p.Name).Should().Equal("fee", "settingsVersion", "orders");
+            json.RootElement.EnumerateObject().Select(p => p.Name).Should().Equal("fee", "settingsVersion", "orders", "customerId");
+            json.RootElement.GetProperty("customerId").GetGuid().Should().Be(a.Id);
             var row = json.RootElement.GetProperty("orders").EnumerateArray()
                 .Single(o => o.GetProperty("orderId").GetGuid() == normal.Id);
             row.EnumerateObject().Select(p => p.Name).Should().Equal(
@@ -322,6 +325,46 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
     }
 
     [Fact]
+    public async Task Kopya_SatirKalmayincaDa_AsilKimlik()
+    {
+        var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var license = NewLicense(customerId, now.AddDays(-1), sectionsEnabled: false);
+        var original = Projection(license.Id, Guid.NewGuid().ToString("N"));
+        var copy = Projection(license.Id, original.Username, mergedInto: original.Id);
+        var shipment = NewShipment(license.Id, original, ShipmentStatus.Shipped, now);
+        var sale = Sale(license.Id, copy, shipment, now);
+        await ChangeAsync(db =>
+        {
+            db.Licenses.Add(license);
+            db.WpfCustomerProjections.AddRange(original, copy);
+            db.Shipments.Add(shipment);
+            db.Orders.Add(sale);
+        });
+
+        var listed = await OptionsAsync(owner, copy.Id);
+        listed.CustomerId.Should().Be(original.Id);
+        listed.Orders.Select(row => row.OrderId).Should().Equal(sale.Id);
+        await ChangeAsync(db =>
+        {
+            var batch = new ReturnBatch { LicenseId = license.Id, Id = Guid.NewGuid(), WpfCustomerId = original.Id, CreatedAt = now };
+            db.ReturnBatches.Add(batch);
+            var row = db.Orders.Single(o => o.Id == sale.Id);
+            row.ReturnBatchId = batch.Id;
+            row.ReturnedAs = ReturnKind.Refund;
+        });
+        foreach (var id in new[] { copy.Id, original.Id })
+        {
+            var empty = await OptionsAsync(owner, id);
+            empty.Orders.Should().BeEmpty();
+            empty.CustomerId.Should().Be(original.Id);
+        }
+        (await OptionsAsync(owner, Guid.NewGuid())).CustomerId.Should().BeNull();
+        await ChangeAsync(db => db.WpfCustomerProjections.Single(p => p.Id == original.Id).PurgedAt = now);
+        (await OptionsAsync(owner, copy.Id)).CustomerId.Should().BeNull();
+    }
+
+    [Fact]
     public async Task YouTube_GuncelHandleVeSilinenMusteri()
     {
         var (owner, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
@@ -353,11 +396,18 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         hit.GetProperty("name").GetString().Should().Be(display);
         hit.GetProperty("username").GetString().Should().Be(channel);
         hit.GetProperty("handle").GetString().Should().Be(display);
+        hit.GetProperty("platform").GetString().Should().Be(customer.Platform);
         const string path = "/api/panel/returns/pending-exchanges";
-        async Task<string?> NoteName() =>
-            (await owner.GetFromJsonAsync<JsonElement>(path)).GetProperty("items")[0].GetProperty("name").GetString();
+        async Task<JsonElement> Note() => (await owner.GetFromJsonAsync<JsonElement>(path)).GetProperty("items")[0];
+        async Task<string?> NoteName() => (await Note()).GetProperty("name").GetString();
 
         (await NoteName()).Should().Be(display);
+        var fullName = Guid.NewGuid().ToString("N")[..12];
+        await ChangeAsync(db => db.WpfCustomerProjections.Single(p => p.Id == customer.Id).FullName = fullName);
+        var named = await Note();
+        named.GetProperty("name").GetString().Should().Be(fullName);
+        named.GetProperty("handle").GetString().Should().Be(display);
+        named.GetProperty("platform").GetString().Should().Be(customer.Platform);
         await ChangeAsync(db =>
         {
             var row = db.WpfCustomerProjections.Single(p => p.Id == customer.Id);
@@ -373,8 +423,27 @@ public sealed class PanelReturnsControllerTests : IClassFixture<OperatorPanelApi
         (await NoteName()).Should().Be("YouTube …" + channel[^4..]);
         (await OptionsAsync(owner, customer.Id)).Orders.Should().ContainSingle();
 
+        await ChangeAsync(db =>
+        {
+            var row = db.WpfCustomerProjections.Single(p => p.Id == customer.Id);
+            row.Platform = "instagram";
+            row.DisplayName = row.FullName = null;
+        });
+        using var other = await PostSearchAsync(owner, channel);
+        var account = (await other.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Single();
+        foreach (var shown in new[] { account, await Note() })
+        {
+            shown.GetProperty("platform").GetString().Should().Be("instagram");
+            shown.GetProperty("name").GetString().Should().Be(channel);
+            shown.GetProperty("handle").GetString().Should().Be(channel);
+        }
+
         await ChangeAsync(db => db.WpfCustomerProjections.Single(p => p.Id == customer.Id).PurgedAt = now);
         (await NoteName()).Should().Be("Silinmiş müşteri");
+        var anonymous = await Note();
+        anonymous.TryGetProperty("handle", out _).Should().BeFalse();
+        anonymous.TryGetProperty("platform", out _).Should().BeFalse();
+        anonymous.GetRawText().Should().NotContain(channel);
         (await OptionsAsync(owner, customer.Id)).Orders.Should().BeEmpty();
         using var closed = await owner.PostAsJsonAsync($"{path}/{note.Id}/close", new { status = "Cancelled" });
         closed.StatusCode.Should().Be(HttpStatusCode.NoContent);
