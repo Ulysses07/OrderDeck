@@ -541,29 +541,26 @@ public sealed class LabelRepository
         // Sevk onaylanana kadar son iptal bekler. Aynı dosyada sevkten önce
         // geri alma da bekliyorsa yalnız gönderilen kopyada etiketi etkin göster.
         return conn.Query<PushRow>(
-                @"SELECT Id, SessionId, CustomerId, Platform, Username, DisplayName, MessageText, Code,
-                         Price, AddedAt, PrintedAt, CancelledAt, CancelReason, IsShippingFee, IsBackupPromoted,
-                         IsTentativeBackup, ProductId, ProductVariantId, ParentLabelId, ShipmentId,
-                         PrintBatchId, PrintSeq, PriceCorrectedAt, PaidPrice, ServerVersion, Revision,
-                         l.CancelledAt IS NOT NULL AND EXISTS (
-                             SELECT 1 FROM Shipment s WHERE s.Id = l.ShipmentId
-                               AND (" + CancelledBeforeShipmentSql + @")) AS CancelledBeforeShipment,
-                         l.CancelledAt IS NOT NULL AND EXISTS (
-                             SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
-                               AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment,
-                         undo.Value IS NOT NULL AS PendingUndo
-                  FROM Label l
-                  LEFT JOIN Settings undo ON undo.Key = 'cancel-undo:' || l.Id AND undo.Value = l.ShipmentId
-                      AND EXISTS (SELECT 1 FROM Shipment s WHERE s.Id = l.ShipmentId
-                                  AND s.Status = 'Shipped' AND s.SyncedAt IS NULL)
-                  WHERE SyncedAt IS NULL
-                    AND (undo.Value IS NOT NULL OR NOT EXISTS (
-                        SELECT 1 FROM Shipment s
-                        WHERE l.CancelledAt IS NOT NULL AND s.Id = l.ShipmentId
-                          AND s.Status = 'Shipped' AND s.SyncedAt IS NULL
-                          AND NOT (" + CancelledBeforeShipmentSql + @")))
-                  ORDER BY AddedAt
-                  LIMIT @limit",
+                $"""
+                WITH queue AS (
+                    SELECT l.Id, l.SessionId, l.CustomerId, l.Platform, l.Username, l.DisplayName, l.MessageText, l.Code,
+                           l.Price, l.AddedAt, l.PrintedAt, l.CancelledAt, l.CancelReason, l.IsShippingFee, l.IsBackupPromoted,
+                           l.IsTentativeBackup, l.ProductId, l.ProductVariantId, l.ParentLabelId, l.ShipmentId,
+                           l.PrintBatchId, l.PrintSeq, l.PriceCorrectedAt, l.PaidPrice, l.ServerVersion, l.Revision,
+                           l.CancelledAt IS NOT NULL AND ({CancelledBeforeShipmentSql}) AS CancelledBeforeShipment,
+                           l.CancelledAt IS NOT NULL AND EXISTS (
+                               SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
+                                 AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment,
+                           l.CancelledAt IS NOT NULL AND s.Status IS 'Shipped' AND s.SyncedAt IS NULL AS WaitingForShipment,
+                           ({PendingUndoSql}) AS PendingUndo
+                    FROM Label l LEFT JOIN Shipment s ON s.Id = l.ShipmentId
+                    WHERE l.SyncedAt IS NULL
+                )
+                SELECT * FROM queue
+                WHERE NOT WaitingForShipment OR CancelledBeforeShipment OR PendingUndo
+                ORDER BY AddedAt
+                LIMIT @limit
+                """,
                 new { limit })
             .Select(r => new LabelPushRow(
                 r.Id, r.SessionId, r.CustomerId, r.Platform, r.Username, r.DisplayName, r.MessageText, r.Code,
@@ -633,10 +630,28 @@ public sealed class LabelRepository
         END
         """;
 
+    internal const string UnmarkedCancellationSql = """
+        NOT EXISTS (SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
+                    AND Value IN (s.Id || ':before', s.Id || ':after'))
+        """;
+
+    // 0.9.15 geri almayı saklamaz. İşaretsiz son iptal kesin olarak sevkten sonraysa
+    // etiket sevk anında etkindi. İki kuyruk da aynı dosya için bu onayı bekler.
+    internal const string PendingUndoSql = $"""
+        CASE (SELECT Value FROM Settings WHERE Key = 'cancel-undo:' || l.Id)
+            WHEN s.Id THEN 1
+            WHEN s.Id || ':ack' THEN 0
+            ELSE l.StockSyncedAt IS NULL AND l.CancelledAt > s.ShippedAt AND {UnmarkedCancellationSql}
+        END
+        """;
+
+    // İşareti silmek eski kuyrukta aynı geri almayı tekrar üretirdi. Ara onay
+    // revizyona bağlıdır. Son iptal onaylanınca iki işaret de temizlenir.
     internal static void AcknowledgeUndo(IDbConnection conn, IDbTransaction tx, string id, long revision) =>
         conn.Execute("""
-            DELETE FROM Settings WHERE Key = 'cancel-undo:' || @id
-                AND EXISTS (SELECT 1 FROM Label WHERE Id = @id AND Revision = @revision)
+            INSERT OR REPLACE INTO Settings (Key, Value)
+            SELECT 'cancel-undo:' || Id, ShipmentId || ':ack' FROM Label
+            WHERE Id = @id AND Revision = @revision AND ShipmentId IS NOT NULL
             """, new { id, revision }, tx);
 
     internal static void ClearAcknowledgedCancellationOrder(IDbConnection conn, IDbTransaction tx, string[] ids) =>
@@ -1233,7 +1248,8 @@ public sealed class LabelRepository
         public long CancelledBeforeShipment { get; init; }
         public long CancelledAfterShipment { get; init; }
         public long PendingUndo { get; init; }
-        public bool ReplayUndo => PendingUndo != 0 && CancelledAfterShipment != 0;
+        public long WaitingForShipment { get; init; }
+        public bool ReplayUndo => WaitingForShipment != 0 && PendingUndo != 0 && CancelledBeforeShipment == 0;
     }
 
     private sealed class PrintedRow : Row
@@ -1370,7 +1386,7 @@ public sealed record LabelPushRow(
 /// <param name="ServerShipmentKnown">Yanıt sunucudaki kargo bağını taşıyor (v2 <c>applied</c>).</param>
 /// <param name="ServerShipmentId">Sunucudaki kargo bağı ("N" biçiminde; bağ yoksa boş). Yalnız mod On'da yazılır
 /// (K4, §5.2).</param>
-/// <param name="ReplayUndo">Ara onay yalnız geri alma işaretini kaldırır.</param>
+/// <param name="ReplayUndo">Ara onay yalnız geri alma adımını tamamlar.</param>
 public readonly record struct LabelPushAck(
     string Id, long Revision, int? ServerVersion, bool ServerShipmentKnown = false, string? ServerShipmentId = null,
     bool ReplayUndo = false);

@@ -62,7 +62,8 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         decimal CumulativeAmount,
         DateTimeOffset CreatedAt,
         DateTimeOffset? HeldAt,
-        DateTimeOffset? ShippedAt);
+        DateTimeOffset? ShippedAt,
+        Guid[]? UnorderedCancellationIds = null);
 
     /// <param name="ReplicaId">v2 zarfı (spec 2026-10-13 §4.0); <see cref="ISalesEnvelopeFields"/>.</param>
     public sealed record SyncRequest(
@@ -382,6 +383,7 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
         string CanonicalHex(string hex) => canonicalHex.GetValueOrDefault(hex, hex);
 
         var decisions = new List<WindowDecision>();
+        var unordered = new HashSet<(Guid Shipment, Guid Order)>();
         var statusChangedCustomers = new List<string>();
         var ignoredShipped = 0;
         var ignoredCommanded = 0;
@@ -409,6 +411,8 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
                 if (status != current.Status && !string.IsNullOrWhiteSpace(customerHex))
                     statusChangedCustomers.Add(customerHex);
                 decisions.Add(new WindowDecision(current, status, item.HeldAt, item.ShippedAt, Inserted: false));
+                if (status == ShipmentStatus.Shipped && item.UnorderedCancellationIds is { } pending)
+                    foreach (var id in pending) unordered.Add((item.Id, id));
             }
             else
             {
@@ -453,8 +457,14 @@ public sealed class LicensesShipmentsSyncController : ControllerBase
             var linked = await _db.Orders
                 .Where(o => o.LicenseId == licenseId && o.ShipmentId != null && shippingIds.Contains(o.ShipmentId.Value))
                 .ToListAsync(ct);
+            // Eski kuyrukta iptal ve sevkin sırası belirsizse önceki iptal, ürünün
+            // kolide olmadığını kanıtlamaz. Bu bilgi tek başına stok kararını değiştirmez.
+            // Başka kopyanın veya sunucu komutunun iptaline uygulanmaz.
+            bool UnorderedCancellation(Order o) =>
+                o.ShipmentId is { } file && unordered.Contains((file, o.Id))
+                && o.CancelSetAt is null && (o.OriginReplicaId is null || o.OriginReplicaId == caller);
             unlinked = ShipmentShipping.UnlinkCancelled(
-                linked.Where(o => !arrivedLinked.Contains(o.Id)), shipping, now);
+                linked.Where(o => !arrivedLinked.Contains(o.Id) && !UnorderedCancellation(o)), shipping, now);
         }
         foreach (var order in unlinked.Concat(resolved).DistinctBy(o => o.Id))
         {

@@ -1294,6 +1294,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         foreach (var shipping in decisions.Where(d => d.Item.Status == "shipped" && _shipments[d.Id].AmountDerivedAt is not null))
             foreach (var order in _orders.Values
                          .Where(o => o.LicenseId == licenseId && o.Row.ShipmentId == shipping.Id && o.Row.CancelledAt is not null)
+                         .Where(o => shipping.Inserted || shipping.Item.UnorderedCancellationIds?.Contains(o.Row.Id) != true
+                             || o.CancelSetAt is not null || (o.OriginReplicaId is { } source && source != caller))
                          .OrderBy(o => o.Row.Id).ToList())
                 PutOrder(licenseId, order with
                 {
@@ -4200,7 +4202,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     /// <summary><c>LicensesShipmentsSyncController.SyncShipmentItem</c>.</summary>
     internal sealed record ShipmentBody(
         Guid Id, string CustomerId, string Status, decimal CumulativeAmount, DateTimeOffset CreatedAt,
-        DateTimeOffset? HeldAt, DateTimeOffset? ShippedAt);
+        DateTimeOffset? HeldAt, DateTimeOffset? ShippedAt, Guid[]? UnorderedCancellationIds = null);
 
     internal sealed record ServerShipment(ShipmentBody Row, int Version, Guid? OriginReplicaId, DateTimeOffset UpdatedAt)
     {

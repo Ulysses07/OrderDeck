@@ -131,6 +131,9 @@ public sealed class ShipmentSyncService
             return 0;
         }
 
+        var unordered = envelope.IsV2
+            ? _shipments.GetUnorderedCancellations(batch.Where(s => s.Status == ShipmentStatus.Shipped).Select(s => s.Id))
+            : null;
         var items = batch.Select(s => new SyncShipmentItem(
             Id: Guid.Parse(s.Id),
             CustomerId: s.CustomerId,
@@ -138,7 +141,8 @@ public sealed class ShipmentSyncService
             CumulativeAmount: s.CumulativeAmount,
             CreatedAt: DateTimeOffset.FromUnixTimeSeconds(s.CreatedAt),
             HeldAt: s.HeldAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.HeldAt.Value) : null,
-            ShippedAt: s.ShippedAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.ShippedAt.Value) : null
+            ShippedAt: s.ShippedAt.HasValue ? DateTimeOffset.FromUnixTimeSeconds(s.ShippedAt.Value) : null,
+            UnorderedCancellationIds: unordered?.GetValueOrDefault(s.Id)
         )).ToList();
 
         List<SalesShipmentItem> response;

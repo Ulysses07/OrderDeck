@@ -33,11 +33,16 @@ public sealed class OrderSyncShipmentRuleTests : IClassFixture<OrderReturnsConfi
 
     public OrderSyncShipmentRuleTests(OrderReturnsConfiguredApiFactory factory) => _factory = factory;
 
+    [Fact]
+    public Task ModOnAcilisi_EskiKuyruk_SirasiBelirsizIptalinBagiVeKarariKorunur() =>
+        StockCancellationRelationalTests.BelirsizIptalAsync(_factory);
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
-        StockCancellationRelationalTests.AcilistaYenidenIptalAsync(_factory, sameSecond);
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond, bool legacy) =>
+        StockCancellationRelationalTests.AcilistaYenidenIptalAsync(_factory, sameSecond, legacy);
 
     [Theory]
     [InlineData(false)]

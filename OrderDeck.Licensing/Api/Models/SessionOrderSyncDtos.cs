@@ -54,6 +54,7 @@ public sealed record SyncedSessionDto(
 /// değer gönderilir.</param>
 /// <param name="CancelledBeforeShipment">Etiket bu dosya henüz sevk edilmeden iptal edildiyse gönderilir.</param>
 /// <param name="CancelledAfterShipment">Aynı saniyedeki yeniden iptali ayıran açık sevk sonrası işareti.</param>
+/// <param name="ReplayUndo">Sevk öncesi geri almanın ara gönderimi. Yeni satış bildirimi ve sipariş etiketi üretmez.</param>
 public sealed record SyncOrderItem(
     System.Guid Id,
     System.Guid? SessionId,
@@ -81,7 +82,8 @@ public sealed record SyncOrderItem(
     decimal? PaidPrice = null,
     System.Guid? ShipmentId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledAfterShipment = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledAfterShipment = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReplayUndo = false);
 
 /// <param name="CatalogAware">
 /// Bu istemcinin <c>SyncOrderItem.ProductId</c>/<c>ProductVariantId</c>

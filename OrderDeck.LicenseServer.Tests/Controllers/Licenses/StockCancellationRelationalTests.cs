@@ -51,16 +51,59 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
 
     public Task DisposeAsync() => _factory.DisposeAsync().AsTask();
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond) =>
-        AcilistaYenidenIptalAsync(_factory, sameSecond);
+    [Fact]
+    public Task ModOnAcilisi_EskiKuyruk_SirasiBelirsizIptalinBagiVeKarariKorunur() =>
+        BelirsizIptalAsync(_factory);
 
-    internal static async Task AcilistaYenidenIptalAsync(ApiFactory factory, bool sameSecond)
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public Task ModOnAcilisi_MevcutHeld_GeriAlSevkEtYenidenIptal(bool sameSecond, bool legacy) =>
+        AcilistaYenidenIptalAsync(_factory, sameSecond, legacy);
+
+    internal static async Task BelirsizIptalAsync(ApiFactory factory)
+    {
+        var kit = await Kit.CreateAsync(factory, SalesSyncMode.On);
+        await EnableAsync(kit);
+        var replica = kit.ReplicaId;
+        await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddDays(-2));
+        var product = await SeedStockAsync(kit, 5);
+        var sale = Sold(product);
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, sale.Price,
+            derived: true, createdAt: SoldAt);
+        sale = sale with { ShipmentId = file.Id };
+        var other = sale with { Id = Guid.NewGuid() };
+        await PushV2Async(kit, replica, sale, other);
+        var uncertain = sale with { CancelledAt = CancelledAt, CancelReason = "customer" };
+        var before = other with { CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = true };
+        await PushV2Async(kit, replica, uncertain, before);
+        for (var round = 0; round < 2; round++)
+        {
+            using var response = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+            {
+                shipments = new[] { new { file.Id, sale.CustomerId, status = "shipped", cumulativeAmount = 0m,
+                    createdAt = SoldAt, heldAt = SoldAt, shippedAt = CancelledAt, unorderedCancellationIds = new[] { sale.Id } } },
+                replicaId = replica, protocol = 2, seenMode = 0,
+            });
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        }
+        (await kit.OrderAsync(other.Id)).ShipmentId.Should().BeNull("sevk öncesi iptal kesin");
+        var saved = await kit.OrderAsync(sale.Id);
+        saved.ShipmentId.Should().Be(file.Id);
+        saved.ShipmentSetAt.Should().BeNull();
+        await PushV2Async(kit, replica, uncertain);
+        (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment,
+            "aynı iptalin tekrarı yeni iptali kanıtlamaz");
+        (await kit.ShipmentAsync(file.Id)).CumulativeAmount.Should().Be(0m);
+        (await BalanceAsync(kit, product)).Should().Be(5);
+        (await kit.MovementsAsync(sale.Id)).Should().HaveCount(2);
+    }
+
+    internal static async Task AcilistaYenidenIptalAsync(ApiFactory factory, bool sameSecond, bool legacy)
     {
         var kit = await Kit.CreateAsync(factory, SalesSyncMode.Off);
-        await EnableAsync(kit);
+        if (!legacy) await EnableAsync(kit);
         var replica = kit.ReplicaId;
         await kit.SeedReplicaAsync(replica, DateTimeOffset.UtcNow.AddDays(-2));
         var product = await SeedStockAsync(kit, 5);
@@ -70,9 +113,11 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         sale = sale with { ShipmentId = file.Id };
         await PushV2Async(kit, replica, sale);
         (await BalanceAsync(kit, product)).Should().Be(4);
-        var first = sale with { CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = true };
+        var first = sale with { CancelledAt = CancelledAt, CancelReason = "customer", CancelledBeforeShipment = !legacy };
         await PushV2Async(kit, replica, first);
-        (await kit.OrderAsync(sale.Id)).StockCancellation.Should().Be(StockCancellation.BeforeShipment);
+        var initial = await kit.OrderAsync(sale.Id);
+        if (legacy) initial.StockCancellation.Should().BeNull("0.9.15 ilk iptali stok kuralı açılmadan gönderdi");
+        else initial.StockCancellation.Should().Be(StockCancellation.BeforeShipment);
         (await BalanceAsync(kit, product)).Should().Be(5);
 
         // Kopya çevrimdışıyken mod açıldı ve mevcut Held dosyasının tutarı bağlardan türetildi.
@@ -81,6 +126,7 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
             var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
             license.SalesSyncMode = SalesSyncMode.On;
             license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+            if (legacy) license.StockCancellationEnabledAt = license.SalesSyncModeChangedAt;
             var held = await db.Shipments.SingleAsync(s => s.Id == file.Id);
             held.AmountDerivedAt = license.SalesSyncModeChangedAt;
             held.CumulativeAmount = 0m;
@@ -88,7 +134,7 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
 
         // Masaüstünün üç gönderimini de yanıt kaybında olduğu gibi tekrarla.
         var shippedAt = sameSecond ? CancelledAt : CancelledAt.AddSeconds(1);
-        var undo = sale with { BaseVersion = (await kit.OrderAsync(sale.Id)).SyncVersion };
+        var undo = sale with { BaseVersion = initial.SyncVersion, ReplayUndo = true };
         await PushV2Async(kit, replica, undo);
         await PushV2Async(kit, replica, undo);
         var active = await kit.OrderAsync(sale.Id);
@@ -111,7 +157,7 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         shipped.CumulativeAmount.Should().Be(sale.Price);
         var last = sale with
         {
-            BaseVersion = active.SyncVersion, CancelledAfterShipment = true, CancelReason = "customer",
+            BaseVersion = active.SyncVersion, CancelledAfterShipment = !legacy, CancelReason = "customer",
             CancelledAt = sameSecond ? shippedAt : shippedAt.AddSeconds(1),
         };
         await PushV2Async(kit, replica, last);

@@ -402,7 +402,8 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
         bool CancelledBeforeShipment = false,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-        bool CancelledAfterShipment = false);
+        bool CancelledAfterShipment = false,
+        bool ReplayUndo = false);
 
     internal sealed record V2Result(
         Guid Id,

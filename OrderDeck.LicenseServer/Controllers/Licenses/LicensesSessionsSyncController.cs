@@ -438,7 +438,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         decimal? PaidPrice = null,
         Guid? ShipmentId = null,
         bool CancelledBeforeShipment = false,
-        bool CancelledAfterShipment = false)
+        bool CancelledAfterShipment = false,
+        bool ReplayUndo = false)
     {
         /// <summary>Öğenin birim kuralına giren değerleri. Bütün alanlar taşınır; v1'in taşımadığı alanları (düzeltme
         /// damgası, ödenen fiyat, baskı grubu, kargo bağı, ebeveyn) birim kuralı <see cref="OrderPushFormat.V1"/>'de
@@ -883,10 +884,10 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 rows.Add(order);
                 if (!order.IsBackupPromoted) inserted.Add(order);
                 else if (v2) backupCandidates.Add(order);
-                // Sadece basılmış (printed), iptal değil, kargo ücreti değil,
-                // backup değil order'ları gerçek satış olarak say. Chat akışı
-                // üst limit basma operasyonu — sayım yeterli, push'ı spam'lemez.
-                if (item.PrintedAt is not null
+                // Ara geri alma ilk kaydı oluşturabilir. Son iptal sevk onayını
+                // beklediği için bu satır yeni satış bildirimi ve etiketi üretmez.
+                if (!item.ReplayUndo
+                    && item.PrintedAt is not null
                     && item.CancelledAt is null
                     && !item.IsShippingFee
                     && !item.IsTentativeBackup)
@@ -1003,10 +1004,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
                 "orders/sync: başka kopyanın canlı yayınına {Count} ekleme reddedildi (license={LicenseId})",
                 rejectedInserts.Count, licenseId);
 
-        // Etiket olayı, push bildiriminin kullandığı listeyi paylaşıyor:
-        // "yeni + basılmış + iptal değil + kargo ücreti değil + geçici yedek
-        // değil". İkinci bir gerçek-satış tanımı yazmıyoruz ki ikisi zamanla
-        // ayrışmasın.
+        // Sipariş etiketi ve bildirimler aynı yeni satış listesini kullanır.
         await _labels.TryApplyAndSaveByWpfCustomersAsync(
             licenseId,
             WaLabelEvent.OrderReceived,

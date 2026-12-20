@@ -642,7 +642,8 @@ public sealed class SessionOrderSyncService
         PaidPrice: l.PaidPrice,
         ShipmentId: ParseGuid(l.ShipmentId),
         CancelledBeforeShipment: l.CancelledBeforeShipment,
-        CancelledAfterShipment: l.CancelledAfterShipment);
+        CancelledAfterShipment: l.CancelledAfterShipment,
+        ReplayUndo: l.ReplayUndo);
 
     private static System.Guid? ParseGuid(string? value) => System.Guid.TryParse(value, out var g) ? g : null;
 

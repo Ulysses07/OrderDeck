@@ -161,7 +161,7 @@ public sealed class ShipmentRepository
                 AND (s.Status <> 'Shipped' OR NOT EXISTS (
                     SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
                       AND ((l.CancelledAt IS NOT NULL AND (" + LabelRepository.CancelledBeforeShipmentSql + @"))
-                           OR EXISTS (SELECT 1 FROM Settings WHERE Key = 'cancel-undo:' || l.Id AND Value = s.Id))))
+                           OR (" + LabelRepository.PendingUndoSql + @"))))
                 AND (@beforeCancellation = 0 OR (s.Status = 'Shipped' AND EXISTS (
                     SELECT 1 FROM Label l WHERE l.ShipmentId = s.Id AND l.SyncedAt IS NULL
                       AND l.CancelledAt IS NOT NULL)))
@@ -169,6 +169,24 @@ public sealed class ShipmentRepository
               LIMIT @limit",
             new { limit, beforeCancellation }).ToList();
         return rows.Select(Map).ToList();
+    }
+
+    /// <summary>0.9.15 kuyruğunda sevkle aynı saniyeye düşen veya sevk saati eksik olan iptaller.
+    /// Sıra bilinmediğinden açılışta eski sunucu iptaline dayanarak bağ çözülmemeli.</summary>
+    public IReadOnlyDictionary<string, System.Guid[]> GetUnorderedCancellations(IEnumerable<string> shipmentIds)
+    {
+        var ids = shipmentIds.ToArray();
+        if (ids.Length == 0) return new Dictionary<string, System.Guid[]>();
+        using var conn = _factory.Open();
+        return conn.Query<(string ShipmentId, string Id)>($"""
+            SELECT s.Id, l.Id FROM Shipment s JOIN Label l ON l.ShipmentId = s.Id
+            WHERE s.Id IN @ids AND s.Status = 'Shipped' AND s.SyncedAt IS NULL
+              AND l.SyncedAt IS NULL AND l.StockSyncedAt IS NULL AND l.CancelledAt IS NOT NULL
+              AND (s.ShippedAt IS NULL OR l.CancelledAt = s.ShippedAt)
+              AND {LabelRepository.UnmarkedCancellationSql}
+            """, new { ids })
+            .GroupBy(x => x.ShipmentId)
+            .ToDictionary(g => g.Key, g => g.Select(x => System.Guid.Parse(x.Id)).ToArray());
     }
 
     /// <summary>Push başarılı sonrası SyncedAt'i set eder. UpdatedAt local'de

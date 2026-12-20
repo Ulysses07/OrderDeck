@@ -6,6 +6,7 @@ using Dapper;
 using OrderDeck.Core.Catalog;
 using OrderDeck.Core.Storage;
 using OrderDeck.Core.Storage.Repositories;
+using OrderDeck.Shared.Sales;
 
 namespace OrderDeck.Core.Sales;
 
@@ -109,9 +110,9 @@ public sealed record LabelPushApplyResult(
 /// sunucuyla ayrışık kalmaz (§15-26).
 ///
 /// <para><b>Ne yazılır.</b> <c>ignored</c>: yalnız yok sayılan birimler (<c>ignoredUnits</c>) <c>current</c>'tan —
-/// öbür birimleri sunucu push'tan aldı, yerel değer zaten doğrudur. <c>rejected</c>: bütün birimler
-/// <c>current</c>'tan ("zorla": <c>ignoredUnits</c>'te listelenmeyen birim de; reddedilen push'un hiçbir değeri
-/// sunucuda değildir). Oluşum alanları ve CustomerId hiç yazılmaz (DM4; <see cref="LabelServerState"/>'te yoklar).
+/// öbür birimleri sunucu push'tan aldı. <c>rejected</c> yanıtında bütün birimler <c>current</c>'tan alınır.
+/// Ara geri almada K6 yalnız fiyatı reddettiyse henüz gönderilmemiş son iptal ve stok onayı bekler.
+/// Oluşum alanları ve CustomerId hiç yazılmaz (DM4; <see cref="LabelServerState"/>'te yoklar).
 /// Kargo bağı GUID olarak karşılaştırılır: aynı dosyanın başka yazımı bağ değişikliği sayılmaz.</para>
 ///
 /// <para><b>Aynı işlemde</b> (kilit sırası U17: tek bağlantı, kapsamın işlemi):</para>
@@ -194,6 +195,12 @@ public sealed class SalesPushApply
         var write = verdict.Kind == LabelPushVerdictKind.Rejected
             ? SalesPushUnits.All.ToHashSet(StringComparer.Ordinal)
             : verdict.IgnoredUnits.ToHashSet(StringComparer.Ordinal);
+        // K6 satırı reddedilmiş bildirir ama yalnız fiyatı kilitler. İptalin de yok
+        // sayıldığını birim listesi söyler. İade ve devirde sunucunun kararı korunur.
+        var undoAccepted = verdict.ReplayUndo
+            && (verdict.Kind == LabelPushVerdictKind.Ignored || verdict.Reason == OrderUnitMerge.ReasonShipmentShipped)
+            && !verdict.IgnoredUnits.Contains(SalesPushUnits.Cancel, StringComparer.Ordinal);
+        if (undoAccepted) write.Remove(SalesPushUnits.Cancel);
         var before = Units.Of(row);
         var after = before.Take(current, write);
         var changed = before.ChangedUnits(after);
@@ -201,9 +208,6 @@ public sealed class SalesPushApply
                            && before.PrintedAt is not null
                            && current.PrintedAt is null;
 
-        // Başka bir birim yok sayılsa bile geri alma kabul edilmiş olabilir.
-        // İptal birimi reddedildiyse her zamanki gibi sunucunun kararı geçerlidir.
-        var undoAccepted = verdict.ReplayUndo && !write.Contains(SalesPushUnits.Cancel);
         var stock = row.Confirm(now, licenseId, after.CancelledAt, after.IsTentativeBackup);
         var stockChanged = WriteStock(conn, tx, verdict.LabelId, () =>
             WriteLabel(conn, tx, verdict.LabelId, verdict.Revision, after, changed, now, stock, current.Version, undoAccepted));
