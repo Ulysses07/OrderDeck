@@ -507,6 +507,14 @@ public sealed class SessionOrderSyncService
             string? serverShipment = null;
             if (byId.TryGetValue(items[i].Id, out var r) && !r.IsLegacy)
             {
+                if (r.UndoReceiptOnly && batch[i].UndoOperationId is not null && !batch[i].ReplayUndo)
+                {
+                    // Yanıt kaybından sonra aynı geri almayla başka bir düzenleme de gelebilir.
+                    // Yalnız geri almayı kuyruktan düşür. Güncel satır sonraki turda kendi onayını alır.
+                    acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, r.CancelAccepted == true ? r.Version : null,
+                        ReplayUndo: true, CancelAccepted: r.CancelAccepted));
+                    continue;
+                }
                 switch (r.Status)
                 {
                     // İki boş iptal değerinde de sunucu ara adımı yazamamış olabilir.
@@ -528,11 +536,11 @@ public sealed class SessionOrderSyncService
                 }
             }
             acks.Add(new LabelPushAck(batch[i].Id, batch[i].Revision, version, shipmentKnown, serverShipment,
-                batch[i].ReplayUndo));
+                batch[i].ReplayUndo, r?.CancelAccepted));
         }
 
         // F05: onay Revision karşılaştırmalı; uçuş sırasında değişen satır onaylanmaz, sonraki tur güncel hâliyle
-        // gönderir. applied'ın sürümü yine yazılır: sonraki gönderimin baseVersion'ı sunucununki olur.
+        // gönderir. Uçuşta değişmişse yalnız iptal birimini de kabul eden yazımın sürümü aktarılır.
         _labels.MarkSyncedBatch(acks, now, licenseId);
         return (verdicts, unknown);
     }
@@ -547,7 +555,9 @@ public sealed class SessionOrderSyncService
         r.Reason,
         r.Current is { } c
             ? new LabelServerState(
-                c.Version, c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
+                // Ara onayın sürümü sabittir. Güncel satır araya giren bir komuta ait olabilir.
+                pushed.ReplayUndo && r.CancelAccepted == true ? r.Version ?? c.Version : c.Version,
+                c.Price, c.PriceCorrectedAt?.ToUnixTimeSeconds(), c.PaidPrice,
                 c.CancelledAt?.ToUnixTimeSeconds(), c.CancelReason, c.IsTentativeBackup,
                 c.ShipmentId?.ToString("N"),
                 c.PrintedAt?.ToUnixTimeSeconds(), c.PrintBatchId, c.PrintSeq)
@@ -648,7 +658,8 @@ public sealed class SessionOrderSyncService
         ShipmentId: ParseGuid(l.ShipmentId),
         CancelledBeforeShipment: l.CancelledBeforeShipment,
         CancelledAfterShipment: l.CancelledAfterShipment,
-        ReplayUndo: l.ReplayUndo);
+        ReplayUndo: l.ReplayUndo,
+        UndoOperationId: l.UndoOperationId);
 
     private static System.Guid? ParseGuid(string? value) => System.Guid.TryParse(value, out var g) ? g : null;
 

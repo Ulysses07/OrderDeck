@@ -55,6 +55,7 @@ public sealed record SyncedSessionDto(
 /// <param name="CancelledBeforeShipment">Etiket bu dosya henüz sevk edilmeden iptal edildiyse gönderilir.</param>
 /// <param name="CancelledAfterShipment">Aynı saniyedeki yeniden iptali ayıran açık sevk sonrası işareti.</param>
 /// <param name="ReplayUndo">Sevk öncesi geri almanın ara gönderimi. Yeni satış bildirimi ve sipariş etiketi üretmez.</param>
+/// <param name="UndoOperationId">Yanıtı alınamayan geri alma yeniden gönderildiğinde değişmez.</param>
 public sealed record SyncOrderItem(
     System.Guid Id,
     System.Guid? SessionId,
@@ -83,7 +84,8 @@ public sealed record SyncOrderItem(
     System.Guid? ShipmentId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledBeforeShipment = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CancelledAfterShipment = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReplayUndo = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReplayUndo = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] System.Guid? UndoOperationId = null);
 
 /// <param name="CatalogAware">
 /// Bu istemcinin <c>SyncOrderItem.ProductId</c>/<c>ProductVariantId</c>
@@ -125,7 +127,8 @@ public sealed record SyncedOrderDto(
 /// <param name="IgnoredUnits">Yazılmayan birimler: <c>price</c>, <c>cancel</c>, <c>backup</c>, <c>shipment</c>,
 /// <c>print</c>.</param>
 /// <param name="Current">Sunucunun güncel satırı. Ara geri alma yazılamadıysa <c>applied</c> için de döner.</param>
-/// <param name="CancelAccepted">Ara geri almada iptal birimi yazılabildi mi? Eşit değerler tek başına onay değildir.</param>
+/// <param name="CancelAccepted">İptal birimi yazılabildi mi? Eşit değerler tek başına onay değildir.</param>
+/// <param name="UndoReceiptOnly">Olağan gönderimde önceki geri almanın onayı. Yeni düzenlemeler bekler.</param>
 public sealed record SyncedOrderV2Dto(
     System.Guid Id,
     int? Version,
@@ -135,7 +138,8 @@ public sealed record SyncedOrderV2Dto(
     System.Collections.Generic.IReadOnlyList<string>? IgnoredUnits,
     string? Reason,
     SalesOrderItem? Current,
-    bool? CancelAccepted = null)
+    bool? CancelAccepted = null,
+    bool UndoReceiptOnly = false)
 {
     public const string StatusApplied = "applied";
     public const string StatusIgnored = "ignored";

@@ -63,6 +63,93 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         AcilistaYenidenIptalAsync(_factory, sameSecond, legacy);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DamgaliIptal_AraGeriAlmaTekrari_IlkOnayiDondurur(bool normalFirst) =>
+        DamgaliIptalTekrariAsync(_factory, normalFirst);
+
+    internal static async Task DamgaliIptalTekrariAsync(ApiFactory factory, bool normalFirst)
+    {
+        const string agent = "OrderDeck-WPF/0.9.16";
+        var kit = await Kit.CreateAsync(factory);
+        await EnableAsync(kit);
+        var owner = kit.OwnerReplicaId;
+        await kit.SeedReplicaAsync(owner, DateTimeOffset.UtcNow.AddDays(-2));
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var product = await SeedStockAsync(kit, 5);
+        var sale = Sold(product) with { SessionId = session, Price = 1000m };
+        var file = await kit.SeedShipmentAsync(sale.CustomerId, ShipmentStatus.Held, sale.Price, derived: true, createdAt: SoldAt);
+        sale = sale with { ShipmentId = file.Id };
+        async Task<OrderSyncV2Tests.V2Result> SendAsync(Item item, Guid replica)
+        {
+            using var response = await SendV2Async(kit, replica, agent, item);
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+            return (await response.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single();
+        }
+        await SendAsync(sale, owner);
+        using var cancel = await kit.SendAsync(kit.Cancel(Guid.NewGuid(), "customer", await kit.OrderAsync(sale.Id)), agent);
+        cancel.StatusCode.Should().Be(HttpStatusCode.OK, await cancel.Content.ReadAsStringAsync());
+        var before = await kit.OrderAsync(sale.Id);
+        before.CancelSetAt.Should().NotBeNull();
+        (await BalanceAsync(kit, product)).Should().Be(5);
+        await kit.WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
+            license.SalesSyncMode = SalesSyncMode.Off;
+            license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+        });
+
+        var undo = sale with { BaseVersion = before.SyncVersion, ReplayUndo = true, UndoOperationId = Guid.NewGuid() };
+        var lost = await SendAsync(undo with { ReplayUndo = !normalFirst }, owner);
+        lost.CancelAccepted.Should().BeTrue();
+        if (normalFirst)
+        {
+            var retry = await SendAsync(undo with { ReplayUndo = false, Price = 800m }, owner);
+            retry.UndoReceiptOnly.Should().BeTrue();
+            retry.Version.Should().Be(lost.Version);
+            (await kit.OrderAsync(sale.Id)).Price.Should().Be(1000m);
+        }
+        var repeated = await SendAsync(undo, owner);
+        repeated.CancelAccepted.Should().BeTrue("damgalı geri alma aynı işlemin tekrarı");
+        repeated.Version.Should().Be(lost.Version);
+        (await kit.OrderAsync(sale.Id)).SyncVersion.Should().Be(lost.Version!.Value);
+        var shippedAt = DateTimeOffset.UtcNow;
+        using var ship = await kit.SendToAsync($"/api/v1/licenses/{kit.LicenseId}/shipments/sync", new
+        {
+            shipments = new[] { new { file.Id, sale.CustomerId, status = "shipped", cumulativeAmount = sale.Price,
+                createdAt = SoldAt, heldAt = SoldAt, shippedAt } },
+            replicaId = owner, protocol = 2, seenMode = 0,
+        }, agent);
+        ship.StatusCode.Should().Be(HttpStatusCode.OK, await ship.Content.ReadAsStringAsync());
+        var last = sale with { BaseVersion = repeated.Version, CancelledAt = shippedAt.AddSeconds(1),
+            CancelReason = "customer", CancelledAfterShipment = true };
+        (await SendAsync(last, owner)).Status.Should().Be("applied");
+        var saved = await kit.OrderAsync(sale.Id);
+        saved.StockCancellation.Should().Be(StockCancellation.AfterShipment);
+        ReturnPricing.EligibleAmount(saved).Should().Be(0m);
+        (await BalanceAsync(kit, product)).Should().Be(4);
+        (await kit.MovementsAsync(sale.Id)).Should().HaveCount(3);
+
+        // Aynı kimlik başka kopyaya yetki vermez. Yeni bir komut da eski yanıtın sürümünü değiştiremez.
+        (await SendAsync(undo, kit.ReplicaId)).CancelAccepted.Should().BeFalse();
+        await kit.WithDbAsync(async db =>
+        {
+            var license = await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId);
+            license.SalesSyncMode = SalesSyncMode.On;
+            license.SalesSyncModeChangedAt = DateTimeOffset.UtcNow;
+        });
+        using var other = await kit.SendAsync(kit.Uncancel(Guid.NewGuid(), await kit.OrderAsync(sale.Id)), agent);
+        other.StatusCode.Should().Be(HttpStatusCode.OK, await other.Content.ReadAsStringAsync());
+        var active = await kit.OrderAsync(sale.Id);
+        var late = await SendAsync(undo, owner);
+        late.CancelAccepted.Should().BeTrue();
+        late.Version.Should().Be(lost.Version);
+        (await kit.OrderAsync(sale.Id)).SyncVersion.Should().Be(active.SyncVersion);
+        (await SendAsync(last with { BaseVersion = late.Version }, owner)).CancelAccepted.Should().BeFalse();
+        ReturnPricing.EligibleAmount(await kit.OrderAsync(sale.Id)).Should().Be(1000m);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public Task AraGeriAlma_DigerKopyaninGeriAlmasiYazilamaz(bool priceChanged) =>
@@ -96,6 +183,13 @@ public sealed class StockCancellationRelationalTests(SqlServerContainerFixture s
         var active = await kit.OrderAsync(sale.Id);
         active.CancelSetAt.Should().NotBeNull();
         active.SyncVersion.Should().BeGreaterThan(first.SyncVersion);
+
+        using var normal = await SendV2Async(kit, kit.OwnerReplicaId, agent, sale with { BaseVersion = first.SyncVersion });
+        normal.StatusCode.Should().Be(HttpStatusCode.OK, await normal.Content.ReadAsStringAsync());
+        var late = (await normal.Content.ReadFromJsonAsync<List<OrderSyncV2Tests.V2Result>>())!.Single();
+        late.Status.Should().Be("applied");
+        late.CancelAccepted.Should().BeFalse("uçuşta yerel revizyon değişirse yeni sürüm iptale aktarılamaz");
+        late.Version.Should().Be(active.SyncVersion + 1);
 
         var replay = sale with { ReplayUndo = true, BaseVersion = first.SyncVersion, Price = priceChanged ? 800m : 1000m };
         using var reply = await SendV2Async(kit, kit.OwnerReplicaId, agent, replay);

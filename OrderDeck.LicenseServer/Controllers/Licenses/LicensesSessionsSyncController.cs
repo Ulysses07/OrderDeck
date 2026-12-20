@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -440,7 +441,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         Guid? ShipmentId = null,
         bool CancelledBeforeShipment = false,
         bool CancelledAfterShipment = false,
-        bool ReplayUndo = false)
+        bool ReplayUndo = false,
+        Guid? UndoOperationId = null)
     {
         /// <summary>Öğenin birim kuralına giren değerleri. Bütün alanlar taşınır; v1'in taşımadığı alanları (düzeltme
         /// damgası, ödenen fiyat, baskı grubu, kargo bağı, ebeveyn) birim kuralı <see cref="OrderPushFormat.V1"/>'de
@@ -534,7 +536,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
     /// <param name="Current">Sunucunun güncel satırı, akış öğesi biçiminde (<see cref="SalesOrderItem"/>):
     /// <c>ignored</c> ve <c>rejected</c>'da hep dolu (istemci onu uygular); reddedilen eklemede sunucuda satır yoktur
     /// ve null kalır. Ara geri almada iptal birimi yazılamadıysa <c>applied</c> için de döner.</param>
-    /// <param name="CancelAccepted">Yalnız ara geri almada, değerler eşit olsa bile iptal biriminin yazılabilirliği.</param>
+    /// <param name="CancelAccepted">Değerler eşit olsa bile iptal biriminin bu yazımdaki kabul kararı.</param>
+    /// <param name="UndoReceiptOnly">Olağan gönderime önceki geri almanın onayı döndü. Yeni düzenlemeler yazılmadı.</param>
     public sealed record SyncedOrderV2Dto(
         Guid Id,
         int? Version,
@@ -544,7 +547,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         IReadOnlyList<string> IgnoredUnits,
         string? Reason,
         SalesOrderItem? Current,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CancelAccepted = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CancelAccepted = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UndoReceiptOnly = false);
 
     private const string StatusRejected = "rejected";
 
@@ -656,10 +660,19 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             .Distinct()
             .ToList();
 
+        // Geri alma yanıtı kaybolmuşsa eski baseVersion, damgalı iptalin ilk seferde
+        // kabul edilip edilmediğini söylemez. Karar yalnız bu kopyanın aynı işlemi için geçerlidir.
+        // Normal geri almanın yanıtı gelmeden sevk ve iptal yapılırsa sonraki deneme ReplayUndo olur.
+        var undoIds = orders.Where(o => v2 && o.CancelledAt is null
+                && o.UndoOperationId is { } operation && operation != Guid.Empty)
+            .ToDictionary(o => o.Id, o => o.UndoOperationId!.Value);
+        var receipts = await ReadUndoReceiptsAsync(licenseId, caller, undoIds, ct);
         var ids = orders.Select(o => o.Id).ToList();
         var existing = await _db.Orders
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
             .ToDictionaryAsync(o => o.Id, ct);
+        // Onay ile bağlı sipariş iki okuma arasında birlikte silindiyse paketi kısmen yazma.
+        if (receipts.Keys.Any(id => !existing.ContainsKey(id))) return OrderSyncConflict();
 
         // Oturum başına devir anı (ekleme onu kopyalar, DM3), sahiplik (başka kopyanın canlı yayınına v2 eklemesi
         // reddedilir) ve hâl (K5). Güncellenen siparişin oturumu sunucu satırınınkidir — SessionId güncellemede
@@ -749,6 +762,8 @@ public sealed class LicensesSessionsSyncController : ControllerBase
 
         foreach (var item in orders)
         {
+            // Tekrarı birleştirme, sürümü artırma, kargo türetmesine veya deftere sokma.
+            if (receipts.ContainsKey(item.Id)) continue;
             if (existing.TryGetValue(item.Id, out var current))
             {
                 // Birim kuralı (spec 2026-10-13 §4.2) ortak koddan. K1–K3
@@ -949,11 +964,24 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             }
             // Kargo kararı beklemeye giren, bekleme durumları arasında geçen ya da beklemeden çıkan ürünler (G17).
             await Services.Stock.StockCancellationPolicy.LockAwaitingChangesAsync(_db, licenseId, ct);
+            foreach (var row in rows)
+            {
+                if (!undoIds.TryGetValue(row.Id, out var operation)) continue;
+                var merge = merges[row.Id];
+                _db.OrderUndoReceipts.Add(new OrderUndoReceipt
+                {
+                    LicenseId = licenseId, OrderId = row.Id, ReplicaId = caller, OperationId = operation,
+                    SyncVersion = row.SyncVersion, CancelAccepted = merge.CancelAccepted,
+                    IgnoredJson = merge.Ignored.Count == 0 ? null : JsonSerializer.Serialize(merge.Ignored),
+                });
+            }
             await _db.SaveChangesAsync(ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }
         catch (Exception ex) when (ex is DbUpdateConcurrencyException
-            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale })
+            or SalesCommandRejection { Code: SalesCommandRejection.CodeStale }
+            || (ex is DbUpdateException { InnerException: Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 } } duplicate
+                && duplicate.Entries.Any(e => e.Entity is OrderUndoReceipt || e.Entity is Order o && undoIds.ContainsKey(o.Id))))
         {
             // Yayın kilidi alınamadı ya da bir sipariş biz okuduktan sonra değişti.
             // İşlem tümüyle geri sarıldı, yarım uygulanmış paket yok.
@@ -967,10 +995,7 @@ public sealed class LicensesSessionsSyncController : ControllerBase
             _log.LogInformation(
                 "Order sync çakışması, istemci yeniden denemeli (license={LicenseId}, count={Count})",
                 licenseId, orders.Count);
-            return Problem(
-                title: "sync-conflict",
-                detail: "Bu siparişler eşzamanlı başka bir istekle yazıldı; paketi yeniden gönderin.",
-                statusCode: 409);
+            return OrderSyncConflict();
         }
 
         // Gözlem (§10.5): yalnız sayı ve lisans; ad ya da metin yazılmaz.
@@ -1043,7 +1068,18 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         }
 
         if (v2)
-            return Ok(await V2ResponseAsync(licenseId, orders, rows, merges, rejectedInserts, ct));
+        {
+            // Yalnız yanıtı tamamla. Önceki yazımın kararı sabit, müşteri maskesi her okumada günceldir.
+            foreach (var (id, receipt) in receipts)
+            {
+                var row = existing[id];
+                rows.Add(row);
+                merges[id] = new OrderMergeResult(row.ToServerRow().Values, [],
+                    receipt.IgnoredJson is null ? [] : JsonSerializer.Deserialize<IgnoredOrderUnit[]>(receipt.IgnoredJson)!)
+                    { CancelAccepted = receipt.CancelAccepted };
+            }
+            return Ok(await V2ResponseAsync(licenseId, orders, rows, merges, rejectedInserts, receipts, ct));
+        }
 
         var echoed = await _db.Orders
             .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
@@ -1135,6 +1171,24 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         }
     }
 
+    private ObjectResult OrderSyncConflict() => Problem(
+        title: "sync-conflict",
+        detail: "Bu siparişler eşzamanlı başka bir istekle yazıldı; paketi yeniden gönderin.",
+        statusCode: 409);
+
+    private async Task<Dictionary<Guid, OrderUndoReceipt>> ReadUndoReceiptsAsync(
+        Guid licenseId, Guid replicaId, Dictionary<Guid, Guid> undoIds, CancellationToken ct)
+    {
+        if (undoIds.Count == 0) return [];
+        var orders = undoIds.Keys.ToArray();
+        var operations = undoIds.Values.ToArray();
+        var matches = await _db.OrderUndoReceipts.AsNoTracking()
+            .Where(r => r.LicenseId == licenseId && r.ReplicaId == replicaId
+                && orders.Contains(r.OrderId) && operations.Contains(r.OperationId))
+            .ToListAsync(ct);
+        return matches.Where(r => undoIds[r.OrderId] == r.OperationId).ToDictionary(r => r.OrderId);
+    }
+
     /// <summary>
     /// v2 yanıtı (§4.2): istekteki sırayla öğe başına satırın yazımdan sonraki hâli. <c>current</c> yok sayılan,
     /// reddedilen veya ara geri alması yazılamayan satırda, akış öğesi biçiminde (<see cref="SalesOrderItem.From"/>: asıl kaydın Id'si ve
@@ -1146,18 +1200,13 @@ public sealed class LicensesSessionsSyncController : ControllerBase
         IReadOnlyList<Order> written,
         IReadOnlyDictionary<Guid, OrderMergeResult> merges,
         IReadOnlySet<Guid> rejectedInserts,
+        IReadOnlyDictionary<Guid, OrderUndoReceipt> receipts,
         CancellationToken ct)
     {
-        var ids = orders.Select(o => o.Id).ToList();
-        var saved = await _db.Orders.AsNoTracking()
-            .Where(o => o.LicenseId == licenseId && ids.Contains(o.Id))
-            .ToDictionaryAsync(o => o.Id, ct);
-        // Ara onay yalnız kendi yazımının sürümünü verebilir. Commit sonrasında başka bir
-        // kopyanın damgaladığı sürümü son iptalin baseVersion'ı olarak kullandırma.
+        // Uçuşta olağan bir gönderimin arkasına da yeni iptal eklenebilir. Kabul kararı
+        // ve sürüm aynı yazımdan gelmeli. Commit'ten sonra başka komut sürümü artırmış olabilir.
+        var saved = written.ToDictionary(o => o.Id);
         var replays = orders.Where(o => o.ReplayUndo).Select(o => o.Id).ToHashSet();
-        if (replays.Count != 0)
-            foreach (var row in written)
-                if (replays.Contains(row.Id)) saved[row.Id] = row;
 
         var withCurrent = merges.Where(m => m.Value.Status != OrderMergeStatus.Applied
                 || (replays.Contains(m.Key) && !m.Value.CancelAccepted))
@@ -1175,20 +1224,23 @@ public sealed class LicensesSessionsSyncController : ControllerBase
 
             var row = saved[item.Id];
             var merge = merges[item.Id];
-            bool? cancelAccepted = item.ReplayUndo ? merge.CancelAccepted : null;
+            var cancelAccepted = merge.CancelAccepted;
+            var receipt = receipts.GetValueOrDefault(row.Id);
+            var version = receipt?.SyncVersion ?? row.SyncVersion;
+            var receiptOnly = receipt is not null && !item.ReplayUndo;
             if (merge.Status == OrderMergeStatus.Applied)
                 return new SyncedOrderV2Dto(
-                    row.Id, row.SyncVersion, row.ShipmentId, row.SessionReleasedAt, StatusApplied,
+                    row.Id, version, row.ShipmentId, row.SessionReleasedAt, StatusApplied,
                     Array.Empty<string>(), null,
-                    cancelAccepted == false ? SalesOrderItem.From(row, customers.Resolve(row.CustomerId)) : null,
-                    cancelAccepted);
+                    item.ReplayUndo && !cancelAccepted ? SalesOrderItem.From(row, customers.Resolve(row.CustomerId)) : null,
+                    cancelAccepted, receiptOnly);
 
             return new SyncedOrderV2Dto(
-                row.Id, row.SyncVersion, row.ShipmentId, row.SessionReleasedAt,
+                row.Id, version, row.ShipmentId, row.SessionReleasedAt,
                 merge.Status == OrderMergeStatus.Rejected ? StatusRejected : StatusIgnored,
                 merge.Ignored.Select(i => i.Unit.WireName()).Distinct().ToList(),
                 merge.Reason,
-                SalesOrderItem.From(row, customers.Resolve(row.CustomerId)), cancelAccepted);
+                SalesOrderItem.From(row, customers.Resolve(row.CustomerId)), cancelAccepted, receiptOnly);
         }).ToList();
     }
 

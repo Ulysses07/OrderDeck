@@ -224,6 +224,47 @@ public sealed partial class ReturnRollbackRelationalTests(SqlServerContainerFixt
     // ================================================================================================================
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task IlkTemizlemeCakisirsa_SonBildirimBosDegilseAcilmaz(bool? empty)
+    {
+        var kit = await Kit.CreateAsync(_factory);
+        var licenseKey = await KeyAsync(kit);
+        var hardwareFingerprint = NewFingerprint();
+        await LicenseCallAsync(kit, "activate", licenseKey, hardwareFingerprint, CurrentAgent);
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<HttpResponseMessage>? second = null;
+        _factory.VersionWrite.Arm(async () =>
+        {
+            // Birinci bildirim temizledi. İkincisi bu sürümü okusun, yazımı birincinin kanıtından sonra denesin.
+            _factory.VersionWrite.Arm(() =>
+            {
+                read.SetResult();
+                return written.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }, clearing: true);
+            object body = empty.HasValue ? new { licenseKey, hardwareFingerprint, salesSyncQueueEmpty = empty }
+                : new { licenseKey, hardwareFingerprint };
+            second = OrderReturnsClientGateTests.SendAsync(kit.Client, "/api/v1/licenses/heartbeat", body, CurrentAgent);
+            await read.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        });
+        try
+        {
+            await LicenseCallAsync(kit, "validate", licenseKey, hardwareFingerprint, CurrentAgent);
+            read.Task.IsCompletedSuccessfully.Should().BeTrue();
+            (await DeviceRowAsync(kit, hardwareFingerprint)).SalesSyncQueueEmpty.Should().BeTrue();
+        }
+        finally { written.TrySetResult(); }
+
+        using var response = await second!;
+        response.EnsureSuccessStatusCode();
+        var row = await DeviceRowAsync(kit, hardwareFingerprint);
+        row.OrderReturnsVersionAt.Should().BeNull();
+        row.SalesSyncQueueEmpty.Should().BeNull();
+        await RefusedAsync(kit, "son bildirim boş kuyruk kanıtlamadı");
+    }
+
+    [Theory]
     [InlineData(SalesSyncMode.Off)]
     [InlineData(SalesSyncMode.On)]
     public async Task SatisKuyrugu_TumCihazlarAyniBildirimdeBosOlmadanAcilmaz(SalesSyncMode mode)

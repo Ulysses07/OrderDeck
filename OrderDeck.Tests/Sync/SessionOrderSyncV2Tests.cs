@@ -353,6 +353,129 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
             _clock, new CapturingLogger<ShipmentSyncService>());
     }
 
+    private async Task OtherCancellationAsync(Guid order, string kind)
+    {
+        _server.ReleaseSession(Guid.Parse(_sessionId));
+        _server.Mode = 1;
+        _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
+        _server.MinClientVersion = "0.9.16";
+        using var http = new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.16");
+        var other = new LicenseApiClient(http, new LicenseTokenStore());
+        var items = new[] { order };
+        var payload = kind == "cancel"
+            ? JsonSerializer.SerializeToElement(new { items, reason = "customer" })
+            : JsonSerializer.SerializeToElement(new { items });
+        var command = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
+            Guid.NewGuid(), _server.OtherReplicaId, 2, 1, kind, payload, [new(order, _server.Order(order)!.Version)]));
+        command.StatusCode.Should().Be(200);
+        _server.Order(order)!.CancelSetAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task NormalGeriAlma_UcustaYenidenIptal_BaskaKopyaninSurumunuAlmaz()
+    {
+        var (shipments, file, id) = await IptalliHeldAsync(120, 1000m, printedAt: 100);
+        var order = Guid.Parse(id);
+        var original = Local(id);
+        _labels.Uncancel([id]);
+        var hold = _server.Hold(FakeSalesServer.OrdersSync);
+        var flight = _svc.SyncOnceAsync();
+        try
+        {
+            await hold.Arrived.WaitAsync(TestPatience.Upper);
+            var first = OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id);
+            first.TryGetProperty("replayUndo", out _).Should().BeFalse();
+            shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+            _labels.MarkCancelled([id], 150, "customer");
+            await OtherCancellationAsync(order, "uncancel");
+            _server.SeedShipment(new FakeSalesServer.ShipmentBody(Guid.Parse(file), _customerId, "shipped", 1000m,
+                DateTimeOffset.FromUnixTimeSeconds(100), DateTimeOffset.FromUnixTimeSeconds(110),
+                DateTimeOffset.FromUnixTimeSeconds(145)), origin: ReplicaId, derived: true);
+        }
+        finally { hold.Release(); }
+        await flight;
+        Local(id).SyncedAt.Should().BeNull();
+        Local(id).ServerVersion.Should().Be(original.ServerVersion, "damgalı iptal birimi yazılamadı");
+
+        var sender = ShipmentSender(shipments);
+        await SyncFlushService.DrainSalesAsync(_svc, sender)(default);
+        await sender.SyncOnceAsync();
+        _server.Order(order)!.Row.CancelledAt.Should().BeNull();
+        _labels.GetById(id)!.CancelledAt.Should().BeNull();
+        Local(id).SyncedAt.Should().NotBeNull();
+        new CustomerRepository(_db).GetById(_customerId)!.TotalAmount.Should().Be(1000m);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DamgaliIptal_AraGeriAlmaYanitiKaybolursa_AyniIslemSonIptaliKorur(bool normalFirst)
+    {
+        var file = Guid.NewGuid().ToString("N");
+        var shipments = new ShipmentRepository(_db);
+        shipments.Insert(new Shipment(file, _customerId, ShipmentStatus.Held, 100, 110, null, 1000m, SyncedAt: 120));
+        var id = AddLabel(1000m, printedAt: 100);
+        var order = Guid.Parse(id);
+        Sql("UPDATE Label SET ShipmentId = @file WHERE Id = @id", new { file, id });
+        await _svc.SyncOnceAsync();
+        await OtherCancellationAsync(order, "cancel");
+        var cancelled = _server.Order(order)!;
+        // Komutun iptalini ve sürümünü görmüş kopya Off'a döner.
+        _labels.MarkCancelled([id], cancelled.Row.CancelledAt!.Value.ToUnixTimeSeconds(), "customer");
+        _labels.MarkSyncedBatch([new LabelPushAck(id, Local(id).Revision, cancelled.Version)], 125, _server.LicenseId);
+        _server.Mode = 0;
+        _labels.Uncancel([id]);
+        void ShipAndCancel()
+        {
+            shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
+            _labels.MarkCancelled([id], 150, "customer");
+        }
+        if (!normalFirst) ShipAndCancel();
+        var sentState = Local(id);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        var accepted = _server.Order(order)!;
+        accepted.Row.CancelledAt.Should().BeNull();
+        Local(id).Should().Be(sentState);
+        if (normalFirst) ShipAndCancel();
+        var pending = Local(id);
+        await _svc.SyncOnceAsync();
+        _labels.GetById(id)!.CancelledAt.Should().Be(150, "yanıt kaybı son iptali silemez");
+        Local(id).Should().Be(pending with { ServerVersion = accepted.Version });
+        _server.Order(order)!.Version.Should().Be(accepted.Version);
+        var sent = _server.Calls(FakeSalesServer.OrdersSync).TakeLast(2)
+            .Select(call => OrderJson(call, id).GetProperty("undoOperationId").GetGuid()).ToArray();
+        sent[0].Should().NotBeEmpty().And.Be(sent[1]);
+
+        await SyncFlushService.DrainSalesAsync(_svc, ShipmentSender(shipments))(default);
+        _server.Order(order)!.Row.CancelledAt.Should().Be(DateTimeOffset.FromUnixTimeSeconds(150));
+        Local(id).SyncedAt.Should().NotBeNull();
+        OrderJson(_server.Calls(FakeSalesServer.OrdersSync).Last(), id).TryGetProperty("undoOperationId", out _)
+            .Should().BeFalse("son iptal ayrı bir yazım");
+    }
+
+    [Fact]
+    public async Task NormalGeriAlma_OnayTekrari_AradaDegisenFiyatiOnaylamaz()
+    {
+        var (_, _, id) = await IptalliHeldAsync(120, 1000m, printedAt: 100);
+        _labels.Uncancel([id]);
+        _server.LoseNextResponse(FakeSalesServer.OrdersSync);
+        await _svc.SyncOnceAsync();
+        var original = _server.Order(Guid.Parse(id))!;
+        using (var write = DbWrite.Begin(_db))
+        {
+            _labels.UpdatePriceForCorrection(id, 1000m, true, false, false, 800m, 125, write).Should().Be(1);
+            write.Commit();
+        }
+        await _svc.SyncOnceAsync();
+        _server.Order(Guid.Parse(id))!.Version.Should().Be(original.Version, "bu yanıt yalnız önceki geri almanın onayı");
+        Local(id).SyncedAt.Should().BeNull();
+        await _svc.SyncOnceAsync();
+        _server.Order(Guid.Parse(id))!.Row.Price.Should().Be(800m);
+        Local(id).SyncedAt.Should().NotBeNull();
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -380,18 +503,7 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         shipments.Update(shipments.GetById(file)! with { Status = ShipmentStatus.Shipped, ShippedAt = 140 });
         _labels.MarkCancelled([id], 150, "customer");
 
-        _server.ReleaseSession(Guid.Parse(_sessionId));
-        _server.Mode = 1;
-        _server.ModeChangedAt = DateTimeOffset.UtcNow.AddSeconds(1);
-        _server.MinClientVersion = "0.9.16";
-        using var http = new HttpClient(_server, disposeHandler: false) { BaseAddress = new Uri("https://test.local") };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("OrderDeck-WPF/0.9.16");
-        var other = new LicenseApiClient(http, new LicenseTokenStore());
-        var undo = await other.PostSalesCommandAsync(_server.LicenseId, new SalesCommandRequest(
-            Guid.NewGuid(), _server.OtherReplicaId, 2, 1, "uncancel",
-            JsonSerializer.SerializeToElement(new { items = new[] { order } }), [new(order, first.Version)]));
-        undo.StatusCode.Should().Be(200);
-        _server.Order(order)!.CancelSetAt.Should().NotBeNull();
+        await OtherCancellationAsync(order, "uncancel");
         _server.SeedShipment(new FakeSalesServer.ShipmentBody(shipment, _customerId, "shipped", 1000m,
             DateTimeOffset.FromUnixTimeSeconds(100), DateTimeOffset.FromUnixTimeSeconds(110),
             DateTimeOffset.FromUnixTimeSeconds(145)), origin: ReplicaId, derived: true);
@@ -489,12 +601,12 @@ public sealed class SessionOrderSyncV2Tests : IDisposable
         Local(id).SyncedAt.Should().NotBeNull();
     }
 
-    private async Task<(ShipmentRepository Files, string File, string Id)> IptalliHeldAsync(long cancelledAt)
+    private async Task<(ShipmentRepository Files, string File, string Id)> IptalliHeldAsync(long cancelledAt, decimal price = 100m, long? printedAt = null)
     {
         var shipment = Guid.NewGuid().ToString("N");
         var shipments = new ShipmentRepository(_db);
-        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, 100m, SyncedAt: 120));
-        var id = AddLabel();
+        shipments.Insert(new Shipment(shipment, _customerId, ShipmentStatus.Held, 100, 110, null, price, SyncedAt: 120));
+        var id = AddLabel(price, printedAt: printedAt);
         Sql("UPDATE Label SET ShipmentId = @shipment WHERE Id = @id", new { shipment, id });
         _labels.MarkCancelled([id], cancelledAt, "customer");
         await _svc.SyncOnceAsync();

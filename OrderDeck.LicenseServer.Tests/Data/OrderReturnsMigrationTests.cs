@@ -56,6 +56,20 @@ public sealed class OrderReturnsMigrationTestsJson
 public sealed class OrderReturnsMigrationTestsModel
 {
     [Fact]
+    public void GeriAlmaOnayi_LisansSiparisKopyaVeIslemleTekildir()
+    {
+        using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer().Options);
+        var (previous, target) = OrderReturnsUpgrade.Migrations(db);
+        var migrator = db.GetService<IMigrator>();
+        migrator.GenerateScript(previous, target).Should()
+            .Contain("CREATE TABLE [OrderUndoReceipts]")
+            .And.Contain("PRIMARY KEY ([LicenseId], [OrderId], [ReplicaId], [OperationId])")
+            .And.Contain("FOREIGN KEY ([LicenseId], [OrderId]) REFERENCES [Orders] ([LicenseId], [Id]) ON DELETE CASCADE");
+        migrator.GenerateScript(target, previous).Should().Contain("DROP TABLE [OrderUndoReceipts]");
+        db.Database.HasPendingModelChanges().Should().BeFalse();
+    }
+
+    [Fact]
     public void SatisKuyrugu_GocVeModel_BosBirakilabilirBit()
     {
         using var db = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer().Options);
@@ -106,7 +120,8 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         await migrator.MigrateAsync(previous);
         (await db.Database.GetAppliedMigrationsAsync()).Last().Should().Be(previous);
         var schemaBefore = await SchemaAsync(db);
-        schemaBefore.Should().NotContain(line => line.StartsWith("ReturnBatches") || line.StartsWith("PendingExchanges"));
+        schemaBefore.Should().NotContain(line => line.StartsWith("ReturnBatches") || line.StartsWith("PendingExchanges")
+            || line.StartsWith("OrderUndoReceipts"));
 
         // Önceki şemanın yazıcısı (yetki ve yayın dışı satış sürümü): dolu ise iptalli satış, satış, kimlikli ve
         // kimliksiz giriş, bölüm seçimli eleman, yenileme oturumu, bağlı cihaz ve güncel sürümlü masaüstü.
@@ -262,6 +277,18 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
             b = await Tenant.SeedAsync(app);
         }
 
+        var replica = Guid.NewGuid();
+        var operation = Guid.NewGuid();
+        OrderUndoReceipt Receipt(Guid order) => new()
+        {
+            LicenseId = a.LicenseId, OrderId = order, ReplicaId = replica, OperationId = operation,
+            SyncVersion = 1, CancelAccepted = true,
+        };
+        await SaveAsync(factory, app => app.OrderUndoReceipts.Add(Receipt(a.Orders[0])));
+        await RejectedAsync(factory, app => app.OrderUndoReceipts.Add(Receipt(a.Orders[0])), 2627, "PK_OrderUndoReceipts");
+        await RejectedAsync(factory, app => app.OrderUndoReceipts.Add(Receipt(b.Orders[0])), 547,
+            "FK_OrderUndoReceipts_Orders_LicenseId_OrderId");
+
         var batchA = a.NewBatch(a.CreditId);
         await SaveAsync(factory, app => app.ReturnBatches.Add(batchA));
 
@@ -340,6 +367,7 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
             (await app.ReturnBatches.CountAsync(r => r.LicenseId == a.LicenseId)).Should().Be(0);
             (await app.PendingExchanges.CountAsync(p => p.LicenseId == a.LicenseId)).Should().Be(0);
             (await app.Orders.CountAsync(o => o.LicenseId == a.LicenseId)).Should().Be(0);
+            (await app.OrderUndoReceipts.CountAsync(r => r.LicenseId == a.LicenseId)).Should().Be(0);
             (await app.ReturnBatches.Select(r => r.Id).ToListAsync()).Should().BeEquivalentTo([batchA.Id, onlyB.Id]);
         }
     }
@@ -358,6 +386,15 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
         "Orders.ReturnedAs tinyint NULL",
         "Orders.RefundDamaged bit NULL",
         "Orders.ReturnEligibleAmount decimal(18,2) NULL",
+        "OrderUndoReceipts.LicenseId uniqueidentifier NOT NULL",
+        "OrderUndoReceipts.OrderId uniqueidentifier NOT NULL",
+        "OrderUndoReceipts.ReplicaId uniqueidentifier NOT NULL",
+        "OrderUndoReceipts.OperationId uniqueidentifier NOT NULL",
+        "OrderUndoReceipts.SyncVersion int NOT NULL",
+        "OrderUndoReceipts.CancelAccepted bit NOT NULL",
+        "OrderUndoReceipts.IgnoredJson nvarchar(max) NULL",
+        "OrderUndoReceipts index PK_OrderUndoReceipts UNIQUE (LicenseId,OrderId,ReplicaId,OperationId)",
+        "OrderUndoReceipts fk (LicenseId,OrderId) -> Orders (LicenseId,Id) CASCADE",
         "ReturnBatches.LicenseId uniqueidentifier NOT NULL",
         "ReturnBatches.Id uniqueidentifier NOT NULL",
         "ReturnBatches.WpfCustomerId uniqueidentifier NOT NULL",
@@ -590,11 +627,12 @@ public sealed class OrderReturnsMigrationTests(SqlServerContainerFixture sql)
                 """).ToArrayAsync());
     }
 
-    /// <summary>G10'un mevcut tablolara eklediği alanlardan dolu olanların sayısı.</summary>
+    /// <summary>Göçün eski kayıtlara yazdığı değerlerin ve ürettiği geri alma onaylarının sayısı.</summary>
     private static Task<int> NewValuesAsync(LicenseDbContext db) => db.Database.SqlQuery<int>($"""
         SELECT (SELECT COUNT(*) FROM [Orders]
                 WHERE [StockCancellation] IS NOT NULL OR [ReturnBatchId] IS NOT NULL OR [ReturnedAs] IS NOT NULL
                    OR [RefundDamaged] IS NOT NULL OR [ReturnEligibleAmount] IS NOT NULL)
+             + (SELECT COUNT(*) FROM [OrderUndoReceipts])
              + (SELECT COUNT(*) FROM [Licenses] WHERE [StockCancellationEnabledAt] IS NOT NULL)
              + (SELECT COUNT(*) FROM [Activations] WHERE [OrderReturnsVersionAt] IS NOT NULL OR [SalesSyncQueueEmpty] IS NOT NULL) AS [Value]
         """).SingleAsync();

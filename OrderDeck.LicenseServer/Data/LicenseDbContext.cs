@@ -113,6 +113,7 @@ public class LicenseDbContext : DbContext
     public DbSet<ProductBroadcastCode> ProductBroadcastCodes => Set<ProductBroadcastCode>();
     public DbSet<ProductPhoto> ProductPhotos => Set<ProductPhoto>();
     public DbSet<StockMovement> StockMovements => Set<StockMovement>();
+    public DbSet<OrderUndoReceipt> OrderUndoReceipts => Set<OrderUndoReceipt>();
     public DbSet<ReturnBatch> ReturnBatches => Set<ReturnBatch>();
     public DbSet<PendingExchange> PendingExchanges => Set<PendingExchange>();
     public DbSet<BarcodeCounter> BarcodeCounters => Set<BarcodeCounter>();
@@ -622,6 +623,15 @@ public class LicenseDbContext : DbContext
                 .HasFilter("[ReturnBatchId] IS NOT NULL");
             // Değişim notunun kaynak bağı lisans sınırını taşısın diye (bkz. PendingExchange): (LicenseId, Id) tekil.
             b.HasAlternateKey(o => new { o.LicenseId, o.Id });
+        });
+
+        mb.Entity<OrderUndoReceipt>(b =>
+        {
+            b.HasKey(r => new { r.LicenseId, r.OrderId, r.ReplicaId, r.OperationId });
+            b.HasOne<Order>().WithMany()
+                .HasForeignKey(r => new { r.LicenseId, r.OrderId })
+                .HasPrincipalKey(o => new { o.LicenseId, o.Id })
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         // WhatsApp template sync (PR 2026-05-15): WPF PaymentSettings replikası.

@@ -248,12 +248,13 @@ public sealed class LabelRepository
     {
         // Açılışta sunucu türetilmiş dosyanın hâlâ iptalli bağlarını çözer. Sevkten önceki
         // geri alma, sonradan aynı etikete yazılan ikinci iptalle birleşip kaybolmasın.
+        // İşlem kimliği geri almayla aynı işlemde üretilir. Yanıt kaybı ve yeniden açılışta değişmez.
         using var own = write is null ? DbWrite.Begin(_factory) : null;
         var batch = write ?? own!;
         var rows = ids.ToArray();
         _factory.Execute(batch, """
             INSERT OR REPLACE INTO Settings (Key, Value)
-            SELECT 'cancel-undo:' || l.Id, s.Id
+            SELECT 'cancel-undo:' || l.Id, s.Id || ':' || lower(hex(randomblob(16)))
             FROM Label l JOIN Shipment s ON s.Id = l.ShipmentId
             WHERE l.Id IN @rows AND l.CancelledAt IS NOT NULL AND s.Status <> 'Shipped'
             """, new { rows });
@@ -552,7 +553,9 @@ public sealed class LabelRepository
                                SELECT 1 FROM Settings WHERE Key = 'cancel-shipment:' || l.Id
                                  AND Value = l.ShipmentId || ':after') AS CancelledAfterShipment,
                            l.CancelledAt IS NOT NULL AND s.Status IS 'Shipped' AND s.SyncedAt IS NULL AS WaitingForShipment,
-                           ({PendingUndoSql}) AS PendingUndo
+                           ({PendingUndoSql}) AS PendingUndo,
+                           (SELECT substr(Value, length(s.Id) + 2) FROM Settings
+                            WHERE Key = 'cancel-undo:' || l.Id AND substr(Value, 1, length(s.Id) + 1) = s.Id || ':') AS UndoOperationId
                     FROM Label l LEFT JOIN Shipment s ON s.Id = l.ShipmentId
                     WHERE l.SyncedAt IS NULL
                 )
@@ -570,7 +573,9 @@ public sealed class LabelRepository
                 IsTentativeBackup: r.IsTentativeBackup != 0,
                 r.ProductId, r.ProductVariantId, r.ParentLabelId, r.ShipmentId,
                 r.PrintBatchId, r.PrintSeq, r.PriceCorrectedAt, r.PaidPrice, r.ServerVersion, r.Revision,
-                r.CancelledBeforeShipment != 0, !r.ReplayUndo && r.CancelledAfterShipment != 0, r.ReplayUndo))
+                r.CancelledBeforeShipment != 0, !r.ReplayUndo && r.CancelledAfterShipment != 0, r.ReplayUndo,
+                (r.ReplayUndo || r.CancelledAt is null) && Guid.TryParseExact(r.UndoOperationId, "N", out var operation)
+                    ? operation : null))
             .ToList();
     }
 
@@ -580,9 +585,9 @@ public sealed class LabelRepository
     /// sırasında değişen satır onaylanmaz; bekleyen kalır ve sonraki tur güncel hâliyle gönderir.
     ///
     /// <para><c>ServerVersion</c> yalnız sürümü bilinen onayda yazılır (<see cref="LabelPushAck.ServerVersion"/>
-    /// dolu: v2 <c>applied</c>); eski sunucunun onayı mevcut değeri korur. Sürüm Revision koşuluna BAĞLI DEĞİL:
-    /// <c>applied</c>'ın sürümü bu istemcinin kendi yazımının sonucudur, satır uçuşta yeniden düzenlense de sunucu o
-    /// sürümdedir. Yazılmasaydı sonraki gönderim eski <c>baseVersion</c> ile gider, damgalı birimde (K2/K4) sunucu
+    /// dolu: v2 <c>applied</c>). Uçuşta revizyon değişirse sürümün aktarılması için iptal birimi de kabul edilmiş
+    /// olmalıdır. Yoksa başka kopyanın damgası bekleyen iptale yetki verirdi. Kabul edilen yazımın sürümü
+    /// yazılmasaydı sonraki gönderim eski <c>baseVersion</c> ile gider, damgalı birimde (K2/K4) sunucu
     /// onu bayat sayar ve operatörün yeni düzenlemesi <c>current</c> ile sessizce geri alınırdı. Araya başka bir
     /// yazım (komut) girdiyse sunucunun sürümü daha ileridedir ve sonraki gönderim yine doğru biçimde yok sayılır.
     /// Sürüm geri gitmez (daha yeni bir <c>current</c> ya da geri doldurma sürümü ezilmez).</para>
@@ -615,7 +620,7 @@ public sealed class LabelRepository
         foreach (var ack in acks)
             if (ack.ReplayUndo) AcknowledgeUndo(conn, tx, ack.Id, ack.Revision);
         var versioned = acks.Where(a => a.ServerVersion is not null)
-            .Select(a => (object)new { id = a.Id, serverVersion = a.ServerVersion })
+            .Select(a => (object)new { id = a.Id, a.Revision, a.ServerVersion, cancelAccepted = a.CancelAccepted == true })
             .ToArray();
         if (versioned.Length > 0) conn.Execute(AppliedVersionSql, versioned, tx);
         return marked;
@@ -638,11 +643,11 @@ public sealed class LabelRepository
     // 0.9.15 geri almayı saklamaz. İşaretsiz son iptal kesin olarak sevkten sonraysa
     // etiket sevk anında etkindi. İki kuyruk da aynı dosya için bu onayı bekler.
     internal const string PendingUndoSql = $"""
-        CASE (SELECT Value FROM Settings WHERE Key = 'cancel-undo:' || l.Id)
-            WHEN s.Id THEN 1
-            WHEN s.Id || ':ack' THEN 0
-            ELSE l.StockSyncedAt IS NULL AND l.CancelledAt > s.ShippedAt AND {UnmarkedCancellationSql}
-        END
+        COALESCE((SELECT CASE
+                WHEN Value = s.Id || ':ack' THEN 0
+                WHEN Value = s.Id OR substr(Value, 1, length(s.Id) + 1) = s.Id || ':' THEN 1
+            END FROM Settings WHERE Key = 'cancel-undo:' || l.Id),
+            l.StockSyncedAt IS NULL AND l.CancelledAt > s.ShippedAt AND {UnmarkedCancellationSql})
         """;
 
     // İşareti silmek eski kuyrukta aynı geri almayı tekrar üretirdi. Ara onay
@@ -676,8 +681,9 @@ public sealed class LabelRepository
         """;
 
     private const string AppliedVersionSql =
-        @"UPDATE Label SET ServerVersion = @serverVersion
-          WHERE Id = @id AND (ServerVersion IS NULL OR ServerVersion < @serverVersion)";
+        @"UPDATE Label SET ServerVersion = @ServerVersion
+          WHERE Id = @id AND (Revision = @Revision OR @cancelAccepted)
+            AND (ServerVersion IS NULL OR ServerVersion < @ServerVersion)";
 
     private static object[] AckParams(IReadOnlyList<LabelPushAck> acks, long syncedAt, Guid licenseId)
     {
@@ -1248,6 +1254,7 @@ public sealed class LabelRepository
         public long CancelledBeforeShipment { get; init; }
         public long CancelledAfterShipment { get; init; }
         public long PendingUndo { get; init; }
+        public string? UndoOperationId { get; init; }
         public long WaitingForShipment { get; init; }
         public bool ReplayUndo => WaitingForShipment != 0 && PendingUndo != 0 && CancelledBeforeShipment == 0;
     }
@@ -1348,6 +1355,7 @@ public sealed record PrintedTotal(decimal Total, IReadOnlyList<string> LabelIds)
 /// <param name="CancelledBeforeShipment">Aynı dosyada sevkten önce iptal kanıtı. Eski kuyrukta kesin zaman sırası da geçerlidir.</param>
 /// <param name="CancelledAfterShipment">Yalnız aynı dosyanın açık sevk sonrası işareti. İşaretsiz tekrar kanıt sayılmaz.</param>
 /// <param name="ReplayUndo">Sevkten önceki geri alma gönderiliyor. Son iptal sevk onayından sonra gider.</param>
+/// <param name="UndoOperationId">Aynı geri almanın bütün denemelerinde sabit. Eski işaretlerde boş.</param>
 public sealed record LabelPushRow(
     string Id,
     string SessionId,
@@ -1377,7 +1385,8 @@ public sealed record LabelPushRow(
     long Revision,
     bool CancelledBeforeShipment = false,
     bool CancelledAfterShipment = false,
-    bool ReplayUndo = false);
+    bool ReplayUndo = false,
+    Guid? UndoOperationId = null);
 
 /// <summary>Bir gönderim onayı (<see cref="LabelRepository.MarkSyncedBatch"/>).</summary>
 /// <param name="Revision">Gönderilen satırın <c>Revision</c>'ı (F05).</param>
@@ -1387,9 +1396,10 @@ public sealed record LabelPushRow(
 /// <param name="ServerShipmentId">Sunucudaki kargo bağı ("N" biçiminde; bağ yoksa boş). Yalnız mod On'da yazılır
 /// (K4, §5.2).</param>
 /// <param name="ReplayUndo">Ara onay yalnız geri alma adımını tamamlar.</param>
+/// <param name="CancelAccepted">İptal birimi kabul edildiyse uçuşta değişen satır da yazımın sürümünü alabilir.</param>
 public readonly record struct LabelPushAck(
     string Id, long Revision, int? ServerVersion, bool ServerShipmentKnown = false, string? ServerShipmentId = null,
-    bool ReplayUndo = false);
+    bool ReplayUndo = false, bool? CancelAccepted = null);
 
 /// <summary>"Basılanlar" sekmesinin satırı (göç 048). <see cref="BatchKey"/> grubun anahtarıdır:
 /// basışın kimliği, 048 öncesi basılmış etiketlerde aynı PrintedAt'i taşıyanlar tek grup.

@@ -2339,6 +2339,34 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.ToTable("Orders");
                 });
 
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrderUndoReceipt", b =>
+                {
+                    b.Property<Guid>("LicenseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ReplicaId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<bool>("CancelAccepted")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("IgnoredJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("SyncVersion")
+                        .HasColumnType("int");
+
+                    b.HasKey("LicenseId", "OrderId", "ReplicaId", "OperationId");
+
+                    b.ToTable("OrderUndoReceipts");
+                });
+
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrphanedMediaObject", b =>
                 {
                     b.Property<Guid>("Id")
@@ -5238,6 +5266,16 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Navigation("License");
 
                     b.Navigation("Session");
+                });
+
+            modelBuilder.Entity("OrderDeck.LicenseServer.Domain.OrderUndoReceipt", b =>
+                {
+                    b.HasOne("OrderDeck.LicenseServer.Domain.Order", null)
+                        .WithMany()
+                        .HasForeignKey("LicenseId", "OrderId")
+                        .HasPrincipalKey("LicenseId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("OrderDeck.LicenseServer.Domain.PasswordResetToken", b =>

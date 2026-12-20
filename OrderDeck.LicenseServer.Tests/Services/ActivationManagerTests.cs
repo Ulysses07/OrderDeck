@@ -1,5 +1,6 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
@@ -73,6 +74,47 @@ public class ActivationManagerTests : IClassFixture<ApiFactory>
         (await SendAsync(report, new { licenseKey, hardwareFingerprint, salesSyncQueueEmpty = true }))
             .SalesSyncQueueEmpty.Should().BeTrue();
         (await SendAsync("activate", device)).SalesSyncQueueEmpty.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task IlkTemizlemeCakisirsa_BosKuyrukKanitiKalmaz(bool? empty)
+    {
+        var (customer, license) = await SeedAsync();
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var device = Guid.NewGuid().ToString("N");
+        var manager = services.GetRequiredService<ActivationManager>();
+        var initial = await manager.ActivateAsync(license.LicenseKey, customer.Id, device, null);
+        var hook = new FirstClearConflict(async () =>
+        {
+            (await manager.HeartbeatAsync(license.LicenseKey, customer.Id, device, null, "0.9.16", true)).Should().BeTrue();
+        });
+        var options = new DbContextOptionsBuilder<LicenseDbContext>(
+            services.GetRequiredService<DbContextOptions<LicenseDbContext>>()).AddInterceptors(hook).Options;
+        await using var db = new LicenseDbContext(options);
+        (await new ActivationManager(db).HeartbeatAsync(license.LicenseKey, customer.Id, device, null, "0.9.16", empty))
+            .Should().BeTrue();
+        hook.Fired.Should().BeTrue();
+        var row = await db.Activations.AsNoTracking().SingleAsync(a => a.Id == initial.Id);
+        row.OrderReturnsVersionAt.Should().BeNull();
+        row.SalesSyncQueueEmpty.Should().BeNull();
+    }
+
+    // InMemory satır sürümü üretmediğinden araya giren kaydın ardından yalnız ilk yazımda çakışma üret.
+    private sealed class FirstClearConflict(Func<Task> write) : SaveChangesInterceptor
+    {
+        public bool Fired { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Fired) return result;
+            Fired = true;
+            await write();
+            throw new DbUpdateConcurrencyException();
+        }
     }
 
     [Fact]

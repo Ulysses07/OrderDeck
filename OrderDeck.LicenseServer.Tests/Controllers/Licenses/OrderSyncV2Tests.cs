@@ -131,6 +131,37 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         fresh.Version.Should().Be(saved.SyncVersion);
     }
 
+    [Fact]
+    public async Task V2_geri_alma_tekrari_ilk_karari_korur_paketteki_diger_siparisi_engellemez()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var replica = Guid.NewGuid();
+        var sale = NewItem(null);
+        await PushV2Async(client, licenseId, replica, sale);
+        await SeedAsync(sale.Id, o =>
+        {
+            o.Price = 80m;
+            o.PriceSetAt = o.CancelSetAt = DateTimeOffset.UtcNow;
+            o.SyncVersion = 7;
+        });
+        var undo = sale with { BaseVersion = 6, ReplayUndo = true, UndoOperationId = Guid.NewGuid() };
+        var first = (await PushV2Async(client, licenseId, replica, undo)).Single();
+        first.CancelAccepted.Should().BeFalse();
+        first.Status.Should().Be("ignored");
+        first.IgnoredUnits.Should().Equal("price");
+        first.Version.Should().Be(8);
+
+        // Aynı işlem kimliği başka siparişte ilk kez geliyor. İlk siparişte güncel sürüm de kararı değiştirmez.
+        var other = NewItem(null) with { ReplayUndo = true, UndoOperationId = undo.UndoOperationId };
+        var rows = await PushV2Async(client, licenseId, replica, undo with { BaseVersion = first.Version }, other);
+        rows.Select(r => r.Id).Should().Equal(sale.Id, other.Id);
+        rows[0].Should().BeEquivalentTo(first);
+        (await LoadAsync(sale.Id)).SyncVersion.Should().Be(8);
+        rows[1].Status.Should().Be("applied");
+        rows[1].CancelAccepted.Should().BeTrue();
+        (await LoadAsync(other.Id)).SyncVersion.Should().Be(rows[1].Version!.Value);
+    }
+
     /// <summary>
     /// K3 (§4.2): şu anda komutla iptal edilmiş siparişe gelen baskı alınmaz; v2'ye <c>ignoredUnits: [print]</c>,
     /// <c>cancelled-elsewhere</c> döner — istemci "kâğıdı imha et" der.
@@ -403,7 +434,8 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         bool CancelledBeforeShipment = false,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
         bool CancelledAfterShipment = false,
-        bool ReplayUndo = false);
+        bool ReplayUndo = false,
+        Guid? UndoOperationId = null);
 
     internal sealed record V2Result(
         Guid Id,
@@ -414,7 +446,8 @@ public sealed class OrderSyncV2Tests : IClassFixture<LogApiFactory>
         List<string> IgnoredUnits,
         string? Reason,
         SalesOrderItem? Current,
-        bool? CancelAccepted = null);
+        bool? CancelAccepted = null,
+        bool UndoReceiptOnly = false);
 
     internal static Item NewItem(Guid? sessionId) => new(
         Id: Guid.NewGuid(),

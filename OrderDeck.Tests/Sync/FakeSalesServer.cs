@@ -285,6 +285,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         lock (_gate) return _orders.TryGetValue(id, out var o) ? o with { } : null;
     }
     private readonly Dictionary<Guid, ServerOrder> _orders = new();
+    private readonly Dictionary<(Guid License, Guid Order, Guid Replica, Guid Operation), OrderResultBody> _undoReceipts = new();
 
     /// <summary>Sunucudaki kargo dosyası.</summary>
     public ServerShipment? Shipment(Guid id)
@@ -773,9 +774,24 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
             var window = envelope is { } w && IsOpeningWindow(licenseId, w.ReplicaId, w.SeenMode);
             if (envelope is { } e) Touch(licenseId, e.ReplicaId, e.SeenMode);
             var affectedShipments = new List<Guid>();
-            foreach (var order in body.Orders.GroupBy(o => o.Id).Select(g => g.Last()))
+            var orders = body.Orders.GroupBy(o => o.Id).Select(g => g.Last()).ToList();
+            foreach (var order in orders)
             {
                 _orders.TryGetValue(order.Id, out var current);
+                if (v2 && order.CancelledAt is null && order.UndoOperationId is { } operation && operation != Guid.Empty
+                    && _undoReceipts.TryGetValue((licenseId, order.Id, envelope!.ReplicaId, operation), out var receipt))
+                {
+                    var includeCurrent = receipt.Status != "applied" || (order.ReplayUndo && receipt.CancelAccepted == false);
+                    results.Add(receipt with
+                    {
+                        UndoReceiptOnly = !order.ReplayUndo,
+                        ShipmentId = current?.Row.ShipmentId,
+                        SessionReleasedAt = current?.SessionReleasedAt,
+                        Current = includeCurrent && current is not null ? CurrentItem(current) : null,
+                    });
+                    if (current is not null) echoed.Add(current);
+                    continue;
+                }
                 if (OrderVerdicts.TryGetValue(order.Id, out var verdict))
                 {
                     if (verdict.WithoutCurrent)
@@ -818,7 +834,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     }
                     var linkAllowed = Mode != 1 || window;
                     var insertRow = v2
-                        ? order with { BaseVersion = null, ShipmentId = linkAllowed ? order.ShipmentId : null, ReplayUndo = false }
+                        ? order with { BaseVersion = null, ShipmentId = linkAllowed ? order.ShipmentId : null, ReplayUndo = false, UndoOperationId = null }
                         : WithoutV2Fields(order);
                     // KVKK (§9, §4.2): ayar açıkken asıl kaydı silinmiş müşteriye geç gelen ekleme metni geri getirmez.
                     if (ScrubOrderTextOnPurge && ResolveCustomer(order.CustomerId).Canonical?.PurgedAt is not null)
@@ -830,9 +846,9 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                     var linkIgnored = v2 && order.ShipmentId is not null && !linkAllowed;
                     results.Add(linkIgnored
                         ? new OrderResultBody(order.Id, inserted.Version, inserted.Row.ShipmentId, inserted.SessionReleasedAt,
-                            "ignored", ["shipment"], "shipment-server-owned", CurrentItem(inserted), order.ReplayUndo ? true : null)
+                            "ignored", ["shipment"], "shipment-server-owned", CurrentItem(inserted), true)
                         : new OrderResultBody(order.Id, inserted.Version, inserted.Row.ShipmentId, inserted.SessionReleasedAt,
-                            "applied", Array.Empty<string>(), null, null, order.ReplayUndo ? true : null));
+                            "applied", Array.Empty<string>(), null, null, true));
                     continue;
                 }
 
@@ -855,7 +871,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                         && linkedShipment.Row.Status == "shipped",
                     Returned: _returnedOrders.Contains(order.Id));
                 var (merged, changedUnits, ignored, writable) = UnitRule(current, order, v2, context);
-                bool? cancelAccepted = order.ReplayUndo ? writable : null;
+                var cancelAccepted = writable;
                 var row = PutOrder(licenseId, current with { Row = merged, Version = current.Version + 1, UpdatedAt = now });
                 if (Mode == 1 && changedUnits.Overlaps(["price", "cancel", "backup", "shipment"]))
                 {
@@ -866,7 +882,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                 if (ignored.Count == 0)
                 {
                     results.Add(new OrderResultBody(order.Id, row.Version, row.Row.ShipmentId, row.SessionReleasedAt,
-                        "applied", Array.Empty<string>(), null, cancelAccepted == false ? CurrentItem(row) : null, cancelAccepted));
+                        "applied", Array.Empty<string>(), null, order.ReplayUndo && !cancelAccepted ? CurrentItem(row) : null, cancelAccepted));
                     continue;
                 }
                 var rejection = ignored.FirstOrDefault(
@@ -876,6 +892,14 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
                 results.Add(new OrderResultBody(order.Id, row.Version, row.Row.ShipmentId, row.SessionReleasedAt,
                     rejection.Reason is null ? "ignored" : "rejected", ignored.Select(i => i.Unit).Distinct().ToList(),
                     reason, CurrentItem(row), cancelAccepted));
+            }
+
+            if (v2)
+            {
+                foreach (var (item, result) in orders.Zip(results))
+                    if (item.CancelledAt is null && item.UndoOperationId is { } operation && operation != Guid.Empty
+                        && result.Version is not null)
+                        _undoReceipts.TryAdd((licenseId, item.Id, envelope!.ReplicaId, operation), result);
             }
 
             // K7 (mod On): kabul edilen fiyat, iptal, yedek ve bağ değişikliği ilgili türetilmiş dosyaları yeniden türetir.
@@ -4024,6 +4048,7 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
         string? PrintBatchId, int? PrintSeq, DateTimeOffset? PriceCorrectedAt, decimal? PaidPrice, Guid? ShipmentId)
     {
         public bool ReplayUndo { get; init; }
+        public Guid? UndoOperationId { get; init; }
 
         /// <summary>Birim alanları (spec §2) akış öğesinden; oluşum alanları değişmez.</summary>
         public OrderBody WithUnits(OrderItemBody item) => this with
@@ -4076,7 +4101,8 @@ internal sealed partial class FakeSalesServer : HttpMessageHandler
     /// <summary><c>LicensesSessionsSyncController.SyncedOrderV2Dto</c>.</summary>
     internal sealed record OrderResultBody(
         Guid Id, int? Version, Guid? ShipmentId, DateTimeOffset? SessionReleasedAt, string Status,
-        IReadOnlyList<string> IgnoredUnits, string? Reason, OrderItemBody? Current, bool? CancelAccepted = null);
+        IReadOnlyList<string> IgnoredUnits, string? Reason, OrderItemBody? Current, bool? CancelAccepted = null,
+        bool UndoReceiptOnly = false);
 
     /// <summary><c>SalesOrderItem</c> (sunucu, <c>Services/Sync/SalesFeedItems.cs</c>).</summary>
     internal sealed record OrderItemBody(

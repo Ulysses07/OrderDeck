@@ -78,6 +78,29 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                 columns: new[] { "LicenseId", "Id" });
 
             migrationBuilder.CreateTable(
+                name: "OrderUndoReceipts",
+                columns: table => new
+                {
+                    LicenseId = table.Column<Guid>(type: "uniqueidentifier", nullable: false),
+                    OrderId = table.Column<Guid>(type: "uniqueidentifier", nullable: false),
+                    ReplicaId = table.Column<Guid>(type: "uniqueidentifier", nullable: false),
+                    OperationId = table.Column<Guid>(type: "uniqueidentifier", nullable: false),
+                    SyncVersion = table.Column<int>(type: "int", nullable: false),
+                    CancelAccepted = table.Column<bool>(type: "bit", nullable: false),
+                    IgnoredJson = table.Column<string>(type: "nvarchar(max)", nullable: true)
+                },
+                constraints: table =>
+                {
+                    table.PrimaryKey("PK_OrderUndoReceipts", x => new { x.LicenseId, x.OrderId, x.ReplicaId, x.OperationId });
+                    table.ForeignKey(
+                        name: "FK_OrderUndoReceipts_Orders_LicenseId_OrderId",
+                        columns: x => new { x.LicenseId, x.OrderId },
+                        principalTable: "Orders",
+                        principalColumns: new[] { "LicenseId", "Id" },
+                        onDelete: ReferentialAction.Cascade);
+                });
+
+            migrationBuilder.CreateTable(
                 name: "ReturnBatches",
                 columns: table => new
                 {
@@ -215,6 +238,9 @@ namespace OrderDeck.LicenseServer.Data.Migrations
             migrationBuilder.DropForeignKey(
                 name: "FK_Orders_ReturnBatches_LicenseId_ReturnBatchId",
                 table: "Orders");
+
+            migrationBuilder.DropTable(
+                name: "OrderUndoReceipts");
 
             migrationBuilder.DropTable(
                 name: "PendingExchanges");

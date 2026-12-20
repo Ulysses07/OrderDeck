@@ -166,8 +166,8 @@ public sealed class ActivationManager
     /// <c>LastSeenAt</c> ile aynı sunucu anıyla dolar (eski sürüm de kaydedilir, açılış onu karşılaştırır). Sürümsüz ya da
     /// bozuk bildirimde kanıt boş kalır, <c>AppVersion</c> bugünkü gibi korunur.
     /// <para>İkinci yazım başarısız olursa ilk temizleme geri alınmaz (hata çağırana gider; <c>validate</c> onu yutar ve
-    /// 200 döner). Araya başka bir bildirim girip satır sürümünü değiştirdiyse geciken istek yeniden denemez: eski kanıtı
-    /// daha yeni bir bildirimin üstüne canlandırmaz; satır hâlâ etkinse true döner.</para>
+    /// 200 döner). Çakışmada olumlu kanıt yeniden yazılmaz. Kuyruğun boş olduğunu doğrulamayan bildirimin
+    /// ilk temizlemesi çakışırsa yalnız temizleme yinelenir. Satır hâlâ etkinse true döner.</para>
     /// </summary>
     public async Task<bool> HeartbeatAsync(
         string licenseKey, Guid customerId, string hardwareFingerprint, string? legacyFingerprint,
@@ -185,19 +185,39 @@ public sealed class ActivationManager
         }
         if (activation is null) return false;
 
+        var id = activation.Id;
+        var versionKnown = ClientVersion.Parse(appVersion) is not null;
         try
         {
-            // İlk okumanın sürümünü kaybedersek bu bildirimi yeni sürümle tekrar yazamayız.
-            activation.OrderReturnsVersionAt = null;
-            activation.SalesSyncQueueEmpty = null;
-            _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
-            await _db.SaveChangesAsync(ct);
+            var clearOnly = false;
+            while (true)
+            {
+                activation.OrderReturnsVersionAt = null;
+                activation.SalesSyncQueueEmpty = null;
+                // Boş satırda da yaz. İlk temizlemesini bitirmiş bir olumlu bildirimin sürümü geçersizleşmeli.
+                _db.Entry(activation).Property(a => a.OrderReturnsVersionAt).IsModified = true;
+                try
+                {
+                    await _db.SaveChangesAsync(ct);
+                    break;
+                }
+                catch (DbUpdateConcurrencyException) when (salesSyncQueueEmpty != true || !versionKnown)
+                {
+                    // Önceki doğrulama tam bu arada true yazmış olabilir. Sadece kanıtı düşür,
+                    // çakışan bildirimin sürümünü, zamanını veya parmak izini yeniden yazma.
+                    _db.ChangeTracker.Clear();
+                    activation = await _db.Activations.SingleOrDefaultAsync(a => a.Id == id && a.DeactivatedAt == null, ct);
+                    if (activation is null) return false;
+                    clearOnly = true;
+                }
+            }
+            if (clearOnly) return true;
 
             var now = DateTimeOffset.UtcNow;
             activation.LastSeenAt = now;
             if (appVersion is not null) activation.AppVersion = appVersion;
             if (migrate) activation.HardwareFingerprint = hardwareFingerprint;
-            if (ClientVersion.Parse(appVersion) is not null)
+            if (versionKnown)
             {
                 activation.OrderReturnsVersionAt = now;
                 activation.SalesSyncQueueEmpty = salesSyncQueueEmpty;
@@ -208,9 +228,7 @@ public sealed class ActivationManager
         catch (DbUpdateConcurrencyException)
         {
             // Daha yeni bir bildirim (ya da devre dışı bırakma) satırı değiştirdi; geciken yazım yinelenmez.
-            var id = activation.Id;
-            foreach (var entry in _db.ChangeTracker.Entries().ToList())
-                entry.State = EntityState.Detached;
+            _db.ChangeTracker.Clear();
             return await _db.Activations.AsNoTracking().AnyAsync(a => a.Id == id && a.DeactivatedAt == null, ct);
         }
     }
