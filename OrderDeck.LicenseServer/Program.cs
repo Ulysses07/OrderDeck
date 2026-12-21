@@ -424,6 +424,9 @@ public class Program
         // onayı) kalkar, geri almada yeniden sorulur, koşucu saklı kararı uygulamadan önce ve 5 dakikalık iş kalanı yeniden okur. Karar
         // servisi, koşucu ve iş kullanır; kaydetmez. BankHasher İSTEMEZ.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.ShortageTracker>();
+        // Banka kargo adımının eşik sorusu kişi havuzundan (birleşik müşteri spec'i 2026-12-21 §7.1): koşucu, karar servisi ve Shortage
+        // izleyicisi okur; salt okuma, kilit almaz. Karar satırda kalır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Shipping.PersonThresholdPool>();
         // Kargo adımının 5 dakikalık işi ve günlük uyarısı (spec 2026-10-10 §4.6.1-3/4/5, §14; S3d): vadesi gelen adımları koşucuya
         // verir, kapanmış dosyada karar sorusunu ve kalanı kapanan Shortage sorusunu (Karar 19) kaldırır, bir günü geçen adımı
         // yöneticiye yazar; takvim ScheduleShippingStepJobs'ta.

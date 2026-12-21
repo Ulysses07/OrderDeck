@@ -11,10 +11,12 @@ using Kit = OrderDeck.LicenseServer.Tests.Controllers.Licenses.SalesCommandTestK
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 
 /// <summary>
-/// <c>attach-shipment</c> kişi kapsamında, gerçek SQL Server'da (birleşik müşteri spec'i 2026-12-21 §7.1, §8; plan Görev 2).
+/// <c>attach-shipment</c> ve <c>shipment-decision</c> kişi kapsamında, gerçek SQL Server'da (birleşik müşteri spec'i 2026-12-21
+/// §7.1, §8; plan Görev 2, 3).
 /// Kişi: açılan anahtarın asıl kaydı ve aynı <c>GroupId</c>'yi taşıyan bütün asıl kayıtlar (gruplu kişide silinmişler
 /// dahil, A3) ve kopyaları. Adaylar ve açık dosyalar kişiden okunur; her sipariş kendi üyesinin dosyasına bağlanır (dosya
-/// satırda, havuz kişinin), sunucu boş dosya açmaz. Kişi kapsamı yalnız 0.9.16+ masaüstüne ve
+/// satırda, havuz kişinin), sunucu boş dosya açmaz; karar kişinin bütün açık dosyalarına uygulanır. Kişi kapsamı yalnız 0.9.16+
+/// masaüstüne ve
 /// <c>CustomerPersonScope:Enabled</c> açıkken uygulanır; aksi bugünkü satır kapsamı.
 /// </summary>
 public sealed partial class SalesCommandsRelationalTests
@@ -355,6 +357,146 @@ public sealed partial class SalesCommandsRelationalTests
 
         HasShipmentId(reply).Should().BeFalse("anahtar kapalı: A'dan attach B'yi görmez");
         (await ReloadAsync(kit, ofB)).Should().OnlyContain(o => o.ShipmentId == null);
+        kit.Client.Dispose();
+    }
+
+    // ── shipment-decision kişi havuzunda (plan Görev 3) ─────────────────────────
+
+    private async Task<Kit.CommandResponse> DecideOkAsync(
+        Kit kit, Guid shipmentId, string decision, string userAgent = PersonUa)
+    {
+        var version = (await kit.ShipmentAsync(shipmentId)).Version;
+        var resp = await kit.SendAsync(kit.ShipmentDecision(Guid.NewGuid(), shipmentId, decision, version), userAgent);
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        return await Kit.ReadAsync(resp);
+    }
+
+    private static List<Guid> DecidedIds(Kit.CommandResponse reply) =>
+        reply.Result.GetProperty("decided").EnumerateArray().Select(e => e.GetProperty("id").GetGuid()).ToList();
+
+    [Fact]
+    public async Task Karar_kisinin_butun_uyelerinin_acik_dosyalarina_uygulanir()
+    {
+        var g = NewGroup();
+        var a = await SeedMemberAsync(_kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(_kit, g);
+        var fileA = await _kit.SeedShipmentAsync(N(a), ShipmentStatus.Pending, 100m, derived: true);
+        var fileB = await _kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 200m, derived: true);
+
+        var reply = await DecideOkAsync(_kit, fileA.Id, ShipmentDecisionCommandHandler.Hold);
+
+        (await _kit.ShipmentAsync(fileA.Id)).Status.Should().Be(ShipmentStatus.Held);
+        (await _kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Held, "havuz kişinindir: B'nin dosyası da");
+        DecidedIds(reply).Should().BeEquivalentTo([fileA.Id, fileB.Id]);
+    }
+
+    [Fact]
+    public async Task Silinmis_uyenin_dosyasi_havuza_girer_ve_kararla_kargolanir()
+    {
+        var g = NewGroup();
+        var a = await SeedMemberAsync(_kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(_kit, g, purged: true);
+        var session = await _kit.SeedSessionAsync(Kit.Phase.Released);
+        var fileA = await _kit.SeedShipmentAsync(N(a), ShipmentStatus.Pending, 50m, derived: true);
+        await _kit.SeedOrderAsync(session, o => { o.CustomerId = N(a); o.ShipmentId = fileA.Id; o.Price = 50m; });
+        var fileB = await _kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 160m, derived: true);
+        await _kit.SeedOrderAsync(session, o => { o.CustomerId = N(b); o.ShipmentId = fileB.Id; o.Price = 70m; });
+        await _kit.SeedOrderAsync(session, o => { o.CustomerId = N(b); o.ShipmentId = fileB.Id; o.Price = 90m; });
+
+        var reply = await DecideOkAsync(_kit, fileA.Id, ShipmentDecisionCommandHandler.ShipNow);
+
+        (await _kit.ShipmentAsync(fileA.Id)).Status.Should().Be(ShipmentStatus.Shipped);
+        var shippedB = await _kit.ShipmentAsync(fileB.Id);
+        shippedB.Status.Should().Be(ShipmentStatus.Shipped, "A3: silinmiş üyenin dosyası kişinin havuzunda");
+        shippedB.CustomerId.Should().Be(N(b), "dosya satırda kalır");
+        DecidedIds(reply).Should().Contain(fileB.Id);
+    }
+
+    [Fact]
+    public async Task Silinmis_uyenin_dosyasina_karar_kisinin_butun_kilitlerini_alir()
+    {
+        // A3: hedef silinmiş B'nin dosyası; kilit kümesi canlı A'yı da içerir. A'nın kilidi başka işlemde tutulurken komut
+        // onu bekler.
+        var g = NewGroup();
+        var a = await SeedMemberAsync(_kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(_kit, g, purged: true);
+        var fileB = await _kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 100m, derived: true);
+        var limit = TimeSpan.FromSeconds(4);
+        HttpResponseMessage resp;
+        bool waited;
+
+        await using (var holder = NewDb())
+        await using (var held = await holder.Database.BeginTransactionAsync())
+        {
+            await SalesCommandLock.AcquireAsync(holder, SalesCommandLock.ShipmentResource(_kit.LicenseId, N(a)),
+                TimeSpan.FromSeconds(5), CancellationToken.None);
+            var decide = Task.Run(() => _kit.SendAsync(
+                _kit.ShipmentDecision(Guid.NewGuid(), fileB.Id, ShipmentDecisionCommandHandler.Hold, fileB.Version), PersonUa));
+            waited = await AppLockWaiterProbe.WaitForWaiterAsync(_connectionString, limit, CancellationToken.None);
+            await held.RollbackAsync();
+            resp = await decide.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+
+        waited.Should().BeTrue("karar kişinin bütün üyelerinin ship kilidini alır, hedef silinmiş üyenin dosyası olsa da");
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await _kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Held);
+    }
+
+    [Fact]
+    public async Task Ayir_sonrasi_karar_yalniz_kendi_satirinin_dosyalarina()
+    {
+        // Review Focus 5: iki üyenin açık dosyası birlikte Beklet'e alındı, sonra Ayır.
+        var g = NewGroup();
+        var a = await SeedMemberAsync(_kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(_kit, g);
+        var fileA = await _kit.SeedShipmentAsync(N(a), ShipmentStatus.Pending, 100m, derived: true);
+        var fileB = await _kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 200m, derived: true);
+        await DecideOkAsync(_kit, fileA.Id, ShipmentDecisionCommandHandler.Hold);
+        (await _kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Held, "ön koşul: birlikte bekletildi");
+        await _kit.WithDbAsync(async db =>
+        {
+            foreach (var row in await db.WpfCustomerProjections.Where(p => p.LicenseId == _kit.LicenseId && p.GroupId == g)
+                         .ToListAsync())
+                row.GroupId = null;
+        });
+
+        var reply = await DecideOkAsync(_kit, fileA.Id, ShipmentDecisionCommandHandler.ShipNow);
+
+        (await _kit.ShipmentAsync(fileA.Id)).Status.Should().Be(ShipmentStatus.Shipped);
+        (await _kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Held, "Ayır'dan sonra B ayrı kişi");
+        DecidedIds(reply).Should().Equal(fileA.Id);
+    }
+
+    [Fact]
+    public async Task Surum_0915_karari_satir_kapsaminda()
+    {
+        var g = NewGroup();
+        var a = await SeedMemberAsync(_kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(_kit, g);
+        var fileA = await _kit.SeedShipmentAsync(N(a), ShipmentStatus.Pending, 100m, derived: true);
+        var fileB = await _kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 200m, derived: true);
+
+        var reply = await DecideOkAsync(_kit, fileA.Id, ShipmentDecisionCommandHandler.Hold, RowUa);
+
+        (await _kit.ShipmentAsync(fileA.Id)).Status.Should().Be(ShipmentStatus.Held);
+        (await _kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Pending, "eski masaüstü: yalnız hedefin satırı");
+        DecidedIds(reply).Should().Equal(fileA.Id);
+    }
+
+    [Fact]
+    public async Task Anahtar_kapaliyken_karar_satir_kapsaminda()
+    {
+        using var off = new ScopeOffFactory(_connectionString);
+        var kit = await Kit.CreateAsync(off);
+        var g = NewGroup();
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var fileA = await kit.SeedShipmentAsync(N(a), ShipmentStatus.Pending, 100m, derived: true);
+        var fileB = await kit.SeedShipmentAsync(N(b), ShipmentStatus.Pending, 200m, derived: true);
+
+        await DecideOkAsync(kit, fileA.Id, ShipmentDecisionCommandHandler.Hold);
+
+        (await kit.ShipmentAsync(fileB.Id)).Status.Should().Be(ShipmentStatus.Pending, "anahtar kapalı: bugünkü satır havuzu");
         kit.Client.Dispose();
     }
 

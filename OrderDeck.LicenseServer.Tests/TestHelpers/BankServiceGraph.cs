@@ -50,13 +50,20 @@ internal static class BankServiceGraph
         var trigger = new ShippingStepTrigger(jobs ?? new BackgroundJobClient(new MemoryStorage()),
             NullLogger<ShippingStepTrigger>.Instance);
         var decisions = new BankPaymentDecisionService(db, reconciler, expectations, traces, new PaymentAllocationWriter(db), effects,
-            reader, trigger, new ShortageTracker(db, expectations, ids), bankOptions, Options.Create(sales ?? new SalesSyncOptions()),
+            reader, trigger, new ShortageTracker(db, expectations, ids, ThresholdPool(db, ids)), bankOptions,
+            Options.Create(sales ?? new SalesSyncOptions()),
             NullLogger<BankPaymentDecisionService>.Instance);
         var notifier = new BankTransferNotifier(db, sender, bankOptions, NullLogger<BankTransferNotifier>.Instance);
         var sweep = new BankMatchSweepJob(db, reconciler, decisions, notifier, bankOptions, NullLogger<BankMatchSweepJob>.Instance);
         var job = new PaymentMatchReconcileJob(db, reconciler, decisions, NullLogger<PaymentMatchReconcileJob>.Instance);
         return (matcher, reconciler, decisions, sweep, job, reader, notifier);
     }
+
+    /// <summary>Banka adımının eşik havuzu (birleşik müşteri spec'i 2026-12-21 §7.1), verilen bağlamla; kişi kapsamı varsayılan
+    /// ayarla (açık).</summary>
+    public static PersonThresholdPool ThresholdPool(LicenseDbContext db, CustomerIdResolver ids) =>
+        new(db, new PersonScopeReader(db, ids, new FixedOptionsMonitor<CustomerPersonScopeOptions>(new CustomerPersonScopeOptions()),
+            NullLogger<PersonScopeReader>.Instance));
 
     /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı, ödeme
     /// kararı etkileri ve havale okuyucusu dahil (S3b), kargo koşucusunun tetiği ve <c>Shortage</c> izleyicisi (S3d), yayıncıya havale
@@ -79,10 +86,23 @@ internal static class BankServiceGraph
         services.AddScoped<BankTransferReader>();
         services.TryAddSingleton<IBackgroundJobClient>(_ => new BackgroundJobClient(new MemoryStorage()));
         services.AddScoped<ShippingStepTrigger>();
+        services.AddOptions<CustomerPersonScopeOptions>();
+        services.TryAddScoped<PersonScopeReader>();
+        services.AddScoped<PersonThresholdPool>();
         services.AddScoped<ShortageTracker>();
         services.AddScoped<BankPaymentDecisionService>();
         services.AddScoped<BankTransferNotifier>();
         services.AddScoped<BankMatchSweepJob>();
         return services;
+    }
+
+    /// <summary>Sabit değerli ayar izleyicisi (değişiklik bildirmez).</summary>
+    private sealed class FixedOptionsMonitor<T>(T value) : IOptionsMonitor<T>
+    {
+        public T CurrentValue => value;
+
+        public T Get(string? name) => value;
+
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
     }
 }

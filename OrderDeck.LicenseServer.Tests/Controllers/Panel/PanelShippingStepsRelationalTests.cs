@@ -166,11 +166,13 @@ public sealed class PanelShippingStepsRelationalTests : IAsyncLifetime
         var expectations = new PaymentExpectationReader(db, people, ids, new BankPaymentTraces(db), bank);
         var deriver = new ShipmentAmountDeriver(db);
         var releaser = new SessionReleaser(db);
+        var thresholdPool = BankServiceGraph.ThresholdPool(db, ids);
         return new ShippingStepDecisionService(db, deriver, releaser, ids,
-            new ShippingStepCandidates(db, deriver, releaser, ids, people, expectations), new ShortageTracker(db, expectations, ids),
+            new ShippingStepCandidates(db, deriver, releaser, ids, people, expectations),
+            new ShortageTracker(db, expectations, ids, thresholdPool),
             new LabelRuleApplier(db, NullLogger<LabelRuleApplier>.Instance),
             new ShippingStepTrigger(new BackgroundJobClient(new MemoryStorage()), NullLogger<ShippingStepTrigger>.Instance),
-            NullLogger<ShippingStepDecisionService>.Instance);
+            thresholdPool, NullLogger<ShippingStepDecisionService>.Instance);
     }
 
     private LicenseDbContext NewSqlDb(IInterceptor? interceptor = null)

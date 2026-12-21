@@ -356,16 +356,30 @@ public sealed class SalesCommandScope
     /// (<c>CustomerIdentityMerger</c>), <paramref name="alsoCustomerId"/> taşınmamış bir kopya yazımı içindir.
     /// Dosyalar bağlı siparişlerden ÖNCE yüklenmeli (<see cref="LoadShipmentsAsync"/>'in sıra gerekçesi).
     /// </summary>
-    public async Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(
-        string customerId, string? alsoCustomerId, CancellationToken ct)
+    public Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(
+        string customerId, string? alsoCustomerId, CancellationToken ct) =>
+        LoadOpenOfAsync(new[] { customerId, alsoCustomerId ?? customerId }.Distinct().ToList(), ct);
+
+    /// <summary>
+    /// Kargo kararının havuzu (<see cref="ShipmentDecisionCore"/>): <paramref name="pool"/>'un müşterilerinin ve hedefin müşterisinin
+    /// açık (Pending ya da Held) dosyaları, İZLEYEREK ve en yenisi başta (birleşik müşteri spec'i 2026-12-21 §7.1: masaüstü kararında
+    /// kişinin, banka adımında satırın havuzu). Dosyalar bağlı siparişlerden ÖNCE yüklenmeli.
+    /// </summary>
+    internal Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(PoolScope pool, Shipment target, CancellationToken ct) =>
+        LoadOpenOfAsync(pool.CustomersWith(target).ToList(), ct);
+
+    /// <summary>Müşterilerin açık dosyaları, izleyerek; 1000'i aşan anahtar listesi parçalanır (SQL Server'ın 2100 parametre
+    /// sınırı, <see cref="PersonScopeReader.LoadChunk"/>).</summary>
+    private async Task<IReadOnlyList<Shipment>> LoadOpenOfAsync(IReadOnlyList<string> customers, CancellationToken ct)
     {
-        var customers = new[] { customerId, alsoCustomerId ?? customerId }.Distinct().ToList();
-        var open = await _db.Shipments
-            .Where(s => s.LicenseId == LicenseId && customers.Contains(s.CustomerId)
-                        && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
-            .ToListAsync(ct);
+        var open = new List<Shipment>();
+        foreach (var chunk in customers.Chunk(PersonScopeReader.LoadChunk).Select(c => c.ToList()))
+            open.AddRange(await _db.Shipments
+                .Where(s => s.LicenseId == LicenseId && chunk.Contains(s.CustomerId)
+                            && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
+                .ToListAsync(ct));
         foreach (var shipment in open) _shipments.TryAdd(shipment.Id, shipment);
-        return NewestFirst(open);
+        return NewestFirst(open.DistinctBy(s => s.Id));
     }
 
     /// <summary>
@@ -374,16 +388,8 @@ public sealed class SalesCommandScope
     /// kişide silinmişler dahil, A3) bütün açık dosyaları. Kapsam kilit altında okunmuş olmalı. Dosyalar bağlı
     /// siparişlerden ÖNCE yüklenmeli (<see cref="LoadShipmentsAsync"/>'in sıra gerekçesi).
     /// </summary>
-    public async Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(PersonScope person, CancellationToken ct)
-    {
-        var customers = person.ActionMembers.ToList();
-        var open = await _db.Shipments
-            .Where(s => s.LicenseId == LicenseId && customers.Contains(s.CustomerId)
-                        && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
-            .ToListAsync(ct);
-        foreach (var shipment in open) _shipments.TryAdd(shipment.Id, shipment);
-        return NewestFirst(open);
-    }
+    public Task<IReadOnlyList<Shipment>> LoadOpenShipmentsAsync(PersonScope person, CancellationToken ct) =>
+        LoadOpenOfAsync(person.ActionMembers, ct);
 
     /// <summary>Dosyalar en yenisi başta: <c>CreatedAt</c> azalan, sonra "N" biçimli Id azalan (ordinal) — masaüstündeki
     /// açık dosya sırası; sunucu GUID sıralaması (SQL Server'ın bayt sırası) yerel aynayla ayrışırdı.</summary>

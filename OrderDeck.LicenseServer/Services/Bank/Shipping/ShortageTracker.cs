@@ -64,8 +64,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// Görev 11; <see cref="LiftIfSettledAsync"/>). Kalkınca öbür nedenler yeniden bakılır: alıcı-öder sorusu tutarsa
 /// (<see cref="PaymentShipmentSteps.RecipientPaysQuestionAsync"/>, lisansın bugünkü ayarıyla) adım <c>RecipientPays</c> ile sorulur:
 /// bağsızsa <c>NeedsDecision</c>, bağlıysa yalnız dosyası açıkken <c>BoundNeedsDecision</c> ((d)'nin dosya koşulu). Yoksa bağlı adım
-/// koşucunun (d) kuralıyla (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; adımın dosyası açık, havuz müşteri satırının
-/// <c>Pending</c>/<c>Held</c> dosyaları, ayar ve havuz kilitsiz okunur, yalnız soru doğurur) <c>Bound</c> ya da
+/// koşucunun (d) kuralıyla (<see cref="PaymentShipmentStepRules.AsksThreshold"/>; adımın dosyası açık, havuz kişinin eylem üyelerinin
+/// <c>Pending</c>/<c>Held</c> dosyaları — <see cref="PersonThresholdPool"/>, ayar ve havuz kilitsiz okunur, yalnız soru doğurur) <c>Bound</c> ya da
 /// <c>BoundNeedsDecision(Threshold)</c>; bağsız adım <c>Waiting</c>, sıradaki deneme ve hâl anı kaldırmanın anı (tetik çağıranındır).
 /// Üç yerde de yalnız Kapandı'da kalkar: ödemenin bekleyen bağı varsa ölçüt ve kalkınca alıcı-öder cevabı öngörülü okumada da tutmalı
 /// ("Kardeş adımlar"), okumanın hiçbir siparişi devir beklememeli ("Devir bekleyen bağ").
@@ -292,7 +292,8 @@ public readonly record struct ShortageLiftResult(ShortageLift Outcome, int Pendi
 /// Kalan ayrı hesaplanmaz: okuyucunun birim satırının etkin tutarı ve parası gelmiş tahsisleri, bu yazımın tahsis farkı eklenerek
 /// <see cref="PaymentExpectationMath.Remaining"/> ile (ödemesiz türler S5'te).</para>
 /// </summary>
-public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReader expectations, CustomerIdResolver customerIds)
+public sealed class ShortageTracker(
+    LicenseDbContext db, PaymentExpectationReader expectations, CustomerIdResolver customerIds, PersonThresholdPool thresholdPool)
 {
     /// <summary><c>ShipmentStepChanged</c>'in nedeni: kalan kapandı, <c>Shortage</c> sorusu kalktı.</summary>
     public const string SettledCause = "shortage-settled";
@@ -1352,17 +1353,14 @@ public sealed class ShortageTracker(LicenseDbContext db, PaymentExpectationReade
         return PaymentShipmentSteps.StepFile(files);
     }
 
-    /// <summary>Müşteri satırının havuzu (koşucunun (d)'si): adımın müşterisinin asıl kaydının açık dosyaları ve açıksa adımın dosyası,
-    /// tutarlarının toplamı. Kilitsiz, izlemesiz okur.</summary>
+    /// <summary>Eşik havuzu (koşucunun (d)'si): adımın müşterisinin asıl kaydının açık dosyaları ve açıksa adımın dosyası ∪ kişinin eylem
+    /// üyelerinin açık dosyaları (birleşik müşteri spec'i 2026-12-21 §7.1, <see cref="PersonThresholdPool"/>), tutarlarının toplamı.
+    /// Kilitsiz, izlemesiz okur.</summary>
     private async Task<decimal> PoolAsync(PaymentShipmentStep step, Shipment? file, CancellationToken ct)
     {
         var licenseId = step.LicenseId;
         var customer = (await customerIds.CanonicalHexOfAsync(licenseId, [step.CustomerKey], ct))[step.CustomerKey];
-        var open = await db.Shipments.AsNoTracking()
-            .Where(s => s.LicenseId == licenseId && s.CustomerId == customer
-                        && (s.Status == ShipmentStatus.Pending || s.Status == ShipmentStatus.Held))
-            .ToListAsync(ct);
-        return (file is not null && IsOpen(file) ? open.Append(file) : open).DistinctBy(s => s.Id).Sum(s => s.CumulativeAmount);
+        return await thresholdPool.SumAsync(licenseId, customer, file is not null && IsOpen(file) ? [file] : [], ct);
     }
 
     private static bool IsAskingShortage(PaymentShipmentStep step) =>

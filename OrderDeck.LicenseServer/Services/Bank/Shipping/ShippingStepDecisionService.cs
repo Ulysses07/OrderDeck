@@ -230,6 +230,7 @@ public sealed class ShippingStepDecisionService(
     ShortageTracker shortages,
     LabelRuleApplier labels,
     ShippingStepTrigger trigger,
+    PersonThresholdPool thresholdPool,
     ILogger<ShippingStepDecisionService> log)
 {
     /// <summary>Çakışmada deneme sayısı: bir kez baştan.</summary>
@@ -641,19 +642,24 @@ public sealed class ShippingStepDecisionService(
     }
 
     /// <summary>
-    /// Kararı dosyaya uygular ve eşiği sorar (sınıf özeti, "Karar ve eşik"): <c>normal</c> dışında çekirdek; eşik yalnız <c>normal</c>'de,
-    /// havuz (müşteri satırının açık dosyaları ve dosya) ve lisansın bugünkü ayarı kilitsiz okunur. Yeni hâl, neden ve bir dosyanın
-    /// durumu değişti mi.
+    /// Kararı dosyaya uygular ve eşiği sorar (sınıf özeti, "Karar ve eşik"): <c>normal</c> dışında çekirdek, satır havuzunda
+    /// (<see cref="PoolScope.Rows"/>; birleşik müşteri spec'i 2026-12-21 §7.1); eşik yalnız <c>normal</c>'de, havuz kişinin
+    /// (<see cref="PersonThresholdPool"/>: müşteri satırının açık dosyaları ve dosya ∪ kişinin eylem üyelerinin açık dosyaları) ve
+    /// lisansın bugünkü ayarı kilitsiz okunur. Yeni hâl, neden ve bir dosyanın durumu değişti mi.
     /// </summary>
     private async Task<(PaymentShipmentStepState State, PaymentShipmentStepReason? Reason, bool StatusChanged)> DecideOnAsync(
         SalesCommandScope scope, PaymentShipmentStep step, string customer, PaymentShipmentStepDecision decision, Shipment file,
         IReadOnlyList<Shipment> open, CancellationToken ct)
     {
         var statusChanged = decision != PaymentShipmentStepDecision.Normal
-                            && (await ShipmentDecisionCore.ApplyAsync(scope, customer, file, PaymentShipmentStepRules.Wire(decision), ct))
+                            && (await ShipmentDecisionCore.ApplyAsync(scope, PoolScope.Rows(customer, file.CustomerId), file,
+                                PaymentShipmentStepRules.Wire(decision), ct))
                             .StatusChanged;
         var settings = await LicenseShippingSettingsStore.ReadAsync(db, step.LicenseId, ct);
-        return PaymentShipmentStepRules.AsksThreshold(decision, IsOpen(file), PoolOf(open, file), settings)
+        var pool = decision == PaymentShipmentStepDecision.Normal && IsOpen(file)
+            ? await thresholdPool.SumAsync(step.LicenseId, customer, open.Append(file), ct)
+            : PoolOf(open, file);
+        return PaymentShipmentStepRules.AsksThreshold(decision, IsOpen(file), pool, settings)
             ? (PaymentShipmentStepState.BoundNeedsDecision, PaymentShipmentStepReason.Threshold, statusChanged)
             : (PaymentShipmentStepState.Bound, null, statusChanged);
     }
