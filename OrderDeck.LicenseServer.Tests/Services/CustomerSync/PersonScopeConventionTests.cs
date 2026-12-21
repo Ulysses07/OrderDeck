@@ -49,15 +49,15 @@ public sealed class PersonScopeConventionTests
         new(@"\w+\s*==\s*(?!License\.)\w+\.(?:Wpf)?CustomerId\b", RegexOptions.Compiled),
         // o.CustomerId.Equals(x)
         new(@"\.(?:Wpf)?CustomerId\.Equals\(", RegexOptions.Compiled),
-        // [x].Contains(o.CustomerId) ve new[] { x }.Contains(o.CustomerId)
-        new(@"(?:\[\s*\w+\s*\]|\bnew\s*\w*\s*\[\s*\]\s*\{\s*\w+\s*\})\.Contains\(\s*\w+\.(?:Wpf)?CustomerId\b",
+        // [x].Contains(o.CustomerId) ve new[] { x }.Contains(o.CustomerId); x üye erişimi de olabilir (person.CanonicalKey)
+        new(@"(?:\[\s*\w+(?:\.\w+)*\s*\]|\bnew\s*\w*\s*\[\s*\]\s*\{\s*\w+(?:\.\w+)*\s*\})\.Contains\(\s*\w+\.(?:Wpf)?CustomerId\b",
             RegexOptions.Compiled),
     ];
 
     /// <summary>Dosya genelinde yasak: tek elemanlı kopya okuması ve kapsamın elle kurulması.</summary>
     private static readonly (Regex Pattern, string Reason)[] FileForbidden =
     [
-        (new(@"CopiesOfAsync\([^,]+,\s*\[\s*\w+\s*\]", RegexOptions.Compiled),
+        (new(@"CopiesOfAsync\([^,]+,\s*\[\s*\w+(?:\.\w+)*\s*\]", RegexOptions.Compiled),
             "tek elemanlı kopya okuması: kişinin kopyaları PersonScope.OrderKeys'ten gelir"),
         (new(@"\bnew\s+PersonScope\(", RegexOptions.Compiled),
             "PersonScope yalnız PersonScope.cs'te kurulur"),
@@ -79,6 +79,9 @@ public sealed class PersonScopeConventionTests
     [InlineData("var copies = await _customerIds.CopiesOfAsync(licenseId, [owner], ct);")]
     [InlineData("ordersQuery = ordersQuery.Where(o => o.CustomerId == key);")]
     [InlineData("var c = UnattachedOrders(db, licenseId).Where(o => o.CustomerId == customerId);")]
+    [InlineData("var orders = _db.Orders.Where(o => [person.CanonicalKey].Contains(o.CustomerId));")]
+    [InlineData("var orders = _db.Orders.Where(o => new[] { scope.MemberKey }.Contains(o.CustomerId));")]
+    [InlineData("var copies = await _ids.CopiesOfAsync(licenseId, [person.CanonicalKey], ct);")]
     public void Kaliplar_tek_satir_okumayi_yakalar(string sample) =>
         Findings(sample).Should().NotBeEmpty();
 
