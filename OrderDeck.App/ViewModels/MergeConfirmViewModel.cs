@@ -7,7 +7,8 @@ using OrderDeck.Core.Customers;
 namespace OrderDeck.App.ViewModels;
 
 /// <summary>Birleştirme onayında bir hesabın sütunu (spec 2026-12-21 §9.1). Boş alan "—"; silinmiş hesapta hesap
-/// "(silinmiş hesap)", ad, telefon ve adres "—" (KVKK: silinmiş üyeden hiçbir alan taşınmaz).</summary>
+/// "(silinmiş hesap)", ad, telefon ve adres "—", sipariş sayısı 0 (çekmece <c>IsPurged</c>'da "—" yazar; KVKK:
+/// silinmiş üyeden hiçbir alan gösterilmez, spec §9.1).</summary>
 public sealed record MergeAccountColumn(
     string Account, string FullName, string Phone, string Address, int OrderCount, bool IsPurged);
 
@@ -65,7 +66,7 @@ public sealed class MergeConfirmViewModel
     {
         if (purged)
             return new MergeAccountColumn(CustomerIdentityText.PurgedAccountText, Empty, Empty, Empty,
-                c.TotalLabelsPrinted, IsPurged: true);
+                OrderCount: 0, IsPurged: true);
 
         var address = string.Join(", ", new[] { c.Address, c.District, c.City }
             .Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!.Trim()));

@@ -131,6 +131,7 @@ public sealed class MergeConfirmViewModelTests
         column.FullName.Should().Be("—");
         column.Phone.Should().Be("—");
         column.Address.Should().Be("—");
+        column.OrderCount.Should().Be(0, "silinmiş hesabın sipariş sayısı taşınmaz; çekmece IsPurged'da \"—\" yazar");
         column.IsPurged.Should().BeTrue();
         vm.PhoneWarning.Should().BeNull("silinmiş hesabın telefonu karşılaştırmaya girmez");
         vm.AddressWarning.Should().BeNull("silinmiş hesabın adresi karşılaştırmaya girmez");

@@ -5,7 +5,8 @@
          bütün satırları sütun sütun. Kırmızı uyarı (Danger = Accent, Colors.xaml) varsa odak Vazgeç'te başlar.
          IsDefault KULLANILMAZ: çekmece modal değil, IsDefault Enter'ı bütün pencereye kaydeder
          (PriceCorrectionResultView ile aynı gerekçe); varsayılan düğme odakla verilir (kod arkada).
-         Sütunlar 400px'lik çekmecede yan yana: satır yükseklikleri SharedSizeGroup ile hizalı, uzun adres sarar.
+         Sütunlar 400px'lik çekmecede yan yana, her biri 140px; sığmayanlar yatay kaydırılır. Satır yükseklikleri
+         SharedSizeGroup ile hizalı, uzun adres sarar.
          DataContext: MergeConfirmViewModel. -->
     <StackPanel Margin="{StaticResource OD.Pad.5}" VerticalAlignment="Top">
         <TextBlock Text="{Binding Intro, Mode=OneTime}"
@@ -72,33 +73,52 @@
                     <TextBlock Grid.Row="4" Text="Sipariş sayısı" Style="{StaticResource CellLabel}"/>
                 </Grid>
 
-                <ItemsControl x:Name="ColumnsList" Grid.Column="1" ItemsSource="{Binding Columns, Mode=OneTime}"
+                <!-- Grup 15 üyeye kadar çıkabiliyor (spec ön ölçümü): sütunlar sabit 140px, sığmayan yatay kaydırılır.
+                     Etiket sütunu kaydırıcının dışında kalır; satırlar SharedSizeGroup ile hizalı. -->
+                <ScrollViewer Grid.Column="1"
+                              HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Disabled"
                               Focusable="False">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <UniformGrid Rows="1"/>
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" SharedSizeGroup="MergeAccount"/>
-                                    <RowDefinition Height="Auto" SharedSizeGroup="MergeName"/>
-                                    <RowDefinition Height="Auto" SharedSizeGroup="MergePhone"/>
-                                    <RowDefinition Height="Auto" SharedSizeGroup="MergeAddress"/>
-                                    <RowDefinition Height="Auto" SharedSizeGroup="MergeOrders"/>
-                                </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Text="{Binding Account}" FontWeight="SemiBold"
-                                           Style="{StaticResource CellValue}"/>
-                                <TextBlock Grid.Row="1" Text="{Binding FullName}" Style="{StaticResource CellValue}"/>
-                                <TextBlock Grid.Row="2" Text="{Binding Phone}" Style="{StaticResource CellValue}"/>
-                                <TextBlock Grid.Row="3" Text="{Binding Address}" Style="{StaticResource CellValue}"/>
-                                <TextBlock Grid.Row="4" Text="{Binding OrderCount}" Style="{StaticResource CellValue}"/>
-                            </Grid>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                    <ItemsControl x:Name="ColumnsList" ItemsSource="{Binding Columns, Mode=OneTime}"
+                                  Focusable="False">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Width="140">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" SharedSizeGroup="MergeAccount"/>
+                                        <RowDefinition Height="Auto" SharedSizeGroup="MergeName"/>
+                                        <RowDefinition Height="Auto" SharedSizeGroup="MergePhone"/>
+                                        <RowDefinition Height="Auto" SharedSizeGroup="MergeAddress"/>
+                                        <RowDefinition Height="Auto" SharedSizeGroup="MergeOrders"/>
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Grid.Row="0" Text="{Binding Account}" FontWeight="SemiBold"
+                                               Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="1" Text="{Binding FullName}" Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="2" Text="{Binding Phone}" Style="{StaticResource CellValue}"/>
+                                    <TextBlock Grid.Row="3" Text="{Binding Address}" Style="{StaticResource CellValue}"/>
+                                    <!-- Silinmiş hesabın sipariş sayısı da gösterilmez (spec §9.1): yalnız "—". -->
+                                    <TextBlock Grid.Row="4">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock" BasedOn="{StaticResource CellValue}">
+                                                <Setter Property="Text" Value="{Binding OrderCount}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsPurged}" Value="True">
+                                                        <Setter Property="Text" Value="—"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
             </Grid>
         </Border>
 
