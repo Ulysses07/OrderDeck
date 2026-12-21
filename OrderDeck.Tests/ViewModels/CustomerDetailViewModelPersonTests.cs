@@ -361,9 +361,13 @@ public sealed class CustomerDetailViewModelPersonTests : IDisposable
     }
 
     [Fact]
-    public async Task Eski_sunucuda_PoolMode_yoksa_uyeler_doluysa_satir_kipi_sayilir()
+    public async Task Eski_sunucuda_PoolMode_yoksa_diger_bakiye_yok()
     {
+        // Eski sunucu Members'ı iki kipte de döner ve kipi söylemez: havuz kipinde B'nin 20 TL'si gösterilen toplamın
+        // içindedir; "Diğer hesaplardaki bakiye" onu toplamın üstüne eklenmiş gibi gösterirdi. Kip bilinmiyorsa bugünkü
+        // kart (satır yok).
         var (a, b) = Olay(bEtiketleri: false);
+        _stub.PanelBalance = 70m;
         _stub.PanelMembers.Add((Guid.ParseExact(a, "N"), 50m, false));
         _stub.PanelMembers.Add((Guid.ParseExact(b, "N"), 20m, false));
         var vm = Card();
@@ -371,7 +375,8 @@ public sealed class CustomerDetailViewModelPersonTests : IDisposable
         vm.Load(a).Should().BeTrue();
         await vm.ReloadBalanceAsync();
 
-        vm.OtherMemberBalances.Should().Be("Diğer hesaplardaki bakiye: Instagram @b 20,00 TL");
+        vm.BalanceLabel.Should().Be("70,00 TL");
+        vm.OtherMemberBalances.Should().BeNull();
     }
 
     [Fact]

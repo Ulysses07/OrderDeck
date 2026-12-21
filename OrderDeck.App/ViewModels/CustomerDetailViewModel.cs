@@ -487,15 +487,16 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// "Diğer hesaplardaki bakiye" (spec 2026-12-21 §6, A2b): satır kipinde (<c>PoolMode == false</c>; alan yoksa eski
-    /// sunucu, <c>Members</c> doluysa satır kipi sayılır) bakiyesi gösterilen satır (<paramref name="shown"/>, temsil
-    /// satırı) dışındaki sıfır olmayan üye bakiyeleri, sunucunun sırasıyla. Silinmiş üye "(silinmiş hesap)", yerelde
-    /// bulunmayan "(bilinmeyen hesap)". Havuz kipinde ya da listelenecek üye yoksa null.
+    /// "Diğer hesaplardaki bakiye" (spec 2026-12-21 §6, A2b): yalnız satır kipinde (<c>PoolMode == false</c>) bakiyesi
+    /// gösterilen satır (<paramref name="shown"/>, temsil satırı) dışındaki sıfır olmayan üye bakiyeleri, sunucunun
+    /// sırasıyla. Silinmiş üye "(silinmiş hesap)", yerelde bulunmayan "(bilinmeyen hesap)". Havuz kipinde, alan yoksa
+    /// (eski sunucu <c>Members</c>'ı iki kipte de döner ve kipi söylemez; havuz kipinde üye bakiyeleri gösterilen toplamın
+    /// içindedir, satır onları toplamın üstüne eklenmiş gibi gösterirdi) ya da listelenecek üye yoksa null: bugünkü kart.
     /// </summary>
     private string? OtherMemberBalancesOf(
         OrderDeck.Licensing.Api.Models.CustomerBalanceDetailsResponse resp, Guid shown)
     {
-        if (resp.PoolMode == true || resp.Members is not { Length: > 0 } members) return null;
+        if (resp.PoolMode != false || resp.Members is not { Length: > 0 } members) return null;
         var tr = CultureInfo.GetCultureInfo("tr-TR");
         var parts = members
             .Where(m => m.WpfCustomerId != shown && m.Balance != 0m)
