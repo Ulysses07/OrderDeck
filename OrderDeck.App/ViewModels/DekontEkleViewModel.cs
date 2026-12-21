@@ -51,6 +51,13 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     [ObservableProperty] private string _customerPlatform = "";
     [ObservableProperty] private string _customerUsername = "";
 
+    /// <summary>Hesap dökümü (spec 2026-12-21 §9.2): müşteri seçilince kişinin bağlanacak etiketleri ve açık
+    /// dosyaları birden çok hesaptan geliyorsa "Bu kolide {n} hesabın etiketi var: …", Kaydet'ten önce. Mod Off'ta
+    /// seçim listesi yok, Beklet ve Alıcı öder yönergesi çekmece açmadan kişinin bütün dosyalarına uygulanır, eşik
+    /// dolmazsa eşik çekmecesi açılmaz: operatör kolinin kapsamını burada görür. Yerel veriden önizlemedir
+    /// (<see cref="ShipmentService.PreviewAccounts"/>); müşteri yoksa, bulunamazsa ya da tek hesapta null.</summary>
+    [ObservableProperty] private string? _accountBreakdown;
+
     [ObservableProperty] private string? _errorMessage;
 
     /// <summary>W2-08 (spec 2026-10-13 §5.8): kargo adımı ya da eşik kararı uygulanamadı (çevrimdışı, komut ucu yok,
@@ -67,8 +74,8 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     private bool _isSaving;
 
     private readonly IShippingSettingsProvider _shipping;
+    private readonly ShipmentService _shipmentPreview;
     private readonly Services.Drawers.IDrawerService? _drawers;
-    private readonly LabelRepository? _labelRepository;
     private readonly Services.PriceCorrection.CorrectedPaymentRequests? _paymentBadges;
 
     /// <param name="shipping">Eşik çekmecesinin eşik metni (spec 2026-10-13 §6.2): değerlendirmeyle aynı kaynak — mod
@@ -83,7 +90,6 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         OrderDeck.App.Services.PaymentRequestService? paymentRequest = null,
         Services.Drawers.IDrawerService? drawers = null,
         Services.Sales.ILabelEditor? editor = null,
-        LabelRepository? labelRepository = null,
         Services.PriceCorrection.CorrectedPaymentRequests? paymentBadges = null)
     {
         _customers = customers;
@@ -93,10 +99,10 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         // yerel yol. Bağlanmamış etiketleri ShipmentService kendi deposundan okur.
         _shipmentEditor = editor ?? (Services.Sales.IShipmentEditor)new Services.Sales.LocalShipmentEditor(shipments, customers);
         _shipping = shipping;
+        _shipmentPreview = shipments;
         _log = log;
         _paymentRequest = paymentRequest;
         _drawers = drawers;
-        _labelRepository = labelRepository;
         _paymentBadges = paymentBadges;
         RefreshManualMode();
     }
@@ -104,8 +110,34 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     public bool CanSave => !IsSaving && Validate() is null;
 
     partial void OnAmountTextChanged(string value) => RefreshCanSave();
-    partial void OnCustomerPlatformChanged(string value) => RefreshCanSave();
-    partial void OnCustomerUsernameChanged(string value) => RefreshCanSave();
+    partial void OnCustomerPlatformChanged(string value)
+    {
+        RefreshCanSave();
+        RefreshAccountBreakdown();
+    }
+
+    partial void OnCustomerUsernameChanged(string value)
+    {
+        RefreshCanSave();
+        RefreshAccountBreakdown();
+    }
+
+    /// <summary><see cref="AccountBreakdown"/>'ı formdaki müşteriden yeniden kurar. Salt okuma; okunamazsa döküm
+    /// gizlenir, kaydetme etkilenmez.</summary>
+    private void RefreshAccountBreakdown()
+    {
+        try
+        {
+            AccountBreakdown = ResolveCustomer() is { } customer
+                ? Formatting.AccountBreakdownText.Of(_shipmentPreview.PreviewAccounts(customer.Id))
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Gelen ödeme hesap dökümü okunamadı ({ErrorType})", ex.GetType().Name);
+            AccountBreakdown = null;
+        }
+    }
 
     private void RefreshCanSave()
     {

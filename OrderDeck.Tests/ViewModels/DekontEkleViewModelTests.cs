@@ -46,7 +46,7 @@ public sealed class DekontEkleViewModelTests
             Shipments = new ShipmentRepository(Db);
             Settings = new AppSettings();
             Shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(Db), Settings);
-            ShipmentSvc = new ShipmentService(Shipments, Labels, Shipping, () => 1_000L);
+            ShipmentSvc = new ShipmentService(Shipments, Labels, Customers, Shipping, () => 1_000L);
 
             Vm = NewVm();
         }
@@ -782,5 +782,77 @@ public sealed class DekontEkleViewModelTests
         {
             if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
         }
+    }
+
+    // ── Hesap dökümü (spec 2026-12-21 §9.2, plan Görev 14) ─────────────────
+
+    private static string NewUsername() => "u" + System.Guid.NewGuid().ToString("N")[..10];
+
+    private static string SeedAccount(Fixture fx, string username, string? phone = null)
+    {
+        var id = System.Guid.NewGuid().ToString("N");
+        fx.Customers.Insert(new Customer(id, "instagram", username, null, null,
+            FirstSeenAt: 500, LastSeenAt: 1000,
+            IsBlacklisted: false, BlacklistReason: null, Notes: null,
+            TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null,
+            Address: null, Phone: phone));
+        return id;
+    }
+
+    /// <summary>Olay fikstürü (spec §1): form satırı A telefonlu, sohbet satırı B telefonsuz, ikisi birleştirildi.
+    /// Örnek metindeki gibi B'de 72, A'da 3 etiket. Mod Off: seçim listesi yok, Beklet yönergesi çekmece açmadan
+    /// kişinin bütün dosyalarına uygulanır; döküm Kaydet'ten önce formda görünür.</summary>
+    [Fact]
+    public void Dekont_Ekle_mod_Off_Beklet_yonergesinde_dokum_gorunur()
+    {
+        var fx = new Fixture();
+        fx.Settings.Shipping.FreeShippingThreshold = 5000m;
+        fx.Settings.Shipping.ShippingFee = 150m;
+        var aName = NewUsername();
+        var bName = NewUsername();
+        var a = SeedAccount(fx, aName, TestPhone.NewE164());
+        var b = SeedAccount(fx, bName);
+        var groupId = System.Guid.NewGuid().ToString("N");
+        fx.Customers.SetGroupId(a, groupId);
+        fx.Customers.SetGroupId(b, groupId);
+        var sid = SeedActiveSession(fx);
+        for (var i = 0; i < 72; i++) SeedLabel(fx, sid, b, 10m, addedAt: 1100L + i);
+        for (var i = 0; i < 3; i++) SeedLabel(fx, sid, a, 10m, addedAt: 1200L + i);
+
+        fx.Vm.AccountBreakdown.Should().BeNull("müşteri seçilmedi");
+        fx.Vm.CustomerPlatform = "instagram";
+        fx.Vm.CustomerUsername = aName;
+
+        var expected = $"Bu kolide 2 hesabın etiketi var: Instagram @{bName} 72 · Instagram @{aName} 3.";
+        fx.Vm.AccountBreakdown.Should().Be(expected, "döküm Kaydet'ten önce görünür");
+
+        fx.Vm.AmountText = "30"; // A'nın ürün toplamı; kargo ücreti eksik
+        fx.Vm.TrySave().Kind.Should().Be(DekontEkleViewModel.SaveResultKind.NeedsShipmentDecision);
+        var final = fx.Vm.CommitWithDirective(ShipmentDirective.Hold);
+
+        final.Kind.Should().Be(DekontEkleViewModel.SaveResultKind.Saved);
+        final.ThresholdContext.Should().BeNull("Beklet yönergesinde eşik çekmecesi açılmaz");
+        fx.Shipments.GetAllOpenByPerson(fx.Customers.GetPerson(a)).Should().HaveCount(2)
+            .And.OnlyContain(s => s.Status == ShipmentStatus.Held);
+    }
+
+    [Fact]
+    public void Dekont_Ekle_tek_hesapta_dokum_yok()
+    {
+        var fx = new Fixture();
+        var aName = NewUsername();
+        var a = SeedAccount(fx, aName);
+        var other = SeedAccount(fx, NewUsername());
+        var sid = SeedActiveSession(fx);
+        SeedLabel(fx, sid, a, 10m);
+        SeedLabel(fx, sid, other, 10m);
+
+        fx.Vm.CustomerPlatform = "instagram";
+        fx.Vm.CustomerUsername = aName;
+
+        fx.Vm.AccountBreakdown.Should().BeNull("tek hesap: döküm yok; gruba bağlı olmayan müşteri sayılmaz");
+
+        fx.Vm.CustomerUsername = NewUsername();
+        fx.Vm.AccountBreakdown.Should().BeNull("müşteri bulunamadı");
     }
 }

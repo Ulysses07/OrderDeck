@@ -83,10 +83,13 @@ public sealed record CustomerBalanceMemberDto(
 /// <param name="Members">Kişinin üyeleri ve satır bakiyeleri (§4.6). Sunucu
 /// S1'den beri gönderir; alanın yokluğu (eski sunucu) <c>null</c> — boş diziyle
 /// karışmaz.</param>
+/// <param name="PoolMode">Bakiye kipi (spec 2026-12-21 §6): <c>true</c> havuz, <c>false</c> satır. Eski sunucu alanı
+/// göndermez (<c>null</c>); sona eklendi, konumsal varsayılan bozulmaz.</param>
 public sealed record CustomerBalanceDetailsResponse(
     CustomerBalanceDto Balance,
     CustomerBalanceTransactionDto[] Transactions,
-    CustomerBalanceMemberDto[]? Members = null);
+    CustomerBalanceMemberDto[]? Members = null,
+    bool? PoolMode = null);
 
 public sealed record RefundFullRequest(decimal Amount, string? Reason);
 

@@ -412,7 +412,7 @@ public class MainShellViewCompositionTests
             new CustomerRepository(db),
             new SessionRepository(db),
             new PaymentMatcherService(labels, shipping),
-            new ShipmentService(new ShipmentRepository(db), labels, shipping, () => 1_000L),
+            new ShipmentService(new ShipmentRepository(db), labels, new CustomerRepository(db), shipping, () => 1_000L),
             shipping,
             NullLogger<DekontEkleViewModel>.Instance);
     }

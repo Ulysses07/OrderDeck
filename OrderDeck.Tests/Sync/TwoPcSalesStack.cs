@@ -258,7 +258,7 @@ internal sealed class SalesPc
         Labels = new LabelService(LabelRepo, new CustomerService(Customers, Sessions, LabelRepo, clock), db, clock);
         Streams = new StreamSessionService(Sessions, clock);
         Shipping = new ShippingSettingsProvider(State, Settings);
-        Shipments = new ShipmentService(ShipmentRepo, LabelRepo, Shipping, clock.UnixNow);
+        Shipments = new ShipmentService(ShipmentRepo, LabelRepo, Customers, Shipping, clock.UnixNow);
         Envelope = new SalesSyncEnvelope(Identity, State, new Hardware(fingerprint), license,
             NullLogger<SalesSyncEnvelope>.Instance);
         StateService = new SalesSyncStateService(api, Envelope, Identity, State, license, () => Settings,

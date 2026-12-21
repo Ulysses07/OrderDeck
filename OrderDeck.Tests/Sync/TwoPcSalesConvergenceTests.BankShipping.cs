@@ -63,7 +63,7 @@ public sealed partial class TwoPcSalesConvergenceTests
         };
         var vm = new DekontEkleViewModel(b.Customers, b.Sessions,
             new PaymentMatcherService(b.LabelRepo, b.Shipping), b.Shipments, b.Shipping,
-            NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: b.Editor, labelRepository: b.LabelRepo)
+            NullLogger<DekontEkleViewModel>.Instance, drawers: drawers, editor: b.Editor)
         {
             AmountText = "310", CustomerPlatform = "tiktok", CustomerUsername = username,
         };

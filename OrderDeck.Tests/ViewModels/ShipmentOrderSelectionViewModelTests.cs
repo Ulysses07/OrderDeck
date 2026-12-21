@@ -201,6 +201,46 @@ public class ShipmentOrderSelectionViewModelTests
         Assert.Empty(result.Orders);
     }
 
+    [Fact]
+    public void Secim_listesi_iki_hesapta_dokum_gosterir()
+    {
+        var stream = Stream();
+        var a = Guid.NewGuid().ToString("N");
+        var b = Guid.NewGuid().ToString("N");
+        ShipmentSelectionOrder Of(string customer, string account) =>
+            Order(stream, 100m) with { Account = account, CustomerId = customer };
+        var orders = new[]
+        {
+            Of(a, "Instagram @a"), Of(b, "Instagram @b"), Of(b, "Instagram @b"), Of(b, "Instagram @b"),
+            Of(b, "Instagram @b") with { IsShippingFee = true },
+        };
+
+        var vm = new ShipmentOrderSelectionViewModel(new(null, 400m, new(null, null, false), [stream], orders), [Normal]);
+
+        Assert.Equal("Bu kolide 2 hesabın etiketi var: Instagram @b 3 · Instagram @a 1.", vm.AccountBreakdown);
+        var group = Assert.Single(vm.Groups);
+        Assert.Equal(["Instagram @a", "Instagram @b", "Instagram @b", "Instagram @b"],
+            group.Products.Select(row => row.AccountText).Order(StringComparer.Ordinal));
+        Assert.Equal(b, Assert.Single(group.ShippingFees).Order.CustomerId);
+    }
+
+    [Fact]
+    public void Secim_listesi_tek_hesapta_ya_da_hesapsiz_dokum_gostermez()
+    {
+        var stream = Stream();
+        var a = Guid.NewGuid().ToString("N");
+        var single = new ShipmentOrderSelectionViewModel(new(null, 200m, new(null, null, false), [stream],
+            [Order(stream, 100m) with { Account = "TikTok @a", CustomerId = a },
+             Order(stream, 100m) with { Account = "TikTok @a", CustomerId = a }]), [Normal]);
+        var none = new ShipmentOrderSelectionViewModel(new(null, 200m, new(null, null, false), [stream],
+            [Order(stream, 100m), Order(stream, 100m)]), [Normal]);
+
+        Assert.Null(single.AccountBreakdown);
+        Assert.All(single.Groups.Single().Products, row => Assert.Equal("TikTok @a", row.AccountText));
+        Assert.Null(none.AccountBreakdown);
+        Assert.All(none.Groups.Single().Products, row => Assert.Null(row.AccountText));
+    }
+
     private static ShipmentSelectionStream Stream() => new(Guid.NewGuid(), DateTimeOffset.UnixEpoch, false);
 
     private static ShipmentSelectionOrder Order(ShipmentSelectionStream stream, decimal price) =>

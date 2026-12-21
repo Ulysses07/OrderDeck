@@ -460,6 +460,13 @@ public interface ILabelEditor : IShipmentEditor
     string? OffBroadcastSaleBlockedReason { get; }
 
     /// <summary>
+    /// Kişinin bir üyesinde sonucu bilinmeyen <c>add-sale</c> niyeti varsa o üyenin Id'si, yoksa null (spec 2026-12-21
+    /// §7.2): kart satışı o üyeye açar, böylece tek bekleyen satış koruması (<c>OffBroadcastSalePending</c>) kişi genelinde
+    /// çalışır. Yerel düzenleyicide hiç yoktur.
+    /// </summary>
+    string? UnresolvedSaleCustomerOf(OrderDeck.Core.Customers.PaymentPerson person);
+
+    /// <summary>
     /// Yayın dışı satış (plan 2026-12-18 W05, <c>add-sale</c>): yalnız mod On'da, sunucu kullanılabilir ve hazırken
     /// komutla; yerel yazım ve çevrimdışı kuyruk yok. Satırlar yanıttan yerele iner (günün uzak yayın dışı oturumu).
     /// <paramref name="resend"/> verilirse önceki sonucu bilinmeyen niyet aynen yeniden gönderilir.

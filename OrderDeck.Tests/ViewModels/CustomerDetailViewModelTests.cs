@@ -107,8 +107,12 @@ public class CustomerDetailViewModelTests
         // Network call yapmaz çünkü test'ler hiçbir noktada balance reload tetiklemiyor.
         var stubHttp = new HttpClient(new StubHandler()) { BaseAddress = new Uri("https://stub") };
         var api = new LicenseApiClient(stubHttp, new LicenseTokenStore());
+        var shipmentRepo = withShipments ? new ShipmentRepository(db) : null;
+        var shipmentSvc = shipmentRepo is null ? null : new ShipmentService(shipmentRepo, labelRepo, customerRepo,
+            new OrderDeck.Core.Settings.ShippingSettingsProvider(new SalesSyncStateRepository(db), new OrderDeck.Core.Settings.AppSettings()),
+            () => 2_000L);
         var vm = new CustomerDetailViewModel(customerRepo, labelRepo, labelSvc, giveawayRepo, sessionSvc, api,
-            drawers: drawers, shipments: withShipments ? new ShipmentRepository(db) : null, log: log);
+            drawers: drawers, shipments: shipmentRepo, log: log, shipmentService: shipmentSvc);
         return new Harness(db, customerRepo, labelRepo, labelSvc, giveawayRepo,
                            sessionRepo, sessionSvc, clock, vm);
     }
@@ -825,19 +829,25 @@ public class CustomerDetailViewModelTests
         SeedCustomer(h, id: "c1", username: "alice");
         SeedCustomer(h, id: "k1", username: "Alice");
         var shipments = new ShipmentRepository(h.Db);
+        SeedActiveSession(h);
         shipments.Insert(new Shipment("kargo-1", "c1", ShipmentStatus.Pending, 100, null, null, 0m));
+        h.Labels.Insert(new Label("l-1", "s-active", "c1", "instagram", "alice", "aldım", null, 100m, 110, null)
+            with { ShipmentId = "kargo-1" });
 
         h.Vm.Load("c1").Should().BeTrue();
         h.Vm.OpenShipmentWarning.Should().BeNull("tek açık dosya olağan durum");
 
         shipments.Insert(new Shipment("kargo-2", "k1", ShipmentStatus.Held, 120, 130, null, 0m));
+        h.Labels.Insert(new Label("l-2", "s-active", "k1", "instagram", "Alice", "aldım", null, 100m, 120, null)
+            with { ShipmentId = "kargo-2" });
         new CustomerSyncRepository(h.Db).RekeyToLocal("c1", "k1", pushedThroughSeq: long.MaxValue, nowUnix: 1_791_000_000)
             .Should().Be(RekeyResult.Rekeyed);
 
         h.Vm.Load("c1").Should().BeTrue();
+        // Spec 2026-12-21 §6: uyarı hesap dökümüyle; taşınan etiket asıl kaydın hesabında sayılır.
         h.Vm.OpenShipmentWarning.Should().Be(
-            "Bu kişinin 2 açık kargo dosyası var (bilgisayarlar arası birleştirme sonrası). "
-            + "Bir sonraki kargo kararı ikisine birden uygulanır.");
+            "Bu kişinin 2 açık kargo dosyası var (Instagram @Alice: 2 etiket). "
+            + "Bir sonraki kargo kararı hepsine birden uygulanır.");
     }
 
     // ─── CanCancelSelected / CanUncancelSelected ─────────────────────────────
