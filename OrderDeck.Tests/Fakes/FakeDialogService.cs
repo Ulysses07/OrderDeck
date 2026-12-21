@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using OrderDeck.App.Services;
+using OrderDeck.App.ViewModels;
 
 namespace OrderDeck.Tests.Fakes;
 
@@ -69,5 +70,17 @@ public sealed class FakeDialogService : IDialogService
     {
         Show(message, title, severity);
         return Task.CompletedTask;
+    }
+
+    /// <summary>Açılan birleştirme onayları, sırayla (spec 2026-12-21 §9.1).</summary>
+    public List<MergeConfirmViewModel> MergeConfirmations { get; } = new();
+
+    /// <summary>Birleştirme onayının cevabı. Varsayılan VAZGEÇ: test farkında olmadan müşteri birleştirmesin.</summary>
+    public Func<MergeConfirmViewModel, bool> MergeConfirmResult { get; set; } = _ => false;
+
+    public Task<bool> ConfirmMergeAsync(MergeConfirmViewModel vm)
+    {
+        MergeConfirmations.Add(vm);
+        return Task.FromResult(MergeConfirmResult(vm));
     }
 }
