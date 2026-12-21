@@ -1458,9 +1458,12 @@ public sealed partial class ShippingStepDecideTests : IClassFixture<BankTransfer
 
     /// <summary>Kitin lisansı <c>enabled</c> (soru bayrağı, <c>Since</c>, doğrulanmış bağlantı: "Evet" yazar; banka lisansı); bugünkü
     /// kargo ayarı eşik 1000, ücret 80; satış senkronu mod On.</summary>
-    private async Task<Kit> BankKitAsync()
+    private Task<Kit> BankKitAsync() => BankKitAsync(_factory);
+
+    /// <inheritdoc cref="BankKitAsync()"/>
+    private static async Task<Kit> BankKitAsync(ApiFactory factory)
     {
-        var kit = await Kit.CreateAsync(_factory);
+        var kit = await Kit.CreateAsync(factory);
         var now = DateTimeOffset.UtcNow;
         await kit.WithDbAsync(async db =>
         {
