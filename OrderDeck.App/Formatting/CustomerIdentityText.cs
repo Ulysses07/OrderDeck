@@ -96,12 +96,18 @@ public static class CustomerIdentityText
     /// <summary>
     /// Sunucunun gönderdiği tanıtıcıdan hesap metni (banka adayının <c>Handle</c>'ı, spec 2026-12-21 §9.2): aynı
     /// "Platform @hesap" kuralı; sunucunun "(silinmiş hesap)" metni aynen kalır, kanal kimliği basılmaz
-    /// (<see cref="ServerHandle"/>).
+    /// (<see cref="ServerHandle"/>). YouTube'da değer aynen basılır: sunucunun <c>HandleOf</c>'u orada görünen ad,
+    /// Ad Soyad ya da yer tutucu döner ve bunlar ayırt edilemez; yerel <see cref="AtHandle(Customer)"/> kuralı da Ad
+    /// Soyad ve yer tutucunun başına "@" koymaz. Öbür platformlarda "@" yalnız eksikse eklenir.
     /// </summary>
     public static string ServerAccountText(string? platform, string handle)
-        => handle == PurgedAccountText
-            ? PurgedAccountText
-            : PlatformLabel(platform) + " " + AtHandle(platform, ServerHandle(platform, handle), null, null);
+    {
+        if (handle == PurgedAccountText) return PurgedAccountText;
+        var shown = ServerHandle(platform, handle)!;
+        var asIs = string.Equals(platform?.Trim(), "youtube", StringComparison.OrdinalIgnoreCase)
+                   || shown.StartsWith('@');
+        return PlatformLabel(platform) + " " + (asIs ? shown : "@" + shown);
+    }
 
     /// <summary>
     /// Sunucunun gönderdiği gösterim adı için savunma (banka DTO'larının <c>username</c> alanı). Ortak sözleşmeye

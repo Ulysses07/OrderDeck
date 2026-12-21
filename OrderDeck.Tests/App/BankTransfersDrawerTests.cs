@@ -1337,6 +1337,25 @@ public sealed class BankTransfersDrawerTests
         Assert.Equal([known, unknown], reads);
     }
 
+    [Theory]
+    // YouTube'da sunucunun Handle'ı handle, Ad Soyad ya da yer tutucu olabilir (CustomerIdentity.HandleOf): "@" eklenmez,
+    // yerel AccountText kuralı da Ad Soyad ve yer tutucunun başına "@" koymaz.
+    [InlineData("youtube", "@kanal_adi", "YouTube @kanal_adi")]
+    [InlineData("youtube", "Örnek Kişi", "YouTube Örnek Kişi")]
+    [InlineData("youtube", "YouTube …a1B2", "YouTube YouTube …a1B2")]
+    [InlineData("youtube", "UCabcdefghijklmnopqrstuv", "YouTube YouTube …stuv")]
+    [InlineData("instagram", "kullanici", "Instagram @kullanici")]
+    [InlineData("instagram", "@kullanici", "Instagram @kullanici")]
+    public void Banka_adayinda_Handle_yalniz_gercek_taniticiya_at_ekler(string platform, string handle, string expected)
+    {
+        var stream = Guid.NewGuid();
+        var orders = MainShellViewModel.BankSelectionOrders(
+            [BankCandidate(stream, Guid.NewGuid().ToString("N"), platform, handle)],
+            _ => throw new InvalidOperationException("Handle doluyken yerel müşteri okunmaz."));
+
+        Assert.Equal(expected, orders.Single().Account);
+    }
+
     private static void CheckShippingDecision(string stage, bool page, bool forceClose = false,
         int status = 409, bool accountChanged = false, bool countCleared = false,
         Action<MainShellViewModel, BankStateObservation, Action<BankStateObservation>>? afterDelivery = null)

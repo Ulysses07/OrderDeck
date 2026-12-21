@@ -1695,7 +1695,7 @@ public sealed class SalesEditRouter : ILabelEditor
                 "Dekont kargo adımı: attach-shipment {CommandId} stale ({Local} yerel, {Server} sunucu adayı); sunucunun kümesiyle bir kez yeniden",
                 outcome.Intent.CommandId, unattached.Count, candidates.Count);
             var retry = outcome.Intent with { Expected = candidates.OrderBy(c => c.OrderId).ToList() };
-            unsynced = MissingLiveMemberLabels(person, labels, candidates) ? SalesCommandMessages.PersonNotSynced : null;
+            unsynced = MissingLiveMemberLabels(person, customer, labels, candidates) ? SalesCommandMessages.PersonNotSynced : null;
             outcome = await _commands.SendAsync(retry, ct).ConfigureAwait(false);
             _connectivity.Report(outcome.Status);
             changed.UnionWith(outcome.LabelIds);
@@ -1719,16 +1719,22 @@ public sealed class SalesEditRouter : ILabelEditor
     }
 
     /// <summary>
-    /// Yeniden denemenin (sunucunun) kümesi yerel kişi kümesinden küçük ve eksik kalan etiketlerden biri canlı bir
-    /// üyenin mi (spec 2026-12-21 §8, plan Görev 12). Yalnız silinmiş üyelerin eksiği uyarı doğurmaz: yerelde ilk
-    /// itişten önce silinmiş üye sunucuya hiç ulaşmaz, uyarı her bağlamada kalıcı olurdu (bilinen sınır, Review Focus 12).
+    /// Yeniden denemenin (sunucunun) kümesi yerel kişi kümesinden küçük ve eksik kalan etiketlerden biri açılan satır
+    /// dışındaki canlı bir üyenin mi (spec 2026-12-21 §8, §11, plan Görev 12): uyarı sunucunun henüz tanımadığı ya da
+    /// kişiye bağlamadığı üye içindir. Grupsuz kişide ve açılan satırın kendi etiketlerinde uyarı yok: açılan satır
+    /// komutun kendi <c>customerId</c>'sidir, sunucu onu tanır; eksik sıradan bir stale'dir (başka bilgisayar bağladı ya
+    /// da iptal etti, ayna henüz çekmedi). Yalnız silinmiş üyelerin eksiği de uyarı doğurmaz: yerelde ilk itişten önce
+    /// silinmiş üye sunucuya hiç ulaşmaz, uyarı her bağlamada kalıcı olurdu (bilinen sınır, Review Focus 12).
     /// </summary>
     private static bool MissingLiveMemberLabels(
-        PaymentPerson person, IReadOnlyList<Label> local, IReadOnlyList<SalesCommandExpected> server)
+        PaymentPerson person, string openedId, IReadOnlyList<Label> local, IReadOnlyList<SalesCommandExpected> server)
     {
+        if (!person.IsGrouped) return false;
         var bound = server.Select(c => c.OrderId).ToHashSet();
         return local
             .Where(l => !Guid.TryParse(l.Id, out var id) || !bound.Contains(id))
+            .Where(l => !string.Equals(l.CustomerId, openedId, StringComparison.Ordinal)
+                        && !string.Equals(l.CustomerId, person.LeasedId, StringComparison.Ordinal))
             .Any(l => !person.Members.Any(m => m.Purged && string.Equals(m.Id, l.CustomerId, StringComparison.Ordinal)));
     }
 

@@ -150,6 +150,45 @@ public sealed class SalesEditRouterPersonTests : IDisposable
     }
 
     [Fact]
+    public async Task Grupsuz_musteride_siradan_stale_esitlenmedi_uyarisi_dogurmaz()
+    {
+        // Başka bilgisayar A'nın bir etiketini iptal etti, bu ayna henüz çekmedi: sunucunun kümesi bir eksik. A'nın tek
+        // hesabı var ve sunucu onu tanıyor (komutun kendi customerId'si) — "eşitlenmedi" yanlış olurdu (spec §8, §11).
+        var a = _bed.SaleCustomer(NewUsername());
+        var session = _bed.RemoteSession();
+        var aOrders = Orders(session, a, 2);
+        await _bed.PullAsync();
+        _bed.Server.MutateOrder(aOrders[0], o => o with { CancelledAt = DateTimeOffset.UtcNow, CancelReason = "musteri" });
+
+        var step = await _router.RunDekontShipmentStepAsync(N(a), ShipmentDirective.Normal);
+
+        step.Warning.Should().BeNull();
+        step.AttachApplied.Should().BeTrue();
+        _bed.Server.CommandCalls.Should().HaveCount(2, "stale + tek yeniden deneme");
+        _bed.LabelRepo.GetById(N(aOrders[1]))!.ShipmentId.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Gruplu_kiside_acilan_satirin_eksigi_esitlenmedi_uyarisi_dogurmaz()
+    {
+        // Eksik kalan etiket açılan satırın (A) kendisinin (B'nin etiketi yok): sunucu A'yı tanıyor, eksik başka
+        // bilgisayarın iptalinden.
+        var a = _bed.SaleCustomer(NewUsername());
+        var b = _bed.SaleCustomer(NewUsername());
+        var session = _bed.RemoteSession();
+        var aOrders = Orders(session, a, 2);
+        await _bed.PullAsync();
+        Group(a, b);
+        _bed.Server.MutateOrder(aOrders[0], o => o with { CancelledAt = DateTimeOffset.UtcNow, CancelReason = "musteri" });
+
+        var step = await _router.RunDekontShipmentStepAsync(N(a), ShipmentDirective.Normal);
+
+        step.Warning.Should().BeNull();
+        _bed.Server.CommandCalls.Should().HaveCount(2, "stale + tek yeniden deneme");
+        _bed.LabelRepo.GetById(N(aOrders[1]))!.ShipmentId.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task Hic_itilmemis_silinmis_uyenin_eksigi_uyari_dogurmaz()
     {
         // Review Focus 12: B GUID'li, yerelde ilk itişten önce silindi; sunucu onu tanımıyor.

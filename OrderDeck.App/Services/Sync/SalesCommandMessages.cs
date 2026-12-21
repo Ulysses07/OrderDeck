@@ -30,7 +30,7 @@ public static class SalesCommandMessages
     public const string PersonNotSynced =
         "Kişinin bazı hesapları sunucuda henüz eşitlenmedi. Etiketlerin bir kısmı bağlanmadı; eşitleme bitince yeniden dene.";
 
-    internal const string BankConnectionPending ="Bağlantı doğrulanıyor. Biraz sonra yeniden deneyin.";
+    internal const string BankConnectionPending = "Bağlantı doğrulanıyor. Biraz sonra yeniden deneyin.";
     internal const string RecipientPaysFlagMissing = "Alıcı ödemeli işareti yazılamadı. Masaüstünden kontrol edin.";
     internal const string CheckShipmentDecision =
         "Kargo kararının sonucunu kargo dosyasından kontrol edin.";
