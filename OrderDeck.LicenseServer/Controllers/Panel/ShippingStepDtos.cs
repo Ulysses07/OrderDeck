@@ -6,7 +6,8 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 // planı Görev 10, 11, Karar 22). Alan adları camelCase; hâl ve neden küçük harf (ToString().ToLowerInvariant()), karar ve ön işaretin
 // türü kebab (S3a'nın tel kuralı: normal, hold, ship-now, recipient-pays; request, single-stream). Müşteri ve sipariş satırının Id'si
 // projeksiyon Id'sinin hex'idir ("N"; GUID'siz yerel müşteri ham). Ad (FullName), görünen ad ve mesaj metni ayrı alan olarak hiçbir
-// uçta dönmez; müşterinin tanıtıcısı (telde username) yalnız listenin müşterisinde, aday ucunda ve kararda hiç dönmez. Tanıtıcı
+// uçta dönmez; müşterinin tanıtıcısı (telde username) listenin müşterisinde, aday ucunda yalnız adaylar kişinin birden çok müşteri
+// satırından geliyorsa siparişin handle'ında (birleşik müşteri spec'i 2026-12-21 §9.2), kararda hiç dönmez. Tanıtıcı
 // gösterim içindir (CustomerHandle.For; ortak sözleşme 2026-12-19): YouTube kanal kimliğiyle kayıtlı müşteride kanal kimliği yerine
 // görünen adı (@handle), o boşsa ad soyadı taşır; öbür müşterilerde kullanıcı adının kendisidir. Yani görünen ad ve ad soyad yalnız
 // bu yoldan, yalnız kanal kimlikli müşteride tele çıkar (bilinçli: sahip kanal kimliğinden kimin ödediğini anlayamıyordu).
@@ -122,6 +123,9 @@ public sealed record ShippingStreamDto(Guid Id, DateTimeOffset StartedAt, bool L
 /// işaretsiz ve toplamsız.</param>
 /// <param name="Blocked">Kişinin başka müşteri satırının bu ödemeye ait açık adımı var: seçilemez.</param>
 /// <param name="Live">Yayını devredilmemiş: sürümü istenmez, bağ devirde.</param>
+/// <param name="Handle">Siparişin müşteri satırının tanıtıcısı (birleşik müşteri spec'i 2026-12-21 §9.2;
+/// <see cref="OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentity.HandleOrPurged"/>): yalnız adaylar birden çok müşteri
+/// satırından geliyorsa dolu, silinmiş üyede "(silinmiş hesap)". Boşsa telde yok; masaüstü hesabı yerel müşteriden kurar.</param>
 public sealed record ShippingCandidateDto(
     Guid Id,
     int Version,
@@ -135,7 +139,8 @@ public sealed record ShippingCandidateDto(
     bool UnallocatedRequest,
     bool PaidRequest,
     bool Blocked,
-    bool Live);
+    bool Live,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Handle = null);
 
 /// <summary>Ön işaret (§4.6.2): tür, kebab (<c>request</c>: onayda seçilen isteğin kümesi; <c>single-stream</c>: bağsızların hepsi tek
 /// yayında), ve işaretli siparişler, önek sırasıyla.</summary>
