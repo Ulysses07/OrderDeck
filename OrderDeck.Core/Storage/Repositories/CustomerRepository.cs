@@ -747,6 +747,15 @@ public sealed class CustomerRepository
         return ReadPaymentPerson(conn, null, customerId);
     }
 
+    /// <summary>
+    /// Kişinin tek girişi (spec 2026-12-21 §8): <paramref name="id"/>'nin (güncel Id'ye çözülür) kişisi —
+    /// <see cref="GetPaymentPerson(string, DbWrite?)"/> ile aynı okuma (<see cref="PaymentPersonSql"/>), ödeme ve ekranlar
+    /// aynı kişiyi görür. Depoların kişi metotları ham Id listesi değil bunun döndürdüğü <see cref="PaymentPerson"/> ile
+    /// küme seçimini (<see cref="PersonSet"/>) alır. <c>new PaymentPerson(</c> üretimde yalnız bu dosyada kurulur (kural
+    /// testi tarar). Yazma yolunda <paramref name="write"/> verilir: üyelik okuması ve sonraki etiket okuması aynı işlemde.
+    /// </summary>
+    public PaymentPerson GetPerson(string id, DbWrite? write = null) => GetPaymentPerson(id, write);
+
     /// <summary>Kartın gösterdiği hesaplar ve kaldırma onayının üyeleri aynı okuma işleminden gelir.
     /// Araya giren senkron, kartta görünmeyen bir üyeyi onaya ekleyemez.</summary>
     public (PaymentPerson Person, IReadOnlyList<Customer> Members) GetPaymentPersonForCard(string customerId)

@@ -979,6 +979,29 @@ public sealed class LabelRepository
     }
 
     /// <summary>
+    /// Satış hesabı kuralının girdisi (spec 2026-12-21 §7.2, <see cref="SaleAccountRule"/>): kişinin eylem üyelerinin
+    /// (<see cref="PersonSet.Action"/>) her biri için son etiketin <c>AddedAt</c>'i. İptal edilmiş, geçici yedek ve kargo
+    /// ücreti satırları sayılmaz; basılma durumuna bakılmaz. Sunucu aynası (sipariş <c>AddedAt</c>) aynı süzgeci uygular.
+    /// Etiketi olmayan üye sözlükte yoktur.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> GetLastAddedAtByCustomer(PaymentPerson person)
+    {
+        var memberIds = person.IdsOf(PersonSet.Action);
+        if (memberIds.Count == 0) return new Dictionary<string, long>(StringComparer.Ordinal);
+        using var conn = _factory.Open();
+        return conn.Query<(string CustomerId, long AddedAt)>(
+                @"SELECT CustomerId, MAX(AddedAt)
+                  FROM Label
+                  WHERE CustomerId IN @memberIds
+                    AND CancelledAt IS NULL
+                    AND IsTentativeBackup = 0
+                    AND IsShippingFee = 0
+                  GROUP BY CustomerId",
+                new { memberIds })
+            .ToDictionary(r => r.CustomerId, r => r.AddedAt, StringComparer.Ordinal);
+    }
+
+    /// <summary>
     /// Plan 2026-12-16 G18: verilen etiketlerden biri kargolanmış (<see cref="ShipmentStatus.Shipped"/>) bir dosyaya
     /// bağlı mı — mod Off'ta yerel dosya, mod On'da sunucunun aynası. Pending, Held, alıcı ödemeli ve bağsız etiket
     /// sayılmaz; yerelde bulunmayan dosya da. İptal durumu süzülmez: iptal kargo bağını korur (Y5). Yalnız okur.
