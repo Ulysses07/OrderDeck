@@ -13,6 +13,7 @@ using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Stock;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.Shared.Sales;
 using SyncOrderItem = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncOrderItem;
 using SyncSessionItem = OrderDeck.LicenseServer.Controllers.Licenses.LicensesSessionsSyncController.SyncSessionItem;
@@ -297,13 +298,15 @@ public sealed class LicensesSalesController : ControllerBase
     /// kişi kapsamında çözülür (birleşik müşteri spec'i 2026-12-21 §6, §8): adaylar <c>attach-shipment</c>'ınkilerle aynı
     /// kümedir, kişi kapsamı yalnız istemci sürümü <c>CustomerPersonScope:DesktopMinClientVersion</c>'ı karşılıyorsa (aksi
     /// satır kapsamı). Ödeme kanıtı kişinin sipariş anahtarlarından, ön işaret eylem sipariş anahtarlarından okunur; ön
-    /// işaretin kapısı "kişide canlı bir üye var".
+    /// işaretin kapısı "kişide canlı bir üye var". Satır kapsamında ikisi de bugünkü ödeme kişisinden (grubun bütün üyeleri
+    /// ve kopyaları) okunur; yalnız adaylar tek satırdır.
     /// </summary>
     [HttpPost("manual-shipment-candidates")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> ManualShipmentCandidates(
         Guid licenseId, [FromBody] ManualShipmentCandidatesRequest req,
-        [FromServices] PaymentExpectationReader expectations, [FromServices] PersonScopeReader people, CancellationToken ct)
+        [FromServices] PaymentExpectationReader expectations, [FromServices] PersonScopeReader people,
+        [FromServices] PaymentPersonResolver payers, CancellationToken ct)
     {
         var tenant = User.GetTenantCustomerId();
         var mode = await _db.Licenses.AsNoTracking()
@@ -342,10 +345,20 @@ public sealed class LicensesSalesController : ControllerBase
         var requested = orders.Where(o => o.PaidRequest is null).Select(o => o.OrderId).ToHashSet();
         if (!hasCustomer && requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, false));
 
-        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, person.ActionOrderKeys, orders, ct);
+        // Satır kapsamında (0.9.15, sürümü bilinmeyen istemci, kapalı anahtar; spec §12) ödeme kişisi bugünkü gibi bütün
+        // gruptur (silinmişler dahil) artı kopyaları: PersonScope o zaman yalnız asıl kaydı ve kopyalarını taşır.
+        IReadOnlyList<string> actionLookup = person.ActionOrderKeys, proofLookup = person.OrderKeys;
+        if (person.IsRowScope)
+        {
+            var payer = await expectations.PersonOfAsync(licenseId, customer, ct);
+            actionLookup = proofLookup = await payers.WithCopiesAsync(
+                licenseId, payer.Members.Select(m => m.ToString("N")).ToList(), ct);
+        }
+
+        var canSuggest = hasCustomer && await CanSuggestManualShipmentAsync(licenseId, actionLookup, orders, ct);
         if (requested.Count == 0) return Ok(new ManualShipmentCandidatesDto(orders, canSuggest));
 
-        var paid = await expectations.ReadOrderProofAsync(licenseId, person.OrderKeys, requested, DateTimeOffset.UtcNow, ct);
+        var paid = await expectations.ReadOrderProofAsync(licenseId, proofLookup, requested, DateTimeOffset.UtcNow, ct);
         return Ok(new ManualShipmentCandidatesDto(orders.Select(o => o with
         {
             PaidRequest = paid.GetValueOrDefault(o.OrderId, o.PaidRequest),

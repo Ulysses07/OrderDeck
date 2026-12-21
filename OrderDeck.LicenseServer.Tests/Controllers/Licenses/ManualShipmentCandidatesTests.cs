@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Bank.Expectations;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 
@@ -394,6 +395,76 @@ public sealed class ManualShipmentCandidatesTests(ApiFactory factory) : IClassFi
         CandidateIds(await ReadAsync(kit, a.ToString("N"))).Should().Equal([ofA.Id], "sürümü bilinmeyen istemci de satır kapsamı");
         CandidateIds(await ReadAsync(kit, a.ToString("N"), PersonUa)).Should().Contain(ofCopy.Id,
             "kişi kapsamında kopya anahtarlı sipariş adaydır");
+    }
+
+    [Fact]
+    public async Task Satir_kapsaminda_on_isaret_bugunku_gibi_grubun_butun_bagsizlarina_bakar()
+    {
+        // Spec §12: 0.9.15 ve sürümü bilinmeyen istemci bugünkü davranışta kalır. Adaylar tek satırdır, fakat ön işaret
+        // bugünkü gibi ödeme kişisinin (grubun bütün üyeleri ve kopyaları) bağsızlarına bakar.
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var bCopy = Guid.NewGuid();
+        await kit.SeedProjectionAsync(bCopy, mergedInto: b);
+        var customer = a.ToString("N");
+        var live = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Live, owner: kit.ReplicaId);
+        await RunnerSeed.OrderAsync(kit, live, customer, 100m);
+        await SuggestionAsync(true, "satırın bütün bağsızları aday");
+
+        var ofB = await RunnerSeed.OrderAsync(kit, live, b.ToString("N"), 100m);
+        await SuggestionAsync(false, "öbür üyenin bağsız siparişi satır kapsamında aday değil");
+        await CancelAsync(ofB.Id);
+
+        var ofCopy = await RunnerSeed.OrderAsync(kit, live, bCopy.ToString("N"), 100m);
+        await SuggestionAsync(false, "öbür üyenin kopyasındaki bağsız sipariş de kapsama girer");
+        await CancelAsync(ofCopy.Id);
+        await SuggestionAsync(true, "iptal edilen siparişler öneriyi engellemez");
+
+        async Task SuggestionAsync(bool expected, string because)
+        {
+            foreach (var ua in new string?[] { null, RowUa })
+            {
+                var json = await ReadAsync(kit, customer, ua);
+                json.GetProperty("canSuggestSelection").GetBoolean().Should().Be(expected, $"{because} (UA {ua ?? "yok"})");
+            }
+        }
+
+        Task CancelAsync(Guid id) => kit.WithDbAsync(async db => (await db.Orders.SingleAsync(o => o.Id == id)).CancelledAt = now);
+    }
+
+    [Fact]
+    public async Task Gruplu_kisi_isteginin_kaniti_satir_ve_kisi_kapsaminda_ayni()
+    {
+        var kit = await SalesCommandTestKit.CreateAsync(factory);
+        var now = DateTimeOffset.UtcNow;
+        await kit.SeedReplicaAsync(kit.ReplicaId, now);
+        var g = $"g-{Guid.NewGuid():N}";
+        var a = await SeedMemberAsync(kit, g, TestPhone.NewE164());
+        var b = await SeedMemberAsync(kit, g);
+        var customer = a.ToString("N");
+        var released = await kit.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        var ofA = await RunnerSeed.OrderAsync(kit, released, customer, 100m);
+        var ofB = await RunnerSeed.OrderAsync(kit, released, b.ToString("N"), 200m);
+        // Kişinin isteği B'nin kartından gönderildi: kaydın tek üyesi B, siparişleri A'nınkini de içerir.
+        var record = await RunnerSeed.RequestAsync(kit, b.ToString("N"), released, [ofA, ofB], 0m, now.AddHours(-5));
+        await kit.WithDbAsync(async db =>
+        {
+            var row = await db.PaymentRequestRecords.SingleAsync(r => r.Id == record);
+            row.PersonKey = PaymentPersonKey.ForCanonical(b, g);
+            row.PersonKeyHash = PaymentPersonKey.Hash(row.PersonKey);
+        });
+        var payment = await RunnerSeed.PaymentAsync(kit, 300m);
+        await RunnerSeed.AllocateAsync(kit, payment, record, 300m, now.AddHours(-3));
+
+        var person = await ReadAsync(kit, customer, PersonUa);
+        Mark(person, ofA.Id).ValueKind.Should().Be(JsonValueKind.True, "kişinin isteği tam ödendi");
+        foreach (var ua in new string?[] { null, RowUa })
+            Mark(await ReadAsync(kit, customer, ua), ofA.Id).ValueKind.Should().Be(JsonValueKind.True,
+                $"satır kapsamında da ödeme kişisi bugünkü gibi bütün grup (UA {ua ?? "yok"})");
     }
 
     private static JsonElement Mark(JsonElement response, Guid orderId) => response.GetProperty("orders").EnumerateArray()
