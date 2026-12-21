@@ -26,7 +26,10 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         DateTimeOffset CreatedAt, DateTimeOffset? HeldAt, DateTimeOffset? ShippedAt,
         DateTimeOffset UpdatedAt,
         string? CustomerUsername = null, string? CustomerDisplayName = null,
-        string? CustomerPlatform = null, string? CustomerHandle = null);
+        string? CustomerPlatform = null, string? CustomerHandle = null,
+        IReadOnlyList<PersonFileDto>? PersonFiles = null);
+
+    private sealed record PersonFileDto(Guid ShipmentId, string? Handle, int LabelCount);
 
     private async Task<(HttpClient client, Guid licenseId)> SeedFixtureAsync()
     {
@@ -353,6 +356,148 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         row.CustomerPlatform.Should().Be("instagram");
     }
 
+    // ── Kişinin öbür dosyaları (birleşik müşteri spec'i 2026-12-21 §6 "Panel kargo dosyası kartları", plan Görev 7):
+    //    aynı GroupId'li hesapların etiketi olan açık dosyaları birden fazlaysa her açık satıra personFiles eklenir.
+
+    /// <summary>A'nın 1, B'nin 2 siparişli açık dosyası: iki satırda da iki dosya, sayılar 1 ve 2. İptal edilen sipariş
+    /// ve kargo ücreti satırı sayılmaz; tanıtıcı her dosyanın kendi hesabınınki.</summary>
+    [Fact]
+    public async Task List_iki_hesapli_kisinin_dosyalarina_personFiles_ekler()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aUser = $"@a{Guid.NewGuid():N}"[..16];
+        var bUser = $"@b{Guid.NewGuid():N}"[..16];
+        var aFile = HeldShipment(licenseId, a.ToString("N"));
+        var bFile = HeldShipment(licenseId, b.ToString("N"));
+        bFile.Status = ShipmentStatus.Pending;
+        bFile.HeldAt = null;
+        await AddAsync(
+            Projection(licenseId, a, aUser, "A Takma", groupId: group),
+            Projection(licenseId, b, bUser, "B Takma", platform: "tiktok", groupId: group),
+            aFile, bFile,
+            LabelOrder(licenseId, a, aFile.Id),
+            LabelOrder(licenseId, b, bFile.Id), LabelOrder(licenseId, b, bFile.Id),
+            LabelOrder(licenseId, b, bFile.Id, cancelled: true),
+            LabelOrder(licenseId, b, bFile.Id, shippingFee: true));
+
+        var rows = await ListAsync(client);
+
+        rows.Should().HaveCount(2);
+        foreach (var row in rows)
+        {
+            row.PersonFiles.Should().NotBeNull().And.HaveCount(2, "satır {0}", row.CustomerId);
+            row.PersonFiles!.Single(f => f.ShipmentId == aFile.Id).Should().Be(new PersonFileDto(aFile.Id, aUser, 1));
+            row.PersonFiles!.Single(f => f.ShipmentId == bFile.Id).Should().Be(new PersonFileDto(bFile.Id, bUser, 2));
+        }
+    }
+
+    /// <summary>Kişinin tek açık dosyası: alan yok (JSON'a hiç yazılmaz).</summary>
+    [Fact]
+    public async Task Tek_dosyada_personFiles_yok()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aFile = HeldShipment(licenseId, a.ToString("N"));
+        await AddAsync(
+            Projection(licenseId, a, $"@a{Guid.NewGuid():N}"[..16], "A Takma", groupId: group),
+            Projection(licenseId, b, $"@b{Guid.NewGuid():N}"[..16], "B Takma", groupId: group),
+            aFile, LabelOrder(licenseId, a, aFile.Id), LabelOrder(licenseId, b, shipmentId: null));
+
+        var raw = await client.GetStringAsync("/api/panel/shipments");
+        var rows = JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+
+        rows.Should().ContainSingle().Which.PersonFiles.Should().BeNull();
+        raw.Should().NotContain("personFiles");
+    }
+
+    /// <summary>Olayın kendisi: A'nın 0 siparişli açık dosyası + B'nin 2 siparişlisi. Boş dosya listeye girmez; geriye
+    /// tek dosya kalır, iki satırda da alan yok.</summary>
+    [Fact]
+    public async Task Bos_dosya_personFiles_e_girmez()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aFile = HeldShipment(licenseId, a.ToString("N"));
+        var bFile = HeldShipment(licenseId, b.ToString("N"));
+        await AddAsync(
+            Projection(licenseId, a, $"@a{Guid.NewGuid():N}"[..16], "A Takma", groupId: group),
+            Projection(licenseId, b, $"@b{Guid.NewGuid():N}"[..16], "B Takma", groupId: group),
+            aFile, bFile,
+            LabelOrder(licenseId, a, aFile.Id, cancelled: true),
+            LabelOrder(licenseId, b, bFile.Id), LabelOrder(licenseId, b, bFile.Id));
+
+        var rows = await ListAsync(client);
+
+        rows.Should().HaveCount(2).And.OnlyContain(r => r.PersonFiles == null);
+    }
+
+    /// <summary>A3: gruplu kişinin silinmiş üyesinin dosyası listeye girer, tanıtıcısı "(silinmiş hesap)"; silinmiş
+    /// üyenin kullanıcı adı yanıtın hiçbir yerinde yok (kullanıcı adı silmede projeksiyonda ve siparişte kalır).</summary>
+    [Fact]
+    public async Task Silinmis_uyenin_dosyasi_silinmis_hesap_diye_girer()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aUser = $"@a{Guid.NewGuid():N}"[..16];
+        var bUser = $"@silinen{Guid.NewGuid():N}"[..20];
+        var purged = Projection(licenseId, b, bUser, "Silinen Takma", groupId: group, fullName: "Silinen Form Adı");
+        purged.MarkPurged(DateTimeOffset.UtcNow);
+        purged.Username.Should().Be(bUser, "ön koşul: kimlik silmede kalır");
+        var aFile = HeldShipment(licenseId, a.ToString("N"));
+        var bFile = HeldShipment(licenseId, b.ToString("N"));
+        await AddAsync(
+            Projection(licenseId, a, aUser, "A Takma", groupId: group), purged,
+            aFile, bFile,
+            LabelOrder(licenseId, a, aFile.Id),
+            LabelOrder(licenseId, b, bFile.Id, username: bUser), LabelOrder(licenseId, b, bFile.Id, username: bUser));
+
+        var raw = await client.GetStringAsync("/api/panel/shipments");
+        var rows = JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+
+        var aRow = rows.Single(r => r.Id == aFile.Id);
+        aRow.PersonFiles.Should().NotBeNull().And.HaveCount(2);
+        aRow.PersonFiles!.Single(f => f.ShipmentId == bFile.Id).Should()
+            .Be(new PersonFileDto(bFile.Id, "(silinmiş hesap)", 2));
+        aRow.PersonFiles!.Single(f => f.ShipmentId == aFile.Id).Handle.Should().Be(aUser);
+        rows.Single(r => r.Id == bFile.Id).PersonFiles.Should().BeEquivalentTo(aRow.PersonFiles);
+        raw.Should().NotContain(bUser.TrimStart('@')).And.NotContain("Silinen");
+    }
+
+    private static async Task<List<ShipmentDto>> ListAsync(HttpClient client)
+    {
+        var raw = await client.GetStringAsync("/api/panel/shipments");
+        return JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+    }
+
+    /// <summary>Kargo dosyasına bağlı (ya da <paramref name="shipmentId"/> null ise bağsız) bir etiket.</summary>
+    private static Order LabelOrder(Guid licenseId, Guid customerId, Guid? shipmentId, bool cancelled = false,
+        bool shippingFee = false, string? username = null)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return new Order
+        {
+            Id = Guid.NewGuid(),
+            LicenseId = licenseId,
+            CustomerId = customerId.ToString("N"),
+            Platform = "instagram",
+            Username = username ?? $"@u{Guid.NewGuid():N}"[..16],
+            DisplayName = "Takma",
+            MessageText = "test",
+            Price = 100m,
+            AddedAt = now,
+            PrintedAt = now,
+            CancelledAt = cancelled ? now : null,
+            IsShippingFee = shippingFee,
+            ShipmentId = shipmentId,
+            UpdatedAt = now,
+        };
+    }
+
     private static bool HasNoCustomerFields(ShipmentDto row) =>
         row.CustomerUsername is null && row.CustomerDisplayName is null && row.CustomerPlatform is null
         && row.CustomerHandle is null;
@@ -428,7 +573,7 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
     /// <summary>Kişisel alanları dolu bir asıl kayıt — yanıta yalnız adın
     /// gittiğini doğrulamak için telefon ve adres de taşır.</summary>
     private static WpfCustomerProjection Projection(Guid licenseId, Guid id, string username,
-        string? displayName, string platform = "instagram", string? fullName = null) => new()
+        string? displayName, string platform = "instagram", string? fullName = null, string? groupId = null) => new()
     {
         Id = id,
         LicenseId = licenseId,
@@ -436,6 +581,7 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         Username = username,
         DisplayName = displayName,
         FullName = fullName,
+        GroupId = groupId,
         Phone = TestPhone.NewE164(),
         Address = $"Örnek Sokak {Guid.NewGuid():N}",
         UpdatedAt = DateTimeOffset.UtcNow,
