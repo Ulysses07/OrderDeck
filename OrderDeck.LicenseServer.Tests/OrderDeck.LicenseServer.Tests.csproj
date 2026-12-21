@@ -36,5 +36,8 @@
     <Compile Include="..\OrderDeck.Tests\Sales\Rules\LabelRulesVectorTests.cs" Link="Sales\Rules\LabelRulesVectorTests.cs" />
     <!-- Ortak kargo ücreti ve eşik kuralının (ShippingRules) sınır tablosu. -->
     <Compile Include="..\OrderDeck.Tests\Sales\Rules\ShippingRulesTests.cs" Link="Sales\Rules\ShippingRulesTests.cs" />
+    <!-- Ödeme sahibi kuralının (PaymentOwnerRule) ortak vektörleri: sunucunun temsil satırı aynası
+         (PersonRepresentativeRule) aynı dosyayı koşar (spec 2026-12-21 §5). -->
+    <None Include="..\OrderDeck.Tests\Customers\PaymentOwnerRuleVectors.json" Link="Customers\PaymentOwnerRuleVectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

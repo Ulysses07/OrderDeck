@@ -1,5 +1,5 @@
 {
-  "_aciklama": "PaymentOwnerRule ortak test vektörleri. Sunucu ileride aynı sahip kuralını uygularsa bu dosya ona da koşturulur. Telefonlar sembolik: valid = geçerli TR cep (test anında üretilir), invalid = numara şekilli geçersiz, none = boş. Id'ler sembolik 32 haneli GUID 'N' biçimi; 'c...' ile başlayanlar GUID değildir. platform/username gönderilebilirliktir (ServerCustomerRule, ortak bakiye §6.1-a): ok = kabul edilir (alan yoksa ok), empty = boş, long = sunucu sınırının bir fazlası (Platform 33, Username 129).",
+  "_aciklama": "PaymentOwnerRule ortak test vektörleri. Sunucunun temsil satırı aynası (PersonRepresentativeRule) da bu dosyayı koşturur: yalnız bütün üyeleri GUID ve platform/username ok olan vektörleri. Telefonlar sembolik: valid = geçerli TR cep (test anında üretilir), invalid = numara şekilli geçersiz, landline = +90212 ile başlayan sabit hat (E.164 biçimli ama cep değil, iki tarafta da geçersiz), none = boş. Id'ler sembolik 32 haneli GUID 'N' biçimi; 'c...' ile başlayanlar GUID değildir. platform/username gönderilebilirliktir (ServerCustomerRule, ortak bakiye §6.1-a): ok = kabul edilir (alan yoksa ok), empty = boş, long = sunucu sınırının bir fazlası (Platform 33, Username 129).",
   "vectors": [
     {
       "name": "tek_uye_sahiptir",
@@ -127,6 +127,22 @@
         { "id": "a0000000000000000000000000000002", "phone": "none", "username": "empty" }
       ],
       "owner": "a0000000000000000000000000000001"
+    },
+    {
+      "name": "sabit_hat_telefonsuz_sayilir",
+      "members": [
+        { "id": "a0000000000000000000000000000002", "phone": "landline" },
+        { "id": "a0000000000000000000000000000001", "phone": "none" }
+      ],
+      "owner": "a0000000000000000000000000000001"
+    },
+    {
+      "name": "mobil_sabit_hatti_yener",
+      "members": [
+        { "id": "a0000000000000000000000000000001", "phone": "landline" },
+        { "id": "a0000000000000000000000000000002", "phone": "valid" }
+      ],
+      "owner": "a0000000000000000000000000000002"
     }
   ]
 }

@@ -194,6 +194,12 @@ public class Program
         builder.Services.AddSingleton<OrderDeck.LicenseServer.Services.Privacy.TcknProtector>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentityMerger>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdResolver>();
+        // Birleşik müşterinin kişi kapsamı (spec 2026-12-21 §8): kill switch (CustomerPersonScope__Enabled, varsayılan
+        // true) ve masaüstü komut yollarının sürüm kapısı (CustomerPersonScope__DesktopMinClientVersion, varsayılan
+        // 0.9.16). Okuyucu kapsamlı: anahtarı her çağrıda yapılandırmadan okur.
+        builder.Services.Configure<OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions>(
+            builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions.Section));
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonScopeReader>();
         // Ortak bakiye (spec 2026-10-11): kişi, çekim grubu okuyucuları, grup geri alması, toplanmış liste.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalance>();
         // Ortak bakiye denetimi (§7.3, §8.1): CLI person-balance verify kendi örneğini kurar, günlük iş DI'dan.

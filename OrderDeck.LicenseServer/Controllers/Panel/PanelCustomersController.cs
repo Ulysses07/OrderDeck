@@ -30,7 +30,7 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// de değişmez (kartta ad soyad olabilir, o yüzden panel handle'ı ondan türetemez). Kural satırlar okunduktan sonra bellekte
 /// uygulanır; sıralama ve imleç ona bakmaz. Girdisi asıl kaydın görünen adı ve Ad Soyad'ıdır (banka ekranlarıyla aynı kaynak:
 /// müşteri her ekranda aynı tanıtıcıyla görünür); asıl kaydı ya da onun görünen adı yoksa kimliğin okunduğu sipariş satırının
-/// görünen adı (<see cref="HandleOf"/>).</para>
+/// görünen adı (<see cref="CustomerIdentity.HandleOf"/>).</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -309,24 +309,11 @@ public sealed class PanelCustomersController : ControllerBase
                 r.OrderCount,
                 r.LastOrderAt,
                 r.LastOrderAt > activeCutoff,
-                HandleOf(r.Platform, r.Username, r.DisplayName, known.DisplayName, known.FullName));
+                CustomerIdentity.HandleOf(r.Platform, r.Username, r.DisplayName, known.DisplayName, known.FullName));
         }).ToList();
 
         return Ok(new CustomerListResponse(items, nextCursor));
     }
-
-    /// <summary>
-    /// Gösterilecek tanıtıcı (sınıf özeti, "Tanıtıcı"): <see cref="CustomerHandle.For"/>, görünen ad olarak asıl kaydınki
-    /// (<paramref name="canonicalDisplayName"/>), o boşsa ya da kanal kimliği biçimindeyse (<see cref="CustomerHandle.ReadableName"/>)
-    /// yanıtta gösterilen (<paramref name="shownDisplayName"/>: sipariş satırının takma adı; siparişsiz müşteride ad soyada düşmüş
-    /// olabilir, o zaman kuralın Ad Soyad basamağıyla aynı sonuç). Kullanıcı adı yoksa (kimliği okunamayan satır) null.
-    /// </summary>
-    internal static string? HandleOf(string platform, string username, string? shownDisplayName,
-        string? canonicalDisplayName, string? fullName)
-        => string.IsNullOrEmpty(username)
-            ? null
-            : CustomerHandle.For(platform, username,
-                CustomerHandle.ReadableName(canonicalDisplayName) ?? shownDisplayName, fullName);
 
     /// <summary>
     /// Pass 2: Verilen müşteri ID listesi için identity bilgisi
@@ -504,7 +491,7 @@ public sealed class PanelCustomersController : ControllerBase
                 RecentOrders: new List<CustomerRecentOrderDto>(),
                 ActiveShipments: new List<CustomerShipmentDto>(),
                 WpfCustomerProjectionId: proj.Id,
-                Handle: HandleOf(proj.Platform, proj.Username, null, proj.DisplayName, proj.FullName)));
+                Handle: CustomerIdentity.HandleOf(proj.Platform, proj.Username, null, proj.DisplayName, proj.FullName)));
         }
 
         // Display identity — order satırlarından en güncel (UpdatedAt en yeni)
@@ -615,7 +602,7 @@ public sealed class PanelCustomersController : ControllerBase
             recent,
             activeShipments,
             canonical?.Id,
-            HandleOf(identity.Platform, identity.Username, identity.DisplayName, canonical?.DisplayName, canonical?.FullName)));
+            CustomerIdentity.HandleOf(identity.Platform, identity.Username, identity.DisplayName, canonical?.DisplayName, canonical?.FullName)));
     }
 
     /// <summary>Asıl kaydın Id'si ve tanıtıcının girdileri (kartın tek projeksiyon okuması).</summary>
