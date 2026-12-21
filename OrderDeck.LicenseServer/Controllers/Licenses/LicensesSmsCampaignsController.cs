@@ -66,8 +66,13 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             return Problem(title: "invalid-message", statusCode: 400);
         if (!await OwnsLicenseAsync(licenseId, ct)) return NotFound();
 
-        var recipientCount = await ConsentedRecipients(licenseId)
-            .Select(r => r.Phone).Distinct().CountAsync(ct);
+        // Sayım bellekte, Create'in alıcı listesiyle aynı yoldan: RecipientRow
+        // kurucu projeksiyonunun üstüne .Select(r => r.Phone).Distinct().CountAsync()
+        // EF Core'un ilişkisel derleyicisinde InvalidOperationException ile
+        // çöküyordu (prod 21.12.2026, her önizleme 500). InMemory bunu göstermez;
+        // bkz. SmsCampaignPreviewRelationalTests.
+        var recipients = await ConsentedRecipients(licenseId).ToListAsync(ct);
+        var recipientCount = recipients.Select(r => r.Phone).Distinct().Count();
         var segments = SmsSegmentCalculator.Segments(req.MessageBody);
         var totalCredits = recipientCount * segments;
 
