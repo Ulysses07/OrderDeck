@@ -47,8 +47,10 @@ public sealed record PersonScope
     internal PersonScope(
         string canonicalKey, string? groupId, IReadOnlyList<PersonMembership.MemberRow> members,
         IReadOnlyList<string> actionMembers, IReadOnlyList<string> orderKeys, IReadOnlyList<string> actionOrderKeys,
-        string representative, bool representativeHasProjection, IReadOnlyDictionary<string, string> memberOf)
+        string representative, bool representativeHasProjection, IReadOnlyDictionary<string, string> memberOf,
+        bool isRowScope)
     {
+        IsRowScope = isRowScope;
         CanonicalKey = canonicalKey;
         GroupId = groupId;
         Members = members;
@@ -99,6 +101,12 @@ public sealed record PersonScope
     /// <summary><see cref="ActionOrderKeys"/>'in ordinal sıralı birleşimi: <see cref="MemberKey"/>'in kaçırdığı, arada
     /// açılan kopyayı da yakalar.</summary>
     public string ScopeKey { get; }
+
+    /// <summary>Kişi kapsamı uygulanmadı: anahtar kapalı (<see cref="CustomerPersonScopeOptions.Enabled"/>) ya da
+    /// masaüstü sürüm kapısı (<see cref="CustomerPersonScopeOptions.AllowsDesktop"/>). Kümeler o zaman açılan kaydın asıl
+    /// kaydı ve kopyalarıdır; bugün kopyasız okuyan yollar (<c>attach-shipment</c> adayları) bunu görüp bugünkü tek
+    /// anahtarlı süzgeçte kalır (plan Görev 2).</summary>
+    public bool IsRowScope { get; }
 
     /// <summary>Kişi birden çok üyeden mi oluşuyor (masaüstü <c>PaymentPerson.IsGrouped</c>: üye &gt; 1).</summary>
     public bool IsGrouped => Members.Count > 1;
@@ -197,7 +205,7 @@ public sealed class PersonScopeReader
         var personMode = desktopUserAgent is null ? options.Enabled : options.AllowsDesktop(desktopUserAgent);
 
         if (!Guid.TryParseExact(anyKey, "N", out var anyId))
-            return Single(anyKey, members: [], hasProjection: false);
+            return Single(anyKey, members: [], hasProjection: false, rowScope: !personMode);
 
         var canonical = await _ids.CanonicalOfAsync(licenseId, anyId, ct);
         var head = await _db.WpfCustomerProjections.WithHoldLock(hold).AsNoTracking()
@@ -205,7 +213,8 @@ public sealed class PersonScopeReader
             .Select(p => new { p.GroupId, p.PurgedAt, p.Phone })
             .FirstOrDefaultAsync(ct);
         if (head is null)
-            return Single(N(canonical), members: [new PersonMembership.MemberRow(canonical, false)], hasProjection: false);
+            return Single(N(canonical), members: [new PersonMembership.MemberRow(canonical, false)], hasProjection: false,
+                rowScope: !personMode);
 
         var self = new PersonMembership.MemberRow(canonical, head.PurgedAt is not null, head.Phone);
         IReadOnlyList<PersonMembership.MemberRow> rows = personMode && PersonMembership.IsGrouped(head.GroupId)
@@ -249,12 +258,14 @@ public sealed class PersonScopeReader
             actionOrderKeys: actionKeys.Concat(actionCopyKeys).ToList(),
             representative: N(PersonRepresentativeRule.Pick(members)),
             representativeHasProjection: true,
-            memberOf: memberOf);
+            memberOf: memberOf,
+            isRowScope: !personMode);
     }
 
     /// <summary>Tek üyeli kapsam: GUID olmayan anahtar ya da sunucunun tanımadığı GUID (henüz itilmemiş taze satır).
     /// İstisna yok; bütün kümeler yalnız anahtardır.</summary>
-    private static PersonScope Single(string key, IReadOnlyList<PersonMembership.MemberRow> members, bool hasProjection) =>
+    private static PersonScope Single(string key, IReadOnlyList<PersonMembership.MemberRow> members, bool hasProjection,
+        bool rowScope) =>
         new(
             canonicalKey: key,
             groupId: null,
@@ -264,7 +275,8 @@ public sealed class PersonScopeReader
             actionOrderKeys: [key],
             representative: key,
             representativeHasProjection: hasProjection,
-            memberOf: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [key] = key });
+            memberOf: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [key] = key },
+            isRowScope: rowScope);
 
     /// <summary>
     /// Asıl kayıt → kişinin temsil satırı, toplu (kayıt başına sorgu yok): kanonikler tek sorguda <c>GroupId</c> ile,

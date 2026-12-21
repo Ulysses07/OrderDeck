@@ -266,6 +266,7 @@ public sealed class PersonScopeTests : IClassFixture<ApiFactory>
         scope.OrderKeys.Should().BeEquivalentTo([N(opened), N(copy)], "satır + kopya kümesi");
         scope.OrderKeys.Should().NotContain(N(other));
         scope.IsGrouped.Should().BeFalse();
+        scope.IsRowScope.Should().BeTrue("anahtar kapalı: satır kapsamı");
         (await ReadWithAsync(kit, N(opened), off, "OrderDeck-WPF/0.9.16")).Members.Should()
             .ContainSingle("anahtar kapalıyken masaüstü sürümü de kişi kapsamı açmaz");
         (await RepresentativesAsync(kit, [opened, other], off)).Should().BeEquivalentTo(
@@ -314,6 +315,11 @@ public sealed class PersonScopeTests : IClassFixture<ApiFactory>
         (await ReadAsync(kit, N(a), "")).Members.Should().HaveCount(1, "sürüm bilinmiyor: satır kapsamı");
         (await ReadAsync(kit, N(a), "Mozilla/5.0")).Members.Should().HaveCount(1, "masaüstü olmayan UA");
         (await ReadAsync(kit, N(a))).Members.Should().HaveCount(2, "panel yolu yalnız Enabled'a bakar");
+        (await ReadAsync(kit, N(a), "OrderDeck-WPF/0.9.15")).IsRowScope.Should().BeTrue();
+        (await ReadAsync(kit, N(a), "OrderDeck-WPF/0.9.16")).IsRowScope.Should().BeFalse();
+        var single = await SeedAsync(kit, null);
+        (await ReadAsync(kit, N(single), "OrderDeck-WPF/0.9.15")).IsRowScope.Should().BeTrue("grupsuz kişide de kapı ayırt edilir");
+        (await ReadAsync(kit, N(single), "OrderDeck-WPF/0.9.16")).IsRowScope.Should().BeFalse();
     }
 
     [Fact]
