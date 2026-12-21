@@ -19,13 +19,17 @@ namespace OrderDeck.LicenseServer.Services.Sync.Commands;
 ///
 /// <para><b>Uygulama</b>, servisin işleminde ve bu sırayla; hepsi ya da hiçbiri:</para>
 /// <list type="number">
-///   <item><b>Kişi</b>: müşterinin asıl kaydı ve ona yönlenen kopyaları (<see cref="CustomerIdResolver"/>).</item>
-///   <item><b>Kilit</b>: asıl kaydın <c>ship:{lisans}:{müşteri}</c> işlem kilidi
-///   (<see cref="SalesCommandLock.ShipmentResource"/>) — <c>shipment-decision</c>, <c>attach-shipment</c> ve banka
-///   havalesinin kargo adımıyla aynı ad. Kişinin asıl ve kopya kayıtları tek asıl kayda çözülür, ad tektir. Kargo kararı
-///   ve toplu iptal aynı müşteride sırayla koşar: dosyanın durumu kilit altında okunduktan sonra değişemez.</item>
-///   <item><b>Siparişler</b> kilitten SONRA izlenerek yüklenir. Lisansta olmayan ya da kişiye (asıl ve kopya kayıtları)
-///   ait olmayan satır 409 <c>selection-changed</c>.</item>
+///   <item><b>Kişi</b> (birleşik müşteri spec'i 2026-12-21 §7.1, §8; plan Görev 6): müşterinin kişi kapsamı
+///   (<see cref="PersonScopeReader"/>, panel yolu: yalnız <c>CustomerPersonScope:Enabled</c>). Kişi kümesi eylem sipariş
+///   anahtarlarıdır (<see cref="PersonScope.ActionOrderKeys"/>: bütün üyeler, gruplu kişide silinmişler dahil, A3, ve
+///   kopyaları) ve ham anahtar, harf duyarsız. Anahtar kapalıyken asıl kayıt ve kopyaları (bugünkü küme).</item>
+///   <item><b>Kilit</b>: eylem üyelerinin ve açılan anahtarın asıl kaydının <c>ship:{lisans}:{müşteri}</c> işlem
+///   kilitleri tek çağrıda, sıralı (<see cref="SalesCommandLock.AcquireShipmentsAsync"/>) — <c>shipment-decision</c>,
+///   <c>attach-shipment</c> ve banka havalesinin kargo adımıyla aynı adlar. Kargo kararı ve toplu iptal aynı kişide
+///   sırayla koşar: dosyanın durumu kilit altında okunduktan sonra değişemez. Kilit altında kişi yeniden okunur; üye
+///   kümesi ya da sipariş anahtarları değiştiyse 409 <c>stale</c>.</item>
+///   <item><b>Siparişler</b> kilitten SONRA izlenerek yüklenir. Lisansta olmayan ya da kişiye ait olmayan satır 409
+///   <c>selection-changed</c>. İptal siparişin kendi satırında kalır.</item>
 ///   <item><b>Görünürlük</b> (<see cref="SalesCommandScope.EnsureReleasedAsync"/>: canlı, devrediliyor ya da yayınsız
 ///   satır 409 <c>session-live</c>) ve <b>beklenen sürüm</b> (<see cref="SalesCommandScope.EnsureExpectedVersions"/>:
 ///   409 <c>stale</c>).</item>
@@ -45,9 +49,9 @@ public sealed class CancelUnshippedCommandHandler : ISalesCommandHandler
     /// <summary><c>Orders.CustomerId</c> kolonunun uzunluğu.</summary>
     public const int MaxCustomerIdLength = 64;
 
-    private readonly CustomerIdResolver _customerIds;
+    private readonly PersonScopeReader _people;
 
-    public CancelUnshippedCommandHandler(CustomerIdResolver customerIds) => _customerIds = customerIds;
+    public CancelUnshippedCommandHandler(PersonScopeReader people) => _people = people;
 
     public string Kind => KindName;
 
@@ -82,11 +86,11 @@ public sealed class CancelUnshippedCommandHandler : ISalesCommandHandler
         }
         if (!SalesCommandPayload.TryMatchExpected(items, expected, out error)) return false;
 
-        command = new Command(new Payload(body.CustomerId, items, body.Reason), _customerIds);
+        command = new Command(new Payload(body.CustomerId, items, body.Reason), _people);
         return true;
     }
 
-    private sealed class Command(Payload payload, CustomerIdResolver customerIds) : ISalesCommand
+    private sealed class Command(Payload payload, PersonScopeReader people) : ISalesCommand
     {
         public object CanonicalPayload => payload;
 
@@ -96,15 +100,20 @@ public sealed class CancelUnshippedCommandHandler : ISalesCommandHandler
         {
             var licenseId = scope.LicenseId;
 
-            // Kişi: asıl kayıt ve ona yönlenen kopyalar. GUID olmayan (yerel) kimliğin kopyası yoktur.
+            // Kişi (panel yolu: masaüstü sürüm kapısı yok). Kilit kuralı (§7.1): eylem üyeleri ∪ açılan anahtarın asıl
+            // kaydı, tek çağrıda sıralı. Kilit altında kişi yeniden okunur; üyelik ya da sipariş anahtarları değiştiyse
+            // stale. Bundan sonra yalnız kilit altında okunan kapsam kullanılır.
             var raw = payload.CustomerId;
-            var canonical = (await customerIds.CanonicalHexOfAsync(licenseId, [raw], ct))[raw];
-            var person = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { raw, canonical };
-            if (Guid.TryParseExact(canonical, "N", out var canonicalId))
-                foreach (var copy in await customerIds.CopiesOfAsync(licenseId, [canonicalId], ct))
-                    person.Add(copy.ToString("N"));
+            var seen = await people.ReadAsync(licenseId, raw, ct);
+            await SalesCommandLock.AcquireShipmentsAsync(
+                scope.Db, licenseId, [.. seen.ActionMembers, seen.CanonicalKey], ct);
+            var scoped = await people.ReadAsync(licenseId, raw, ct, hold: true);
+            if (!string.Equals(scoped.MemberKey, seen.MemberKey, StringComparison.Ordinal)
+                || !string.Equals(scoped.ScopeKey, seen.ScopeKey, StringComparison.Ordinal))
+                throw SalesCommandRejection.Stale("Kişinin hesapları bu arada değişti.");
 
-            await scope.AcquireLockAsync(SalesCommandLock.ShipmentResource(licenseId, canonical), ct);
+            // GUID olmayan (yerel) kimliğin kopyası yoktur; ham anahtar harf farkıyla da kişidedir.
+            var person = new HashSet<string>(scoped.ActionOrderKeys, StringComparer.OrdinalIgnoreCase) { raw };
 
             // Kilitten SONRA, izleyerek: kargo kararı ve bağlama bu kilidi tuttuğu için okunan durum kayda kadar geçerli.
             var orders = await scope.TryLoadOrdersAsync(payload.Items, ct);
