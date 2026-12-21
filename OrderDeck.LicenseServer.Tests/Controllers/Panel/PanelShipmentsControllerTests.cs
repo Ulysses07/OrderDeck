@@ -435,6 +435,90 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         rows.Should().HaveCount(2).And.OnlyContain(r => r.PersonFiles == null);
     }
 
+    /// <summary>Spec §9.2: döküm yalnız etiketler birden çok hesaptan geldiğinde. Gruplanmamış tek hesabın bekleyen ve
+    /// bekletilen iki dosyası, birinin kopyanın Id'siyle açılmış olması ya da gruplu kişide etiketli dosyaların hepsinin
+    /// aynı hesapta olması dökümü açmaz.</summary>
+    [Fact]
+    public async Task Tek_hesabin_iki_dosyasinda_personFiles_yok()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+
+        // Gruplanmamış tek hesap: Pending + Held, ikisi de etiketli.
+        var solo = Guid.NewGuid();
+        var soloPending = HeldShipment(licenseId, solo.ToString("N"));
+        soloPending.Status = ShipmentStatus.Pending;
+        soloPending.HeldAt = null;
+        var soloHeld = HeldShipment(licenseId, solo.ToString("N"));
+
+        // Gruplanmamış hesap, ikinci dosyası kopyasının Id'siyle açılmış.
+        var (owner, copy) = (Guid.NewGuid(), Guid.NewGuid());
+        var ownerUser = $"@o{Guid.NewGuid():N}"[..16];
+        var ownerFile = HeldShipment(licenseId, owner.ToString("N"));
+        var copyFile = HeldShipment(licenseId, copy.ToString("N"));
+        copyFile.Status = ShipmentStatus.Pending;
+        copyFile.HeldAt = null;
+
+        // Gruplu kişi: A'nın iki etiketli dosyası, B'nin etiketi dosyasız.
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aHeld = HeldShipment(licenseId, a.ToString("N"));
+        var aPending = HeldShipment(licenseId, a.ToString("N"));
+        aPending.Status = ShipmentStatus.Pending;
+        aPending.HeldAt = null;
+
+        await AddAsync(
+            Projection(licenseId, solo, $"@s{Guid.NewGuid():N}"[..16], "Solo Takma"),
+            soloPending, soloHeld,
+            LabelOrder(licenseId, solo, soloPending.Id), LabelOrder(licenseId, solo, soloHeld.Id),
+            Projection(licenseId, owner, ownerUser, "Sahip Takma"),
+            new WpfCustomerProjection
+            {
+                Id = copy, LicenseId = licenseId, Platform = "instagram", Username = ownerUser, MergedIntoId = owner,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            },
+            ownerFile, copyFile,
+            LabelOrder(licenseId, owner, ownerFile.Id), LabelOrder(licenseId, copy, copyFile.Id),
+            Projection(licenseId, a, $"@a{Guid.NewGuid():N}"[..16], "A Takma", groupId: group),
+            Projection(licenseId, b, $"@b{Guid.NewGuid():N}"[..16], "B Takma", groupId: group),
+            aHeld, aPending,
+            LabelOrder(licenseId, a, aHeld.Id), LabelOrder(licenseId, a, aPending.Id),
+            LabelOrder(licenseId, b, shipmentId: null));
+
+        var raw = await client.GetStringAsync("/api/panel/shipments?take=200");
+        var rows = JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+
+        rows.Should().HaveCount(6).And.OnlyContain(r => r.PersonFiles == null && r.PersonAddressDiffers == null);
+        raw.Should().NotContain("personFiles");
+    }
+
+    /// <summary>Gruplu kişide A'nın iki, B'nin bir etiketli dosyası: etiketler iki hesaptan geliyor, döküm üç dosyanın
+    /// hepsini taşır.</summary>
+    [Fact]
+    public async Task Iki_hesapta_ayni_hesabin_iki_dosyasi_da_dokume_girer()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        var aUser = $"@a{Guid.NewGuid():N}"[..16];
+        var bUser = $"@b{Guid.NewGuid():N}"[..16];
+        var aHeld = HeldShipment(licenseId, a.ToString("N"));
+        var aPending = HeldShipment(licenseId, a.ToString("N"));
+        aPending.Status = ShipmentStatus.Pending;
+        aPending.HeldAt = null;
+        var bFile = HeldShipment(licenseId, b.ToString("N"));
+        await AddAsync(
+            Projection(licenseId, a, aUser, "A Takma", groupId: group),
+            Projection(licenseId, b, bUser, "B Takma", groupId: group),
+            aHeld, aPending, bFile,
+            LabelOrder(licenseId, a, aHeld.Id), LabelOrder(licenseId, a, aPending.Id),
+            LabelOrder(licenseId, b, bFile.Id));
+
+        var rows = await ListAsync(client);
+
+        rows.Should().HaveCount(3).And.OnlyContain(r => r.PersonFiles != null && r.PersonFiles.Count == 3);
+        rows[0].PersonFiles!.Select(f => f.Handle).Should().BeEquivalentTo([aUser, aUser, bUser]);
+    }
+
     /// <summary>A3: gruplu kişinin silinmiş üyesinin dosyası listeye girer, tanıtıcısı "(silinmiş hesap)"; silinmiş
     /// üyenin kullanıcı adı yanıtın hiçbir yerinde yok (kullanıcı adı silmede projeksiyonda ve siparişte kalır).</summary>
     [Fact]

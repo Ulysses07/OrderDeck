@@ -61,7 +61,7 @@ public sealed class PanelShipmentsController : ControllerBase
     /// yazılmaz (Y12). Ad alanları her durumda aynı kalır.</param>
     /// <param name="PersonFiles">Birleşik müşteri (spec 2026-12-21 §6 "Panel kargo dosyası kartları"): bekleyen ya da
     /// bekletilen dosyada, kişinin (aynı <c>GroupId</c>'li hesapların, silinmişler dahil) etiketi olan açık dosyaları
-    /// birden fazlaysa hepsi (bu dosya dahil); yoksa null ve JSON'a hiç yazılmaz. Sona eklendi: eski panel görmezden
+    /// birden çok hesaptan geliyorsa hepsi (bu dosya dahil; spec §9.2); yoksa null ve JSON'a hiç yazılmaz. Sona eklendi: eski panel görmezden
     /// gelir. Bkz. <see cref="PersonFilesAsync"/>.</param>
     /// <param name="PersonAddressDiffers">Kırmızı adres satırı (spec 2026-12-21 §9.2, A5): yalnız
     /// <paramref name="PersonFiles"/> doluyken ve dosyası olan (etiketi &gt; 0) canlı hesapların adresleri
@@ -180,14 +180,17 @@ public sealed class PanelShipmentsController : ControllerBase
     /// <summary>SQL Server parametre sınırı için Id listelerinin parça boyu (<c>ReturnQueries.LoadChunk</c> deseni).</summary>
     private const int LoadChunk = 1000;
 
-    /// <summary>Kişinin bir hesabı: anahtarı ("N" hex ya da GUID'siz ham Id), dosya dökümündeki tanıtıcısı ve adres
-    /// anahtarı (<see cref="AddressKey.Of"/>; silinmiş, projeksiyonu olmayan ya da GUID'siz hesapta null).</summary>
-    private sealed record PersonMemberRef(string PersonKey, string? Handle, string? Address);
+    /// <summary>Kişinin bir hesabı: kişi anahtarı, hesap anahtarı (lisans önekli asıl kayıt Id'si ya da GUID'siz ham Id;
+    /// kopyalar sahibininkini taşır), dosya dökümündeki tanıtıcısı ve adres anahtarı (<see cref="AddressKey.Of"/>;
+    /// silinmiş, projeksiyonu olmayan ya da GUID'siz hesapta null).</summary>
+    private sealed record PersonMemberRef(string PersonKey, string Account, string? Handle, string? Address);
 
     /// <summary>
     /// Sayfadaki bekleyen/bekletilen dosyaların kişi dökümü (birleşik müşteri spec 2026-12-21 §6 "Panel kargo dosyası
     /// kartları", plan Görev 7): kişinin eylem üyelerinin (A3: gruplu kişide bütün üyeler, silinmişler dahil; tek üyeli
-    /// kişide asıl kayıt) etiketi olan açık dosyaları birden fazlaysa, kişinin sayfadaki her açık satırına hepsi.
+    /// kişide asıl kayıt) etiketi olan açık dosyaları birden çok HESAPTAN geliyorsa (spec §9.2: "Döküm yalnız havuzdaki
+    /// etiketler birden çok hesaptan geldiğinde görünür"), kişinin sayfadaki her açık satırına hepsi. Tek hesabın iki
+    /// dosyası (bekleyen + bekletilen, ya da biri kopyanın Id'siyle açılmış) dökümü açmaz.
     ///
     /// <para><b>Kişi</b> satırın asıl kaydından (kopya <paramref name="canonicalOf"/> ile çözülmüş): gruplu asıl kayıtta
     /// (lisans, ham <c>GroupId</c>; eşitlik <see cref="PersonMembership"/>'inki, ordinal), öbüründe asıl kaydın kendisi,
@@ -234,7 +237,7 @@ public sealed class PanelShipmentsController : ControllerBase
                 // GUID'siz yerel anahtar: tek üyeli kişi, tanıtıcı yok.
                 var rawKey = AccountKey(row.LicenseId, raw);
                 personOfRow[row.Id] = "id:" + rawKey;
-                memberOf.TryAdd(rawKey, new PersonMemberRef("id:" + rawKey, null, null));
+                memberOf.TryAdd(rawKey, new PersonMemberRef("id:" + rawKey, rawKey, null, null));
                 continue;
             }
 
@@ -244,8 +247,8 @@ public sealed class PanelShipmentsController : ControllerBase
                 : "id:" + AccountKey(row.LicenseId, id.ToString("N"));
             personOfRow[row.Id] = personKey;
             if (personKey.StartsWith("grp:", StringComparison.Ordinal)) groupHeads.TryAdd(personKey, head!);
-            var member = new PersonMemberRef(personKey, head is null ? null : HandleOf(head),
-                head is null ? null : AddressOf(head));
+            var member = new PersonMemberRef(personKey, AccountKey(row.LicenseId, id.ToString("N")),
+                head is null ? null : HandleOf(head), head is null ? null : AddressOf(head));
             memberOf.TryAdd(AccountKey(row.LicenseId, id.ToString("N")), member);
             memberOf.TryAdd(AccountKey(row.LicenseId, raw), member);
         }
@@ -265,8 +268,8 @@ public sealed class PanelShipmentsController : ControllerBase
             {
                 var personKey = $"grp:{p.LicenseId:N}|{p.GroupId}";
                 if (!groupHeads.ContainsKey(personKey)) continue;
-                memberOf.TryAdd(AccountKey(p.LicenseId, p.Id.ToString("N")),
-                    new PersonMemberRef(personKey, HandleOf(p), AddressOf(p)));
+                var account = AccountKey(p.LicenseId, p.Id.ToString("N"));
+                memberOf.TryAdd(account, new PersonMemberRef(personKey, account, HandleOf(p), AddressOf(p)));
             }
 
         // Üyelerin kopyaları: eski bilgisayar dosyayı kopyanın Id'siyle açmış olabilir. Zincir kişi kapsamındaki gibi
@@ -292,7 +295,8 @@ public sealed class PanelShipmentsController : ControllerBase
 
         // Kişilerin açık dosyaları ve etiket sayıları (dosyaya bağlı, iptal edilmemiş, kargo ücreti olmayan sipariş).
         var keys = memberOf.Keys.Select(k => k[(k.IndexOf('|') + 1)..]).Distinct().ToList();
-        var files = new Dictionary<Guid, (string PersonKey, PersonFileDto File, DateTimeOffset CreatedAt, string? Address)>();
+        var files = new Dictionary<Guid,
+            (string PersonKey, string Account, PersonFileDto File, DateTimeOffset CreatedAt, string? Address)>();
         foreach (var chunk in keys.Chunk(LoadChunk).Select(c => c.ToList()))
             foreach (var s in await _db.Shipments.AsNoTracking()
                          .Where(s => licenseIds.Contains(s.LicenseId)
@@ -308,13 +312,14 @@ public sealed class PanelShipmentsController : ControllerBase
             {
                 if (s.LabelCount == 0
                     || !memberOf.TryGetValue(AccountKey(s.LicenseId, s.CustomerId), out var owner)) continue;
-                files[s.Id] = (owner.PersonKey, new PersonFileDto(s.Id, owner.Handle, s.LabelCount), s.CreatedAt,
-                    owner.Address);
+                files[s.Id] = (owner.PersonKey, owner.Account, new PersonFileDto(s.Id, owner.Handle, s.LabelCount),
+                    s.CreatedAt, owner.Address);
             }
 
+        // Döküm yalnız etiketli dosyalar birden çok hesaptan geliyorsa (spec §9.2); dosya sayısı yetmez.
         var byPerson = files.Values
             .GroupBy(f => f.PersonKey, StringComparer.Ordinal)
-            .Where(g => g.Count() > 1)
+            .Where(g => g.Select(f => f.Account).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
             .ToDictionary(
                 g => g.Key,
                 g => ((IReadOnlyList<PersonFileDto>)g
