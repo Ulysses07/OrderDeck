@@ -58,6 +58,10 @@ public sealed partial class DekontEkleViewModel : ObservableObject
     /// (<see cref="ShipmentService.PreviewAccounts"/>); müşteri yoksa, bulunamazsa ya da tek hesapta null.</summary>
     [ObservableProperty] private string? _accountBreakdown;
 
+    /// <summary>Kırmızı adres satırı (spec 2026-12-21 §9.2, A5; <see cref="Formatting.AddressWarningText"/>): dökümün
+    /// hemen altında, yalnız döküm görünürken ve havuza katkı veren hesapların adresleri farklıyken; değilse null.</summary>
+    [ObservableProperty] private string? _addressWarning;
+
     [ObservableProperty] private string? _errorMessage;
 
     /// <summary>W2-08 (spec 2026-10-13 §5.8): kargo adımı ya da eşik kararı uygulanamadı (çevrimdışı, komut ucu yok,
@@ -122,20 +126,21 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         RefreshAccountBreakdown();
     }
 
-    /// <summary><see cref="AccountBreakdown"/>'ı formdaki müşteriden yeniden kurar. Salt okuma; okunamazsa döküm
-    /// gizlenir, kaydetme etkilenmez.</summary>
+    /// <summary><see cref="AccountBreakdown"/>'ı ve <see cref="AddressWarning"/>'ı formdaki müşteriden yeniden kurar.
+    /// Salt okuma; okunamazsa ikisi de gizlenir, kaydetme etkilenmez.</summary>
     private void RefreshAccountBreakdown()
     {
         try
         {
-            AccountBreakdown = ResolveCustomer() is { } customer
-                ? Formatting.AccountBreakdownText.Of(_shipmentPreview.PreviewAccounts(customer.Id))
-                : null;
+            var accounts = ResolveCustomer() is { } customer ? _shipmentPreview.PreviewAccounts(customer.Id) : null;
+            AccountBreakdown = accounts is null ? null : Formatting.AccountBreakdownText.Of(accounts);
+            AddressWarning = AccountBreakdown is null ? null : Formatting.AddressWarningText.Of(accounts!);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Gelen ödeme hesap dökümü okunamadı ({ErrorType})", ex.GetType().Name);
             AccountBreakdown = null;
+            AddressWarning = null;
         }
     }
 

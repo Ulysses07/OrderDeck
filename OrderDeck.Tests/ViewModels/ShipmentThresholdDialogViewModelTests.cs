@@ -61,6 +61,30 @@ public sealed class ShipmentThresholdDialogViewModelTests
         Assert.DoesNotContain("gizli_ad", vm.AccountBreakdown);
     }
 
+    // ── Kırmızı adres satırı (spec §9.2, A5; plan Görev 20) ─────────────────────────────────────────────────────
+
+    private static PoolAccount Addressed(string username, int labels, string? address, string? district, string? city)
+        => Account(username, labels) with { AddressKey = OrderDeck.Core.Customers.AddressKey.Of(address, district, city) };
+
+    [Fact]
+    public void Esik_cekmecesinde_farkli_adreste_dokumun_altinda_kirmizi_satir()
+    {
+        var vm = Vm(Context(Addressed("a_hesap", 3, "Atatürk Cad.", "Kadıköy", "İstanbul"),
+            Addressed("b_hesap", 2, "İnönü Sok.", "Çankaya", "Ankara")));
+
+        Assert.NotNull(vm.AccountBreakdown);
+        Assert.Equal("Dikkat: hesapların adresleri farklı. Göndermeden önce adresi kontrol et.", vm.AddressWarning);
+    }
+
+    [Fact]
+    public void Esik_cekmecesinde_ayni_adreste_ya_da_dokum_yokken_kirmizi_satir_yok()
+    {
+        Assert.Null(Vm(Context(Addressed("a_hesap", 3, "ATATÜRK  CAD.", "Kadıköy", "İstanbul"),
+            Addressed("b_hesap", 2, "atatürk cad.", "kadıköy", "istanbul"))).AddressWarning);
+        Assert.Null(Vm(Context(Addressed("a_hesap", 3, "Atatürk Cad.", "Kadıköy", "İstanbul"),
+            Addressed("b_hesap", 0, "İnönü Sok.", "Çankaya", "Ankara"))).AddressWarning);
+    }
+
     [Fact]
     public void Banka_karari_kurucusunda_dokum_yok()
     {
@@ -72,5 +96,6 @@ public sealed class ShipmentThresholdDialogViewModelTests
             AllowedDecisions: ["ship-now", "hold"], Debt: null, Pool: 100m, StateChangedAt: DateTimeOffset.UnixEpoch);
 
         Assert.Null(new ShipmentThresholdDialogViewModel(step, 500m, 30m).AccountBreakdown);
+        Assert.Null(new ShipmentThresholdDialogViewModel(step, 500m, 30m).AddressWarning);
     }
 }

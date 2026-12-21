@@ -522,6 +522,7 @@ public sealed partial class DekontEkleViewModel
             : !stale && ids is not null ? new ShipmentSelectionPreMark("single-stream", ids) : null;
         return new ShipmentOrderSelectionViewModel(new ShipmentSelectionInput(null, payment, shipping, streams, orders, mark, shortBy),
             [new ShipmentSelectionDecision("attach", "Seçilenleri bağla")],
-            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: retained is null && stale) { ObservationStale = _observationStale };
+            new ShipmentSelectionDecision("close", "Bağlamadan kapat"), stale: retained is null && stale,
+            localAddressKey: id => AddressWarningText.LocalAddressKey(_customers, id)) { ObservationStale = _observationStale };
     }
 }

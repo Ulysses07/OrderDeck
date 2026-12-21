@@ -254,7 +254,7 @@ public sealed class ShipmentService
     private IEnumerable<PoolAccount> CountFiles(IReadOnlyCollection<string> shipmentIds)
         => _labels.CountActiveByShipmentAndCustomer(shipmentIds)
             .Select(c => new PoolAccount(c.CustomerId, c.Platform, c.Username, c.DisplayName, c.FullName, c.Purged,
-                c.LabelCount));
+                c.LabelCount, c.Purged ? null : AddressKey.Of(c.Address, c.District, c.City)));
 
     /// <summary>Bağsız etiketlerin hesabı: <see cref="LabelRepository.CountActiveByShipmentAndCustomer"/> ile aynı alanlar
     /// (silinmişte yalnız platform; müşteri satırı yerelde yoksa hepsi boş).</summary>
@@ -267,7 +267,7 @@ public sealed class ShipmentService
         return customer is null
             ? new PoolAccount(customerId, null, null, null, null, Purged: false, labelCount)
             : new PoolAccount(customerId, customer.Platform, customer.Username, customer.DisplayName, customer.FullName,
-                Purged: false, labelCount);
+                Purged: false, labelCount, AddressKey.Of(customer.Address, customer.District, customer.City));
     }
 
     private static IReadOnlyList<PoolAccount> Merge(IEnumerable<PoolAccount> parts)
@@ -435,7 +435,9 @@ public sealed record ShipmentDecisionContext(
 /// <summary>
 /// Kargo havuzunda bir hesabın etkin etiket sayısı (spec 2026-12-21 §9.2). Core ham alanları taşır; hesap metnini App
 /// kurar (<c>CustomerIdentityText.AccountText</c>). <paramref name="Purged"/> ise (KVKK) ad alanları boştur; müşteri satırı
-/// yerelde yoksa hesap alanlarının hepsi boştur.
+/// yerelde yoksa hesap alanlarının hepsi boştur. <paramref name="AddressKey"/> hesabın adres anahtarıdır
+/// (<see cref="Customers.AddressKey.Of"/>; kırmızı adres satırı, §9.2, A5); silinmiş üyede, adresi boş ya da müşteri satırı
+/// yerelde olmayan hesapta null.
 /// </summary>
 public sealed record PoolAccount(
     string CustomerId,
@@ -444,7 +446,8 @@ public sealed record PoolAccount(
     string? DisplayName,
     string? FullName,
     bool Purged,
-    int LabelCount);
+    int LabelCount,
+    string? AddressKey = null);
 
 /// <summary>
 /// Modal'da vendor'un seçtiği karar. UI sadece ilgili butonları gösterir

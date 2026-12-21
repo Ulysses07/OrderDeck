@@ -307,6 +307,47 @@ public sealed class ShipmentServicePersonTests : IDisposable
         _labels.GetById(label)!.ShipmentId.Should().Be(file!.Id);
     }
 
+    /// <summary>Kırmızı adres satırının girdisi (spec §9.2, A5; plan Görev 20): havuz hesabı adres anahtarını taşır;
+    /// silinmiş üyede anahtar yok (adres satırda kalmış olsa da okunmaz).</summary>
+    [Fact]
+    public void Accounts_adres_anahtarini_tasir_silinmis_uyede_yok()
+    {
+        var a = AddCustomer();
+        var b = AddCustomer();
+        var c = AddCustomer();
+        Group(a, b, c);
+        using (var conn = _db.Open())
+        {
+            conn.Execute("UPDATE Customer SET Address = 'Atatürk  Cad.', District = 'Kadıköy', City = 'İSTANBUL' WHERE Id = @a", new { a });
+            conn.Execute("UPDATE Customer SET Address = 'İnönü Sok.', District = 'Çankaya', City = 'Ankara' WHERE Id IN (@b, @c)", new { b, c });
+        }
+        AddLabels(a, 1);
+        AddLabels(b, 2);
+        AddLabels(c, 3);
+        Purge(c);
+        _svc.AttachAfterPayment(a, ShipmentDirective.Normal);
+
+        var ctx = _svc.EvaluateAfterPayment(a, allLabelsPaid: true);
+
+        ctx.Accounts.Single(x => x.CustomerId == a).AddressKey.Should().Be(AddressKey.Of("atatürk cad.", "kadıköy", "istanbul"));
+        ctx.Accounts.Single(x => x.CustomerId == b).AddressKey.Should().Be(AddressKey.Of("İnönü Sok.", "Çankaya", "Ankara"));
+        ctx.Accounts.Single(x => x.CustomerId == c).AddressKey.Should().BeNull("silinmiş üyenin adresi okunmaz");
+        AddressWarningText.Of(ctx.Accounts).Should().Be(AddressWarningText.Text);
+
+        // Dekont Ekle önizlemesi (bağsız etiketler) aynı kuralla.
+        var d = AddCustomer();
+        var e = AddCustomer();
+        Group(d, e);
+        using (var conn = _db.Open())
+            conn.Execute("UPDATE Customer SET Address = 'Atatürk Cad.', District = 'Kadıköy', City = 'İstanbul' WHERE Id = @d", new { d });
+        AddLabels(d, 1);
+        AddLabels(e, 1);
+        var preview = _svc.PreviewAccounts(d);
+        preview.Single(x => x.CustomerId == d).AddressKey.Should().Be(AddressKey.Of("Atatürk Cad.", "Kadıköy", "İstanbul"));
+        preview.Single(x => x.CustomerId == e).AddressKey.Should().BeNull();
+        AddressWarningText.Of(preview).Should().BeNull("adreslerden yalnız biri dolu");
+    }
+
     [Fact]
     public void AccountText_musteri_satiri_yoksa_bilinmeyen_hesap()
     {

@@ -27,7 +27,7 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         DateTimeOffset UpdatedAt,
         string? CustomerUsername = null, string? CustomerDisplayName = null,
         string? CustomerPlatform = null, string? CustomerHandle = null,
-        IReadOnlyList<PersonFileDto>? PersonFiles = null);
+        IReadOnlyList<PersonFileDto>? PersonFiles = null, bool? PersonAddressDiffers = null);
 
     private sealed record PersonFileDto(Guid ShipmentId, string? Handle, int LabelCount);
 
@@ -502,6 +502,76 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
 
         var rows = await ListAsync(client);
         rows.Should().HaveCount(2).And.OnlyContain(r => r.PersonFiles != null && r.PersonFiles.Count == 2);
+    }
+
+    // ─── Kırmızı adres satırı (spec 2026-12-21 §9.2, A5; plan Görev 20): personFiles doluyken ve dosyası olan
+    //    hesapların adresleri §9.1 kuralıyla farklıyken personAddressDiffers = true; yoksa alan JSON'a hiç yazılmaz.
+
+    private static WpfCustomerProjection WithAddress(WpfCustomerProjection p, string? address, string? district,
+        string? city)
+    {
+        p.Address = address;
+        p.District = district;
+        p.City = city;
+        return p;
+    }
+
+    /// <summary>Aynı kişinin iki dosyası: adresler farklıysa true, yazım farkında alan yok; tek dosyada alan yok;
+    /// silinmiş üyenin adresi karşılaştırmaya girmez.</summary>
+    [Fact]
+    public async Task PersonAddressDiffers_yalniz_farkli_adreste_true()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+
+        async Task<(Shipment A, Shipment B)> PersonAsync(
+            (string? Address, string? District, string? City) aAddress,
+            (string? Address, string? District, string? City) bAddress, bool purgeB = false, bool bHasFile = true)
+        {
+            var group = Guid.NewGuid().ToString("N");
+            var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+            var aFile = HeldShipment(licenseId, a.ToString("N"));
+            var bFile = HeldShipment(licenseId, b.ToString("N"));
+            var bProjection = WithAddress(Projection(licenseId, b, $"@b{Guid.NewGuid():N}"[..16], "B Takma", groupId: group),
+                bAddress.Address, bAddress.District, bAddress.City);
+            if (purgeB)
+            {
+                bProjection.MarkPurged(DateTimeOffset.UtcNow);
+                WithAddress(bProjection, bAddress.Address, bAddress.District, bAddress.City);
+            }
+            var entities = new List<object>
+            {
+                WithAddress(Projection(licenseId, a, $"@a{Guid.NewGuid():N}"[..16], "A Takma", groupId: group),
+                    aAddress.Address, aAddress.District, aAddress.City),
+                bProjection, aFile, LabelOrder(licenseId, a, aFile.Id),
+            };
+            if (bHasFile) entities.AddRange([bFile, LabelOrder(licenseId, b, bFile.Id)]);
+            else entities.Add(LabelOrder(licenseId, b, shipmentId: null));
+            await AddAsync(entities.ToArray());
+            return (aFile, bFile);
+        }
+
+        var differ = await PersonAsync(("Atatürk Cad.", "Kadıköy", "İstanbul"), ("İnönü Sok.", "Çankaya", "Ankara"));
+        var same = await PersonAsync(("ATATÜRK  CAD.", "KADIKÖY", "İSTANBUL"), ("atatürk cad.", "kadıköy", "istanbul"));
+        var oneFilled = await PersonAsync(("Atatürk Cad.", "Kadıköy", "İstanbul"), (null, null, null));
+        var purged = await PersonAsync(("Atatürk Cad.", "Kadıköy", "İstanbul"), ("İnönü Sok.", "Çankaya", "Ankara"),
+            purgeB: true);
+        var single = await PersonAsync(("Atatürk Cad.", "Kadıköy", "İstanbul"), ("İnönü Sok.", "Çankaya", "Ankara"),
+            bHasFile: false);
+
+        var raw = await client.GetStringAsync("/api/panel/shipments?take=200");
+        var rows = JsonSerializer.Deserialize<List<ShipmentDto>>(raw, JsonSerializerOptions.Web)!;
+        ShipmentDto Row(Shipment s) => rows.Single(r => r.Id == s.Id);
+
+        Row(differ.A).PersonAddressDiffers.Should().BeTrue();
+        Row(differ.B).PersonAddressDiffers.Should().BeTrue();
+        Row(same.A).PersonFiles.Should().NotBeNull();
+        Row(same.A).PersonAddressDiffers.Should().BeNull("yazım farkı aynı adres");
+        Row(oneFilled.A).PersonAddressDiffers.Should().BeNull("adreslerden yalnız biri dolu");
+        Row(purged.A).PersonFiles.Should().NotBeNull();
+        Row(purged.A).PersonAddressDiffers.Should().BeNull("silinmiş üyenin adresi karşılaştırmaya girmez");
+        Row(single.A).PersonFiles.Should().BeNull();
+        Row(single.A).PersonAddressDiffers.Should().BeNull("tek dosya: döküm yok, satır yok");
+        raw.Should().NotContain("İnönü").And.NotContain("Atatürk", "adresin kendisi yanıta taşınmaz");
     }
 
     private static async Task<List<ShipmentDto>> ListAsync(HttpClient client)

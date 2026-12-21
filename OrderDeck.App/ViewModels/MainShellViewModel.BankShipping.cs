@@ -111,7 +111,7 @@ public sealed partial class MainShellViewModel
                 }.Where(choice => row.AllowedDecisions.Contains(choice.Value)).ToArray();
                 var vm = new ShipmentOrderSelectionViewModel(input, choices,
                     row.AllowedDecisions.Contains("normal") ? new("normal", "Normal (bağlamadan kapat)") : null,
-                    stale: shipping.NeedsFreshSelection(row.Id));
+                    stale: shipping.NeedsFreshSelection(row.Id), localAddressKey: LocalAddressKey);
                 // Zorunlu kapanış onaydan hemen sonra yetişirse alınmış cevabı
                 // akışa ilet. Geçersiz kartta gönderim yapılmadığını o bildirir.
                 var choice = await selector.ChooseAsync(vm) ?? vm.Result;
@@ -172,6 +172,18 @@ public sealed partial class MainShellViewModel
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Banka seçim listesi: satırın hesabı yerelden okunamadı ({ErrorType})", ex.GetType().Name);
+            return null;
+        }
+    }
+
+    /// <summary>Kırmızı adres satırı için satırın yerel adres anahtarı (spec 2026-12-21 §9.2, A5); okunamazsa satır
+    /// karşılaştırmaya girmez.</summary>
+    private string? LocalAddressKey(string customerId)
+    {
+        try { return AddressWarningText.LocalAddressKey(_customerRepo, customerId); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Banka seçim listesi: satırın adresi yerelden okunamadı ({ErrorType})", ex.GetType().Name);
             return null;
         }
     }

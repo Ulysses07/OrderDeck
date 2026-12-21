@@ -1095,8 +1095,8 @@ public sealed class LabelRepository
     /// Verilen kargo dosyalarındaki etkin etiketlerin dosya ve müşteri başına sayısı (spec 2026-12-21 §9.2 hesap dökümü):
     /// iptal edilmiş ve kargo ücreti satırları sayılmaz; etkin etiketi olmayan dosya satır vermez. Müşteri satırıyla
     /// <c>LEFT JOIN</c>: müşteri yerelde henüz yoksa (mod On'da akış müşteri çekişinden önde olabilir) etiket düşmez, hesap
-    /// alanları boş gelir. Silinmiş (KVKK) müşteride <see cref="ShipmentAccountCount.Purged"/> işaretlidir ve ad alanları
-    /// hiç okunmaz (boş gelir); hesap metnini çağıran kurar.
+    /// alanları boş gelir. Silinmiş (KVKK) müşteride <see cref="ShipmentAccountCount.Purged"/> işaretlidir ve ad ve adres
+    /// alanları hiç okunmaz (boş gelir); hesap metnini çağıran kurar.
     /// </summary>
     public IReadOnlyList<ShipmentAccountCount> CountActiveByShipmentAndCustomer(IReadOnlyCollection<string> shipmentIds)
     {
@@ -1110,7 +1110,10 @@ public sealed class LabelRepository
                          CASE WHEN c.PurgedAt IS NULL THEN c.DisplayName END AS DisplayName,
                          CASE WHEN c.PurgedAt IS NULL THEN c.FullName END    AS FullName,
                          CASE WHEN c.PurgedAt IS NULL THEN 0 ELSE 1 END      AS Purged,
-                         COUNT(*)                                            AS LabelCount
+                         COUNT(*)                                            AS LabelCount,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.Address END     AS Address,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.District END    AS District,
+                         CASE WHEN c.PurgedAt IS NULL THEN c.City END        AS City
                   FROM Label l
                   LEFT JOIN Customer c ON c.Id = l.CustomerId
                   WHERE l.ShipmentId IN @shipmentIds
@@ -1120,7 +1123,7 @@ public sealed class LabelRepository
                   ORDER BY l.ShipmentId, l.CustomerId",
                 new { shipmentIds })
             .Select(r => new ShipmentAccountCount(r.ShipmentId, r.CustomerId, r.Platform, r.Username, r.DisplayName,
-                r.FullName, r.Purged != 0, (int)r.LabelCount))
+                r.FullName, r.Purged != 0, (int)r.LabelCount, r.Address, r.District, r.City))
             .ToList();
     }
 
@@ -1393,6 +1396,9 @@ public sealed class LabelRepository
         public string? FullName { get; init; }
         public long Purged { get; init; }
         public long LabelCount { get; init; }
+        public string? Address { get; init; }
+        public string? District { get; init; }
+        public string? City { get; init; }
     }
 }
 
@@ -1400,7 +1406,8 @@ public sealed record SessionTotals(int PrintedCount, decimal TotalAmount, int Un
 
 /// <summary>Bir kargo dosyasında bir müşterinin etkin etiket sayısı (<see cref="LabelRepository.CountActiveByShipmentAndCustomer"/>,
 /// spec 2026-12-21 §9.2). Hesap alanları ham taşınır, metni App kurar. Müşteri satırı yerelde yoksa hesap alanları boş;
-/// <paramref name="Purged"/> ise (KVKK) ad alanları hiç okunmaz.</summary>
+/// <paramref name="Purged"/> ise (KVKK) ad ve adres alanları hiç okunmaz. Adres alanları kırmızı adres satırı içindir
+/// (§9.2, A5).</summary>
 public sealed record ShipmentAccountCount(
     string ShipmentId,
     string CustomerId,
@@ -1409,7 +1416,10 @@ public sealed record ShipmentAccountCount(
     string? DisplayName,
     string? FullName,
     bool Purged,
-    int LabelCount);
+    int LabelCount,
+    string? Address = null,
+    string? District = null,
+    string? City = null);
 
 /// <summary>Kişinin basılmış toplamı (<see cref="LabelRepository.GetPrintedTotal"/>): katkısı olan etiketlerin fiyat
 /// toplamı ve Id'leri (Id sırasıyla).</summary>

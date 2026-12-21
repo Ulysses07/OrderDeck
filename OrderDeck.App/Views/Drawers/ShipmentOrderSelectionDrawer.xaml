@@ -82,6 +82,15 @@
                 <TextBlock Text="{Binding AccountBreakdown}" Style="{StaticResource OD.Text.Hint}"
                            TextWrapping="Wrap"
                            Visibility="{Binding AccountBreakdown, Converter={StaticResource NullToCollapsedConverter}}"/>
+                <!-- Kırmızı adres satırı (spec 2026-12-21 §9.2, A5): dökümün hemen altında, hesapların adresleri
+                     farklıyken. Danger = Accent (Colors.xaml), birleştirme onayının uyarısıyla aynı. -->
+                <TextBlock Text="{Binding AddressWarning}"
+                           TextWrapping="Wrap"
+                           FontFamily="{StaticResource OD.Font.Sans}"
+                           FontSize="{StaticResource OD.Font.F1}"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource OD.Brush.Accent}"
+                           Visibility="{Binding AddressWarning, Converter={StaticResource NullToCollapsedConverter}}"/>
                 <TextBlock Text="Bilgi değişti, yenilendi" AutomationProperties.LiveSetting="Polite"
                            Style="{StaticResource SelectionWarning}"
                            Visibility="{Binding IsStale, Converter={StaticResource BoolToVisibleConverter}}"/>

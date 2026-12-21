@@ -836,6 +836,52 @@ public sealed class DekontEkleViewModelTests
             .And.OnlyContain(s => s.Status == ShipmentStatus.Held);
     }
 
+    /// <summary>Kırmızı adres satırı (spec §9.2, A5; plan Görev 20): dökümün altında, yalnız havuza katkı veren hesapların
+    /// adresleri farklıyken; yazım farkı aynı adres sayılır.</summary>
+    [Fact]
+    public void Dekont_Ekle_farkli_adreste_kirmizi_satir_ayni_adreste_yok()
+    {
+        var fx = new Fixture();
+        string Seed(string username, string address, string district, string city)
+        {
+            var id = System.Guid.NewGuid().ToString("N");
+            fx.Customers.Insert(new Customer(id, "instagram", username, null, null,
+                FirstSeenAt: 500, LastSeenAt: 1000,
+                IsBlacklisted: false, BlacklistReason: null, Notes: null,
+                TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null,
+                Address: address, Phone: null, City: city, District: district));
+            return id;
+        }
+        var aName = NewUsername();
+        var a = Seed(aName, "Atatürk Cad.", "Kadıköy", "İstanbul");
+        var b = Seed(NewUsername(), "İnönü Sok.", "Çankaya", "Ankara");
+        var cName = NewUsername();
+        var c = Seed(cName, "ATATÜRK  CAD.", "KADIKÖY", "İSTANBUL");
+        var d = Seed(NewUsername(), "atatürk cad.", "kadıköy", "istanbul");
+        var abGroup = System.Guid.NewGuid().ToString("N");
+        fx.Customers.SetGroupId(a, abGroup);
+        fx.Customers.SetGroupId(b, abGroup);
+        var cdGroup = System.Guid.NewGuid().ToString("N");
+        fx.Customers.SetGroupId(c, cdGroup);
+        fx.Customers.SetGroupId(d, cdGroup);
+        var sid = SeedActiveSession(fx);
+        foreach (var id in new[] { a, b, c, d }) SeedLabel(fx, sid, id, 10m);
+
+        fx.Vm.AddressWarning.Should().BeNull("müşteri seçilmedi");
+        fx.Vm.CustomerPlatform = "instagram";
+        fx.Vm.CustomerUsername = aName;
+
+        fx.Vm.AccountBreakdown.Should().NotBeNull();
+        fx.Vm.AddressWarning.Should().Be("Dikkat: hesapların adresleri farklı. Göndermeden önce adresi kontrol et.");
+
+        fx.Vm.CustomerUsername = cName;
+        fx.Vm.AccountBreakdown.Should().NotBeNull();
+        fx.Vm.AddressWarning.Should().BeNull("aynı adresin yazım farkı");
+
+        fx.Vm.CustomerUsername = NewUsername();
+        fx.Vm.AddressWarning.Should().BeNull("müşteri bulunamadı");
+    }
+
     [Fact]
     public void Dekont_Ekle_tek_hesapta_dokum_yok()
     {
