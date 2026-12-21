@@ -181,12 +181,12 @@ public sealed class PanelShipmentsController : ControllerBase
     ///
     /// <para><b>Kişi</b> satırın asıl kaydından (kopya <paramref name="canonicalOf"/> ile çözülmüş): gruplu asıl kayıtta
     /// (lisans, ham <c>GroupId</c>; eşitlik <see cref="PersonMembership"/>'inki, ordinal), öbüründe asıl kaydın kendisi,
-    /// GUID'siz anahtarda ham anahtar. Kopya anahtarlı dosya kopyanın asıl kaydına sayılır (tek adım: zincir birleştirme
-    /// işinde düzleştirilir, <see cref="CustomerIdResolver"/>). "N" hex anahtarlar harf duyarsız eşlenir (SQL'in
-    /// varsayılan harmanı).</para>
+    /// GUID'siz anahtarda ham anahtar. Kopya anahtarlı dosya kopyanın asıl kaydına sayılır (zincir kişi kapsamındaki gibi
+    /// en çok <see cref="CustomerIdResolver.MaxHops"/> adım, <see cref="CustomerIdResolver.CopiesOfAsync"/>). "N" hex
+    /// anahtarlar harf duyarsız eşlenir (SQL'in varsayılan harmanı).</para>
     ///
-    /// <para><b>Sorgular</b> sayfa başına sabit: gruplu kişilerin üyeleri, üyelerin kopyaları, açık dosyalar ile etiket
-    /// sayıları (tek sorgu); satır başına sorgu yok. Id listeleri <see cref="LoadChunk"/>'lık parçalarla.</para>
+    /// <para><b>Sorgular</b> sayfa başına sabit: gruplu kişilerin üyeleri, üyelerin kopyaları (adım başına bir, en çok
+    /// <see cref="CustomerIdResolver.MaxHops"/>), açık dosyalar ile etiket sayıları (tek sorgu); satır başına sorgu yok. Id listeleri <see cref="LoadChunk"/>'lık parçalarla.</para>
     ///
     /// <para><b>Silinmiş üye</b>nin dosyasında tanıtıcı <see cref="CustomerIdentity.PurgedText"/>; ad, kullanıcı adı
     /// yanıta taşınmaz. Kişi kapsamı kapalıyken (<see cref="CustomerPersonScopeOptions.Enabled"/>) döküm yok (bugünkü
@@ -250,18 +250,26 @@ public sealed class PanelShipmentsController : ControllerBase
                 memberOf.TryAdd(AccountKey(p.LicenseId, p.Id.ToString("N")), new PersonMemberRef(personKey, HandleOf(p)));
             }
 
-        // Üyelerin kopyaları: eski bilgisayar dosyayı kopyanın Id'siyle açmış olabilir.
-        var memberIds = memberOf.Keys
+        // Üyelerin kopyaları: eski bilgisayar dosyayı kopyanın Id'siyle açmış olabilir. Zincir kişi kapsamındaki gibi
+        // (CustomerIdResolver.CopiesOfAsync) en çok MaxHops adım geriye izlenir; her turun yeni kopyaları sonrakinin
+        // sınırı, her kopya yönlendiği kaydın sahibine sayılır.
+        var frontier = memberOf.Keys
             .Select(k => Guid.TryParseExact(k[(k.IndexOf('|') + 1)..], "N", out var g) ? g : (Guid?)null)
             .Where(g => g is not null).Select(g => g!.Value).Distinct().ToList();
-        foreach (var chunk in memberIds.Chunk(LoadChunk).Select(c => c.ToList()))
-            foreach (var copy in await _db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
-                         .Where(p => licenseIds.Contains(p.LicenseId) && p.MergedIntoId != null
-                                     && chunk.Contains(p.MergedIntoId.Value))
-                         .Select(p => new { p.Id, p.LicenseId, Target = p.MergedIntoId!.Value })
-                         .ToListAsync(ct))
-                if (memberOf.TryGetValue(AccountKey(copy.LicenseId, copy.Target.ToString("N")), out var owner))
-                    memberOf.TryAdd(AccountKey(copy.LicenseId, copy.Id.ToString("N")), owner);
+        for (var hop = 0; hop < CustomerIdResolver.MaxHops && frontier.Count > 0; hop++)
+        {
+            var next = new List<Guid>();
+            foreach (var chunk in frontier.Chunk(LoadChunk).Select(c => c.ToList()))
+                foreach (var copy in await _db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                             .Where(p => licenseIds.Contains(p.LicenseId) && p.MergedIntoId != null
+                                         && chunk.Contains(p.MergedIntoId.Value))
+                             .Select(p => new { p.Id, p.LicenseId, Target = p.MergedIntoId!.Value })
+                             .ToListAsync(ct))
+                    if (memberOf.TryGetValue(AccountKey(copy.LicenseId, copy.Target.ToString("N")), out var owner)
+                        && memberOf.TryAdd(AccountKey(copy.LicenseId, copy.Id.ToString("N")), owner))
+                        next.Add(copy.Id);
+            frontier = next.Distinct().ToList();
+        }
 
         // Kişilerin açık dosyaları ve etiket sayıları (dosyaya bağlı, iptal edilmemiş, kargo ücreti olmayan sipariş).
         var keys = memberOf.Keys.Select(k => k[(k.IndexOf('|') + 1)..]).Distinct().ToList();

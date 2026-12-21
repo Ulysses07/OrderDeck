@@ -468,6 +468,42 @@ public class PanelShipmentsControllerTests : IClassFixture<ApiFactory>
         raw.Should().NotContain(bUser.TrimStart('@')).And.NotContain("Silinen");
     }
 
+    /// <summary>B'nin dosyası kopyanın kopyasının Id'siyle açılmış (c2 → c1 → B; kişi kapsamı zinciri en çok üç adım
+    /// izler). Yalnız A'nın bekletilen dosyası sayfada olsa da B'nin dosyası kişinin dökümüne girer, tanıtıcısı B'nin.</summary>
+    [Fact]
+    public async Task Kopyanin_kopyasiyla_acilan_dosya_personFiles_e_girer()
+    {
+        var (client, _, licenseId) = await SeedLicenseAsync();
+        var group = Guid.NewGuid().ToString("N");
+        var (a, b, c1, c2) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var aUser = $"@a{Guid.NewGuid():N}"[..16];
+        var bUser = $"@b{Guid.NewGuid():N}"[..16];
+        WpfCustomerProjection Copy(Guid id, Guid target) => new()
+        {
+            Id = id, LicenseId = licenseId, Platform = "instagram", Username = bUser, MergedIntoId = target,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        var aFile = HeldShipment(licenseId, a.ToString("N"));
+        var bFile = HeldShipment(licenseId, c2.ToString("N"));
+        bFile.Status = ShipmentStatus.Pending;
+        bFile.HeldAt = null;
+        await AddAsync(
+            Projection(licenseId, a, aUser, "A Takma", groupId: group),
+            Projection(licenseId, b, bUser, "B Takma", groupId: group),
+            Copy(c1, b), Copy(c2, c1),
+            aFile, bFile,
+            LabelOrder(licenseId, a, aFile.Id),
+            LabelOrder(licenseId, c2, bFile.Id), LabelOrder(licenseId, c2, bFile.Id));
+
+        var held = await client.GetFromJsonAsync<List<ShipmentDto>>("/api/panel/shipments?status=held");
+        var aRow = held.Should().ContainSingle().Subject;
+        aRow.PersonFiles.Should().NotBeNull().And.HaveCount(2);
+        aRow.PersonFiles!.Single(f => f.ShipmentId == bFile.Id).Should().Be(new PersonFileDto(bFile.Id, bUser, 2));
+
+        var rows = await ListAsync(client);
+        rows.Should().HaveCount(2).And.OnlyContain(r => r.PersonFiles != null && r.PersonFiles.Count == 2);
+    }
+
     private static async Task<List<ShipmentDto>> ListAsync(HttpClient client)
     {
         var raw = await client.GetStringAsync("/api/panel/shipments");
