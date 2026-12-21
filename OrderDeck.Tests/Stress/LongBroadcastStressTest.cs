@@ -245,7 +245,7 @@ public class LongBroadcastStressTest
                             if (customerCandidate.Count > 0)
                             {
                                 var s = shipmentService.GetOrCreateOpenShipment(customerCandidate[0].Id);
-                                var open = labelRepo.GetUnattachedByCustomer(customerCandidate[0].Id);
+                                var open = labelRepo.GetUnattachedByPerson(customerRepo.GetPerson(customerCandidate[0].Id), PersonSet.Action);
                                 if (open.Count > 0)
                                     shipmentService.AttachLabels(s.Id, open.Select(l => l.Id).ToList());
                                 var decision = (i % 3) switch

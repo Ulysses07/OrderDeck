@@ -1,6 +1,7 @@
 <UserControl x:Class="OrderDeck.App.Views.Drawers.CustomerDetailDrawer"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:converters="clr-namespace:OrderDeck.App.Converters">
     <!-- CustomerDetailDialog'un (720x600 Window) çekmece karşılığı — spec §6.2.
          Yayın sırasında sohbetten/kuyruktan açılıyor, o yüzden sayfa değil
          çekmece: sohbet solda görünür kalmalı.
@@ -147,6 +148,17 @@
                BasedOn="{StaticResource OD.Text.Micro}">
             <Setter Property="Margin" Value="{StaticResource OD.Pad.Top4}"/>
         </Style>
+
+        <!-- İletişim alanının kaynağı (spec 2026-12-21 §6): değer kişinin başka hesabından
+             geldiyse "(@hesap kaydından)"; yoksa gizli. -->
+        <Style x:Key="FieldSource" TargetType="TextBlock"
+               BasedOn="{StaticResource OD.Text.Hint}">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+
+        <!-- Etiket satırının hesabı ("Instagram @kullanici", "(silinmiş hesap)"). Yerel:
+             tek burada tüketiliyor. -->
+        <converters:LabelAccountTextConverter x:Key="LabelAccountTextConverter"/>
     </UserControl.Resources>
 
     <Grid x:Name="DetailBody" Margin="{StaticResource OD.Pad.5}">
@@ -227,7 +239,7 @@
                                    Style="{StaticResource OD.Text.Hint}"/>
                     </StackPanel>
 
-                    <!-- Yerel taşıma iki açık kargo dosyası bırakabilir (U12) -->
+                    <!-- Kişinin birden çok etiketli açık kargo dosyası (hesap dökümüyle; spec 2026-12-21 §6) -->
                     <TextBlock Text="{Binding OpenShipmentWarning}"
                                Style="{StaticResource OD.Text.Hint}"
                                Foreground="{StaticResource OD.Brush.Amber}"
@@ -266,18 +278,24 @@
                         <TextBox Text="{Binding FullName, Mode=OneWay}"
                                  Style="{StaticResource ReadField}"
                                  Visibility="{Binding FullName, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding FullNameSource}" Style="{StaticResource FieldSource}"
+                                   Visibility="{Binding FullNameSource, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                         <TextBlock Text="TELEFON (WHATSAPP)" Style="{StaticResource FieldLabel}"
                                    Visibility="{Binding Phone, Converter={StaticResource NullToCollapsedConverter}}"/>
                         <TextBox Text="{Binding Phone, Mode=OneWay}"
                                  Style="{StaticResource ReadField}"
                                  Visibility="{Binding Phone, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding PhoneSource}" Style="{StaticResource FieldSource}"
+                                   Visibility="{Binding PhoneSource, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                         <TextBlock Text="E-POSTA" Style="{StaticResource FieldLabel}"
                                    Visibility="{Binding Email, Converter={StaticResource NullToCollapsedConverter}}"/>
                         <TextBox Text="{Binding Email, Mode=OneWay}"
                                  Style="{StaticResource ReadField}"
                                  Visibility="{Binding Email, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding EmailSource}" Style="{StaticResource FieldSource}"
+                                   Visibility="{Binding EmailSource, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                         <TextBlock Text="ADRES" Style="{StaticResource FieldLabel}"
                                    Visibility="{Binding Address, Converter={StaticResource NullToCollapsedConverter}}"/>
@@ -286,6 +304,8 @@
                                  MinHeight="60" AcceptsReturn="True"
                                  VerticalScrollBarVisibility="Auto"
                                  Visibility="{Binding Address, Converter={StaticResource NullToCollapsedConverter}}"/>
+                        <TextBlock Text="{Binding AddressSource}" Style="{StaticResource FieldSource}"
+                                   Visibility="{Binding AddressSource, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                         <TextBlock Text="TC KİMLİK NO" Style="{StaticResource FieldLabel}"
                                    Visibility="{Binding Tckn, Converter={StaticResource NullToCollapsedConverter}}"/>
@@ -388,6 +408,13 @@
                                                    Foreground="{StaticResource OD.Brush.Text}"/>
 
                                         <WrapPanel Margin="{StaticResource OD.Pad.Top3}">
+                                            <!-- Hesap (spec 2026-12-21 §6): yalnız kişinin birden çok hesabı varsa. -->
+                                            <Border Style="{StaticResource RowChip}"
+                                                    Visibility="{Binding DataContext.ShowLabelAccounts, RelativeSource={RelativeSource AncestorType=ListBox}, Converter={StaticResource BoolToVisibleConverter}}">
+                                                <TextBlock Text="{Binding ., Converter={StaticResource LabelAccountTextConverter}, Mode=OneWay}"
+                                                           Style="{StaticResource OD.Text.Micro}"
+                                                           TextWrapping="Wrap"/>
+                                            </Border>
                                             <Border Style="{StaticResource RowChip}"
                                                     Visibility="{Binding Code, Converter={StaticResource NullToCollapsedConverter}}">
                                                 <TextBlock Text="{Binding Code}"
@@ -472,6 +499,12 @@
                                        FontSize="{StaticResource OD.Font.F3}"
                                        FontWeight="Bold"
                                        Foreground="{StaticResource OD.Brush.Success}"/>
+                            <!-- Satır kipinde öbür hesapların eski bakiyeleri (spec 2026-12-21 §6): taşınmaz, bilgi. -->
+                            <TextBlock Text="{Binding OtherMemberBalances}"
+                                       Style="{StaticResource OD.Text.Hint}"
+                                       TextWrapping="Wrap"
+                                       Margin="{StaticResource OD.Pad.Top3}"
+                                       Visibility="{Binding OtherMemberBalances, Converter={StaticResource NullToCollapsedConverter}}"/>
                             <Button Content="Bakiye Ekle"
                                     Style="{StaticResource OD.Button.Primary}"
                                     Margin="{StaticResource OD.Pad.Top4}"

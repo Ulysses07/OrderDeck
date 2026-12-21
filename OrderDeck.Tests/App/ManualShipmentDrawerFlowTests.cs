@@ -1980,7 +1980,7 @@ public sealed class ManualShipmentDrawerFlowTests
             var groupId = Guid.NewGuid().ToString("N");
             bed.Customers.SetGroupId(SalesEditTestBed.N(customer), groupId);
             bed.Customers.SetGroupId(linkedId, groupId);
-            Assert.Equal("instagram", Assert.Single(bed.LabelRepo.GetUnattachedByCustomer(linkedId)).Platform);
+            Assert.Equal("instagram", Assert.Single(bed.LabelRepo.GetUnattachedByPerson(bed.Customers.GetPerson(linkedId), OrderDeck.Core.Customers.PersonSet.Action), label => label.CustomerId == linkedId).Platform);
             Assert.Contains(linkedId, bed.Customers.GetPaymentPerson(SalesEditTestBed.N(customer)).MemberIds);
         }
         var expectedOrders = siblingOrder is { } linkedOrder ? new[] { order, linkedOrder } : [order];

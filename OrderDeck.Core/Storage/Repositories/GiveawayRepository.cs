@@ -223,32 +223,8 @@ public sealed class GiveawayRepository
             .ToList();
     }
 
-    /// <summary>Returns the customer's giveaway participation history (joined with Giveaway),
-    /// most recent first. Includes cancelled giveaways for audit visibility.</summary>
-    public IReadOnlyList<CustomerGiveawayRow> GetParticipationsByCustomer(string customerId)
-    {
-        using var conn = _factory.Open();
-        var rows = conn.Query<(string GiveawayId, string Keyword, long EnteredAt,
-                                int IsWinner, long? GiveawayEndedAt, long? GiveawayCancelledAt)>(
-            @"SELECT  gp.GiveawayId, g.Keyword, gp.EnteredAt, gp.IsWinner,
-                      g.EndedAt    AS GiveawayEndedAt,
-                      g.CancelledAt AS GiveawayCancelledAt
-              FROM    GiveawayParticipant gp
-              INNER JOIN Giveaway g ON g.Id = gp.GiveawayId
-              WHERE   gp.CustomerId = @customerId
-              ORDER BY gp.EnteredAt DESC",
-            new { customerId });
-
-        return rows
-            .Select(r => new CustomerGiveawayRow(
-                r.GiveawayId, r.Keyword, r.EnteredAt,
-                IsWinner: r.IsWinner == 1,
-                r.GiveawayEndedAt, r.GiveawayCancelledAt))
-            .ToList();
-    }
-
-    /// <summary>Kişinin bütün üyelerinin (<see cref="PersonSet.History"/>) çekiliş katılımları, en yenisi başta
-    /// (spec 2026-12-21 §8; <see cref="GetParticipationsByCustomer"/> ile aynı satır). İptal edilmiş çekilişler dahil.</summary>
+    /// <summary>Kişinin bütün üyelerinin (<see cref="PersonSet.History"/>) çekiliş katılımları (Giveaway ile birleşik), en
+    /// yenisi başta (spec 2026-12-21 §8). İptal edilmiş çekilişler denetim için dahil.</summary>
     public IReadOnlyList<CustomerGiveawayRow> GetParticipationsByPerson(PaymentPerson person)
     {
         var memberIds = person.IdsOf(PersonSet.History);

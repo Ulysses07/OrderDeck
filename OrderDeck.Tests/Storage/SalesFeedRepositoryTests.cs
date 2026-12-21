@@ -872,7 +872,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
     /// önceki durumuna döndürür, ayna onu akıştan yalnız sürüme bakarak uygular (geçiş kuralı yok, <c>SalesSync:MinClientVersion</c>
     /// artmaz). Kip 1: <c>Held</c> v3 → <c>Pending</c> + <c>HeldAt</c> boş v4 ve <c>RecipientPays</c> v5 → <c>Pending</c> v6
     /// uygulanır; açık dosya sorgusu (<see cref="ShipmentRepository.GetOpenByCustomerForRow"/>,
-    /// <see cref="ShipmentRepository.GetAllOpenByCustomer"/>) dönen dosyayı yeniden açık sayar, kapalı (alıcı ödemeli) hâlde saymaz.
+    /// <see cref="ShipmentRepository.GetAllOpenByPerson"/>) dönen dosyayı yeniden açık sayar, kapalı (alıcı ödemeli) hâlde saymaz.
     /// Eski sürüm (geri dönüşten önceki karar hâli) <c>Unchanged</c>: aynayı geri sarmaz. Koruma testi: bugünkü kodda geçer.
     /// </summary>
     [Fact]
@@ -898,11 +898,11 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         var recipientPays = restored with { Status = ShipmentStatus.RecipientPays, Version = 5 };
         Apply(ShipmentItem(recipientPays), options: WithShipments).Status.Should().Be(SalesFeedApplyStatus.Applied);
         repository.GetOpenByCustomerForRow(customerId).Should().BeNull("alıcı ödemeli dosya kapalı sayılır");
-        repository.CountOpenByCustomer(customerId).Should().Be(0);
+        repository.GetAllOpenByPerson(new CustomerRepository(_db).GetPerson(customerId)).Should().BeEmpty();
 
         Apply(ShipmentItem(recipientPays with { Status = ShipmentStatus.Pending, Version = 6 }), options: WithShipments).Status
             .Should().Be(SalesFeedApplyStatus.Applied);
-        repository.GetAllOpenByCustomer(customerId).Should().ContainSingle()
+        repository.GetAllOpenByPerson(new CustomerRepository(_db).GetPerson(customerId)).Should().ContainSingle()
             .Which.Should().BeEquivalentTo(new { held.Id, Status = ShipmentStatus.Pending, HeldAt = (long?)null },
                 "RecipientPays → Pending: dosya yeniden açık, havuza girer");
         Apply(ShipmentItem(recipientPays), options: WithShipments).Status

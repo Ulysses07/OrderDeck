@@ -207,7 +207,7 @@ public class GiveawayRepositoryTests
     }
 
     [Fact]
-    public void GetParticipationsByCustomer_returns_history_with_status_flags()
+    public void GetParticipationsByPerson_returns_history_with_status_flags()
     {
         var (db, repo, _, cid) = Fx();
         using var _2 = db;
@@ -230,7 +230,7 @@ public class GiveawayRepositoryTests
         repo.Insert(NewGiveaway("g4", "s1") with { EndedAt = 800 });
         repo.AddParticipant(new GiveawayParticipant("p4", "g4", "c-2", "instagram", "@other", 600, IsWinner: false));
 
-        var rows = repo.GetParticipationsByCustomer(cid);
+        var rows = repo.GetParticipationsByPerson(new CustomerRepository(db).GetPerson(cid));
 
         rows.Select(r => r.GiveawayId).Should().Equal(new[] { "g3", "g2", "g1" });
         rows[0].GiveawayCancelledAt.Should().Be(700);

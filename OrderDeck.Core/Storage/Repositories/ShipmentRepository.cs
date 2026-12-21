@@ -68,9 +68,9 @@ public sealed class ShipmentRepository
     /// <para>U12: müşteri Id'si yönlendirmeden çözülür. Yerel taşıma kargoları birleştirmez
     /// (bilinçli kabul): kişi iki açık dosyayla kalabilir — en yenisi seçilir, eşitlikte Id
     /// (her bilgisayar aynı dosyayı seçer) ve yeni etiketler ona bağlanır. Eşik ve kargo kararı
-    /// kişinin bütün açık dosyalarını tek havuz sayar (<see cref="GetAllOpenByCustomer"/>,
+    /// kişinin bütün açık dosyalarını tek havuz sayar (<see cref="GetAllOpenByPerson"/>,
     /// <c>ShipmentService</c>); fazla dosya bir sonraki kararda kapanır. Müşteri penceresi
-    /// bunu <see cref="CountOpenByCustomer"/> ile bildirir.</para>
+    /// bunu <see cref="CountOpenByPerson"/> ile bildirir.</para>
     /// </summary>
     public Shipment? GetOpenByCustomerForRow(string customerId, DbWrite? write = null)
     {
@@ -82,29 +82,6 @@ public sealed class ShipmentRepository
               LIMIT 1",
             new { customerId });
         return row is null ? null : Map(row);
-    }
-
-    /// <summary>Müşterinin BÜTÜN açık (Pending/Held) kargo dosyaları, en yenisi başta
-    /// (<see cref="GetOpenByCustomerForRow"/> ile aynı sıra); Id yönlendirmeden çözülür (U12).
-    /// <c>ShipmentService</c> kararları bunları tek havuz sayar.</summary>
-    /// <param name="write"><inheritdoc cref="GetById" path="/param[@name='write']"/></param>
-    public IReadOnlyList<Shipment> GetAllOpenByCustomer(string customerId, DbWrite? write = null)
-        => _factory.Query<Row>(write,
-            @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
-              FROM Shipment
-              WHERE CustomerId = " + CustomerIdSql.Resolve("@customerId") + @" AND Status IN ('Pending', 'Held')
-              ORDER BY CreatedAt DESC, Id DESC",
-            new { customerId }).Select(Map).ToList();
-
-    /// <summary>Müşterinin açık (Pending/Held) kargo dosyası sayısı; Id yönlendirmeden çözülür
-    /// (U12). Birden fazlası yerel taşımadan kalır (bkz. <see cref="GetOpenByCustomerForRow"/>).</summary>
-    public int CountOpenByCustomer(string customerId)
-    {
-        using var conn = _factory.Open();
-        return conn.ExecuteScalar<int>(
-            "SELECT COUNT(*) FROM Shipment WHERE CustomerId = " + CustomerIdSql.Resolve("@customerId")
-            + " AND Status IN ('Pending', 'Held')",
-            new { customerId });
     }
 
     /// <summary>Kişinin eylem üyelerinin (<see cref="PersonSet.Action"/>; gruplu kişide silinmişler dahil, A3) BÜTÜN açık

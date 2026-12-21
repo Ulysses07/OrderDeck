@@ -79,6 +79,14 @@ public static class CustomerIdentityText
     }
 
     /// <summary>
+    /// Müşteri kartının etiket satırındaki hesap metni (spec 2026-12-21 §6): <see cref="AccountText(PoolAccount)"/> ile
+    /// aynı kural — silinmişte "(silinmiş hesap)", müşteri satırı yerelde yoksa "(bilinmeyen hesap)".
+    /// </summary>
+    public static string AccountText(CustomerLabelRow row)
+        => AccountText(new PoolAccount(row.CustomerId, row.Platform, row.Username, row.DisplayName, row.FullName,
+            row.Purged, 0));
+
+    /// <summary>
     /// Yerel müşteri satırının hesap metni (<see cref="AccountText(PoolAccount)"/> kuralı): anahtar asıl kayda çözülür;
     /// silinmişte "(silinmiş hesap)" (ad alanları okunmaz), müşteri satırı yerelde yoksa "(bilinmeyen hesap)". Elle gir
     /// ve banka kargo adımının seçim listesi (spec 2026-12-21 §9.2).

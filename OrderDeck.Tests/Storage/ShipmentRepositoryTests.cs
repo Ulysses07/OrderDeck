@@ -310,7 +310,7 @@ public class ShipmentRepositoryTests
         repo.GetById("sh1")!.ServerVersion.Should().Be(5);
         repo.GetById("sh2")!.ServerVersion.Should().BeNull("yerelde açılmış, sunucu sürümü bilinmiyor");
         repo.GetOpenByCustomerForRow("c1")!.ServerVersion.Should().Be(5);
-        repo.GetAllOpenByCustomer("c1").Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
+        repo.GetAllOpenByPerson(new CustomerRepository(db).GetPerson("c1")).Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
         repo.GetByStatus(ShipmentStatus.Pending).Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
         repo.GetUnsynced().Single(s => s.Id == "sh1").ServerVersion.Should().Be(5);
     }

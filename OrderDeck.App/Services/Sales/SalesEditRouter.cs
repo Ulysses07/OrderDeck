@@ -1271,6 +1271,15 @@ public sealed class SalesEditRouter : ILabelEditor
     /// retle düşer.</summary>
     private readonly Dictionary<string, SalesCommandIntent> _unresolvedSales = new(StringComparer.Ordinal);
 
+    /// <summary>Kişinin eylem üyelerinden (sahip sırasıyla) sonucu bilinmeyen satış niyeti saklı olan ilki; yoksa null
+    /// (spec 2026-12-21 §7.2).</summary>
+    public string? UnresolvedSaleCustomerOf(PaymentPerson person)
+    {
+        ArgumentNullException.ThrowIfNull(person);
+        lock (_unresolvedGate)
+            return person.ActionMemberIds.FirstOrDefault(_unresolvedSales.ContainsKey);
+    }
+
     private static readonly JsonSerializerOptions SaleWire = new(JsonSerializerDefaults.Web);
 
     /// <summary>Niyeti gönderir; uygulandıysa yanıtın yerele yazılmış satırlarını istek sırasıyla döner. Yeniden

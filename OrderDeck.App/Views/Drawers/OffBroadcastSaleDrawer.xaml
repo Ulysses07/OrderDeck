@@ -17,6 +17,12 @@
             <StackPanel Margin="{StaticResource OD.Pad.4}">
                 <TextBlock Text="Satış bugünün yayın dışı oturumuna yazılır. Etiket sağ paneldeki &quot;Yayın dışı&quot; listesinden basılır."
                            TextWrapping="Wrap" Style="{StaticResource OD.Text.Hint}"/>
+                <!-- Satış hesabı (spec 2026-12-21 §7.2): seçici yok, metin hesabı gösterir. -->
+                <TextBlock Text="{Binding SaleAccountText}"
+                           TextWrapping="Wrap" Style="{StaticResource OD.Text.Hint}"
+                           Foreground="{StaticResource OD.Brush.Text}"
+                           Margin="{StaticResource OD.Pad.Top3}"
+                           Visibility="{Binding SaleAccountText, Converter={StaticResource NullToCollapsedConverter}}"/>
 
                 <TextBlock Text="ÜRÜN ARA" Style="{StaticResource OD.Text.Micro}"
                            Margin="{StaticResource OD.Pad.Top4}"/>

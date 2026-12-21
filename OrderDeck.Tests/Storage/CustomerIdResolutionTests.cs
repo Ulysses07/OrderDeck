@@ -236,9 +236,9 @@ public sealed class CustomerIdResolutionTests : IDisposable
         Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @canonical", new { canonical }).Should().Be(1);
         Count("SELECT COUNT(*) FROM GiveawayParticipant WHERE CustomerId = @canonical", new { canonical }).Should().Be(1);
         shipments.GetById(shipment.Id)!.CustomerId.Should().Be(canonical, "INSERT çözdü — kargo silinmiş Id'de öksüz kalmaz");
-        labels.GetUnattachedByCustomer(stale).Should().ContainSingle();
+        labels.GetUnattachedByPerson(new CustomerRepository(_db).GetPerson(stale), PersonSet.Action).Should().ContainSingle();
         shipments.GetOpenByCustomerForRow(stale)!.Id.Should().Be(shipment.Id);
-        shipments.CountOpenByCustomer(stale).Should().Be(1);
+        shipments.GetAllOpenByPerson(new CustomerRepository(_db).GetPerson(stale)).Should().ContainSingle();
     }
 
     [Fact]
@@ -252,7 +252,7 @@ public sealed class CustomerIdResolutionTests : IDisposable
         shipments.Insert(a);
         shipments.Insert(b);
 
-        shipments.CountOpenByCustomer(id).Should().Be(2);
+        shipments.GetAllOpenByPerson(new CustomerRepository(_db).GetPerson(id)).Should().HaveCount(2);
         shipments.GetOpenByCustomerForRow(id)!.Id.Should().Be(b.Id, "aynı CreatedAt'te Id DESC — her bilgisayarda aynı dosya seçilir");
     }
 }
