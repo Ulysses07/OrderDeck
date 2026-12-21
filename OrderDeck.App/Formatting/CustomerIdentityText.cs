@@ -1,5 +1,6 @@
 using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
+using OrderDeck.Core.Storage.Repositories;
 
 namespace OrderDeck.App.Formatting;
 
@@ -76,6 +77,31 @@ public static class CustomerIdentityText
         return PlatformLabel(account.Platform) + " "
                + AtHandle(account.Platform, account.Username, account.DisplayName, account.FullName);
     }
+
+    /// <summary>
+    /// Yerel müşteri satırının hesap metni (<see cref="AccountText(PoolAccount)"/> kuralı): anahtar asıl kayda çözülür;
+    /// silinmişte "(silinmiş hesap)" (ad alanları okunmaz), müşteri satırı yerelde yoksa "(bilinmeyen hesap)". Elle gir
+    /// ve banka kargo adımının seçim listesi (spec 2026-12-21 §9.2).
+    /// </summary>
+    public static string AccountText(CustomerRepository customers, string customerId)
+    {
+        var person = customers.GetPerson(customerId);
+        var member = person.Members.FirstOrDefault(m => string.Equals(m.Id, person.LeasedId, StringComparison.Ordinal));
+        if (member is { Purged: true }) return PurgedAccountText;
+        return customers.GetById(person.LeasedId) is { } c
+            ? AccountText(new PoolAccount(c.Id, c.Platform, c.Username, c.DisplayName, c.FullName, Purged: false, 0))
+            : UnknownAccountText;
+    }
+
+    /// <summary>
+    /// Sunucunun gönderdiği tanıtıcıdan hesap metni (banka adayının <c>Handle</c>'ı, spec 2026-12-21 §9.2): aynı
+    /// "Platform @hesap" kuralı; sunucunun "(silinmiş hesap)" metni aynen kalır, kanal kimliği basılmaz
+    /// (<see cref="ServerHandle"/>).
+    /// </summary>
+    public static string ServerAccountText(string? platform, string handle)
+        => handle == PurgedAccountText
+            ? PurgedAccountText
+            : PlatformLabel(platform) + " " + AtHandle(platform, ServerHandle(platform, handle), null, null);
 
     /// <summary>
     /// Sunucunun gönderdiği gösterim adı için savunma (banka DTO'larının <c>username</c> alanı). Ortak sözleşmeye

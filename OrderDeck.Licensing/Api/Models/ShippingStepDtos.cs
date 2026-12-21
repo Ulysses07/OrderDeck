@@ -52,7 +52,10 @@ public sealed record ShippingCandidateDto(
     bool UnallocatedRequest,
     bool PaidRequest,
     bool Blocked,
-    bool Live);
+    bool Live,
+    // Spec 2026-12-21 §9.2: siparişin hesabının tanıtıcısı; sunucu yalnız adaylar birden çok müşteri satırından
+    // geliyorsa doldurur, silinmiş üyede "(silinmiş hesap)". Eski sunucu göndermez.
+    string? Handle = null);
 
 public sealed record ShippingPreMarkDto(string Kind, IReadOnlyList<Guid> OrderIds);
 

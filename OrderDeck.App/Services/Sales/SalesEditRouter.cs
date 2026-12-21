@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using OrderDeck.App.Services.Sync;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Sales;
 using OrderDeck.Core.Storage;
@@ -1364,7 +1365,8 @@ public sealed class SalesEditRouter : ILabelEditor
                 return new(true, SalesCommandMessages.BankConnectionPending, []) { ModeSeenAt = mode.ModeSeenAt };
 
             var customer = _customers.ResolveId(customerId);
-            var labels = _labelRepo.GetUnattachedByCustomer(customer);
+            // Kişi kapsamı (spec 2026-12-21 §6, §8): kişinin sunucuya gönderilebilir üyelerinin bağsız etiketleri.
+            var labels = _labelRepo.GetUnattachedByPerson(_customers.GetPerson(customer), PersonSet.Server);
             var candidateLabels = labels.Select(l => l.Id).ToArray();
             var versions = _labelRepo.GetServerVersions(candidateLabels);
             var pending = _pendingCommands?.GetCoveredLabelIds(candidateLabels);
@@ -1677,8 +1679,12 @@ public sealed class SalesEditRouter : ILabelEditor
         }
 
         var customer = _customers.ResolveId(customerId);
-        var unattached = _labelRepo.GetUnattachedByCustomer(customer).Select(l => l.Id).ToList();
+        // Kişi kapsamı (spec 2026-12-21 §8): beklenen küme kişinin sunucuya gönderilebilir üyelerinin bağsız etiketleri.
+        var person = _customers.GetPerson(customer);
+        var labels = _labelRepo.GetUnattachedByPerson(person, PersonSet.Server);
+        var unattached = labels.Select(l => l.Id).ToList();
         var changed = new HashSet<string>(StringComparer.Ordinal);
+        string? unsynced = null;
         var outcome = await _commands.SendAsync(
             _commands.Prepare(new SalesAttachShipmentPayload(customer, Guid.NewGuid()), unattached), ct).ConfigureAwait(false);
         _connectivity.Report(outcome.Status);
@@ -1689,6 +1695,7 @@ public sealed class SalesEditRouter : ILabelEditor
                 "Dekont kargo adımı: attach-shipment {CommandId} stale ({Local} yerel, {Server} sunucu adayı); sunucunun kümesiyle bir kez yeniden",
                 outcome.Intent.CommandId, unattached.Count, candidates.Count);
             var retry = outcome.Intent with { Expected = candidates.OrderBy(c => c.OrderId).ToList() };
+            unsynced = MissingLiveMemberLabels(person, labels, candidates) ? SalesCommandMessages.PersonNotSynced : null;
             outcome = await _commands.SendAsync(retry, ct).ConfigureAwait(false);
             _connectivity.Report(outcome.Status);
             changed.UnionWith(outcome.LabelIds);
@@ -1704,7 +1711,25 @@ public sealed class SalesEditRouter : ILabelEditor
                 changed.ToList());
         }
 
-        return await CompleteShipmentStepAsync(outcome, directive, changed, ct).ConfigureAwait(false);
+        var step = await CompleteShipmentStepAsync(outcome, directive, changed, ct).ConfigureAwait(false);
+        if (unsynced is null) return step;
+        _log.LogInformation("Dekont kargo adımı: attach-shipment {CommandId} kişinin eşitlenmemiş hesaplarını bağlamadı",
+            outcome.Intent.CommandId);
+        return step with { Warning = step.Warning is null ? unsynced : $"{step.Warning} {unsynced}" };
+    }
+
+    /// <summary>
+    /// Yeniden denemenin (sunucunun) kümesi yerel kişi kümesinden küçük ve eksik kalan etiketlerden biri canlı bir
+    /// üyenin mi (spec 2026-12-21 §8, plan Görev 12). Yalnız silinmiş üyelerin eksiği uyarı doğurmaz: yerelde ilk
+    /// itişten önce silinmiş üye sunucuya hiç ulaşmaz, uyarı her bağlamada kalıcı olurdu (bilinen sınır, Review Focus 12).
+    /// </summary>
+    private static bool MissingLiveMemberLabels(
+        PaymentPerson person, IReadOnlyList<Label> local, IReadOnlyList<SalesCommandExpected> server)
+    {
+        var bound = server.Select(c => c.OrderId).ToHashSet();
+        return local
+            .Where(l => !Guid.TryParse(l.Id, out var id) || !bound.Contains(id))
+            .Any(l => !person.Members.Any(m => m.Purged && string.Equals(m.Id, l.CustomerId, StringComparison.Ordinal)));
     }
 
     private sealed record SelectedShipmentGuard(SalesCommandClient.ShipmentScopeProblem ScopeProblem, long AuthGeneration,
@@ -1749,7 +1774,12 @@ public sealed class SalesEditRouter : ILabelEditor
             _log.LogWarning("Dekont kargo adımı: dosya {ShipmentId} yerel aynada yok; eşik sorulmadı", shipmentId);
             return Step(null, guard is null ? null : "Kargo dosyası eşitlendiğinde eşik durumunu kontrol edin.");
         }
-        var ctx = _shipments.EvaluatePool(mirror, result?.Pool ?? mirror.CumulativeAmount);
+        // Hesap dökümü (spec 2026-12-21 §9.2): yanıtın dosyaları yerele yazıldı (sunucunun açtığı yeni dosyalar dahil);
+        // havuz dosyalarındaki yerel etiketler hesaba göre sayılır.
+        var poolFiles = result?.PoolShipmentIds is { Count: > 0 } files
+            ? files.Select(id => id.ToString("N")).ToList()
+            : [shipmentId];
+        var ctx = _shipments.EvaluatePool(mirror, result?.Pool ?? mirror.CumulativeAmount, poolFiles);
         return Step(ctx.ShouldPrompt && ctx.ThresholdReached ? ctx : null, null);
     }
 

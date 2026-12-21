@@ -68,7 +68,6 @@ public sealed partial class DekontEkleViewModel : ObservableObject
 
     private readonly IShippingSettingsProvider _shipping;
     private readonly Services.Drawers.IDrawerService? _drawers;
-    private readonly LabelRepository? _labelRepository;
     private readonly Services.PriceCorrection.CorrectedPaymentRequests? _paymentBadges;
 
     /// <param name="shipping">Eşik çekmecesinin eşik metni (spec 2026-10-13 §6.2): değerlendirmeyle aynı kaynak — mod
@@ -83,7 +82,6 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         OrderDeck.App.Services.PaymentRequestService? paymentRequest = null,
         Services.Drawers.IDrawerService? drawers = null,
         Services.Sales.ILabelEditor? editor = null,
-        LabelRepository? labelRepository = null,
         Services.PriceCorrection.CorrectedPaymentRequests? paymentBadges = null)
     {
         _customers = customers;
@@ -96,7 +94,6 @@ public sealed partial class DekontEkleViewModel : ObservableObject
         _log = log;
         _paymentRequest = paymentRequest;
         _drawers = drawers;
-        _labelRepository = labelRepository;
         _paymentBadges = paymentBadges;
         RefreshManualMode();
     }
