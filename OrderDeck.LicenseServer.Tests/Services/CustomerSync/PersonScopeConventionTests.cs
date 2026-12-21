@@ -9,7 +9,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync;
 /// masaüstü satış ucu) sipariş, kargo dosyası, iade paketi ve değişim notu tek müşteri satırıyla okunmaz; kişinin
 /// kümesi <c>PersonScope</c> üzerinden gelir. Tarama DEYİM düzeyindedir: <c>_db.Orders</c>/<c>db.Orders</c>,
 /// <c>.Shipments</c>, <c>.ReturnBatches</c>, <c>.PendingExchanges</c>, <c>UnattachedOrders(</c> ya da
-/// <c>ordersQuery</c> ile başlayan metin ilk üst düzey <c>;</c>'e kadar okunur ve o metinde <c>CustomerId</c> /
+/// <c>ordersQuery</c> ile başlayan metin (ve bu tablolardan kurulan bir değişkenin <c>q = q…</c> deyimleri) ilk üst
+/// düzey <c>;</c>'e kadar okunur ve o metinde <c>CustomerId</c> /
 /// <c>WpfCustomerId</c> eşitliği (iki yön, <c>.Equals</c> dahil) ya da tek elemanlı <c>Contains</c> aranır.
 /// <c>CustomerBalances</c> bilerek dışarıda: bakiye defteri satır kalır (§6), anahtarla tek satır okuması tasarımdır.
 /// Kiracı süzgeçleri (<c>Licenses</c> deyimleri, <c>License.CustomerId</c>) ve istek doğrulaması işaretlenmez.
@@ -39,6 +40,15 @@ public sealed class PersonScopeConventionTests
 
     private static readonly Regex StatementStart = new(
         @"\b(?:_db|db)\.(?:Orders|Shipments|ReturnBatches|PendingExchanges)\b|\bUnattachedOrders\(|\bordersQuery\b",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Sorgusu <see cref="StatementStart"/>'ın tablolarından kurulan değişken (<c>var query = _db.Shipments…</c>):
+    /// sonraki <c>query = query.Where(…)</c> deyimleri de taranır, yoksa adım adım kurulan sorgunun tek satır süzgeci
+    /// görünmezdi (<c>PanelShipmentsController.List</c>'in <c>customerId</c> süzgeci gibi).
+    /// </summary>
+    private static readonly Regex TrackedQueryVariable = new(
+        @"\b(?<v>\w+)\s*=\s*(?:await\s+)?(?:_db|db)\.(?:Orders|Shipments|ReturnBatches|PendingExchanges)\b",
         RegexOptions.Compiled);
 
     private static readonly Regex[] StatementForbidden =
@@ -82,6 +92,8 @@ public sealed class PersonScopeConventionTests
     [InlineData("var orders = _db.Orders.Where(o => [person.CanonicalKey].Contains(o.CustomerId));")]
     [InlineData("var orders = _db.Orders.Where(o => new[] { scope.MemberKey }.Contains(o.CustomerId));")]
     [InlineData("var copies = await _ids.CopiesOfAsync(licenseId, [person.CanonicalKey], ct);")]
+    [InlineData("var query = _db.Shipments.Where(s => s.License.CustomerId == owner);\nquery = query.Where(s => s.CustomerId == cid);")]
+    [InlineData("IQueryable<Order> q = db.Orders.Where(o => o.LicenseId == id);\nq = q.Where(o => o.WpfCustomerId == key);")]
     public void Kaliplar_tek_satir_okumayi_yakalar(string sample) =>
         Findings(sample).Should().NotBeEmpty();
 
@@ -97,6 +109,9 @@ public sealed class PersonScopeConventionTests
     [InlineData("var orders = await _db.Orders.Where(o => person.ActionOrderKeys.Contains(o.CustomerId)).ToListAsync(ct);")]
     [InlineData("var files = _db.Shipments.Where(s => keys.Contains(s.CustomerId) && s.Status == status);")]
     [InlineData("var copies = await _customerIds.CopiesOfAsync(licenseId, frontier, ct);")]
+    [InlineData("var query = _db.Shipments.Where(s => s.License.CustomerId == owner);\nquery = query.Where(s => s.Status == parsed);")]
+    [InlineData("var query = _db.Shipments.Where(s => s.License.CustomerId == owner);\nquery = query.Where(s => keys.Contains(s.CustomerId));")]
+    [InlineData("var other = _db.Licenses.Where(l => l.Id == id);\nother = other.Where(l => l.CustomerId == owner);")]
     public void Kaliplar_kisi_okumasini_yakalamaz(string sample) =>
         Findings(sample).Should().BeEmpty();
 
@@ -125,6 +140,7 @@ public sealed class PersonScopeConventionTests
         files.Should().NotBeEmpty();
 
         var offenders = new List<string>();
+        var usedAllowed = new HashSet<int>();
         foreach (var file in files)
         {
             var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
@@ -132,10 +148,19 @@ public sealed class PersonScopeConventionTests
             var text = StripCommentLines(File.ReadAllText(file));
             foreach (var finding in Findings(text))
             {
-                if (finding.Method is { } method && IsAllowed(relative, method)) continue;
+                if (finding.Method is { } method && AllowedIndex(relative, method) is { } index)
+                {
+                    usedAllowed.Add(index);
+                    continue;
+                }
                 offenders.Add($"{relative}:{finding.Line} [{finding.Method?.Name ?? "?"}] {finding.Reason}: {finding.Text}");
             }
         }
+
+        // Ölü izin girdisi (hiçbir bulguyu örtmeyen) testi geçirir ama hiçbir şeyi korumaz: ya tarama onu görmüyordur
+        // ya da yol artık kişi kapsamlıdır. İkisinde de girdi düzeltilmeli.
+        var dead = Allowed.Where((_, i) => !usedAllowed.Contains(i)).Select(a => $"{a.File} {a.Method}({a.Parameters})");
+        dead.Should().BeEmpty("izin listesindeki her girdi en az bir bulguyu örtmeli");
 
         offenders.Should().BeEmpty(
             "kişi kapsamlı yollar müşteriyi PersonScope kümesiyle okur; tek satır okuması birleşik kişiyi böler "
@@ -147,9 +172,17 @@ public sealed class PersonScopeConventionTests
 
     private sealed record Finding(int Line, MethodInfo? Method, string Reason, string Text);
 
-    private static bool IsAllowed(string relative, MethodInfo method) =>
-        Allowed.Any(a => a.File == relative && a.Method == method.Name
-                         && (a.Parameters.Length == 0 || method.Parameters.Contains(a.Parameters, StringComparison.Ordinal)));
+    private static int? AllowedIndex(string relative, MethodInfo method)
+    {
+        for (var i = 0; i < Allowed.Length; i++)
+        {
+            var a = Allowed[i];
+            if (a.File == relative && a.Method == method.Name
+                && (a.Parameters.Length == 0 || method.Parameters.Contains(a.Parameters, StringComparison.Ordinal)))
+                return i;
+        }
+        return null;
+    }
 
     private static IReadOnlyList<Finding> Findings(string text)
     {
@@ -158,14 +191,21 @@ public sealed class PersonScopeConventionTests
             .Select(m => (m.Index, Method: new MethodInfo(m.Groups["name"].Value, ParameterList(text, m.Index + m.Length - 1))))
             .ToList();
 
-        foreach (Match start in StatementStart.Matches(text))
+        var starts = StatementStart.Matches(text).Select(m => m.Index).ToList();
+        foreach (var variable in TrackedQueryVariable.Matches(text).Select(m => m.Groups["v"].Value).Distinct())
         {
-            var statement = ReadStatement(text, start.Index);
+            var name = Regex.Escape(variable);
+            starts.AddRange(Regex.Matches(text, $@"\b{name}\s*=\s*{name}\b").Select(m => m.Index));
+        }
+
+        foreach (var start in starts.Distinct().Order())
+        {
+            var statement = ReadStatement(text, start);
             foreach (var pattern in StatementForbidden)
             {
                 var hit = pattern.Match(statement);
                 if (!hit.Success) continue;
-                findings.Add(new Finding(LineOf(text, start.Index), Enclosing(declarations, start.Index),
+                findings.Add(new Finding(LineOf(text, start), Enclosing(declarations, start),
                     "tek satır okuması", OneLine(statement)));
                 break;
             }
