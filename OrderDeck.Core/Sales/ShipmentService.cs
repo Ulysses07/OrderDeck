@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Payments;
 using OrderDeck.Core.Settings;
 using OrderDeck.Core.Storage;
@@ -26,19 +27,24 @@ public sealed class ShipmentService
 {
     private readonly ShipmentRepository _shipments;
     private readonly LabelRepository _labels;
+    private readonly CustomerRepository _customers;
     private readonly IShippingSettingsProvider _shipping;
     private readonly Func<long> _nowUnix;
 
     /// <param name="shipping">Eşik ve ücretin kaynağı (spec 2026-10-13 §6.2): mod Off'ta yerel ayar, mod On'da lisans
     /// geneli ayar.</param>
+    /// <param name="customers">Kişinin üyeleri (spec 2026-12-21 §7.1): bağlama, havuz ve karar kişinin eylem üyeleriyle
+    /// (<see cref="PersonSet.Action"/>) çalışır.</param>
     public ShipmentService(
         ShipmentRepository shipments,
         LabelRepository labels,
+        CustomerRepository customers,
         IShippingSettingsProvider shipping,
         Func<long>? nowUnix = null)
     {
         _shipments = shipments;
         _labels = labels;
+        _customers = customers;
         _shipping = shipping;
         _nowUnix = nowUnix ?? (() => DateTimeOffset.UtcNow.ToUnixTimeSeconds());
     }
@@ -107,16 +113,20 @@ public sealed class ShipmentService
     }
 
     /// <summary>
-    /// Dekontun kargo adımı, yerel yol (mod Off; spec 2026-10-13 §5.3 "Dekont kargo adımı"): müşterinin açık dosyası
-    /// bulunur ya da açılır (<see cref="GetOrCreateOpenShipment"/>), henüz bağlanmamış etiketleri bağlanır
-    /// (<see cref="AttachLabels"/>), yönerge Hold ya da RecipientPays ise karar uygulanır (eşik sorusu yok — operatör
-    /// zaten karar verdi), Normal'de eşik değerlendirilir (<see cref="EvaluateAfterPayment"/>). Dekont ekranının
-    /// bugünkü sırası (<c>DekontEkleViewModel</c>'den taşındı); hata çağırana fırlar.
+    /// Dekontun kargo adımı, yerel yol (mod Off; spec 2026-10-13 §5.3 "Dekont kargo adımı"), kişi kapsamında (spec
+    /// 2026-12-21 §7.1): kişinin eylem üyelerinin bağlanmamış etiketleri her biri kendi satırının açık dosyasına bağlanır
+    /// (<see cref="GetOrCreateOpenShipment"/>, <see cref="AttachLabels"/>), yönerge Hold ya da RecipientPays ise karar
+    /// kişinin havuzuna uygulanır (eşik sorusu yok — operatör zaten karar verdi), Normal'de eşik değerlendirilir
+    /// (<see cref="EvaluateAfterPayment"/>). Bağlama ve yönerge tek işlemdedir; hata çağırana fırlar.
     /// </summary>
     /// <returns>Normal yönergede eşik aşıldıysa eşik çekmecesinin bağlamı; yoksa null.</returns>
     public ShipmentDecisionContext? AttachAfterPayment(string customerId, ShipmentDirective directive)
     {
-        AttachAndDecide(customerId, directive, null);
+        using (var write = _shipments.BeginWrite())
+        {
+            AttachAndDecide(customerId, directive, write);
+            write.Commit();
+        }
         return ThresholdAfterAttachment(customerId, directive);
     }
 
@@ -140,29 +150,41 @@ public sealed class ShipmentService
         return true;
     }
 
-    private bool AttachAndDecide(string customerId, ShipmentDirective directive, DbWrite? write)
+    /// <summary>Kişi kapsamında bağlama ve yönerge (spec 2026-12-21 §7.1). Üyelik ve etiket okuması
+    /// <paramref name="write"/>'ın işlemindedir.</summary>
+    private bool AttachAndDecide(string customerId, ShipmentDirective directive, DbWrite write)
     {
-        // 1) Açık (Pending/Held) Shipment bul veya oluştur
-        var shipment = GetOrCreateOpenShipment(customerId, write);
+        var person = _customers.GetPerson(customerId, write);
 
-        // 2) Müşterinin henüz Shipment'a bağlanmamış aktif Label'larını attach et
-        var unattached = _labels.GetUnattachedByCustomer(customerId, write);
-        if (unattached.Count > 0)
+        // 1) Kişinin eylem üyelerinin bağsız etiketleri (A3: gruplu kişide silinmiş üyeninkiler dahil). Her etiket kendi
+        //    satırının açık dosyasına bağlanır; dosya yalnız bağlanacak etiketi olan üyeye açılır (boş dosya kuralı).
+        var unattached = _labels.GetUnattachedByPerson(person, PersonSet.Action, write);
+        foreach (var member in unattached.GroupBy(l => l.CustomerId, StringComparer.Ordinal))
         {
-            var ids = new List<string>(unattached.Count);
-            foreach (var l in unattached) ids.Add(l.Id);
-            shipment = AttachLabels(shipment.Id, ids, write);
+            var memberShipment = GetOrCreateOpenShipment(member.Key, write);
+            AttachLabels(memberShipment.Id, member.Select(l => l.Id), write);
         }
 
-        // 3) Yönergeyi varsa bağlamanın kendi işleminde uygula.
+        // 2) Tek istisna (mod Off, bugünkü davranış): kişide hiç etiket ve açık dosya yoksa açılan satırın dosyası açılır.
+        if (unattached.Count == 0 && _shipments.GetAllOpenByPerson(person, write).Count == 0)
+            GetOrCreateOpenShipment(person.LeasedId, write);
+
+        // 3) Yönergeyi varsa bağlamanın kendi işleminde uygula: açılan satırın açık dosyasına, o yoksa kişinin en yeni
+        //    açık dosyasına; karar kişinin bütün açık dosyalarına gider (ApplyDecision).
         if (directive is ShipmentDirective.Hold or ShipmentDirective.RecipientPays)
         {
             var decision = directive == ShipmentDirective.Hold ? ShipmentDecision.Hold : ShipmentDecision.RecipientPays;
-            if (write is null) ApplyDecision(shipment.Id, decision);
-            else ApplyDecision(shipment.Id, decision, write, out _);
+            var target = DirectiveTarget(person, _shipments.GetAllOpenByPerson(person, write));
+            if (target is not null) ApplyDecision(target.Id, decision, write, out _);
         }
         return unattached.Count > 0;
     }
+
+    /// <summary>Yönergenin ve eşik bağlamının dosyası: açılan satırın en yeni açık dosyası, yoksa kişinin en yeni açık
+    /// dosyası (<paramref name="open"/> en yenisi başta).</summary>
+    private static Shipment? DirectiveTarget(PaymentPerson person, IReadOnlyList<Shipment> open)
+        => open.FirstOrDefault(s => string.Equals(s.CustomerId, person.LeasedId, StringComparison.Ordinal))
+           ?? open.FirstOrDefault();
 
     private ShipmentDecisionContext? ThresholdAfterAttachment(string customerId, ShipmentDirective directive)
     {
@@ -185,22 +207,77 @@ public sealed class ShipmentService
     /// yapılır → ThresholdReached field'ı UI hangi modal varyantını
     /// göstermeli belirler.
     ///
-    /// <para>U12: yerel taşıma kişide birden çok açık dosya bırakabilir. Eşik kişinin
+    /// <para>U12 ve kişi kapsamı (spec 2026-12-21 §7.1): eşik kişinin eylem üyelerinin
     /// BÜTÜN açık dosyalarının toplamından hesaplanır ve
     /// <see cref="ShipmentDecisionContext.PooledAmount"/>'ta taşınır (çekmece bu tutarı
-    /// gösterir); dönen <c>Shipment</c> kararın verileceği en yeni dosyadır, satırın aynası.
-    /// Tek dosyada havuz dosyanın kendi tutarıdır — davranış değişmez.</para>
+    /// gösterir); dönen <c>Shipment</c> açılan satırın en yeni açık dosyası, o yoksa kişinin en
+    /// yeni açık dosyasıdır (satırın aynası). <see cref="ShipmentDecisionContext.Accounts"/> havuzun
+    /// hesap dökümüdür. Tek dosyada havuz dosyanın kendi tutarıdır — davranış değişmez.</para>
     /// </summary>
     public ShipmentDecisionContext EvaluateAfterPayment(string customerId, bool allLabelsPaid)
     {
         if (!allLabelsPaid)
             return ShipmentDecisionContext.Silent(customerId);
 
-        var open = _shipments.GetAllOpenByCustomer(customerId);
+        var person = _customers.GetPerson(customerId);
+        var open = _shipments.GetAllOpenByPerson(person);
         if (open.Count == 0)
             return ShipmentDecisionContext.Silent(customerId);
-        return EvaluatePool(open[0], open.Sum(s => s.CumulativeAmount));
+        return EvaluatePool(DirectiveTarget(person, open)!, open.Sum(s => s.CumulativeAmount),
+            open.Select(s => s.Id).ToList());
     }
+
+    /// <summary>
+    /// Havuz dosyalarının hesap dökümü (spec 2026-12-21 §9.2): dosyalardaki etkin etiketler (iptal ve kargo ücreti
+    /// hariç) müşteriye göre toplanır, etiket sayısına göre azalan (eşitlikte müşteri Id'si, ordinal). Etiketi 0 olan
+    /// hesap dönmez; tek hesapta da döner, gösterim kararı ekranındır.
+    /// </summary>
+    public IReadOnlyList<PoolAccount> PoolAccounts(IReadOnlyCollection<string> shipmentIds)
+        => Merge(CountFiles(shipmentIds));
+
+    /// <summary>
+    /// Dekont Ekle çekmecesinin önizlemesi (spec 2026-12-21 §9.2): kişinin eylem üyelerinin bağsız etiketleri (kargo
+    /// ücreti hariç) ∪ açık dosyalarındaki etkin etiketler, hesaba göre (<see cref="PoolAccounts"/> ile aynı sıra ve
+    /// süzgeç). Salt okuma: dosya açmaz, bağlamaz. Silinmiş üyenin ad alanları okunmaz.
+    /// </summary>
+    public IReadOnlyList<PoolAccount> PreviewAccounts(string customerId)
+    {
+        var person = _customers.GetPerson(customerId);
+        var files = CountFiles(_shipments.GetAllOpenByPerson(person).Select(s => s.Id).ToList());
+        var unattached = _labels.GetUnattachedByPerson(person, PersonSet.Action)
+            .Where(l => !l.IsShippingFee)
+            .GroupBy(l => l.CustomerId, StringComparer.Ordinal)
+            .Select(g => AccountOf(person, g.Key, g.Count()));
+        return Merge(files.Concat(unattached));
+    }
+
+    private IEnumerable<PoolAccount> CountFiles(IReadOnlyCollection<string> shipmentIds)
+        => _labels.CountActiveByShipmentAndCustomer(shipmentIds)
+            .Select(c => new PoolAccount(c.CustomerId, c.Platform, c.Username, c.DisplayName, c.FullName, c.Purged,
+                c.LabelCount));
+
+    /// <summary>Bağsız etiketlerin hesabı: <see cref="LabelRepository.CountActiveByShipmentAndCustomer"/> ile aynı alanlar
+    /// (silinmişte yalnız platform; müşteri satırı yerelde yoksa hepsi boş).</summary>
+    private PoolAccount AccountOf(PaymentPerson person, string customerId, int labelCount)
+    {
+        var member = person.Members.FirstOrDefault(m => string.Equals(m.Id, customerId, StringComparison.Ordinal));
+        if (member is { Purged: true })
+            return new PoolAccount(customerId, member.Platform, null, null, null, Purged: true, labelCount);
+        var customer = _customers.GetById(customerId);
+        return customer is null
+            ? new PoolAccount(customerId, null, null, null, null, Purged: false, labelCount)
+            : new PoolAccount(customerId, customer.Platform, customer.Username, customer.DisplayName, customer.FullName,
+                Purged: false, labelCount);
+    }
+
+    private static IReadOnlyList<PoolAccount> Merge(IEnumerable<PoolAccount> parts)
+        => parts
+            .GroupBy(a => a.CustomerId, StringComparer.Ordinal)
+            .Select(g => g.First() with { LabelCount = g.Sum(a => a.LabelCount) })
+            .Where(a => a.LabelCount > 0)
+            .OrderByDescending(a => a.LabelCount)
+            .ThenBy(a => a.CustomerId, StringComparer.Ordinal)
+            .ToList();
 
     /// <summary>
     /// Eşik değerlendirmesi, havuz verilmiş olarak (<see cref="EvaluateAfterPayment"/>'ın kuralı). Mod On'da (spec
@@ -210,7 +287,16 @@ public sealed class ShipmentService
     /// </summary>
     /// <param name="shipment">Kararın verileceği dosya (kişinin en yeni açık dosyası).</param>
     /// <param name="pooled">Eşiğin hesaplandığı tutar.</param>
-    public ShipmentDecisionContext EvaluatePool(Shipment shipment, decimal pooled)
+    /// <param name="poolShipmentIds">Havuzun dosyaları; verilirse <see cref="ShipmentDecisionContext.Accounts"/>
+    /// bunlardan dolar (<see cref="PoolAccounts"/>), verilmezse boş kalır.</param>
+    public ShipmentDecisionContext EvaluatePool(Shipment shipment, decimal pooled,
+        IReadOnlyCollection<string>? poolShipmentIds = null)
+    {
+        var ctx = EvaluateThreshold(shipment, pooled);
+        return poolShipmentIds is null ? ctx : ctx with { Accounts = PoolAccounts(poolShipmentIds) };
+    }
+
+    private ShipmentDecisionContext EvaluateThreshold(Shipment shipment, decimal pooled)
     {
         var shipping = _shipping.Current().Settings;
         if (!shipping.IsEnabled)
@@ -240,8 +326,8 @@ public sealed class ShipmentService
     /// Geçişler spec'te tanımlı; geçersiz transition InvalidOperationException
     /// fırlatır.
     ///
-    /// <para>U12: hedef dosya karardan ÖNCE açıksa (Pending/Held) karar kişinin yerel
-    /// taşımadan kalan öbür açık dosyalarına da aynen uygulanır (tek havuz —
+    /// <para>U12 ve kişi kapsamı (spec 2026-12-21 §7.1): hedef dosya karardan ÖNCE açıksa (Pending/Held)
+    /// karar dosya sahibinin kişisinin eylem üyelerinin öbür açık dosyalarına da aynen uygulanır (tek havuz —
     /// <see cref="EvaluateAfterPayment"/>): fazla dosya gönder / alıcı öder kararında kapanır
     /// ve durum kendiliğinden düzelir; bekletmede hepsi bekler, sonraki etiketler en yeni
     /// dosyaya gider, eşik yine toplamdan. Aksi hâlde en yeni dosya kapandıktan sonra eski
@@ -281,7 +367,7 @@ public sealed class ShipmentService
 
         if (shipment.Status is ShipmentStatus.Pending or ShipmentStatus.Held)
         {
-            var others = _shipments.GetAllOpenByCustomer(shipment.CustomerId, write)
+            var others = _shipments.GetAllOpenByPerson(_customers.GetPerson(shipment.CustomerId, write), write)
                 .Where(s => !string.Equals(s.Id, shipment.Id, StringComparison.Ordinal));
             foreach (var other in others)
             {
@@ -337,10 +423,28 @@ public sealed record ShipmentDecisionContext(
     bool ShouldPrompt,
     decimal PooledAmount = 0m)
 {
+    /// <summary>Havuzun hesap dökümü (spec 2026-12-21 §9.2, <see cref="ShipmentService.PoolAccounts"/>); havuz dosyaları
+    /// verilmediyse boş.</summary>
+    public IReadOnlyList<PoolAccount> Accounts { get; init; } = [];
+
     public static ShipmentDecisionContext Silent(string _customerId) =>
         new(Shipment: null, AllLabelsPaid: false, ThresholdReached: false,
             AmountToThreshold: 0m, ShouldPrompt: false);
 }
+
+/// <summary>
+/// Kargo havuzunda bir hesabın etkin etiket sayısı (spec 2026-12-21 §9.2). Core ham alanları taşır; hesap metnini App
+/// kurar (<c>CustomerIdentityText.AccountText</c>). <paramref name="Purged"/> ise (KVKK) ad alanları boştur; müşteri satırı
+/// yerelde yoksa hesap alanlarının hepsi boştur.
+/// </summary>
+public sealed record PoolAccount(
+    string CustomerId,
+    string? Platform,
+    string? Username,
+    string? DisplayName,
+    string? FullName,
+    bool Purged,
+    int LabelCount);
 
 /// <summary>
 /// Modal'da vendor'un seçtiği karar. UI sadece ilgili butonları gösterir

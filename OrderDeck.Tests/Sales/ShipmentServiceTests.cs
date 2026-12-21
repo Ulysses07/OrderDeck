@@ -37,7 +37,7 @@ public class ShipmentServiceTests
         settings.Shipping.ShippingFee = fee;
 
         long now = 1_000L;
-        var svc = new ShipmentService(shipRepo, labelRepo,
+        var svc = new ShipmentService(shipRepo, labelRepo, new CustomerRepository(db),
             new ShippingSettingsProvider(new SalesSyncStateRepository(db), settings), () => now);
         return (db, svc, shipRepo, labelRepo, settings, now);
     }

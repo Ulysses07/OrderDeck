@@ -117,7 +117,7 @@ public class LongBroadcastStressTest
         var shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(db), settings);
         var matcher = new PaymentMatcherService(labelRepo, shipping);
         var shipmentService = new ShipmentService(
-            shipmentRepo, labelRepo, shipping, () => clock.UnixNow());
+            shipmentRepo, labelRepo, customerRepo, shipping, () => clock.UnixNow());
 
         var bus = new ChatBus();
 

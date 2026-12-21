@@ -46,7 +46,7 @@ public sealed class DekontEkleViewModelTests
             Shipments = new ShipmentRepository(Db);
             Settings = new AppSettings();
             Shipping = new ShippingSettingsProvider(new SalesSyncStateRepository(Db), Settings);
-            ShipmentSvc = new ShipmentService(Shipments, Labels, Shipping, () => 1_000L);
+            ShipmentSvc = new ShipmentService(Shipments, Labels, Customers, Shipping, () => 1_000L);
 
             Vm = NewVm();
         }

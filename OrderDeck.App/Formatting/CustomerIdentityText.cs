@@ -1,4 +1,5 @@
 using OrderDeck.Core.Customers;
+using OrderDeck.Core.Sales;
 
 namespace OrderDeck.App.Formatting;
 
@@ -31,9 +32,14 @@ public static class CustomerIdentityText
     /// bu kuraldan önceki hâliyle aynıdır: YouTube'da gösterilen ad, öbür platformlarda kullanıcı adı.</para>
     /// </summary>
     public static string Handle(Customer customer)
-        => CustomerIdentity.IsYouTubeChannelId(customer.Platform, customer.Username)
-            ? CustomerIdentity.HandleOf(customer.Platform, customer.Username, customer.DisplayName, customer.FullName)
-            : customer.Platform?.ToLowerInvariant() == "youtube" ? customer.Display : customer.Username;
+        => Handle(customer.Platform, customer.Username, customer.DisplayName, customer.FullName);
+
+    private static string Handle(string? platform, string? username, string? displayName, string? fullName)
+        => CustomerIdentity.IsYouTubeChannelId(platform, username)
+            ? CustomerIdentity.HandleOf(platform, username, displayName, fullName)
+            : platform?.ToLowerInvariant() == "youtube"
+                ? CustomerIdentity.NameOf(platform, username, displayName, fullName)
+                : username ?? string.Empty;
 
     /// <summary>
     /// "@"lı tanıtıcı (Ayır onayının hesap satırı): "@" yalnız eksikse eklenir (<c>@@ad</c> olmaz). Tek istisna:
@@ -41,12 +47,34 @@ public static class CustomerIdentityText
     /// başına "@" gelmez. Öbür bütün satırlarda eskisi gibi.
     /// </summary>
     public static string AtHandle(Customer customer)
+        => AtHandle(customer.Platform, customer.Username, customer.DisplayName, customer.FullName);
+
+    private static string AtHandle(string? platform, string? username, string? displayName, string? fullName)
     {
-        var handle = Handle(customer);
+        var handle = Handle(platform, username, displayName, fullName);
         if (handle.StartsWith('@')) return handle;
-        var handleUnknown = CustomerIdentity.IsYouTubeChannelId(customer.Platform, customer.Username)
-                            && !CustomerIdentity.HasShownName(customer.Platform, customer.DisplayName);
+        var handleUnknown = CustomerIdentity.IsYouTubeChannelId(platform, username)
+                            && !CustomerIdentity.HasShownName(platform, displayName);
         return handleUnknown ? handle : "@" + handle;
+    }
+
+    /// <summary>Silinmiş (KVKK) hesabın hesap metni: ad ve kullanıcı adı yazılmaz.</summary>
+    public const string PurgedAccountText = "(silinmiş hesap)";
+
+    /// <summary>Müşteri satırı yerelde henüz olmayan hesabın metni (mod On'da akış müşteri çekişinden önde olabilir).</summary>
+    public const string UnknownAccountText = "(bilinmeyen hesap)";
+
+    /// <summary>
+    /// Kargo havuzundaki hesabın metni (spec 2026-12-21 §9.2): <see cref="PlatformLabel"/> + " " + <see cref="AtHandle(Customer)"/>
+    /// kuralı, ham alanlardan ("Instagram @kullanici"; kanal kimlikli YouTube'da kimlik basılmaz). Silinmiş hesapta
+    /// "(silinmiş hesap)", müşteri satırı yoksa "(bilinmeyen hesap)".
+    /// </summary>
+    public static string AccountText(PoolAccount account)
+    {
+        if (account.Purged) return PurgedAccountText;
+        if (account.Platform is null && account.Username is null) return UnknownAccountText;
+        return PlatformLabel(account.Platform) + " "
+               + AtHandle(account.Platform, account.Username, account.DisplayName, account.FullName);
     }
 
     /// <summary>
