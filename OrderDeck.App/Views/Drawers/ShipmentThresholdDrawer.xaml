@@ -42,16 +42,21 @@
                        Foreground="{StaticResource OD.Brush.Success}"/>
         </StackPanel>
 
-        <TextBlock Grid.Row="1" TextWrapping="Wrap"
-                   Margin="{StaticResource OD.Pad.Top5}"
-                   FontFamily="{StaticResource OD.Font.Sans}"
-                   FontSize="{StaticResource OD.Font.F1}"
-                   Foreground="{StaticResource OD.Brush.TextDim}">
-            <Run Text="Müşteri "/>
-            <Run Text="{Binding CustomerDisplay, Mode=OneWay}" FontWeight="Bold"
-                 Foreground="{StaticResource OD.Brush.Text}"/>
-            <Run Text="{Binding Description, Mode=OneWay}"/>
-        </TextBlock>
+        <StackPanel Grid.Row="1" Margin="{StaticResource OD.Pad.Top5}">
+            <TextBlock TextWrapping="Wrap"
+                       FontFamily="{StaticResource OD.Font.Sans}"
+                       FontSize="{StaticResource OD.Font.F1}"
+                       Foreground="{StaticResource OD.Brush.TextDim}">
+                <Run Text="Müşteri "/>
+                <Run Text="{Binding CustomerDisplay, Mode=OneWay}" FontWeight="Bold"
+                     Foreground="{StaticResource OD.Brush.Text}"/>
+                <Run Text="{Binding Description, Mode=OneWay}"/>
+            </TextBlock>
+            <!-- Hesap dökümü (spec 2026-12-21 §9.2): havuz birden çok hesaptansa açıklamanın altında. -->
+            <TextBlock Text="{Binding AccountBreakdown}" Style="{StaticResource OD.Text.Hint}"
+                       TextWrapping="Wrap"
+                       Visibility="{Binding AccountBreakdown, Converter={StaticResource NullToCollapsedConverter}}"/>
+        </StackPanel>
 
         <Border Grid.Row="2"
                 Margin="{StaticResource OD.Pad.Top5}"

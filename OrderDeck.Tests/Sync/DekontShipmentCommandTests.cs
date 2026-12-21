@@ -700,7 +700,9 @@ public sealed class DekontShipmentCommandTests : IDisposable
         var connection = new Mock<IDbConnection>();
         connection.Setup(c => c.BeginTransaction()).Throws(new Microsoft.Data.Sqlite.SqliteException("Yazma kilidi alınamadı.", 5));
         var db = new Mock<IDbConnectionFactory>();
-        db.Setup(d => d.Open()).Returns(connection.Object);
+        // Formun hesap dökümü önizlemesi (Görev 14) de bu depodan okur: her açılan bağlantı kapanmalı.
+        var opened = 0;
+        db.Setup(d => d.Open()).Returns(connection.Object).Callback(() => opened++);
         var shipments = new ShipmentService(new ShipmentRepository(db.Object), _bed.LabelRepo, _bed.Customers, _bed.Shipping);
         var drawers = new Drawers { Directive = ShipmentDirective.RecipientPays };
         var vm = OffForm(customer, shipments, drawers);
@@ -708,7 +710,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
 
         Assert.False(await vm.SaveAsync());
         connection.Verify(c => c.BeginTransaction(), Times.Once());
-        connection.Verify(c => c.Dispose(), Times.Once());
+        connection.Verify(c => c.Dispose(), Times.Exactly(opened));
         if (recipientPays) Assert.Equal("Kargo Ücreti Eksik", Assert.Single(drawers.Titles));
         else Assert.Empty(drawers.Titles);
         Assert.StartsWith("Kaydetme başarısız", vm.ErrorMessage);
