@@ -238,4 +238,36 @@ public class GiveawayRepositoryTests
         rows[2].IsWinner.Should().BeTrue();
         rows[2].GiveawayEndedAt.Should().Be(500);
     }
+
+    [Fact]
+    public void GetParticipationsByPerson_iki_uyenin_cekilislerini_doner()
+    {
+        // Spec 2026-12-21 §8 (plan Görev 10): kartın çekiliş geçmişi kişinin bütün üyelerinden (History).
+        var (db, repo, _, _) = Fx();
+        using var _2 = db;
+        var customers = new CustomerRepository(db);
+        var a = System.Guid.NewGuid().ToString("N");
+        var b = System.Guid.NewGuid().ToString("N");
+        var other = System.Guid.NewGuid().ToString("N");
+        foreach (var id in new[] { a, b, other })
+            customers.Insert(new Customer(id, "instagram", $"u{id[..10]}", null, null, 100, 100,
+                false, null, null, 0, 0m, null, null, null));
+        var groupId = System.Guid.NewGuid().ToString("N");
+        customers.SetGroupId(a, groupId);
+        customers.SetGroupId(b, groupId);
+
+        repo.Insert(NewGiveaway("g1", "s1") with { EndedAt = 500 });
+        repo.AddParticipant(new GiveawayParticipant("p1", "g1", a, "instagram", "@a", 300, IsWinner: true));
+        repo.Insert(NewGiveaway("g2", "s1") with { EndedAt = 600 });
+        repo.AddParticipant(new GiveawayParticipant("p2", "g2", b, "instagram", "@b", 400, IsWinner: false));
+        repo.Insert(NewGiveaway("g3", "s1") with { EndedAt = 700 });
+        repo.AddParticipant(new GiveawayParticipant("p3", "g3", other, "instagram", "@c", 500, IsWinner: false));
+
+        foreach (var opened in new[] { a, b })
+        {
+            var rows = repo.GetParticipationsByPerson(customers.GetPerson(opened));
+            rows.Select(r => r.GiveawayId).Should().Equal(new[] { "g2", "g1" }, "iki üye birlikte, en yenisi başta");
+            rows[1].IsWinner.Should().BeTrue();
+        }
+    }
 }

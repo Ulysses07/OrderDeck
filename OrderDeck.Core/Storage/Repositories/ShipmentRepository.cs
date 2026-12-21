@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Dapper;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 namespace OrderDeck.Core.Storage.Repositories;
@@ -71,7 +72,7 @@ public sealed class ShipmentRepository
     /// <c>ShipmentService</c>); fazla dosya bir sonraki kararda kapanır. Müşteri penceresi
     /// bunu <see cref="CountOpenByCustomer"/> ile bildirir.</para>
     /// </summary>
-    public Shipment? GetOpenByCustomer(string customerId, DbWrite? write = null)
+    public Shipment? GetOpenByCustomerForRow(string customerId, DbWrite? write = null)
     {
         var row = _factory.QueryFirstOrDefault<Row>(write,
             @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
@@ -84,7 +85,7 @@ public sealed class ShipmentRepository
     }
 
     /// <summary>Müşterinin BÜTÜN açık (Pending/Held) kargo dosyaları, en yenisi başta
-    /// (<see cref="GetOpenByCustomer"/> ile aynı sıra); Id yönlendirmeden çözülür (U12).
+    /// (<see cref="GetOpenByCustomerForRow"/> ile aynı sıra); Id yönlendirmeden çözülür (U12).
     /// <c>ShipmentService</c> kararları bunları tek havuz sayar.</summary>
     /// <param name="write"><inheritdoc cref="GetById" path="/param[@name='write']"/></param>
     public IReadOnlyList<Shipment> GetAllOpenByCustomer(string customerId, DbWrite? write = null)
@@ -96,7 +97,7 @@ public sealed class ShipmentRepository
             new { customerId }).Select(Map).ToList();
 
     /// <summary>Müşterinin açık (Pending/Held) kargo dosyası sayısı; Id yönlendirmeden çözülür
-    /// (U12). Birden fazlası yerel taşımadan kalır (bkz. <see cref="GetOpenByCustomer"/>).</summary>
+    /// (U12). Birden fazlası yerel taşımadan kalır (bkz. <see cref="GetOpenByCustomerForRow"/>).</summary>
     public int CountOpenByCustomer(string customerId)
     {
         using var conn = _factory.Open();
@@ -104,6 +105,38 @@ public sealed class ShipmentRepository
             "SELECT COUNT(*) FROM Shipment WHERE CustomerId = " + CustomerIdSql.Resolve("@customerId")
             + " AND Status IN ('Pending', 'Held')",
             new { customerId });
+    }
+
+    /// <summary>Kişinin eylem üyelerinin (<see cref="PersonSet.Action"/>; gruplu kişide silinmişler dahil, A3) BÜTÜN açık
+    /// (Pending/Held) kargo dosyaları, en yenisi başta (eşitlikte Id). Eşik ve kargo kararı bunları tek havuz sayar
+    /// (spec 2026-12-21 §7.1). Dosyalar süzülmez: etiketi olmayan açık dosya da döner (karar onu da kapatır).</summary>
+    /// <param name="write"><inheritdoc cref="GetById" path="/param[@name='write']"/></param>
+    public IReadOnlyList<Shipment> GetAllOpenByPerson(PaymentPerson person, DbWrite? write = null)
+    {
+        var memberIds = person.IdsOf(PersonSet.Action);
+        if (memberIds.Count == 0) return [];
+        return _factory.Query<Row>(write,
+            @"SELECT Id, CustomerId, Status, CreatedAt, HeldAt, ShippedAt, CumulativeAmount, SyncedAt, Revision, ServerVersion
+              FROM Shipment
+              WHERE CustomerId IN @memberIds AND Status IN ('Pending', 'Held')
+              ORDER BY CreatedAt DESC, Id DESC",
+            new { memberIds }).Select(Map).ToList();
+    }
+
+    /// <summary>Kişinin eylem üyelerinin (<see cref="PersonSet.Action"/>) açık (Pending/Held) kargo dosyası sayısı; yalnız en
+    /// az bir etkin (iptal edilmemiş, kargo ücreti olmayan) etiketi olan dosyalar sayılır (spec 2026-12-21 §7.1: etiketi 0
+    /// olan açık dosya "N açık dosya" sayımına girmez).</summary>
+    public int CountOpenByPerson(PaymentPerson person)
+    {
+        var memberIds = person.IdsOf(PersonSet.Action);
+        if (memberIds.Count == 0) return 0;
+        using var conn = _factory.Open();
+        return conn.ExecuteScalar<int>(
+            @"SELECT COUNT(*) FROM Shipment s
+              WHERE s.CustomerId IN @memberIds AND s.Status IN ('Pending', 'Held')
+                AND EXISTS (SELECT 1 FROM Label l
+                            WHERE l.ShipmentId = s.Id AND l.CancelledAt IS NULL AND l.IsShippingFee = 0)",
+            new { memberIds });
     }
 
     /// <summary>

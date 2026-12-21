@@ -958,7 +958,7 @@ public sealed class DekontShipmentCommandTests : IDisposable
         Assert.Empty(drawers.Titles);
         Assert.Null(_bed.LabelRepo.GetById(label)!.ShipmentId);
         Assert.Equal(1, ShipmentRows());
-        var shipment = _bed.ShipmentRepo.GetOpenByCustomer(customer)!;
+        var shipment = _bed.ShipmentRepo.GetOpenByCustomerForRow(customer)!;
         Assert.Equal(ShipmentStatus.Pending, shipment.Status);
         Assert.Equal(0m, shipment.CumulativeAmount);
         Assert.Empty(Server.CommandCalls);

@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using Dapper;
+using OrderDeck.Core.Customers;
 using OrderDeck.Core.Sales;
 
 namespace OrderDeck.Core.Storage.Repositories;
@@ -237,6 +238,32 @@ public sealed class GiveawayRepository
               WHERE   gp.CustomerId = @customerId
               ORDER BY gp.EnteredAt DESC",
             new { customerId });
+
+        return rows
+            .Select(r => new CustomerGiveawayRow(
+                r.GiveawayId, r.Keyword, r.EnteredAt,
+                IsWinner: r.IsWinner == 1,
+                r.GiveawayEndedAt, r.GiveawayCancelledAt))
+            .ToList();
+    }
+
+    /// <summary>Kişinin bütün üyelerinin (<see cref="PersonSet.History"/>) çekiliş katılımları, en yenisi başta
+    /// (spec 2026-12-21 §8; <see cref="GetParticipationsByCustomer"/> ile aynı satır). İptal edilmiş çekilişler dahil.</summary>
+    public IReadOnlyList<CustomerGiveawayRow> GetParticipationsByPerson(PaymentPerson person)
+    {
+        var memberIds = person.IdsOf(PersonSet.History);
+        if (memberIds.Count == 0) return [];
+        using var conn = _factory.Open();
+        var rows = conn.Query<(string GiveawayId, string Keyword, long EnteredAt,
+                                int IsWinner, long? GiveawayEndedAt, long? GiveawayCancelledAt)>(
+            @"SELECT  gp.GiveawayId, g.Keyword, gp.EnteredAt, gp.IsWinner,
+                      g.EndedAt    AS GiveawayEndedAt,
+                      g.CancelledAt AS GiveawayCancelledAt
+              FROM    GiveawayParticipant gp
+              INNER JOIN Giveaway g ON g.Id = gp.GiveawayId
+              WHERE   gp.CustomerId IN @memberIds
+              ORDER BY gp.EnteredAt DESC",
+            new { memberIds });
 
         return rows
             .Select(r => new CustomerGiveawayRow(

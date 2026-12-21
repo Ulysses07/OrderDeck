@@ -48,13 +48,13 @@ public sealed class ShipmentService
     /// Pending Shipment oluşturup persist eder. Müşteri başına en fazla 1
     /// açık Shipment invariant'ı bu method tarafından korunur — yerel taşıma
     /// (U12) iki dosyayı aynı kişide bırakabilir; o zaman en yenisi seçilir
-    /// (<see cref="ShipmentRepository.GetOpenByCustomer"/>), eşik ve karar ise
+    /// (<see cref="ShipmentRepository.GetOpenByCustomerForRow"/>), eşik ve karar ise
     /// hepsini tek havuz sayar (<see cref="EvaluateAfterPayment"/>,
     /// <see cref="ApplyDecision"/>).
     /// </summary>
     public Shipment GetOrCreateOpenShipment(string customerId, DbWrite? write = null)
     {
-        var existing = _shipments.GetOpenByCustomer(customerId, write);
+        var existing = _shipments.GetOpenByCustomerForRow(customerId, write);
         if (existing is not null) return existing;
 
         var fresh = new Shipment(

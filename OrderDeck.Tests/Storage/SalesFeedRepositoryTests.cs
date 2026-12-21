@@ -871,7 +871,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
     /// Banka havalesinin geri alınan onayı (sunucu S3d planı Görev 8, Karar 17 f; soru 8 = 2): sunucu kararın değiştirdiği dosyayı
     /// önceki durumuna döndürür, ayna onu akıştan yalnız sürüme bakarak uygular (geçiş kuralı yok, <c>SalesSync:MinClientVersion</c>
     /// artmaz). Kip 1: <c>Held</c> v3 → <c>Pending</c> + <c>HeldAt</c> boş v4 ve <c>RecipientPays</c> v5 → <c>Pending</c> v6
-    /// uygulanır; açık dosya sorgusu (<see cref="ShipmentRepository.GetOpenByCustomer"/>,
+    /// uygulanır; açık dosya sorgusu (<see cref="ShipmentRepository.GetOpenByCustomerForRow"/>,
     /// <see cref="ShipmentRepository.GetAllOpenByCustomer"/>) dönen dosyayı yeniden açık sayar, kapalı (alıcı ödemeli) hâlde saymaz.
     /// Eski sürüm (geri dönüşten önceki karar hâli) <c>Unchanged</c>: aynayı geri sarmaz. Koruma testi: bugünkü kodda geçer.
     /// </summary>
@@ -884,11 +884,11 @@ public sealed class SalesFeedRepositoryTests : IDisposable
         var held = Shipment(customerId, version: 3);
 
         Apply(ShipmentItem(held), options: WithShipments).Status.Should().Be(SalesFeedApplyStatus.Applied, "ön koşul: Held v3");
-        repository.GetOpenByCustomer(customerId)!.Status.Should().Be(ShipmentStatus.Held, "ön koşul");
+        repository.GetOpenByCustomerForRow(customerId)!.Status.Should().Be(ShipmentStatus.Held, "ön koşul");
 
         var restored = held with { Status = ShipmentStatus.Pending, HeldAt = null, Version = 4 };
         Apply(ShipmentItem(restored), options: WithShipments).Status.Should().Be(SalesFeedApplyStatus.Applied);
-        var reopened = repository.GetOpenByCustomer(customerId);
+        var reopened = repository.GetOpenByCustomerForRow(customerId);
         reopened.Should().NotBeNull("dönen dosya açıktır");
         (reopened!.Id, reopened.Status, reopened.HeldAt).Should().Be((held.Id, ShipmentStatus.Pending, (long?)null),
             "Held → Pending: HeldAt boşalır");
@@ -897,7 +897,7 @@ public sealed class SalesFeedRepositoryTests : IDisposable
 
         var recipientPays = restored with { Status = ShipmentStatus.RecipientPays, Version = 5 };
         Apply(ShipmentItem(recipientPays), options: WithShipments).Status.Should().Be(SalesFeedApplyStatus.Applied);
-        repository.GetOpenByCustomer(customerId).Should().BeNull("alıcı ödemeli dosya kapalı sayılır");
+        repository.GetOpenByCustomerForRow(customerId).Should().BeNull("alıcı ödemeli dosya kapalı sayılır");
         repository.CountOpenByCustomer(customerId).Should().Be(0);
 
         Apply(ShipmentItem(recipientPays with { Status = ShipmentStatus.Pending, Version = 6 }), options: WithShipments).Status
