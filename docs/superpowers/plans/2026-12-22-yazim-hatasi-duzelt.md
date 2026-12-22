@@ -60,9 +60,9 @@
 | 8 Geç yazımlar | 4, 10 | 2,5 | 7 | — |
 | 9 İtişte takma ad | 5, 6, 10 | 5 | 1, 5 | `LicensesWpfCustomersSyncController.cs` |
 | 10 Shopper yolları | 5, 10 | 3,5 | 1 | — |
-| 11 Form akışı ve alınışı | 5, 10 | 4 | 1 | — |
+| 11 Form akışı ve alınışı | 5, 10 | 4 | 1, 4 | `UsernameFixForms.cs` |
 | 12 KVKK ve anahtar onarımı | 5, 10 | 2,5 | 1 | — |
-| 13 Kart alanı ve Kaldır | 5, 8, 10 | 2,5 | 1, 4 | yeni denetleyici, `PanelCustomersController.cs` |
+| 13 Kart alanı ve Kaldır | 5, 8, 10 | 2,5 | 1, 4, 7 | yeni denetleyici, `PanelCustomersController.cs` |
 | 14 Kimlik kuralı | 12 | 2 | 1, 13 | `PanelCustomersController.cs` |
 | 15 Aday arama | 7 | 2,5 | 4 | yeni denetleyici |
 | 16 Panel: eski yazım satırı | 8, 9 | 2 | sözleşme (13) | panel |
@@ -73,8 +73,8 @@
 | **Toplam** | | **86** | | |
 
 - **Panel (16–18) sunucuyla paralel gider:** sözleşme bu planda sabittir, ayrı depo ve ağaçtır, `dotnet` kilidini kullanmaz. Son denetim Görev 20'de gerçek sunucuyla.
-- **Sunucuda birbirini beklemeyen kollar:** {1, 2, 3} birlikte başlayabilir; 1'den sonra {5}, {10}, {11}, {12} ayrı dosyalardadır. Aynı ağaçta çalışırlar: dosyalar paralel yazılabilir, derleme ve test tek kilitten sırayla koşar. Tek uygulayıcıda sıra 1 → 20.
-- Aynı dosyaya yazanlar sırayla: 5 → 9; 13 → 14; 4 → 7 → 13 → 15.
+- **Sunucuda birbirini beklemeyen kollar:** {1, 2, 3} birlikte başlayabilir; 1'den sonra {5}, {10}, {12} ayrı dosyalardadır. Aynı ağaçta çalışırlar: dosyalar paralel yazılabilir, derleme ve test tek kilitten sırayla koşar. Tek uygulayıcıda sıra 1 → 20.
+- Aynı dosyaya yazanlar sırayla: 5 → 9; 13 → 14; 4 → 7 → 13 → 15; `UsernameFixForms.cs`'te 4 → 7 → 11.
 
 ---
 
