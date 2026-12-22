@@ -7,7 +7,9 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// <summary><see cref="CustomerMergeCore.ApplyMergeAsync"/> seçenekleri (yazım düzeltme spec 2026-12-22 §7, §10).
 /// Varsayılanlar kimlik birleştirme işinin bugünkü davranışıdır.</summary>
 /// <param name="Exclude">Alan kuralından çıkarılan birimler (<see cref="CustomerSyncFields.Without"/>): kopyadan asıl
-/// kayda damgası daha yeni olsa da yazılmaz; onları çağıran kendisi yazar.</param>
+/// kayda damgası daha yeni olsa da yazılmaz; onları çağıran kendisi yazar. <see cref="CustomerFieldUnits.DisplayName"/>'i
+/// <see cref="CustomerFieldUnits.FullName"/> olmadan çıkarmak, FullName doldurma kipinin takma ad tanımasını da kapatır
+/// (kopyanın görünen adı takma ad sinyali olarak okunmaz).</param>
 /// <param name="SaveCanonicalFirst">Kopya boşaltılıp yönlendirilmeden önce asıl kayıt ayrı bir <c>SaveChanges</c> ile
 /// (çağıranın işleminde) yazılır: kopyanın ChangeSeq'i asıl kaydınkinden büyük olur, her bilgisayar asıl kaydı
 /// kopyanın yönlendirmesinden önce alır (spec §10 adım 5). Kayıt o ana kadar izlenen her değişikliği yazar. Güvence

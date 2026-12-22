@@ -96,10 +96,11 @@ public sealed class UsernameFixSubjectReader(
     /// <list type="bullet">
     ///   <item>Platform harf duyarsız karşılaştırılır (kimlik indeksinin SQL harmanı gibi; projeksiyonda zaten küçük harf).</item>
     ///   <item><c>phones-differ</c>: satır kuralı bağlayıcıdır, kişi kuralı yalnız ret ekler (S3). Telefon
-    ///   <see cref="UsernameFixPhone"/>'un anahtarıyla dolu sayılır: rakamı olmayan değer telefon değildir.</item>
+    ///   <see cref="UsernameFixPhone.IsFilled"/> ile dolu sayılır: rakamı olmayan değer telefon değildir.</item>
     ///   <item><c>alias-exists</c>: T'nin anahtarında (<c>IdentityKeyOf(T.Username)</c>) kaldırılmamış takma ad.</item>
     ///   <item><c>open-payment-request</c>: T ile R aynı grupta değilken T'nin kendi satırının (ve kopyalarının) açık isteği;
-    ///   grubun başka üyesinin isteği sayılmaz.</item>
+    ///   grubun başka üyesinin isteği sayılmaz. R kopyaysa numarası sayılmaz (<see cref="UsernameFixGroupRule.RealGroupOf"/>):
+    ///   bayat numarası T'ninkiyle aynı olsa da aynı grup değildir.</item>
     ///   <item><c>person-key-change-open-request</c>: <see cref="UsernameFixGroupRule.TargetOf"/>'un taşıdığı üyelerden birinin
     ///   bugünkü kişisinde açık istek.</item>
     /// </list>
@@ -122,7 +123,7 @@ public sealed class UsernameFixSubjectReader(
         if (real.CreatedByShopper) reasons.Add(UsernameFixReasons.RealShopperCreated);
         if (PhonesDiffer(s)) reasons.Add(UsernameFixReasons.PhonesDiffer);
         if (await AliasExistsAsync(s, ct)) reasons.Add(UsernameFixReasons.AliasExists);
-        if (!UsernameFixGroupRule.SameGroup(wrong.GroupId, real.GroupId)
+        if (!UsernameFixGroupRule.SameGroup(wrong.GroupId, UsernameFixGroupRule.RealGroupOf(real))
             && await openRequests.RowHasOpenAsync(s.LicenseId, wrong.Id, now, ct))
             reasons.Add(UsernameFixReasons.OpenPaymentRequest);
         if (await MovingPersonHasOpenAsync(s, now, ct)) reasons.Add(UsernameFixReasons.PersonKeyChangeOpenRequest);
@@ -136,7 +137,7 @@ public sealed class UsernameFixSubjectReader(
     /// </summary>
     private static bool PhonesDiffer(UsernameFixSubject s)
     {
-        if (UsernameFixPhone.KeyOf(s.Wrong.Phone) is not null && UsernameFixPhone.KeyOf(s.Real.Phone) is not null
+        if (UsernameFixPhone.IsFilled(s.Wrong.Phone) && UsernameFixPhone.IsFilled(s.Real.Phone)
             && !UsernameFixPhone.Same(s.Wrong.Phone, s.Real.Phone))
             return true;
         var wrongPhones = PhoneKeysOf(s.WrongPerson);
