@@ -293,12 +293,15 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // sırasıyla alır; düzeltme aynı satırları ÖZEL kipte alır. Kilit, yazılacak
         // satırlar okunmadan ÖNCE tutulmalıdır: kilitsiz okuyup kayıttan hemen önce
         // kilitlenen parti, düzeltmenin arada yazdığı satırı bayat okumasına göre
-        // ezerdi (ChangeSeq jeton değil: kayıp güncelleme). Biçim: ilk geçiş bugünkü
-        // gibi kilitsiz koşar ve izleyicide güncellenen asıl kayıtları bulur
-        // (UpdatedCanonicalIds). Küme boşsa (yalnız ekleyen parti) bugünkü yol:
-        // kilit ve işlem yok. Doluysa işlem açılır, küme DefaultTimeout (5 sn)
-        // içinde kilitlenir, izleyici temizlenir ve parti kilit altında taze
-        // okumayla yeniden uygulanır. İkinci geçiş kilitli kümede olmayan bir satırı
+        // ezerdi (ChangeSeq jeton değil: kayıp güncelleme). Biçim: ilk geçiş kilitsiz
+        // koşar; partinin projeksiyon evresi (ApplyProjectionsAsync) izleyicide
+        // güncellenen asıl kayıtları bulur (UpdatedCanonicalIds). Küme boşsa (yalnız
+        // ekleyen parti) aynı geçiş referans evresiyle (ApplyReferencesAsync: taşıma,
+        // yeniden kanıt) tamamlanır, bugünkü yol: kilit ve işlem yok. Doluysa işlem
+        // açılır, küme DefaultTimeout (5 sn) içinde kilitlenir, izleyici temizlenir ve
+        // parti kilit altında taze okumayla bütünüyle yeniden uygulanır; referans
+        // evresi kümeyi değiştirmediği için ilk geçişte koşmaz, kopya ağırlıklı parti
+        // taşımaları iki kez ödemez. İkinci geçiş kilitli kümede olmayan bir satırı
         // güncelliyorsa deneme geri alınır, küme genişler ve döngü bir kez daha
         // dener; bitince 409. Kilit süresinde alınamazsa (SalesCommandRejection)
         // bugünkü çakışma yanıtı, bilgisayar sonraki turda yeniden gönderir.
@@ -320,15 +323,18 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             var cutting = false;
             try
             {
-                outcome = await ApplyBatchAsync(licenseId, items, ids, ct);
+                var pass = await ApplyProjectionsAsync(licenseId, items, ids, ct);
                 if (_lockPolicy.Enabled) locked.UnionWith(UpdatedCanonicalIds());
                 if (locked.Count == 0)
                 {
+                    outcome = await ApplyReferencesAsync(licenseId, pass, ct);
                     cutting = outcome.UnboundLinks.Count > 0;
                     await SaveBatchAsync(outcome, ct);
                     break;
                 }
 
+                // Kümeyi bulan geçişin referans evresi koşmaz (ApplyReferencesAsync: kümeyi değiştirmez, izleyici aşağıda
+                // temizlenir); kilit altındaki geçiş partiyi bütünüyle uygular.
                 await using var transaction = _db.Database.IsRelational()
                     ? await _db.Database.BeginTransactionAsync(ct)
                     : null;
@@ -545,9 +551,20 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// <summary>
     /// Partiyi izleyiciye uygular (SaveChanges ÇAĞIRMAZ). Her çağrı satırları
     /// veritabanından TAZE okur; çakışmadan sonraki yeniden deneme bu yüzden
-    /// izleyici temizlendikten sonra aynen yeniden çağrılabilir.
+    /// izleyici temizlendikten sonra aynen yeniden çağrılabilir. İki evre:
+    /// projeksiyon (<see cref="ApplyProjectionsAsync"/>) ve referans
+    /// (<see cref="ApplyReferencesAsync"/>).
     /// </summary>
     private async Task<BatchOutcome> ApplyBatchAsync(
+        Guid licenseId, List<SyncItem> items, List<Guid> ids, CancellationToken ct)
+        => await ApplyReferencesAsync(licenseId, await ApplyProjectionsAsync(licenseId, items, ids, ct), ct);
+
+    /// <summary>
+    /// Partinin projeksiyon evresi: projeksiyon satırlarını okur ve izleyicide yazar (yeni asıl kayıt, kopya, devralma,
+    /// birim kuralları). Referans evresinin (<see cref="ApplyReferencesAsync"/>) girdilerini döner; projeksiyon satırına
+    /// yalnız bu evre yazar, güncellenen asıl kayıtlar kümesi (<see cref="UpdatedCanonicalIds"/>) bu evreden sonra kesindir.
+    /// </summary>
+    private async Task<ProjectionPass> ApplyProjectionsAsync(
         Guid licenseId, List<SyncItem> items, List<Guid> ids, CancellationToken ct)
     {
         // IgnoreQueryFilters ŞART: kopyalar varsayılan sorgulardan gizli (A5b).
@@ -797,18 +814,43 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             synced++;
         }
 
+        return new ProjectionPass(
+            synced, redirects, untrustedAliasPushes, newAliases.Concat(takenOver).ToList(), reprove.Values,
+            takenOver.Select(t => t.From).ToList());
+    }
+
+    /// <summary>
+    /// Projeksiyon evresinin sonucu (<see cref="ApplyProjectionsAsync"/>) ve referans evresinin girdileri.
+    /// </summary>
+    /// <param name="Repoints">Referansları taşınacak çiftler, sırayla: yeni kopyalar (kopya → asıl kayıt), sonra devralınan
+    /// geçici satırlar (S → W).</param>
+    /// <param name="Reprove">Bağlı bağlantıları birleştirmeden sonra yeniden kanıt isteyen asıl kayıtlar.</param>
+    /// <param name="TakenOverFrom">Devralınan geçici satırlar (S).</param>
+    private sealed record ProjectionPass(
+        int Synced, List<SyncRedirect> Redirects, int UntrustedAliasPushes, List<(Guid From, Guid To)> Repoints,
+        IReadOnlyCollection<WpfCustomerProjection> Reprove, List<Guid> TakenOverFrom);
+
+    /// <summary>
+    /// Partinin referans evresi (SaveChanges ÇAĞIRMAZ): referansları asıl kayda taşır ve bağlantıları yeniden kanıtlatır.
+    /// Yalnız siparişlere, kargo dosyalarına, bağlantılara, bakiyeye, IBAN bağına, eşleşmeye, ödemeye ve WhatsApp sohbetine
+    /// yazar; projeksiyon satırına dokunmaz, güncellenen asıl kayıtlar kümesini değiştirmez. Bu yüzden kilitli yolun kümeyi
+    /// bulan ilk geçişi bu evreyi koşmaz: her yeni kopyanın taşıması yaklaşık on sorgudur, kilit altındaki geçişte bir kez
+    /// ödenir.
+    /// </summary>
+    private async Task<BatchOutcome> ApplyReferencesAsync(Guid licenseId, ProjectionPass pass, CancellationToken ct)
+    {
         // Kopya bu bilgisayardan daha önce sipariş/kargo göndermiş olabilir:
         // onlar eski Id'yi taşıyor. Devralınan geçici satıra bağlı her şey de
         // (Shopper bağlantısı, eski ingest'le o Id'ye düşmüş siparişler…) yeni
         // asıl kayda. Aynı kayıt işleminde.
-        foreach (var (from, to) in newAliases.Concat(takenOver))
+        foreach (var (from, to) in pass.Repoints)
             await _merger.RepointReferencesAsync(licenseId, from, to, ct);
 
         var unboundLinks = new List<UnboundLink>();
-        var linksUnbound = await ReproveLinksAsync(
-            licenseId, reprove.Values, takenOver.Select(t => t.From).ToList(), unboundLinks, ct);
+        var linksUnbound = await ReproveLinksAsync(licenseId, pass.Reprove, pass.TakenOverFrom, unboundLinks, ct);
 
-        return new BatchOutcome(synced, redirects, linksUnbound, takenOver.Count, untrustedAliasPushes, unboundLinks);
+        return new BatchOutcome(
+            pass.Synced, pass.Redirects, linksUnbound, pass.TakenOverFrom.Count, pass.UntrustedAliasPushes, unboundLinks);
     }
 
     /// <summary>

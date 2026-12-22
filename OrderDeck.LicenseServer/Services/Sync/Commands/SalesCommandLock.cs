@@ -138,7 +138,10 @@ public static class SalesCommandLock
     /// (<see cref="AcquireAsync"/> gibi).
     /// </summary>
     /// <param name="lockMode">Yalnız <see cref="ExclusiveMode"/> ya da <see cref="SharedMode"/>.</param>
-    /// <exception cref="SalesCommandRejection">Küme <paramref name="timeout"/> içinde alınamadı: 409 <c>stale</c>.</exception>
+    /// <exception cref="SalesCommandRejection">Küme <paramref name="timeout"/> içinde alınamadı (zaman aşımı, iptal ya da
+    /// kilitlenme kurbanı: -1, -2, -3): 409 <c>stale</c>.</exception>
+    /// <exception cref="InvalidOperationException">Açık işlem yok ya da <c>sp_getapplock</c> çağrı hatası (-999):
+    /// <see cref="AcquireAsync"/> gibi programlama hatasıdır, ret değildir.</exception>
     public static async Task AcquireCustomersAsync(
         LicenseDbContext db, Guid licenseId, IReadOnlyCollection<Guid> customerIds, TimeSpan timeout, CancellationToken ct,
         string lockMode)
