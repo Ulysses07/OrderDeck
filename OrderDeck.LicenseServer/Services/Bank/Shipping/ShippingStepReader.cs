@@ -37,8 +37,11 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// (<see cref="ShippingOrderFilter.Classify"/>, beklenen küme adımın müşteri satırı) devredilmemiş yayında (karar saklanır).
 /// <c>selectable</c>: <see cref="PaymentShipmentStepRules.IsSelective"/>. <c>allowedDecisions</c>: karar bekleyen hâlde
 /// <see cref="PaymentShipmentStepRules.AllowedDecisions"/> (boş olmayan seçimle; boş seçimin tek kararını kart uygular), <c>Waiting</c>
-/// ve <c>Reverting</c>'te boş (<c>decide</c> 409 <c>stale</c>). <c>pool</c>: koşucunun eşik kuralının havuzu, müşteri satırının
-/// (asıl kaydın) açık dosyalarının tutarı, adımın açık dosyası dahil; kilitsiz. <c>debt</c>: seçimin okuma anındaki güncel borcu (Karar
+/// ve <c>Reverting</c>'te boş (<c>decide</c> 409 <c>stale</c>). <c>pool</c>: gösterilen havuz, istemcinin kapsamıyla
+/// (<see cref="PersonThresholdPool.ShowsPersonAsync"/>; birleşik müşteri spec'i 2026-12-21 §7.1): kişi kapsamında (anahtar açık,
+/// masaüstü 0.9.16+) eşik sorusunun kişi havuzu (<see cref="PersonThresholdPool.SumAsync"/>: satırın ve kişinin eylem üyelerinin açık
+/// dosyaları), satır kapsamında (eski ya da sürümsüz istemci, panel, kapalı anahtar) müşteri satırının (asıl kaydın) açık dosyalarının
+/// tutarı; ikisinde de adımın açık dosyası dahil, kilitsiz. <c>debt</c>: seçimin okuma anındaki güncel borcu (Karar
 /// 5'in hesabı): onayda seçilen kayıtlar (ödemenin en yeni <c>Confirmed</c> olayı; Karar 1) adımın kişisinin okumasında birimlerine
 /// <see cref="ShortageTracker"/>'ın kuralıyla bağlanır (<see cref="ShortageTracker.UnitMapAsync"/>, <see cref="ShortageTracker.UnitsOf"/>):
 /// okumadaki kayıt kendi birimiyle; okumada olmayan kayıt (aynı kapsamın daha yeni isteği onu "en yeni"den düşürdü, kayıt vazgeçildi)
@@ -51,7 +54,8 @@ namespace OrderDeck.LicenseServer.Services.Bank.Shipping;
 /// <c>session:</c> olmayan birimde (<c>cumulative</c>/<c>legacy</c>) ve kalanı bilinmeyen birimde boş: borç bilinmiyor. Görev 9'un
 /// <c>BoundNeedsDecision(RecipientPays)</c>'i doğumdaki <c>RecipientPays</c>'in kuralıyla aynıdır.</para>
 /// </summary>
-public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver customerIds, PaymentExpectationReader expectations)
+public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver customerIds, PaymentExpectationReader expectations,
+    PersonThresholdPool thresholdPool)
 {
     /// <summary>Listenin tek durumu (<c>?state=pending</c>).</summary>
     public const string PendingState = "pending";
@@ -63,7 +67,9 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
     /// <param name="licenseId">Banka lisansı.</param>
     /// <param name="now">Okuma anı: beklenti okumasının etkin hâli ve süresi buna göre.</param>
     /// <param name="ct">İptal.</param>
-    public async Task<ShippingStepListDto> ListAsync(Guid licenseId, DateTimeOffset now, CancellationToken ct)
+    /// <param name="userAgent">İstemcinin <c>User-Agent</c>'ı: <c>pool</c>'un kapsamı (<see cref="PersonThresholdPool.ShowsPersonAsync"/>);
+    /// null ya da boş: satır kapsamı.</param>
+    public async Task<ShippingStepListDto> ListAsync(Guid licenseId, DateTimeOffset now, CancellationToken ct, string? userAgent = null)
     {
         var steps = await db.PaymentShipmentSteps.AsNoTracking()
             .Where(s => s.LicenseId == licenseId)
@@ -99,6 +105,7 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
         var customers = await CustomersAsync(licenseId, steps.Select(s => canonical[s.CustomerKey]), ct);
 
         var pools = new Dictionary<string, IReadOnlyList<Shipment>>(StringComparer.Ordinal);
+        var personal = new Dictionary<string, bool>(StringComparer.Ordinal);
         var selections = new Dictionary<Guid, IReadOnlyList<Guid>>();
         var persons = new Dictionary<string, PersonUnits>(StringComparer.Ordinal);
         var items = new List<ShippingStepItemDto>(steps.Count);
@@ -110,7 +117,12 @@ public sealed class ShippingStepReader(LicenseDbContext db, CustomerIdResolver c
             var stepRows = rows[step.Id].ToList();
 
             if (!pools.TryGetValue(customer, out var open)) pools[customer] = open = await OpenFilesAsync(licenseId, customer, ct);
-            var pool = (file is not null && IsOpen(file) ? open.Append(file) : open).DistinctBy(s => s.Id).Sum(s => s.CumulativeAmount);
+            if (!personal.TryGetValue(customer, out var person))
+                personal[customer] = person = await thresholdPool.ShowsPersonAsync(licenseId, customer, userAgent, ct);
+            var rowFiles = file is not null && IsOpen(file) ? open.Append(file) : open;
+            var pool = person
+                ? await thresholdPool.SumAsync(licenseId, customer, rowFiles, ct)
+                : rowFiles.DistinctBy(s => s.Id).Sum(s => s.CumulativeAmount);
             var debt = selectable ? null : await DebtAsync(licenseId, step.PaymentId, customer, now, selections, persons, ct);
             var expected = new HashSet<string>(StringComparer.Ordinal) { KeyOf(customer) };
             var live = stepRows.Any(id => orders.TryGetValue(id, out var o)

@@ -48,8 +48,10 @@ public sealed record ShippingStepListDto(IReadOnlyList<ShippingStepItemDto> Item
 /// tahsisi düşülmüş; 500 + 80'e 500 ⇒ 80). Seçimli nedende, boş seçimde, GUID'siz yerel müşteride (kişi yok), hiçbir birime
 /// bağlanamayan seçili kayıtta (okunmayan birim), <c>session:</c> olmayan birimde (<c>cumulative</c>/<c>legacy</c>) ve kalanı
 /// bilinmeyen birimde boş: borç bilinmiyor (kural <c>ShippingStepReader</c> özetinin "Kartın girdileri"nde).</param>
-/// <param name="Pool">Müşteri satırının havuzu (koşucunun eşik kuralının girdisi): açık (<c>Pending</c>/<c>Held</c>) dosyalarının
-/// tutarı, adımın açık dosyası dahil.</param>
+/// <param name="Pool">Gösterilen havuz: açık (<c>Pending</c>/<c>Held</c>) dosyaların tutarı, adımın açık dosyası dahil. Kişi
+/// kapsamındaki istemcide (anahtar açık, masaüstü 0.9.16+) koşucunun eşik kuralının girdisidir: müşteri satırının ve kişinin eylem
+/// üyelerinin açık dosyaları (birleşik müşteri spec'i 2026-12-21 §7.1, <c>PersonThresholdPool</c>). Satır kapsamında (eski ya da
+/// sürümsüz istemci, panel, kapalı anahtar) yalnız müşteri satırının açık dosyaları; eşik orada da kişi havuzundan sorulur.</param>
 /// <param name="StateChangedAt">Hâlin son değiştiği an (sıra anahtarı).</param>
 public sealed record ShippingStepItemDto(
     Guid Id,
@@ -190,7 +192,9 @@ public sealed record ShippingOrderTokenDto(Guid? Id, int? Version);
 /// varsa karar bağla birlikte kalanın dosyasına iner, alan false.</param>
 /// <param name="ShipmentId">Kararın uygulandığı (ya da kargolanmış bulunan) dosya; saklanan kararda ve boş seçimde boş.</param>
 /// <param name="ShipmentVersion">O dosyanın karardan sonraki sürümü.</param>
-/// <param name="Pool">Müşteri satırının havuzu: açık (<c>Pending</c>/<c>Held</c>) dosyalarının karardan sonraki tutarı.</param>
+/// <param name="Pool">Gösterilen havuzun karardan sonraki tutarı, listenin <see cref="ShippingStepItemDto.Pool"/>'uyla aynı kapsamla:
+/// kişi kapsamındaki istemcide kişinin (satırın ve eylem üyelerinin) açık (<c>Pending</c>/<c>Held</c>) dosyaları, satır kapsamında
+/// müşteri satırının açık dosyaları. Karar yalnız satıra uygulanır.</param>
 /// <param name="CustomerKey">Adımın müşteri satırı (asıl kaydı, adım anahtarı biçiminde).</param>
 /// <param name="Decision">Uygulanan (ya da saklanan) karar, kebab; dosya kargolanmışsa boş (masaüstü bayrağı kurmaz).</param>
 /// <param name="Difference">Kart kararının ham farkı (ödeme − seçilen kümenin borcu: ürün toplamı + istenecek ücret); seçimsiz

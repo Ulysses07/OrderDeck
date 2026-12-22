@@ -26,8 +26,11 @@ public sealed record ShippingOrderToken(Guid Id, int Version);
 /// <param name="ShipmentVersion">Seçimsiz nedende adımın dosyası varsa zorunlu; seçimli nedende okunmaz.</param>
 /// <param name="RequestId">İstek kimliği (boş olamaz).</param>
 /// <param name="Orders">Seçimli nedende zorunlu (boş liste geçerli), seçimsiz nedende boş olmalı (yok).</param>
+/// <param name="UserAgent">İstemcinin <c>User-Agent</c>'ı: yalnız yanıtın <c>Pool</c>'unun kapsamı
+/// (<see cref="PersonThresholdPool.ShowsPersonAsync"/>); kararı değiştirmez. Null: satır kapsamı.</param>
 public sealed record ShippingDecideInput(
-    PaymentShipmentStepDecision Decision, int StepVersion, int? ShipmentVersion, Guid RequestId, IReadOnlyList<ShippingOrderToken>? Orders);
+    PaymentShipmentStepDecision Decision, int StepVersion, int? ShipmentVersion, Guid RequestId, IReadOnlyList<ShippingOrderToken>? Orders,
+    string? UserAgent = null);
 
 /// <summary>Kararın sonucunun türü (<see cref="ShippingStepDecisionService.DecideAsync"/>): uç onu HTTP yanıtına çevirir.</summary>
 public enum ShippingDecideKind
@@ -384,8 +387,13 @@ public sealed class ShippingStepDecisionService(
         step.Version++;
 
         var wire = PaymentShipmentStepRules.Wire(input.Decision);
+        // Gösterilen havuz (listenin pool'uyla tek kural): kişi kapsamındaki istemcide eşik sorusunun kişi havuzu, karardan sonra;
+        // satır kapsamında bugünkü satır havuzu. Karar yine yalnız satırdadır.
+        var pool = await thresholdPool.ShowsPersonAsync(licenseId, customer, input.UserAgent, ct)
+            ? await thresholdPool.SumAsync(licenseId, customer, write.File is null ? write.Open : write.Open.Append(write.File), ct)
+            : PoolOf(write.Open, write.File);
         var response = new DecidedResponse(Lower(step.State), step.Reason is { } reason ? Lower(reason) : null, step.Version,
-            write.Stored, write.Shipped, write.File?.Id, write.File?.Version, PoolOf(write.Open, write.File),
+            write.Stored, write.Shipped, write.File?.Id, write.File?.Version, pool,
             write.Shipped ? null : wire, amounts.Difference, shippedPool);
         var flagBefore = input.Decision == PaymentShipmentStepDecision.RecipientPays && !write.Shipped
             ? shipping.RecipientPays
