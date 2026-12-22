@@ -153,26 +153,7 @@ public sealed class ShopperMeController : ControllerBase
         // zaten false'tur, "değişmedi" denip geçilirse RET hiç üretilmez.
         if (req.SmsConsent is false)
         {
-            var revokedAt = DateTimeOffset.UtcNow;
-            if (shopper.SmsConsent)
-            {
-                shopper.SmsConsent = false;
-                shopper.SmsConsentRevokedAt = revokedAt;
-            }
-
-            var linkedLicenseIds = await _db.ShopperBroadcasterLinks
-                .Where(l => l.ShopperId == shopper.Id && l.LeftAt == null)
-                .Select(l => l.LicenseId)
-                .ToListAsync(ct);
-
-            foreach (var licenseId in linkedLicenseIds)
-            {
-                await _iys.RecordAsync(
-                    licenseId, shopper.Phone, consented: false, occurredAt: revokedAt,
-                    sourceTable: "Shopper", sourceId: shopper.Id,
-                    ip: HttpContext.Connection.RemoteIpAddress?.ToString(),
-                    userAgent: Request.Headers.UserAgent.ToString(), ct: ct);
-            }
+            await RevokeSmsConsentAsync(shopper, DateTimeOffset.UtcNow, ct);
         }
         else if (req.SmsConsent is true && !shopper.SmsConsent)
         {
@@ -261,6 +242,14 @@ public sealed class ShopperMeController : ControllerBase
         shopper.DeletedAt = now;
         shopper.UpdatedAt = now;
 
+        // Hesabı silen kişi ticari SMS almamalı. Toplu SMS kitlesi markanın İYS
+        // onaylarından çözülüyor; DeletedAt/LeftAt orada görünmez ve purge
+        // telefonu boşalttıktan sonra hiçbir eleme kalmaz. Bu yüzden silme,
+        // profilden izin kapatmayla aynı yoldan bağlı TÜM markalara RET yazar.
+        // Bağlantılar aşağıda kapatılmadan ÖNCE: RET hedefleri aktif bağlardan
+        // çözülüyor.
+        await RevokeSmsConsentAsync(shopper, now, ct);
+
         // Silme talebini kuyruğa al. Kişisel veri burada SİLİNMİYOR — hesap
         // erişime kapanıyor, veriyi admin panelinden bir insan siliyor
         // (ShopperPurgeService). Talebin kaydı KVKK kanıtı: ne zaman geldi,
@@ -317,6 +306,35 @@ public sealed class ShopperMeController : ControllerBase
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
+
+    /// <summary>
+    /// SMS iznini geri çeker: kutuyu kapatır ve aktif bağlı TÜM markalara İYS
+    /// RET yazar (gerekçe PatchMe'deki §5.2 notunda). SaveChanges çağırmaz;
+    /// RET satırları çağıranın kaydıyla birlikte yazılır.
+    /// </summary>
+    private async Task RevokeSmsConsentAsync(
+        Domain.Shopper shopper, DateTimeOffset revokedAt, CancellationToken ct)
+    {
+        if (shopper.SmsConsent)
+        {
+            shopper.SmsConsent = false;
+            shopper.SmsConsentRevokedAt = revokedAt;
+        }
+
+        var linkedLicenseIds = await _db.ShopperBroadcasterLinks
+            .Where(l => l.ShopperId == shopper.Id && l.LeftAt == null)
+            .Select(l => l.LicenseId)
+            .ToListAsync(ct);
+
+        foreach (var licenseId in linkedLicenseIds)
+        {
+            await _iys.RecordAsync(
+                licenseId, shopper.Phone, consented: false, occurredAt: revokedAt,
+                sourceTable: "Shopper", sourceId: shopper.Id,
+                ip: HttpContext.Connection.RemoteIpAddress?.ToString(),
+                userAgent: Request.Headers.UserAgent.ToString(), ct: ct);
+        }
+    }
 
     private static bool IsValidTckn(string tc)
     {

@@ -16,12 +16,17 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
     private readonly ApiFactory _factory;
     public SmsCampaignTests(ApiFactory factory) => _factory = factory;
 
-    // consenting = SMS izinli + bağlı + telefonlu shopper (alıcı);
-    // nonConsenting = bağlı ama SmsConsent=false shopper (elenmeli);
+    // consenting = SMS izinli + bağlı + telefonlu shopper, markada İYS onaylı (alıcı);
+    // nonConsenting = bağlı ama SmsConsent=false ve İYS kaydı olmayan shopper (elenmeli);
+    // iysOnly = shopper'ı OLMAYAN ama markada İYS onaylı kişi (kayıt formu /
+    // İYS aynası) — kitle İYS'den çözüldüğü için alıcıdır;
+    // notSendable = gönderilemez İYS satırları (RET, doğrulanmamış, İYS RET,
+    // başka marka) — hiçbiri alıcı değildir;
     // verifiedAccount = lisansın doğrulanmış NetgsmAccount'u var mı (kampanya
     // kapısı — kredi sistemi emekli, kapı artık kurulum durumu).
     private async Task<(HttpClient client, Guid licenseId)> SetupAsync(
-        int consenting = 0, int nonConsenting = 0, bool verifiedAccount = true)
+        int consenting = 0, int nonConsenting = 0, bool verifiedAccount = true,
+        int iysOnly = 0, bool notSendable = false)
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         Guid licenseId;
@@ -90,17 +95,23 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
             // izinli shopper'ın doğrulanmış kaydı da kurulmalı. BrandCode
             // yukarıda bu lisans için üretilen marka — kapı artık kampanyanın
             // lisansından markayı çözüyor.
+            AddIys(shopper.Phone, IysConsentStatus.Onay, IysConsentStatus.Onay);
+        }
+
+        void AddIys(string phone, IysConsentStatus status, IysConsentStatus? verified,
+            string? brand = null)
+        {
             var now = DateTimeOffset.UtcNow;
             db.IysConsents.Add(new IysConsent
             {
                 Id = Guid.NewGuid(),
-                BrandCode = brandCode,
+                BrandCode = brand ?? brandCode,
                 ChannelType = "MESAJ",
                 RecipientType = "BIREYSEL",
-                Recipient = shopper.Phone,
-                Status = IysConsentStatus.Onay,
-                LastVerifiedStatus = IysConsentStatus.Onay,
-                LastVerifiedAt = now,
+                Recipient = phone,
+                Status = status,
+                LastVerifiedStatus = verified,
+                LastVerifiedAt = verified is null ? null : now,
                 PushState = IysPushState.Confirmed,
                 ConsentDate = now,
                 LastLocalEventAt = now,
@@ -109,8 +120,20 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
             });
         }
 
+        string NewPhone() => "+90500" + Random.Shared.Next(1_000_000, 9_999_999);
+
         for (var i = 0; i < consenting; i++) AddShopperLink(true);
         for (var i = 0; i < nonConsenting; i++) AddShopperLink(false);
+        for (var i = 0; i < iysOnly; i++)
+            AddIys(NewPhone(), IysConsentStatus.Onay, IysConsentStatus.Onay);
+        if (notSendable)
+        {
+            AddIys(NewPhone(), IysConsentStatus.Ret, IysConsentStatus.Ret);   // kişi geri çekti
+            AddIys(NewPhone(), IysConsentStatus.Onay, null);                  // İYS henüz doğrulamadı
+            AddIys(NewPhone(), IysConsentStatus.Onay, IysConsentStatus.Ret);  // İYS RET diyor
+            AddIys(NewPhone(), IysConsentStatus.Onay, IysConsentStatus.Onay,
+                brand: brandCode + "9");                                     // başka marka
+        }
 
         await db.SaveChangesAsync();
         return (client, licenseId);
@@ -126,17 +149,20 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
         DateTimeOffset CreatedAt, DateTimeOffset? CompletedAt);
 
     [Fact]
-    public async Task Preview_counts_only_consenting_linked_shoppers()
+    public async Task Preview_counts_sendable_iys_consents_of_brand()
     {
-        var (client, licenseId) = await SetupAsync(consenting: 3, nonConsenting: 6);
+        var (client, licenseId) = await SetupAsync(
+            consenting: 3, nonConsenting: 6, iysOnly: 2, notSendable: true);
 
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = "Merhaba" });
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
-        body!.RecipientCount.Should().Be(3);          // sadece izinli + bağlı shopper
+        // 3 uygulama müşterisi + 2 yalnız İYS'de onaylı kişi; izinsiz shopper,
+        // RET, doğrulanmamış, İYS RET ve başka marka sayılmaz.
+        body!.RecipientCount.Should().Be(5);
         body.SegmentsPerMessage.Should().Be(1);
-        body.TotalCredits.Should().Be(3);
+        body.TotalCredits.Should().Be(5);
         // Kredi emekli: alan eski WPF istemcisi için JSON'da sabit 0 yaşar.
         body.CreditsRemaining.Should().Be(0);
         // Sufficient artık "kurulum hazır mı": doğrulanmış NetgsmAccount var.
@@ -154,7 +180,7 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
             $"/api/v1/licenses/{licenseId}/sms-campaigns/preview", new { messageBody = "Merhaba" });
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await resp.Content.ReadFromJsonAsync<PreviewResponse>();
-        body!.RecipientCount.Should().Be(3);
+        body!.RecipientCount.Should().Be(0, "kitle markadan çözülür; doğrulanmış hesap yoksa marka da yok");
         body.Sufficient.Should().BeFalse("doğrulanmış NetgsmAccount yok — kapı Preview'dan da görünmeli");
         body.CreditsRemaining.Should().Be(0);
     }
@@ -177,7 +203,8 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
     {
         // Sözleşme 17: kampanya + alıcı satırları kredi servisi OLMADAN tek
         // SaveChanges ile yazılır, gönderim job'ı sonra kuyruğa atılır.
-        var (client, licenseId) = await SetupAsync(consenting: 5, nonConsenting: 2);
+        var (client, licenseId) = await SetupAsync(
+            consenting: 3, nonConsenting: 2, iysOnly: 2, notSendable: true);
 
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = "Kampanya" });
@@ -188,9 +215,20 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
 
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-        // Alıcı snapshot'ı
-        (await db.SmsCampaignRecipients.CountAsync(r => r.CampaignId == body.CampaignId))
-            .Should().Be(5);
+        // Alıcı snapshot'ı: markadaki gönderilebilir İYS onaylarının tamamı,
+        // shopper'ı olmayanlar dahil.
+        var phones = await db.SmsCampaignRecipients
+            .Where(r => r.CampaignId == body.CampaignId)
+            .Select(r => r.Phone)
+            .ToListAsync();
+        phones.Should().HaveCount(5).And.OnlyHaveUniqueItems();
+        var brand = await db.NetgsmAccounts
+            .Where(a => a.LicenseId == licenseId).Select(a => a.BrandCode).SingleAsync();
+        var sendable = await db.IysConsents
+            .Where(c => c.BrandCode == brand && phones.Contains(c.Recipient))
+            .ToListAsync();
+        sendable.Should().HaveCount(5).And.OnlyContain(c =>
+            c.Status == IysConsentStatus.Onay && c.LastVerifiedStatus == IysConsentStatus.Onay);
         var campaign = await db.SmsCampaigns.FirstAsync(c => c.Id == body.CampaignId);
         campaign.Status.Should().Be("pending");
 
@@ -227,10 +265,13 @@ public class SmsCampaignTests : IClassFixture<ApiFactory>
     [Fact]
     public async Task Create_no_recipients_returns_409()
     {
-        var (client, licenseId) = await SetupAsync(nonConsenting: 8);
+        // Yalnız gönderilemez İYS satırları ve izinsiz shopper'lar: alıcı yok.
+        var (client, licenseId) = await SetupAsync(nonConsenting: 8, notSendable: true);
         var resp = await client.PostAsJsonAsync(
             $"/api/v1/licenses/{licenseId}/sms-campaigns", new { messageBody = "Selam" });
         resp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var problem = await resp.Content.ReadFromJsonAsync<ProblemBody>();
+        problem!.Title.Should().Be("no-recipients");
     }
 
     [Fact]
