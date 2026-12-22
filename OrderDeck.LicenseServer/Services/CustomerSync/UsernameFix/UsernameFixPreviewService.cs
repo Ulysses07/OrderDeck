@@ -33,13 +33,6 @@ public sealed class UsernameFixPreviewService(
     TcknProtector tckn,
     IOptionsMonitor<CustomerPersonScopeOptions> personOptions)
 {
-    /// <summary>Uygulamanın alan kuralından çıkardığı birimler (spec §7): damga kuralına yalnız izinler ve alıcı öder
-    /// kalır; çıkarılanları uç kendisi yazar.</summary>
-    private const CustomerFieldUnits WrittenByFix =
-        CustomerFieldUnits.DisplayName | CustomerFieldUnits.FullName | CustomerFieldUnits.GroupId | CustomerFieldUnits.Address
-        | CustomerFieldUnits.Phone | CustomerFieldUnits.Email | CustomerFieldUnits.Tckn | CustomerFieldUnits.Blacklist
-        | CustomerFieldUnits.Notes;
-
     /// <summary>T → R önizlemesi.</summary>
     /// <param name="s">Özne (<see cref="UsernameFixSubjectReader.ReadAsync"/>, kilitsiz).</param>
     /// <param name="now">Soru anı: açık ödeme isteği buna göre (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>).</param>
@@ -108,6 +101,17 @@ public sealed class UsernameFixPreviewService(
     {
         var copies = await new CustomerIdResolver(db).CopiesOfAsync(licenseId, [rowId], ct);
         return [rowId, .. copies.Where(c => c != otherId)];
+    }
+
+    /// <summary>Verilen üyelerin ya da kopyalarının siparişi var mı (kartın siparişsiz dalının ölçütü, kişinin sipariş
+    /// anahtarları üzerinden). Üye yoksa false.</summary>
+    private async Task<bool> AnyOrdersAsync(Guid licenseId, IEnumerable<Guid> members, CancellationToken ct)
+    {
+        var ids = members.Distinct().ToList();
+        if (ids.Count == 0) return false;
+        var copies = await new CustomerIdResolver(db).CopiesOfAsync(licenseId, ids, ct);
+        var hexes = ids.Concat(copies).Select(N).Distinct().ToList();
+        return await db.Orders.AsNoTracking().AnyAsync(o => o.LicenseId == licenseId && hexes.Contains(o.CustomerId), ct);
     }
 
     private async Task<SideCounts> CountsAsync(Guid licenseId, IReadOnlyList<Guid> rows, CancellationToken ct)
@@ -231,8 +235,9 @@ public sealed class UsernameFixPreviewService(
 
     /// <summary>
     /// Seçimsiz sonuçlar, yalnız iki taraf farklıyken (spec §7): izinler ve alıcı öder birleştirme çekirdeğinin damga
-    /// kuralıyla (<see cref="CustomerFieldMerge.Apply"/>, çekirdeğin kaynak süzgeçleri dahil) R'nin bir kopyası üzerinde
-    /// hesaplanır; kara liste iki tarafın VEYA'sıdır.
+    /// kuralıyla (<see cref="CustomerFieldMerge.Apply"/>, çekirdeğin kaynak süzgeçleri dahil, uygulamanın çıkardığı birimler
+    /// <see cref="UsernameFixFieldRules.ExcludedUnits"/> dışarıda) R'nin bir kopyası üzerinde hesaplanır; kara liste iki
+    /// tarafın VEYA'sıdır.
     /// </summary>
     private static IReadOnlyList<UsernameFixAutomaticDto> AutomaticOf(WpfCustomerProjection wrong, WpfCustomerProjection real)
     {
@@ -249,7 +254,7 @@ public sealed class UsernameFixPreviewService(
         var fields = CustomerSyncFields.From(wrong);
         if (wrong.CreatedByShopper) fields = fields.StampedOnly();
         if (wrong.PurgedAt is not null) fields = fields.WithoutScrubbedUnits();
-        CustomerFieldMerge.Apply(after, fields.Without(WrittenByFix));
+        CustomerFieldMerge.Apply(after, fields.Without(UsernameFixFieldRules.ExcludedUnits));
 
         var results = new List<UsernameFixAutomaticDto>();
         void Add(string unit, bool wrongValue, bool realValue, bool result)
@@ -294,7 +299,9 @@ public sealed class UsernameFixPreviewService(
                 ? await MembersOfAsync(wrong.GroupId!)
                 : [MemberOf(wrong, wrong.Phone)];
         if (before.All(m => m.Id != wrong.Id)) before = [.. before, MemberOf(wrong, wrong.Phone)];
-        var (beforeName, beforeHandle) = TitleOf(before, id => known.GetValueOrDefault(id), wrong, wrongCounts.Latest);
+        var beforeHasOrders = before.Count > 1 && await AnyOrdersAsync(s.LicenseId, before.Select(m => m.Id), ct);
+        var (beforeName, beforeHandle) =
+            TitleOf(before, id => known.GetValueOrDefault(id), wrong, wrongCounts.Latest, beforeHasOrders);
 
         var preselected = RealAfter(wrong, real, conflicts, UsernameFixFieldRules.WrongChoice);
         var unselected = RealAfter(wrong, real, conflicts, UsernameFixFieldRules.RealChoice);
@@ -309,8 +316,14 @@ public sealed class UsernameFixPreviewService(
         // Tek hesapta: T'nin taşınan siparişleri en yenidir ama tanıtıcıyı belirlemez, R'nin projeksiyonu okunur; R'nin hiç
         // siparişi yoksa kart projeksiyondan kurulur; yoksa R'nin en son siparişinden.
         var latest = wrongCounts.Orders > 0 || realCounts.Orders == 0 ? null : realCounts.Latest;
-        var (name, handle) = TitleOf(after, id => id == real.Id ? preselected : known.GetValueOrDefault(id), preselected, latest);
-        var (otherName, _) = TitleOf(after, id => id == real.Id ? unselected : known.GetValueOrDefault(id), unselected, latest);
+        // Gruplu kişinin siparişleri: T'ninkiler R'ye taşınır, R'ninkiler sayıldı; kalan üyelere (ve kopyalarına) yalnız
+        // ikisi de siparişsizse bakılır.
+        var afterHasOrders = after.Count > 1 && (wrongCounts.Orders > 0 || realCounts.Orders > 0
+            || await AnyOrdersAsync(s.LicenseId, after.Where(m => m.Id != real.Id).Select(m => m.Id), ct));
+        var (name, handle) = TitleOf(
+            after, id => id == real.Id ? preselected : known.GetValueOrDefault(id), preselected, latest, afterHasOrders);
+        var (otherName, _) = TitleOf(
+            after, id => id == real.Id ? unselected : known.GetValueOrDefault(id), unselected, latest, afterHasOrders);
         if (!string.Equals(name, otherName, StringComparison.Ordinal)) name = null;
 
         var titleChanges = name is null
@@ -322,10 +335,13 @@ public sealed class UsernameFixPreviewService(
     /// <summary>
     /// Kartın başlığı (<c>PanelCustomersController.Get</c>'in kuralı): kişi birden çok üyeliyse kişinin adı ve temsil satırının
     /// tanıtıcısı; tek hesapta <paramref name="latestOrder"/> verilmişse onun adı ve tanıtıcısı, değilse satırın projeksiyonu.
+    /// Gruplu kişinin tanıtıcısı kartın iki dalı gibidir: siparişli kişide gösterilen ad olarak kişinin adı verilir, siparişsiz
+    /// kişide hiç verilmez (<paramref name="personHasOrders"/>). Fark yalnız okunabilir adı olmayan kanal kimlikli temsil
+    /// satırında görünür: siparişsiz kartta <c>YouTube …XXXX</c>, siparişlide kişinin adı.
     /// </summary>
     private static (string? Name, string? Handle) TitleOf(
         IReadOnlyList<PersonMembership.MemberRow> members, Func<Guid, WpfCustomerProjection?> rowOf,
-        WpfCustomerProjection single, OrderIdentity? latestOrder)
+        WpfCustomerProjection single, OrderIdentity? latestOrder, bool personHasOrders)
     {
         if (members.Count > 1)
         {
@@ -334,7 +350,7 @@ public sealed class UsernameFixPreviewService(
             var representative = rowOf(ordered[0].Id);
             return (name, representative is null
                 ? null
-                : CustomerIdentity.HandleOf(representative.Platform, representative.Username, name,
+                : CustomerIdentity.HandleOf(representative.Platform, representative.Username, personHasOrders ? name : null,
                     representative.DisplayName, representative.FullName));
         }
         if (latestOrder is { } order)

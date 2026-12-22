@@ -389,6 +389,15 @@ public sealed class UsernameFixTestKit
         return await preview.BuildAsync(subject, DateTimeOffset.UtcNow, CancellationToken.None);
     }
 
+    /// <summary>Satırın platformunda ve kimlik anahtarında eşleşen form gönderimleri
+    /// (<see cref="UsernameFixForms.MatchingAsync"/>): uygulamanın gönderim listesini kurduğu okuma.</summary>
+    public async Task<IReadOnlyList<FormMatch>> MatchingFormsAsync(WpfCustomerProjection row)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<UsernameFixForms>().MatchingAsync(
+            LicenseId, row.Platform, WpfCustomerProjection.IdentityKeyOf(row.Username), CancellationToken.None);
+    }
+
     private async Task<UsernameFixSubject> SubjectAsync(
         IServiceProvider services, WpfCustomerProjection wrong, WpfCustomerProjection real)
     {

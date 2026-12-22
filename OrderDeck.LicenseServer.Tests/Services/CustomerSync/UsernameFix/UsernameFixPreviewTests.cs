@@ -376,6 +376,78 @@ public sealed class UsernameFixPreviewTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
+    /// Tek hesaplı siparişli kart başlığını en son siparişten okur (spec §7, Q9): T siparişsizken düzeltmeden sonraki ad ve
+    /// tanıtıcı R'nin en son siparişinindir. Ad soyadlar çakışsa da ad seçimden bağımsızdır, boş kalmaz.
+    /// </summary>
+    [Fact]
+    public async Task Tek_hesapta_T_siparissizken_kart_R_nin_son_siparisinden()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = NewName());
+        var real = await kit.RowAsync(realName, shape: r => r.FullName = NewName());
+        var order = await kit.OrderAsync(real, shape: o => o.Username = realName.ToUpperInvariant());
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Conflicts.Select(c => c.Unit).Should().Equal("fullName");
+        order.DisplayName.Should().NotBeNullOrWhiteSpace("ön koşul: siparişin kendi takma adı var");
+        preview.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(real), order.Username, order.DisplayName),
+            "ad ve tanıtıcı siparişin; ad soyad seçimi onları değiştirmez");
+        preview.TitleChanges.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// T'nin taşınan siparişleri en yenidir ama kartın kimliğini belirlemez (spec §7 kimlik kuralı): T'nin siparişi varken
+    /// tek hesaplı kartın adı R'nin projeksiyon adı, tanıtıcısı R'ninkidir; R'nin kendi son siparişinin adı okunmaz. T'nin
+    /// kartı bugün T'nin son siparişini gösterdiği için başlık değişir.
+    /// </summary>
+    [Fact]
+    public async Task Tek_hesapta_T_siparisliyken_kart_R_nin_projeksiyonundan()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName, shape: r => r.FullName = NewName());
+        await kit.OrderAsync(wrong);
+        var realOrder = await kit.OrderAsync(real);
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Conflicts.Should().BeEmpty();
+        realOrder.DisplayName.Should().NotBe(real.FullName, "ön koşul: siparişin adı projeksiyonunkinden farklı");
+        preview.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(real), realName, real.FullName));
+        preview.TitleChanges.Should().BeTrue("T'nin kartı T'nin son siparişinin adını ve tanıtıcısını gösteriyordu");
+    }
+
+    /// <summary>
+    /// Gruplu kişinin tanıtıcısı kartın iki dalı gibidir: temsil satırı okunabilir adı olmayan kanal kimlikli bir YouTube
+    /// hesabıysa siparişsiz kişide tanıtıcı <c>YouTube …XXXX</c> etiketidir, siparişli kişide kişinin adı (burada R'nin adı).
+    /// </summary>
+    [Fact]
+    public async Task Gruplu_kiside_tanitici_kartin_siparissiz_ve_siparisli_dalina_uyar()
+    {
+        var kit = await CreateAsync(_factory);
+        var group = NewGroup();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName);
+        var real = await kit.RowAsync(realName, group: group, shape: r => r.FullName = NewName());
+        var channel = await kit.RowAsync("UC" + Guid.NewGuid().ToString("N")[..22], TestPhone.NewE164(), group, "youtube");
+
+        var orderless = await kit.PreviewAsync(wrong, real);
+
+        orderless.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(channel),
+                CustomerHandle.FallbackPrefix + channel.Username[^CustomerHandle.FallbackTailLength..], real.FullName),
+            "siparişsiz kart tanıtıcıya kişinin adını vermez");
+
+        await kit.OrderAsync(real);
+        var ordered = await kit.PreviewAsync(wrong, real);
+
+        ordered.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(channel), real.FullName, real.FullName),
+            "siparişli kartta okunabilir adı olmayan kanal kimliğinin tanıtıcısı kişinin adıdır");
+    }
+
+    /// <summary>
     /// Grubu değişecek hesaplar (spec §8): 1. durumda T'nin grubundaki canlı asıl üyeler R'nin grubuna taşınır (silinmiş üye
     /// ve kopya taşınmaz), 2. durumda R T'nin grubuna girer. T'deki dolu not kaybolacak diye gösterilir (spec §7).
     /// </summary>
@@ -452,6 +524,47 @@ public sealed class UsernameFixPreviewTests : IClassFixture<ApiFactory>
 
         (await kit.PreviewAsync(youTubeWrong, youTubeReal)).OtherPhoneForms.Should().Be(1,
             "kanal kimliği doluysa form onunla eşleşir, tanıtıcı alanıyla değil");
+    }
+
+    /// <summary>
+    /// Form eşleşmesi masaüstünün formu müşteriye bağlama kuralıyladır (<see cref="UsernameFixForms.HandleKeyOf"/>): alan
+    /// kırpılır, baştaki '@'ler atılır, sonra kimlik anahtarı. Form sayfası alanı 2026-08-02'ye dek yalnız kırparak sakladı;
+    /// "@" ile yazılmış eski gönderim masaüstünde T'ye bağlıdır ve T'nin formu sayılır: farklı telefonluysa
+    /// <c>otherPhoneForms</c>'a, T'nin telefonuyla gönderim listesine (<see cref="UsernameFixForms.Classify"/>). YouTube
+    /// tanıtıcısında da aynı. Platform alanı olmayan eski gönderim ("form" platformlu satır) bilinçli olarak kapsam dışıdır.
+    /// </summary>
+    [Fact]
+    public async Task Eski_at_onekli_form_alani_masaustundeki_gibi_eslesir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrongPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, wrongPhone);
+        var real = await kit.RowAsync(realName);
+        var own = await kit.FormAsync(wrongPhone, f => f.InstagramUsername = $"@{wrongName}");
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = $" @{wrongName} ");
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = $"@{wrongName.ToUpperInvariant()}");
+
+        (await kit.PreviewAsync(wrong, real)).OtherPhoneForms.Should().Be(2);
+        UsernameFixForms.Classify(await kit.MatchingFormsAsync(wrong), wrong.Phone, real.Phone).Listed
+            .Should().Equal(new[] { own.Id }, "T'nin telefonuyla gelmiş eski '@'li form T'nin formudur, gönderim listesine girer");
+
+        var (handleWrongName, handleRealName) = NewSpellings();
+        var handlePhone = NewPhone();
+        var handleWrong = await kit.RowAsync(handleWrongName, handlePhone, platform: "youtube");
+        var handleReal = await kit.RowAsync(handleRealName, platform: "youtube");
+        await kit.FormAsync(NewPhone(handlePhone), f => f.YouTubeUsername = $"@{handleWrongName}");
+
+        (await kit.PreviewAsync(handleWrong, handleReal)).OtherPhoneForms.Should().Be(1);
+
+        var (legacyWrongName, legacyRealName) = NewSpellings();
+        var legacyPhone = NewPhone();
+        var legacyWrong = await kit.RowAsync(legacyWrongName, legacyPhone, platform: "form");
+        var legacyReal = await kit.RowAsync(legacyRealName, platform: "form");
+        await kit.FormAsync(NewPhone(legacyPhone), f => f.Username = legacyWrongName);
+
+        (await kit.PreviewAsync(legacyWrong, legacyReal)).OtherPhoneForms.Should().Be(0,
+            "eski tek Username alanına bakılmaz: 'form' platformlu satırın formları kapsam dışıdır");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

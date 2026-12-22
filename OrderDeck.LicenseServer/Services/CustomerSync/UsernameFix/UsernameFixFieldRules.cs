@@ -7,10 +7,22 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// Yazım düzeltmenin alan kuralları (spec 2026-12-22 §7). Çakışmanın TEK kuralı <see cref="ConflictsOf"/>'tur: önizleme,
 /// eksik seçim denetimi ve yazım aynı kümeyi kullanır. Seçim birimleri ad soyad, adres (adres + ilçe + il, tek birim),
 /// e-posta ve TCKN'dir; telefon hiçbir zaman seçim birimi değildir (iki dolu ve farklı telefon S3 satır kuralıyla
-/// reddedilir).
+/// reddedilir). Birleştirme çekirdeğinin damga kuralından çıkarılan birimlerin de tek tanımı buradadır
+/// (<see cref="ExcludedUnits"/>).
 /// </summary>
 public static class UsernameFixFieldRules
 {
+    /// <summary>
+    /// Düzeltmenin birleştirme çekirdeğinin alan kuralından (<see cref="CustomerFieldMerge.Apply"/>) çıkardığı birimler
+    /// (spec §7): <see cref="CustomerFieldUnits"/>'in dokuz biriminin hepsi. Damga kuralına yalnız WhatsApp ve SMS izni ile
+    /// alıcı öder kalır; çıkarılanları düzeltme kendisi yazar. Önizlemenin otomatik sonuçları da bu kümeyle hesaplanır: iki
+    /// yerde ayrı tanım olsaydı önizleme ile uygulamanın sonucu ayrışabilirdi.
+    /// </summary>
+    public const CustomerFieldUnits ExcludedUnits =
+        CustomerFieldUnits.DisplayName | CustomerFieldUnits.FullName | CustomerFieldUnits.GroupId | CustomerFieldUnits.Address
+        | CustomerFieldUnits.Phone | CustomerFieldUnits.Email | CustomerFieldUnits.Tckn | CustomerFieldUnits.Blacklist
+        | CustomerFieldUnits.Notes;
+
     /// <summary>Seçim birimi: ad soyad.</summary>
     public const string FullName = "fullName";
 
