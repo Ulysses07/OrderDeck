@@ -68,7 +68,10 @@ public class MergeConfirmDrawerTests
             {
                 var purgedTexts = VisualDescendants<TextBlock>(columns[1]).Select(t => t.Text).ToArray();
                 Assert.DoesNotContain("4", purgedTexts);
-                Assert.Equal(new[] { "(silinmiş hesap)", "—", "—", "—", "—" }, purgedTexts);
+                Assert.Equal(new[]
+                {
+                    "(silinmiş hesap)", "Ad Soyad", "—", "Telefon", "—", "Adres", "—", "Sipariş sayısı", "—",
+                }, purgedTexts);
                 Assert.Contains("3", VisualDescendants<TextBlock>(columns[0]).Select(t => t.Text));
             });
         });
@@ -76,7 +79,7 @@ public class MergeConfirmDrawerTests
     }
 
     [Fact]
-    public void Cok_hesapta_sutunlar_sabit_genislikte_yatay_kaydirilir()
+    public void Cok_hesapta_bloklar_alt_alta_dikey_kaydirilir_dugmeler_gorunur()
     {
         var error = ThemeTestHost.RunOnSta(() =>
         {
@@ -85,19 +88,31 @@ public class MergeConfirmDrawerTests
 
             WithColumns(vm, (view, columns) =>
             {
-                Assert.All(columns, c => Assert.Equal(140, c.ActualWidth, precision: 0));
                 var list = Assert.IsType<ItemsControl>(view.FindName("ColumnsList"));
                 var scroller = Assert.IsType<ScrollViewer>(list.Parent);
-                Assert.Equal(ScrollBarVisibility.Auto, scroller.HorizontalScrollBarVisibility);
-                Assert.Equal(ScrollBarVisibility.Disabled, scroller.VerticalScrollBarVisibility);
-                Assert.True(scroller.ExtentWidth > scroller.ViewportWidth,
-                    $"6 sütun kaydırılmalı: extent {scroller.ExtentWidth}, viewport {scroller.ViewportWidth}");
+                Assert.Equal(ScrollBarVisibility.Disabled, scroller.HorizontalScrollBarVisibility);
+                Assert.Equal(ScrollBarVisibility.Auto, scroller.VerticalScrollBarVisibility);
+                Assert.True(scroller.ExtentHeight > scroller.ViewportHeight,
+                    $"6 hesap dikey kaydırılmalı: extent {scroller.ExtentHeight}, viewport {scroller.ViewportHeight}");
 
-                // Kaydırıcının dışındaki etiket sütunu satırları sütunlarla hizalı kalır (SharedSizeGroup).
-                var label = Assert.Single(VisualDescendants<TextBlock>(view), t => t.Text == "Sipariş sayısı");
-                var cell = VisualDescendants<TextBlock>(columns[0]).Last();
-                Assert.Equal(label.TranslatePoint(new Point(0, 0), view).Y,
-                    cell.TranslatePoint(new Point(0, 0), view).Y, precision: 0);
+                // Bloklar alt alta, hepsi aynı x'te ve kaydırıcının genişliğini aşmıyor (yatay taşma yok).
+                var tops = columns.Select(c => c.TranslatePoint(new Point(0, 0), list)).ToArray();
+                Assert.All(tops, p => Assert.Equal(0, p.X, precision: 0));
+                Assert.True(tops.Zip(tops.Skip(1)).All(t => t.Second.Y > t.First.Y), "bloklar yukarıdan aşağı dizilmeli");
+                Assert.All(columns, c => Assert.True(c.ActualWidth <= scroller.ViewportWidth + 0.5,
+                    $"blok {c.ActualWidth} > görünür genişlik {scroller.ViewportWidth}"));
+
+                // Etiket sütunu bloklar arasında aynı genişlikte: değerler aynı x'te başlar (SharedSizeGroup).
+                var phoneValueX = columns
+                    .Select(c => VisualDescendants<TextBlock>(c).SkipWhile(t => t.Text != "Telefon").Skip(1).First())
+                    .Select(t => t.TranslatePoint(new Point(0, 0), list).X)
+                    .ToArray();
+                Assert.All(phoneValueX, x => Assert.Equal(phoneValueX[0], x, precision: 0));
+
+                // Düğmeler çekmecenin içinde kalır.
+                var confirm = Assert.IsType<Button>(view.FindName("ConfirmButton"));
+                var bottom = confirm.TranslatePoint(new Point(0, confirm.ActualHeight), view).Y;
+                Assert.True(bottom <= view.ActualHeight + 0.5, $"Birleştir düğmesi taşıyor: {bottom} > {view.ActualHeight}");
             });
         });
         Assert.True(error is null, error);
