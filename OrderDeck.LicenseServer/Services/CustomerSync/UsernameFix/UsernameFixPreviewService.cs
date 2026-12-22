@@ -86,6 +86,21 @@ public sealed class UsernameFixPreviewService(
         return Convert.ToBase64String(bytes);
     }
 
+    /// <summary>
+    /// <see cref="VersionOf"/>'un tersi: uygulama ucu önizlemenin belirtecini bununla çözer, biçimin tek tanımı bu ikilidir.
+    /// Yalnız tam 8 bayta çözülen base64 kabul edilir; boş, base64 olmayan ya da başka uzunluktaki değer false (400
+    /// <c>invalid-request</c>).
+    /// </summary>
+    internal static bool TryParseVersion(string? token, out long changeSeq)
+    {
+        changeSeq = 0;
+        if (string.IsNullOrEmpty(token)) return false;
+        Span<byte> bytes = stackalloc byte[sizeof(long)];
+        if (!Convert.TryFromBase64String(token, bytes, out var written) || written != sizeof(long)) return false;
+        changeSeq = BinaryPrimitives.ReadInt64BigEndian(bytes);
+        return true;
+    }
+
     // ── Sayılar ───────────────────────────────────────────────────────────────
 
     /// <summary>Bir tarafın sayıları ve kimliğin okunacağı en son siparişi (kartın kuralı: <c>UpdatedAt</c> en yeni).</summary>

@@ -61,15 +61,22 @@ public sealed class UsernameFixSubjectReader(
     /// T ile R'nin öznesi. İki okumayla kurulur: kişilerin üyeleri <see cref="PersonMembership.GroupMembersAsync"/>'ten (yalnız
     /// Id, silinmişlik ve telefon), projeksiyonlar bu Id'lerle ayrıca. <paramref name="hold"/> ise satırlar ve üyeler
     /// <c>HOLDLOCK</c> ile okunur ve izlenir, değilse izlenmez.
+    /// <para><b>Kilitli yeniden okumanın (<paramref name="hold"/>) iki ön koşulu</b> vardır; tutmazsa
+    /// <see cref="InvalidOperationException"/> atar. (1) İlişkisel sağlayıcıda açık bir işlem: işlemsiz <c>HOLDLOCK</c> okuduğu
+    /// kilidi ifadenin sonunda bırakır, kilit altındaki denetimi korumazdı. (2) İzleyicide projeksiyon yok (çağıran önce
+    /// <c>ChangeTracker.Clear()</c> der): EF kimlik çözümü izlenen bayat örneği döndürürdü, sürüm denetimi hiç <c>stale</c>
+    /// vermez ve kurallar bayat değerlere uygulanırdı.</para>
     /// </summary>
     /// <param name="tenantCustomerId">Kiracı (yayıncı hesabı).</param>
     /// <param name="wrongId">T.</param>
     /// <param name="realId">R; T'ye eşitse özne tek satırdır (<c>same-account</c>).</param>
     /// <param name="hold">Kilit altındaki yeniden okuma.</param>
     /// <param name="ct">İptal.</param>
+    /// <exception cref="InvalidOperationException"><paramref name="hold"/> ve ön koşullardan biri tutmuyor.</exception>
     public async Task<UsernameFixSubjectResult> ReadAsync(
         Guid tenantCustomerId, Guid wrongId, Guid realId, bool hold, CancellationToken ct)
     {
+        if (hold) EnsureHeldReadable();
         var rows = await RowsOfTenantAsync(tenantCustomerId, [wrongId, realId], hold, ct);
         if (!rows.TryGetValue(wrongId, out var wrong) || !rows.TryGetValue(realId, out var real))
             return new UsernameFixSubjectResult.NotFound();
@@ -92,7 +99,9 @@ public sealed class UsernameFixSubjectReader(
     /// <summary>
     /// Spec §6 tablosunun ret kodları (<see cref="UsernameFixReasons"/>), tablo sırasıyla, bulunanların hepsi; boşsa düzeltme
     /// uygundur. <c>same-account</c> tek başına döner. Üyeler ve telefonlar özneden gelir (kilit altında <c>hold: true</c> ile
-    /// okunmuş); takma ad okuması kilitsizdir, yarışını takma ad indeksi tutar.
+    /// okunmuş); takma ad okuması kilitsizdir, yarışını takma ad indeksi tutar. Yalnız asıl T için sorulur: T kopyaysa
+    /// <see cref="InvalidOperationException"/> atar, kopya sessizce yeniden birleştirilmesin (çağıran
+    /// <c>already-merged-elsewhere</c>'i ya da tekrarı önce verir).
     /// <list type="bullet">
     ///   <item>Platform harf duyarsız karşılaştırılır (kimlik indeksinin SQL harmanı gibi; projeksiyonda zaten küçük harf).</item>
     ///   <item><c>phones-differ</c>: satır kuralı bağlayıcıdır, kişi kuralı yalnız ret ekler (S3). Telefon
@@ -105,12 +114,16 @@ public sealed class UsernameFixSubjectReader(
     ///   bugünkü kişisinde açık istek.</item>
     /// </list>
     /// </summary>
-    /// <param name="s">Özne.</param>
+    /// <param name="s">Özne; T asıl kayıt.</param>
     /// <param name="now">Soru anı: açık isteğin canlı kirası ve süresi buna göre.</param>
     /// <param name="ct">İptal.</param>
+    /// <exception cref="InvalidOperationException">T kopya.</exception>
     public async Task<IReadOnlyList<string>> ReasonsAsync(UsernameFixSubject s, DateTimeOffset now, CancellationToken ct)
     {
         var (wrong, real) = (s.Wrong, s.Real);
+        if (wrong.MergedIntoId is not null)
+            throw new InvalidOperationException(
+                "Yazım düzeltmenin ret kodları yalnız asıl T için sorulur; kopya T'ye çağıran already-merged-elsewhere verir.");
         if (wrong.Id == real.Id) return [UsernameFixReasons.SameAccount];
 
         var reasons = new List<string>();
@@ -168,6 +181,17 @@ public sealed class UsernameFixSubjectReader(
             if (await openRequests.PersonHasOpenAsync(s.LicenseId, member.Id, now, ct))
                 return true;
         return false;
+    }
+
+    /// <summary>Kilitli yeniden okumanın iki ön koşulu (<see cref="ReadAsync"/>): ilişkisel sağlayıcıda açık işlem, izleyicide
+    /// projeksiyon yok.</summary>
+    private void EnsureHeldReadable()
+    {
+        if (db.Database.IsRelational() && db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Kilitli yeniden okuma yalnız açık bir işlemin içinde yapılır.");
+        if (db.ChangeTracker.Entries<WpfCustomerProjection>().Any())
+            throw new InvalidOperationException(
+                "Kilitli yeniden okumadan önce izleyici temizlenmelidir (ChangeTracker.Clear): izlenen satır bayat döner.");
     }
 
     /// <summary>Projeksiyonlar, kopyalar dahil; <paramref name="hold"/> ise <c>HOLDLOCK</c> ile ve izlenerek.</summary>

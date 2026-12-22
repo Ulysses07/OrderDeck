@@ -427,6 +427,8 @@ public class Program
         // Yazım düzeltme önizlemesi (spec 2026-12-22 §16-2): eski yazıma eşleşen form gönderimleri ve önizleme gövdesi; salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixForms>();
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixPreviewService>();
+        // Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §10, §16-3): müşteri ve kargo kilitleri altında tek işlem.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixService>();
         // Tahsisin tek yazıcısı (spec 2026-10-10 §4.2, §5.3; S3b): tahsis satırları ve tahsis yazan ya da geri alan yolların
         // kayıt jetonu artışı yalnız buradandır (finish ve kiranın süre dolumu jetonu kendi yazımlarında artırır); kaydetmez,
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.

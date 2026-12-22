@@ -19,15 +19,18 @@ using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.Use
 namespace OrderDeck.LicenseServer.Tests.Controllers.Panel;
 
 /// <summary>
-/// Yazım düzeltme önizleme ucu (<c>GET api/panel/customers/{wrongId}/username-fix?into={realId}</c>; spec 2026-12-22 §6,
-/// §16-2, §17; plan Görev 4 dilim C), InMemory. Uç yalnız <c>customers</c> ister; kapatma anahtarı
-/// (<c>CustomerUsernameFix:Enabled</c>) kapalıyken 404'tür. 404 kodsuzdur ve "sunucuda yok" ile "başka kiracının"ı ayırt
-/// etmez; farklı lisans 409 <c>different-license</c>, kopya T hedef ne olursa olsun 409 <c>already-merged-elsewhere</c> ve
-/// <c>canonicalId</c> uzantısı. Gövdenin kuralları <see cref="UsernameFixPreviewTests"/>'te, sorguların SQL çevirisi
-/// <see cref="UsernameFixPreviewRelationalTests"/>'te; burada uç, yetki, hata eşlemesi ve telin biçimi. Temel çift uygundur:
-/// formdan gelen telefonlu T ("ornekhesap…") ve sohbetten gelen telefonsuz R ("ornek_hesap…"). Kişisel veri yoktur: adlar ve
-/// metinler kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den, elemanın giriş
-/// sözcüğü her çağrıda üretilir.
+/// Yazım düzeltme önizleme ve uygulama uçları (<c>GET api/panel/customers/{wrongId}/username-fix?into={realId}</c>,
+/// <c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §6, §16-2, §16-3, §17; plan Görev 4 dilim C,
+/// Görev 7 dilim A), InMemory. Uçlar yalnız <c>customers</c> ister; kapatma anahtarı (<c>CustomerUsernameFix:Enabled</c>)
+/// kapalıyken 404'tür. 404 kodsuzdur ve "sunucuda yok" ile "başka kiracının"ı ayırt etmez. Hata sırası iki uçta aynıdır:
+/// anahtar, Id'lerin GUID'liği, (POST'ta gövde ve tekrar), sonra özne okuması (bilinmeyen R 404, farklı lisans 409
+/// <c>different-license</c>), ancak ondan sonra kopya T 409 <c>already-merged-elsewhere</c> ve <c>canonicalId</c> uzantısı.
+/// Bütün yanıtlar, 404 ve 409 dahil, <c>no-store</c>'dur. Önizleme gövdesinin kuralları <see cref="UsernameFixPreviewTests"/>'te,
+/// sorguların SQL çevirisi <see cref="UsernameFixPreviewRelationalTests"/>'te, uygulamanın kuralları
+/// <see cref="UsernameFixApplyTests"/>'te; burada uç, yetki, hata eşlemesi ve telin biçimi. Temel çift uygundur: formdan
+/// gelen telefonlu T ("ornekhesap…") ve sohbetten gelen telefonsuz R ("ornek_hesap…"). Kişisel veri yoktur: adlar ve metinler
+/// kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den, elemanın giriş sözcüğü
+/// her çağrıda üretilir.
 /// </summary>
 public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernameFixControllerTests.EnabledFactory>
 {
@@ -88,7 +91,10 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         var path = PreviewPath(wrong.Id, real.Id);
 
         using (var closed = await kit.Sales.Client.GetAsync(path))
+        {
             closed.StatusCode.Should().Be(HttpStatusCode.NotFound, await closed.Content.ReadAsStringAsync());
+            NoStore(closed).Should().BeTrue("404 de saklanmaz");
+        }
 
         using var on = off.WithWebHostBuilder(builder => builder.UseSetting(EnabledKey, "true"));
         on.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
@@ -135,6 +141,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
             using var resp = await client.GetAsync(path);
             var raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.NotFound, $"{because}: {raw}");
+            NoStore(resp).Should().BeTrue($"{because}: 404 de saklanmaz");
             var problem = Parse(raw);
             FieldsOf(problem).Should().BeSubsetOf(PlainProblemFields, $"{because}: 404 iş kodu ve uzantı taşımaz");
             problems.Add((OptionalString(problem, "type"), OptionalString(problem, "title")));
@@ -158,6 +165,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
             using var resp = await kit.Sales.Client.GetAsync(PreviewPath(from.Id, to.Id));
             var raw = await resp.Content.ReadAsStringAsync();
             resp.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
+            NoStore(resp).Should().BeTrue("409 de saklanmaz");
             var problem = Parse(raw);
             problem.GetProperty("title").GetString().Should().Be("different-license");
             problem.GetProperty("status").GetInt32().Should().Be(409);
@@ -165,10 +173,11 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
     }
 
     /// <summary>
-    /// T zaten kopyaysa önizleme hedef ne olursa olsun 409 <c>already-merged-elsewhere</c> verir (spec §6, §16): hedef T'nin
-    /// asıl kaydıyken de (panel <c>canonicalId</c> seçilen hesapsa "zaten yapılmış" der) başka bir hesapken de.
+    /// T zaten kopyaysa ve R kiracının aynı lisansındaysa önizleme 409 <c>already-merged-elsewhere</c> verir (spec §6, §16):
+    /// hedef T'nin asıl kaydıyken de (panel <c>canonicalId</c> seçilen hesapsa "zaten yapılmış" der) başka bir hesapken de.
     /// <c>canonicalId</c> ProblemDetails'in üst düzey uzantısıdır ve T'nin GÜNCEL asıl kaydıdır ("N" hex): asıl kayıt sonradan
-    /// başka bir kayda birleşmiş, T'nin yönlendirmesi düzleşmemişse de zincirin sonu.
+    /// başka bir kayda birleşmiş, T'nin yönlendirmesi düzleşmemişse de zincirin sonu. Bilinmeyen ya da başka lisanstaki R
+    /// <see cref="Kopya_T_bilinmeyen_R_ye_404_baska_lisanstaki_R_ye_409_different_license"/>'tadır.
     /// </summary>
     [Fact]
     public async Task Kopya_T_409_already_merged_elsewhere_ve_canonicalId()
@@ -282,6 +291,165 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         }
     }
 
+    /// <summary>
+    /// Hata sırası (spec §6, iki uçta aynı): özne okuması kopya denetiminden önce gelir. Kopya T'nin hedefi bilinmiyorsa 404,
+    /// kiracının ikinci lisansındaysa 409 <c>different-license</c>; <c>already-merged-elsewhere</c> değil. İkisi de
+    /// <c>no-store</c>; uygulama hiçbir şey yazmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kopya_T_bilinmeyen_R_ye_404_baska_lisanstaki_R_ye_409_different_license()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var canonical = await kit.RowAsync(realName);
+        var wrong = await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = canonical.Id);
+        var elsewhere = await (await kit.SecondLicenseAsync()).RowAsync();
+
+        var cases = new (Guid Target, HttpStatusCode Status, string? Title, string Because)[]
+        {
+            (Guid.NewGuid(), HttpStatusCode.NotFound, null, "R'nin projeksiyonu yok"),
+            (elsewhere.Id, HttpStatusCode.Conflict, "different-license", "R kiracının ikinci lisansında"),
+        };
+        foreach (var (target, status, title, because) in cases)
+        {
+            using var preview = await kit.Sales.Client.GetAsync(PreviewPath(wrong.Id, target));
+            await ExpectProblemAsync(preview, status, title, $"GET, {because}");
+            using var apply = await kit.PostFixAsync(wrong.Id, AnyVersions(target));
+            await ExpectProblemAsync(apply, status, title, $"POST, {because}");
+        }
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(canonical.Id, "hiçbir şey yazılmaz");
+        (await kit.ReloadAsync(elsewhere)).MergedIntoId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Aynı hesap (spec §6 <c>same-account</c>): önizleme 200, <c>eligible</c> false ve nedeni yalnız <c>same-account</c>;
+    /// uygulama önizlemenin sürüm belirteçleriyle 409 <c>not-eligible</c>, <c>reasons</c> yalnız <c>same-account</c>,
+    /// <c>no-store</c>; hiçbir şey yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_hesap_GET_200_eligible_false_POST_409_not_eligible()
+    {
+        var kit = await CreateAsync(_factory);
+        var row = await kit.RowAsync(NewSpellings().Wrong, NewPhone());
+
+        using var preview = await kit.Sales.Client.GetAsync(PreviewPath(row.Id, row.Id));
+        var raw = await preview.Content.ReadAsStringAsync();
+        preview.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        var body = Parse(raw);
+        body.GetProperty("eligible").GetBoolean().Should().BeFalse();
+        body.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("same-account");
+
+        using var apply = await kit.PostFixAsync(row.Id, new UsernameFixBody(Guid.NewGuid(), Hex(row),
+            body.GetProperty("wrongVersion").GetString(), body.GetProperty("realVersion").GetString(), new { }));
+        var problem = await ExpectProblemAsync(apply, HttpStatusCode.Conflict, "not-eligible", "aynı hesap");
+        problem.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("same-account");
+        (await kit.ReloadAsync(row)).MergedIntoId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Anahtar varsayılan yapılandırmada kapalıdır (spec §17): uygun bir çiftin uygulaması 404 alır, <c>no-store</c>, hiçbir şey
+    /// yazılmaz. Aynı veri, aynı oturum ve aynı gövdeyle anahtar açılınca 200: 404'ün tek nedeni anahtardır.
+    /// </summary>
+    [Fact]
+    public async Task POST_anahtar_kapaliyken_404_ve_hicbir_sey_yazilmaz()
+    {
+        await using var off = new ApiFactory();
+        off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
+            .Should().BeFalse("ön koşul: varsayılan yapılandırmada anahtar kapalı");
+        var kit = await CreateAsync(off);
+        var (wrong, real) = await PairAsync(kit);
+        var body = await kit.FixBodyAsync(wrong, real);
+
+        using (var closed = await kit.PostFixAsync(wrong.Id, body))
+            await ExpectProblemAsync(closed, HttpStatusCode.NotFound, null, "anahtar kapalı");
+        var untouched = await kit.ReloadAsync(wrong);
+        (untouched.MergedIntoId, untouched.Phone).Should().Be(((Guid?)null, wrong.Phone), "hiçbir şey yazılmaz");
+
+        using var on = off.WithWebHostBuilder(builder => builder.UseSetting(EnabledKey, "true"));
+        using var client = on.CreateClient();
+        client.DefaultRequestHeaders.Authorization = kit.Sales.Client.DefaultRequestHeaders.Authorization;
+        using var opened = await kit.PostFixAsync(wrong.Id, body, client);
+        opened.StatusCode.Should().Be(HttpStatusCode.OK, await opened.Content.ReadAsStringAsync());
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id);
+    }
+
+    /// <summary>
+    /// R'nin Id'si GUID değil ya da verilmemiş, R'nin projeksiyonu yok, T'nin Id'si GUID değil: 404, kodsuz ve
+    /// <c>no-store</c> (önizlemeyle aynı, spec §6); hiçbir şey yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task POST_into_GUID_degilse_404()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrong, real) = await PairAsync(kit);
+        var body = await kit.FixBodyAsync(wrong, real);
+
+        var cases = new (string Path, UsernameFixBody Body, string Because)[]
+        {
+            (FixPath(wrong.Id), body with { Into = real.Username }, "R'nin Id'si GUID değil"),
+            (FixPath(wrong.Id), body with { Into = null }, "hedef verilmemiş"),
+            (FixPath(wrong.Id), body with { Into = Guid.NewGuid().ToString("N") }, "R'nin sunucuda projeksiyonu yok"),
+            ($"/api/panel/customers/{wrong.Username}/username-fixes", body, "T'nin Id'si GUID değil"),
+        };
+        foreach (var (path, request, because) in cases)
+        {
+            using var resp = await kit.Sales.Client.PostAsJsonAsync(path, request);
+            await ExpectProblemAsync(resp, HttpStatusCode.NotFound, null, because);
+        }
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("404 hiçbir şey yazmaz");
+    }
+
+    /// <summary>T ile R kiracının farklı lisanslarındaysa uygulama 409 <c>different-license</c> (spec §6), iki yönde de;
+    /// <c>no-store</c>, hiçbir şey yazılmaz.</summary>
+    [Fact]
+    public async Task POST_farkli_lisansta_409_different_license()
+    {
+        var kit = await CreateAsync(_factory);
+        var second = await kit.SecondLicenseAsync();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await second.RowAsync(realName);
+
+        foreach (var (from, to, because) in new[] { (wrong, real, "T → R"), (real, wrong, "R → T") })
+        {
+            using var resp = await kit.PostFixAsync(from.Id, AnyVersions(to.Id));
+            await ExpectProblemAsync(resp, HttpStatusCode.Conflict, "different-license", because);
+        }
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull();
+        (await kit.ReloadAsync(real)).MergedIntoId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Kopya T'nin uygulaması (spec §6, §10): hedef başka bir hesapsa 409 <c>already-merged-elsewhere</c> ve
+    /// <c>canonicalId</c> (T'nin güncel asıl kaydı), <c>no-store</c>; hedef T'nin asıl kaydıysa düzeltme zaten yapılmıştır:
+    /// 200, istekteki <c>requestId</c> ve aynı <c>canonicalId</c>.
+    /// </summary>
+    [Fact]
+    public async Task POST_kopya_T_409_already_merged_elsewhere_hedefi_asil_kayitsa_200()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var canonical = await kit.RowAsync(realName);
+        var wrong = await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = canonical.Id);
+        var other = await kit.RowAsync();
+
+        using (var elsewhere = await kit.PostFixAsync(wrong.Id, AnyVersions(other.Id)))
+        {
+            var problem = await ExpectProblemAsync(elsewhere, HttpStatusCode.Conflict, "already-merged-elsewhere", "başka hedef");
+            problem.GetProperty("canonicalId").GetString().Should().Be(Hex(canonical), "T'nin güncel asıl kaydı");
+        }
+
+        var request = AnyVersions(canonical.Id);
+        using var done = await kit.PostFixAsync(wrong.Id, request);
+        var raw = await done.Content.ReadAsStringAsync();
+        done.StatusCode.Should().Be(HttpStatusCode.OK, raw);
+        NoStore(done).Should().BeTrue();
+        var result = Parse(raw);
+        result.GetProperty("requestId").GetGuid().Should().Be(request.RequestId!.Value);
+        result.GetProperty("canonicalId").GetString().Should().Be(Hex(canonical));
+        (await kit.ReloadAsync(other)).MergedIntoId.Should().BeNull();
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string PreviewPath(Guid wrongId, Guid realId) =>
@@ -319,10 +487,41 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         using var resp = await kit.Sales.Client.GetAsync(PreviewPath(wrong.Id, target.Id));
         var raw = await resp.Content.ReadAsStringAsync();
         resp.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
+        NoStore(resp).Should().BeTrue("409 de saklanmaz");
         var problem = Parse(raw);
         problem.GetProperty("title").GetString().Should().Be("already-merged-elsewhere");
         problem.GetProperty("status").GetInt32().Should().Be(409);
         problem.GetProperty("canonicalId").GetString().Should().Be(canonicalHex, "T'nin güncel asıl kaydı");
+    }
+
+    private static bool NoStore(HttpResponseMessage resp) => resp.Headers.CacheControl?.NoStore ?? false;
+
+    /// <summary>
+    /// Önizlemesiz bir uygulama gövdesi: biçimi geçerli, sürüm belirteçleri sıfır. Özne okunamazsa, lisanslar farklıysa ya da T
+    /// kopyaysa yanıt sürüm karşılaştırmasından önce verilir; sürümün değeri o yanıtları etkilemez.
+    /// </summary>
+    private static UsernameFixBody AnyVersions(Guid into)
+    {
+        var zero = Convert.ToBase64String(new byte[8]);
+        return new UsernameFixBody(Guid.NewGuid(), into.ToString("N"), zero, zero, new { });
+    }
+
+    /// <summary>
+    /// Hata yanıtı: verilen durum, <c>no-store</c>; başlık verilmişse ProblemDetails başlığıdır, verilmemişse yalnız standart
+    /// alanlar (kodsuz 404). Gövde döner.
+    /// </summary>
+    private static async Task<JsonElement> ExpectProblemAsync(
+        HttpResponseMessage resp, HttpStatusCode status, string? title, string because)
+    {
+        var raw = await resp.Content.ReadAsStringAsync();
+        resp.StatusCode.Should().Be(status, $"{because}: {raw}");
+        NoStore(resp).Should().BeTrue($"{because}: hata yanıtı da saklanmaz");
+        var problem = Parse(raw);
+        if (title is null)
+            FieldsOf(problem).Should().BeSubsetOf(PlainProblemFields, $"{because}: 404 iş kodu ve uzantı taşımaz");
+        else
+            problem.GetProperty("title").GetString().Should().Be(title, because);
+        return problem;
     }
 
     /// <summary>Kitin lisansında eleman kutucuklarını açar: kutucuklu lisansın elemanı güncel panelle girer.</summary>

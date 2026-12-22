@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -349,6 +350,38 @@ public sealed class UsernameFixTestKit
     public Task UpdateAsync(WpfCustomerProjection row, Action<WpfCustomerProjection> change) =>
         Sales.WithDbAsync(async db =>
             change(await db.WpfCustomerProjections.IgnoreQueryFilters().SingleAsync(p => p.Id == row.Id)));
+
+    /// <summary>Satırın kaydedilmiş hâli, izlenmeden (kopyalar dahil).</summary>
+    public Task<WpfCustomerProjection> ReloadAsync(WpfCustomerProjection row) =>
+        Sales.ReadDbAsync(db =>
+            db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(p => p.Id == row.Id));
+
+    // ── Uygulama ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Uygulama ucunun (<c>POST {wrongId}/username-fixes</c>, spec §16-3) telde giden gövdesi; alanlar camelCase yazılır.
+    /// <see cref="Choices"/> birim → <c>wrong|real</c> eşlemesidir (ör. <c>new { fullName = "wrong" }</c>).
+    /// </summary>
+    public sealed record UsernameFixBody(
+        Guid? RequestId, string? Into, string? WrongVersion, string? RealVersion, object? Choices);
+
+    /// <summary>Uygulama ucunun yolu.</summary>
+    public static string FixPath(Guid wrongId) => $"/api/panel/customers/{wrongId:N}/username-fixes";
+
+    /// <summary>
+    /// T → R gövdesi, panelin akışıyla: sürüm belirteçleri şimdi okunan önizlemeden (<see cref="PreviewAsync"/>), istek
+    /// kimliği üretilir, seçim verilmezse boş.
+    /// </summary>
+    public async Task<UsernameFixBody> FixBodyAsync(
+        WpfCustomerProjection wrong, WpfCustomerProjection real, object? choices = null)
+    {
+        var preview = await PreviewAsync(wrong, real);
+        return new UsernameFixBody(Guid.NewGuid(), Hex(real), preview.WrongVersion, preview.RealVersion, choices ?? new { });
+    }
+
+    /// <summary>Uygulama ucuna kiracının (ya da verilen) istemcisiyle gönderir.</summary>
+    public Task<HttpResponseMessage> PostFixAsync(Guid wrongId, UsernameFixBody body, HttpClient? client = null) =>
+        (client ?? Sales.Client).PostAsJsonAsync(FixPath(wrongId), body);
 
     // ── Okuma ─────────────────────────────────────────────────────────────────
 

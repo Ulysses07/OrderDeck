@@ -16,13 +16,16 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// altındadır (<c>PersonScopeConventionTests</c>).
 ///
 /// <para><b>Kapatma anahtarı</b> <c>CustomerUsernameFix:Enabled</c> (<see cref="CustomerUsernameFixOptions"/>) her istekte
-/// <see cref="IOptionsMonitor{TOptions}"/> ile okunur, varsayılan kapalı; kapalıyken önizleme 404'tür (spec §17).</para>
+/// <see cref="IOptionsMonitor{TOptions}"/> ile okunur, varsayılan kapalı; kapalıyken önizleme ve uygulama 404'tür
+/// (spec §17).</para>
 ///
 /// <para><b>Hatalar</b> ProblemDetails'tir, başlık koddur (<see cref="UsernameFixReasons"/>). 404 kodsuzdur: anahtar kapalı,
 /// Id GUID değil, başka kiracının ya da sunucuda projeksiyonu yok; "sunucuda yok" ile "başka kiracının" ayırt edilmez. 409
 /// <c>different-license</c>: T ile R kiracının farklı lisanslarında. 409 <c>already-merged-elsewhere</c>: T zaten kopya;
-/// <c>canonicalId</c> uzantısı (gövdenin üst düzey alanı) T'nin güncel asıl kaydıdır, "N" hex. Ön koşul retleri 409 değildir:
-/// önizleme 200 döner, <c>eligible</c> false ve <c>reasons</c> doludur. Okumalar <c>no-store</c>'dur.</para>
+/// <see cref="CanonicalIdExtension"/> uzantısı (gövdenin üst düzey alanı) T'nin güncel asıl kaydıdır, "N" hex. İki uçta sıra
+/// aynıdır: özne okuması (404, <c>different-license</c>) kopya denetiminden önce gelir. Ön koşul retleri önizlemede 409
+/// değildir: önizleme 200 döner, <c>eligible</c> false ve <c>reasons</c> doludur; uygulamada aynı kodlar 409
+/// <c>not-eligible</c> ve <see cref="ReasonsExtension"/> uzantısıdır. Yanıtlar, 404 ve 409 dahil, <c>no-store</c>'dur.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -32,25 +35,31 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// <summary>409 <c>already-merged-elsewhere</c> gövdesinde T'nin güncel asıl kaydı ("N" hex).</summary>
     public const string CanonicalIdExtension = "canonicalId";
 
+    /// <summary>409 <c>not-eligible</c> gövdesinde ret kodları (spec §6 tablosunun sırasıyla).</summary>
+    public const string ReasonsExtension = "reasons";
+
     private readonly UsernameFixSubjectReader _subjects;
     private readonly UsernameFixPreviewService _previews;
+    private readonly UsernameFixService _fixes;
     private readonly CustomerIdResolver _customerIds;
     private readonly IOptionsMonitor<CustomerUsernameFixOptions> _options;
 
     public PanelUsernameFixController(
-        UsernameFixSubjectReader subjects, UsernameFixPreviewService previews, CustomerIdResolver customerIds,
-        IOptionsMonitor<CustomerUsernameFixOptions> options)
+        UsernameFixSubjectReader subjects, UsernameFixPreviewService previews, UsernameFixService fixes,
+        CustomerIdResolver customerIds, IOptionsMonitor<CustomerUsernameFixOptions> options)
     {
         _subjects = subjects;
         _previews = previews;
+        _fixes = fixes;
         _customerIds = customerIds;
         _options = options;
     }
 
     /// <summary>
-    /// T → R önizlemesi (spec §16-2; <see cref="UsernameFixPreviewDto"/>). Özne kilitsiz okunur; T kopyaysa hedef ne olursa
-    /// olsun 409 <c>already-merged-elsewhere</c> (<c>canonicalId</c> seçilen hesapsa panel "zaten yapılmış" der). Ret kodu
-    /// varken gövde yine tamdır. Hiçbir şey yazmaz; uygulama ucu aynı denetimi kilit altında yeniden yapar.
+    /// T → R önizlemesi (spec §16-2; <see cref="UsernameFixPreviewDto"/>). Özne kilitsiz okunur: T ya da R bilinmiyorsa 404,
+    /// farklı lisanstaysa 409 <c>different-license</c>; ancak ondan sonra, T kopyaysa 409 <c>already-merged-elsewhere</c>
+    /// (<c>canonicalId</c> seçilen hesapsa panel "zaten yapılmış" der). Ret kodu varken gövde yine tamdır. Hiçbir şey yazmaz;
+    /// uygulama ucu aynı denetimi kilit altında yeniden yapar.
     /// </summary>
     /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
     /// <param name="into">R: aramada seçilen hesap.</param>
@@ -76,11 +85,57 @@ public sealed class PanelUsernameFixController : ControllerBase
         return Ok(await _previews.BuildAsync(subject, DateTimeOffset.UtcNow, ct));
     }
 
+    /// <summary>
+    /// T → R uygulaması (spec §16-3; sıra <see cref="UsernameFixService"/>'te). 200 gövdesi <see cref="UsernameFixResult"/>:
+    /// istekteki <c>requestId</c>, düzeltmeden sonra açılacak kart (<c>canonicalId</c>) ve <c>aliasId</c>; aynı istek ya da
+    /// zaten yapılmış düzeltme ilk sonucu alır. Hatalar: 404 (anahtar kapalı, T ya da R GUID değil, bilinmiyor ya da başka
+    /// kiracının); 400 <c>invalid-request</c> (<c>requestId</c> boş, sürüm belirteci bozuk, çakışan birimin seçimi eksik ya da
+    /// geçersiz); 409 <c>busy</c>, <c>stale</c>, <c>not-eligible</c> (+ <see cref="ReasonsExtension"/>),
+    /// <c>different-license</c>, <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>).
+    /// </summary>
+    /// <param name="wrongId">T: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.</param>
+    /// <param name="request">Gövde: önizlemenin sürüm belirteçleri ve çakışma seçimleri.</param>
+    /// <param name="ct">İptal.</param>
+    [HttpPost("{wrongId}/username-fixes")]
+    [PanelAccess(PanelSection.Customers)]
+    public async Task<IActionResult> Apply(string wrongId, UsernameFixRequest request, CancellationToken ct)
+    {
+        Response.Headers[HeaderNames.CacheControl] = "no-store";
+
+        if (!_options.CurrentValue.Enabled || !Guid.TryParse(wrongId, out var wrong)) return NotFound();
+
+        var actor = new UsernameFixActor(
+            User.GetTenantCustomerId(), User.FindFirst("email")?.Value ?? "(unknown)", User.GetOperatorId(),
+            HttpContext.Connection.RemoteIpAddress?.ToString());
+        var outcome = await _fixes.ApplyAsync(actor, wrong, request, ct);
+        return outcome switch
+        {
+            { Result: { } result } => Ok(result),
+            { Error: UsernameFixReasons.NotFound } => NotFound(),
+            { Error: UsernameFixReasons.InvalidRequest } =>
+                Problem(title: UsernameFixReasons.InvalidRequest, statusCode: StatusCodes.Status400BadRequest),
+            { Error: UsernameFixReasons.NotEligible } => NotEligible(outcome.Reasons ?? []),
+            { Error: UsernameFixReasons.AlreadyMergedElsewhere, CanonicalId: { } canonical } =>
+                AlreadyMergedElsewhere(canonical),
+            { Error: UsernameFixReasons.Busy or UsernameFixReasons.Stale or UsernameFixReasons.DifferentLicense } =>
+                Problem(title: outcome.Error, statusCode: StatusCodes.Status409Conflict),
+            _ => throw new InvalidOperationException($"Bilinmeyen yazım düzeltme sonucu: {outcome.Error}"),
+        };
+    }
+
     /// <summary>409 <c>already-merged-elsewhere</c>, <see cref="CanonicalIdExtension"/> uzantısıyla.</summary>
     private ObjectResult AlreadyMergedElsewhere(Guid canonicalId)
     {
         var conflict = Problem(title: UsernameFixReasons.AlreadyMergedElsewhere, statusCode: StatusCodes.Status409Conflict);
         ((ProblemDetails)conflict.Value!).Extensions[CanonicalIdExtension] = canonicalId.ToString("N");
+        return conflict;
+    }
+
+    /// <summary>409 <c>not-eligible</c>, <see cref="ReasonsExtension"/> uzantısıyla.</summary>
+    private ObjectResult NotEligible(IReadOnlyList<string> reasons)
+    {
+        var conflict = Problem(title: UsernameFixReasons.NotEligible, statusCode: StatusCodes.Status409Conflict);
+        ((ProblemDetails)conflict.Value!).Extensions[ReasonsExtension] = reasons;
         return conflict;
     }
 }
