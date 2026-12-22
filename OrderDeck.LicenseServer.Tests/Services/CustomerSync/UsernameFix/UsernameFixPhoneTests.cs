@@ -84,6 +84,18 @@ public sealed class UsernameFixPhoneTests
         UsernameFixPhone.KeyOf("0").Should().BeNull();
     }
 
+    [Fact]
+    public void Dolu_telefon_anahtari_olan_telefondur()
+    {
+        UsernameFixPhone.IsFilled(TestPhone.NewE164()).Should().BeTrue();
+        UsernameFixPhone.IsFilled("0212" + "4" + TestPhone.Digits(6)).Should().BeTrue("sabit hat da telefondur");
+        UsernameFixPhone.IsFilled(null).Should().BeFalse();
+        UsernameFixPhone.IsFilled("  ").Should().BeFalse();
+        UsernameFixPhone.IsFilled("-").Should().BeFalse("rakamı olmayan değer telefon değildir");
+        UsernameFixPhone.IsFilled("yok").Should().BeFalse();
+        UsernameFixPhone.IsFilled("0").Should().BeFalse("öneki atılınca rakam kalmıyor");
+    }
+
     private static string Different(string value, Func<string> next)
     {
         var other = next();

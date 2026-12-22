@@ -137,7 +137,9 @@ public sealed record CustomerSyncFields
     /// <summary>Seçilen birimlerin değeri VE damgası boşalır (yazım düzeltme spec 2026-12-22 §7). Boş ve damgasız
     /// birimi <see cref="CustomerFieldMerge.Apply"/> hiçbir hedefe yazmaz: damga kuralı damga ister, doldurma kipi boş
     /// değerle doldurmaz. Böylece çıkarılan birim, kaynağın damgası daha yeni olsa da hedefe geçmez; onu çağıran
-    /// kendisi yazar. Kara listede bayrak da false olur (doldurma kipi yalnız "listede"yi taşır).</summary>
+    /// kendisi yazar. Kara listede bayrak da false olur (doldurma kipi yalnız "listede"yi taşır).
+    /// <see cref="CustomerFieldUnits.DisplayName"/>'i <see cref="CustomerFieldUnits.FullName"/> olmadan çıkarmak, FullName
+    /// doldurma kipinin takma ad tanımasını da kapatır (gelen görünen ad takma ad sinyali olarak okunmaz).</summary>
     public CustomerSyncFields Without(CustomerFieldUnits units)
     {
         var f = this;

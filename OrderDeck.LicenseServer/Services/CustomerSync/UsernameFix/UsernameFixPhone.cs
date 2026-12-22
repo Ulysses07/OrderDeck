@@ -26,6 +26,11 @@ public static class UsernameFixPhone
         return digits.Length == 0 ? null : digits;
     }
 
+    /// <summary>Telefon dolu mu: anahtarı (<see cref="KeyOf"/>) var. Rakamı olmayan değer ("-", "yok") ve yalnız önekten
+    /// oluşan değer boştur. Düzeltmenin "telefon dolu" tanımı budur: S3 satır kuralı ve alan kuralının "biri boşsa dolu olan"ı
+    /// bunu kullanır.</summary>
+    public static bool IsFilled(string? phone) => KeyOf(phone) is not null;
+
     /// <summary>İki telefon eşit mi: iki anahtar da dolu ve ordinal eşit. Boş telefon hiçbir telefona eşit değildir.</summary>
     public static bool Same(string? a, string? b)
         => KeyOf(a) is { } left && KeyOf(b) is { } right && string.Equals(left, right, StringComparison.Ordinal);
