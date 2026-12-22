@@ -72,6 +72,50 @@ public static class PiiMasker
     }
 
     /// <summary>
+    /// Panelde gösterilen telefon (yazım düzeltme spec 2026-12-22 §13): yalnız son 2 hane, <c>"*** ** 12"</c>.
+    /// <see cref="MaskPhone"/> 4 hane gösterir; panel iletişim verisini son 2 haneyle gösterir. Boş ya da null → null
+    /// (gösterilecek alan yok); 3'ten az hanesi olan değerde hiç hane görünmez: <c>"***"</c>.
+    /// </summary>
+    public static string? PhoneLast2(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone)) return null;
+        return ShownLast2(new string(phone.Where(char.IsDigit).ToArray()));
+    }
+
+    /// <summary>
+    /// Panelde gösterilen TCKN (spec 2026-12-22 §13): çözülmüş değerin yalnız son 2 karakteri, <c>"*** ** 12"</c>; şifreli
+    /// metni çağıran önce çözer. Boş ya da null → null; 3 karakterden kısa değerde hiç karakter görünmez: <c>"***"</c>.
+    /// </summary>
+    public static string? TcknLast2(string? tckn)
+    {
+        if (string.IsNullOrWhiteSpace(tckn)) return null;
+        return ShownLast2(tckn.Trim());
+    }
+
+    /// <summary>
+    /// Panelde gösterilen e-posta (spec 2026-12-22 §13): yerel bölümün yalnız son 2 karakteri ve alan adının uzantısı,
+    /// <c>"ornek42@example.com"</c> → <c>"***42@***.com"</c>. Boş ya da null → null; yerel bölümü 3 karakterden kısa
+    /// adreste yerel bölümden hiç karakter görünmez: <c>"***@***.com"</c>. Uzantısız alan adı <c>"***"</c> olur; biçimi
+    /// bozuk değerde (<c>@</c> yok, başta ya da sonda) hiçbir karakter görünmez: <c>"***"</c>.
+    /// </summary>
+    public static string? EmailLast2(string? email)
+    {
+        if (string.IsNullOrWhiteSpace(email)) return null;
+        var value = email.Trim();
+        var at = value.IndexOf('@');
+        if (at <= 0 || at == value.Length - 1) return "***";
+
+        var local = value[..at];
+        var domain = value[(at + 1)..];
+        var dot = domain.LastIndexOf('.');
+        var suffix = dot > 0 && dot < domain.Length - 1 ? domain[dot..] : "";
+        return $"***{(local.Length < 3 ? "" : local[^2..])}@***{suffix}";
+    }
+
+    /// <summary>Son 2 karakter <c>"*** ** "</c> önekiyle; 3 karakterden kısa değerde <c>"***"</c>.</summary>
+    private static string ShownLast2(string value) => value.Length < 3 ? "***" : "*** ** " + value[^2..];
+
+    /// <summary>
     /// "Ahmet Yıldız" → "A*** Y***". Tek kelime ise "A***".
     /// Destek vakasında "ilk harf eşleşmesi" için yeterli, gizlilik korur.
     /// </summary>

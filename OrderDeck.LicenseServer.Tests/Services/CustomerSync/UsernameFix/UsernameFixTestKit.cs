@@ -1,8 +1,12 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
+using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -12,9 +16,10 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// <summary>
 /// Yazım düzeltme testlerinin tohumu (InMemory ve gerçek SQL Server; spec 2026-12-22, plan Görev 4). Kimliği doğrulanmış
 /// kiracı, lisansı ve istemcisi <see cref="PaymentRequestTestKit"/>'ten (o da <see cref="SalesCommandTestKit"/>'ten); satırlar,
-/// takma adlar, ödeme istekleri ve banka kararları doğrudan veritabanına yazılır, okumalar uygulamanın DI'ından alınan
-/// servislerle yapılır. Kişisel veri yoktur: kullanıcı adları örnek yazımlardan üretilir, telefonlar <see cref="TestPhone"/>'dan,
-/// kimlikler her çağrıda.
+/// takma adlar, ödeme istekleri, banka kararları, siparişler, kargo dosyaları, bakiye, bağlar ve form gönderimleri doğrudan
+/// veritabanına yazılır, okumalar uygulamanın DI'ından alınan servislerle yapılır. Kişisel veri yoktur: kullanıcı adları
+/// örnek yazımlardan, adlar ve metinler kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN
+/// <see cref="TestTckn"/>'den.
 /// </summary>
 public sealed class UsernameFixTestKit
 {
@@ -165,6 +170,186 @@ public sealed class UsernameFixTestKit
             return Task.CompletedTask;
         });
 
+    // ── Önizleme tohumu ───────────────────────────────────────────────────────
+
+    /// <summary>Satırın sipariş ve dosya anahtarı: "N" hex (masaüstünün gönderdiği küçük harf).</summary>
+    public static string Hex(WpfCustomerProjection row) => row.Id.ToString("N");
+
+    /// <summary>Devredilmiş bir yayın; <paramref name="offBroadcastDay"/> verilirse o günün yayın dışı satış oturumu.</summary>
+    public async Task<Guid> SessionAsync(DateOnly? offBroadcastDay = null)
+    {
+        var id = await Sales.SeedSessionAsync(SalesCommandTestKit.Phase.Released);
+        if (offBroadcastDay is { } day)
+            await Sales.WithDbAsync(async db => (await db.StreamSessions.SingleAsync(s => s.Id == id)).OffBroadcastDay = day);
+        return id;
+    }
+
+    /// <summary>Satıra basılmış 100'lük bir sipariş, satırın platformu ve adıyla; yayın verilmezse yeni, devredilmiş bir
+    /// yayında. <paramref name="shape"/> onu iptale, kargo ücretine, yedeğe ya da oturumsuz satıra çevirebilir.</summary>
+    public Task<Order> OrderAsync(WpfCustomerProjection row, Guid? session = null, Action<Order>? shape = null) =>
+        Requests.SeedOrderAsync(Hex(row), 100m, session, o =>
+        {
+            o.Platform = row.Platform;
+            o.Username = row.Username;
+            shape?.Invoke(o);
+        });
+
+    /// <summary>Satırın kargo dosyası; verilen siparişler ona bağlanır.</summary>
+    public async Task<Shipment> FileAsync(WpfCustomerProjection row, ShipmentStatus status, params Order[] orders)
+    {
+        var file = await Sales.SeedShipmentAsync(Hex(row), status, orders.Sum(o => o.Price), derived: false);
+        if (orders.Length > 0)
+        {
+            var ids = orders.Select(o => o.Id).ToList();
+            await Sales.WithDbAsync(async db =>
+            {
+                foreach (var order in await db.Orders.Where(o => ids.Contains(o.Id)).ToListAsync())
+                {
+                    order.ShipmentId = file.Id;
+                    order.ShipmentSetAt = file.CreatedAt;
+                }
+            });
+        }
+        return file;
+    }
+
+    /// <summary>Satırın bakiye satırı.</summary>
+    public Task BalanceAsync(WpfCustomerProjection row, decimal amount) =>
+        Sales.WithDbAsync(db =>
+        {
+            db.CustomerBalances.Add(new CustomerBalance
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, WpfCustomerId = row.Id, Balance = amount,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satırın bir bakiye hareketi (iade alacağı).</summary>
+    public Task BalanceTransactionAsync(WpfCustomerProjection row, decimal amount) =>
+        Sales.WithDbAsync(db =>
+        {
+            db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, WpfCustomerId = row.Id, Amount = amount, Kind = "refund-full",
+                OriginalAmount = amount, CreatedByCustomerId = TenantId, CreatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satırın iade paketi ve <paramref name="source"/> siparişinden açık değişim notu.</summary>
+    public Task ReturnAsync(WpfCustomerProjection row, Order source) =>
+        Sales.WithDbAsync(db =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var batch = new ReturnBatch { LicenseId = LicenseId, Id = Guid.NewGuid(), WpfCustomerId = row.Id, CreatedAt = now };
+            db.ReturnBatches.Add(batch);
+            db.PendingExchanges.Add(new PendingExchange
+            {
+                LicenseId = LicenseId, Id = Guid.NewGuid(), BatchId = batch.Id, SourceOrderId = source.Id,
+                WpfCustomerId = row.Id, ProductId = Guid.NewGuid(), ProductVariantId = Guid.NewGuid(), CreatedAt = now,
+                Status = PendingExchangeStatus.Open,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satıra bağlı bir uygulama (Shopper) bağı, Shopper'ıyla.</summary>
+    public Task ShopperLinkAsync(WpfCustomerProjection row) =>
+        Sales.WithDbAsync(db =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var shopper = new Shopper
+            {
+                Id = Guid.NewGuid(), FullName = $"ad-{Guid.NewGuid():N}", Phone = TestPhone.NewE164(), PhoneVerifiedAt = now,
+                PasswordHash = $"h-{Guid.NewGuid():N}", Address = "-", CreatedAt = now, UpdatedAt = now,
+            };
+            db.Shoppers.Add(shopper);
+            db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+            {
+                Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = LicenseId, Platform = row.Platform,
+                Username = row.Username, WpfCustomerId = row.Id, JoinedAt = now,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satırın bir IBAN bağı (özeti üretilir, 64 küçük onaltılık hane).</summary>
+    public Task IbanMemoryAsync(WpfCustomerProjection row) =>
+        Sales.WithDbAsync(db =>
+        {
+            db.CustomerIbanMemories.Add(new CustomerIbanMemory
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, WpfCustomerId = row.Id,
+                IbanHash = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), IbanMasked = "TR**",
+                LearnedFrom = IbanMemorySource.HumanApproval, CreatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satırın onaylanmış bir ödemesi.</summary>
+    public Task PaymentAsync(WpfCustomerProjection row) =>
+        Sales.WithDbAsync(db =>
+        {
+            var at = DateTimeOffset.UtcNow.AddHours(-3);
+            db.Payments.Add(new Payment
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, Amount = 50m, PaidAt = at, ReferansNo = $"r-{Guid.NewGuid():N}",
+                Status = PaymentStatus.Approved, ApprovedAt = at, CreatedAt = at, UpdatedAt = at, WpfCustomerId = row.Id,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>Satıra bağlı bir WhatsApp sohbeti.</summary>
+    public Task WaConversationAsync(WpfCustomerProjection row) =>
+        Sales.WithDbAsync(db =>
+        {
+            db.WaConversations.Add(new WaConversation
+            {
+                Id = Guid.NewGuid(), LicenseId = LicenseId, CustomerPhone = TestPhone.NewE164(),
+                PhoneNumberId = $"p{Guid.NewGuid():N}", WpfCustomerId = row.Id, CreatedAt = DateTimeOffset.UtcNow,
+            });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>
+    /// Kiracının formuna bir gönderim; <paramref name="fields"/> platform alanlarını doldurur. Kiracının form ayarı yoksa
+    /// açılır (kiracı başına tek ayar). Ad, adres ve kimlik üretilir.
+    /// </summary>
+    public async Task<IntakeFormSubmission> FormAsync(string? phone, Action<IntakeFormSubmission> fields)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var submission = new IntakeFormSubmission
+        {
+            Id = Guid.NewGuid(), FullName = $"ad-{Guid.NewGuid():N}", Address = "-", Phone = phone, SubmittedAt = now,
+        };
+        fields(submission);
+        await Sales.WithDbAsync(async db =>
+        {
+            var configId = await db.IntakeFormConfigs.Where(c => c.CustomerId == TenantId)
+                .Select(c => (Guid?)c.Id).FirstOrDefaultAsync();
+            if (configId is null)
+            {
+                var config = new IntakeFormConfig
+                {
+                    Id = Guid.NewGuid(), CustomerId = TenantId, Slug = $"f-{Guid.NewGuid():N}"[..12],
+                    WhatsAppPhone = TestPhone.NewE164(), IsActive = true, CreatedAt = now, UpdatedAt = now,
+                };
+                db.IntakeFormConfigs.Add(config);
+                configId = config.Id;
+            }
+            submission.IntakeFormConfigId = configId.Value;
+            db.IntakeFormSubmissions.Add(submission);
+        });
+        return submission;
+    }
+
+    /// <summary>TCKN'nin şifreli hâli (uygulamanın <see cref="TcknProtector"/>'ü; her çağrıda farklı şifre).</summary>
+    public string Protect(string plain) => _factory.Services.GetRequiredService<TcknProtector>().Protect(plain)!;
+
+    /// <summary>Satırın kaydedilmiş hâli, değiştirilerek (önizlemeden sonra gelen yazım gibi).</summary>
+    public Task UpdateAsync(WpfCustomerProjection row, Action<WpfCustomerProjection> change) =>
+        Sales.WithDbAsync(async db =>
+            change(await db.WpfCustomerProjections.IgnoreQueryFilters().SingleAsync(p => p.Id == row.Id)));
+
     // ── Okuma ─────────────────────────────────────────────────────────────────
 
     /// <summary>Öznenin ham okuması (<see cref="UsernameFixSubjectReader.ReadAsync"/>), kilitsiz; kiracı verilmezse kitinki.</summary>
@@ -180,11 +365,45 @@ public sealed class UsernameFixTestKit
     public async Task<IReadOnlyList<string>> ReasonsAsync(WpfCustomerProjection wrong, WpfCustomerProjection real)
     {
         using var scope = _factory.Services.CreateScope();
-        var reader = scope.ServiceProvider.GetRequiredService<UsernameFixSubjectReader>();
-        var read = await reader.ReadAsync(TenantId, wrong.Id, real.Id, hold: false, CancellationToken.None);
-        var subject = read is UsernameFixSubjectResult.Found found
+        var subject = await SubjectAsync(scope.ServiceProvider, wrong, real);
+        return await scope.ServiceProvider.GetRequiredService<UsernameFixSubjectReader>()
+            .ReasonsAsync(subject, DateTimeOffset.UtcNow, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// T → R önizlemesi (<see cref="UsernameFixPreviewService.BuildAsync"/>), kilitsiz özneyle ve şimdiki anla; özne
+    /// bulunmazsa test düşer. <paramref name="personScope"/> verilirse servis kişi kapsamı ayarını ondan okur (satır kipi).
+    /// </summary>
+    public async Task<UsernameFixPreviewDto> PreviewAsync(
+        WpfCustomerProjection wrong, WpfCustomerProjection real, CustomerPersonScopeOptions? personScope = null)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var subject = await SubjectAsync(services, wrong, real);
+        var preview = personScope is null
+            ? services.GetRequiredService<UsernameFixPreviewService>()
+            : new UsernameFixPreviewService(
+                services.GetRequiredService<LicenseDbContext>(), services.GetRequiredService<UsernameFixSubjectReader>(),
+                services.GetRequiredService<UsernameAliasReader>(), services.GetRequiredService<UsernameFixForms>(),
+                services.GetRequiredService<TcknProtector>(), new FixedOptionsMonitor(personScope));
+        return await preview.BuildAsync(subject, DateTimeOffset.UtcNow, CancellationToken.None);
+    }
+
+    private async Task<UsernameFixSubject> SubjectAsync(
+        IServiceProvider services, WpfCustomerProjection wrong, WpfCustomerProjection real)
+    {
+        var read = await services.GetRequiredService<UsernameFixSubjectReader>()
+            .ReadAsync(TenantId, wrong.Id, real.Id, hold: false, CancellationToken.None);
+        return read is UsernameFixSubjectResult.Found found
             ? found.Subject
             : throw new InvalidOperationException($"Özne okunamadı: {read}");
-        return await reader.ReasonsAsync(subject, DateTimeOffset.UtcNow, CancellationToken.None);
+    }
+
+    /// <summary>Sabit kişi kapsamı ayarı (satır kipini sınamak için).</summary>
+    private sealed class FixedOptionsMonitor(CustomerPersonScopeOptions value) : IOptionsMonitor<CustomerPersonScopeOptions>
+    {
+        public CustomerPersonScopeOptions CurrentValue => value;
+        public CustomerPersonScopeOptions Get(string? name) => value;
+        public IDisposable? OnChange(Action<CustomerPersonScopeOptions, string?> listener) => null;
     }
 }

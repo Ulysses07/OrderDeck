@@ -1,0 +1,501 @@
+using FluentAssertions;
+using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using Xunit;
+using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.UsernameFixTestKit;
+
+namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
+
+/// <summary>
+/// Yazım düzeltme önizlemesinin gövdesi (spec 2026-12-22 §6, §7, §8, §16-2; plan Görev 4 dilim B),
+/// <see cref="UsernameFixPreviewService.BuildAsync"/> doğrudan, kilitsiz özneyle. Temel çift uygundur: formdan gelen
+/// telefonlu T ("ornekhesap…") ve sohbetten gelen telefonsuz R ("ornek_hesap…"), ikisi de grupsuz, aynı platformda; her
+/// senaryo yalnız kendi verisini ekler. Sayılar satırın kendisi ve kopyaları üzerindendir; kopyalı, gruplu ve istekli tohum
+/// ve sorguların SQL çevirisi <see cref="UsernameFixPreviewRelationalTests"/>'te. Kişisel veri yoktur: adlar ve metinler
+/// kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den.
+/// </summary>
+public sealed class UsernameFixPreviewTests : IClassFixture<ApiFactory>
+{
+    private readonly ApiFactory _factory;
+
+    public UsernameFixPreviewTests(ApiFactory factory) => _factory = factory;
+
+    /// <summary>
+    /// Ret önizlemeyi kesmez (spec §16-2): <c>phones-differ</c>'de de iki sütun, sayılar, sürüm belirteçleri ve sonuçlar
+    /// gelir, <c>eligible</c> false'tur. Telefon yalnız son iki haneyle görünür ve hiçbir zaman seçim birimi değildir.
+    /// </summary>
+    [Fact]
+    public async Task Ret_varken_govde_yine_tam_doner_eligible_false()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrongPhone = NewPhone();
+        var realPhone = NewPhone(wrongPhone);
+        var wrong = await kit.RowAsync(wrongName, wrongPhone, shape: r => r.FullName = NewName());
+        var real = await kit.RowAsync(realName, realPhone);
+        await kit.OrderAsync(wrong);
+        await kit.OrderAsync(real);
+        await kit.OrderAsync(real);
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Eligible.Should().BeFalse();
+        preview.Reasons.Should().Equal("phones-differ");
+        (preview.Wrong.CustomerId, preview.Wrong.Handle, preview.Wrong.FullName, preview.Wrong.OrderCount)
+            .Should().Be((Hex(wrong), wrongName, wrong.FullName, 1));
+        preview.Wrong.PhoneMasked.Should().Be("*** ** " + wrongPhone[^2..]);
+        (preview.Real.CustomerId, preview.Real.Handle, preview.Real.OrderCount).Should().Be((Hex(real), realName, 2));
+        preview.Real.PhoneMasked.Should().Be("*** ** " + realPhone[^2..]);
+        preview.Moves.Orders.Should().Be(1);
+        Convert.FromBase64String(preview.WrongVersion).Should().HaveCount(8, "sürüm belirteci ChangeSeq'in 8 baytıdır");
+        Convert.FromBase64String(preview.RealVersion).Should().HaveCount(8);
+        preview.RepresentativeAfter.CustomerId.Should().Be(Hex(real));
+        preview.Conflicts.Should().BeEmpty("telefon hiçbir zaman seçim birimi değildir");
+        preview.AliasOwner.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Sipariş, kargo dosyası, bakiye, iade paketi, değişim notu, bağ, ödeme ve sohbet ret değildir (S6, spec §6 "İzin
+    /// verilenler"). <c>moves</c> satır sayılarıdır: bakiye satırı 1, tutarı T'nin sütunundadır.
+    /// </summary>
+    [Fact]
+    public async Task Siparisli_dosyali_bakiyeli_iadeli_T_uygundur()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var sold = await kit.OrderAsync(wrong);
+        var returned = await kit.OrderAsync(wrong);
+        await kit.FileAsync(wrong, ShipmentStatus.Shipped, sold, returned);
+        await kit.BalanceAsync(wrong, 120.50m);
+        await kit.BalanceTransactionAsync(wrong, 100m);
+        await kit.BalanceTransactionAsync(wrong, 20.50m);
+        await kit.ReturnAsync(wrong, returned);
+        await kit.ShopperLinkAsync(wrong);
+        await kit.IbanMemoryAsync(wrong);
+        await kit.PaymentAsync(wrong);
+        await kit.WaConversationAsync(wrong);
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Eligible.Should().BeTrue("sipariş ve kargo dosyası için ret kodu yoktur (S6)");
+        preview.Reasons.Should().BeEmpty();
+        preview.Moves.Should().Be(new UsernameFixMovesDto(
+            Orders: 2, Shipments: 1, Balance: 1, BalanceTransactions: 2, ReturnBatches: 1, PendingExchanges: 1,
+            ShopperLinks: 1, IbanMemories: 1, Payments: 1, WaConversations: 1));
+        preview.Wrong.Balance.Should().Be(120.50m, "tutar sütundadır; moves.balance satır sayısıdır");
+        (preview.Wrong.OrderCount, preview.Wrong.ShipmentFileCount, preview.Wrong.ReturnBatchCount,
+                preview.Wrong.PendingExchangeCount)
+            .Should().Be((2, 1, 1, 1));
+        (preview.Real.OrderCount, preview.Real.ShipmentFileCount, preview.Real.Balance, preview.Real.ReturnBatchCount,
+                preview.Real.PendingExchangeCount)
+            .Should().Be((0, 0, 0m, 0, 0));
+    }
+
+    /// <summary>
+    /// Yön uyarısı (S6) canlı siparişleri sayar: iptal edilmemiş, kargo ücreti ve onaysız yedek olmayan; basılmamış da
+    /// canlıdır (spec §20). Eşitlikte uyarı yoktur; T'ninki çoksa uyarı çıkar ve düzeltme uygun kalır.
+    /// </summary>
+    [Fact]
+    public async Task Yon_uyarisi_yalniz_canli_siparis_coksa()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await kit.OrderAsync(wrong);
+        await kit.OrderAsync(wrong);
+        await kit.OrderAsync(wrong, shape: o => o.PrintedAt = null);
+        await kit.OrderAsync(wrong, shape: o => o.CancelledAt = DateTimeOffset.UtcNow);
+        await kit.OrderAsync(wrong, shape: o => o.CancelledAt = DateTimeOffset.UtcNow);
+        await kit.OrderAsync(wrong, shape: o => o.IsShippingFee = true);
+        await kit.OrderAsync(wrong, shape: o => o.IsTentativeBackup = true);
+        for (var i = 0; i < 3; i++) await kit.OrderAsync(real);
+
+        var even = await kit.PreviewAsync(wrong, real);
+        (even.Wrong.LiveOrderCount, even.Wrong.OrderCount, even.Real.LiveOrderCount).Should().Be((3, 7, 3));
+        even.DirectionWarning.Should().BeFalse("eşitlikte uyarı yok; iptal, kargo ücreti ve onaysız yedek sayılmaz");
+
+        await kit.OrderAsync(wrong);
+        var more = await kit.PreviewAsync(wrong, real);
+        more.Wrong.LiveOrderCount.Should().Be(4);
+        more.DirectionWarning.Should().BeTrue();
+        more.Eligible.Should().BeTrue("yön uyarısı ret değildir");
+    }
+
+    /// <summary>
+    /// Sohbet siparişi notu (spec §6): T'nin yayın dışı olmayan bir oturumda siparişi varsa. Yayın dışı satış oturumundaki ve
+    /// oturumsuz sipariş sayılmaz; R'nin sohbet siparişi T'nin notunu açmaz.
+    /// </summary>
+    [Fact]
+    public async Task Sohbet_notu_yalniz_yayin_ici_siparisle()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await kit.OrderAsync(wrong, await kit.SessionAsync(DateOnly.FromDateTime(DateTime.UtcNow)));
+        await kit.OrderAsync(wrong, shape: o => o.SessionId = null);
+        await kit.OrderAsync(real);
+
+        (await kit.PreviewAsync(wrong, real)).WrongHasChatOrders.Should().BeFalse(
+            "T'nin yalnız yayın dışı ve oturumsuz siparişi var");
+
+        await kit.OrderAsync(wrong);
+
+        (await kit.PreviewAsync(wrong, real)).WrongHasChatOrders.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// İki tarafın da açık (Pending/Held) dosyası varsa R düzeltmeden sonra iki açık dosyayla kalır (spec §7). Gönderilmiş ve
+    /// alıcı ödemeli dosya açık değildir; açık dosyalardaki etiket iptal edilmemiş bağlı siparişlerdir.
+    /// </summary>
+    [Fact]
+    public async Task Iki_acik_dosyada_openShipmentFilesAfter_2_ve_acik_etiket_sayisi()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var labelled = await kit.OrderAsync(wrong);
+        var cancelled = await kit.OrderAsync(wrong, shape: o => o.CancelledAt = DateTimeOffset.UtcNow);
+        await kit.FileAsync(wrong, ShipmentStatus.Pending, labelled, cancelled);
+        await kit.FileAsync(wrong, ShipmentStatus.Shipped, await kit.OrderAsync(wrong));
+        await kit.FileAsync(real, ShipmentStatus.Held, await kit.OrderAsync(real));
+        await kit.FileAsync(real, ShipmentStatus.RecipientPays, await kit.OrderAsync(real));
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.OpenShipmentFilesAfter.Should().Be(2);
+        (preview.Wrong.ShipmentFileCount, preview.Wrong.OpenShipmentFileCount, preview.Wrong.OpenFileLabelCount)
+            .Should().Be((2, 1, 1), "iptal edilmiş sipariş açık dosyanın etiketi sayılmaz");
+        (preview.Real.ShipmentFileCount, preview.Real.OpenShipmentFileCount, preview.Real.OpenFileLabelCount)
+            .Should().Be((2, 1, 1), "alıcı ödemeli dosya açık değildir");
+        preview.Moves.Shipments.Should().Be(2);
+        preview.Eligible.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Çakışma yalnız iki tarafı dolu ve farklı birimlerdedir (spec §7): tek tarafta dolu e-posta ve yalnız harf farkıyla
+    /// yazılmış adres çakışma değildir. Telefon hiçbir zaman çakışma birimi olmaz; iki dolu ve farklı telefon reddedilir (S3).
+    /// </summary>
+    [Fact]
+    public async Task Cakisma_yalniz_iki_dolu_ve_farkli_birimde_telefon_hic_yok()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var (district, city) = ($"ilce-{Guid.NewGuid():N}"[..12], $"il-{Guid.NewGuid():N}"[..10]);
+        var wrongTckn = TestTckn.NewValid();
+        var realTckn = OtherTckn(wrongTckn);
+        var wrongPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, wrongPhone, shape: r =>
+        {
+            r.FullName = NewName();
+            r.Email = $"{wrongName}@example.com";
+            (r.Address, r.District, r.City) = ("satir-1", district, city);
+            r.TcknProtected = kit.Protect(wrongTckn);
+        });
+        var real = await kit.RowAsync(realName, NewPhone(wrongPhone), shape: r =>
+        {
+            r.FullName = NewName();
+            (r.Address, r.District, r.City) = ("SATIR-1", district.ToUpperInvariant(), city.ToUpperInvariant());
+            r.TcknProtected = kit.Protect(realTckn);
+        });
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Reasons.Should().Equal("phones-differ");
+        preview.Conflicts.Should().Equal(
+            new UsernameFixConflictDto("fullName", wrong.FullName!, real.FullName!, "wrong"),
+            new UsernameFixConflictDto("tckn", "*** ** " + wrongTckn[^2..], "*** ** " + realTckn[^2..], "real"));
+        preview.Wrong.EmailMasked.Should().Be($"***{wrongName[^2..]}@***.com");
+        preview.Real.EmailMasked.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Ön seçim (spec §7): ad soyadda formun (T) değeri, damgası ne olursa olsun; adreste R'nin damgası daha yeniyse R, değilse
+    /// T; e-posta ve TCKN'de damgası daha yeni olan, eşitse R. Adres çakışması "İlçe / İl" metniyle gelir.
+    /// </summary>
+    [Fact]
+    public async Task On_secimler_fullName_wrong_adres_ve_email_damgaya_gore()
+    {
+        var kit = await CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var (older, newer) = (now.AddDays(-2), now.AddHours(-1));
+
+        var (realNewer, wrong, real) = await StampedConflictsAsync(kit,
+            name: (older, newer), address: (older, newer), email: (newer, older), tckn: (older, older));
+        Preselects(realNewer).Should().Equal(
+            ("fullName", "wrong"), ("address", "real"), ("email", "wrong"), ("tckn", "real"));
+        realNewer.Conflicts.Single(c => c.Unit == "address").Should().Be(new UsernameFixConflictDto(
+            "address", $"{wrong.District} / {wrong.City}", $"{real.District} / {real.City}", "real"));
+
+        var (wrongNewer, _, _) = await StampedConflictsAsync(kit,
+            name: (null, null), address: (newer, older), email: (older, newer), tckn: (newer, older));
+        Preselects(wrongNewer).Should().Equal(
+            ("fullName", "wrong"), ("address", "wrong"), ("email", "real"), ("tckn", "wrong"));
+
+        var (unstamped, _, _) = await StampedConflictsAsync(kit,
+            name: (null, null), address: (null, null), email: (null, null), tckn: (null, null));
+        Preselects(unstamped).Should().Equal(
+            ("fullName", "wrong"), ("address", "wrong"), ("email", "real"), ("tckn", "real"));
+    }
+
+    /// <summary>
+    /// TCKN çözülmüş değeriyle karşılaştırılır (spec §7): aynı değerin iki şifresi farklıdır, çakışma değildir. Maskeli
+    /// gösterim de çözülmüş değerin son iki hanesidir.
+    /// </summary>
+    [Fact]
+    public async Task Ayni_TCKN_farkli_sifrede_cakisma_degildir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var tckn = TestTckn.NewValid();
+        var (wrongCipher, realCipher) = (kit.Protect(tckn), kit.Protect(tckn));
+        wrongCipher.Should().NotBe(realCipher, "ön koşul: aynı değerin şifreleri farklıdır");
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.TcknProtected = wrongCipher);
+        var real = await kit.RowAsync(realName, shape: r => r.TcknProtected = realCipher);
+
+        var same = await kit.PreviewAsync(wrong, real);
+
+        same.Conflicts.Should().BeEmpty();
+        (same.Wrong.TcknMasked, same.Real.TcknMasked).Should().Be(("*** ** " + tckn[^2..], "*** ** " + tckn[^2..]));
+
+        var other = OtherTckn(tckn);
+        await kit.UpdateAsync(real, r => r.TcknProtected = kit.Protect(other));
+
+        (await kit.PreviewAsync(wrong, real)).Conflicts.Should().Equal(
+            new UsernameFixConflictDto("tckn", "*** ** " + tckn[^2..], "*** ** " + other[^2..], "real"));
+    }
+
+    /// <summary>
+    /// Seçimsiz sonuçlar (spec §7) yalnız iki taraf farklıyken gelir: izinler ve alıcı öder damga kuralıyla (en yeni cevap),
+    /// kara liste iki tarafın VEYA'sıyla; T'nin daha yeni "listede değil"i R'yi listeden çıkarmaz.
+    /// </summary>
+    [Fact]
+    public async Task Otomatik_sonuclar_ve_kara_liste_VEYA()
+    {
+        var kit = await CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var (older, newer) = (now.AddDays(-2), now.AddHours(-1));
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+        {
+            (r.WhatsAppConsent, r.WhatsAppConsentChangedAt) = (true, newer);
+            (r.SmsConsent, r.SmsConsentChangedAt) = (false, newer);
+            (r.RecipientPaysActive, r.RecipientPaysChangedAt) = (true, newer);
+            (r.IsBlacklisted, r.BlacklistChangedAt) = (false, newer);
+        });
+        var real = await kit.RowAsync(realName, shape: r =>
+        {
+            (r.WhatsAppConsent, r.WhatsAppConsentChangedAt) = (false, older);
+            (r.SmsConsent, r.SmsConsentChangedAt) = (true, older);
+            (r.RecipientPaysActive, r.RecipientPaysChangedAt) = (true, older);
+            (r.IsBlacklisted, r.BlacklistReason, r.BlacklistedAt, r.BlacklistChangedAt) = (true, "sebep", older, older);
+        });
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Automatic.Should().Equal(
+            new UsernameFixAutomaticDto("whatsAppConsent", "yes"),
+            new UsernameFixAutomaticDto("smsConsent", "no"),
+            new UsernameFixAutomaticDto("blacklist", "yes"));
+        (preview.Wrong.Blacklisted, preview.Real.Blacklisted).Should().Be((false, true));
+
+        var (laterName, earlierName) = NewSpellings();
+        var stale = await kit.RowAsync(laterName, NewPhone(), shape: r =>
+            (r.WhatsAppConsent, r.WhatsAppConsentChangedAt) = (true, older));
+        var current = await kit.RowAsync(earlierName, shape: r =>
+            (r.WhatsAppConsent, r.WhatsAppConsentChangedAt) = (false, newer));
+
+        (await kit.PreviewAsync(stale, current)).Automatic.Should().Equal(
+            new UsernameFixAutomaticDto("whatsAppConsent", "no"));
+    }
+
+    /// <summary>
+    /// Düzeltmeden sonraki temsil satırı (spec §7, Q14): kişi kipinde hedef gruptaki canlı üyeler eksi T arasından temsil
+    /// kuralıyla, telefonlu üçüncü üye X; ad kişinin adıdır (X'in). Satır kipinde (<c>CustomerPersonScope:Enabled=false</c>)
+    /// R; siparişsiz R'nin adı projeksiyon adıdır.
+    /// </summary>
+    [Fact]
+    public async Task Temsil_satiri_kisi_kipinde_telefonlu_X_satir_kipinde_R()
+    {
+        var kit = await CreateAsync(_factory);
+        var group = NewGroup();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName);
+        var real = await kit.RowAsync(realName, group: group, shape: r => r.FullName = NewName());
+        var other = await kit.RowAsync(phone: TestPhone.NewE164(), group: group, platform: "youtube",
+            shape: r => r.FullName = NewName());
+
+        var person = await kit.PreviewAsync(wrong, real);
+
+        person.Eligible.Should().BeTrue();
+        person.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(other), other.Username, other.FullName));
+
+        var row = await kit.PreviewAsync(wrong, real, new CustomerPersonScopeOptions { Enabled = false });
+
+        row.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(real), realName, real.FullName));
+    }
+
+    /// <summary>
+    /// Kartın düzeltmeden sonraki adı ad soyad seçimine bağlıysa boştur ve başlık değişir (spec §7, Q9). Aynı gruptaki telefonlu
+    /// üçüncü üye temsil satırıyken başlık onundur: ad seçimden bağımsızdır, düzeltme başlığı değiştirmez.
+    /// </summary>
+    [Fact]
+    public async Task Ad_soyad_cakisirken_displayName_null_ve_titleChanges_true()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = NewName());
+        var real = await kit.RowAsync(realName, shape: r => r.FullName = NewName());
+
+        var conflict = await kit.PreviewAsync(wrong, real);
+
+        conflict.Conflicts.Select(c => c.Unit).Should().Equal("fullName");
+        conflict.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(real), realName, null),
+            "kartın adı operatörün ad soyad seçimine bağlı");
+        conflict.TitleChanges.Should().BeTrue();
+
+        var group = NewGroup();
+        var (groupedWrongName, groupedRealName) = NewSpellings();
+        var groupedWrong = await kit.RowAsync(groupedWrongName, group: group, shape: r => r.FullName = NewName());
+        var groupedReal = await kit.RowAsync(groupedRealName, group: group, shape: r => r.FullName = NewName());
+        var representative = await kit.RowAsync(phone: TestPhone.NewE164(), group: group, platform: "youtube",
+            shape: r => r.FullName = NewName());
+
+        var kept = await kit.PreviewAsync(groupedWrong, groupedReal);
+
+        kept.Conflicts.Select(c => c.Unit).Should().Equal("fullName");
+        kept.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(
+            Hex(representative), representative.Username, representative.FullName));
+        kept.TitleChanges.Should().BeFalse("kartın başlığı düzeltmeden önce de sonra da temsil satırının");
+    }
+
+    /// <summary>
+    /// Grubu değişecek hesaplar (spec §8): 1. durumda T'nin grubundaki canlı asıl üyeler R'nin grubuna taşınır (silinmiş üye
+    /// ve kopya taşınmaz), 2. durumda R T'nin grubuna girer. T'deki dolu not kaybolacak diye gösterilir (spec §7).
+    /// </summary>
+    [Fact]
+    public async Task Grup_degisenler_ve_kaybolacak_not_listelenir()
+    {
+        var kit = await CreateAsync(_factory);
+        var wrongGroup = NewGroup();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), wrongGroup, shape: r => r.Notes = $"not-{Guid.NewGuid():N}");
+        var moved = await kit.RowAsync(group: wrongGroup, platform: "youtube");
+        await kit.RowAsync(group: wrongGroup, platform: "tiktok", shape: r => r.MarkPurged(DateTimeOffset.UtcNow));
+        await kit.RowAsync(group: wrongGroup, shape: r => r.MergedIntoId = moved.Id);
+        var real = await kit.RowAsync(realName, group: NewGroup());
+
+        var intoReal = await kit.PreviewAsync(wrong, real);
+
+        intoReal.GroupChanges.Should().Equal(new UsernameFixAccountDto(Hex(moved), moved.Username));
+        intoReal.LostNotes.Should().BeTrue();
+
+        var joinedGroup = NewGroup();
+        var (joiningWrongName, joiningRealName) = NewSpellings();
+        var joiningWrong = await kit.RowAsync(joiningWrongName, NewPhone(), joinedGroup);
+        await kit.RowAsync(group: joinedGroup, platform: "youtube");
+        var joiningReal = await kit.RowAsync(joiningRealName);
+
+        var intoWrongGroup = await kit.PreviewAsync(joiningWrong, joiningReal);
+
+        intoWrongGroup.GroupChanges.Should().Equal(new UsernameFixAccountDto(Hex(joiningReal), joiningRealName));
+        intoWrongGroup.LostNotes.Should().BeFalse("T'de not yok");
+    }
+
+    /// <summary>
+    /// Eski yazımla farklı telefonlu form sayısı (S5 kural 3): kiracının, T'nin platform alanı T'nin anahtarına eşleşen
+    /// (kırpılmış, harf duyarsız) ve telefonu dolu olup ne T'ninkine ne R'ninkine eşit gönderimleri. Telefonsuz form, başka
+    /// yazım, başka platform alanı ve başka kiracının formu sayılmaz. YouTube'da kanal kimliği doluysa o eşleşir.
+    /// </summary>
+    [Fact]
+    public async Task Farkli_telefonlu_form_sayisi()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrongPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, wrongPhone);
+        var real = await kit.RowAsync(realName);
+        await kit.FormAsync(wrongPhone, f => f.InstagramUsername = wrongName);
+        await kit.FormAsync(null, f => f.InstagramUsername = wrongName);
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = wrongName);
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = $" {wrongName.ToUpperInvariant()} ");
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = realName);
+        await kit.FormAsync(NewPhone(wrongPhone), f => f.TikTokUsername = wrongName);
+        var stranger = await CreateAsync(_factory);
+        await stranger.FormAsync(NewPhone(wrongPhone), f => f.InstagramUsername = wrongName);
+
+        (await kit.PreviewAsync(wrong, real)).OtherPhoneForms.Should().Be(2);
+
+        var (phonelessName, phonedName) = NewSpellings();
+        var realPhone = NewPhone();
+        var phoneless = await kit.RowAsync(phonelessName);
+        var phoned = await kit.RowAsync(phonedName, realPhone);
+        await kit.FormAsync(realPhone, f => f.InstagramUsername = phonelessName);
+        await kit.FormAsync(NewPhone(realPhone), f => f.InstagramUsername = phonelessName);
+
+        (await kit.PreviewAsync(phoneless, phoned)).OtherPhoneForms.Should().Be(1, "R'nin telefonuyla gelen form listededir");
+
+        var channel = "UC" + Guid.NewGuid().ToString("N")[..22];
+        var channelPhone = NewPhone();
+        var youTubeWrong = await kit.RowAsync(channel, channelPhone, platform: "youtube");
+        var youTubeReal = await kit.RowAsync(platform: "youtube");
+        await kit.FormAsync(NewPhone(channelPhone),
+            f => (f.YouTubeChannelId, f.YouTubeUsername) = (channel, $"h{Guid.NewGuid():N}"));
+        await kit.FormAsync(NewPhone(channelPhone),
+            f => (f.YouTubeChannelId, f.YouTubeUsername) = ("UC" + Guid.NewGuid().ToString("N")[..22], channel));
+
+        (await kit.PreviewAsync(youTubeWrong, youTubeReal)).OtherPhoneForms.Should().Be(1,
+            "kanal kimliği doluysa form onunla eşleşir, tanıtıcı alanıyla değil");
+    }
+
+    // ── Yardımcılar ───────────────────────────────────────────────────────────
+
+    private static string NewGroup() => $"g-{Guid.NewGuid():N}";
+
+    private static string NewName() => $"ad-{Guid.NewGuid():N}";
+
+    /// <summary>Verilenden farklı geçerli bir TCKN.</summary>
+    private static string OtherTckn(string than)
+    {
+        while (true)
+        {
+            var tckn = TestTckn.NewValid();
+            if (tckn != than) return tckn;
+        }
+    }
+
+    private static IEnumerable<(string Unit, string Preselect)> Preselects(UsernameFixPreviewDto preview) =>
+        preview.Conflicts.Select(c => (c.Unit, c.Preselect));
+
+    /// <summary>Dört seçim biriminin dördü de iki tarafta dolu ve farklı bir uygun çift, birimlerin damgaları verilen
+    /// (T, R) çiftleriyle; önizlemesi ve iki satır.</summary>
+    private static async Task<(UsernameFixPreviewDto Preview, WpfCustomerProjection Wrong, WpfCustomerProjection Real)>
+        StampedConflictsAsync(UsernameFixTestKit kit,
+            (DateTimeOffset? Wrong, DateTimeOffset? Real) name, (DateTimeOffset? Wrong, DateTimeOffset? Real) address,
+            (DateTimeOffset? Wrong, DateTimeOffset? Real) email, (DateTimeOffset? Wrong, DateTimeOffset? Real) tckn)
+    {
+        var (wrongName, realName) = NewSpellings();
+        var wrongTckn = TestTckn.NewValid();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            Fill(r, kit.Protect(wrongTckn), name.Wrong, address.Wrong, email.Wrong, tckn.Wrong));
+        var real = await kit.RowAsync(realName, shape: r =>
+            Fill(r, kit.Protect(OtherTckn(wrongTckn)), name.Real, address.Real, email.Real, tckn.Real));
+        return (await kit.PreviewAsync(wrong, real), wrong, real);
+
+        static void Fill(WpfCustomerProjection r, string tcknCipher, DateTimeOffset? nameAt, DateTimeOffset? addressAt,
+            DateTimeOffset? emailAt, DateTimeOffset? tcknAt)
+        {
+            (r.FullName, r.FullNameChangedAt) = (NewName(), nameAt);
+            (r.Address, r.District, r.City, r.AddressChangedAt) =
+                ($"satir-{Guid.NewGuid():N}", $"ilce-{Guid.NewGuid():N}"[..12], $"il-{Guid.NewGuid():N}"[..10], addressAt);
+            (r.Email, r.EmailChangedAt) = ($"e{Guid.NewGuid():N}@example.com", emailAt);
+            (r.TcknProtected, r.TcknChangedAt) = (tcknCipher, tcknAt);
+        }
+    }
+}
