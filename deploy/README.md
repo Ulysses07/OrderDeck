@@ -216,6 +216,16 @@ OffBroadcast__MinClientVersion=
 # etkilenmez. Kural lisansta açılmadan önce yazılmalı.
 OrderReturns__MinClientVersion=
 
+# Yanlış yazılmış adı düzelt (spec 2026-12-22 §17). docker-compose.yml'de
+# listeli; boş ya da yazılmazsa "false". Yalnız panelin aday arama, önizleme ve
+# uygulama uçlarını açar: kapalıyken onlar 404 döner ve kartta düzeltme girişi
+# çıkmaz. Takma adları kapatmaz: takma ad bakışı (form, senkron itişi, Shopper),
+# kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır ve kimlik kuralı her
+# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır. Açmak ya da
+# geri dönüşte kapatmak için `true`/`false` yaz ve
+# `docker compose up -d license-server`.
+CustomerUsernameFix__Enabled=
+
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.
 # Wh'nin (ortak bakiyenin WPF değişikliklerini — W-havuz — taşıyan ilk Velopack
 # sürümü) numarası. Wh yayımlanana kadar BOŞ kalır: boşken

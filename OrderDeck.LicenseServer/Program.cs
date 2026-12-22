@@ -200,6 +200,13 @@ public class Program
         builder.Services.Configure<OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions>(
             builder.Configuration.GetSection(OrderDeck.LicenseServer.Services.CustomerSync.CustomerPersonScopeOptions.Section));
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonScopeReader>();
+        // Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı (CustomerUsernameFix__Enabled, varsayılan
+        // false) yalnız aday arama, önizleme ve uygulamayı açar; okuyanlar her istekte IOptionsMonitor ile okur. Takma ad
+        // okuyucusu anahtardan bağımsızdır (§9).
+        builder.Services.Configure<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions>(
+            builder.Configuration.GetSection(
+                OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section));
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameAliasReader>();
         // Ortak bakiye (spec 2026-10-11): kişi, çekim grubu okuyucuları, grup geri alması, toplanmış liste.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalance>();
         // Ortak bakiye denetimi (§7.3, §8.1): CLI person-balance verify kendi örneğini kurar, günlük iş DI'dan.

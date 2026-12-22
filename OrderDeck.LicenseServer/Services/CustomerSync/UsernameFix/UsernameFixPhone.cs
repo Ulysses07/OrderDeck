@@ -1,0 +1,29 @@
+using OrderDeck.LicenseServer.Services.IntakeForm;
+
+namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+
+/// <summary>
+/// Yazım düzeltmesinin telefon eşitliği (spec 2026-12-22 §6): ret kuralı, takma ad yedeği ve form listesi hep bununla
+/// karşılaştırır. Birleşik müşteri tasarımının §9.1 uyarı kuralıyla aynıdır (masaüstünde
+/// <c>MergeConfirmViewModel.PhoneKey</c>): sabit hat ve yabancı numara da yakalanır. Shopper yolları bunu değil OTP'li
+/// <c>WpfCustomerLinkMatcher.PhoneProves</c>'u kullanır.
+/// </summary>
+public static class UsernameFixPhone
+{
+    /// <summary>Karşılaştırma anahtarı: <see cref="PhoneNormalizer.NormalizeTr"/>; o null ise yalnız rakamlar, baştaki
+    /// "90" ya da "0" atılarak. Rakam kalmazsa null.</summary>
+    public static string? KeyOf(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone)) return null;
+        if (PhoneNormalizer.NormalizeTr(phone) is { } normalized) return normalized;
+
+        var digits = new string(phone.Where(char.IsDigit).ToArray());
+        if (digits.StartsWith("90", StringComparison.Ordinal)) digits = digits[2..];
+        else if (digits.StartsWith('0')) digits = digits[1..];
+        return digits.Length == 0 ? null : digits;
+    }
+
+    /// <summary>İki telefon eşit mi: iki anahtar da dolu ve ordinal eşit. Boş telefon hiçbir telefona eşit değildir.</summary>
+    public static bool Same(string? a, string? b)
+        => KeyOf(a) is { } left && KeyOf(b) is { } right && string.Equals(left, right, StringComparison.Ordinal);
+}

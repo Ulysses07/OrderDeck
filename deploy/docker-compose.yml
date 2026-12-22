@@ -257,6 +257,14 @@ services:
       # reddedilir, açılmamış lisans etkilenmez. `:?` DEĞİL `:-`: eksik satır
       # `config -q` kapısını düşürüp deploy'u kilitlemesin.
       OrderReturns__MinClientVersion: "${OrderReturns__MinClientVersion:-}"
+      # Yanlış yazılmış adı düzelt (spec 2026-12-22 §17): kapatma anahtarı.
+      # Kapalıyken panelin aday arama, önizleme ve uygulama uçları 404 döner,
+      # kartta düzeltme girişi çıkmaz. Takma ad bakışı (form, senkron itişi,
+      # Shopper), kartın "eski yazım" satırı, Kaldır ve kimlik kuralı
+      # anahtardan bağımsızdır; yapılmış düzeltmeler kalır. Varsayılan "false"
+      # ZORUNLU, boş string DEĞİL: bool binder'ı boşu çeviremez (IntakeLogin
+      # dersi). `:-` boş .env satırını da "false" yapar.
+      CustomerUsernameFix__Enabled: "${CustomerUsernameFix__Enabled:-false}"
       # Eleman başına bölüm yetkisi (spec 2026-12-17). MinClientVersion = ilk
       # kutucuklu web ve Android panel paketinin ortak sürümü (masaüstü değil).
       # Kutucukları açılmış lisansın elemanı X-OrderDeck-Panel-Version başlığı

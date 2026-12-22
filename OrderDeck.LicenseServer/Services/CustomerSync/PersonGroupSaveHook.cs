@@ -43,7 +43,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// kalmamış" kalemi sayar (Ayır'ın sonucundan ayırt edilemez). Ters yön — son canlı üye ayrılırken eşzamanlı bir kayıt
 /// g'ye canlı üye ekler, silinmiş üye hedefe gider — "önce ayrılış, sonra katılma" sırasının sonucudur; kural bozulmaz.
 /// <b>İkinci pencere — bayat köken:</b> "nereden ayrıldı" izleyicinin <c>OriginalValue</c>'sudur, yani satırın
-/// yüklendiği anki numara, kayıt anındaki değil; projeksiyonda <c>GroupId</c> için jeton yok (yalnız <c>PurgedAt</c>).
+/// yüklendiği anki numara, kayıt anındaki değil; projeksiyonda <c>GroupId</c> için jeton yok (yalnız <c>PurgedAt</c> ve
+/// <c>MergedIntoId</c>).
 /// Senkronda yükleme ile kayıt arası bütün partinin işlenme süresidir. Aynı satıra bu arada başka bir yazıcı (bir iş ya
 /// da öbür PC'nin senkronu) <c>GroupId</c> yazıp commit ederse bu kayıt onu sessizce ezer (kayıp güncelleme) ve kanca
 /// bayat numaraya bakar ya da hiç ayrılma görmez. Örnek: <c>--at-twins</c> grupsuz asıl kayıt C'yi kopyaya dönen T'nin

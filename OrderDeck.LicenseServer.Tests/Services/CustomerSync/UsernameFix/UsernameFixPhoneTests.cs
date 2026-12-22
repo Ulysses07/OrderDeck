@@ -1,0 +1,74 @@
+using FluentAssertions;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Tests.TestHelpers;
+using Xunit;
+
+namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
+
+/// <summary>
+/// Yazım düzeltmesinin telefon eşitliği (spec 2026-12-22 §6): anahtar <c>PhoneNormalizer.NormalizeTr</c>; o null ise
+/// yalnız rakamlar, baştaki "90" ya da "0" atılarak. Boş ya da rakamsız telefon hiçbir telefona eşit değildir. Saf,
+/// fikstürsüz; numaralar her koşuda üretilir.
+/// </summary>
+public sealed class UsernameFixPhoneTests
+{
+    [Fact]
+    public void Ayni_cebin_farkli_yazimlari_esittir()
+    {
+        var e164 = TestPhone.NewE164();
+        var national = e164[3..];
+        string[] writings =
+        [
+            e164,
+            "0" + national,
+            $"90 {national[..3]} {national[3..6]} {national[6..8]} {national[8..]}",
+        ];
+
+        foreach (var a in writings)
+            foreach (var b in writings)
+                UsernameFixPhone.Same(a, b).Should().BeTrue("{0} ile {1} aynı cep numarası", a, b);
+        writings.Select(UsernameFixPhone.KeyOf).Should().OnlyContain(key => key == e164);
+        UsernameFixPhone.Same(e164, Different(e164, TestPhone.NewE164)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Sabit_hat_rakamlariyla_karsilastirilir()
+    {
+        // Baştaki rakam 0 ya da 9 değil: yerel numaranın kendisi "0" ya da "90" ile başlamasın.
+        var seven = "4" + TestPhone.Digits(6);
+        var other = Different(seven, () => "4" + TestPhone.Digits(6));
+
+        UsernameFixPhone.Same("0212" + seven, "+90 212" + seven).Should().BeTrue();
+        UsernameFixPhone.Same("0212" + seven, "+90 212" + other).Should().BeFalse();
+
+        // Alan kodsuz yazılmış hat NormalizeTr'den geçmez: yalnız rakamları, baştaki "0" atılarak karşılaştırılır.
+        var local = $"{seven[..3]} {seven[3..5]} {seven[5..]}";
+        UsernameFixPhone.KeyOf(local).Should().Be(seven);
+        UsernameFixPhone.Same(local, "0" + seven).Should().BeTrue();
+        UsernameFixPhone.Same(local, other).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Bos_telefon_hicbir_seye_esit_degildir()
+    {
+        var phone = TestPhone.NewE164();
+
+        UsernameFixPhone.Same(null, null).Should().BeFalse();
+        UsernameFixPhone.Same("", "").Should().BeFalse();
+        UsernameFixPhone.Same("", phone).Should().BeFalse();
+        UsernameFixPhone.Same(phone, null).Should().BeFalse();
+        UsernameFixPhone.Same("  ", "  ").Should().BeFalse();
+        UsernameFixPhone.Same("yok", "yok").Should().BeFalse("rakamı olmayan değer telefon değildir");
+        UsernameFixPhone.Same("0", "0").Should().BeFalse("öneki atılınca rakam kalmıyor");
+        UsernameFixPhone.KeyOf(null).Should().BeNull();
+        UsernameFixPhone.KeyOf("yok").Should().BeNull();
+        UsernameFixPhone.KeyOf("0").Should().BeNull();
+    }
+
+    private static string Different(string value, Func<string> next)
+    {
+        var other = next();
+        while (other == value) other = next();
+        return other;
+    }
+}
