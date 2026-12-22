@@ -158,6 +158,51 @@ public sealed class ShopperMeConsentRevokeTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Hesap_silme_bagli_TUM_markalara_RET_yazar()
+    {
+        // Toplu SMS kitlesi markanın İYS onaylarından çözülüyor; silinen
+        // hesabın İYS satırı Onay kalsaydı kişi yeniden kampanya alırdı
+        // (purge telefonu boşalttıktan sonra başka hiçbir eleme kalmaz).
+        var (_, codeA) = await SeedBroadcasterAsync(BrandA);
+        var (licenseB, _) = await SeedBroadcasterAsync(BrandB);
+
+        var client = _factory.CreateClient();
+        var phone = UniquePhone();
+
+        var reg = await client.PostAsJsonAsync("/api/v1/shopper/auth/register",
+            new RegisterRequest(codeA, "Delete User", phone, NewPassword(),
+                "Ankara", "youtube", "revokeuser", SmsConsent: true));
+        reg.StatusCode.Should().Be(HttpStatusCode.Created);
+        var auth = (await reg.Content.ReadFromJsonAsync<AuthResponse>())!;
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            await LinkAsync(db, auth.ShopperId, licenseB);
+            (await db.IysConsents.SingleAsync(c => c.Recipient == phone && c.BrandCode == BrandA))
+                .Status.Should().Be(IysConsentStatus.Onay, "kayıtta onay verildi");
+        }
+
+        var resp = await client.DeleteAsync("/api/v1/shopper/me");
+        resp.StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        using var check = _factory.Services.CreateScope();
+        var checkDb = check.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var rows = await checkDb.IysConsents.AsNoTracking()
+            .Where(c => c.Recipient == phone)
+            .ToListAsync();
+        rows.Should().HaveCount(2, "silme, kişinin bağlı olduğu iki markaya da gitmeli");
+        rows.Should().OnlyContain(c => c.Status == IysConsentStatus.Ret);
+        rows.Select(c => c.BrandCode).Should().BeEquivalentTo(new[] { BrandA, BrandB });
+
+        var shopper = await checkDb.Shoppers.AsNoTracking().SingleAsync(s => s.Id == auth.ShopperId);
+        shopper.DeletedAt.Should().NotBeNull();
+        shopper.SmsConsent.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Boolean_zaten_false_iken_de_RET_uretilir()
     {
         var (_, codeA) = await SeedBroadcasterAsync(BrandA);
