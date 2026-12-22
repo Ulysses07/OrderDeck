@@ -419,6 +419,11 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Expectations.PaymentExpectationReader>();
         // Yazım düzeltmenin açık ödeme isteği soruları (spec 2026-12-22 §6, §8): beklenti okuyucusunun açık kayıtlarından; salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixOpenRequests>();
+        // Yazım düzeltmenin öznesi ve ön koşulları (spec 2026-12-22 §6, §8): T ile R'nin ham okuması, kişileri ve ret kodları.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixSubjectReader>();
+        // Yazım düzeltme önizlemesi (spec 2026-12-22 §16-2): eski yazıma eşleşen form gönderimleri ve önizleme gövdesi; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixForms>();
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixPreviewService>();
         // Tahsisin tek yazıcısı (spec 2026-10-10 §4.2, §5.3; S3b): tahsis satırları ve tahsis yazan ya da geri alan yolların
         // kayıt jetonu artışı yalnız buradandır (finish ve kiranın süre dolumu jetonu kendi yazımlarında artırır); kaydetmez,
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.

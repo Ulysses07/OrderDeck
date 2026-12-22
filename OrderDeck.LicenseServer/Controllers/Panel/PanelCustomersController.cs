@@ -392,9 +392,10 @@ public sealed class PanelCustomersController : ControllerBase
 
     /// <summary>
     /// Kişinin gösterilecek adı (spec 2026-12-21 §6): üyeler temsil kuralı sırasında verilir; temsil satırının adı
-    /// (<see cref="ResolveDisplayName"/>), boşsa sıradaki ilk canlı üyeninki. KVKK ile silinmiş üyeden ad alınmaz.
+    /// (<see cref="ResolveDisplayName"/>), boşsa sıradaki ilk canlı üyeninki. KVKK ile silinmiş üyeden ad alınmaz. Yazım
+    /// düzeltme önizlemesi kartın düzeltmeden sonraki adını da bununla hesaplar (<c>UsernameFixPreviewService</c>).
     /// </summary>
-    private static string? PersonName(IEnumerable<(bool Purged, string? FullName, string? DisplayName)> ordered)
+    internal static string? PersonName(IEnumerable<(bool Purged, string? FullName, string? DisplayName)> ordered)
     {
         foreach (var (purged, fullName, displayName) in ordered)
             if (!purged && ResolveDisplayName(fullName, displayName) is { } name && !string.IsNullOrWhiteSpace(name))
