@@ -1524,6 +1524,113 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         (await RecordShapesAsync(v.Seed)).Should().BeEquivalentTo(expected, "çağıranın bayat shopper örneği baştan denemeye girmez");
     }
 
+    /// <summary>
+    /// Yazım düzeltmesi (spec 2026-12-22 §10 adım 4): <see cref="WpfCustomerProjection.MergedIntoId"/> eşzamanlılık jetonudur.
+    /// Silme bağlantının kaydını (T) asıl kayıt diye okuduktan sonra ve kaydetmeden önce T kopyaya döner (yazım düzeltmesi T'yi
+    /// R'ye katar; birleştirme işi de): silmenin UPDATE'i 0 satır etkiler. Çakışma kaydın yeniden denemesinin süzgecine uymaz,
+    /// eskiden ham çıkardı (silme talepleri sayfası 500, talebin izleyicisi kirli). Artık işlem geri alınır, izleyici ayrılır ve
+    /// silme bir kez baştan dener: taze okuma bağlantının kaydını kopya zinciriyle asıl kayda (R) çözer, silme biter. Rakip
+    /// yazım silmenin kaydından hemen önce ayrı bağlamda koşar (<see cref="RaceSaveHook"/>).
+    /// </summary>
+    [Fact]
+    public async Task Projeksiyon_okunduktan_sonra_kopyaya_donerse_silme_bir_kez_bastan_dener_tamamlanir()
+    {
+        var s = await SeedAsync();
+        var realId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap");
+        var hook = new RaceSaveHook();
+        var merged = false;
+        hook.Once(async () =>
+        {
+            await MergeConcurrentlyAsync(s.WpfCustomerId, realId);
+            merged = true;
+        });
+        ShopperPurgeResult? result;
+        await using (var db = NewDb(hook))
+            result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull("ikinci deneme taze okur ve biter");
+        merged.Should().BeTrue("rakip yazım silmenin ilk kaydından önce commit etti");
+        hook.ConcurrencyFailures.Should().Be(1, "ilk deneme projeksiyonun jetonunda düştü");
+        await using var verify = NewDb(interceptor: null);
+        var wrong = await verify.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .SingleAsync(c => c.Id == s.WpfCustomerId);
+        wrong.MergedIntoId.Should().Be(realId, "rakip yazım ezilmez");
+        (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == realId)).PurgedAt
+            .Should().NotBeNull("bağlantının kaydı kopya zinciriyle asıl kayda çözülür; silme onu siler");
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("[Silindi]");
+        (await verify.ShopperBroadcasterLinks.AsNoTracking().CountAsync(l => l.ShopperId == s.ShopperId)).Should().Be(0);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence
+            .Should().BeNull("kopyaya bağlı eşleşme arama kümesinde");
+        var records = await verify.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == s.ShopperId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == "WpfCustomerProjections.PersonalFields").Which.RowCount
+            .Should().Be(1, "geri alınan denemenin kaydı ikilenmez");
+        records.Should().ContainSingle(r => r.Target == "Shoppers.FullName+Phone+Address+Email+TcProtected");
+    }
+
+    /// <summary>
+    /// <see cref="Projeksiyon_okunduktan_sonra_kopyaya_donerse_silme_bir_kez_bastan_dener_tamamlanir"/>'in iki kez çakışan eşi:
+    /// baştan denemede de okunan asıl kayıt (R) kaydetmeden önce kopyaya döner (R → S). Bugünkü kural: meşgul iletisi
+    /// (<see cref="BankDecisionExclusiveBusyException"/>), hiçbir satır yazılmaz, izleyici boş; talep açık kalır, rakip yazımlar
+    /// durur.
+    /// </summary>
+    [Fact]
+    public async Task Projeksiyon_iki_denemede_de_kopyaya_donerse_BusyMessage_hicbir_sey_yazilmaz()
+    {
+        var s = await SeedAsync();
+        var realId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap");
+        var nextId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap2");
+        var hook = new RaceSaveHook();
+        var merges = new Queue<(Guid Copy, Guid Into)>([(s.WpfCustomerId, realId), (realId, nextId)]);
+        hook.Always(async () =>
+        {
+            if (merges.TryDequeue(out var merge)) await MergeConcurrentlyAsync(merge.Copy, merge.Into);
+        });
+        await using (var db = NewDb(hook))
+        {
+            var act = () => Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+            await act.Should().ThrowAsync<BankDecisionExclusiveBusyException>().WithMessage(BankDecisionExclusiveLock.BusyMessage);
+            db.ChangeTracker.Entries().Should().BeEmpty("düşen silme izleyicide iz bırakmaz");
+        }
+
+        merges.Should().BeEmpty("iki deneme de kaydetmeye ulaştı");
+        hook.ConcurrencyFailures.Should().Be(2, "yalnız bir kez baştan denenir");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("Ornek Musteri",
+            "silme tek işlemdir, geri alındı");
+        (await verify.ShopperBroadcasterLinks.AsNoTracking().CountAsync(l => l.ShopperId == s.ShopperId)).Should().Be(1);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence.Should().Be(s.Marker);
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == s.ShopperId)).Should().Be(0);
+        var rows = await verify.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .Where(c => c.LicenseId == s.LicenseId).ToDictionaryAsync(c => c.Id);
+        rows[s.WpfCustomerId].MergedIntoId.Should().Be(realId, "rakip yazımlar durur");
+        rows[realId].MergedIntoId.Should().Be(nextId);
+        rows.Values.Should().OnlyContain(c => c.PurgedAt == null, "hiçbir kayıt silinmedi");
+    }
+
+    /// <summary>Lisansta silinen shopper'a bağlı olmayan bir asıl kayıt (birleştirmenin hedefi).</summary>
+    private async Task<Guid> SeedCanonicalAsync(Guid licenseId, string username)
+    {
+        await using var db = NewDb(interceptor: null);
+        var row = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = username, UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        db.WpfCustomerProjections.Add(row);
+        await db.SaveChangesAsync();
+        return row.Id;
+    }
+
+    /// <summary>Birleştirmenin kopyaya yazdığı gibi (yazım düzeltmesi, <c>CustomerMergeCore</c>): kişisel alanlar boşalır,
+    /// <see cref="WpfCustomerProjection.MergedIntoId"/> hedefi gösterir. Ayrı bağlamda kaydedilir.</summary>
+    private async Task MergeConcurrentlyAsync(Guid copyId, Guid intoId)
+    {
+        await using var other = NewDb(interceptor: null);
+        var copy = await other.WpfCustomerProjections.SingleAsync(c => c.Id == copyId);
+        copy.ScrubPersonal();
+        copy.MergedIntoId = intoId;
+        await other.SaveChangesAsync();
+    }
+
     /// <summary>Silme talepleri sayfasının modeli, silmeyle aynı bağlamda (sayfanın gerçek kapsamı gibi); yönetici kimliği üretilir.</summary>
     private static DeletionRequestsModel PageOf(LicenseDbContext db, ShopperPurgeService purge, IAuditService audit, string adminName)
     {
