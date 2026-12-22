@@ -3,6 +3,28 @@ using OrderDeck.LicenseServer.Domain;
 namespace OrderDeck.LicenseServer.Services.CustomerSync;
 
 /// <summary>
+/// <see cref="CustomerSyncFields"/>'in birimleri; birleştirmede alan kuralından çıkarmak için
+/// (<see cref="CustomerSyncFields.Without"/>, yazım düzeltme spec 2026-12-22 §7). İzinler ve alıcı ödemeli burada yok:
+/// onlar her yolda damga kuralıyla birleşir.
+/// </summary>
+[Flags]
+public enum CustomerFieldUnits
+{
+    None = 0,
+    DisplayName = 1,
+    FullName = 2,
+    GroupId = 4,
+    /// <summary>Adres bloğu: Address + City + District, tek damga.</summary>
+    Address = 8,
+    Phone = 16,
+    Email = 32,
+    Tckn = 64,
+    /// <summary>Kara liste bloğu: IsBlacklisted + BlacklistReason + BlacklistedAt, tek damga.</summary>
+    Blacklist = 128,
+    Notes = 256,
+}
+
+/// <summary>
 /// Bir müşterinin senkronlanan alanları ve her BİRİMİN damgası (istemcide
 /// düzenleme anı). Birim = tek alan, ya da ayrılırsa anlamsızlaşan blok:
 /// adres (Address+City+District, <see cref="AddressChangedAt"/>) ve kara
@@ -111,4 +133,25 @@ public sealed record CustomerSyncFields
         WhatsAppConsent = false, WhatsAppConsentChangedAt = null,
         SmsConsent = false, SmsConsentChangedAt = null,
     };
+
+    /// <summary>Seçilen birimlerin değeri VE damgası boşalır (yazım düzeltme spec 2026-12-22 §7). Boş ve damgasız
+    /// birimi <see cref="CustomerFieldMerge.Apply"/> hiçbir hedefe yazmaz: damga kuralı damga ister, doldurma kipi boş
+    /// değerle doldurmaz. Böylece çıkarılan birim, kaynağın damgası daha yeni olsa da hedefe geçmez; onu çağıran
+    /// kendisi yazar. Kara listede bayrak da false olur (doldurma kipi yalnız "listede"yi taşır).</summary>
+    public CustomerSyncFields Without(CustomerFieldUnits units)
+    {
+        var f = this;
+        if (units.HasFlag(CustomerFieldUnits.DisplayName)) f = f with { DisplayName = null, DisplayNameChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.FullName)) f = f with { FullName = null, FullNameChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.GroupId)) f = f with { GroupId = null, GroupIdChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Address))
+            f = f with { Address = null, City = null, District = null, AddressChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Phone)) f = f with { Phone = null, PhoneChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Email)) f = f with { Email = null, EmailChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Tckn)) f = f with { TcknProtected = null, TcknChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Blacklist))
+            f = f with { IsBlacklisted = false, BlacklistReason = null, BlacklistedAt = null, BlacklistChangedAt = null };
+        if (units.HasFlag(CustomerFieldUnits.Notes)) f = f with { Notes = null, NotesChangedAt = null };
+        return f;
+    }
 }

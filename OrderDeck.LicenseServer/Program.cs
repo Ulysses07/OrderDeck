@@ -292,6 +292,9 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.SalesReleaseRepairJob>();
         // Komut günlüğünün 90 günlük saklaması (§4.9); takvim ScheduleSalesSyncJobs'ta.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Sync.SalesCommandLogRetentionJob>();
+        // Birleştirme çekirdeği (yazım düzeltme spec 2026-12-22 §7): kimlik birleştirme işi kendi örneğini kendi bağlamı
+        // ve birleştiricisinden kurar; bu kayıt yazım düzeltmenin servisleri için.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerMergeCore>();
         // Kimlik anahtarı onarımının B1 çakışma politikası çağırır (CLI
         // merge-customer-identities kendi örneğini kurar).
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdentityMergeJob>();

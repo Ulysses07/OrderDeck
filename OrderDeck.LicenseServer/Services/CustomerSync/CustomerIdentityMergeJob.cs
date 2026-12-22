@@ -172,6 +172,7 @@ public sealed class CustomerIdentityMergeJob
 
     private readonly LicenseDbContext _db;
     private readonly CustomerIdentityMerger _merger;
+    private readonly CustomerMergeCore _core;
     private readonly ILogger<CustomerIdentityMergeJob> _log;
 
     public CustomerIdentityMergeJob(
@@ -179,6 +180,8 @@ public sealed class CustomerIdentityMergeJob
     {
         _db = db;
         _merger = merger;
+        // Kurucu değişmez: işi elle kuran yerler (CLI, testler) çekirdeği de aynı bağlam ve birleştiriciyle alır.
+        _core = new CustomerMergeCore(db, merger);
         _log = log ?? NullLogger<CustomerIdentityMergeJob>.Instance;
     }
 
@@ -479,49 +482,23 @@ public sealed class CustomerIdentityMergeJob
         // Geçici kopyalardan taşınan bağlantılar (ayrılmışlar dahil):
         // kanıt aşağıda, bütün kopyalar ve silme uygulandıktan SONRA.
         var provisionalLinks = new List<ShopperBroadcasterLink>();
-        foreach (var copy in others)
-        {
-            // Her kopya alan kaynağıdır, iki süzgeçle: Shopper'ın açtığı
-            // geçici kopyadan yalnız DAMGALI birimler (yayıncının kararı;
-            // damgasız birim kaydolanın kendi beyanı — boş telefonu doldursa
-            // kanıt kendiliğinden geçerdi); silinmiş kopyanın boşaltılmış
-            // kişisel birimleri hiç (oradaki "damgalı boş" bilinçli silme
-            // değil). Kara liste ve not gibi yayıncı kararları böylece
-            // ikisinden de kaybolmaz.
-            var fields = CustomerSyncFields.From(copy);
-            if (copy.CreatedByShopper) fields = fields.StampedOnly();
-            if (copy.PurgedAt is not null) fields = fields.WithoutScrubbedUnits();
-            CustomerFieldMerge.Apply(canonical, fields);
-            // Taşımadan ÖNCE yüklenir (izlenen örnekler): birleştirici aynı
-            // örneklerin WpfCustomerId'sini asıl kayda çevirir. Ayrılmış
-            // bağlantılar DAHİL: birleştirici onları da taşır ve
-            // ShopperPurgeService ayrılmış bağlantıdan ulaştığı projeksiyonu
-            // da siler — kanıtsız kalsa saldırganın KVKK silme talebi asıl
-            // kaydı silerdi.
-            if (copy.CreatedByShopper)
-                provisionalLinks.AddRange(await _db.ShopperBroadcasterLinks
-                    .Where(l => l.LicenseId == licenseId && l.WpfCustomerId == copy.Id)
-                    .Include(l => l.Shopper)
-                    .ToListAsync(ct));
-            // Kopyanın boşaltılması silme kararı DEĞİL: PurgedAt'e dokunulmaz
-            // (eşzamanlılık jetonu — aç/kapa yapmak eşzamanlı bir purge'ü ezerdi).
-            // Kopyaya dönen satırın UpdatedAt'i KORUNUR (zincirden düzleştirilenler
-            // de): PR-1 tarafında okuyan yok; elle PR-1 öncesi bir imaja dönülürse
-            // eski `since` (kopya filtresi yok) yeni zamanlı kopyaları bütün
-            // bilgisayarlara ikinci müşteri olarak yeniden dağıtırdı (bkz.
-            // deploy/README "PR-1 geri dönüş tabanı"). Satır yine yazılır:
-            // rowversion ilerler, değişiklik akışı yönlendirmeyi taşır.
-            copy.ScrubPersonal();
-            copy.MergedIntoId = canonical.Id;
-
-            var chained = await _db.WpfCustomerProjections.IgnoreQueryFilters()
-                .Where(p => p.LicenseId == licenseId && p.MergedIntoId == copy.Id)
-                .ToListAsync(ct);
-            foreach (var alias in chained)
-                alias.MergedIntoId = canonical.Id;
-
-            await _merger.RepointReferencesAsync(licenseId, copy.Id, canonical.Id, ct);
-        }
+        // Alan aktarımı, boşaltma, yönlendirme, zincir düzleştirme ve başvuru
+        // taşıma çekirdekte (yazım düzeltme de kullanır); seçenekler varsayılan.
+        await _core.ApplyMergeAsync(licenseId, canonical, others, new CustomerMergeOptions(
+            BeforeRetire: async (copy, cancellation) =>
+            {
+                // Taşımadan ÖNCE yüklenir (izlenen örnekler): birleştirici aynı
+                // örneklerin WpfCustomerId'sini asıl kayda çevirir. Ayrılmış
+                // bağlantılar DAHİL: birleştirici onları da taşır ve
+                // ShopperPurgeService ayrılmış bağlantıdan ulaştığı projeksiyonu
+                // da siler — kanıtsız kalsa saldırganın KVKK silme talebi asıl
+                // kaydı silerdi.
+                if (copy.CreatedByShopper)
+                    provisionalLinks.AddRange(await _db.ShopperBroadcasterLinks
+                        .Where(l => l.LicenseId == licenseId && l.WpfCustomerId == copy.Id)
+                        .Include(l => l.Shopper)
+                        .ToListAsync(cancellation));
+            }), ct);
         if (anyPurged)
         {
             var purgedAt = rows.Where(r => r.PurgedAt is not null && !r.CreatedByShopper).Min(r => r.PurgedAt!.Value);
@@ -625,12 +602,12 @@ public sealed class CustomerIdentityMergeJob
     /// <summary>İki taraf da dolu (boşluktan ibaret değil) ama farklı
     /// (<see cref="CustomerFieldMerge.SameText"/>: kırpılmış, harf ve I/İ/ı/i
     /// farkı yok).</summary>
-    private static bool Conflicting(string? canonicalValue, string? copyValue)
+    internal static bool Conflicting(string? canonicalValue, string? copyValue)
         => !string.IsNullOrWhiteSpace(canonicalValue) && !string.IsNullOrWhiteSpace(copyValue)
            && !CustomerFieldMerge.SameText(canonicalValue, copyValue);
 
     /// <summary>Bkz. <see cref="Report.AddressConflicts"/>.</summary>
-    private static bool AddressConflicting(WpfCustomerProjection canonical, WpfCustomerProjection copy)
+    internal static bool AddressConflicting(WpfCustomerProjection canonical, WpfCustomerProjection copy)
     {
         if (BlockEmpty(canonical) || BlockEmpty(copy)) return false;
         (string? A, string? B)[] parts =
