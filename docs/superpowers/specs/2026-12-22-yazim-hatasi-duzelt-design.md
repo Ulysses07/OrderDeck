@@ -1,8 +1,8 @@
 # Yanlış yazılmış adı düzelt (gerçek birleştirme) — tasarım
 
-Tarih: 2026-12-22 · Durum: sahip kararları S1–S5 bağlayıcı (22.12); kurucu kararları ve kurucu sorularının cevapları "(karar: Claude)" diye işaretli. Dallar: sunucu `fix/yazim-hatasi-duzelt` (bu ağaç), tabanı `fix/birlesik-musteri-grup` @ `0ad161dc` (PR #603, GroupId kişi kapsamı); panel `OrderDeck-Mobile`, yeni dal (okuma `grup-okuma` ağacından yapıldı). Karar notu: `codex-pm/birlesen-musteri/yazim-hatasi-duzelt.md`; bu belge onu bu dalın koduna göre yeniden doğrular ve farklı olduğu yerde onun yerine geçer. Satır numaraları `0ad161dc`'ye göredir. Sunucu yolları `OrderDeck.LicenseServer/` altındadır, panel yolları `apps/panel/src/` altındadır.
+Tarih: 2026-12-22 · Durum: sahip kararları S1–S6 bağlayıcı (22.12); kurucu kararları ve kurucu sorularının cevapları "(karar: Claude)" diye işaretli. Dallar: sunucu `fix/yazim-hatasi-duzelt` (bu ağaç), tabanı `fix/birlesik-musteri-grup` @ `0ad161dc` (PR #603, GroupId kişi kapsamı); panel `OrderDeck-Mobile`, yeni dal (okuma `grup-okuma` ağacından yapıldı). Karar notu: `codex-pm/birlesen-musteri/yazim-hatasi-duzelt.md`; bu belge onu bu dalın koduna göre yeniden doğrular ve farklı olduğu yerde onun yerine geçer. Satır numaraları `0ad161dc`'ye göredir. Sunucu yolları `OrderDeck.LicenseServer/` altındadır, panel yolları `apps/panel/src/` altındadır.
 
-Kısaltmalar: **T** = yazım hatalı satır (ör. `@ornekhesap`; formdan gelen telefon, adres, KVKK onayı; sipariş yok). **R** = gerçek satır (ör. `@ornek_hesap`; siparişler burada, telefon yok).
+Kısaltmalar: **T** = yazım hatalı satır (ör. `@ornekhesap`; formdan gelen telefon, adres, KVKK onayı; çoğunlukla siparişsiz, ama S6'dan beri siparişi ve kargo dosyası olabilir). **R** = gerçek satır (ör. `@ornek_hesap`; siparişler burada, telefon yok).
 
 ## 1. Amaç ve neden
 
@@ -32,7 +32,7 @@ Bu iş T'yi R'nin kopyası yapar (`MergedIntoId`). Form verisi R'ye geçer, T he
 - İş kilit almaz (`:474-562`) ve denetim kaydı yazmaz.
 
 **Taşınan ve taşınmayan referanslar** (`Services/CustomerSync/CustomerIdentityMerger.cs:85-236`):
-- Taşınır: siparişler (`:101-111`), kargolar (`:113-115`), Shopper bağları, ayrılmışlar dahil (`:117-119`), bakiye hareketleri (`:121-123`), bakiye (R'ye toplanır, T'nin satırı 0 kalır, `:138-172`), IBAN bağları (`:180-212`), eşleşmeler (`:216-222`), ödemeler (`:226-228`), WhatsApp sohbetleri (`:230-232`).
+- Taşınır: siparişler (`:101-111`; `UpdatedAt = now`, `SyncVersion` bilerek artırılmaz `:106-110`), kargo dosyaları (`:113-115`; `UpdatedAt = now`), Shopper bağları, ayrılmışlar dahil (`:117-119`), bakiye hareketleri (`:121-123`), bakiye (R'ye toplanır, T'nin satırı 0 kalır, `:138-172`), IBAN bağları (`:180-212`), eşleşmeler (`:216-222`), ödemeler (`:226-228`), WhatsApp sohbetleri (`:230-232`).
 - Taşınmaz: SMS kampanya alıcısı (bilerek, `:28-29`); `ReturnBatch`, `PendingExchange`, `PaymentShipmentStep.CustomerKey`, `PersonBalanceBaseline`, ödeme isteği sahibi ve üyeleri (`Domain/PaymentRequestRecord.cs:56,66`, `Domain/PaymentRequestMember.cs:17`), banka kararı (`Domain/Bank/BankDecisionEvent.cs:59`).
 - Taşınmayanların okuyucuları kopyayı çözer: değişim notu (`Services/Returns/ReturnQueries.cs:270-279`, `:297`), iade bildirimi (`Services/Returns/ReturnNotificationJob.cs:316-323`), banka kargo adımı (`Services/Bank/Shipping/PaymentShipmentStepRunner.cs:376,442,448,576,715,1035`; `ShippingStepCandidates.cs:174,248-249`; `ShippingStepDecisionService.cs:330`), kişi bakiye doğrulayıcısı (`Services/CustomerSync/PersonBalanceVerifier.cs:320-326,494-497`). Ödeme isteği ve banka kararı da kopyayı çözen ya da kişiye bakmayan okuyuculardan okunur; tek istisna grupsuz çiftteki açık ödeme isteğidir: saklı kişi anahtarı `c:{T}` R'ye kaymaz (§6).
 
@@ -49,6 +49,8 @@ Bu iş T'yi R'nin kopyası yapar (`MergedIntoId`). Form verisi R'ye geçer, T he
 - **S1 "2" — gerçek hesap arama kutusuyla seçilir.** Yalnız bağlı hesaplar değil, herhangi bir müşteri. Arama aynı lisans, aynı platform, asıl ve silinmemiş satırlarla sınırlıdır; `CreatedByShopper` satırlar ve T dışarıdadır. T'nin grubu varsa üyeleri en üstte hızlı seçim olarak durur. Her satırda tanıtıcı, görünen ad, sipariş sayısı, son sipariş tarihi ve maskeli telefon görünür. T her zaman eylemin başlatıldığı hesaptır: kartın hesabı ya da gruplu kartta "Bağlı hesaplar"da seçilen hesap.
 - **S2 "2" — "Müşteriler" kutusu işaretli her eleman basabilir.** Sunucuda `[PanelAccess(PanelSection.Customers)]`, panelde `can(access, "customers")` (§2). Denetim kaydı işlemi yapanı yazar: sahip Id'si ya da eleman Id'si.
 - **S3 "1" — iki telefon farklıysa reddedilir.** İki satırda da telefon dolu ve normalize edilince farklıysa işlem yapılmaz. Metin: "Telefonlar farklı, bunlar farklı kişiler olabilir. Aynı kişiyse masaüstünde Seçilenleri Birleştir ile bağla." Biri boşsa sorun yok.
+  - **Kişi düzeyine genişletildi** (karar: Claude). Karşılaştırma satır değil kişi üzerinedir. T tarafının kümesi: T'nin kişisinin (T'nin grubu, grupsuzsa yalnız T) bütün canlı asıl üyelerinin normalize, boş olmayan telefonları. R tarafının kümesi aynı kuralla R'nin kişisinden. İki küme de boş değilse ve ortak hiçbir telefon yoksa ret: `phones-differ`, metin aynı. Bir küme boşsa sorun yok. T ile R zaten aynı gruptaysa kişi ikisini de içerir; o zaman yalnız T satırı ile R satırı karşılaştırılır (ikisi dolu ve farklıysa ret). Neden: R'nin grubunda başka telefonlu bir üye varken telefonsuz R üzerinden farklı telefonlu T'nin kişisi sessizce o kişiye katılırdı (§4 ters hedef). Kilit altında yeniden denetlenir (§10). Önizleme grubu değişecek hesapları listeler (§8).
+- **S6 "1" — T'nin siparişi ve kargo dosyası olabilir (22.12).** `wrong-has-orders` ve `wrong-has-shipments` ret kodları düştü. Siparişler ve kargo dosyaları R'ye taşınır; `RepointReferencesAsync` bunu zaten yapar (`Services/CustomerSync/CustomerIdentityMerger.cs:101-111`, `:113-115`). Önizleme hesap başına sayıları gösterir: sipariş, kargo dosyası, açık dosyalardaki etiket. T'nin canlı (iptal edilmemiş) siparişi R'ninkinden çoksa kırmızı uyarı çıkar: "Yön ters olabilir, doğru hesabı mı seçtin?" Bu bir **uyarıdır, ret değil**; Birleştir düğmesi durur. Taşımanın sonuçları §7 "Siparişler ve kargo dosyaları (S6)"tadır.
 - **S4 "1" — takma ad kalıcıdır.** Kartta "eski yazım: @…" satırı ve yanında "Kaldır" düğmesi durur (aynı yetki). Kaldırmak yalnız bundan sonraki bağlamayı durdurur, birleştirmeyi geri almaz. S5'ten sonra Kaldır seyrek gerekir. Onay ekranı riski tek cümleyle söyler (S5 ile yeni hâli): sohbet hiçbir zaman yönlendirilmez; eski yazımla ve farklı telefonla gelen form ayrı müşteri olur ve uyarı verir.
 - **S5 "1" — takma ad yalnız elle yazılan kaynaklarda uygulanır (22.12).** Yazım hatası yalnız elle yazılan kaynaktan gelir: kayıt formu ile Shopper kaydı ve katılması. Sohbet ve yorumdaki kullanıcı adını platform verir; eski yazıma eşit bir sohbet adı gerçekten başka bir hesaptır. Kurallar ("telefon eşit" her yerde §6'daki normalize karşılaştırmadır):
   1. **Sohbet ve yorum kaynakları** (her platformun WPF sohbet alımı, sunucunun Instagram yorum işi, platformun verdiği her kullanıcı adı): takma ad hiç uygulanmaz. Gerçek bir @eski-yazım hesabı olağan yeni müşteri olur.
@@ -64,16 +66,17 @@ Bu iş T'yi R'nin kopyası yapar (`MergedIntoId`). Form verisi R'ye geçer, T he
 - **Hedef:**
   - T, R'nin kopyası olur; T her ekrandan kalkar, kart R'nin tanıtıcısıyla görünür.
   - Form verisi (telefon, adres, e-posta, TCKN, ad soyad, izinler) kurallı biçimde R'ye geçer.
-  - T'ye yazılmış para, bağ ve referanslar R'de görünür.
+  - T'ye yazılmış para, bağ ve referanslar R'de görünür; T'nin siparişleri ve kargo dosyaları R'ye taşınır (S6).
   - Yanlış yazım elle yazılan yollardan yeniden asıl kayıt olarak doğmaz: T'nin kendi formları, telefonu R'ninkine eşit form, telefonla kanıtlanan Shopper bağı, yeni bilgisayarda form oynatma (S5).
   - Eski yazımla gelen sohbet ve farklı telefonlu form ayrı müşteri olur; farklı telefonlu form R'nin kartında uyarı verir (S5).
   - Yalnız sunucu ve panel deploy'u; masaüstü sürümü gerekmez.
 - **Hedef dışı:**
   - masaüstünde düğme;
   - kimlik anahtarı kuralı değişikliği, bulanık eşleşme, "benzer ad var" önerisi;
-  - siparişi olan T (v1 ön koşulu, §6);
+  - kargo dosyalarının otomatik birleştirilmesi: T'nin dosyaları R'ye olduğu gibi geçer (§7, S6);
+  - siparişlerin kendi `Username`/`DisplayName` alanlarının yeniden yazılması (tarihî kayıt, §7);
   - farklı platformdaki hesapların birleştirilmesi (bu `GroupId`'nin işi);
-  - iade ve genel aramanın eski yazımı bulması;
+  - iade ve genel aramanın eski yazımı bulması (T'nin taşınan siparişi varsa genel arama onu sipariş metninden eski yazımla bulur ve R'yi gösterir; yan etkidir, kabul);
   - form gönderiminin (`IntakeFormSubmission`) silinmesi; ayrı hukuk kararı olarak kalır;
   - WPF'te takma ad ya da yönlendirme okuyan her iş (`FindExistingForIntake`, mezar taşı). Eskiden isteğe bağlı 0.9.17+ işiydi; S5 ile düştü (§11).
 - **Ters hedef:**
@@ -102,7 +105,7 @@ T ve R ham okunur, `IgnoreQueryFilters` ile. `LocateForTenantAsync` kullanılmaz
 
 | Kod | Koşul | Neden | Panel metni |
 |---|---|---|---|
-| (404) | Kapatma anahtarı kapalı; T ya da R bu kiracının değil, GUID değil ya da sunucuda projeksiyonu yok | Bugünkü panel kuralı (`PanelOffBroadcastSalesController.cs:182-188` deseni) | — (düğme görünmez) |
+| (404) | Kapatma anahtarı kapalı (yalnız aday arama, önizleme ve uygulama; §17); T ya da R bu kiracının değil, GUID değil ya da sunucuda projeksiyonu yok | Bugünkü panel kuralı (`PanelOffBroadcastSalesController.cs:182-188` deseni) | — (düğme görünmez) |
 | (409 `different-license`) | T ve R farklı lisansta | Kiracının birden çok lisansı olabilir | "Hesaplar farklı lisanslarda." |
 | `same-account` | T = R | — | "Aynı hesap seçildi." |
 | `different-platform` | Platformlar farklı | Farklı platform `GroupId`'nin işi | "Hesaplar farklı platformda. Bağlamak için Seçilenleri Birleştir'i kullan." |
@@ -110,11 +113,14 @@ T ve R ham okunur, `IgnoreQueryFilters` ile. `LocateForTenantAsync` kullanılmaz
 | `real-not-canonical` | R kopya | Arama yalnız asıl kayıt döner; arada kopya olduysa bayattır | "Seçilen hesap değişti, yeniden ara." |
 | `wrong-purged`, `real-purged` | T ya da R KVKK ile silinmiş | Silinmiş R'ye alan yazılmaz (`CustomerFieldMerge.cs:42`); silinmiş T silinmeyi R'ye yayar (`CustomerIdentityMergeJob.cs:449,525-532`) | "Silinmiş hesapla düzeltme yapılamaz." |
 | `wrong-shopper-created`, `real-shopper-created` | `CreatedByShopper` | O satırların kendi devralma yolu var (`LicensesWpfCustomersSyncController.cs:545-603`) | "Bu hesap uygulamadan açılmış, düzeltilemez." |
-| `wrong-has-orders` | T'nin ya da kopyalarının siparişi var | v1 kalkanı: arama her çifte izin verdiği için etkin bir gerçek hesabın başkasına eritilmesini önler. Siparişin kendi Username'i yanlış yazımda kalırdı (`Domain/Order.cs:27-29`). | "Bu hesabın siparişi var. Yanlış yazım düzeltmesi yalnız siparişsiz hesapta yapılır." |
-| `wrong-has-shipments` | T'nin kargo dosyası var | Aynı kalkan | "Bu hesabın kargo dosyası var." |
-| `phones-differ` | İkisinde de telefon dolu ve farklı (S3) | Farklı kişi olabilir | S3 metni |
+| `phones-differ` | Kişi düzeyinde (S3, karar: Claude): T'nin kişisinin ve R'nin kişisinin canlı asıl üyelerinden toplanan normalize telefon kümeleri ikisi de dolu ve ortak telefon yok. T ile R aynı gruptaysa yalnız iki satır: ikisi dolu ve farklı. | Farklı kişi olabilir | S3 metni |
+| `alias-exists` | T'nin anahtarında (`LicenseId`, `Platform`, `IdentityKeyOf(T.Username)`) kaldırılmamış takma ad var (karar: Claude, §20) | Takma ad tekil indeksi ikinci satırı almaz (§9). T, eski yazımla sonradan açılmış başka bir asıl kayıttır (S5 kural 1); eski takma adı sessizce kaldırmak öbür kişinin bağlamasını operatöre sormadan keserdi. | "Bu yazım zaten @… hesabına bağlı. Önce o hesabın kartından eski yazımı Kaldır, sonra tekrar dene." |
 | `open-payment-request` | T'de açık ödeme isteği (sahip ya da üye) var ve T ile R aynı gruptan değil (karar: Claude, Q4) | Grupsuzda saklı kişi anahtarı `c:T` kalır, R'ninki `c:R` olur (`Services/Sync/PaymentRequests/PaymentPersonKey.cs:46-47`); açık istek bölünürdü. Aynı grupta `g:G` birleştirmeden sonra da aynıdır. Aşağıdaki okuyucu kuralına bakın. | "Bu hesaba açık bir ödeme isteği var. İstek kapanınca ya da iki hesabı önce Seçilenleri Birleştir ile bağlayınca tekrar dene." |
 | `person-key-change-open-request` | Grup kuralı (§8) R'nin ya da T'nin grubundaki bir üyenin grubunu değiştiriyor ve o üyenin bugünkü kişi anahtarında açık ödeme isteği var (karar: Claude) | Açık isteğin anahtarı bölünürdü (critic boşluk 3) | "Bu kişinin açık ödeme isteği var. İstek kapanınca tekrar dene." |
+
+**Ret değil, uyarı** (önizlemede, Birleştir düğmesi durur):
+- **Yön uyarısı** (S6): T'nin canlı siparişi R'ninkinden çoksa kırmızı kutu: "Yön ters olabilir, doğru hesabı mı seçtin?" ve iki sayı. Canlı sipariş (karar: Claude): `CancelledAt` boş, kargo ücreti değil (`IsShippingFee`), onaysız yedek değil (`IsTentativeBackup`); satırın kendisi ve kopyaları üzerinden sayılır (`Side.orderCount` ile aynı küme). Eşitlikte uyarı yok.
+- **Sohbet siparişi notu** (karar: Claude): T'nin yayın dışı olmayan bir oturumda siparişi varsa (`StreamSession.OffBroadcastDay` boş, `Domain/StreamSession.cs:56`) T'nin adı sohbette platformdan gelmiştir, yani gerçek bir hesaptır. S5 kural 1 gereği o hesabın sonraki sohbet satışları R'ye gitmez, yeni müşteri açar (§9 #1). Sarı not: "@ornekhesap sohbette satış yapmış. Bu gerçek bir hesapsa sonraki sohbet satışları ayrı müşteri açar. İki hesap aynı kişiyse yazım düzeltme yerine Seçilenleri Birleştir'i kullan."
 
 **`customer-not-synced` yok** (karar: Claude). T panel kartından, R sunucu aramasından gelir; ikisinin de projeksiyonu her zaman vardır. Projeksiyonu olmayan GUID mevcut desendeki gibi 404 döner (`PanelOffBroadcastSalesController.cs:186-188`): "sunucuda yok" ile "başka kiracının" ayırt edilmez.
 
@@ -122,11 +128,13 @@ T ve R ham okunur, `IgnoreQueryFilters` ile. `LocateForTenantAsync` kullanılmaz
 - **Banka kararı:** `WpfCustomerId`'yi okuyan yerler şunlar. Ölçüm yalnız dolu mu boş mu diye bakar (`Services/Bank/BankDecisionMetrics.cs:110-120,210`). Saklama işi alanı yaşa göre boşaltır (`Services/Bank/BankDataRetentionJob.cs:165-173`). KVKK silmeleri arama kümesine birleştirilmiş kopyaları katar (`BankSubjectScrub.DecisionEventsOf`, `Services/Bank/BankSubjectScrub.cs:397-403`; çağıranlar `ShopperPurgeService.cs:592-593`, küme `SearchCustomersAsync` `:922` içinde `WithMergedCopiesAsync` ile; `BankSubjectRequestService.cs:378-380,407`). Öneri kuralı hareket + öneri çiftine bakar (`ShopperPurgeService.cs:1050-1066`); T'nin olayları kopya olarak zaten 3d kümesindedir. Öbür okumalar olayı hareket, ödeme, istek ya da adım Id'siyle bulur, müşteriye bakmaz (`BankTransferReader.cs:458,519,686`; `PaymentShipmentSteps.cs:318,382`; `Shipping/ShippingStepDecisionService.cs:819,865`; `Shipping/ShortageTracker.cs:1334`; `BankPaymentDecisionService.cs:1762,1833,1984,2092,2528-2574`). Sonuç: banka kararı grup ne olursa olsun izinlidir; eski `bank-decision-other-person` ret kodu düştü.
 - **Ödeme isteği:** sahip karşılaştırması iki tarafı bugünkü asıl kayda çözer (`PaymentPersonResolver.cs:141-149`). Üye araması kopyaları katar (`:117-131`; kullanım `Services/Bank/Expectations/PaymentExpectationReader.cs:763-775`). Beklenti ayrıntısı üyeleri asıl kayda çözer (`PaymentExpectationReader.cs:851`). Görev 2'de ayrıca doğrulanacaklar: `PaymentExpectationReader.cs:472`, `Services/Bank/Expectations/PaymentAllocationWriter.cs:132-140`, `Shipping/ShortageTracker.cs:1177-1190`, `PaymentRequestLeaseService.cs:438,488`, `PaymentRequestRecordService.cs:232`. Saklı kişi anahtarı ise okuyucunun çözemeyeceği bir değerdir. Bu yüzden aynı grup kuralı geçerlidir: aynı grupta `g:G` durur, izin; grupsuz çiftte T'de açık istek varsa ret (`open-payment-request`). Kapanmış istek yalnız geçmiştir, izinlidir.
 
-**İzin verilenler** (önizleme sayar; işin raporu, `CustomerIdentityMergeJob.cs:192-243`, bakiye, hareket, IBAN bağı, eşleşme, ödeme, WhatsApp sohbeti ve bağı sayar ama iade paketi, değişim notu ve banka kargo adımını saymaz): bakiye ve hareketleri (taşınır), iade paketi ve değişim notu (zincirle çözülür), banka kargo adımı (okuyucular çözer), banka kararı ve kapanmış ödeme isteği (yukarıdaki okuyucu kuralı), IBAN bağı, eşleşme, ödeme, WhatsApp sohbeti, Shopper bağı (taşınır). PR #603'ten sonra T temsil satırı olduğu için bunlar T'de sık görülür.
+**İzin verilenler** (önizleme sayar; işin raporu, `CustomerIdentityMergeJob.cs:192-243`, bakiye, hareket, IBAN bağı, eşleşme, ödeme, WhatsApp sohbeti ve bağı sayar ama iade paketi, değişim notu ve banka kargo adımını saymaz): siparişler ve kargo dosyaları (taşınır, S6; `RepointCounts.Orders`/`Shipments`, `CustomerIdentityMerger.cs:81-83`), bakiye ve hareketleri (taşınır), iade paketi ve değişim notu (zincirle çözülür), banka kargo adımı (okuyucular çözer), banka kararı ve kapanmış ödeme isteği (yukarıdaki okuyucu kuralı), IBAN bağı, eşleşme, ödeme, WhatsApp sohbeti, Shopper bağı (taşınır). PR #603'ten sonra T temsil satırı olduğu için bunlar T'de sık görülür.
 
 **"Aynı grup"** `CustomerGroup` kuralıdır: iki `GroupId` boş değil ve ordinal eşit (`OrderDeck.Core/Customers/CustomerGroup.cs:17`; sunucu `PersonMembership.IsGrouped`, `Services/CustomerSync/PersonMembership.cs:21`, ordinal eşitlik `:33`).
 
 **Telefon karşılaştırması:** anahtar sunucu `PhoneNormalizer.NormalizeTr` (`Services/IntakeForm/PhoneNormalizer.cs:11-19`); null ise yalnız rakamlar, baştaki "90" ya da "0" atılarak. Birleşik müşteri tasarımının §9.1 uyarı kuralıyla aynıdır (sabit hat ve yabancı numara da yakalanır).
+
+**Kişinin telefon kümesi** (S3 kişi düzeyi, karar: Claude): grupluysa `PersonMembership.GroupMembersAsync` (`Services/CustomerSync/PersonMembership.cs:25-38`; asıl kayıtlar, kopyalar hariç, telefon alanıyla) üyelerinden silinmemiş olanların telefonları; grupsuzsa yalnız satırın kendi telefonu. Her biri yukarıdaki anahtarla normalize edilir, boşlar atılır. Kopyaların telefonu sayılmaz: `ScrubPersonal` onu zaten boşaltır (`WpfCustomerProjection.cs:183-201`).
 
 ## 7. Veri taşıma ve alan kuralları
 
@@ -138,7 +146,7 @@ T ve R ham okunur, `IgnoreQueryFilters` ile. `LocateForTenantAsync` kullanılmaz
 | DisplayName | R'nin kalır. | Kurala bırakılırsa form adı sohbet adını siler. WPF form eklemesi de yalnız boşu doldurur (`OrderDeck.Core/Storage/Repositories/CustomerRepository.cs:1602-1607`). |
 | Notlar | R'nin kalır. T'de dolu not varsa önizleme "kaybolacak" diye gösterir. | Form not yazmaz (`CustomerRepository.cs:1616-1632`); T'deki not ancak masaüstünden elle yazılmıştır. |
 | Ad soyad | Biri boşsa dolu olan. İkisi dolu ve farklıysa **operatör seçer; formun (T, daha yeni) değeri önceden seçili** (karar: Claude, Q6). | Form adı damgalar (`CustomerRepository.cs:1355-1363`); damga kuralı zaten T'yi seçerdi, ama seçim açıkça gösterilir. |
-| Telefon | Biri boşsa dolu olan. İkisi dolu ve farklıysa ret (S3). Aynıysa değişmez. | §6. |
+| Telefon | Biri boşsa dolu olan. Aynıysa değişmez. İkisi dolu ve farklıysa: aynı gruptaysa ret (S3); ayrı kişilerde ret ancak kişi kümeleri ortak telefon paylaşmıyorsa olur, paylaşıyorsa **operatör seçer, R'ninki önceden seçili** (karar: Claude). | §6. Seçilen telefon takma adın telefon kanıtının karşılaştırıldığı değerdir (§9). |
 | E-posta, TCKN | Biri boşsa dolu olan. İkisi dolu ve farklıysa operatör seçer; damgası yeni olan önceden seçili. Maskeli gösterilir (§12). | — |
 | Adres (adres + ilçe + il, tek birim) | Biri boşsa dolu olan. İkisi farklıysa operatör seçer; R'de daha yeni damgalı adres yoksa T önceden seçili. Panel yalnız il/ilçe ve "adres satırı farklı" işaretini gösterir. | Karar notu §2.3. |
 | WhatsApp ve SMS izni | Mevcut kural: damgası en yeni olan kazanır (karar: Claude, Q7). Önizlemede sonucu yazar. | Form "hayır"ı da damgalar (WPF `CustomerRepository.cs:1362`, `:1598-1601`; sunucu alanları `WpfCustomerProjection.cs:110-117`; damga kuralı `CustomerFieldMerge.cs:135-146`). İYS izni telefona bağlıdır, etkilenmez (`Domain/IysConsent.cs:50-51`). |
@@ -148,11 +156,32 @@ T ve R ham okunur, `IgnoreQueryFilters` ile. `LocateForTenantAsync` kullanılmaz
 | Bakiye | R'ye toplanır, T'nin satırı 0 kalır. Önizleme tutarı gösterir. | `CustomerIdentityMerger.cs:138-172`. |
 | T'nin kişisel alanları | `ScrubPersonal`: ad, görünen ad, telefon, e-posta, TCKN, adres, izinler temizlenir; Username, anahtar, not, kara liste, `GroupId` kalır. | `WpfCustomerProjection.cs:183-201`. Kopyanın `GroupId`'si okumalarda etkisizdir (`PersonMembership.cs:29`, `Data/LicenseDbContext.cs:1055`). |
 | T'nin eski kopyaları | R'ye düzleştirilir. | Zincir `CustomerIdResolver.MaxHops = 3` içinde kalır (`CustomerIdResolver.cs:20`; B9). |
-| Referanslar | `RepointReferencesAsync(T → R)`; taşınmayanlar §2'deki gibi bırakılır (B10). | Bir gerileme testi: "paket T'de, alacak hareketi R'de" (§16). |
+| Referanslar | `RepointReferencesAsync(T → R)`, siparişler ve kargo dosyaları dahil (S6); taşınmayanlar §2'deki gibi bırakılır (B10). | Gerileme testleri: "paket T'de, alacak hareketi R'de" ve "paket T'de, siparişleri R'de" (§18). |
 
 **Birleştirme sonrası temsil satırı** önizlemede gösterilir: `PersonRepresentativeRule` (`PersonScope.cs:127-155`) "R'nin hedef grubu eksi T" üzerinde, kartın kipinde (kişi ya da satır kapsamı; `CustomerPersonScope:Enabled`) hesaplanır (B13). Grupta telefonlu üçüncü bir üye X varsa temsil satırı X olabilir; bu mevcut kuraldır, kabul (karar: Claude, Q14).
 
-**Kart başlığı değişir** (karar: Claude, Q9). R tek üyeli kalırsa başlık en son siparişin görünen adı ve R'nin tanıtıcısı olur (`PanelCustomersController.cs:610-616`, tanıtıcı `:726`); "Bağlı hesaplar" kaybolur. Onay ekranı bunu söyler.
+**Kart başlığı değişir** (karar: Claude, Q9). R tek üyeli kalırsa başlık en son siparişin görünen adı ve R'nin tanıtıcısı olur (`PanelCustomersController.cs:610-616`, tanıtıcı `:726`); "Bağlı hesaplar" kaybolur. Onay ekranı bunu söyler. T'nin taşınan siparişleri başlığı belirlemez; aşağıdaki kimlik kuralına bakın.
+
+### Siparişler ve kargo dosyaları (S6)
+
+Hepsi kodla doğrulandı (`0ad161dc`).
+
+- **Sunucuda siparişler.** `Order.CustomerId` R olur, `UpdatedAt = now`. `SyncVersion` artırılmaz (`CustomerIdentityMerger.cs:104-110`), ama EF jetonu olduğu için UPDATE'in WHERE'inde durur (`Domain/Order.cs:95`). Bu yüzden T'nin bir siparişine aynı anda yazan `orders/sync` ya da satış komutu düzeltmenin kaydını eşzamanlılık hatasına düşürür; uç onu 409 `stale` yapar, 500 değil (§10). `ChangeSeq` rowversion'dır ve kendiliğinden ilerler (`Order.cs:142`). Böylece devredilmiş oturumların siparişleri satış akışına yeniden girer (`Services/Sync/SalesChangesFeed.cs:64-70`). Siparişin kendi `Username`'i ve `DisplayName`'i yanlış yazımda kalır (`Order.cs:28-29`); tarihî kayıttır, yeniden yazılmaz.
+- **Masaüstleri taşımayı nereden öğrenir.** Satış akışı var olan etikette `CustomerId` yazmaz; yalnız beş birimi ve sürümü yazar (`OrderDeck.Core/Storage/Repositories/SalesFeedRepository.cs:37`, `:384-385`). Etiketin anahtarı `Label.Id`'dir (= `Order.Id`); `CustomerId` yerel bir kolondur. Taşımayı müşteri akışındaki yönlendirme yapar: `ApplyFeedRedirect` → `RekeyCore` → `MoveReferences` yerel `Label`, `GiveawayParticipant`, `Shipment` ve `PaymentJob` satırlarını R'ye geçirir (`CustomerSyncRepository.cs:91-97`, `:257-278`, `:520-541`). Akıştan yeni inen etiketin `CustomerId`'si yönlendirmeden çözülür (`SalesFeedRepository.cs:228-241`). Ödeme akışı süren bilgisayarda yönlendirme ertelenir, akış durmaz (U13, `:269-273`). Masaüstü sürümü gerekmez.
+- **Düzeltmeden sonra T'nin Id'siyle gelen sipariş.** `orders/sync` eklemesi müşteriyi asıl kayda çözer (`Controllers/Licenses/LicensesSessionsSyncController.cs:713-715`, `:870`); sipariş R'ye yazılır. Kalan geç yazımları süpürme yakalar (§10).
+- **Kargo dosyaları.** T'nin bütün dosyaları R'ye **olduğu gibi** geçer; dosya birleştirmesi yoktur (karar: Claude). Siparişlerin `ShipmentId` bağı değişmez (`Order.cs:107`). İkisinin de açık (Pending/Held) dosyası varsa R iki açık dosyayla kalır. Bu bugün de bilinen bir durumdur (U12) ve okuyucular onu taşır:
+  - sunucu kargo kararı kişinin bütün açık dosyalarına birlikte uygulanır (`Services/Sync/Commands/ShipmentDecisionCore.cs:8-26`, `:63-77`; çağrı `ShipmentDecisionCommandHandler.cs:129`);
+  - masaüstü yeni etiketi en yeni açık dosyaya bağlar, eşik ve karar bütün açık dosyaları tek havuz sayar (`OrderDeck.Core/Storage/Repositories/ShipmentRepository.cs:64-100`; `OrderDeck.Core/Sales/ShipmentService.cs:54-79`);
+  - masaüstü müşteri penceresi uyarır: "Bu kişinin 2 açık kargo dosyası var … Bir sonraki kargo kararı hepsine birden uygulanır." (`OrderDeck.App/ViewModels/CustomerDetailViewModel.cs:324-337`; PR #603 ile 0.9.16'da gelir, bu iş ondan sonradır);
+  - panel kargo listesi her dosyayı ayrı satır gösterir ve kişinin dosya dökümünü taşır (`Controllers/Panel/PanelShipmentsController.cs:62-65`, `:87-90`).
+  
+  Operatöre etkisi: kargo ekranında R için iki satır görünür; bir sonraki kargo kararı ikisini birlikte kapatır. Önizleme bunu söyler: "@ornek_hesap'ın 2 açık kargo dosyası olacak; bir sonraki kargo kararı ikisine birden uygulanır." Dosyalarda `UpdatedAt = now` eski `shipments/since` çekişine de girer (`LicensesShipmentsSyncController.cs:637-665`); masaüstü dosya aynası `CustomerId`'ye dokunmaz (`SalesFeedRepository.cs:486-487`).
+- **Yayın dışı satışlar.** Günün yayın dışı oturumundaki sıradan siparişlerdir (`Services/Sync/Commands/OffBroadcastSessions.cs:8-19`); müşteriye ayrı bir anahtarla bağlı değildir. Öbür siparişlerle taşınır. Satış hesabı kuralı (`SaleAccountRule`, `PanelOffBroadcastSalesController.cs:241`) sonra kişinin hesabını R'den seçer.
+- **İadeler.** `Order.ReturnBatchId` siparişle birlikte gider (`Order.cs:157`). `ReturnBatch.WpfCustomerId` ve `PendingExchange.WpfCustomerId` T'de kalır (`Domain/ReturnBatch.cs:21`, `Domain/PendingExchange.cs:25`); okuyucuları kopya zincirini çözer (§2). Değişim notunun kaynağı sipariş Id'sidir (`PendingExchange.SourceOrderId`, `:22`), etkilenmez. Sonuç "paket T'de, siparişleri R'de" karışık durumudur; gerileme testi korur (§18).
+- **Stok.** `StockMovement` ürün ve `OrderId` ile bağlıdır, müşteri alanı yoktur (`Domain/StockMovement.cs:47-81`). `SyncVersion` artmadığı için defter yazıcısı tetiklenmez. Etkilenmez.
+- **KVKK.** R silinirse `ScrubOrderTextOnPurge` taşınan siparişlerin metnini de boşaltır (`ShopperPurgeService.cs:434-448`); aynı kişi sayıldığı için doğrudur.
+
+**Kimlik kuralı: taşınan sipariş tanıtıcıyı belirlemez** (karar: Claude). Tek hesaplı siparişli kişi liste satırında ve kartta kimliğini **en son güncellenen** siparişten okur (liste `PanelCustomersController.cs:414-422`, `LoadLatestIdentitiesAsync` `:433-447`; kart `:607-615`); genel arama da öyle (`Controllers/Panel/PanelSearchController.cs:110-118`). Taşıma T'nin siparişlerine `UpdatedAt = now` yazdığı için, kural olmasa R'nin kartı ve liste satırı "@ornekhesap" gösterirdi; T'nin siparişleri gerçekten daha yeniyse taşımasız da gösterirdi. Kural: okunan siparişin (platform, `IdentityKeyOf(Username)`) çifti bu kişinin asıl kaydına hedeflenen bir takma ada (kaldırılmış olsa da) eşitse, tanıtıcı ve görünen ad asıl kaydın projeksiyonundan alınır. Başka hiçbir durumda bugünkü davranış değişmez. Takma ad yoksa (düzeltme hiç yapılmadıysa) kural hiç devreye girmez.
 
 ## 8. Grup kuralı
 
@@ -191,7 +220,7 @@ Sonradan gelen grup yazımları için §11'deki "takma ad ve T itişinde `GroupI
 | `RemovedAt?`, `RemovedByOperatorId?` | "Kaldır" satırı silmez, işaretler |
 | `ConflictSeenAt?`, `ConflictSubmissionId?` | Eski yazımla, farklı telefonla gelen son form (S5 kural 3). Yalnız zaman ve gönderim Id'si; telefon ya da ad kopyalanmaz. |
 
-Tekil indeks `(LicenseId, Platform, IdentityKey)`, `RemovedAt IS NULL` süzgeçli. Göç eklemelidir (genişlet).
+Tekil indeks `(LicenseId, Platform, IdentityKey)`, `RemovedAt IS NULL` süzgeçli. Göç eklemelidir (genişlet). Aynı anahtarda kaldırılmamış takma ad varken ikinci düzeltme önizlemede ve kilit altında `alias-exists` ile reddedilir (§6; karar: Claude). Yine de indekse çarpan yarış 409 `not-eligible` + `alias-exists`'e çevrilir, 500 dönmez.
 
 **Telefon kanıtı** (S5): her yerde §6'daki normalize karşılaştırma, R'nin **güncel** telefonuna karşı. R'nin telefonu boşsa hiçbir telefon eşit sayılmaz. Shopper yollarında kural `PhoneProves`'tur (`Services/ShopperLinking/WpfCustomerLinkMatcher.cs:56-63`): Shopper telefonu OTP ile doğrulanmış olmalı, karşılaştırma `Services/Auth/PhoneNormalizer.TryNormalize` ile yapılır. Yeni Shopper kaydında telefon henüz doğrulanmamıştır (`ShopperAuthController.cs:191-208`; doğrulama `:496-497`), yani yeni Shopper'ın kayıt anında kanıt hiç tutmaz.
 
@@ -207,16 +236,16 @@ Tekil indeks `(LicenseId, Platform, IdentityKey)`, `RemovedAt IS NULL` süzgeçl
 | 6 | Form akışı yanıtı (`GET api/v1/me/form-submissions`, `Controllers/IntakeFormController.cs:91-101`; `Services/IntakeForm/IntakeFormService.cs:250`) | Yalnız yanıtta değişir. Takma adla eşleşen platform kullanıcı adı (ve aynı adı taşıyorsa eski `Username` alanı, `Domain/IntakeFormSubmission.cs:13-16`) R'nin güncel adıyla değiştirilir. Koşul: gönderim düzeltme kaydının gönderim listesinde. Liste iki yerden dolar: düzeltme anında T'nin kendi formları (§13) ve sonradan alınan, telefonu **alınış anında** R'ninkine eşit formlar (#7; S5 kural 2). Telefon karşılaştırması akış okumasında (`GET`) yeniden yapılmaz (karar: Claude, doğrulamada). Neden: okuma anında R'nin güncel telefonuna bakılsaydı, R'nin telefonu sonradan değişince aynı form eski bilgisayarlarda R'ye, yeni bilgisayarın oynatmasında ayrı bir yanlış yazımlı müşteriye giderdi; o satır itişte de telefon tutmadığı için yeni asıl kayıt olurdu (T asıl kişi için geri doğardı). Gönderim listesi R'nin telefonu KVKK ile boşaltıldıktan sonra da yeniden yazımı sürdürür (karar: Claude, §13). Öbür gönderimler değişmez; WPF onlardan ayrı müşteri açar. Kayıtlı gönderim hiç değişmez (KVKK kanıtı). Yeni bilgisayar formu oynatınca `FindExistingForIntake` (`CustomerRepository.cs:1704-1740`) R'yi bulur; R'nin mezar taşı eşleşir (critic boşluk 4, B8). |
 | 7 | Form gönderimi alınırken (`IntakeFormService.SaveSubmissionAsync`, `:159`) | Takma adın platformunun alanı takma ada eşleşirse: telefon R'ninkine eşitse gönderim aynı işlemde düzeltme kaydının gönderim listesine eklenir (#6; karar: Claude, doğrulamada); telefon dolu ama R'ninkinden farklıysa aynı işlemde takma ada `ConflictSeenAt` + `ConflictSubmissionId` yazılır (S5 kural 3); telefon boşsa ikisi de yazılmaz. Düzeltme anında da var olan gönderimler aynı kuralla taranır (§10 adım 6). Akış okuması (`GET`) yazmaz (karar: Claude). |
 | 8 | KVKK silme 3b anahtarları (`Services/Shoppers/ShopperPurgeService.cs:422`, `:519-536`) ve kendi anahtarlar kümesi (`:929-952`) | R silinirken takma ad adı kanıt olarak yalnız düzeltme kaydındaki gönderimler ve telefonu R'ninkine eşit gönderimler için eklenir (S5 kural 6). Eski yazımı paylaşan başka birinin gönderimi eklenmez. Not (doğrulama): 3b form gönderimlerine değil, banka eşleşmelerinin kanıtındaki `username={anahtar}` işaretlerine bakar (`ShopperPurgeService.cs:519-536`; işaretleri `PaymentMatcher.cs:233-236` havale açıklamasında adı geçen müşteri adayından yazar). Gönderim Id'siyle süzülecek bir alan yoktur. Uygulanabilir eşdeğeri (karar: Claude, doğrulamada): takma ad işareti yalnız `CreatedAt`'i düzeltme kaydının `At`'inden önce olan eşleşmelere uygulanır. O ana kadar anahtar yalnız T'deydi (T'nin kişisi, R'ye birleşti); sonra eşleştirici kopyaları aday almaz (`PaymentMatcher.cs:421-426`, varsayılan süzgeç), aynı anahtarlı yeni işaret ancak eski yazımlı başka bir asıl kayıttan, yani başka kişiden gelir. Kurucu görev 5'te kesinleştirir (§20). |
-| 9 | Panel kartı | "eski yazım" satırları ve çakışma uyarısı (§15). |
+| 9 | Panel kartı | "eski yazım" satırları, çakışma uyarısı ve Kaldır (§15); kapatma anahtarından bağımsız. Taşınan siparişlerin tanıtıcıyı belirlememesi de buradan okunur (§7 kimlik kuralı). |
 | 10 | `identity-key-repair` (`IdentityKeyRepairJob.cs:148-177`) | Anahtar kuralı değişirse takma adın `IdentityKey`'i de aynı işle yeniden hesaplanır (karar: Claude). |
 
 **Takma ada hiç bakmayanlar** (S5 kural 1): WPF sohbet alımı (bütün platformlar) ve sunucunun Instagram yorum işi (`Services/Instagram/InstagramLiveCommentJob.cs:84,105`; form davet DM'i, bağlantıyı yalnız kullanıcı adıyla üretir, `from.id` yalnız bekleme anahtarındadır `:101`). Eski yazımla yorum yapan gerçek hesap davetle form doldurursa kendi telefonuyla gelir; 6. ve 7. satırlara göre ayrı müşteri olur ve uyarı verir.
 
 Kimliğe göre gelen yollar takma ada bakmaz, çünkü Id zaten kopyadır: satış (`LicensesSalesController.cs:683-686`), kargo (`LicensesShipmentsSyncController.cs:198,381`), oturum (`LicensesSessionsSyncController.cs:713`).
 
-**Kapatma anahtarı takma adı kapatmaz** (karar: Claude). Anahtar yalnız panel uçlarını kapatır. Takma ad bakışı her zaman açıktır; kapansaydı T'nin formu yeni bilgisayarda T'yi yeniden doğururdu.
+**Kapatma anahtarı takma adı kapatmaz** (karar: Claude). Anahtar yalnız aday aramayı, önizlemeyi ve uygulamayı kapatır (§16 uç 1–3). Şunlar anahtardan bağımsız her zaman çalışır: takma ad bakışı (bu tablonun bütün satırları), kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır (`DELETE`, §16 uç 4) ve §7 kimlik kuralı. Bakış kapansaydı T'nin formu yeni bilgisayarda T'yi yeniden doğururdu. Kart ve Kaldır kapansaydı anahtar kapalıyken var olan takma adlar görünmez ve kaldırılamaz olurdu; geri dönüşte (§17) operatörün tek aracı tam da odur.
 
-**Kalan risk (S4, S5 ile daraldı):** Müşteri kimliği platform + kullanıcı adı anahtarıdır (`Domain/WpfCustomerProjection.cs:73-74`); hesabın kalıcı platform kimliği tutulmaz. S5 ile sohbet hiç yönlendirilmez ve farklı telefonlu form ayrı müşteri olur. Kalan tek dar pencere: düzeltmeden önce yerel T'si olan ve yönlendirmeyi henüz çekmemiş bir bilgisayarda, gerçek @eski-yazım hesabının sohbet satışı yerel T'ye yazılır. Bu satış Id'yle gelir ve R'ye düşer (Id yolu, kural 4). Pencere o bilgisayarın ilk çekişine kadardır; T'nin siparişsiz olması (ön koşul) o hesabın o ana dek satış yapmadığını gösterir. Kabul (karar: Claude).
+**Kalan risk (S4, S5 ile daraldı):** Müşteri kimliği platform + kullanıcı adı anahtarıdır (`Domain/WpfCustomerProjection.cs:73-74`); hesabın kalıcı platform kimliği tutulmaz. S5 ile sohbet hiç yönlendirilmez ve farklı telefonlu form ayrı müşteri olur. Kalan tek dar pencere: düzeltmeden önce yerel T'si olan ve yönlendirmeyi henüz çekmemiş bir bilgisayarda, gerçek @eski-yazım hesabının sohbet satışı yerel T'ye yazılır. Bu satış Id'yle gelir ve R'ye düşer (Id yolu, kural 4). Pencere o bilgisayarın ilk çekişine kadardır. S6'dan önce "T siparişsiz" ön koşulu o hesabın o ana dek satış yapmadığını gösteriyordu; S6 ile bu kanıt yok. T'nin sohbet siparişi varsa operatör onları bilerek R'ye taşır ve önizleme sohbet siparişi notunu gösterir (§6). Pencere yine ilk çekişle sınırlıdır. Kabul (karar: Claude).
 
 **Kopya anahtarı farklıdır.** T, anahtarı asıl kaydınkinden farklı ilk kopyadır. Kod ve yorumlar ikisinin eşit olduğunu varsayıyor: `LicenseDbContext.cs:1029-1031,1044-1046`, `CustomerIdentityIndex.cs:18-21`, `ShopperPurgeService.cs:909-915`, WPF `ReadHolders` (`CustomerSyncRepository.cs:494-503`). Kurucu bunları tek tek denetler (§17).
 
@@ -227,12 +256,12 @@ Projeksiyonun tek eşzamanlılık belirteci bugün `PurgedAt`'tir (`LicenseDbCon
 **Kilit taneciği: müşteri başına** (karar: Claude, kurucu sorusu 1). Lisans düzeyinde kilit yoktur. Kaynak `customer-sync:{licenseId:N}:{customerId:N}`, yeni `SalesCommandLock.CustomerResource` ile. `sp_getapplock` iki kipi zaten taşıyor (`Services/Sync/Commands/SalesCommandLock.cs:32-36,126-133`, `SharedMode`/`ExclusiveMode`). Bu kilit GroupId işinin açık maddesi olan `PersonGroupSaveHook`'un numara başına kalıcı hakeminin (`PersonGroupSaveHook.cs:52-54`, "sahip kararı, §10 açık kalanlar") yerine geçmez ve onu kurmaz. O ayrı, açık bir iştir; bu belge onu verilmiş saymaz.
 
 Uygulama ucu tek işlemde, şu sırayla:
-1. Düzeltmenin **yazacağı her satırın** müşteri kilidi **özel** kipte, Id sırasıyla: T, R ve §8'de grubu taşınacak ya da kara listesi yayılacak her üye (karar: Claude, doğrulamada). Yalnız T ve R kilitlenseydi, taşınan bir üyeyi aynı anda güncelleyen itiş onun `GroupId`'sini ya da kara listesini sessizce ezebilirdi (o birimlerde eşzamanlılık belirteci yok). Üye kümesi kilitten önce okunur, kilitten sonra 3. adımda yeniden okunur; küme değiştiyse 409 `stale`. Zaman aşımı kısa (öneri 2 sn); dolarsa 409 `busy`: "Bu müşteri şu an eşitleniyor, birkaç saniye sonra tekrar dene." `SalesCommandLock.AcquireAsync` zaman aşımında `SalesCommandRejection` (409 `stale`) atar (`SalesCommandLock.cs:125`); uç onu `busy`'ye çevirir. Yeniden deneme güvenlidir (istek tekrarı aşağıda).
+1. Düzeltmenin **yazacağı ya da telefonuna dayandığı her satırın** müşteri kilidi **özel** kipte, Id sırasıyla: T, R, §8'de grubu taşınacak ya da kara listesi yayılacak her üye ve S3'ün kişi düzeyi denetiminin telefonunu okuduğu iki kişinin bütün canlı asıl üyeleri (karar: Claude, doğrulamada; üyeler kümesi kişi düzeyi için genişletildi). Yalnız T ve R kilitlenseydi, taşınan bir üyeyi aynı anda güncelleyen itiş onun `GroupId`'sini ya da kara listesini sessizce ezebilirdi (o birimlerde eşzamanlılık belirteci yok). Yalnız okunan üye paylaşımlı kipte kilitlenseydi, itiş de paylaşımlı aldığı için birbirini beklemezlerdi ve telefon denetimden sonra değişebilirdi; bu yüzden özel kip. Küme küçüktür (iki kişinin üyeleri). Üye kümesi kilitten önce okunur, kilitten sonra 3. adımda yeniden okunur; küme değiştiyse 409 `stale`. Zaman aşımı kısa (öneri 2 sn); dolarsa 409 `busy`: "Bu müşteri şu an eşitleniyor, birkaç saniye sonra tekrar dene." `SalesCommandLock.AcquireAsync` zaman aşımında `SalesCommandRejection` (409 `stale`) atar (`SalesCommandLock.cs:125`); uç onu `busy`'ye çevirir. Yeniden deneme güvenlidir (istek tekrarı aşağıda).
 2. `AcquireShipmentsAsync([T, R])`, sıralı. Kişi kapsamlı komutlar (iade, `attach-shipment`, `shipment-decision`, iptal) T'yi içeren kişide T'nin kilidini aldığı için serileşir; arada kalanlar `stale` döner (`ReturnService.cs:218-232`, `AttachShipmentCommandHandler.cs:130-136`).
-3. T ve R `WithHoldLock` ile yeniden okunur (`WITH (HOLDLOCK)`, `Data/ReadCommittedLock.cs:54-55,68`). 1. adımdaki özel kilit bu iki satırı güncelleyen her itişi zaten serileştirdiği için bu yeterlidir; yeni bir `UPDLOCK` yardımcısı eklenmez (karar: Claude). `ChangeSeq`'ler `wrongVersion`/`realVersion` ile karşılaştırılır; farklıysa 409 `stale`. Ön koşullar yeniden denetlenir.
+3. T ve R `WithHoldLock` ile yeniden okunur (`WITH (HOLDLOCK)`, `Data/ReadCommittedLock.cs:54-55,68`). 1. adımdaki özel kilit bu iki satırı güncelleyen her itişi zaten serileştirdiği için bu yeterlidir; yeni bir `UPDLOCK` yardımcısı eklenmez (karar: Claude). `ChangeSeq`'ler `wrongVersion`/`realVersion` ile karşılaştırılır; farklıysa 409 `stale`. Ön koşullar yeniden denetlenir: kişi düzeyi telefon kümeleri (`PersonMembership.GroupMembersAsync(..., hold: true)`, `PersonMembership.cs:25-38`) ve `alias-exists` dahil.
 4. `MergedIntoId` eşzamanlılık belirteci olur. Birleştirmeden önce T'yi asıl kayıt diye yüklemiş bir itiş 0 satır günceller. Mevcut tek yeniden deneme taze okur ve kopya yoluna girer (`LicensesWpfCustomersSyncController.cs:306-321`). T tarafındaki yarış böyle kapanır (critic boşluk 6).
 5. **Önce R, sonra T yazılır** (iki `SaveChanges`, aynı işlem). T'nin `ChangeSeq`'i R'ninkinden büyük olur; her bilgisayar R'yi T'nin yönlendirmesinden önce alır ve `ApplyFeedRedirect` hiçbir zaman "hedef yok" diye yok saymaz (`CustomerSyncRepository.cs:264-269`). Eski WPF görevi bununla düşer (B7). R ikinci kayıtta da izlenir; kanca R'nin yeni grubunu görür.
-6. Referans taşıma, takma ad satırı (var olan farklı telefonlu gönderimlerin çakışma işaretiyle, §9 #7), kalıcı kayıt (T'nin gönderim listesiyle, §13) ve denetim satırı aynı işlemde yazılır.
+6. Referans taşıma (siparişler ve kargo dosyaları dahil, S6), takma ad satırı (var olan farklı telefonlu gönderimlerin çakışma işaretiyle, §9 #7), kalıcı kayıt (T'nin gönderim listesiyle, §13) ve denetim satırı aynı işlemde yazılır. T'nin bir siparişine (`SyncVersion` jetonu) ya da dosyasına (`Version` jetonu) aynı anda yazan `orders/sync`, `shipments/sync` ya da satış komutu kaydı `DbUpdateConcurrencyException`'a düşürür; işlem geri alınır, uç 409 `stale` döner (karar: Claude). Kişi kapsamlı satış komutları 2. adımdaki kargo kilidiyle zaten serileşir; bu yalnız kilit almayan push yollarının yarışıdır.
 
 **Senkron itişi** (görev 4):
 - Var olan asıl kayıtları **güncelleyen** parti, güncellediği her satırın müşteri kilidini **paylaşımlı** kipte, Id sırasıyla alır. Kilit, itişin o parti için açtığı işlemin içinde alınır. Bugün itiş açık işlemi yalnız kanıt kaybı olan partide açar (`LicensesWpfCustomersSyncController.cs:296-303,753-759`); güncelleme içeren parti için de açık işlem açılır. Yalnız ekleyen parti kilit almaz.
@@ -254,6 +283,7 @@ Uygulama ucu tek işlemde, şu sırayla:
 ## 11. Senkron ve çok bilgisayar
 
 - **Yakınsama 0.9.15'te çalışıyor.** Akış kopyayı yönlendirme olarak gönderir (`LicensesWpfCustomersPullController.cs:158-175,248-249`). WPF `ApplyFeedRedirect` → `RekeyCore` ile etiketleri, çekilişleri, kargoları ve ödeme işlerini R'ye taşır, yerel T'yi siler, kalıcı `CustomerRedirect` yazar (`CustomerSyncRepository.cs:257-278,440-452,471-479`). Masaüstü sürümü gerekmez.
+- **T'nin taşınan siparişleri ve kargo dosyaları** (S6): satış akışı onları yeniden verir ama var olan etiketin `CustomerId`'sini yazmaz; yerel etiketleri ve dosyaları R'ye müşteri yönlendirmesinin `RekeyCore`'u taşır (§7 "Siparişler ve kargo dosyaları"). İki akışın sırası önemsizdir: yönlendirme önce gelirse yeni inen etiket R'ye çözülür, sonra gelirse yerel T'nin etiketlerini taşır. Yerel etiketlerde eski yazım tarihî olarak kalır.
 - **Çevrimdışı bilgisayarın T'ye yazdığı etiket, kargo ve oturum** sunucuda R'ye düşer (§9, kimliğe göre gelen yollar). Bu, yerel T'ye yazılmış eski yazımlı sohbet satışını da kapsar; dar pencere §9 "Kalan risk"te.
 - **Çevrimdışı alan düzenlemesi** kopya yolundan R'ye damga kuralıyla birleşir. Birleştirmeden önce yapılıp gönderilmemiş bir düzenleme R'deki daha eski damgayı geçebilir (`CustomerFieldMerge.cs:135-146`); operatörün seçtiği birimler taze damga ile korunur. Kabul.
 - **Takma ad ve T üzerinden gelen itişte `GroupId` birimi yok sayılır**, form itişleri dahil (karar: Claude, Q8). Gerekçe: çevrimdışı bir bilgisayarın T'deki "Ayır"ı ya da yeniden gönderilen formun damgası (`CustomerRepository.cs:1385-1400,1586-1587`) R'yi grubundan çıkarabilirdi (`CustomerFieldMerge.cs:54-56`; itiş birleşmesi `LicensesWpfCustomersSyncController.cs:651,722,881-886`).
@@ -276,7 +306,7 @@ Uygulama ucu tek işlemde, şu sırayla:
 - **Form gönderimi değişmez.** "Okudum" kanıtı yalnız gönderimde ve yazılan adla durur (`Domain/IntakeFormSubmission.cs:16-23,60-76`). İz: gönderimin platform alanı (ör. `InstagramUsername`, `:21`; `Username` yalnız ilk dolu platformdur, `:13-16`) → takma ad → R. Kopya da Username'i korur (`WpfCustomerProjection.cs:183-201`).
 - **R silinirse** Shopper silme talebi R'ye ulaşır (`ShopperPurgeService.cs:722-746`). Takma ad adı 3b kanıtına yalnız düzeltme kaydındaki gönderimler ve telefonu R'ninkine eşit gönderimler için eklenir (§9 #8, S5 kural 6); başka birinin eski yazımlı formu silinmez ve işaretlenmez.
 - **Takma ad satırı ve düzeltme kaydının gönderim listesi silmeden sonra da kalır** (yalnız anahtar ve Id). Silmeden sonra R'nin telefonu boştur; telefon kuralı artık eşleşmez. Bu yüzden yeni bilgisayarda T'nin formu oynatılınca yeniden yazımı gönderim listesi sürdürür (§9 #6). Ad R'ninkine döner ve R'nin mezar taşına çarpar. Liste olmasaydı form silinmiş kişinin verisini yeniden açardı (WPF mezar taşı yalnız Platform + ad/anahtar eşler, `CustomerRepository.cs:82-93`).
-- **Yanlış hedefin bedeli yüksektir:** R'nin silinmesi T'nin kişisini de siler; `ScrubOrderTextOnPurge` açıksa R'nin siparişlerindeki takma ad ve yorumlar da boşaltılır (`ShopperPurgeService.cs:434-448`). Karşılığı: "T'de sipariş yok" ön koşulu, telefon reddi, yan yana önizleme ve onay.
+- **Yanlış hedefin bedeli yüksektir:** R'nin silinmesi T'nin kişisini de siler; `ScrubOrderTextOnPurge` açıksa R'nin siparişlerindeki takma ad ve yorumlar da boşaltılır (`ShopperPurgeService.cs:434-448`). S6 ile T'nin siparişleri de R'ye geçer; yön ters seçilirse etkin hesap kopya olur. Karşılığı: kişi düzeyi telefon reddi (S3), hesap başına sipariş ve dosya sayıları, yön uyarısı (S6), yan yana önizleme ve onay. ("T'de sipariş yok" ön koşulu S6 ile düştü.)
 - **Maskeleme** (karar: Claude, Q13): telefon, e-posta ve TCKN son 2 hane (ör. `*** ** 12`, `o***@***.com`'da yalnız son 2 karakter); adres yalnız il/ilçe. `PiiMasker.MaskPhone` 4 hane gösterdiği için ayrı bir son-2 yardımcısı eklenir. Ad soyad maskelenmez; kart onu bugün de gösterir.
 - **Denetim** (karar: Claude, Q12, B16):
   - Olağan denetim satırı `IAuditService.LogCustomerEventAsync` ile (`Services/Audit/AuditService.cs:48-52`; imza `customerId, customerEmail, eventType, targetType, targetId, details, ip`). Eleman Id'si için ayrı parametre yoktur; `Details`'e girer, yeni parametre eklenmez. Olaylar: `customer.username-fix`, `customer.username-alias-removed`. `Details` yalnız Id ve sayı taşır, tanıtıcı taşımaz. İşlemi yapan: kiracı Id'si `customerId`'de, `User.GetOperatorId()` (sahipte null) `Details`'te. `AuditService` kendi `SaveChangesAsync`'ini çağırır (`:54-73`, kayıt `:72`); aynı `DbContext` ve açık işlem içinde çağrılır, birleştirmeyle atomik olur. 24 ayda budanır (`Services/Audit/AuditRetentionJobs.cs:16`).
@@ -289,6 +319,7 @@ Uygulama ucu tek işlemde, şu sırayla:
 - T'nin kişisel verisi temizlenir (`WpfCustomerProjection.cs:195-201`);
 - R'nin üzerine yazılan birimler kaybolur;
 - bakiye R'de toplanır;
+- T'nin siparişleri ve kargo dosyaları R'de kalır; hangilerinin T'den geldiği yalnız denetim satırındaki sayılardan ve siparişin tarihî `Username`'inden anlaşılır;
 - her bilgisayar T'yi siler ve kalıcı yönlendirme tutar (`CustomerSyncRepository.cs:446-450`);
 - kopya satır sunucuda hiç silinmez.
 
@@ -298,10 +329,11 @@ Yanlış bir alan karttan düzenlenerek düzeltilir; form sunucuda durur. Takma 
 
 Yeni bileşen `components/customer/UsernameFix*.tsx`. `CustomerActions` kullanılmaz; o bileşen sipariş/iade bölümüne bağlıdır ve "Satış işlemleri" başlığı taşır (`CustomerActions.tsx:91,128`). Düğme `can(access, "customers")` ile kapılanır, gönderimden önce `assertSectionOpen("customers")` çağrılır.
 
-**Giriş.** Kart özetine sona isteğe bağlı alan eklenir: `usernameFix: { wrongCandidateIds: string[], aliases: [{ aliasId, platform, handle, createdAt, conflictSeenAt }] } | null` (`conflictSeenAt` null olabilir). Anahtar kapalıysa null; eski panel alanı yok sayar.
-- Tek hesaplı kart: hesap `wrongCandidateIds` içindeyse başlığın altında "Yanlış yazılmış adı düzelt" bağlantısı.
+**Giriş.** Kart özetine sona isteğe bağlı alan eklenir: `usernameFix: { fixEnabled: boolean, wrongCandidateIds: string[], aliases: [{ aliasId, platform, handle, createdAt, conflictSeenAt }] } | null` (`conflictSeenAt` null olabilir). Alan anahtardan bağımsız döner (karar: Claude, §9): anahtar kapalıyken `fixEnabled = false` ve `wrongCandidateIds = []`, ama `aliases` dolu gelir. Alan yalnız anahtar kapalı **ve** kişinin takma adı yokken null'dur. Eski panel alanı yok sayar.
+- Düzeltme girişleri yalnız `fixEnabled` doğruyken çizilir. "Eski yazım" satırı, çakışma uyarısı ve Kaldır `aliases` doluysa her zaman çizilir.
+- Tek hesaplı kart: hesap `wrongCandidateIds` içindeyse "Yanlış yazılmış adı düzelt" bağlantısı. S6'dan sonra neredeyse her kart aday olduğu için bağlantı başlığın altında değil, kartın en altında düz metin bağlantıdır (karar: Claude).
 - Gruplu kart: "Bağlı hesaplar" (`CustomerDetailScreen.tsx:69-82`) listesinde uygun hesabın yanında "Yanlış yazım mı?" düğmesi. T o hesaptır.
-- `wrongCandidateIds`: canlı, asıl, `CreatedByShopper` değil, siparişi ve kargosu olmayan GUID hesaplar. Kesin denetim önizlemededir.
+- `wrongCandidateIds`: canlı, asıl, `CreatedByShopper` değil GUID hesaplar (S6 ile sipariş ve kargo koşulu düştü; kart okumasına sorgu eklemez). Kesin denetim önizlemededir.
 
 **Adım 1 — arama.**
 ```
@@ -317,9 +349,12 @@ Bu kişinin öbür hesapları
 ```
 En az 2 karakter; en çok 20 sonuç.
 
-**Adım 2 — önizleme.** İki sütun: "Yanlış yazım" (T) ve "Gerçek hesap" (R). Satırlar: hesap, ad soyad, telefon (maskeli), e-posta (maskeli), il/ilçe, sipariş, bakiye, iade paketi, değişim notu, WhatsApp/SMS izni, kara liste. Boş alan "—". Altında:
-- "Taşınacaklar: 1 bakiye (120,00 ₺), 2 bakiye hareketi, 1 uygulama bağı."
-- Grubu değişecek hesaplar (§8).
+**Adım 2 — önizleme.** İki sütun: "Yanlış yazım" (T) ve "Gerçek hesap" (R). Satırlar: hesap, ad soyad, telefon (maskeli), e-posta (maskeli), il/ilçe, sipariş (canlı / toplam), kargo dosyası (toplam / açık), açık dosyalardaki etiket, bakiye, iade paketi, değişim notu, WhatsApp/SMS izni, kara liste. Boş alan "—". Altında:
+- Yön uyarısı (S6), varsa en üstte kırmızı kutuda: "Yön ters olabilir, doğru hesabı mı seçtin? @ornekhesap: 12 sipariş, @ornek_hesap: 3 sipariş." Birleştir düğmesi kalır.
+- Sohbet siparişi notu (§6), varsa sarı kutuda.
+- "Taşınacaklar: 4 sipariş, 1 kargo dosyası, 1 bakiye (120,00 ₺), 2 bakiye hareketi, 1 uygulama bağı."
+- İki taraf da açık kargo dosyalıysa: "@ornek_hesap'ın 2 açık kargo dosyası olacak; bir sonraki kargo kararı ikisine birden uygulanır." (§7)
+- Grubu değişecek hesaplar (§8), tanıtıcılarıyla.
 - Düzeltmeden sonra ana hesap: "@ornek_hesap" (ya da üçüncü üye).
 - Kaybolacak not varsa söyler.
 - Eski yazımla farklı telefonlu form varsa: "Eski yazımla farklı telefonlu 1 form var; o kişi ayrı müşteri kalır ve kartta uyarı görünür." (S5)
@@ -329,6 +364,7 @@ Ret varsa kırmızı kutuda nedenler (§6 metinleri) ve yalnız [Kapat] düğmes
 ```
 Ad soyad      (•) Örnek Ali Ad   (form, daha yeni)
               ( ) Örnek A.
+Telefon       (•) tel ** 12 (gerçek hesap)  ( ) tel ** 34   — yalnız kişiler ortak telefon paylaşıyorsa (§7)
 Adres         (•) Kadıköy / İstanbul (form)   — adres satırları farklı
               ( ) Kadıköy / İstanbul
 E-posta       (•) ...@...42  ( ) ...@...17
@@ -340,6 +376,7 @@ Otomatik: WhatsApp izni → Hayır (en yeni cevap). Kara liste → yok.
 @ornekhesap → @ornek_hesap birleştirilsin mi?
 - Bu işlem geri alınamaz.
 - @ornekhesap her yerden kalkar; kartın başlığı "Örnek Ad · @ornek_hesap" olur.
+- (varsa) @ornekhesap'ın 4 siparişi ve 1 kargo dosyası @ornek_hesap'a geçer.
 - Eski yazımın formları kalıcı olarak @ornek_hesap'a bağlanır. Sohbet hiçbir
   zaman yönlendirilmez; eski yazımla ve farklı telefonla gelen form ayrı müşteri
   olur ve uyarı verir.
@@ -347,33 +384,33 @@ Otomatik: WhatsApp izni → Hayır (en yeni cevap). Kara liste → yok.
 ```
 Varsayılan düğme Vazgeç. Gönderimden sonra `['customer', id]`, liste, arama, `sales-actions` ve bakiye sorguları geçersizlenir; `navigate('/musteriler/{R}', { replace: true })`. Eski T bağlantısı R'nin kartını açar (`PanelCustomersController.cs:556-564`).
 
-**"Eski yazım" satırı.** Kartta tanıtıcının altında: `eski yazım: @ornekhesap  [Kaldır]`. `conflictSeenAt` doluysa satırın yanında uyarı: "Eski yazımla (@ornekhesap) başka biri kayıt oldu · 23.12.2026" (S5 kural 3). Uyarı o kişinin adını ya da telefonunu göstermez; o kişi ayrı müşteri olarak listede durur. Kaldır onayı: "Bu yazım bundan sonra @ornek_hesap hesabına bağlanmaz. Birleştirme geri alınmaz. [Vazgeç] [Kaldır]".
+**"Eski yazım" satırı** (kapatma anahtarından bağımsız, §9). Kartta tanıtıcının altında: `eski yazım: @ornekhesap  [Kaldır]`. `conflictSeenAt` doluysa satırın yanında uyarı: "Eski yazımla (@ornekhesap) başka biri kayıt oldu · 23.12.2026" (S5 kural 3). Uyarı o kişinin adını ya da telefonunu göstermez; o kişi ayrı müşteri olarak listede durur. Kaldır onayı: "Bu yazım bundan sonra @ornek_hesap hesabına bağlanmaz. Birleştirme geri alınmaz. [Vazgeç] [Kaldır]".
 
 Pencere düzeni mevcut alt sayfa desenidir (`CancelOrdersSheet.tsx:414-428`), geri tuşu `pushBackHandler` ile. İstek `apiClient` (`api/client.ts:7-10`) ile gider; yanıt şekli doğrulanır, uymazsa `rejectUnexpectedView` (tanım `api/access.ts:159`; kullanım deseni `api/offBroadcastSales.ts:241-284`).
 
 ## 16. Uçlar
 
-Hepsi `api/panel/customers` altında, `[Authorize(AuthenticationSchemes = "Bearer-Customer")]`, her metotta tek `[PanelAccess(PanelSection.Customers)]`; `PanelEndpointInventoryTests`'e girer (`OrderDeck.LicenseServer.Tests/Auth/PanelEndpointInventoryTests.cs:81-82` yanına). Okuma uçları `Cache-Control: no-store`. Anahtar kapalıysa dördü de 404. Yeni hız sınırı politikası yok (B17).
+Hepsi `api/panel/customers` altında, `[Authorize(AuthenticationSchemes = "Bearer-Customer")]`, her metotta tek `[PanelAccess(PanelSection.Customers)]`; `PanelEndpointInventoryTests`'e girer (`OrderDeck.LicenseServer.Tests/Auth/PanelEndpointInventoryTests.cs:81-82` yanına). Okuma uçları `Cache-Control: no-store`. Anahtar kapalıysa 1–3 404 döner; 4 (`DELETE`) anahtardan bağımsız çalışır (karar: Claude, §9). Yeni hız sınırı politikası yok (B17).
 
 1. `GET {wrongId}/username-fix/candidates?q=` →
    `{ items: [{ customerId, platform, handle, displayName, orderCount, lastOrderAt, phoneMasked, sameGroup }] }`. `q` boşsa yalnız T'nin grup üyeleri. Eşleşme: Username, DisplayName, FullName içerir ya da normalize telefon tam eşit (`ReturnQueries.cs:98-105` deseni). Sipariş sayısı ve son tarih aday asıl kayıtlar + kopyaları üzerinden. Kapsam S1.
 2. `GET {wrongId}/username-fix?into={realId}` → önizleme:
-   `{ eligible, reasons[], wrong: Side, real: Side, wrongVersion, realVersion, conflicts: [{ unit, wrong, real, preselect }], automatic: [{ unit, result }], moves: { balance, balanceTransactions, returnBatches, pendingExchanges, shopperLinks, ibanMemories, payments, waConversations }, groupChanges: [{ customerId, handle }], representativeAfter: { customerId, handle }, titleChanges, lostNotes, otherPhoneForms }`. `otherPhoneForms`: eski yazımla farklı telefonlu gönderim sayısı (S5). `Side`: `{ customerId, platform, handle, displayName, fullName, phoneMasked, emailMasked, tcknMasked, city, district, addressLinePresent, orderCount, balance, whatsAppConsent, smsConsent, blacklisted }`. Sürüm belirteci `ChangeSeq` (rowversion), base64.
-3. `POST {wrongId}/username-fixes` gövde `{ requestId, into, wrongVersion, realVersion, choices: { fullName?, address?, email?, tckn?: "wrong" | "real" } }` → 200 `{ requestId, canonicalId, aliasId }`. Seçim gerektiren birimin seçimi eksikse 400 `invalid-request`.
-4. `DELETE {customerId}/username-aliases/{aliasId}` → 204. Zaten kaldırılmışsa yine 204. Takma adın hedefi bu kişinin asıl kaydı değilse 404.
+   `{ eligible, reasons[], wrong: Side, real: Side, wrongVersion, realVersion, conflicts: [{ unit, wrong, real, preselect }], automatic: [{ unit, result }], moves: { orders, shipments, balance, balanceTransactions, returnBatches, pendingExchanges, shopperLinks, ibanMemories, payments, waConversations }, directionWarning, wrongHasChatOrders, openShipmentFilesAfter, groupChanges: [{ customerId, handle }], representativeAfter: { customerId, handle }, titleChanges, lostNotes, otherPhoneForms }`. `otherPhoneForms`: eski yazımla farklı telefonlu gönderim sayısı (S5). `directionWarning`: T'nin canlı siparişi R'ninkinden çok (S6; `eligible`'ı etkilemez). `wrongHasChatOrders`: §6 sohbet siparişi notu. `openShipmentFilesAfter`: birleştirmeden sonra R'nin açık dosya sayısı. `Side`: `{ customerId, platform, handle, displayName, fullName, phoneMasked, emailMasked, tcknMasked, city, district, addressLinePresent, orderCount, liveOrderCount, shipmentFileCount, openShipmentFileCount, openFileLabelCount, balance, whatsAppConsent, smsConsent, blacklisted }`. Sayılar satırın kendisi ve kopyaları üzerindendir. `openFileLabelCount`: açık (Pending/Held) dosyalara bağlı, iptal edilmemiş sipariş sayısı. Sürüm belirteci `ChangeSeq` (rowversion), base64.
+3. `POST {wrongId}/username-fixes` gövde `{ requestId, into, wrongVersion, realVersion, choices: { fullName?, address?, email?, tckn?, phone?: "wrong" | "real" } }` → 200 `{ requestId, canonicalId, aliasId }`. Seçim gerektiren birimin seçimi eksikse 400 `invalid-request`. `phone` yalnız §7'deki ortak telefonlu ayrı kişi durumunda gerekir.
+4. `DELETE {customerId}/username-aliases/{aliasId}` → 204. Zaten kaldırılmışsa yine 204. Takma adın hedefi bu kişinin asıl kaydı değilse 404. Kapatma anahtarı kapalıyken de çalışır.
 
-Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `section-closed` (mevcut filtre, `PanelAccessFilter.cs`); 404; 409 `busy` (müşteri kilidi zaman aşımı, §10), `stale`, `not-eligible` (+ `reasons`), `different-license`, `already-merged-elsewhere`. Panel her birini Türkçe cümleye çevirir (`CancelOrdersSheet.tsx:51-59` deseni); `stale`: "Bilgi değişti; önizlemeyi yenile."; `busy`: §10'daki metin.
+Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `section-closed` (mevcut filtre, `PanelAccessFilter.cs`); 404; 409 `busy` (müşteri kilidi zaman aşımı, §10), `stale` (sipariş ya da dosya jetonu çakışması dahil, §10 adım 6), `not-eligible` (+ `reasons`; takma ad indeksi ihlali `alias-exists` olarak), `different-license`, `already-merged-elsewhere`. Panel her birini Türkçe cümleye çevirir (`CancelOrdersSheet.tsx:51-59` deseni); `stale`: "Bilgi değişti; önizlemeyi yenile."; `busy`: §10'daki metin.
 
 ## 17. Kapatma anahtarı ve teslim
 
-- `CustomerUsernameFix:Enabled`, `IOptionsMonitor` ile her istekte okunur, **varsayılan false** (desen `CustomerPersonScopeOptions`, `PersonScope.cs:12-32`; kayıt `Program.cs:197-202`). Compose'da ortam değişkeni `CustomerUsernameFix__Enabled`. Yalnız panel uçlarını kapatır; takma ad bakışı açık kalır (§9). Masaüstü sürüm kapısı yok.
+- `CustomerUsernameFix:Enabled`, `IOptionsMonitor` ile her istekte okunur, **varsayılan false** (desen `CustomerPersonScopeOptions`, `PersonScope.cs:12-32`; kayıt `Program.cs:197-202`). Compose'da ortam değişkeni `CustomerUsernameFix__Enabled`. Yalnız aday aramayı, önizlemeyi ve uygulamayı kapatır (§16 uç 1–3) ve kartta `fixEnabled = false` döner. Takma ad bakışı, kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır (`DELETE`) ve §7 kimlik kuralı açık kalır (karar: Claude, §9). Masaüstü sürüm kapısı yok.
 - Dal `fix/birlesik-musteri-grup` (PR #603) üstüne yığılıdır. PR #603 masaüstü 0.9.16 ile aynı gün yayına girer; bu iş ondan **sonra** gelir. Yığılmış PR'ın taban değiştirme tuzağına dikkat: #603 birleşince bu PR'ın tabanı `master`'a çevrilir.
 - Sıra:
   1. Sunucu deploy (anahtar kapalı). Göç eklemelidir: üç yeni tablo (takma ad, düzeltme kaydı, kaydın gönderim listesi). Takma ad bakışı hemen devrede ama tablo boş. İtişin müşteri kilidi de bu deploy'la gelir.
   2. Panel deploy. Alan null olduğu için düğme görünmez.
-  3. Anahtar açılır. İlk gerçek kullanım asıl müşteri üzerinde yapılır ve sahibin son kabulüdür: deploy'dan sonra sahip panelde önce önizlemeyi denetler, sonra uygular (karar: Claude, kurucu sorusu 3). Ardından deploy doğrulaması DB satırından (kopya, takma ad, kalıcı kayıt ve gönderim listesi, denetim satırı).
+  3. Anahtar açılır. İlk gerçek kullanım asıl müşteri üzerinde yapılır ve sahibin son kabulüdür: deploy'dan sonra sahip panelde önce önizlemeyi denetler, sonra uygular (karar: Claude, kurucu sorusu 3). Ardından deploy doğrulaması DB satırından (kopya, takma ad, kalıcı kayıt ve gönderim listesi, denetim satırı; T'nin siparişi varsa `Orders.CustomerId`'nin R olması).
 - Masaüstü sürümü gerekmez. Deploy zamanını sahip söyler.
-- Geri dönüş: anahtar kapatılır. Yapılmış birleştirmeler kalır (§14).
+- Geri dönüş: anahtar kapatılır; yeni düzeltme yapılamaz. Yapılmış birleştirmeler, taşınan siparişler ve kargo dosyaları kalır (§14). Var olan takma adlar çalışmayı sürdürür, kartta görünür ve operatör onları Kaldır ile tek tek durdurabilir; geri dönüşün tek aracı budur.
 
 ## 18. Test listesi
 
@@ -388,10 +425,24 @@ Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `sectio
 - T'nin `ChangeSeq`'i R'ninkinden büyük (gerçek rowversion).
 - Aynı T için iki farklı hedefe eşzamanlı istek: biri kazanır, öbürü `already-merged-elsewhere`; takma ad tekil.
 - `wrongVersion` bayatsa `stale`.
-- Önizleme ve ön koşul sorgularının EF çevirisi.
+- T'nin siparişine aynı anda yazan `orders/sync` (ya da dosyasına yazan `shipments/sync`) düzeltmeyle yarışır: düzeltme 409 `stale`, 500 değil; hiçbir şey yarım yazılmaz (S6).
+- Taşınan siparişlerin ve dosyaların `ChangeSeq`'i ilerler; satış akışı (`sales/changes`) onları R'nin `CustomerId`'siyle yeniden verir.
+- Kişi düzeyi telefon denetimi kilit altında: R'nin grubundaki üyenin telefonunu önizlemeden sonra değiştiren itiş düzeltmeyi `stale` ya da `phones-differ`'a düşürür; o üyeyi güncelleyen itiş düzeltmeyi bekler.
+- İki eşzamanlı düzeltme aynı anahtara takma ad yazmaya kalkar (farklı T, aynı yazım): biri kazanır, öbürü 409 `not-eligible` + `alias-exists`, 500 değil.
+- Önizleme ve ön koşul sorgularının EF çevirisi (hesap başına sipariş/dosya sayıları ve kişi telefon kümeleri dahil).
 
 **Sunucu, olağan:**
-- Her ret kodu (§6) ayrı test; izin verilenler (bakiye, iade paketi, değişim notu, IBAN, ödeme) geçer.
+- Her ret kodu (§6) ayrı test; izin verilenler (sipariş, kargo dosyası, bakiye, iade paketi, değişim notu, IBAN, ödeme) geçer. `wrong-has-orders` ve `wrong-has-shipments` yok: siparişli ve dosyalı T `eligible`.
+- S6, taşıma: T'nin siparişleri (yayın içi ve yayın dışı) ve dosyaları R'ye geçer; `SyncVersion` değişmez; siparişin `Username`'i yanlış yazımda kalır; R'nin kartında ve Siparişlerim'de (Shopper) görünür.
+- S6, iki açık dosya: T ve R'nin açık dosyası varsa R iki açık dosyayla kalır, dosya birleşmez; önizleme `openShipmentFilesAfter = 2` ve uyarı metni; sonraki `shipment-decision` iki dosyaya birden uygulanır.
+- S6, yön uyarısı: T'nin canlı siparişi R'ninkinden çoksa `directionWarning = true`, `eligible` değişmez, uygulama yine başarılı; eşitlikte ve azlıkta uyarı yok; iptal edilmiş, kargo ücreti ve onaysız yedek satırlar sayılmaz.
+- S6, sohbet notu: T'nin yayın dışı olmayan oturumda siparişi varsa `wrongHasChatOrders = true`; yalnız yayın dışı siparişi varsa false. Düzeltmeden sonra eski yazımla telefonsuz sohbet itişi yeni asıl kayıt açar (S5 kural 1).
+- S6, iade: T'nin iade paketli siparişi R'ye geçer, paket T'de kalır; R'nin iade ekranı, değişim notu ve bildirimi paketi ve siparişi birlikte bulur ("paket T'de, siparişleri R'de" gerileme testi).
+- S6, stok: taşıma hiçbir `StockMovement` yazmaz ve var olanları değiştirmez.
+- S6, geç sipariş: düzeltmeden sonra T'nin Id'siyle gelen `orders/sync` eklemesi R'ye yazılır.
+- Kimlik kuralı (§7): T'nin siparişleri daha yeni olsa da R'nin liste satırı, kartı ve genel arama sonucu R'nin tanıtıcısını gösterir; takma ad kaldırıldıktan sonra da; takma adı olmayan kişide davranış değişmez.
+- S3 kişi düzeyi: (a) iki grupsuz satır, farklı telefon → ret; (b) R telefonsuz ama R'nin grubunda farklı telefonlu üye var, T telefonlu → ret; (c) aynı durumda grupta T'ninkiyle aynı telefonlu bir üye var → geçer, telefon seçimi istenir ve R'ninki önceden seçili; (d) T ile R aynı grupta, iki satır dolu ve farklı → ret; (e) aynı grupta biri boş → geçer; (f) bir tarafın kümesi boş → geçer; silinmiş üye ve kopya telefonu sayılmaz.
+- `alias-exists`: aynı anahtarda kaldırılmamış takma ad varken önizleme ret döner; takma ad kaldırılınca aynı düzeltme geçer.
 - Açık ödeme isteği: aynı grupta izin, grupsuzda `open-payment-request`; kapanmış istek ve banka kararı grup ne olursa olsun izinli; `person-key-change-open-request`.
 - Görev 2'nin okuyucu listesindeki her ödeme isteği ve banka kararı okuyucusu için: T'ye yazılmış kayıt birleştirmeden sonra R'nin kişisinden bulunur (düzeltilen okuyucular dahil).
 - Alan kuralları tablosunun her satırı (§7); taze damga gelecek damgalı bilgisayarı geçer; kara liste iki satırın VEYA'sı, T'nin daha yeni "listede değil"i R'yi listeden çıkarmaz.
@@ -411,32 +462,35 @@ Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `sectio
 - Gerileme: paket T'de, alacak hareketi R'de; değişim notu ve bildirim R'yi bulur.
 - Arama kapsamı: başka lisans, başka platform, kopya, silinmiş, `CreatedByShopper` ve T dönmez; telefon son 2 hane.
 - Yetki: Müşteriler kutulu eleman geçer, kutusuz eleman 403; denetimde eleman Id'si; sahipte null.
-- Anahtar kapalıyken dört uç 404, takma ad bakışı açık.
+- Anahtar kapalıyken aday arama, önizleme ve uygulama 404; `DELETE` 204 döner ve takma adı kaldırır; kart `usernameFix`'i `fixEnabled = false`, boş `wrongCandidateIds` ve dolu `aliases` ile verir (çakışma uyarısı dahil); takma adı olmayan kişide alan null; takma ad bakışı ve kimlik kuralı açık.
 - İstek tekrarı aynı sonucu döner.
 - `PanelEndpointInventoryTests`, `GroupIdWriteConventionTests`, `PersonScopeConventionTests` yeşil.
 
-**Panel (Vitest):** bağlantı yalnız `wrongCandidateIds` ve Müşteriler yetkisiyle görünür; hızlı seçimler üstte; ret kutusu yalnız Kapat; önceden seçili ad formunki; onay metni üç maddeyi ve S5 risk cümlesini içerir; kayıp cevapta aynı `requestId` ile yeniden deneme; `busy`'de metin ve yeniden deneme; başarıda R'ye `replace` ile gidiş ve sorgu geçersizleme; "eski yazım" satırı, çakışma uyarısı (yalnız `conflictSeenAt` doluyken) ve Kaldır onayı; alan yoksa (eski sunucu) hiçbir şey çizilmez.
+**Panel (Vitest):** bağlantı yalnız `fixEnabled`, `wrongCandidateIds` ve Müşteriler yetkisiyle görünür; `fixEnabled = false` iken bağlantı yok ama "eski yazım" satırı, uyarı ve Kaldır çizilir; yön uyarısı kırmızı kutuda ve Birleştir düğmesi etkin kalır; sohbet notu ve iki açık dosya metni; hesap başına sipariş ve dosya sayıları; telefon seçimi yalnız `conflicts`'te varsa; hızlı seçimler üstte; ret kutusu yalnız Kapat; önceden seçili ad formunki; onay metni maddeleri (siparişli T'de taşınan sipariş ve dosya satırı dahil) ve S5 risk cümlesini içerir; kayıp cevapta aynı `requestId` ile yeniden deneme; `busy`'de metin ve yeniden deneme; başarıda R'ye `replace` ile gidiş ve sorgu geçersizleme; "eski yazım" satırı, çakışma uyarısı (yalnız `conflictSeenAt` doluyken) ve Kaldır onayı; alan yoksa (eski sunucu) hiçbir şey çizilmez.
 
-**Uçtan uca** (karar: Claude, kurucu sorusu 3): yerel sunucu + Docker SQL, **sentetik** tohum veriyle. Prod verisinin kopyası hiçbir zaman kullanılmaz (KVKK). Aynı makinede üç WPF örneği, biri çevrimdışı; artı panel geliştirme sunucusu. Tohum: T/R çifti (formlu T, siparişli R), eski yazımla farklı telefonlu bir form, eski yazımla bir sohbet hesabı, T'de bakiye ve bekleyen Shopper bağı. Senaryolar: düzeltme, çevrimdışı bilgisayarın geri gelince yakınsaması, yeni bilgisayarda form oynatma, eski yazımla sohbet satışı (ayrı müşteri), uyarı. Asıl müşteri üzerindeki ilk gerçek kullanım uçtan uca denemeye sayılmaz; o, deploy'dan sonra sahibin panelde yaptığı son kabuldür (§17).
+**Uçtan uca** (karar: Claude, kurucu sorusu 3): yerel sunucu + Docker SQL, **sentetik** tohum veriyle. Prod verisinin kopyası hiçbir zaman kullanılmaz (KVKK). Aynı makinede üç WPF örneği, biri çevrimdışı; artı panel geliştirme sunucusu. Tohum: T/R çifti (formlu T, siparişli R), ikinci bir T/R çifti (T'de siparişler ve açık kargo dosyası, R'de de açık dosya), eski yazımla farklı telefonlu bir form, eski yazımla bir sohbet hesabı, T'de bakiye ve bekleyen Shopper bağı. Senaryolar: düzeltme, siparişli T'nin düzeltmesi (üç masaüstünde etiketlerin R'ye geçmesi, iki açık dosya uyarısı ve tek kargo kararının ikisini kapatması), çevrimdışı bilgisayarın geri gelince yakınsaması, yeni bilgisayarda form oynatma, eski yazımla sohbet satışı (ayrı müşteri), uyarı. Asıl müşteri üzerindeki ilk gerçek kullanım uçtan uca denemeye sayılmaz; o, deploy'dan sonra sahibin panelde yaptığı son kabuldür (§17).
 
 ## 19. Görevler
 
 | # | Görev | Taraf | Saat |
 |---|---|---|---|
 | 1 | Çekirdeği aç: `ApplyMerge(R, [T], options)`; birim çıkarma seçeneği; mevcut iş testleri yeşil | Sunucu | 4 |
-| 2 | Önizleme servisi ve `GET username-fix`: ham okuma, ön koşullar ve ret kodları (açık ödeme isteği ve anahtar değişimi dahil), **ödeme isteği ve banka kararı okuyucularının dosya:satır listesi**, kopyayı çözmeyen okuyucu varsa küçük düzeltme + test, sayılar (`otherPhoneForms` dahil), çakışma birimleri, temsil satırı önizlemesi, maskeleme yardımcısı, sürüm belirteçleri | Sunucu | 9,5 |
-| 3 | `POST username-fixes`: istek tekrarı, kilit sırası, alan kuralları ve seçimler (kara liste VEYA), grup kuralı (hedef açıkça, `UnionGroupsAsync` yok), kopya/düzleştirme/taşıma, R sonra T, bağ yeniden kanıtı ve bekleyen bağlar, `TryRederivePayments`, denetim, kalıcı kayıt ve gönderim listesi, var olan çakışmaların işaretlenmesi, anahtar | Sunucu | 11,5 |
-| 4 | Eşzamanlılık: müşteri başına kilit (`CustomerResource`, düzeltmede özel, `busy`), itişte güncellenen satırlara paylaşımlı kilit + açık işlem, `MergedIntoId` belirteci, `ApplyTransactionAsync` yeniden çözme, süpürme işi, Testcontainers testleri, 500 satırlık yük ölçümü | Sunucu | 10,5 |
-| 5 | Takma ad tablosu ve göç (çakışma alanları dahil); §9'daki bütün bakan yerler S5 telefon kurallarıyla (itiş yedeği, geriye dönük bağ, Shopper üç yol, kanıtsızda geçici satır yok); form akışı yeniden yazımı (yalnız liste); form alınırken listeye ekleme ya da çakışma işareti; KVKK 3b (liste ya da telefon); kart alanı | Sunucu | 12 |
+| 2 | Önizleme servisi ve `GET username-fix`: ham okuma, ön koşullar ve ret kodları (açık ödeme isteği, anahtar değişimi, kişi düzeyi `phones-differ` ve `alias-exists` dahil), **ödeme isteği ve banka kararı okuyucularının dosya:satır listesi**, kopyayı çözmeyen okuyucu varsa küçük düzeltme + test, sayılar (`otherPhoneForms`, hesap başına sipariş/dosya/etiket, yön uyarısı, sohbet notu, açık dosya sayısı dahil), çakışma birimleri (telefon dahil), temsil satırı önizlemesi, maskeleme yardımcısı, sürüm belirteçleri | Sunucu | 11,5 |
+| 3 | `POST username-fixes`: istek tekrarı, kilit sırası, alan kuralları ve seçimler (kara liste VEYA, telefon seçimi), grup kuralı (hedef açıkça, `UnionGroupsAsync` yok), kopya/düzleştirme/taşıma (siparişler ve dosyalar dahil; jeton çakışması → `stale`), R sonra T, bağ yeniden kanıtı ve bekleyen bağlar, `TryRederivePayments`, denetim, kalıcı kayıt ve gönderim listesi, var olan çakışmaların işaretlenmesi, takma ad indeksi ihlali → `alias-exists`, anahtar | Sunucu | 13 |
+| 4 | Eşzamanlılık: müşteri başına kilit (`CustomerResource`, düzeltmede özel, iki kişinin bütün canlı üyeleri dahil, `busy`), itişte güncellenen satırlara paylaşımlı kilit + açık işlem, `MergedIntoId` belirteci, `ApplyTransactionAsync` yeniden çözme, süpürme işi, Testcontainers testleri, 500 satırlık yük ölçümü | Sunucu | 11 |
+| 5 | Takma ad tablosu ve göç (çakışma alanları dahil); §9'daki bütün bakan yerler S5 telefon kurallarıyla (itiş yedeği, geriye dönük bağ, Shopper üç yol, kanıtsızda geçici satır yok); form akışı yeniden yazımı (yalnız liste); form alınırken listeye ekleme ya da çakışma işareti; KVKK 3b (liste ya da telefon); kart alanı (anahtardan bağımsız, `fixEnabled`) | Sunucu | 12,5 |
 | 6 | Takma ad ve T itişinde `GroupId` yok sayma (form dahil) | Sunucu | 1,5 |
 | 7 | Aday arama ucu + panel arama adımı ve hızlı seçimler | Sunucu + panel | 4,5 |
-| 8 | Takma ad Kaldır ve "eski yazım" satırı: uç, panel düğmesi ve onayı, çakışma uyarısı, testler | Sunucu + panel | 2 |
-| 9 | Panel: giriş noktaları, önizleme, çakışma seçimi, onay, istek deposu, geçersizleme ve yönlendirme | Panel | 8 |
-| 10 | Kalan sunucu testleri (§18 olağan, S5 testleri dahil) | Sunucu | 7,5 |
-| 11 | Uçtan uca: sentetik tohum, yerel sunucu + Docker SQL, üç WPF örneği (biri çevrimdışı), panel geliştirme sunucusu | Hepsi | 4 |
-| | **Toplam** | | **≈ 75 sa (aralık 70–80)** |
+| 8 | Takma ad Kaldır ve "eski yazım" satırı: uç (anahtardan bağımsız), panel düğmesi ve onayı, çakışma uyarısı, testler | Sunucu + panel | 2 |
+| 9 | Panel: giriş noktaları (`fixEnabled`), önizleme (hesap başına sayılar, yön uyarısı, sohbet notu, iki açık dosya metni), çakışma seçimi (telefon dahil), onay, istek deposu, geçersizleme ve yönlendirme | Panel | 9 |
+| 10 | Kalan sunucu testleri (§18 olağan; S5, S6, kişi düzeyi S3, anahtar kapsamı ve `alias-exists` testleri dahil) | Sunucu | 10,5 |
+| 11 | Uçtan uca: sentetik tohum (siparişli ve dosyalı ikinci T dahil), yerel sunucu + Docker SQL, üç WPF örneği (biri çevrimdışı), panel geliştirme sunucusu | Hepsi | 4,5 |
+| 12 | Kimlik kuralı (§7): liste, kart ve genel aramada takma ada eşleşen sipariş kimliğinin asıl kayıtla değiştirilmesi, testler | Sunucu | 2 |
+| | **Toplam** | | **≈ 86 sa (aralık 80–92)** |
 
-Önceki toplam 66,5 sa idi. Artış 8,5 sa ve üç kaynaktan geliyor. S5'in telefon kuralları, çakışma işareti ve gönderim listesi 4,5 sa (görev 3, 5, 8, 10). Okuyucu listesi ve yük ölçümü 3 sa (görev 2, 4). Sentetik tohum 1 sa (görev 11). Eski WPF "hedefi olmayan yönlendirme" görevi düştü (R sonra T sırası). İsteğe bağlı WPF işi S5 ile düştü (§11).
+Önceki toplam 75 sa idi. Artış 11 sa. S6 (siparişler ve dosyalar taşınır) 7,5 sa: önizleme sayıları, yön uyarısı ve sohbet notu (görev 2, 9), jeton çakışmasının `stale`'e çevrilmesi (görev 3), kimlik kuralı (görev 12), testler ve tohum (görev 10, 11). S3'ün kişi düzeyi 2 sa: telefon kümeleri ve seçimi, kilit kümesinin genişlemesi, testler (görev 2, 3, 4, 10). Anahtar kapsamı ve `alias-exists` 1,5 sa (görev 3, 5, 10). Kart okumasındaki sipariş/kargo varlık sorgusu S6 ile düştü; tasarrufu küçük, hesaba katılmadı.
+
+Bir önceki tur: 66,5 → 75 sa. S5'in telefon kuralları, çakışma işareti ve gönderim listesi 4,5 sa; okuyucu listesi ve yük ölçümü 3 sa; sentetik tohum 1 sa. Eski WPF "hedefi olmayan yönlendirme" görevi düştü (R sonra T sırası). İsteğe bağlı WPF işi S5 ile düştü (§11).
 
 ## 20. Kurucuya kalanlar
 
@@ -448,9 +502,11 @@ Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `sectio
 - Ret ve hata metinlerinin son Türkçe hâli; sahibe uygulanmış ekranın gerçek görüntüsü gösterilir (ASCII onayı geçmez).
 - Son-2 maskeleme yardımcısının yeri (`PiiMasker` yanında yeni metot).
 - Kopya anahtarının asıl kayıtla aynı olduğunu varsayan yerlerin denetimi (§9 son paragraf), WPF `ReadHolders` dahil.
-- `wrongCandidateIds`'in kart okumasına maliyeti (kişi üyeleri için tek sipariş/kargo varlık sorgusu).
+- (çözüldü, S6) `wrongCandidateIds`'in kart okumasına maliyeti: sipariş ve kargo koşulu düştüğü için varlık sorgusu yok; kişi üyeleri zaten okunuyor.
+- Kimlik kuralının (§7) takma ad okuması: liste sayfası başına tek sorgu (sayfadaki asıl kayıtların takma adları), satır başına sorgu yok.
+- Yön uyarısının sayımı: canlı sipariş tanımı (§6) kart istatistiğiyle aynı süzgeci kullanır; basılmamış siparişin sayılıp sayılmayacağı (kart yalnız basılmışı sayar, `PanelCustomersController.cs:621-625`) görev 2'de kesinleşir. Öneri: basılmamış da sayılır, çünkü yön sorusu satıştır, baskı değil.
 - (doğrulamada eklendi) KVKK 3b'de takma ad işaretinin kapsamı: §9 #8 notundaki "düzeltmeden önce yazılmış eşleşme" süzgecinin alanı (`CreatedAt` ya da değerlendirme anı) ve yeniden değerlendirilen eski havalenin durumu.
-- (doğrulamada eklendi) Aynı anahtarda kaldırılmamış takma ad varken ikinci düzeltme: eski yazımla sonradan açılan başka bir hesap da düzeltilmek istenirse takma ad tekil indeksi çarpar. Önizlemede ayrı ret kodu (ör. `alias-exists`: "Bu yazım zaten @… hesabına bağlı; önce kartından Kaldır") ya da eski takma adın aynı işlemde kaldırılması; 500 dönmemeli.
+- (çözüldü, karar: Claude) Aynı anahtarda kaldırılmamış takma ad varken ikinci düzeltme: ret, `alias-exists` (§6). Operatör önce eski takma adı o hesabın kartından Kaldır'ır, sonra tekrar dener. Eski takma adı aynı işlemde sessizce kaldırmak seçilmedi: öbür hesabın bağlamasını operatöre sormadan keserdi. İndekse çarpan yarış 409 olur, 500 değil (§9).
 - (doğrulamada eklendi) İtişte "kilit okumadan önce" biçimi (§10): iki geçişin maliyeti 500 satırlık ölçüme dahil edilir.
 
 ## 21. Açık riskler
@@ -460,7 +516,10 @@ Hatalar ProblemDetails, başlık koddur (B1): 400 `invalid-request`; 403 `sectio
 - **T'nin farklı telefonlu eski formu yeni bilgisayarda ayrı müşteri açar** (doğrulamada bulundu). Kişi formu önce yanlış telefonla doldurup sonra düzelttiyse, düzeltmeden önceki o form T'ye katılmıştı ama telefonu T'ninkinden de R'ninkinden de farklıdır: listeye girmez, çakışma işareti alır. Eski bilgisayarlarda verisi R'de kalır; yeni bilgisayarın oynatması onu ayrı yanlış yazımlı müşteri olarak açar ve itiş yeni asıl kayıt yapar. Karşılık: önizleme sayıyı gösterir (`otherPhoneForms`), kartta uyarı görünür; aynı kişiyse Seçilenleri Birleştir. Listeye almak S5 kural 6'yı çiğneyebilirdi (form başka birinin olabilir). Kabul (karar: Claude, doğrulamada).
 - **R'nin telefonu değiştikten sonra eski numarayla gelen yeni form** ayrı müşteri olur ve "başka biri kayıt oldu" uyarısını yanlışlıkla verir. Önceki formlar listede olduğu için etkilenmez (§9 #6). Seyrek; kabul.
 - **Eski yazımla Shopper'a kaydolan başka bir kişi** (eski yazımla asıl kayıt yokken) geçici satır almaz, bağı beklemede kalır; panelde ancak yayıncının bilgisayarı onu sohbette görünce belirir. Bugün adayı olan ama kanıtı olmayan kayıtla aynı davranış (§9 #3). Kabul.
-- **Yanlış hedef geri alınamaz.** Arama her çifte açık; kalkanlar: siparişsiz T, telefon reddi, yan yana önizleme, onay, denetim.
+- **Yanlış hedef ya da ters yön geri alınamaz.** Arama her çifte açık ve S6 ile siparişli T de düzeltilebilir; ters yönde etkin hesap kopya olur, siparişleri öbürüne geçer. Kalkanlar: kişi düzeyi telefon reddi (S3), hesap başına sipariş ve dosya sayıları, yön uyarısı (ret değil), sohbet siparişi notu, yan yana önizleme, onay, denetim.
+- **T sohbette gerçek bir hesapsa** (S6 + S5 kural 1): siparişleri R'ye geçer ama o hesabın sonraki sohbet satışları yeni müşteri açar. Önizleme notu Seçilenleri Birleştir'i önerir. Kabul.
+- **R iki açık kargo dosyasıyla kalabilir** (S6). Dosyalar birleşmez; sunucu ve masaüstü kararı kişinin bütün açık dosyalarına uygular, masaüstü penceresi uyarır, önizleme söyler. Kabul (karar: Claude).
+- **Siparişler eski yazımı taşır** (S6): `Order.Username` tarihîdir. Kart, liste ve genel arama kimlik kuralıyla R'yi gösterir (§7); masaüstü etiketlerinde ve sipariş satırlarında eski yazım görünür. Kabul.
 - **Müşteri kilidi itişe gecikme ekler.** Yalnız güncellenen satırlarda, paylaşımlı kipte; bütçe §10'da ölçülür.
 - **Gönderilmemiş çevrimdışı düzenleme** R'deki eski damgayı geçebilir; seçilen birimler korunur.
 - **Üçüncü üye temsil satırı olabilir** (Q14, kabul).
