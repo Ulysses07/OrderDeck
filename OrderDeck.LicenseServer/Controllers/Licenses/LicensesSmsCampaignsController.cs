@@ -10,8 +10,8 @@ using OrderDeck.LicenseServer.Services.Sms;
 namespace OrderDeck.LicenseServer.Controllers.Licenses;
 
 /// <summary>
-/// Yayıncı toplu SMS kampanyaları. Alıcılar server-side çözülür (lisansın
-/// SMS izinli + telefonu olan müşterileri). Gönderim Hangfire job'ında arka
+/// Yayıncı toplu SMS kampanyaları. Alıcılar server-side çözülür (yayıncının
+/// markasında İYS'de gönderilebilir onayı olanlar). Gönderim Hangfire job'ında arka
 /// planda, yayıncının kendi Netgsm kimlikleriyle yapılır (§1.2).
 ///
 /// <para>Kredi sistemi emekli (Plan 3). Kampanya kapısı: doğrulanmış
@@ -41,17 +41,30 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         return await _db.Licenses.AnyAsync(l => l.Id == licenseId && l.CustomerId == callerId, ct);
     }
 
-    private sealed record RecipientRow(Guid? WpfCustomerId, string Phone);
+    // Lisansın doğrulanmış Netgsm hesabının markası. Doğrulanmış hesap yoksa
+    // null: kampanya kapısı kapalı ve alıcı kitlesi de çözülemez.
+    private Task<string?> VerifiedBrandCodeAsync(Guid licenseId, CancellationToken ct) =>
+        _db.NetgsmAccounts
+            .Where(a => a.LicenseId == licenseId && a.Status == NetgsmAccountStatus.Verified)
+            .Select(a => (string?)a.BrandCode)
+            .FirstOrDefaultAsync(ct);
 
-    // Alıcılar = bu yayıncıya aktif bağlı + SMS izinli + telefonu olan shopper'lar.
-    // Consent kaynağı Shopper'dır (kayıtta otomatik true, app profilinden iptal);
-    // WPF müşterisi (WpfCustomerProjection) consent taşımaz.
-    private IQueryable<RecipientRow> ConsentedRecipients(Guid licenseId) =>
-        from link in _db.ShopperBroadcasterLinks
-        where link.LicenseId == licenseId && link.LeftAt == null
-        join shopper in _db.Shoppers on link.ShopperId equals shopper.Id
-        where shopper.SmsConsent && shopper.DeletedAt == null && shopper.Phone != ""
-        select new RecipientRow(link.WpfCustomerId, shopper.Phone);
+    // Alıcılar = yayıncının markasında İYS'de gönderilebilir onayı olan herkes:
+    // kayıt formu, mobil uygulama ve İYS aynasından gelenler birlikte. Koşul
+    // IysConsentGate.CanSend ile aynı (yerel Onay + İYS doğrulaması Onay) —
+    // job gönderim anında kapıyı yine uygular. Eskiden kitle yalnız mobil
+    // uygulamaya kayıtlı + SmsConsent'li müşterilerdi; 21.12.2026'da bu 620
+    // onaylı kişiden 1'ine denk geliyordu. Uygulamada izni kapatan müşteri
+    // İYS'ye RET olarak yazıldığı için burada da elenir.
+    // (BrandCode, ChannelType, RecipientType, Recipient) tekil: telefon tekrarı yok.
+    private IQueryable<string> SendablePhones(string brandCode) =>
+        _db.IysConsents
+            .Where(c => c.BrandCode == brandCode
+                && c.ChannelType == "MESAJ"
+                && c.RecipientType == "BIREYSEL"
+                && c.Status == IysConsentStatus.Onay
+                && c.LastVerifiedStatus == IysConsentStatus.Onay)
+            .Select(c => c.Recipient);
 
     public sealed record PreviewRequest(string MessageBody);
     public sealed record PreviewResponse(
@@ -66,21 +79,23 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
             return Problem(title: "invalid-message", statusCode: 400);
         if (!await OwnsLicenseAsync(licenseId, ct)) return NotFound();
 
-        var recipientCount = await ConsentedRecipients(licenseId)
-            .Select(r => r.Phone).Distinct().CountAsync(ct);
-        var segments = SmsSegmentCalculator.Segments(req.MessageBody);
-        var totalCredits = recipientCount * segments;
-
         // Sufficient artık "kurulum hazır mı" demek. Eski WPF CanSend()'i bu
         // alana bağlı (BulkSmsViewModel.cs:182) — alan false'ken düğme kapalı,
         // yani doğrulanmamış kurulumda eski istemci de doğru şekilde bloklanır.
         // CreditsRemaining=0 sabit: eski istemcide yalnız kozmetik rozet.
-        var accountVerified = await _db.NetgsmAccounts.AnyAsync(
-            a => a.LicenseId == licenseId && a.Status == NetgsmAccountStatus.Verified, ct);
+        // Kitle markadan çözülür: doğrulanmış hesap yoksa alıcı da 0.
+        // Bkz. SmsCampaignPreviewRelationalTests — sayım gerçek SQL Server'da
+        // çevrilebilmeli (21.12.2026'da eski sorgu orada çöküp 500 dönüyordu).
+        var brandCode = await VerifiedBrandCodeAsync(licenseId, ct);
+        var recipientCount = brandCode is null
+            ? 0
+            : await SendablePhones(brandCode).CountAsync(ct);
+        var segments = SmsSegmentCalculator.Segments(req.MessageBody);
+        var totalCredits = recipientCount * segments;
 
         return Ok(new PreviewResponse(
             recipientCount, segments, totalCredits,
-            CreditsRemaining: 0, Sufficient: accountVerified));
+            CreditsRemaining: 0, Sufficient: brandCode is not null));
     }
 
     public sealed record CreateRequest(string MessageBody, Guid? ClientRequestId = null);
@@ -109,27 +124,25 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
                     existing.RecipientCount * existing.SegmentsPerMessage));
         }
 
-        var rawRecipients = await ConsentedRecipients(licenseId).ToListAsync(ct);
-        // Aynı telefonu tek alıcıya indir (defansif — telefon shopper'da unique).
-        var recipients = rawRecipients
-            .GroupBy(r => r.Phone)
-            .Select(g => g.First())
+        // §3.2 kapısı burada DA: kampanyayı yaratıp hemen duraklatmak yerine
+        // hiç açmamak — yayıncı hatayı anında görür. Job'daki kapı yine kalır
+        // (yarış: create ile job arasında hesap kapatılabilir). Kitle markadan
+        // çözüldüğü için kapı artık alıcı listesinden ÖNCE.
+        var brandCode = await VerifiedBrandCodeAsync(licenseId, ct);
+        if (brandCode is null)
+            return Problem(title: "netgsm-account-missing", statusCode: 409,
+                detail: "Netgsm kurulumu doğrulanmamış; kampanya açılamaz. Panelden Netgsm bilgilerini girin.");
+
+        // Unique index telefon tekrarını zaten önler; Distinct defansif.
+        var recipients = (await SendablePhones(brandCode).ToListAsync(ct))
+            .Distinct()
             .ToList();
         if (recipients.Count == 0)
             return Problem(title: "no-recipients", statusCode: 409,
-                detail: "Bu lisansta SMS izinli, bağlı ve telefonu olan müşteri yok.");
+                detail: "Markanızda İYS'de onaylı alıcı yok.");
 
         var segments = SmsSegmentCalculator.Segments(req.MessageBody);
         var totalCredits = recipients.Count * segments;
-
-        // §3.2 kapısı burada DA: kampanyayı yaratıp hemen duraklatmak yerine
-        // hiç açmamak — yayıncı hatayı anında görür. Job'daki kapı yine kalır
-        // (yarış: create ile job arasında hesap kapatılabilir).
-        var accountVerified = await _db.NetgsmAccounts.AnyAsync(
-            a => a.LicenseId == licenseId && a.Status == NetgsmAccountStatus.Verified, ct);
-        if (!accountVerified)
-            return Problem(title: "netgsm-account-missing", statusCode: 409,
-                detail: "Netgsm kurulumu doğrulanmamış; kampanya açılamaz. Panelden Netgsm bilgilerini girin.");
 
         var customerId = User.GetTenantCustomerId();
         var now = DateTimeOffset.UtcNow;
@@ -149,14 +162,16 @@ public sealed class LicensesSmsCampaignsController : ControllerBase
         };
         _db.SmsCampaigns.Add(campaign);
 
-        foreach (var r in recipients)
+        foreach (var phone in recipients)
         {
+            // WpfCustomerId yok: İYS kaydı müşteri kartına bağlı değil (form
+            // ve İYS aynası kayıtlarının kartı olmayabilir). Alan nullable ve
+            // gönderimde okunmuyor.
             _db.SmsCampaignRecipients.Add(new SmsCampaignRecipient
             {
                 Id = Guid.NewGuid(),
                 CampaignId = campaignId,
-                WpfCustomerId = r.WpfCustomerId,
-                Phone = r.Phone,
+                Phone = phone,
                 Status = "pending",
             });
         }
