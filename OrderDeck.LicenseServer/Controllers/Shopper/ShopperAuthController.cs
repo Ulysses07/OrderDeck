@@ -7,6 +7,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.Shoppers;
 
@@ -65,6 +66,7 @@ public sealed class ShopperAuthController : ControllerBase
     private readonly Services.Sms.ISmsSender _sms;
     private readonly Services.Iys.IysConsentCollector _iys;
     private readonly Services.Privacy.TcknProtector _tckn;
+    private readonly UsernameAliasReader _aliases;
     private readonly ILogger<ShopperAuthController> _log;
 
     public ShopperAuthController(
@@ -77,6 +79,7 @@ public sealed class ShopperAuthController : ControllerBase
         Services.Sms.ISmsSender sms,
         Services.Iys.IysConsentCollector iys,
         Services.Privacy.TcknProtector tckn,
+        UsernameAliasReader aliases,
         ILogger<ShopperAuthController> log)
     {
         _db = db;
@@ -88,6 +91,7 @@ public sealed class ShopperAuthController : ControllerBase
         _sms = sms;
         _iys = iys;
         _tckn = tckn;
+        _aliases = aliases;
         _log = log;
     }
 
@@ -258,6 +262,15 @@ public sealed class ShopperAuthController : ControllerBase
                         p.Platform == platformNorm &&
                         p.IdentityKey == identityKey && p.IdentityKey != "")
             .ToListAsync(ct);
+
+        // 7a. Takma ad yedeği (yazım düzeltmesi): anahtarda hiç asıl kayıt yoksa
+        // yazım düzeltilmiş bir eski yazım olabilir; takma adın hedefi R adaydır.
+        // Kural ve gerekçe AliasCandidateAsync'te. Anahtarda asıl kayıt varsa
+        // (gerçek öbür hesap) takma ada bakılmaz.
+        if (candidates.Count == 0
+            && await AliasCandidateAsync(_db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct)
+                is { } aliasTarget)
+            candidates.Add(aliasTarget);
         var wpfMatch = WpfCustomerLinkMatcher.FindProven(
             candidates, shopper.Phone, shopper.PhoneVerifiedAt);
 
@@ -285,6 +298,8 @@ public sealed class ShopperAuthController : ControllerBase
         // (platform, kullanıcı adı) için ikinci bir kayıt belirir, üstelik
         // kanıtlanmamış kişinin bilgileriyle — gerçek müşterinin kaydını taklit
         // eden bir kopya. Bağlantı beklemede kalır (WpfCustomerId = null).
+        // Takma adın hedefi de adaydır (adım 7a): düzeltilmiş yanlış yazım
+        // geçici satır olarak geri doğmaz.
         //
         // Açılan satır GEÇİCİDİR (CreatedByShopper): ad/telefon/adres kişinin
         // kendi beyanı, bağlantı kanıtsız. Yayıncının yazımı bu kaydı gerçek
@@ -792,6 +807,12 @@ public sealed class ShopperAuthController : ControllerBase
                     && p.IdentityKey == identityKey && p.IdentityKey != ""
                     && p.PurgedAt == null)
                 .ToListAsync(ct);
+            // Anahtarda asıl kayıt yoksa takma ad yedeği (kayıt adımı 7a ile aynı
+            // kural): doğrulanmış telefon R'yi kanıtlarsa bağ R'ye kurulur.
+            if (candidates.Count == 0
+                && await AliasCandidateAsync(_db, _aliases, link.LicenseId, link.Platform, identityKey, excludePurged: true, ct)
+                    is { } aliasTarget)
+                candidates.Add(aliasTarget);
             var match = WpfCustomerLinkMatcher.FindProven(
                 candidates, shopper.Phone, shopper.PhoneVerifiedAt);
             if (match is not null)
@@ -801,6 +822,36 @@ public sealed class ShopperAuthController : ControllerBase
             }
         }
         return bound;
+    }
+
+    /// <summary>
+    /// Takma ad yedeği (yazım düzeltmesi, spec 2026-12-22 §9 #3–5, S5 kural 5): çağıran yalnız kimlik anahtarında hiç
+    /// aday yokken sorar. Anahtarın kaldırılmamış takma adı varsa onun hedefini, kopya zinciriyle çözülmüş güncel asıl
+    /// kaydı (R) döner; yoksa null. Çağıran R'yi aday listesine ekler, bağı her zamanki gibi yalnız telefon kanıtı
+    /// (<see cref="WpfCustomerLinkMatcher.FindProven"/>) kurar.
+    ///
+    /// <para>R aday olduğu için geçici satır açılmaz; kanıt yoksa bağ beklemede kalır (aday varken kanıt yoksa satır
+    /// açılmaz kuralı). Yeni Shopper'ın telefonu kayıtta doğrulanmamıştır, kanıt orada hiç tutmaz. Geçici satır açılsaydı
+    /// asıl kişi yanlış yazımla yeni bir asıl kayıt açar, bağ ona kurulur ve OTP sonrası bağlama yalnız bekleyen bağlara
+    /// baktığı için bağ R'ye hiç geçmezdi; yanlış yazım da panelde geri doğardı. Beklemedeki bağ OTP'den sonra ya da R'nin
+    /// itişinde kanıtla bağlanır.</para>
+    ///
+    /// <para>Anahtarda asıl kayıt varsa (eski yazımla açılmış gerçek öbür hesap) sorulmaz: önce olağan eşleşme koşar.
+    /// Kayıt, katılma (<see cref="ShopperBroadcastersController"/>) ve OTP sonrası bağlama kuralı buradan okur.
+    /// <paramref name="excludePurged"/>: OTP yolu, olağan adayları gibi, silinmiş R'yi aday almaz.</para>
+    /// </summary>
+    internal static async Task<WpfCustomerProjection?> AliasCandidateAsync(
+        LicenseDbContext db, UsernameAliasReader aliases, Guid licenseId, string platform, string identityKey,
+        bool excludePurged, CancellationToken ct)
+    {
+        var hits = await aliases.FindActiveAsync(licenseId, [(platform, identityKey)], ct);
+        if (!hits.TryGetValue((platform, identityKey), out var hit))
+            return null;
+        var target = db.WpfCustomerProjections
+            .Where(p => p.LicenseId == licenseId && p.Id == hit.TargetCustomerId);
+        if (excludePurged)
+            target = target.Where(p => p.PurgedAt == null);
+        return await target.FirstOrDefaultAsync(ct);
     }
 
     /// <summary>

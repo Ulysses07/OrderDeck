@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -263,8 +264,9 @@ public sealed class ShopperPurgeService
         // kilitten sonra okur (karar iskeleti, Karar 3) ve silmenin commit'ini görür (PurgedAt, silinmiş bağ, boş açıklama). Sıralı
         // alım iki silmeyi birbirine kilitlemez. Kilit R2'den sonra, satır okumalarından önce: kilit beklenirken satır kilidi
         // tutulmaz. Lisans kümesi = bağlantıların lisansları ∪ ödemelerin lisansları; kilitten sonra yeniden hesaplanır.
-        // Kilitlenmemiş bir lisans çıkarsa ya da işlem kilitlenme kurbanı olursa (1205; S3b "Bilinen kalıntılar": aynı shopper'ın
-        // kesmesiyle döngü) işlem geri alınır, izleyici R2 adımının girdileri dışında ayrılır ve bir kez baştan denenir (R2 adımı
+        // Kilitlenmemiş bir lisans çıkarsa, işlem kilitlenme kurbanı olursa (1205; S3b "Bilinen kalıntılar": aynı shopper'ın
+        // kesmesiyle döngü) ya da kayıt projeksiyonun jetonunda düşerse (IsProjectionConflict: okunan asıl kayıt arada kopyaya
+        // döndü) işlem geri alınır, izleyici R2 adımının girdileri dışında ayrılır ve bir kez baştan denenir (R2 adımı
         // tekrarlanmaz); ikincide meşgul iletisi (BankDecisionExclusiveBusyException). Kilit süresinde alınamazsa da aynı ileti,
         // hiçbir satır yazılmaz; silme yeniden uygulanabilir (R2'de silinmiş nesne çakışma düşüşüyle aynı durumdur).
         var lockSet = scope.Links.Select(l => l.LicenseId)
@@ -319,7 +321,7 @@ public sealed class ShopperPurgeService
                 throw new BankDecisionExclusiveBusyException(BankDecisionExclusiveLock.BusyMessage);
             }
             catch (Exception ex) when (transaction is not null && !ct.IsCancellationRequested
-                && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex)))
+                && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex) || IsProjectionConflict(ex)))
             {
                 if (ex is UnlockedLicensesException unlocked) lockSet.UnionWith(unlocked.Licenses);
                 if (attempt == 2)
@@ -454,7 +456,7 @@ public sealed class ShopperPurgeService
         //     - Kişiye bağlı eşleşme satırında (öneri ya da gerçek müşteri) müşteri kimliği ve kanıt boşaltılır; satır ölçüm
         //       kaydı olarak kalır, sonucu durumdan okunur (BankSubjectScrub.MatchForCustomer).
         //     - Kullanıcı adı anahtarı yalnız kanıtında geçen, başka müşteriye bağlı ya da önerisiz satırda (named) yalnız
-        //       kanıt boşaltılır, başka müşterinin kimliği ve kararı kalır. Anahtar kanıtta TAM aranır: PaymentMatcher'ın
+        //       kanıt boşaltılır, başka müşterinin kimliği ve kararı kalır. Anahtar kanıtta TAM aranır (EvidenceNamesKey): PaymentMatcher'ın
         //       biçimleri "username={key}", "username={key};iban-memory" ve "conflict:username={key},iban-memory" (yeniden
         //       değerlendirmede sonuna ";reeval" eklenir); anahtar yalnız [a-z0-9], ardından son, ';' ya da ',' gelir. Önek araması ("ali" → "username=alican") başka müşterinin
         //       hareketinin metnini geri dönüşsüz siler, imha kaydında da onu bu kişiye yazardı.
@@ -519,19 +521,11 @@ public sealed class ShopperPurgeService
             var key = usernames.TryGetValue(wpfCustomerId, out var username)
                 ? BankTextNormalizer.UsernameKey(username)
                 : "";
-            // Anahtar tam: işaret kanıtın sonunda ya da ardından ';' / ',' ile (yukarıdaki biçimler). Hepsi SQL'e çevrilir.
-            var hasKey = key.Length > 0;
-            var marker = "username=" + key;
-            var markerThenSemicolon = marker + ";";
-            var markerThenComma = marker + ",";
+            // Kişiye bağlı satırlar ve anahtarı kanıtında TAM taşıyanlar (EvidenceNamesKey) tek sorguda. Hepsi SQL'e çevrilir.
+            Expression<Func<PaymentMatch, bool>> linked = m => m.ProposedWpfCustomerId == id || m.ActualWpfCustomerId == id;
             var matches = await _db.PaymentMatches
-                .Where(m => m.LicenseId == licenseId
-                    && (m.ProposedWpfCustomerId == id
-                        || m.ActualWpfCustomerId == id
-                        || (hasKey && m.Evidence != null
-                            && (m.Evidence.EndsWith(marker)
-                                || m.Evidence.Contains(markerThenSemicolon)
-                                || m.Evidence.Contains(markerThenComma)))))
+                .Where(m => m.LicenseId == licenseId)
+                .Where(key.Length > 0 ? OrElse(linked, EvidenceNamesKey(key)) : linked)
                 .ToListAsync(ct);
             scrubbedMatches.UnionWith(matches);
 
@@ -544,6 +538,42 @@ public sealed class ShopperPurgeService
                         || (t.CounterpartyIbanHash != null && hashes.Contains(t.CounterpartyIbanHash))))
                 .ToListAsync(ct);
             // Saklama kuralının çoktan boşalttığı hareket "silindi" diye sayılmaz.
+            scrubbedTransactions.UnionWith(txs.Where(BankSubjectScrub.HasText));
+        }
+        // 3b'nin yazım düzeltmesi işaretleri (spec 2026-12-22 §9 #8, §13; S5 kural 6): düzeltmede T, R'nin kopyası oldu; T'nin
+        // eski yazımı kanıtlarda kalır, kopyanın anahtarı yukarıdaki aramaya girmez. Arama kümesine düşen her düzeltme kaydı
+        // (gerçek tarafı silinen asıl kayda kopya zinciriyle çözülür) T'nin anahtarını ek işaret olarak verir (AliasMarkersAsync).
+        // Biçimler ve tam arama yukarıdakiyle aynı; ek olarak yalnız düzeltmeden ÖNCE yazılmış eşleşmeler (CreatedAt): o ana kadar
+        // anahtar yalnız T'deydi, sonra eşleştirici kopyaları aday almaz ve aynı işaret ancak eski yazımlı başka bir asıl kayıttan,
+        // yani başka kişiden gelir. Anahtar lisansta silme kümesi dışında da taşınıyorsa satırın UpdatedAt'i de düzeltmeden önce
+        // olmalı: CreatedAt bir kez yazılır, kararsız eski satır düzeltmeden sonra yeniden hesaplanıp o kişinin işaretini almış
+        // olabilir (her hesap UpdatedAt'i ilerletir); bu koşul olmasa silme başkasının kanıtını ve hareket metnini geri dönüşsüz
+        // boşaltırdı. Koşul yalnız bu işarete; önerilen ya da karar verilen müşterisi silinen satır yukarıdaki gibi bulunur.
+        // Ek işaret yalnız kimseye bağlı olmayan satıra bakar (öneri ve gerçek müşteri boş). Arama kümesine bağlı satırı yukarıdaki
+        // arama zaten bulur (birleştirici T'nin satırlarını R'ye taşır, taşınmayan T'de kalır, T de kümededir). Kümenin dışındaki
+        // bir müşteriye bağlı satır onundur: eşleştirici önerili biçime önerilen satırın kendi anahtarını yazar
+        // (PaymentMatcher.ComputeAsync), karar onun üstüne verilir. Anahtarı T'den önce de taşıyan başka bir asıl kaydın eski
+        // satırları an süzgecinden de UpdatedAt süzgecinden de geçerdi. Kalan pencere: önerisiz ve kararsız satırın sahibi satır
+        // verisinden ayırt edilemez; anahtar lisansta T'den önce başka bir asıl kayıttaysa onun düzeltmeden önceki böyle satırı da
+        // boşalır.
+        // Bulunan satıra yukarıdakilerin kuralı uygulanır: kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin metni
+        // silinir.
+        foreach (var alias in await AliasMarkersAsync(purgedCustomers, usernames, ct))
+        {
+            var (licenseId, at) = (alias.LicenseId, alias.At);
+            var query = _db.PaymentMatches
+                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at
+                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null)
+                .Where(EvidenceNamesKey(alias.Key));
+            if (alias.HeldElsewhere) query = query.Where(m => m.UpdatedAt < at);
+            var matches = await query.ToListAsync(ct);
+            if (matches.Count == 0) continue;
+            scrubbedMatches.UnionWith(matches);
+
+            var matchedTxIds = matches.Select(m => m.BankTransactionId).ToList();
+            var txs = await _db.BankTransactions
+                .Where(t => t.LicenseId == licenseId && matchedTxIds.Contains(t.Id))
+                .ToListAsync(ct);
             scrubbedTransactions.UnionWith(txs.Where(BankSubjectScrub.HasText));
         }
         // Sayım kuraldan ÖNCE: kural kimlikleri boşaltır, satırın kişiye bağlı olduğu ondan sonra görünmez.
@@ -768,6 +798,7 @@ public sealed class ShopperPurgeService
         typeof(Order), typeof(CustomerIbanMemory), typeof(PaymentMatch), typeof(BankTransaction), typeof(AuditLogEntry),
         typeof(BankDecisionEvent), typeof(ShopperPushDevice), typeof(ShopperRefreshToken), typeof(ShopperPasswordResetCode),
         typeof(ShopperSupportRequest), typeof(PaymentSubmissionAudit), typeof(DataDestructionRecord),
+        typeof(CustomerUsernameFixRecord),
     };
 
     /// <summary>Düşüşte R2 adımının girdileri de ayrılır (bugünkü kural: düşen silme hiçbir satır yazmaz).</summary>
@@ -799,6 +830,18 @@ public sealed class ShopperPurgeService
     {
         public IReadOnlySet<Guid> Licenses { get; } = licenses;
     }
+
+    /// <summary>
+    /// Kayıt bir projeksiyonun jetonunda düştü (<see cref="WpfCustomerProjection.MergedIntoId"/>, <c>PurgedAt</c>): adım 3'ün
+    /// asıl kayıt diye okuduğu satır kilitten sonra ve kayıttan önce kopyaya döndü (yazım düzeltmesi T'yi R'ye katar, spec
+    /// 2026-12-22 §10 adım 4; birleştirme işi ve itişin devralması da) ya da arada başka bir yazım onu silinmiş damgaladı.
+    /// Projeksiyon yazarları karar kilidini almaz; kaydın yeniden denemesi (<see cref="SaveAsync"/>) yalnız banka satırlarını,
+    /// ödemeleri ve siparişleri tazeler, silmenin kapsamını değil. Çağıran işlemi geri alıp bir kez baştan dener
+    /// (<see cref="PurgeAsync"/>): taze okuma bağlantının kaydını kopya zinciriyle güncel asıl kayda çözer. Girdilerden biri
+    /// yeter (EF ilk çakışan komutta durur).
+    /// </summary>
+    private static bool IsProjectionConflict(Exception ex)
+        => ex is DbUpdateConcurrencyException conflict && conflict.Entries.Any(e => e.Entity is WpfCustomerProjection);
 
     /// <summary>Müşteri kaydıyla bulunan ödemenin kilitten önce okunan değerleri (kilit kümesi, R2 hedefi).</summary>
     private sealed record CustomerPaymentKey(Guid Id, Guid LicenseId, bool LegacyReceipt, string? MediaObjectKey);
@@ -959,6 +1002,68 @@ public sealed class ShopperPurgeService
         return customers.ToLookup(k => k.LicenseId, k => k.WpfCustomerId);
     }
 
+    /// <summary>3b'nin bir yazım düzeltmesi işareti: lisans, T'nin kullanıcı adı anahtarı (<see cref="BankTextNormalizer.UsernameKey"/>),
+    /// düzeltmenin anı ve anahtarın lisansta silme kümesi dışında da taşınıp taşınmadığı.</summary>
+    private sealed record AliasMarker(Guid LicenseId, string Key, DateTimeOffset At, bool HeldElsewhere);
+
+    /// <summary>
+    /// 3b'nin yazım düzeltmesi işaretleri (spec 2026-12-22 §9 #8, §13; S5 kural 6; kural 3b'de). Kanıt düzeltme kaydından okunur,
+    /// takma ad satırından değil: "Kaldır" yalnız yeni kaynakların bağlanmasını durdurur, düzeltmeden önceki kanıtın kapsamını
+    /// değil. Lisans başına: gerçek tarafı arama kümesinde olan düzeltme kayıtları; arama kümesi silinen asıl kayıtları ve onlara
+    /// birleştirilmiş kopyaları taşıdığı için bunlar silinen bir asıl kayda kopya zinciriyle çözülenlerdir. Eski anahtar kaydın
+    /// yanlış tarafının satırından (kopya kullanıcı adını korur, IgnoreQueryFilters). Anahtar boşsa ya da lisansta bugünkü aramanın
+    /// zaten aradığı bir anahtarsa (T ile R'nin anahtarı yalnız '_' ya da '.' farkıyla eşittir, en sık durum) işaret yok: bugünkü
+    /// arama zaten kapsar. Aynı anahtarın birden çok kaydı varsa en yeni an (iki koşul da ana göre tekdüze; birleşim odur).
+    /// <see cref="AliasMarker.HeldElsewhere"/>: lisansta arama kümesi dışında o anahtarı taşıyan bir kayıt var mı (asıl, kopya ya
+    /// da silinmiş; platform fark etmez, işaret platform taşımaz). Kolonu yok: kullanıcı adından bellekte hesaplanır, yalnız
+    /// işaret çıkan lisansta. İzlemez.
+    /// </summary>
+    private async Task<List<AliasMarker>> AliasMarkersAsync(ILookup<Guid, Guid> purgedCustomers,
+        IReadOnlyDictionary<Guid, string> usernames, CancellationToken ct)
+    {
+        var markers = new List<AliasMarker>();
+        foreach (var group in purgedCustomers)
+        {
+            var licenseId = group.Key;
+            var searchSet = group.ToHashSet();
+            var ids = searchSet.ToList();
+            var records = await _db.CustomerUsernameFixRecords.AsNoTracking()
+                .Where(r => r.LicenseId == licenseId && ids.Contains(r.RealCustomerId))
+                .Select(r => new { r.WrongCustomerId, r.At })
+                .ToListAsync(ct);
+            if (records.Count == 0) continue;
+
+            var wrongIds = records.Select(r => r.WrongCustomerId).Distinct().ToList();
+            var wrongNames = await _db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                .Where(p => p.LicenseId == licenseId && wrongIds.Contains(p.Id))
+                .Select(p => new { p.Id, p.Username })
+                .ToDictionaryAsync(p => p.Id, p => p.Username, ct);
+            var searched = ids.Where(usernames.ContainsKey)
+                .Select(id => BankTextNormalizer.UsernameKey(usernames[id]))
+                .ToHashSet(StringComparer.Ordinal);
+            var wanted = records
+                .Where(r => wrongNames.ContainsKey(r.WrongCustomerId))
+                .Select(r => (Key: BankTextNormalizer.UsernameKey(wrongNames[r.WrongCustomerId]), r.At))
+                .Where(r => r.Key.Length > 0 && !searched.Contains(r.Key))
+                .GroupBy(r => r.Key, StringComparer.Ordinal)
+                .Select(g => (Key: g.Key, At: g.Max(r => r.At)))
+                .ToList();
+            if (wanted.Count == 0) continue;
+
+            var keys = wanted.Select(w => w.Key).ToHashSet(StringComparer.Ordinal);
+            var heldElsewhere = (await _db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                    .Where(p => p.LicenseId == licenseId)
+                    .Select(p => new { p.Id, p.Username })
+                    .ToListAsync(ct))
+                .Where(p => !searchSet.Contains(p.Id))
+                .Select(p => BankTextNormalizer.UsernameKey(p.Username))
+                .Where(keys.Contains)
+                .ToHashSet(StringComparer.Ordinal);
+            markers.AddRange(wanted.Select(w => new AliasMarker(licenseId, w.Key, w.At, heldElsewhere.Contains(w.Key))));
+        }
+        return markers;
+    }
+
     /// <summary>Arama kümesindeki müşterilerden birini gösteren ve silinen shopper'ın olmayan ödemeler (Karar 8): shopper'sız
     /// satırlar ve başka shopper'ların satırları. Shopper'ın kendi satırları <c>ShopperId</c> ile ayrıca okunur. Boş müşteri
     /// bağı aranmaz. Kilitten sonra, izleyerek.</summary>
@@ -1002,6 +1107,39 @@ public sealed class ShopperPurgeService
     private static bool HasPersonalFields(Shopper s)
         => s.FullName != PurgedName || !string.IsNullOrEmpty(s.Phone) || !string.IsNullOrEmpty(s.Address)
             || s.Email is not null || s.TcProtected is not null;
+
+    /// <summary>
+    /// Kanıt <paramref name="key"/> kullanıcı adı anahtarını TAM taşıyor mu (adım 3b'deki madde): eşleştiricinin
+    /// biçimlerinde (<c>PaymentMatcher.ComputeAsync</c>: <c>username={key}</c>, <c>username={key};iban-memory</c>,
+    /// <c>conflict:username={key},iban-memory</c>; yeniden değerlendirmede sonuna <c>;reeval</c>) anahtardan sonra son, ';' ya da
+    /// ',' gelir. Önek araması ("ali" → "username=alican") başka müşterinin kanıtını ve hareketinin metnini geri dönüşsüz silerdi.
+    /// 3b'nin iki araması (silinen kayıtların anahtarları ve yazım düzeltmesi işaretleri) bunu kullanır: biçim değişirse
+    /// eşleştiriciyle birlikte yalnız burası değişir. SQL'e çevrilir.
+    /// </summary>
+    private static Expression<Func<PaymentMatch, bool>> EvidenceNamesKey(string key)
+    {
+        var marker = "username=" + key;
+        var markerThenSemicolon = marker + ";";
+        var markerThenComma = marker + ",";
+        return m => m.Evidence != null
+            && (m.Evidence.EndsWith(marker) || m.Evidence.Contains(markerThenSemicolon) || m.Evidence.Contains(markerThenComma));
+    }
+
+    /// <summary>İki yüklemin VEYA'sı tek yüklem olarak: sağdakinin parametresi soldakine bağlanır, EF ikisini aynı sorguda
+    /// çevirir.</summary>
+    private static Expression<Func<PaymentMatch, bool>> OrElse(Expression<Func<PaymentMatch, bool>> left,
+        Expression<Func<PaymentMatch, bool>> right)
+    {
+        var parameter = left.Parameters[0];
+        var rightBody = new ParameterRebinder(right.Parameters[0], parameter).Visit(right.Body);
+        return Expression.Lambda<Func<PaymentMatch, bool>>(Expression.OrElse(left.Body, rightBody), parameter);
+    }
+
+    /// <summary>İfadedeki bir lambda parametresini başkasıyla değiştirir (<see cref="OrElse"/>).</summary>
+    private sealed class ParameterRebinder(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
+    }
 
     /// <summary>Satır silinen kişinin bu lisanstaki müşteri kimliklerinden birine bağlı mı (öneri ya da gerçek müşteri).</summary>
     private static bool IsLinked(PaymentMatch match, ILookup<Guid, Guid> purgedCustomers)
@@ -1078,7 +1216,8 @@ public sealed class ShopperPurgeService
     /// 3b kuralı yeniden uygulanır (kişinin kimliği ve kanıt) ve BİR kez daha
     /// kaydedilir; ikinci çakışma <see cref="RetriedSaveConflictException"/> olur, <see cref="PurgeAsync"/> izleyiciyi ayırıp
     /// meşgul iletisine çevirir (kontrolcü kararı 33). Başka bir varlığın çakışması
-    /// eskisi gibi doğrudan yukarı gider.
+    /// eskisi gibi doğrudan yukarı gider; projeksiyonunki <see cref="PurgeAsync"/>'te
+    /// bir kez baştan denenir (<see cref="IsProjectionConflict"/>).
     ///
     /// <para>Hareketin jetonu yoktur, ama metni boşaltılan hareket okunduktan sonra
     /// başka bir yoldan silinebilir (saklama işi, hesap reddi, "Kaldır ve sil";

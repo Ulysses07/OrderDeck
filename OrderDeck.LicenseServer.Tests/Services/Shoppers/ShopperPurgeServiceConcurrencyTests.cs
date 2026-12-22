@@ -1524,6 +1524,255 @@ public sealed class ShopperPurgeServiceConcurrencyTests : IAsyncLifetime
         (await RecordShapesAsync(v.Seed)).Should().BeEquivalentTo(expected, "çağıranın bayat shopper örneği baştan denemeye girmez");
     }
 
+    /// <summary>
+    /// Yazım düzeltmesi (spec 2026-12-22 §10 adım 4): <see cref="WpfCustomerProjection.MergedIntoId"/> eşzamanlılık jetonudur.
+    /// Silme bağlantının kaydını (T) asıl kayıt diye okuduktan sonra ve kaydetmeden önce T kopyaya döner (yazım düzeltmesi T'yi
+    /// R'ye katar; birleştirme işi de): silmenin UPDATE'i 0 satır etkiler. Çakışma kaydın yeniden denemesinin süzgecine uymaz,
+    /// eskiden ham çıkardı (silme talepleri sayfası 500, talebin izleyicisi kirli). Artık işlem geri alınır, izleyici ayrılır ve
+    /// silme bir kez baştan dener: taze okuma bağlantının kaydını kopya zinciriyle asıl kayda (R) çözer, silme biter. Rakip
+    /// yazım silmenin kaydından hemen önce ayrı bağlamda koşar (<see cref="RaceSaveHook"/>).
+    /// </summary>
+    [Fact]
+    public async Task Projeksiyon_okunduktan_sonra_kopyaya_donerse_silme_bir_kez_bastan_dener_tamamlanir()
+    {
+        var s = await SeedAsync();
+        var realId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap");
+        var hook = new RaceSaveHook();
+        var merged = false;
+        hook.Once(async () =>
+        {
+            await MergeConcurrentlyAsync(s.WpfCustomerId, realId);
+            merged = true;
+        });
+        ShopperPurgeResult? result;
+        await using (var db = NewDb(hook))
+            result = await Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+
+        result.Should().NotBeNull("ikinci deneme taze okur ve biter");
+        merged.Should().BeTrue("rakip yazım silmenin ilk kaydından önce commit etti");
+        hook.ConcurrencyFailures.Should().Be(1, "ilk deneme projeksiyonun jetonunda düştü");
+        await using var verify = NewDb(interceptor: null);
+        var wrong = await verify.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .SingleAsync(c => c.Id == s.WpfCustomerId);
+        wrong.MergedIntoId.Should().Be(realId, "rakip yazım ezilmez");
+        (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == realId)).PurgedAt
+            .Should().NotBeNull("bağlantının kaydı kopya zinciriyle asıl kayda çözülür; silme onu siler");
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("[Silindi]");
+        (await verify.ShopperBroadcasterLinks.AsNoTracking().CountAsync(l => l.ShopperId == s.ShopperId)).Should().Be(0);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence
+            .Should().BeNull("kopyaya bağlı eşleşme arama kümesinde");
+        var records = await verify.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == s.ShopperId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == "WpfCustomerProjections.PersonalFields").Which.RowCount
+            .Should().Be(1, "geri alınan denemenin kaydı ikilenmez");
+        records.Should().ContainSingle(r => r.Target == "Shoppers.FullName+Phone+Address+Email+TcProtected");
+    }
+
+    /// <summary>
+    /// <see cref="Projeksiyon_okunduktan_sonra_kopyaya_donerse_silme_bir_kez_bastan_dener_tamamlanir"/>'in iki kez çakışan eşi:
+    /// baştan denemede de okunan asıl kayıt (R) kaydetmeden önce kopyaya döner (R → S). Bugünkü kural: meşgul iletisi
+    /// (<see cref="BankDecisionExclusiveBusyException"/>), hiçbir satır yazılmaz, izleyici boş; talep açık kalır, rakip yazımlar
+    /// durur.
+    /// </summary>
+    [Fact]
+    public async Task Projeksiyon_iki_denemede_de_kopyaya_donerse_BusyMessage_hicbir_sey_yazilmaz()
+    {
+        var s = await SeedAsync();
+        var realId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap");
+        var nextId = await SeedCanonicalAsync(s.LicenseId, "ornek_hesap2");
+        var hook = new RaceSaveHook();
+        var merges = new Queue<(Guid Copy, Guid Into)>([(s.WpfCustomerId, realId), (realId, nextId)]);
+        hook.Always(async () =>
+        {
+            if (merges.TryDequeue(out var merge)) await MergeConcurrentlyAsync(merge.Copy, merge.Into);
+        });
+        await using (var db = NewDb(hook))
+        {
+            var act = () => Service(db).PurgeAsync(s.ShopperId, CancellationToken.None);
+            await act.Should().ThrowAsync<BankDecisionExclusiveBusyException>().WithMessage(BankDecisionExclusiveLock.BusyMessage);
+            db.ChangeTracker.Entries().Should().BeEmpty("düşen silme izleyicide iz bırakmaz");
+        }
+
+        merges.Should().BeEmpty("iki deneme de kaydetmeye ulaştı");
+        hook.ConcurrencyFailures.Should().Be(2, "yalnız bir kez baştan denenir");
+        await using var verify = NewDb(interceptor: null);
+        (await verify.Shoppers.AsNoTracking().SingleAsync(x => x.Id == s.ShopperId)).FullName.Should().Be("Ornek Musteri",
+            "silme tek işlemdir, geri alındı");
+        (await verify.ShopperBroadcasterLinks.AsNoTracking().CountAsync(l => l.ShopperId == s.ShopperId)).Should().Be(1);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == s.MatchId)).Evidence.Should().Be(s.Marker);
+        (await verify.DataDestructionRecords.AsNoTracking().CountAsync(r => r.SubjectId == s.ShopperId)).Should().Be(0);
+        var rows = await verify.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .Where(c => c.LicenseId == s.LicenseId).ToDictionaryAsync(c => c.Id);
+        rows[s.WpfCustomerId].MergedIntoId.Should().Be(realId, "rakip yazımlar durur");
+        rows[realId].MergedIntoId.Should().Be(nextId);
+        rows.Values.Should().OnlyContain(c => c.PurgedAt == null, "hiçbir kayıt silinmedi");
+    }
+
+    // ---- Yazım düzeltmesi işareti (spec 2026-12-22 §9 #8, §13; S5 kural 6): ek işaretin sorguları gerçek SQL Server'da ----
+    // Kurallar ShopperPurgeUsernameAliasTests'te (InMemory); burada düzeltme kaydı okuması, T'nin süzgeçsiz adı, lisansın sahip
+    // taraması, an ve bağlılık süzgeçleri ve tam işaret araması SQL'e çevrilip koşar.
+
+    /// <summary>
+    /// Lisansta T'nin kullanıcı adı anahtarını silme kümesi dışında taşıyan kayıt yok: düzeltmeden önce yazılmış önerisiz satır
+    /// boşalır, hareketinin metni silinir; düzeltmeden sonra yazılmış aynı işaretli satır kalır.
+    /// </summary>
+    [Fact]
+    public async Task Yazim_duzeltmesi_isareti_SQLde_duzeltmeden_onceki_satiri_bosaltir_sonrakini_tutar()
+    {
+        var fixAt = DateTimeOffset.UtcNow.AddDays(-5);
+        var f = await SeedUsernameFixAsync(fixAt);
+        var marker = $"conflict:username={f.WrongKey},iban-memory";
+        var before = await SeedUsernameMatchAsync(f, marker, fixAt.AddDays(-3), fixAt.AddDays(-3));
+        var after = await SeedUsernameMatchAsync(f, marker, fixAt.AddDays(1), fixAt.AddDays(1));
+
+        await using (var db = NewDb(interceptor: null))
+            (await Service(db).PurgeAsync(f.ShopperId, CancellationToken.None)).Should().NotBeNull();
+
+        await using var verify = NewDb(interceptor: null);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == before.MatchId)).Evidence
+            .Should().BeNull("düzeltmeden önceki işaret T'nindir");
+        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == before.TxId)).Description.Should().BeNull();
+        var kept = await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == after.MatchId);
+        kept.Evidence.Should().Be(marker, "düzeltmeden sonra yazılan işaret ancak başka kişiden gelir");
+        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == after.TxId)).Description
+            .Should().Be(UsernameFixTxDescription);
+        (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == f.RealId)).PurgedAt.Should().NotBeNull();
+        var records = await verify.DataDestructionRecords.AsNoTracking().Where(r => r.SubjectId == f.ShopperId).ToListAsync();
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.MatchEvidenceTarget).Which.RowCount.Should().Be(1);
+        records.Should().ContainSingle(r => r.Target == BankSubjectScrub.TransactionTextTarget).Which.RowCount.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Lisansta T'nin anahtarını silme kümesi dışında başka bir kayıt taşıyor (T2: düzeltmeden sonra eski yazımla açılan asıl
+    /// kayıt): UpdatedAt kolu SQL'de koşar. Düzeltmeden önce yazılıp düzeltmeden sonra yeniden değerlendirilen (T2'nin işaretini
+    /// alan) satır kalır; düzeltmeden önce yazılıp o günden beri değişmeyen satır T'nindir, boşalır.
+    /// </summary>
+    [Fact]
+    public async Task Yazim_duzeltmesi_isareti_SQLde_baska_sahip_varken_yeniden_hesaplanan_satiri_tutar()
+    {
+        var fixAt = DateTimeOffset.UtcNow.AddDays(-5);
+        var f = await SeedUsernameFixAsync(fixAt);
+        var t2 = await SeedCanonicalAsync(f.LicenseId, UsernameFixWrongName);
+        var marker = $"conflict:username={f.WrongKey},iban-memory";
+        var untouched = await SeedUsernameMatchAsync(f, marker, fixAt.AddDays(-3), fixAt.AddDays(-3));
+        var recomputed = await SeedUsernameMatchAsync(f, marker + PaymentMatcher.ReevaluationEvidenceSuffix, fixAt.AddDays(-3),
+            fixAt.AddDays(1));
+
+        await using (var db = NewDb(interceptor: null))
+            (await Service(db).PurgeAsync(f.ShopperId, CancellationToken.None)).Should().NotBeNull();
+
+        await using var verify = NewDb(interceptor: null);
+        (await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == untouched.MatchId)).Evidence
+            .Should().BeNull("düzeltmeden beri değişmeyen satır T'nindir");
+        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == untouched.TxId)).Description.Should().BeNull();
+        var kept = await verify.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == recomputed.MatchId);
+        kept.Evidence.Should().Be(marker + PaymentMatcher.ReevaluationEvidenceSuffix, "T2'nin kanıtıdır");
+        (await verify.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == recomputed.TxId)).Description
+            .Should().Be(UsernameFixTxDescription);
+        (await verify.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == t2)).PurgedAt.Should().BeNull();
+    }
+
+    /// <summary>T'nin (yanlış) yazımı; R'ninkiyle kullanıcı adı anahtarı BİLEREK farklı (ShopperPurgeUsernameAliasTests).</summary>
+    private const string UsernameFixWrongName = "ornekhesap";
+
+    private const string UsernameFixTxDescription = "HAVALE " + UsernameFixWrongName;
+
+    private sealed record UsernameFixSeed(Guid ShopperId, Guid LicenseId, Guid RealId, Guid WrongId, string WrongKey);
+
+    private sealed record UsernameFixMatch(Guid TxId, Guid MatchId);
+
+    /// <summary>
+    /// <paramref name="fixAt"/> anında yapılmış bir yazım düzeltmesi (<c>ShopperPurgeUsernameAliasTests.SeedFix</c>'in eşi): R asıl
+    /// kayıt ve silinecek shopper'ın bağı R'de (R'nin adıyla); T R'nin kopyası; düzeltme kaydı. Kimlik alanları üretilir.
+    /// </summary>
+    private async Task<UsernameFixSeed> SeedUsernameFixAsync(DateTimeOffset fixAt)
+    {
+        await using var db = NewDb(interceptor: null);
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(), Email = $"p-{Guid.NewGuid():N}@example.com", Name = "Yayinci",
+            PasswordHash = $"h-{Guid.NewGuid():N}", CreatedAt = fixAt.AddDays(-60),
+        };
+        var license = new License
+        {
+            Id = Guid.NewGuid(), CustomerId = customer.Id, LicenseKey = $"purge-{Guid.NewGuid():N}", SkuCode = "STD",
+            ActivationSlots = 1, IssuedAt = fixAt.AddDays(-60), ExpiresAt = fixAt.AddYears(1),
+        };
+        var shopper = new Shopper
+        {
+            Id = Guid.NewGuid(), FullName = "Ornek Musteri", Phone = TestPhone.NewE164(), PasswordHash = $"h-{Guid.NewGuid():N}",
+            Address = "-", CreatedAt = fixAt.AddDays(-30), UpdatedAt = fixAt.AddDays(-30),
+        };
+        var real = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "instagram", Username = UsernameFixWrongName + "1",
+            Phone = shopper.Phone, UpdatedAt = fixAt.AddDays(-30),
+        };
+        var wrong = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, Platform = "instagram", Username = UsernameFixWrongName,
+            MergedIntoId = real.Id, UpdatedAt = fixAt,
+        };
+        db.Customers.Add(customer);
+        db.Licenses.Add(license);
+        db.Shoppers.Add(shopper);
+        db.WpfCustomerProjections.AddRange(real, wrong);
+        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
+        {
+            Id = Guid.NewGuid(), ShopperId = shopper.Id, LicenseId = license.Id, Platform = "instagram", Username = real.Username,
+            WpfCustomerId = real.Id, JoinedAt = fixAt.AddDays(-30),
+        });
+        db.CustomerUsernameFixRecords.Add(new CustomerUsernameFixRecord
+        {
+            Id = Guid.NewGuid(), LicenseId = license.Id, WrongCustomerId = wrong.Id, RealCustomerId = real.Id,
+            ActorCustomerId = customer.Id, At = fixAt,
+        });
+        await db.SaveChangesAsync();
+        var wrongKey = BankTextNormalizer.UsernameKey(UsernameFixWrongName);
+        wrongKey.Should().NotBe(BankTextNormalizer.UsernameKey(real.Username), "sınanan durum: T ile R'nin anahtarı farklı");
+        return new UsernameFixSeed(shopper.Id, license.Id, real.Id, wrong.Id, wrongKey);
+    }
+
+    /// <summary>Önerisiz eşleşme satırı ve havalesi; açıklama T'nin eski yazımını taşır (kanıtın kaynağı).</summary>
+    private async Task<UsernameFixMatch> SeedUsernameMatchAsync(UsernameFixSeed f, string evidence, DateTimeOffset createdAt,
+        DateTimeOffset updatedAt)
+    {
+        await using var db = NewDb(interceptor: null);
+        var tx = Incoming(f.LicenseId, 250m, createdAt, UsernameFixTxDescription, hash: null);
+        var match = new PaymentMatch
+        {
+            Id = Guid.NewGuid(), LicenseId = f.LicenseId, BankTransactionId = tx.Id, Status = PaymentMatchStatus.NoProposal,
+            Layer = PaymentMatchLayer.None, Evidence = evidence, CreatedAt = createdAt, UpdatedAt = updatedAt,
+        };
+        db.BankTransactions.Add(tx);
+        db.PaymentMatches.Add(match);
+        await db.SaveChangesAsync();
+        return new UsernameFixMatch(tx.Id, match.Id);
+    }
+
+    /// <summary>Lisansta silinen shopper'a bağlı olmayan bir asıl kayıt (birleştirmenin hedefi).</summary>
+    private async Task<Guid> SeedCanonicalAsync(Guid licenseId, string username)
+    {
+        await using var db = NewDb(interceptor: null);
+        var row = new WpfCustomerProjection
+        {
+            Id = Guid.NewGuid(), LicenseId = licenseId, Platform = "instagram", Username = username, UpdatedAt = DateTimeOffset.UtcNow,
+        };
+        db.WpfCustomerProjections.Add(row);
+        await db.SaveChangesAsync();
+        return row.Id;
+    }
+
+    /// <summary>Birleştirmenin kopyaya yazdığı gibi (yazım düzeltmesi, <c>CustomerMergeCore</c>): kişisel alanlar boşalır,
+    /// <see cref="WpfCustomerProjection.MergedIntoId"/> hedefi gösterir. Ayrı bağlamda kaydedilir.</summary>
+    private async Task MergeConcurrentlyAsync(Guid copyId, Guid intoId)
+    {
+        await using var other = NewDb(interceptor: null);
+        var copy = await other.WpfCustomerProjections.SingleAsync(c => c.Id == copyId);
+        copy.ScrubPersonal();
+        copy.MergedIntoId = intoId;
+        await other.SaveChangesAsync();
+    }
+
     /// <summary>Silme talepleri sayfasının modeli, silmeyle aynı bağlamda (sayfanın gerçek kapsamı gibi); yönetici kimliği üretilir.</summary>
     private static DeletionRequestsModel PageOf(LicenseDbContext db, ShopperPurgeService purge, IAuditService audit, string adminName)
     {

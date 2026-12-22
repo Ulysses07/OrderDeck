@@ -1034,8 +1034,11 @@ public class LicenseDbContext : DbContext
             // (birleştirme işi, itişin devralması, yazım düzeltmesi) kayıt
             // düşer, işlem geri alınır, kopyaya bayat yazım gitmez. Birleştirme
             // ve gruplama işleri bu hatayı grup başına atlayıp sayar. KVKK
-            // silmesi (ShopperPurgeService.SaveAsync) projeksiyon çakışmasını
-            // yeniden denemez: hata çağırana çıkar, talep açık kalır.
+            // silmesi (ShopperPurgeService.PurgeAsync) projeksiyon çakışmasında
+            // işlemi geri alıp bir kez baştan dener: taze okuma bağlantının
+            // kaydını kopya zinciriyle asıl kayda çözer; ikinci denemede de
+            // düşerse meşgul iletisi, hiçbir satır yazılmaz, talep açık kalır
+            // (işlemsiz InMemory'de hata çağırana çıkar).
             // ExecuteUpdate ile yazanlar (anahtar onarımı) jetonu görmez.
             b.Property(c => c.MergedIntoId).IsConcurrencyToken();
             // Eşzamanlılık jetonu DEĞİL — bugünkü yazıcıların davranışını

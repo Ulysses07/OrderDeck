@@ -3,6 +3,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync;
 
@@ -80,6 +81,17 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// Bu satırlar atlanır ve sayıları (+ Id'leri) uyarı olarak loglanır —
 /// kişisel veri (kullanıcı adının kendisi) ASLA loglanmaz, yalnız sayaçlar
 /// ve Id'ler.</para>
+///
+/// <para><b>Takma adlar</b> (yazım düzeltmesi, spec 2026-12-22 §9 #10): takma
+/// adın anahtarı da kendi kullanıcı adından aynı kuralla türer; kural
+/// değişirse aynı koşuda, aynı CAS deseniyle yeniden hesaplanır (ilk
+/// projeksiyon geçişinden sonra BİR kez; B1'in ikinci geçişi takma adları
+/// yeniden taramaz). Yazım hatalı satırın (T, kopya) anahtarı da kendi adından,
+/// yukarıdaki kuralla denetlenir; ad hiç yazılmaz, kural değişmedikçe T'ye
+/// dokunulmaz. Takma ad T'den kopyalanmaz, T'ye de yazmaz. Takma ad
+/// indeksine çarpan satır atlanır, lisansı birleştirmeye girmez (birleştirme
+/// takma adı çözmez). Takma ad sayaçları kendi günlük satırlarındadır;
+/// <see cref="RunAsync"/>'in dönüşü yalnız projeksiyon satırlarını sayar.</para>
 /// </summary>
 [DisableConcurrentExecution(timeoutInSeconds: 300)]
 [AutomaticRetry(Attempts = 0, OnAttemptsExceeded = AttemptsExceededAction.Fail)]
@@ -96,12 +108,17 @@ public sealed class IdentityKeyRepairJob
         _log = log;
     }
 
-    /// <summary>Onarım geçişi; çakışma olduysa (B1) o lisansları birleştirip
-    /// geçişi BİR kez daha yapar (bkz. sınıf dokümanı). Döner: iki geçişte
-    /// düzeltilen satır sayısı.</summary>
+    /// <summary>Onarım geçişi, ardından takma adlar (bir kez); çakışma olduysa
+    /// (B1) o lisansları birleştirip projeksiyon geçişini BİR kez daha yapar
+    /// (bkz. sınıf dokümanı). Döner: iki geçişte düzeltilen projeksiyon satırı
+    /// sayısı (takma adlar sayılmaz, kendi günlük satırlarındadır).</summary>
     public async Task<int> RunAsync(CancellationToken ct)
     {
         var first = await RepairPassAsync(ct);
+        // Takma adlar koşu başına BİR kez, ilk geçişin ardından (bkz. RepairAliasesAsync): anahtarları kendi adlarından türer,
+        // birleştirme onlara dokunmaz. İkinci geçişte yeniden taransalar aynı çakışma ve ıskalama uyarıları aynı Id'lerle ikinci
+        // kez, fazladan bir "0 takma ad düzeltildi" satırıyla yazılırdı.
+        await RepairAliasesAsync(ct);
         if (first.CollidedLicenses.Count == 0)
             return first.Fixed;
 
@@ -207,6 +224,75 @@ public sealed class IdentityKeyRepairJob
         _log.LogInformation("Kimlik anahtarı onarımı: {Count} satır düzeltildi", fixedCount);
         return new RepairPass(fixedCount, collidedLicenses);
     }
+
+    /// <summary>
+    /// Takma adların anahtarı (yazım düzeltmesi, spec 2026-12-22 §9 #10; bkz. sınıf dokümanı): projeksiyon satırlarıyla aynı
+    /// koşuda, ilk geçişin ardından bir kez (<see cref="RunAsync"/>), aynı kurallarla (<see cref="WpfCustomerProjection.IdentityKeyOf"/>,
+    /// satır başına CAS, boş anahtar yazılmaz).
+    /// Kaldırılmışlar da onarılır: Kaldır satırı silmez. Takma ad indeksine (<see cref="CustomerUsernameAliasIndex"/>) çarpan satır
+    /// atlanır ve lisansı birleştirmeye GİRMEZ: birleştirme işi projeksiyonları gruplar, takma adı çözmez; iki etkin takma ad aynı
+    /// anahtara düşüyorsa hangisinin kalacağı operatörün kararıdır (Kaldır). Sayaçlar kendi günlük satırlarında; geçişin dönüşüne
+    /// (<see cref="RepairPass.Fixed"/>) girmez. Günlüğe yalnız sayılar ve Id'ler: indeks iletisi anahtarın değerini taşır.
+    /// </summary>
+    private async Task RepairAliasesAsync(CancellationToken ct)
+    {
+        var aliases = await _db.CustomerUsernameAliases.AsNoTracking()
+            .OrderBy(a => a.Id)
+            .Select(a => new { a.Id, a.Username, a.IdentityKey })
+            .ToListAsync(ct);
+
+        var fixedCount = 0;
+        var skippedEmptyIds = new List<Guid>();
+        var casMissIds = new List<Guid>();
+        var collisionIds = new List<Guid>();
+        foreach (var alias in aliases)
+        {
+            var expected = WpfCustomerProjection.IdentityKeyOf(alias.Username);
+            if (string.Equals(expected, alias.IdentityKey, StringComparison.Ordinal))
+                continue;
+            if (expected.Length == 0)
+            {
+                skippedEmptyIds.Add(alias.Id);
+                continue;
+            }
+
+            try
+            {
+                var n = await RepairAliasIfUnchangedAsync(alias.Id, alias.Username, alias.IdentityKey, expected, ct);
+                if (n > 0) fixedCount += n;
+                else casMissIds.Add(alias.Id);
+            }
+            catch (SqlException ex) when (CustomerUsernameAliasIndex.IsViolation(ex))
+            {
+                collisionIds.Add(alias.Id);
+            }
+        }
+
+        if (skippedEmptyIds.Count > 0)
+            _log.LogWarning(
+                "Kimlik anahtarı onarımı: {Count} takma ad boş anahtar üreteceği için ATLANDI — Id'ler: {Ids}",
+                skippedEmptyIds.Count, skippedEmptyIds);
+        if (casMissIds.Count > 0)
+            _log.LogWarning(
+                "Kimlik anahtarı onarımı: {Count} takma ad okuma ile yazma arasında değişti (CAS ıskaladı) — Id'ler: {Ids}",
+                casMissIds.Count, casMissIds);
+        if (collisionIds.Count > 0)
+            _log.LogWarning(
+                "Kimlik anahtarı onarımı: {Count} takma ad etkin başka bir takma adın anahtarına çarptığı için ATLANDI (birleştirme gerekmez, Kaldır operatörün) — Id'ler: {Ids}",
+                collisionIds.Count, collisionIds);
+        _log.LogInformation("Kimlik anahtarı onarımı: {Count} takma ad düzeltildi", fixedCount);
+    }
+
+    /// <summary>Takma adın anahtarını, YALNIZ okunan ad ve anahtar hâlâ satırdaki değerse yazar (<see cref="RepairIfUnchangedAsync"/>
+    /// ile aynı CAS ve gerekçe: ad CI_AS, BIN2'ye COLLATE edilir). Takma ad indeksine çarpma <see cref="SqlException"/> olarak
+    /// çıkar; çağıran satır başına yakalar.</summary>
+    private Task<int> RepairAliasIfUnchangedAsync(Guid id, string readUsername, string readKey, string expected,
+        CancellationToken ct)
+        => _db.CustomerUsernameAliases
+            .Where(a => a.Id == id
+                && EF.Functions.Collate(a.Username, "Latin1_General_100_BIN2") == readUsername
+                && a.IdentityKey == readKey)
+            .ExecuteUpdateAsync(u => u.SetProperty(a => a.IdentityKey, expected), ct);
 
     /// <summary>
     /// Bir satırın IdentityKey'ini, YALNIZ <paramref name="readUsername"/> ve
