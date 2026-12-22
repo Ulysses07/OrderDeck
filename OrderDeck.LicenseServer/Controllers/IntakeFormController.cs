@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.IntakeForm;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -19,15 +20,17 @@ public sealed class IntakeFormController : ControllerBase
     private readonly LicenseDbContext _db;
     private readonly string _publicBaseUrl;
     private readonly Services.Privacy.TcknProtector _tckn;
+    private readonly UsernameFixForms _usernameFixForms;
 
     public IntakeFormController(
         IntakeFormService service, LicenseDbContext db, IConfiguration config,
-        Services.Privacy.TcknProtector tckn)
+        Services.Privacy.TcknProtector tckn, UsernameFixForms usernameFixForms)
     {
         _service = service;
         _db = db;
         _publicBaseUrl = config["App:PublicBaseUrl"]?.TrimEnd('/') ?? "https://localhost:5001";
         _tckn = tckn;
+        _usernameFixForms = usernameFixForms;
     }
 
     public sealed record IntakeFormBody(
@@ -87,6 +90,12 @@ public sealed class IntakeFormController : ControllerBase
     /// Artımlı kayıt akışı. İmleç <b>bileşik</b> — WPF bir sonrakini yanıtın son
     /// satırından okur, sıra <c>(SubmittedAt, Id)</c>. <c>sinceId</c> isteğe
     /// bağlı; gerekçesi <see cref="IntakeFormService.GetSubmissionsSinceAsync"/>'de.
+    ///
+    /// <para>Yazım düzeltmesi (spec 2026-12-22 §9 #6): düzeltme kaydının gönderim
+    /// listesindeki gönderimin yanlış yazılmış platform adı yanıtta gerçek hesabın
+    /// güncel adıyla gelir (<see cref="UsernameFixForms.NamesOf"/>); yeni bilgisayar
+    /// formu oynatınca yanlış yazım geri doğmaz. Kayıtlı gönderim değişmez, okuma
+    /// hiçbir şey yazmaz; sayfa başına tek ek sorgu.</para>
     /// </summary>
     [HttpGet("api/v1/me/form-submissions")]
     public async Task<IActionResult> GetSubmissions(
@@ -99,11 +108,16 @@ public sealed class IntakeFormController : ControllerBase
         var customerId = GetCustomerId();
         var rows = await _service.GetSubmissionsSinceAsync(
             customerId, since ?? DateTimeOffset.MinValue, sinceId, limit, ct);
-        return Ok(rows.Select(s => new SubmissionBody(
-            s.Id, s.Username, s.FullName, s.Address, s.Phone, s.SubmittedAt,
-            s.YouTubeUsername, s.InstagramUsername, s.FacebookUsername, s.TikTokUsername,
-            s.Email, _tckn.Unprotect(s.TcknProtected), s.WhatsAppConsent, s.SmsConsent, s.YouTubeChannelId,
-            s.City, s.District)));
+        var rewrites = await _usernameFixForms.RewritesAsync(rows.Select(s => s.Id).ToList(), ct);
+        return Ok(rows.Select(s =>
+        {
+            var names = UsernameFixForms.NamesOf(s, rewrites[s.Id]);
+            return new SubmissionBody(
+                s.Id, names.Username, s.FullName, s.Address, s.Phone, s.SubmittedAt,
+                names.YouTubeUsername, names.InstagramUsername, names.FacebookUsername, names.TikTokUsername,
+                s.Email, _tckn.Unprotect(s.TcknProtected), s.WhatsAppConsent, s.SmsConsent, names.YouTubeChannelId,
+                s.City, s.District);
+        }));
     }
 
     private Guid GetCustomerId()
