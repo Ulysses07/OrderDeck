@@ -6,6 +6,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Pagination;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
@@ -24,14 +25,16 @@ public sealed class ShopperBroadcastersController : ControllerBase
 {
     private readonly LicenseDbContext _db;
     private readonly ShopperPaymentSubmissionService _paymentService;
+    private readonly UsernameAliasReader _aliases;
     private readonly ILogger<ShopperBroadcastersController> _log;
 
     public ShopperBroadcastersController(
         LicenseDbContext db, ShopperPaymentSubmissionService paymentService,
-        ILogger<ShopperBroadcastersController> log)
+        UsernameAliasReader aliases, ILogger<ShopperBroadcastersController> log)
     {
         _db = db;
         _paymentService = paymentService;
+        _aliases = aliases;
         _log = log;
     }
 
@@ -116,6 +119,14 @@ public sealed class ShopperBroadcastersController : ControllerBase
                         p.Platform == platformNorm &&
                         p.IdentityKey == identityKey && p.IdentityKey != "")
             .ToListAsync(ct);
+
+        // 6a. Takma ad yedeği: anahtarda hiç asıl kayıt yoksa takma adın hedefi R
+        // adaydır; kayıt akışıyla aynı kural (ShopperAuthController.AliasCandidateAsync).
+        if (candidates.Count == 0
+            && await ShopperAuthController.AliasCandidateAsync(
+                    _db, _aliases, license.Id, platformNorm, identityKey, excludePurged: false, ct)
+                is { } aliasTarget)
+            candidates.Add(aliasTarget);
         var wpfMatch = WpfCustomerLinkMatcher.FindProven(
             candidates, shopper.Phone, shopper.PhoneVerifiedAt);
 
@@ -138,7 +149,8 @@ public sealed class ShopperBroadcastersController : ControllerBase
         //
         // Koşul "eşleşme yok" değil "aday hiç yok": aday varken kanıt gelmediyse
         // yeni satır açmak, gerçek müşterinin kaydını taklit eden bir kopya
-        // üretirdi. Bağlantı beklemede kalır (WpfCustomerId = null).
+        // üretirdi. Bağlantı beklemede kalır (WpfCustomerId = null). Takma adın
+        // hedefi de adaydır (adım 6a).
         //
         // Açılan satır GEÇİCİDİR (CreatedByShopper) — kayıt akışındaki gerekçe
         // (ShopperAuthController.Register adım 8a).
