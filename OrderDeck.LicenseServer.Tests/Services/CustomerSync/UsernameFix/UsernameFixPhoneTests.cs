@@ -1,5 +1,6 @@
 using FluentAssertions;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
 
@@ -46,6 +47,24 @@ public sealed class UsernameFixPhoneTests
         UsernameFixPhone.KeyOf(local).Should().Be(seven);
         UsernameFixPhone.Same(local, "0" + seven).Should().BeTrue();
         UsernameFixPhone.Same(local, other).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Formun_sakladigi_bicim_ham_yazimla_esittir()
+    {
+        // Kayıt formu telefonu sunucunun normalleştiricisiyle saklar; anahtar aynı normalleştiriciyle başladığı için
+        // saklanan biçim ham yazıma her zaman eşittir. Başında 0 olan 10 haneli bozuk cep de (masaüstündeki eşi onu cep
+        // saymaz) saklandığı biçime eşit kalır.
+        var national = TestPhone.NewNational();
+        var landline = "2124" + TestPhone.Digits(6);
+        string[] raws = [national, "0" + national, "90" + national, landline, "0" + landline, "05" + TestPhone.Digits(8)];
+
+        foreach (var raw in raws)
+        {
+            var stored = PhoneNormalizer.NormalizeTr(raw);
+            stored.Should().NotBeNull("{0} formdan geçer", raw);
+            UsernameFixPhone.Same(stored, raw).Should().BeTrue("{0} formda {1} olarak saklanır", raw, stored);
+        }
     }
 
     [Fact]

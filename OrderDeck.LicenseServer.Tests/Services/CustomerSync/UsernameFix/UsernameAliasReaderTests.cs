@@ -104,6 +104,18 @@ public sealed class UsernameAliasReaderTests : IClassFixture<ApiFactory>
         both[secondReal.Id].Select(a => a.Id).Should().Equal(secondAlias.Id);
     }
 
+    [Fact]
+    public void Takma_adin_anahtari_kullanici_adindan_turetilir()
+    {
+        // Anahtar yazanın dikkatine kalmaz: Username yazımı onu projeksiyonun kuralıyla türetir (boş ya da T'nin satırından
+        // kopyalanmış eski bir anahtar yazılamaz).
+        const string username = "  Ornek_Hesap ";
+        var alias = new CustomerUsernameAlias { Username = username };
+
+        alias.IdentityKey.Should().Be(WpfCustomerProjection.IdentityKeyOf(username)).And.Be("ornek_hesap");
+        alias.Username.Should().Be(username, "ham ad kartta eski yazım olarak gösterilir");
+    }
+
     private static LicenseDbContext Db(IServiceScope scope) => scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
 
     private static UsernameAliasReader Reader(IServiceScope scope) =>
@@ -141,12 +153,12 @@ public sealed class UsernameAliasReaderTests : IClassFixture<ApiFactory>
     private static async Task<CustomerUsernameAlias> AliasAsync(
         LicenseDbContext db, WpfCustomerProjection wrong, Guid targetId, DateTimeOffset? removedAt = null)
     {
+        // Anahtar Username'den türer; aramalar onu projeksiyonun anahtarıyla bulur.
         var alias = new CustomerUsernameAlias
         {
-            Id = Guid.NewGuid(), LicenseId = wrong.LicenseId, Platform = wrong.Platform,
-            IdentityKey = wrong.IdentityKey, Username = wrong.Username, SourceCustomerId = wrong.Id,
-            TargetCustomerId = targetId, CreatedAt = DateTimeOffset.UtcNow, CreatedByCustomerId = Guid.NewGuid(),
-            RemovedAt = removedAt,
+            Id = Guid.NewGuid(), LicenseId = wrong.LicenseId, Platform = wrong.Platform, Username = wrong.Username,
+            SourceCustomerId = wrong.Id, TargetCustomerId = targetId, CreatedAt = DateTimeOffset.UtcNow,
+            CreatedByCustomerId = Guid.NewGuid(), RemovedAt = removedAt,
         };
         db.CustomerUsernameAliases.Add(alias);
         await db.SaveChangesAsync();

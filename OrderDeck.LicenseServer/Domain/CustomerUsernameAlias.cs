@@ -6,8 +6,9 @@ namespace OrderDeck.LicenseServer.Domain;
 /// (kayıt formu, Shopper kaydı ve katılması) yeniden asıl kayıt olarak doğmasın. Sohbet ve yorum kaynakları takma ada
 /// hiç bakmaz (S5): eski yazıma eşit bir sohbet adı gerçekten başka bir hesaptır.
 ///
-/// <para>Kimlik ve kişisel veri taşımaz: yalnız anahtar, Id'ler ve zamanlar. Çakışma alanları bile telefon ya da ad
-/// kopyalamaz. Satır silinmez; "Kaldır" yalnız <see cref="RemovedAt"/>'i işaretler ve yalnız bundan sonra gelen yeni
+/// <para>Kişisel veri olarak yalnız T'nin kullanıcı adını ve ondan türeyen anahtarı taşır; bunlar KVKK silmesinden
+/// sonra da kopyadaki gibi kalır (§13). Telefon, ad ve adres kopyalanmaz; çakışma alanları da yalnız zaman ve gönderim
+/// Id'sidir. Satır silinmez; "Kaldır" yalnız <see cref="RemovedAt"/>'i işaretler ve yalnız bundan sonra gelen yeni
 /// kaynakların bağlanmasını durdurur. Lisans, platform ve anahtar başına en çok bir kaldırılmamış satır olur (süzgeçli
 /// tekil indeks, <c>CustomerUsernameAliasIndex</c>).</para>
 /// </summary>
@@ -19,12 +20,26 @@ public sealed class CustomerUsernameAlias
     /// <summary>T'nin platformu (projeksiyondaki küçük harfli değer).</summary>
     public string Platform { get; set; } = "";
 
-    /// <summary>T'nin kimlik anahtarı: <see cref="WpfCustomerProjection.IdentityKeyOf"/>(<see cref="Username"/>).
-    /// Anahtar kuralı değişirse anahtar onarımı bunu da yeniden hesaplar; T'nin kendi satırı yeniden yazılmaz.</summary>
-    public string IdentityKey { get; set; } = "";
+    private string _username = "";
 
-    /// <summary>T'nin ham kullanıcı adı; kartta "eski yazım" gösterimi için.</summary>
-    public string Username { get; set; } = "";
+    /// <summary>T'nin ham kullanıcı adı; kartta "eski yazım" gösterimi için. Yazımı <see cref="IdentityKey"/>'i de
+    /// türetir (projeksiyonla aynı desen).</summary>
+    public string Username
+    {
+        get => _username;
+        set
+        {
+            _username = value;
+            IdentityKey = WpfCustomerProjection.IdentityKeyOf(value);
+        }
+    }
+
+    /// <summary>T'nin kimlik anahtarı: <see cref="WpfCustomerProjection.IdentityKeyOf"/>(<see cref="Username"/>), yazım
+    /// yalnız <see cref="Username"/> setter'ından. Elle verilemez: boş ya da T'nin satırından kopyalanmış, onarım bekleyen
+    /// eski bir anahtar takma adı hiçbir aramanın bulamayacağı bir değerle doğururdu. Düzeltme T'nin <c>Username</c> ve
+    /// <c>IdentityKey</c>'ini yeniden yazmaz; anahtar kuralı değişirse anahtar onarımı projeksiyondaki gibi bunu da
+    /// yeniden hesaplar (spec §9 #10).</summary>
+    public string IdentityKey { get; private set; } = "";
 
     /// <summary>Yazım hatalı satır (T); düzeltmeden sonra kopyadır.</summary>
     public Guid SourceCustomerId { get; set; }

@@ -62,14 +62,15 @@ public sealed class CustomerUsernameFixMigrationTests(SqlServerContainerFixture 
 
         await migrator.MigrateAsync(target);
         (await db.Database.GetAppliedMigrationsAsync()).Last().Should().Be(target);
+        // Eklenenler bu göçün şemasında ölçülür: sonraki göçlerin tabloları bu kümeye girmez.
+        var schemaAtTarget = await SchemaAsync(db);
         await migrator.MigrateAsync();
         (await db.Database.GetPendingMigrationsAsync()).Should().BeEmpty();
-        var schemaAfter = await SchemaAsync(db);
 
         // Var olan sütun, indeks ve yabancı anahtarlar aynen; eklenenler tam bu küme. Projeksiyona yabancı anahtar ve
         // gönderim tablosuna bağ yok.
-        schemaAfter.Should().Contain(schemaBefore);
-        schemaAfter.Except(schemaBefore).Should().BeEquivalentTo(ExpectedAdditions);
+        schemaAtTarget.Should().Contain(schemaBefore);
+        schemaAtTarget.Except(schemaBefore).Should().BeEquivalentTo(ExpectedAdditions);
 
         // Satırlar aynen, yeni tablolar boş.
         before.Should().Be(new RowCounts(Licenses: 1, Customers: 2));
@@ -203,10 +204,11 @@ public sealed class CustomerUsernameFixMigrationTests(SqlServerContainerFixture 
         "CustomerUsernameFixSubmissions fk (FixRecordId) -> CustomerUsernameFixRecords (Id) CASCADE",
     ];
 
+    /// <summary>T'nin takma adı; anahtar <c>Username</c>'den türer.</summary>
     private static CustomerUsernameAlias Alias(WpfCustomerProjection wrong, Guid targetId) => new()
     {
-        Id = Guid.NewGuid(), LicenseId = wrong.LicenseId, Platform = wrong.Platform, IdentityKey = wrong.IdentityKey,
-        Username = wrong.Username, SourceCustomerId = wrong.Id, TargetCustomerId = targetId,
+        Id = Guid.NewGuid(), LicenseId = wrong.LicenseId, Platform = wrong.Platform, Username = wrong.Username,
+        SourceCustomerId = wrong.Id, TargetCustomerId = targetId,
         CreatedAt = DateTimeOffset.UtcNow, CreatedByCustomerId = Guid.NewGuid(),
     };
 

@@ -1029,6 +1029,14 @@ public class LicenseDbContext : DbContext
             // diye okumuş bir yazım, arada kopyaya dönmüş satıra 0 satır
             // günceller ve eşzamanlılık hatası alır; itişin yeniden denemesi
             // taze okur ve kopya yoluna girer. Şemaya yansımaz.
+            // Jeton yalnız itişi değil, satırı izleyip SaveChanges ile yazan
+            // her yolu bağlar: okuma ile kayıt arasında satır kopyaya dönerse
+            // (birleştirme işi, itişin devralması, yazım düzeltmesi) kayıt
+            // düşer, işlem geri alınır, kopyaya bayat yazım gitmez. Birleştirme
+            // ve gruplama işleri bu hatayı grup başına atlayıp sayar. KVKK
+            // silmesi (ShopperPurgeService.SaveAsync) projeksiyon çakışmasını
+            // yeniden denemez: hata çağırana çıkar, talep açık kalır.
+            // ExecuteUpdate ile yazanlar (anahtar onarımı) jetonu görmez.
             b.Property(c => c.MergedIntoId).IsConcurrencyToken();
             // Eşzamanlılık jetonu DEĞİL — bugünkü yazıcıların davranışını
             // değiştirmemek için (jetonlar PurgedAt ve MergedIntoId).
