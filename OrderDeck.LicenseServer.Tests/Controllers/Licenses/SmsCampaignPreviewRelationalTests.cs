@@ -12,7 +12,8 @@ using Xunit;
 namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 
 /// <summary>
-/// Toplu SMS önizlemesi gerçek SQL Server'da çalışmalı. 21.12.2026'da prod'da
+/// Toplu SMS önizlemesi gerçek SQL Server'da çalışmalı ve kitleyi markanın
+/// İYS onaylarından saymalı. 21.12.2026'da prod'da
 /// her önizleme 500 döndü: alıcı sayımı EF Core'un ilişkisel sorgu
 /// derleyicisinde InvalidOperationException ile çöküyordu. InMemory sağlayıcı
 /// sorguyu çevirmediği için bunu göstermez; WPF'in Gönder düğmesi başarılı
@@ -41,7 +42,7 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
         int CreditsRemaining, bool Sufficient);
 
     [Fact]
-    public async Task Onizleme_yalniz_izinli_bagli_alicilari_sayar()
+    public async Task Onizleme_markanin_gonderilebilir_IYS_onaylarini_sayar()
     {
         var (_, customerId, jwt) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         var licenseId = await SeedAsync(customerId);
@@ -55,7 +56,7 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         var body = await response.Content.ReadFromJsonAsync<PreviewResponse>();
         body!.RecipientCount.Should().Be(2,
-            "izinsiz, ayrılmış ve silinmiş müşteri sayılmamalı");
+            "RET, doğrulanmamış, İYS RET ve başka marka sayılmamalı");
         body.SegmentsPerMessage.Should().Be(1);
         body.TotalCredits.Should().Be(2);
         body.Sufficient.Should().BeTrue("doğrulanmış Netgsm hesabı var");
@@ -78,11 +79,13 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
         };
         db.Licenses.Add(license);
 
-        AddShopper(db, license.Id, consent: true);
-        AddShopper(db, license.Id, consent: true);
-        AddShopper(db, license.Id, consent: false);
-        AddShopper(db, license.Id, consent: true, leftAt: DateTimeOffset.UtcNow);
-        AddShopper(db, license.Id, consent: true, deletedAt: DateTimeOffset.UtcNow);
+        var brandCode = Random.Shared.Next(100000, 999999).ToString();
+        AddIys(db, brandCode, IysConsentStatus.Onay, IysConsentStatus.Onay);
+        AddIys(db, brandCode, IysConsentStatus.Onay, IysConsentStatus.Onay);
+        AddIys(db, brandCode, IysConsentStatus.Ret, IysConsentStatus.Ret);
+        AddIys(db, brandCode, IysConsentStatus.Onay, null);
+        AddIys(db, brandCode, IysConsentStatus.Onay, IysConsentStatus.Ret);
+        AddIys(db, brandCode + "9", IysConsentStatus.Onay, IysConsentStatus.Onay);
 
         var accounts = scope.ServiceProvider.GetRequiredService<NetgsmAccountService>();
         db.NetgsmAccounts.Add(new NetgsmAccount
@@ -93,7 +96,7 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
             UserCode = $"user-{Guid.NewGuid():N}"[..32],
             PasswordProtected = accounts.ProtectPassword($"pw-{Guid.NewGuid():N}"),
             Header = "ORDERDECK",
-            BrandCode = Random.Shared.Next(100000, 999999).ToString(),
+            BrandCode = brandCode,
             Status = NetgsmAccountStatus.Verified,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
@@ -102,32 +105,23 @@ public sealed class SmsCampaignPreviewRelationalTests : IAsyncLifetime
         return license.Id;
     }
 
-    private static void AddShopper(
-        LicenseDbContext db, Guid licenseId, bool consent,
-        DateTimeOffset? leftAt = null, DateTimeOffset? deletedAt = null)
+    private static void AddIys(
+        LicenseDbContext db, string brandCode, IysConsentStatus status, IysConsentStatus? verified)
     {
-        var shopper = new OrderDeck.LicenseServer.Domain.Shopper
+        var now = DateTimeOffset.UtcNow;
+        db.IysConsents.Add(new IysConsent
         {
             Id = Guid.NewGuid(),
-            FullName = "S " + Guid.NewGuid().ToString("N")[..6],
-            Phone = "+90500" + Guid.NewGuid().ToString("N")[..7],
-            PasswordHash = $"h-{Guid.NewGuid():N}",
-            Address = "addr",
-            SmsConsent = consent,
-            DeletedAt = deletedAt,
-            CreatedAt = DateTimeOffset.UtcNow,
-            UpdatedAt = DateTimeOffset.UtcNow,
-        };
-        db.Shoppers.Add(shopper);
-        db.ShopperBroadcasterLinks.Add(new ShopperBroadcasterLink
-        {
-            Id = Guid.NewGuid(),
-            ShopperId = shopper.Id,
-            LicenseId = licenseId,
-            Platform = "youtube",
-            Username = "u-" + Guid.NewGuid().ToString("N")[..8],
-            JoinedAt = DateTimeOffset.UtcNow,
-            LeftAt = leftAt,
+            BrandCode = brandCode,
+            Recipient = "+90500" + Random.Shared.Next(1_000_000, 9_999_999),
+            Status = status,
+            LastVerifiedStatus = verified,
+            LastVerifiedAt = verified is null ? null : now,
+            PushState = IysPushState.Confirmed,
+            ConsentDate = now,
+            LastLocalEventAt = now,
+            CreatedAt = now,
+            UpdatedAt = now,
         });
     }
 }

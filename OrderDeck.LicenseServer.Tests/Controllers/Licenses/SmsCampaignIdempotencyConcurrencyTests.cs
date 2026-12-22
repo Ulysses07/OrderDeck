@@ -105,6 +105,10 @@ public sealed class SmsCampaignIdempotencyConcurrencyTests : IAsyncLifetime
         };
         db.Licenses.Add(license);
 
+        // Kitle markanın İYS onaylarından çözülür; shopper'lar yalnız
+        // telefonların kaynağı olarak duruyor.
+        var brandCode = Random.Shared.Next(100000, 999999).ToString();
+
         for (var i = 0; i < 2; i++)
         {
             var shopper = new OrderDeck.LicenseServer.Domain.Shopper
@@ -128,6 +132,21 @@ public sealed class SmsCampaignIdempotencyConcurrencyTests : IAsyncLifetime
                 Username = "u-" + Guid.NewGuid().ToString("N")[..8],
                 JoinedAt = DateTimeOffset.UtcNow,
             });
+            var now = DateTimeOffset.UtcNow;
+            db.IysConsents.Add(new IysConsent
+            {
+                Id = Guid.NewGuid(),
+                BrandCode = brandCode,
+                Recipient = shopper.Phone,
+                Status = IysConsentStatus.Onay,
+                LastVerifiedStatus = IysConsentStatus.Onay,
+                LastVerifiedAt = now,
+                PushState = IysPushState.Confirmed,
+                ConsentDate = now,
+                LastLocalEventAt = now,
+                CreatedAt = now,
+                UpdatedAt = now,
+            });
         }
 
         // Kampanya kapısı (§3.2): Create doğrulanmış NetgsmAccount ister.
@@ -140,7 +159,7 @@ public sealed class SmsCampaignIdempotencyConcurrencyTests : IAsyncLifetime
             UserCode = $"user-{Guid.NewGuid():N}"[..32],
             PasswordProtected = accounts.ProtectPassword($"pw-{Guid.NewGuid():N}"),
             Header = "ORDERDECK",
-            BrandCode = Random.Shared.Next(100000, 999999).ToString(),
+            BrandCode = brandCode,
             Status = NetgsmAccountStatus.Verified,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
