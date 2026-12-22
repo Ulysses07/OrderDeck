@@ -166,10 +166,13 @@ public sealed class PendingExchangeRelationalTests(SqlServerContainerFixture sql
                                         && r.ProductVariantId == w.CatalogB.Target);
         (await AllAsync(staff, w.X.Id.ToString())).Should().BeEmpty();
 
-        // Başka lisansın notu kapanmaz: iki yönde de 404, not açık.
-        await ExpectStatusAsync(await CloseAsync(staff, x[0].Id, "Dispatched"), HttpStatusCode.NotFound, "eleman → A");
+        // Başka lisansın notu kapanmaz: iki yönde de 404, not açık. A'dan seçilen not yukarıda sahibin kapattığı
+        // olmamalı: aynı anlı notlar rastgele kimlikle sıralandığından x[0] ~1/51 olasılıkla lastOfFirst'tü ve test
+        // ara sıra düşüyordu.
+        var openOfA = x.First(n => n.Id != lastOfFirst);
+        await ExpectStatusAsync(await CloseAsync(staff, openOfA.Id, "Dispatched"), HttpStatusCode.NotFound, "eleman → A");
         await ExpectStatusAsync(await CloseAsync(w.Owner, z[0].Id, "Cancelled"), HttpStatusCode.NotFound, "sahip → B");
-        (await NoteAsync(f, w.A, x[0].Id)).Status.Should().Be(PendingExchangeStatus.Open);
+        (await NoteAsync(f, w.A, openOfA.Id)).Status.Should().Be(PendingExchangeStatus.Open);
         (await NoteAsync(f, w.B, z[0].Id)).Status.Should().Be(PendingExchangeStatus.Open);
 
         // Hedef sonradan pasif olur ve adı değişir: listede kayıt anındaki beden ve renk okunur.
