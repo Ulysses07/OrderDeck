@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
@@ -455,7 +456,7 @@ public sealed class ShopperPurgeService
         //     - Kişiye bağlı eşleşme satırında (öneri ya da gerçek müşteri) müşteri kimliği ve kanıt boşaltılır; satır ölçüm
         //       kaydı olarak kalır, sonucu durumdan okunur (BankSubjectScrub.MatchForCustomer).
         //     - Kullanıcı adı anahtarı yalnız kanıtında geçen, başka müşteriye bağlı ya da önerisiz satırda (named) yalnız
-        //       kanıt boşaltılır, başka müşterinin kimliği ve kararı kalır. Anahtar kanıtta TAM aranır: PaymentMatcher'ın
+        //       kanıt boşaltılır, başka müşterinin kimliği ve kararı kalır. Anahtar kanıtta TAM aranır (EvidenceNamesKey): PaymentMatcher'ın
         //       biçimleri "username={key}", "username={key};iban-memory" ve "conflict:username={key},iban-memory" (yeniden
         //       değerlendirmede sonuna ";reeval" eklenir); anahtar yalnız [a-z0-9], ardından son, ';' ya da ',' gelir. Önek araması ("ali" → "username=alican") başka müşterinin
         //       hareketinin metnini geri dönüşsüz siler, imha kaydında da onu bu kişiye yazardı.
@@ -520,19 +521,11 @@ public sealed class ShopperPurgeService
             var key = usernames.TryGetValue(wpfCustomerId, out var username)
                 ? BankTextNormalizer.UsernameKey(username)
                 : "";
-            // Anahtar tam: işaret kanıtın sonunda ya da ardından ';' / ',' ile (yukarıdaki biçimler). Hepsi SQL'e çevrilir.
-            var hasKey = key.Length > 0;
-            var marker = "username=" + key;
-            var markerThenSemicolon = marker + ";";
-            var markerThenComma = marker + ",";
+            // Kişiye bağlı satırlar ve anahtarı kanıtında TAM taşıyanlar (EvidenceNamesKey) tek sorguda. Hepsi SQL'e çevrilir.
+            Expression<Func<PaymentMatch, bool>> linked = m => m.ProposedWpfCustomerId == id || m.ActualWpfCustomerId == id;
             var matches = await _db.PaymentMatches
-                .Where(m => m.LicenseId == licenseId
-                    && (m.ProposedWpfCustomerId == id
-                        || m.ActualWpfCustomerId == id
-                        || (hasKey && m.Evidence != null
-                            && (m.Evidence.EndsWith(marker)
-                                || m.Evidence.Contains(markerThenSemicolon)
-                                || m.Evidence.Contains(markerThenComma)))))
+                .Where(m => m.LicenseId == licenseId)
+                .Where(key.Length > 0 ? OrElse(linked, EvidenceNamesKey(key)) : linked)
                 .ToListAsync(ct);
             scrubbedMatches.UnionWith(matches);
 
@@ -556,18 +549,22 @@ public sealed class ShopperPurgeService
         // olmalı: CreatedAt bir kez yazılır, kararsız eski satır düzeltmeden sonra yeniden hesaplanıp o kişinin işaretini almış
         // olabilir (her hesap UpdatedAt'i ilerletir); bu koşul olmasa silme başkasının kanıtını ve hareket metnini geri dönüşsüz
         // boşaltırdı. Koşul yalnız bu işarete; önerilen ya da karar verilen müşterisi silinen satır yukarıdaki gibi bulunur.
-        // Bulunan satıra yukarıdakilerin kuralı uygulanır: kişiye bağlı değilse yalnız kanıtı boşalır, hareketinin metni silinir.
+        // Ek işaret yalnız kimseye bağlı olmayan satıra bakar (öneri ve gerçek müşteri boş). Arama kümesine bağlı satırı yukarıdaki
+        // arama zaten bulur (birleştirici T'nin satırlarını R'ye taşır, taşınmayan T'de kalır, T de kümededir). Kümenin dışındaki
+        // bir müşteriye bağlı satır onundur: eşleştirici önerili biçime önerilen satırın kendi anahtarını yazar
+        // (PaymentMatcher.ComputeAsync), karar onun üstüne verilir. Anahtarı T'den önce de taşıyan başka bir asıl kaydın eski
+        // satırları an süzgecinden de UpdatedAt süzgecinden de geçerdi. Kalan pencere: önerisiz ve kararsız satırın sahibi satır
+        // verisinden ayırt edilemez; anahtar lisansta T'den önce başka bir asıl kayıttaysa onun düzeltmeden önceki böyle satırı da
+        // boşalır.
+        // Bulunan satıra yukarıdakilerin kuralı uygulanır: kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin metni
+        // silinir.
         foreach (var alias in await AliasMarkersAsync(purgedCustomers, usernames, ct))
         {
             var (licenseId, at) = (alias.LicenseId, alias.At);
-            var marker = "username=" + alias.Key;
-            var markerThenSemicolon = marker + ";";
-            var markerThenComma = marker + ",";
             var query = _db.PaymentMatches
-                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at && m.Evidence != null
-                    && (m.Evidence.EndsWith(marker)
-                        || m.Evidence.Contains(markerThenSemicolon)
-                        || m.Evidence.Contains(markerThenComma)));
+                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at
+                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null)
+                .Where(EvidenceNamesKey(alias.Key));
             if (alias.HeldElsewhere) query = query.Where(m => m.UpdatedAt < at);
             var matches = await query.ToListAsync(ct);
             if (matches.Count == 0) continue;
@@ -1110,6 +1107,39 @@ public sealed class ShopperPurgeService
     private static bool HasPersonalFields(Shopper s)
         => s.FullName != PurgedName || !string.IsNullOrEmpty(s.Phone) || !string.IsNullOrEmpty(s.Address)
             || s.Email is not null || s.TcProtected is not null;
+
+    /// <summary>
+    /// Kanıt <paramref name="key"/> kullanıcı adı anahtarını TAM taşıyor mu (adım 3b'deki madde): eşleştiricinin
+    /// biçimlerinde (<c>PaymentMatcher.ComputeAsync</c>: <c>username={key}</c>, <c>username={key};iban-memory</c>,
+    /// <c>conflict:username={key},iban-memory</c>; yeniden değerlendirmede sonuna <c>;reeval</c>) anahtardan sonra son, ';' ya da
+    /// ',' gelir. Önek araması ("ali" → "username=alican") başka müşterinin kanıtını ve hareketinin metnini geri dönüşsüz silerdi.
+    /// 3b'nin iki araması (silinen kayıtların anahtarları ve yazım düzeltmesi işaretleri) bunu kullanır: biçim değişirse
+    /// eşleştiriciyle birlikte yalnız burası değişir. SQL'e çevrilir.
+    /// </summary>
+    private static Expression<Func<PaymentMatch, bool>> EvidenceNamesKey(string key)
+    {
+        var marker = "username=" + key;
+        var markerThenSemicolon = marker + ";";
+        var markerThenComma = marker + ",";
+        return m => m.Evidence != null
+            && (m.Evidence.EndsWith(marker) || m.Evidence.Contains(markerThenSemicolon) || m.Evidence.Contains(markerThenComma));
+    }
+
+    /// <summary>İki yüklemin VEYA'sı tek yüklem olarak: sağdakinin parametresi soldakine bağlanır, EF ikisini aynı sorguda
+    /// çevirir.</summary>
+    private static Expression<Func<PaymentMatch, bool>> OrElse(Expression<Func<PaymentMatch, bool>> left,
+        Expression<Func<PaymentMatch, bool>> right)
+    {
+        var parameter = left.Parameters[0];
+        var rightBody = new ParameterRebinder(right.Parameters[0], parameter).Visit(right.Body);
+        return Expression.Lambda<Func<PaymentMatch, bool>>(Expression.OrElse(left.Body, rightBody), parameter);
+    }
+
+    /// <summary>İfadedeki bir lambda parametresini başkasıyla değiştirir (<see cref="OrElse"/>).</summary>
+    private sealed class ParameterRebinder(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
+    }
 
     /// <summary>Satır silinen kişinin bu lisanstaki müşteri kimliklerinden birine bağlı mı (öneri ya da gerçek müşteri).</summary>
     private static bool IsLinked(PaymentMatch match, ILookup<Guid, Guid> purgedCustomers)

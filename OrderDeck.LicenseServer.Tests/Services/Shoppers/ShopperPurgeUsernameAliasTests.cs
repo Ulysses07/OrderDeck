@@ -20,9 +20,11 @@ namespace OrderDeck.LicenseServer.Tests.Services.Shoppers;
 /// onu R'nin anahtarıyla bulmaz. R silinirken R'ye (kopya zinciriyle) çözülen düzeltme kaydı T'nin anahtarını ek işaret olarak
 /// verir, yalnız düzeltmeden ÖNCE yazılmış eşleşmelerde (<see cref="PaymentMatch.CreatedAt"/>): o ana kadar anahtar yalnız
 /// T'deydi. Lisansta aynı anahtarı silme kümesi dışında başka bir kayıt taşıyorsa satırın <see cref="PaymentMatch.UpdatedAt"/>'i
-/// de düzeltmeden önce olmalı: yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir. Kanıt düzeltme kaydından
-/// okunur, takma ad satırından değil: "Kaldır" onu etkilemez. Geçici kopya sınırı değişmez. InMemory yeterli: arama var olan
-/// işaret aramasıyla aynı biçimdir, SQL çevirisi onunla birlikte sınanır.
+/// de düzeltmeden önce olmalı: yeniden değerlendirilen eski satır o kişinin işaretini almış olabilir. Ek işaret yalnız kimseye
+/// bağlı olmayan satıra bakar: kişiye bağlı satırı var olan arama bulur ya da satır kümenin dışındaki müşterinindir. Kanıt
+/// düzeltme kaydından okunur, takma ad satırından değil: "Kaldır" onu etkilemez. Geçici kopya sınırı değişmez. Kurallar burada
+/// InMemory'de sınanır; ek işaretin sorguları (düzeltme kaydı, T'nin süzgeçsiz adı, lisansın sahip taraması, an ve bağlılık
+/// süzgeçleri) gerçek SQL Server'da da koşar (<c>ShopperPurgeServiceConcurrencyTests</c>, <c>Yazim_duzeltmesi_isareti_*</c>).
 /// </summary>
 public sealed class ShopperPurgeUsernameAliasTests
 {
@@ -121,17 +123,22 @@ public sealed class ShopperPurgeUsernameAliasTests
     }
 
     [Theory]
-    [InlineData("oneri")]
-    [InlineData("conflict")]
-    public async Task Yeniden_hesaplanip_T2_nin_isaretini_alan_eski_satir_kalir(string kind)
+    [InlineData("oneri", "asil")]
+    [InlineData("conflict", "asil")]
+    [InlineData("conflict", "kopya")]
+    [InlineData("conflict", "silinmis")]
+    public async Task Yeniden_hesaplanip_T2_nin_isaretini_alan_eski_satir_kalir(string kind, string holder)
     {
         // Düzeltme → eski yazımla gerçek bir hesap (T2) açılır (S5 kural 1: sohbet adı platformdan gelir) → düzeltmeden önce
         // yazılmış kararsız havale yeniden değerlendirilir ve T2'nin işaretini alır (öneri T2'ye ya da önerisiz çakışma) → R
         // silinir. CreatedAt bir kez yazılır, satır an süzgecinden geçerdi; anahtar lisansta başkasında olduğu için UpdatedAt de
-        // düzeltmeden önce olmalı. T2'nin kanıtı ve hareketin metni durur (S5 kural 6).
+        // düzeltmeden önce olmalı. T2'nin kanıtı ve hareketin metni durur (S5 kural 6). T2 sonradan başka bir kayda birleşmiş ya
+        // da silinmiş olsa da anahtarı taşır: sahip taraması kopyaları ve silinmişleri de sayar.
         using var db = NewDb();
         var fix = SeedFix(db, FixAt);
-        var t2 = Row(db, fix.License, WrongName, AfterFix);
+        var t2 = Row(db, fix.License, WrongName, AfterFix,
+            mergedInto: holder == "kopya" ? Row(db, fix.License, WrongName + "2", AfterFix).Id : null);
+        if (holder == "silinmis") t2.MarkPurged(AfterFix);
         var proposal = kind == "oneri";
         var evidence = (proposal ? $"username={WrongKey}" : ConflictMarker(WrongKey)) + PaymentMatcher.ReevaluationEvidenceSuffix;
         var (tx, match) = SeedMatch(db, fix.License, evidence, BeforeFix, AfterFix, proposed: proposal ? t2.Id : null);
@@ -145,10 +152,84 @@ public sealed class ShopperPurgeUsernameAliasTests
         stored.UpdatedAt.Should().Be(AfterFix, "satıra yazılmaz");
         var storedTx = await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id);
         (storedTx.Description, storedTx.CounterpartyName).Should().Be(($"HAVALE {WrongName}", "Ad Soyad"));
-        (await db.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == t2.Id)).PurgedAt.Should().BeNull();
+        var storedT2 = await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking().SingleAsync(c => c.Id == t2.Id);
+        (storedT2.Username, storedT2.PurgedAt).Should().Be(
+            (WrongName, holder == "silinmis" ? AfterFix : (DateTimeOffset?)null), "silme T2'ye dokunmaz");
         (await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == fix.License.Id).ToListAsync())
             .Should().NotContain(r => r.Target == BankSubjectScrub.MatchEvidenceTarget
                 || r.Target == BankSubjectScrub.TransactionTextTarget);
+    }
+
+    [Theory]
+    [InlineData("oneri")]
+    [InlineData("onayli")]
+    [InlineData("elle")]
+    public async Task Anahtari_duzeltmeden_once_tasiyan_baska_musterinin_bagli_satiri_kalir(string kind)
+    {
+        // X ("ornek.hesap") T'den önce de vardı: kullanıcı adı anahtarı T'ninkiyle aynı (anahtar noktayı atar), kimlik anahtarı
+        // farklı. Eşleştirici X'in havalelerine X'in kendi anahtarını yazdı: önerili biçim önerilen satırın anahtarını taşır
+        // (PaymentMatcher.ComputeAsync). Bir kısmı onaylandı (karar satırı yeniden hesaplanmaz) ya da önerisiz çakışma satırı
+        // elle X'e bağlandı. Satırlar düzeltmeden önce yazıldı ve o günden beri değişmedi: an süzgeci de UpdatedAt süzgeci de
+        // onları geçirirdi. Ek işaret yalnız kimseye bağlı olmayan satıra bakar: arama kümesine bağlı satırı var olan arama
+        // bulur, kümenin dışındaki müşteriye bağlı satır onundur. X'in kanıtı, önerisi, kararı ve hareketinin metni durur
+        // (S5 kural 6).
+        using var db = NewDb();
+        var fix = SeedFix(db, FixAt);
+        var other = Row(db, fix.License, "ornek.hesap", BeforeFix.AddDays(-30));
+        BankTextNormalizer.UsernameKey(other.Username).Should().Be(WrongKey, "sınanan durum: X'in kullanıcı adı anahtarı T'ninki");
+        other.IdentityKey.Should().NotBe(fix.Wrong.IdentityKey, "X ayrı bir asıl kayıttır");
+        var manual = kind == "elle";
+        var evidence = manual ? ConflictMarker(WrongKey) : $"username={WrongKey}";
+        var (tx, match) = SeedMatch(db, fix.License, evidence, BeforeFix, BeforeFix, proposed: manual ? null : other.Id);
+        if (kind != "oneri")
+        {
+            match.ActualWpfCustomerId = other.Id;
+            match.Status = manual ? PaymentMatchStatus.ManualOnly : PaymentMatchStatus.ConfirmedByHuman;
+            match.Decision = PaymentMatchDecision.Approved;
+            match.DecidedAt = BeforeFix;
+        }
+        await db.SaveChangesAsync();
+
+        await Build(db).PurgeAsync(fix.Shopper.Id, default);
+
+        var stored = await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == match.Id);
+        (stored.Evidence, stored.ProposedWpfCustomerId, stored.ActualWpfCustomerId).Should().Be(
+            (evidence, manual ? (Guid?)null : other.Id, kind == "oneri" ? (Guid?)null : other.Id), "X'in satırıdır");
+        stored.UpdatedAt.Should().Be(BeforeFix, "satıra yazılmaz");
+        var storedTx = await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id);
+        (storedTx.Description, storedTx.CounterpartyName).Should().Be(($"HAVALE {WrongName}", "Ad Soyad"));
+        storedTx.RawJson.Should().NotBeNull();
+        (await db.DataDestructionRecords.AsNoTracking().Where(r => r.LicenseId == fix.License.Id).ToListAsync())
+            .Should().NotContain(r => r.Target == BankSubjectScrub.MatchEvidenceTarget
+                || r.Target == BankSubjectScrub.TransactionTextTarget);
+        (await db.WpfCustomerProjections.AsNoTracking().SingleAsync(c => c.Id == fix.Real.Id)).PurgedAt.Should().NotBeNull(
+            "R silindi");
+    }
+
+    [Fact]
+    public async Task Ayni_anahtarin_iki_kaydinda_en_yeni_an_alinir()
+    {
+        // Aynı eski yazım iki düzeltmeyle R'ye katıldı (iki platform, aynı kullanıcı adı anahtarı): ilki FixAt'te, ikincisi iki gün
+        // sonra. Arada yazılmış önerisiz satırın anahtarı ikinci düzeltmeye kadar ikinci satırdaydı, o da R'nin kişisidir: ek
+        // işaretin anı en yeni kayıttır (iki koşul da ana göre tekdüze, birleşim odur). İlk kaydın anı alınsaydı satır kalırdı.
+        using var db = NewDb();
+        var fix = SeedFix(db, FixAt);
+        var laterAt = FixAt.AddDays(2);
+        var second = Row(db, fix.License, WrongName, laterAt, mergedInto: fix.Real.Id);
+        second.Platform = "tiktok";
+        db.CustomerUsernameFixRecords.Add(new CustomerUsernameFixRecord
+        {
+            Id = Guid.NewGuid(), LicenseId = fix.License.Id, WrongCustomerId = second.Id, RealCustomerId = fix.Real.Id,
+            ActorCustomerId = fix.License.CustomerId, At = laterAt,
+        });
+        var (tx, match) = SeedMatch(db, fix.License, ConflictMarker(WrongKey), AfterFix, AfterFix);
+        AfterFix.Should().BeAfter(FixAt).And.BeBefore(laterAt, "sınanan durum: satır iki düzeltmenin arasında");
+        await db.SaveChangesAsync();
+
+        await Build(db).PurgeAsync(fix.Shopper.Id, default);
+
+        (await db.PaymentMatches.AsNoTracking().SingleAsync(m => m.Id == match.Id)).Evidence.Should().BeNull();
+        (await db.BankTransactions.AsNoTracking().SingleAsync(t => t.Id == tx.Id)).Description.Should().BeNull();
     }
 
     [Fact]
