@@ -114,6 +114,31 @@ public sealed partial class ShippingStepDecideTests
         (await ListedPoolAsync(kit, stepId, userAgent)).Should().Be(200m);
     }
 
+    /// <summary>
+    /// Aynı kişinin birden çok adımı: A'nın iki adımı (200 ve 300, ayrı açık dosyalar), B'nin bir adımı (100) ve B'nin adımsız açık
+    /// dosyası (900). Kişi kapsamında her adımın <c>pool</c>'u kişinin bütün açık dosyalarıdır (1500; kişi havuzu müşteri başına bir
+    /// kez okunur, adımın açık dosyası zaten içindedir); satır kapsamında her adım kendi satırının havuzu (A 500, B 1000).
+    /// </summary>
+    [Theory]
+    [InlineData(PersonUa, 1500, 1500)]
+    [InlineData(RowUa, 500, 1000)]
+    public async Task Ayni_kisinin_adimlari_ayni_kisi_havuzu(string userAgent, int poolA, int poolB)
+    {
+        var kit = await BankKitAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var group = $"g-{Guid.NewGuid():N}";
+        var a = await CustomerAsync(kit, group: group);
+        var b = await CustomerAsync(kit, group: group);
+        await RunnerSeed.FileWithOrdersAsync(kit, session, b, 900m);
+        var (a1, _, _) = await BoundAskingAsync(kit, a, PaymentShipmentStepReason.OrdersChanged, price: 200m, session: session);
+        var (a2, _, _) = await BoundAskingAsync(kit, a, PaymentShipmentStepReason.OrdersChanged, price: 300m, session: session);
+        var (b1, _, _) = await BoundAskingAsync(kit, b, PaymentShipmentStepReason.OrdersChanged, price: 100m, session: session);
+
+        var pools = await ListedPoolsAsync(kit, userAgent);
+
+        (pools[a1], pools[a2], pools[b1]).Should().Be(((decimal?)poolA, (decimal?)poolA, (decimal?)poolB));
+    }
+
     /// <summary>Anahtar kapalıyken (<c>CustomerPersonScope:Enabled=false</c>) 0.9.16'da da listenin <c>pool</c>'u satır havuzu.</summary>
     [Fact]
     public async Task Anahtar_kapaliyken_listenin_havuzu_satir_havuzu()
@@ -176,14 +201,19 @@ public sealed partial class ShippingStepDecideTests
 
     /// <summary>Listenin (<c>?state=pending</c>) adım için gösterdiği havuz (<c>pool</c>), verilen <c>User-Agent</c>'la (null: başlık
     /// yok).</summary>
-    private static async Task<decimal?> ListedPoolAsync(Kit kit, Guid stepId, string? userAgent)
+    private static async Task<decimal?> ListedPoolAsync(Kit kit, Guid stepId, string? userAgent) =>
+        (await ListedPoolsAsync(kit, userAgent))[stepId];
+
+    /// <summary>Listenin (<c>?state=pending</c>) her adım için gösterdiği havuz (<c>pool</c>), verilen <c>User-Agent</c>'la (null:
+    /// başlık yok).</summary>
+    private static async Task<IReadOnlyDictionary<Guid, decimal?>> ListedPoolsAsync(Kit kit, string? userAgent)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{Route}?state=pending");
         if (userAgent is not null) request.Headers.UserAgent.ParseAdd(userAgent);
         var resp = await kit.Client.SendAsync(request);
         var raw = await resp.Content.ReadAsStringAsync();
         resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return JsonSerializer.Deserialize<ShippingStepListDto>(raw, Web)!.Items.Single(i => i.Id == stepId).Pool;
+        return JsonSerializer.Deserialize<ShippingStepListDto>(raw, Web)!.Items.ToDictionary(i => i.Id, i => i.Pool);
     }
 
     /// <summary>

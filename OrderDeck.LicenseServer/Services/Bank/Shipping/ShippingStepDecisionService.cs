@@ -27,7 +27,7 @@ public sealed record ShippingOrderToken(Guid Id, int Version);
 /// <param name="RequestId">İstek kimliği (boş olamaz).</param>
 /// <param name="Orders">Seçimli nedende zorunlu (boş liste geçerli), seçimsiz nedende boş olmalı (yok).</param>
 /// <param name="UserAgent">İstemcinin <c>User-Agent</c>'ı: yalnız yanıtın <c>Pool</c>'unun kapsamı
-/// (<see cref="PersonThresholdPool.ShowsPersonAsync"/>); kararı değiştirmez. Null: satır kapsamı.</param>
+/// (<see cref="PersonThresholdPool.ShowsPerson"/>); kararı değiştirmez. Null: satır kapsamı.</param>
 public sealed record ShippingDecideInput(
     PaymentShipmentStepDecision Decision, int StepVersion, int? ShipmentVersion, Guid RequestId, IReadOnlyList<ShippingOrderToken>? Orders,
     string? UserAgent = null);
@@ -389,7 +389,8 @@ public sealed class ShippingStepDecisionService(
         var wire = PaymentShipmentStepRules.Wire(input.Decision);
         // Gösterilen havuz (listenin pool'uyla tek kural): kişi kapsamındaki istemcide eşik sorusunun kişi havuzu, karardan sonra;
         // satır kapsamında bugünkü satır havuzu. Karar yine yalnız satırdadır.
-        var pool = await thresholdPool.ShowsPersonAsync(licenseId, customer, input.UserAgent, ct)
+        // Kapsam yalnız ayar ve UA'dan çıkar: satır kapsamında kişi okuması yapılmaz.
+        var pool = thresholdPool.ShowsPerson(input.UserAgent)
             ? await thresholdPool.SumAsync(licenseId, customer, write.File is null ? write.Open : write.Open.Append(write.File), ct)
             : PoolOf(write.Open, write.File);
         var response = new DecidedResponse(Lower(step.State), step.Reason is { } reason ? Lower(reason) : null, step.Version,

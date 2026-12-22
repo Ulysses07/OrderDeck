@@ -60,10 +60,13 @@ internal static class BankServiceGraph
     }
 
     /// <summary>Banka adımının eşik havuzu (birleşik müşteri spec'i 2026-12-21 §7.1), verilen bağlamla; kişi kapsamı varsayılan
-    /// ayarla (açık).</summary>
-    public static PersonThresholdPool ThresholdPool(LicenseDbContext db, CustomerIdResolver ids) =>
-        new(db, new PersonScopeReader(db, ids, new FixedOptionsMonitor<CustomerPersonScopeOptions>(new CustomerPersonScopeOptions()),
-            NullLogger<PersonScopeReader>.Instance));
+    /// ayarla (açık) ya da verilen ayarla.</summary>
+    public static PersonThresholdPool ThresholdPool(LicenseDbContext db, CustomerIdResolver ids,
+        CustomerPersonScopeOptions? options = null)
+    {
+        var monitor = new FixedOptionsMonitor<CustomerPersonScopeOptions>(options ?? new CustomerPersonScopeOptions());
+        return new(db, new PersonScopeReader(db, ids, monitor, NullLogger<PersonScopeReader>.Instance), monitor);
+    }
 
     /// <summary>Üretimin değerlendirme kayıtları (kapsamlı; ayarlar bağlanmamış, çağıran <c>Configure</c> eder), tahsis yazıcısı, ödeme
     /// kararı etkileri ve havale okuyucusu dahil (S3b), kargo koşucusunun tetiği ve <c>Shortage</c> izleyicisi (S3d), yayıncıya havale
