@@ -6,9 +6,11 @@ using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Controllers.Licenses;
 
@@ -49,16 +51,18 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     private readonly CustomerIdentityMerger _merger;
     private readonly CustomerIdResolver _customerIds;
     private readonly TcknProtector _tckn;
+    private readonly CustomerSyncLockPolicy _lockPolicy;
     private readonly ILogger<LicensesWpfCustomersSyncController> _logger;
 
     public LicensesWpfCustomersSyncController(
         LicenseDbContext db, CustomerIdentityMerger merger, CustomerIdResolver customerIds, TcknProtector tckn,
-        ILogger<LicensesWpfCustomersSyncController> logger)
+        CustomerSyncLockPolicy lockPolicy, ILogger<LicensesWpfCustomersSyncController> logger)
     {
         _db = db;
         _merger = merger;
         _customerIds = customerIds;
         _tckn = tckn;
+        _lockPolicy = lockPolicy;
         _logger = logger;
     }
 
@@ -151,7 +155,8 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// geçici kökenli kopya gönderimi sayısı.</param>
     /// <param name="UnboundLinks">Kesilen bağların küme boşaltma anahtarları
     /// (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>); boşsa
-    /// partide kanıt kaybı yok ve kayıt bugünkü gibi işlemsiz.</param>
+    /// partide kanıt kaybı yok, kayıt için işlemi yalnız güncelleyen partinin
+    /// müşteri kilidi açar.</param>
     private sealed record BatchOutcome(
         int Synced, List<SyncRedirect> Redirects, int LinksUnbound, int TakenOver, int UntrustedAliasPushes,
         IReadOnlyList<UnboundLink> UnboundLinks);
@@ -244,6 +249,9 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // deseni); ikinci çakışma 409. Çakışmanın tipik kaynağı birleştiricinin
         // dokunduğu bir sipariş/bakiye satırıdır — 500 müşterilik partiyi bunun
         // için reddetmek canlı yayında gereksiz gürültü (A4 kalite incelemesi).
+        // Projeksiyonun MergedIntoId'si de jetondur (yazım düzeltmesi spec
+        // 2026-12-22 §10 adım 4): satırı asıl kayıt diye okumuş parti, arada
+        // kopyaya dönen satıra 0 satır günceller; taze okuma kopya yoluna girer.
         //
         // Silmeyi geri ALMAZ: yeniden deneme bayat değerleri yeniden yükleyip
         // tekrar kaydetmiyor, kuralları taze satıra yeniden uyguluyor. Purge bu
@@ -275,8 +283,27 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // commit olan dekontu yakalar) ve commit birlikte. İşlem deneme
         // başınadır ve await using ile kapanır: düşen deneme bütünüyle geri
         // alınır, izleyici temizlenir, yeniden deneme yeni işlem açar ve UPDATE'i
-        // yalnız kendi kesmeleriyle koşar. Kesme olmayan parti bugünkü gibidir:
-        // işlem yok, UPDATE yok, ek sorgu yok.
+        // yalnız kendi kesmeleriyle koşar. Kesme olmayan parti kesme için işlem
+        // açmaz: küme UPDATE'i ve ek sorgu yok (güncelleyen partinin müşteri kilidi
+        // işlemi aşağıda; kesme olursa kayıt o işlemi kullanır).
+        //
+        // Müşteri kilidi (yazım düzeltmesi spec 2026-12-22 §10 "Senkron itişi"):
+        // var olan asıl kayıtları GÜNCELLEYEN parti, güncellediği satırların
+        // kilidini (SalesCommandLock.CustomerResource) PAYLAŞIMLI kipte, Id
+        // sırasıyla alır; düzeltme aynı satırları ÖZEL kipte alır. Kilit, yazılacak
+        // satırlar okunmadan ÖNCE tutulmalıdır: kilitsiz okuyup kayıttan hemen önce
+        // kilitlenen parti, düzeltmenin arada yazdığı satırı bayat okumasına göre
+        // ezerdi (ChangeSeq jeton değil: kayıp güncelleme). Biçim: ilk geçiş bugünkü
+        // gibi kilitsiz koşar ve izleyicide güncellenen asıl kayıtları bulur
+        // (UpdatedCanonicalIds). Küme boşsa (yalnız ekleyen parti) bugünkü yol:
+        // kilit ve işlem yok. Doluysa işlem açılır, küme DefaultTimeout (5 sn)
+        // içinde kilitlenir, izleyici temizlenir ve parti kilit altında taze
+        // okumayla yeniden uygulanır. İkinci geçiş kilitli kümede olmayan bir satırı
+        // güncelliyorsa deneme geri alınır, küme genişler ve döngü bir kez daha
+        // dener; bitince 409. Kilit süresinde alınamazsa (SalesCommandRejection)
+        // bugünkü çakışma yanıtı, bilgisayar sonraki turda yeniden gönderir.
+        // Paylaşımlı kipler birbirini beklemez: iki bilgisayarın itişi birbirine
+        // takılmaz. Politika kapalıysa (yalnız yük ölçümünün tabanı) bugünkü yol.
         //
         // Kilitlenme kurbanı (1205) yalnız kesme olan partide yeniden denenir:
         // işlem bağlantının X kilidini tutarken dekontlarda U kilidi ister,
@@ -286,22 +313,62 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // kez daha, ikincide 409. Kesme olmayan partinin bu yolla doğan bir
         // kilitlenmesi yok; orada hata bugünkü gibi yukarı çıkar.
         BatchOutcome outcome;
+        // Müşteri kilidi kümesi: denemeler boyunca yalnız büyür (yukarıdaki "Müşteri kilidi").
+        var locked = new HashSet<Guid>();
         for (var attempt = 1; ; attempt++)
         {
             var cutting = false;
             try
             {
                 outcome = await ApplyBatchAsync(licenseId, items, ids, ct);
-                if (outcome.UnboundLinks.Count == 0)
+                if (_lockPolicy.Enabled) locked.UnionWith(UpdatedCanonicalIds());
+                if (locked.Count == 0)
                 {
-                    await _db.SaveChangesAsync(ct);
+                    cutting = outcome.UnboundLinks.Count > 0;
+                    await SaveBatchAsync(outcome, ct);
+                    break;
                 }
-                else
+
+                await using var transaction = _db.Database.IsRelational()
+                    ? await _db.Database.BeginTransactionAsync(ct)
+                    : null;
+                await SalesCommandLock.AcquireCustomersAsync(
+                    _db, licenseId, locked, SalesCommandLock.DefaultTimeout, ct, SalesCommandLock.SharedMode);
+                _db.ChangeTracker.Clear();
+                outcome = await ApplyBatchAsync(licenseId, items, ids, ct);
+                var unlocked = UpdatedCanonicalIds().Where(id => !locked.Contains(id)).ToList();
+                if (unlocked.Count > 0)
                 {
-                    cutting = true;
-                    await SaveWithUnboundPaymentsAsync(outcome.UnboundLinks, ct);
+                    // Okumalar arasında küme değişti (ör. bu Id'ye yeni yönlenen asıl kayıt): kilitsiz satır yazılmaz.
+                    // Deneme geri alınır (await using), izleyici boş bırakılır.
+                    locked.UnionWith(unlocked);
+                    _db.ChangeTracker.Clear();
+                    if (attempt < MaxAttempts)
+                    {
+                        _logger.LogInformation(
+                            "Müşteri senkronu kilit altında kilitlenmemiş {Count} asıl kaydı da güncelliyor (lisans {LicenseId}); parti genişlemiş kümeyle bir kez yeniden uygulanıyor",
+                            unlocked.Count, licenseId);
+                        continue;
+                    }
+                    _logger.LogWarning(
+                        "Müşteri senkronu yeniden denemede de kilitlenmemiş {Count} asıl kaydı güncelliyor (lisans {LicenseId}); 409 dönülüyor",
+                        unlocked.Count, licenseId);
+                    return SyncConflict();
                 }
+                cutting = outcome.UnboundLinks.Count > 0;
+                await SaveBatchAsync(outcome, ct);
+                if (transaction is not null) await transaction.CommitAsync(ct);
                 break;
+            }
+            catch (SalesCommandRejection)
+            {
+                // Kilit süresinde alınamadı (düzeltme satırı tutuyor) ya da kilitlenme kurbanı: işlem geri alındı
+                // (await using), hiçbir satır yazılmadı. İzleyici boş bırakılır (aşağıdaki gerekçe).
+                _db.ChangeTracker.Clear();
+                _logger.LogWarning(
+                    "Müşteri senkronu {Count} asıl kaydın müşteri kilidini {Timeout} içinde alamadı (lisans {LicenseId}); 409 dönülüyor",
+                    locked.Count, SalesCommandLock.DefaultTimeout, licenseId);
+                return SyncConflict();
             }
             catch (DbUpdateConcurrencyException ex) when (attempt < MaxAttempts)
             {
@@ -745,14 +812,36 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     }
 
     /// <summary>
+    /// İzleyicideki güncellenen asıl kayıtlar (yazım düzeltmesi spec 2026-12-22 §10): değişmiş (Modified) ve ÖZGÜN
+    /// <see cref="WpfCustomerProjection.MergedIntoId"/>'si boş projeksiyonlar. Ölçüt özgün değerdir: devralmada aynı geçişte
+    /// kopyaya dönen geçici satır da kümededir. Eklenen satırlar (yeni asıl kayıt, yeni kopya) ve yönü değişen eski kopyalar
+    /// kümede değildir.
+    /// </summary>
+    private List<Guid> UpdatedCanonicalIds() => _db.ChangeTracker.Entries<WpfCustomerProjection>()
+        .Where(e => e.State == EntityState.Modified
+            && e.OriginalValues.GetValue<Guid?>(nameof(WpfCustomerProjection.MergedIntoId)) is null)
+        .Select(e => e.Entity.Id)
+        .ToList();
+
+    /// <summary>Partinin kaydı: kanıt kaybı yoksa yalnız SaveChanges, varsa <see cref="SaveWithUnboundPaymentsAsync"/>.</summary>
+    private async Task SaveBatchAsync(BatchOutcome outcome, CancellationToken ct)
+    {
+        if (outcome.UnboundLinks.Count == 0) await _db.SaveChangesAsync(ct);
+        else await SaveWithUnboundPaymentsAsync(outcome.UnboundLinks, ct);
+    }
+
+    /// <summary>
     /// Kanıt kaybı olan partinin kaydı (banka havalesi S3b planı Karar 22): bir işlemde SaveChanges, ardından kesilen bağların
-    /// küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>), sonra commit. İşlem await using ile
-    /// kapanır: herhangi bir adım düşerse bütünü geri alınır, hata çağırana (Sync'in yeniden deneme kollarına) çıkar. InMemory'de
-    /// işlem yok, küme UPDATE'i de iş yapmaz.
+    /// küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>), sonra commit. Müşteri kilidinin işlemi
+    /// açıksa (güncelleyen parti, <see cref="Sync"/>) aynı işlemi kullanır, ikincisini açmaz; commit'i işlemi açan yapar. İşlem
+    /// await using ile kapanır: herhangi bir adım düşerse bütünü geri alınır, hata çağırana (Sync'in yeniden deneme kollarına)
+    /// çıkar. InMemory'de işlem yok, küme UPDATE'i de iş yapmaz.
     /// </summary>
     private async Task SaveWithUnboundPaymentsAsync(IReadOnlyCollection<UnboundLink> unboundLinks, CancellationToken ct)
     {
-        await using var transaction = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+        await using var transaction = _db.Database.IsRelational() && _db.Database.CurrentTransaction is null
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
         await _db.SaveChangesAsync(ct);
         await _merger.ClearUnboundPaymentsAsync(unboundLinks, ct);
         if (transaction is not null) await transaction.CommitAsync(ct);

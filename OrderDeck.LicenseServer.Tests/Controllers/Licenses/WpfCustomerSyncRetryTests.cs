@@ -23,7 +23,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// yeni kopya yolunda (yapay yetim bağla) sınanır; S4 planı Karar 9'dan beri
 /// devralma geçici satırın bağını taşımaz, orada çarpmadığı ayrıca sınanır.
 /// Kanıt kaybı olan partinin işlemi ve kayıttan sonraki küme UPDATE'i
-/// (S3b planı Karar 22) ve kesme olmayan partinin bugünkü yolu da burada.
+/// (S3b planı Karar 22), güncelleyen partinin müşteri kilidi işlemi (yazım
+/// düzeltmesi spec 2026-12-22 §10) ve yalnız ekleyen partinin bugünkü yolu da
+/// burada.
 ///
 /// <para>Gerçek SQL Server şart: InMemory'de kayıt işlemi yok — çakışan bir
 /// SaveChanges'in o ana kadar uyguladığı satırlar geri alınmaz ve yeniden
@@ -235,13 +237,16 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
 
     // ── S3b Görev 16 (banka havalesi S3b planı Karar 22; S3a planı Karar 13-i): kanıt kaybı yalnız dekontu ve kayıt anında
     //    boşaltır. Kesme olan partide işlem kaydı, kayıttan sonraki küme UPDATE'ini (CustomerIdentityMerger.ClearUnboundPaymentsAsync)
-    //    ve commit'i kapsar; kesme olmayan parti bugünkü gibidir (canlı yüzey). Yarış: PaymentSubmitConcurrencyTests.
+    //    ve commit'i kapsar. Kesme olmayan parti kesme için işlem açmaz; var olan asıl kaydı güncelliyorsa müşteri kilidi için
+    //    tek işlem açar (yazım düzeltmesi spec 2026-12-22 §10), yalnız ekliyorsa bugünkü gibidir (canlı yüzey). Yarış:
+    //    PaymentSubmitConcurrencyTests; müşteri kilidi: CustomerSyncLockRelationalTests.
 
-    /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu: canlı yüzey). Kanıt kaybı olmayan parti bugünkü gibidir: işlem açılmaz, küme
-    /// UPDATE'i koşmaz, Payments'a hiç sorgu gitmez. Geçici satıra kendi Id'siyle, shopper'ın telefonuyla yazım: bağlantı yeniden
-    /// kanıt ister ve verir (okunur, kesilmez). Kayıt tek deyimdir (satırın UPDATE'i): EF kendi işlemini de açmaz.</summary>
+    /// <summary>Kanıt kaybı olmayan ama var olan asıl kaydı güncelleyen parti (yazım düzeltmesi spec 2026-12-22 §10, plan Görev 5;
+    /// S3b Görev 16'nın "işlem açmaz" sözleşmesinin yerine): güncellenen satırın müşteri kilidi için TEK işlem açılır, kayıt onun
+    /// içindedir ve commit edilir. Kesme olmadığı için küme UPDATE'i koşmaz, Payments'a hiç sorgu gitmez. Geçici satıra kendi
+    /// Id'siyle, shopper'ın telefonuyla yazım: bağlantı yeniden kanıt ister ve verir (okunur, kesilmez).</summary>
     [Fact]
-    public async Task Kesmesiz_parti_bugunku_gibi_islem_acmaz_Payments_e_dokunmaz()
+    public async Task Kesmesiz_guncelleyen_parti_tek_islem_acar_Payments_e_dokunmaz()
     {
         var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
         var licenseId = await SeedLicenseAsync(customerId);
@@ -253,13 +258,36 @@ public sealed class WpfCustomerSyncRetryTests : IAsyncLifetime
             new { customers = new[] { PhoneWrite(s.ProjectionId, s.Username, s.ShopperPhone) } });
 
         resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
-        var events = _probe.Events;
+        var events = _probe.Events.ToList();
+        var trace = string.Join("\n---\n", events);
         events.Should().Contain(e => e.Contains("FROM [ShopperBroadcasterLinks]"), "bağlantı yeniden kanıt istedi");
-        events.Should().Contain(e => e.Contains("UPDATE [WpfCustomerProjections]"), "parti kaydedildi");
-        events.Should().NotContain(SyncProbe.Started, "kesme yok: işlem açılmaz");
+        events.Count(e => e == SyncProbe.Started).Should().Be(1, "güncelleyen parti müşteri kilidi için tek işlem açar:\n" + trace);
+        events.Count(e => e == SyncProbe.Committed).Should().Be(1, trace);
+        var save = events.FindIndex(e => e.Contains("UPDATE [WpfCustomerProjections]"));
+        save.Should().BeGreaterThan(events.IndexOf(SyncProbe.Started), "parti işlemin içinde kaydedildi:\n" + trace);
+        save.Should().BeLessThan(events.IndexOf(SyncProbe.Committed), trace);
         events.Should().NotContain(e => e.Contains("[Payments]"), "kesme yok: dekont okuması ve küme UPDATE'i yok");
         (await LinkTargetAsync(s.LinkId)).Should().Be(s.ProjectionId, "bağlantı kanıtı verdi");
         (await PaymentAsync(receipt)).WpfCustomerId.Should().Be(s.ProjectionId);
+    }
+
+    /// <summary>Yalnız yeni müşteri ekleyen parti (yazım düzeltmesi spec 2026-12-22 §10, plan Görev 5) bugünkü gibidir: güncellenen
+    /// asıl kayıt yok, müşteri kilidi ve işlem yok. Kayıt tek deyimdir (satırın INSERT'ü): EF kendi işlemini de açmaz.</summary>
+    [Fact]
+    public async Task Yalniz_ekleyen_parti_islem_acmaz()
+    {
+        var (client, customerId, _) = await CustomerAuthHelper.CreateAuthenticatedClientAsync(_factory);
+        var licenseId = await SeedLicenseAsync(customerId);
+
+        _probe.Reset();
+        var resp = await client.PostAsJsonAsync(Url(licenseId),
+            new { customers = new[] { Item(Guid.NewGuid(), $"u-{Guid.NewGuid():N}") } });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        var events = _probe.Events;
+        events.Should().Contain(e => e.Contains("INSERT INTO [WpfCustomerProjections]"), "parti kaydedildi");
+        events.Should().NotContain(e => e.Contains("UPDATE [WpfCustomerProjections]"), "güncellenen asıl kayıt yok");
+        events.Should().NotContain(SyncProbe.Started, "yalnız ekleyen parti kilit almaz: işlem açılmaz");
     }
 
     /// <summary>Plan dışı (S3b Görev 16, kontrolcü notu) ve Karar 22'nin küme UPDATE'i gerçek SQL Server'da. Kesme olan partide tek

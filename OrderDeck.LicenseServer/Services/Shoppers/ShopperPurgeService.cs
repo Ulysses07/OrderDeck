@@ -266,7 +266,10 @@ public sealed class ShopperPurgeService
         // Kilitlenmemiş bir lisans çıkarsa ya da işlem kilitlenme kurbanı olursa (1205; S3b "Bilinen kalıntılar": aynı shopper'ın
         // kesmesiyle döngü) işlem geri alınır, izleyici R2 adımının girdileri dışında ayrılır ve bir kez baştan denenir (R2 adımı
         // tekrarlanmaz); ikincide meşgul iletisi (BankDecisionExclusiveBusyException). Kilit süresinde alınamazsa da aynı ileti,
-        // hiçbir satır yazılmaz; silme yeniden uygulanabilir (R2'de silinmiş nesne çakışma düşüşüyle aynı durumdur).
+        // hiçbir satır yazılmaz; silme yeniden uygulanabilir (R2'de silinmiş nesne çakışma düşüşüyle aynı durumdur). Kayıt bir
+        // müşteri projeksiyonunun jetonunda düşerse de aynı yol (IsProjectionConflict; yazım düzeltmesi spec 2026-12-22 §10):
+        // okumadan sonra birleştirme ya da yazım düzeltmesi satırı kopyaya çevirdi, taze okuma bağlantının müşterisini zincirle
+        // güncel asıl kayda çözer. SaveAsync'in tazelemesi projeksiyonu kapsamaz; yakalanmasa ham hata sayfaya 500 olurdu.
         var lockSet = scope.Links.Select(l => l.LicenseId)
             .Concat(payments.Select(p => p.LicenseId))
             .Concat(customerPayments.Select(p => p.LicenseId))
@@ -319,7 +322,7 @@ public sealed class ShopperPurgeService
                 throw new BankDecisionExclusiveBusyException(BankDecisionExclusiveLock.BusyMessage);
             }
             catch (Exception ex) when (transaction is not null && !ct.IsCancellationRequested
-                && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex)))
+                && (ex is UnlockedLicensesException || PersonBalance.IsDeadlock(ex) || IsProjectionConflict(ex)))
             {
                 if (ex is UnlockedLicensesException unlocked) lockSet.UnionWith(unlocked.Licenses);
                 if (attempt == 2)
@@ -799,6 +802,13 @@ public sealed class ShopperPurgeService
     {
         public IReadOnlySet<Guid> Licenses { get; } = licenses;
     }
+
+    /// <summary>Kayıt bir müşteri projeksiyonunun jetonunda düştü (<see cref="WpfCustomerProjection.MergedIntoId"/> ya da
+    /// <see cref="WpfCustomerProjection.PurgedAt"/>): okumadan sonra satır kopyaya döndü (birleştirme işi, itişin devralması,
+    /// yazım düzeltmesi; spec 2026-12-22 §10) ya da başka bir silme onu sildi. <see cref="SaveAsync"/>'in tazelemesi projeksiyonu
+    /// kapsamaz: işlem geri alınır, silme bir kez baştan dener; ikincide meşgul iletisi. İşlemsiz yolda (InMemory) yakalanmaz.</summary>
+    private static bool IsProjectionConflict(Exception ex) =>
+        ex is DbUpdateConcurrencyException conflict && conflict.Entries.Any(e => e.Entity is WpfCustomerProjection);
 
     /// <summary>Müşteri kaydıyla bulunan ödemenin kilitten önce okunan değerleri (kilit kümesi, R2 hedefi).</summary>
     private sealed record CustomerPaymentKey(Guid Id, Guid LicenseId, bool LegacyReceipt, string? MediaObjectKey);

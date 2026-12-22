@@ -207,6 +207,9 @@ public class Program
             builder.Configuration.GetSection(
                 OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section));
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameAliasReader>();
+        // Senkron itişinin müşteri kilidi (spec 2026-12-22 §10): güncellenen asıl kayıtlar paylaşımlı kilitli. Anahtar değil,
+        // hep açık; kapalı örneği yalnız yük ölçümünün tabanı kurar.
+        builder.Services.AddSingleton(new OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerSyncLockPolicy());
         // Ortak bakiye (spec 2026-10-11): kişi, çekim grubu okuyucuları, grup geri alması, toplanmış liste.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.PersonBalance>();
         // Ortak bakiye denetimi (§7.3, §8.1): CLI person-balance verify kendi örneğini kurar, günlük iş DI'dan.
