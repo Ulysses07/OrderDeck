@@ -35,7 +35,7 @@ public sealed record FormNames(
 /// alanı bu anahtarla tanır; ham alanın <c>IdentityKeyOf</c>'u kullanılmaz (eski "@"lı gönderim T'ye bağlı olduğu hâlde
 /// eşleşmezdi).</para>
 /// </summary>
-public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader aliases)
+public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader aliases, ILogger<UsernameFixForms> log)
 {
     /// <summary>Formun platform alanları (<see cref="FieldOf"/>'un tanıdıkları).</summary>
     private static readonly string[] FormPlatforms = ["instagram", "facebook", "tiktok", "youtube"];
@@ -153,11 +153,15 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// <summary>
     /// Akışın yeniden yazımları (spec §9 #6): verilen gönderimlerden düzeltme kayıtlarının gönderim listesinde olanların her
     /// biri için kaydın T'sinin platformu ve anahtarı (<c>IdentityKeyOf(T.Username)</c>; kopya adını ve anahtarını korur)
-    /// ile R'nin GÜNCEL asıl kaydının adı. R başka bir kayda birleştiyse o kayıt sayılır; kopyalar birleştirmede
-    /// düzleştirildiği için tek adım yeter (takma ad okuyucusunun <c>OfTargetsAsync</c>'iyle aynı kural). Takma ad satırına
-    /// bakmaz (Kaldır listeyi durdurmaz), telefon karşılaştırmaz (liste alınış anında kuruldu), R silinmişse de çalışır
-    /// (silme kullanıcı adını bırakır). Sayfa başına tek sorgu; boş girdide sorgu yok. Bir gönderimin birden çok yeniden
-    /// yazımı kayıt anı sırasıyladır.
+    /// ile R'nin GÜNCEL asıl kaydının adı. R başka bir kayda birleştiyse o kayıt sayılır. Olağan durumda tek adım yeter
+    /// (kopyalar birleştirmede düzleştirilir) ve sorgunun içinde çözülür. Kalıntı zincirde (kopyanın kopyası; yarış izi,
+    /// <c>CustomerIdentityMergeJob.ChainsSql</c>) varılan satır da kopyadır: o seyrek satırların R'si alınışın kullandığı
+    /// çözücüyle (<see cref="CustomerIdResolver"/>, <see cref="UsernameAliasReader.FindActiveAsync"/>'le aynı adım sınırı)
+    /// çözülür. İki yol aynı kayda varır: alınış gönderimi o kaydın telefonuyla listeye alır, akış o kaydın adını verir
+    /// (ara kaydın adı verilseydi yeni bilgisayar yönlendirilmiş satırı bulamaz, o yazımla yeni müşteri açardı). Takma ad
+    /// satırına bakmaz (Kaldır listeyi durdurmaz), telefon karşılaştırmaz (liste alınış anında kuruldu), R silinmişse de
+    /// çalışır (silme kullanıcı adını bırakır). Sayfa başına tek sorgu; zincirli satır varsa lisans başına çözücünün adımları
+    /// ve bir ad okuması eklenir; boş girdide sorgu yok. Bir gönderimin birden çok yeniden yazımı kayıt anı sırasıyladır.
     /// </summary>
     public async Task<ILookup<Guid, FormNameRewrite>> RewritesAsync(
         IReadOnlyCollection<Guid> submissionIds, CancellationToken ct)
@@ -179,13 +183,44 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
                 orderby record.At, record.Id
                 select new
                 {
-                    listed.IntakeFormSubmissionId, wrong.Platform, WrongUsername = wrong.Username,
-                    RealUsername = canonical.Username,
+                    listed.IntakeFormSubmissionId, record.LicenseId, record.RealCustomerId, wrong.Platform,
+                    WrongUsername = wrong.Username, RealUsername = canonical.Username, Chained = canonical.MergedIntoId != null,
                 })
             .ToListAsync(ct);
+
+        var chainedNames = await ChainedNamesAsync(
+            rows.Where(r => r.Chained).Select(r => (r.LicenseId, r.RealCustomerId)).ToList(), ct);
         return rows.ToLookup(
             r => r.IntakeFormSubmissionId,
-            r => new FormNameRewrite(r.Platform, WpfCustomerProjection.IdentityKeyOf(r.WrongUsername), r.RealUsername));
+            r => new FormNameRewrite(
+                r.Platform, WpfCustomerProjection.IdentityKeyOf(r.WrongUsername),
+                r.Chained ? chainedNames.GetValueOrDefault((r.LicenseId, r.RealCustomerId), r.RealUsername) : r.RealUsername));
+    }
+
+    /// <summary>
+    /// Kalıntı zincirdeki R'lerin güncel asıl kaydının adı (<see cref="RewritesAsync"/>): lisans başına
+    /// <see cref="CustomerIdResolver.CanonicalOfAsync(Guid, IEnumerable{Guid}, CancellationToken)"/> R'den başlar (takma
+    /// ad okuyucusu da hedefi R'den çözer), sonra varılan satırların adları tek okumada. Varılan satır okunamazsa çift
+    /// sözlükte yoktur; çağıran tek adımın adına düşer. Boş girdide sorgu yok.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<(Guid LicenseId, Guid RealId), string>> ChainedNamesAsync(
+        IReadOnlyCollection<(Guid LicenseId, Guid RealId)> reals, CancellationToken ct)
+    {
+        var names = new Dictionary<(Guid LicenseId, Guid RealId), string>();
+        if (reals.Count == 0) return names;
+        var resolver = new CustomerIdResolver(db);
+        foreach (var license in reals.Distinct().GroupBy(r => r.LicenseId))
+        {
+            var canonicalOf = await resolver.CanonicalOfAsync(license.Key, license.Select(r => r.RealId), ct);
+            var heads = canonicalOf.Values.Distinct().ToList();
+            var usernameOf = await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+                .Where(p => p.LicenseId == license.Key && heads.Contains(p.Id))
+                .Select(p => new { p.Id, p.Username })
+                .ToDictionaryAsync(p => p.Id, p => p.Username, ct);
+            foreach (var (realId, head) in canonicalOf)
+                if (usernameOf.TryGetValue(head, out var username)) names[(license.Key, realId)] = username;
+        }
+        return names;
     }
 
     /// <summary>
@@ -239,7 +274,9 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// gönderimin telefonu R'nin (takma adın güncel asıl kaydının) telefonuna eşitse (<see cref="UsernameFixPhone.Same"/>)
     /// gönderim T'nin düzeltme kaydının listesine girer; dolu ve farklıysa (R'nin telefonu boşken de) takma ada yalnız
     /// alınış anı ve gönderim Id'si yazılır, kişisel veri yazılmaz; boşsa ikisi de yapılmaz. Kaldırılmış takma ad hiçbirini
-    /// yapmaz.
+    /// yapmaz; işaret yüklemesi Kaldır'ı yeniden denetler (arama ile yükleme arasında kaldırılan takma ad işaret almaz;
+    /// kalan pencere yükleme ile kayıt arasıdır). Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini
+    /// aynı işlemde yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
     /// </summary>
     public async Task OnSubmissionAsync(IntakeFormSubmission submission, Guid tenantCustomerId, CancellationToken ct)
     {
@@ -255,32 +292,43 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
             .Select(l => l.Id)
             .ToListAsync(ct);
         var phoneFilled = UsernameFixPhone.KeyOf(submission.Phone) is not null;
-        var listedFor = new HashSet<(Guid LicenseId, Guid WrongId)>();
+        var listedFor = new Dictionary<(Guid LicenseId, Guid WrongId), Guid>(); // → takma adın Id'si (uyarı için)
         var conflicting = new List<Guid>();
         foreach (var licenseId in licenseIds)
             foreach (var hit in (await aliases.FindActiveAsync(licenseId, keys, ct)).Values)
             {
-                if (UsernameFixPhone.Same(submission.Phone, hit.TargetPhone)) listedFor.Add((licenseId, hit.SourceCustomerId));
+                if (UsernameFixPhone.Same(submission.Phone, hit.TargetPhone))
+                    listedFor[(licenseId, hit.SourceCustomerId)] = hit.AliasId;
                 else if (phoneFilled) conflicting.Add(hit.AliasId);
             }
 
         if (listedFor.Count > 0)
         {
-            var listedLicenses = listedFor.Select(l => l.LicenseId).Distinct().ToList();
-            var wrongIds = listedFor.Select(l => l.WrongId).Distinct().ToList();
+            var listedLicenses = listedFor.Keys.Select(l => l.LicenseId).Distinct().ToList();
+            var wrongIds = listedFor.Keys.Select(l => l.WrongId).Distinct().ToList();
             var records = await db.CustomerUsernameFixRecords.AsNoTracking()
                 .Where(r => listedLicenses.Contains(r.LicenseId) && wrongIds.Contains(r.WrongCustomerId))
                 .Select(r => new { r.Id, r.LicenseId, r.WrongCustomerId })
                 .ToListAsync(ct);
-            foreach (var record in records.Where(r => listedFor.Contains((r.LicenseId, r.WrongCustomerId))))
+            var unrecorded = listedFor.Keys.ToHashSet();
+            foreach (var record in records.Where(r => listedFor.ContainsKey((r.LicenseId, r.WrongCustomerId))))
+            {
+                unrecorded.Remove((record.LicenseId, record.WrongCustomerId));
                 db.CustomerUsernameFixSubmissions.Add(new CustomerUsernameFixSubmission
                 {
                     FixRecordId = record.Id, IntakeFormSubmissionId = submission.Id,
                 });
+            }
+            foreach (var pair in unrecorded)
+                log.LogWarning(
+                    "Yazım düzeltmesi: etkin takma ad {AliasId} için düzeltme kaydı yok (license={LicenseId}); R'nin telefonuyla gelen gönderim {SubmissionId} listeye alınamadı",
+                    listedFor[pair], pair.LicenseId, submission.Id);
         }
 
         if (conflicting.Count > 0)
-            foreach (var alias in await db.CustomerUsernameAliases.Where(a => conflicting.Contains(a.Id)).ToListAsync(ct))
+            foreach (var alias in await db.CustomerUsernameAliases
+                         .Where(a => conflicting.Contains(a.Id) && a.RemovedAt == null)
+                         .ToListAsync(ct))
             {
                 alias.ConflictSeenAt = submission.SubmittedAt;
                 alias.ConflictSubmissionId = submission.Id;

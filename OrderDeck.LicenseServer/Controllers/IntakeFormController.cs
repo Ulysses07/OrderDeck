@@ -95,7 +95,8 @@ public sealed class IntakeFormController : ControllerBase
     /// listesindeki gönderimin yanlış yazılmış platform adı yanıtta gerçek hesabın
     /// güncel adıyla gelir (<see cref="UsernameFixForms.NamesOf"/>); yeni bilgisayar
     /// formu oynatınca yanlış yazım geri doğmaz. Kayıtlı gönderim değişmez, okuma
-    /// hiçbir şey yazmaz; sayfa başına tek ek sorgu.</para>
+    /// hiçbir şey yazmaz; sayfa başına tek ek sorgu (seyrek kalıntı zincirde
+    /// çözücünün adımları eklenir, <see cref="UsernameFixForms.RewritesAsync"/>).</para>
     /// </summary>
     [HttpGet("api/v1/me/form-submissions")]
     public async Task<IActionResult> GetSubmissions(

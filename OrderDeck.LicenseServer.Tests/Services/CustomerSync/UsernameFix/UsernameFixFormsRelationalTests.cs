@@ -16,8 +16,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// <summary>
 /// Yazım düzeltmesinin form yolları gerçek SQL Server'da (spec 2026-12-22 §9 #6–#7, §20 "gönderim listesinin kuruluş
 /// sorgusu"; plan Görev 11): alınışın takma ad, düzeltme kaydı ve liste sorguları ile akışın yeniden yazım okuması çevrilir;
-/// akış sayfa başına sabit sayıda sorgu atar, sayfadaki gönderim sayısı onu büyütmez. Davranışın ayrıntısı
-/// <see cref="UsernameFixFormsTests"/>'te. Takma ad yolları anahtar kapalıyken sınanır. Kimlikler ve metinler üretilir.
+/// akış sayfa başına sabit sayıda sorgu atar, sayfadaki gönderim sayısı onu büyütmez. Kaldır ile alınışın yarışı okuma
+/// kancasıyla sıralı kurulur. Davranışın ayrıntısı <see cref="UsernameFixFormsTests"/>'te. Takma ad yolları anahtar
+/// kapalıyken sınanır. Kimlikler ve metinler üretilir.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -92,6 +93,8 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         (large.PageReads, large.RewriteReads).Should().Be((small.PageReads, small.RewriteReads),
             "akışın sorgu sayısı sayfadaki gönderim sayısıyla büyümez");
         (large.PageReads, large.RewriteReads).Should().Be((1, 1), "gönderimler ve yeniden yazımlar birer sorguda okunur");
+        large.AllReads.Should().Be(small.AllReads,
+            "isteğin bütün okumaları (kimlik doğrulama dahil) sayfayla büyümez: başka bir tabloya giden satır başı sorgu da yakalanır");
 
         var names = large.Flow.ToDictionary(i => i.Id, i => i.InstagramUsername);
         names[listedNow.Id].Should().Be(pair.Real.Username);
@@ -102,24 +105,63 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         names[conflict.Id].Should().Be(pair.Wrong.Username);
     }
 
+    /// <summary>
+    /// Kaldır ile alınış yarışı: alınış takma adı etkin okuduktan sonra, çakışma işaretini yüklemeden hemen önce Kaldır
+    /// işlenir (okuma kancası; yarış zamanlamaya değil sıraya dayanır). İşaret yüklemesi Kaldır'ı yeniden denetler:
+    /// kaldırılmış takma ada işaret yazılmaz (spec §9 #7: Kaldır'dan sonra alınan gönderim işaret almaz), gönderim yine
+    /// kaydedilir. Kalan pencere yükleme ile kayıt arasıdır.
+    /// </summary>
+    [Fact]
+    public async Task Isaretten_hemen_once_Kaldir_islenirse_takma_ad_isaret_almaz()
+    {
+        var kit = _kit;
+        var realPhone = NewPhone();
+        var pair = await FixedAsync(kit, realPhone);
+        var removedBeforeMark = false;
+        _factory.Queries.Arm(
+            when: t => t.Contains("FROM [CustomerUsernameAliases]", StringComparison.Ordinal)
+                && t.Contains("[ConflictSeenAt]", StringComparison.Ordinal),
+            before: async () =>
+            {
+                await kit.RemoveAliasAsync(pair.Alias.Id);
+                removedBeforeMark = true;
+            });
+
+        var other = await SubmitAsync(_factory, kit, NewPhone(realPhone), instagram: pair.Wrong.Username);
+        _factory.Queries.Disarm();
+
+        removedBeforeMark.Should().BeTrue("kanca Kaldır'ı alınışın işaret yüklemesinin önünde işledi");
+        var alias = await AliasRowAsync(kit, pair.Alias.Id);
+        alias.RemovedAt.Should().NotBeNull();
+        (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(NoMark,
+            "Kaldır'dan sonra yüklenen takma ad işaret almaz");
+        (await kit.Sales.ReadDbAsync(db => db.IntakeFormSubmissions.AsNoTracking().AnyAsync(s => s.Id == other.Id)))
+            .Should().BeTrue("gönderim yine kaydedilir");
+    }
+
     /// <summary>Akışı okur; okuma süresince atılan, gönderim tablosundan okuyan ve yeniden yazım listesinden okuyan
-    /// komutları sayar.</summary>
-    private async Task<(List<FlowItem> Flow, int PageReads, int RewriteReads)> CountedFlowAsync()
+    /// komutları ve bütün okuma komutlarını sayar.</summary>
+    private async Task<(List<FlowItem> Flow, int PageReads, int RewriteReads, int AllReads)> CountedFlowAsync()
     {
         _factory.Commands.Start();
         var flow = await FlowAsync(_kit);
         var texts = _factory.Commands.Stop();
         return (flow,
             texts.Count(t => t.Contains("FROM [IntakeFormSubmissions]", StringComparison.Ordinal)),
-            texts.Count(t => t.Contains("[CustomerUsernameFixSubmissions]", StringComparison.Ordinal)));
+            texts.Count(t => t.Contains("[CustomerUsernameFixSubmissions]", StringComparison.Ordinal)),
+            texts.Count);
     }
 
-    /// <summary><see cref="RelationalApiFactory"/> + okuma komutlarının metnini kaydeden kanca.</summary>
+    /// <summary><see cref="RelationalApiFactory"/> + okuma komutlarının metnini kaydeden kanca ve sıralı okuma kancası
+    /// (<see cref="ReadQueryHook"/>).</summary>
     private sealed class CountingRelationalApiFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public CommandLog Commands { get; } = new();
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Commands);
+        public ReadQueryHook Queries { get; } = new();
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) =>
+            opt.AddInterceptors(Commands, Queries);
     }
 
     /// <summary>Kayıt açıkken atılan okuma komutlarının metni.</summary>

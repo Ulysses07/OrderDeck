@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -23,14 +24,15 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// çakışma işaretine (zaman ve gönderim Id'si) gider; boş telefonlu gönderim ikisine de girmez. Akış okuması hiçbir şey
 /// yazmaz, telefon karşılaştırmaz ve takma ad satırının Kaldır'ına bakmaz; kayıtlı gönderim hiç değişmez (KVKK kanıtı).
 /// Form alanı masaüstünün formu müşteriye bağladığı anahtarla tanınır (<see cref="UsernameFixForms.HandleKeyOf"/>).
-/// Takma ad yolları kapatma anahtarından bağımsızdır (§9): testler anahtar kapalıyken koşar. Kişisel veri yoktur: adlar
+/// Takma ad yolları kapatma anahtarından bağımsızdır (§9): testler anahtar kapalıyken koşar. Fabrika uygulamanın günlük
+/// satırlarını da toplar (<see cref="LogApiFactory"/>; kaydı olmayan takma adın uyarısı). Kişisel veri yoktur: adlar
 /// kimliklerden, telefonlar <see cref="TestPhone"/>'dan üretilir.
 /// </summary>
-public sealed class UsernameFixFormsTests : IClassFixture<ApiFactory>
+public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
 {
-    private readonly ApiFactory _factory;
+    private readonly LogApiFactory _factory;
 
-    public UsernameFixFormsTests(ApiFactory factory)
+    public UsernameFixFormsTests(LogApiFactory factory)
     {
         _factory = factory;
         factory.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
@@ -263,6 +265,61 @@ public sealed class UsernameFixFormsTests : IClassFixture<ApiFactory>
             .Should().Equal(pair.Wrong.Username, pair.Wrong.Username);
     }
 
+    /// <summary>Kiracı yalıtımı: alınış yalnız formun kiracısının lisanslarındaki takma adlara bakar. Başka bir kiracının
+    /// (B) formu A'nın eski yazımıyla ve A'nın R'sinin telefonuyla gelse de A'nın düzeltme kaydına girmez, farklı telefonla
+    /// gelse de A'nın takma adını işaretlemez (A'nın takma adına B'nin gönderim Id'si yazılmaz). B'nin akışında iki gönderim
+    /// de kendi adlarıyla iner: A'nın müşterisinin adı B'nin masaüstüne geçmez.</summary>
+    [Fact]
+    public async Task Baska_kiracinin_formu_listeye_ve_isarete_girmez_adi_akisa_gecmez()
+    {
+        var kit = await CreateAsync(_factory);
+        var realPhone = NewPhone();
+        var pair = await FixedAsync(kit, realPhone);
+        var stranger = await CreateAsync(_factory);
+
+        var samePhone = await SubmitAsync(_factory, stranger, realPhone, instagram: pair.Wrong.Username);
+        var otherPhone = await SubmitAsync(_factory, stranger, NewPhone(realPhone), instagram: pair.Wrong.Username);
+
+        (await ListedAsync(kit, pair.RecordId)).Should().BeEmpty("B'nin gönderimi A'nın düzeltme kaydına girmez");
+        var alias = await AliasRowAsync(kit, pair.Alias.Id);
+        (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(NoMark, "B'nin gönderimi A'nın takma adını işaretlemez");
+
+        await SettleAsync(stranger, samePhone.Id, otherPhone.Id);
+        (await FlowAsync(stranger)).Where(i => i.Id == samePhone.Id || i.Id == otherPhone.Id)
+            .Select(i => (i.Username, i.InstagramUsername))
+            .Should().Equal(
+                new[] { (pair.Wrong.Username, pair.Wrong.Username), (pair.Wrong.Username, pair.Wrong.Username) },
+                "A'nın R'sinin adı B'nin akışına geçmez");
+    }
+
+    /// <summary>Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini aynı işlemde yazar) R'nin
+    /// telefonuyla gelen gönderimin gireceği liste yoktur. Gönderim yine kaydedilir, takma ad işaret almaz; ama S5 kural 2
+    /// sessiz düşmez: takma adın, lisansın ve gönderimin Id'leriyle bir uyarı yazılır, kişisel veri yazılmaz.</summary>
+    [Fact]
+    public async Task Kaydi_olmayan_takma_adda_R_nin_telefonlu_formu_uyari_yazar()
+    {
+        var kit = await CreateAsync(_factory);
+        var realPhone = NewPhone();
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName, realPhone);
+        var wrong = await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id);
+        var alias = await kit.AliasAsync(wrong, real.Id);
+
+        var submission = await SubmitAsync(_factory, kit, realPhone, instagram: wrong.Username);
+
+        (await kit.Sales.ReadDbAsync(db => db.CustomerUsernameFixSubmissions.AsNoTracking()
+            .AnyAsync(s => s.IntakeFormSubmissionId == submission.Id))).Should().BeFalse();
+        var row = await AliasRowAsync(kit, alias.Id);
+        (row.ConflictSeenAt, row.ConflictSubmissionId).Should().Be(NoMark);
+        var aliasId = alias.Id.ToString();
+        var warning = _factory.Log.Entries.Should().ContainSingle(e =>
+            e.Category == typeof(UsernameFixForms).FullName && e.Message.Contains(aliasId)).Which;
+        warning.Level.Should().Be(LogLevel.Warning);
+        warning.Message.Should().Contain(kit.LicenseId.ToString()).And.Contain(submission.Id.ToString());
+        new[] { realPhone, wrong.Username, real.Username, submission.FullName, submission.Email! }
+            .Should().NotContain(v => warning.Message.Contains(v), "günlükte yalnız Id'ler durur");
+    }
+
     /// <summary>Kaldır yalnız yeni kaynakları durdurur (S4, S5 kural 7): listedeki gönderim akışta yine R'nin adıyla
     /// iner; Kaldır'dan sonra eski yazımla gelen gönderim, telefonu R'ninkine eşit olsa da listeye girmez, farklı olsa da
     /// işaret almaz.</summary>
@@ -330,6 +387,36 @@ public sealed class UsernameFixFormsTests : IClassFixture<ApiFactory>
         var flow = await FlowAsync(kit);
         flow.Single(i => i.Id == listed.Id).InstagramUsername.Should().Be(survivor.Username);
         flow.Single(i => i.Id == viaSurvivor.Id).InstagramUsername.Should().Be(survivor.Username);
+    }
+
+    /// <summary>
+    /// Kalıntı zincir (kopyanın kopyası; birleştirme düzleştirir, kalanı bir yarışın izidir): R → S → U. Alınış takma adı
+    /// zincirin sonundaki U'nun telefonuyla kanıtlar (takma ad okuyucusunun çözücüsü); akış da adı aynı çözücüyle U'dan
+    /// verir. Ara kaydın (S) adı verilseydi yeni bilgisayar S'yi bulamaz (S yönlendirilmiştir), S yazımlı yeni bir müşteri
+    /// açardı; iki okuyucu "R'nin güncel asıl kaydı" sorusuna aynı cevabı verir.
+    /// </summary>
+    [Fact]
+    public async Task R_S_U_zincirinde_form_U_nun_adiyla_doner()
+    {
+        var kit = await CreateAsync(_factory);
+        var realPhone = NewPhone();
+        var pair = await FixedAsync(kit, realPhone);
+        var listed = await SettledFormAsync(kit, realPhone, f => f.InstagramUsername = pair.Wrong.Username);
+        await ListAsync(kit, pair.RecordId, listed.Id);
+        var headPhone = NewPhone(realPhone);
+        var head = await kit.RowAsync($"ornek_u{Guid.NewGuid():N}", headPhone);
+        var middle = await kit.RowAsync($"ornek_s{Guid.NewGuid():N}", shape: r => r.MergedIntoId = head.Id);
+        await kit.UpdateAsync(pair.Real, r => r.MergedIntoId = middle.Id);
+
+        var viaHead = await SubmitAsync(_factory, kit, headPhone, instagram: pair.Wrong.Username);
+
+        (await ListedAsync(kit, pair.RecordId)).Should().BeEquivalentTo(new[] { listed.Id, viaHead.Id },
+            "alınış zinciri sonuna dek izler: kanıt U'nun telefonudur");
+        await SettleAsync(kit, viaHead.Id);
+        var flow = await FlowAsync(kit);
+        flow.Single(i => i.Id == listed.Id).InstagramUsername.Should().Be(head.Username,
+            "akış zincirin ara kaydının (S) değil, güncel asıl kaydın (U) adını verir");
+        flow.Single(i => i.Id == viaHead.Id).InstagramUsername.Should().Be(head.Username);
     }
 
     /// <summary>Akış okuması (<c>GET</c>) yazmaz: farklı telefonlu gönderimi işaretlemez, listeye satır eklemez, kayıt
