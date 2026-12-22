@@ -417,6 +417,8 @@ public class Program
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.BankPaymentTraces>();
         // Kişinin istek kayıtlarından beklenti, kalan ve "Evet" listesi (spec 2026-10-10 §2.1, §4.2; S3a): salt okunur.
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.Bank.Expectations.PaymentExpectationReader>();
+        // Yazım düzeltmenin açık ödeme isteği soruları (spec 2026-12-22 §6, §8): beklenti okuyucusunun açık kayıtlarından; salt okunur.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameFixOpenRequests>();
         // Tahsisin tek yazıcısı (spec 2026-10-10 §4.2, §5.3; S3b): tahsis satırları ve tahsis yazan ya da geri alan yolların
         // kayıt jetonu artışı yalnız buradandır (finish ve kiranın süre dolumu jetonu kendi yazımlarında artırır); kaydetmez,
         // çağıranın tek SaveChanges'i kaydeder. BankHasher İSTEMEZ.
