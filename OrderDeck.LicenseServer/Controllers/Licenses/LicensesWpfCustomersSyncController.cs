@@ -37,6 +37,13 @@ namespace OrderDeck.LicenseServer.Controllers.Licenses;
 /// taşınan bağlantılar yayıncının telefonuna karşı kanıtı yeniden ister;
 /// geçici kökenli kopyanın gönderimi asıl kayda yazılmaz; hâlâ asıl kayıt olan
 /// geçici satıra gelen her yazımda da bağlantılar kanıtı yeniden ister.</para>
+///
+/// <para>Takma ad yedeği (yazım düzeltmesi, spec 2026-12-22 §9 #1–#2, §11): yeni
+/// bir Id'nin kimliğinin asıl kaydı yoksa ve anahtarı etkin bir takma adsa satır
+/// yalnız telefonu takma adın güncel hedefinin (R) telefonuna eşitse R'nin
+/// kopyası olur; bekleyen Shopper bağı da yalnız R'ye karşı telefon kanıtıyla
+/// bağlanır. Takma adla ya da takma adın kopyası üzerinden gelen gönderimin
+/// GroupId birimi yok sayılır.</para>
 /// </summary>
 [ApiController]
 [Authorize(AuthenticationSchemes = "Bearer-Customer")]
@@ -52,17 +59,20 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     private readonly CustomerIdResolver _customerIds;
     private readonly TcknProtector _tckn;
     private readonly CustomerSyncLockPolicy _lockPolicy;
+    private readonly UsernameAliasReader _aliases;
     private readonly ILogger<LicensesWpfCustomersSyncController> _logger;
 
     public LicensesWpfCustomersSyncController(
         LicenseDbContext db, CustomerIdentityMerger merger, CustomerIdResolver customerIds, TcknProtector tckn,
-        CustomerSyncLockPolicy lockPolicy, ILogger<LicensesWpfCustomersSyncController> logger)
+        CustomerSyncLockPolicy lockPolicy, UsernameAliasReader aliases,
+        ILogger<LicensesWpfCustomersSyncController> logger)
     {
         _db = db;
         _merger = merger;
         _customerIds = customerIds;
         _tckn = tckn;
         _lockPolicy = lockPolicy;
+        _aliases = aliases;
         _logger = logger;
     }
 
@@ -513,6 +523,40 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                     reboundShoppers.Add(row.Link.ShopperId);
                 }
             }
+
+            // Takma ad yedeği (yazım düzeltmesi spec 2026-12-22 §9 #2, S5 kural 5): yukarıda bağlanmayan bekleyen
+            // bağın anahtarının asıl kaydı yoksa ve anahtar, bu partide eşleştirmeye aday bir asıl kayda (R)
+            // hedeflenen etkin bir takma adsa, bağ R'ye yalnız R'ye karşı telefon kanıtıyla kurulur. Anahtarın asıl
+            // kaydı varsa (eski yazımla açılmış gerçek öbür hesap; bu partide olmasa da, silinmiş olsa da) takma ada
+            // bakılmaz: bağ o kaydın olağan eşleşmesini bekler. Takma adlar partideki asıl kayıtlardan aranır;
+            // okuma yalnız eşleşmeyen bekleyen bağ varken.
+            var matchedKeys = matchableProjections.Select(p => (p.Platform, p.IdentityKey)).ToHashSet();
+            var unmatched = pendingLinks
+                .Where(g => !matchedKeys.Contains(g.Key))
+                .SelectMany(g => g.Where(r => r.Link.WpfCustomerId is null).Select(r => (Key: g.Key, Row: r)))
+                .ToList();
+            if (unmatched.Count > 0)
+            {
+                var matchable = matchableProjections.ToDictionary(p => p.Id);
+                var realOf = new Dictionary<(string Platform, string IdentityKey), WpfCustomerProjection>();
+                foreach (var aliasesOfReal in await _aliases.OfTargetsAsync(
+                             [licenseId], matchable.Keys.ToList(), includeRemoved: false, ct))
+                    foreach (var alias in aliasesOfReal)
+                        realOf.TryAdd((alias.Platform, alias.IdentityKey), matchable[aliasesOfReal.Key]);
+                var aliasKeys = unmatched.Select(u => u.Key).Where(k => realOf.ContainsKey(k)).Distinct().ToList();
+                if (aliasKeys.Count > 0)
+                {
+                    var claimed = await CanonicalKeysAsync(licenseId, aliasKeys, ct);
+                    foreach (var (linkKey, row) in unmatched)
+                    {
+                        if (claimed.Contains(linkKey) || !realOf.TryGetValue(linkKey, out var real)) continue;
+                        if (!WpfCustomerLinkMatcher.PhoneProves(real.Phone, row.Phone, row.PhoneVerifiedAt)) continue;
+                        row.Link.WpfCustomerId = real.Id;
+                        retroactiveMatches++;
+                        reboundShoppers.Add(row.Link.ShopperId);
+                    }
+                }
+            }
         }
         if (retroactiveMatches > 0)
         {
@@ -601,6 +645,13 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 .OrderBy(p => p.CreatedByShopper).ThenBy(p => p.UpdatedAt).ThenBy(p => p.Id)
                 .First());
 
+        // Takma ad yedeği (yazım düzeltmesi spec 2026-12-22 §9 #1): kimliğinin asıl kaydı OLMAYAN yeni Id'lerin
+        // anahtarları etkin (kaldırılmamış) takma adlarda aranır, parti başına tek okumayla. İsabetin hedefi kopya
+        // zinciriyle çözülmüş güncel asıl kayıttır (R), telefonu R'nin bugünkü telefonu. Okuma deneme başınadır: kilit
+        // altındaki geçiş ve yeniden deneme de taze okur (T arada kopyaya dönüp takma adı yazılmış olabilir).
+        var aliasHits = await _aliases.FindActiveAsync(
+            licenseId, newItems.Select(KeyOf).Where(k => !canonicalByKey.ContainsKey(k)).Distinct().ToList(), ct);
+
         // Bilinen kopyaların (eski Id'yle yeniden gönderen) asıl kayıtları — ÇOK
         // ADIMDA ve sınırlı (CustomerIdResolver): bir yarışın bıraktığı zincir
         // (kopyanın kopyası) tek adımda kopyaya çıkar ve gönderim sonsuza dek
@@ -611,10 +662,23 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         var canonicalOfAlias = knownAliasIds.Count == 0
             ? new Dictionary<Guid, Guid>()
             : await _customerIds.CanonicalOfAsync(licenseId, knownAliasIds, ct);
-        var targetIds = canonicalOfAlias.Values.Distinct().ToList();
+        // Takma ad hedefleri de aynı okumayla: veri R'ye bilinen kopyanınki gibi asıl kayıt üzerinden yazılır.
+        var targetIds = canonicalOfAlias.Values
+            .Concat(aliasHits.Values.Select(h => h.TargetCustomerId))
+            .Distinct()
+            .ToList();
         var targets = await _db.WpfCustomerProjections
             .Where(p => p.LicenseId == licenseId && targetIds.Contains(p.Id) && p.MergedIntoId == null)
             .ToDictionaryAsync(p => p.Id, ct);
+
+        // Takma ad ve T üzerinden gelen itişte GroupId yok sayılır (spec 2026-12-22 §11): bilinen kopyanın anahtarı
+        // asıl kaydına hedeflenen bir takma adsa (kaldırılmış dahil) — T'nin kendisi ya da takma adla açılmış kopya.
+        // Ölçüt anahtar eşitsizliği DEĞİLDİR: "@" ikizi kopyasının anahtarı da asıl kaydınkinden farklıdır, onun
+        // numarası bugünkü gibi birleşir. Takma adlar güncel asıl kayda göre gruplanır (OfTargetsAsync).
+        var aliasesOfTarget = knownAliasIds.Count == 0
+            ? null
+            : await _aliases.OfTargetsAsync(
+                [licenseId], canonicalOfAlias.Values.Distinct().ToList(), includeRemoved: true, ct);
 
         var redirects = new List<SyncRedirect>();
         var newAliases = new List<(Guid From, Guid To)>();
@@ -732,7 +796,11 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                             // doldurur). Asıl kayıt geçici olabilir (birleştirme
                             // işinden sonra): kural kendi Id'siyle yazımdakiyle aynı.
                             // UpdatedAt ilerlemez (gerekçe yeni kopya yolunda, aşağıda).
-                            Merge(target, item, viaCopy: true);
+                            // Kopyanın anahtarı asıl kaydın takma adıysa GroupId
+                            // birimi yok sayılır (yukarıda, aliasesOfTarget).
+                            Merge(target, item, viaCopy: true,
+                                ignoreGroup: aliasesOfTarget is not null
+                                    && IsAliasKeyOf(current, aliasesOfTarget[canonicalId]));
                             NoteProvisionalWrite(target, item, reprove);
                         }
                         // Yönlendirme her durumda (yeniden) söylenir.
@@ -775,13 +843,34 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 continue;
             }
 
-            if (canonicalByKey.TryGetValue(key, out var canonical))
+            // Takma ad yedeği (yazım düzeltmesi spec 2026-12-22 §9 #1, S5 kural 4): kimliğin
+            // asıl kaydı yoksa ve anahtar etkin bir takma adsa satır, yalnız telefonu dolu ve
+            // takma adın güncel hedefinin (R) telefonuna eşitse (UsernameFixPhone.Same; R'ninki
+            // boşsa hiçbir telefon eşit değildir) yeni asıl kayıt açmaz, R'nin kopyası olur.
+            // Aksi hâlde olağan yeni asıl kayıt. İtiş satırın kaynağını bilmez: sohbetten açılan
+            // satır telefonsuz gelir ve yeni asıl kayıt olur (S5 kural 1: eski yazıma eşit sohbet
+            // adı gerçekten başka bir hesaptır). Veri yazılan R güncellenen asıl kayıtlar
+            // kümesine, böylece müşteri kilidine kendiliğinden girer (bkz. Sync).
+            var viaAlias = false;
+            if (!canonicalByKey.TryGetValue(key, out var canonical)
+                && aliasHits.TryGetValue(key, out var aliasHit)
+                && UsernameFixPhone.Same(item.Phone, aliasHit.TargetPhone)
+                && targets.TryGetValue(aliasHit.TargetCustomerId, out var real))
+            {
+                canonical = real;
+                viaAlias = true;
+            }
+
+            if (canonical is not null)
             {
                 // Aynı kişi başka bilgisayarda zaten var: bu Id kopya olarak
                 // kaydedilir (eski Id'yle geç gelen veri yönlensin diye), veri
-                // asıl kayda aynı birim kurallarıyla yazılır. Asıl kayıt burada
-                // geçici OLAMAZ: yeni Id'lerin geçici asıl kayıtları yukarıda
-                // devralındı.
+                // asıl kayda aynı birim kurallarıyla yazılır. Anahtarla bulunan
+                // asıl kayıt burada geçici OLAMAZ: yeni Id'lerin geçici asıl
+                // kayıtları yukarıda devralındı. Takma adın hedefi bilinen
+                // kopyanınki gibi zincirle çözülür: kuralı da onunki
+                // (NoteProvisionalWrite), GroupId birimi yok sayılır (spec §11:
+                // formun damgalı numarası R'yi grubundan çıkarmasın).
                 // Kopya satırı istemcinin UpdatedAt'iyle (sunucu saati değil): PR-1
                 // tarafında kopyanın UpdatedAt'ini okuyan yok; elle PR-1 öncesi bir
                 // imaja dönülürse eski `since` (kopya filtresi yok) yeni zamanlı
@@ -803,7 +892,8 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 // bilgisayara YENİ bir yerel müşteri olarak indirirdi. Değişiklik
                 // akışı rowversion kullanır — verinin yeni istemcilere inişi
                 // etkilenmez. (Kopya satırının kendisi: yukarıda, istemcinin değeri.)
-                Merge(canonical, item, viaCopy: true);
+                Merge(canonical, item, viaCopy: true, ignoreGroup: viaAlias);
+                if (viaAlias) NoteProvisionalWrite(canonical, item, reprove);
                 redirects.Add(new SyncRedirect(item.Id, canonical.Id));
                 newAliases.Add((item.Id, canonical.Id));
                 synced++;
@@ -893,6 +983,35 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// IsAcceptable'dan geçti — Platform/Username null değil (`!`).</summary>
     private static (string Platform, string IdentityKey) KeyOf(SyncItem item)
         => (item.Platform!.ToLowerInvariant(), WpfCustomerProjection.IdentityKeyOf(item.Username!));
+
+    /// <summary>Verilen kimliklerden (platform, anahtar) lisansta asıl kaydı olanlar; silinmiş ve geçici asıl kayıtlar
+    /// dahil (projeksiyon evresinin kimlik aramasıyla aynı koşul). Eşleşme ordinaldir: anahtar SQL'de BIN2, platform
+    /// ayrıca bellekte birebir denetlenir.</summary>
+    private async Task<HashSet<(string Platform, string IdentityKey)>> CanonicalKeysAsync(
+        Guid licenseId, IReadOnlyCollection<(string Platform, string IdentityKey)> keys, CancellationToken ct)
+    {
+        var wanted = keys.ToHashSet();
+        var platforms = wanted.Select(k => k.Platform).Distinct().ToList();
+        var identityKeys = wanted.Select(k => k.IdentityKey).Distinct().ToList();
+        return (await _db.WpfCustomerProjections
+                .Where(p => p.LicenseId == licenseId && p.MergedIntoId == null && p.IdentityKey != ""
+                    && platforms.Contains(p.Platform) && identityKeys.Contains(p.IdentityKey))
+                .Select(p => new { p.Platform, p.IdentityKey })
+                .ToListAsync(ct))
+            .Select(p => (p.Platform, p.IdentityKey))
+            .Where(k => wanted.Contains(k))
+            .ToHashSet();
+    }
+
+    /// <summary>Kopyanın kimliği (platform + kullanıcı adının anahtarı) asıl kaydına hedeflenen takma adlardan birinin
+    /// mi (spec 2026-12-22 §11). Anahtar takma adınki gibi kullanıcı adından türetilir; ordinal.</summary>
+    private static bool IsAliasKeyOf(WpfCustomerProjection copy, IEnumerable<CustomerUsernameAlias> aliasesOfCanonical)
+    {
+        var key = WpfCustomerProjection.IdentityKeyOf(copy.Username);
+        return aliasesOfCanonical.Any(a =>
+            string.Equals(a.Platform, copy.Platform, StringComparison.Ordinal)
+            && string.Equals(a.IdentityKey, key, StringComparison.Ordinal));
+    }
 
     /// <summary>Öğeden yeni bir ASIL kayıt açar: kimliğin bu lisanstaki ilk
     /// kaydı ya da devralma (yayıncının satırı geçici kaydın yerine asıl kayıt
@@ -1008,9 +1127,14 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// doldurur. Yoksa asıl kaydın sahibi bilgisayar da eski sürümse ikisi aynı
     /// kaydı sırayla ezip telefonu/adresi gidip getirirdi — Shopper telefon
     /// kanıtı, İYS aynası ve WhatsApp etiket kuralı bu telefona bakıyor (A3
-    /// yeniden incelemesi).</summary>
-    private bool Merge(WpfCustomerProjection target, SyncItem item, bool viaCopy) => item.Format >= 2
-        ? CustomerFieldMerge.Apply(target, FieldsOf(item))
+    /// yeniden incelemesi).
+    /// <para><paramref name="ignoreGroup"/>: GroupId birimi değeri ve damgasıyla
+    /// birleştirmeden önce boşaltılır (takma ad ve T üzerinden gelen itiş, yazım
+    /// düzeltmesi spec 2026-12-22 §11). Format 1 GroupId taşımaz.</para></summary>
+    private bool Merge(WpfCustomerProjection target, SyncItem item, bool viaCopy, bool ignoreGroup = false)
+        => item.Format >= 2
+        ? CustomerFieldMerge.Apply(
+            target, ignoreGroup ? FieldsOf(item).Without(CustomerFieldUnits.GroupId) : FieldsOf(item))
         : viaCopy
             ? CustomerFieldMerge.Apply(target, new CustomerSyncFields
                 { FullName = item.FullName, Phone = item.Phone, Address = item.Address })
