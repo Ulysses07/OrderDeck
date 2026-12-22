@@ -4,9 +4,11 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace OrderDeck.LicenseServer.Tests.Controllers;
@@ -181,6 +183,47 @@ public sealed class IntakeFormControllerTests : IClassFixture<ApiFactory>
         rows2[0].username.Should().Be("uname");
     }
 
+    /// <summary>Akışın ad alanları yazım düzeltmesinden geçer (spec 2026-12-22 §9 #6) ama yalnız düzeltme kaydının
+    /// listesindeki gönderimde değişir: listede olmayan gönderimin altı ad alanı kayıtlı hâliyle, kendi yerinde gelir.
+    /// Kapatma anahtarı kapalıdır; akışın yeniden yazımı ondan bağımsızdır.</summary>
+    [Fact]
+    public async Task Get_form_submissions_listede_olmayan_gonderimin_ad_alanlari_aynen_gelir()
+    {
+        _factory.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
+            .Should().BeFalse("akışın yeniden yazımı kapatma anahtarından bağımsızdır; test anahtar kapalıyken koşar");
+        var (client, customerId) = await CreateAuthedClientAsync();
+        await client.PutAsJsonAsync("/api/v1/me/intake-form",
+            new { slug = $"s-{Guid.NewGuid():N}"[..10], whatsAppPhone = TestPhone.NewE164() });
+        var suffix = Guid.NewGuid().ToString("N");
+        var submission = new IntakeFormSubmission
+        {
+            Id = Guid.NewGuid(),
+            Username = $"@yt{suffix}",
+            YouTubeUsername = $"@yt{suffix}",
+            YouTubeChannelId = "UC" + suffix[..22],
+            InstagramUsername = $"ig{suffix}",
+            FacebookUsername = $"fb{suffix}",
+            TikTokUsername = $"tt{suffix}",
+            FullName = $"ad-{suffix}",
+            Address = "-",
+            SubmittedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+        };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            submission.IntakeFormConfigId = (await db.IntakeFormConfigs.FirstAsync(c => c.CustomerId == customerId)).Id;
+            db.IntakeFormSubmissions.Add(submission);
+            await db.SaveChangesAsync();
+        }
+
+        var rows = await (await client.GetAsync("/api/v1/me/form-submissions")).Content
+            .ReadFromJsonAsync<List<SubmissionNamesBody>>();
+
+        rows.Should().ContainSingle().Which.Should().Be(new SubmissionNamesBody(
+            submission.Id, submission.Username, submission.YouTubeUsername, submission.InstagramUsername,
+            submission.FacebookUsername, submission.TikTokUsername, submission.YouTubeChannelId));
+    }
+
     [Fact]
     public async Task Put_InstagramDmBotEnabled_true_then_Get_returns_true_and_persists_in_db()
     {
@@ -304,4 +347,7 @@ public sealed class IntakeFormControllerTests : IClassFixture<ApiFactory>
     private sealed record LoginBody(string Token, DateTimeOffset ExpiresAt);
     private sealed record IntakeFormBody(string slug, string whatsAppPhone, string? customTitle, bool isActive, string formUrl, bool instagramDmBotEnabled);
     private sealed record SubmissionBody(Guid id, string username, string fullName, string address, DateTimeOffset submittedAt);
+    private sealed record SubmissionNamesBody(
+        Guid id, string username, string? youTubeUsername, string? instagramUsername, string? facebookUsername,
+        string? tikTokUsername, string? youTubeChannelId);
 }

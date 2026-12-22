@@ -13,12 +13,16 @@ public sealed class IntakeFormService
     private readonly LicenseDbContext _db;
     private readonly Iys.IysConsentCollector _iys;
     private readonly Privacy.TcknProtector _tckn;
+    private readonly CustomerSync.UsernameFix.UsernameFixForms _usernameFixForms;
 
-    public IntakeFormService(LicenseDbContext db, Iys.IysConsentCollector iys, Privacy.TcknProtector tckn)
+    public IntakeFormService(
+        LicenseDbContext db, Iys.IysConsentCollector iys, Privacy.TcknProtector tckn,
+        CustomerSync.UsernameFix.UsernameFixForms usernameFixForms)
     {
         _db = db;
         _iys = iys;
         _tckn = tckn;
+        _usernameFixForms = usernameFixForms;
     }
 
     public sealed class SlugAlreadyTakenException : Exception
@@ -203,6 +207,10 @@ public sealed class IntakeFormService
         };
         _db.IntakeFormSubmissions.Add(sub);
 
+        // Formun yapılandırması her gönderimde okunur: kiracı (CustomerId) hem
+        // İYS kolunun hem takma ad adımının girdisi.
+        var config = await _db.IntakeFormConfigs.FirstOrDefaultAsync(c => c.Id == configId, ct);
+
         // İYS onay boru hattı — aynı transaction. Onay yazılıp İYS kaydı
         // yazılmazsa o onay üç iş günü içinde bildirilemez ve hukuken geçersiz
         // olur. İşaretsiz kutu için ÇAĞIRMIYORUZ: 6563'e göre sessizlik ret
@@ -213,9 +221,8 @@ public sealed class IntakeFormService
             // eşlemeyi panel tarafındaki mevcut çözümleyici yapıyor; müşterinin
             // aktif lisansı yoksa marka da yoktur ve collector "no-brand"
             // olayı yazıp satır açmaz — bu yol bilinçli olarak fail-closed.
-            var config = await _db.IntakeFormConfigs
-                .FirstOrDefaultAsync(c => c.Id == configId, ct)
-                ?? throw new InvalidOperationException($"Intake form config {configId} bulunamadı");
+            if (config is null)
+                throw new InvalidOperationException($"Intake form config {configId} bulunamadı");
 
             var licenseId = await Controllers.Panel.PanelLicenseScope.ResolveAsync(
                 _db, config.CustomerId, ct);
@@ -225,6 +232,14 @@ public sealed class IntakeFormService
                 sourceTable: "IntakeFormSubmission", sourceId: sub.Id,
                 ip: ipAddress, userAgent: userAgent, ct: ct);
         }
+
+        // Yazım düzeltmesinin takma adı (spec 2026-12-22 §9 #7) — aynı kayıt.
+        // Eski yazımla gelen gönderim telefonu R'ninkine eşitse düzeltme
+        // kaydının listesine girer (akış onu R'nin adıyla verir), dolu ve
+        // farklıysa takma ada çakışma işareti düşer. Yapılandırma yoksa adım
+        // atlanır.
+        if (config is not null)
+            await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
 
         await _db.SaveChangesAsync(ct);
         return sub;
