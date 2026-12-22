@@ -27,7 +27,9 @@ public sealed class UsernameFixOpenRequests(
     /// <summary>
     /// Satırın kendi açık isteği var mı (<c>open-payment-request</c>): kişinin açık kayıtları satırın kendi kayıtlarıyla (üyesi satır
     /// ya da kopyalarından biri; <see cref="PaymentExpectationReader.MemberRecordIdsAsync"/>) kesişiyor. Kayıt sahibini daima üye
-    /// olarak taşır: ayrı sahip sorgusu gerekmez. Aynı grubun başka bir üyesine yazılmış istek satırın değildir.
+    /// olarak taşır: ayrı sahip sorgusu gerekmez. Aynı grubun başka bir üyesine yazılmış istek satırın değildir. Önce satırın kendi
+    /// kayıtlarına bakılır (hafif sorgular; yazım hatalı satırların çoğunun isteği yoktur), kişinin tam okuması yalnız kayıt varsa
+    /// yapılır; kesişim sıradan bağımsızdır.
     /// </summary>
     /// <param name="licenseId">Lisans.</param>
     /// <param name="rowId">Satır (asıl kayıt; kopya değil).</param>
@@ -35,9 +37,9 @@ public sealed class UsernameFixOpenRequests(
     /// <param name="ct">İptal.</param>
     public async Task<bool> RowHasOpenAsync(Guid licenseId, Guid rowId, DateTimeOffset now, CancellationToken ct)
     {
-        var open = (await expectations.ReadAsync(licenseId, rowId, 0m, now, ct)).OpenRecordIds;
-        if (open.Count == 0) return false;
         var own = await PaymentExpectationReader.MemberRecordIdsAsync(db, people, licenseId, [rowId], ct);
+        if (own.Count == 0) return false;
+        var open = (await expectations.ReadAsync(licenseId, rowId, 0m, now, ct)).OpenRecordIds;
         return own.Any(open.Contains);
     }
 }

@@ -48,8 +48,10 @@ public sealed partial class ShortageTrackerTests
     /// <summary>
     /// Yazım düzeltmeden sonra geri alma (yazım hatası düzeltme spec'i 2026-12-22 §6 okuyucu listesi; plan Görev 3): 500 + 80 T'ye
     /// istendi, iki ödemeyle kapandı. T R'ye birleşir (referanslar taşınır, T kopya olur); istek kaydı ve adımın müşteri anahtarı T'nin
-    /// Id'siyle kalır. İkinci onayın geri alınması kalanı 80'e büyütür: kaydın kişisi üyeden (T) R'ye çözülür ve ilk adım
-    /// <c>BoundNeedsDecision(Shortage)</c> ile yeniden sorulur, jeton + 1.
+    /// Id'siyle kalır. İkinci onayın geri alınması kalanı 80'e büyütür ve ilk adım <c>BoundNeedsDecision(Shortage)</c> ile yeniden
+    /// sorulur, jeton + 1. Bu veride R'nin kendi kaydı yoktur ve etkin tutar kişiden bağımsızdır (Karar 8d): izleyici kaydın üyesini
+    /// (T) R'ye çözmeseydi de (T'den okuma yalnız T'nin kaydını bulur) aynı sonuç çıkardı. Çözümü ayırt eden kardeşi
+    /// <see cref="Birlesmis_T_nin_istegi_geri_almada_R_nin_ayni_kapsamdaki_odemesi_sayilir_sorulmaz"/>.
     /// </summary>
     [Fact]
     public async Task Birlesmis_T_nin_istegi_geri_almada_R_nin_kisisinden_yeniden_sorulur()
@@ -71,7 +73,41 @@ public sealed partial class ShortageTrackerTests
         (reopened.State, reopened.Reason, reopened.Version).Should().Be(
             (PaymentShipmentStepState.BoundNeedsDecision, (PaymentShipmentStepReason?)PaymentShipmentStepReason.Shortage,
                 bound.Version + 1),
-            "geri alma kaydın kişisini R'den okur ve T'nin ilk adımını yeniden sorar");
+            "birleşmeden sonra da geri alma T'nin ilk adımını Shortage ile yeniden sorar");
+    }
+
+    /// <summary>
+    /// Geri almanın kalanı R'nin kişisinden okunur (yazım hatası düzeltme spec'i 2026-12-22 §6 okuyucu listesi; plan Görev 3): izleyici
+    /// geri alınan tahsislerin kayıtlarının üyesini (T) asıl kayda (R) çözer, kişiyi ondan okur. Kardeşinin verisi; ek olarak
+    /// birleşmeden sonra R'ye aynı yayında daha yeni bir istek (aynı beş sipariş + 80, üyesi R) yazılmış, ona banka kaynaklı olmayan
+    /// ayrı bir 80 tahsis edilmiştir. İkinci onayın geri alınmasından sonra R'nin kişi×kapsamı 500 + 80 ile ödenmiş kalır: kalan 0,
+    /// ilk adım <c>Bound</c>, jeton değişmez. Kişi T'den okunsaydı (kopya: yalnız T'nin kaydı, R'nin ödemesi görünmez) kalan 80 olur,
+    /// adım yanlışlıkla yeniden sorulurdu.
+    /// </summary>
+    [Fact]
+    public async Task Birlesmis_T_nin_istegi_geri_almada_R_nin_ayni_kapsamdaki_odemesi_sayilir_sorulmaz()
+    {
+        var kit = await BankKitAsync(_factory);
+        var session = await kit.SeedSessionAsync(Kit.Phase.Released);
+        var paid = await PaidInTwoAsync(_factory, kit, session);
+        var real = await CustomerAsync(kit);
+        await MergeIntoAsync(kit, paid.Customer, real);
+        var again = await RunnerSeed.RequestAsync(kit, Hex(real), session, paid.Orders, 80m, DateTimeOffset.UtcNow.AddHours(-1));
+        await RunnerSeed.AllocateAsync(kit, await RunnerSeed.PaymentAsync(kit, 80m), again, 80m,
+            DateTimeOffset.UtcNow.AddMinutes(-30));
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(real), again)).Should().Be(-80m,
+            "ön koşul: R'nin kişi×kapsamı T'nin kaydının iki ödemesini ve R'nin ödemesini sayar (580 − 660)");
+        var bound = await RunnerSeed.LoadStepAsync(kit, paid.FirstStep);
+        bound.State.Should().Be(PaymentShipmentStepState.Bound, "ön koşul");
+
+        await RevertAsync(_factory, kit, paid.Second.TxId);
+
+        (await RunnerSeed.RemainingAsync(_factory, kit, Hex(real), again)).Should().Be(0m, "580 − (500 + 80)");
+        var kept = await RunnerSeed.LoadStepAsync(kit, paid.FirstStep);
+        (kept.State, kept.Reason, kept.Version).Should().Be(
+            (PaymentShipmentStepState.Bound, (PaymentShipmentStepReason?)null, bound.Version),
+            "kalan R'nin kişisinden okunur: kapsam R'nin ödemesiyle kapalı, adım sorulmaz");
+        (await ChangesAsync(kit, paid.FirstStep)).Should().NotContain(c => c.Cause == Reopened);
     }
 
     /// <summary>Yazım düzeltmenin birleştirmesi gibi: <paramref name="wrong"/>'un referansları <paramref name="real"/>'a taşınır
