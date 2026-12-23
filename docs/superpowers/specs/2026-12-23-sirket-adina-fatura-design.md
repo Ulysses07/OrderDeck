@@ -1,6 +1,6 @@
 # Şirket adına fatura: kayıt formunda ticari fatura bölümü (tasarım)
 
-Tarih: 2026-12-23. Durum: taslak, sahip onayı bekliyor.
+Tarih: 2026-12-23. Durum: sahip kararları alındı (K1–K4), onay bekliyor.
 
 ## 1. Amaç ve neden
 
@@ -23,7 +23,8 @@ Ekrandaki ad "Şirket adına fatura"dır. "Ticari fatura" ifadesi bilerek kullan
 
 - K1: Kayıt formuna ayrı bir şirket faturası bölümü eklenir.
 - K2: Bölümde "Fatura adresi kargo adresiyle aynı" kutusu olur; işareti kaldırılırsa ayrı il, ilçe ve adres sorulur.
-- K3: Bölüm sade tutulur ("vergi numarası ve unvan yetmiyor mu?"): işletme türü ve işletme sahibinin adı ayrıca sorulmaz. Vergi dairesi kanun gereği üçüncü alan olarak kalır (Claude'un önerisi).
+- K3: Bölüm sade tutulur ("vergi numarası ve unvan yetmiyor mu?"): işletme türü ve işletme sahibinin adı ayrıca sorulmaz. Vergi dairesi kanun gereği üçüncü alan olarak kalır (Claude'un önerisi). Karşılaştırma: Trendyol'un kurumsal faturası da firma adı, VKN, vergi dairesi ve bir adres kaydı ister (ek olarak "e-fatura mükellefiyim" kutusu; burada sorulmaz, bölüm 12).
+- K4: Gizlilik metni cümleleri bugünkü canlı metne eklenir; aynı cümleler avukat onayı bekleyen yeni metin taslağına (PR #549) da konur. Özellik avukatı beklemez.
 
 ## 4. Hedefler, hedef dışı, ters hedefler
 
@@ -120,7 +121,7 @@ Kurallar:
 - Aydınlatma paragrafı ve gizlilik politikasının iki kopyası (`_GizlilikPolitikasi.cshtml` ve `web/app/(tr)/gizlilik-politikasi/page.tsx`; İngilizce sayfanın tarih eşliği) yeni veri kategorisini, amacı (faturanın düzenlenmesi ve alıcıya iletilmesi), hukuki sebebi (kanuni yükümlülük: VUK fatura hükümleri) ve aktarılanları (yayıncının e-fatura entegratörü, GİB) yazar. `KvkkNotice.TextVersion` artar.
 - Onay kutusu eklenmez: hukuki sebep açık rıza değildir, aydınlatmada yalnız "okudum" beyanı alınır (bugünkü kutu yeter).
 - Metin değişikliği yayına çıktığında açık sekmeler yeniden onay ister; bu yüzden yayın penceresi dışında çıkar. Politika metni yayından önce sahibe gösterilir.
-- Avukat onayı bekleyen yeni metin taslağı (PR #549, birleştirilmeyecek) aynı dosyaları ve sürümü baştan yazıyor. Cümlelerin hangi metne ekleneceği sahibin kararıdır (açık).
+- Avukat onayı bekleyen yeni metin taslağı (PR #549, birleştirilmeyecek) aynı dosyaları ve sürümü baştan yazıyor. Karar K4: cümleler bugünkü canlı metne eklenir (yeni `TextVersion`), aynı cümleler #549'un dalına da eklenir (o dal birleştirilmez, yalnız güncellenir). Canlı metnin bilinen bir eksiği (havale ödemesi pilotunun veri işlemesi) aynı metin güncellemesinde kapatılabilir; metin sahibe gösterilirken birlikte sorulur.
 
 ## 11. Açılış sırası
 
