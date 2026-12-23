@@ -495,7 +495,9 @@ else
 
             <input type="text" name="website" tabindex="-1" autocomplete="off" class="hidden-hp" />
 
-            <div class="err" id="formErr"></div>
+            @* Sunucunun forma ait iletisi (alan hatası değil; ör. kayıt şu an alınamadı) burada çizilir; istemci doğrulaması
+               aynı satıra yazar ve geçerli gönderimde temizler. *@
+            <div class="err" id="formErr">@Model.FormError</div>
             <button type="submit" class="btn">Tamamla ve WhatsApp'tan Gönder</button>
         </form>
 

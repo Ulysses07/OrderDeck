@@ -18,15 +18,18 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// Düzeltmeyle yarışan geç yazım gerçek SQL Server'da (spec 2026-12-22 §10 "Geç yazım süpürmesi", §18; plan Görev 8): panelin
 /// Bakiye Ekle'si (<c>manual-adjustment</c>, uygulama kilidi almaz) T'yi asıl kayıt diye çözmüşken düzeltme commit eder.
 /// <list type="bullet">
-///   <item>T'nin bakiye satırı varsa Bakiye Ekle'nin kaydı jetona çarpar; yeniden deneme asıl kaydı yeniden çözer, delta R'ye
-///   düşer.</item>
+///   <item>Düzeltme bakiye okumasından önce commit ettiyse okumadan sonraki yeniden çözme onu görür, delta R'ye düşer.</item>
+///   <item>Sonra commit ettiyse ve T'nin bakiye satırı varsa Bakiye Ekle'nin kaydı jetona çarpar; yeniden deneme asıl kaydı
+///   yeniden çözer, delta R'ye düşer.</item>
 ///   <item>Yoksa ekleme jetonla korunmaz, çakışmaz: para kopyada kalır, süpürme taşır. Kayıt düzeltmenin taşımasından sonra
 ///   ama commit'inden önce geldiyse commit'ten hemen sonraki süpürme, commit'ten sonra geldiyse beş dakika sonrasına
 ///   zamanlanan süpürme (Hangfire'ın koşusu; testte iş doğrudan çağrılır).</item>
 /// </list>
-/// Rakip istek, düzeltmenin ya da Bakiye Ekle'nin bir kaydının hemen önünde, ayrı istekte koşar (<see cref="RaceSaveHook"/>).
-/// Kapatma anahtarı açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler
-/// üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// Süpürme taşıdığı Shopper bağını asıl kaydın güncel telefonuna karşı yeniden kanıtlar; hedefi commit'ten önce asıl kayıt
+/// değilse iş atar ve hiçbir şey yazmaz. Rakip istek, düzeltmenin, Bakiye Ekle'nin ya da süpürmenin bir kaydının ya da
+/// okumasının hemen önünde, ayrı istekte koşar (<see cref="RaceSaveHook"/>, <see cref="ReadQueryHook"/>). Kapatma anahtarı
+/// açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar
+/// <see cref="TestPhone"/>'dan.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -52,21 +55,24 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _factory.Hook.Disarm();
+        _factory.Queries.Disarm();
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
     }
 
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız
-    /// kurulunca tetiklenir.</summary>
+    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancaları (kayıt: <see cref="RaceSaveHook"/>,
+    /// okuma: <see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
     private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public RaceSaveHook Hook { get; } = new();
 
+        public ReadQueryHook Queries { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig =>
             new Dictionary<string, string?> { [EnabledKey] = "true" };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>
@@ -176,6 +182,113 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         (await AdjustmentsAsync()).Should().Equal([(real.Id, 20m)], "hareket de R'ye taşındı");
     }
 
+    /// <summary>
+    /// Düzeltme Bakiye Ekle'nin çözümü ile bakiye okuması arasında commit eder (okuma kancası, bakiye satırının okumasının
+    /// hemen önü). Okunan satır T'nin 0'lanmış ve damgası ilerlemiş satırıdır ya da T'nin hiç satırı yoktur: kayıt jetona
+    /// çarpmaz, jeton yeniden denemesi olmaz. Okumadan sonraki yeniden çözme T'nin asıl kaydını R bulur; izleyici temizlenir,
+    /// hareket de delta da R'ye yazılır. T'ye bakiye satırı açılmaz, para kopyada kalmaz, süpürme beklenmez.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Bakiye_okumasindan_once_commit_eden_duzeltmede_Bakiye_Ekle_R_ye_yazilir(bool wrongHasRow)
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        if (wrongHasRow) await kit.BalanceAsync(wrong, 30m);
+        await kit.BalanceAsync(real, 50m);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var fixedWith = NotSent;
+        _factory.Queries.Arm(
+            when: sql => sql.Contains("FROM [CustomerBalances]", StringComparison.Ordinal),
+            before: async () => fixedWith = await ReadAsync(kit.PostFixAsync(wrong.Id, body)));
+
+        await ExpectOkAsync(AdjustAsync(wrong, 20m));
+
+        fixedWith.Status.Should().Be(HttpStatusCode.OK, fixedWith.Body);
+        _factory.Hook.ConcurrencyFailures.Should().Be(0, "okunan satır birleşmenin damgasını taşır: jeton çakışmaz");
+        (await BalancesAsync(wrong, real)).Should().Be((0m, wrongHasRow ? 100m : 70m),
+            "yeniden çözme: delta R'ye, R = (T) + R + ekleme");
+        (await AdjustmentsAsync()).Should().Equal([(real.Id, 20m)], "hareket de R'ye yazılır");
+        (await HasBalanceRowAsync(wrong)).Should().Be(wrongHasRow, "kopyaya bakiye satırı açılmaz");
+    }
+
+    /// <summary>
+    /// Süpürmenin kestiği bağın arada gelen dekontu (spec §12; kesmenin okuma→kayıt penceresi): düzeltmeden sonra R'nin
+    /// telefonu değişti; eski telefonla doğrulanmış Shopper T'ye bağlandı ve bir dekont gönderdi. Süpürme bağı R'nin güncel
+    /// telefonuna karşı kanıtlayamaz, beklemeye alır. Kaydından hemen önce (kanca) aynı Shopper T'ye yeni bir dekont commit
+    /// eder. İzlenen boşaltma önceki dekontu, kayıttan sonraki küme UPDATE'i (aynı işlemde) arada geleni müşterisiz bırakır.
+    /// </summary>
+    [Fact]
+    public async Task Supurmenin_kestigi_baga_arada_gelen_dekont_da_bosalir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var oldPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, oldPhone);
+        var real = await kit.RowAsync(realName);
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        await kit.UpdateAsync(real, r => r.Phone = NewPhone(oldPhone));
+        var shopper = await kit.ShopperAsync(oldPhone);
+        var link = await kit.LinkAsync(shopper, wrong.Platform, wrong.Username, wrong.Id);
+        var earlier = await kit.ShopperPaymentAsync(shopper, wrong.Id);
+        Guid? arrived = null;
+        _factory.Hook.Once(async () => arrived = await kit.ShopperPaymentAsync(shopper, wrong.Id));
+
+        await SweepAsync(wrong);
+
+        arrived.Should().NotBeNull("kanca süpürmenin kaydından hemen önce dekontu gönderdi");
+        (await kit.LinkTargetsAsync(link)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [link] = null }, "bağ R'nin güncel telefonunu kanıtlamıyor");
+        (await kit.PaymentCustomersAsync(earlier, arrived!.Value)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [earlier] = null, [arrived.Value] = null },
+            "önceki dekontu izlenen boşaltma, arada geleni kayıttan sonraki küme UPDATE'i boşaltır");
+    }
+
+    /// <summary>
+    /// Süpürmenin hedefi commit'ten önce yeniden çözülür (spec §10; Review Focus 5): T'nin güncel asıl kaydı R çözüldükten
+    /// sonra, süpürmenin kaydından hemen önce (kanca) R başka bir kayda (S) birleşir. Süpürme yazdıktan sonra hedefinin artık
+    /// kopya olduğunu görür ve atar: işlem geri alınır, geç yazımlar T'de kalır, kopya olan R'ye hiçbir şey yazılmaz.
+    /// Hangfire'ın yeniden denemesi gibi ikinci koşu taze çözümle onları S'ye taşır.
+    /// </summary>
+    [Fact]
+    public async Task Supurmenin_hedefi_arada_birlesirse_is_atar_hicbir_sey_yazmaz()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var survivor = await kit.RowAsync();
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        var late = await kit.OrderAsync(wrong);
+        await kit.BalanceAsync(wrong, 20m);
+        var mergedBeforeSave = false;
+        _factory.Hook.Once(async () =>
+        {
+            await kit.UpdateAsync(real, r =>
+            {
+                r.ScrubPersonal();
+                r.MergedIntoId = survivor.Id;
+            });
+            mergedBeforeSave = true;
+        });
+
+        var first = () => SweepAsync(wrong);
+        await first.Should().ThrowAsync<InvalidOperationException>("hedef commit'ten önce kopya oldu");
+
+        mergedBeforeSave.Should().BeTrue("kanca R'yi süpürmenin kaydından hemen önce birleştirdi");
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(wrong), "işlem geri alındı: geç sipariş T'de");
+        (await BalancesAsync(wrong, real)).Should().Be((20m, 0m), "kopya olan R'ye bakiye yazılmadı");
+        (await HasBalanceRowAsync(real)).Should().BeFalse("R'ye bakiye satırı açılmadı");
+
+        await SweepAsync(wrong);
+
+        (await kit.Sales.OrderAsync(late.Id)).CustomerId.Should().Be(Hex(survivor), "yeniden deneme güncel asıl kayda taşır");
+        (await BalancesAsync(wrong, survivor)).Should().Be((0m, 20m));
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>Panelin Bakiye Ekle'si (<c>manual-adjustment</c>, artı tutar), kiracının istemcisiyle; açıklama üretilir.</summary>
@@ -207,6 +320,11 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
                 .ToDictionaryAsync(b => b.WpfCustomerId, b => b.Balance);
             return (balances.GetValueOrDefault(wrong.Id), balances.GetValueOrDefault(real.Id));
         });
+
+    /// <summary>Satırın bakiye satırı var mı (tutarından bağımsız).</summary>
+    private Task<bool> HasBalanceRowAsync(WpfCustomerProjection row) =>
+        _kit.Sales.ReadDbAsync(db => db.CustomerBalances.AsNoTracking()
+            .AnyAsync(b => b.LicenseId == _kit.LicenseId && b.WpfCustomerId == row.Id));
 
     /// <summary>Lisansın Bakiye Ekle hareketleri: müşterisi ve tutarı.</summary>
     private async Task<List<(Guid Customer, decimal Amount)>> AdjustmentsAsync() =>

@@ -1,9 +1,12 @@
 using System.Net;
+using System.Reflection;
 using FluentAssertions;
 using Hangfire;
 using Hangfire.Storage.Monitoring;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -15,11 +18,13 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// <summary>
 /// Yazım düzeltmenin geç yazım süpürmesi (<see cref="UsernameFixSweepJob"/>; spec 2026-12-22 §10 "Geç yazım süpürmesi", plan
 /// Görev 8), InMemory. Düzeltmeden sonra T'ye düşmüş referanslar (sipariş, kargo dosyası, bakiye ve hareketi, ödeme) T'nin
-/// güncel asıl kaydına taşınır, R sonradan başka bir kayda birleştiyse onunkine. Süpürme tekrarlanabilir; kopya olmayan Id'ye
-/// hiçbir şey yazmaz. Başarılı düzeltme süpürmeyi beş dakika sonrasına bir kez zamanlar. Geç yazımlar düzeltmenin
-/// commit'inden sonra doğrudan veritabanına yazılır: kilit almayan bir yazıcının T'yi commit'ten önce çözüp sonra yazması
-/// gibi. Bakiye Ekle'nin düzeltmeyle yarışının kendisi gerçek SQL'de (<see cref="UsernameFixLateWritesRelationalTests"/>).
-/// Kapatma anahtarı açıktır. Kişisel veri yoktur: adlar kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// güncel asıl kaydına taşınır, R sonradan başka bir kayda birleştiyse onunkine. Taşınan Shopper bağı asıl kaydın güncel
+/// telefonuna karşı yeniden kanıtlanır (spec §12). Süpürme tekrarlanabilir; kopya olmayan Id'ye hiçbir şey yazmaz. Başarılı
+/// düzeltme süpürmeyi beş dakika sonrasına bir kez, hemen süpürmeden önce zamanlar; zamanlanmış iş üç kez yeniden denenir.
+/// Geç yazımlar düzeltmenin commit'inden sonra doğrudan veritabanına yazılır: kilit almayan bir yazıcının T'yi commit'ten
+/// önce çözüp sonra yazması gibi. Bakiye Ekle'nin düzeltmeyle yarışının kendisi gerçek SQL'de
+/// (<see cref="UsernameFixLateWritesRelationalTests"/>). Kapatma anahtarı açıktır. Kişisel veri yoktur: adlar kimliklerden
+/// üretilir, telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
 public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJobTests.EnabledFactory>
 {
@@ -28,13 +33,31 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
 
     private readonly EnabledFactory _factory;
 
-    public UsernameFixSweepJobTests(EnabledFactory factory) => _factory = factory;
+    public UsernameFixSweepJobTests(EnabledFactory factory)
+    {
+        _factory = factory;
+        // Fabrika sınıfın testlerince paylaşılır: önceki testten kurulu kalmış kanca bu testi etkilemesin.
+        _factory.Hook.Disarm();
+    }
 
-    /// <summary>Kapatma anahtarı açık <see cref="ApiFactory"/>.</summary>
+    /// <summary>Kapatma anahtarı açık <see cref="ApiFactory"/>; kayıt kancası (<see cref="RaceSaveHook"/>) yalnız kurulunca
+    /// tetiklenir, günlük satırları toplanır (<see cref="LogRecorderProvider"/>).</summary>
     public sealed class EnabledFactory : ApiFactory
     {
+        public RaceSaveHook Hook { get; } = new();
+
+        public LogRecorderProvider Log { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig =>
             new Dictionary<string, string?> { [EnabledKey] = "true" };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureLogging(l => l.AddProvider(Log));
+        }
     }
 
     /// <summary>
@@ -140,6 +163,112 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
         scheduled[0].EnqueueAt.Should().BeBefore(DateTime.UtcNow + UsernameFixSweepJob.Delay + TimeSpan.FromMinutes(1));
     }
 
+    /// <summary>
+    /// Süpürmenin taşıdığı Shopper bağı asıl kaydın güncel telefonuna karşı yeniden kanıtlanır (spec §12, B11; düzeltmenin
+    /// kuralı): düzeltmeden sonra R'nin telefonu itişle değişti, kilit almayan bağlama yolları T'ye iki bağ yazdı. R'nin yeni
+    /// telefonunu doğrulamış Shopper'ın bağı ve dekontu R'ye geçer. Eski telefonla (T'nin ve R'nin düzeltmedeki telefonu)
+    /// doğrulamış Shopper'ın bağı beklemeye düşer, müşterisini o bağdan almış dekontu müşterisiz kalır.
+    /// </summary>
+    [Fact]
+    public async Task Tasinan_bag_asil_kaydin_guncel_telefonuna_karsi_yeniden_kanitlanir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var oldPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, oldPhone);
+        var real = await kit.RowAsync(realName);
+        await FixAsync(kit, wrong, real);
+        (await kit.ReloadAsync(real)).Phone.Should().Be(oldPhone, "ön koşul: R'nin telefonu düzeltmede T'den geldi");
+        var newPhone = NewPhone(oldPhone);
+        await kit.UpdateAsync(real, r => r.Phone = newPhone);
+        var proving = await kit.ShopperAsync(newPhone);
+        var stale = await kit.ShopperAsync(oldPhone);
+        var provingLink = await kit.LinkAsync(proving, wrong.Platform, wrong.Username, wrong.Id);
+        var staleLink = await kit.LinkAsync(stale, wrong.Platform, wrong.Username, wrong.Id);
+        var provingReceipt = await kit.ShopperPaymentAsync(proving, wrong.Id);
+        var staleReceipt = await kit.ShopperPaymentAsync(stale, wrong.Id);
+
+        await SweepAsync(kit, wrong.Id);
+
+        (await kit.LinkTargetsAsync(provingLink, staleLink)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [provingLink] = real.Id, [staleLink] = null },
+            "R'nin güncel telefonunu kanıtlayan bağ R'ye geçer, kanıtlamayan beklemeye düşer");
+        (await kit.PaymentCustomersAsync(provingReceipt, staleReceipt)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [provingReceipt] = real.Id, [staleReceipt] = null },
+            "müşterisini kesilen bağdan almış dekont müşterisiz kalır");
+    }
+
+    /// <summary>
+    /// Önce zamanlama, sonra hemen süpürme: hemen süpürme kaydını yaparken gecikmeli iş zaten kuyruktadır, süreç o sırada
+    /// ölse de commit edilmiş düzeltmenin kalıcı yedeği kalır. Hemen süpürme kanca K2'nin T'ye yazdığı geç siparişi taşır:
+    /// kancanın onu tanıdığı kayıt odur.
+    /// </summary>
+    [Fact]
+    public async Task Is_hemen_supurmeden_once_kuyruga_alinir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        int? scheduledAtSweep = null;
+        var late = OnImmediateSweepSave(kit, wrong, () =>
+        {
+            scheduledAtSweep = SweepSchedules(wrong.Id).Count;
+            return Task.CompletedTask;
+        });
+
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, body));
+
+        late.Id.Should().NotBeNull("kanca düzeltmenin T'yi yazan kaydında geç siparişi yazdı");
+        scheduledAtSweep.Should().Be(1, "gecikmeli iş hemen süpürmenin kaydından önce kuyruğa alındı");
+        (await kit.Sales.OrderAsync(late.Id!.Value)).CustomerId.Should().Be(Hex(real), "hemen süpürme geç siparişi taşıdı");
+    }
+
+    /// <summary>
+    /// Hemen süpürme iptal edilirse (<see cref="OperationCanceledException"/>) bu ayrı ve düşük seviyeli (Information) bir
+    /// günlük satırıdır, uyarı değildir: düzeltme commit edilmiştir, zamanlanmış iş taşımayı tekrarlar. Yanıt 200 kalır, iş
+    /// kuyruktadır; geç sipariş T'de kalır.
+    /// </summary>
+    [Fact]
+    public async Task Hemen_supurmenin_iptali_uyari_degil_dusuk_seviyeli_gunluktur()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var cancelled = false;
+        var late = OnImmediateSweepSave(kit, wrong, () =>
+        {
+            cancelled = true;
+            return Task.FromException(new OperationCanceledException());
+        });
+
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, body));
+
+        cancelled.Should().BeTrue("kanca hemen süpürmenin kaydını iptal etti");
+        SweepSchedules(wrong.Id).Should().ContainSingle("iptal zamanlanmış işi etkilemez");
+        (await kit.Sales.OrderAsync(late.Id!.Value)).CustomerId.Should().Be(Hex(wrong), "iptal edilen süpürme yazmadı");
+        var entries = ServiceEntriesOf(wrong.Id);
+        entries.Where(e => e.Level >= LogLevel.Warning).Should().BeEmpty("iptal uyarı değildir");
+        entries.Should().ContainSingle(e => e.Level == LogLevel.Information && e.Message.Contains("iptal edildi"),
+            "iptalin kendi satırı");
+    }
+
+    /// <summary>
+    /// Zamanlanmış süpürmenin tekrar sayısı açıkça yazılıdır (spec §20; <c>BankJobsDiTests</c> deseni): iş üç kez yeniden
+    /// denenir, sonra başarısız olur. Hangfire'ın küresel varsayılanı (10 deneme, saatlere yayılan) devreye girmez.
+    /// </summary>
+    [Fact]
+    public void Zamanlanmis_supurme_uc_kez_yeniden_denenir_sonra_basarisiz_olur()
+    {
+        var retry = typeof(UsernameFixSweepJob).GetCustomAttribute<AutomaticRetryAttribute>();
+
+        retry.Should().NotBeNull("tekrar sayısı küresel varsayılana bırakılmaz");
+        (retry!.Attempts, retry.OnAttemptsExceeded).Should().Be((3, AttemptsExceededAction.Fail));
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>Lisansın referanslarının kaydedilmiş yerleri (<see cref="PlacesAsync"/>).</summary>
@@ -181,6 +310,60 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
         await scope.ServiceProvider.GetRequiredService<UsernameFixSweepJob>()
             .RunAsync(kit.LicenseId, wrongId, CancellationToken.None);
     }
+
+    /// <summary>Kancanın T'ye yazdığı geç siparişin Id'si (<see cref="OnImmediateSweepSave"/>); kanca tetiklenmediyse boş.</summary>
+    private sealed class LateOrder
+    {
+        public Guid? Id { get; set; }
+    }
+
+    /// <summary>
+    /// Düzeltmenin hemen süpürmesinin kaydına <paramref name="action"/>'ı kurar. Kanca K2: düzeltmenin T'yi yazan ikinci
+    /// kaydının hemen önünde T'ye geç bir sipariş yazılır (taşımanın okumasından sonra gelen yazım); o siparişi taşıyan kayıt
+    /// hemen süpürmenin kaydıdır, eylem onun önünde koşar.
+    /// </summary>
+    private LateOrder OnImmediateSweepSave(UsernameFixTestKit kit, WpfCustomerProjection wrong, Func<Task> action)
+    {
+        var late = new LateOrder();
+        OnSave(saving => Writes(saving, wrong.Id), async _ =>
+        {
+            var order = await kit.OrderAsync(wrong);
+            late.Id = order.Id;
+            OnSave(saving => Moves<Order>(saving, order.Id), _ => action());
+        });
+        return late;
+    }
+
+    /// <summary>Kancayı <paramref name="match"/>'i tutan ilk kayda kurar; araya giren öbür kayıtlar kancayı yeniden kurar ve
+    /// geçer.</summary>
+    private void OnSave(Func<DbContext, bool> match, Func<DbContext, Task> action)
+    {
+        Func<DbContext, Task>? arm = null;
+        arm = saving =>
+        {
+            if (match(saving)) return action(saving);
+            _factory.Hook.Once(arm!);
+            return Task.CompletedTask;
+        };
+        _factory.Hook.Once(arm);
+    }
+
+    /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
+    private static bool Writes(DbContext saving, Guid customerId) =>
+        saving.ChangeTracker.Entries<WpfCustomerProjection>()
+            .Any(e => e.State == EntityState.Modified && e.Entity.Id == customerId);
+
+    /// <summary>Kaydedilmekte olan bağlam bu siparişi ya da dosyayı taşıyor mu (müşterisi değişiyor).</summary>
+    private static bool Moves<TEntity>(DbContext saving, Guid id) where TEntity : class =>
+        saving.ChangeTracker.Entries<TEntity>()
+            .Any(e => e.State == EntityState.Modified && Equals(e.Property("Id").CurrentValue, id)
+                      && e.Property("CustomerId").IsModified);
+
+    /// <summary>Uygulama servisinin T'yi anan günlük satırları.</summary>
+    private List<LogEntry> ServiceEntriesOf(Guid wrongId) =>
+        _factory.Log.Entries
+            .Where(e => e.Category == typeof(UsernameFixService).FullName && e.Message.Contains(wrongId.ToString()))
+            .ToList();
 
     /// <summary>Lisansın sipariş, dosya, hareket ve ödemelerinin müşterileri; verilen satırların bakiyeleri.</summary>
     private static Task<Places> PlacesAsync(UsernameFixTestKit kit, params WpfCustomerProjection[] rows)

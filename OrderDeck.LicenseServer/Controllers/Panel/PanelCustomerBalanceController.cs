@@ -657,12 +657,20 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     /// cache ledger toplamından kopamaz hem de yetersiz-bakiye kuralı yarışta
     /// delinemez.
     ///
-    /// <para>Araya giren yazım satırın birleştirilmesi olabilir (yazım düzeltmesi spec 2026-12-22 §10 "Geç yazım
-    /// süpürmesi"): kopyanın bakiyesi asıl kayda eklenmiş, kendi satırı 0'lanmıştır. Deltayı aynı Id'ye yeniden uygulamak
-    /// parayı görünmeyen kopyada bırakırdı. Bu yüzden yeniden denemede izleyici temizlenir, asıl kayıt
-    /// <see cref="CustomerIdResolver"/> ile yeniden çözülür, hareket de delta da yeni asıl kaydın satırına yazılır (satırı
-    /// yoksa açılır). Satırın hiç bakiye satırı yokken ekleme jetonla korunmadığı için çakışma ve yeniden deneme olmaz; o
-    /// hâlde kopyaya düşen parayı düzeltmenin geç yazım süpürmesi taşır
+    /// <para>Çözümle kayıt arasında satır birleştirilebilir (yazım düzeltmesi spec 2026-12-22 §10 "Geç yazım süpürmesi"):
+    /// kopyanın bakiyesi asıl kayda eklenir, kendi satırı 0'lanır ve damgalanır. Deltayı kopyaya yazmak parayı görünmeyen
+    /// kopyada bırakırdı. İki kural kapatır:
+    /// <list type="bullet">
+    ///   <item>Bakiye satırı okunduktan sonra asıl kayıt <see cref="CustomerIdResolver"/> ile bir kez daha çözülür. Okumadan
+    ///   önce commit olmuş birleşme (RCSI'da okuma onu görür; okunan satır kopyanın 0'lanmış ve damgalanmış satırıdır, jetonu
+    ///   tutar, ya da kopyanın hiç satırı yoktur) burada yakalanır: izleyici temizlenir, deneme yeni asıl kayıtla baştan
+    ///   kurulur.</item>
+    ///   <item>Okumadan sonra commit olan birleşme kopyanın satırını damgalar (sıfır bakiyeyi de): kayıt jetona çarpar,
+    ///   yeniden denemede izleyici temizlenir, asıl kayıt yeniden çözülür, hareket de delta da yeni asıl kaydın satırına
+    ///   yazılır (satırı yoksa açılır).</item>
+    /// </list>
+    /// Kalan tek hâl: satırın hiç bakiye satırı yokken birleşme okumadan sonra commit eder. Ekleme jetonla korunmaz, çakışma
+    /// ve yeniden deneme olmaz; kopyaya düşen parayı düzeltmenin geç yazım süpürmesi taşır
     /// (<see cref="Services.CustomerSync.UsernameFix.UsernameFixSweepJob"/>).</para>
     /// </summary>
     /// <returns>false = işlem bakiyeyi sıfırın altına düşürürdü, hiçbir şey yazılmadı.</returns>
@@ -696,6 +704,16 @@ public sealed class PanelCustomerBalanceController : ControllerBase
 
             var existing = await _db.CustomerBalances
                 .FirstOrDefaultAsync(b => b.LicenseId == licenseId && b.WpfCustomerId == target, ct);
+            // Çözümle bu okuma arasında commit olmuş birleşme (özet): okunan satır kopyanın 0'lanmış satırıdır ya da yoktur, kayıt
+            // jetona çarpmazdı. Asıl kayıt okumadan sonra bir kez daha çözülür; değiştiyse deneme yeni asıl kayıtla baştan kurulur.
+            var current = await _customerIds.CanonicalOfAsync(licenseId, target, ct);
+            if (current != target)
+            {
+                _db.ChangeTracker.Clear();
+                target = current;
+                stamp = DateTimeOffset.UtcNow;
+                continue;
+            }
             if (existing is null)
             {
                 if (disallowNegative && amount < 0) return false;
