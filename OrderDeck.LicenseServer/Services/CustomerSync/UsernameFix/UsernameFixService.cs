@@ -1,5 +1,6 @@
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
@@ -130,11 +131,13 @@ public sealed class UsernameFixService(
     TcknProtector tckn,
     UsernameFixSweepJob sweep,
     IBackgroundJobClient jobs,
+    IOptionsMonitor<CustomerUsernameFixOptions> options,
     ILogger<UsernameFixService> logger)
 {
-    /// <summary>Müşteri kilitlerinin bütün küme için bekleme süresi (spec §10 adım 1, §20): kısa, dolarsa 409 <c>busy</c> ve
-    /// yeniden denemek güvenlidir. Takma ad anahtarı kilidi de bunu kullanır, düzeltmede ve Kaldır'da (alınışın işlemi
-    /// kısadır); kargo kilidi kendi sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır.</summary>
+    /// <summary>Müşteri kilitlerinin bütün küme için bekleme süresinin üretim varsayılanı (spec §10 adım 1, §20): kısa, dolarsa
+    /// 409 <c>busy</c> ve yeniden denemek güvenlidir. Takma ad anahtarı kilidi de bunu kullanır, düzeltmede ve Kaldır'da
+    /// (alınışın işlemi kısadır); kargo kilidi kendi sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır. Bütçe
+    /// seçenekten okunur (<see cref="CustomerUsernameFixOptions.LockTimeout"/>, varsayılanı bu değer).</summary>
     public static readonly TimeSpan CustomerLockTimeout = TimeSpan.FromSeconds(2);
 
     private static readonly UsernameFixChoices NoChoices = new(null, null, null, null);
@@ -164,17 +167,18 @@ public sealed class UsernameFixService(
         if (subject.Wrong.MergedIntoId is not null) return await CopiedAsync(tenant, subject, requestId, ct);
 
         var locked = LockSetOf(subject);
+        var lockTimeout = options.CurrentValue.LockTimeout;
         await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
         try
         {
             await SalesCommandLock.AcquireCustomersAsync(
-                db, subject.LicenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
+                db, subject.LicenseId, locked, lockTimeout, ct, SalesCommandLock.ExclusiveMode);
             await SalesCommandLock.AcquireShipmentsAsync(db, subject.LicenseId, [N(wrongId), N(realId)], ct);
             // T'nin yazımı hiçbir yerde yeniden yazılmaz: kilitsiz okumanın anahtarı kilitli okumanınkiyle aynıdır.
             await SalesCommandLock.AcquireAsync(db,
                 SalesCommandLock.UsernameKeyResource(
                     subject.LicenseId, subject.Wrong.Platform, WpfCustomerProjection.IdentityKeyOf(subject.Wrong.Username)),
-                CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
+                lockTimeout, ct, SalesCommandLock.ExclusiveMode);
         }
         catch (SalesCommandRejection)
         {
@@ -322,7 +326,7 @@ public sealed class UsernameFixService(
         {
             await SalesCommandLock.AcquireAsync(db,
                 SalesCommandLock.UsernameKeyResource(alias.LicenseId, alias.Platform, alias.IdentityKey),
-                CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
+                options.CurrentValue.LockTimeout, ct, SalesCommandLock.ExclusiveMode);
         }
         catch (SalesCommandRejection)
         {

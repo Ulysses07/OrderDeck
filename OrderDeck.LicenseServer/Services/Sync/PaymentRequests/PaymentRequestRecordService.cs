@@ -3,8 +3,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using static OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestRules;
 
@@ -34,17 +36,20 @@ public sealed class PaymentRequestRecordService
     private readonly LicenseDbContext _db;
     private readonly SalesReplicaService _replicas;
     private readonly PaymentPersonResolver _people;
+    private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
     private readonly ILogger<PaymentRequestRecordService> _log;
 
     public PaymentRequestRecordService(
         LicenseDbContext db,
         SalesReplicaService replicas,
         PaymentPersonResolver people,
+        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions,
         ILogger<PaymentRequestRecordService> log)
     {
         _db = db;
         _replicas = replicas;
         _people = people;
+        _fixOptions = fixOptions;
         _log = log;
     }
 
@@ -389,8 +394,9 @@ public sealed class PaymentRequestRecordService
                 : null;
             try
             {
-                await SalesCommandLock.AcquireCustomersAsync(
-                    _db, licenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.SharedMode);
+                // Bütçe seçenekten (CustomerUsernameFixOptions.PaymentRequestLockTimeout; üretimde CustomerLockTimeout).
+                await SalesCommandLock.AcquireCustomersAsync(_db, licenseId, locked,
+                    _fixOptions.CurrentValue.PaymentRequestLockTimeout, ct, SalesCommandLock.SharedMode);
                 var (reply, unlocked) = await BackfillOnceAsync(licenseId, replicaId, items, locked, ct);
                 if (reply is not null)
                 {

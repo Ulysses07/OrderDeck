@@ -46,10 +46,12 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Üç çift: olağan çift, R'si sonradan başka bir kayda (S) birleşmiş çift (akış güncel asıl kaydı birleşimle çözer) ve
-    /// kiracının ikinci lisansındaki çift (alınış kiracının her lisansının takma adına bakar). Alınış SQL'de listeye ekler
-    /// ve çakışmayı işaretler. Akış iki sayfada okunur: küçük sayfa ve listeli gönderimleri artmış büyük sayfa; ikisinde de
-    /// gönderimler tek sorguda, yeniden yazımlar tek sorguda okunur.
+    /// Dört çift: olağan çift, R'si sonradan başka bir kayda (S) birleşmiş çift (akış güncel asıl kaydı birleşimle çözer),
+    /// düzleşmemiş bir zincirin çifti (R → S → U; ad zincirin ucundan, baş kaydın adını okuyan yol) ve kiracının ikinci
+    /// lisansındaki çift (alınış kiracının her lisansının takma adına bakar). Alınış SQL'de listeye ekler ve çakışmayı
+    /// işaretler. Akış iki sayfada okunur: küçük sayfa ve listeli gönderimleri artmış büyük sayfa; ikisinde de gönderimler tek
+    /// sorguda, yeniden yazımlar tek sorguda okunur ve isteğin bütün okumaları eşittir: zincirin çözümü de satır başına değil
+    /// sayfa başınadır.
     /// </summary>
     [Fact]
     public async Task Akis_ve_alinis_sorgulari_SQLe_cevrilir_sayfa_basina_sabit_sorgu()
@@ -62,34 +64,47 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         var survivor = await kit.RowAsync($"ornek_s{Guid.NewGuid():N}", survivorPhone);
         await kit.UpdateAsync(merged.Real, r => r.MergedIntoId = survivor.Id);
         await kit.UpdateAsync(merged.Wrong, r => r.MergedIntoId = survivor.Id);
+        var chained = await FixedAsync(kit, NewPhone(realPhone, merged.Real.Phone, survivorPhone));
+        var endPhone = NewPhone(realPhone, merged.Real.Phone, survivorPhone, chained.Real.Phone);
+        var middle = await kit.RowAsync($"ornek_m{Guid.NewGuid():N}");
+        var end = await kit.RowAsync($"ornek_u{Guid.NewGuid():N}", endPhone);
+        await kit.UpdateAsync(middle, r => r.MergedIntoId = end.Id);
+        await kit.UpdateAsync(chained.Real, r => r.MergedIntoId = middle.Id);
         var second = await kit.SecondLicenseAsync();
-        var secondPhone = NewPhone(realPhone, survivorPhone);
+        var secondPhone = NewPhone(realPhone, survivorPhone, endPhone);
         var elsewhere = await FixedAsync(second, secondPhone);
 
         var listedNow = await SubmitAsync(_factory, kit, realPhone, instagram: pair.Wrong.Username);
         var conflict = await SubmitAsync(_factory, kit, NewPhone(realPhone), instagram: pair.Wrong.Username);
         var viaSurvivor = await SubmitAsync(_factory, kit, survivorPhone, instagram: merged.Wrong.Username);
+        var viaChain = await SubmitAsync(_factory, kit, endPhone, instagram: chained.Wrong.Username);
         var inSecond = await SubmitAsync(_factory, kit, secondPhone, instagram: elsewhere.Wrong.Username);
 
         (await ListedAsync(kit, pair.RecordId)).Should().Equal(listedNow.Id);
         (await ListedAsync(kit, merged.RecordId)).Should().Equal(viaSurvivor.Id);
+        (await ListedAsync(kit, chained.RecordId)).Should().Equal(new[] { viaChain.Id },
+            "alınış zincirin ucunun (U) telefonuyla listeler");
         (await ListedAsync(kit, elsewhere.RecordId)).Should().Equal(inSecond.Id);
         var alias = await AliasRowAsync(kit, pair.Alias.Id);
         (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(Mark(conflict));
 
-        await SettleAsync(kit, listedNow.Id, conflict.Id, viaSurvivor.Id, inSecond.Id);
+        await SettleAsync(kit, listedNow.Id, conflict.Id, viaSurvivor.Id, viaChain.Id, inSecond.Id);
         var small = await CountedFlowAsync();
 
         var more = new List<Guid>();
         for (var i = 0; i < 3; i++)
             more.Add((await SettledFormAsync(kit, realPhone, f => f.InstagramUsername = pair.Wrong.Username)).Id);
         var moreMerged = await SettledFormAsync(kit, survivorPhone, f => f.InstagramUsername = merged.Wrong.Username);
+        var moreChained = new List<Guid>();
+        for (var i = 0; i < 2; i++)
+            moreChained.Add((await SettledFormAsync(kit, endPhone, f => f.InstagramUsername = chained.Wrong.Username)).Id);
         await ListAsync(kit, pair.RecordId, more.ToArray());
         await ListAsync(kit, merged.RecordId, moreMerged.Id);
+        await ListAsync(kit, chained.RecordId, moreChained.ToArray());
         var large = await CountedFlowAsync();
 
-        small.Flow.Should().HaveCount(4);
-        large.Flow.Should().HaveCount(8);
+        small.Flow.Should().HaveCount(5);
+        large.Flow.Should().HaveCount(11);
         (large.PageReads, large.RewriteReads).Should().Be((small.PageReads, small.RewriteReads),
             "akışın sorgu sayısı sayfadaki gönderim sayısıyla büyümez");
         (large.PageReads, large.RewriteReads).Should().Be((1, 1), "gönderimler ve yeniden yazımlar birer sorguda okunur");
@@ -101,6 +116,8 @@ public sealed class UsernameFixFormsRelationalTests : IAsyncLifetime
         more.Select(id => names[id]).Should().AllBe(pair.Real.Username);
         names[viaSurvivor.Id].Should().Be(survivor.Username, "R S'ye birleşti: ad güncel asıl kayıttan");
         names[moreMerged.Id].Should().Be(survivor.Username);
+        moreChained.Append(viaChain.Id).Select(id => names[id]).Should().AllBe(end.Username,
+            "düzleşmemiş zincirde (R → S → U) ad zincirin ucundan");
         names[inSecond.Id].Should().Be(elsewhere.Real.Username);
         names[conflict.Id].Should().Be(pair.Wrong.Username);
     }

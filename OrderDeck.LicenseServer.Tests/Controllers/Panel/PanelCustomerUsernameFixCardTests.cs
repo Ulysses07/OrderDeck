@@ -291,6 +291,15 @@ public sealed class PanelCustomerUsernameFixCardTests :
         raw.Should().NotContain(purgedRealName, "silinmiş üyenin kullanıcı adı karta taşınmaz")
             .And.NotContain(purgedWrongName, "silinmiş kişinin eski yazımı karta taşınmaz");
         Strings(fix.GetProperty("wrongCandidateIds")).Should().Equal(new[] { Hex(live) }, "silinmiş üye aday değildir");
+
+        using (var removed = await kit.Sales.Client.DeleteAsync(AliasPath(live.Id, purgedAlias.Id)))
+            removed.StatusCode.Should().Be(HttpStatusCode.NoContent, await removed.Content.ReadAsStringAsync());
+        (await kit.Sales.ReadDbAsync(db => db.CustomerUsernameAliases.AsNoTracking()
+                .SingleAsync(a => a.Id == purgedAlias.Id)))
+            .RemovedAt.Should().NotBeNull("silinmiş hedefin takma adı da Kaldır'ılır: hedef kişinin (silinmiş) üyesidir");
+        (await CardAsync(kit, live.Id)).GetProperty("usernameFix").GetProperty("aliases").EnumerateArray()
+            .Select(a => a.GetProperty("aliasId").GetGuid()).Should().Equal(new[] { liveAlias.Id },
+                "kaldırılan takma ad kartta görünmez, öbürü kalır");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

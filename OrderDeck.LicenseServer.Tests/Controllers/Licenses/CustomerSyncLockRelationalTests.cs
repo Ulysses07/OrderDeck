@@ -175,11 +175,13 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         var seededAt = DateTimeOffset.UtcNow.AddHours(-1);
         var real = await SeedCustomerAsync(licenseId, Real, fullName: "Eski Ad", fullNameChangedAt: seededAt);
         HttpResponseMessage resp;
-        var clock = Stopwatch.StartNew();
+        DateTime start, end;
         await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [real], SalesCommandLock.ExclusiveMode))
         {
+            // Süre SQL Server'ın saatiyle: kilit süresini konteynerin saati sayar, sınayıcının saati ondan kayabilir.
+            start = await SqlServerClock.NowAsync(_cs);
             resp = await client.PostAsJsonAsync(SyncUrl(licenseId), Batch(NameItem(real, Real, "Yeni Ad")));
-            clock.Stop();
+            end = await SqlServerClock.NowAsync(_cs);
         }
 
         resp.StatusCode.Should().Be(HttpStatusCode.Conflict, await resp.Content.ReadAsStringAsync());
@@ -187,8 +189,8 @@ public sealed class CustomerSyncLockRelationalTests : IAsyncLifetime
         problem.Title.Should().Be("sync-conflict", "bugünkü çakışma yanıtı: istemci partiyi sonraki turda yeniden gönderir");
         problem.Detail.Should().Be("Müşteri verisi eşzamanlı değişti; güncel durumla yeniden deneyin.");
         problem.Status.Should().Be(StatusCodes.Status409Conflict);
-        clock.Elapsed.Should().BeGreaterThanOrEqualTo(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
-            "itiş kilidi zaman aşımına dek bekledi");
+        (end - start).Should().BeGreaterThanOrEqualTo(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "itiş kilidi zaman aşımına dek bekledi (sunucunun saatiyle)");
         var stored = await RowAsync(real);
         stored.FullName.Should().Be("Eski Ad", "satır yazılmadı");
         stored.FullNameChangedAt.Should().Be(seededAt);

@@ -32,6 +32,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </list>
 /// Rakip kilit testin kendi işleminde, üretimdeki yardımcıyla tutulur; rakip istek bir kaydın hemen önünde başlar
 /// (<see cref="RaceSaveHook"/>) ve kilitte beklediği SQL Server'dan okunur (<see cref="AppLockWaiterProbe"/>; sabit süre yok).
+/// Bekleyip başaran yarışlarda Kaldır'ın kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockTimeout"/>); zaman
+/// aşımını sınayan test üretim bütçesinde kalır.
 /// Form yolu ve Kaldır kapatma anahtarından bağımsızdır: anahtar kapalıdır. Testcontainers kullandığı için canlı yayın
 /// sırasında ÇALIŞTIRILMAZ. Kimlikler, adlar ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
@@ -46,6 +48,9 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
     private const string BusyMessage = "Kaydınız şu an alınamadı, birkaç saniye sonra tekrar gönderin.";
 
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>Bekleme süresinin alt sınırında sunucu saatinin okuma payı.</summary>
+    private static readonly TimeSpan ClockSlack = TimeSpan.FromMilliseconds(100);
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -73,10 +78,16 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary><see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class HookedFactory(string connectionString) : RelationalApiFactory(connectionString)
+    /// <summary><see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız kurulunca tetiklenir.
+    /// Varsayılan olarak kilit bütçesi geniştir (<see cref="UsernameFixTestKit.WideLockConfig"/>): bekleyip başaran yarışlar
+    /// yük altında yanlış nedenle <c>busy</c> almasın. Zaman aşımını sınayan test üretim bütçesiyle kendi fabrikasını kurar
+    /// (<paramref name="wideLocks"/> false).</summary>
+    private sealed class HookedFactory(string connectionString, bool wideLocks = true) : RelationalApiFactory(connectionString)
     {
         public RaceSaveHook Hook { get; } = new();
+
+        protected override IDictionary<string, string?> ExtraConfig =>
+            wideLocks ? new Dictionary<string, string?>(WideLockConfig) : base.ExtraConfig;
 
         protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
     }
@@ -140,24 +151,36 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
     /// <summary>
     /// Kaldır yazımın anahtar kilidini özel kipte alır (spec §16-4'e ek, bağlayıcı karar): sürmekte olan bir form alınışı
     /// kaynağı paylaşımlı tutarken Kaldır bekler, bekleme sınırı dolunca 409 <c>busy</c> alır (<c>no-store</c>) ve hiçbir
-    /// şey yazmaz. Kilit bırakılınca aynı istek 204 alır: yeniden denemek güvenlidir.
+    /// şey yazmaz. Kilit bırakılınca aynı istek 204 alır: yeniden denemek güvenlidir. Bütçe üretimdekidir (bu test kendi
+    /// fabrikasını kurar) ve SQL Server'ın saatiyle ölçülür: bekleme bütçeyi doldurdu, bekleyen görüldükten sonra yanıt
+    /// gönderimin 5 sn'lik varsayılanından önce geldi.
     /// </summary>
     [Fact]
     public async Task Kaldir_anahtar_kilidi_dolunca_409_busy_hicbir_sey_yazilmaz()
     {
-        var kit = _kit;
+        await using var factory = new HookedFactory(_cs, wideLocks: false);
+        var kit = await CreateAsync(factory);
+        using var client = kit.Sales.Client;
         var pair = await FixedAsync(kit, NewPhone());
         var path = AliasPath(pair.Real.Id, pair.Alias.Id);
 
         HttpResponseMessage resp;
+        DateTime start, seen, end;
         await using (await LockHolder.KeyAsync(
                          _cs, kit.LicenseId, pair.Alias.Platform, pair.Alias.IdentityKey, SalesCommandLock.SharedMode))
         {
-            var delete = kit.Sales.Client.DeleteAsync(path);
+            start = await SqlServerClock.NowAsync(_cs);
+            var delete = client.DeleteAsync(path);
             (await WaitsOnLockAsync(delete)).Should().BeTrue("Kaldır yazımın anahtar kilidinde bekler");
+            seen = await SqlServerClock.NowAsync(_cs);
             resp = await delete.WaitAsync(WaitLimit);
+            end = await SqlServerClock.NowAsync(_cs);
         }
 
+        (end - start).Should().BeGreaterThanOrEqualTo(UsernameFixService.CustomerLockTimeout - ClockSlack,
+            "Kaldır üretim bütçesi dolana dek bekledi (sunucunun saatiyle)");
+        (end - seen).Should().BeLessThan(SalesCommandLock.DefaultTimeout - TimeSpan.FromMilliseconds(500),
+            "bütçe kısadır, gönderimin 5 sn'si değil");
         using (resp)
         {
             var raw = await resp.Content.ReadAsStringAsync();

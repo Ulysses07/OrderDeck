@@ -12,6 +12,7 @@ using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Sync.PaymentRequests;
 using OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 using OrderDeck.LicenseServer.Tests.Services.Bank.Shipping;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
@@ -81,6 +82,22 @@ public sealed class UsernameFixTestKit
         }
     }
 
+    /// <summary>
+    /// Bekleyip başarması gereken gerçek SQL yarış testlerinin kilit bütçesi: düzeltmenin, Kaldır'ın, süpürmenin ve ödeme
+    /// isteğinin müşteri kilidi beklemesi (<see cref="CustomerUsernameFixOptions"/>). Üretim bütçesi (2 sn) yük altında bekleyen
+    /// tarafa yanlış nedenle <c>busy</c> döndürebilir; zaman aşımını sınayan testler üretim bütçesinde kalır.
+    /// </summary>
+    public static readonly TimeSpan WideLockTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary><see cref="WideLockTimeout"/>'un yapılandırma girdileri; fabrikanın <c>ExtraConfig</c>'ine eklenir.</summary>
+    public static IEnumerable<KeyValuePair<string, string?>> WideLockConfig =>
+    [
+        new($"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.LockTimeout)}",
+            WideLockTimeout.ToString("c")),
+        new($"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.PaymentRequestLockTimeout)}",
+            WideLockTimeout.ToString("c")),
+    ];
+
     /// <summary>Lisansın bir müşteri satırı; <paramref name="shape"/> kaydetmeden önce uygulanır (kopya, silinmiş, geçici). Adı
     /// verilmezse üretilir.</summary>
     public async Task<WpfCustomerProjection> RowAsync(
@@ -139,15 +156,18 @@ public sealed class UsernameFixTestKit
     /// <summary>
     /// Satıra açık ödeme isteği: devredilmiş yayında satırın 100'lük tek siparişi, iki saat önce istenmiş (kira kaydı,
     /// <c>Delivered</c>, <see cref="RunnerSeed.RequestAsync"/>), ödenmemiş: kalanı var, siparişi kargoya bağlı değil, süresi
-    /// geçmemiş. Üye satırın kendisidir; saklı kişi anahtarı RunnerSeed'inki (<c>c:</c> satır), açık istek soruları kaydı kişi
-    /// anahtarıyla değil üye kesişimiyle bulur. Kayıt.
+    /// geçmemiş. Üye satırın kendisidir; saklı kişi anahtarı üretimdeki gibidir (<see cref="PaymentPersonKey.ForCanonical"/>:
+    /// gruplu satırda <c>g:</c> grup, grupsuzda <c>c:</c> satır). Açık istek soruları kaydı kişi anahtarıyla değil üye
+    /// kesişimiyle bulur; anahtar yine de üretimin sakladığı değerdir, tespit anahtara kayarsa testler doğru nedenle düşer.
+    /// Kayıt.
     /// </summary>
     public async Task<Guid> OpenRequestAsync(WpfCustomerProjection row)
     {
         var hex = row.Id.ToString("N");
         var session = await Requests.SeedReleasedSessionAsync();
         var order = await Requests.SeedOrderAsync(hex, 100m, session);
-        return await RunnerSeed.RequestAsync(Sales, hex, session, [order], 0m, DateTimeOffset.UtcNow.AddHours(-2));
+        return await RunnerSeed.RequestAsync(Sales, hex, session, [order], 0m, DateTimeOffset.UtcNow.AddHours(-2),
+            row.GroupId);
     }
 
     /// <summary>Kapanmış istek: <see cref="OpenRequestAsync"/> gibi istenmiş, tutarın tamamı bir saat önce ödenmiş (kalan 0).

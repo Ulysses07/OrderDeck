@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
 using OrderDeck.Shared.Sales;
 using static OrderDeck.LicenseServer.Services.Sync.PaymentRequests.PaymentRequestRules;
@@ -84,6 +85,7 @@ public sealed class PaymentRequestLeaseService
     private readonly CustomerIdResolver _customerIds;
     private readonly PaymentPersonResolver _people;
     private readonly SalesSyncOptions _options;
+    private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
     private readonly ILogger<PaymentRequestLeaseService> _log;
 
     public PaymentRequestLeaseService(
@@ -92,6 +94,7 @@ public sealed class PaymentRequestLeaseService
         CustomerIdResolver customerIds,
         PaymentPersonResolver people,
         IOptions<SalesSyncOptions> options,
+        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions,
         ILogger<PaymentRequestLeaseService> log)
     {
         _db = db;
@@ -99,6 +102,7 @@ public sealed class PaymentRequestLeaseService
         _customerIds = customerIds;
         _people = people;
         _options = options.Value;
+        _fixOptions = fixOptions;
         _log = log;
     }
 
@@ -171,7 +175,8 @@ public sealed class PaymentRequestLeaseService
 
     /// <summary>
     /// Kilitler ve kilit altındaki adımlar (a–h) tek işlemde; ilişkisel olmayan sağlayıcıda (testler) işlem ve kilit yoktur.
-    /// Önce kişinin GUID'li üyelerinin müşteri satırı kilidi (customer-sync, paylaşımlı, <see cref="CustomerLockTimeout"/>),
+    /// Önce kişinin GUID'li üyelerinin müşteri satırı kilidi (customer-sync, paylaşımlı; bütçe
+    /// <see cref="CustomerUsernameFixOptions.PaymentRequestLockTimeout"/>, üretimde <see cref="CustomerLockTimeout"/>),
     /// sonra kişi kilit altında yeniden kurulur, en son ödeme isteği kilitleri kurulan kişiyle alınır. Yeniden kurulan kişi
     /// kilitlenmemiş bir asıl kayda varırsa (kilit beklenirken üye birleştirildi) deneme geri alınır ve küme genişletilerek
     /// bir kez daha denenir; sürerse 409 <c>members-stale</c> (istemci kişiyi yeniden kurar).
@@ -180,6 +185,7 @@ public sealed class PaymentRequestLeaseService
         Guid licenseId, BeginInput begin, PaymentPerson person, CancellationToken ct)
     {
         var locked = PaymentPersonResolver.CustomerIdsOf(person.Members);
+        var lockTimeout = _fixOptions.CurrentValue.PaymentRequestLockTimeout;
         for (var attempt = 1; ; attempt++)
         {
             await using var transaction = _db.Database.IsRelational()
@@ -188,7 +194,7 @@ public sealed class PaymentRequestLeaseService
             try
             {
                 await SalesCommandLock.AcquireCustomersAsync(
-                    _db, licenseId, locked, CustomerLockTimeout, ct, SalesCommandLock.SharedMode);
+                    _db, licenseId, locked, lockTimeout, ct, SalesCommandLock.SharedMode);
                 person = await _people.ResolveAsync(licenseId, begin.OwnerId, begin.MemberIds, ct);
                 var unlocked = PaymentPersonResolver.CustomerIdsOf(person.Members)
                     .Where(id => !locked.Contains(id))
