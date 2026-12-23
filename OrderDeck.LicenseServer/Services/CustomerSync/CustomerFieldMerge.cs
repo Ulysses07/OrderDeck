@@ -29,13 +29,20 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// sınırına kırpılır — sınırı aşan tek satır partiyi 500'e düşürüp istemcinin
 /// kuyruğunu kalıcı kilitlerdi (2026-08-14 olayı) — ve yalnız boşluktan
 /// oluşan metin boş sayılır.</para>
+///
+/// <para><b>Fatura bloğu</b> (şirket adına fatura, spec 2026-12-23 §9) her yolda
+/// BÜTÜN yazılır ya da bütün doldurulur, karışık blok yoktur: damgalı ve daha
+/// yeni blok sekiz parçasıyla yazılır (vergi nosu boşsa sekizi de boşalır —
+/// kaldırma); damgasız blok yalnız damgasız ve vergi nosu boş hedefi bütün
+/// doldurur. <see cref="ApplyLegacy"/> bloğu bilmez.</para>
 /// </summary>
 public static class CustomerFieldMerge
 {
     public const int NameMax = 200, GroupIdMax = 64, PhoneMax = 20, AddressMax = 500,
-        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500;
-    // TCKN için sınır YOK: TcknProtected şifreli metindir, kırpılırsa bir daha
-    // çözülemez. Düz metin sınırı sync ucunda, şifrelemeden önce.
+        CityMax = 64, EmailMax = 254, NotesMax = 2000, ReasonMax = 500,
+        InvoiceTitleMax = 200, TaxOfficeMax = 100;
+    // TCKN ve fatura vergi nosu için sınır YOK: ikisi de şifreli metindir,
+    // kırpılırsa bir daha çözülemez. Düz metin sınırı sync ucunda, şifrelemeden önce.
 
     public static bool Apply(WpfCustomerProjection t, CustomerSyncFields f)
     {
@@ -90,7 +97,10 @@ public static class CustomerFieldMerge
                 fill: () => FillBlacklist(t, f))
           | Unit(f.NotesChangedAt, t.NotesChangedAt, at => t.NotesChangedAt = at,
                 write: () => t.Notes = Norm(f.Notes, NotesMax),
-                fill: () => Fill(t.Notes, f.Notes, NotesMax, v => t.Notes = v));
+                fill: () => Fill(t.Notes, f.Notes, NotesMax, v => t.Notes = v))
+          | Unit(f.InvoiceChangedAt, t.InvoiceChangedAt, at => t.InvoiceChangedAt = at,
+                write: () => WriteInvoiceBlock(t, f),
+                fill: () => FillInvoiceBlock(t, f));
     }
 
     /// <summary>
@@ -199,6 +209,33 @@ public static class CustomerFieldMerge
         return Fill(t.Address, address, AddressMax, v => t.Address = v)
              | Fill(t.City, city, CityMax, v => t.City = v)
              | Fill(t.District, district, CityMax, v => t.District = v);
+    }
+
+    /// <summary>Fatura bloğunu BÜTÜN yazar: vergi nosu boşsa sekiz parçanın hepsi
+    /// boşalır (vergi nosuz blok boştur; yanında gelen parçalar yazılmaz),
+    /// değilse parçalar kolon sınırına kırpılır, şifreli vergi no kırpılmaz.</summary>
+    private static void WriteInvoiceBlock(WpfCustomerProjection t, CustomerSyncFields f)
+    {
+        var taxNumber = Norm(f.InvoiceTaxNumberProtected);
+        var present = taxNumber is not null;
+        t.InvoiceTaxNumberProtected = taxNumber;
+        t.InvoiceTitle = present ? Norm(f.InvoiceTitle, InvoiceTitleMax) : null;
+        t.InvoiceTaxOffice = present ? Norm(f.InvoiceTaxOffice, TaxOfficeMax) : null;
+        t.InvoiceEInvoiceDeclared = present ? f.InvoiceEInvoiceDeclared : null;
+        t.InvoiceAddressSameAsShipping = present ? f.InvoiceAddressSameAsShipping : null;
+        t.InvoiceCity = present ? Norm(f.InvoiceCity, CityMax) : null;
+        t.InvoiceDistrict = present ? Norm(f.InvoiceDistrict, CityMax) : null;
+        t.InvoiceAddress = present ? Norm(f.InvoiceAddress, AddressMax) : null;
+    }
+
+    /// <summary>Damgasız fatura bloğu yalnız vergi nosu boş (bloğu boş) hedefi,
+    /// yalnız kendi vergi nosu doluysa ve BÜTÜN doldurur: dolu bloğun eksik
+    /// parçası başka bir bloktan tamamlanmaz (başka şirketin dairesi karışırdı).</summary>
+    private static bool FillInvoiceBlock(WpfCustomerProjection t, CustomerSyncFields f)
+    {
+        if (!IsBlank(t.InvoiceTaxNumberProtected) || IsBlank(f.InvoiceTaxNumberProtected)) return false;
+        WriteInvoiceBlock(t, f);
+        return true;
     }
 
     /// <summary>Kara liste güvenlik bilgisidir: damgasız iki kayıt birleşirken

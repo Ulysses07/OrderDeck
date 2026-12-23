@@ -125,6 +125,22 @@ public sealed class WpfCustomerProjection
     public string? Notes { get; set; }
     public DateTimeOffset? NotesChangedAt { get; set; }
 
+    /// <summary>Fatura bloğu (şirket adına fatura, spec 2026-12-23 §9): sekiz parça tek birim, tek damga
+    /// (<see cref="InvoiceChangedAt"/>). Blok vergi nosu doluysa vardır; vergi nosu boş blok boştur (sekiz parça boş),
+    /// damgalı boş blok bilinçli kaldırmadır. Tür ayrı kolon değildir: vergi nosunun uzunluğundan (10 şirket, 11 şahıs
+    /// şirketi). "Kargo adresiyle aynı" seçiliyken fatura il/ilçe/adresi boştur.</summary>
+    public string? InvoiceTitle { get; set; }
+    /// <summary>Vergi no — ŞİFRELİ (TcknProtector, <see cref="TcknProtected"/> ile aynı amaç). Asla kırpılmaz.</summary>
+    public string? InvoiceTaxNumberProtected { get; set; }
+    public string? InvoiceTaxOffice { get; set; }
+    /// <summary>"E-fatura mükellefiyim": müşterinin beyanı.</summary>
+    public bool? InvoiceEInvoiceDeclared { get; set; }
+    public bool? InvoiceAddressSameAsShipping { get; set; }
+    public string? InvoiceCity { get; set; }
+    public string? InvoiceDistrict { get; set; }
+    public string? InvoiceAddress { get; set; }
+    public DateTimeOffset? InvoiceChangedAt { get; set; }
+
     public DateTimeOffset UpdatedAt { get; set; }
 
     /// <summary>
@@ -180,6 +196,11 @@ public sealed class WpfCustomerProjection
     /// talebinde neyin kişisel sayılıp neyin kalacağı kararı orada belgeli,
     /// bkz. <c>ScrubPersonalData</c> doc'u).
     ///
+    /// <para>Fatura bloğunun sekiz değeri de boşalır (şahıs şirketinin vergi nosu TC kimlik nosudur; bölüm kişisel veri
+    /// gibi işlenir, spec 2026-12-23 §9-§10); damgası, öbür birimlerinki gibi kalır. Liste
+    /// <see cref="OrderDeck.LicenseServer.Services.CustomerSync.CustomerSyncFields.WithoutScrubbedUnits"/> ile çifttir: biri
+    /// değişirse öbürü de.</para>
+    ///
     /// <para><b>Kalanlar ve gerekçesi</b> (BİLEREK dokunulmaz): kimlik
     /// (<see cref="Platform"/>/<see cref="Username"/>/<see cref="IdentityKey"/>);
     /// <see cref="Notes"/> — yayıncının kendi yazdığı işletme notu, silinmesi
@@ -198,6 +219,9 @@ public sealed class WpfCustomerProjection
         Phone = null; Email = null; TcknProtected = null;
         Address = null; City = null; District = null;
         WhatsAppConsent = false; SmsConsent = false;
+        InvoiceTitle = null; InvoiceTaxNumberProtected = null; InvoiceTaxOffice = null;
+        InvoiceEInvoiceDeclared = null; InvoiceAddressSameAsShipping = null;
+        InvoiceCity = null; InvoiceDistrict = null; InvoiceAddress = null;
     }
 
     /// <summary>

@@ -42,6 +42,14 @@ public sealed class CustomerSyncFieldsWithoutTests
                 nameof(CustomerSyncFields.BlacklistedAt), nameof(CustomerSyncFields.BlacklistChangedAt),
             ],
             [CustomerFieldUnits.Notes] = [nameof(CustomerSyncFields.Notes), nameof(CustomerSyncFields.NotesChangedAt)],
+            [CustomerFieldUnits.Invoice] =
+            [
+                nameof(CustomerSyncFields.InvoiceTitle), nameof(CustomerSyncFields.InvoiceTaxNumberProtected),
+                nameof(CustomerSyncFields.InvoiceTaxOffice), nameof(CustomerSyncFields.InvoiceEInvoiceDeclared),
+                nameof(CustomerSyncFields.InvoiceAddressSameAsShipping), nameof(CustomerSyncFields.InvoiceCity),
+                nameof(CustomerSyncFields.InvoiceDistrict), nameof(CustomerSyncFields.InvoiceAddress),
+                nameof(CustomerSyncFields.InvoiceChangedAt),
+            ],
         };
 
     public static TheoryData<CustomerFieldUnits> EveryUnit()
@@ -67,6 +75,10 @@ public sealed class CustomerSyncFieldsWithoutTests
         SmsConsent = true, SmsConsentChangedAt = at,
         IsBlacklisted = true, BlacklistReason = "örnek sebep", BlacklistedAt = at.AddMinutes(-5), BlacklistChangedAt = at,
         Notes = "iş notu", NotesChangedAt = at,
+        InvoiceTitle = "Örnek Tekstil Ltd. Şti.", InvoiceTaxNumberProtected = $"sifreli-vergi-{Guid.NewGuid():N}",
+        InvoiceTaxOffice = "örnek vergi dairesi", InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+        InvoiceCity = "fatura ili", InvoiceDistrict = "fatura ilçesi", InvoiceAddress = "fatura mahallesi 2",
+        InvoiceChangedAt = at,
     };
 
     [Theory]
@@ -99,6 +111,28 @@ public sealed class CustomerSyncFieldsWithoutTests
                 property.GetValue(fields).Should().Be(original, $"{property.Name} çıkarılmayan birimde aynen kalır");
                 onTarget.Should().Be(original, $"Apply çıkarılmayan birimin {property.Name}'ini yazar");
             }
+        }
+    }
+
+    /// <summary>
+    /// Shopper'ın açtığı geçici satırdan yalnız damgalı birim taşınır (<see cref="CustomerSyncFields.StampedOnly"/>): damgasız
+    /// fatura bloğunun sekiz değeri boşalır (karışık blok kalmaz), damgalı blok dokuz alanıyla aynen kalır.
+    /// </summary>
+    [Fact]
+    public void StampedOnly_damgasiz_blogu_bosaltir_damgaliyi_tutar()
+    {
+        var at = DateTimeOffset.UtcNow.AddDays(-1);
+        var stamped = Full(at);
+        var unstamped = Full(at) with { InvoiceChangedAt = null };
+
+        var kept = stamped.StampedOnly();
+        var dropped = unstamped.StampedOnly();
+
+        foreach (var name in Members[CustomerFieldUnits.Invoice])
+        {
+            var property = typeof(CustomerSyncFields).GetProperty(name)!;
+            property.GetValue(kept).Should().Be(property.GetValue(stamped), $"damgalı blokta {name} aynen kalır");
+            property.GetValue(dropped).Should().BeNull($"damgasız blokta {name} boşalır");
         }
     }
 

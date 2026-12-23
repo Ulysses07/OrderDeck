@@ -1031,6 +1031,14 @@ public class LicenseDbContext : DbContext
              .HasMaxLength(Services.Privacy.TcknProtector.ProtectedMaxLength);
             b.Property(c => c.Notes).HasMaxLength(2000);
             b.Property(c => c.BlacklistReason).HasMaxLength(500);
+            // Fatura bloğu (şirket adına fatura, spec 2026-12-23 §9): dokuz nullable kolon, sınırlar CustomerFieldMerge'deki
+            // gibi; vergi no TCKN gibi şifreli, şifreli metin kırpılmaz.
+            b.Property(c => c.InvoiceTitle).HasMaxLength(200);
+            b.Property(c => c.InvoiceTaxNumberProtected).HasMaxLength(Services.Privacy.TcknProtector.ProtectedMaxLength);
+            b.Property(c => c.InvoiceTaxOffice).HasMaxLength(100);
+            b.Property(c => c.InvoiceCity).HasMaxLength(64);
+            b.Property(c => c.InvoiceDistrict).HasMaxLength(64);
+            b.Property(c => c.InvoiceAddress).HasMaxLength(500);
             b.Property(c => c.PurgedAt).IsConcurrencyToken();
             // Yazım düzeltmesi (spec 2026-12-22 §10 adım 4): satırı asıl kayıt
             // diye okumuş bir yazım, arada kopyaya dönmüş satıra 0 satır

@@ -576,4 +576,170 @@ public sealed class CustomerFieldMergeTests
         target.BlacklistReason.Should().Be("iade suistimali");
         target.Notes.Should().Be("dikkat");
     }
+
+    // ── fatura bloğu: sekiz parça tek birim, tek damga (şirket adına fatura, spec 2026-12-23 §9) ──
+
+    private const string InvoiceTitle = "Örnek Tekstil Ltd. Şti.";
+
+    /// <summary>Ayrı fatura adresli, beyanı işaretli dolu blok; vergi no üretilmiş şifreli metin.</summary>
+    private static WpfCustomerProjection WithSeparateInvoiceAddress(DateTimeOffset? at) => new()
+    {
+        InvoiceTitle = InvoiceTitle, InvoiceTaxNumberProtected = NewCipher(), InvoiceTaxOffice = "Kadıköy",
+        InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+        InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1", InvoiceChangedAt = at,
+    };
+
+    /// <summary>Bloğun sekiz değeri (damga hariç), sabit sırayla.</summary>
+    private static object?[] InvoiceOf(WpfCustomerProjection p) =>
+    [
+        p.InvoiceTitle, p.InvoiceTaxNumberProtected, p.InvoiceTaxOffice, p.InvoiceEInvoiceDeclared,
+        p.InvoiceAddressSameAsShipping, p.InvoiceCity, p.InvoiceDistrict, p.InvoiceAddress,
+    ];
+
+    private static object?[] InvoiceOf(CustomerSyncFields f) =>
+    [
+        f.InvoiceTitle, f.InvoiceTaxNumberProtected, f.InvoiceTaxOffice, f.InvoiceEInvoiceDeclared,
+        f.InvoiceAddressSameAsShipping, f.InvoiceCity, f.InvoiceDistrict, f.InvoiceAddress,
+    ];
+
+    [Fact]
+    public void Fatura_blogu_tek_birimdir_damgali_yeni_blok_butun_yazilir()
+    {
+        // Review Focus 1: şirket müşterisi yeni Kurumsal formla ayrı fatura adresinden "kargo adresiyle aynı"ya geçti.
+        // Eski fatura il/ilçe/adresi yeni blokla birlikte gider: karışık blok kalmaz.
+        var p = WithSeparateInvoiceAddress(T1);
+        var cipher = NewCipher();
+
+        CustomerFieldMerge.Apply(p, new CustomerSyncFields
+        {
+            InvoiceTitle = "Örnek Tekstil A.Ş.", InvoiceTaxNumberProtected = cipher, InvoiceTaxOffice = "Bornova",
+            InvoiceEInvoiceDeclared = false, InvoiceAddressSameAsShipping = true,
+            InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null, InvoiceChangedAt = T2,
+        }).Should().BeTrue();
+
+        (p.InvoiceTitle, p.InvoiceTaxNumberProtected, p.InvoiceTaxOffice)
+            .Should().Be(("Örnek Tekstil A.Ş.", cipher, "Bornova"));
+        p.InvoiceEInvoiceDeclared.Should().BeFalse();
+        p.InvoiceAddressSameAsShipping.Should().BeTrue();
+        p.InvoiceCity.Should().BeNull("eski fatura ili yeni blokla gider");
+        p.InvoiceDistrict.Should().BeNull();
+        p.InvoiceAddress.Should().BeNull();
+        p.InvoiceChangedAt.Should().Be(T2);
+    }
+
+    [Fact]
+    public void Vergi_nosu_bos_damgali_blok_kaldirmadir_sekiz_deger_bosalir()
+    {
+        // Vergi nosu boş blok boştur: yanında gelen parçalar da yazılmaz (karışık blok yok). Damgalı boş blok bir
+        // değerdir — "Şirket faturasını kaldır".
+        var p = WithSeparateInvoiceAddress(T1);
+
+        CustomerFieldMerge.Apply(p, new CustomerSyncFields
+        {
+            InvoiceTitle = "artık unvan", InvoiceTaxNumberProtected = "   ", InvoiceTaxOffice = "artık daire",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "artık adres", InvoiceChangedAt = T2,
+        }).Should().BeTrue();
+
+        InvoiceOf(p).Should().AllSatisfy(v => v.Should().BeNull());
+        p.InvoiceChangedAt.Should().Be(T2, "kaldırma damgasıyla taşınır");
+    }
+
+    [Fact]
+    public void Damgasiz_blok_yalniz_damgasiz_bos_hedefi_butun_doldurur()
+    {
+        var incoming = new CustomerSyncFields
+        {
+            InvoiceTitle = InvoiceTitle, InvoiceTaxNumberProtected = NewCipher(), InvoiceTaxOffice = "Kadıköy",
+            InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+            InvoiceCity = "İzmir", InvoiceDistrict = "Bornova", InvoiceAddress = "Fatura Cd. 1",
+        };
+
+        var blank = new WpfCustomerProjection();
+        CustomerFieldMerge.Apply(blank, incoming).Should().BeTrue();
+        InvoiceOf(blank).Should().Equal(InvoiceOf(incoming), "boş ve damgasız hedef bloğu bütün alır");
+        blank.InvoiceChangedAt.Should().BeNull("doldurma damgalamaz");
+
+        // Dolu damgasız hedefin eksik parçası gelen bloktan tamamlanmaz: başka bir şirketin dairesi karışırdı.
+        var filled = new WpfCustomerProjection { InvoiceTitle = "Başka Unvan", InvoiceTaxNumberProtected = NewCipher() };
+        var filledBefore = InvoiceOf(filled);
+        CustomerFieldMerge.Apply(filled, incoming).Should().BeFalse();
+        InvoiceOf(filled).Should().Equal(filledBefore);
+
+        // Damgalı boş hedef kaldırılmıştır: damgasız blok onu geri getirmez.
+        var removed = new WpfCustomerProjection { InvoiceChangedAt = T1 };
+        CustomerFieldMerge.Apply(removed, incoming).Should().BeFalse();
+        InvoiceOf(removed).Should().AllSatisfy(v => v.Should().BeNull());
+        removed.InvoiceChangedAt.Should().Be(T1);
+
+        // Damgalı dolu hedefe de karışmaz.
+        var stamped = WithSeparateInvoiceAddress(T1);
+        stamped.InvoiceTaxOffice = null;
+        var stampedBefore = InvoiceOf(stamped);
+        CustomerFieldMerge.Apply(stamped, incoming).Should().BeFalse();
+        InvoiceOf(stamped).Should().Equal(stampedBefore);
+    }
+
+    [Fact]
+    public void Esit_ve_eski_damgali_blok_bir_sey_yazmaz()
+    {
+        var p = WithSeparateInvoiceAddress(T2);
+        var before = InvoiceOf(p);
+        var other = new CustomerSyncFields
+        {
+            InvoiceTitle = "Başka Unvan", InvoiceTaxNumberProtected = NewCipher(), InvoiceTaxOffice = "Başka Daire",
+            InvoiceAddressSameAsShipping = true, InvoiceChangedAt = T2,
+        };
+
+        CustomerFieldMerge.Apply(p, other).Should().BeFalse("eşit damga yankıdır");
+        CustomerFieldMerge.Apply(p, other with { InvoiceChangedAt = T1 }).Should().BeFalse("eski damga");
+        CustomerFieldMerge.Apply(p, new CustomerSyncFields { InvoiceChangedAt = T1 }).Should().BeFalse("eski kaldırma da");
+
+        InvoiceOf(p).Should().Equal(before);
+        p.InvoiceChangedAt.Should().Be(T2);
+    }
+
+    [Fact]
+    public void Sifreli_vergi_no_kirpilmaz_metinler_sinirda_kirpilir()
+    {
+        // Sınırlar kolonlarınki (CustomerInvoiceBlockMigrationTests): unvan 200, daire 100, il/ilçe 64, adres 500.
+        CustomerFieldMerge.InvoiceTitleMax.Should().Be(200);
+        CustomerFieldMerge.TaxOfficeMax.Should().Be(100);
+        var cipher = "CfDJ8" + new string('x', 595);
+        CustomerSyncFields Long(DateTimeOffset? at) => new()
+        {
+            InvoiceTitle = new string('u', 250), InvoiceTaxNumberProtected = cipher, InvoiceTaxOffice = new string('d', 150),
+            InvoiceAddressSameAsShipping = false, InvoiceCity = new string('i', 100), InvoiceDistrict = new string('c', 100),
+            InvoiceAddress = new string('a', 800), InvoiceChangedAt = at,
+        };
+
+        foreach (var (path, fields) in new[] { ("damgalı yazım", Long(T1)), ("doldurma", Long(null)) })
+        {
+            var p = new WpfCustomerProjection();
+            CustomerFieldMerge.Apply(p, fields).Should().BeTrue(path);
+            p.InvoiceTaxNumberProtected!.Length.Should().Be(600, $"{path}: şifreli metin kırpılırsa bir daha çözülemez");
+            p.InvoiceTitle!.Length.Should().Be(CustomerFieldMerge.InvoiceTitleMax, path);
+            p.InvoiceTaxOffice!.Length.Should().Be(CustomerFieldMerge.TaxOfficeMax, path);
+            p.InvoiceCity!.Length.Should().Be(CustomerFieldMerge.CityMax, path);
+            p.InvoiceDistrict!.Length.Should().Be(CustomerFieldMerge.CityMax, path);
+            p.InvoiceAddress!.Length.Should().Be(CustomerFieldMerge.AddressMax, path);
+        }
+    }
+
+    [Fact]
+    public void Silinmis_hedefe_blok_yazilmaz()
+    {
+        var p = new WpfCustomerProjection { PurgedAt = T1 };
+        var block = new CustomerSyncFields
+        {
+            InvoiceTitle = InvoiceTitle, InvoiceTaxNumberProtected = NewCipher(), InvoiceTaxOffice = "Kadıköy",
+            InvoiceAddressSameAsShipping = true,
+        };
+
+        CustomerFieldMerge.Apply(p, block with { InvoiceChangedAt = T2 }).Should().BeFalse("damgalı blok");
+        CustomerFieldMerge.Apply(p, block).Should().BeFalse("damgasız blok");
+
+        InvoiceOf(p).Should().AllSatisfy(v => v.Should().BeNull());
+        p.InvoiceChangedAt.Should().BeNull();
+    }
 }

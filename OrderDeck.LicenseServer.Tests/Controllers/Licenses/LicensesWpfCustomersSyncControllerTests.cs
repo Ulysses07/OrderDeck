@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OrderDeck.LicenseServer.Controllers.Licenses;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
@@ -633,6 +634,185 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
         // Bozuk değer birimi HİÇ gelmemiş sayılır: damga da ilerlemez. İlerleseydi
         // sunucu ile istemci aynı damgada farklı değerde kalır, hiç eşitlenmezdi.
         row.TcknChangedAt.Should().BeCloseTo(t, TimeSpan.FromMilliseconds(1));
+    }
+
+    // ── fatura bloğu: tek damgalı birim, vergi no TCKN gibi şifreli (şirket adına fatura, spec 2026-12-23 §9) ──
+
+    private const string InvoiceTitle = "Örnek Tekstil Ltd. Şti.";
+
+    /// <summary>Biçim 2 öğe: ayrı fatura adresli, beyanı işaretli tam blok; <paramref name="taxNumber"/> düz (sunucu
+    /// şifreler). İsteğe bağlı not birimi aynı öğede başka bir birimin yazıldığını gösterir.</summary>
+    private static object InvoiceItem(Guid id, string username, string? taxNumber, DateTimeOffset at,
+        string title = InvoiceTitle, string? notes = null, DateTimeOffset? notesAt = null) => new
+    {
+        id, platform = "instagram", username, updatedAt = at, format = 2,
+        invoiceTitle = title, invoiceTaxNumber = taxNumber, invoiceTaxOffice = "Kadıköy",
+        invoiceEInvoiceDeclared = true, invoiceAddressSameAsShipping = false,
+        invoiceCity = "İzmir", invoiceDistrict = "Bornova", invoiceAddress = "Fatura Mah. 2. Sk. No 3",
+        invoiceChangedAt = at, notes, notesChangedAt = notesAt,
+    };
+
+    /// <summary>Satırın fatura bloğu: sekiz değer ve damga, sabit sırayla.</summary>
+    private static object?[] InvoiceColumnsOf(WpfCustomerProjection p) =>
+    [
+        p.InvoiceTitle, p.InvoiceTaxNumberProtected, p.InvoiceTaxOffice, p.InvoiceEInvoiceDeclared,
+        p.InvoiceAddressSameAsShipping, p.InvoiceCity, p.InvoiceDistrict, p.InvoiceAddress, p.InvoiceChangedAt,
+    ];
+
+    [Fact]
+    public async Task Senkronlanan_tam_blok_dokuz_kolonuyla_yazilir_vergi_nosu_sifreli()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.NewValid();
+        var t = DateTimeOffset.UtcNow;
+
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-tam", vkn, t));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var row = await db.WpfCustomerProjections.SingleAsync(x => x.Id == id);
+        (row.InvoiceTitle, row.InvoiceTaxOffice).Should().Be((InvoiceTitle, "Kadıköy"));
+        row.InvoiceEInvoiceDeclared.Should().BeTrue();
+        row.InvoiceAddressSameAsShipping.Should().BeFalse();
+        (row.InvoiceCity, row.InvoiceDistrict, row.InvoiceAddress)
+            .Should().Be(("İzmir", "Bornova", "Fatura Mah. 2. Sk. No 3"));
+        row.InvoiceChangedAt.Should().BeCloseTo(t, TimeSpan.FromMilliseconds(1));
+        row.InvoiceTaxNumberProtected.Should().StartWith("CfDJ8").And.NotContain(vkn);
+        scope.ServiceProvider.GetRequiredService<TcknProtector>().Unprotect(row.InvoiceTaxNumberProtected)
+            .Should().Be(vkn);
+    }
+
+    /// <summary>
+    /// <see cref="LicensesWpfCustomersSyncController.SyncItem.ToFields"/> dokuz fatura alanını aynı adla taşır; vergi nosunun
+    /// yerine çağıranın şifrelediği değer girer, düz vergi no hiçbir alana girmez (TCKN gibi). Yansıma: unutulan ya da
+    /// başka alana bağlanan bir eşleme burada düşer.
+    /// </summary>
+    [Fact]
+    public void ToFields_dokuz_fatura_alanini_tasir_duz_vergi_no_girmez()
+    {
+        var at = DateTimeOffset.UtcNow;
+        var vkn = TestVkn.NewValid();
+        var item = new LicensesWpfCustomersSyncController.SyncItem(
+            Guid.NewGuid(), "instagram", "ornek_hesap", null, null, null, at, Format: 2,
+            InvoiceTitle: InvoiceTitle, InvoiceTaxNumber: vkn, InvoiceTaxOffice: "Kadıköy",
+            InvoiceEInvoiceDeclared: true, InvoiceAddressSameAsShipping: false,
+            InvoiceCity: "İzmir", InvoiceDistrict: "Bornova", InvoiceAddress: "Fatura Mah. 2. Sk. No 3",
+            InvoiceChangedAt: at);
+        var cipher = $"CfDJ8{Guid.NewGuid():N}";
+
+        var fields = item.ToFields(tcknProtected: null, invoiceTaxNumberProtected: cipher);
+
+        var invoice = typeof(CustomerSyncFields).GetProperties()
+            .Where(p => p.Name.StartsWith("Invoice", StringComparison.Ordinal)).ToList();
+        invoice.Should().HaveCount(9, "blok sekiz parça ve damga");
+        foreach (var property in invoice)
+        {
+            var expected = property.Name == nameof(CustomerSyncFields.InvoiceTaxNumberProtected)
+                ? cipher
+                : typeof(LicensesWpfCustomersSyncController.SyncItem).GetProperty(property.Name)!.GetValue(item);
+            property.GetValue(fields).Should().NotBeNull($"{property.Name} taşınır").And.Be(expected, property.Name);
+        }
+        typeof(CustomerSyncFields).GetProperties().Select(p => p.GetValue(fields)).OfType<string>()
+            .Should().NotContain(v => v.Contains(vkn), "düz vergi no alanlara asla girmez");
+    }
+
+    /// <summary>
+    /// Bozuk vergi no (yalnız rakam ve 10/11 hane değil, <c>VknValidator.IsWellFormed</c>) bloğu HİÇ gelmemiş sayar: değer
+    /// de damga da düşer (TCKN'nin 11 karakter kuralı). Damga taşınıp değer tutulsaydı sunucu ile istemci aynı damgada
+    /// farklı blokta kalırdı. Parti reddedilmez, aynı öğenin öbür birimleri yazılır, geçerli blok silinmez.
+    /// </summary>
+    [Theory]
+    [InlineData("12345")]
+    [InlineData("on-iki-hane")]
+    [InlineData("12a4567890")]
+    public async Task Bozuk_vergi_no_blogun_degerini_ve_damgasini_dusurur_mevcut_blok_kalir(string label)
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.NewValid();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-bozuk", vkn, t));
+        var before = InvoiceColumnsOf((await RowsAsync(licenseId)).Single());
+
+        var later = t.AddMinutes(1);
+        await PostAsync(client, licenseId,
+            InvoiceItem(id, "fatura-bozuk", MalformedTaxNumberOf(label), later, title: "Başka Unvan",
+                notes: "kapıda teslim", notesAt: later));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var row = await db.WpfCustomerProjections.AsNoTracking().SingleAsync(x => x.Id == id);
+        InvoiceColumnsOf(row).Should().Equal(before, "bozuk blok hiç gelmemiş sayılır: damga da ilerlemez");
+        scope.ServiceProvider.GetRequiredService<TcknProtector>().Unprotect(row.InvoiceTaxNumberProtected)
+            .Should().Be(vkn);
+        row.Notes.Should().Be("kapıda teslim", "öğenin öbür birimleri yazılır");
+    }
+
+    /// <summary>Teori satırının bozuk vergi nosu. Satır üretilen değeri değil etiketini taşır: xUnit satırın değerini testin
+    /// görünen adına koyar. Sabit satırlar olduğu gibi geçer; bilinmeyen etiket atar.</summary>
+    private static string MalformedTaxNumberOf(string label) => label switch
+    {
+        "on-iki-hane" => TestPhone.Digits(12),
+        "12345" or "12a4567890" => label,
+        _ => throw new ArgumentOutOfRangeException(nameof(label), label, "bilinmeyen satır etiketi"),
+    };
+
+    /// <summary>
+    /// Bu özellikten önceki biçim 2 istemcisi fatura alanlarını hiç yazmaz (değer ve damga yok): sunucudaki blok — başka
+    /// bir bilgisayarın formdan yazdığı — dokuz kolonuyla aynen kalır; öbür birimler daha yeni damgalarıyla yazılır
+    /// (spec §9: eski masaüstü bloğu göndermez ve hiçbir şeyi ezmez).
+    /// </summary>
+    [Fact]
+    public async Task Eski_istemci_fatura_alanlarini_gondermezse_blok_degismez()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await PostAsync(client, licenseId, InvoiceItem(id, "eski-istemci", TestVkn.NewValid(), t));
+        var before = InvoiceColumnsOf((await RowsAsync(licenseId)).Single());
+
+        var later = t.AddMinutes(1);
+        await PostAsync(client, licenseId, new
+        {
+            id, platform = "instagram", username = "eski-istemci", fullName = "Örnek Müşteri",
+            updatedAt = later, format = 2, fullNameChangedAt = later, notes = "kapıda teslim", notesChangedAt = later,
+        });
+
+        var row = (await RowsAsync(licenseId)).Single();
+        InvoiceColumnsOf(row).Should().Equal(before);
+        (row.FullName, row.Notes).Should().Be(("Örnek Müşteri", "kapıda teslim"), "öbür birimler yazıldı");
+    }
+
+    /// <summary>
+    /// Biçim 1 (eski sürüm, <c>ApplyLegacy</c>) fatura bloğunu bilmez: gövdede fatura alanları daha yeni damgayla gelse de
+    /// ne var olan bloğu değiştirir ne yeni satıra blok yazar.
+    /// </summary>
+    [Fact]
+    public async Task Bicim_1_gonderimi_bloga_dokunmaz()
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await PostAsync(client, licenseId, InvoiceItem(id, "bicim-bir", TestVkn.NewValid(), t));
+        var before = InvoiceColumnsOf((await RowsAsync(licenseId)).Single());
+        var later = t.AddMinutes(1);
+        object Legacy(Guid itemId, string username) => new
+        {
+            id = itemId, platform = "instagram", username, fullName = "Örnek Müşteri", phone = (string?)null,
+            address = (string?)null, updatedAt = later, format = 1,
+            invoiceTitle = "Başka Unvan", invoiceTaxNumber = TestVkn.NewValid(), invoiceTaxOffice = "Başka Daire",
+            invoiceAddressSameAsShipping = true, invoiceChangedAt = later,
+        };
+        var fresh = Guid.NewGuid();
+
+        await PostAsync(client, licenseId, Legacy(id, "bicim-bir"), Legacy(fresh, "bicim-bir-yeni"));
+
+        var rows = await RowsAsync(licenseId);
+        var existing = rows.Single(p => p.Id == id);
+        InvoiceColumnsOf(existing).Should().Equal(before);
+        existing.FullName.Should().Be("Örnek Müşteri", "biçim 1 öğe uygulandı (ApplyLegacy adı doldurdu)");
+        InvoiceColumnsOf(rows.Single(p => p.Id == fresh)).Should().AllSatisfy(v => v.Should().BeNull());
     }
 
     /// <summary>

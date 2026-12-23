@@ -8,9 +8,12 @@ namespace OrderDeck.LicenseServer.Services.Privacy;
 /// WhatsApp parolalarıyla aynı; anahtarlar SQL'den ayrı yedekleniyor) — SQL
 /// yedeği tek başına sızarsa TCKN okunamaz.
 ///
-/// Tek amaç dizesi üç kolon için bilerek ortak (Shoppers.Tc,
-/// IntakeFormSubmissions.Tckn, WpfCustomerProjections.Tckn): hepsi aynı tür
-/// değer ve birleştirme işi şifreli metni satırlar arasında taşıyor.
+/// Tek amaç dizesi beş kolon için bilerek ortak (Shoppers.Tc,
+/// IntakeFormSubmissions.Tckn, IntakeFormSubmissions.InvoiceTaxNumberProtected,
+/// WpfCustomerProjections.Tckn, WpfCustomerProjections.InvoiceTaxNumberProtected):
+/// hepsi aynı tür değer (şahıs şirketinin vergi nosu sahibinin TC kimlik nosudur;
+/// şirket adına fatura, spec 2026-12-23 §9) ve birleştirme işi şifreli metni
+/// satırlar arasında taşıyor.
 /// NetgsmAccountService'teki 'her alana ayrı amaç' kuralının bilinçli
 /// istisnası — ayırmak mevcut her satırı çözülemez yapar.
 ///
