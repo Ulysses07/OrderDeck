@@ -175,7 +175,8 @@ public sealed record UsernameFixAccountDto(string CustomerId, string? Handle);
 /// <see cref="Handle"/> ise her zaman ön seçimle (ad soyad çakışıyorsa T'ninki) hesaplanır ve kesin değer gibi gelir. Bilinen
 /// fark, seyrek: temsil satırı okunabilir adı olmayan, kanal kimlikli bir YouTube satırıysa tanıtıcı ada ya da ad soyada düşer
 /// (<see cref="CustomerIdentity.HandleOf"/>); operatör R'nin ad soyadını seçerse kart önizlemedekinden başka bir tanıtıcı
-/// gösterebilir. Sözleşme bilerek değişmez (alan null olmaz); kuralı <c>UsernameFixPreviewService.TitleOf</c>.
+/// gösterebilir. Sözleşme bilerek değişmez (seçime bağlı tanıtıcı bu durumda null'a çevrilmez); kuralı
+/// <c>UsernameFixPreviewService.TitleOf</c>.
 /// </summary>
 public sealed record UsernameFixRepresentativeDto(string CustomerId, string? Handle, string? DisplayName);
 
@@ -205,8 +206,8 @@ public sealed record UsernameFixCardDto(
 /// <param name="ConflictSeenAt">Eski yazımla ve farklı telefonla gelen son formun alınış anı; yoksa null.</param>
 /// <param name="TargetCustomerId">Takma adın güncel hedefi ("N" hex; spec §15'e ek): gruplu kartın başlığı temsil satırını
 /// gösterir, Kaldır onayı ise takma adın bağlı olduğu hesabı söyler.</param>
-/// <param name="TargetHandle">Hedefin tanıtıcısı; kullanıcı adı okunamayan hedefte null (panel "Bilinmeyen hesap"
-/// yazar).</param>
+/// <param name="TargetHandle">Hedefin tanıtıcısı; kullanıcı adı okunamayan hedefte null (panel Kaldır onayında hesap adı
+/// yazmaz: "bu hesaba"; silinmiş hedefte de aynı).</param>
 public sealed record UsernameAliasDto(
     Guid AliasId, string Platform, string Handle, DateTimeOffset CreatedAt, DateTimeOffset? ConflictSeenAt,
     string TargetCustomerId, string? TargetHandle);

@@ -309,14 +309,16 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         // koşar; partinin projeksiyon evresi (ApplyProjectionsAsync) izleyicide
         // güncellenen asıl kayıtları bulur (UpdatedCanonicalIds). Küme boşsa (yalnız
         // ekleyen parti) aynı geçiş referans evresiyle (ApplyReferencesAsync: taşıma,
-        // yeniden kanıt) tamamlanır, bugünkü yol: kilit ve işlem yok. Doluysa işlem
-        // açılır, küme DefaultTimeout (5 sn) içinde kilitlenir, izleyici temizlenir ve
-        // parti kilit altında taze okumayla bütünüyle yeniden uygulanır; referans
-        // evresi kümeyi değiştirmediği için ilk geçişte koşmaz, kopya ağırlıklı parti
-        // taşımaları iki kez ödemez. İkinci geçiş kilitli kümede olmayan bir satırı
-        // güncelliyorsa deneme geri alınır, küme genişler ve döngü bir kez daha
-        // dener; bitince 409. Kilit süresinde alınamazsa (SalesCommandRejection)
-        // bugünkü çakışma yanıtı, bilgisayar sonraki turda yeniden gönderir.
+        // yeniden kanıt) tamamlanır, bugünkü yol: kilit ve işlem yok. Referans
+        // evresinden sonra küme bellekte yeniden hesaplanır; dolduysa parti kilitsiz
+        // kaydedilmez, kilitli yola geçer. Doluysa işlem açılır, küme DefaultTimeout
+        // (5 sn) içinde kilitlenir, izleyici temizlenir ve parti kilit altında taze
+        // okumayla bütünüyle yeniden uygulanır; referans evresi kümeyi değiştirmediği
+        // için ilk geçişte koşmaz, kopya ağırlıklı parti taşımaları iki kez ödemez.
+        // İkinci geçiş kilitli kümede olmayan bir satırı güncelliyorsa deneme geri
+        // alınır, küme genişler ve döngü bir kez daha dener; bitince 409. Kilit
+        // süresinde alınamazsa (SalesCommandRejection) bugünkü çakışma yanıtı,
+        // bilgisayar sonraki turda yeniden gönderir.
         // Paylaşımlı kipler birbirini beklemez: iki bilgisayarın itişi birbirine
         // takılmaz. Politika kapalıysa (yalnız yük ölçümünün tabanı) bugünkü yol.
         //
@@ -847,12 +849,12 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                     continue;
                 }
 
-                // Username/Platform mevcut Id'de GÜNCELLENMEZ: tel üstünde bir
-                // satırın adı değişmez. WPF adı yalnız bekleyen kopyanın yerel
-                // kimliğini emekliye ayırırken değiştirir, o da yalnız yerelde
-                // (CustomerSyncRepository.RetireIdentity, bütün dal düzeltmesi
-                // madde 30): emekli ad cihazdan çıkmaz (gönderim özgün adı
-                // götürür, etiket gönderimi Label.Username'i kullanır). Ad burada
+                // Username/Platform mevcut Id'de GÜNCELLENMEZ. WPF adı yalnız
+                // bekleyen kopyanın yerel kimliğini emekliye ayırırken değiştirir,
+                // o da yalnız yerelde (CustomerSyncRepository.RetireIdentity,
+                // bütün dal düzeltmesi madde 30): emekli ad tele çıkmaz (gönderim
+                // özgün adı, sunucu sınırına sığmak için kırpılmış olabilir,
+                // götürür; etiket gönderimi Label.Username'i kullanır). Ad burada
                 // güncellenseydi kimlik anahtarı başka bir asıl kaydın üstüne
                 // kayabilirdi.
                 if (Merge(current, item, viaCopy: false)) current.UpdatedAt = item.UpdatedAt;

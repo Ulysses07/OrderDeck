@@ -104,7 +104,8 @@ public enum UsernameAliasRemoval
 ///   Takma ad indeksinin ihlali (<see cref="CustomerUsernameAliasIndex.IsViolation(DbUpdateException)"/>: ön koşulun okumasından
 ///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Hepsinde, ilişkisel sağlayıcıda,
 ///   işlem geri alınır ve hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. InMemory'de (testler) işlem
-///   yoktur: yanıt yine 409'dur ama R'nin ilk kaydı kalır. Kişi kapsamlı satış komutları 2. adımın kargo kilidinde bekler, bu
+///   de atomik kayıt da yoktur: yanıt yine 409'dur, ama çakışmadan önce yazılanlar (R'nin ilk kaydı, ikinci kaydın çakışan
+///   satırdan önceki satırları) kalır. Kişi kapsamlı satış komutları 2. adımın kargo kilidinde bekler, bu
 ///   yarışa girmez.</item>
 ///   <item>Commit'ten sonra geç yazım süpürmesi (<see cref="UsernameFixSweepJob"/>, spec §10): kilit almayan bir yazıcının
 ///   (panelin Bakiye Ekle'si gibi) T'yi commit'ten önce çözüp taşımanın okumasından sonra yazdığı kayıt kopyada kalmasın diye
@@ -190,7 +191,8 @@ public sealed class UsernameFixService(
         }
 
         // 3–6 kilit altında, tek işlemde. 7: commit'ten önce düşen yazım 409'dur (WriteRejected): jeton çakışması ve kilitlenme
-        //    kurbanı stale, takma ad indeksinin ihlali not-eligible + alias-exists. İşlem geri alınır, hiçbir şey yazılmaz.
+        //    kurbanı stale, takma ad indeksinin ihlali not-eligible + alias-exists. İşlem geri alınır, hiçbir şey yazılmaz
+        //    (ilişkisel sağlayıcıda).
         UsernameFixSubject held;
         CustomerIdentityMerger.RepointCounts counts;
         UsernameFixLinkResult linked;
@@ -566,7 +568,9 @@ public sealed class UsernameFixService(
 
     /// <summary>
     /// Kilitli bölümün yazımı commit'ten önce düştü (plan Görev 7 adım 7): ilişkisel sağlayıcıda işlem geri alınır (çağıranın
-    /// <c>await using</c>'i; kilitlenme kurbanında sunucu zaten geri almıştır). InMemory'de işlem yoktur, R'nin ilk kaydı kalır.
+    /// <c>await using</c>'i; kilitlenme kurbanında sunucu zaten geri almıştır). InMemory'de (testler) işlem de atomik kayıt da
+    /// yoktur: yanıt yine 409'dur, ama çakışmadan önce yazılanlar (R'nin ilk kaydı, ikinci kaydın çakışan satırdan önceki
+    /// satırları) kalır.
     /// İzleyici boşaltılır: yarım uygulanmış düzeltme bu istekteki sonraki bir kayıtla diske inmesin. Günlüğe yalnız Id, neden
     /// ve varlık türü; istisnanın iletisi yazılmaz (indeks ihlalinde anahtarın değerini, yani kullanıcı adını taşır).
     /// </summary>

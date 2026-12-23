@@ -221,8 +221,15 @@ OrderReturns__MinClientVersion=
 # uygulama uçlarını açar: kapalıyken onlar 404 döner ve kartta düzeltme girişi
 # çıkmaz. Takma adları kapatmaz: takma ad bakışı (form, senkron itişi, Shopper),
 # kartın "eski yazım" satırı ve çakışma uyarısı, Kaldır ve kimlik kuralı her
-# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır. Açmak ya da
-# geri dönüşte kapatmak için `true`/`false` yaz ve
+# zaman çalışır; yapılmış düzeltmeler ve taşınan siparişler kalır.
+# ÖN KOŞUL: anahtar genel bir anahtardır; BÜTÜN lisansların bütün masaüstleri
+# 055'i taşıyan masaüstü sürümünde (ilk sürüm 0.9.16) olmadan true yapma. Eski
+# sürümdeki bilgisayar, hedefi yerelde olmayan yönlendirmeyi kaybeder: yanlış
+# yazılmış satır (T) orada öksüz kalır, gerçek hesabın (R) KVKK silmesi ona
+# ulaşmaz, aynı yazımlı başka bir kayıt inerse T ona karışabilir. Açmadan önce
+# her lisansın replika sürümlerini `sales-sync status --license <id>` ile
+# denetle (etkinleştirmesi iptal edilmiş bilgisayar sayılmaz). Geri dönüşte
+# false güvenlidir. Açmak ya da geri dönüşte kapatmak için `true`/`false` yaz ve
 # `docker compose up -d license-server`.
 CustomerUsernameFix__Enabled=
 

@@ -16,10 +16,13 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// ya da KVKK ile silinmişse liste boştur.
 ///
 /// <para><b>Terim</b> kırpılır, baştaki <c>@</c> atılır. Boşsa yalnız T'nin aynı platformdaki grup üyeleri (T asıl ve
-/// grupluysa); aranabilir karakteri (harmanda ağırlığı olan Latin, Yunan, Kiril ve Arap harfleri, rakam, <c>_</c>, <c>.</c>;
-/// <see cref="IsSearchable"/>) <see cref="MinQueryLength"/>'ten azsa boş liste. Eşleşme kullanıcı adı, görünen ad ya da ad
-/// soyadın terimi düz metin olarak içermesidir (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır,
-/// harf büyüklüğü kolonun harmanına göre önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
+/// grupluysa); aranabilir karakteri (<see cref="IsSearchable"/>) <see cref="MinQueryLength"/>'ten azsa boş liste. Aranabilir
+/// karakter şunlardır: izin listesindeki aralıkların (<see cref="SearchableRanges"/>) harf ve rakamları, <c>_</c> ve
+/// <c>.</c>; hepsi harmanda ağırlıklıdır (ilişkisel test denetler). Ağırlıklı olup listede olmayanlar sayılmaz: ör. Vietnamca
+/// harfler (Latin Genişletilmiş Ek, U+1E00–U+1EF9), İbrani, Ermeni, Gürcü ve CJK harfleri.
+/// Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi düz metin olarak içermesidir
+/// (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun harmanına göre
+/// önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
 /// (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) içerir. Telefon tam eşleşir: terim <see cref="PhoneNormalizer.TryNormalize"/>
 /// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni). Süslü yazılı
 /// adlar (ek düzlemin harfleri, BMP'nin küçük büyük harf süslü yazısı; <see cref="SearchableLength"/>) ve öbür yazı
@@ -114,12 +117,13 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
     }
 
     /// <summary>
-    /// Aranabilir sayılan yazı sistemleri, kod noktası aralıklarıyla; aralıkların yalnız harf ve rakamları (ve <c>_</c>, <c>.</c>)
-    /// sayılır. Hepsi kullanıcı adı, görünen ad ve ad soyad kolonlarının harmanında (veritabanının varsayılanı
-    /// <c>SQL_Latin1_General_CP1_CI_AS</c>; bu kolonlara harman verilmez) ağırlık taşır: aralıklar o harmanın gerçek SQL
-    /// Server'da ağırlık verdiği bölümlerdir ve her sayılan karakter orada denetlenir (<c>UsernameFixCandidateRelationalTests</c>).
-    /// Bu bloklarda da sonradan eklenmiş harflerin ağırlığı yoktur (ör. U+01F6, U+0218, U+040D, U+04D8); aralıklar onları
-    /// dışarıda bırakır.
+    /// Aranabilir sayılan yazı sistemleri, kod noktası aralıklarıyla (izin listesi); aralıkların yalnız harf ve rakamları (ve
+    /// <c>_</c>, <c>.</c>) sayılır. Hepsi kullanıcı adı, görünen ad ve ad soyad kolonlarının harmanında (veritabanının
+    /// varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>; bu kolonlara harman verilmez) ağırlık taşır ve her sayılan karakter
+    /// gerçek SQL Server'da denetlenir (<c>UsernameFixCandidateRelationalTests</c>). Liste, harmanın ağırlık verdiği harflerin
+    /// yalnız bir alt kümesidir: ağırlıklı olup listede olmayanlar sayılmaz (ör. Vietnamca harfler U+1E00–U+1EF9, İbrani,
+    /// Ermeni, Gürcü ve CJK harfleri) ve yalnız onlardan oluşan terim boş liste alır. Bu bloklarda da sonradan eklenmiş
+    /// harflerin ağırlığı yoktur (ör. U+01F6, U+0218, U+040D, U+04D8); aralıklar onları dışarıda bırakır.
     /// </summary>
     private static readonly (int First, int Last)[] SearchableRanges =
     [
