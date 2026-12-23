@@ -46,6 +46,11 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <para><b>Yazım düzeltme alanı (<c>usernameFix</c>; spec 2026-12-22 §9 #9, §15; plan Görev 13).</b> Kart, düzeltmenin
 /// girişini ve kişinin "eski yazım" satırlarını taşır (<see cref="UsernameFixCardDto"/>); kural
 /// <see cref="UsernameFixCardAsync"/>'tedir. Yazım düzeltmesinin kapatma anahtarından bağımsızdır.</para>
+///
+/// <para><b>Kimlik kuralı (spec 2026-12-22 §7; plan Görev 14).</b> Kimliği siparişten okunan kişide (tek hesaplı, siparişli)
+/// en yeni sipariş kişinin asıl kaydına hedeflenen bir takma adın yazımını taşıyorsa (düzeltmenin R'ye taşıdığı T siparişi)
+/// kimlik asıl kaydınkidir (<see cref="UsernameIdentityRule"/>; liste sayfası başına tek takma ad sorgusu). Gruplu ve
+/// siparişsiz kişi zaten temsil satırının projeksiyonundan okunur. Anahtardan bağımsızdır.</para>
 /// </summary>
 [ApiController]
 [Route("api/panel/customers")]
@@ -61,10 +66,11 @@ public sealed class PanelCustomersController : ControllerBase
     private readonly IOptionsMonitor<CustomerPersonScopeOptions> _personOptions;
     private readonly UsernameAliasReader _aliases;
     private readonly IOptionsMonitor<CustomerUsernameFixOptions> _fixOptions;
+    private readonly UsernameIdentityRule _identityRule;
 
     public PanelCustomersController(LicenseDbContext db, CustomerIdResolver customerIds, PersonScopeReader persons,
         IOptionsMonitor<CustomerPersonScopeOptions> personOptions, UsernameAliasReader aliases,
-        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions)
+        IOptionsMonitor<CustomerUsernameFixOptions> fixOptions, UsernameIdentityRule identityRule)
     {
         _db = db;
         _customerIds = customerIds;
@@ -72,6 +78,7 @@ public sealed class PanelCustomersController : ControllerBase
         _personOptions = personOptions;
         _aliases = aliases;
         _fixOptions = fixOptions;
+        _identityRule = identityRule;
     }
 
     public sealed record CustomerSummaryDto(
@@ -418,7 +425,8 @@ public sealed class PanelCustomersController : ControllerBase
     }
 
     /// <summary>Pass 2: kimliği siparişten okunacak satırların (tek hesaplı siparişli kişi) DisplayName / Username /
-    /// Platform'u, kişinin sipariş anahtarlarındaki en güncel siparişten.</summary>
+    /// Platform'u, kişinin sipariş anahtarlarındaki en güncel siparişten; kimlik kuralıyla (sınıf özeti, "Kimlik kuralı";
+    /// anahtar satırın temsil satırı, yani kişinin asıl kaydı).</summary>
     private async Task<List<CustomerAggRow>> WithOrderIdentitiesAsync(
         List<Guid> licenseIds, List<CustomerAggRow> rows, CancellationToken ct)
     {
@@ -427,6 +435,8 @@ public sealed class PanelCustomersController : ControllerBase
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var identities = await LoadLatestIdentitiesAsync(licenseIds, keys, ct);
+        var rule = await _identityRule.LoadAsync(
+            licenseIds, rows.Where(r => !r.IdentityKnown).Select(r => r.CustomerId).ToList(), ct);
         return rows.Select(r =>
         {
             if (r.IdentityKnown) return r;
@@ -434,7 +444,9 @@ public sealed class PanelCustomersController : ControllerBase
             foreach (var key in r.OrderKeys)
                 if (identities.TryGetValue(key, out var id) && (latest is null || id.UpdatedAt > latest.Value.UpdatedAt))
                     latest = id;
-            return latest is { } l ? r with { DisplayName = l.DisplayName, Username = l.Username, Platform = l.Platform } : r;
+            if (latest is not { } l) return r;
+            var (platform, username, displayName) = rule.Resolve(r.CustomerId, l.Platform, l.Username, l.DisplayName);
+            return r with { DisplayName = displayName, Username = username, Platform = platform };
         }).ToList();
     }
 
@@ -624,13 +636,21 @@ public sealed class PanelCustomersController : ControllerBase
         // Display identity — order satırlarından en güncel (UpdatedAt en yeni)
         // DisplayName + Username + Platform al. Gruplu kişi listedeki gibi temsil
         // satırının kimliğiyle görünür (en yeni sipariş başka hesabın olabilir).
+        // Tek hesapta kimlik kuralı (sınıf özeti): takma ada eşleşen taşınan
+        // sipariş kimliği belirlemez, asıl kayıt (temsil satırı) belirler.
         var latestOrder = await ordersQuery
             .OrderByDescending(o => o.UpdatedAt)
             .Select(o => new { o.DisplayName, o.Username, o.Platform })
             .FirstAsync(ct);
-        var identity = person.IsGrouped && representative is not null
-            ? new { DisplayName = personName, representative.Username, representative.Platform }
-            : latestOrder;
+        (string? DisplayName, string Username, string Platform) identity;
+        if (person.IsGrouped && representative is not null)
+            identity = (personName, representative.Username, representative.Platform);
+        else
+        {
+            var (platform, username, displayName) = (await _identityRule.LoadAsync(licenseIds, [person.Representative], ct))
+                .Resolve(person.Representative, latestOrder.Platform, latestOrder.Username, latestOrder.DisplayName);
+            identity = (displayName, username, platform);
+        }
 
         // Aggregate counts/totals — basılmış, iptal değil, kargo ücreti değil,
         // tentative değil olanları gerçek satış say.

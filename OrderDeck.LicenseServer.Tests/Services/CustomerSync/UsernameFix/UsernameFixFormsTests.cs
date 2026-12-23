@@ -19,7 +19,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// Yazım düzeltmesinin form yolları (spec 2026-12-22 §9 #6–#7, §13; S5 kural 2–3; plan Görev 11). Düzeltmeden sonra T
 /// (yanlış yazım) R'nin (gerçek hesap) kopyasıdır; düzeltme kaydının gönderim listesindeki formlar masaüstüne giden akışta
 /// (<c>GET api/v1/me/form-submissions</c>) R'nin güncel adıyla iner, böylece yeni bilgisayar formu oynatınca T geri doğmaz.
-/// Liste iki yerden dolar: düzeltme anında T'nin formları (burada elle kurulur, uygulama ucu ayrı görevdir) ve form
+/// Liste iki yerden dolar: düzeltme anında T'nin formları (çoğunda elle kurulur; spec §21 testi uçtan geçer) ve form
 /// alınırken telefonu R'ninkine eşit gelen yeni gönderim. Telefonu dolu ve farklı yeni gönderim listeye girmez, takma adın
 /// çakışma işaretine (zaman ve gönderim Id'si) gider; boş telefonlu gönderim ikisine de girmez. Akış okuması hiçbir şey
 /// yazmaz, telefon karşılaştırmaz ve takma ad satırının Kaldır'ına bakmaz; kayıtlı gönderim hiç değişmez (KVKK kanıtı).
@@ -30,6 +30,9 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
 {
+    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
+    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
+
     private readonly LogApiFactory _factory;
 
     public UsernameFixFormsTests(LogApiFactory factory)
@@ -442,6 +445,70 @@ public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
         var alias = await AliasRowAsync(kit, pair.Alias.Id);
         (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(NoMark);
         (await SnapshotAsync(kit)).Should().BeEquivalentTo(before);
+    }
+
+    // ── Çok lisanslı kiracı ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Spec §21, "Çok lisanslı kiracıda form yeniden yazımı kiracı genelidir" (sahip kararı 23.12: kabul; davranışı bu
+    /// test sabitler). Form akışı kiracı başına, düzeltme kaydı lisans başınadır. Kiracının iki lisansı ve tek kayıt formu
+    /// var: eski yazımlı form L1'de T'ye katılmıştı, L2'de aynı formdan açılmış eski yazımlı satır düzeltilmeden durur.
+    /// L1'de T → R düzeltmesi uçtan yapılır: kayıt ve takma ad yalnız L1'dedir, L2'nin satırına dokunulmaz. Akış isteği
+    /// lisans taşımaz (L1'in ve L2'nin bilgisayarları kiracının aynı isteğini atar): akış gönderimi R'nin adıyla verir,
+    /// L2'nin bilgisayarlarına da öyle iner. L1 kiracının ikinci lisansıdır; yeniden yazımı kiracının ilk lisansının
+    /// kayıtlarına daraltan bir akış L1'in kaydını görmezdi. Uç anahtar kapalıyken 404 olduğundan düzeltme anahtarı açık
+    /// bir kopya host'tan (aynı veritabanı) gider; akış anahtar kapalıyken okunur.
+    /// </summary>
+    [Fact]
+    public async Task Cok_lisansli_kiracida_L1_duzeltmesi_akista_kiraci_genelinde_uygulanir()
+    {
+        var l2 = await CreateAsync(_factory);
+        var l1 = await l2.SecondLicenseAsync();
+        var licenses = new[] { l1.LicenseId, l2.LicenseId };
+        var issuedAt = await l1.Sales.ReadDbAsync(db => db.Licenses.AsNoTracking()
+            .Where(l => licenses.Contains(l.Id)).ToDictionaryAsync(l => l.Id, l => l.IssuedAt));
+        issuedAt[l2.LicenseId].Should().BeBefore(issuedAt[l1.LicenseId],
+            "ön koşul: düzeltme kiracının ikinci lisansında");
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await l1.RowAsync(wrongName, phone);
+        var real = await l1.RowAsync(realName);
+        var unfixed = await l2.RowAsync(wrongName, phone);
+        var form = await SettledFormAsync(l1, phone, f =>
+        {
+            f.InstagramUsername = wrongName;
+            f.Username = wrongName;
+        });
+
+        await using (var on = _factory.WithWebHostBuilder(builder => builder.UseSetting(EnabledKey, "true")))
+        {
+            using var client = on.CreateClient();
+            client.DefaultRequestHeaders.Authorization = l1.Sales.Client.DefaultRequestHeaders.Authorization;
+            using var fix = await l1.PostFixAsync(wrong.Id, await l1.FixBodyAsync(wrong, real), client);
+            fix.StatusCode.Should().Be(HttpStatusCode.OK, await fix.Content.ReadAsStringAsync());
+        }
+
+        var written = await l1.Sales.ReadDbAsync(async db => new
+        {
+            Records = await db.CustomerUsernameFixRecords.AsNoTracking().Where(r => licenses.Contains(r.LicenseId))
+                .Select(r => new { r.Id, r.LicenseId, r.WrongCustomerId, r.RealCustomerId }).ToListAsync(),
+            AliasLicenses = await db.CustomerUsernameAliases.AsNoTracking().Where(a => licenses.Contains(a.LicenseId))
+                .Select(a => a.LicenseId).ToListAsync(),
+        });
+        var record = written.Records.Should().ContainSingle("düzeltme kaydı lisans başınadır: L2'de yok").Subject;
+        (record.LicenseId, record.WrongCustomerId, record.RealCustomerId)
+            .Should().Be((l1.LicenseId, wrong.Id, real.Id));
+        written.AliasLicenses.Should().Equal(new[] { l1.LicenseId }, "takma ad da yalnız L1'de");
+        (await ListedAsync(l1, record.Id)).Should().Equal(new[] { form.Id }, "T'nin formu L1'in kaydının listesinde");
+        var untouched = await l2.ReloadAsync(unfixed);
+        (untouched.MergedIntoId, untouched.Username).Should().Be(((Guid?)null, wrongName),
+            "L2 kişiyi düzeltmedi: eski yazımlı satırı asıl kayıt olarak kalır");
+
+        var flow = await FlowAsync(l2);
+        flow.Single(i => i.Id == form.Id).Should().BeEquivalentTo(new FlowItem(
+                form.Id, realName, form.FullName, form.Phone, YouTubeUsername: null, InstagramUsername: realName,
+                FacebookUsername: null, TikTokUsername: null, YouTubeChannelId: null),
+            "akış kiracı başınadır: L1'in kaydı kiracının bütün bilgisayarlarının çektiği akışta uygulanır");
     }
 }
 
