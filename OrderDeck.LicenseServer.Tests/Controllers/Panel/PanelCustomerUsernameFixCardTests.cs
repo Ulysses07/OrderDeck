@@ -29,11 +29,6 @@ public sealed class PanelCustomerUsernameFixCardTests :
     IClassFixture<PanelCustomerUsernameFixCardTests.EnabledFactory>,
     IClassFixture<PanelCustomerUsernameFixCardTests.DisabledFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
-    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
-
     /// <summary><c>usernameFix</c>'in alanları (spec §15).</summary>
     private static readonly string[] FixFields = ["fixEnabled", "wrongCandidateIds", "aliases"];
 
@@ -304,9 +299,6 @@ public sealed class PanelCustomerUsernameFixCardTests :
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
-    private static string AliasPath(Guid customerId, Guid aliasId) =>
-        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
     /// <summary>Ön koşul: kapalı fabrikada anahtar gerçekten kapalı (varsayılan yapılandırma).</summary>
     private void ExpectDisabled() =>
         _off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
@@ -319,30 +311,6 @@ public sealed class PanelCustomerUsernameFixCardTests :
             var row = await db.CustomerUsernameAliases.SingleAsync(a => a.Id == alias.Id);
             (row.ConflictSeenAt, row.ConflictSubmissionId) = (seenAt, Guid.NewGuid());
         });
-
-    /// <summary>T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra gönderim); yazılan takma adın Id'si.</summary>
-    private static async Task<Guid> FixAsync(
-        UsernameFixTestKit kit, WpfCustomerProjection wrong, WpfCustomerProjection real)
-    {
-        using var resp = await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real));
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return Parse(raw).GetProperty("aliasId").GetGuid();
-    }
-
-    private static async Task<JsonElement> CardAsync(UsernameFixTestKit kit, Guid customerId) =>
-        (await CardRawAsync(kit, customerId)).Card;
-
-    /// <summary>Kiracının kartı: ham gövde ve ayrıştırılmış hâli.</summary>
-    private static async Task<(string Raw, JsonElement Card)> CardRawAsync(UsernameFixTestKit kit, Guid customerId)
-    {
-        using var resp = await kit.Sales.Client.GetAsync($"/api/panel/customers/{customerId:N}");
-        var raw = await resp.Content.ReadAsStringAsync();
-        resp.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        return (raw, Parse(raw));
-    }
-
-    private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
 
     private static IEnumerable<string> FieldsOf(JsonElement element) => element.EnumerateObject().Select(p => p.Name);
 

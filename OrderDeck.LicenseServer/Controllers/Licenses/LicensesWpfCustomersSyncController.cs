@@ -399,7 +399,7 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             {
                 _logger.LogInformation(
                     "Müşteri senkronu eşzamanlı bir yazımla çakıştı (lisans {LicenseId}, varlık {Entities}); parti taze okumayla bir kez yeniden uygulanıyor",
-                    licenseId, ConflictingEntities(ex));
+                    licenseId, ConcurrencyConflicts.EntityNamesOf(ex));
                 _db.ChangeTracker.Clear();
             }
             catch (DbUpdateConcurrencyException ex)
@@ -409,7 +409,7 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                 _db.ChangeTracker.Clear();
                 _logger.LogWarning(
                     "Müşteri senkronu yeniden denemede de çakıştı (lisans {LicenseId}, varlık {Entities}); 409 dönülüyor",
-                    licenseId, ConflictingEntities(ex));
+                    licenseId, ConcurrencyConflicts.EntityNamesOf(ex));
                 return SyncConflict();
             }
             catch (DbUpdateException ex) when (attempt < MaxAttempts && CustomerIdentityIndex.IsViolation(ex))
@@ -1166,11 +1166,6 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
         title: "sync-conflict",
         detail: "Müşteri verisi eşzamanlı değişti; güncel durumla yeniden deneyin.",
         statusCode: StatusCodes.Status409Conflict);
-
-    /// <summary>Çakışan varlıkların tür adları — günlük için; kişisel veri
-    /// taşımaz.</summary>
-    private static string ConflictingEntities(DbUpdateConcurrencyException ex)
-        => string.Join(",", ex.Entries.Select(e => e.Metadata.ClrType.Name).Distinct());
 
     /// <summary>Sunucunun kabul sınırları = kolon sınırları (Platform 32,
     /// Username 128). İstemci aynı sınırları göndermeden önce de uygular

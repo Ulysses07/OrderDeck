@@ -340,10 +340,6 @@ public sealed class UsernameFixKeyLockRelationalTests : IAsyncLifetime
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
-    /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si.</summary>
-    private static string AliasPath(Guid customerId, Guid aliasId) =>
-        $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
     /// <summary>Kaydedilmekte olan bağlam bu takma adı kaldırıyor mu (Kaldır'ın denetim satırıyla birlikte kaydı).</summary>
     private static bool Removes(DbContext saving, Guid aliasId) =>
         saving.ChangeTracker.Entries<CustomerUsernameAlias>()

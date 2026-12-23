@@ -30,9 +30,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
 {
-    /// <summary>Kapatma anahtarının yapılandırma anahtarı (ortamda <c>CustomerUsernameFix__Enabled</c>).</summary>
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     private readonly LogApiFactory _factory;
 
     public UsernameFixFormsTests(LogApiFactory factory)
@@ -456,8 +453,11 @@ public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
     /// L1'de T → R düzeltmesi uçtan yapılır: kayıt ve takma ad yalnız L1'dedir, L2'nin satırına dokunulmaz. Akış isteği
     /// lisans taşımaz (L1'in ve L2'nin bilgisayarları kiracının aynı isteğini atar): akış gönderimi R'nin adıyla verir,
     /// L2'nin bilgisayarlarına da öyle iner. L1 kiracının ikinci lisansıdır; yeniden yazımı kiracının ilk lisansının
-    /// kayıtlarına daraltan bir akış L1'in kaydını görmezdi. Uç anahtar kapalıyken 404 olduğundan düzeltme anahtarı açık
-    /// bir kopya host'tan (aynı veritabanı) gider; akış anahtar kapalıyken okunur.
+    /// kayıtlarına daraltan bir akış L1'in kaydını görmezdi. Ters yön burada yakalanmaz: kaydı en yeni lisans (L1) tuttuğu
+    /// için en yeni lisansa ya da düzeltmeyi yapan lisansa daraltma bu testten geçer; iki lisansın kayıtlarını aynı akışta
+    /// iddia eden <see cref="UsernameFixFormsRelationalTests.Akis_ve_alinis_sorgulari_SQLe_cevrilir_sayfa_basina_sabit_sorgu"/>
+    /// yakalar (gerçek SQL). Uç anahtar kapalıyken 404 olduğundan düzeltme anahtarı açık bir kopya host'tan (aynı veritabanı)
+    /// gider; akış anahtar kapalıyken okunur.
     /// </summary>
     [Fact]
     public async Task Cok_lisansli_kiracida_L1_duzeltmesi_akista_kiraci_genelinde_uygulanir()
@@ -515,7 +515,9 @@ public sealed class UsernameFixFormsTests : IClassFixture<LogApiFactory>
 /// <summary>
 /// Yazım düzeltmesinin form testlerinin ortak tohumu ve okumaları (<see cref="UsernameFixFormsTests"/> ve
 /// <see cref="UsernameFixFormsRelationalTests"/>). Düzeltmeden sonraki hâl elle kurulur (kopya T, takma ad, düzeltme kaydı,
-/// gönderim listesi): uygulama ucu ayrı görevdir. Form akışı uçtan okunur (kiracının istemcisiyle); uç son saniyelerde
+/// gönderim listesi): testlerin çoğu bu tohumla kurar, spec §21 testi
+/// (<see cref="UsernameFixFormsTests.Cok_lisansli_kiracida_L1_duzeltmesi_akista_kiraci_genelinde_uygulanir"/>) düzeltmeyi
+/// uçtan yapar. Form akışı uçtan okunur (kiracının istemcisiyle); uç son saniyelerde
 /// yazılan gönderimleri bilerek vermez (<c>ReverseSyncCursor</c>), bu yüzden akışa girmesi gereken gönderim geriye alınır.
 /// </summary>
 internal static class UsernameFixFormsSeed

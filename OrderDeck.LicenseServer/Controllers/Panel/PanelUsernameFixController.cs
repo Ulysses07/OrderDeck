@@ -11,7 +11,9 @@ namespace OrderDeck.LicenseServer.Controllers.Panel;
 /// <summary>
 /// Panelden "Yanlış yazılmış adı düzelt" (spec 2026-12-22 §6, §15, §16): kullanıcı adı yanlış yazılmış müşteri satırı (T)
 /// gerçek hesabın (R) kopyası yapılır. Her eylem tek kural taşır: <see cref="PanelSection.Customers"/> (S2); sahip her zaman
-/// geçer. Kapsam kiracının bütün lisanslarıdır (müşteri kartıyla aynı). T ve R ham okunur
+/// geçer. Kuralı eylemden önce genel yetki filtresi (<see cref="PanelAccessFilter"/>) uygular: onun yanıtları (403
+/// <c>section-forbidden</c>, eski panelde 409 <c>panel-update-required</c>) eyleme girmediği için <c>no-store</c> taşımaz;
+/// öbür panel uçlarıyla aynı, bilinçli kabul. Kapsam kiracının bütün lisanslarıdır (müşteri kartıyla aynı). T ve R ham okunur
 /// (<see cref="UsernameFixSubjectReader"/>); müşteri sorguları burada değil <c>Services/CustomerSync/UsernameFix/</c>
 /// altındadır (<c>PersonScopeConventionTests</c>).
 ///

@@ -183,6 +183,11 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// satırına bakmaz (Kaldır listeyi durdurmaz), telefon karşılaştırmaz (liste alınış anında kuruldu), R silinmişse de
     /// çalışır (silme kullanıcı adını bırakır). Sayfa başına tek sorgu; zincirli satır varsa lisans başına çözücünün adımları
     /// ve bir ad okuması eklenir; boş girdide sorgu yok. Bir gönderimin birden çok yeniden yazımı kayıt anı sırasıyladır.
+    /// <para><b>İki lisans, aynı gönderim.</b> Kiracının iki lisansında aynı yazım iki ayrı düzeltmeyle düzeltildiyse aynı
+    /// gönderim aynı platformda iki kaydın listesinde olabilir: alınış eşleşen her etkin takma adın kaydına lisans başına ekler
+    /// (<see cref="OnSubmissionAsync"/>; düzeltmenin taraması başka kayıttakini almaz). Alanı ilk tutan yeniden yazım
+    /// belirlediği için (<see cref="NamesOf"/>) kayıt anı en eski olan kazanır; akış kiracı başına tek olduğundan iki lisansın
+    /// bilgisayarları da onun R'sinin adını alır. Belirlenimcidir, bilinçli kabul.</para>
     /// </summary>
     public async Task<ILookup<Guid, FormNameRewrite>> RewritesAsync(
         IReadOnlyCollection<Guid> submissionIds, CancellationToken ct)

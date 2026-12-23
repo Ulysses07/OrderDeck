@@ -39,8 +39,6 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixRegressionRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     /// <summary>İade edilen satışın fiyatı ve dönüş ücreti (G07): alacak 850.</summary>
     private const decimal Price = 1000m;
     private const decimal Fee = 150m;

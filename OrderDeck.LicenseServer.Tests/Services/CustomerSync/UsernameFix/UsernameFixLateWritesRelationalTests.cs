@@ -35,20 +35,18 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 [Trait("Category", "Testcontainers")]
 public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
 {
-    private const string EnabledKey = $"{CustomerUsernameFixOptions.Section}:{nameof(CustomerUsernameFixOptions.Enabled)}";
-
     /// <summary>Kancanın içindeki istek hiç gönderilmediyse kalan değer (durum 0): iddia onu yakalar.</summary>
     private static readonly (HttpStatusCode Status, string Body) NotSent = (0, "kancadaki istek gönderilmedi");
 
     private readonly SqlServerContainerFixture _sql;
-    private EnabledRelationalFactory _factory = null!;
+    private UsernameFixRaceFactory _factory = null!;
     private UsernameFixTestKit _kit = null!;
 
     public UsernameFixLateWritesRelationalTests(SqlServerContainerFixture sql) => _sql = sql;
 
     public async Task InitializeAsync()
     {
-        _factory = new EnabledRelationalFactory(await _sql.CreateDatabaseAsync());
+        _factory = new UsernameFixRaceFactory(await _sql.CreateDatabaseAsync());
         _kit = await CreateAsync(_factory);
     }
 
@@ -59,20 +57,6 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
         _kit.Sales.Client.Dispose();
         _factory.Dispose();
         return Task.CompletedTask;
-    }
-
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancaları (kayıt: <see cref="RaceSaveHook"/>,
-    /// okuma: <see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
-    private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
-    {
-        public RaceSaveHook Hook { get; } = new();
-
-        public ReadQueryHook Queries { get; } = new();
-
-        protected override IDictionary<string, string?> ExtraConfig =>
-            new Dictionary<string, string?> { [EnabledKey] = "true" };
-
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>

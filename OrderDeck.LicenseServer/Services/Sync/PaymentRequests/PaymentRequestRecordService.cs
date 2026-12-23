@@ -326,8 +326,8 @@ public sealed class PaymentRequestRecordService
     ///   (<see cref="PaymentPersonResolver"/>): öbür bilgisayarın <c>begin</c>'i kaydı PersonKey'den ya da üye
     ///   kesişiminden bulur ve <c>already-requested</c> sorusuna koyar. Üyeler = istemcinin asıl kayda çözülmüş kümesi ∪
     ///   sunucunun grubu.</item>
-    ///   <item>Kilit, <c>members-stale</c>, toplam ve kargo denetimi yok: olmuş bir isteğin olgusudur, yeni bir istek
-    ///   değil.</item>
+    ///   <item>Ödeme isteği kilidi (<c>payreq:</c>/<c>payreq-m:</c>), <c>members-stale</c>, toplam ve kargo denetimi yok: olmuş
+    ///   bir isteğin olgusudur, yeni bir istek değil. Tek kilit aşağıdaki müşteri satırı kilididir.</item>
     ///   <item>Anlar: <c>StartedAt</c> istemcinin <c>at</c>'i, şimdiye kırpılmış (bilgi ve gösterim); <c>FinishedAt</c>
     ///   sunucunun alış anı — sıralama sunucu saatiyle kalır, iki bilgisayarın saati karşılaştırılmaz.</item>
     ///   <item>Idempotent (<c>recordId</c>; özet <see cref="PaymentRequestHash.ComputeRecord"/>, sahip ayrıca
@@ -351,7 +351,12 @@ public sealed class PaymentRequestRecordService
     /// </list>
     /// Parti en çok <see cref="PaymentRequestRules.MaxBackfillBatch"/> kayıt taşır: Ws'nin geçmiş yüklemesi aynı NAT
     /// arkasındaki PC'lerin 100 istek/dk/IP bütçesinde kalır (risk 9). <c>finish</c> bu kilidi almaz: yeni kayıt açmaz ve
-    /// kaydın kişisini, üyelerini değiştirmez.
+    /// kaydın kişisini, üyelerini değiştirmez. Kalan kenar bilinçli kabul edildi: <c>finish</c> var olan kaydın durumunu ve
+    /// tutarını yazar; Unconfirmed ve NetAmount'ı yazılmış, kalanı olmadığı için kapalı bir kaydı daha büyük NetAmount'lu
+    /// ikinci bir <c>finish</c> yeniden açık yapabilir. Bu, yazım düzeltmesinin açık istek denetimi ile commit'i arasına düşerse
+    /// T'nin <c>c:T</c> anahtarlı kaydı düzeltmeden sonra açık kalır. Yeni anahtar açılmaz; kapalıdan açığa geçiş yalnız
+    /// Unconfirmed kaydın yeniden bitirilmesinde olur (pencere dar, durum yapay; <c>UsernameFixSubjectReader.ReasonsAsync</c>
+    /// özeti).
     /// </summary>
     public async Task<PaymentRequestReply> BackfillAsync(
         Guid licenseId, PaymentRequestBackfillRequest request, string? userAgent, CancellationToken ct)
