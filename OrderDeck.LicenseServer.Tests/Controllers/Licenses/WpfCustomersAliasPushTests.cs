@@ -277,6 +277,100 @@ public sealed class WpfCustomersAliasPushTests : IClassFixture<ApiFactory>
         (await LinkAsync(link)).WpfCustomerId.Should().Be(other, "olağan eşleşme: bağ eski yazımın asıl kaydına kuruldu");
     }
 
+    /// <summary>
+    /// Anahtarda asıl kayıt varken itiş takma ada bakmaz (spec §9 #1, S5 kural 4): düzeltmeden sonra eski yazımla gerçek bir
+    /// hesap X açıldı (sohbetten, telefonsuz). Yeni bir Id eski yazımla ve R'nin telefonuyla gelir; takma ad önce denenseydi
+    /// telefon kuralı tutar, satır R'ye katılırdı. Satır X'e katılır (yönlendirme X'e), telefon X'e yazılır; R'ye hiçbir şey
+    /// yazılmaz, eski yazımın asıl kaydı tek kalır.
+    /// </summary>
+    [Fact]
+    public async Task Eski_yazimda_asil_kayit_varken_itis_takma_ada_bakmaz()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        var other = await SeedAsync(licenseId, Wrong);
+        var realBefore = await RowAsync(real);
+        var row = Guid.NewGuid();
+
+        var body = await PushAsync(client, licenseId,
+            Item(row, Wrong, phone: phone, phoneChangedAt: DateTimeOffset.UtcNow));
+
+        body.Redirects.Should().ContainSingle().Which.Should().Be(new RedirectBody(row, other),
+            "anahtarın asıl kaydı var: satır ona katılır, telefonu R'ninkine eşit olsa da takma ada bakılmaz");
+        (await RowAsync(row)).MergedIntoId.Should().Be(other);
+        (await RowAsync(other)).Phone.Should().Be(phone, "veri eski yazımın asıl kaydına yazıldı");
+        (await RowAsync(real)).Should().BeEquivalentTo(realBefore, "R'ye hiçbir şey yazılmadı");
+        (await CanonicalCountAsync(licenseId, Wrong)).Should().Be(1, "eski yazımın asıl kaydı tek: X");
+    }
+
+    /// <summary>
+    /// Geriye dönük bağ yedeği yalnız etkin takma adı okur (spec §9, S5 kural 7): Kaldır'dan sonra R itilince, eski yazımla
+    /// bekleyen, doğrulanmış ve R'nin telefonuyla aynı telefonlu bağ R'ye bağlanmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kaldirdan_sonra_bekleyen_bag_takma_adla_baglanmaz()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        var alias = await FixAsync(tenantId, wrong, real);
+        await RemoveAliasAsync(alias);
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(0,
+            "Kaldır geriye dönük bağ eşleştirmesini de durdurur");
+        (await LinkAsync(link)).WpfCustomerId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// "Anahtarda asıl kayıt var" silinmiş asıl kaydı da sayar (spec S5 kural 5; projeksiyon evresinin kimlik aramasıyla aynı
+    /// koşul): eski yazımla açılmış gerçek bir hesap KVKK ile silindiyse bekleyen bağ takma adla R'ye bağlanmaz, telefonu R'yi
+    /// kanıtlasa da; bağ beklemede kalır.
+    /// </summary>
+    [Fact]
+    public async Task Eski_yazimda_silinmis_asil_kayit_varken_bekleyen_bag_takma_adla_baglanmaz()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        var purged = await SeedAsync(licenseId, Wrong);
+        await WithDbAsync(async db =>
+            (await db.WpfCustomerProjections.SingleAsync(p => p.Id == purged)).MarkPurged(DateTimeOffset.UtcNow));
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        (await PushAsync(client, licenseId, Item(real, Real))).RetroactiveMatches.Should().Be(0,
+            "anahtarın silinmiş de olsa asıl kaydı var: takma ada bakılmaz");
+        (await LinkAsync(link)).WpfCustomerId.Should().BeNull();
+    }
+
+    /// <summary>
+    /// En olağan yol (spec §9 #2): yönlendirmeyi henüz çekmemiş bilgisayar yalnız T'yi kendi Id'siyle iter. R bu partiye
+    /// yönlendirmeyle girer ve eski yazımla bekleyen, doğrulanmış, telefonu R'yi kanıtlayan bağ aynı yanıtta R'ye kurulur.
+    /// </summary>
+    [Fact]
+    public async Task Yalniz_T_itilince_bekleyen_bag_ayni_yanitta_R_ye_baglanir()
+    {
+        var (client, tenantId, licenseId) = await SetupAsync();
+        var phone = TestPhone.NewE164();
+        var real = await SeedAsync(licenseId, Real, phone: phone);
+        var wrong = await SeedAsync(licenseId, Wrong, phone: phone);
+        await FixAsync(tenantId, wrong, real);
+        var (_, link) = await PendingLinkAsync(licenseId, Wrong, phone, verified: true);
+
+        var body = await PushAsync(client, licenseId, Item(wrong, Wrong));
+
+        body.Redirects.Should().ContainSingle().Which.Should().Be(new RedirectBody(wrong, real),
+            "ön koşul: T'nin kendi Id'si R'ye yönlenir");
+        body.RetroactiveMatches.Should().Be(1, "R partiye yönlendirmeyle girdi: bağ aynı yanıtta kurulur");
+        (await LinkAsync(link)).WpfCustomerId.Should().Be(real);
+    }
+
     // ── Yardımcılar ─────────────────────────────────────────────────────────────
 
     /// <summary>Oturum açmış yayıncı, kiracı Id'si ve lisansı. Kapatma anahtarı kapalıdır: takma ad bakışı ondan

@@ -2,10 +2,14 @@ using System.Net;
 using System.Reflection;
 using FluentAssertions;
 using Hangfire;
+using Hangfire.Common;
+using Hangfire.States;
 using Hangfire.Storage.Monitoring;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -21,6 +25,7 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 /// güncel asıl kaydına taşınır, R sonradan başka bir kayda birleştiyse onunkine. Taşınan Shopper bağı asıl kaydın güncel
 /// telefonuna karşı yeniden kanıtlanır (spec §12). Süpürme tekrarlanabilir; kopya olmayan Id'ye hiçbir şey yazmaz. Başarılı
 /// düzeltme süpürmeyi beş dakika sonrasına bir kez, hemen süpürmeden önce zamanlar; zamanlanmış iş üç kez yeniden denenir.
+/// Zamanlama ya da hemen süpürme düşerse yanıt 200 kalır, uygulama tek uyarı yazar.
 /// Geç yazımlar düzeltmenin commit'inden sonra doğrudan veritabanına yazılır: kilit almayan bir yazıcının T'yi commit'ten
 /// önce çözüp sonra yazması gibi. Bakiye Ekle'nin düzeltmeyle yarışının kendisi gerçek SQL'de
 /// (<see cref="UsernameFixLateWritesRelationalTests"/>). Kapatma anahtarı açıktır. Kişisel veri yoktur: adlar kimliklerden
@@ -57,6 +62,42 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
         {
             base.ConfigureWebHost(builder);
             builder.ConfigureLogging(l => l.AddProvider(Log));
+        }
+    }
+
+    /// <summary><see cref="EnabledFactory"/> gibi, ama Hangfire istemcisi kuyruğa alamaz: zamanlama
+    /// <see cref="BackgroundJobClientException"/> atar, sarılan nedenin iletisi üretilir (<see cref="CauseMessage"/>). Testin
+    /// kendi örneğidir.</summary>
+    private sealed class FailingScheduleFactory : ApiFactory
+    {
+        public static readonly string CauseMessage = $"kuyruk-arizasi-{Guid.NewGuid():N}";
+
+        public RaceSaveHook Hook { get; } = new();
+
+        public LogRecorderProvider Log { get; } = new();
+
+        protected override IDictionary<string, string?> ExtraConfig =>
+            new Dictionary<string, string?> { [EnabledKey] = "true" };
+
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureLogging(l => l.AddProvider(Log));
+            builder.ConfigureTestServices(s =>
+            {
+                s.RemoveAll<IBackgroundJobClient>();
+                s.AddSingleton<IBackgroundJobClient, FailingJobClient>();
+            });
+        }
+
+        private sealed class FailingJobClient : IBackgroundJobClient
+        {
+            public string Create(Job job, IState state) =>
+                throw new BackgroundJobClientException("Zamanlama başarısız.", new InvalidOperationException(CauseMessage));
+
+            public bool ChangeState(string jobId, IState state, string expectedState) => true;
         }
     }
 
@@ -121,21 +162,27 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
 
     /// <summary>
     /// Süpürme yalnız kopya için çalışır: asıl kaydın ya da bilinmeyen bir Id'nin süpürmesi hiçbir satır yazmaz, damga dahil
-    /// (sipariş ve dosyanın <c>UpdatedAt</c>'i, bakiye satırının jetonu).
+    /// (sipariş ve dosyanın <c>UpdatedAt</c>'i, bakiye satırının jetonu). Koruma gözlenebilir: iş taşımaya hiç girmeden
+    /// "atlandı" satırını yazar. Taşımanın kendisi de T → T'de hiçbir şey yazmazdı; satır olmasa koruma kalksa da bu test yeşil
+    /// kalırdı.
     /// </summary>
     [Fact]
     public async Task Kopya_olmayan_Id_icin_supurme_hicbir_sey_yazmaz()
     {
         var kit = await CreateAsync(_factory);
         var row = await kit.RowAsync(phone: NewPhone());
+        var unknown = Guid.NewGuid();
         await LateWritesAsync(kit, row);
         var before = await StoredAsync(kit);
 
         await SweepAsync(kit, row.Id);
-        await SweepAsync(kit, Guid.NewGuid());
+        await SweepAsync(kit, unknown);
 
         (await StoredAsync(kit)).Should().BeEquivalentTo(before, "asıl kaydın ve bilinmeyen Id'nin süpürmesi yazmaz");
         (await kit.ReloadAsync(row)).MergedIntoId.Should().BeNull();
+        foreach (var id in new[] { row.Id, unknown })
+            SweepEntriesOf(id).Should().ContainSingle(e => e.Level == LogLevel.Information && e.Message.Contains("atlandı"),
+                "kopya olmayan Id'nin süpürmesi taşımaya girmeden atlanır");
     }
 
     /// <summary>
@@ -257,6 +304,64 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
     }
 
     /// <summary>
+    /// Hemen süpürmenin kaydı jeton çakışmasıyla düşer (plan Görev 8: "İkisinin hatası günlüğe yazılır, 200'ü bozmaz"): kanca
+    /// K2 T'ye geç bir sipariş yazar, hemen süpürmenin o siparişi taşıyan kaydından hemen önce rakip bir yazım siparişin jetonunu
+    /// (<c>SyncVersion</c>) ilerletir. Düzeltme commit edilmiştir: yanıt 200, T R'nin kopyası. Uygulama tek bir uyarı yazar:
+    /// T'nin Id'si ve hatanın türüyle, istisna nesnesi ve iletisi olmadan. Zamanlanmış iş yine kuyruktadır, taşımayı o tekrarlar.
+    /// </summary>
+    [Fact]
+    public async Task Hemen_supurme_dusunce_200_kalir_tek_uyari_is_kuyrukta()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        LateOrder late = null!;
+        late = OnImmediateSweepSave(kit, wrong, () => kit.Sales.WithDbAsync(async db =>
+            (await db.Orders.SingleAsync(o => o.Id == late.Id)).SyncVersion++));
+
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, body));
+
+        late.Id.Should().NotBeNull("kanca düzeltmenin T'yi yazan kaydında geç siparişi yazdı");
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id, "düzeltme commit edildi");
+        SweepSchedules(wrong.Id).Should().ContainSingle("zamanlanmış süpürme yine kuyrukta");
+        var warning = ServiceEntriesOf(wrong.Id).Where(e => e.Level >= LogLevel.Warning).Should().ContainSingle(
+            "hemen süpürmenin düşüşü tek uyarıdır").Subject;
+        warning.Message.Should().Contain("hemen süpürmesi düştü").And.Contain(nameof(DbUpdateConcurrencyException));
+        warning.Message.Should().NotContain("expected to affect", "istisnanın iletisi günlüğe yazılmaz");
+        warning.Exception.Should().BeNull("istisna nesnesi günlüğe verilmez");
+    }
+
+    /// <summary>
+    /// Zamanlama atar (Hangfire istemcisi kuyruğa alamaz; plan Görev 8): düzeltme commit edilmiştir, yanıt 200 kalır. Uygulama
+    /// tek bir uyarı yazar: T'nin Id'si ve sarılan nedenin türüyle (<see cref="BackgroundJobClientException"/>'ın kendisi
+    /// değil), istisna nesnesi ve iletisi olmadan. Hemen süpürme yine koşar: kanca K2'nin T'ye yazdığı geç sipariş R'ye taşınır.
+    /// </summary>
+    [Fact]
+    public async Task Zamanlama_atinca_200_kalir_tek_uyari_hemen_supurme_yine_kosar()
+    {
+        using var factory = new FailingScheduleFactory();
+        var kit = await CreateAsync(factory);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var late = OnImmediateSweepSave(factory.Hook, kit, wrong, () => Task.CompletedTask);
+
+        await ExpectOkAsync(kit.PostFixAsync(wrong.Id, body));
+
+        (await kit.ReloadAsync(wrong)).MergedIntoId.Should().Be(real.Id, "düzeltme commit edildi");
+        late.Id.Should().NotBeNull("kanca düzeltmenin T'yi yazan kaydında geç siparişi yazdı");
+        (await kit.Sales.OrderAsync(late.Id!.Value)).CustomerId.Should().Be(Hex(real), "hemen süpürme yine koştu");
+        var warning = EntriesOf(factory.Log, typeof(UsernameFixService), wrong.Id)
+            .Where(e => e.Level >= LogLevel.Warning).Should().ContainSingle("zamanlamanın düşüşü tek uyarıdır").Subject;
+        warning.Message.Should().Contain("kuyruğa alınamadı").And.Contain(nameof(InvalidOperationException));
+        warning.Message.Should().NotContain(FailingScheduleFactory.CauseMessage, "istisnanın iletisi günlüğe yazılmaz");
+        warning.Exception.Should().BeNull("istisna nesnesi günlüğe verilmez");
+    }
+
+    /// <summary>
     /// Zamanlanmış süpürmenin tekrar sayısı açıkça yazılıdır (spec §20; <c>BankJobsDiTests</c> deseni): iş üç kez yeniden
     /// denenir, sonra başarısız olur. Hangfire'ın küresel varsayılanı (10 deneme, saatlere yayılan) devreye girmez.
     /// </summary>
@@ -322,30 +427,38 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
     /// kaydının hemen önünde T'ye geç bir sipariş yazılır (taşımanın okumasından sonra gelen yazım); o siparişi taşıyan kayıt
     /// hemen süpürmenin kaydıdır, eylem onun önünde koşar.
     /// </summary>
-    private LateOrder OnImmediateSweepSave(UsernameFixTestKit kit, WpfCustomerProjection wrong, Func<Task> action)
+    private LateOrder OnImmediateSweepSave(UsernameFixTestKit kit, WpfCustomerProjection wrong, Func<Task> action) =>
+        OnImmediateSweepSave(_factory.Hook, kit, wrong, action);
+
+    /// <summary><see cref="OnImmediateSweepSave(UsernameFixTestKit, WpfCustomerProjection, Func{Task})"/>, verilen fabrikanın
+    /// kancasıyla.</summary>
+    private static LateOrder OnImmediateSweepSave(
+        RaceSaveHook hook, UsernameFixTestKit kit, WpfCustomerProjection wrong, Func<Task> action)
     {
         var late = new LateOrder();
-        OnSave(saving => Writes(saving, wrong.Id), async _ =>
+        OnSave(hook, saving => Writes(saving, wrong.Id), async _ =>
         {
             var order = await kit.OrderAsync(wrong);
             late.Id = order.Id;
-            OnSave(saving => Moves<Order>(saving, order.Id), _ => action());
+            OnSave(hook, saving => Moves<Order>(saving, order.Id), _ => action());
         });
         return late;
     }
 
     /// <summary>Kancayı <paramref name="match"/>'i tutan ilk kayda kurar; araya giren öbür kayıtlar kancayı yeniden kurar ve
     /// geçer.</summary>
-    private void OnSave(Func<DbContext, bool> match, Func<DbContext, Task> action)
+    private void OnSave(Func<DbContext, bool> match, Func<DbContext, Task> action) => OnSave(_factory.Hook, match, action);
+
+    private static void OnSave(RaceSaveHook hook, Func<DbContext, bool> match, Func<DbContext, Task> action)
     {
         Func<DbContext, Task>? arm = null;
         arm = saving =>
         {
             if (match(saving)) return action(saving);
-            _factory.Hook.Once(arm!);
+            hook.Once(arm!);
             return Task.CompletedTask;
         };
-        _factory.Hook.Once(arm);
+        hook.Once(arm);
     }
 
     /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
@@ -360,10 +473,14 @@ public sealed class UsernameFixSweepJobTests : IClassFixture<UsernameFixSweepJob
                       && e.Property("CustomerId").IsModified);
 
     /// <summary>Uygulama servisinin T'yi anan günlük satırları.</summary>
-    private List<LogEntry> ServiceEntriesOf(Guid wrongId) =>
-        _factory.Log.Entries
-            .Where(e => e.Category == typeof(UsernameFixService).FullName && e.Message.Contains(wrongId.ToString()))
-            .ToList();
+    private List<LogEntry> ServiceEntriesOf(Guid wrongId) => EntriesOf(_factory.Log, typeof(UsernameFixService), wrongId);
+
+    /// <summary>Süpürme işinin T'yi anan günlük satırları.</summary>
+    private List<LogEntry> SweepEntriesOf(Guid wrongId) => EntriesOf(_factory.Log, typeof(UsernameFixSweepJob), wrongId);
+
+    /// <summary>Verilen kategorinin Id'yi anan günlük satırları.</summary>
+    private static List<LogEntry> EntriesOf(LogRecorderProvider log, Type category, Guid id) =>
+        log.Entries.Where(e => e.Category == category.FullName && e.Message.Contains(id.ToString())).ToList();
 
     /// <summary>Lisansın sipariş, dosya, hareket ve ödemelerinin müşterileri; verilen satırların bakiyeleri.</summary>
     private static Task<Places> PlacesAsync(UsernameFixTestKit kit, params WpfCustomerProjection[] rows)

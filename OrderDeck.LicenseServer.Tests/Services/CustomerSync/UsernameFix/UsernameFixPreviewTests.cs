@@ -483,6 +483,37 @@ public sealed class UsernameFixPreviewTests : IClassFixture<ApiFactory>
     }
 
     /// <summary>
+    /// Düzeltmeden önceki kartın tanıtıcısı da kartın iki dalına uyar: T, R ve X aynı grupta; X temsil satırıdır (telefonlu),
+    /// okunabilir adı olmayan kanal kimlikli bir YouTube hesabı. Ad soyad yalnız R'de: kişinin adı önce de sonra da R'ninki.
+    /// Tanıtıcı kişinin siparişine bağlıdır (X'in siparişi varken kişinin adı, yokken <c>YouTube …XXXX</c>) ve iki hâlde de
+    /// önce ve sonra aynıdır: başlık değişmez. Önceki kartın sipariş dalı yanlış okunsaydı (hep siparişli ya da hep
+    /// siparişsiz) hâllerden birinde iki tanıtıcı ayrışır, başlık değişti görünürdü.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Ayni_gruptaki_kanal_kimlikli_temsil_satirinda_baslik_degismez(bool memberHasOrder)
+    {
+        var kit = await CreateAsync(_factory);
+        var group = NewGroup();
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, group: group);
+        var real = await kit.RowAsync(realName, group: group, shape: r => r.FullName = NewName());
+        var channel = await kit.RowAsync("UC" + Guid.NewGuid().ToString("N")[..22], TestPhone.NewE164(), group, "youtube");
+        if (memberHasOrder) await kit.OrderAsync(channel);
+
+        var preview = await kit.PreviewAsync(wrong, real);
+
+        preview.Eligible.Should().BeTrue("ön koşul: düzeltme uygun");
+        var handle = memberHasOrder
+            ? real.FullName
+            : CustomerHandle.FallbackPrefix + channel.Username[^CustomerHandle.FallbackTailLength..];
+        preview.RepresentativeAfter.Should().Be(new UsernameFixRepresentativeDto(Hex(channel), handle, real.FullName),
+            "ön koşul: temsil satırı X, tanıtıcısı kişinin sipariş dalından");
+        preview.TitleChanges.Should().BeFalse("kartın adı ve tanıtıcısı düzeltmeden önce de sonra da aynı");
+    }
+
+    /// <summary>
     /// Grubu değişecek hesaplar (spec §8): 1. durumda T'nin grubundaki canlı asıl üyeler R'nin grubuna taşınır (silinmiş üye
     /// ve kopya taşınmaz), 2. durumda R T'nin grubuna girer. T'deki dolu not kaybolacak diye gösterilir (spec §7).
     /// </summary>

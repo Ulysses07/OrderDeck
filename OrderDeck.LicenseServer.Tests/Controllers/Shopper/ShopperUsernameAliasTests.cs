@@ -20,8 +20,9 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Shopper;
 /// yeniden yazarsa ve anahtarda asıl kayıt yoksa takma adın hedefi R adaydır: bağı yalnız R'ye karşı telefon kanıtı
 /// (<c>PhoneProves</c>) kurar. Kanıt yoksa geçici satır açılmaz, bağ beklemede kalır; yeni Shopper'ın telefonu kayıtta
 /// doğrulanmamıştır, OTP'den sonra R'ye bağlanır. Anahtarda asıl kayıt varsa (gerçek öbür hesap) takma ada hiç bakılmaz;
-/// Kaldır'dan sonra bugünkü yol koşar. Takma ad bakışı kapatma anahtarından bağımsızdır (§9): testler anahtar kapalıyken
-/// koşar. Testler bağın iç durumunun yanında sızan ya da açılan verinin kendisine (Siparişlerim) de bakar.
+/// Kaldır'dan sonra bugünkü yol koşar. Silinmiş R de aday sayılır (yanlış yazım geri doğmaz); R sonradan birleştiyse bağ
+/// zincirin ucuna kurulur. Takma ad bakışı kapatma anahtarından bağımsızdır (§9): testler anahtar kapalıyken koşar. Testler
+/// bağın iç durumunun yanında sızan ya da açılan verinin kendisine (Siparişlerim) de bakar.
 /// </summary>
 public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
 {
@@ -60,8 +61,8 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
 
     private sealed record SeededLicense(Guid LicenseId, string Code, Guid TenantId);
 
-    /// <summary>Düzeltmeden sonraki hâl: <c>RealId</c> R'nin Id'si, <c>OrderText</c> onun siparişinin metni (Siparişlerim'de
-    /// aranır).</summary>
+    /// <summary>Düzeltmeden sonraki hâl: <c>RealId</c> R'nin Id'si, <c>WrongId</c> kopyası T'nin, <c>OrderText</c> R'nin
+    /// siparişinin metni (Siparişlerim'de aranır).</summary>
     private sealed record FixedPair(Guid RealId, Guid WrongId, string OrderText);
 
     // ── Kayıt ──────────────────────────────────────────────────────────────────
@@ -137,41 +138,129 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
     }
 
+    /// <summary>Katılmanın takma ad yolu kanıt tutmazsa (spec §9 #4): telefonu R'ninkinden farklı, doğrulanmış Shopper eski
+    /// yazımla katılır. Takma adın hedefi R aday sayılır: geçici satır açılmaz (yanlış yazım geri doğmaz), bağ beklemede
+    /// kalır, R'nin siparişleri görünmez.</summary>
+    [Fact]
+    public async Task Kaniti_tutmayan_shopper_eski_yazimla_katilinca_gecici_satir_acilmaz_bag_beklemede()
+    {
+        var license = await SeedLicenseAsync();
+        await SeedFixedAsync(license, TestPhone.NewE164());
+        var (client, shopperId) = await VerifiedShopperAsync(TestPhone.NewE164());
+
+        await JoinAsync(client, license.Code, WrongUsername);
+
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "takma adın hedefi aday: yanlış yazım geri doğmaz");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull("doğrulanmış telefon R'yi kanıtlamıyor");
+        (await OrderTextsAsync(client, license.LicenseId)).Should().BeEmpty();
+    }
+
     // ── Anahtarda asıl kayıt varken ────────────────────────────────────────────
 
     /// <summary>Düzeltmeden sonra eski yazımla ayrı bir asıl kayıt açılmış: sohbette görülen gerçek bir hesap (S5 kural
-    /// 1). Shopper'ın doğrulanmış telefonu R'yi kanıtlasa da kayıt, OTP ve katılma olağan eşleşmeyi koşar ve takma ada
-    /// bakmaz: bağ öbür kayda kanıtla kurulur ya da beklemede kalır, R'ye hiç gitmez.</summary>
+    /// 1). Kayıt yeni Shopper açar; telefonu doğrulanmamış olduğu için kayıt anında kanıt zaten yoktur (kaydın bekçisini
+    /// ayırt eden test aşağıda). OTP'den sonra doğrulanmış telefon R'yi kanıtlasa da anahtarda asıl kayıt var: takma ada
+    /// bakılmaz, bağ beklemede kalır, R'ye gitmez.</summary>
     [Fact]
-    public async Task Eski_yazimda_asil_kayit_varken_olagan_eslesme_kosar()
+    public async Task Eski_yazimda_asil_kayit_varken_OTP_takma_ada_bakmaz()
     {
         var phone = TestPhone.NewE164();
+        var license = await SeedLicenseAsync();
+        await SeedFixedAsync(license, phone);
+        await SeedCanonicalAsync(license.LicenseId, WrongUsername, phone: null);
+        var (client, shopperId) = await RegisterAsync(license.Code, phone, WrongUsername);
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "anahtarda aday var");
 
-        // Kayıt ve OTP: öbür kaydın telefonu yok.
-        var registered = await SeedLicenseAsync();
-        await SeedFixedAsync(registered, phone);
-        await SeedCanonicalAsync(registered.LicenseId, WrongUsername, phone: null);
-        var (client, shopperId) = await RegisterAsync(registered.Code, phone, WrongUsername);
-        (await ProvisionalCountAsync(registered.LicenseId)).Should().Be(0, "anahtarda aday var");
         await VerifyPhoneAsync(client, phone);
-        (await LinkTargetAsync(shopperId, registered.LicenseId)).Should().BeNull(
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull(
             "telefon R'yi kanıtlasa da anahtarda asıl kayıt var: takma ada bakılmaz");
-        (await OrderTextsAsync(client, registered.LicenseId)).Should().BeEmpty();
+        (await OrderTextsAsync(client, license.LicenseId)).Should().BeEmpty();
+    }
 
-        // Katılma: öbür kaydın telefonu yok.
-        var joinedPending = await SeedLicenseAsync();
-        await SeedFixedAsync(joinedPending, phone);
-        await SeedCanonicalAsync(joinedPending.LicenseId, WrongUsername, phone: null);
-        await JoinAsync(client, joinedPending.Code, WrongUsername);
-        (await LinkTargetAsync(shopperId, joinedPending.LicenseId)).Should().BeNull();
-        (await ProvisionalCountAsync(joinedPending.LicenseId)).Should().Be(0);
+    /// <summary>Kaydın bekçisi (spec §9 #3: anahtarda asıl kayıt varsa takma ada bakılmaz) ayırt edici biçimde: telefonu
+    /// doğrulanmış, var olan Shopper aynı telefon ve giriş sözcüğüyle ikinci bir lisansa kaydolur (kayıt Shopper'ı yeniden kullanır,
+    /// kanıt kayıt anında vardır). O lisansta R Shopper'ın telefonunu taşıyor, eski yazımla telefonsuz bir asıl kayıt da var.
+    /// Aday listesi dolu: bağ R'ye kurulmaz, beklemede kalır; geçici satır açılmaz.</summary>
+    [Fact]
+    public async Task Eski_yazimda_asil_kayit_varken_dogrulanmis_shopperin_kaydi_takma_ada_bakmaz()
+    {
+        var phone = TestPhone.NewE164();
+        var phrase = $"kayit-{Guid.NewGuid():N}";
+        var first = await SeedLicenseAsync();
+        var (client, shopperId) = await RegisterAsync(first.Code, phone, $"u{Guid.NewGuid():N}", phrase);
+        await VerifyPhoneAsync(client, phone);
+        var license = await SeedLicenseAsync();
+        await SeedFixedAsync(license, phone);
+        await SeedCanonicalAsync(license.LicenseId, WrongUsername, phone: null);
 
-        // Katılma: öbür kaydın telefonu da Shopper'ınki.
-        var joinedOther = await SeedLicenseAsync();
-        await SeedFixedAsync(joinedOther, phone);
-        var otherId = await SeedCanonicalAsync(joinedOther.LicenseId, WrongUsername, phone);
-        await JoinAsync(client, joinedOther.Code, WrongUsername);
-        (await LinkTargetAsync(shopperId, joinedOther.LicenseId)).Should().Be(otherId, "olağan eşleşme öbür kaydı kanıtlar");
+        var (_, again) = await RegisterAsync(license.Code, phone, WrongUsername, phrase);
+
+        again.Should().Be(shopperId, "ön koşul: kayıt var olan, doğrulanmış Shopper'ı yeniden kullandı");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull(
+            "kanıt R'yi tutsa da anahtarda asıl kayıt var: kayıt takma ada bakmaz");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "anahtarda aday var");
+    }
+
+    /// <summary>Katılma da anahtarda asıl kayıt varken takma ada bakmaz: doğrulanmış telefonu R'yi kanıtlayan Shopper eski
+    /// yazımla katılır. Öbür kaydın telefonu yoksa bağ beklemede kalır; telefonu Shopper'ınkiyse olağan eşleşme bağı ona
+    /// kurar. İkisinde de bağ R'ye gitmez, geçici satır açılmaz.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Eski_yazimda_asil_kayit_varken_katilma_takma_ada_bakmaz(bool otherHasPhone)
+    {
+        var phone = TestPhone.NewE164();
+        var (client, shopperId) = await VerifiedShopperAsync(phone);
+        var license = await SeedLicenseAsync();
+        await SeedFixedAsync(license, phone);
+        var otherId = await SeedCanonicalAsync(license.LicenseId, WrongUsername, otherHasPhone ? phone : null);
+
+        await JoinAsync(client, license.Code, WrongUsername);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(otherHasPhone ? otherId : (Guid?)null,
+            "olağan eşleşme öbür kaydı kanıtlarsa ona, kanıtlamazsa beklemede; R'ye hiç");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
+    }
+
+    // ── Silinmiş ya da birleşmiş hedef ─────────────────────────────────────────
+
+    /// <summary>Silinmiş R de aday sayılır (kayıt ve katılma silinmiş adayı dışlamaz; spec §9 #3): R KVKK ile silindikten sonra
+    /// eski yazımla yapılan kayıt geçici satır açmaz, yanlış yazım geri doğmaz. Silinmiş kaydın telefonu boşaltılmıştır, bağ
+    /// kurulmaz.</summary>
+    [Fact]
+    public async Task Silinmis_R_ye_hedefli_takma_adla_kayit_gecici_satir_acmaz()
+    {
+        var license = await SeedLicenseAsync();
+        var realPhone = TestPhone.NewE164();
+        var pair = await SeedFixedAsync(license, realPhone);
+        await PurgeAsync(pair.RealId);
+
+        var (_, shopperId) = await RegisterAsync(license.Code, realPhone, WrongUsername);
+
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0, "silinmiş R aday: yanlış yazım geri doğmaz");
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().BeNull("silinmiş kayıt kanıtlanamaz");
+    }
+
+    /// <summary>Review Focus 5: düzeltmeden sonra R başka bir kayda (S) birleşti, zincir düzleşti (T → S); takma adın yazılı
+    /// hedefi hâlâ R. OTP'den sonra bağ zincirin güncel ucuna, S'ye kurulur (telefonu Shopper'ınki); Siparişlerim S'nin
+    /// siparişini (R'den taşınmış) gösterir.</summary>
+    [Fact]
+    public async Task R_S_ye_birlesince_OTP_sonrasi_bag_S_ye_kurulur()
+    {
+        var license = await SeedLicenseAsync();
+        var phone = TestPhone.NewE164();
+        var pair = await SeedFixedAsync(license, TestPhone.NewE164());
+        var survivor = await SeedCanonicalAsync(license.LicenseId, $"ornek.hesap{Guid.NewGuid():N}", phone);
+        await MergeIntoAsync(license, pair, survivor);
+        var (client, shopperId) = await RegisterAsync(license.Code, phone, WrongUsername);
+
+        await VerifyPhoneAsync(client, phone);
+
+        (await LinkTargetAsync(shopperId, license.LicenseId)).Should().Be(survivor, "takma ad güncel asıl kaydı izler");
+        (await OrderTextsAsync(client, license.LicenseId)).Should().ContainSingle()
+            .Which.Should().Be(pair.OrderText, "Siparişlerim S'den okunur");
+        (await ProvisionalCountAsync(license.LicenseId)).Should().Be(0);
     }
 
     // ── Kaldır ─────────────────────────────────────────────────────────────────
@@ -273,7 +362,7 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
     /// anahtarı yerinde), takma ad T'nin yazımını R'ye bağlar. <paramref name="aliasRemovedAt"/> doluysa takma ad
     /// kaldırılmıştır.</summary>
     private async Task<FixedPair> SeedFixedAsync(
-        SeededLicense license, string? realPhone, DateTimeOffset? aliasRemovedAt = null)
+        SeededLicense license, string realPhone, DateTimeOffset? aliasRemovedAt = null)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
@@ -336,18 +425,59 @@ public sealed class ShopperUsernameAliasTests : IClassFixture<ApiFactory>
         await db.SaveChangesAsync();
     }
 
+    /// <summary>Satır KVKK ile silinir (silmenin projeksiyona yazdığı gibi: kişisel alanlar boşalır).</summary>
+    private async Task PurgeAsync(Guid customerId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await db.WpfCustomerProjections.IgnoreQueryFilters().SingleAsync(p => p.Id == customerId))
+            .MarkPurged(DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Düzeltmeden sonra R, <paramref name="survivor"/>'a birleşir (birleştirme çekirdeğinin bıraktığı gibi): R'nin
+    /// kişisel alanları boşalır, R ve T doğrudan S'yi gösterir (zincir düzleşir), R'nin siparişi S'ye taşınır. Takma adın
+    /// yazılı hedefi R kalır.</summary>
+    private async Task MergeIntoAsync(SeededLicense license, FixedPair pair, Guid survivor)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var rows = await db.WpfCustomerProjections.IgnoreQueryFilters()
+            .Where(p => p.Id == pair.RealId || p.Id == pair.WrongId).ToListAsync();
+        foreach (var row in rows)
+        {
+            row.ScrubPersonal();
+            row.MergedIntoId = survivor;
+        }
+        foreach (var order in await db.Orders
+                     .Where(o => o.LicenseId == license.LicenseId && o.CustomerId == pair.RealId.ToString("N")).ToListAsync())
+            order.CustomerId = survivor.ToString("N");
+        await db.SaveChangesAsync();
+    }
+
     // ── Uçlar ──────────────────────────────────────────────────────────────────
 
-    /// <summary>Kayıt; dönen istemci Shopper'ın erişim anahtarını taşır.</summary>
-    private async Task<(HttpClient Client, Guid ShopperId)> RegisterAsync(string code, string phone, string username)
+    /// <summary>Kayıt; dönen istemci Shopper'ın erişim anahtarını taşır. Giriş sözcüğü verilmezse üretilir.</summary>
+    private async Task<(HttpClient Client, Guid ShopperId)> RegisterAsync(
+        string code, string phone, string username, string? phrase = null)
     {
         var client = _factory.CreateClient();
         var resp = await client.PostAsJsonAsync("/api/v1/shopper/auth/register",
-            new RegisterRequest(code, "Örnek Müşteri", phone, $"kayit-{Guid.NewGuid():N}", "Sivas", Platform, username));
+            new RegisterRequest(code, "Örnek Müşteri", phone, phrase ?? $"kayit-{Guid.NewGuid():N}", "Sivas", Platform,
+                username));
         resp.StatusCode.Should().Be(HttpStatusCode.Created);
         var auth = await resp.Content.ReadFromJsonAsync<AuthResponse>();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth!.AccessToken);
         return (client, auth.ShopperId);
+    }
+
+    /// <summary>Telefonu OTP ile doğrulanmış bir Shopper: kendi lisansında ilgisiz bir adla kaydolur ve doğrular.</summary>
+    private async Task<(HttpClient Client, Guid ShopperId)> VerifiedShopperAsync(string phone)
+    {
+        var home = await SeedLicenseAsync();
+        var (client, shopperId) = await RegisterAsync(home.Code, phone, $"u{Guid.NewGuid():N}");
+        await VerifyPhoneAsync(client, phone);
+        return (client, shopperId);
     }
 
     private async Task VerifyPhoneAsync(HttpClient client, string phone)

@@ -1,6 +1,8 @@
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 
 namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 
@@ -16,17 +18,26 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 ///   <item>İzleyici temizlenir: aynı bağlamın izlediği bayat örnekler kimlik çözümüyle geri dönmesin.</item>
 ///   <item>T'nin güncel asıl kaydı zincirle çözülür (<see cref="CustomerIdResolver"/>): R sonradan başka bir kayda birleştiyse
 ///   onun asıl kaydı. T kopya değilse (asıl kayıt, bilinmeyen ya da başka lisansın Id'si) hiçbir şey yazılmaz.</item>
-///   <item>Kendi işleminde (InMemory'de işlemsiz) <see cref="CustomerIdentityMerger.RepointReferencesAsync"/> (T → asıl kayıt).
-///   Taşıma projeksiyon satırına dokunmaz.</item>
+///   <item>Kendi işleminde (InMemory'de işlemsiz ve kilitsiz), ilk iş olarak, okumalardan önce asıl kaydın müşteri kilidi
+///   (<see cref="SalesCommandLock.CustomerResource"/>) ÖZEL kipte alınır; bütçe düzeltmeninkidir
+///   (<see cref="CustomerUsernameFixOptions.LockTimeout"/>). İşlemin ilk ve tek uygulama kilidi budur: kilitlenme döngüsü
+///   doğmaz. Süpürme böylece asıl kaydın telefonunu değiştiren itişle (paylaşımlı kilit), aynı kaydı yazan düzeltmeyle (özel)
+///   ve ödeme isteğinin <c>begin</c>'i ile geri doldurmasıyla (paylaşımlı) serileşir: bağı, onu yazdığı anda commit edilmiş
+///   telefona karşı kanıtlar. Kilidi tutan itiş commit edene dek süpürme bekler; süpürme kilidi tutarken de hiçbir itiş asıl
+///   kaydın telefonunu değiştiremez. Zaman aşımında
+///   <see cref="SalesCommandRejection"/> çağırana çıkar, işlem geri alınır: hemen süpürmede uygulama günlüğe yazar,
+///   zamanlanmış işi Hangfire yeniden dener. Ardından <see cref="CustomerIdentityMerger.RepointReferencesAsync"/>
+///   (T → asıl kayıt). Taşıma projeksiyon satırına dokunmaz.</item>
 ///   <item>Taşınan Shopper bağları asıl kaydın güncel (kaydedilmiş) telefonuna karşı yeniden kanıtlanır, düzeltmenin kuralıyla
 ///   (<see cref="UsernameFixLinks.ReproveMovedAsync"/>; spec §12, B11): arada T'ye bağlanmış bağ T'nin telefonuyla kanıtlanmıştı,
 ///   R'nin telefonu o zamandan beri değişmiş olabilir. Kanıtlamayan bağ beklemeye düşer, müşterisini ondan almış dekont
 ///   müşterisiz kalır; kayıttan sonra, aynı işlemde küme UPDATE'i okumadan sonra gelen dekontu da boşaltır
 ///   (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>).</item>
-///   <item>Tek kayıt; commit'ten önce, aynı işlemde hedef yeniden çözülür. Hedef artık asıl kayıt değilse (çözümden sonra
-///   başka bir kayda birleşti ya da zincir <see cref="CustomerIdResolver.MaxHops"/>'u aştı ve çözüm bir kopyada durdu) iş
-///   atar, işlem geri alınır: geç yazımlar kopyaya yazılmaz, T'de kalır. Zamanlanmış koşuyu Hangfire taze çözümle yeniden
-///   dener; hemen koşunun hatasını uygulama günlüğe yazar ve zamanlanmış iş onu tekrarlar.</item>
+///   <item>Tek kayıt; commit'ten önce, aynı işlemde hedef yeniden çözülür. Hedef artık asıl kayıt değilse (çözümden sonra,
+///   kilitten önce ya da kilidi beklerken başka bir kayda birleşti ya da zincir <see cref="CustomerIdResolver.MaxHops"/>'u
+///   aştı ve çözüm bir kopyada durdu) iş atar, işlem geri alınır: geç yazımlar kopyaya yazılmaz, T'de kalır. Yeni asıl
+///   kaydın kilidi aynı işlemde alınmaz (ikinci kilit sırayı bozardı): iş sonraki tura kalır. Zamanlanmış koşuyu Hangfire taze
+///   çözümle yeniden dener; hemen koşunun hatasını uygulama günlüğe yazar ve zamanlanmış iş onu tekrarlar.</item>
 /// </list>
 /// Tekrarlanabilir: ikinci koşu taşınacak bir şey bulmaz, kopyanın 0'lanmış bakiye satırını yalnız damgalar. Eşzamanlı bir
 /// yazımla çakışırsa (taşınan satırların jetonları: sipariş <c>SyncVersion</c>, dosya <c>Version</c>, bakiye <c>UpdatedAt</c>,
@@ -44,6 +55,7 @@ public sealed class UsernameFixSweepJob(
     CustomerIdResolver customerIds,
     CustomerIdentityMerger merger,
     UsernameFixLinks links,
+    IOptionsMonitor<CustomerUsernameFixOptions> options,
     ILogger<UsernameFixSweepJob> logger)
 {
     /// <summary>Gecikmeli süpürmenin düzeltmeden sonraki süresi (spec §10, §20; karar: Claude): commit'ten hemen önce T'yi
@@ -55,6 +67,7 @@ public sealed class UsernameFixSweepJob(
     /// <param name="wrongId">Düzeltilen satır (T).</param>
     /// <param name="ct">İptal.</param>
     /// <exception cref="InvalidOperationException">Hedef commit'ten önce asıl kayıt değil; işlem geri alındı.</exception>
+    /// <exception cref="SalesCommandRejection">Asıl kaydın müşteri kilidi süresinde alınamadı; işlem geri alındı.</exception>
     public async Task RunAsync(Guid licenseId, Guid wrongId, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
@@ -71,6 +84,8 @@ public sealed class UsernameFixSweepJob(
         try
         {
             await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+            await SalesCommandLock.AcquireCustomersAsync(
+                db, licenseId, [canonical], options.CurrentValue.LockTimeout, ct, SalesCommandLock.ExclusiveMode);
             counts = await merger.RepointReferencesAsync(licenseId, wrongId, canonical, ct);
             // Kaydedilmiş telefon: bağı yeniden kanıtlayan, asıl kaydın şimdiki hâlidir (kopya süzgeci aşılır: zincir adım
             // sınırında bir kopyada durduysa da okunur, aşağıdaki denetim onu reddeder).

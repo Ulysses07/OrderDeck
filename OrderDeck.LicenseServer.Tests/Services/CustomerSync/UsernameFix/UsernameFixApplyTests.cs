@@ -268,7 +268,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     /// eklenmez. T zaten R'nin kopyasıysa başka <c>requestId</c>'li istek de 200 alır, kendi kimliğiyle; <c>canonicalId</c>
     /// zincirin güncel ucudur (R sonradan S'ye birleşse de). Zincir düzleşip T doğrudan S'ye yönlenince T'nin hedefi artık R
     /// değildir: tekrarı yalnız düzeltmenin kendi yazdığı (T, R) kaydı tanır; kaydı olmayan başka bir hedefe 409
-    /// <c>already-merged-elsewhere</c>.
+    /// <c>already-merged-elsewhere</c>. Aynısı kaydı olmayan (T, R) için de: kayıt silinince R'ye giden istek tekrar sayılmaz
+    /// (zincirin ucunun eşitliği tekrar değildir), 409 ve <c>canonicalId</c> S.
     /// </summary>
     [Fact]
     public async Task Ayni_istek_ikinci_kez_ayni_sonucu_doner_bakiye_iki_kez_eklenmez()
@@ -306,6 +307,18 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
             var raw = await elsewhere.Content.ReadAsStringAsync();
             elsewhere.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
             Parse(raw).GetProperty("title").GetString().Should().Be("already-merged-elsewhere", "(T, X) kaydı yok");
+        }
+
+        await kit.Sales.WithDbAsync(async db => db.CustomerUsernameFixRecords.RemoveRange(
+            await db.CustomerUsernameFixRecords.Where(r => r.WrongCustomerId == wrong.Id).ToListAsync()));
+        using (var recordless = await kit.PostFixAsync(wrong.Id, body))
+        {
+            var raw = await recordless.Content.ReadAsStringAsync();
+            recordless.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
+            var problem = Parse(raw);
+            problem.GetProperty("title").GetString().Should().Be("already-merged-elsewhere",
+                "zincir düzleşti ve (T, R) kaydı yok: T'nin hedefi R değil, ortak uç S tekrar sayılmaz");
+            problem.GetProperty("canonicalId").GetString().Should().Be(Hex(survivor), "T'nin güncel asıl kaydı");
         }
         (await BalancesAsync(kit, wrong, real)).Should().Be((0m, 150m), "tekrarlar hiçbir şey taşımaz");
     }
@@ -393,6 +406,36 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     }
 
     /// <summary>
+    /// Uygulama önce alanları, sonra grubu yazar (spec §7, §8; plan Görev 7 adım 5): T kara listede, R gruplu, R'nin grubundaki
+    /// üye M listede değil. Alan kuralı T'nin kara listesini R'ye VEYA'lar, grup kuralı onu R'nin grubuna yayar: 200'den sonra R
+    /// ile M T'nin sebebi ve tarihiyle listededir. Sıra ters olsaydı yayılım kaynağında R henüz listede olmazdı (T kopya olduğu
+    /// için kaynak değildir), M listesiz kalırdı.
+    /// </summary>
+    [Fact]
+    public async Task Uygulama_ucunda_T_nin_kara_listesi_R_nin_grubuna_yayilir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var group = NewGroup();
+        var listedAt = DateTimeOffset.UtcNow.AddDays(-3);
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r =>
+            (r.IsBlacklisted, r.BlacklistReason, r.BlacklistedAt, r.BlacklistChangedAt) =
+            (true, $"sebep-{Guid.NewGuid():N}", listedAt, listedAt));
+        var real = await kit.RowAsync(realName, group: group);
+        var member = await kit.RowAsync(group: group, platform: "youtube");
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+
+        foreach (var row in new[] { real, member })
+        {
+            var after = await kit.ReloadAsync(row);
+            (after.IsBlacklisted, after.BlacklistReason, after.BlacklistedAt)
+                .Should().Be((true, wrong.BlacklistReason, wrong.BlacklistedAt), "T'nin sebebi ve tarihiyle ({0})",
+                    row.Id == real.Id ? "R" : "M");
+        }
+    }
+
+    /// <summary>
     /// Kilitli yeniden okumanın ön koşulu (spec §10 adım 3): izleyici temiz olmalı. EF kimlik çözümü izlenen bayat örneği
     /// döndürürdü ve sürüm denetimi hiç <c>stale</c> vermezdi; okuma bu yüzden atar. İzleyici temizlenince taze değer okunur.
     /// </summary>
@@ -421,7 +464,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
 
     /// <summary>
     /// Kopya T'nin ret kodları sorulmaz: kopya sessizce yeniden birleştirilmesin. Çağıran (önizleme ve uygulama ucu)
-    /// <c>already-merged-elsewhere</c>'i önce verir; okuyucu kopya T'yle çağrılırsa atar.
+    /// <c>already-merged-elsewhere</c>'i önce verir; okuyucu kopya T'yle çağrılırsa atar. Atışın kaynağı iletisiyle ayrılır:
+    /// kitin özne okuması da okunamayan öznede aynı türü atar.
     /// </summary>
     [Fact]
     public async Task Kopya_T_nin_ret_kodlari_sorulmaz()
@@ -433,7 +477,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
 
         var reasons = () => kit.ReasonsAsync(wrong, real);
 
-        await reasons.Should().ThrowAsync<InvalidOperationException>();
+        await reasons.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*ret kodları yalnız asıl T için sorulur*", "atan, okuyucunun kopya T koruması");
     }
 
     // ── Shopper bağları (plan Görev 7 dilim B; spec §12) ──────────────────────
@@ -509,6 +554,37 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         (await kit.PaymentCustomersAsync(receipt, strangerReceipt)).Should().BeEquivalentTo(
             new Dictionary<Guid, Guid?> { [receipt] = real.Id, [strangerReceipt] = null },
             "bağlanan Shopper'ın dekontu yeniden türetilir; bağlanmayanınki müşterisiz kalır");
+    }
+
+    /// <summary>
+    /// Bekleyen bağın kapsamı anahtarla ve platformla kurulur (spec §12, S5 kural 5: eşleşme anahtarladır): telefonu R'nin
+    /// düzeltmeden sonraki telefonunu kanıtlayan Shopper'ın bağı ilgisiz bir adla ya da R'nin adıyla başka bir platformda
+    /// bekliyorsa R'ye bağlanmaz; bağ beklerken gönderdiği dekont müşterisiz kalır. Telefon kanıtı tek başına yetmez.
+    /// </summary>
+    [Theory]
+    [InlineData("baska-ad")]
+    [InlineData("baska-platform")]
+    public async Task R_yi_kanitlayan_ama_baska_adla_ya_da_platformda_bekleyen_bag_baglanmaz(string pendingAs)
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var shopper = await kit.ShopperAsync(phone);
+        var (platform, name) = pendingAs == "baska-ad"
+            ? (real.Platform, $"baska{Guid.NewGuid():N}")
+            : ("tiktok", realName);
+        var pendingLink = await kit.LinkAsync(shopper, platform, name, boundTo: null);
+        var receipt = await kit.ShopperPaymentAsync(shopper, customerId: null);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+
+        (await kit.ReloadAsync(real)).Phone.Should().Be(phone, "ön koşul: Shopper'ın telefonu R'nin yeni telefonunu kanıtlıyor");
+        (await kit.LinkTargetsAsync(pendingLink)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [pendingLink] = null }, "bağ R'nin anahtarıyla ya da eski yazımla, R'nin platformunda değil");
+        (await kit.PaymentCustomersAsync(receipt)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [receipt] = null }, "bağlanmayan Shopper'ın dekontu müşterisiz kalır");
     }
 
     // ── Takma ad, kalıcı kayıt, gönderim listesi ve denetim (plan Görev 7 dilim C; spec §9, §13) ──

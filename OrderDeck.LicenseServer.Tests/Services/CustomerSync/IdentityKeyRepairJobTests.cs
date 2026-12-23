@@ -21,7 +21,8 @@ namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync;
 /// "exotic" harfler) .NET tarafında yeniden hesaplayıp düzeltir; B1 tekil
 /// indeksiyle bir ÇAKIŞMA olursa satırı atlayıp devam eder, geçişin sonunda o
 /// lisansı birleştirip onarımı bir kez daha yapar. Yazım düzeltmesinin takma
-/// adlarının anahtarı da aynı geçişte onarılır (spec 2026-12-22 §9 #10).
+/// adlarının anahtarı da aynı koşuda, ilk geçişin ardından bir kez onarılır
+/// (spec 2026-12-22 §9 #10).
 ///
 /// <para>Gerçek SQL Server gerekir: satır başına CAS <c>ExecuteUpdateAsync</c>
 /// kullanıyor — InMemory sağlayıcıda desteklenmiyor (bkz.
@@ -521,8 +522,9 @@ public sealed class IdentityKeyRepairJobTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Yazım düzeltmesi (spec 2026-12-22 §9 #10): anahtar kuralı değişirse takma adın anahtarı da aynı geçişte kuralla
-    /// (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) yeniden hesaplanır; CAS ile, projeksiyon satırlarının deseniyle.
+    /// Yazım düzeltmesi (spec 2026-12-22 §9 #10): anahtar kuralı değişirse takma adın anahtarı da aynı koşuda, ilk geçişin
+    /// ardından bir kez kuralla (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) yeniden hesaplanır; CAS ile, projeksiyon
+    /// satırlarının deseniyle.
     /// T (R'nin kopyası) kendi adını ve anahtarını korur: onarım takma adı T'den kopyalamaz, T'ye de yazmaz (§4 ters hedef).
     /// <see cref="IdentityKeyRepairJob.RunAsync"/>'in dönüşü yalnız projeksiyon satırlarını sayar; takma ad kendi sayacıyla
     /// günlüğe yazılır.

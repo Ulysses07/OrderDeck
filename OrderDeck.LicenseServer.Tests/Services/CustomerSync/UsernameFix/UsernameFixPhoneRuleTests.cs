@@ -30,6 +30,8 @@ public sealed class UsernameFixPhoneRuleTests : IClassFixture<ApiFactory>
     [InlineData("f", false)]
     [InlineData("silinmis-uye", false)]
     [InlineData("kopya", false)]
+    [InlineData("b-ayna", true)]
+    [InlineData("c-ayna", false)]
     public async Task Telefon_kurali(string scenario, bool rejected)
     {
         var kit = await UsernameFixTestKit.CreateAsync(_factory);
@@ -108,6 +110,23 @@ public sealed class UsernameFixPhoneRuleTests : IClassFixture<ApiFactory>
                 var real = await kit.RowAsync(realName, group: group);
                 await kit.RowAsync(phone: other, group: group, shape: r => r.MergedIntoId = real.Id);
                 return (await kit.RowAsync(wrongName, phone), real);
+            }
+            case "b-ayna":
+            {
+                // (b)'nin aynası, kişi kuralı simetrik: T telefonsuz ama T'nin grubunda farklı telefonlu üye var, R grupsuz ve
+                // telefonlu. Satır kuralı tutmaz (T boş); kümeler ayrık.
+                var wrong = await kit.RowAsync(wrongName, group: group);
+                await kit.RowAsync(phone: other, group: group, platform: "youtube");
+                return (wrong, await kit.RowAsync(realName, phone));
+            }
+            case "c-ayna":
+            {
+                // (b-ayna) + T'nin grubunda R'nin telefonunu (ulusal yazımla) taşıyan ikinci bir üye: kümeler ortak telefon
+                // paylaşır, ret yok.
+                var wrong = await kit.RowAsync(wrongName, group: group);
+                await kit.RowAsync(phone: other, group: group, platform: "youtube");
+                await kit.RowAsync(phone: "0" + phone[3..], group: group, platform: "tiktok");
+                return (wrong, await kit.RowAsync(realName, phone));
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(scenario), scenario, "bilinmeyen senaryo");

@@ -71,38 +71,53 @@ public sealed class WpfCustomersAliasPushRelationalTests : IAsyncLifetime
         var wrong = await SeedAsync(licenseId, Wrong);
         var row = Guid.NewGuid();
         var pushedPhone = samePhone ? realPhone : TestPhone.NewE164();
+        var (pushedName, pushedAt) = ($"ad-{Guid.NewGuid():N}", DateTimeOffset.UtcNow);
+        // Yeni bilgisayarın eski yazımlı satırı: telefonu ve adı damgalı. İlk geçiş anahtarın asıl kaydını (T) bulur, veriyi
+        // ona yazacaktı.
+        var item = new
+        {
+            id = row, platform = Platform, username = Wrong, phone = pushedPhone, phoneChangedAt = pushedAt,
+            fullName = pushedName, fullNameChangedAt = pushedAt, updatedAt = pushedAt, format = 2,
+        };
         Task<HttpResponseMessage> push;
         await using (var fix = await LockHolder.AcquireAsync(_cs, licenseId, [wrong]))
         {
-            // Yeni bilgisayarın eski yazımlı satırı: ilk geçiş anahtarın asıl kaydını (T) bulur, veriyi ona yazacaktı.
-            push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(PhoneItem(row, Wrong, pushedPhone))));
-            (await WaitsOnLockAsync(push)).Should().BeTrue("T'yi güncelleyen itiş T'nin müşteri kilidinde bekler");
-
-            // Düzeltme kilidi tutarken T'yi R'nin kopyası yapar, takma adı yazar ve commit eder: kilit bırakılır.
+            // Düzeltmenin yazımı itişten önce izleyicide hazırlanır (kaydedilmez): bekleyen görüldükten sonra yalnız kayıt ve
+            // commit kalır, itişin 5 sn'lik bekleme sınırına yük altında da sığar.
             var t = await fix.Db.WpfCustomerProjections.SingleAsync(p => p.Id == wrong);
             t.ScrubPersonal();
             t.MergedIntoId = real;
             fix.Db.CustomerUsernameAliases.Add(Alias(t, real, tenantId));
+
+            push = Task.Run(() => client.PostAsJsonAsync(SyncUrl(licenseId), Batch(item)));
+            (await WaitsOnLockAsync(push)).Should().BeTrue("T'yi güncelleyen itiş T'nin müşteri kilidinde bekler");
+
+            // Düzeltme kilidi tutarken T'yi R'nin kopyası yapar, takma adı yazar ve commit eder: kilit bırakılır.
             await fix.CommitAsync();
         }
 
         var body = await OkBodyAsync(await push.WaitAsync(WaitLimit));
 
         var created = await RowAsync(row);
+        var storedReal = await RowAsync(real);
         if (samePhone)
         {
             body.Redirects.Should().ContainSingle().Which.Should().Be(new RedirectBody(row, real),
                 "kilit altındaki geçiş taze okudu: anahtarın asıl kaydı yok, takma ad var, telefon R'ninkine eşit");
             created.MergedIntoId.Should().Be(real);
             created.Phone.Should().BeNull("kopya satırına kişisel veri yazılmaz");
+            (storedReal.FullName, storedReal.PhoneChangedAt).Should().Be((pushedName, (DateTimeOffset?)pushedAt),
+                "kilit altındaki ikinci geçiş R'ye yazdı ve commit etti: itişin adı ve telefon damgası R'de");
         }
         else
         {
             body.Redirects.Should().BeEmpty("telefon R'ninkinden farklı: takma ad uygulanmaz, olağan yeni asıl kayıt");
             created.MergedIntoId.Should().BeNull();
             created.Phone.Should().Be(pushedPhone);
+            (created.FullName, storedReal.FullName).Should().Be((pushedName, (string?)null),
+                "veri yeni asıl kayda indi, R'ye yazılmadı");
         }
-        (await RowAsync(real)).Phone.Should().Be(realPhone);
+        storedReal.Phone.Should().Be(realPhone);
         var copy = await RowAsync(wrong);
         copy.MergedIntoId.Should().Be(real);
         copy.Phone.Should().BeNull("ilk geçişin T'ye yazımı kaydedilmedi");
