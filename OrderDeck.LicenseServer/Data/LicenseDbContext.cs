@@ -1045,9 +1045,14 @@ public class LicenseDbContext : DbContext
             // değiştirmemek için (jetonlar PurgedAt ve MergedIntoId).
             ConfigureChangeSeq(b.Property(c => c.ChangeSeq));
             b.HasIndex(c => new { c.LicenseId, c.Platform, c.Username });
-            // Kişi başına TEK asıl kayıt. Kopyalar (MergedIntoId dolu) aynı
-            // kimliği taşır, filtre onları dışarıda bırakır; boş anahtar
-            // (yalnız boşluktan oluşan eski kullanıcı adı) kimlik değildir.
+            // Kişi başına TEK asıl kayıt. Filtre kopyaları (MergedIntoId dolu)
+            // anahtarlarına bakmadan dışarıda bırakır; boş anahtar (yalnız
+            // boşluktan oluşan eski kullanıcı adı) kimlik değildir. Kopyanın
+            // anahtarı çoğunlukla asılınkiyle aynıdır, ama yazım düzeltmesinde
+            // (T kendi yazımını korur, spec 2026-12-22 §9) ve "@" ikizi
+            // birleştirmesinde farklıdır: kopyanın anahtarında asıl kayıt
+            // kalmaz, o yazımla sonradan açılan başka bir asıl kayıt (S5 kural
+            // 1) indekse çarpmaz.
             // Uygulama kontrolü yarışı kapatamaz; kuralı veritabanı koyar.
             // MergedIntoId'ye öz-FK EKLEME: devralmada EF'in tablo içi sırası
             // (önce S UPDATE, sonra W INSERT) tersine döner ve her denemede 2601 olur.
@@ -1061,13 +1066,20 @@ public class LicenseDbContext : DbContext
             b.HasIndex(c => new { c.LicenseId, c.GroupId })
              .HasFilter("[MergedIntoId] IS NULL AND [GroupId] IS NOT NULL");
             // Kopya (MergedIntoId dolu) bir YÖNLENDİRMEDİR, müşteri değil: kişisel
-            // alanları boş, kullanıcı adı asıl kayıtla aynı. Varsayılan sorgulardan
+            // alanları boş. Kullanıcı adı ve anahtarı çoğunlukla asıl kayıtla
+            // aynıdır; yazım düzeltmesinde (spec 2026-12-22 §9) ve "@" ikizinde
+            // kopya kendi yazımını korur, farklıdır. Varsayılan sorgulardan
             // GİZLİ — panel listesi, Shopper eşleştirme, banka eşleştirmesi, eski
             // `since` ucu hep yalnız asıl kaydı görmeli (2026-10-06 taraması:
             // filtresiz ~12 okuma yeri kopyayı ya ikinci müşteri ya da "belirsiz"
-            // eşleşme sayıyordu). Kopyayı görmesi GEREKEN yerler açıkça
-            // IgnoreQueryFilters() ister: sync ucunun Id araması, kimlik anahtarı
-            // onarımı, TCKN bekçisi (kolonun tamamını tarar), CustomerIdResolver
+            // eşleşme sayıyordu). Gizlilik anahtardan bağımsızdır: adla ya da
+            // anahtarla arayan okuma farklı anahtarlı kopyayı da görmez, o yazımın
+            // asıl kaydı yoksa eşleşme yoktur (eski yazımı asıl kayda yalnız
+            // takma ad ve düzeltme kaydı bağlar, §9). Kopyayı görmesi GEREKEN yerler
+            // açıkça IgnoreQueryFilters() ister ve hiçbiri onu asılın anahtarıyla
+            // aramaz (Id, MergedIntoId zinciri ya da kolonun tamamı): sync ucunun
+            // Id araması, kimlik anahtarı onarımı (her satırın anahtarı kendi
+            // adından), TCKN bekçisi (kolonun tamamını tarar), CustomerIdResolver
             // (müşteri Id'si kabul eden uçlar kopyayı onunla asıl kayda çözer),
             // değişiklik akışı (kopyayı yönlendirme olarak taşır), birleştirme
             // işi (CustomerIdentityMergeJob — lisansları ve zincirleri bulur).

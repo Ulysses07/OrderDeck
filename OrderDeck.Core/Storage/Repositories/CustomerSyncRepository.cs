@@ -490,7 +490,16 @@ public sealed class CustomerSyncRepository
     }
 
     /// <summary>Kimlik sahipleri: aynı platform (harf duyarsız) + aynı kimlik anahtarı.
-    /// Anahtarı eksik kalmış satır (U6) tekil indeksle çakışmasın diye birebir ad da aranır.</summary>
+    /// Anahtarı eksik kalmış satır (U6) tekil indeksle çakışmasın diye birebir ad da aranır.
+    /// <para>Sunucudaki kopyanın anahtarı her zaman asılınkiyle aynı değildir: yazım düzeltmesinde
+    /// (sunucu spec'i 2026-12-22 §9) ve "@" ikizi birleştirmesinde kopya kendi yazımını korur. Böyle
+    /// bir kopyanın yerel satırı asıl kaydın kimlik sahibi DEĞİLDİR: asıl kayıt inince taşınmaz, satış
+    /// taslağını bekletmez; yalnız kendi yönlendirmesiyle (<see cref="ApplyFeedRedirect"/>,
+    /// <see cref="RekeyToLocal"/>) Id'den taşınır. Sunucu önce asıl kaydı, sonra kopyayı yazar: akışta
+    /// asıl kayıt yönlendirmeden önce iner. Asıl kayıt yerelde yokken gelen yönlendirme yok sayılır ve
+    /// U4'ün "asıl kayıt gelince kimlik sahibi olarak taşınır" yedeği bu satıra işlemez: asıl kaydın
+    /// akıştaki son hâli yönlendirmeden sonraysa (düzeltmeden sonra yeniden yazıldı ya da silindi)
+    /// satır yerelde kalır, asıl kaydın kimlikle eşleyen silme kararı da ona ulaşmaz.</para></summary>
     private static List<Row> ReadHolders(IDbConnection conn, IDbTransaction tx, string platform, string username, string excludeId)
     {
         var byKey = conn.Query<Row>(

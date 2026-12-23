@@ -954,8 +954,11 @@ public sealed class ShopperPurgeService
     /// anahtarlar: silinen shopper'ın o lisanstaki müşterili (<c>WpfCustomerId</c> dolu, yani projeksiyon anahtarı veren)
     /// bağlantılarının (<c>Platform</c>, <see cref="WpfCustomerProjection.IdentityKeyOf"/>(kullanıcı adı)) çiftleri, eksi
     /// lisansta başka bir shopper'ın aynı çiftli bağlantıları (durumu ne olursa olsun: müşterili, beklemede, kanıt kaybıyla
-    /// boşalmış, ayrılmış). Geçici kayıt bağlantının normalleştirilmiş platformu ve kullanıcı adıyla açılır; devralma ve
-    /// birleştirme ikisini de değiştirmez.
+    /// boşalmış, ayrılmış). Geçici kayıt bağlantının normalleştirilmiş platformu ve kullanıcı adıyla açılır; devralma,
+    /// birleştirme ve yazım düzeltmesi ikisini de değiştirmez (düzeltme bağın kullanıcı adını da yazmaz, spec 2026-12-22 §12).
+    /// Karşılaştırılan geçici kopyanın KENDİ anahtarıdır, asıl kaydınki değil: kopyanın anahtarı asılınkinden farklı olabilir
+    /// (yazım düzeltmesinde T'nin yazımıyla düzleşen geçici kopya, "@" ikizi) ve kural bundan etkilenmez. Yazım düzeltmesinin
+    /// T'si hiç geçici değildir (<c>wrong-shopper-created</c> reddi): olağan kopya olarak, anahtarına bakılmadan kümeye girer.
     /// <para>Öbür bağlantılar tembel okunur: yalnız aramanın sınırına anahtarı izinli adaylardan olan bir geçici kopya
     /// geldiğinde ve yalnız o kopyaların henüz okunmamış platformları için, izlemesiz; lisans başına önbelleklenir. Çoğu
     /// silmede (geçici kopya yok) hiç okunmaz. Kullanıcı adıyla SQL'de ön süzme yapılmaz: anahtar bellekte
