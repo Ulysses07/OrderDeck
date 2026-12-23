@@ -1,10 +1,12 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -224,6 +226,86 @@ public sealed class IntakeFormControllerTests : IClassFixture<ApiFactory>
             submission.FacebookUsername, submission.TikTokUsername, submission.YouTubeChannelId));
     }
 
+    /// <summary>Şirket adına fatura (spec 2026-12-23 §7): akış gönderimin fatura bloğunu sona ekli sekiz alanla verir;
+    /// vergi no bugünkü TCKN gibi çözülmüş gider (masaüstü kendi kolonuna düz yazar).</summary>
+    [Fact]
+    public async Task Get_form_submissions_fatura_alanlarini_vergi_nosu_cozulmus_doner()
+    {
+        var (client, customerId) = await CreateAuthedClientAsync();
+        await client.PutAsJsonAsync("/api/v1/me/intake-form",
+            new { slug = $"s-{Guid.NewGuid():N}"[..10], whatsAppPhone = TestPhone.NewE164() });
+        var vkn = TestVkn.NewValid();
+        var id = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.IntakeFormSubmissions.Add(new IntakeFormSubmission
+            {
+                Id = id,
+                IntakeFormConfigId = (await db.IntakeFormConfigs.FirstAsync(c => c.CustomerId == customerId)).Id,
+                Username = "ornek_hesap",
+                FullName = "Örnek Müşteri",
+                Address = "Atatürk Cad. No:12",
+                SubmittedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+                InvoiceTitle = "Örnek Tekstil Ltd. Şti.",
+                InvoiceTaxNumberProtected = scope.ServiceProvider.GetRequiredService<TcknProtector>().Protect(vkn),
+                InvoiceTaxOffice = "Kozyatağı",
+                InvoiceEInvoiceDeclared = true,
+                InvoiceAddressSameAsShipping = false,
+                InvoiceCity = "Ankara",
+                InvoiceDistrict = "Çankaya",
+                InvoiceAddress = "Fatura Sk. No:3",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var rows = await (await client.GetAsync("/api/v1/me/form-submissions")).Content
+            .ReadFromJsonAsync<List<SubmissionInvoiceBody>>();
+
+        rows.Should().ContainSingle().Which.Should().Be(new SubmissionInvoiceBody(
+            id, "Örnek Tekstil Ltd. Şti.", vkn, "Kozyatağı", true, false, "Ankara", "Çankaya", "Fatura Sk. No:3"));
+    }
+
+    [Fact]
+    public async Task Get_form_submissions_faturasiz_gonderimde_alanlar_null()
+    {
+        var (client, customerId) = await CreateAuthedClientAsync();
+        await client.PutAsJsonAsync("/api/v1/me/intake-form",
+            new { slug = $"s-{Guid.NewGuid():N}"[..10], whatsAppPhone = TestPhone.NewE164() });
+        var id = Guid.NewGuid();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.IntakeFormSubmissions.Add(new IntakeFormSubmission
+            {
+                Id = id,
+                IntakeFormConfigId = (await db.IntakeFormConfigs.FirstAsync(c => c.CustomerId == customerId)).Id,
+                Username = "ornekhesap",
+                FullName = "Örnek Müşteri",
+                Address = "Atatürk Cad. No:12",
+                SubmittedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var doc = JsonDocument.Parse(await client.GetStringAsync("/api/v1/me/form-submissions"));
+
+        var row = doc.RootElement.EnumerateArray().Should().ContainSingle().Subject;
+        row.GetProperty("id").GetGuid().Should().Be(id);
+        foreach (var field in InvoiceFields)
+        {
+            row.TryGetProperty(field, out var value).Should().BeTrue($"akış {field} alanını faturasız gönderimde de taşır");
+            value.ValueKind.Should().Be(JsonValueKind.Null, $"faturasız gönderimde {field} boş");
+        }
+    }
+
+    /// <summary>Akışın fatura alanları, tel adlarıyla (masaüstünün <c>IntakeFormSubmissionDto</c>'su aynı adları okur).</summary>
+    private static readonly string[] InvoiceFields =
+    {
+        "invoiceTitle", "invoiceTaxNumber", "invoiceTaxOffice", "invoiceEInvoiceDeclared",
+        "invoiceAddressSameAsShipping", "invoiceCity", "invoiceDistrict", "invoiceAddress",
+    };
+
     [Fact]
     public async Task Put_InstagramDmBotEnabled_true_then_Get_returns_true_and_persists_in_db()
     {
@@ -350,4 +432,7 @@ public sealed class IntakeFormControllerTests : IClassFixture<ApiFactory>
     private sealed record SubmissionNamesBody(
         Guid id, string username, string? youTubeUsername, string? instagramUsername, string? facebookUsername,
         string? tikTokUsername, string? youTubeChannelId);
+    private sealed record SubmissionInvoiceBody(
+        Guid id, string? invoiceTitle, string? invoiceTaxNumber, string? invoiceTaxOffice, bool? invoiceEInvoiceDeclared,
+        bool? invoiceAddressSameAsShipping, string? invoiceCity, string? invoiceDistrict, string? invoiceAddress);
 }

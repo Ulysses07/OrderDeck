@@ -1725,6 +1725,36 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                     b.Property<Guid>("IntakeFormConfigId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("InvoiceAddress")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<bool?>("InvoiceAddressSameAsShipping")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("InvoiceCity")
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
+
+                    b.Property<string>("InvoiceDistrict")
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
+
+                    b.Property<bool?>("InvoiceEInvoiceDeclared")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("InvoiceTaxNumberProtected")
+                        .HasMaxLength(512)
+                        .HasColumnType("nvarchar(512)");
+
+                    b.Property<string>("InvoiceTaxOffice")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<string>("InvoiceTitle")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
                     b.Property<string>("IpAddress")
                         .HasMaxLength(64)
                         .HasColumnType("nvarchar(64)");
