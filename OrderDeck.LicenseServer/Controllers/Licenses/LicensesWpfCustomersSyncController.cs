@@ -847,10 +847,14 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
                     continue;
                 }
 
-                // Username/Platform mevcut Id'de GÜNCELLENMEZ: WPF bir satırın
-                // kullanıcı adını hiç değiştirmiyor (CustomerRepository'de
-                // `UPDATE … SET Username` yok) ve değişseydi kimlik anahtarı
-                // başka bir asıl kaydın üstüne kayabilirdi.
+                // Username/Platform mevcut Id'de GÜNCELLENMEZ: tel üstünde bir
+                // satırın adı değişmez. WPF adı yalnız bekleyen kopyanın yerel
+                // kimliğini emekliye ayırırken değiştirir, o da yalnız yerelde
+                // (CustomerSyncRepository.RetireIdentity, bütün dal düzeltmesi
+                // madde 30): emekli ad cihazdan çıkmaz (gönderim özgün adı
+                // götürür, etiket gönderimi Label.Username'i kullanır). Ad burada
+                // güncellenseydi kimlik anahtarı başka bir asıl kaydın üstüne
+                // kayabilirdi.
                 if (Merge(current, item, viaCopy: false)) current.UpdatedAt = item.UpdatedAt;
                 NoteProvisionalWrite(current, item, reprove);
                 synced++;

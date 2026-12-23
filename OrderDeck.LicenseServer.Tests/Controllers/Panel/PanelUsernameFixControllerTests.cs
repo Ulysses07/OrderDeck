@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -533,6 +534,9 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle("tekrar ikinci denetim satırı yazmaz").Subject;
         (audit.TargetType, audit.TargetId).Should().Be((AuditTargets.Customer, kit.TenantId.ToString()),
             "customer hedefi kiracı hesabıdır");
+        var ownerEmail = await kit.Sales.ReadDbAsync(db => db.Customers.AsNoTracking()
+            .Where(c => c.Id == kit.TenantId).Select(c => c.Email).SingleAsync());
+        audit.AdminUsername.Should().Be(ownerEmail, "sahipte denetimin e-postası kiracınınkidir");
         var details = Parse(audit.Details!);
         FieldsOf(details).Should().BeEquivalentTo(RemovalDetailFields, "yalnız Id");
         (details.GetProperty("aliasId").GetGuid(), details.GetProperty("sourceId").GetGuid(),
@@ -644,8 +648,51 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         removed.RemovedByOperatorId.Should().Be(operatorId, "kaldıran eleman");
         var audit = (await RemovalAuditsAsync(kit)).Should().ContainSingle().Subject;
         Parse(audit.Details!).GetProperty("operatorId").GetGuid().Should().Be(operatorId, "denetimde eleman");
+        var staffEmail = await kit.Sales.ReadDbAsync(db => db.OperatorUsers.AsNoTracking()
+            .Where(o => o.Id == operatorId).Select(o => o.Email).SingleAsync());
+        audit.AdminUsername.Should().Be(staffEmail, "elemanda denetimin e-postası kaldıran elemanınkidir");
         (await CardFixAsync(kit, real.Id)).ValueKind.Should().Be(JsonValueKind.Null,
             "anahtar kapalı ve etkin takma ad kalmadı");
+    }
+
+    /// <summary>
+    /// Kaldır'ın tek kaydı denetim satırının kaydıdır (<see cref="IAuditService"/>: çağıranın işleminde kaydeder, istisnayı
+    /// yutmaz; bütün dal düzeltmesi W7H madde 69). Servis bir gün kaydetmezse (istisnayı yutan "en iyi çaba" sürümü gibi) an ve
+    /// kaldıran izleyicide kalır, Kaldır hiçbir şey yazmadan 204 dönerdi. Koruma: denetimden sonra izleyicide değişiklik
+    /// kalmışsa istisna; istek 500 (TestServer işlenmemiş istisnayı istemciye fırlatır), takma ad etkin kalır, denetim satırı
+    /// yok. Kaydetmeyen denetim, aynı veritabanını kullanan kopya host'a konur.
+    /// </summary>
+    [Fact]
+    public async Task Kaldir_denetim_kaydetmezse_500_takma_ad_etkin_kalir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var real = await kit.RowAsync(realName);
+        var alias = await kit.AliasAsync(await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id), real.Id);
+
+        HttpStatusCode status;
+        Exception? root = null;
+        await using (var host = _factory.WithWebHostBuilder(b =>
+                         b.ConfigureTestServices(s => s.AddScoped<IAuditService, UnsavedAudit>())))
+        {
+            using var client = host.CreateClient();
+            client.DefaultRequestHeaders.Authorization = kit.Sales.Client.DefaultRequestHeaders.Authorization;
+            try
+            {
+                using var resp = await client.DeleteAsync(AliasPath(real.Id, alias.Id));
+                status = resp.StatusCode;
+            }
+            catch (Exception e)
+            {
+                // TestServer işlenmemiş istisnayı istemciye fırlatır; prod'da 500.
+                (status, root) = (HttpStatusCode.InternalServerError, e.GetBaseException());
+            }
+        }
+
+        status.Should().Be(HttpStatusCode.InternalServerError, "kaydetmeyen denetim Kaldır'ı yazımsız bir 204'e çevirmez");
+        root.Should().BeOfType<InvalidOperationException>();
+        (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("hiçbir şey yazılmaz: takma ad etkin kalır");
+        (await RemovalAuditsAsync(kit)).Should().BeEmpty();
     }
 
     /// <summary>
@@ -815,6 +862,26 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         (await kit.StaffAsync(sections)).Client;
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
+
+    /// <summary>Kaydetmeyen denetim servisi: istisnayı yutan ya da kaydı sonraya bırakan bir sürümün eşi. Hiçbir şey yazmaz,
+    /// izleyiciye de eklemez.</summary>
+    private sealed class UnsavedAudit : IAuditService
+    {
+        public Task LogAsync(
+            string eventType, string targetType, string? targetId, object? details = null, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogLoginAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogLogoutAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogCustomerEventAsync(
+            Guid customerId, string customerEmail, string eventType, string targetType, string? targetId, object? details,
+            string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
+    }
 
     private static IEnumerable<string> FieldsOf(JsonElement element) => element.EnumerateObject().Select(p => p.Name);
 

@@ -343,4 +343,50 @@ public class PanelCustomerBalanceControllerTests : IClassFixture<ApiFactory>
 
         resp.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
+
+    /// <summary>
+    /// <c>MergedIntoId</c> döngüsü (A→B, B→A; olmamalı, savunma): rotadaki Id'nin asıl kaydı her çözümde öbür satırdır, bakiye
+    /// okumasından sonraki yeniden çözme hiç oturmaz. Yeniden çözmenin jeton bütçesinden ayrı, kendi sınırı vardır
+    /// (<see cref="OrderDeck.LicenseServer.Services.CustomerSync.CustomerIdResolver.MaxHops"/>): istek sınırlı sürede 500 ile
+    /// biter (TestServer işlenmemiş istisnayı istemciye fırlatır), hiçbir şey yazılmaz. Sınır olmasaydı istek hiç bitmezdi;
+    /// test en çok 10 sn bekler.
+    /// </summary>
+    [Fact]
+    public async Task MergedIntoId_dongusunde_bakiye_yazimi_sinirli_surede_hatayla_biter()
+    {
+        var (client, _, licenseId, firstId) = await SetupAsync();
+        var secondId = await SeedAliasAsync(licenseId, firstId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            (await db.WpfCustomerProjections.IgnoreQueryFilters().SingleAsync(p => p.Id == firstId))
+                .MergedIntoId = secondId;
+            await db.SaveChangesAsync();
+        }
+
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        HttpStatusCode status;
+        Exception? root = null;
+        try
+        {
+            using var resp = await client.PostAsJsonAsync(
+                $"/api/panel/customers/{secondId}/balance/refund-full",
+                new { Amount = 10m, Reason = $"dongu-{Guid.NewGuid():N}" }, limit.Token);
+            status = resp.StatusCode;
+        }
+        catch (Exception e)
+        {
+            // TestServer işlenmemiş istisnayı istemciye fırlatır; prod'da 500.
+            (status, root) = (HttpStatusCode.InternalServerError, e.GetBaseException());
+        }
+
+        limit.IsCancellationRequested.Should().BeFalse("yeniden çözme sınırlıdır: istek 10 sn dolmadan biter");
+        status.Should().Be(HttpStatusCode.InternalServerError);
+        root.Should().BeOfType<InvalidOperationException>("yeniden çözme sınırı aşıldı (üçüncü jeton çakışması gibi 500)");
+        using var check = _factory.Services.CreateScope();
+        var written = check.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        (await written.CustomerBalances.AnyAsync(b => b.LicenseId == licenseId)).Should().BeFalse("bakiye satırı açılmaz");
+        (await written.CustomerBalanceTransactions.AnyAsync(t => t.LicenseId == licenseId))
+            .Should().BeFalse("hareket yazılmaz");
+    }
 }

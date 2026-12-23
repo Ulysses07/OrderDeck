@@ -216,6 +216,56 @@ public sealed class UsernameFixLateWritesRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Yeniden çözme jeton bütçesinden yemez (bütün dal düzeltmesi W7H madde 66). Düzeltme Bakiye Ekle'nin çözümü ile bakiye
+    /// okuması arasında commit eder (okuma kancası); okumadan sonraki yeniden çözme T'nin asıl kaydını R bulur, deneme R'yle
+    /// baştan kurulur. Sonra Bakiye Ekle'nin R'ye yazan iki kaydının her birinden hemen önce (kanca) başka bir Bakiye Ekle R'nin
+    /// satırına yazar: iki kayıt da jetona çarpar. Jeton bütçesi (üç deneme) yalnız çakışmada ilerler: üçüncü kayıt geçer, istek
+    /// 200 alır. Yeniden çözme bir deneme sayılsaydı ikinci çakışma son denemede olur, istek 500 ile düşerdi.
+    /// R = T + R + iki rakip + ekleme, T 0; bütün hareketler R'de.
+    /// </summary>
+    [Fact]
+    public async Task Yeniden_cozme_ve_iki_jeton_cakismasindan_sonra_Bakiye_Ekle_R_ye_yazilir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        await kit.BalanceAsync(wrong, 30m);
+        await kit.BalanceAsync(real, 50m);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var fixedWith = NotSent;
+        var (firstAtRealSave, secondAtRealSave) = (false, false);
+        var rivals = new List<(HttpStatusCode Status, string Body)>();
+        _factory.Queries.Arm(
+            when: sql => sql.Contains("FROM [CustomerBalances]", StringComparison.Ordinal),
+            before: async () =>
+            {
+                fixedWith = await ReadAsync(kit.PostFixAsync(wrong.Id, body));
+                _factory.Hook.Once(async first =>
+                {
+                    firstAtRealSave = AddsAdjustment(first, real.Id);
+                    rivals.Add(await ReadAsync(AdjustAsync(real, 5m)));
+                    _factory.Hook.Once(async second =>
+                    {
+                        secondAtRealSave = AddsAdjustment(second, real.Id);
+                        rivals.Add(await ReadAsync(AdjustAsync(real, 5m)));
+                    });
+                });
+            });
+
+        await ExpectOkAsync(AdjustAsync(wrong, 20m));
+
+        fixedWith.Status.Should().Be(HttpStatusCode.OK, fixedWith.Body);
+        (firstAtRealSave, secondAtRealSave).Should().Be((true, true),
+            "iki kanca da Bakiye Ekle'nin yeniden çözmeden sonra R'ye yazan kayıtlarında tetiklendi");
+        rivals.Select(r => r.Status).Should().Equal([HttpStatusCode.OK, HttpStatusCode.OK], "iki rakip yazım da geçti");
+        _factory.Hook.ConcurrencyFailures.Should().Be(2, "Bakiye Ekle'nin R'ye yazan ilk iki kaydı jetona çarptı");
+        (await BalancesAsync(wrong, real)).Should().Be((0m, 110m), "R = T + R + iki rakip + ekleme");
+        (await AdjustmentsAsync()).Should().BeEquivalentTo(new[] { (real.Id, 20m), (real.Id, 5m), (real.Id, 5m) },
+            "bütün hareketler R'de");
+    }
+
+    /// <summary>
     /// Süpürmenin kestiği bağın arada gelen dekontu (spec §12; kesmenin okuma→kayıt penceresi): düzeltmeden sonra R'nin
     /// telefonu değişti; eski telefonla doğrulanmış Shopper T'ye bağlandı ve bir dekont gönderdi. Süpürme bağı R'nin güncel
     /// telefonuna karşı kanıtlayamaz, beklemeye alır. Kaydından hemen önce (kanca) aynı Shopper T'ye yeni bir dekont commit

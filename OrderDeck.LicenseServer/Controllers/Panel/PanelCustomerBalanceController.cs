@@ -661,17 +661,24 @@ public sealed class PanelCustomerBalanceController : ControllerBase
     /// kopyanın bakiyesi asıl kayda eklenir, kendi satırı 0'lanır ve damgalanır. Deltayı kopyaya yazmak parayı görünmeyen
     /// kopyada bırakırdı. İki kural kapatır:
     /// <list type="bullet">
-    ///   <item>Bakiye satırı okunduktan sonra asıl kayıt <see cref="CustomerIdResolver"/> ile bir kez daha çözülür. Okumadan
-    ///   önce commit olmuş birleşme (RCSI'da okuma onu görür; okunan satır kopyanın 0'lanmış ve damgalanmış satırıdır, jetonu
-    ///   tutar, ya da kopyanın hiç satırı yoktur) burada yakalanır: izleyici temizlenir, deneme yeni asıl kayıtla baştan
+    ///   <item>Her turda bakiye satırı okunduktan sonra asıl kayıt <see cref="CustomerIdResolver"/> ile bir kez daha çözülür.
+    ///   Okumadan önce commit olmuş birleşme (RCSI'da okuma onu görür; okunan satır kopyanın 0'lanmış ve damgalanmış satırıdır,
+    ///   jetonu tutar, ya da kopyanın hiç satırı yoktur) burada yakalanır: izleyici temizlenir, deneme yeni asıl kayıtla baştan
     ///   kurulur.</item>
     ///   <item>Okumadan sonra commit olan birleşme kopyanın satırını damgalar (sıfır bakiyeyi de): kayıt jetona çarpar,
     ///   yeniden denemede izleyici temizlenir, asıl kayıt yeniden çözülür, hareket de delta da yeni asıl kaydın satırına
     ///   yazılır (satırı yoksa açılır).</item>
     /// </list>
-    /// Kalan tek hâl: satırın hiç bakiye satırı yokken birleşme okumadan sonra commit eder. Ekleme jetonla korunmaz, çakışma
-    /// ve yeniden deneme olmaz; kopyaya düşen parayı düzeltmenin geç yazım süpürmesi taşır
+    /// Parayı kopyada bırakan kalan tek hâl: satırın hiç bakiye satırı yokken birleşme okumadan sonra commit eder. Ekleme
+    /// jetonla korunmaz, çakışma ve yeniden deneme olmaz; kopyaya düşen parayı düzeltmenin geç yazım süpürmesi taşır
     /// (<see cref="Services.CustomerSync.UsernameFix.UsernameFixSweepJob"/>).</para>
+    ///
+    /// <para><b>İki ayrı sınır.</b> Jeton denemesi (en çok üç kayıt) yalnız çakışmada ilerler; üçüncü çakışma
+    /// <see cref="DbUpdateConcurrencyException"/> olarak çıkar (500, istemci yeniden dener). Okumadan sonraki yeniden çözme
+    /// jeton bütçesinden yemez, kendi sayacıyla en çok <see cref="CustomerIdResolver.MaxHops"/> kez olur. Aşılırsa
+    /// (<c>MergedIntoId</c> döngüsü, A→B ve B→A: her çözüm öbür satırı verir; olmamalı, savunma)
+    /// <see cref="InvalidOperationException"/> atılır: üçüncü çakışma gibi 500, iletide yalnız Id, hiçbir şey yazılmaz. Sınır
+    /// olmasaydı döngüde istek hiç bitmezdi.</para>
     /// </summary>
     /// <returns>false = işlem bakiyeyi sıfırın altına düşürürdü, hiçbir şey yazılmadı.</returns>
     private async Task<bool> ApplyTransactionAsync(
@@ -684,8 +691,11 @@ public sealed class PanelCustomerBalanceController : ControllerBase
         var transactionId = Guid.NewGuid();
         var target = wpfCustomerId;
         var stamp = now;
+        // İki ayrı sınır (özet): jeton denemesi yalnız çakışmada ilerler, okumadan sonraki yeniden çözmenin kendi sayacı var.
+        var attempt = 1;
+        var reresolutions = 0;
 
-        for (var attempt = 1; ; attempt++)
+        while (true)
         {
             _db.CustomerBalanceTransactions.Add(new CustomerBalanceTransaction
             {
@@ -709,6 +719,10 @@ public sealed class PanelCustomerBalanceController : ControllerBase
             var current = await _customerIds.CanonicalOfAsync(licenseId, target, ct);
             if (current != target)
             {
+                // MergedIntoId döngüsünde (A→B, B→A) çözüm hiç oturmaz: sınır olmasa istek hiç bitmezdi.
+                if (++reresolutions > CustomerIdResolver.MaxHops)
+                    throw new InvalidOperationException(
+                        $"Bakiye yazımı: müşteri {wpfCustomerId} (lisans {licenseId}) asıl kaydı {CustomerIdResolver.MaxHops} yeniden çözmede oturmadı (son çözüm {current}); hiçbir şey yazılmadı.");
                 _db.ChangeTracker.Clear();
                 target = current;
                 stamp = DateTimeOffset.UtcNow;
@@ -745,6 +759,7 @@ public sealed class PanelCustomerBalanceController : ControllerBase
                 // Araya başka yazım girdi; satırın birleştirilmesi de olabilir (özet). Deneme baştan kurulur: izleyici
                 // temizlenir (geri alınan ledger satırı da), asıl kayıt yeniden çözülür, sonraki tur hareketi ve deltayı
                 // onun taze satırına yazar.
+                attempt++;
                 _db.ChangeTracker.Clear();
                 target = await _customerIds.CanonicalOfAsync(licenseId, target, ct);
                 stamp = DateTimeOffset.UtcNow;

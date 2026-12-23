@@ -174,9 +174,10 @@ public sealed class PanelUsernameFixController : ControllerBase
         return await _fixes.RemoveAliasAsync(Actor(), customerId, alias, ct) switch
         {
             UsernameAliasRemoval.Removed => NoContent(),
+            UsernameAliasRemoval.NotFound => NotFound(),
             UsernameAliasRemoval.Busy =>
                 Problem(title: UsernameFixReasons.Busy, statusCode: StatusCodes.Status409Conflict),
-            _ => NotFound(),
+            var unknown => throw new InvalidOperationException($"Bilinmeyen takma ad kaldırma sonucu: {unknown}"),
         };
     }
 

@@ -244,11 +244,22 @@ public sealed class IntakeFormService
         await using var transaction = config is not null && _db.Database.IsRelational()
             ? await _db.Database.BeginTransactionAsync(ct)
             : null;
-        if (config is not null)
-            await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
+        try
+        {
+            if (config is not null)
+                await _usernameFixForms.OnSubmissionAsync(sub, config.CustomerId, ct);
 
-        await _db.SaveChangesAsync(ct);
-        if (transaction is not null) await transaction.CommitAsync(ct);
+            await _db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        }
+        catch
+        {
+            // İşlem geri alınır (ör. anahtar kilidinin meşgul yolu, SalesCommandRejection). İstek kapsamındaki bağlam
+            // reddedilen gönderimi ve İYS onayını izlemeye devam etmesin: aynı istekte sonradan yapılan bir kayıt onları
+            // diske indirirdi.
+            _db.ChangeTracker.Clear();
+            throw;
+        }
         return sub;
     }
 
