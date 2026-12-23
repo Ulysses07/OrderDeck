@@ -332,7 +332,9 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     /// R'yi kanıtlıyorsa (T'nin telefonu R'ye geçti) bağ ikinci kayıtta R'ye yazılır. Kanca: R'yi yazan ilk kayıtta okuma kancası
     /// kurulur; yeniden kanıtın Shopper'la birleşen bağ okumasından hemen önce ayrı bir bağlam bağı ekler, sonra ikinci kaydın
     /// kancası kurulur. Commit'ten sonraki hemen süpürme de T'de kalan bağı R'ye taşırdı; kanıt bu yüzden ikinci kaydın
-    /// izleyicisidir.
+    /// izleyicisidir. Yerleşim de iddia edilir: kaydın taşınan bağ sayısı 0'dır, bağı çekirdek değil yeniden kanıt taşıdı. Kanca
+    /// çekirdeğin bağ okumasından önce tetiklenseydi çekirdek bağı kendisi taşır (sayı 1), test ayırt ediciliğini sessizce
+    /// yitirirdi.
     /// </summary>
     [Fact]
     public async Task Arada_T_ye_baglanan_kanitlayan_bag_ayni_islemde_R_ye_gecer()
@@ -369,6 +371,11 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
 
         firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıtta kuruldu");
         late.Should().NotBeNull("bağ yeniden kanıtın bağ okumasından hemen önce T'ye commit oldu");
+        (await kit.Sales.ReadDbAsync(db => db.CustomerUsernameFixRecords.AsNoTracking()
+                .Where(r => r.LicenseId == kit.LicenseId && r.WrongCustomerId == wrong.Id)
+                .Select(r => r.Links)
+                .SingleAsync()))
+            .Should().Be(0, "yerleşim: bağ çekirdeğin bağ okumasından sonra geldi, çekirdek taşımadı (kanca erken tetiklenseydi 1)");
         secondWritesLateToReal.Should().BeTrue("arada gelen kanıtlayan bağ ikinci kayıtta R'ye yazılır");
         (await kit.LinkTargetsAsync(late!.Value)).Should().BeEquivalentTo(
             new Dictionary<Guid, Guid?> { [late.Value] = real.Id }, "bağ R'de");
@@ -426,7 +433,10 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>).
     /// Düzeltmenin başındaki an alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
     /// kalırdı; sınırı geç almak güvenli yöndür (commit'ten önce o anahtarda başka asıl kayıt doğamaz). Kanca K1: R'yi yazan ilk
-    /// kayıttan hemen önce saat okunur; kaydın anı ondan sonradır ve denetim satırının anından sonra değildir.
+    /// kayıttan hemen önce saat okunur ve okuma kancası kurulur; kancanın tuttuğu, ilk kayıttan sonraki ilk gönderim okuması
+    /// düzeltmenin gönderim taramasıdır (<see cref="UsernameFixForms.MatchingAsync"/>), saat o komuttan hemen önce yeniden
+    /// okunur. Kaydın anı taramadan sonradır (yalnız ilk kayıttan sonra değil: birleştirmeden hemen sonra, yeniden kanıttan ve
+    /// taramadan önce alınan an düşerdi) ve denetim satırının anından sonra değildir.
     /// </summary>
     [Fact]
     public async Task Kayit_ve_takma_ad_ani_ikinci_kayittan_hemen_once_alinir()
@@ -438,16 +448,23 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         var body = await kit.FixBodyAsync(wrong, real);
         var firstWritesRealOnly = false;
         var beforeFirst = DateTimeOffset.MaxValue;
+        DateTimeOffset? beforeScan = null;
         _factory.Hook.Once(first =>
         {
             firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
             beforeFirst = DateTimeOffset.UtcNow;
+            _factory.Queries.Arm(sql => sql.Contains("[IntakeFormSubmissions]", StringComparison.Ordinal), () =>
+            {
+                beforeScan = DateTimeOffset.UtcNow;
+                return Task.CompletedTask;
+            });
             return Task.CompletedTask;
         });
 
         await OkAsync(await kit.PostFixAsync(wrong.Id, body));
 
         firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıttan önce koştu");
+        beforeScan.Should().NotBeNull("gönderim taraması R'yi yazan ilk kayıttan sonra koştu");
         var written = await kit.Sales.ReadDbAsync(async db => new
         {
             Record = await db.CustomerUsernameFixRecords.AsNoTracking()
@@ -461,6 +478,7 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         });
         written.Alias.CreatedAt.Should().Be(written.Record.At, "takma ad ve kayıt aynı anı taşır");
         written.Record.At.Should().BeAfter(beforeFirst, "an R'yi yazan ilk kayıttan sonra alınır");
+        written.Record.At.Should().BeAfter(beforeScan!.Value, "an gönderim taramasından sonra, ikinci kayıttan hemen önce alınır");
         written.Record.At.Should().BeOnOrBefore(written.AuditAt, "an ikinci kaydın denetim satırından önce alınır");
     }
 

@@ -62,7 +62,8 @@ public sealed record UsernameFixCandidateDto(
 /// <param name="TitleChanges">T'nin açık kartının başlığı (ad ya da tanıtıcı) değişiyor ya da yeni ad seçime bağlı.</param>
 /// <param name="LostNotes">T'de dolu not var; R'nin notu kalır, T'ninki kaybolur (spec §7).</param>
 /// <param name="OtherPhoneForms">Eski yazımla, dolu ve ne T'ninkine ne R'ninkine eşit telefonla gelmiş gönderim sayısı (S5);
-/// başka bir düzeltme kaydının listesindeki gönderim sayılmaz (<see cref="UsernameFixForms.MatchingAsync"/>).</param>
+/// T'si aynı platformda olan başka bir düzeltme kaydının listesindeki gönderim sayılmaz
+/// (<see cref="UsernameFixForms.MatchingAsync"/>).</param>
 /// <param name="AliasOwner">T'nin anahtarındaki kaldırılmamış takma adın bağlı olduğu hesap (<c>alias-exists</c> metni:
 /// "@… hesabına"); yoksa null. Spec §16'ya ek.</param>
 public sealed record UsernameFixPreviewDto(

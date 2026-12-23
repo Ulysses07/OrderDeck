@@ -665,15 +665,19 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     }
 
     /// <summary>
-    /// Bir gönderim en çok bir düzeltme kaydının listesindedir, ilk kayıt kazanır (akışın yeniden yazım sırasıyla aynı kural).
+    /// Bir gönderim bir platformda en çok bir düzeltme kaydının listesine girer, ilk kayıt kazanır (akışın yeniden yazımıyla aynı
+    /// kural; platform başına olduğu <see cref="Iki_platformlu_form_iki_platformun_duzeltmesinin_listesine_de_girer"/>'de).
     /// İlk kişinin T'si R1'e düzeltilir, telefonsuz ve kendi telefonlu formu ilk kaydın listesine girer; takma ad Kaldır'lanır.
     /// Aynı yazımla sonradan açılan asıl kayıt (gerçekten başka bir hesap) başka bir R2'ye düzeltilir. Eşleşen formlardan ilk
     /// kaydın listesindekiler ikinci düzeltmeye girmez: önizlemede farklı telefonlu sayılmaz, ikinci kaydın listesine girmez,
-    /// ikinci takma adı işaretlemez; ilk kaydın listesi değişmez. İkinci kişinin KVKK silmesinden sonra (R2 silinir) ilk kişinin
-    /// formları akışta R1'in adıyla iner, R2'nin mezar taşına yalnız ikinci kişinin formu çarpar: başka kişinin formu silinmez.
+    /// ikinci takma adı işaretlemez; ilk kaydın listesi değişmez. Ayırt edici iddialar bunlardır. Son yarı uçtan uca
+    /// sabitlemedir, kuralın gerilemesini yakalamaz: R2 silinince ilk kişinin formları akışta R1'in adıyla, ikinci kişininki
+    /// R2'nin adıyla iner. Akış bir alana kayıt anı sırasıyla ilk yeniden yazımı uyguladığı için form ikinci kayıtta da
+    /// listelenseydi R1'in adıyla inerdi. Silme servisi burada koşmaz; KVKK 3b de gönderim listesine değil banka kanıtına bakar
+    /// (spec §9 #8).
     /// </summary>
     [Fact]
-    public async Task Ikinci_duzeltme_ilk_kaydin_formunu_almaz_KVKK_silmesi_baskasinin_formunu_silmez()
+    public async Task Ikinci_duzeltme_ilk_kaydin_formunu_almaz_R2_silinince_ilk_kisinin_formlari_R1_adiyla_iner()
     {
         var kit = await CreateAsync(_factory);
         var settled = DateTimeOffset.UtcNow.AddMinutes(-2);
@@ -715,6 +719,40 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
             .Should().Equal(new[] { firstRealName, firstRealName }, "ilk kişinin formları R1'in adıyla iner");
         flow.Single(i => i.Id == secondForm.Id).InstagramUsername.Should().Be(secondReal.Username,
             "R2'nin adına yalnız ikinci kişinin formu döner");
+    }
+
+    /// <summary>
+    /// "İlk kayıt kazanır" platform başınadır, akışın yeniden yazımı gibi (bir platform alanına kayıt anı sırasıyla ilk tutan
+    /// yeniden yazım uygulanır). İki platformlu formun Instagram ve TikTok alanı aynı yanlış yazımı taşır; masaüstü formun
+    /// telefonuyla iki ayrı satır açmıştır. Önce Instagram'ın T'si, sonra TikTok'unki kendi R'sine düzeltilir. Form iki kaydın
+    /// listesine de girer: Instagram kaydının listesi TikTok düzeltmesinin taramasını durdurmaz. Akış iki alanı da kendi R'sinin
+    /// adıyla verir. TikTok alanı eski yazımla kalsaydı yeni bilgisayar TikTok'un T'sini yeniden doğururdu; o R silinmişse
+    /// silinmiş kişinin verisini yeniden açardı (spec §9 #6, §13).
+    /// </summary>
+    [Fact]
+    public async Task Iki_platformlu_form_iki_platformun_duzeltmesinin_listesine_de_girer()
+    {
+        const string tiktok = "tiktok";
+        var kit = await CreateAsync(_factory);
+        var (wrongName, instagramRealName) = NewSpellings();
+        var tiktokRealName = NewSpellings().Real;
+        var phone = NewPhone();
+        var instagramWrong = await kit.RowAsync(wrongName, phone);
+        var instagramReal = await kit.RowAsync(instagramRealName);
+        var tiktokWrong = await kit.RowAsync(wrongName, phone, platform: tiktok);
+        var tiktokReal = await kit.RowAsync(tiktokRealName, platform: tiktok);
+        var form = await kit.FormAsync(phone, s => (s.InstagramUsername, s.TikTokUsername, s.SubmittedAt) =
+            (wrongName, wrongName, DateTimeOffset.UtcNow.AddMinutes(-2)));
+
+        await OkAsync(await kit.PostFixAsync(instagramWrong.Id, await kit.FixBodyAsync(instagramWrong, instagramReal)));
+        await OkAsync(await kit.PostFixAsync(tiktokWrong.Id, await kit.FixBodyAsync(tiktokWrong, tiktokReal)));
+
+        (await WrittenAsync(kit, instagramWrong)).Listed.Should().Equal(new[] { form.Id }, "Instagram kaydının listesinde");
+        (await WrittenAsync(kit, tiktokWrong)).Listed.Should().Equal(new[] { form.Id },
+            "başka platformun kaydındaki gönderim bu platformun düzeltmesinin listesine girer");
+        var item = (await UsernameFixFormsSeed.FlowAsync(kit)).Single(i => i.Id == form.Id);
+        (item.InstagramUsername, item.TikTokUsername).Should().Be((instagramRealName, tiktokRealName),
+            "akış iki alanı da kendi R'sinin adıyla verir");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
