@@ -353,6 +353,9 @@ public sealed class UsernameFixPreviewService(
     /// Gruplu kişinin tanıtıcısı kartın iki dalı gibidir: siparişli kişide gösterilen ad olarak kişinin adı verilir, siparişsiz
     /// kişide hiç verilmez (<paramref name="personHasOrders"/>). Fark yalnız okunabilir adı olmayan kanal kimlikli temsil
     /// satırında görünür: siparişsiz kartta <c>YouTube …XXXX</c>, siparişlide kişinin adı.
+    /// <para>O satırda tanıtıcı ada ya da ad soyada düştüğü için ad soyad seçimine bağlı olabilir. Çağıran
+    /// (<see cref="RepresentativeAfterAsync"/>) iki seçimi yalnız ad için karşılaştırır, tanıtıcıyı ön seçimle verir: bilinen
+    /// fark, sözleşme değişmez (<see cref="UsernameFixRepresentativeDto"/>).</para>
     /// </summary>
     private static (string? Name, string? Handle) TitleOf(
         IReadOnlyList<PersonMembership.MemberRow> members, Func<Guid, WpfCustomerProjection?> rowOf,

@@ -405,6 +405,46 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull("404 hiçbir şey yazmaz");
     }
 
+    /// <summary>
+    /// Gövdenin biçim hataları (bozuk JSON; <c>requestId</c> boş dize ya da GUID olmayan metin) eyleme hiç girmez: çerçevenin
+    /// otomatik 400'üdür (<c>[ApiController]</c>, doğrulama ProblemDetails'i: <c>errors</c> alanı, başlık <c>invalid-request</c>
+    /// değil) ve kapatma anahtarından önce gelir, anahtar kapalıyken de 400'dür. Sözleşme bilinçlidir: belirtilen hata sırası iyi
+    /// biçimli gövdeler içindir, panel bilinmeyen 400'ü genel metne çevirir. Hiçbir şey yazılmaz.
+    /// </summary>
+    [Fact]
+    public async Task POST_govde_bicim_hatasi_cercevenin_400u_anahtardan_once_gelir()
+    {
+        await using var off = new ApiFactory();
+        off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
+            .Should().BeFalse("ön koşul: varsayılan yapılandırmada anahtar kapalı");
+        var closedKit = await CreateAsync(off);
+        var (closedWrong, _) = await PairAsync(closedKit);
+        var openKit = await CreateAsync(_factory);
+        var (openWrong, _) = await PairAsync(openKit);
+
+        var bodies = new (string Json, string Because)[]
+        {
+            ("{\"requestId\":", "bozuk JSON"),
+            ("{\"requestId\":\"\"}", "requestId boş dize"),
+            ("{\"requestId\":\"ornek-istek\"}", "requestId GUID değil"),
+        };
+        var sides = new[] { (closedKit, closedWrong, "anahtar kapalı"), (openKit, openWrong, "anahtar açık") };
+        foreach (var (kit, wrong, keyState) in sides)
+        {
+            foreach (var (json, because) in bodies)
+            {
+                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using var resp = await kit.Sales.Client.PostAsync(FixPath(wrong.Id), content);
+                var raw = await resp.Content.ReadAsStringAsync();
+                resp.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"{keyState}, {because}: {raw}");
+                var problem = Parse(raw);
+                problem.TryGetProperty("errors", out _).Should().BeTrue($"{keyState}, {because}: çerçevenin doğrulama yanıtı");
+                OptionalString(problem, "title").Should().NotBe("invalid-request", $"{keyState}, {because}: servisin kodu değil");
+            }
+            (await kit.ReloadAsync(wrong)).MergedIntoId.Should().BeNull($"{keyState}: hiçbir şey yazılmaz");
+        }
+    }
+
     /// <summary>T ile R kiracının farklı lisanslarındaysa uygulama 409 <c>different-license</c> (spec §6), iki yönde de;
     /// <c>no-store</c>, hiçbir şey yazılmaz.</summary>
     [Fact]

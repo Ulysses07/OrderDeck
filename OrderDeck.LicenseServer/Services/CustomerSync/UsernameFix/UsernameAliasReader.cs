@@ -66,10 +66,26 @@ public sealed class UsernameAliasReader
     }
 
     /// <summary>
+    /// Lisansta kaldırılmamış takma ad var mı: tek parametreli EXISTS (süzgeçli takma ad indeksinin ilk kolonu lisans).
+    /// Pahalı okumaların (<see cref="OfTargetsAsync"/>'in parti boyu Id listesi) önündeki ucuz bekçidir: takma adı hiç olmayan
+    /// lisansta (bugün çoğu) o okuma koşmaz.
+    /// </summary>
+    public Task<bool> AnyActiveAsync(Guid licenseId, CancellationToken ct) =>
+        _db.CustomerUsernameAliases.AnyAsync(a => a.LicenseId == licenseId && a.RemovedAt == null, ct);
+
+    /// <summary>
     /// Verilen asıl kayıtlara hedeflenen takma adlar, bütün lisanslar tek sorguda. Anahtar takma adın GÜNCEL asıl
-    /// kaydıdır: takma ad hedef satırla birleşir, hedef kopyaysa onun <c>MergedIntoId</c>'si sayılır. Kopyalar
-    /// birleştirmede düzleştirildiği için tek adım yeter. <paramref name="includeRemoved"/> kaldırılmışları da katar
-    /// (kimlik kuralı onları da sayar).
+    /// kaydıdır: takma ad hedef satırla birleşir, hedef kopyaysa onun <c>MergedIntoId</c>'si sayılır. <paramref name="includeRemoved"/>
+    /// kaldırılmışları da katar (kimlik kuralı onları da sayar).
+    /// <para><b>Düz zincir varsayımı.</b> Kural tek adımdır (<c>MergedIntoId ?? Id</c>); bağlama yolları
+    /// (<see cref="FindActiveAsync"/>) ve Kaldır (<see cref="UsernameFixService.RemoveAliasAsync"/>) hedefi ise
+    /// <see cref="CustomerIdResolver"/> ile en çok <see cref="CustomerIdResolver.MaxHops"/> adımda çözer. İkisi düz zincirde
+    /// aynı asıl kayda varır: her birleştirme zinciri düzleştirir, birleştirilen satıra yönlenmiş eski kopyalar aynı kayıtta asıl
+    /// kayda yönlendirilir (<see cref="CustomerMergeCore.ApplyMergeAsync"/>; itişin devralması da öyle). Kalan zincir yalnız bir
+    /// yarışın izidir (<see cref="CustomerIdentityMergeJob.ChainsSql"/> onları sayar, birleştirme aracının son koşulu sıfır
+    /// ister). Düzleşmemiş bir zincirde (R → S → U) bu okuma takma adı ara kopya S'ye anahtarlar: S hiçbir kişinin üyesi değildir,
+    /// etkin takma ad hiçbir kartta görünmez ve panelden Kaldır'a ulaşılamaz; bağlama yolları ise onu U'ya çözüp bağlamayı
+    /// sürdürür. Kabul (teorik pencere).</para>
     /// </summary>
     public async Task<ILookup<Guid, CustomerUsernameAlias>> OfTargetsAsync(
         IReadOnlyCollection<Guid> licenseIds, IReadOnlyCollection<Guid> canonicalIds, bool includeRemoved,

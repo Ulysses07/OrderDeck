@@ -20,15 +20,19 @@ namespace OrderDeck.LicenseServer.Tests.Controllers.Licenses;
 /// <para>Fabrika <c>SalesSync:MinClientVersion</c>'sız (<c>backfill</c> sürüme bağlı değil); çapraz denetimin
 /// <c>begin</c>'i yapılandırılmış fabrikada.</para>
 /// </summary>
-public sealed class PaymentRequestBackfillTests : IClassFixture<ApiFactory>, IClassFixture<SalesSyncConfiguredApiFactory>
+public sealed class PaymentRequestBackfillTests
+    : IClassFixture<ApiFactory>, IClassFixture<SalesSyncConfiguredApiFactory>, IClassFixture<LogApiFactory>
 {
     private readonly ApiFactory _factory;
     private readonly SalesSyncConfiguredApiFactory _configured;
+    private readonly LogApiFactory _logged;
 
-    public PaymentRequestBackfillTests(ApiFactory factory, SalesSyncConfiguredApiFactory configured)
+    public PaymentRequestBackfillTests(
+        ApiFactory factory, SalesSyncConfiguredApiFactory configured, LogApiFactory logged)
     {
         _factory = factory;
         _configured = configured;
+        _logged = logged;
     }
 
     private static readonly DateTimeOffset At = DateTimeOffset.UtcNow.AddDays(-20);
@@ -101,6 +105,39 @@ public sealed class PaymentRequestBackfillTests : IClassFixture<ApiFactory>, ICl
         saved.Members.Should().OnlyContain(m => m.ScopeKey == Kit.Cumulative && m.LicenseId == kit.LicenseId);
         saved.RecordOrders.Select(o => o.OrderId).Should().BeEquivalentTo([order1, order2]);
         (await kit.Sales.ReplicaAsync(replica))!.LastSeenAt.Should().BeOnOrAfter(before, "istek kalp atışıdır");
+    }
+
+    /// <summary>
+    /// Olağan parti tek turda kilitlenir (yazım düzeltmesi spec 2026-12-22 §10; müşteri satırı kilidi): istemci sahibin grubunun
+    /// bir üyesini bilmiyor (sunucunun grubu onu ekler; silinmiş üye istemciye hiç gelmez, bu olağan durumdur). İlk kilit kümesi
+    /// istemcinin üyelerinin yanında sahibin kişisini ve sunucu grubunu da taşır: kayıtlar kilit altında kurulunca kilitlenmemiş
+    /// üye çıkmaz, parti ikinci kez değerlendirilmez ve genişleme günlüğü yazılmaz. Kayıt yine istemcinin kümesi ∪ sunucunun
+    /// grubu. InMemory'de kilit yoktur, küme denetimi aynıdır.
+    /// </summary>
+    [Fact]
+    public async Task Olagan_parti_tek_turda_kilitlenir()
+    {
+        var kit = await Kit.CreateAsync(_logged, SalesSyncMode.Off);
+        var group = $"grp-{Guid.NewGuid():N}";
+        var canonical = await kit.SeedProjectionAsync(group);
+        var copy = await kit.SeedProjectionAsync(null, mergedInto: Guid.ParseExact(canonical, "N"));
+        var sibling = await kit.SeedProjectionAsync(group);
+        var purged = await kit.SeedProjectionAsync(group, purged: true);
+        var raw = $"yerel-{Guid.NewGuid():N}";
+        var recordId = Guid.NewGuid();
+
+        var resp = await kit.BackfillAsync(Kit.BackfillBody(Guid.NewGuid(),
+            Kit.BackfillItem(recordId, copy, [copy, raw], At, netAmount: 100m)));
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK, await resp.Content.ReadAsStringAsync());
+        (await kit.RecordAsync(recordId))!.Members.Select(m => m.WpfCustomerId)
+            .Should().BeEquivalentTo([canonical, sibling, purged, raw], "istemcinin kümesi ∪ sunucunun grubu (silinmişler dahil)");
+        var license = kit.LicenseId.ToString();
+        _logged.Log.Messages
+            .Where(m => m.Contains("payment-requests/backfill", StringComparison.Ordinal)
+                && m.Contains(license, StringComparison.Ordinal))
+            .Should().NotContain(m => m.Contains("kilitlenmemiş", StringComparison.Ordinal),
+                "ilk küme sahibin sunucu grubunu taşır: kilitlenmemiş üye çıkmaz, parti yinelenmez");
     }
 
     /// <summary>

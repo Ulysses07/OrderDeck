@@ -280,9 +280,11 @@ public sealed class UsernameFixService(
     /// <list type="bullet">
     ///   <item>Rotadaki hesap kiracının bir projeksiyonudur ve kartın herhangi bir hesabı olabilir (kopya ya da grup üyesi):
     ///   asıl kaydına çözülür, kişisi kartınki gibi okunur (<see cref="PersonScopeReader.ReadAsync"/>).</item>
-    ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle çözülmüş asıl kayıt; kartın gösterdiği hesap) o
-    ///   kişinin bir üyesidir; değilse <see cref="UsernameAliasRemoval.NotFound"/>: başka kişinin ve başka kiracının takma adı
-    ///   kaldırılamaz. Zaten kaldırılmışsa hiçbir şey yazılmaz, kilit de alınmaz.</item>
+    ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle, en çok <see cref="CustomerIdResolver.MaxHops"/>
+    ///   adımda çözülmüş asıl kayıt) o kişinin bir üyesidir; değilse <see cref="UsernameAliasRemoval.NotFound"/>: başka kişinin
+    ///   ve başka kiracının takma adı kaldırılamaz. Bu, kartın gösterdiği hesaptır yalnız düz zincirde: kart takma adı tek
+    ///   adımla bağlar (düz zincir varsayımı ve kalan pencere <see cref="UsernameAliasReader.OfTargetsAsync"/>'te). Zaten
+    ///   kaldırılmışsa hiçbir şey yazılmaz, kilit de alınmaz.</item>
     ///   <item><b>Serileşme.</b> İşlem açılır (InMemory'de işlem ve kilit yok), takma adın yazımının anahtar kilidi
     ///   (<see cref="SalesCommandLock.UsernameKeyResource"/>) özel kipte alınır (<see cref="CustomerLockTimeout"/>; tek kilit,
     ///   başka kilit istemez). Düzeltme aynı kaynağı özel, form alınışı paylaşımlı kipte tutar: takma adı okumuş bir alınış

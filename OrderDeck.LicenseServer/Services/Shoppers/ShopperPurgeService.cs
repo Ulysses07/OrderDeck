@@ -549,23 +549,28 @@ public sealed class ShopperPurgeService
         // olmalı: CreatedAt bir kez yazılır, kararsız eski satır düzeltmeden sonra yeniden hesaplanıp o kişinin işaretini almış
         // olabilir (her hesap UpdatedAt'i ilerletir); bu koşul olmasa silme başkasının kanıtını ve hareket metnini geri dönüşsüz
         // boşaltırdı. Koşul yalnız bu işarete; önerilen ya da karar verilen müşterisi silinen satır yukarıdaki gibi bulunur.
-        // Ek işaret yalnız kimseye bağlı olmayan satıra bakar (öneri ve gerçek müşteri boş). Arama kümesine bağlı satırı yukarıdaki
-        // arama zaten bulur (birleştirici T'nin satırlarını R'ye taşır, taşınmayan T'de kalır, T de kümededir). Kümenin dışındaki
-        // bir müşteriye bağlı satır onundur: eşleştirici önerili biçime önerilen satırın kendi anahtarını yazar
-        // (PaymentMatcher.ComputeAsync), karar onun üstüne verilir. Anahtarı T'den önce de taşıyan başka bir asıl kaydın eski
-        // satırları an süzgecinden de UpdatedAt süzgecinden de geçerdi. Kalan pencere: önerisiz ve kararsız satırın sahibi satır
-        // verisinden ayırt edilemez; anahtar lisansta T'den önce başka bir asıl kayıttaysa onun düzeltmeden önceki böyle satırı da
-        // boşalır.
-        // Bulunan satıra yukarıdakilerin kuralı uygulanır: kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin metni
-        // silinir.
+        // Anahtar lisansta başkasında da varsa ek işaret yalnız kimseye bağlı olmayan satıra bakar (öneri ve gerçek müşteri boş).
+        // Arama kümesine bağlı satırı yukarıdaki arama zaten bulur (birleştirici T'nin satırlarını R'ye taşır, taşınmayan T'de
+        // kalır, T de kümededir). Kümenin dışındaki bir müşteriye bağlı satır onundur: eşleştirici önerili biçime önerilen satırın
+        // kendi anahtarını yazar (PaymentMatcher.ComputeAsync), karar onun üstüne verilir. Anahtarı T'den önce de taşıyan başka bir
+        // asıl kaydın eski satırları an süzgecinden de UpdatedAt süzgecinden de geçerdi. Kalan pencere: önerisiz ve kararsız
+        // satırın sahibi satır verisinden ayırt edilemez; anahtar lisansta T'den önce başka bir asıl kayıttaysa onun düzeltmeden
+        // önceki böyle satırı da boşalır.
+        // Anahtar başkasında yoksa bağlılık süzgeci yoktur: işaretin sahibi yalnız T olabilir. Kümenin dışına bağlı, düzeltmeden
+        // önce yazılmış ve T'nin anahtarını taşıyan tek satır türü T'yi adlandıran önerisiz çakışma satırıdır (öneri satırın kendi
+        // anahtarını taşır), elle ya da dekontla anahtarı başka bir ödeyene bağlanmış; açıklaması silinen kişinin eski yazımıdır,
+        // kanıtı ve hareketinin metni hemen boşalır (K-7). Ödeyenin kimliği ve kararı kalır.
+        // Bulunan satıra yukarıdakilerin kuralı uygulanır: silinen kişiye bağlı olmadığı için yalnız kanıtı boşalır, hareketinin
+        // metni silinir.
         foreach (var alias in await AliasMarkersAsync(purgedCustomers, usernames, ct))
         {
             var (licenseId, at) = (alias.LicenseId, alias.At);
             var query = _db.PaymentMatches
-                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at
-                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null)
+                .Where(m => m.LicenseId == licenseId && m.CreatedAt < at)
                 .Where(EvidenceNamesKey(alias.Key));
-            if (alias.HeldElsewhere) query = query.Where(m => m.UpdatedAt < at);
+            if (alias.HeldElsewhere)
+                query = query.Where(m => m.UpdatedAt < at
+                    && m.ProposedWpfCustomerId == null && m.ActualWpfCustomerId == null);
             var matches = await query.ToListAsync(ct);
             if (matches.Count == 0) continue;
             scrubbedMatches.UnionWith(matches);

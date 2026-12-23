@@ -171,6 +171,10 @@ public sealed record UsernameFixAccountDto(string CustomerId, string? Handle);
 /// <summary>
 /// Düzeltmeden sonra kartın ana hesabı (spec §7 "Birleştirme sonrası temsil satırı"): hesap, tanıtıcı ve kartın göstereceği
 /// ad. <see cref="DisplayName"/> boş olabilir: ad operatörün ad soyad seçimine bağlıysa null'dır, panel seçilen adı yazar.
+/// <see cref="Handle"/> ise her zaman ön seçimle (ad soyad çakışıyorsa T'ninki) hesaplanır ve kesin değer gibi gelir. Bilinen
+/// fark, seyrek: temsil satırı okunabilir adı olmayan, kanal kimlikli bir YouTube satırıysa tanıtıcı ada ya da ad soyada düşer
+/// (<see cref="CustomerIdentity.HandleOf"/>); operatör R'nin ad soyadını seçerse kart önizlemedekinden başka bir tanıtıcı
+/// gösterebilir. Sözleşme bilerek değişmez (alan null olmaz); kuralı <c>UsernameFixPreviewService.TitleOf</c>.
 /// </summary>
 public sealed record UsernameFixRepresentativeDto(string CustomerId, string? Handle, string? DisplayName);
 
