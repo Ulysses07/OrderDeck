@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
+using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -517,7 +518,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     /// kalıcı kayıt işlemi yapanı ve taşınan referans sayılarını tutar, gönderim listesi T'nin formunu taşır, denetim satırı
     /// kiracı hesabını hedefler. Yanıtın <c>aliasId</c>'si takma adın Id'sidir; tekrar aynı gövdeyi alır ve ikinci bir iz
     /// yazmaz. Denetimin ayrıntısı yalnız Id ve sayıdır: tanıtıcı, anahtar ve telefon yok. İşlemi yapan eleman (S2) sahipte
-    /// boş, elemanda onun Id'sidir; takma adda, kayıtta ve denetimde aynı.
+    /// boş, elemanda onun Id'sidir; takma adda, kayıtta ve denetimde aynı. Denetim satırının e-postası işlemi yapanınkidir
+    /// (jetonun talebi; Bearer şeması onu <c>ClaimTypes.Email</c>'e eşler): sahipte kiracının, elemanda elemanın.
     /// </summary>
     [Fact]
     public async Task Takma_ad_kayit_liste_ve_denetim_ayni_istekte_yazilir()
@@ -557,6 +559,9 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         var audit = written.Audits.Should().ContainSingle("tekrar ikinci denetim satırı yazmaz").Subject;
         (audit.TargetType, audit.TargetId).Should().Be((AuditTargets.Customer, kit.TenantId.ToString()),
             "customer hedefi kiracı hesabıdır");
+        var ownerEmail = await kit.Sales.ReadDbAsync(db => db.Customers.AsNoTracking()
+            .Where(c => c.Id == kit.TenantId).Select(c => c.Email).SingleAsync());
+        audit.AdminUsername.Should().Be(ownerEmail, "sahipte denetimin e-postası kiracınınkidir");
         var details = Parse(audit.Details!);
         details.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(AuditDetailFields, "yalnız Id ve sayı");
         details.GetProperty("realId").GetGuid().Should().Be(real.Id);
@@ -570,8 +575,9 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         }, "denetimde tanıtıcı ve telefon yok");
 
         using var staff = await PanelOperatorHelper.StaffClientAsync(_factory, kit.Sales.Client);
-        var operatorId = await kit.Sales.ReadDbAsync(db => db.OperatorUsers.AsNoTracking()
-            .Where(o => o.LicenseId == kit.LicenseId).Select(o => o.Id).SingleAsync());
+        var staffUser = await kit.Sales.ReadDbAsync(db => db.OperatorUsers.AsNoTracking()
+            .Where(o => o.LicenseId == kit.LicenseId).Select(o => new { o.Id, o.Email }).SingleAsync());
+        var operatorId = staffUser.Id;
         var (staffWrongName, staffRealName) = NewSpellings();
         var staffWrong = await kit.RowAsync(staffWrongName, NewPhone(phone));
         var staffReal = await kit.RowAsync(staffRealName);
@@ -581,8 +587,36 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         var byStaff = await WrittenAsync(kit, staffWrong);
         byStaff.Aliases.Should().ContainSingle().Which.CreatedByOperatorId.Should().Be(operatorId, "takma adda eleman");
         byStaff.Records.Should().ContainSingle().Which.ActorOperatorId.Should().Be(operatorId, "kayıtta eleman");
-        Parse(byStaff.Audits.Should().ContainSingle().Subject.Details!).GetProperty("operatorId").GetGuid()
-            .Should().Be(operatorId, "denetimde eleman");
+        var staffAudit = byStaff.Audits.Should().ContainSingle().Subject;
+        Parse(staffAudit.Details!).GetProperty("operatorId").GetGuid().Should().Be(operatorId, "denetimde eleman");
+        staffAudit.AdminUsername.Should().Be(staffUser.Email, "elemanda denetimin e-postası işlemi yapan elemanınkidir");
+    }
+
+    /// <summary>
+    /// Denetim satırının e-postası sütunun boyuna kırpılır (<c>AuditLogEntry.AdminUsername</c>; e-posta 256 karaktere dek
+    /// olabilir): denetim satırının kaydı düzeltmenin ikinci kaydıdır, SQL Server uzun değeri reddetseydi bütün düzeltme 500
+    /// ile geri alınırdı. Sütundan uzun e-postalı eleman düzeltir: 200, denetimde e-postanın sütuna sığan başı. Sınır EF
+    /// modelinden okunur.
+    /// </summary>
+    [Fact]
+    public async Task Denetimin_e_postasi_sutunun_boyuna_kirpilir()
+    {
+        var kit = await CreateAsync(_factory);
+        await kit.EnableSectionsAsync();
+        var limit = await kit.Sales.ReadDbAsync(db => Task.FromResult(db.Model.FindEntityType(typeof(AuditLogEntry))!
+            .FindProperty(nameof(AuditLogEntry.AdminUsername))!.GetMaxLength()!.Value));
+        var email = $"{Guid.NewGuid():N}{Guid.NewGuid():N}@example.test";
+        email.Length.Should().BeGreaterThan(limit, "ön koşul: e-posta denetim sütunundan uzun");
+        var (staff, _) = await kit.StaffAsync(PanelSection.Customers, email);
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+
+        using (staff)
+            await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real), staff));
+
+        (await WrittenAsync(kit, wrong)).Audits.Should().ContainSingle().Which.AdminUsername
+            .Should().Be(email[..limit], "e-posta sütunun boyuna kırpılır");
     }
 
     /// <summary>
@@ -628,6 +662,97 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
         var second = await WrittenAsync(kit, phonelessWrong);
         second.Listed.Should().Equal(new[] { realPhoneForm.Id }, "R'nin telefonlu formu listede");
         second.Aliases.Should().ContainSingle().Which.ConflictSeenAt.Should().BeNull("farklı telefonlu form yok");
+    }
+
+    /// <summary>
+    /// Bir gönderim bir platformda en çok bir düzeltme kaydının listesine girer, ilk kayıt kazanır (akışın yeniden yazımıyla aynı
+    /// kural; platform başına olduğu <see cref="Iki_platformlu_form_iki_platformun_duzeltmesinin_listesine_de_girer"/>'de).
+    /// İlk kişinin T'si R1'e düzeltilir, telefonsuz ve kendi telefonlu formu ilk kaydın listesine girer; takma ad Kaldır'lanır.
+    /// Aynı yazımla sonradan açılan asıl kayıt (gerçekten başka bir hesap) başka bir R2'ye düzeltilir. Eşleşen formlardan ilk
+    /// kaydın listesindekiler ikinci düzeltmeye girmez: önizlemede farklı telefonlu sayılmaz, ikinci kaydın listesine girmez,
+    /// ikinci takma adı işaretlemez; ilk kaydın listesi değişmez. Ayırt edici iddialar bunlardır. Son yarı uçtan uca
+    /// sabitlemedir, kuralın gerilemesini yakalamaz: R2 silinince ilk kişinin formları akışta R1'in adıyla, ikinci kişininki
+    /// R2'nin adıyla iner. Akış bir alana kayıt anı sırasıyla ilk yeniden yazımı uyguladığı için form ikinci kayıtta da
+    /// listelenseydi R1'in adıyla inerdi. Silme servisi burada koşmaz; KVKK 3b de gönderim listesine değil banka kanıtına bakar
+    /// (spec §9 #8).
+    /// </summary>
+    [Fact]
+    public async Task Ikinci_duzeltme_ilk_kaydin_formunu_almaz_R2_silinince_ilk_kisinin_formlari_R1_adiyla_iner()
+    {
+        var kit = await CreateAsync(_factory);
+        var settled = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var (wrongName, firstRealName) = NewSpellings();
+        var firstPhone = NewPhone();
+        var firstWrong = await kit.RowAsync(wrongName, firstPhone);
+        var firstReal = await kit.RowAsync(firstRealName);
+        var phoneless = await kit.FormAsync(null,
+            s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, settled.AddDays(-2)));
+        var own = await kit.FormAsync(firstPhone,
+            s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, settled.AddDays(-1)));
+        var firstAlias = (await OkAsync(await kit.PostFixAsync(firstWrong.Id, await kit.FixBodyAsync(firstWrong, firstReal))))
+            .GetProperty("aliasId").GetGuid();
+        (await WrittenAsync(kit, firstWrong)).Listed.Should().BeEquivalentTo(new[] { phoneless.Id, own.Id },
+            "ön koşul: ilk kişinin formları ilk kaydın listesinde");
+        await kit.RemoveAliasAsync(firstAlias);
+
+        var secondPhone = NewPhone(firstPhone);
+        var secondWrong = await kit.RowAsync(wrongName, secondPhone);
+        var secondReal = await kit.RowAsync(NewSpellings().Real);
+        var secondForm = await kit.FormAsync(secondPhone,
+            s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, settled));
+
+        (await kit.PreviewAsync(secondWrong, secondReal)).OtherPhoneForms.Should().Be(0,
+            "ilk kaydın listesindeki telefonlu form ikinci düzeltmenin farklı telefonlu formu sayılmaz");
+        await OkAsync(await kit.PostFixAsync(secondWrong.Id, await kit.FixBodyAsync(secondWrong, secondReal)));
+
+        var second = await WrittenAsync(kit, secondWrong);
+        second.Listed.Should().Equal(new[] { secondForm.Id }, "ilk kaydın formları ikinci kaydın listesine girmez");
+        var secondAlias = second.Aliases.Should().ContainSingle().Subject;
+        (secondAlias.ConflictSeenAt, secondAlias.ConflictSubmissionId).Should().Be(((DateTimeOffset?)null, (Guid?)null),
+            "ilk kişinin telefonlu formu ikinci takma adı işaretlemez");
+        (await WrittenAsync(kit, firstWrong)).Listed.Should().BeEquivalentTo(new[] { phoneless.Id, own.Id },
+            "ilk kaydın listesi değişmez");
+
+        await kit.UpdateAsync(secondReal, r => r.MarkPurged(DateTimeOffset.UtcNow));
+        var flow = await UsernameFixFormsSeed.FlowAsync(kit);
+        flow.Where(i => i.Id == phoneless.Id || i.Id == own.Id).Select(i => i.InstagramUsername)
+            .Should().Equal(new[] { firstRealName, firstRealName }, "ilk kişinin formları R1'in adıyla iner");
+        flow.Single(i => i.Id == secondForm.Id).InstagramUsername.Should().Be(secondReal.Username,
+            "R2'nin adına yalnız ikinci kişinin formu döner");
+    }
+
+    /// <summary>
+    /// "İlk kayıt kazanır" platform başınadır, akışın yeniden yazımı gibi (bir platform alanına kayıt anı sırasıyla ilk tutan
+    /// yeniden yazım uygulanır). İki platformlu formun Instagram ve TikTok alanı aynı yanlış yazımı taşır; masaüstü formun
+    /// telefonuyla iki ayrı satır açmıştır. Önce Instagram'ın T'si, sonra TikTok'unki kendi R'sine düzeltilir. Form iki kaydın
+    /// listesine de girer: Instagram kaydının listesi TikTok düzeltmesinin taramasını durdurmaz. Akış iki alanı da kendi R'sinin
+    /// adıyla verir. TikTok alanı eski yazımla kalsaydı yeni bilgisayar TikTok'un T'sini yeniden doğururdu; o R silinmişse
+    /// silinmiş kişinin verisini yeniden açardı (spec §9 #6, §13).
+    /// </summary>
+    [Fact]
+    public async Task Iki_platformlu_form_iki_platformun_duzeltmesinin_listesine_de_girer()
+    {
+        const string tiktok = "tiktok";
+        var kit = await CreateAsync(_factory);
+        var (wrongName, instagramRealName) = NewSpellings();
+        var tiktokRealName = NewSpellings().Real;
+        var phone = NewPhone();
+        var instagramWrong = await kit.RowAsync(wrongName, phone);
+        var instagramReal = await kit.RowAsync(instagramRealName);
+        var tiktokWrong = await kit.RowAsync(wrongName, phone, platform: tiktok);
+        var tiktokReal = await kit.RowAsync(tiktokRealName, platform: tiktok);
+        var form = await kit.FormAsync(phone, s => (s.InstagramUsername, s.TikTokUsername, s.SubmittedAt) =
+            (wrongName, wrongName, DateTimeOffset.UtcNow.AddMinutes(-2)));
+
+        await OkAsync(await kit.PostFixAsync(instagramWrong.Id, await kit.FixBodyAsync(instagramWrong, instagramReal)));
+        await OkAsync(await kit.PostFixAsync(tiktokWrong.Id, await kit.FixBodyAsync(tiktokWrong, tiktokReal)));
+
+        (await WrittenAsync(kit, instagramWrong)).Listed.Should().Equal(new[] { form.Id }, "Instagram kaydının listesinde");
+        (await WrittenAsync(kit, tiktokWrong)).Listed.Should().Equal(new[] { form.Id },
+            "başka platformun kaydındaki gönderim bu platformun düzeltmesinin listesine girer");
+        var item = (await UsernameFixFormsSeed.FlowAsync(kit)).Single(i => i.Id == form.Id);
+        (item.InstagramUsername, item.TikTokUsername).Should().Be((instagramRealName, tiktokRealName),
+            "akış iki alanı da kendi R'sinin adıyla verir");
     }
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────

@@ -111,10 +111,18 @@ public sealed class CustomerChangesPullServiceTests
     /// <param name="changes">(lisans Id'si, afterSeq) → sayfa yanıtı.</param>
     /// <param name="sync">Gönderim yanıtı (varsayılan: yönlendirmesiz).</param>
     /// <param name="licenseProvider">Verilirse servisler bunu okur (<see cref="Fixture.License"/> kullanılmaz).</param>
+    /// <param name="before055">Verilirse veritabanı önce göç 054'e kadar kurulur ve bu geri çağrı önceki sürümün dünyasını ekler;
+    /// sonra kalan göçler koşar (055'li ilk açılış).</param>
     private static Fixture Build(Func<Guid, long, HttpResponseMessage> changes, Func<HttpResponseMessage>? sync = null,
-        bool license = true, CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null)
+        bool license = true, CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null,
+        Action<InMemorySqlite>? before055 = null)
     {
         var db = new InMemorySqlite();
+        if (before055 is not null)
+        {
+            new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
+            before055(db);
+        }
         new MigrationRunner(db).Run();
         var customers = new CustomerRepository(db);
         var faults = new FaultyFactory(db);
@@ -156,10 +164,10 @@ public sealed class CustomerChangesPullServiceTests
         => Build((_, after) => changes(after), sync, license, busy, licenseProvider);
 
     private static Fixture Build(Func<long, string> changes, Func<string>? sync = null, bool license = true,
-        CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null)
+        CustomerBusySet? busy = null, ICurrentLicenseProvider? licenseProvider = null, Action<InMemorySqlite>? before055 = null)
         => Build((_, after) => FakeHttpMessageHandler.Json(200, changes(after)),
             sync is null ? null : () => FakeHttpMessageHandler.Json(200, sync()),
-            license, busy, licenseProvider);
+            license, busy, licenseProvider, before055);
 
     /// <summary><c>/api/v1/licenses/{id}/wpf-customers/changes</c></summary>
     private static Guid LicenseOf(HttpRequestMessage r) => Guid.Parse(r.RequestUri!.AbsolutePath.Split('/')[4]);
@@ -710,6 +718,53 @@ public sealed class CustomerChangesPullServiceTests
         fx.Customers.GetById(local)!.Id.Should().Be(canonical.ToString("N"));
         fx.Count("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);
         fx.FeedCursor.Should().Be(9);
+    }
+
+    [Fact]
+    public async Task Goc055_ilk_acilista_eski_surumun_gectigi_yonlendirme_yeniden_okunur_oksuz_kopya_tasinir()
+    {
+        // Bütün dal düzeltmesi madde 32 (T19W S5): 055'siz sürüm farklı anahtarlı kopyanın yönlendirmesini (T → R) hedef yerelde
+        // yokken kalıcı olarak geçti; R sonra ayrı satır olarak indi, T öksüz kaldı ve imleç ikisinin de ötesinde. 055'li ilk
+        // açılışta akış bir kez baştan okunur: yeniden okunan yönlendirme T'yi R'ye taşır. Gönderim imleci geri sarılmaz: önceden
+        // gönderilmiş yerel satırlar yeniden gönderilmez. İkinci açılışta akış yeniden baştan okunmaz.
+        var copy = Guid.NewGuid();
+        var canonical = Guid.NewGuid();
+        var unrelated = Guid.NewGuid();
+        var local = copy.ToString("N");
+        var real = canonical.ToString("N");
+        long pushedBefore = 0;
+        using var fx = Build(after => after switch
+        {
+            0 => Page(9, Alias(copy, "ornekhesap", canonical, 4), Item(canonical, "ornek_hesap", 9)),
+            _ => Page(after),
+        }, before055: db =>
+        {
+            var customers = new CustomerRepository(db);
+            foreach (var (id, username) in new[] { (local, "ornekhesap"), (real, "ornek_hesap"), (unrelated.ToString("N"), "baska_musteri") })
+                customers.Insert(new Customer(id, "tiktok", username, "takma", null, 100, 200, false, null, null, 0, 0m, null, null, null));
+            using var c = db.Open();
+            c.Execute("INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1)");
+            c.Execute(@"INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt)
+                        VALUES (@id, 's1', @local, 'tiktok', 'ornekhesap', 'A1', 10, 1)", new { id = Guid.NewGuid().ToString("N"), local });
+            pushedBefore = c.ExecuteScalar<long>("SELECT MAX(SyncSeq) FROM Customer");
+            var cursors = new SyncCursorRepository(db);
+            cursors.Upsert(CustomerChangesPullService.CursorName, Lisans, seq: 9);             // akış ikisinin de ötesinde
+            cursors.Upsert(WpfCustomerProjectionSyncService.CursorName, Lisans, seq: pushedBefore);
+        });
+        Exists(fx, local).Should().BeTrue("ön koşul: önceki sürümün öksüz kopyası");
+
+        (await fx.Svc.PullOnceAsync(CancellationToken.None)).Should().Be(CustomerPullOutcome.CaughtUp);
+
+        Exists(fx, local).Should().BeFalse("yeniden okunan yönlendirme öksüz kopyayı asıl kayda taşır");
+        fx.Customers.GetById(local)!.Id.Should().Be(real);
+        fx.Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @real", new { real }).Should().Be(1, "kopyanın etiketi R'de");
+        fx.FeedCursor.Should().Be(9);
+        fx.Pushed.SelectMany(p => p.Customers).Select(i => i.Id).Should().NotContain(unrelated,
+            "gönderim imleci geri sarılmadı: önceden gönderilmiş yerel satır yeniden gönderilmez");
+        fx.Push.Watermark(Lisans).Should().BeGreaterThanOrEqualTo(pushedBefore);
+
+        new MigrationRunner(fx.Db).Run();                                       // ikinci açılış
+        fx.FeedCursor.Should().Be(9, "akış bir kez baştan okunur, ikinci açılışta değil");
     }
 
     [Fact]

@@ -85,6 +85,15 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// eşleşen gönderimleri: <see cref="HandleKeyOf"/>(<see cref="FieldOf"/>) ordinal eşit. SQL yalnız Id, telefon, gönderim
     /// anı, platform alanları ve eski <c>Username</c>'i okur; o platformun alanı boş gönderim SQL'de elenir. Gönderim anı
     /// sırasıyla. Bilinmeyen lisans ya da platformda boş.
+    /// <para>T'si bu platformda olan bir düzeltme kaydının listesindeki gönderim alınmaz (kiracının herhangi bir lisansında):
+    /// düzeltme anındaki tarama bir gönderimi bir platformda en çok bir kaydın listesine koyar, ilk kayıt kazanır. Kural akışın
+    /// yeniden yazımıyla aynıdır ve onun gibi platform başınadır: <see cref="NamesOf"/> bir platform alanına kayıt anı sırasıyla
+    /// ilk tutan yeniden yazımı uygular (<see cref="RewritesAsync"/>). Kaldır'dan sonra aynı platformda aynı yazımla başka bir
+    /// kişinin düzeltmesi, ilk kişinin listelenmiş formunu ne listesine alır ne farklı telefonlu sayar (önizlemenin sayısı ve
+    /// takma adın çakışma işareti). Başka platformun kaydındaki gönderim alınır: iki platformlu formun öbür alanı başka
+    /// platformun hesabıdır. O alanın düzeltmesi formu listesine almasaydı akış alanı eski yazımla verir, yeni bilgisayar o
+    /// platformun T'sini yeniden doğururdu. Alınış (<see cref="OnSubmissionAsync"/>) bu taramadan geçmez: telefonu tutan yeni
+    /// gönderimi eşleşen her etkin takma adın kaydına ekler (platform alanı ve lisans başına).</para>
     /// </summary>
     public async Task<IReadOnlyList<FormMatch>> MatchingAsync(
         Guid licenseId, string platform, string identityKey, CancellationToken ct)
@@ -95,8 +104,19 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
             .FirstOrDefaultAsync(ct);
         if (tenant is null) return [];
 
-        var ofTenant = db.IntakeFormSubmissions.AsNoTracking().Where(s => s.Config.CustomerId == tenant.Value);
-        var forms = platform.Trim().ToLowerInvariant() switch
+        // Projeksiyon platformu küçük harfle saklar. T kopyadır: varsayılan süzgeç onu gizlerdi.
+        var normalized = platform.Trim().ToLowerInvariant();
+        var listedOnPlatform =
+            from listed in db.CustomerUsernameFixSubmissions
+            join record in db.CustomerUsernameFixRecords on listed.FixRecordId equals record.Id
+            join wrong in db.WpfCustomerProjections.IgnoreQueryFilters()
+                on new { record.LicenseId, Id = record.WrongCustomerId } equals new { wrong.LicenseId, wrong.Id }
+            where wrong.Platform == normalized
+            select listed.IntakeFormSubmissionId;
+        var ofTenant = db.IntakeFormSubmissions.AsNoTracking()
+            .Where(s => s.Config.CustomerId == tenant.Value)
+            .Where(s => !listedOnPlatform.Contains(s.Id));
+        var forms = normalized switch
         {
             "instagram" => ofTenant.Where(s => s.InstagramUsername != null),
             "facebook" => ofTenant.Where(s => s.FacebookUsername != null),
@@ -275,17 +295,18 @@ public sealed class UsernameFixForms(LicenseDbContext db, UsernameAliasReader al
     /// gönderimin telefonu R'nin (takma adın güncel asıl kaydının) telefonuna eşitse (<see cref="UsernameFixPhone.Same"/>)
     /// gönderim T'nin düzeltme kaydının listesine girer; dolu ve farklıysa (R'nin telefonu boşken de) takma ada yalnız
     /// alınış anı ve gönderim Id'si yazılır, kişisel veri yazılmaz; boşsa ikisi de yapılmaz. Kaldırılmış takma ad hiçbirini
-    /// yapmaz; işaret yüklemesi Kaldır'ı yeniden denetler (arama ile yükleme arasında kaldırılan takma ad işaret almaz;
-    /// kalan pencere yükleme ile kayıt arasıdır). Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini
-    /// aynı işlemde yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
+    /// yapmaz. Kaldır aynı anahtar kilidini özel kipte alır (aşağıda): alınış sürerken commit edemez; işaret yüklemesi
+    /// Kaldır'ı yine de yeniden denetler. Etkin takma adın düzeltme kaydı yoksa (tutarsız veri: uygulama ikisini aynı işlemde
+    /// yazar) gönderimin gireceği liste yoktur; yalnız Id'lerle uyarı yazılır.
     /// <para><b>Düzeltmeyle yarış.</b> Takma ad okunmadan önce gönderimin her (lisans, platform, anahtar) üçlüsünün anahtar
     /// kilidi (<see cref="SalesCommandLock.UsernameKeyResource"/>) PAYLAŞIMLI kipte, ad sırasıyla alınır ve çağıranın işlemiyle
-    /// commit'e dek tutulur; düzeltme aynı kaynağı ÖZEL kipte alır (<see cref="UsernameFixService"/>). Kilitsiz ikisi birbirinin
-    /// commit edilmemiş yazımını görmezdi: alınış takma adı, düzeltmenin taraması (<see cref="MatchingAsync"/>) gönderimi görmez,
-    /// R'nin telefonlu form listeye girmez. Sırayla gelen ikinci, birincinin commit'inden sonra okur. Bu yüzden ilişkisel
+    /// commit'e dek tutulur; düzeltme ve takma adın Kaldır'ı aynı kaynağı ÖZEL kipte alır (<see cref="UsernameFixService"/>).
+    /// Kilitsiz ikisi birbirinin commit edilmemiş yazımını görmezdi: alınış takma adı, düzeltmenin taraması
+    /// (<see cref="MatchingAsync"/>) gönderimi görmez, R'nin telefonlu form listeye girmez; Kaldır'dan sonra commit eden alınış
+    /// gönderimi yine listeye eklerdi. Sırayla gelen ikinci, birincinin commit'inden sonra okur. Bu yüzden ilişkisel
     /// sağlayıcıda açık işlem şarttır (yoksa <see cref="InvalidOperationException"/>); kilit
     /// <see cref="SalesCommandLock.DefaultTimeout"/> içinde alınamazsa <see cref="SalesCommandRejection"/> atar, hiçbir şey
-    /// yazılmaz.</para>
+    /// yazılmaz (herkese açık form sayfası onu yakalar: girdiyi koruyup iletiyle yeniden çizer, müşteri yeniden gönderir).</para>
     /// </summary>
     public async Task OnSubmissionAsync(IntakeFormSubmission submission, Guid tenantCustomerId, CancellationToken ct)
     {

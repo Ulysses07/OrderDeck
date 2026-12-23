@@ -1524,7 +1524,9 @@ public sealed record TopCustomer(
     string Username, string Platform, int LabelCount, decimal TotalAmount, string? DisplayName = null,
     string? CustomerId = null, decimal? PersonTotalAmount = null, string? FullName = null)
 {
-    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
+    /// <summary>Bekleyen yönlendirmeli kopyanın emekli yerel adı (göç 055) özgün adıyla basılır
+    /// (<see cref="CustomerIdentity.UnretiredUsernameOf"/>); <c>Username</c> kimlik olarak emekli adı taşır (karta gidiş).</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, CustomerIdentity.UnretiredUsernameOf(Username, CustomerId), DisplayName, FullName);
 }
 
 /// <summary>UI projection of a Label for the customer detail dialog. Kişi okumasında (spec 2026-12-21 §6) satır hangi

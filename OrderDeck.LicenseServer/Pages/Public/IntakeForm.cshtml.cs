@@ -8,6 +8,7 @@ using OrderDeck.LicenseServer.Services.Instagram;
 using OrderDeck.LicenseServer.Services.IntakeForm;
 using OrderDeck.LicenseServer.Services.IntakeForm.Login;
 using OrderDeck.LicenseServer.Services.Privacy;
+using OrderDeck.LicenseServer.Services.Sync.Commands;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Mvc.RazorPages;
@@ -303,6 +304,15 @@ public class IntakeFormModel : PageModel
         "Devam etmek için aydınlatma metnini okuduğunu onaylamalısın.";
     private const string KvkkOutdatedMessage =
         "Aydınlatma metni güncellendi; yeniden okuyup onayla.";
+    private const string SubmitBusyMessage =
+        "Kaydınız şu an alınamadı, birkaç saniye sonra tekrar gönderin.";
+
+    /// <summary>Formun tamamına ait sunucu iletisi (ModelState'in boş anahtarı, alan hatası değil): ör. kaydın şu an
+    /// alınamaması. Gönder düğmesinin üstündeki hata satırına basılır; yoksa null.</summary>
+    public string? FormError =>
+        ModelState.TryGetValue(string.Empty, out var entry) && entry.Errors.Count > 0
+            ? entry.Errors[0].ErrorMessage
+            : null;
 
     public async Task<IActionResult> OnGetAsync(CancellationToken ct)
     {
@@ -645,29 +655,44 @@ public class IntakeFormModel : PageModel
         var dataControllerVersion = ShownDataControllerVersion is { } shownVersion
             && await _service.DataControllerVersionExistsAsync(Config.CustomerId, shownVersion, ct) ? shownVersion : (int?)null;
 
-        await _service.SaveSubmissionAsync(
-            Config.Id,
-            youTubeUsername: yt, instagramUsername: ig,
-            facebookUsername: fb, tikTokUsername: tt,
-            legacyUsername: legacyUsername,
-            fullName: Input.FullName.Trim(),
-            address: Input.Address.Trim(),
-            phone: normalizedPhone,
-            email: Input.Email.Trim(),
-            tckn: Trim(Input.Tckn),
-            whatsAppConsent: Input.WhatsAppConsent,
-            smsConsent: Input.SmsConsent,
-            ipAddress: HttpContext.Connection.RemoteIpAddress?.ToString(),
-            userAgent: Request.Headers.UserAgent.ToString(),
-            ct: ct,
-            youTubeChannelId: resolvedChannelId,
-            city: Input.City,
-            district: Input.District,
-            // Buraya yalnız geçerli ModelState ile gelinir, o da onayı ve
-            // sayfanın gösterdiği sürümün güncel sürüme eşit olduğunu içerir.
-            kvkkTextVersion: Input.KvkkTextVersion,
-            dataControllerVersion: dataControllerVersion,
-            invoice: invoice);
+        try
+        {
+            await _service.SaveSubmissionAsync(
+                Config.Id,
+                youTubeUsername: yt, instagramUsername: ig,
+                facebookUsername: fb, tikTokUsername: tt,
+                legacyUsername: legacyUsername,
+                fullName: Input.FullName.Trim(),
+                address: Input.Address.Trim(),
+                phone: normalizedPhone,
+                email: Input.Email.Trim(),
+                tckn: Trim(Input.Tckn),
+                whatsAppConsent: Input.WhatsAppConsent,
+                smsConsent: Input.SmsConsent,
+                ipAddress: HttpContext.Connection.RemoteIpAddress?.ToString(),
+                userAgent: Request.Headers.UserAgent.ToString(),
+                ct: ct,
+                youTubeChannelId: resolvedChannelId,
+                city: Input.City,
+                district: Input.District,
+                // Buraya yalnız geçerli ModelState ile gelinir, o da onayı ve
+                // sayfanın gösterdiği sürümün güncel sürüme eşit olduğunu içerir.
+                kvkkTextVersion: Input.KvkkTextVersion,
+                dataControllerVersion: dataControllerVersion,
+                invoice: invoice);
+        }
+        catch (SalesCommandRejection)
+        {
+            // Kullanıcı adının anahtar kilidi süresinde alınamadı: aynı yazımda bir
+            // yazım düzeltmesi ya da Kaldır sürüyor (spec 2026-12-22 §9 #7). Alınışın
+            // işlemi geri alındı, hiçbir şey yazılmadı. 500 yerine form girdiyle
+            // yeniden çizilir; birkaç saniye sonraki gönderim kaydedilir.
+            _log.LogInformation(
+                "Intake config {Slug}: kullanıcı adının anahtar kilidi alınamadı, gönderim yazılmadı; form iletiyle yeniden çizildi",
+                Slug);
+            ModelState.AddModelError(string.Empty, SubmitBusyMessage);
+            return Page();
+        }
 
         // Kimlik tek gönderimlik: bırakılsaydı aynı tarayıcıdan ikinci kayıt
         // (örn. aile üyesi) öncekinin kanalıyla açılırdı.
