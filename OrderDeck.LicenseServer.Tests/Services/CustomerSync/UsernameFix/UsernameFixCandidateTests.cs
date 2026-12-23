@@ -157,6 +157,37 @@ public sealed class UsernameFixCandidateTests : IClassFixture<UsernameFixCandida
     }
 
     /// <summary>
+    /// Ad soyad ve görünen ad da aranır (spec §16-1): kullanıcı adı terime uymayan iki aday bulunur, biri ad soyadıyla, öbürü
+    /// yalnız görünen adıyla; adı terime uymayan aday gelmez. Yanıttaki <c>displayName</c> kartın kuralıdır
+    /// (<c>PanelCustomersController.ResolveDisplayName</c>, sonra <see cref="CustomerHandle.ReadableName"/>): ad soyad
+    /// doluyken ad soyad, boşsa (yalnız boşluk da boştur) görünen ad; kanal kimliği biçimindeki ad gösterilmez (null). Adlar
+    /// kimliklerden üretilir.
+    /// </summary>
+    [Fact]
+    public async Task Ad_soyad_ve_gorunen_ad_eslesir_gorunen_ad_kartin_kuralidir()
+    {
+        var kit = await CreateAsync(_factory);
+        var stem = NewStem();
+        var wrong = await kit.RowAsync(NewSpellings().Wrong, NewPhone());
+        var byFullName = await kit.RowAsync(
+            shape: r => (r.FullName, r.DisplayName) = ($"ad {stem} soyad", $"takma-{NewStem()}"));
+        var byDisplayName = await kit.RowAsync(shape: r => (r.FullName, r.DisplayName) = ("  ", $"takma-{stem}"));
+        var channelShaped = await kit.RowAsync($"ornek_{stem}", shape: r => r.DisplayName = $"UC{Guid.NewGuid():N}"[..24]);
+        await kit.RowAsync(shape: r => (r.FullName, r.DisplayName) = ($"ad {NewStem()}", $"takma-{NewStem()}"));
+
+        var items = (await kit.CandidatesAsync(wrong.Id, stem))!.Items;
+
+        items.ToDictionary(i => i.CustomerId, i => i.DisplayName).Should().BeEquivalentTo(
+            new Dictionary<string, string?>
+            {
+                [Hex(byFullName)] = byFullName.FullName,
+                [Hex(byDisplayName)] = byDisplayName.DisplayName,
+                [Hex(channelShaped)] = null,
+            },
+            "ad soyadla, görünen adla ve kullanıcı adıyla bulunanlar; görünen ad kartın kuralıyla");
+    }
+
+    /// <summary>
     /// Sipariş sayısı ve son sipariş adayın asıl kaydı ve kopyaları üzerindendir (spec §16-1): kopyanın ve kopyanın kopyasının
     /// siparişleri asıl kaydın satırına girer, en son siparişin anı kopyadan gelse de. Sayı bütün sipariş satırlarıdır, iptal
     /// edilmiş dahil (önizleme sütununun <c>orderCount</c>'u gibi). Kopyalar ayrı satır olmaz; siparişsiz adayda sayı 0, son

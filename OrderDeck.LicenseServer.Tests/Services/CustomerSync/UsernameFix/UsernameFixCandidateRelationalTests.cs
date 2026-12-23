@@ -39,23 +39,53 @@ public sealed class UsernameFixCandidateRelationalTests : IAsyncLifetime
     /// <summary>
     /// Review Focus 1: aranan metin düz metindir, SQL <c>LIKE</c>'ın jokerleri harf olarak aranır. <c>ornek_h</c> yalnız
     /// <c>ornek_hesap</c>'ı bulur: <c>ornek.hesap2</c>'yi (jokerde <c>_</c> noktaya uyardı) ve <c>ornekhesap2</c>'yi bulmaz;
-    /// <c>ornek%</c> hiçbirini bulmaz. Nokta da harftir. Baştaki <c>@</c> önemsizdir; harf büyüklüğü önemsizdir (kullanıcı adının
-    /// harmanı ve kimlik anahtarı); Türkçe büyük <c>İ</c> kimlik anahtarında <c>i</c>'dir. Tek karakterlik terim boş listedir.
-    /// T (<c>ornekhesap</c>) hiçbir zaman dönmez.
+    /// <c>ornek%</c> hiçbirini bulmaz, <c>[o]rnek_h</c> de (jokerde <c>[o]</c> bir harf sınıfıdır ve <c>ornek_hesap</c>'a
+    /// uyardı). Nokta da harftir. Baştaki <c>@</c> önemsizdir; harf büyüklüğü önemsizdir (kullanıcı adının harmanı ve kimlik
+    /// anahtarı); Türkçe büyük <c>İ</c> kimlik anahtarında <c>i</c>'dir. En kısa terim iki aranabilir karakterdir (harf, rakam,
+    /// <c>_</c>, <c>.</c>): dört adın hepsinde geçen <c>o</c> boş listedir, <c>or</c> dördünü bulur. Emoji ve sıfır genişlikli
+    /// birleştirici sayılmaz: harmanda ağırlıkları yoktur, yalnız onlardan oluşan terim her satıra uyardı. T
+    /// (<c>ornekhesap</c>) hiçbir zaman dönmez.
     /// </summary>
     [Theory]
     [InlineData("ornek_h", new[] { "ornek_hesap" })]
     [InlineData("ornek.h", new[] { "ornek.hesap2" })]
     [InlineData("%", new string[] { })]
     [InlineData("ornek%", new string[] { })]
+    [InlineData("[o]rnek_h", new string[] { })]
     [InlineData("@ornek_h", new[] { "ornek_hesap" })]
     [InlineData("ORNEK_H", new[] { "ornek_hesap" })]
     [InlineData("İlik", new[] { "ilikornek" })]
+    [InlineData("o", new string[] { })]
+    [InlineData("or", new[] { "ornek_hesap", "ornek.hesap2", "ornekhesap2", "ilikornek" })]
+    [InlineData("\U0001F338", new string[] { })]
+    [InlineData("\u200D\u200D", new string[] { })]
     public async Task Ozel_karakter_joker_degildir_harf_farki_onemsizdir(string q, string[] expected)
     {
         var wrong = await _kit.RowAsync("ornekhesap", NewPhone());
         foreach (var name in new[] { "ornek_hesap", "ornek.hesap2", "ornekhesap2", "ilikornek" })
             await _kit.RowAsync(name);
+
+        var items = (await _kit.CandidatesAsync(wrong.Id, q))!.Items;
+
+        items.Select(i => i.Handle).Should().BeEquivalentTo(expected, $"q = '{q}'");
+    }
+
+    /// <summary>
+    /// Ad soyad ve görünen ad da düz metinle aranır (spec §16-1, Review Focus 1): harf büyüklüğü önemsizdir (kolonun harmanı;
+    /// <c>Ö</c> ile <c>ö</c> da), <c>_</c> ve <c>%</c> harftir. Kullanıcı adları hiçbir terime uymaz: eşleşme yalnız ad
+    /// kolonlarındandır. Türkçe <c>İ</c>/<c>ı</c> ad kolonlarında katlanmaz (okuyucunun bilinen sınırı).
+    /// </summary>
+    [Theory]
+    [InlineData("ÖRNEK AD", new[] { "hesap1", "hesap2" })]
+    [InlineData("ad_soyad", new[] { "hesap1", "hesap4" })]
+    [InlineData("k%a", new[] { "hesap3" })]
+    public async Task Ad_kolonlarinda_joker_yoktur_harf_farki_onemsizdir(string q, string[] expected)
+    {
+        var wrong = await _kit.RowAsync("ornekhesap", NewPhone());
+        await _kit.RowAsync("hesap1", shape: r => r.FullName = "Örnek Ad_Soyad");
+        await _kit.RowAsync("hesap2", shape: r => r.FullName = "Örnek Ad.Soyad");
+        await _kit.RowAsync("hesap3", shape: r => r.FullName = "Örnek%Ad");
+        await _kit.RowAsync("hesap4", shape: r => r.DisplayName = "Takma Ad_Soyad");
 
         var items = (await _kit.CandidatesAsync(wrong.Id, q))!.Items;
 

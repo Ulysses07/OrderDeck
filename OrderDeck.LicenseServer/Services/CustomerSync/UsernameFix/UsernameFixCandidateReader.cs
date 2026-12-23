@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Controllers.Panel;
 using OrderDeck.LicenseServer.Data;
@@ -15,11 +16,17 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// ya da KVKK ile silinmişse liste boştur.
 ///
 /// <para><b>Terim</b> kırpılır, baştaki <c>@</c> atılır. Boşsa yalnız T'nin aynı platformdaki grup üyeleri (T asıl ve
-/// grupluysa); <see cref="MinQueryLength"/>'ten kısaysa boş liste. Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi
-/// düz metin olarak içermesidir (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü
-/// kolonun harmanına göre önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
+/// grupluysa); aranabilir karakteri (harf, rakam, <c>_</c>, <c>.</c>; <see cref="SearchableLength"/>)
+/// <see cref="MinQueryLength"/>'ten azsa boş liste. Eşleşme kullanıcı adı, görünen ad ya da ad soyadın terimi düz metin
+/// olarak içermesidir (<see cref="string.Contains(string)"/>; SQL'de jokerler harf olarak aranır, harf büyüklüğü kolonun
+/// harmanına göre önemsizdir); Türkçe büyük <c>İ</c> için kimlik anahtarı terimin anahtarını
 /// (<see cref="WpfCustomerProjection.IdentityKeyOf"/>) içerir. Telefon tam eşleşir: terim <see cref="PhoneNormalizer.TryNormalize"/>
 /// ile normalize edilip projeksiyondaki telefona eşitlenir (<c>ReturnQueries.SearchCustomersAsync</c> deseni).</para>
+///
+/// <para><b>Bilinen sınır:</b> Türkçe <c>İ</c>/<c>ı</c> katlaması yalnız kullanıcı adındadır (kimlik anahtarı). Ad soyad ve
+/// görünen ad kolonun harmanında karşılaştırılır (sunucunun varsayılanı <c>SQL_Latin1_General_CP1_CI_AS</c>); orada <c>İ</c>
+/// <c>i</c>'ye, <c>ı</c> <c>I</c>'ya eşit değildir: <c>ilik</c> araması "İlik …" adını, <c>ışık</c> araması "Işık …" adını
+/// bulmaz (test kabında denendi, 23.12). İade müşteri araması (<c>ReturnQueries</c>) da aynı karşılaştırmayı kullanır.</para>
 ///
 /// <para><b>Kapsam</b> (S1): T'nin lisansı ve platformu, asıl kayıt, silinmemiş, uygulamadan açılmamış
 /// (<c>CreatedByShopper</c> değil), T değil. Sorgu kapsamı SQL'de daraltır; kesin kural <see cref="InScope"/>'tur (iki dal,
@@ -34,7 +41,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 /// </summary>
 public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixSubjectReader subjects)
 {
-    /// <summary>Aramanın en kısa terimi; daha kısa (boş olmayan) terim boş liste alır.</summary>
+    /// <summary>Aramanın en kısa terimi, aranabilir karakterle (<see cref="SearchableLength"/>); daha kısa (boş olmayan) terim
+    /// boş liste alır.</summary>
     public const int MinQueryLength = 2;
 
     /// <summary>Yanıtın en çok satırı.</summary>
@@ -68,7 +76,7 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
         IReadOnlyList<CandidateRow> found;
         if (term.Length == 0)
             found = read.Person.Select(RowOf).ToList();
-        else if (term.Length < MinQueryLength)
+        else if (SearchableLength(term) < MinQueryLength)
             return new UsernameFixCandidatesDto([]);
         else
             found = await MatchingAsync(wrong, term, ct);
@@ -96,6 +104,15 @@ public sealed class UsernameFixCandidateReader(LicenseDbContext db, UsernameFixS
             .ToList();
         return new UsernameFixCandidatesDto(items);
     }
+
+    /// <summary>
+    /// Terimin aranabilir karakter sayısı, kod noktası olarak: harf, rakam, <c>_</c> ve <c>.</c>. Emoji ya da sıfır genişlikli
+    /// birleştirici gibi karakterlerin kolonların varsayılan SQL harmanında ağırlığı yoktur: <c>LIKE</c> onları yok sayar ve
+    /// yalnız onlardan oluşan terim lisansın o platformdaki bütün satırlarına uyardı. <see cref="MinQueryLength"/> bu sayıya
+    /// uygulanır.
+    /// </summary>
+    private static int SearchableLength(string term) =>
+        term.EnumerateRunes().Count(r => Rune.IsLetterOrDigit(r) || r.Value == '_' || r.Value == '.');
 
     /// <summary>Kapsam (S1): T'nin lisansı ve platformu (harf duyarsız, kimlik indeksinin harmanı gibi), asıl kayıt, silinmemiş,
     /// uygulamadan açılmamış, T değil.</summary>
