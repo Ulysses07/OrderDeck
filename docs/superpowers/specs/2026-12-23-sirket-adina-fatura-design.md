@@ -32,7 +32,7 @@ Ekrandaki ad "Şirket adına fatura"dır. "Ticari fatura" ifadesi bilerek kullan
 - Dönem Raporu bu kişilerin satırını doğru yazar; elle düzeltme gerekmez.
 
 **Hedef dışı**
-- Shopper uygulaması (verisi bugün yayıncıya hiç ulaşmıyor), panel müşteri kartı, masaüstünde fatura bilgisini elle girme ya da düzeltme.
+- Shopper uygulaması (verisi bugün yayıncıya hiç ulaşmıyor), panel müşteri kartı, masaüstünde fatura bilgisini elle girme ya da düzeltme (masaüstünde yalnız "kaldır" vardır, bölüm 8).
 - Şirket unvanıyla gelen havalenin bankada eşleşmesi (bugün ad katmanı unvanda eşleşmez; ilk elle eşlemeden sonra IBAN hafızası öğrenir).
 - e-Fatura posta kutusu etiketi, Fatura Profili değişikliği, internet satışı sütunları (46–52), GİB mükellef sorgusu.
 - Yayıncı başına bölümü açıp kapama; tek bir genel anahtar yeter (bugün formu aktif kullanan tek yayıncı var).
@@ -78,26 +78,28 @@ Kurallar:
 - E-posta ayrıca sorulmaz; e-Arşiv'in elektronik iletimi formdaki e-postayla yapılır.
 - VKN kontrol hanesi algoritması GİB'in yayımladığı bir belgede bulunamadı; yaygın kullanılan algoritma uygulanır (kurucu birden çok bağımsız kaynaktan doğrular). Kontrolün tutması numaranın gerçek olduğunu göstermez; sorumluluk satıcıdadır.
 - Sunucu tek otoritedir; istemci aynası aynı kuralları ve aynı Türkçe iletileri gösterir. Hız sınırı (IP başına saatte 5 gönderim) hatalı denemeleri de saydığı için istemci aynası şarttır.
-- Kutu işaretsizse sunucu bölümden gelen her değeri düşürür (SMS izni emsali).
+- Kutu işaretsizse sunucu bölümden gelen her değeri düşürür (SMS izni emsali). İşaretsiz kutu "değişiklik yok" demektir, "şirket faturasından vazgeçtim" DEĞİL: yalnız kargo adresini güncellemek için formu yeniden dolduran şirket müşterisinin kayıtlı bilgisi silinmez (bugünkü TCKN kuralıyla aynı: boş alan dokunmaz). Vazgeçme masaüstündeki kaldır düğmesiyledir (bölüm 8). (Karar: Claude, inceleme sonrası.)
 - Vergi no taslağa (sessionStorage) girmez; unvan, vergi dairesi ve fatura adresi girer. Hiçbir fatura alanı WhatsApp taslağına ya da günlüğe girmez.
 - Razor tuzakları: öznitelikte at-işareti `&#64;`; satır içi stil ve olay özniteliği yok (CSP testi); `[hidden]` kullanılırsa bölüme özel `display:none` kuralı; yeni düğmeler `type=button`.
 
 ## 7. Sunucu
 
-- `IntakeFormSubmission`'a yalnız nullable kolonlar (genişlet; eski imaja geri dönüşte yok sayılır): `InvoiceKind` (`null` = bu özellikten önceki ya da anahtar kapalıyken gelen form; `personal` = kutu işaretsiz; `company`; `sole`), `InvoiceTitle`, `InvoiceTaxNumberProtected` (TCKN ile aynı koruma, 512, şifreli metin asla kırpılmaz), `InvoiceOwnerName`, `InvoiceTaxOffice`, `InvoiceAddressSameAsShipping`, `InvoiceCity`, `InvoiceDistrict`, `InvoiceAddress`.
+- `IntakeFormSubmission`'a yalnız nullable kolonlar (genişlet; eski imaja geri dönüşte yok sayılır): `InvoiceKind` (`null` = şirket bilgisi yok: kutu işaretsiz, anahtar kapalı ya da bu özellikten önceki form; `company`; `sole`), `InvoiceTitle`, `InvoiceTaxNumberProtected` (TCKN ile aynı koruma, 512, şifreli metin asla kırpılmaz), `InvoiceOwnerName`, `InvoiceTaxOffice`, `InvoiceAddressSameAsShipping`, `InvoiceCity`, `InvoiceDistrict`, `InvoiceAddress`.
 - Akış (`SubmissionBody` ve `IntakeFormSubmissionDto`) yeni alanları sona ekler; vergi no çözülmüş gider (bugün TCKN gibi). İki tipin alan adları bir eşlik testiyle bağlanır.
-- Kapatma anahtarı `IntakeForm:CompanyInvoiceEnabled`, varsayılan `false`. Kapalıyken bölüm çizilmez, gelen değerler düşürülür ve `InvoiceKind` `null` kalır (masaüstü hiçbir şey yapmaz). Açıkken her yeni gönderimin `InvoiceKind`'ı doludur.
+- Kapatma anahtarı `IntakeForm:CompanyInvoiceEnabled`, varsayılan `false`. Kapalıyken bölüm çizilmez, gelen değerler düşürülür ve `InvoiceKind` `null` kalır (masaüstü hiçbir şey yapmaz).
 - Projeksiyona yeni blok birimi (bölüm 9).
 
 ## 8. Masaüstü
 
 - Göç 055: `Customer`'a blok kolonları + tek blok damgası (`InvoiceChangedAt`); 045'in tetikleyicileri yeni kolonları da kapsayacak biçimde yeniden kurulur (`Customer_syncseq_au`'nun kolon listesi dahil; yoksa yalnız bloğu değişen satır sunucuya gitmez). Tetikleyicilerde yalnız yerleşik SQL.
-- Form uygulaması: `InvoiceKind` `company` ya da `sole` ise blok kişinin formdaki bütün satırlarına bütün olarak yazılır; `personal` ise blok bütün olarak boşaltılır (damgalı boş: müşteri şirket faturasından vazgeçti); `null` ise bloğa dokunulmaz. Taze bilgisayardaki doldurma (U14) yalnız boş ve damgasız bloğu doldurur.
+- Form uygulaması: `InvoiceKind` `company` ya da `sole` ise blok kişinin formdaki bütün satırlarına bütün olarak yazılır (damga formun `SubmittedAt`'i); `null` ise bloğa dokunulmaz. Taze bilgisayardaki doldurma (U14) yalnız boş ve damgasız bloğu doldurur.
+- Kaldırma: kartta "Şirket faturasını kaldır" düğmesi (onay sorulur). Kişinin bütün canlı satırlarında bloğu damgalı boş yapar ve senkronla bütün bilgisayarlara yayılır. Müşteri şirket faturasından vazgeçtiğini yayıncıya söyler, yayıncı bu düğmeye basar. Masaüstündeki tek fatura bilgisi düzenlemesi budur.
+- Kişi düzeyi okuma (kart ve rapor için TEK kural; "grup her yerde tek kişi" kararıyla uyumlu): blok, kişinin (GroupId) bütün silinmemiş satırları arasında damgası en yeni olandan, BÜTÜN olarak okunur. Damgalı boş blok da bir değerdir (kaldırılmış). Böylece formu Instagram'la doldurup telefonla aynı gruba düşmüş TikTok hesabından alışveriş yapan müşterinin faturası da şirkete kesilir. Rapor bunun için dönemin satırlarıyla sınırlı kalmayan, grubun bütün satırlarını okuyan bir sorgu kullanır.
 - Tek seferlik yetişme: yeni sürümün ilk açılışında, eski sürümün geçtiği formların ve müşteri değişikliklerinin fatura bloğu bir kez yeniden alınır (yöntem kurucunun; `BackfillFullNamesOnceAsync` emsali). Gönderim imleci sıfırlanmamalı.
 - Kart (İletişim sekmesi): blok salt okunur görünür, bugünkü TCKN gibi tam: "Fatura: Şirket · Örnek Tekstil Ltd. Şti. · Vergi no … · … Vergi Dairesi · Fatura adresi: … / kargo adresiyle aynı".
 - Dönem Raporu, bloğu dolu kişide:
-  - Blok kişi düzeyinde BÜTÜN olarak seçilir (alan alan değil): kişinin satırları arasında damgası en yeni blok.
-  - 24 ← vergi no METİN olarak (baştaki sıfır korunur); 11111111111 yer tutucusu şirket satırına hiçbir zaman yazılmaz.
+  - Blok yukarıdaki kişi düzeyi kuralıyla seçilir (alan alan değil).
+  - 24 ← vergi no. Baştaki sıfırı yoksa bugünkü TCKN gibi sayı; 0 ile başlıyorsa metin hücre (sıfır korunur). 11111111111 yer tutucusu şirket satırına hiçbir zaman yazılmaz.
   - Şirket: 25 ← unvanın tamamı, 26 boş. Şahıs işletmesi: 25/26 ← işletme sahibinin adı soyadı (son boşluktan bölünür, bugünkü kişi kuralı); unvanın şablondaki yeri sahibin muhasebecisinden öğrenilir (bölüm 12).
   - 35 ← vergi dairesi.
   - 28–30 ← fatura adresi ayrıysa fatura adresi, değilse kargo adresi.
@@ -118,10 +120,11 @@ Kurallar:
 - Aydınlatma paragrafı ve gizlilik politikasının iki kopyası (`_GizlilikPolitikasi.cshtml` ve `web/app/(tr)/gizlilik-politikasi/page.tsx`; İngilizce sayfanın tarih eşliği) yeni veri kategorisini, amacı (faturanın düzenlenmesi ve alıcıya iletilmesi), hukuki sebebi (kanuni yükümlülük: VUK fatura hükümleri) ve aktarılanları (yayıncının e-fatura entegratörü, GİB) yazar. `KvkkNotice.TextVersion` artar.
 - Onay kutusu eklenmez: hukuki sebep açık rıza değildir, aydınlatmada yalnız "okudum" beyanı alınır (bugünkü kutu yeter).
 - Metin değişikliği yayına çıktığında açık sekmeler yeniden onay ister; bu yüzden yayın penceresi dışında çıkar. Politika metni yayından önce sahibe gösterilir.
+- Avukat onayı bekleyen yeni metin taslağı (PR #549, birleştirilmeyecek) aynı dosyaları ve sürümü baştan yazıyor. Cümlelerin hangi metne ekleneceği sahibin kararıdır (açık).
 
 ## 11. Açılış sırası
 
-1. Bu iş, yazım düzeltme ve birleşik müşteri grup işleri ana dala girdikten sonra başlar (aynı dosyalara dokunuyorlar).
+1. Bu iş, yazım düzeltme ve birleşik müşteri grup işleri ana dala girdikten sonra başlar (aynı dosyalara dokunuyorlar). Plan şimdi, o dalların bugünkü hâline göre yazılır; dallar birleşince kodlamadan önce plandaki adlar ve satırlar yeniden doğrulanır. (Karar: Claude.)
 2. Sunucu çıkar; anahtar kapalı. Politika güncellemesi bu sürümle çıkar.
 3. Masaüstü sürümü çıkar; bütün bilgisayarlar güncellenir.
 4. Anahtar açılır (yayın penceresi dışında).
@@ -130,7 +133,7 @@ Kurallar:
 
 - Excel'in yüklendiği portal, e-Fatura'ya kayıtlı bir şirkete bu Excel'den otomatik e-Fatura kesiyor mu, "Alıcı Posta Kutusu" sütunu gerekiyor mu? (Kayıtlı alıcıya e-Arşiv kesilemez.)
 - Şahıs işletmesine faturada unvan ve sahibin adı şablonun hangi sütunlarına yazılıyor?
-Cevaplar bölüm 8'deki eşlemeyi değiştirebilir; geri kalan tasarımı değiştirmez.
+Cevaplar yalnız Excel çıktısını (bölüm 8) değiştirebilir; bloğun alanlarını değiştirmez. e-Fatura kaydı ve posta kutusu etiketi müşterinin beyanı değil, GİB listesinden vergi nosuyla okunan bir bilgidir; gerekirse çıktıya eklenir, forma alan eklenmez. Cevaplar plana engel değildir. (Karar: Claude.)
 
 ## 13. Kurucuya kalanlar
 
@@ -142,5 +145,5 @@ Cevaplar bölüm 8'deki eşlemeyi değiştirebilir; geri kalan tasarımı deği�
 
 - Kontrol hanesi algoritması resmi bir yayına dayanmıyor; yanlışsa geçerli bir vergi nosu reddedilir. Kurucu algoritmayı birden çok bağımsız kaynakla ve bilinen herkese açık örneklerle (depoya yazılmadan) doğrular.
 - Ortak şirket telefonu kullanan farklı kişiler bugünkü telefonla gruplama kuralıyla tek kişiye düşebilir; faturaları tek satırda birleşir. Bugün de var; şirket alıcılarında olasılığı artar. Kabul.
-- Blok kişinin bütün faturalarına uygulanır; bir alışverişte kişisel fatura isteyen müşteri formu yeniden doldurmalı (kutu işaretsiz). Masaüstünde düzenleme hedef dışı. Kabul.
+- Blok kişinin bütün faturalarına uygulanır; tek bir alışveriş için kişisel fatura isteyen müşteride yayıncı bloğu kaldırır ya da o satırı Excel'de elle düzeltir. Masaüstünde düzenleme hedef dışı. Kabul.
 - Dönem Raporu müşteri bilgisini aktarım anında okur; geçmiş bir dönemin yeniden aktarımı sonradan girilen bloğu kullanır. Bugünkü alanlarda da böyle. Kabul.
