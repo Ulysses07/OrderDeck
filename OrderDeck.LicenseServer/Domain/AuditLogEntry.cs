@@ -2,6 +2,9 @@ namespace OrderDeck.LicenseServer.Domain;
 
 public sealed class AuditLogEntry
 {
+    /// <summary><see cref="AdminUsername"/> sütun boyu. Sığmayan değeri SQL Server yazmaz; aktörü yazan kod buna kırpar.</summary>
+    public const int AdminUsernameMaxLength = 64;
+
     public Guid Id { get; set; }
     public DateTimeOffset OccurredAt { get; set; }
     public Guid AdminId { get; set; }

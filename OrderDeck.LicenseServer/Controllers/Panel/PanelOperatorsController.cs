@@ -173,7 +173,7 @@ public sealed class PanelOperatorsController : ControllerBase
 
         // Audit: kim hangi staff'ı ekledi (owner attribution).
         await _audit.LogCustomerEventAsync(
-            customerId, GetActorEmail(),
+            customerId, User.GetAuditActorEmail(),
             AuditEvents.OperatorInvited, AuditTargets.Operator, op.Id.ToString(),
             new { op.Email, op.Name, op.Role, op.LicenseId },
             HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
@@ -338,18 +338,13 @@ public sealed class PanelOperatorsController : ControllerBase
 
         // Audit: kim hangi staff'ı sildi.
         await _audit.LogCustomerEventAsync(
-            customerId, GetActorEmail(),
+            customerId, User.GetAuditActorEmail(),
             AuditEvents.OperatorDeleted, AuditTargets.Operator, op.Id.ToString(),
             new { op.Email, op.Name, op.Role, op.LicenseId },
             HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
 
         return NoContent();
     }
-
-    /// <summary>JWT'deki email claim'ini alır; yoksa "(unknown)". Audit
-    /// attribution için kullanılır.</summary>
-    private string GetActorEmail() =>
-        User.FindFirst("email")?.Value ?? "(unknown)";
 
     private static OperatorDto ToDto(OperatorUser o) =>
         new(o.Id, o.LicenseId, o.Email, o.Name, o.Role,
