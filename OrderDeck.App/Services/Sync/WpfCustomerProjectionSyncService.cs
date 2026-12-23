@@ -352,9 +352,11 @@ public sealed class WpfCustomerProjectionSyncService
     /// öbür bilgisayarda da olan bütün müşteriler pencereye girer, pencere yetişme boyunca açık kalır.</para>
     /// <para><b>Geç bağlanan kopyanın KVKK boşaltması</b> (madde 31, 72): yanıt kopyayı silme kararı
     /// daha önce inmiş (yerelde açılmamış) bir asıl kayda bağlarsa depo kopyayı aynı işlemde silme
-    /// kuralıyla boşaltır; yerelde VAR OLAN silinmiş asıl kayda taşırsa etiket metnini boşaltır (W7I
-    /// inceleme S2, K4). Boşaltma görünür kalır: partinin yönlendirmeleri bitince (kilit çekişmesiyle
-    /// erken bitse de) parti başına bir Information satırı, yalnız sayılar.</para>
+    /// kuralıyla boşaltır; yerelde VAR OLAN silinmiş asıl kayda taşırsa kopyanın kişisel verisi düşer ve
+    /// etiket metni boşalır, ikisi de sayılır (W7I inceleme S2, K4; W8D madde 34); oraya taşıma ertelenirse
+    /// (kopya partiden sonra değişti ya da ödeme akışında) kopya aynı işlemde boşalır (W8D madde 32).
+    /// Boşaltma görünür kalır: partinin yönlendirmeleri bitince (kilit çekişmesiyle erken bitse de) parti
+    /// başına bir Information satırı, yalnız sayılar.</para>
     /// <para><b>Taşıma fırlatırsa</b> iki ayrı yol: kilit çekişmesi (SQLITE_BUSY/LOCKED — başka bir
     /// yazım yazma kilidini bütçeden uzun tuttu) geçicidir: kalan yönlendirmeler denenmez,
     /// <c>LockContention</c> döner ve çağıran turu imleci İLERLETMEDEN bitirir — parti sonraki

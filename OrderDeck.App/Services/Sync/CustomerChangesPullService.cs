@@ -38,7 +38,8 @@ public enum CustomerPullOutcome
 /// satır yerelde hiç açılmaz; eski ingest'in açtığı miras satırı dönüştürülür (kural 7, U9).
 ///
 /// <para><b>Tur:</b> yerel bakım (kalmış kilit satırı — U15; süreç başına bir kez kimlik
-/// anahtarı onarımı — U6), gönderim, sonra akış. İmleç
+/// anahtarı onarımı — U6 — ve hedefi yerelde çözülen takılı bekleyen yönlendirmelerin uygulanması —
+/// göç 055, W8D madde 31), gönderim, sonra akış. İmleç
 /// SyncCursor(<see cref="CursorName"/>, LicenseKey).Seq = sunucunun rowversion'ı; öğe uygulandıkça
 /// ilerler, sayfa başına kaydedilir, BOŞ sayfaya kadar döner (dolu olmayan sayfa son sayılmaz —
 /// S11) — en fazla <see cref="MaxPagesPerRound"/> sayfa, kalanı sonraki tur. Durma (U5) ve meşgul
@@ -130,6 +131,8 @@ public sealed class CustomerChangesPullService
     /// <summary>Son tur lisanssızdı (çıkış): aynı lisansla dönüşte izleme yeniden başlar (D3 incelemesi).</summary>
     private bool _licenseGap;
     private bool _identityKeysHealed;
+    /// <summary>Süreç başına bir kez: hedefi yerelde çözülen takılı bekleyen yönlendirmeler uygulandı (W8D madde 31).</summary>
+    private bool _strandedPendingApplied;
     private int _lastLegacyJobs = -1;
     private int _pagesThisRound;
     private bool _feedAdvancedThisRound;
@@ -137,10 +140,19 @@ public sealed class CustomerChangesPullService
     /// (<see cref="_lateCopiesScrubbedThisRound"/>) ve yerelde silinmiş asıl kayda taşınan kopyanınki (W7I inceleme S2) dahil.</summary>
     private int _labelTextsScrubbedThisRound;
     /// <summary>Bu turda yönlendirmesi, silme kararı ondan ÖNCE inmiş (yerelde açılmamış) asıl kayda bağlanan ve bağlandığı işlemde
-    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). O silme kararının bu kopyaya uygulanışıdır,
-    /// yeni bir karar değil: günlükte kendi satırında sayılır (<see cref="LogTally"/>). Karar sayısına eklenseydi aynı son hâl öğe
-    /// sırasına göre farklı sayılırdı (silme öğesi yönlendirmeden önce gelirse iki, sonra gelirse bir; W7I inceleme K3).</summary>
+    /// silme kuralıyla boşalan kopya sayısı (göç 055, bütün dal düzeltmesi madde 31, 72). Yerelde silinmiş asıl kayda bağlanan
+    /// (taşıma ertelendi, W8D madde 32) ya da ona taşınan silinmemiş kopya da (kişisel verisi düştü, W8D madde 34). O silme kararının
+    /// bu kopyaya uygulanışıdır, yeni bir karar değil: günlükte kendi satırında sayılır (<see cref="LogTally"/>). Karar sayısına
+    /// eklenseydi aynı son hâl öğe sırasına göre farklı sayılırdı (silme öğesi yönlendirmeden önce gelirse iki, sonra gelirse bir;
+    /// W7I inceleme K3).</summary>
     private int _lateCopiesScrubbedThisRound;
+    /// <summary>Bu turda İNEN silme kararı sayısı: <c>RecordPurge</c>'ün yeni bir şey yaptığı uygulamalar, öğe meşgul dönse de
+    /// (bütün dal düzeltmesi W8D madde 33, w8 inceleme R4-3). Kararın tekrarı (takılan akışın ilerisinde erken uygulanan silmeye imleç
+    /// varınca, CursorReset) sayılmaz: silmenin sahaya indiğinin kanıtı tek karara tek sayı.</summary>
+    private int _purgeDecisionsThisRound;
+    /// <summary>Bu turda silinmiş asıl kayda taşınan kopya sayısı (<see cref="CustomerSyncRepository.ApplyPurgedCanonical(string, string, string, long, long, long, out int)"/>).
+    /// Karar değildir: kopyayı önceden uygulanmış karar boşalttı; kendi satırında (W8D madde 33).</summary>
+    private int _copiesMovedToPurgedThisRound;
     private bool _offlineLogged;
     private bool _environmentErrorLogged;
     private bool _reentrancyLogged;
@@ -245,11 +257,13 @@ public sealed class CustomerChangesPullService
         OnLicenseSeen(licenseKey);
         // Gönderimden ÖNCE: kalmış bir kilit satırında gönderimin taşımaları da (SyncApplyScope
         // ikinci kilit satırına çarpar) düşerdi.
-        RunLocalMaintenance();
+        RunLocalMaintenance(licenseKey);
         _pagesThisRound = 0;
         _feedAdvancedThisRound = false;
         _labelTextsScrubbedThisRound = 0;
         _lateCopiesScrubbedThisRound = 0;
+        _purgeDecisionsThisRound = 0;
+        _copiesMovedToPurgedThisRound = 0;
 
         // Gönderim her çekmeden ÖNCE (eski Açık soru 13). İki bilgisayar aynı yayında yorum
         // okurken yeni yorumcuların satırları sunucuya önce gider; asıl kayıt geldiğinde
@@ -451,8 +465,9 @@ public sealed class CustomerChangesPullService
         var id = item.Id.ToString("N");
 
         // 1) Kopya satırı YALNIZ yönlendirmedir (S12): PurgedAt'e de alanlara da bakılmaz. Kopyayı silme kararı önceden inmiş
-        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); yerelde silinmiş asıl kayda taşırsa etiket metni boşalır
-        //    (W7I inceleme S2). Sayılar turun günlüğüne (madde 72; geç bağlanan kopya kendi satırında, K3).
+        //    asıl kayda bağlarsa kopya aynı işlemde boşalır (madde 31); yerelde silinmiş asıl kayda bağlar ya da taşırsa kopyanın
+        //    kişisel verisi ve etiket metni boşalır (W7I inceleme S2; W8D madde 32, 34). Sayılar turun günlüğüne (madde 72; geç
+        //    bağlanan kopya kendi satırında, K3).
         if (item.MergedIntoId is { } target)
         {
             var redirect = _sync.ApplyFeedRedirect(id, target.ToString("N"), pushWatermark, now,
@@ -479,36 +494,40 @@ public sealed class CustomerChangesPullService
         return _sync.ApplyServerCustomer(ToServerCustomer(item), pushWatermark, now);
     }
 
-    /// <summary>Yalnız yeni bir şey yapan silme <see cref="FeedApplyResult.Purged"/> sayılır (M-4):
-    /// CursorReset tekrarında zaten uygulanmış silme "KVKK silme" günlüğünü yinelemez.
+    /// <summary>Yalnız yeni bir şey yapan silme karar sayılır (M-4): CursorReset tekrarında zaten uygulanmış silme "KVKK silme"
+    /// günlüğünü yinelemez. Sayım kararın İNDİĞİ uygulamadadır (<see cref="_purgeDecisionsThisRound"/>; bütün dal düzeltmesi W8D
+    /// madde 33, w8 inceleme R4-3): öğe meşgul dönse de (akış öğede kalır, tekrar yeni bir şey yapmaz) ve takılan akışın ilerisinde
+    /// erken uygulansa da (imleç varınca yapılan tekrar sayılmaz). Silinmiş asıl kayda taşınan kopya karar sayılmaz, kendi satırında
+    /// (<see cref="_copiesMovedToPurgedThisRound"/>). Dönüş: yeni bir şey yaptıysa <see cref="FeedApplyResult.Purged"/>.
     /// <c>SalesSyncState.ScrubOrderText</c> açıksa aynı işlemde kişinin etiket metni de boşalır (§9, W2-02 —
     /// kip ne olursa olsun); sayısı turun günlüğüne gider.
     /// <para>Göç 055 (yazım düzeltmesi spec 2026-12-22 §9 son paragraf): karar asıl kaydın Id'siyle de verilir, yerelde
     /// onu bekleyen kopyaları (farklı anahtarlı, ad eşlemesinin bulmadığı) aynı kuralla boşaltır. Sonra kopyalar silinmiş
-    /// asıl kayda taşınır (<see cref="CustomerSyncRepository.ApplyPurgedCanonical"/>) — yalnız öğenin kendi sırasında
-    /// (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız karar. Bir kopya ödeme
-    /// akışındaysa (U13) <see cref="FeedApplyResult.Busy"/>: akış öğede kalır, sonraki turda yeniden — silinmiş kopya
-    /// gönderilmediği için taşımayı başka yol yapmazdı; kararın tekrarı zararsız (T19W inceleme K3).</para></summary>
+    /// asıl kayda taşınır (<see cref="CustomerSyncRepository.ApplyPurgedCanonical(string, string, string, long, long, long, out int)"/>)
+    /// — yalnız öğenin kendi sırasında (<paramref name="pushWatermark"/> dolu); takılan akışın ilerisindeki erken silmede yalnız
+    /// karar. Bir kopya ödeme akışındaysa (U13) <see cref="FeedApplyResult.Busy"/>: akış öğede kalır, sonraki turda yeniden —
+    /// silinmiş kopya gönderilmediği için taşımayı başka yol yapmazdı; kararın tekrarı zararsız (T19W inceleme K3).</para></summary>
     private FeedApplyResult ApplyPurge(WpfCustomerChangeItem item, DateTimeOffset purgedAt, long? pushWatermark, long now)
     {
         var id = item.Id.ToString("N");
         var at = purgedAt.ToUnixTimeSeconds();
         _customers.RecordPurge(item.Platform, item.Username, at, out var changed, out var labelTexts, customerId: id);
         _labelTextsScrubbedThisRound += labelTexts;
+        if (changed) _purgeDecisionsThisRound++;
         if (pushWatermark is { } watermark)
-            switch (_sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now))
-            {
-                case FeedApplyResult.Busy: return FeedApplyResult.Busy;
-                case FeedApplyResult.Rekeyed: changed = true; break;
-            }
+        {
+            var canonical = _sync.ApplyPurgedCanonical(id, item.Platform, item.Username, at, watermark, now, out var moved);
+            _copiesMovedToPurgedThisRound += moved;
+            if (canonical == FeedApplyResult.Busy) return FeedApplyResult.Busy;
+        }
         return changed ? FeedApplyResult.Purged : FeedApplyResult.Unchanged;
     }
 
     /// <summary>
     /// I-1: takılan öğenin ilerisindeki KVKK silmeleri (yalnız geçici olmayan asıl kayıt silmeleri —
     /// kopya satırı ve geçici satır sıradaki işlemlerini bekler) imleç İLERLEMEDEN uygulanır. İmleç
-    /// oraya varınca yeniden uygulanır (zararsız, günlük yinelenmez). Başarısızlık turu değiştirmez:
-    /// öğe sırası gelince normal yolundan (U10 dahil) uygulanır.
+    /// oraya varınca yeniden uygulanır (zararsız, günlük yinelenmez: karar yalnız ilk uygulamada sayılır, o an taşınan kopya kendi
+    /// satırında — W8D madde 33). Başarısızlık turu değiştirmez: öğe sırası gelince normal yolundan (U10 dahil) uygulanır.
     /// </summary>
     private void ApplyPurgesAhead(IReadOnlyList<WpfCustomerChangeItem> items, int from,
         Dictionary<FeedApplyResult, int> tally, CancellationToken ct)
@@ -591,8 +610,9 @@ public sealed class CustomerChangesPullService
         }
     }
 
-    /// <summary>U6 (süreç başına bir kez) ve U15 (her tur). Hataları turu düşürmez.</summary>
-    private void RunLocalMaintenance()
+    /// <summary>U6 (süreç başına bir kez), U15 (her tur) ve takılı bekleyen yönlendirmeler (süreç başına bir kez, U15'ten sonra:
+    /// kalmış kilit satırı kapsamı düşürmesin). Hataları turu düşürmez.</summary>
+    private void RunLocalMaintenance(string licenseKey)
     {
         if (!_identityKeysHealed)
         {
@@ -621,6 +641,25 @@ public sealed class CustomerChangesPullService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning(ex, "Kalmış kilit satırı temizliği başarısız; sonraki turda yeniden");
+        }
+
+        if (_strandedPendingApplied) return;
+        try
+        {
+            // Göç 055, W8D madde 31 (w8 inceleme R4-1; T19W kaygı 2 (iii)): hedefi yerelde açık ama uygulanmamış bekleyen yönlendirme
+            // (ör. önceki sürüme dönüşte o sürüm hedefi açtı; yerelde silinmiş hedefe ödeme akışındayken boşalan kopya kira bitince)
+            // kendiliğinden tetiklenmez. Gönderilmiş kaynak taşınır (silinmiş hedefe taşıma kişisel veriyi düşürür), gönderilmemiş
+            // olan yeniden gönderime konur ve az sonraki gönderimin yanıtı taşır.
+            var moved = _sync.ApplyStrandedPending(_push.Watermark(licenseKey), _clock.UnixNow(), out var copies, out var labelTexts);
+            _strandedPendingApplied = true;
+            if (moved > 0)
+                _log.LogInformation(
+                    "Yerel bakım: hedefi yerelde olan {Moved} bekleyen kopya asıl kayda taşındı (KVKK: {Copies} kopya silinmiş asıl kayda taşınınca boşaldı, {LabelTexts} etiketin metni boşaltıldı)",
+                    moved, copies, labelTexts);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex, "Takılı bekleyen yönlendirmelerin yerel bakımı başarısız; sonraki turda yeniden");
         }
     }
 
@@ -765,7 +804,9 @@ public sealed class CustomerChangesPullService
     /// sahaya indiğinin tek kanıtı bu günlük (eski ingest'le aynı). Takılma (durma/meşgul) burada
     /// değil: eşiğe kadar Debug, eşikte bir uyarı (I-1). Geç bağlanan kopyanın boşaltılması (madde 72) kendi satırında: önceden
     /// inmiş bir silme kararının o kopyaya uygulanışıdır, karar sayısına eklenmez (sayı öğe sırasına bağlı olurdu, W7I inceleme
-    /// K3).</summary>
+    /// K3); yerelde silinmiş asıl kayda taşınan silinmemiş kopya da bu satırdadır (W8D madde 34). Karar sayısı sözlükten değil
+    /// <see cref="_purgeDecisionsThisRound"/>'dan: meşgul dönen öğe sözlüğe girmez, kararı yine indiği turda sayılır; silinmiş asıl
+    /// kayda taşınan kopya da kendi satırında (W8D madde 33). Her olay tek satırda sayılır.</summary>
     private void LogTally(Dictionary<FeedApplyResult, int> t)
     {
         int N(FeedApplyResult r) => t.GetValueOrDefault(r);
@@ -777,8 +818,12 @@ public sealed class CustomerChangesPullService
                 N(FeedApplyResult.Inserted), N(FeedApplyResult.Updated), N(FeedApplyResult.Rekeyed),
                 N(FeedApplyResult.Converted), N(FeedApplyResult.SkippedProvisional), N(FeedApplyResult.Deferred),
                 N(FeedApplyResult.Skipped));
-        if (N(FeedApplyResult.Purged) > 0)
-            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", N(FeedApplyResult.Purged));
+        if (_purgeDecisionsThisRound > 0)
+            _log.LogInformation("KVKK silme: {Count} silme kararı uygulandı", _purgeDecisionsThisRound);
+        if (_copiesMovedToPurgedThisRound > 0)
+            _log.LogInformation(
+                "KVKK silme: {Count} silinmiş asıl kayda taşınan kopya (kararı önceden uygulandı, yeni karar değil)",
+                _copiesMovedToPurgedThisRound);
         if (_lateCopiesScrubbedThisRound > 0)
             _log.LogInformation(
                 "KVKK silme: {Count} geç bağlanan kopya, silme kararı önceden inmiş asıl kayda bağlanınca silme kuralıyla boşaltıldı",
