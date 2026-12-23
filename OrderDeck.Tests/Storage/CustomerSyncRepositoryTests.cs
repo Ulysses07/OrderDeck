@@ -1009,6 +1009,10 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         var lease = await _busy.EnterAsync(copy);
         var provisionalLease = await _busy.EnterAsync(provisional);
 
+        // Yönlendirmesi henüz gelmemiş satır kimlik sahibidir. Bekleyen yönlendirmesi yazıldıktan sonra değildir (göç 055,
+        // bütün dal düzeltmesi madde 30): bu yüzden kimlik sahibinin meşguliyeti yönlendirmelerden önce sınanır.
+        _sync.ApplyServerCustomer(Server(NewId(), "AYSE"), Pushed, Now).Should().Be(FeedApplyResult.Busy,
+            "kimlik sahibi ödeme akışında: akış bu öğede kalır, sonraki tur");
         _sync.RekeyToLocal(copy, canonical, Pushed, Now).Should().Be(RekeyResult.Busy);
         Exists(copy).Should().BeTrue();
         Seq(copy).Should().BeGreaterThan(seqBefore, "yeniden gönderilsin: sunucu yönlendirmeyi yeniden söyler (S7)");
@@ -1016,8 +1020,6 @@ public sealed class CustomerSyncRepositoryTests : IDisposable
         _sync.ApplyFeedRedirect(copy, canonical, Pushed, Now).Should().Be(FeedApplyResult.Deferred);
         Seq(copy).Should().BeGreaterThan(seqAfterPushRedirect, "akış yönlendirmesi de yeniden gönderime koyar (U13)");
         GuardRows().Should().Be(0);
-        _sync.ApplyServerCustomer(Server(NewId(), "AYSE"), Pushed, Now).Should().Be(FeedApplyResult.Busy,
-            "kimlik sahibi ödeme akışında: akış bu öğede kalır, sonraki tur");
         _sync.ApplyProvisional(provisional, claims: null, Now).Should().Be(FeedApplyResult.Busy);
         Exists(provisional).Should().BeTrue();
 
