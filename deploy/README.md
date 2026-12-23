@@ -233,7 +233,8 @@ CustomerUsernameFix__Enabled=
 # tanıyan masaüstü sürümü yayımlanıp bütün bilgisayarlar güncellenmeden AÇILMAZ
 # (eski masaüstü bloğu bilmez). Kapatmak kaydedilmiş fatura bilgisini silmez.
 # Açmak ya da geri dönüşte kapatmak için `true`/`false` yaz ve
-# `docker compose up -d license-server`.
+# `docker compose up -d license-server`. Yalnız true/false; başka değer (ör.
+# "evet", "1") kapalı sayılır: form düşmez, açılışta tek uyarı yazılır.
 IntakeForm__CompanyInvoiceEnabled=
 
 # Ortak bakiye (spec 2026-10-11 §7.2). docker-compose.yml'de listeli.

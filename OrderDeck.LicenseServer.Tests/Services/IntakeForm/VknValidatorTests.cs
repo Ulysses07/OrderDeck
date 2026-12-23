@@ -16,7 +16,8 @@ public class VknValidatorTests
 {
     // TestVkn'in üretimi doğrulayıcıyla tutarlı kalmalı: başka testler (form, senkron,
     // Dönem Raporu) üretilen değerin GEÇERLİ olduğunu varsayıyor. Algoritmanın kendisi
-    // depo dışında doğrulandı; iki dalı aşağıda elle hesaplanmış kontrol haneleriyle bağlı.
+    // depo dışında doğrulandı; iki dalı ve ağırlıkları aşağıda elle hesaplanmış kontrol
+    // haneleriyle bağlı.
     [Fact]
     public void Uretilen_gecerli_VKN_kabul_edilir()
     {
@@ -41,22 +42,24 @@ public class VknValidatorTests
         => VknValidator.Validate(TestVkn.WithWrongCheckDigit()).Should().Be(VknValidator.VknInvalidMessage);
 
     // Sıra prototipin taxNoError'u: boş → rakam → uzunluk. İç boşluk silinmez, "yalnız
-    // rakam" iletisine gider. Tam genişlik rakamlar char.IsDigit'ten geçerdi; ölçüt ASCII
-    // rakamdır. 9 ve 12 rakam her koşuda üretilir.
+    // rakam" iletisine gider. Rakam dışı karakter uzunluktan önce bakılır: "12a" ne 10 ne
+    // 11 karakter, yine de rakam iletisi alır. Tam genişlik rakamlar char.IsDigit'ten
+    // geçerdi; ölçüt ASCII rakamdır. Üretilen girdiler satırda etiketle durur (InputOf).
     public static TheoryData<string, string> FormatCases => new()
     {
         { "", VknValidator.RequiredMessage },
         { "   ", VknValidator.RequiredMessage },
         { "12345 6789", VknValidator.DigitsMessage },
-        { FullWidth(TestVkn.NewValid()), VknValidator.DigitsMessage },
-        { TestPhone.Digits(9), VknValidator.LengthMessage },
-        { TestPhone.Digits(12), VknValidator.LengthMessage },
+        { "12a", VknValidator.DigitsMessage },
+        { "tam-genislik", VknValidator.DigitsMessage },
+        { "dokuz-hane", VknValidator.LengthMessage },
+        { "on-iki-hane", VknValidator.LengthMessage },
     };
 
     [Theory]
     [MemberData(nameof(FormatCases))]
-    public void Bicim_iletileri(string input, string expected)
-        => VknValidator.Validate(input).Should().Be(expected);
+    public void Bicim_iletileri(string label, string expected)
+        => VknValidator.Validate(InputOf(label)).Should().Be(expected);
 
     // 11 hane şahıs şirketidir: sahibinin TC kimlik nosu bugünkü TcknValidator kuralıyla
     // denetlenir; iletiler Kurumsal tarafın sözüyle ("TC kimlik no").
@@ -72,9 +75,10 @@ public class VknValidatorTests
 
     // i. hane = i: her konumda t = 9 ve t·2^(9−i) 9'a bölünür, "x = 9" dalı çalışır
     // (toplam 81, kontrol hanesi 9). i. hane = i + 1: her konumda t = 0, x 0 kalır
-    // (toplam 0, kontrol hanesi 0). Kontrol haneleri elle hesaplandı: TestVkn ile
-    // doğrulayıcının ortak bir hatası (ör. "t ≠ 0" koşulunun düşmesi) iki deseni
-    // birlikte tutturamaz.
+    // (toplam 0, kontrol hanesi 0). Kontrol haneleri elle hesaplandı. İki desen kaymayı
+    // (t'deki "+ 9 − i") ve modülü bağlar: TestVkn ile doğrulayıcının ortak bir hatası
+    // (ör. "t ≠ 0" koşulunun düşmesi) iki deseni birlikte tutturamaz. Ağırlığa bakmazlar
+    // (x her ağırlıkta 9 ya da 0); ağırlığı yandaki sıfır vektörü bağlar.
     [Fact]
     public void Kontrol_hanesinin_t_sifir_ve_dokuz_dallari()
     {
@@ -87,6 +91,21 @@ public class VknValidatorTests
         VknValidator.Validate(zeroBranch).Should().BeNull();
         VknValidator.Validate(WithLastDigitPlusOne(nineBranch)).Should().Be(VknValidator.VknInvalidMessage);
         VknValidator.Validate(WithLastDigitPlusOne(zeroBranch)).Should().Be(VknValidator.VknInvalidMessage);
+    }
+
+    // İlk dokuz hane sıfır: t = 9, 8, …, 1; x = t·2^(9−i) mod 9 = 9, 5, 5, 6, 7, 1, 6, 8, 2
+    // (ilki "x = 9" dalı); toplam 49, kontrol hanesi (10 − 9) mod 10 = 1, elle hesaplandı.
+    // Toplam ağırlıklara bağlı: TestVkn ile doğrulayıcıya birlikte konan bir ağırlık hatası
+    // kontrol hanesini kaydırır (2^(8−i) ile toplam 47, hane 3), yukarıdaki iki desen ise
+    // bunu göremez.
+    [Fact]
+    public void Kontrol_hanesinin_agirliklari_sifir_vektoruyle_bagli()
+    {
+        var allZero = TestVkn.FromFirstNine(new int[9]);
+
+        allZero.Should().EndWith("1", "kontrol hanesi elle hesaplandı");
+        VknValidator.Validate(allZero).Should().BeNull();
+        VknValidator.Validate(WithLastDigitPlusOne(allZero)).Should().Be(VknValidator.VknInvalidMessage);
     }
 
     [Fact]
@@ -102,25 +121,27 @@ public class VknValidatorTests
         VknValidator.Normalize(null).Should().BeNull();
     }
 
-    // Senkron ucunun bozukluk ölçütü (Görev 4): yalnız biçim; kontrol hanesine bakmaz,
-    // rakam ölçütü Validate'inkiyle aynı (ASCII).
+    // Senkron ucunun bozukluk ölçütü (Görev 4): yalnız biçim; kontrol hanesine bakmaz
+    // (kontrol hanesi tutmayan VKN de TCKN de iyi biçimli), rakam ölçütü Validate'inkiyle
+    // aynı (ASCII).
     public static TheoryData<string?, bool> WellFormedCases => new()
     {
         { null, true },
         { "", true },
-        { TestVkn.NewValid(), true },
-        { TestTckn.NewValid(), true },
-        { TestVkn.WithWrongCheckDigit(), true },
-        { TestPhone.Digits(9), false },
-        { TestPhone.Digits(12), false },
+        { "vkn", true },
+        { "tckn", true },
+        { "vkn-kontrol-hanesi-bozuk", true },
+        { "tckn-kontrol-hanesi-bozuk", true },
+        { "dokuz-hane", false },
+        { "on-iki-hane", false },
         { "12a4567890", false },
-        { FullWidth(TestVkn.NewValid()), false },
+        { "tam-genislik", false },
     };
 
     [Theory]
     [MemberData(nameof(WellFormedCases))]
-    public void IsWellFormed(string? input, bool expected)
-        => VknValidator.IsWellFormed(input).Should().Be(expected);
+    public void IsWellFormed(string? label, bool expected)
+        => VknValidator.IsWellFormed(InputOf(label)).Should().Be(expected);
 
     // İstemci aynası (Görev 3) aynı metinleri taşır; sabitler değişirse ikisi birlikte değişir.
     [Fact]
@@ -135,6 +156,26 @@ public class VknValidatorTests
         VknValidator.SoleLeadingZeroMessage.Should().Be("TC kimlik no 0 ile başlayamaz.");
         VknValidator.SoleInvalidMessage.Should().Be("TC kimlik no geçersiz. Kimliğindeki numarayı kontrol et.");
     }
+
+    /// <summary>
+    /// Teori satırının girdisi. Satırlar üretilen numarayı değil etiketini taşır: xUnit
+    /// satırın değerini testin görünen adına koyar, CI bu adları her koşuda herkese açık
+    /// günlüğe basardı (her seferinde kontrol haneli yeni bir numara) ve ad keşiften keşfe
+    /// değişirdi. Değer burada, gövdede üretilir. Sabit satırlar olduğu gibi geçer;
+    /// bilinmeyen etiket atar (yazım hatası sessizce sabit girdi sayılmasın).
+    /// </summary>
+    private static string? InputOf(string? label) => label switch
+    {
+        "vkn" => TestVkn.NewValid(),
+        "vkn-kontrol-hanesi-bozuk" => TestVkn.WithWrongCheckDigit(),
+        "tckn" => TestTckn.NewValid(),
+        "tckn-kontrol-hanesi-bozuk" => WithLastDigitPlusOne(TestTckn.NewValid()),
+        "tam-genislik" => FullWidth(TestVkn.NewValid()),
+        "dokuz-hane" => TestPhone.Digits(9),
+        "on-iki-hane" => TestPhone.Digits(12),
+        null or "" or "   " or "12345 6789" or "12a" or "12a4567890" => label,
+        _ => throw new ArgumentOutOfRangeException(nameof(label), label, "bilinmeyen satır etiketi"),
+    };
 
     /// <summary>Son hanesi bir artırılmış (mod 10) kopya: kontrol hanesi artık tutmaz,
     /// öteki haneler aynı kalır.</summary>

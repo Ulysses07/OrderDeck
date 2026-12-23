@@ -95,8 +95,10 @@ public sealed partial class CustomerDetailViewModel : ViewModelBase
     /// <summary>Gösterilecek ad: DisplayName varsa o, yoksa tanıtıcıya düşer
     /// (<see cref="CustomerIdentity.NameOf"/>). YouTube'da Username = channelId (kalıcı
     /// kimlik) ama operatöre okunabilir ad (DisplayName, ör. @handle) gösterilir; o da
-    /// boşsa Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman.</summary>
-    public string Display => CustomerIdentity.NameOf(Platform, Username, DisplayName, FullName);
+    /// boşsa Ad Soyad ya da yer tutucu — kanal kimliğinin kendisi hiçbir zaman. Bekleyen yönlendirmeli
+    /// kopyanın emekli yerel adı (göç 055) özgün adıyla basılır (<see cref="CustomerIdentity.UnretiredUsernameOf"/>).</summary>
+    public string Display => CustomerIdentity.NameOf(Platform, CustomerIdentity.UnretiredUsernameOf(Username, _customerId),
+        DisplayName, FullName);
 
     /// <summary>Başlıkta gösterilecek ad: kayıt formundaki gerçek Ad Soyad varsa o,
     /// yoksa platform takma adına (Display) düşer.</summary>

@@ -1957,11 +1957,13 @@ public sealed class CustomerRepository
     ///
     /// <para><b>Bekleyen kopyalar (göç 055, yazım düzeltmesi spec 2026-12-22 §9 son
     /// paragraf):</b> silinen asıl kaydın Id'si verilirse, yerelde ona bekleyen
-    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya: ad/anahtar eşlemesi onu
-    /// bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket metni.
-    /// Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Kopyanın
-    /// yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın adı olabilir
-    /// (spec §11, S5); karar kimliğe değil o satıra uygulanır.</para>
+    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya; ayrıca yerel adı emekliye
+    /// ayrılmış her bekleyen kopya, bütün dal düzeltmesi madde 30: ad/anahtar eşlemesi
+    /// onları bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket
+    /// metni. Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Farklı
+    /// anahtarlı kopyanın yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın
+    /// adı olabilir (spec §11, S5); karar kimliğe değil o satıra uygulanır. YouTube
+    /// tanıtıcı köprüsü (R12-D01) aynı kimlikli emekli kopyayı özgün adıyla okur.</para>
     /// </summary>
     /// <returns>Boşaltılan yerel satır sayısı; satır yoksa 0 — karar yine de yazılmıştır.</returns>
     public int RecordPurge(string platform, string username, long purgedAtUnix)
@@ -2006,17 +2008,29 @@ public sealed class CustomerRepository
         // takılmaz — yani handle'ı ileride alan BAŞKA biri kaydolabilir.
         // '[Silindi]' ve alias == Username elenir: tekrarlanan silme, kararı
         // boşaltma etiketine ya da kendi kimliğine genişletmesin.
+        //
+        // Emekli kopya (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K1):
+        // bekleyen yönlendirmeli kopyanın yerel adı "<ad>#<Id>" olur
+        // (CustomerIdentity.RetiredUsernameOf). Aynı kimlikli kopya (ör. iki
+        // bilgisayarda açılmış aynı kanal; yönlendirmesi asıl kaydın silme
+        // öğesinden önce indi) silinen kimliğin kendisidir: köprüsü özgün adıyla
+        // okunur. Yalnız özgün adı silinen adla aynı olan emekli satır girer;
+        // farklı anahtarlı kopyanın (başka yazım) adı ve köprüsü kararın kapsamı
+        // değildir. YouTube adı (kanal kimliği 24, tanıtıcı en çok 30 karakter)
+        // emeklilikte kırpılmaz: özgün ad birebir geri bulunur.
         if (string.Equals(platform, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             var aliases = conn.Query<string>(
                 @"SELECT DISTINCT LTRIM(TRIM(DisplayName), '@') AS Alias
                   FROM Customer
-                  WHERE Platform = @platform AND Username = @username COLLATE NOCASE
+                  WHERE Platform = @platform
+                    AND (Username = @username COLLATE NOCASE
+                         OR Username = (@username || @retiredSeparator || Id) COLLATE NOCASE)
                     AND DisplayName IS NOT NULL
                     AND TRIM(DisplayName) <> '[Silindi]'
                     AND LENGTH(LTRIM(TRIM(DisplayName), '@')) > 0
                     AND LTRIM(TRIM(DisplayName), '@') <> @username COLLATE NOCASE",
-                new { platform, username }, tx);
+                new { platform, username, retiredSeparator = CustomerIdentity.RetiredSeparator.ToString() }, tx);
 
             foreach (var alias in aliases)
                 newTombstones += UpsertTombstone(conn, tx, platform, alias, purgedAtUnix) ? 1 : 0;
@@ -2055,16 +2069,12 @@ public sealed class CustomerRepository
         }
 
         // Göç 055: bekleyen kopyalar Id kümesiyle. Yukarıda zaten boşalan satır (aynı anahtarlı kopya) yeniden sayılmaz.
-        if (customerId is not null && PendingCopiesOf(conn, tx, customerId) is { Count: > 0 } copies)
+        if (customerId is not null)
         {
-            var copyScrubbed = conn.Execute(
-                "UPDATE Customer SET " + ScrubAssignments + @",
-                      PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
-                  WHERE Id IN @copies AND PurgedAt IS NULL",
-                new { copies, purgedAtUnix }, tx);
+            var (copyScrubbed, copyLabels) = ScrubPendingCopiesOf(conn, tx, customerId, purgedAtUnix);
             newlyScrubbed += copyScrubbed;
             scrubbed += copyScrubbed;
-            labels += ScrubPurgedCopyLabelText(conn, tx, copies);
+            labels += copyLabels;
         }
 
         scope.Commit();
@@ -2138,6 +2148,28 @@ public sealed class CustomerRepository
         var labels = conn.Execute(ScrubPurgedCopyLabelTextSql, new { copies }, tx);
         conn.Execute(ScrubPurgedCopyAttemptTextSql, new { copies }, tx);
         return labels;
+    }
+
+    /// <summary>
+    /// Göç 055: silinen asıl kaydın (<paramref name="canonicalId"/>) bekleyen kopyalarını (<see cref="PendingCopiesOf"/>) silme
+    /// kararının kuralıyla boşaltır: kişisel alanlar (<see cref="ScrubAssignments"/>, <c>PurgedAt</c> ilk tarih korunur) ve ayar
+    /// açıkken etiket metni (<see cref="ScrubPurgedCopyLabelText"/>). Kopyanın yazımına mezar taşı yazılmaz. Çağıranın kilitli
+    /// (<see cref="SyncApplyScope"/>) işleminde: <see cref="RecordPurge(string, string, long, out bool, out int, string)"/> ve
+    /// senkron deposunun, silme kararı daha önce inmiş (yerelde açılmamış) asıl kayda bağladığı kopya (bütün dal düzeltmesi
+    /// madde 31).
+    /// </summary>
+    /// <returns>Bu çağrıyla boşalan satır sayısı (zaten silinmiş kopya sayılmaz) ve metni boşalan etiket sayısı.</returns>
+    internal static (int Rows, int Labels) ScrubPendingCopiesOf(IDbConnection conn, IDbTransaction tx, string canonicalId,
+        long purgedAtUnix)
+    {
+        var copies = PendingCopiesOf(conn, tx, canonicalId);
+        if (copies.Count == 0) return (0, 0);
+        var rows = conn.Execute(
+            "UPDATE Customer SET " + ScrubAssignments + @",
+                  PurgedAt        = COALESCE(PurgedAt, @purgedAtUnix)
+              WHERE Id IN @copies AND PurgedAt IS NULL",
+            new { copies, purgedAtUnix }, tx);
+        return (rows, ScrubPurgedCopyLabelText(conn, tx, copies));
     }
 
     /// <summary>

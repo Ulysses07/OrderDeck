@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
+using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Auth;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Sync;
@@ -122,6 +123,11 @@ public sealed class LicensesWpfCustomersPullController : ControllerBase
     }
 
     /// <param name="Tckn">DÜZ metin — sunucuda şifreli tutulur, burada çözülür.</param>
+    /// <param name="InvoiceTaxNumber">Fatura bloğunun vergi nosu, DÜZ (TCKN gibi
+    /// çözülür). Fatura bloğunun dokuz alanı (şirket adına fatura, spec
+    /// 2026-12-23 §9) <see cref="ChangeSeq"/>'ten önce ve varsayılansız: derleyici
+    /// eşlemeyi ve <see cref="Redirect"/>'i zorlar. Tel adla eşlenir; istemcinin
+    /// kaydında sondadır.</param>
     /// <param name="CreatedByShopper">Shopper uygulamasının açtığı GEÇİCİ kayıt
     /// (kopyada köken): ad/telefon/adres kişinin kendi beyanı. İstemci bunu
     /// yayıncının müşterisi gibi indirmesin diye taşınır — eski <c>since</c>
@@ -151,6 +157,9 @@ public sealed class LicensesWpfCustomersPullController : ControllerBase
         bool SmsConsent, DateTimeOffset? SmsConsentChangedAt,
         bool IsBlacklisted, string? BlacklistReason, DateTimeOffset? BlacklistedAt, DateTimeOffset? BlacklistChangedAt,
         string? Notes, DateTimeOffset? NotesChangedAt,
+        string? InvoiceTitle, string? InvoiceTaxNumber, string? InvoiceTaxOffice,
+        bool? InvoiceEInvoiceDeclared, bool? InvoiceAddressSameAsShipping,
+        string? InvoiceCity, string? InvoiceDistrict, string? InvoiceAddress, DateTimeOffset? InvoiceChangedAt,
         long ChangeSeq,
         bool CreatedByShopper = false)
     {
@@ -170,6 +179,9 @@ public sealed class LicensesWpfCustomersPullController : ControllerBase
             SmsConsent: false, SmsConsentChangedAt: null,
             IsBlacklisted: false, BlacklistReason: null, BlacklistedAt: null, BlacklistChangedAt: null,
             Notes: null, NotesChangedAt: null,
+            InvoiceTitle: null, InvoiceTaxNumber: null, InvoiceTaxOffice: null,
+            InvoiceEInvoiceDeclared: null, InvoiceAddressSameAsShipping: null,
+            InvoiceCity: null, InvoiceDistrict: null, InvoiceAddress: null, InvoiceChangedAt: null,
             ChangeSeq: changeSeq,
             CreatedByShopper: false);
     }
@@ -244,28 +256,61 @@ public sealed class LicensesWpfCustomersPullController : ControllerBase
         // Çözülemeyen değer (anahtar kaybı) null gider. Bilgisayarlar bir birimi
         // yalnız damgası kendilerininkinden YENİYSE yazar; anahtar kaybında
         // mevcut satırların TCKN damgası değişmediği için yerel kopyalar bu
-        // null ile silinmez.
+        // null ile silinmez. Fatura bloğunda bu yetmez (bkz. InvoiceOf).
         var items = rows.Select(p => p.MergedIntoId is { } target
                 ? WpfCustomerChangeItem.Redirect(p.Id, p.Platform, p.Username, target, p.ChangeSeq)
-                : new WpfCustomerChangeItem(
-                p.Id, p.Platform, p.Username, p.MergedIntoId, p.PurgedAt,
-                p.FullName, p.FullNameChangedAt,
-                p.DisplayName, p.DisplayNameChangedAt,
-                p.GroupId, p.GroupIdChangedAt,
-                p.Address, p.City, p.District, p.AddressChangedAt,
-                p.RecipientPaysActive, p.RecipientPaysChangedAt,
-                p.Phone, p.PhoneChangedAt,
-                p.Email, p.EmailChangedAt,
-                _tckn.Unprotect(p.TcknProtected), p.TcknChangedAt,
-                p.WhatsAppConsent, p.WhatsAppConsentChangedAt,
-                p.SmsConsent, p.SmsConsentChangedAt,
-                p.IsBlacklisted, p.BlacklistReason, p.BlacklistedAt, p.BlacklistChangedAt,
-                p.Notes, p.NotesChangedAt,
-                p.ChangeSeq,
-                p.CreatedByShopper))
+                : ItemOf(p))
             .ToList();
 
         var next = items.Count == 0 ? afterSeq : items[^1].ChangeSeq;
         return Ok(new WpfCustomerChangesPage(items, next, cursorReset));
+    }
+
+    /// <summary>Asıl kaydın akış satırı: bütün birimler, TCKN ve fatura vergi
+    /// nosu çözülmüş.</summary>
+    private WpfCustomerChangeItem ItemOf(WpfCustomerProjection p)
+    {
+        var invoice = InvoiceOf(p);
+        return new WpfCustomerChangeItem(
+            p.Id, p.Platform, p.Username, p.MergedIntoId, p.PurgedAt,
+            p.FullName, p.FullNameChangedAt,
+            p.DisplayName, p.DisplayNameChangedAt,
+            p.GroupId, p.GroupIdChangedAt,
+            p.Address, p.City, p.District, p.AddressChangedAt,
+            p.RecipientPaysActive, p.RecipientPaysChangedAt,
+            p.Phone, p.PhoneChangedAt,
+            p.Email, p.EmailChangedAt,
+            _tckn.Unprotect(p.TcknProtected), p.TcknChangedAt,
+            p.WhatsAppConsent, p.WhatsAppConsentChangedAt,
+            p.SmsConsent, p.SmsConsentChangedAt,
+            p.IsBlacklisted, p.BlacklistReason, p.BlacklistedAt, p.BlacklistChangedAt,
+            p.Notes, p.NotesChangedAt,
+            invoice.Title, invoice.TaxNumber, invoice.TaxOffice,
+            invoice.EInvoiceDeclared, invoice.AddressSameAsShipping,
+            invoice.City, invoice.District, invoice.Address, invoice.ChangedAt,
+            p.ChangeSeq,
+            p.CreatedByShopper);
+    }
+
+    /// <summary>Fatura bloğunun akıştaki dokuz alanı.</summary>
+    private readonly record struct InvoiceItem(
+        string? Title, string? TaxNumber, string? TaxOffice, bool? EInvoiceDeclared, bool? AddressSameAsShipping,
+        string? City, string? District, string? Address, DateTimeOffset? ChangedAt);
+
+    /// <summary>
+    /// Fatura bloğu, vergi nosu çözülmüş. Şifreli değer dolu ama çözülemezse
+    /// (anahtar kaybı) blok HİÇ gelmemiş gibi gider: dokuz alan null, damga
+    /// dahil (spec 2026-12-23 §9, Review Focus 5). TCKN'den farkı bilinçli:
+    /// vergi nosuz DAMGALI blok kaldırmadır — damgası eski ya da bloğu olmayan
+    /// bilgisayar onu silme diye uygulardı; damgasız ve vergi nosuz blok hiçbir
+    /// bilgisayarda bir şey yazmaz.
+    /// </summary>
+    private InvoiceItem InvoiceOf(WpfCustomerProjection p)
+    {
+        var taxNumber = _tckn.Unprotect(p.InvoiceTaxNumberProtected);
+        if (taxNumber is null && !string.IsNullOrWhiteSpace(p.InvoiceTaxNumberProtected)) return default;
+        return new InvoiceItem(
+            p.InvoiceTitle, taxNumber, p.InvoiceTaxOffice, p.InvoiceEInvoiceDeclared, p.InvoiceAddressSameAsShipping,
+            p.InvoiceCity, p.InvoiceDistrict, p.InvoiceAddress, p.InvoiceChangedAt);
     }
 }

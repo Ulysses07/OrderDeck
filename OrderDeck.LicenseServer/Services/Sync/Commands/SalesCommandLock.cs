@@ -100,8 +100,9 @@ public static class SalesCommandLock
     /// <summary>
     /// Bir yazımın takma ad anahtarı kilidi (yazım düzeltmesi, spec 2026-12-22 §9 #7, §13): lisans, platform (küçük harf) ve
     /// kimlik anahtarı. Düzeltme T'nin anahtarını <see cref="ExclusiveMode"/>, müşteri ve kargo kilitlerinden sonra alır; form
-    /// alınışı gönderimin her üçlüsünü <see cref="SharedMode"/>, takma ad okumasından commit'e dek tutar. Böylece biri öbürünün
-    /// commit'inden sonra okur: alınış düzeltmenin takma adını, düzeltmenin form taraması alınışın gönderimini görür. Anahtar
+    /// alınışı gönderimin her üçlüsünü <see cref="SharedMode"/>, takma ad okumasından commit'e dek tutar; takma adın Kaldır'ı
+    /// takma adın anahtarını <see cref="ExclusiveMode"/>, tek kilit olarak alır. Böylece biri öbürünün commit'inden sonra okur:
+    /// alınış düzeltmenin takma adını ve Kaldır'ını, düzeltmenin form taraması alınışın gönderimini görür. Anahtar
     /// eşleşmenin kendi değeridir (ordinal, ham): ad ikili karşılaştırılır, eşleşen iki yazım aynı kilidi ister. Platform
     /// kırpılıp küçük harfe çevrilir: form taraması platformu harf duyarsız tanır.
     /// </summary>

@@ -6,6 +6,7 @@ using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
@@ -206,6 +207,57 @@ public sealed class UsernameFixRaceRelationalTests : IAsyncLifetime
         var traces = await TracesAsync(wrong);
         traces.Aliases.Select(a => a.Id).Should().Equal(new[] { arrived!.Id }, "anahtarda yalnız araya giren takma ad");
         (traces.Records.Count, traces.Audits).Should().Be((0, 0), "kalıcı kayıt ve denetim yazılmaz");
+    }
+
+    /// <summary>
+    /// Bakiye satırı açma yarışı (spec §10, plan Görev 7 adım 7): R'nin bakiye satırı yokken birleştirme T'nin bakiyesi için R'ye
+    /// izleyicide yeni satır açar. Kilit almayan bir yazıcı (panelin Bakiye Ekle'si gibi) R'nin ilk satırını aynı anda açar:
+    /// eklemesi kanca K1'de, R'yi yazan ilk kayıttan önce ayrı bir bağlamın açık işleminde gider (RCSI'da taşımanın okuması
+    /// commit olmamış satırı görmez), commit'i K2'de, ikinci kayıttan hemen önce. İkinci kayıt tekil (LicenseId, WpfCustomerId)
+    /// indeksine çarpar: 500 değil 409 <c>stale</c>; işlem geri alınır: R, T ve T'nin bakiyesi ilk hâlinde, arada açılan satır
+    /// kalır, iz yok. Yeniden denemek güvenlidir: aynı istek 200 alır, bakiyeler bir kez toplanır.
+    /// </summary>
+    [Fact]
+    public async Task Arada_acilan_bakiye_satiri_stale_ve_yazim_yok()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        await kit.BalanceAsync(wrong, 40m);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+        await using var writer = new LicenseDbContext(new DbContextOptionsBuilder<LicenseDbContext>().UseSqlServer(_cs).Options);
+        await using var pending = await writer.Database.BeginTransactionAsync();
+        var (firstWritesRealOnly, secondAddsRealBalance) = (false, false);
+        _factory.Hook.Once(async first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            writer.CustomerBalances.Add(new CustomerBalance
+            {
+                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, WpfCustomerId = real.Id, Balance = 15m,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            await writer.SaveChangesAsync();
+            _factory.Hook.Once(async second =>
+            {
+                secondAddsRealBalance = second.ChangeTracker.Entries<CustomerBalance>()
+                    .Any(e => e.State == EntityState.Added && e.Entity.WpfCustomerId == real.Id);
+                await pending.CommitAsync();
+            });
+        });
+
+        await ExpectConflictAsync(await kit.PostFixAsync(wrong.Id, body), "stale");
+
+        (firstWritesRealOnly, secondAddsRealBalance).Should().Be((true, true),
+            "yazıcının eklemesi R'yi yazan ilk kayıttan önce gitti, commit'i R'ye satır açan ikinci kayıttan hemen önce");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        (await BalancesAsync(wrong, real)).Should().Be((40m, 15m), "T'nin bakiyesi taşınmaz; yazıcının satırı kalır");
+        await NoTracesAsync(wrong);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+        (await BalancesAsync(wrong, real)).Should().Be((0m, 55m), "yeniden denemek güvenlidir: bakiye bir kez toplanır");
     }
 
     // ── Senkron itişi ─────────────────────────────────────────────────────────

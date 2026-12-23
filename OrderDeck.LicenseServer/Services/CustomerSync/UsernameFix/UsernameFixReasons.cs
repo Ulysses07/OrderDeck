@@ -51,7 +51,8 @@ public static class UsernameFixReasons
     /// <summary>409: T zaten başka bir kaydın kopyası; gövdede <c>canonicalId</c> T'nin güncel asıl kaydıdır.</summary>
     public const string AlreadyMergedElsewhere = "already-merged-elsewhere";
 
-    /// <summary>409: müşteri ya da kargo kilidi zaman aşımına uğradı; yeniden denemek güvenlidir.</summary>
+    /// <summary>409: müşteri, kargo ya da yazımın anahtar kilidi zaman aşımına uğradı (Kaldır'da yalnız anahtar kilidi);
+    /// yeniden denemek güvenlidir.</summary>
     public const string Busy = "busy";
 
     /// <summary>409: önizlemeden sonra bilgi değişti (sürüm belirteci, üye kümesi ya da jeton çakışması).</summary>

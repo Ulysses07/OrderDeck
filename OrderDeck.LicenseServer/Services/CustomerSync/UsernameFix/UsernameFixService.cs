@@ -32,7 +32,8 @@ public sealed record UsernameFixRequest(
 /// takma adsız R'ye kopya olmuşsa boş.</param>
 public sealed record UsernameFixResult(Guid RequestId, string CanonicalId, Guid? AliasId);
 
-/// <summary>Düzeltmeyi yapan (spec §13 denetim): kiracı, onun e-postası, eleman (sahipte boş) ve istemci adresi.</summary>
+/// <summary>Düzeltmeyi yapan (spec §13 denetim): kiracı, işlemi yapanın e-postası (jetonun talebi: sahipte kiracının,
+/// elemanda elemanın; denetim sütununun boyuna kırpılmış), eleman (sahipte boş) ve istemci adresi.</summary>
 public sealed record UsernameFixActor(Guid CustomerId, string Email, Guid? OperatorId, string? Ip);
 
 /// <summary>
@@ -43,6 +44,20 @@ public sealed record UsernameFixActor(Guid CustomerId, string Email, Guid? Opera
 /// </summary>
 public sealed record UsernameFixOutcome(
     UsernameFixResult? Result, string? Error, IReadOnlyList<string>? Reasons = null, Guid? CanonicalId = null);
+
+/// <summary>Takma adın Kaldır'ının sonucu (<see cref="UsernameFixService.RemoveAliasAsync"/>; spec §16-4).</summary>
+public enum UsernameAliasRemoval
+{
+    /// <summary>Kaldırıldı ya da zaten kaldırılmıştı: 204.</summary>
+    Removed,
+
+    /// <summary>Hesap ya da takma ad bulunamadı, takma ad başka lisansta ya da rotadaki kişinin değil: kodsuz 404.</summary>
+    NotFound,
+
+    /// <summary>Yazımın anahtar kilidi süresinde alınamadı (aynı anahtarda bir düzeltme ya da form alınışı sürüyor): 409
+    /// <c>busy</c>. Hiçbir şey yazılmadı; yeniden denemek güvenlidir.</summary>
+    Busy,
+}
 
 /// <summary>
 /// Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §9, §10, §13): T, operatörün seçtiği R'nin kopyası olur. Tek işlemde,
@@ -73,21 +88,25 @@ public sealed record UsernameFixOutcome(
 ///   kesilir; R'yi kanıtlayan bekleyen bağ R'ye bağlanır. Sonra takma ad, kalıcı kayıt ve gönderim listesi izleyiciye eklenir
 ///   (<see cref="AddFixRecordAsync"/>). İkinci kayıt denetim satırının kendi kaydıdır
 ///   (<see cref="IAuditService.LogCustomerEventAsync"/>; servis ayrıca kaydetmez): T'yi, taşınanları, takma adı, kaydı,
-///   listeyi ve denetim satırını birlikte yazar; T'nin ChangeSeq'i R'ninkinden büyük olur. Kayıttan sonra, aynı işlemde,
-///   kesilen bağların küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit
-///   olmuş dekontu da boşaltır. Commit. Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
+///   listeyi ve denetim satırını birlikte yazar; T'nin ChangeSeq'i R'ninkinden büyük olur. Denetim servisi kaydetmediyse
+///   (izleyicide değişiklik kaldıysa) <see cref="InvalidOperationException"/>: işlem geri alınır, yarım yazım olmaz (500).
+///   Kayıttan sonra, aynı işlemde, kesilen bağların küme UPDATE'i
+///   (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit olmuş dekontu da boşaltır. Commit.
+///   Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
 ///   (<see cref="ShopperCustomerResolver.TryRederivePaymentsAsync"/>; yazım koşulludur, düşerse yanıt değişmez).</item>
 ///   <item>3–6'nın yazımı commit'ten önce düşerse 409. Jeton çakışması (<see cref="DbUpdateConcurrencyException"/>) <c>stale</c>:
 ///   T'nin siparişine (<c>SyncVersion</c>) ya da kargo dosyasına (<c>Version</c>) aynı anda yazan, kilit almayan
 ///   <c>orders/sync</c>, <c>shipments/sync</c> ya da satış komutu; satırların kendi jetonları da. Kilitlenme kurbanı (1205,
 ///   <see cref="PersonBalance.IsDeadlock"/>; kesilen bağların küme UPDATE'i dekont gönderimiyle kilitlenebilir) <c>stale</c>.
+///   Bakiye satırı açma yarışı (<see cref="PersonBalance.IsDuplicateBalanceRow"/>: R'nin bakiye satırı yokken birleştirme onu
+///   izleyicide açar; kilit almayan bir yazıcı, panelin Bakiye Ekle'si gibi, arada açmışsa tekil indeks) <c>stale</c>.
 ///   Takma ad indeksinin ihlali (<see cref="CustomerUsernameAliasIndex.IsViolation(DbUpdateException)"/>: ön koşulun okumasından
-///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Üçünde de işlem geri alınır ve
+///   sonra aynı anahtara yazılmış etkin takma ad) <c>not-eligible</c> + <c>alias-exists</c>. Hepsinde işlem geri alınır ve
 ///   hiçbir şey yazılmaz (R'nin ilk kaydı da); yeniden denemek güvenlidir. Kişi kapsamlı satış komutları 2. adımın kargo
 ///   kilidinde bekler, bu yarışa girmez.</item>
 ///   <item>Commit'ten sonra geç yazım süpürmesi (<see cref="UsernameFixSweepJob"/>, spec §10): kilit almayan bir yazıcının
 ///   (panelin Bakiye Ekle'si gibi) T'yi commit'ten önce çözüp taşımanın okumasından sonra yazdığı kayıt kopyada kalmasın diye
-///   bir kez hemen, bir kez de <see cref="UsernameFixSweepJob.Delay"/> sonrasına zamanlanmış (Hangfire). Düzeltme commit
+///   önce <see cref="UsernameFixSweepJob.Delay"/> sonrasına zamanlanmış (Hangfire), sonra bir kez hemen. Düzeltme commit
 ///   edilmiştir: ikisinin hatası günlüğe yazılır, yanıt 200 kalır (<see cref="SweepAsync"/>).</item>
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
@@ -96,7 +115,7 @@ public sealed record UsernameFixOutcome(
 /// denetimde yalnız Id ve sayı.
 ///
 /// <para>Takma adın "Kaldır"ı da buradadır (<see cref="RemoveAliasAsync"/>): denetleyici yalnız çağırır, takma ad tablosunu
-/// yalnız bu klasör okur.</para>
+/// yalnız bu klasör okur. Kaldır da yazımın anahtar kilidini özel kipte alır: düzeltmeyle ve form alınışıyla serileşir.</para>
 /// </summary>
 public sealed class UsernameFixService(
     LicenseDbContext db,
@@ -114,8 +133,8 @@ public sealed class UsernameFixService(
     ILogger<UsernameFixService> logger)
 {
     /// <summary>Müşteri kilitlerinin bütün küme için bekleme süresi (spec §10 adım 1, §20): kısa, dolarsa 409 <c>busy</c> ve
-    /// yeniden denemek güvenlidir. Takma ad anahtarı kilidi de bunu kullanır (alınışın işlemi kısadır); kargo kilidi kendi
-    /// sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır.</summary>
+    /// yeniden denemek güvenlidir. Takma ad anahtarı kilidi de bunu kullanır, düzeltmede ve Kaldır'da (alınışın işlemi
+    /// kısadır); kargo kilidi kendi sınırını (<see cref="SalesCommandLock.DefaultTimeout"/>) kullanır.</summary>
     public static readonly TimeSpan CustomerLockTimeout = TimeSpan.FromSeconds(2);
 
     private static readonly UsernameFixChoices NoChoices = new(null, null, null, null);
@@ -204,10 +223,16 @@ public sealed class UsernameFixService(
             //    sonra kesilen bağların küme UPDATE'i; commit. Bağlanan Shopper'ların dekontları commit'ten sonra.
             var aliasKey = WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username);
             linked = await links.ReproveAsync(held.LicenseId, wrongId, held.Real, aliasKey, ct);
-            fix = await AddFixRecordAsync(actor, held, aliasKey, counts, wrongPhone, realPhone, now, ct);
+            fix = await AddFixRecordAsync(actor, held, aliasKey, counts, wrongPhone, realPhone, ct);
             await audit.LogCustomerEventAsync(
                 actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameFix, AuditTargets.Customer,
                 actor.CustomerId.ToString(), AuditDetails(actor, held, counts, fix.Listed), actor.Ip, ct);
+            // İkinci kaydı denetim satırının kaydı yapar (IAuditService: çağıranın işleminde kaydeder, istisnayı yutmaz).
+            // Kaydetmediyse T'nin yönlendirmesi ve izler izleyicide kalmıştır, commit yalnız R'nin ilk kaydını yazardı:
+            // istisna işlemi geri alır.
+            if (db.ChangeTracker.HasChanges())
+                throw new InvalidOperationException(
+                    "Yazım düzeltmesinin ikinci kaydı yapılmadı: denetim servisi kaydetmedi; işlem geri alınır.");
             await merger.ClearUnboundPaymentsAsync(linked.UnboundLinks, ct);
             if (transaction is not null) await transaction.CommitAsync(ct);
         }
@@ -221,6 +246,11 @@ public sealed class UsernameFixService(
         {
             return WriteRejected(subject.LicenseId, wrongId, realId, "aynı anahtara arada yazılmış etkin takma ada çarptı",
                 new UsernameFixOutcome(null, UsernameFixReasons.NotEligible, [UsernameFixReasons.AliasExists]));
+        }
+        catch (DbUpdateException ex) when (PersonBalance.IsDuplicateBalanceRow(ex))
+        {
+            return WriteRejected(subject.LicenseId, wrongId, realId, "R'nin arada açılan bakiye satırına çarptı",
+                Failed(UsernameFixReasons.Stale));
         }
         catch (Exception ex) when (PersonBalance.IsDeadlock(ex))
         {
@@ -236,8 +266,8 @@ public sealed class UsernameFixService(
             held.LicenseId, wrongId, realId, fix.Alias.Id, counts.Orders, counts.Shipments, counts.Links, counts.Balances,
             linked.UnboundLinks.Count, linked.BoundShopperIds.Count, fix.Listed, fix.Conflicting);
 
-        // 8. Geç yazımlar: commit'ten sonra bir süpürme hemen, bir tane de zamanlanmış; hataları yanıtı değiştirmez.
-        await SweepAsync(held.LicenseId, wrongId, ct);
+        // 8. Geç yazımlar: commit'ten sonra önce zamanlanmış süpürme, sonra hemen bir tane; hataları yanıtı değiştirmez.
+        await SweepAsync(held.LicenseId, wrongId);
         return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), fix.Alias.Id));
     }
 
@@ -251,81 +281,120 @@ public sealed class UsernameFixService(
     ///   <item>Rotadaki hesap kiracının bir projeksiyonudur ve kartın herhangi bir hesabı olabilir (kopya ya da grup üyesi):
     ///   asıl kaydına çözülür, kişisi kartınki gibi okunur (<see cref="PersonScopeReader.ReadAsync"/>).</item>
     ///   <item>Takma ad aynı lisanstadır ve güncel hedefi (kopya zinciriyle çözülmüş asıl kayıt; kartın gösterdiği hesap) o
-    ///   kişinin bir üyesidir; değilse false: başka kişinin ve başka kiracının takma adı kaldırılamaz.</item>
-    ///   <item>Takma ad izlenerek yüklenir (okuyucu izlemez). Zaten kaldırılmışsa hiçbir şey yazılmaz: yine true, ikinci
-    ///   denetim satırı yok. Değilse an ve kaldıran eleman (sahipte boş) yazılır; denetim satırının kaydı
-    ///   (<see cref="IAuditService.LogCustomerEventAsync"/>) ikisini aynı kayıtta yazar. Denetimin hedefi kiracı hesabıdır,
-    ///   ayrıntısı yalnız Id: takma ad, kaynağı (T), güncel hedefi ve eleman.</item>
+    ///   kişinin bir üyesidir; değilse <see cref="UsernameAliasRemoval.NotFound"/>: başka kişinin ve başka kiracının takma adı
+    ///   kaldırılamaz. Zaten kaldırılmışsa hiçbir şey yazılmaz, kilit de alınmaz.</item>
+    ///   <item><b>Serileşme.</b> İşlem açılır (InMemory'de işlem ve kilit yok), takma adın yazımının anahtar kilidi
+    ///   (<see cref="SalesCommandLock.UsernameKeyResource"/>) özel kipte alınır (<see cref="CustomerLockTimeout"/>; tek kilit,
+    ///   başka kilit istemez). Düzeltme aynı kaynağı özel, form alınışı paylaşımlı kipte tutar: takma adı okumuş bir alınış
+    ///   commit edene dek Kaldır bekler, Kaldır'dan sonra gelen alınış takma adı kaldırılmış okur (spec §9 #7). Zaman aşımı
+    ///   <see cref="UsernameAliasRemoval.Busy"/> (409 <c>busy</c>), hiçbir şey yazılmaz.</item>
+    ///   <item>Takma ad kilit altında taze ve izlenerek okunur (ilk okuma izlemez): eşzamanlı ikinci Kaldır birincinin
+    ///   commit'inden sonra okur, kaldırılmış bulur ve yine <see cref="UsernameAliasRemoval.Removed"/> döner; ikinci denetim
+    ///   satırı yok, an ezilmez. Değilse an ve kaldıran eleman (sahipte boş) yazılır; denetim satırının kaydı
+    ///   (<see cref="IAuditService.LogCustomerEventAsync"/>) ikisini aynı kayıtta yazar, sonra commit. Denetimin hedefi kiracı
+    ///   hesabıdır, ayrıntısı yalnız Id: takma ad, kaynağı (T), güncel hedefi ve eleman.</item>
     /// </list>
     /// </summary>
     /// <param name="actor">Kaldıran; okumalar onun kiracısıyla süzülür.</param>
-    /// <param name="customerId">Rotadaki hesap; GUID değilse false.</param>
+    /// <param name="customerId">Rotadaki hesap; GUID değilse <see cref="UsernameAliasRemoval.NotFound"/>.</param>
     /// <param name="aliasId">Takma ad.</param>
     /// <param name="ct">İptal.</param>
-    /// <returns>Kaldırıldı ya da zaten kaldırılmıştı: true (204). Hesap ya da takma ad bulunamadı, takma ad rotadaki kişinin
-    /// değil: false (404).</returns>
-    public async Task<bool> RemoveAliasAsync(
+    /// <returns>Kaldırıldı ya da zaten kaldırılmıştı: <see cref="UsernameAliasRemoval.Removed"/> (204). Hesap ya da takma ad
+    /// bulunamadı, takma ad rotadaki kişinin değil: <see cref="UsernameAliasRemoval.NotFound"/> (404). Anahtar kilidi
+    /// süresinde alınamadı: <see cref="UsernameAliasRemoval.Busy"/> (409 <c>busy</c>).</returns>
+    public async Task<UsernameAliasRemoval> RemoveAliasAsync(
         UsernameFixActor actor, string customerId, Guid aliasId, CancellationToken ct)
     {
-        if (!Guid.TryParse(customerId, out var requestedId)) return false;
-        if (await customerIds.LocateForTenantAsync(actor.CustomerId, requestedId, ct) is not { } located) return false;
+        if (!Guid.TryParse(customerId, out var requestedId)) return UsernameAliasRemoval.NotFound;
+        if (await customerIds.LocateForTenantAsync(actor.CustomerId, requestedId, ct) is not { } located)
+            return UsernameAliasRemoval.NotFound;
 
-        var alias = await db.CustomerUsernameAliases
+        var alias = await db.CustomerUsernameAliases.AsNoTracking()
             .SingleOrDefaultAsync(a => a.Id == aliasId && a.LicenseId == located.LicenseId, ct);
-        if (alias is null) return false;
+        if (alias is null) return UsernameAliasRemoval.NotFound;
         var target = await customerIds.CanonicalOfAsync(located.LicenseId, alias.TargetCustomerId, ct);
         var person = await persons.ReadAsync(located.LicenseId, N(located.CanonicalId), ct);
-        if (person.Members.All(m => m.Id != target)) return false;
-        if (alias.RemovedAt is not null) return true;
+        if (person.Members.All(m => m.Id != target)) return UsernameAliasRemoval.NotFound;
+        if (alias.RemovedAt is not null) return UsernameAliasRemoval.Removed;
 
-        alias.RemovedAt = DateTimeOffset.UtcNow;
-        alias.RemovedByOperatorId = actor.OperatorId;
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+        try
+        {
+            await SalesCommandLock.AcquireAsync(db,
+                SalesCommandLock.UsernameKeyResource(alias.LicenseId, alias.Platform, alias.IdentityKey),
+                CustomerLockTimeout, ct, SalesCommandLock.ExclusiveMode);
+        }
+        catch (SalesCommandRejection)
+        {
+            logger.LogInformation(
+                "Takma adın Kaldır'ı yazımın anahtar kilidini süresinde alamadı (lisans {LicenseId}, takma ad {AliasId}); 409 busy",
+                located.LicenseId, alias.Id);
+            return UsernameAliasRemoval.Busy;
+        }
+
+        var held = await db.CustomerUsernameAliases.SingleAsync(a => a.Id == alias.Id, ct);
+        if (held.RemovedAt is not null) return UsernameAliasRemoval.Removed;
+
+        held.RemovedAt = DateTimeOffset.UtcNow;
+        held.RemovedByOperatorId = actor.OperatorId;
         await audit.LogCustomerEventAsync(
             actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameAliasRemoved, AuditTargets.Customer,
             actor.CustomerId.ToString(),
-            new { aliasId = alias.Id, sourceId = alias.SourceCustomerId, targetId = target, operatorId = actor.OperatorId },
+            new { aliasId = held.Id, sourceId = held.SourceCustomerId, targetId = target, operatorId = actor.OperatorId },
             actor.Ip, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         logger.LogInformation(
             "Yazım düzeltmesinin takma adı kaldırıldı (lisans {LicenseId}, takma ad {AliasId}, T {SourceId} → {TargetId})",
-            located.LicenseId, alias.Id, alias.SourceCustomerId, target);
-        return true;
+            located.LicenseId, held.Id, held.SourceCustomerId, target);
+        return UsernameAliasRemoval.Removed;
     }
 
     /// <summary>
-    /// Geç yazım süpürmesi (spec §10 "Geç yazım süpürmesi", plan Görev 8): commit'ten sonra bir kez hemen
-    /// (<see cref="UsernameFixSweepJob.RunAsync"/>, isteğin bağlamında; izleyiciyi kendisi temizler), bir kez de
-    /// <see cref="UsernameFixSweepJob.Delay"/> sonrasına Hangfire'a zamanlanmış. Düzeltme commit edilmiştir, geri alınmaz: ikisinin
-    /// de hatası yutulur ve günlüğe yazılır (<c>ShippingStepTrigger</c> deseni); hemen süpürme düşerse zamanlanmış olan yine
-    /// zamanlanır. Günlük yalnız Id, hatanın türü ve SQL numarasını yazar: istisnanın iletisi değer taşıyabilir. Tür ve numara
-    /// Hangfire istemcisinin sarmalayıcısından (<see cref="BackgroundJobClientException"/>) değil, sarılan nedenden okunur.
+    /// Geç yazım süpürmesi (spec §10 "Geç yazım süpürmesi", plan Görev 8): commit'ten sonra önce
+    /// <see cref="UsernameFixSweepJob.Delay"/> sonrasına Hangfire'a zamanlanır, sonra bir kez hemen koşar
+    /// (<see cref="UsernameFixSweepJob.RunAsync"/>, isteğin bağlamında; izleyiciyi kendisi temizler). Sıra kalıcı yedeği öne
+    /// alır: hemen süpürme satır kilitlerinde beklerken süreç ölse de (deploy, bellek) iş kuyruktadır. Hemen süpürme isteğin
+    /// iptal jetonunu almaz (<see cref="CancellationToken.None"/>): düzeltme commit edilmiştir ve iş kısadır, istemcinin kopması
+    /// onu kesmez. Düzeltme geri alınmaz: ikisinin de hatası yutulur ve günlüğe yazılır (<c>ShippingStepTrigger</c> deseni);
+    /// zamanlama düşse de hemen süpürme koşar. Hemen süpürmenin iptali (<see cref="OperationCanceledException"/>) uyarı değil,
+    /// ayrı ve düşük seviyeli (Information) bir satırdır: zamanlanmış iş taşımayı tekrarlar. Günlük yalnız Id, hatanın türü, SQL
+    /// numarasını ve işin kuyrukta olup olmadığını yazar: istisnanın iletisi değer taşıyabilir. Tür ve numara Hangfire
+    /// istemcisinin sarmalayıcısından (<see cref="BackgroundJobClientException"/>) değil, sarılan nedenden okunur.
     /// </summary>
     /// <param name="licenseId">T'nin lisansı.</param>
     /// <param name="wrongId">Düzeltilen satır (T).</param>
-    /// <param name="ct">İptal; yalnız hemen süpürmeye geçer, zamanlanmış iş Hangfire'ın jetonuyla koşar.</param>
-    private async Task SweepAsync(Guid licenseId, Guid wrongId, CancellationToken ct)
+    private async Task SweepAsync(Guid licenseId, Guid wrongId)
     {
-        try
-        {
-            await sweep.RunAsync(licenseId, wrongId, ct);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                "Yazım düzeltmesinin hemen süpürmesi düştü (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı, zamanlanmış süpürme yeniden dener",
-                licenseId, wrongId, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex));
-        }
-
+        var scheduled = false;
         try
         {
             jobs.Schedule<UsernameFixSweepJob>(
                 j => j.RunAsync(licenseId, wrongId, CancellationToken.None), UsernameFixSweepJob.Delay);
+            scheduled = true;
         }
         catch (Exception ex)
         {
             var cause = ex is BackgroundJobClientException { InnerException: { } inner } ? inner : ex;
             logger.LogWarning(
-                "Yazım düzeltmesinin zamanlanmış süpürmesi kuyruğa alınamadı (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı",
+                "Yazım düzeltmesinin zamanlanmış süpürmesi kuyruğa alınamadı (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı, hemen süpürme yine koşar",
                 licenseId, wrongId, cause.GetType().Name, BankPaymentDecisionService.SqlNumberOf(cause));
+        }
+
+        try
+        {
+            await sweep.RunAsync(licenseId, wrongId, CancellationToken.None);
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogInformation(
+                "Yazım düzeltmesinin hemen süpürmesi iptal edildi (lisans {LicenseId}, T {WrongId}); düzeltme kalıcı, zamanlanmış süpürme kuyrukta: {Scheduled}",
+                licenseId, wrongId, scheduled);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                "Yazım düzeltmesinin hemen süpürmesi düştü (lisans {LicenseId}, T {WrongId}; {Error}, sql={SqlNumber}); düzeltme kalıcı, zamanlanmış süpürme kuyrukta: {Scheduled}",
+                licenseId, wrongId, ex.GetType().Name, BankPaymentDecisionService.SqlNumberOf(ex), scheduled);
         }
     }
 
@@ -344,7 +413,10 @@ public sealed class UsernameFixService(
     ///   alınış anı ve gönderim Id'si (S5 kural 3). Tarama T'nin yazımının anahtar kilidi altındadır: eşzamanlı alınan form ya
     ///   burada görünür ya da alınış bu takma adı commit'ten sonra görür (<see cref="UsernameFixForms.OnSubmissionAsync"/>).</item>
     /// </list>
-    /// Takma ad ve kayıt aynı anı (<paramref name="now"/>) taşır.
+    /// Takma ad ve kayıt aynı anı taşır: gönderim taramasından sonra, ikinci kayıttan hemen önce alınan taze an. KVKK 3b
+    /// silmesi kaydın anını "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>ShopperPurgeService</c>); düzeltmenin başındaki
+    /// an alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında kalırdı. Sınırı geç almak
+    /// güvenli yöndür: commit'ten önce o anahtarda başka asıl kayıt doğamaz.
     /// </summary>
     /// <param name="actor">İşlemi yapan.</param>
     /// <param name="s">Kilit altında okunan özne.</param>
@@ -352,16 +424,16 @@ public sealed class UsernameFixService(
     /// <param name="counts">Birleştirmenin taşıdığı referansların sayıları.</param>
     /// <param name="wrongPhone">T'nin düzeltmeden önceki telefonu (birleştirme onu boşaltır).</param>
     /// <param name="realPhone">R'nin düzeltmeden önceki telefonu (alan yazımı onu T'ninkiyle doldurabilir).</param>
-    /// <param name="now">Düzeltmenin anı.</param>
     /// <param name="ct">İptal.</param>
     /// <returns>Takma ad; listeye giren ve farklı telefonlu gönderim sayıları.</returns>
     private async Task<(CustomerUsernameAlias Alias, int Listed, int Conflicting)> AddFixRecordAsync(
         UsernameFixActor actor, UsernameFixSubject s, string aliasKey, CustomerIdentityMerger.RepointCounts counts,
-        string? wrongPhone, string? realPhone, DateTimeOffset now, CancellationToken ct)
+        string? wrongPhone, string? realPhone, CancellationToken ct)
     {
         var matches = await forms.MatchingAsync(s.LicenseId, s.Wrong.Platform, aliasKey, ct);
         var (listed, conflicting) = UsernameFixForms.Classify(matches, wrongPhone, realPhone);
         var latestConflict = conflicting.MaxBy(m => m.SubmittedAt);
+        var at = DateTimeOffset.UtcNow;
 
         var alias = new CustomerUsernameAlias
         {
@@ -371,7 +443,7 @@ public sealed class UsernameFixService(
             Username = s.Wrong.Username,
             SourceCustomerId = s.Wrong.Id,
             TargetCustomerId = s.Real.Id,
-            CreatedAt = now,
+            CreatedAt = at,
             CreatedByCustomerId = actor.CustomerId,
             CreatedByOperatorId = actor.OperatorId,
             ConflictSeenAt = latestConflict?.SubmittedAt,
@@ -385,7 +457,7 @@ public sealed class UsernameFixService(
             RealCustomerId = s.Real.Id,
             ActorCustomerId = actor.CustomerId,
             ActorOperatorId = actor.OperatorId,
-            At = now,
+            At = at,
             Orders = counts.Orders,
             Shipments = counts.Shipments,
             Links = counts.Links,

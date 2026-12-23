@@ -4907,6 +4907,39 @@ namespace OrderDeck.LicenseServer.Data.Migrations
                         .HasColumnType("nvarchar(128)")
                         .UseCollation("Latin1_General_100_BIN2");
 
+                    b.Property<string>("InvoiceAddress")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<bool?>("InvoiceAddressSameAsShipping")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTimeOffset?>("InvoiceChangedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("InvoiceCity")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("InvoiceDistrict")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<bool?>("InvoiceEInvoiceDeclared")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("InvoiceTaxNumberProtected")
+                        .HasMaxLength(512)
+                        .HasColumnType("nvarchar(512)");
+
+                    b.Property<string>("InvoiceTaxOffice")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<string>("InvoiceTitle")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
                     b.Property<bool>("IsBlacklisted")
                         .HasColumnType("bit");
 

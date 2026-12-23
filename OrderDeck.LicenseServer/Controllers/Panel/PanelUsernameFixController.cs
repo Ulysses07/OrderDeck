@@ -115,7 +115,8 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// zaten yapılmış düzeltme ilk sonucu alır. Hatalar: 404 (anahtar kapalı, T ya da R GUID değil, bilinmiyor ya da başka
     /// kiracının); 400 <c>invalid-request</c> (<c>requestId</c> boş, sürüm belirteci bozuk, çakışan birimin seçimi eksik ya da
     /// geçersiz); 409 <c>busy</c> (müşteri ya da kargo kilidi zaman aşımı), <c>stale</c> (önizlemeden sonra değişen satır ya
-    /// da üye kümesi; sipariş ya da kargo dosyası jetonunun çakışması, kilitlenme kurbanı), <c>not-eligible</c>
+    /// da üye kümesi; sipariş ya da kargo dosyası jetonunun çakışması, R'nin arada açılan bakiye satırı, kilitlenme kurbanı),
+    /// <c>not-eligible</c>
     /// (+ <see cref="ReasonsExtension"/>; takma ad indeksinin ihlali <c>alias-exists</c>), <c>different-license</c>,
     /// <c>already-merged-elsewhere</c> (+ <see cref="CanonicalIdExtension"/>). 409'larda hiçbir şey yazılmaz.
     /// </summary>
@@ -151,7 +152,9 @@ public sealed class PanelUsernameFixController : ControllerBase
     /// sonra eski yazımla gelen yeni kaynaklar (form, senkron itişi, Shopper) hedefe bağlanmaz; yapılmış birleştirme, düzeltme
     /// kaydının gönderim listesindeki formlar ve kimlik kuralı kalır. 204; zaten kaldırılmışsa yine 204 (ikinci denetim satırı
     /// yok). Kapatma anahtarından bağımsızdır. 404 kodsuzdur: Id'lerden biri GUID değil, rotadaki hesap kiracının değil,
-    /// takma ad yok, başka lisansta ya da güncel hedefi rotadaki kişinin üyesi değil.
+    /// takma ad yok, başka lisansta ya da güncel hedefi rotadaki kişinin üyesi değil. 409 <c>busy</c>: yazımın anahtar kilidi
+    /// süresinde alınamadı (aynı yazımda bir düzeltme ya da form alınışı sürüyor); hiçbir şey yazılmaz, yeniden denemek
+    /// güvenlidir.
     /// </summary>
     /// <param name="customerId">Kartın hesabı: kartı açan herhangi bir hesap (asıl kayıt, kopya ya da grup üyesi).</param>
     /// <param name="aliasId">Kart alanındaki takma adın Id'si.</param>
@@ -163,14 +166,36 @@ public sealed class PanelUsernameFixController : ControllerBase
         Response.Headers[HeaderNames.CacheControl] = "no-store";
 
         if (!Guid.TryParse(aliasId, out var alias)) return NotFound();
-        return await _fixes.RemoveAliasAsync(Actor(), customerId, alias, ct) ? NoContent() : NotFound();
+        return await _fixes.RemoveAliasAsync(Actor(), customerId, alias, ct) switch
+        {
+            UsernameAliasRemoval.Removed => NoContent(),
+            UsernameAliasRemoval.Busy =>
+                Problem(title: UsernameFixReasons.Busy, statusCode: StatusCodes.Status409Conflict),
+            _ => NotFound(),
+        };
     }
 
-    /// <summary>İşlemi yapan (denetim): kiracı, onun e-postası (yoksa <c>(unknown)</c>), eleman (sahipte boş) ve istemci
-    /// adresi.</summary>
+    /// <summary>Denetim satırının e-posta sütununun boyu (<c>AuditLogEntry.AdminUsername</c>, nvarchar(64)); e-posta 256
+    /// karaktere dek olabilir.</summary>
+    private const int AuditEmailMaxLength = 64;
+
+    /// <summary>İşlemi yapan (denetim): kiracı, işlemi yapanın e-postası (<see cref="AuditEmail"/>), eleman (sahipte boş) ve
+    /// istemci adresi.</summary>
     private UsernameFixActor Actor() => new(
-        User.GetTenantCustomerId(), User.FindFirst("email")?.Value ?? "(unknown)", User.GetOperatorId(),
-        HttpContext.Connection.RemoteIpAddress?.ToString());
+        User.GetTenantCustomerId(), AuditEmail(), User.GetOperatorId(), HttpContext.Connection.RemoteIpAddress?.ToString());
+
+    /// <summary>
+    /// Jetonun e-posta talebi: sahipte kiracının, elemanda elemanın. Bearer şeması gelen talepleri eşler (MapInboundClaims
+    /// varsayılan açık): jetondaki <c>email</c> <see cref="System.Security.Claims.ClaimTypes.Email"/> olur; eşlenmemiş ad
+    /// yedektir. Yoksa <c>(unknown)</c>. Denetim sütununun boyuna kırpılır: denetim satırının kaydı düzeltmenin ikinci kaydıdır,
+    /// uzun değer bütün düzeltmeyi düşürürdü.
+    /// </summary>
+    private string AuditEmail()
+    {
+        var email = (User.FindFirst(System.Security.Claims.ClaimTypes.Email) ?? User.FindFirst("email"))?.Value;
+        if (string.IsNullOrEmpty(email)) return "(unknown)";
+        return email.Length <= AuditEmailMaxLength ? email : email[..AuditEmailMaxLength];
+    }
 
     /// <summary>409 <c>already-merged-elsewhere</c>, <see cref="CanonicalIdExtension"/> uzantısıyla.</summary>
     private ObjectResult AlreadyMergedElsewhere(Guid canonicalId)

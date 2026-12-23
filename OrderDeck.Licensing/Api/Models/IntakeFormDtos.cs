@@ -15,7 +15,9 @@ public sealed record IntakeFormUpsertRequest(
 
 /// <summary>Kayıt akışının satırı; sunucunun <c>IntakeFormController.SubmissionBody</c>'siyle aynı alanlar, aynı sırayla
 /// (eşlik testi <c>IntakeFormSubmissionDtoParityTests</c>). Son sekiz alan şirket adına fatura bloğu (spec 2026-12-23 §7):
-/// vergi no çözülmüş gelir; vergi no boşsa gönderimde şirket bilgisi yoktur. Eski sunucu bu alanları göndermez (null).</summary>
+/// vergi no çözülmüş gelir. Blok bütün gelir ya da hiç gelmez: vergi no boşsa (gönderimde şirket bilgisi yok) ya da sunucu
+/// onu çözemezse (anahtar kaybı, bozuk yük) sekiz alanın hepsi null; karışık blok yoktur. Eski sunucu bu alanları göndermez
+/// (null).</summary>
 public sealed record IntakeFormSubmissionDto(
     Guid Id,
     string Username,

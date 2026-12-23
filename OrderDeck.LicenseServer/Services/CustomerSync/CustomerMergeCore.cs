@@ -14,7 +14,8 @@ namespace OrderDeck.LicenseServer.Services.CustomerSync;
 /// (çağıranın işleminde) yazılır: kopyanın ChangeSeq'i asıl kaydınkinden büyük olur, her bilgisayar asıl kaydı
 /// kopyanın yönlendirmesinden önce alır (spec §10 adım 5). Kayıt o ana kadar izlenen her değişikliği yazar. Güvence
 /// tek kopyalı çağrı içindir (yazım düzeltme): birden çok kopyada sonraki kopyanın kaydı öncekinin yönlendirmesini
-/// asıl kayıtla birlikte yazar.</param>
+/// asıl kayıtla birlikte yazardı, bu yüzden çekirdek öyle çağrıyı reddeder. İlişkisel sağlayıcıda çağıranın açık işlemi
+/// şarttır: işlemsiz ilk kayıt hemen commit olur, kopyanın kaydı düşerse birleştirme yarım kalırdı.</param>
 /// <param name="BeforeRetire">Kopya başına, alan aktarımından sonra; kopya boşaltılmadan, yönlendirilmeden ve
 /// başvuruları taşınmadan önce çağrılır (ör. birleştirme işinin geçici bağ yüklemesi).</param>
 public sealed record CustomerMergeOptions(
@@ -43,13 +44,37 @@ public sealed class CustomerMergeCore
         _merger = merger;
     }
 
+    /// <param name="licenseId">Asıl kaydın ve kopyaların lisansı; zincir düzleştirme ve başvuru taşıma onunla süzülür.</param>
     /// <param name="canonical">İzlenen asıl kayıt.</param>
     /// <param name="copies">İzlenen kopyalar, bu sırayla işlenir (alan doldurma ilk dolu değeri alır).</param>
     /// <returns>Kopyaların taşınan başvuru sayılarının toplamı.</returns>
+    /// <exception cref="ArgumentException">Hiçbir şey değişmeden: <see cref="CustomerMergeOptions.SaveCanonicalFirst"/> birden
+    /// çok kopyayla, kopyalardan biri asıl kaydın kendisi ya da asıl kayıt veya bir kopya <paramref name="licenseId"/>'nin
+    /// dışında.</exception>
+    /// <exception cref="InvalidOperationException">Hiçbir şey değişmeden:
+    /// <see cref="CustomerMergeOptions.SaveCanonicalFirst"/> ilişkisel sağlayıcıda açık işlem olmadan.</exception>
     public async Task<CustomerIdentityMerger.RepointCounts> ApplyMergeAsync(
         Guid licenseId, WpfCustomerProjection canonical, IReadOnlyList<WpfCustomerProjection> copies,
         CustomerMergeOptions options, CancellationToken ct)
     {
+        // Korumalar her şeyden önce: yanlış çağrı hiçbir satırı değiştirmeden ve veritabanına gitmeden atar.
+        if (options.SaveCanonicalFirst && copies.Count > 1)
+            throw new ArgumentException(
+                "SaveCanonicalFirst yalnız tek kopyalı çağrıda geçerlidir: sonraki kopyanın kaydı öncekinin yönlendirmesini asıl kayıtla birlikte yazardı.",
+                nameof(options));
+        if (canonical.LicenseId != licenseId)
+            throw new ArgumentException("Asıl kayıt verilen lisansta değil.", nameof(canonical));
+        foreach (var copy in copies)
+        {
+            if (copy.Id == canonical.Id)
+                throw new ArgumentException("Kopyalardan biri asıl kaydın kendisi.", nameof(copies));
+            if (copy.LicenseId != licenseId)
+                throw new ArgumentException("Kopyalardan biri verilen lisansta değil.", nameof(copies));
+        }
+        if (options.SaveCanonicalFirst && _db.Database.IsRelational() && _db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException(
+                "SaveCanonicalFirst çağıranın açık işlemini ister: işlemsiz ilk kayıt hemen commit olur, birleştirme yarım kalabilirdi.");
+
         var total = new CustomerIdentityMerger.RepointCounts(0, 0, 0, 0, 0, 0, 0, 0, 0);
         foreach (var copy in copies)
         {

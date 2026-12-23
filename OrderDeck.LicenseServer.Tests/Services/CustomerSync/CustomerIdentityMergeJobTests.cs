@@ -9,6 +9,7 @@ using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
 using OrderDeck.LicenseServer.Domain.Bank;
 using OrderDeck.LicenseServer.Services.CustomerSync;
+using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.Shoppers;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -987,6 +988,79 @@ public sealed class CustomerIdentityMergeJobTests : IAsyncLifetime
         canonical.Phone.Should().Be(phone);
         canonical.IsBlacklisted.Should().BeTrue();
         canonical.BlacklistReason.Should().Be("sahte sipariş");
+    }
+
+    // ── fatura bloğu (şirket adına fatura, spec 2026-12-23 §9) ───────────────────────────────
+
+    /// <summary>Ayrı fatura adresli, beyanı işaretli tam blok; vergi no şifreli metin.</summary>
+    private static void SetInvoice(WpfCustomerProjection p, string title, string cipher, DateTimeOffset at)
+    {
+        (p.InvoiceTitle, p.InvoiceTaxNumberProtected, p.InvoiceTaxOffice) = (title, cipher, "Kadıköy");
+        (p.InvoiceEInvoiceDeclared, p.InvoiceAddressSameAsShipping) = (true, false);
+        (p.InvoiceCity, p.InvoiceDistrict, p.InvoiceAddress) = ("İzmir", "Bornova", "Fatura Mah. 2. Sk. No 3");
+        p.InvoiceChangedAt = at;
+    }
+
+    /// <summary>Satırın fatura bloğu: sekiz değer ve damga, sabit sırayla.</summary>
+    private static object?[] InvoiceOf(WpfCustomerProjection p) =>
+    [
+        p.InvoiceTitle, p.InvoiceTaxNumberProtected, p.InvoiceTaxOffice, p.InvoiceEInvoiceDeclared,
+        p.InvoiceAddressSameAsShipping, p.InvoiceCity, p.InvoiceDistrict, p.InvoiceAddress, p.InvoiceChangedAt,
+    ];
+
+    /// <summary>
+    /// Kimlik birleştirme bloğu bugünkü birim zinciriyle taşır (spec 2026-12-23 §9): kopyanın damgalı bloğu asıl kayda
+    /// bütün geçer (şifreli vergi no olduğu gibi, yeniden şifrelenmez), kopyanın bloğu boşaltılır. Silinmiş geçici kopyanın
+    /// boşaltılmış bloğundaki "damgalı boş" bilinçli kaldırma değildir (<see cref="CustomerSyncFields.WithoutScrubbedUnits"/>):
+    /// asıl kaydın daha eski damgalı bloğunu silmez; geçici satırın silinmişliği kişiye yayılmaz.
+    /// </summary>
+    [Fact]
+    public async Task Kimlik_birlestirme_blogu_kopyadan_asil_kayda_tasir_silinmis_kopyanin_bos_blogu_silmez()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+        var protector = scope.ServiceProvider.GetRequiredService<TcknProtector>();
+        var lic = await NewLicenseAsync(db);
+        // Milisaniyeye yuvarlanır: damgalar SQL Server gidiş dönüşünde birebir karşılaştırılır.
+        var t0 = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.AddDays(-10).ToUnixTimeMilliseconds());
+
+        // 1) Kopyanın damgalı bloğu asıl kayda geçer.
+        var vkn = TestVkn.NewValid();
+        var canonical = Row(lic, "fatura_tasinan", t0);
+        var copy = Row(lic, "FATURA_TASINAN", t0.AddDays(1));
+        SetInvoice(copy, "Örnek Tekstil Ltd. Şti.", protector.Protect(vkn)!, t0.AddDays(1));
+        var carried = InvoiceOf(copy);
+
+        // 2) Silinmiş geçici kopyanın boşaltılmış bloğu (damgası daha yeni) asıl kaydı silmez.
+        var kept = Row(lic, "fatura_korunan", t0);
+        SetInvoice(kept, "Örnek Tekstil Ltd. Şti.", protector.Protect(TestVkn.NewValid())!, t0);
+        var keptBefore = InvoiceOf(kept);
+        var provisional = ProvisionalRow(lic, "FATURA_KORUNAN", t0.AddDays(1), NewPhone());
+        SetInvoice(provisional, "Başka Unvan", protector.Protect(TestVkn.NewValid())!, t0.AddDays(3));
+        provisional.MarkPurged(t0.AddDays(4));
+        provisional.InvoiceChangedAt.Should().Be(t0.AddDays(3), "ön koşul: silme değerleri boşalttı, damga kaldı");
+
+        db.WpfCustomerProjections.AddRange(canonical, copy, kept, provisional);
+        db.Orders.AddRange(OrderFor(lic, canonical, t0), OrderFor(lic, kept, t0));
+        await db.SaveChangesAsync();
+
+        var report = await Job(db).RunAsync(lic, apply: true, default);
+
+        report.Groups.Should().Be(2);
+        report.PurgedGroups.Should().Be(0, "geçici satırın silinmişliği kişiye yayılmaz");
+        db.ChangeTracker.Clear();
+        var rows = await db.WpfCustomerProjections.IgnoreQueryFilters().AsNoTracking()
+            .Where(p => p.LicenseId == lic).ToListAsync();
+
+        var merged = rows.Single(p => p.Id == canonical.Id);
+        InvoiceOf(merged).Should().Equal(carried, "kopyanın damgalı bloğu bütün geçer");
+        protector.Unprotect(merged.InvoiceTaxNumberProtected).Should().Be(vkn);
+        var retired = rows.Single(p => p.Id == copy.Id);
+        retired.MergedIntoId.Should().Be(canonical.Id);
+        InvoiceOf(retired).Take(8).Should().AllSatisfy(v => v.Should().BeNull(), "kopyanın bloğu boşaltılır");
+
+        InvoiceOf(rows.Single(p => p.Id == kept.Id)).Should().Equal(keptBefore, "silinmiş kopyanın boşu bilinçli kaldırma değil");
+        rows.Single(p => p.Id == provisional.Id).MergedIntoId.Should().Be(kept.Id);
     }
 
     /// <summary>
