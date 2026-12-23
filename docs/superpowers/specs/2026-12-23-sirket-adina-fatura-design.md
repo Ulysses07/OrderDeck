@@ -1,6 +1,6 @@
 # Şirket adına fatura: kayıt formunda ticari fatura bölümü (tasarım)
 
-Tarih: 2026-12-23. Durum: sahip kararları alındı (K1–K4), onay bekliyor.
+Tarih: 2026-12-23. Durum: ONAYLANDI (sahip, 23.12: "tamamdır bu iyi"; çalışan prototip üzerinden). Form davranışının başvurusu: prototip `artifacts/proto/index.html` (depoya girmez).
 
 ## 1. Amaç ve neden
 
