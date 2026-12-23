@@ -207,6 +207,9 @@ public class Program
             builder.Configuration.GetSection(
                 OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerUsernameFixOptions.Section));
         builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameAliasReader>();
+        // Kimlik kuralı (spec 2026-12-22 §7): panel listesi, kartı ve genel arama, takma ada eşleşen taşınan siparişin
+        // kimliği yerine asıl kaydınkini gösterir; takma ad okuyucusu gibi anahtardan bağımsızdır.
+        builder.Services.AddScoped<OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.UsernameIdentityRule>();
         // Senkron itişinin müşteri kilidi (spec 2026-12-22 §10): güncellenen asıl kayıtlar paylaşımlı kilitli. Anahtar değil,
         // hep açık; kapalı örneği yalnız yük ölçümünün tabanı kurar.
         builder.Services.AddSingleton(new OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix.CustomerSyncLockPolicy());
