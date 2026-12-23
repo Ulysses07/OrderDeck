@@ -1824,11 +1824,13 @@ public sealed class CustomerRepository
     ///
     /// <para><b>Bekleyen kopyalar (göç 055, yazım düzeltmesi spec 2026-12-22 §9 son
     /// paragraf):</b> silinen asıl kaydın Id'si verilirse, yerelde ona bekleyen
-    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya: ad/anahtar eşlemesi onu
-    /// bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket metni.
-    /// Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Kopyanın
-    /// yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın adı olabilir
-    /// (spec §11, S5); karar kimliğe değil o satıra uygulanır.</para>
+    /// yönlendirmesi olan satırlar (farklı anahtarlı kopya; ayrıca yerel adı emekliye
+    /// ayrılmış her bekleyen kopya, bütün dal düzeltmesi madde 30: ad/anahtar eşlemesi
+    /// onları bulmaz) aynı kuralla boşaltılır — kişisel alanlar ve ayar açıkken etiket
+    /// metni. Zincir <c>CustomerRedirect</c>'ten ve bekleyen tablodan okunur. Farklı
+    /// anahtarlı kopyanın yazımına mezar taşı YAZILMAZ: o yazım başka bir gerçek hesabın
+    /// adı olabilir (spec §11, S5); karar kimliğe değil o satıra uygulanır. YouTube
+    /// tanıtıcı köprüsü (R12-D01) aynı kimlikli emekli kopyayı özgün adıyla okur.</para>
     /// </summary>
     /// <returns>Boşaltılan yerel satır sayısı; satır yoksa 0 — karar yine de yazılmıştır.</returns>
     public int RecordPurge(string platform, string username, long purgedAtUnix)
@@ -1873,17 +1875,29 @@ public sealed class CustomerRepository
         // takılmaz — yani handle'ı ileride alan BAŞKA biri kaydolabilir.
         // '[Silindi]' ve alias == Username elenir: tekrarlanan silme, kararı
         // boşaltma etiketine ya da kendi kimliğine genişletmesin.
+        //
+        // Emekli kopya (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K1):
+        // bekleyen yönlendirmeli kopyanın yerel adı "<ad>#<Id>" olur
+        // (CustomerIdentity.RetiredUsernameOf). Aynı kimlikli kopya (ör. iki
+        // bilgisayarda açılmış aynı kanal; yönlendirmesi asıl kaydın silme
+        // öğesinden önce indi) silinen kimliğin kendisidir: köprüsü özgün adıyla
+        // okunur. Yalnız özgün adı silinen adla aynı olan emekli satır girer;
+        // farklı anahtarlı kopyanın (başka yazım) adı ve köprüsü kararın kapsamı
+        // değildir. YouTube adı (kanal kimliği 24, tanıtıcı en çok 30 karakter)
+        // emeklilikte kırpılmaz: özgün ad birebir geri bulunur.
         if (string.Equals(platform, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             var aliases = conn.Query<string>(
                 @"SELECT DISTINCT LTRIM(TRIM(DisplayName), '@') AS Alias
                   FROM Customer
-                  WHERE Platform = @platform AND Username = @username COLLATE NOCASE
+                  WHERE Platform = @platform
+                    AND (Username = @username COLLATE NOCASE
+                         OR Username = (@username || @retiredSeparator || Id) COLLATE NOCASE)
                     AND DisplayName IS NOT NULL
                     AND TRIM(DisplayName) <> '[Silindi]'
                     AND LENGTH(LTRIM(TRIM(DisplayName), '@')) > 0
                     AND LTRIM(TRIM(DisplayName), '@') <> @username COLLATE NOCASE",
-                new { platform, username }, tx);
+                new { platform, username, retiredSeparator = CustomerIdentity.RetiredSeparator.ToString() }, tx);
 
             foreach (var alias in aliases)
                 newTombstones += UpsertTombstone(conn, tx, platform, alias, purgedAtUnix) ? 1 : 0;

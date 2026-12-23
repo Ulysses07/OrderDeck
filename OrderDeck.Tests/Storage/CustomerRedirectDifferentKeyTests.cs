@@ -256,11 +256,12 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
 
     /// <summary>
     /// Aynı anahtarlı kopyada sonuç değişmez: yönlendirme R'den önce gelir; R inince kopya R'ye taşınır
-    /// (<see cref="FeedApplyResult.Rekeyed"/>), bekleyen satır kalmaz. Bekleyen yönlendirmeli kopya artık kimlik sahibi değildir
-    /// (madde 30, T19W K2): yönlendirme bekletilirken yerel kimliği emekliye ayrıldı, R'ye bekleyen satırıyla taşınır.
+    /// (<see cref="FeedApplyResult.Rekeyed"/>), bekleyen satır kalmaz. Yol değişti: bekleyen yönlendirmeli kopya artık kimlik
+    /// sahibi değildir (madde 30, T19W K2); yönlendirme bekletilirken yerel kimliği emekliye ayrıldı, R'ye bekleyen satırıyla
+    /// taşınır (<c>ApplyPending</c>), kimlik sahibi yoluyla değil.
     /// </summary>
     [Fact]
-    public void Ayni_anahtarli_kopyada_kimlik_sahibi_yolu_degismez_bekleyen_satir_kalmaz()
+    public void Ayni_anahtarli_bekleyen_kopya_hedef_inince_bekleyen_satiriyla_tasinir()
     {
         const string sameKey = "Ornek_Hesap";
         CustomerIdentity.KeyOf(sameKey).Should().Be(CustomerIdentity.KeyOf(RealName), "ön koşul: anahtar aynı");
@@ -270,7 +271,7 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         _sync.ApplyFeedRedirect(copy, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
 
         _sync.ApplyServerCustomer(Server(real, RealName), Pushed, Now).Should().Be(FeedApplyResult.Rekeyed,
-            "kimlik sahibi yolu (U4)");
+            "bekleyen satır yolu (madde 30)");
 
         Exists(copy).Should().BeFalse();
         Refs(real).Should().Be(4);
@@ -762,10 +763,11 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
 
     /// <summary>
     /// Silinmiş asıl kayıt yerelde açılmaz, yerelde onun kimlik sahibi varsa (aynı anahtarlı ayrı satır; karar onu adla boşalttı):
-    /// bekleyen kopya boşalmış kalır, satırı da kalır.
+    /// bekleyen kopya boşalmış kalır, satırı da kalır. Açılmayan asıl kaydın Id'si silinmiş asıl kayıt olarak hatırlanır (madde 31,
+    /// W7D inceleme S4): sonra ona bağlanan başka bir kopya da bağlandığı işlemde boşalır.
     /// </summary>
     [Fact]
-    public void Silinmis_asil_kaydin_kimlik_sahibi_yerelde_varsa_asil_kayit_acilmaz_kopya_bosalmis_kalir()
+    public void Silinmis_asil_kaydin_kimlik_sahibi_yerelde_varsa_asil_kayit_acilmaz_kopya_bosalmis_kalir_sonra_baglanan_de_bosalir()
     {
         const string sameKey = "Ornek_Hesap";
         CustomerIdentity.KeyOf(sameKey).Should().Be(CustomerIdentity.KeyOf(RealName), "ön koşul: anahtar aynı");
@@ -785,6 +787,53 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         (Stamp(holder, "PurgedAt"), Stamp(wrong, "PurgedAt")).Should().Be((purgedAt, purgedAt), "ikisi de boşaldı");
         Refs(wrong).Should().Be(4, "kopya yerinde kalır");
         PendingOf(wrong).Should().Be(real, "bekleyen satır kalır");
+        PurgedCanonicalAt(real).Should().Be(purgedAt, "açılmayan silinmiş asıl kayıt hatırlanır (madde 31)");
+
+        var late = Local(ThirdName);
+        Personal(late);
+        _sync.ApplyFeedRedirect(late, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+
+        Stamp(late, "PurgedAt").Should().Be(purgedAt, "sonra bağlanan başka bir kopya da bağlandığı işlemde boşalır");
+        foreach (var column in new[] { "FullName", "Phone", "Email", "Tckn", "Address" })
+            Text(late, column).Should().BeNull($"{column}: sonra bağlanan kopyanın kişisel alanı silme kuralıyla boşalır");
+        Exists(real).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// W7D inceleme K4/S4 (madde 31): silinmiş asıl kaydı bekleyen satırın kaynağı yerelde kalmamış. Silme öğesi asıl kaydı açar ama
+    /// taşınacak kopya bulamaz: açılan satır kaldırılır, kaynağı olmayan bekleyen satır silinir ve Id silinmiş asıl kayıt olarak
+    /// hatırlanır (işlem bu kez kalıcıdır). Sonra kişisel alanlı yeni bir yerel kopya ona bağlanınca aynı işlemde silme kuralıyla
+    /// boşalır (kişisel alanlar, ayar açıkken etiket metni).
+    /// </summary>
+    [Fact]
+    public void Kaynagi_kalmamis_bekleyen_satirda_silinmis_asil_kayit_acilmaz_hatirlanir_sonra_baglanan_kopya_bosalir()
+    {
+        var real = NewId();
+        using (var c = _db.Open())
+            c.Execute("INSERT INTO CustomerPendingRedirect (FromId, ToId, At) VALUES (@gone, @real, 1)", new { gone = NewId(), real });
+        const long purgedAt = Now - 60;
+        _customers.RecordPurge(Platform, RealName, purgedAt, out _, out _, customerId: real);
+
+        _sync.ApplyPurgedCanonical(real, Platform, RealName, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Unchanged,
+            "taşınacak kopya yok");
+
+        Exists(real).Should().BeFalse("açılan satır kaldırılır");
+        PendingCount().Should().Be(0, "kaynağı kalmamış bekleyen satır silinir");
+        PurgedCanonicalAt(real).Should().Be(purgedAt, "Id silinmiş asıl kayıt olarak hatırlanır");
+
+        var late = Local(WrongName);
+        Personal(late);
+        SeedRefs(late);
+        ScrubOrderTextOn();
+        _sync.ApplyFeedRedirect(late, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+
+        Stamp(late, "PurgedAt").Should().Be(purgedAt, "silinmiş asıl kayda sonra bağlanan kopya aynı işlemde boşalır");
+        foreach (var column in new[] { "FullName", "Phone", "Email", "Tckn", "Address" })
+            Text(late, column).Should().BeNull($"{column}: kopyanın kişisel alanı silme kuralıyla boşalır");
+        Count("SELECT COUNT(*) FROM Label WHERE CustomerId = @late AND MessageText = ''", new { late }).Should().Be(1,
+            "ayar açıkken kopyanın etiket metni de");
+        PendingOf(late).Should().Be(real);
+        Exists(real).Should().BeFalse();
     }
 
     /// <summary>
@@ -891,6 +940,119 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
         Exists(final).Should().BeFalse();
     }
 
+    // ── Emekli ad yalnız yerel bir işarettir (W7D inceleme K1, K3, S3) ────
+
+    /// <summary>
+    /// W7D inceleme K1 (KVKK, R12-D01'in gerilemesi): aynı kimlikli YouTube kopyası T (kullanıcı adı kanal kimliği, görünen adı
+    /// @tanıtıcı) R'yi bekler, R yerelde yok; bekleyen satır yazılırken T'nin yerel kimliği emekliye ayrıldı. Akış R'nin silme
+    /// öğesini getirir (pull servisinin sırası: karar, sonra silinmiş asıl kaydın açılışı). Karar tanıtıcı köprüsünü emekli
+    /// kopyanın özgün adıyla da okur: tanıtıcıya mezar taşı yazılır. Silmeden önce kabul edilmiş ama sonra uygulanan, kanal
+    /// kimliği taşımayan form tanıtıcı adına satır açar ve o satır boşaltılmış doğar.
+    /// </summary>
+    [Fact]
+    public void Emekli_ayni_kimlikli_YouTube_kopyasinin_taniticisi_silme_kararina_girer_sonraki_form_bosalir()
+    {
+        var channel = "UC" + NewId()[..22];
+        var copy = NewId();
+        _customers.Insert(new Customer(copy, "youtube", channel, "@ornekhesap", AvatarUrl: null,
+            FirstSeenAt: 100, LastSeenAt: 200, IsBlacklisted: false, BlacklistReason: null, Notes: null,
+            TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null, Address: null, Phone: null));
+        var real = NewId();
+        _sync.ApplyFeedRedirect(copy, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored, "ön koşul: R yerelde yok, kopya bekler");
+        Text(copy, "Username").Should().NotBe(channel, "ön koşul: kopyanın yerel kimliği emekliye ayrıldı");
+        const long purgedAt = Now - 60;
+
+        _customers.RecordPurge("youtube", channel, purgedAt, out _, out _, customerId: real);
+        _sync.ApplyPurgedCanonical(real, "youtube", channel, purgedAt, Pushed, Now).Should().Be(FeedApplyResult.Rekeyed);
+
+        Count("SELECT COUNT(*) FROM CustomerPurgeTombstone WHERE Platform = 'youtube' AND Username = 'ornekhesap'")
+            .Should().Be(1, "tanıtıcı köprüsü emekli kopyanın özgün adıyla okunur (R12-D01)");
+        _customers.UpsertPersonFromIntake(new (string, string, string?)[] { ("youtube", "OrnekHesap", null) },
+            $"ad-{NewId()}", $"adres-{NewId()}", TestPhone.NewE164(), email: null, tckn: null, whatsAppConsent: false,
+            smsConsent: true, nowUnix: Now, formId: Guid.NewGuid(), submittedAtMs: (Now - 3_600) * 1_000);
+        Count(@"SELECT COUNT(*) FROM Customer WHERE Platform = 'youtube'
+                  AND (Phone IS NOT NULL OR FullName IS NOT NULL OR Address IS NOT NULL)")
+            .Should().Be(0, "silinen kanalın tanıtıcısı adına korunmasız kişisel veri satırı doğmaz");
+    }
+
+    /// <summary>
+    /// W7D inceleme K1'in karşı kontrolü: tanıtıcı köprüsü yalnız silinen kimliğin emekli kopyasını okur. Farklı anahtarlı
+    /// emekli kopyanın (başka yazım) görünen adına mezar taşı yazılmaz.
+    /// </summary>
+    [Fact]
+    public void Farkli_kimlikli_emekli_kopyanin_gorunen_adi_silme_kararina_girmez()
+    {
+        var channel = "UC" + NewId()[..22];
+        var other = "UC" + NewId()[..22];
+        var copy = NewId();
+        _customers.Insert(new Customer(copy, "youtube", other, "@baskahesap", AvatarUrl: null,
+            FirstSeenAt: 100, LastSeenAt: 200, IsBlacklisted: false, BlacklistReason: null, Notes: null,
+            TotalLabelsPrinted: 0, TotalAmount: 0m, BlacklistedAt: null, Address: null, Phone: null));
+        var real = NewId();
+        _sync.ApplyFeedRedirect(copy, real, Pushed, Now).Should().Be(FeedApplyResult.Ignored);
+
+        _customers.RecordPurge("youtube", channel, Now - 60, out _, out _, customerId: NewId());
+
+        Count("SELECT COUNT(*) FROM CustomerPurgeTombstone WHERE Platform = 'youtube' AND Username = 'baskahesap'")
+            .Should().Be(0, "başka kimliğin görünen adı kararın kapsamında değil");
+    }
+
+    /// <summary>
+    /// W7D inceleme K3: emekli ad cihazdan çıkmaz. Bekleyen kopya gönderime düşerse (ödeme akışı yüzünden yeniden gönderime kondu,
+    /// kopya düzenlendi ya da gönderim imleci lisans değişince ya da sunucu yedekten dönünce baştan alındı) özgün adıyla gider:
+    /// Id'yi bilen sunucu adı zaten yok sayar, bilmeyen sunucu emekli adla yeni bir asıl kayıt açmaz. Yerel satır emekli adını korur.
+    /// </summary>
+    [Fact]
+    public void Emekli_kopya_gonderimde_ozgun_adiyla_gider_yerel_satir_emekli_kalir()
+    {
+        var (wrong, _, _) = PendingCopy();
+        Text(wrong, "Username").Should().NotBe(WrongName, "ön koşul: yerel kimlik emekli");
+
+        _sync.GetForPush(0, 100).Single(r => r.Id == wrong).Username.Should().Be(WrongName, "tele özgün ad çıkar");
+
+        Text(wrong, "Username").Should().NotBe(WrongName, "yerel satır emekli adını korur");
+    }
+
+    /// <summary>
+    /// W7D inceleme S3: emekli adın değişmezleri, ertelenen dalda (kopya gönderilmemiş, hedef yerelde yok). Ad sunucu sınırını
+    /// aşmaz (önek gerekirse kırpılır), <c>"#" + Id</c> ile biter, vekil çifti bölünmez, satır gönderilebilir kalır; ikinci bekletme
+    /// adı değiştirmez. Gönderim özgün adı götürür; özgün ad sınıra sığmak için kırpıldıysa (95 karakterden uzun) kırpılmış önek.
+    /// </summary>
+    [Theory]
+    [InlineData(95, false)]
+    [InlineData(96, false)]
+    [InlineData(128, false)]
+    [InlineData(96, true)]    // 94 ve 95. birimler bir vekil çifti: kesim çiftin önünden
+    public void Emekli_ad_sunucu_sinirini_asmaz_vekil_ciftini_bolmez_tekrari_zararsiz(int length, bool surrogateAtCut)
+    {
+        var name = surrogateAtCut
+            ? new string('a', length - 2) + "\uD83D\uDE00"
+            : new string('a', length);
+        name.Length.Should().Be(length, "ön koşul");
+        var wrong = Local(name);
+        var real = NewId();
+
+        _sync.ApplyFeedRedirect(wrong, real, pushWatermark: Seq(wrong) - 1, Now).Should().Be(FeedApplyResult.Deferred);
+
+        var retired = Text(wrong, "Username")!;
+        retired.Length.Should().BeLessThanOrEqualTo(ServerCustomerRule.MaxUsernameLength);
+        retired.Should().EndWith("#" + wrong);
+        HasLoneSurrogate(retired).Should().BeFalse("vekil çifti bölünmez");
+        ServerCustomerRule.IsServerAcceptable(Platform, retired).Should().BeTrue("satırın sunucu sınırı emeklilikle değişmez");
+        name.Should().StartWith(retired[..^(wrong.Length + 1)], "önek özgün adın başıdır");
+
+        _sync.ApplyFeedRedirect(wrong, real, pushWatermark: Seq(wrong) - 1, Now).Should().Be(FeedApplyResult.Deferred);
+        Text(wrong, "Username").Should().Be(retired, "tekrarı zararsız: emekli ad değişmez");
+
+        var pushed = _sync.GetForPush(0, 100).Single(r => r.Id == wrong).Username;
+        ServerCustomerRule.IsServerAcceptable(Platform, pushed).Should().BeTrue();
+        if (length <= ServerCustomerRule.MaxUsernameLength - (wrong.Length + 1))
+            pushed.Should().Be(name, "sığan ad özgün hâliyle gider");
+        else
+            pushed.Should().Be(retired[..^(wrong.Length + 1)], "kırpılmış ad öneğiyle gider");
+        PendingOf(wrong).Should().Be(real);
+    }
+
     // ── Kurulum ve okuma ─────────────────────────────────────────────────
 
     private static string NewId() => Guid.NewGuid().ToString("N");
@@ -993,6 +1155,28 @@ public sealed class CustomerRedirectDifferentKeyTests : IDisposable
     }
 
     private int PendingCount() => Count("SELECT COUNT(*) FROM CustomerPendingRedirect");
+
+    /// <summary>Silinmiş asıl kayıt kaydı (göç 055, madde 31): hatırlanan silme anı, yoksa null.</summary>
+    private long? PurgedCanonicalAt(string id)
+    {
+        using var c = _db.Open();
+        return c.ExecuteScalar<long?>("SELECT PurgedAt FROM CustomerPurgedCanonical WHERE Id = @id", new { id });
+    }
+
+    /// <summary>Eşi olmayan UTF-16 vekil birimi var mı (bölünmüş vekil çifti).</summary>
+    private static bool HasLoneSurrogate(string s)
+    {
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (char.IsHighSurrogate(s[i]))
+            {
+                if (i + 1 >= s.Length || !char.IsLowSurrogate(s[i + 1])) return true;
+                i++;
+            }
+            else if (char.IsLowSurrogate(s[i])) return true;
+        }
+        return false;
+    }
 
     /// <summary>Sunucunun KVKK etiket metni ayarının yerel kopyası açık (sunucunun varsayılanı, sahip kararı 8).</summary>
     private void ScrubOrderTextOn()

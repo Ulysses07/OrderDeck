@@ -120,12 +120,13 @@ public class MigrationRunnerTests
 
     /// <summary>
     /// Göç 055 (yazım düzeltmesi T19W, bütün dal düzeltmesi madde 31): yalnız yerel bekleyen yönlendirme ve silinmiş asıl kayıt
-    /// tablolarını ekler — var olan satırlar ve yönlendirmeler aynen kalır, tablolar boş doğar. Tek veri değişikliği müşteri
-    /// akışının çekiş imlecidir (madde 32, ayrı test). Yalnız yerleşik SQL: önceki sürümün koşucusu (054'e kadar) yeni şemada iş
-    /// yapmaz, tabloları okumaz.
+    /// tablolarını ekler — müşteri satırları ve yönlendirmeler aynen kalır, tablolar boş doğar. Ekleyici olmayan tek değişiklik
+    /// müşteri akışının çekiş imlecinin geri sarılmasıdır (madde 32, <see cref="Goc055_musteri_akisini_bir_kez_bastan_okutur_gonderim_imlecine_dokunmaz"/>);
+    /// bu düzende imleç satırı yok. Yalnız yerleşik SQL: önceki sürümün koşucusu (054'e kadar) yeni şemada iş yapmaz, tabloları
+    /// okumaz.
     /// </summary>
     [Fact]
-    public void Goc055_bekleyen_yonlendirme_tablosunu_yalniz_ekler_onceki_surum_dokunmaz()
+    public void Goc055_iki_yerel_tablo_ekler_imlec_disinda_var_olan_satirlar_degismez_onceki_surum_dokunmaz()
     {
         using var db = new InMemorySqlite();
         new MigrationRunner(db, EmbeddedMigrationScripts.UpTo(54)).Run();
@@ -140,7 +141,7 @@ public class MigrationRunnerTests
         new MigrationRunner(db).Run();
 
         conn.ExecuteScalar<int>("SELECT SchemaVersion FROM _meta WHERE Id = 1").Should().Be(55);
-        SchemaDigest.Of(conn, columns).Should().Be(before, "yalnız ekleyici: var olan satırlar değişmez");
+        SchemaDigest.Of(conn, columns).Should().Be(before, "tablolar eklenir; çekiş imleci dışında var olan satırlar değişmez");
         conn.Query<string>("SELECT name FROM pragma_table_info('CustomerPendingRedirect') ORDER BY cid")
             .Should().Equal("FromId", "ToId", "At");
         conn.ExecuteScalar<long>("SELECT COUNT(*) FROM CustomerPendingRedirect").Should().Be(0);

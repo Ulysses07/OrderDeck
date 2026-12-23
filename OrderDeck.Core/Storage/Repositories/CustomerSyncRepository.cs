@@ -127,14 +127,23 @@ public sealed class CustomerSyncRepository
     /// <c>SyncSeq</c> — ileri zamanlı tek satır imleci öne taşıyıp başka satırın güncellemesini
     /// kaybettiremez, saat geri alınsa da güncelleme seçilir; değer benzersiz olduğu için sayfa
     /// sınırında satır atlanmaz (F07). Numaralar ardışık değildir (göç 045'in silinmeye dayanıklı
-    /// sayacı). Eski <c>CustomerRepository.GetUpdatedSince</c>'in yerine (C7 incelemesi M-9).</para></summary>
+    /// sayacı). Eski <c>CustomerRepository.GetUpdatedSince</c>'in yerine (C7 incelemesi M-9).</para>
+    /// <para><b>Emekli ad tele çıkmaz</b> (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K3): bekleyen yönlendirmeli
+    /// kopyanın yerel adı (<see cref="RetireIdentity"/>) yalnız yerel bir işarettir, satır özgün adıyla gider
+    /// (<see cref="CustomerIdentity.UnretiredUsernameOf"/>). Sunucu var olan Id'nin adını yok sayar; Id'yi bilmeyen sunucu (lisans
+    /// değişince ya da sunucu yedekten dönünce imleç baştan alınır) emekli adla yeni bir asıl kayıt açıp bütün bilgisayarlara
+    /// yaymaz. Özgün ad sunucu sınırına sığmak için kırpıldıysa (95 karakterden uzun) kırpılmış önek gider.</para></summary>
     public IReadOnlyList<CustomerSyncRow> GetForPush(long sinceSeq, int max)
     {
         using var conn = _factory.Open();
         return conn.Query<Row>(
                 $"SELECT {Columns} FROM Customer WHERE SyncSeq > @since ORDER BY SyncSeq ASC LIMIT @max",
                 new { since = sinceSeq, max })
-            .Select(r => new CustomerSyncRow(r.Id, r.Platform, r.Username, r.LastSeenAt, r.SyncSeq, r.ToState()))
+            .Select(r =>
+            {
+                r.Username = CustomerIdentity.UnretiredUsernameOf(r.Username, r.Id);
+                return new CustomerSyncRow(r.Id, r.Platform, r.Username, r.LastSeenAt, r.SyncSeq, r.ToState());
+            })
             .ToList();
     }
 
@@ -399,11 +408,13 @@ public sealed class CustomerSyncRepository
     /// <para>Silinmiş kopya gönderilmez (C6): taşımayı gönderimin yanıtı yapamaz, yalnız bu yol yapar. Bu yüzden ödeme
     /// akışındaki (U13) bir kopya yüzünden taşınamayan varsa sonuç <see cref="FeedApplyResult.Busy"/>: akış öğede kalır,
     /// sonraki turda yeniden dener (kimlik sahibi yolunun sözleşmesi; kararın tekrarı zararsız).</para>
-    /// <para><b>Silinmiş asıl kayıtlar (göç 055, bütün dal düzeltmesi madde 31):</b> asıl kayıt yerelde açılmadıysa (onu bekleyen
-    /// kopya yok, kimlik sahibi yerelde, ya da bekleyen satırların kaynağı kalmamış) Id'si silme anıyla aynı işlemde hatırlanır
-    /// (<c>CustomerPurgedCanonical</c>). Silme öğesi kopyanın bu kayda bağlanmasından önce inebilir (sunucu sırasına güvenilmez):
-    /// sonra bu Id'ye ya da çözüm zinciriyle ona bağlanan her kopya bağlandığı işlemde boşalır (<see cref="ScrubIfPurgedTarget"/>).
-    /// Ödeme akışı yüzünden geri alınan açılışta hatırlanmaz: öğe sonraki turda yeniden uygulanır.</para>
+    /// <para><b>Silinmiş asıl kayıtlar (göç 055, bütün dal düzeltmesi madde 31):</b> asıl kayıt yerelde açılmadıysa (öğenin
+    /// kullanıcı adı boş, onu bekleyen kopya yok, kimlik sahibi yerelde, ya da açıldı ama bekleyen satırların kaynağı kalmamış:
+    /// açılan satır kaldırılır, kaynaksız bekleyen satırlar silinir) Id'si silme anıyla aynı işlemde hatırlanır
+    /// (<c>CustomerPurgedCanonical</c>) ve işlem kalıcıdır. Silme öğesi kopyanın bu kayda bağlanmasından önce inebilir (sunucu
+    /// sırasına güvenilmez): sonra bu Id'ye ya da çözüm zinciriyle ona bağlanan her kopya bağlandığı işlemde boşalır
+    /// (<see cref="ScrubIfPurgedTarget"/>). Ödeme akışı yüzünden geri alınan açılışta hatırlanmaz: öğe sonraki turda yeniden
+    /// uygulanır.</para>
     /// </summary>
     /// <returns><see cref="FeedApplyResult.Busy"/>: bir kopya ödeme akışında kaldı (taşınabilenler taşındı);
     /// <see cref="FeedApplyResult.Rekeyed"/>: en az bir kopya taşındı; değilse <see cref="FeedApplyResult.Unchanged"/>.</returns>
@@ -694,40 +705,28 @@ public sealed class CustomerSyncRepository
     private static void DeletePending(IDbConnection conn, IDbTransaction tx, string fromId)
         => conn.Execute("DELETE FROM CustomerPendingRedirect WHERE FromId = @fromId", new { fromId }, tx);
 
-    /// <summary>Emekli kullanıcı adının ayracı: <c>"&lt;ad&gt;#&lt;Id&gt;"</c>. Benzersizliği ayraç değil satırın Id'si sağlar.</summary>
-    private const char RetiredSeparator = '#';
-
     /// <summary>
     /// Bütün dal düzeltmesi madde 30 (T19W inceleme K2, KVKK): bekleyen yönlendirmeli kopyanın yerel kimliği emekliye ayrılır. Kopya
     /// kendi yazımını korusaydı akışta asıl kaydından önce inen ve o yazımı taşıyan BAŞKA bir asıl kayıt (eski yazımla kayıtlı gerçek
     /// öbür hesap, spec §11) onu kimlik sahibi sayıp alırdı (<see cref="ReadHolders"/>): asıl kaydın kişisinin birimleri, etiketi,
     /// dosyası ve ödeme işi o kayda geçer, sunucuya ve bütün bilgisayarlara yayılırdı. Kullanıcı adı <c>"&lt;ad&gt;#&lt;Id&gt;"</c>
-    /// olur, kimlik anahtarı aynı ifadede ondan yazılır (U6). Satırın Id'sini taşıdığı için tekil indekse
-    /// (<c>UX_Customer_Platform_Username</c>) çarpmaz ve gelen hiçbir adla, anahtarla ya da mezar taşıyla eşleşmez: o asıl kayıt
-    /// ayrı satır olarak eklenir, sohbet ve form eski yazımı ayrı müşteri sayar (yönlendirme uygulanmış gibi, S5). Önek (en çok
-    /// sunucu sınırına sığan kadarı) operatörün tanıması ve araması için kalır; kopya gönderilebilir kalır (sunucu var olan Id'nin
-    /// adını yok sayar). Kilit altında: damga ve SyncSeq yazılmaz. Silme kararı kopyayı bekleyen satırından bulur; kopya hedef
-    /// inince bugünkü yolla taşınır (<see cref="RekeyCore"/>). Bu arada kartta ve listede kopyanın tanıtıcısı emekli adıyla görünür.
-    /// Tekrarı zararsız: zaten emekli ad değişmez.
+    /// olur (<see cref="CustomerIdentity.RetiredUsernameOf"/>), kimlik anahtarı aynı ifadede ondan yazılır (U6). Satırın Id'sini
+    /// taşıdığı için tekil indekse (<c>UX_Customer_Platform_Username</c>) çarpmaz ve gelen hiçbir adla, anahtarla ya da mezar taşıyla
+    /// eşleşmez: o asıl kayıt ayrı satır olarak eklenir, sohbet ve form eski yazımı ayrı müşteri sayar (yönlendirme uygulanmış gibi,
+    /// S5). Önek (en çok sunucu sınırına sığan kadarı) operatörün araması için kalır. Kilit altında: damga ve SyncSeq yazılmaz.
+    /// Silme kararı kopyayı bekleyen satırından bulur; kopya hedef inince bugünkü yolla taşınır (<see cref="RekeyCore"/>). Tekrarı
+    /// zararsız: zaten emekli ad değişmez.
+    /// <para><b>Emekli ad yalnız yerel bir işarettir</b> (<see cref="CustomerIdentity.UnretiredUsernameOf"/>): gönderim özgün adı
+    /// götürür (<see cref="GetForPush"/>; sunucu var olan Id'nin adını zaten yok sayar, Id'yi bilmeyen sunucuya da doğru ad gider),
+    /// gösterim (liste, kart, giden ödeme mesajı) özgün adı basar, silme kararının YouTube tanıtıcı köprüsü kopyayı özgün adıyla
+    /// bulur (<see cref="CustomerRepository.RecordPurge(string, string, long, out bool, out int, string)"/>, R12-D01).</para>
     /// </summary>
     private static void RetireIdentity(IDbConnection conn, IDbTransaction tx, Row from)
     {
-        var retired = RetiredUsernameOf(from.Username, from.Id);
+        var retired = CustomerIdentity.RetiredUsernameOf(from.Username, from.Id);
         if (string.Equals(retired, from.Username, StringComparison.Ordinal)) return;
         conn.Execute("UPDATE Customer SET Username = @retired, IdentityKey = @key WHERE Id = @id",
             new { retired, key = CustomerIdentity.KeyOrNull(retired), id = from.Id }, tx);
-    }
-
-    /// <summary><see cref="RetireIdentity"/>'nin adı: zaten emekliyse aynısı; değilse önek + ayraç + Id, toplam
-    /// <see cref="ServerCustomerRule.MaxUsernameLength"/>'i aşmaz (vekil çifti bölünmez).</summary>
-    private static string RetiredUsernameOf(string username, string id)
-    {
-        var suffix = RetiredSeparator + id;
-        if (username.EndsWith(suffix, StringComparison.Ordinal)) return username;
-        var room = Math.Max(0, ServerCustomerRule.MaxUsernameLength - suffix.Length);
-        if (username.Length > room)
-            username = username[..(room > 0 && char.IsHighSurrogate(username[room - 1]) ? room - 1 : room)];
-        return username + suffix;
     }
 
     /// <summary>Göç 055, madde 31: yerelde açılmamış silinmiş asıl kaydın Id'si ve sunucunun silme anı (ilk tarih korunur).</summary>

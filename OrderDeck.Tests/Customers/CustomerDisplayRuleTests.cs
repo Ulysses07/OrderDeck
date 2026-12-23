@@ -1,5 +1,6 @@
 using FluentAssertions;
 using OrderDeck.App.Formatting;
+using OrderDeck.App.Services;
 using OrderDeck.App.ViewModels;
 using OrderDeck.Core.Chat;
 using OrderDeck.Core.Customers;
@@ -209,5 +210,50 @@ public sealed class CustomerDisplayRuleTests
             .Should().Be("Örnek Müşteri");
         new TopCustomer(id, "youtube", 1, 100m).Display.Should().Be("YouTube …Zq_7");
         new TopCustomer("ornek.hesap", "instagram", 1, 100m).Display.Should().Be("ornek.hesap");
+    }
+
+    // ── Emekli yerel ad (göç 055, bütün dal düzeltmesi madde 30; W7D inceleme K2) ──
+
+    /// <summary>
+    /// Bekleyen yönlendirmeli kopyanın yerel adı <c>"&lt;ad&gt;#&lt;Id&gt;"</c> olur (<see cref="CustomerIdentity.RetiredUsernameOf"/>);
+    /// bu ad yalnız yerel bir işarettir. Gösterim özgün adı basar: kanal kimlikli YouTube satırında görünen ad boşsa Ad Soyad
+    /// (kimliğin tamamı hiçbir zaman), öbür platformda özgün kullanıcı adı. Müşteriye giden ödeme mesajının adı da aynı
+    /// (<see cref="PaymentRequestService.MessageNameOf"/>); kart rozeti, "@"lı yazım, kargo havuzu satırı ve yayın raporu da.
+    /// </summary>
+    [Fact]
+    public void Emekli_yerel_ad_gosterimde_ve_giden_mesajda_ozgun_adla_basilir()
+    {
+        var channel = ChannelId("Zq_7");
+        var youtube = Cust("youtube", CustomerIdentity.RetiredUsernameOf(channel, "c1"), null, "Örnek Müşteri");
+        var youtubeBare = Cust("youtube", CustomerIdentity.RetiredUsernameOf(channel, "c1"), "");
+        var instagram = Cust("instagram", CustomerIdentity.RetiredUsernameOf("ornek.hesap", "c1"), null);
+
+        youtube.Display.Should().Be("Örnek Müşteri");
+        PaymentRequestService.MessageNameOf(youtube).Should().Be("Örnek Müşteri");
+        CustomerIdentityText.Handle(youtube).Should().Be("Örnek Müşteri");
+        CustomerIdentityText.AtHandle(youtube).Should().Be("Örnek Müşteri");
+        youtubeBare.Display.Should().Be("YouTube …Zq_7");
+        CustomerIdentityText.Handle(youtubeBare).Should().Be("YouTube …Zq_7");
+        instagram.Display.Should().Be("ornek.hesap");
+        PaymentRequestService.MessageNameOf(instagram).Should().Be("ornek.hesap");
+        CustomerIdentityText.Handle(instagram).Should().Be("ornek.hesap");
+        CustomerIdentityText.AtHandle(instagram).Should().Be("@ornek.hesap");
+        CustomerIdentityText.AccountText(new PoolAccount("c1", "instagram", instagram.Username, null, null, Purged: false, 1))
+            .Should().Be("Instagram @ornek.hesap");
+        CustomerIdentityText.AccountText(new PoolAccount("c1", "youtube", youtube.Username, null, "Örnek Müşteri",
+            Purged: false, 1)).Should().Be("YouTube Örnek Müşteri");
+        new TopCustomer(instagram.Username, "instagram", 1, 100m, CustomerId: "c1").Display.Should().Be("ornek.hesap");
+        new TopCustomer(youtube.Username, "youtube", 1, 100m, CustomerId: "c1", FullName: "Örnek Müşteri").Display
+            .Should().Be("Örnek Müşteri");
+    }
+
+    /// <summary>Emekli ad yalnız satırın kendi Id'siyle tanınır: başka Id'nin soneki ya da Id'si bilinmeyen satır aynen basılır.</summary>
+    [Fact]
+    public void Baska_Id_li_sonek_emekli_ad_sayilmaz()
+    {
+        var other = CustomerIdentity.RetiredUsernameOf("ornek.hesap", "c2");
+
+        Cust("instagram", other, null).Display.Should().Be(other);
+        new TopCustomer(other, "instagram", 1, 100m).Display.Should().Be(other);
     }
 }
