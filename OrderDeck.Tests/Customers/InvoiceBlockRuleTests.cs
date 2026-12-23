@@ -149,4 +149,76 @@ public sealed class InvoiceBlockRuleTests
             .Should().Be(new InvoiceBlock("", vkn, "", EInvoiceDeclared: true, AddressSameAsShipping: false,
                 City: "İzmir", District: "Konak", Address: null), "boş metin null değil \"\"; boş adres parçası null");
     }
+
+    // ---- Yazar sözleşmesi: bloğu kolonlara yazan her masaüstü yolu değerleri ColumnsOf'tan alır ----
+
+    [Fact]
+    public void ColumnsOf_blok_yoksa_ya_da_vergi_nosu_bossa_sekiz_kolon_null()
+    {
+        var empty = new InvoiceColumns(null, null, null, null, null, null, null, null);
+
+        InvoiceBlock.ColumnsOf(null).Should().Be(empty);
+        InvoiceBlock.ColumnsOf(Company() with
+            {
+                TaxNumber = "   ", EInvoiceDeclared = true, AddressSameAsShipping = false,
+                City = "İzmir", District = "Konak", Address = "Atatürk Cd. 1",
+            })
+            .Should().Be(empty, "vergi nosu boş blok boştur: öbür parçalar ve bayraklar dolu olsa da");
+    }
+
+    [Fact]
+    public void ColumnsOf_metinleri_kirpar_bos_metni_null_yapar_bayraklari_doldurur()
+    {
+        var vkn = TestVkn.NewValid();
+        var block = new InvoiceBlock($"  {Title}  ", $" {vkn} ", "   ", EInvoiceDeclared: false,
+            AddressSameAsShipping: false, City: "  ", District: " Konak ", Address: "Atatürk Cd. 1 ");
+
+        InvoiceBlock.ColumnsOf(block).Should().Be(new InvoiceColumns(
+            Title, vkn, TaxOffice: null, EInvoiceDeclared: false, AddressSameAsShipping: false,
+            City: null, District: "Konak", Address: "Atatürk Cd. 1"),
+            "metinler kırpılır, boş daire ve boş il null; bayraklar NULL değil 0");
+    }
+
+    [Fact]
+    public void ColumnsOf_kargo_adresiyle_ayniyken_fatura_il_ilce_adresini_bosaltir()
+    {
+        var block = Company() with { City = "İzmir", District = "Konak", Address = "Atatürk Cd. 1" };
+
+        var columns = InvoiceBlock.ColumnsOf(block);
+
+        columns.AddressSameAsShipping.Should().Be(true);
+        columns.City.Should().BeNull("\"aynı adres\" seçiliyken fatura il, ilçe ve adresi boştur");
+        columns.District.Should().BeNull();
+        columns.Address.Should().BeNull();
+    }
+
+    // Satırlar etiket taşır, vergi no gövdede üretilir. Beyan ayrı adreste "evet", aynı adreste "hayır": iki değer de
+    // geçer.
+    [Theory]
+    [InlineData("şirket", false)]
+    [InlineData("şirket", true)]
+    [InlineData("şahıs şirketi", false)]
+    [InlineData("şahıs şirketi", true)]
+    public void FromColumns_ColumnsOf_normallestirilmis_blogu_geri_verir(string kind, bool sameAddress)
+    {
+        var taxNumber = kind switch
+        {
+            "şirket" => TestVkn.NewValid(),
+            "şahıs şirketi" => TestTckn.NewValid(),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+        };
+        var written = new InvoiceBlock($" {Title} ", $" {taxNumber} ", " Kadıköy ", EInvoiceDeclared: !sameAddress,
+            sameAddress, City: " İzmir ", District: "Konak ", Address: "  Atatürk Cd. 1");
+        var normalized = new InvoiceBlock(Title, taxNumber, "Kadıköy", EInvoiceDeclared: !sameAddress, sameAddress,
+            City: sameAddress ? null : "İzmir",
+            District: sameAddress ? null : "Konak",
+            Address: sameAddress ? null : "Atatürk Cd. 1");
+
+        var c = InvoiceBlock.ColumnsOf(written);
+        var read = InvoiceBlock.FromColumns(
+            c.Title, c.TaxNumber, c.TaxOffice, c.EInvoiceDeclared, c.AddressSameAsShipping, c.City, c.District, c.Address);
+
+        read.Should().Be(normalized);
+        read!.IsSoleProprietor.Should().Be(kind == "şahıs şirketi");
+    }
 }

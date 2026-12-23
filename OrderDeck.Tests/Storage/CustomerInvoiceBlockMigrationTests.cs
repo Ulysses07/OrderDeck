@@ -75,6 +75,16 @@ public sealed class CustomerInvoiceBlockMigrationTests
                      WHERE Id = @id", new { id, title = Title, vkn = TestVkn.NewValid() });
     }
 
+    /// <summary>İki bayrağı NULL dolu blok (unvan, vergi no, daire), açık damga 42 ile (tetikleyici basmaz).</summary>
+    private static void WriteBlockWithNullFlags(InMemorySqlite db, string id)
+    {
+        using var c = db.Open();
+        c.Execute(@"UPDATE Customer
+                       SET InvoiceTitle = @title, InvoiceTaxNumber = @vkn, InvoiceTaxOffice = 'Kadıköy',
+                           InvoiceChangedAt = 42
+                     WHERE Id = @id", new { id, title = Title, vkn = TestVkn.NewValid() });
+    }
+
     [Fact]
     public void Goc_dokuz_kolonu_ekler_mevcut_satiri_damgalamaz()
     {
@@ -159,7 +169,11 @@ public sealed class CustomerInvoiceBlockMigrationTests
         OtherStamps(db, "c1").Should().Equal(others, "yalnız blok birimi değişti");
         SyncSeqOf(db, "c1").Should().BeGreaterThan(seq, "yalnız bloğu değişen satır da sunucuya gider (spec §8)");
 
-        // Bloğun her parçası tek başına: iki tetikleyicinin "UPDATE OF" listesi sekiz parçanın hepsini taşır.
+        // Bloğun her parçası tek başına, iki yazımla. (1) Değeri değiştirmek: parça Customer_stamp_invoice_au'nun
+        // "UPDATE OF" listesinde ve WHEN'inde, damgalanır. Bu yazımda SyncSeq'in ilerlemesi Customer_syncseq_au'nun
+        // listesini KANITLAMAZ: damga tetikleyicisinin iç UPDATE'i InvoiceChangedAt'i yazar, o da listede. (2) Parçayı
+        // kendi değeriyle yazmak (SET x = x) damga tetikleyicisini atlatır: değer aynı, WHEN tutmaz, InvoiceChangedAt
+        // yazılmaz. SyncSeq yine ilerliyorsa bunu yalnız Customer_syncseq_au'nun "UPDATE OF" listesi açıklar.
         var parts = new (string Column, object Value)[]
         {
             ("InvoiceTitle", "Deneme Ticaret A.Ş."), ("InvoiceTaxNumber", TestVkn.NewValid()),
@@ -178,6 +192,15 @@ public sealed class CustomerInvoiceBlockMigrationTests
 
             InvoiceStamp(db, id).Should().BeGreaterThan(42, $"{column} bloğun parçası");
             SyncSeqOf(db, id).Should().BeGreaterThan(partSeq, $"{column} değişince satır gönderilir");
+
+            var stamp = InvoiceStamp(db, id);
+            var sameValueSeq = SyncSeqOf(db, id);
+            using (var c = db.Open())
+                c.Execute($"UPDATE Customer SET {column} = {column} WHERE Id = @id", new { id });
+
+            InvoiceStamp(db, id).Should().Be(stamp, $"{column} kendi değeriyle yazıldı: düzenleme değil, damga yazılmaz");
+            SyncSeqOf(db, id).Should().BeGreaterThan(sameValueSeq,
+                $"{column} Customer_syncseq_au'nun \"UPDATE OF\" listesinde (damga yazılmadan ilerlemeyi yalnız liste açıklar)");
         }
 
         // Yalnız damgası ilerleyen blok da gönderilir (değer aynı, form daha yeni).
@@ -218,6 +241,72 @@ public sealed class CustomerInvoiceBlockMigrationTests
         using (var c = db.Open())
             c.Execute("UPDATE Customer SET InvoiceTaxNumber = '' WHERE Id = 't-1'");
         InvoiceStamp(db, "t-1").Should().BeGreaterThan(filled!.Value, "dolu → boş gerçek bir düzenleme");
+    }
+
+    [Fact]
+    public void Dolu_blokta_NULL_bayragi_varsayilan_degerle_yazmak_damgalamaz()
+    {
+        // Bayraklar FromColumns'un okumasıyla karşılaştırılır: NULL beyan "hayır" (0), NULL "aynı adres" "evet" (1)
+        // okunur. NULL → 0 ve NULL → 1 okunan bloğu değiştirmez; taze "şimdi" damgası basılsaydı son yazan kazanır
+        // kuralıyla öbür bilgisayarın gerçek düzenlemesini yenebilirdi.
+        var (db, repo) = Fresh();
+        using var _d = db;
+        repo.Insert(Chat("c1", "ornek_hesap"));
+        WriteBlockWithNullFlags(db, "c1");
+        var block = repo.GetById("c1")!.Invoice;
+        block.Should().NotBeNull();
+
+        using (var c = db.Open())
+            c.Execute("UPDATE Customer SET InvoiceEInvoiceDeclared = 0, InvoiceAddressSameAsShipping = 1 WHERE Id = 'c1'");
+
+        repo.GetById("c1")!.Invoice.Should().Be(block, "iki hâl de aynı blok okunur");
+        InvoiceStamp(db, "c1").Should().Be(42, "aynı okunan bloğa taze damga basılmaz");
+    }
+
+    [Fact]
+    public void Dolu_blokta_NULL_bayraktan_okunandan_farkli_degere_gecis_damgalanir()
+    {
+        // Ölçüt körleşmedi: NULL beyan → 1 ve NULL "aynı adres" → 0 okunan bloğu değiştirir, gerçek düzenlemedir.
+        var (db, repo) = Fresh();
+        using var _d = db;
+        foreach (var (id, set) in new[]
+                 {
+                     ("beyan", "InvoiceEInvoiceDeclared = 1"), ("adres", "InvoiceAddressSameAsShipping = 0"),
+                 })
+        {
+            repo.Insert(Chat(id, $"izleyici-{Guid.NewGuid():N}"));
+            WriteBlockWithNullFlags(db, id);
+            var block = repo.GetById(id)!.Invoice;
+            var before = NowMs();
+
+            using (var c = db.Open())
+                c.Execute($"UPDATE Customer SET {set} WHERE Id = @id", new { id });
+
+            repo.GetById(id)!.Invoice.Should().NotBe(block, $"{set}: okunan blok değişti");
+            InvoiceStamp(db, id).Should().BeInRange(before - 1000, NowMs() + 1000, $"{set} gerçek bir düzenleme");
+        }
+    }
+
+    [Fact]
+    public void Ileri_damgali_blokta_duzenleme_damgayi_bir_ilerletir()
+    {
+        // Saati ileri bir bilgisayardan inmiş blok damgası yerelde dururken yapılan düzenleme onu YENMELİ (045'in "+1"i):
+        // "şimdi" basılsaydı gördüğü damganın gerisinde, eski damga basılsaydı onunla berabere kalır; düzenleme yenemezdi.
+        var (db, repo) = Fresh();
+        using var _d = db;
+        repo.Insert(Chat("c1", "ornek_hesap"));
+        var future = NowMs() + 86_400_000;
+        using (var c = db.Open())
+            c.Execute(@"UPDATE Customer
+                           SET InvoiceTitle = @title, InvoiceTaxNumber = @vkn, InvoiceTaxOffice = 'Kadıköy',
+                               InvoiceEInvoiceDeclared = 0, InvoiceAddressSameAsShipping = 1, InvoiceChangedAt = @future
+                         WHERE Id = 'c1'", new { title = Title, vkn = TestVkn.NewValid(), future });
+        InvoiceStamp(db, "c1").Should().Be(future, "açık damga ezilmez");
+
+        using (var c = db.Open())
+            c.Execute("UPDATE Customer SET InvoiceTaxOffice = 'Beşiktaş' WHERE Id = 'c1'");
+
+        InvoiceStamp(db, "c1").Should().Be(future + 1);
     }
 
     [Fact]

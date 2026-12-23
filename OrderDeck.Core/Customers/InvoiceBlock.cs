@@ -11,6 +11,12 @@ namespace OrderDeck.Core.Customers;
 /// vergi nosunun uzunluğundan, 10 hane şirket (VKN), 11 hane şahıs şirketi (sahibinin TC kimlik nosu). "Kargo adresiyle
 /// aynı" seçiliyken fatura il, ilçe ve adresi boştur. Unvan <see cref="Customer.FullName"/>'e ya da
 /// <see cref="Customer.DisplayName"/>'e yazılmaz (termal etiket, WhatsApp {ad} ve arama değişmez).
+/// <para><b>Yazar sözleşmesi:</b> masaüstünde bloğu kolonlara yazan her yol (form yazımı, tek seferlik yetişme ve
+/// "Şirket faturasını kaldır"; plan 2026-12-23 Görev 7, 9, 10) sekiz kolonun değerlerini <see cref="ColumnsOf"/>'tan
+/// alır: metinler kırpılmış (boş metin NULL), iki bayrak dolu, "aynı adres" seçiliyken il, ilçe ve adres NULL. Böylece
+/// göç 056'nın damga tetikleyicisinin "değişti" ölçütü ile <see cref="FromColumns"/>'un okuması aynı bloğu görür; aynı
+/// okunan bloğa taze damga basılmaz (o damga son yazan kazanır kuralıyla öbür bilgisayarın gerçek düzenlemesini
+/// yenebilirdi). Ham yazım bunu bozardı: ör. SQLite'ın TRIM'i yalnız boşluğu kırpar, C#'ın Trim'i her beyaz boşluğu.</para>
 /// </summary>
 /// <param name="Title">Firma adı (vergi levhasındaki unvan).</param>
 /// <param name="TaxNumber">VKN ya da şahıs şirketinde TCKN; düz metin, baştaki sıfır korunur.</param>
@@ -63,9 +69,44 @@ public sealed record InvoiceBlock(
             BlankToNull(address));
     }
 
+    /// <summary>Bloğun yazılacak sekiz kolonu (yazar sözleşmesi, bkz. tip belgesi; damga ayrı). Blok null ya da vergi
+    /// nosu boşsa sekizi null. Değilse metinler kırpılmış, boş metin null; iki bayrak dolu; kargo adresiyle aynıysa il,
+    /// ilçe ve adres null. Vergi nosu dolu her <c>b</c> için <c>FromColumns(ColumnsOf(b))</c>, <c>b</c>'nin
+    /// normalleştirilmiş hâlidir.</summary>
+    public static InvoiceColumns ColumnsOf(InvoiceBlock? block)
+    {
+        var taxNumber = BlankToNull(block?.TaxNumber);
+        if (block is null || taxNumber is null) return default;
+        var same = block.AddressSameAsShipping;
+        return new InvoiceColumns(
+            BlankToNull(block.Title),
+            taxNumber,
+            BlankToNull(block.TaxOffice),
+            block.EInvoiceDeclared,
+            same,
+            same ? null : BlankToNull(block.City),
+            same ? null : BlankToNull(block.District),
+            same ? null : BlankToNull(block.Address));
+    }
+
     private static string? BlankToNull(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 }
+
+/// <summary>
+/// Fatura bloğunun müşteri satırına yazılan sekiz kolonu (damga hariç): <see cref="InvoiceBlock.ColumnsOf"/>'un çıktısı,
+/// bloğu yazan SQL'in değerleri. Bayraklar SQLite'a 0/1 yazılır. Günlüğe yazılmaz: kendiliğinden ToString vergi nosunu
+/// içerir.
+/// </summary>
+public readonly record struct InvoiceColumns(
+    string? Title,
+    string? TaxNumber,
+    string? TaxOffice,
+    bool? EInvoiceDeclared,
+    bool? AddressSameAsShipping,
+    string? City,
+    string? District,
+    string? Address);
 
 /// <summary>
 /// <see cref="InvoiceBlockRule"/>'un tek adayı: kişinin bir müşteri satırının bloğu (<see cref="Block"/>, vergi nosu

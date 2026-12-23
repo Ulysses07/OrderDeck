@@ -16,6 +16,21 @@ public static class TestVkn
     /// <summary>0 ile başlayan geçerli VKN: baştaki sıfırın korunması (metin hücre, sayıya çevrilmez) için.</summary>
     public static string StartingWithZero() => WithFirstDigit(0);
 
+    /// <summary>Verilen ilk dokuz haneden kontrol hanesini hesaplayıp 10 haneli VKN döner (sunucudaki
+    /// <c>TestVkn.FromFirstNine</c>'ın aynası): belirli bir hane desenini zorlayan testler için.</summary>
+    public static string FromFirstNine(int[] firstNine)
+    {
+        if (firstNine.Length != 9)
+            throw new ArgumentException("İlk 9 hane tam olarak 9 eleman olmalı.", nameof(firstNine));
+        if (firstNine.Any(digit => digit is < 0 or > 9))
+            throw new ArgumentException("Her hane 0-9 arası olmalı.", nameof(firstNine));
+
+        var d = new int[10];
+        firstNine.CopyTo(d, 0);
+        d[9] = CheckDigit(d);
+        return string.Concat(d);
+    }
+
     private static string WithFirstDigit(int first)
     {
         var d = new int[10];

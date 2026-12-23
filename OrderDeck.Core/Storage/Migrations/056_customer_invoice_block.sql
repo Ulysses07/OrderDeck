@@ -10,10 +10,14 @@
 -- Damgalı boş blok bir değerdir: kaldırılmış ("Şirket faturasını kaldır").
 --   * Ekleme: yalnız vergi nosu dolu blok damgalanır (açık damga varsa o kalır).
 --   * Güncelleme: bir parça DEĞİŞTİ ve damga aynı UPDATE'te açıkça yazılMADIYSA damga = MAX(şimdi, eski damga + 1) (045'in
---     kuralı). Metin parçaları boşa göre (NULL, '' ve yalnız boşluk aynı boş), bayraklar ham değerle karşılaştırılır.
+--     kuralı). Metin parçaları boşa göre (NULL, '' ve yalnız boşluk aynı boş), bayraklar InvoiceBlock.FromColumns'un
+--     okumasıyla karşılaştırılır: NULL beyan 0, NULL "aynı adres" 1 sayılır. Ölçüt okumadan ayrılsaydı aynı okunan bloğa
+--     taze damga basılırdı; o damga son yazan kazanır kuralıyla öbür bilgisayarın gerçek düzenlemesini yenebilirdi.
+--     Masaüstü yazarları değerleri InvoiceBlock.ColumnsOf'tan alır (yazar sözleşmesi): ölçüt ile okuma aynı bloğu görür.
 --     Vergi nosu iki yanda da boşsa blok boştur: boş bloğun parçasını doldurmak ya da boşu boşla değiştirmek düzenleme
 --     değildir (damgalansaydı taze damgalı boş blok kaldırma olarak öbür bilgisayarlara yayılırdı).
---   * SyncApplyGuard varken (sunucudan inen satır, taze bilgisayarın form oynatması) damga basılmaz, SyncSeq ilerlemez.
+--   * Kilit altında (SyncApplyGuard: sunucudan inen satır, taze bilgisayarın form oynatması) damga basılmaz; güncellemede
+--     SyncSeq ilerlemez, eklemede numara yine verilir (045: Customer_syncseq_ai kilide uymaz).
 --
 -- MEVCUT SATIRLAR DAMGALANMAZ, hiçbir kolon geri doldurulmaz: bugün hiçbir satırda fatura bilgisi yok; TCKN ve kargo
 -- adresi bloğa kopyalanmaz.
@@ -87,7 +91,8 @@ BEGIN
      WHERE rowid = new.rowid;
 END;
 
--- Blok tek birim: sekiz parçadan biri değişince tek damga. Vergi nosu iki yanda da boşsa blok boştur (bkz. başlık).
+-- Blok tek birim: sekiz parçadan biri değişince tek damga. Bayraklar FromColumns'un varsayılanıyla; vergi nosu iki
+-- yanda da boşsa blok boştur (bkz. başlık).
 CREATE TRIGGER Customer_stamp_invoice_au
 AFTER UPDATE OF InvoiceTitle, InvoiceTaxNumber, InvoiceTaxOffice, InvoiceEInvoiceDeclared,
                 InvoiceAddressSameAsShipping, InvoiceCity, InvoiceDistrict, InvoiceAddress
@@ -98,8 +103,8 @@ WHEN (NULLIF(TRIM(old.InvoiceTitle), '') IS NOT NULLIF(TRIM(new.InvoiceTitle), '
       OR NULLIF(TRIM(old.InvoiceCity), '') IS NOT NULLIF(TRIM(new.InvoiceCity), '')
       OR NULLIF(TRIM(old.InvoiceDistrict), '') IS NOT NULLIF(TRIM(new.InvoiceDistrict), '')
       OR NULLIF(TRIM(old.InvoiceAddress), '') IS NOT NULLIF(TRIM(new.InvoiceAddress), '')
-      OR old.InvoiceEInvoiceDeclared IS NOT new.InvoiceEInvoiceDeclared
-      OR old.InvoiceAddressSameAsShipping IS NOT new.InvoiceAddressSameAsShipping)
+      OR COALESCE(old.InvoiceEInvoiceDeclared, 0) IS NOT COALESCE(new.InvoiceEInvoiceDeclared, 0)
+      OR COALESCE(old.InvoiceAddressSameAsShipping, 1) IS NOT COALESCE(new.InvoiceAddressSameAsShipping, 1))
  AND (NULLIF(TRIM(old.InvoiceTaxNumber), '') IS NOT NULL OR NULLIF(TRIM(new.InvoiceTaxNumber), '') IS NOT NULL)
  AND new.InvoiceChangedAt IS old.InvoiceChangedAt
  AND NOT EXISTS (SELECT 1 FROM SyncApplyGuard)
