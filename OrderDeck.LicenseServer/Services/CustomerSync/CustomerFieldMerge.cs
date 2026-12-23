@@ -213,7 +213,11 @@ public static class CustomerFieldMerge
 
     /// <summary>Fatura bloğunu BÜTÜN yazar: vergi nosu boşsa sekiz parçanın hepsi
     /// boşalır (vergi nosuz blok boştur; yanında gelen parçalar yazılmaz),
-    /// değilse parçalar kolon sınırına kırpılır, şifreli vergi no kırpılmaz.</summary>
+    /// değilse parçalar kolon sınırına kırpılır, şifreli vergi no kırpılmaz.
+    /// "Kargo adresiyle aynı" bloğun fatura il/ilçe/adresini burada boşaltmaz:
+    /// blok projeksiyona yalnız itiş ucundan girer ve orada normalleştirilir
+    /// (<c>LicensesWpfCustomersSyncController.FieldsOf</c>); bu kural onu
+    /// satırlar arasında olduğu gibi taşır.</summary>
     private static void WriteInvoiceBlock(WpfCustomerProjection t, CustomerSyncFields f)
     {
         var taxNumber = Norm(f.InvoiceTaxNumberProtected);

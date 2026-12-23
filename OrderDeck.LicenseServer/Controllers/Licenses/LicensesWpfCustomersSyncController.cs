@@ -1136,7 +1136,16 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
     /// <para>Fatura bloğunun vergi nosu da aynı kuralla (spec 2026-12-23 §9):
     /// düz değer burada şifrelenir; yalnız ASCII rakam ve 10/11 hane değilse
     /// (<see cref="VknValidator.IsWellFormed"/>) blok HİÇ gelmemiş sayılır —
-    /// sekiz değer de damga da düşer, sunucudaki blok kalır.</para>
+    /// sekiz değer de damga da düşer, sunucudaki blok kalır. Boş vergi no
+    /// bozuk değildir: damgalıysa kaldırmadır ("Şirket faturasını kaldır").</para>
+    ///
+    /// <para>Blok kuralının "kargo adresiyle aynı" parçası da burada uygulanır
+    /// (her katmanda aynı kural): bayrak false değilse — null bayrağı masaüstü
+    /// <c>InvoiceBlock.FromColumns</c> "aynı" okur — fatura il, ilçe ve adresi
+    /// boşaltılır. Masaüstü yazarları bloğu zaten böyle gönderir
+    /// (<c>InvoiceBlock.ColumnsOf</c>); bu sunucunun kendi garantisidir.
+    /// Projeksiyona blok yalnız bu kapıdan girer; <see cref="CustomerFieldMerge"/>
+    /// ve yazım düzeltme onu satırlar arasında olduğu gibi taşır.</para>
     /// </summary>
     private CustomerSyncFields FieldsOf(SyncItem item)
     {
@@ -1148,7 +1157,10 @@ public sealed class LicensesWpfCustomersSyncController : ControllerBase
             tcknProtected: tcknOverlong ? null : _tckn.Protect(plain),
             invoiceTaxNumberProtected: invoiceMalformed ? null : _tckn.Protect(taxNumber));
         if (tcknOverlong) fields = fields with { TcknChangedAt = null };
-        return invoiceMalformed ? fields.Without(CustomerFieldUnits.Invoice) : fields;
+        if (invoiceMalformed) return fields.Without(CustomerFieldUnits.Invoice);
+        return fields.InvoiceAddressSameAsShipping == false
+            ? fields
+            : fields with { InvoiceCity = null, InvoiceDistrict = null, InvoiceAddress = null };
     }
 
     /// <summary>Format 2 birim kurallarıyla yazar (hedef kaydın kendisi de

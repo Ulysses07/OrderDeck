@@ -371,7 +371,9 @@ public sealed class UsernameFixFieldRulesTests
     /// T'nin bloğu (damgalı boş blok kaldırmadır); değilse R damgalıysa R'ninki; ikisi de damgasızsa R doluysa R'ninki, değilse
     /// T'ninki. Sonuç iki taraftan birinin bloğundan farklıysa blok bütün yazılır ve taze damgalanır (yönlendirmede T'nin
     /// damgası onu geri almaz); iki taraf aynıysa — vergi no çözülmüş değeriyle, şifresi farklı olsa da — birim değişmez.
-    /// Vergi no şifreli metniyle kopyalanır, yeniden şifrelenmez.
+    /// Vergi no şifreli metniyle kopyalanır, yeniden şifrelenmez: çözülemeyen (anahtar kaybı) vergi no da seçilen tarafın
+    /// şifreli metniyle birebir yazılır, boş değer yazılmaz. R'nin kaldırması (damgalı boş) T'nin damgasız bloğuna, eşit
+    /// damgada R'nin bloğu T'ninkine yenilmez.
     /// </summary>
     [Theory]
     [InlineData("T yeni")]
@@ -379,6 +381,10 @@ public sealed class UsernameFixFieldRulesTests
     [InlineData("T damgalı boş ve yeni")]
     [InlineData("ikisi damgasız, R boş")]
     [InlineData("iki taraf aynı, şifresi farklı")]
+    [InlineData("R damgalı boş, T damgasız dolu")]
+    [InlineData("eşit damga, farklı blok")]
+    [InlineData("R yeni, vergi nosu çözülemez")]
+    [InlineData("T yeni, vergi nosu çözülemez")]
     public void Fatura_blogu_damga_kuraliyla_tasinir_sonuc_farkliysa_taze_damgalanir(string scenario)
     {
         var (now, older, newer) = Moments();
@@ -391,6 +397,10 @@ public sealed class UsernameFixFieldRulesTests
             "ikisi damgasız, R boş" => (Row(r => SetInvoice(r, null)), Row(), "wrong", now),
             "iki taraf aynı, şifresi farklı" =>
                 (Row(r => SetInvoice(r, older, sameVkn)), Row(r => SetInvoice(r, newer, sameVkn)), "real", newer),
+            "R damgalı boş, T damgasız dolu" => (Row(r => SetInvoice(r, null)), Row(r => r.InvoiceChangedAt = newer), "real", now),
+            "eşit damga, farklı blok" => (Row(r => SetInvoice(r, older)), Row(r => SetInvoice(r, older)), "real", now),
+            "R yeni, vergi nosu çözülemez" => (Row(r => SetInvoice(r, older)), Row(r => SetInvoice(r, newer)), "real", now),
+            "T yeni, vergi nosu çözülemez" => (Row(r => SetInvoice(r, newer)), Row(r => SetInvoice(r, older)), "wrong", now),
             _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, "bilinmeyen senaryo"),
         };
         if (scenario == "iki taraf aynı, şifresi farklı")
@@ -399,6 +409,13 @@ public sealed class UsernameFixFieldRulesTests
             (wrong.InvoiceCity, wrong.InvoiceDistrict, wrong.InvoiceAddress) =
                 (real.InvoiceCity, real.InvoiceDistrict, real.InvoiceAddress);
             wrong.InvoiceTaxNumberProtected.Should().NotBe(real.InvoiceTaxNumberProtected, "ön koşul: şifreler farklı");
+        }
+        if (scenario.EndsWith("vergi nosu çözülemez", StringComparison.Ordinal))
+        {
+            // Anahtar kaybı: CfDJ8 önekli ama çözülemeyen yük, kazanan tarafta.
+            var winnerRow = winner == "wrong" ? wrong : real;
+            winnerRow.InvoiceTaxNumberProtected = $"CfDJ8{Guid.NewGuid():N}";
+            Tckn.Unprotect(winnerRow.InvoiceTaxNumberProtected).Should().BeNull("ön koşul: vergi no çözülemez");
         }
         var expected = InvoiceValues(winner == "wrong" ? wrong : real);
 

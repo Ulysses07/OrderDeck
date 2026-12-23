@@ -571,4 +571,33 @@ public sealed class WpfCustomerChangesFeedTests : IAsyncLifetime
         (item.Tckn, item.TcknChangedAt).Should().Be((tckn, (DateTimeOffset?)t));
         (item.Notes, item.NotesChangedAt).Should().Be(("kapıda teslim", (DateTimeOffset?)t));
     }
+
+    /// <summary>
+    /// Review Focus 4 — kaldırılmış blok ("Şirket faturasını kaldır": sekiz değer boş, damga dolu) akışta DAMGASIYLA gider;
+    /// öbür bilgisayarlar kaldırmayı ancak böyle uygular. Çözülemeyen bloktan farkı: vergi no kolonu boştur, şifreli değil —
+    /// boş vergi no "çözülemedi" sayılıp blok düşürülseydi kaldırma hiçbir bilgisayara inmezdi.
+    /// </summary>
+    [Fact]
+    public async Task Kaldirilmis_blok_akista_damgasiyla_gider_sekiz_alan_null()
+    {
+        var (client, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = MsNow(TimeSpan.FromDays(-1));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
+            db.WpfCustomerProjections.Add(new WpfCustomerProjection
+            {
+                Id = id, LicenseId = licenseId, Platform = "instagram", Username = "kaldirilmis-blok", UpdatedAt = t,
+                InvoiceChangedAt = t,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var item = await FeedItemAsync(client, licenseId, id);
+
+        item.InvoiceChangedAt.Should().Be(t, "kaldırma damgasıyla gider");
+        foreach (var property in InvoiceProperties().Where(p => p.Name != nameof(item.InvoiceChangedAt)))
+            property.GetValue(item).Should().BeNull($"kaldırılmış blok boştur ({property.Name})");
+    }
 }

@@ -640,16 +640,18 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
 
     private const string InvoiceTitle = "Örnek Tekstil Ltd. Şti.";
 
-    /// <summary>Biçim 2 öğe: ayrı fatura adresli, beyanı işaretli tam blok; <paramref name="taxNumber"/> düz (sunucu
-    /// şifreler). İsteğe bağlı not birimi aynı öğede başka bir birimin yazıldığını gösterir.</summary>
+    /// <summary>Biçim 2 öğe: beyanı işaretli tam blok, fatura il/ilçe/adresi dolu (varsayılan ayrı fatura adresli);
+    /// <paramref name="taxNumber"/> düz (sunucu şifreler). İsteğe bağlı not birimi aynı öğede başka bir birimin yazıldığını
+    /// gösterir. <paramref name="stamped"/> false ise blok damgasız gelir (geçmiş veri).</summary>
     private static object InvoiceItem(Guid id, string username, string? taxNumber, DateTimeOffset at,
-        string title = InvoiceTitle, string? notes = null, DateTimeOffset? notesAt = null) => new
+        string title = InvoiceTitle, string? notes = null, DateTimeOffset? notesAt = null,
+        bool? sameAsShipping = false, bool stamped = true) => new
     {
         id, platform = "instagram", username, updatedAt = at, format = 2,
         invoiceTitle = title, invoiceTaxNumber = taxNumber, invoiceTaxOffice = "Kadıköy",
-        invoiceEInvoiceDeclared = true, invoiceAddressSameAsShipping = false,
+        invoiceEInvoiceDeclared = true, invoiceAddressSameAsShipping = sameAsShipping,
         invoiceCity = "İzmir", invoiceDistrict = "Bornova", invoiceAddress = "Fatura Mah. 2. Sk. No 3",
-        invoiceChangedAt = at, notes, notesChangedAt = notesAt,
+        invoiceChangedAt = stamped ? at : (DateTimeOffset?)null, notes, notesChangedAt = notesAt,
     };
 
     /// <summary>Satırın fatura bloğu: sekiz değer ve damga, sabit sırayla.</summary>
@@ -813,6 +815,74 @@ public class LicensesWpfCustomersSyncControllerTests : IClassFixture<HookedApiFa
         InvoiceColumnsOf(existing).Should().Equal(before);
         existing.FullName.Should().Be("Örnek Müşteri", "biçim 1 öğe uygulandı (ApplyLegacy adı doldurdu)");
         InvoiceColumnsOf(rows.Single(p => p.Id == fresh)).Should().AllSatisfy(v => v.Should().BeNull());
+    }
+
+    /// <summary>
+    /// Blok kuralının "kargo adresiyle aynı" parçası itiş ucunda da uygulanır (plan Global Constraints, "her katmanda
+    /// aynı"): bayrak false değilse — null bayrağı masaüstü <c>InvoiceBlock.FromColumns</c> "aynı" okur — gelen fatura il,
+    /// ilçe ve adresi yazılmaz. Masaüstü yazarları bloğu zaten <c>InvoiceBlock.ColumnsOf</c> ile gönderir; bu, sunucunun
+    /// kendi garantisi: projeksiyona blok yalnız bu uçtan girer, birleştirme ve yazım düzeltme onu satırlar arasında olduğu
+    /// gibi taşır. Bloğun öbür parçaları, bayrak ve damga aynen yazılır.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public async Task Kargo_adresiyle_ayni_blokta_fatura_il_ilce_adresi_bos_yazilir(bool? sameAsShipping)
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var t = DateTimeOffset.UtcNow;
+
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-ayni", TestVkn.NewValid(), t, sameAsShipping: sameAsShipping));
+
+        var row = (await RowsAsync(licenseId)).Single();
+        new[] { row.InvoiceCity, row.InvoiceDistrict, row.InvoiceAddress }
+            .Should().AllSatisfy(v => v.Should().BeNull(), "kargo adresiyle aynı blokta fatura adresi boştur");
+        row.InvoiceAddressSameAsShipping.Should().Be(sameAsShipping);
+        (row.InvoiceTitle, row.InvoiceTaxOffice, row.InvoiceEInvoiceDeclared)
+            .Should().Be((InvoiceTitle, "Kadıköy", (bool?)true), "bloğun öbür parçaları yazılır");
+        row.InvoiceTaxNumberProtected.Should().NotBeNull();
+        row.InvoiceChangedAt.Should().BeCloseTo(t, TimeSpan.FromMilliseconds(1));
+    }
+
+    /// <summary>
+    /// Review Focus 4 — "Şirket faturasını kaldır" itişte: vergi nosu boş (null ya da yalnız boşluk) ve damgalı blok bozuk
+    /// değil, kaldırmadır (<c>VknValidator.IsWellFormed</c> boşu iyi biçimli sayar; "bozuk" dalına girseydi kaldırma
+    /// sunucuya hiç yazılmazdı). Sekiz kolon boşalır — öbür yedi parça gelse de yazılmaz — ve damga taşınır. Ardından aynı
+    /// tam bloğun eski damgalı yankısı da damgasız hâli de bloğu geri getirmez.
+    /// </summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("bosluk")]
+    public async Task Vergi_nosuz_damgali_blok_kaldirmadir_eski_ya_da_damgasiz_blok_geri_getirmez(string label)
+    {
+        var (client, _, licenseId) = await SetupAsync();
+        var id = Guid.NewGuid();
+        var vkn = TestVkn.NewValid();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-kaldir", vkn, t));
+        var removedAt = t.AddMinutes(1);
+        var emptyTaxNumber = label switch
+        {
+            "null" => null,
+            "bosluk" => "   ",
+            _ => throw new ArgumentOutOfRangeException(nameof(label), label, "bilinmeyen satır etiketi"),
+        };
+        async Task ShouldBeRemovedAsync(string because)
+        {
+            var row = (await RowsAsync(licenseId)).Single();
+            InvoiceColumnsOf(row).Take(8).Should().AllSatisfy(v => v.Should().BeNull(), because);
+            row.InvoiceChangedAt.Should().BeCloseTo(removedAt, TimeSpan.FromMilliseconds(1), because);
+        }
+
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-kaldir", emptyTaxNumber, removedAt));
+        await ShouldBeRemovedAsync("vergi nosuz damgalı blok kaldırmadır, damgasıyla yazılır");
+
+        // Aynı Id partide iki kez gelirse son giriş kazanır: iki gönderim ayrı partide.
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-kaldir", vkn, t));
+        await ShouldBeRemovedAsync("kaldırmadan eski damgalı blok onu geri getirmez");
+        await PostAsync(client, licenseId, InvoiceItem(id, "fatura-kaldir", vkn, t, stamped: false));
+        await ShouldBeRemovedAsync("damgasız blok kaldırılmış (damgalı boş) bloğu doldurmaz");
     }
 
     /// <summary>

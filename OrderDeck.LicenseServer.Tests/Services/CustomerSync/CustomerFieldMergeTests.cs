@@ -268,11 +268,14 @@ public sealed class CustomerFieldMergeTests
     [Fact]
     public void Bos_hedefe_damgali_kayit_tum_alanlariyla_gecer()
     {
-        // From() ya da Apply()'da unutulan bir alan burada yakalanır.
+        // Apply()'da unutulan bir alan burada yakalanır. From()'da unutulan alan iki taraftan da düştüğü için eşitlik
+        // onu göremez: fatura bloğu bu yüzden kolonlarıyla da karşılaştırılır.
         var src = Dolu(stamp: T1);
         var dst = new WpfCustomerProjection();
         CustomerFieldMerge.Apply(dst, CustomerSyncFields.From(src)).Should().BeTrue();
         CustomerSyncFields.From(dst).Should().Be(CustomerSyncFields.From(src));
+        InvoiceOf(dst).Should().Equal(InvoiceOf(src), "blok sekiz parçasıyla geçer");
+        dst.InvoiceChangedAt.Should().Be(T1);
     }
 
     [Fact]
@@ -282,8 +285,11 @@ public sealed class CustomerFieldMergeTests
         var dst = new WpfCustomerProjection();
         CustomerFieldMerge.Apply(dst, CustomerSyncFields.From(src)).Should().BeTrue();
         CustomerSyncFields.From(dst).Should().Be(CustomerSyncFields.From(src));
+        InvoiceOf(dst).Should().Equal(InvoiceOf(src), "blok sekiz parçasıyla dolar");
+        dst.InvoiceChangedAt.Should().BeNull("doldurma damgalamaz");
     }
 
+    /// <summary>Her birimi dolu satır; fatura bloğu ayrı fatura adresli, sekiz parçası dolu.</summary>
     private static WpfCustomerProjection Dolu(DateTimeOffset? stamp) => new()
     {
         FullName = "Ad Soyad", FullNameChangedAt = stamp,
@@ -298,6 +304,9 @@ public sealed class CustomerFieldMergeTests
         SmsConsent = true, SmsConsentChangedAt = stamp,
         IsBlacklisted = true, BlacklistReason = "sebep", BlacklistedAt = T1, BlacklistChangedAt = stamp,
         Notes = "not", NotesChangedAt = stamp,
+        InvoiceTitle = InvoiceTitle, InvoiceTaxNumberProtected = NewCipher(), InvoiceTaxOffice = "Kadıköy",
+        InvoiceEInvoiceDeclared = true, InvoiceAddressSameAsShipping = false,
+        InvoiceCity = "Ankara", InvoiceDistrict = "Çankaya", InvoiceAddress = "Fatura Cd. 2", InvoiceChangedAt = stamp,
     };
 
     // ── eski sürümün takma ad yedeği (R3-02) ────────────────────────────
