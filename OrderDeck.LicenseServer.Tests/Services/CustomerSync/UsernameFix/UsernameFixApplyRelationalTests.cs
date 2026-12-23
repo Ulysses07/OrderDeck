@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -59,16 +60,18 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) yalnız
-    /// kurulunca tetiklenir.</summary>
+    /// <summary>Kapatma anahtarı açık <see cref="RelationalApiFactory"/>; yarış kancası (<see cref="RaceSaveHook"/>) ve okuma
+    /// kancası (<see cref="ReadQueryHook"/>) yalnız kurulunca tetiklenir.</summary>
     private sealed class EnabledRelationalFactory(string connectionString) : RelationalApiFactory(connectionString)
     {
         public RaceSaveHook Hook { get; } = new();
 
+        public ReadQueryHook Queries { get; } = new();
+
         protected override IDictionary<string, string?> ExtraConfig =>
             new Dictionary<string, string?> { [EnabledKey] = "true" };
 
-        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook);
+        protected override void ConfigureDbContextOptions(DbContextOptionsBuilder opt) => opt.AddInterceptors(Hook, Queries);
     }
 
     /// <summary>
@@ -324,6 +327,210 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Kanıtlayan taşınan bağ bu işlemde R'ye geçer, süpürmeye kalmaz (spec §12): birleştirme çekirdeğinin bağ okumasından
+    /// sonra, yeniden kanıtın okumasından önce T'ye commit olan bağ izleyicide taze örnektir, değeri T'dir. Shopper'ın telefonu
+    /// R'yi kanıtlıyorsa (T'nin telefonu R'ye geçti) bağ ikinci kayıtta R'ye yazılır. Kanca: R'yi yazan ilk kayıtta okuma kancası
+    /// kurulur; yeniden kanıtın Shopper'la birleşen bağ okumasından hemen önce ayrı bir bağlam bağı ekler, sonra ikinci kaydın
+    /// kancası kurulur. Commit'ten sonraki hemen süpürme de T'de kalan bağı R'ye taşırdı; kanıt bu yüzden ikinci kaydın
+    /// izleyicisidir. Yerleşim de iddia edilir: kaydın taşınan bağ sayısı 0'dır, bağı çekirdek değil yeniden kanıt taşıdı. Kanca
+    /// çekirdeğin bağ okumasından önce tetiklenseydi çekirdek bağı kendisi taşır (sayı 1), test ayırt ediciliğini sessizce
+    /// yitirirdi.
+    /// </summary>
+    [Fact]
+    public async Task Arada_T_ye_baglanan_kanitlayan_bag_ayni_islemde_R_ye_gecer()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var shopper = await kit.ShopperAsync(phone);
+        var body = await kit.FixBodyAsync(wrong, real);
+        Guid? late = null;
+        var (firstWritesRealOnly, secondWritesLateToReal) = (false, false);
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Queries.Arm(
+                sql => sql.Contains("[ShopperBroadcasterLinks]", StringComparison.Ordinal)
+                       && sql.Contains("[Shoppers]", StringComparison.Ordinal),
+                async () =>
+                {
+                    late = await kit.LinkAsync(shopper, wrong.Platform, wrongName, wrong.Id);
+                    _factory.Hook.Once(second =>
+                    {
+                        secondWritesLateToReal = second.ChangeTracker.Entries<ShopperBroadcasterLink>().Any(e =>
+                            e.Entity.Id == late && e.State == EntityState.Modified && e.Entity.WpfCustomerId == real.Id);
+                        return Task.CompletedTask;
+                    });
+                });
+            return Task.CompletedTask;
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıtta kuruldu");
+        late.Should().NotBeNull("bağ yeniden kanıtın bağ okumasından hemen önce T'ye commit oldu");
+        (await kit.Sales.ReadDbAsync(db => db.CustomerUsernameFixRecords.AsNoTracking()
+                .Where(r => r.LicenseId == kit.LicenseId && r.WrongCustomerId == wrong.Id)
+                .Select(r => r.Links)
+                .SingleAsync()))
+            .Should().Be(0, "yerleşim: bağ çekirdeğin bağ okumasından sonra geldi, çekirdek taşımadı (kanca erken tetiklenseydi 1)");
+        secondWritesLateToReal.Should().BeTrue("arada gelen kanıtlayan bağ ikinci kayıtta R'ye yazılır");
+        (await kit.LinkTargetsAsync(late!.Value)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [late.Value] = real.Id }, "bağ R'de");
+    }
+
+    /// <summary>
+    /// Bekleyen bağların okuması kilit altında küçük kalır (spec §12): bağlarda anahtar kolonu olmadığı için adaylar lisansın
+    /// R'nin platformundaki bütün bekleyen bağlarıdır; izlenmeden okunur, anahtar ve telefon kanıtı bellekte süzülür, yalnız
+    /// tutanlar Id ile izlenerek yüklenir. Kanca K2: ikinci kaydın izleyicisinde bağlardan yalnız R'ye bağlanan durur; başka
+    /// adla bekleyen ve R'nin adıyla bekleyip telefonu R'yi kanıtlamayan bağ izlenmez (ikinci kaydın değişiklik taraması onlara
+    /// uğramaz) ve beklemede kalır.
+    /// </summary>
+    [Fact]
+    public async Task Bekleyen_baglardan_yalniz_baglanan_izlenir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var otherPhone = NewPhone(phone);
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        var bound = await kit.LinkAsync(await kit.ShopperAsync(phone), real.Platform, realName, boundTo: null);
+        var otherName = await kit.LinkAsync(await kit.ShopperAsync(otherPhone), real.Platform,
+            $"baska_{Guid.NewGuid():N}", boundTo: null);
+        var unproven = await kit.LinkAsync(await kit.ShopperAsync(NewPhone(phone, otherPhone)), real.Platform, realName,
+            boundTo: null);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var firstWritesRealOnly = false;
+        List<(Guid Id, EntityState State, Guid? Target)>? tracked = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(second =>
+            {
+                tracked = second.ChangeTracker.Entries<ShopperBroadcasterLink>()
+                    .Select(e => (e.Entity.Id, e.State, e.Entity.WpfCustomerId))
+                    .ToList();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıtta kuruldu, ikinci kayıtta koştu");
+        tracked.Should().Equal(new[] { (bound, EntityState.Modified, (Guid?)real.Id) },
+            "ikinci kaydın izleyicisinde bağlardan yalnız R'ye bağlanan durur");
+        (await kit.LinkTargetsAsync(bound, otherName, unproven)).Should().BeEquivalentTo(
+            new Dictionary<Guid, Guid?> { [bound] = real.Id, [otherName] = null, [unproven] = null },
+            "yalnız R'nin adıyla bekleyen ve R'yi kanıtlayan bağ bağlanır");
+    }
+
+    /// <summary>
+    /// Kalıcı kaydın anı (<c>At</c>) ile takma adın <c>CreatedAt</c>'i eşittir ve ikinci kayıttan hemen önce alınır (spec
+    /// §9 #8, §13): KVKK 3b silmesi <c>At</c>'i "anahtar o ana dek yalnız T'deydi" sınırı sayar (<c>CreatedAt &lt; At</c>).
+    /// Düzeltmenin başındaki an alınsaydı, eşleştiricinin düzeltme koşarken T'nin anahtarıyla yazdığı satır sınırın dışında
+    /// kalırdı; sınırı geç almak güvenli yöndür (commit'ten önce o anahtarda başka asıl kayıt doğamaz). Kanca K1: R'yi yazan ilk
+    /// kayıttan hemen önce saat okunur ve okuma kancası kurulur; kancanın tuttuğu, ilk kayıttan sonraki ilk gönderim okuması
+    /// düzeltmenin gönderim taramasıdır (<see cref="UsernameFixForms.MatchingAsync"/>), saat o komuttan hemen önce yeniden
+    /// okunur. Kaydın anı taramadan sonradır (yalnız ilk kayıttan sonra değil: birleştirmeden hemen sonra, yeniden kanıttan ve
+    /// taramadan önce alınan an düşerdi) ve denetim satırının anından sonra değildir.
+    /// </summary>
+    [Fact]
+    public async Task Kayit_ve_takma_ad_ani_ikinci_kayittan_hemen_once_alinir()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone());
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var firstWritesRealOnly = false;
+        var beforeFirst = DateTimeOffset.MaxValue;
+        DateTimeOffset? beforeScan = null;
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            beforeFirst = DateTimeOffset.UtcNow;
+            _factory.Queries.Arm(sql => sql.Contains("[IntakeFormSubmissions]", StringComparison.Ordinal), () =>
+            {
+                beforeScan = DateTimeOffset.UtcNow;
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        });
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        firstWritesRealOnly.Should().BeTrue("kanca R'yi yazan ilk kayıttan önce koştu");
+        beforeScan.Should().NotBeNull("gönderim taraması R'yi yazan ilk kayıttan sonra koştu");
+        var written = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Record = await db.CustomerUsernameFixRecords.AsNoTracking()
+                .SingleAsync(r => r.LicenseId == kit.LicenseId && r.WrongCustomerId == wrong.Id),
+            Alias = await db.CustomerUsernameAliases.AsNoTracking()
+                .SingleAsync(a => a.LicenseId == kit.LicenseId && a.SourceCustomerId == wrong.Id),
+            AuditAt = await db.AuditLogs.AsNoTracking()
+                .Where(a => a.AdminId == kit.TenantId && a.EventType == AuditEvents.CustomerUsernameFix)
+                .Select(a => a.OccurredAt)
+                .SingleAsync(),
+        });
+        written.Alias.CreatedAt.Should().Be(written.Record.At, "takma ad ve kayıt aynı anı taşır");
+        written.Record.At.Should().BeAfter(beforeFirst, "an R'yi yazan ilk kayıttan sonra alınır");
+        written.Record.At.Should().BeAfter(beforeScan!.Value, "an gönderim taramasından sonra, ikinci kayıttan hemen önce alınır");
+        written.Record.At.Should().BeOnOrBefore(written.AuditAt, "an ikinci kaydın denetim satırından önce alınır");
+    }
+
+    /// <summary>
+    /// Düzeltmenin atomikliği denetim servisinin sözleşmesine dayanır (<see cref="IAuditService"/>: çağıranın işleminde
+    /// kaydeder, istisnayı yutmaz): ikinci kayıt denetim satırının kaydıdır. Servis bir gün kaydetmezse (istisnayı yutan "en iyi
+    /// çaba" sürümü gibi) T'nin yönlendirmesi, taşınanlar, takma ad ve kayıt izleyicide kalır, commit yalnız R'nin ilk kaydını
+    /// yazardı. Koruma: denetimden sonra izleyicide değişiklik kalmışsa istisna; istek 500, işlem geri alınır: R ve T ilk
+    /// hâlinde, takma ad ve kayıt yok. Kaydetmeyen denetim, aynı veritabanını kullanan kopya host'a konur.
+    /// </summary>
+    [Fact]
+    public async Task Denetim_kaydetmezse_duzeltme_geri_alinir_yarim_yazim_yok()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var wrong = await kit.RowAsync(wrongName, NewPhone(), shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore) = (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real));
+
+        HttpStatusCode status;
+        Exception? root = null;
+        await using (var host = _factory.WithWebHostBuilder(b =>
+                         b.ConfigureTestServices(s => s.AddScoped<IAuditService, UnsavedAudit>())))
+        {
+            using var client = host.CreateClient();
+            client.DefaultRequestHeaders.Authorization = kit.Sales.Client.DefaultRequestHeaders.Authorization;
+            try
+            {
+                using var resp = await kit.PostFixAsync(wrong.Id, body, client);
+                status = resp.StatusCode;
+            }
+            catch (Exception e)
+            {
+                // TestServer işlenmemiş istisnayı istemciye fırlatır; prod'da 500.
+                (status, root) = (HttpStatusCode.InternalServerError, e.GetBaseException());
+            }
+        }
+
+        status.Should().Be(HttpStatusCode.InternalServerError, "kaydetmeyen denetim düzeltmeyi yarım commit ettirmez");
+        root.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain("ikinci kayd");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0 }, "takma ad ve kayıt yazılmaz");
+    }
+
+    /// <summary>
     /// Takma ad, kalıcı kayıt, gönderim listesi ve denetim satırı düzeltmenin geri kalanıyla tek işlemdedir (spec §10 adım 6,
     /// §13), kanca K2: R'yi yazan ilk kayıttan sonra ikinci kayıt (denetim satırının kendi kaydı; T'yi ve dört izi birlikte
     /// yazar) düşer. İstek 500 olur; işlem geri alınır: R, T ve T'nin siparişi ilk hâlinde, takma ad, kayıt, liste ve denetim
@@ -455,6 +662,26 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<SalesChangesFeed>()
             .ReadAsync(_kit.LicenseId, afterSeq, SalesChangesFeed.MaxTake, CancellationToken.None);
+    }
+
+    /// <summary>Kaydetmeyen denetim servisi: istisnayı yutan ya da kaydı sonraya bırakan bir sürümün eşi. Hiçbir şey yazmaz,
+    /// izleyiciye de eklemez.</summary>
+    private sealed class UnsavedAudit : IAuditService
+    {
+        public Task LogAsync(
+            string eventType, string targetType, string? targetId, object? details = null, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogLoginAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogLogoutAsync(Guid adminId, string username, string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public Task LogCustomerEventAsync(
+            Guid customerId, string customerEmail, string eventType, string targetType, string? targetId, object? details,
+            string? ipAddress, CancellationToken ct = default) =>
+            Task.CompletedTask;
     }
 
     /// <summary>

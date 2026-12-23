@@ -161,13 +161,17 @@ public sealed class CustomerMergeCoreRelationalTests : IAsyncLifetime
         (await ReadAsync(olderCopy.Id)).MergedIntoId.Should().Be(real.Id, "zincir kalmaz: eski kopya doğrudan R'yi gösterir");
     }
 
-    [Fact]
-    public async Task SaveCanonicalFirst_ile_kopyanin_ChangeSeqi_asildan_buyuktur()
+    [Theory]
+    [InlineData("T-kucuk")]
+    [InlineData("R-kucuk")]
+    public async Task SaveCanonicalFirst_ile_kopyanin_ChangeSeqi_asildan_buyuktur(string smallerKey)
     {
-        // Tek SaveChanges'te EF aynı tablonun UPDATE'lerini anahtar sırasıyla yazar. R'nin anahtarı T'ninkinden sonra
-        // gelir: seçenek olmasa R, T'den sonra yazılır ve ChangeSeq'i büyük olurdu. Seçenekle R ayrı kayıtta önce
-        // yazılır; her bilgisayar R'yi T'nin yönlendirmesinden önce alır (spec §10 adım 5).
-        var (wrongId, realId) = OrderedIds();
+        // Tek SaveChanges'te EF'in aynı tablodaki UPDATE sırası (bugün anahtar sırası) bir EF ayrıntısıdır, bu ağaçta sabit
+        // değildir: test iki Id sırasında da koşar. Seçenek olmasa sıralardan birinde R, T'den sonra yazılır ve ChangeSeq'i
+        // büyük olurdu (bugün T'nin anahtarı küçükken). Seçenekle R her sırada ayrı kayıtta önce yazılır; her bilgisayar R'yi
+        // T'nin yönlendirmesinden önce alır (spec §10 adım 5).
+        var (smaller, larger) = OrderedIds();
+        var (wrongId, realId) = smallerKey == "T-kucuk" ? (smaller, larger) : (larger, smaller);
         var phone = TestPhone.NewE164();
         WpfCustomerProjection real = null!, wrong = null!;
         var licenseId = await SeedAsync(lic =>

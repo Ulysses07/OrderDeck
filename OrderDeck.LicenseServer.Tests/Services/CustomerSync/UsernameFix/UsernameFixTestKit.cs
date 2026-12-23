@@ -528,11 +528,12 @@ public sealed class UsernameFixTestKit
 
     /// <summary>
     /// Kitin lisansına bağlı, verilen kutucuklu bir eleman: güncel panelle giriş yapmış istemcisi ve Id'si. Kitin fabrikası
-    /// kutucuklu lisansın panel eşiğini bağlamalı (<see cref="OperatorPanelApiFactory"/>). Giriş sözcüğü her çağrıda üretilir.
+    /// kutucuklu lisansın panel eşiğini bağlamalı (<see cref="OperatorPanelApiFactory"/>). Giriş sözcüğü her çağrıda üretilir;
+    /// e-posta verilmezse o da (verilen küçük harfli olmalı: giriş e-postayı küçük harfe çevirip arar).
     /// </summary>
-    public async Task<(HttpClient Client, Guid OperatorId)> StaffAsync(PanelSection sections)
+    public async Task<(HttpClient Client, Guid OperatorId)> StaffAsync(PanelSection sections, string? email = null)
     {
-        var email = $"{Guid.NewGuid():N}@example.test";
+        email ??= $"{Guid.NewGuid():N}@example.test";
         var phrase = $"t-{Guid.NewGuid():N}";
         var operatorId = Guid.NewGuid();
         using (var scope = _factory.Services.CreateScope())

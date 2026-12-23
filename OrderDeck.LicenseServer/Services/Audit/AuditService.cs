@@ -6,6 +6,11 @@ using Microsoft.AspNetCore.Http;
 
 namespace OrderDeck.LicenseServer.Services.Audit;
 
+/// <summary>
+/// Denetim satırı yazıcısı (<see cref="IAuditService"/>). Her çağrı satırı istek kapsamındaki bağlama ekler ve o bağlamın
+/// <c>SaveChangesAsync</c>'ini çağırır: çağıranın işleminde kaydeder, istisnayı yutmaz (sözleşme
+/// <see cref="IAuditService.LogCustomerEventAsync"/>'te; yazım düzeltmesinin ikinci kaydı buna dayanır).
+/// </summary>
 public sealed class AuditService : IAuditService
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
