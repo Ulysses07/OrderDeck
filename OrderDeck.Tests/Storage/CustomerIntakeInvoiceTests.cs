@@ -60,15 +60,16 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
         title, taxNumber, taxOffice, EInvoiceDeclared: false, AddressSameAsShipping: true,
         City: null, District: null, Address: null);
 
-    /// <summary>Instagram + TikTok kimlikli form.</summary>
-    private string Form(long at, InvoiceBlock? invoice, string? tckn = null, IntakeApplyMode mode = IntakeApplyMode.Stamped)
-        => FormFor(new[] { ("instagram", IgHandle), ("tiktok", TtHandle) }, at, invoice, tckn, mode);
+    /// <summary>Instagram + TikTok kimlikli form. Dönen: formun grubu.</summary>
+    private string Form(long at, InvoiceBlock? invoice, string? tckn = null, IntakeApplyMode mode = IntakeApplyMode.Stamped,
+        string? phone = null)
+        => FormFor(new[] { ("instagram", IgHandle), ("tiktok", TtHandle) }, at, invoice, tckn, mode, phone);
 
     private string FormFor((string Platform, string Username)[] identities, long at, InvoiceBlock? invoice,
-        string? tckn = null, IntakeApplyMode mode = IntakeApplyMode.Stamped)
+        string? tckn = null, IntakeApplyMode mode = IntakeApplyMode.Stamped, string? phone = null)
         => _repo.UpsertPersonFromIntake(
             identities.Select(i => (i.Platform, i.Username, (string?)null)).ToList(),
-            FullName, "Kargo Sk. 3", phone: null, email: null, tckn, whatsAppConsent: false, smsConsent: false,
+            FullName, "Kargo Sk. 3", phone: phone, email: null, tckn, whatsAppConsent: false, smsConsent: false,
             nowUnix: 1000, formId: Guid.NewGuid(), submittedAtMs: at, mode: mode, invoice: invoice);
 
     /// <summary>Sohbetten açılmış gibi, bloksuz satır.</summary>
@@ -131,18 +132,26 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
         Form(T1, invoice: null, tckn: tckn);
         var block = SeparateAddress(TestVkn.NewValid());
 
-        // Kurumsal formda TCKN alanı gönderilmez (spec §6).
-        Form(T2, block);
+        // Kurumsal formda TCKN alanı gönderilmez (spec §6). Üçüncü kimliğin (Facebook) satırını Kurumsal form açar.
+        FormFor(new[] { ("instagram", IgHandle), ("tiktok", TtHandle), ("facebook", IgHandle) }, T2, block);
+        var opened = IdOf("facebook", IgHandle);
 
-        foreach (var id in Rows())
+        foreach (var id in Rows().Append(opened))
         {
             var c = _repo.GetById(id)!;
             c.Invoice.Should().Be(block, "blok formdaki her kimlik satırına bütün yazılır");
             c.InvoiceChangedAt.Should().Be(T2, "damga formun gönderim anı, işleme anı değil");
             c.FullName.Should().Be(FullName, "unvan Ad Soyad'a yazılmaz (termal etiket, WhatsApp adı)");
-            c.DisplayName.Should().Be(FullName, "unvan takma ada da yazılmaz");
             Stamp(id, "FullNameChangedAt").Should().Be(T2, "Kurumsal formun Ad Soyad'ı yine yazılır");
-            c.Tckn.Should().Be(tckn, "Kurumsal formda TCKN yok: kayıtlı TCKN'ye dokunulmaz");
+        }
+
+        // Takma ad yalnız boşken yazılır (IntakeUpdateSql): Bireysel formun açtığı satırlarda zaten dolu. Unvanın takma
+        // ada sızmadığı ancak Kurumsal formun açtığı satırda görülür.
+        _repo.GetById(opened)!.DisplayName.Should().Be(FullName, "unvan takma ada yazılmaz");
+
+        foreach (var id in Rows())
+        {
+            _repo.GetById(id)!.Tckn.Should().Be(tckn, "Kurumsal formda TCKN yok: kayıtlı TCKN'ye dokunulmaz");
             Stamp(id, "TcknChangedAt").Should().Be(T1);
         }
     }
@@ -253,6 +262,27 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
         GuardRows().Should().Be(0);
     }
 
+    [Theory]
+    [InlineData(IntakeApplyMode.Stamped)]
+    [InlineData(IntakeApplyMode.FillOnly)]
+    public void Telefonla_gruba_cekilen_formdisi_satira_blok_yazilmaz(IntakeApplyMode mode)
+    {
+        // Blok yalnız formdaki kimlik satırlarına yazılır (spec §8): formun telefonuyla gruba çekilen öbür satırı kişi
+        // düzeyi okuma (InvoiceBlockRule) kapsar. Telefonla gruplama iki kipte de o satıra yalnız grubu yazar.
+        var phone = TestPhone.NewE164();
+        var chat = Chat("facebook", IgHandle);                          // formda olmayan kimlik, formun telefonu
+        _repo.UpdatePhone(chat, phone).Should().Be(1);
+        var block = SeparateAddress(TestVkn.NewValid());
+
+        var groupId = Form(T1, block, mode: mode, phone: phone);
+
+        _repo.GetById(chat)!.GroupId.Should().Be(groupId, "ön koşul: sohbet satırı telefonla formun grubuna çekildi");
+        foreach (var column in BlockColumns.Append("InvoiceChangedAt"))
+            Column(chat, column).Should().BeNull($"{mode}: {column} formda olmayan satıra yazılmaz");
+        foreach (var id in Rows())
+            _repo.GetById(id)!.Invoice.Should().Be(block, "ön koşul: formun satırları bloğu taşır");
+    }
+
     [Fact]
     public void Silinmis_satira_ve_mezar_tasli_yeni_satira_blok_yazilmaz()
     {
@@ -334,15 +364,18 @@ public sealed class CustomerIntakeInvoiceTests : IDisposable
     public void Yalniz_blogu_yazilan_satir_gonderime_girer()
     {
         // Damgalı kip: öbür birimleri aynı damgalı form (eski sürümün bloğu bilmeden uyguladığı form yeniden uygulanınca)
-        // yalnız damgasız boş bloğu yazar.
+        // yalnız damgasız boş bloğu yazar. Burada kanıtlanan bloğun formun damgasıyla yazılmasıdır, gönderim değil:
+        // IntakeUpdateSql bütün birim kolonlarını SET'te taşıdığı için satırı her uygulamada (eşit damgalı yankıda bile)
+        // gönderime koyar. Yalnız blok kolonlarını yazan bir yazımın gönderime girmesini göç 056'nın Customer_syncseq_au
+        // listesi sağlar (CustomerInvoiceBlockMigrationTests.Yalniz_blok_degisince_blok_damgalanir_ve_SyncSeq_ilerler).
         Form(T1, invoice: null);
         var stamped = IdOf("instagram", IgHandle);
-        var before = Seq(stamped);
+        var block = SeparateAddress(TestVkn.NewValid());
 
-        Form(T1, SeparateAddress(TestVkn.NewValid()));
+        Form(T1, block);
 
+        _repo.GetById(stamped)!.Invoice.Should().Be(block, "öbür birimleri eşit damgalı formda da boş blok yazılır");
         Stamp(stamped).Should().Be(T1);
-        Pushed(before).Should().Contain(stamped, "yalnız bloğu yazılan satır da sunucuya gider");
 
         // Doldurma kipi: satır yalnız en az bir birimi doluyorsa eşleşir (değişmeyen satır gönderilmez). Tek doldurulan
         // birimi blok olan satır da eşleşmeli.
