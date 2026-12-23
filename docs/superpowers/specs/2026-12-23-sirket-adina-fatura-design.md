@@ -23,6 +23,7 @@ Ekrandaki ad "Şirket adına fatura"dır. "Ticari fatura" ifadesi bilerek kullan
 
 - K1: Kayıt formuna ayrı bir şirket faturası bölümü eklenir.
 - K2: Bölümde "Fatura adresi kargo adresiyle aynı" kutusu olur; işareti kaldırılırsa ayrı il, ilçe ve adres sorulur.
+- K3: Bölüm sade tutulur ("vergi numarası ve unvan yetmiyor mu?"): işletme türü ve işletme sahibinin adı ayrıca sorulmaz. Vergi dairesi kanun gereği üçüncü alan olarak kalır (Claude'un önerisi).
 
 ## 4. Hedefler, hedef dışı, ters hedefler
 
@@ -56,14 +57,12 @@ Seçim: A (yaklaşım seçimini sahip bize bıraktı; gerekçe: bugünkü alanla
 Bölüm, "TC Kimlik No" alanından sonra, WhatsApp/SMS izinlerinden önce gelir.
 
 ```
-[ ] Şirket ya da şahıs işletmesi adına fatura istiyorum
+[ ] Şirket adına fatura istiyorum
 
   (işaretlenince açılır)
   Fatura bilgileri
-  İşletme türü    (•) Şirket (Ltd., A.Ş. …)   ( ) Şahıs işletmesi
   Unvan *         [ Vergi levhasındaki unvan                 ]
-  Vergi no *      [ 10 hane ]          (şahısta: "TC kimlik no *  [ 11 hane ]")
-  (şahısta)       İşletme sahibinin adı soyadı *  [            ]
+  Vergi no *      [ 10 hane · şahıs işletmesinde 11 haneli TC ]
   Vergi dairesi * [                                          ]
   [x] Fatura adresi kargo adresiyle aynı
       (işareti kaldırılınca)  Fatura ili *  [▼]  Fatura ilçesi *  [▼]
@@ -72,8 +71,9 @@ Bölüm, "TC Kimlik No" alanından sonra, WhatsApp/SMS izinlerinden önce gelir.
 
 Kurallar:
 - Kutu varsayılan işaretsizdir. İşaretsizken bölümün girdileri `disabled`'dır (tarayıcı gizli zorunlu alanla gönderimi durdurmaz); JavaScript kapalıyken de doğru davranış sunucunun kararıdır.
-- **Şirket:** unvan (en çok 200), vergi no (tam 10 rakam, kontrol hanesi doğrulanır), vergi dairesi (en çok 100, serbest metin) zorunlu.
-- **Şahıs işletmesi:** unvan, işletme sahibinin TC kimlik nosu (11 hane, bugünkü `TcknValidator`), işletme sahibinin adı soyadı (en çok 200) ve vergi dairesi zorunlu. Şahıs işletmesinin vergi kimlik numarası sahibinin TC kimlik nosudur; 10 haneli eski numara kabul edilmez (şahıs seçiliyken 10 hane girilirse "Şahıs işletmesinde vergi no TC kimlik nonuzdur" iletisi).
+- Üç alan zorunlu: unvan (en çok 200), vergi no, vergi dairesi (en çok 100, serbest metin). Vergi dairesi kanunen faturada bulunmalı (VUK 230/3: mükellef alıcının vergi dairesi ve numarası); onu bırakmak faturayı eksik yapar.
+- İşletme türü ayrıca sorulmaz; vergi nosunun uzunluğundan anlaşılır (sahibin isteği: "vergi numarası ve unvan yetmiyor mu", 23.12): **10 hane** = şirket (VKN, kontrol hanesi doğrulanır); **11 hane** = şahıs işletmesi (sahibinin TC kimlik nosu, bugünkü `TcknValidator`). Başka uzunlukta ileti: "Vergi no şirkette 10 hane, şahıs işletmesinde 11 haneli TC kimlik no olmalı."
+- Şahıs işletmesinde faturadaki ad soyad formun "Ad Soyad" alanıdır (formu işletme sahibinin doldurduğu varsayılır; ayrı bir sahip adı sorulmaz). Başkası doldurduysa fatura yanlış adla çıkabilir; kabul (bölüm 14).
 - **Fatura adresi:** "kargo adresiyle aynı" varsayılan işaretli. İşareti kaldırılırsa il ve ilçe bugünkü `TurkeyRegions` listesinden, adres en çok 500; üçü zorunlu.
 - E-posta ayrıca sorulmaz; e-Arşiv'in elektronik iletimi formdaki e-postayla yapılır.
 - VKN kontrol hanesi algoritması GİB'in yayımladığı bir belgede bulunamadı; yaygın kullanılan algoritma uygulanır (kurucu birden çok bağımsız kaynaktan doğrular). Kontrolün tutması numaranın gerçek olduğunu göstermez; sorumluluk satıcıdadır.
@@ -84,15 +84,15 @@ Kurallar:
 
 ## 7. Sunucu
 
-- `IntakeFormSubmission`'a yalnız nullable kolonlar (genişlet; eski imaja geri dönüşte yok sayılır): `InvoiceKind` (`null` = şirket bilgisi yok: kutu işaretsiz, anahtar kapalı ya da bu özellikten önceki form; `company`; `sole`), `InvoiceTitle`, `InvoiceTaxNumberProtected` (TCKN ile aynı koruma, 512, şifreli metin asla kırpılmaz), `InvoiceOwnerName`, `InvoiceTaxOffice`, `InvoiceAddressSameAsShipping`, `InvoiceCity`, `InvoiceDistrict`, `InvoiceAddress`.
+- `IntakeFormSubmission`'a yalnız nullable kolonlar (genişlet; eski imaja geri dönüşte yok sayılır): `InvoiceTitle`, `InvoiceTaxNumberProtected` (TCKN ile aynı koruma, 512, şifreli metin asla kırpılmaz), `InvoiceTaxOffice`, `InvoiceAddressSameAsShipping`, `InvoiceCity`, `InvoiceDistrict`, `InvoiceAddress`. Vergi no boşsa (kutu işaretsiz, anahtar kapalı ya da bu özellikten önceki form) gönderimde şirket bilgisi yoktur; tür vergi nosunun uzunluğundan türetilir, ayrı kolon yok.
 - Akış (`SubmissionBody` ve `IntakeFormSubmissionDto`) yeni alanları sona ekler; vergi no çözülmüş gider (bugün TCKN gibi). İki tipin alan adları bir eşlik testiyle bağlanır.
-- Kapatma anahtarı `IntakeForm:CompanyInvoiceEnabled`, varsayılan `false`. Kapalıyken bölüm çizilmez, gelen değerler düşürülür ve `InvoiceKind` `null` kalır (masaüstü hiçbir şey yapmaz).
+- Kapatma anahtarı `IntakeForm:CompanyInvoiceEnabled`, varsayılan `false`. Kapalıyken bölüm çizilmez, gelen değerler düşürülür ve fatura kolonları boş kalır (masaüstü hiçbir şey yapmaz).
 - Projeksiyona yeni blok birimi (bölüm 9).
 
 ## 8. Masaüstü
 
 - Göç 055: `Customer`'a blok kolonları + tek blok damgası (`InvoiceChangedAt`); 045'in tetikleyicileri yeni kolonları da kapsayacak biçimde yeniden kurulur (`Customer_syncseq_au`'nun kolon listesi dahil; yoksa yalnız bloğu değişen satır sunucuya gitmez). Tetikleyicilerde yalnız yerleşik SQL.
-- Form uygulaması: `InvoiceKind` `company` ya da `sole` ise blok kişinin formdaki bütün satırlarına bütün olarak yazılır (damga formun `SubmittedAt`'i); `null` ise bloğa dokunulmaz. Taze bilgisayardaki doldurma (U14) yalnız boş ve damgasız bloğu doldurur.
+- Form uygulaması: gönderimde vergi no doluysa blok kişinin formdaki bütün satırlarına bütün olarak yazılır (damga formun `SubmittedAt`'i); boşsa bloğa dokunulmaz. Taze bilgisayardaki doldurma (U14) yalnız boş ve damgasız bloğu doldurur.
 - Kaldırma: kartta "Şirket faturasını kaldır" düğmesi (onay sorulur). Kişinin bütün canlı satırlarında bloğu damgalı boş yapar ve senkronla bütün bilgisayarlara yayılır. Müşteri şirket faturasından vazgeçtiğini yayıncıya söyler, yayıncı bu düğmeye basar. Masaüstündeki tek fatura bilgisi düzenlemesi budur.
 - Kişi düzeyi okuma (kart ve rapor için TEK kural; "grup her yerde tek kişi" kararıyla uyumlu): blok, kişinin (GroupId) bütün silinmemiş satırları arasında damgası en yeni olandan, BÜTÜN olarak okunur. Damgalı boş blok da bir değerdir (kaldırılmış). Böylece formu Instagram'la doldurup telefonla aynı gruba düşmüş TikTok hesabından alışveriş yapan müşterinin faturası da şirkete kesilir. Rapor bunun için dönemin satırlarıyla sınırlı kalmayan, grubun bütün satırlarını okuyan bir sorgu kullanır.
 - Tek seferlik yetişme: yeni sürümün ilk açılışında, eski sürümün geçtiği formların ve müşteri değişikliklerinin fatura bloğu bir kez yeniden alınır (yöntem kurucunun; `BackfillFullNamesOnceAsync` emsali). Gönderim imleci sıfırlanmamalı.
@@ -100,7 +100,7 @@ Kurallar:
 - Dönem Raporu, bloğu dolu kişide:
   - Blok yukarıdaki kişi düzeyi kuralıyla seçilir (alan alan değil).
   - 24 ← vergi no. Baştaki sıfırı yoksa bugünkü TCKN gibi sayı; 0 ile başlıyorsa metin hücre (sıfır korunur). 11111111111 yer tutucusu şirket satırına hiçbir zaman yazılmaz.
-  - Şirket: 25 ← unvanın tamamı, 26 boş. Şahıs işletmesi: 25/26 ← işletme sahibinin adı soyadı (son boşluktan bölünür, bugünkü kişi kuralı); unvanın şablondaki yeri sahibin muhasebecisinden öğrenilir (bölüm 12).
+  - Şirket (10 hane): 25 ← unvanın tamamı, 26 boş. Şahıs işletmesi (11 hane): 25/26 ← kişinin Ad Soyad'ı (son boşluktan bölünür, bugünkü kişi kuralı); unvanın şablondaki yeri sahibin muhasebecisinden öğrenilir (bölüm 12), o zamana dek unvan kartta ve Detay sayfasında görünür.
   - 35 ← vergi dairesi.
   - 28–30 ← fatura adresi ayrıysa fatura adresi, değilse kargo adresi.
   - Detay sayfasına Fatura türü, Unvan, Vergi no, Vergi dairesi sütunları; zorunlu blok alanı eksikse satır "Eksik".
@@ -146,4 +146,5 @@ Cevaplar yalnız Excel çıktısını (bölüm 8) değiştirebilir; bloğun alan
 - Kontrol hanesi algoritması resmi bir yayına dayanmıyor; yanlışsa geçerli bir vergi nosu reddedilir. Kurucu algoritmayı birden çok bağımsız kaynakla ve bilinen herkese açık örneklerle (depoya yazılmadan) doğrular.
 - Ortak şirket telefonu kullanan farklı kişiler bugünkü telefonla gruplama kuralıyla tek kişiye düşebilir; faturaları tek satırda birleşir. Bugün de var; şirket alıcılarında olasılığı artar. Kabul.
 - Blok kişinin bütün faturalarına uygulanır; tek bir alışveriş için kişisel fatura isteyen müşteride yayıncı bloğu kaldırır ya da o satırı Excel'de elle düzeltir. Masaüstünde düzenleme hedef dışı. Kabul.
+- Şahıs işletmesinde faturadaki ad, formu dolduran kişinin Ad Soyad'ıdır; formu işletme sahibi yerine bir çalışan doldurduysa fatura sahibin TC'siyle ama çalışanın adıyla çıkar. Seyrek; yayıncı Excel'de düzeltir. Kabul (sahibin sadelik isteği, 23.12).
 - Dönem Raporu müşteri bilgisini aktarım anında okur; geçmiş bir dönemin yeniden aktarımı sonradan girilen bloğu kullanır. Bugünkü alanlarda da böyle. Kabul.
