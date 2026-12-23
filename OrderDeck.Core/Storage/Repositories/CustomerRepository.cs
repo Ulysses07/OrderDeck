@@ -1053,7 +1053,14 @@ public sealed class CustomerRepository
         FullName: r.FullName,
         City: r.City,
         District: r.District,
-        SyncSeq: r.SyncSeq);
+        SyncSeq: r.SyncSeq,
+        Invoice: InvoiceBlock.FromColumns(
+            r.InvoiceTitle, r.InvoiceTaxNumber, r.InvoiceTaxOffice,
+            Flag(r.InvoiceEInvoiceDeclared), Flag(r.InvoiceAddressSameAsShipping),
+            r.InvoiceCity, r.InvoiceDistrict, r.InvoiceAddress),
+        InvoiceChangedAt: r.InvoiceChangedAt);
+
+    private static bool? Flag(long? value) => value is null ? null : value != 0;
 
     private sealed class Row
     {
@@ -1082,6 +1089,15 @@ public sealed class CustomerRepository
         public string? City { get; init; }
         public string? District { get; init; }
         public long SyncSeq { get; init; }
+        public string? InvoiceTitle { get; init; }
+        public string? InvoiceTaxNumber { get; init; }
+        public string? InvoiceTaxOffice { get; init; }
+        public long? InvoiceEInvoiceDeclared { get; init; }
+        public long? InvoiceAddressSameAsShipping { get; init; }
+        public string? InvoiceCity { get; init; }
+        public string? InvoiceDistrict { get; init; }
+        public string? InvoiceAddress { get; init; }
+        public long? InvoiceChangedAt { get; init; }
     }
 
     /// <summary>
