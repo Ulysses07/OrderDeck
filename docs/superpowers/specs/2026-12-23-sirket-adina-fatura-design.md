@@ -125,7 +125,7 @@ Kurallar:
 - Aydınlatma paragrafı ve gizlilik politikasının iki kopyası (`_GizlilikPolitikasi.cshtml` ve `web/app/(tr)/gizlilik-politikasi/page.tsx`; İngilizce sayfanın tarih eşliği) yeni veri kategorisini, amacı (faturanın düzenlenmesi ve alıcıya iletilmesi), hukuki sebebi (kanuni yükümlülük: VUK fatura hükümleri) ve aktarılanları (yayıncının e-fatura entegratörü, GİB) yazar. `KvkkNotice.TextVersion` artar.
 - Onay kutusu eklenmez: hukuki sebep açık rıza değildir, aydınlatmada yalnız "okudum" beyanı alınır (bugünkü kutu yeter).
 - Metin değişikliği yayına çıktığında açık sekmeler yeniden onay ister; bu yüzden yayın penceresi dışında çıkar. Politika metni yayından önce sahibe gösterilir.
-- Avukat onayı bekleyen yeni metin taslağı (PR #549, birleştirilmeyecek) aynı dosyaları ve sürümü baştan yazıyor. Karar K4: cümleler bugünkü canlı metne eklenir (yeni `TextVersion`), aynı cümleler #549'un dalına da eklenir (o dal birleştirilmez, yalnız güncellenir). Canlı metnin bilinen bir eksiği (havale ödemesi pilotunun veri işlemesi) aynı metin güncellemesinde kapatılabilir; metin sahibe gösterilirken birlikte sorulur.
+- Avukat onayı bekleyen yeni metin taslağı (PR #549, birleştirilmeyecek) aynı dosyaları ve sürümü baştan yazıyor. Karar K4: cümleler bugünkü canlı metne eklenir (yeni `TextVersion`), aynı cümleler #549'un dalına da eklenir (o dal birleştirilmez, yalnız güncellenir). Canlı metnin bilinen bir eksiği (havale ödemesi pilotunun veri işlemesi) sahibe soruldu (24.12): bu güncellemeye girmez, ayrı bir KVKK güncellemesi olur. Fatura cümleleri sahibin onayladığı biçimle girer (plan Görev 5).
 
 ## 11. Açılış sırası
 
