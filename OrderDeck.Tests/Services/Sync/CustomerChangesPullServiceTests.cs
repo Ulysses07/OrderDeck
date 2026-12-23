@@ -739,10 +739,13 @@ public sealed class CustomerChangesPullServiceTests
             _ => Page(after),
         }, before055: db =>
         {
-            var customers = new CustomerRepository(db);
-            foreach (var (id, username) in new[] { (local, "ornekhesap"), (real, "ornek_hesap"), (unrelated.ToString("N"), "baska_musteri") })
-                customers.Insert(new Customer(id, "tiktok", username, "takma", null, 100, 200, false, null, null, 0, 0m, null, null, null));
+            // Önceki sürümün satırları ham SQL'le (Insert'in yazdığı dolu kolonlar, kalanlar varsayılan): bu sürümün deposu
+            // göç 056'nın fatura kolonlarını da yazar (Insert'in mezar taşı boşaltması), 054 şemasında o kolonlar yok.
             using var c = db.Open();
+            foreach (var (id, username) in new[] { (local, "ornekhesap"), (real, "ornek_hesap"), (unrelated.ToString("N"), "baska_musteri") })
+                c.Execute(@"INSERT INTO Customer (Id, Platform, Username, IdentityKey, DisplayName, FirstSeenAt, LastSeenAt)
+                            VALUES (@id, 'tiktok', @username, @key, 'takma', 100, 200)",
+                    new { id, username, key = CustomerIdentity.KeyOrNull(username) });
             c.Execute("INSERT INTO StreamSession (Id, StartedAt) VALUES ('s1', 1)");
             c.Execute(@"INSERT INTO Label (Id, SessionId, CustomerId, Platform, Username, MessageText, Price, AddedAt)
                         VALUES (@id, 's1', @local, 'tiktok', 'ornekhesap', 'A1', 10, 1)", new { id = Guid.NewGuid().ToString("N"), local });
