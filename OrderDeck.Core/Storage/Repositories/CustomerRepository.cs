@@ -240,6 +240,52 @@ public sealed class CustomerRepository
     }
 
     /// <summary>
+    /// "Şirket faturasını kaldır" (spec 2026-12-23 §8): onaylanan kişinin bütün canlı (silinmemiş) satırlarında fatura
+    /// bloğunu damgalı boş yapar. Sekiz parça <see cref="InvoiceBlock.ColumnsOf"/>'un boş bloğuyla (sekizi NULL; yazar
+    /// sözleşmesi), damga açık: <c>MAX(nowMs, eski damga + 1)</c>. Açık damgayı göç 056'nın damga tetikleyicisi ezmez;
+    /// SyncSeq ilerler, satırlar gönderilir, kaldırma bütün bilgisayarlara yayılır. Damgalı boş blok bir değerdir
+    /// (kaldırılmış): kaldırmadan önce gönderilmiş, geç işlenen form bloğu geri getirmez; sonra gönderilen getirir.
+    /// <para>Yazma kilidi altında: üyelik <see cref="ReadPaymentPerson"/>'la, canlı üyelerin (Id, blok damgası) kümesi aynı
+    /// işlemde okunur (<see cref="PaymentPersonMember"/> değişmez: ödeme sahibi kuralına dokunulmaz). Kapsam düştüyse,
+    /// kişinin canlı üyesi yoksa ya da küme <paramref name="expected"/>'e (kartın gösterdiği) eşit değilse hiçbir şey
+    /// yazılmaz, false: araya giren üyelik ya da blok değişikliği yeni onay ister. Silinmiş üyeye dokunulmaz.</para>
+    /// </summary>
+    public bool TryClearInvoiceForPerson(string customerId, IReadOnlyCollection<(string Id, long? InvoiceChangedAt)> expected,
+        long nowMs, Func<DbWrite, bool>? isScopeCurrent = null)
+    {
+        using var write = DbWrite.Begin(_factory);
+        var person = ReadPaymentPerson(write.Connection, write.Transaction, customerId);
+        if (isScopeCurrent?.Invoke(write) == false) return false;
+
+        var live = write.Connection.Query<(string Id, long? InvoiceChangedAt)>(
+            "SELECT Id, InvoiceChangedAt FROM Customer WHERE Id IN @ids AND PurgedAt IS NULL",
+            new { ids = person.MemberIds }, write.Transaction).ToList();
+        if (live.Count == 0 || live.Count != expected.Count || !live.ToHashSet().SetEquals(expected))
+            return false;
+
+        var empty = InvoiceBlock.ColumnsOf(null);
+        foreach (var (id, _) in live)
+            write.Connection.Execute(ClearInvoiceSql, WithInvoice(new { id, nowMs }, empty), write.Transaction);
+        write.Commit();
+        return true;
+    }
+
+    /// <summary><see cref="TryClearInvoiceForPerson"/>'ın satır yazımı: sekiz parça <see cref="WithInvoice"/>'ın boş blok
+    /// değerleriyle, damga açık ve ileri (eşit ya da ileri saatli damgayı da geçer).</summary>
+    private const string ClearInvoiceSql = @"
+        UPDATE Customer SET
+            InvoiceTitle                 = @invoiceTitle,
+            InvoiceTaxNumber             = @invoiceTaxNumber,
+            InvoiceTaxOffice             = @invoiceTaxOffice,
+            InvoiceEInvoiceDeclared      = @invoiceEInvoiceDeclared,
+            InvoiceAddressSameAsShipping = @invoiceAddressSameAsShipping,
+            InvoiceCity                  = @invoiceCity,
+            InvoiceDistrict              = @invoiceDistrict,
+            InvoiceAddress               = @invoiceAddress,
+            InvoiceChangedAt             = MAX(@nowMs, COALESCE(InvoiceChangedAt, 0) + 1)
+        WHERE Id = @id AND PurgedAt IS NULL";
+
+    /// <summary>
     /// Önce birebir (Platform, Username) — tekil indeks, sıcak yol. Yoksa sunucunun
     /// kimlik anahtarıyla (U7): yeniden anahtarlama harf-farklı yerel kopyayı sildikten
     /// sonra sohbet aynı kişiyi birebir adla bulamayıp her gönderim aralığında yeni
@@ -1696,9 +1742,10 @@ public sealed class CustomerRepository
            @invoiceTitle, @invoiceTaxNumber, @invoiceTaxOffice, @invoiceEInvoiceDeclared, @invoiceAddressSameAsShipping,
            @invoiceCity, @invoiceDistrict, @invoiceAddress, @invoiceAt)";
 
-    /// <summary>Form yazımının parametrelerine fatura bloğununkileri ekler: <c>@hasInvoice</c> (blok var: vergi nosu
-    /// dolu), sekiz parça (<see cref="InvoiceBlock.ColumnsOf"/>'un değerleri, yazar sözleşmesi; bayraklar 0/1) ve
-    /// <c>@invoiceAt</c> (yalnız ekleme ifadesinin damgası).</summary>
+    /// <summary>Bloğu yazan ifadelerin (form yazımı, <see cref="TryClearInvoiceForPerson"/>) parametrelerine fatura
+    /// bloğununkileri ekler: <c>@hasInvoice</c> (blok var: vergi nosu dolu), sekiz parça
+    /// (<see cref="InvoiceBlock.ColumnsOf"/>'un değerleri, yazar sözleşmesi; bayraklar 0/1) ve <c>@invoiceAt</c> (yalnız
+    /// form ekleme ifadesinin damgası).</summary>
     private static DynamicParameters WithInvoice(object parameters, InvoiceColumns invoice, long? invoiceAt = null)
     {
         static int? Bit(bool? value) => value is { } v ? (v ? 1 : 0) : null;
