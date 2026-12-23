@@ -295,8 +295,6 @@ public sealed class PanelCustomerUsernameFixCardTests :
 
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
-    private static string NewGroup() => $"g-{Guid.NewGuid():N}";
-
     private static string AliasPath(Guid customerId, Guid aliasId) =>
         $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
 

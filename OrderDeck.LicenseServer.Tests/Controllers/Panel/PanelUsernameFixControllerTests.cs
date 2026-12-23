@@ -214,7 +214,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
     public async Task Kutusuz_eleman_403_kutulu_eleman_200_ve_no_store()
     {
         var kit = await CreateAsync(_factory);
-        await EnableSectionsAsync(kit);
+        await kit.EnableSectionsAsync();
         var (wrong, real) = await PairAsync(kit);
         await kit.BalanceAsync(wrong, 120.50m);
         var path = PreviewPath(wrong.Id, real.Id);
@@ -575,7 +575,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         off.Services.GetRequiredService<IOptionsMonitor<CustomerUsernameFixOptions>>().CurrentValue.Enabled
             .Should().BeFalse("ön koşul: varsayılan yapılandırmada anahtar kapalı");
         var kit = await CreateAsync(off);
-        await EnableSectionsAsync(kit);
+        await kit.EnableSectionsAsync();
         var (wrongName, realName) = NewSpellings();
         var real = await kit.RowAsync(realName);
         var alias = await kit.AliasAsync(await kit.RowAsync(wrongName, shape: r => r.MergedIntoId = real.Id), real.Id);
@@ -583,7 +583,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
 
         foreach (var sections in new[] { PanelSection.All & ~PanelSection.Customers, PanelSection.None })
         {
-            var (denied, _) = await StaffAsync(off, kit, sections);
+            var (denied, _) = await kit.StaffAsync(sections);
             using (denied)
             {
                 using var resp = await denied.DeleteAsync(path);
@@ -594,7 +594,7 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         }
         (await AliasRowAsync(kit, alias.Id)).RemovedAt.Should().BeNull("403 hiçbir şey yazmaz");
 
-        var (member, operatorId) = await StaffAsync(off, kit, PanelSection.Customers);
+        var (member, operatorId) = await kit.StaffAsync(PanelSection.Customers);
         using (member)
         using (var resp = await member.DeleteAsync(path))
             resp.StatusCode.Should().Be(HttpStatusCode.NoContent, await resp.Content.ReadAsStringAsync());
@@ -670,8 +670,6 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
     /// <summary>Kaldır'ın yolu: kartın hesabı ("N" hex) ve takma adın Id'si (kart alanındaki biçimiyle).</summary>
     private static string AliasPath(Guid customerId, Guid aliasId) =>
         $"/api/panel/customers/{customerId:N}/username-aliases/{aliasId}";
-
-    private static string NewGroup() => $"g-{Guid.NewGuid():N}";
 
     /// <summary>T → R düzeltmesi, panelin akışıyla (önizlemenin sürüm belirteçleri, sonra gönderim); yazılan takma adın Id'si.</summary>
     private static async Task<Guid> FixAsync(
@@ -771,46 +769,10 @@ public sealed class PanelUsernameFixControllerTests : IClassFixture<PanelUsernam
         return problem;
     }
 
-    /// <summary>Kitin lisansında eleman kutucuklarını açar: kutucuklu lisansın elemanı güncel panelle girer.</summary>
-    private static Task EnableSectionsAsync(UsernameFixTestKit kit) =>
-        kit.Sales.WithDbAsync(async db =>
-            (await db.Licenses.SingleAsync(l => l.Id == kit.LicenseId)).OperatorSectionsEnabledAt = DateTimeOffset.UtcNow);
-
-    /// <summary>Kitin lisansına bağlı, verilen kutucuklu bir eleman; güncel panelle giriş yapmış istemcisi.</summary>
-    private async Task<HttpClient> OperatorClientAsync(UsernameFixTestKit kit, PanelSection sections) =>
-        (await StaffAsync(_factory, kit, sections)).Client;
-
-    /// <summary>
-    /// Verilen fabrikada, kitin lisansına bağlı, verilen kutucuklu bir eleman: güncel panelle giriş yapmış istemcisi ve Id'si.
-    /// Fabrika kutucuklu lisansın panel eşiğini bağlamalı (<see cref="OperatorPanelApiFactory"/>).
-    /// </summary>
-    private static async Task<(HttpClient Client, Guid OperatorId)> StaffAsync(
-        ApiFactory factory, UsernameFixTestKit kit, PanelSection sections)
-    {
-        var email = $"{Guid.NewGuid():N}@example.test";
-        var phrase = $"t-{Guid.NewGuid():N}";
-        var operatorId = Guid.NewGuid();
-        using (var scope = factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<LicenseDbContext>();
-            var hasher = scope.ServiceProvider.GetRequiredService<PasswordHasher>();
-            db.OperatorUsers.Add(new OperatorUser
-            {
-                Id = operatorId, LicenseId = kit.LicenseId, Email = email, Name = Guid.NewGuid().ToString("N"),
-                PasswordHash = hasher.Hash(phrase), Role = OperatorRoles.Staff, SectionMask = (int)sections,
-                CreatedAt = DateTimeOffset.UtcNow,
-            });
-            await db.SaveChangesAsync();
-        }
-
-        var client = factory.CreateClient().WithCurrentPanel();
-        using var login = await client.PostAsJsonAsync("/api/v1/auth/operator-login", new { email, password = phrase });
-        var raw = await login.Content.ReadAsStringAsync();
-        login.StatusCode.Should().Be(HttpStatusCode.OK, raw);
-        client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", Parse(raw).GetProperty("token").GetString());
-        return (client, operatorId);
-    }
+    /// <summary>Kitin lisansına bağlı, verilen kutucuklu bir eleman (<see cref="UsernameFixTestKit.StaffAsync"/>); güncel
+    /// panelle giriş yapmış istemcisi.</summary>
+    private static async Task<HttpClient> OperatorClientAsync(UsernameFixTestKit kit, PanelSection sections) =>
+        (await kit.StaffAsync(sections)).Client;
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
 
