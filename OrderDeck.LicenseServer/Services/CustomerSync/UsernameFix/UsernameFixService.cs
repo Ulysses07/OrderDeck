@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.Privacy;
 using OrderDeck.LicenseServer.Services.ShopperLinking;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -25,7 +26,8 @@ public sealed record UsernameFixRequest(
 /// <summary>Uygulamanın 200 gövdesi (spec §16-3); tekrar da aynı gövdeyi alır.</summary>
 /// <param name="RequestId">İstekteki kimlik, aynen.</param>
 /// <param name="CanonicalId">Düzeltmeden sonra açılacak kart: T'nin zincirinin güncel ucu ("N" hex).</param>
-/// <param name="AliasId">T'nin takma adı (kaldırılmış da olsa); T bu uçtan önce takma adsız R'ye kopya olmuşsa boş.</param>
+/// <param name="AliasId">Düzeltmenin yazdığı takma ad; tekrarda T'nin takma adı (kaldırılmış da olsa). T bu uçtan önce
+/// takma adsız R'ye kopya olmuşsa boş.</param>
 public sealed record UsernameFixResult(Guid RequestId, string CanonicalId, Guid? AliasId);
 
 /// <summary>Düzeltmeyi yapan (spec §13 denetim): kiracı, onun e-postası, eleman (sahipte boş) ve istemci adresi.</summary>
@@ -41,8 +43,8 @@ public sealed record UsernameFixOutcome(
     UsernameFixResult? Result, string? Error, IReadOnlyList<string>? Reasons = null, Guid? CanonicalId = null);
 
 /// <summary>
-/// Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §10): T, operatörün seçtiği R'nin kopyası olur. Tek işlemde, sırası
-/// kesin:
+/// Yazım düzeltmenin uygulaması (spec 2026-12-22 §7, §8, §9, §10, §13): T, operatörün seçtiği R'nin kopyası olur. Tek işlemde,
+/// sırası kesin:
 /// <list type="number">
 ///   <item>Tekrar, kilitsiz (<see cref="RepeatAsync"/>): (T, R) düzeltme kaydı varsa ya da T zaten R'nin kopyasıysa ilk sonuç
 ///   döner.</item>
@@ -54,22 +56,26 @@ public sealed record UsernameFixOutcome(
 ///   burada ilk sonucu alır. Kilit kümesi değiştiyse ya da sürüm belirteçleri T'nin ve R'nin <c>ChangeSeq</c>'ini tutmuyorsa
 ///   409 <c>stale</c>; ret kodu varsa (<see cref="UsernameFixSubjectReader.ReasonsAsync"/>) 409 <c>not-eligible</c>.</item>
 ///   <item>Çakışan birimin seçimi eksik ya da geçersizse 400 <c>invalid-request</c>.</item>
-///   <item>R'ye önce alanlar (<see cref="UsernameFixFieldRules.Write"/>), sonra grup (<see cref="UsernameFixGroupRule.WriteAsync"/>;
-///   VEYA'lanan kara liste gruba da yayılır) yazılır. Birleştirme çekirdeği (<see cref="CustomerMergeCore.ApplyMergeAsync"/>)
-///   önizlemenin otomatik sonuçlarıyla aynı seçenekle (<see cref="UsernameFixFieldRules.ExcludedUnits"/> dışarıda) kalan
-///   birimleri damga kuralıyla aktarır, R'yi İLK kayıtla yazar, T'yi boşaltıp yönlendirir ve başvurularını (siparişler ve kargo
-///   dosyaları dahil) taşır.</item>
+///   <item>T ile R'nin telefonları saklanır: gönderim listesi onlarla ayrılır, oysa alan yazımı R'ninkini doldurabilir ve
+///   birleştirme T'ninkini boşaltır. R'ye önce alanlar (<see cref="UsernameFixFieldRules.Write"/>), sonra grup
+///   (<see cref="UsernameFixGroupRule.WriteAsync"/>; VEYA'lanan kara liste gruba da yayılır) yazılır. Birleştirme çekirdeği
+///   (<see cref="CustomerMergeCore.ApplyMergeAsync"/>) önizlemenin otomatik sonuçlarıyla aynı seçenekle
+///   (<see cref="UsernameFixFieldRules.ExcludedUnits"/> dışarıda) kalan birimleri damga kuralıyla aktarır, R'yi İLK kayıtla
+///   yazar, T'yi boşaltıp yönlendirir ve başvurularını (siparişler ve kargo dosyaları dahil) taşır.</item>
 ///   <item>Sırası kesin. Önce Shopper bağları, veritabanında hâlâ T'deyken ve R'nin yeni telefonuna karşı
 ///   (<see cref="UsernameFixLinks.ReproveAsync"/>): taşınan bağ yeniden kanıtlanır, kanıtlamayan beklemeye düşer ve dekontu
-///   kesilir; R'yi kanıtlayan bekleyen bağ R'ye bağlanır. İkinci kayıt T'yi ve taşınanları yazar: T'nin ChangeSeq'i R'ninkinden
-///   büyük olur. Kayıttan sonra, aynı işlemde, kesilen bağların küme UPDATE'i
-///   (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit olmuş dekontu da boşaltır. Commit.
-///   Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
+///   kesilir; R'yi kanıtlayan bekleyen bağ R'ye bağlanır. Sonra takma ad, kalıcı kayıt ve gönderim listesi izleyiciye eklenir
+///   (<see cref="AddFixRecordAsync"/>). İkinci kayıt denetim satırının kendi kaydıdır
+///   (<see cref="IAuditService.LogCustomerEventAsync"/>; servis ayrıca kaydetmez): T'yi, taşınanları, takma adı, kaydı,
+///   listeyi ve denetim satırını birlikte yazar; T'nin ChangeSeq'i R'ninkinden büyük olur. Kayıttan sonra, aynı işlemde,
+///   kesilen bağların küme UPDATE'i (<see cref="CustomerIdentityMerger.ClearUnboundPaymentsAsync"/>): okumadan sonra commit
+///   olmuş dekontu da boşaltır. Commit. Commit'ten sonra bağlanan Shopper'ların dekontları türetme kuralıyla yeniden yazılır
 ///   (<see cref="ShopperCustomerResolver.TryRederivePaymentsAsync"/>; yazım koşulludur, düşerse yanıt değişmez).</item>
 /// </list>
 /// Gövde denetimi her şeyden önce gelir: <c>into</c> GUID değilse 404 (önizlemeyle aynı), <c>requestId</c> yok ya da boşsa ya
 /// da sürüm belirteçleri 8 baytlık base64 değilse 400. Kapatma anahtarını ve T'nin Id'sini denetleyici denetler. Hiçbir ret bir
-/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, commit etmeden döner ve işlem geri alınır. Günlükte yalnız Id ve sayı.
+/// şey yazmaz: kilitli bölümdeki ret kayıttan önce, commit etmeden döner ve işlem geri alınır. Günlükte ve denetimde yalnız Id
+/// ve sayı.
 /// </summary>
 public sealed class UsernameFixService(
     LicenseDbContext db,
@@ -77,6 +83,8 @@ public sealed class UsernameFixService(
     CustomerMergeCore mergeCore,
     CustomerIdentityMerger merger,
     UsernameFixLinks links,
+    UsernameFixForms forms,
+    IAuditService audit,
     CustomerIdResolver customerIds,
     TcknProtector tckn,
     ILogger<UsernameFixService> logger)
@@ -144,28 +152,132 @@ public sealed class UsernameFixService(
         if (UsernameFixFieldRules.MissingChoices(held.Wrong, held.Real, choices, tckn).Count > 0)
             return Failed(UsernameFixReasons.InvalidRequest);
 
-        // 5. R'ye alanlar, sonra grup; çekirdek R'yi ilk kayıtla yazar, T'nin yazımları izleyicide bekler.
+        // 5. Telefonlar saklanır (gönderim listesi); R'ye alanlar, sonra grup; çekirdek R'yi ilk kayıtla yazar, T'nin yazımları
+        //    izleyicide bekler.
+        var (wrongPhone, realPhone) = (held.Wrong.Phone, held.Real.Phone);
         UsernameFixFieldRules.Write(held.Wrong, held.Real, choices, tckn, now);
         await UsernameFixGroupRule.WriteAsync(db, held, now, ct);
         var counts = await mergeCore.ApplyMergeAsync(held.LicenseId, held.Real, [held.Wrong],
             new CustomerMergeOptions(Exclude: UsernameFixFieldRules.ExcludedUnits, SaveCanonicalFirst: true), ct);
 
-        // 6. Bağlar, veritabanında hâlâ T'deyken; ikinci kayıt; kayıttan sonra kesilen bağların küme UPDATE'i; commit; bağlanan
-        //    Shopper'ların dekontları.
-        var linked = await links.ReproveAsync(
-            held.LicenseId, wrongId, held.Real, WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username), ct);
-        await db.SaveChangesAsync(ct);
+        // 6. Bağlar, veritabanında hâlâ T'deyken; takma ad, kayıt ve liste; denetim satırı ikinci kaydı yapar; kayıttan sonra
+        //    kesilen bağların küme UPDATE'i; commit; bağlanan Shopper'ların dekontları.
+        var aliasKey = WpfCustomerProjection.IdentityKeyOf(held.Wrong.Username);
+        var linked = await links.ReproveAsync(held.LicenseId, wrongId, held.Real, aliasKey, ct);
+        var fix = await AddFixRecordAsync(actor, held, aliasKey, counts, wrongPhone, realPhone, now, ct);
+        await audit.LogCustomerEventAsync(
+            actor.CustomerId, actor.Email, AuditEvents.CustomerUsernameFix, AuditTargets.Customer,
+            actor.CustomerId.ToString(), AuditDetails(actor, held, counts, fix.Listed), actor.Ip, ct);
         await merger.ClearUnboundPaymentsAsync(linked.UnboundLinks, ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
         foreach (var shopperId in linked.BoundShopperIds)
             await ShopperCustomerResolver.TryRederivePaymentsAsync(db, shopperId, [held.LicenseId], logger, ct);
 
         logger.LogInformation(
-            "Yazım düzeltmesi uygulandı (lisans {LicenseId}, T {WrongId} → R {RealId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Balances} bakiye taşındı; {Unbound} bağ R'yi kanıtlamadı, {Bound} bekleyen Shopper R'ye bağlandı",
-            held.LicenseId, wrongId, realId, counts.Orders, counts.Shipments, counts.Links, counts.Balances,
-            linked.UnboundLinks.Count, linked.BoundShopperIds.Count);
-        return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), AliasId: null));
+            "Yazım düzeltmesi uygulandı (lisans {LicenseId}, T {WrongId} → R {RealId}, takma ad {AliasId}): {Orders} sipariş, {Shipments} kargo dosyası, {Links} uygulama bağı, {Balances} bakiye taşındı; {Unbound} bağ R'yi kanıtlamadı, {Bound} bekleyen Shopper R'ye bağlandı; {Listed} form gönderimi listeye girdi, {Conflicting} farklı telefonlu",
+            held.LicenseId, wrongId, realId, fix.Alias.Id, counts.Orders, counts.Shipments, counts.Links, counts.Balances,
+            linked.UnboundLinks.Count, linked.BoundShopperIds.Count, fix.Listed, fix.Conflicting);
+        return Succeeded(new UsernameFixResult(requestId, N(held.Real.Id), fix.Alias.Id));
     }
+
+    /// <summary>
+    /// Düzeltmenin kalıcı izleri (spec §9, §13), izleyiciye; kaydetmez, düzeltmenin ikinci kaydı (denetim satırının kaydı)
+    /// yazar.
+    /// <list type="bullet">
+    ///   <item><b>Takma ad:</b> T'nin yazımı R'ye bağlanır. Yalnız <see cref="CustomerUsernameAlias.Username"/> verilir, anahtar
+    ///   ondan türer (<paramref name="aliasKey"/> ile aynı değer).</item>
+    ///   <item><b>Kalıcı kayıt:</b> T, R, işlemi yapan (kiracı ve sahipte boş eleman), an ve taşınan referans sayıları
+    ///   (<paramref name="counts"/>, kişisel veri yok).</item>
+    ///   <item><b>Gönderim listesi:</b> lisansın kiracısının, T'nin platform alanı T'nin anahtarına eşleşen gönderimleri
+    ///   (<see cref="UsernameFixForms.MatchingAsync"/>), düzeltmeden önceki telefonlarla ayrılır
+    ///   (<see cref="UsernameFixForms.Classify"/>): telefonu boş ya da T'ninkine ya da R'ninkine eşit olanlar listeye girer.
+    ///   Telefonu dolu ve ikisine de eşit olmayanlar girmez; gönderim anı en yeni olanı takma adın çakışma işaretidir, yalnız
+    ///   alınış anı ve gönderim Id'si (S5 kural 3).</item>
+    /// </list>
+    /// Takma ad ve kayıt aynı anı (<paramref name="now"/>) taşır.
+    /// </summary>
+    /// <param name="actor">İşlemi yapan.</param>
+    /// <param name="s">Kilit altında okunan özne.</param>
+    /// <param name="aliasKey">Eski yazımın kimlik anahtarı: <c>IdentityKeyOf(T.Username)</c>.</param>
+    /// <param name="counts">Birleştirmenin taşıdığı referansların sayıları.</param>
+    /// <param name="wrongPhone">T'nin düzeltmeden önceki telefonu (birleştirme onu boşaltır).</param>
+    /// <param name="realPhone">R'nin düzeltmeden önceki telefonu (alan yazımı onu T'ninkiyle doldurabilir).</param>
+    /// <param name="now">Düzeltmenin anı.</param>
+    /// <param name="ct">İptal.</param>
+    /// <returns>Takma ad; listeye giren ve farklı telefonlu gönderim sayıları.</returns>
+    private async Task<(CustomerUsernameAlias Alias, int Listed, int Conflicting)> AddFixRecordAsync(
+        UsernameFixActor actor, UsernameFixSubject s, string aliasKey, CustomerIdentityMerger.RepointCounts counts,
+        string? wrongPhone, string? realPhone, DateTimeOffset now, CancellationToken ct)
+    {
+        var matches = await forms.MatchingAsync(s.LicenseId, s.Wrong.Platform, aliasKey, ct);
+        var (listed, conflicting) = UsernameFixForms.Classify(matches, wrongPhone, realPhone);
+        var latestConflict = conflicting.MaxBy(m => m.SubmittedAt);
+
+        var alias = new CustomerUsernameAlias
+        {
+            Id = Guid.NewGuid(),
+            LicenseId = s.LicenseId,
+            Platform = s.Wrong.Platform,
+            Username = s.Wrong.Username,
+            SourceCustomerId = s.Wrong.Id,
+            TargetCustomerId = s.Real.Id,
+            CreatedAt = now,
+            CreatedByCustomerId = actor.CustomerId,
+            CreatedByOperatorId = actor.OperatorId,
+            ConflictSeenAt = latestConflict?.SubmittedAt,
+            ConflictSubmissionId = latestConflict?.Id,
+        };
+        var record = new CustomerUsernameFixRecord
+        {
+            Id = Guid.NewGuid(),
+            LicenseId = s.LicenseId,
+            WrongCustomerId = s.Wrong.Id,
+            RealCustomerId = s.Real.Id,
+            ActorCustomerId = actor.CustomerId,
+            ActorOperatorId = actor.OperatorId,
+            At = now,
+            Orders = counts.Orders,
+            Shipments = counts.Shipments,
+            Links = counts.Links,
+            BalanceTransactions = counts.BalanceTransactions,
+            Balances = counts.Balances,
+            IbanMemories = counts.IbanMemories,
+            PaymentMatches = counts.PaymentMatches,
+            WaConversations = counts.WaConversations,
+            Payments = counts.Payments,
+        };
+        db.CustomerUsernameAliases.Add(alias);
+        db.CustomerUsernameFixRecords.Add(record);
+        foreach (var submissionId in listed)
+            db.CustomerUsernameFixSubmissions.Add(new CustomerUsernameFixSubmission
+            {
+                FixRecordId = record.Id, IntakeFormSubmissionId = submissionId,
+            });
+        return (alias, listed.Count, conflicting.Count);
+    }
+
+    /// <summary>
+    /// Denetim satırının ayrıntısı (spec §13): T, R, işlemi yapan eleman (sahipte boş), listeye giren gönderim sayısı ve
+    /// kalıcı kaydın sayıları. Yalnız Id ve sayı: tanıtıcı, anahtar ve telefon girmez.
+    /// </summary>
+    private static object AuditDetails(
+        UsernameFixActor actor, UsernameFixSubject s, CustomerIdentityMerger.RepointCounts counts, int submissions) =>
+        new
+        {
+            wrongId = s.Wrong.Id,
+            realId = s.Real.Id,
+            operatorId = actor.OperatorId,
+            submissions,
+            counts.Orders,
+            counts.Shipments,
+            counts.Links,
+            counts.BalanceTransactions,
+            counts.Balances,
+            counts.IbanMemories,
+            counts.PaymentMatches,
+            counts.WaConversations,
+            counts.Payments,
+        };
 
     /// <summary>
     /// İstek tekrarı (spec §10): (T, R) düzeltme kaydı varsa ya da T zaten R'nin kopyasıysa ilk sonuç; <c>canonicalId</c> T'nin

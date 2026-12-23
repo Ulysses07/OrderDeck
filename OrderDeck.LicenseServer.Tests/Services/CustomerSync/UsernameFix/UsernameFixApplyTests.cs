@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Tests.TestHelpers;
 using Xunit;
@@ -14,14 +15,14 @@ using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.Use
 namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 
 /// <summary>
-/// Yazım düzeltmenin uygulaması (<c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §7, §8, §10, §12,
-/// §16-3; plan Görev 7 dilim A ve B), InMemory, uçtan: tekrar, kilit altındaki yeniden okuma, sürüm, ön koşullar, seçimler,
-/// alan ve grup kuralları, birleştirme, Shopper bağlarının R'ye karşı yeniden kanıtı ve bekleyen bağlar. Kilitlerin,
-/// rowversion'ın ve kayıttan sonraki küme UPDATE'inin kendisi gerçek SQL'de
-/// (<see cref="UsernameFixApplyRelationalTests"/>); uçun hata eşlemesi ve yetki <c>PanelUsernameFixControllerTests</c>'te.
-/// Gövde panelin akışıyla kurulur: önce önizleme (sürüm belirteçleri), sonra gönderim. Kapatma anahtarı açıktır. Kişisel
-/// veri yoktur: adlar ve metinler kimliklerden üretilir, telefonlar <see cref="TestPhone"/>'dan, TCKN
-/// <see cref="TestTckn"/>'den.
+/// Yazım düzeltmenin uygulaması (<c>POST api/panel/customers/{wrongId}/username-fixes</c>; spec 2026-12-22 §7, §8, §9, §10,
+/// §12, §13, §16-3; plan Görev 7 dilim A, B ve C), InMemory, uçtan: tekrar, kilit altındaki yeniden okuma, sürüm, ön koşullar,
+/// seçimler, alan ve grup kuralları, birleştirme, Shopper bağlarının R'ye karşı yeniden kanıtı ve bekleyen bağlar, takma ad,
+/// kalıcı kayıt, gönderim listesi ve denetim satırı. Kilitlerin, rowversion'ın, kayıttan sonraki küme UPDATE'inin ve tek
+/// işlemin kendisi gerçek SQL'de (<see cref="UsernameFixApplyRelationalTests"/>); uçun hata eşlemesi ve yetki
+/// <c>PanelUsernameFixControllerTests</c>'te. Gövde panelin akışıyla kurulur: önce önizleme (sürüm belirteçleri), sonra
+/// gönderim. Kapatma anahtarı açıktır. Kişisel veri yoktur: adlar ve metinler kimliklerden üretilir, telefonlar
+/// <see cref="TestPhone"/>'dan, TCKN <see cref="TestTckn"/>'den, elemanın giriş bilgisi her çağrıda üretilir.
 /// </summary>
 public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.EnabledFactory>
 {
@@ -30,15 +31,23 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
+    /// <summary>Denetim satırının ayrıntısındaki alanlar (spec §13): yalnız Id ve sayı; sayılar düzeltme kaydınınkiler.</summary>
+    private static readonly string[] AuditDetailFields =
+    [
+        "wrongId", "realId", "operatorId", "submissions", "orders", "shipments", "links", "balanceTransactions",
+        "balances", "ibanMemories", "paymentMatches", "waConversations", "payments",
+    ];
+
     private readonly EnabledFactory _factory;
 
     public UsernameFixApplyTests(EnabledFactory factory) => _factory = factory;
 
-    /// <summary>Kapatma anahtarı açık <see cref="ApiFactory"/>.</summary>
-    public sealed class EnabledFactory : ApiFactory
+    /// <summary>Kapatma anahtarı açık, kutucuklu lisansın panel eşiği bağlı <see cref="ApiFactory"/> (elemanın istemcisi
+    /// güncel panelle girer).</summary>
+    public sealed class EnabledFactory : OperatorPanelApiFactory
     {
         protected override IDictionary<string, string?> ExtraConfig =>
-            new Dictionary<string, string?> { [EnabledKey] = "true" };
+            new Dictionary<string, string?>(base.ExtraConfig) { [EnabledKey] = "true" };
     }
 
     /// <summary>
@@ -257,7 +266,8 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
     /// İstek tekrarı (spec §10, Review Focus 4): aynı gövdenin ikinci gönderimi aynı 200 gövdesini alır, bakiye iki kez
     /// eklenmez. T zaten R'nin kopyasıysa başka <c>requestId</c>'li istek de 200 alır, kendi kimliğiyle; <c>canonicalId</c>
     /// zincirin güncel ucudur (R sonradan S'ye birleşse de). Zincir düzleşip T doğrudan S'ye yönlenince T'nin hedefi artık R
-    /// değildir: tekrarı yalnız (T, R) düzeltme kaydı tanır, kayıt yokken 409 <c>already-merged-elsewhere</c>.
+    /// değildir: tekrarı yalnız düzeltmenin kendi yazdığı (T, R) kaydı tanır; kaydı olmayan başka bir hedefe 409
+    /// <c>already-merged-elsewhere</c>.
     /// </summary>
     [Fact]
     public async Task Ayni_istek_ikinci_kez_ayni_sonucu_doner_bakiye_iki_kez_eklenmez()
@@ -287,23 +297,15 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
             .Should().Be(Hex(survivor), "canonicalId zincirin güncel ucu");
 
         await kit.UpdateAsync(wrong, r => r.MergedIntoId = survivor.Id);
-        using (var elsewhere = await kit.PostFixAsync(wrong.Id, body))
+        (await OkAsync(await kit.PostFixAsync(wrong.Id, body))).GetProperty("canonicalId").GetString()
+            .Should().Be(Hex(survivor), "düzeltmenin yazdığı (T, R) kaydı tekrar sayılır");
+        var other = await kit.RowAsync();
+        using (var elsewhere = await kit.PostFixAsync(wrong.Id, body with { Into = Hex(other) }))
         {
             var raw = await elsewhere.Content.ReadAsStringAsync();
             elsewhere.StatusCode.Should().Be(HttpStatusCode.Conflict, raw);
-            Parse(raw).GetProperty("title").GetString().Should().Be("already-merged-elsewhere", "kayıt yokken tekrar sayılmaz");
+            Parse(raw).GetProperty("title").GetString().Should().Be("already-merged-elsewhere", "(T, X) kaydı yok");
         }
-        await kit.Sales.WithDbAsync(db =>
-        {
-            db.CustomerUsernameFixRecords.Add(new CustomerUsernameFixRecord
-            {
-                Id = Guid.NewGuid(), LicenseId = kit.LicenseId, WrongCustomerId = wrong.Id, RealCustomerId = real.Id,
-                ActorCustomerId = kit.TenantId, At = DateTimeOffset.UtcNow,
-            });
-            return Task.CompletedTask;
-        });
-        (await OkAsync(await kit.PostFixAsync(wrong.Id, body))).GetProperty("canonicalId").GetString()
-            .Should().Be(Hex(survivor), "(T, R) düzeltme kaydı tekrar sayılır");
         (await BalancesAsync(kit, wrong, real)).Should().Be((0m, 150m), "tekrarlar hiçbir şey taşımaz");
     }
 
@@ -508,6 +510,126 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
             "bağlanan Shopper'ın dekontu yeniden türetilir; bağlanmayanınki müşterisiz kalır");
     }
 
+    // ── Takma ad, kalıcı kayıt, gönderim listesi ve denetim (plan Görev 7 dilim C; spec §9, §13) ──
+
+    /// <summary>
+    /// Düzeltme aynı istekte dört iz bırakır (spec §9, §13): takma ad T'nin yazımını R'ye bağlar (anahtarı adından türer),
+    /// kalıcı kayıt işlemi yapanı ve taşınan referans sayılarını tutar, gönderim listesi T'nin formunu taşır, denetim satırı
+    /// kiracı hesabını hedefler. Yanıtın <c>aliasId</c>'si takma adın Id'sidir; tekrar aynı gövdeyi alır ve ikinci bir iz
+    /// yazmaz. Denetimin ayrıntısı yalnız Id ve sayıdır: tanıtıcı, anahtar ve telefon yok. İşlemi yapan eleman (S2) sahipte
+    /// boş, elemanda onun Id'sidir; takma adda, kayıtta ve denetimde aynı.
+    /// </summary>
+    [Fact]
+    public async Task Takma_ad_kayit_liste_ve_denetim_ayni_istekte_yazilir()
+    {
+        var kit = await CreateAsync(_factory);
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone);
+        var real = await kit.RowAsync(realName);
+        await kit.OrderAsync(wrong);
+        await kit.BalanceAsync(wrong, 25m);
+        var form = await kit.FormAsync(phone, s => s.InstagramUsername = wrongName);
+        var body = await kit.FixBodyAsync(wrong, real);
+
+        var first = await RawOkAsync(await kit.PostFixAsync(wrong.Id, body));
+        var repeated = await RawOkAsync(await kit.PostFixAsync(wrong.Id, body));
+
+        repeated.Should().Be(first, "tekrar ilk sonucu alır");
+        var written = await WrittenAsync(kit, wrong);
+        var alias = written.Aliases.Should().ContainSingle("tekrar ikinci takma ad yazmaz").Subject;
+        Parse(first).GetProperty("aliasId").GetGuid().Should().Be(alias.Id, "yanıt takma adın Id'sini taşır");
+        alias.Should().BeEquivalentTo(new
+        {
+            kit.LicenseId, wrong.Platform, Username = wrongName, IdentityKey = WpfCustomerProjection.IdentityKeyOf(wrongName),
+            SourceCustomerId = wrong.Id, TargetCustomerId = real.Id, CreatedByCustomerId = kit.TenantId,
+            CreatedByOperatorId = (Guid?)null, RemovedAt = (DateTimeOffset?)null, RemovedByOperatorId = (Guid?)null,
+            ConflictSeenAt = (DateTimeOffset?)null, ConflictSubmissionId = (Guid?)null,
+        }, "takma ad T'nin yazımını R'ye bağlar; anahtar addan türer, sahipte eleman boş");
+        var record = written.Records.Should().ContainSingle("tekrar ikinci kayıt yazmaz").Subject;
+        record.Should().BeEquivalentTo(new
+        {
+            kit.LicenseId, WrongCustomerId = wrong.Id, RealCustomerId = real.Id, ActorCustomerId = kit.TenantId,
+            ActorOperatorId = (Guid?)null, At = alias.CreatedAt, Orders = 1, Shipments = 0, Links = 0,
+            BalanceTransactions = 0, Balances = 1, IbanMemories = 0, PaymentMatches = 0, WaConversations = 0, Payments = 0,
+        }, "kayıt takma adla aynı anda yazılır, işlemi yapanı ve taşınan sayıları tutar");
+        written.Listed.Should().Equal(new[] { form.Id }, "T'nin formu gönderim listesine girer");
+        var audit = written.Audits.Should().ContainSingle("tekrar ikinci denetim satırı yazmaz").Subject;
+        (audit.TargetType, audit.TargetId).Should().Be((AuditTargets.Customer, kit.TenantId.ToString()),
+            "customer hedefi kiracı hesabıdır");
+        var details = Parse(audit.Details!);
+        details.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(AuditDetailFields, "yalnız Id ve sayı");
+        details.GetProperty("realId").GetGuid().Should().Be(real.Id);
+        details.GetProperty("operatorId").ValueKind.Should().Be(JsonValueKind.Null, "sahipte eleman boş");
+        (details.GetProperty("submissions").GetInt32(), details.GetProperty("orders").GetInt32(),
+                details.GetProperty("balances").GetInt32())
+            .Should().Be((1, 1, 1), "liste ve taşınan sayılar");
+        audit.Details.Should().NotContainAny(new[]
+        {
+            wrongName, realName, WpfCustomerProjection.IdentityKeyOf(wrongName), phone[^10..],
+        }, "denetimde tanıtıcı ve telefon yok");
+
+        using var staff = await PanelOperatorHelper.StaffClientAsync(_factory, kit.Sales.Client);
+        var operatorId = await kit.Sales.ReadDbAsync(db => db.OperatorUsers.AsNoTracking()
+            .Where(o => o.LicenseId == kit.LicenseId).Select(o => o.Id).SingleAsync());
+        var (staffWrongName, staffRealName) = NewSpellings();
+        var staffWrong = await kit.RowAsync(staffWrongName, NewPhone(phone));
+        var staffReal = await kit.RowAsync(staffRealName);
+
+        await OkAsync(await kit.PostFixAsync(staffWrong.Id, await kit.FixBodyAsync(staffWrong, staffReal), staff));
+
+        var byStaff = await WrittenAsync(kit, staffWrong);
+        byStaff.Aliases.Should().ContainSingle().Which.CreatedByOperatorId.Should().Be(operatorId, "takma adda eleman");
+        byStaff.Records.Should().ContainSingle().Which.ActorOperatorId.Should().Be(operatorId, "kayıtta eleman");
+        Parse(byStaff.Audits.Should().ContainSingle().Subject.Details!).GetProperty("operatorId").GetGuid()
+            .Should().Be(operatorId, "denetimde eleman");
+    }
+
+    /// <summary>
+    /// Gönderim listesi T'nin platform alanı T'nin anahtarına eşleşen formlardan, düzeltmeden önceki telefonlarla kurulur
+    /// (spec §13, §9 #7): telefonu boş ya da T'ninkine ya da R'ninkine eşit olanlar listeye girer. Telefonu ikisine de eşit
+    /// olmayan iki form girmez; gönderim anı en yeni olanı takma adın çakışma işaretidir (yalnız alınış anı ve gönderim Id'si),
+    /// kayda önce girmiş olsa da. İlk çiftte T telefonlu, R telefonsuz; ikincide T telefonsuz, R telefonlu. Başka platform
+    /// alanındaki aynı yazım eşleşmez.
+    /// </summary>
+    [Fact]
+    public async Task Gonderim_listesi_bos_T_ve_R_telefonlulari_alir_en_yeni_farkliyi_cakisma_isaretler()
+    {
+        var kit = await CreateAsync(_factory);
+        var now = DateTimeOffset.UtcNow;
+        var (wrongName, realName) = NewSpellings();
+        var wrongPhone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, wrongPhone);
+        var real = await kit.RowAsync(realName);
+        var empty = await kit.FormAsync(null, s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, now.AddDays(-4)));
+        var own = await kit.FormAsync(wrongPhone, s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, now.AddDays(-3)));
+        var newer = await kit.FormAsync(NewPhone(wrongPhone),
+            s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, now.AddDays(-1)));
+        await kit.FormAsync(NewPhone(wrongPhone, newer.Phone),
+            s => (s.InstagramUsername, s.SubmittedAt) = (wrongName, now.AddDays(-2)));
+        await kit.FormAsync(wrongPhone, s => s.TikTokUsername = wrongName);
+
+        var (secondWrongName, secondRealName) = NewSpellings();
+        var realPhone = NewPhone(wrongPhone);
+        var phonelessWrong = await kit.RowAsync(secondWrongName);
+        var phonedReal = await kit.RowAsync(secondRealName, realPhone);
+        var realPhoneForm = await kit.FormAsync(realPhone, s => s.InstagramUsername = secondWrongName);
+
+        await OkAsync(await kit.PostFixAsync(wrong.Id, await kit.FixBodyAsync(wrong, real)));
+        await OkAsync(await kit.PostFixAsync(phonelessWrong.Id, await kit.FixBodyAsync(phonelessWrong, phonedReal)));
+
+        var written = await WrittenAsync(kit, wrong);
+        written.Listed.Should().BeEquivalentTo(new[] { empty.Id, own.Id },
+            "boş ve T'nin telefonlu formu listede; farklı telefonlular ve başka platform alanı değil");
+        var alias = written.Aliases.Should().ContainSingle().Subject;
+        (alias.ConflictSeenAt, alias.ConflictSubmissionId).Should().Be(((DateTimeOffset?)newer.SubmittedAt, (Guid?)newer.Id),
+            "farklı telefonlu iki formdan yenisi işaretlenir");
+
+        var second = await WrittenAsync(kit, phonelessWrong);
+        second.Listed.Should().Equal(new[] { realPhoneForm.Id }, "R'nin telefonlu formu listede");
+        second.Aliases.Should().ContainSingle().Which.ConflictSeenAt.Should().BeNull("farklı telefonlu form yok");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     private static string NewGroup() => $"g-{Guid.NewGuid():N}";
@@ -535,6 +657,37 @@ public sealed class UsernameFixApplyTests : IClassFixture<UsernameFixApplyTests.
                 .Where(b => b.LicenseId == kit.LicenseId && (b.WpfCustomerId == wrong.Id || b.WpfCustomerId == real.Id))
                 .ToDictionaryAsync(b => b.WpfCustomerId, b => b.Balance);
             return (balances.GetValueOrDefault(wrong.Id), balances.GetValueOrDefault(real.Id));
+        });
+
+    /// <summary>T'nin düzeltmesinin izleri (<see cref="WrittenAsync"/>).</summary>
+    private sealed record Written(
+        IReadOnlyList<CustomerUsernameAlias> Aliases, IReadOnlyList<CustomerUsernameFixRecord> Records,
+        IReadOnlyList<Guid> Listed, IReadOnlyList<AuditLogEntry> Audits);
+
+    /// <summary>
+    /// T'nin düzeltmesinin kaydedilmiş izleri: kaynağı T olan takma adlar, T'nin düzeltme kayıtları, o kayıtların gönderim
+    /// listesi ve kiracının ayrıntısında T geçen <c>customer.username-fix</c> denetim satırları.
+    /// </summary>
+    private static Task<Written> WrittenAsync(UsernameFixTestKit kit, WpfCustomerProjection wrong) =>
+        kit.Sales.ReadDbAsync(async db =>
+        {
+            var aliases = await db.CustomerUsernameAliases.AsNoTracking()
+                .Where(a => a.LicenseId == kit.LicenseId && a.SourceCustomerId == wrong.Id)
+                .ToListAsync();
+            var records = await db.CustomerUsernameFixRecords.AsNoTracking()
+                .Where(r => r.LicenseId == kit.LicenseId && r.WrongCustomerId == wrong.Id)
+                .ToListAsync();
+            var recordIds = records.Select(r => r.Id).ToList();
+            var listed = await db.CustomerUsernameFixSubmissions.AsNoTracking()
+                .Where(s => recordIds.Contains(s.FixRecordId))
+                .Select(s => s.IntakeFormSubmissionId)
+                .ToListAsync();
+            var audits = (await db.AuditLogs.AsNoTracking()
+                    .Where(a => a.AdminId == kit.TenantId && a.EventType == AuditEvents.CustomerUsernameFix)
+                    .ToListAsync())
+                .Where(a => a.Details is { } details && Parse(details).GetProperty("wrongId").GetGuid() == wrong.Id)
+                .ToList();
+            return new Written(aliases, records, listed, audits);
         });
 
     /// <summary>Satıra bağlı, telefonu (OTP ile doğrulanmış) verilen telefon olan bir uygulama bağı; bağın Id'si.</summary>

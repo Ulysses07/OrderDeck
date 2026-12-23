@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using OrderDeck.LicenseServer.Data;
 using OrderDeck.LicenseServer.Domain;
+using OrderDeck.LicenseServer.Services.Audit;
 using OrderDeck.LicenseServer.Services.CustomerSync.UsernameFix;
 using OrderDeck.LicenseServer.Services.Sync;
 using OrderDeck.LicenseServer.Services.Sync.Commands;
@@ -18,13 +19,14 @@ using static OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix.Use
 namespace OrderDeck.LicenseServer.Tests.Services.CustomerSync.UsernameFix;
 
 /// <summary>
-/// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §12, §18; plan Görev 7 dilim A ve B): rowversion
-/// sırası (R önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm belirteci,
-/// önizlemeden sonra değişen R ve üye telefonu, müşteri ve kargo kilitlerinin zaman aşımı (409 <c>busy</c>), kilitli yeniden
-/// okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu. Rakip kilitler testin kendi işleminde, üretimdeki
-/// yardımcılarla (<see cref="SalesCommandLock"/>) tutulur; rakip yazımlar ayrı bağlamdan ve sırayla, gerekirse düzeltmenin
-/// kayıtlarından birinin hemen önünde (<see cref="RaceSaveHook"/>). Kapatma anahtarı açıktır. Testcontainers kullandığı için
-/// canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir, telefonlar <see cref="TestPhone"/>'dan.
+/// Yazım düzeltmenin uygulaması gerçek SQL Server'da (spec 2026-12-22 §10, §12, §13, §18; plan Görev 7 dilim A, B ve C):
+/// rowversion sırası (R önce, T sonra), taşınan siparişlerin ve dosyaların satış akışına R'nin Id'siyle yeniden girmesi, sürüm
+/// belirteci, önizlemeden sonra değişen R ve üye telefonu, müşteri ve kargo kilitlerinin zaman aşımı (409 <c>busy</c>), kilitli
+/// yeniden okumanın işlem şartı, kanıtı düşen bağın arada gelen dekontu, ikinci kaydı düşen düzeltmenin hiçbir iz bırakmaması.
+/// Rakip kilitler testin kendi işleminde, üretimdeki yardımcılarla (<see cref="SalesCommandLock"/>) tutulur; rakip yazımlar
+/// ayrı bağlamdan ve sırayla, gerekirse düzeltmenin kayıtlarından birinin hemen önünde (<see cref="RaceSaveHook"/>). Kapatma
+/// anahtarı açıktır. Testcontainers kullandığı için canlı yayın sırasında ÇALIŞTIRILMAZ. Kimlikler ve metinler üretilir,
+/// telefonlar <see cref="TestPhone"/>'dan.
 /// </summary>
 [Collection(SqlServerCollection.Name)]
 [Trait("Category", "Testcontainers")]
@@ -321,12 +323,85 @@ public sealed class UsernameFixApplyRelationalTests : IAsyncLifetime
             "önceki dekontu izlenen boşaltma, arada geleni ikinci kayıttan sonraki küme UPDATE'i boşaltır");
     }
 
+    /// <summary>
+    /// Takma ad, kalıcı kayıt, gönderim listesi ve denetim satırı düzeltmenin geri kalanıyla tek işlemdedir (spec §10 adım 6,
+    /// §13), kanca K2: R'yi yazan ilk kayıttan sonra ikinci kayıt (denetim satırının kendi kaydı; T'yi ve dört izi birlikte
+    /// yazar) düşer. İstek 500 olur; işlem geri alınır: R, T ve T'nin siparişi ilk hâlinde, takma ad, kayıt, liste ve denetim
+    /// satırı yok.
+    /// </summary>
+    [Fact]
+    public async Task Ikinci_kayit_dusunce_hicbir_sey_yazilmaz()
+    {
+        var kit = _kit;
+        var (wrongName, realName) = NewSpellings();
+        var phone = NewPhone();
+        var wrong = await kit.RowAsync(wrongName, phone, shape: r => r.FullName = $"ad-{Guid.NewGuid():N}");
+        var real = await kit.RowAsync(realName);
+        var order = await kit.OrderAsync(wrong);
+        var form = await kit.FormAsync(phone, s => s.InstagramUsername = wrongName);
+        var body = await kit.FixBodyAsync(wrong, real);
+        var (wrongBefore, realBefore, orderBefore) =
+            (await kit.ReloadAsync(wrong), await kit.ReloadAsync(real), await StoredOrderAsync(order.Id));
+        var injected = new InvalidOperationException($"k2-{Guid.NewGuid():N}");
+        var (firstWritesRealOnly, secondCarriesAll) = (false, false);
+        _factory.Hook.Once(first =>
+        {
+            firstWritesRealOnly = Writes(first, real.Id) && !Writes(first, wrong.Id);
+            _factory.Hook.Once(second =>
+            {
+                secondCarriesAll = Writes(second, wrong.Id) && Adds<CustomerUsernameAlias>(second)
+                    && Adds<CustomerUsernameFixRecord>(second) && Adds<CustomerUsernameFixSubmission>(second)
+                    && Adds<AuditLogEntry>(second);
+                return Task.FromException(injected);
+            });
+            return Task.CompletedTask;
+        });
+
+        HttpStatusCode status;
+        Exception? root = null;
+        try
+        {
+            using var resp = await kit.PostFixAsync(wrong.Id, body);
+            status = resp.StatusCode;
+        }
+        catch (Exception e)
+        {
+            // TestServer işlenmemiş istisnayı istemciye fırlatır; prod'da 500.
+            (status, root) = (HttpStatusCode.InternalServerError, e.GetBaseException());
+        }
+
+        status.Should().Be(HttpStatusCode.InternalServerError);
+        root.Should().BeSameAs(injected, "düşen, kancanın ikinci kayıtta attığı istisnadır");
+        (firstWritesRealOnly, secondCarriesAll).Should().Be((true, true),
+            "ilk kayıt yalnız R'yi yazdı; ikinci kayıt T'yi, takma adı, kaydı, listeyi ve denetim satırını birlikte taşıyordu");
+        (await kit.ReloadAsync(wrong)).Should().BeEquivalentTo(wrongBefore, "T ilk hâlinde");
+        (await kit.ReloadAsync(real)).Should().BeEquivalentTo(realBefore, "R'nin ilk kaydı da geri alınır");
+        (await StoredOrderAsync(order.Id)).Should().BeEquivalentTo(orderBefore, "T'nin siparişi taşınmaz");
+        var traces = await kit.Sales.ReadDbAsync(async db => new
+        {
+            Aliases = await db.CustomerUsernameAliases.CountAsync(a => a.LicenseId == kit.LicenseId),
+            Records = await db.CustomerUsernameFixRecords.CountAsync(r => r.LicenseId == kit.LicenseId),
+            Listed = await db.CustomerUsernameFixSubmissions.CountAsync(s => s.IntakeFormSubmissionId == form.Id),
+            Audits = await db.AuditLogs.CountAsync(a => a.EventType == AuditEvents.CustomerUsernameFix),
+        });
+        traces.Should().BeEquivalentTo(new { Aliases = 0, Records = 0, Listed = 0, Audits = 0 },
+            "takma ad, kayıt, liste ve denetim yazılmaz");
+    }
+
     // ── Yardımcılar ───────────────────────────────────────────────────────────
 
     /// <summary>Kaydedilmekte olan bağlam bu satırı yazıyor mu (izlenen değişiklik; <c>Entries</c> değişiklikleri algılar).</summary>
     private static bool Writes(DbContext saving, Guid customerId) =>
         saving.ChangeTracker.Entries<WpfCustomerProjection>()
             .Any(e => e.State == EntityState.Modified && e.Entity.Id == customerId);
+
+    /// <summary>Kaydedilmekte olan bağlam bu türden yeni bir satır ekliyor mu.</summary>
+    private static bool Adds<TEntity>(DbContext saving) where TEntity : class =>
+        saving.ChangeTracker.Entries<TEntity>().Any(e => e.State == EntityState.Added);
+
+    /// <summary>Siparişin kaydedilmiş hâli, izlenmeden.</summary>
+    private Task<Order> StoredOrderAsync(Guid orderId) =>
+        _kit.Sales.ReadDbAsync(db => db.Orders.AsNoTracking().SingleAsync(o => o.Id == orderId));
 
     private static JsonElement Parse(string raw) => JsonSerializer.Deserialize<JsonElement>(raw, Web);
 
